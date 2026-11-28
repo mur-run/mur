@@ -6,6 +6,7 @@ pub mod effort_set;
 pub mod egress_grant;
 pub mod hitl_memory;
 pub mod hitl_pending;
+pub mod hitl_shadow;
 pub mod memory_reload;
 pub mod message_send;
 pub mod model_set;

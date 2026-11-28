@@ -33,6 +33,22 @@ pub struct PendingCall {
     /// `AskOrigin::default()` (no flag) is never waived, so a site that never
     /// computed it fails closed.
     pub origin: mur_common::hitl::startup_waiver::AskOrigin,
+    /// The tier the static classifier gives this call alone, before any
+    /// profile `risk:` or intent raise. The reviewer's eligibility compares it
+    /// with the final tier (spec §4 rule 1).
+    pub static_risk: mur_common::hitl::RiskTier,
+    /// `Some` only when the gate found this call reviewer-eligible (spec §4).
+    /// Shadow mode reports it on the wire; nothing here acts on it.
+    pub reviewer: Option<EligibleCall>,
+}
+
+/// A call the gate found eligible for the reviewer, with what it resolved:
+/// the canonical paths the operands name and their size for the §6 cap.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EligibleCall {
+    pub paths: Vec<std::path::PathBuf>,
+    /// Total bytes under `paths`; `None` = past the sizing ceiling.
+    pub bytes: Option<u64>,
 }
 
 pub struct BatchGate<'a> {
@@ -52,7 +68,14 @@ pub struct BatchGate<'a> {
     /// headless turn whose answer comes from another terminal. `None` = an
     /// attached client is the audience; nothing to list.
     pub parking: Option<&'a super::parked::Parking>,
+    /// Where eligible calls are remembered by `hitl_id` for the shadow
+    /// reviewer. `None` = nobody is listening; the wire field is still sent.
+    pub reviewer_registry: Option<&'a super::reviewer_registry::ReviewerRegistry>,
 }
+
+/// The wire key a call carries when it is reviewer-eligible. Absent otherwise:
+/// a client that has never heard of it reads `false` (spec §4.3).
+pub const REVIEWER_ELIGIBLE_FIELD: &str = "reviewer_eligible";
 
 pub(crate) const TIMED_OUT: &str = "timed out";
 
@@ -148,6 +171,14 @@ impl BatchGate<'_> {
                     && let Some(obj) = wire.last_mut().and_then(|w| w.as_object_mut())
                 {
                     obj.insert("risk".into(), serde_json::json!(risk));
+                }
+                if let (Some(rc), Some(obj)) =
+                    (&c.reviewer, wire.last_mut().and_then(|w| w.as_object_mut()))
+                {
+                    obj.insert(REVIEWER_ELIGIBLE_FIELD.into(), serde_json::json!(true));
+                    if let Some(reg) = self.reviewer_registry {
+                        reg.insert(&hitl_id, &c.action_hash, rc);
+                    }
                 }
                 waiting.push((c, hitl_id, rx));
             }
@@ -259,6 +290,8 @@ pub fn pending(
         tool_name: call.tool_name.clone(),
         tool_input: call.input.clone(),
         one_shot: false,
+        static_risk: mur_common::hitl::tool_tier::classify(&call.tool_name, Some(&call.input)),
+        reviewer: None,
     }
 }
 
@@ -290,6 +323,8 @@ mod tests {
             risk: None,
             one_shot: false,
             origin: Default::default(),
+            static_risk: mur_common::hitl::RiskTier::Write,
+            reviewer: None,
         }
     }
 
@@ -352,6 +387,7 @@ mod tests {
             remember: true,
             shim_trust: None,
             parking: None,
+            reviewer_registry: None,
         };
         let g2 = BatchGate {
             task_id: "task-1",
@@ -362,6 +398,7 @@ mod tests {
             remember: true,
             shim_trust: None,
             parking: None,
+            reviewer_registry: None,
         };
         let (a, b) = tokio::join!(g1.resolve(vec![call("yes")]), g2.resolve(vec![call("no")]));
 
@@ -397,6 +434,7 @@ mod tests {
             remember: true,
             shim_trust: None,
             parking: None,
+            reviewer_registry: None,
         };
         let mut risky = call("a");
         risky.risk = Some(mur_common::hitl::RiskTier::Destructive);
@@ -460,6 +498,7 @@ mod tests {
                 remember,
                 shim_trust: None,
                 parking: None,
+                reviewer_registry: None,
             };
             let out = gate.resolve(vec![call("a")]).await;
             drop(tx);

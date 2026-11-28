@@ -12,6 +12,7 @@ pub mod intent;
 pub mod label;
 mod opaque_shell;
 pub mod pin;
+pub mod reviewer;
 pub mod signed_time;
 pub mod startup_waiver;
 pub mod surface;
@@ -269,6 +270,11 @@ pub const HITL_FORGET_METHOD: &str = "hitl/forget";
 /// #2085: lists the approvals a running agent is waiting on right now, so a
 /// human can answer one from another terminal (`mur agent hitl pending`).
 pub const HITL_PENDING_METHOD: &str = "hitl/pending";
+
+/// Reviewer spec §9: the TUI's shadow reviewer records its verdict on a call
+/// the runtime marked `reviewer_eligible`. Audit-only: it writes a `Note`,
+/// never a `HitlResponse`, and never answers the pending approval.
+pub const HITL_SHADOW_VERDICT_METHOD: &str = "hitl/shadow_verdict";
 
 /// #2085: `message/send` param. With `can_approve: false`, an `Ask` call
 /// nobody has decided is parked for at most this many seconds (clamped to the
