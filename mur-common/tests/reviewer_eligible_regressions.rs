@@ -10,9 +10,21 @@ use mur_common::hitl::tool_tier::classify;
 
 const SKIP: &[&str] = &[".git", "target", "node_modules", ".worktrees"];
 const TAG: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
+/// The fixture's symlink; the corpus names it as `link/...` (rule 4).
+const LINK: &str = "link";
 
 fn cache(dir: &Path) -> bool {
     std::fs::read(dir.join("CACHEDIR.TAG")).is_ok_and(|b| b.starts_with(TAG))
+}
+
+/// Point `LINK` at `real`. Windows needs Developer Mode or admin rights for
+/// a symlink, so there it may not exist; the caller skips the rule-4 case.
+fn make_link(r: &Path) -> bool {
+    #[cfg(unix)]
+    let made = std::os::unix::fs::symlink(r.join("real"), r.join(LINK));
+    #[cfg(windows)]
+    let made = std::os::windows::fs::symlink_dir(r.join("real"), r.join(LINK));
+    made.is_ok()
 }
 
 fn fixture() -> tempfile::TempDir {
@@ -33,8 +45,6 @@ fn fixture() -> tempfile::TempDir {
     }
     std::fs::write(r.join("old.txt"), "x").unwrap();
     std::fs::write(r.join("cache/CACHEDIR.TAG"), TAG).unwrap();
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(r.join("real"), r.join("link")).unwrap();
     t
 }
 
@@ -63,7 +73,19 @@ fn every_allowlist_row_has_a_positive_case() {
 fn every_exclusion_has_a_negative_case() {
     let t = fixture();
     let root = std::fs::canonicalize(t.path()).unwrap();
+    let linked = make_link(&root);
+    #[cfg(unix)]
+    assert!(linked, "symlink fixture must exist on Unix");
+    let link_prefix = format!("{LINK}/");
     for c in INELIGIBLE.iter().chain(HARD_ASK) {
+        let names_link = c
+            .cmd
+            .split_whitespace()
+            .any(|w| w.starts_with(&link_prefix));
+        if names_link && !linked {
+            eprintln!("skipped (no symlink privilege): {}", c.cmd);
+            continue;
+        }
         assert!(!check(c.cmd, &root), "{} — {}", c.cmd, c.why);
     }
     for cmd in READONLY {

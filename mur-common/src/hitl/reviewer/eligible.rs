@@ -74,14 +74,20 @@ pub fn eligible_paths(
         Some(c) => PathBuf::from(c),
         None => track.cwd.to_path_buf(),
     };
+    // Compare like with like: `std::fs::canonicalize` on Windows returns a
+    // `\\?\` verbatim path, while the runtime hands over a root with that
+    // prefix stripped (`mur_track::turn::canonicalize`). Canonicalizing the
+    // root here too makes both sides the same shape on every platform.
+    let real_root = std::fs::canonicalize(track.root).ok()?;
     operands
         .iter()
-        .map(|op| resolve_inside(&cwd.join(op), track))
+        .map(|op| resolve_inside(&cwd.join(op), track, &real_root))
         .collect()
 }
 
-/// Rules 4 and 5 for one operand.
-fn resolve_inside(p: &Path, track: &TrackRoot) -> Option<PathBuf> {
+/// Rules 4 and 5 for one operand. `real_root` is `track.root` through
+/// `std::fs::canonicalize`, the same call `existing_prefix` makes.
+fn resolve_inside(p: &Path, track: &TrackRoot, real_root: &Path) -> Option<PathBuf> {
     if p.components().any(|c| matches!(c, Component::ParentDir)) {
         return None;
     }
@@ -116,7 +122,7 @@ fn resolve_inside(p: &Path, track: &TrackRoot) -> Option<PathBuf> {
         }
     }
     let real_prefix = existing_prefix(&at)?;
-    real_prefix.starts_with(track.root).then_some(at)
+    real_prefix.starts_with(real_root).then_some(at)
 }
 
 fn hard_ask_name(n: &str) -> bool {
