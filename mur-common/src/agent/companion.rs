@@ -107,6 +107,10 @@ pub struct HitlConfig {
     /// lower it. `None` = off (the default). See `crate::hitl::intent`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub intent_check: Option<crate::hitl::intent::IntentCheckConfig>,
+    /// Layer 4: the reviewer (spec 2026-10-20). `None` = inherit the
+    /// global `config.yaml hitl.reviewer`, else off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewer: Option<crate::hitl::reviewer::ReviewerConfig>,
 }
 
 fn default_hitl_timeout_secs() -> u32 {
@@ -121,6 +125,7 @@ impl Default for HitlConfig {
             max_tokens: None,
             autonomy: None,
             intent_check: None,
+            reviewer: None,
         }
     }
 }

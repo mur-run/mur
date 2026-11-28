@@ -44,6 +44,14 @@ impl ReviewerConfig {
     }
 }
 
+/// The reviewer block in force: the profile's, else the global default.
+pub fn resolved(
+    profile: &crate::agent::HitlConfig,
+    global: &crate::config::Config,
+) -> Option<ReviewerConfig> {
+    ReviewerConfig::resolve(profile.reviewer.as_ref(), global.hitl.reviewer.as_ref()).cloned()
+}
+
 pub const WHY_NO_MODEL: &str = "hitl.reviewer.model is not set; reviewer is off";
 pub const WHY_ON_REFUSED: &str = "hitl.reviewer.mode=on needs a passing offline-eval record, which this build cannot verify; reviewer is off";
 
@@ -88,6 +96,33 @@ mod tests {
             effective_mode(Some(&cfg(ReviewerMode::On, Some("m")))),
             (ReviewerMode::Off, Some(WHY_ON_REFUSED))
         );
+    }
+
+    #[test]
+    fn profile_block_wins_global_is_fallback_neither_is_none() {
+        let mut profile = crate::agent::HitlConfig::default();
+        let mut global = crate::config::Config::default();
+        assert_eq!(resolved(&profile, &global), None);
+
+        global.hitl.reviewer = Some(cfg(ReviewerMode::Shadow, Some("global-m")));
+        assert_eq!(
+            resolved(&profile, &global).unwrap().model.as_deref(),
+            Some("global-m")
+        );
+
+        profile.reviewer = Some(cfg(ReviewerMode::Off, Some("profile-m")));
+        let r = resolved(&profile, &global).unwrap();
+        assert_eq!(r.model.as_deref(), Some("profile-m"));
+        assert_eq!(r.mode, ReviewerMode::Off);
+    }
+
+    #[test]
+    fn global_hitl_yaml_parses_and_absent_is_none() {
+        let c: crate::config::Config =
+            serde_yaml::from_str("hitl:\n  reviewer:\n    mode: shadow\n    model: m\n").unwrap();
+        assert_eq!(c.hitl.reviewer.unwrap().mode, ReviewerMode::Shadow);
+        let c: crate::config::Config = serde_yaml::from_str("{}").unwrap();
+        assert!(c.hitl.reviewer.is_none());
     }
 
     #[test]

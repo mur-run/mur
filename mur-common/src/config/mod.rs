@@ -208,9 +208,20 @@ impl RoutingConfig {
     }
 }
 
+/// `hitl:` in `config.yaml` — defaults an agent profile's `hitl:` may override.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GlobalHitlConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewer: Option<crate::hitl::reviewer::ReviewerConfig>,
+}
+
 /// Global MUR configuration (~/.mur/config.yaml)
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Config {
+    /// Global defaults for human-in-the-loop features a profile may override.
+    #[serde(default)]
+    pub hitl: GlobalHitlConfig,
+
     #[serde(default)]
     pub embedding: EmbeddingConfig,
 
