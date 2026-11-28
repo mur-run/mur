@@ -368,6 +368,7 @@ pub(super) async fn execute_step(
             &reply_key,
             remaining_secs(opts.deadline_at, std::time::Instant::now()),
             &opts.needs,
+            opts.cwd.as_deref(),
         );
         let watch = watch_signal(opts);
         let mut cancel_refused = false;

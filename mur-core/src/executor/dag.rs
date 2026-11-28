@@ -151,6 +151,13 @@ pub struct DagExecOptions<'a> {
     /// to every delegate as the A2A `needs` parameter so it can fail at
     /// dispatch (spec §3.8) instead of after its budget. Empty = no preflight.
     pub needs: Vec<String>,
+    /// The run's target directory (the repo root members are routed to),
+    /// sent to every delegate as `context.cwd`. The member's runtime adopts it
+    /// within its entitlements and opens a turn track there, so parallel
+    /// delegates each get their own tree. `None` = the member keeps its own
+    /// session directory (workflow steps, Tier-1 worktree runs, which route
+    /// each delegate into its own track instead).
+    pub cwd: Option<std::path::PathBuf>,
     /// Optional display-only step-lifecycle observer (run-progress UI, Task 3).
     /// Fired `Started` before a step executes and `Done`/`Failed` where its
     /// `StepResult` is recorded. Runs synchronously on executor worker tasks
@@ -198,6 +205,7 @@ impl<'a> Default for DagExecOptions<'a> {
             max_concurrency: None,
             deadline_at: None,
             needs: Vec::new(),
+            cwd: None,
             on_step: None,
             stop: None,
             halt: None,
@@ -419,6 +427,7 @@ fn build_channel_delegate_params(
     idempotency_key: &str,
     deadline_secs: Option<u64>,
     needs: &[String],
+    cwd: Option<&std::path::Path>,
 ) -> serde_json::Value {
     let text = format!("{}{}", text, DELEGATE_REPLY_CONTRACT);
     let mut p = serde_json::json!({
@@ -432,6 +441,9 @@ fn build_channel_delegate_params(
     }
     if !needs.is_empty() {
         p["needs"] = serde_json::json!(needs);
+    }
+    if let Some(dir) = cwd {
+        p["context"]["cwd"] = serde_json::json!(dir.to_string_lossy());
     }
     p
 }

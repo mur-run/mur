@@ -568,6 +568,10 @@ pub async fn cmd_fleet_run(
     let opts = crate::executor::dag::DagExecOptions {
         deadline_at: Some(std::time::Instant::now() + bounds.deadline),
         needs: fleet.needs.clone(),
+        // The repo the routing note names, so each delegate opens a turn track
+        // there. Not on the Tier-1 path: it routes every delegate into its
+        // own worktree already, and a track off the main repo would fight it.
+        cwd: (!exec_parallel).then(|| crate::executor::delegation::cwd::routing_target(&work_dir)),
         // Fail-closed default: do NOT blanket-approve. Fleet delegation steps carry
         // no risk tier today (member runtimes gate their own tools), but a future
         // router-emitted DAG with risk steps must fail-closed, never auto-approve
