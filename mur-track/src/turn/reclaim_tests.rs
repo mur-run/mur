@@ -22,6 +22,7 @@ fn git(dir: &Path, args: &[&str]) {
 }
 
 fn repo() -> (tempfile::TempDir, PathBuf) {
+    super::occupied::testing::ignore_opaque_processes();
     let td = tempfile::tempdir().unwrap();
     git(td.path(), &["init", "-q"]);
     std::fs::write(td.path().join("a.txt"), "a").unwrap();

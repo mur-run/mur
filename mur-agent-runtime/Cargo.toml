@@ -157,6 +157,8 @@ windows-sys = { version = "0.59", features = [
 ] }
 
 [dev-dependencies]
+# Lets tests ignore opaque processes on the test machine (#2639).
+mur-track = { path = "../mur-track", features = ["test-support"] }
 mur-test-log = { path = "../mur-test-log" }
 # The state-key handover test reads with the browser's own reader (#2369).
 mur-browser = { path = "../mur-browser" }

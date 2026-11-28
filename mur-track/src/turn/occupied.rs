@@ -11,17 +11,24 @@
 //! query per process, and it is what a process "in" a track has.
 //!
 //! The guarantee is best-effort, and its edges are explicit:
-//! - A process the OS refuses to describe to us (Linux `EACCES`, macOS
-//!   `EPERM`) is not seen. The kernel refuses only when that process holds
-//!   credentials we lack: another uid, extra capabilities, a setuid/setgid
-//!   exec, or another user namespace. Only that case is tolerated.
-//! - Any other failure to inspect (an unreadable `/proc`, an unexpected
-//!   error) makes the scan *incomplete*, and an incomplete scan shields
-//!   every track: when we cannot tell, we keep.
+//! - A process the OS refuses to describe to us is classified by whose it
+//!   is. One that runs as another user is skipped: it cannot be a process
+//!   we started. One that runs as us, or whose owner cannot be read, makes
+//!   the scan *incomplete*: a child of ours can make itself opaque (Linux
+//!   `prctl(PR_SET_DUMPABLE, 0)`, a credential-changing exec) without
+//!   leaving the track, so a refusal proves nothing about where it is.
+//! - Any other failure to inspect (an unreadable `/proc`, an error while
+//!   listing it, an unexpected error) also makes the scan incomplete.
+//! - An incomplete scan shields every track: when we cannot tell, we keep.
+//!   The price is that one opaque process of ours stops all reclamation
+//!   until it exits. Telling it apart from an occupant needs the creator of
+//!   the track to take part, which this check does not have.
+//! - macOS does not read the owner of a refusing process yet: `EPERM` is
+//!   skipped as another user's, as it was before the Linux check tightened.
 //! - A process can still enter a track between the scan and the removal.
 //!   [`super::reclaim::reclaim`] rescans right before it deletes, which
-//!   narrows that window to a few syscalls; it cannot close it, because
-//!   that needs whoever creates the track to take part.
+//!   narrows that window to a few syscalls; it cannot close it, for the same
+//!   reason.
 //! - On a platform with no implementation the scan is complete and empty, so
 //!   the reclaimer behaves as it did before this check existed.
 
@@ -38,8 +45,66 @@ pub(super) struct Scan {
     pub(super) complete: bool,
 }
 
+/// What inspecting one process (or one entry of the process list) gave.
+#[derive(Debug, PartialEq)]
+// Only Linux reads a refusing process's owner, and some platforms list no
+// processes at all; the classification is shared regardless.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(super) enum Probe {
+    /// Its working directory.
+    Cwd(PathBuf),
+    /// Exited before we could look.
+    Gone,
+    /// Refused, and it runs as another user.
+    Foreign,
+    /// Refused, and it runs as us — or we could not tell whose it is.
+    Opaque,
+    /// The process list or the process could not be read.
+    Failed,
+}
+
 pub(super) fn scan() -> Scan {
-    imp::scan(std::process::id())
+    classify(imp::probes(std::process::id()), testing::lenient())
+}
+
+/// Fold probes into a [`Scan`]. `lenient` skips [`Probe::Opaque`] instead
+/// of failing the scan on it; only tests set it, through
+/// [`testing::ignore_opaque_processes`].
+pub(super) fn classify(probes: impl IntoIterator<Item = Probe>, lenient: bool) -> Scan {
+    let mut out = Scan {
+        cwds: Vec::new(),
+        complete: true,
+    };
+    for p in probes {
+        match p {
+            Probe::Cwd(c) => out.cwds.push(c),
+            Probe::Gone | Probe::Foreign => {}
+            Probe::Opaque if lenient => {}
+            Probe::Opaque | Probe::Failed => out.complete = false,
+        }
+    }
+    out
+}
+
+/// Probe every pid in a `/proc`-style listing except `me`. An entry the
+/// listing failed to yield is a [`Probe::Failed`], never silently dropped.
+#[cfg(any(test, target_os = "linux"))]
+pub(super) fn probe_all(
+    names: impl IntoIterator<Item = std::io::Result<std::ffi::OsString>>,
+    me: u32,
+    mut probe: impl FnMut(u32) -> Probe,
+) -> Vec<Probe> {
+    names
+        .into_iter()
+        .filter_map(|n| match n {
+            Err(_) => Some(Probe::Failed),
+            Ok(n) => n
+                .to_str()
+                .and_then(|s| s.parse::<u32>().ok())
+                .filter(|&pid| pid != me)
+                .map(&mut probe),
+        })
+        .collect()
 }
 
 /// Must `track` be kept? Yes when the scan is incomplete, or when `track`
@@ -53,49 +118,90 @@ pub(super) fn shields(track: &Path, scan: &Scan) -> bool {
     scan.cwds.iter().any(|c| c.starts_with(&track))
 }
 
-#[cfg(target_os = "linux")]
-mod imp {
-    use super::Scan;
-    use std::io::ErrorKind;
+/// Test-only control of the scan, for this crate's tests and (behind the
+/// `test-support` feature) for crates that drive the reclaimer in theirs.
+#[cfg(any(test, feature = "test-support"))]
+pub mod testing {
+    use std::cell::Cell;
 
-    pub(super) fn scan(me: u32) -> Scan {
-        let Ok(entries) = std::fs::read_dir("/proc") else {
-            return Scan {
-                cwds: Vec::new(),
-                complete: false,
-            };
+    thread_local! {
+        static LENIENT: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// From now on, on this thread, a process that refuses inspection and
+    /// runs as us is assumed not to be inside any track. A test's tracks
+    /// live in its own temp dir, where no process it did not start can be;
+    /// without this, one opaque process on the test machine (CI runners
+    /// have them) would keep every track and fail every reclaim test.
+    /// Processes that *can* be inspected are still seen, so occupancy
+    /// tests keep working.
+    pub fn ignore_opaque_processes() {
+        LENIENT.with(|l| l.set(true));
+    }
+
+    pub(super) fn lenient() -> bool {
+        LENIENT.with(Cell::get)
+    }
+}
+
+#[cfg(not(any(test, feature = "test-support")))]
+mod testing {
+    pub(super) fn lenient() -> bool {
+        false
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) mod imp {
+    use super::Probe;
+    use std::io::{self, ErrorKind};
+
+    pub(super) fn probes(me: u32) -> Vec<Probe> {
+        let (Ok(entries), Ok(mine)) = (std::fs::read_dir("/proc"), uids("self")) else {
+            return vec![Probe::Failed];
         };
-        let mut out = Scan {
-            cwds: Vec::new(),
-            complete: true,
-        };
-        for e in entries.flatten() {
-            let Some(pid) = e.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else {
-                continue;
-            };
-            if pid == me {
-                continue;
-            }
-            match std::fs::read_link(format!("/proc/{pid}/cwd")) {
-                Ok(c) => out.cwds.push(c),
-                Err(err) => match err.kind() {
-                    // Exited between listing and reading.
-                    ErrorKind::NotFound => {}
-                    // Holds credentials we lack (see the module doc). Even
-                    // under our own uid such a process is not one we
-                    // started, so it is not inside a track on our behalf.
-                    ErrorKind::PermissionDenied => {}
-                    _ => out.complete = false,
-                },
-            }
+        super::probe_all(entries.map(|e| e.map(|e| e.file_name())), me, |pid| {
+            probe(pid, &mine)
+        })
+    }
+
+    /// Inspect `pid`; `mine` are our own uids.
+    pub(in super::super) fn probe(pid: u32, mine: &[u32]) -> Probe {
+        match std::fs::read_link(format!("/proc/{pid}/cwd")) {
+            Ok(c) => Probe::Cwd(c),
+            Err(e) if e.kind() == ErrorKind::NotFound => Probe::Gone,
+            // The owner comes from `status`, which stays readable when
+            // `cwd` does not. Not from the `/proc/<pid>` inode: for a
+            // nondumpable process that reports root, which would pass our
+            // own child off as another user's.
+            Err(e) if e.kind() == ErrorKind::PermissionDenied => match uids(&pid.to_string()) {
+                Ok(ids) if !ids.iter().any(|id| mine.contains(id)) => Probe::Foreign,
+                Err(e) if e.kind() == ErrorKind::NotFound => Probe::Gone,
+                _ => Probe::Opaque,
+            },
+            Err(_) => Probe::Failed,
         }
-        out
+    }
+
+    /// Real, effective, saved and filesystem uids of `/proc/<pid>`.
+    pub(in super::super) fn uids(pid: &str) -> io::Result<Vec<u32>> {
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status"))?;
+        status
+            .lines()
+            .find_map(|l| l.strip_prefix("Uid:"))
+            .map(|ids| {
+                ids.split_whitespace()
+                    .filter_map(|n| n.parse().ok())
+                    .collect::<Vec<u32>>()
+            })
+            .filter(|ids| !ids.is_empty())
+            .ok_or_else(|| io::Error::from(ErrorKind::InvalidData))
     }
 }
 
 #[cfg(target_os = "macos")]
 mod imp {
-    use super::Scan;
+    use super::Probe;
     use std::ffi::CStr;
     use std::os::unix::ffi::OsStrExt;
     use std::path::PathBuf;
@@ -104,25 +210,14 @@ mod imp {
     /// buffer and filling it.
     const PID_SLACK: usize = 64;
 
-    pub(super) fn scan(me: u32) -> Scan {
+    pub(super) fn probes(me: u32) -> Vec<Probe> {
         let Some(pids) = pids() else {
-            return Scan {
-                cwds: Vec::new(),
-                complete: false,
-            };
+            return vec![Probe::Failed];
         };
-        let mut out = Scan {
-            cwds: Vec::new(),
-            complete: true,
-        };
-        for pid in pids.into_iter().filter(|&p| p > 0 && p as u32 != me) {
-            match cwd_of(pid) {
-                Ok(Some(c)) => out.cwds.push(c),
-                Ok(None) => {}
-                Err(()) => out.complete = false,
-            }
-        }
-        out
+        pids.into_iter()
+            .filter(|&p| p > 0 && p as u32 != me)
+            .map(cwd_of)
+            .collect()
     }
 
     fn pids() -> Option<Vec<libc::pid_t>> {
@@ -142,10 +237,9 @@ mod imp {
         Some(buf)
     }
 
-    /// `Ok(None)`: nothing to report for this pid (exited, or another
-    /// user's and so not ours to see). `Err`: the OS refused for a reason
-    /// that leaves the scan unreliable.
-    fn cwd_of(pid: libc::pid_t) -> Result<Option<PathBuf>, ()> {
+    /// `EPERM` is taken as another user's process; see the module doc for
+    /// why that is a known gap here.
+    fn cwd_of(pid: libc::pid_t) -> Probe {
         // SAFETY: an all-zero proc_vnodepathinfo is a valid value.
         let mut info: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
         let size = size_of::<libc::proc_vnodepathinfo>() as libc::c_int;
@@ -161,8 +255,9 @@ mod imp {
         };
         if got != size {
             return match std::io::Error::last_os_error().raw_os_error() {
-                Some(libc::ESRCH) | Some(libc::EPERM) => Ok(None),
-                _ => Err(()),
+                Some(libc::ESRCH) => Probe::Gone,
+                Some(libc::EPERM) => Probe::Foreign,
+                _ => Probe::Failed,
             };
         }
         let raw = &info.pvi_cdir.vip_path;
@@ -171,21 +266,20 @@ mod imp {
         let bytes: &[u8] =
             unsafe { std::slice::from_raw_parts(raw.as_ptr().cast(), size_of_val(raw)) };
         let Ok(path) = CStr::from_bytes_until_nul(bytes) else {
-            return Err(());
+            return Probe::Failed;
         };
-        let path = path.to_bytes();
-        Ok((!path.is_empty()).then(|| PathBuf::from(std::ffi::OsStr::from_bytes(path))))
+        match path.to_bytes() {
+            [] => Probe::Gone,
+            p => Probe::Cwd(PathBuf::from(std::ffi::OsStr::from_bytes(p))),
+        }
     }
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 mod imp {
-    use super::Scan;
+    use super::Probe;
 
-    pub(super) fn scan(_me: u32) -> Scan {
-        Scan {
-            cwds: Vec::new(),
-            complete: true,
-        }
+    pub(super) fn probes(_me: u32) -> Vec<Probe> {
+        Vec::new()
     }
 }

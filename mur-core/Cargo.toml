@@ -157,6 +157,8 @@ ollama-live-smoke = []
 qdrant = ["dep:qdrant-client"]
 
 [dev-dependencies]
+# Lets tests ignore opaque processes on the test machine (#2639).
+mur-track = { path = "../mur-track", features = ["test-support"] }
 mur-test-log = { path = "../mur-test-log" }
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
