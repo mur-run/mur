@@ -45,6 +45,7 @@ fn req(id: &str, cmd: &str) -> HitlRequest {
         tool_input: serde_json::json!({ "command": cmd }),
         deadline: std::time::Instant::now() + std::time::Duration::from_secs(300),
         declared_risk: None,
+        reviewer_eligible: false,
     }
 }
 

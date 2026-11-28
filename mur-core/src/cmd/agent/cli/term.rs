@@ -98,6 +98,13 @@ pub(super) async fn run_tui(
     if let Some(f) = fleet.as_deref() {
         app.fleet = Some(fleet_rail::FleetRail::start(f));
     }
+    // HITL reviewer (spec §5.1a): the interactive TUI is the ONLY place that
+    // enables it. Plain and piped `mur agent cli` never reach this function.
+    let (reviewer, why) = super::reviewer::ReviewerSession::for_tui(&home, &agent, &cfg);
+    app.reviewer = reviewer;
+    if let Some(why) = why {
+        app.push_system(why.to_string());
+    }
     app.skills = complete::load_agent_skills(&agent);
     app.menu_ctx = complete::MenuContext::load(&home, &agent);
     let (initial_pricing, book) = load_pricing(&home, &agent);

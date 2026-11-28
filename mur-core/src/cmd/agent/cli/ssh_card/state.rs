@@ -9,6 +9,8 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use mur_common::agent::is_fingerprint;
 use mur_ssh_request::PendingRequest;
 
+use super::super::reviewer::TurnOrigin;
+
 use crate::cmd::agent::ssh::setup::apply::approved_known_hosts;
 use crate::cmd::agent::ssh::setup::choices::{Choices, NotReady, build_approval};
 use crate::cmd::agent::ssh::setup::plan::Dedicated;
@@ -63,16 +65,20 @@ impl Origin {
         }
     }
 
-    /// The message that resumes the agent's work, if any.
-    pub fn hand_back(&self) -> Option<String> {
+    /// The message that resumes the agent's work, if any, and who wrote it.
+    /// The `Tool { resend }` text is `app.last_sent`, the user's own typed
+    /// message, so it stays `Keystroke`; the built hand-back carries the
+    /// agent's `reason` and is `Generated` (spec §5.1).
+    pub fn hand_back(&self) -> Option<(String, TurnOrigin)> {
         match self {
             Self::Direct => None,
             Self::Tool {
                 resend: Some(t), ..
-            } => Some(t.clone()),
-            Self::Pending(r) | Self::Tool { request: r, .. } => {
-                Some(crate::cmd::agent::ssh::setup::pending::hand_back_text(r))
-            }
+            } => Some((t.clone(), TurnOrigin::Keystroke)),
+            Self::Pending(r) | Self::Tool { request: r, .. } => Some((
+                crate::cmd::agent::ssh::setup::pending::hand_back_text(r),
+                TurnOrigin::Generated,
+            )),
         }
     }
 }

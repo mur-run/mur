@@ -150,6 +150,10 @@ impl StreamMsg {
     }
 }
 
+/// The per-call wire key the runtime sets on a reviewer-eligible call
+/// (`mur-agent-runtime/src/hitl/batch.rs` `REVIEWER_ELIGIBLE_FIELD`).
+pub const REVIEWER_ELIGIBLE_FIELD: &str = "reviewer_eligible";
+
 /// A human-in-the-loop tool-approval request, parsed from a
 /// `tool/approval_needed` notification's params.
 #[derive(Debug, Clone)]
@@ -171,6 +175,12 @@ pub struct HitlRequest {
     /// tool, shipped by the runtime. `None` = no rule declares one, or a
     /// runtime predating the field. Only ever RAISES the tier — see [`Self::tier`].
     pub declared_risk: Option<mur_common::hitl::RiskTier>,
+    /// The runtime judged this call reviewer-eligible (spec §4.3). Only a JSON
+    /// `true` sets it: a missing field, a string or a runtime predating the
+    /// field all read `false`, so the CLI can never widen eligibility.
+    // Read by the shadow runner (plan Task 10); remove this allow when it lands.
+    #[allow(dead_code)]
+    pub reviewer_eligible: bool,
 }
 
 impl HitlRequest {
@@ -209,6 +219,8 @@ impl HitlRequest {
             declared_risk: v
                 .get("risk")
                 .and_then(|r| serde_json::from_value(r.clone()).ok()),
+            reviewer_eligible: v.get(REVIEWER_ELIGIBLE_FIELD).and_then(Value::as_bool)
+                == Some(true),
         }
     }
 

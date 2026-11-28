@@ -204,7 +204,7 @@ pub(super) async fn submit(app: &mut App, tx: &mpsc::Sender<StreamMsg>) {
     app.expired_retry = None;
     app.clear_input();
     code_nav_tip::maybe_offer(app);
-    start_turn(app, trimmed, tx);
+    start_turn(app, trimmed, TurnOrigin::Keystroke, tx);
 }
 
 /// Start a fresh `message/send` turn: record + persist the user text, build
@@ -212,12 +212,22 @@ pub(super) async fn submit(app: &mut App, tx: &mpsc::Sender<StreamMsg>) {
 /// so a dial that dies before the runtime starts the turn can be replayed
 /// once — by then the user's message is already persisted to the channel and
 /// must not be dropped silently (#714).
-pub(super) fn start_turn(app: &mut App, trimmed: String, tx: &mpsc::Sender<StreamMsg>) {
+///
+/// `origin` says who wrote `trimmed` (spec §5.1): only `Keystroke` turns can
+/// ever reach the HITL reviewer. A new caller passes `Generated` unless the
+/// text is, byte for byte, something the user typed.
+pub(super) fn start_turn(
+    app: &mut App,
+    trimmed: String,
+    origin: TurnOrigin,
+    tx: &mpsc::Sender<StreamMsg>,
+) {
     // The user event could not be written: `begin_user_turn` already said so
     // and withdrew the bubble; nothing is dialed (at-mention C1).
     let Some(task_id) = app.begin_user_turn(&trimmed) else {
         return;
     };
+    app.reviewer.note_turn(&task_id, &trimmed, origin);
     // The working directory is NOT prose here — it rides as `context.cwd`
     // in `build_params`, every turn.
     let params = build_params(

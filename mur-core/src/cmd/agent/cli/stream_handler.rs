@@ -188,7 +188,8 @@ pub(super) fn handle_stream(app: &mut App, msg: StreamMsg, tx: &mpsc::Sender<Str
             app.drop_dead_turn();
             app.push_system(note);
             if let Some(text) = resend {
-                start_turn(app, text, tx);
+                // Not on the spec §5.1 list: a new path defaults ineligible.
+                start_turn(app, text, TurnOrigin::Generated, tx);
             }
         }
         StreamMsg::ShellOutput { gen_id, chunk } => {

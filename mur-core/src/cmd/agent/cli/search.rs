@@ -133,7 +133,7 @@ pub(super) async fn handle(app: &mut App, args: &[String], tx: &mpsc::Sender<Str
                 let (text, snapshot) = render(&query, result, lines);
                 app.search_snapshot = snapshot;
                 if send {
-                    start_turn(app, text, tx);
+                    start_turn(app, text, TurnOrigin::Generated, tx);
                 } else {
                     app.push_system(text);
                 }

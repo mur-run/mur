@@ -22,6 +22,7 @@ fn req(tool: &str, input: serde_json::Value) -> HitlRequest {
         tool_input: input,
         deadline: Instant::now() + Duration::from_secs(292),
         declared_risk: None,
+        reviewer_eligible: false,
     }
 }
 

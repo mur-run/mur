@@ -337,6 +337,9 @@ pub struct App {
     pub suggestions_deferred_noted: bool,
     /// Egress-denial chips state for this session (#1907).
     pub egress_chips: super::egress_denied::EgressChips,
+    /// HITL reviewer state: turn origins and the trusted copy of what the
+    /// user typed. Disabled unless the TUI entry enables it (spec §5.1a).
+    pub reviewer: super::reviewer::ReviewerSession,
     /// The agent's current `propose` chip (see `cli/proposal.rs`), or the
     /// single `suggest_replies` ghost — a ghost is an insert-only chip
     /// (`ProposalKind::Reply`) rendered as placeholder text. Its own field,
@@ -512,6 +515,7 @@ impl App {
             pending_suggestions: Vec::new(),
             suggestions_deferred_noted: false,
             egress_chips: Default::default(),
+            reviewer: Default::default(),
             proposal: None,
             code_nav_tip_shown: false,
             manage_busy: None,

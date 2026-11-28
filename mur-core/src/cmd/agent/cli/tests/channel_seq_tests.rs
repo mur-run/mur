@@ -45,7 +45,7 @@ async fn a_typed_turn_sends_the_channel_id_and_the_user_events_seq() {
     let home = tempfile::tempdir().unwrap();
     let mut app = app_in(&home);
     let (tx, _rx) = mpsc::channel(16);
-    start_turn(&mut app, "hello".into(), &tx);
+    start_turn(&mut app, "hello".into(), TurnOrigin::Keystroke, &tx);
     let params = app.inflight_params.clone().expect("turn started");
     let seqs = human_seqs(&app);
     assert_eq!(seqs.len(), 1);
@@ -60,14 +60,14 @@ async fn a_failed_append_refuses_the_turn() {
     let home = tempfile::tempdir().unwrap();
     let mut app = app_in(&home);
     let (tx, _rx) = mpsc::channel(16);
-    start_turn(&mut app, "first".into(), &tx);
+    start_turn(&mut app, "first".into(), TurnOrigin::Keystroke, &tx);
     app.streaming = false;
     app.current_task_id = None;
     app.inflight_params = None;
     break_channel(&app);
     let before = app.messages.len();
 
-    start_turn(&mut app, "second".into(), &tx);
+    start_turn(&mut app, "second".into(), TurnOrigin::Keystroke, &tx);
 
     assert!(!app.streaming, "no turn started");
     assert!(app.inflight_params.is_none(), "nothing dialed");
@@ -92,7 +92,7 @@ async fn a_replayed_send_keeps_the_channel_seq() {
     let home = tempfile::tempdir().unwrap();
     let mut app = app_in(&home);
     let (tx, _rx) = mpsc::channel(16);
-    start_turn(&mut app, "hello".into(), &tx);
+    start_turn(&mut app, "hello".into(), TurnOrigin::Keystroke, &tx);
     let first = app.inflight_params.clone().unwrap();
     slash_cmds::retry_send(&mut app, first.clone(), &tx);
     let replay = app.inflight_params.clone().unwrap();
@@ -114,7 +114,7 @@ async fn a_lost_turn_resend_names_the_new_user_event() {
     let home = tempfile::tempdir().unwrap();
     let mut app = app_in(&home);
     let (tx, _rx) = mpsc::channel(16);
-    start_turn(&mut app, "hello".into(), &tx);
+    start_turn(&mut app, "hello".into(), TurnOrigin::Keystroke, &tx);
     let task_id = app.current_task_id.clone().unwrap();
     handle_stream(
         &mut app,
@@ -170,8 +170,53 @@ async fn a_new_session_clears_the_pending_channel() {
     let home = tempfile::tempdir().unwrap();
     let mut app = app_in(&home);
     let (tx, _rx) = mpsc::channel(16);
-    start_turn(&mut app, "hello".into(), &tx);
+    start_turn(&mut app, "hello".into(), TurnOrigin::Keystroke, &tx);
     assert!(app.pending_channel.is_some());
     app.start_new_session(Session::create(home.path(), "a").unwrap());
     assert!(app.pending_channel.is_none());
+}
+
+/// HITL reviewer (spec §5.1): `start_turn` tags the turn with its origin, and
+/// `retry_send` carries that origin to the replay's new task id.
+#[tokio::test]
+async fn start_turn_records_origin_and_a_replay_keeps_it() {
+    let home = tempfile::tempdir().unwrap();
+    let mut app = app_in(&home);
+    let (tx, _rx) = mpsc::channel(16);
+    start_turn(&mut app, "typed".into(), TurnOrigin::Keystroke, &tx);
+    let first = app.inflight_params.clone().unwrap();
+    let old = first["task_id"].as_str().unwrap().to_string();
+    assert_eq!(
+        app.reviewer.trusted_messages(&old),
+        Some(vec!["typed".into()])
+    );
+
+    slash_cmds::retry_send(&mut app, first, &tx);
+    let new = app.current_task_id.clone().unwrap();
+    assert_ne!(new, old);
+    assert_eq!(app.reviewer.trusted_messages(&old), None);
+    assert_eq!(
+        app.reviewer.trusted_messages(&new),
+        Some(vec!["typed".into()])
+    );
+}
+
+#[tokio::test]
+async fn a_generated_turn_has_no_trusted_messages_and_new_clears_all() {
+    let home = tempfile::tempdir().unwrap();
+    let mut app = app_in(&home);
+    let (tx, _rx) = mpsc::channel(16);
+    start_turn(&mut app, "built by MUR".into(), TurnOrigin::Generated, &tx);
+    let g = app.current_task_id.clone().unwrap();
+    assert_eq!(app.reviewer.trusted_messages(&g), None);
+
+    start_turn(&mut app, "typed".into(), TurnOrigin::Keystroke, &tx);
+    let k = app.current_task_id.clone().unwrap();
+    assert!(app.reviewer.trusted_messages(&k).is_some());
+    app.start_new_session(Session::create(&app.home, &app.agent).unwrap());
+    assert_eq!(
+        app.reviewer.trusted_messages(&k),
+        None,
+        "/new and /clear reset it"
+    );
 }

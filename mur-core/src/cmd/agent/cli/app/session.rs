@@ -32,6 +32,7 @@ impl App {
         self.clear_own_hitl();
         self.hitl_queue.clear();
         self.last_sent = None;
+        self.reviewer.reset_conversation();
         self.last_esc_at = None;
         self.esc_hint = false;
         self.last_ctrl_c_at = None;
@@ -62,6 +63,8 @@ impl App {
         self.hitl_queue.clear();
         self.wants_screen_wipe = true;
         self.egress_chips.forget_notices();
+        // Another conversation: nothing typed in this one is trusted there.
+        self.reviewer.reset_conversation();
         self.load_history(turns);
         self.refresh_channel();
         Ok(())

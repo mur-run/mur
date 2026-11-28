@@ -195,7 +195,7 @@ pub(super) async fn handle(app: &mut App, args: Vec<String>, tx: &mpsc::Sender<S
         app.push_system(note.clone());
     }
     app.clear_input();
-    start_turn(app, mode::instruction(&plan), tx);
+    start_turn(app, mode::instruction(&plan), TurnOrigin::Generated, tx);
 }
 
 #[cfg(test)]
