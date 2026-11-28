@@ -56,7 +56,9 @@ pub const SKIP_DIRS: &[&str] = &[".git", "target", "node_modules", WORKTREES_DIR
 const CACHEDIR_TAG_SIGNATURE: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
 
 /// Whether `dir` declares itself regenerable cache via a valid `CACHEDIR.TAG`.
-fn is_cache_dir(dir: &Path) -> bool {
+///
+/// Public for the reviewer eligibility check (reviewer spec §4 rule 5).
+pub fn is_cache_dir(dir: &Path) -> bool {
     use std::io::Read;
     let mut head = [0u8; CACHEDIR_TAG_SIGNATURE.len()];
     std::fs::File::open(dir.join("CACHEDIR.TAG"))
