@@ -73,6 +73,19 @@ fn listing_error_is_a_failed_probe() {
     assert!(!classify(probes, true).complete);
 }
 
+/// Only the effective uid decides whose a process is: a setuid `login`
+/// keeps our real uid but runs as root, and is refused like a stranger.
+#[test]
+fn status_euid_is_the_second_uid_field() {
+    use super::occupied::status_euid;
+    let setuid = "Name:\tlogin\nUid:\t501\t0\t0\t0\nGid:\t20\t20\t20\t20\n";
+    assert_eq!(status_euid(setuid), Some(0));
+    assert_eq!(status_euid("Uid:\t1000\t1000\t1000\t1000\n"), Some(1000));
+    assert_eq!(status_euid("Uid:\t1000\n"), None);
+    assert_eq!(status_euid("Uid:\tx\ty\n"), None);
+    assert_eq!(status_euid("Name:\tnone\n"), None);
+}
+
 #[cfg(target_os = "linux")]
 mod linux {
     use super::super::occupied::{Probe, classify, imp, shields};
@@ -80,8 +93,9 @@ mod linux {
     use std::os::unix::ffi::OsStrExt;
 
     #[test]
-    fn own_uids_are_read_from_status() {
-        assert!(!imp::uids("self").unwrap().is_empty());
+    fn own_euid_is_read_from_status() {
+        // SAFETY: geteuid has no preconditions.
+        assert_eq!(imp::euid("self").unwrap(), unsafe { libc::geteuid() });
     }
 
     /// A forked child; SIGKILLed and reaped on drop.
@@ -168,8 +182,8 @@ mod linux {
         assert_eq!(n, 1, "child exited without reporting");
         assert_eq!(report, READY, "child setup failed: {:?}", report as char);
 
-        let mine = imp::uids("self").unwrap();
-        let probe = imp::probe(child.0 as u32, &mine);
+        let mine = imp::euid("self").unwrap();
+        let probe = imp::probe(child.0 as u32, mine);
         assert_ne!(probe, Probe::Foreign, "our own child passed as a stranger");
         if can_ptrace() {
             // Root in a container reads the link regardless of dumpability.

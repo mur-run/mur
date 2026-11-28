@@ -17,11 +17,13 @@
 //!   the scan *incomplete*: a child of ours can make itself opaque (Linux
 //!   `prctl(PR_SET_DUMPABLE, 0)`, a credential-changing exec) without
 //!   leaving the track, so a refusal proves nothing about where it is.
+//! - "Another user" means the *effective* uid is not ours, on every
+//!   platform: a setuid program like `login` keeps our real uid and is
+//!   still refused by the kernel's uid check, so matching any of its uids
+//!   would keep every track for as long as it runs.
 //! - macOS splits the refusal further, because a sandboxed scanner (the
 //!   runtime's own sweep runs in one) is refused for reasons no uid check
-//!   gives. "Another user" means the *effective* uid is not ours: a setuid
-//!   program like `login` keeps our real uid and is still refused by the
-//!   kernel's uid check. A process that runs as us and answers
+//!   gives. A process that runs as us and answers
 //!   `PROC_PIDTASKINFO` (which passes the same uid check) but not its
 //!   working directory was refused by a policy on that directory, which
 //!   then is one we cannot read, so not inside a track we could delete; it
@@ -125,6 +127,17 @@ pub(super) fn probe_all(
         .collect()
 }
 
+/// The effective uid in a `/proc/<pid>/status` text: the second field of
+/// its `Uid:` line, which lists real, effective, saved and filesystem uids.
+#[cfg(any(test, target_os = "linux"))]
+pub(super) fn status_euid(status: &str) -> Option<u32> {
+    status
+        .lines()
+        .find_map(|l| l.strip_prefix("Uid:"))
+        .and_then(|ids| ids.split_whitespace().nth(1))
+        .and_then(|n| n.parse().ok())
+}
+
 /// Must `track` be kept? Yes when the scan is incomplete, or when `track`
 /// (or any directory below it) is some process's working directory. `track`
 /// is canonicalized first because the OS reports resolved paths.
@@ -175,16 +188,16 @@ pub(super) mod imp {
     use std::io::{self, ErrorKind};
 
     pub(super) fn probes(me: u32) -> Vec<Probe> {
-        let (Ok(entries), Ok(mine)) = (std::fs::read_dir("/proc"), uids("self")) else {
+        let (Ok(entries), Ok(mine)) = (std::fs::read_dir("/proc"), euid("self")) else {
             return vec![Probe::Failed];
         };
         super::probe_all(entries.map(|e| e.map(|e| e.file_name())), me, |pid| {
-            probe(pid, &mine)
+            probe(pid, mine)
         })
     }
 
-    /// Inspect `pid`; `mine` are our own uids.
-    pub(in super::super) fn probe(pid: u32, mine: &[u32]) -> Probe {
+    /// Inspect `pid`; `mine` is our own effective uid.
+    pub(in super::super) fn probe(pid: u32, mine: u32) -> Probe {
         match std::fs::read_link(format!("/proc/{pid}/cwd")) {
             Ok(c) => Probe::Cwd(c),
             Err(e) if e.kind() == ErrorKind::NotFound => Probe::Gone,
@@ -192,8 +205,8 @@ pub(super) mod imp {
             // `cwd` does not. Not from the `/proc/<pid>` inode: for a
             // nondumpable process that reports root, which would pass our
             // own child off as another user's.
-            Err(e) if e.kind() == ErrorKind::PermissionDenied => match uids(&pid.to_string()) {
-                Ok(ids) if !ids.iter().any(|id| mine.contains(id)) => Probe::Foreign,
+            Err(e) if e.kind() == ErrorKind::PermissionDenied => match euid(&pid.to_string()) {
+                Ok(euid) if euid != mine => Probe::Foreign,
                 Err(e) if e.kind() == ErrorKind::NotFound => Probe::Gone,
                 _ => Probe::Opaque,
             },
@@ -201,19 +214,10 @@ pub(super) mod imp {
         }
     }
 
-    /// Real, effective, saved and filesystem uids of `/proc/<pid>`.
-    pub(in super::super) fn uids(pid: &str) -> io::Result<Vec<u32>> {
+    /// Effective uid of `/proc/<pid>`.
+    pub(in super::super) fn euid(pid: &str) -> io::Result<u32> {
         let status = std::fs::read_to_string(format!("/proc/{pid}/status"))?;
-        status
-            .lines()
-            .find_map(|l| l.strip_prefix("Uid:"))
-            .map(|ids| {
-                ids.split_whitespace()
-                    .filter_map(|n| n.parse().ok())
-                    .collect::<Vec<u32>>()
-            })
-            .filter(|ids| !ids.is_empty())
-            .ok_or_else(|| io::Error::from(ErrorKind::InvalidData))
+        super::status_euid(&status).ok_or_else(|| io::Error::from(ErrorKind::InvalidData))
     }
 }
 
