@@ -125,9 +125,26 @@ async fn giving_up_on_the_swap_does_not_let_the_new_generation_overtake() {
     pool.shutdown().await;
 }
 
+/// Wait until the mock generation journal holds `event` (bounded). The mock
+/// writes it when it reaches that point, so this is a synchronization point
+/// on the child's own progress, not a guess at how long that takes.
+async fn journal_has(journal: &std::path::Path, event: &str) {
+    for _ in 0..1000 {
+        if journal_of(journal).iter().any(|e| e == event) {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!(
+        "`{event}` never reached the journal: {:?}",
+        journal_of(journal)
+    );
+}
+
 /// #2561: one server's slow restart must not stall the others. The old
-/// generation of `slow` takes a long time to exit; a call for the unrelated,
-/// already-warm `fast` must not wait for it.
+/// generation of `slow` is held mid-exit on a gate file, and its `eof`
+/// journal line says its stop (and so the restart's wait for it) has begun;
+/// a call for the unrelated, already-warm `fast` must not wait for it.
 #[tokio::test]
 async fn a_slow_restart_of_one_server_does_not_block_another() {
     fn named(name: &str, args: &[&str]) -> McpServerEntry {
@@ -136,7 +153,11 @@ async fn a_slow_restart_of_one_server_does_not_block_another() {
             ..mock(args)
         }
     }
-    let slow_boot = named("slow", &["--exit-delay-ms", "1500"]);
+    let dir = tempfile::tempdir().unwrap();
+    let journal = dir.path().join("journal");
+    let gate = dir.path().join("gate");
+    let (j, g) = (journal.to_str().unwrap(), gate.to_str().unwrap());
+    let slow_boot = named("slow", &["--journal", j, "--exit-gate", g]);
     let pool = McpPool::new(
         vec![slow_boot.clone(), named("fast", &[])],
         SandboxPolicy::default(),
@@ -154,24 +175,65 @@ async fn a_slow_restart_of_one_server_does_not_block_another() {
     drop(pool.client("slow").await.expect("slow, first generation"));
     let fast = pool.client("fast").await.expect("fast, warm");
 
-    *slow_now.lock().unwrap() = named("slow", &[]);
+    *slow_now.lock().unwrap() = named("slow", &["--journal", j]);
     let restarting = tokio::spawn({
         let pool = pool.clone();
         async move { pool.client("slow").await.map(drop) }
     });
-    // Let the restart reach its wait for the old generation's exit.
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    // The old generation saw stdin close: the restart is now waiting for it.
+    journal_has(&journal, "eof").await;
+    assert!(!restarting.is_finished(), "restart must wait for the exit");
 
-    let patience = std::time::Duration::from_millis(500);
+    let patience = std::time::Duration::from_secs(5);
     let again = tokio::time::timeout(patience, pool.client("fast"))
         .await
         .expect("a warm client of another server must not wait for the restart")
         .expect("fast client");
     assert!(Arc::ptr_eq(&fast, &again));
+    assert!(
+        !restarting.is_finished(),
+        "the restart is still held by the old generation's exit"
+    );
 
+    std::fs::write(&gate, "").unwrap();
     restarting.await.unwrap().expect("slow, second generation");
+    assert_eq!(journal_of(&journal), ["start", "eof", "exit", "start"]);
     drop((fast, again));
     pool.shutdown().await;
+}
+
+/// A client still starting when the stop deadline hits is not in the pool
+/// yet, so the stop cannot reach it. When it finishes starting it must be
+/// refused and stopped, not left running behind a stopped agent.
+#[tokio::test]
+async fn a_client_that_finishes_starting_after_the_stop_deadline_is_stopped() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal = dir.path().join("journal");
+    let gate = dir.path().join("gate");
+    let (j, g) = (journal.to_str().unwrap(), gate.to_str().unwrap());
+    let pool = McpPool::new(
+        vec![mock(&["--journal", j, "--start-gate", g])],
+        SandboxPolicy::default(),
+        None,
+        None,
+    );
+    let starting = tokio::spawn({
+        let pool = pool.clone();
+        async move { pool.client("mock").await.map(drop) }
+    });
+    // Spawned, and held before it answers `initialize`: the slot is busy.
+    journal_has(&journal, "start").await;
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(300);
+    pool.shutdown_by(deadline).await;
+    assert!(!starting.is_finished(), "still starting at the deadline");
+
+    std::fs::write(&gate, "").unwrap();
+    assert!(
+        starting.await.unwrap().is_err(),
+        "a client finishing after the stop must be refused"
+    );
+    journal_has(&journal, "exit").await;
 }
 
 fn restricted(mut e: McpServerEntry, host: &str) -> McpServerEntry {

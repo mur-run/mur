@@ -17,12 +17,36 @@ fn main() {
     // exiting, like a browser server saving its login on the way out.
     let journal = value_of(&argv, "--journal");
     let exit_delay = value_of(&argv, "--exit-delay-ms").and_then(|ms| ms.parse().ok());
+    // `--start-gate <file>`: after `start`, wait for that file to exist before
+    // answering anything, so a test holds a client mid-start without a sleep.
+    // `--exit-gate <file>`: after stdin EOF, append `eof`, then wait for that
+    // file before exiting, so a test holds a generation mid-exit and knows
+    // (from `eof`) that its stop has begun.
+    let start_gate = value_of(&argv, "--start-gate");
+    let exit_gate = value_of(&argv, "--exit-gate");
     note(journal.as_deref(), "start");
+    wait_for_file(start_gate.as_deref());
     serve(extra.as_deref(), silent);
+    if exit_gate.is_some() {
+        note(journal.as_deref(), "eof");
+        wait_for_file(exit_gate.as_deref());
+    }
     if let Some(ms) = exit_delay {
         std::thread::sleep(std::time::Duration::from_millis(ms));
     }
     note(journal.as_deref(), "exit");
+}
+
+/// Block until `gate` exists (no-op without one). Bounded, so a failed test
+/// never leaves this process behind.
+fn wait_for_file(gate: Option<&str>) {
+    let Some(path) = gate else { return };
+    for _ in 0..3000 {
+        if std::path::Path::new(path).exists() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
 }
 
 /// The value following `flag` in `argv`.

@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use mur_common::agent::McpServerEntry;
 use tokio::sync::Mutex;
@@ -44,6 +45,11 @@ pub struct McpPool {
     /// never across an await on a server: one server's slow restart must not
     /// stall calls for the others (#2561).
     clients: Mutex<HashMap<String, Slot>>,
+    /// Set when the agent stops, before any slot is reaped. A client that was
+    /// still starting then (its slot busy, so the stop skipped it at the
+    /// deadline) must not fill its slot afterwards: it stops the process it
+    /// started and refuses the call (#2561).
+    stopped: AtomicBool,
     /// Retired clients still being stopped in the background (eviction or
     /// agent stop), and the stop deadline they must all meet once set.
     retiring: super::retire::Retiring,
@@ -64,6 +70,7 @@ impl McpPool {
             proxy,
             ssh,
             clients: Mutex::new(HashMap::new()),
+            stopped: AtomicBool::new(false),
             retiring: super::retire::Retiring::default(),
         })
     }
@@ -125,6 +132,9 @@ impl McpPool {
             .or_default()
             .clone();
         let mut guard = slot.lock().await;
+        // Checked under the slot lock, so a stop that began while this call
+        // waited for the slot is seen here.
+        self.refuse_if_stopped(server)?;
         match guard.as_ref() {
             Some((started, c)) if *started == entry => return Ok(c.clone()),
             Some(_) => {
@@ -174,7 +184,30 @@ impl McpPool {
 
         let shared = Arc::new(Mutex::new(client));
         *guard = Some((entry.clone(), shared.clone()));
+        // Checked after the fill, under the slot lock: a stop that began before
+        // this point set `stopped` before it tried this slot, so either it
+        // finds the client above or this check sees the flag. The stop could
+        // not wait for this slot past its deadline, so stop the process here.
+        if let Err(refused) = self.refuse_if_stopped(server) {
+            drop(shared);
+            if let Some((_, client)) = guard.take()
+                && let Ok(client) = Arc::try_unwrap(client)
+            {
+                let end = tokio::time::Instant::now() + MCP_STOP_SLICE;
+                let _ = client.into_inner().stop_by(end).await;
+            }
+            return Err(refused);
+        }
         Ok(shared)
+    }
+
+    fn refuse_if_stopped(&self, server: &str) -> Result<(), McpError> {
+        match self.stopped.load(Ordering::SeqCst) {
+            true => Err(McpError::Server(format!(
+                "MCP pool is stopped; not starting `{server}`"
+            ))),
+            false => Ok(()),
+        }
     }
 
     /// List tools exposed by `server`, spawning it if needed.
@@ -194,6 +227,9 @@ impl McpPool {
 
     /// [`shutdown`](Self::shutdown) inside the caller's slice of a stop.
     pub async fn shutdown_by(&self, deadline: tokio::time::Instant) {
+        // Before reaping: from here on, a client that fills its slot late is
+        // refused (see `stopped`).
+        self.stopped.store(true, Ordering::SeqCst);
         let slots: Vec<_> = self.clients.lock().await.drain().collect();
         self.retiring.begin_stop(deadline);
         for (name, slot) in slots {
