@@ -64,8 +64,14 @@ mod imp {
                 complete: false,
             };
         };
-        // SAFETY: getuid has no preconditions and cannot fail.
-        let uid = unsafe { libc::getuid() };
+        // Our own uid, read from procfs so no libc binding is needed. If even
+        // that is unreadable, nothing below can be trusted.
+        let Ok(uid) = std::fs::metadata("/proc/self").map(|m| m.uid()) else {
+            return Scan {
+                cwds: Vec::new(),
+                complete: false,
+            };
+        };
         let mut out = Scan {
             cwds: Vec::new(),
             complete: true,
