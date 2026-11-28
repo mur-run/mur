@@ -125,6 +125,55 @@ async fn giving_up_on_the_swap_does_not_let_the_new_generation_overtake() {
     pool.shutdown().await;
 }
 
+/// #2561: one server's slow restart must not stall the others. The old
+/// generation of `slow` takes a long time to exit; a call for the unrelated,
+/// already-warm `fast` must not wait for it.
+#[tokio::test]
+async fn a_slow_restart_of_one_server_does_not_block_another() {
+    fn named(name: &str, args: &[&str]) -> McpServerEntry {
+        McpServerEntry {
+            name: name.into(),
+            ..mock(args)
+        }
+    }
+    let slow_boot = named("slow", &["--exit-delay-ms", "1500"]);
+    let pool = McpPool::new(
+        vec![slow_boot.clone(), named("fast", &[])],
+        SandboxPolicy::default(),
+        None,
+        None,
+    );
+    let slow_now = Arc::new(Mutex::new(slow_boot));
+    let source = slow_now.clone();
+    pool.attach_live(Box::new(move |name| match name {
+        "slow" => Some(source.lock().unwrap().clone()),
+        "fast" => Some(named("fast", &[])),
+        _ => None,
+    }));
+
+    drop(pool.client("slow").await.expect("slow, first generation"));
+    let fast = pool.client("fast").await.expect("fast, warm");
+
+    *slow_now.lock().unwrap() = named("slow", &[]);
+    let restarting = tokio::spawn({
+        let pool = pool.clone();
+        async move { pool.client("slow").await.map(drop) }
+    });
+    // Let the restart reach its wait for the old generation's exit.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+    let patience = std::time::Duration::from_millis(500);
+    let again = tokio::time::timeout(patience, pool.client("fast"))
+        .await
+        .expect("a warm client of another server must not wait for the restart")
+        .expect("fast client");
+    assert!(Arc::ptr_eq(&fast, &again));
+
+    restarting.await.unwrap().expect("slow, second generation");
+    drop((fast, again));
+    pool.shutdown().await;
+}
+
 fn restricted(mut e: McpServerEntry, host: &str) -> McpServerEntry {
     e.network = Some(mur_common::agent::McpServerNetwork {
         mode: mur_common::agent::McpNetMode::Restricted,

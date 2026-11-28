@@ -20,6 +20,12 @@ pub type EntrySource = Box<dyn Fn(&str) -> Option<McpServerEntry> + Send + Sync>
 /// A warm client and the entry it was started from.
 type Warm = (McpServerEntry, Arc<Mutex<McpClient>>);
 
+/// One server's slot. Its lock is held while the server's old generation
+/// exits and the new one connects, so concurrent callers for the same server
+/// start one process between them (and share its client), while other
+/// servers' slots stay free (#2561).
+type Slot = Arc<Mutex<Option<Warm>>>;
+
 pub struct McpPool {
     /// The enabled servers at boot. Which servers exist never changes under a
     /// running agent (adding or removing one is a restart); their entries can.
@@ -33,8 +39,11 @@ pub struct McpPool {
     /// The ssh-agent proxy socket (and pinned git command) every stdio child
     /// receives. `None` when the proxy is not running.
     ssh: Option<crate::tools::bash_env::SshChild>,
-    /// Warm clients, each with the entry it was started from.
-    clients: Mutex<HashMap<String, Warm>>,
+    /// One slot per server, holding its warm client and the entry it was
+    /// started from. This map's lock is held only to find or add a slot,
+    /// never across an await on a server: one server's slow restart must not
+    /// stall calls for the others (#2561).
+    clients: Mutex<HashMap<String, Slot>>,
     /// Retired clients still being stopped in the background (eviction or
     /// agent stop), and the stop deadline they must all meet once set.
     retiring: super::retire::Retiring,
@@ -108,15 +117,22 @@ impl McpPool {
         let entry = self.current_entry(server).ok_or_else(|| {
             McpError::Server(format!("no MCP server named `{server}` on this agent"))
         })?;
-        let mut guard = self.clients.lock().await;
-        match guard.get(server) {
+        let slot = self
+            .clients
+            .lock()
+            .await
+            .entry(server.to_string())
+            .or_default()
+            .clone();
+        let mut guard = slot.lock().await;
+        match guard.as_ref() {
             Some((started, c)) if *started == entry => return Ok(c.clone()),
             Some(_) => {
                 tracing::info!(server = %server, "MCP entry changed; starting a new client generation");
                 // A generation before this one may still be exiting; its
                 // stop holds the exit lock the retirement below needs.
                 self.retiring.exited(server).await;
-                if let Some((_, old)) = guard.remove(server) {
+                if let Some((_, old)) = guard.take() {
                     // Held by an in-flight call: stopped in the background
                     // once that lets go; the turn does not wait (spec
                     // "Mid-run eviction"). Idle: stopped first, below.
@@ -157,7 +173,7 @@ impl McpPool {
         }
 
         let shared = Arc::new(Mutex::new(client));
-        guard.insert(server.to_string(), (entry.clone(), shared.clone()));
+        *guard = Some((entry.clone(), shared.clone()));
         Ok(shared)
     }
 
@@ -178,10 +194,18 @@ impl McpPool {
 
     /// [`shutdown`](Self::shutdown) inside the caller's slice of a stop.
     pub async fn shutdown_by(&self, deadline: tokio::time::Instant) {
-        let warm: Vec<_> = self.clients.lock().await.drain().collect();
+        let slots: Vec<_> = self.clients.lock().await.drain().collect();
         self.retiring.begin_stop(deadline);
-        for (name, (_, c)) in warm {
-            self.retiring.retire(name, c);
+        for (name, slot) in slots {
+            // A slot is busy while its server restarts; wait for that, but
+            // not past the stop deadline.
+            let Ok(mut warm) = tokio::time::timeout_at(deadline, slot.lock()).await else {
+                tracing::warn!(server = %name, "MCP server still starting at the stop deadline");
+                continue;
+            };
+            if let Some((_, c)) = warm.take() {
+                self.retiring.retire(name, c);
+            }
         }
         self.retiring.join(deadline).await;
     }
