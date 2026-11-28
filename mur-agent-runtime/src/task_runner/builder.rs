@@ -110,7 +110,7 @@ impl TaskRunner {
             session_cwd: None,
             turn_tracks: Mutex::new(HashMap::new()),
             track_roots: Default::default(),
-            reviewer_registry: None,
+            reviewer_registry: Default::default(),
             refused_cwd: Mutex::new(HashMap::new()),
             mcp_notices: Mutex::new(HashMap::new()),
             partial_ledgers: Mutex::new(HashMap::new()),
@@ -378,12 +378,17 @@ impl TaskRunner {
         self
     }
 
-    /// Remember reviewer-eligible calls by `hitl_id` for the shadow reviewer.
+    /// What `hitl/shadow_verdict` reads (spec §9). Shared with the gate.
+    pub fn reviewer_registry(&self) -> Arc<crate::hitl::reviewer_registry::ReviewerRegistry> {
+        self.reviewer_registry.clone()
+    }
+
+    /// Swap in a registry the caller also holds (tests).
     pub fn with_reviewer_registry(
         mut self,
         r: Arc<crate::hitl::reviewer_registry::ReviewerRegistry>,
     ) -> Self {
-        self.reviewer_registry = Some(r);
+        self.reviewer_registry = r;
         self
     }
 

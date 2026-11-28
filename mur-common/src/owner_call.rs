@@ -44,7 +44,7 @@ const DOMAIN: &[u8] = b"mur-owner-call-v1\0";
 /// Not here, on purpose: peer-facing methods `accepts_from` already governs
 /// (`message/send`, `agent/card`, `skills/get`, `channel/delegate`,
 /// `channel/consult`); methods with their own credential (`tool/hitl_respond`,
-/// `egress/grant`: the approval token; `shim/hello`: the shim ticket); and
+/// `egress/grant`, `hitl/shadow_verdict`: the approval token; `shim/hello`: the shim ticket); and
 /// `tools/*`, which is self-only — not even the owner runs an agent's tools
 /// over its socket.
 pub const OWNER_METHODS: &[&str] = &[

@@ -20,6 +20,10 @@ use mur_common::identity::AgentIdentity;
 use super::integrity::{self, IntegrityError};
 use super::remembered::{LiveDecision, live_decisions};
 
+#[path = "shadow_store.rs"]
+mod shadow_store;
+pub use shadow_store::SHADOW_KEY_PREFIX;
+
 /// The `step_or_call_id` slot of every chat-gate hash. A per-call id would
 /// make every hash unique and the memory useless; a constant makes "the same
 /// tool with the same input" the unit the user actually decided about.

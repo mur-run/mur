@@ -305,11 +305,24 @@ pub(super) fn build_dispatcher(
     );
     d.register(
         mur_common::hitl::HITL_FORGET_METHOD,
-        Box::new(crate::protocol::methods::hitl_memory::HitlForgetHandler::new(decisions)),
+        Box::new(crate::protocol::methods::hitl_memory::HitlForgetHandler::new(decisions.clone())),
     );
     d.register(
         mur_common::hitl::HITL_PENDING_METHOD,
         Box::new(crate::protocol::methods::hitl_pending::HitlPendingHandler::new(runner.parking())),
+    );
+    // Reviewer spec §9: audit-only shadow verdicts. Same store (channel, key,
+    // key version) as the gate, so the note verifies; same registry the gate
+    // fills, so a verdict can only describe a call the runtime marked.
+    d.register(
+        mur_common::hitl::HITL_SHADOW_VERDICT_METHOD,
+        Box::new(
+            crate::protocol::methods::hitl_shadow::HitlShadowHandler::new(
+                decisions,
+                runner.reviewer_registry(),
+                approval_authority.clone(),
+            ),
+        ),
     );
     d
 }

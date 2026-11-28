@@ -385,8 +385,8 @@ pub struct TaskRunner {
     turn_tracks: Mutex<HashMap<String, turn_track::OpenTrack>>,
     /// Canonical roots of the open tracks, readable by the gate.
     track_roots: TrackRoots,
-    /// Reviewer-eligible calls by `hitl_id`; `None` = no shadow reviewer.
-    reviewer_registry: Option<Arc<crate::hitl::reviewer_registry::ReviewerRegistry>>,
+    /// Reviewer-eligible calls by `hitl_id`, shared with `hitl/shadow_verdict`.
+    reviewer_registry: Arc<crate::hitl::reviewer_registry::ReviewerRegistry>,
     /// Turns whose caller-supplied cwd was refused, with why. Read by the
     /// system prompt (so the model knows it is NOT in the user's project) and
     /// by the reply footer (so the user sees the command that fixes it).
