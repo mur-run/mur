@@ -109,6 +109,8 @@ impl TaskRunner {
             channel_conversations: None,
             session_cwd: None,
             turn_tracks: Mutex::new(HashMap::new()),
+            track_roots: Default::default(),
+            reviewer_registry: None,
             refused_cwd: Mutex::new(HashMap::new()),
             mcp_notices: Mutex::new(HashMap::new()),
             partial_ledgers: Mutex::new(HashMap::new()),
@@ -373,6 +375,15 @@ impl TaskRunner {
 
     pub fn with_pending_approvals(mut self, pa: HitlApprovals) -> Self {
         self.pending_approvals = Some(pa);
+        self
+    }
+
+    /// Remember reviewer-eligible calls by `hitl_id` for the shadow reviewer.
+    pub fn with_reviewer_registry(
+        mut self,
+        r: Arc<crate::hitl::reviewer_registry::ReviewerRegistry>,
+    ) -> Self {
+        self.reviewer_registry = Some(r);
         self
     }
 

@@ -109,6 +109,12 @@ impl TaskRunner {
                 },
             );
         }
+        if let Ok(root) = mur_track::turn::canonicalize(track.path()) {
+            self.track_roots
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(turn.to_string(), root);
+        }
         self.turn_tracks
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -159,6 +165,10 @@ impl TaskRunner {
     }
 
     pub(super) fn take_turn_track(&self, turn: &str) -> Option<OpenTrack> {
+        self.track_roots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(turn);
         self.turn_tracks
             .lock()
             .unwrap_or_else(|e| e.into_inner())

@@ -16,6 +16,7 @@ mod denial_escalation;
 mod headless;
 pub(crate) mod hook_gate;
 mod intent_raise;
+mod reviewer_eligibility;
 mod startup_waiver;
 
 use std::collections::HashMap;
@@ -69,6 +70,12 @@ pub struct GuardedToolCall {
     /// This boot's `--no-hitl`, if an accepted startup override asked for it.
     /// Applied after the decision store — see `guarded/startup_waiver.rs`.
     pub(crate) startup_waiver: Option<mur_common::hitl::startup_waiver::StartupWaiver>,
+    /// Open track roots by turn, for the reviewer's eligibility. Empty where
+    /// no track exists (the MCP server), so nothing there is eligible.
+    pub(crate) track_roots: crate::task_runner::TrackRoots,
+    pub(crate) session_cwd: Option<crate::tools::fs_policy::SessionCwd>,
+    /// Where eligible calls are remembered for the shadow reviewer.
+    pub(crate) reviewer_registry: Option<Arc<crate::hitl::reviewer_registry::ReviewerRegistry>>,
 }
 
 /// D2 / D2b: with the B1 sandbox not enforcing, the agent can read its own
@@ -166,6 +173,7 @@ impl GuardedToolCall {
         let raised = self.raises(task_id, calls).await;
         let (out, step_ids) = self.gate_response_inner(task_id, calls, &raised).await;
         self.arm_denial_escalation(task_id, calls, &raised, &out);
+        self.arm_reviewer_hold(task_id, &out);
         (out, step_ids)
     }
 
@@ -237,6 +245,16 @@ impl GuardedToolCall {
                 ),
             );
             p.one_shot = one_shot;
+            p.static_risk =
+                mur_common::hitl::tool_tier::classify(&call.tool_name, Some(&call.input));
+            let final_risk = p.risk.map_or(p.static_risk, |r| r.max(p.static_risk));
+            let facts = reviewer_eligibility::ConversationFacts {
+                hook_asked: hook_asks,
+                intent_raised: lift.is_some(),
+                explicit_ask_rule: p.origin.explicit,
+                denial_held: self.denial_ledger.reviewer_held(task_id),
+            };
+            p.reviewer = self.reviewer_call(task_id, call, p.static_risk, final_risk, &facts);
             pending.push(p);
         }
         // #2085: a caller that cannot approve is refused only AFTER the
@@ -280,6 +298,7 @@ impl GuardedToolCall {
             shim_trust: self.shim_trust.as_ref(),
             remember,
             parking: None,
+            reviewer_registry: self.reviewer_registry.as_deref(),
         };
         let (settled, ask) = gate.recall(pending).await;
         out.extend(settled);

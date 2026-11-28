@@ -29,6 +29,11 @@ struct Inner {
     open: HashMap<String, Vec<String>>,
     /// Insertion order of `open`'s keys, for eviction.
     order: VecDeque<String>,
+    /// Turns whose conversation has a human deny nobody has since answered
+    /// with an approval. Inherited like `open`; the reviewer (spec §4 rule 5)
+    /// never sees a call while this is set. Oldest first, capped at
+    /// [`MAX_TURNS`] like `open`.
+    held: VecDeque<String>,
 }
 
 /// Shared between the runner (turn start) and the gate (arm / read / clear).
@@ -44,6 +49,11 @@ impl DenialLedger {
     pub(crate) fn begin_turn(&self, turn: &str, parent: Option<&str>) {
         let mut g = self.lock();
         let inherited = parent.and_then(|p| g.open.get(p).cloned());
+        if parent.is_some_and(|p| g.held.iter().any(|h| h == p)) {
+            hold(&mut g, turn);
+        } else {
+            g.held.retain(|h| h != turn);
+        }
         match inherited {
             Some(hashes) if !hashes.is_empty() => put(&mut g, turn, hashes),
             _ => {
@@ -62,6 +72,22 @@ impl DenialLedger {
         put(&mut g, turn, hashes);
     }
 
+    /// A human denied a call in `turn`: its conversation is off the reviewer's
+    /// path until a human approves something (spec §4 rule 5).
+    pub(crate) fn hold_reviewer(&self, turn: &str) {
+        hold(&mut self.lock(), turn);
+    }
+
+    /// A human approved a call in `turn`: the hold ends for this and later turns.
+    pub(crate) fn release_reviewer(&self, turn: &str) {
+        self.lock().held.retain(|h| h != turn);
+    }
+
+    /// Is the reviewer held off `turn`?
+    pub(crate) fn reviewer_held(&self, turn: &str) -> bool {
+        self.lock().held.iter().any(|h| h == turn)
+    }
+
     /// The records open in `turn`.
     pub(crate) fn open(&self, turn: &str) -> Vec<String> {
         self.lock().open.get(turn).cloned().unwrap_or_default()
@@ -74,6 +100,15 @@ impl DenialLedger {
         if let Some(hashes) = g.open.get_mut(turn) {
             hashes.retain(|h| !cleared.contains(h));
         }
+    }
+}
+
+fn hold(g: &mut Inner, turn: &str) {
+    if !g.held.iter().any(|h| h == turn) {
+        g.held.push_back(turn.to_string());
+    }
+    while g.held.len() > MAX_TURNS {
+        g.held.pop_front();
     }
 }
 
@@ -112,6 +147,34 @@ mod tests {
         l.clear("t2", &["h".into()]);
         l.begin_turn("t3", Some("t2"));
         assert!(l.open("t3").is_empty());
+    }
+
+    #[test]
+    fn the_reviewer_hold_is_inherited_cleared_and_never_crosses_conversations() {
+        let l = DenialLedger::default();
+        l.hold_reviewer("t1");
+        l.begin_turn("t2", Some("t1"));
+        l.begin_turn("x1", None);
+        assert!(l.reviewer_held("t1"));
+        assert!(l.reviewer_held("t2"), "a child turn inherits the hold");
+        assert!(!l.reviewer_held("x1"), "a new conversation starts free");
+        l.release_reviewer("t2");
+        l.begin_turn("t3", Some("t2"));
+        assert!(!l.reviewer_held("t3"), "a release is inherited too");
+        assert!(
+            l.reviewer_held("t1"),
+            "the parent's own record is untouched"
+        );
+    }
+
+    #[test]
+    fn the_reviewer_hold_is_bounded() {
+        let l = DenialLedger::default();
+        for i in 0..=MAX_TURNS {
+            l.hold_reviewer(&format!("t{i}"));
+        }
+        assert!(!l.reviewer_held("t0"), "oldest hold evicted");
+        assert!(l.reviewer_held(&format!("t{MAX_TURNS}")));
     }
 
     #[test]

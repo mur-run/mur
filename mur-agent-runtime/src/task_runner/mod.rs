@@ -204,6 +204,10 @@ const DEFAULT_CONV_BUDGET_TOKENS: u64 = 8_000;
 /// a murmur TUI with a human watching.
 pub(crate) type ApprovalSink = (tokio::sync::mpsc::Sender<serde_json::Value>, bool);
 
+/// Turn id → canonical root of that turn's open track. The reviewer's
+/// eligibility is judged against it (spec §4 rule 6); absent = no track.
+pub(crate) type TrackRoots = Arc<Mutex<HashMap<String, std::path::PathBuf>>>;
+
 /// Task ids whose tool approvals must not be remembered (#1783).
 pub(crate) type OneShotApprovals = Arc<tokio::sync::Mutex<std::collections::HashSet<String>>>;
 
@@ -379,6 +383,10 @@ pub struct TaskRunner {
     /// the prompt is assembled, closed by `settle_turn` — or swept by the
     /// run wrapper when the turn ends any other way.
     turn_tracks: Mutex<HashMap<String, turn_track::OpenTrack>>,
+    /// Canonical roots of the open tracks, readable by the gate.
+    track_roots: TrackRoots,
+    /// Reviewer-eligible calls by `hitl_id`; `None` = no shadow reviewer.
+    reviewer_registry: Option<Arc<crate::hitl::reviewer_registry::ReviewerRegistry>>,
     /// Turns whose caller-supplied cwd was refused, with why. Read by the
     /// system prompt (so the model knows it is NOT in the user's project) and
     /// by the reply footer (so the user sees the command that fixes it).

@@ -278,6 +278,9 @@ impl TaskRunner {
             telemetry: self.telemetry.clone(),
             intent: self.intent.clone(),
             hooks: self.hook_gate(),
+            track_roots: self.track_roots.clone(),
+            session_cwd: self.session_cwd.as_ref().map(|(c, _)| c.clone()),
+            reviewer_registry: self.reviewer_registry.clone(),
         }
     }
 

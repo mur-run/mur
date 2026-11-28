@@ -106,6 +106,7 @@ async fn rig_with(trust: crate::hitl::shim_ticket::ShimTrust) -> Rig {
             remember: true,
             shim_trust: Some(&gate_trust),
             parking: None,
+            reviewer_registry: None,
         };
         gate.resolve(vec![PendingCall {
             call_id: "c1".into(),
@@ -116,6 +117,8 @@ async fn rig_with(trust: crate::hitl::shim_ticket::ShimTrust) -> Rig {
             risk: None,
             one_shot: false,
             origin: Default::default(),
+            static_risk: mur_common::hitl::RiskTier::Destructive,
+            reviewer: None,
         }])
         .await
     });

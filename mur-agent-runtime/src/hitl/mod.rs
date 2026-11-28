@@ -8,6 +8,7 @@ pub mod integrity;
 pub mod intent;
 pub mod parked;
 pub mod remembered;
+pub mod reviewer_registry;
 pub mod shim_ticket;
 pub mod ssh;
 pub mod ssh_gate;
