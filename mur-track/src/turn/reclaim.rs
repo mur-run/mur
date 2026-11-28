@@ -12,7 +12,9 @@
 //! grace period. A track another live process still owns is never touched —
 //! that is how a concurrent session on the same project stays safe.
 //! Neither is a track some live process is standing in (its working
-//! directory is inside it), whatever the files say (#2639).
+//! directory is inside it), whatever the files say (#2639). That check is
+//! best-effort: see `occupied` for what it cannot see and why an
+//! unreadable process table keeps every track.
 //!
 //! Reclaiming saves the track's whole diff as a patch first and removes the
 //! worktree only when that write succeeded, so the only copy of a turn's
@@ -123,8 +125,8 @@ pub fn stale_tracks(project: &Path, grace: Duration) -> Result<Vec<StaleTrack>> 
         }
     }
     if !out.is_empty() {
-        let cwds = super::occupied::process_cwds();
-        out.retain(|t| !super::occupied::is_occupied(&t.path, &cwds));
+        let scan = super::occupied::scan();
+        out.retain(|t| !super::occupied::shields(&t.path, &scan));
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(out)
@@ -244,6 +246,17 @@ fn judge_incomplete(git_dir: &Path, now: SystemTime, grace: Duration) -> Option<
 /// reserved instead. Returns the path actually written.
 pub fn reclaim(project: &Path, track: &StaleTrack, patch: &Path) -> Result<PathBuf> {
     let patch = save_patch(track, patch)?;
+    // `stale_tracks` may have run a while ago; look again right before the
+    // delete so a process that has since entered the track keeps it. The
+    // saved patch is dropped: nothing was reclaimed.
+    if super::occupied::shields(&track.path, &super::occupied::scan()) {
+        let _ = std::fs::remove_file(&patch);
+        let _ = std::fs::remove_file(deleted_list(&patch));
+        anyhow::bail!(
+            "{} is in use by a live process (or the process list could not be read); kept",
+            track.path.display()
+        );
+    }
     let removed = run_git(
         project,
         &["worktree", "remove", "--force", "--force"],

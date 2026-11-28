@@ -445,10 +445,23 @@ impl Occupant {
             .current_dir(dir)
             .spawn()
             .unwrap();
-        // The child's cwd is set before exec, but give the OS a beat to
-        // report the new process.
-        std::thread::sleep(Duration::from_millis(200));
-        Self(child)
+        let me = Self(child);
+        // Poll until the OS reports the child inside `dir`, bounded.
+        let want = std::fs::canonicalize(dir).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !super::occupied::scan()
+            .cwds
+            .iter()
+            .any(|c| c.starts_with(&want))
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "child never showed up in {}",
+                dir.display()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        me
     }
 }
 
@@ -497,4 +510,40 @@ fn occupant_of_a_prefix_named_sibling_does_not_shield() {
     let stale = stale_tracks(&p, Duration::ZERO).unwrap();
     assert_eq!(stale.len(), 1);
     assert_eq!(stale[0].name, "turn-a");
+}
+
+/// An incomplete scan keeps everything: when the process table cannot be
+/// read we cannot say nobody is inside.
+#[test]
+fn incomplete_scan_shields_every_track() {
+    let (_td, p) = repo();
+    let t = TurnTrack::create(&p, "turn-x", TreeClone::Copy).unwrap();
+    let blind = super::occupied::Scan {
+        cwds: Vec::new(),
+        complete: false,
+    };
+    assert!(super::occupied::shields(t.path(), &blind));
+    let sighted = super::occupied::Scan {
+        cwds: Vec::new(),
+        complete: true,
+    };
+    assert!(!super::occupied::shields(t.path(), &sighted));
+}
+
+/// `reclaim` rescans before deleting: a process that entered after
+/// `stale_tracks` ran keeps the track and no patch is left behind.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn reclaim_refuses_a_track_entered_after_the_sweep() {
+    let (_td, p) = repo();
+    let t = TurnTrack::create(&p, "turn-late", TreeClone::Copy).unwrap();
+    set_owner(&t, &format!("{{\"pid\":{DEAD_PID}}}"));
+    let stale = stale_tracks(&p, Duration::ZERO).unwrap();
+    assert_eq!(stale.len(), 1);
+    let _occupant = Occupant::spawn(t.path());
+    let patch = p.join("late.patch");
+    let err = reclaim(&p, &stale[0], &patch).unwrap_err();
+    assert!(format!("{err:#}").contains("kept"), "{err:#}");
+    assert!(t.path().exists());
+    assert!(!patch.exists() && !deleted_list(&patch).exists());
 }
