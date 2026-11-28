@@ -26,11 +26,12 @@ fn opaque_process_of_ours_makes_the_scan_incomplete() {
     assert!(!shields(&t, &lenient));
 }
 
-/// Another user's process, or one that has exited, is no reason to keep.
+/// Another user's process, one that has exited, or one whose directory a
+/// policy hid from us is no reason to keep.
 #[test]
-fn foreign_and_gone_processes_are_skipped() {
+fn foreign_gone_and_hidden_processes_are_skipped() {
     let (_td, t) = track();
-    let scan = classify([Probe::Foreign, Probe::Gone], false);
+    let scan = classify([Probe::Foreign, Probe::Gone, Probe::Hidden], false);
     assert!(scan.complete);
     assert!(!shields(&t, &scan));
 }
@@ -181,5 +182,89 @@ mod linux {
         }
         assert!(shields(&t, &classify([probe], false)));
         assert!(shields(&t, &super::super::occupied::scan()));
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod macos {
+    use super::super::occupied::{Probe, imp};
+
+    fn mine() -> [libc::uid_t; 3] {
+        imp::uids(std::process::id() as libc::pid_t).unwrap()
+    }
+
+    #[test]
+    fn own_uids_are_read_from_bsdinfo() {
+        // SAFETY: plain getters.
+        let (uid, euid) = unsafe { (libc::getuid(), libc::geteuid()) };
+        let ids = mine();
+        assert!(ids.contains(&uid) && ids.contains(&euid), "{ids:?}");
+    }
+
+    fn denied() -> std::io::Result<()> {
+        Err(std::io::Error::from_raw_os_error(libc::EPERM))
+    }
+
+    fn exited() -> std::io::Error {
+        std::io::Error::from_raw_os_error(libc::ESRCH)
+    }
+
+    /// A process of ours that answers the task-info query was refused only
+    /// by a policy on its directory (a sandboxed scanner, #2642): skipped.
+    #[test]
+    fn readable_process_of_ours_is_hidden() {
+        assert_eq!(imp::judge(Ok(501), &[501], || Ok(())), Probe::Hidden);
+        let me = std::process::id() as libc::pid_t;
+        assert_eq!(imp::refused(me, &mine()), Probe::Hidden);
+    }
+
+    /// A process of ours that refuses the task-info query too might be
+    /// anywhere, so it must never be skipped.
+    #[test]
+    fn unreadable_process_of_ours_is_opaque() {
+        assert_eq!(imp::judge(Ok(501), &[501], denied), Probe::Opaque);
+    }
+
+    /// No owner, no verdict: the scan fails closed.
+    #[test]
+    fn unknown_owner_is_opaque() {
+        let owner = Err(std::io::Error::from_raw_os_error(libc::EPERM));
+        assert_eq!(imp::judge(owner, &[501], || Ok(())), Probe::Opaque);
+    }
+
+    /// The effective uid decides: `login` keeps our real uid but runs as
+    /// root, and the task-info question is never asked of a stranger.
+    #[test]
+    fn foreign_effective_uid_is_foreign() {
+        let probe = imp::judge(Ok(0), &[501, 501, 501], || unreachable!());
+        assert_eq!(probe, Probe::Foreign);
+    }
+
+    #[test]
+    fn exit_during_either_query_is_gone() {
+        assert_eq!(imp::judge(Err(exited()), &[501], || Ok(())), Probe::Gone);
+        assert_eq!(imp::judge(Ok(501), &[501], || Err(exited())), Probe::Gone);
+    }
+
+    /// pid 1 runs as root, so a refusal from it is a stranger's.
+    #[test]
+    fn refusing_process_of_another_user_is_foreign() {
+        // SAFETY: plain getter.
+        if unsafe { libc::geteuid() } == 0 {
+            return; // as root, pid 1's uid is ours
+        }
+        assert_eq!(imp::refused(1, &mine()), Probe::Foreign);
+    }
+
+    #[test]
+    fn refusing_process_that_exited_is_gone() {
+        // SAFETY: the child exits at once; we reap it before probing.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork failed");
+        if pid == 0 {
+            unsafe { libc::_exit(0) };
+        }
+        unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
+        assert_eq!(imp::refused(pid, &mine()), Probe::Gone);
     }
 }

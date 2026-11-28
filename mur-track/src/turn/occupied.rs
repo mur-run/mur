@@ -17,14 +17,28 @@
 //!   the scan *incomplete*: a child of ours can make itself opaque (Linux
 //!   `prctl(PR_SET_DUMPABLE, 0)`, a credential-changing exec) without
 //!   leaving the track, so a refusal proves nothing about where it is.
+//! - macOS splits the refusal further, because a sandboxed scanner (the
+//!   runtime's own sweep runs in one) is refused for reasons no uid check
+//!   gives. "Another user" means the *effective* uid is not ours: a setuid
+//!   program like `login` keeps our real uid and is still refused by the
+//!   kernel's uid check. A process that runs as us and answers
+//!   `PROC_PIDTASKINFO` (which passes the same uid check) but not its
+//!   working directory was refused by a policy on that directory, which
+//!   then is one we cannot read, so not inside a track we could delete; it
+//!   is skipped too. Two edges remain, both narrow: a setuid program of
+//!   ours sitting in a track with no same-uid descendant there, and a
+//!   track entered through a firmlink or symlink path the policy denies.
 //! - Any other failure to inspect (an unreadable `/proc`, an error while
 //!   listing it, an unexpected error) also makes the scan incomplete.
 //! - An incomplete scan shields every track: when we cannot tell, we keep.
 //!   The price is that one opaque process of ours stops all reclamation
 //!   until it exits. Telling it apart from an occupant needs the creator of
 //!   the track to take part, which this check does not have.
-//! - macOS does not read the owner of a refusing process yet: `EPERM` is
-//!   skipped as another user's, as it was before the Linux check tightened.
+//! - The owner comes from a query the OS answers when the working
+//!   directory one refuses: `/proc/<pid>/status` on Linux,
+//!   `PROC_PIDT_SHORTBSDINFO` on macOS. The refusal itself is never taken
+//!   as proof of a stranger: on macOS a sandbox policy can refuse our own
+//!   processes too.
 //! - A process can still enter a track between the scan and the removal.
 //!   [`super::reclaim::reclaim`] rescans right before it deletes, which
 //!   narrows that window to a few syscalls; it cannot close it, for the same
@@ -47,9 +61,9 @@ pub(super) struct Scan {
 
 /// What inspecting one process (or one entry of the process list) gave.
 #[derive(Debug, PartialEq)]
-// Only Linux reads a refusing process's owner, and some platforms list no
-// processes at all; the classification is shared regardless.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+// Some platforms list no processes at all; the classification is shared
+// regardless.
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
 pub(super) enum Probe {
     /// Its working directory.
     Cwd(PathBuf),
@@ -57,6 +71,10 @@ pub(super) enum Probe {
     Gone,
     /// Refused, and it runs as another user.
     Foreign,
+    /// Refused, runs as us, but its other details are readable: a policy
+    /// hid its directory, which then is not one we could delete.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    Hidden,
     /// Refused, and it runs as us — or we could not tell whose it is.
     Opaque,
     /// The process list or the process could not be read.
@@ -78,7 +96,7 @@ pub(super) fn classify(probes: impl IntoIterator<Item = Probe>, lenient: bool) -
     for p in probes {
         match p {
             Probe::Cwd(c) => out.cwds.push(c),
-            Probe::Gone | Probe::Foreign => {}
+            Probe::Gone | Probe::Foreign | Probe::Hidden => {}
             Probe::Opaque if lenient => {}
             Probe::Opaque | Probe::Failed => out.complete = false,
         }
@@ -200,7 +218,7 @@ pub(super) mod imp {
 }
 
 #[cfg(target_os = "macos")]
-mod imp {
+pub(super) mod imp {
     use super::Probe;
     use std::ffi::CStr;
     use std::os::unix::ffi::OsStrExt;
@@ -211,12 +229,12 @@ mod imp {
     const PID_SLACK: usize = 64;
 
     pub(super) fn probes(me: u32) -> Vec<Probe> {
-        let Some(pids) = pids() else {
+        let (Some(pids), Ok(mine)) = (pids(), uids(me as libc::pid_t)) else {
             return vec![Probe::Failed];
         };
         pids.into_iter()
             .filter(|&p| p > 0 && p as u32 != me)
-            .map(cwd_of)
+            .map(|p| cwd_of(p, &mine))
             .collect()
     }
 
@@ -237,9 +255,8 @@ mod imp {
         Some(buf)
     }
 
-    /// `EPERM` is taken as another user's process; see the module doc for
-    /// why that is a known gap here.
-    fn cwd_of(pid: libc::pid_t) -> Probe {
+    /// Inspect `pid`; `mine` are our own uids.
+    fn cwd_of(pid: libc::pid_t, mine: &[libc::uid_t]) -> Probe {
         // SAFETY: an all-zero proc_vnodepathinfo is a valid value.
         let mut info: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
         let size = size_of::<libc::proc_vnodepathinfo>() as libc::c_int;
@@ -256,7 +273,7 @@ mod imp {
         if got != size {
             return match std::io::Error::last_os_error().raw_os_error() {
                 Some(libc::ESRCH) => Probe::Gone,
-                Some(libc::EPERM) => Probe::Foreign,
+                Some(libc::EPERM) => refused(pid, mine),
                 _ => Probe::Failed,
             };
         }
@@ -272,6 +289,91 @@ mod imp {
             [] => Probe::Gone,
             p => Probe::Cwd(PathBuf::from(std::ffi::OsStr::from_bytes(p))),
         }
+    }
+
+    /// Classify a process whose working directory was refused to us. A
+    /// sandbox can refuse our own processes, so `EPERM` alone proves
+    /// nothing; see the module docs for the rule.
+    pub(in super::super) fn refused(pid: libc::pid_t, mine: &[libc::uid_t]) -> Probe {
+        judge(uids(pid).map(|[euid, ..]| euid), mine, || task_info(pid))
+    }
+
+    /// The refusal rule on its own, fed the owner query's result and a way
+    /// to ask the task-info question, so tests can drive every branch.
+    pub(in super::super) fn judge(
+        euid: std::io::Result<libc::uid_t>,
+        mine: &[libc::uid_t],
+        task_info: impl FnOnce() -> std::io::Result<()>,
+    ) -> Probe {
+        let gone = |e: &std::io::Error| e.raw_os_error() == Some(libc::ESRCH);
+        match euid {
+            Err(e) if gone(&e) => Probe::Gone,
+            Err(_) => Probe::Opaque,
+            Ok(euid) if !mine.contains(&euid) => Probe::Foreign,
+            Ok(_) => match task_info() {
+                Ok(()) => Probe::Hidden,
+                Err(e) if gone(&e) => Probe::Gone,
+                Err(_) => Probe::Opaque,
+            },
+        }
+    }
+
+    /// Does `pid` answer `PROC_PIDTASKINFO`? That flavor passes the same
+    /// uid check as the working-directory one, so an answer means only a
+    /// policy on the directory stood in the way.
+    pub(in super::super) fn task_info(pid: libc::pid_t) -> std::io::Result<()> {
+        // SAFETY: an all-zero proc_taskinfo is a valid value.
+        let mut info: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
+        let size = size_of::<libc::proc_taskinfo>() as libc::c_int;
+        // SAFETY: `info` is `size` writable bytes of the flavor's struct.
+        let got = unsafe {
+            libc::proc_pidinfo(pid, libc::PROC_PIDTASKINFO, 0, (&raw mut info).cast(), size)
+        };
+        if got != size {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// `PROC_PIDT_SHORTBSDINFO` from `<sys/proc_info.h>`. Not in the `libc`
+    /// release this workspace locks, so declared here; unlike
+    /// `PROC_PIDTBSDINFO`, the kernel answers it for other users' processes.
+    const PROC_PIDT_SHORTBSDINFO: libc::c_int = 13;
+
+    /// `struct proc_bsdshortinfo` from `<sys/proc_info.h>`.
+    #[repr(C)]
+    struct ProcBsdShortInfo {
+        pid: u32,
+        ppid: u32,
+        pgid: u32,
+        status: u32,
+        comm: [libc::c_char; 16],
+        flags: u32,
+        uid: libc::uid_t,
+        gid: libc::gid_t,
+        ruid: libc::uid_t,
+        rgid: libc::gid_t,
+        svuid: libc::uid_t,
+        svgid: libc::gid_t,
+        rfu: u32,
+    }
+
+    const _: () = assert!(size_of::<ProcBsdShortInfo>() == 64);
+
+    /// Effective, real and saved uids of `pid`.
+    pub(in super::super) fn uids(pid: libc::pid_t) -> std::io::Result<[libc::uid_t; 3]> {
+        // SAFETY: the struct is plain integers; all-zero is a valid value.
+        let mut info: ProcBsdShortInfo = unsafe { std::mem::zeroed() };
+        let size = size_of::<ProcBsdShortInfo>() as libc::c_int;
+        // SAFETY: `info` is `size` writable bytes laid out as the flavor's
+        // struct.
+        let got = unsafe {
+            libc::proc_pidinfo(pid, PROC_PIDT_SHORTBSDINFO, 0, (&raw mut info).cast(), size)
+        };
+        if got != size {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok([info.uid, info.ruid, info.svuid])
     }
 }
 
