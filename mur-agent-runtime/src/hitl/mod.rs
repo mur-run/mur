@@ -17,14 +17,16 @@ pub use ssh::ssh_action_hash;
 
 #[cfg(test)]
 mod store_integrity_tests;
+#[cfg(test)]
+mod surface_gate_tests;
 
 /// Decision returned by the Hub (or any HITL responder) for a pending approval.
 #[derive(Debug, Clone)]
 pub struct HitlDecision {
     pub allow: bool,
     pub reason: Option<String>,
-    /// Which surface answered ("hub", "cli", "ios"); `None` when the responder
-    /// did not say, recorded as "unknown" — never guessed.
+    /// Which surface answered (see [`mur_common::hitl::surface`]); `None` when
+    /// the responder did not say, recorded as `UNKNOWN_SURFACE` — never guessed.
     pub surface: Option<String>,
     /// #2085: refused only because nobody who can answer is attached and
     /// nothing is remembered — "needs a human", not "a human said no". Always
