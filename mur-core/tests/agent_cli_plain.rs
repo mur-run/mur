@@ -178,18 +178,50 @@ models:
     provider: openai
     model: sub-model
     billing: subscription
+  alt:
+    provider: openai
+    model: alt-model
+    input_cost_per_1k: 0.001
+    output_cost_per_1k: 0.002
 "#;
 
+/// Tokens each turn reports on the input side and again on the output side.
+/// The footers below derive from it: a turn is `2 * TOKENS_PER_SIDE` tokens,
+/// so `metered` costs `1000/1000 * 0.003 + 1000/1000 * 0.015 = $0.018` and
+/// `alt` costs `1000/1000 * 0.001 + 1000/1000 * 0.002 = $0.003`. The expected
+/// footer strings are literals on purpose (they pin the user-visible format),
+/// so changing this means re-deriving them from the figures above.
+const TOKENS_PER_SIDE: u64 = 1000;
+
 /// A turn's `usage` as a runtime that predates `by_model` reports it: all
-/// 2000 tokens attributed to the one answering model.
+/// `2 * TOKENS_PER_SIDE` tokens attributed to the one answering model.
 fn usage_of(model: &str) -> serde_json::Value {
-    serde_json::json!({ "input_tokens": 1000, "output_tokens": 1000, "model_ref": model })
+    serde_json::json!({
+        "input_tokens": TOKENS_PER_SIDE,
+        "output_tokens": TOKENS_PER_SIDE,
+        "model_ref": model,
+    })
+}
+
+/// One scripted turn: the `usage` the finished task carries, and the
+/// `message/delta` chunks streamed before it (none = a non-streaming runtime,
+/// whose reply only arrives in the final task).
+struct Turn {
+    deltas: &'static [&'static str],
+    usage: serde_json::Value,
+}
+
+impl Turn {
+    fn plain(usage: serde_json::Value) -> Self {
+        Turn { deltas: &[], usage }
+    }
 }
 
 /// An agent socket that answers each `message/send` with a finished task
-/// carrying the next entry of `usages`, as a runtime that fell back would.
-/// Anything else gets an error, as in [`spawn_recorder`].
-fn spawn_scripted(sock: PathBuf, usages: Vec<serde_json::Value>) {
+/// carrying the next entry of `turns`, as a runtime that fell back would,
+/// streaming that turn's deltas first. Anything else gets an error, as in
+/// [`spawn_recorder`].
+fn spawn_scripted(sock: PathBuf, turns: Vec<Turn>) {
     let listener = UnixListener::bind(&sock).expect("bind");
     std::thread::spawn(move || {
         let mut turn = 0usize;
@@ -199,8 +231,18 @@ fn spawn_scripted(sock: PathBuf, usages: Vec<serde_json::Value>) {
             for line in reader.lines() {
                 let Ok(line) = line else { break };
                 let req: serde_json::Value = serde_json::from_str(&line).unwrap_or_default();
-                let resp = if req["method"] == "message/send" && turn < usages.len() {
+                let resp = if req["method"] == "message/send" && turn < turns.len() {
                     turn += 1;
+                    for text in turns[turn - 1].deltas {
+                        let delta = serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "method": "message/delta",
+                            "params": { "task_id": format!("task-{turn}"), "text": text },
+                        });
+                        if writeln!(stream, "{delta}").is_err() {
+                            break;
+                        }
+                    }
                     serde_json::json!({
                         "jsonrpc": "2.0",
                         "id": req["id"],
@@ -208,7 +250,7 @@ fn spawn_scripted(sock: PathBuf, usages: Vec<serde_json::Value>) {
                             "id": format!("task-{turn}"),
                             "state": "completed",
                             "messages": [{ "role": "agent", "parts": [{ "text": format!("reply {turn}") }] }],
-                            "usage": usages[turn - 1],
+                            "usage": turns[turn - 1].usage,
                         },
                     })
                 } else {
@@ -246,27 +288,38 @@ fn plain_announces_each_fallback_once_and_prices_the_answering_model() {
     std::fs::write(&profile, serde_yaml::to_string(&yaml).unwrap()).unwrap();
     let sock = tmp.path().join("agent.sock");
     write_running_lock(&mur_home, &sock);
-    // configured → fallback → same fallback → unknown → fallback again →
-    // a mixed turn a current runtime splits by answering model.
+    // configured → fallback (streamed) → same fallback → unknown → fallback
+    // again → a mixed turn a current runtime splits by answering model → a
+    // metered fallback, whose notice says the cost is now priced for it.
+    let share = |key: &str, model: &str| {
+        serde_json::json!({
+            "registry_key": key, "model": model,
+            "input_tokens": TOKENS_PER_SIDE, "output_tokens": TOKENS_PER_SIDE,
+        })
+    };
     spawn_scripted(
         sock,
         vec![
-            usage_of("metered-model"),
-            usage_of("sub-model"),
-            usage_of("sub-model"),
-            usage_of("mystery-model"),
-            usage_of("sub-model"),
-            serde_json::json!({
-                "input_tokens": 2000,
-                "output_tokens": 2000,
+            Turn::plain(usage_of("metered-model")),
+            // Streamed: its reply is printed once, by the deltas, and the
+            // notice and footer come after the text and its newline.
+            Turn {
+                deltas: &["rep", "ly 2"],
+                usage: usage_of("sub-model"),
+            },
+            Turn::plain(usage_of("sub-model")),
+            Turn::plain(usage_of("mystery-model")),
+            Turn::plain(usage_of("sub-model")),
+            Turn::plain(serde_json::json!({
+                "input_tokens": 2 * TOKENS_PER_SIDE,
+                "output_tokens": 2 * TOKENS_PER_SIDE,
                 "model_ref": "sub-model",
                 "by_model": [
-                    { "registry_key": "metered", "model": "metered-model",
-                      "input_tokens": 1000, "output_tokens": 1000 },
-                    { "registry_key": "sub", "model": "sub-model",
-                      "input_tokens": 1000, "output_tokens": 1000 },
+                    share("metered", "metered-model"),
+                    share("sub", "sub-model"),
                 ],
-            }),
+            })),
+            Turn::plain(usage_of("alt-model")),
         ],
     );
 
@@ -282,7 +335,7 @@ fn plain_announces_each_fallback_once_and_prices_the_answering_model() {
         .stdin
         .take()
         .unwrap()
-        .write_all(b"one\ntwo\nthree\nfour\nfive\nsix\n")
+        .write_all(b"one\ntwo\nthree\nfour\nfive\nsix\nseven\n")
         .unwrap();
 
     let deadline = Instant::now() + EXIT_DEADLINE;
@@ -303,7 +356,7 @@ fn plain_announces_each_fallback_once_and_prices_the_answering_model() {
     // cover for a wrong one on another (#2632 review).
     let notice = "⇄ answered by 'sub' (sub-model), not 'metered' — the runtime fell back. \
                   'sub' is subscription: it adds nothing per token.";
-    let expected: [(&str, &[&str]); 6] = [
+    let expected: [(&str, &[&str]); 7] = [
         // Configured metered model: priced at its own rates.
         ("reply 1", &["  2000 tok · $0.018"]),
         // Fallback to the subscription model: announced, labelled, not priced.
@@ -320,6 +373,16 @@ fn plain_announces_each_fallback_once_and_prices_the_answering_model() {
         // Mixed turn reported under the subscription model: its metered share
         // is still billed, priced at its own rates (C1, `cost_by_share`).
         ("reply 6", &["  4000 tok · $0.018"]),
+        // A metered fallback: announced, and the notice says the cost below
+        // is now priced for it (the reverse of the subscription wording).
+        (
+            "reply 7",
+            &[
+                "⇄ answered by 'alt' (alt-model), not 'metered' — the runtime fell back. \
+                 Cost below is now priced for 'alt'.",
+                "  2000 tok · $0.003",
+            ],
+        ),
     ];
     let starts: Vec<usize> = expected
         .iter()
@@ -340,4 +403,7 @@ fn plain_announces_each_fallback_once_and_prices_the_answering_model() {
         assert_eq!(&block, lines, "{reply} block: {stdout}");
     }
     assert!(!stdout[..starts[0]].contains('⇄'), "{stdout}");
+    // The streamed turn's reply came from its deltas alone, not again from
+    // the final task.
+    assert_eq!(stdout.matches("reply 2").count(), 1, "{stdout}");
 }
