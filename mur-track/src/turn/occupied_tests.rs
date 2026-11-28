@@ -77,7 +77,6 @@ mod linux {
     use super::super::occupied::{Probe, classify, imp, shields};
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
-    use std::time::{Duration, Instant};
 
     #[test]
     fn own_uids_are_read_from_status() {
@@ -97,46 +96,89 @@ mod linux {
         }
     }
 
+    /// Whether this process holds `CAP_SYS_PTRACE` (bit 19 of `CapEff`),
+    /// which lets it read even a nondumpable process's `cwd` link.
+    fn can_ptrace() -> bool {
+        const CAP_SYS_PTRACE: u32 = 19;
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let hex = status
+            .lines()
+            .find_map(|l| l.strip_prefix("CapEff:"))
+            .expect("CapEff line in /proc/self/status")
+            .trim();
+        (u64::from_str_radix(hex, 16).unwrap() >> CAP_SYS_PTRACE) & 1 == 1
+    }
+
+    /// What the child reports through the pipe before it parks.
+    const READY: u8 = b'R';
+    const CHDIR_FAILED: u8 = b'C';
+    const PRCTL_FAILED: u8 = b'P';
+
     /// qa's case on #2642: a child of ours enters a track and then makes
     /// itself nondumpable, so its `cwd` link refuses us while it runs under
     /// our uid. It must never pass for another user's process; the strict
     /// scan must keep the track.
+    ///
+    /// The child reports over a pipe only after `prctl` succeeded, and the
+    /// parent probes only after that report, so the probe can never land in
+    /// the window between `chdir` and `prctl` where the link is still
+    /// readable and the opaque path would go untested.
     #[test]
     fn nondumpable_occupant_of_ours_shields_the_track() {
         let (_td, t) = super::track();
         let dir = CString::new(t.as_os_str().as_bytes()).unwrap();
+        let mut fds = [0 as libc::c_int; 2];
+        // SAFETY: `fds` is a valid two-element array.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0, "pipe failed");
+        let (rx, tx) = (fds[0], fds[1]);
         // SAFETY: the child only makes async-signal-safe syscalls on memory
         // prepared before the fork, then waits to be killed.
         let pid = unsafe { libc::fork() };
         assert!(pid >= 0, "fork failed");
         if pid == 0 {
             unsafe {
-                if libc::chdir(dir.as_ptr()) != 0 {
+                libc::close(rx);
+                let report = if libc::chdir(dir.as_ptr()) != 0 {
+                    CHDIR_FAILED
+                } else if libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) != 0 {
+                    PRCTL_FAILED
+                } else {
+                    READY
+                };
+                libc::write(tx, (&report as *const u8).cast(), 1);
+                libc::close(tx);
+                if report != READY {
                     libc::_exit(1);
                 }
-                libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
                 loop {
                     libc::pause();
                 }
             }
         }
         let child = Child(pid);
+        // SAFETY: closing our copy of the write end, so a child that dies
+        // before reporting shows up as EOF instead of a hang.
+        unsafe { libc::close(tx) };
+        let mut report = 0u8;
+        // SAFETY: reading one byte into a local; `rx` is ours.
+        let n = unsafe { libc::read(rx, (&mut report as *mut u8).cast(), 1) };
+        // SAFETY: `rx` is ours and no longer used.
+        unsafe { libc::close(rx) };
+        assert_eq!(n, 1, "child exited without reporting");
+        assert_eq!(report, READY, "child setup failed: {:?}", report as char);
+
         let mine = imp::uids("self").unwrap();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        // Settled once the link refuses us — or, if we hold CAP_SYS_PTRACE
-        // (root in a container), once it shows the child in the track.
-        let probe = loop {
-            let p = imp::probe(child.0 as u32, &mine);
-            match &p {
-                Probe::Opaque | Probe::Foreign => break p,
-                Probe::Cwd(c) if c.starts_with(&t) => break p,
-                Probe::Gone | Probe::Failed => panic!("child unreadable: {p:?}"),
-                Probe::Cwd(_) => {}
-            }
-            assert!(Instant::now() < deadline, "child never settled: {p:?}");
-            std::thread::sleep(Duration::from_millis(20));
-        };
+        let probe = imp::probe(child.0 as u32, &mine);
         assert_ne!(probe, Probe::Foreign, "our own child passed as a stranger");
+        if can_ptrace() {
+            // Root in a container reads the link regardless of dumpability.
+            assert!(
+                matches!(&probe, Probe::Cwd(c) if c.starts_with(&t)),
+                "with CAP_SYS_PTRACE the child must read as in the track: {probe:?}"
+            );
+        } else {
+            assert_eq!(probe, Probe::Opaque, "nondumpable child of ours");
+        }
         assert!(shields(&t, &classify([probe], false)));
         assert!(shields(&t, &super::super::occupied::scan()));
     }
