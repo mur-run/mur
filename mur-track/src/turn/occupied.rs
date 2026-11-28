@@ -11,11 +11,13 @@
 //! query per process, and it is what a process "in" a track has.
 //!
 //! The guarantee is best-effort, and its edges are explicit:
-//! - Another user's processes are not described without privilege and are
-//!   not seen. Only that case is tolerated.
-//! - Any other failure to inspect (an unreadable `/proc`, a same-user
-//!   process the OS refuses to describe) makes the scan *incomplete*, and an
-//!   incomplete scan shields every track: when we cannot tell, we keep.
+//! - A process the OS refuses to describe to us (Linux `EACCES`, macOS
+//!   `EPERM`) is not seen. The kernel refuses only when that process holds
+//!   credentials we lack: another uid, extra capabilities, a setuid/setgid
+//!   exec, or another user namespace. Only that case is tolerated.
+//! - Any other failure to inspect (an unreadable `/proc`, an unexpected
+//!   error) makes the scan *incomplete*, and an incomplete scan shields
+//!   every track: when we cannot tell, we keep.
 //! - A process can still enter a track between the scan and the removal.
 //!   [`super::reclaim::reclaim`] rescans right before it deletes, which
 //!   narrows that window to a few syscalls; it cannot close it, because
@@ -55,18 +57,9 @@ pub(super) fn shields(track: &Path, scan: &Scan) -> bool {
 mod imp {
     use super::Scan;
     use std::io::ErrorKind;
-    use std::os::unix::fs::MetadataExt;
 
     pub(super) fn scan(me: u32) -> Scan {
         let Ok(entries) = std::fs::read_dir("/proc") else {
-            return Scan {
-                cwds: Vec::new(),
-                complete: false,
-            };
-        };
-        // Our own uid, read from procfs so no libc binding is needed. If even
-        // that is unreadable, nothing below can be trusted.
-        let Ok(uid) = std::fs::metadata("/proc/self").map(|m| m.uid()) else {
             return Scan {
                 cwds: Vec::new(),
                 complete: false,
@@ -85,19 +78,15 @@ mod imp {
             }
             match std::fs::read_link(format!("/proc/{pid}/cwd")) {
                 Ok(c) => out.cwds.push(c),
-                // Exited between listing and reading.
-                Err(err) if err.kind() == ErrorKind::NotFound => {}
-                Err(_) => {
-                    // Only a process of someone else may refuse us; one of
-                    // ours that does (or that vanished mid-check) leaves the
-                    // scan incomplete.
-                    let theirs = std::fs::metadata(format!("/proc/{pid}"))
-                        .map(|m| m.uid() != uid)
-                        .unwrap_or(false);
-                    if !theirs {
-                        out.complete = false;
-                    }
-                }
+                Err(err) => match err.kind() {
+                    // Exited between listing and reading.
+                    ErrorKind::NotFound => {}
+                    // Holds credentials we lack (see the module doc). Even
+                    // under our own uid such a process is not one we
+                    // started, so it is not inside a track on our behalf.
+                    ErrorKind::PermissionDenied => {}
+                    _ => out.complete = false,
+                },
             }
         }
         out
