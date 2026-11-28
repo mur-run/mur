@@ -356,7 +356,9 @@ pub(super) fn footer_segments(
     budget: usize,
     guessed: bool,
 ) -> String {
-    use crate::cmd::agent::cli::footer::{CTX_BAR_WIDTH, context_pct, ctx_bar, unbilled_label};
+    use crate::cmd::agent::cli::footer::{
+        CTX_BAR_WIDTH, context_pct, ctx_bar, has_price, unbilled_label,
+    };
 
     let toks = format!(
         "{}/{} tok",
@@ -364,6 +366,7 @@ pub(super) fn footer_segments(
         fmt_tok(sess_in + sess_out)
     );
 
+    let priced = has_price(pricing);
     let mut cost = match (unbilled_label(pricing), spent, budget_usd) {
         // Not charged per token and nothing metered yet: name who pays rather
         // than pricing it. A set cap still shows: a later fallback onto a
@@ -377,7 +380,11 @@ pub(super) fn footer_segments(
         (Some(label), Some(c), None) => format!("${c:.3} est · {label}"),
         (None, Some(c), Some(cap)) => format!("${c:.2} / ${cap:.2}"),
         (None, Some(c), None) => format!("${c:.3} est"),
-        (None, None, Some(cap)) => format!("/ ${cap:.2}"),
+        // Cap set, nothing spent: the same `$spent / $cap` form as every other
+        // capped row. An unpriced model gets "no price" in the spent slot, not
+        // "$0.00" — that would read as free (#940).
+        (None, None, Some(cap)) if priced => format!("$0.00 / ${cap:.2}"),
+        (None, None, Some(cap)) => format!("no price / ${cap:.2}"),
         // No per-token price for this model (local runtimes, and any registry
         // entry added without `--input-cost`). An em dash in the same slot as
         // "$0.125 est" read as "this turn was free" rather than "we cannot
@@ -421,117 +428,8 @@ pub(super) fn footer_segments(
 }
 
 #[cfg(test)]
-mod footer_fmt_tests {
-    use crate::cmd::agent::cli::footer::Pricing;
-
-    /// These cases predate the upper-bound mark (#2620): nothing in them was
-    /// priced at the fallback rates.
-    #[allow(clippy::too_many_arguments)]
-    fn footer_segments_unguessed(
-        turn_in: u64,
-        turn_out: u64,
-        sess_in: u64,
-        sess_out: u64,
-        ctx_tokens: u64,
-        spent: Option<f64>,
-        pricing: &Pricing,
-        budget_usd: Option<f64>,
-        budget: usize,
-    ) -> String {
-        super::footer_segments(
-            turn_in, turn_out, sess_in, sess_out, ctx_tokens, spent, pricing, budget_usd, budget,
-            false,
-        )
-    }
-
-    /// Enough room that these assertions test the formatting, not the trimming.
-    const WIDE: usize = 200;
-
-    #[test]
-    fn shows_tokens_and_names_the_reason_when_unpriced() {
-        let s =
-            footer_segments_unguessed(1240, 0, 1240, 0, 0, None, &Pricing::default(), None, WIDE);
-        assert!(s.contains("1,240 tok") || s.contains("1240 tok"));
-        // Was an em dash, which sat in the same slot as "$0.125 est" and so
-        // read as a cost of zero rather than an absent price (#940).
-        assert!(s.contains("no price"), "got: {s}");
-    }
-
-    #[test]
-    fn shows_cost_and_ctx_when_priced() {
-        let p = Pricing {
-            in_per_1k: Some(0.003),
-            out_per_1k: Some(0.015),
-            window: Some(100_000),
-            billing: None,
-        };
-        let s =
-            footer_segments_unguessed(1000, 1000, 1000, 1000, 32_000, Some(0.018), &p, None, WIDE);
-        assert!(s.contains("$0.018"));
-        assert!(s.contains("32%"));
-        assert!(!s.contains(" / $")); // no budget suffix when budget is None
-    }
-
-    #[test]
-    fn shows_budget_suffix_when_cap_set() {
-        let p = Pricing {
-            in_per_1k: Some(3.0),
-            out_per_1k: Some(15.0),
-            window: None,
-            billing: None,
-        };
-        // session 1000/1000 → $18.00 spent, cap $20.00
-        let s =
-            footer_segments_unguessed(1000, 1000, 1000, 1000, 0, Some(18.0), &p, Some(20.0), WIDE);
-        assert!(s.contains("$18.00 / $20.00"), "got: {s}");
-        // unpriced model → spent omitted, cap still shown
-        let s2 = footer_segments_unguessed(
-            1000,
-            1000,
-            1000,
-            1000,
-            0,
-            None,
-            &Pricing::default(),
-            Some(20.0),
-            WIDE,
-        );
-        assert!(s2.contains("/ $20.00"), "got: {s2}");
-        assert!(!s2.contains("$18.00"));
-    }
-
-    #[test]
-    fn cost_is_the_session_not_the_turn() {
-        let p = Pricing {
-            in_per_1k: Some(3.0),
-            out_per_1k: Some(15.0),
-            window: None,
-            billing: None,
-        };
-        // Mid-stream: the turn's usage hasn't been reported yet. The bar used
-        // to price the turn, so it read "$0.000 est" beside a session total.
-        let s = footer_segments_unguessed(0, 0, 1000, 1000, 0, Some(18.0), &p, None, WIDE);
-        assert!(s.contains("$18.000 est"), "got: {s}");
-    }
-
-    #[test]
-    fn narrow_bar_keeps_the_context_gauge_and_drops_the_rest() {
-        let p = Pricing {
-            in_per_1k: Some(0.003),
-            out_per_1k: Some(0.015),
-            window: Some(100_000),
-            billing: None,
-        };
-        let full =
-            footer_segments_unguessed(1000, 1000, 1000, 1000, 91_000, Some(0.018), &p, None, WIDE);
-        let tight =
-            footer_segments_unguessed(1000, 1000, 1000, 1000, 91_000, Some(0.018), &p, None, 20);
-        assert!(full.len() > tight.len());
-        assert!(tight.contains("91%"), "got: {tight}");
-        assert!(!tight.contains("tok"), "got: {tight}");
-        assert!(tight.chars().count() <= 20, "got: {tight}");
-    }
-}
+#[path = "status_footer_fmt_tests.rs"]
+mod footer_fmt_tests;
 
 /// #940: the status bar rendered a persisted channel-lifecycle word next to the
 /// live turn state, so it routinely read `⏵ 019ff831:working   ready`.
