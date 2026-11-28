@@ -8,6 +8,15 @@
 //! opens is tagged with a [`TurnOrigin`]; a turn with no origin, or a
 //! `Generated` one, has no trusted messages and is reviewed by nobody.
 
+mod client;
+mod shadow;
+
+#[cfg(test)]
+pub(crate) use client::ReviewerModel;
+#[cfg(test)]
+pub(crate) use shadow::ShadowSink;
+pub(crate) use shadow::{should_shadow, spawn_shadow};
+
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -30,8 +39,6 @@ pub enum TurnOrigin {
 pub struct ReviewerSession {
     /// Set only by the interactive TUI entry ([`ReviewerSession::for_tui`]).
     /// Plain, piped and every other caller leave it `false` (spec §5.1a).
-    // Read by the shadow runner (plan Task 10); remove this allow when it lands.
-    #[allow(dead_code)]
     pub enabled: bool,
     /// The mode that actually runs, after [`config::effective_mode`].
     pub mode: ReviewerMode,
@@ -42,6 +49,8 @@ pub struct ReviewerSession {
     typed: HashMap<String, String>,
     /// The first message the user typed in this conversation.
     first_typed: Option<String>,
+    /// The shadow runner's seams and the gates it already reviewed.
+    pub(crate) shadow: shadow::ShadowState,
 }
 
 impl ReviewerSession {
@@ -83,8 +92,6 @@ impl ReviewerSession {
     }
 
     /// The origin recorded for `task_id`, if any.
-    // Read by the shadow runner (plan Task 10); remove this allow when it lands.
-    #[allow(dead_code)]
     pub fn origin(&self, task_id: &str) -> Option<TurnOrigin> {
         self.origins.get(task_id).copied()
     }
@@ -92,8 +99,6 @@ impl ReviewerSession {
     /// The trusted user messages for a call in `task_id`: the conversation's
     /// first typed message, then the turn's own. `None` unless the turn is a
     /// recorded `Keystroke` turn — no origin is the same as `Generated`.
-    // Read by the shadow runner (plan Task 10); remove this allow when it lands.
-    #[allow(dead_code)]
     pub fn trusted_messages(&self, task_id: &str) -> Option<Vec<String>> {
         if self.origin(task_id) != Some(TurnOrigin::Keystroke) {
             return None;
@@ -131,3 +136,6 @@ impl ReviewerSession {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod shadow_tests;

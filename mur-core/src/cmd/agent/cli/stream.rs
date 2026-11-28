@@ -178,8 +178,6 @@ pub struct HitlRequest {
     /// The runtime judged this call reviewer-eligible (spec §4.3). Only a JSON
     /// `true` sets it: a missing field, a string or a runtime predating the
     /// field all read `false`, so the CLI can never widen eligibility.
-    // Read by the shadow runner (plan Task 10); remove this allow when it lands.
-    #[allow(dead_code)]
     pub reviewer_eligible: bool,
 }
 
@@ -430,10 +428,30 @@ pub(crate) fn hitl_respond_params(
     surface: &str,
 ) -> serde_json::Value {
     let mut p = json!({ "hitl_id": hitl_id, "allow": allow, "surface": surface });
-    if let Err(e) = mur_common::hitl::approval_token::attach(&mut p, home) {
-        tracing::warn!(error = %e, "could not read the HITL approval token; sending the answer without it");
+    // A deny is accepted from anyone; sending the secret with one would only
+    // widen where it travels.
+    if allow {
+        with_approval_token(home, &mut p);
     }
     p
+}
+
+/// Add the home's approval token to `params`, if one exists. Shared by
+/// `tool/hitl_respond` (allow only) and `hitl/shadow_verdict` (always: the
+/// runtime refuses evidence without it, though it approves nothing).
+pub(crate) fn with_approval_token(home: &Path, params: &mut Value) {
+    use mur_common::hitl::approval_token;
+    match approval_token::read(home) {
+        Ok(Some(t)) => {
+            if let Some(obj) = params.as_object_mut() {
+                obj.insert(approval_token::PARAM.to_string(), Value::String(t));
+            }
+        }
+        Ok(None) => {}
+        Err(e) => {
+            tracing::warn!(error = %e, "could not read the HITL approval token; sending without it")
+        }
+    }
 }
 
 /// What a tool-approval prompt outside the TUI needs to show: the effective
