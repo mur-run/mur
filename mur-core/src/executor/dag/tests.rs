@@ -78,6 +78,7 @@ fn channel_delegate_params_thread_goal_channel_task_and_idem_key() {
         "rk-deadbeef",
         None,
         &[],
+        None,
     );
     assert_eq!(p["channel_id"], "chan-1");
     assert_eq!(p["task_id"], "child-1");
@@ -886,9 +887,9 @@ async fn corrupt_run_json_falls_back_via_the_executors_channel_sidecar() {
 /// §3.4: the delegate carries the fleet's REMAINING clock, never a fresh one.
 #[test]
 fn delegate_params_carry_remaining_deadline() {
-    let p = build_channel_delegate_params("do x", "fleet-dev", "t1", "k1", Some(720), &[]);
+    let p = build_channel_delegate_params("do x", "fleet-dev", "t1", "k1", Some(720), &[], None);
     assert_eq!(p["limits"]["deadline_secs"], 720);
-    let p = build_channel_delegate_params("do x", "fleet-dev", "t1", "k1", None, &[]);
+    let p = build_channel_delegate_params("do x", "fleet-dev", "t1", "k1", None, &[], None);
     assert!(
         p.get("limits").is_none(),
         "no clock → the member resolves its own scopes"
@@ -904,13 +905,26 @@ fn delegate_params_carry_the_fleets_needs() {
         "k1",
         None,
         &["write_file".into(), "bash".into()],
+        None,
     );
     assert_eq!(p["needs"], serde_json::json!(["write_file", "bash"]));
-    let p = build_channel_delegate_params("do x", "fleet-dev", "t1", "k1", None, &[]);
+    let p = build_channel_delegate_params("do x", "fleet-dev", "t1", "k1", None, &[], None);
     assert!(
         p.get("needs").is_none(),
         "no needs → no key → no preflight (old behaviour)"
     );
+}
+
+/// The run's target repo reaches the member as `context.cwd`, where its
+/// runtime opens a turn track; no target → no key → the member keeps its own
+/// session directory.
+#[test]
+fn delegate_params_carry_the_target_cwd() {
+    let dir = std::path::Path::new("/repo");
+    let p = build_channel_delegate_params("do x", "fleet-dev", "t1", "k1", None, &[], Some(dir));
+    assert_eq!(p["context"]["cwd"], "/repo");
+    let p = build_channel_delegate_params("do x", "fleet-dev", "t1", "k1", None, &[], None);
+    assert!(p.get("context").is_none(), "no target → no context key");
 }
 
 #[test]

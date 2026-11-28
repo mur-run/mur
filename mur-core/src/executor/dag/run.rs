@@ -310,6 +310,7 @@ pub async fn execute_dag(
         let opt_run_id = opts.run_id.clone();
         let opt_deadline_at = opts.deadline_at;
         let opt_needs = opts.needs.clone();
+        let opt_cwd = opts.cwd.clone();
         let opt_on_step = composed_on_step.clone();
         let opt_stop = opts.stop.clone();
         let opt_halt = opts.halt.clone();
@@ -321,6 +322,7 @@ pub async fn execute_dag(
             let step = graph.nodes[i].step.clone();
             let env_override = opt_env_override.clone();
             let needs = opt_needs.clone();
+            let cwd = opt_cwd.clone();
             let dev_id = opt_dev_id.clone();
             let inp = opt_input.clone();
             let vars = opt_vars.clone();
@@ -361,6 +363,7 @@ pub async fn execute_dag(
                     // The launching clock travels into every step (§3.4).
                     deadline_at: opt_deadline_at,
                     needs,
+                    cwd,
                     on_step,
                     stop,
                     halt,

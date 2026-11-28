@@ -147,7 +147,7 @@ async fn run_guarded_inner(
     // eat the deadline. Gated once for the whole run: members and the target
     // are fixed for its lifetime. A queued job is claimed per iteration, so a
     // block here leaves it queued for the run after the approval.
-    let route = match &cwd {
+    let (route, target_dir) = match &cwd {
         Some(c) => {
             let work_dir = c.resolve()?;
             if let Some(msg) =
@@ -155,9 +155,12 @@ async fn run_guarded_inner(
             {
                 anyhow::bail!("fleet '{name}': {msg}");
             }
-            Some(routing_note(&work_dir, c.inferred))
+            (
+                Some(routing_note(&work_dir, c.inferred)),
+                Some(crate::executor::delegation::cwd::routing_target(&work_dir)),
+            )
         }
-        None => None,
+        None => (None, None),
     };
     let start = match &resume {
         Some(r) => clock::Stopwatch::resumed(r.active_elapsed),
@@ -505,6 +508,9 @@ async fn run_guarded_inner(
             halt: pausable.then(|| super::super::control::halt_signal(mur_home, name, &run_id)),
             deadline_at: Some(start.deadline_at(bounds.deadline)),
             needs: fleet.needs.clone(),
+            // Same directory the routing note names: each delegate opens a
+            // turn track there instead of sharing one working tree.
+            cwd: target_dir.clone(),
             ..Default::default()
         };
         let out =

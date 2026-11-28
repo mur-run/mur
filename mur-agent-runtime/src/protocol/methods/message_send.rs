@@ -124,6 +124,16 @@ pub(crate) fn wait_approval(p: &Value) -> Option<std::time::Duration> {
         .map(std::time::Duration::from_secs)
 }
 
+/// `params.context.cwd`: the caller's working directory for this turn. The
+/// runtime adopts it only inside the agent's entitlements (`adopt_cwd`), and a
+/// repo root there is what opens the turn's track. Absent → `None`.
+pub(crate) fn caller_cwd(p: &Value) -> Option<std::path::PathBuf> {
+    p.get("context")
+        .and_then(|c| c.get("cwd"))
+        .and_then(|v| v.as_str())
+        .map(std::path::PathBuf::from)
+}
+
 pub(crate) fn caller_deadline_secs(p: &Value) -> Option<u64> {
     p.get("limits")
         .and_then(|l| l.get("deadline_secs"))
@@ -234,11 +244,7 @@ impl MethodHandler for MessageSendHandler {
             .map(std::path::PathBuf::from);
         // The caller's working directory, sent on every turn by murmur so the
         // runtime — not the model's memory — owns where relative paths go.
-        let cwd = p
-            .get("context")
-            .and_then(|c| c.get("cwd"))
-            .and_then(|v| v.as_str())
-            .map(std::path::PathBuf::from);
+        let cwd = caller_cwd(&p);
         let spec = TaskSpec {
             cwd,
             input: message,
@@ -521,6 +527,25 @@ mod tests {
         let id = out.get("id").and_then(Value::as_str).unwrap_or_default();
         assert!(id.starts_with("task-"), "generated id, got {id:?}");
         assert_ne!(id, "task-from-client");
+    }
+}
+
+#[cfg(test)]
+mod cwd_params {
+    /// Both `message/send` and `channel/delegate` read the caller's directory
+    /// from `context.cwd`; a delegate that dropped it opened no turn track.
+    #[test]
+    fn caller_cwd_is_read_from_context_and_absent_is_none() {
+        let p = serde_json::json!({"context": {"cwd": "/repo", "task_id": "t"}});
+        assert_eq!(
+            super::caller_cwd(&p),
+            Some(std::path::PathBuf::from("/repo"))
+        );
+        assert_eq!(super::caller_cwd(&serde_json::json!({})), None);
+        assert_eq!(
+            super::caller_cwd(&serde_json::json!({"context": {"cwd": 7}})),
+            None
+        );
     }
 }
 

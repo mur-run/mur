@@ -174,7 +174,10 @@ impl MethodHandler for ChannelDelegateHandler {
             .map(|s| s.to_string())
             .unwrap_or_else(|| uuid::Uuid::now_v7().to_string());
         let spec = TaskSpec {
-            cwd: None,
+            // The fleet's target repo, same `context.cwd` as message/send.
+            // Without it the turn ran in the agent's session dir and opened no
+            // turn track, so parallel delegates shared one working tree.
+            cwd: super::message_send::caller_cwd(&p),
             input: message,
             context_task_id,
             task_id: Some(task_id.clone()),

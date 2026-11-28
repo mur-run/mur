@@ -263,6 +263,8 @@ pub async fn dispatch_parallel_jobs_as(
             run_kind: Some(crate::run_status::RunKind::Job),
             run_label: label,
             max_concurrency,
+            // The gated directory: each job's turn opens its own track there.
+            cwd: Some(routed),
             ..Default::default()
         };
         // `job:` keeps the run ledger out of the skill store — this fan-out is
