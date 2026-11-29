@@ -41,6 +41,11 @@ fn request_count(home: &Path, ch: &str) -> usize {
 
 /// Answer `hitl_id` as the human actor, router-signed, from `surface`.
 fn allow_from(home: &Path, ch: &str, hitl_id: &str, surface: &str) {
+    answer_from(home, ch, hitl_id, surface, true);
+}
+
+/// Like `allow_from`, with the verdict chosen by the caller.
+fn answer_from(home: &Path, ch: &str, hitl_id: &str, surface: &str, allow: bool) {
     let svc = ChannelService::open(home).unwrap();
     let req: HitlRequest = svc
         .load_events(ch)
@@ -53,7 +58,7 @@ fn allow_from(home: &Path, ch: &str, hitl_id: &str, surface: &str) {
     let resp = HitlResponse {
         hitl_id: req.hitl_id,
         action_hash: req.action_hash,
-        allow: true,
+        allow,
         reason: "test".into(),
         surface: surface.into(),
         issued_at: Some(chrono::Utc::now()),
@@ -192,4 +197,172 @@ async fn a_human_surface_answer_still_releases_a_waiting_gate() {
         let d = park_answer_wait(surface).await;
         assert!(d.allow, "a `{surface}` answer must release: {d:?}");
     }
+}
+
+/// Intent (#2655): a machine voice is advisory, only a person decides. A
+/// machine-surface *deny* is therefore ignored exactly like a machine allow:
+/// it does not settle the gate, so the re-run asks again.
+#[tokio::test]
+async fn a_machine_surface_deny_does_not_settle_the_gate() {
+    for surface in ["auto", "policy", "reviewer", "shadow", "unknown", ""] {
+        let tmp = TempDir::new().unwrap();
+        let _router = crate::channel_writer::plant_writer_identity(tmp.path());
+        let ch = ChannelService::open(tmp.path())
+            .unwrap()
+            .create_for_workflow("g", mur_channel::service::ChannelOwner::Legacy)
+            .unwrap();
+        let parked = gate(
+            tmp.path(),
+            &ch.id,
+            &destructive(),
+            &unattended(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let id = parked.hitl_id.expect("parked");
+        answer_from(tmp.path(), &ch.id, &id, surface, false);
+        let next = gate(
+            tmp.path(),
+            &ch.id,
+            &destructive(),
+            &unattended(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            !next.allow && next.deferred && next.reason.starts_with("awaiting approval"),
+            "a `{surface}` deny settled the gate: {next:?}"
+        );
+        assert_eq!(
+            request_count(tmp.path(), &ch.id),
+            2,
+            "`{surface}`: the gate must ask afresh"
+        );
+    }
+}
+
+/// A machine answer recorded after a human allow does not override it: the
+/// allow stands, nothing is deferred, and no new request is parked.
+#[tokio::test]
+async fn a_machine_answer_newer_than_a_human_allow_does_not_override_it() {
+    // Only a machine *deny* can expose an override regression: a machine allow
+    // leaves the outcome allow either way, so it proves nothing here.
+    for machine_allow in [false] {
+        let tmp = TempDir::new().unwrap();
+        let _router = crate::channel_writer::plant_writer_identity(tmp.path());
+        let ch = ChannelService::open(tmp.path())
+            .unwrap()
+            .create_for_workflow("g", mur_channel::service::ChannelOwner::Legacy)
+            .unwrap();
+        let parked = gate(
+            tmp.path(),
+            &ch.id,
+            &destructive(),
+            &unattended(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let id = parked.hitl_id.expect("parked");
+        allow_from(tmp.path(), &ch.id, &id, "cli");
+        answer_from(tmp.path(), &ch.id, &id, "reviewer", machine_allow);
+        let next = gate(
+            tmp.path(),
+            &ch.id,
+            &destructive(),
+            &unattended(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            next.allow && !next.deferred,
+            "machine allow={machine_allow} overrode the human allow: {next:?}"
+        );
+        assert_eq!(request_count(tmp.path(), &ch.id), 1, "no new request");
+    }
+}
+
+/// Wait path: a machine deny does not end the wait; it times out closed.
+#[tokio::test]
+async fn a_machine_surface_deny_does_not_release_or_end_a_waiting_gate() {
+    for surface in ["auto", "policy", "reviewer", "shadow", "unknown", ""] {
+        let tmp = TempDir::new().unwrap();
+        let _router = crate::channel_writer::plant_writer_identity(tmp.path());
+        let ch = ChannelService::open(tmp.path())
+            .unwrap()
+            .create_for_workflow("g", mur_channel::service::ChannelOwner::Legacy)
+            .unwrap();
+        let parked = gate(
+            tmp.path(),
+            &ch.id,
+            &destructive(),
+            &unattended(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let id = parked.hitl_id.clone().expect("parked");
+        answer_from(tmp.path(), &ch.id, &id, surface, false);
+        let d = wait_for_response(
+            tmp.path(),
+            &ch.id,
+            &id,
+            &parked.action_hash,
+            POLL_INTERVAL * 2,
+        )
+        .await
+        .unwrap();
+        assert!(
+            !d.allow && d.reason == "hitl timeout",
+            "a `{surface}` deny settled the waiting gate: {d:?}"
+        );
+        assert_eq!(request_count(tmp.path(), &ch.id), 1);
+    }
+}
+
+/// Wait path: a human allow stands even when a machine answer follows it.
+#[tokio::test]
+async fn a_machine_answer_after_a_human_allow_does_not_override_a_waiting_gate() {
+    let tmp = TempDir::new().unwrap();
+    let _router = crate::channel_writer::plant_writer_identity(tmp.path());
+    let ch = ChannelService::open(tmp.path())
+        .unwrap()
+        .create_for_workflow("g", mur_channel::service::ChannelOwner::Legacy)
+        .unwrap();
+    let parked = gate(
+        tmp.path(),
+        &ch.id,
+        &destructive(),
+        &unattended(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let id = parked.hitl_id.clone().expect("parked");
+    allow_from(tmp.path(), &ch.id, &id, "cli");
+    answer_from(tmp.path(), &ch.id, &id, "reviewer", false);
+    let d = wait_for_response(
+        tmp.path(),
+        &ch.id,
+        &id,
+        &parked.action_hash,
+        POLL_INTERVAL * 2,
+    )
+    .await
+    .unwrap();
+    assert!(d.allow, "the human allow must stand: {d:?}");
+    assert!(
+        !d.deferred && d.reason == "approved",
+        "the human allow must stand cleanly: {d:?}"
+    );
+    assert_eq!(request_count(tmp.path(), &ch.id), 1);
 }
