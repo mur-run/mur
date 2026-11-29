@@ -12,7 +12,7 @@ use super::state::Awaiting;
 use super::test_fixtures::{app_at, home, skill_candidate, system_lines, tx};
 use crate::cmd::agent::cli::ReviewEsc;
 use crate::cmd::agent::cli::app::App;
-use crate::cmd::agent::cli::events::handle_event;
+use crate::cmd::agent::cli::key_dispatch::handle_event;
 use crate::cmd::agent::cli::stream::StreamMsg;
 use crate::cmd::agent::cli::stream_handler::handle_stream;
 use crate::cmd::agent::cli::turn::submit;

@@ -9,7 +9,7 @@ use super::test_fixtures::{app_at, home, system_lines, tx};
 use super::{ReviewSession, handle};
 use crate::cmd::agent::cli::ReviewEsc;
 use crate::cmd::agent::cli::app::App;
-use crate::cmd::agent::cli::events::handle_event;
+use crate::cmd::agent::cli::key_dispatch::handle_event;
 use crate::cmd::fleet::review::constants::REVIEW_ALREADY_ATTACHED;
 use crate::cmd::fleet::review::schema::{
     Cumulative, MICROS_PER_USD, ReviewPayload, Role as Member, VerdictKind,
