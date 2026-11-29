@@ -259,7 +259,9 @@ mod linux {
 /// Review on #2649: the setuid-helper case with real processes, through
 /// the production probe and scan. Changing credentials needs root, so
 /// without it the test reports itself skipped (CI runners are not root;
-/// run it as root, e.g. in a container, to exercise it).
+/// run it as root, e.g. in a container, to exercise it). A root that still
+/// cannot change credentials (no `CAP_SETUID`/`CAP_SETGID`, or no mapping
+/// for uid 65534 in its user namespace) is skipped the same way.
 ///
 /// As root, spawn an occupant inside the track with real uid
 /// [`linux_live::UNPRIVILEGED`] and effective and saved uid 0, exactly the
@@ -293,14 +295,23 @@ mod linux_live {
         }
     }
 
+    /// Whether a failed credential change means this root cannot change
+    /// credentials at all (no `CAP_SETUID`/`CAP_SETGID`: `EPERM`; no
+    /// mapping for [`UNPRIVILEGED`] in a user namespace: `EINVAL`), which
+    /// is an environment limit to skip on, not a regression.
+    fn cannot_change_credentials(e: &std::io::Error) -> bool {
+        matches!(e.raw_os_error(), Some(libc::EPERM | libc::EINVAL))
+    }
+
+    fn skip(reason: &str) {
+        eprintln!("SKIPPED setuid_helper_of_ours_shields_the_track_live: {reason}");
+    }
+
     #[test]
     fn setuid_helper_of_ours_shields_the_track_live() {
         // SAFETY: plain getter.
         if unsafe { libc::geteuid() } != 0 {
-            eprintln!(
-                "SKIPPED setuid_helper_of_ours_shields_the_track_live: needs root to change credentials"
-            );
-            return;
+            return skip("needs root to change credentials");
         }
         let (td, t) = super::track();
         // Let the scanner side reach the track's path for canonicalizing.
@@ -320,7 +331,15 @@ mod linux_live {
                 Ok(())
             });
         }
-        let occupant = Occupant(cmd.spawn().expect("spawn occupant"));
+        let occupant = match cmd.spawn() {
+            Ok(child) => Occupant(child),
+            Err(e) if cannot_change_credentials(&e) => {
+                return skip(&format!(
+                    "root here cannot setresuid({UNPRIVILEGED}, 0, 0): {e}"
+                ));
+            }
+            Err(e) => panic!("spawn occupant: {e}"),
+        };
         let pid = occupant.0.id();
 
         let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
@@ -333,14 +352,22 @@ mod linux_live {
             assert_eq!(cwd, t, "occupant is inside the track");
         }
 
-        let out = Command::new(std::env::current_exe().unwrap())
+        let out = match Command::new(std::env::current_exe().unwrap())
             .args(["--exact", SCANNER_TEST, "--ignored", "--nocapture"])
             .env(OCCUPANT_ENV, pid.to_string())
             .env(TRACK_ENV, &t)
             .uid(UNPRIVILEGED)
             .gid(UNPRIVILEGED)
             .output()
-            .expect("run scanner side");
+        {
+            Ok(out) => out,
+            Err(e) if cannot_change_credentials(&e) => {
+                return skip(&format!(
+                    "root here cannot switch to uid/gid {UNPRIVILEGED}: {e}"
+                ));
+            }
+            Err(e) => panic!("run scanner side: {e}"),
+        };
         let log = format!(
             "{}{}",
             String::from_utf8_lossy(&out.stdout),
