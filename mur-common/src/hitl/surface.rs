@@ -34,6 +34,11 @@ pub const IOS_SURFACE: &str = "ios";
 /// A standing policy grant settling a call without asking. Never human.
 pub const POLICY_SURFACE: &str = "policy";
 
+/// The reviewer model releasing a call (spec §9). Never human, so a
+/// reviewer release is never replayed as a remembered decision. Nothing
+/// writes it while the reviewer is shadow-only.
+pub const REVIEWER_SURFACE: &str = "reviewer";
+
 /// The responder named no surface. Recorded, never guessed, never human.
 pub const UNKNOWN_SURFACE: &str = "unknown";
 
@@ -62,5 +67,6 @@ mod tests {
         assert!(is_human_surface(IOS_SURFACE));
         assert!(!is_human_surface(POLICY_SURFACE));
         assert!(!is_human_surface(UNKNOWN_SURFACE));
+        assert!(!is_human_surface(REVIEWER_SURFACE));
     }
 }

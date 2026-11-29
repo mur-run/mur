@@ -1,0 +1,280 @@
+//! `mur agent hitl releases [--shadow] [--json]` — what the approval reviewer
+//! released (spec §9), or with `--shadow` what it would have decided next to
+//! what the human answered.
+//!
+//! Reads files only, under the same lock and integrity check the gate uses,
+//! so it works with the runtime stopped and never writes. Only rows signed by
+//! the agent count: the reviewer's notes and the human's answers both live in
+//! the agent-signed decision log, and an unsigned line there is not ours.
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use anyhow::Result;
+use chrono::{DateTime, Utc};
+use mur_agent_runtime::hitl::integrity;
+use mur_channel::ChannelStore;
+use mur_common::agent::HITL_CHANNEL_FILE;
+use mur_common::channel::{ChannelEvent, EventKind};
+use mur_common::hitl::HitlResponse;
+use mur_common::hitl::reviewer::{Decision, HitlShadowVerdict, ReviewerVerdict};
+use mur_common::hitl::surface::{REVIEWER_SURFACE, is_human_surface};
+use mur_common::identity::AgentIdentity;
+use serde::Serialize;
+
+use super::hitl_memory::human;
+use super::resolve_mur_home;
+use super::ssh::status::remembered_channel;
+use crate::a2a_dial::canonicalize_agent_name;
+
+/// Printed for a plain `releases` while the reviewer cannot release anything.
+const NO_RELEASES: &str = "no reviewer releases (reviewer is shadow-only in this version)\n";
+const NO_SHADOW_ROWS: &str = "no shadow verdicts yet — the shadow reviewer has not seen an \
+                              eligible call\n";
+/// Shown where the human never answered at the prompt (the turn ended, or
+/// the call was settled without asking).
+const NO_ANSWER: &str = "—";
+/// Shown for `eligible_bytes: None`: the paths were over the sizing ceiling.
+const OVER_CEILING: &str = "> ceiling";
+const BYTE_UNITS: &[&str] = &["B", "KiB", "MiB", "GiB", "TiB"];
+const BYTE_STEP: f64 = 1024.0;
+
+/// One shadow verdict joined to the human's answer for the same `hitl_id`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReleaseRow {
+    pub hitl_id: String,
+    /// When the shadow note was written.
+    pub at: DateTime<Utc>,
+    /// From the human's answer; the shadow note carries none.
+    pub label: Option<String>,
+    pub verdict: ReviewerVerdict,
+    /// `Some(allow)` = a person answered at the prompt; `None` = nobody did.
+    pub human: Option<bool>,
+    pub eligible_bytes: Option<u64>,
+    pub paths: Vec<String>,
+}
+
+/// One call the reviewer itself released (`HitlResponse { surface: "reviewer" }`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReviewerRelease {
+    pub hitl_id: String,
+    pub action_hash: String,
+    pub at: Option<DateTime<Utc>>,
+    pub label: Option<String>,
+}
+
+fn signed<'a>(
+    channel_id: &'a str,
+    events: &'a [ChannelEvent],
+    pubkey: &'a [u8; 32],
+) -> impl Iterator<Item = &'a ChannelEvent> + 'a {
+    // require_sig = true: the decision log is only ever written signed.
+    events
+        .iter()
+        .filter(move |e| mur_channel::sign::verify_one(channel_id, e, pubkey, true))
+}
+
+fn responses<'a>(
+    channel_id: &'a str,
+    events: &'a [ChannelEvent],
+    pubkey: &'a [u8; 32],
+) -> impl Iterator<Item = HitlResponse> + 'a {
+    signed(channel_id, events, pubkey)
+        .filter(|e| e.kind == EventKind::HitlResponse)
+        .filter_map(|e| serde_json::from_value(e.payload.clone()).ok())
+}
+
+/// Every signed shadow verdict, newest first, joined by `hitl_id` to the
+/// newest signed answer from a human surface. A machine answer (`auto`,
+/// `policy`, `reviewer`) is not "what the human said".
+pub fn shadow_rows(
+    channel_id: &str,
+    events: &[ChannelEvent],
+    pubkey: &[u8; 32],
+) -> Vec<ReleaseRow> {
+    let mut answers: HashMap<String, HitlResponse> = HashMap::new();
+    for r in responses(channel_id, events, pubkey).filter(|r| is_human_surface(&r.surface)) {
+        let newer = answers
+            .get(&r.hitl_id)
+            .is_none_or(|old| r.issued_at >= old.issued_at);
+        if newer {
+            answers.insert(r.hitl_id.clone(), r);
+        }
+    }
+    let mut notes: Vec<(&ChannelEvent, HitlShadowVerdict)> = signed(channel_id, events, pubkey)
+        .filter(|e| e.kind == EventKind::Note)
+        .filter_map(|e| HitlShadowVerdict::from_payload(&e.payload).map(|v| (e, v)))
+        .collect();
+    // Newest first; `seq` breaks a tie between notes written in the same tick.
+    notes.sort_by_key(|(e, _)| std::cmp::Reverse((e.ts, e.seq)));
+    notes
+        .into_iter()
+        .map(|(e, v)| {
+            let at = e.ts;
+            let answer = answers.get(&v.hitl_id);
+            ReleaseRow {
+                at,
+                label: answer.and_then(|a| a.label.clone()),
+                human: answer.map(|a| a.allow),
+                hitl_id: v.hitl_id,
+                verdict: v.verdict,
+                eligible_bytes: v.eligible_bytes,
+                paths: v.paths,
+            }
+        })
+        .collect()
+}
+
+/// Every signed `HitlResponse` the reviewer wrote, newest first.
+pub fn reviewer_releases(
+    channel_id: &str,
+    events: &[ChannelEvent],
+    pubkey: &[u8; 32],
+) -> Vec<ReviewerRelease> {
+    let mut rows: Vec<ReviewerRelease> = responses(channel_id, events, pubkey)
+        .filter(|r| r.surface == REVIEWER_SURFACE)
+        .map(|r| ReviewerRelease {
+            hitl_id: r.hitl_id,
+            action_hash: r.action_hash,
+            at: r.issued_at,
+            label: r.label,
+        })
+        .collect();
+    rows.sort_by_key(|r| std::cmp::Reverse(r.at));
+    rows
+}
+
+/// The agent's verified decision log: its id, events and signing key.
+struct Log {
+    channel_id: String,
+    events: Vec<ChannelEvent>,
+    pubkey: [u8; 32],
+}
+
+/// The agent's verified decision log, or `None` when it has none yet. A log
+/// that fails its integrity check is an error, never an empty list.
+fn read_log(mur_home: &Path, agent: &str) -> Result<Option<Log>> {
+    let agent_home = mur_home.join("agents").join(agent);
+    let store = ChannelStore::new(mur_home);
+    let Some(channel_id) = remembered_channel(&store, &agent_home, HITL_CHANNEL_FILE) else {
+        return Ok(None);
+    };
+    let pubkey = AgentIdentity::load_pubkey(&agent_home)?;
+    let _guard = integrity::read_lock(mur_home, &channel_id);
+    integrity::verify(mur_home, agent, &channel_id, &pubkey).map_err(|e| {
+        anyhow::anyhow!(
+            "the decision log for '{agent}' failed its integrity check: {}. To start a fresh \
+             signed log: stop the agent, then run `mur channel repair {channel_id}` in a terminal.",
+            e.reason
+        )
+    })?;
+    let events = store.load_events(&channel_id)?;
+    Ok(Some(Log {
+        channel_id,
+        events,
+        pubkey,
+    }))
+}
+
+pub fn cmd_hitl_releases(agent: &str, shadow: bool, json: bool) -> Result<()> {
+    let home = resolve_mur_home()?;
+    let name = canonicalize_agent_name(&home, agent);
+    print!("{}", report(&home, &name, shadow, json, Utc::now())?);
+    Ok(())
+}
+
+fn report(
+    mur_home: &Path,
+    agent: &str,
+    shadow: bool,
+    json: bool,
+    now: DateTime<Utc>,
+) -> Result<String> {
+    let log = read_log(mur_home, agent)?;
+    // No log yet = nothing to list; an empty event slice yields no rows.
+    let (id, events, key) = match &log {
+        Some(l) => (l.channel_id.as_str(), l.events.as_slice(), &l.pubkey),
+        None => ("", &[][..], &[0u8; 32]),
+    };
+    Ok(if shadow {
+        let rows = shadow_rows(id, events, key);
+        if json {
+            serde_json::to_string_pretty(&rows)? + "\n"
+        } else {
+            render_shadow(&rows, now)
+        }
+    } else {
+        let rows = reviewer_releases(id, events, key);
+        if json {
+            serde_json::to_string_pretty(&rows)? + "\n"
+        } else if rows.is_empty() {
+            NO_RELEASES.into()
+        } else {
+            render_releases(&rows, now)
+        }
+    })
+}
+
+fn yes_no(allow: bool) -> &'static str {
+    if allow { "allow" } else { "deny" }
+}
+
+fn model(d: Decision) -> &'static str {
+    match d {
+        Decision::Allow => "allow",
+        Decision::Ask => "ask",
+    }
+}
+
+fn size(bytes: Option<u64>) -> String {
+    let Some(b) = bytes else {
+        return OVER_CEILING.into();
+    };
+    let mut v = b as f64;
+    let mut unit = 0;
+    while v >= BYTE_STEP && unit + 1 < BYTE_UNITS.len() {
+        v /= BYTE_STEP;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{b} B")
+    } else {
+        format!("{v:.1} {}", BYTE_UNITS[unit])
+    }
+}
+
+fn render_shadow(rows: &[ReleaseRow], now: DateTime<Utc>) -> String {
+    if rows.is_empty() {
+        return NO_SHADOW_ROWS.into();
+    }
+    let mut out = format!(
+        "{:<8}  {:<5}  {:<5}  {:<10}  WHAT\n",
+        "WHEN", "MODEL", "YOU", "SIZE"
+    );
+    for r in rows {
+        out += &format!(
+            "{:<8}  {:<5}  {:<5}  {:<10}  {}\n",
+            format!("{} ago", human(now - r.at)),
+            model(r.verdict.decision),
+            r.human.map(yes_no).unwrap_or(NO_ANSWER),
+            size(r.eligible_bytes),
+            r.label.as_deref().unwrap_or(&r.hitl_id),
+        );
+    }
+    out
+}
+
+fn render_releases(rows: &[ReviewerRelease], now: DateTime<Utc>) -> String {
+    let mut out = format!("{:<8}  WHAT\n", "WHEN");
+    for r in rows {
+        let when =
+            r.at.map(|at| format!("{} ago", human(now - at)))
+                .unwrap_or_else(|| NO_ANSWER.into());
+        out += &format!("{when:<8}  {}\n", r.label.as_deref().unwrap_or(&r.hitl_id));
+    }
+    out
+}
+
+#[cfg(test)]
+#[path = "hitl_releases_tests.rs"]
+mod tests;
