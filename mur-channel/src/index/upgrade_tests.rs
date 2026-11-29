@@ -51,3 +51,44 @@ fn owes_one_rebuild_without(marker: &str) {
         "once rebuilt, reopening must not owe another"
     );
 }
+
+#[test]
+fn a_failed_actor_fix_rebuild_stays_owed_and_is_retried_after_the_marker_is_added() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+    let svc = crate::ChannelService::open(home).unwrap();
+    svc.create_for_agent("mur", crate::service::ChannelOwner::Legacy)
+        .unwrap();
+    drop(svc);
+
+    let db = home.join("index").join("channels").join("channels.db");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "ALTER TABLE channels DROP COLUMN hitl_closing_actor_fix_applied;
+         CREATE TRIGGER boom BEFORE INSERT ON channels
+         BEGIN SELECT RAISE(FAIL, 'induced rebuild failure'); END;",
+    )
+    .unwrap();
+    drop(conn);
+
+    // First open adds the marker (its one chance) but the rebuild fails.
+    let svc = crate::ChannelService::open(home).expect("a failed rebuild must not block open");
+    assert!(svc.index().rebuild_pending().unwrap(), "still owed");
+    drop(svc);
+
+    // Second open: the marker already exists, yet the debt must persist.
+    let svc = crate::ChannelService::open(home).unwrap();
+    assert!(
+        svc.index().rebuild_pending().unwrap(),
+        "the marker being present must not clear the debt"
+    );
+    drop(svc);
+
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch("DROP TRIGGER boom")
+        .unwrap();
+    let svc = crate::ChannelService::open(home).unwrap();
+    assert!(!svc.index().rebuild_pending().unwrap(), "retry pays it");
+    assert_eq!(svc.index().list(10).unwrap().len(), 1);
+}
