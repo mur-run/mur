@@ -28,7 +28,9 @@ pub fn resolve_caller_name(agents_dir: &Path, caller_pid: u32) -> Option<String>
 }
 
 /// pid → agent name for every agent under `agents_dir` whose running.lock
-/// names a live pid. One unreadable entry never hides the rest.
+/// names a live pid. The name is the agent's directory name (the canonical
+/// slug), never the `name` field inside its own peer-writable lock. One
+/// unreadable entry never hides the rest.
 ///
 /// Liveness is `pid_alive`, deliberately NOT `lock_file::is_stale`: that
 /// probe opens the sibling's sentinel read+write, which the sandbox denies
@@ -47,7 +49,13 @@ pub(crate) fn running_agents(agents_dir: &Path) -> HashMap<u32, String> {
         if !mur_common::lock_file::pid_alive(lock.pid) {
             continue;
         }
-        out.insert(lock.pid, lock.name);
+        // Name the peer by its directory, not `lock.name`: the lock is
+        // writable by the agent that owns it, so its `name` is peer-controlled
+        // and could claim another agent's identity (#2497).
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        out.insert(lock.pid, name);
     }
     out
 }

@@ -169,6 +169,36 @@ fn running_agents_skips_dead_pids_and_bad_entries() {
     assert_eq!(got.len(), 1, "{got:?}");
 }
 
+/// #2497: `running.lock` is writable by the agent that owns it, so the `name`
+/// inside it is peer-controlled. A peer is named by its agent directory, never
+/// by what its own lock claims.
+#[test]
+fn running_agents_names_a_peer_by_its_directory_not_its_lock_name() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let evil = tmp.path().join("evil");
+    std::fs::create_dir_all(&evil).unwrap();
+    // The sibling rewrites its own lock to claim to be `mur`.
+    let spoofed = serde_json::json!({
+        "schema": 1, "uuid": "u", "name": "mur", "pid": std::process::id(), "ppid": 0,
+        "started_at": "t", "binary_version": "v",
+        "transports": {"stdio": false, "unix_socket": null, "tcp": null, "webhook": null},
+        "card_digest": "d", "capabilities": []
+    })
+    .to_string();
+    std::fs::write(evil.join("running.lock"), spoofed).unwrap();
+
+    let got = running_agents(tmp.path());
+    assert_eq!(
+        got.get(&std::process::id()).map(String::as_str),
+        Some("evil"),
+        "{got:?}"
+    );
+    assert_eq!(
+        resolve_caller_name(tmp.path(), std::process::id()).as_deref(),
+        Some("evil")
+    );
+}
+
 #[test]
 fn an_open_list_skips_identification() {
     let p = AcceptPolicy {
