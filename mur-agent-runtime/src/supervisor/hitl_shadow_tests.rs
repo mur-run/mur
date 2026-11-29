@@ -129,7 +129,10 @@ async fn hitl_shadow_allow_never_answers_the_pending_approval() {
     };
     respond
         .handle(
-            Some(json!({ "hitl_id": "h1", "allow": false, "surface": "cli" })),
+            Some(json!({
+                "hitl_id": "h1", "allow": false, "surface": "cli",
+                mur_common::hitl::approval_token::PARAM: TOKEN,
+            })),
             &RequestContext::none(),
         )
         .await

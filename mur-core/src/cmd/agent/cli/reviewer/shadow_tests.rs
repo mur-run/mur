@@ -154,13 +154,15 @@ async fn shadow_records_one_verdict_and_leaves_the_gate_to_the_human() {
 }
 
 #[test]
-fn the_deny_carries_the_cli_surface_and_no_token() {
+fn the_deny_carries_the_cli_surface_and_the_token() {
+    // A deny carries the token too, or the runtime records it under surface
+    // `unknown` and never replays it (#2637).
     let home = tempfile::tempdir().unwrap();
-    mur_common::hitl::approval_token::load_or_create(home.path()).unwrap();
+    let token = mur_common::hitl::approval_token::load_or_create(home.path()).unwrap();
     let p = crate::cmd::agent::cli::stream::hitl_respond_params(home.path(), "h1", false, "cli");
     assert_eq!(p["allow"], false);
     assert_eq!(p["surface"], "cli");
-    assert!(p.get(mur_common::hitl::approval_token::PARAM).is_none());
+    assert_eq!(p[mur_common::hitl::approval_token::PARAM], token);
 }
 
 #[tokio::test]

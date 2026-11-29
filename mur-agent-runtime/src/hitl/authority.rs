@@ -100,6 +100,14 @@ impl ApprovalAuthority {
 }
 
 impl ApprovalAuthority {
+    /// Whether the caller proved it is the owner, by the same rules an allow
+    /// is held to. A deny passes `check_from` unauthenticated (it can only
+    /// block), so this is what decides whether its asserted surface may be
+    /// believed (#2637).
+    pub fn authenticates(&self, presented: Option<&str>, trusted_shim: bool) -> bool {
+        self.check_from(true, presented, trusted_shim).is_ok()
+    }
+
     /// Whether `proof` shows an owner-method call on `agent` came from the
     /// user (`mur_common::owner_call`). Unlike an approval this does not
     /// require the seal: an unsealed boot has no peer boundary to protect, and
@@ -159,6 +167,17 @@ mod tests {
 
         let tokenless = ApprovalAuthority::new(None, true);
         assert_eq!(tokenless.check(true, Some(T)), Err(Refusal::NoToken));
+    }
+
+    #[test]
+    fn authenticates_matches_what_an_allow_must_prove() {
+        let sealed = ApprovalAuthority::new(Some(T.into()), true);
+        assert!(sealed.authenticates(Some(T), false));
+        assert!(sealed.authenticates(None, true));
+        assert!(!sealed.authenticates(None, false));
+        assert!(!sealed.authenticates(Some("wrong"), false));
+        let advisory = ApprovalAuthority::new(Some(T.into()), false);
+        assert!(!advisory.authenticates(Some(T), false));
     }
 
     #[test]
