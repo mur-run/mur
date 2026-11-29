@@ -225,6 +225,10 @@ pub fn summarize(ev: &ChannelEvent, channel_id: &str) -> String {
         },
         EventKind::HitlResponse => match serde_json::from_value::<HitlResponse>(ev.payload.clone())
         {
+            Ok(r) if !mur_common::hitl::surface::closes_request(&r.surface) => format!(
+                "ignored {} ({}): not a decision the gate honours, still waiting",
+                r.hitl_id, r.surface
+            ),
             Ok(r) => format!(
                 "{} {} ({})",
                 if r.allow { "approved" } else { "denied" },
@@ -477,6 +481,40 @@ mod tests {
         };
         let line = summarize(&ev, "ch1");
         assert!(line.contains("mur channel approve ch1 h7"), "{line}");
+    }
+
+    /// A response the gate ignores must not read as a decision (#2660).
+    #[test]
+    fn hitl_response_line_only_claims_a_decision_the_gate_honours() {
+        let line = |surface: &str, allow: bool| {
+            let resp = HitlResponse {
+                hitl_id: "h7".into(),
+                action_hash: "abc".into(),
+                allow,
+                reason: String::new(),
+                surface: surface.into(),
+                issued_at: None,
+                label: None,
+            };
+            let ev = mk(
+                1,
+                0,
+                ChannelActor::System,
+                EventKind::HitlResponse,
+                serde_json::to_value(&resp).unwrap(),
+            );
+            summarize(&ev, "ch1")
+        };
+        for s in ["reviewer", "shadow", "unknown", ""] {
+            let l = line(s, true);
+            assert!(
+                l.contains("ignored h7") && l.contains("still waiting"),
+                "{s:?}: {l}"
+            );
+            assert!(!l.contains("approved"), "{s:?}: {l}");
+        }
+        assert!(line("cli", true).contains("approved h7"));
+        assert!(line("policy", false).contains("denied h7"));
     }
 
     /// Consult events render in the raw transcript but are not milestones:

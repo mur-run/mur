@@ -200,3 +200,44 @@ fn hitl_request_sets_pending_and_response_clears_it() {
     .unwrap();
     assert!(!row(&svc).hitl_pending);
 }
+
+#[test]
+fn only_a_response_the_gate_honours_clears_pending() {
+    let tmp = TempDir::new().unwrap();
+    let svc = ChannelService::open(tmp.path()).unwrap();
+    let ch = svc
+        .create_for_agent("mur", crate::service::ChannelOwner::Legacy)
+        .unwrap();
+    svc.append(
+        &ch.id,
+        ChannelActor::System,
+        EventKind::HitlRequest,
+        hitl_request("g"),
+        None,
+    )
+    .unwrap();
+    for surface in ["reviewer", "shadow", "unknown", ""] {
+        let mut resp = hitl_response("g");
+        resp["surface"] = surface.into();
+        svc.append(
+            &ch.id,
+            ChannelActor::System,
+            EventKind::HitlResponse,
+            resp,
+            None,
+        )
+        .unwrap();
+        assert!(hitl_pending(&svc, &ch.id), "{surface:?} must not close it");
+    }
+    let mut resp = hitl_response("g");
+    resp["surface"] = "policy".into();
+    svc.append(
+        &ch.id,
+        ChannelActor::System,
+        EventKind::HitlResponse,
+        resp,
+        None,
+    )
+    .unwrap();
+    assert!(!hitl_pending(&svc, &ch.id), "a policy grant closes it");
+}

@@ -61,6 +61,7 @@ fn unresolved_gates_in(channel_id: &str, events: &[ChannelEvent]) -> Vec<Pending
         .iter()
         .filter(|e| e.kind == EventKind::HitlResponse)
         .filter_map(|e| serde_json::from_value::<HitlResponse>(e.payload.clone()).ok())
+        .filter(|r| mur_common::hitl::surface::closes_request(&r.surface))
         .map(|r| r.hitl_id)
         .collect();
 
@@ -390,6 +391,26 @@ mod pending_hitl_tests {
         let gates = unresolved_gates_in("chan-x", &events);
         assert_eq!(gates.len(), 1);
         assert_eq!(gates[0].hitl_id, "hitl-open");
+    }
+
+    #[test]
+    fn a_response_the_gate_ignores_leaves_the_gate_unresolved() {
+        for (surface, still_open) in [
+            ("reviewer", true),
+            ("shadow", true),
+            ("unknown", true),
+            ("", true),
+            ("auto", false),
+            ("policy", false),
+            ("hub", false),
+        ] {
+            let mut resp = hitl_response_event(2, "h");
+            let mut p: HitlResponse = serde_json::from_value(resp.payload.clone()).unwrap();
+            p.surface = surface.into();
+            resp.payload = serde_json::to_value(&p).unwrap();
+            let gates = unresolved_gates_in("c", &[hitl_request_event(1, "h"), resp]);
+            assert_eq!(gates.len() == 1, still_open, "surface {surface:?}");
+        }
     }
 }
 

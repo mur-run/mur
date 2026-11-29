@@ -46,6 +46,15 @@ pub fn is_human_surface(surface: &str) -> bool {
     HUMAN_SURFACES.contains(&surface)
 }
 
+/// Whether a response with this surface settles the request it names: a
+/// human answer, or the gate's own `auto` / `policy` record of an automatic
+/// grant. `reviewer`, `shadow`, `unknown` and anything else are ignored by
+/// the gate (which keeps waiting), so a display must not call the request
+/// answered either.
+pub fn closes_request(surface: &str) -> bool {
+    is_human_surface(surface) || surface == AUTO_SURFACE || surface == POLICY_SURFACE
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -68,5 +77,15 @@ mod tests {
         assert!(!is_human_surface(POLICY_SURFACE));
         assert!(!is_human_surface(UNKNOWN_SURFACE));
         assert!(!is_human_surface(REVIEWER_SURFACE));
+    }
+
+    #[test]
+    fn closes_request_is_human_plus_auto_and_policy() {
+        for s in ["cli", "hub", "ios", "mcp", "auto", "policy"] {
+            assert!(closes_request(s), "{s}");
+        }
+        for s in ["reviewer", "shadow", "unknown", "", "test"] {
+            assert!(!closes_request(s), "{s}");
+        }
     }
 }

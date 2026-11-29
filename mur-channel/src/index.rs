@@ -82,6 +82,10 @@ const MIGRATION_DDL: &[&str] = &[
     // the old request/response toggle has no `channel_hitl` rows, so it owes
     // one rebuild to re-derive the flag per `hitl_id`. Never read.
     "ALTER TABLE channels ADD COLUMN hitl_by_id_fix_applied INTEGER NOT NULL DEFAULT 1",
+    // Marker-only, same mechanism: a DB folded before only `closes_request`
+    // surfaces settled a gate has `responded` set by reviewer / shadow /
+    // unknown responses the gate ignores. Owes one rebuild. Never read.
+    "ALTER TABLE channels ADD COLUMN hitl_closing_surface_fix_applied INTEGER NOT NULL DEFAULT 1",
 ];
 
 /// Marker-only column for the read-watermark sentinel. Kept out of
@@ -446,7 +450,10 @@ impl ChannelIndex {
             }
             EventKind::HitlResponse => {
                 match serde_json::from_value::<HitlResponse>(ev.payload.clone()) {
-                    Ok(r) => (r.hitl_id, "responded"),
+                    Ok(r) if mur_common::hitl::surface::closes_request(&r.surface) => {
+                        (r.hitl_id, "responded")
+                    }
+                    Ok(_) => return Ok(()),
                     Err(_) => return Ok(()),
                 }
             }
@@ -709,3 +716,5 @@ mod pending;
 mod pending_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod upgrade_tests;

@@ -100,6 +100,11 @@ pub fn fold_members(events: &[ChannelEvent]) -> Vec<MemberRow> {
         if ev.kind == EventKind::HitlResponse
             && let Some(id) = field(ev, &["hitl_id"])
         {
+            // A response the gate ignores (reviewer / shadow / unknown)
+            // leaves the member blocked, as the gate itself stays waiting.
+            if !mur_common::hitl::surface::closes_request(field(ev, &["surface"]).unwrap_or("")) {
+                continue;
+            }
             for row in rows.iter_mut() {
                 if let MemberState::Blocked { hitl_id, .. } = &row.state
                     && hitl_id == id
@@ -631,6 +636,9 @@ fn jobs_dir_gate(home: &Path, fleet: &str) -> (usize, Option<std::time::SystemTi
     (count, max_mtime)
 }
 
+#[cfg(test)]
+#[path = "fleet_rail/ignored_response_tests.rs"]
+mod ignored_response_tests;
 #[cfg(test)]
 #[path = "fleet_rail/tests.rs"]
 mod tests;
