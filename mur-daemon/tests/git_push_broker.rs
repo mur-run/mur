@@ -7,7 +7,7 @@ use mur_channel::ChannelService;
 use mur_common::channel::{ChannelActor, EventKind};
 use mur_common::hitl::{HitlRequest, HitlResponse, RiskTier};
 use mur_common::identity::AgentIdentity;
-use mur_daemon::git_push_broker::{Folded, HumanApprovalVerifier, fold_approvals};
+use mur_daemon::git_push_broker::{Folded, HumanApprovalVerifier, fold_approvals, fold_decisions};
 use mur_git_broker::pending::RequestKey;
 use serde_json::json;
 use std::path::Path;
@@ -76,12 +76,22 @@ fn req_payload(id: &str, hash: &str, at: DateTime<Utc>) -> serde_json::Value {
 }
 
 fn resp_payload(id: &str, hash: &str, allow: bool, at: DateTime<Utc>) -> serde_json::Value {
+    resp_payload_on("hub", id, hash, allow, at)
+}
+
+fn resp_payload_on(
+    surface: &str,
+    id: &str,
+    hash: &str,
+    allow: bool,
+    at: DateTime<Utc>,
+) -> serde_json::Value {
     serde_json::to_value(HitlResponse {
         hitl_id: id.into(),
         action_hash: hash.into(),
         allow,
         reason: String::new(),
-        surface: "hub".into(),
+        surface: surface.into(),
         issued_at: Some(at),
         label: None,
     })
@@ -420,4 +430,125 @@ fn proof_id_ignores_unsigned_store_fields() {
     let a = fold_approvals(w.home.path(), &w.ch, &ev, &p);
     let b = fold_approvals(w.home.path(), &w.ch, &moved, &p);
     assert_eq!(a[0].proof.event_id, b[0].proof.event_id);
+}
+
+/// Router key + `Human` actor, but answered from the given surface.
+fn human_says_on(w: &World, surface: &str, id: &str, hash: &str, allow: bool, at: DateTime<Utc>) {
+    w.svc
+        .append_signed(
+            &w.ch,
+            &w.router,
+            0,
+            human(),
+            EventKind::HitlResponse,
+            resp_payload_on(surface, id, hash, allow, at),
+            None,
+        )
+        .unwrap();
+}
+
+fn decide(w: &World, pending: &[(&str, &str)]) -> Vec<(Folded, bool)> {
+    let ev = w.svc.load_events(&w.ch).unwrap();
+    let p: Vec<_> = pending
+        .iter()
+        .map(|(a, b)| (key(a), b.to_string()))
+        .collect();
+    fold_decisions(w.home.path(), &w.ch, &ev, &p)
+}
+
+/// Machine and unnamed surfaces, signed with an accepted human key (#2628 class).
+const NON_HUMAN: &[&str] = &["auto", "policy", "reviewer", "shadow", "unknown", ""];
+
+#[test]
+fn a_non_human_surface_allow_does_not_release_a_push() {
+    for s in NON_HUMAN {
+        let w = world();
+        ask(&w, "r1", H);
+        human_says_on(&w, s, "r1", H, true, Utc::now());
+        assert!(
+            fold(&w, &[("r1", H)]).is_empty(),
+            "surface {s:?} released a push"
+        );
+        assert!(
+            decide(&w, &[("r1", H)]).is_empty(),
+            "surface {s:?} decided a row"
+        );
+    }
+}
+
+#[test]
+fn a_non_human_surface_deny_does_not_end_a_row() {
+    for s in NON_HUMAN {
+        let w = world();
+        ask(&w, "r1", H);
+        human_says_on(&w, s, "r1", H, false, Utc::now());
+        assert!(
+            decide(&w, &[("r1", H)]).is_empty(),
+            "surface {s:?} ended a row"
+        );
+    }
+}
+
+#[test]
+fn every_human_surface_still_releases_a_push() {
+    for s in ["hub", "cli", "mcp", "ios"] {
+        let w = world();
+        ask(&w, "r1", H);
+        human_says_on(&w, s, "r1", H, true, Utc::now());
+        assert_eq!(fold(&w, &[("r1", H)]).len(), 1, "surface {s:?} was refused");
+    }
+}
+
+#[test]
+fn a_later_machine_allow_does_not_override_a_human_deny() {
+    let w = world();
+    let t = Utc::now();
+    ask(&w, "r1", H);
+    human_says_on(&w, "hub", "r1", H, false, t);
+    human_says_on(&w, "reviewer", "r1", H, true, t + Duration::seconds(1));
+    let d = decide(&w, &[("r1", H)]);
+    assert_eq!(d.len(), 1);
+    assert!(!d[0].1, "a later reviewer allow overrode the human deny");
+    assert!(fold(&w, &[("r1", H)]).is_empty());
+}
+
+#[test]
+fn a_later_machine_deny_does_not_override_a_human_allow() {
+    let w = world();
+    let t = Utc::now();
+    ask(&w, "r1", H);
+    human_says_on(&w, "hub", "r1", H, true, t);
+    human_says_on(&w, "reviewer", "r1", H, false, t + Duration::seconds(1));
+    let d = decide(&w, &[("r1", H)]);
+    assert_eq!(d.len(), 1);
+    assert!(d[0].1, "a later reviewer deny overrode the human allow");
+    assert_eq!(fold(&w, &[("r1", H)]).len(), 1);
+}
+
+#[test]
+fn a_machine_deny_does_not_win_a_tie_against_a_human_allow() {
+    // `deny_wins_a_tie_on_signed_time` must only count human answers.
+    for machine_first in [true, false] {
+        let w = world();
+        let t = Utc::now();
+        ask(&w, "r1", H);
+        if machine_first {
+            human_says_on(&w, "shadow", "r1", H, false, t);
+            human_says_on(&w, "cli", "r1", H, true, t);
+        } else {
+            human_says_on(&w, "cli", "r1", H, true, t);
+            human_says_on(&w, "shadow", "r1", H, false, t);
+        }
+        let d = decide(&w, &[("r1", H)]);
+        assert_eq!(d.len(), 1, "machine_first={machine_first}");
+        assert!(
+            d[0].1,
+            "machine deny won the tie, machine_first={machine_first}"
+        );
+        assert_eq!(
+            fold(&w, &[("r1", H)]).len(),
+            1,
+            "machine_first={machine_first}"
+        );
+    }
 }

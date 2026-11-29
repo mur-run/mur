@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use mur_common::channel::{ChannelEvent, EventKind};
 use mur_common::config::Config;
 use mur_common::hitl::HitlResponse;
+use mur_common::hitl::surface::is_human_surface;
 use mur_core::hitl::authority::{AuthorityCtx, is_human_authority};
 use mur_core::hitl::binding::Requests;
 use mur_git_broker::approval::ApprovalProof;
@@ -192,7 +193,8 @@ pub fn fold_approvals(
 }
 
 /// The newest human decision for each pending row that has one: `true` for an
-/// allow, `false` for a deny. [`fold_approvals`] keeps the allows; the sweep
+/// allow, `false` for a deny. Human means both a human authority signature and
+/// a human surface (`surface::is_human_surface`); anything else is skipped. [`fold_approvals`] keeps the allows; the sweep
 /// ends a row on a deny.
 pub fn fold_decisions(
     mur_home: &Path,
@@ -223,6 +225,18 @@ pub fn fold_decisions(
                 continue;
             }
             if !is_human_authority(&ctx, e) {
+                continue;
+            }
+            // Same surface rule as gate A (#2628): a reviewer / shadow / auto /
+            // policy answer signed by an accepted key is not a person's
+            // decision, so it neither releases nor ends the row. Debug, not
+            // warn: the sweep re-folds the whole log every pass.
+            if !is_human_surface(&r.surface) {
+                tracing::debug!(
+                    request_id = %r.hitl_id,
+                    surface = %r.surface,
+                    "git push decision: non-human surface ignored"
+                );
                 continue;
             }
             let Ok(at) = requests.bind(&r, now) else {
