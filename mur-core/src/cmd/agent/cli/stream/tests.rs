@@ -25,14 +25,14 @@ fn hitl_respond_params_always_carry_a_surface() {
 }
 
 #[test]
-fn hitl_respond_params_carry_the_token_only_on_allow() {
+fn hitl_respond_params_carry_the_token_on_allow_and_deny() {
     use mur_common::hitl::approval_token;
     let home = tempfile::tempdir().unwrap();
     let token = approval_token::load_or_create(home.path()).unwrap();
     let allow = hitl_respond_params(home.path(), "h-1", true, "cli");
     assert_eq!(allow[approval_token::PARAM], token.as_str());
     let deny = hitl_respond_params(home.path(), "h-1", false, "cli");
-    assert!(deny.get(approval_token::PARAM).is_none());
+    assert_eq!(deny[approval_token::PARAM], token.as_str());
 }
 
 #[test]

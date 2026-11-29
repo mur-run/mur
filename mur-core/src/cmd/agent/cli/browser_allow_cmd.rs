@@ -235,7 +235,7 @@ impl AllowOps for ProfileAllowOps<'_> {
             "server": LIVE_ENTRY,
             "host": host,
             "session": session,
-            // `attach` adds the approval token only to an allow.
+            // `attach` adds the home's approval token.
             "allow": true,
         });
         mur_common::hitl::approval_token::attach(&mut params, &self.home)

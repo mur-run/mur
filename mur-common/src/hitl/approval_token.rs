@@ -73,15 +73,14 @@ pub fn load_or_create(mur_home: &Path) -> io::Result<String> {
     }
 }
 
-/// Put the token on `tool/hitl_respond` params that approve.
+/// Put the token on `tool/hitl_respond` params, allow and deny alike.
 ///
-/// A deny is left alone: the runtime accepts a deny from anyone, so sending the
-/// secret with one would only widen where it travels. When no token exists yet
-/// the params go out without one and the runtime's refusal says why.
+/// The runtime accepts a deny from anyone, but it only records the deny's
+/// surface (and so only remembers and replays it as the owner's decision)
+/// when the deny is authenticated (#2637). The token travels the same local
+/// channel an allow already uses. When no token exists yet the params go out
+/// without one and the runtime's refusal says why.
 pub fn attach(params: &mut Value, mur_home: &Path) -> io::Result<()> {
-    if params.get("allow").and_then(Value::as_bool) != Some(true) {
-        return Ok(());
-    }
     if let Some(t) = read(mur_home)?
         && let Some(obj) = params.as_object_mut()
     {
@@ -196,7 +195,7 @@ mod tests {
     }
 
     #[test]
-    fn only_an_allow_carries_the_token() {
+    fn allow_and_deny_both_carry_the_token() {
         let home = tempfile::tempdir().unwrap();
         let token = load_or_create(home.path()).unwrap();
 
@@ -206,9 +205,10 @@ mod tests {
 
         let mut deny = json!({ "hitl_id": "h", "allow": false, "surface": "hub" });
         attach(&mut deny, home.path()).unwrap();
-        assert!(
-            deny.get(PARAM).is_none(),
-            "a deny must not carry the secret"
+        assert_eq!(
+            deny[PARAM],
+            token.as_str(),
+            "a deny carries the token so its surface is trusted (#2637)"
         );
     }
 

@@ -41,6 +41,8 @@ struct Rig {
     write: tokio::net::unix::OwnedWriteHalf,
     gate: tokio::task::JoinHandle<std::collections::HashMap<String, crate::hitl::HitlDecision>>,
     hitl_id: String,
+    /// The gate's decision store, when the rig was built with one.
+    store: Option<Arc<crate::hitl::store::ChannelDecisionStore>>,
     _tmp: tempfile::TempDir,
 }
 
@@ -53,7 +55,28 @@ async fn rig() -> Rig {
 /// `rig`, sharing `trust` between `shim/hello`, `tool/hitl_respond` and the
 /// gate — the wiring `build_dispatcher` does through the runner.
 async fn rig_with(trust: crate::hitl::shim_ticket::ShimTrust) -> Rig {
+    rig_full(trust, false).await
+}
+
+/// `rig`, with the gate remembering decisions in a real signed
+/// `ChannelDecisionStore` under the rig's temp home.
+async fn rig_remembering() -> Rig {
+    rig_full(Default::default(), true).await
+}
+
+async fn rig_full(trust: crate::hitl::shim_ticket::ShimTrust, remember: bool) -> Rig {
     let tmp = tempfile::TempDir::new().unwrap();
+    let store = remember.then(|| {
+        Arc::new(crate::hitl::store::ChannelDecisionStore::new(
+            tmp.path().to_path_buf(),
+            "qa".into(),
+            Arc::new(mur_common::identity::AgentIdentity::generate()),
+            0,
+        ))
+    });
+    let gate_store: Option<Arc<dyn crate::hitl::store::DecisionStore>> = store
+        .clone()
+        .map(|s| s as Arc<dyn crate::hitl::store::DecisionStore>);
     let sock = tmp.path().join("agent.sock");
 
     let approvals: HitlApprovals = Default::default();
@@ -102,7 +125,7 @@ async fn rig_with(trust: crate::hitl::shim_ticket::ShimTrust) -> Rig {
             timeout: GATE_TIMEOUT,
             approvals: &gate_approvals,
             notifier: &gate_notifier,
-            store: None,
+            store: gate_store.as_ref(),
             remember: true,
             shim_trust: Some(&gate_trust),
             parking: None,
@@ -143,6 +166,7 @@ async fn rig_with(trust: crate::hitl::shim_ticket::ShimTrust) -> Rig {
         write,
         gate,
         hitl_id,
+        store,
         _tmp: tmp,
     }
 }
@@ -267,6 +291,60 @@ async fn an_authenticated_deny_keeps_its_human_surface() {
     let d = decisions.get("c1").expect("no decision");
     assert!(!d.allow);
     assert_eq!(d.surface.as_deref(), Some("cli"));
+}
+
+/// #2637 end to end: the gate records what the handler hands it, and the
+/// remembered-decision read-back (`live_decisions`) is what would replay.
+/// Returns the live entry for the pending call's hash, if any.
+async fn remembered_deny(token: Option<&str>) -> Option<crate::hitl::remembered::LiveDecision> {
+    let mut r = rig_remembering().await;
+    let mut p = json!({ "hitl_id": r.hitl_id.clone(), "allow": false, "surface": "cli" });
+    if let Some(t) = token {
+        p[mur_common::hitl::approval_token::PARAM] = json!(t);
+    }
+    let resp = r.respond(1, p).await;
+    assert!(resp["error"].is_null(), "{resp}");
+    let d = r.gate.await.unwrap();
+    assert!(!d["c1"].allow, "the deny must block either way");
+    let store = r.store.expect("rig_remembering has a store");
+    // The row is written regardless; only its surface differs.
+    let logged = mur_channel::ChannelService::open(r._tmp.path())
+        .and_then(|svc| {
+            let marker = r
+                ._tmp
+                .path()
+                .join("agents/qa")
+                .join(mur_common::agent::HITL_CHANNEL_FILE);
+            let id = std::fs::read_to_string(marker)?.trim().to_string();
+            svc.load_events(&id)
+        })
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == mur_common::channel::EventKind::HitlResponse)
+        .count();
+    assert_eq!(logged, 1, "the deny must be in the log");
+    store
+        .list()
+        .unwrap()
+        .into_iter()
+        .find(|l| l.action_hash == "h1")
+}
+
+#[tokio::test]
+async fn a_forged_deny_is_logged_as_unknown_and_never_replays() {
+    assert!(
+        remembered_deny(None).await.is_none(),
+        "an unauthenticated deny must not be a live remembered decision"
+    );
+}
+
+#[tokio::test]
+async fn an_owners_deny_is_remembered_under_its_surface() {
+    let live = remembered_deny(Some(TOKEN))
+        .await
+        .expect("an authenticated deny is remembered");
+    assert!(!live.allow);
+    assert_eq!(live.surface, "cli");
 }
 
 const TASK: &str = "t-self-approve";
