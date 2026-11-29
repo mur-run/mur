@@ -249,7 +249,9 @@ async fn a_machine_surface_deny_does_not_settle_the_gate() {
 /// allow stands, nothing is deferred, and no new request is parked.
 #[tokio::test]
 async fn a_machine_answer_newer_than_a_human_allow_does_not_override_it() {
-    for machine_allow in [false, true] {
+    // Only a machine *deny* can expose an override regression: a machine allow
+    // leaves the outcome allow either way, so it proves nothing here.
+    for machine_allow in [false] {
         let tmp = TempDir::new().unwrap();
         let _router = crate::channel_writer::plant_writer_identity(tmp.path());
         let ch = ChannelService::open(tmp.path())
@@ -358,5 +360,9 @@ async fn a_machine_answer_after_a_human_allow_does_not_override_a_waiting_gate()
     .await
     .unwrap();
     assert!(d.allow, "the human allow must stand: {d:?}");
+    assert!(
+        !d.deferred && d.reason == "approved",
+        "the human allow must stand cleanly: {d:?}"
+    );
     assert_eq!(request_count(tmp.path(), &ch.id), 1);
 }
