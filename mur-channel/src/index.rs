@@ -716,3 +716,5 @@ mod pending;
 mod pending_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod upgrade_tests;
