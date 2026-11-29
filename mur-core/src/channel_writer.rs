@@ -126,8 +126,15 @@ impl Handoff {
     ///
     /// A child signs as the agent that spawned it and as nothing else — a run
     /// that writes on behalf of some other agent falls back to the disk path.
+    ///
+    /// The name is compared ignoring ASCII case, like
+    /// `fleet_run::gate::runs_locally`: a run that gate judged local must get
+    /// the key it was promised (#2560). Whole-name equality only — never a
+    /// prefix.
     fn key_for(&self, signer_agent: &str) -> Option<(&mur_common::identity::AgentIdentity, u32)> {
-        (self.agent == signer_agent).then_some((&self.id, self.kv))
+        self.agent
+            .eq_ignore_ascii_case(signer_agent)
+            .then_some((&self.id, self.kv))
     }
 }
 

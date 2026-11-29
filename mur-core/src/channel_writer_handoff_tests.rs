@@ -98,6 +98,34 @@ fn a_handoff_signs_as_the_agent_it_was_issued_to() {
     );
 }
 
+/// #2560: `fleet_run::gate::runs_locally` compares the trigger agent's name
+/// ignoring case, so the writer must agree: a handoff issued to `orchestrator`
+/// is that agent's key however the name is spelled, or a run judged "local"
+/// would be left without the key it was promised.
+#[test]
+fn a_handoff_is_honoured_for_the_agent_name_in_any_case() {
+    let tmp = TempDir::new().unwrap();
+    let handoff = handoff();
+    let spelled = SELF_ROUTER.to_ascii_uppercase();
+    assert_ne!(spelled, SELF_ROUTER);
+    let key = resolve_writer_key_in(Some(&handoff), tmp.path(), &spelled, refuse(true, false))
+        .expect("the handed-over key must not be refused")
+        .expect("the handed-over key must be returned");
+    assert_eq!(key.source, KeySource::Handoff);
+    assert_eq!(
+        key.id.verifying_key_bytes(),
+        handoff.id.verifying_key_bytes()
+    );
+}
+
+/// Case-insensitive is not a licence for prefixes or other names.
+#[test]
+fn a_handoff_is_still_refused_for_a_different_agent_name() {
+    let handoff = handoff();
+    assert!(handoff.key_for("orchestrato").is_none());
+    assert!(handoff.key_for("Orchestrator2").is_none());
+}
+
 /// With signatures optional, a control-plane event from a loop holding only
 /// its router's key is written UNSIGNED — never signed with the router's
 /// key, which `hitl::authority` would not take a `System` event from.
