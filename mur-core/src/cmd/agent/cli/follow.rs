@@ -225,6 +225,10 @@ pub fn summarize(ev: &ChannelEvent, channel_id: &str) -> String {
         },
         EventKind::HitlResponse => match serde_json::from_value::<HitlResponse>(ev.payload.clone())
         {
+            Ok(r) if !mur_common::hitl::surface::closes_request(&r.surface) => format!(
+                "ignored {} ({}): not a decision the gate honours, still waiting",
+                r.hitl_id, r.surface
+            ),
             Ok(r) => format!(
                 "{} {} ({})",
                 if r.allow { "approved" } else { "denied" },

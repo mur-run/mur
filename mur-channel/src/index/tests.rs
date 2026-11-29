@@ -789,3 +789,35 @@ fn an_index_predating_the_fold_ledger_asks_for_a_rebuild() {
             .unwrap()
     );
 }
+
+#[test]
+fn a_db_folded_before_closes_request_owes_one_rebuild_then_settles() {
+    // Simulate the upgrade: a current DB minus the marker this fix added.
+    let tmp = TempDir::new().unwrap();
+    let store = ChannelStore::new(tmp.path());
+    ChannelIndex::open(tmp.path()).unwrap();
+    let db = tmp
+        .path()
+        .join("index")
+        .join("channels")
+        .join("channels.db");
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch("ALTER TABLE channels DROP COLUMN hitl_closing_surface_fix_applied;")
+            .unwrap();
+    }
+
+    let idx = ChannelIndex::open(tmp.path()).unwrap();
+    assert!(
+        idx.rebuild_pending().unwrap(),
+        "the marker must owe the one-time rebuild"
+    );
+    idx.rebuild_from(&store).unwrap();
+    drop(idx);
+
+    let idx = ChannelIndex::open(tmp.path()).unwrap();
+    assert!(
+        !idx.rebuild_pending().unwrap(),
+        "once rebuilt, reopening must not owe another"
+    );
+}

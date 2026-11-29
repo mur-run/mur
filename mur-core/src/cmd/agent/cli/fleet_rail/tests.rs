@@ -97,31 +97,6 @@ fn a_hitl_request_blocks_and_its_response_unblocks() {
 }
 
 #[test]
-fn a_response_the_gate_ignores_leaves_the_member_blocked() {
-    let req = json!({"hitl_id": "h1", "tool_name": "bash", "summary": "x", "action_hash": "x", "tier": "write"});
-    let mut evs = vec![
-        ev(
-            1,
-            agent("qa"),
-            EventKind::StateChange,
-            json!({"to": "working"}),
-        ),
-        ev(2, agent("qa"), EventKind::HitlRequest, req),
-    ];
-    evs.push(ev(
-        3,
-        ChannelActor::Human {
-            name: "x".into(),
-            key: None,
-        },
-        EventKind::HitlResponse,
-        json!({"hitl_id": "h1", "allow": true, "surface": "reviewer"}),
-    ));
-    let rows = fold_members(&evs);
-    assert!(matches!(rows[0].state, MemberState::Blocked { .. }));
-}
-
-#[test]
 fn tool_calls_annotate_the_working_row() {
     let evs = vec![
         ev(

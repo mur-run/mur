@@ -637,5 +637,8 @@ fn jobs_dir_gate(home: &Path, fleet: &str) -> (usize, Option<std::time::SystemTi
 }
 
 #[cfg(test)]
+#[path = "fleet_rail/ignored_response_tests.rs"]
+mod ignored_response_tests;
+#[cfg(test)]
 #[path = "fleet_rail/tests.rs"]
 mod tests;
