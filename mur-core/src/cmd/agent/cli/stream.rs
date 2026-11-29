@@ -150,9 +150,10 @@ impl StreamMsg {
     }
 }
 
-/// The per-call wire key the runtime sets on a reviewer-eligible call
-/// (`mur-agent-runtime/src/hitl/batch.rs` `REVIEWER_ELIGIBLE_FIELD`).
-pub const REVIEWER_ELIGIBLE_FIELD: &str = "reviewer_eligible";
+/// The per-call wire key the runtime sets on a reviewer-eligible call.
+/// Imported, never copied: a rename on one side must not silently turn
+/// every call ineligible on the other.
+pub use mur_agent_runtime::hitl::batch::REVIEWER_ELIGIBLE_FIELD;
 
 /// A human-in-the-loop tool-approval request, parsed from a
 /// `tool/approval_needed` notification's params.

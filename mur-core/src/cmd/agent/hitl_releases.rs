@@ -10,13 +10,14 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use mur_agent_runtime::hitl::integrity;
 use mur_channel::ChannelStore;
 use mur_common::agent::HITL_CHANNEL_FILE;
 use mur_common::channel::{ChannelEvent, EventKind};
 use mur_common::hitl::HitlResponse;
+use mur_common::hitl::reviewer::verdict::SHADOW_PAYLOAD_KEY;
 use mur_common::hitl::reviewer::{Decision, HitlShadowVerdict, ReviewerVerdict};
 use mur_common::hitl::surface::{REVIEWER_SURFACE, is_human_surface};
 use mur_common::identity::AgentIdentity;
@@ -24,7 +25,6 @@ use serde::Serialize;
 
 use super::hitl_memory::human;
 use super::resolve_mur_home;
-use super::ssh::status::remembered_channel;
 use crate::a2a_dial::canonicalize_agent_name;
 
 /// Printed for a plain `releases` while the reviewer cannot release anything.
@@ -36,6 +36,9 @@ const NO_SHADOW_ROWS: &str = "no shadow verdicts yet — the shadow reviewer has
 const NO_ANSWER: &str = "—";
 /// Shown for `eligible_bytes: None`: the paths were over the sizing ceiling.
 const OVER_CEILING: &str = "> ceiling";
+/// Printed to stderr when signed shadow notes could not be parsed.
+const UNREADABLE_NOTES: &str = "warning: {n} signed shadow verdict(s) could not be read by this \
+                                version of MUR and are not listed";
 const BYTE_UNITS: &[&str] = &["B", "KiB", "MiB", "GiB", "TiB"];
 const BYTE_STEP: f64 = 1024.0;
 
@@ -125,6 +128,20 @@ pub fn shadow_rows(
         .collect()
 }
 
+/// Signed notes under the shadow key that this build cannot parse. They are
+/// left out of the rows, so the count is reported rather than dropped.
+pub fn unreadable_shadow_notes(
+    channel_id: &str,
+    events: &[ChannelEvent],
+    pubkey: &[u8; 32],
+) -> usize {
+    signed(channel_id, events, pubkey)
+        .filter(|e| e.kind == EventKind::Note)
+        .filter(|e| e.payload.get(SHADOW_PAYLOAD_KEY).is_some())
+        .filter(|e| HitlShadowVerdict::from_payload(&e.payload).is_none())
+        .count()
+}
+
 /// Every signed `HitlResponse` the reviewer wrote, newest first.
 pub fn reviewer_releases(
     channel_id: &str,
@@ -151,16 +168,59 @@ struct Log {
     pubkey: [u8; 32],
 }
 
+/// The decision log's channel id from the agent's pointer file. `None` only
+/// when there is no pointer file: the agent has never written a decision. A
+/// pointer that is empty, unreadable or names a log that is not there is
+/// damage, and damage is an error, never an empty list.
+fn pointed_channel(store: &ChannelStore, agent_home: &Path, agent: &str) -> Result<Option<String>> {
+    let path = agent_home.join(HITL_CHANNEL_FILE);
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(e).with_context(|| {
+                format!(
+                    "cannot read the decision-log pointer for '{agent}' ({})",
+                    path.display()
+                )
+            });
+        }
+    };
+    let id = raw.trim();
+    if id.is_empty() {
+        anyhow::bail!(
+            "the decision-log pointer for '{agent}' ({}) is empty",
+            path.display()
+        );
+    }
+    store.load_manifest(id).with_context(|| {
+        format!(
+            "the decision-log pointer for '{agent}' ({}) names channel {id}, which cannot be read",
+            path.display()
+        )
+    })?;
+    Ok(Some(id.to_string()))
+}
+
 /// The agent's verified decision log, or `None` when it has none yet. A log
 /// that fails its integrity check is an error, never an empty list.
 fn read_log(mur_home: &Path, agent: &str) -> Result<Option<Log>> {
     let agent_home = mur_home.join("agents").join(agent);
     let store = ChannelStore::new(mur_home);
-    let Some(channel_id) = remembered_channel(&store, &agent_home, HITL_CHANNEL_FILE) else {
+    let Some(channel_id) = pointed_channel(&store, &agent_home, agent)? else {
         return Ok(None);
     };
-    let pubkey = AgentIdentity::load_pubkey(&agent_home)?;
-    let _guard = integrity::read_lock(mur_home, &channel_id);
+    let pubkey = AgentIdentity::load_pubkey(&agent_home).with_context(|| {
+        format!(
+            "cannot load the signing identity for '{agent}' from {} to verify its decision log",
+            agent_home.display()
+        )
+    })?;
+    // Held until the events are loaded.
+    let guard = integrity::read_lock(mur_home, &channel_id);
+    if guard.is_none() {
+        tracing::debug!(%channel_id, "decision-log lock unavailable; reading unlocked");
+    }
     integrity::verify(mur_home, agent, &channel_id, &pubkey).map_err(|e| {
         anyhow::anyhow!(
             "the decision log for '{agent}' failed its integrity check: {}. To start a fresh \
@@ -201,6 +261,10 @@ fn report(
         if json {
             serde_json::to_string_pretty(&rows)? + "\n"
         } else {
+            let skipped = unreadable_shadow_notes(id, events, key);
+            if skipped > 0 {
+                eprintln!("{}", UNREADABLE_NOTES.replace("{n}", &skipped.to_string()));
+            }
             render_shadow(&rows, now)
         }
     } else {
@@ -243,6 +307,21 @@ fn size(bytes: Option<u64>) -> String {
     }
 }
 
+/// A label for one table cell. Labels come from tool input, so control
+/// characters (ANSI escapes, CR, LF) become visible `\u{..}` escapes and can
+/// neither restyle the terminal nor fake a row.
+fn printable(s: &str) -> String {
+    s.chars()
+        .flat_map(|c| {
+            if c.is_control() {
+                c.escape_unicode().collect::<Vec<_>>()
+            } else {
+                vec![c]
+            }
+        })
+        .collect()
+}
+
 fn render_shadow(rows: &[ReleaseRow], now: DateTime<Utc>) -> String {
     if rows.is_empty() {
         return NO_SHADOW_ROWS.into();
@@ -258,7 +337,7 @@ fn render_shadow(rows: &[ReleaseRow], now: DateTime<Utc>) -> String {
             model(r.verdict.decision),
             r.human.map(yes_no).unwrap_or(NO_ANSWER),
             size(r.eligible_bytes),
-            r.label.as_deref().unwrap_or(&r.hitl_id),
+            printable(r.label.as_deref().unwrap_or(&r.hitl_id)),
         );
     }
     out
@@ -270,7 +349,10 @@ fn render_releases(rows: &[ReviewerRelease], now: DateTime<Utc>) -> String {
         let when =
             r.at.map(|at| format!("{} ago", human(now - at)))
                 .unwrap_or_else(|| NO_ANSWER.into());
-        out += &format!("{when:<8}  {}\n", r.label.as_deref().unwrap_or(&r.hitl_id));
+        out += &format!(
+            "{when:<8}  {}\n",
+            printable(r.label.as_deref().unwrap_or(&r.hitl_id))
+        );
     }
     out
 }

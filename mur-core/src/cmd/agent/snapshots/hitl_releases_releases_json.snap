@@ -1,0 +1,12 @@
+---
+source: mur-core/src/cmd/agent/hitl_releases_tests.rs
+expression: "serde_json::to_string_pretty(&rows).unwrap()"
+---
+[
+  {
+    "hitl_id": "h9",
+    "action_hash": "hash-h9",
+    "at": "2026-11-28T09:00:00Z",
+    "label": "bash: rm -r dist"
+  }
+]

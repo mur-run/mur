@@ -110,9 +110,11 @@ pub(crate) fn spawn_shadow(app: &mut App, task_id: &str, req: &HitlRequest, msgs
     };
     app.reviewer.shadow.done.insert(req.hitl_id.clone());
     let (static_tier, trigger) = classify_with_trigger(&req.tool_name, Some(&req.tool_input));
-    // Known gap (PR-2 sends it on the wire): the CLI does not know the turn's
-    // track root. The runtime redirects the turn's cwd into the track, so the
-    // cwd is under it; §5.1 lists the root as given, not as verified.
+    // Known gap, and a PR-2 merge condition (plan "PR-2 merge conditions"):
+    // the CLI does not know the turn's track root, so the prompt states an
+    // unverified value. The runtime redirects the turn's cwd into the track,
+    // so the cwd is under it. PR-2 sends the root on the wire; `on` must not
+    // ship while this is still the cwd.
     let user = user_prompt(&PromptInput {
         user_messages: &msgs,
         tool: &req.tool_name,

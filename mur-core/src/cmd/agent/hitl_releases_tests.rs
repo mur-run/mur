@@ -216,3 +216,132 @@ fn sizes_are_human_readable() {
     assert_eq!(size(Some(5 * 1024 * 1024)), "5.0 MiB");
     assert_eq!(size(None), OVER_CEILING);
 }
+
+// ── PR #2647 review, findings 3–7 ────────────────────────────────────────
+
+fn pointer(f: &Fixture) -> std::path::PathBuf {
+    f.home.join("agents").join(AGENT).join(HITL_CHANNEL_FILE)
+}
+
+#[test]
+fn a_pointer_to_a_missing_log_is_an_error_not_an_empty_list() {
+    let f = Fixture::new();
+    f.shadow("h1", Decision::Allow, Some(1));
+    std::fs::write(pointer(&f), "no-such-channel\n").unwrap();
+    let err = report(&f.home, AGENT, true, false, Utc::now()).unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(msg.contains("no-such-channel"), "{msg}");
+    assert!(msg.contains(HITL_CHANNEL_FILE), "{msg}");
+}
+
+#[test]
+fn an_empty_pointer_file_is_an_error_not_an_empty_list() {
+    let f = Fixture::new();
+    f.shadow("h1", Decision::Allow, Some(1));
+    std::fs::write(pointer(&f), "  \n").unwrap();
+    let err = report(&f.home, AGENT, false, false, Utc::now()).unwrap_err();
+    assert!(format!("{err:#}").contains(HITL_CHANNEL_FILE), "{err:#}");
+}
+
+#[test]
+fn a_missing_identity_names_the_agent() {
+    let f = Fixture::new();
+    f.shadow("h1", Decision::Allow, Some(1));
+    std::fs::remove_file(f.home.join("agents").join(AGENT).join("identity.pub")).unwrap();
+    let err = report(&f.home, AGENT, true, false, Utc::now()).unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(msg.contains(&format!("'{AGENT}'")), "{msg}");
+    assert!(msg.contains("identity"), "{msg}");
+}
+
+#[test]
+fn signed_shadow_notes_that_do_not_parse_are_counted() {
+    let f = Fixture::new();
+    f.shadow("h1", Decision::Allow, Some(1));
+    // A signed note under the shadow key that this build cannot read.
+    let svc = ChannelService::open(&f.home).unwrap();
+    svc.append_signed(
+        &f.channel_id(),
+        &f.identity,
+        0,
+        ChannelActor::Agent { id: AGENT.into() },
+        EventKind::Note,
+        serde_json::json!({ mur_common::hitl::reviewer::verdict::SHADOW_PAYLOAD_KEY: { "hitl_id": "h2" } }),
+        None,
+    )
+    .unwrap();
+    let id = f.channel_id();
+    let events = ChannelStore::new(&f.home).load_events(&id).unwrap();
+    let key = f.identity.verifying_key_bytes();
+    assert_eq!(ids(&shadow_rows(&id, &events, &key)), ["h1"]);
+    assert_eq!(unreadable_shadow_notes(&id, &events, &key), 1);
+}
+
+#[test]
+fn labels_cannot_inject_terminal_control_codes() {
+    let f = Fixture::new();
+    f.shadow("h1", Decision::Allow, Some(1));
+    f.answer("h1", false, CLI_SURFACE, "bash: ls\x1b[2K\rFAKE ROW\nallow");
+    f.answer("h9", true, REVIEWER_SURFACE, "rm\x1b]0;x\x07 -r dist");
+    for out in [f.report(true, false), f.report(false, false)] {
+        assert!(
+            !out.contains('\x1b') && !out.contains('\r') && !out.contains('\x07'),
+            "{out:?}"
+        );
+        assert_eq!(out.lines().count(), 2, "one header, one row: {out:?}");
+    }
+}
+
+/// Snapshot `rows` as `--json` prints them. Named without the module path:
+/// this module is compiled into both the lib and the `mur` bin test targets,
+/// and both must read the same file.
+fn pin<T: serde::Serialize>(name: &str, rows: &T) {
+    insta::with_settings!({ prepend_module_to_snapshot => false }, {
+        insta::assert_snapshot!(name, serde_json::to_string_pretty(rows).unwrap());
+    });
+}
+
+/// Fixed rows, so the snapshot is stable: this pins the `--json` shape,
+/// including the fields `ReviewerVerdict` brings in from mur-common.
+fn fixed_at() -> DateTime<Utc> {
+    "2026-11-28T09:00:00Z".parse().unwrap()
+}
+
+#[test]
+fn shadow_json_shape_is_pinned() {
+    let v = verdict("h1", Decision::Allow, Some(2048));
+    let rows = vec![ReleaseRow {
+        hitl_id: v.hitl_id,
+        at: fixed_at(),
+        label: Some("bash: rm -rf build".into()),
+        verdict: v.verdict,
+        human: Some(false),
+        eligible_bytes: v.eligible_bytes,
+        paths: v.paths,
+    }];
+    pin("hitl_releases_shadow_json", &rows);
+}
+
+#[test]
+fn releases_json_shape_is_pinned() {
+    let rows = vec![ReviewerRelease {
+        hitl_id: "h9".into(),
+        action_hash: "hash-h9".into(),
+        at: Some(fixed_at()),
+        label: Some("bash: rm -r dist".into()),
+    }];
+    pin("hitl_releases_releases_json", &rows);
+}
+
+#[test]
+fn plain_releases_json_lists_reviewer_answers() {
+    let f = Fixture::new();
+    f.answer("h9", true, REVIEWER_SURFACE, "bash: rm -r dist");
+    f.answer("h1", true, CLI_SURFACE, "bash: make clean");
+    let v: serde_json::Value = serde_json::from_str(&f.report(false, true)).unwrap();
+    let rows = v.as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{v}");
+    assert_eq!(rows[0]["hitl_id"], "h9");
+    assert_eq!(rows[0]["action_hash"], "hash-h9");
+    assert_eq!(rows[0]["label"], "bash: rm -r dist");
+}

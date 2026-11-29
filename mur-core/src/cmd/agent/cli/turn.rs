@@ -204,7 +204,8 @@ pub(super) async fn submit(app: &mut App, tx: &mpsc::Sender<StreamMsg>) {
     app.expired_retry = None;
     app.clear_input();
     code_nav_tip::maybe_offer(app);
-    start_turn(app, trimmed, TurnOrigin::Keystroke, tx);
+    let origin = app.reviewer.take_send_origin(&trimmed);
+    start_turn(app, trimmed, origin, tx);
 }
 
 /// Start a fresh `message/send` turn: record + persist the user text, build

@@ -49,6 +49,10 @@ pub struct ReviewerSession {
     typed: HashMap<String, String>,
     /// The first message the user typed in this conversation.
     first_typed: Option<String>,
+    /// Agent-authored text placed in the composer since the last send — a
+    /// `suggest_replies` pick, the reply ghost, a proposal chip. A send that
+    /// still contains any of it was not written by the user (spec §5.1).
+    composer_agent_text: Vec<String>,
     /// The shadow runner's seams and the gates it already reviewed.
     pub(crate) shadow: shadow::ShadowState,
 }
@@ -88,6 +92,27 @@ impl ReviewerSession {
             if self.first_typed.is_none() {
                 self.first_typed = Some(text.to_string());
             }
+        }
+    }
+
+    /// Agent-authored `text` was just put into the composer.
+    pub fn note_agent_text(&mut self, text: &str) {
+        let t = text.trim();
+        if !t.is_empty() {
+            self.composer_agent_text.push(t.to_string());
+        }
+    }
+
+    /// Who wrote `sent`, the composer text about to open a turn the user
+    /// sent by pressing Enter. `Generated` when it still carries any text the
+    /// agent placed there since the last send; the user only appending to an
+    /// agent's words does not make them the user's. Consumes the record.
+    pub fn take_send_origin(&mut self, sent: &str) -> TurnOrigin {
+        let agent = std::mem::take(&mut self.composer_agent_text);
+        if agent.iter().any(|a| sent.contains(a.as_str())) {
+            TurnOrigin::Generated
+        } else {
+            TurnOrigin::Keystroke
         }
     }
 
@@ -131,6 +156,7 @@ impl ReviewerSession {
         self.origins.clear();
         self.typed.clear();
         self.first_typed = None;
+        self.composer_agent_text.clear();
     }
 }
 

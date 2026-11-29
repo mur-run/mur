@@ -1,0 +1,23 @@
+---
+source: mur-core/src/cmd/agent/hitl_releases_tests.rs
+expression: "serde_json::to_string_pretty(&rows).unwrap()"
+---
+[
+  {
+    "hitl_id": "h1",
+    "at": "2026-11-28T09:00:00Z",
+    "label": "bash: rm -rf build",
+    "verdict": {
+      "model_id": "local-small",
+      "decision": "allow",
+      "reason": "user asked to clean the build",
+      "blast_radius": "turn_track",
+      "latency_ms": 40
+    },
+    "human": false,
+    "eligible_bytes": 2048,
+    "paths": [
+      "~/p/build/out.o"
+    ]
+  }
+]

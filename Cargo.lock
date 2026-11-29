@@ -6710,6 +6710,7 @@ dependencies = [
  "hostname",
  "http-body-util",
  "iana-time-zone",
+ "insta",
  "keyring",
  "lancedb",
  "libc",

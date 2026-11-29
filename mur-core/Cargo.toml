@@ -158,6 +158,7 @@ qdrant = ["dep:qdrant-client"]
 
 [dev-dependencies]
 mur-test-log = { path = "../mur-test-log" }
+insta = { workspace = true }
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"

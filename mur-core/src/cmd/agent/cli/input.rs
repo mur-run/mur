@@ -154,6 +154,10 @@ pub(super) fn completion_accept(app: &mut App) {
     };
     let insert = cand.insert.clone();
     let descend = cand.has_children;
+    // The reply chooser's options are the agent's words (`suggest_replies`).
+    if c.spaced {
+        app.reviewer.note_agent_text(&insert);
+    }
     app.set_input(&insert);
     if descend {
         // Descending into a directory is itself the invitation.
