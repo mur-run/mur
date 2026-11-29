@@ -12,6 +12,7 @@ pub mod bash_spool_sweep;
 pub mod bash_track;
 pub mod bash_trash;
 pub mod browser_request;
+pub(crate) mod cwd_denial;
 pub(crate) mod denial;
 pub mod edit_file;
 pub mod fleet_run;
