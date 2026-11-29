@@ -427,6 +427,13 @@ fn scan_prior(mur_home: &Path, channel_id: &str, hash: &str) -> Result<Prior> {
                 if !super::authority::is_human_authority(&ctx, e) {
                     continue;
                 }
+                // Signed by an accepted key is not enough: the surface must
+                // be a person pressing the key (`auto`, `policy`, `reviewer`,
+                // `shadow` are machines), as gate B already requires (#2627,
+                // #2628). It stays in `responded` above, so it is answered.
+                if !mur_common::hitl::surface::is_human_surface(&r.surface) {
+                    continue;
+                }
                 if r.action_hash != hash || check_fresh(answered_at, now).is_err() {
                     continue;
                 }
@@ -640,5 +647,7 @@ mod owner_authority_tests;
 mod response_binding_tests;
 #[cfg(test)]
 mod sealed_head_tests;
+#[cfg(test)]
+mod surface_tests;
 #[cfg(test)]
 mod tests;

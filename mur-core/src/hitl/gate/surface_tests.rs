@@ -1,0 +1,141 @@
+//! Gate A's prior-answer scan honours `HitlResponse.surface` (#2628).
+//!
+//! `scan_prior` used to accept a response on who signed it alone. A machine
+//! answer (`auto`, `policy`, `reviewer`, `shadow`) signed by an accepted key
+//! could then settle the gate for a person. Gate B already filters on
+//! `mur_common::hitl::surface::is_human_surface` (#2627); gate A must too.
+
+use super::*;
+use mur_common::channel::ChannelActor;
+use tempfile::TempDir;
+
+fn destructive() -> ActionRequest {
+    ActionRequest {
+        tier: RiskTier::Destructive,
+        tool_name: "bash".into(),
+        tool_input: serde_json::json!({ "cmd": "rm -rf build" }),
+        step_or_call_id: "s0".into(),
+        agent_id: "mur".into(),
+        summary: "rm".into(),
+    }
+}
+
+/// Nobody is watching: park and report blocked.
+fn unattended() -> GatePolicy {
+    GatePolicy {
+        yes: false,
+        unanswered: Unanswered::Defer,
+        auto_approve_tiers: vec![],
+    }
+}
+
+fn request_count(home: &Path, ch: &str) -> usize {
+    ChannelService::open(home)
+        .unwrap()
+        .load_events(ch)
+        .unwrap()
+        .iter()
+        .filter(|e| e.kind == EventKind::HitlRequest)
+        .count()
+}
+
+/// Answer `hitl_id` as the human actor, router-signed, from `surface`.
+fn allow_from(home: &Path, ch: &str, hitl_id: &str, surface: &str) {
+    let svc = ChannelService::open(home).unwrap();
+    let req: HitlRequest = svc
+        .load_events(ch)
+        .unwrap()
+        .iter()
+        .filter(|e| e.kind == EventKind::HitlRequest)
+        .filter_map(|e| serde_json::from_value::<HitlRequest>(e.payload.clone()).ok())
+        .find(|r| r.hitl_id == hitl_id)
+        .expect("request exists");
+    let resp = HitlResponse {
+        hitl_id: req.hitl_id,
+        action_hash: req.action_hash,
+        allow: true,
+        reason: "test".into(),
+        surface: surface.into(),
+        issued_at: Some(chrono::Utc::now()),
+        label: None,
+    };
+    crate::channel_writer::append_as_writer(
+        &svc,
+        home,
+        ch,
+        crate::channel_writer::Authorship::out_of_role(
+            crate::channel_writer::Signer::ControlPlane,
+            ChannelActor::local_human(),
+        ),
+        EventKind::HitlResponse,
+        serde_json::to_value(&resp).unwrap(),
+        None,
+    )
+    .unwrap();
+}
+
+/// Park a request, answer it from `surface`, then re-run the gate unattended.
+/// Returns the second decision and how many requests exist afterwards.
+async fn park_answer_rerun(surface: &str) -> (GateDecision, usize) {
+    let tmp = TempDir::new().unwrap();
+    let _router = crate::channel_writer::plant_writer_identity(tmp.path());
+    let ch = ChannelService::open(tmp.path())
+        .unwrap()
+        .create_for_workflow("g", mur_channel::service::ChannelOwner::Legacy)
+        .unwrap();
+    let parked = gate(
+        tmp.path(),
+        &ch.id,
+        &destructive(),
+        &unattended(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let id = parked.hitl_id.expect("parked");
+    allow_from(tmp.path(), &ch.id, &id, surface);
+    let next = gate(
+        tmp.path(),
+        &ch.id,
+        &destructive(),
+        &unattended(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    (next, request_count(tmp.path(), &ch.id))
+}
+
+#[tokio::test]
+async fn a_non_human_surface_answer_does_not_settle_the_gate() {
+    for surface in ["auto", "policy", "reviewer", "shadow", "unknown", ""] {
+        let (next, _) = park_answer_rerun(surface).await;
+        assert!(
+            !next.allow,
+            "a `{surface}` answer released the gate: {next:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_human_surface_answer_still_settles_the_gate() {
+    for surface in ["hub", "cli", "mcp", "ios"] {
+        let (next, _) = park_answer_rerun(surface).await;
+        assert!(next.allow, "a `{surface}` answer must release: {next:?}");
+    }
+}
+
+/// The machine answer still marks its request answered, so the request is
+/// not offered as pending again: the gate asks afresh (a second request)
+/// instead of pointing at a request that already has an answer.
+#[tokio::test]
+async fn a_non_human_surface_answer_still_marks_its_request_answered() {
+    let (next, requests) = park_answer_rerun("reviewer").await;
+    assert!(next.deferred && !next.allow, "{next:?}");
+    assert_eq!(
+        requests, 2,
+        "a fresh request is parked, not the answered one"
+    );
+}
