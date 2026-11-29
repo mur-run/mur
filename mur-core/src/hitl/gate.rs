@@ -366,7 +366,8 @@ enum Prior {
 /// against bytes a human did not see.
 ///
 /// A response settles the action only if it is the human's
-/// (`authority::is_human_authority`), exactly as in the wait loop. The gate's
+/// (`authority::is_human_authority`) and came from a human surface
+/// (`surface::is_human_surface`), exactly as in the wait loop. The gate's
 /// own `--yes` / tier-grant record is router-signed but `System`: it marks its
 /// request answered — that request is not pending, and every listing already
 /// shows it as answered — yet approves nothing, so a later run asks afresh
@@ -425,6 +426,13 @@ fn scan_prior(mur_home: &Path, channel_id: &str, hash: &str) -> Result<Prior> {
                 // Only the human's answer decides. Audit records are skipped,
                 // not counted as "no": a human's earlier answer still stands.
                 if !super::authority::is_human_authority(&ctx, e) {
+                    continue;
+                }
+                // Signed by an accepted key is not enough: the surface must
+                // be a person pressing the key (`auto`, `policy`, `reviewer`,
+                // `shadow` are machines), as gate B already requires (#2627,
+                // #2628). It stays in `responded` above, so it is answered.
+                if !mur_common::hitl::surface::is_human_surface(&r.surface) {
                     continue;
                 }
                 if r.action_hash != hash || check_fresh(answered_at, now).is_err() {
@@ -551,6 +559,20 @@ async fn wait_for_response(
                     );
                     return false;
                 }
+                // Same surface rule as `scan_prior` (#2628): a machine answer
+                // (`auto`, `policy`, `reviewer`, `shadow`) signed by an
+                // accepted key is not a person's decision. Keep waiting; the
+                // timeout fails closed.
+                let surface = e.payload.get("surface").and_then(|v| v.as_str()).unwrap_or("");
+                if !mur_common::hitl::surface::is_human_surface(surface) {
+                    tracing::warn!(
+                        channel_id,
+                        hitl_id,
+                        surface,
+                        "HitlResponse is from a machine surface — ignoring"
+                    );
+                    return false;
+                }
                 true
             });
             (found, requests)
@@ -640,5 +662,7 @@ mod owner_authority_tests;
 mod response_binding_tests;
 #[cfg(test)]
 mod sealed_head_tests;
+#[cfg(test)]
+mod surface_tests;
 #[cfg(test)]
 mod tests;
