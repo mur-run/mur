@@ -605,6 +605,7 @@ impl App {
         self.hist_idx = Some(next);
         let text = self.sent_history[next].clone();
         self.set_input(&text);
+        self.reviewer.note_recalled(&text);
         true
     }
 
@@ -618,6 +619,7 @@ impl App {
             self.hist_idx = Some(i + 1);
             let text = self.sent_history[i + 1].clone();
             self.set_input(&text);
+            self.reviewer.note_recalled(&text);
         } else {
             self.hist_idx = None;
             let stash = std::mem::take(&mut self.hist_stash);

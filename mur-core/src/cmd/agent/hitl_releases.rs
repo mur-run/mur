@@ -239,7 +239,11 @@ fn read_log(mur_home: &Path, agent: &str) -> Result<Option<Log>> {
 pub fn cmd_hitl_releases(agent: &str, shadow: bool, json: bool) -> Result<()> {
     let home = resolve_mur_home()?;
     let name = canonicalize_agent_name(&home, agent);
-    print!("{}", report(&home, &name, shadow, json, Utc::now())?);
+    let (out, warning) = report(&home, &name, shadow, json, Utc::now())?;
+    if let Some(w) = warning {
+        eprintln!("{w}");
+    }
+    print!("{out}");
     Ok(())
 }
 
@@ -249,22 +253,23 @@ fn report(
     shadow: bool,
     json: bool,
     now: DateTime<Utc>,
-) -> Result<String> {
+) -> Result<(String, Option<String>)> {
     let log = read_log(mur_home, agent)?;
     // No log yet = nothing to list; an empty event slice yields no rows.
     let (id, events, key) = match &log {
         Some(l) => (l.channel_id.as_str(), l.events.as_slice(), &l.pubkey),
         None => ("", &[][..], &[0u8; 32]),
     };
-    Ok(if shadow {
+    let mut warning = None;
+    let out = if shadow {
         let rows = shadow_rows(id, events, key);
+        // A warning (stderr) in both modes: `--json` keeps stdout parseable,
+        // and a script reading it still learns that rows were dropped.
+        let skipped = unreadable_shadow_notes(id, events, key);
+        warning = (skipped > 0).then(|| UNREADABLE_NOTES.replace("{n}", &skipped.to_string()));
         if json {
             serde_json::to_string_pretty(&rows)? + "\n"
         } else {
-            let skipped = unreadable_shadow_notes(id, events, key);
-            if skipped > 0 {
-                eprintln!("{}", UNREADABLE_NOTES.replace("{n}", &skipped.to_string()));
-            }
             render_shadow(&rows, now)
         }
     } else {
@@ -276,7 +281,8 @@ fn report(
         } else {
             render_releases(&rows, now)
         }
-    })
+    };
+    Ok((out, warning))
 }
 
 fn yes_no(allow: bool) -> &'static str {

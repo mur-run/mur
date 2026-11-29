@@ -387,7 +387,11 @@ pub(super) async fn event_loop(
             // Never closes: PanelHandle in `app` holds a keepalive sender,
             // so this arm can't spin on a dead channel.
             Some(f) = panel_rx.recv() => match f {
-                mur_common::panel::HubFrame::Insert { text } => app.set_input(&text),
+                // Not typed in this terminal: never a `Keystroke` (spec §5.1).
+                mur_common::panel::HubFrame::Insert { text } => {
+                    app.set_input(&text);
+                    app.reviewer.note_agent_text(&text);
+                }
             },
             _ = tokio::time::sleep(Duration::from_millis(SPINNER_MS)), if rebuild_armed => {}
             _ = spinner.tick(), if app.streaming || app.shell.is_running() || app.manage_busy.is_some() => app.tick_spinner(),

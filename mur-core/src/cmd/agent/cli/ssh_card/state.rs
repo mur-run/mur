@@ -66,9 +66,10 @@ impl Origin {
     }
 
     /// The message that resumes the agent's work, if any, and who wrote it.
-    /// The `Tool { resend }` text is `app.last_sent`, the user's own typed
-    /// message, so it stays `Keystroke`; the built hand-back carries the
-    /// agent's `reason` and is `Generated` (spec §5.1).
+    /// The `Tool { resend }` text is `app.last_sent`, reported `Keystroke`
+    /// here; `hand_back_to_agent` downgrades it to `Generated` unless that
+    /// send was the user's. The built hand-back carries the agent's `reason`
+    /// and is `Generated` (spec §5.1).
     pub fn hand_back(&self) -> Option<(String, TurnOrigin)> {
         match self {
             Self::Direct => None,

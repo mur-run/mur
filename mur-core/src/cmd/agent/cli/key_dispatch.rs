@@ -3,7 +3,16 @@
 
 use super::*;
 
+/// One terminal event. Afterwards an empty composer clears the reviewer's
+/// agent-text mark: only text entered after that is the user's (spec §5.1).
 pub(super) async fn handle_event(app: &mut App, ev: Event, tx: &mpsc::Sender<StreamMsg>) {
+    dispatch_event(app, ev, tx).await;
+    if app.input_text().is_empty() {
+        app.reviewer.composer_emptied();
+    }
+}
+
+async fn dispatch_event(app: &mut App, ev: Event, tx: &mpsc::Sender<StreamMsg>) {
     match ev {
         Event::Key(key) if key.kind == KeyEventKind::Press || key.kind == KeyEventKind::Repeat => {
             let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -213,6 +222,7 @@ pub(super) async fn handle_event(app: &mut App, ev: Event, tx: &mpsc::Sender<Str
                         && let Some(text) = app.expired_retry.take()
                     {
                         app.set_input(&text);
+                        app.reviewer.note_recalled(&text);
                     }
                 }
                 KeyCode::PageUp => {
@@ -275,6 +285,7 @@ pub(super) async fn handle_event(app: &mut App, ev: Event, tx: &mpsc::Sender<Str
                             let restore = app.turn_has_bubble() && app.input_text().is_empty();
                             if restore && let Some(text) = app.last_sent.clone() {
                                 app.set_input(&text);
+                                app.reviewer.note_recalled(&text);
                                 if app.withdraw_cancelled_turn() {
                                     app.retract_cancelled_turn();
                                 }

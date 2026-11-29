@@ -19,6 +19,11 @@ pub(super) async fn submit(app: &mut App, tx: &mpsc::Sender<StreamMsg>) {
     if trimmed.is_empty() && app.pending_image.is_none() {
         return;
     }
+    // Who wrote the line, read before skill expansion or @-mention routing
+    // rewrites it (spec §5.1). Recorded under the typed text so ↑/↓ recall
+    // of it carries the same origin.
+    let origin = app.reviewer.send_origin();
+    app.reviewer.note_send(&trimmed, origin);
     app.history_record(&trimmed);
 
     // A pending memory confirmation owns the next line: it is an answer, not a
@@ -204,7 +209,6 @@ pub(super) async fn submit(app: &mut App, tx: &mpsc::Sender<StreamMsg>) {
     app.expired_retry = None;
     app.clear_input();
     code_nav_tip::maybe_offer(app);
-    let origin = app.reviewer.take_send_origin(&trimmed);
     start_turn(app, trimmed, origin, tx);
 }
 
@@ -229,6 +233,9 @@ pub(super) fn start_turn(
         return;
     };
     app.reviewer.note_turn(&task_id, &trimmed, origin);
+    // Under the text as sent, too: Esc-Esc and Ctrl+R put back `last_sent`,
+    // the rewritten form.
+    app.reviewer.note_send(&trimmed, origin);
     // The working directory is NOT prose here — it rides as `context.cwd`
     // in `build_params`, every turn.
     let params = build_params(

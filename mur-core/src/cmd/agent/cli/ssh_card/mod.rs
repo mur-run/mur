@@ -552,7 +552,11 @@ fn hand_back_to_agent(
     hand_back: Option<(String, super::reviewer::TurnOrigin)>,
     tx: &mpsc::Sender<StreamMsg>,
 ) {
-    if let Some((text, origin)) = hand_back {
+    if let Some((text, mut origin)) = hand_back {
+        // The resend is `last_sent`; it is the user's only if that send was.
+        if origin == super::reviewer::TurnOrigin::Keystroke {
+            origin = app.reviewer.recalled_origin(&text);
+        }
         // The restart ended any turn still in flight.
         if app.streaming {
             app.drop_dead_turn();

@@ -80,7 +80,9 @@ impl Fixture {
     }
 
     fn report(&self, shadow: bool, json: bool) -> String {
-        report(&self.home, AGENT, shadow, json, Utc::now()).unwrap()
+        report(&self.home, AGENT, shadow, json, Utc::now())
+            .unwrap()
+            .0
     }
 }
 
@@ -275,6 +277,15 @@ fn signed_shadow_notes_that_do_not_parse_are_counted() {
     let key = f.identity.verifying_key_bytes();
     assert_eq!(ids(&shadow_rows(&id, &events, &key)), ["h1"]);
     assert_eq!(unreadable_shadow_notes(&id, &events, &key), 1);
+    // Both modes warn: `--json` must not drop rows silently (#5).
+    for json in [false, true] {
+        let (_, warning) = report(&f.home, AGENT, true, json, Utc::now()).unwrap();
+        assert_eq!(
+            warning,
+            Some(UNREADABLE_NOTES.replace("{n}", "1")),
+            "json={json}"
+        );
+    }
 }
 
 #[test]

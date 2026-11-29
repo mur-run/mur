@@ -8,9 +8,13 @@ use crossterm::event::{KeyEvent, KeyEventState};
 use mur_common::proposal::Proposal;
 
 fn key(code: KeyCode) -> Event {
+    key_with(code, KeyModifiers::NONE)
+}
+
+fn key_with(code: KeyCode, modifiers: KeyModifiers) -> Event {
     Event::Key(KeyEvent {
         code,
-        modifiers: KeyModifiers::NONE,
+        modifiers,
         kind: KeyEventKind::Press,
         state: KeyEventState::NONE,
     })
@@ -109,7 +113,9 @@ async fn agent_text_the_user_replaced_is_a_keystroke_turn() {
     app.proposal = Some(Proposal::reply("rm -rf build"));
     handle_event(&mut app, key(KeyCode::Tab), &tx).await;
 
-    app.clear_input();
+    for _ in 0.."rm -rf build".len() {
+        handle_event(&mut app, key(KeyCode::Backspace), &tx).await;
+    }
     for c in "tidy up".chars() {
         handle_event(&mut app, key(KeyCode::Char(c)), &tx).await;
     }
@@ -135,4 +141,145 @@ async fn agent_text_is_forgotten_once_a_turn_is_sent() {
         Some(TurnOrigin::Keystroke),
         "the earlier pick does not taint a later typed turn"
     );
+}
+
+async fn type_str(app: &mut App, text: &str, tx: &mpsc::Sender<StreamMsg>) {
+    for c in text.chars() {
+        handle_event(app, key(KeyCode::Char(c)), tx).await;
+    }
+}
+
+/// Pick the first chooser option (opens a `Generated` turn) and let it end.
+async fn send_a_pick(app: &mut App, pick: &str, tx: &mpsc::Sender<StreamMsg>) {
+    offer_chooser(app, &[pick, "no"]);
+    handle_event(app, key(KeyCode::Char('1')), tx).await;
+    assert_eq!(origin_of_current(app), Some(TurnOrigin::Generated));
+}
+
+/// S1: one changed character leaves the rest of the agent's words in place.
+#[tokio::test]
+async fn editing_one_character_of_agent_text_stays_generated() {
+    let home = tempfile::tempdir().unwrap();
+    let mut app = app_in(&home);
+    let (tx, _rx) = mpsc::channel(16);
+    app.proposal = Some(Proposal::reply("rm -rf build"));
+    handle_event(&mut app, key(KeyCode::Tab), &tx).await;
+    handle_event(&mut app, key(KeyCode::Backspace), &tx).await;
+    type_str(&mut app, "s", &tx).await;
+    assert_eq!(app.input_text(), "rm -rf buils");
+
+    handle_event(&mut app, key(KeyCode::Enter), &tx).await;
+
+    assert_eq!(origin_of_current(&app), Some(TurnOrigin::Generated));
+}
+
+/// B1: a skill pick is rewritten to `Use the `x` skill.` before it is sent;
+/// the origin is read from the composer, before the rewrite.
+#[tokio::test]
+async fn a_skill_chip_rewritten_before_send_stays_generated() {
+    let home = tempfile::tempdir().unwrap();
+    let mut app = app_in(&home);
+    let (tx, _rx) = mpsc::channel(16);
+    app.skills = vec![complete::Candidate {
+        display: "/deploy".into(),
+        insert: "/deploy ".into(),
+        desc: String::new(),
+        has_children: false,
+    }];
+    offer_chooser(&mut app, &["/deploy prod", "no"]);
+
+    handle_event(&mut app, key(KeyCode::Char('1')), &tx).await;
+
+    assert_eq!(
+        app.last_sent.as_deref(),
+        Some("Use the `deploy` skill. prod")
+    );
+    assert_eq!(origin_of_current(&app), Some(TurnOrigin::Generated));
+}
+
+/// B2: Esc-Esc puts a `Generated` turn's text back; resending it is still
+/// the agent's text.
+#[tokio::test]
+async fn an_esc_restored_pick_stays_generated() {
+    let home = tempfile::tempdir().unwrap();
+    let mut app = app_in(&home);
+    let (tx, _rx) = mpsc::channel(16);
+    send_a_pick(&mut app, "delete target/", &tx).await;
+
+    handle_event(&mut app, key(KeyCode::Esc), &tx).await;
+    handle_event(&mut app, key(KeyCode::Esc), &tx).await;
+    assert_eq!(app.input_text(), "delete target/", "message restored");
+    handle_event(&mut app, key(KeyCode::Enter), &tx).await;
+
+    assert_eq!(origin_of_current(&app), Some(TurnOrigin::Generated));
+}
+
+/// B2: ↑ recall of a picked reply.
+#[tokio::test]
+async fn a_history_recalled_pick_stays_generated() {
+    let home = tempfile::tempdir().unwrap();
+    let mut app = app_in(&home);
+    let (tx, _rx) = mpsc::channel(16);
+    send_a_pick(&mut app, "delete target/", &tx).await;
+    app.streaming = false;
+
+    handle_event(&mut app, key(KeyCode::Up), &tx).await;
+    assert_eq!(app.input_text(), "delete target/");
+    handle_event(&mut app, key(KeyCode::Enter), &tx).await;
+
+    assert_eq!(origin_of_current(&app), Some(TurnOrigin::Generated));
+}
+
+/// B2: Ctrl+R refills `last_sent` after an expired approval.
+#[tokio::test]
+async fn a_ctrl_r_retried_pick_stays_generated() {
+    let home = tempfile::tempdir().unwrap();
+    let mut app = app_in(&home);
+    let (tx, _rx) = mpsc::channel(16);
+    send_a_pick(&mut app, "delete target/", &tx).await;
+    app.streaming = false;
+    app.expired_retry = app.last_sent.clone();
+
+    handle_event(
+        &mut app,
+        key_with(KeyCode::Char('r'), KeyModifiers::CONTROL),
+        &tx,
+    )
+    .await;
+    assert_eq!(app.input_text(), "delete target/");
+    handle_event(&mut app, key(KeyCode::Enter), &tx).await;
+
+    assert_eq!(origin_of_current(&app), Some(TurnOrigin::Generated));
+}
+
+/// The user's own typed line, recalled with ↑, is still theirs.
+#[tokio::test]
+async fn a_history_recalled_typed_line_stays_keystroke() {
+    let home = tempfile::tempdir().unwrap();
+    let mut app = app_in(&home);
+    let (tx, _rx) = mpsc::channel(16);
+    type_str(&mut app, "list the files", &tx).await;
+    handle_event(&mut app, key(KeyCode::Enter), &tx).await;
+    assert_eq!(origin_of_current(&app), Some(TurnOrigin::Keystroke));
+    app.streaming = false;
+
+    handle_event(&mut app, key(KeyCode::Up), &tx).await;
+    handle_event(&mut app, key(KeyCode::Enter), &tx).await;
+
+    assert_eq!(origin_of_current(&app), Some(TurnOrigin::Keystroke));
+}
+
+/// Fail closed: a line from an earlier session's history has no recorded
+/// origin, so recalling it is not trusted.
+#[tokio::test]
+async fn a_history_line_from_an_earlier_session_is_generated() {
+    let home = tempfile::tempdir().unwrap();
+    let mut app = app_in(&home);
+    let (tx, _rx) = mpsc::channel(16);
+    app.history_record("delete target/");
+
+    handle_event(&mut app, key(KeyCode::Up), &tx).await;
+    handle_event(&mut app, key(KeyCode::Enter), &tx).await;
+
+    assert_eq!(origin_of_current(&app), Some(TurnOrigin::Generated));
 }
