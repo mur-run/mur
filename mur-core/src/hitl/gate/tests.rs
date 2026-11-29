@@ -408,7 +408,15 @@ async fn an_agent_cannot_approve_its_own_gated_action() {
     assert_eq!(d.hitl_id.as_deref(), Some(hitl_id.as_str()));
 
     // The human's answer, through the real command, still releases it.
-    crate::cmd::channel::approve_in(tmp.path(), &ch.id, &hitl_id, false, None).unwrap();
+    crate::cmd::channel::approve_in(
+        tmp.path(),
+        mur_common::hitl::surface::CLI_SURFACE,
+        &ch.id,
+        &hitl_id,
+        false,
+        None,
+    )
+    .unwrap();
     let d = gate(tmp.path(), &ch.id, &r, &policy, None, Some("run-3"))
         .await
         .unwrap();

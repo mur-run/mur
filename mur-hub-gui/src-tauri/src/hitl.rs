@@ -61,7 +61,7 @@ pub fn channel_hitl_respond(
     reason: Option<String>,
 ) -> Result<(), String> {
     // `approve` takes `deny`, so invert.
-    mur_core::cmd::channel::approve(&channel_id, &hitl_id, !allow, reason)
+    mur_core::cmd::channel::approve_as(HUB_SURFACE, &channel_id, &hitl_id, !allow, reason)
         .map_err(|e| format!("{e:#}"))
 }
 

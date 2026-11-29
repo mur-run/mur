@@ -511,7 +511,15 @@ async fn after_repair_the_gate_asks_once_and_reuses_the_answer() {
         .await
         .unwrap();
     assert!(d.deferred, "{d:?}");
-    crate::cmd::channel::approve_in(home, &ch, d.hitl_id.as_deref().unwrap(), false, None).unwrap();
+    crate::cmd::channel::approve_in(
+        home,
+        mur_common::hitl::surface::CLI_SURFACE,
+        &ch,
+        d.hitl_id.as_deref().unwrap(),
+        false,
+        None,
+    )
+    .unwrap();
     assert!(
         gate(home, &ch, &a, &unattended(), None, None)
             .await
@@ -527,7 +535,15 @@ async fn after_repair_the_gate_asks_once_and_reuses_the_answer() {
         .unwrap();
     assert!(!d.allow, "{d:?}");
     if let Some(id) = d.hitl_id.as_deref() {
-        crate::cmd::channel::approve_in(home, &ch, id, false, None).unwrap();
+        crate::cmd::channel::approve_in(
+            home,
+            mur_common::hitl::surface::CLI_SURFACE,
+            &ch,
+            id,
+            false,
+            None,
+        )
+        .unwrap();
     }
     assert!(
         !gate(home, &ch, &a, &unattended(), None, None)
@@ -549,7 +565,15 @@ async fn after_repair_the_gate_asks_once_and_reuses_the_answer() {
         !d.reason.contains("integrity"),
         "the fresh chain is clean: {d:?}"
     );
-    crate::cmd::channel::approve_in(home, &ch, d.hitl_id.as_deref().unwrap(), false, None).unwrap();
+    crate::cmd::channel::approve_in(
+        home,
+        mur_common::hitl::surface::CLI_SURFACE,
+        &ch,
+        d.hitl_id.as_deref().unwrap(),
+        false,
+        None,
+    )
+    .unwrap();
 
     // … and that answer is reused.
     let d = gate(home, &ch, &a, &unattended(), None, None)

@@ -132,7 +132,15 @@ fn approve(home: &Path, row: &MonitorRow, verb: &str, index: usize) {
         .find(|r| r.action_hash == hash)
         .map(|r| r.hitl_id)
         .unwrap_or_else(|| panic!("{verb}[{index}] is not parked: drain before approving"));
-    crate::cmd::channel::approve_in(home, &channel, &hitl_id, false, Some("test".into())).unwrap();
+    crate::cmd::channel::approve_in(
+        home,
+        mur_common::hitl::surface::CLI_SURFACE,
+        &channel,
+        &hitl_id,
+        false,
+        Some("test".into()),
+    )
+    .unwrap();
 }
 
 mod approval;

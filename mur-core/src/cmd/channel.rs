@@ -85,8 +85,29 @@ fn unresolved_gates_in(channel_id: &str, events: &[ChannelEvent]) -> Vec<Pending
 }
 
 pub fn approve(channel_id: &str, hitl_id: &str, deny: bool, reason: Option<String>) -> Result<()> {
+    approve_as(
+        mur_common::hitl::surface::CLI_SURFACE,
+        channel_id,
+        hitl_id,
+        deny,
+        reason,
+    )
+}
+
+/// `approve`, recording the answer under `surface` so the audit trail can tell
+/// a Hub answer from a terminal one. `surface` must be a human surface; the
+/// gate ignores anything else, so a non-human value is refused here rather
+/// than written and silently discarded.
+pub fn approve_as(
+    surface: &str,
+    channel_id: &str,
+    hitl_id: &str,
+    deny: bool,
+    reason: Option<String>,
+) -> Result<()> {
     approve_in(
         &crate::paths::mur_root(None),
+        surface,
         channel_id,
         hitl_id,
         deny,
@@ -99,11 +120,16 @@ pub fn approve(channel_id: &str, hitl_id: &str, deny: bool, reason: Option<Strin
 /// seam `backfill_purpose` already uses.
 pub(crate) fn approve_in(
     home: &Path,
+    surface: &str,
     channel_id: &str,
     hitl_id: &str,
     deny: bool,
     reason: Option<String>,
 ) -> Result<()> {
+    anyhow::ensure!(
+        mur_common::hitl::surface::is_human_surface(surface),
+        "refusing to record a HITL answer under non-human surface {surface:?}"
+    );
     let svc = ChannelService::open(home)?;
 
     // Find the matching HitlRequest to echo its action_hash (so the gate's
@@ -131,7 +157,7 @@ pub(crate) fn approve_in(
         action_hash: request.action_hash,
         allow: !deny,
         reason: reason.unwrap_or_default(),
-        surface: mur_common::hitl::surface::CLI_SURFACE.into(),
+        surface: surface.into(),
         issued_at: Some(chrono::Utc::now()),
         label: None,
     };
@@ -373,6 +399,7 @@ mod approve_tests {
     use crate::channel_writer::CONTROL_PLANE_AGENT;
     use mur_channel::ChannelService;
     use mur_common::channel::{ChannelActor, EventKind};
+    use mur_common::hitl::surface::{CLI_SURFACE, HUB_SURFACE};
     use tempfile::TempDir;
 
     /// Park one `HitlRequest` on `channel_id`, with its own `action_hash` so
@@ -449,7 +476,7 @@ mod approve_tests {
         park(tmp.path(), channel, "hitl-older", "hash-older");
         park(tmp.path(), channel, "hitl-newer", "hash-newer");
 
-        approve_in(tmp.path(), channel, "hitl-older", false, None).unwrap();
+        approve_in(tmp.path(), CLI_SURFACE, channel, "hitl-older", false, None).unwrap();
 
         let rs = responses(tmp.path(), channel);
         assert_eq!(rs.len(), 1, "exactly one response must be written: {rs:?}");
@@ -462,6 +489,51 @@ mod approve_tests {
         assert!(rs[0].allow);
     }
 
+    /// #2658. A Hub answer used to be written as `cli`, so the audit trail
+    /// could not tell the two apart. The surface the caller names is the one
+    /// recorded.
+    #[test]
+    fn a_hub_approval_is_recorded_with_surface_hub() {
+        let tmp = TempDir::new().unwrap();
+        let channel = "monitor-m1";
+        park(tmp.path(), channel, "hitl-a", "hash-a");
+
+        approve_in(tmp.path(), HUB_SURFACE, channel, "hitl-a", false, None).unwrap();
+
+        let rs = responses(tmp.path(), channel);
+        assert_eq!(rs.len(), 1, "{rs:?}");
+        assert_eq!(rs[0].surface, "hub");
+        assert!(rs[0].allow);
+    }
+
+    /// Control: the CLI entry point still records `cli`.
+    #[test]
+    fn a_cli_approval_is_still_recorded_with_surface_cli() {
+        let tmp = TempDir::new().unwrap();
+        let channel = "monitor-m1";
+        park(tmp.path(), channel, "hitl-a", "hash-a");
+
+        approve_in(tmp.path(), CLI_SURFACE, channel, "hitl-a", true, None).unwrap();
+
+        let rs = responses(tmp.path(), channel);
+        assert_eq!(rs[0].surface, "cli");
+        assert!(!rs[0].allow);
+    }
+
+    /// A non-human surface would be ignored by the gate, so it is refused
+    /// before anything is written.
+    #[test]
+    fn a_non_human_surface_is_refused_and_writes_nothing() {
+        let tmp = TempDir::new().unwrap();
+        let channel = "monitor-m1";
+        park(tmp.path(), channel, "hitl-a", "hash-a");
+
+        let err = approve_in(tmp.path(), "policy", channel, "hitl-a", false, None).unwrap_err();
+
+        assert!(format!("{err:#}").contains("non-human surface"), "{err:#}");
+        assert!(responses(tmp.path(), channel).is_empty());
+    }
+
     /// The positive control for the test above: without it, an `approve_in`
     /// that ignored `hitl_id` entirely and always took the OLDEST request
     /// would pass. Here the newest is the one named, and it must win.
@@ -472,7 +544,15 @@ mod approve_tests {
         park(tmp.path(), channel, "hitl-older", "hash-older");
         park(tmp.path(), channel, "hitl-newer", "hash-newer");
 
-        approve_in(tmp.path(), channel, "hitl-newer", true, Some("no".into())).unwrap();
+        approve_in(
+            tmp.path(),
+            CLI_SURFACE,
+            channel,
+            "hitl-newer",
+            true,
+            Some("no".into()),
+        )
+        .unwrap();
 
         let rs = responses(tmp.path(), channel);
         assert_eq!(rs.len(), 1);
@@ -488,7 +568,8 @@ mod approve_tests {
         let tmp = TempDir::new().unwrap();
         let channel = "monitor-m1";
         park(tmp.path(), channel, "hitl-older", "hash-older");
-        let err = approve_in(tmp.path(), channel, "hitl-nope", false, None).unwrap_err();
+        let err =
+            approve_in(tmp.path(), CLI_SURFACE, channel, "hitl-nope", false, None).unwrap_err();
         assert!(err.to_string().contains("hitl-nope"), "{err}");
         assert!(
             responses(tmp.path(), channel).is_empty(),
@@ -526,7 +607,8 @@ mod approve_tests {
                 None,
             )
             .unwrap();
-        let err = approve_in(tmp.path(), channel, "hitl-forged", false, None).unwrap_err();
+        let err =
+            approve_in(tmp.path(), CLI_SURFACE, channel, "hitl-forged", false, None).unwrap_err();
         assert!(err.to_string().contains("not signed"), "{err}");
         assert!(responses(tmp.path(), channel).is_empty());
     }
