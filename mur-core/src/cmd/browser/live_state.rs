@@ -160,11 +160,20 @@ mod tests {
         assert!(text.contains("mur browser auth nope"), "{text}");
     }
 
-    fn fake_state() -> InjectedState {
-        InjectedState {
-            file: tempfile::NamedTempFile::new().unwrap(),
-            loaded: Vec::new(),
-        }
+    /// The state file lives in its own fresh directory rather than loose in
+    /// the shared system temp dir, where a Windows runner once refused the
+    /// create with `Access is denied` (os error 5). The returned `TempDir`
+    /// must outlive the state, so callers bind it.
+    fn fake_state() -> (tempfile::TempDir, InjectedState) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+        (
+            dir,
+            InjectedState {
+                file,
+                loaded: Vec::new(),
+            },
+        )
     }
 
     fn s(v: &[&str]) -> Vec<String> {
@@ -175,7 +184,7 @@ mod tests {
     /// injection with no profile mode chosen must bring `--isolated` along.
     #[test]
     fn injection_adds_isolated_when_nothing_chose_a_profile_mode() {
-        let state = fake_state();
+        let (_dir, state) = fake_state();
         let out = args(Some(&state), &s(&["--headless"]));
         assert!(
             out.iter().any(|a| a.starts_with("--storage-state=")),
@@ -186,7 +195,7 @@ mod tests {
 
     #[test]
     fn injection_does_not_repeat_isolated() {
-        let state = fake_state();
+        let (_dir, state) = fake_state();
         let out = args(Some(&state), &s(&["--isolated"]));
         assert!(!out.contains(&"--isolated".to_owned()), "{out:?}");
     }
@@ -195,7 +204,7 @@ mod tests {
     /// passing both makes @playwright/mcp refuse to launch.
     #[test]
     fn explicit_user_data_dir_suppresses_isolated() {
-        let state = fake_state();
+        let (_dir, state) = fake_state();
         for form in [
             s(&["--user-data-dir", "/tmp/p"]),
             s(&["--user-data-dir=/tmp/p"]),
