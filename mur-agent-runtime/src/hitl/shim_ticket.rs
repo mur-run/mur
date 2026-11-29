@@ -256,21 +256,53 @@ fn is_strict_descendant(pid: u32, ancestor: u32, parent: impl Fn(u32) -> Option<
     false
 }
 
+/// `PROC_PIDT_SHORTBSDINFO` from `<sys/proc_info.h>`. Not in the `libc`
+/// release this workspace locks, so declared here (as `mur-track` does).
+/// Unlike `PROC_PIDTBSDINFO`, which is EPERM for another user's process, the
+/// kernel answers it for any pid: a terminal launched through root's
+/// `/usr/bin/login` (Ghostty, Terminal.app) puts a root process in the
+/// owner's own lineage, and the full flavor broke the walk there.
+#[cfg(target_os = "macos")]
+const PROC_PIDT_SHORTBSDINFO: libc::c_int = 13;
+
+/// `struct proc_bsdshortinfo` from `<sys/proc_info.h>`.
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct ProcBsdShortInfo {
+    pid: u32,
+    ppid: u32,
+    pgid: u32,
+    status: u32,
+    comm: [libc::c_char; 16],
+    flags: u32,
+    uid: libc::uid_t,
+    gid: libc::gid_t,
+    ruid: libc::uid_t,
+    rgid: libc::gid_t,
+    svuid: libc::uid_t,
+    svgid: libc::gid_t,
+    rfu: u32,
+}
+
+#[cfg(target_os = "macos")]
+const _: () = assert!(std::mem::size_of::<ProcBsdShortInfo>() == 64);
+
 #[cfg(target_os = "macos")]
 pub(crate) fn parent_of(pid: u32) -> Option<u32> {
-    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
-    // SAFETY: `info` is a correctly sized, writable proc_bsdinfo.
+    // SAFETY: the struct is plain integers; all-zero is a valid value.
+    let mut info: ProcBsdShortInfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<ProcBsdShortInfo>() as libc::c_int;
+    // SAFETY: `info` is `size` writable bytes laid out as the flavor's struct.
     let rc = unsafe {
         libc::proc_pidinfo(
             pid as libc::c_int,
-            libc::PROC_PIDTBSDINFO,
+            PROC_PIDT_SHORTBSDINFO,
             0,
-            &mut info as *mut _ as *mut libc::c_void,
+            (&raw mut info).cast(),
             size,
         )
     };
-    (rc == size).then_some(info.pbi_ppid)
+    (rc == size).then_some(info.ppid)
 }
 
 #[cfg(target_os = "linux")]
@@ -431,6 +463,15 @@ mod tests {
         } else {
             7
         })));
+    }
+
+    /// Another user's process must not break the walk. launchd is
+    /// root-owned and always present, so this holds on any Mac without a
+    /// real terminal — CI's lineage has no root process to trip over.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_root_owned_process_still_reports_its_parent() {
+        assert_eq!(parent_of(1), Some(0));
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
