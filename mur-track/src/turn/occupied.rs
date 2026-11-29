@@ -139,15 +139,20 @@ pub(super) mod status {
     use super::Probe;
     use std::io::{self, ErrorKind};
 
+    /// How many uids the kernel prints on the `Uid:` line.
+    pub(super) const UID_SLOTS: usize = 4;
+
     /// The uids on its `Uid:` line: real, effective, saved and filesystem.
-    /// `None` when the line is missing, empty, or holds a non-number.
-    pub(in super::super) fn uids(status: &str) -> Option<Vec<u32>> {
+    /// `None` when the line is missing, holds a non-number, or holds other
+    /// than exactly four uids: a missing slot might be ours, so a partial
+    /// line is no answer.
+    pub(in super::super) fn uids(status: &str) -> Option<[u32; UID_SLOTS]> {
         let line = status.lines().find_map(|l| l.strip_prefix("Uid:"))?;
         let ids: Vec<u32> = line
             .split_whitespace()
             .map(|n| n.parse().ok())
             .collect::<Option<_>>()?;
-        (!ids.is_empty()).then_some(ids)
+        ids.try_into().ok()
     }
 
     /// Classify a process whose working directory refused us, from the
@@ -240,7 +245,7 @@ pub(super) mod imp {
     }
 
     /// Real, effective, saved and filesystem uids of `/proc/<pid>`.
-    pub(in super::super) fn uids(pid: &str) -> io::Result<Vec<u32>> {
+    pub(in super::super) fn uids(pid: &str) -> io::Result<[u32; super::status::UID_SLOTS]> {
         let status = std::fs::read_to_string(format!("/proc/{pid}/status"))?;
         super::status::uids(&status).ok_or_else(|| io::Error::from(ErrorKind::InvalidData))
     }

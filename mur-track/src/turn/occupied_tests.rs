@@ -78,11 +78,28 @@ fn listing_error_is_a_failed_probe() {
 fn status_uids_reads_the_whole_uid_line() {
     use super::occupied::status::uids;
     let setuid = "Name:\tlogin\nUid:\t501\t0\t0\t0\nGid:\t20\t20\t20\t20\n";
-    assert_eq!(uids(setuid), Some(vec![501, 0, 0, 0]));
-    assert_eq!(uids("Uid:\t1000\t1000\t1000\t1000\n"), Some(vec![1000; 4]));
+    assert_eq!(uids(setuid), Some([501, 0, 0, 0]));
+    assert_eq!(uids("Uid:\t1000\t1000\t1000\t1000\n"), Some([1000; 4]));
     assert_eq!(uids("Uid:\t1000\tx\n"), None);
     assert_eq!(uids("Uid:\t\n"), None);
     assert_eq!(uids("Name:\tnone\n"), None);
+}
+
+/// Review on #2649: a `Uid:` line holding fewer (or more) than the four
+/// uids is not a full answer. The missing slots might hold ours, so a
+/// short line must never let a process pass for another user's.
+#[test]
+fn uid_line_without_exactly_four_uids_is_no_answer() {
+    use super::occupied::status::{judge, uids};
+    for line in [
+        "Uid:\t0\n",
+        "Uid:\t0\t0\n",
+        "Uid:\t0\t0\t0\n",
+        "Uid:\t0\t0\t0\t0\t0\n",
+    ] {
+        assert_eq!(uids(line), None, "{line:?}");
+        assert_eq!(judge(Ok(line.to_owned()), &ME), Probe::Opaque, "{line:?}");
+    }
 }
 
 const ME: [u32; 4] = [501; 4];
@@ -236,6 +253,123 @@ mod linux {
         }
         assert!(shields(&t, &classify([probe], false)));
         assert!(shields(&t, &super::super::occupied::scan()));
+    }
+}
+
+/// Review on #2649: the setuid-helper case with real processes, through
+/// the production probe and scan. Changing credentials needs root, so
+/// without it the test reports itself skipped (CI runners are not root;
+/// run it as root, e.g. in a container, to exercise it).
+///
+/// As root, spawn an occupant inside the track with real uid
+/// [`linux_live::UNPRIVILEGED`] and effective and saved uid 0, exactly the
+/// credentials a setuid-root helper exec'd by that user holds. Then rerun
+/// this test binary as that user (the scanner side,
+/// [`linux_live::scanner_side`]): the occupant's `cwd` link must refuse it,
+/// the occupant shares its real uid, so the probe must be opaque and the
+/// strict scan must keep the track.
+#[cfg(target_os = "linux")]
+mod linux_live {
+    use super::super::occupied::{Probe, imp, scan, shields};
+    use std::os::unix::process::CommandExt;
+    use std::path::PathBuf;
+    use std::process::{Child, Command};
+
+    /// The unprivileged user both sides share: `nobody`, which every Linux
+    /// system defines and which owns nothing a test could disturb.
+    pub(super) const UNPRIVILEGED: u32 = 65534;
+    const OCCUPANT_ENV: &str = "MUR_TEST_LIVE_OCCUPANT_PID";
+    const TRACK_ENV: &str = "MUR_TEST_LIVE_TRACK";
+    const SCANNER_TEST: &str = "turn::occupied_tests::linux_live::scanner_side";
+    /// The occupant just has to outlive the test; it is killed on drop.
+    const OCCUPANT_SECS: &str = "600";
+
+    struct Occupant(Child);
+
+    impl Drop for Occupant {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[test]
+    fn setuid_helper_of_ours_shields_the_track_live() {
+        // SAFETY: plain getter.
+        if unsafe { libc::geteuid() } != 0 {
+            eprintln!(
+                "SKIPPED setuid_helper_of_ours_shields_the_track_live: needs root to change credentials"
+            );
+            return;
+        }
+        let (td, t) = super::track();
+        // Let the scanner side reach the track's path for canonicalizing.
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(td.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // `spawn` returns only after the exec succeeded, so the occupant
+        // already sits in the track with its final credentials.
+        let mut cmd = Command::new("sleep");
+        cmd.arg(OCCUPANT_SECS).current_dir(&t);
+        // SAFETY: setresuid is async-signal-safe; nothing else runs here.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setresuid(UNPRIVILEGED, 0, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let occupant = Occupant(cmd.spawn().expect("spawn occupant"));
+        let pid = occupant.0.id();
+
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+        let ids = super::super::occupied::status::uids(&status).unwrap();
+        assert_eq!(ids, [UNPRIVILEGED, 0, 0, 0], "occupant credentials");
+        // Its `cwd` may refuse even root (a container drops
+        // CAP_SYS_PTRACE); `spawn` failing on a bad `chdir` already proves
+        // it sits in the track. Check when the link is readable.
+        if let Ok(cwd) = std::fs::read_link(format!("/proc/{pid}/cwd")) {
+            assert_eq!(cwd, t, "occupant is inside the track");
+        }
+
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", SCANNER_TEST, "--ignored", "--nocapture"])
+            .env(OCCUPANT_ENV, pid.to_string())
+            .env(TRACK_ENV, &t)
+            .uid(UNPRIVILEGED)
+            .gid(UNPRIVILEGED)
+            .output()
+            .expect("run scanner side");
+        let log = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.status.success(), "scanner side failed:\n{log}");
+        assert!(log.contains("1 passed"), "scanner side did not run:\n{log}");
+    }
+
+    /// The scanner half of the test above, run only by it, as
+    /// [`UNPRIVILEGED`].
+    #[test]
+    #[ignore = "driven by setuid_helper_of_ours_shields_the_track_live"]
+    fn scanner_side() {
+        let (Ok(pid), Ok(track)) = (std::env::var(OCCUPANT_ENV), std::env::var(TRACK_ENV)) else {
+            return; // run directly, not by the driver: nothing to check
+        };
+        let pid: u32 = pid.parse().unwrap();
+        let track = PathBuf::from(track);
+        let mine = imp::uids("self").unwrap();
+        assert_eq!(mine, [UNPRIVILEGED; 4], "scanner credentials");
+        let refused = std::fs::read_link(format!("/proc/{pid}/cwd")).unwrap_err();
+        assert_eq!(refused.kind(), std::io::ErrorKind::PermissionDenied);
+        let probe = imp::probe(pid, &mine);
+        assert_eq!(probe, Probe::Opaque, "setuid helper of ours");
+        assert!(
+            shields(&track, &scan()),
+            "the strict scan must keep the track"
+        );
     }
 }
 
