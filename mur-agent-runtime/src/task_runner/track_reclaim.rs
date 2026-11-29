@@ -125,6 +125,7 @@ mod tests {
     use mur_track::TreeClone;
 
     fn repo() -> (tempfile::TempDir, PathBuf) {
+        mur_track::turn::occupancy_testing::ignore_opaque_processes();
         let td = tempfile::tempdir().unwrap();
         let root = mur_track::turn::canonicalize(td.path()).unwrap();
         let git = |args: &[&str]| {

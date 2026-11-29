@@ -19,10 +19,16 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
+mod occupied;
 pub mod reclaim;
+
+#[cfg(any(test, feature = "test-support"))]
+pub use occupied::testing as occupancy_testing;
 pub mod target;
 pub mod warm;
 
+#[cfg(test)]
+mod occupied_tests;
 #[cfg(test)]
 mod reclaim_tests;
 

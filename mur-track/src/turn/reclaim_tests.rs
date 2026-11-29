@@ -22,6 +22,7 @@ fn git(dir: &Path, args: &[&str]) {
 }
 
 fn repo() -> (tempfile::TempDir, PathBuf) {
+    super::occupied::testing::ignore_opaque_processes();
     let td = tempfile::tempdir().unwrap();
     git(td.path(), &["init", "-q"]);
     std::fs::write(td.path().join("a.txt"), "a").unwrap();
@@ -446,6 +447,121 @@ fn half_cloned_track_with_index_writes_no_deleted_list() {
     let saved = reclaim(&p, &stale[0], &td.path().join("half.patch")).unwrap();
     assert!(std::fs::read_to_string(&saved).unwrap().contains("fresh"));
     assert!(!deleted_list(&saved).exists());
+}
+
+/// A child process whose working directory is `dir`; killed on drop.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct Occupant(std::process::Child);
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl Occupant {
+    fn spawn(dir: &Path) -> Self {
+        let child = Command::new("sleep")
+            .arg("600")
+            .current_dir(dir)
+            .spawn()
+            .unwrap();
+        let me = Self(child);
+        // Poll until the OS reports the child inside `dir`, bounded.
+        let want = std::fs::canonicalize(dir).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !super::occupied::scan()
+            .cwds
+            .iter()
+            .any(|c| c.starts_with(&want))
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "child never showed up in {}",
+                dir.display()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        me
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl Drop for Occupant {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// #2639: a track some live process is working in is never reclaimed, even
+/// when its owner file says it is up for grabs — at its root or deeper.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn occupied_track_is_never_stale() {
+    let (_td, p) = repo();
+    let t = TurnTrack::create(&p, "turn-busy", TreeClone::Copy).unwrap();
+    set_owner(&t, &format!("{{\"pid\":{DEAD_PID}}}"));
+    let sub = t.path().join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    for dir in [t.path().to_path_buf(), sub] {
+        let occupant = Occupant::spawn(&dir);
+        assert!(
+            stale_tracks(&p, Duration::ZERO).unwrap().is_empty(),
+            "occupied at {}",
+            dir.display()
+        );
+        drop(occupant);
+    }
+    let stale = stale_tracks(&p, Duration::ZERO).unwrap();
+    assert_eq!(stale.len(), 1, "reclaimable once the occupant has gone");
+    assert_eq!(stale[0].reason, StaleReason::OwnerDead);
+}
+
+/// A process in a sibling whose name shares the track's prefix
+/// (`turn-a` vs `turn-ab`) does not shield it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn occupant_of_a_prefix_named_sibling_does_not_shield() {
+    let (_td, p) = repo();
+    let a = TurnTrack::create(&p, "turn-a", TreeClone::Copy).unwrap();
+    let ab = TurnTrack::create(&p, "turn-ab", TreeClone::Copy).unwrap();
+    set_owner(&a, &format!("{{\"pid\":{DEAD_PID}}}"));
+    let _occupant = Occupant::spawn(ab.path());
+    let stale = stale_tracks(&p, Duration::ZERO).unwrap();
+    assert_eq!(stale.len(), 1);
+    assert_eq!(stale[0].name, "turn-a");
+}
+
+/// An incomplete scan keeps everything: when the process table cannot be
+/// read we cannot say nobody is inside.
+#[test]
+fn incomplete_scan_shields_every_track() {
+    let (_td, p) = repo();
+    let t = TurnTrack::create(&p, "turn-x", TreeClone::Copy).unwrap();
+    let blind = super::occupied::Scan {
+        cwds: Vec::new(),
+        complete: false,
+    };
+    assert!(super::occupied::shields(t.path(), &blind));
+    let sighted = super::occupied::Scan {
+        cwds: Vec::new(),
+        complete: true,
+    };
+    assert!(!super::occupied::shields(t.path(), &sighted));
+}
+
+/// `reclaim` rescans before deleting: a process that entered after
+/// `stale_tracks` ran keeps the track and no patch is left behind.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn reclaim_refuses_a_track_entered_after_the_sweep() {
+    let (_td, p) = repo();
+    let t = TurnTrack::create(&p, "turn-late", TreeClone::Copy).unwrap();
+    set_owner(&t, &format!("{{\"pid\":{DEAD_PID}}}"));
+    let stale = stale_tracks(&p, Duration::ZERO).unwrap();
+    assert_eq!(stale.len(), 1);
+    let _occupant = Occupant::spawn(t.path());
+    let patch = p.join("late.patch");
+    let err = reclaim(&p, &stale[0], &patch).unwrap_err();
+    assert!(format!("{err:#}").contains("kept"), "{err:#}");
+    assert!(t.path().exists());
+    assert!(!patch.exists() && !deleted_list(&patch).exists());
 }
 
 /// #2639: age is measured from the last activity, not from creation. An

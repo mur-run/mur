@@ -11,6 +11,10 @@
 //! only when its owner is dead or released it AND it has been quiet for the
 //! grace period. A track another live process still owns is never touched —
 //! that is how a concurrent session on the same project stays safe.
+//! Neither is a track some live process is standing in (its working
+//! directory is inside it), whatever the files say (#2639). That check is
+//! best-effort: see `occupied` for what it cannot see and why an
+//! unreadable process table keeps every track.
 //!
 //! Reclaiming saves the track's whole diff as a patch first and removes the
 //! worktree only when that write succeeded, so the only copy of a turn's
@@ -82,7 +86,8 @@ pub struct StaleTrack {
 /// worktree of `project` and its git dir holds the turn base file — or, for a
 /// half-created track, its name carries [`TRACK_PREFIX`], it has neither
 /// base nor owner file, and it holds no commits of its own. Fleet worktrees
-/// and stray dirs are never candidates. The git dir is located
+/// and stray dirs are never candidates, and neither is a track that is a
+/// live process's working directory. The git dir is located
 /// through the project, not through the track's `.git` pointer: a gutted
 /// track may have lost that pointer, and git run inside it would then answer
 /// for the project repo.
@@ -118,6 +123,10 @@ pub fn stale_tracks(project: &Path, grace: Duration) -> Result<Vec<StaleTrack>> 
                 reason,
             });
         }
+    }
+    if !out.is_empty() {
+        let scan = super::occupied::scan();
+        out.retain(|t| !super::occupied::shields(&t.path, &scan));
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(out)
@@ -250,6 +259,17 @@ fn judge_incomplete(git_dir: &Path, now: SystemTime, grace: Duration) -> Option<
 /// reserved instead. Returns the path actually written.
 pub fn reclaim(project: &Path, track: &StaleTrack, patch: &Path) -> Result<PathBuf> {
     let patch = save_patch(track, patch)?;
+    // `stale_tracks` may have run a while ago; look again right before the
+    // delete so a process that has since entered the track keeps it. The
+    // saved patch is dropped: nothing was reclaimed.
+    if super::occupied::shields(&track.path, &super::occupied::scan()) {
+        let _ = std::fs::remove_file(&patch);
+        let _ = std::fs::remove_file(deleted_list(&patch));
+        anyhow::bail!(
+            "{} is in use by a live process (or the process list could not be read); kept",
+            track.path.display()
+        );
+    }
     let removed = run_git(
         project,
         &["worktree", "remove", "--force", "--force"],
