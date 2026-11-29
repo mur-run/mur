@@ -73,17 +73,54 @@ fn listing_error_is_a_failed_probe() {
     assert!(!classify(probes, true).complete);
 }
 
-/// Only the effective uid decides whose a process is: a setuid `login`
-/// keeps our real uid but runs as root, and is refused like a stranger.
+/// Every uid on the `Uid:` line is read; a malformed line is no answer.
 #[test]
-fn status_euid_is_the_second_uid_field() {
-    use super::occupied::status_euid;
+fn status_uids_reads_the_whole_uid_line() {
+    use super::occupied::status::uids;
     let setuid = "Name:\tlogin\nUid:\t501\t0\t0\t0\nGid:\t20\t20\t20\t20\n";
-    assert_eq!(status_euid(setuid), Some(0));
-    assert_eq!(status_euid("Uid:\t1000\t1000\t1000\t1000\n"), Some(1000));
-    assert_eq!(status_euid("Uid:\t1000\n"), None);
-    assert_eq!(status_euid("Uid:\tx\ty\n"), None);
-    assert_eq!(status_euid("Name:\tnone\n"), None);
+    assert_eq!(uids(setuid), Some(vec![501, 0, 0, 0]));
+    assert_eq!(uids("Uid:\t1000\t1000\t1000\t1000\n"), Some(vec![1000; 4]));
+    assert_eq!(uids("Uid:\t1000\tx\n"), None);
+    assert_eq!(uids("Uid:\t\n"), None);
+    assert_eq!(uids("Name:\tnone\n"), None);
+}
+
+const ME: [u32; 4] = [501; 4];
+
+/// The reviewer's case on #2642: a child of ours enters a track, then execs
+/// a setuid helper. The helper keeps our real uid and the track as its
+/// working directory, but runs as root, so its `cwd` link refuses us. It
+/// shares a uid with us, so it must stay opaque and keep the track.
+#[test]
+fn setuid_occupant_of_ours_shields_the_track() {
+    use super::occupied::status::judge;
+    let (_td, t) = track();
+    let helper = Ok("Name:\thelper\nUid:\t501\t0\t0\t0\n".to_owned());
+    let probe = judge(helper, &ME);
+    assert_eq!(probe, Probe::Opaque, "setuid helper of ours");
+    assert!(shields(&t, &classify([probe], false)));
+}
+
+/// Only a process that shares none of our uids is another user's.
+#[test]
+fn process_sharing_no_uid_is_foreign() {
+    use super::occupied::status::judge;
+    let root = Ok("Uid:\t0\t0\t0\t0\n".to_owned());
+    assert_eq!(judge(root, &ME), Probe::Foreign);
+    // Our uid in the saved or filesystem slot alone is enough to keep it.
+    let saved = Ok("Uid:\t0\t0\t501\t0\n".to_owned());
+    assert_eq!(judge(saved, &ME), Probe::Opaque);
+}
+
+/// No owner, no verdict; an exit while reading is just gone.
+#[test]
+fn unreadable_status_is_opaque_and_vanished_is_gone() {
+    use super::occupied::status::judge;
+    let denied = Err(io::Error::from(io::ErrorKind::PermissionDenied));
+    assert_eq!(judge(denied, &ME), Probe::Opaque);
+    assert_eq!(judge(Ok("Uid:\tx\n".to_owned()), &ME), Probe::Opaque);
+    let exited = Err(io::Error::from(io::ErrorKind::NotFound));
+    assert_eq!(judge(exited, &ME), Probe::Gone);
 }
 
 #[cfg(target_os = "linux")]
@@ -93,9 +130,12 @@ mod linux {
     use std::os::unix::ffi::OsStrExt;
 
     #[test]
-    fn own_euid_is_read_from_status() {
-        // SAFETY: geteuid has no preconditions.
-        assert_eq!(imp::euid("self").unwrap(), unsafe { libc::geteuid() });
+    fn own_uids_are_read_from_status() {
+        // SAFETY: plain getters.
+        let (uid, euid) = unsafe { (libc::getuid(), libc::geteuid()) };
+        let ids = imp::uids("self").unwrap();
+        assert_eq!(ids.len(), 4, "{ids:?}");
+        assert!(ids.contains(&uid) && ids.contains(&euid), "{ids:?}");
     }
 
     /// A forked child; SIGKILLed and reaped on drop.
@@ -182,8 +222,8 @@ mod linux {
         assert_eq!(n, 1, "child exited without reporting");
         assert_eq!(report, READY, "child setup failed: {:?}", report as char);
 
-        let mine = imp::euid("self").unwrap();
-        let probe = imp::probe(child.0 as u32, mine);
+        let mine = imp::uids("self").unwrap();
+        let probe = imp::probe(child.0 as u32, &mine);
         assert_ne!(probe, Probe::Foreign, "our own child passed as a stranger");
         if can_ptrace() {
             // Root in a container reads the link regardless of dumpability.
@@ -227,7 +267,7 @@ mod macos {
     /// by a policy on its directory (a sandboxed scanner, #2642): skipped.
     #[test]
     fn readable_process_of_ours_is_hidden() {
-        assert_eq!(imp::judge(Ok(501), &[501], || Ok(())), Probe::Hidden);
+        assert_eq!(imp::judge(Ok([501; 3]), &[501], || Ok(())), Probe::Hidden);
         let me = std::process::id() as libc::pid_t;
         assert_eq!(imp::refused(me, &mine()), Probe::Hidden);
     }
@@ -236,7 +276,7 @@ mod macos {
     /// anywhere, so it must never be skipped.
     #[test]
     fn unreadable_process_of_ours_is_opaque() {
-        assert_eq!(imp::judge(Ok(501), &[501], denied), Probe::Opaque);
+        assert_eq!(imp::judge(Ok([501; 3]), &[501], denied), Probe::Opaque);
     }
 
     /// No owner, no verdict: the scan fails closed.
@@ -246,18 +286,34 @@ mod macos {
         assert_eq!(imp::judge(owner, &[501], || Ok(())), Probe::Opaque);
     }
 
-    /// The effective uid decides: `login` keeps our real uid but runs as
-    /// root, and the task-info question is never asked of a stranger.
+    /// Only a process that shares none of our uids is a stranger's, and the
+    /// task-info question is never asked of one.
     #[test]
-    fn foreign_effective_uid_is_foreign() {
-        let probe = imp::judge(Ok(0), &[501, 501, 501], || unreachable!());
+    fn process_sharing_no_uid_is_foreign() {
+        let probe = imp::judge(Ok([0, 0, 0]), &[501, 501, 501], || unreachable!());
         assert_eq!(probe, Probe::Foreign);
+    }
+
+    /// The reviewer's case on #2642: a setuid helper a child of ours exec'd
+    /// inside a track runs as root but keeps our real uid. The kernel then
+    /// refuses the task-info query too (same uid check), so it is opaque,
+    /// never skipped.
+    #[test]
+    fn setuid_occupant_of_ours_is_opaque() {
+        let helper = [0, 501, 0]; // effective, real, saved
+        assert_eq!(
+            imp::judge(Ok(helper), &[501, 501, 501], denied),
+            Probe::Opaque
+        );
     }
 
     #[test]
     fn exit_during_either_query_is_gone() {
         assert_eq!(imp::judge(Err(exited()), &[501], || Ok(())), Probe::Gone);
-        assert_eq!(imp::judge(Ok(501), &[501], || Err(exited())), Probe::Gone);
+        assert_eq!(
+            imp::judge(Ok([501; 3]), &[501], || Err(exited())),
+            Probe::Gone
+        );
     }
 
     /// pid 1 runs as root, so a refusal from it is a stranger's.
