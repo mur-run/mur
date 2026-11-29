@@ -303,6 +303,22 @@ fn labels_cannot_inject_terminal_control_codes() {
     }
 }
 
+#[test]
+fn labels_cannot_hide_text_with_bidi_or_zero_width_chars() {
+    let f = Fixture::new();
+    f.answer(
+        "h9",
+        true,
+        REVIEWER_SURFACE,
+        "rm\u{202E}fdp.\u{200B}x\u{FEFF}",
+    );
+    for out in [f.report(true, false), f.report(false, false)] {
+        for c in ['\u{202E}', '\u{200B}', '\u{FEFF}'] {
+            assert!(!out.contains(c), "{c:?} leaked: {out:?}");
+        }
+    }
+}
+
 /// Snapshot `rows` as `--json` prints them. Named without the module path:
 /// this module is compiled into both the lib and the `mur` bin test targets,
 /// and both must read the same file.

@@ -316,10 +316,18 @@ fn size(bytes: Option<u64>) -> String {
 /// A label for one table cell. Labels come from tool input, so control
 /// characters (ANSI escapes, CR, LF) become visible `\u{..}` escapes and can
 /// neither restyle the terminal nor fake a row.
+/// Zero-width and bidi-control characters: invisible, yet able to reorder or
+/// hide text in a table cell.
+fn is_invisible_format(c: char) -> bool {
+    matches!(c,
+        '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'
+        | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+}
+
 fn printable(s: &str) -> String {
     s.chars()
         .flat_map(|c| {
-            if c.is_control() {
+            if c.is_control() || is_invisible_format(c) {
                 c.escape_unicode().collect::<Vec<_>>()
             } else {
                 vec![c]
