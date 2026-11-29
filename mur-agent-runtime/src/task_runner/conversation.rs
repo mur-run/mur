@@ -523,6 +523,9 @@ impl TaskRunner {
         let Some((session, roots)) = &self.session_cwd else {
             return;
         };
+        // An empty `context.cwd` carries no directory: treat it as absent
+        // rather than refusing a path with nothing to name.
+        let requested = requested.filter(|p| !p.as_os_str().is_empty());
         // The refused path, and its reason when the shape alone decides it;
         // `None` leaves the reason to `classify_cwd_denial`.
         let mut refused: Option<(
@@ -533,6 +536,10 @@ impl TaskRunner {
         // yields a `\\?\` verbatim path that git refuses in `worktree add`
         // and that never equals the project path the track was opened from.
         //
+        // These checks route the turn and explain a refusal; they are not the
+        // security boundary. The kernel sandbox enforces the grants whatever
+        // directory the turn ends up in.
+        //
         // A relative path is refused before it is resolved: it would resolve
         // against this process's own directory, which may be a different
         // entitled project than the caller meant. A path that resolves to a
@@ -540,7 +547,7 @@ impl TaskRunner {
         let entitled = requested.and_then(|req| {
             use crate::tools::cwd_denial::{CwdDenial, cwd_shape_denial};
             if let Some(why) = cwd_shape_denial(req) {
-                tracing::warn!(cwd = %req.display(), "turn cwd is not absolute; keeping conversation cwd");
+                tracing::warn!(cwd = %req.display(), why = ?why, "turn cwd refused by its shape; keeping conversation cwd");
                 refused = Some((req.to_path_buf(), Some(why)));
                 return None;
             }
