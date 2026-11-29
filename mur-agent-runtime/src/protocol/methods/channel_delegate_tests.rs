@@ -711,3 +711,6 @@ async fn a_delegate_without_cwd_stays_in_the_session_dir() {
     let text = reply_text_from(&out);
     assert!(!text.contains("[cwd]"), "absent is not refused: {text}");
 }
+
+#[path = "channel_delegate_cwd_tests.rs"]
+mod cwd_edges;
