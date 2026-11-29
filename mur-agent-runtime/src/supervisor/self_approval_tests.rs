@@ -228,6 +228,47 @@ async fn anyone_may_deny_without_a_token() {
     assert!(!decisions.get("c1").expect("no decision").allow);
 }
 
+/// #2637. An unauthenticated deny still blocks the call, but its asserted
+/// surface is only a claim: it must reach the gate as `unknown`, so a
+/// remembered deny can never replay as the owner's decision.
+#[tokio::test]
+async fn an_unauthenticated_deny_blocks_but_is_not_recorded_as_human() {
+    let mut r = rig().await;
+    let id = r.hitl_id.clone();
+    let resp = r
+        .respond(
+            1,
+            json!({ "hitl_id": id, "allow": false, "surface": "cli" }),
+        )
+        .await;
+    assert!(resp["error"].is_null(), "{resp}");
+    let decisions = r.gate.await.unwrap();
+    let d = decisions.get("c1").expect("no decision");
+    assert!(!d.allow, "the deny must still block");
+    assert_eq!(
+        d.surface.as_deref(),
+        Some(mur_common::hitl::surface::UNKNOWN_SURFACE)
+    );
+}
+
+/// The positive control: a deny that proves it is the owner keeps its surface.
+#[tokio::test]
+async fn an_authenticated_deny_keeps_its_human_surface() {
+    let mut r = rig().await;
+    let id = r.hitl_id.clone();
+    let resp = r
+        .respond(
+            1,
+            json!({ "hitl_id": id, "allow": false, "surface": "cli", "approval_token": TOKEN }),
+        )
+        .await;
+    assert!(resp["error"].is_null(), "{resp}");
+    let decisions = r.gate.await.unwrap();
+    let d = decisions.get("c1").expect("no decision");
+    assert!(!d.allow);
+    assert_eq!(d.surface.as_deref(), Some("cli"));
+}
+
 const TASK: &str = "t-self-approve";
 
 /// The test process is the socket peer. Binding its PARENT as "the CLI"

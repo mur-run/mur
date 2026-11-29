@@ -38,7 +38,7 @@ impl crate::protocol::a2a_server::MethodHandler for HitlRespondHandler {
             crate::protocol::a2a_server::HandlerError::InvalidParams("missing allow".into())
         })?;
         let reason = p["reason"].as_str().map(str::to_string);
-        let surface = p["surface"].as_str().map(str::to_string);
+        let mut surface = p["surface"].as_str().map(str::to_string);
         // Checked BEFORE the pending entry is taken: a refused allow must not
         // consume the gate, or a spawned tool could burn the human's answer.
         let trusted_shim = self.shim_trust.authorizes(ctx.conn.as_deref(), &hitl_id);
@@ -52,6 +52,19 @@ impl crate::protocol::a2a_server::MethodHandler for HitlRespondHandler {
                 tracing::warn!(hitl_id = %hitl_id, refusal = ?r, "refused an unauthenticated HITL allow");
                 crate::protocol::a2a_server::HandlerError::ApprovalRefused(r.message().to_string())
             })?;
+        // A deny passes the check above unauthenticated, but its surface is
+        // only a claim. Remembered under a human surface it would replay for
+        // the full TTL as the owner's decision, so anyone who can reach the
+        // socket could plant one (#2637). It still blocks this request; it
+        // is just recorded as a non-human answer.
+        if !allow
+            && !self.authority.authenticates(
+                p[mur_common::hitl::approval_token::PARAM].as_str(),
+                trusted_shim,
+            )
+        {
+            surface = Some(mur_common::hitl::surface::UNKNOWN_SURFACE.to_string());
+        }
         let tx = self
             .pending_approvals
             .lock()
