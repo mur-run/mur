@@ -511,3 +511,44 @@ fn a_later_machine_allow_does_not_override_a_human_deny() {
     assert!(!d[0].1, "a later reviewer allow overrode the human deny");
     assert!(fold(&w, &[("r1", H)]).is_empty());
 }
+
+#[test]
+fn a_later_machine_deny_does_not_override_a_human_allow() {
+    let w = world();
+    let t = Utc::now();
+    ask(&w, "r1", H);
+    human_says_on(&w, "hub", "r1", H, true, t);
+    human_says_on(&w, "reviewer", "r1", H, false, t + Duration::seconds(1));
+    let d = decide(&w, &[("r1", H)]);
+    assert_eq!(d.len(), 1);
+    assert!(d[0].1, "a later reviewer deny overrode the human allow");
+    assert_eq!(fold(&w, &[("r1", H)]).len(), 1);
+}
+
+#[test]
+fn a_machine_deny_does_not_win_a_tie_against_a_human_allow() {
+    // `deny_wins_a_tie_on_signed_time` must only count human answers.
+    for machine_first in [true, false] {
+        let w = world();
+        let t = Utc::now();
+        ask(&w, "r1", H);
+        if machine_first {
+            human_says_on(&w, "shadow", "r1", H, false, t);
+            human_says_on(&w, "cli", "r1", H, true, t);
+        } else {
+            human_says_on(&w, "cli", "r1", H, true, t);
+            human_says_on(&w, "shadow", "r1", H, false, t);
+        }
+        let d = decide(&w, &[("r1", H)]);
+        assert_eq!(d.len(), 1, "machine_first={machine_first}");
+        assert!(
+            d[0].1,
+            "machine deny won the tie, machine_first={machine_first}"
+        );
+        assert_eq!(
+            fold(&w, &[("r1", H)]).len(),
+            1,
+            "machine_first={machine_first}"
+        );
+    }
+}
