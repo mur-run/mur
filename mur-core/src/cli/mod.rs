@@ -11,7 +11,7 @@ pub mod skill;
 
 pub use actions::*;
 pub use agent::*;
-pub use agent_hitl::AgentHitlAction;
+pub use agent_hitl::{AgentHitlAction, AgentHitlReviewerAction};
 pub use agent_ssh::AgentSshAction;
 pub use skill::IntentAction;
 pub use skill::SkillAction;

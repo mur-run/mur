@@ -55,6 +55,8 @@ pub struct ReleaseRow {
     pub human: Option<bool>,
     pub eligible_bytes: Option<u64>,
     pub paths: Vec<String>,
+    /// The model's §5.2 claim; with `verdict` it decides an honoured allow.
+    pub matches_user_request: bool,
 }
 
 /// One call the reviewer itself released (`HitlResponse { surface: "reviewer" }`).
@@ -123,6 +125,7 @@ pub fn shadow_rows(
                 verdict: v.verdict,
                 eligible_bytes: v.eligible_bytes,
                 paths: v.paths,
+                matches_user_request: v.matches_user_request,
             }
         })
         .collect()
@@ -162,10 +165,10 @@ pub fn reviewer_releases(
 }
 
 /// The agent's verified decision log: its id, events and signing key.
-struct Log {
-    channel_id: String,
-    events: Vec<ChannelEvent>,
-    pubkey: [u8; 32],
+pub(super) struct Log {
+    pub(super) channel_id: String,
+    pub(super) events: Vec<ChannelEvent>,
+    pub(super) pubkey: [u8; 32],
 }
 
 /// The decision log's channel id from the agent's pointer file. `None` only
@@ -204,7 +207,7 @@ fn pointed_channel(store: &ChannelStore, agent_home: &Path, agent: &str) -> Resu
 
 /// The agent's verified decision log, or `None` when it has none yet. A log
 /// that fails its integrity check is an error, never an empty list.
-fn read_log(mur_home: &Path, agent: &str) -> Result<Option<Log>> {
+pub(super) fn read_log(mur_home: &Path, agent: &str) -> Result<Option<Log>> {
     let agent_home = mur_home.join("agents").join(agent);
     let store = ChannelStore::new(mur_home);
     let Some(channel_id) = pointed_channel(&store, &agent_home, agent)? else {
@@ -296,7 +299,7 @@ fn model(d: Decision) -> &'static str {
     }
 }
 
-fn size(bytes: Option<u64>) -> String {
+pub(super) fn size(bytes: Option<u64>) -> String {
     let Some(b) = bytes else {
         return OVER_CEILING.into();
     };

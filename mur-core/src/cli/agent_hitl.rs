@@ -23,6 +23,12 @@ pub enum AgentHitlAction {
         #[arg(long)]
         json: bool,
     },
+    /// Reports on the approval reviewer's shadow run (spec §10). Reads files
+    /// only; the agent need not be running.
+    Reviewer {
+        #[command(subcommand)]
+        action: AgentHitlReviewerAction,
+    },
     /// Forget remembered decisions so the agent asks again. Appends a signed
     /// revocation; nothing is deleted. Needs the agent running.
     Forget {
@@ -56,5 +62,20 @@ pub enum AgentHitlAction {
     Deny {
         /// Id (or unique prefix) from `mur agent hitl <agent> pending`
         id: String,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum AgentHitlReviewerAction {
+    /// Compare the shadow model with a path-only rule over the same eligible
+    /// calls, and report how big those calls were.
+    Baseline {
+        /// Directory names the rule treats as disposable, comma-separated.
+        /// Replaces the default list for this run.
+        #[arg(long, value_delimiter = ',')]
+        disposable: Option<Vec<String>>,
+        /// Machine-readable output
+        #[arg(long)]
+        json: bool,
     },
 }

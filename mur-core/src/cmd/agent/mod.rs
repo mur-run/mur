@@ -38,6 +38,7 @@ mod doctor_no_delete;
 mod doctor_reload;
 mod effort;
 pub mod export;
+mod hitl_baseline;
 mod hitl_memory;
 mod hitl_pending;
 mod hitl_releases;
@@ -113,6 +114,7 @@ pub use doctor::cmd_doctor;
 pub use effort::cmd_effort;
 #[allow(unused_imports)]
 pub use export::cmd_export;
+pub use hitl_baseline::cmd_hitl_baseline;
 pub use hitl_memory::{cmd_hitl_forget, cmd_hitl_list};
 pub use hitl_pending::{cmd_hitl_answer, cmd_hitl_pending};
 pub use hitl_releases::cmd_hitl_releases;
