@@ -42,17 +42,26 @@ pub const REVIEWER_SURFACE: &str = "reviewer";
 /// The responder named no surface. Recorded, never guessed, never human.
 pub const UNKNOWN_SURFACE: &str = "unknown";
 
+use crate::channel::ChannelActor;
+
 pub fn is_human_surface(surface: &str) -> bool {
     HUMAN_SURFACES.contains(&surface)
 }
 
-/// Whether a response with this surface settles the request it names: a
-/// human answer, or the gate's own `auto` / `policy` record of an automatic
-/// grant. `reviewer`, `shadow`, `unknown` and anything else are ignored by
-/// the gate (which keeps waiting), so a display must not call the request
-/// answered either.
-pub fn closes_request(surface: &str) -> bool {
-    is_human_surface(surface) || surface == AUTO_SURFACE || surface == POLICY_SURFACE
+/// Whether a response settles the request it names: a human answer, or the
+/// gate's own `auto` / `policy` record of an automatic grant. `reviewer`,
+/// `shadow`, `unknown` and anything else are ignored by the gate (which keeps
+/// waiting), so a display must not call the request answered either.
+///
+/// `auto` / `policy` count only when `actor` is [`ChannelActor::System`]: the
+/// gate writes that record itself and settles the call without waiting. The
+/// gate's wait loop ignores those surfaces from anyone, so the same surface
+/// under another actor is a response the gate never honours, and the request
+/// it names is still open.
+pub fn closes_request(actor: &ChannelActor, surface: &str) -> bool {
+    is_human_surface(surface)
+        || (matches!(actor, ChannelActor::System)
+            && (surface == AUTO_SURFACE || surface == POLICY_SURFACE))
 }
 
 #[cfg(test)]
@@ -79,13 +88,38 @@ mod tests {
         assert!(!is_human_surface(REVIEWER_SURFACE));
     }
 
-    #[test]
-    fn closes_request_is_human_plus_auto_and_policy() {
-        for s in ["cli", "hub", "ios", "mcp", "auto", "policy"] {
-            assert!(closes_request(s), "{s}");
+    fn human() -> ChannelActor {
+        ChannelActor::Human {
+            name: "you".into(),
+            key: None,
         }
-        for s in ["reviewer", "shadow", "unknown", "", "test"] {
-            assert!(!closes_request(s), "{s}");
+    }
+
+    fn agent() -> ChannelActor {
+        ChannelActor::Agent { id: "qa".into() }
+    }
+
+    #[test]
+    fn closes_request_is_human_plus_system_auto_and_policy() {
+        for actor in [ChannelActor::System, human(), agent()] {
+            for s in ["cli", "hub", "ios", "mcp"] {
+                assert!(closes_request(&actor, s), "{actor:?} {s}");
+            }
+            for s in ["reviewer", "shadow", "unknown", "", "test"] {
+                assert!(!closes_request(&actor, s), "{actor:?} {s}");
+            }
+        }
+        for s in ["auto", "policy"] {
+            assert!(closes_request(&ChannelActor::System, s), "{s}");
+        }
+    }
+
+    #[test]
+    fn auto_and_policy_from_anyone_but_the_gate_leave_the_request_open() {
+        for actor in [human(), agent()] {
+            for s in ["auto", "policy"] {
+                assert!(!closes_request(&actor, s), "{actor:?} {s}");
+            }
         }
     }
 }

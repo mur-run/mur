@@ -60,9 +60,10 @@ fn unresolved_gates_in(channel_id: &str, events: &[ChannelEvent]) -> Vec<Pending
     let responded: std::collections::HashSet<String> = events
         .iter()
         .filter(|e| e.kind == EventKind::HitlResponse)
-        .filter_map(|e| serde_json::from_value::<HitlResponse>(e.payload.clone()).ok())
-        .filter(|r| mur_common::hitl::surface::closes_request(&r.surface))
-        .map(|r| r.hitl_id)
+        .filter_map(|e| {
+            let r = serde_json::from_value::<HitlResponse>(e.payload.clone()).ok()?;
+            mur_common::hitl::surface::closes_request(&e.actor, &r.surface).then_some(r.hitl_id)
+        })
         .collect();
 
     events
@@ -395,16 +396,23 @@ mod pending_hitl_tests {
 
     #[test]
     fn a_response_the_gate_ignores_leaves_the_gate_unresolved() {
-        for (surface, still_open) in [
-            ("reviewer", true),
-            ("shadow", true),
-            ("unknown", true),
-            ("", true),
-            ("auto", false),
-            ("policy", false),
-            ("hub", false),
+        // `auto` / `policy` settle only as the gate's own `System` record.
+        let system = || ChannelActor::System;
+        let human = ChannelActor::local_human;
+        for (actor, surface, still_open) in [
+            (human(), "reviewer", true),
+            (human(), "shadow", true),
+            (human(), "unknown", true),
+            (human(), "", true),
+            (human(), "auto", true),
+            (human(), "policy", true),
+            (system(), "auto", false),
+            (system(), "policy", false),
+            (system(), "reviewer", true),
+            (human(), "hub", false),
         ] {
             let mut resp = hitl_response_event(2, "h");
+            resp.actor = actor;
             let mut p: HitlResponse = serde_json::from_value(resp.payload.clone()).unwrap();
             p.surface = surface.into();
             resp.payload = serde_json::to_value(&p).unwrap();

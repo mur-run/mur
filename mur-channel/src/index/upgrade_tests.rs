@@ -1,9 +1,19 @@
-//! One-time rebuild owed by a DB folded before `surface::closes_request`.
+//! One-time rebuilds owed by a DB folded before `surface::closes_request`,
+//! and again before it held `auto` / `policy` to the gate's `System` actor.
 use super::*;
 use tempfile::TempDir;
 
 #[test]
 fn a_db_folded_before_closes_request_owes_one_rebuild_then_settles() {
+    owes_one_rebuild_without("hitl_closing_surface_fix_applied");
+}
+
+#[test]
+fn a_db_folded_before_the_actor_check_owes_one_rebuild_then_settles() {
+    owes_one_rebuild_without("hitl_closing_actor_fix_applied");
+}
+
+fn owes_one_rebuild_without(marker: &str) {
     let tmp = TempDir::new().unwrap();
     let store = ChannelStore::new(tmp.path());
 
@@ -25,7 +35,7 @@ fn a_db_folded_before_closes_request_owes_one_rebuild_then_settles() {
         .join("channels.db");
     rusqlite::Connection::open(&db)
         .unwrap()
-        .execute_batch("ALTER TABLE channels DROP COLUMN hitl_closing_surface_fix_applied;")
+        .execute_batch(&format!("ALTER TABLE channels DROP COLUMN {marker};"))
         .unwrap();
 
     let idx = ChannelIndex::open(tmp.path()).unwrap();

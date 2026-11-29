@@ -86,6 +86,11 @@ const MIGRATION_DDL: &[&str] = &[
     // surfaces settled a gate has `responded` set by reviewer / shadow /
     // unknown responses the gate ignores. Owes one rebuild. Never read.
     "ALTER TABLE channels ADD COLUMN hitl_closing_surface_fix_applied INTEGER NOT NULL DEFAULT 1",
+    // Marker-only, same mechanism: a DB folded while `auto` / `policy`
+    // closed a request whoever wrote it has `responded` set by responses the
+    // gate never honours (only its own `System` record settles). Owes one
+    // rebuild. Never read.
+    "ALTER TABLE channels ADD COLUMN hitl_closing_actor_fix_applied INTEGER NOT NULL DEFAULT 1",
 ];
 
 /// Marker-only column for the read-watermark sentinel. Kept out of
@@ -450,7 +455,7 @@ impl ChannelIndex {
             }
             EventKind::HitlResponse => {
                 match serde_json::from_value::<HitlResponse>(ev.payload.clone()) {
-                    Ok(r) if mur_common::hitl::surface::closes_request(&r.surface) => {
+                    Ok(r) if mur_common::hitl::surface::closes_request(&ev.actor, &r.surface) => {
                         (r.hitl_id, "responded")
                     }
                     Ok(_) => return Ok(()),

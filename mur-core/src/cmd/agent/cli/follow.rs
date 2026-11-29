@@ -225,7 +225,7 @@ pub fn summarize(ev: &ChannelEvent, channel_id: &str) -> String {
         },
         EventKind::HitlResponse => match serde_json::from_value::<HitlResponse>(ev.payload.clone())
         {
-            Ok(r) if !mur_common::hitl::surface::closes_request(&r.surface) => format!(
+            Ok(r) if !mur_common::hitl::surface::closes_request(&ev.actor, &r.surface) => format!(
                 "ignored {} ({}): not a decision the gate honours, still waiting",
                 r.hitl_id, r.surface
             ),
@@ -486,7 +486,7 @@ mod tests {
     /// A response the gate ignores must not read as a decision (#2660).
     #[test]
     fn hitl_response_line_only_claims_a_decision_the_gate_honours() {
-        let line = |surface: &str, allow: bool| {
+        let line_by = |actor: ChannelActor, surface: &str, allow: bool| {
             let resp = HitlResponse {
                 hitl_id: "h7".into(),
                 action_hash: "abc".into(),
@@ -499,12 +499,13 @@ mod tests {
             let ev = mk(
                 1,
                 0,
-                ChannelActor::System,
+                actor,
                 EventKind::HitlResponse,
                 serde_json::to_value(&resp).unwrap(),
             );
             summarize(&ev, "ch1")
         };
+        let line = |surface: &str, allow: bool| line_by(ChannelActor::System, surface, allow);
         for s in ["reviewer", "shadow", "unknown", ""] {
             let l = line(s, true);
             assert!(
@@ -515,6 +516,12 @@ mod tests {
         }
         assert!(line("cli", true).contains("approved h7"));
         assert!(line("policy", false).contains("denied h7"));
+        // `auto` / `policy` not written by the gate itself: still waiting.
+        let agent = || ChannelActor::Agent { id: "qa".into() };
+        for s in ["auto", "policy"] {
+            let l = line_by(agent(), s, true);
+            assert!(l.contains("ignored h7"), "{s:?}: {l}");
+        }
     }
 
     /// Consult events render in the raw transcript but are not milestones:
