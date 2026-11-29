@@ -4,6 +4,10 @@
 Audit rows are keyed by file path plus the trimmed source text of the matched
 line, not by line number, so unrelated edits that shift lines do not break the
 check. A file with several identical matched lines needs that many rows.
+
+The inventory is split by crate: a row for `<crate>/...` lives in
+`docs/platforms/freebsd-audit/<crate>.md`. The index `freebsd-audit.md` holds
+no rows.
 """
 
 from __future__ import annotations
@@ -15,7 +19,8 @@ from collections import Counter
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-AUDIT = ROOT / "docs" / "platforms" / "freebsd-audit.md"
+AUDIT_INDEX = ROOT / "docs" / "platforms" / "freebsd-audit.md"
+AUDIT_DIR = AUDIT_INDEX.with_suffix("")
 PATTERN = re.compile(r"target_os|target_family|cfg!\(|std::env::consts::OS|systemd|launchd|notify-send|osascript")
 # | `path/to/file.rs` | `code` | ...   (code may use a longer backtick fence)
 ROW = re.compile(r"^\| `([^`]+\.rs)` \| (`+) ?(.*?) ?\2 \|")
@@ -48,13 +53,29 @@ def source_hits() -> Counter[Key]:
     return hits
 
 
-def audit_hits() -> Counter[Key]:
+def crate_of(relative: str) -> str:
+    return relative.split("/", 1)[0]
+
+def audit_file(relative: str) -> Path:
+    return AUDIT_DIR / f"{crate_of(relative)}.md"
+
+def audit_hits() -> tuple[Counter[Key], list[str]]:
     rows: Counter[Key] = Counter()
-    for line in AUDIT.read_text(encoding="utf-8").splitlines():
-        if match := ROW.match(line):
-            relative, _, code = match.groups()
-            rows[(relative, normalize(code.replace("\\|", "|")))] += 1
-    return rows
+    misfiled: list[str] = []
+    for line in AUDIT_INDEX.read_text(encoding="utf-8").splitlines():
+        if ROW.match(line):
+            misfiled.append(f"{AUDIT_INDEX.relative_to(ROOT)}: index holds a row: {line[:100]}")
+    for path in sorted(AUDIT_DIR.glob("*.md")):
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if match := ROW.match(line):
+                relative, _, code = match.groups()
+                if audit_file(relative) != path:
+                    misfiled.append(
+                        f"{path.relative_to(ROOT)}: row for {relative} belongs in "
+                        f"{audit_file(relative).relative_to(ROOT)}"
+                    )
+                rows[(relative, normalize(code.replace("\\|", "|")))] += 1
+    return rows, misfiled
 
 
 def show(entries: Counter[Key]) -> list[str]:
@@ -66,17 +87,23 @@ def show(entries: Counter[Key]) -> list[str]:
 
 def main() -> None:
     current = source_hits()
-    audited = audit_hits()
+    audited, misfiled = audit_hits()
     missing = current - audited
     stale = audited - current
-    if missing or stale:
+    if missing or stale or misfiled:
         if missing:
             print("missing FreeBSD audit rows:", *show(missing), sep="\n  ", file=sys.stderr)
             print("\nadd a row per hit, e.g.:", file=sys.stderr)
             for relative, code in sorted(missing)[:3]:
-                print(f"  | `{relative}` | {encode(code)} | ... |", file=sys.stderr)
+                print(
+                    f"  {audit_file(relative).relative_to(ROOT)}:\n"
+                    f"    | `{relative}` | {encode(code)} | ... |",
+                    file=sys.stderr,
+                )
         if stale:
             print("stale FreeBSD audit rows:", *show(stale), sep="\n  ", file=sys.stderr)
+        if misfiled:
+            print("misfiled FreeBSD audit rows:", *misfiled, sep="\n  ", file=sys.stderr)
         raise SystemExit(1)
     print(f"FreeBSD platform audit covers all {sum(current.values())} source hits")
 
