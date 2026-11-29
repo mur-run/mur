@@ -73,17 +73,71 @@ fn listing_error_is_a_failed_probe() {
     assert!(!classify(probes, true).complete);
 }
 
-/// Only the effective uid decides whose a process is: a setuid `login`
-/// keeps our real uid but runs as root, and is refused like a stranger.
+/// Every uid on the `Uid:` line is read; a malformed line is no answer.
 #[test]
-fn status_euid_is_the_second_uid_field() {
-    use super::occupied::status_euid;
+fn status_uids_reads_the_whole_uid_line() {
+    use super::occupied::status::uids;
     let setuid = "Name:\tlogin\nUid:\t501\t0\t0\t0\nGid:\t20\t20\t20\t20\n";
-    assert_eq!(status_euid(setuid), Some(0));
-    assert_eq!(status_euid("Uid:\t1000\t1000\t1000\t1000\n"), Some(1000));
-    assert_eq!(status_euid("Uid:\t1000\n"), None);
-    assert_eq!(status_euid("Uid:\tx\ty\n"), None);
-    assert_eq!(status_euid("Name:\tnone\n"), None);
+    assert_eq!(uids(setuid), Some([501, 0, 0, 0]));
+    assert_eq!(uids("Uid:\t1000\t1000\t1000\t1000\n"), Some([1000; 4]));
+    assert_eq!(uids("Uid:\t1000\tx\n"), None);
+    assert_eq!(uids("Uid:\t\n"), None);
+    assert_eq!(uids("Name:\tnone\n"), None);
+}
+
+/// Review on #2649: a `Uid:` line holding fewer (or more) than the four
+/// uids is not a full answer. The missing slots might hold ours, so a
+/// short line must never let a process pass for another user's.
+#[test]
+fn uid_line_without_exactly_four_uids_is_no_answer() {
+    use super::occupied::status::{judge, uids};
+    for line in [
+        "Uid:\t0\n",
+        "Uid:\t0\t0\n",
+        "Uid:\t0\t0\t0\n",
+        "Uid:\t0\t0\t0\t0\t0\n",
+    ] {
+        assert_eq!(uids(line), None, "{line:?}");
+        assert_eq!(judge(Ok(line.to_owned()), &ME), Probe::Opaque, "{line:?}");
+    }
+}
+
+const ME: [u32; 4] = [501; 4];
+
+/// The reviewer's case on #2642: a child of ours enters a track, then execs
+/// a setuid helper. The helper keeps our real uid and the track as its
+/// working directory, but runs as root, so its `cwd` link refuses us. It
+/// shares a uid with us, so it must stay opaque and keep the track.
+#[test]
+fn setuid_occupant_of_ours_shields_the_track() {
+    use super::occupied::status::judge;
+    let (_td, t) = track();
+    let helper = Ok("Name:\thelper\nUid:\t501\t0\t0\t0\n".to_owned());
+    let probe = judge(helper, &ME);
+    assert_eq!(probe, Probe::Opaque, "setuid helper of ours");
+    assert!(shields(&t, &classify([probe], false)));
+}
+
+/// Only a process that shares none of our uids is another user's.
+#[test]
+fn process_sharing_no_uid_is_foreign() {
+    use super::occupied::status::judge;
+    let root = Ok("Uid:\t0\t0\t0\t0\n".to_owned());
+    assert_eq!(judge(root, &ME), Probe::Foreign);
+    // Our uid in the saved or filesystem slot alone is enough to keep it.
+    let saved = Ok("Uid:\t0\t0\t501\t0\n".to_owned());
+    assert_eq!(judge(saved, &ME), Probe::Opaque);
+}
+
+/// No owner, no verdict; an exit while reading is just gone.
+#[test]
+fn unreadable_status_is_opaque_and_vanished_is_gone() {
+    use super::occupied::status::judge;
+    let denied = Err(io::Error::from(io::ErrorKind::PermissionDenied));
+    assert_eq!(judge(denied, &ME), Probe::Opaque);
+    assert_eq!(judge(Ok("Uid:\tx\n".to_owned()), &ME), Probe::Opaque);
+    let exited = Err(io::Error::from(io::ErrorKind::NotFound));
+    assert_eq!(judge(exited, &ME), Probe::Gone);
 }
 
 #[cfg(target_os = "linux")]
@@ -93,9 +147,12 @@ mod linux {
     use std::os::unix::ffi::OsStrExt;
 
     #[test]
-    fn own_euid_is_read_from_status() {
-        // SAFETY: geteuid has no preconditions.
-        assert_eq!(imp::euid("self").unwrap(), unsafe { libc::geteuid() });
+    fn own_uids_are_read_from_status() {
+        // SAFETY: plain getters.
+        let (uid, euid) = unsafe { (libc::getuid(), libc::geteuid()) };
+        let ids = imp::uids("self").unwrap();
+        assert_eq!(ids.len(), 4, "{ids:?}");
+        assert!(ids.contains(&uid) && ids.contains(&euid), "{ids:?}");
     }
 
     /// A forked child; SIGKILLed and reaped on drop.
@@ -182,8 +239,8 @@ mod linux {
         assert_eq!(n, 1, "child exited without reporting");
         assert_eq!(report, READY, "child setup failed: {:?}", report as char);
 
-        let mine = imp::euid("self").unwrap();
-        let probe = imp::probe(child.0 as u32, mine);
+        let mine = imp::uids("self").unwrap();
+        let probe = imp::probe(child.0 as u32, &mine);
         assert_ne!(probe, Probe::Foreign, "our own child passed as a stranger");
         if can_ptrace() {
             // Root in a container reads the link regardless of dumpability.
@@ -196,6 +253,150 @@ mod linux {
         }
         assert!(shields(&t, &classify([probe], false)));
         assert!(shields(&t, &super::super::occupied::scan()));
+    }
+}
+
+/// Review on #2649: the setuid-helper case with real processes, through
+/// the production probe and scan. Changing credentials needs root, so
+/// without it the test reports itself skipped (CI runners are not root;
+/// run it as root, e.g. in a container, to exercise it). A root that still
+/// cannot change credentials (no `CAP_SETUID`/`CAP_SETGID`, or no mapping
+/// for uid 65534 in its user namespace) is skipped the same way.
+///
+/// As root, spawn an occupant inside the track with real uid
+/// [`linux_live::UNPRIVILEGED`] and effective and saved uid 0, exactly the
+/// credentials a setuid-root helper exec'd by that user holds. Then rerun
+/// this test binary as that user (the scanner side,
+/// [`linux_live::scanner_side`]): the occupant's `cwd` link must refuse it,
+/// the occupant shares its real uid, so the probe must be opaque and the
+/// strict scan must keep the track.
+#[cfg(target_os = "linux")]
+mod linux_live {
+    use super::super::occupied::{Probe, imp, scan, shields};
+    use std::os::unix::process::CommandExt;
+    use std::path::PathBuf;
+    use std::process::{Child, Command};
+
+    /// The unprivileged user both sides share: `nobody`, which every Linux
+    /// system defines and which owns nothing a test could disturb.
+    pub(super) const UNPRIVILEGED: u32 = 65534;
+    const OCCUPANT_ENV: &str = "MUR_TEST_LIVE_OCCUPANT_PID";
+    const TRACK_ENV: &str = "MUR_TEST_LIVE_TRACK";
+    const SCANNER_TEST: &str = "turn::occupied_tests::linux_live::scanner_side";
+    /// The occupant just has to outlive the test; it is killed on drop.
+    const OCCUPANT_SECS: &str = "600";
+
+    struct Occupant(Child);
+
+    impl Drop for Occupant {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// Whether a failed credential change means this root cannot change
+    /// credentials at all (no `CAP_SETUID`/`CAP_SETGID`: `EPERM`; no
+    /// mapping for [`UNPRIVILEGED`] in a user namespace: `EINVAL`), which
+    /// is an environment limit to skip on, not a regression.
+    fn cannot_change_credentials(e: &std::io::Error) -> bool {
+        matches!(e.raw_os_error(), Some(libc::EPERM | libc::EINVAL))
+    }
+
+    fn skip(reason: &str) {
+        eprintln!("SKIPPED setuid_helper_of_ours_shields_the_track_live: {reason}");
+    }
+
+    #[test]
+    fn setuid_helper_of_ours_shields_the_track_live() {
+        // SAFETY: plain getter.
+        if unsafe { libc::geteuid() } != 0 {
+            return skip("needs root to change credentials");
+        }
+        let (td, t) = super::track();
+        // Let the scanner side reach the track's path for canonicalizing.
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(td.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // `spawn` returns only after the exec succeeded, so the occupant
+        // already sits in the track with its final credentials.
+        let mut cmd = Command::new("sleep");
+        cmd.arg(OCCUPANT_SECS).current_dir(&t);
+        // SAFETY: setresuid is async-signal-safe; nothing else runs here.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setresuid(UNPRIVILEGED, 0, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let occupant = match cmd.spawn() {
+            Ok(child) => Occupant(child),
+            Err(e) if cannot_change_credentials(&e) => {
+                return skip(&format!(
+                    "root here cannot setresuid({UNPRIVILEGED}, 0, 0): {e}"
+                ));
+            }
+            Err(e) => panic!("spawn occupant: {e}"),
+        };
+        let pid = occupant.0.id();
+
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+        let ids = super::super::occupied::status::uids(&status).unwrap();
+        assert_eq!(ids, [UNPRIVILEGED, 0, 0, 0], "occupant credentials");
+        // Its `cwd` may refuse even root (a container drops
+        // CAP_SYS_PTRACE); `spawn` failing on a bad `chdir` already proves
+        // it sits in the track. Check when the link is readable.
+        if let Ok(cwd) = std::fs::read_link(format!("/proc/{pid}/cwd")) {
+            assert_eq!(cwd, t, "occupant is inside the track");
+        }
+
+        let out = match Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", SCANNER_TEST, "--ignored", "--nocapture"])
+            .env(OCCUPANT_ENV, pid.to_string())
+            .env(TRACK_ENV, &t)
+            .uid(UNPRIVILEGED)
+            .gid(UNPRIVILEGED)
+            .output()
+        {
+            Ok(out) => out,
+            Err(e) if cannot_change_credentials(&e) => {
+                return skip(&format!(
+                    "root here cannot switch to uid/gid {UNPRIVILEGED}: {e}"
+                ));
+            }
+            Err(e) => panic!("run scanner side: {e}"),
+        };
+        let log = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.status.success(), "scanner side failed:\n{log}");
+        assert!(log.contains("1 passed"), "scanner side did not run:\n{log}");
+    }
+
+    /// The scanner half of the test above, run only by it, as
+    /// [`UNPRIVILEGED`].
+    #[test]
+    #[ignore = "driven by setuid_helper_of_ours_shields_the_track_live"]
+    fn scanner_side() {
+        let (Ok(pid), Ok(track)) = (std::env::var(OCCUPANT_ENV), std::env::var(TRACK_ENV)) else {
+            return; // run directly, not by the driver: nothing to check
+        };
+        let pid: u32 = pid.parse().unwrap();
+        let track = PathBuf::from(track);
+        let mine = imp::uids("self").unwrap();
+        assert_eq!(mine, [UNPRIVILEGED; 4], "scanner credentials");
+        let refused = std::fs::read_link(format!("/proc/{pid}/cwd")).unwrap_err();
+        assert_eq!(refused.kind(), std::io::ErrorKind::PermissionDenied);
+        let probe = imp::probe(pid, &mine);
+        assert_eq!(probe, Probe::Opaque, "setuid helper of ours");
+        assert!(
+            shields(&track, &scan()),
+            "the strict scan must keep the track"
+        );
     }
 }
 
@@ -227,7 +428,7 @@ mod macos {
     /// by a policy on its directory (a sandboxed scanner, #2642): skipped.
     #[test]
     fn readable_process_of_ours_is_hidden() {
-        assert_eq!(imp::judge(Ok(501), &[501], || Ok(())), Probe::Hidden);
+        assert_eq!(imp::judge(Ok([501; 3]), &[501], || Ok(())), Probe::Hidden);
         let me = std::process::id() as libc::pid_t;
         assert_eq!(imp::refused(me, &mine()), Probe::Hidden);
     }
@@ -236,7 +437,7 @@ mod macos {
     /// anywhere, so it must never be skipped.
     #[test]
     fn unreadable_process_of_ours_is_opaque() {
-        assert_eq!(imp::judge(Ok(501), &[501], denied), Probe::Opaque);
+        assert_eq!(imp::judge(Ok([501; 3]), &[501], denied), Probe::Opaque);
     }
 
     /// No owner, no verdict: the scan fails closed.
@@ -246,18 +447,34 @@ mod macos {
         assert_eq!(imp::judge(owner, &[501], || Ok(())), Probe::Opaque);
     }
 
-    /// The effective uid decides: `login` keeps our real uid but runs as
-    /// root, and the task-info question is never asked of a stranger.
+    /// Only a process that shares none of our uids is a stranger's, and the
+    /// task-info question is never asked of one.
     #[test]
-    fn foreign_effective_uid_is_foreign() {
-        let probe = imp::judge(Ok(0), &[501, 501, 501], || unreachable!());
+    fn process_sharing_no_uid_is_foreign() {
+        let probe = imp::judge(Ok([0, 0, 0]), &[501, 501, 501], || unreachable!());
         assert_eq!(probe, Probe::Foreign);
+    }
+
+    /// The reviewer's case on #2642: a setuid helper a child of ours exec'd
+    /// inside a track runs as root but keeps our real uid. The kernel then
+    /// refuses the task-info query too (same uid check), so it is opaque,
+    /// never skipped.
+    #[test]
+    fn setuid_occupant_of_ours_is_opaque() {
+        let helper = [0, 501, 0]; // effective, real, saved
+        assert_eq!(
+            imp::judge(Ok(helper), &[501, 501, 501], denied),
+            Probe::Opaque
+        );
     }
 
     #[test]
     fn exit_during_either_query_is_gone() {
         assert_eq!(imp::judge(Err(exited()), &[501], || Ok(())), Probe::Gone);
-        assert_eq!(imp::judge(Ok(501), &[501], || Err(exited())), Probe::Gone);
+        assert_eq!(
+            imp::judge(Ok([501; 3]), &[501], || Err(exited())),
+            Probe::Gone
+        );
     }
 
     /// pid 1 runs as root, so a refusal from it is a stranger's.

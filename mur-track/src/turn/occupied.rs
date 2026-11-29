@@ -12,30 +12,35 @@
 //!
 //! The guarantee is best-effort, and its edges are explicit:
 //! - A process the OS refuses to describe to us is classified by whose it
-//!   is. One that runs as another user is skipped: it cannot be a process
-//!   we started. One that runs as us, or whose owner cannot be read, makes
-//!   the scan *incomplete*: a child of ours can make itself opaque (Linux
-//!   `prctl(PR_SET_DUMPABLE, 0)`, a credential-changing exec) without
-//!   leaving the track, so a refusal proves nothing about where it is.
-//! - "Another user" means the *effective* uid is not ours, on every
-//!   platform: a setuid program like `login` keeps our real uid and is
-//!   still refused by the kernel's uid check, so matching any of its uids
-//!   would keep every track for as long as it runs.
+//!   is. One that shares none of its uids with us is skipped: it cannot be
+//!   a process we started. One that shares any, or whose owner cannot be
+//!   read, makes the scan *incomplete*: a child of ours can make itself
+//!   opaque (Linux `prctl(PR_SET_DUMPABLE, 0)`, an exec of a setuid
+//!   helper) without leaving the track, so a refusal proves nothing about
+//!   where it is.
+//! - "Shares any uid" compares every uid of the process (real, effective,
+//!   saved, and on Linux filesystem) with every uid of ours, on every
+//!   platform. It is deliberately wide. A setuid helper a child of ours
+//!   exec'd inside a track keeps our real uid and the track as its working
+//!   directory, but not our effective uid; a setuid `login` that never
+//!   entered a track looks exactly the same, and no uid tells them apart.
+//!   Both are kept, so while such a program of ours runs nothing is
+//!   reclaimed. Skipping them would delete the helper's directory under it.
 //! - macOS splits the refusal further, because a sandboxed scanner (the
 //!   runtime's own sweep runs in one) is refused for reasons no uid check
-//!   gives. A process that runs as us and answers
+//!   gives. A process that shares a uid with us and answers
 //!   `PROC_PIDTASKINFO` (which passes the same uid check) but not its
 //!   working directory was refused by a policy on that directory, which
 //!   then is one we cannot read, so not inside a track we could delete; it
-//!   is skipped too. Two edges remain, both narrow: a setuid program of
-//!   ours sitting in a track with no same-uid descendant there, and a
-//!   track entered through a firmlink or symlink path the policy denies.
+//!   is skipped too. One edge remains, and it is narrow: a track entered
+//!   through a firmlink or symlink path the policy denies.
 //! - Any other failure to inspect (an unreadable `/proc`, an error while
 //!   listing it, an unexpected error) also makes the scan incomplete.
 //! - An incomplete scan shields every track: when we cannot tell, we keep.
-//!   The price is that one opaque process of ours stops all reclamation
-//!   until it exits. Telling it apart from an occupant needs the creator of
-//!   the track to take part, which this check does not have.
+//!   The price is that one opaque process of ours (a nondumpable build, a
+//!   setuid `login`) stops all reclamation until it exits. Telling it apart
+//!   from an occupant needs the creator of the track to take part, which
+//!   this check does not have.
 //! - The owner comes from a query the OS answers when the working
 //!   directory one refuses: `/proc/<pid>/status` on Linux,
 //!   `PROC_PIDT_SHORTBSDINFO` on macOS. The refusal itself is never taken
@@ -127,15 +132,42 @@ pub(super) fn probe_all(
         .collect()
 }
 
-/// The effective uid in a `/proc/<pid>/status` text: the second field of
-/// its `Uid:` line, which lists real, effective, saved and filesystem uids.
+/// Reading a `/proc/<pid>/status` text, apart from the file reads so tests
+/// can drive every branch with any text.
 #[cfg(any(test, target_os = "linux"))]
-pub(super) fn status_euid(status: &str) -> Option<u32> {
-    status
-        .lines()
-        .find_map(|l| l.strip_prefix("Uid:"))
-        .and_then(|ids| ids.split_whitespace().nth(1))
-        .and_then(|n| n.parse().ok())
+pub(super) mod status {
+    use super::Probe;
+    use std::io::{self, ErrorKind};
+
+    /// How many uids the kernel prints on the `Uid:` line.
+    pub(super) const UID_SLOTS: usize = 4;
+
+    /// The uids on its `Uid:` line: real, effective, saved and filesystem.
+    /// `None` when the line is missing, holds a non-number, or holds other
+    /// than exactly four uids: a missing slot might be ours, so a partial
+    /// line is no answer.
+    pub(in super::super) fn uids(status: &str) -> Option<[u32; UID_SLOTS]> {
+        let line = status.lines().find_map(|l| l.strip_prefix("Uid:"))?;
+        let ids: Vec<u32> = line
+            .split_whitespace()
+            .map(|n| n.parse().ok())
+            .collect::<Option<_>>()?;
+        ids.try_into().ok()
+    }
+
+    /// Classify a process whose working directory refused us, from the
+    /// result of reading its `status`; `mine` are our own uids. See the
+    /// module docs for the rule.
+    pub(in super::super) fn judge(status: io::Result<String>, mine: &[u32]) -> Probe {
+        match status {
+            Err(e) if e.kind() == ErrorKind::NotFound => Probe::Gone,
+            Err(_) => Probe::Opaque,
+            Ok(text) => match uids(&text) {
+                Some(ids) if !ids.iter().any(|id| mine.contains(id)) => Probe::Foreign,
+                _ => Probe::Opaque,
+            },
+        }
+    }
 }
 
 /// Must `track` be kept? Yes when the scan is incomplete, or when `track`
@@ -188,16 +220,16 @@ pub(super) mod imp {
     use std::io::{self, ErrorKind};
 
     pub(super) fn probes(me: u32) -> Vec<Probe> {
-        let (Ok(entries), Ok(mine)) = (std::fs::read_dir("/proc"), euid("self")) else {
+        let (Ok(entries), Ok(mine)) = (std::fs::read_dir("/proc"), uids("self")) else {
             return vec![Probe::Failed];
         };
         super::probe_all(entries.map(|e| e.map(|e| e.file_name())), me, |pid| {
-            probe(pid, mine)
+            probe(pid, &mine)
         })
     }
 
-    /// Inspect `pid`; `mine` is our own effective uid.
-    pub(in super::super) fn probe(pid: u32, mine: u32) -> Probe {
+    /// Inspect `pid`; `mine` are our own uids.
+    pub(in super::super) fn probe(pid: u32, mine: &[u32]) -> Probe {
         match std::fs::read_link(format!("/proc/{pid}/cwd")) {
             Ok(c) => Probe::Cwd(c),
             Err(e) if e.kind() == ErrorKind::NotFound => Probe::Gone,
@@ -205,19 +237,17 @@ pub(super) mod imp {
             // `cwd` does not. Not from the `/proc/<pid>` inode: for a
             // nondumpable process that reports root, which would pass our
             // own child off as another user's.
-            Err(e) if e.kind() == ErrorKind::PermissionDenied => match euid(&pid.to_string()) {
-                Ok(euid) if euid != mine => Probe::Foreign,
-                Err(e) if e.kind() == ErrorKind::NotFound => Probe::Gone,
-                _ => Probe::Opaque,
-            },
+            Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+                super::status::judge(std::fs::read_to_string(format!("/proc/{pid}/status")), mine)
+            }
             Err(_) => Probe::Failed,
         }
     }
 
-    /// Effective uid of `/proc/<pid>`.
-    pub(in super::super) fn euid(pid: &str) -> io::Result<u32> {
+    /// Real, effective, saved and filesystem uids of `/proc/<pid>`.
+    pub(in super::super) fn uids(pid: &str) -> io::Result<[u32; super::status::UID_SLOTS]> {
         let status = std::fs::read_to_string(format!("/proc/{pid}/status"))?;
-        super::status_euid(&status).ok_or_else(|| io::Error::from(ErrorKind::InvalidData))
+        super::status::uids(&status).ok_or_else(|| io::Error::from(ErrorKind::InvalidData))
     }
 }
 
@@ -299,21 +329,21 @@ pub(super) mod imp {
     /// sandbox can refuse our own processes, so `EPERM` alone proves
     /// nothing; see the module docs for the rule.
     pub(in super::super) fn refused(pid: libc::pid_t, mine: &[libc::uid_t]) -> Probe {
-        judge(uids(pid).map(|[euid, ..]| euid), mine, || task_info(pid))
+        judge(uids(pid), mine, || task_info(pid))
     }
 
     /// The refusal rule on its own, fed the owner query's result and a way
     /// to ask the task-info question, so tests can drive every branch.
     pub(in super::super) fn judge(
-        euid: std::io::Result<libc::uid_t>,
+        owner: std::io::Result<[libc::uid_t; 3]>,
         mine: &[libc::uid_t],
         task_info: impl FnOnce() -> std::io::Result<()>,
     ) -> Probe {
         let gone = |e: &std::io::Error| e.raw_os_error() == Some(libc::ESRCH);
-        match euid {
+        match owner {
             Err(e) if gone(&e) => Probe::Gone,
             Err(_) => Probe::Opaque,
-            Ok(euid) if !mine.contains(&euid) => Probe::Foreign,
+            Ok(ids) if !ids.iter().any(|id| mine.contains(id)) => Probe::Foreign,
             Ok(_) => match task_info() {
                 Ok(()) => Probe::Hidden,
                 Err(e) if gone(&e) => Probe::Gone,
