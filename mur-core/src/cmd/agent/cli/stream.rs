@@ -429,16 +429,14 @@ pub(crate) fn hitl_respond_params(
     surface: &str,
 ) -> serde_json::Value {
     let mut p = json!({ "hitl_id": hitl_id, "allow": allow, "surface": surface });
-    // A deny is accepted from anyone; sending the secret with one would only
-    // widen where it travels.
-    if allow {
-        with_approval_token(home, &mut p);
-    }
+    // Allow and deny alike: the runtime records a deny's surface (and so
+    // remembers it as the owner's decision) only when it is authenticated (#2637).
+    with_approval_token(home, &mut p);
     p
 }
 
 /// Add the home's approval token to `params`, if one exists. Shared by
-/// `tool/hitl_respond` (allow only) and `hitl/shadow_verdict` (always: the
+/// `tool/hitl_respond` (allow and deny, #2637) and `hitl/shadow_verdict` (always: the
 /// runtime refuses evidence without it, though it approves nothing).
 pub(crate) fn with_approval_token(home: &Path, params: &mut Value) {
     use mur_common::hitl::approval_token;
