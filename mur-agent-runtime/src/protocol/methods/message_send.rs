@@ -124,9 +124,10 @@ pub(crate) fn wait_approval(p: &Value) -> Option<std::time::Duration> {
         .map(std::time::Duration::from_secs)
 }
 
-/// `params.context.cwd`: the caller's working directory for this turn. The
-/// runtime adopts it only inside the agent's entitlements (`adopt_cwd`), and a
-/// repo root there is what opens the turn's track. Absent → `None`.
+/// `params.context.cwd`: the caller's working directory for this turn. Read
+/// as-is; `adopt_cwd` decides whether to use it (absolute, an existing
+/// directory, inside the agent's entitlements) and records why when it does
+/// not. A repo root it adopts is what opens the turn's track. Absent → `None`.
 pub(crate) fn caller_cwd(p: &Value) -> Option<std::path::PathBuf> {
     p.get("context")
         .and_then(|c| c.get("cwd"))

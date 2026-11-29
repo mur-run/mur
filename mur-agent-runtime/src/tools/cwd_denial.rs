@@ -18,11 +18,22 @@ use std::path::Path;
 pub enum CwdDenial {
     /// The directory does not exist (or cannot be canonicalized).
     Missing,
+    /// Not an absolute path. Resolving it would use the runtime process's own
+    /// directory, not the caller's, so it is refused before resolution.
+    Relative,
+    /// It exists but is a file, not a directory.
+    NotADirectory,
     /// No read or write grant covers it.
     NotGranted,
     /// Covered by nothing the sealed sandbox knows, but the profile changed
     /// since this agent sealed — the grant is probably there and inert.
     NeedsRestart,
+}
+
+/// A cwd refused for its shape alone, before touching the filesystem: today
+/// only a relative path. `None` = absolute, go on and resolve it.
+pub(crate) fn cwd_shape_denial(path: &Path) -> Option<CwdDenial> {
+    (!path.is_absolute()).then_some(CwdDenial::Relative)
 }
 
 /// Classify a refused cwd. `agent_dir` is `~/.mur/agents/<name>`, where
@@ -54,6 +65,13 @@ pub(crate) fn cwd_denied_hint(
     match d {
         CwdDenial::Missing => {
             format!("[cwd] {req} does not exist, so this turn runs in {act} instead.")
+        }
+        CwdDenial::Relative => format!(
+            "[cwd] {req} is not an absolute path, so this turn runs in {act} instead. \
+             Send the full path of the directory."
+        ),
+        CwdDenial::NotADirectory => {
+            format!("[cwd] {req} is not a directory, so this turn runs in {act} instead.")
         }
         CwdDenial::NotGranted => format!(
             "[cwd] {req} is not under any filesystem grant for agent '{agent}', so this turn \

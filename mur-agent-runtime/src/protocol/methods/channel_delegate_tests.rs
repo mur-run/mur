@@ -460,3 +460,254 @@ fn verified_active_team_reads_fleet_team_id() {
     // fleet not on disk → None (fail-closed)
     assert_eq!(verified_active_team(home, "fleet-ghost"), None);
 }
+
+/// A `git init`ed repo with one commit, canonicalized: what a turn track
+/// needs to open (`git worktree add`).
+fn git_repo_at(root: &Path) {
+    std::fs::create_dir_all(root).unwrap();
+    let git = |args: &[&str]| {
+        let st = std::process::Command::new("git")
+            .args(["-c", "user.email=t@t", "-c", "user.name=t"])
+            .args(args)
+            .current_dir(root)
+            .status()
+            .unwrap();
+        assert!(st.success(), "git {args:?}");
+    };
+    git(&["init", "-q"]);
+    std::fs::write(root.join("a.txt"), "a\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "init"]);
+}
+
+fn llm_reply(text: &str, bash: Option<&str>) -> crate::llm::LlmResponse {
+    crate::llm::LlmResponse {
+        cache_creation_input_tokens: 0,
+        cache_read_input_tokens: 0,
+        text: text.into(),
+        input_tokens: 5,
+        output_tokens: 5,
+        model: "test".into(),
+        tool_calls: bash
+            .map(|cmd| crate::llm::ToolCallResult {
+                call_id: "c1".into(),
+                tool_name: "bash".into(),
+                input: serde_json::json!({ "command": cmd }),
+            })
+            .into_iter()
+            .collect(),
+        stop_reason: if bash.is_some() {
+            crate::llm::StopReason::ToolUse
+        } else {
+            crate::llm::StopReason::EndTurn
+        },
+        registry_key: None,
+    }
+}
+
+fn delegate_handler(runner: TaskRunner, mur_home: &Path) -> ChannelDelegateHandler {
+    ChannelDelegateHandler::new(
+        Arc::new(runner),
+        Arc::new(AgentIdentity::generate()),
+        "specialist".into(),
+        1,
+        mur_home.to_path_buf(),
+    )
+}
+
+fn delegate_params(task_id: &str, cwd: Option<&str>) -> Value {
+    let mut p = serde_json::json!({
+        "channel_id": "fleet-nope",
+        "task_id": task_id,
+        "message": {"role": "user", "parts": [{"kind": "text", "text": "go"}]},
+    });
+    if let Some(dir) = cwd {
+        p["context"]["cwd"] = serde_json::json!(dir);
+    }
+    p
+}
+
+fn reply_text_from(task: &Value) -> String {
+    task["messages"]
+        .as_array()
+        .and_then(|m| m.last())
+        .and_then(|m| m["parts"].as_array())
+        .map(|parts| {
+            parts
+                .iter()
+                .filter_map(|p| p["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default()
+}
+
+/// #2572 as filed: "a delegated turn with a write-capable tool and an
+/// entitled repository `cwd` opens a track". The shell's `pwd` is recorded
+/// from inside the turn; it lands in the repo only through promote, and its
+/// path says the shell ran in `.worktrees/turn-*`, not in the repo itself.
+#[tokio::test]
+async fn a_write_capable_delegated_turn_opens_a_track_in_the_callers_repo() {
+    let tmp = TempDir::new().unwrap();
+    let home = mur_track::turn::canonicalize(tmp.path()).unwrap();
+    let repo = home.join("repo");
+    git_repo_at(&repo);
+    let cwd = crate::tools::fs_policy::SessionCwd::new(home.clone());
+    let bash: Arc<dyn crate::tools::ToolExecutor> =
+        Arc::new(crate::tools::bash::BashTool::new(home.clone(), cwd.clone()));
+    let llm = crate::llm::stub::SequenceLlm::new(vec![
+        llm_reply("", Some("pwd > where.txt; printf b >> a.txt")),
+        llm_reply("done", None),
+    ]);
+    let runner = TaskRunner::with_llm(Arc::new(llm))
+        .with_tools(vec![bash])
+        .with_tools_policy(vec![mur_common::agent::ToolRule {
+            pattern: "bash".into(),
+            policy: mur_common::agent::ToolPolicy::Allow,
+            risk: None,
+            bypass_builtin_tier_floor: Default::default(),
+        }])
+        .with_sandbox_enforcing(true)
+        .with_pending_approvals(Arc::new(tokio::sync::Mutex::new(Default::default())))
+        .with_notifier(tokio::sync::mpsc::channel(16).0)
+        .with_session_cwd(cwd.clone(), vec![repo.to_string_lossy().into_owned()]);
+    let handler = delegate_handler(runner, &home);
+
+    let params = delegate_params("t-track", Some(&repo.to_string_lossy()));
+    let out = handler
+        .handle(Some(params), &RequestContext::none())
+        .await
+        .expect("the turn returns a Task");
+
+    assert_eq!(out["state"], "completed", "{out}");
+    let where_ = std::fs::read_to_string(repo.join("where.txt"))
+        .unwrap_or_else(|e| panic!("where.txt promoted into the repo ({e}): {out}"));
+    assert!(
+        where_.contains("/.worktrees/turn-"),
+        "the delegated shell ran in a turn track, not the repo: {where_}"
+    );
+    assert_eq!(std::fs::read_to_string(repo.join("a.txt")).unwrap(), "a\nb");
+    assert!(
+        !home.join("where.txt").exists(),
+        "nothing landed in the session dir"
+    );
+}
+
+/// A directory the delegate must refuse: the turn stays in the session dir
+/// and the reply names the refused path, same as any other refusal.
+async fn assert_refused(requested: &str, home: &Path, roots: Vec<String>, why: &str) {
+    let cwd = crate::tools::fs_policy::SessionCwd::new(home.to_path_buf());
+    let runner = TaskRunner::new_stub_echo().with_session_cwd(cwd.clone(), roots);
+    let handler = delegate_handler(runner, home);
+
+    let out = handler
+        .handle(
+            Some(delegate_params("t-refused", Some(requested))),
+            &RequestContext::none(),
+        )
+        .await
+        .expect("a refused cwd still runs the turn");
+
+    assert_eq!(
+        cwd.for_turn("t-refused"),
+        home,
+        "{why}: the turn stays in the session dir"
+    );
+    let text = reply_text_from(&out);
+    assert!(text.contains("[cwd]"), "{why}: the reply says so: {text}");
+    assert!(text.contains(requested), "{why}: names {requested}: {text}");
+}
+
+/// A relative `context.cwd` would resolve against the runtime process's own
+/// directory, which can be another entitled project. Built here so it
+/// resolves to an entitled repo: without the check it is accepted.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_relative_cwd_is_refused_even_when_it_resolves_into_a_grant() {
+    let tmp = TempDir::new().unwrap();
+    let home = mur_track::turn::canonicalize(tmp.path()).unwrap();
+    let repo = home.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let here = mur_track::turn::canonicalize(&std::env::current_dir().unwrap()).unwrap();
+    let ups = here.components().count().saturating_sub(1);
+    let relative = format!(
+        "{}{}",
+        "../".repeat(ups),
+        repo.strip_prefix("/").unwrap().display()
+    );
+    assert_eq!(
+        mur_track::turn::canonicalize(Path::new(&relative)).unwrap(),
+        repo,
+        "fixture: the relative path really points at the entitled repo"
+    );
+
+    assert_refused(
+        &relative,
+        &home,
+        vec![repo.to_string_lossy().into_owned()],
+        "relative",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_cwd_that_is_a_file_is_refused() {
+    let tmp = TempDir::new().unwrap();
+    let home = mur_track::turn::canonicalize(tmp.path()).unwrap();
+    let repo = home.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let file = repo.join("a.txt");
+    std::fs::write(&file, "a\n").unwrap();
+
+    assert_refused(
+        &file.to_string_lossy(),
+        &home,
+        vec![repo.to_string_lossy().into_owned()],
+        "file",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_cwd_outside_the_grants_is_refused() {
+    let tmp = TempDir::new().unwrap();
+    let home = mur_track::turn::canonicalize(tmp.path()).unwrap();
+    let repo = home.join("repo");
+    let outside = home.join("outside");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+
+    assert_refused(
+        &outside.to_string_lossy(),
+        &home,
+        vec![repo.to_string_lossy().into_owned()],
+        "outside",
+    )
+    .await;
+}
+
+/// No `context.cwd` is not a refusal: the turn works in the session dir and
+/// the reply carries no `[cwd]` note.
+#[tokio::test]
+async fn a_delegate_without_cwd_stays_in_the_session_dir() {
+    let tmp = TempDir::new().unwrap();
+    let home = mur_track::turn::canonicalize(tmp.path()).unwrap();
+    let repo = home.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let cwd = crate::tools::fs_policy::SessionCwd::new(home.clone());
+    let runner = TaskRunner::new_stub_echo()
+        .with_session_cwd(cwd.clone(), vec![repo.to_string_lossy().into_owned()]);
+    let handler = delegate_handler(runner, &home);
+
+    let out = handler
+        .handle(
+            Some(delegate_params("t-none", None)),
+            &RequestContext::none(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(cwd.for_turn("t-none"), home);
+    let text = reply_text_from(&out);
+    assert!(!text.contains("[cwd]"), "absent is not refused: {text}");
+}

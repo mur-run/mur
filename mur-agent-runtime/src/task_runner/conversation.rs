@@ -523,21 +523,49 @@ impl TaskRunner {
         let Some((session, roots)) = &self.session_cwd else {
             return;
         };
-        let mut refused: Option<std::path::PathBuf> = None;
+        // The refused path, and its reason when the shape alone decides it;
+        // `None` leaves the reason to `classify_cwd_denial`.
+        let mut refused: Option<(
+            std::path::PathBuf,
+            Option<crate::tools::cwd_denial::CwdDenial>,
+        )> = None;
         // `mur_track::turn::canonicalize`, not `std::fs`: on Windows the latter
         // yields a `\\?\` verbatim path that git refuses in `worktree add`
         // and that never equals the project path the track was opened from.
-        let entitled = requested.and_then(|req| match mur_track::turn::canonicalize(req) {
-            Ok(c) if crate::tools::fs_policy::under_any_or_worktree(roots, &c) => Some(c),
-            Ok(_) => {
-                tracing::warn!(cwd = %req.display(), "turn cwd outside entitlements; keeping conversation cwd");
-                refused = Some(req.to_path_buf());
-                None
+        //
+        // A relative path is refused before it is resolved: it would resolve
+        // against this process's own directory, which may be a different
+        // entitled project than the caller meant. A path that resolves to a
+        // file is refused too — nothing can run "in" it.
+        let entitled = requested.and_then(|req| {
+            use crate::tools::cwd_denial::{CwdDenial, cwd_shape_denial};
+            if let Some(why) = cwd_shape_denial(req) {
+                tracing::warn!(cwd = %req.display(), "turn cwd is not absolute; keeping conversation cwd");
+                refused = Some((req.to_path_buf(), Some(why)));
+                return None;
             }
-            Err(_) => {
-                tracing::warn!(cwd = %req.display(), "turn cwd does not exist; keeping conversation cwd");
-                refused = Some(req.to_path_buf());
-                None
+            match mur_track::turn::canonicalize(req) {
+                // Entitlement first, so a path outside every grant is refused
+                // as such and its file-or-directory shape is never reported.
+                Ok(c) if crate::tools::fs_policy::under_any_or_worktree(roots, &c) => {
+                    if c.is_dir() {
+                        Some(c)
+                    } else {
+                        tracing::warn!(cwd = %req.display(), "turn cwd is not a directory; keeping conversation cwd");
+                        refused = Some((req.to_path_buf(), Some(CwdDenial::NotADirectory)));
+                        None
+                    }
+                }
+                Ok(_) => {
+                    tracing::warn!(cwd = %req.display(), "turn cwd outside entitlements; keeping conversation cwd");
+                    refused = Some((req.to_path_buf(), None));
+                    None
+                }
+                Err(_) => {
+                    tracing::warn!(cwd = %req.display(), "turn cwd does not exist; keeping conversation cwd");
+                    refused = Some((req.to_path_buf(), None));
+                    None
+                }
             }
         });
         session.begin_turn(turn, parent, entitled);
@@ -549,9 +577,11 @@ impl TaskRunner {
         // and `profile.yaml` live.
         let mut table = self.refused_cwd.lock().unwrap_or_else(|e| e.into_inner());
         match refused {
-            Some(requested) => {
+            Some((requested, why)) => {
                 let actual = session.for_turn(turn);
-                let why = crate::tools::cwd_denial::classify_cwd_denial(&requested, session.home());
+                let why = why.unwrap_or_else(|| {
+                    crate::tools::cwd_denial::classify_cwd_denial(&requested, session.home())
+                });
                 table.insert(
                     turn.to_string(),
                     super::RefusedCwd {
