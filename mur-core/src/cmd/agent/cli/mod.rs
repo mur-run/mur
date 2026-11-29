@@ -36,6 +36,7 @@ mod footer;
 mod handover;
 mod hitl;
 mod input;
+mod key_dispatch;
 mod login;
 mod manage;
 mod markdown;
@@ -59,6 +60,7 @@ mod proposal;
 mod recover;
 mod render_card;
 mod review;
+mod reviewer;
 mod scrub;
 mod search;
 mod secret_cmd;
@@ -89,14 +91,16 @@ mod turn;
 mod ui;
 mod welcome;
 
-// The nine modules carved out of this file keep the visibility they had
+// The ten modules carved out of this file keep the visibility they had
 // when they were in it: private to `cli`, reachable from every descendant.
 // `pub(super)` gives the visibility, these re-exports give the path.
 use events::*;
 use hitl::*;
 use input::*;
+use key_dispatch::*;
 use notify::*;
 use plain::*;
+use reviewer::TurnOrigin;
 use slash_cmds::*;
 use stream_handler::*;
 use term::*;

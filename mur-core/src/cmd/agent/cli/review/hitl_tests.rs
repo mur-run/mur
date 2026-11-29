@@ -12,8 +12,8 @@ use super::ReviewSession;
 use super::test_fixtures::{app_at, home, tx};
 use crate::cmd::agent::cli::ReviewEsc;
 use crate::cmd::agent::cli::app::App;
-use crate::cmd::agent::cli::events::handle_event;
 use crate::cmd::agent::cli::hitl::expire_stale_hitl;
+use crate::cmd::agent::cli::key_dispatch::handle_event;
 use crate::cmd::agent::cli::stream::{HitlRequest, StreamMsg};
 use crate::cmd::agent::cli::stream_handler::handle_stream;
 use crate::cmd::fleet::review::murmur::bridge::{DriverReq, HitlOrigin};
@@ -45,6 +45,7 @@ fn req(id: &str, cmd: &str) -> HitlRequest {
         tool_input: serde_json::json!({ "command": cmd }),
         deadline: std::time::Instant::now() + std::time::Duration::from_secs(300),
         declared_risk: None,
+        reviewer_eligible: false,
     }
 }
 

@@ -274,7 +274,7 @@ fn settled(app: &mut App, done: SettledCard, tx: &mpsc::Sender<StreamMsg>) {
                 if app.streaming {
                     app.drop_dead_turn();
                 }
-                super::turn::start_turn(app, text, tx);
+                super::turn::start_turn(app, text, super::reviewer::TurnOrigin::Generated, tx);
             }
         }
         Answered::PortFailed {

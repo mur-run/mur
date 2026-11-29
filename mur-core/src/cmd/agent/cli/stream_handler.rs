@@ -94,6 +94,11 @@ pub(super) fn handle_stream(app: &mut App, msg: StreamMsg, tx: &mpsc::Sender<Str
             if read_auto && let Some(ref sid) = req.step_id {
                 app.mark_card_auto_approved(sid);
             }
+            // Reviewer shadow (spec §9): only a gate a human is about to see,
+            // so after every auto lane. It records evidence and decides nothing.
+            if !auto && let Some(msgs) = reviewer::should_shadow(app, &task_id, &req) {
+                reviewer::spawn_shadow(app, &task_id, &req, msgs);
+            }
             app.hitl = Some(req);
             // A new gate always opens at the top of its own input, with the
             // narrowest answer (`Yes`, this call only) under the cursor.
@@ -188,7 +193,8 @@ pub(super) fn handle_stream(app: &mut App, msg: StreamMsg, tx: &mpsc::Sender<Str
             app.drop_dead_turn();
             app.push_system(note);
             if let Some(text) = resend {
-                start_turn(app, text, tx);
+                // Not on the spec §5.1 list: a new path defaults ineligible.
+                start_turn(app, text, TurnOrigin::Generated, tx);
             }
         }
         StreamMsg::ShellOutput { gen_id, chunk } => {

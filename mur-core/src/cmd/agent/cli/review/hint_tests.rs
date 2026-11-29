@@ -15,7 +15,7 @@ use super::state::Awaiting;
 use super::test_fixtures::{app_at, home, tx};
 use crate::cmd::agent::cli::ReviewEsc;
 use crate::cmd::agent::cli::app::App;
-use crate::cmd::agent::cli::events::handle_event;
+use crate::cmd::agent::cli::key_dispatch::handle_event;
 use crate::cmd::agent::cli::turn::submit;
 use crate::cmd::fleet::review::constants::TARGET_UNKNOWN_INLINE_HINT;
 use crate::cmd::fleet::review::murmur::worker::WorkerHandle;

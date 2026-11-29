@@ -159,7 +159,7 @@ fn render(rows: &[Row], now: chrono::DateTime<chrono::Utc>) -> String {
     out
 }
 
-fn human(d: chrono::Duration) -> String {
+pub(super) fn human(d: chrono::Duration) -> String {
     let s = d.num_seconds().max(0);
     match s {
         0..60 => format!("{s}s"),

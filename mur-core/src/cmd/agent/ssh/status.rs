@@ -160,7 +160,11 @@ struct Folds {
 /// service opens (and may create, migrate or rebuild) the channel index,
 /// which a reader neither needs nor may write. An unwritable index must not
 /// hide channel files that are readable on their own.
-fn remembered_channel(store: &ChannelStore, agent_home: &Path, file: &str) -> Option<String> {
+pub(crate) fn remembered_channel(
+    store: &ChannelStore,
+    agent_home: &Path,
+    file: &str,
+) -> Option<String> {
     let raw = std::fs::read_to_string(agent_home.join(file)).ok()?;
     let id = raw.trim();
     (!id.is_empty() && store.load_manifest(id).is_ok()).then(|| id.to_string())

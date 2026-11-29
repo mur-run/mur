@@ -591,6 +591,9 @@ pub(super) async fn run_agent(action: AgentAction) -> Result<()> {
         AgentAction::Ssh { action } => agent_ssh::dispatch(action)?,
         AgentAction::Hitl { agent, action } => match action {
             crate::cli::AgentHitlAction::List { json } => cmd::agent::cmd_hitl_list(&agent, json)?,
+            crate::cli::AgentHitlAction::Releases { shadow, json } => {
+                cmd::agent::cmd_hitl_releases(&agent, shadow, json)?
+            }
             crate::cli::AgentHitlAction::Forget {
                 hash,
                 all,

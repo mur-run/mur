@@ -20,6 +20,7 @@ mod persist_skin_tests;
 mod pricing_book_registry_tests;
 mod pricing_book_tests;
 mod resize_resilience_tests;
+mod reviewer_origin_tests;
 mod shell_menu_tests;
 mod shell_turn_tests;
 mod skill_add_refresh_tests;

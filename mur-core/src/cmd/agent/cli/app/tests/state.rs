@@ -445,6 +445,29 @@ fn parse_slash_channels() {
 }
 
 #[test]
+fn history_next_restores_agent_text_taint_of_stashed_draft() {
+    let home = tempdir().unwrap();
+    let mut a = app_at(&home);
+    a.history_record("sent");
+    a.reviewer.taint_composer();
+    a.set_input("agent draft");
+    assert!(a.history_prev()); // stash the tainted draft
+    a.clear_input(); // Ctrl+U on the recalled line
+    a.reviewer.composer_emptied();
+    assert_eq!(
+        a.reviewer.send_origin(),
+        crate::cmd::agent::cli::reviewer::TurnOrigin::Keystroke
+    );
+    assert!(a.history_next()); // past newest: draft restored
+    assert_eq!(a.input_text(), "agent draft");
+    assert!(a.reviewer.composer_is_tainted());
+    assert_eq!(
+        a.reviewer.send_origin(),
+        crate::cmd::agent::cli::reviewer::TurnOrigin::Generated
+    );
+}
+
+#[test]
 fn input_history_recall_cycle() {
     let home = tempdir().unwrap();
     let mut a = app_at(&home);

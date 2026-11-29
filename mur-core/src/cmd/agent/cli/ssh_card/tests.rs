@@ -282,26 +282,30 @@ fn a_bad_login_user_blocks_approve() {
 
 #[test]
 fn hand_back_follows_the_origin() {
+    use crate::cmd::agent::cli::reviewer::TurnOrigin;
     assert_eq!(Origin::Direct.hand_back(), None);
     let r = pending("deploy the site");
-    let from_list = Origin::Pending(r.clone()).hand_back().unwrap();
+    let (from_list, origin) = Origin::Pending(r.clone()).hand_back().unwrap();
     assert!(from_list.contains("deploy the site"));
     assert!(from_list.contains("test connection"));
+    // The built text carries the agent's `reason`: never trusted (spec §5.1).
+    assert_eq!(origin, TurnOrigin::Generated);
     let tool = Origin::Tool {
         request: r.clone(),
         resend: Some("ship it".into()),
     };
-    assert_eq!(tool.hand_back().as_deref(), Some("ship it"));
+    // `resend` is `app.last_sent`, the user's own typed message.
+    assert_eq!(
+        tool.hand_back(),
+        Some(("ship it".to_string(), TurnOrigin::Keystroke))
+    );
     let tool_no_text = Origin::Tool {
         request: r,
         resend: None,
     };
-    assert!(
-        tool_no_text
-            .hand_back()
-            .unwrap()
-            .contains("test connection")
-    );
+    let (text, origin) = tool_no_text.hand_back().unwrap();
+    assert!(text.contains("test connection"));
+    assert_eq!(origin, TurnOrigin::Generated);
 }
 
 #[test]

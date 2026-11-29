@@ -58,6 +58,8 @@ pub(super) fn handle_key(app: &mut App, key: &crossterm::event::KeyEvent) -> boo
     match key.code {
         KeyCode::Tab if empty => {
             let text = chip.insert_text(&app.agent);
+            // Every chip, the ghost included, is agent-proposed text.
+            app.reviewer.note_agent_text(&text);
             app.set_input(&text);
             app.proposal = None;
             // The inserted command is now the draft. A reply chooser left

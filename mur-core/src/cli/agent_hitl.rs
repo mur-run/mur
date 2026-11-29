@@ -12,6 +12,17 @@ pub enum AgentHitlAction {
         #[arg(long)]
         json: bool,
     },
+    /// List the calls the approval reviewer released. With `--shadow`, list
+    /// what the shadow reviewer would have decided next to what you answered
+    /// (newest first). Reads files only; the agent need not be running.
+    Releases {
+        /// Show shadow verdicts instead of real releases
+        #[arg(long)]
+        shadow: bool,
+        /// Machine-readable output
+        #[arg(long)]
+        json: bool,
+    },
     /// Forget remembered decisions so the agent asks again. Appends a signed
     /// revocation; nothing is deleted. Needs the agent running.
     Forget {

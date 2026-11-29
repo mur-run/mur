@@ -547,13 +547,21 @@ pub fn on_msg(app: &mut App, msg: CardMsg, tx: &mpsc::Sender<StreamMsg>) {
 
 /// Spec "Error handling": only a runtime that came up gets the hand-back;
 /// the report lines already said why otherwise.
-fn hand_back_to_agent(app: &mut App, hand_back: Option<String>, tx: &mpsc::Sender<StreamMsg>) {
-    if let Some(text) = hand_back {
+fn hand_back_to_agent(
+    app: &mut App,
+    hand_back: Option<(String, super::reviewer::TurnOrigin)>,
+    tx: &mpsc::Sender<StreamMsg>,
+) {
+    if let Some((text, mut origin)) = hand_back {
+        // The resend is `last_sent`; it is the user's only if that send was.
+        if origin == super::reviewer::TurnOrigin::Keystroke {
+            origin = app.reviewer.recalled_origin(&text);
+        }
         // The restart ended any turn still in flight.
         if app.streaming {
             app.drop_dead_turn();
         }
-        super::turn::start_turn(app, text, tx);
+        super::turn::start_turn(app, text, origin, tx);
     }
 }
 

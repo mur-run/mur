@@ -633,6 +633,10 @@ pub(super) fn apply_managed(app: &mut App, res: std::result::Result<manage::Mana
 /// half-registered on the peer that just died.
 pub(super) fn retry_send(app: &mut App, mut params: Value, tx: &mpsc::Sender<StreamMsg>) {
     let task_id = uuid::Uuid::now_v7().to_string();
+    // Same text under a new id: the turn's origin moves with it.
+    if let Some(old) = params["task_id"].as_str() {
+        app.reviewer.rekey(old, &task_id);
+    }
     params["task_id"] = Value::String(task_id.clone());
     app.current_task_id = Some(task_id.clone());
     app.inflight_params = Some(params.clone());

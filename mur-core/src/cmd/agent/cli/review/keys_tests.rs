@@ -18,7 +18,7 @@ use super::state::Awaiting;
 use super::test_fixtures::{app_at, home, system_lines, tx};
 use crate::cmd::agent::cli::ReviewEsc;
 use crate::cmd::agent::cli::app::App;
-use crate::cmd::agent::cli::events::handle_event;
+use crate::cmd::agent::cli::key_dispatch::handle_event;
 use crate::cmd::agent::cli::stream::{HitlRequest, StreamMsg};
 use crate::cmd::agent::cli::stream_handler::handle_stream;
 use crate::cmd::fleet::review::constants::{
@@ -149,6 +149,7 @@ async fn esc_in_hitl_modal_denies_and_leaves_pause_flag() {
         tool_input: serde_json::json!({}),
         deadline: std::time::Instant::now() + std::time::Duration::from_secs(300),
         declared_risk: None,
+        reviewer_eligible: false,
     });
 
     handle_event(&mut app, esc(), &tx()).await;

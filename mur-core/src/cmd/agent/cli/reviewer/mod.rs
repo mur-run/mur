@@ -1,0 +1,220 @@
+//! The CLI half of the HITL reviewer (spec `2026-10-20-hitl-reviewer-model-design`
+//! §5.1, §5.1a): which turns the user typed, and the trusted copy of what
+//! they typed.
+//!
+//! The reviewer may only compare a call against text the user entered at the
+//! keyboard. The runtime's copy of the conversation passes through the agent
+//! process, so it is agent-writable and never used here. Every turn the TUI
+//! opens is tagged with a [`TurnOrigin`]; a turn with no origin, or a
+//! `Generated` one, has no trusted messages and is reviewed by nobody.
+
+mod client;
+mod shadow;
+
+#[cfg(test)]
+pub(crate) use client::ReviewerModel;
+#[cfg(test)]
+pub(crate) use shadow::ShadowSink;
+pub(crate) use shadow::{should_shadow, spawn_shadow};
+
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+
+use mur_common::hitl::reviewer::config::{self, ReviewerConfig, ReviewerMode};
+
+/// Who wrote a turn's opening text (spec §5.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnOrigin {
+    /// The user typed it and pressed Enter.
+    Keystroke,
+    /// Built by MUR or carrying agent-authored text: `/search --send`, the
+    /// ssh and browser hand-backs, `/browser` instructions, a lost-turn
+    /// resend. Any new turn-opening path starts here.
+    Generated,
+}
+
+/// Per-TUI-session reviewer state. `Default` is the safe value: not enabled,
+/// mode `off`, no origins recorded.
+#[derive(Debug, Default)]
+pub struct ReviewerSession {
+    /// Set only by the interactive TUI entry ([`ReviewerSession::for_tui`]).
+    /// Plain, piped and every other caller leave it `false` (spec §5.1a).
+    pub enabled: bool,
+    /// The mode that actually runs, after [`config::effective_mode`].
+    pub mode: ReviewerMode,
+    pub config: Option<ReviewerConfig>,
+    /// task_id -> who wrote that turn's opening text.
+    origins: HashMap<String, TurnOrigin>,
+    /// task_id -> the user's typed text, for `Keystroke` turns only.
+    typed: HashMap<String, String>,
+    /// The first message the user typed in this conversation.
+    first_typed: Option<String>,
+    /// Agent-authored text went into the composer — a `suggest_replies` pick,
+    /// the reply ghost, a proposal chip, a GUI panel insert, or a recalled
+    /// line that opened a `Generated` turn — and the composer has not been
+    /// empty since. While set, Enter opens a `Generated` turn (spec §5.1).
+    composer_tainted: bool,
+    /// Every line sent in this TUI, by origin, before and after MUR rewrote
+    /// it (skill expansion, @-mention routing). A line put back into the
+    /// composer from a record of an earlier send — Esc-Esc restore, ↑/↓
+    /// history, Ctrl+R retry, the ssh hand-back — is the user's only if it is
+    /// in `keystroke_sends` and not in `generated_sends`. Fail closed: a line
+    /// from an earlier session's history is in neither. Not cleared by `/new`:
+    /// the ↑/↓ history outlives it.
+    keystroke_sends: HashSet<String>,
+    generated_sends: HashSet<String>,
+    /// The shadow runner's seams and the gates it already reviewed.
+    pub(crate) shadow: shadow::ShadowState,
+}
+
+impl ReviewerSession {
+    /// The session for the interactive TUI: enabled, with the profile's
+    /// reviewer block (else the global default) and its effective mode.
+    /// Returns the reason the effective mode differs from the configured one,
+    /// for the caller to show once.
+    ///
+    /// A profile that cannot be read leaves the reviewer `off`: the session
+    /// then behaves exactly as it did before the reviewer existed.
+    pub fn for_tui(
+        home: &Path,
+        agent: &str,
+        global: &mur_common::config::Config,
+    ) -> (Self, Option<&'static str>) {
+        let mut s = Self {
+            enabled: true,
+            ..Self::default()
+        };
+        let Ok((_, profile)) = crate::cmd::agent::load_profile_at(home, agent) else {
+            return (s, None);
+        };
+        let cfg = config::resolved(&profile.hitl, global);
+        let (mode, why) = config::effective_mode(cfg.as_ref());
+        s.mode = mode;
+        s.config = cfg;
+        (s, why)
+    }
+
+    /// Record who opened `task_id`. Only a `Keystroke` turn keeps its text.
+    pub fn note_turn(&mut self, task_id: &str, text: &str, origin: TurnOrigin) {
+        self.origins.insert(task_id.to_string(), origin);
+        if origin == TurnOrigin::Keystroke {
+            self.typed.insert(task_id.to_string(), text.to_string());
+            if self.first_typed.is_none() {
+                self.first_typed = Some(text.to_string());
+            }
+        }
+    }
+
+    /// Agent-authored `text` was just put into the composer.
+    pub fn note_agent_text(&mut self, text: &str) {
+        if !text.trim().is_empty() {
+            self.composer_tainted = true;
+        }
+    }
+
+    /// The composer is empty: whatever the user sends next, they typed.
+    pub fn composer_emptied(&mut self) {
+        self.composer_tainted = false;
+    }
+
+    /// Whether agent text is currently sitting in the composer.
+    pub fn composer_is_tainted(&self) -> bool {
+        self.composer_tainted
+    }
+
+    /// Mark the composer as holding agent text (conservative restore).
+    pub fn taint_composer(&mut self) {
+        self.composer_tainted = true;
+    }
+
+    /// `text` went back into the composer from a record of an earlier send.
+    pub fn note_recalled(&mut self, text: &str) {
+        if self.recalled_origin(text) == TurnOrigin::Generated {
+            self.composer_tainted = true;
+        }
+    }
+
+    /// Who wrote `text`, a line replayed from a record of an earlier send.
+    pub fn recalled_origin(&self, text: &str) -> TurnOrigin {
+        let t = text.trim();
+        if self.keystroke_sends.contains(t) && !self.generated_sends.contains(t) {
+            TurnOrigin::Keystroke
+        } else {
+            TurnOrigin::Generated
+        }
+    }
+
+    /// `text` was sent (or is about to open a turn) with `origin`.
+    pub fn note_send(&mut self, text: &str, origin: TurnOrigin) {
+        let t = text.trim();
+        if t.is_empty() {
+            return;
+        }
+        match origin {
+            TurnOrigin::Keystroke => self.keystroke_sends.insert(t.to_string()),
+            TurnOrigin::Generated => self.generated_sends.insert(t.to_string()),
+        };
+    }
+
+    /// Who wrote the composer's text, for a send by Enter. `Keystroke` only
+    /// when the composer was empty at some point after the last agent text
+    /// went in: editing the agent's words, even all but one character of
+    /// them, leaves them the agent's. Does not consume anything — a send that
+    /// is refused keeps its text, and its origin with it.
+    pub fn send_origin(&self) -> TurnOrigin {
+        if self.composer_tainted {
+            TurnOrigin::Generated
+        } else {
+            TurnOrigin::Keystroke
+        }
+    }
+
+    /// The origin recorded for `task_id`, if any.
+    pub fn origin(&self, task_id: &str) -> Option<TurnOrigin> {
+        self.origins.get(task_id).copied()
+    }
+
+    /// The trusted user messages for a call in `task_id`: the conversation's
+    /// first typed message, then the turn's own. `None` unless the turn is a
+    /// recorded `Keystroke` turn — no origin is the same as `Generated`.
+    pub fn trusted_messages(&self, task_id: &str) -> Option<Vec<String>> {
+        if self.origin(task_id) != Some(TurnOrigin::Keystroke) {
+            return None;
+        }
+        let own = self.typed.get(task_id)?;
+        let mut out = Vec::with_capacity(2);
+        if let Some(first) = &self.first_typed
+            && first != own
+        {
+            out.push(first.clone());
+        }
+        out.push(own.clone());
+        Some(out)
+    }
+
+    /// The same turn replayed under a new task id (`retry_send`): the text
+    /// did not change, so neither does its origin.
+    pub fn rekey(&mut self, old: &str, new: &str) {
+        if let Some(o) = self.origins.remove(old) {
+            self.origins.insert(new.to_string(), o);
+        }
+        if let Some(t) = self.typed.remove(old) {
+            self.typed.insert(new.to_string(), t);
+        }
+    }
+
+    /// A new conversation (`/new`, `/clear`, a channel switch): nothing typed
+    /// before it is trusted for a call after it.
+    pub fn reset_conversation(&mut self) {
+        self.origins.clear();
+        self.typed.clear();
+        self.first_typed = None;
+        self.composer_tainted = false;
+    }
+}
+
+#[cfg(test)]
+mod tests;
+
+#[cfg(test)]
+mod shadow_tests;

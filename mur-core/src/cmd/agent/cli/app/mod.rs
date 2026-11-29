@@ -337,6 +337,9 @@ pub struct App {
     pub suggestions_deferred_noted: bool,
     /// Egress-denial chips state for this session (#1907).
     pub egress_chips: super::egress_denied::EgressChips,
+    /// HITL reviewer state: turn origins and the trusted copy of what the
+    /// user typed. Disabled unless the TUI entry enables it (spec §5.1a).
+    pub reviewer: super::reviewer::ReviewerSession,
     /// The agent's current `propose` chip (see `cli/proposal.rs`), or the
     /// single `suggest_replies` ghost — a ghost is an insert-only chip
     /// (`ProposalKind::Reply`) rendered as placeholder text. Its own field,
@@ -368,6 +371,8 @@ pub struct App {
     pub hist_idx: Option<usize>,
     /// Draft stashed when browsing starts; restored on ↓ past the newest.
     pub hist_stash: String,
+    /// The stashed draft held agent text when it was stashed.
+    hist_stash_tainted: bool,
     /// Input-driven suggestions (spec §3.5): last input text observed by the
     /// debounce, last snapshot actually sent, and the pending deadline.
     pub panel_input_seen: String,
@@ -512,6 +517,7 @@ impl App {
             pending_suggestions: Vec::new(),
             suggestions_deferred_noted: false,
             egress_chips: Default::default(),
+            reviewer: Default::default(),
             proposal: None,
             code_nav_tip_shown: false,
             manage_busy: None,
@@ -522,6 +528,7 @@ impl App {
             sent_history: Vec::new(),
             hist_idx: None,
             hist_stash: String::new(),
+            hist_stash_tainted: false,
             panel_input_seen: String::new(),
             panel_input_sent: String::new(),
             panel_input_deadline: None,
@@ -582,6 +589,7 @@ impl App {
         }
         self.hist_idx = None;
         self.hist_stash.clear();
+        self.hist_stash_tainted = false;
     }
 
     /// ↑ on the composer's first line: recall the previous sent message.
@@ -593,6 +601,7 @@ impl App {
         let next = match self.hist_idx {
             None => {
                 self.hist_stash = self.input_text();
+                self.hist_stash_tainted = self.reviewer.composer_is_tainted();
                 self.sent_history.len() - 1
             }
             Some(0) => return true, // already at oldest — swallow the key
@@ -601,6 +610,7 @@ impl App {
         self.hist_idx = Some(next);
         let text = self.sent_history[next].clone();
         self.set_input(&text);
+        self.reviewer.note_recalled(&text);
         true
     }
 
@@ -614,10 +624,14 @@ impl App {
             self.hist_idx = Some(i + 1);
             let text = self.sent_history[i + 1].clone();
             self.set_input(&text);
+            self.reviewer.note_recalled(&text);
         } else {
             self.hist_idx = None;
             let stash = std::mem::take(&mut self.hist_stash);
             self.set_input(&stash);
+            if std::mem::take(&mut self.hist_stash_tainted) {
+                self.reviewer.taint_composer();
+            }
         }
         true
     }

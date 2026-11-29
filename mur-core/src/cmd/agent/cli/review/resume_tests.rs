@@ -404,10 +404,10 @@ async fn resume_confirm_esc_twice_releases_lock() {
     let mut app = app_at(h);
     handle(&mut app, &format!("resume {PAUSED}"), &tx()).await;
 
-    crate::cmd::agent::cli::events::handle_event(&mut app, esc(), &tx()).await;
+    crate::cmd::agent::cli::key_dispatch::handle_event(&mut app, esc(), &tx()).await;
     assert!(app.review.is_some(), "Esc ×1 only arms");
     assert!(!lock_is_free(h, &ch));
-    crate::cmd::agent::cli::events::handle_event(&mut app, esc(), &tx()).await;
+    crate::cmd::agent::cli::key_dispatch::handle_event(&mut app, esc(), &tx()).await;
 
     assert!(app.review.is_none());
     assert_eq!(system_lines(&app).last(), Some(&REVIEW_LEFT_PAUSED_NOTICE));
