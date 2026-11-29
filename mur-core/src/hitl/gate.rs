@@ -366,7 +366,8 @@ enum Prior {
 /// against bytes a human did not see.
 ///
 /// A response settles the action only if it is the human's
-/// (`authority::is_human_authority`), exactly as in the wait loop. The gate's
+/// (`authority::is_human_authority`) and came from a human surface
+/// (`surface::is_human_surface`), exactly as in the wait loop. The gate's
 /// own `--yes` / tier-grant record is router-signed but `System`: it marks its
 /// request answered — that request is not pending, and every listing already
 /// shows it as answered — yet approves nothing, so a later run asks afresh
@@ -555,6 +556,20 @@ async fn wait_for_response(
                         hitl_id,
                         actor = ?e.actor,
                         "HitlResponse is not the human's decision (router as the human, or the owner's head key) — ignoring"
+                    );
+                    return false;
+                }
+                // Same surface rule as `scan_prior` (#2628): a machine answer
+                // (`auto`, `policy`, `reviewer`, `shadow`) signed by an
+                // accepted key is not a person's decision. Keep waiting; the
+                // timeout fails closed.
+                let surface = e.payload.get("surface").and_then(|v| v.as_str()).unwrap_or("");
+                if !mur_common::hitl::surface::is_human_surface(surface) {
+                    tracing::warn!(
+                        channel_id,
+                        hitl_id,
+                        surface,
+                        "HitlResponse is from a machine surface — ignoring"
                     );
                     return false;
                 }

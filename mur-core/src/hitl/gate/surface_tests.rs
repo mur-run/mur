@@ -111,11 +111,12 @@ async fn park_answer_rerun(surface: &str) -> (GateDecision, usize) {
 #[tokio::test]
 async fn a_non_human_surface_answer_does_not_settle_the_gate() {
     for surface in ["auto", "policy", "reviewer", "shadow", "unknown", ""] {
-        let (next, _) = park_answer_rerun(surface).await;
+        let (next, requests) = park_answer_rerun(surface).await;
         assert!(
-            !next.allow,
+            !next.allow && next.deferred,
             "a `{surface}` answer released the gate: {next:?}"
         );
+        assert_eq!(requests, 2, "`{surface}`: the gate must ask afresh");
     }
 }
 
@@ -138,4 +139,57 @@ async fn a_non_human_surface_answer_still_marks_its_request_answered() {
         requests, 2,
         "a fresh request is parked, not the answered one"
     );
+}
+
+/// Park a request, answer it from `surface`, then wait on it directly — the
+/// attended (`Unanswered::Wait`) path, which polls instead of re-scanning.
+async fn park_answer_wait(surface: &str) -> GateDecision {
+    let tmp = TempDir::new().unwrap();
+    let _router = crate::channel_writer::plant_writer_identity(tmp.path());
+    let ch = ChannelService::open(tmp.path())
+        .unwrap()
+        .create_for_workflow("g", mur_channel::service::ChannelOwner::Legacy)
+        .unwrap();
+    let parked = gate(
+        tmp.path(),
+        &ch.id,
+        &destructive(),
+        &unattended(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let id = parked.hitl_id.clone().expect("parked");
+    allow_from(tmp.path(), &ch.id, &id, surface);
+    wait_for_response(
+        tmp.path(),
+        &ch.id,
+        &id,
+        &parked.action_hash,
+        POLL_INTERVAL * 2,
+    )
+    .await
+    .unwrap()
+}
+
+/// The wait loop applies the same surface rule as `scan_prior`: a machine
+/// answer is ignored and the wait times out closed.
+#[tokio::test]
+async fn a_non_human_surface_answer_does_not_release_a_waiting_gate() {
+    for surface in ["auto", "policy", "reviewer", "shadow", "unknown", ""] {
+        let d = park_answer_wait(surface).await;
+        assert!(
+            !d.allow && d.reason == "hitl timeout",
+            "a `{surface}` answer released the waiting gate: {d:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_human_surface_answer_still_releases_a_waiting_gate() {
+    for surface in ["hub", "cli", "mcp", "ios"] {
+        let d = park_answer_wait(surface).await;
+        assert!(d.allow, "a `{surface}` answer must release: {d:?}");
+    }
 }
