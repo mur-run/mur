@@ -310,13 +310,18 @@ fn labels_cannot_hide_text_with_bidi_or_zero_width_chars() {
         "h9",
         true,
         REVIEWER_SURFACE,
-        "rm\u{202E}fdp.\u{200B}x\u{FEFF}",
+        "rm\u{202E}fdp.\u{200B}x\u{FEFF}\u{061C}",
     );
     for out in [f.report(true, false), f.report(false, false)] {
-        for c in ['\u{202E}', '\u{200B}', '\u{FEFF}'] {
+        for c in ['\u{202E}', '\u{200B}', '\u{FEFF}', '\u{061C}'] {
             assert!(!out.contains(c), "{c:?} leaked: {out:?}");
         }
     }
+}
+
+#[test]
+fn printable_keeps_cjk_text_unescaped() {
+    assert_eq!(printable("允許 ls 指令"), "允許 ls 指令");
 }
 
 /// Snapshot `rows` as `--json` prints them. Named without the module path:

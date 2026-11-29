@@ -445,6 +445,19 @@ fn parse_slash_channels() {
 }
 
 #[test]
+fn history_next_restores_agent_text_taint_of_stashed_draft() {
+    let home = tempdir().unwrap();
+    let mut a = app_at(&home);
+    a.history_record("sent");
+    a.reviewer.taint_composer();
+    a.set_input("agent draft");
+    assert!(a.history_prev()); // stash the tainted draft
+    a.reviewer.composer_emptied(); // Ctrl+U on the recalled line
+    assert!(a.history_next()); // past newest: draft restored
+    assert!(a.reviewer.composer_is_tainted());
+}
+
+#[test]
 fn input_history_recall_cycle() {
     let home = tempdir().unwrap();
     let mut a = app_at(&home);

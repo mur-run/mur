@@ -117,6 +117,16 @@ impl ReviewerSession {
         self.composer_tainted = false;
     }
 
+    /// Whether agent text is currently sitting in the composer.
+    pub fn composer_is_tainted(&self) -> bool {
+        self.composer_tainted
+    }
+
+    /// Mark the composer as holding agent text (conservative restore).
+    pub fn taint_composer(&mut self) {
+        self.composer_tainted = true;
+    }
+
     /// `text` went back into the composer from a record of an earlier send.
     pub fn note_recalled(&mut self, text: &str) {
         if self.recalled_origin(text) == TurnOrigin::Generated {

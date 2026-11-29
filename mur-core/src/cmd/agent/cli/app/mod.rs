@@ -371,6 +371,8 @@ pub struct App {
     pub hist_idx: Option<usize>,
     /// Draft stashed when browsing starts; restored on ↓ past the newest.
     pub hist_stash: String,
+    /// The stashed draft held agent text when it was stashed.
+    hist_stash_tainted: bool,
     /// Input-driven suggestions (spec §3.5): last input text observed by the
     /// debounce, last snapshot actually sent, and the pending deadline.
     pub panel_input_seen: String,
@@ -526,6 +528,7 @@ impl App {
             sent_history: Vec::new(),
             hist_idx: None,
             hist_stash: String::new(),
+            hist_stash_tainted: false,
             panel_input_seen: String::new(),
             panel_input_sent: String::new(),
             panel_input_deadline: None,
@@ -586,6 +589,7 @@ impl App {
         }
         self.hist_idx = None;
         self.hist_stash.clear();
+        self.hist_stash_tainted = false;
     }
 
     /// ↑ on the composer's first line: recall the previous sent message.
@@ -597,6 +601,7 @@ impl App {
         let next = match self.hist_idx {
             None => {
                 self.hist_stash = self.input_text();
+                self.hist_stash_tainted = self.reviewer.composer_is_tainted();
                 self.sent_history.len() - 1
             }
             Some(0) => return true, // already at oldest — swallow the key
@@ -624,6 +629,9 @@ impl App {
             self.hist_idx = None;
             let stash = std::mem::take(&mut self.hist_stash);
             self.set_input(&stash);
+            if std::mem::take(&mut self.hist_stash_tainted) {
+                self.reviewer.taint_composer();
+            }
         }
         true
     }
