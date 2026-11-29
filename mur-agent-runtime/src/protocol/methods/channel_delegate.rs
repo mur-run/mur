@@ -399,6 +399,44 @@ mod tests {
         );
     }
 
+    /// The handler, not the parser: a delegate dialed with `context.cwd` must
+    /// run its turn in that repo. Without this the turn stayed in the agent's
+    /// session dir and opened no turn track, so parallel delegates shared one
+    /// working tree — and the parse-only and params-only tests stayed green.
+    #[tokio::test]
+    async fn a_delegated_turn_runs_in_the_callers_cwd() {
+        let tmp = TempDir::new().unwrap();
+        let root = mur_track::turn::canonicalize(tmp.path()).unwrap();
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let cwd = crate::tools::fs_policy::SessionCwd::new(root.clone());
+        let runner = Arc::new(
+            TaskRunner::new_stub_echo()
+                .with_session_cwd(cwd.clone(), vec![repo.to_string_lossy().into_owned()]),
+        );
+        let handler = ChannelDelegateHandler::new(
+            runner,
+            Arc::new(AgentIdentity::generate()),
+            "specialist".into(),
+            1,
+            tmp.path().to_path_buf(),
+        );
+        let params = serde_json::json!({
+            "channel_id": "fleet-nope",
+            "task_id": "t-cwd",
+            "context": {"cwd": repo.to_string_lossy()},
+            "message": {"role": "user", "parts": [{"kind": "text", "text": "go"}]},
+        });
+
+        let out = handler.handle(Some(params), &RequestContext::none()).await;
+        assert!(out.is_ok(), "the turn returns a Task: {out:?}");
+        assert_eq!(
+            cwd.for_turn("t-cwd"),
+            repo,
+            "the delegated turn works in the caller's repo, not the session dir"
+        );
+    }
+
     struct SlowOkTool;
 
     #[async_trait::async_trait]
