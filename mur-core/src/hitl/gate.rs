@@ -367,7 +367,12 @@ enum Prior {
 ///
 /// A response settles the action only if it is the human's
 /// (`authority::is_human_authority`) and came from a human surface
-/// (`surface::is_human_surface`), exactly as in the wait loop. The gate's
+/// (`surface::is_human_surface`), exactly as in the wait loop. This holds for
+/// denies as well as allows (#2655): a machine voice (`auto`, `policy`,
+/// `reviewer`, `shadow`) is advisory and only a person decides, so a
+/// machine-surface deny neither settles the gate nor overrides an earlier
+/// human allow — whatever its timestamp. Do not "fix" that in either
+/// direction without changing `surface_tests.rs`. The gate's
 /// own `--yes` / tier-grant record is router-signed but `System`: it marks its
 /// request answered — that request is not pending, and every listing already
 /// shows it as answered — yet approves nothing, so a later run asks afresh
