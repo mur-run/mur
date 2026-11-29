@@ -129,9 +129,10 @@ pub fn signal_group(pid: u32, sig: i32) {
     if pid == 0 {
         return;
     }
-    // SAFETY: `pid` came from `Child::id()` of a child spawned with
-    // `process_group(0)`, so it is also the group id. `killpg` on a raw pgid
-    // has no memory-safety hazard; a group that is already gone gives ESRCH.
+    // SAFETY: `pid` came from `Child::id()` of a child spawned as its own
+    // group leader (`setsid` in `spawn`, `process_group(0)` in `spawn_argv`),
+    // so it is also the group id. `killpg` on a raw pgid has no memory-safety
+    // hazard; a group that is already gone gives ESRCH.
     unsafe {
         libc::killpg(pid as libc::pid_t, sig);
     }
@@ -213,8 +214,24 @@ pub async fn spawn(
     // D5: its own group, so a kill reaches `cargo`'s children and not just
     // the shell. A refusal fails the spawn — never an ungrouped child, which
     // would make every later kill lie about what it ended.
+    //
+    // A new *session*, not just a group: still attached to murmur's terminal,
+    // zsh asks it for the window size and overwrites the `COLUMNS`/`LINES`
+    // exported above, and anything opening `/dev/tty` (a `sudo` prompt)
+    // would scribble over the TUI. `setsid` also makes the child its own
+    // group leader, so the pid is the pgid exactly as `process_group(0)` did.
     #[cfg(unix)]
-    command.process_group(0);
+    {
+        // SAFETY: setsid(2) is async-signal-safe and touches no parent memory.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
     let mut child = command.spawn()?;
     // `id()` is `None` only once the child has been reaped, which cannot have
     // happened yet. Refuse rather than fall back to 0: that value means "my

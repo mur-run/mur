@@ -76,6 +76,26 @@ async fn spawn_exports_the_supplied_terminal_size() {
     assert!(text.contains("137 x 41"), "{text}");
 }
 
+/// The shell leads its own session: no controlling terminal for zsh to
+/// read a window size from, and still its own group so `killpg` reaches it.
+#[cfg(unix)]
+#[tokio::test]
+async fn spawn_detaches_the_child_from_the_terminal() {
+    let (mut child, pid) = spawn("sleep 5", None).await.expect("spawn");
+    // SAFETY: plain queries on a pid we own and have not reaped.
+    let (sid, pgid) = unsafe {
+        (
+            libc::getsid(pid as libc::pid_t),
+            libc::getpgid(pid as libc::pid_t),
+        )
+    };
+    // The whole group, as the quit path does: `kill()` would orphan `sleep`.
+    signal_group(pid, SIGKILL_NUM);
+    let _ = child.wait().await;
+    assert_eq!(sid, pid as libc::pid_t, "session leader");
+    assert_eq!(pgid, pid as libc::pid_t, "group leader");
+}
+
 /// A `COLUMNS=… cmd` assignment inside the command still beats ours.
 #[cfg(unix)]
 #[tokio::test]
