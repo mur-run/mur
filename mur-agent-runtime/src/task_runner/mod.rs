@@ -231,7 +231,7 @@ pub(crate) type PendingWrappers =
 pub(super) struct RefusedCwd {
     pub requested: std::path::PathBuf,
     pub actual: std::path::PathBuf,
-    pub why: crate::tools::denial::CwdDenial,
+    pub why: crate::tools::cwd_denial::CwdDenial,
 }
 
 pub struct TaskRunner {

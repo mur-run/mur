@@ -551,7 +551,7 @@ impl TaskRunner {
         match refused {
             Some(requested) => {
                 let actual = session.for_turn(turn);
-                let why = crate::tools::denial::classify_cwd_denial(&requested, session.home());
+                let why = crate::tools::cwd_denial::classify_cwd_denial(&requested, session.home());
                 table.insert(
                     turn.to_string(),
                     super::RefusedCwd {
@@ -581,7 +581,7 @@ impl TaskRunner {
     }
 
     fn render_refused_cwd(&self, r: &super::RefusedCwd) -> String {
-        crate::tools::denial::cwd_denied_hint(&r.requested, &r.actual, &self.agent_name, &r.why)
+        crate::tools::cwd_denial::cwd_denied_hint(&r.requested, &r.actual, &self.agent_name, &r.why)
     }
 
     /// Turn `turn`'s working directory (`None` outside a turn: the home).
