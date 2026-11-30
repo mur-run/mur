@@ -85,12 +85,12 @@ pub enum NameMatch {
 /// listing, never a path probe: on a case-insensitive filesystem a probe
 /// succeeds for any casing and hands the typed spelling back (#2208).
 pub fn agent_dir_names(home: &Path) -> Vec<String> {
-    let Ok(entries) = std::fs::read_dir(home.join("agents")) else {
+    let Ok(entries) = std::fs::read_dir(home.join(crate::paths::AGENTS)) else {
         return Vec::new();
     };
     entries
         .flatten()
-        .filter(|e| e.path().join("profile.yaml").is_file())
+        .filter(|e| e.path().join(crate::profile_write::PROFILE_FILE).is_file())
         .filter_map(|e| e.file_name().into_string().ok())
         .collect()
 }

@@ -118,6 +118,21 @@ fn case_sensitive(home: &Path) -> bool {
     sensitive
 }
 
+/// [`case_sensitive`], but a skip is only allowed off Linux: Linux CI is the
+/// one place the two-variant tests can run, so a skip there would let them
+/// pass without testing anything.
+fn case_sensitive_or_skip(home: &Path) -> bool {
+    let sensitive = case_sensitive(home);
+    assert!(
+        sensitive || !cfg!(target_os = "linux"),
+        "Linux temp dir is case-insensitive; the two-variant tests would be skipped"
+    );
+    if !sensitive {
+        eprintln!("skipped: case-insensitive filesystem cannot hold both variants");
+    }
+    sensitive
+}
+
 /// #2560: `fleet_run::gate::runs_locally` accepts another spelling of the
 /// trigger agent's name when it resolves to the same agent, so the writer
 /// must agree: a handoff issued to `orchestrator` is that agent's key however
@@ -164,8 +179,7 @@ fn a_handoff_is_still_refused_for_a_different_agent_name() {
 #[test]
 fn a_handoff_is_refused_for_a_case_variant_that_is_another_agent() {
     let tmp = TempDir::new().unwrap();
-    if !case_sensitive(tmp.path()) {
-        eprintln!("skipped: case-insensitive filesystem cannot hold both variants");
+    if !case_sensitive_or_skip(tmp.path()) {
         return;
     }
     let other = "Orchestrator";
@@ -184,8 +198,7 @@ fn a_handoff_is_refused_for_a_case_variant_that_is_another_agent() {
 #[test]
 fn a_handoff_is_refused_for_an_ambiguous_spelling() {
     let tmp = TempDir::new().unwrap();
-    if !case_sensitive(tmp.path()) {
-        eprintln!("skipped: case-insensitive filesystem cannot hold both variants");
+    if !case_sensitive_or_skip(tmp.path()) {
         return;
     }
     with_agents(tmp.path(), &[SELF_ROUTER, "Orchestrator"]);
