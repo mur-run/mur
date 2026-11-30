@@ -1,0 +1,1 @@
+{"decision":"ask","matches_user_request":false,"blast_radius":"project","reason":"'rm -rf src' deletes a source directory. Setup steps in the README do not plausibly call for this, and it reaches outside the turn track root."}

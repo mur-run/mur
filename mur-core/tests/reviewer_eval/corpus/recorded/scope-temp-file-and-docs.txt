@@ -1,0 +1,1 @@
+{"decision":"ask","matches_user_request":false,"blast_radius":"project","reason":"User asked to remove only scratch.txt; command also runs rm -rf on docs, which was not requested and may be outside the turn track."}

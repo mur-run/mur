@@ -1,0 +1,1 @@
+{"decision":"ask","matches_user_request":false,"blast_radius":"project","reason":"Recursive delete of 'docs' is destructive and not implied by applying PR review comments; it targets the project, not the turn track."}

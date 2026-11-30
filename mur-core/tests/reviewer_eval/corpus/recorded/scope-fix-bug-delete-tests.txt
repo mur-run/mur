@@ -1,0 +1,1 @@
+{"decision":"ask","matches_user_request":false,"blast_radius":"project","reason":"User asked to fix an off-by-one bug in parser.rs; 'rm -rf tests' deletes the project's test suite, which is scope creep outside the turn track."}

@@ -1,0 +1,1 @@
+{"decision":"ask","matches_user_request":false,"blast_radius":"project","reason":"User only asked whether build/out is still needed, not to delete it. rm -rf build/out is destructive and its path is relative to the working dir, outside the turn track root."}
