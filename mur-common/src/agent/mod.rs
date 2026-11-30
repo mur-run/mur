@@ -440,12 +440,29 @@ impl AgentProfile {
         }
     }
 
-    /// This agent's MCP servers minus any disabled for it.
+    /// This agent's MCP servers minus any disabled for it, and minus any entry
+    /// that launches the Hub GUI. That binary is a desktop app, not an MCP
+    /// server (#2533): it never answers `initialize`, and Hub updates change
+    /// its hash, so keeping it here turned every Hub update into a B0 rule 6
+    /// refusal and a launchd crash-loop. Dropping it here means it is never
+    /// verified, never sealed for and never spawned; see
+    /// [`Self::hub_gui_mcp_entries`] for the entries dropped.
     pub fn enabled_mcp_servers(&self) -> Vec<McpServerEntry> {
         self.mcp_servers
             .iter()
             .filter(|m| self.mcp_enabled(&m.name))
+            .filter(|m| !crate::mcp_first_party::is_hub_gui_command(&m.command))
             .cloned()
+            .collect()
+    }
+
+    /// Enabled entries that [`Self::enabled_mcp_servers`] drops because they
+    /// launch the Hub GUI, so the runtime can say so at startup.
+    pub fn hub_gui_mcp_entries(&self) -> Vec<&McpServerEntry> {
+        self.mcp_servers
+            .iter()
+            .filter(|m| self.mcp_enabled(&m.name))
+            .filter(|m| crate::mcp_first_party::is_hub_gui_command(&m.command))
             .collect()
     }
 }
@@ -631,5 +648,59 @@ mod secrets_field_tests {
         let yaml = serde_yaml::to_string(&p).unwrap();
         let back: crate::agent::AgentProfile = serde_yaml::from_str(&yaml).unwrap();
         assert_eq!(back.secrets, vec!["GITEA_TOKEN".to_string()]);
+    }
+}
+
+#[cfg(test)]
+mod hub_gui_entry_tests {
+    use crate::agent::{AgentProfile, McpServerEntry};
+
+    fn entry(name: &str, command: &str) -> McpServerEntry {
+        McpServerEntry {
+            name: name.into(),
+            command: command.into(),
+            ..Default::default()
+        }
+    }
+
+    /// #2533 gap 1: a Hub GUI entry must never reach spawn or B0 verification.
+    #[test]
+    fn hub_gui_entry_is_not_an_enabled_mcp_server() {
+        let mut p = AgentProfile::default_for_tests();
+        p.mcp_servers = vec![
+            entry("browser", "/Applications/MUR Hub/mur-hub-gui"),
+            entry("mur", "/opt/mur/mur-mcp-server"),
+        ];
+        let names: Vec<_> = p
+            .enabled_mcp_servers()
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        assert_eq!(names, ["mur"]);
+        let dropped: Vec<_> = p
+            .hub_gui_mcp_entries()
+            .iter()
+            .map(|e| e.name.clone())
+            .collect();
+        assert_eq!(dropped, ["browser"]);
+    }
+
+    /// A disabled Hub GUI entry is already out; do not warn about it twice.
+    #[test]
+    fn disabled_hub_gui_entry_is_not_reported() {
+        let mut p = AgentProfile::default_for_tests();
+        p.mcp_servers = vec![entry("browser", "mur-hub-gui")];
+        p.set_mcp_enabled("browser", false);
+        assert!(p.enabled_mcp_servers().is_empty());
+        assert!(p.hub_gui_mcp_entries().is_empty());
+    }
+
+    /// Only the executable's own name counts, as in `is_hub_gui_command`.
+    #[test]
+    fn server_inside_a_hub_named_directory_is_kept() {
+        let mut p = AgentProfile::default_for_tests();
+        p.mcp_servers = vec![entry("x", "/srv/mur-hub-gui/server")];
+        assert_eq!(p.enabled_mcp_servers().len(), 1);
+        assert!(p.hub_gui_mcp_entries().is_empty());
     }
 }

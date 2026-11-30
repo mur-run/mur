@@ -124,6 +124,20 @@ pub(crate) async fn prepare_runtime(
             .collect()
     };
 
+    // #2533: an entry that launches the Hub GUI is dropped by
+    // `enabled_mcp_servers` (never verified, never spawned) rather than
+    // refusing startup. Say so, once, with the fix.
+    for e in profile.inner.hub_gui_mcp_entries() {
+        tracing::warn!(
+            mcp = %e.name,
+            command = %e.command,
+            "MCP entry launches the Hub desktop app, not an MCP server; skipping it. \
+             Run `mur agent mcp remove {} {}`, then `/browser live` to set it up correctly.",
+            profile.inner.name,
+            e.name,
+        );
+    }
+
     // B0 rules 11 + 6: MCP supply-chain admission control. Runs BEFORE the
     // hook chain because it must be able to abort startup — `on_startup` is an
     // observe-only phase that folds hook errors into warnings, which is why
