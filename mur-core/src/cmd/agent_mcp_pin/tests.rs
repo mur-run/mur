@@ -343,3 +343,81 @@ fn inspect_status_exit_code_contract_is_stable() {
     assert_eq!(InspectStatus::MissingPin as u8, 4);
     assert_eq!(InspectStatus::BinaryMissing as u8, 5);
 }
+
+/// #2533: an MCP entry pointing at the Hub desktop app can never serve tools.
+/// It must not read as CLEAN/drift (a real file with a real pin would hash
+/// fine), and it must carry its own exit code so scripts can tell it apart.
+#[test]
+fn hub_gui_entry_is_not_an_mcp_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = dir.path().join("mur-hub-gui");
+    std::fs::write(&hub, b"hub").unwrap();
+    // A genuine, matching pin: only the binary's identity can explain the status.
+    let pin = compute_binary_sha256(&hub).unwrap();
+    let entry = entry_for(&hub.display().to_string(), Some(&pin));
+
+    assert_eq!(binary_status(&entry), InspectStatus::NotAnMcpServer);
+    assert_eq!(inspect_one("agent", &entry), InspectStatus::NotAnMcpServer);
+    // Unpinned entries are classified by what they launch, not by the missing pin.
+    assert_eq!(
+        binary_status(&entry_for(&hub.display().to_string(), None)),
+        InspectStatus::NotAnMcpServer,
+    );
+    assert_eq!(InspectStatus::NotAnMcpServer as u8, 8);
+    // 0-7 keep their meanings.
+    assert_eq!(InspectStatus::StartupWouldFail as u8, 7);
+    assert_eq!(InspectStatus::InterpreterUnprotected as u8, 6);
+    // A probe must not spawn the GUI either.
+    let mut probed = entry.clone();
+    probed.description_hash = Some("whatever".into());
+    assert_eq!(
+        inspect_one_probed(
+            "agent",
+            &probed,
+            std::time::Duration::from_secs(1),
+            &mur_agent_runtime::sandbox::policy::SandboxPolicy::default(),
+        ),
+        InspectStatus::NotAnMcpServer,
+    );
+    // Neighbours stay ordinary servers.
+    let other = dir.path().join("mur-hub-gui-helper");
+    std::fs::write(&other, b"x").unwrap();
+    assert!(!launches_hub_gui(&other.display().to_string()));
+}
+
+/// #2533: `mur agent mcp pin` must refuse the Hub binary before hashing it,
+/// and leave the profile untouched.
+#[test]
+fn pin_refuses_the_hub_gui() {
+    let home = tempfile::tempdir().unwrap();
+    let hub = home.path().join("mur-hub-gui");
+    std::fs::write(&hub, b"hub").unwrap();
+    let agent_dir = home.path().join("agents").join("coach");
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    let mut profile = mur_common::agent::AgentProfile::default_for_tests();
+    profile.name = "coach".into();
+    profile
+        .mcp_servers
+        .push(entry_for(&hub.display().to_string(), None));
+    let profile_path = agent_dir.join("profile.yaml");
+    let yaml = serde_yaml_ng::to_string(&profile).unwrap();
+    std::fs::write(&profile_path, &yaml).unwrap();
+
+    let mut envg = mur_common::test_env::EnvGuard::hold();
+    envg.set_var("MUR_HOME", home.path());
+    let err = cmd_mcp_pin("coach", "media", true, true, None, None, None)
+        .expect_err("the Hub app must not be pinnable");
+    envg.unset_var("MUR_HOME");
+
+    let msg = format!("{err:#}");
+    assert!(msg.contains("/browser live"), "hint missing: {msg}");
+    assert!(
+        msg.contains("mur agent mcp remove coach media"),
+        "full remove command missing: {msg}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&profile_path).unwrap(),
+        yaml,
+        "a refused pin must not write a hash into the profile",
+    );
+}

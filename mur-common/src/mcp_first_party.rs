@@ -20,6 +20,24 @@ pub const MUR_BINARY_PREFIX: &str = "mur-";
 /// Matched exactly — not as a prefix — so `murmur`-style strangers stay out.
 pub const MUR_CLI_NAMES: &[&str] = &["mur", "mur.exe"];
 
+/// The Hub desktop app's executable. It is a `mur-` sibling but a Tauri GUI,
+/// not an MCP server: it never answers `initialize`, so an MCP entry that
+/// launches it can only fail (#2533). Exact names, like [`MUR_CLI_NAMES`].
+pub const HUB_GUI_NAMES: &[&str] = &["mur-hub-gui", "mur-hub-gui.exe"];
+
+/// Whether `command` is the Hub GUI binary rather than an MCP server.
+///
+/// `command` is the executable alone, a path or bare name exactly as the spawn
+/// receives it (`McpServerEntry::args` carries the arguments, and the spawn
+/// execs `command` as one path). So the whole string is the path: a directory
+/// containing spaces matches, and an argument named `mur-hub-gui` never does.
+pub fn is_hub_gui_command(command: &str) -> bool {
+    Path::new(command.trim())
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| HUB_GUI_NAMES.contains(&n))
+}
+
 /// Whether a file name is one MUR ships: the `mur` CLI itself, or a
 /// `mur-` prefixed sibling.
 pub fn is_mur_binary_name(name: &str) -> bool {
@@ -79,6 +97,46 @@ pub fn install_dir_of(exe: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #2668 review (a): only the executable's own name counts. `command` is
+    /// a single path (arguments live in `args`), so a directory that merely
+    /// carries the Hub GUI's name must not condemn the server inside it.
+    #[test]
+    fn hub_gui_name_in_a_directory_is_not_the_hub() {
+        for c in [
+            "/srv/mur-hub-gui/server",
+            "/opt/mur-hub-gui/mur-mcp-server",
+            "/usr/bin/python3",
+        ] {
+            assert!(!is_hub_gui_command(c), "{c}");
+        }
+    }
+
+    /// #2668 review (b): a Hub install whose directory contains a space.
+    #[test]
+    fn hub_gui_in_a_directory_with_spaces_is_recognised() {
+        assert!(is_hub_gui_command("/Applications/MUR Hub/mur-hub-gui"));
+        assert!(is_hub_gui_command("/Applications/MUR Hub/mur-hub-gui.exe"));
+    }
+
+    #[test]
+    fn hub_gui_is_recognised_by_basename_only() {
+        for c in [
+            "mur-hub-gui",
+            "/Applications/Hub/mur-hub-gui",
+            "/x/mur-hub-gui.exe",
+        ] {
+            assert!(is_hub_gui_command(c), "{c}");
+        }
+        for c in [
+            "mur",
+            "mur-hub-gui-helper",
+            "/opt/mur-hub-gui/server",
+            "mur-mcp-server",
+        ] {
+            assert!(!is_hub_gui_command(c), "{c}");
+        }
+    }
 
     fn install_dir() -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
