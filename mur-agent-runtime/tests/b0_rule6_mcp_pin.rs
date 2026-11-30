@@ -264,7 +264,7 @@ fn pin_is_checked_against_the_binary_the_seal_first_path_execs() {
 
 /// #2533 gap 1: a Hub update changes `mur-hub-gui`'s hash. An entry that still
 /// pins the old one used to HardFail here, refusing startup and crash-looping
-/// the agent under launchd. It is now dropped before verification.
+/// the agent under its service manager. It is now dropped before verification.
 #[test]
 fn hub_gui_entry_with_stale_pin_does_not_refuse_startup() {
     let dir = TempDir::new().unwrap();

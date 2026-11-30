@@ -444,7 +444,7 @@ impl AgentProfile {
     /// that launches the Hub GUI. That binary is a desktop app, not an MCP
     /// server (#2533): it never answers `initialize`, and Hub updates change
     /// its hash, so keeping it here turned every Hub update into a B0 rule 6
-    /// refusal and a launchd crash-loop. Dropping it here means it is never
+    /// refusal and a service-manager crash-loop. Dropping it here means it is never
     /// verified, never sealed for and never spawned; see
     /// [`Self::hub_gui_mcp_entries`] for the entries dropped.
     pub fn enabled_mcp_servers(&self) -> Vec<McpServerEntry> {
