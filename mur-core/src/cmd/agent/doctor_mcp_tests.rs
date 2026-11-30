@@ -22,7 +22,15 @@ fn bare_interpreter_resolving_outside_the_grant_is_predicted() {
     let shim = tempfile::tempdir().unwrap();
     let node = bin(shim.path(), "node", "#!/bin/sh\n");
     let path = std::env::join_paths([shim.path()]).unwrap();
-    let got = predict_with(&profile("node"), &no_bundle(), &path, |_| false);
+    let got = predict_with(
+        &profile("node"),
+        &Resolve {
+            bundled: &no_bundle(),
+            install_dir: None,
+            path: &path,
+        },
+        |_| false,
+    );
     assert_eq!(
         got,
         vec![Blocked {
@@ -31,7 +39,18 @@ fn bare_interpreter_resolving_outside_the_grant_is_predicted() {
             resolved: node,
         }]
     );
-    assert!(predict_with(&profile("node"), &no_bundle(), &path, |_| true).is_empty());
+    assert!(
+        predict_with(
+            &profile("node"),
+            &Resolve {
+                bundled: &no_bundle(),
+                install_dir: None,
+                path: &path
+            },
+            |_| true
+        )
+        .is_empty()
+    );
 }
 
 #[test]
@@ -41,9 +60,15 @@ fn env_shebang_interpreter_is_followed_one_hop() {
     let node = bin(d.path(), "node", "#!/bin/sh\n");
     let path = std::env::join_paths([d.path()]).unwrap();
     let env = Path::new("/usr/bin/env");
-    let got = predict_with(&profile("npx"), &no_bundle(), &path, |p| {
-        p == npx || p == env
-    });
+    let got = predict_with(
+        &profile("npx"),
+        &Resolve {
+            bundled: &no_bundle(),
+            install_dir: None,
+            path: &path,
+        },
+        |p| p == npx || p == env,
+    );
     assert_eq!(got.len(), 1);
     assert_eq!(got[0].wanted, "env node");
     assert_eq!(got[0].resolved, node);
@@ -57,9 +82,15 @@ fn a_refused_shebang_executable_is_predicted_before_its_target() {
     let npx = bin(d.path(), "npx", "#!/usr/bin/env node\n");
     let node = bin(d.path(), "node", "#!/bin/sh\n");
     let path = std::env::join_paths([d.path()]).unwrap();
-    let got = predict_with(&profile("npx"), &no_bundle(), &path, |p| {
-        p == npx || p == node
-    });
+    let got = predict_with(
+        &profile("npx"),
+        &Resolve {
+            bundled: &no_bundle(),
+            install_dir: None,
+            path: &path,
+        },
+        |p| p == npx || p == node,
+    );
     assert_eq!(
         got,
         vec![Blocked {
@@ -80,7 +111,15 @@ fn absolute_command_with_spaces_is_resolved_whole() {
     let node = bin(&dir, "node", "#!/bin/sh\n");
     let cmd = node.to_str().unwrap();
     let path = std::ffi::OsString::from("/definitely/not/here");
-    let got = predict_with(&profile(cmd), &no_bundle(), &path, |_| false);
+    let got = predict_with(
+        &profile(cmd),
+        &Resolve {
+            bundled: &no_bundle(),
+            install_dir: None,
+            path: &path,
+        },
+        |_| false,
+    );
     assert_eq!(
         got,
         vec![Blocked {
@@ -94,7 +133,18 @@ fn absolute_command_with_spaces_is_resolved_whole() {
 #[test]
 fn unresolvable_command_is_left_to_the_runtime() {
     let path = std::ffi::OsString::from("/definitely/not/here");
-    assert!(predict_with(&profile("nope"), &no_bundle(), &path, |_| false).is_empty());
+    assert!(
+        predict_with(
+            &profile("nope"),
+            &Resolve {
+                bundled: &no_bundle(),
+                install_dir: None,
+                path: &path
+            },
+            |_| false
+        )
+        .is_empty()
+    );
 }
 
 #[test]
@@ -136,13 +186,25 @@ fn bundled_mcp_server_is_judged_instead_of_a_path_copy() {
     let on_path = bin(d.path(), "mur-mcp-server", "#!/bin/sh\n");
     let bundled = bin(b.path(), "mur-mcp-server", "#!/bin/sh\n");
     let path = std::env::join_paths([d.path()]).unwrap();
-    let got = predict_with(&profile("mur-mcp-server"), &bundled, &path, |p| {
-        p == bundled
-    });
+    let got = predict_with(
+        &profile("mur-mcp-server"),
+        &Resolve {
+            bundled: &bundled,
+            install_dir: None,
+            path: &path,
+        },
+        |p| p == bundled,
+    );
     assert!(got.is_empty(), "{got:?}");
-    let got = predict_with(&profile("mur-mcp-server"), &bundled, &path, |p| {
-        p == on_path
-    });
+    let got = predict_with(
+        &profile("mur-mcp-server"),
+        &Resolve {
+            bundled: &bundled,
+            install_dir: None,
+            path: &path,
+        },
+        |p| p == on_path,
+    );
     assert_eq!(got.len(), 1);
     assert_eq!(got[0].resolved, bundled);
 }

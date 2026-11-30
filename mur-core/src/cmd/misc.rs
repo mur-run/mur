@@ -476,6 +476,14 @@ fn report_mcp_pins(mur_dir: &std::path::Path) {
         };
         for entry in &profile.mcp_servers {
             checked += 1;
+            // #2673: checked before the pin — a Clean pin today still breaks
+            // the day the other install updates.
+            if let Some(foreign) = install_dir.as_deref().and_then(|dir| {
+                mur_common::mcp_first_party::foreign_mur_install(&entry.command, dir)
+            }) {
+                problems.push(foreign_install_problem(&agent, &entry.name, &foreign));
+                continue;
+            }
             match binary_status(entry) {
                 InspectStatus::Clean => {}
                 InspectStatus::BinaryDrift
@@ -567,6 +575,23 @@ fn report_mcp_pins(mur_dir: &std::path::Path) {
             println!("{p}");
         }
     }
+}
+
+/// `mur doctor` line for an entry pinned to another MUR install's binary
+/// (#2673): the runtime that starts this agent does not re-pin it, so the
+/// agent refuses to start once that install updates.
+fn foreign_install_problem(agent: &str, name: &str, foreign: &std::path::Path) -> String {
+    let bare = foreign
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    format!(
+        "  ⚠ {agent}/{name}: runs {path}, from a different MUR install than this one — \
+         the agent will refuse to start after that install updates.\n     \
+         Set the entry's command to bare `{bare}` in profile.yaml, then \
+         `mur agent mcp pin {agent} {name}`.",
+        path = foreign.display(),
+    )
 }
 
 /// host:port to TCP-probe for a LOCAL embedding provider; None for remote

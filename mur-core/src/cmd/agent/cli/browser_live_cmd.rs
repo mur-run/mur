@@ -426,47 +426,38 @@ pub(super) fn live_fs(mur_home: &Path, registry: Option<&Path>) -> FilesystemEnt
     }
 }
 
-/// The `mur` the entry should launch: this very binary, by absolute path.
-/// A bare `mur` is resolved against whatever PATH the runtime has, so the
-/// pinned hash and the exec'd file could drift apart (B0 rule 6). The
-/// `murmur` alias is normalized, or `murmur browser …` would mis-dispatch.
-/// Any other host binary (the Hub runs this in-process, #2484) is swapped
-/// for its sibling `mur`: only the CLI has a `browser record` subcommand.
-pub(super) fn live_command(exe: std::io::Result<std::path::PathBuf>) -> String {
-    match exe {
-        Ok(p) => sibling_mur_cli(p).to_string_lossy().into_owned(),
-        Err(_) => "mur".into(),
+/// The `command` the live entry launches: the bare `mur` CLI name.
+///
+/// Not an absolute path (#2673). One machine can carry two MUR installs — the
+/// CLI and the Hub app, which bundles its own `mur` and runtime — and an entry
+/// pinned to one install's file is first-party only to that install's runtime:
+/// the other enforces the pin and refuses to start once that install updates,
+/// and pairs its runtime with the other's CLI. Every resolver maps the bare
+/// name into the running runtime's own install before PATH
+/// (`mur_common::exec::install_dir_sibling`), so whichever runtime starts the
+/// agent runs, grants, and re-pins its own `mur`. The `murmur` alias and the
+/// Hub host binary (#2484) can no longer leak into the entry either.
+pub(super) const LIVE_COMMAND: &str = "mur";
+
+/// The file [`LIVE_COMMAND`] names for a pin taken by this process: the CLI
+/// beside `exe` when there is one — the Hub runs `ProfileOps` in-process and
+/// bundles `mur` beside itself, and a GUI's PATH is not the shell's — else
+/// whatever the spawn's resolver finds.
+pub(super) fn live_pin_target(
+    exe: std::io::Result<std::path::PathBuf>,
+) -> anyhow::Result<std::path::PathBuf> {
+    let dir = exe
+        .ok()
+        .and_then(|p| p.parent().and_then(|d| d.canonicalize().ok()));
+    if let Some(own) = mur_common::exec::install_dir_sibling(dir.as_deref(), LIVE_COMMAND) {
+        return Ok(own);
     }
+    crate::cmd::agent_mcp_pin::resolve_mcp_launch(LIVE_COMMAND)
 }
 
-/// `exe` itself when it is the `mur` CLI, else the `mur` beside it, extension
-/// kept. One rule covers both hosts that are not the CLI: the `murmur` alias
-/// and the Hub, which runs `ProfileOps` in-process (#2484). The sibling, not
-/// a PATH lookup: the Hub bundles `mur` beside itself (`externalBin`), so this
-/// is the CLI from the same build, and a GUI's PATH is not the shell's.
-fn sibling_mur_cli(exe: std::path::PathBuf) -> std::path::PathBuf {
-    let is_cli = exe
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| mur_common::mcp_first_party::MUR_CLI_NAMES.contains(&n));
-    if is_cli {
-        return exe;
-    }
-    let name = match exe.extension() {
-        Some(ext) => {
-            let mut s = std::ffi::OsString::from("mur.");
-            s.push(ext);
-            s
-        }
-        None => std::ffi::OsString::from("mur"),
-    };
-    exe.with_file_name(name)
-}
-
-/// Point an existing live entry at `command` (from [`live_command`]) and
-/// re-pin it to `sha`, the hash of that very file. An entry made before
-/// absolute paths existed still says bare `mur`, which leaves the exec'd
-/// binary up to the runtime's PATH (B0 rule 6). `description_hash` is kept:
+/// Point an existing live entry at `command` ([`LIVE_COMMAND`]) and re-pin
+/// it to `sha`. An entry written by #2484-era MUR names one install's `mur`
+/// by absolute path, which breaks under the other install's runtime (#2673). `description_hash` is kept:
 /// it covers the Playwright server's tools, which `mur browser record`
 /// launches unchanged whichever `mur` starts it. Returns a note on change.
 pub(super) fn repin_command(

@@ -425,29 +425,19 @@ fn live_fs_without_registry_skips_only_that_grant() {
     assert_eq!((fs.read.len(), fs.write.len()), (1, 1));
 }
 
-// The entry must launch the `mur` CLI by absolute path (B0 rule 6): the
-// current exe when it is the CLI, else the `mur` beside it, so neither the
-// `murmur` alias nor the Hub binary (#2484) leaks into the command.
+// #2673: the entry names the bare CLI, so whichever install's runtime starts
+// the agent runs its own `mur`. The pin is taken from the CLI beside the
+// running binary — the Hub's bundled one when the Hub does the repair.
 #[test]
-fn live_command_is_absolute_and_never_the_murmur_alias() {
-    // The alias is swapped with `Path::join`, so the expected value must use
-    // the platform separator too (`/opt/bin\mur` on Windows).
-    let swapped = std::path::Path::new("/opt/bin").join("mur");
-    let p = std::path::PathBuf::from("/opt/bin/murmur");
-    assert_eq!(live_command(Ok(p)), swapped.to_string_lossy());
-    let p = std::path::PathBuf::from("/opt/bin/mur");
-    assert_eq!(live_command(Ok(p)), "/opt/bin/mur");
-    assert_eq!(live_command(Err(std::io::Error::other("x"))), "mur");
-    // #2484: the Hub runs this in-process, so current_exe() is the GUI. The
-    // entry must launch the sibling `mur` CLI, never the host binary.
-    let p = std::path::PathBuf::from("/opt/bin/mur-hub-gui");
-    assert_eq!(live_command(Ok(p)), swapped.to_string_lossy());
-    // The extension survives the swap (Windows).
-    let exe = std::path::Path::new("/opt/bin").join("mur.exe");
-    let p = std::path::PathBuf::from("/opt/bin/mur-hub-gui.exe");
-    assert_eq!(live_command(Ok(p)), exe.to_string_lossy());
-    let p = std::path::PathBuf::from("/opt/bin/mur.exe");
-    assert_eq!(live_command(Ok(p)), "/opt/bin/mur.exe");
+fn live_entry_is_the_bare_cli_pinned_from_beside_the_host() {
+    assert_eq!(LIVE_COMMAND, "mur");
+    let dir = tempfile::tempdir().unwrap();
+    let cli = dir.path().join("mur");
+    std::fs::write(&cli, b"cli").unwrap();
+    for host in ["mur-hub-gui", "murmur", "mur"] {
+        let got = live_pin_target(Ok(dir.path().join(host))).unwrap();
+        assert_eq!(got, cli.canonicalize().unwrap(), "{host}");
+    }
 }
 
 // Grants merge exactly once and report only what was new.

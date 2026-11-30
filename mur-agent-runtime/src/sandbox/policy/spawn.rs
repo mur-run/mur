@@ -68,6 +68,18 @@ pub(super) fn resolve_spawn_grants(
                 }
             }
         } else {
+            // A bare MUR name runs the copy beside this runtime (#2673,
+            // `exec::install_dir_sibling`) — which, for the Hub's bundled
+            // runtime, is in no search dir. Grant that file as well; the
+            // search-dir matches below stay, since the bash tool resolves
+            // the same name through its own PATH.
+            let install_dir = mur_common::mcp_first_party::current_install_dir();
+            if let Some(own) = mur_common::exec::install_dir_sibling(install_dir.as_deref(), name) {
+                matched_any = true;
+                if !spawn_allowed_paths.contains(&own) {
+                    spawn_allowed_paths.push(own);
+                }
+            }
             for dir in &spawn_search_dirs {
                 let candidate = dir.join(name);
                 if !is_executable_file(&candidate) {

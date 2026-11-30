@@ -69,14 +69,39 @@ pub fn first_party_target(
     if !is_mur_binary_name(Path::new(prog).file_name()?.to_str()?) {
         return None;
     }
-    let resolved =
-        crate::exec::resolve_command_in(&crate::exec::augmented_path_var(), prog).ok()?;
+    // A bare name maps into the install dir before PATH, as the spawn does
+    // (`exec::install_dir_sibling`, #2673).
+    let resolved = match crate::exec::install_dir_sibling(Some(install_dir), prog) {
+        Some(sibling) => sibling,
+        None => crate::exec::resolve_command_in(&crate::exec::augmented_path_var(), prog).ok()?,
+    };
     // Judge the name of the file that will actually run, too: a `mur-x`
     // symlink pointing at some third-party binary in the same dir is not MUR's.
     if !is_mur_binary_name(resolved.file_name()?.to_str()?) {
         return None;
     }
     (resolved.parent()? == install_dir).then_some(resolved)
+}
+
+/// The MUR binary an entry pins by absolute path when that file belongs to a
+/// MUR install other than `install_dir`, else `None`. Such an entry is
+/// first-party only to a runtime from that other install: one started from
+/// `install_dir` enforces its pin and refuses to start after that install
+/// updates (#2673). `mur doctor` reports it; the fix is the bare name, which
+/// every runtime maps into its own install.
+pub fn foreign_mur_install(command: &str, install_dir: &Path) -> Option<PathBuf> {
+    let c = Path::new(command.trim());
+    if !c.is_absolute() || is_hub_gui_command(command) {
+        return None;
+    }
+    if !is_mur_binary_name(c.file_name()?.to_str()?) {
+        return None;
+    }
+    let resolved = c.canonicalize().ok()?;
+    if !is_mur_binary_name(resolved.file_name()?.to_str()?) {
+        return None;
+    }
+    (resolved.parent()? != install_dir).then_some(resolved)
 }
 
 /// The canonical directory holding the running executable — the install dir
@@ -184,6 +209,33 @@ mod tests {
             first_party_target(mur.to_str().unwrap(), None, &dir),
             Some(mur)
         );
+    }
+
+    /// #2673: the Hub's bundled `mur` is a different install from the CLI's.
+    #[test]
+    fn a_bare_mur_cli_is_first_party_via_the_install_dir_not_path() {
+        let (_d, dir) = install_dir();
+        std::fs::write(dir.join("mur"), b"mur").unwrap();
+        assert_eq!(first_party_target("mur", None, &dir), Some(dir.join("mur")));
+    }
+
+    #[test]
+    fn an_absolute_mur_from_another_install_is_foreign() {
+        let (_d, dir) = install_dir();
+        let (_e, hub) = install_dir();
+        let here = dir.join("mur");
+        let there = hub.join("mur");
+        std::fs::write(&here, b"a").unwrap();
+        std::fs::write(&there, b"b").unwrap();
+        std::fs::write(hub.join("some-mcp"), b"c").unwrap();
+        assert_eq!(
+            foreign_mur_install(there.to_str().unwrap(), &dir),
+            Some(there.clone())
+        );
+        assert_eq!(foreign_mur_install(here.to_str().unwrap(), &dir), None);
+        assert_eq!(foreign_mur_install("mur", &dir), None);
+        let stranger = hub.join("some-mcp");
+        assert_eq!(foreign_mur_install(stranger.to_str().unwrap(), &dir), None);
     }
 
     #[test]
