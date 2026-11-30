@@ -25,17 +25,17 @@ pub const MUR_CLI_NAMES: &[&str] = &["mur", "mur.exe"];
 /// launches it can only fail (#2533). Exact names, like [`MUR_CLI_NAMES`].
 pub const HUB_GUI_NAMES: &[&str] = &["mur-hub-gui", "mur-hub-gui.exe"];
 
-/// Whether `command` (a path or bare name, optionally followed by arguments)
-/// launches the Hub GUI binary rather than an MCP server.
+/// Whether `command` is the Hub GUI binary rather than an MCP server.
+///
+/// `command` is the executable alone, a path or bare name exactly as the spawn
+/// receives it (`McpServerEntry::args` carries the arguments, and the spawn
+/// execs `command` as one path). So the whole string is the path: a directory
+/// containing spaces matches, and an argument named `mur-hub-gui` never does.
 pub fn is_hub_gui_command(command: &str) -> bool {
-    let named = |s: &str| {
-        Path::new(s)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| HUB_GUI_NAMES.contains(&n))
-    };
-    // The whole string first, so a path containing spaces still matches.
-    named(command.trim()) || command.split_whitespace().next().is_some_and(named)
+    Path::new(command.trim())
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| HUB_GUI_NAMES.contains(&n))
 }
 
 /// Whether a file name is one MUR ships: the `mur` CLI itself, or a
@@ -98,13 +98,31 @@ pub fn install_dir_of(exe: &Path) -> Option<PathBuf> {
 mod tests {
     use super::*;
 
+    /// #2668 review (a): a trailing argument that merely names the Hub GUI
+    /// must not condemn another server.
+    #[test]
+    fn hub_gui_name_in_a_trailing_argument_is_not_the_hub() {
+        for c in [
+            "/usr/bin/python3 /srv/mur-hub-gui",
+            "/opt/mur-mcp-server --log-dir /var/log/mur-hub-gui",
+        ] {
+            assert!(!is_hub_gui_command(c), "{c}");
+        }
+    }
+
+    /// #2668 review (b): a Hub install whose directory contains a space.
+    #[test]
+    fn hub_gui_in_a_directory_with_spaces_is_recognised() {
+        assert!(is_hub_gui_command("/Applications/MUR Hub/mur-hub-gui"));
+        assert!(is_hub_gui_command("/Applications/MUR Hub/mur-hub-gui.exe"));
+    }
+
     #[test]
     fn hub_gui_is_recognised_by_basename_only() {
         for c in [
             "mur-hub-gui",
             "/Applications/Hub/mur-hub-gui",
             "/x/mur-hub-gui.exe",
-            "/opt/mur-hub-gui --flag",
         ] {
             assert!(is_hub_gui_command(c), "{c}");
         }

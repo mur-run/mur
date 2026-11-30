@@ -111,7 +111,7 @@ pub fn inspect_one(agent: &str, entry: &mur_common::agent::McpServerEntry) -> In
 
     if launches_hub_gui(&entry.command) {
         println!("  status:         NOT AN MCP SERVER");
-        println!("  hint:           {HUB_GUI_HINT}");
+        println!("  hint:           {}", hub_gui_hint(agent, &entry.name));
         return InspectStatus::NotAnMcpServer;
     }
 

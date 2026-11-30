@@ -411,6 +411,10 @@ fn pin_refuses_the_hub_gui() {
 
     let msg = format!("{err:#}");
     assert!(msg.contains("/browser live"), "hint missing: {msg}");
+    assert!(
+        msg.contains("mur agent mcp remove coach media"),
+        "full remove command missing: {msg}"
+    );
     assert_eq!(
         std::fs::read_to_string(&profile_path).unwrap(),
         yaml,

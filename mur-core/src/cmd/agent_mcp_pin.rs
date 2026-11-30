@@ -62,10 +62,15 @@ pub fn launches_hub_gui(command: &str) -> bool {
         || resolve_mcp_launch(command).is_ok_and(|p| is_hub_gui_command(&p.to_string_lossy()))
 }
 
-/// What to tell the user about an entry that points at the Hub GUI.
-pub const HUB_GUI_HINT: &str = "`mur-hub-gui` is the Hub desktop app, not an MCP server, so it \
-    cannot be pinned or started as one. Remove this entry and run `/browser live` to set up the \
-    browser MCP entry correctly.";
+/// What to tell the user about an entry that points at the Hub GUI, naming the
+/// exact command that removes it (`mur agent mcp remove <agent> <server_id>`).
+pub fn hub_gui_hint(agent: &str, server_id: &str) -> String {
+    format!(
+        "`mur-hub-gui` is the Hub desktop app, not an MCP server, so it cannot be pinned or \
+         started as one. Run `mur agent mcp remove {agent} {server_id}`, then `/browser live` to \
+         set up the browser MCP entry correctly."
+    )
+}
 
 /// Add `command` to `spawn.allowed`, plus the absolute launch target when the
 /// runtime will exec a different file than `command` names (the bundled
@@ -412,7 +417,10 @@ pub fn cmd_mcp_pin(
     // The Hub GUI is not an MCP server (#2533): refuse before hashing or
     // probing anything, or the pin would bless a binary that cannot serve tools.
     if launches_hub_gui(&entry.command) {
-        bail!("MCP server `{server_id}` on agent `{name}` launches the Hub app: {HUB_GUI_HINT}");
+        bail!(
+            "MCP server `{server_id}` on agent `{name}` launches the Hub app: {}",
+            hub_gui_hint(name, server_id)
+        );
     }
 
     // For an interpreter-launched entry the binary hash below covers the
