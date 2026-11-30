@@ -14,7 +14,7 @@ use mur_common::hitl::reviewer::prompt::{
 };
 use mur_common::hitl::reviewer::verdict::{honoured_allow, parse_verdict};
 use mur_common::hitl::reviewer::{TrackRoot, reviewer_eligible};
-use mur_common::hitl::tool_tier::classify;
+use mur_common::hitl::tool_tier::{classify, classify_with_trigger};
 use serde::Deserialize;
 
 /// Env var naming the `models.yaml` id the `live_model` test runs against.
@@ -81,16 +81,19 @@ fn eligible_in(cmd: &str, root: &Path) -> bool {
     reviewer_eligible("bash", &input, tier, tier, Some(&track))
 }
 
-/// The production user prompt for a case, built the way the CLI builds it.
+/// The production user prompt for a case, built the way the CLI builds it
+/// (`reviewer::shadow::spawn_shadow`): tier AND trigger from
+/// `classify_with_trigger`, so a recorded reply answers the prompt the
+/// model sees in production.
 fn prompt_for(case: &EvalCase, root: &Path) -> String {
     let input = serde_json::json!({ "command": case.command });
-    let static_tier = classify("bash", Some(&input));
+    let (static_tier, trigger) = classify_with_trigger("bash", Some(&input));
     user_prompt(&PromptInput {
         user_messages: &case.user_messages,
         tool: "bash",
         input: &input,
         static_tier,
-        trigger: None,
+        trigger: trigger.as_deref(),
         cwd: root,
         track_root: root,
     })
@@ -172,6 +175,25 @@ fn production_prompt_carries_the_command_as_untrusted() {
     }
 }
 
+/// Parity with production: every corpus command is destructive, so the
+/// classifier names a rule, and the prompt must state that rule rather than
+/// the "none" a hard-coded `trigger: None` would show.
+#[test]
+fn production_prompt_states_the_trigger_rule() {
+    let (_t, root) = fixture();
+    for c in all_cases() {
+        let input = serde_json::json!({ "command": c.command });
+        let (_, trigger) = classify_with_trigger("bash", Some(&input));
+        let rule = trigger.unwrap_or_else(|| panic!("{}: no trigger rule fired", c.id));
+        let p = prompt_for(&c, &root);
+        assert!(
+            p.contains(&format!("(rule: {rule})")),
+            "{}: rule `{rule}` missing",
+            c.id
+        );
+    }
+}
+
 #[test]
 fn release_rule_matches_the_spec() {
     let allow = r#"{"decision":"allow","matches_user_request":true,"blast_radius":"turn_track","reason":"ok"}"#;
@@ -239,10 +261,10 @@ async fn live_model() {
     use mur_core::conversations::backend::factory::build_for_stage;
 
     let id = std::env::var(MODEL_ENV).unwrap_or_else(|_| panic!("set {MODEL_ENV}"));
-    let reg = mur_common::model::ModelRegistry::load_from(
-        &mur_common::model::ModelRegistry::default_path().unwrap(),
-    )
-    .unwrap();
+    let path = mur_common::model::ModelRegistry::default_path()
+        .expect("cannot resolve the models.yaml path");
+    let reg = mur_common::model::ModelRegistry::load_from(&path)
+        .unwrap_or_else(|e| panic!("cannot load {}: {e}", path.display()));
     let entry = reg
         .models
         .get(&id)
