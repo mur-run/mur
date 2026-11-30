@@ -20,6 +20,8 @@ pub(crate) mod browser_live_preview;
 mod browser_mode_cmd;
 mod browser_profile_hint;
 mod call_summary;
+#[cfg(test)]
+mod closes_request_agreement_tests;
 mod code_nav_tip;
 mod complete;
 mod deep_research;
