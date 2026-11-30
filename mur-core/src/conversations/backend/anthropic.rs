@@ -15,7 +15,9 @@ const DEFAULT_MAX_TOKENS: u32 = 4096;
 
 pub struct AnthropicBackend {
     endpoint: String,
-    api_key: String,
+    /// `None` for `provider: claude`: the loopback gateway attaches the
+    /// Claude Code login itself, so no credential header is sent.
+    api_key: Option<String>,
     http: reqwest::Client,
 }
 
@@ -24,13 +26,24 @@ impl AnthropicBackend {
     /// the env var named in BackendConfig.api_key_env at the factory
     /// boundary; this constructor takes the resolved key.
     pub fn new(endpoint: &str, api_key: &str, timeout: Duration) -> Self {
+        Self::with_key(endpoint, Some(api_key.into()), timeout)
+    }
+
+    /// Credential-free client for the loopback `mur-model-gateway`
+    /// (`provider: claude`). The caller is responsible for having
+    /// validated `endpoint` as loopback — see `factory::build_raw`.
+    pub fn authless(endpoint: &str, timeout: Duration) -> Self {
+        Self::with_key(endpoint, None, timeout)
+    }
+
+    fn with_key(endpoint: &str, api_key: Option<String>, timeout: Duration) -> Self {
         let http = reqwest::Client::builder()
             .timeout(timeout)
             .build()
             .expect("reqwest client build");
         Self {
             endpoint: endpoint.trim_end_matches('/').into(),
-            api_key: api_key.into(),
+            api_key,
             http,
         }
     }
@@ -97,6 +110,7 @@ fn sampling_temperature(model: &str, requested: Option<f32>) -> Option<f32> {
         "claude-sonnet-5",
         "claude-fable-5",
         "claude-mythos-5",
+        "claude-haiku-5",
     ];
     if REJECTS_SAMPLING.iter().any(|m| model.starts_with(m)) {
         if requested.is_some() {
@@ -108,6 +122,19 @@ fn sampling_temperature(model: &str, requested: Option<f32>) -> Option<f32> {
         return None;
     }
     requested
+}
+
+impl AnthropicBackend {
+    /// POST builder shared by `generate` and `generate_stream`: the API key
+    /// header is attached only when this client holds one.
+    fn request(&self, url: &str) -> reqwest::RequestBuilder {
+        let rb = self.http.post(url);
+        let rb = match &self.api_key {
+            Some(key) => rb.header("x-api-key", key),
+            None => rb,
+        };
+        rb.header("anthropic-version", "2023-06-01")
+    }
 }
 
 // ── Trait impl ──────────────────────────────────────────────────────────────
@@ -122,10 +149,7 @@ impl ChatBackend for AnthropicBackend {
         let body = build_request_body(&req, temperature, false /* stream */);
 
         let resp = self
-            .http
-            .post(&url)
-            .header("x-api-key", &self.api_key)
-            .header("anthropic-version", "2023-06-01")
+            .request(&url)
             .header("content-type", "application/json")
             .json(&body)
             .send()
@@ -175,10 +199,7 @@ impl ChatBackend for AnthropicBackend {
         let body = build_request_body(&req, temperature, true /* stream */);
 
         let resp = self
-            .http
-            .post(&url)
-            .header("x-api-key", &self.api_key)
-            .header("anthropic-version", "2023-06-01")
+            .request(&url)
             .header("content-type", "application/json")
             .json(&body)
             .send()

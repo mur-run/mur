@@ -175,12 +175,40 @@ fn build_raw(cfg: &BackendConfig) -> Result<Arc<dyn ChatBackend>> {
                 endpoint, &api_key, timeout,
             ))
         }
+        "claude" => {
+            // Claude subscription via the loopback `mur-model-gateway`, which
+            // holds the Claude Code login. Mirrors the runtime's
+            // `ClaudeClient::from_entry` (#2679): a secret is refused rather
+            // than ignored, and only a loopback `/v1` base_url is dialled —
+            // the same edit on `provider: anthropic` would land on API billing.
+            if cfg.api_key_env.is_some() || cfg.api_key_ref.is_some() {
+                bail!(
+                    "claude entries take no secret: the loopback gateway holds the Claude Code login"
+                );
+            }
+            let base = cfg.endpoint.as_deref().ok_or_else(|| {
+                anyhow::anyhow!("claude entry needs base_url (http://127.0.0.1:<port>/v1)")
+            })?;
+            let url = mur_agent_runtime::llm::loopback::validate_loopback_base_url(
+                base,
+                mur_agent_runtime::llm::claude::CLAUDE_ROUTE_PATH,
+            )?;
+            // AnthropicBackend appends `/v1/messages`; hand it the origin.
+            let origin = &url[..url::Position::BeforePath];
+            let timeout = Duration::from_secs(cfg.timeout_secs.unwrap_or(120));
+            Arc::new(super::anthropic::AnthropicBackend::authless(
+                origin, timeout,
+            ))
+        }
         other => bail!("unsupported provider: {other}"),
     };
     Ok(Arc::new(
         super::retry::RetryingBackend::with_default_policy(inner),
     ))
 }
+
+#[cfg(test)]
+mod claude_tests;
 
 #[cfg(test)]
 mod tests {

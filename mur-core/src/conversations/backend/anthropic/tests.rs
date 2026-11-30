@@ -13,6 +13,7 @@ fn sampling_temperature_dropped_on_models_that_reject_it() {
         "claude-opus-4-7",
         "claude-sonnet-5",
         "claude-fable-5",
+        "claude-haiku-5-5",
     ] {
         assert_eq!(sampling_temperature(m, Some(0.5)), None, "{m}");
     }
