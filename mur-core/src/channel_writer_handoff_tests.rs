@@ -121,9 +121,19 @@ fn a_handoff_is_honoured_for_the_agent_name_in_any_case() {
 /// Case-insensitive is not a licence for prefixes or other names.
 #[test]
 fn a_handoff_is_still_refused_for_a_different_agent_name() {
+    let tmp = TempDir::new().unwrap();
     let handoff = handoff();
-    assert!(handoff.key_for("orchestrato").is_none());
-    assert!(handoff.key_for("Orchestrator2").is_none());
+    // Through the resolver, as the positive test does: a different name must
+    // not get the handoff key. The empty home has no key on disk either, so
+    // with signatures optional the outcome is "no key", never `Handoff`.
+    for other in ["orchestrato", "Orchestrator2"] {
+        let key = resolve_writer_key_in(Some(&handoff), tmp.path(), other, refuse(false, false))
+            .expect("an absent key is not an error while signatures are optional");
+        assert!(
+            key.is_none(),
+            "'{other}' must not be handed the key issued to '{SELF_ROUTER}'"
+        );
+    }
 }
 
 /// With signatures optional, a control-plane event from a loop holding only
