@@ -98,13 +98,15 @@ pub fn install_dir_of(exe: &Path) -> Option<PathBuf> {
 mod tests {
     use super::*;
 
-    /// #2668 review (a): a trailing argument that merely names the Hub GUI
-    /// must not condemn another server.
+    /// #2668 review (a): only the executable's own name counts. `command` is
+    /// a single path (arguments live in `args`), so a directory that merely
+    /// carries the Hub GUI's name must not condemn the server inside it.
     #[test]
-    fn hub_gui_name_in_a_trailing_argument_is_not_the_hub() {
+    fn hub_gui_name_in_a_directory_is_not_the_hub() {
         for c in [
-            "/usr/bin/python3 /srv/mur-hub-gui",
-            "/opt/mur-mcp-server --log-dir /var/log/mur-hub-gui",
+            "/srv/mur-hub-gui/server",
+            "/opt/mur-hub-gui/mur-mcp-server",
+            "/usr/bin/python3",
         ] {
             assert!(!is_hub_gui_command(c), "{c}");
         }
