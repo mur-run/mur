@@ -65,6 +65,7 @@ fn a_failed_actor_fix_rebuild_stays_owed_and_is_retried_after_the_marker_is_adde
     let conn = rusqlite::Connection::open(&db).unwrap();
     conn.execute_batch(
         "ALTER TABLE channels DROP COLUMN hitl_closing_actor_fix_applied;
+         UPDATE channels SET hitl_pending = 1;
          CREATE TRIGGER boom BEFORE INSERT ON channels
          BEGIN SELECT RAISE(FAIL, 'induced rebuild failure'); END;",
     )
@@ -74,6 +75,12 @@ fn a_failed_actor_fix_rebuild_stays_owed_and_is_retried_after_the_marker_is_adde
     // First open adds the marker (its one chance) but the rebuild fails.
     let svc = crate::ChannelService::open(home).expect("a failed rebuild must not block open");
     assert!(svc.index().rebuild_pending().unwrap(), "still owed");
+    // The channel has no gate, so the correct value is 0; the stale 1 left by
+    // the old rule must survive a rebuild that did not complete.
+    assert!(
+        only_channel_hitl_pending(&svc),
+        "a failed rebuild must leave the stale row untouched"
+    );
     drop(svc);
 
     // Second open: the marker already exists, yet the debt must persist.
@@ -91,4 +98,14 @@ fn a_failed_actor_fix_rebuild_stays_owed_and_is_retried_after_the_marker_is_adde
     let svc = crate::ChannelService::open(home).unwrap();
     assert!(!svc.index().rebuild_pending().unwrap(), "retry pays it");
     assert_eq!(svc.index().list(10).unwrap().len(), 1);
+    assert!(
+        !only_channel_hitl_pending(&svc),
+        "the retried rebuild must re-derive hitl_pending from the log"
+    );
+}
+
+fn only_channel_hitl_pending(svc: &crate::ChannelService) -> bool {
+    let rows = svc.index().list(10).unwrap();
+    assert_eq!(rows.len(), 1, "exactly one channel expected");
+    rows[0].hitl_pending
 }
