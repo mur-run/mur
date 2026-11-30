@@ -40,6 +40,8 @@ use idle::{
     dial_io_timeout_for, is_io_timeout, is_peer_gone, note_frame, target_exited, timeout_error,
 };
 
+pub use mur_common::agent_name::{NameMatch, agent_dir_names, match_agent_name};
+
 /// Resolve a user-typed agent name to the canonical on-disk agent name,
 /// matching case-insensitively. CLI users shouldn't have to remember the
 /// exact casing (`mur agent send mur` should work as well as `... Mur`).
@@ -61,50 +63,6 @@ pub fn canonicalize_agent_name(home: &Path, typed: &str) -> String {
     match match_agent_name(&agent_dir_names(home), typed) {
         NameMatch::Found(name) => name,
         NameMatch::Missing | NameMatch::Ambiguous(_) => typed.to_string(),
-    }
-}
-
-/// How a typed agent name resolves against the on-disk agent directories.
-#[derive(Debug, PartialEq, Eq)]
-pub enum NameMatch {
-    /// Exact spelling, or the only case-insensitive match.
-    Found(String),
-    /// No directory matches, even folded.
-    Missing,
-    /// Several case variants and none spelled exactly like the input (only
-    /// possible on a case-sensitive filesystem). Picking one would act on
-    /// whichever `read_dir` lists first, so callers must refuse.
-    Ambiguous(Vec<String>),
-}
-
-/// Directory names under `agents/` that hold a `profile.yaml`. Always the
-/// listing, never a path probe (see [`canonicalize_agent_name`]).
-pub fn agent_dir_names(home: &Path) -> Vec<String> {
-    let Ok(entries) = fs::read_dir(home.join("agents")) else {
-        return Vec::new();
-    };
-    entries
-        .flatten()
-        .filter(|e| e.path().join("profile.yaml").is_file())
-        .filter_map(|e| e.file_name().into_string().ok())
-        .collect()
-}
-
-/// The selection rule shared by every agent-name resolver (CLAUDE.md rule
-/// 10): an exact spelling wins, otherwise exactly one folded match.
-pub fn match_agent_name(names: &[String], typed: &str) -> NameMatch {
-    if names.iter().any(|n| n == typed) {
-        return NameMatch::Found(typed.to_string());
-    }
-    let mut folded: Vec<String> = names
-        .iter()
-        .filter(|n| n.eq_ignore_ascii_case(typed))
-        .cloned()
-        .collect();
-    match folded.len() {
-        0 => NameMatch::Missing,
-        1 => NameMatch::Found(folded.remove(0)),
-        _ => NameMatch::Ambiguous(folded),
     }
 }
 

@@ -35,7 +35,7 @@ mod gate;
 mod messages;
 
 pub use gate::live_run_id;
-pub use gate::{allowed, enabled_in, runs_locally};
+pub use gate::{allowed, enabled_in, runs_locally, runs_locally_among};
 pub(crate) use messages::spawn_error_message;
 use messages::unreadable_config_message;
 
@@ -223,7 +223,7 @@ cost_usd) and by `mur fleet stop`."
         // this agent is both, ask the daemon — outside every sandbox — to
         // launch it instead.
         let router = parsed.router_or_concierge();
-        if !runs_locally(&self.agent_name, router) {
+        if !runs_locally(&self.mur_home, &self.agent_name, router) {
             let dispatch = mur_track::fleet_dispatch_request::FleetDispatch {
                 requested_by: self.agent_name.clone(),
                 fleet: fleet.clone(),
