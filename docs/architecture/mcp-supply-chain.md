@@ -75,6 +75,9 @@ So MUR writes MUR's own binaries by **bare name** (`browser` runs `mur`, deep re
 - **PATH order could not do this.** `augmented_path_var` lists `/opt/homebrew/bin` before `~/.local/bin` and never lists an app bundle.
 - **Behaviour change.** An entry that says bare `mur` to mean "whichever `mur` is on PATH" now runs the runtime's own copy. Write an absolute path to pin a different one; MUR leaves explicit paths alone.
 - Entries already written with another install's absolute path are not rewritten in the background. `mur doctor` reports them, with the bare name as the fix.
+- **The Hub does not ship every MUR binary.** Its bundle carries `mur`, `mur-agent-runtime`, and `mlx-server` — not `mur-research-gateway`. A Hub-started runtime therefore finds no sibling for that name, falls back to PATH, and treats the result as a third-party entry pinned by hash; it is not first-party there. Only a CLI-installed runtime gets the install-dir mapping for deep research today.
+- **`mur doctor` judges relative to the `mur` that runs it.** It compares each entry with its own install dir, not with the dir of the runtime that starts that agent. Run from the Hub's bundled `mur`, it flags entries that point at the CLI install even when launchd starts that agent with the CLI's runtime, where they are first-party. The warning says so.
+- The **bundled** `~/.mur/mcp-servers/mur-mcp-server` is never reported as foreign: it sits outside every install dir by design and is first-party to all of them.
 
 ### Rule 6 resolves against the PATH the spawn uses
 

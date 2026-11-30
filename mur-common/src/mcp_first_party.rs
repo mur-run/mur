@@ -89,9 +89,20 @@ pub fn first_party_target(
 /// `install_dir` enforces its pin and refuses to start after that install
 /// updates (#2673). `mur doctor` reports it; the fix is the bare name, which
 /// every runtime maps into its own install.
-pub fn foreign_mur_install(command: &str, install_dir: &Path) -> Option<PathBuf> {
+///
+/// `bundled` is the shared `~/.mur/mcp-servers/mur-mcp-server` copy: it sits
+/// outside every install dir by design and is first-party to all of them
+/// (see [`first_party_target`]), so it is never foreign.
+pub fn foreign_mur_install(
+    command: &str,
+    bundled: Option<&Path>,
+    install_dir: &Path,
+) -> Option<PathBuf> {
     let c = Path::new(command.trim());
     if !c.is_absolute() || is_hub_gui_command(command) {
+        return None;
+    }
+    if bundled.is_some_and(|b| is_same_file(c, b)) {
         return None;
     }
     if !is_mur_binary_name(c.file_name()?.to_str()?) {
@@ -102,6 +113,10 @@ pub fn foreign_mur_install(command: &str, install_dir: &Path) -> Option<PathBuf>
         return None;
     }
     (resolved.parent()? != install_dir).then_some(resolved)
+}
+
+fn is_same_file(a: &Path, b: &Path) -> bool {
+    a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if x == y)
 }
 
 /// The canonical directory holding the running executable — the install dir
@@ -229,13 +244,35 @@ mod tests {
         std::fs::write(&there, b"b").unwrap();
         std::fs::write(hub.join("some-mcp"), b"c").unwrap();
         assert_eq!(
-            foreign_mur_install(there.to_str().unwrap(), &dir),
+            foreign_mur_install(there.to_str().unwrap(), None, &dir),
             Some(there.clone())
         );
-        assert_eq!(foreign_mur_install(here.to_str().unwrap(), &dir), None);
-        assert_eq!(foreign_mur_install("mur", &dir), None);
+        assert_eq!(
+            foreign_mur_install(here.to_str().unwrap(), None, &dir),
+            None
+        );
+        assert_eq!(foreign_mur_install("mur", None, &dir), None);
         let stranger = hub.join("some-mcp");
-        assert_eq!(foreign_mur_install(stranger.to_str().unwrap(), &dir), None);
+        assert_eq!(
+            foreign_mur_install(stranger.to_str().unwrap(), None, &dir),
+            None
+        );
+    }
+
+    #[test]
+    fn the_bundled_mcp_server_copy_is_never_foreign() {
+        let (_d, dir) = install_dir();
+        let (_e, mur_home) = install_dir();
+        let bundled = mur_home.join("mur-mcp-server");
+        std::fs::write(&bundled, b"server").unwrap();
+        let cmd = bundled.to_str().unwrap();
+        // Without the exemption it reads as another install's MUR binary —
+        // the false positive `mur doctor` raised for every agent (#2678).
+        assert_eq!(
+            foreign_mur_install(cmd, None, &dir),
+            Some(bundled.canonicalize().unwrap())
+        );
+        assert_eq!(foreign_mur_install(cmd, Some(&bundled), &dir), None);
     }
 
     #[test]

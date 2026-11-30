@@ -457,9 +457,10 @@ pub(super) fn live_pin_target(
 
 /// Point an existing live entry at `command` ([`LIVE_COMMAND`]) and re-pin
 /// it to `sha`. An entry written by #2484-era MUR names one install's `mur`
-/// by absolute path, which breaks under the other install's runtime (#2673). `description_hash` is kept:
-/// it covers the Playwright server's tools, which `mur browser record`
-/// launches unchanged whichever `mur` starts it. Returns a note on change.
+/// by absolute path, which breaks under the other install's runtime (#2673).
+/// `description_hash` is kept: it covers the Playwright server's tools, which
+/// `mur browser record` launches unchanged whichever `mur` starts it. Returns
+/// a note on change.
 pub(super) fn repin_command(
     entry: &mut McpServerEntry,
     command: &str,

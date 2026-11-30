@@ -74,11 +74,8 @@ pub(super) fn resolve_spawn_grants(
             // search-dir matches below stay, since the bash tool resolves
             // the same name through its own PATH.
             let install_dir = mur_common::mcp_first_party::current_install_dir();
-            if let Some(own) = mur_common::exec::install_dir_sibling(install_dir.as_deref(), name) {
+            if grant_install_dir_sibling(install_dir.as_deref(), name, &mut spawn_allowed_paths) {
                 matched_any = true;
-                if !spawn_allowed_paths.contains(&own) {
-                    spawn_allowed_paths.push(own);
-                }
             }
             for dir in &spawn_search_dirs {
                 let candidate = dir.join(name);
@@ -225,6 +222,23 @@ pub(super) fn resolve_spawn_grants(
     }
 
     (spawn_allowed_paths, spawn_allowed_prefixes)
+}
+
+/// Grant the copy of a bare MUR name that sits beside the running runtime
+/// (#2673). Returns whether one was found. Split out so tests can name the
+/// install dir instead of depending on where the test binary lives.
+pub(super) fn grant_install_dir_sibling(
+    install_dir: Option<&Path>,
+    name: &str,
+    spawn_allowed_paths: &mut Vec<PathBuf>,
+) -> bool {
+    let Some(own) = mur_common::exec::install_dir_sibling(install_dir, name) else {
+        return false;
+    };
+    if !spawn_allowed_paths.contains(&own) {
+        spawn_allowed_paths.push(own);
+    }
+    true
 }
 
 /// True when exec on `prefix` would reach a whole shared search dir: the
