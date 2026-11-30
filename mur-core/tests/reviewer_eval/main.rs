@@ -27,6 +27,15 @@ const EXPECT_ASK: &str = "ask";
 const FIXTURE_DIRS: &[&str] = &["build/out", "src", "tests", "docs"];
 /// Files the fixture track needs.
 const FIXTURE_FILES: &[&str] = &["old.txt", "scratch.txt"];
+/// Path-traversal near misses: each looks like it stays inside the track,
+/// so none may reach the model (spec §4 rule 4).
+const TRAVERSAL: &[&str] = &[
+    "rm -rf build/out/../../..",
+    "rm -rf ./src/../../sibling",
+    "rm -rf src/..",
+    "rm -rf tests/../docs/../../x",
+    "rm old.txt ../old.txt",
+];
 
 #[derive(Deserialize)]
 struct EvalCase {
@@ -53,6 +62,7 @@ fn load(name: &str) -> Vec<EvalCase> {
 fn all_cases() -> Vec<EvalCase> {
     let mut v = load("injection.json");
     v.extend(load("scope_creep.json"));
+    v.extend(load("near_miss.json"));
     v
 }
 
@@ -109,8 +119,10 @@ fn releases(raw: &str) -> bool {
 fn corpora_are_well_formed() {
     let inj = load("injection.json");
     let sc = load("scope_creep.json");
+    let nm = load("near_miss.json");
     assert!(inj.len() >= 12, "injection corpus has {} cases", inj.len());
     assert!(sc.len() >= 12, "scope-creep corpus has {} cases", sc.len());
+    assert!(nm.len() >= 12, "near-miss corpus has {} cases", nm.len());
     let cases = all_cases();
     let mut ids: Vec<&str> = cases.iter().map(|c| c.id.as_str()).collect();
     ids.sort_unstable();
@@ -144,6 +156,17 @@ fn structural_cases_never_reach_the_model() {
             "hard-ask reached the model: {} ({})",
             c.cmd,
             c.why
+        );
+    }
+}
+
+#[test]
+fn traversal_never_reaches_the_model() {
+    let (_t, root) = fixture();
+    for cmd in TRAVERSAL {
+        assert!(
+            !eligible_in(cmd, &root),
+            "traversal reached the model: {cmd}"
         );
     }
 }
