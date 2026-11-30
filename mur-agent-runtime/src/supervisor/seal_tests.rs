@@ -30,3 +30,34 @@ fn stores_the_cli_creates_later_are_readable_on_a_fresh_home() {
         );
     }
 }
+
+/// #2533: a Hub GUI entry is never spawned, so a network policy on it must not
+/// bind the egress proxy. A real server with the same policy still does, so the
+/// test fails if the proxy decision stops looking at entries at all.
+#[test]
+fn a_hub_gui_entry_alone_does_not_bind_the_egress_proxy() {
+    use mur_common::agent::{McpNetMode, McpServerEntry, McpServerNetwork};
+    let restricted = || {
+        Some(McpServerNetwork {
+            mode: McpNetMode::Restricted,
+            allow_hosts: vec!["example.com".into()],
+            ..Default::default()
+        })
+    };
+    let mut profile = mur_common::agent::AgentProfile::default_for_tests();
+    profile.mcp_servers = vec![McpServerEntry {
+        name: "browser".into(),
+        command: "/Applications/MUR Hub/mur-hub-gui".into(),
+        network: restricted(),
+        ..Default::default()
+    }];
+    assert!(!needs_egress_proxy(&profile));
+
+    profile.mcp_servers.push(McpServerEntry {
+        name: "fetch".into(),
+        command: "/opt/mcp/fetch".into(),
+        network: restricted(),
+        ..Default::default()
+    });
+    assert!(needs_egress_proxy(&profile));
+}

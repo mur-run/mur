@@ -187,23 +187,22 @@ pub(super) fn prepare_and_seal(
     // sandboxed MCP children and every scoped egress grant is dead on
     // arrival — proven live 2026-07-09 (deep-research workers: zero
     // CONNECTs reached the proxy; standalone gateway fetch worked).
-    let egress_proxy =
-        if mur_common::agent::entries_need_egress(&profile.inner.enabled_mcp_servers()) {
-            match crate::sandbox::egress_proxy::bind_egress_proxy(&profile.inner.name) {
-                Ok(h) => {
-                    tracing::info!(addr = %h.0.addr, "egress proxy bound (pre-sandbox)");
-                    Some(h)
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        "egress proxy failed to start; scoped MCP servers will be unscoped: {e}"
-                    );
-                    None
-                }
+    let egress_proxy = if needs_egress_proxy(&profile.inner) {
+        match crate::sandbox::egress_proxy::bind_egress_proxy(&profile.inner.name) {
+            Ok(h) => {
+                tracing::info!(addr = %h.0.addr, "egress proxy bound (pre-sandbox)");
+                Some(h)
             }
-        } else {
-            None
-        };
+            Err(e) => {
+                tracing::warn!(
+                    "egress proxy failed to start; scoped MCP servers will be unscoped: {e}"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
     // The vault that carries user-handed credentials for this process's whole
     // life: filled just below (pre-seal, because the keychain is unreachable
     // once the sandbox closes), then mutated live by `secret/set`.
@@ -624,6 +623,13 @@ fn o2_client(agent_home: &Path) -> Option<crate::tools::ssh_client_env::SshClien
         );
     }
     c
+}
+
+/// Whether any MCP server this agent will spawn needs the loopback egress
+/// proxy. Over `enabled_mcp_servers`, so a Hub GUI entry (#2533) never binds
+/// a proxy it would not use.
+fn needs_egress_proxy(profile: &mur_common::AgentProfile) -> bool {
+    mur_common::agent::entries_need_egress(&profile.enabled_mcp_servers())
 }
 
 /// Directories outside `agent_home` that every sealed agent may write, beyond its

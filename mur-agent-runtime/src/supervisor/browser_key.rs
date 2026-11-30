@@ -122,6 +122,18 @@ mod tests {
         assert!(!needs_key(&[]));
     }
 
+    /// #2533: a live-browser entry that launches the Hub GUI is never
+    /// spawned, so it must not make the seal read the Keychain. The caller
+    /// passes `enabled_mcp_servers`, which is what drops it.
+    #[test]
+    fn a_hub_gui_live_browser_entry_does_not_need_the_key() {
+        let mut live = entry(&["browser", "record", "--mode", "live"]);
+        live.command = "/Applications/MUR Hub/mur-hub-gui".into();
+        let mut profile = mur_common::agent::AgentProfile::default_for_tests();
+        profile.mcp_servers = vec![live];
+        assert!(!needs_key(&profile.enabled_mcp_servers()));
+    }
+
     /// A missing key is "no profile saved yet", not an error; anything else
     /// (locked keychain, denied access) still warns.
     #[test]
