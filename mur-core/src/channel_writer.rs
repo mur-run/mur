@@ -127,14 +127,25 @@ impl Handoff {
     /// A child signs as the agent that spawned it and as nothing else — a run
     /// that writes on behalf of some other agent falls back to the disk path.
     ///
-    /// The name is compared ignoring ASCII case, like
-    /// `fleet_run::gate::runs_locally`: a run that gate judged local must get
-    /// the key it was promised (#2560). Whole-name equality only — never a
-    /// prefix.
-    fn key_for(&self, signer_agent: &str) -> Option<(&mur_common::identity::AgentIdentity, u32)> {
-        self.agent
-            .eq_ignore_ascii_case(signer_agent)
-            .then_some((&self.id, self.kv))
+    /// Another spelling of the name counts only when it resolves to the same
+    /// agent directory under `home` ([`mur_common::agent_name::same_agent`]),
+    /// the rule `fleet_run::gate::runs_locally` also decides with, so a run
+    /// that gate judged local gets the key it was promised (#2560). A bare
+    /// case-folded comparison would not do: on a case-sensitive filesystem
+    /// `mur` and `Mur` can be two agents, and one's key must never sign as
+    /// the other. Whole names only — never a prefix.
+    fn key_for(
+        &self,
+        home: &Path,
+        signer_agent: &str,
+    ) -> Option<(&mur_common::identity::AgentIdentity, u32)> {
+        let same = self.agent == signer_agent
+            || mur_common::agent_name::same_agent(
+                &mur_common::agent_name::agent_dir_names(home),
+                &self.agent,
+                signer_agent,
+            );
+        same.then_some((&self.id, self.kv))
     }
 }
 
@@ -349,7 +360,7 @@ fn resolve_writer_key_in(
     // and handed it over stdin, so prefer that when it is for THIS writer.
     // Checked before the disk read because the disk read is the thing that
     // cannot work here, not a faster path we are skipping.
-    if let Some((id, kv)) = handoff.and_then(|h| h.key_for(signer_agent)) {
+    if let Some((id, kv)) = handoff.and_then(|h| h.key_for(home, signer_agent)) {
         return Ok(Some(WriterKey {
             id: id.clone(),
             kv,
@@ -450,7 +461,10 @@ fn unsignable_reason_in(
     home: &Path,
     signer_agent: &str,
 ) -> Option<String> {
-    if handoff.and_then(|h| h.key_for(signer_agent)).is_some() {
+    if handoff
+        .and_then(|h| h.key_for(home, signer_agent))
+        .is_some()
+    {
         return None;
     }
     match mur_common::identity::AgentIdentity::load(&home.join("agents").join(signer_agent)) {

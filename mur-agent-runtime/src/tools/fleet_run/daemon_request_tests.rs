@@ -21,9 +21,14 @@ fn home_with(router: Option<&str>) -> tempfile::TempDir {
 }
 
 /// A home whose `fleet_run` allowlist names `agent`, with one fleet, `council`.
+/// `agent` has its directory under `agents/`, as in a real home: another
+/// spelling of a name only resolves against that listing (#2560).
 fn home_for(agent: &str, router: Option<&str>) -> tempfile::TempDir {
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path();
+    let agent_dir = home.join("agents").join(agent);
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    std::fs::write(agent_dir.join("profile.yaml"), "").unwrap();
     std::fs::write(
         home.join("config.yaml"),
         format!("fleet_run:\n  agents: [{agent}]\n  fleets: [council]\n"),

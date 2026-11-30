@@ -235,7 +235,7 @@ fn authorize_and_launch(
     // local handoff and has no business here. Decided by the same predicate
     // the runtime uses, so the two sides cannot disagree about a run.
     anyhow::ensure!(
-        !mur_agent_runtime::tools::fleet_run::runs_locally(&d.requested_by, &router),
+        !mur_agent_runtime::tools::fleet_run::runs_locally(mur_dir, &d.requested_by, &router),
         "fleet '{}' is routed by the requester itself; dispatch it locally",
         d.fleet
     );

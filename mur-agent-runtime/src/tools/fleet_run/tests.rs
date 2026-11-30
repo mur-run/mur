@@ -76,13 +76,54 @@ fn only_a_control_plane_agent_routing_its_own_fleet_runs_locally() {
         ("orchestrator", "orchestrator", false),
         ("orchestrator", "ORCHESTRATOR", false),
     ];
+    let names: Vec<String> = ["mur", "orchestrator", "scout"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
     for (requester, router, local) in rows {
         assert_eq!(
-            runs_locally(requester, router),
+            runs_locally_among(&names, requester, router),
             local,
             "trigger '{requester}', router '{router}'"
         );
     }
+}
+
+/// #2560 review: on a case-sensitive filesystem `mur` and `Mur` can be two
+/// agents. Only the control plane itself, spelled as its own directory, runs
+/// locally; a case variant that is a different agent, or that is ambiguous
+/// between them, does not.
+#[test]
+fn a_case_variant_that_is_another_agent_does_not_run_locally() {
+    let names: Vec<String> = ["mur", "Mur"].iter().map(|s| s.to_string()).collect();
+    assert!(runs_locally_among(&names, "mur", "mur"));
+    for (requester, router) in [
+        ("Mur", "Mur"),
+        ("mur", "Mur"),
+        ("Mur", "mur"),
+        ("MUR", "mur"),
+        ("MUR", "MUR"),
+    ] {
+        assert!(
+            !runs_locally_among(&names, requester, router),
+            "trigger '{requester}', router '{router}'"
+        );
+    }
+}
+
+/// The on-disk wrapper reads the same listing the writer does.
+#[test]
+fn runs_locally_reads_the_agents_listing() {
+    let tmp = tempfile::tempdir().unwrap();
+    assert!(runs_locally(tmp.path(), "mur", "mur"));
+    assert!(
+        !runs_locally(tmp.path(), "MUR", "mur"),
+        "no listing, no folding"
+    );
+    let dir = tmp.path().join("agents/mur");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("profile.yaml"), "").unwrap();
+    assert!(runs_locally(tmp.path(), "MUR", "mur"));
 }
 
 #[tokio::test]

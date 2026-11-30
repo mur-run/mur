@@ -46,7 +46,28 @@ pub fn enabled_in(cfg: &mur_common::config::FleetRunConfig, agent: &str) -> bool
 ///
 /// The runtime and the daemon both decide with this, so a run one side sends
 /// is never a run the other side refuses.
-pub fn runs_locally(requester: &str, router: &str) -> bool {
-    requester.eq_ignore_ascii_case(mur_channel::verify::CONTROL_PLANE_AGENT)
-        && router.eq_ignore_ascii_case(requester)
+///
+/// Names are compared by agent identity, not spelling: another spelling
+/// counts only when it resolves to the same directory under `mur_home`
+/// ([`mur_common::agent_name::same_agent`]). The channel writer honours a
+/// signing handoff by the same rule, so a run judged local here gets the key
+/// it was promised, and `Mur` is never taken for `mur` when the two are
+/// different agents on a case-sensitive filesystem (#2560).
+pub fn runs_locally(mur_home: &std::path::Path, requester: &str, router: &str) -> bool {
+    let control = mur_channel::verify::CONTROL_PLANE_AGENT;
+    if requester == control && router == control {
+        return true;
+    }
+    runs_locally_among(
+        &mur_common::agent_name::agent_dir_names(mur_home),
+        requester,
+        router,
+    )
+}
+
+/// [`runs_locally`] against an already-listed set of agent directory names.
+pub fn runs_locally_among(names: &[String], requester: &str, router: &str) -> bool {
+    use mur_common::agent_name::same_agent;
+    same_agent(names, requester, mur_channel::verify::CONTROL_PLANE_AGENT)
+        && same_agent(names, router, requester)
 }

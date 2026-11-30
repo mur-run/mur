@@ -98,13 +98,35 @@ fn a_handoff_signs_as_the_agent_it_was_issued_to() {
     );
 }
 
-/// #2560: `fleet_run::gate::runs_locally` compares the trigger agent's name
-/// ignoring case, so the writer must agree: a handoff issued to `orchestrator`
-/// is that agent's key however the name is spelled, or a run judged "local"
-/// would be left without the key it was promised.
+/// Create `agents/<name>/profile.yaml` for each name, so the directory
+/// listing the name rule reads has those agents in it.
+fn with_agents(home: &Path, names: &[&str]) {
+    for name in names {
+        let dir = home.join("agents").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("profile.yaml"), "").unwrap();
+    }
+}
+
+/// Is the agents directory under `home` case-sensitive? Two case variants can
+/// only both exist when it is; the tests that need that skip otherwise.
+fn case_sensitive(home: &Path) -> bool {
+    let probe = home.join("case-probe");
+    std::fs::create_dir_all(&probe).unwrap();
+    let sensitive = !home.join("CASE-PROBE").exists();
+    std::fs::remove_dir(&probe).unwrap();
+    sensitive
+}
+
+/// #2560: `fleet_run::gate::runs_locally` accepts another spelling of the
+/// trigger agent's name when it resolves to the same agent, so the writer
+/// must agree: a handoff issued to `orchestrator` is that agent's key however
+/// the name is spelled, or a run judged "local" would be left without the key
+/// it was promised.
 #[test]
 fn a_handoff_is_honoured_for_the_agent_name_in_any_case() {
     let tmp = TempDir::new().unwrap();
+    with_agents(tmp.path(), &[SELF_ROUTER]);
     let handoff = handoff();
     let spelled = SELF_ROUTER.to_ascii_uppercase();
     assert_ne!(spelled, SELF_ROUTER);
@@ -134,6 +156,70 @@ fn a_handoff_is_still_refused_for_a_different_agent_name() {
             "'{other}' must not be handed the key issued to '{SELF_ROUTER}'"
         );
     }
+}
+
+/// #2560 review: on a case-sensitive filesystem `Orchestrator` can be a
+/// different agent from `orchestrator`. The handoff issued to one must not
+/// sign as the other, whichever spelling the writer asks for.
+#[test]
+fn a_handoff_is_refused_for_a_case_variant_that_is_another_agent() {
+    let tmp = TempDir::new().unwrap();
+    if !case_sensitive(tmp.path()) {
+        eprintln!("skipped: case-insensitive filesystem cannot hold both variants");
+        return;
+    }
+    let other = "Orchestrator";
+    with_agents(tmp.path(), &[SELF_ROUTER, other]);
+    let handoff = handoff();
+    let key = resolve_writer_key_in(Some(&handoff), tmp.path(), other, refuse(false, false))
+        .expect("an absent key is not an error while signatures are optional");
+    assert!(
+        key.is_none(),
+        "'{other}' is its own agent and must not get the key issued to '{SELF_ROUTER}'"
+    );
+}
+
+/// A spelling that folds onto several agents and matches none exactly names
+/// no agent at all, so it gets no handoff key either.
+#[test]
+fn a_handoff_is_refused_for_an_ambiguous_spelling() {
+    let tmp = TempDir::new().unwrap();
+    if !case_sensitive(tmp.path()) {
+        eprintln!("skipped: case-insensitive filesystem cannot hold both variants");
+        return;
+    }
+    with_agents(tmp.path(), &[SELF_ROUTER, "Orchestrator"]);
+    let handoff = handoff();
+    let key = resolve_writer_key_in(
+        Some(&handoff),
+        tmp.path(),
+        "ORCHESTRATOR",
+        refuse(false, false),
+    )
+    .expect("an absent key is not an error while signatures are optional");
+    assert!(
+        key.is_none(),
+        "an ambiguous spelling must not get the handoff key"
+    );
+}
+
+/// The handoff's key version rides along with its key, whatever the spelling.
+#[test]
+fn a_handoff_keeps_its_key_version_for_another_spelling() {
+    let tmp = TempDir::new().unwrap();
+    with_agents(tmp.path(), &[SELF_ROUTER]);
+    let mut handoff = handoff();
+    handoff.kv = 7;
+    let key = resolve_writer_key_in(
+        Some(&handoff),
+        tmp.path(),
+        "OrChEsTrAtOr",
+        refuse(true, false),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(key.source, KeySource::Handoff);
+    assert_eq!(key.kv, 7);
 }
 
 /// With signatures optional, a control-plane event from a loop holding only
