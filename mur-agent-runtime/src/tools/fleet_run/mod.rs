@@ -35,7 +35,9 @@ mod gate;
 mod messages;
 
 pub use gate::live_run_id;
-pub use gate::{allowed, enabled_in, runs_locally, runs_locally_among};
+pub use gate::{
+    allowed, enabled_in, lists_requester, lists_requester_among, runs_locally, runs_locally_among,
+};
 pub(crate) use messages::spawn_error_message;
 use messages::unreadable_config_message;
 
@@ -189,11 +191,7 @@ cost_usd) and by `mur fleet stop`."
         // already inside this tool call waiting for it. Seen live — fleet
         // `develop-rust` listed `mur` among six members and the concierge was
         // delegated its own goal (channel seq 106, 2026-09-09).
-        if parsed
-            .members
-            .iter()
-            .any(|m| m.eq_ignore_ascii_case(&self.agent_name))
-        {
+        if lists_requester(&self.mur_home, &parsed.members, &self.agent_name) {
             return Err(ToolError::Execution(format!(
                 "fleet '{fleet}' lists '{}' — the agent triggering this run — as a member, so the \
                  run would delegate the same goal back to itself. Ask the user to drop that \

@@ -112,6 +112,26 @@ fn a_case_variant_that_is_another_agent_does_not_run_locally() {
 }
 
 /// The on-disk wrapper reads the same listing the writer does.
+/// #2677: the self-delegation guard decides by agent identity. `Mur` is the
+/// requester `mur` when `mur` is the only case variant, a different agent when
+/// both directories exist, and never matched without a listing.
+#[test]
+fn lists_requester_compares_agent_identity() {
+    let members = |m: &[&str]| m.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let one = members(&["mur"]);
+    let two = members(&["mur", "Mur"]);
+    assert!(lists_requester_among(&[], &members(&["qa", "mur"]), "mur"));
+    assert!(!lists_requester_among(&[], &members(&["Mur"]), "mur"));
+    assert!(lists_requester_among(&one, &members(&["qa", "Mur"]), "mur"));
+    assert!(!lists_requester_among(
+        &two,
+        &members(&["qa", "Mur"]),
+        "mur"
+    ));
+    assert!(lists_requester_among(&two, &members(&["Mur"]), "Mur"));
+    assert!(!lists_requester_among(&one, &members(&["qa"]), "mur"));
+}
+
 #[test]
 fn runs_locally_reads_the_agents_listing() {
     let tmp = tempfile::tempdir().unwrap();
@@ -162,6 +182,9 @@ async fn refuses_a_fleet_that_lists_the_triggering_agent() {
         "name: selfy\ngoal: g\nchannel_id: fleet-selfy\nmembers: [qa, Mur]\nloop:\n  trigger: manual\n  budget_usd: 1.0\n",
     )
     .unwrap();
+    let agent = tmp.path().join("agents/mur");
+    std::fs::create_dir_all(&agent).unwrap();
+    std::fs::write(agent.join("profile.yaml"), "").unwrap();
     let tool = FleetRunTool {
         mur_home: tmp.path().to_path_buf(),
         agent_name: "mur".into(),
@@ -173,7 +196,7 @@ async fn refuses_a_fleet_that_lists_the_triggering_agent() {
         .execute(serde_json::json!({"fleet": "selfy"}))
         .await
         .unwrap_err();
-    // Matched case-insensitively, like every other agent-name lookup.
+    // `Mur` resolves to the only agent directory, `mur`: the same agent.
     assert!(err.to_string().contains("as a member"), "{err}");
 }
 

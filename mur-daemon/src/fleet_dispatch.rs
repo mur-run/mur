@@ -223,10 +223,11 @@ fn authorize_and_launch(
     }
     let fleet = mur_core::cmd::fleet::store::load_fleet(mur_dir, &d.fleet)?;
     anyhow::ensure!(
-        !fleet
-            .members
-            .iter()
-            .any(|m| m.eq_ignore_ascii_case(&d.requested_by)),
+        !mur_agent_runtime::tools::fleet_run::lists_requester(
+            mur_dir,
+            &fleet.members,
+            &d.requested_by
+        ),
         "fleet '{}' lists the requesting agent as a member (self-delegation)",
         d.fleet
     );

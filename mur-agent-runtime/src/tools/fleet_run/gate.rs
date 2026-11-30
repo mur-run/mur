@@ -71,3 +71,23 @@ pub fn runs_locally_among(names: &[String], requester: &str, router: &str) -> bo
     same_agent(names, requester, mur_channel::verify::CONTROL_PLANE_AGENT)
         && same_agent(names, router, requester)
 }
+
+/// Does `members` name `requester`, by agent identity rather than spelling?
+/// The self-delegation guard: a fleet listing its own trigger agent would
+/// delegate the goal back to the caller already waiting on it. Same identity
+/// rule as [`runs_locally`], so `Mur` and `mur` count as one agent only when
+/// they resolve to the same directory under `mur_home` (#2677).
+pub fn lists_requester(mur_home: &std::path::Path, members: &[String], requester: &str) -> bool {
+    lists_requester_among(
+        &mur_common::agent_name::agent_dir_names(mur_home),
+        members,
+        requester,
+    )
+}
+
+/// [`lists_requester`] against an already-listed set of agent directory names.
+pub fn lists_requester_among(names: &[String], members: &[String], requester: &str) -> bool {
+    members
+        .iter()
+        .any(|m| mur_common::agent_name::same_agent(names, m, requester))
+}
