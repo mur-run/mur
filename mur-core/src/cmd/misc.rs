@@ -500,6 +500,12 @@ fn report_mcp_pins(mur_dir: &std::path::Path) {
                      `mur agent mcp pin {agent} {name}` to re-approve.",
                     name = entry.name,
                 )),
+                InspectStatus::NotAnMcpServer => problems.push(format!(
+                    "  ❌ {agent}/{name}: launches the Hub app, which is not an MCP server — \
+                     it will fail to start.\n     `mur agent mcp remove {agent} {name}`, then \
+                     run `/browser live` to set up the browser entry.",
+                    name = entry.name,
+                )),
                 InspectStatus::BinaryMissing => problems.push(format!(
                     "  ⚠ {agent}/{name}: binary not found ({command}).",
                     name = entry.name,

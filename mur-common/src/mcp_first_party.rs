@@ -20,6 +20,24 @@ pub const MUR_BINARY_PREFIX: &str = "mur-";
 /// Matched exactly — not as a prefix — so `murmur`-style strangers stay out.
 pub const MUR_CLI_NAMES: &[&str] = &["mur", "mur.exe"];
 
+/// The Hub desktop app's executable. It is a `mur-` sibling but a Tauri GUI,
+/// not an MCP server: it never answers `initialize`, so an MCP entry that
+/// launches it can only fail (#2533). Exact names, like [`MUR_CLI_NAMES`].
+pub const HUB_GUI_NAMES: &[&str] = &["mur-hub-gui", "mur-hub-gui.exe"];
+
+/// Whether `command` (a path or bare name, optionally followed by arguments)
+/// launches the Hub GUI binary rather than an MCP server.
+pub fn is_hub_gui_command(command: &str) -> bool {
+    let named = |s: &str| {
+        Path::new(s)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| HUB_GUI_NAMES.contains(&n))
+    };
+    // The whole string first, so a path containing spaces still matches.
+    named(command.trim()) || command.split_whitespace().next().is_some_and(named)
+}
+
 /// Whether a file name is one MUR ships: the `mur` CLI itself, or a
 /// `mur-` prefixed sibling.
 pub fn is_mur_binary_name(name: &str) -> bool {
@@ -79,6 +97,26 @@ pub fn install_dir_of(exe: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hub_gui_is_recognised_by_basename_only() {
+        for c in [
+            "mur-hub-gui",
+            "/Applications/Hub/mur-hub-gui",
+            "/x/mur-hub-gui.exe",
+            "/opt/mur-hub-gui --flag",
+        ] {
+            assert!(is_hub_gui_command(c), "{c}");
+        }
+        for c in [
+            "mur",
+            "mur-hub-gui-helper",
+            "/opt/mur-hub-gui/server",
+            "mur-mcp-server",
+        ] {
+            assert!(!is_hub_gui_command(c), "{c}");
+        }
+    }
 
     fn install_dir() -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();

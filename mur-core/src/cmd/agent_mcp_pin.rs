@@ -51,6 +51,22 @@ pub fn resolve_mcp_launch(command: &str) -> Result<PathBuf> {
     mur_common::exec::resolve_mcp_launch_in(&mur_common::exec::augmented_path_var(), command)
 }
 
+/// Whether an MCP entry launches the Hub GUI (`mur-hub-gui`) — by the command
+/// as written or by the file it resolves to. That binary is a desktop app, not
+/// an MCP server (#2533): it never answers `initialize`, so there is nothing
+/// to pin and nothing to probe. The one name list lives in
+/// [`mur_common::mcp_first_party::HUB_GUI_NAMES`].
+pub fn launches_hub_gui(command: &str) -> bool {
+    use mur_common::mcp_first_party::is_hub_gui_command;
+    is_hub_gui_command(command)
+        || resolve_mcp_launch(command).is_ok_and(|p| is_hub_gui_command(&p.to_string_lossy()))
+}
+
+/// What to tell the user about an entry that points at the Hub GUI.
+pub const HUB_GUI_HINT: &str = "`mur-hub-gui` is the Hub desktop app, not an MCP server, so it \
+    cannot be pinned or started as one. Remove this entry and run `/browser live` to set up the \
+    browser MCP entry correctly.";
+
 /// Add `command` to `spawn.allowed`, plus the absolute launch target when the
 /// runtime will exec a different file than `command` names (the bundled
 /// `mur-mcp-server`). The seal resolves a bare name across fixed directories
@@ -392,6 +408,12 @@ pub fn cmd_mcp_pin(
         .iter_mut()
         .find(|s| s.name == server_id)
         .ok_or_else(|| anyhow::anyhow!("MCP server `{server_id}` not found on agent `{name}`"))?;
+
+    // The Hub GUI is not an MCP server (#2533): refuse before hashing or
+    // probing anything, or the pin would bless a binary that cannot serve tools.
+    if launches_hub_gui(&entry.command) {
+        bail!("MCP server `{server_id}` on agent `{name}` launches the Hub app: {HUB_GUI_HINT}");
+    }
 
     // For an interpreter-launched entry the binary hash below covers the
     // launcher, not the server (#795). The one thing that can be pinned here is

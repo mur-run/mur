@@ -16,6 +16,8 @@ use super::*;
 /// - `6` InterpreterUnprotected — pin covers the interpreter, not the server.
 /// - `7` StartupWouldFail — the server did not answer `initialize` when spawned
 ///   under the agent's own sandbox policy (`--probe` only).
+/// - `8` NotAnMcpServer — the command is the Hub desktop app (`mur-hub-gui`), which
+///   does not speak MCP (#2533). Nothing to pin or probe; `/browser live` fixes it.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InspectStatus {
@@ -36,6 +38,9 @@ pub enum InspectStatus {
     /// all statements about files on disk: this one says the agent will fail to
     /// start the server (#1161). Additive code — 0-6 keep their meanings.
     StartupWouldFail = 7,
+    /// The entry launches the Hub GUI, which never answers `initialize` (#2533).
+    /// Additive code — 0-7 keep their meanings.
+    NotAnMcpServer = 8,
 }
 
 /// Classify one MCP entry's binary against its pin, without printing.
@@ -44,6 +49,11 @@ pub enum InspectStatus {
 /// `mur doctor` reports it across every agent. Two callers computing "is this
 /// drifted?" separately is exactly how one of them ends up wrong.
 pub fn binary_status(entry: &mur_common::agent::McpServerEntry) -> InspectStatus {
+    // Before any hash check: a pin on this binary is meaningless, and "clean" or
+    // "drift" would both imply it is a server that merely needs re-approval.
+    if launches_hub_gui(&entry.command) {
+        return InspectStatus::NotAnMcpServer;
+    }
     // A vendored entry is pinned by its lockfile, not by the hash of the
     // `node` that runs it — check that first, or the interpreter branch below
     // would report the one verifiable shape as unprotected.
@@ -97,6 +107,12 @@ pub fn inspect_one(agent: &str, entry: &mur_common::agent::McpServerEntry) -> In
     }
     if let Some(t) = &entry.installed_at {
         println!("  installed_at:   {}", t.to_rfc3339());
+    }
+
+    if launches_hub_gui(&entry.command) {
+        println!("  status:         NOT AN MCP SERVER");
+        println!("  hint:           {HUB_GUI_HINT}");
+        return InspectStatus::NotAnMcpServer;
     }
 
     // A vendored entry is pinned by its lockfile, not by the hash of the
@@ -236,6 +252,11 @@ pub fn inspect_one_probed(
     // Run the binary-side inspect synchronously first so its output
     // appears before the probe results in the user-facing report.
     let binary_status = inspect_one(agent, entry);
+
+    // Never spawn the Hub GUI as a probe target — it is a desktop app.
+    if binary_status == InspectStatus::NotAnMcpServer {
+        return binary_status;
+    }
 
     // Skip the probe entirely if the entry has no pinned description
     // hash — there's nothing to compare against.
