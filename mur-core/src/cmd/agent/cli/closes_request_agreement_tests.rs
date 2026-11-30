@@ -35,6 +35,16 @@ fn all_four_readers_agree_on_whether_a_response_closed_the_request() {
         (human(), "policy", false),
         (agent(), "auto", false),
         (agent(), "policy", false),
+        // human surfaces close under any writer, so a reader that also demands
+        // a Human actor is caught here
+        (ChannelActor::System, "cli", true),
+        (ChannelActor::System, "hub", true),
+        (ChannelActor::System, "ios", true),
+        (ChannelActor::System, "mcp", true),
+        (agent(), "cli", true),
+        (agent(), "hub", true),
+        (agent(), "ios", true),
+        (agent(), "mcp", true),
         (ChannelActor::System, "reviewer", false),
         (human(), "shadow", false),
         (human(), "unknown", false),
