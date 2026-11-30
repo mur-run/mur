@@ -51,8 +51,11 @@ fn all_four_readers_agree_on_whether_a_response_closed_the_request() {
         (human(), "", false),
     ];
 
-    for (actor, surface, closes) in cases {
-        let label = format!("{actor:?} / {surface:?}");
+    for (allow, (actor, surface, closes)) in [true, false]
+        .into_iter()
+        .flat_map(|a| cases.iter().cloned().map(move |c| (a, c)))
+    {
+        let label = format!("{actor:?} / {surface:?} / allow={allow}");
         let tmp = TempDir::new().unwrap();
         let home = tmp.path();
         let svc = ChannelService::open(home).unwrap();
@@ -66,7 +69,7 @@ fn all_four_readers_agree_on_whether_a_response_closed_the_request() {
             "timeout_ms": 1000, "summary": "run it",
         });
         let response = json!({
-            "hitl_id": "h1", "action_hash": "x", "allow": true, "surface": surface,
+            "hitl_id": "h1", "action_hash": "x", "allow": allow, "surface": surface,
         });
         svc.append(
             &id,
@@ -102,11 +105,21 @@ fn all_four_readers_agree_on_whether_a_response_closed_the_request() {
         assert_eq!(blocked, !closes, "fleet rail: {label}");
 
         // 4. the follow line
-        let line = follow::summarize(&resp_ev, &id);
-        assert_eq!(
-            line.contains("ignored h1"),
-            !closes,
-            "follow: {label} -> {line}"
-        );
+        let full = follow::summarize(&resp_ev, &id);
+        // drop the "<who>: " author prefix, then compare the rest verbatim
+        let line = full
+            .split_once(": ")
+            .map_or(full.as_str(), |(_, rest)| rest);
+        if closes {
+            // exact line, so `denied`, garbage or another id (`h10`) cannot pass
+            let verdict = if allow { "approved" } else { "denied" };
+            assert_eq!(line, format!("{verdict} h1 ({surface})"), "follow: {label}");
+        } else {
+            assert_eq!(
+                line,
+                format!("ignored h1 ({surface}): not a decision the gate honours, still waiting"),
+                "follow: {label}"
+            );
+        }
     }
 }
