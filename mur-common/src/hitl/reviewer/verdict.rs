@@ -59,9 +59,13 @@ pub fn parse_verdict(raw: &str) -> Result<ModelReply, VerdictError> {
 /// §5.2: the model's allow is necessary, never sufficient. Eligibility (§4)
 /// is checked by the caller before the model is ever asked.
 pub fn honoured_allow(r: &ModelReply) -> bool {
-    r.decision == Decision::Allow
-        && r.matches_user_request
-        && r.blast_radius == BlastRadius::TurnTrack
+    honoured(r.decision, r.matches_user_request, r.blast_radius)
+}
+
+/// The §5.2 rule on its parts, for callers that hold a logged verdict
+/// rather than a fresh `ModelReply` (the static baseline, §10.3).
+pub fn honoured(decision: Decision, matches_user_request: bool, blast_radius: BlastRadius) -> bool {
+    decision == Decision::Allow && matches_user_request && blast_radius == BlastRadius::TurnTrack
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

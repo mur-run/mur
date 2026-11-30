@@ -594,6 +594,11 @@ pub(super) async fn run_agent(action: AgentAction) -> Result<()> {
             crate::cli::AgentHitlAction::Releases { shadow, json } => {
                 cmd::agent::cmd_hitl_releases(&agent, shadow, json)?
             }
+            crate::cli::AgentHitlAction::Reviewer { action } => match action {
+                crate::cli::AgentHitlReviewerAction::Baseline { disposable, json } => {
+                    cmd::agent::cmd_hitl_baseline(&agent, disposable.as_deref(), json)?
+                }
+            },
             crate::cli::AgentHitlAction::Forget {
                 hash,
                 all,

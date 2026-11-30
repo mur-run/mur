@@ -13,6 +13,6 @@ pub mod verdict;
 pub use config::{ReviewerConfig, ReviewerMode, effective_mode};
 pub use eligible::{TrackRoot, eligible_paths, reviewer_eligible};
 pub use verdict::{
-    BlastRadius, Decision, HitlShadowVerdict, ModelReply, ReviewerVerdict, honoured_allow,
-    parse_verdict,
+    BlastRadius, Decision, HitlShadowVerdict, ModelReply, ReviewerVerdict, honoured,
+    honoured_allow, parse_verdict,
 };

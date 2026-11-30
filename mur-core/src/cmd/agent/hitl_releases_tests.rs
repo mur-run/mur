@@ -350,6 +350,7 @@ fn shadow_json_shape_is_pinned() {
         human: Some(false),
         eligible_bytes: v.eligible_bytes,
         paths: v.paths,
+        matches_user_request: v.matches_user_request,
     }];
     pin("hitl_releases_shadow_json", &rows);
 }

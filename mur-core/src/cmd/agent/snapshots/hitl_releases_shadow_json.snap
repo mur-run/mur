@@ -18,6 +18,7 @@ expression: "serde_json::to_string_pretty(&rows).unwrap()"
     "eligible_bytes": 2048,
     "paths": [
       "~/p/build/out.o"
-    ]
+    ],
+    "matches_user_request": true
   }
 ]
