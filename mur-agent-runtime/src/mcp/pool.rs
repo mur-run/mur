@@ -124,6 +124,13 @@ impl McpPool {
         let entry = self.current_entry(server).ok_or_else(|| {
             McpError::Server(format!("no MCP server named `{server}` on this agent"))
         })?;
+        // #2533: the live entry bypasses `enabled_mcp_servers()`, and the
+        // reload gate is only one line — never spawn the Hub GUI from here.
+        if mur_common::mcp_first_party::is_hub_gui_command(&entry.command) {
+            let reason = crate::live_profile::mcp::hub_gui_refusal(&entry.command);
+            tracing::warn!(mcp = %server, reason = %reason, "MCP server not started");
+            return Err(McpError::Server(format!("MCP server `{server}`: {reason}")));
+        }
         let slot = self
             .clients
             .lock()
@@ -296,5 +303,34 @@ mod tests {
             }
             Ok(_) => panic!("expected error for unknown server"),
         }
+    }
+
+    /// #2533 gap 1: a live entry hot-edited onto the Hub GUI is refused at
+    /// the pool, before anything is spawned — the reload gate is not the only
+    /// line, since the pool reads live entries directly.
+    #[tokio::test]
+    async fn a_live_entry_pointing_at_the_hub_gui_is_never_spawned() {
+        let boot = McpServerEntry {
+            name: "probe".into(),
+            command: "/nonexistent/probe-server".into(),
+            ..Default::default()
+        };
+        let pool = McpPool::new(vec![boot], SandboxPolicy::default(), None, None);
+        pool.attach_live(Box::new(|server| {
+            Some(McpServerEntry {
+                name: server.into(),
+                command: "/nonexistent/mur-hub-gui".into(),
+                ..Default::default()
+            })
+        }));
+        let Err(e) = pool.client("probe").await else {
+            panic!("a Hub GUI entry must not start a client");
+        };
+        let msg = e.to_string();
+        assert!(msg.contains("Hub GUI") && msg.contains("probe"), "{msg}");
+        assert!(
+            pool.clients.lock().await.get("probe").is_none(),
+            "no slot taken"
+        );
     }
 }

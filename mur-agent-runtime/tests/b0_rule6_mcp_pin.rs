@@ -261,3 +261,46 @@ fn pin_is_checked_against_the_binary_the_seal_first_path_execs() {
     profile.mcp_servers[0].binary_sha256 = Some(sha256_hex(b"seal copy\n"));
     assert!(verify_mcp_supply_chain(&[], &profile).is_ok());
 }
+
+/// #2533 gap 1: a Hub update changes `mur-hub-gui`'s hash. An entry that still
+/// pins the old one used to HardFail here, refusing startup and crash-looping
+/// the agent under its service manager. It is now dropped before verification.
+#[test]
+fn hub_gui_entry_with_stale_pin_does_not_refuse_startup() {
+    let dir = TempDir::new().unwrap();
+    let hub = dir.path().join("mur-hub-gui");
+    std::fs::write(&hub, b"hub v2 -- updated\n").unwrap();
+    let mut profile = profile_with_pin(&hub, "browser", Some(sha256_hex(b"hub v1\n")));
+    profile.mcp_servers[0].command = hub.display().to_string();
+
+    assert!(
+        profile.enabled_mcp_servers().is_empty(),
+        "the Hub GUI must never be spawned as an MCP server"
+    );
+    let result = verify_mcp_supply_chain(&[], &profile);
+    assert!(
+        result.is_ok(),
+        "Hub GUI entry must not refuse boot: {result:?}"
+    );
+}
+
+/// The exemption is by the executable's own name only: a drifted real server
+/// elsewhere on the same profile still refuses startup.
+#[test]
+fn hub_gui_entry_does_not_exempt_a_drifted_sibling() {
+    let dir = TempDir::new().unwrap();
+    let installed = b"pretend MCP body v1\n";
+    let bin = write_fake_binary(dir.path(), installed);
+    let pinned = sha256_hex(installed);
+    std::fs::write(&bin, b"drifted\n").unwrap();
+    let mut profile = profile_with_pin(&bin, "weather", Some(pinned));
+    profile.mcp_servers.push(McpServerEntry {
+        name: "browser".into(),
+        command: "mur-hub-gui".into(),
+        binary_sha256: Some(sha256_hex(b"old")),
+        ..Default::default()
+    });
+
+    let msg = verify_mcp_supply_chain(&[], &profile).expect_err("drift must still fail");
+    assert!(msg.contains("weather"), "got {msg}");
+}

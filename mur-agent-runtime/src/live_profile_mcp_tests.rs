@@ -135,3 +135,18 @@ fn a_refusal_falls_back_to_what_was_served_not_to_boot() {
     let (served, _) = gate(&b, &c, &allow_all);
     assert_eq!(served, b);
 }
+
+/// #2533 gap 1: the Hub GUI is never an MCP server. A hot edit that moves a
+/// running server onto it is refused even when its pin verifies, so the
+/// invariant boot enforces through `enabled_mcp_servers()` holds after a
+/// reload too.
+#[test]
+fn a_command_change_to_the_hub_gui_is_refused_even_with_a_matching_pin() {
+    let dir = TempDir::new().unwrap();
+    let old = entry(&bin(&dir, "a", b"a"), Some(sha(b"a")));
+    let new = entry(&bin(&dir, "mur-hub-gui", b"hub"), Some(sha(b"hub")));
+    let (served, refusals) = gate(&old, &new, &allow_all);
+    assert_eq!(served, old);
+    let why = refusals.get("probe").expect("refusal recorded");
+    assert!(why.contains("Hub GUI"), "{why}");
+}

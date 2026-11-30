@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
 #[path = "live_profile_mcp.rs"]
-mod mcp;
+pub(crate) mod mcp;
 #[path = "live_profile_stamp.rs"]
 mod stamp;
 pub use stamp::FileStamp;

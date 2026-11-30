@@ -40,6 +40,14 @@ pub fn gate_entries(
             if prev.command == entry.command {
                 return entry;
             }
+            // #2533: boot drops a Hub GUI entry before any check, so a pin
+            // that verifies must not let a reload move a server onto it.
+            if mur_common::mcp_first_party::is_hub_gui_command(&entry.command) {
+                let reason = hub_gui_refusal(&entry.command);
+                tracing::warn!(mcp = %entry.name, reason = %reason, "MCP entry edit refused at reload");
+                refusals.insert(entry.name.clone(), reason);
+                return prev.clone();
+            }
             match check_launch(&entry, base, permitted) {
                 Ok(()) => entry,
                 Err(reason) => {
@@ -55,6 +63,15 @@ pub fn gate_entries(
         })
         .collect();
     (out, refusals)
+}
+
+/// Why an entry that launches the Hub GUI is not served; shared by the reload
+/// gate and the pool so both say the same thing.
+pub fn hub_gui_refusal(command: &str) -> String {
+    format!(
+        "command `{command}` launches the Hub GUI desktop app, not an MCP server; \
+         remove the entry with `mur agent mcp remove`"
+    )
 }
 
 /// Boot's admission for one entry, as a reload gate: only a positive pin

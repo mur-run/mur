@@ -95,34 +95,26 @@ pub(crate) async fn prepare_runtime(
     let telemetry_emitter: Arc<dyn TelemetryEmitter> =
         Arc::new(WriterTelemetryEmitter::new(writer.sender()));
     let hook_chain = crate::hooks::builder::build_chain(&profile.inner, agent_home, &mur_home);
-    let mcp_server_binaries: Vec<std::path::PathBuf> = {
-        // Resolve against the same child PATH the spawn uses
-        // (`mcp_client::spawn`), so the B0 signature/pin checks (rules 6 & 11)
-        // inspect the same binary `Command::new` will exec — including under a
-        // Hub-spawned sidecar whose ambient GUI PATH lacks the standard
-        // install dirs. A bare `node`/`npx` taken verbatim is a CWD-relative
-        // path that doesn't exist, which silently skips both checks.
-        // Unresolvable → drop (treated as "uninstalled", matching the
-        // soft-fail behaviour in rule 6).
-        //
-        // Enabled entries only, for the same reason rule 6 filters: a disabled
-        // server is never spawned, so it has no business refusing startup —
-        // and `mcp disable` has to stay a way out.
-        let aug_path = crate::sandbox::search_dirs::mcp_child_path(
+    let mcp_server_binaries = rule11_binaries(
+        &profile.inner,
+        &crate::sandbox::search_dirs::mcp_child_path(
             profile.inner.entitlements.processes.spawn.mode,
+        ),
+    );
+
+    // #2533: an entry that launches the Hub GUI is dropped by
+    // `enabled_mcp_servers` (never verified, never spawned) rather than
+    // refusing startup. Say so, once, with the fix.
+    for e in profile.inner.hub_gui_mcp_entries() {
+        tracing::warn!(
+            mcp = %e.name,
+            command = %e.command,
+            "MCP entry launches the Hub desktop app, not an MCP server; skipping it. \
+             Run `mur agent mcp remove {} {}`, then `/browser live` to set it up correctly.",
+            profile.inner.name,
+            e.name,
         );
-        profile
-            .inner
-            .enabled_mcp_servers()
-            .iter()
-            // The whole command, as the spawn resolves it: args live in
-            // `args`, so a space here is part of the path
-            // (`~/Library/Application Support/…/node`), not a separator. And
-            // through the launch resolver, so rule 11 checks the bundled
-            // `mur-mcp-server` the spawn redirects to, not a PATH copy (#1984).
-            .filter_map(|s| mur_common::exec::resolve_mcp_launch_in(&aug_path, &s.command).ok())
-            .collect()
-    };
+    }
 
     // B0 rules 11 + 6: MCP supply-chain admission control. Runs BEFORE the
     // hook chain because it must be able to abort startup — `on_startup` is an
@@ -233,4 +225,68 @@ pub(crate) async fn prepare_runtime(
         skills_cfg,
         memory_cfg,
     ))
+}
+
+/// The binaries B0 rule 11 signature-checks: every enabled MCP server's
+/// command, resolved the way the spawn resolves it.
+///
+/// Resolve against the same child PATH the spawn uses (`mcp_client::spawn`),
+/// so the B0 signature/pin checks (rules 6 & 11) inspect the same binary
+/// `Command::new` will exec — including under a Hub-spawned sidecar whose
+/// ambient GUI PATH lacks the standard install dirs. A bare `node`/`npx` taken
+/// verbatim is a CWD-relative path that doesn't exist, which silently skips
+/// both checks. Unresolvable → drop (treated as "uninstalled", matching the
+/// soft-fail behaviour in rule 6).
+///
+/// Enabled entries only, for the same reason rule 6 filters: a disabled
+/// server is never spawned, so it has no business refusing startup — and
+/// `mcp disable` has to stay a way out. A Hub GUI entry is dropped by
+/// `enabled_mcp_servers` too (#2533), so it is never signature-checked.
+pub(crate) fn rule11_binaries(
+    profile: &mur_common::AgentProfile,
+    path_var: &std::ffi::OsStr,
+) -> Vec<std::path::PathBuf> {
+    profile
+        .enabled_mcp_servers()
+        .iter()
+        // The whole command, as the spawn resolves it: args live in `args`,
+        // so a space here is part of the path
+        // (`~/Library/Application Support/…/node`), not a separator. And
+        // through the launch resolver, so rule 11 checks the bundled
+        // `mur-mcp-server` the spawn redirects to, not a PATH copy (#1984).
+        .filter_map(|s| mur_common::exec::resolve_mcp_launch_in(path_var, &s.command).ok())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rule11_binaries;
+    use mur_common::agent::{AgentProfile, McpServerEntry};
+
+    /// #2533: rule 11 must not signature-check a Hub GUI entry. The binary
+    /// exists and resolves, so only the filter keeps it out; a real server
+    /// beside it is still checked.
+    #[test]
+    fn rule_11_never_checks_a_hub_gui_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = dir.path().join("mur-hub-gui");
+        let server = dir.path().join("server");
+        std::fs::write(&hub, b"x").unwrap();
+        std::fs::write(&server, b"x").unwrap();
+        let entry = |name: &str, path: &std::path::Path| McpServerEntry {
+            name: name.into(),
+            command: path.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let mut profile = AgentProfile::default_for_tests();
+        profile.mcp_servers = vec![entry("browser", &hub)];
+        let path_var = std::ffi::OsString::new();
+        assert!(rule11_binaries(&profile, &path_var).is_empty());
+
+        profile.mcp_servers.push(entry("real", &server));
+        assert_eq!(
+            rule11_binaries(&profile, &path_var),
+            [server.canonicalize().unwrap()]
+        );
+    }
 }
