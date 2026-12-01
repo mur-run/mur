@@ -71,7 +71,13 @@ pub fn predicted(profile: &AgentProfile, agent_home: &Path) -> Vec<Blocked> {
     let policy = SandboxPolicy::from_entitlements(&profile.entitlements, agent_home);
     let path = mur_agent_runtime::sandbox::search_dirs::mcp_child_path(policy.spawn_mode);
     let bundled = mur_common::exec::bundled_mcp_server_path();
-    predict_with(&profile.enabled_mcp_servers(), &bundled, &path, |p| {
+    let install_dir = mur_common::mcp_first_party::current_install_dir();
+    let inputs = Resolve {
+        bundled: &bundled,
+        install_dir: install_dir.as_deref(),
+        path: &path,
+    };
+    predict_with(&profile.enabled_mcp_servers(), &inputs, |p| {
         exec_permitted(&policy, p)
     })
 }
@@ -81,24 +87,34 @@ pub fn predicted(_profile: &AgentProfile, _agent_home: &Path) -> Vec<Blocked> {
     Vec::new()
 }
 
-/// Pure core of [`predicted`]: `bundled` is MUR's own MCP server copy (the
-/// runtime execs it in place of a PATH `mur-mcp-server`), `path` the child
-/// `PATH`, `permitted` the seal predicate. A command that does not resolve is skipped — the runtime
+/// How the spawn resolves a command: MUR's own MCP server copy (exec'd in
+/// place of a PATH `mur-mcp-server`), the runtime's install dir (bare MUR
+/// names, #2673), and the child `PATH`.
+pub(crate) struct Resolve<'a> {
+    pub bundled: &'a Path,
+    pub install_dir: Option<&'a Path>,
+    pub path: &'a std::ffi::OsStr,
+}
+
+/// Pure core of [`predicted`]: `inputs` resolve as the spawn does,
+/// `permitted` is the seal predicate. A command that does not resolve is skipped — the runtime
 /// reports that one itself, as a spawn error in the recorded status.
 /// Only the macOS seal calls it outside tests.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn predict_with(
     servers: &[McpServerEntry],
-    bundled: &Path,
-    path: &std::ffi::OsStr,
+    inputs: &Resolve<'_>,
     permitted: impl Fn(&Path) -> bool,
 ) -> Vec<Blocked> {
+    let (bundled, path) = (inputs.bundled, inputs.path);
     let mut out = Vec::new();
     for entry in servers {
         // Resolve with the spawn's own resolver: the whole command (args
         // live in `entry.args`), and the bundled-server redirect.
         let prog = entry.command.as_str();
-        let Ok(bin) = mur_common::exec::resolve_mcp_launch_with(bundled, path, prog) else {
+        let Ok(bin) =
+            mur_common::exec::resolve_mcp_launch_with(bundled, inputs.install_dir, path, prog)
+        else {
             continue;
         };
         if !permitted(&bin) {

@@ -69,14 +69,54 @@ pub fn first_party_target(
     if !is_mur_binary_name(Path::new(prog).file_name()?.to_str()?) {
         return None;
     }
-    let resolved =
-        crate::exec::resolve_command_in(&crate::exec::augmented_path_var(), prog).ok()?;
+    // A bare name maps into the install dir before PATH, as the spawn does
+    // (`exec::install_dir_sibling`, #2673).
+    let resolved = match crate::exec::install_dir_sibling(Some(install_dir), prog) {
+        Some(sibling) => sibling,
+        None => crate::exec::resolve_command_in(&crate::exec::augmented_path_var(), prog).ok()?,
+    };
     // Judge the name of the file that will actually run, too: a `mur-x`
     // symlink pointing at some third-party binary in the same dir is not MUR's.
     if !is_mur_binary_name(resolved.file_name()?.to_str()?) {
         return None;
     }
     (resolved.parent()? == install_dir).then_some(resolved)
+}
+
+/// The MUR binary an entry pins by absolute path when that file belongs to a
+/// MUR install other than `install_dir`, else `None`. Such an entry is
+/// first-party only to a runtime from that other install: one started from
+/// `install_dir` enforces its pin and refuses to start after that install
+/// updates (#2673). `mur doctor` reports it; the fix is the bare name, which
+/// every runtime maps into its own install.
+///
+/// `bundled` is the shared `~/.mur/mcp-servers/mur-mcp-server` copy: it sits
+/// outside every install dir by design and is first-party to all of them
+/// (see [`first_party_target`]), so it is never foreign.
+pub fn foreign_mur_install(
+    command: &str,
+    bundled: Option<&Path>,
+    install_dir: &Path,
+) -> Option<PathBuf> {
+    let c = Path::new(command.trim());
+    if !c.is_absolute() || is_hub_gui_command(command) {
+        return None;
+    }
+    if bundled.is_some_and(|b| is_same_file(c, b)) {
+        return None;
+    }
+    if !is_mur_binary_name(c.file_name()?.to_str()?) {
+        return None;
+    }
+    let resolved = c.canonicalize().ok()?;
+    if !is_mur_binary_name(resolved.file_name()?.to_str()?) {
+        return None;
+    }
+    (resolved.parent()? != install_dir).then_some(resolved)
+}
+
+fn is_same_file(a: &Path, b: &Path) -> bool {
+    a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if x == y)
 }
 
 /// The canonical directory holding the running executable — the install dir
@@ -138,6 +178,15 @@ mod tests {
         }
     }
 
+    fn write_exe(p: impl AsRef<std::path::Path>, body: &[u8]) {
+        std::fs::write(p.as_ref(), body).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(p.as_ref(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
     fn install_dir() -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let canon = dir.path().canonicalize().unwrap();
@@ -148,7 +197,7 @@ mod tests {
     fn a_mur_binary_in_the_install_dir_is_first_party() {
         let (_d, dir) = install_dir();
         let gw = dir.join("mur-research-gateway");
-        std::fs::write(&gw, b"gw").unwrap();
+        write_exe(&gw, b"gw");
         assert_eq!(
             first_party_target(gw.to_str().unwrap(), None, &dir),
             Some(gw)
@@ -159,7 +208,7 @@ mod tests {
     fn a_third_party_binary_in_the_install_dir_is_not() {
         let (_d, dir) = install_dir();
         let other = dir.join("some-mcp");
-        std::fs::write(&other, b"x").unwrap();
+        write_exe(&other, b"x");
         assert_eq!(
             first_party_target(other.to_str().unwrap(), None, &dir),
             None
@@ -171,7 +220,7 @@ mod tests {
         let (_d, dir) = install_dir();
         let (_e, elsewhere) = install_dir();
         let gw = elsewhere.join("mur-research-gateway");
-        std::fs::write(&gw, b"gw").unwrap();
+        write_exe(&gw, b"gw");
         assert_eq!(first_party_target(gw.to_str().unwrap(), None, &dir), None);
     }
 
@@ -179,11 +228,60 @@ mod tests {
     fn the_mur_cli_in_the_install_dir_is_first_party() {
         let (_d, dir) = install_dir();
         let mur = dir.join("mur");
-        std::fs::write(&mur, b"mur").unwrap();
+        write_exe(&mur, b"mur");
         assert_eq!(
             first_party_target(mur.to_str().unwrap(), None, &dir),
             Some(mur)
         );
+    }
+
+    /// #2673: the Hub's bundled `mur` is a different install from the CLI's.
+    #[test]
+    fn a_bare_mur_cli_is_first_party_via_the_install_dir_not_path() {
+        let (_d, dir) = install_dir();
+        write_exe(dir.join("mur"), b"mur");
+        assert_eq!(first_party_target("mur", None, &dir), Some(dir.join("mur")));
+    }
+
+    #[test]
+    fn an_absolute_mur_from_another_install_is_foreign() {
+        let (_d, dir) = install_dir();
+        let (_e, hub) = install_dir();
+        let here = dir.join("mur");
+        let there = hub.join("mur");
+        write_exe(&here, b"a");
+        write_exe(&there, b"b");
+        write_exe(hub.join("some-mcp"), b"c");
+        assert_eq!(
+            foreign_mur_install(there.to_str().unwrap(), None, &dir),
+            Some(there.clone())
+        );
+        assert_eq!(
+            foreign_mur_install(here.to_str().unwrap(), None, &dir),
+            None
+        );
+        assert_eq!(foreign_mur_install("mur", None, &dir), None);
+        let stranger = hub.join("some-mcp");
+        assert_eq!(
+            foreign_mur_install(stranger.to_str().unwrap(), None, &dir),
+            None
+        );
+    }
+
+    #[test]
+    fn the_bundled_mcp_server_copy_is_never_foreign() {
+        let (_d, dir) = install_dir();
+        let (_e, mur_home) = install_dir();
+        let bundled = mur_home.join("mur-mcp-server");
+        write_exe(&bundled, b"server");
+        let cmd = bundled.to_str().unwrap();
+        // Without the exemption it reads as another install's MUR binary —
+        // the false positive `mur doctor` raised for every agent (#2678).
+        assert_eq!(
+            foreign_mur_install(cmd, None, &dir),
+            Some(bundled.canonicalize().unwrap())
+        );
+        assert_eq!(foreign_mur_install(cmd, Some(&bundled), &dir), None);
     }
 
     #[test]
@@ -191,7 +289,7 @@ mod tests {
         let (_d, dir) = install_dir();
         let (_e, elsewhere) = install_dir();
         let mur = elsewhere.join("mur");
-        std::fs::write(&mur, b"mur").unwrap();
+        write_exe(&mur, b"mur");
         assert_eq!(first_party_target(mur.to_str().unwrap(), None, &dir), None);
     }
 
@@ -199,7 +297,7 @@ mod tests {
     fn a_mur_prefixed_lookalike_name_is_not_the_cli() {
         let (_d, dir) = install_dir();
         let other = dir.join("murky");
-        std::fs::write(&other, b"x").unwrap();
+        write_exe(&other, b"x");
         assert_eq!(
             first_party_target(other.to_str().unwrap(), None, &dir),
             None
@@ -212,7 +310,7 @@ mod tests {
         let (_d, dir) = install_dir();
         let (_l, link_dir) = install_dir();
         let mur = dir.join("mur");
-        std::fs::write(&mur, b"mur").unwrap();
+        write_exe(&mur, b"mur");
         let link = link_dir.join("mur");
         std::os::unix::fs::symlink(&mur, &link).unwrap();
         assert_eq!(
@@ -226,7 +324,7 @@ mod tests {
     fn a_mur_named_symlink_to_a_third_party_binary_is_not() {
         let (_d, dir) = install_dir();
         let other = dir.join("some-mcp");
-        std::fs::write(&other, b"x").unwrap();
+        write_exe(&other, b"x");
         let link = dir.join("mur-sneaky");
         std::os::unix::fs::symlink(&other, &link).unwrap();
         assert_eq!(first_party_target(link.to_str().unwrap(), None, &dir), None);
@@ -246,10 +344,10 @@ mod tests {
     fn install_dir_of_survives_replacing_the_binary() {
         let (_g, dir) = install_dir();
         let exe = dir.join("mur");
-        std::fs::write(&exe, b"old").unwrap();
+        write_exe(&exe, b"old");
         let captured = install_dir_of(&exe);
         let staged = dir.join("mur.new");
-        std::fs::write(&staged, b"new").unwrap();
+        write_exe(&staged, b"new");
         std::fs::rename(&staged, &exe).unwrap();
         assert_eq!(captured.as_deref(), Some(dir.as_path()));
         assert_eq!(install_dir_of(&exe).as_deref(), Some(dir.as_path()));

@@ -476,6 +476,20 @@ fn report_mcp_pins(mur_dir: &std::path::Path) {
         };
         for entry in &profile.mcp_servers {
             checked += 1;
+            // #2673: checked before the pin — a Clean pin today still breaks
+            // the day the other install updates.
+            if let Some((dir, foreign)) = install_dir.as_deref().and_then(|dir| {
+                mur_common::mcp_first_party::foreign_mur_install(
+                    &entry.command,
+                    Some(&bundled),
+                    dir,
+                )
+                .map(|foreign| (dir, foreign))
+            }) {
+                problems.push(foreign_install_problem(&agent, &entry.name, &foreign, dir));
+                // No `continue`: the pin check below still reports a binary
+                // that is already broken, not just one that will break.
+            }
             match binary_status(entry) {
                 InspectStatus::Clean => {}
                 InspectStatus::BinaryDrift
@@ -567,6 +581,33 @@ fn report_mcp_pins(mur_dir: &std::path::Path) {
             println!("{p}");
         }
     }
+}
+
+/// `mur doctor` line for an entry pinned to another MUR install's binary
+/// (#2673): the runtime that starts this agent does not re-pin it, so the
+/// agent refuses to start once that install updates.
+fn foreign_install_problem(
+    agent: &str,
+    name: &str,
+    foreign: &std::path::Path,
+    install_dir: &std::path::Path,
+) -> String {
+    let bare = foreign
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    // Relative to the `mur` running this check, not to whichever runtime
+    // starts the agent (#2678): say which install that is, so a user on the
+    // other one can tell a real problem from a view-from-here artifact.
+    format!(
+        "  ⚠ {agent}/{name}: runs {path}, from a different MUR install than the `mur` \
+         running this check ({here}) — a runtime from this install will refuse to start \
+         the agent after that install updates.\n     \
+         Set the entry's command to bare `{bare}` in profile.yaml, then \
+         `mur agent mcp pin {agent} {name}`.",
+        path = foreign.display(),
+        here = install_dir.display(),
+    )
 }
 
 /// host:port to TCP-probe for a LOCAL embedding provider; None for remote

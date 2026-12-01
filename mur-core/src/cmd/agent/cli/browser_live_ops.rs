@@ -51,7 +51,7 @@ impl LiveOps for ProfileOps<'_> {
     }
     fn mcp_add(&mut self, argv: &[String], network: McpServerNetwork) -> anyhow::Result<String> {
         let fs = self.prepared_fs()?;
-        let command = live_command(std::env::current_exe());
+        let command = LIVE_COMMAND.to_string();
         let browsers = mur_browser::chromium::system_browsers_dir();
         let spawn_dirs: Vec<String> = live_spawn_dir(browsers.as_deref()).into_iter().collect();
         let spawn = live_spawn();
@@ -120,8 +120,8 @@ fn apply_repairs(
     if let Some(entry) = servers.iter_mut().find(|e| e.name == LIVE_ENTRY) {
         // Hash before any write: a binary we cannot hash must not be
         // pinned, and bailing here leaves the profile untouched.
-        let command = live_command(exe);
-        let resolved = crate::cmd::agent_mcp_pin::resolve_command(&command)
+        let command = LIVE_COMMAND.to_string();
+        let resolved = live_pin_target(exe)
             .with_context(|| format!("resolve browser live command `{command}`"))?;
         let sha = crate::cmd::agent_mcp_pin::compute_binary_sha256(&resolved)?;
         notes.extend(repin_command(entry, &command, sha));
@@ -405,6 +405,11 @@ mod tests {
         let cli = dir.path().join("mur");
         std::fs::write(&hub, b"hub").unwrap();
         std::fs::write(&cli, b"cli").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
         let cli_sha = crate::cmd::agent_mcp_pin::compute_binary_sha256(&cli).unwrap();
         let broken = McpServerEntry {
             name: LIVE_ENTRY.into(),
@@ -417,7 +422,8 @@ mod tests {
         let (changed, _) = apply_repairs(&mut p, vec![broken], &fs, Ok(hub.clone())).unwrap();
         assert!(changed);
         let entry = p.mcp_servers.iter().find(|e| e.name == LIVE_ENTRY).unwrap();
-        assert_eq!(entry.command, cli.to_string_lossy());
+        // #2673: bare name, so another install's runtime runs its own `mur`.
+        assert_eq!(entry.command, "mur");
         assert_eq!(entry.binary_sha256.as_deref(), Some(cli_sha.as_str()));
         let hub_s = hub.to_string_lossy().into_owned();
         assert!(!p.entitlements.processes.spawn.allowed.contains(&hub_s));

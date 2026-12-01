@@ -183,20 +183,90 @@ pub fn resolve_command(command: &str) -> Result<PathBuf> {
 /// server is redirected to [`bundled_mcp_server_path`] when that copy exists
 /// (the seal grants it even where a PATH copy is refused); anything else
 /// resolves whole against `path_var`.
+///
+/// A bare MUR binary name (`mur`, `mur-research-gateway`, …) resolves to the
+/// copy beside the running executable first ([`install_dir_sibling`]), so an
+/// entry runs the install its runtime came from (#2673).
 pub fn resolve_mcp_launch_in(path_var: &std::ffi::OsStr, command: &str) -> Result<PathBuf> {
-    resolve_mcp_launch_with(&bundled_mcp_server_path(), path_var, command)
+    let install_dir = crate::mcp_first_party::current_install_dir();
+    resolve_mcp_launch_with(
+        &bundled_mcp_server_path(),
+        install_dir.as_deref(),
+        path_var,
+        command,
+    )
 }
 
-/// [`resolve_mcp_launch_in`] with an explicit bundled-server location.
+/// [`resolve_mcp_launch_in`] with an explicit bundled-server location and
+/// install directory.
 pub fn resolve_mcp_launch_with(
     bundled: &Path,
+    install_dir: Option<&Path>,
     path_var: &std::ffi::OsStr,
     command: &str,
 ) -> Result<PathBuf> {
     if Path::new(command).file_name() == bundled.file_name() && bundled.is_file() {
         return Ok(bundled.to_path_buf());
     }
+    if let Some(sibling) = install_dir_sibling(install_dir, command) {
+        return Ok(sibling);
+    }
     resolve_command_in(path_var, command)
+}
+
+/// The canonical copy of a bare MUR binary name inside `install_dir`, or
+/// `None` when `command` is a path, not MUR's, or not installed there.
+///
+/// One machine can carry two MUR installs — the CLI (`~/.local/bin`, Homebrew)
+/// and the Hub app, which bundles its own `mur` and runtime. A profile entry
+/// that names one of them by absolute path is first-party only to a runtime
+/// from that same install; the other runtime pins it like a stranger and
+/// refuses to start once that install updates (#2673). It also pairs one
+/// install's runtime with the other's CLI, so their versions skew.
+///
+/// So MUR writes the bare name and every resolver — spawn, rule 6, rule 11,
+/// the seal grant, `mur doctor` — maps it to the runtime's own install before
+/// PATH. PATH order cannot do this: it lists `/opt/homebrew/bin` ahead of
+/// `~/.local/bin`, and never lists an app bundle at all. Trust is unchanged:
+/// the result is exactly what [`first_party_target`] already accepts.
+///
+/// [`first_party_target`]: crate::mcp_first_party::first_party_target
+pub fn install_dir_sibling(install_dir: Option<&Path>, command: &str) -> Option<PathBuf> {
+    let dir = install_dir?;
+    if command.contains('/') || command.contains('\\') {
+        return None;
+    }
+    if !crate::mcp_first_party::is_mur_binary_name(command)
+        || crate::mcp_first_party::is_hub_gui_command(command)
+    {
+        return None;
+    }
+    let mut names = vec![command.to_string()];
+    if cfg!(target_os = "windows") && !command.ends_with(".exe") {
+        names.push(format!("{command}.exe"));
+    }
+    names
+        .iter()
+        .map(|n| dir.join(n))
+        .find(|p| is_executable_file(p))
+        .and_then(|p| p.canonicalize().ok())
+}
+
+/// A regular file the current user could exec; on non-unix, any file.
+fn is_executable_file(p: &Path) -> bool {
+    let Ok(meta) = p.metadata() else { return false };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
 }
 
 /// [`resolve_command`] against an explicit PATH value instead of the ambient
@@ -418,22 +488,78 @@ mod tests {
         let var = std::env::join_paths([path_dir.path()]).unwrap();
         std::fs::write(path_dir.path().join(MCP_SERVER_BIN), b"x").unwrap();
         // No bundled copy yet: falls through to PATH, like the spawn.
-        let got = resolve_mcp_launch_with(&bundled, &var, MCP_SERVER_BIN).unwrap();
+        let got = resolve_mcp_launch_with(&bundled, None, &var, MCP_SERVER_BIN).unwrap();
         assert_eq!(
             got,
             path_dir.path().join(MCP_SERVER_BIN).canonicalize().unwrap()
         );
         std::fs::write(&bundled, b"x").unwrap();
         assert_eq!(
-            resolve_mcp_launch_with(&bundled, &var, MCP_SERVER_BIN).unwrap(),
+            resolve_mcp_launch_with(&bundled, None, &var, MCP_SERVER_BIN).unwrap(),
             bundled
         );
         // Any other command is untouched by the override.
         std::fs::write(path_dir.path().join("other"), b"x").unwrap();
         assert_ne!(
-            resolve_mcp_launch_with(&bundled, &var, "other").unwrap(),
+            resolve_mcp_launch_with(&bundled, None, &var, "other").unwrap(),
             bundled
         );
+    }
+
+    fn write_exe(p: &std::path::Path) {
+        std::fs::write(p, b"x").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    /// A non-executable `mur-*` beside the runtime must not shadow a working PATH copy.
+    #[cfg(unix)]
+    #[test]
+    fn a_non_executable_install_sibling_is_not_picked() {
+        let install = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let bundled = install.path().join("no-such-bundled").join(MCP_SERVER_BIN);
+        let var = std::env::join_paths([other.path()]).unwrap();
+        std::fs::write(install.path().join("mur"), b"x").unwrap(); // mode 0644
+        write_exe(&other.path().join("mur"));
+        let got = resolve_mcp_launch_with(&bundled, Some(install.path()), &var, "mur").unwrap();
+        assert_eq!(got, other.path().join("mur").canonicalize().unwrap());
+    }
+
+    /// #2673: a bare MUR name runs the runtime's own install, ahead of a PATH
+    /// copy from another install; strangers and paths are left to PATH.
+    #[test]
+    fn a_bare_mur_name_resolves_into_the_install_dir_before_path() {
+        let install = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let bundled = install.path().join("no-such-bundled").join(MCP_SERVER_BIN);
+        let var = std::env::join_paths([other.path()]).unwrap();
+        for name in ["mur", "mur-research-gateway", "some-mcp", "mur-hub-gui"] {
+            write_exe(&install.path().join(name));
+            write_exe(&other.path().join(name));
+        }
+        let here = |n: &str| install.path().join(n).canonicalize().unwrap();
+        let there = |n: &str| other.path().join(n).canonicalize().unwrap();
+        let dir = Some(install.path());
+        let got = |c: &str| resolve_mcp_launch_with(&bundled, dir, &var, c).unwrap();
+        assert_eq!(got("mur"), here("mur"));
+        assert_eq!(got("mur-research-gateway"), here("mur-research-gateway"));
+        // Third-party names and the Hub GUI never take the shortcut.
+        assert_eq!(got("some-mcp"), there("some-mcp"));
+        assert_eq!(got("mur-hub-gui"), there("mur-hub-gui"));
+        // An explicit path is the user's choice, honoured as written.
+        let abs = other.path().join("mur");
+        assert_eq!(got(abs.to_str().unwrap()), there("mur"));
+        // No install dir, or no copy in it: PATH as before.
+        assert_eq!(
+            resolve_mcp_launch_with(&bundled, None, &var, "mur").unwrap(),
+            there("mur")
+        );
+        std::fs::remove_file(install.path().join("mur")).unwrap();
+        assert_eq!(got("mur"), there("mur"));
     }
 
     #[test]

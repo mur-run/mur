@@ -52,3 +52,4 @@ mod build_lane;
 mod fs_grants;
 mod network;
 mod resolve;
+mod spawn_install_dir;

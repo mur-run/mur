@@ -65,6 +65,20 @@ Resolution canonicalizes, so a symlinked install (Homebrew's `bin` into its Cell
 
 `mur update` applies the same re-pin to every agent's profile right after a successful upgrade, so stopped agents, `mur agent status`, and `mur doctor` show no drift that the next start would clear anyway. Third-party drift is still never re-pinned by an update; re-approve it with `mur agent mcp pin`. The install directory is captured *before* the binary swap (or, under Homebrew, resolved from `PATH` after `brew upgrade`): once the running executable is replaced, Linux resolves `current_exe()` to a deleted inode, so asking afterwards would silently skip every agent.
 
+### A bare MUR name resolves into the runtime's own install
+
+One machine can carry two MUR installs: the CLI (`~/.local/bin`, Homebrew) and the Hub app, which bundles its own `mur` and `mur-agent-runtime` and spawns agents with that runtime. An entry that names one install's `mur` by absolute path is first-party only to the runtime from that same install. Started by the other one — launchd runs the CLI's runtime, the Hub runs its own — rule 6 enforces the old pin like a stranger's, and the agent refuses to start the first time that install updates. It also pairs one install's runtime with the other's CLI, so their versions skew. (#2673)
+
+So MUR writes MUR's own binaries by **bare name** (`browser` runs `mur`, deep research runs `mur-research-gateway`), and every resolver — the spawn, rules 6 and 11, the seal's spawn grant, `mur agent doctor`, the boot re-pin — maps a bare MUR name to the copy beside the running runtime before consulting PATH (`exec::install_dir_sibling`). Whichever runtime starts the agent runs, grants, and re-pins its own install's binary.
+
+- **Not a new trust anchor.** The file chosen is exactly what the first-party test already accepts: MUR's name, in the runtime's own directory. The other paths considered were a code-signature anchor — rejected because `verify_runtime_signature` passes everything outside macOS release builds, which collapses to *name alone* — and re-pinning on Hub launch, which leaves the window before the Hub next opens and fixes neither version skew nor the opposite direction.
+- **PATH order could not do this.** `augmented_path_var` lists `/opt/homebrew/bin` before `~/.local/bin` and never lists an app bundle.
+- **Behaviour change.** An entry that says bare `mur` to mean "whichever `mur` is on PATH" now runs the runtime's own copy. Write an absolute path to pin a different one; MUR leaves explicit paths alone.
+- Entries already written with another install's absolute path are not rewritten in the background. `mur doctor` reports them, with the bare name as the fix.
+- **The Hub does not ship every MUR binary.** Its bundle carries `mur`, `mur-agent-runtime`, and `mlx-server` — not `mur-research-gateway`. A Hub-started runtime therefore finds no sibling for that name, falls back to PATH, and treats the result as a third-party entry pinned by hash; it is not first-party there. Only a CLI-installed runtime gets the install-dir mapping for deep research today.
+- **`mur doctor` judges relative to the `mur` that runs it.** It compares each entry with its own install dir, not with the dir of the runtime that starts that agent. Run from the Hub's bundled `mur`, it flags entries that point at the CLI install even when launchd starts that agent with the CLI's runtime, where they are first-party. The warning says so.
+- The **bundled** `~/.mur/mcp-servers/mur-mcp-server` is never reported as foreign: it sits outside every install dir by design and is first-party to all of them.
+
 ### Rule 6 resolves against the PATH the spawn uses
 
 Rule 6 hashed the binary `mur_common::exec::resolve_command` found on the **ambient** PATH, while the spawn resolves against `augmented_path_var` (`protocol/mcp_client.rs`, `supervisor_runner/prepare.rs`). The two disagree exactly where it matters: `augmented_path_var` appends `~/.local/bin`, where an installed MUR lives since #935, and launchd/systemd hand the runtime a PATH without it. A first-party binary found only there resolved for the spawn but not for the check — verification soft-failed with "command not resolvable, continuing" and the binary then ran **entirely unpinned**. Both passes now consult one PATH.
@@ -226,6 +240,7 @@ The open follow-on is to connect the two: a server whose provenance cannot be ve
 | Startup enforcement (rules 6 + 11) | `mur-agent-runtime/src/hooks/b0.rs` — `verify_mcp_supply_chain` |
 | Called by | `mur-agent-runtime/src/supervisor_runner/prepare.rs` — `prepare_runtime` (with `?`, before the hook chain) |
 | Re-pin of MUR's own servers (bundle + siblings) | `mur-agent-runtime/src/mcp_repin.rs` — `repin_first_party` |
+| Bare MUR name → runtime's own install | `mur-common/src/exec.rs` — `install_dir_sibling`; foreign-install check `mur-common/src/mcp_first_party.rs` — `foreign_mur_install` |
 | Pin status classification | `mur-core/src/cmd/agent_mcp_pin.rs` — `binary_status` |
 | Vendoring + signature audit + provenance | `mur-core/src/cmd/agent_mcp_vendor.rs` |
 | Deep audit | `mur-core/src/cmd/agent_mcp_deep_audit.rs` |
