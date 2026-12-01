@@ -504,6 +504,36 @@ fn self_delegating_fleet_is_rejected() {
     .unwrap();
     let rec = record(f.home(), "fleet-council-1").unwrap();
     assert_eq!(rec.status, FleetDispatchStatus::Rejected);
+    let reason = rec.reason.unwrap();
+    assert!(reason.contains("self-delegation"), "{reason}");
+    assert!(
+        reason.contains("'mur'"),
+        "the refusal names the requester: {reason}"
+    );
+}
+
+#[test]
+fn self_delegating_fleet_is_rejected_when_member_case_differs() {
+    let f = fixture("council");
+    let agent = f.home().join("agents/mur");
+    std::fs::create_dir_all(&agent).unwrap();
+    std::fs::write(agent.join("profile.yaml"), "name: mur\n").unwrap();
+    std::fs::write(
+        f.home().join("fleets/council/fleet.yaml"),
+        "name: council\nrouter: orchestrator\ngoal: g\nchannel_id: fleet-council\nmembers: [Mur, b]\n",
+    )
+    .unwrap();
+    let req = FleetDispatchRequest::create(dispatch("council", 1), &f.requester, 0, Utc::now());
+    drop_request(f.home(), &req);
+    sweep(
+        f.home(),
+        &f.home().join(FLEET_DISPATCH_REQUEST_DIR),
+        &cfg(f.home()),
+        Path::new("/nonexistent/mur"),
+    )
+    .unwrap();
+    let rec = record(f.home(), "fleet-council-1").unwrap();
+    assert_eq!(rec.status, FleetDispatchStatus::Rejected);
     assert!(rec.reason.unwrap().contains("self-delegation"));
 }
 

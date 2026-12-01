@@ -35,7 +35,7 @@ mod gate;
 mod messages;
 
 pub use gate::live_run_id;
-pub use gate::{allowed, enabled_in, runs_locally, runs_locally_among};
+pub use gate::{allowed, enabled_in, lists_requester_among, runs_locally, runs_locally_among};
 pub(crate) use messages::spawn_error_message;
 use messages::unreadable_config_message;
 
@@ -189,11 +189,10 @@ cost_usd) and by `mur fleet stop`."
         // already inside this tool call waiting for it. Seen live — fleet
         // `develop-rust` listed `mur` among six members and the concierge was
         // delegated its own goal (channel seq 106, 2026-09-09).
-        if parsed
-            .members
-            .iter()
-            .any(|m| m.eq_ignore_ascii_case(&self.agent_name))
-        {
+        // One listing for both identity checks below (self-delegation and
+        // `runs_locally`), so they judge the run against the same snapshot.
+        let agent_names = mur_common::agent_name::agent_dir_names(&self.mur_home);
+        if lists_requester_among(&agent_names, &parsed.members, &self.agent_name) {
             return Err(ToolError::Execution(format!(
                 "fleet '{fleet}' lists '{}' — the agent triggering this run — as a member, so the \
                  run would delegate the same goal back to itself. Ask the user to drop that \
@@ -223,7 +222,7 @@ cost_usd) and by `mur fleet stop`."
         // this agent is both, ask the daemon — outside every sandbox — to
         // launch it instead.
         let router = parsed.router_or_concierge();
-        if !runs_locally(&self.mur_home, &self.agent_name, router) {
+        if !runs_locally_among(&agent_names, &self.agent_name, router) {
             let dispatch = mur_track::fleet_dispatch_request::FleetDispatch {
                 requested_by: self.agent_name.clone(),
                 fleet: fleet.clone(),
