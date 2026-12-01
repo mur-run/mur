@@ -35,12 +35,12 @@ fn all_four_readers_agree_on_whether_a_response_closed_the_request() {
         (human(), "policy", false),
         (agent(), "auto", false),
         (agent(), "policy", false),
-        // an agent never closes a human prompt, whatever surface it claims;
-        // System and Human close on the human surfaces
-        (ChannelActor::System, "cli", true),
-        (ChannelActor::System, "hub", true),
-        (ChannelActor::System, "ios", true),
-        (ChannelActor::System, "mcp", true),
+        // only a Human closes on a human surface: the gate's authority check
+        // rejects every other actor, and an agent never stands in for a person
+        (ChannelActor::System, "cli", false),
+        (ChannelActor::System, "hub", false),
+        (ChannelActor::System, "ios", false),
+        (ChannelActor::System, "mcp", false),
         (agent(), "cli", false),
         (agent(), "hub", false),
         (agent(), "ios", false),

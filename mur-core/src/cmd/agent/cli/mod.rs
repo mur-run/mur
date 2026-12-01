@@ -34,6 +34,8 @@ mod events;
 mod failure;
 mod fleet_rail;
 mod follow;
+#[cfg(test)]
+mod follow_hitl_tests;
 mod footer;
 mod handover;
 mod hitl;

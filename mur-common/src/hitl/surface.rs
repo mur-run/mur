@@ -57,8 +57,10 @@ pub fn is_human_surface(surface: &str) -> bool {
 /// gate writes that record itself and settles the call without waiting. The
 /// gate's wait loop ignores those surfaces from anyone, so the same surface
 /// under another actor is a response the gate never honours, and the request
-/// it names is still open. An `Agent` actor never closes a request: it cannot
-/// stand in for a human by claiming a human surface.
+/// it names is still open. A human surface counts only under
+/// [`ChannelActor::Human`]: the wait loop's authority check rejects every
+/// other actor, `System` included. An `Agent` actor never closes a request:
+/// it cannot stand in for a human by claiming a human surface.
 ///
 /// `actor` is the writer's own claim, so this is a display-side inference for
 /// pure readers (index, `pending`, fleet rail, follow), not an authorization
@@ -68,9 +70,8 @@ pub fn closes_request(actor: &ChannelActor, surface: &str) -> bool {
         // An agent never answers a human prompt, whatever surface it claims.
         ChannelActor::Agent { .. } => false,
         ChannelActor::Human { .. } => is_human_surface(surface),
-        ChannelActor::System => {
-            is_human_surface(surface) || surface == AUTO_SURFACE || surface == POLICY_SURFACE
-        }
+        // The gate's own automatic grant; it never writes a human surface.
+        ChannelActor::System => surface == AUTO_SURFACE || surface == POLICY_SURFACE,
     }
 }
 
@@ -113,10 +114,10 @@ mod tests {
     fn closes_request_branches_on_actor() {
         const CASES: &[(&str, bool, bool, bool)] = &[
             // surface, system, human, agent
-            ("cli", true, true, false),
-            ("hub", true, true, false),
-            ("ios", true, true, false),
-            ("mcp", true, true, false),
+            ("cli", false, true, false),
+            ("hub", false, true, false),
+            ("ios", false, true, false),
+            ("mcp", false, true, false),
             ("auto", true, false, false),
             ("policy", true, false, false),
             ("reviewer", false, false, false),

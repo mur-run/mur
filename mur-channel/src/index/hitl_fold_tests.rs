@@ -103,10 +103,10 @@ fn pending_after(actor: ChannelActor, surface: &str) -> bool {
 fn fold_hitl_agrees_with_closes_request_for_every_actor_and_surface() {
     // (surface, closes for Human, closes for System). An Agent never closes.
     const CASES: &[(&str, bool, bool)] = &[
-        (CLI_SURFACE, true, true),
-        (HUB_SURFACE, true, true),
-        (IOS_SURFACE, true, true),
-        (MCP_SURFACE, true, true),
+        (CLI_SURFACE, true, false),
+        (HUB_SURFACE, true, false),
+        (IOS_SURFACE, true, false),
+        (MCP_SURFACE, true, false),
         (AUTO_SURFACE, false, true),
         (POLICY_SURFACE, false, true),
         (REVIEWER_SURFACE, false, false),
