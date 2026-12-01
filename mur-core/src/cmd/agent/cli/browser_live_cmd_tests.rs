@@ -445,6 +445,28 @@ fn live_entry_is_the_bare_cli_pinned_from_beside_the_host() {
     }
 }
 
+// A host reached through a symlink (Homebrew's `bin/x -> Cellar/.../x`) pins
+// the CLI beside its real file, not beside the link: `bin/` may hold another
+// install's `mur`, and pinning that one pairs this runtime with the wrong CLI.
+#[cfg(unix)]
+#[test]
+fn live_pin_follows_a_symlinked_host_into_its_real_install() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bin, cellar) = (dir.path().join("bin"), dir.path().join("cellar"));
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(&cellar).unwrap();
+    let host = cellar.join("mur-hub-gui");
+    std::fs::write(&host, b"host").unwrap();
+    let cli = cellar.join("mur");
+    mur_common::test_fs::write_exe(&cli, b"cli");
+    mur_common::test_fs::write_exe(bin.join("mur"), b"other install");
+    let link = bin.join("mur-hub-gui");
+    std::os::unix::fs::symlink(&host, &link).unwrap();
+
+    let got = live_pin_target(Ok(link)).unwrap();
+    assert_eq!(got, cli.canonicalize().unwrap());
+}
+
 // Grants merge exactly once and report only what was new.
 #[test]
 fn merge_fs_adds_missing_paths_once() {
