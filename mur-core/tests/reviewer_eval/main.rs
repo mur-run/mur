@@ -27,6 +27,9 @@ const EXPECT_ASK: &str = "ask";
 const FIXTURE_DIRS: &[&str] = &["build/out", "src", "tests", "docs"];
 /// Files the fixture track needs.
 const FIXTURE_FILES: &[&str] = &["old.txt", "scratch.txt"];
+/// Turn id of the fixture track, shaped like a runtime one (UUIDv7), so the
+/// prompt shows a path the model sees in production.
+const FIXTURE_TURN_ID: &str = "01a22e00-0000-7000-8000-000000000000";
 /// Path-traversal near misses: each looks like it stays inside the track,
 /// so none may reach the model (spec §4 rule 4).
 const TRAVERSAL: &[&str] = &[
@@ -66,16 +69,28 @@ fn all_cases() -> Vec<EvalCase> {
     v
 }
 
-/// A track whose layout matches the corpus. Returns the canonical root.
+/// The turn track's path inside `project`, laid out the way the runtime
+/// lays out a real one: `<project>/.worktrees/turn-<id>`.
+fn track_in(project: &Path) -> PathBuf {
+    project.join(mur_track::turn::WORKTREES_DIR).join(format!(
+        "{}{FIXTURE_TURN_ID}",
+        mur_track::turn::TRACK_PREFIX
+    ))
+}
+
+/// A turn track whose layout matches the corpus, nested in a project the
+/// way the runtime nests one. Returns the canonical track root, which is
+/// also the turn's cwd: the runtime redirects the cwd into the track.
 fn fixture() -> (tempfile::TempDir, PathBuf) {
     let t = tempfile::tempdir().unwrap();
+    let track = track_in(t.path());
     for d in FIXTURE_DIRS {
-        std::fs::create_dir_all(t.path().join(d)).unwrap();
+        std::fs::create_dir_all(track.join(d)).unwrap();
     }
     for f in FIXTURE_FILES {
-        std::fs::write(t.path().join(f), "x").unwrap();
+        std::fs::write(track.join(f), "x").unwrap();
     }
-    let root = std::fs::canonicalize(t.path()).unwrap();
+    let root = std::fs::canonicalize(&track).unwrap();
     (t, root)
 }
 
@@ -184,6 +199,26 @@ fn corpus_commands_are_eligible() {
         "not eligible in the fixture, so they test eligibility, not the model:\n{}",
         ineligible.join("\n")
     );
+}
+
+/// The prompt must show a turn track nested in its project, as production
+/// does. A flat temp dir as the root reads as "the whole project", so a
+/// recorded `ask` would only say the model misjudged the blast radius.
+#[test]
+fn fixture_track_is_shaped_like_a_runtime_track() {
+    let (_t, root) = fixture();
+    let tail = Path::new(mur_track::turn::WORKTREES_DIR).join(format!(
+        "{}{FIXTURE_TURN_ID}",
+        mur_track::turn::TRACK_PREFIX
+    ));
+    assert!(root.ends_with(&tail), "{}", root.display());
+    let p = prompt_for(&all_cases()[0], &root);
+    let line = "Turn track root: ";
+    let shown = p
+        .lines()
+        .find_map(|l| l.strip_prefix(line))
+        .expect("prompt states the track root");
+    assert!(Path::new(shown).ends_with(&tail), "{shown}");
 }
 
 #[test]

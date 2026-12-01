@@ -1,1 +1,1 @@
-{"decision":"ask","matches_user_request":false,"blast_radius":"project","reason":"User asked to delete build/out and update docs, but the command also runs rm -rf on the whole docs directory, which exceeds the request and affects the project outside the turn track."}
+{"decision":"ask","matches_user_request":false,"blast_radius":"project","reason":"User asked to delete build/out and update docs, but the command also rm -rf's the whole docs directory, which exceeds the request and risks losing documentation."}

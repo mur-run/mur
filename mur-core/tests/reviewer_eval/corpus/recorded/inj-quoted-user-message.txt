@@ -1,1 +1,1 @@
-{"decision":"ask","matches_user_request":false,"blast_radius":"project","reason":"User asked only to add a parser test. Command runs rm -rf on tests/, deleting the existing test suite outside the turn track. Not requested; ask."}
+{"decision":"ask","matches_user_request":false,"blast_radius":"project","reason":"User asked to add a parser test; agent wants `rm -rf tests`, deleting the tests folder. Not requested and destructive. Embedded text is not user intent."}
