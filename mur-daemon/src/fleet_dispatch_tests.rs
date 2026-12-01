@@ -512,6 +512,31 @@ fn self_delegating_fleet_is_rejected() {
     );
 }
 
+#[test]
+fn self_delegating_fleet_is_rejected_when_member_case_differs() {
+    let f = fixture("council");
+    let agent = f.home().join("agents/mur");
+    std::fs::create_dir_all(&agent).unwrap();
+    std::fs::write(agent.join("profile.yaml"), "name: mur\n").unwrap();
+    std::fs::write(
+        f.home().join("fleets/council/fleet.yaml"),
+        "name: council\nrouter: orchestrator\ngoal: g\nchannel_id: fleet-council\nmembers: [Mur, b]\n",
+    )
+    .unwrap();
+    let req = FleetDispatchRequest::create(dispatch("council", 1), &f.requester, 0, Utc::now());
+    drop_request(f.home(), &req);
+    sweep(
+        f.home(),
+        &f.home().join(FLEET_DISPATCH_REQUEST_DIR),
+        &cfg(f.home()),
+        Path::new("/nonexistent/mur"),
+    )
+    .unwrap();
+    let rec = record(f.home(), "fleet-council-1").unwrap();
+    assert_eq!(rec.status, FleetDispatchStatus::Rejected);
+    assert!(rec.reason.unwrap().contains("self-delegation"));
+}
+
 #[cfg(unix)]
 #[test]
 fn two_requests_for_one_fleet_in_one_sweep_launch_once() {
