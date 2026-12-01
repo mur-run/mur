@@ -137,6 +137,7 @@ pub fn install_dir_of(exe: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_fs::write_exe;
 
     /// #2668 review (a): only the executable's own name counts. `command` is
     /// a single path (arguments live in `args`), so a directory that merely
@@ -175,15 +176,6 @@ mod tests {
             "mur-mcp-server",
         ] {
             assert!(!is_hub_gui_command(c), "{c}");
-        }
-    }
-
-    fn write_exe(p: impl AsRef<std::path::Path>, body: &[u8]) {
-        std::fs::write(p.as_ref(), body).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(p.as_ref(), std::fs::Permissions::from_mode(0o755)).unwrap();
         }
     }
 

@@ -24,28 +24,10 @@ use mur_common::canonical;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
-/// Resolve `command` to an absolute path on disk.
-///
-/// - If `command` is already absolute, canonicalise it (resolves
-///   symlinks).
-/// - Otherwise consult `PATH`. Returns the first match found.
-///
-/// Returns an error if the binary can't be located. Used by both
-/// install-time hashing and startup verification so a bare `command`
-/// like "mcp-weather" stays consistent across the two passes — including
-/// the PATH they are resolved against, which is the augmented one on both
-/// sides (see [`mur_common::exec::resolve_command`]).
-#[cfg(test)]
-pub fn resolve_command(command: &str) -> Result<PathBuf> {
-    // Single source of truth in mur-common so install-time pinning and the
-    // runtime startup verification (B0 rules 6 & 11) resolve identically.
-    mur_common::exec::resolve_command(command)
-}
-
-/// The file the runtime will exec for an MCP `command`: [`resolve_command`]
+/// The file the runtime will exec for an MCP `command`: [`mur_common::exec::resolve_command`]
 /// plus the redirect of `mur-mcp-server` to MUR's bundled copy
 /// ([`mur_common::exec::resolve_mcp_launch_in`]). Install-time pinning and
-/// the spawn grant must use this, not [`resolve_command`] — hashing and
+/// the spawn grant must use this, not [`mur_common::exec::resolve_command`] — hashing and
 /// granting the PATH copy while the runtime execs the bundled one passed the
 /// probe and left the restarted agent with EPERM and 0 tools (#1984).
 pub fn resolve_mcp_launch(command: &str) -> Result<PathBuf> {

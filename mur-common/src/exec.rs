@@ -252,7 +252,8 @@ pub fn install_dir_sibling(install_dir: Option<&Path>, command: &str) -> Option<
         .and_then(|p| p.canonicalize().ok())
 }
 
-/// A regular file the current user could exec; on non-unix, any file.
+/// A regular file with any execute bit set (owner, group or other — not
+/// checked against the current user); on non-unix, any regular file.
 fn is_executable_file(p: &Path) -> bool {
     let Ok(meta) = p.metadata() else { return false };
     if !meta.is_file() {
@@ -338,6 +339,7 @@ pub fn augmented_path_var() -> std::ffi::OsString {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_fs::write_exe;
 
     #[test]
     fn interpreter_commands_are_recognised_including_paths_and_args() {
@@ -506,15 +508,6 @@ mod tests {
         );
     }
 
-    fn write_exe(p: &std::path::Path) {
-        std::fs::write(p, b"x").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-    }
-
     /// A non-executable `mur-*` beside the runtime must not shadow a working PATH copy.
     #[cfg(unix)]
     #[test]
@@ -524,7 +517,7 @@ mod tests {
         let bundled = install.path().join("no-such-bundled").join(MCP_SERVER_BIN);
         let var = std::env::join_paths([other.path()]).unwrap();
         std::fs::write(install.path().join("mur"), b"x").unwrap(); // mode 0644
-        write_exe(&other.path().join("mur"));
+        write_exe(other.path().join("mur"), b"x");
         let got = resolve_mcp_launch_with(&bundled, Some(install.path()), &var, "mur").unwrap();
         assert_eq!(got, other.path().join("mur").canonicalize().unwrap());
     }
@@ -538,8 +531,8 @@ mod tests {
         let bundled = install.path().join("no-such-bundled").join(MCP_SERVER_BIN);
         let var = std::env::join_paths([other.path()]).unwrap();
         for name in ["mur", "mur-research-gateway", "some-mcp", "mur-hub-gui"] {
-            write_exe(&install.path().join(name));
-            write_exe(&other.path().join(name));
+            write_exe(install.path().join(name), b"x");
+            write_exe(other.path().join(name), b"x");
         }
         let here = |n: &str| install.path().join(n).canonicalize().unwrap();
         let there = |n: &str| other.path().join(n).canonicalize().unwrap();

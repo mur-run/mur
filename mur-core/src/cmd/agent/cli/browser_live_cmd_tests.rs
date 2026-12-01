@@ -433,13 +433,13 @@ fn live_entry_is_the_bare_cli_pinned_from_beside_the_host() {
     assert_eq!(LIVE_COMMAND, "mur");
     let dir = tempfile::tempdir().unwrap();
     let cli = dir.path().join("mur");
-    std::fs::write(&cli, b"cli").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    mur_common::test_fs::write_exe(&cli, b"cli");
     for host in ["mur-hub-gui", "murmur", "mur"] {
+        // The install dir comes from the canonical exe, so the host must exist
+        // — as `current_exe()` always does.
+        if !dir.path().join(host).exists() {
+            std::fs::write(dir.path().join(host), b"host").unwrap();
+        }
         let got = live_pin_target(Ok(dir.path().join(host))).unwrap();
         assert_eq!(got, cli.canonicalize().unwrap(), "{host}");
     }
