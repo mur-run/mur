@@ -723,6 +723,12 @@ fn a_late_hitl_request_does_not_reopen_a_newer_response() {
     let idx = ChannelIndex::open(tmp.path()).unwrap();
     idx.upsert(&ch("c1", ChannelState::Working)).unwrap();
     let mut resp = msg(1, "");
+    // A human answers on `cli`; an agent-written `cli` response never closes
+    // a gate, so leaving `msg`'s Agent actor here would test nothing.
+    resp.actor = ChannelActor::Human {
+        name: "me".into(),
+        key: None,
+    };
     resp.kind = EventKind::HitlResponse;
     resp.payload = serde_json::json!({
         "hitl_id": "g1", "action_hash": "hash-g1", "allow": true, "surface": "cli",

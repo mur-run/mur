@@ -86,10 +86,10 @@ const MIGRATION_DDL: &[&str] = &[
     // surfaces settled a gate has `responded` set by reviewer / shadow /
     // unknown responses the gate ignores. Owes one rebuild. Never read.
     "ALTER TABLE channels ADD COLUMN hitl_closing_surface_fix_applied INTEGER NOT NULL DEFAULT 1",
-    // Marker-only, same mechanism: a DB folded while `auto` / `policy`
-    // closed a request whoever wrote it has `responded` set by responses the
-    // gate never honours (only its own `System` record settles). Owes one
-    // rebuild. Never read.
+    // Marker-only, same mechanism: a DB folded before `closes_request`
+    // branched on the actor has `responded` set by responses the gate never
+    // honours — `auto` / `policy` from anyone but the gate's own `System`,
+    // and any surface written by an `Agent`. Owes one rebuild. Never read.
     "ALTER TABLE channels ADD COLUMN hitl_closing_actor_fix_applied INTEGER NOT NULL DEFAULT 1",
 ];
 
@@ -716,6 +716,8 @@ impl ChannelIndex {
 
 #[cfg(test)]
 mod by_ordinal_tests;
+#[cfg(test)]
+mod hitl_fold_tests;
 mod pending;
 #[cfg(test)]
 mod pending_tests;
