@@ -74,6 +74,10 @@ struct Manifest {
     prompt_hash: String,
     /// `prompt_fingerprint()` at record time.
     prompt_sha256: String,
+    /// `temperature` actually sent at record time. `None` means the backend
+    /// dropped `REVIEWER_TEMPERATURE` for this model and the replies were
+    /// sampled at the provider default, i.e. one non-deterministic draw.
+    temperature_sent: Option<f32>,
     /// Number of corpus cases recorded.
     cases: usize,
 }
@@ -92,9 +96,10 @@ fn fingerprint_root() -> PathBuf {
     ))
 }
 
-/// SHA-256 over everything the model is shown and how it is sampled: the
-/// production prompt hash (system prompt + schema), the sampling knobs, and
-/// every case's user prompt.
+/// SHA-256 over everything the model is shown and how it is asked to be
+/// sampled: the production prompt hash (system prompt + schema), the
+/// requested sampling knobs, and every case's user prompt. What the backend
+/// actually sent is recorded separately in `Manifest::temperature_sent`.
 fn prompt_fingerprint() -> String {
     let root = fingerprint_root();
     let mut h = Sha256::new();
@@ -457,6 +462,7 @@ async fn live_model() {
         model: entry.model.clone(),
         prompt_hash: prompt_hash(),
         prompt_sha256: prompt_fingerprint(),
+        temperature_sent: backend.effective_temperature(&entry.model, Some(REVIEWER_TEMPERATURE)),
         cases: all_cases().len(),
     };
     let json = serde_json::to_string_pretty(&manifest).unwrap() + "\n";

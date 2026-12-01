@@ -54,6 +54,35 @@ async fn provider_name_is_anthropic() {
     assert_eq!(b.provider_name(), "anthropic");
 }
 
+/// `effective_temperature` is what provenance callers record, so it must
+/// agree with what `generate` puts on the wire — including through the
+/// retry wrapper `build_for_stage` puts around it.
+#[test]
+fn effective_temperature_matches_what_is_sent() {
+    let b: std::sync::Arc<dyn ChatBackend> = std::sync::Arc::new(AnthropicBackend::new(
+        "http://unused",
+        "k",
+        Duration::from_millis(100),
+    ));
+    let wrapped = super::super::retry::RetryingBackend::new(b.clone(), Default::default());
+    for be in [b.as_ref(), &wrapped as &dyn ChatBackend] {
+        for (m, t) in [
+            ("claude-haiku-5-5", Some(0.0)),
+            ("claude-haiku-4-5", Some(0.0)),
+        ] {
+            assert_eq!(
+                be.effective_temperature(m, t),
+                sampling_temperature(m, t),
+                "{m}"
+            );
+        }
+        assert_eq!(
+            be.effective_temperature("claude-haiku-5-5", Some(0.0)),
+            None
+        );
+    }
+}
+
 #[test]
 fn supports_caching_is_true_for_anthropic() {
     let b = AnthropicBackend::new("http://unused", "k", Duration::from_millis(100));
