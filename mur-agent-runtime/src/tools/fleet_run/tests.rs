@@ -111,7 +111,6 @@ fn a_case_variant_that_is_another_agent_does_not_run_locally() {
     }
 }
 
-/// The on-disk wrapper reads the same listing the writer does.
 /// #2677: the self-delegation guard decides by agent identity. `Mur` is the
 /// requester `mur` when `mur` is the only case variant, a different agent when
 /// both directories exist, and never matched without a listing.
@@ -132,6 +131,7 @@ fn lists_requester_compares_agent_identity() {
     assert!(!lists_requester_among(&one, &members(&["qa"]), "mur"));
 }
 
+/// The on-disk wrapper reads the same listing the writer does.
 #[test]
 fn runs_locally_reads_the_agents_listing() {
     let tmp = tempfile::tempdir().unwrap();

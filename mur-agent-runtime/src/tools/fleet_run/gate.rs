@@ -76,16 +76,16 @@ pub fn runs_locally_among(names: &[String], requester: &str, router: &str) -> bo
 /// The self-delegation guard: a fleet listing its own trigger agent would
 /// delegate the goal back to the caller already waiting on it. Same identity
 /// rule as [`runs_locally`], so `Mur` and `mur` count as one agent only when
-/// they resolve to the same directory under `mur_home` (#2677).
-pub fn lists_requester(mur_home: &std::path::Path, members: &[String], requester: &str) -> bool {
-    lists_requester_among(
-        &mur_common::agent_name::agent_dir_names(mur_home),
-        members,
-        requester,
-    )
-}
-
-/// [`lists_requester`] against an already-listed set of agent directory names.
+/// they resolve to the same directory in `names` (#2677).
+///
+/// `names` is [`mur_common::agent_name::agent_dir_names`], which is empty
+/// when `agents/` cannot be listed. Then only an identical spelling matches:
+/// a member spelled `Mur` no longer stops `mur`. That relies on the listing
+/// being readable wherever this runs. The daemon runs unsandboxed; a sealed
+/// runtime gets `agents/` as a whole-tree read grant on every backend
+/// (`sandbox::policy::build`, the peer public-key grant), and macOS reads are
+/// allow-default. [`runs_locally`] already depends on the same listing.
+/// Callers list once and pass the result to both predicates.
 pub fn lists_requester_among(names: &[String], members: &[String], requester: &str) -> bool {
     members
         .iter()

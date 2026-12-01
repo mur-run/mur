@@ -504,7 +504,12 @@ fn self_delegating_fleet_is_rejected() {
     .unwrap();
     let rec = record(f.home(), "fleet-council-1").unwrap();
     assert_eq!(rec.status, FleetDispatchStatus::Rejected);
-    assert!(rec.reason.unwrap().contains("self-delegation"));
+    let reason = rec.reason.unwrap();
+    assert!(reason.contains("self-delegation"), "{reason}");
+    assert!(
+        reason.contains("'mur'"),
+        "the refusal names the requester: {reason}"
+    );
 }
 
 #[cfg(unix)]

@@ -222,21 +222,28 @@ fn authorize_and_launch(
         anyhow::ensure!(Path::new(dir).is_absolute(), "cwd must be absolute");
     }
     let fleet = mur_core::cmd::fleet::store::load_fleet(mur_dir, &d.fleet)?;
+    // One listing for both identity checks, as in the runtime.
+    let agent_names = mur_common::agent_name::agent_dir_names(mur_dir);
     anyhow::ensure!(
-        !mur_agent_runtime::tools::fleet_run::lists_requester(
-            mur_dir,
+        !mur_agent_runtime::tools::fleet_run::lists_requester_among(
+            &agent_names,
             &fleet.members,
             &d.requested_by
         ),
-        "fleet '{}' lists the requesting agent as a member (self-delegation)",
-        d.fleet
+        "fleet '{}' lists the requesting agent '{}' as a member (self-delegation)",
+        d.fleet,
+        d.requested_by
     );
     let router = fleet.router_or_concierge().to_string();
     // A run the requester's own child can sign in full uses the runtime's
     // local handoff and has no business here. Decided by the same predicate
     // the runtime uses, so the two sides cannot disagree about a run.
     anyhow::ensure!(
-        !mur_agent_runtime::tools::fleet_run::runs_locally(mur_dir, &d.requested_by, &router),
+        !mur_agent_runtime::tools::fleet_run::runs_locally_among(
+            &agent_names,
+            &d.requested_by,
+            &router
+        ),
         "fleet '{}' is routed by the requester itself; dispatch it locally",
         d.fleet
     );
