@@ -248,8 +248,25 @@ pub fn install_dir_sibling(install_dir: Option<&Path>, command: &str) -> Option<
     names
         .iter()
         .map(|n| dir.join(n))
-        .find(|p| p.is_file())
+        .find(|p| is_executable_file(p))
         .and_then(|p| p.canonicalize().ok())
+}
+
+/// A regular file the current user could exec; on non-unix, any file.
+fn is_executable_file(p: &Path) -> bool {
+    let Ok(meta) = p.metadata() else { return false };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
 }
 
 /// [`resolve_command`] against an explicit PATH value instead of the ambient
@@ -489,6 +506,29 @@ mod tests {
         );
     }
 
+    fn write_exe(p: &std::path::Path) {
+        std::fs::write(p, b"x").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    /// A non-executable `mur-*` beside the runtime must not shadow a working PATH copy.
+    #[cfg(unix)]
+    #[test]
+    fn a_non_executable_install_sibling_is_not_picked() {
+        let install = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let bundled = install.path().join("no-such-bundled").join(MCP_SERVER_BIN);
+        let var = std::env::join_paths([other.path()]).unwrap();
+        std::fs::write(install.path().join("mur"), b"x").unwrap(); // mode 0644
+        write_exe(&other.path().join("mur"));
+        let got = resolve_mcp_launch_with(&bundled, Some(install.path()), &var, "mur").unwrap();
+        assert_eq!(got, other.path().join("mur").canonicalize().unwrap());
+    }
+
     /// #2673: a bare MUR name runs the runtime's own install, ahead of a PATH
     /// copy from another install; strangers and paths are left to PATH.
     #[test]
@@ -498,8 +538,8 @@ mod tests {
         let bundled = install.path().join("no-such-bundled").join(MCP_SERVER_BIN);
         let var = std::env::join_paths([other.path()]).unwrap();
         for name in ["mur", "mur-research-gateway", "some-mcp", "mur-hub-gui"] {
-            std::fs::write(install.path().join(name), b"x").unwrap();
-            std::fs::write(other.path().join(name), b"x").unwrap();
+            write_exe(&install.path().join(name));
+            write_exe(&other.path().join(name));
         }
         let here = |n: &str| install.path().join(n).canonicalize().unwrap();
         let there = |n: &str| other.path().join(n).canonicalize().unwrap();

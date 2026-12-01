@@ -487,7 +487,8 @@ fn report_mcp_pins(mur_dir: &std::path::Path) {
                 .map(|foreign| (dir, foreign))
             }) {
                 problems.push(foreign_install_problem(&agent, &entry.name, &foreign, dir));
-                continue;
+                // No `continue`: the pin check below still reports a binary
+                // that is already broken, not just one that will break.
             }
             match binary_status(entry) {
                 InspectStatus::Clean => {}
