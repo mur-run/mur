@@ -1356,6 +1356,9 @@ Agent** wizard offers the same catalog as a source.
   itself when MUR upgrades, and interpreter-launched servers (`npx …`, `python
   -m …`) are reported as unprotected rather than enforced — hashing the
   interpreter breaks on unrelated runtime upgrades without covering what it runs.
+  With both the CLI and the Hub app installed, `mur doctor` also warns about an
+  entry pinned to the *other* install's `mur` by absolute path — it breaks the
+  day that install updates; the bare name resolves to each runtime's own copy.
 - **A reminder that actually fires** — ask an agent to remind you at ten
   tomorrow and it used to write a note in a list with no clock, which expired
   quietly three weeks later. An agent cannot create its own schedule — its
