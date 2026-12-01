@@ -203,10 +203,12 @@ pub struct Dispatcher {
 }
 
 /// What the dispatcher needs to check an owner-method proof: the name the
-/// proof is bound to and the home token it is keyed with.
+/// proof is bound to, the home token it is keyed with, and the proofs already
+/// spent, so each is good for one call (#2498).
 struct OwnerGate {
     agent: String,
     authority: crate::hitl::authority::ApprovalAuthority,
+    seen: mur_common::owner_call::SeenProofs,
 }
 
 impl Default for Dispatcher {
@@ -234,6 +236,7 @@ impl Dispatcher {
         self.owner_gate = Some(OwnerGate {
             agent: agent.to_string(),
             authority,
+            seen: Default::default(),
         });
         self
     }
@@ -276,13 +279,23 @@ impl Dispatcher {
                  check the agent log, then restart the agent",
             );
         }
-        match presented.as_ref().and_then(Value::as_str) {
-            Some(p) if gate.authority.verify_owner(&gate.agent, method, p) => Ok(()),
-            Some(_) => deny("the owner proof does not match this MUR home"),
-            None => deny(
+        let Some(p) = presented.as_ref().and_then(Value::as_str) else {
+            return deny(
                 "no owner proof; call it from the Hub or the `mur` CLI \
                  running as the same user and MUR_HOME",
-            ),
+            );
+        };
+        // The proof covers the params as the handler will get them: with the
+        // proof already removed above, and `null` when none were sent.
+        let signed = params.clone().unwrap_or(Value::Null);
+        let now = mur_common::owner_call::now_secs();
+        match gate
+            .authority
+            .verify_owner(&gate.agent, method, &signed, p, now)
+        {
+            Ok(stamp) if gate.seen.admit(&stamp, now) => Ok(()),
+            Ok(_) => deny(&mur_common::owner_call::Refusal::Replayed.to_string()),
+            Err(why) => deny(&why.to_string()),
         }
     }
 

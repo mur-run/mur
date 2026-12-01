@@ -123,10 +123,13 @@ async fn owner_methods_need_the_owner_proof_from_any_socket_peer() {
             json!(-32011),
             "self_pid {self_pid}: {v}"
         );
-        let p = json!({
-            mur_common::owner_call::PARAM:
-                mur_common::owner_call::proof(TOKEN, "alice", "secret/set")
-        });
+        let mut p = json!({});
+        p[mur_common::owner_call::PARAM] = json!(mur_common::owner_call::mint(
+            TOKEN,
+            "alice",
+            "secret/set",
+            &json!({})
+        ));
         assert_eq!(
             call_with(&sock, "secret/set", p).await["result"],
             json!("pong")

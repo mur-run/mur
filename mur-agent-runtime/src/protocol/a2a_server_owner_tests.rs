@@ -4,7 +4,14 @@
 
 use super::*;
 use crate::hitl::authority::ApprovalAuthority;
-use mur_common::owner_call::{PARAM, proof};
+use mur_common::owner_call::{PARAM, mint};
+
+/// `params` with a fresh proof for `(token, agent, method)` over them.
+fn signed(token: &str, agent: &str, method: &str, params: Value) -> Value {
+    let mut p = params.clone();
+    p[PARAM] = json!(mint(token, agent, method, &params));
+    p
+}
 
 const TOKEN: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
 const AGENT: &str = "alice";
@@ -79,20 +86,91 @@ async fn conversation_methods_stay_open_to_peers() {
 #[tokio::test]
 async fn a_valid_proof_is_admitted_and_stripped_before_the_handler() {
     let d = dispatcher(sealed());
-    let p = json!({"name": "K", PARAM: proof(TOKEN, AGENT, "secret/set")});
+    let p = signed(TOKEN, AGENT, "secret/set", json!({"name": "K"}));
     let r = call(&d, "secret/set", p, &RequestContext::none()).await;
     assert_eq!(r.result, Some(json!({"name": "K"})), "{r:?}");
+}
+
+/// #2498: a captured `secret/set` proof cannot be re-aimed at another value.
+#[tokio::test]
+async fn a_proof_replayed_with_different_params_is_refused() {
+    let d = dispatcher(sealed());
+    let mut p = signed(
+        TOKEN,
+        AGENT,
+        "secret/set",
+        json!({"name": "K", "value": "v"}),
+    );
+    p["value"] = json!("attacker");
+    let r = call(&d, "secret/set", p, &RequestContext::none()).await;
+    assert!(denied(&r), "{r:?}");
+    assert!(
+        r.error
+            .unwrap()
+            .message
+            .contains("does not match this call")
+    );
+}
+
+/// #2498: the same proof, unchanged, is good for one call only.
+#[tokio::test]
+async fn a_proof_used_once_is_refused_the_second_time() {
+    let d = dispatcher(sealed());
+    let p = signed(TOKEN, AGENT, "tasks/cancel", json!({"id": "t"}));
+    let first = call(&d, "tasks/cancel", p.clone(), &RequestContext::none()).await;
+    assert_eq!(first.result, Some(json!({"id": "t"})), "{first:?}");
+    let again = call(&d, "tasks/cancel", p, &RequestContext::none()).await;
+    assert!(denied(&again), "{again:?}");
+    assert!(again.error.unwrap().message.contains("already used"));
+}
+
+/// #2498: a proof minted outside the window is refused, with the reason.
+#[tokio::test]
+async fn an_expired_proof_is_refused() {
+    use mur_common::owner_call::{
+        Stamp, now_secs,
+        proof::{WINDOW_SECS, proof},
+    };
+    let d = dispatcher(sealed());
+    let params = json!({"id": "t"});
+    let old = Stamp {
+        issued_at: now_secs() - WINDOW_SECS - 10,
+        nonce: [9; 16],
+    };
+    let mut p = params.clone();
+    p[PARAM] = json!(proof(TOKEN, AGENT, "tasks/cancel", &params, &old));
+    let r = call(&d, "tasks/cancel", p, &RequestContext::none()).await;
+    assert!(denied(&r), "{r:?}");
+    assert!(r.error.unwrap().message.contains("expired"));
+}
+
+/// A `mur` or Hub from before #2498 gets told to update, not a bare mismatch.
+#[tokio::test]
+async fn a_v1_proof_is_refused_as_outdated() {
+    let d = dispatcher(sealed());
+    let r = call(
+        &d,
+        "tasks/cancel",
+        json!({"id": "t", PARAM: "ab".repeat(32)}),
+        &RequestContext::none(),
+    )
+    .await;
+    assert!(denied(&r), "{r:?}");
+    assert!(r.error.unwrap().message.contains("old v1 format"));
 }
 
 #[tokio::test]
 async fn a_proof_for_another_agent_method_or_home_is_refused() {
     let d = dispatcher(sealed());
+    let at = |token: &str, agent: &str, method: &str| {
+        signed(token, agent, method, json!({}))[PARAM].clone()
+    };
     for bad in [
-        proof(TOKEN, "bob", "secret/set"),
-        proof(TOKEN, AGENT, "tasks/cancel"),
-        proof("ff", AGENT, "secret/set"),
-        TOKEN.to_string(),
-        String::new(),
+        at(TOKEN, "bob", "secret/set"),
+        at(TOKEN, AGENT, "tasks/cancel"),
+        at("ff", AGENT, "secret/set"),
+        json!(TOKEN),
+        json!(""),
     ] {
         let r = call(
             &d,
@@ -121,7 +199,7 @@ async fn stdio_is_the_owner_without_proof() {
 #[tokio::test]
 async fn no_token_or_no_gate_fails_closed_with_a_reason() {
     let tokenless = dispatcher(ApprovalAuthority::new(None, true));
-    let p = json!({ PARAM: proof(TOKEN, AGENT, "secret/set") });
+    let p = signed(TOKEN, AGENT, "secret/set", json!({}));
     let r = call(&tokenless, "secret/set", p.clone(), &RequestContext::none()).await;
     assert!(denied(&r));
     assert!(r.error.unwrap().message.contains("restart the agent"));
@@ -137,7 +215,7 @@ async fn no_token_or_no_gate_fails_closed_with_a_reason() {
 async fn an_unsealed_boot_still_honours_the_owner() {
     // The seal guards approvals; owner controls must not lock the user out.
     let d = dispatcher(ApprovalAuthority::new(Some(TOKEN.into()), false));
-    let p = json!({ PARAM: proof(TOKEN, AGENT, "tasks/cancel") });
+    let p = signed(TOKEN, AGENT, "tasks/cancel", json!({}));
     assert!(
         call(&d, "tasks/cancel", p, &RequestContext::none())
             .await

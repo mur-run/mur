@@ -344,6 +344,12 @@ On every supervisor startup, an expired `grace_expires_at` triggers `shred -u id
 
 ---
 
+### Owner-method proof (#2488, #2498)
+
+Owner methods (`mur_common::owner_call::OWNER_METHODS`: `secret/*`, `model/set`, `effort/set`, `memory/reload`, `tasks/*`, `turn/steer`, `hitl/*`) are served without proof only over stdio. Every socket caller attaches `owner_proof` = `v2.<issued_at>.<nonce>.<mac>`, where `mac` is HMAC-SHA256 under the home's approval token (in `secrets/`, which a sealed agent can neither read nor write) over the domain `mur-owner-call-v2`, the target agent, the method, the stamp, and the params with `owner_proof` removed (compact JSON, keys sorted at every depth). `owner_call::attach` in `a2a_dial` is the only sender, for both the CLI and the Hub; `Dispatcher::gate_owner` is the only check.
+
+What it guarantees: the token never leaves the home; a proof is valid only for that agent, method and exact params; only for `owner_call::proof::WINDOW_SECS` (60 s) after it was made (5 s future skew); and only once per runtime (`SeenProofs`, an in-memory nonce set pruned past the window). What it does not: the dialer still finds the socket through the target's own, agent-writable `running.lock`, so an agent can intercept an owner call meant for itself and forward it unchanged, once, inside the window — which is the call the owner made anyway. The seen-set is per process, so a restart inside the window forgets it; a stale proof still cannot be re-aimed at other params. v1 proofs (agent + method only) are refused with `-32011` and an "update the Hub and the `mur` CLI" reason; there is no v1 acceptance window. Peer identity from `running.lock` is #2497.
+
 ## Companion subsystem (Phase 1.1)
 
 The companion subsystem lives in `mur-agent-runtime/src/companion/`. It injects a relationship-keyed warm voice into the agent's `sys_prompt` and drives an opt-in proactive outbox. All state is stored under `~/.mur/agents/<name>/companion/` (`state.yaml`, `inbox/`, `content/`, `telemetry/`). The voice template chain is: embedded templates → `~/.mur/companion/templates/` (user-level overrides) → `~/.mur/agents/<name>/companion/voice.md` (ejected disk override).

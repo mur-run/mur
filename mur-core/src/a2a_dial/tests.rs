@@ -265,12 +265,22 @@ fn owner_methods_carry_a_proof_bound_to_the_agent_and_never_the_token() {
     let sent = req["params"][mur_common::owner_call::PARAM]
         .as_str()
         .expect("owner proof attached");
-    assert!(mur_common::owner_call::verify(
-        &token,
-        "alice",
-        "tasks/cancel",
-        sent
-    ));
+    // The proof covers the params the runtime sees once it strips the proof.
+    let mut bare = req["params"].clone();
+    bare.as_object_mut()
+        .unwrap()
+        .remove(mur_common::owner_call::PARAM);
+    assert!(
+        mur_common::owner_call::verify(
+            &token,
+            "alice",
+            "tasks/cancel",
+            &bare,
+            sent,
+            mur_common::owner_call::now_secs()
+        )
+        .is_ok()
+    );
     assert!(!req.to_string().contains(&token), "token must not travel");
 }
 

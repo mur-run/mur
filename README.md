@@ -1225,11 +1225,14 @@ Agent** wizard offers the same catalog as a source.
   `mur fleet stop` still cancels member turns when the router is a sealed
   agent. A refused call returns `-32011`. Upgrade the CLI, MUR Hub and the
   agents together: a CLI or Hub older than v2.103.0 sends no proof, so an
-  upgraded agent refuses its owner controls. Known limits:
+  upgraded agent refuses its owner controls. The proof covers the agent, the
+  method and the exact arguments, expires after 60 seconds, and is accepted
+  once, so an agent that intercepts one cannot reuse it or change what it does.
+  **Upgrade note:** agents now refuse the older proof format, so a CLI or Hub
+  older than this release gets "update the Hub and the `mur` CLI" until all
+  three are upgraded together. Known limit:
   [#2497](https://github.com/mur-run/mur/issues/2497) (a sibling agent can claim
-  another agent's submitter rights) and
-  [#2498](https://github.com/mur-run/mur/issues/2498) (a captured proof can be
-  replayed against the same agent and method).
+  another agent's submitter rights).
 - **Long work returns a handle; liveness is a heartbeat** — `fleet_run` and
   `parallel_jobs` answer `{run_id, status: dispatched}` within a second and
   you poll `mur_job_status <run_id>` (or `mur fleet status`); the result lands
