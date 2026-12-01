@@ -266,3 +266,5 @@ mod offered {
         assert!(!offered(Some(&LINUX), ToolPolicy::Deny));
     }
 }
+
+mod precheck_tests;

@@ -616,6 +616,18 @@ fn decide_read(
     Err((ReadRefusal::NoGrant, ""))
 }
 
+/// Whether the agent whose policy is `fs`/`chain` can read `canonical`: the
+/// bare [`decide_read`] decision for a caller that is NOT that agent (the
+/// `ask` pre-send check evaluates the recipient's policy). It never looks at
+/// a bound consult scope, which belongs to the turn this process is running.
+pub(crate) fn can_read(
+    fs: &FilesystemEntitlement,
+    canonical: &Path,
+    chain: &crate::sandbox::launch_chain::LaunchChain,
+) -> bool {
+    decide_read(fs, canonical, chain).is_ok()
+}
+
 /// Typed read gate: the same decision as [`check_read_entitlement`], for
 /// callers that must not see error text (the project-instructions loader).
 ///
