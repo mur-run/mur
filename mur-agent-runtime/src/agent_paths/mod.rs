@@ -43,6 +43,33 @@ pub fn agent_scratch_dir(agent_home: &Path) -> Result<PathBuf, AgentPathError> {
     Ok(mur_home.join(SCRATCH_ROOT).join(name))
 }
 
+/// `<mur_home>/shared/` for the agent at `agent_home`: the area every agent
+/// may read. Same `<mur_home>` derivation as [`agent_scratch_dir`].
+pub fn shared_root(agent_home: &Path) -> Result<PathBuf, AgentPathError> {
+    Ok(mur_common::paths::shared_dir(mur_home_of(agent_home)?))
+}
+
+/// `<mur_home>/shared/<agent>/` for the agent at `agent_home`: the only part
+/// of the shared area it may write. `None` for an agent without a usable
+/// identity — a home outside `<mur_home>/agents/<name>`, or a name that is
+/// not a valid agent name (it becomes a path segment). Such an agent gets the
+/// read grant only.
+pub fn agent_shared_dir(agent_home: &Path) -> Option<PathBuf> {
+    let mur_home = mur_home_of(agent_home).ok()?;
+    let name = agent_home.file_name()?.to_str()?;
+    mur_common::agent_name::validate_agent_name(name).ok()?;
+    Some(mur_common::paths::agent_shared_dir(mur_home, name))
+}
+
+/// `<mur_home>/agents/<agent>` → `<mur_home>`.
+fn mur_home_of(agent_home: &Path) -> Result<&Path, AgentPathError> {
+    agent_home
+        .parent()
+        .and_then(Path::parent)
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| AgentPathError::NoMurHome(agent_home.to_path_buf()))
+}
+
 /// Create `dir` (and its parent) and force both to `0700`, also when they
 /// already existed with a looser mode.
 ///

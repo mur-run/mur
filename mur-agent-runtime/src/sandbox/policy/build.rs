@@ -302,6 +302,30 @@ impl SandboxPolicy {
             }
         }
 
+        // Agent Shared Area: `<mur_home>/shared/<self>/` is writable and is
+        // created here, before the seal, so the grant sticks (this is the
+        // "runtime creates it at startup" step). The rest of `shared/` is
+        // read-only: allow-default on macOS, the `fs_read` grant on Linux. An
+        // agent with no valid name gets the read half only. Same helper as the
+        // file-tool gate (`tools::fs_policy::for_file_tools`) so the two
+        // cannot drift.
+        if let Some(mine) = crate::agent_paths::agent_shared_dir(agent_home) {
+            if let Err(e) = std::fs::create_dir_all(&mine) {
+                tracing::warn!(path = %mine.display(), %e, "shared dir not prepared");
+            }
+            if !fs_write.contains(&mine) {
+                fs_write.push(mine);
+            }
+        }
+        if let Ok(shared) = crate::agent_paths::shared_root(agent_home) {
+            // Created so a Landlock read rule has a path to attach to even
+            // for an agent that cannot write; best-effort like every grant.
+            let _ = std::fs::create_dir_all(&shared);
+            if !fs_read.contains(&shared) {
+                fs_read.push(shared);
+            }
+        }
+
         // `<mur_home>/tmp/<agent>` — the per-agent scratch dir children get
         // as `TMPDIR`. Path comes from `agent_paths` so this grant and the
         // file-tool gate (`tools::fs_policy::for_file_tools`) cannot drift.

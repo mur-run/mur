@@ -760,3 +760,27 @@ fn absent_identity_dir_gets_no_read_grant() {
     let policy = SandboxPolicy::from_entitlements(&minimal_entitlements(), &agent_home);
     assert!(!policy.fs_read.contains(&dir));
 }
+
+/// Agent Shared Area: `<mur_home>/shared/` is readable by every agent, and
+/// only `<mur_home>/shared/<self>/` is writable — created at startup, never
+/// widened to the root or a peer's subtree.
+#[test]
+fn the_shared_area_is_readable_but_only_the_own_subtree_is_writable() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mur_home = tmp.path();
+    let agent_home = mur_home.join("agents").join("w1");
+    std::fs::create_dir_all(&agent_home).unwrap();
+    let policy = SandboxPolicy::from_entitlements(&minimal_entitlements(), &agent_home);
+
+    let root = mur_common::paths::shared_dir(mur_home);
+    let mine = mur_common::paths::agent_shared_dir(mur_home, "w1");
+    assert!(policy.fs_read.contains(&root), "{:?}", policy.fs_read);
+    assert!(policy.fs_write.contains(&mine), "{:?}", policy.fs_write);
+    assert!(mine.is_dir(), "runtime creates shared/<self>/ at startup");
+    assert!(!policy.fs_write.contains(&root));
+    assert!(
+        !policy
+            .fs_write
+            .contains(&mur_common::paths::agent_shared_dir(mur_home, "w2"))
+    );
+}
