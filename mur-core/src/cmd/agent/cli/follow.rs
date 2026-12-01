@@ -172,9 +172,6 @@ fn log_len(store: &ChannelStore, id: &str) -> u64 {
         .unwrap_or(0)
 }
 
-/// One transcript line for a followed event: who acted, then a kind-specific
-/// body. A HITL gate carries the exact approve command — that is the whole
-/// point of watching, so it must not be one indirection away.
 /// The `hitl_id`s this log holds a `HitlRequest` for.
 fn requested_ids(evs: &[ChannelEvent]) -> HashSet<String> {
     evs.iter()
@@ -183,13 +180,18 @@ fn requested_ids(evs: &[ChannelEvent]) -> HashSet<String> {
         .collect()
 }
 
-/// One transcript line for `ev`, for a caller that has not read the rest of
-/// the log: a response the gate ignores is assumed to name an open request.
+/// `summarize_in` without the log: a response the gate ignores is assumed to
+/// name an open request. Test-only — every live caller has the log.
+#[cfg(test)]
 pub fn summarize(ev: &ChannelEvent, channel_id: &str) -> String {
     summarize_in(ev, channel_id, None)
 }
 
-/// [`summarize`], given the ids the log holds a request for. A response the
+/// One transcript line for a followed event: who acted, then a kind-specific
+/// body. A HITL gate carries the exact approve command — that is the whole
+/// point of watching, so it must not be one indirection away.
+///
+/// `requested` is the ids the log holds a request for. A response the
 /// gate ignores reads "still waiting" only when something here waits on it:
 /// the runtime records a person's chat-gate decision under the agent's own
 /// actor in a channel with no `HitlRequest` (`mur-agent-runtime/src/hitl/store.rs`).
@@ -304,13 +306,8 @@ fn field<'a>(ev: &'a ChannelEvent, keys: &[&str]) -> Option<&'a str> {
         .filter(|s| !s.is_empty())
 }
 
-/// One transcript line for a milestone-worthy event — `None` for everything
-/// else. Milestones are the transitions a user acts on or anchors to:
-/// delegation (turn start), a member's own completion summary (turn end), run
-/// outcomes, loop-guard notes, plus everything `summarize` already renders
-/// loudly (HITL, tool calls, artifacts). Working-state flips and human goal
-/// relays stay off the transcript — the rail carries "now"; the transcript
-/// keeps history.
+/// `milestone_in` without the log. Test-only — every live caller has the log.
+#[cfg(test)]
 pub fn milestone(
     ev: &ChannelEvent,
     channel_id: &str,
@@ -319,7 +316,15 @@ pub fn milestone(
     milestone_in(ev, channel_id, delegated_at, None)
 }
 
-/// [`milestone`], given the ids the log holds a request for (see [`summarize_in`]).
+/// One transcript line for a milestone-worthy event — `None` for everything
+/// else. Milestones are the transitions a user acts on or anchors to:
+/// delegation (turn start), a member's own completion summary (turn end), run
+/// outcomes, loop-guard notes, plus everything `summarize_in` already renders
+/// loudly (HITL, tool calls, artifacts). Working-state flips and human goal
+/// relays stay off the transcript — the rail carries "now"; the transcript
+/// keeps history.
+///
+/// `requested` is the ids the log holds a request for (see [`summarize_in`]).
 fn milestone_in(
     ev: &ChannelEvent,
     channel_id: &str,
