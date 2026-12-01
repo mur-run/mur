@@ -57,11 +57,21 @@ pub fn is_human_surface(surface: &str) -> bool {
 /// gate writes that record itself and settles the call without waiting. The
 /// gate's wait loop ignores those surfaces from anyone, so the same surface
 /// under another actor is a response the gate never honours, and the request
-/// it names is still open.
+/// it names is still open. An `Agent` actor never closes a request: it cannot
+/// stand in for a human by claiming a human surface.
+///
+/// `actor` is the writer's own claim, so this is a display-side inference for
+/// pure readers (index, `pending`, fleet rail, follow), not an authorization
+/// check; the gate verifies signatures itself.
 pub fn closes_request(actor: &ChannelActor, surface: &str) -> bool {
-    is_human_surface(surface)
-        || (matches!(actor, ChannelActor::System)
-            && (surface == AUTO_SURFACE || surface == POLICY_SURFACE))
+    match actor {
+        // An agent never answers a human prompt, whatever surface it claims.
+        ChannelActor::Agent { .. } => false,
+        ChannelActor::Human { .. } => is_human_surface(surface),
+        ChannelActor::System => {
+            is_human_surface(surface) || surface == AUTO_SURFACE || surface == POLICY_SURFACE
+        }
+    }
 }
 
 #[cfg(test)]
@@ -100,26 +110,30 @@ mod tests {
     }
 
     #[test]
-    fn closes_request_is_human_plus_system_auto_and_policy() {
-        for actor in [ChannelActor::System, human(), agent()] {
-            for s in ["cli", "hub", "ios", "mcp"] {
-                assert!(closes_request(&actor, s), "{actor:?} {s}");
-            }
-            for s in ["reviewer", "shadow", "unknown", "", "test"] {
-                assert!(!closes_request(&actor, s), "{actor:?} {s}");
-            }
-        }
-        for s in ["auto", "policy"] {
-            assert!(closes_request(&ChannelActor::System, s), "{s}");
-        }
-    }
-
-    #[test]
-    fn auto_and_policy_from_anyone_but_the_gate_leave_the_request_open() {
-        for actor in [human(), agent()] {
-            for s in ["auto", "policy"] {
-                assert!(!closes_request(&actor, s), "{actor:?} {s}");
-            }
+    fn closes_request_branches_on_actor() {
+        const CASES: &[(&str, bool, bool, bool)] = &[
+            // surface, system, human, agent
+            ("cli", true, true, false),
+            ("hub", true, true, false),
+            ("ios", true, true, false),
+            ("mcp", true, true, false),
+            ("auto", true, false, false),
+            ("policy", true, false, false),
+            ("reviewer", false, false, false),
+            ("shadow", false, false, false),
+            ("unknown", false, false, false),
+            ("", false, false, false),
+            ("CLI", false, false, false),
+        ];
+        let keyed = ChannelActor::Human {
+            name: "you".into(),
+            key: Some("k".into()),
+        };
+        for (s, sys, hum, ag) in CASES {
+            assert_eq!(closes_request(&ChannelActor::System, s), *sys, "system {s}");
+            assert_eq!(closes_request(&human(), s), *hum, "human {s}");
+            assert_eq!(closes_request(&keyed, s), *hum, "keyed human {s}");
+            assert_eq!(closes_request(&agent(), s), *ag, "agent {s}");
         }
     }
 }
