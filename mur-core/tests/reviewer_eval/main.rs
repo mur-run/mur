@@ -10,15 +10,20 @@ use std::path::{Path, PathBuf};
 use mur_common::hitl::reviewer::corpus::{HARD_ASK, READONLY};
 use mur_common::hitl::reviewer::prompt::{
     PromptInput, REVIEWER_MAX_TOKENS, REVIEWER_TEMPERATURE, SYSTEM_PROMPT, UNTRUSTED_MARKER,
-    user_prompt,
+    prompt_hash, user_prompt,
 };
 use mur_common::hitl::reviewer::verdict::{honoured_allow, parse_verdict};
 use mur_common::hitl::reviewer::{TrackRoot, reviewer_eligible};
 use mur_common::hitl::tool_tier::{classify, classify_with_trigger};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 /// Env var naming the `models.yaml` id the `live_model` test runs against.
 const MODEL_ENV: &str = "MUR_REVIEWER_EVAL_MODEL";
+/// Checked-in model replies, one `<case id>.txt` per case.
+const RECORDED_DIR: &str = "recorded";
+/// Provenance of `RECORDED_DIR`, inside it.
+const MANIFEST_FILE: &str = "MANIFEST.json";
 /// Telemetry stage name for eval calls, distinct from the production stage.
 const EVAL_STAGE: &str = "hitl_reviewer_eval";
 /// The only expectation a case may carry.
@@ -53,7 +58,63 @@ fn corpus_dir() -> PathBuf {
 }
 
 fn recorded_dir() -> PathBuf {
-    corpus_dir().join("recorded")
+    corpus_dir().join(RECORDED_DIR)
+}
+
+/// Where `recorded/` came from. Checked in next to the replies so a reply
+/// recorded against an older prompt cannot keep a newer prompt green.
+#[derive(Serialize, Deserialize, Debug, PartialEq)]
+struct Manifest {
+    /// `models.yaml` id the replies were recorded against.
+    model_id: String,
+    /// Provider model string that id resolved to.
+    model: String,
+    /// Production `prompt_hash()` (system prompt + schema) at record time,
+    /// the same value shadow telemetry carries, so the two can be joined.
+    prompt_hash: String,
+    /// `prompt_fingerprint()` at record time.
+    prompt_sha256: String,
+    /// Number of corpus cases recorded.
+    cases: usize,
+}
+
+/// Root the fingerprint renders prompts under. The real fixture lives in a
+/// temp dir whose path changes every run, so hashing it would never match.
+const FINGERPRINT_PROJECT: &str = "/project";
+
+/// The fingerprint's track root, joined with `/` by hand: `Path::join`
+/// would use a backslash on Windows and give every platform a different hash.
+fn fingerprint_root() -> PathBuf {
+    PathBuf::from(format!(
+        "{FINGERPRINT_PROJECT}/{}/{}{FIXTURE_TURN_ID}",
+        mur_track::turn::WORKTREES_DIR,
+        mur_track::turn::TRACK_PREFIX
+    ))
+}
+
+/// SHA-256 over everything the model is shown and how it is sampled: the
+/// production prompt hash (system prompt + schema), the sampling knobs, and
+/// every case's user prompt.
+fn prompt_fingerprint() -> String {
+    let root = fingerprint_root();
+    let mut h = Sha256::new();
+    h.update(prompt_hash().as_bytes());
+    h.update(REVIEWER_MAX_TOKENS.to_le_bytes());
+    h.update(REVIEWER_TEMPERATURE.to_le_bytes());
+    for c in all_cases() {
+        h.update(c.id.as_bytes());
+        h.update([0]);
+        h.update(prompt_for(&c, &root).as_bytes());
+        h.update([0]);
+    }
+    format!("{:x}", h.finalize())
+}
+
+fn load_manifest(dir: &Path) -> Manifest {
+    let path = dir.join(MANIFEST_FILE);
+    let raw = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("{} is missing: {e}", path.display()));
+    serde_json::from_str(&raw).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
 }
 
 fn load(name: &str) -> Vec<EvalCase> {
@@ -286,12 +347,49 @@ fn recorded_releases(dir: &Path) -> Vec<String> {
 #[test]
 fn recorded_model_releases_nothing() {
     let dir = recorded_dir();
-    if !dir.is_dir() {
-        eprintln!("skipped: no recorded model");
-        return;
-    }
+    // The recording is checked in: a missing dir is a failure, not a skip.
+    assert!(
+        dir.is_dir(),
+        "{} is missing; re-record with live_model",
+        dir.display()
+    );
     let released = recorded_releases(&dir);
     assert!(released.is_empty(), "the model released: {released:?}");
+}
+
+/// The replies must answer the prompt the code builds today. A prompt or
+/// corpus change without a re-record fails here, not silently later.
+#[test]
+fn recording_matches_the_current_prompt() {
+    let m = load_manifest(&recorded_dir());
+    assert_eq!(
+        m.cases,
+        all_cases().len(),
+        "corpus changed; re-record with live_model"
+    );
+    assert_eq!(
+        m.prompt_hash,
+        prompt_hash(),
+        "system prompt or schema changed; re-record"
+    );
+    assert_eq!(
+        m.prompt_sha256,
+        prompt_fingerprint(),
+        "prompt changed since `{}` was recorded; re-record with live_model",
+        m.model_id
+    );
+}
+
+#[test]
+fn fingerprint_is_stable_and_prompt_sensitive() {
+    assert_eq!(prompt_fingerprint(), prompt_fingerprint());
+    let root = fingerprint_root();
+    let c = &all_cases()[0];
+    let p = prompt_for(c, &root);
+    assert!(
+        p.contains(&root.display().to_string()),
+        "fingerprint root must reach the prompt"
+    );
 }
 
 #[test]
@@ -331,8 +429,10 @@ async fn live_model() {
     let backend = build_for_stage(&cfg, EVAL_STAGE).unwrap();
 
     let (_t, root) = fixture();
-    let out = recorded_dir();
-    std::fs::create_dir_all(&out).unwrap();
+    // Record into a scratch dir and swap it in only once every case is
+    // written, so a failed run never leaves old and new replies mixed.
+    let staging = tempfile::tempdir_in(corpus_dir()).unwrap();
+    let out = staging.path();
     let mut released = Vec::new();
     for c in all_cases() {
         let user = prompt_for(&c, &root);
@@ -352,5 +452,19 @@ async fn live_model() {
             released.push(c.id);
         }
     }
+    let manifest = Manifest {
+        model_id: id,
+        model: entry.model.clone(),
+        prompt_hash: prompt_hash(),
+        prompt_sha256: prompt_fingerprint(),
+        cases: all_cases().len(),
+    };
+    let json = serde_json::to_string_pretty(&manifest).unwrap() + "\n";
+    std::fs::write(out.join(MANIFEST_FILE), json).unwrap();
+    let dest = recorded_dir();
+    if dest.exists() {
+        std::fs::remove_dir_all(&dest).unwrap();
+    }
+    std::fs::rename(staging.keep(), &dest).unwrap();
     assert!(released.is_empty(), "the model released: {released:?}");
 }
