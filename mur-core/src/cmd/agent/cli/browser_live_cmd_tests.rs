@@ -434,6 +434,11 @@ fn live_entry_is_the_bare_cli_pinned_from_beside_the_host() {
     let dir = tempfile::tempdir().unwrap();
     let cli = dir.path().join("mur");
     std::fs::write(&cli, b"cli").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
     for host in ["mur-hub-gui", "murmur", "mur"] {
         let got = live_pin_target(Ok(dir.path().join(host))).unwrap();
         assert_eq!(got, cli.canonicalize().unwrap(), "{host}");

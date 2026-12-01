@@ -405,6 +405,11 @@ mod tests {
         let cli = dir.path().join("mur");
         std::fs::write(&hub, b"hub").unwrap();
         std::fs::write(&cli, b"cli").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
         let cli_sha = crate::cmd::agent_mcp_pin::compute_binary_sha256(&cli).unwrap();
         let broken = McpServerEntry {
             name: LIVE_ENTRY.into(),

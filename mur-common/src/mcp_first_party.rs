@@ -178,6 +178,15 @@ mod tests {
         }
     }
 
+    fn write_exe(p: impl AsRef<std::path::Path>, body: &[u8]) {
+        std::fs::write(p.as_ref(), body).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(p.as_ref(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
     fn install_dir() -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let canon = dir.path().canonicalize().unwrap();
@@ -188,7 +197,7 @@ mod tests {
     fn a_mur_binary_in_the_install_dir_is_first_party() {
         let (_d, dir) = install_dir();
         let gw = dir.join("mur-research-gateway");
-        std::fs::write(&gw, b"gw").unwrap();
+        write_exe(&gw, b"gw");
         assert_eq!(
             first_party_target(gw.to_str().unwrap(), None, &dir),
             Some(gw)
@@ -199,7 +208,7 @@ mod tests {
     fn a_third_party_binary_in_the_install_dir_is_not() {
         let (_d, dir) = install_dir();
         let other = dir.join("some-mcp");
-        std::fs::write(&other, b"x").unwrap();
+        write_exe(&other, b"x");
         assert_eq!(
             first_party_target(other.to_str().unwrap(), None, &dir),
             None
@@ -211,7 +220,7 @@ mod tests {
         let (_d, dir) = install_dir();
         let (_e, elsewhere) = install_dir();
         let gw = elsewhere.join("mur-research-gateway");
-        std::fs::write(&gw, b"gw").unwrap();
+        write_exe(&gw, b"gw");
         assert_eq!(first_party_target(gw.to_str().unwrap(), None, &dir), None);
     }
 
@@ -219,7 +228,7 @@ mod tests {
     fn the_mur_cli_in_the_install_dir_is_first_party() {
         let (_d, dir) = install_dir();
         let mur = dir.join("mur");
-        std::fs::write(&mur, b"mur").unwrap();
+        write_exe(&mur, b"mur");
         assert_eq!(
             first_party_target(mur.to_str().unwrap(), None, &dir),
             Some(mur)
@@ -230,7 +239,7 @@ mod tests {
     #[test]
     fn a_bare_mur_cli_is_first_party_via_the_install_dir_not_path() {
         let (_d, dir) = install_dir();
-        std::fs::write(dir.join("mur"), b"mur").unwrap();
+        write_exe(dir.join("mur"), b"mur");
         assert_eq!(first_party_target("mur", None, &dir), Some(dir.join("mur")));
     }
 
@@ -240,9 +249,9 @@ mod tests {
         let (_e, hub) = install_dir();
         let here = dir.join("mur");
         let there = hub.join("mur");
-        std::fs::write(&here, b"a").unwrap();
-        std::fs::write(&there, b"b").unwrap();
-        std::fs::write(hub.join("some-mcp"), b"c").unwrap();
+        write_exe(&here, b"a");
+        write_exe(&there, b"b");
+        write_exe(hub.join("some-mcp"), b"c");
         assert_eq!(
             foreign_mur_install(there.to_str().unwrap(), None, &dir),
             Some(there.clone())
@@ -264,7 +273,7 @@ mod tests {
         let (_d, dir) = install_dir();
         let (_e, mur_home) = install_dir();
         let bundled = mur_home.join("mur-mcp-server");
-        std::fs::write(&bundled, b"server").unwrap();
+        write_exe(&bundled, b"server");
         let cmd = bundled.to_str().unwrap();
         // Without the exemption it reads as another install's MUR binary —
         // the false positive `mur doctor` raised for every agent (#2678).
@@ -280,7 +289,7 @@ mod tests {
         let (_d, dir) = install_dir();
         let (_e, elsewhere) = install_dir();
         let mur = elsewhere.join("mur");
-        std::fs::write(&mur, b"mur").unwrap();
+        write_exe(&mur, b"mur");
         assert_eq!(first_party_target(mur.to_str().unwrap(), None, &dir), None);
     }
 
@@ -288,7 +297,7 @@ mod tests {
     fn a_mur_prefixed_lookalike_name_is_not_the_cli() {
         let (_d, dir) = install_dir();
         let other = dir.join("murky");
-        std::fs::write(&other, b"x").unwrap();
+        write_exe(&other, b"x");
         assert_eq!(
             first_party_target(other.to_str().unwrap(), None, &dir),
             None
@@ -301,7 +310,7 @@ mod tests {
         let (_d, dir) = install_dir();
         let (_l, link_dir) = install_dir();
         let mur = dir.join("mur");
-        std::fs::write(&mur, b"mur").unwrap();
+        write_exe(&mur, b"mur");
         let link = link_dir.join("mur");
         std::os::unix::fs::symlink(&mur, &link).unwrap();
         assert_eq!(
@@ -315,7 +324,7 @@ mod tests {
     fn a_mur_named_symlink_to_a_third_party_binary_is_not() {
         let (_d, dir) = install_dir();
         let other = dir.join("some-mcp");
-        std::fs::write(&other, b"x").unwrap();
+        write_exe(&other, b"x");
         let link = dir.join("mur-sneaky");
         std::os::unix::fs::symlink(&other, &link).unwrap();
         assert_eq!(first_party_target(link.to_str().unwrap(), None, &dir), None);
@@ -335,10 +344,10 @@ mod tests {
     fn install_dir_of_survives_replacing_the_binary() {
         let (_g, dir) = install_dir();
         let exe = dir.join("mur");
-        std::fs::write(&exe, b"old").unwrap();
+        write_exe(&exe, b"old");
         let captured = install_dir_of(&exe);
         let staged = dir.join("mur.new");
-        std::fs::write(&staged, b"new").unwrap();
+        write_exe(&staged, b"new");
         std::fs::rename(&staged, &exe).unwrap();
         assert_eq!(captured.as_deref(), Some(dir.as_path()));
         assert_eq!(install_dir_of(&exe).as_deref(), Some(dir.as_path()));
