@@ -37,6 +37,13 @@ fn fleet() -> Fleet {
 fn blocked_home() -> tempfile::TempDir {
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path();
+    // The router signs the HITL request the gate writes; under
+    // MUR_CHANNEL_REQUIRE_SIG an unsigned one is refused (#2145).
+    let router_home = home.join("agents").join("mur");
+    std::fs::create_dir_all(&router_home).unwrap();
+    mur_common::identity::AgentIdentity::generate()
+        .save(&router_home)
+        .unwrap();
     store::save_fleet(home, &fleet()).unwrap();
     mur_channel::ChannelService::open(home)
         .unwrap()
