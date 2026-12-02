@@ -182,7 +182,7 @@ fn mcp_add_pins_and_grants_the_bundled_server_the_runtime_launches() {
     write_exe(&bundled, b"#!/bin/sh\n# bundled copy\n");
     let path_dir = TempDir::new().unwrap();
     write_exe(
-        &path_dir.path().join("mur-mcp-server"),
+        path_dir.path().join("mur-mcp-server"),
         b"#!/bin/sh\n# PATH copy\n",
     );
 
@@ -238,7 +238,7 @@ fn mcp_pin_and_inspect_judge_the_bundled_server_the_runtime_launches() {
     write_exe(&bundled, b"#!/bin/sh\n# bundled copy\n");
     let path_dir = TempDir::new().unwrap();
     write_exe(
-        &path_dir.path().join("mur-mcp-server"),
+        path_dir.path().join("mur-mcp-server"),
         b"#!/bin/sh\n# PATH copy\n",
     );
     let mur = |args: &[&str]| {
