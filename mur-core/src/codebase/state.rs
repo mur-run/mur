@@ -237,10 +237,14 @@ impl CodebaseIndex {
 #[path = "state_tests.rs"]
 mod tests;
 
-/// How many times a meta read that hit a transient Windows read error is retried.
+/// Wall-clock budget a meta read may spend retrying transient Windows read
+/// errors. A deadline, not a retry count: CI measured a count of 20 x 5 ms
+/// sleeps waiting ~160-195 ms on Windows, not the nominal 100 ms (#2693) —
+/// presumably sleeps rounding up to the scheduler tick. A deadline holds
+/// whatever the sleep granularity.
 #[cfg(windows)]
-const META_READ_RETRIES: u32 = 20;
-/// Pause between those retries.
+const META_READ_BUDGET: std::time::Duration = std::time::Duration::from_millis(100);
+/// Pause between those retries, clipped to whatever is left of the budget.
 #[cfg(windows)]
 const META_READ_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(5);
 /// `ERROR_SHARING_VIOLATION`: another handle (an antivirus scan, the indexer)
@@ -262,8 +266,8 @@ const ERROR_LOCK_VIOLATION: i32 = 33;
 /// `main` after #2635). The mechanism is inferred, not verified — presumably
 /// the name briefly resolves to nothing during the replace. The cost is
 /// deliberate and bounded: a meta file that is really absent (the first index
-/// of a project) waits out the whole retry budget,
-/// `META_READ_RETRIES * META_READ_RETRY_DELAY`, once, on Windows only.
+/// of a project) waits out the whole retry budget, `META_READ_BUDGET` (plus at
+/// most one oversleep of the final pause), once, on Windows only.
 #[cfg(windows)]
 fn is_transient_read_error(e: &std::io::Error) -> bool {
     matches!(
@@ -279,15 +283,48 @@ fn is_transient_read_error(e: &std::io::Error) -> bool {
 /// `rename` replaces it, or while another process briefly holds it, fails
 /// transiently, so those errors are retried before giving up; the next
 /// attempt sees the complete new document.
+#[cfg(windows)]
 fn read_meta_file(path: &Path) -> std::io::Result<String> {
-    #[cfg(windows)]
-    for _ in 0..META_READ_RETRIES {
-        match std::fs::read_to_string(path) {
-            Err(e) if is_transient_read_error(&e) => {
-                std::thread::sleep(META_READ_RETRY_DELAY);
+    retry_within(
+        META_READ_BUDGET,
+        META_READ_RETRY_DELAY,
+        || std::fs::read_to_string(path),
+        is_transient_read_error,
+    )
+}
+
+/// Read the meta file. Elsewhere `rename` replaces it atomically, so a single
+/// read is enough.
+#[cfg(not(windows))]
+fn read_meta_file(path: &Path) -> std::io::Result<String> {
+    std::fs::read_to_string(path)
+}
+
+/// Run `op` until it succeeds, fails with an error `transient` rejects, or
+/// `budget` of wall-clock time has passed — then return the last result.
+/// Each pause is clipped to the time left, so the total wait is the budget
+/// plus at most one oversleep of the final pause, however coarse the
+/// platform's sleep granularity. `op` always runs at least once.
+///
+/// Platform-neutral so the deadline is tested on every OS, not only Windows.
+#[cfg(any(windows, test))]
+fn retry_within<T>(
+    budget: std::time::Duration,
+    pause: std::time::Duration,
+    mut op: impl FnMut() -> std::io::Result<T>,
+    transient: impl Fn(&std::io::Error) -> bool,
+) -> std::io::Result<T> {
+    let deadline = std::time::Instant::now() + budget;
+    loop {
+        match op() {
+            Err(e) if transient(&e) => {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() {
+                    return Err(e);
+                }
+                std::thread::sleep(pause.min(left));
             }
             other => return other,
         }
     }
-    std::fs::read_to_string(path)
 }
