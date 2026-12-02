@@ -286,9 +286,11 @@ fn shell_card_opens_accumulates_and_stamps_exit() {
     let home = tempfile::tempdir().unwrap();
     let mut a = persisting_app(&home);
     a.begin_shell("cargo test");
-    let card = a.messages.last().expect("card");
-    assert_eq!(card.text, "$ cargo test");
-    assert!(card.streaming, "the card is live");
+    assert_eq!(a.live_shell.as_ref().unwrap().cmd, "cargo test");
+    assert!(
+        a.messages.iter().all(|m| m.role != Role::Shell),
+        "nothing enters the transcript while it runs"
+    );
 
     a.append_shell_output("running 3 tests\n");
     a.append_shell_output("test result: FAILED\n");
@@ -327,8 +329,8 @@ fn shell_chunks_split_mid_line_are_joined_verbatim() {
         a.append_shell_output(c);
     }
     assert_eq!(
-        a.messages.last().unwrap().text,
-        "$ uv tool install\n + annotated-types==0.8.0\n + anyio==4.15.1\n"
+        a.live_shell.as_ref().unwrap().text,
+        " + annotated-types==0.8.0\n + anyio==4.15.1\n"
     );
 }
 
@@ -337,9 +339,9 @@ fn shell_chunks_split_mid_line_are_joined_verbatim() {
 fn a_silent_command_still_shows_a_live_card() {
     let mut a = app();
     a.begin_shell("sleep 45");
-    let card = a.messages.last().expect("card");
-    assert_eq!(card.text, "$ sleep 45");
-    assert!(card.streaming, "live before any output exists");
+    let live = a.live_shell.as_ref().expect("live region");
+    assert_eq!(live.cmd, "sleep 45");
+    assert!(live.text.is_empty(), "live before any output exists");
 }
 
 /// D4 render half: a cancelled card says so.
@@ -366,8 +368,9 @@ fn shell_card_cap_keeps_the_tail_and_the_command_line() {
     a.begin_shell("noisy");
     a.append_shell_output(&"x".repeat(SHELL_CARD_MAX_BYTES + 1024));
     a.append_shell_output("LAST");
-    let text = &a.messages.last().unwrap().text;
-    assert!(text.starts_with("$ noisy\n"), "command line survived");
+    let live = a.live_shell.as_ref().unwrap();
+    assert_eq!(live.cmd, "noisy", "command line survived");
+    let text = &live.text;
     assert!(text.ends_with("LAST"), "tail survived");
     assert!(text.contains("[output truncated]"));
     assert!(text.len() < SHELL_CARD_MAX_BYTES + 512);

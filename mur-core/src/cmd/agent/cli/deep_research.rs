@@ -145,7 +145,7 @@ pub(super) async fn handle(app: &mut App, args: &[String], tx: &mpsc::Sender<Str
     let (child, pid) = match shell::spawn_argv(&executable, &argv, &env_refs).await {
         Ok(value) => value,
         Err(error) => {
-            app.begin_shell(&display);
+            app.begin_shell_card(&display);
             app.finish_shell(&shell::ShellEnd::SpawnFailed(error.to_string()));
             return;
         }
@@ -156,7 +156,7 @@ pub(super) async fn handle(app: &mut App, args: &[String], tx: &mpsc::Sender<Str
         shell::signal_group(pid, shell::SIGKILL_NUM);
         return;
     };
-    app.begin_shell(&display);
+    app.begin_shell_card(&display);
 
     let tx = tx.clone();
     let home = app.home.clone();

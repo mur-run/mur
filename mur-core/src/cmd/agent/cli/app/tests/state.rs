@@ -272,6 +272,23 @@ fn new_session_resets_context() {
 }
 
 #[test]
+fn epoch_bumps_on_clear_and_switch() {
+    let home = tempdir().unwrap();
+    let mut a = app_at(&home);
+    a.begin_user_turn("first question");
+    a.finish_agent_turn("first answer".into(), Some("t1".into()));
+    let first_id = a.channel.as_ref().expect("channel after turn").id.clone();
+
+    let e0 = a.session_epoch;
+    let s = Session::create(&a.home, &a.agent).unwrap();
+    a.start_new_session(s);
+    assert_eq!(a.session_epoch, e0 + 1, "/new bumps the epoch");
+
+    a.switch_channel(&first_id).unwrap();
+    assert_eq!(a.session_epoch, e0 + 2, "a channel switch bumps it too");
+}
+
+#[test]
 fn effort_parses_bare_level_and_save() {
     assert_eq!(
         parse_slash("/effort"),
