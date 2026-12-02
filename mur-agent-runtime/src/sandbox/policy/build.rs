@@ -288,6 +288,20 @@ impl SandboxPolicy {
             }
         }
 
+        // `<mur_home>/compress-agents/<agent>` — this agent's own CCR store,
+        // where its hook, its MCP children and its gateway requests offload.
+        // Outside `agents/` on purpose: that tree is readable by every agent,
+        // so a store there would be too. The launch chain denies the shared
+        // store and the rest of `compress-agents/` (read AND write); this is
+        // the one subtree carved back. Created before the grant, like
+        // `artifacts/<agent>` above (Landlock skips paths absent at seal).
+        if let Some(own) = mur_compress::store_path::store_dir_for_home(agent_home) {
+            let _ = std::fs::create_dir_all(&own);
+            if !fs_write.contains(&own) {
+                fs_write.push(own);
+            }
+        }
+
         // `<mur_home>/tmp/<agent>` — the per-agent scratch dir children get
         // as `TMPDIR`. Path comes from `agent_paths` so this grant and the
         // file-tool gate (`tools::fs_policy::for_file_tools`) cannot drift.
@@ -426,12 +440,6 @@ impl SandboxPolicy {
                 mur_home.join("config.yaml"),
                 mur_common::limits::global_limits_dir(mur_home),
                 mur_home.join("compress.yaml"),
-                // The shared CCR store, read-only. Transitional: the runtime
-                // and its children now offload to the agent's own
-                // `<agent_home>/compress`, and read the shared store only for
-                // entries a gateway without `x-mur-agent` support filed there.
-                // Drop once the gateway release with that header is the floor.
-                mur_compress::store_path::shared_store_dir(mur_home),
                 mur_home.join("fleets"),
                 // The shared skill store: `skills/get` serves manifests from
                 // it and the skill index hashes it. Since the seal moved

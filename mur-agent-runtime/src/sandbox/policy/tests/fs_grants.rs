@@ -55,13 +55,7 @@ fn own_profile_and_identity_key_always_denied() {
 /// The central-store entries the two tests below check, once granted and once
 /// absent. `skills` is the shared skill store: `skills/get`, the loader and
 /// the skill index all read it sealed (GHSA-j8mv-27gx-x7xj).
-const CENTRAL_STORE_READS: [&str; 5] = [
-    "config.yaml",
-    "compress.yaml",
-    "compress",
-    "fleets",
-    "skills",
-];
+const CENTRAL_STORE_READS: [&str; 4] = ["config.yaml", "compress.yaml", "fleets", "skills"];
 
 /// The runtime reads `config.yaml` unconditionally (model switch, skills,
 /// remember, fleet_run). On Linux Landlock is deny-by-default, so without a

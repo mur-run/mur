@@ -277,12 +277,14 @@ fn run_owner_env_names_the_agent() {
 }
 
 /// Children share the runtime's per-agent CCR store, so a hash the hook
-/// offloads is retrievable through the MCP tool and the `mur` CLI.
+/// offloads is retrievable through the MCP tool and the `mur` CLI. It sits
+/// outside the agent home, which every sibling may read.
 #[test]
-fn compress_store_env_points_into_the_agent_home() {
-    let (k, v) = compress_store_env(Path::new("/m/agents/bob"));
+fn compress_store_env_points_at_the_agents_own_store() {
+    let (k, v) = compress_store_env(Path::new("/m/agents/bob")).unwrap();
     assert_eq!(k, mur_compress::store_path::STORE_DIR_ENV);
-    assert_eq!(v, "/m/agents/bob/compress");
+    assert_eq!(v, "/m/compress-agents/bob");
+    assert!(compress_store_env(Path::new("/m/agents/..")).is_none());
 }
 
 /// mur-compress names the agents root itself (it sits below mur-common, so

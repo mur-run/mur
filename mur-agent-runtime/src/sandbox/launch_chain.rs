@@ -159,6 +159,9 @@ impl LaunchChain {
         if let Some(reason) = self.protects_credential(path) {
             return Some(reason);
         }
+        if let Some(reason) = self.protects_compress_store(path) {
+            return Some(reason);
+        }
         None
     }
 
@@ -210,7 +213,46 @@ impl LaunchChain {
         if let Some(reason) = self.protects_credential(path) {
             return Some(reason);
         }
+        if let Some(reason) = self.protects_compress_store(path) {
+            return Some(reason);
+        }
         None
+    }
+
+    /// The CCR stores this agent does not own: the shared one and every
+    /// sibling's. They hold the full original of every tool output offloaded
+    /// from another agent's (or the user's own Claude Code) transcript, so
+    /// reading one is reading that transcript, and writing one plants content
+    /// another session will retrieve as its own.
+    fn protects_compress_store(&self, path: &Path) -> Option<&'static str> {
+        if self
+            .own_compress_store()
+            .is_some_and(|own| path.starts_with(own))
+        {
+            return None;
+        }
+        self.compress_store_paths()
+            .iter()
+            .any(|p| path.starts_with(p))
+            .then_some(
+                "another agent's (or the shared) compression store — it holds the \
+                 full originals offloaded from that transcript",
+            )
+    }
+
+    /// `<mur_home>/compress` and `<mur_home>/compress-agents`, each denied
+    /// whole; [`Self::own_compress_store`] is carved back out of the second.
+    pub fn compress_store_paths(&self) -> Vec<PathBuf> {
+        use mur_compress::store_path;
+        vec![
+            store_path::shared_store_dir(&self.mur_home),
+            store_path::agent_stores_root(&self.mur_home),
+        ]
+    }
+
+    /// This agent's own CCR store, `<mur_home>/compress-agents/<name>`.
+    pub fn own_compress_store(&self) -> Option<PathBuf> {
+        mur_compress::store_path::store_dir_for_home(&self.agent_home)
     }
 
     /// The user's credentials, which no agent has a reason to read.
@@ -504,7 +546,12 @@ impl LaunchChain {
     /// keeps `/work/link -> <mur_home>/secrets`, handing the kernel the very
     /// subtree this list exists to close. See [`Self::partition_by_spelling`].
     pub fn partition_grants(&self, grants: &[PathBuf]) -> (Vec<PathBuf>, Vec<PathBuf>) {
-        self.partition_by_spelling(grants, &self.write_protected_paths())
+        let mut protected = self.write_protected_paths();
+        // Not in `write_protected_paths()`: that list is also the macOS
+        // after-every-allow write deny, which would take the agent's own store
+        // back. macOS closes these with a carve-out instead (`sandbox::macos`).
+        protected.extend(self.compress_store_paths());
+        self.partition_by_spelling(grants, &protected)
     }
 
     /// The shared body of both partitions. A grant is kept only if NO
@@ -522,10 +569,18 @@ impl LaunchChain {
         protected: &[PathBuf],
     ) -> (Vec<PathBuf>, Vec<PathBuf>) {
         let protected: Vec<PathBuf> = protected.iter().flat_map(|p| spellings(p)).collect();
-        let own = spellings(self.agent_self_home());
+        // The own home, and the own CCR store: the one subtree of a protected
+        // root (`compress-agents/`) an agent is granted.
+        let exempt: Vec<Vec<PathBuf>> = std::iter::once(self.agent_self_home().to_path_buf())
+            .chain(self.own_compress_store())
+            .map(|p| spellings(&p))
+            .collect();
         grants.iter().cloned().partition(|g| {
             let forms = spellings(g);
-            if forms.iter().all(|f| own.iter().any(|o| f.starts_with(o))) {
+            if exempt
+                .iter()
+                .any(|own| forms.iter().all(|f| own.iter().any(|o| f.starts_with(o))))
+            {
                 return true;
             }
             !forms.iter().any(|f| {
@@ -549,10 +604,14 @@ impl LaunchChain {
     /// `credential_paths()`, so a private key created after the policy sealed
     /// is inside it by construction. That is what the move bought.
     fn read_protected_paths(&self) -> Vec<PathBuf> {
-        // Just the credential paths now: `keys/` is one of them, so every
-        // agent's private key is covered as a subtree with no enumeration and
-        // no after-seal gap (#850 option (c) step 3).
-        self.credential_paths()
+        // The credential paths: `keys/` is one of them, so every agent's
+        // private key is covered as a subtree with no enumeration and no
+        // after-seal gap (#850 option (c) step 3). Plus the CCR stores this
+        // agent does not own — a broad read grant must not hand over a
+        // sibling's offloaded originals.
+        let mut out = self.credential_paths();
+        out.extend(self.compress_store_paths());
+        out
     }
 
     /// Split READ grants into those the sandbox can install and those it must
@@ -655,6 +714,8 @@ pub fn is_overbroad_grant_root(path: &Path, home: &Path) -> bool {
         < 2
 }
 
+#[cfg(test)]
+mod compress_store_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

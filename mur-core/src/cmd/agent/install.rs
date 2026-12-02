@@ -222,6 +222,13 @@ pub fn cmd_uninstall(name: &str, delete_data: bool) -> Result<()> {
             fs::remove_dir_all(&scratch)
                 .with_context(|| format!("remove scratch dir {}", scratch.display()))?;
         }
+        // So is its CCR store, which lives outside the home.
+        if let Some(store) = mur_compress::store_path::agent_store_dir(&mur_home, name)
+            && store.is_dir()
+        {
+            fs::remove_dir_all(&store)
+                .with_context(|| format!("remove compression store {}", store.display()))?;
+        }
         println!("Uninstalled '{name}' and deleted all data");
     } else {
         for entry in fs::read_dir(&agent_dir)? {

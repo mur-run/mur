@@ -208,6 +208,15 @@ pub(super) fn purge_agent_state(agent_home: &Path) -> Result<Option<PathBuf>> {
     };
     fs::remove_dir_all(agent_home)
         .with_context(|| format!("remove_dir_all {}", agent_home.display()))?;
+    // The agent's CCR store lives outside its home (so siblings cannot read
+    // it); without this it would outlive the agent and be inherited by the
+    // next agent created under the same name.
+    if let Some(store) = mur_compress::store_path::store_dir_for_home(agent_home)
+        && store.is_dir()
+    {
+        fs::remove_dir_all(&store)
+            .with_context(|| format!("remove_dir_all {}", store.display()))?;
+    }
     Ok(removed)
 }
 
@@ -248,6 +257,16 @@ pub fn cmd_rename(old: &str, new: &str) -> Result<()> {
     }
     if let Err(e) = dedicated::rename(&mur_home, old, new) {
         eprintln!("warning: could not move the dedicated ssh key: {e}");
+    }
+    // The CCR store is keyed by name outside the home; move it so hashes in
+    // the agent's transcript stay retrievable under the new name.
+    if let (Some(from), Some(to)) = (
+        mur_compress::store_path::agent_store_dir(&mur_home, old),
+        mur_compress::store_path::agent_store_dir(&mur_home, new),
+    ) && from.is_dir()
+        && let Err(e) = fs::rename(&from, &to)
+    {
+        eprintln!("warning: could not move the compression store: {e}");
     }
 
     let bin_dir = resolve_bin_dir()?;

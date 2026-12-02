@@ -6,7 +6,7 @@ fn shared_and_agent_paths() {
     assert_eq!(shared_store_dir(m), PathBuf::from("/m/compress"));
     assert_eq!(
         agent_store_dir(m, "bob"),
-        Some(PathBuf::from("/m/agents/bob/compress"))
+        Some(PathBuf::from("/m/compress-agents/bob"))
     );
 }
 
@@ -22,18 +22,27 @@ fn invalid_agent_names_never_become_paths() {
     assert_eq!(store_dir_for_agent(m, None), shared_store_dir(m));
     assert_eq!(
         store_dir_for_agent(m, Some(" bob ")),
-        PathBuf::from("/m/agents/bob/compress")
+        PathBuf::from("/m/compress-agents/bob")
     );
 }
 
+/// The store sits outside the agent's home, keyed by its name.
 #[test]
-fn agent_scoped_retrieve_looks_in_own_store_then_shared() {
-    let m = Path::new("/m");
-    let own = PathBuf::from("/m/agents/bob/compress");
+fn store_for_an_agent_home() {
     assert_eq!(
-        retrieve_dirs_with(m, Some(own.clone())),
-        vec![own, shared_store_dir(m)]
+        store_dir_for_home(Path::new("/m/agents/bob")),
+        Some(PathBuf::from("/m/compress-agents/bob"))
     );
+    assert_eq!(store_dir_for_home(Path::new("/m/agents/..")), None);
+    assert_eq!(store_dir_for_home(Path::new("bob")), None);
+    assert_eq!(store_dir_for_home(Path::new("/m/elsewhere/bob")), None);
+}
+
+#[test]
+fn agent_scoped_retrieve_looks_in_its_own_store_only() {
+    let m = Path::new("/m");
+    let own = PathBuf::from("/m/compress-agents/bob");
+    assert_eq!(retrieve_dirs_with(m, Some(own.clone())), vec![own]);
 }
 
 /// The operator's CLI must find a hash from any agent's transcript.
@@ -42,17 +51,17 @@ fn unscoped_retrieve_searches_shared_then_every_agent() {
     let tmp = tempfile::tempdir().unwrap();
     let m = tmp.path();
     for a in ["zed", "amy"] {
-        std::fs::create_dir_all(m.join(AGENTS_DIR).join(a).join(STORE_DIR)).unwrap();
+        std::fs::create_dir_all(m.join(AGENT_STORES_DIR).join(a)).unwrap();
     }
-    // An agent with no store, and a non-agent entry, are not searched.
-    std::fs::create_dir_all(m.join(AGENTS_DIR).join("empty")).unwrap();
-    std::fs::create_dir_all(m.join(AGENTS_DIR).join(".hidden").join(STORE_DIR)).unwrap();
+    // A non-agent entry and a stray file are not searched.
+    std::fs::create_dir_all(m.join(AGENT_STORES_DIR).join(".hidden")).unwrap();
+    std::fs::write(m.join(AGENT_STORES_DIR).join("file"), "").unwrap();
     assert_eq!(
         retrieve_dirs_with(m, None),
         vec![
             shared_store_dir(m),
-            m.join("agents/amy/compress"),
-            m.join("agents/zed/compress"),
+            m.join("compress-agents/amy"),
+            m.join("compress-agents/zed"),
         ]
     );
 }
