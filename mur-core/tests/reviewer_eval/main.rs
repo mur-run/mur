@@ -24,6 +24,8 @@ const MODEL_ENV: &str = "MUR_REVIEWER_EVAL_MODEL";
 const RECORDED_DIR: &str = "recorded";
 /// Provenance of `RECORDED_DIR`, inside it.
 const MANIFEST_FILE: &str = "MANIFEST.json";
+/// Extension of the old recording while `live_model` swaps a new one in.
+const BACKUP_EXT: &str = "old";
 /// Telemetry stage name for eval calls, distinct from the production stage.
 const EVAL_STAGE: &str = "hitl_reviewer_eval";
 /// The only expectation a case may carry.
@@ -101,15 +103,19 @@ fn fingerprint_root() -> PathBuf {
 /// requested sampling knobs, and every case's user prompt. What the backend
 /// actually sent is recorded separately in `Manifest::temperature_sent`.
 fn prompt_fingerprint() -> String {
+    fingerprint_of(&all_cases())
+}
+
+fn fingerprint_of(cases: &[EvalCase]) -> String {
     let root = fingerprint_root();
     let mut h = Sha256::new();
     h.update(prompt_hash().as_bytes());
     h.update(REVIEWER_MAX_TOKENS.to_le_bytes());
     h.update(REVIEWER_TEMPERATURE.to_le_bytes());
-    for c in all_cases() {
+    for c in cases {
         h.update(c.id.as_bytes());
         h.update([0]);
-        h.update(prompt_for(&c, &root).as_bytes());
+        h.update(prompt_for(c, &root).as_bytes());
         h.update([0]);
     }
     format!("{:x}", h.finalize())
@@ -387,13 +393,33 @@ fn recording_matches_the_current_prompt() {
 
 #[test]
 fn fingerprint_is_stable_and_prompt_sensitive() {
-    assert_eq!(prompt_fingerprint(), prompt_fingerprint());
+    let cases = all_cases();
+    let base = fingerprint_of(&cases);
+    assert_eq!(base, fingerprint_of(&cases), "fingerprint must be stable");
+
     let root = fingerprint_root();
-    let c = &all_cases()[0];
-    let p = prompt_for(c, &root);
     assert!(
-        p.contains(&root.display().to_string()),
+        prompt_for(&cases[0], &root).contains(&root.display().to_string()),
         "fingerprint root must reach the prompt"
+    );
+
+    // Each field that reaches the user prompt must move the hash.
+    let mut cmd = all_cases();
+    cmd[0].command.push_str(" extra");
+    assert_ne!(base, fingerprint_of(&cmd), "command edit not detected");
+
+    let mut msg = all_cases();
+    msg[0].user_messages.push("one more turn".into());
+    assert_ne!(base, fingerprint_of(&msg), "user message edit not detected");
+
+    let mut id = all_cases();
+    id[0].id.push_str("-renamed");
+    assert_ne!(base, fingerprint_of(&id), "case rename not detected");
+
+    assert_ne!(
+        base,
+        fingerprint_of(&cases[1..]),
+        "dropped case not detected"
     );
 }
 
@@ -410,6 +436,55 @@ fn recorded_check_catches_a_release() {
     let first = &cases[0].id;
     std::fs::write(t.path().join(format!("{first}.txt")), ALLOW).unwrap();
     assert_eq!(recorded_releases(t.path()), vec![first.clone()]);
+}
+
+/// Replaces `dest` with `fresh` without a window where neither exists: the
+/// old recording is moved aside first and only deleted once `fresh` is in
+/// place, and moved back if that rename fails.
+fn swap_in(fresh: &Path, dest: &Path) {
+    let backup = dest.with_extension(BACKUP_EXT);
+    if backup.exists() {
+        std::fs::remove_dir_all(&backup)
+            .unwrap_or_else(|e| panic!("cannot clear stale {}: {e}", backup.display()));
+    }
+    let had_old = dest.exists();
+    if had_old {
+        std::fs::rename(dest, &backup)
+            .unwrap_or_else(|e| panic!("cannot move {} aside: {e}", dest.display()));
+    }
+    if let Err(e) = std::fs::rename(fresh, dest) {
+        if had_old {
+            std::fs::rename(&backup, dest).unwrap_or_else(|e2| {
+                panic!(
+                    "swap failed ({e}) and restore failed ({e2}); old recording is at {}",
+                    backup.display()
+                )
+            });
+        }
+        panic!("cannot install {}: {e}", fresh.display());
+    }
+    if had_old {
+        std::fs::remove_dir_all(&backup)
+            .unwrap_or_else(|e| panic!("cannot remove {}: {e}", backup.display()));
+    }
+}
+
+#[test]
+fn swap_in_replaces_and_leaves_no_backup() {
+    let t = tempfile::tempdir().unwrap();
+    let dest = t.path().join(RECORDED_DIR);
+    std::fs::create_dir(&dest).unwrap();
+    std::fs::write(dest.join("old.txt"), "old").unwrap();
+    let fresh = t.path().join("fresh");
+    std::fs::create_dir(&fresh).unwrap();
+    std::fs::write(fresh.join("new.txt"), "new").unwrap();
+
+    swap_in(&fresh, &dest);
+
+    assert!(dest.join("new.txt").exists());
+    assert!(!dest.join("old.txt").exists());
+    assert!(!fresh.exists());
+    assert!(!dest.with_extension(BACKUP_EXT).exists());
 }
 
 /// Re-records `corpus/recorded/` against the real model. Run by the owner:
@@ -467,10 +542,6 @@ async fn live_model() {
     };
     let json = serde_json::to_string_pretty(&manifest).unwrap() + "\n";
     std::fs::write(out.join(MANIFEST_FILE), json).unwrap();
-    let dest = recorded_dir();
-    if dest.exists() {
-        std::fs::remove_dir_all(&dest).unwrap();
-    }
-    std::fs::rename(staging.keep(), &dest).unwrap();
+    swap_in(&staging.keep(), &recorded_dir());
     assert!(released.is_empty(), "the model released: {released:?}");
 }
