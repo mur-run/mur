@@ -14,7 +14,9 @@ categories = ["command-line-utilities", "development-tools"]
 [dependencies]
 serde = { workspace = true }
 serde_bytes = "0.11"
-serde_json = { workspace = true }
+# `float_roundtrip`: the owner proof (#2498) MACs the params as the sender
+# built them and as the runtime re-parsed them; floats must parse exactly.
+serde_json = { workspace = true, features = ["float_roundtrip"] }
 serde_yaml = { workspace = true }
 schemars = { workspace = true }
 serde_yaml_ng = "0.10"

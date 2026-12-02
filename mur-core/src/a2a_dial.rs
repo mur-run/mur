@@ -100,8 +100,8 @@ fn dial_method_inner(
     // Owner methods carry proof that the caller is the user (#2488). Bound to
     // this agent, method and params, stamped, and single-use (#2498), so the
     // socket it lands on can neither re-aim nor repeat it. Attached last: the
-    // params are final here. A token that cannot be read is not fatal: the runtime's refusal
-    // names the cause.
+    // params are final here. A token that cannot be read is not fatal: the
+    // runtime's refusal names the cause.
     let mut params = params;
     if let Err(e) = mur_common::owner_call::attach(&mut params, home, agent_name, method) {
         tracing::warn!(error = %e, "could not read the approval token; sending without owner proof");

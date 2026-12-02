@@ -125,7 +125,7 @@ impl ApprovalAuthority {
         let token = self
             .token
             .as_deref()
-            .ok_or(mur_common::owner_call::Refusal::Mismatch)?;
+            .ok_or(mur_common::owner_call::Refusal::NoToken)?;
         mur_common::owner_call::verify(token, agent, method, params, proof, now)
     }
 

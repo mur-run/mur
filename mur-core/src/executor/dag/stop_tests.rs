@@ -196,7 +196,7 @@ async fn a_stop_mid_turn_cancels_the_member_task_and_returns_promptly() {
         agent_dir.join("running.lock"),
         serde_json::json!({
             "schema": 1, "uuid": "u", "name": "member", "pid": 1, "ppid": 1,
-            "started_at": "t", "binary_version": "test", "proto_version": 1,
+            "started_at": "t", "binary_version": "test", "proto_version": mur_common::build::A2A_PROTO_VERSION,
             "transports": { "stdio": true, "unix_socket": sock.to_str().unwrap() },
             "card_digest": "d", "capabilities": [],
         })
@@ -324,7 +324,7 @@ async fn a_refused_cancel_is_not_reported_as_stopped() {
         agent_dir.join("running.lock"),
         serde_json::json!({
             "schema": 1, "uuid": "u", "name": "member", "pid": 1, "ppid": 1,
-            "started_at": "t", "binary_version": "test", "proto_version": 1,
+            "started_at": "t", "binary_version": "test", "proto_version": mur_common::build::A2A_PROTO_VERSION,
             "transports": { "stdio": true, "unix_socket": sock.to_str().unwrap() },
             "card_digest": "d", "capabilities": [],
         })
@@ -459,7 +459,7 @@ async fn an_error_after_an_accepted_cancel_still_ends_stopped() {
         agent_dir.join("running.lock"),
         serde_json::json!({
             "schema": 1, "uuid": "u", "name": "member", "pid": 1, "ppid": 1,
-            "started_at": "t", "binary_version": "test", "proto_version": 1,
+            "started_at": "t", "binary_version": "test", "proto_version": mur_common::build::A2A_PROTO_VERSION,
             "transports": { "stdio": true, "unix_socket": sock.to_str().unwrap() },
             "card_digest": "d", "capabilities": [],
         })
@@ -565,7 +565,7 @@ async fn a_failed_delegate_dial_still_reports_what_the_member_spent() {
         agent_dir.join("running.lock"),
         serde_json::json!({
             "schema": 1, "uuid": "u", "name": "member", "pid": 1, "ppid": 1,
-            "started_at": "t", "binary_version": "test", "proto_version": 1,
+            "started_at": "t", "binary_version": "test", "proto_version": mur_common::build::A2A_PROTO_VERSION,
             "transports": { "stdio": true, "unix_socket": sock.to_str().unwrap() },
             "card_digest": "d", "capabilities": [],
         })

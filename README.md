@@ -1228,11 +1228,13 @@ Agent** wizard offers the same catalog as a source.
   upgraded agent refuses its owner controls. The proof covers the agent, the
   method and the exact arguments, expires after 60 seconds, and is accepted
   once, so an agent that intercepts one cannot reuse it or change what it does.
-  **Upgrade note:** agents now refuse the older proof format, so a CLI or Hub
-  older than this release gets "update the Hub and the `mur` CLI" until all
-  three are upgraded together. Known limit:
-  [#2497](https://github.com/mur-run/mur/issues/2497) (a sibling agent can claim
-  another agent's submitter rights).
+  **Upgrade note:** from the release after v2.107.0, agents refuse the older
+  proof format, so an older CLI or Hub gets "update the Hub and the `mur`
+  CLI". The other way round, a new CLI or Hub will not send owner controls to
+  an agent still running the old runtime: it says so and asks you to run
+  `mur agent restart <name>`. Restart running agents after upgrading.
+  Known limit: [#2497](https://github.com/mur-run/mur/issues/2497) (a sibling
+  agent can claim another agent's submitter rights).
 - **Long work returns a handle; liveness is a heartbeat** — `fleet_run` and
   `parallel_jobs` answer `{run_id, status: dispatched}` within a second and
   you poll `mur_job_status <run_id>` (or `mur fleet status`); the result lands

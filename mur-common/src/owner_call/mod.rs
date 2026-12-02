@@ -76,8 +76,9 @@ pub fn is_owner_method(method: &str) -> bool {
 ///
 /// The proof covers `params` as they are at this call, so attach it last,
 /// after every other field is set. Every other method is left alone, so the
-/// proof never travels further than it must. When no token exists yet the params go out bare and the runtime's
-/// refusal says why. `params` that are not an object (`null`) become one.
+/// proof never travels further than it must. When no token exists yet the
+/// params go out bare and the runtime's refusal says why. `params` that are
+/// not an object (`null`) become one.
 pub fn attach(params: &mut Value, mur_home: &Path, agent: &str, method: &str) -> io::Result<()> {
     if !is_owner_method(method) {
         return Ok(());

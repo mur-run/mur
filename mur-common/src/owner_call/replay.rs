@@ -8,8 +8,10 @@ use super::proof::{FUTURE_SKEW_SECS, Stamp, WINDOW_SECS};
 
 /// Stamps accepted within the window. A stamp older than the window is
 /// refused as stale by `verify` before it gets here, so forgetting it then
-/// is safe and keeps this bounded by the owner's own call rate — only proofs
-/// that passed the MAC are ever recorded.
+/// is safe. Only proofs that passed the MAC are ever recorded, so the set
+/// holds at most (valid owner calls per second) × (`WINDOW_SECS` +
+/// `FUTURE_SKEW_SECS`) entries, and the full `retain` on each admit stays
+/// cheap at the owner's call rate.
 #[derive(Debug, Default)]
 pub struct SeenProofs {
     seen: Mutex<HashMap<[u8; 16], u64>>,

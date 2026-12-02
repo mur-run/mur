@@ -427,7 +427,12 @@ fn a_peer_trickling_a_line_that_never_ends_is_cut_off_at_the_deadline() {
             std::thread::sleep(Duration::from_millis(50));
         }
     });
-    write_lock(tmp.path(), "trickle", &sock_path, 2);
+    write_lock(
+        tmp.path(),
+        "trickle",
+        &sock_path,
+        mur_common::build::A2A_PROTO_VERSION,
+    );
     assert_dial_stops_at_deadline(tmp.path(), "trickle", Duration::from_millis(800));
     let _ = server.join();
 }
@@ -447,7 +452,12 @@ fn a_peer_streaming_malformed_frames_is_cut_off_at_the_deadline() {
             std::thread::sleep(Duration::from_millis(50));
         }
     });
-    write_lock(tmp.path(), "garbled", &sock_path, 2);
+    write_lock(
+        tmp.path(),
+        "garbled",
+        &sock_path,
+        mur_common::build::A2A_PROTO_VERSION,
+    );
     assert_dial_stops_at_deadline(tmp.path(), "garbled", Duration::from_millis(800));
     let _ = server.join();
 }

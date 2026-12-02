@@ -295,3 +295,39 @@ fn peer_methods_carry_no_owner_proof() {
         "{req}"
     );
 }
+
+/// #2498 B1: a runtime that predates the v2 owner proof cannot read it and
+/// would answer "does not match this MUR home". The dial must stop first and
+/// say "restart the agent" — this is the `mur fleet stop` cancel path.
+#[test]
+fn dial_gates_owner_methods_on_a_pre_v2_proof_runtime() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let adir = tmp.path().join("agents").join("rustsmith");
+    std::fs::create_dir_all(&adir).unwrap();
+    let old = mur_common::build::OWNER_PROOF_V2_MIN_PROTO - 1;
+    let lock = serde_json::json!({
+        "schema": 1, "uuid": "u", "name": "rustsmith", "pid": 1, "ppid": 1,
+        "started_at": "t", "binary_version": "old", "proto_version": old,
+        "transports": {"stdio": true, "unix_socket": "/nonexistent.sock"},
+        "card_digest": "d", "capabilities": [],
+    });
+    std::fs::write(adir.join("running.lock"), lock.to_string()).unwrap();
+
+    for method in ["tasks/cancel", "secret/set", "hitl/pending"] {
+        let err = dial_method(
+            tmp.path(),
+            "rustsmith",
+            method,
+            serde_json::json!({"id": "t"}),
+            DialMode::RequireRunning,
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("stale runtime"), "{method}: {msg}");
+        assert!(
+            msg.contains("mur agent restart rustsmith"),
+            "{method}: {msg}"
+        );
+        assert!(!msg.contains("connect"), "{method}: dialed anyway: {msg}");
+    }
+}

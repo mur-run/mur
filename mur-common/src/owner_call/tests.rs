@@ -199,3 +199,59 @@ fn no_token_yet_sends_the_call_bare() {
     attach(&mut p, home.path(), "alice", "tasks/cancel").unwrap();
     assert_eq!(p, json!({}));
 }
+
+/// #2498 S2(a): the runtime verifies params it re-parsed from the wire, not
+/// the sender's `Value`. Floats, escapes, non-BMP text and extreme integers
+/// must survive serialize → parse with the same canonical bytes.
+#[test]
+fn a_proof_survives_the_wire_round_trip() {
+    let sent = json!({
+        "floats": [0.1, 1e300, -0.0, 2.5e-308, 1.0, 123456.789],
+        "text": "😀 é \"q\" \\ \n \t \u{0001} \u{2028}",
+        "ints": [u64::MAX, i64::MIN, 0, -1],
+        "nested": [{"b": [1, {"z": null, "a": true}], "a": {}}, []],
+        "z": "last", "a": "first",
+    });
+    let p = proof(T, "alice", "model/set", &sent, &stamp(NOW, 7));
+    let wire = serde_json::to_string(&sent).unwrap();
+    let received: Value = serde_json::from_str(&wire).unwrap();
+    assert_eq!(
+        verify(T, "alice", "model/set", &received, &p, NOW),
+        Ok(stamp(NOW, 7))
+    );
+    // Same call written by another encoder: other key order, whitespace,
+    // escaped unicode. The runtime still reads the same params.
+    let other = r#"{ "a":"first","z":"last",
+        "nested":[{"a":{},"b":[1,{"a":true,"z":null}]},[]],
+        "ints":[18446744073709551615,-9223372036854775808,0,-1],
+        "text":"\ud83d\ude00 \u00e9 \"q\" \\ \n \t \u0001 \u2028",
+        "floats":[0.1,1e300,-0.0,2.5e-308,1.0,123456.789] }"#;
+    let received: Value = serde_json::from_str(other).unwrap();
+    assert_eq!(
+        verify(T, "alice", "model/set", &received, &p, NOW),
+        Ok(stamp(NOW, 7))
+    );
+}
+
+/// #2498 S2(c): many callers racing one stamp — exactly one is admitted.
+#[test]
+fn concurrent_admits_of_one_stamp_admit_exactly_one() {
+    use std::sync::Barrier;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    const N: usize = 32;
+    let seen = SeenProofs::default();
+    let gate = Barrier::new(N);
+    let admitted = AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..N {
+            s.spawn(|| {
+                gate.wait();
+                if seen.admit(&stamp(NOW, 3), NOW) {
+                    admitted.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+        }
+    });
+    assert_eq!(admitted.load(Ordering::SeqCst), 1);
+    assert_eq!(seen.len(), 1);
+}

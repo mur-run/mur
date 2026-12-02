@@ -274,10 +274,7 @@ impl Dispatcher {
             return deny("this transport cannot verify the owner");
         };
         if !gate.authority.has_token() {
-            return deny(
-                "the agent could not load the approval token when it started; \
-                 check the agent log, then restart the agent",
-            );
+            return deny(&mur_common::owner_call::Refusal::NoToken.to_string());
         }
         let Some(p) = presented.as_ref().and_then(Value::as_str) else {
             return deny(

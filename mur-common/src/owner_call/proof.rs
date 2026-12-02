@@ -70,6 +70,8 @@ pub enum Refusal {
     Mismatch,
     /// Already used once.
     Replayed,
+    /// The runtime has no approval token to check against.
+    NoToken,
 }
 
 impl std::fmt::Display for Refusal {
@@ -83,6 +85,10 @@ impl std::fmt::Display for Refusal {
             Self::Stale => "the owner proof has expired; send the call again",
             Self::Mismatch => "the owner proof does not match this call or this MUR home",
             Self::Replayed => "the owner proof was already used; send the call again",
+            Self::NoToken => {
+                "the agent could not load the approval token when it started; \
+                 check the agent log, then restart the agent"
+            }
         })
     }
 }
