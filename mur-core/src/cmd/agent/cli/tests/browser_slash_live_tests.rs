@@ -41,6 +41,9 @@ use mur_common::agent::AgentProfile;
 use super::super::stream::STREAM_CHANNEL_CAP;
 use super::super::*;
 
+#[path = "../../../../../tests/support/runtime_startup.rs"]
+mod runtime_startup;
+
 const RUNTIME_BIN_NAME: &str = "mur-agent-runtime";
 /// How far above the test executable `target/<profile>/` can sit. Two levels
 /// before Cargo 1.100 (`<profile>/deps/<test>`); the build-dir layout nests
@@ -243,28 +246,10 @@ fn boot_runtime(
         .spawn()
         .expect("spawn runtime");
     let lock = home.join("agents").join(agent).join("running.lock");
-    let sock = std::path::Path::new(sock_path);
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let mut found = false;
-    while Instant::now() < deadline {
-        if let Ok(meta) = std::fs::metadata(&lock)
-            && meta.len() > 0
-            && sock.exists()
-        {
-            found = true;
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    assert!(
-        found,
-        "runtime did not come up within 5s: running.lock non-empty = {}, socket {sock_path} present = {}",
-        std::fs::metadata(&lock)
-            .map(|m| m.len() > 0)
-            .unwrap_or(false),
-        sock.exists()
-    );
-    RuntimeGuard { child }
+    // Guard first, so a startup panic still SIGTERMs and reaps the child.
+    let guard = RuntimeGuard { child };
+    runtime_startup::wait_for_runtime(&lock, Path::new(sock_path));
+    guard
 }
 
 /// Drain `rx` until `Done`/`Err`/`TurnLost` (or timeout).

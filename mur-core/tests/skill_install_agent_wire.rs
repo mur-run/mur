@@ -24,6 +24,9 @@ use mur_common::trust::skills::SkillTrustStore;
 use mur_core::cmd::skill_install::cmd_install;
 use tempfile::TempDir;
 
+#[path = "support/runtime_startup.rs"]
+mod runtime_startup;
+
 fn locate_runtime_binary() -> Option<PathBuf> {
     let mur = std::path::Path::new(env!("CARGO_BIN_EXE_mur"));
     let candidate = mur.parent()?.join("mur-agent-runtime");
@@ -108,42 +111,15 @@ fn boot_runtime(
         .args(["--profile", agent])
         .spawn()
         .expect("spawn runtime");
-    // Two conditions, both waited for rather than assumed:
-    //
-    //   running.lock non-empty — the runtime came up at all. The macOS SBPL
-    //   sandbox may kill it mid-startup, and a zero-byte lock is that signal.
-    //
-    //   the socket exists — it is actually reachable. This used to be a flat
-    //   `sleep(100ms)` after the lock appeared, which is a bet, not a wait: on
-    //   a loaded CI runner the bind had not happened yet and the test died
-    //   later with `connect …/alice.sock: No such file or directory`, pointing
-    //   at the install path instead of at startup. Waiting on the real
-    //   indicator also returns as soon as it is ready, so the common case is
-    //   faster than the fixed sleep it replaces.
+    // Waits on the real readiness indicators (non-empty running.lock and the
+    // bound socket) instead of a flat sleep: a fixed `sleep(100ms)` here once
+    // let the test die later with `connect …/alice.sock: No such file or
+    // directory`, pointing at the install path instead of at startup.
     let lock = home.join("agents").join(agent).join("running.lock");
-    let sock = std::path::Path::new(sock_path);
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let mut found = false;
-    while Instant::now() < deadline {
-        if let Ok(meta) = std::fs::metadata(&lock)
-            && meta.len() > 0
-            && sock.exists()
-        {
-            found = true;
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    assert!(
-        found,
-        "runtime did not come up within 5s: running.lock non-empty = {}, socket {sock_path} present = {} \
-         (sandbox may have killed it mid-startup)",
-        std::fs::metadata(&lock)
-            .map(|m| m.len() > 0)
-            .unwrap_or(false),
-        sock.exists()
-    );
-    RuntimeGuard { child }
+    // Guard first, so a startup panic still SIGTERMs and reaps the child.
+    let guard = RuntimeGuard { child };
+    runtime_startup::wait_for_runtime(&lock, std::path::Path::new(sock_path));
+    guard
 }
 
 #[test]
