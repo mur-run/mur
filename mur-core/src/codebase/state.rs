@@ -237,7 +237,7 @@ impl CodebaseIndex {
 #[path = "state_tests.rs"]
 mod tests;
 
-/// How many times a read that hit a transient Windows sharing error is retried.
+/// How many times a meta read that hit a transient Windows read error is retried.
 #[cfg(windows)]
 const META_READ_RETRIES: u32 = 20;
 /// Pause between those retries.
@@ -257,11 +257,13 @@ const ERROR_LOCK_VIOLATION: i32 = 33;
 /// and lock violations to `Uncategorized`, so those are matched by raw code —
 /// without that they skipped the retry entirely (#2481).
 ///
-/// `NotFound` is retried too: during the replace the name can briefly resolve
-/// to nothing, and a reader then gets `ERROR_FILE_NOT_FOUND` (#2481, seen on
-/// `main` after #2635). The cost is deliberate and bounded: a meta file that
-/// is really absent (the first index of a project) waits out the whole retry
-/// budget, `META_READ_RETRIES * META_READ_RETRY_DELAY`, once, on Windows only.
+/// `NotFound` is retried too: CI observed a reader getting
+/// `ERROR_FILE_NOT_FOUND` while the file was being replaced (#2481, seen on
+/// `main` after #2635). The mechanism is inferred, not verified — presumably
+/// the name briefly resolves to nothing during the replace. The cost is
+/// deliberate and bounded: a meta file that is really absent (the first index
+/// of a project) waits out the whole retry budget,
+/// `META_READ_RETRIES * META_READ_RETRY_DELAY`, once, on Windows only.
 #[cfg(windows)]
 fn is_transient_read_error(e: &std::io::Error) -> bool {
     matches!(
