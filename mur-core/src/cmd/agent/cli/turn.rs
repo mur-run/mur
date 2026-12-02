@@ -83,15 +83,34 @@ pub(super) async fn submit(app: &mut App, tx: &mpsc::Sender<StreamMsg>) {
             app.set_input(&line);
             return;
         }
+        // A trailing unquoted `&` makes it a job from the start: it never
+        // takes the foreground slot, so the D7 busy check doesn't apply.
+        let (cmd, background) = match shell::strip_background(cmd) {
+            Some(c) => (c.trim_end(), true),
+            None => (cmd, false),
+        };
+        if background {
+            if shell::needs_terminal(cmd) {
+                app.push_system(format!("`{cmd}` needs the terminal — run it without &"));
+                return;
+            }
+            jobs_cmd::launch(app, cmd, true, tx).await;
+            return;
+        }
         // D7: one foreground job. Refuse before spawning — and never assign
         // over a live handle, which would drop its sender and silently
         // cancel the command already running.
         if app.shell.is_running() {
             let msg = match app.running_shell_command() {
                 Some(running) => {
-                    format!("a `!command` is already running (`{running}`) — Ctrl-C to stop it")
+                    format!(
+                        "a `!command` is already running (`{running}`) — Ctrl-C to stop it, Ctrl+B to background it"
+                    )
                 }
-                None => "a `!command` is already running — Ctrl-C to stop it".to_string(),
+                None => {
+                    "a `!command` is already running — Ctrl-C to stop it, Ctrl+B to background it"
+                        .to_string()
+                }
             };
             app.push_system(&msg);
             return;

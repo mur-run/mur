@@ -6,7 +6,7 @@
 //! never knows whether it is a job; only who listens to its generation does.
 
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tokio::sync::{mpsc, oneshot};
 
@@ -18,6 +18,32 @@ use super::stream::StreamMsg;
 use super::turn::{finish_shell_turn, steer_now};
 
 /// This murmur's spool directory: one per process, swept when it is gone.
+/// How long a "quit kills N jobs" warning stays armed for the confirming press.
+pub const QUIT_JOBS_WINDOW: Duration = Duration::from_secs(3);
+
+/// Gate a quit while background jobs run: the first press warns and arms,
+/// a second within `QUIT_JOBS_WINDOW` goes through. `true` = hold the quit.
+/// It never kills anything itself; the teardown after the loop does.
+pub(super) fn quit_needs_confirm(app: &mut App) -> bool {
+    let n = app.jobs.len();
+    if n == 0 {
+        return false;
+    }
+    if app
+        .jobs_quit_armed_at
+        .is_some_and(|t| t.elapsed() < QUIT_JOBS_WINDOW)
+    {
+        app.jobs_quit_armed_at = None;
+        return false;
+    }
+    app.jobs_quit_armed_at = Some(Instant::now());
+    let (s, them) = if n == 1 { ("", "it") } else { ("s", "them") };
+    app.push_system(format!(
+        "{n} job{s} running — quit kills {them}; quit again to confirm"
+    ));
+    true
+}
+
 pub(super) fn spool_dir(app: &App) -> PathBuf {
     shell::session_dir(&app.home, std::process::id())
 }
@@ -121,7 +147,6 @@ fn open_spool(app: &mut App, gen_id: u64) -> Option<shell::Spool> {
 
 /// Move the foreground `!cmd` into the job table without touching the
 /// process. `Ok(job id)`, or `Err(note)` with the foreground unchanged.
-#[allow(dead_code)] // Called by Ctrl+B / `/bg` (Tasks 8, 9); drop this then.
 pub(super) fn detach_foreground(app: &mut App) -> Result<u64, String> {
     let Some(live) = app.live_shell.as_ref() else {
         return Err("no !command is running in the foreground".into());

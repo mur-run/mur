@@ -81,8 +81,6 @@ pub struct LiveShell {
     #[allow(dead_code)] // Read by the live region (Task 10); drop this then.
     pub started: std::time::Instant,
     /// `false` for argv commands (`/deep-research`) that `Ctrl+B` must skip.
-    #[allow(dead_code)]
-    // Read only by `detach_foreground` until Ctrl+B (Task 8); drop this then.
     pub detachable: bool,
 }
 
@@ -247,7 +245,6 @@ pub struct App {
     /// conversation it started in.
     pub session_epoch: u64,
     /// Armed-at for the quit confirmation while background jobs run.
-    #[allow(dead_code)] // Read by the quit confirmation (Task 8); drop this then.
     pub jobs_quit_armed_at: Option<std::time::Instant>,
     /// Title for the full-screen overlay; `None` shows "transcript".
     #[allow(dead_code)] // Read by the job viewer (Task 9); drop this then.

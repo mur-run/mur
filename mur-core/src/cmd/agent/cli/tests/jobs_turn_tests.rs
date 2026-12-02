@@ -170,3 +170,162 @@ async fn ninth_background_launch_is_refused() {
             .contains("8 jobs running — /kill one first")
     );
 }
+
+fn ctrl(c: char) -> Event {
+    Event::Key(crossterm::event::KeyEvent {
+        code: KeyCode::Char(c),
+        modifiers: KeyModifiers::CONTROL,
+        kind: KeyEventKind::Press,
+        state: crossterm::event::KeyEventState::NONE,
+    })
+}
+
+/// Ctrl+B keeps its cursor-back meaning until a `!cmd` is running.
+#[tokio::test]
+async fn ctrl_b_detaches_only_while_a_bang_command_runs() {
+    let (tx, _rx) = mpsc::channel(16);
+    let mut app = App::test_fixture();
+    app.set_input("abc");
+    handle_event(&mut app, ctrl('b'), &tx).await;
+    assert_eq!(app.input.cursor(), (0, 2), "idle: Ctrl+B stays cursor-back");
+    assert!(app.jobs.is_empty());
+    let (c, _r) = tokio::sync::oneshot::channel();
+    app.shell.begin(0, c).unwrap();
+    app.begin_shell("sleep 9");
+    handle_event(&mut app, ctrl('b'), &tx).await;
+    assert_eq!(app.jobs.len(), 1);
+    assert!(app.live_shell.is_none() && app.shell.is_idle());
+}
+
+/// Ctrl+C stops the foreground, then cancels the turn — never a job.
+#[tokio::test]
+async fn ctrl_c_never_reaches_background_jobs() {
+    let (tx, _rx) = mpsc::channel(16);
+    let mut app = App::test_fixture();
+    let (jt, mut jr) = tokio::sync::oneshot::channel();
+    let g = app.shell.alloc_gen();
+    let origin = jobs_cmd::origin_now(&app);
+    app.jobs
+        .insert(
+            shell::Detached {
+                gen_id: g,
+                pid: 0,
+                cancel: jt,
+            },
+            "build".into(),
+            std::time::Instant::now(),
+            String::new(),
+            origin,
+            None,
+        )
+        .unwrap();
+    let (ft, _fr) = tokio::sync::oneshot::channel();
+    app.shell.begin(0, ft).unwrap();
+    app.begin_shell("sleep 9");
+    handle_ctrl_c(&mut app, &tx); // stops the foreground
+    app.streaming = true;
+    app.current_task_id = Some("t".into());
+    handle_ctrl_c(&mut app, &tx); // cancels the turn
+    assert!(jr.try_recv().is_err(), "the job was never signalled");
+    assert_eq!(app.jobs.len(), 1);
+}
+
+/// `!cmd &` goes straight to the job table; the foreground stays free.
+#[tokio::test]
+async fn trailing_ampersand_starts_a_job() {
+    let (tx, _rx) = mpsc::channel(16);
+    let mut app = App::test_fixture();
+    app.set_input("!sleep 30 &");
+    submit(&mut app, &tx).await;
+    assert_eq!(app.jobs.len(), 1);
+    assert!(app.live_shell.is_none() && app.shell.is_idle());
+    app.jobs.kill_all_now();
+}
+
+/// A command that needs the real terminal can't be backgrounded.
+#[tokio::test]
+async fn interactive_command_with_ampersand_is_refused() {
+    let (tx, _rx) = mpsc::channel(16);
+    let mut app = App::test_fixture();
+    app.set_input("!mur browser auth &");
+    submit(&mut app, &tx).await;
+    assert!(app.jobs.is_empty() && app.pending_handover.is_none());
+    assert!(
+        app.messages
+            .last()
+            .unwrap()
+            .text
+            .contains("run it without &")
+    );
+}
+
+/// The busy note names the new escape hatch.
+#[tokio::test]
+async fn busy_note_offers_ctrl_b() {
+    let (tx, _rx) = mpsc::channel(16);
+    let mut app = App::test_fixture();
+    let (c, _r) = tokio::sync::oneshot::channel();
+    app.shell.begin(0, c).unwrap();
+    app.begin_shell("sleep 9");
+    app.set_input("!ls");
+    submit(&mut app, &tx).await;
+    assert!(
+        app.messages
+            .last()
+            .unwrap()
+            .text
+            .contains("Ctrl+B to background it")
+    );
+}
+
+#[tokio::test]
+async fn quit_with_running_jobs_confirms_once() {
+    let (tx, _rx) = mpsc::channel(16);
+    let mut app = App::test_fixture();
+    start_job(&mut app, "build");
+    request_quit(&mut app, &tx);
+    assert!(!app.should_quit);
+    assert!(
+        app.messages
+            .last()
+            .unwrap()
+            .text
+            .contains("1 job running — quit kills it")
+    );
+    request_quit(&mut app, &tx);
+    assert!(
+        app.should_quit,
+        "confirmed; Task 11's teardown kills the groups"
+    );
+}
+
+/// Any other key disarms the confirmation; the next quit warns again.
+#[tokio::test]
+async fn other_key_disarms_the_jobs_quit() {
+    let (tx, _rx) = mpsc::channel(16);
+    let mut app = App::test_fixture();
+    start_job(&mut app, "build");
+    handle_event(&mut app, ctrl('d'), &tx).await;
+    assert!(app.jobs_quit_armed_at.is_some());
+    handle_event(&mut app, ctrl('u'), &tx).await;
+    assert!(app.jobs_quit_armed_at.is_none());
+    handle_event(&mut app, ctrl('d'), &tx).await;
+    assert!(
+        !app.should_quit,
+        "disarmed: warns again instead of quitting"
+    );
+}
+
+/// The Ctrl+C double press is a quit too, and asks the same way.
+#[tokio::test]
+async fn ctrl_c_double_press_confirms_with_jobs() {
+    let (tx, _rx) = mpsc::channel(16);
+    let mut app = App::test_fixture();
+    start_job(&mut app, "build");
+    handle_ctrl_c(&mut app, &tx);
+    handle_ctrl_c(&mut app, &tx);
+    assert!(!app.should_quit, "jobs warn first");
+    handle_ctrl_c(&mut app, &tx);
+    handle_ctrl_c(&mut app, &tx);
+    assert!(app.should_quit);
+}

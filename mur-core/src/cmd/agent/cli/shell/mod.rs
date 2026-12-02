@@ -196,7 +196,6 @@ impl ShellState {
     ///
     /// `None` for an idle slot, and for a `Cancelling` one — a command that
     /// has already been signalled is on its way out, not a job to keep.
-    #[allow(dead_code)] // Called by Ctrl+B / `/bg` (Tasks 8, 9); drop this then.
     pub fn detach(&mut self) -> Option<Detached> {
         match std::mem::take(&mut self.slot) {
             Slot::Running {
