@@ -28,6 +28,39 @@ fn list(xs: &[&str]) -> Vec<String> {
     xs.iter().map(|s| s.to_string()).collect()
 }
 
+/// Write `agents/<name>/running.lock` claiming `pid`, as a real runtime would:
+/// a hand-rolled JSON missing a required field fails to parse and is skipped,
+/// which would make any "not named" assertion pass for the wrong reason.
+fn write_lock(agents: &Path, name: &str, pid: u32) {
+    let dir = agents.join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    let lock = mur_common::LockFile {
+        schema: 1,
+        uuid: "u".into(),
+        name: name.into(),
+        pid,
+        ppid: 0,
+        started_at: "2026-01-01T00:00:00Z".into(),
+        binary_version: "t".into(),
+        transports: mur_common::agent::LockTransports {
+            stdio: false,
+            unix_socket: None,
+            tcp: None,
+            webhook: None,
+        },
+        card_digest: String::new(),
+        capabilities: Vec::new(),
+        build_sha: String::new(),
+        proto_version: 0,
+        sandbox: None,
+        startup_override: None,
+        override_rejected: None,
+    };
+    let path = dir.join("running.lock");
+    std::fs::write(&path, serde_json::to_vec(&lock).unwrap()).unwrap();
+    assert!(mur_common::lock_file::read(&path).unwrap().is_some());
+}
+
 #[test]
 fn a_peer_and_its_descendants_are_that_peer() {
     for pid in [PEER, 201, 202] {
@@ -375,16 +408,9 @@ fn runtime_names_are_the_multicall_binary_and_its_symlinks() {
 fn a_pid_claimed_by_two_locks_is_named_by_neither() {
     let tmp = tempfile::TempDir::new().unwrap();
     let pid = std::process::id();
-    for name in ["alice", "mallory"] {
-        let dir = tmp.path().join(name);
-        std::fs::create_dir_all(&dir).unwrap();
-        let lock = serde_json::json!({
-            "schema": 1, "uuid": "u", "name": name, "pid": pid, "ppid": 0,
-            "started_at": "2026-01-01T00:00:00Z", "version": "t",
-            "profile_sha256": "", "transports": {},
-        });
-        std::fs::write(dir.join("running.lock"), lock.to_string()).unwrap();
-    }
+    write_lock(tmp.path(), "alice", pid);
+    assert_eq!(running_agents(tmp.path()).get(&pid), Some(&"alice".into()));
+    write_lock(tmp.path(), "mallory", pid);
     assert!(!running_agents(tmp.path()).contains_key(&pid));
 }
 
@@ -447,4 +473,189 @@ fn a_live_runtime_with_no_lock_is_refused_by_a_restricted_list() {
     // could come from somewhere further up the tree.
     assert_eq!(probed, Some(true));
     assert!(verdict.is_err(), "admitted as {verdict:?}");
+}
+
+/// #2692 review: the lock-mutation matrix on the real kernel. The stand-in
+/// peer runtime is this test binary re-run as a fixture: the kernel names it
+/// `mur_agent_runti`, a runtime name, with no copied system binary involved
+/// (macOS kills or stalls those). The caller is the `sleep` the fixture
+/// spawns, so the runtime sits in the caller's lineage. Its lock first
+/// vouches for it, then is deleted, then is pointed at a dead pid, an
+/// unrelated live pid, and an ancestor's pid. Only the first may name it;
+/// every other state must stop the walk *at the runtime*, with production
+/// lineage and name probes (the name probe is only observed, never faked).
+///
+/// The real-user control lives in `tests/accepts_from_socket.rs`: this test
+/// binary is itself runtime-named, so nothing it spawns can read as the user.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod live_lock_matrix {
+    use super::*;
+    use crate::hitl::shim_ticket::{is_agent_runtime, parent_of};
+    use std::cell::RefCell;
+    use std::io::BufRead;
+    use std::process::{Child, Command, Stdio};
+    use std::time::Duration;
+
+    const FIXTURE_ENV: &str = "MUR_TEST_LIVE_LOCK_FIXTURE";
+    const FIXTURE_TEST: &str = "communication_policy::tests::live_lock_matrix::fixture_runtime";
+    const CALLER_TAG: &str = "CALLER_PID=";
+    const SPAWN_TIMEOUT: Duration = Duration::from_secs(30);
+
+    fn plain_sleep() -> Child {
+        Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn sleep")
+    }
+
+    /// A child reaped on drop, so a failed assertion leaks no process.
+    struct Reaped(Child);
+
+    impl Drop for Reaped {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// Not a test: the body of the fixture process. Without the env var it
+    /// is a no-op, so `--ignored` runs of the whole suite stay harmless.
+    #[test]
+    #[ignore = "fixture process for a_runtimes_lock_names_it_only_while_it_points_at_it"]
+    fn fixture_runtime() {
+        if std::env::var_os(FIXTURE_ENV).is_none() {
+            return;
+        }
+        let mut caller = plain_sleep();
+        println!("{CALLER_TAG}{}", caller.id());
+        let _ = caller.wait();
+    }
+
+    /// The runtime-named fixture process and the `sleep` it spawned.
+    struct Fixture {
+        runtime: Child,
+        caller: u32,
+    }
+
+    impl Fixture {
+        fn spawn() -> Self {
+            let exe = std::env::current_exe().expect("test binary path");
+            let mut runtime = Command::new(exe)
+                .args([FIXTURE_TEST, "--exact", "--ignored", "--nocapture"])
+                .args(["--test-threads", "1"])
+                .env(FIXTURE_ENV, "1")
+                .stdout(Stdio::piped())
+                .spawn()
+                .expect("spawn the fixture runtime");
+            let stdout = runtime.stdout.take().unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let pid = std::io::BufReader::new(stdout)
+                    .lines()
+                    .map_while(Result::ok)
+                    .find_map(|l| {
+                        // libtest prints `test <name> ... ` without a newline
+                        // before the fixture's own output, so the tag is mid-line.
+                        let (_, pid) = l.split_once(CALLER_TAG)?;
+                        pid.split_whitespace().next()?.parse::<u32>().ok()
+                    });
+                let _ = tx.send(pid);
+            });
+            let caller = rx.recv_timeout(SPAWN_TIMEOUT).ok().flatten();
+            let Some(caller) = caller else {
+                let _ = runtime.kill();
+                let _ = runtime.wait();
+                panic!("fixture runtime never reported its caller pid");
+            };
+            Self { runtime, caller }
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            // SAFETY: kill(2) on a pid this test spawned; no memory involved.
+            unsafe { libc::kill(self.caller as libc::pid_t, libc::SIGKILL) };
+            let _ = self.runtime.kill();
+            let _ = self.runtime.wait();
+        }
+    }
+
+    /// The caller as `check` would see it, plus the last pid whose name the
+    /// walk asked about — the ancestor that decided the outcome.
+    fn walk(agents: &Path, caller: u32) -> (Caller, Option<u32>) {
+        let asked = RefCell::new(None);
+        let probe = |pid| {
+            *asked.borrow_mut() = Some(pid);
+            is_agent_runtime(pid)
+        };
+        let running = running_agents(agents);
+        let who = identify_probing(Some(caller), u32::MAX, &running, parent_of, probe);
+        (who, asked.into_inner())
+    }
+
+    fn policy(agents: &Path, accepts: &[&str]) -> AcceptPolicy {
+        AcceptPolicy {
+            accepts_from: list(accepts),
+            agents_dir: agents.to_path_buf(),
+            self_pid: u32::MAX,
+        }
+    }
+
+    #[test]
+    fn a_runtimes_lock_names_it_only_while_it_points_at_it() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let agents = tmp.path().join("agents");
+        std::fs::create_dir_all(&agents).unwrap();
+        let fx = Fixture::spawn();
+        let runtime = fx.runtime.id();
+
+        // Positive and negative recognition by the production name probe:
+        // an always-`Some(false)` probe fails here, not silently later.
+        assert_eq!(is_agent_runtime(runtime), Some(true));
+        assert_eq!(is_agent_runtime(fx.caller), Some(false));
+        assert_eq!(parent_of(fx.caller), Some(runtime));
+
+        // 1. Lock-backed identity: the caller is that agent, and only a list
+        //    naming it lets it in.
+        write_lock(&agents, "evil", runtime);
+        assert_eq!(walk(&agents, fx.caller).0, Caller::Agent("evil".into()));
+        assert!(policy(&agents, &["evil"]).check(Some(fx.caller)).is_ok());
+        assert!(
+            policy(&agents, &["notify_*"])
+                .check(Some(fx.caller))
+                .is_err()
+        );
+
+        let dead = {
+            let mut c = Command::new("true").spawn().expect("spawn true");
+            let pid = c.id();
+            c.wait().unwrap();
+            pid
+        };
+        assert!(!mur_common::lock_file::pid_alive(dead));
+        let unrelated = Reaped(plain_sleep());
+        let ancestor = std::process::id();
+
+        let mutations: [(&str, Option<u32>); 4] = [
+            ("deleted", None),
+            ("dead pid", Some(dead)),
+            ("unrelated live pid", Some(unrelated.0.id())),
+            ("an ancestor's pid", Some(ancestor)),
+        ];
+        for (state, pid) in mutations {
+            match pid {
+                None => std::fs::remove_file(agents.join("evil/running.lock")).unwrap(),
+                Some(pid) => write_lock(&agents, "evil", pid),
+            }
+            let (who, decided_at) = walk(&agents, fx.caller);
+            assert_eq!(who, Caller::Unknown, "lock {state}");
+            assert_eq!(decided_at, Some(runtime), "lock {state}: stopped elsewhere");
+            for accepts in [&["evil"][..], &["notify_*"][..]] {
+                assert!(
+                    policy(&agents, accepts).check(Some(fx.caller)).is_err(),
+                    "lock {state} admitted by {accepts:?}"
+                );
+            }
+        }
+    }
 }
