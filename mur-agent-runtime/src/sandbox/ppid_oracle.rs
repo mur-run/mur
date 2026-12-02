@@ -17,8 +17,9 @@
 //! helper, and the answer is a ppid — nothing a `ps` would not show.
 //!
 //! Wire: the helper prints [`READY`] on a line of its own, then answers each
-//! request line (a decimal pid) with a line holding the parent pid or
-//! [`UNKNOWN`]. It exits on stdin EOF, i.e. when the runtime goes away.
+//! request line with one line. A decimal pid asks for its parent pid; `c <pid>`
+//! asks for its kernel process name (`comm`). Either answer is [`UNKNOWN`]
+//! when it cannot be read. It exits on stdin EOF, i.e. when the runtime goes away.
 //! Anything printed before `READY` is skipped (a test harness re-exec prints
 //! its banner first).
 
@@ -30,15 +31,22 @@ use std::sync::{Mutex, OnceLock};
 pub const SUBCOMMAND: &str = "ppid-oracle";
 /// The handshake line the helper prints before serving.
 pub const READY: &str = "mur-ppid-oracle-ready";
-/// The answer for a pid whose parent could not be read.
+/// The answer for a pid whose parent or name could not be read.
 pub const UNKNOWN: &str = "-";
+/// Request prefix asking for a pid's process name instead of its parent.
+const COMM_REQUEST: &str = "c ";
 
 /// When `argv` names the oracle subcommand, serve on stdin/stdout and exit;
 /// otherwise return. Called from the supervisor entrypoint before every side
 /// effect, like the ssh bypass probe.
 pub fn exit_if_oracle(argv: &[String]) {
     if argv.get(1).map(String::as_str) == Some(SUBCOMMAND) {
-        let _ = serve(io::stdin().lock(), io::stdout().lock(), read_ppid);
+        let _ = serve(
+            io::stdin().lock(),
+            io::stdout().lock(),
+            read_ppid,
+            read_comm,
+        );
         std::process::exit(0);
     }
 }
@@ -48,12 +56,25 @@ pub fn serve(
     input: impl BufRead,
     mut out: impl Write,
     parent: impl Fn(u32) -> Option<u32>,
+    comm: impl Fn(u32) -> Option<String>,
 ) -> io::Result<()> {
     writeln!(out, "{READY}")?;
     out.flush()?;
     for line in input.lines() {
-        match line?.trim().parse::<u32>().ok().and_then(&parent) {
-            Some(p) => writeln!(out, "{p}")?,
+        let line = line?;
+        let line = line.trim();
+        let answer = match line.strip_prefix(COMM_REQUEST) {
+            Some(pid) => pid.trim().parse::<u32>().ok().and_then(&comm),
+            None => line
+                .parse::<u32>()
+                .ok()
+                .and_then(&parent)
+                .map(|p| p.to_string()),
+        };
+        // A name never holds a newline, but this is a line protocol: never
+        // let one through to desynchronise the next answer.
+        match answer.filter(|a| !a.contains('\n')) {
+            Some(a) => writeln!(out, "{a}")?,
             None => writeln!(out, "{UNKNOWN}")?,
         }
         out.flush()?;
@@ -74,6 +95,19 @@ pub fn read_ppid(pid: u32) -> Option<u32> {
 
 #[cfg(not(target_os = "linux"))]
 pub fn read_ppid(_pid: u32) -> Option<u32> {
+    None
+}
+
+/// Read `pid`'s process name from procfs. `None` off Linux, for a gone
+/// process, or when the sandbox denies the read.
+#[cfg(target_os = "linux")]
+pub fn read_comm(pid: u32) -> Option<String> {
+    let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
+    Some(comm.trim_end_matches('\n').to_string())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn read_comm(_pid: u32) -> Option<String> {
     None
 }
 
@@ -122,15 +156,25 @@ impl Oracle {
     /// Ask for `pid`'s parent. `None` on any failure: the lineage walk then
     /// stops, which every caller treats as "not descended" (fail closed).
     pub fn parent_of(&self, pid: u32) -> Option<u32> {
+        self.ask(&pid.to_string())?.parse().ok()
+    }
+
+    /// Ask for `pid`'s process name. `None` on any failure.
+    pub fn comm_of(&self, pid: u32) -> Option<String> {
+        self.ask(&format!("{COMM_REQUEST}{pid}"))
+    }
+
+    fn ask(&self, request: &str) -> Option<String> {
         let mut guard = self.io.lock().ok()?;
         let (w, r) = &mut *guard;
-        writeln!(w, "{pid}").ok()?;
+        writeln!(w, "{request}").ok()?;
         w.flush().ok()?;
         let mut line = String::new();
         if r.read_line(&mut line).ok()? == 0 {
             return None;
         }
-        line.trim().parse().ok()
+        let answer = line.trim_end_matches(['\n', '\r']);
+        (answer != UNKNOWN).then(|| answer.to_string())
     }
 }
 

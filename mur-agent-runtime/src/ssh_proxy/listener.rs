@@ -228,13 +228,14 @@ pub type PeerGate = Arc<dyn Fn(Option<u32>) -> Result<(), String> + Send + Sync>
 /// Admit only this agent and processes it spawned: the lineage walk the A2A
 /// gate uses, but nothing else counts — not the user, not a peer agent.
 pub fn self_only_gate(self_pid: u32, agents_dir: PathBuf) -> PeerGate {
-    use crate::communication_policy::{Caller, identify, running_agents};
+    use crate::communication_policy::{Caller, identify_probing, running_agents};
     Arc::new(move |pid| {
-        match identify(
+        match identify_probing(
             pid,
             self_pid,
             &running_agents(&agents_dir),
             crate::hitl::shim_ticket::parent_of,
+            crate::hitl::shim_ticket::is_agent_runtime,
         ) {
             Caller::SelfAgent => Ok(()),
             Caller::Agent(name) => Err(format!("peer belongs to agent '{name}'")),
