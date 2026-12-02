@@ -1,11 +1,9 @@
 use super::*;
 use mur_common::agent::{McpServerEntry, McpServerStatus};
-use std::os::unix::fs::PermissionsExt;
 
 fn bin(dir: &Path, name: &str, body: &str) -> PathBuf {
     let p = dir.join(name);
-    std::fs::write(&p, body).unwrap();
-    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    mur_common::test_fs::write_exe(&p, body.as_bytes());
     p.canonicalize().unwrap()
 }
 

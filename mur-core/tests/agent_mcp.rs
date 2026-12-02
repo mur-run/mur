@@ -2,6 +2,7 @@
 #![cfg(unix)]
 
 use mur_common::AgentProfile;
+use mur_common::test_fs::write_exe;
 use std::process::Command;
 use tempfile::TempDir;
 
@@ -171,18 +172,13 @@ fn mcp_remove_and_rename() {
 #[test]
 fn mcp_add_pins_and_grants_the_bundled_server_the_runtime_launches() {
     use sha2::{Digest, Sha256};
-    use std::os::unix::fs::PermissionsExt;
 
     let mur_home = TempDir::new().unwrap();
     let bin_dir = TempDir::new().unwrap();
     mur_create(mur_home.path(), bin_dir.path(), "agent_x");
 
-    let write_exe = |p: &std::path::Path, body: &[u8]| {
-        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-        std::fs::write(p, body).unwrap();
-        std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
-    };
     let bundled = mur_home.path().join("mcp-servers").join("mur-mcp-server");
+    std::fs::create_dir_all(bundled.parent().unwrap()).unwrap();
     write_exe(&bundled, b"#!/bin/sh\n# bundled copy\n");
     let path_dir = TempDir::new().unwrap();
     write_exe(
@@ -232,18 +228,13 @@ fn mcp_add_pins_and_grants_the_bundled_server_the_runtime_launches() {
 #[test]
 fn mcp_pin_and_inspect_judge_the_bundled_server_the_runtime_launches() {
     use sha2::{Digest, Sha256};
-    use std::os::unix::fs::PermissionsExt;
 
     let mur_home = TempDir::new().unwrap();
     let bin_dir = TempDir::new().unwrap();
     mur_create(mur_home.path(), bin_dir.path(), "agent_x");
 
-    let write_exe = |p: &std::path::Path, body: &[u8]| {
-        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-        std::fs::write(p, body).unwrap();
-        std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
-    };
     let bundled = mur_home.path().join("mcp-servers").join("mur-mcp-server");
+    std::fs::create_dir_all(bundled.parent().unwrap()).unwrap();
     write_exe(&bundled, b"#!/bin/sh\n# bundled copy\n");
     let path_dir = TempDir::new().unwrap();
     write_exe(
