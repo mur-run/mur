@@ -203,6 +203,9 @@ pub(super) fn handle_stream(app: &mut App, msg: StreamMsg, tx: &mpsc::Sender<Str
             // is open now.
             if app.shell.accepts(gen_id) {
                 app.append_shell_output(&chunk);
+            } else {
+                // A job's generation; anything else is dropped by the table.
+                app.jobs.push_output(gen_id, &chunk);
             }
         }
         StreamMsg::ShellDone { gen_id, cmd, end } => {
@@ -211,6 +214,11 @@ pub(super) fn handle_stream(app: &mut App, msg: StreamMsg, tx: &mpsc::Sender<Str
             // even for a generation the UI has retired — otherwise a quit
             // would keep signalling a dead group (§3.5).
             app.shell.done(gen_id);
+            // A job never opens a turn: it steers, queues, or says why not.
+            if let Some(job) = app.jobs.take_by_gen(gen_id) {
+                jobs_cmd::finish_job(app, job, &end, tx);
+                return;
+            }
             // Conditional: a retired generation has already had its card
             // finalised by `stop_shell` (D11), so there is nothing to draw
             // and nothing to route.

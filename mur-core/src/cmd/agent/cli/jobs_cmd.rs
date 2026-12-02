@@ -1,0 +1,226 @@
+//! Glue between the `!cmd` launcher, the foreground slot and the job table:
+//! start a command (foreground or `&`), move the running one to the
+//! background, and settle a job that finished.
+//!
+//! The spawned task is the same in every case — `run` then `ShellDone`. It
+//! never knows whether it is a job; only who listens to its generation does.
+
+use std::path::PathBuf;
+use std::time::Instant;
+
+use tokio::sync::{mpsc, oneshot};
+
+use super::app::App;
+use super::persist;
+use super::shell::{self, Home, JobOrigin, JobRoute};
+use super::slash_cmds;
+use super::stream::StreamMsg;
+use super::turn::{finish_shell_turn, steer_now};
+
+/// This murmur's spool directory: one per process, swept when it is gone.
+pub(super) fn spool_dir(app: &App) -> PathBuf {
+    shell::session_dir(&app.home, std::process::id())
+}
+
+/// Where a job started right now belongs.
+pub(super) fn origin_now(app: &App) -> JobOrigin {
+    JobOrigin {
+        epoch: app.session_epoch,
+        channel_id: app.channel.as_ref().map(|c| c.id.clone()),
+        tag: app
+            .channel
+            .as_ref()
+            .map(|c| slash_cmds::handle_of(c.ordinal, &c.handle))
+            .unwrap_or_else(|| shell::UNSAVED_TAG.into()),
+    }
+}
+
+/// Spawn `cmd`. `background` makes it a job from the start; otherwise it
+/// takes the foreground slot exactly as a plain `!cmd` always has.
+pub(super) async fn launch(
+    app: &mut App,
+    cmd: &str,
+    background: bool,
+    tx: &mpsc::Sender<StreamMsg>,
+) {
+    // Refuse before spawning: a process with nowhere to live would have to
+    // be killed again.
+    if background && app.jobs.len() >= shell::MAX_JOBS {
+        app.push_system(shell::jobs_full_note());
+        return;
+    }
+    let (child, pid) = match shell::spawn(cmd, app.shell_term_size()).await {
+        Ok(v) => v,
+        Err(e) => {
+            // Nothing to cancel and nothing to stream: one finished card.
+            app.begin_shell(cmd);
+            let end = shell::ShellEnd::SpawnFailed(e.to_string());
+            let output = app.finish_shell(&end);
+            finish_shell_turn(app, cmd, &end, output, tx);
+            return;
+        }
+    };
+    let (cancel_tx, cancel_rx) = oneshot::channel();
+    let (gen_id, spool) = if background {
+        let gen_id = app.shell.alloc_gen();
+        let d = shell::Detached {
+            gen_id,
+            pid,
+            cancel: cancel_tx,
+        };
+        let spool = open_spool(app, gen_id);
+        let path = spool.as_ref().map(|s| s.path().to_path_buf());
+        let origin = origin_now(app);
+        match app.jobs.insert(
+            d,
+            cmd.to_string(),
+            Instant::now(),
+            String::new(),
+            origin,
+            path,
+        ) {
+            Ok(id) => app.push_system(format!(
+                "[{id}] started in the background — /jobs to list, /kill {id} to stop"
+            )),
+            Err(_) => {
+                // Unreachable given the cap check above; refuse rather than leak.
+                shell::signal_group(pid, shell::SIGKILL_NUM);
+                return;
+            }
+        }
+        (gen_id, spool)
+    } else {
+        let Some(gen_id) = app.shell.begin(pid, cancel_tx) else {
+            // Unreachable given the caller's busy check; refuse rather than leak.
+            shell::signal_group(pid, shell::SIGKILL_NUM);
+            return;
+        };
+        // D2: the live region exists from the keypress, so `!sleep 45` is
+        // visibly running rather than silent for 45 seconds.
+        app.begin_shell(cmd);
+        (gen_id, open_spool(app, gen_id))
+    };
+    let (cmd, t) = (cmd.to_string(), tx.clone());
+    tokio::spawn(async move {
+        let end = shell::run(child, pid, gen_id, t.clone(), cancel_rx, spool).await;
+        let _ = t.send(StreamMsg::ShellDone { gen_id, cmd, end }).await;
+    });
+}
+
+/// The spool for `gen_id`, or `None` with one note: a job without one still
+/// runs, it just has no full log for `/jobs N`.
+fn open_spool(app: &mut App, gen_id: u64) -> Option<shell::Spool> {
+    match shell::Spool::create(&spool_dir(app), gen_id) {
+        Ok(s) => Some(s),
+        Err(e) => {
+            app.push_system(format!("job output is not being saved to disk: {e}"));
+            None
+        }
+    }
+}
+
+/// Move the foreground `!cmd` into the job table without touching the
+/// process. `Ok(job id)`, or `Err(note)` with the foreground unchanged.
+#[allow(dead_code)] // Called by Ctrl+B / `/bg` (Tasks 8, 9); drop this then.
+pub(super) fn detach_foreground(app: &mut App) -> Result<u64, String> {
+    let Some(live) = app.live_shell.as_ref() else {
+        return Err("no !command is running in the foreground".into());
+    };
+    if !live.detachable {
+        return Err("this command can't be backgrounded".into());
+    }
+    if app.jobs.len() >= shell::MAX_JOBS {
+        return Err(shell::jobs_full_note());
+    }
+    // `None` for a command already being cancelled: it is on its way out.
+    let Some(d) = app.shell.detach() else {
+        return Err("no !command is running in the foreground".into());
+    };
+    let gen_id = d.gen_id;
+    let live = app.live_shell.take().expect("checked above");
+    let spool = spool_dir(app).join(format!("{gen_id}.log"));
+    let spool = spool.exists().then_some(spool);
+    let tail = shell::cap_tail(&live.text, shell::JOB_TAIL_BYTES);
+    let origin = origin_now(app);
+    match app
+        .jobs
+        .insert(d, live.cmd.clone(), live.started, tail, origin, spool)
+    {
+        Ok(id) => {
+            app.push_system(format!("[{id}] moved to the background"));
+            Ok(id)
+        }
+        Err(d) => {
+            // Unreachable given the cap check; put everything back as it was.
+            let _ = app.shell.adopt(d);
+            app.live_shell = Some(live);
+            Err(shell::jobs_full_note())
+        }
+    }
+}
+
+/// Settle a finished job: write its card where it belongs, then hand its
+/// output to the agent — steer, queue, or skip. Never opens a turn.
+pub(super) fn finish_job(
+    app: &mut App,
+    job: shell::Job,
+    end: &shell::ShellEnd,
+    tx: &mpsc::Sender<StreamMsg>,
+) {
+    let mut body = job.tail.clone();
+    if let Some(t) = end.card_tail() {
+        if !body.is_empty() && !body.ends_with('\n') {
+            body.push('\n');
+        }
+        body.push_str(&t);
+    }
+    let body = body.trim_end().to_string();
+    let card = if body.is_empty() {
+        format!("$ {}", job.cmd)
+    } else {
+        format!("$ {}\n{body}", job.cmd)
+    };
+    let cur_channel = app.channel.as_ref().map(|c| c.id.clone());
+    let home = shell::resolve_home(&job.origin, app.session_epoch, cur_channel.as_deref());
+    match &home {
+        Home::Current => {
+            let _ = app.push_job_card(&card);
+        }
+        Home::Other(channel_id) => {
+            let written = persist::Session::open_existing(&app.home, &app.agent, channel_id)
+                .and_then(|mut s| s.append("shell", &card, None, &[]));
+            let status = end
+                .card_tail()
+                .map(|t| t.trim_matches(['[', ']']).to_string())
+                .unwrap_or_else(|| "exit 0".into());
+            match written {
+                Ok(_) => app.push_system(format!(
+                    "[{}] {} finished ({status}) — card written to {}",
+                    job.id, job.cmd, job.origin.tag
+                )),
+                Err(e) => app.push_system(format!(
+                    "[{}] {} finished ({status}) — could not write its card to {}: {e:#}",
+                    job.id, job.cmd, job.origin.tag
+                )),
+            }
+        }
+        // Its conversation was never saved: show it here, persist nothing.
+        // The route below says why it goes no further.
+        Home::Lost => app.show_job_card(&card),
+    }
+    let block = shell::shell_block(&job.cmd, &shell::cap_tail(&body, shell::SHELL_MAX_BYTES));
+    match shell::route_job_output(
+        end.reaches_agent(),
+        &home,
+        app.streaming,
+        app.current_task_id.as_deref(),
+    ) {
+        JobRoute::Steer(task_id) => {
+            let label = format!("$ {} output", job.cmd);
+            steer_now(app, task_id, block, &label, tx);
+        }
+        JobRoute::Queue => app.jobs.enqueue(job.origin.clone(), block),
+        JobRoute::Skip(why) => app.push_system(why),
+    }
+    // The spool file stays: `/jobs N` reads it until murmur exits.
+}

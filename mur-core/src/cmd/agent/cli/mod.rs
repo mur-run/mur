@@ -40,6 +40,7 @@ mod footer;
 mod handover;
 mod hitl;
 mod input;
+mod jobs_cmd;
 mod key_dispatch;
 mod login;
 mod manage;

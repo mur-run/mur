@@ -113,33 +113,7 @@ pub(super) async fn submit(app: &mut App, tx: &mpsc::Sender<StreamMsg>) {
             super::term::note_handover_deferred(app, &format!("!{cmd}"));
             return;
         }
-        let (child, pid) = match shell::spawn(cmd, app.shell_term_size()).await {
-            Ok(v) => v,
-            Err(e) => {
-                // Nothing to cancel and nothing to stream: one finished card.
-                app.begin_shell(cmd);
-                let end = shell::ShellEnd::SpawnFailed(e.to_string());
-                let output = app.finish_shell(&end);
-                finish_shell_turn(app, cmd, &end, output, tx);
-                return;
-            }
-        };
-        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
-        let Some(gen_id) = app.shell.begin(pid, cancel_tx) else {
-            // Unreachable given the guard above; refuse rather than leak.
-            shell::signal_group(pid, shell::SIGKILL_NUM);
-            return;
-        };
-        // D2: the card exists from the keypress, so `!sleep 45` is visibly
-        // running rather than silent for 45 seconds. No "running …" system
-        // line: the card carries its own footer, and two indicators for one
-        // command is one too many.
-        app.begin_shell(cmd);
-        let (cmd, t) = (cmd.to_string(), tx.clone());
-        tokio::spawn(async move {
-            let end = shell::run(child, pid, gen_id, t.clone(), cancel_rx, None).await;
-            let _ = t.send(StreamMsg::ShellDone { gen_id, cmd, end }).await;
-        });
+        jobs_cmd::launch(app, cmd, false, tx).await;
         return;
     }
     // at-mention C3 (S2): `@<pane agent>[#N] text`. Before the streaming
@@ -171,7 +145,9 @@ pub(super) async fn submit(app: &mut App, tx: &mpsc::Sender<StreamMsg>) {
         }
         if let Some(task_id) = app.current_task_id.clone() {
             app.clear_input();
-            steer_now(app, task_id, trimmed.clone(), &trimmed, tx);
+            // Finished jobs' output rides the steer; the label stays the typed text.
+            let msg = with_queued_jobs(app, trimmed.clone());
+            steer_now(app, task_id, msg, &trimmed, tx);
         } else {
             app.push_system("still generating — press Ctrl+C to cancel first");
         }
@@ -209,7 +185,21 @@ pub(super) async fn submit(app: &mut App, tx: &mpsc::Sender<StreamMsg>) {
     app.expired_retry = None;
     app.clear_input();
     code_nav_tip::maybe_offer(app);
+    let trimmed = with_queued_jobs(app, trimmed);
     start_turn(app, trimmed, origin, tx);
+}
+
+/// Prepend the finished jobs' blocks that belong to this conversation to a
+/// message the user is sending. Called only once the send is certain, so a
+/// refused send leaves them queued.
+fn with_queued_jobs(app: &mut App, text: String) -> String {
+    let cur = app.channel.as_ref().map(|c| c.id.clone());
+    let rides = app.jobs.take_queued(app.session_epoch, cur.as_deref());
+    if rides.is_empty() {
+        text
+    } else {
+        format!("{}\n\n{text}", rides.join("\n\n"))
+    }
 }
 
 /// Start a fresh `message/send` turn: record + persist the user text, build

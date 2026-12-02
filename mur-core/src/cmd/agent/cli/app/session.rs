@@ -291,10 +291,16 @@ impl App {
     /// Push a settled (non-streaming) Shell card and persist it. Returns the
     /// channel seq of the persisted Note, `None` when the append failed.
     pub fn push_job_card(&mut self, text: &str) -> Option<u64> {
+        self.show_job_card(text);
+        self.persist_turn("shell", text, None, &[])
+    }
+
+    /// Draw a finished job's card without writing it anywhere: its
+    /// conversation was never saved, so there is no channel to own it.
+    pub fn show_job_card(&mut self, text: &str) {
         self.messages
             .push(ChatMsg::new(Role::Shell, text.to_string()));
         self.scroll_back = 0;
-        self.persist_turn("shell", text, None, &[])
     }
 }
 

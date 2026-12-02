@@ -57,7 +57,8 @@ pub(super) fn route_shell_output(
 #[allow(dead_code)] // No caller until the `!cmd &` dispatch lands; drop this then.
 mod bg;
 mod interactive;
-#[allow(dead_code)] // No caller until the `!cmd &` dispatch lands; drop this then.
+#[allow(dead_code)]
+// `/jobs`, `/kill`, `/fg` and teardown read the rest (Tasks 9, 11); drop this then.
 mod jobs;
 mod run;
 #[allow(dead_code)] // `create`/`read_tail`/`sweep_stale` have no caller until the job table lands.
@@ -104,7 +105,6 @@ const NO_GEN: u64 = 0;
 /// A running command handed between the foreground slot and the job table.
 /// Moving it never touches the process: the task keeps streaming under the
 /// same generation, only who listens to it changes.
-#[allow(dead_code)] // No caller until the job table lands; drop this then.
 #[derive(Debug)]
 pub struct Detached {
     pub gen_id: u64,
@@ -196,7 +196,7 @@ impl ShellState {
     ///
     /// `None` for an idle slot, and for a `Cancelling` one — a command that
     /// has already been signalled is on its way out, not a job to keep.
-    #[allow(dead_code)] // No caller until the job table lands; drop this then.
+    #[allow(dead_code)] // Called by Ctrl+B / `/bg` (Tasks 8, 9); drop this then.
     pub fn detach(&mut self) -> Option<Detached> {
         match std::mem::take(&mut self.slot) {
             Slot::Running {
@@ -221,7 +221,7 @@ impl ShellState {
     /// Make a detached command the foreground again. Hands it back when the
     /// slot is held, for the same reason `begin` refuses: assigning over a
     /// live handle would drop its sender and cancel it.
-    #[allow(dead_code)] // No caller until the job table lands; drop this then.
+    #[allow(dead_code)] // Called by `/fg` (Task 9); drop this then.
     pub fn adopt(&mut self, d: Detached) -> Result<(), Detached> {
         if !self.is_idle() {
             return Err(d);

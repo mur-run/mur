@@ -81,7 +81,8 @@ pub struct LiveShell {
     #[allow(dead_code)] // Read by the live region (Task 10); drop this then.
     pub started: std::time::Instant,
     /// `false` for argv commands (`/deep-research`) that `Ctrl+B` must skip.
-    #[allow(dead_code)] // Read by Ctrl+B (Task 8); drop this then.
+    #[allow(dead_code)]
+    // Read only by `detach_foreground` until Ctrl+B (Task 8); drop this then.
     pub detachable: bool,
 }
 
@@ -241,7 +242,6 @@ pub struct App {
     /// The foreground `!cmd`'s live output; `None` when nothing runs in front.
     pub live_shell: Option<LiveShell>,
     /// Background `!cmd &` jobs (cap, routing, per-channel queue).
-    #[allow(dead_code)] // Read once `!cmd &` lands (Task 7); drop this then.
     pub jobs: super::shell::Jobs,
     /// Bumped by `/new` and a channel switch, so a job knows which
     /// conversation it started in.
