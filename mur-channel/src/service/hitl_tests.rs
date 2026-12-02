@@ -116,10 +116,16 @@ fn a_response_folded_before_its_request_still_closes_the_gate() {
     let ch = svc
         .create_for_agent("mur", crate::service::ChannelOwner::Legacy)
         .unwrap();
+    // The request is the gate's; the response is a person's, or it would not
+    // close the gate whatever the order.
     let ev = |seq: u64, kind: EventKind, payload: serde_json::Value| ChannelEvent {
         seq,
         ts: chrono::Utc::now(),
-        actor: ChannelActor::System,
+        actor: if kind == EventKind::HitlResponse {
+            ChannelActor::local_human()
+        } else {
+            ChannelActor::System
+        },
         kind,
         payload,
         idempotency_key: None,
@@ -229,6 +235,23 @@ fn only_a_response_the_gate_honours_clears_pending() {
         .unwrap();
         assert!(hitl_pending(&svc, &ch.id), "{surface:?} must not close it");
     }
+    // `auto` / `policy` written by anyone but the gate leave it open.
+    for surface in ["auto", "policy"] {
+        let mut resp = hitl_response("g");
+        resp["surface"] = surface.into();
+        svc.append(
+            &ch.id,
+            ChannelActor::Agent { id: "mur".into() },
+            EventKind::HitlResponse,
+            resp,
+            None,
+        )
+        .unwrap();
+        assert!(
+            hitl_pending(&svc, &ch.id),
+            "agent {surface:?} must not close it"
+        );
+    }
     let mut resp = hitl_response("g");
     resp["surface"] = "policy".into();
     svc.append(
@@ -239,5 +262,8 @@ fn only_a_response_the_gate_honours_clears_pending() {
         None,
     )
     .unwrap();
-    assert!(!hitl_pending(&svc, &ch.id), "a policy grant closes it");
+    assert!(
+        !hitl_pending(&svc, &ch.id),
+        "the gate's own policy grant closes it"
+    );
 }

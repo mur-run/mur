@@ -18,6 +18,16 @@ fn ev(seq: u64, actor: ChannelActor, kind: EventKind, payload: serde_json::Value
 }
 
 fn blocked_then_response(surface: &str) -> Vec<MemberRow> {
+    blocked_then_response_by(
+        ChannelActor::Human {
+            name: "x".into(),
+            key: None,
+        },
+        surface,
+    )
+}
+
+fn blocked_then_response_by(responder: ChannelActor, surface: &str) -> Vec<MemberRow> {
     let agent = ChannelActor::Agent { id: "qa".into() };
     let req = json!({"hitl_id": "h1", "tool_name": "bash", "summary": "x", "action_hash": "x", "tier": "write"});
     let evs = vec![
@@ -30,10 +40,7 @@ fn blocked_then_response(surface: &str) -> Vec<MemberRow> {
         ev(2, agent, EventKind::HitlRequest, req),
         ev(
             3,
-            ChannelActor::Human {
-                name: "x".into(),
-                key: None,
-            },
+            responder,
             EventKind::HitlResponse,
             json!({"hitl_id": "h1", "allow": true, "surface": surface}),
         ),
@@ -43,7 +50,8 @@ fn blocked_then_response(surface: &str) -> Vec<MemberRow> {
 
 #[test]
 fn a_response_the_gate_ignores_leaves_the_member_blocked() {
-    for s in ["reviewer", "shadow", "unknown", ""] {
+    // `auto` / `policy` from anyone but the gate's own `System` record.
+    for s in ["reviewer", "shadow", "unknown", "", "auto", "policy"] {
         let rows = blocked_then_response(s);
         assert!(
             matches!(rows[0].state, MemberState::Blocked { .. }),
@@ -54,8 +62,10 @@ fn a_response_the_gate_ignores_leaves_the_member_blocked() {
 
 #[test]
 fn a_response_the_gate_honours_unblocks_the_member() {
-    for s in ["cli", "auto", "policy"] {
-        let rows = blocked_then_response(s);
+    let rows = blocked_then_response("cli");
+    assert!(matches!(rows[0].state, MemberState::Working { .. }));
+    for s in ["auto", "policy"] {
+        let rows = blocked_then_response_by(ChannelActor::System, s);
         assert!(
             matches!(rows[0].state, MemberState::Working { .. }),
             "surface {s:?}"

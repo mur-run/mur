@@ -42,17 +42,37 @@ pub const REVIEWER_SURFACE: &str = "reviewer";
 /// The responder named no surface. Recorded, never guessed, never human.
 pub const UNKNOWN_SURFACE: &str = "unknown";
 
+use crate::channel::ChannelActor;
+
 pub fn is_human_surface(surface: &str) -> bool {
     HUMAN_SURFACES.contains(&surface)
 }
 
-/// Whether a response with this surface settles the request it names: a
-/// human answer, or the gate's own `auto` / `policy` record of an automatic
-/// grant. `reviewer`, `shadow`, `unknown` and anything else are ignored by
-/// the gate (which keeps waiting), so a display must not call the request
-/// answered either.
-pub fn closes_request(surface: &str) -> bool {
-    is_human_surface(surface) || surface == AUTO_SURFACE || surface == POLICY_SURFACE
+/// Whether a response settles the request it names: a human answer, or the
+/// gate's own `auto` / `policy` record of an automatic grant. `reviewer`,
+/// `shadow`, `unknown` and anything else are ignored by the gate (which keeps
+/// waiting), so a display must not call the request answered either.
+///
+/// `auto` / `policy` count only when `actor` is [`ChannelActor::System`]: the
+/// gate writes that record itself and settles the call without waiting. The
+/// gate's wait loop ignores those surfaces from anyone, so the same surface
+/// under another actor is a response the gate never honours, and the request
+/// it names is still open. A human surface counts only under
+/// [`ChannelActor::Human`]: the wait loop's authority check rejects every
+/// other actor, `System` included. An `Agent` actor never closes a request:
+/// it cannot stand in for a human by claiming a human surface.
+///
+/// `actor` is the writer's own claim, so this is a display-side inference for
+/// pure readers (index, `pending`, fleet rail, follow), not an authorization
+/// check; the gate verifies signatures itself.
+pub fn closes_request(actor: &ChannelActor, surface: &str) -> bool {
+    match actor {
+        // An agent never answers a human prompt, whatever surface it claims.
+        ChannelActor::Agent { .. } => false,
+        ChannelActor::Human { .. } => is_human_surface(surface),
+        // The gate's own automatic grant; it never writes a human surface.
+        ChannelActor::System => surface == AUTO_SURFACE || surface == POLICY_SURFACE,
+    }
 }
 
 #[cfg(test)]
@@ -79,13 +99,42 @@ mod tests {
         assert!(!is_human_surface(REVIEWER_SURFACE));
     }
 
-    #[test]
-    fn closes_request_is_human_plus_auto_and_policy() {
-        for s in ["cli", "hub", "ios", "mcp", "auto", "policy"] {
-            assert!(closes_request(s), "{s}");
+    fn human() -> ChannelActor {
+        ChannelActor::Human {
+            name: "you".into(),
+            key: None,
         }
-        for s in ["reviewer", "shadow", "unknown", "", "test"] {
-            assert!(!closes_request(s), "{s}");
+    }
+
+    fn agent() -> ChannelActor {
+        ChannelActor::Agent { id: "qa".into() }
+    }
+
+    #[test]
+    fn closes_request_branches_on_actor() {
+        const CASES: &[(&str, bool, bool, bool)] = &[
+            // surface, system, human, agent
+            ("cli", false, true, false),
+            ("hub", false, true, false),
+            ("ios", false, true, false),
+            ("mcp", false, true, false),
+            ("auto", true, false, false),
+            ("policy", true, false, false),
+            ("reviewer", false, false, false),
+            ("shadow", false, false, false),
+            ("unknown", false, false, false),
+            ("", false, false, false),
+            ("CLI", false, false, false),
+        ];
+        let keyed = ChannelActor::Human {
+            name: "you".into(),
+            key: Some("k".into()),
+        };
+        for (s, sys, hum, ag) in CASES {
+            assert_eq!(closes_request(&ChannelActor::System, s), *sys, "system {s}");
+            assert_eq!(closes_request(&human(), s), *hum, "human {s}");
+            assert_eq!(closes_request(&keyed, s), *hum, "keyed human {s}");
+            assert_eq!(closes_request(&agent(), s), *ag, "agent {s}");
         }
     }
 }

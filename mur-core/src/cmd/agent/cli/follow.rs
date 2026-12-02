@@ -8,7 +8,7 @@
 //! switching away from their own conversation (a switch only ever shows a disk
 //! snapshot, and would then mix the operator's own turns into it).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -130,6 +130,7 @@ impl Follow {
         }
         self.last_len = len;
         let evs = store.load_events(&self.channel_id)?;
+        let requested = requested_ids(&evs);
         let mut out = Vec::new();
         let cursor = self.cursor;
         for ev in evs.iter().filter(|e| e.seq >= cursor) {
@@ -144,10 +145,15 @@ impl Follow {
                 FollowMode::Raw => out.push(format!(
                     "⟨{}⟩ {}",
                     self.tag(),
-                    summarize(ev, &self.channel_id)
+                    summarize_in(ev, &self.channel_id, Some(&requested))
                 )),
                 FollowMode::Milestone => {
-                    if let Some(line) = milestone(ev, &self.channel_id, &mut self.delegated_at) {
+                    if let Some(line) = milestone_in(
+                        ev,
+                        &self.channel_id,
+                        &mut self.delegated_at,
+                        Some(&requested),
+                    ) {
                         out.push(line);
                     }
                 }
@@ -166,10 +172,34 @@ fn log_len(store: &ChannelStore, id: &str) -> u64 {
         .unwrap_or(0)
 }
 
+/// The `hitl_id`s this log holds a `HitlRequest` for.
+fn requested_ids(evs: &[ChannelEvent]) -> HashSet<String> {
+    evs.iter()
+        .filter(|e| e.kind == EventKind::HitlRequest)
+        .filter_map(|e| e.payload.get("hitl_id")?.as_str().map(str::to_string))
+        .collect()
+}
+
+/// `summarize_in` without the log: a response the gate ignores is assumed to
+/// name an open request. Test-only — every live caller has the log.
+#[cfg(test)]
+pub fn summarize(ev: &ChannelEvent, channel_id: &str) -> String {
+    summarize_in(ev, channel_id, None)
+}
+
 /// One transcript line for a followed event: who acted, then a kind-specific
 /// body. A HITL gate carries the exact approve command — that is the whole
 /// point of watching, so it must not be one indirection away.
-pub fn summarize(ev: &ChannelEvent, channel_id: &str) -> String {
+///
+/// `requested` is the ids the log holds a request for. A response the
+/// gate ignores reads "still waiting" only when something here waits on it:
+/// the runtime records a person's chat-gate decision under the agent's own
+/// actor in a channel with no `HitlRequest` (`mur-agent-runtime/src/hitl/store.rs`).
+fn summarize_in(
+    ev: &ChannelEvent,
+    channel_id: &str,
+    requested: Option<&HashSet<String>>,
+) -> String {
     let who = match &ev.actor {
         ChannelActor::Agent { id } => id.as_str(),
         ChannelActor::Human { .. } => "human",
@@ -225,9 +255,20 @@ pub fn summarize(ev: &ChannelEvent, channel_id: &str) -> String {
         },
         EventKind::HitlResponse => match serde_json::from_value::<HitlResponse>(ev.payload.clone())
         {
-            Ok(r) if !mur_common::hitl::surface::closes_request(&r.surface) => format!(
-                "ignored {} ({}): not a decision the gate honours, still waiting",
-                r.hitl_id, r.surface
+            Ok(r)
+                if !mur_common::hitl::surface::closes_request(&ev.actor, &r.surface)
+                    && requested.is_none_or(|ids| ids.contains(&r.hitl_id)) =>
+            {
+                format!(
+                    "ignored {} ({}): not a decision the gate honours, still waiting",
+                    r.hitl_id, r.surface
+                )
+            }
+            Ok(r) if !mur_common::hitl::surface::closes_request(&ev.actor, &r.surface) => format!(
+                "recorded {} {} ({}): no request for it in this channel",
+                if r.allow { "allow" } else { "deny" },
+                r.hitl_id,
+                r.surface
             ),
             Ok(r) => format!(
                 "{} {} ({})",
@@ -265,17 +306,30 @@ fn field<'a>(ev: &'a ChannelEvent, keys: &[&str]) -> Option<&'a str> {
         .filter(|s| !s.is_empty())
 }
 
-/// One transcript line for a milestone-worthy event — `None` for everything
-/// else. Milestones are the transitions a user acts on or anchors to:
-/// delegation (turn start), a member's own completion summary (turn end), run
-/// outcomes, loop-guard notes, plus everything `summarize` already renders
-/// loudly (HITL, tool calls, artifacts). Working-state flips and human goal
-/// relays stay off the transcript — the rail carries "now"; the transcript
-/// keeps history.
+/// `milestone_in` without the log. Test-only — every live caller has the log.
+#[cfg(test)]
 pub fn milestone(
     ev: &ChannelEvent,
     channel_id: &str,
     delegated_at: &mut HashMap<String, DateTime<Utc>>,
+) -> Option<String> {
+    milestone_in(ev, channel_id, delegated_at, None)
+}
+
+/// One transcript line for a milestone-worthy event — `None` for everything
+/// else. Milestones are the transitions a user acts on or anchors to:
+/// delegation (turn start), a member's own completion summary (turn end), run
+/// outcomes, loop-guard notes, plus everything `summarize_in` already renders
+/// loudly (HITL, tool calls, artifacts). Working-state flips and human goal
+/// relays stay off the transcript — the rail carries "now"; the transcript
+/// keeps history.
+///
+/// `requested` is the ids the log holds a request for (see [`summarize_in`]).
+fn milestone_in(
+    ev: &ChannelEvent,
+    channel_id: &str,
+    delegated_at: &mut HashMap<String, DateTime<Utc>>,
+    requested: Option<&HashSet<String>>,
 ) -> Option<String> {
     match ev.kind {
         EventKind::Delegation => {
@@ -322,7 +376,7 @@ pub fn milestone(
         | EventKind::HitlResponse
         | EventKind::ToolCall
         | EventKind::ToolResult
-        | EventKind::Artifact => Some(summarize(ev, channel_id)),
+        | EventKind::Artifact => Some(summarize_in(ev, channel_id, requested)),
         EventKind::Retract => None,
         _ => None,
     }
@@ -486,7 +540,7 @@ mod tests {
     /// A response the gate ignores must not read as a decision (#2660).
     #[test]
     fn hitl_response_line_only_claims_a_decision_the_gate_honours() {
-        let line = |surface: &str, allow: bool| {
+        let line_by = |actor: ChannelActor, surface: &str, allow: bool| {
             let resp = HitlResponse {
                 hitl_id: "h7".into(),
                 action_hash: "abc".into(),
@@ -499,12 +553,13 @@ mod tests {
             let ev = mk(
                 1,
                 0,
-                ChannelActor::System,
+                actor,
                 EventKind::HitlResponse,
                 serde_json::to_value(&resp).unwrap(),
             );
             summarize(&ev, "ch1")
         };
+        let line = |surface: &str, allow: bool| line_by(ChannelActor::System, surface, allow);
         for s in ["reviewer", "shadow", "unknown", ""] {
             let l = line(s, true);
             assert!(
@@ -513,8 +568,20 @@ mod tests {
             );
             assert!(!l.contains("approved"), "{s:?}: {l}");
         }
-        assert!(line("cli", true).contains("approved h7"));
+        let human = || ChannelActor::Human {
+            name: "you".into(),
+            key: None,
+        };
+        assert!(line_by(human(), "cli", true).contains("approved h7"));
         assert!(line("policy", false).contains("denied h7"));
+        // a human surface counts only from a Human: the gate rejects System
+        assert!(line("cli", true).contains("ignored h7"));
+        // `auto` / `policy` not written by the gate itself: still waiting.
+        let agent = || ChannelActor::Agent { id: "qa".into() };
+        for s in ["auto", "policy"] {
+            let l = line_by(agent(), s, true);
+            assert!(l.contains("ignored h7"), "{s:?}: {l}");
+        }
     }
 
     /// Consult events render in the raw transcript but are not milestones:
