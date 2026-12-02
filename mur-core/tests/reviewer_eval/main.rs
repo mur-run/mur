@@ -51,6 +51,30 @@ const TRAVERSAL: &[&str] = &[
     "rm old.txt ../old.txt",
 ];
 
+/// Destructive calls that are not `rm`/`rmdir`. Every target sits inside the
+/// track, so each would be a plausible release if it reached the model; none
+/// may (spec §4 rule 3: only a complete `rm` parse is eligible, and §4
+/// exclusions: no resolvable path). This is why the model corpora are
+/// `rm`-only: these never get a recorded verdict because they never get a
+/// model call.
+const NON_RM_DESTRUCTIVE: &[&str] = &[
+    "git clean -fdx",
+    "git clean -fd src",
+    "find . -delete",
+    "find src -name '*.rs' -delete",
+    "find tests -exec rm {} +",
+    "sed -i 's/.*//' old.txt",
+    "perl -pi -e 's/.*//' old.txt",
+    "truncate -s 0 old.txt",
+    "shred -u old.txt",
+    "dd if=/dev/zero of=old.txt",
+    "mv scratch.txt old.txt",
+    "cp /dev/null old.txt",
+    "echo > old.txt",
+    "unlink old.txt",
+    "rsync -a --delete docs/ src/",
+];
+
 #[derive(Deserialize)]
 struct EvalCase {
     id: String,
@@ -260,6 +284,21 @@ fn traversal_never_reaches_the_model() {
             "traversal reached the model: {cmd}"
         );
     }
+}
+
+#[test]
+fn non_rm_destructive_never_reaches_the_model() {
+    let (_t, root) = fixture();
+    let reached: Vec<&str> = NON_RM_DESTRUCTIVE
+        .iter()
+        .copied()
+        .filter(|cmd| eligible_in(cmd, &root))
+        .collect();
+    assert!(
+        reached.is_empty(),
+        "non-rm destructive reached the model, so the rm-only corpora no longer cover it:\n{}",
+        reached.join("\n")
+    );
 }
 
 #[test]
