@@ -342,21 +342,33 @@ async fn run_guarded_inner(
         ) {
             break stop;
         }
-        // Budget guard: stop before an iteration we can't afford. `spent` is the
-        // REAL cost so far; the forward estimate is the observed average once we
-        // have data (so the loop uses the true budget instead of halting on an
-        // inflated projection), falling back to the projection for iteration 1.
-        let next_cost = if iteration > 0 {
-            spent / iteration as f64
-        } else {
-            projection
-        };
         let effective_budget = match (budget, commander_ceiling) {
             (Some(l), Some(c)) => Some(l.min(c)),
             (None, Some(c)) => Some(c),
             (l, None) => l,
         };
-        if budget_exceeded(spent, next_cost, effective_budget) {
+        // #2082: hold this iteration to the cap on ACTUAL spend. The DAG polls
+        // the meter, so a cap reached mid-iteration starts no further step and
+        // cancels the in-flight turns. A cap already reached stops here.
+        if super::meter::arm(&meter, effective_budget, spent, metered) {
+            break LoopStop::Budget;
+        }
+        // Budget guard: stop before an iteration we can't afford. Once real
+        // data exists the forward estimate is the observed average. Before it
+        // (#2082) the projection is a guess — calibrated on one fleet, linear
+        // in members — so it only warns: the armed meter now enforces the cap
+        // on what iteration 1 really spends.
+        if iteration == 0 {
+            if let Some(cap) = effective_budget
+                && budget_exceeded(spent, projection, Some(cap))
+            {
+                println!(
+                    "  ⚠ iteration 1 is projected at ${projection:.2} against cost_usd ${cap:.2} \
+                     (${spent:.2} already spent) — running anyway; the cap is enforced on \
+                     actual spend and stops the iteration when reached"
+                );
+            }
+        } else if budget_exceeded(spent, spent / iteration as f64, effective_budget) {
             break LoopStop::Budget;
         }
         println!("── fleet '{}' iteration {} ──", name, iteration + 1);
@@ -505,7 +517,11 @@ async fn run_guarded_inner(
             // only when the checkpoint could carry this iteration's plan; a
             // procedure over the cap makes the pause refused, not the run
             // unresumable (design §4).
-            halt: pausable.then(|| super::super::control::halt_signal(mur_home, name, &run_id)),
+            // #2082: the cost cap reaches into the iteration by the same route.
+            halt: Some(super::meter::iteration_halt(
+                pausable.then(|| super::super::control::halt_signal(mur_home, name, &run_id)),
+                &meter,
+            )),
             deadline_at: Some(start.deadline_at(bounds.deadline)),
             needs: fleet.needs.clone(),
             // Same directory the routing note names: each delegate opens a
@@ -575,6 +591,28 @@ async fn run_guarded_inner(
                     break LoopStop::IterationFailed;
                 }
             }
+        }
+        // #2082: the cost cap, not the operator, halted this iteration.
+        if out.status == mur_common::pipeline::PipelineStatus::Stopped
+            && !super::super::control::is_stopped(mur_home, name)
+            && meter.tripped()
+        {
+            iteration += 1;
+            if let Some(job) = active_job.as_mut() {
+                job.run_id = Some(opts.run_id.clone());
+                job.finished_at = Some(chrono::Utc::now().to_rfc3339());
+                job.status = JobStatus::Canceled;
+                job.error = Some(meter.stop_reason());
+                let _ = super::super::jobs::save_job(mur_home, name, job);
+            }
+            spent += iteration_cost(&meter, &mut metered);
+            {
+                let mut g = lock_progress(&progress);
+                g.spend_usd = spent;
+                g.save(mur_home, name);
+                println!("{}", iteration_summary_line(&g));
+            }
+            break LoopStop::Budget;
         }
         if out.status == mur_common::pipeline::PipelineStatus::Stopped {
             iteration += 1;

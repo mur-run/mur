@@ -90,7 +90,8 @@ pub enum LoopStop {
     Deadline,
     /// No agent-authored channel event for the stuck window (spec §3.5).
     Stuck,
-    /// Projected cumulative cost would exceed the fleet's budget.
+    /// Actual spend reached the fleet's cost cap (mid-iteration, #2082), or
+    /// the observed per-iteration average says the next one would cross it.
     Budget,
     /// Kill-switch engaged via `mur fleet stop`.
     Stopped,
@@ -629,6 +630,8 @@ mod commander_queue_tests;
 mod consult_tests;
 #[cfg(test)]
 mod cost_tests;
+#[cfg(test)]
+mod meter_tests;
 #[cfg(test)]
 mod outcome_tests;
 #[cfg(test)]

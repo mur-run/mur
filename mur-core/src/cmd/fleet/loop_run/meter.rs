@@ -4,13 +4,23 @@
 //! adds nothing, so a fleet is no longer billed for every token at the
 //! registry's dearest metered rate.
 //!
-//! The meter has no cap of its own. The loop's guard still decides between
-//! iterations; this only tells it what each one spent.
+//! #2082: the meter also holds the run's `cost_usd` DURING an iteration. The
+//! loop arms it with the cap before each iteration ([`arm`]), and the DAG
+//! polls it beside the kill-switch ([`iteration_halt`]), so spend that
+//! reaches the cap mid-iteration starts no further step and cancels the
+//! in-flight member turns — the same path a one-shot run's cap takes. That is
+//! what lets iteration 1 run on a projection that only warns: the projection
+//! is a guess, and the cap is now enforced on what was actually spent.
+//!
+//! Granularity is a member turn: a turn's usage is known when it ends, so one
+//! turn can carry the total past the cap before anything can see it.
 
 use std::path::Path;
 use std::sync::Arc;
 
 use mur_common::fleet::Fleet;
+
+use crate::executor::dag::{HaltReason, HaltSignal};
 
 use super::super::oneshot_budget::OneShotBudget;
 use super::{GuardRate, fleet_price_per_1k};
@@ -38,4 +48,25 @@ pub(super) fn iteration_cost(meter: &OneShotBudget, metered: &mut f64) -> f64 {
     let cost = (now - *metered).max(0.0);
     *metered = now;
     cost
+}
+
+/// Hold this iteration to `cap` (`None` = uncapped). `spent` is the run's
+/// total so far and `metered` the part of it the meter already counted; the
+/// rest (a resumed run's earlier spend, a projection charged for an
+/// iteration that reported no usage) is carried toward the cap. Returns
+/// whether the cap is already reached, so the loop stops before planning.
+pub(super) fn arm(meter: &OneShotBudget, cap: Option<f64>, spent: f64, metered: f64) -> bool {
+    meter.set_cap(cap.unwrap_or(f64::INFINITY), spent - metered);
+    meter.tripped()
+}
+
+/// What the DAG polls during an iteration: the kill-switch and a pause first
+/// (stop outranks pause, design §6), then the cost cap. `control` is `None`
+/// when the iteration cannot be paused; the cap still applies.
+pub(super) fn iteration_halt(
+    control: Option<HaltSignal>,
+    meter: &Arc<OneShotBudget>,
+) -> HaltSignal {
+    let cap = meter.halt_signal();
+    Arc::new(move || -> Option<HaltReason> { control.as_ref().and_then(|c| c()).or_else(|| cap()) })
 }
