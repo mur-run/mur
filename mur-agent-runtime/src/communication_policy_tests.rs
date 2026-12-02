@@ -274,3 +274,30 @@ fn peer_agent_names_only_a_running_sibling() {
     assert_eq!(policy.peer_agent_with(Some(USER), tree), None, "user");
     assert_eq!(policy.peer_agent_with(None, tree), None, "unknown");
 }
+
+/// A non-UTF-8 agent directory is still named (lossily), never skipped: a
+/// skipped agent's pid would walk up to pid 1 and be read as the user.
+#[cfg(unix)]
+#[test]
+fn running_agents_keeps_a_non_utf8_directory() {
+    use std::os::unix::ffi::OsStrExt;
+    let tmp = tempfile::TempDir::new().unwrap();
+    let dir = tmp.path().join(std::ffi::OsStr::from_bytes(b"ev\xffil"));
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        // Some hosts (macOS, sandboxed runs) refuse to create a non-UTF-8
+        // name, so there is nothing to name here; the Linux CI runner
+        // exercises the lossy path.
+        eprintln!("skipping: filesystem rejects non-UTF-8 names: {e}");
+        return;
+    }
+    let pid = std::process::id();
+    let lock = serde_json::json!({
+        "schema": 1, "uuid": "u", "name": "mur", "pid": pid, "ppid": 0,
+        "started_at": "t", "binary_version": "v",
+        "transports": {"stdio": false, "unix_socket": null, "tcp": null, "webhook": null},
+        "card_digest": "d", "capabilities": []
+    });
+    std::fs::write(dir.join("running.lock"), lock.to_string()).unwrap();
+    let running = running_agents(tmp.path());
+    assert_eq!(running.get(&pid).map(String::as_str), Some("ev\u{fffd}il"));
+}

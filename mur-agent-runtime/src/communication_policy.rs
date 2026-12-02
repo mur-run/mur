@@ -51,10 +51,11 @@ pub(crate) fn running_agents(agents_dir: &Path) -> HashMap<u32, String> {
         }
         // Name the peer by its directory, not `lock.name`: the lock is
         // writable by the agent that owns it, so its `name` is peer-controlled
-        // and could claim another agent's identity (#2497).
-        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-            continue;
-        };
+        // and could claim another agent's identity (#2497). A non-UTF-8
+        // directory name is kept (lossily) rather than skipped: a skipped
+        // agent's pid would walk up to pid 1 and be read as the user, while
+        // a lossy name still identifies it as an agent no allowlist names.
+        let name = entry.file_name().to_string_lossy().into_owned();
         out.insert(lock.pid, name);
     }
     out
