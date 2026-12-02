@@ -283,7 +283,15 @@ fn run_owner_env_names_the_agent() {
 fn compress_store_env_points_at_the_agents_own_store() {
     let (k, v) = compress_store_env(Path::new("/m/agents/bob")).unwrap();
     assert_eq!(k, mur_compress::store_path::STORE_DIR_ENV);
-    assert_eq!(v, "/m/compress-agents/bob");
+    // Compare as components: on Windows the value mixes `/` and `\\`.
+    assert_eq!(
+        std::path::PathBuf::from(v).components().collect::<Vec<_>>(),
+        Path::new("/m")
+            .join("compress-agents")
+            .join("bob")
+            .components()
+            .collect::<Vec<_>>()
+    );
     assert!(compress_store_env(Path::new("/m/agents/..")).is_none());
 }
 
