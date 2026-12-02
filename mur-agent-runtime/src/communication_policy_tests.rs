@@ -493,13 +493,17 @@ mod live_lock_matrix {
     use crate::hitl::shim_ticket::{is_agent_runtime, parent_of};
     use std::cell::RefCell;
     use std::io::BufRead;
-    use std::process::{Child, Command, Stdio};
-    use std::time::Duration;
+    use std::io::Read;
+    use std::os::unix::process::CommandExt;
+    use std::process::{Child, Command, ExitStatus, Stdio};
+    use std::time::{Duration, Instant};
 
     const FIXTURE_ENV: &str = "MUR_TEST_LIVE_LOCK_FIXTURE";
     const FIXTURE_TEST: &str = "communication_policy::tests::live_lock_matrix::fixture_runtime";
     const CALLER_TAG: &str = "CALLER_PID=";
     const SPAWN_TIMEOUT: Duration = Duration::from_secs(30);
+    const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+    const POLL: Duration = Duration::from_millis(10);
 
     fn plain_sleep() -> Child {
         Command::new("sleep")
@@ -526,15 +530,22 @@ mod live_lock_matrix {
         if std::env::var_os(FIXTURE_ENV).is_none() {
             return;
         }
-        let mut caller = plain_sleep();
-        println!("{CALLER_TAG}{}", caller.id());
-        let _ = caller.wait();
+        // Guarded, so the caller is reaped here — by its own parent — on a
+        // clean exit and on a panic alike, never left to be reparented.
+        let caller = Reaped(plain_sleep());
+        println!("{CALLER_TAG}{}", caller.0.id());
+        // Hold the caller until the test closes our stdin.
+        let _ = std::io::stdin().read_to_end(&mut Vec::new());
+        drop(caller);
     }
 
     /// The runtime-named fixture process and the `sleep` it spawned.
+    /// Stopping it closes the fixture's stdin, so the fixture reaps its own
+    /// caller and exits; only past `SHUTDOWN_TIMEOUT` does the test kill
+    /// both itself.
     struct Fixture {
-        runtime: Child,
-        caller: u32,
+        runtime: Option<Child>,
+        caller: Option<u32>,
     }
 
     impl Fixture {
@@ -544,39 +555,80 @@ mod live_lock_matrix {
                 .args([FIXTURE_TEST, "--exact", "--ignored", "--nocapture"])
                 .args(["--test-threads", "1"])
                 .env(FIXTURE_ENV, "1")
+                // Its own process group, so the backstop can take the caller
+                // down with it even before the caller's pid is known.
+                .process_group(0)
+                .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .spawn()
                 .expect("spawn the fixture runtime");
             let stdout = runtime.stdout.take().unwrap();
+            // Owned by the guard before anything can fail, so a startup
+            // timeout still stops the fixture through the same path.
+            let mut fx = Self {
+                runtime: Some(runtime),
+                caller: None,
+            };
             let (tx, rx) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
-                let pid = std::io::BufReader::new(stdout)
-                    .lines()
-                    .map_while(Result::ok)
-                    .find_map(|l| {
-                        // libtest prints `test <name> ... ` without a newline
-                        // before the fixture's own output, so the tag is mid-line.
-                        let (_, pid) = l.split_once(CALLER_TAG)?;
-                        pid.split_whitespace().next()?.parse::<u32>().ok()
-                    });
+                let mut lines = std::io::BufReader::new(stdout);
+                let mut pid = None;
+                let mut line = String::new();
+                while pid.is_none() && matches!(lines.read_line(&mut line), Ok(n) if n > 0) {
+                    // libtest prints `test <name> ... ` without a newline
+                    // before the fixture's own output, so the tag is mid-line.
+                    pid = line
+                        .split_once(CALLER_TAG)
+                        .and_then(|(_, rest)| rest.split_whitespace().next())
+                        .and_then(|p| p.parse::<u32>().ok());
+                    line.clear();
+                }
                 let _ = tx.send(pid);
+                // Keep draining: libtest prints its verdict after the tag,
+                // and a closed pipe would turn the fixture's clean exit into
+                // an EPIPE panic.
+                let _ = std::io::copy(&mut lines, &mut std::io::sink());
             });
-            let caller = rx.recv_timeout(SPAWN_TIMEOUT).ok().flatten();
-            let Some(caller) = caller else {
-                let _ = runtime.kill();
-                let _ = runtime.wait();
-                panic!("fixture runtime never reported its caller pid");
-            };
-            Self { runtime, caller }
+            fx.caller = rx.recv_timeout(SPAWN_TIMEOUT).ok().flatten();
+            assert!(
+                fx.caller.is_some(),
+                "fixture runtime never reported its caller pid"
+            );
+            fx
+        }
+
+        fn runtime(&self) -> u32 {
+            self.runtime.as_ref().expect("fixture running").id()
+        }
+
+        fn caller(&self) -> u32 {
+            self.caller.expect("caller reported")
+        }
+
+        /// Close stdin and wait, bounded, for the fixture to reap its caller
+        /// and exit. `None` means the backstop had to kill them.
+        fn stop(&mut self) -> Option<ExitStatus> {
+            let mut runtime = self.runtime.take()?;
+            drop(runtime.stdin.take());
+            let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
+            while Instant::now() < deadline {
+                match runtime.try_wait() {
+                    Ok(Some(status)) => return Some(status),
+                    Ok(None) => std::thread::sleep(POLL),
+                    Err(_) => break,
+                }
+            }
+            // SAFETY: killpg(2) on the group this test created for the
+            // fixture; it holds only the fixture and its caller.
+            unsafe { libc::killpg(runtime.id() as libc::pid_t, libc::SIGKILL) };
+            let _ = runtime.wait();
+            None
         }
     }
 
     impl Drop for Fixture {
         fn drop(&mut self) {
-            // SAFETY: kill(2) on a pid this test spawned; no memory involved.
-            unsafe { libc::kill(self.caller as libc::pid_t, libc::SIGKILL) };
-            let _ = self.runtime.kill();
-            let _ = self.runtime.wait();
+            let _ = self.stop();
         }
     }
 
@@ -606,25 +658,22 @@ mod live_lock_matrix {
         let tmp = tempfile::TempDir::new().unwrap();
         let agents = tmp.path().join("agents");
         std::fs::create_dir_all(&agents).unwrap();
-        let fx = Fixture::spawn();
-        let runtime = fx.runtime.id();
+        let mut fx = Fixture::spawn();
+        let runtime = fx.runtime();
+        let caller = fx.caller();
 
         // Positive and negative recognition by the production name probe:
         // an always-`Some(false)` probe fails here, not silently later.
         assert_eq!(is_agent_runtime(runtime), Some(true));
-        assert_eq!(is_agent_runtime(fx.caller), Some(false));
-        assert_eq!(parent_of(fx.caller), Some(runtime));
+        assert_eq!(is_agent_runtime(caller), Some(false));
+        assert_eq!(parent_of(caller), Some(runtime));
 
         // 1. Lock-backed identity: the caller is that agent, and only a list
         //    naming it lets it in.
         write_lock(&agents, "evil", runtime);
-        assert_eq!(walk(&agents, fx.caller).0, Caller::Agent("evil".into()));
-        assert!(policy(&agents, &["evil"]).check(Some(fx.caller)).is_ok());
-        assert!(
-            policy(&agents, &["notify_*"])
-                .check(Some(fx.caller))
-                .is_err()
-        );
+        assert_eq!(walk(&agents, caller).0, Caller::Agent("evil".into()));
+        assert!(policy(&agents, &["evil"]).check(Some(caller)).is_ok());
+        assert!(policy(&agents, &["notify_*"]).check(Some(caller)).is_err());
 
         let dead = {
             let mut c = Command::new("true").spawn().expect("spawn true");
@@ -647,15 +696,28 @@ mod live_lock_matrix {
                 None => std::fs::remove_file(agents.join("evil/running.lock")).unwrap(),
                 Some(pid) => write_lock(&agents, "evil", pid),
             }
-            let (who, decided_at) = walk(&agents, fx.caller);
+            let (who, decided_at) = walk(&agents, caller);
             assert_eq!(who, Caller::Unknown, "lock {state}");
             assert_eq!(decided_at, Some(runtime), "lock {state}: stopped elsewhere");
             for accepts in [&["evil"][..], &["notify_*"][..]] {
                 assert!(
-                    policy(&agents, accepts).check(Some(fx.caller)).is_err(),
+                    policy(&agents, accepts).check(Some(caller)).is_err(),
                     "lock {state} admitted by {accepts:?}"
                 );
             }
         }
+
+        // Teardown is part of the contract: closing stdin lets the fixture
+        // reap its own caller and exit cleanly, inside the bound. A kill by
+        // the backstop, or a caller still around, fails here.
+        let status = fx.stop();
+        assert!(
+            status.is_some_and(|s| s.success()),
+            "fixture did not shut down on its own: {status:?}"
+        );
+        assert!(
+            !mur_common::lock_file::pid_alive(caller),
+            "caller {caller} outlived its fixture"
+        );
     }
 }
