@@ -265,12 +265,22 @@ fn owner_methods_carry_a_proof_bound_to_the_agent_and_never_the_token() {
     let sent = req["params"][mur_common::owner_call::PARAM]
         .as_str()
         .expect("owner proof attached");
-    assert!(mur_common::owner_call::verify(
-        &token,
-        "alice",
-        "tasks/cancel",
-        sent
-    ));
+    // The proof covers the params the runtime sees once it strips the proof.
+    let mut bare = req["params"].clone();
+    bare.as_object_mut()
+        .unwrap()
+        .remove(mur_common::owner_call::PARAM);
+    assert!(
+        mur_common::owner_call::verify(
+            &token,
+            "alice",
+            "tasks/cancel",
+            &bare,
+            sent,
+            mur_common::owner_call::now_secs()
+        )
+        .is_ok()
+    );
     assert!(!req.to_string().contains(&token), "token must not travel");
 }
 
@@ -284,4 +294,40 @@ fn peer_methods_carry_no_owner_proof() {
         req["params"].get(mur_common::owner_call::PARAM).is_none(),
         "{req}"
     );
+}
+
+/// #2498 B1: a runtime that predates the v2 owner proof cannot read it and
+/// would answer "does not match this MUR home". The dial must stop first and
+/// say "restart the agent" — this is the `mur fleet stop` cancel path.
+#[test]
+fn dial_gates_owner_methods_on_a_pre_v2_proof_runtime() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let adir = tmp.path().join("agents").join("rustsmith");
+    std::fs::create_dir_all(&adir).unwrap();
+    let old = mur_common::build::OWNER_PROOF_V2_MIN_PROTO - 1;
+    let lock = serde_json::json!({
+        "schema": 1, "uuid": "u", "name": "rustsmith", "pid": 1, "ppid": 1,
+        "started_at": "t", "binary_version": "old", "proto_version": old,
+        "transports": {"stdio": true, "unix_socket": "/nonexistent.sock"},
+        "card_digest": "d", "capabilities": [],
+    });
+    std::fs::write(adir.join("running.lock"), lock.to_string()).unwrap();
+
+    for method in ["tasks/cancel", "secret/set", "hitl/pending"] {
+        let err = dial_method(
+            tmp.path(),
+            "rustsmith",
+            method,
+            serde_json::json!({"id": "t"}),
+            DialMode::RequireRunning,
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("stale runtime"), "{method}: {msg}");
+        assert!(
+            msg.contains("mur agent restart rustsmith"),
+            "{method}: {msg}"
+        );
+        assert!(!msg.contains("connect"), "{method}: dialed anyway: {msg}");
+    }
 }

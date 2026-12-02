@@ -74,7 +74,7 @@ async fn a_pause_during_an_iteration_checkpoints_and_leaves_the_job_running() {
         agent_dir.join("running.lock"),
         serde_json::json!({
             "schema": 1, "uuid": "u", "name": "member", "pid": 1, "ppid": 1,
-            "started_at": "t", "binary_version": "test", "proto_version": 1,
+            "started_at": "t", "binary_version": "test", "proto_version": mur_common::build::A2A_PROTO_VERSION,
             "transports": { "stdio": true, "unix_socket": sock.to_str().unwrap() },
             "card_digest": "d", "capabilities": [],
         })
@@ -265,7 +265,7 @@ async fn a_paused_run_resumes_under_its_run_id_and_finishes() {
         agent_dir.join("running.lock"),
         serde_json::json!({
             "schema": 1, "uuid": "u", "name": "member", "pid": 1, "ppid": 1,
-            "started_at": "t", "binary_version": "test", "proto_version": 1,
+            "started_at": "t", "binary_version": "test", "proto_version": mur_common::build::A2A_PROTO_VERSION,
             "transports": { "stdio": true, "unix_socket": sock.to_str().unwrap() },
             "card_digest": "d", "capabilities": [],
         })
@@ -454,7 +454,7 @@ async fn a_pause_between_iterations_names_the_next_one_and_resumes_there() {
             dir.join("running.lock"),
             serde_json::json!({
                 "schema": 1, "uuid": "u", "name": agent, "pid": 1, "ppid": 1,
-                "started_at": "t", "binary_version": "test", "proto_version": 1,
+                "started_at": "t", "binary_version": "test", "proto_version": mur_common::build::A2A_PROTO_VERSION,
                 "transports": { "stdio": true, "unix_socket": sock.to_str().unwrap() },
                 "card_digest": "d", "capabilities": [],
             })

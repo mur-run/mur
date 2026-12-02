@@ -38,7 +38,7 @@ async fn a_refused_cancel_during_a_non_final_retry_ends_failed() {
         agent_dir.join("running.lock"),
         serde_json::json!({
             "schema": 1, "uuid": "u", "name": "member", "pid": 1, "ppid": 1,
-            "started_at": "t", "binary_version": "test", "proto_version": 1,
+            "started_at": "t", "binary_version": "test", "proto_version": mur_common::build::A2A_PROTO_VERSION,
             "transports": { "stdio": true, "unix_socket": sock.to_str().unwrap() },
             "card_digest": "d", "capabilities": [],
         })

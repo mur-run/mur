@@ -108,14 +108,25 @@ impl ApprovalAuthority {
         self.check_from(true, presented, trusted_shim).is_ok()
     }
 
-    /// Whether `proof` shows an owner-method call on `agent` came from the
-    /// user (`mur_common::owner_call`). Unlike an approval this does not
-    /// require the seal: an unsealed boot has no peer boundary to protect, and
-    /// refusing would lock the owner out of their own agent's controls.
-    pub fn verify_owner(&self, agent: &str, method: &str, proof: &str) -> bool {
-        self.token
+    /// Check that `proof` shows this exact owner-method call on `agent` came
+    /// from the user, recently (`mur_common::owner_call`). Single use is the
+    /// caller's job: it must still run the stamp through its `SeenProofs`.
+    /// Unlike an approval this does not require the seal: an unsealed boot
+    /// has no peer boundary to protect, and refusing would lock the owner out
+    /// of their own agent's controls.
+    pub fn verify_owner(
+        &self,
+        agent: &str,
+        method: &str,
+        params: &serde_json::Value,
+        proof: &str,
+        now: u64,
+    ) -> Result<mur_common::owner_call::Stamp, mur_common::owner_call::Refusal> {
+        let token = self
+            .token
             .as_deref()
-            .is_some_and(|t| mur_common::owner_call::verify(t, agent, method, proof))
+            .ok_or(mur_common::owner_call::Refusal::NoToken)?;
+        mur_common::owner_call::verify(token, agent, method, params, proof, now)
     }
 
     pub fn has_token(&self) -> bool {

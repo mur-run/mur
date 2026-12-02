@@ -314,7 +314,7 @@ fn running_lock(home: &Path, name: &str, sock: &Path) {
         dir.join("running.lock"),
         serde_json::json!({
             "schema": 1, "uuid": "u", "name": name, "pid": 1, "ppid": 1,
-            "started_at": "t", "binary_version": "test", "proto_version": 1,
+            "started_at": "t", "binary_version": "test", "proto_version": mur_common::build::A2A_PROTO_VERSION,
             "transports": { "stdio": true, "unix_socket": sock.to_str().unwrap() },
             "card_digest": "d", "capabilities": [],
         })

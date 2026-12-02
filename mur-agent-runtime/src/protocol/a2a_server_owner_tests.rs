@@ -4,7 +4,15 @@
 
 use super::*;
 use crate::hitl::authority::ApprovalAuthority;
-use mur_common::owner_call::{PARAM, proof};
+use mur_common::owner_call::proof::{FUTURE_SKEW_SECS, proof};
+use mur_common::owner_call::{PARAM, Stamp, mint, now_secs};
+
+/// `params` with a fresh proof for `(token, agent, method)` over them.
+fn signed(token: &str, agent: &str, method: &str, params: Value) -> Value {
+    let mut p = params.clone();
+    p[PARAM] = json!(mint(token, agent, method, &params));
+    p
+}
 
 const TOKEN: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
 const AGENT: &str = "alice";
@@ -79,20 +87,88 @@ async fn conversation_methods_stay_open_to_peers() {
 #[tokio::test]
 async fn a_valid_proof_is_admitted_and_stripped_before_the_handler() {
     let d = dispatcher(sealed());
-    let p = json!({"name": "K", PARAM: proof(TOKEN, AGENT, "secret/set")});
+    let p = signed(TOKEN, AGENT, "secret/set", json!({"name": "K"}));
     let r = call(&d, "secret/set", p, &RequestContext::none()).await;
     assert_eq!(r.result, Some(json!({"name": "K"})), "{r:?}");
+}
+
+/// #2498: a captured `secret/set` proof cannot be re-aimed at another value.
+#[tokio::test]
+async fn a_proof_replayed_with_different_params_is_refused() {
+    let d = dispatcher(sealed());
+    let mut p = signed(
+        TOKEN,
+        AGENT,
+        "secret/set",
+        json!({"name": "K", "value": "v"}),
+    );
+    p["value"] = json!("attacker");
+    let r = call(&d, "secret/set", p, &RequestContext::none()).await;
+    assert!(denied(&r), "{r:?}");
+    assert!(
+        r.error
+            .unwrap()
+            .message
+            .contains("does not match this call")
+    );
+}
+
+/// #2498: the same proof, unchanged, is good for one call only.
+#[tokio::test]
+async fn a_proof_used_once_is_refused_the_second_time() {
+    let d = dispatcher(sealed());
+    let p = signed(TOKEN, AGENT, "tasks/cancel", json!({"id": "t"}));
+    let first = call(&d, "tasks/cancel", p.clone(), &RequestContext::none()).await;
+    assert_eq!(first.result, Some(json!({"id": "t"})), "{first:?}");
+    let again = call(&d, "tasks/cancel", p, &RequestContext::none()).await;
+    assert!(denied(&again), "{again:?}");
+    assert!(again.error.unwrap().message.contains("already used"));
+}
+
+/// #2498: a proof minted outside the window is refused, with the reason.
+#[tokio::test]
+async fn an_expired_proof_is_refused() {
+    use mur_common::owner_call::proof::WINDOW_SECS;
+    let d = dispatcher(sealed());
+    let params = json!({"id": "t"});
+    let old = Stamp {
+        issued_at: now_secs() - WINDOW_SECS - 10,
+        nonce: [9; 16],
+    };
+    let mut p = params.clone();
+    p[PARAM] = json!(proof(TOKEN, AGENT, "tasks/cancel", &params, &old));
+    let r = call(&d, "tasks/cancel", p, &RequestContext::none()).await;
+    assert!(denied(&r), "{r:?}");
+    assert!(r.error.unwrap().message.contains("expired"));
+}
+
+/// A `mur` or Hub from before #2498 gets told to update, not a bare mismatch.
+#[tokio::test]
+async fn a_v1_proof_is_refused_as_outdated() {
+    let d = dispatcher(sealed());
+    let r = call(
+        &d,
+        "tasks/cancel",
+        json!({"id": "t", PARAM: "ab".repeat(32)}),
+        &RequestContext::none(),
+    )
+    .await;
+    assert!(denied(&r), "{r:?}");
+    assert!(r.error.unwrap().message.contains("old v1 format"));
 }
 
 #[tokio::test]
 async fn a_proof_for_another_agent_method_or_home_is_refused() {
     let d = dispatcher(sealed());
+    let at = |token: &str, agent: &str, method: &str| {
+        signed(token, agent, method, json!({}))[PARAM].clone()
+    };
     for bad in [
-        proof(TOKEN, "bob", "secret/set"),
-        proof(TOKEN, AGENT, "tasks/cancel"),
-        proof("ff", AGENT, "secret/set"),
-        TOKEN.to_string(),
-        String::new(),
+        at(TOKEN, "bob", "secret/set"),
+        at(TOKEN, AGENT, "tasks/cancel"),
+        at("ff", AGENT, "secret/set"),
+        json!(TOKEN),
+        json!(""),
     ] {
         let r = call(
             &d,
@@ -121,7 +197,7 @@ async fn stdio_is_the_owner_without_proof() {
 #[tokio::test]
 async fn no_token_or_no_gate_fails_closed_with_a_reason() {
     let tokenless = dispatcher(ApprovalAuthority::new(None, true));
-    let p = json!({ PARAM: proof(TOKEN, AGENT, "secret/set") });
+    let p = signed(TOKEN, AGENT, "secret/set", json!({}));
     let r = call(&tokenless, "secret/set", p.clone(), &RequestContext::none()).await;
     assert!(denied(&r));
     assert!(r.error.unwrap().message.contains("restart the agent"));
@@ -137,7 +213,7 @@ async fn no_token_or_no_gate_fails_closed_with_a_reason() {
 async fn an_unsealed_boot_still_honours_the_owner() {
     // The seal guards approvals; owner controls must not lock the user out.
     let d = dispatcher(ApprovalAuthority::new(Some(TOKEN.into()), false));
-    let p = json!({ PARAM: proof(TOKEN, AGENT, "tasks/cancel") });
+    let p = signed(TOKEN, AGENT, "tasks/cancel", json!({}));
     assert!(
         call(&d, "tasks/cancel", p, &RequestContext::none())
             .await
@@ -274,4 +350,76 @@ async fn a_full_claim_table_answers_busy_not_denied() {
     let e = r.error.expect("a full table refuses the submission");
     assert_eq!(e.code, -32030, "{e:?}");
     assert!(e.message.starts_with("server busy:"), "{e:?}");
+}
+
+/// `params` carrying a proof minted at `stamp` over `signed_over`.
+fn stamped(method: &str, signed_over: &Value, sent: Value, stamp: &Stamp) -> Value {
+    let mut p = sent;
+    p[PARAM] = json!(proof(TOKEN, AGENT, method, signed_over, stamp));
+    p
+}
+
+/// #2498 S2(b): a forged proof is refused before its nonce is recorded, so
+/// an attacker who guesses or sees a nonce cannot burn it ahead of the owner.
+#[tokio::test]
+async fn a_forged_proof_does_not_use_up_its_nonce() {
+    let d = dispatcher(sealed());
+    let params = json!({"id": "t"});
+    let s = Stamp {
+        issued_at: now_secs(),
+        nonce: [4; 16],
+    };
+    let mut forged = stamped("tasks/cancel", &params, params.clone(), &s);
+    let real = forged[PARAM].as_str().unwrap().to_string();
+    // Same stamp, a MAC that is not the owner's.
+    let (head, last) = real.split_at(real.len() - 1);
+    let bad = format!("{head}{}", if last == "0" { "1" } else { "0" });
+    forged[PARAM] = json!(bad);
+    let r = call(&d, "tasks/cancel", forged, &RequestContext::none()).await;
+    assert!(denied(&r), "{r:?}");
+    assert!(r.error.unwrap().message.contains("does not match"));
+    // The owner's call with that nonce still goes through.
+    let owner = stamped("tasks/cancel", &params, params.clone(), &s);
+    let r = call(&d, "tasks/cancel", owner, &RequestContext::none()).await;
+    assert_eq!(r.result, Some(params), "{r:?}");
+}
+
+/// #2498 S2(d): a stamp further ahead than the skew allowance is refused.
+#[tokio::test]
+async fn a_proof_from_the_future_is_refused() {
+    let d = dispatcher(sealed());
+    let params = json!({"id": "t"});
+    let s = Stamp {
+        issued_at: now_secs() + FUTURE_SKEW_SECS + 30,
+        nonce: [5; 16],
+    };
+    let p = stamped("tasks/cancel", &params, params.clone(), &s);
+    let r = call(&d, "tasks/cancel", p, &RequestContext::none()).await;
+    assert!(denied(&r), "{r:?}");
+    assert!(r.error.unwrap().message.contains("expired"));
+}
+
+/// #2498 S2(d): the sender turns `null` params into `{}` before minting, and
+/// the runtime signs what is left after stripping the proof — `{}`. The two
+/// must agree; a proof over `null` itself does not stand in for `{}`.
+#[tokio::test]
+async fn null_params_are_signed_as_an_empty_object() {
+    let d = dispatcher(sealed());
+    let home = tempfile::tempdir().unwrap();
+    let token = mur_common::hitl::approval_token::load_or_create(home.path()).unwrap();
+    let mut d_home =
+        Dispatcher::new().with_owner_gate(AGENT, ApprovalAuthority::new(Some(token), true));
+    d_home.register("tasks/list", Box::new(Echo));
+    let mut p = Value::Null;
+    mur_common::owner_call::attach(&mut p, home.path(), AGENT, "tasks/list").unwrap();
+    let r = call(&d_home, "tasks/list", p, &RequestContext::none()).await;
+    assert_eq!(r.result, Some(json!({})), "{r:?}");
+
+    let s = Stamp {
+        issued_at: now_secs(),
+        nonce: [6; 16],
+    };
+    let over_null = stamped("tasks/cancel", &Value::Null, json!({}), &s);
+    let r = call(&d, "tasks/cancel", over_null, &RequestContext::none()).await;
+    assert!(denied(&r), "{r:?}");
 }
