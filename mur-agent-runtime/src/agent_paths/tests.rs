@@ -275,3 +275,22 @@ fn run_owner_env_names_the_agent() {
     );
     assert!(run_owner_env(Path::new("/m/agents/..")).is_none());
 }
+
+/// Children share the runtime's per-agent CCR store, so a hash the hook
+/// offloads is retrievable through the MCP tool and the `mur` CLI.
+#[test]
+fn compress_store_env_points_into_the_agent_home() {
+    let (k, v) = compress_store_env(Path::new("/m/agents/bob"));
+    assert_eq!(k, mur_compress::store_path::STORE_DIR_ENV);
+    assert_eq!(v, "/m/agents/bob/compress");
+}
+
+/// mur-compress names the agents root itself (it sits below mur-common, so
+/// the gateway can use it alone); the two must never disagree.
+#[test]
+fn compress_agents_dir_matches_mur_common() {
+    assert_eq!(
+        mur_compress::store_path::AGENTS_DIR,
+        mur_common::paths::AGENTS
+    );
+}

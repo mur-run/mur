@@ -32,11 +32,13 @@ pub fn build_chain(profile: &AgentProfile, agent_home: &Path, mur_home: &Path) -
 
     // Auto-compression of oversized tool outputs (Surface 2). Gated by
     // compress.yaml `auto.enabled` + `auto.agent_runtime`.
+    // Offloads land in the agent's OWN store, inside its home, so the sandbox
+    // that already hides sibling homes hides its originals too.
     let ccfg = mur_compress::CompressConfig::load(mur_home);
     if ccfg.auto.enabled && ccfg.auto.agent_runtime {
         chain.push(Arc::new(super::compress::CompressHook::new(
-            mur_home.join("compress"),
-            ccfg,
+            mur_compress::store_path::store_dir_in(agent_home),
+            ccfg.for_agent_store(),
         )));
     }
 

@@ -98,6 +98,18 @@ pub fn run_owner_env(agent_home: &Path) -> Option<(String, String)> {
     ))
 }
 
+/// `(MUR_COMPRESS_DIR, <agent_home>/compress)` for a child of the agent at
+/// `agent_home`, so an MCP server or `mur` it runs offloads to and retrieves
+/// from the agent's own CCR store — the one the runtime's `CompressHook` uses.
+pub fn compress_store_env(agent_home: &Path) -> (String, String) {
+    (
+        mur_compress::store_path::STORE_DIR_ENV.to_string(),
+        mur_compress::store_path::store_dir_in(agent_home)
+            .to_string_lossy()
+            .into_owned(),
+    )
+}
+
 /// Longest Unix-socket path we will hand out. macOS `sun_path` is 104 bytes
 /// including the NUL; leave headroom rather than sit on the limit.
 const MAX_SOCKET_PATH: usize = 100;

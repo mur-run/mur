@@ -323,6 +323,8 @@ Call `bash_wait` to wait longer, `bash_kill` to stop it. Pass `timeout_secs: 0` 
         if let Some((mur_home, name)) = &self.agent {
             let home = mur_home.join(mur_common::paths::AGENTS).join(name);
             env.extend(crate::agent_paths::run_owner_env(&home));
+            // `mur retrieve <hash>` (the stub's CLI route) reads this store.
+            env.push(crate::agent_paths::compress_store_env(&home));
         }
         // The seal reaches this child too, so it must hear about it like an
         // MCP child does (#2516). Pushed last, so no earlier layer overrides it.

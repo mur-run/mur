@@ -426,7 +426,12 @@ impl SandboxPolicy {
                 mur_home.join("config.yaml"),
                 mur_common::limits::global_limits_dir(mur_home),
                 mur_home.join("compress.yaml"),
-                mur_home.join("compress"),
+                // The shared CCR store, read-only. Transitional: the runtime
+                // and its children now offload to the agent's own
+                // `<agent_home>/compress`, and read the shared store only for
+                // entries a gateway without `x-mur-agent` support filed there.
+                // Drop once the gateway release with that header is the floor.
+                mur_compress::store_path::shared_store_dir(mur_home),
                 mur_home.join("fleets"),
                 // The shared skill store: `skills/get` serves manifests from
                 // it and the skill index hashes it. Since the seal moved
