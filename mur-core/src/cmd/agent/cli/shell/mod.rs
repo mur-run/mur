@@ -57,6 +57,8 @@ pub(super) fn route_shell_output(
 #[allow(dead_code)] // No caller until the `!cmd &` dispatch lands; drop this then.
 mod bg;
 mod interactive;
+#[allow(dead_code)] // No caller until the `!cmd &` dispatch lands; drop this then.
+mod jobs;
 mod run;
 #[allow(dead_code)] // `create`/`read_tail`/`sweep_stale` have no caller until the job table lands.
 mod spool;
@@ -64,6 +66,8 @@ mod spool;
 #[allow(unused_imports)] // No caller until the `!cmd &` dispatch lands; drop this then.
 pub use bg::strip_background;
 pub use interactive::{handover_argv, needs_terminal, review_redirect_named};
+#[allow(unused_imports)] // No caller until the `!cmd &` dispatch lands; drop this then.
+pub use jobs::*;
 
 #[allow(unused_imports)] // No caller until `run()` writes a spool; drop this then.
 pub use spool::{Spool, pid_alive, read_tail, session_dir, sweep_stale};
@@ -101,6 +105,7 @@ const NO_GEN: u64 = 0;
 /// Moving it never touches the process: the task keeps streaming under the
 /// same generation, only who listens to it changes.
 #[allow(dead_code)] // No caller until the job table lands; drop this then.
+#[derive(Debug)]
 pub struct Detached {
     pub gen_id: u64,
     pub pid: u32,
