@@ -78,7 +78,6 @@ pub struct HandoverRequest {
 pub struct LiveShell {
     pub cmd: String,
     pub text: String,
-    #[allow(dead_code)] // Read by the live region (Task 10); drop this then.
     pub started: std::time::Instant,
     /// `false` for argv commands (`/deep-research`) that `Ctrl+B` must skip.
     pub detachable: bool,

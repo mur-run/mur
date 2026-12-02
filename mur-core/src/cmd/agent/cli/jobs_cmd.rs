@@ -252,15 +252,12 @@ pub(super) fn finish_job(
 
 /// `/jobs`: one row per running job, then a pointer to finished ones.
 pub(super) fn list_text(app: &App, now: Instant) -> String {
-    let spin = super::app::SPINNER[app.spinner % super::app::SPINNER.len()];
     let mut lines: Vec<String> = app
         .jobs
         .iter()
         .map(|j| {
-            let state = if j.cancel.is_some() { spin } else { "stopping" };
-            let ms = now.saturating_duration_since(j.started).as_millis();
-            let elapsed = super::call_summary::fmt_duration(u64::try_from(ms).unwrap_or(u64::MAX));
-            format!("[{}] #{} {state} {} {elapsed}", j.id, j.origin.tag, j.cmd)
+            let (head, elapsed) = row_parts(app, j, now);
+            format!("{head} {} {elapsed}", j.cmd)
         })
         .collect();
     if lines.is_empty() {
@@ -272,6 +269,22 @@ pub(super) fn list_text(app: &App, now: Instant) -> String {
     }
     lines.join("\n")
 }
+
+/// The parts of a job's row around its command: `[id] #tag state` and the
+/// elapsed time. Shared by `/jobs` and the jobs row so the two read the same.
+pub(super) fn row_parts(app: &App, j: &shell::Job, now: Instant) -> (String, String) {
+    let state = if j.cancel.is_some() {
+        super::app::SPINNER[app.spinner % super::app::SPINNER.len()]
+    } else {
+        JOB_STOPPING
+    };
+    let ms = now.saturating_duration_since(j.started).as_millis();
+    let elapsed = super::call_summary::fmt_duration(u64::try_from(ms).unwrap_or(u64::MAX));
+    (format!("[{}] #{} {state}", j.id, j.origin.tag), elapsed)
+}
+
+/// Shown in place of the spinner once `/kill` fired and before `ShellDone`.
+pub(super) const JOB_STOPPING: &str = "stopping";
 
 fn no_job(id: u64) -> String {
     format!("no job {id} — /jobs to list")

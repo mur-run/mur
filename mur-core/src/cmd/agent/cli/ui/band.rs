@@ -71,11 +71,13 @@ pub(super) fn band_inner_rows(app: &App, viewport_h: u16) -> u16 {
     // paints with (`docked_rows`).
     let (chooser_h, panel_h, chip_h, _) =
         super::approval::docked_rows(app, viewport_h, INPUT_H_MIN);
+    // The jobs row and the live region likewise, for as long as they show.
+    let shell_h = super::live::live_height(app, viewport_h) + super::live::jobs_height(app);
     band_capacity(
         viewport_h,
         INPUT_H_MIN,
         chooser_h + panel_h,
-        fleet_rail_height(app) + chip_h,
+        fleet_rail_height(app) + chip_h + shell_h,
     )
 }
 

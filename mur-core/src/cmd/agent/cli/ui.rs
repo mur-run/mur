@@ -10,6 +10,7 @@ mod band;
 mod band_window;
 mod chooser;
 mod hitl;
+mod live;
 mod message;
 mod rail;
 mod status;
@@ -22,6 +23,7 @@ pub(super) use hitl::{HitlChoice, hitl_choices};
 use approval::{PanelForm, docked_rows, render_approval};
 use band::render_transcript;
 use chooser::render_chooser_band;
+use live::{jobs_height, live_height, render_jobs, render_live};
 use rail::{fleet_rail_height, render_fleet_rail};
 use status::render_status;
 
@@ -104,6 +106,10 @@ fn render_frame(f: &mut Frame, app: &mut App) {
         Some(_) => 1,
         None => 3,
     };
+    // The jobs row and the foreground `!cmd`'s live region sit directly on
+    // the composer; `band_inner_rows` counts both, like the chip.
+    let jobs_h = jobs_height(app);
+    let live_h = live_height(app, total_h);
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -112,10 +118,13 @@ fn render_frame(f: &mut Frame, app: &mut App) {
             Constraint::Length(chooser_h),
             Constraint::Length(panel_h),
             Constraint::Length(chip_h),
+            Constraint::Length(jobs_h),
+            Constraint::Length(live_h),
             Constraint::Length(input_height),
             Constraint::Length(1),
         ])
         .split(f.area());
+    let now = std::time::Instant::now();
 
     render_transcript(f, app, chunks[0]);
     if rail_h > 0 {
@@ -124,10 +133,10 @@ fn render_frame(f: &mut Frame, app: &mut App) {
     if chooser_h > 0 {
         render_chooser_band(f, app, chunks[2]);
     } else if !gated && app.ssh.card.is_none() && app.browser.card.is_none() {
-        render_completion(f, app, chunks[5]);
+        render_completion(f, app, chunks[7]);
     }
     if let Some(form) = form {
-        render_approval(f, app, chunks[3], form, std::time::Instant::now());
+        render_approval(f, app, chunks[3], form, now);
     } else if let Some(card) = app.ssh.card.as_deref() {
         super::ssh_card::render::draw(f, card, app.theme, chunks[3]);
     } else if let Some(card) = app.browser.card.as_deref() {
@@ -136,8 +145,14 @@ fn render_frame(f: &mut Frame, app: &mut App) {
     if let Some((what, hint)) = chip {
         render_chip(f, app, chunks[4], &what, &hint);
     }
-    f.render_widget(&app.input, chunks[5]);
-    render_status(f, app, chunks[6]);
+    if jobs_h > 0 {
+        render_jobs(f, app, chunks[5], now);
+    }
+    if live_h > 0 {
+        render_live(f, app, chunks[6], now);
+    }
+    f.render_widget(&app.input, chunks[7]);
+    render_status(f, app, chunks[8]);
 }
 
 /// One row: the proposal (always shown in full — principle C) and, dimmed,
