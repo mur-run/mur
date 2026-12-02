@@ -56,8 +56,13 @@ pub(super) fn route_shell_output(
 
 mod interactive;
 mod run;
+#[allow(dead_code)] // No caller until `run()` writes a spool; drop this then.
+mod spool;
 
 pub use interactive::{handover_argv, needs_terminal, review_redirect_named};
+
+#[allow(unused_imports)] // No caller until `run()` writes a spool; drop this then.
+pub use spool::{Spool, pid_alive, read_tail, session_dir, sweep_stale};
 
 pub use run::{
     SHELL_CARD_MAX_BYTES, SHELL_MAX_BYTES, SIGKILL_NUM, SIGTERM_NUM, ShellEnd, TermSize, cap_tail,
