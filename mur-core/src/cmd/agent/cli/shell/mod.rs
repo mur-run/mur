@@ -58,7 +58,7 @@ pub(super) fn route_shell_output(
 mod bg;
 mod interactive;
 mod run;
-#[allow(dead_code)] // No caller until `run()` writes a spool; drop this then.
+#[allow(dead_code)] // `create`/`read_tail`/`sweep_stale` have no caller until the job table lands.
 mod spool;
 
 #[allow(unused_imports)] // No caller until the `!cmd &` dispatch lands; drop this then.
@@ -385,7 +385,7 @@ mod tests {
             .expect("spawn");
         let (tx, mut rx) = mpsc::channel(64);
         let (c_tx, c_rx) = oneshot::channel();
-        let task = tokio::spawn(run(child, pid, 1, tx, c_rx));
+        let task = tokio::spawn(run(child, pid, 1, tx, c_rx, None));
         let chunk = loop {
             match tokio::time::timeout(Duration::from_secs(5), rx.recv())
                 .await

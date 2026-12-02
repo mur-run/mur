@@ -137,7 +137,7 @@ pub(super) async fn submit(app: &mut App, tx: &mpsc::Sender<StreamMsg>) {
         app.begin_shell(cmd);
         let (cmd, t) = (cmd.to_string(), tx.clone());
         tokio::spawn(async move {
-            let end = shell::run(child, pid, gen_id, t.clone(), cancel_rx).await;
+            let end = shell::run(child, pid, gen_id, t.clone(), cancel_rx, None).await;
             let _ = t.send(StreamMsg::ShellDone { gen_id, cmd, end }).await;
         });
         return;
