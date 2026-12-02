@@ -85,12 +85,20 @@ mod tests {
     }
 
     /// A closed connection ends the task instead of logging forever.
+    ///
+    /// Awaits the task itself rather than sleeping a fixed time and polling
+    /// `is_finished` (#2700): a loaded runner can take longer than any fixed
+    /// sleep to get through the two ticks. The bound only matters on failure —
+    /// a task that never ends trips it instead of hanging the suite.
     #[tokio::test]
     async fn a_closed_sink_ends_the_task() {
+        const BOUND: std::time::Duration = std::time::Duration::from_secs(5);
         let (tx, rx) = tokio::sync::mpsc::channel(1);
         drop(rx);
-        let guard = spawn(tx, "t-2".into(), std::time::Duration::from_millis(10));
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        assert!(guard.handle.is_finished());
+        let mut guard = spawn(tx, "t-2".into(), std::time::Duration::from_millis(10));
+        tokio::time::timeout(BOUND, &mut guard.handle)
+            .await
+            .expect("the task ends once the sink is closed")
+            .expect("the task ends on its own, not by panic or abort");
     }
 }
