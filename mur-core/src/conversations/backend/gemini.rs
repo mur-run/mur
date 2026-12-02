@@ -161,6 +161,12 @@ impl ChatBackend for GeminiBackend {
     fn provider_name(&self) -> &'static str {
         "gemini"
     }
+
+    /// `ApiRequest` has no `generationConfig`, so no temperature ever goes
+    /// on the wire whatever the caller asked for.
+    fn effective_temperature(&self, _model: &str, _requested: Option<f32>) -> Option<f32> {
+        None
+    }
 }
 
 fn map_error(status: reqwest::StatusCode, raw_body: &str, model: &str) -> anyhow::Error {
@@ -210,6 +216,24 @@ mod tests {
             cache_system: false,
             cache_user_prefix: None,
         }
+    }
+
+    /// Provenance callers record `effective_temperature`; it must say
+    /// nothing was sent, because `generate` never serializes one.
+    #[test]
+    fn effective_temperature_is_none_because_none_is_sent() {
+        let b = GeminiBackend::new("http://unused", "k", Duration::from_millis(100));
+        assert_eq!(b.effective_temperature("gemini-pro-3", Some(0.0)), None);
+        assert_eq!(b.effective_temperature("gemini-pro-3", None), None);
+        let body = serde_json::to_value(ApiRequest {
+            system_instruction: None,
+            contents: vec![],
+        })
+        .unwrap();
+        assert!(
+            !body.to_string().contains("temperature"),
+            "body now carries a temperature; update effective_temperature: {body}"
+        );
     }
 
     #[test]

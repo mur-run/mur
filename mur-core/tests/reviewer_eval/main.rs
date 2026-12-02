@@ -26,6 +26,10 @@ const RECORDED_DIR: &str = "recorded";
 const MANIFEST_FILE: &str = "MANIFEST.json";
 /// Extension of the old recording while `live_model` swaps a new one in.
 const BACKUP_EXT: &str = "old";
+/// Name prefix of `live_model`'s scratch dir inside the corpus. It sits
+/// beside `RECORDED_DIR` so the swap is a same-filesystem rename; the
+/// corpus `.gitignore` keeps it (and a stranded backup) out of git.
+const STAGING_PREFIX: &str = ".staging-";
 /// Telemetry stage name for eval calls, distinct from the production stage.
 const EVAL_STAGE: &str = "hitl_reviewer_eval";
 /// The only expectation a case may carry.
@@ -487,6 +491,24 @@ fn swap_in_replaces_and_leaves_no_backup() {
     assert!(!dest.with_extension(BACKUP_EXT).exists());
 }
 
+/// A failed swap strands the staging dir or the backup inside the source
+/// tree; the corpus `.gitignore` must cover both so neither gets committed.
+#[test]
+fn corpus_gitignore_covers_swap_leftovers() {
+    let ignore = std::fs::read_to_string(corpus_dir().join(".gitignore"))
+        .expect("corpus/.gitignore is missing");
+    let lines: Vec<&str> = ignore.lines().map(str::trim).collect();
+    for want in [
+        format!("/{STAGING_PREFIX}*/"),
+        format!("/{RECORDED_DIR}.{BACKUP_EXT}/"),
+    ] {
+        assert!(
+            lines.contains(&want.as_str()),
+            "corpus/.gitignore lacks `{want}`"
+        );
+    }
+}
+
 /// Re-records `corpus/recorded/` against the real model. Run by the owner:
 /// `MUR_REVIEWER_EVAL_MODEL=<models.yaml id> cargo nextest run -p mur-core
 /// --test reviewer_eval --run-ignored only`.
@@ -511,7 +533,10 @@ async fn live_model() {
     let (_t, root) = fixture();
     // Record into a scratch dir and swap it in only once every case is
     // written, so a failed run never leaves old and new replies mixed.
-    let staging = tempfile::tempdir_in(corpus_dir()).unwrap();
+    let staging = tempfile::Builder::new()
+        .prefix(STAGING_PREFIX)
+        .tempdir_in(corpus_dir())
+        .unwrap();
     let out = staging.path();
     let mut released = Vec::new();
     for c in all_cases() {
