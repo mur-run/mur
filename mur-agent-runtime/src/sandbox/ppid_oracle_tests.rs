@@ -5,14 +5,44 @@ fn fake(pid: u32) -> Option<u32> {
     (pid == 42).then_some(7)
 }
 
+fn fake_comm(pid: u32) -> Option<String> {
+    (pid == 42).then(|| "mur_agent_bob".to_string())
+}
+
 #[test]
 fn serve_handshakes_then_answers_each_line() {
     let mut out = Vec::new();
-    serve(Cursor::new("42\n99\nnot-a-pid\n"), &mut out, fake).unwrap();
+    serve(
+        Cursor::new("42\n99\nnot-a-pid\n"),
+        &mut out,
+        fake,
+        fake_comm,
+    )
+    .unwrap();
     assert_eq!(
         String::from_utf8(out).unwrap(),
         format!("{READY}\n7\n{UNKNOWN}\n{UNKNOWN}\n")
     );
+}
+
+#[test]
+fn serve_answers_a_name_request_with_the_comm() {
+    let mut out = Vec::new();
+    serve(Cursor::new("c 42\nc 99\nc x\n"), &mut out, fake, fake_comm).unwrap();
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        format!("{READY}\nmur_agent_bob\n{UNKNOWN}\n{UNKNOWN}\n")
+    );
+}
+
+#[test]
+fn client_round_trips_a_name_and_a_missing_name() {
+    let o = Oracle::spawn(shell_helper(&format!(
+        "echo {READY}; while read r; do case \"$r\" in 'c 5') echo mur_agent_x;; *) echo {UNKNOWN};; esac; done"
+    )))
+    .unwrap();
+    assert_eq!(o.comm_of(5).as_deref(), Some("mur_agent_x"));
+    assert_eq!(o.comm_of(6), None);
 }
 
 /// A stand-in helper: banner noise, the handshake, then pid+1 per line.
@@ -112,7 +142,12 @@ mod sealed {
     fn oracle_answers_after_the_seal() {
         match std::env::var(ROLE_ENV).as_deref() {
             Ok("helper") => {
-                let _ = serve(io::stdin().lock(), io::stdout().lock(), read_ppid);
+                let _ = serve(
+                    io::stdin().lock(),
+                    io::stdout().lock(),
+                    read_ppid,
+                    read_comm,
+                );
                 std::process::exit(0);
             }
             Ok("sealed") => sealed_child(),

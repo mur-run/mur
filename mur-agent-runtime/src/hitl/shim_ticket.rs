@@ -319,6 +319,54 @@ pub(crate) fn parent_of(_pid: u32) -> Option<u32> {
     None
 }
 
+/// Whether `pid` is running as an agent runtime, by the kernel's name for it.
+///
+/// The check the lock files cannot give: `running.lock` is writable by the
+/// agent that owns it, so a peer can make its own pid vanish from the
+/// pid → agent map. It cannot rename its process. `false` when the name
+/// cannot be read — a gone process, or a platform with no probe.
+#[cfg(target_os = "macos")]
+pub(crate) fn is_agent_runtime(pid: u32) -> bool {
+    // SAFETY: the struct is plain integers; all-zero is a valid value.
+    let mut info: ProcBsdShortInfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<ProcBsdShortInfo>() as libc::c_int;
+    // SAFETY: `info` is `size` writable bytes laid out as the flavor's struct.
+    let rc = unsafe {
+        libc::proc_pidinfo(
+            pid as libc::c_int,
+            PROC_PIDT_SHORTBSDINFO,
+            0,
+            (&raw mut info).cast(),
+            size,
+        )
+    };
+    if rc != size {
+        return false;
+    }
+    let comm: Vec<u8> = info
+        .comm
+        .iter()
+        .take_while(|c| **c != 0)
+        .map(|c| *c as u8)
+        .collect();
+    crate::communication_policy::is_runtime_comm(&String::from_utf8_lossy(&comm))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn is_agent_runtime(pid: u32) -> bool {
+    // Same split as `parent_of`: direct before the seal, the pre-seal oracle
+    // after it.
+    use crate::sandbox::ppid_oracle;
+    ppid_oracle::read_comm(pid)
+        .or_else(|| ppid_oracle::installed()?.comm_of(pid))
+        .is_some_and(|c| crate::communication_policy::is_runtime_comm(&c))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub(crate) fn is_agent_runtime(_pid: u32) -> bool {
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -472,6 +520,25 @@ mod tests {
     #[test]
     fn a_root_owned_process_still_reports_its_parent() {
         assert_eq!(parent_of(1), Some(0));
+    }
+
+    /// The probe must answer for a live process, and a test binary is not an
+    /// agent runtime — a probe that said yes to everything would turn every
+    /// lineage walk into `Unknown`. Probes a spawned `sleep`, not the test
+    /// process: this crate's test binary is `mur_agent_runtime-<hash>`, which
+    /// the kernel truncates to `mur_agent_runti` — a runtime-shaped name.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn a_plain_process_is_not_an_agent_runtime() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn sleep");
+        let is_runtime = is_agent_runtime(child.id());
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(!is_runtime);
+        assert!(!is_agent_runtime(u32::MAX - 1), "gone pid");
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]

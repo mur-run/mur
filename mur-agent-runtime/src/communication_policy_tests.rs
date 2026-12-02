@@ -301,3 +301,89 @@ fn running_agents_keeps_a_non_utf8_directory() {
     let running = running_agents(tmp.path());
     assert_eq!(running.get(&pid).map(String::as_str), Some("ev\u{fffd}il"));
 }
+
+/// #2689: the lock files are peer-writable, so a peer that deletes its own
+/// `running.lock` drops out of `running` and its lineage would walk to pid 1
+/// and read as the user. A runtime the map does not name is `Unknown`.
+#[test]
+fn a_runtime_missing_from_the_map_is_unknown_not_the_user() {
+    let no_locks = HashMap::new();
+    let is_peer_runtime = |pid: u32| pid == PEER;
+    for pid in [PEER, 201, 202] {
+        assert_eq!(
+            identify_probing(Some(pid), SELF, &no_locks, tree, is_peer_runtime),
+            Caller::Unknown,
+            "pid {pid}"
+        );
+    }
+    // Control: the same lineage with no runtime in it is still the user, and
+    // a runtime the map does name is still that agent.
+    assert_eq!(
+        identify_probing(Some(501), SELF, &no_locks, tree, is_peer_runtime),
+        Caller::User
+    );
+    assert_eq!(
+        identify_probing(Some(202), SELF, &running(), tree, is_peer_runtime),
+        Caller::Agent("watcher".into())
+    );
+}
+
+/// The whole decision: a restricted list refuses the peer whose lock is gone.
+#[test]
+fn a_peer_that_deleted_its_lock_is_refused_by_a_restricted_list() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let policy = AcceptPolicy {
+        accepts_from: list(&["notify_*"]),
+        agents_dir: tmp.path().to_path_buf(),
+        self_pid: SELF,
+    };
+    let is_peer_runtime = |pid: u32| pid == PEER;
+    assert!(
+        policy
+            .check_probing(Some(202), tree, is_peer_runtime)
+            .is_err()
+    );
+    assert!(!policy.is_self_probing(Some(202), tree, is_peer_runtime));
+    assert_eq!(
+        policy.peer_agent_probing(Some(202), tree, is_peer_runtime),
+        None
+    );
+    // Control: the user's shell, with no runtime above it, is still admitted.
+    assert_eq!(
+        policy.check_probing(Some(501), tree, is_peer_runtime),
+        Ok(Caller::User)
+    );
+}
+
+#[test]
+fn runtime_names_are_the_multicall_binary_and_its_symlinks() {
+    // The kernel truncates `comm` to 15 bytes, so the binary reads as
+    // `mur-agent-runti` on macOS.
+    assert!(is_runtime_comm("mur-agent-runti"));
+    assert!(is_runtime_comm("mur-agent-runtime"));
+    assert!(is_runtime_comm("mur_agent_bob"));
+    assert!(!is_runtime_comm("mur"));
+    assert!(!is_runtime_comm("bash"));
+    assert!(!is_runtime_comm("murmur"));
+    assert!(!is_runtime_comm(""));
+}
+
+/// #2689: a peer that points its lock's `pid` at another live agent's pid
+/// makes the pid ambiguous. Believing either would let it borrow a name, so
+/// neither is kept.
+#[test]
+fn a_pid_claimed_by_two_locks_is_named_by_neither() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let pid = std::process::id();
+    for name in ["alice", "mallory"] {
+        let dir = tmp.path().join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let lock = serde_json::json!({
+            "schema": 1, "uuid": "u", "name": name, "pid": pid, "ppid": 0,
+            "started_at": "2026-01-01T00:00:00Z", "version": "t",
+            "profile_sha256": "", "transports": {},
+        });
+        std::fs::write(dir.join("running.lock"), lock.to_string()).unwrap();
+    }
+    assert!(!running_agents(tmp.path()).contains_key(&pid));
+}
