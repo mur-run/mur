@@ -256,13 +256,21 @@ const ERROR_LOCK_VIOLATION: i32 = 33;
 /// delete-pending while `save_meta`'s `rename` replaces it). std maps sharing
 /// and lock violations to `Uncategorized`, so those are matched by raw code —
 /// without that they skipped the retry entirely (#2481).
+///
+/// `NotFound` is retried too: during the replace the name can briefly resolve
+/// to nothing, and a reader then gets `ERROR_FILE_NOT_FOUND` (#2481, seen on
+/// `main` after #2635). The cost is deliberate and bounded: a meta file that
+/// is really absent (the first index of a project) waits out the whole retry
+/// budget, `META_READ_RETRIES * META_READ_RETRY_DELAY`, once, on Windows only.
 #[cfg(windows)]
 fn is_transient_read_error(e: &std::io::Error) -> bool {
-    e.kind() == std::io::ErrorKind::PermissionDenied
-        || matches!(
-            e.raw_os_error(),
-            Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
-        )
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::NotFound
+    ) || matches!(
+        e.raw_os_error(),
+        Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
+    )
 }
 
 /// Read the meta file. On Windows, opening a file at the instant `save_meta`'s
