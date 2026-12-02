@@ -433,16 +433,38 @@ fn live_entry_is_the_bare_cli_pinned_from_beside_the_host() {
     assert_eq!(LIVE_COMMAND, "mur");
     let dir = tempfile::tempdir().unwrap();
     let cli = dir.path().join("mur");
-    std::fs::write(&cli, b"cli").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    mur_common::test_fs::write_exe(&cli, b"cli");
     for host in ["mur-hub-gui", "murmur", "mur"] {
+        // The install dir comes from the canonical exe, so the host must exist
+        // — as `current_exe()` always does.
+        if !dir.path().join(host).exists() {
+            std::fs::write(dir.path().join(host), b"host").unwrap();
+        }
         let got = live_pin_target(Ok(dir.path().join(host))).unwrap();
         assert_eq!(got, cli.canonicalize().unwrap(), "{host}");
     }
+}
+
+// A host reached through a symlink (Homebrew's `bin/x -> Cellar/.../x`) pins
+// the CLI beside its real file, not beside the link: `bin/` may hold another
+// install's `mur`, and pinning that one pairs this runtime with the wrong CLI.
+#[cfg(unix)]
+#[test]
+fn live_pin_follows_a_symlinked_host_into_its_real_install() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bin, cellar) = (dir.path().join("bin"), dir.path().join("cellar"));
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(&cellar).unwrap();
+    let host = cellar.join("mur-hub-gui");
+    std::fs::write(&host, b"host").unwrap();
+    let cli = cellar.join("mur");
+    mur_common::test_fs::write_exe(&cli, b"cli");
+    mur_common::test_fs::write_exe(bin.join("mur"), b"other install");
+    let link = bin.join("mur-hub-gui");
+    std::os::unix::fs::symlink(&host, &link).unwrap();
+
+    let got = live_pin_target(Ok(link)).unwrap();
+    assert_eq!(got, cli.canonicalize().unwrap());
 }
 
 // Grants merge exactly once and report only what was new.

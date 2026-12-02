@@ -1,4 +1,5 @@
 use super::*;
+use mur_common::exec::resolve_command;
 use std::io::Write;
 use tempfile::NamedTempFile;
 

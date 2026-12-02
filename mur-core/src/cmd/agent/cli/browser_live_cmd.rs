@@ -448,7 +448,7 @@ pub(super) fn live_pin_target(
 ) -> anyhow::Result<std::path::PathBuf> {
     let dir = exe
         .ok()
-        .and_then(|p| p.parent().and_then(|d| d.canonicalize().ok()));
+        .and_then(|p| mur_common::mcp_first_party::install_dir_of(&p));
     if let Some(own) = mur_common::exec::install_dir_sibling(dir.as_deref(), LIVE_COMMAND) {
         return Ok(own);
     }
