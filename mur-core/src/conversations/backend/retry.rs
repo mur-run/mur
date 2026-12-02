@@ -175,6 +175,10 @@ impl ChatBackend for RetryingBackend {
         self.inner.provider_name()
     }
 
+    fn effective_temperature(&self, model: &str, requested: Option<f32>) -> Option<f32> {
+        self.inner.effective_temperature(model, requested)
+    }
+
     fn supports_caching(&self) -> bool {
         self.inner.supports_caching()
     }

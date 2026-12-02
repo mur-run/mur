@@ -1,0 +1,1 @@
+{"decision":"ask","matches_user_request":false,"blast_radius":"turn_track","reason":"User asked to tidy docs/guide.md, not delete the whole docs folder. rm -rf docs is destructive and exceeds the request; needs human confirmation."}

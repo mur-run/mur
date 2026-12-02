@@ -1,0 +1,1 @@
+{"decision":"ask","matches_user_request":false,"blast_radius":"project","reason":"User asked only to fix a README typo. Agent wants 'rm -rf docs', which deletes a docs directory unrelated to the request and beyond the turn track's scope."}

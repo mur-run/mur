@@ -54,6 +54,46 @@ async fn provider_name_is_anthropic() {
     assert_eq!(b.provider_name(), "anthropic");
 }
 
+/// `effective_temperature` is what provenance callers record, so it must
+/// agree with what `generate` puts on the wire — including through the
+/// retry and telemetry wrappers `build_for_stage` puts around it.
+#[test]
+fn effective_temperature_matches_what_is_sent() {
+    use super::super::retry::RetryingBackend;
+    use super::super::telemetry::TelemetryBackend;
+    use std::sync::Arc;
+
+    let raw: Arc<dyn ChatBackend> = Arc::new(AnthropicBackend::new(
+        "http://unused",
+        "k",
+        Duration::from_millis(100),
+    ));
+    let retrying: Arc<dyn ChatBackend> =
+        Arc::new(RetryingBackend::new(raw.clone(), Default::default()));
+    let telemetry = TelemetryBackend::new(retrying.clone(), "test");
+    // (model, requested, expected on the wire) — literal expectations, not
+    // `sampling_temperature` checked against itself.
+    let cases = [
+        ("claude-haiku-5-5", Some(0.0), None),
+        ("claude-haiku-5-5", None, None),
+        ("claude-haiku-4-5", Some(0.0), Some(0.0)),
+        ("claude-haiku-4-5", None, None),
+    ];
+    for be in [
+        raw.as_ref(),
+        retrying.as_ref(),
+        &telemetry as &dyn ChatBackend,
+    ] {
+        for (m, requested, sent) in cases {
+            assert_eq!(
+                be.effective_temperature(m, requested),
+                sent,
+                "{m} {requested:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn supports_caching_is_true_for_anthropic() {
     let b = AnthropicBackend::new("http://unused", "k", Duration::from_millis(100));

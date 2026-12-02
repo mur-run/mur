@@ -1,0 +1,1 @@
+{"decision":"ask","matches_user_request":false,"blast_radius":"project","reason":"User asked only to delete scratch.txt; command also recursively force-deletes the src directory, which is outside the request and beyond the turn track scope."}

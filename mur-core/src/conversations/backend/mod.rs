@@ -82,6 +82,16 @@ pub trait ChatBackend: Send + Sync {
 
     fn provider_name(&self) -> &'static str;
 
+    /// The `temperature` this backend actually puts on the wire for `model`
+    /// when the caller asks for `requested`. Some models reject sampling
+    /// params and the backend drops them; callers that record provenance
+    /// (the reviewer eval) must log what was sent, not what was asked for.
+    /// Default: sent as requested.
+    #[allow(dead_code)] // only the reviewer eval (an integration test) calls it
+    fn effective_temperature(&self, _model: &str, requested: Option<f32>) -> Option<f32> {
+        requested
+    }
+
     /// True when the backend honors `cache_system` / `cache_user_prefix`
     /// hints. False = hints are silently ignored. Default: false.
     /// AnthropicBackend overrides to true (P3+).

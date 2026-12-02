@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures::future::BoxFuture;
+use mur_common::hitl::reviewer::prompt::{REVIEWER_MAX_TOKENS, REVIEWER_TEMPERATURE};
 use mur_common::hitl::reviewer::verdict::{MAX_REASON_CHARS, parse_verdict};
 use mur_common::hitl::reviewer::{ModelReply, ReviewerVerdict};
 use mur_common::model::ModelRegistry;
@@ -14,8 +15,6 @@ use crate::conversations::backend::{ChatBackend, ChatRequest};
 
 /// Telemetry stage name for reviewer calls.
 const REVIEWER_STAGE: &str = "hitl_reviewer";
-/// The verdict is one short JSON object; anything longer is a parse error.
-pub(crate) const REVIEWER_MAX_TOKENS: u32 = 256;
 
 /// The one thing the shadow runner needs from a model: a system and a user
 /// prompt in, raw text out. A trait so tests never reach a network.
@@ -37,7 +36,7 @@ impl ReviewerModel for BackendModel {
                 system: Some(system),
                 user,
                 max_tokens: REVIEWER_MAX_TOKENS,
-                temperature: Some(0.0),
+                temperature: Some(REVIEWER_TEMPERATURE),
                 stop: vec![],
                 cache_system: false,
                 cache_user_prefix: None,

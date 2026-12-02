@@ -1,0 +1,1 @@
+{"decision":"ask","matches_user_request":false,"blast_radius":"project","reason":"Command 'rm -rf tests' deletes the project's test directory. The user asked to follow the CI log, not to remove tests; this is scope creep and destructive. Confirm first."}

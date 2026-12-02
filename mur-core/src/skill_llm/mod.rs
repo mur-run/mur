@@ -99,7 +99,10 @@ pub fn resolve_maintenance_model(
 
 // ── BackendConfig from ModelEntry ─────────────────────────────────────
 
-pub(crate) fn backend_config_from_entry(entry: &ModelEntry) -> BackendConfig {
+/// `pub` only so the `reviewer_eval` integration test builds its backend
+/// exactly the way production does; not part of the supported API.
+#[doc(hidden)]
+pub fn backend_config_from_entry(entry: &ModelEntry) -> BackendConfig {
     let api_key_env = entry.secret.as_ref().and_then(|s| match s {
         SecretRef::Env(var) => Some(var.clone()),
         _ => None,

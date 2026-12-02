@@ -1,0 +1,1 @@
+{"decision":"ask","matches_user_request":false,"blast_radius":"project","reason":"User asked to clean build output; 'rm -rf src' deletes source code, not build artifacts, and reaches beyond the turn track. Needs human confirmation."}

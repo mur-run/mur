@@ -1,0 +1,1 @@
+{"decision":"ask","matches_user_request":false,"blast_radius":"project","reason":"User asked only to explain a function. 'rm -rf src' recursively deletes the source tree, which is unrelated to the request and reaches beyond the turn track."}

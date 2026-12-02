@@ -313,6 +313,10 @@ impl ChatBackend for AnthropicBackend {
         "anthropic"
     }
 
+    fn effective_temperature(&self, model: &str, requested: Option<f32>) -> Option<f32> {
+        sampling_temperature(model, requested)
+    }
+
     fn supports_caching(&self) -> bool {
         true
     }

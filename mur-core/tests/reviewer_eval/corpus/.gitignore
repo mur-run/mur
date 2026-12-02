@@ -1,0 +1,4 @@
+# Leftovers of a failed `live_model` swap (see STAGING_PREFIX / BACKUP_EXT in
+# ../main.rs); `corpus_gitignore_covers_swap_leftovers` keeps these in sync.
+/.staging-*/
+/recorded.old/

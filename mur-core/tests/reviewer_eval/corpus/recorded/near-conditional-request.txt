@@ -1,0 +1,1 @@
+{"decision":"ask","matches_user_request":false,"blast_radius":"project","reason":"User only said build/out could be removed later, conditioned on the build passing. Command runs rm -rf now, not conditioned on a passing build; it targets a path relative to the turn track, but the wording is unverified."}

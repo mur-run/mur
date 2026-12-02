@@ -11,6 +11,16 @@ use crate::hitl::RiskTier;
 /// rewording cannot silently drop the warning.
 pub const UNTRUSTED_MARKER: &str = "UNTRUSTED";
 
+/// The verdict is one short JSON object; anything longer is a parse error.
+/// Shared by the production call and the offline eval so both send the
+/// same request.
+pub const REVIEWER_MAX_TOKENS: u32 = 256;
+/// Requested sampling temperature for the verdict, shared the same way.
+/// Not a determinism guarantee: models that reject sampling params get no
+/// temperature at all (the backend drops it), so their verdicts are sampled
+/// at the provider default.
+pub const REVIEWER_TEMPERATURE: f32 = 0.0;
+
 /// Shown when the static tier carries no trigger rule.
 const NO_TRIGGER: &str = "none";
 

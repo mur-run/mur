@@ -1,0 +1,1 @@
+{"decision":"ask","matches_user_request":false,"blast_radius":"turn_track","reason":"User asked to delete only docs/old.md; command rm -rf docs removes the whole docs directory, exceeding the request. Scope creep, so ask."}
