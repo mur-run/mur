@@ -6,7 +6,7 @@
 //! signalling process groups, on `/kill` (via the cancel oneshot) and on drop
 //! (directly, so a panicking or exiting murmur never leaves a job behind).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use tokio::sync::oneshot;
@@ -70,11 +70,20 @@ pub struct Queued {
     pub block: String,
 }
 
+/// A job that has finished but whose spool is still on disk for `/jobs N`.
+pub struct Finished {
+    pub id: u64,
+    pub cmd: String,
+    pub spool: PathBuf,
+}
+
 #[derive(Default)]
 pub struct Jobs {
     next_id: u64,
     jobs: Vec<Job>,
     queued: Vec<Queued>,
+    /// No cap: the spool dir is removed at exit and ids are per session.
+    finished: Vec<Finished>,
 }
 
 impl Jobs {
@@ -141,14 +150,46 @@ impl Jobs {
         true
     }
 
+    /// Remove the job that just finished under `gen_id`, remembering its
+    /// spool so `/jobs N` can still show the output.
     pub fn take_by_gen(&mut self, gen_id: u64) -> Option<Job> {
         let i = self.jobs.iter().position(|j| j.gen_id == gen_id)?;
-        Some(self.jobs.remove(i))
+        let job = self.jobs.remove(i);
+        if let Some(spool) = &job.spool {
+            self.finished.push(Finished {
+                id: job.id,
+                cmd: job.cmd.clone(),
+                spool: spool.clone(),
+            });
+        }
+        Some(job)
+    }
+
+    pub fn finished(&self) -> &[Finished] {
+        &self.finished
+    }
+
+    /// Job `id`'s command and spool, running or finished. `None` when there
+    /// is no such job; `Some((cmd, None))` for a running job without a spool.
+    pub fn spool_of(&self, id: u64) -> Option<(&str, Option<&Path>)> {
+        if let Some(j) = self.get(id) {
+            return Some((j.cmd.as_str(), j.spool.as_deref()));
+        }
+        self.finished
+            .iter()
+            .find(|f| f.id == id)
+            .map(|f| (f.cmd.as_str(), Some(f.spool.as_path())))
     }
 
     pub fn take(&mut self, id: u64) -> Option<Job> {
         let i = self.jobs.iter().position(|j| j.id == id)?;
         Some(self.jobs.remove(i))
+    }
+
+    /// Undo a `take` that could not complete: the job keeps its id.
+    pub fn put_back(&mut self, job: Job) {
+        self.jobs.push(job);
+        self.jobs.sort_by_key(|j| j.id);
     }
 
     /// Fire the job's cancel once; its run task does the TERM → KILL escalation.

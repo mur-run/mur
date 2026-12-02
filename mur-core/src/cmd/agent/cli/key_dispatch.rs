@@ -33,11 +33,13 @@ async fn dispatch_event(app: &mut App, ev: Event, tx: &mpsc::Sender<StreamMsg>) 
                     OverlayKeyAction::Close => {
                         app.overlay_open = false;
                         app.overlay_text = None;
+                        app.overlay_title = None;
                         leave_fullscreen(app);
                     }
                     OverlayKeyAction::CloseAndQuit => {
                         app.overlay_open = false;
                         app.overlay_text = None;
+                        app.overlay_title = None;
                         leave_fullscreen(app);
                         request_quit(app, tx);
                     }

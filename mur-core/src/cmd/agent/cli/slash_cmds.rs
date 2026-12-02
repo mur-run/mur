@@ -140,6 +140,16 @@ pub(super) async fn handle_slash(app: &mut App, cmd: SlashCmd, tx: &mpsc::Sender
                 Ok(s) => app.start_new_session(s),
                 Err(e) => app.push_system(format!("could not start new session: {e}")),
             }
+            // Jobs are not this conversation's: they keep running, and the
+            // epoch bump sends their output back where they started.
+            let n = app.jobs.len();
+            if n > 0 {
+                let s = if n == 1 { "" } else { "s" };
+                app.push_system(format!("{n} background job{s} still running — /jobs"));
+            }
+        }
+        cmd @ (SlashCmd::Jobs(_) | SlashCmd::Fg(_) | SlashCmd::Bg | SlashCmd::Kill(_)) => {
+            jobs_cmd::dispatch(app, cmd)
         }
         SlashCmd::Sessions => match persist::list_recent(&app.home, &app.agent, RECENT_LIMIT) {
             Ok(list) if !list.is_empty() => {

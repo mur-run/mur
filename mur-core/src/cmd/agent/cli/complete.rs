@@ -362,6 +362,11 @@ const CHANNEL_ACTIONS: &[(&str, &str, &str)] = &[
 const COMMANDS: &[(&str, &str, Args)] = &[
     ("auto", "session-wide auto-approval", Args::Fixed(ON_OFF)),
     (
+        "bg",
+        "move the running !command to the background",
+        Args::None,
+    ),
+    (
         "browser",
         "browser skill hub — auth, testing, automation, live",
         Args::Browser,
@@ -379,6 +384,7 @@ const COMMANDS: &[(&str, &str, Args)] = &[
         Args::Fixed(DEEP_RESEARCH_SUBS),
     ),
     ("effort", "reasoning effort for this model", Args::Effort),
+    ("fg", "bring a background job to the foreground", Args::None),
     ("forget", "drop an agent-local memory", Args::Note),
     ("help", "show the command cheatsheet", Args::None),
     (
@@ -391,6 +397,12 @@ const COMMANDS: &[(&str, &str, Args)] = &[
         "rewrite a permanent instruction",
         Args::Note,
     ),
+    (
+        "jobs",
+        "list background jobs, or view one's output",
+        Args::None,
+    ),
+    ("kill", "stop a background job", Args::None),
     (
         "login",
         "OAuth health / re-authenticate",

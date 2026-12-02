@@ -52,6 +52,10 @@ fn help_name(cmd: &SlashCmd) -> Option<&'static str> {
         SlashCmd::Secret { .. } => Some("secret"),
         SlashCmd::Ssh(_) => Some("ssh"),
         SlashCmd::Review(_) => Some("review"),
+        SlashCmd::Jobs(_) => Some("jobs"),
+        SlashCmd::Fg(_) => Some("fg"),
+        SlashCmd::Bg => Some("bg"),
+        SlashCmd::Kill(_) => Some("kill"),
         SlashCmd::Quit => Some("quit"),
         SlashCmd::Unknown(_) => None,
     }
@@ -106,6 +110,10 @@ fn one_of_each() -> Vec<SlashCmd> {
         },
         SlashCmd::Review(String::new()),
         SlashCmd::Ssh(vec![]),
+        SlashCmd::Jobs(None),
+        SlashCmd::Fg(None),
+        SlashCmd::Bg,
+        SlashCmd::Kill(None),
         SlashCmd::Quit,
         SlashCmd::Unknown("x".into()),
     ]

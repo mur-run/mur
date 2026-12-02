@@ -611,3 +611,23 @@ fn parse_slash_review_keeps_the_raw_rest() {
         Some(SlashCmd::Review("resume review-cd340002".into()))
     );
 }
+
+#[test]
+fn parse_slash_job_commands() {
+    assert_eq!(parse_slash("/jobs"), Some(SlashCmd::Jobs(None)));
+    for arg in ["2", "[2]", "%2"] {
+        assert_eq!(
+            parse_slash(&format!("/jobs {arg}")),
+            Some(SlashCmd::Jobs(Some(2))),
+            "{arg}"
+        );
+    }
+    assert_eq!(parse_slash("/fg"), Some(SlashCmd::Fg(None)));
+    assert_eq!(parse_slash("/fg [1]"), Some(SlashCmd::Fg(Some(1))));
+    assert_eq!(parse_slash("/bg"), Some(SlashCmd::Bg));
+    assert_eq!(parse_slash("/kill 3"), Some(SlashCmd::Kill(Some(3))));
+    assert_eq!(
+        parse_slash("/kill x"),
+        Some(SlashCmd::Unknown("kill".into()))
+    );
+}

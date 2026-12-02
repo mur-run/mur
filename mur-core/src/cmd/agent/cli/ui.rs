@@ -178,10 +178,11 @@ fn render_overlay(f: &mut Frame, app: &mut App) {
     let top_offset = max_scroll.saturating_sub(scroll);
 
     f.render_widget(Clear, area);
+    let label = app.overlay_title.as_deref().unwrap_or("transcript");
     let title = if scroll > 0 {
-        format!(" transcript · {scroll} lines below · End to follow ")
+        format!(" {label} · {scroll} lines below · End to follow ")
     } else {
-        " transcript ".to_string()
+        format!(" {label} ")
     };
     let block = Block::default().borders(Borders::ALL).title(title);
     f.render_widget(

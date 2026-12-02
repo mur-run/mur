@@ -249,3 +249,134 @@ pub(super) fn finish_job(
     }
     // The spool file stays: `/jobs N` reads it until murmur exits.
 }
+
+/// `/jobs`: one row per running job, then a pointer to finished ones.
+pub(super) fn list_text(app: &App, now: Instant) -> String {
+    let spin = super::app::SPINNER[app.spinner % super::app::SPINNER.len()];
+    let mut lines: Vec<String> = app
+        .jobs
+        .iter()
+        .map(|j| {
+            let state = if j.cancel.is_some() { spin } else { "stopping" };
+            let ms = now.saturating_duration_since(j.started).as_millis();
+            let elapsed = super::call_summary::fmt_duration(u64::try_from(ms).unwrap_or(u64::MAX));
+            format!("[{}] #{} {state} {} {elapsed}", j.id, j.origin.tag, j.cmd)
+        })
+        .collect();
+    if lines.is_empty() {
+        lines.push("no background jobs".into());
+    }
+    let done = app.jobs.finished().len();
+    if done > 0 {
+        lines.push(format!("{done} finished — /jobs N to view"));
+    }
+    lines.join("\n")
+}
+
+fn no_job(id: u64) -> String {
+    format!("no job {id} — /jobs to list")
+}
+
+/// `/jobs N`: the tail of job N's spool in the full-screen viewer. A
+/// finished job's spool stays readable until murmur exits.
+pub(super) fn open_view(app: &mut App, id: u64) -> Result<(), String> {
+    let (cmd, spool) = app.jobs.spool_of(id).ok_or_else(|| no_job(id))?;
+    let cmd = cmd.to_string();
+    let (text, where_) = match spool {
+        Some(path) => {
+            let text = shell::read_tail(path, shell::JOB_VIEW_MAX_BYTES)
+                .map_err(|e| format!("job {id}'s output can't be read: {e}"))?;
+            (text, path.display().to_string())
+        }
+        // Only a running job can lack a spool (it could not be created):
+        // its in-memory tail is all there is.
+        None => {
+            let tail = app.jobs.get(id).map(|j| j.tail.clone()).unwrap_or_default();
+            (tail, "not saved to disk".to_string())
+        }
+    };
+    let text = if text.is_empty() {
+        "(no output yet)".to_string()
+    } else {
+        text
+    };
+    super::open_overlay(app, text, Some(format!("[{id}] {cmd} · {where_}")));
+    Ok(())
+}
+
+fn job_or_latest(app: &App, id: Option<u64>) -> Result<u64, String> {
+    match id {
+        Some(id) => Ok(id),
+        None => app
+            .jobs
+            .latest_id()
+            .ok_or_else(|| "no background jobs".to_string()),
+    }
+}
+
+/// `/fg [N]`: make job N the foreground `!cmd` again. From here its finish
+/// takes the foreground path, in whichever conversation is open now.
+pub(super) fn foreground(app: &mut App, id: Option<u64>) -> Result<u64, String> {
+    if app.live_shell.is_some() || !app.shell.is_idle() {
+        return Err("a !command is already running in the foreground — Ctrl+B it first".into());
+    }
+    let id = job_or_latest(app, id)?;
+    let mut job = app.jobs.take(id).ok_or_else(|| no_job(id))?;
+    let Some(cancel) = job.cancel.take() else {
+        app.jobs.put_back(job);
+        return Err(format!("job {id} is stopping"));
+    };
+    let d = shell::Detached {
+        gen_id: job.gen_id,
+        pid: job.pid,
+        cancel,
+    };
+    if let Err(d) = app.shell.adopt(d) {
+        // Unreachable given the idle check; put the job back untouched.
+        job.cancel = Some(d.cancel);
+        app.jobs.put_back(job);
+        return Err("a !command is already running in the foreground — Ctrl+B it first".into());
+    }
+    app.live_shell = Some(super::app::LiveShell {
+        cmd: job.cmd,
+        text: shell::cap_tail(&job.tail, shell::SHELL_CARD_MAX_BYTES),
+        started: job.started,
+        detachable: true,
+    });
+    app.scroll_back = 0;
+    Ok(id)
+}
+
+/// `/kill [N]`: fire job N's cancel. The row reads `stopping` until its
+/// `ShellDone` arrives and `finish_job` writes the card.
+pub(super) fn kill(app: &mut App, id: Option<u64>) -> Result<u64, String> {
+    let id = job_or_latest(app, id)?;
+    match app.jobs.request_kill(id) {
+        Ok(()) => {
+            app.push_system(format!("[{id}] stopping…"));
+            Ok(id)
+        }
+        Err("already stopping") => Err(format!("job {id} is already stopping")),
+        Err(_) => Err(no_job(id)),
+    }
+}
+
+/// The four job commands, so `slash_cmds` keeps a single arm.
+pub(super) fn dispatch(app: &mut App, cmd: super::app::SlashCmd) {
+    use super::app::SlashCmd;
+    let result = match cmd {
+        SlashCmd::Jobs(None) => {
+            let text = list_text(app, Instant::now());
+            app.push_system(text);
+            Ok(())
+        }
+        SlashCmd::Jobs(Some(id)) => open_view(app, id),
+        SlashCmd::Fg(id) => foreground(app, id).map(|_| ()),
+        SlashCmd::Bg => detach_foreground(app).map(|_| ()),
+        SlashCmd::Kill(id) => kill(app, id).map(|_| ()),
+        _ => Ok(()),
+    };
+    if let Err(note) = result {
+        app.push_system(note);
+    }
+}

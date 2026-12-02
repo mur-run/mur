@@ -247,7 +247,6 @@ pub struct App {
     /// Armed-at for the quit confirmation while background jobs run.
     pub jobs_quit_armed_at: Option<std::time::Instant>,
     /// Title for the full-screen overlay; `None` shows "transcript".
-    #[allow(dead_code)] // Read by the job viewer (Task 9); drop this then.
     pub overlay_title: Option<String>,
     pub last_sent: Option<String>,
     /// #8 / proposal 3a: the user request whose tool approval auto-denied at

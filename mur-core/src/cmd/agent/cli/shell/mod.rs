@@ -220,7 +220,6 @@ impl ShellState {
     /// Make a detached command the foreground again. Hands it back when the
     /// slot is held, for the same reason `begin` refuses: assigning over a
     /// live handle would drop its sender and cancel it.
-    #[allow(dead_code)] // Called by `/fg` (Task 9); drop this then.
     pub fn adopt(&mut self, d: Detached) -> Result<(), Detached> {
         if !self.is_idle() {
             return Err(d);
