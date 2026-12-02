@@ -111,15 +111,18 @@ fn concurrent_reader_never_sees_a_partial_meta() {
 }
 
 /// Sharing and lock violations reach std as `Uncategorized`; they must still
-/// be retried like `PermissionDenied` (#2481). A real not-found must not be.
+/// be retried like `PermissionDenied`. So must the not-found a reader sees
+/// while `rename` replaces the file. Anything else fails at once (#2481).
 #[cfg(windows)]
 #[test]
-fn sharing_and_lock_violations_are_transient() {
+fn rename_window_read_errors_are_transient() {
     use super::{ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION, is_transient_read_error};
     use std::io::{Error, ErrorKind};
-    /// `ERROR_FILE_NOT_FOUND`: the production code never names it, so it
-    /// lives here rather than as a dead constant in `state.rs`.
+    /// `ERROR_FILE_NOT_FOUND`: std maps it to `ErrorKind::NotFound`, which is
+    /// what production matches on, so the raw code lives only here.
     const ERROR_FILE_NOT_FOUND: i32 = 2;
+    /// `ERROR_INVALID_NAME`: a non-transient failure that must not be retried.
+    const ERROR_INVALID_NAME: i32 = 123;
     assert!(is_transient_read_error(&Error::from_raw_os_error(
         ERROR_SHARING_VIOLATION
     )));
@@ -129,8 +132,11 @@ fn sharing_and_lock_violations_are_transient() {
     assert!(is_transient_read_error(&Error::from(
         ErrorKind::PermissionDenied
     )));
-    assert!(!is_transient_read_error(&Error::from_raw_os_error(
+    assert!(is_transient_read_error(&Error::from_raw_os_error(
         ERROR_FILE_NOT_FOUND
+    )));
+    assert!(!is_transient_read_error(&Error::from_raw_os_error(
+        ERROR_INVALID_NAME
     )));
 }
 
