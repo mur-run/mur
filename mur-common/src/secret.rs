@@ -546,6 +546,9 @@ mod tests;
 mod resolve_env_tests;
 
 #[cfg(test)]
+mod age_compat_tests;
+
+#[cfg(test)]
 mod keychain_test_fixture;
 
 #[cfg(test)]
@@ -583,6 +586,7 @@ mod resolve_file_tests {
     #[tokio::test]
     async fn decrypts_age_recipient_file() {
         let dir = tempdir().unwrap();
+        #[allow(deprecated)] // X25519 on purpose: matches identities already on disk.
         let identity = age::x25519::Identity::generate();
         let recipient = identity.to_public();
         let payload = b"shh-from-age";

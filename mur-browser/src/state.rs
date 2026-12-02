@@ -162,6 +162,11 @@ fn identity(store: &impl StateKeyStore) -> Result<age::x25519::Identity> {
     let encoded = match store.get(STATE_KEY_ACCOUNT)? {
         Some(value) => value,
         None => {
+            // age 0.13 deprecates X25519 generation in favour of the
+            // post-quantum `age::pq` identity. Stay on X25519 here: the
+            // Keychain entry and every existing state file are X25519, and
+            // `identity()` parses this string back as `x25519::Identity`.
+            #[allow(deprecated)]
             let created = age::x25519::Identity::generate();
             let encoded = created.to_string();
             store.set(STATE_KEY_ACCOUNT, encoded.expose_secret())?;
