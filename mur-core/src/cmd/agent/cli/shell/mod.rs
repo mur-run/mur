@@ -54,11 +54,15 @@ pub(super) fn route_shell_output(
     ShellRoute::Start
 }
 
+#[allow(dead_code)] // No caller until the `!cmd &` dispatch lands; drop this then.
+mod bg;
 mod interactive;
 mod run;
 #[allow(dead_code)] // No caller until `run()` writes a spool; drop this then.
 mod spool;
 
+#[allow(unused_imports)] // No caller until the `!cmd &` dispatch lands; drop this then.
+pub use bg::strip_background;
 pub use interactive::{handover_argv, needs_terminal, review_redirect_named};
 
 #[allow(unused_imports)] // No caller until `run()` writes a spool; drop this then.
