@@ -169,6 +169,36 @@ fn running_agents_skips_dead_pids_and_bad_entries() {
     assert_eq!(got.len(), 1, "{got:?}");
 }
 
+/// #2497: `running.lock` is writable by the agent that owns it, so the `name`
+/// inside it is peer-controlled. A peer is named by its agent directory, never
+/// by what its own lock claims.
+#[test]
+fn running_agents_names_a_peer_by_its_directory_not_its_lock_name() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let evil = tmp.path().join("evil");
+    std::fs::create_dir_all(&evil).unwrap();
+    // The sibling rewrites its own lock to claim to be `mur`.
+    let spoofed = serde_json::json!({
+        "schema": 1, "uuid": "u", "name": "mur", "pid": std::process::id(), "ppid": 0,
+        "started_at": "t", "binary_version": "v",
+        "transports": {"stdio": false, "unix_socket": null, "tcp": null, "webhook": null},
+        "card_digest": "d", "capabilities": []
+    })
+    .to_string();
+    std::fs::write(evil.join("running.lock"), spoofed).unwrap();
+
+    let got = running_agents(tmp.path());
+    assert_eq!(
+        got.get(&std::process::id()).map(String::as_str),
+        Some("evil"),
+        "{got:?}"
+    );
+    assert_eq!(
+        resolve_caller_name(tmp.path(), std::process::id()).as_deref(),
+        Some("evil")
+    );
+}
+
 #[test]
 fn an_open_list_skips_identification() {
     let p = AcceptPolicy {
@@ -243,4 +273,31 @@ fn peer_agent_names_only_a_running_sibling() {
     assert_eq!(policy.peer_agent_with(Some(SELF), tree), None, "self");
     assert_eq!(policy.peer_agent_with(Some(USER), tree), None, "user");
     assert_eq!(policy.peer_agent_with(None, tree), None, "unknown");
+}
+
+/// A non-UTF-8 agent directory is still named (lossily), never skipped: a
+/// skipped agent's pid would walk up to pid 1 and be read as the user.
+#[cfg(unix)]
+#[test]
+fn running_agents_keeps_a_non_utf8_directory() {
+    use std::os::unix::ffi::OsStrExt;
+    let tmp = tempfile::TempDir::new().unwrap();
+    let dir = tmp.path().join(std::ffi::OsStr::from_bytes(b"ev\xffil"));
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        // Some hosts (macOS, sandboxed runs) refuse to create a non-UTF-8
+        // name, so there is nothing to name here; the Linux CI runner
+        // exercises the lossy path.
+        eprintln!("skipping: filesystem rejects non-UTF-8 names: {e}");
+        return;
+    }
+    let pid = std::process::id();
+    let lock = serde_json::json!({
+        "schema": 1, "uuid": "u", "name": "mur", "pid": pid, "ppid": 0,
+        "started_at": "t", "binary_version": "v",
+        "transports": {"stdio": false, "unix_socket": null, "tcp": null, "webhook": null},
+        "card_digest": "d", "capabilities": []
+    });
+    std::fs::write(dir.join("running.lock"), lock.to_string()).unwrap();
+    let running = running_agents(tmp.path());
+    assert_eq!(running.get(&pid).map(String::as_str), Some("ev\u{fffd}il"));
 }
