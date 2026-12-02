@@ -128,6 +128,8 @@ fn jobs_row_line_format() {
     let s = screen(&mut app, W, H);
     assert!(s.contains(&format!("[{a}] #3 ⠋ cargo test 3m12s")), "{s}");
     assert!(s.contains(&format!("[{b}] #3 stopping sleep 60")), "{s}");
+    // Indented like the composer title, never flush at column 0.
+    assert!(s.lines().any(|l| l.starts_with(&format!(" [{a}] "))), "{s}");
 }
 
 #[test]
@@ -165,19 +167,19 @@ fn queued_hint_shows_on_the_status_line() {
     app.jobs.enqueue(mine.clone(), "a".into());
     assert_eq!(
         queued_hint(&app).as_deref(),
-        Some("📎 1 job output rides your next message")
+        Some("📎 1 finished job output queued")
     );
     let s = screen(&mut app, 120, H);
     // The cell after the wide 📎 is its continuation, so match past it.
     let status = s.lines().last().unwrap();
     assert!(
-        status.contains("📎") && status.contains("1 job output rides your next message"),
+        status.contains("📎") && status.contains("1 finished job output queued"),
         "{s}"
     );
     app.jobs.enqueue(mine, "b".into());
     assert_eq!(
         queued_hint(&app).as_deref(),
-        Some("📎 2 job outputs ride your next message")
+        Some("📎 2 finished job outputs queued")
     );
 
     let mut other = App::test_fixture();

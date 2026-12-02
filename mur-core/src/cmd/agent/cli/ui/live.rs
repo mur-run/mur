@@ -21,6 +21,9 @@ use super::super::jobs_cmd;
 pub const LIVE_MAX_ROWS: u16 = 8;
 /// Jobs rows; past this the last row folds the rest into `+N more — /jobs`.
 pub const JOBS_ROW_MAX: u16 = 3;
+/// Left pad on each jobs row, matching the composer title's leading space
+/// so `[6]` does not sit flush against the edge and read as clipped.
+const JOBS_ROW_INDENT: &str = " ";
 /// The live region never takes more than `1 / LIVE_VIEWPORT_DIV` of the
 /// viewport, so the composer and status line keep their rows on a tiny one.
 const LIVE_VIEWPORT_DIV: u16 = 3;
@@ -111,8 +114,10 @@ pub(super) fn render_jobs(f: &mut Frame, app: &App, area: Rect, now: Instant) {
             } else {
                 theme.warn
             };
-            let room = width.saturating_sub(head.width() + elapsed.width() + 2);
+            let room =
+                width.saturating_sub(JOBS_ROW_INDENT.width() + head.width() + elapsed.width() + 2);
             Line::from(vec![
+                Span::raw(JOBS_ROW_INDENT),
                 Span::styled(head, head_style),
                 Span::raw(" "),
                 Span::styled(cut_to_width(&j.cmd, room), theme.text),
@@ -122,7 +127,7 @@ pub(super) fn render_jobs(f: &mut Frame, app: &App, area: Rect, now: Instant) {
         .collect();
     if shown < total {
         lines.push(Line::styled(
-            format!("+{} more — /jobs", total - shown),
+            format!("{JOBS_ROW_INDENT}+{} more — /jobs", total - shown),
             theme.muted,
         ));
     }

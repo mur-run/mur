@@ -252,14 +252,16 @@ pub(super) fn render_status(f: &mut Frame, app: &App, area: Rect) {
     f.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
-/// `📎 N job outputs ride your next message` while background-job output
-/// for the open conversation waits in the queue; `None` when nothing does.
+/// `📎 N finished job outputs queued` while background-job output for the
+/// open conversation waits to ride the next message; `None` when nothing
+/// does. Says "finished" so the count is not read as running jobs — those
+/// are on the jobs row above the input.
 pub(super) fn queued_hint(app: &App) -> Option<String> {
     let cur = app.channel.as_ref().map(|c| c.id.as_str());
     match app.jobs.queued_for(app.session_epoch, cur) {
         0 => None,
-        1 => Some("📎 1 job output rides your next message".into()),
-        n => Some(format!("📎 {n} job outputs ride your next message")),
+        1 => Some("📎 1 finished job output queued".into()),
+        n => Some(format!("📎 {n} finished job outputs queued")),
     }
 }
 

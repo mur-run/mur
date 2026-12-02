@@ -133,8 +133,10 @@ pub(super) async fn launch(
             origin,
             path,
         ) {
+            // Name the command: its `$ cmd` card only lands when it finishes,
+            // so without it this line reads as coming before its command.
             Ok(id) => app.push_system(format!(
-                "[{id}] started in the background — /jobs to list, /kill {id} to stop"
+                "[{id}] $ {cmd} — started in the background — /jobs to list, /kill {id} to stop"
             )),
             Err(_) => {
                 // Unreachable given the cap check above; refuse rather than leak.
