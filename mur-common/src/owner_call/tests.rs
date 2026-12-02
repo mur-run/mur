@@ -207,7 +207,9 @@ fn no_token_yet_sends_the_call_bare() {
 fn a_proof_survives_the_wire_round_trip() {
     // serde_json's default (fast-path) float parser reads this back as
     // ...825e-75, changing the canonical bytes; only `float_roundtrip` (S1)
-    // keeps it exact. Pins the feature, not just "floats in general".
+    // keeps it exact. This pins the resolved dependency graph's parse
+    // behavior, not the `mur-common/Cargo.toml` line: `serde_jcs` also
+    // enables the feature, so Cargo unifies it on even if ours is removed.
     const MISPARSED: f64 = 1.0715660391465826e-75;
     let back: f64 = serde_json::from_str(&serde_json::to_string(&MISPARSED).unwrap()).unwrap();
     assert_eq!(
