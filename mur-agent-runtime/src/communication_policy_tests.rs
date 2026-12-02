@@ -501,13 +501,18 @@ mod live_lock_matrix {
     const FIXTURE_ENV: &str = "MUR_TEST_LIVE_LOCK_FIXTURE";
     const FIXTURE_TEST: &str = "communication_policy::tests::live_lock_matrix::fixture_runtime";
     const CALLER_TAG: &str = "CALLER_PID=";
+    const REAPED_TAG: &str = "CALLER_REAPED=";
     const SPAWN_TIMEOUT: Duration = Duration::from_secs(30);
     const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
     const POLL: Duration = Duration::from_millis(10);
 
     fn plain_sleep() -> Child {
+        // No inherited pipes: a leaked `sleep` must not hold the fixture's
+        // stdout open and stall the reader past the fixture's exit.
         Command::new("sleep")
             .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
             .spawn()
             .expect("spawn sleep")
     }
@@ -532,11 +537,31 @@ mod live_lock_matrix {
         }
         // Guarded, so the caller is reaped here — by its own parent — on a
         // clean exit and on a panic alike, never left to be reparented.
-        let caller = Reaped(plain_sleep());
+        let mut caller = Reaped(plain_sleep());
         println!("{CALLER_TAG}{}", caller.0.id());
         // Hold the caller until the test closes our stdin.
         let _ = std::io::stdin().read_to_end(&mut Vec::new());
-        drop(caller);
+        // Report the reap itself, not a liveness probe the test would run
+        // after the pid is free for reuse.
+        let _ = caller.0.kill();
+        if caller.0.wait().is_ok() {
+            println!("{REAPED_TAG}{}", caller.0.id());
+        }
+    }
+
+    /// What the fixture reports on its stdout.
+    enum Report {
+        Caller(u32),
+        Reaped(u32),
+    }
+
+    /// The pid after `tag` in `line`. libtest prints `test <name> ... `
+    /// without a newline before the fixture's first output, so the tag can
+    /// sit mid-line.
+    fn tagged(line: &str, tag: &str) -> Option<u32> {
+        line.split_once(tag)
+            .and_then(|(_, rest)| rest.split_whitespace().next())
+            .and_then(|p| p.parse().ok())
     }
 
     /// The runtime-named fixture process and the `sleep` it spawned.
@@ -546,6 +571,7 @@ mod live_lock_matrix {
     struct Fixture {
         runtime: Option<Child>,
         caller: Option<u32>,
+        reports: std::sync::mpsc::Receiver<Report>,
     }
 
     impl Fixture {
@@ -565,31 +591,30 @@ mod live_lock_matrix {
             let stdout = runtime.stdout.take().unwrap();
             // Owned by the guard before anything can fail, so a startup
             // timeout still stops the fixture through the same path.
+            let (tx, reports) = std::sync::mpsc::channel();
             let mut fx = Self {
                 runtime: Some(runtime),
                 caller: None,
+                reports,
             };
-            let (tx, rx) = std::sync::mpsc::channel();
+            // Reads to EOF: libtest prints its verdict after the tags, and a
+            // closed pipe would turn the fixture's clean exit into an EPIPE
+            // panic.
             std::thread::spawn(move || {
-                let mut lines = std::io::BufReader::new(stdout);
-                let mut pid = None;
-                let mut line = String::new();
-                while pid.is_none() && matches!(lines.read_line(&mut line), Ok(n) if n > 0) {
-                    // libtest prints `test <name> ... ` without a newline
-                    // before the fixture's own output, so the tag is mid-line.
-                    pid = line
-                        .split_once(CALLER_TAG)
-                        .and_then(|(_, rest)| rest.split_whitespace().next())
-                        .and_then(|p| p.parse::<u32>().ok());
-                    line.clear();
+                for line in std::io::BufReader::new(stdout).lines() {
+                    let Ok(line) = line else { break };
+                    let report = tagged(&line, CALLER_TAG)
+                        .map(Report::Caller)
+                        .or_else(|| tagged(&line, REAPED_TAG).map(Report::Reaped));
+                    if let Some(report) = report {
+                        let _ = tx.send(report);
+                    }
                 }
-                let _ = tx.send(pid);
-                // Keep draining: libtest prints its verdict after the tag,
-                // and a closed pipe would turn the fixture's clean exit into
-                // an EPIPE panic.
-                let _ = std::io::copy(&mut lines, &mut std::io::sink());
             });
-            fx.caller = rx.recv_timeout(SPAWN_TIMEOUT).ok().flatten();
+            fx.caller = match fx.reports.recv_timeout(SPAWN_TIMEOUT) {
+                Ok(Report::Caller(pid)) => Some(pid),
+                _ => None,
+            };
             assert!(
                 fx.caller.is_some(),
                 "fixture runtime never reported its caller pid"
@@ -603,6 +628,18 @@ mod live_lock_matrix {
 
         fn caller(&self) -> u32 {
             self.caller.expect("caller reported")
+        }
+
+        /// Whether the fixture reported reaping its caller. Bounded: the
+        /// reader ends at the fixture's EOF, which drops the sender.
+        fn reaped_caller(&self) -> bool {
+            let caller = self.caller();
+            while let Ok(report) = self.reports.recv_timeout(SHUTDOWN_TIMEOUT) {
+                if matches!(report, Report::Reaped(pid) if pid == caller) {
+                    return true;
+                }
+            }
+            false
         }
 
         /// Close stdin and wait, bounded, for the fixture to reap its caller
@@ -716,8 +753,8 @@ mod live_lock_matrix {
             "fixture did not shut down on its own: {status:?}"
         );
         assert!(
-            !mur_common::lock_file::pid_alive(caller),
-            "caller {caller} outlived its fixture"
+            fx.reaped_caller(),
+            "fixture exited without reaping caller {caller}"
         );
     }
 }
