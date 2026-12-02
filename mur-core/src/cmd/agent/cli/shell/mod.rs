@@ -76,8 +76,26 @@ use tokio::sync::oneshot;
 /// process group (§7, round 2, finding 2).
 #[derive(Default)]
 pub struct ShellState {
-    gen_id: u64,
+    /// Last generation handed out. One counter for the foreground slot and
+    /// for background jobs, never reused, so an event can be routed by its
+    /// generation alone.
+    next_gen: u64,
+    /// The foreground generation the UI accepts. `NO_GEN` = none.
+    fg_gen: u64,
     slot: Slot,
+}
+
+/// Never handed out by `alloc_gen`, so it can stand for "no generation".
+const NO_GEN: u64 = 0;
+
+/// A running command handed between the foreground slot and the job table.
+/// Moving it never touches the process: the task keeps streaming under the
+/// same generation, only who listens to it changes.
+#[allow(dead_code)] // No caller until the job table lands; drop this then.
+pub struct Detached {
+    pub gen_id: u64,
+    pub pid: u32,
+    pub cancel: oneshot::Sender<()>,
 }
 
 #[derive(Default)]
@@ -123,7 +141,19 @@ impl ShellState {
     /// generation, so anything the dying task emits afterwards is dropped
     /// rather than written into a cleared transcript or another channel (D8).
     pub fn accepts(&self, gen_id: u64) -> bool {
-        gen_id == self.gen_id
+        gen_id != NO_GEN && gen_id == self.fg_gen
+    }
+
+    /// A fresh generation, for a command that never holds the foreground
+    /// slot (a `!cmd &` job).
+    pub fn alloc_gen(&mut self) -> u64 {
+        self.next_gen += 1;
+        self.next_gen
+    }
+
+    /// Nothing running and nothing still being reaped.
+    pub fn is_idle(&self) -> bool {
+        matches!(self.slot, Slot::Idle)
     }
 
     /// Claim the slot. `None` when one is already held — the caller refuses
@@ -133,16 +163,62 @@ impl ShellState {
     /// resolves its receiver, so an overwrite would silently cancel the
     /// command already running (§7, round 1, finding 1).
     pub fn begin(&mut self, pid: u32, cancel: oneshot::Sender<()>) -> Option<u64> {
-        if !matches!(self.slot, Slot::Idle) {
+        if !self.is_idle() {
             return None;
         }
-        self.gen_id += 1;
+        let gen_id = self.alloc_gen();
+        self.fg_gen = gen_id;
         self.slot = Slot::Running {
-            gen_id: self.gen_id,
+            gen_id,
             pid,
             cancel,
         };
-        Some(self.gen_id)
+        Some(gen_id)
+    }
+
+    /// Release the running command without touching the process. The slot is
+    /// free at once and the foreground stops accepting its events; the caller
+    /// owns the returned handle (and with it the duty to kill the group).
+    ///
+    /// `None` for an idle slot, and for a `Cancelling` one — a command that
+    /// has already been signalled is on its way out, not a job to keep.
+    #[allow(dead_code)] // No caller until the job table lands; drop this then.
+    pub fn detach(&mut self) -> Option<Detached> {
+        match std::mem::take(&mut self.slot) {
+            Slot::Running {
+                gen_id,
+                pid,
+                cancel,
+            } => {
+                self.fg_gen = NO_GEN;
+                Some(Detached {
+                    gen_id,
+                    pid,
+                    cancel,
+                })
+            }
+            other => {
+                self.slot = other;
+                None
+            }
+        }
+    }
+
+    /// Make a detached command the foreground again. Hands it back when the
+    /// slot is held, for the same reason `begin` refuses: assigning over a
+    /// live handle would drop its sender and cancel it.
+    #[allow(dead_code)] // No caller until the job table lands; drop this then.
+    pub fn adopt(&mut self, d: Detached) -> Result<(), Detached> {
+        if !self.is_idle() {
+            return Err(d);
+        }
+        self.fg_gen = d.gen_id;
+        self.slot = Slot::Running {
+            gen_id: d.gen_id,
+            pid: d.pid,
+            cancel: d.cancel,
+        };
+        Ok(())
     }
 
     /// The task reported the child is gone — whichever way it went. Called
@@ -172,7 +248,7 @@ pub fn cancel(state: &mut ShellState, hard: bool) -> bool {
         (Some(g), Some(p)) => (g, p),
         _ => return false,
     };
-    state.gen_id += 1;
+    state.fg_gen = NO_GEN;
     match slot {
         Slot::Running { cancel, .. } if !hard => {
             // Err = the command already exited and the receiver is gone.
@@ -361,5 +437,59 @@ mod tests {
         s.done(gen_id);
         assert!(!s.is_running());
         assert!(s.accepts(gen_id), "its own ShellDone is still wanted");
+    }
+
+    /// Foreground and job generations come from one counter, so a stale
+    /// event from one can never be mistaken for the other.
+    #[test]
+    fn generations_are_never_reused_across_begin_and_alloc() {
+        let mut s = ShellState::default();
+        let (t, _r) = oneshot::channel();
+        let fg = s.begin(0, t).unwrap();
+        let bg = s.alloc_gen();
+        assert_ne!(fg, bg);
+        assert!(s.accepts(fg) && !s.accepts(bg));
+    }
+
+    /// Detaching is bookkeeping only: the task keeps running, the slot frees.
+    #[test]
+    fn detach_frees_the_slot_and_stops_accepting_without_signalling() {
+        let mut s = ShellState::default();
+        let (t, mut r) = oneshot::channel();
+        let g = s.begin(0, t).unwrap();
+        let d = s.detach().expect("running");
+        assert_eq!(d.gen_id, g);
+        assert!(s.is_idle() && !s.accepts(g));
+        assert!(r.try_recv().is_err(), "detach must not cancel the task");
+        // A new foreground command can start at once.
+        let (t2, _r2) = oneshot::channel();
+        assert!(s.begin(0, t2).is_some());
+    }
+
+    #[test]
+    fn adopt_restores_a_job_as_the_foreground() {
+        let mut s = ShellState::default();
+        let (t, _r) = oneshot::channel();
+        let g = s.begin(0, t).unwrap();
+        let d = s.detach().unwrap();
+        assert!(s.adopt(d).is_ok(), "idle slot");
+        assert!(s.is_running() && s.accepts(g));
+        let (t2, _r2) = oneshot::channel();
+        let busy = Detached {
+            gen_id: s.alloc_gen(),
+            pid: 0,
+            cancel: t2,
+        };
+        assert!(s.adopt(busy).is_err(), "never adopt over a live slot");
+    }
+
+    /// A signalled command is on its way out; it is not a job to keep.
+    #[test]
+    fn detach_refuses_a_cancelling_slot() {
+        let mut s = ShellState::default();
+        let (t, _r) = oneshot::channel();
+        s.begin(0, t).unwrap();
+        cancel(&mut s, false);
+        assert!(s.detach().is_none());
     }
 }
