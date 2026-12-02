@@ -22,7 +22,8 @@ fn glob_match(pattern: &str, s: &str) -> bool {
 }
 
 /// Given an agents directory, return the name whose running.lock's pid matches.
-/// Returns None if not found (common for CLI callers — treat as trusted user).
+/// `None` means no live lock names that pid. That is not proof the caller is
+/// the user: a peer can delete its own lock (#2689).
 pub fn resolve_caller_name(agents_dir: &Path, caller_pid: u32) -> Option<String> {
     running_agents(agents_dir).remove(&caller_pid)
 }
@@ -111,6 +112,10 @@ pub enum Caller {
 /// kernel's name for the ancestor. A runtime that `running` does not name is
 /// `Unknown`, never skipped on the way up to `User` (#2689).
 ///
+/// `is_runtime` answers `None` when the name cannot be read. That is
+/// `Unknown` too: an ancestor of unknown identity could be a runtime with its
+/// lock deleted, so the walk cannot vouch for the lineage past it.
+///
 /// Known limit: a process that daemonizes (double-fork, reparented to pid 1)
 /// has no lineage left and reads as `User`. Closing that needs a credential
 /// on the wire, not a better walk.
@@ -119,7 +124,7 @@ pub fn identify_probing(
     self_pid: u32,
     running: &HashMap<u32, String>,
     parent: impl Fn(u32) -> Option<u32>,
-    is_runtime: impl Fn(u32) -> bool,
+    is_runtime: impl Fn(u32) -> Option<bool>,
 ) -> Caller {
     let Some(mut cur) = peer_pid.filter(|p| *p != 0) else {
         return Caller::Unknown;
@@ -131,9 +136,11 @@ pub fn identify_probing(
         if let Some(name) = running.get(&cur) {
             return Caller::Agent(name.clone());
         }
-        if is_runtime(cur) {
-            // An agent runtime its own lock file does not vouch for.
-            return Caller::Unknown;
+        match is_runtime(cur) {
+            Some(false) => {}
+            // An agent runtime its own lock file does not vouch for, or a
+            // process whose name could not be read and so might be one.
+            Some(true) | None => return Caller::Unknown,
         }
         match parent(cur) {
             Some(p) if p > 1 && p != cur => cur = p,
@@ -155,7 +162,7 @@ pub fn identify(
     running: &HashMap<u32, String>,
     parent: impl Fn(u32) -> Option<u32>,
 ) -> Caller {
-    identify_probing(peer_pid, self_pid, running, parent, |_| false)
+    identify_probing(peer_pid, self_pid, running, parent, |_| Some(false))
 }
 
 /// Decide whether `caller` may use this agent's socket.
@@ -203,7 +210,7 @@ impl AcceptPolicy {
         &self,
         peer_pid: Option<u32>,
         parent: impl Fn(u32) -> Option<u32>,
-        is_runtime: impl Fn(u32) -> bool,
+        is_runtime: impl Fn(u32) -> Option<bool>,
     ) -> Result<Caller, String> {
         // `*` admits every caller, so skip the directory scan entirely.
         if self.accepts_from.iter().any(|p| p == "*") {
@@ -220,7 +227,7 @@ impl AcceptPolicy {
         peer_pid: Option<u32>,
         parent: impl Fn(u32) -> Option<u32>,
     ) -> Result<Caller, String> {
-        self.check_probing(peer_pid, parent, |_| false)
+        self.check_probing(peer_pid, parent, |_| Some(false))
     }
 
     /// True only when the peer is this agent or a process it spawned (its
@@ -250,7 +257,7 @@ impl AcceptPolicy {
         &self,
         peer_pid: Option<u32>,
         parent: impl Fn(u32) -> Option<u32>,
-        is_runtime: impl Fn(u32) -> bool,
+        is_runtime: impl Fn(u32) -> Option<bool>,
     ) -> Option<String> {
         let running = running_agents(&self.agents_dir);
         match identify_probing(peer_pid, self.self_pid, &running, parent, is_runtime) {
@@ -263,7 +270,7 @@ impl AcceptPolicy {
         &self,
         peer_pid: Option<u32>,
         parent: impl Fn(u32) -> Option<u32>,
-        is_runtime: impl Fn(u32) -> bool,
+        is_runtime: impl Fn(u32) -> Option<bool>,
     ) -> bool {
         let running = running_agents(&self.agents_dir);
         identify_probing(peer_pid, self.self_pid, &running, parent, is_runtime) == Caller::SelfAgent
@@ -275,12 +282,12 @@ impl AcceptPolicy {
         peer_pid: Option<u32>,
         parent: impl Fn(u32) -> Option<u32>,
     ) -> Option<String> {
-        self.peer_agent_probing(peer_pid, parent, |_| false)
+        self.peer_agent_probing(peer_pid, parent, |_| Some(false))
     }
 
     #[cfg(test)]
     fn is_self_with(&self, peer_pid: Option<u32>, parent: impl Fn(u32) -> Option<u32>) -> bool {
-        self.is_self_probing(peer_pid, parent, |_| false)
+        self.is_self_probing(peer_pid, parent, |_| Some(false))
     }
 }
 

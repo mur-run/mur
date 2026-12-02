@@ -308,7 +308,7 @@ fn running_agents_keeps_a_non_utf8_directory() {
 #[test]
 fn a_runtime_missing_from_the_map_is_unknown_not_the_user() {
     let no_locks = HashMap::new();
-    let is_peer_runtime = |pid: u32| pid == PEER;
+    let is_peer_runtime = |pid: u32| Some(pid == PEER);
     for pid in [PEER, 201, 202] {
         assert_eq!(
             identify_probing(Some(pid), SELF, &no_locks, tree, is_peer_runtime),
@@ -337,7 +337,7 @@ fn a_peer_that_deleted_its_lock_is_refused_by_a_restricted_list() {
         agents_dir: tmp.path().to_path_buf(),
         self_pid: SELF,
     };
-    let is_peer_runtime = |pid: u32| pid == PEER;
+    let is_peer_runtime = |pid: u32| Some(pid == PEER);
     assert!(
         policy
             .check_probing(Some(202), tree, is_peer_runtime)
@@ -386,4 +386,65 @@ fn a_pid_claimed_by_two_locks_is_named_by_neither() {
         std::fs::write(dir.join("running.lock"), lock.to_string()).unwrap();
     }
     assert!(!running_agents(tmp.path()).contains_key(&pid));
+}
+
+/// #2692 review: a name lookup that fails is not "not a runtime". With the
+/// lock gone and every ancestor's name unreadable, a lineage that otherwise
+/// reads cleanly up to init must still be `Unknown` — never the user.
+#[test]
+fn an_unreadable_process_name_is_unknown_not_the_user() {
+    let no_locks = HashMap::new();
+    let name_unreadable = |_: u32| None;
+    for pid in [PEER, 202, 501] {
+        assert_eq!(
+            identify_probing(Some(pid), SELF, &no_locks, tree, name_unreadable),
+            Caller::Unknown,
+            "pid {pid}"
+        );
+    }
+    // Only the one ancestor whose name is unreadable taints the walk.
+    let only_peer_unreadable = |pid: u32| (pid != PEER).then_some(false);
+    assert_eq!(
+        identify_probing(Some(202), SELF, &no_locks, tree, only_peer_unreadable),
+        Caller::Unknown
+    );
+    assert_eq!(
+        identify_probing(Some(501), SELF, &no_locks, tree, only_peer_unreadable),
+        Caller::User
+    );
+}
+
+/// #2689 end to end, on the real kernel: a live process running under a
+/// runtime's name, with no lock anywhere naming it, is refused by a
+/// restricted list. Nothing is faked — `check` uses the production lineage
+/// and name probes. A `sleep` copied to a runtime-shaped name stands in for a
+/// runtime whose owner deleted its `running.lock`.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn a_live_runtime_with_no_lock_is_refused_by_a_restricted_list() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let sleep = ["/bin/sleep", "/usr/bin/sleep"]
+        .into_iter()
+        .find(|p| Path::new(p).exists())
+        .expect("a sleep binary");
+    let fake_runtime = tmp.path().join("mur_agent_evil");
+    std::fs::copy(sleep, &fake_runtime).unwrap();
+    let mut child = std::process::Command::new(&fake_runtime)
+        .arg("30")
+        .spawn()
+        .expect("spawn the runtime-named process");
+    let pid = child.id();
+    let probed = crate::hitl::shim_ticket::is_agent_runtime(pid);
+    let policy = AcceptPolicy {
+        accepts_from: list(&["notify_*"]),
+        agents_dir: tmp.path().join("agents"),
+        self_pid: u32::MAX,
+    };
+    let verdict = policy.check(Some(pid));
+    let _ = child.kill();
+    let _ = child.wait();
+    // The probe itself must see the runtime — otherwise the refusal below
+    // could come from somewhere further up the tree.
+    assert_eq!(probed, Some(true));
+    assert!(verdict.is_err(), "admitted as {verdict:?}");
 }

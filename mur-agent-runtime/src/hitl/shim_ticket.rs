@@ -323,10 +323,11 @@ pub(crate) fn parent_of(_pid: u32) -> Option<u32> {
 ///
 /// The check the lock files cannot give: `running.lock` is writable by the
 /// agent that owns it, so a peer can make its own pid vanish from the
-/// pid → agent map. It cannot rename its process. `false` when the name
-/// cannot be read — a gone process, or a platform with no probe.
+/// pid → agent map. It cannot rename its process. `None` when the name
+/// cannot be read — a gone process, a lookup the sandbox refused, or a
+/// platform with no probe — which callers must not read as "not a runtime".
 #[cfg(target_os = "macos")]
-pub(crate) fn is_agent_runtime(pid: u32) -> bool {
+pub(crate) fn is_agent_runtime(pid: u32) -> Option<bool> {
     // SAFETY: the struct is plain integers; all-zero is a valid value.
     let mut info: ProcBsdShortInfo = unsafe { std::mem::zeroed() };
     let size = std::mem::size_of::<ProcBsdShortInfo>() as libc::c_int;
@@ -341,7 +342,7 @@ pub(crate) fn is_agent_runtime(pid: u32) -> bool {
         )
     };
     if rc != size {
-        return false;
+        return None;
     }
     let comm: Vec<u8> = info
         .comm
@@ -349,22 +350,24 @@ pub(crate) fn is_agent_runtime(pid: u32) -> bool {
         .take_while(|c| **c != 0)
         .map(|c| *c as u8)
         .collect();
-    crate::communication_policy::is_runtime_comm(&String::from_utf8_lossy(&comm))
+    Some(crate::communication_policy::is_runtime_comm(
+        &String::from_utf8_lossy(&comm),
+    ))
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn is_agent_runtime(pid: u32) -> bool {
+pub(crate) fn is_agent_runtime(pid: u32) -> Option<bool> {
     // Same split as `parent_of`: direct before the seal, the pre-seal oracle
     // after it.
     use crate::sandbox::ppid_oracle;
     ppid_oracle::read_comm(pid)
         .or_else(|| ppid_oracle::installed()?.comm_of(pid))
-        .is_some_and(|c| crate::communication_policy::is_runtime_comm(&c))
+        .map(|c| crate::communication_policy::is_runtime_comm(&c))
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-pub(crate) fn is_agent_runtime(_pid: u32) -> bool {
-    false
+pub(crate) fn is_agent_runtime(_pid: u32) -> Option<bool> {
+    None
 }
 
 #[cfg(test)]
@@ -537,8 +540,8 @@ mod tests {
         let is_runtime = is_agent_runtime(child.id());
         let _ = child.kill();
         let _ = child.wait();
-        assert!(!is_runtime);
-        assert!(!is_agent_runtime(u32::MAX - 1), "gone pid");
+        assert_eq!(is_runtime, Some(false));
+        assert_eq!(is_agent_runtime(u32::MAX - 1), None, "gone pid");
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
