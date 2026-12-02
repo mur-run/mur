@@ -302,9 +302,12 @@ fn read_meta_file(path: &Path) -> std::io::Result<String> {
 
 /// Run `op` until it succeeds, fails with an error `transient` rejects, or
 /// `budget` of wall-clock time has passed — then return the last result.
-/// Each pause is clipped to the time left, so the total wait is the budget
-/// plus at most one oversleep of the final pause, however coarse the
-/// platform's sleep granularity. `op` always runs at least once.
+/// Each pause is clipped to the time left, so the time spent sleeping is the
+/// budget plus at most one oversleep of the final pause, however coarse the
+/// platform's sleep granularity. The budget is soft: a final `op` still runs
+/// after the last pause, and an `op` already in flight is never cut short, so
+/// the call as a whole can outlast the budget by that much. `op` always runs
+/// at least once.
 ///
 /// Platform-neutral so the deadline is tested on every OS, not only Windows.
 #[cfg(any(windows, test))]

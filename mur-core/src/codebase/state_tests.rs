@@ -182,19 +182,17 @@ fn retry_within_waits_out_the_budget_on_persistent_transient_errors() {
     use std::time::{Duration, Instant};
     let budget = Duration::from_millis(20);
     let start = Instant::now();
-    let mut attempts = 0;
+    // No attempt count is asserted: a runner that stalls this thread past the
+    // budget legitimately ends after one attempt. Retrying until success is
+    // covered by `retry_within_returns_success_and_non_transient_errors_promptly`.
     let res: std::io::Result<()> = super::retry_within(
         budget,
         Duration::from_millis(2),
-        || {
-            attempts += 1;
-            Err(Error::from(ErrorKind::NotFound))
-        },
+        || Err(Error::from(ErrorKind::NotFound)),
         |_| true,
     );
     assert_eq!(res.unwrap_err().kind(), ErrorKind::NotFound);
     assert!(start.elapsed() >= budget, "{:?}", start.elapsed());
-    assert!(attempts > 1, "{attempts}");
 }
 
 /// Success after a transient failure is returned; a non-transient error is
