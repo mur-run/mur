@@ -89,6 +89,12 @@ pub(super) async fn run_tui(
     let _guard = TerminalGuard::enter()?;
 
     let mut app = build_app(&home, &agent, resume, active_theme)?;
+    // Spools left by murmurs that died without their teardown. Housekeeping,
+    // so no user-visible line.
+    let swept = shell::sweep_stale(&home, shell::pid_alive);
+    if swept > 0 {
+        tracing::debug!(swept, "removed stale murmur job spools");
+    }
     // After `TerminalGuard::enter()`, so the protocol flag is settled. Only
     // here, once per launch — `handover.rs` rebuilds nothing through this
     // path, so returning from `$EDITOR` doesn't repeat it.
@@ -193,6 +199,9 @@ pub(super) async fn run_tui(
     let (panel_rx, panel_handle) = panel::start(&app.home, &app.agent, &cwd);
     app.panel = Some(panel_handle);
     let result = event_loop(&mut terminal, &mut app, panel_rx).await;
+    // Before the guard drop: a job writing from its TERM handler must not
+    // land on a restored terminal.
+    jobs_cmd::shutdown(&mut app).await;
 
     drop(_guard);
     let _ = terminal.show_cursor();

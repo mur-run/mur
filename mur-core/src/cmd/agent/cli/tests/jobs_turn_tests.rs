@@ -526,3 +526,100 @@ async fn slash_bg_and_clear_leave_jobs_running() {
             .contains("1 background job still running — /jobs")
     );
 }
+
+/// Launch `cmd` as a real background job and wait for its `ready` line, so
+/// any `trap` before it is armed before the test signals the group.
+/// Returns the group pid.
+#[cfg(unix)]
+async fn launch_real(
+    app: &mut App,
+    cmd: &str,
+    tx: &mpsc::Sender<StreamMsg>,
+    rx: &mut mpsc::Receiver<StreamMsg>,
+) -> u32 {
+    // `sleep & wait`, not a bare `sleep`: a shell runs its trap only once
+    // the foreground child returns, while `wait` is interrupted at once.
+    jobs_cmd::launch(
+        app,
+        &format!("{cmd}; echo ready; sleep 30 & wait"),
+        true,
+        tx,
+    )
+    .await;
+    let pids = app.jobs.pids();
+    assert_eq!(pids.len(), 1, "one job started");
+    let mut out = String::new();
+    while !out.contains("ready") {
+        match tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv()).await {
+            Ok(Some(StreamMsg::ShellOutput { chunk, .. })) => out.push_str(&chunk),
+            Ok(Some(_)) => {}
+            other => panic!("job never got ready ({other:?}): {out:?}"),
+        }
+    }
+    pids[0]
+}
+
+/// A job that ignores TERM still dies: shutdown escalates to KILL after the
+/// grace, and the session's spool directory goes with it.
+#[cfg(unix)]
+#[tokio::test]
+async fn shutdown_terms_then_kills_and_removes_the_spool_dir() {
+    let (tx, mut rx) = mpsc::channel(256);
+    let mut app = App::test_fixture();
+    let pid = launch_real(&mut app, "trap '' TERM", &tx, &mut rx).await;
+    assert!(shell::pid_alive(pid));
+    assert!(jobs_cmd::spool_dir(&app).exists());
+    let t0 = std::time::Instant::now();
+    jobs_cmd::shutdown(&mut app).await;
+    let deadline = t0 + shell::KILL_GRACE + std::time::Duration::from_secs(1);
+    while std::time::Instant::now() < deadline && shell::pid_alive(pid) {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(!shell::pid_alive(pid), "group {pid} survived shutdown");
+    assert!(!jobs_cmd::spool_dir(&app).exists());
+}
+
+#[tokio::test]
+async fn shutdown_with_no_jobs_is_instant() {
+    let mut app = App::test_fixture();
+    let t0 = std::time::Instant::now();
+    jobs_cmd::shutdown(&mut app).await;
+    assert!(t0.elapsed() < shell::KILL_GRACE / 4);
+}
+
+/// TERM goes first: a job that handles it gets to run its handler, and
+/// shutdown does not sit out the whole grace waiting on it. (The spool is
+/// gone by the time shutdown returns, so the handler's output is read from
+/// the stream instead.)
+#[cfg(unix)]
+#[tokio::test]
+async fn shutdown_sends_term_first() {
+    let (tx, mut rx) = mpsc::channel(256);
+    let mut app = App::test_fixture();
+    let pid = launch_real(&mut app, "trap 'echo bye; exit 0' TERM", &tx, &mut rx).await;
+    let t0 = std::time::Instant::now();
+    jobs_cmd::shutdown(&mut app).await;
+    assert!(t0.elapsed() < shell::KILL_GRACE, "waited out the grace");
+    assert!(!shell::pid_alive(pid));
+    // The reader may still be draining the pipe when shutdown returns.
+    let mut out = String::new();
+    let wait = std::time::Duration::from_secs(2);
+    while !out.contains("bye") {
+        match tokio::time::timeout(wait, rx.recv()).await {
+            Ok(Some(StreamMsg::ShellOutput { chunk, .. })) => out.push_str(&chunk),
+            Ok(Some(_)) => {}
+            _ => break,
+        }
+    }
+    assert!(out.contains("bye"), "TERM handler never ran: {out:?}");
+}
+
+#[test]
+fn help_teaches_backgrounding() {
+    let help = help_text();
+    for needle in ["Ctrl+B", "!cmd &", "/jobs", "/fg", "/bg", "/kill"] {
+        assert!(help.contains(needle), "/help never mentions {needle}");
+    }
+    let keys = help.lines().find(|l| l.starts_with("keys")).unwrap();
+    assert!(keys.contains("Ctrl+B"), "{keys}");
+}

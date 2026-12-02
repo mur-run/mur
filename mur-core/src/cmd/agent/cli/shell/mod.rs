@@ -74,8 +74,8 @@ pub use jobs::*;
 pub use spool::{Spool, pid_alive, read_tail, session_dir, sweep_stale};
 
 pub use run::{
-    SHELL_CARD_MAX_BYTES, SHELL_MAX_BYTES, SIGKILL_NUM, SIGTERM_NUM, ShellEnd, TermSize, cap_tail,
-    run, signal_group, spawn, spawn_argv,
+    KILL_GRACE, SHELL_CARD_MAX_BYTES, SHELL_MAX_BYTES, SIGKILL_NUM, SIGTERM_NUM, ShellEnd,
+    TermSize, cap_tail, run, signal_group, spawn, spawn_argv,
 };
 
 use tokio::sync::oneshot;
@@ -140,6 +140,19 @@ impl Slot {
         match self {
             Slot::Idle => None,
             Slot::Running { pid, .. } | Slot::Cancelling { pid, .. } => Some(*pid),
+        }
+    }
+}
+
+/// Quit, panic, or any other exit that skips `cancel`: kill the whole group.
+/// `kill_on_drop` on the child only reaches the leader, so without this a
+/// `cargo` would outlive murmur with its `rustc` children. Same no-grace
+/// TERM + KILL pair as the hard branch of [`cancel`].
+impl Drop for ShellState {
+    fn drop(&mut self) {
+        if let Some(pid) = self.slot.pid() {
+            signal_group(pid, SIGTERM_NUM);
+            signal_group(pid, SIGKILL_NUM);
         }
     }
 }
@@ -422,6 +435,45 @@ mod tests {
             assert!(!alive(p), "pid {p} survived a hard quit");
         }
         let _ = tokio::time::timeout(Duration::from_secs(3), task).await;
+    }
+
+    /// Dropping the state with a command in the slot kills the whole group,
+    /// not only the leader. No `run` task here: nothing else may signal it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropping_the_state_kills_the_whole_group() {
+        use super::run::alive;
+        use std::time::Duration;
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        let (mut child, pid) = spawn("sleep 30 & echo $!; wait", None)
+            .await
+            .expect("spawn");
+        let mut lines = BufReader::new(child.stdout.take().expect("piped")).lines();
+        let grandchild: u32 = tokio::time::timeout(Duration::from_secs(5), lines.next_line())
+            .await
+            .expect("pid line")
+            .expect("read")
+            .expect("a line")
+            .trim()
+            .parse()
+            .expect("a pid");
+        assert!(alive(grandchild));
+
+        let (c_tx, _c_rx) = oneshot::channel();
+        let mut state = ShellState::default();
+        state.begin(pid, c_tx).expect("slot");
+        drop(state);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < deadline && alive(grandchild) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            !alive(grandchild),
+            "grandchild {grandchild} outlived the drop"
+        );
+        let _ = child.wait().await;
     }
 
     /// `done` clears a `Cancelling` slot even though its generation is

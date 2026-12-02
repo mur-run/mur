@@ -338,7 +338,7 @@ fn help_text() -> String {
         "  more      /panel [tab] (Hub companion window) · /help · /quit (or /exit)",
         "  !cmd      run a local shell command; its output is sent to the agent as your message · Tab completes commands and paths",
         "  jobs      !cmd & or Ctrl+B (background a command) · /jobs [N] (list, or view N's output) · /fg [N] · /bg · /kill [N]",
-        "keys        Enter send · Shift+Enter or Option/Alt+Enter newline · Ctrl+V image · Ctrl+O transcript · Ctrl+C cancel/clear · Ctrl+D quit · PageUp/PageDown scroll",
+        "keys        Enter send · Shift+Enter or Option/Alt+Enter newline · Ctrl+V image · Ctrl+O transcript · Ctrl+C cancel/clear · Ctrl+B background a running !cmd (press twice inside tmux) · Ctrl+D quit · PageUp/PageDown scroll",
         "menus       ↑↓ move · Tab accept · Esc close",
     ]
     .join("\n")

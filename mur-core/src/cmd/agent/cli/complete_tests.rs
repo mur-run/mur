@@ -590,3 +590,12 @@ fn browser_menu_hides_add_once_attached() {
     assert!(!w.iter().any(|x| x == "--add"), "{w:?}");
     assert!(w.iter().any(|x| x == "automation") && w.iter().any(|x| x == "list"));
 }
+
+#[test]
+fn job_commands_complete() {
+    let d = displays(&compute("/jo", &[], &ctx(), &cur()).unwrap());
+    assert!(d.contains(&"/jobs".to_string()), "{d:?}");
+    let d = displays(&compute("/ki", &[], &ctx(), &cur()).unwrap());
+    assert!(d.contains(&"/kill".to_string()), "{d:?}");
+    assert!(offers("fg") && offers("bg"));
+}
