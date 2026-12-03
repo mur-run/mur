@@ -151,3 +151,84 @@ fn read_meta_reports_the_underlying_error() {
     std::fs::write(idx.meta_path(), "{").unwrap();
     assert!(idx.read_meta().unwrap_err().starts_with("parse failed"));
 }
+
+/// The retry stops on a deadline, not after a count: an attempt that itself
+/// outlasts the budget is never repeated, where a count-based loop would run
+/// it again and again (#2693).
+#[test]
+fn retry_within_stops_at_the_deadline_not_a_count() {
+    use std::io::{Error, ErrorKind};
+    use std::time::Duration;
+    let mut attempts = 0;
+    let res: std::io::Result<()> = super::retry_within(
+        Duration::from_millis(10),
+        Duration::from_millis(1),
+        || {
+            attempts += 1;
+            std::thread::sleep(Duration::from_millis(30));
+            Err(Error::from(ErrorKind::NotFound))
+        },
+        |_| true,
+    );
+    assert_eq!(res.unwrap_err().kind(), ErrorKind::NotFound);
+    assert_eq!(attempts, 1);
+}
+
+/// A transient failure keeps retrying until the budget is spent, and gives
+/// back the last error rather than swallowing it.
+#[test]
+fn retry_within_waits_out_the_budget_on_persistent_transient_errors() {
+    use std::io::{Error, ErrorKind};
+    use std::time::{Duration, Instant};
+    let budget = Duration::from_millis(20);
+    let start = Instant::now();
+    // No attempt count is asserted: a runner that stalls this thread past the
+    // budget legitimately ends after one attempt. Retrying until success is
+    // covered by `retry_within_returns_success_and_non_transient_errors_promptly`.
+    let res: std::io::Result<()> = super::retry_within(
+        budget,
+        Duration::from_millis(2),
+        || Err(Error::from(ErrorKind::NotFound)),
+        |_| true,
+    );
+    assert_eq!(res.unwrap_err().kind(), ErrorKind::NotFound);
+    assert!(start.elapsed() >= budget, "{:?}", start.elapsed());
+}
+
+/// Success after a transient failure is returned; a non-transient error is
+/// returned at once without retrying.
+#[test]
+fn retry_within_returns_success_and_non_transient_errors_promptly() {
+    use std::io::{Error, ErrorKind};
+    use std::time::Duration;
+    let budget = Duration::from_secs(60);
+    let pause = Duration::from_millis(1);
+    let mut attempts = 0;
+    let ok = super::retry_within(
+        budget,
+        pause,
+        || {
+            attempts += 1;
+            if attempts < 3 {
+                Err(Error::from(ErrorKind::NotFound))
+            } else {
+                Ok(attempts)
+            }
+        },
+        |e| e.kind() == ErrorKind::NotFound,
+    );
+    assert_eq!(ok.unwrap(), 3);
+
+    let mut attempts = 0;
+    let err: std::io::Result<()> = super::retry_within(
+        budget,
+        pause,
+        || {
+            attempts += 1;
+            Err(Error::from(ErrorKind::InvalidData))
+        },
+        |e| e.kind() == ErrorKind::NotFound,
+    );
+    assert_eq!(err.unwrap_err().kind(), ErrorKind::InvalidData);
+    assert_eq!(attempts, 1);
+}
