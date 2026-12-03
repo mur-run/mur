@@ -42,6 +42,9 @@ struct Inner {
     /// #2712: attended turns the user moved to the background. Nobody is
     /// watching them, so an undecided call parks instead of timing out.
     background: HashSet<String>,
+    /// Woken whenever a turn is moved to the background, so a wait already
+    /// in progress can notice and stop counting down.
+    background_signal: Arc<tokio::sync::Notify>,
 }
 
 /// Shared by the runner (which parks) and the `hitl/pending` handler (which
@@ -84,15 +87,26 @@ impl Parking {
     }
 
     /// #2712: the user moved this attended turn to the background
-    /// (`true`) or brought it back (`false`). Only calls asked from now on
-    /// are affected; one already waiting keeps the wait it started with.
+    /// (`true`) or brought it back (`false`). A call asked from now on follows
+    /// the new mode; one already waiting in the foreground is upgraded to a
+    /// parked wait by `BatchGate::ask`, which listens on
+    /// [`Self::background_signal`]. Bringing a turn back does not shorten a
+    /// wait that is already parked.
     pub fn set_background(&self, task_id: &str, background: bool) {
         let mut g = self.lock();
         if background {
             g.background.insert(task_id.to_string());
+            g.background_signal.notify_waiters();
         } else {
             g.background.remove(task_id);
         }
+    }
+
+    /// Fires on every move to the background. Register the `notified()`
+    /// future *before* reading [`Self::is_background`], or a move in between
+    /// is missed.
+    pub fn background_signal(&self) -> Arc<tokio::sync::Notify> {
+        self.lock().background_signal.clone()
     }
 
     /// Whether an undecided call of this turn must park for a human.

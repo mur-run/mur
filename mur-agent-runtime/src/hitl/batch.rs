@@ -68,6 +68,11 @@ pub struct BatchGate<'a> {
     /// headless turn whose answer comes from another terminal. `None` = an
     /// attached client is the audience; nothing to list.
     pub parking: Option<&'a super::parked::Parking>,
+    /// #2712: a foreground ask whose turn may be moved to the background
+    /// while it waits. When it is, the wait stops counting down and the
+    /// unanswered calls park, exactly as if they had been asked in the
+    /// background. `None` = nothing to watch (already parking, or headless).
+    pub background_watch: Option<&'a super::parked::Parking>,
     /// Where eligible calls are remembered by `hitl_id` for the shadow
     /// reviewer. `None` = nobody is listening; the wire field is still sent.
     pub reviewer_registry: Option<&'a super::reviewer_registry::ReviewerRegistry>,
@@ -127,6 +132,25 @@ impl BatchGate<'_> {
         (out, ask)
     }
 
+    /// List one asked call in `hitl/pending` for up to `wait`.
+    fn park_call(
+        &self,
+        parking: &super::parked::Parking,
+        hitl_id: &str,
+        c: &PendingCall,
+        wait: Duration,
+    ) {
+        let now = chrono::Utc::now();
+        parking.park(super::parked::ParkedCall {
+            hitl_id: hitl_id.to_string(),
+            task_id: self.task_id.to_string(),
+            tool_name: c.tool_name.clone(),
+            label: mur_common::hitl::label::decision_label(&c.tool_name, &c.tool_input),
+            parked_at: now,
+            expires_at: now + chrono::Duration::from_std(wait).unwrap_or(chrono::Duration::MAX),
+        });
+    }
+
     /// Ask a human about every call in `ask`, as ONE batch. Every call gets
     /// an entry (timeouts included). Call [`Self::recall`] first: this never
     /// consults the store.
@@ -148,17 +172,7 @@ impl BatchGate<'_> {
                     t.record_owner(&hitl_id, self.task_id);
                 }
                 if let Some(p) = self.parking {
-                    let now = chrono::Utc::now();
-                    p.park(super::parked::ParkedCall {
-                        hitl_id: hitl_id.clone(),
-                        task_id: self.task_id.to_string(),
-                        tool_name: c.tool_name.clone(),
-                        label: mur_common::hitl::label::decision_label(&c.tool_name, &c.tool_input),
-                        parked_at: now,
-                        expires_at: now
-                            + chrono::Duration::from_std(self.timeout)
-                                .unwrap_or(chrono::Duration::MAX),
-                    });
+                    self.park_call(p, &hitl_id, &c, self.timeout);
                 }
                 wire.push(serde_json::json!({
                     "hitl_id": hitl_id,
@@ -209,9 +223,39 @@ impl BatchGate<'_> {
 
         // One deadline for the whole batch; each oneshot is awaited in turn
         // against what is left of it.
-        let deadline = tokio::time::Instant::now() + self.timeout;
-        for (c, hitl_id, rx) in waiting {
-            let waited = tokio::time::timeout_at(deadline, rx).await;
+        let mut deadline = tokio::time::Instant::now() + self.timeout;
+        let mut escalated = self.parking.is_some();
+        let mut remaining = waiting.len();
+        let all: Vec<(String, PendingCall)> = waiting
+            .iter()
+            .map(|(c, id, _)| (id.clone(), c.clone()))
+            .collect();
+        for (c, hitl_id, mut rx) in waiting {
+            let index = all.len() - remaining;
+            remaining -= 1;
+            let waited = loop {
+                let Some(watch) = self.background_watch.filter(|_| !escalated) else {
+                    break tokio::time::timeout_at(deadline, &mut rx).await;
+                };
+                // Register for the signal before reading the flag, so a move
+                // to the background between the two is not lost.
+                let signal = watch.background_signal();
+                let moved = signal.notified();
+                tokio::pin!(moved);
+                moved.as_mut().enable();
+                if watch.is_background(self.task_id) {
+                    escalated = true;
+                    deadline = tokio::time::Instant::now() + super::parked::BACKGROUND_PARK_MAX;
+                    for (id, call) in &all[index..] {
+                        self.park_call(watch, id, call, super::parked::BACKGROUND_PARK_MAX);
+                    }
+                    continue;
+                }
+                tokio::select! {
+                    r = tokio::time::timeout_at(deadline, &mut rx) => break r,
+                    () = &mut moved => {}
+                }
+            };
             if let Some(t) = self.shim_trust {
                 t.forget_owner(&hitl_id);
             }
@@ -387,6 +431,7 @@ mod tests {
             remember: true,
             shim_trust: None,
             parking: None,
+            background_watch: None,
             reviewer_registry: None,
         };
         let g2 = BatchGate {
@@ -398,6 +443,7 @@ mod tests {
             remember: true,
             shim_trust: None,
             parking: None,
+            background_watch: None,
             reviewer_registry: None,
         };
         let (a, b) = tokio::join!(g1.resolve(vec![call("yes")]), g2.resolve(vec![call("no")]));
@@ -434,6 +480,7 @@ mod tests {
             remember: true,
             shim_trust: None,
             parking: None,
+            background_watch: None,
             reviewer_registry: None,
         };
         let mut risky = call("a");
@@ -498,6 +545,7 @@ mod tests {
                 remember,
                 shim_trust: None,
                 parking: None,
+                background_watch: None,
                 reviewer_registry: None,
             };
             let out = gate.resolve(vec![call("a")]).await;

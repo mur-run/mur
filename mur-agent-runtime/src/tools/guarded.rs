@@ -307,6 +307,7 @@ impl GuardedToolCall {
             shim_trust: self.shim_trust.as_ref(),
             remember,
             parking: background.then_some(&self.parking),
+            background_watch: (!background).then_some(&self.parking),
             reviewer_registry: self.reviewer_registry.as_deref(),
         };
         let (settled, ask) = gate.recall(pending).await;

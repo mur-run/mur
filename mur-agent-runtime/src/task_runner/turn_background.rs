@@ -22,6 +22,12 @@ impl TaskRunner {
             return Err(HandlerError::TaskNotFound(task_id.to_string()));
         }
         self.parking().set_background(task_id, background);
+        // The turn may have ended between the check and the write; its window
+        // is closed by then, so the flag would otherwise outlive it.
+        if background && !self.approval_sinks.lock().await.contains_key(task_id) {
+            self.parking().set_background(task_id, false);
+            return Err(HandlerError::TaskNotFound(task_id.to_string()));
+        }
         Ok(())
     }
 }

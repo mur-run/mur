@@ -209,3 +209,75 @@ async fn foregrounding_again_restores_the_ordinary_path() {
     assert!(!r.parking().is_background("t"));
     assert!(r.set_turn_background("ghost", true).await.is_err());
 }
+
+/// The common case for `Ctrl+B`: the call is ALREADY waiting in the
+/// foreground when the user backgrounds the turn. It must stop counting down
+/// toward the 1 s timeout, get listed, and still run when approved later.
+#[tokio::test]
+async fn a_call_already_waiting_is_upgraded_when_the_turn_is_backgrounded() {
+    use crate::llm::stub::SequenceLlm;
+    let calls = Arc::new(AtomicU64::new(0));
+    let pa = empty_pending_approvals();
+    let (ntx, mut nrx) = tokio::sync::mpsc::channel(16);
+    let runner = TaskRunner::with_llm(Arc::new(SequenceLlm::new(vec![
+        tool_call_response("c-1", "echo hi"),
+        end_turn_response("OK"),
+    ])))
+    .with_tools(vec![Arc::new(CountingBashTool {
+        calls: calls.clone(),
+        seen_task: Default::default(),
+    })])
+    .with_tools_policy(vec![])
+    .with_pending_approvals(pa.clone())
+    .with_sandbox_enforcing(true)
+    .with_notifier(ntx.clone())
+    .with_decision_store(Arc::new(Undecided))
+    .with_hitl_timeout_secs(2)
+    .with_iteration_ceiling(3);
+    runner.register_client_notifier("t-bg", ntx, true).await;
+    let parking = runner.parking();
+    let runner = Arc::new(runner);
+    let run = tokio::spawn({
+        let runner = runner.clone();
+        async move {
+            let mut spec = loop_spec("background");
+            spec.task_id = Some("t-bg".into());
+            runner.run_sync(spec).await
+        }
+    });
+    let prompt = loop {
+        if let Some(n) = nrx.recv().await
+            && n["method"] == "tool/approval_needed"
+        {
+            break n;
+        }
+    };
+    assert!(parking.list().is_empty(), "foreground ask is not parked");
+    // Background it while the call waits, well inside the 2 s timeout.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    runner.set_turn_background("t-bg", true).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(parking.list().len(), 1, "now listed as parked");
+    // Past the original timeout the call must still be waiting.
+    tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+    assert!(!run.is_finished(), "the upgraded call must not time out");
+    let id = prompt["params"]["hitl_id"].as_str().unwrap();
+    let tx = pa
+        .lock()
+        .await
+        .remove(id)
+        .expect("still awaiting an answer");
+    let _ = tx.send(crate::hitl::HitlDecision {
+        allow: true,
+        reason: None,
+        surface: Some("cli".into()),
+        awaiting_human: false,
+        refusal_code: None,
+    });
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(10), run)
+        .await
+        .expect("answered, so the turn ends")
+        .unwrap();
+    assert!(matches!(outcome, TaskOutcome::Completed(_)), "{outcome:?}");
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+}

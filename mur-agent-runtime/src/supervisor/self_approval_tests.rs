@@ -129,6 +129,7 @@ async fn rig_full(trust: crate::hitl::shim_ticket::ShimTrust, remember: bool) ->
             remember: true,
             shim_trust: Some(&gate_trust),
             parking: None,
+            background_watch: None,
             reviewer_registry: None,
         };
         gate.resolve(vec![PendingCall {
