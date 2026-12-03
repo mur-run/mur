@@ -326,6 +326,13 @@ impl StdioMcpClient {
         {
             std_cmd.env(k, v);
         }
+        // mur-tools' compress/retrieve use the agent's own CCR store.
+        if let Some((k, v)) = policy
+            .agent_home()
+            .and_then(crate::agent_paths::compress_store_env)
+        {
+            std_cmd.env(k, v);
+        }
         if let Some((k, v)) = crate::sandbox::sealed_child_env(crate::sandbox::last_status()) {
             std_cmd.env(k, v);
         }

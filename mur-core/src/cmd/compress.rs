@@ -2,12 +2,20 @@
 
 use std::io::Read;
 
-use mur_compress::{CompressConfig, CompressEngine, RetrieveResult};
+use mur_compress::{CompressConfig, CompressEngine, RetrieveResult, store_path};
 
+/// The store this process writes to: the agent's own when run from an agent's
+/// bash (`MUR_COMPRESS_DIR`), else the shared one.
 fn engine() -> anyhow::Result<CompressEngine> {
     let home = crate::cmd::agent::resolve_mur_home()?;
-    let cfg = CompressConfig::load(&home);
-    Ok(CompressEngine::new(home.join("compress"), cfg)?)
+    let mut cfg = CompressConfig::load(&home);
+    if store_path::is_agent_scoped() {
+        cfg = cfg.for_agent_store();
+    }
+    Ok(CompressEngine::new(
+        store_path::store_dir_from_env(&home),
+        cfg,
+    )?)
 }
 
 fn read_input(file: Option<&str>) -> anyhow::Result<String> {
@@ -36,9 +44,13 @@ pub fn do_compress(file: Option<&str>, query: Option<&str>) -> anyhow::Result<()
     Ok(())
 }
 
+/// Looks in every store this process may read (see `store_path::retrieve_dirs`):
+/// the operator's own `mur retrieve` finds a hash from any agent's transcript.
 pub fn do_retrieve(hash: &str, query: Option<&str>) -> anyhow::Result<()> {
-    let eng = engine()?;
-    match eng.retrieve(hash, query) {
+    let home = crate::cmd::agent::resolve_mur_home()?;
+    let cfg = CompressConfig::load(&home);
+    let dirs = store_path::retrieve_dirs(&home);
+    match store_path::retrieve_from(&dirs, &cfg, hash, query) {
         RetrieveResult::Full {
             original_content, ..
         } => println!("{original_content}"),
@@ -48,7 +60,9 @@ pub fn do_retrieve(hash: &str, query: Option<&str>) -> anyhow::Result<()> {
             }
         }
         RetrieveResult::NotFound => {
-            anyhow::bail!("content not found or expired for hash={hash}");
+            anyhow::bail!(
+                "content not found or expired for hash={hash} (or it is in another agent's store)"
+            );
         }
     }
     Ok(())

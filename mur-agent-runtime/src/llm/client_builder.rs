@@ -195,7 +195,8 @@ fn build_bare_client(
     // site had to remember and this one forgot two of them. `llm_client_builder`
     // still owns the non-host policy (the connect clock, no total timeout).
     let guarded_http = crate::sandbox::reqwest_guard::GuardedHttpClient::build(
-        crate::llm::llm_client_builder(),
+        crate::llm::llm_client_builder()
+            .default_headers(agent_attribution_headers(entry, &profile.inner.name)),
         host_guard,
     )
     .context("failed to build guarded HTTP client")
@@ -298,6 +299,25 @@ fn build_bare_client(
         "echo" => Err(anyhow::anyhow!("no model configured (echo placeholder)")),
         other => Err(anyhow::anyhow!("unsupported model provider {other:?}")),
     }
+}
+
+/// `x-mur-agent: <name>` for a request to a loopback endpoint (the model
+/// gateway), so the gateway stores the offloads of this agent's requests in
+/// the agent's own CCR store. Empty for any other host: a remote provider has
+/// no use for the agent's name.
+fn agent_attribution_headers(entry: &ModelEntry, agent: &str) -> reqwest::header::HeaderMap {
+    let mut h = reqwest::header::HeaderMap::new();
+    let loopback = entry
+        .base_url
+        .as_deref()
+        .is_some_and(crate::llm::loopback::is_loopback_base_url);
+    if loopback
+        && mur_common::agent_name::validate_agent_name(agent).is_ok()
+        && let Ok(v) = reqwest::header::HeaderValue::from_str(agent)
+    {
+        h.insert(mur_compress::store_path::AGENT_HEADER, v);
+    }
+    h
 }
 
 /// Block the current thread on a future from a synchronous context — needed
@@ -589,5 +609,46 @@ mod ambient_proxy_tests {
                  The proxy saw: {line:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod agent_attribution_tests {
+    use super::*;
+
+    fn entry(base_url: Option<&str>) -> ModelEntry {
+        ModelEntry {
+            provider: "claude".into(),
+            model: "claude-opus-5".into(),
+            base_url: base_url.map(Into::into),
+            ..Default::default()
+        }
+    }
+
+    /// The gateway files this agent's offloads under its name.
+    #[test]
+    fn loopback_requests_name_the_agent() {
+        let h = agent_attribution_headers(&entry(Some("http://127.0.0.1:8088/v1")), "bob");
+        assert_eq!(
+            h.get(mur_compress::store_path::AGENT_HEADER).unwrap(),
+            "bob"
+        );
+    }
+
+    /// A remote provider never learns the agent's name.
+    #[test]
+    fn remote_or_unset_endpoints_get_no_header() {
+        for url in [Some("https://api.anthropic.com"), None] {
+            assert!(
+                agent_attribution_headers(&entry(url), "bob").is_empty(),
+                "{url:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_invalid_name_is_not_sent() {
+        let e = entry(Some("http://127.0.0.1:8088/v1"));
+        assert!(agent_attribution_headers(&e, "../x").is_empty());
     }
 }

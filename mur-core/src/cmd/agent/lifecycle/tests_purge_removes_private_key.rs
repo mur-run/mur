@@ -21,6 +21,24 @@ fn purge_removes_the_key_that_lives_outside_the_agent_home() {
     assert!(!key_dir.exists(), "private key outlived its agent");
 }
 
+/// The CCR store lives outside the home, so purge must remove it by name or
+/// a new agent of the same name inherits the old one's offloaded originals.
+#[test]
+fn purge_removes_the_agents_compression_store() {
+    let tmp = TempDir::new().unwrap();
+    let agent_home = tmp.path().join("agents").join("gone");
+    let store = mur_compress::store_path::agent_store_dir(tmp.path(), "gone").unwrap();
+    let sibling = mur_compress::store_path::agent_store_dir(tmp.path(), "kept").unwrap();
+    std::fs::create_dir_all(&agent_home).unwrap();
+    std::fs::create_dir_all(&store).unwrap();
+    std::fs::create_dir_all(&sibling).unwrap();
+
+    purge_agent_state(&agent_home).unwrap();
+
+    assert!(!store.exists(), "compression store outlived its agent");
+    assert!(sibling.exists(), "a sibling's store was removed");
+}
+
 /// An agent whose key was never created must still purge cleanly rather
 /// than failing on a missing directory.
 #[test]

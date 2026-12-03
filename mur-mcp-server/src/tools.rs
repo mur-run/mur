@@ -4,15 +4,28 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use mur_compress::{AutoCfg, CompressConfig, CompressEngine, RetrieveResult};
+use mur_compress::{AutoCfg, CompressConfig, CompressEngine, RetrieveResult, store_path};
 use mur_core::cmd::notes_cmd;
 
-/// Build a per-call compression engine rooted at <mur_home>/compress.
+/// Build a per-call compression engine rooted at this process's store: the
+/// spawning agent's own (`MUR_COMPRESS_DIR`) or, outside an agent, the shared
+/// `<mur_home>/compress`.
 fn compress_engine() -> Result<CompressEngine, String> {
     let home = resolve_mur_home().map_err(|e| format!("compress engine unavailable: {e}"))?;
-    let cfg = CompressConfig::load(&home);
-    CompressEngine::new(home.join("compress"), cfg)
+    let mut cfg = CompressConfig::load(&home);
+    if store_path::is_agent_scoped() {
+        cfg = cfg.for_agent_store();
+    }
+    CompressEngine::new(store_path::store_dir_from_env(&home), cfg)
         .map_err(|e| format!("compress engine unavailable: {e}"))
+}
+
+/// Retrieve across every store this process may read (`store_path::retrieve_dirs`).
+fn retrieve_any(hash: &str, query: Option<&str>) -> Result<RetrieveResult, String> {
+    let home = resolve_mur_home().map_err(|e| format!("retrieve unavailable: {e}"))?;
+    let cfg = CompressConfig::load(&home);
+    let dirs = store_path::retrieve_dirs(&home);
+    Ok(store_path::retrieve_from(&dirs, &cfg, hash, query))
 }
 
 /// JSON Schema for a tool parameter (MCP uses JSON Schema subset).
@@ -377,8 +390,7 @@ async fn dispatch_tool(name: &str, arguments: &Value) -> Result<Value, String> {
                 .ok_or_else(|| "Missing required parameter: 'hash' (string)".to_string())?;
             let query = arguments.get("query").and_then(|v| v.as_str());
 
-            let eng = compress_engine()?;
-            match eng.retrieve(hash, query) {
+            match retrieve_any(hash, query)? {
                 RetrieveResult::Full {
                     content_type,
                     original_content,
@@ -402,7 +414,7 @@ async fn dispatch_tool(name: &str, arguments: &Value) -> Result<Value, String> {
                 RetrieveResult::NotFound => Ok(json!({
                     "error": "Content not found or expired.",
                     "hash": hash,
-                    "hint": "The hash may be wrong or the entry's TTL has elapsed.",
+                    "hint": "The hash may be wrong, the entry's TTL has elapsed, or it belongs to another agent's store.",
                 })),
             }
         }

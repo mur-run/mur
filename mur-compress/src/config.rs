@@ -53,6 +53,21 @@ pub struct StoreCfg {
     pub max_entries: usize,
     pub max_bytes: u64,
     pub compress_at_rest: bool,
+    /// Entry cap for each per-agent store (`agents/<name>/compress`). Smaller
+    /// than `max_entries` because there is one such store per agent.
+    #[serde(default = "default_agent_max_entries")]
+    pub agent_max_entries: usize,
+    /// Byte cap for each per-agent store; see `agent_max_entries`.
+    #[serde(default = "default_agent_max_bytes")]
+    pub agent_max_bytes: u64,
+}
+
+fn default_agent_max_entries() -> usize {
+    500
+}
+
+fn default_agent_max_bytes() -> u64 {
+    64 * 1024 * 1024
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -114,6 +129,8 @@ impl Default for StoreCfg {
             max_entries: 2000,
             max_bytes: 536_870_912,
             compress_at_rest: true,
+            agent_max_entries: default_agent_max_entries(),
+            agent_max_bytes: default_agent_max_bytes(),
         }
     }
 }
@@ -160,6 +177,14 @@ impl CompressConfig {
         }
     }
 
+    /// This config with the per-agent store caps in place of the shared ones,
+    /// for an engine rooted at an agent's store.
+    pub fn for_agent_store(mut self) -> Self {
+        self.store.max_entries = self.store.agent_max_entries;
+        self.store.max_bytes = self.store.agent_max_bytes;
+        self
+    }
+
     /// TTL in seconds derived from `store.ttl_days`.
     pub fn ttl_secs(&self) -> u64 {
         self.store.ttl_days * 86_400
@@ -177,6 +202,15 @@ mod tests {
         assert_eq!(c.ttl_secs(), 7 * 86_400);
         assert_eq!(c.retrieve_top_k, 20);
         assert!(c.store.compress_at_rest);
+    }
+
+    #[test]
+    fn agent_store_uses_its_own_caps() {
+        let c = CompressConfig::default();
+        let a = c.clone().for_agent_store();
+        assert_eq!(a.store.max_entries, c.store.agent_max_entries);
+        assert_eq!(a.store.max_bytes, c.store.agent_max_bytes);
+        assert!(a.store.max_bytes < c.store.max_bytes);
     }
 
     #[test]

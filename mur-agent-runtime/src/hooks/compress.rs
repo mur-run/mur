@@ -41,7 +41,7 @@ fn is_exempt(tool_name: &str) -> bool {
 
 /// Auto-compresses oversized tool outputs for MUR's own spawned agents.
 pub struct CompressHook {
-    /// CCR store dir, i.e. `<mur_home>/compress`.
+    /// CCR store dir: the agent's own `<agent_home>/compress`.
     dir: PathBuf,
     /// Loaded compression config (carries the `auto` gates).
     cfg: CompressConfig,

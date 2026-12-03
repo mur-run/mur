@@ -12,6 +12,7 @@ pub mod memory_budget;
 pub mod memory_ux;
 pub mod skeleton;
 pub mod stats;
+pub mod store_path;
 pub mod tokenizer;
 pub mod types;
 

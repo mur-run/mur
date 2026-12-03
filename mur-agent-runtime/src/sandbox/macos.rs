@@ -275,6 +275,35 @@ fn credential_write_denies(policy: &SandboxPolicy) -> Vec<PathBuf> {
     out
 }
 
+/// Read and write denies on the CCR stores this agent does not own: the
+/// shared store and `compress-agents/`, minus the agent's own store.
+///
+/// A `require-not` carve-out rather than a deny followed by a re-allow: these
+/// land with the credential denies, after every allow, and an allow here
+/// would beat a user `fs_deny` (R7-1). The own store's read+write comes from
+/// its ordinary `fs_write` grant earlier in the profile, which nothing below
+/// it denies.
+fn compress_store_denies(chain: &crate::sandbox::launch_chain::LaunchChain) -> Vec<String> {
+    let own = chain.own_compress_store().map(|o| {
+        format!(
+            " (require-not (subpath \"{}\"))",
+            sbpl_escape(&o.to_string_lossy())
+        )
+    });
+    chain
+        .compress_store_paths()
+        .iter()
+        .flat_map(|root| {
+            let root = sbpl_escape(&root.to_string_lossy());
+            let filter = match &own {
+                Some(own) => format!("(require-all (subpath \"{root}\"){own})"),
+                None => format!("(subpath \"{root}\")"),
+            };
+            ["file-read*", "file-write*"].map(|op| format!("(deny {op} {filter})"))
+        })
+        .collect()
+}
+
 pub fn build_sbpl_profile(policy: &SandboxPolicy) -> String {
     let mut lines = vec![
         "(version 1)".to_string(),
@@ -395,6 +424,7 @@ pub fn build_sbpl_profile(policy: &SandboxPolicy) -> String {
         let p = sbpl_escape(&p.to_string_lossy());
         lines.push(format!("(deny file-write* (subpath \"{p}\"))"));
     }
+    lines.extend(compress_store_denies(&policy.launch_chain));
 
     // No-delete paths (#2582): writable, but unlink/rmdir is refused whatever
     // spelling the agent uses. Last-match-wins, so this must follow every

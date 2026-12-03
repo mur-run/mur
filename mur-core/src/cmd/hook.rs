@@ -365,7 +365,8 @@ pub(crate) async fn cmd_hook_tool(tool: &str) -> Result<()> {
         if let Ok(home) = crate::cmd::agent::resolve_mur_home() {
             let cfg = CompressConfig::load(&home);
             let auto_cfg = cfg.auto.clone();
-            if let Ok(engine) = CompressEngine::new(home.join("compress"), cfg)
+            if let Ok(engine) =
+                CompressEngine::new(mur_compress::store_path::store_dir_from_env(&home), cfg)
                 && let Some(line) = compress_tool_response(&raw, &auto_cfg, &engine)
             {
                 println!("{line}");

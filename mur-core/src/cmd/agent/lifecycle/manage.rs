@@ -208,6 +208,15 @@ pub(super) fn purge_agent_state(agent_home: &Path) -> Result<Option<PathBuf>> {
     };
     fs::remove_dir_all(agent_home)
         .with_context(|| format!("remove_dir_all {}", agent_home.display()))?;
+    // The agent's CCR store lives outside its home (so siblings cannot read
+    // it); without this it would outlive the agent and be inherited by the
+    // next agent created under the same name.
+    if let Some(store) = mur_compress::store_path::store_dir_for_home(agent_home)
+        && store.is_dir()
+    {
+        fs::remove_dir_all(&store)
+            .with_context(|| format!("remove_dir_all {}", store.display()))?;
+    }
     Ok(removed)
 }
 
@@ -223,6 +232,18 @@ pub fn cmd_rename(old: &str, new: &str) -> Result<()> {
         bail!("agent '{new}' already exists");
     }
     refuse_if_running(&old_home, old)?;
+    let store_from = mur_compress::store_path::agent_store_dir(&mur_home, old);
+    let store_to = mur_compress::store_path::agent_store_dir(&mur_home, new);
+    if let (Some(from), Some(to)) = (&store_from, &store_to)
+        && from.is_dir()
+        && to.exists()
+    {
+        bail!(
+            "a compression store for '{new}' already exists at {} (left by a removed agent?); \
+             delete it or use `mur agent remove {new} --purge` first",
+            to.display()
+        );
+    }
 
     // Update profile.yaml name + updated_at before renaming the directory
     // so the on-disk value matches the directory once the rename completes.
@@ -248,6 +269,20 @@ pub fn cmd_rename(old: &str, new: &str) -> Result<()> {
     }
     if let Err(e) = dedicated::rename(&mur_home, old, new) {
         eprintln!("warning: could not move the dedicated ssh key: {e}");
+    }
+    // The CCR store is keyed by name outside the home; move it so hashes in
+    // the agent's transcript stay retrievable under the new name. A leftover
+    // store under the new name (e.g. `remove` without `--purge`) was refused
+    // above, before anything moved.
+    if let (Some(from), Some(to)) = (&store_from, &store_to)
+        && from.is_dir()
+        && let Err(e) = fs::rename(from, to)
+    {
+        eprintln!(
+            "warning: could not move the compression store {} -> {}: {e}",
+            from.display(),
+            to.display()
+        );
     }
 
     let bin_dir = resolve_bin_dir()?;
