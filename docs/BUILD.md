@@ -236,3 +236,26 @@ worktree is safe and does not touch its source.
 script to a temp dir and execute it. A sandbox that denies exec from the temp
 dir fails them with `Operation not permitted (os error 1)`. This is the
 environment, not the code; run those four outside the sandbox (or in CI).
+
+### Real-runtime tests time out on a loaded machine
+
+Tests that boot a real `mur-agent-runtime` (`skill_install_agent_wire`,
+`browser_slash_live_tests`) wait for its `running.lock` and socket through
+`mur-core/tests/support/runtime_startup.rs`.
+
+**Symptom** — `runtime did not come up within 15s: … (still running but slow …)`
+while other builds compete for the CPU.
+
+**Fix** — raise the ceiling, in whole seconds (default 15; `0` or a non-number
+falls back to the default):
+
+```bash
+MUR_TEST_RUNTIME_STARTUP_SECS=60 cargo nextest run -p mur-core --test skill_install_agent_wire
+```
+
+The ceiling is not a sleep: a healthy runtime is picked up within one 50 ms
+poll, so raising it costs nothing when the runtime is fine.
+
+If the message says `runtime exited during startup` instead, the runtime died
+(usually killed by the macOS sandbox or a fail-closed startup check). A higher
+ceiling will not help; look at the exit status and the runtime's own log.
