@@ -333,7 +333,7 @@ fn browser_add_then_mode_arg_reaches_a_live_agent_as_a_turn() {
     // `complete::load_agent_skills` — what actually fills `app.skills`
     // (`term.rs:94`, the real TUI startup call) — resolves its own MUR home
     // via `resolve_mur_home()` rather than taking `home` as an argument (see
-    // the NOTE on `complete.rs`'s `MenuContext::load`), so it must be
+    // the NOTE on `complete/context.rs`'s `MenuContext::load`), so it must be
     // pointed at this tempdir through the env var it *does* honor.
     // SAFETY: env mutation isn't thread-safe across parallel tests — this
     // whole file must run with `--test-threads=1` (already required by
