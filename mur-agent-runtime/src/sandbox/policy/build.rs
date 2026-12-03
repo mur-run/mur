@@ -308,21 +308,25 @@ impl SandboxPolicy {
         // read-only: allow-default on macOS, the `fs_read` grant on Linux. An
         // agent with no valid name gets the read half only. Same helper as the
         // file-tool gate (`tools::fs_policy::for_file_tools`) so the two
-        // cannot drift.
+        // cannot drift. Both dirs are forced to `0700`: every agent is this OS
+        // user, other users on the machine get nothing. The root goes first
+        // so `create_dir_all` for `<self>` does not leave it at the umask.
+        if let Ok(shared) = crate::agent_paths::shared_root(agent_home) {
+            // Created even for an agent that cannot write, so a Landlock read
+            // rule has a path to attach to; best-effort like every grant.
+            if let Err(e) = crate::agent_paths::ensure_private_dir(&shared) {
+                tracing::warn!(path = %shared.display(), %e, "shared root not prepared");
+            }
+            if !fs_read.contains(&shared) {
+                fs_read.push(shared);
+            }
+        }
         if let Some(mine) = crate::agent_paths::agent_shared_dir(agent_home) {
-            if let Err(e) = std::fs::create_dir_all(&mine) {
+            if let Err(e) = crate::agent_paths::ensure_private_dir(&mine) {
                 tracing::warn!(path = %mine.display(), %e, "shared dir not prepared");
             }
             if !fs_write.contains(&mine) {
                 fs_write.push(mine);
-            }
-        }
-        if let Ok(shared) = crate::agent_paths::shared_root(agent_home) {
-            // Created so a Landlock read rule has a path to attach to even
-            // for an agent that cannot write; best-effort like every grant.
-            let _ = std::fs::create_dir_all(&shared);
-            if !fs_read.contains(&shared) {
-                fs_read.push(shared);
             }
         }
 

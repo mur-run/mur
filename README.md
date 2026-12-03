@@ -631,7 +631,8 @@ Agent** wizard offers the same catalog as a source.
   access before sending, and refuses a private path with the shared one
   suggested instead of copying anything. Old runs are swept whole once nothing
   in them has changed for `shared.retention` (default `7d`); `mur shared prune
-  --dry-run` shows what would go.
+  --dry-run` shows what would go, plus any run kept because its age could
+  not be read.
 - **See who may reach what** — `mur agent network <agent>` (or `/browser
   status` in the chat) prints one table: the agent's own outbound rule, which
   governs only MUR's own connections, and every MCP server's. A server with no

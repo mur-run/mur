@@ -31,15 +31,21 @@ pub fn spawn(mur_home: PathBuf) {
 fn pass(mur_home: &std::path::Path) -> Duration {
     let cfg = mur_core::cmd::shared::configured(mur_home);
     let rows = mur_core::cmd::shared::sweep(mur_home, cfg.retention(), false, None);
+    use mur_core::cmd::shared::Status;
     for r in &rows {
-        match &r.error {
-            None => tracing::info!(
-                agent = %r.agent, run = %r.run, idle_secs = r.idle_secs,
+        let error = r.error.as_deref().unwrap_or("unknown");
+        match r.status {
+            Status::Deleted | Status::WouldDelete => tracing::info!(
+                agent = %r.agent, run = %r.run, idle_secs = r.idle_secs.unwrap_or_default(),
                 "shared sweep: deleted stale run"
             ),
-            Some(e) => tracing::warn!(
-                agent = %r.agent, run = %r.run, error = %e,
+            Status::Failed => tracing::warn!(
+                agent = %r.agent, run = %r.run, %error,
                 "shared sweep: could not delete stale run"
+            ),
+            Status::Undetermined => tracing::info!(
+                agent = %r.agent, run = %r.run, %error,
+                "shared sweep: kept run, age unknown"
             ),
         }
     }

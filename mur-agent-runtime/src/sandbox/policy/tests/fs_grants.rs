@@ -777,6 +777,12 @@ fn the_shared_area_is_readable_but_only_the_own_subtree_is_writable() {
     assert!(policy.fs_read.contains(&root), "{:?}", policy.fs_read);
     assert!(policy.fs_write.contains(&mine), "{:?}", policy.fs_write);
     assert!(mine.is_dir(), "runtime creates shared/<self>/ at startup");
+    #[cfg(unix)]
+    for d in [&root, &mine] {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(d).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "{}", d.display());
+    }
     assert!(!policy.fs_write.contains(&root));
     assert!(
         !policy

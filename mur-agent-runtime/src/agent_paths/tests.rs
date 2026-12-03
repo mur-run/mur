@@ -113,6 +113,26 @@ fn existing_0755_dirs_are_tightened_to_0700() {
     assert_eq!(mode(&parent), 0o700);
 }
 
+/// Shared area dirs: created `0700`, and an existing `0755` one is tightened.
+/// Only the dir itself — its parent (`<mur_home>`) is not ours to chmod.
+#[cfg(unix)]
+#[test]
+fn private_dir_is_0700_and_leaves_the_parent_alone() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let fresh = home.path().join("shared");
+    ensure_private_dir(&fresh).unwrap();
+    assert_eq!(mode(&fresh), 0o700);
+    assert_eq!(mode(home.path()), 0o755);
+
+    let loose = fresh.join("pm");
+    std::fs::create_dir(&loose).unwrap();
+    std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ensure_private_dir(&loose).unwrap();
+    assert_eq!(mode(&loose), 0o700);
+}
+
 #[cfg(unix)]
 #[test]
 fn only_a_wrong_mode_needs_tightening() {

@@ -13,7 +13,13 @@
 //!   `symlink_metadata` and never followed, so a link cannot make the sweep
 //!   read or delete outside `shared/`;
 //! - a run whose age cannot be established (unreadable entry, mtime in the
-//!   future): unknown is kept.
+//!   future): unknown is kept, and reported as an `undetermined` row so a run
+//!   that will never expire is visible instead of silently filling the disk.
+//!
+//! Not atomic: a file an agent writes into a run between the age check and
+//! `remove_dir_all` is deleted with it. Accepted — a run has to sit idle for
+//! the whole retention window (default `7d`) before it is even a candidate,
+//! and no lock is shared with the writing agents to close the gap.
 
 use anyhow::{Context, Result};
 use clap::Subcommand;
@@ -112,24 +118,29 @@ pub enum Status {
     Deleted,
     WouldDelete,
     Failed,
+    /// Age could not be established; the run is kept. `error` says why.
+    Undetermined,
 }
 
-/// One run directory the sweep judged stale.
+/// One run directory the sweep judged stale, or could not judge.
 #[derive(Debug, Clone, Serialize)]
 pub struct Row {
     pub agent: String,
     pub run: String,
     pub path: PathBuf,
-    /// Seconds since the newest mtime in the run's tree.
-    pub idle_secs: u64,
+    /// Seconds since the newest mtime in the run's tree; absent when
+    /// `Undetermined`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub idle_secs: Option<u64>,
     pub status: Status,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 
 /// Delete (or, with `dry_run`, list) every stale run directory, optionally
-/// limited to one agent. Returns only the runs judged stale, never the kept
-/// ones. Never panics and never aborts early: a run that fails to delete is a
+/// limited to one agent. Returns the runs judged stale plus the runs whose
+/// age could not be judged (`Undetermined`, kept); never the fresh ones.
+/// Never panics and never aborts early: a run that fails to delete is a
 /// `Failed` row and the sweep moves on.
 pub fn sweep(mur_home: &Path, retention: Duration, dry_run: bool, agent: Option<&str>) -> Vec<Row> {
     sweep_at(mur_home, retention, dry_run, agent, SystemTime::now())
@@ -156,11 +167,25 @@ pub(crate) fn sweep_at(
             let Some(run) = run_dir.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            let Some(newest) = newest_mtime(&run_dir) else {
-                continue;
+            let row = |idle_secs, status, error| Row {
+                agent: agent_name.to_string(),
+                run: run.to_string(),
+                path: run_dir.clone(),
+                idle_secs,
+                status,
+                error,
+            };
+            let newest = match newest_mtime(&run_dir) {
+                Ok(t) => t,
+                Err(e) => {
+                    rows.push(row(None, Status::Undetermined, Some(e)));
+                    continue;
+                }
             };
             // `Err` = mtime in the future (clock skew): age unknown, keep.
             let Ok(idle) = now.duration_since(newest) else {
+                let why = "newest mtime is in the future (clock skew?)".to_string();
+                rows.push(row(None, Status::Undetermined, Some(why)));
                 continue;
             };
             if idle <= retention {
@@ -174,14 +199,7 @@ pub(crate) fn sweep_at(
                     Err(e) => (Status::Failed, Some(e.to_string())),
                 }
             };
-            rows.push(Row {
-                agent: agent_name.to_string(),
-                run: run.to_string(),
-                path: run_dir.clone(),
-                idle_secs: idle.as_secs(),
-                status,
-                error,
-            });
+            rows.push(row(Some(idle.as_secs()), status, error));
         }
     }
     rows
@@ -204,26 +222,31 @@ fn subdirs(dir: &Path) -> Vec<PathBuf> {
 }
 
 /// The newest mtime of `dir` and everything under it, links not followed
-/// (a symlink counts by its own mtime). `None` when any entry cannot be
-/// read: a partial answer could mark a live run stale.
-fn newest_mtime(dir: &Path) -> Option<SystemTime> {
-    let mut newest = mtime(&std::fs::symlink_metadata(dir).ok()?)?;
+/// (a symlink counts by its own mtime). `Err` (naming the entry) when any
+/// entry cannot be read: a partial answer could mark a live run stale.
+fn newest_mtime(dir: &Path) -> Result<SystemTime, String> {
+    let why = |p: &Path, e: std::io::Error| format!("{}: {e}", p.display());
+    let mut newest = mtime(
+        dir,
+        &std::fs::symlink_metadata(dir).map_err(|e| why(dir, e))?,
+    )?;
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
-        for entry in std::fs::read_dir(&d).ok()? {
-            let entry = entry.ok()?;
-            let meta = std::fs::symlink_metadata(entry.path()).ok()?;
-            newest = newest.max(mtime(&meta)?);
+        for entry in std::fs::read_dir(&d).map_err(|e| why(&d, e))? {
+            let entry = entry.map_err(|e| why(&d, e))?;
+            let path = entry.path();
+            let meta = std::fs::symlink_metadata(&path).map_err(|e| why(&path, e))?;
+            newest = newest.max(mtime(&path, &meta)?);
             if meta.is_dir() {
-                stack.push(entry.path());
+                stack.push(path);
             }
         }
     }
-    Some(newest)
+    Ok(newest)
 }
 
-fn mtime(m: &Metadata) -> Option<SystemTime> {
-    m.modified().ok()
+fn mtime(p: &Path, m: &Metadata) -> Result<SystemTime, String> {
+    m.modified().map_err(|e| format!("{}: {e}", p.display()))
 }
 
 fn print_table(
@@ -232,13 +255,12 @@ fn print_table(
     retention: Duration,
     dry_run: bool,
 ) -> Result<()> {
-    if rows.is_empty() {
+    if !rows.iter().any(|r| r.status != Status::Undetermined) {
         writeln!(
             out,
             "No shared runs idle for more than {}s.",
             retention.as_secs()
         )?;
-        return Ok(());
     }
     let verb = if dry_run { "Would delete" } else { "Deleted" };
     for r in rows {
@@ -246,13 +268,15 @@ fn print_table(
             Status::Deleted => verb.to_string(),
             Status::WouldDelete => "Would delete".to_string(),
             Status::Failed => format!("FAILED ({})", r.error.as_deref().unwrap_or("unknown")),
+            Status::Undetermined => {
+                let why = r.error.as_deref().unwrap_or("unknown");
+                writeln!(out, "Kept, age unknown: {}/{} ({why})", r.agent, r.run)
+                    .context("write")?;
+                continue;
+            }
         };
-        writeln!(
-            out,
-            "{label}: {}/{} (idle {}s)",
-            r.agent, r.run, r.idle_secs
-        )
-        .context("write")?;
+        let idle = r.idle_secs.unwrap_or_default();
+        writeln!(out, "{label}: {}/{} (idle {idle}s)", r.agent, r.run).context("write")?;
     }
     Ok(())
 }

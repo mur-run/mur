@@ -168,7 +168,53 @@ fn a_future_mtime_keeps_the_run() {
     let run = run_with_file(h.path(), "pm", "r", "a", 30 * DAY);
     let future = SystemTime::now() + 30 * DAY;
     filetime::set_file_mtime(run.join("a"), filetime::FileTime::from_system_time(future)).unwrap();
-    assert!(sweep(h.path(), RETENTION, false, None).is_empty());
+    let rows = sweep(h.path(), RETENTION, false, None);
+    assert_eq!(names(&rows), ["pm/r"]);
+    assert_eq!(rows[0].status, Status::Undetermined);
+    assert_eq!(rows[0].idle_secs, None);
+    assert!(run.exists());
+}
+
+/// An unreadable entry makes the age unknown: the run is kept and reported
+/// as `undetermined` with the offending path, in a dry run and a real one.
+#[cfg(unix)]
+#[test]
+fn an_unreadable_run_is_kept_and_reported() {
+    use std::os::unix::fs::PermissionsExt;
+    let h = home();
+    let run = run_with_file(h.path(), "pm", "r", "a", 30 * DAY);
+    let locked = run.join("locked");
+    std::fs::create_dir(&locked).unwrap();
+    age(&locked, 30 * DAY);
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read_dir(&locked).is_ok() {
+        // Running as root: permissions do not bite, nothing to test.
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        return;
+    }
+    for dry_run in [true, false] {
+        let rows = sweep(h.path(), RETENTION, dry_run, None);
+        assert_eq!(names(&rows), ["pm/r"]);
+        assert_eq!(rows[0].status, Status::Undetermined);
+        assert!(
+            rows[0].error.as_deref().unwrap().contains("locked"),
+            "{rows:?}"
+        );
+    }
+    assert!(run.join("a").exists());
+
+    let mut out = Vec::new();
+    print_table(
+        &mut out,
+        &sweep(h.path(), RETENTION, true, None),
+        RETENTION,
+        true,
+    )
+    .unwrap();
+    let out = String::from_utf8(out).unwrap();
+    assert!(out.contains("No shared runs idle"), "{out}");
+    assert!(out.contains("Kept, age unknown: pm/r"), "{out}");
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
 }
 
 #[test]

@@ -19,7 +19,8 @@ pub enum AgentPathError {
 /// Owned by `mur_common::repo_walk`, whose `.git` walk is bounded by it.
 pub use mur_common::repo_walk::SCRATCH_ROOT;
 
-/// Unix mode for both `<mur_home>/tmp` and `<mur_home>/tmp/<agent>`.
+/// Unix mode for `<mur_home>/tmp`, `<mur_home>/tmp/<agent>`, and the Agent
+/// Shared Area (`<mur_home>/shared`, `<mur_home>/shared/<agent>`).
 #[cfg(unix)]
 const SCRATCH_MODE: u32 = 0o700;
 
@@ -87,6 +88,19 @@ pub fn ensure_scratch_dir(dir: &Path) -> std::io::Result<()> {
         }
         tighten_to_scratch_mode(dir)?;
     }
+    Ok(())
+}
+
+/// Create `dir` and force it (only it, not its parents) to `0700`, also when
+/// it already existed with a looser mode. Same no-write-when-prepared rule as
+/// [`ensure_scratch_dir`], so the post-seal re-run never `chmod`s.
+///
+/// For the Agent Shared Area: every agent runs as this OS user, so `0700`
+/// still lets them all read it, while other users on the machine cannot.
+pub fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    tighten_to_scratch_mode(dir)?;
     Ok(())
 }
 
