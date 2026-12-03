@@ -247,8 +247,8 @@ fn boot_runtime(
         .expect("spawn runtime");
     let lock = home.join("agents").join(agent).join("running.lock");
     // Guard first, so a startup panic still SIGTERMs and reaps the child.
-    let guard = RuntimeGuard { child };
-    runtime_startup::wait_for_runtime(&lock, Path::new(sock_path));
+    let mut guard = RuntimeGuard { child };
+    runtime_startup::wait_for_runtime(&mut guard.child, &lock, Path::new(sock_path));
     guard
 }
 

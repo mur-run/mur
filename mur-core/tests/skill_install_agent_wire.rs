@@ -26,6 +26,8 @@ use tempfile::TempDir;
 
 #[path = "support/runtime_startup.rs"]
 mod runtime_startup;
+#[path = "support/runtime_startup_tests.rs"]
+mod runtime_startup_tests;
 
 fn locate_runtime_binary() -> Option<PathBuf> {
     let mur = std::path::Path::new(env!("CARGO_BIN_EXE_mur"));
@@ -117,8 +119,8 @@ fn boot_runtime(
     // directory`, pointing at the install path instead of at startup.
     let lock = home.join("agents").join(agent).join("running.lock");
     // Guard first, so a startup panic still SIGTERMs and reaps the child.
-    let guard = RuntimeGuard { child };
-    runtime_startup::wait_for_runtime(&lock, std::path::Path::new(sock_path));
+    let mut guard = RuntimeGuard { child };
+    runtime_startup::wait_for_runtime(&mut guard.child, &lock, std::path::Path::new(sock_path));
     guard
 }
 
