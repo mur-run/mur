@@ -138,8 +138,9 @@ fn existing_agent_stores(mur_home: &Path) -> Vec<PathBuf> {
 
 /// Retrieve `hash` from the first of `dirs` holding it. A directory that
 /// cannot be opened is skipped, not an error: a store can be removed (agent
-/// deleted) between listing and opening it. The config is scoped per directory, so a
-/// read never resizes a store with the wrong cap.
+/// deleted) between listing and opening it. The config is scoped per directory
+/// (an agent store gets [`CompressConfig::for_agent_store`]), so a read never
+/// opens a store with the wrong cap.
 pub fn retrieve_from(
     dirs: &[PathBuf],
     cfg: &CompressConfig,
@@ -150,7 +151,12 @@ pub fn retrieve_from(
         if !dir.is_dir() {
             continue;
         }
-        let Ok(engine) = crate::CompressEngine::new(dir, cfg.clone()) else {
+        let dir_cfg = if is_agent_store(dir) {
+            cfg.clone().for_agent_store()
+        } else {
+            cfg.clone()
+        };
+        let Ok(engine) = crate::CompressEngine::new(dir, dir_cfg) else {
             continue;
         };
         match engine.retrieve(hash, query) {
@@ -159,6 +165,20 @@ pub fn retrieve_from(
         }
     }
     RetrieveResult::NotFound
+}
+
+/// True when `dir` is `<anything>/compress-agents/<valid-name>`: an agent's
+/// own store, whether listed from `mur_home` or handed in via the env var.
+fn is_agent_store(dir: &Path) -> bool {
+    let name_ok = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(is_valid_agent_name);
+    let parent_ok = dir
+        .parent()
+        .and_then(Path::file_name)
+        .is_some_and(|p| p == AGENT_STORES_DIR);
+    name_ok && parent_ok
 }
 
 /// Same rule as `mur_common::agent_name::validate_agent_name`.

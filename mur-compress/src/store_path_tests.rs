@@ -89,3 +89,12 @@ fn retrieve_from_finds_the_entry_in_a_later_store() {
     ));
     assert!(!missing.exists(), "a retrieve must not create a store");
 }
+
+#[test]
+fn is_agent_store_matches_only_agent_store_dirs() {
+    let home = Path::new("/m");
+    assert!(is_agent_store(&agent_store_dir(home, "bob").unwrap()));
+    assert!(!is_agent_store(&shared_store_dir(home)));
+    assert!(!is_agent_store(&agent_stores_root(home)));
+    assert!(!is_agent_store(&home.join("other").join("bob")));
+}
