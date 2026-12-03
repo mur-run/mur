@@ -1,6 +1,6 @@
 use std::ops::ControlFlow;
 
-use super::guarded_steps::{commander_gate, finish_run};
+use super::guarded_steps::{JobExit, commander_gate, finish_run, settle_iteration_exit};
 use super::meter::iteration_cost;
 use super::pause::refuse_pause;
 use super::preflight::{SpendPlan, spend_plan};
@@ -555,17 +555,16 @@ async fn run_guarded_inner(
             // `Running` under its per-iteration run id, and real burn is still
             // charged (design §5.2). Synthesis is skipped for the same reason
             // as on a stop.
-            if let Some(job) = active_job.as_mut() {
-                job.run_id = Some(opts.run_id.clone());
-                let _ = super::super::jobs::save_job(mur_home, name, job);
-            }
             spent += iteration_cost(&meter, &mut metered);
-            {
-                let mut g = lock_progress(&progress);
-                g.spend_usd = spent;
-                g.save(mur_home, name);
-                println!("{}", crate::cmd::fleet::progress::iteration_paused_line(&g));
-            }
+            settle_iteration_exit(
+                mur_home,
+                name,
+                &opts.run_id,
+                active_job.as_mut(),
+                JobExit::Paused,
+                spent,
+                &progress,
+            );
             let snap = pause::PauseSnapshot {
                 mur_home,
                 fleet: &fleet,
@@ -598,56 +597,41 @@ async fn run_guarded_inner(
             && meter.tripped()
         {
             iteration += 1;
-            if let Some(job) = active_job.as_mut() {
-                job.run_id = Some(opts.run_id.clone());
-                job.finished_at = Some(chrono::Utc::now().to_rfc3339());
-                job.status = JobStatus::Canceled;
-                job.error = Some(meter.stop_reason());
-                let _ = super::super::jobs::save_job(mur_home, name, job);
-            }
             spent += iteration_cost(&meter, &mut metered);
-            {
-                let mut g = lock_progress(&progress);
-                g.spend_usd = spent;
-                g.save(mur_home, name);
-                println!("{}", iteration_summary_line(&g));
-            }
+            let exit = JobExit::Finished(JobStatus::Canceled, meter.stop_reason());
+            settle_iteration_exit(
+                mur_home,
+                name,
+                &opts.run_id,
+                active_job.as_mut(),
+                exit,
+                spent,
+                &progress,
+            );
             break LoopStop::Budget;
         }
         if out.status == mur_common::pipeline::PipelineStatus::Stopped {
             iteration += 1;
-            if let Some(job) = active_job.as_mut() {
-                job.run_id = Some(opts.run_id.clone());
-                job.finished_at = Some(chrono::Utc::now().to_rfc3339());
-                job.status = JobStatus::Canceled;
-                job.error = Some("stopped by `mur fleet stop`".to_string());
-                let _ = super::super::jobs::save_job(mur_home, name, job);
-            }
             // Real usage only: a stopped iteration may have spent nothing,
             // and charging it the full projection would overstate the bill.
             spent += iteration_cost(&meter, &mut metered);
-            {
-                let mut g = lock_progress(&progress);
-                g.spend_usd = spent;
-                g.save(mur_home, name);
-                println!("{}", iteration_summary_line(&g));
-            }
+            let exit = JobExit::Finished(
+                JobStatus::Canceled,
+                "stopped by `mur fleet stop`".to_string(),
+            );
+            settle_iteration_exit(
+                mur_home,
+                name,
+                &opts.run_id,
+                active_job.as_mut(),
+                exit,
+                spent,
+                &progress,
+            );
             break LoopStop::Stopped;
         }
         if out.status == mur_common::pipeline::PipelineStatus::Failed {
             iteration += 1;
-            if let Some(job) = active_job.as_mut() {
-                job.run_id = Some(opts.run_id.clone());
-                job.finished_at = Some(chrono::Utc::now().to_rfc3339());
-                job.status = JobStatus::Failed;
-                job.error = Some(
-                    out.output_text
-                        .clone()
-                        .filter(|t| !t.trim().is_empty())
-                        .unwrap_or_else(|| "iteration failed with no step output".to_string()),
-                );
-                let _ = super::super::jobs::save_job(mur_home, name, job);
-            }
             // Account what the failed iteration actually burned — a failure
             // that spent tokens must still show up against the budget.
             let cost = iteration_cost(&meter, &mut metered);
@@ -656,12 +640,21 @@ async fn run_guarded_inner(
             } else {
                 projection
             };
-            {
-                let mut g = lock_progress(&progress);
-                g.spend_usd = spent;
-                g.save(mur_home, name);
-                println!("{}", iteration_summary_line(&g));
-            }
+            let error = out
+                .output_text
+                .clone()
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or_else(|| "iteration failed with no step output".to_string());
+            let exit = JobExit::Finished(JobStatus::Failed, error);
+            settle_iteration_exit(
+                mur_home,
+                name,
+                &opts.run_id,
+                active_job.as_mut(),
+                exit,
+                spent,
+                &progress,
+            );
             break LoopStop::IterationFailed;
         }
         // Marker policies need an explicit router synthesis turn. Planning is
