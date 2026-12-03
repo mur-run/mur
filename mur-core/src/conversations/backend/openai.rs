@@ -14,19 +14,34 @@ const DEFAULT_MAX_TOKENS: u32 = 4096;
 
 pub struct OpenAIBackend {
     endpoint: String,
-    api_key: String,
+    /// `None` for a keyless OpenAI-compatible server on this machine (oMLX,
+    /// LM Studio, vLLM): no `Authorization` header is sent at all. Not a
+    /// placeholder token — a loopback `mur-model-gateway` treats any client
+    /// credential as "the client authenticates itself" and stops attaching
+    /// its own login, so a fake key would break that route.
+    api_key: Option<String>,
     http: reqwest::Client,
 }
 
 impl OpenAIBackend {
     pub fn new(endpoint: &str, api_key: &str, timeout: Duration) -> Self {
+        Self::with_key(endpoint, Some(api_key.into()), timeout)
+    }
+
+    /// Credential-free client. The caller is responsible for having checked
+    /// that `endpoint` is on this machine — see `factory::openai_api_key`.
+    pub fn authless(endpoint: &str, timeout: Duration) -> Self {
+        Self::with_key(endpoint, None, timeout)
+    }
+
+    fn with_key(endpoint: &str, api_key: Option<String>, timeout: Duration) -> Self {
         let http = reqwest::Client::builder()
             .timeout(timeout)
             .build()
             .expect("reqwest client build");
         Self {
             endpoint: endpoint.trim_end_matches('/').into(),
-            api_key: api_key.into(),
+            api_key,
             http,
         }
     }
@@ -116,10 +131,12 @@ impl ChatBackend for OpenAIBackend {
             stop: req.stop.clone(),
         };
 
-        let resp = self
-            .http
-            .post(&url)
-            .header("Authorization", format!("Bearer {}", self.api_key))
+        let rb = self.http.post(&url);
+        let rb = match &self.api_key {
+            Some(key) => rb.header("Authorization", format!("Bearer {key}")),
+            None => rb,
+        };
+        let resp = rb
             .header("content-type", "application/json")
             .json(&body)
             .send()

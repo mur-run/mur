@@ -122,6 +122,39 @@ pub(crate) fn resolve_api_key(cfg: &BackendConfig) -> Result<String> {
     })
 }
 
+/// The key for a `provider: openai` entry, or `None` to send no credential.
+///
+/// `provider: openai` names the wire protocol, not the vendor: `mur model
+/// connect` and the Hub write it for a local runtime (oMLX, LM Studio, vLLM)
+/// that does not authenticate, and such an entry carries no secret. Before
+/// this, it fell through to `OPENAI_API_KEY` and failed on a credential the
+/// server ignores — the shadow reviewer's local model never ran.
+///
+/// Deliberately narrow, so nothing that dialled before changes:
+/// - an explicit `api_key_env` / `api_key_ref` is still required to resolve;
+/// - a readable `OPENAI_API_KEY` is still sent, loopback or not — a loopback
+///   `mur-model-gateway` route may rely on it being forwarded;
+/// - only "no secret named, default env var unset, endpoint on this machine"
+///   goes keyless, where the old code could only error. No placeholder token
+///   is sent: the gateway reads any client credential as "authenticates
+///   itself" and would stop attaching its own login.
+fn openai_api_key(cfg: &BackendConfig) -> Result<Option<String>> {
+    match resolve_api_key(cfg) {
+        Ok(key) => Ok(Some(key)),
+        Err(_)
+            if cfg.api_key_env.is_none()
+                && cfg.api_key_ref.is_none()
+                && cfg
+                    .endpoint
+                    .as_deref()
+                    .is_some_and(mur_agent_runtime::llm::loopback::is_loopback_base_url) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 fn build_raw(cfg: &BackendConfig) -> Result<Arc<dyn ChatBackend>> {
     if std::env::var("MUR_LLM_MOCK").is_ok() || std::env::var("MUR_OLLAMA_MOCK").is_ok() {
         tracing::debug!(provider = %cfg.provider, "MUR_LLM_MOCK active — using MockBackend");
@@ -146,14 +179,16 @@ fn build_raw(cfg: &BackendConfig) -> Result<Arc<dyn ChatBackend>> {
             ))
         }
         "openai" => {
-            let api_key = resolve_api_key(cfg)?;
             let endpoint = cfg.endpoint.as_deref().unwrap_or_else(|| {
                 default_endpoint("openai").expect("openai has a default endpoint")
             });
             let timeout = Duration::from_secs(cfg.timeout_secs.unwrap_or(120));
-            Arc::new(super::openai::OpenAIBackend::new(
-                endpoint, &api_key, timeout,
-            ))
+            match openai_api_key(cfg)? {
+                Some(api_key) => Arc::new(super::openai::OpenAIBackend::new(
+                    endpoint, &api_key, timeout,
+                )),
+                None => Arc::new(super::openai::OpenAIBackend::authless(endpoint, timeout)),
+            }
         }
         "openrouter" => {
             let api_key = resolve_api_key(cfg)?;
@@ -209,6 +244,9 @@ fn build_raw(cfg: &BackendConfig) -> Result<Arc<dyn ChatBackend>> {
 
 #[cfg(test)]
 mod claude_tests;
+
+#[cfg(test)]
+mod openai_local_tests;
 
 #[cfg(test)]
 mod tests {
