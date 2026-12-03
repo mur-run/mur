@@ -3,7 +3,7 @@
 //! the per-channel queue of finished output waiting for the agent.
 //!
 //! Pure bookkeeping — nothing here spawns or awaits. The one side effect is
-//! signalling process groups, on `/kill` (via the cancel oneshot) and on drop
+//! signalling process groups, on `/jobs kill` (via the cancel oneshot) and on drop
 //! (directly, so a panicking or exiting murmur never leaves a job behind).
 
 use std::path::{Path, PathBuf};
@@ -23,7 +23,7 @@ pub const JOB_VIEW_MAX_BYTES: u64 = 4 * 1024 * 1024;
 pub const UNSAVED_TAG: &str = "new";
 
 pub fn jobs_full_note() -> String {
-    format!("{MAX_JOBS} jobs running — /kill one first")
+    format!("{MAX_JOBS} jobs running — stop one first with /jobs kill N")
 }
 
 /// Where a job was started: the session epoch plus the channel id, if one existed.
@@ -38,7 +38,7 @@ pub struct Job {
     pub id: u64,
     pub gen_id: u64,
     pub pid: u32,
-    /// `None` once `/kill` fired.
+    /// `None` once `/jobs kill` fired.
     pub cancel: Option<oneshot::Sender<()>>,
     pub cmd: String,
     pub started: Instant,
@@ -329,7 +329,10 @@ mod tests {
             "refused, and the Detached handed back so the caller can keep it"
         );
         assert_eq!(j.len(), MAX_JOBS);
-        assert_eq!(jobs_full_note(), "8 jobs running — /kill one first");
+        assert_eq!(
+            jobs_full_note(),
+            "8 jobs running — stop one first with /jobs kill N"
+        );
     }
 
     #[test]

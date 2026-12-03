@@ -136,7 +136,7 @@ pub(super) async fn launch(
             // Name the command: its `$ cmd` card only lands when it finishes,
             // so without it this line reads as coming before its command.
             Ok(id) => app.push_system(format!(
-                "[{id}] $ {cmd} — started in the background — /jobs to list, /kill {id} to stop"
+                "[{id}] $ {cmd} — started in the background — /jobs to list, /jobs kill {id} to stop"
             )),
             Err(_) => {
                 // Unreachable given the cap check above; refuse rather than leak.
@@ -327,7 +327,7 @@ pub(super) fn row_parts(app: &App, j: &shell::Job, now: Instant) -> (String, Str
     (format!("[{}] #{} {state}", j.id, j.origin.tag), elapsed)
 }
 
-/// Shown in place of the spinner once `/kill` fired and before `ShellDone`.
+/// Shown in place of the spinner once `/jobs kill` fired and before `ShellDone`.
 pub(super) const JOB_STOPPING: &str = "stopping";
 
 fn no_job(id: u64) -> String {
@@ -371,7 +371,7 @@ fn job_or_latest(app: &App, id: Option<u64>) -> Result<u64, String> {
     }
 }
 
-/// `/fg [N]`: make job N the foreground `!cmd` again. From here its finish
+/// `/jobs fg [N]`: make job N the foreground `!cmd` again. From here its finish
 /// takes the foreground path, in whichever conversation is open now.
 pub(super) fn foreground(app: &mut App, id: Option<u64>) -> Result<u64, String> {
     if app.live_shell.is_some() || !app.shell.is_idle() {
@@ -404,7 +404,7 @@ pub(super) fn foreground(app: &mut App, id: Option<u64>) -> Result<u64, String> 
     Ok(id)
 }
 
-/// `/kill [N]`: fire job N's cancel. The row reads `stopping` until its
+/// `/jobs kill [N]`: fire job N's cancel. The row reads `stopping` until its
 /// `ShellDone` arrives and `finish_job` writes the card.
 pub(super) fn kill(app: &mut App, id: Option<u64>) -> Result<u64, String> {
     let id = job_or_latest(app, id)?;
@@ -418,7 +418,13 @@ pub(super) fn kill(app: &mut App, id: Option<u64>) -> Result<u64, String> {
     }
 }
 
-/// The four job commands, so `slash_cmds` keeps a single arm.
+/// What a bare `/fg` or `/kill` answers: the `/jobs` form, never the action.
+pub(super) fn moved_note(verb: &str, id: Option<u64>) -> String {
+    let n = id.map(|n| format!(" {n}")).unwrap_or_default();
+    format!("/{verb} is /jobs {verb} now → /jobs {verb}{n}")
+}
+
+/// The job commands, so `slash_cmds` keeps a single arm.
 pub(super) fn dispatch(app: &mut App, cmd: super::app::SlashCmd) {
     use super::app::SlashCmd;
     let result = match cmd {
@@ -431,6 +437,7 @@ pub(super) fn dispatch(app: &mut App, cmd: super::app::SlashCmd) {
         SlashCmd::Fg(id) => foreground(app, id).map(|_| ()),
         SlashCmd::Bg => detach_foreground(app).map(|_| ()),
         SlashCmd::Kill(id) => kill(app, id).map(|_| ()),
+        SlashCmd::JobsMoved { verb, id } => Err(moved_note(&verb, id)),
         _ => Ok(()),
     };
     if let Err(note) = result {

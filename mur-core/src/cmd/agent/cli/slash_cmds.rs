@@ -148,9 +148,11 @@ pub(super) async fn handle_slash(app: &mut App, cmd: SlashCmd, tx: &mpsc::Sender
                 app.push_system(format!("{n} background job{s} still running — /jobs"));
             }
         }
-        cmd @ (SlashCmd::Jobs(_) | SlashCmd::Fg(_) | SlashCmd::Bg | SlashCmd::Kill(_)) => {
-            jobs_cmd::dispatch(app, cmd)
-        }
+        cmd @ (SlashCmd::Jobs(_)
+        | SlashCmd::Fg(_)
+        | SlashCmd::Bg
+        | SlashCmd::Kill(_)
+        | SlashCmd::JobsMoved { .. }) => jobs_cmd::dispatch(app, cmd),
         SlashCmd::Sessions => match persist::list_recent(&app.home, &app.agent, RECENT_LIMIT) {
             Ok(list) if !list.is_empty() => {
                 let mut out = String::from(

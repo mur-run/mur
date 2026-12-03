@@ -622,12 +622,28 @@ fn parse_slash_job_commands() {
             "{arg}"
         );
     }
-    assert_eq!(parse_slash("/fg"), Some(SlashCmd::Fg(None)));
-    assert_eq!(parse_slash("/fg [1]"), Some(SlashCmd::Fg(Some(1))));
-    assert_eq!(parse_slash("/bg"), Some(SlashCmd::Bg));
-    assert_eq!(parse_slash("/kill 3"), Some(SlashCmd::Kill(Some(3))));
+    assert_eq!(parse_slash("/jobs fg"), Some(SlashCmd::Fg(None)));
+    assert_eq!(parse_slash("/jobs fg [1]"), Some(SlashCmd::Fg(Some(1))));
+    assert_eq!(parse_slash("/jobs kill 3"), Some(SlashCmd::Kill(Some(3))));
     assert_eq!(
-        parse_slash("/kill x"),
-        Some(SlashCmd::Unknown("kill".into()))
+        parse_slash("/jobs kill x"),
+        Some(SlashCmd::Unknown("jobs kill".into()))
+    );
+    assert_eq!(parse_slash("/bg"), Some(SlashCmd::Bg));
+    assert_eq!(parse_slash("/background"), Some(SlashCmd::Bg));
+    // Shell habit: a bare `/fg` / `/kill` only points at the `/jobs` form.
+    assert_eq!(
+        parse_slash("/kill 3"),
+        Some(SlashCmd::JobsMoved {
+            verb: "kill".into(),
+            id: Some(3)
+        })
+    );
+    assert_eq!(
+        parse_slash("/fg"),
+        Some(SlashCmd::JobsMoved {
+            verb: "fg".into(),
+            id: None
+        })
     );
 }

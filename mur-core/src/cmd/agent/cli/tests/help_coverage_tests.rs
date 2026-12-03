@@ -53,9 +53,11 @@ fn help_name(cmd: &SlashCmd) -> Option<&'static str> {
         SlashCmd::Ssh(_) => Some("ssh"),
         SlashCmd::Review(_) => Some("review"),
         SlashCmd::Jobs(_) => Some("jobs"),
-        SlashCmd::Fg(_) => Some("fg"),
+        SlashCmd::Fg(_) => Some("jobs fg"),
         SlashCmd::Bg => Some("bg"),
-        SlashCmd::Kill(_) => Some("kill"),
+        SlashCmd::Kill(_) => Some("jobs kill"),
+        // Not a command: a pointer to `/jobs fg|kill` for shell habit.
+        SlashCmd::JobsMoved { .. } => None,
         SlashCmd::Quit => Some("quit"),
         SlashCmd::Unknown(_) => None,
     }
@@ -114,6 +116,10 @@ fn one_of_each() -> Vec<SlashCmd> {
         SlashCmd::Fg(None),
         SlashCmd::Bg,
         SlashCmd::Kill(None),
+        SlashCmd::JobsMoved {
+            verb: "kill".into(),
+            id: None,
+        },
         SlashCmd::Quit,
         SlashCmd::Unknown("x".into()),
     ]
@@ -177,8 +183,10 @@ fn every_command_is_parsed_documented_and_offered() {
             help_text().contains(&format!("/{name}")),
             "/{name} works but /help never mentions it"
         );
+        // A subcommand (`jobs fg`) is offered through its command's menu.
+        let head = name.split(' ').next().unwrap_or(name);
         assert!(
-            super::super::complete::offers(name),
+            super::super::complete::offers(head),
             "/{name} works but the completion menu never offers it"
         );
     }

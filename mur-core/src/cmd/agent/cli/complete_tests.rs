@@ -595,7 +595,20 @@ fn browser_menu_hides_add_once_attached() {
 fn job_commands_complete() {
     let d = displays(&compute("/jo", &[], &ctx(), &cur()).unwrap());
     assert!(d.contains(&"/jobs".to_string()), "{d:?}");
-    let d = displays(&compute("/ki", &[], &ctx(), &cur()).unwrap());
-    assert!(d.contains(&"/kill".to_string()), "{d:?}");
-    assert!(offers("fg") && offers("bg"));
+    // Bare `/jobs` lists, so Enter sends it rather than opening layer 2.
+    let row = compute("/jobs", &[], &ctx(), &cur())
+        .unwrap()
+        .items
+        .into_iter()
+        .find(|c| c.display == "/jobs")
+        .unwrap();
+    assert_eq!(row.insert, "/jobs");
+    assert!(!row.has_children);
+    let d = displays(&compute("/jobs ", &[], &ctx(), &cur()).unwrap());
+    assert!(
+        d.contains(&"fg".to_string()) && d.contains(&"kill".to_string()),
+        "{d:?}"
+    );
+    assert!(offers("bg") && offers("background"));
+    assert!(!offers("fg") && !offers("kill"), "fg/kill live under /jobs");
 }

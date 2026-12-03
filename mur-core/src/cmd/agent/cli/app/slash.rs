@@ -137,12 +137,18 @@ pub enum SlashCmd {
     Ssh(Vec<String>),
     /// `/jobs` lists background jobs; `/jobs N` opens job N's output.
     Jobs(Option<u64>),
-    /// `/fg [N]` — bring job N (default: the latest) to the foreground.
+    /// `/jobs fg [N]` — bring job N (default: the latest) to the foreground.
     Fg(Option<u64>),
-    /// `/bg` — move the foreground `!cmd` into the background.
+    /// `/bg` (or `/background`) — move the foreground `!cmd` into the background.
     Bg,
-    /// `/kill [N]` — stop job N (default: the latest).
+    /// `/jobs kill [N]` — stop job N (default: the latest).
     Kill(Option<u64>),
+    /// A bare `/fg` or `/kill` typed out of shell habit. Nothing runs: it
+    /// only names the `/jobs` form, so a stop is never one stray word away.
+    JobsMoved {
+        verb: String,
+        id: Option<u64>,
+    },
     Quit,
     Unknown(String),
 }
@@ -159,7 +165,7 @@ fn job_arg(w: Option<&str>) -> Result<Option<u64>, ()> {
 }
 
 /// `make(N)` for a valid job argument, else `Unknown(word)` so the usual
-/// "unknown command" line answers a typo like `/kill x`.
+/// "unknown command" line answers a typo like `/jobs kill x`.
 fn with_job_arg(word: &str, arg: Option<&str>, make: fn(Option<u64>) -> SlashCmd) -> SlashCmd {
     match job_arg(arg) {
         Ok(n) => make(n),
@@ -266,10 +272,22 @@ pub fn parse_slash(line: &str) -> Option<SlashCmd> {
                 .trim()
                 .to_string(),
         ),
-        "jobs" => with_job_arg(word, words.next(), SlashCmd::Jobs),
-        "fg" => with_job_arg(word, words.next(), SlashCmd::Fg),
-        "bg" => SlashCmd::Bg,
-        "kill" => with_job_arg(word, words.next(), SlashCmd::Kill),
+        "jobs" => match words.next() {
+            Some(sub @ ("fg" | "kill")) => {
+                let make = if sub == "fg" {
+                    SlashCmd::Fg
+                } else {
+                    SlashCmd::Kill
+                };
+                with_job_arg(&format!("jobs {sub}"), words.next(), make)
+            }
+            arg => with_job_arg(word, arg, SlashCmd::Jobs),
+        },
+        "bg" | "background" => SlashCmd::Bg,
+        "fg" | "kill" => SlashCmd::JobsMoved {
+            verb: word.to_string(),
+            id: job_arg(words.next()).ok().flatten(),
+        },
         "exit" | "quit" | "q" => SlashCmd::Quit,
         other => SlashCmd::Unknown(other.to_string()),
     })

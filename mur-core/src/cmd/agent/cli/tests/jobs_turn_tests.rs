@@ -167,7 +167,7 @@ async fn ninth_background_launch_is_refused() {
             .last()
             .unwrap()
             .text
-            .contains("8 jobs running — /kill one first")
+            .contains("8 jobs running — stop one first with /jobs kill N")
     );
 }
 
@@ -506,6 +506,22 @@ fn kill_unknown_job_says_so() {
     );
 }
 
+/// `/kill 1` out of shell habit names `/jobs kill 1` and stops nothing.
+#[tokio::test]
+async fn bare_kill_and_fg_only_point_at_jobs() {
+    let (tx, _rx) = mpsc::channel(16);
+    let mut app = App::test_fixture();
+    let id = start_job(&mut app, "sleep 9");
+    let kill = parse_slash(&format!("/kill {id}")).unwrap();
+    handle_slash(&mut app, kill, &tx).await;
+    assert_eq!(app.jobs.len(), 1, "a bare /kill must not stop the job");
+    let last = &app.messages.last().unwrap().text;
+    assert!(last.contains(&format!("/jobs kill {id}")), "{last}");
+    handle_slash(&mut app, parse_slash("/fg").unwrap(), &tx).await;
+    assert!(app.live_shell.is_none(), "a bare /fg must not foreground");
+    assert!(app.messages.last().unwrap().text.contains("/jobs fg"));
+}
+
 #[tokio::test]
 async fn slash_bg_and_clear_leave_jobs_running() {
     let (tx, _rx) = mpsc::channel(16);
@@ -617,7 +633,15 @@ async fn shutdown_sends_term_first() {
 #[test]
 fn help_teaches_backgrounding() {
     let help = help_text();
-    for needle in ["Ctrl+B", "!cmd &", "/jobs", "/fg", "/bg", "/kill"] {
+    for needle in [
+        "Ctrl+B",
+        "!cmd &",
+        "/jobs",
+        "/jobs fg",
+        "/bg",
+        "/background",
+        "/jobs kill",
+    ] {
         assert!(help.contains(needle), "/help never mentions {needle}");
     }
     let keys = help.lines().find(|l| l.starts_with("keys")).unwrap();

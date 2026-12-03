@@ -342,6 +342,14 @@ const PANEL_TABS: &[(&str, &str)] = &[
     ("schedule", ""),
     ("stream", ""),
 ];
+const JOBS_SUBS: &[(&str, &str)] = &[
+    ("fg", "bring a background job to the foreground"),
+    ("kill", "stop a background job"),
+];
+/// Commands whose bare form does something on its own (`/deep-research` is
+/// status, `/jobs` lists), so Enter sends them instead of opening layer 2;
+/// a manually typed trailing space still opens it.
+const BARE_SENDABLE: &[&str] = &["deep-research", "jobs"];
 const LOGIN_PROVIDERS: &[(&str, &str)] = &[
     ("anthropic", "Claude subscription"),
     ("chatgpt", "ChatGPT subscription"),
@@ -361,6 +369,11 @@ const CHANNEL_ACTIONS: &[(&str, &str, &str)] = &[
 /// `every_command_is_parsed_documented_and_offered` in `mod.rs` enforces it.
 const COMMANDS: &[(&str, &str, Args)] = &[
     ("auto", "session-wide auto-approval", Args::Fixed(ON_OFF)),
+    (
+        "background",
+        "move the running !command to the background (same as /bg)",
+        Args::None,
+    ),
     (
         "bg",
         "move the running !command to the background",
@@ -384,7 +397,6 @@ const COMMANDS: &[(&str, &str, Args)] = &[
         Args::Fixed(DEEP_RESEARCH_SUBS),
     ),
     ("effort", "reasoning effort for this model", Args::Effort),
-    ("fg", "bring a background job to the foreground", Args::None),
     ("forget", "drop an agent-local memory", Args::Note),
     ("help", "show the command cheatsheet", Args::None),
     (
@@ -400,9 +412,8 @@ const COMMANDS: &[(&str, &str, Args)] = &[
     (
         "jobs",
         "list background jobs, or view one's output",
-        Args::None,
+        Args::Fixed(JOBS_SUBS),
     ),
-    ("kill", "stop a background job", Args::None),
     (
         "login",
         "OAuth health / re-authenticate",
@@ -565,15 +576,14 @@ fn build_top_level(skills: &[Candidate], ctx: &MenuContext, cur: &Current) -> Ve
         .iter()
         .map(|(word, desc, args)| Candidate {
             display: format!("/{word}"),
-            insert: if *word == "deep-research" {
+            insert: if BARE_SENDABLE.contains(word) {
                 format!("/{word}")
             } else {
                 format!("/{word} ")
             },
             desc: (*desc).to_string(),
-            // Bare `/deep-research` means status and must be directly
-            // sendable; a manually typed trailing space still opens layer 2.
-            has_children: *word != "deep-research" && !build_args(word, *args, ctx, cur).is_empty(),
+            has_children: !BARE_SENDABLE.contains(word)
+                && !build_args(word, *args, ctx, cur).is_empty(),
         })
         .collect();
     out.extend_from_slice(skills);
