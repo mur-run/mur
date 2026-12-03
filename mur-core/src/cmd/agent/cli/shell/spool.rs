@@ -24,6 +24,11 @@ pub const SPOOL_DIR: &str = "murmur-jobs";
 /// Written once, on its own line, when a spool reaches its cap.
 pub const SPOOL_TRUNCATED_NOTE: &str = "[spool truncated at 64 MiB — further output not kept]";
 
+/// Where generation `gen_id`'s spool lives inside a session dir.
+pub fn spool_path(dir: &Path, gen_id: u64) -> PathBuf {
+    dir.join(format!("{gen_id}.log"))
+}
+
 /// `<home>/tmp/murmur-jobs/<pid>`: the spool directory of the murmur session
 /// running as `pid`.
 pub fn session_dir(home: &Path, pid: u32) -> PathBuf {
@@ -98,7 +103,7 @@ impl Spool {
 
     pub(super) fn create_capped(dir: &Path, gen_id: u64, cap: u64) -> io::Result<Spool> {
         std::fs::create_dir_all(dir)?;
-        let path = dir.join(format!("{gen_id}.log"));
+        let path = spool_path(dir, gen_id);
         let file = File::options()
             .create(true)
             .truncate(true)

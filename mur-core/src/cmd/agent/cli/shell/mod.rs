@@ -54,24 +54,17 @@ pub(super) fn route_shell_output(
     ShellRoute::Start
 }
 
-#[allow(dead_code)] // No caller until the `!cmd &` dispatch lands; drop this then.
 mod bg;
 mod interactive;
-#[allow(dead_code)]
-// `/jobs`, `/kill`, `/fg` and teardown read the rest (Tasks 9, 11); drop this then.
 mod jobs;
 mod run;
-#[allow(dead_code)] // `create`/`read_tail`/`sweep_stale` have no caller until the job table lands.
 mod spool;
 
-#[allow(unused_imports)] // No caller until the `!cmd &` dispatch lands; drop this then.
 pub use bg::strip_background;
 pub use interactive::{handover_argv, needs_terminal, review_redirect_named};
-#[allow(unused_imports)] // No caller until the `!cmd &` dispatch lands; drop this then.
 pub use jobs::*;
 
-#[allow(unused_imports)] // No caller until `run()` writes a spool; drop this then.
-pub use spool::{Spool, pid_alive, read_tail, session_dir, sweep_stale};
+pub use spool::{Spool, pid_alive, read_tail, session_dir, spool_path, sweep_stale};
 
 pub use run::{
     KILL_GRACE, SHELL_CARD_MAX_BYTES, SHELL_MAX_BYTES, SIGKILL_NUM, SIGTERM_NUM, ShellEnd,

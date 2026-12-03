@@ -219,6 +219,9 @@ pub(super) fn handle_stream(app: &mut App, msg: StreamMsg, tx: &mpsc::Sender<Str
                 jobs_cmd::finish_job(app, job, &end, tx);
                 return;
             }
+            // Not a job: the foreground spool only existed so Ctrl+B could
+            // hand a full log to `/jobs N`. Nobody reads it now — drop it.
+            jobs_cmd::discard_spool(app, gen_id);
             // Conditional: a retired generation has already had its card
             // finalised by `stop_shell` (D11), so there is nothing to draw
             // and nothing to route.

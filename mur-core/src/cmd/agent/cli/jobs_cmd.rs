@@ -122,7 +122,7 @@ pub(super) async fn launch(
             pid,
             cancel: cancel_tx,
         };
-        let spool = open_spool(app, gen_id);
+        let spool = open_spool(app, gen_id, true);
         let path = spool.as_ref().map(|s| s.path().to_path_buf());
         let origin = origin_now(app);
         match app.jobs.insert(
@@ -154,7 +154,7 @@ pub(super) async fn launch(
         // D2: the live region exists from the keypress, so `!sleep 45` is
         // visibly running rather than silent for 45 seconds.
         app.begin_shell(cmd);
-        (gen_id, open_spool(app, gen_id))
+        (gen_id, open_spool(app, gen_id, false))
     };
     let (cmd, t) = (cmd.to_string(), tx.clone());
     tokio::spawn(async move {
@@ -163,16 +163,30 @@ pub(super) async fn launch(
     });
 }
 
-/// The spool for `gen_id`, or `None` with one note: a job without one still
-/// runs, it just has no full log for `/jobs N`.
-fn open_spool(app: &mut App, gen_id: u64) -> Option<shell::Spool> {
+/// The spool for `gen_id`, or `None`: a command without one still runs, it
+/// just has no full log for `/jobs N`. Foreground commands write one too so
+/// Ctrl+B can hand over the whole log; [`discard_spool`] removes it once the
+/// command finishes in the foreground. Only a job (`background`) is told when
+/// its spool can't be created — a plain `!cmd` user never sees job wording.
+fn open_spool(app: &mut App, gen_id: u64, background: bool) -> Option<shell::Spool> {
     match shell::Spool::create(&spool_dir(app), gen_id) {
         Ok(s) => Some(s),
-        Err(e) => {
+        Err(e) if background => {
             app.push_system(format!("job output is not being saved to disk: {e}"));
             None
         }
+        Err(e) => {
+            tracing::debug!(gen_id, "foreground spool not created: {e}");
+            None
+        }
     }
+}
+
+/// Remove the spool of a `!cmd` that finished in the foreground. Its writer
+/// was dropped when `run` returned, so the file is closed; a missing file is
+/// fine (creation may have failed).
+pub(super) fn discard_spool(app: &App, gen_id: u64) {
+    let _ = std::fs::remove_file(shell::spool_path(&spool_dir(app), gen_id));
 }
 
 /// Move the foreground `!cmd` into the job table without touching the
@@ -193,7 +207,7 @@ pub(super) fn detach_foreground(app: &mut App) -> Result<u64, String> {
     };
     let gen_id = d.gen_id;
     let live = app.live_shell.take().expect("checked above");
-    let spool = spool_dir(app).join(format!("{gen_id}.log"));
+    let spool = shell::spool_path(&spool_dir(app), gen_id);
     let spool = spool.exists().then_some(spool);
     let tail = shell::cap_tail(&live.text, shell::JOB_TAIL_BYTES);
     let origin = origin_now(app);
