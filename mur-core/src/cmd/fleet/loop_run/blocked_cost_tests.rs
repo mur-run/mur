@@ -136,23 +136,3 @@ async fn a_blocked_iteration_still_charges_its_cost() {
         p.spend_usd
     );
 }
-
-/// The charge for one iteration: the metered cost when any turn reported usage,
-/// the projection only when none did. The end-to-end test above runs a local
-/// command step (0 tokens), so it can only exercise the projection fallback.
-#[test]
-fn metered_iteration_charges_metered_cost_not_projection() {
-    use super::meter::settle_iteration;
-    assert_eq!(settle_iteration(500, 0, 0.03, 0.40), 0.03, "member tokens");
-    assert_eq!(
-        settle_iteration(0, 300, 0.02, 0.40),
-        0.02,
-        "synthesis-only tokens"
-    );
-}
-
-#[test]
-fn zero_token_iteration_falls_back_to_projection() {
-    use super::meter::settle_iteration;
-    assert_eq!(settle_iteration(0, 0, 0.0, 0.40), 0.40);
-}

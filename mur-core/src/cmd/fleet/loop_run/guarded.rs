@@ -644,11 +644,9 @@ async fn run_guarded_inner(
         };
         meter.record_router(&synthesis_usage);
         iteration += 1;
-        // Account REAL cost from this iteration's token usage — before the
-        // approval break, so a blocked iteration's member and synthesis turns
-        // still reach `spent` and `progress.spend_usd` (#2612). A 0-token result
-        // (older runtime, stub, or a reply that carried no usage) falls back to
-        // the projection so the budget guard never silently under-counts.
+        // Settle this iteration before the approval break, so a blocked
+        // iteration's member and synthesis turns still reach `spent` and
+        // `progress.spend_usd` (#2612). The charge rule: `settle_iteration`.
         let cost = iteration_cost(&meter, &mut metered);
         spent += settle_iteration(out.tokens_used, synthesis_usage.total(), cost, projection);
         // Roll cumulative spend into the progress file and print the summary.

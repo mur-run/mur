@@ -72,9 +72,10 @@ pub(super) fn iteration_halt(
 }
 
 /// What one iteration is charged. Usage reported by either the member turns or
-/// the router's synthesis turn means `metered` is real and is charged as is. A 0-token result
-/// (older runtime, stub, reply without usage) is charged the `projection`, so
-/// the budget guard never silently under-counts.
+/// the router's synthesis turn means `metered` is real and is charged as is —
+/// including 0.0 for a subscription or local turn. A 0-token result (older
+/// runtime, stub, reply without usage) is charged the `projection`, so the
+/// budget guard never silently under-counts.
 pub(super) fn settle_iteration(
     member_tokens: u64,
     synthesis_tokens: u64,
@@ -85,5 +86,32 @@ pub(super) fn settle_iteration(
         metered
     } else {
         projection
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::settle_iteration;
+
+    #[test]
+    fn reported_usage_charges_metered_cost_not_projection() {
+        assert_eq!(settle_iteration(500, 0, 0.03, 0.40), 0.03, "member tokens");
+        assert_eq!(
+            settle_iteration(0, 300, 0.02, 0.40),
+            0.02,
+            "synthesis-only tokens"
+        );
+    }
+
+    /// Tokens were used but the turn was free: the charge is the metered 0.0,
+    /// never the projection.
+    #[test]
+    fn subscription_or_local_turn_charges_nothing() {
+        assert_eq!(settle_iteration(500, 0, 0.0, 0.40), 0.0);
+    }
+
+    #[test]
+    fn zero_token_iteration_falls_back_to_projection() {
+        assert_eq!(settle_iteration(0, 0, 0.0, 0.40), 0.40);
     }
 }
