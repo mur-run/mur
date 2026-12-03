@@ -185,18 +185,17 @@ pub fn report(mur_home: &Path, target: &Target) -> Result<LimitsReport> {
             let resolved = resolve(Scope::FleetRun, &global, fl.as_ref(), None, &none)
                 .map_err(|e| anyhow!("{e}"))?;
             let billing = crate::cmd::fleet::billing::fleet_billing(mur_home, &fleet);
-            let cost_applies = if billing.billable {
-                if billing.unknown.is_empty() {
-                    None
-                } else {
-                    // Applies, but say why: unknown counts as metered.
-                    None
-                }
-            } else {
-                Some("runs on local/subscription models — a cost cap does not apply".into())
-            };
+            // #2082: a fleet's cap is held on actual metered spend, so it
+            // applies to every fleet — a fallback can hand a free fleet's
+            // turn to a metered model. A free fleet only gets a note.
             let own = fl.clone().unwrap_or_default();
-            let mut rows = rows_from(&resolved, &own, legacy_deadline, legacy_cost, cost_applies);
+            let mut rows = rows_from(&resolved, &own, legacy_deadline, legacy_cost, None);
+            if !billing.billable {
+                rows[2].note = Some(
+                    "runs on local/subscription models — counts only turns a fallback hands to a metered model"
+                        .into(),
+                );
+            }
             if !billing.unknown.is_empty() {
                 let who: Vec<String> = billing
                     .unknown
@@ -566,8 +565,8 @@ mod tests {
     /// editable here, did THIS scope set it, and what string does the user
     /// edit. A fleet that set deadline has local=true and raw="2h"; the
     /// stuck row it inherited has local=false and raw=None; cost on a
-    /// fleet whose router AND member both resolve to a local model has
-    /// applies=false.
+    /// fleet whose router AND member both resolve to a local model still
+    /// applies (#2082: a fallback can bill), with a note saying so.
     #[test]
     fn rows_say_local_applies_and_raw() {
         let f = dev(
@@ -594,7 +593,15 @@ mod tests {
             "{:?}",
             by("stuck")
         );
-        assert!(!by("cost_usd").applies, "{:?}", by("cost_usd"));
+        assert!(by("cost_usd").applies, "{:?}", by("cost_usd"));
+        assert!(
+            by("cost_usd")
+                .note
+                .as_deref()
+                .is_some_and(|n| n.contains("fallback")),
+            "{:?}",
+            by("cost_usd")
+        );
         assert!(!r.billable, "both router and member are local");
         let j = render_json(&r);
         assert_eq!(j["rows"][0]["local"], true);

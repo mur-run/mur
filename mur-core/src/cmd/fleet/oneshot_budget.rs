@@ -39,8 +39,8 @@
 //! bill. The guard is armed whenever a positive cap is set, even on a fleet
 //! whose primaries are all free. Its billability cannot be judged in advance,
 //! because a fallback chain or routing can hand any turn to a metered model.
-//! Unlike the loop's projection ([`super::loop_run::budget_for`]), counting
-//! actual shares cannot stop a run on money nobody is paying.
+//! Counting actual shares cannot stop a run on money nobody is paying; the
+//! fleet loop holds its cap the same way (#2082).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;

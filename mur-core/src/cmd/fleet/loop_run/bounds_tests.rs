@@ -70,7 +70,7 @@ fn guards_are_deadline_then_stuck_then_ceiling() {
 
 /// §3.3 + §3.4: a fleet with no limits: block gets the 1h built-in;
 /// flags beat fleet.yaml beats config.yaml; a legacy loop.budget_usd is
-/// the cost cap (applicability is decided later by `budget_for`).
+/// the cost cap (held on actual metered spend, so it applies to every fleet).
 #[test]
 fn fleet_bounds_resolve_across_scopes() {
     let tmp = tempfile::tempdir().unwrap();
