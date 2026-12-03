@@ -33,6 +33,9 @@ fn extraction_is_bounded() {
 
 /// The asker's private artifacts are unreadable to the recipient: reject,
 /// post nothing, and name the asker's shared dir.
+/// Unix-only: `extract_paths` recognises `/` and `~/` paths, so a Windows
+/// `C:\...` temp path is never a candidate and the check has nothing to judge.
+#[cfg(unix)]
 #[tokio::test]
 async fn a_private_path_is_rejected_with_the_shared_path_suggested() {
     let w = World::new();
@@ -92,6 +95,9 @@ fn a_nonexistent_path_warns_but_is_sent() {
 }
 
 /// An unloadable recipient policy is "unknown", never "denied".
+/// Unix-only: `extract_paths` recognises `/` and `~/` paths, so a Windows
+/// `C:\...` temp path is never a candidate and the check has nothing to judge.
+#[cfg(unix)]
 #[test]
 fn an_unloadable_recipient_policy_warns_but_is_sent() {
     let w = World::new();
@@ -125,6 +131,9 @@ fn rejecting_a_path_copies_nothing() {
     assert!(!home.join("shared").exists(), "no auto-publish");
 }
 
+/// Unix-only: `extract_paths` recognises `/` and `~/` paths, so a Windows
+/// `C:\...` temp path is never a candidate and the check has nothing to judge.
+#[cfg(unix)]
 #[test]
 fn many_refused_paths_are_summarised() {
     let w = World::new();

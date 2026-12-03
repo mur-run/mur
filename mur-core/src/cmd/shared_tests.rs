@@ -7,9 +7,11 @@ fn home() -> tempfile::TempDir {
     tempfile::tempdir().unwrap()
 }
 
+/// `filetime`, not `File::set_modified`: Windows refuses to change a
+/// timestamp through a read-only handle and cannot `File::open` a directory.
 fn age(path: &Path, by: Duration) {
-    let f = std::fs::File::open(path).unwrap();
-    f.set_modified(SystemTime::now() - by).unwrap();
+    let t = filetime::FileTime::from_system_time(SystemTime::now() - by);
+    filetime::set_file_mtime(path, t).unwrap();
 }
 
 /// `shared/<agent>/<run>/<file>`, with the file (and run dir) aged by `by`.
@@ -165,10 +167,7 @@ fn a_future_mtime_keeps_the_run() {
     let h = home();
     let run = run_with_file(h.path(), "pm", "r", "a", 30 * DAY);
     let future = SystemTime::now() + 30 * DAY;
-    std::fs::File::open(run.join("a"))
-        .unwrap()
-        .set_modified(future)
-        .unwrap();
+    filetime::set_file_mtime(run.join("a"), filetime::FileTime::from_system_time(future)).unwrap();
     assert!(sweep(h.path(), RETENTION, false, None).is_empty());
 }
 

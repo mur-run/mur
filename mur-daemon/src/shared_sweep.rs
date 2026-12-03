@@ -58,12 +58,12 @@ mod tests {
         std::fs::create_dir_all(&run).unwrap();
         let f = run.join("a");
         std::fs::write(&f, "x").unwrap();
-        let old = SystemTime::now() - Duration::from_secs(30 * 86_400);
-        std::fs::File::open(&f).unwrap().set_modified(old).unwrap();
-        std::fs::File::open(&run)
-            .unwrap()
-            .set_modified(old)
-            .unwrap();
+        // `filetime`: Windows cannot `File::open` a directory to set its mtime.
+        let old = filetime::FileTime::from_system_time(
+            SystemTime::now() - Duration::from_secs(30 * 86_400),
+        );
+        filetime::set_file_mtime(&f, old).unwrap();
+        filetime::set_file_mtime(&run, old).unwrap();
         std::fs::write(
             h.path().join("config.yaml"),
             "shared:\n  retention: 1d\n  sweep_interval: 5m\n",

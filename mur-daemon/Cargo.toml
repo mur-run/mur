@@ -44,6 +44,8 @@ rustix = { version = "1.1", features = ["fs"] }
 
 [dev-dependencies]
 tempfile = "3"
+# Sets directory mtimes in tests; std's `File::set_modified` cannot on Windows.
+filetime = "0.2"
 # Real repos (worktrees, commits) for the reindex staleness tests; same spec as mur-core.
 git2 = { version = "0.20", default-features = false, features = ["vendored-libgit2"] }
 libc = "0.2"
