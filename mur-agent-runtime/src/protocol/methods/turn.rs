@@ -37,6 +37,36 @@ impl MethodHandler for TurnSteerHandler {
     }
 }
 
+/// `turn/background` (#2712): `{task_id, background?: bool}`, `background`
+/// defaulting to `true`. While a turn is in the background an undecided
+/// approval parks for a human instead of timing out.
+pub struct TurnBackgroundHandler {
+    pub runner: Arc<TaskRunner>,
+}
+
+#[async_trait]
+impl MethodHandler for TurnBackgroundHandler {
+    async fn handle(
+        &self,
+        params: Option<Value>,
+        _ctx: &RequestContext,
+    ) -> Result<Value, HandlerError> {
+        let p = params.ok_or_else(|| HandlerError::InvalidParams("missing params".into()))?;
+        let task_id = p
+            .get("task_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| HandlerError::InvalidParams("missing task_id".into()))?;
+        let background = match p.get("background") {
+            None => true,
+            Some(v) => v
+                .as_bool()
+                .ok_or_else(|| HandlerError::InvalidParams("background must be a bool".into()))?,
+        };
+        self.runner.set_turn_background(task_id, background).await?;
+        Ok(json!({"task_id": task_id, "background": background}))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -108,5 +138,39 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, HandlerError::TaskNotFound(_)));
+    }
+
+    #[tokio::test]
+    async fn turn_background_rejects_bad_params() {
+        let h = TurnBackgroundHandler {
+            runner: Arc::new(TaskRunner::new_stub_echo()),
+        };
+        let none = h.handle(None, &RequestContext::none()).await.unwrap_err();
+        assert!(matches!(none, HandlerError::InvalidParams(_)));
+        let no_id = h
+            .handle(Some(json!({})), &RequestContext::none())
+            .await
+            .unwrap_err();
+        assert!(matches!(no_id, HandlerError::InvalidParams(_)));
+        let bad = h
+            .handle(
+                Some(json!({"task_id": "t", "background": "yes"})),
+                &RequestContext::none(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(bad, HandlerError::InvalidParams(_)));
+    }
+
+    #[tokio::test]
+    async fn turn_background_unknown_turn_is_not_found() {
+        let h = TurnBackgroundHandler {
+            runner: Arc::new(TaskRunner::new_stub_echo()),
+        };
+        let err = h
+            .handle(Some(json!({"task_id": "ghost"})), &RequestContext::none())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, HandlerError::TaskNotFound(_)), "{err:?}");
     }
 }

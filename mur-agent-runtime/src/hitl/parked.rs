@@ -8,12 +8,18 @@
 //! `hitl/pending` lists. Nothing here decides anything: an expired window, a
 //! closed one, or a restarted runtime all end in the call not running.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use serde::Serialize;
+
+/// How long a backgrounded turn's undecided call waits for a human. Long
+/// enough that it never expires while anyone still cares, short enough to
+/// stay a valid timer deadline; the approval is still never *decided* by
+/// running out (see [`crate::hitl::batch::is_timeout`]).
+pub const BACKGROUND_PARK_MAX: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 /// One call waiting on a human. Carries the redacted label only — never the
 /// tool input, same rule as the decision log (#1806).
@@ -33,6 +39,9 @@ struct Inner {
     windows: HashMap<String, Instant>,
     /// `hitl_id` → the call waiting on it.
     calls: HashMap<String, ParkedCall>,
+    /// #2712: attended turns the user moved to the background. Nobody is
+    /// watching them, so an undecided call parks instead of timing out.
+    background: HashSet<String>,
 }
 
 /// Shared by the runner (which parks) and the `hitl/pending` handler (which
@@ -74,10 +83,28 @@ impl Parking {
         (!left.is_zero()).then_some(left)
     }
 
+    /// #2712: the user moved this attended turn to the background
+    /// (`true`) or brought it back (`false`). Only calls asked from now on
+    /// are affected; one already waiting keeps the wait it started with.
+    pub fn set_background(&self, task_id: &str, background: bool) {
+        let mut g = self.lock();
+        if background {
+            g.background.insert(task_id.to_string());
+        } else {
+            g.background.remove(task_id);
+        }
+    }
+
+    /// Whether an undecided call of this turn must park for a human.
+    pub fn is_background(&self, task_id: &str) -> bool {
+        self.lock().background.contains(task_id)
+    }
+
     /// The turn is over: no more parking for it, and nothing of it listed.
     pub fn close_window(&self, task_id: &str) {
         let mut g = self.lock();
         g.windows.remove(task_id);
+        g.background.remove(task_id);
         g.calls.retain(|_, c| c.task_id != task_id);
     }
 
@@ -141,6 +168,20 @@ mod tests {
         p.open_window("t", Duration::from_secs(60));
         p.clamp_window("t", Some(Instant::now()));
         assert_eq!(p.remaining("t"), None);
+    }
+
+    #[test]
+    fn background_is_per_turn_and_ends_with_the_turn() {
+        let p = Parking::default();
+        assert!(!p.is_background("t1"));
+        p.set_background("t1", true);
+        assert!(p.is_background("t1"));
+        assert!(!p.is_background("t2"));
+        p.set_background("t1", false);
+        assert!(!p.is_background("t1"));
+        p.set_background("t1", true);
+        p.close_window("t1");
+        assert!(!p.is_background("t1"));
     }
 
     #[test]

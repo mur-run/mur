@@ -220,6 +220,12 @@ pub(super) fn build_dispatcher(
         }),
     );
     d.register(
+        "turn/background",
+        Box::new(crate::protocol::methods::turn::TurnBackgroundHandler {
+            runner: runner.clone(),
+        }),
+    );
+    d.register(
         "skills/get",
         Box::new(crate::protocol::methods::skills::SkillsGetHandler::new(
             mur_home.to_path_buf(),

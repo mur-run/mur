@@ -218,6 +218,7 @@ fn empty_pending_approvals() -> HitlApprovals {
 }
 
 mod approval;
+mod background_turn;
 mod bash_ceiling;
 mod basics;
 mod channel_conversation;
