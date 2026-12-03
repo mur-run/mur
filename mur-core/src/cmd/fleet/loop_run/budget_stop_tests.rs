@@ -182,7 +182,6 @@ fn sockets_enabled(test: &str) -> bool {
 /// The only member turn carries the total past the cap. The run ends
 /// `Budget` with the job canceled on the cap's reason — and the router's
 /// synthesis, another paid turn, is never asked for.
-#[cfg(unix)]
 #[tokio::test]
 async fn a_cap_reached_by_the_last_turn_stops_on_budget_without_a_synthesis() {
     if !sockets_enabled("a_cap_reached_by_the_last_turn") {
@@ -234,7 +233,6 @@ async fn a_cap_reached_by_the_last_turn_stops_on_budget_without_a_synthesis() {
 /// A fleet whose every primary is free can still spend: the member's turn is
 /// answered by a metered fallback. The loop holds that spend to `cost_usd`,
 /// as a one-shot run does — it no longer drops the cap for "cannot spend".
-#[cfg(unix)]
 #[tokio::test]
 async fn a_free_fleet_is_still_capped_when_a_fallback_bills() {
     if !sockets_enabled("a_free_fleet_is_still_capped") {

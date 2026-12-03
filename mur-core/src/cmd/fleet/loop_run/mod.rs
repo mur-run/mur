@@ -612,7 +612,8 @@ pub async fn cmd_fleet_run_loop(
 
 #[cfg(test)]
 mod bounds_tests;
-#[cfg(test)]
+// Fake agents bind unix sockets; the whole module is unix-only.
+#[cfg(all(test, unix))]
 mod budget_stop_tests;
 #[cfg(test)]
 mod commander_queue_tests;
