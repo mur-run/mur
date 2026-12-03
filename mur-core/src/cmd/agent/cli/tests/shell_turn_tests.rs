@@ -353,5 +353,9 @@ async fn foreground_shell_done_removes_its_spool() {
         },
         &tx,
     );
-    assert!(!path.exists(), "foreground spool left at {}", path.display());
+    assert!(
+        !path.exists(),
+        "foreground spool left at {}",
+        path.display()
+    );
 }
