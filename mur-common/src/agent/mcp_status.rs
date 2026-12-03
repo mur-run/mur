@@ -16,7 +16,9 @@ pub const MCP_STATUS_FILE: &str = "mcp_status.json";
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpServerStatus {
     pub name: String,
-    /// Tools the server listed (before per-tool deny rules). Zero on failure.
+    /// Tools the server listed after kind-level admission (e.g. Serena's
+    /// allowlist), before per-tool deny rules and shadowing. Boot and a hot
+    /// reload count the same way. Zero on failure.
     pub tools: usize,
     /// Why discovery failed; `None` when it succeeded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -44,6 +46,14 @@ impl McpStatus {
         let tmp = path.with_extension("json.tmp");
         std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
         std::fs::rename(&tmp, path)
+    }
+
+    /// [`Self::save`] that only logs on failure: a lost write costs `doctor`
+    /// its MCP line, never the runtime its boot or reload.
+    pub fn save_best_effort(&self, path: &std::path::Path) {
+        if let Err(e) = self.save(path) {
+            tracing::warn!(path = %path.display(), "could not record MCP status: {e}");
+        }
     }
 
     /// `None` when absent or unreadable — a runtime that predates this file.
@@ -86,5 +96,13 @@ mod tests {
     fn missing_file_is_none() {
         let d = tempfile::tempdir().unwrap();
         assert!(McpStatus::load(&d.path().join(MCP_STATUS_FILE)).is_none());
+    }
+
+    #[test]
+    fn save_best_effort_swallows_write_errors() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("missing-dir").join(MCP_STATUS_FILE);
+        McpStatus::default().save_best_effort(&p);
+        assert!(McpStatus::load(&p).is_none());
     }
 }
