@@ -652,6 +652,25 @@ async fn run_guarded_inner(
         };
         meter.record_router(&synthesis_usage);
         iteration += 1;
+        // Account REAL cost from this iteration's token usage — before the
+        // approval break, so a blocked iteration's member and synthesis turns
+        // still reach `spent` and `progress.spend_usd` (#2612). A 0-token result
+        // (older runtime, stub, or a reply that carried no usage) falls back to
+        // the projection so the budget guard never silently under-counts.
+        let iteration_tokens = out.tokens_used.saturating_add(synthesis_usage.total());
+        let cost = iteration_cost(&meter, &mut metered);
+        spent += if iteration_tokens > 0 {
+            cost
+        } else {
+            projection
+        };
+        // Roll cumulative spend into the progress file and print the summary.
+        {
+            let mut g = lock_progress(&progress);
+            g.spend_usd = spent;
+            g.save(mur_home, name);
+            println!("{}", iteration_summary_line(&g));
+        }
         // A blocked iteration reached an action that needs a human and stopped
         // there. Mark the job blocked (not Done — nothing finished) and leave
         // the loop: the next iteration would re-run the same steps, re-spend
@@ -675,23 +694,6 @@ async fn run_guarded_inner(
             job.status = JobStatus::Done;
             job.result = out.output_text.clone().filter(|t| !t.is_empty());
             let _ = super::super::jobs::save_job(mur_home, name, job);
-        }
-        // Account REAL cost from this iteration's token usage. A 0-token result
-        // (older runtime, stub, or a reply that carried no usage) falls back to
-        // the projection so the budget guard never silently under-counts.
-        let iteration_tokens = out.tokens_used.saturating_add(synthesis_usage.total());
-        let cost = iteration_cost(&meter, &mut metered);
-        spent += if iteration_tokens > 0 {
-            cost
-        } else {
-            projection
-        };
-        // Roll cumulative spend into the progress file and print the summary.
-        {
-            let mut g = lock_progress(&progress);
-            g.spend_usd = spent;
-            g.save(mur_home, name);
-            println!("{}", iteration_summary_line(&g));
         }
 
         // Stuck-detection (§3.5, fleet half): an agent-authored channel event

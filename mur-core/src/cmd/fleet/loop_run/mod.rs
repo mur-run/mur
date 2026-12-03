@@ -622,6 +622,8 @@ pub async fn cmd_fleet_run_loop(
 }
 
 #[cfg(test)]
+mod blocked_cost_tests;
+#[cfg(test)]
 mod bounds_tests;
 #[cfg(test)]
 mod commander_queue_tests;
