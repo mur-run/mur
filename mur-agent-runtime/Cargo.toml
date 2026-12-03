@@ -14,7 +14,7 @@ embedded-agent = []
 # the rest of the runtime (the CLI, the Tauri GUIs via mur-gui-core) don't
 # static-link onnxruntime — which both bloats them and fails to link on older
 # glibc (ubuntu-22.04). Enabled by mur-daemon, which actually synthesizes.
-tts = ["dep:ort", "dep:ndarray"]
+tts = ["dep:ort", "dep:ndarray", "dep:espeak-ng"]
 
 [build-dependencies]
 tar = "0.4"
@@ -85,7 +85,6 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 axum = { version = "0.8", features = ["json"] }
 tar = "0.4"
 flate2 = "1"
-dialoguer = "0.11"
 futures = "0.3"
 async-trait = "0.1"
 tokio-util = { version = "0.7", features = ["rt", "codec"] }
@@ -111,11 +110,7 @@ sled = { workspace = true }
 # default-features so we don't pull native-tls; rustls keeps the dep tree
 # consistent with reqwest.
 teloxide = { version = "0.13", default-features = false, features = ["rustls", "throttle", "cache-me"] }
-# Track C7 — Slack bridge (Socket Mode). tokio-tungstenite drives the WSS
-# connection; rustls keeps TLS consistent with reqwest/teloxide.
-tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
 # D1 voice — TTS + STT (Tasks 3-8)
-indicatif = "0.17"   # progress bar for download
 # ONNX Runtime for Kokoro TTS. Use the default `download-binaries` (static link
 # the ABI-matched prebuilt at build time) rather than `load-dynamic` (runtime
 # dlopen): the static lib can't drift from ort's expected ABI, covers all
@@ -123,7 +118,7 @@ indicatif = "0.17"   # progress bar for download
 # dylib to provision. See `docs` / memory `project_voice_mobile_runtime_gotchas`.
 ort = { version = "2.0.0-rc.15", features = ["ndarray"], optional = true }
 ndarray = { version = "0.17", optional = true }            # tensor arrays for ort
-espeak-ng = "0.1"                                           # espeak-ng G2P for Kokoro tokenizer (pure Rust, no bindgen)
+espeak-ng = { version = "0.1", optional = true }            # espeak-ng G2P for Kokoro tokenizer (pure Rust, no bindgen)
 whisper-rs = { version = "0.16", default-features = false } # whisper.cpp STT bindings (CPU-only; no metal to keep CI clean). 0.16 vendors a modern whisper.cpp that builds under Xcode 16; 0.11 (whisper-rs-sys 0.9) does not.
 cpal = "0.15"                                               # cross-platform audio I/O (mic capture + speaker playback)
 sys-locale = "0.3"                                          # detect the OS locale so STT language/script follows the device, not a hard-coded value
