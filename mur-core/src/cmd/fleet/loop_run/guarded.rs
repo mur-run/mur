@@ -363,9 +363,13 @@ async fn run_guarded_inner(
                 && budget_exceeded(spent, projection, Some(cap))
             {
                 println!(
-                    "  ⚠ iteration 1 is projected at ${projection:.2} against cost_usd ${cap:.2} \
-                     (${spent:.2} already spent) — running anyway; the cap is enforced on \
-                     actual spend and stops the iteration when reached"
+                    "  ⚠ iteration 1 is projected at ${projection:.2} \
+                     ({} members x {} est. tokens each, at the dearest metered rate) \
+                     against cost_usd ${cap:.2} (${spent:.2} already spent) — running anyway; \
+                     the cap is enforced on actual spend and stops the iteration when reached. \
+                     Raise cost_usd in fleet.yaml `limits:` if it trips too early",
+                    fleet.members.len(),
+                    super::EST_TOKENS_PER_MEMBER_ITERATION,
                 );
             }
         } else if budget_exceeded(spent, spent / iteration as f64, effective_budget) {
@@ -548,6 +552,7 @@ async fn run_guarded_inner(
         // another paid call the operator just asked not to make.
         if out.status == mur_common::pipeline::PipelineStatus::Stopped
             && !super::super::control::is_stopped(mur_home, name)
+            && !meter.tripped()
             && super::super::control::is_paused(mur_home, name, &run_id)
         {
             // A pause, not a stop: the iteration is unfinished and will be

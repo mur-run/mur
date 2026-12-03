@@ -258,3 +258,52 @@ async fn a_free_fleet_is_still_capped_when_a_fallback_bills() {
     assert!((spent - turn_cost()).abs() < 1e-9, "spent {spent}");
     assert_eq!(router.load(Ordering::SeqCst), 0);
 }
+
+/// A pause requested while the turn that reaches the cap is in flight: the cap
+/// wins, so the run ends on `Budget` (job canceled) instead of recording a
+/// pause checkpoint for an iteration the cap already killed.
+#[tokio::test]
+async fn a_cap_reached_while_a_pause_is_pending_stops_on_budget() {
+    if !sockets_enabled("a_cap_reached_while_a_pause_is_pending") {
+        return;
+    }
+    const RUN: &str = "run-cap-and-pause";
+    let dir = home("api", "api");
+    let home = dir.path();
+    let post = member_posts(home);
+    let pause_home = home.to_path_buf();
+    let _member = serve(home, MEMBER, "findings", None, move || {
+        post();
+        std::fs::write(
+            crate::cmd::fleet::control::paused_path(&pause_home, "dev"),
+            format!("run_id: {RUN}\nrequested_at: t\n"),
+        )
+        .unwrap();
+    });
+    let _router = serve(home, ROUTER, "the report", None, || {});
+    let job = crate::cmd::fleet::jobs::enqueue_job(home, "dev", "the job", "cli").unwrap();
+
+    let mut envg = mur_common::test_env::EnvGuard::hold();
+    envg.unset_var("MUR_FLEET_COST_PER_1K");
+    let cap = turn_cost() / 2.0;
+    let (stop, _, _) = run_guarded(
+        home,
+        "dev",
+        None,
+        None,
+        Some(cap),
+        Some(RUN.into()),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(stop, LoopStop::Budget);
+    let job = crate::cmd::fleet::jobs::list_jobs(home, "dev")
+        .unwrap()
+        .into_iter()
+        .find(|j| j.id == job.id)
+        .unwrap();
+    assert_eq!(job.status, JobStatus::Canceled);
+}
