@@ -71,7 +71,7 @@ pub fn run(mur_home: &Path, action: SharedAction) -> Result<()> {
                 serde_json::to_writer_pretty(&mut out, &rows)?;
                 writeln!(out)?;
             } else {
-                print_table(&mut out, &rows, retention, dry_run)?;
+                print_table(&mut out, &rows, retention)?;
             }
             if rows.iter().any(|r| r.status == Status::Failed) {
                 anyhow::bail!("some shared runs could not be deleted");
@@ -249,12 +249,7 @@ fn mtime(p: &Path, m: &Metadata) -> Result<SystemTime, String> {
     m.modified().map_err(|e| format!("{}: {e}", p.display()))
 }
 
-fn print_table(
-    out: &mut dyn Write,
-    rows: &[Row],
-    retention: Duration,
-    dry_run: bool,
-) -> Result<()> {
+fn print_table(out: &mut dyn Write, rows: &[Row], retention: Duration) -> Result<()> {
     if !rows.iter().any(|r| r.status != Status::Undetermined) {
         writeln!(
             out,
@@ -262,10 +257,9 @@ fn print_table(
             retention.as_secs()
         )?;
     }
-    let verb = if dry_run { "Would delete" } else { "Deleted" };
     for r in rows {
         let label = match r.status {
-            Status::Deleted => verb.to_string(),
+            Status::Deleted => "Deleted".to_string(),
             Status::WouldDelete => "Would delete".to_string(),
             Status::Failed => format!("FAILED ({})", r.error.as_deref().unwrap_or("unknown")),
             Status::Undetermined => {

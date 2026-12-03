@@ -204,13 +204,7 @@ fn an_unreadable_run_is_kept_and_reported() {
     assert!(run.join("a").exists());
 
     let mut out = Vec::new();
-    print_table(
-        &mut out,
-        &sweep(h.path(), RETENTION, true, None),
-        RETENTION,
-        true,
-    )
-    .unwrap();
+    print_table(&mut out, &sweep(h.path(), RETENTION, true, None), RETENTION).unwrap();
     let out = String::from_utf8(out).unwrap();
     assert!(out.contains("No shared runs idle"), "{out}");
     assert!(out.contains("Kept, age unknown: pm/r"), "{out}");

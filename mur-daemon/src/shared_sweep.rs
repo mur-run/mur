@@ -35,10 +35,20 @@ fn pass(mur_home: &std::path::Path) -> Duration {
     for r in &rows {
         let error = r.error.as_deref().unwrap_or("unknown");
         match r.status {
-            Status::Deleted | Status::WouldDelete => tracing::info!(
+            Status::Deleted => tracing::info!(
                 agent = %r.agent, run = %r.run, idle_secs = r.idle_secs.unwrap_or_default(),
                 "shared sweep: deleted stale run"
             ),
+            // The daemon always sweeps with dry_run=false, so a dry-run row
+            // means the sweep contract changed underneath us. Fail loudly in
+            // debug builds, but never take the daemon down in release.
+            Status::WouldDelete => {
+                debug_assert!(false, "daemon shared sweep must never run dry");
+                tracing::error!(
+                    agent = %r.agent, run = %r.run,
+                    "shared sweep: got a dry-run row from a live sweep; nothing deleted"
+                );
+            }
             Status::Failed => tracing::warn!(
                 agent = %r.agent, run = %r.run, %error,
                 "shared sweep: could not delete stale run"
