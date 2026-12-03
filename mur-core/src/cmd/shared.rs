@@ -87,12 +87,18 @@ pub fn configured(mur_home: &Path) -> mur_common::config::SharedConfig {
 }
 
 fn parse_older_than(s: &str) -> Result<Duration> {
-    mur_common::limits::parse_duration(s).ok_or_else(|| {
+    let d = mur_common::limits::parse_duration(s).ok_or_else(|| {
         anyhow::anyhow!(
             "unrecognised duration `{s}` — use a number of seconds or a unit \
              suffix, e.g. `12h`, `7d`"
         )
-    })
+    })?;
+    // Same guard as `shared.retention` in config: a zero window would delete
+    // every run, including one an agent is writing right now.
+    if d.is_zero() {
+        anyhow::bail!("`--older-than {s}` must be greater than zero");
+    }
+    Ok(d)
 }
 
 /// A typed `--agent` resolved against the directories under `shared/`, by the

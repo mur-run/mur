@@ -253,6 +253,16 @@ fn older_than_accepts_the_limits_syntax_and_rejects_junk() {
     assert!(parse_older_than("soon").is_err());
 }
 
+/// `0` would make every run with any idle time (including one an agent is
+/// writing right now) eligible; the config path already rejects it.
+#[test]
+fn older_than_rejects_zero_in_every_spelling() {
+    for zero in ["0", "0s", "0h", "0d"] {
+        let err = parse_older_than(zero).unwrap_err().to_string();
+        assert!(err.contains("greater than zero"), "{zero}: {err}");
+    }
+}
+
 #[test]
 fn prune_subcommand_parses() {
     use clap::Parser;
