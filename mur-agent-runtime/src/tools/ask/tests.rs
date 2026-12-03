@@ -267,4 +267,18 @@ mod offered {
     }
 }
 
+/// The answering turn is confined to what BOTH agents may read (the consult
+/// gate intersects with the asker's scope), and the shared-area path comes
+/// from `paths::SHARED`, not a literal.
+#[test]
+fn description_says_both_and_names_shared_area_from_constant() {
+    let d = DESCRIPTION.replace("{shared}", mur_common::paths::SHARED);
+    assert!(d.contains("BOTH of you may read"), "{d}");
+    assert!(!d.contains("{shared}"), "{d}");
+    assert!(
+        d.contains(&format!("~/.mur/{}/", mur_common::paths::SHARED)),
+        "{d}"
+    );
+}
+
 mod precheck_tests;

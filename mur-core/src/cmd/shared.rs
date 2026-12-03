@@ -18,13 +18,12 @@
 use anyhow::{Context, Result};
 use clap::Subcommand;
 use mur_common::agent_name::{NameMatch, match_agent_name, validate_agent_name};
+use mur_common::config::CONFIG_FILE;
 use serde::Serialize;
 use std::fs::Metadata;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
-
-const CONFIG_FILE: &str = "config.yaml";
 
 #[derive(Debug, Subcommand)]
 pub enum SharedAction {
