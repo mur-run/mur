@@ -482,12 +482,31 @@ pub fn agent_doctor(mur_home: &std::path::Path, name: &str) -> Result<Vec<Check>
         match crate::cmd::agent_mcp_pin::resolve_mcp_launch(&server.command) {
             Ok(resolved) => {
                 let spawn_check = mcp_spawn::check(name, server, &resolved, &spawn_policy);
-                out.push(Check::new(check_name, true, resolved.display().to_string()));
+                // #2715: "exists on disk" is not "the sandbox lets the agent
+                // exec it" — a server the seal refuses is not healthy.
+                let row = if spawn_grants::mcp_exec_permitted(&resolved, &spawn_policy) {
+                    Check::new(check_name, true, resolved.display().to_string())
+                } else {
+                    Check::new(
+                        check_name,
+                        false,
+                        spawn_grants::mcp_exec_denied_detail(name, &resolved),
+                    )
+                };
+                out.push(row);
                 out.extend(spawn_check);
             }
             Err(e) => out.push(Check::new(check_name, false, e.to_string())),
         }
     }
+
+    let agent_home = mur_home.join("agents").join(name);
+    out.push(spawn_grants::check(
+        name,
+        &profile.entitlements.processes.spawn,
+        &spawn_policy,
+        spawn_grants::live_lock(&agent_home).as_ref(),
+    ));
 
     out.push(check_dropped_launch_chain_grants(
         &profile.entitlements.filesystem,
@@ -567,6 +586,7 @@ pub fn run_agent(name: &str, json: bool) -> Result<()> {
 
 mod implicit_secret;
 mod mcp_spawn;
+mod spawn_grants;
 
 #[cfg(test)]
 mod tests;

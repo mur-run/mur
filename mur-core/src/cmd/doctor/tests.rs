@@ -509,3 +509,168 @@ fn a_miscased_deny_rule_is_reported_as_not_in_effect() {
     profile.entitlements.tools = vec![rule("bash", ToolPolicy::Deny)];
     assert!(super::check_tool_rule_case(&profile).ok);
 }
+
+// ---- #2715: spawn.allowed entries the seal drops -------------------------
+
+/// Agent `spawny` under a temp MUR home with the given spawn allowlist and MCP
+/// servers (`name`, `command`). Returns the doctor report and the temp dir so
+/// callers can place files (lock, binaries) before or after.
+#[cfg(unix)]
+fn doctor_spawn(
+    allowed: Vec<String>,
+    servers: Vec<(&str, String)>,
+    lock_dropped: Option<Vec<mur_common::agent::DroppedGrant>>,
+) -> Vec<Check> {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let mur_home = tmp.path().to_path_buf();
+    let agent_dir = mur_home.join("agents").join("spawny");
+    std::fs::create_dir_all(&agent_dir).unwrap();
+
+    let mut profile = mur_common::AgentProfile::default_for_tests();
+    profile.entitlements.processes.spawn.mode = mur_common::agent::SpawnMode::Allowlist;
+    profile.entitlements.processes.spawn.allowed = allowed;
+    for (name, command) in servers {
+        profile.mcp_servers.push(mur_common::agent::McpServerEntry {
+            name: name.into(),
+            command,
+            ..Default::default()
+        });
+    }
+    std::fs::write(
+        agent_dir.join("profile.yaml"),
+        serde_yaml_ng::to_string(&profile).unwrap(),
+    )
+    .unwrap();
+
+    if let Some(dropped) = lock_dropped {
+        let lock = serde_json::json!({
+            "schema": 1, "uuid": "u", "name": "spawny",
+            "pid": std::process::id(), "ppid": 1,
+            "started_at": "2026-01-01T00:00:00Z", "binary_version": "t",
+            "transports": {"stdio": false},
+            "card_digest": "sha256:x", "capabilities": [],
+            "sandbox": {
+                "enforcing": true, "mode": "test", "granted_digest": "d",
+                "dropped": dropped,
+            },
+        });
+        std::fs::write(
+            agent_dir.join("running.lock"),
+            serde_json::to_vec(&lock).unwrap(),
+        )
+        .unwrap();
+    }
+
+    let mut envg = mur_common::test_env::EnvGuard::hold();
+    envg.set_var("MUR_HOME", &mur_home)
+        .set_var("HOME", &mur_home);
+    agent_doctor(&mur_home, "spawny").unwrap()
+}
+
+#[cfg(unix)]
+fn spawn_row(report: &[Check]) -> &Check {
+    report
+        .iter()
+        .find(|c| c.name == "spawn")
+        .unwrap_or_else(|| panic!("expected a spawn row, got: {report:?}"))
+}
+
+/// Acceptance 1: a bare name the search dirs do not hold is a ✗ row naming
+/// the entry and a fix command.
+#[cfg(unix)]
+#[test]
+fn an_unresolvable_bare_spawn_entry_fails_naming_entry_and_fix() {
+    let entry = "mur-2715-no-such-binary";
+    let report = doctor_spawn(vec![entry.into()], vec![], None);
+    let c = spawn_row(&report);
+    assert!(!c.ok, "a dropped entry must fail: {c:?}");
+    assert!(
+        c.detail.contains(entry),
+        "must name the entry: {}",
+        c.detail
+    );
+    assert!(
+        c.detail
+            .contains(&format!("mur agent perm deny-spawn spawny {entry}")),
+        "must print a fix command: {}",
+        c.detail
+    );
+}
+
+/// Acceptance 2: the running agent's own record of a drop is reported even
+/// when the entry resolves today.
+#[cfg(unix)]
+#[test]
+fn a_spawn_drop_recorded_in_running_lock_is_reported() {
+    let dropped = vec![mur_common::agent::DroppedGrant {
+        path: "agent-browser".into(),
+        verb: "spawn".into(),
+        reason: "no executable of that name in the search dirs".into(),
+    }];
+    let report = doctor_spawn(vec!["sh".into()], vec![], Some(dropped));
+    let c = spawn_row(&report);
+    assert!(
+        !c.ok,
+        "the kernel enforced a drop; doctor must agree: {c:?}"
+    );
+    assert!(
+        c.detail.contains("agent-browser") && c.detail.contains("last start"),
+        "{}",
+        c.detail
+    );
+}
+
+/// A non-spawn drop in the lock (filesystem) is not this row's business.
+#[cfg(unix)]
+#[test]
+fn a_filesystem_drop_in_running_lock_does_not_fail_the_spawn_row() {
+    let dropped = vec![mur_common::agent::DroppedGrant {
+        path: "/nope".into(),
+        verb: "write".into(),
+        reason: "missing".into(),
+    }];
+    let report = doctor_spawn(vec!["sh".into()], vec![], Some(dropped));
+    assert!(spawn_row(&report).ok, "{report:?}");
+}
+
+/// Acceptance 3: an MCP server whose binary exists but sits outside every
+/// exec grant is not ✓.
+#[cfg(unix)]
+#[test]
+fn an_mcp_server_the_seal_will_not_exec_is_not_reported_healthy() {
+    use std::os::unix::fs::PermissionsExt;
+    let bin_dir = tempfile::TempDir::new().unwrap();
+    let bin = bin_dir.path().join("fake-mcp");
+    std::fs::write(&bin, b"#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let abs = bin.to_string_lossy().into_owned();
+
+    let report = doctor_spawn(vec![], vec![("fake", abs.clone())], None);
+    let c = report
+        .iter()
+        .find(|c| c.name == "mcp:fake")
+        .unwrap_or_else(|| panic!("expected mcp:fake, got: {report:?}"));
+    assert!(!c.ok, "exists on disk but not exec'able: {c:?}");
+    assert!(
+        c.detail.contains("mur agent perm allow-spawn spawny"),
+        "{}",
+        c.detail
+    );
+
+    // Granting the exact path makes the row healthy again.
+    let report = doctor_spawn(vec![abs.clone()], vec![("fake", abs)], None);
+    assert!(
+        report.iter().any(|c| c.name == "mcp:fake" && c.ok),
+        "{report:?}"
+    );
+}
+
+/// Acceptance 4: when every entry resolves, one quiet ✓ row and nothing else.
+#[cfg(unix)]
+#[test]
+fn a_fully_resolving_allowlist_is_a_single_pass_row() {
+    let report = doctor_spawn(vec!["sh".into()], vec![], None);
+    let rows: Vec<_> = report.iter().filter(|c| c.name == "spawn").collect();
+    assert_eq!(rows.len(), 1, "{report:?}");
+    assert!(rows[0].ok, "{:?}", rows[0]);
+}
