@@ -69,5 +69,5 @@ tags:
 - review
 triggers:
 - type: keyword
-  pattern: 'code review|review (this|the|my) (diff|branch|pr|code)|審查|幫我 review'
+  pattern: '(?i)code review|(?:^|[^a-z])review\s*(?:this|the|my|our|that)?\s*(?:diff|branch|pr|mr|code|commit|change)|審查|審核|審\s*(?:一下\s*)?(?:pr|mr|diff|code|程式|這)|幫我\s*review'
 - type: manual
