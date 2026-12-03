@@ -278,13 +278,11 @@ fn record_status(path: &std::path::Path, discovered: &[Discovered]) {
             },
         })
         .collect();
-    let status = McpStatus {
+    McpStatus {
         pid: std::process::id(),
         servers,
-    };
-    if let Err(e) = status.save(path) {
-        tracing::warn!(path = %path.display(), "could not record MCP status: {e}");
     }
+    .save_best_effort(path);
 }
 
 /// Register `bash_wait`/`bash_kill` iff `bash` itself was registered — the

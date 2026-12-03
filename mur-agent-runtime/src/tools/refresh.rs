@@ -251,12 +251,13 @@ impl McpRefresh {
         state.said = standing.into_iter().map(|n| n.text).collect();
         out
     }
-}
 
-impl McpRefresh {
     /// Best-effort: fold this reload's per-server `outcomes` into the status
-    /// file boot wrote, keeping the entries of servers it did not re-list. A
-    /// failed write only costs `doctor` freshness, so it is logged.
+    /// file boot wrote, keeping the entries of servers it did not re-list.
+    /// The pool's server set never changes under a running agent (adding or
+    /// removing a server needs a restart, which rewrites the file at boot),
+    /// so the `retain` below is a guard against a stale file, not how a
+    /// removed server leaves it.
     fn record_status(&self, path: &std::path::Path, outcomes: Vec<McpServerStatus>) {
         let mut servers = McpStatus::load(path).map(|s| s.servers).unwrap_or_default();
         for o in outcomes {
@@ -266,13 +267,11 @@ impl McpRefresh {
             }
         }
         servers.retain(|s| self.pool.servers().any(|p| p == s.name));
-        let status = McpStatus {
+        McpStatus {
             pid: std::process::id(),
             servers,
-        };
-        if let Err(e) = status.save(path) {
-            tracing::warn!(path = %path.display(), "could not record MCP status: {e}");
         }
+        .save_best_effort(path);
     }
 }
 
