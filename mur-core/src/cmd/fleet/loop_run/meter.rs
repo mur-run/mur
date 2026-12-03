@@ -70,3 +70,20 @@ pub(super) fn iteration_halt(
     let cap = meter.halt_signal();
     Arc::new(move || -> Option<HaltReason> { control.as_ref().and_then(|c| c()).or_else(|| cap()) })
 }
+
+/// What one iteration is charged. Usage reported by either the member turns or
+/// the router's synthesis turn means `metered` is real and is charged as is. A 0-token result
+/// (older runtime, stub, reply without usage) is charged the `projection`, so
+/// the budget guard never silently under-counts.
+pub(super) fn settle_iteration(
+    member_tokens: u64,
+    synthesis_tokens: u64,
+    metered: f64,
+    projection: f64,
+) -> f64 {
+    if member_tokens.saturating_add(synthesis_tokens) > 0 {
+        metered
+    } else {
+        projection
+    }
+}
