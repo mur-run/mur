@@ -12,6 +12,23 @@ use super::{BackendError, ChatBackend, ChatRequest, ChatResponse, ChatStream, Us
 
 const DEFAULT_MAX_TOKENS: u32 = 4096;
 
+/// Model-id substring (lowercased) of the Qwen3 reasoning family. These
+/// models think by default; on an OpenAI-compatible local server (oMLX) the
+/// chain-of-thought lands in `message.content` or eats the whole
+/// `max_tokens` budget, so a schema-bound caller gets no answer at all.
+const THINKING_MODEL_MARKER: &str = "qwen3";
+
+/// `chat_template_kwargs` that switches Qwen3 thinking off. Attached only for
+/// a [`THINKING_MODEL_MARKER`] model on a loopback endpoint: the field is a
+/// local-server (oMLX / vLLM / LM Studio) extension, and a hosted provider
+/// may reject a body carrying it. The model gate matches
+/// `cmd/media/analyze.rs` and `executor/triage_model.rs`.
+fn thinking_off_kwargs(endpoint: &str, model: &str) -> Option<serde_json::Value> {
+    (model.to_lowercase().contains(THINKING_MODEL_MARKER)
+        && mur_agent_runtime::llm::loopback::is_loopback_base_url(endpoint))
+    .then(|| serde_json::json!({ "enable_thinking": false }))
+}
+
 pub struct OpenAIBackend {
     endpoint: String,
     /// `None` for a keyless OpenAI-compatible server on this machine (oMLX,
@@ -56,6 +73,8 @@ struct ApiRequest<'a> {
     temperature: Option<f32>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     stop: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    chat_template_kwargs: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Serialize)]
@@ -129,6 +148,7 @@ impl ChatBackend for OpenAIBackend {
             max_tokens,
             temperature: req.temperature,
             stop: req.stop.clone(),
+            chat_template_kwargs: thinking_off_kwargs(&self.endpoint, req.model),
         };
 
         let rb = self.http.post(&url);
@@ -293,6 +313,45 @@ mod tests {
             messages[1].get("role").and_then(|v| v.as_str()),
             Some("user")
         );
+    }
+
+    async fn sent_body(model: &str) -> serde_json::Value {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/json")
+                    .set_body_string(r#"{"choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":1,"completion_tokens":1}}"#),
+            )
+            .mount(&server)
+            .await;
+        let b = OpenAIBackend::authless(&server.uri(), Duration::from_secs(5));
+        let _ = b.generate(req(model, "hi")).await.unwrap();
+        let received = server.received_requests().await.unwrap();
+        serde_json::from_slice(&received[0].body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn qwen3_request_turns_thinking_off() {
+        // Mixed case and a 3.5 point release must still match the family.
+        let body = sent_body("Qwen3.5-4B-MLX-4bit").await;
+        assert_eq!(
+            body.pointer("/chat_template_kwargs/enable_thinking"),
+            Some(&serde_json::Value::Bool(false))
+        );
+    }
+
+    #[test]
+    fn hosted_qwen_endpoint_gets_no_template_kwargs() {
+        assert!(thinking_off_kwargs("https://openrouter.ai/api/v1", "qwen/qwen3-32b").is_none());
+        assert!(thinking_off_kwargs("http://localhost:8000/v1", "qwen3-8b").is_some());
+    }
+
+    #[tokio::test]
+    async fn non_qwen_request_carries_no_template_kwargs() {
+        let body = sent_body("gpt-4o-mini").await;
+        assert!(body.get("chat_template_kwargs").is_none(), "{body}");
     }
 
     #[tokio::test]
