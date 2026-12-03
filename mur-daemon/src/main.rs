@@ -8,6 +8,7 @@ mod mobile_server;
 mod monitor_tick;
 mod reindex_requests;
 mod relay_client;
+mod shared_sweep;
 mod signal_server;
 mod skill_upgrade_tick;
 mod sleep;
@@ -223,6 +224,10 @@ async fn daemon_main() -> Result<()> {
     // runtime for the async HITL channel — the mirror-image bug (calling
     // `block_on` from a tokio worker) never applies to this thread.
     monitor_tick::spawn(mur_dir.clone(), tokio::runtime::Handle::current());
+
+    // Agent Shared Area: delete stale `<mur_home>/shared/<agent>/<run>/` dirs
+    // on `shared.sweep_interval`, by the same function as `mur shared prune`.
+    shared_sweep::spawn(mur_dir.clone());
 
     // P1 — start the mobile WebSocket endpoint (best-effort; failure is non-fatal).
     // No persistent pairing token: enrollment uses on-demand single-use windows

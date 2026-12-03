@@ -11,6 +11,7 @@ mod fleet_shared;
 mod ops;
 mod scratch;
 mod search;
+mod shared_area;
 mod skills;
 mod ssh_setup;
 mod turn_track;
@@ -25,6 +26,7 @@ pub use fleet_shared::*;
 pub use ops::*;
 pub use scratch::*;
 pub use search::*;
+pub use shared_area::*;
 pub use skills::*;
 pub use ssh_setup::*;
 pub use turn_track::*;
@@ -370,6 +372,10 @@ pub struct Config {
     /// Per-agent scratch dir retention and doctor threshold (`scratch:`).
     #[serde(default)]
     pub scratch: ScratchConfig,
+
+    /// Agent Shared Area retention and sweep period (`shared:`).
+    #[serde(default)]
+    pub shared: SharedConfig,
 
     /// Daemon-side codebase reindex for sandboxed agents (`codebase_reindex:`).
     #[serde(default)]
