@@ -277,18 +277,10 @@ pub(super) fn push_message(
                     theme.accent_alt.add_modifier(Modifier::BOLD),
                 ));
             }
+            // Always settled: a running command lives in the live region
+            // above the composer (`ui/live.rs`), never in the transcript.
             for l in it {
                 lines.push(Line::styled(l.to_string(), theme.muted));
-            }
-            // Live command: the same spinner frame the agent header uses, so
-            // the two animate together, plus the one key that ends it (D3).
-            // The event loop ticks this for a shell-only command too (§3.6).
-            if m.streaming {
-                let spin = SPINNER[spinner % SPINNER.len()];
-                lines.push(Line::styled(
-                    format!("{spin} running · Ctrl-C to stop"),
-                    theme.muted,
-                ));
             }
         }
         Role::Agent => {
@@ -487,17 +479,10 @@ mod shell_footer_tests {
             .collect()
     }
 
-    /// A live card says it is running and names the key that ends it (D3);
-    /// a finished one says neither, and both keep the `$ cmd` line.
+    /// The card is always the settled form: the running state and its keys
+    /// belong to the live region (`ui/live.rs`), and the card keeps `$ cmd`.
     #[test]
-    fn a_running_shell_card_shows_the_footer() {
-        let live = rendered("$ cargo test\nCompiling", true);
-        assert!(
-            live.iter().any(|l| l.contains("running · Ctrl-C to stop")),
-            "{live:?}"
-        );
-        assert!(live.iter().any(|l| l.contains("$ cargo test")), "{live:?}");
-
+    fn a_shell_card_never_carries_the_running_footer() {
         let done = rendered("$ cargo test\nCompiling\n[exit 0]", false);
         assert!(
             !done.iter().any(|l| l.contains("Ctrl-C to stop")),

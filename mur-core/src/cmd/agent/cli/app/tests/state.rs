@@ -272,6 +272,23 @@ fn new_session_resets_context() {
 }
 
 #[test]
+fn epoch_bumps_on_clear_and_switch() {
+    let home = tempdir().unwrap();
+    let mut a = app_at(&home);
+    a.begin_user_turn("first question");
+    a.finish_agent_turn("first answer".into(), Some("t1".into()));
+    let first_id = a.channel.as_ref().expect("channel after turn").id.clone();
+
+    let e0 = a.session_epoch;
+    let s = Session::create(&a.home, &a.agent).unwrap();
+    a.start_new_session(s);
+    assert_eq!(a.session_epoch, e0 + 1, "/new bumps the epoch");
+
+    a.switch_channel(&first_id).unwrap();
+    assert_eq!(a.session_epoch, e0 + 2, "a channel switch bumps it too");
+}
+
+#[test]
 fn effort_parses_bare_level_and_save() {
     assert_eq!(
         parse_slash("/effort"),
@@ -592,5 +609,41 @@ fn parse_slash_review_keeps_the_raw_rest() {
     assert_eq!(
         parse_slash("/review resume review-cd340002"),
         Some(SlashCmd::Review("resume review-cd340002".into()))
+    );
+}
+
+#[test]
+fn parse_slash_job_commands() {
+    assert_eq!(parse_slash("/jobs"), Some(SlashCmd::Jobs(None)));
+    for arg in ["2", "[2]", "%2"] {
+        assert_eq!(
+            parse_slash(&format!("/jobs {arg}")),
+            Some(SlashCmd::Jobs(Some(2))),
+            "{arg}"
+        );
+    }
+    assert_eq!(parse_slash("/jobs fg"), Some(SlashCmd::Fg(None)));
+    assert_eq!(parse_slash("/jobs fg [1]"), Some(SlashCmd::Fg(Some(1))));
+    assert_eq!(parse_slash("/jobs kill 3"), Some(SlashCmd::Kill(Some(3))));
+    assert_eq!(
+        parse_slash("/jobs kill x"),
+        Some(SlashCmd::Unknown("jobs kill".into()))
+    );
+    assert_eq!(parse_slash("/bg"), Some(SlashCmd::Bg));
+    assert_eq!(parse_slash("/background"), Some(SlashCmd::Bg));
+    // Shell habit: a bare `/fg` / `/kill` only points at the `/jobs` form.
+    assert_eq!(
+        parse_slash("/kill 3"),
+        Some(SlashCmd::JobsMoved {
+            verb: "kill".into(),
+            id: Some(3)
+        })
+    );
+    assert_eq!(
+        parse_slash("/fg"),
+        Some(SlashCmd::JobsMoved {
+            verb: "fg".into(),
+            id: None
+        })
     );
 }

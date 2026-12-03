@@ -394,7 +394,7 @@ pub(super) async fn event_loop(
                 }
             },
             _ = tokio::time::sleep(Duration::from_millis(SPINNER_MS)), if rebuild_armed => {}
-            _ = spinner.tick(), if app.streaming || app.shell.is_running() || app.manage_busy.is_some() => app.tick_spinner(),
+            _ = spinner.tick(), if app.streaming || app.shell.is_running() || !app.jobs.is_empty() || app.manage_busy.is_some() => app.tick_spinner(),
             // P3b-§6.3 step 2: wake to fire a won abort's cancel once its id lands.
             _ = tokio::time::sleep(Duration::from_millis(SPINNER_MS)), if review::keys::cancel_pending(app) => {}
             _ = tokio::time::sleep_until(follow_at), if follow_armed => {

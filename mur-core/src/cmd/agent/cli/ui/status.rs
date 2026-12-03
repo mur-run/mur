@@ -169,6 +169,9 @@ pub(super) fn render_status(f: &mut Frame, app: &App, area: Rect) {
         lead.into_iter().flat_map(Lead::into_spans).collect()
     };
     spans.push(Span::styled(msg, style));
+    if let Some(hint) = queued_hint(app) {
+        spans.push(Span::styled(format!("{FOOTER_SEP}{hint}"), theme.accent));
+    }
 
     // Glass Box observability: tokens · cost · ctx · timer.
     //
@@ -182,7 +185,7 @@ pub(super) fn render_status(f: &mut Frame, app: &App, area: Rect) {
     });
     let reserved: usize = spans
         .iter()
-        .map(|s| s.content.chars().count())
+        .map(|s| unicode_width::UnicodeWidthStr::width(s.content.as_ref()))
         .sum::<usize>()
         + timer
             .as_deref()
@@ -247,6 +250,19 @@ pub(super) fn render_status(f: &mut Frame, app: &App, area: Rect) {
     }
 
     f.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+/// `📎 N finished job outputs queued` while background-job output for the
+/// open conversation waits to ride the next message; `None` when nothing
+/// does. Says "finished" so the count is not read as running jobs — those
+/// are on the jobs row above the input.
+pub(super) fn queued_hint(app: &App) -> Option<String> {
+    let cur = app.channel.as_ref().map(|c| c.id.as_str());
+    match app.jobs.queued_for(app.session_epoch, cur) {
+        0 => None,
+        1 => Some("📎 1 finished job output queued".into()),
+        n => Some(format!("📎 {n} finished job outputs queued")),
+    }
 }
 
 /// One leading status-bar chip; its trailing [`CHIP_GAP`] is added on layout.

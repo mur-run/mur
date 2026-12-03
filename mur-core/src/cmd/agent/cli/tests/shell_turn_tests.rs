@@ -330,3 +330,32 @@ fn bang_lines_get_the_shell_menu_and_directories_descend() {
         "slash menu untouched"
     );
 }
+
+/// A `!cmd` that finishes in the foreground leaves no spool behind: it was
+/// only written so Ctrl+B could hand `/jobs N` the full log.
+#[tokio::test]
+async fn foreground_shell_done_removes_its_spool() {
+    let (tx, _rx) = mpsc::channel(16);
+    let mut app = App::test_fixture();
+    let (c_tx, _c_rx) = tokio::sync::oneshot::channel();
+    let gen_id = app.shell.begin(0, c_tx).expect("slot");
+    let dir = jobs_cmd::spool_dir(&app);
+    drop(shell::Spool::create(&dir, gen_id).expect("spool"));
+    let path = shell::spool_path(&dir, gen_id);
+    assert!(path.exists());
+    app.begin_shell("ls");
+    handle_stream(
+        &mut app,
+        StreamMsg::ShellDone {
+            gen_id,
+            cmd: "ls".into(),
+            end: shell::ShellEnd::Exited(0),
+        },
+        &tx,
+    );
+    assert!(
+        !path.exists(),
+        "foreground spool left at {}",
+        path.display()
+    );
+}

@@ -33,11 +33,13 @@ async fn dispatch_event(app: &mut App, ev: Event, tx: &mpsc::Sender<StreamMsg>) 
                     OverlayKeyAction::Close => {
                         app.overlay_open = false;
                         app.overlay_text = None;
+                        app.overlay_title = None;
                         leave_fullscreen(app);
                     }
                     OverlayKeyAction::CloseAndQuit => {
                         app.overlay_open = false;
                         app.overlay_text = None;
+                        app.overlay_title = None;
                         leave_fullscreen(app);
                         request_quit(app, tx);
                     }
@@ -80,6 +82,11 @@ async fn dispatch_event(app: &mut App, ev: Event, tx: &mpsc::Sender<StreamMsg>) 
             if !is_ctrl_c {
                 app.last_ctrl_c_at = None;
                 app.ctrl_c_hint = false;
+            }
+            // Same for the "quit kills N jobs" arm: only a repeat quit key
+            // (Ctrl+D, or Ctrl+C's double-press path) keeps it.
+            if !(ctrl && matches!(key.code, KeyCode::Char('c' | 'd'))) {
+                app.jobs_quit_armed_at = None;
             }
             let shift = key.modifiers.contains(KeyModifiers::SHIFT);
             // Alt/Option+Enter is a universal newline fallback: legacy
@@ -189,6 +196,15 @@ async fn dispatch_event(app: &mut App, ev: Event, tx: &mpsc::Sender<StreamMsg>) 
             match key.code {
                 KeyCode::Char('d') if ctrl => request_quit(app, tx),
                 KeyCode::Char('c') if ctrl => handle_ctrl_c(app, tx),
+                // Ctrl+B backgrounds a running `!cmd`; otherwise it keeps
+                // its emacs meaning (cursor back) via the fallthrough.
+                KeyCode::Char('b')
+                    if ctrl && app.live_shell.as_ref().is_some_and(|l| l.detachable) =>
+                {
+                    if let Err(note) = jobs_cmd::detach_foreground(app) {
+                        app.push_system(note);
+                    }
+                }
                 KeyCode::Char('u') if ctrl => app.clear_input(),
                 KeyCode::Char('v') if ctrl => {
                     if !attach_clipboard_image(app) {

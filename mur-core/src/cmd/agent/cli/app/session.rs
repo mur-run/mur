@@ -17,6 +17,7 @@ impl App {
     /// in-flight turn must already have been cancelled by the caller.
     pub fn start_new_session(&mut self, session: Session) {
         self.session = session;
+        self.session_epoch += 1;
         self.channel = None;
         self.pending_channel = None;
         self.turn_bubble = None;
@@ -48,6 +49,7 @@ impl App {
         let session = Session::open_existing(&self.home, &self.agent, channel_id)?;
         let turns = super::super::persist::load(&self.home, channel_id, &self.agent)?;
         self.session = session;
+        self.session_epoch += 1;
         self.channel = None;
         self.pending_channel = None;
         self.turn_bubble = None;
@@ -210,91 +212,95 @@ impl App {
         );
     }
 
-    /// Open the live card for a `!cmd` that was just accepted. The card
-    /// exists from the keypress (D2), so a silent command is still visibly
-    /// running, and `append_shell_output` always has a target.
+    /// Open the live region for a `!cmd` that was just accepted. It exists
+    /// from the keypress (D2), so a silent command is still visibly running,
+    /// and `append_shell_output` always has a target. Nothing enters the
+    /// transcript until `finish_shell`: the output lives in `live_shell`.
     pub fn begin_shell(&mut self, cmd: &str) {
-        let mut m = ChatMsg::new(Role::Shell, format!("$ {cmd}"));
-        m.streaming = true;
-        self.messages.push(m);
+        self.open_live_shell(cmd, true);
+    }
+
+    /// Same as `begin_shell` for an argv command that cannot be moved to the
+    /// background (`/deep-research`'s helper): `Ctrl+B` skips it.
+    pub fn begin_shell_card(&mut self, cmd: &str) {
+        self.open_live_shell(cmd, false);
+    }
+
+    fn open_live_shell(&mut self, cmd: &str, detachable: bool) {
+        self.live_shell = Some(LiveShell {
+            cmd: cmd.to_string(),
+            text: String::new(),
+            started: std::time::Instant::now(),
+            detachable,
+        });
         self.scroll_back = 0;
     }
 
-    /// The command of the live `!command` card (without its `$ ` prefix).
+    /// The command of the live `!command` (without its `$ ` prefix).
     pub fn running_shell_command(&self) -> Option<&str> {
-        self.messages
-            .iter()
-            .rev()
-            .find(|m| m.role == Role::Shell && m.streaming)
-            .map(|m| {
-                let first = m.text.lines().next().unwrap_or("");
-                first.strip_prefix("$ ").unwrap_or(first)
-            })
+        self.live_shell.as_ref().map(|l| l.cmd.as_str())
     }
 
-    /// The live shell card, if one is open.
-    fn streaming_shell_mut(&mut self) -> Option<&mut ChatMsg> {
-        self.messages
-            .iter_mut()
-            .rev()
-            .find(|m| m.role == Role::Shell && m.streaming)
-    }
-
-    /// Append streamed `!cmd` output to the live card (D2), head-dropping
-    /// past `SHELL_CARD_MAX_BYTES` so a chatty command cannot grow the
-    /// transcript without bound (D6).
+    /// Append streamed `!cmd` output to the live region (D2), head-dropping
+    /// past `SHELL_CARD_MAX_BYTES` so a chatty command cannot grow memory
+    /// without bound (D6).
     ///
     /// NB: does not reset `scroll_back` — same reason as `append_delta`. A
     /// user scrolled up to read earlier output must not be yanked back to
     /// the bottom by every new line.
     pub fn append_shell_output(&mut self, chunk: &str) {
-        let Some(m) = self.streaming_shell_mut() else {
-            return; // no live card (a teardown cleared it); drop the chunk
+        let Some(l) = self.live_shell.as_mut() else {
+            return; // no live region (a teardown cleared it); drop the chunk
         };
         // A chunk is one pipe read: the kernel picks its boundary, not the
-        // child, so it can end mid-line. Concatenate verbatim. The only
-        // separator we own is the one after the `$ cmd` header line;
-        // joining every chunk with `\n` shredded uv's progress output.
-        if !m.text.contains('\n') {
-            m.text.push('\n');
-        }
-        m.text.push_str(chunk);
-        if m.text.len() > super::super::shell::SHELL_CARD_MAX_BYTES {
-            // The `$ cmd` line is the card's identity; keep it above the
-            // truncation marker rather than letting the tail eat it.
-            let first = m.text.lines().next().unwrap_or_default().to_string();
-            let rest = m.text.split_once('\n').map(|(_, r)| r).unwrap_or_default();
-            let kept =
-                super::super::shell::cap_tail(rest, super::super::shell::SHELL_CARD_MAX_BYTES);
-            m.text = format!("{first}\n{kept}");
+        // child, so it can end mid-line. Concatenate verbatim; joining every
+        // chunk with `\n` shredded uv's progress output.
+        l.text.push_str(chunk);
+        if l.text.len() > super::super::shell::SHELL_CARD_MAX_BYTES {
+            l.text =
+                super::super::shell::cap_tail(&l.text, super::super::shell::SHELL_CARD_MAX_BYTES);
         }
     }
 
-    /// Close the live `!cmd` card: stamp how it ended, stop the spinner,
-    /// persist it, and hand back the output body for the agent block.
+    /// Close the live `!cmd`: stamp how it ended, persist it as one settled
+    /// Shell card, and hand back the output body for the agent block.
     pub fn finish_shell(&mut self, end: &super::super::shell::ShellEnd) -> String {
-        let Some(m) = self.streaming_shell_mut() else {
+        let Some(live) = self.live_shell.take() else {
             return String::new();
         };
+        let mut text = format!("$ {}\n{}", live.cmd, live.text);
         if let Some(tail) = end.card_tail() {
-            if !m.text.ends_with('\n') {
-                m.text.push('\n');
+            if !text.ends_with('\n') {
+                text.push('\n');
             }
-            m.text.push_str(&tail);
+            text.push_str(&tail);
         }
-        m.streaming = false;
-        let text = m.text.trim_end().to_string();
-        m.text = text.clone();
+        let text = text.trim_end().to_string();
         // S1: a turn started from this card answers the Note, so name it.
         // A failed append names nothing (no stale seq): that turn falls back
         // to today's keying.
-        let seq = self.persist_turn("shell", &text, None, &[]);
+        let seq = self.push_job_card(&text);
         self.pending_channel = seq.and_then(|s| self.channel.as_ref().map(|c| (c.id.clone(), s)));
         // The block wants the output alone; the card's first line is `$ cmd`
         // and `shell_block` re-adds it.
         text.split_once('\n')
             .map(|(_, r)| r.to_string())
             .unwrap_or_default()
+    }
+
+    /// Push a settled (non-streaming) Shell card and persist it. Returns the
+    /// channel seq of the persisted Note, `None` when the append failed.
+    pub fn push_job_card(&mut self, text: &str) -> Option<u64> {
+        self.show_job_card(text);
+        self.persist_turn("shell", text, None, &[])
+    }
+
+    /// Draw a finished job's card without writing it anywhere: its
+    /// conversation was never saved, so there is no channel to own it.
+    pub fn show_job_card(&mut self, text: &str) {
+        self.messages
+            .push(ChatMsg::new(Role::Shell, text.to_string()));
+        self.scroll_back = 0;
     }
 }
 

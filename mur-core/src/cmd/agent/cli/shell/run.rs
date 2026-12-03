@@ -11,6 +11,7 @@ use tokio::io::AsyncReadExt;
 use tokio::sync::{mpsc, oneshot};
 
 use super::super::stream::StreamMsg;
+use super::spool::Spool;
 
 /// Cap on the `!command` block forwarded to the agent. Value unchanged from
 /// the buffered implementation; what changed is which end survives (§1.4).
@@ -347,12 +348,17 @@ fn end_of(status: std::process::ExitStatus) -> ShellEnd {
 /// has been forwarded by the time this returns, so the `ShellDone` the caller
 /// sends afterwards can never overtake output on the same ordered channel
 /// (D9).
+///
+/// When `spool` is `Some`, every forwarded chunk is mirrored into it first,
+/// so the file holds everything the card ever saw — including after the job
+/// is backgrounded and nobody is reading `tx`.
 pub async fn run(
     child: tokio::process::Child,
     pid: u32,
     gen_id: u64,
     tx: mpsc::Sender<StreamMsg>,
     cancel: oneshot::Receiver<()>,
+    mut spool: Option<Spool>,
 ) -> ShellEnd {
     let mut child = child;
     let stdout = child.stdout.take();
@@ -389,6 +395,9 @@ pub async fn run(
     loop {
         tokio::select! {
             Some(chunk) = out_rx.recv() => {
+                if let Some(s) = spool.as_mut() {
+                    s.write(&chunk);
+                }
                 if tx.send(StreamMsg::ShellOutput { gen_id, chunk }).await.is_err() {
                     break; // UI gone
                 }
@@ -423,14 +432,13 @@ pub async fn run(
     // drain is bounded — and when the bound is what stopped it, the card says
     // so instead of losing the tail in silence.
     let deadline = tokio::time::Instant::now() + DRAIN_GRACE;
-    if !drain(&mut out_rx, &tx, gen_id, deadline).await {
-        let _ = tx
-            .send(StreamMsg::ShellOutput {
-                gen_id,
-                // Chunks are joined verbatim; the note owns its line break.
-                chunk: format!("\n{DRAIN_INCOMPLETE_NOTE}"),
-            })
-            .await;
+    if !drain(&mut out_rx, &tx, gen_id, deadline, spool.as_mut()).await {
+        // Chunks are joined verbatim; the note owns its line break.
+        let chunk = format!("\n{DRAIN_INCOMPLETE_NOTE}");
+        if let Some(s) = spool.as_mut() {
+            s.write(&chunk);
+        }
+        let _ = tx.send(StreamMsg::ShellOutput { gen_id, chunk }).await;
     }
 
     if cancelled {
@@ -449,6 +457,7 @@ async fn drain(
     tx: &mpsc::Sender<StreamMsg>,
     gen_id: u64,
     deadline: tokio::time::Instant,
+    mut spool: Option<&mut Spool>,
 ) -> bool {
     let mut idle_turns = 0;
     loop {
@@ -467,6 +476,9 @@ async fn drain(
         };
         let Some(chunk) = next else { return true };
         idle_turns = 0;
+        if let Some(s) = spool.as_deref_mut() {
+            s.write(&chunk);
+        }
         if tx
             .send(StreamMsg::ShellOutput { gen_id, chunk })
             .await

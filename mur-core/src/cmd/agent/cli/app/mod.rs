@@ -73,6 +73,16 @@ pub struct HandoverRequest {
     pub _lock: Option<crate::cmd::agent::cli::login::LoginLock>,
 }
 
+/// The foreground `!cmd`, drawn in a live region under the transcript while
+/// it runs. It becomes one settled Shell card in `messages` when it ends.
+pub struct LiveShell {
+    pub cmd: String,
+    pub text: String,
+    pub started: std::time::Instant,
+    /// `false` for argv commands (`/deep-research`) that `Ctrl+B` must skip.
+    pub detachable: bool,
+}
+
 /// All mutable TUI state.
 pub struct App {
     pub home: PathBuf,
@@ -226,6 +236,17 @@ pub struct App {
     /// makes Ctrl-C end the shell rather than the agent turn (D3), and what
     /// keeps the spinner ticking for a shell-only command (§3.6).
     pub shell: super::shell::ShellState,
+    /// The foreground `!cmd`'s live output; `None` when nothing runs in front.
+    pub live_shell: Option<LiveShell>,
+    /// Background `!cmd &` jobs (cap, routing, per-channel queue).
+    pub jobs: super::shell::Jobs,
+    /// Bumped by `/new` and a channel switch, so a job knows which
+    /// conversation it started in.
+    pub session_epoch: u64,
+    /// Armed-at for the quit confirmation while background jobs run.
+    pub jobs_quit_armed_at: Option<std::time::Instant>,
+    /// Title for the full-screen overlay; `None` shows "transcript".
+    pub overlay_title: Option<String>,
     pub last_sent: Option<String>,
     /// #8 / proposal 3a: the user request whose tool approval auto-denied at
     /// timeout. A pre-execution timeout deny has NO side effects (the tool
@@ -480,6 +501,11 @@ impl App {
             last_ctrl_c_at: None,
             ctrl_c_hint: false,
             shell: Default::default(),
+            live_shell: None,
+            jobs: Default::default(),
+            session_epoch: 0,
+            jobs_quit_armed_at: None,
+            overlay_title: None,
             last_sent: None,
             expired_retry: None,
             pending_image: None,

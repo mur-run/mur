@@ -31,6 +31,11 @@ pub(super) fn request_quit(app: &mut App, tx: &mpsc::Sender<StreamMsg>) {
     if !review::keys::on_request_quit(app) {
         return;
     }
+    // Running jobs ask once. Their groups are killed by the teardown after
+    // the event loop returns (Drop on `Jobs` is the panic backstop).
+    if jobs_cmd::quit_needs_confirm(app) {
+        return;
+    }
     cancel_in_flight(app, tx);
     // Hard: the event loop is about to stop, so nothing is left to run the
     // escalation timer, and dropping the task would only `kill_on_drop` the
@@ -62,6 +67,11 @@ pub(super) fn handle_ctrl_c(app: &mut App, tx: &mpsc::Sender<StreamMsg>) {
         {
             app.last_ctrl_c_at = None;
             app.ctrl_c_hint = false;
+            // The double press is a quit too, so it asks about jobs the same
+            // way Ctrl+D does.
+            if jobs_cmd::quit_needs_confirm(app) {
+                return;
+            }
             app.should_quit = true;
         } else {
             app.last_ctrl_c_at = Some(std::time::Instant::now());

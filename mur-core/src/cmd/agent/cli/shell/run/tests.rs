@@ -11,7 +11,7 @@ async fn drive(cmd: &str) -> (String, ShellEnd) {
     let (tx, mut rx) = mpsc::channel(256);
     let (_c_tx, c_rx) = oneshot::channel();
     let (child, pid) = spawn(cmd, None).await.expect("spawn");
-    let end = run(child, pid, 1, tx, c_rx).await;
+    let end = run(child, pid, 1, tx, c_rx, None).await;
     let mut text = String::new();
     while let Ok(m) = rx.try_recv() {
         if let StreamMsg::ShellOutput { chunk, .. } = m {
@@ -27,7 +27,7 @@ async fn drive_sized(cmd: &str, size: Option<TermSize>) -> String {
     let (tx, mut rx) = mpsc::channel(256);
     let (_c_tx, c_rx) = oneshot::channel();
     let (child, pid) = spawn(cmd, size).await.expect("spawn");
-    run(child, pid, 1, tx, c_rx).await;
+    run(child, pid, 1, tx, c_rx, None).await;
     let mut text = String::new();
     while let Ok(m) = rx.try_recv() {
         if let StreamMsg::ShellOutput { chunk, .. } = m {
@@ -48,7 +48,7 @@ async fn drain_past_its_deadline_still_collects_pending_output() {
         let _ = out_tx.send("137 x 41\n".into()).await;
     });
     let (tx, mut rx) = tokio::sync::mpsc::channel(4);
-    let complete = drain(&mut out_rx, &tx, 1, tokio::time::Instant::now()).await;
+    let complete = drain(&mut out_rx, &tx, 1, tokio::time::Instant::now(), None).await;
     assert!(complete, "EOF was reached, so no incomplete note");
     match rx.try_recv() {
         Ok(StreamMsg::ShellOutput { chunk, .. }) => assert_eq!(chunk, "137 x 41\n"),
@@ -61,7 +61,7 @@ async fn drain_past_its_deadline_still_collects_pending_output() {
 async fn drain_gives_up_on_a_pipe_that_stays_open() {
     let (_held, mut out_rx) = tokio::sync::mpsc::channel::<String>(4);
     let (tx, _rx) = tokio::sync::mpsc::channel(4);
-    assert!(!drain(&mut out_rx, &tx, 1, tokio::time::Instant::now()).await);
+    assert!(!drain(&mut out_rx, &tx, 1, tokio::time::Instant::now(), None).await);
 }
 
 /// #2032: a supplied size reaches the child as `COLUMNS`/`LINES`.
@@ -166,7 +166,7 @@ async fn output_arrives_before_the_command_ends() {
     let (child, pid) = spawn("echo one; sleep 0.6; echo two", None)
         .await
         .expect("spawn");
-    let task = tokio::spawn(run(child, pid, 1, tx, c_rx));
+    let task = tokio::spawn(run(child, pid, 1, tx, c_rx, None));
     let first = tokio::time::timeout(Duration::from_secs(3), rx.recv())
         .await
         .expect("a chunk before the command finished")
@@ -191,7 +191,7 @@ async fn the_last_chunk_is_forwarded_before_run_returns() {
     let (tx, mut rx) = mpsc::channel(256);
     let (_c_tx, c_rx) = oneshot::channel();
     let (child, pid) = spawn("echo FINAL", None).await.expect("spawn");
-    let end = run(child, pid, 1, tx, c_rx).await;
+    let end = run(child, pid, 1, tx, c_rx, None).await;
     assert_eq!(end, ShellEnd::Exited(0));
     // `run` has returned: everything it will ever send is already queued,
     // so a `ShellDone` sent now cannot overtake it on this channel.
@@ -214,7 +214,7 @@ async fn argv_spawn_does_not_interpret_shell_syntax() {
     .expect("spawn argv");
     let (tx, mut rx) = mpsc::channel(16);
     let (_cancel_tx, cancel_rx) = oneshot::channel();
-    let end = run(child, pid, 1, tx, cancel_rx).await;
+    let end = run(child, pid, 1, tx, cancel_rx, None).await;
     assert_eq!(end, ShellEnd::Exited(0));
     let mut output = String::new();
     while let Ok(StreamMsg::ShellOutput { chunk, .. }) = rx.try_recv() {
@@ -233,7 +233,7 @@ async fn cancel_kills_the_group_promptly() {
     let (child, pid) = spawn("sleep 60 & echo $!; wait", None)
         .await
         .expect("spawn");
-    let task = tokio::spawn(run(child, pid, 1, tx, c_rx));
+    let task = tokio::spawn(run(child, pid, 1, tx, c_rx, None));
     let chunk = loop {
         match tokio::time::timeout(Duration::from_secs(5), rx.recv())
             .await
@@ -344,4 +344,22 @@ fn cap_tail_never_splits_a_character() {
                 .all(|c| c == '✓')
         );
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn run_mirrors_every_chunk_into_the_spool() {
+    let d = tempfile::tempdir().unwrap();
+    let spool = super::super::spool::Spool::create(d.path(), 9).unwrap();
+    let path = spool.path().to_path_buf();
+    let (child, pid) = spawn("printf 'one\\n'; printf 'two\\n' >&2", None)
+        .await
+        .unwrap();
+    let (tx, mut rx) = mpsc::channel(64);
+    let (_c, cr) = oneshot::channel();
+    let end = run(child, pid, 9, tx, cr, Some(spool)).await;
+    assert_eq!(end, ShellEnd::Exited(0));
+    while rx.try_recv().is_ok() {}
+    let text = std::fs::read_to_string(path).unwrap();
+    assert!(text.contains("one") && text.contains("two"), "{text}");
 }

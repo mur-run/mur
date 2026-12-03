@@ -145,7 +145,7 @@ pub(super) async fn handle(app: &mut App, args: &[String], tx: &mpsc::Sender<Str
     let (child, pid) = match shell::spawn_argv(&executable, &argv, &env_refs).await {
         Ok(value) => value,
         Err(error) => {
-            app.begin_shell(&display);
+            app.begin_shell_card(&display);
             app.finish_shell(&shell::ShellEnd::SpawnFailed(error.to_string()));
             return;
         }
@@ -156,12 +156,12 @@ pub(super) async fn handle(app: &mut App, args: &[String], tx: &mpsc::Sender<Str
         shell::signal_group(pid, shell::SIGKILL_NUM);
         return;
     };
-    app.begin_shell(&display);
+    app.begin_shell_card(&display);
 
     let tx = tx.clone();
     let home = app.home.clone();
     tokio::spawn(async move {
-        let end = shell::run(child, pid, gen_id, tx.clone(), cancel_rx).await;
+        let end = shell::run(child, pid, gen_id, tx.clone(), cancel_rx, None).await;
         if is_research && end == shell::ShellEnd::Cancelled {
             let _ = crate::cmd::fleet::control::cmd_fleet_stop(&home, DEFAULT_FLEET_NAME);
             mark_interrupted_stopped(&home, &run_id);
