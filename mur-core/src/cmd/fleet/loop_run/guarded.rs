@@ -596,71 +596,27 @@ async fn run_guarded_inner(
                 }
             }
         }
-        // #2082: the cost cap, not the operator, halted this iteration.
-        if out.status == mur_common::pipeline::PipelineStatus::Stopped
-            && !super::super::control::is_stopped(mur_home, name)
-            && meter.tripped()
-        {
+        // Stop / cost cap / failure: settle the job and leave BEFORE synthesis.
+        if let Some(halt) = super::guarded_steps::halted_iteration(
+            mur_home,
+            name,
+            &out,
+            &meter,
+            &mut metered,
+            projection,
+        ) {
             iteration += 1;
-            spent += iteration_cost(&meter, &mut metered);
-            let exit = JobExit::Finished(JobStatus::Canceled, meter.stop_reason());
+            spent += halt.cost;
             settle_iteration_exit(
                 mur_home,
                 name,
                 &opts.run_id,
                 active_job.as_mut(),
-                exit,
+                halt.exit,
                 spent,
                 &progress,
             );
-            break LoopStop::Budget;
-        }
-        if out.status == mur_common::pipeline::PipelineStatus::Stopped {
-            iteration += 1;
-            // Real usage only: a stopped iteration may have spent nothing,
-            // and charging it the full projection would overstate the bill.
-            spent += iteration_cost(&meter, &mut metered);
-            let exit = JobExit::Finished(
-                JobStatus::Canceled,
-                "stopped by `mur fleet stop`".to_string(),
-            );
-            settle_iteration_exit(
-                mur_home,
-                name,
-                &opts.run_id,
-                active_job.as_mut(),
-                exit,
-                spent,
-                &progress,
-            );
-            break LoopStop::Stopped;
-        }
-        if out.status == mur_common::pipeline::PipelineStatus::Failed {
-            iteration += 1;
-            // Account what the failed iteration actually burned — a failure
-            // that spent tokens must still show up against the budget.
-            let cost = iteration_cost(&meter, &mut metered);
-            spent += if out.tokens_used > 0 {
-                cost
-            } else {
-                projection
-            };
-            let error = out
-                .output_text
-                .clone()
-                .filter(|t| !t.trim().is_empty())
-                .unwrap_or_else(|| "iteration failed with no step output".to_string());
-            let exit = JobExit::Finished(JobStatus::Failed, error);
-            settle_iteration_exit(
-                mur_home,
-                name,
-                &opts.run_id,
-                active_job.as_mut(),
-                exit,
-                spent,
-                &progress,
-            );
-            break LoopStop::IterationFailed;
+            break halt.stop;
         }
         // Marker policies need an explicit router synthesis turn. Planning is
         // JSON-only, and delegated workers cannot speak for the router, so

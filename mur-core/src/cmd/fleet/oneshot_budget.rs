@@ -287,7 +287,9 @@ impl OneShotBudget {
     /// (#2082). The fleet loop calls this before every iteration: a
     /// commander's ceiling can tighten between iterations, and spend the
     /// meter never saw (a resumed run's, a usage-less iteration's projection)
-    /// still counts. A cap already reached trips at once.
+    /// still counts. A cap already reached trips at once. Tripping is
+    /// one-way: raising the cap later does NOT untrip the meter — a tripped
+    /// run has already broken `Budget`, so a looser ceiling cannot revive it.
     pub fn set_cap(&self, cap: f64, carried: f64) {
         let mut s = self.spend();
         s.cap = cap;

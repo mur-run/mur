@@ -202,10 +202,16 @@ pub fn report(mur_home: &Path, target: &Target) -> Result<LimitsReport> {
                     .iter()
                     .map(|(a, m)| format!("{a} ({m})"))
                     .collect();
-                rows[2].note = Some(format!(
+                // Appended, not overwritten: the free-fleet note above must
+                // survive an unknown-billing warning.
+                let unknown = format!(
                     "billing unknown for {} — treated as metered; mark a local model with `billing: local` in models.yaml",
                     who.join(", ")
-                ));
+                );
+                rows[2].note = Some(match rows[2].note.take() {
+                    Some(prev) => format!("{prev}; {unknown}"),
+                    None => unknown,
+                });
             }
             let mut stale = Vec::new();
             if let Some(lc) = &fleet.loop_cfg {
