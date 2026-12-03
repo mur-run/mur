@@ -55,7 +55,7 @@ fn pass(mur_home: &std::path::Path) -> Duration {
             ),
             Status::Undetermined => tracing::info!(
                 agent = %r.agent, run = %r.run, %error,
-                "shared sweep: kept run, age unknown"
+                "shared sweep: kept, not swept"
             ),
         }
     }

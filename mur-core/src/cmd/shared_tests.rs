@@ -116,8 +116,8 @@ fn a_shorter_window_catches_more() {
     assert_eq!(sweep(h.path(), DAY, true, None).len(), 1);
 }
 
-/// Loose files and symlinks at the run level are not runs: left alone, and a
-/// symlink is never followed (it could aim the deletion anywhere).
+/// Loose files and symlinks at the run level are not runs: reported but left
+/// alone, and a symlink is never followed (it could aim the deletion anywhere).
 #[cfg(unix)]
 #[test]
 fn symlinks_and_loose_files_are_never_followed_or_deleted() {
@@ -140,7 +140,11 @@ fn symlinks_and_loose_files_are_never_followed_or_deleted() {
     )
     .unwrap();
 
-    assert!(sweep(h.path(), RETENTION, false, None).is_empty());
+    // Reported as kept-and-unswept, never deleted, never followed. The
+    // symlinked agent dir (`evil`) is not an agent dir at all: no row.
+    let rows = sweep(h.path(), RETENTION, false, None);
+    assert_eq!(names(&rows), ["pm/link-run", "pm/loose.md"]);
+    assert!(rows.iter().all(|r| r.status == Status::Undetermined));
     assert!(outside.join("precious").exists());
     assert!(agent.join("loose.md").exists());
 }
@@ -207,7 +211,7 @@ fn an_unreadable_run_is_kept_and_reported() {
     print_table(&mut out, &sweep(h.path(), RETENTION, true, None), RETENTION).unwrap();
     let out = String::from_utf8(out).unwrap();
     assert!(out.contains("No shared runs idle"), "{out}");
-    assert!(out.contains("Kept, age unknown: pm/r"), "{out}");
+    assert!(out.contains("Kept, not swept: pm/r"), "{out}");
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
 }
 
@@ -290,4 +294,22 @@ fn prune_subcommand_parses() {
     assert_eq!(older_than.as_deref(), Some("1d"));
     assert!(dry_run && !json);
     assert_eq!(agent.as_deref(), Some("pm"));
+}
+
+/// A file written straight into `shared/<agent>/` belongs to no run, so it
+/// can never age out. It is reported (never deleted) so it is not invisible.
+#[test]
+fn a_loose_file_under_the_agent_dir_is_reported_and_kept() {
+    let h = home();
+    let dir = mur_common::paths::agent_shared_dir(h.path(), "pm");
+    std::fs::create_dir_all(&dir).unwrap();
+    let loose = dir.join("report.md");
+    std::fs::write(&loose, "x").unwrap();
+    age(&loose, 30 * DAY);
+
+    let rows = sweep(h.path(), RETENTION, false, None);
+    assert_eq!(names(&rows), ["pm/report.md"]);
+    assert_eq!(rows[0].status, Status::Undetermined);
+    assert!(rows[0].error.as_deref().unwrap().contains("run directory"));
+    assert!(loose.exists(), "a loose file is never deleted");
 }

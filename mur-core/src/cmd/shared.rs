@@ -207,8 +207,39 @@ pub(crate) fn sweep_at(
             };
             rows.push(row(Some(idle.as_secs()), status, error));
         }
+        // Anything directly in `shared/<agent>/` that is not a run directory
+        // (a loose file, or a symlink) has no run to age out. It is never
+        // deleted, but reporting it keeps it from being invisible forever.
+        for entry in loose_entries(&agent_dir) {
+            let Some(name) = entry.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            rows.push(Row {
+                agent: agent_name.to_string(),
+                run: name.to_string(),
+                path: entry.clone(),
+                idle_secs: None,
+                status: Status::Undetermined,
+                error: Some("not inside a run directory; never swept".to_string()),
+            });
+        }
     }
     rows
+}
+
+/// Entries directly inside `dir` that are not real directories (files and
+/// symlinks), sorted. The complement of [`subdirs`].
+fn loose_entries(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut v: Vec<PathBuf> = entries
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| !t.is_dir()))
+        .map(|e| e.path())
+        .collect();
+    v.sort();
+    v
 }
 
 /// Real (non-symlink) directories directly inside `dir`, sorted. A symlink is
@@ -270,8 +301,7 @@ fn print_table(out: &mut dyn Write, rows: &[Row], retention: Duration) -> Result
             Status::Failed => format!("FAILED ({})", r.error.as_deref().unwrap_or("unknown")),
             Status::Undetermined => {
                 let why = r.error.as_deref().unwrap_or("unknown");
-                writeln!(out, "Kept, age unknown: {}/{} ({why})", r.agent, r.run)
-                    .context("write")?;
+                writeln!(out, "Kept, not swept: {}/{} ({why})", r.agent, r.run).context("write")?;
                 continue;
             }
         };
