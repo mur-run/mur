@@ -459,7 +459,8 @@ pub async fn build_provider_runner(
                 profile.inner.name.clone(),
                 &tools,
             )
-            .with_shadowed(shadowed_mcp),
+            .with_shadowed(shadowed_mcp)
+            .with_status_file(agent_home.join(mur_common::agent::MCP_STATUS_FILE)),
         )
     });
 

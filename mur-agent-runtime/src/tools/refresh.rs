@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use mur_common::agent::{McpServerEntry, ToolRule};
+use mur_common::agent::{McpServerEntry, McpServerStatus, McpStatus, ToolRule};
 use mur_common::mcp_naming::sanitize_server;
 
 use super::ToolExecutor;
@@ -84,6 +84,9 @@ pub struct McpRefresh {
     /// MCP wire names a built-in replaced at boot (`parallel_jobs`, #2379); a
     /// re-list must not bring them back beside it.
     shadowed: HashSet<String>,
+    /// `mcp_status.json`, rewritten for every server a reload re-lists (#2674).
+    /// `None` records nothing.
+    status_file: Option<std::path::PathBuf>,
 }
 
 impl McpRefresh {
@@ -112,7 +115,16 @@ impl McpRefresh {
             }),
             list_timeout: None,
             shadowed: HashSet::new(),
+            status_file: None,
         }
+    }
+
+    /// Keep `path` (`mur_common::agent::MCP_STATUS_FILE`) in step with every
+    /// re-list, so `mur agent doctor` and the Hub see the live server set
+    /// rather than the boot-time one (#2674).
+    pub fn with_status_file(mut self, path: std::path::PathBuf) -> Self {
+        self.status_file = Some(path);
+        self
     }
 
     /// Keep `names` out of every re-listed tool set.
@@ -150,6 +162,7 @@ impl McpRefresh {
         let mut out = Refreshed::default();
         let relisted = !changed.is_empty();
         let mut tools: Vec<Arc<dyn ToolExecutor>> = current.to_vec();
+        let mut outcomes: Vec<McpServerStatus> = Vec::new();
         for (server, entry) in changed {
             let previous = state.listed.get(&server).cloned();
             let bound = self.list_timeout.unwrap_or_else(|| {
@@ -169,6 +182,11 @@ impl McpRefresh {
             match listing {
                 Ok(listed_tools) => {
                     let listed_tools = crate::mcp::serena::admit_tools(entry.kind, listed_tools);
+                    outcomes.push(McpServerStatus {
+                        name: server.clone(),
+                        tools: listed_tools.len(),
+                        error: None,
+                    });
                     let fresh = server_executors(
                         &ListedServer::of(&entry),
                         listed_tools,
@@ -191,6 +209,11 @@ impl McpRefresh {
                 }
                 Err(e) => {
                     tracing::warn!(server = %server, "re-list after MCP reload failed: {e:#}");
+                    outcomes.push(McpServerStatus {
+                        name: server.clone(),
+                        tools: 0,
+                        error: Some(format!("{e:#}")),
+                    });
                     out.notices.push(format!(
                         "MCP `{server}` new config failed to start: {e:#}. Its tools fail \
                          until profile.yaml is fixed or the agent restarts."
@@ -211,6 +234,9 @@ impl McpRefresh {
         }
         if relisted {
             out.tools = Some(tools);
+            if let Some(path) = &self.status_file {
+                self.record_status(path, outcomes);
+            }
         }
 
         let mut servers: Vec<String> = state.listed.keys().cloned().collect();
@@ -224,6 +250,29 @@ impl McpRefresh {
         }
         state.said = standing.into_iter().map(|n| n.text).collect();
         out
+    }
+}
+
+impl McpRefresh {
+    /// Best-effort: fold this reload's per-server `outcomes` into the status
+    /// file boot wrote, keeping the entries of servers it did not re-list. A
+    /// failed write only costs `doctor` freshness, so it is logged.
+    fn record_status(&self, path: &std::path::Path, outcomes: Vec<McpServerStatus>) {
+        let mut servers = McpStatus::load(path).map(|s| s.servers).unwrap_or_default();
+        for o in outcomes {
+            match servers.iter_mut().find(|s| s.name == o.name) {
+                Some(slot) => *slot = o,
+                None => servers.push(o),
+            }
+        }
+        servers.retain(|s| self.pool.servers().any(|p| p == s.name));
+        let status = McpStatus {
+            pid: std::process::id(),
+            servers,
+        };
+        if let Err(e) = status.save(path) {
+            tracing::warn!(path = %path.display(), "could not record MCP status: {e}");
+        }
     }
 }
 

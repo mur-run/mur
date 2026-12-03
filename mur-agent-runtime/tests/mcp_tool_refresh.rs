@@ -411,3 +411,57 @@ async fn an_artifact_reply_keeps_the_mcp_notice() {
     assert!(text.contains("MCP `mock` reloaded: added `snap`"), "{text}");
     r.pool.shutdown().await;
 }
+
+/// #2674: `mcp_status.json` was written only at boot, so after a hot reload
+/// `mur agent doctor` kept reporting the boot-time state.
+#[tokio::test]
+async fn a_reload_rewrites_mcp_status_json() {
+    use mur_common::agent::{MCP_STATUS_FILE, McpStatus};
+    let dir = tempfile::tempdir().unwrap();
+    let status_path = dir.path().join(MCP_STATUS_FILE);
+
+    let boot = mock(&[]);
+    let pool = McpPool::new(vec![boot.clone()], SandboxPolicy::default(), None, None);
+    let served = Arc::new(Mutex::new(boot.clone()));
+    let source = served.clone();
+    pool.attach_live(Box::new(move |name| {
+        let e = source.lock().unwrap().clone();
+        (e.name == name).then_some(e)
+    }));
+    let backend = McpBackend {
+        pool: pool.clone(),
+        session_cwd: None,
+        status_file: Some(status_path.clone()),
+    };
+    let (_, map) = build_tools(None, None, None, None, &[boot], &[], backend).await;
+    let tools: Vec<_> = map.into_values().collect();
+    let refresh = McpRefresh::new(pool.clone(), None, "bob".into(), &tools)
+        .with_status_file(status_path.clone());
+
+    let boot_status = McpStatus::load(&status_path).expect("boot status written");
+    assert_eq!(boot_status.servers.len(), 1);
+    assert_eq!(boot_status.servers[0].tools, 2);
+
+    // A reload that adds a tool is reflected in the file.
+    *served.lock().unwrap() = mock(&["--extra-tool", "snap"]);
+    let out = refresh.refresh(&tools, &[], quiet).await;
+    let tools = out.tools.expect("re-listed");
+    let status = McpStatus::load(&status_path).expect("status rewritten");
+    assert_eq!(status.servers.len(), 1);
+    assert_eq!(status.servers[0].name, "mock");
+    assert_eq!(status.servers[0].tools, 3, "{status:?}");
+    assert!(status.servers[0].error.is_none());
+
+    // A reload onto an entry that cannot start is recorded as a failure.
+    *served.lock().unwrap() = McpServerEntry {
+        name: "mock".into(),
+        command: "/definitely/not/a/real/mcp-binary".into(),
+        ..Default::default()
+    };
+    let _ = refresh.refresh(&tools, &[], quiet).await;
+    let status = McpStatus::load(&status_path).expect("status rewritten");
+    assert_eq!(status.servers[0].tools, 0);
+    assert!(status.servers[0].error.is_some(), "{status:?}");
+    assert_eq!(status.failed().count(), 1);
+    pool.shutdown().await;
+}
