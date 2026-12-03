@@ -162,6 +162,11 @@ fn identity(store: &impl StateKeyStore) -> Result<age::x25519::Identity> {
     let encoded = match store.get(STATE_KEY_ACCOUNT)? {
         Some(value) => value,
         None => {
+            // age 0.13 deprecates X25519 generation in favour of the
+            // post-quantum `age::pq` identity. Stay on X25519 here: the
+            // Keychain entry and every existing state file are X25519, and
+            // `identity()` parses this string back as `x25519::Identity`.
+            #[allow(deprecated)]
             let created = age::x25519::Identity::generate();
             let encoded = created.to_string();
             store.set(STATE_KEY_ACCOUNT, encoded.expose_secret())?;
@@ -391,5 +396,25 @@ mod tests {
             ) & 0o777,
             0o600
         );
+    }
+
+    /// Ciphertext written by `age` 0.11.3 (throwaway key, protects nothing)
+    /// must still decrypt after the 0.13 upgrade. Same fixture as
+    /// `mur-common`'s `age_compat_tests`.
+    #[test]
+    fn decrypts_state_written_by_age_0_11() {
+        const IDENTITY: &str =
+            "AGE-SECRET-KEY-12GCTMTRTF7PSDVTWZVAR5MMXGHTX77TNH4TLCSFAT86JA32ZHSAQEP2QGY";
+        const HEX: &str = "6167652d656e6372797074696f6e2e6f72672f76310a2d3e20583235353139204861385471506a79716245447a68634b393947745236576f576971714a6f656a7739614161794f625752450a36596834545a6838435032532f475547304e662f72485a7a734d7545304c5534337832665730664649556f0a2d3e2076435e2c2d677265617365203c520a54635741702b66335762494432316a664a42316a6b6c65527350617070506557675a33617a4e6972777941772f47335638510a2d2d2d204c6c6c662b756b4d333362634b6f3547496f4d5879517358637a504176617a394b306e6d326c78437351670ad31900fee6f298e2bce8b8cb60042b4e7a94d5b2b20b2cb3282390f82f6f8deab55a0505c4456dee88f5da6e5db085603848ea";
+        let bytes: Vec<u8> = (0..HEX.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&HEX[i..i + 2], 16).unwrap())
+            .collect();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json.age");
+        std::fs::write(&path, bytes).unwrap();
+        let store = MemoryStore::default();
+        store.set(STATE_KEY_ACCOUNT, IDENTITY).unwrap();
+        assert_eq!(read_state(&path, &store).unwrap(), b"written-by-age-0.11");
     }
 }
