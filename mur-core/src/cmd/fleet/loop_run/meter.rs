@@ -72,18 +72,18 @@ pub(super) fn iteration_halt(
 }
 
 /// What one iteration is charged. Usage reported by either the member turns or
-/// the router's synthesis turn means `metered` is real and is charged as is —
+/// the router's synthesis turn means `metered_cost` is real and is charged as is —
 /// including 0.0 for a subscription or local turn. A 0-token result (older
 /// runtime, stub, reply without usage) is charged the `projection`, so the
 /// budget guard never silently under-counts.
 pub(super) fn settle_iteration(
     member_tokens: u64,
     synthesis_tokens: u64,
-    metered: f64,
+    metered_cost: f64,
     projection: f64,
 ) -> f64 {
     if member_tokens.saturating_add(synthesis_tokens) > 0 {
-        metered
+        metered_cost
     } else {
         projection
     }
