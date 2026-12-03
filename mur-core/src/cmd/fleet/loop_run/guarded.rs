@@ -1,6 +1,6 @@
 use std::ops::ControlFlow;
 
-use super::guarded_steps::{commander_gate, finish_run};
+use super::guarded_steps::{JobExit, commander_gate, finish_run, settle_iteration_exit};
 use super::meter::iteration_cost;
 use super::pause::refuse_pause;
 use super::preflight::{SpendPlan, spend_plan};
@@ -342,21 +342,37 @@ async fn run_guarded_inner(
         ) {
             break stop;
         }
-        // Budget guard: stop before an iteration we can't afford. `spent` is the
-        // REAL cost so far; the forward estimate is the observed average once we
-        // have data (so the loop uses the true budget instead of halting on an
-        // inflated projection), falling back to the projection for iteration 1.
-        let next_cost = if iteration > 0 {
-            spent / iteration as f64
-        } else {
-            projection
-        };
         let effective_budget = match (budget, commander_ceiling) {
             (Some(l), Some(c)) => Some(l.min(c)),
             (None, Some(c)) => Some(c),
             (l, None) => l,
         };
-        if budget_exceeded(spent, next_cost, effective_budget) {
+        // #2082: hold this iteration to the cap on ACTUAL spend. The DAG polls
+        // the meter, so a cap reached mid-iteration starts no further step and
+        // cancels the in-flight turns. A cap already reached stops here.
+        if super::meter::arm(&meter, effective_budget, spent, metered) {
+            break LoopStop::Budget;
+        }
+        // Budget guard: stop before an iteration we can't afford. Once real
+        // data exists the forward estimate is the observed average. Before it
+        // (#2082) the projection is a guess — calibrated on one fleet, linear
+        // in members — so it only warns: the armed meter now enforces the cap
+        // on what iteration 1 really spends.
+        if iteration == 0 {
+            if let Some(cap) = effective_budget
+                && budget_exceeded(spent, projection, Some(cap))
+            {
+                println!(
+                    "  ⚠ iteration 1 is projected at ${projection:.2} \
+                     ({} members x {} est. tokens each, at the dearest metered rate) \
+                     against cost_usd ${cap:.2} (${spent:.2} already spent) — running anyway; \
+                     the cap is enforced on actual spend and stops the iteration when reached. \
+                     Raise cost_usd in fleet.yaml `limits:` if it trips too early",
+                    fleet.members.len(),
+                    super::EST_TOKENS_PER_MEMBER_ITERATION,
+                );
+            }
+        } else if budget_exceeded(spent, spent / iteration as f64, effective_budget) {
             break LoopStop::Budget;
         }
         println!("── fleet '{}' iteration {} ──", name, iteration + 1);
@@ -505,7 +521,11 @@ async fn run_guarded_inner(
             // only when the checkpoint could carry this iteration's plan; a
             // procedure over the cap makes the pause refused, not the run
             // unresumable (design §4).
-            halt: pausable.then(|| super::super::control::halt_signal(mur_home, name, &run_id)),
+            // #2082: the cost cap reaches into the iteration by the same route.
+            halt: Some(super::meter::iteration_halt(
+                pausable.then(|| super::super::control::halt_signal(mur_home, name, &run_id)),
+                &meter,
+            )),
             deadline_at: Some(start.deadline_at(bounds.deadline)),
             needs: fleet.needs.clone(),
             // Same directory the routing note names: each delegate opens a
@@ -532,6 +552,7 @@ async fn run_guarded_inner(
         // another paid call the operator just asked not to make.
         if out.status == mur_common::pipeline::PipelineStatus::Stopped
             && !super::super::control::is_stopped(mur_home, name)
+            && !meter.tripped()
             && super::super::control::is_paused(mur_home, name, &run_id)
         {
             // A pause, not a stop: the iteration is unfinished and will be
@@ -539,17 +560,16 @@ async fn run_guarded_inner(
             // `Running` under its per-iteration run id, and real burn is still
             // charged (design §5.2). Synthesis is skipped for the same reason
             // as on a stop.
-            if let Some(job) = active_job.as_mut() {
-                job.run_id = Some(opts.run_id.clone());
-                let _ = super::super::jobs::save_job(mur_home, name, job);
-            }
             spent += iteration_cost(&meter, &mut metered);
-            {
-                let mut g = lock_progress(&progress);
-                g.spend_usd = spent;
-                g.save(mur_home, name);
-                println!("{}", crate::cmd::fleet::progress::iteration_paused_line(&g));
-            }
+            settle_iteration_exit(
+                mur_home,
+                name,
+                &opts.run_id,
+                active_job.as_mut(),
+                JobExit::Paused,
+                spent,
+                &progress,
+            );
             let snap = pause::PauseSnapshot {
                 mur_home,
                 fleet: &fleet,
@@ -576,55 +596,27 @@ async fn run_guarded_inner(
                 }
             }
         }
-        if out.status == mur_common::pipeline::PipelineStatus::Stopped {
+        // Stop / cost cap / failure: settle the job and leave BEFORE synthesis.
+        if let Some(halt) = super::guarded_steps::halted_iteration(
+            mur_home,
+            name,
+            &out,
+            &meter,
+            &mut metered,
+            projection,
+        ) {
             iteration += 1;
-            if let Some(job) = active_job.as_mut() {
-                job.run_id = Some(opts.run_id.clone());
-                job.finished_at = Some(chrono::Utc::now().to_rfc3339());
-                job.status = JobStatus::Canceled;
-                job.error = Some("stopped by `mur fleet stop`".to_string());
-                let _ = super::super::jobs::save_job(mur_home, name, job);
-            }
-            // Real usage only: a stopped iteration may have spent nothing,
-            // and charging it the full projection would overstate the bill.
-            spent += iteration_cost(&meter, &mut metered);
-            {
-                let mut g = lock_progress(&progress);
-                g.spend_usd = spent;
-                g.save(mur_home, name);
-                println!("{}", iteration_summary_line(&g));
-            }
-            break LoopStop::Stopped;
-        }
-        if out.status == mur_common::pipeline::PipelineStatus::Failed {
-            iteration += 1;
-            if let Some(job) = active_job.as_mut() {
-                job.run_id = Some(opts.run_id.clone());
-                job.finished_at = Some(chrono::Utc::now().to_rfc3339());
-                job.status = JobStatus::Failed;
-                job.error = Some(
-                    out.output_text
-                        .clone()
-                        .filter(|t| !t.trim().is_empty())
-                        .unwrap_or_else(|| "iteration failed with no step output".to_string()),
-                );
-                let _ = super::super::jobs::save_job(mur_home, name, job);
-            }
-            // Account what the failed iteration actually burned — a failure
-            // that spent tokens must still show up against the budget.
-            let cost = iteration_cost(&meter, &mut metered);
-            spent += if out.tokens_used > 0 {
-                cost
-            } else {
-                projection
-            };
-            {
-                let mut g = lock_progress(&progress);
-                g.spend_usd = spent;
-                g.save(mur_home, name);
-                println!("{}", iteration_summary_line(&g));
-            }
-            break LoopStop::IterationFailed;
+            spent += halt.cost;
+            settle_iteration_exit(
+                mur_home,
+                name,
+                &opts.run_id,
+                active_job.as_mut(),
+                halt.exit,
+                spent,
+                &progress,
+            );
+            break halt.stop;
         }
         // Marker policies need an explicit router synthesis turn. Planning is
         // JSON-only, and delegated workers cannot speak for the router, so

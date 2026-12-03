@@ -39,8 +39,8 @@
 //! bill. The guard is armed whenever a positive cap is set, even on a fleet
 //! whose primaries are all free. Its billability cannot be judged in advance,
 //! because a fallback chain or routing can hand any turn to a metered model.
-//! Unlike the loop's projection ([`super::loop_run::budget_for`]), counting
-//! actual shares cannot stop a run on money nobody is paying.
+//! Counting actual shares cannot stop a run on money nobody is paying; the
+//! fleet loop holds its cap the same way (#2082).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
@@ -70,6 +70,12 @@ pub struct AgentBilling {
 #[derive(Default)]
 struct Spend {
     usd: f64,
+    /// The cap the total is held to; `INFINITY` for a meter with none.
+    cap: f64,
+    /// Spend from before this meter existed (a resumed loop's earlier
+    /// iterations, or an iteration charged its projection), counted toward
+    /// the cap but never reported as this meter's own.
+    carried: f64,
     /// Models already warned about as priced at the flat fallback rate.
     guessed: HashSet<String>,
 }
@@ -84,7 +90,6 @@ enum Resolved<'a> {
 
 /// The live cost guard of one one-shot run.
 pub struct OneShotBudget {
-    cap: f64,
     /// The rates a model `models.yaml` gives no rate for is priced at.
     fallback: ModelEntry,
     agents: HashMap<String, AgentBilling>,
@@ -107,8 +112,8 @@ impl OneShotBudget {
     /// uncounted (#2083 re-review).
     pub fn for_fleet(mur_home: &Path, fleet: &Fleet, cost_usd: Option<f64>) -> Option<Arc<Self>> {
         let cap = cost_usd.filter(|&c| c > 0.0)?;
-        let mut budget = Self::meter(mur_home, fleet);
-        budget.cap = cap;
+        let budget = Self::meter(mur_home, fleet);
+        budget.set_cap(cap, 0.0);
         println!(
             "  bounds: cost_usd ${cap:.2} — enforced on actual spend, each billable turn \
              at its model's input/output rates"
@@ -157,12 +162,14 @@ impl OneShotBudget {
         models: BTreeMap<String, ModelEntry>,
     ) -> Self {
         Self {
-            cap,
             fallback: flat_rate(fallback_per_1k),
             agents,
             models,
             router,
-            spend: Mutex::new(Spend::default()),
+            spend: Mutex::new(Spend {
+                cap,
+                ..Spend::default()
+            }),
             tripped: AtomicBool::new(false),
             pinned: false,
             warn: true,
@@ -272,13 +279,32 @@ impl OneShotBudget {
             .sum();
         let mut s = self.spend();
         s.usd += cost;
-        if s.usd >= self.cap && !self.tripped.swap(true, Ordering::SeqCst) {
+        self.trip_if_reached(&s);
+        cost
+    }
+
+    /// Hold the total to `cap`, counting `carried` already spent toward it
+    /// (#2082). The fleet loop calls this before every iteration: a
+    /// commander's ceiling can tighten between iterations, and spend the
+    /// meter never saw (a resumed run's, a usage-less iteration's projection)
+    /// still counts. A cap already reached trips at once. Tripping is
+    /// one-way: raising the cap later does NOT untrip the meter — a tripped
+    /// run has already broken `Budget`, so a looser ceiling cannot revive it.
+    pub fn set_cap(&self, cap: f64, carried: f64) {
+        let mut s = self.spend();
+        s.cap = cap;
+        s.carried = carried.max(0.0);
+        self.trip_if_reached(&s);
+    }
+
+    fn trip_if_reached(&self, s: &Spend) {
+        let total = s.carried + s.usd;
+        if total >= s.cap && !self.tripped.swap(true, Ordering::SeqCst) {
             eprintln!(
-                "\n⏹ cost_usd reached: ${:.2} spent of ${:.2} — no further steps start.",
-                s.usd, self.cap
+                "\n⏹ cost_usd reached: ${total:.2} spent of ${:.2} — no further steps start.",
+                s.cap
             );
         }
-        cost
     }
 
     /// What one answering model's share of a turn cost.
@@ -395,10 +421,11 @@ impl OneShotBudget {
 
     /// The job's error text when the budget, not the operator, stopped it.
     pub fn stop_reason(&self) -> String {
+        let s = self.spend();
         format!(
             "{BUDGET_STOP_REASON} (${:.2} spent of ${:.2})",
-            self.spent_usd(),
-            self.cap
+            s.carried + s.usd,
+            s.cap
         )
     }
 }

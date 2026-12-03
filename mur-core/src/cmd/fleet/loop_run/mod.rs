@@ -90,7 +90,8 @@ pub enum LoopStop {
     Deadline,
     /// No agent-authored channel event for the stuck window (spec §3.5).
     Stuck,
-    /// Projected cumulative cost would exceed the fleet's budget.
+    /// Actual spend reached the fleet's cost cap (mid-iteration, #2082), or
+    /// the observed per-iteration average says the next one would cross it.
     Budget,
     /// Kill-switch engaged via `mur fleet stop`.
     Stopped,
@@ -132,8 +133,7 @@ pub struct FleetBounds {
     pub deadline: Duration,
     pub deadline_source: mur_common::limits::Source,
     pub stuck: mur_common::limits::Stuck,
-    /// The configured cost cap, before `budget_for` decides whether the
-    /// fleet can spend at all.
+    /// The configured cost cap.
     pub cost_usd: Option<f64>,
     /// The full resolution this was derived from, kept so a consumer that
     /// needs the budget as a whole (pre-dispatch triage) sees exactly what
@@ -339,17 +339,6 @@ fn iteration_goal(
     } else {
         Ok((standing_goal.to_string(), None))
     }
-}
-
-/// The budget the guard enforces: the configured one for a fleet that can
-/// spend, none for a fleet that cannot (spec D4). Enforcing a dollar ceiling
-/// on local models stopped real runs on a projection of money nobody was
-/// paying — the failure mode this exists to remove.
-pub(in crate::cmd::fleet) fn budget_for(
-    fleet_budget: Option<f64>,
-    billing: &super::billing::FleetBilling,
-) -> Option<f64> {
-    if billing.billable { fleet_budget } else { None }
 }
 
 /// The one line a billable fleet running on a deadline alone must see (spec
@@ -625,12 +614,17 @@ pub async fn cmd_fleet_run_loop(
 mod blocked_cost_tests;
 #[cfg(test)]
 mod bounds_tests;
+// Fake agents bind unix sockets; the whole module is unix-only.
+#[cfg(all(test, unix))]
+mod budget_stop_tests;
 #[cfg(test)]
 mod commander_queue_tests;
 #[cfg(test)]
 mod consult_tests;
 #[cfg(test)]
 mod cost_tests;
+#[cfg(test)]
+mod meter_tests;
 #[cfg(test)]
 mod outcome_tests;
 #[cfg(test)]

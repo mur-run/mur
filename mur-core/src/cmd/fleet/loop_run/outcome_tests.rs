@@ -275,20 +275,3 @@ fn a_billable_fleet_without_a_cap_is_told_so() {
             .contains("iteration cap")
     );
 }
-
-#[test]
-fn a_budget_applies_only_to_a_fleet_that_can_spend() {
-    use super::super::billing::FleetBilling;
-    let local = FleetBilling {
-        billable: false,
-        unknown: vec![],
-    };
-    let billed = FleetBilling {
-        billable: true,
-        unknown: vec![],
-    };
-    assert_eq!(budget_for(Some(5.0), &billed), Some(5.0));
-    assert_eq!(budget_for(Some(5.0), &local), None);
-    assert_eq!(budget_for(None, &billed), None);
-    assert_eq!(budget_for(None, &local), None);
-}

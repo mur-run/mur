@@ -125,3 +125,108 @@ pub(super) async fn finish_run(
         );
     }
 }
+
+/// How an iteration that leaves the loop early settles its active job.
+pub(super) enum JobExit {
+    /// Paused: the job stays `Running` and will be re-entered on resume.
+    Paused,
+    /// Terminal: the job is finished with this status and error.
+    Finished(JobStatus, String),
+}
+
+/// Shared bookkeeping for every early iteration exit (pause, cost cap,
+/// kill-switch, failure): settle the active job, record the new spend total,
+/// and print the progress line for that exit.
+pub(super) fn settle_iteration_exit(
+    mur_home: &Path,
+    name: &str,
+    job_run_id: &str,
+    active_job: Option<&mut Job>,
+    exit: JobExit,
+    spent: f64,
+    progress: &Mutex<RunProgress>,
+) {
+    let paused = matches!(exit, JobExit::Paused);
+    if let Some(job) = active_job {
+        job.run_id = Some(job_run_id.to_string());
+        if let JobExit::Finished(status, error) = exit {
+            job.finished_at = Some(chrono::Utc::now().to_rfc3339());
+            job.status = status;
+            job.error = Some(error);
+        }
+        let _ = super::super::jobs::save_job(mur_home, name, job);
+    }
+    let mut g = lock_progress(progress);
+    g.spend_usd = spent;
+    g.save(mur_home, name);
+    if paused {
+        println!("{}", crate::cmd::fleet::progress::iteration_paused_line(&g));
+    } else {
+        println!("{}", iteration_summary_line(&g));
+    }
+}
+
+/// How a halted iteration leaves the loop: the job's exit, what it burned,
+/// and the loop's stop reason.
+pub(super) struct HaltedIteration {
+    pub exit: JobExit,
+    pub cost: f64,
+    pub stop: LoopStop,
+}
+
+/// Classify an iteration that must not reach synthesis (a pause is handled
+/// by the caller first). Precedence: operator stop > cost cap (#2082) >
+/// failure. `None` means the iteration completed and synthesis may run.
+pub(super) fn halted_iteration(
+    mur_home: &Path,
+    name: &str,
+    out: &mur_common::pipeline::PipelineOutput,
+    meter: &crate::cmd::fleet::oneshot_budget::OneShotBudget,
+    metered: &mut f64,
+    projection: f64,
+) -> Option<HaltedIteration> {
+    use super::meter::iteration_cost;
+    use mur_common::pipeline::PipelineStatus;
+    match out.status {
+        // #2082: the cost cap, not the operator, halted this iteration.
+        PipelineStatus::Stopped
+            if !super::super::control::is_stopped(mur_home, name) && meter.tripped() =>
+        {
+            Some(HaltedIteration {
+                cost: iteration_cost(meter, metered),
+                exit: JobExit::Finished(JobStatus::Canceled, meter.stop_reason()),
+                stop: LoopStop::Budget,
+            })
+        }
+        // Real usage only: a stopped iteration may have spent nothing, and
+        // charging it the full projection would overstate the bill.
+        PipelineStatus::Stopped => Some(HaltedIteration {
+            cost: iteration_cost(meter, metered),
+            exit: JobExit::Finished(
+                JobStatus::Canceled,
+                "stopped by `mur fleet stop`".to_string(),
+            ),
+            stop: LoopStop::Stopped,
+        }),
+        // A failure that spent tokens must still show up against the
+        // budget; one that reported none is charged the projection.
+        PipelineStatus::Failed => {
+            let cost = iteration_cost(meter, metered);
+            let error = out
+                .output_text
+                .clone()
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or_else(|| "iteration failed with no step output".to_string());
+            Some(HaltedIteration {
+                cost: if out.tokens_used > 0 {
+                    cost
+                } else {
+                    projection
+                },
+                exit: JobExit::Finished(JobStatus::Failed, error),
+                stop: LoopStop::IterationFailed,
+            })
+        }
+        _ => None,
+    }
+}

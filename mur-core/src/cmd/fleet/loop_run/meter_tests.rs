@@ -1,0 +1,172 @@
+//! #2082: the loop meter holds `cost_usd` during an iteration, on actual
+//! spend, instead of the pre-iteration projection deciding alone.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+
+use mur_common::model::{BillingMode, ModelEntry};
+
+use super::meter::{arm, iteration_halt};
+use crate::cmd::fleet::oneshot_budget::{AgentBilling, BUDGET_STOP_REASON, OneShotBudget};
+use crate::executor::dag::{HaltReason, HaltSignal, StepEvent, StepEventKind, TokenUsage};
+
+/// An uncapped loop meter: `api` bills at the $1/1k fallback.
+fn meter() -> Arc<OneShotBudget> {
+    let agents = HashMap::from([(
+        "api".to_string(),
+        AgentBilling {
+            bills: true,
+            model_ref: Some("unpriced".into()),
+        },
+    )]);
+    let models = BTreeMap::from([(
+        "unpriced".to_string(),
+        ModelEntry {
+            billing: Some(BillingMode::UsageBilled),
+            ..Default::default()
+        },
+    )]);
+    Arc::new(OneShotBudget::new(
+        f64::INFINITY,
+        1.0,
+        "router".into(),
+        agents,
+        models,
+    ))
+}
+
+fn spend(m: &OneShotBudget, tokens: u64) {
+    m.record(&StepEvent {
+        id: "s".into(),
+        agent: Some("api".into()),
+        kind: StepEventKind::Done,
+        usage: TokenUsage {
+            input: tokens,
+            output: 0,
+            model_ref: None,
+            by_model: vec![],
+        },
+        error: None,
+    });
+}
+
+#[test]
+fn an_armed_meter_halts_mid_iteration_once_actual_spend_reaches_the_cap() {
+    let m = meter();
+    assert!(!arm(&m, Some(5.0), 0.0, 0.0), "nothing spent yet");
+    let halt = iteration_halt(None, &m);
+    spend(&m, 3_000);
+    assert!(halt().is_none(), "$3 of $5 keeps running");
+    spend(&m, 2_000);
+    match halt() {
+        Some(HaltReason::Limit(why)) => assert!(why.starts_with(BUDGET_STOP_REASON), "{why}"),
+        other => panic!("the cap must halt with its own reason, got {other:?}"),
+    }
+}
+
+#[test]
+fn spend_the_meter_never_saw_counts_toward_the_cap() {
+    // A resumed run arrives with $4 already spent; the meter has counted $0.
+    let m = meter();
+    assert!(!arm(&m, Some(5.0), 4.0, 0.0));
+    spend(&m, 1_000);
+    assert!(m.tripped(), "$4 carried + $1 metered reaches $5");
+    assert!(
+        m.stop_reason().contains("$5.00 spent of $5.00"),
+        "{}",
+        m.stop_reason()
+    );
+}
+
+#[test]
+fn a_cap_already_reached_stops_before_the_iteration() {
+    let m = meter();
+    assert!(arm(&m, Some(5.0), 6.0, 0.0), "over the cap before planning");
+}
+
+#[test]
+fn metered_spend_is_not_carried_twice() {
+    let m = meter();
+    spend(&m, 3_000);
+    // The loop's `spent` already includes the $3 the meter counted.
+    assert!(!arm(&m, Some(5.0), 3.0, 3.0));
+    spend(&m, 1_000);
+    assert!(!m.tripped(), "$4 of $5, not $7");
+}
+
+#[test]
+fn an_uncapped_iteration_never_halts_on_cost() {
+    let m = meter();
+    assert!(!arm(&m, None, 0.0, 0.0));
+    spend(&m, 10_000_000);
+    assert!(iteration_halt(None, &m)().is_none());
+}
+
+#[test]
+fn the_kill_switch_and_pause_outrank_the_cap() {
+    let m = meter();
+    arm(&m, Some(1.0), 0.0, 0.0);
+    spend(&m, 5_000);
+    let control: HaltSignal = Arc::new(|| Some(HaltReason::Stop));
+    assert_eq!(iteration_halt(Some(control), &m)(), Some(HaltReason::Stop));
+    let pause: HaltSignal = Arc::new(|| Some(HaltReason::Pause));
+    assert_eq!(iteration_halt(Some(pause), &m)(), Some(HaltReason::Pause));
+}
+
+/// #2082 as filed: a metered fleet whose iteration-1 PROJECTION exceeds its
+/// cap ran zero iterations and stopped `Budget` without spending a cent. The
+/// projection now only warns; the loop starts, and here drains its (empty)
+/// queue. `pm` has no profile, so it bills at the fallback rate — a 3.5M-token
+/// projection far above the $0.01 cap.
+#[tokio::test]
+async fn a_projection_over_the_cap_no_longer_blocks_iteration_one() {
+    use super::{LoopStop, run_guarded};
+    use mur_common::fleet::{Fleet, FleetLoop};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let f = Fleet {
+        name: "dev".into(),
+        display_name: String::new(),
+        goal: "g".into(),
+        router: None,
+        team_id: None,
+        members: vec!["pm".into()],
+        channel_id: "fleet-dev".into(),
+        procedure: vec![],
+        rules: vec![],
+        skills: vec![],
+        loop_cfg: Some(FleetLoop {
+            trigger: "manual".into(),
+            max_iterations: 0,
+            budget_usd: 0.0,
+            deadline: String::new(),
+            done_when: "queue-empty".into(),
+        }),
+        parallel: None,
+        hitl: None,
+        requires_programs: vec![],
+        limits: None,
+        needs: vec![],
+    };
+    crate::cmd::fleet::store::save_fleet(home, &f).unwrap();
+    mur_channel::ChannelService::open(home)
+        .unwrap()
+        .create_for_fleet(
+            "dev",
+            "mur",
+            &["pm".into()],
+            mur_channel::service::ChannelOwner::Legacy,
+        )
+        .unwrap();
+    let (stop, iterations, spent) =
+        run_guarded(home, "dev", None, None, Some(0.01), None, None, None)
+            .await
+            .unwrap();
+    assert_eq!(
+        stop,
+        LoopStop::QueueDrained,
+        "the projection must not stop the run before it spends anything"
+    );
+    assert_eq!((iterations, spent), (0, 0.0));
+}

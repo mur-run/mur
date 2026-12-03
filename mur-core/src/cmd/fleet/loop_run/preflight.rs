@@ -7,15 +7,15 @@ use mur_common::fleet::Fleet;
 
 use super::super::billing::FleetBilling;
 use super::{
-    FleetBounds, GuardRate, budget_for, estimate_iteration_cost_usd, fleet_price_per_1k,
-    no_cap_notice,
+    FleetBounds, GuardRate, estimate_iteration_cost_usd, fleet_price_per_1k, no_cap_notice,
 };
 
 /// The spend side of a run's bounds, resolved once at its start.
 pub(super) struct SpendPlan {
     pub billing: FleetBilling,
-    /// The cap the budget guard enforces (`None` = the fleet cannot spend, or
-    /// has no cap).
+    /// The cap the budget guard enforces (`None` = no positive cap). Held on
+    /// every fleet, free ones included: a fallback can hand any turn to a
+    /// metered model, and the meter counts only metered shares.
     pub budget: Option<f64>,
     /// Forward estimate of one iteration's cost before any real data, and the
     /// fail-safe fallback when an iteration reports no token usage, so spend
@@ -41,12 +41,15 @@ pub(super) fn spend_plan(
         }
     );
     let billing = super::super::billing::fleet_billing(mur_home, fleet);
-    let configured_budget = bounds.cost_usd.filter(|&b| b > 0.0);
-    let budget = budget_for(configured_budget, &billing);
-    if configured_budget.is_some_and(|b| b > 0.0) && budget.is_none() {
+    // #2082: the cap is enforced on actual metered spend, so it holds on a
+    // fleet whose primaries are free exactly as a one-shot run's does. It
+    // used to be dropped there because it guarded a projection of money
+    // nobody was paying; it no longer guards a projection.
+    let budget = bounds.cost_usd.filter(|&b| b > 0.0);
+    if budget.is_some() && !billing.billable {
         println!(
-            "  ℹ budget_usd ignored — fleet '{name}' runs on local/subscription models and cannot spend; \
-             its bound is the deadline"
+            "  ℹ fleet '{name}' runs on local/subscription models — cost_usd counts only turns \
+             a fallback hands to a metered model"
         );
     }
     if !billing.unknown.is_empty() {
