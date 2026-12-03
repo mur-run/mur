@@ -1579,7 +1579,7 @@ mur
 ├── limits       <fleet|agent> [--json] · --global · --deadline · --stuck · --cost-usd · --unset   (every execution bound in force, with its source; global scope: ~/.mur/limits/global.yaml)
 ├── job          list · status · stop   (inspect and stop job / fleet / workflow runs)
 ├── track        prune   (reclaim stale `.worktrees/turn-*` tracks)
-├── shared       prune [--older-than] [--dry-run] [--agent]   (sweep old runs out of the Agent Shared Area, ~/.mur/shared/)
+├── shared       prune [--older-than] [--dry-run] [--agent] [--json]   (sweep old runs out of the Agent Shared Area, ~/.mur/shared/)
 ├── git-push     enroll · revoke · repo · list · doctor   (brokered git pushes for agents; unix only)
 ├── monitor      add · list · show · cancel · retry   (durable monitors for work that outlives the turn: CI runs, MUR runs, subprocesses)
 ├── official     list · install   (official agents/fleets from the app.mur.run catalog)
