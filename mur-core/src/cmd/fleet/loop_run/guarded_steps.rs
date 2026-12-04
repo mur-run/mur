@@ -185,7 +185,7 @@ pub(super) fn halted_iteration(
     metered: &mut f64,
     projection: f64,
 ) -> Option<HaltedIteration> {
-    use super::meter::iteration_cost;
+    use super::meter::{iteration_cost, settle_iteration};
     use mur_common::pipeline::PipelineStatus;
     match out.status {
         // #2082: the cost cap, not the operator, halted this iteration.
@@ -218,11 +218,8 @@ pub(super) fn halted_iteration(
                 .filter(|t| !t.trim().is_empty())
                 .unwrap_or_else(|| "iteration failed with no step output".to_string());
             Some(HaltedIteration {
-                cost: if out.tokens_used > 0 {
-                    cost
-                } else {
-                    projection
-                },
+                // A failure ends before synthesis, so only member tokens count.
+                cost: settle_iteration(out.tokens_used, 0, cost, projection),
                 exit: JobExit::Finished(JobStatus::Failed, error),
                 stop: LoopStop::IterationFailed,
             })
