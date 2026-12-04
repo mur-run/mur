@@ -253,11 +253,24 @@ async fn a_call_already_waiting_is_upgraded_when_the_turn_is_backgrounded() {
         }
     };
     assert!(parking.list().is_empty(), "foreground ask is not parked");
+    let mut extended = None;
     // Background it while the call waits, well inside the 2 s timeout.
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     runner.set_turn_background("t-bg", true).await.unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     assert_eq!(parking.list().len(), 1, "now listed as parked");
+    // Clients that counted down to the original `timeout_ms` are told.
+    while let Ok(n) = nrx.try_recv() {
+        if n["method"] == "tool/approval_extended" {
+            extended = Some(n);
+        }
+    }
+    let extended = extended.expect("an upgrade announces the new wait");
+    assert_eq!(
+        extended["params"]["hitl_ids"],
+        serde_json::json!([prompt["params"]["hitl_id"]])
+    );
+    assert!(extended["params"]["timeout_ms"].as_u64().unwrap() > 60 * 60 * 1000);
     // Past the original timeout the call must still be waiting.
     tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
     assert!(!run.is_finished(), "the upgraded call must not time out");
@@ -280,4 +293,75 @@ async fn a_call_already_waiting_is_upgraded_when_the_turn_is_backgrounded() {
         .unwrap();
     assert!(matches!(outcome, TaskOutcome::Completed(_)), "{outcome:?}");
     assert_eq!(calls.load(Ordering::Relaxed), 1);
+}
+
+/// An upgraded call that gets answered must leave `hitl/pending` at once, not
+/// linger until the turn ends. A second call keeps the turn open, so "the turn
+/// ended" cannot explain an empty list.
+#[tokio::test]
+async fn an_upgraded_call_is_unlisted_as_soon_as_it_is_answered() {
+    use crate::llm::stub::SequenceLlm;
+    let pa = empty_pending_approvals();
+    let (ntx, mut nrx) = tokio::sync::mpsc::channel(16);
+    let runner = TaskRunner::with_llm(Arc::new(SequenceLlm::new(vec![
+        tool_call_response("c-1", "echo hi"),
+        tool_call_response("c-2", "echo again"),
+        end_turn_response("OK"),
+    ])))
+    .with_tools(vec![Arc::new(CountingBashTool {
+        calls: Arc::new(AtomicU64::new(0)),
+        seen_task: Default::default(),
+    })])
+    .with_tools_policy(vec![])
+    .with_pending_approvals(pa.clone())
+    .with_sandbox_enforcing(true)
+    .with_notifier(ntx.clone())
+    .with_decision_store(Arc::new(Undecided))
+    .with_hitl_timeout_secs(30)
+    .with_iteration_ceiling(4);
+    runner.register_client_notifier("t-bg", ntx, true).await;
+    let parking = runner.parking();
+    let runner = Arc::new(runner);
+    let run = tokio::spawn({
+        let runner = runner.clone();
+        async move {
+            let mut spec = loop_spec("background");
+            spec.task_id = Some("t-bg".into());
+            runner.run_sync(spec).await
+        }
+    });
+    let first = loop {
+        if let Some(n) = nrx.recv().await
+            && n["method"] == "tool/approval_needed"
+        {
+            break n;
+        }
+    };
+    runner.set_turn_background("t-bg", true).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(parking.list().len(), 1);
+    let id = first["params"]["hitl_id"].as_str().unwrap();
+    let tx = pa.lock().await.remove(id).expect("waiting");
+    let _ = tx.send(crate::hitl::HitlDecision {
+        allow: true,
+        reason: None,
+        surface: Some("cli".into()),
+        awaiting_human: false,
+        refusal_code: None,
+    });
+    // The second call is asked in the (now background) turn and parks.
+    let second = loop {
+        if let Some(n) = nrx.recv().await
+            && n["method"] == "tool/approval_needed"
+        {
+            break n;
+        }
+    };
+    let listed: Vec<_> = parking.list().into_iter().map(|c| c.hitl_id).collect();
+    assert_eq!(
+        listed,
+        vec![second["params"]["hitl_id"].as_str().unwrap().to_string()],
+        "only the call still waiting is listed"
+    );
+    run.abort();
 }
