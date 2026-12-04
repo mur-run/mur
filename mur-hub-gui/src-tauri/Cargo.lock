@@ -856,7 +856,7 @@ dependencies = [
  "sha1",
  "sync_wrapper 1.0.2",
  "tokio",
- "tokio-tungstenite 0.29.0",
+ "tokio-tungstenite",
  "tower",
  "tower-layer",
  "tower-service",
@@ -3525,16 +3525,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "espeak-ng"
-version = "0.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "083cee3337773bfa7f1c38fe022dab392438ced57f3a64c883011952d13b83a1"
-dependencies = [
- "bitflags 2.11.1",
- "thiserror 1.0.69",
-]
-
-[[package]]
 name = "ethnum"
 version = "1.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5264,19 +5254,6 @@ dependencies = [
  "hashbrown 0.17.1",
  "serde",
  "serde_core",
-]
-
-[[package]]
-name = "indicatif"
-version = "0.17.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "183b3088984b400f4cfac3620d5e076c84da5364016b4f49473de574b2586235"
-dependencies = [
- "console",
- "number_prefix",
- "portable-atomic",
- "unicode-width 0.2.0",
- "web-time",
 ]
 
 [[package]]
@@ -7209,9 +7186,7 @@ dependencies = [
  "clap",
  "cpal",
  "cron",
- "dialoguer",
  "dirs 5.0.1",
- "espeak-ng",
  "flate2",
  "fs2",
  "futures",
@@ -7222,7 +7197,6 @@ dependencies = [
  "hyper 1.9.0",
  "hyper-util",
  "image",
- "indicatif",
  "landlock",
  "libc",
  "mime_guess",
@@ -7256,7 +7230,6 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.18",
  "tokio",
- "tokio-tungstenite 0.24.0",
  "tokio-util",
  "tracing",
  "tracing-subscriber",
@@ -7269,7 +7242,7 @@ dependencies = [
 
 [[package]]
 name = "mur-browser"
-version = "2.107.0"
+version = "2.108.0"
 dependencies = [
  "age",
  "anyhow",
@@ -7293,7 +7266,7 @@ dependencies = [
 
 [[package]]
 name = "mur-browser-request"
-version = "2.107.0"
+version = "2.108.0"
 dependencies = [
  "chrono",
  "hex",
@@ -7308,7 +7281,7 @@ dependencies = [
 
 [[package]]
 name = "mur-channel"
-version = "2.107.0"
+version = "2.108.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -7329,7 +7302,7 @@ dependencies = [
 
 [[package]]
 name = "mur-common"
-version = "2.107.0"
+version = "2.108.0"
 dependencies = [
  "age",
  "anyhow",
@@ -7384,7 +7357,7 @@ dependencies = [
 
 [[package]]
 name = "mur-compress"
-version = "2.107.0"
+version = "2.108.0"
 dependencies = [
  "blake3",
  "chrono",
@@ -7410,7 +7383,7 @@ dependencies = [
 
 [[package]]
 name = "mur-core"
-version = "2.107.0"
+version = "2.108.0"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -7509,7 +7482,7 @@ dependencies = [
 
 [[package]]
 name = "mur-git-broker"
-version = "2.107.0"
+version = "2.108.0"
 dependencies = [
  "chrono",
  "hex",
@@ -7529,7 +7502,7 @@ dependencies = [
 
 [[package]]
 name = "mur-gui-core"
-version = "2.107.0"
+version = "2.108.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -7594,7 +7567,7 @@ dependencies = [
 
 [[package]]
 name = "mur-mcp-proto"
-version = "2.107.0"
+version = "2.108.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -7603,7 +7576,7 @@ dependencies = [
 
 [[package]]
 name = "mur-monitor"
-version = "2.107.0"
+version = "2.108.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -7619,7 +7592,7 @@ dependencies = [
 
 [[package]]
 name = "mur-open-items"
-version = "2.107.0"
+version = "2.108.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -7630,7 +7603,7 @@ dependencies = [
 
 [[package]]
 name = "mur-ssh-request"
-version = "2.107.0"
+version = "2.108.0"
 dependencies = [
  "chrono",
  "hex",
@@ -7644,7 +7617,7 @@ dependencies = [
 
 [[package]]
 name = "mur-track"
-version = "2.107.0"
+version = "2.108.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -7660,7 +7633,7 @@ dependencies = [
 
 [[package]]
 name = "mur-trash"
-version = "2.107.0"
+version = "2.108.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -7990,12 +7963,6 @@ dependencies = [
  "quote",
  "syn 2.0.117",
 ]
-
-[[package]]
-name = "number_prefix"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "830b246a0e5f20af87141b25c173cd1b609bd7779a4617d6ec582abaf90870f3"
 
 [[package]]
 name = "oauth2"
@@ -12397,22 +12364,6 @@ dependencies = [
 
 [[package]]
 name = "tokio-tungstenite"
-version = "0.24.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "edc5f74e248dc973e0dbb7b74c7e0d6fcc301c694ff50049504004ef4d0cdcd9"
-dependencies = [
- "futures-util",
- "log",
- "rustls 0.23.40",
- "rustls-pki-types",
- "tokio",
- "tokio-rustls 0.26.4",
- "tungstenite 0.24.0",
- "webpki-roots 0.26.11",
-]
-
-[[package]]
-name = "tokio-tungstenite"
 version = "0.29.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f72a05e828585856dacd553fba484c242c46e391fb0e58917c942ee9202915c"
@@ -12420,7 +12371,7 @@ dependencies = [
  "futures-util",
  "log",
  "tokio",
- "tungstenite 0.29.0",
+ "tungstenite",
 ]
 
 [[package]]
@@ -12806,26 +12757,6 @@ dependencies = [
  "crossterm",
  "ratatui",
  "unicode-width 0.2.0",
-]
-
-[[package]]
-name = "tungstenite"
-version = "0.24.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "18e5b8366ee7a95b16d32197d0b2604b43a0be89dc5fac9f8e96ccafbaedda8a"
-dependencies = [
- "byteorder",
- "bytes",
- "data-encoding",
- "http 1.4.0",
- "httparse",
- "log",
- "rand 0.8.6",
- "rustls 0.23.40",
- "rustls-pki-types",
- "sha1",
- "thiserror 1.0.69",
- "utf-8",
 ]
 
 [[package]]
@@ -13397,15 +13328,6 @@ name = "webpki-roots"
 version = "0.25.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5f20c57d8d7db6d3b86154206ae5d8fba62dd39573114de97c2cb0578251f8e1"
-
-[[package]]
-name = "webpki-roots"
-version = "0.26.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "521bc38abb08001b01866da9f51eb7c5d647a19260e00054a8c7fd5f9e57f7a9"
-dependencies = [
- "webpki-roots 1.0.7",
-]
 
 [[package]]
 name = "webpki-roots"
