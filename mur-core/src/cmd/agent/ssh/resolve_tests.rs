@@ -190,3 +190,68 @@ fn port_probe_shares_one_deadline_across_addresses() {
         start.elapsed()
     );
 }
+
+// Observed on macOS for a closed port: `ssh-keyscan -T 3 -p 1 127.0.0.1`
+// exits 1 with "write (127.0.0.1): Broken pipe" on stderr and no keys. That
+// is an unreachable host, so the reachability hint must win over the
+// scanner-failure wording, and stderr is kept only as a note.
+#[test]
+fn empty_scan_on_a_closed_port_asks_about_reachability_even_when_keyscan_failed() {
+    let msg = empty_scan_message(
+        "127.0.0.1",
+        1,
+        Duration::from_secs(3),
+        Some("exit status: 1"),
+        "write (127.0.0.1): Broken pipe",
+        || false,
+    );
+    assert!(msg.contains("is the host reachable?"), "{msg}");
+    assert!(msg.contains("Broken pipe"), "stderr kept as a note: {msg}");
+    assert!(!msg.contains("failed for"), "{msg}");
+}
+
+#[test]
+fn empty_scan_on_an_open_port_with_a_failing_scanner_reports_the_scanner() {
+    let msg = empty_scan_message(
+        "example.test",
+        22,
+        Duration::from_secs(30),
+        Some("exit status: 1"),
+        "usage: ssh-keyscan [-46cDHv] ...",
+        || true,
+    );
+    assert!(msg.contains("failed for example.test:22"), "{msg}");
+    assert!(msg.contains("usage:"), "{msg}");
+}
+
+#[test]
+fn empty_scan_on_an_open_port_with_a_clean_exit_suggests_a_slow_banner() {
+    let msg = empty_scan_message(
+        "example.test",
+        22,
+        Duration::from_secs(30),
+        None,
+        "",
+        || true,
+    );
+    assert_eq!(
+        msg,
+        no_keys_message("example.test", 22, Duration::from_secs(30), true)
+    );
+}
+
+#[test]
+fn empty_scan_with_a_clean_exit_and_closed_port_needs_no_note() {
+    let msg = empty_scan_message(
+        "example.test",
+        22,
+        Duration::from_secs(30),
+        None,
+        "",
+        || false,
+    );
+    assert_eq!(
+        msg,
+        no_keys_message("example.test", 22, Duration::from_secs(30), false)
+    );
+}
