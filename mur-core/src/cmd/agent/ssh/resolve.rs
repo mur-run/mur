@@ -120,7 +120,7 @@ where
     std::thread::spawn(move || {
         let _ = tx.send(resolve(&owned, port));
     });
-    let Ok(Ok(addrs)) = rx.recv_timeout(budget) else {
+    let Ok(Ok(addrs)) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) else {
         return false;
     };
     for addr in addrs {
