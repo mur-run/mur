@@ -77,6 +77,7 @@ impl GuardedToolCall {
                     shim_trust: self.shim_trust.as_ref(),
                     remember,
                     parking: Some(&self.parking),
+                    background_watch: None,
                     reviewer_registry: None,
                 };
                 tracing::info!(

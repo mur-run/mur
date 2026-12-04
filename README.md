@@ -458,7 +458,7 @@ identity. `mur agent` exposes 40+ subcommands for the full lifecycle — create,
 chat, export, schedule, permissions, telemetry, trash, rollback. When you need
 to reach past them, `mur agent dial <name> <method> [json]` calls an A2A method
 on a running agent and prints the raw result — `memory/reload`, `tasks/list`,
-`turn/steer`, `model/set`. Those four are owner controls: the CLI attaches a
+`turn/steer`, `turn/background`, `model/set`. Those five are owner controls: the CLI attaches a
 proof that the call comes from you, so run it as the same user and `MUR_HOME`
 as the agent. `tools/list` and `tools/call` are refused for every caller but
 the agent itself.
@@ -1227,7 +1227,7 @@ Agent** wizard offers the same catalog as a source.
   `tools/list` and `tools/call` are served only to the agent's own processes.
   The owner's controls — `secret/set`, `secret/delete`, `model/set`,
   `effort/set`, `memory/reload`, `tasks/get`, `tasks/list`, `tasks/cancel`,
-  `turn/steer`, `hitl/list`, `hitl/forget`, `hitl/pending` — need a proof that
+  `turn/steer`, `turn/background`, `hitl/list`, `hitl/forget`, `hitl/pending` — need a proof that
   the caller is you. The `mur` CLI and MUR Hub attach it; a sealed agent cannot,
   because the key sits in `secrets/`, which it cannot read. One exception: the
   agent that submitted a task may `tasks/get` and `tasks/cancel` that task, so

@@ -289,15 +289,25 @@ impl GuardedToolCall {
             return (out, step_ids);
         };
         let remember = !self.one_shot_approvals.lock().await.contains(task_id);
+        // #2712: a turn the user moved to the background has no one watching
+        // it, so a call nobody has answered parks (listed by `hitl/pending`)
+        // instead of being denied when the ordinary timeout runs out.
+        let background = self.parking.is_background(task_id);
+        let timeout = if background {
+            crate::hitl::parked::BACKGROUND_PARK_MAX
+        } else {
+            std::time::Duration::from_secs(self.hitl_timeout_secs as u64)
+        };
         let gate = crate::hitl::batch::BatchGate {
             task_id,
-            timeout: std::time::Duration::from_secs(self.hitl_timeout_secs as u64),
+            timeout,
             approvals: pa,
             notifier,
             store: self.decision_store.as_ref(),
             shim_trust: self.shim_trust.as_ref(),
             remember,
-            parking: None,
+            parking: background.then_some(&self.parking),
+            background_watch: (!background).then_some(&self.parking),
             reviewer_registry: self.reviewer_registry.as_deref(),
         };
         let (settled, ask) = gate.recall(pending).await;

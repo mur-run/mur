@@ -62,6 +62,7 @@ pub const OWNER_METHODS: &[&str] = &[
     "tasks/list",
     "tasks/cancel",
     "turn/steer",
+    "turn/background",
     crate::hitl::HITL_LIST_METHOD,
     crate::hitl::HITL_FORGET_METHOD,
     crate::hitl::HITL_PENDING_METHOD,
