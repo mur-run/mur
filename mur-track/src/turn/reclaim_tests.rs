@@ -537,11 +537,13 @@ fn incomplete_scan_shields_every_track() {
     let blind = super::occupied::Scan {
         cwds: Vec::new(),
         complete: false,
+        opaque: Vec::new(),
     };
     assert!(super::occupied::shields(t.path(), &blind));
     let sighted = super::occupied::Scan {
         cwds: Vec::new(),
         complete: true,
+        opaque: Vec::new(),
     };
     assert!(!super::occupied::shields(t.path(), &sighted));
 }
@@ -580,4 +582,38 @@ fn incomplete_track_with_recent_activity_is_kept() {
             "recent {file} must keep the track"
         );
     }
+}
+
+/// #2723: an incomplete scan still keeps every track, but `survey` names
+/// the tracks it kept and the processes that blinded it, so the caller is
+/// not left reporting "nothing to do".
+#[test]
+fn blind_scan_reports_what_it_kept_and_why() {
+    let (_td, p) = repo();
+    let t = TurnTrack::create(&p, "turn-blind", TreeClone::Copy).unwrap();
+    t.release().unwrap();
+    let login = OpaqueProcess {
+        pid: 4242,
+        name: Some("login".into()),
+    };
+    super::occupied::testing::pretend_scan_blinded_by(vec![login.clone()]);
+
+    let found = survey(&p, Duration::ZERO).unwrap();
+    assert!(found.stale.is_empty(), "a blind scan must not reclaim");
+    assert_eq!(found.blocked.len(), 1);
+    assert_eq!(found.blocked[0].name, "turn-blind");
+    assert_eq!(found.opaque, vec![login]);
+    assert!(stale_tracks(&p, Duration::ZERO).unwrap().is_empty());
+    assert!(t.path().exists());
+}
+
+/// A blind scan with nothing stale to keep reports nothing blocked: the
+/// "kept" line is only for tracks that met every other rule.
+#[test]
+fn blind_scan_with_no_candidates_blocks_nothing() {
+    let (_td, p) = repo();
+    let _live = TurnTrack::create(&p, "turn-live", TreeClone::Copy).unwrap();
+    super::occupied::testing::pretend_scan_blinded_by(vec![OpaqueProcess { pid: 1, name: None }]);
+    let found = survey(&p, Duration::ZERO).unwrap();
+    assert!(found.stale.is_empty() && found.blocked.is_empty() && found.opaque.is_empty());
 }

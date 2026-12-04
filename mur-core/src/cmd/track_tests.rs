@@ -222,3 +222,46 @@ fn configured_grace_defaults_without_config() {
     let want = mur_common::config::TURN_TRACK_DEFAULT_STALE_GRACE_MINS * 60;
     assert_eq!(configured_grace(home.path()), Duration::from_secs(want));
 }
+
+fn blinded_release(p: &Path) -> PathBuf {
+    let t = TurnTrack::create(p, "turn-blind", TreeClone::Copy).unwrap();
+    t.release().unwrap();
+    let path = t.path().to_path_buf();
+    drop(t);
+    mur_track::turn::occupancy_testing::pretend_scan_blinded_by(vec![
+        mur_track::turn::reclaim::OpaqueProcess {
+            pid: 18076,
+            name: Some("login".into()),
+        },
+    ]);
+    path
+}
+
+/// #2723: a track kept only because the process scan was blind is reported
+/// as blocked, with the processes to blame, never as "no stale tracks".
+#[test]
+fn blind_scan_says_why_it_kept_tracks() {
+    let (_td, p) = repo();
+    let home = tempfile::tempdir().unwrap();
+    let path = blinded_release(&p);
+
+    let mut buf = Vec::new();
+    let text = PruneOpts {
+        json: false,
+        ..opts(false)
+    };
+    prune(home.path(), &p, &text, &mut buf).unwrap();
+    let text = String::from_utf8(buf).unwrap();
+    assert!(!text.contains("No stale turn tracks"), "{text}");
+    assert!(text.contains("Kept 1 stale turn track(s)"), "{text}");
+    assert!(text.contains("18076 login"), "{text}");
+    assert!(text.contains("turn-blind"), "{text}");
+    assert!(path.exists());
+
+    let rows = run_json(home.path(), &p, false);
+    assert_eq!(rows[0]["status"], "blocked");
+    assert_eq!(rows[0]["reason"], "released");
+    assert_eq!(rows[0]["blocked_by"][0]["pid"], 18076);
+    assert_eq!(rows[0]["blocked_by"][0]["name"], "login");
+    assert!(path.exists());
+}
