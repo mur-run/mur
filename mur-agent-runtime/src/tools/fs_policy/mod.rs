@@ -334,6 +334,25 @@ pub(crate) fn for_file_tools(
             fs.write.push(s);
         }
     }
+    // Agent Shared Area: read all of `<mur_home>/shared/`, write only
+    // `<mur_home>/shared/<self>/`. Both come from `agent_paths`, as does the
+    // kernel grant (`sandbox::policy::build`), so the two cannot drift.
+    // Callers canonicalize before checking and `under_any` canonicalizes the
+    // roots, so a symlink inside `shared/` is judged by where it lands, not
+    // where it sits: `shared/me/x -> artifacts/me/` stays unreadable to peers
+    // and cannot launder a write either.
+    if let Ok(shared) = crate::agent_paths::shared_root(agent_home) {
+        let s = shared.to_string_lossy().into_owned();
+        if !fs.read.contains(&s) {
+            fs.read.push(s);
+        }
+    }
+    if let Some(mine) = crate::agent_paths::agent_shared_dir(agent_home) {
+        let s = mine.to_string_lossy().into_owned();
+        if !fs.write.contains(&s) {
+            fs.write.push(s);
+        }
+    }
     for f in crate::sandbox::policy::SELF_PROTECTED_AGENT_FILES {
         let p = agent_home.join(f).to_string_lossy().into_owned();
         if !fs.deny.contains(&p) {
@@ -597,6 +616,18 @@ fn decide_read(
     Err((ReadRefusal::NoGrant, ""))
 }
 
+/// Whether the agent whose policy is `fs`/`chain` can read `canonical`: the
+/// bare [`decide_read`] decision for a caller that is NOT that agent (the
+/// `ask` pre-send check evaluates the recipient's policy). It never looks at
+/// a bound consult scope, which belongs to the turn this process is running.
+pub(crate) fn can_read(
+    fs: &FilesystemEntitlement,
+    canonical: &Path,
+    chain: &crate::sandbox::launch_chain::LaunchChain,
+) -> bool {
+    decide_read(fs, canonical, chain).is_ok()
+}
+
 /// Typed read gate: the same decision as [`check_read_entitlement`], for
 /// callers that must not see error text (the project-instructions loader).
 ///
@@ -688,5 +719,7 @@ fn own_read_decision(
 mod consult_tests;
 #[cfg(test)]
 mod effective_tests;
+#[cfg(test)]
+mod shared_area_tests;
 #[cfg(test)]
 mod tests;

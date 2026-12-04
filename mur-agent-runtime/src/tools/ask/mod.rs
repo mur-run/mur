@@ -22,6 +22,8 @@ use serde_json::{Value, json};
 
 use super::{ToolDef, ToolError, ToolExecutor, ToolOutput};
 
+mod precheck;
+
 pub const ASK: &str = "ask";
 
 /// Whether `ask` is registered at boot. Not where `channel/consult` refuses
@@ -114,6 +116,17 @@ impl AskTool {
     }
 }
 
+/// The `ask` tool description. The answering turn reads only what BOTH
+/// agents may read (the consult gate intersects with the asker's scope), so
+/// the text says "both". `{shared}` is replaced with
+/// `mur_common::paths::SHARED` so the directory name has one source.
+const DESCRIPTION: &str = "Ask another MUR agent a question and wait for its answer. The question \
+is posted to a channel as a signed Ask; the other agent answers in a restricted turn that can \
+only read files BOTH of you may read, using read_file alone. The shared area ~/.mur/{shared}/ is \
+readable by every agent: put a file it must read in ~/.mur/{shared}/<your-name>/<run>/. The answer \
+is posted to the same channel, where other participants can see it. Use it for knowledge the \
+other agent has, not for work you want done.";
+
 #[async_trait::async_trait]
 impl ToolExecutor for AskTool {
     fn name(&self) -> &str {
@@ -123,12 +136,7 @@ impl ToolExecutor for AskTool {
     fn def(&self) -> ToolDef {
         ToolDef {
             name: ASK.into(),
-            description: "Ask another MUR agent a question and wait for its answer. The question \
-is posted to a channel as a signed Ask; the other agent answers in a restricted turn that can \
-only read files BOTH of you may read, using read_file alone. The answer is posted to the same \
-channel, where other participants can see it. Use it for knowledge the other agent has, not \
-for work you want done."
-                .into(),
+            description: DESCRIPTION.replace("{shared}", mur_common::paths::SHARED),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -166,6 +174,10 @@ for work you want done."
                 "this agent may not address '{to}': it is not in communication.sends_to"
             )));
         }
+        // Agent Shared Area §4: a path the recipient cannot read is rejected
+        // before anything is posted, naming the shared place to publish it.
+        let warnings = precheck::precheck(&self.mur_home, &self.agent_name, &to, &question)
+            .map_err(ToolError::InvalidInput)?;
         // Resolve the peer before writing anything, so an Ask nobody can
         // answer is never posted.
         let sock = crate::protocol::peer_dial::peer_socket(
@@ -187,7 +199,11 @@ for work you want done."
         .await
         .map_err(|e| ToolError::Execution(format!("{to} did not answer: {e}")))?;
         let text = out.get("text").and_then(Value::as_str).unwrap_or_default();
-        Ok(format!("{to} answered:\n{text}").into())
+        let mut reply = format!("{to} answered:\n{text}");
+        for w in &warnings {
+            reply.push_str(&format!("\n(note: {w})"));
+        }
+        Ok(reply.into())
     }
 }
 

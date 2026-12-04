@@ -164,6 +164,11 @@ pub enum Commands {
         #[command(subcommand)]
         action: crate::cmd::track::TrackAction,
     },
+    /// Agent Shared Area (`~/.mur/shared/`): `prune` deletes stale runs
+    Shared {
+        #[command(subcommand)]
+        action: crate::cmd::shared::SharedAction,
+    },
     /// The human owner's signing identity: `init`, `show`, `rekey`
     Identity {
         #[command(subcommand)]

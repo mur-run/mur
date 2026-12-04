@@ -624,6 +624,15 @@ Agent** wizard offers the same catalog as a source.
 
 - **Kernel sandbox** per OS — Landlock + seccomp (Linux), SBPL (macOS), Job
   Object (Windows) — plus a DNS-resolver guard that filters network egress.
+- **Agents hand work to each other through one shared area** — every agent
+  can read `~/.mur/shared/`, and each can write only its own
+  `shared/<agent>/` subtree; everything else an agent owns stays private. The
+  `ask` tool checks the paths in a question against the recipient's read
+  access before sending, and refuses a private path with the shared one
+  suggested instead of copying anything. Old runs are swept whole once nothing
+  in them has changed for `shared.retention` (default `7d`); `mur shared prune
+  --dry-run` shows what would go, plus any run kept because its age could
+  not be read.
 - **See who may reach what** — `mur agent network <agent>` (or `/browser
   status` in the chat) prints one table: the agent's own outbound rule, which
   governs only MUR's own connections, and every MCP server's. A server with no
@@ -1557,7 +1566,7 @@ mur daemon serve     # web dashboard at http://localhost:3847
 ```
 
 <details>
-<summary><b>Full command tree</b> (37 top-level commands)</summary>
+<summary><b>Full command tree</b> (38 top-level commands)</summary>
 
 ```
 mur
@@ -1571,6 +1580,7 @@ mur
 ├── limits       <fleet|agent> [--json] · --global · --deadline · --stuck · --cost-usd · --unset   (every execution bound in force, with its source; global scope: ~/.mur/limits/global.yaml)
 ├── job          list · status · stop   (inspect and stop job / fleet / workflow runs)
 ├── track        prune   (reclaim stale `.worktrees/turn-*` tracks)
+├── shared       prune [--older-than] [--dry-run] [--agent] [--json]   (sweep old runs out of the Agent Shared Area, ~/.mur/shared/)
 ├── git-push     enroll · revoke · repo · list · doctor   (brokered git pushes for agents; unix only)
 ├── monitor      add · list · show · cancel · retry   (durable monitors for work that outlives the turn: CI runs, MUR runs, subprocesses)
 ├── official     list · install   (official agents/fleets from the app.mur.run catalog)

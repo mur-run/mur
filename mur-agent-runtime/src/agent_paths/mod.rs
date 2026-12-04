@@ -19,7 +19,8 @@ pub enum AgentPathError {
 /// Owned by `mur_common::repo_walk`, whose `.git` walk is bounded by it.
 pub use mur_common::repo_walk::SCRATCH_ROOT;
 
-/// Unix mode for both `<mur_home>/tmp` and `<mur_home>/tmp/<agent>`.
+/// Unix mode for `<mur_home>/tmp`, `<mur_home>/tmp/<agent>`, and the Agent
+/// Shared Area (`<mur_home>/shared`, `<mur_home>/shared/<agent>`).
 #[cfg(unix)]
 const SCRATCH_MODE: u32 = 0o700;
 
@@ -43,6 +44,33 @@ pub fn agent_scratch_dir(agent_home: &Path) -> Result<PathBuf, AgentPathError> {
     Ok(mur_home.join(SCRATCH_ROOT).join(name))
 }
 
+/// `<mur_home>/shared/` for the agent at `agent_home`: the area every agent
+/// may read. Same `<mur_home>` derivation as [`agent_scratch_dir`].
+pub fn shared_root(agent_home: &Path) -> Result<PathBuf, AgentPathError> {
+    Ok(mur_common::paths::shared_dir(mur_home_of(agent_home)?))
+}
+
+/// `<mur_home>/shared/<agent>/` for the agent at `agent_home`: the only part
+/// of the shared area it may write. `None` for an agent without a usable
+/// identity — a home outside `<mur_home>/agents/<name>`, or a name that is
+/// not a valid agent name (it becomes a path segment). Such an agent gets the
+/// read grant only.
+pub fn agent_shared_dir(agent_home: &Path) -> Option<PathBuf> {
+    let mur_home = mur_home_of(agent_home).ok()?;
+    let name = agent_home.file_name()?.to_str()?;
+    mur_common::agent_name::validate_agent_name(name).ok()?;
+    Some(mur_common::paths::agent_shared_dir(mur_home, name))
+}
+
+/// `<mur_home>/agents/<agent>` → `<mur_home>`.
+fn mur_home_of(agent_home: &Path) -> Result<&Path, AgentPathError> {
+    agent_home
+        .parent()
+        .and_then(Path::parent)
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| AgentPathError::NoMurHome(agent_home.to_path_buf()))
+}
+
 /// Create `dir` (and its parent) and force both to `0700`, also when they
 /// already existed with a looser mode.
 ///
@@ -60,6 +88,19 @@ pub fn ensure_scratch_dir(dir: &Path) -> std::io::Result<()> {
         }
         tighten_to_scratch_mode(dir)?;
     }
+    Ok(())
+}
+
+/// Create `dir` and force it (only it, not its parents) to `0700`, also when
+/// it already existed with a looser mode. Same no-write-when-prepared rule as
+/// [`ensure_scratch_dir`], so the post-seal re-run never `chmod`s.
+///
+/// For the Agent Shared Area: every agent runs as this OS user, so `0700`
+/// still lets them all read it, while other users on the machine cannot.
+pub fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    tighten_to_scratch_mode(dir)?;
     Ok(())
 }
 

@@ -97,6 +97,21 @@ pub fn agent_runs_dir(mur_home: &Path, agent: &str) -> PathBuf {
     mur_home.join(AGENTS).join(agent).join(RUNS)
 }
 
+/// Agent Shared Area: `<mur_home>/shared/<author>/<run>/...`. Every agent
+/// reads all of it; each writes only its own `<author>` subtree, so the path
+/// itself says who wrote a file. `tmp/` and `artifacts/` stay private.
+pub const SHARED: &str = "shared";
+
+/// `<mur_home>/shared/` — the readable-by-every-agent root.
+pub fn shared_dir(mur_home: &Path) -> PathBuf {
+    mur_home.join(SHARED)
+}
+
+/// `<mur_home>/shared/<agent>/` — the one subtree `agent` may write.
+pub fn agent_shared_dir(mur_home: &Path, agent: &str) -> PathBuf {
+    shared_dir(mur_home).join(agent)
+}
+
 /// The run owner named by [`RUN_OWNER_ENV`], if set to a valid agent name.
 /// An invalid name is ignored rather than joined: it becomes a path segment.
 pub fn run_owner_from_env() -> Option<String> {

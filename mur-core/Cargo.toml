@@ -157,6 +157,8 @@ ollama-live-smoke = []
 qdrant = ["dep:qdrant-client"]
 
 [dev-dependencies]
+# Sets directory mtimes in tests; std's `File::set_modified` cannot on Windows.
+filetime = "0.2"
 # Lets tests ignore opaque processes on the test machine (#2639).
 mur-track = { path = "../mur-track", features = ["test-support"] }
 mur-test-log = { path = "../mur-test-log" }
