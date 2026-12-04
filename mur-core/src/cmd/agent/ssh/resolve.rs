@@ -72,26 +72,50 @@ pub fn scan_host(host: &str, port: u16) -> Result<Vec<ScannedKey>> {
         .with_context(|| format!("run {KEYSCAN_BIN}"))?;
     let keys = parse_keyscan(&String::from_utf8_lossy(&out.stdout));
     if keys.is_empty() {
-        // A non-zero exit with stderr is the scanner failing (bad flag, bad
-        // value), not a slow host — say that instead of guessing.
         let stderr = String::from_utf8_lossy(&out.stderr);
-        let stderr = stderr.trim();
-        if !out.status.success() && !stderr.is_empty() {
-            bail!(
-                "{KEYSCAN_BIN} failed for {host}:{port} ({}): {stderr}",
-                out.status
-            );
-        }
-        let open = port_open_within(
-            host,
-            port,
-            PORT_PROBE_BUDGET,
-            resolve_addrs,
-            TcpStream::connect_timeout,
+        let status = (!out.status.success()).then(|| out.status.to_string());
+        bail!(
+            "{}",
+            empty_scan_message(host, port, timeout, status.as_deref(), &stderr, || {
+                port_open_within(
+                    host,
+                    port,
+                    PORT_PROBE_BUDGET,
+                    resolve_addrs,
+                    TcpStream::connect_timeout,
+                )
+            })
         );
-        bail!("{}", no_keys_message(host, port, timeout, open));
     }
     Ok(keys)
+}
+
+/// The error for a scan that returned no keys. `failed_status` is the exit
+/// status when the scanner exited non-zero. The TCP probe runs first and
+/// decides the wording: an unreachable port also makes `ssh-keyscan` exit
+/// non-zero with stderr (e.g. "Broken pipe"), so a non-zero exit alone does
+/// not mean the scanner itself failed. Stderr wording varies across OpenSSH
+/// builds and is never matched on; it is only carried as a note.
+pub fn empty_scan_message(
+    host: &str,
+    port: u16,
+    timeout: Duration,
+    failed_status: Option<&str>,
+    stderr: &str,
+    probe: impl FnOnce() -> bool,
+) -> String {
+    let stderr = stderr.trim();
+    let open = probe();
+    match failed_status {
+        Some(status) if open && !stderr.is_empty() => {
+            format!("{KEYSCAN_BIN} failed for {host}:{port} ({status}): {stderr}")
+        }
+        _ if !open && !stderr.is_empty() => format!(
+            "{} [{KEYSCAN_BIN} said: {stderr}]",
+            no_keys_message(host, port, timeout, false)
+        ),
+        _ => no_keys_message(host, port, timeout, open),
+    }
 }
 
 /// System resolver, as a pluggable function for [`port_open_within`].
