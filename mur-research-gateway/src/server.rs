@@ -2,6 +2,7 @@
 use crate::audit::{AuditRecord, audit};
 use crate::browser::{self, BrowserCfg};
 use crate::config::{self, GatewayConfig};
+use crate::fetcher::cache::{CacheKey, FetchCache, RenderMode};
 use crate::fetcher::{self, FetchError};
 use crate::jsonrpc::{Request, Response};
 use crate::thin::reject_thin;
@@ -72,8 +73,12 @@ fn fetch_error_response(id: Option<serde_json::Value>, verb: &str, err: FetchErr
     }
 }
 
+mod fetch;
+
 pub struct McpServer {
     config: GatewayConfig,
+    /// Pages of one read are cut from one copy (spec §4a).
+    fetch_cache: FetchCache,
 }
 
 impl McpServer {
@@ -82,8 +87,10 @@ impl McpServer {
     /// lifetime of the server — see `config::load`.
     pub fn new() -> Self {
         let mur_home = config::mur_home_dir();
+        let config = config::load(&mur_home);
         McpServer {
-            config: config::load(&mur_home),
+            fetch_cache: FetchCache::new(config.fetch_cache),
+            config,
         }
     }
 
@@ -145,8 +152,8 @@ impl McpServer {
             .cloned()
             .unwrap_or_else(|| serde_json::json!({}));
         match name {
-            "fetch" => self.handle_fetch(id, args).await,
-            "search" => self.handle_search(id, args).await,
+            tools::FETCH_TOOL => self.handle_fetch(id, args).await,
+            tools::SEARCH_TOOL => self.handle_search(id, args).await,
             _ => Response::error(id, -32602, format!("Unknown tool: {}", name)),
         }
     }
@@ -164,68 +171,81 @@ impl McpServer {
             .get("render")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        let deny = &self.config.deny_hosts;
-        if render {
-            // Caller may force tier 3 (chrome) directly, e.g. for anti-bot pages
-            // known to defeat lightpanda; otherwise tier 2 (lightpanda) first,
-            // escalating to tier 3 (chrome) when lightpanda "doesn't work" —
-            // see `should_escalate_to_chrome`.
-            let want_chrome = args
-                .get("chrome")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let cfg = &self.config.browser;
-            let browser_timeout = self.config.browser_timeout;
-            let mut result = reject_thin(
-                browser::fetch_rendered(&url, deny, cfg, want_chrome, browser_timeout).await,
-            );
-            let mut tier_label = "fetch (rendered)";
-            // Escalate only when tier 2 actually ran lightpanda: with no
-            // lightpanda configured the first attempt was already chrome
-            // (build_fetch_argv), so retrying chrome would just waste a spawn.
-            if !want_chrome
-                && cfg.lightpanda_path.is_some()
-                && render_can_escalate(cfg)
-                && should_escalate_to_chrome(&result)
-            {
-                // lightpanda failed or rendered almost nothing → retry under chrome.
-                let chrome = reject_thin(
-                    browser::fetch_rendered(&url, deny, cfg, true, browser_timeout).await,
+        // Caller may force tier 3 (chrome) directly, e.g. for anti-bot pages
+        // known to defeat lightpanda.
+        let want_chrome = args
+            .get("chrome")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let (start, expect_digest) = fetch::page_args(&args);
+        let key = CacheKey::new(&url, RenderMode::from_args(render, want_chrome));
+        let config = &self.config;
+        let label = std::cell::Cell::new(if render { "fetch (rendered)" } else { "fetch" });
+        let fetched = fetch::cached_or_fetch(
+            &mut self.fetch_cache,
+            key,
+            std::time::Instant::now(),
+            || Self::fetch_document(config, &url, render, want_chrome, &label),
+        )
+        .await;
+        match fetched {
+            Ok((doc, from_network)) => {
+                if from_network {
+                    audit(AuditRecord::new("fetch", url, Some(doc.tier), "ok"));
+                }
+                let page = fetch::to_page(
+                    doc,
+                    start,
+                    self.config.max_fetch_chars,
+                    expect_digest.as_deref(),
                 );
-                result = keep_first_failure(result, chrome);
-                tier_label = "fetch (tier 3)";
-            }
-            return match result {
-                Ok(result) => {
-                    audit(AuditRecord::new("fetch", url, Some(result.tier), "ok"));
-                    let mut result = result;
-                    result.text = fetcher::cap_text(&result.text, self.config.max_fetch_chars);
-                    Response::success(
-                        id,
-                        serde_json::to_value(result).unwrap_or(serde_json::Value::Null),
-                    )
-                }
-                Err(e) => {
-                    audit(AuditRecord::new("fetch", url, None, fetch_outcome(&e)));
-                    fetch_error_response(id, tier_label, e)
-                }
-            };
-        }
-        match fetcher::fetch_tier1(&url, deny, self.config.timeout).await {
-            Ok(result) => {
-                audit(AuditRecord::new("fetch", url, Some(result.tier), "ok"));
-                let mut result = result;
-                result.text = fetcher::cap_text(&result.text, self.config.max_fetch_chars);
                 Response::success(
                     id,
-                    serde_json::to_value(result).unwrap_or(serde_json::Value::Null),
+                    serde_json::to_value(page).unwrap_or(serde_json::Value::Null),
                 )
             }
             Err(e) => {
                 audit(AuditRecord::new("fetch", url, None, fetch_outcome(&e)));
-                fetch_error_response(id, "fetch", e)
+                fetch_error_response(id, label.get(), e)
             }
         }
+    }
+
+    /// One network fetch of the whole document, tier logic included. `label`
+    /// is set to the tier that produced an error, for the error message.
+    async fn fetch_document(
+        config: &GatewayConfig,
+        url: &str,
+        render: bool,
+        want_chrome: bool,
+        label: &std::cell::Cell<&'static str>,
+    ) -> Result<fetcher::FetchResult, FetchError> {
+        let deny = &config.deny_hosts;
+        if !render {
+            return fetcher::fetch_tier1(url, deny, config.timeout).await;
+        }
+        // Otherwise tier 2 (lightpanda) first, escalating to tier 3 (chrome)
+        // when lightpanda "doesn't work" — see `should_escalate_to_chrome`.
+        let cfg = &config.browser;
+        let browser_timeout = config.browser_timeout;
+        let result = reject_thin(
+            browser::fetch_rendered(url, deny, cfg, want_chrome, browser_timeout).await,
+        );
+        // Escalate only when tier 2 actually ran lightpanda: with no
+        // lightpanda configured the first attempt was already chrome
+        // (build_fetch_argv), so retrying chrome would just waste a spawn.
+        if !want_chrome
+            && cfg.lightpanda_path.is_some()
+            && render_can_escalate(cfg)
+            && should_escalate_to_chrome(&result)
+        {
+            // lightpanda failed or rendered almost nothing → retry under chrome.
+            label.set("fetch (tier 3)");
+            let chrome =
+                reject_thin(browser::fetch_rendered(url, deny, cfg, true, browser_timeout).await);
+            return keep_first_failure(result, chrome);
+        }
+        result
     }
 
     async fn handle_search(
@@ -422,18 +442,5 @@ mod tests {
             ))
             .await;
         assert!(resp.error.is_some());
-    }
-
-    #[test]
-    fn fetch_text_is_capped_to_config_budget() {
-        // The server caps fetched text via fetcher::cap_text with the config
-        // budget; verify the budget is actually applied (regression guard for
-        // the handle_fetch wiring).
-        let text = "a".repeat(1000);
-        let capped = fetcher::cap_text(&text, 100);
-        assert!(capped.len() < text.len());
-        assert!(capped.contains("[truncated"));
-        // 0 budget = untouched.
-        assert_eq!(fetcher::cap_text(&text, 0), text);
     }
 }
