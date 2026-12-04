@@ -248,7 +248,8 @@ fn print_blocked(
     }
     writeln!(
         out,
-        "They become reclaimable once those processes exit; run again then."
+        "Once the process scan works again, run prune again to re-check; \
+         tracks still in use stay protected."
     )?;
     Ok(())
 }
