@@ -42,6 +42,18 @@ pub(crate) fn extract_task_reply(task: &serde_json::Value) -> String {
         .unwrap_or_default()
 }
 
+/// `message/send` params for the synthesis turn.
+///
+/// Carries no `context.channel_id`: the receiver treats that as "this turn belongs to a
+/// conversation channel" and demands a `channel_seq` with it, and a fleet channel is a
+/// `FleetRun` channel, never a conversation. The reply is recorded on the fleet channel by
+/// `record_synthesis`, not through the turn's context.
+fn synthesis_params(prompt: &str) -> serde_json::Value {
+    serde_json::json!({
+        "message": { "role": "user", "parts": [{ "kind": "text", "text": prompt }] }
+    })
+}
+
 /// Run the router's synthesis turn and record its reply on the fleet channel.
 ///
 /// Returns the turn's usage, by answering model. `Err` means the turn itself did not run
@@ -54,10 +66,7 @@ pub(super) fn synthesize_via_router(
     evidence: &str,
 ) -> Result<crate::executor::dag::TokenUsage> {
     let prompt = build_synthesis_prompt(goal, marker, evidence);
-    let params = serde_json::json!({
-        "message": { "role": "user", "parts": [{ "kind": "text", "text": prompt }] },
-        "context": { "channel_id": fleet.channel_id }
-    });
+    let params = synthesis_params(&prompt);
     let mut streamed = String::new();
     let task = crate::a2a_dial::dial_message_streaming(
         mur_home,
@@ -164,4 +173,16 @@ pub(super) fn ask_router_done(
         |_step| {},
     )?;
     Ok(is_converged(&out))
+}
+
+#[cfg(test)]
+mod params_tests {
+    use super::synthesis_params;
+
+    #[test]
+    fn synthesis_params_carry_no_channel_context() {
+        let p = synthesis_params("write the report");
+        assert!(p.get("context").is_none(), "{p}");
+        assert_eq!(p["message"]["parts"][0]["text"], "write the report");
+    }
 }
