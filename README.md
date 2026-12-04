@@ -660,7 +660,10 @@ Agent** wizard offers the same catalog as a source.
   checks the key, the host key the client verified, and that it is the same
   SSH session, and refuses on any error. `--host` scans the host key once for
   you to confirm and writes a pinned `known_hosts`; scripts pass `--host-key
-  SHA256:<fp> --yes` instead. `mur agent ssh list` (`--json`) shows the grants,
+  SHA256:<fp> --yes` instead. The scan waits up to 30s for the server's
+  banner; a host that is slower (sshd doing reverse DNS on the client is the
+  usual cause) can raise it with `MUR_SSH_KEYSCAN_TIMEOUT=<seconds>` (capped
+  at 3600; `0` or garbage falls back to the default). `mur agent ssh list` (`--json`) shows the grants,
   `revoke` takes them back. `mur agent status` says whether the proxy is a
   real boundary for that agent (`ssh_proxy: boundary`) or audit-only, with
   the reason. `--generate` grants the agent its own dedicated key instead:

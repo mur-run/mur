@@ -59,3 +59,134 @@ fn a_fingerprint_is_taken_as_is_and_a_malformed_one_is_refused() {
     );
     assert!(resolve_key("SHA256:short").is_err());
 }
+
+#[test]
+fn keyscan_timeout_defaults_to_thirty_seconds() {
+    assert_eq!(keyscan_timeout_from(None), DEFAULT_KEYSCAN_TIMEOUT);
+    assert_eq!(DEFAULT_KEYSCAN_TIMEOUT, Duration::from_secs(30));
+}
+
+#[test]
+fn keyscan_timeout_honours_a_positive_override() {
+    assert_eq!(keyscan_timeout_from(Some("45")), Duration::from_secs(45));
+    assert_eq!(keyscan_timeout_from(Some(" 5 ")), Duration::from_secs(5));
+}
+
+#[test]
+fn keyscan_timeout_ignores_zero_and_garbage() {
+    for bad in ["0", "-3", "abc", ""] {
+        assert_eq!(
+            keyscan_timeout_from(Some(bad)),
+            DEFAULT_KEYSCAN_TIMEOUT,
+            "{bad:?}"
+        );
+    }
+}
+
+#[test]
+fn keyscan_timeout_is_clamped_to_what_ssh_keyscan_accepts() {
+    assert_eq!(
+        keyscan_timeout_from(Some("18446744073709551615")),
+        MAX_KEYSCAN_TIMEOUT
+    );
+    assert_eq!(
+        keyscan_timeout_from(Some(&(MAX_KEYSCAN_TIMEOUT.as_secs() + 1).to_string())),
+        MAX_KEYSCAN_TIMEOUT
+    );
+    assert_eq!(keyscan_timeout_from(Some("45")), Duration::from_secs(45));
+}
+
+#[test]
+fn no_keys_message_reports_observation_not_diagnosis_when_port_is_open() {
+    let msg = no_keys_message("h.example", 22, Duration::from_secs(30), true);
+    assert!(msg.contains("h.example:22"), "{msg}");
+    assert!(msg.contains("30s"), "{msg}");
+    assert!(msg.contains("TCP connection"), "{msg}");
+    assert!(msg.contains("likely"), "{msg}");
+    assert!(msg.contains(&format!("{KEYSCAN_TIMEOUT_ENV}=60")), "{msg}");
+    assert!(!msg.contains("is the host reachable"), "{msg}");
+}
+
+#[test]
+fn no_keys_message_suggests_a_value_above_the_current_one() {
+    let msg = no_keys_message("h", 22, Duration::from_secs(90), true);
+    assert!(msg.contains(&format!("{KEYSCAN_TIMEOUT_ENV}=180")), "{msg}");
+    let msg = no_keys_message("h", 22, MAX_KEYSCAN_TIMEOUT, true);
+    assert!(!msg.contains(&format!("{KEYSCAN_TIMEOUT_ENV}=")), "{msg}");
+}
+
+#[test]
+fn no_keys_message_asks_about_reachability_when_port_is_closed() {
+    let msg = no_keys_message("h.example", 2222, Duration::from_secs(30), false);
+    assert!(msg.contains("h.example:2222"), "{msg}");
+    assert!(msg.contains("reachable"), "{msg}");
+    assert!(msg.contains("--host-key"), "{msg}");
+}
+
+#[test]
+fn port_probe_sees_a_real_loopback_listener() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    assert!(port_open_within(
+        "127.0.0.1",
+        port,
+        PORT_PROBE_BUDGET,
+        resolve_addrs,
+        TcpStream::connect_timeout,
+    ));
+    drop(listener);
+    assert!(!port_open_within(
+        "127.0.0.1",
+        port,
+        PORT_PROBE_BUDGET,
+        resolve_addrs,
+        TcpStream::connect_timeout,
+    ));
+}
+
+#[test]
+fn port_probe_bounds_a_hanging_resolver_by_the_budget() {
+    let budget = Duration::from_millis(200);
+    let start = Instant::now();
+    let open = port_open_within(
+        "h",
+        22,
+        budget,
+        |_, _| {
+            std::thread::sleep(Duration::from_secs(5));
+            Ok(vec![])
+        },
+        |_: &SocketAddr, _| Ok(()),
+    );
+    assert!(!open);
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        start.elapsed()
+    );
+}
+
+#[test]
+fn port_probe_shares_one_deadline_across_addresses() {
+    let budget = Duration::from_millis(300);
+    let addrs: Vec<SocketAddr> = (1..=10)
+        .map(|i| format!("192.0.2.{i}:22").parse().unwrap())
+        .collect();
+    let start = Instant::now();
+    let open = port_open_within(
+        "h",
+        22,
+        budget,
+        move |_, _| Ok(addrs),
+        |_: &SocketAddr, t: Duration| -> std::io::Result<()> {
+            std::thread::sleep(t.min(Duration::from_millis(100)));
+            Err(std::io::ErrorKind::TimedOut.into())
+        },
+    );
+    assert!(!open);
+    assert!(
+        start.elapsed() < Duration::from_millis(900),
+        "{:?}",
+        start.elapsed()
+    );
+}
