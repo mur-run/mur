@@ -657,12 +657,18 @@ fn an_mcp_server_the_seal_will_not_exec_is_not_reported_healthy() {
         c.detail
     );
 
-    // Granting the exact path makes the row healthy again.
-    let report = doctor_spawn(vec![abs.clone()], vec![("fake", abs)], None);
-    assert!(
-        report.iter().any(|c| c.name == "mcp:fake" && c.ok),
-        "{report:?}"
-    );
+    // Granting the exact path makes the row healthy again. Seatbelt turns a
+    // `spawn.allowed` literal into a `path-literal` exec rule; Landlock under
+    // `Allowlist` does not (`exec_grants()` is `fs_exec` alone outside Strict),
+    // so the same grant is not an exec rule there and this half is macOS-only.
+    #[cfg(target_os = "macos")]
+    {
+        let report = doctor_spawn(vec![abs.clone()], vec![("fake", abs)], None);
+        assert!(
+            report.iter().any(|c| c.name == "mcp:fake" && c.ok),
+            "{report:?}"
+        );
+    }
 }
 
 /// Acceptance 4: when every entry resolves, one quiet ✓ row and nothing else.
