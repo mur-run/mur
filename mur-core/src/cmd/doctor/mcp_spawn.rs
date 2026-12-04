@@ -47,12 +47,9 @@ pub(super) fn check(
 /// derives toolchain prefixes. Re-deriving any of that here is how the
 /// check drifted from the seal before.
 fn is_granted(launch: &Path, policy: &SandboxPolicy) -> bool {
-    let canon = std::fs::canonicalize(launch).unwrap_or_else(|_| launch.to_path_buf());
-    [launch, canon.as_path()].iter().any(|p| {
-        policy.spawn_allowed_paths.iter().any(|a| a == p)
-            || policy
-                .spawn_allowed_prefixes
-                .iter()
-                .any(|d| p.starts_with(d))
-    })
+    super::spawn_grants::launch_matches(
+        launch,
+        &policy.spawn_allowed_paths,
+        &policy.spawn_allowed_prefixes,
+    )
 }

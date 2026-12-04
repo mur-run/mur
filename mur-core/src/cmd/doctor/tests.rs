@@ -439,6 +439,15 @@ fn agent_doctor_flags_a_bare_grant_for_the_bundled_mcp_server() {
         "must print the exact absolute-path fix: {}",
         c.detail
     );
+    // One refusal, one ✗ row: `mcp_spawn:` owns it, so `mcp:` must not repeat it.
+    let mcp = report
+        .iter()
+        .find(|c| c.name == "mcp:mur-tools")
+        .unwrap_or_else(|| panic!("expected an mcp:mur-tools check, got: {report:?}"));
+    assert!(
+        mcp.ok,
+        "the refusal is reported once, by mcp_spawn: {mcp:?}"
+    );
 }
 
 #[cfg(unix)]
@@ -679,4 +688,34 @@ fn a_fully_resolving_allowlist_is_a_single_pass_row() {
     let rows: Vec<_> = report.iter().filter(|c| c.name == "spawn").collect();
     assert_eq!(rows.len(), 1, "{report:?}");
     assert!(rows[0].ok, "{:?}", rows[0]);
+}
+
+#[cfg(unix)]
+#[test]
+fn launch_matches_judges_the_written_and_the_resolved_path_alike() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let real_dir = tmp.path().join("real");
+    std::fs::create_dir(&real_dir).unwrap();
+    let real = real_dir.join("server");
+    std::fs::write(&real, b"").unwrap();
+    let link = tmp.path().join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let real = std::fs::canonicalize(&real).unwrap();
+    let real_dir = std::fs::canonicalize(&real_dir).unwrap();
+
+    // Exact file grant, matched through the symlink.
+    assert!(spawn_grants::launch_matches(
+        &link,
+        std::slice::from_ref(&real),
+        &[]
+    ));
+    // Directory grant, matched through the symlink.
+    assert!(spawn_grants::launch_matches(&link, &[], &[real_dir]));
+    // Neither: a sibling path is not a prefix match.
+    let other = tmp.path().join("other");
+    assert!(!spawn_grants::launch_matches(
+        &link,
+        std::slice::from_ref(&other),
+        std::slice::from_ref(&other)
+    ));
 }

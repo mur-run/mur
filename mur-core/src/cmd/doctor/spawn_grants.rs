@@ -6,6 +6,12 @@
 //! never read either — so an agent that lost its browser tools on every start
 //! still got an all-✓ report. Both checks here judge against the policy the
 //! runtime itself computes; nothing about resolution is re-derived.
+//!
+//! Limitation: the static check resolves bare names with doctor's own `PATH`,
+//! which can differ from the one a service-managed (e.g. launchd) agent starts
+//! with. When the agent is stopped, a name that only resolves in the caller's
+//! shell reads ✓ here; once it runs, `running.lock` records the real drop and
+//! this check reports it.
 
 use std::path::{Path, PathBuf};
 
@@ -73,8 +79,8 @@ fn spawn_drops(dropped: &[DroppedGrant]) -> impl Iterator<Item = &DroppedGrant> 
 fn describe(agent: &str, spawn: &SpawnEntitlement, d: &DroppedGrant, live_only: bool) -> String {
     if live_only {
         return format!(
-            "`{}` was dropped at the agent's last start — {} (it resolves now; \
-             `mur agent restart {agent}` should clear it)",
+            "`{}` was dropped at the agent's last start — {}; restart with \
+             `mur agent restart {agent}` and re-run doctor to see whether it still applies",
             d.path, d.reason
         );
     }
@@ -144,10 +150,18 @@ pub(super) fn mcp_exec_permitted(launch: &Path, policy: &SandboxPolicy) -> bool 
     if reach.unrestricted {
         return true;
     }
+    launch_matches(launch, &reach.files, &reach.dirs)
+}
+
+/// Whether `launch` (as written, or with symlinks resolved) is one of `files`
+/// or sits under one of `dirs`. The one comparison both MCP checks make —
+/// `mcp_exec_permitted` against `exec_reach()`, `mcp_spawn` against the spawn
+/// allowlist — so the two cannot drift on how a launch path is matched.
+pub(super) fn launch_matches(launch: &Path, files: &[PathBuf], dirs: &[PathBuf]) -> bool {
     let canon = std::fs::canonicalize(launch).unwrap_or_else(|_| launch.to_path_buf());
     [launch, canon.as_path()]
         .iter()
-        .any(|p| reach.files.iter().any(|f| f == p) || reach.dirs.iter().any(|d| p.starts_with(d)))
+        .any(|p| files.iter().any(|f| f == p) || dirs.iter().any(|d| p.starts_with(d)))
 }
 
 /// Detail for an `mcp:<server>` row whose launch target the seal will refuse.

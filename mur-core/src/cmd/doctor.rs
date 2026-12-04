@@ -484,7 +484,11 @@ pub fn agent_doctor(mur_home: &std::path::Path, name: &str) -> Result<Vec<Check>
                 let spawn_check = mcp_spawn::check(name, server, &resolved, &spawn_policy);
                 // #2715: "exists on disk" is not "the sandbox lets the agent
                 // exec it" — a server the seal refuses is not healthy.
-                let row = if spawn_grants::mcp_exec_permitted(&resolved, &spawn_policy) {
+                // `spawn_check` already names this exact refusal for the bundled
+                // server (with its own fix), so don't report it twice.
+                let row = if spawn_check.is_some()
+                    || spawn_grants::mcp_exec_permitted(&resolved, &spawn_policy)
+                {
                     Check::new(check_name, true, resolved.display().to_string())
                 } else {
                     Check::new(
