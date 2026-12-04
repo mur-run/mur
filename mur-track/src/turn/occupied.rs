@@ -68,6 +68,10 @@ pub(super) struct Scan {
     /// scan is incomplete, so a caller can say *why* it kept everything
     /// instead of reporting nothing to do (#2723).
     pub(super) opaque: Vec<OpaqueProcess>,
+    /// True when the process list, or some process in it, could not be
+    /// read at all — a cause of incompleteness no pid in `opaque` covers,
+    /// so it must be reported alongside them, not instead of them.
+    pub(super) failed: bool,
 }
 
 /// A process that runs as us but would not tell us its working directory,
@@ -103,11 +107,12 @@ pub(super) enum Probe {
 }
 
 pub(super) fn scan() -> Scan {
-    if let Some(opaque) = testing::blinded_by() {
+    if let Some((opaque, failed)) = testing::blinded_by() {
         return Scan {
             cwds: Vec::new(),
             complete: false,
             opaque,
+            failed,
         };
     }
     let mut opaque = Vec::new();
@@ -133,13 +138,18 @@ pub(super) fn classify(probes: impl IntoIterator<Item = Probe>, lenient: bool) -
         cwds: Vec::new(),
         complete: true,
         opaque: Vec::new(),
+        failed: false,
     };
     for p in probes {
         match p {
             Probe::Cwd(c) => out.cwds.push(c),
             Probe::Gone | Probe::Foreign | Probe::Hidden => {}
             Probe::Opaque if lenient => {}
-            Probe::Opaque | Probe::Failed => out.complete = false,
+            Probe::Opaque => out.complete = false,
+            Probe::Failed => {
+                out.complete = false;
+                out.failed = true;
+            }
         }
     }
     out
@@ -224,18 +234,19 @@ pub mod testing {
 
     thread_local! {
         static LENIENT: Cell<bool> = const { Cell::new(false) };
-        static BLINDED_BY: RefCell<Option<Vec<OpaqueProcess>>> = const { RefCell::new(None) };
+        static BLINDED_BY: RefCell<Option<(Vec<OpaqueProcess>, bool)>> = const { RefCell::new(None) };
     }
 
     /// From now on, on this thread, every scan comes back incomplete and
-    /// blames `procs`, whatever actually runs: the only way to drive the
+    /// blames `procs` — and, when `failed`, an unreadable process list or
+    /// process too — whatever actually runs: the only way to drive the
     /// "kept because the scan was blind" report on a machine that has no
     /// opaque process of ours.
-    pub fn pretend_scan_blinded_by(procs: Vec<OpaqueProcess>) {
-        BLINDED_BY.with(|b| *b.borrow_mut() = Some(procs));
+    pub fn pretend_scan_blind(procs: Vec<OpaqueProcess>, failed: bool) {
+        BLINDED_BY.with(|b| *b.borrow_mut() = Some((procs, failed)));
     }
 
-    pub(super) fn blinded_by() -> Option<Vec<OpaqueProcess>> {
+    pub(super) fn blinded_by() -> Option<(Vec<OpaqueProcess>, bool)> {
         BLINDED_BY.with(|b| b.borrow().clone())
     }
 
@@ -261,7 +272,7 @@ mod testing {
         false
     }
 
-    pub(super) fn blinded_by() -> Option<Vec<super::OpaqueProcess>> {
+    pub(super) fn blinded_by() -> Option<(Vec<super::OpaqueProcess>, bool)> {
         None
     }
 }

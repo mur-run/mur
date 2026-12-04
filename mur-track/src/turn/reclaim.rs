@@ -92,9 +92,12 @@ pub struct Survey {
     /// might be standing in any of them (#2723). Empty when the scan saw
     /// everything.
     pub blocked: Vec<StaleTrack>,
-    /// The processes that made the scan incomplete. Empty while `blocked`
-    /// is non-empty means the process list itself could not be read.
+    /// The processes of ours that refused inspection and so made the scan
+    /// incomplete.
     pub opaque: Vec<OpaqueProcess>,
+    /// The process list, or some process in it, could not be read at all.
+    /// Independent of `opaque`: a scan can fail on both counts at once.
+    pub scan_failed: bool,
 }
 
 /// Every turn track under `<project>/.worktrees/` that is safe to reclaim.
@@ -155,11 +158,13 @@ pub fn survey(project: &Path, grace: Duration) -> Result<Survey> {
     let scan = super::occupied::scan();
     if !scan.complete {
         // A blind scan shields every track; say so instead of reporting
-        // nothing to do.
+        // nothing to do. One blamed on no process still failed somewhere.
+        let scan_failed = scan.failed || scan.opaque.is_empty();
         return Ok(Survey {
             stale: Vec::new(),
             blocked: out,
             opaque: scan.opaque,
+            scan_failed,
         });
     }
     out.retain(|t| !super::occupied::shields(&t.path, &scan));

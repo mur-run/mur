@@ -129,9 +129,12 @@ struct Row {
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
     /// For a `blocked` row: the processes of ours that refused inspection.
-    /// Empty there means the process list itself could not be read.
     #[serde(skip_serializing_if = "Option::is_none")]
     blocked_by: Option<Vec<OpaqueProcess>>,
+    /// For a `blocked` row: the process list, or some process in it, could
+    /// not be read. Reported next to `blocked_by`, never folded into it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scan_failed: Option<bool>,
 }
 
 pub(crate) fn prune(
@@ -154,6 +157,7 @@ pub(crate) fn prune(
         .map(|t| Row {
             status: "blocked",
             blocked_by: Some(found.opaque.clone()),
+            scan_failed: Some(found.scan_failed),
             ..row_for(t)
         })
         .collect();
@@ -166,7 +170,7 @@ pub(crate) fn prune(
         if !(rows.is_empty() && !blocked.is_empty()) {
             print_table(out, &project, &rows, opts.dry_run)?;
         }
-        print_blocked(out, &project, &blocked, &found.opaque)?;
+        print_blocked(out, &project, &blocked, &found.opaque, found.scan_failed)?;
     }
     if rows.iter().any(|r| r.status == "failed") {
         anyhow::bail!("some turn tracks could not be reclaimed");
@@ -183,6 +187,7 @@ fn row_for(t: &StaleTrack) -> Row {
         patch: None,
         error: None,
         blocked_by: None,
+        scan_failed: None,
     }
 }
 
@@ -216,6 +221,7 @@ fn print_blocked(
     project: &Path,
     blocked: &[Row],
     opaque: &[OpaqueProcess],
+    scan_failed: bool,
 ) -> Result<()> {
     if blocked.is_empty() {
         return Ok(());
@@ -227,9 +233,15 @@ fn print_blocked(
         blocked.len(),
         project.display()
     )?;
-    if opaque.is_empty() {
-        writeln!(out, "  The process list could not be read.")?;
-    } else {
+    // Both causes can hold at once; naming a process must not hide a read
+    // failure (review on #2725).
+    if scan_failed {
+        writeln!(
+            out,
+            "  The process list, or a process in it, could not be read."
+        )?;
+    }
+    if !opaque.is_empty() {
         let who: Vec<String> = opaque
             .iter()
             .map(|p| match &p.name {

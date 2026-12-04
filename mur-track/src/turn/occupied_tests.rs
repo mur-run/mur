@@ -39,7 +39,21 @@ fn foreign_gone_and_hidden_processes_are_skipped() {
 /// A failure is never excused, not even in lenient mode.
 #[test]
 fn failed_probe_is_incomplete_even_when_lenient() {
-    assert!(!classify([Probe::Failed], true).complete);
+    let scan = classify([Probe::Failed], true);
+    assert!(!scan.complete);
+    assert!(scan.failed);
+}
+
+/// Review on #2725: an opaque process and a failed probe in one scan are
+/// two causes; the failure is recorded even though a pid can be named.
+#[test]
+fn failed_probe_is_recorded_next_to_an_opaque_one() {
+    let both = classify([Probe::Opaque, Probe::Failed], false);
+    assert!(!both.complete);
+    assert!(both.failed);
+    let opaque_only = classify([Probe::Opaque], false);
+    assert!(!opaque_only.complete);
+    assert!(!opaque_only.failed);
 }
 
 /// Lenient mode still sees a process that can be inspected.
