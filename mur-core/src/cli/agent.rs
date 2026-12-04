@@ -155,7 +155,7 @@ pub enum AgentAction {
     /// methods, and everything else was reachable only from inside murmur or
     /// not at all. Examples: `memory/reload` (re-read skills and memories after
     /// changing them on disk), `tasks/list`, `tasks/cancel`, `turn/steer`,
-    /// `model/set`. Methods are passed through as typed — the agent's own
+    /// `turn/background`, `model/set`. Methods are passed through as typed — the agent's own
     /// handler decides what it will answer.
     Dial {
         /// Agent name
