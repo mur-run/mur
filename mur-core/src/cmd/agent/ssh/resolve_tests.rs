@@ -59,3 +59,43 @@ fn a_fingerprint_is_taken_as_is_and_a_malformed_one_is_refused() {
     );
     assert!(resolve_key("SHA256:short").is_err());
 }
+
+#[test]
+fn keyscan_timeout_defaults_to_thirty_seconds() {
+    assert_eq!(keyscan_timeout_from(None), DEFAULT_KEYSCAN_TIMEOUT);
+    assert_eq!(DEFAULT_KEYSCAN_TIMEOUT, Duration::from_secs(30));
+}
+
+#[test]
+fn keyscan_timeout_honours_a_positive_override() {
+    assert_eq!(keyscan_timeout_from(Some("45")), Duration::from_secs(45));
+    assert_eq!(keyscan_timeout_from(Some(" 5 ")), Duration::from_secs(5));
+}
+
+#[test]
+fn keyscan_timeout_ignores_zero_and_garbage() {
+    for bad in ["0", "-3", "abc", ""] {
+        assert_eq!(
+            keyscan_timeout_from(Some(bad)),
+            DEFAULT_KEYSCAN_TIMEOUT,
+            "{bad:?}"
+        );
+    }
+}
+
+#[test]
+fn no_keys_message_says_slow_when_port_is_open() {
+    let msg = no_keys_message("h.example", 22, Duration::from_secs(30), true);
+    assert!(msg.contains("h.example:22"), "{msg}");
+    assert!(msg.contains("30s"), "{msg}");
+    assert!(msg.contains(KEYSCAN_TIMEOUT_ENV), "{msg}");
+    assert!(!msg.contains("is the host reachable"), "{msg}");
+}
+
+#[test]
+fn no_keys_message_asks_about_reachability_when_port_is_closed() {
+    let msg = no_keys_message("h.example", 2222, Duration::from_secs(30), false);
+    assert!(msg.contains("h.example:2222"), "{msg}");
+    assert!(msg.contains("reachable"), "{msg}");
+    assert!(msg.contains("--host-key"), "{msg}");
+}
