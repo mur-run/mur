@@ -276,6 +276,11 @@ pub const HITL_PENDING_METHOD: &str = "hitl/pending";
 /// never a `HitlResponse`, and never answers the pending approval.
 pub const HITL_SHADOW_VERDICT_METHOD: &str = "hitl/shadow_verdict";
 
+/// Shadow-skip spec §6.3: the TUI records that an in-scope gate got no
+/// verdict, and why. Same credential and audit-only contract as
+/// `HITL_SHADOW_VERDICT_METHOD`; shares its one-record-per-gate key.
+pub const HITL_SHADOW_SKIP_METHOD: &str = "hitl/shadow_skip";
+
 /// #2085: `message/send` param. With `can_approve: false`, an `Ask` call
 /// nobody has decided is parked for at most this many seconds (clamped to the
 /// turn's deadline) instead of refused at once; `mur agent hitl approve`

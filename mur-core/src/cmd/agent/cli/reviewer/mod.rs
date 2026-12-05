@@ -14,8 +14,10 @@ mod shadow;
 #[cfg(test)]
 pub(crate) use client::ReviewerModel;
 #[cfg(test)]
+pub(crate) use shadow::ShadowPlan;
+#[cfg(test)]
 pub(crate) use shadow::ShadowSink;
-pub(crate) use shadow::{should_shadow, spawn_shadow};
+pub(crate) use shadow::{run_shadow, shadow_plan};
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;

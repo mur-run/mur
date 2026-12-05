@@ -76,6 +76,8 @@ pub use test_private_agent::start_private_agent_for_test;
 mod self_approval_tests;
 
 #[cfg(test)]
+mod hitl_shadow_skip_tests;
+#[cfg(test)]
 mod hitl_shadow_tests;
 #[cfg(test)]
 mod hitl_tests;

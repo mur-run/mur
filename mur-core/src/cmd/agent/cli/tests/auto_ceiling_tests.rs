@@ -24,6 +24,7 @@ fn req(tool: &str, input: serde_json::Value) -> stream::HitlRequest {
         deadline: std::time::Instant::now() + std::time::Duration::from_secs(300),
         declared_risk: None,
         reviewer_eligible: false,
+        reviewer_ineligible: None,
     }
 }
 

@@ -331,6 +331,18 @@ pub(super) fn build_dispatcher(
         mur_common::hitl::HITL_SHADOW_VERDICT_METHOD,
         Box::new(
             crate::protocol::methods::hitl_shadow::HitlShadowHandler::new(
+                decisions.clone(),
+                runner.reviewer_registry(),
+                approval_authority.clone(),
+            ),
+        ),
+    );
+    // Shadow-skip spec §6.3: the in-scope gates that got no verdict, under
+    // the verdict's own key, so each gate has one record.
+    d.register(
+        mur_common::hitl::HITL_SHADOW_SKIP_METHOD,
+        Box::new(
+            crate::protocol::methods::hitl_shadow_skip::HitlShadowSkipHandler::new(
                 decisions,
                 runner.reviewer_registry(),
                 approval_authority.clone(),

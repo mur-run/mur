@@ -8,7 +8,7 @@
 
 use anyhow::Result;
 use mur_common::channel::{ChannelActor, EventKind};
-use mur_common::hitl::reviewer::HitlShadowVerdict;
+use mur_common::hitl::reviewer::{HitlShadowSkip, HitlShadowVerdict};
 
 use super::ChannelDecisionStore;
 
@@ -17,6 +17,16 @@ pub const SHADOW_KEY_PREFIX: &str = "hitl-shadow:";
 
 impl ChannelDecisionStore {
     pub fn record_shadow(&self, v: &HitlShadowVerdict) -> Result<()> {
+        self.record_shadow_note(&v.hitl_id, v.to_payload())
+    }
+
+    /// Shadow-skip spec §5: the same key as a verdict, so a gate has one
+    /// record in the log whichever kind it is.
+    pub fn record_shadow_skip(&self, s: &HitlShadowSkip) -> Result<()> {
+        self.record_shadow_note(&s.hitl_id, s.to_payload())
+    }
+
+    fn record_shadow_note(&self, hitl_id: &str, payload: serde_json::Value) -> Result<()> {
         let svc = self.sealing_service()?;
         let (channel_id, _) = self.writable_channel(&svc)?;
         svc.append_signed(
@@ -27,8 +37,8 @@ impl ChannelDecisionStore {
                 id: self.agent.clone(),
             },
             EventKind::Note,
-            v.to_payload(),
-            Some(format!("{SHADOW_KEY_PREFIX}{}", v.hitl_id)),
+            payload,
+            Some(format!("{SHADOW_KEY_PREFIX}{hitl_id}")),
         )?;
         Ok(())
     }

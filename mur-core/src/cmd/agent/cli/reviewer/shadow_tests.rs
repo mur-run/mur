@@ -10,10 +10,11 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use super::client::review;
-use super::{ReviewerModel, ShadowSink, TurnOrigin, should_shadow};
+use super::{ReviewerModel, ShadowPlan, ShadowSink, TurnOrigin, shadow_plan};
 use crate::cmd::agent::cli::app::App;
 use crate::cmd::agent::cli::stream::{HitlRequest, StreamMsg};
 use crate::cmd::agent::cli::{decide_hitl, handle_stream};
+use mur_common::hitl::reviewer::SkipReason;
 
 const TASK: &str = "t1";
 const ALLOW: &str = r#"{"decision":"allow","matches_user_request":true,"blast_radius":"turn_track","reason":"user asked to clean build"}"#;
@@ -41,12 +42,18 @@ impl ReviewerModel for Stub {
     }
 }
 
+/// Verdicts in `.0`, skips in `.1`.
 #[derive(Default)]
-struct Recorder(Mutex<Vec<Value>>);
+struct Recorder(Mutex<Vec<Value>>, Mutex<Vec<Value>>);
 
 impl ShadowSink for Recorder {
     fn send_verdict(&self, params: Value) -> BoxFuture<'_, anyhow::Result<()>> {
         self.0.lock().unwrap().push(params);
+        Box::pin(async { Ok(()) })
+    }
+
+    fn send_skip(&self, params: Value) -> BoxFuture<'_, anyhow::Result<()>> {
+        self.1.lock().unwrap().push(params);
         Box::pin(async { Ok(()) })
     }
 }
@@ -60,6 +67,7 @@ fn req(hitl_id: &str, tool: &str, input: Value, eligible: bool) -> HitlRequest {
         deadline: std::time::Instant::now() + Duration::from_secs(300),
         declared_risk: None,
         reviewer_eligible: eligible,
+        reviewer_ineligible: None,
     }
 }
 
@@ -105,6 +113,10 @@ fn gate(app: &mut App, r: HitlRequest, tx: &mpsc::Sender<StreamMsg>) {
 
 fn recorded(rec: &Recorder) -> Vec<Value> {
     rec.0.lock().unwrap().clone()
+}
+
+fn skipped(rec: &Recorder) -> Vec<Value> {
+    rec.1.lock().unwrap().clone()
 }
 
 /// Merge gate §9, CLI half: one shadow verdict, the gate still open, and the
@@ -189,60 +201,144 @@ async fn a_gate_shown_twice_is_reviewed_once() {
 }
 
 #[test]
-fn should_shadow_refuses_every_ineligible_case() {
-    let none = |f: &dyn Fn(&mut App, &mut HitlRequest)| {
+fn shadow_plan_names_every_skip_and_ignores_what_is_not_its_business() {
+    let plan = |f: &dyn Fn(&mut App, &mut HitlRequest)| {
         let (mut app, _rec) = shadow_app();
         let mut r = rm_build("h1");
         f(&mut app, &mut r);
-        should_shadow(&app, TASK, &r)
+        shadow_plan(&app, TASK, &r)
     };
-    let (app, _rec) = shadow_app();
+    let skip = |r| ShadowPlan::Skip(Some(r));
     assert_eq!(
-        should_shadow(&app, TASK, &rm_build("h1")),
-        Some(vec!["clean the build output".to_string()]),
+        plan(&|_, _| {}),
+        ShadowPlan::Review(vec!["clean the build output".to_string()]),
         "the baseline case does shadow"
     );
-    assert!(
-        none(&|a, _| a.reviewer.enabled = false).is_none(),
+    // Shadow is not running: no record at all.
+    assert_eq!(
+        plan(&|a, _| a.reviewer.enabled = false),
+        ShadowPlan::Nothing,
         "not the TUI"
     );
-    assert!(
-        none(&|a, _| a.reviewer.mode = ReviewerMode::Off).is_none(),
-        "mode off"
+    assert_eq!(
+        plan(&|a, _| a.reviewer.mode = ReviewerMode::Off),
+        ShadowPlan::Nothing,
+        "off"
     );
-    assert!(
-        none(&|a, _| a.reviewer.mode = ReviewerMode::On).is_none(),
-        "mode on is not shadow"
+    assert_eq!(
+        plan(&|a, _| a.reviewer.mode = ReviewerMode::On),
+        ShadowPlan::Nothing,
+        "on"
     );
-    assert!(
-        none(&|_, r| r.reviewer_eligible = false).is_none(),
-        "runtime said no"
+    assert_eq!(
+        plan(&|_, r| r.reviewer_eligible = false),
+        ShadowPlan::Nothing,
+        "out of scope, or an older runtime"
     );
-    assert!(
-        none(&|a, _| a.reviewer.note_turn(TASK, "x", TurnOrigin::Generated)).is_none(),
+    // The runtime excluded it: send the id, the runtime has the reason.
+    assert_eq!(
+        plan(&|_, r| {
+            r.reviewer_eligible = false;
+            r.reviewer_ineligible = Some("unparsed_command".into());
+        }),
+        ShadowPlan::Skip(None)
+    );
+    // Eligible, not judged: the CLI names why.
+    assert_eq!(
+        plan(&|a, _| a.reviewer.note_turn(TASK, "x", TurnOrigin::Generated)),
+        skip(SkipReason::UntrustedOrigin),
         "a Generated turn"
     );
-    assert!(
-        none(&|a, _| a.reviewer.reset_conversation()).is_none(),
+    assert_eq!(
+        plan(&|a, _| a.reviewer.reset_conversation()),
+        skip(SkipReason::UntrustedOrigin),
         "no recorded origin"
     );
-    assert!(
-        none(
+    assert_eq!(
+        plan(
             &|_, r| r.tool_input = json!({ "command": "rm -rf build sk-abcdefghijklmnopqrstuvwx" })
-        )
-        .is_none(),
+        ),
+        skip(SkipReason::InputRedacted),
         "redact_secrets fires"
     );
-    assert!(
-        none(&|_, r| r.tool_input =
-            json!({ "command": "rm -rf https://user:hunter2@example.com/x" }))
-        .is_none(),
+    assert_eq!(
+        plan(&|_, r| r.tool_input =
+            json!({ "command": "rm -rf https://user:hunter2@example.com/x" })),
+        skip(SkipReason::InputRedacted),
         "redact_credentials fires"
     );
-    assert!(
-        none(&|a, _| a.reviewer.config.as_mut().unwrap().model = None).is_none(),
-        "no model configured"
+    assert_eq!(
+        plan(&|a, _| a.reviewer.config.as_mut().unwrap().model = None),
+        skip(SkipReason::NoModel)
     );
+    assert_eq!(plan(&|a, _| a.cwd = None), skip(SkipReason::NoCwd));
+    // First failure wins: no model is checked before the origin.
+    assert_eq!(
+        plan(&|a, _| {
+            a.reviewer.config.as_mut().unwrap().model = None;
+            a.reviewer.note_turn(TASK, "x", TurnOrigin::Generated);
+        }),
+        skip(SkipReason::NoModel)
+    );
+}
+
+/// The observed case: `rm abc.txt` answered from a suggested reply. One
+/// skip record, no verdict, and the gate stays with the human.
+#[tokio::test]
+async fn a_generated_turn_sends_one_untrusted_origin_skip() {
+    let (mut app, rec) = shadow_app();
+    app.reviewer
+        .note_turn(TASK, "rm abc.txt", TurnOrigin::Generated);
+    let token = mur_common::hitl::approval_token::load_or_create(&app.home).unwrap();
+    let (tx, mut rx) = mpsc::channel(16);
+    gate(&mut app, rm_build("h1"), &tx);
+    app.hitl = None;
+    gate(&mut app, rm_build("h1"), &tx);
+    tokio::time::sleep(SETTLE).await;
+    assert!(recorded(&rec).is_empty());
+    let s = skipped(&rec);
+    assert_eq!(s.len(), 1, "one record per gate: {s:?}");
+    assert_eq!(s[0]["hitl_id"], "h1");
+    assert_eq!(s[0]["reason"], "untrusted_origin");
+    assert_eq!(s[0][mur_common::hitl::approval_token::PARAM], token);
+    assert!(app.hitl.is_some());
+    assert!(rx.try_recv().is_err(), "a skip is not surfaced");
+}
+
+#[tokio::test]
+async fn an_ineligible_gate_sends_its_id_without_a_reason() {
+    let (mut app, rec) = shadow_app();
+    let (tx, _rx) = mpsc::channel(16);
+    let mut r = req(
+        "n1",
+        "bash",
+        json!({ "command": "rm probe.tmp && echo done" }),
+        false,
+    );
+    r.reviewer_ineligible = Some("unparsed_command".into());
+    gate(&mut app, r, &tx);
+    tokio::time::sleep(SETTLE).await;
+    let s = skipped(&rec);
+    assert_eq!(s.len(), 1);
+    assert_eq!(s[0]["hitl_id"], "n1");
+    assert!(
+        s[0].get("reason").is_none(),
+        "the runtime's reason stands: {}",
+        s[0]
+    );
+}
+
+#[tokio::test]
+async fn mode_off_sends_nothing() {
+    let (mut app, rec) = shadow_app();
+    app.reviewer.mode = ReviewerMode::Off;
+    let (tx, _rx) = mpsc::channel(16);
+    let mut r = req("n1", "bash", json!({ "command": "rm a && b" }), false);
+    r.reviewer_ineligible = Some("unparsed_command".into());
+    gate(&mut app, r, &tx);
+    gate(&mut app, rm_build("h1"), &tx);
+    tokio::time::sleep(SETTLE).await;
+    assert!(recorded(&rec).is_empty() && skipped(&rec).is_empty());
 }
 
 #[test]
@@ -256,19 +352,25 @@ fn the_redaction_probes_really_fire() {
 }
 
 #[tokio::test]
-async fn review_is_none_on_timeout_error_and_off_schema_text() {
+async fn review_names_timeout_error_and_off_schema_text() {
+    use super::client::ReviewFailure;
     let t = Duration::from_millis(50);
     let u = || "u".to_string();
-    assert!(
+    assert_eq!(
         review(&Stub::Sleep(Duration::from_secs(5)), "m", t, u())
             .await
-            .is_none()
+            .unwrap_err(),
+        ReviewFailure::Timeout
     );
-    assert!(review(&Stub::Fail, "m", t, u()).await.is_none());
-    assert!(
+    assert_eq!(
+        review(&Stub::Fail, "m", t, u()).await.unwrap_err(),
+        ReviewFailure::Error
+    );
+    assert_eq!(
         review(&Stub::Reply("sure, go ahead"), "m", t, u())
             .await
-            .is_none()
+            .unwrap_err(),
+        ReviewFailure::OffSchema
     );
     let (reply, v) = review(&Stub::Reply(ALLOW), "m", t, u())
         .await
@@ -291,19 +393,40 @@ async fn an_auto_answered_gate_is_not_shadowed() {
     assert!(app.hitl.is_none(), "/auto answered the Write call");
     tokio::time::sleep(SETTLE).await;
     assert!(
-        recorded(&rec).is_empty(),
+        recorded(&rec).is_empty() && skipped(&rec).is_empty(),
         "no shadow dial for an auto-answered gate"
     );
 }
 
 #[tokio::test]
-async fn a_failed_model_records_nothing_and_keeps_the_gate() {
+async fn a_failed_model_records_a_skip_and_keeps_the_gate() {
+    for (stub, code) in [
+        (Stub::Fail, "model_error"),
+        (Stub::Reply("sure, go ahead"), "off_schema"),
+    ] {
+        let (mut app, rec) = shadow_app();
+        app.reviewer.shadow.seams.model = Some(Arc::new(stub));
+        let (tx, mut rx) = mpsc::channel(16);
+        gate(&mut app, rm_build("h1"), &tx);
+        tokio::time::sleep(SETTLE).await;
+        assert!(recorded(&rec).is_empty());
+        let s = skipped(&rec);
+        assert_eq!(s.len(), 1, "{code}");
+        assert_eq!(s[0]["reason"], code);
+        assert!(app.hitl.is_some());
+        assert!(rx.try_recv().is_err(), "a reviewer failure is not surfaced");
+    }
+}
+
+#[tokio::test]
+async fn a_timed_out_model_records_model_timeout() {
     let (mut app, rec) = shadow_app();
-    app.reviewer.shadow.seams.model = Some(Arc::new(Stub::Fail));
-    let (tx, mut rx) = mpsc::channel(16);
+    app.reviewer.config.as_mut().unwrap().timeout_ms = Some(20);
+    app.reviewer.shadow.seams.model = Some(Arc::new(Stub::Sleep(Duration::from_secs(5))));
+    let (tx, _rx) = mpsc::channel(16);
     gate(&mut app, rm_build("h1"), &tx);
     tokio::time::sleep(SETTLE).await;
-    assert!(recorded(&rec).is_empty());
-    assert!(app.hitl.is_some());
-    assert!(rx.try_recv().is_err(), "a reviewer failure is not surfaced");
+    let s = skipped(&rec);
+    assert_eq!(s.len(), 1);
+    assert_eq!(s[0]["reason"], "model_timeout");
 }

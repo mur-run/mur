@@ -14,25 +14,25 @@ use serde_json::{Value, json};
 use super::HitlRespondHandler;
 use crate::hitl::HitlApprovals;
 use crate::hitl::authority::ApprovalAuthority;
-use crate::hitl::batch::EligibleCall;
+use crate::hitl::batch::{EligibleCall, ReviewerTriage};
 use crate::hitl::reviewer_registry::ReviewerRegistry;
 use crate::hitl::store::{ChannelDecisionStore, DecisionStore, SHADOW_KEY_PREFIX};
 use crate::protocol::a2a_server::{HandlerError, MethodHandler, RequestContext};
 use crate::protocol::methods::hitl_shadow::HitlShadowHandler;
 
-const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+pub(super) const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 const AGENT: &str = "qa";
-const HASH: &str = "hash-h1";
+pub(super) const HASH: &str = "hash-h1";
 
-struct Rig {
-    tmp: tempfile::TempDir,
-    identity: Arc<AgentIdentity>,
-    store: Arc<ChannelDecisionStore>,
-    registry: Arc<ReviewerRegistry>,
-    handler: HitlShadowHandler,
+pub(super) struct Rig {
+    pub(super) tmp: tempfile::TempDir,
+    pub(super) identity: Arc<AgentIdentity>,
+    pub(super) store: Arc<ChannelDecisionStore>,
+    pub(super) registry: Arc<ReviewerRegistry>,
+    pub(super) handler: HitlShadowHandler,
 }
 
-fn rig() -> Rig {
+pub(super) fn rig() -> Rig {
     let tmp = tempfile::tempdir().unwrap();
     let identity = Arc::new(AgentIdentity::generate());
     let store = Arc::new(ChannelDecisionStore::new(
@@ -45,10 +45,10 @@ fn rig() -> Rig {
     registry.insert(
         "h1",
         HASH,
-        &EligibleCall {
+        &ReviewerTriage::Eligible(EligibleCall {
             paths: vec![PathBuf::from("/track/build/out")],
             bytes: Some(42),
-        },
+        }),
     );
     let handler = HitlShadowHandler::new(
         store.clone(),
@@ -64,7 +64,7 @@ fn rig() -> Rig {
     }
 }
 
-fn params(hitl_id: &str, token: Option<&str>) -> Value {
+pub(super) fn params(hitl_id: &str, token: Option<&str>) -> Value {
     let mut p = json!({
         "hitl_id": hitl_id,
         "model_id": "local/test",
@@ -80,12 +80,12 @@ fn params(hitl_id: &str, token: Option<&str>) -> Value {
     p
 }
 
-async fn call(r: &Rig, p: Value) -> Result<Value, HandlerError> {
+pub(super) async fn call(r: &Rig, p: Value) -> Result<Value, HandlerError> {
     r.handler.handle(Some(p), &RequestContext::none()).await
 }
 
 /// Every event in the store's channel, or none if it was never created.
-fn events(r: &Rig) -> (String, Vec<mur_common::channel::ChannelEvent>) {
+pub(super) fn events(r: &Rig) -> (String, Vec<mur_common::channel::ChannelEvent>) {
     let marker = r
         .tmp
         .path()

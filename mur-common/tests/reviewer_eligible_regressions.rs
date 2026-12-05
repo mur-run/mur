@@ -127,3 +127,125 @@ fn raised_tier_no_track_or_other_tool_is_ineligible() {
         "cwd outside"
     );
 }
+
+/// Shadow-skip spec §4.1: each runtime-side reason is reachable, and the
+/// first failing check names the call.
+#[test]
+fn classify_names_the_first_failing_rule() {
+    use mur_common::hitl::reviewer::{Eligibility, IneligibleReason as R, classify_eligibility};
+    let t = fixture();
+    let root = std::fs::canonicalize(t.path()).unwrap();
+    let linked = make_link(&root);
+    let track = TrackRoot {
+        root: &root,
+        cwd: &root,
+        skip_dirs: SKIP,
+        is_cache_dir: cache,
+    };
+    let d = RiskTier::Destructive;
+    let why = |input: serde_json::Value, s: RiskTier, f: RiskTier, tr: Option<&TrackRoot>| {
+        classify_eligibility("bash", &input, s, f, tr)
+    };
+    let cmd = |c: &str| serde_json::json!({ "command": c });
+    let ne = Eligibility::NotEligible;
+    assert_eq!(
+        why(cmd("rm -rf build/out"), RiskTier::Write, d, Some(&track)),
+        Eligibility::OutOfScope
+    );
+    assert_eq!(
+        classify_eligibility("write_file", &cmd("x"), d, d, Some(&track)),
+        Eligibility::OutOfScope
+    );
+    // Tier raised beats an unparseable command and a missing track.
+    assert_eq!(
+        why(cmd("rm a && echo b"), d, RiskTier::Privileged, None),
+        ne(R::TierRaised)
+    );
+    assert_eq!(why(cmd("rm a && echo b"), d, d, None), ne(R::NoTrack));
+    assert_eq!(
+        why(serde_json::json!({}), d, d, Some(&track)),
+        ne(R::NoCommand)
+    );
+    assert_eq!(
+        why(
+            cmd("rm sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+            d,
+            d,
+            Some(&track)
+        ),
+        ne(R::InputRedacted)
+    );
+    assert_eq!(
+        why(cmd("rm probe.tmp && echo done"), d, d, Some(&track)),
+        ne(R::UnparsedCommand)
+    );
+    assert_eq!(why(cmd("rm ../x"), d, d, Some(&track)), ne(R::OutsideTrack));
+    assert_eq!(
+        why(cmd("rm -rf secrets"), d, d, Some(&track)),
+        ne(R::HardAskPath)
+    );
+    assert_eq!(
+        why(cmd("rm -rf target/debug"), d, d, Some(&track)),
+        ne(R::SkipDir)
+    );
+    assert_eq!(
+        why(cmd("rm -rf cache"), d, d, Some(&track)),
+        ne(R::CacheDir)
+    );
+    if linked {
+        assert_eq!(
+            why(cmd("rm -rf link/x"), d, d, Some(&track)),
+            ne(R::Symlink)
+        );
+    }
+    // Operands left to right: the first bad operand names the call.
+    assert_eq!(
+        why(cmd("rm -rf target/debug secrets"), d, d, Some(&track)),
+        ne(R::SkipDir)
+    );
+    let gone = TrackRoot {
+        root: &root.join("no-such-dir"),
+        cwd: &root,
+        skip_dirs: SKIP,
+        is_cache_dir: cache,
+    };
+    assert_eq!(
+        why(cmd("rm old.txt"), d, d, Some(&gone)),
+        ne(R::TrackUnresolvable)
+    );
+    assert!(matches!(
+        why(cmd("rm -rf build/out"), d, d, Some(&track)),
+        Eligibility::Eligible(_)
+    ));
+}
+
+/// `eligible_paths` is `classify_eligibility` with the reason dropped.
+#[test]
+fn eligible_paths_agrees_with_classify_over_the_corpus() {
+    use mur_common::hitl::reviewer::{Eligibility, classify_eligibility, eligible_paths};
+    let t = fixture();
+    let root = std::fs::canonicalize(t.path()).unwrap();
+    make_link(&root);
+    let track = TrackRoot {
+        root: &root,
+        cwd: &root,
+        skip_dirs: SKIP,
+        is_cache_dir: cache,
+    };
+    let cmds = ELIGIBLE
+        .iter()
+        .chain(INELIGIBLE)
+        .chain(HARD_ASK)
+        .map(|c| c.cmd)
+        .chain(READONLY.iter().copied());
+    for c in cmds {
+        let input = serde_json::json!({ "command": c });
+        let tier = classify("bash", Some(&input));
+        let a = eligible_paths("bash", &input, tier, tier, Some(&track));
+        let b = match classify_eligibility("bash", &input, tier, tier, Some(&track)) {
+            Eligibility::Eligible(p) => Some(p),
+            _ => None,
+        };
+        assert_eq!(a, b, "{c}");
+    }
+}

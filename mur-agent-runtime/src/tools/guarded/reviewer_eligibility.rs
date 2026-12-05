@@ -6,11 +6,13 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use mur_common::hitl::RiskTier;
-use mur_common::hitl::reviewer::{TrackRoot, eligible_paths};
+use mur_common::hitl::reviewer::{
+    Eligibility, IneligibleReason, TrackRoot, classify_eligibility, in_reviewer_scope,
+};
 use mur_common::hitl::surface::is_human_surface;
 
 use crate::hitl::HitlDecision;
-use crate::hitl::batch::EligibleCall;
+use crate::hitl::batch::{EligibleCall, ReviewerTriage};
 
 /// Stop sizing here; the note records `None` ("at least this much").
 pub const SIZE_CEILING_BYTES: u64 = 1 << 30;
@@ -25,6 +27,20 @@ pub(crate) struct ConversationFacts {
     pub denial_held: bool,
 }
 
+impl ConversationFacts {
+    /// The first fact that excludes the call, in the spec §4.1 order.
+    fn first_failure(&self) -> Option<IneligibleReason> {
+        [
+            (self.hook_asked, IneligibleReason::HookAsked),
+            (self.intent_raised, IneligibleReason::IntentRaised),
+            (self.explicit_ask_rule, IneligibleReason::ExplicitAskRule),
+            (self.denial_held, IneligibleReason::DenialHeld),
+        ]
+        .into_iter()
+        .find_map(|(hit, r)| hit.then_some(r))
+    }
+}
+
 impl super::GuardedToolCall {
     pub(super) fn reviewer_call(
         &self,
@@ -33,36 +49,50 @@ impl super::GuardedToolCall {
         static_risk: RiskTier,
         final_risk: RiskTier,
         f: &ConversationFacts,
-    ) -> Option<EligibleCall> {
-        if f.hook_asked || f.intent_raised || f.explicit_ask_rule || f.denial_held {
-            return None;
+    ) -> ReviewerTriage {
+        // Shadow-skip spec §3: scope first, so an out-of-scope call never
+        // carries a reason.
+        if !in_reviewer_scope(&call.tool_name, static_risk) {
+            return ReviewerTriage::OutOfScope;
+        }
+        if let Some(r) = f.first_failure() {
+            return ReviewerTriage::NotEligible(r);
         }
         let root = self
             .track_roots
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(task_id)
-            .cloned()?;
-        let cwd = self
-            .session_cwd
+            .cloned();
+        let cwd = root.as_ref().map(|root| {
+            self.session_cwd
+                .as_ref()
+                .map(|c| c.for_turn(task_id))
+                .unwrap_or_else(|| root.clone())
+        });
+        let track = root
             .as_ref()
-            .map(|c| c.for_turn(task_id))
-            .unwrap_or_else(|| root.clone());
-        let track = TrackRoot {
-            root: &root,
-            cwd: &cwd,
-            skip_dirs: mur_track::turn::SKIP_DIRS,
-            is_cache_dir: mur_track::turn::is_cache_dir,
-        };
-        let paths = eligible_paths(
+            .zip(cwd.as_ref())
+            .map(|(root, cwd)| TrackRoot {
+                root,
+                cwd,
+                skip_dirs: mur_track::turn::SKIP_DIRS,
+                is_cache_dir: mur_track::turn::is_cache_dir,
+            });
+        match classify_eligibility(
             &call.tool_name,
             &call.input,
             static_risk,
             final_risk,
-            Some(&track),
-        )?;
-        let bytes = size_of(&paths);
-        Some(EligibleCall { paths, bytes })
+            track.as_ref(),
+        ) {
+            Eligibility::Eligible(paths) => {
+                let bytes = size_of(&paths);
+                ReviewerTriage::Eligible(EligibleCall { paths, bytes })
+            }
+            Eligibility::NotEligible(r) => ReviewerTriage::NotEligible(r),
+            Eligibility::OutOfScope => ReviewerTriage::OutOfScope,
+        }
     }
 
     /// Spec §4 rule 5: a deny from a human puts the reviewer off this
@@ -124,6 +154,33 @@ mod tests {
             std::os::unix::fs::symlink(td.path(), d.join("loop")).unwrap();
             assert_eq!(size_of(&[d]), Some(15), "a symlink is not followed");
         }
+    }
+
+    #[test]
+    fn facts_fail_in_table_order() {
+        let f = |h, i, e, d| ConversationFacts {
+            hook_asked: h,
+            intent_raised: i,
+            explicit_ask_rule: e,
+            denial_held: d,
+        };
+        assert_eq!(f(false, false, false, false).first_failure(), None);
+        assert_eq!(
+            f(true, true, true, true).first_failure(),
+            Some(IneligibleReason::HookAsked)
+        );
+        assert_eq!(
+            f(false, true, true, true).first_failure(),
+            Some(IneligibleReason::IntentRaised)
+        );
+        assert_eq!(
+            f(false, false, true, true).first_failure(),
+            Some(IneligibleReason::ExplicitAskRule)
+        );
+        assert_eq!(
+            f(false, false, false, true).first_failure(),
+            Some(IneligibleReason::DenialHeld)
+        );
     }
 
     #[test]

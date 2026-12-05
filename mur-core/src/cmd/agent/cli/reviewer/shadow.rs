@@ -1,6 +1,8 @@
 //! The shadow runner (spec §9, CLI half): for an eligible gate the human is
 //! about to see, ask the reviewer model what it would have decided and record
-//! that as audit evidence through `hitl/shadow_verdict`.
+//! that as audit evidence through `hitl/shadow_verdict`. Every other in-scope
+//! gate it sees gets a `hitl/shadow_skip` record with a reason code
+//! (shadow-skip spec §6.4), so coverage is countable.
 //!
 //! Shadow decides nothing. It never sends `tool/hitl_respond`, never touches
 //! `app.hitl`, and every failure is a `debug!` line: the human's prompt is
@@ -11,8 +13,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
-use mur_common::hitl::reviewer::ReviewerMode;
 use mur_common::hitl::reviewer::prompt::{PromptInput, user_prompt};
+use mur_common::hitl::reviewer::{ReviewerMode, SkipReason};
 use mur_common::hitl::tool_tier::classify_with_trigger;
 use serde_json::{Value, json};
 
@@ -24,6 +26,7 @@ use crate::cmd::agent::cli::stream::{HitlRequest, with_approval_token};
 /// tests record instead.
 pub(crate) trait ShadowSink: Send + Sync {
     fn send_verdict(&self, params: Value) -> BoxFuture<'_, anyhow::Result<()>>;
+    fn send_skip(&self, params: Value) -> BoxFuture<'_, anyhow::Result<()>>;
 }
 
 struct DialSink {
@@ -31,15 +34,15 @@ struct DialSink {
     agent: String,
 }
 
-impl ShadowSink for DialSink {
-    fn send_verdict(&self, params: Value) -> BoxFuture<'_, anyhow::Result<()>> {
+impl DialSink {
+    fn send(&self, method: &'static str, params: Value) -> BoxFuture<'_, anyhow::Result<()>> {
         let (home, agent) = (self.home.clone(), self.agent.clone());
         Box::pin(async move {
             tokio::task::spawn_blocking(move || {
                 crate::a2a_dial::dial_method(
                     &home,
                     &agent,
-                    mur_common::hitl::HITL_SHADOW_VERDICT_METHOD,
+                    method,
                     params,
                     crate::a2a_dial::DialMode::RequireRunning,
                 )
@@ -47,6 +50,16 @@ impl ShadowSink for DialSink {
             .await??;
             Ok(())
         })
+    }
+}
+
+impl ShadowSink for DialSink {
+    fn send_verdict(&self, params: Value) -> BoxFuture<'_, anyhow::Result<()>> {
+        self.send(mur_common::hitl::HITL_SHADOW_VERDICT_METHOD, params)
+    }
+
+    fn send_skip(&self, params: Value) -> BoxFuture<'_, anyhow::Result<()>> {
+        self.send(mur_common::hitl::HITL_SHADOW_SKIP_METHOD, params)
     }
 }
 
@@ -83,25 +96,93 @@ fn input_needs_redaction(input: &Value) -> bool {
     mur_common::redact::redact_secrets(&s) != s || mur_common::redact::redact_credentials(&s) != s
 }
 
-/// The trusted messages to review this gate against, or `None` when it must
-/// not be shadowed: reviewer off, not the TUI, not eligible, not a typed
-/// turn, already reviewed, or an input the redactors would change.
-pub(crate) fn should_shadow(app: &App, task_id: &str, req: &HitlRequest) -> Option<Vec<String>> {
-    let r = &app.reviewer;
-    if !r.enabled || r.mode != ReviewerMode::Shadow || !req.reviewer_eligible {
-        return None;
-    }
-    r.config.as_ref()?.model.as_ref()?;
-    app.cwd.as_ref()?;
-    if r.shadow.done.contains(&req.hitl_id) || input_needs_redaction(&req.tool_input) {
-        return None;
-    }
-    r.trusted_messages(task_id)
+/// What the shadow runner does with one gate (shadow-skip spec §6.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ShadowPlan {
+    /// Ask the model, against these trusted messages.
+    Review(Vec<String>),
+    /// Record a skip. `None` = the runtime excluded the call and records its
+    /// own reason; the CLI sends the id only.
+    Skip(Option<SkipReason>),
+    /// No record: shadow is not running, the gate was already handled, or
+    /// the call is out of scope (or from a runtime that does not say).
+    Nothing,
 }
 
-/// Review `req` in the background and record the verdict. Call only after
-/// [`should_shadow`] returned `msgs`.
-pub(crate) fn spawn_shadow(app: &mut App, task_id: &str, req: &HitlRequest, msgs: Vec<String>) {
+/// Decide what to do with a gate the human is about to see. The checks on
+/// an eligible call run in a fixed order; the first failure is the code.
+pub(crate) fn shadow_plan(app: &App, task_id: &str, req: &HitlRequest) -> ShadowPlan {
+    let r = &app.reviewer;
+    if !r.enabled || r.mode != ReviewerMode::Shadow || r.shadow.done.contains(&req.hitl_id) {
+        return ShadowPlan::Nothing;
+    }
+    if req.reviewer_ineligible.is_some() {
+        return ShadowPlan::Skip(None);
+    }
+    if !req.reviewer_eligible {
+        return ShadowPlan::Nothing;
+    }
+    let skip = |why| ShadowPlan::Skip(Some(why));
+    if r.config.as_ref().and_then(|c| c.model.as_ref()).is_none() {
+        return skip(SkipReason::NoModel);
+    }
+    if app.cwd.is_none() {
+        return skip(SkipReason::NoCwd);
+    }
+    if input_needs_redaction(&req.tool_input) {
+        return skip(SkipReason::InputRedacted);
+    }
+    match r.trusted_messages(task_id) {
+        Some(msgs) => ShadowPlan::Review(msgs),
+        None => skip(SkipReason::UntrustedOrigin),
+    }
+}
+
+/// Act on [`shadow_plan`]. Fire-and-forget either way: nothing here can
+/// reach the human's prompt.
+pub(crate) fn run_shadow(app: &mut App, task_id: &str, req: &HitlRequest, plan: ShadowPlan) {
+    match plan {
+        ShadowPlan::Nothing => {}
+        ShadowPlan::Skip(reason) => spawn_skip(app, &req.hitl_id, reason),
+        ShadowPlan::Review(msgs) => spawn_shadow(app, task_id, req, msgs),
+    }
+}
+
+fn sink(app: &App) -> Arc<dyn ShadowSink> {
+    app.reviewer.shadow.seams.sink.clone().unwrap_or_else(|| {
+        Arc::new(DialSink {
+            home: app.home.clone(),
+            agent: app.agent.clone(),
+        })
+    })
+}
+
+fn skip_params(home: &std::path::Path, hitl_id: &str, reason: Option<SkipReason>) -> Value {
+    let mut params = json!({ "hitl_id": hitl_id });
+    if let Some(r) = reason {
+        params["reason"] = json!(r);
+    }
+    with_approval_token(home, &mut params);
+    params
+}
+
+async fn send_skip(sink: &dyn ShadowSink, params: Value) {
+    if let Err(e) = sink.send_skip(params).await {
+        tracing::debug!(error = %e, "shadow skip not recorded");
+    }
+}
+
+fn spawn_skip(app: &mut App, hitl_id: &str, reason: Option<SkipReason>) {
+    app.reviewer.shadow.done.insert(hitl_id.to_string());
+    let sink = sink(app);
+    let params = skip_params(&app.home, hitl_id, reason);
+    tracing::debug!(%hitl_id, ?reason, "shadow-skipping gate");
+    tokio::spawn(async move { send_skip(sink.as_ref(), params).await });
+}
+
+/// Review `req` in the background and record the verdict, or a skip when the
+/// model gives none. Call only after [`shadow_plan`] returned `Review`.
+fn spawn_shadow(app: &mut App, task_id: &str, req: &HitlRequest, msgs: Vec<String>) {
     let (Some(cfg), Some(cwd)) = (app.reviewer.config.clone(), app.cwd.clone()) else {
         return;
     };
@@ -125,17 +206,13 @@ pub(crate) fn spawn_shadow(app: &mut App, task_id: &str, req: &HitlRequest, msgs
         track_root: &cwd,
     });
     let model = app.reviewer.shadow.seams.model.clone();
-    let sink = app.reviewer.shadow.seams.sink.clone().unwrap_or_else(|| {
-        Arc::new(DialSink {
-            home: app.home.clone(),
-            agent: app.agent.clone(),
-        })
-    });
+    let sink = sink(app);
     let home = app.home.clone();
     let hitl_id = req.hitl_id.clone();
     let timeout = cfg.timeout();
     tracing::debug!(%task_id, %hitl_id, "shadow-reviewing gate");
     tokio::spawn(async move {
+        let skip = |why| skip_params(&home, &hitl_id, Some(why));
         let model = match model
             .map(Ok)
             .unwrap_or_else(|| model_from_registry(&model_id))
@@ -143,11 +220,12 @@ pub(crate) fn spawn_shadow(app: &mut App, task_id: &str, req: &HitlRequest, msgs
             Ok(m) => m,
             Err(e) => {
                 tracing::debug!(error = %e, "reviewer model unavailable; no shadow verdict");
-                return;
+                return send_skip(sink.as_ref(), skip(SkipReason::ModelUnavailable)).await;
             }
         };
-        let Some((reply, v)) = review(model.as_ref(), &model_id, timeout, user).await else {
-            return;
+        let (reply, v) = match review(model.as_ref(), &model_id, timeout, user).await {
+            Ok(r) => r,
+            Err(f) => return send_skip(sink.as_ref(), skip(f.skip_reason())).await,
         };
         let mut params = json!({
             "hitl_id": hitl_id,
