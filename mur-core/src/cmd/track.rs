@@ -8,7 +8,9 @@
 
 use anyhow::{Context, Result};
 use clap::Subcommand;
-use mur_track::turn::reclaim::{StaleReason, StaleTrack, project_root, reclaim, stale_tracks};
+use mur_track::turn::reclaim::{
+    OpaqueProcess, StaleReason, StaleTrack, project_root, reclaim, survey,
+};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -119,12 +121,21 @@ struct Row {
     name: String,
     path: PathBuf,
     reason: &'static str,
-    /// `reclaimed`, `would_reclaim`, or `failed`.
+    /// `reclaimed`, `would_reclaim`, `failed`, or `blocked` (kept because
+    /// the process scan was incomplete; see `blocked_by`).
     status: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     patch: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+    /// For a `blocked` row: the processes that refused inspection and may
+    /// be ours (we could not rule that out).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    blocked_by: Option<Vec<OpaqueProcess>>,
+    /// For a `blocked` row: the process list, or some process in it, could
+    /// not be read. Reported next to `blocked_by`, never folded into it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scan_failed: Option<bool>,
 }
 
 pub(crate) fn prune(
@@ -134,18 +145,33 @@ pub(crate) fn prune(
     out: &mut dyn Write,
 ) -> Result<()> {
     let project = project_root(dir)?;
-    let stale = stale_tracks(&project, opts.grace)?;
+    let found = survey(&project, opts.grace)?;
     let patches = patch_dir(mur_home, &project);
-    let rows: Vec<Row> = stale
+    let rows: Vec<Row> = found
+        .stale
         .iter()
         .map(|t| one(&project, t, &patches, opts.dry_run))
         .collect();
+    let blocked: Vec<Row> = found
+        .blocked
+        .iter()
+        .map(|t| Row {
+            status: "blocked",
+            blocked_by: Some(found.opaque.clone()),
+            scan_failed: Some(found.scan_failed),
+            ..row_for(t)
+        })
+        .collect();
 
     if opts.json {
-        serde_json::to_writer_pretty(&mut *out, &rows)?;
+        let all: Vec<&Row> = rows.iter().chain(&blocked).collect();
+        serde_json::to_writer_pretty(&mut *out, &all)?;
         writeln!(out)?;
     } else {
-        print_table(out, &project, &rows, opts.dry_run)?;
+        if !(rows.is_empty() && !blocked.is_empty()) {
+            print_table(out, &project, &rows, opts.dry_run)?;
+        }
+        print_blocked(out, &project, &blocked, &found.opaque, found.scan_failed)?;
     }
     if rows.iter().any(|r| r.status == "failed") {
         anyhow::bail!("some turn tracks could not be reclaimed");
@@ -153,15 +179,21 @@ pub(crate) fn prune(
     Ok(())
 }
 
-fn one(project: &Path, t: &StaleTrack, patches: &Path, dry_run: bool) -> Row {
-    let mut row = Row {
+fn row_for(t: &StaleTrack) -> Row {
+    Row {
         name: t.name.clone(),
         path: t.path.clone(),
         reason: reason_label(t.reason),
         status: "would_reclaim",
         patch: None,
         error: None,
-    };
+        blocked_by: None,
+        scan_failed: None,
+    }
+}
+
+fn one(project: &Path, t: &StaleTrack, patches: &Path, dry_run: bool) -> Row {
+    let mut row = row_for(t);
     if dry_run {
         return row;
     }
@@ -180,6 +212,59 @@ fn one(project: &Path, t: &StaleTrack, patches: &Path, dry_run: bool) -> Row {
         }
     }
     row
+}
+
+/// Tracks an incomplete process scan kept, and which processes blinded it:
+/// without this, "No stale turn tracks" would read as nothing to do when
+/// the truth is "could not check" (#2723).
+fn print_blocked(
+    out: &mut dyn Write,
+    project: &Path,
+    blocked: &[Row],
+    opaque: &[OpaqueProcess],
+    scan_failed: bool,
+) -> Result<()> {
+    if blocked.is_empty() {
+        return Ok(());
+    }
+    writeln!(
+        out,
+        "Kept {} stale turn track(s) in {}: the process scan was incomplete, \
+         so any of them might be in use.",
+        blocked.len(),
+        project.display()
+    )?;
+    // Both causes can hold at once; naming a process must not hide a read
+    // failure (review on #2725).
+    if scan_failed {
+        writeln!(
+            out,
+            "  The process list, or a process in it, could not be read."
+        )?;
+    }
+    if !opaque.is_empty() {
+        let who: Vec<String> = opaque
+            .iter()
+            .map(|p| match &p.name {
+                Some(n) => format!("{} {n}", p.pid),
+                None => p.pid.to_string(),
+            })
+            .collect();
+        writeln!(
+            out,
+            "  Processes that refused inspection and may belong to you: {}",
+            who.join(", ")
+        )?;
+    }
+    for r in blocked {
+        writeln!(out, "  {:<12} {}", r.reason, r.name)?;
+    }
+    writeln!(
+        out,
+        "Once the process scan works again, run prune again to re-check; \
+         tracks still in use stay protected."
+    )?;
+    Ok(())
 }
 
 fn print_table(out: &mut dyn Write, project: &Path, rows: &[Row], dry_run: bool) -> Result<()> {

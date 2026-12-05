@@ -64,6 +64,26 @@ pub(super) struct Scan {
     /// False when some process we should have been able to inspect could
     /// not be read. Such a scan proves nothing about any track.
     pub(super) complete: bool,
+    /// The processes that refused inspection and may be ours (they run as
+    /// us, or their owner could not be read), filled only when the
+    /// scan is incomplete, so a caller can say *why* it kept everything
+    /// instead of reporting nothing to do (#2723).
+    pub(super) opaque: Vec<OpaqueProcess>,
+    /// True when the process list, or some process in it, could not be
+    /// read at all — a cause of incompleteness no pid in `opaque` covers,
+    /// so it must be reported alongside them, not instead of them.
+    pub(super) failed: bool,
+}
+
+/// A process that would not tell us its working directory and may be ours:
+/// it runs as us, or its owner could not be read either. It might be inside
+/// any track.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct OpaqueProcess {
+    pub pid: u32,
+    /// Its short command name, when the OS gives even that.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 /// What inspecting one process (or one entry of the process list) gave.
@@ -89,7 +109,21 @@ pub(super) enum Probe {
 }
 
 pub(super) fn scan() -> Scan {
-    classify(imp::probes(std::process::id()), testing::lenient())
+    if let Some((opaque, failed)) = testing::blinded_by() {
+        return Scan {
+            cwds: Vec::new(),
+            complete: false,
+            opaque,
+            failed,
+        };
+    }
+    let mut opaque = Vec::new();
+    let probes = imp::probes(std::process::id(), &mut opaque);
+    let mut scan = classify(probes, testing::lenient());
+    if !scan.complete {
+        scan.opaque = opaque;
+    }
+    scan
 }
 
 /// Fold probes into a [`Scan`]. `lenient` skips [`Probe::Opaque`] instead
@@ -99,13 +133,19 @@ pub(super) fn classify(probes: impl IntoIterator<Item = Probe>, lenient: bool) -
     let mut out = Scan {
         cwds: Vec::new(),
         complete: true,
+        opaque: Vec::new(),
+        failed: false,
     };
     for p in probes {
         match p {
             Probe::Cwd(c) => out.cwds.push(c),
             Probe::Gone | Probe::Foreign | Probe::Hidden => {}
             Probe::Opaque if lenient => {}
-            Probe::Opaque | Probe::Failed => out.complete = false,
+            Probe::Opaque => out.complete = false,
+            Probe::Failed => {
+                out.complete = false;
+                out.failed = true;
+            }
         }
     }
     out
@@ -155,6 +195,12 @@ pub(super) mod status {
         ids.try_into().ok()
     }
 
+    /// The command name on its `Name:` line: the same name `comm` holds.
+    pub(in super::super) fn name(status: &str) -> Option<String> {
+        let name = status.lines().find_map(|l| l.strip_prefix("Name:"))?.trim();
+        Some(name.to_owned()).filter(|n| !n.is_empty())
+    }
+
     /// Classify a process whose working directory refused us, from the
     /// result of reading its `status`; `mine` are our own uids. See the
     /// module docs for the rule.
@@ -185,10 +231,25 @@ pub(super) fn shields(track: &Path, scan: &Scan) -> bool {
 /// `test-support` feature) for crates that drive the reclaimer in theirs.
 #[cfg(any(test, feature = "test-support"))]
 pub mod testing {
-    use std::cell::Cell;
+    use super::OpaqueProcess;
+    use std::cell::{Cell, RefCell};
 
     thread_local! {
         static LENIENT: Cell<bool> = const { Cell::new(false) };
+        static BLINDED_BY: RefCell<Option<(Vec<OpaqueProcess>, bool)>> = const { RefCell::new(None) };
+    }
+
+    /// From now on, on this thread, every scan comes back incomplete and
+    /// blames `procs` — and, when `failed`, an unreadable process list or
+    /// process too — whatever actually runs: the only way to drive the
+    /// "kept because the scan was blind" report on a machine that has no
+    /// opaque process of ours.
+    pub fn pretend_scan_blind(procs: Vec<OpaqueProcess>, failed: bool) {
+        BLINDED_BY.with(|b| *b.borrow_mut() = Some((procs, failed)));
+    }
+
+    pub(super) fn blinded_by() -> Option<(Vec<OpaqueProcess>, bool)> {
+        BLINDED_BY.with(|b| b.borrow().clone())
     }
 
     /// From now on, on this thread, a process that refuses inspection and
@@ -212,35 +273,50 @@ mod testing {
     pub(super) fn lenient() -> bool {
         false
     }
+
+    pub(super) fn blinded_by() -> Option<(Vec<super::OpaqueProcess>, bool)> {
+        None
+    }
 }
 
 #[cfg(target_os = "linux")]
 pub(super) mod imp {
-    use super::Probe;
+    use super::{OpaqueProcess, Probe};
     use std::io::{self, ErrorKind};
 
-    pub(super) fn probes(me: u32) -> Vec<Probe> {
+    /// Probe every process but `me`; the ones that come back
+    /// [`Probe::Opaque`] are also pushed onto `opaque`.
+    pub(super) fn probes(me: u32, opaque: &mut Vec<OpaqueProcess>) -> Vec<Probe> {
         let (Ok(entries), Ok(mine)) = (std::fs::read_dir("/proc"), uids("self")) else {
             return vec![Probe::Failed];
         };
         super::probe_all(entries.map(|e| e.map(|e| e.file_name())), me, |pid| {
-            probe(pid, &mine)
+            let (p, name) = inspect(pid, &mine);
+            if p == Probe::Opaque {
+                opaque.push(OpaqueProcess { pid, name });
+            }
+            p
         })
     }
 
-    /// Inspect `pid`; `mine` are our own uids.
-    pub(in super::super) fn probe(pid: u32, mine: &[u32]) -> Probe {
+    /// Inspect `pid`; `mine` are our own uids. The command name is set
+    /// only when `pid` refused its directory, and comes from the very
+    /// `status` read that judged it, so a pid reused after the scan cannot
+    /// lend the report another process's name.
+    pub(in super::super) fn inspect(pid: u32, mine: &[u32]) -> (Probe, Option<String>) {
         match std::fs::read_link(format!("/proc/{pid}/cwd")) {
-            Ok(c) => Probe::Cwd(c),
-            Err(e) if e.kind() == ErrorKind::NotFound => Probe::Gone,
+            Ok(c) => (Probe::Cwd(c), None),
+            Err(e) if e.kind() == ErrorKind::NotFound => (Probe::Gone, None),
             // The owner comes from `status`, which stays readable when
             // `cwd` does not. Not from the `/proc/<pid>` inode: for a
             // nondumpable process that reports root, which would pass our
             // own child off as another user's.
             Err(e) if e.kind() == ErrorKind::PermissionDenied => {
-                super::status::judge(std::fs::read_to_string(format!("/proc/{pid}/status")), mine)
+                let status = std::fs::read_to_string(format!("/proc/{pid}/status"));
+                let name = status.as_deref().ok().and_then(super::status::name);
+                (super::status::judge(status, mine), name)
             }
-            Err(_) => Probe::Failed,
+            Err(_) => (Probe::Failed, None),
         }
     }
 
@@ -253,7 +329,7 @@ pub(super) mod imp {
 
 #[cfg(target_os = "macos")]
 pub(super) mod imp {
-    use super::Probe;
+    use super::{OpaqueProcess, Probe};
     use std::ffi::CStr;
     use std::os::unix::ffi::OsStrExt;
     use std::path::PathBuf;
@@ -262,14 +338,36 @@ pub(super) mod imp {
     /// buffer and filling it.
     const PID_SLACK: usize = 64;
 
-    pub(super) fn probes(me: u32) -> Vec<Probe> {
+    /// Probe every process but `me`; the ones that come back
+    /// [`Probe::Opaque`] are also pushed onto `opaque`.
+    pub(super) fn probes(me: u32, opaque: &mut Vec<OpaqueProcess>) -> Vec<Probe> {
         let (Some(pids), Ok(mine)) = (pids(), uids(me as libc::pid_t)) else {
             return vec![Probe::Failed];
         };
         pids.into_iter()
             .filter(|&p| p > 0 && p as u32 != me)
-            .map(|p| cwd_of(p, &mine))
+            .map(|p| {
+                let (probe, name) = cwd_of(p, &mine);
+                if probe == Probe::Opaque {
+                    opaque.push(OpaqueProcess {
+                        pid: p as u32,
+                        name,
+                    });
+                }
+                probe
+            })
             .collect()
+    }
+
+    /// The short command name in `info`.
+    fn comm(info: &ProcBsdShortInfo) -> Option<String> {
+        let bytes: Vec<u8> = info
+            .comm
+            .iter()
+            .take_while(|&&c| c != 0)
+            .map(|&c| c as u8)
+            .collect();
+        Some(String::from_utf8_lossy(&bytes).into_owned()).filter(|n| !n.is_empty())
     }
 
     fn pids() -> Option<Vec<libc::pid_t>> {
@@ -289,8 +387,9 @@ pub(super) mod imp {
         Some(buf)
     }
 
-    /// Inspect `pid`; `mine` are our own uids.
-    fn cwd_of(pid: libc::pid_t, mine: &[libc::uid_t]) -> Probe {
+    /// Inspect `pid`; `mine` are our own uids. The name is set only when
+    /// `pid` refused its directory, see [`inspect_refused`].
+    fn cwd_of(pid: libc::pid_t, mine: &[libc::uid_t]) -> (Probe, Option<String>) {
         // SAFETY: an all-zero proc_vnodepathinfo is a valid value.
         let mut info: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
         let size = size_of::<libc::proc_vnodepathinfo>() as libc::c_int;
@@ -306,9 +405,9 @@ pub(super) mod imp {
         };
         if got != size {
             return match std::io::Error::last_os_error().raw_os_error() {
-                Some(libc::ESRCH) => Probe::Gone,
-                Some(libc::EPERM) => refused(pid, mine),
-                _ => Probe::Failed,
+                Some(libc::ESRCH) => (Probe::Gone, None),
+                Some(libc::EPERM) => inspect_refused(pid, mine),
+                _ => (Probe::Failed, None),
             };
         }
         let raw = &info.pvi_cdir.vip_path;
@@ -317,19 +416,32 @@ pub(super) mod imp {
         let bytes: &[u8] =
             unsafe { std::slice::from_raw_parts(raw.as_ptr().cast(), size_of_val(raw)) };
         let Ok(path) = CStr::from_bytes_until_nul(bytes) else {
-            return Probe::Failed;
+            return (Probe::Failed, None);
         };
-        match path.to_bytes() {
+        let probe = match path.to_bytes() {
             [] => Probe::Gone,
             p => Probe::Cwd(PathBuf::from(std::ffi::OsStr::from_bytes(p))),
-        }
+        };
+        (probe, None)
     }
 
     /// Classify a process whose working directory was refused to us. A
     /// sandbox can refuse our own processes, so `EPERM` alone proves
     /// nothing; see the module docs for the rule.
-    pub(in super::super) fn refused(pid: libc::pid_t, mine: &[libc::uid_t]) -> Probe {
-        judge(uids(pid), mine, || task_info(pid))
+    ///
+    /// Alongside the verdict comes the command name. Owner and name come
+    /// from one `short_info` answer, so a pid reused after the scan cannot
+    /// lend the report another process's name.
+    pub(in super::super) fn inspect_refused(
+        pid: libc::pid_t,
+        mine: &[libc::uid_t],
+    ) -> (Probe, Option<String>) {
+        let info = short_info(pid);
+        let name = info.as_ref().ok().and_then(comm);
+        (
+            judge(info.map(|i| owner(&i)), mine, || task_info(pid)),
+            name,
+        )
     }
 
     /// The refusal rule on its own, fed the owner query's result and a way
@@ -396,6 +508,14 @@ pub(super) mod imp {
 
     /// Effective, real and saved uids of `pid`.
     pub(in super::super) fn uids(pid: libc::pid_t) -> std::io::Result<[libc::uid_t; 3]> {
+        short_info(pid).map(|i| owner(&i))
+    }
+
+    fn owner(info: &ProcBsdShortInfo) -> [libc::uid_t; 3] {
+        [info.uid, info.ruid, info.svuid]
+    }
+
+    fn short_info(pid: libc::pid_t) -> std::io::Result<ProcBsdShortInfo> {
         // SAFETY: the struct is plain integers; all-zero is a valid value.
         let mut info: ProcBsdShortInfo = unsafe { std::mem::zeroed() };
         let size = size_of::<ProcBsdShortInfo>() as libc::c_int;
@@ -407,15 +527,15 @@ pub(super) mod imp {
         if got != size {
             return Err(std::io::Error::last_os_error());
         }
-        Ok([info.uid, info.ruid, info.svuid])
+        Ok(info)
     }
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 mod imp {
-    use super::Probe;
+    use super::{OpaqueProcess, Probe};
 
-    pub(super) fn probes(_me: u32) -> Vec<Probe> {
+    pub(super) fn probes(_me: u32, _opaque: &mut Vec<OpaqueProcess>) -> Vec<Probe> {
         Vec::new()
     }
 }

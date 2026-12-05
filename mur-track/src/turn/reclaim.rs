@@ -80,7 +80,35 @@ pub struct StaleTrack {
     pub reason: StaleReason,
 }
 
+pub use super::occupied::OpaqueProcess;
+
+/// What [`survey`] found under `<project>/.worktrees/`.
+#[derive(Debug, Default)]
+pub struct Survey {
+    /// Tracks safe to reclaim now.
+    pub stale: Vec<StaleTrack>,
+    /// Tracks that met every rule but were kept because the process scan
+    /// was incomplete: some process that may be ours could not be
+    /// inspected, so it might be standing in any of them (#2723). Empty
+    /// when the scan saw everything.
+    pub blocked: Vec<StaleTrack>,
+    /// The processes that refused inspection and may be ours (they run as
+    /// us, or their owner could not be read), and so made the scan
+    /// incomplete.
+    pub opaque: Vec<OpaqueProcess>,
+    /// The process list, or some process in it, could not be read at all.
+    /// Independent of `opaque`: a scan can fail on both counts at once.
+    pub scan_failed: bool,
+}
+
 /// Every turn track under `<project>/.worktrees/` that is safe to reclaim.
+/// [`survey`] says the same, plus what an incomplete scan made it keep.
+pub fn stale_tracks(project: &Path, grace: Duration) -> Result<Vec<StaleTrack>> {
+    survey(project, grace).map(|s| s.stale)
+}
+
+/// Which turn tracks under `<project>/.worktrees/` are safe to reclaim, and
+/// which would be but for a process scan that could not see everything.
 ///
 /// A directory counts as a turn track only when git has it registered as a
 /// worktree of `project` and its git dir holds the turn base file — or, for a
@@ -91,10 +119,10 @@ pub struct StaleTrack {
 /// through the project, not through the track's `.git` pointer: a gutted
 /// track may have lost that pointer, and git run inside it would then answer
 /// for the project repo.
-pub fn stale_tracks(project: &Path, grace: Duration) -> Result<Vec<StaleTrack>> {
+pub fn survey(project: &Path, grace: Duration) -> Result<Survey> {
     let root = project.join(WORKTREES_DIR);
     let Ok(entries) = std::fs::read_dir(&root) else {
-        return Ok(Vec::new());
+        return Ok(Survey::default());
     };
     let admin = common_git_dir(project)?.join("worktrees");
     let now = SystemTime::now();
@@ -124,12 +152,27 @@ pub fn stale_tracks(project: &Path, grace: Duration) -> Result<Vec<StaleTrack>> 
             });
         }
     }
-    if !out.is_empty() {
-        let scan = super::occupied::scan();
-        out.retain(|t| !super::occupied::shields(&t.path, &scan));
-    }
     out.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(out)
+    if out.is_empty() {
+        return Ok(Survey::default());
+    }
+    let scan = super::occupied::scan();
+    if !scan.complete {
+        // A blind scan shields every track; say so instead of reporting
+        // nothing to do. One blamed on no process still failed somewhere.
+        let scan_failed = scan.failed || scan.opaque.is_empty();
+        return Ok(Survey {
+            stale: Vec::new(),
+            blocked: out,
+            opaque: scan.opaque,
+            scan_failed,
+        });
+    }
+    out.retain(|t| !super::occupied::shields(&t.path, &scan));
+    Ok(Survey {
+        stale: out,
+        ..Survey::default()
+    })
 }
 
 /// Does git's admin dir `git_dir` belong to the worktree at `path`? Guards

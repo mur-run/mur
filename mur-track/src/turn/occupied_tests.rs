@@ -39,7 +39,21 @@ fn foreign_gone_and_hidden_processes_are_skipped() {
 /// A failure is never excused, not even in lenient mode.
 #[test]
 fn failed_probe_is_incomplete_even_when_lenient() {
-    assert!(!classify([Probe::Failed], true).complete);
+    let scan = classify([Probe::Failed], true);
+    assert!(!scan.complete);
+    assert!(scan.failed);
+}
+
+/// Review on #2725: an opaque process and a failed probe in one scan are
+/// two causes; the failure is recorded even though a pid can be named.
+#[test]
+fn failed_probe_is_recorded_next_to_an_opaque_one() {
+    let both = classify([Probe::Opaque, Probe::Failed], false);
+    assert!(!both.complete);
+    assert!(both.failed);
+    let opaque_only = classify([Probe::Opaque], false);
+    assert!(!opaque_only.complete);
+    assert!(!opaque_only.failed);
 }
 
 /// Lenient mode still sees a process that can be inspected.
@@ -83,6 +97,19 @@ fn status_uids_reads_the_whole_uid_line() {
     assert_eq!(uids("Uid:\t1000\tx\n"), None);
     assert_eq!(uids("Uid:\t\n"), None);
     assert_eq!(uids("Name:\tnone\n"), None);
+}
+
+/// Review on #2725: the name reported for an opaque process is read from
+/// the same `status` text that judged it, never from a second lookup.
+#[test]
+fn status_name_reads_the_name_line() {
+    use super::occupied::status::name;
+    assert_eq!(
+        name("Name:\tlogin\nUid:\t501\t0\t0\t0\n").as_deref(),
+        Some("login")
+    );
+    assert_eq!(name("Name:\t\nUid:\t1\n"), None);
+    assert_eq!(name("Uid:\t1000\n"), None);
 }
 
 /// Review on #2649: a `Uid:` line holding fewer (or more) than the four
@@ -240,8 +267,15 @@ mod linux {
         assert_eq!(report, READY, "child setup failed: {:?}", report as char);
 
         let mine = imp::uids("self").unwrap();
-        let probe = imp::probe(child.0 as u32, &mine);
+        let (probe, name) = imp::inspect(child.0 as u32, &mine);
         assert_ne!(probe, Probe::Foreign, "our own child passed as a stranger");
+        if probe == Probe::Opaque {
+            // Review on #2725: the name comes with the verdict. A forked
+            // child carries the name of the thread that forked it, which
+            // under the test harness is the test's thread, not `main`.
+            let comm = std::fs::read_to_string("/proc/thread-self/comm").unwrap();
+            assert_eq!(name.as_deref(), Some(comm.trim_end()));
+        }
         if can_ptrace() {
             // Root in a container reads the link regardless of dumpability.
             assert!(
@@ -391,7 +425,7 @@ mod linux_live {
         assert_eq!(mine, [UNPRIVILEGED; 4], "scanner credentials");
         let refused = std::fs::read_link(format!("/proc/{pid}/cwd")).unwrap_err();
         assert_eq!(refused.kind(), std::io::ErrorKind::PermissionDenied);
-        let probe = imp::probe(pid, &mine);
+        let probe = imp::inspect(pid, &mine).0;
         assert_eq!(probe, Probe::Opaque, "setuid helper of ours");
         assert!(
             shields(&track, &scan()),
@@ -430,7 +464,7 @@ mod macos {
     fn readable_process_of_ours_is_hidden() {
         assert_eq!(imp::judge(Ok([501; 3]), &[501], || Ok(())), Probe::Hidden);
         let me = std::process::id() as libc::pid_t;
-        assert_eq!(imp::refused(me, &mine()), Probe::Hidden);
+        assert_eq!(imp::inspect_refused(me, &mine()).0, Probe::Hidden);
     }
 
     /// A process of ours that refuses the task-info query too might be
@@ -484,7 +518,7 @@ mod macos {
         if unsafe { libc::geteuid() } == 0 {
             return; // as root, pid 1's uid is ours
         }
-        assert_eq!(imp::refused(1, &mine()), Probe::Foreign);
+        assert_eq!(imp::inspect_refused(1, &mine()).0, Probe::Foreign);
     }
 
     #[test]
@@ -496,6 +530,19 @@ mod macos {
             unsafe { libc::_exit(0) };
         }
         unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
-        assert_eq!(imp::refused(pid, &mine()), Probe::Gone);
+        assert_eq!(imp::inspect_refused(pid, &mine()), (Probe::Gone, None));
+    }
+
+    /// Review on #2725: the name comes from the same `short_info` answer
+    /// as the owner, through the real kernel query — pid 1 is `launchd`.
+    #[test]
+    fn refused_process_name_comes_with_the_verdict() {
+        // SAFETY: plain getter.
+        if unsafe { libc::geteuid() } == 0 {
+            return; // as root, pid 1's uid is ours
+        }
+        let (probe, name) = imp::inspect_refused(1, &mine());
+        assert_eq!(probe, Probe::Foreign);
+        assert_eq!(name.as_deref(), Some("launchd"));
     }
 }
