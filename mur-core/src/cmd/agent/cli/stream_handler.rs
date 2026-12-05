@@ -96,8 +96,9 @@ pub(super) fn handle_stream(app: &mut App, msg: StreamMsg, tx: &mpsc::Sender<Str
             }
             // Reviewer shadow (spec §9): only a gate a human is about to see,
             // so after every auto lane. It records evidence and decides nothing.
-            if !auto && let Some(msgs) = reviewer::should_shadow(app, &task_id, &req) {
-                reviewer::spawn_shadow(app, &task_id, &req, msgs);
+            if !auto {
+                let plan = reviewer::shadow_plan(app, &task_id, &req);
+                reviewer::run_shadow(app, &task_id, &req, plan);
             }
             app.hitl = Some(req);
             // A new gate always opens at the top of its own input, with the

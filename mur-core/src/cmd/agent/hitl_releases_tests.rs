@@ -164,7 +164,8 @@ fn shadow_table_shows_model_human_and_size() {
 
     let out = f.report(true, false);
     let lines: Vec<&str> = out.lines().collect();
-    assert_eq!(lines.len(), 3, "{out}");
+    assert_eq!(lines.len(), 4, "header, two rows, coverage: {out}");
+    assert_eq!(lines[3], "judged 2 / 2", "{out}");
     assert!(lines[0].starts_with("WHEN"), "{out}");
     assert!(
         lines[1].contains("ask") && lines[1].contains(NO_ANSWER),
@@ -294,12 +295,13 @@ fn labels_cannot_inject_terminal_control_codes() {
     f.shadow("h1", Decision::Allow, Some(1));
     f.answer("h1", false, CLI_SURFACE, "bash: ls\x1b[2K\rFAKE ROW\nallow");
     f.answer("h9", true, REVIEWER_SURFACE, "rm\x1b]0;x\x07 -r dist");
-    for out in [f.report(true, false), f.report(false, false)] {
+    // `--shadow` adds the coverage line (shadow-skip spec §8).
+    for (out, lines) in [(f.report(true, false), 3), (f.report(false, false), 2)] {
         assert!(
             !out.contains('\x1b') && !out.contains('\r') && !out.contains('\x07'),
             "{out:?}"
         );
-        assert_eq!(out.lines().count(), 2, "one header, one row: {out:?}");
+        assert_eq!(out.lines().count(), lines, "header, one row: {out:?}");
     }
 }
 
@@ -377,4 +379,144 @@ fn plain_releases_json_lists_reviewer_answers() {
     assert_eq!(rows[0]["hitl_id"], "h9");
     assert_eq!(rows[0]["action_hash"], "hash-h9");
     assert_eq!(rows[0]["label"], "bash: rm -r dist");
+}
+
+mod skip_report {
+    use mur_common::hitl::reviewer::{HitlShadowSkip, IneligibleReason, ShadowOutcome, SkipReason};
+
+    use super::*;
+
+    impl Fixture {
+        fn skip(&self, hitl_id: &str, outcome: ShadowOutcome) {
+            self.store()
+                .record_shadow_skip(&HitlShadowSkip {
+                    hitl_id: hitl_id.into(),
+                    action_hash: format!("hash-{hitl_id}"),
+                    outcome,
+                })
+                .unwrap();
+        }
+
+        fn view(&self, view: View, json: bool) -> (String, Option<String>) {
+            report_view(&self.home, AGENT, view, json, Utc::now()).unwrap()
+        }
+    }
+
+    fn untrusted() -> ShadowOutcome {
+        ShadowOutcome::Skipped(SkipReason::UntrustedOrigin)
+    }
+
+    fn unparsed() -> ShadowOutcome {
+        ShadowOutcome::NotEligible(IneligibleReason::UnparsedCommand)
+    }
+
+    #[test]
+    fn the_shadow_table_ends_with_a_coverage_line() {
+        let f = Fixture::new();
+        f.shadow("h1", Decision::Allow, Some(1));
+        f.skip("h2", untrusted());
+        f.skip("h3", unparsed());
+        f.skip("h4", unparsed());
+        let out = f.report(true, false);
+        assert_eq!(
+            out.lines().last().unwrap(),
+            "judged 1 / 4 · skipped: untrusted_origin 1 · not eligible: unparsed_command 2",
+            "{out}"
+        );
+        assert_eq!(
+            out.lines().count(),
+            3,
+            "header, one verdict, coverage: {out}"
+        );
+    }
+
+    #[test]
+    fn skips_without_verdicts_still_report_coverage() {
+        let f = Fixture::new();
+        f.skip("h1", untrusted());
+        let out = f.report(true, false);
+        assert_eq!(out, "judged 0 / 1 · skipped: untrusted_origin 1\n");
+    }
+
+    #[test]
+    fn json_is_still_the_verdict_array() {
+        let f = Fixture::new();
+        f.shadow("h1", Decision::Allow, Some(5));
+        let before = f.report(true, true);
+        f.skip("h2", untrusted());
+        assert_eq!(
+            f.report(true, true),
+            before,
+            "skip notes do not change --json"
+        );
+    }
+
+    #[test]
+    fn skipped_lists_records_newest_first_with_the_human_answer() {
+        let f = Fixture::new();
+        assert_eq!(f.view(View::Skipped, false).0, NO_SKIP_ROWS_FOR_TEST);
+        f.skip("h1", untrusted());
+        f.answer("h1", true, CLI_SURFACE, "bash: rm abc.txt");
+        f.skip("h2", unparsed());
+        let (out, _) = f.view(View::Skipped, false);
+        let lines: Vec<&str> = out.lines().collect();
+        assert!(
+            lines[0].starts_with("WHEN") && lines[0].contains("STAGE"),
+            "{out}"
+        );
+        assert!(lines[1].contains("not_eligible") && lines[1].contains("unparsed_command"));
+        assert!(
+            lines[2].contains("untrusted_origin")
+                && lines[2].contains("allow")
+                && lines[2].contains("bash: rm abc.txt"),
+            "{out}"
+        );
+        let v: serde_json::Value = serde_json::from_str(&f.view(View::Skipped, true).0).unwrap();
+        let rows = v.as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1]["hitl_id"], "h1");
+        assert_eq!(rows[1]["stage"], "skipped");
+        assert_eq!(rows[1]["reason"], "untrusted_origin");
+        assert_eq!(rows[1]["label"], "bash: rm abc.txt");
+        assert_eq!(rows[1]["human"], true);
+    }
+
+    #[test]
+    fn a_verdict_only_log_prints_what_it_did_before() {
+        let f = Fixture::new();
+        f.shadow("h1", Decision::Allow, Some(1));
+        let out = f.report(true, false);
+        assert_eq!(out.lines().last().unwrap(), "judged 1 / 1");
+        assert!(f.view(View::Shadow, false).1.is_none(), "no warning");
+    }
+
+    #[test]
+    fn unreadable_skip_notes_are_warned_about() {
+        let f = Fixture::new();
+        f.skip("h1", untrusted());
+        let svc = ChannelService::open(&f.home).unwrap();
+        svc.append_signed(
+            &f.channel_id(),
+            &f.identity,
+            0,
+            ChannelActor::Agent { id: AGENT.into() },
+            EventKind::Note,
+            serde_json::json!({ mur_common::hitl::reviewer::SHADOW_SKIP_PAYLOAD_KEY: {
+                "hitl_id": "h2", "action_hash": "a", "stage": "skipped", "reason": "from_the_future"
+            }}),
+            None,
+        )
+        .unwrap();
+        for json in [false, true] {
+            let (_, w) = f.view(View::Shadow, json);
+            let w = w.expect("warned");
+            assert!(w.contains("1 signed shadow skip record"), "{w}");
+            assert!(
+                !w.contains("verdict"),
+                "a skip note is not an unreadable verdict: {w}"
+            );
+        }
+    }
+
+    const NO_SKIP_ROWS_FOR_TEST: &str = "no shadow skip records yet\n";
 }

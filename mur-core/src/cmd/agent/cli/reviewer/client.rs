@@ -1,6 +1,7 @@
 //! The reviewer model call (spec §5.2): one fresh, tool-less request per
 //! gate, bounded by a timeout, and parsed against the exact verdict schema.
-//! Every failure is `None`, which the caller treats as "the human decides".
+//! Every failure is a [`ReviewFailure`]; the human decides either way, and
+//! the shadow runner records the failure as a skip.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -8,7 +9,7 @@ use std::time::{Duration, Instant};
 use futures::future::BoxFuture;
 use mur_common::hitl::reviewer::prompt::{REVIEWER_MAX_TOKENS, REVIEWER_TEMPERATURE};
 use mur_common::hitl::reviewer::verdict::{MAX_REASON_CHARS, parse_verdict};
-use mur_common::hitl::reviewer::{ModelReply, ReviewerVerdict};
+use mur_common::hitl::reviewer::{ModelReply, ReviewerVerdict, SkipReason};
 use mur_common::model::ModelRegistry;
 
 use crate::conversations::backend::{ChatBackend, ChatRequest};
@@ -61,31 +62,50 @@ pub(crate) fn model_from_registry(model_id: &str) -> anyhow::Result<Arc<dyn Revi
     }))
 }
 
-/// Ask once. `None` on a timeout, a model error or a reply off the schema.
+/// Why a review produced no verdict. Maps 1:1 to the skip codes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReviewFailure {
+    Timeout,
+    Error,
+    OffSchema,
+}
+
+impl ReviewFailure {
+    pub(crate) fn skip_reason(self) -> SkipReason {
+        match self {
+            Self::Timeout => SkipReason::ModelTimeout,
+            Self::Error => SkipReason::ModelError,
+            Self::OffSchema => SkipReason::OffSchema,
+        }
+    }
+}
+
+/// Ask once. A timeout, a model error and a reply off the schema each
+/// fail with their own [`ReviewFailure`].
 pub(crate) async fn review(
     model: &dyn ReviewerModel,
     model_id: &str,
     timeout: Duration,
     user: String,
-) -> Option<(ModelReply, ReviewerVerdict)> {
+) -> Result<(ModelReply, ReviewerVerdict), ReviewFailure> {
     let system = mur_common::hitl::reviewer::prompt::SYSTEM_PROMPT;
     let started = Instant::now();
     let raw = match tokio::time::timeout(timeout, model.ask(system, &user)).await {
         Ok(Ok(raw)) => raw,
         Ok(Err(e)) => {
             tracing::debug!(error = %e, "reviewer model call failed");
-            return None;
+            return Err(ReviewFailure::Error);
         }
         Err(_) => {
             tracing::debug!(?timeout, "reviewer model timed out");
-            return None;
+            return Err(ReviewFailure::Timeout);
         }
     };
     let reply = match parse_verdict(&raw) {
         Ok(r) => r,
         Err(e) => {
             tracing::debug!(error = ?e, "reviewer reply is off the verdict schema");
-            return None;
+            return Err(ReviewFailure::OffSchema);
         }
     };
     let latency_ms = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
@@ -97,5 +117,5 @@ pub(crate) async fn review(
         snapshot_id: None,
         latency_ms,
     };
-    Some((reply, verdict))
+    Ok((reply, verdict))
 }

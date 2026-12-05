@@ -148,6 +148,7 @@ async fn hitl_esc_denies_and_leaves_the_chip() {
         deadline: std::time::Instant::now() + std::time::Duration::from_secs(300),
         declared_risk: None,
         reviewer_eligible: false,
+        reviewer_ineligible: None,
     });
     handle_event(&mut a, Event::Key(press(KeyCode::Esc)), &tx).await;
     assert!(a.hitl.is_none(), "approval decided");
