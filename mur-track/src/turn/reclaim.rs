@@ -120,6 +120,16 @@ pub fn stale_tracks(project: &Path, grace: Duration) -> Result<Vec<StaleTrack>> 
 /// track may have lost that pointer, and git run inside it would then answer
 /// for the project repo.
 pub fn survey(project: &Path, grace: Duration) -> Result<Survey> {
+    survey_ignoring(project, grace, &[])
+}
+
+/// [`survey`], except the opaque processes in `ignore` — ones the user
+/// vouched are in none of these tracks — no longer make the scan
+/// incomplete (#2723). Every other process is still checked, a read
+/// failure still keeps everything, and a pid that did not refuse
+/// inspection in this very scan is an error rather than silently
+/// accepted: the user must be excusing what they were shown.
+pub fn survey_ignoring(project: &Path, grace: Duration, ignore: &[u32]) -> Result<Survey> {
     let root = project.join(WORKTREES_DIR);
     let Ok(entries) = std::fs::read_dir(&root) else {
         return Ok(Survey::default());
@@ -156,7 +166,17 @@ pub fn survey(project: &Path, grace: Duration) -> Result<Survey> {
     if out.is_empty() {
         return Ok(Survey::default());
     }
-    let scan = super::occupied::scan();
+    let mut scan = super::occupied::scan();
+    if let Some(pid) = ignore
+        .iter()
+        .find(|pid| !scan.opaque.iter().any(|p| p.pid == **pid))
+    {
+        bail!(
+            "pid {pid} is not one of the processes that refused inspection in this \
+             scan (it may have exited); run prune again without it"
+        );
+    }
+    super::occupied::excuse(&mut scan, ignore);
     if !scan.complete {
         // A blind scan shields every track; say so instead of reporting
         // nothing to do. One blamed on no process still failed somewhere.
@@ -301,11 +321,23 @@ fn judge_incomplete(git_dir: &Path, now: SystemTime, grace: Duration) -> Option<
 /// deleted-list) already holds an earlier salvage, a `-2`, `-3`, … suffix is
 /// reserved instead. Returns the path actually written.
 pub fn reclaim(project: &Path, track: &StaleTrack, patch: &Path) -> Result<PathBuf> {
+    reclaim_ignoring(project, track, patch, &[])
+}
+
+/// [`reclaim`] for a track found by [`survey_ignoring`]: the rescan before
+/// the delete excuses the same opaque pids. One that has exited since is
+/// simply absent; a new opaque process still keeps the track.
+pub fn reclaim_ignoring(
+    project: &Path,
+    track: &StaleTrack,
+    patch: &Path,
+    ignore: &[u32],
+) -> Result<PathBuf> {
     let patch = save_patch(track, patch)?;
     // `stale_tracks` may have run a while ago; look again right before the
     // delete so a process that has since entered the track keeps it. The
     // saved patch is dropped: nothing was reclaimed.
-    if super::occupied::shields(&track.path, &super::occupied::scan()) {
+    if super::occupied::shields(&track.path, &super::occupied::scan_ignoring(ignore)) {
         let _ = std::fs::remove_file(&patch);
         let _ = std::fs::remove_file(deleted_list(&patch));
         anyhow::bail!(

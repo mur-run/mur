@@ -9,7 +9,7 @@
 use anyhow::{Context, Result};
 use clap::Subcommand;
 use mur_track::turn::reclaim::{
-    OpaqueProcess, StaleReason, StaleTrack, project_root, reclaim, survey,
+    OpaqueProcess, StaleReason, StaleTrack, project_root, reclaim_ignoring, survey_ignoring,
 };
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -37,6 +37,11 @@ pub enum TrackAction {
         /// Machine-readable output: one JSON array on stdout.
         #[arg(long)]
         json: bool,
+        /// Vouch that these pids — ones a previous prune listed as refusing
+        /// inspection — are in none of the tracks. Only listed pids are
+        /// accepted; every other process is still checked.
+        #[arg(long = "ignore-opaque", value_name = "PID", num_args = 1.., value_delimiter = ',')]
+        ignore_opaque: Vec<u32>,
     },
 }
 
@@ -47,6 +52,7 @@ pub fn run(mur_home: &Path, action: TrackAction) -> Result<()> {
             dry_run,
             grace,
             json,
+            ignore_opaque,
         } => {
             let dir = match project {
                 Some(p) => p,
@@ -60,6 +66,7 @@ pub fn run(mur_home: &Path, action: TrackAction) -> Result<()> {
                 dry_run,
                 grace,
                 json,
+                ignore_opaque,
             };
             prune(mur_home, &dir, &opts, &mut std::io::stdout())
         }
@@ -70,6 +77,8 @@ pub(crate) struct PruneOpts {
     pub dry_run: bool,
     pub grace: Duration,
     pub json: bool,
+    /// Opaque pids the user vouched for (`--ignore-opaque`).
+    pub ignore_opaque: Vec<u32>,
 }
 
 fn parse_grace(s: &str) -> Result<Duration> {
@@ -145,12 +154,12 @@ pub(crate) fn prune(
     out: &mut dyn Write,
 ) -> Result<()> {
     let project = project_root(dir)?;
-    let found = survey(&project, opts.grace)?;
+    let found = survey_ignoring(&project, opts.grace, &opts.ignore_opaque)?;
     let patches = patch_dir(mur_home, &project);
     let rows: Vec<Row> = found
         .stale
         .iter()
-        .map(|t| one(&project, t, &patches, opts.dry_run))
+        .map(|t| one(&project, t, &patches, opts))
         .collect();
     let blocked: Vec<Row> = found
         .blocked
@@ -192,13 +201,13 @@ fn row_for(t: &StaleTrack) -> Row {
     }
 }
 
-fn one(project: &Path, t: &StaleTrack, patches: &Path, dry_run: bool) -> Row {
+fn one(project: &Path, t: &StaleTrack, patches: &Path, opts: &PruneOpts) -> Row {
     let mut row = row_for(t);
-    if dry_run {
+    if opts.dry_run {
         return row;
     }
     let want = patches.join(format!("{}.patch", t.name));
-    match reclaim(project, t, &want) {
+    match reclaim_ignoring(project, t, &want, &opts.ignore_opaque) {
         Ok(patch) => {
             row.status = "reclaimed";
             // An empty diff is nothing to point the user at.
@@ -264,6 +273,17 @@ fn print_blocked(
         "Once the process scan works again, run prune again to re-check; \
          tracks still in use stay protected."
     )?;
+    // A read failure keeps everything whatever is vouched for, so the hint
+    // would only lead to a second refusal.
+    if !opaque.is_empty() && !scan_failed {
+        let pids: Vec<String> = opaque.iter().map(|p| p.pid.to_string()).collect();
+        writeln!(
+            out,
+            "If you are sure none of those processes works in these tracks: \
+             mur track prune --ignore-opaque {}",
+            pids.join(",")
+        )?;
+    }
     Ok(())
 }
 

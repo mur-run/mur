@@ -1,7 +1,7 @@
 //! The occupancy scan's policy, driven with injected probes so the result
 //! does not depend on what else runs on the test machine (#2639).
 
-use super::occupied::{Probe, classify, probe_all, shields};
+use super::occupied::{Probe, classify, excuse, probe_all, shields};
 use std::ffi::OsString;
 use std::io;
 use std::path::PathBuf;
@@ -603,4 +603,53 @@ mod macos {
         assert_eq!(probe, Probe::Foreign);
         assert_eq!(name.as_deref(), Some("launchd"));
     }
+}
+
+fn opaque(pid: u32) -> super::occupied::OpaqueProcess {
+    super::occupied::OpaqueProcess { pid, name: None }
+}
+
+/// #2723 `--ignore-opaque`: excusing every opaque pid makes the scan
+/// complete again, so the tracks it saw nobody in can go.
+#[test]
+fn excusing_every_opaque_pid_completes_the_scan() {
+    let (_td, t) = track();
+    let mut scan = classify([Probe::Opaque], false);
+    scan.opaque = vec![opaque(7)];
+    excuse(&mut scan, &[7]);
+    assert!(scan.complete);
+    assert!(scan.opaque.is_empty());
+    assert!(!shields(&t, &scan));
+}
+
+/// An opaque pid the user did not vouch for still keeps everything.
+#[test]
+fn an_unexcused_opaque_pid_still_shields() {
+    let (_td, t) = track();
+    let mut scan = classify([Probe::Opaque, Probe::Opaque], false);
+    scan.opaque = vec![opaque(7), opaque(8)];
+    excuse(&mut scan, &[7]);
+    assert!(!scan.complete);
+    assert_eq!(scan.opaque, vec![opaque(8)]);
+    assert!(shields(&t, &scan));
+}
+
+/// A read failure is not a pid; no `--ignore-opaque` can excuse it.
+#[test]
+fn a_failed_read_is_never_excused() {
+    let (_td, t) = track();
+    let mut scan = classify([Probe::Opaque, Probe::Failed], false);
+    scan.opaque = vec![opaque(7)];
+    excuse(&mut scan, &[7]);
+    assert!(!scan.complete);
+    assert!(shields(&t, &scan));
+}
+
+/// An incomplete scan that names no process (only a failure) stays
+/// incomplete whatever pids are offered.
+#[test]
+fn excusing_nothing_named_changes_nothing() {
+    let mut scan = classify([Probe::Failed], false);
+    excuse(&mut scan, &[7]);
+    assert!(!scan.complete);
 }

@@ -35,6 +35,7 @@ fn opts(dry_run: bool) -> PruneOpts {
         dry_run,
         grace: Duration::ZERO,
         json: true,
+        ignore_opaque: Vec::new(),
     }
 }
 
@@ -370,4 +371,81 @@ fn blind_scan_blaming_nothing_reports_a_failed_read() {
     assert_eq!(rows[0]["status"], "blocked");
     assert_eq!(rows[0]["scan_failed"], true);
     assert!(path.exists());
+}
+
+/// #2723: the blocked report ends with the exact `--ignore-opaque` command,
+/// and running it reclaims the track it was keeping.
+#[test]
+fn ignore_opaque_reclaims_what_the_blind_scan_kept() {
+    let (_td, p) = repo();
+    let home = tempfile::tempdir().unwrap();
+    let path = blinded_release(&p);
+
+    let mut buf = Vec::new();
+    let text = PruneOpts {
+        json: false,
+        ..opts(false)
+    };
+    prune(home.path(), &p, &text, &mut buf).unwrap();
+    let text = String::from_utf8(buf).unwrap();
+    assert!(
+        text.contains("mur track prune --ignore-opaque 18076"),
+        "{text}"
+    );
+    assert!(path.exists());
+
+    let vouched = PruneOpts {
+        ignore_opaque: vec![18076],
+        ..opts(false)
+    };
+    let mut buf = Vec::new();
+    prune(home.path(), &p, &vouched, &mut buf).unwrap();
+    let rows: serde_json::Value = serde_json::from_slice(&buf).unwrap();
+    assert_eq!(rows[0]["status"], "reclaimed", "{rows}");
+    assert!(!path.exists());
+}
+
+/// A read failure cannot be vouched away, so the hint is not offered.
+#[test]
+fn no_ignore_hint_when_the_read_failed() {
+    let (_td, p) = repo();
+    let home = tempfile::tempdir().unwrap();
+    blinded_release_by(
+        &p,
+        vec![mur_track::turn::reclaim::OpaqueProcess {
+            pid: 18076,
+            name: None,
+        }],
+        true,
+    );
+    let mut buf = Vec::new();
+    let text = PruneOpts {
+        json: false,
+        ..opts(false)
+    };
+    prune(home.path(), &p, &text, &mut buf).unwrap();
+    let text = String::from_utf8(buf).unwrap();
+    assert!(!text.contains("--ignore-opaque"), "{text}");
+}
+
+#[test]
+fn ignore_opaque_parses_list_and_repeats() {
+    use clap::Parser;
+    #[derive(Parser)]
+    struct Cli {
+        #[command(subcommand)]
+        a: TrackAction,
+    }
+    let Cli {
+        a: TrackAction::Prune { ignore_opaque, .. },
+    } = Cli::try_parse_from([
+        "t",
+        "prune",
+        "--ignore-opaque",
+        "1,2",
+        "--ignore-opaque",
+        "3",
+    ])
+    .unwrap();
+    assert_eq!(ignore_opaque, vec![1, 2, 3]);
 }

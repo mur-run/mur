@@ -143,6 +143,28 @@ pub(super) fn scan() -> Scan {
     scan
 }
 
+/// [`scan`], then [`excuse`] the opaque processes in `ignore`.
+pub(super) fn scan_ignoring(ignore: &[u32]) -> Scan {
+    let mut scan = scan();
+    excuse(&mut scan, ignore);
+    scan
+}
+
+/// Drop the opaque processes the user vouched for (`--ignore-opaque`,
+/// #2723). Only those pids stop counting: the scan turns complete again
+/// only when one was actually dropped, none is left, and nothing failed to
+/// read — a read failure is never something a pid can excuse.
+pub(super) fn excuse(scan: &mut Scan, ignore: &[u32]) {
+    if scan.complete || ignore.is_empty() {
+        return;
+    }
+    let before = scan.opaque.len();
+    scan.opaque.retain(|p| !ignore.contains(&p.pid));
+    if scan.opaque.len() < before && scan.opaque.is_empty() && !scan.failed {
+        scan.complete = true;
+    }
+}
+
 /// Fold probes into a [`Scan`]. `lenient` skips [`Probe::Opaque`] instead
 /// of failing the scan on it; only tests set it, through
 /// [`testing::ignore_opaque_processes`].
