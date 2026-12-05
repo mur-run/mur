@@ -149,6 +149,7 @@ async fn hitl_esc_denies_and_leaves_the_chip() {
         declared_risk: None,
         reviewer_eligible: false,
         reviewer_ineligible: None,
+        track_root: None,
     });
     handle_event(&mut a, Event::Key(press(KeyCode::Esc)), &tx).await;
     assert!(a.hitl.is_none(), "approval decided");
