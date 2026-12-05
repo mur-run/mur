@@ -117,6 +117,7 @@ mod tests {
         ReviewerTriage::Eligible(EligibleCall {
             paths: vec![format!("/t/{n}").into()],
             bytes: Some(n),
+            track_root: "/t".into(),
         })
     }
 

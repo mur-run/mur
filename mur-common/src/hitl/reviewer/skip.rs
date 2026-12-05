@@ -19,6 +19,9 @@ pub enum SkipReason {
     InputRedacted,
     NoModel,
     NoCwd,
+    /// The runtime sent no usable turn-track root with an eligible call
+    /// (reviewer PR-2 plan, Task 2): absent, relative, or failing a check.
+    NoTrackRoot,
     ModelUnavailable,
     ModelTimeout,
     ModelError,
@@ -32,6 +35,7 @@ impl SkipReason {
             Self::InputRedacted => "input_redacted",
             Self::NoModel => "no_model",
             Self::NoCwd => "no_cwd",
+            Self::NoTrackRoot => "no_track_root",
             Self::ModelUnavailable => "model_unavailable",
             Self::ModelTimeout => "model_timeout",
             Self::ModelError => "model_error",
@@ -130,6 +134,7 @@ mod tests {
             SkipReason::UntrustedOrigin,
             SkipReason::OffSchema,
             SkipReason::NoCwd,
+            SkipReason::NoTrackRoot,
         ] {
             assert_eq!(serde_json::to_value(r).unwrap(), r.code());
         }

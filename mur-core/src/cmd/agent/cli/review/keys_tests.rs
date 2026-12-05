@@ -151,6 +151,7 @@ async fn esc_in_hitl_modal_denies_and_leaves_pause_flag() {
         declared_risk: None,
         reviewer_eligible: false,
         reviewer_ineligible: None,
+        track_root: None,
     });
 
     handle_event(&mut app, esc(), &tx()).await;

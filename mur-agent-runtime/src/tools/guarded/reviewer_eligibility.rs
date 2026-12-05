@@ -86,10 +86,20 @@ impl super::GuardedToolCall {
             final_risk,
             track.as_ref(),
         ) {
-            Eligibility::Eligible(paths) => {
-                let bytes = size_of(&paths);
-                ReviewerTriage::Eligible(EligibleCall { paths, bytes })
-            }
+            // `Eligible` needs a track (rule 6), so `root` is `Some` here; a
+            // `None` would be a classifier bug, and it narrows rather than
+            // sending a made-up root.
+            Eligibility::Eligible(paths) => match root {
+                Some(track_root) => {
+                    let bytes = size_of(&paths);
+                    ReviewerTriage::Eligible(EligibleCall {
+                        paths,
+                        bytes,
+                        track_root,
+                    })
+                }
+                None => ReviewerTriage::NotEligible(IneligibleReason::NoTrack),
+            },
             Eligibility::NotEligible(r) => ReviewerTriage::NotEligible(r),
             Eligibility::OutOfScope => ReviewerTriage::OutOfScope,
         }
