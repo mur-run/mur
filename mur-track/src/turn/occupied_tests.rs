@@ -521,6 +521,64 @@ mod macos {
         assert_eq!(imp::inspect_refused(1, &mine()).0, Probe::Foreign);
     }
 
+    fn sealed(_: &std::path::Path) -> bool {
+        true
+    }
+
+    /// #2723: the setuid `login` behind a terminal tab, past authentication,
+    /// does no work in a track; its shell child is inspected on its own.
+    #[test]
+    fn session_wrapper_with_child_is_skipped() {
+        let login = Some(std::path::Path::new("/usr/bin/login"));
+        assert!(imp::is_session_wrapper(login, true, sealed));
+        let scan = super::super::occupied::classify([Probe::Wrapper], false);
+        assert!(scan.complete, "a wrapper must not make the scan incomplete");
+    }
+
+    /// Each guard alone keeps the process opaque.
+    #[test]
+    fn session_wrapper_rule_is_narrow() {
+        let p = |s: &'static str| Some(std::path::Path::new(s));
+        // Still at its password prompt, in the directory it started in.
+        assert!(!imp::is_session_wrapper(p("/usr/bin/login"), false, sealed));
+        // Its child runs as root and is skipped, so the parent must keep it.
+        assert!(!imp::is_session_wrapper(p("/usr/bin/sudo"), true, sealed));
+        assert!(!imp::is_session_wrapper(p("/usr/bin/su"), true, sealed));
+        // A lookalike anywhere else, or a file the OS did not seal.
+        assert!(!imp::is_session_wrapper(
+            p("/tmp/usr/bin/login"),
+            true,
+            sealed
+        ));
+        assert!(!imp::is_session_wrapper(p("/usr/bin/login"), true, |_| {
+            false
+        }));
+        // The kernel would not name the executable.
+        assert!(!imp::is_session_wrapper(None, true, sealed));
+    }
+
+    /// The seal check reads the real file: macOS ships `login` root-owned,
+    /// setuid and SIP-restricted; a file we can write is none of those.
+    #[test]
+    fn os_sealed_tells_shipped_login_from_a_copy() {
+        let login = std::path::Path::new("/usr/bin/login");
+        if login.exists() {
+            assert!(imp::os_sealed(login));
+        }
+        let td = tempfile::tempdir().unwrap();
+        let copy = td.path().join("login");
+        std::fs::write(&copy, b"").unwrap();
+        assert!(!imp::os_sealed(&copy));
+        assert!(!imp::os_sealed(&td.path().join("missing")));
+    }
+
+    #[test]
+    fn exe_of_names_the_running_binary() {
+        let me = imp::exe_of(std::process::id() as libc::pid_t).unwrap();
+        let want = std::env::current_exe().unwrap().canonicalize().unwrap();
+        assert_eq!(me.canonicalize().unwrap(), want);
+    }
+
     #[test]
     fn refusing_process_that_exited_is_gone() {
         // SAFETY: the child exits at once; we reap it before probing.
