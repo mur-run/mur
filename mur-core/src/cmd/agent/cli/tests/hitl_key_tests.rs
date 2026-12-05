@@ -14,6 +14,7 @@ fn gate(app: &mut App) {
         deadline: std::time::Instant::now() + std::time::Duration::from_secs(300),
         declared_risk: None,
         reviewer_eligible: false,
+        reviewer_ineligible: None,
     });
 }
 
@@ -99,6 +100,7 @@ fn gate_via_stream(app: &mut App, tx: &mpsc::Sender<StreamMsg>) {
         deadline: std::time::Instant::now() + std::time::Duration::from_secs(300),
         declared_risk: None,
         reviewer_eligible: false,
+        reviewer_ineligible: None,
     };
     handle_stream(app, StreamMsg::Hitl { req, task_id }, tx);
     assert!(app.hitl.is_some(), "the gate opened");

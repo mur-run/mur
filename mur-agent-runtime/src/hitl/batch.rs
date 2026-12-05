@@ -37,9 +37,20 @@ pub struct PendingCall {
     /// profile `risk:` or intent raise. The reviewer's eligibility compares it
     /// with the final tier (spec §4 rule 1).
     pub static_risk: mur_common::hitl::RiskTier,
-    /// `Some` only when the gate found this call reviewer-eligible (spec §4).
-    /// Shadow mode reports it on the wire; nothing here acts on it.
-    pub reviewer: Option<EligibleCall>,
+    /// Where the gate put this call for the reviewer (spec §4, shadow-skip
+    /// §6.1). Shadow mode reports it on the wire; nothing here acts on it.
+    pub reviewer: ReviewerTriage,
+}
+
+/// The gate's reviewer triage of one call (shadow-skip spec §6.1).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ReviewerTriage {
+    Eligible(EligibleCall),
+    /// In scope (static-`Destructive` `bash`), excluded by the named rule.
+    NotEligible(mur_common::hitl::reviewer::IneligibleReason),
+    /// Outside the reviewer's population: no wire field, no record.
+    #[default]
+    OutOfScope,
 }
 
 /// A call the gate found eligible for the reviewer, with what it resolved:
@@ -81,6 +92,10 @@ pub struct BatchGate<'a> {
 /// The wire key a call carries when it is reviewer-eligible. Absent otherwise:
 /// a client that has never heard of it reads `false` (spec §4.3).
 pub const REVIEWER_ELIGIBLE_FIELD: &str = "reviewer_eligible";
+
+/// The wire key an in-scope, excluded call carries: the reason code.
+/// Informational for the CLI; the runtime never reads it back.
+pub const REVIEWER_INELIGIBLE_FIELD: &str = "reviewer_ineligible";
 
 pub(crate) const TIMED_OUT: &str = "timed out";
 
@@ -187,12 +202,18 @@ impl BatchGate<'_> {
                 {
                     obj.insert("risk".into(), serde_json::json!(risk));
                 }
-                if let (Some(rc), Some(obj)) =
-                    (&c.reviewer, wire.last_mut().and_then(|w| w.as_object_mut()))
-                {
-                    obj.insert(REVIEWER_ELIGIBLE_FIELD.into(), serde_json::json!(true));
+                if let Some(obj) = wire.last_mut().and_then(|w| w.as_object_mut()) {
+                    match &c.reviewer {
+                        ReviewerTriage::Eligible(_) => {
+                            obj.insert(REVIEWER_ELIGIBLE_FIELD.into(), serde_json::json!(true));
+                        }
+                        ReviewerTriage::NotEligible(r) => {
+                            obj.insert(REVIEWER_INELIGIBLE_FIELD.into(), serde_json::json!(r));
+                        }
+                        ReviewerTriage::OutOfScope => {}
+                    }
                     if let Some(reg) = self.reviewer_registry {
-                        reg.insert(&hitl_id, &c.action_hash, rc);
+                        reg.insert(&hitl_id, &c.action_hash, &c.reviewer);
                     }
                 }
                 all.push((hitl_id, c));
@@ -384,7 +405,7 @@ pub fn pending(
         tool_input: call.input.clone(),
         one_shot: false,
         static_risk: mur_common::hitl::tool_tier::classify(&call.tool_name, Some(&call.input)),
-        reviewer: None,
+        reviewer: ReviewerTriage::OutOfScope,
     }
 }
 
@@ -417,7 +438,7 @@ mod tests {
             one_shot: false,
             origin: Default::default(),
             static_risk: mur_common::hitl::RiskTier::Write,
-            reviewer: None,
+            reviewer: ReviewerTriage::OutOfScope,
         }
     }
 

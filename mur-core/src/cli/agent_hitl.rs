@@ -16,9 +16,15 @@ pub enum AgentHitlAction {
     /// what the shadow reviewer would have decided next to what you answered
     /// (newest first). Reads files only; the agent need not be running.
     Releases {
-        /// Show shadow verdicts instead of real releases
+        /// Show shadow verdicts instead of real releases, with a coverage
+        /// line: judged / gates recorded, and why the rest were not judged.
+        /// Gates no TUI recorded (headless turns, older CLIs) are not counted.
         #[arg(long)]
         shadow: bool,
+        /// With --shadow: list the gates the reviewer did not judge (skipped
+        /// or not eligible) and their reason codes, instead of the verdicts
+        #[arg(long, requires = "shadow")]
+        skipped: bool,
         /// Machine-readable output
         #[arg(long)]
         json: bool,

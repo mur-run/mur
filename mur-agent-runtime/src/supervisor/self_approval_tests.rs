@@ -142,7 +142,7 @@ async fn rig_full(trust: crate::hitl::shim_ticket::ShimTrust, remember: bool) ->
             one_shot: false,
             origin: Default::default(),
             static_risk: mur_common::hitl::RiskTier::Destructive,
-            reviewer: None,
+            reviewer: Default::default(),
         }])
         .await
     });

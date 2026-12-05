@@ -153,7 +153,7 @@ impl StreamMsg {
 /// The per-call wire key the runtime sets on a reviewer-eligible call.
 /// Imported, never copied: a rename on one side must not silently turn
 /// every call ineligible on the other.
-pub use mur_agent_runtime::hitl::batch::REVIEWER_ELIGIBLE_FIELD;
+pub use mur_agent_runtime::hitl::batch::{REVIEWER_ELIGIBLE_FIELD, REVIEWER_INELIGIBLE_FIELD};
 
 /// A human-in-the-loop tool-approval request, parsed from a
 /// `tool/approval_needed` notification's params.
@@ -180,6 +180,11 @@ pub struct HitlRequest {
     /// `true` sets it: a missing field, a string or a runtime predating the
     /// field all read `false`, so the CLI can never widen eligibility.
     pub reviewer_eligible: bool,
+    /// The runtime's reason an in-scope call is not reviewer-eligible
+    /// (shadow-skip spec §6.1). Informational: the CLI only uses its
+    /// presence to send `hitl/shadow_skip`, and the runtime records its own
+    /// copy of the reason, never this one.
+    pub reviewer_ineligible: Option<String>,
 }
 
 impl HitlRequest {
@@ -220,6 +225,10 @@ impl HitlRequest {
                 .and_then(|r| serde_json::from_value(r.clone()).ok()),
             reviewer_eligible: v.get(REVIEWER_ELIGIBLE_FIELD).and_then(Value::as_bool)
                 == Some(true),
+            reviewer_ineligible: v
+                .get(REVIEWER_INELIGIBLE_FIELD)
+                .and_then(Value::as_str)
+                .map(str::to_string),
         }
     }
 

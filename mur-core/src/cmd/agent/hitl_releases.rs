@@ -68,7 +68,7 @@ pub struct ReviewerRelease {
     pub label: Option<String>,
 }
 
-fn signed<'a>(
+pub(super) fn signed<'a>(
     channel_id: &'a str,
     events: &'a [ChannelEvent],
     pubkey: &'a [u8; 32],
@@ -89,14 +89,12 @@ fn responses<'a>(
         .filter_map(|e| serde_json::from_value(e.payload.clone()).ok())
 }
 
-/// Every signed shadow verdict, newest first, joined by `hitl_id` to the
-/// newest signed answer from a human surface. A machine answer (`auto`,
-/// `policy`, `reviewer`) is not "what the human said".
-pub fn shadow_rows(
+/// The newest signed answer from a human surface, by `hitl_id`.
+pub(super) fn human_answers(
     channel_id: &str,
     events: &[ChannelEvent],
     pubkey: &[u8; 32],
-) -> Vec<ReleaseRow> {
+) -> HashMap<String, HitlResponse> {
     let mut answers: HashMap<String, HitlResponse> = HashMap::new();
     for r in responses(channel_id, events, pubkey).filter(|r| is_human_surface(&r.surface)) {
         let newer = answers
@@ -106,6 +104,18 @@ pub fn shadow_rows(
             answers.insert(r.hitl_id.clone(), r);
         }
     }
+    answers
+}
+
+/// Every signed shadow verdict, newest first, joined by `hitl_id` to the
+/// newest signed answer from a human surface. A machine answer (`auto`,
+/// `policy`, `reviewer`) is not "what the human said".
+pub fn shadow_rows(
+    channel_id: &str,
+    events: &[ChannelEvent],
+    pubkey: &[u8; 32],
+) -> Vec<ReleaseRow> {
+    let answers = human_answers(channel_id, events, pubkey);
     let mut notes: Vec<(&ChannelEvent, HitlShadowVerdict)> = signed(channel_id, events, pubkey)
         .filter(|e| e.kind == EventKind::Note)
         .filter_map(|e| HitlShadowVerdict::from_payload(&e.payload).map(|v| (e, v)))
@@ -239,10 +249,15 @@ pub(super) fn read_log(mur_home: &Path, agent: &str) -> Result<Option<Log>> {
     }))
 }
 
-pub fn cmd_hitl_releases(agent: &str, shadow: bool, json: bool) -> Result<()> {
+pub fn cmd_hitl_releases(agent: &str, shadow: bool, skipped: bool, json: bool) -> Result<()> {
     let home = resolve_mur_home()?;
     let name = canonicalize_agent_name(&home, agent);
-    let (out, warning) = report(&home, &name, shadow, json, Utc::now())?;
+    let view = match (shadow, skipped) {
+        (_, true) => View::Skipped,
+        (true, false) => View::Shadow,
+        (false, false) => View::Releases,
+    };
+    let (out, warning) = report_view(&home, &name, view, json, Utc::now())?;
     if let Some(w) = warning {
         eprintln!("{w}");
     }
@@ -250,10 +265,31 @@ pub fn cmd_hitl_releases(agent: &str, shadow: bool, json: bool) -> Result<()> {
     Ok(())
 }
 
+/// Which list `releases` prints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum View {
+    Releases,
+    Shadow,
+    /// Shadow-skip spec §8: the skip / not-eligible records.
+    Skipped,
+}
+
+#[cfg(test)]
 fn report(
     mur_home: &Path,
     agent: &str,
     shadow: bool,
+    json: bool,
+    now: DateTime<Utc>,
+) -> Result<(String, Option<String>)> {
+    let view = if shadow { View::Shadow } else { View::Releases };
+    report_view(mur_home, agent, view, json, now)
+}
+
+pub(super) fn report_view(
+    mur_home: &Path,
+    agent: &str,
+    view: View,
     json: bool,
     now: DateTime<Utc>,
 ) -> Result<(String, Option<String>)> {
@@ -263,28 +299,55 @@ fn report(
         Some(l) => (l.channel_id.as_str(), l.events.as_slice(), &l.pubkey),
         None => ("", &[][..], &[0u8; 32]),
     };
-    let mut warning = None;
-    let out = if shadow {
-        let rows = shadow_rows(id, events, key);
-        // A warning (stderr) in both modes: `--json` keeps stdout parseable,
-        // and a script reading it still learns that rows were dropped.
-        let skipped = unreadable_shadow_notes(id, events, key);
-        warning = (skipped > 0).then(|| UNREADABLE_NOTES.replace("{n}", &skipped.to_string()));
-        if json {
-            serde_json::to_string_pretty(&rows)? + "\n"
-        } else {
-            render_shadow(&rows, now)
+    // Warnings go to stderr in every mode: `--json` keeps stdout parseable,
+    // and a script reading it still learns that rows were dropped.
+    let mut warnings = Vec::new();
+    let out = match view {
+        View::Shadow | View::Skipped => {
+            let bad = unreadable_shadow_notes(id, events, key);
+            if bad > 0 {
+                warnings.push(UNREADABLE_NOTES.replace("{n}", &bad.to_string()));
+            }
+            let bad = skip::unreadable_skip_notes(id, events, key);
+            if bad > 0 {
+                warnings.push(skip::UNREADABLE_SKIP_NOTES.replace("{n}", &bad.to_string()));
+            }
+            let skips = skip::skip_rows(id, events, key);
+            if view == View::Skipped {
+                if json {
+                    serde_json::to_string_pretty(&skips)? + "\n"
+                } else {
+                    skip::render_skipped(&skips, now)
+                }
+            } else {
+                let rows = shadow_rows(id, events, key);
+                if json {
+                    // Unchanged: scripts that read the verdict array keep working.
+                    serde_json::to_string_pretty(&rows)? + "\n"
+                } else if rows.is_empty() && skips.is_empty() {
+                    NO_SHADOW_ROWS.into()
+                } else {
+                    let table = if rows.is_empty() {
+                        String::new()
+                    } else {
+                        render_shadow(&rows, now)
+                    };
+                    table + &skip::coverage_line(rows.len(), &skips) + "\n"
+                }
+            }
         }
-    } else {
-        let rows = reviewer_releases(id, events, key);
-        if json {
-            serde_json::to_string_pretty(&rows)? + "\n"
-        } else if rows.is_empty() {
-            NO_RELEASES.into()
-        } else {
-            render_releases(&rows, now)
+        View::Releases => {
+            let rows = reviewer_releases(id, events, key);
+            if json {
+                serde_json::to_string_pretty(&rows)? + "\n"
+            } else if rows.is_empty() {
+                NO_RELEASES.into()
+            } else {
+                render_releases(&rows, now)
+            }
         }
     };
+    let warning = (!warnings.is_empty()).then(|| warnings.join("\n"));
     Ok((out, warning))
 }
 
@@ -327,7 +390,7 @@ fn is_invisible_format(c: char) -> bool {
         | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
 }
 
-fn printable(s: &str) -> String {
+pub(super) fn printable(s: &str) -> String {
     s.chars()
         .flat_map(|c| {
             if c.is_control() || is_invisible_format(c) {
@@ -373,6 +436,9 @@ fn render_releases(rows: &[ReviewerRelease], now: DateTime<Utc>) -> String {
     }
     out
 }
+
+#[path = "hitl_releases_skip.rs"]
+mod skip;
 
 #[cfg(test)]
 #[path = "hitl_releases_tests.rs"]

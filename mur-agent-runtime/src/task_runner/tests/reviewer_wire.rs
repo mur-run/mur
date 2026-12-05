@@ -5,7 +5,7 @@
 //! auto-allowing reviewer to the same cases.
 
 use super::*;
-use crate::hitl::batch::REVIEWER_ELIGIBLE_FIELD;
+use crate::hitl::batch::{REVIEWER_ELIGIBLE_FIELD, REVIEWER_INELIGIBLE_FIELD};
 use crate::hooks::{Decision, HookChain, HookCtx, HookError};
 use mur_common::agent::{ToolPolicy, ToolRule};
 use mur_common::hitl::surface::CLI_SURFACE;
@@ -153,6 +153,13 @@ fn eligible(entry: &serde_json::Value) -> bool {
     }
 }
 
+/// The reason code an in-scope, excluded call carries (shadow-skip §6.1).
+fn ineligible(entry: &serde_json::Value) -> Option<&str> {
+    entry
+        .get(REVIEWER_INELIGIBLE_FIELD)
+        .and_then(|v| v.as_str())
+}
+
 #[tokio::test]
 async fn an_rm_inside_the_track_is_marked_and_registered() {
     let registry = Arc::new(crate::hitl::reviewer_registry::ReviewerRegistry::default());
@@ -163,7 +170,9 @@ async fn an_rm_inside_the_track_is_marked_and_registered() {
     let calls = w.ask("t1", &[bash("c1", INSIDE)], true).await;
     assert!(eligible(&calls[0]), "{:?}", calls[0]);
     let hitl_id = calls[0]["hitl_id"].as_str().unwrap();
-    let (hash, call) = registry.take(hitl_id).expect("registered by hitl_id");
+    let (hash, call) = registry
+        .take_eligible(hitl_id)
+        .expect("registered by hitl_id");
     assert_eq!(hash, calls[0]["action_hash"].as_str().unwrap());
     assert_eq!(call.paths.len(), 1);
     assert!(call.paths[0].ends_with("build/out"), "{:?}", call.paths);
@@ -185,6 +194,45 @@ async fn a_batch_mate_outside_the_track_is_not_marked() {
         .await;
     assert!(eligible(&calls[0]));
     assert!(!eligible(&calls[1]), "{:?}", calls[1]);
+    assert_eq!(ineligible(&calls[0]), None);
+    assert_eq!(ineligible(&calls[1]), Some("outside_track"));
+}
+
+/// Shadow-skip spec §10: a compound `rm` is named, and registered so the
+/// TUI can record it; an out-of-scope call carries neither field.
+#[tokio::test]
+async fn a_compound_rm_carries_its_reason_and_a_read_carries_nothing() {
+    let registry = Arc::new(crate::hitl::reviewer_registry::ReviewerRegistry::default());
+    let mut w = wire(ToolPolicy::Ask, |r| {
+        r.with_reviewer_registry(registry.clone())
+    });
+    w.begin("t1", None, true).await;
+    let calls = w
+        .ask(
+            "t1",
+            &[bash("c1", "rm probe.tmp && echo done"), bash("c2", "ls")],
+            true,
+        )
+        .await;
+    // `bash: ask` puts the explicit rule first, ahead of the parse.
+    assert_eq!(ineligible(&calls[0]), Some("explicit_ask_rule"));
+    let id = calls[0]["hitl_id"].as_str().unwrap();
+    assert_eq!(
+        registry.peek(id),
+        crate::hitl::reviewer_registry::Peek::NotEligible
+    );
+    assert!(
+        !eligible(&calls[1]) && ineligible(&calls[1]).is_none(),
+        "{:?}",
+        calls[1]
+    );
+
+    let mut w = wire(ToolPolicy::Allow, |r| r);
+    w.begin("t2", None, true).await;
+    let calls = w
+        .ask("t2", &[bash("c3", "rm probe.tmp && echo done")], true)
+        .await;
+    assert_eq!(ineligible(&calls[0]), Some("unparsed_command"));
 }
 
 /// Case 5: no open track, no eligibility.
@@ -194,6 +242,7 @@ async fn without_a_track_nothing_is_marked() {
     w.begin("t1", None, false).await;
     let calls = w.ask("t1", &[bash("c1", INSIDE)], true).await;
     assert!(!eligible(&calls[0]));
+    assert_eq!(ineligible(&calls[0]), Some("no_track"));
 }
 
 /// The user's own `bash: ask` is a rule requiring a prompt (spec §4).
@@ -258,6 +307,11 @@ async fn an_intent_raised_call_is_not_marked() {
     w.begin("t1", None, true).await;
     let calls = w.ask("t1", &[bash("c1", "python3 clean.py")], true).await;
     assert!(!eligible(&calls[0]), "{:?}", calls[0]);
+    assert_eq!(
+        ineligible(&calls[0]),
+        None,
+        "statically `Write`: out of scope"
+    );
 }
 
 /// Case 4: a human deny holds the reviewer off the rest of the conversation

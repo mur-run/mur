@@ -46,6 +46,7 @@ fn req(id: &str, cmd: &str) -> HitlRequest {
         deadline: std::time::Instant::now() + std::time::Duration::from_secs(300),
         declared_risk: None,
         reviewer_eligible: false,
+        reviewer_ineligible: None,
     }
 }
 

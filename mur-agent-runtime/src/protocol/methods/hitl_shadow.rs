@@ -60,6 +60,24 @@ impl HitlShadowHandler {
     }
 }
 
+/// The shared authority check of both shadow methods: `allow = true`, since
+/// writing evidence needs the same credential an approval does, though it
+/// approves nothing. Returns the params for parsing.
+pub(super) fn check_token(
+    authority: &ApprovalAuthority,
+    p: Option<Value>,
+) -> Result<Value, HandlerError> {
+    let p = p.ok_or_else(|| HandlerError::InvalidParams("missing params".into()))?;
+    authority
+        .check_from(
+            true,
+            p[mur_common::hitl::approval_token::PARAM].as_str(),
+            false,
+        )
+        .map_err(|r| HandlerError::ApprovalRefused(r.message().to_string()))?;
+    Ok(p)
+}
+
 fn redact(s: &str) -> String {
     let s = mur_common::redact::redact_secrets(s);
     let s = mur_common::redact::redact_credentials(&s);
@@ -69,21 +87,12 @@ fn redact(s: &str) -> String {
 #[async_trait]
 impl MethodHandler for HitlShadowHandler {
     async fn handle(&self, p: Option<Value>, _c: &RequestContext) -> Result<Value, HandlerError> {
-        let p = p.ok_or_else(|| HandlerError::InvalidParams("missing params".into()))?;
-        // `allow = true`: writing evidence needs the same credential an
-        // approval does, though it approves nothing.
-        self.authority
-            .check_from(
-                true,
-                p[mur_common::hitl::approval_token::PARAM].as_str(),
-                false,
-            )
-            .map_err(|r| HandlerError::ApprovalRefused(r.message().to_string()))?;
+        let p = check_token(&self.authority, p)?;
         // Parsed before the registry entry is taken, so a malformed request
         // cannot use up the call's one verdict.
         let q: Params =
             serde_json::from_value(p).map_err(|e| HandlerError::InvalidParams(e.to_string()))?;
-        let Some((action_hash, call)) = self.registry.take(&q.hitl_id) else {
+        let Some((action_hash, call)) = self.registry.take_eligible(&q.hitl_id) else {
             if self.registry.spent(&q.hitl_id) {
                 return Ok(json!({ "recorded": false }));
             }

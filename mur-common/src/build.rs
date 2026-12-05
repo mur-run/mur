@@ -9,7 +9,7 @@ pub const SHORT_SHA: &str = env!("MUR_GIT_SHA");
 /// method (added method, changed params/result contract). Carried in
 /// `running.lock` AgentCard; dial refuses a method whose
 /// `method_min_proto` exceeds the peer's advertised proto.
-pub const A2A_PROTO_VERSION: u32 = 7;
+pub const A2A_PROTO_VERSION: u32 = 8;
 
 /// The first proto whose runtimes emit `turn/heartbeat` (spec 2026-09-12
 /// execution-limits §3.6). The dial gives such a peer a 90 s idle timeout.
@@ -37,6 +37,10 @@ pub const HITL_SHADOW_MIN_PROTO: u32 = 6;
 /// agent" before sending instead.
 pub const OWNER_PROOF_V2_MIN_PROTO: u32 = 7;
 
+/// The first proto serving `hitl/shadow_skip` and sending
+/// `reviewer_ineligible` on a gated call (shadow-skip spec §7).
+pub const HITL_SHADOW_SKIP_MIN_PROTO: u32 = 8;
+
 /// Minimum proto a peer must advertise to accept the dialed `method`. `0` means
 /// always available (never gated). Add an entry per method introduced/changed.
 pub fn method_min_proto(method: &str) -> u32 {
@@ -46,6 +50,7 @@ pub fn method_min_proto(method: &str) -> u32 {
         crate::hitl::HITL_PENDING_METHOD => HITL_PARK_MIN_PROTO,
         CHANNEL_CONSULT_METHOD => CONSULT_MIN_PROTO,
         crate::hitl::HITL_SHADOW_VERDICT_METHOD => HITL_SHADOW_MIN_PROTO,
+        crate::hitl::HITL_SHADOW_SKIP_METHOD => HITL_SHADOW_SKIP_MIN_PROTO,
         _ => 0,
     };
     if crate::owner_call::is_owner_method(method) {
@@ -84,6 +89,11 @@ mod tests {
             HITL_SHADOW_MIN_PROTO
         );
         const { assert!(A2A_PROTO_VERSION >= HITL_SHADOW_MIN_PROTO) };
+        assert_eq!(
+            method_min_proto(crate::hitl::HITL_SHADOW_SKIP_METHOD),
+            HITL_SHADOW_SKIP_MIN_PROTO
+        );
+        const { assert!(A2A_PROTO_VERSION >= HITL_SHADOW_SKIP_MIN_PROTO) };
         // The current proto is at least the highest gated method.
         const { assert!(A2A_PROTO_VERSION >= 1) };
     }
