@@ -99,6 +99,11 @@ pub struct Survey {
     /// The process list, or some process in it, could not be read at all.
     /// Independent of `opaque`: a scan can fail on both counts at once.
     pub scan_failed: bool,
+    /// The processes [`survey_ignoring`] was told to ignore, as this scan
+    /// saw them (pid and start time). Hand them to [`reclaim_ignoring`] so
+    /// the rescan before each delete excuses these very processes and no
+    /// later holder of the same pid.
+    pub vouched: Vec<OpaqueProcess>,
 }
 
 /// Every turn track under `<project>/.worktrees/` that is safe to reclaim.
@@ -120,9 +125,20 @@ pub fn stale_tracks(project: &Path, grace: Duration) -> Result<Vec<StaleTrack>> 
 /// track may have lost that pointer, and git run inside it would then answer
 /// for the project repo.
 pub fn survey(project: &Path, grace: Duration) -> Result<Survey> {
+    survey_ignoring(project, grace, &[])
+}
+
+/// [`survey`], except the opaque processes in `ignore` — ones the user
+/// vouched are in none of these tracks — no longer make the scan
+/// incomplete (#2723). Every other process is still checked, a read
+/// failure still keeps everything, and a pid that did not refuse
+/// inspection in this very scan is an error rather than silently
+/// accepted — even when there is nothing to reclaim: the user must be
+/// excusing what they were shown.
+pub fn survey_ignoring(project: &Path, grace: Duration, ignore: &[u32]) -> Result<Survey> {
     let root = project.join(WORKTREES_DIR);
     let Ok(entries) = std::fs::read_dir(&root) else {
-        return Ok(Survey::default());
+        return nothing_to_survey(ignore);
     };
     let admin = common_git_dir(project)?.join("worktrees");
     let now = SystemTime::now();
@@ -154,9 +170,11 @@ pub fn survey(project: &Path, grace: Duration) -> Result<Survey> {
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
     if out.is_empty() {
-        return Ok(Survey::default());
+        return nothing_to_survey(ignore);
     }
-    let scan = super::occupied::scan();
+    let mut scan = super::occupied::scan();
+    let vouched = vouch(&scan, ignore)?;
+    super::occupied::excuse(&mut scan, &vouched);
     if !scan.complete {
         // A blind scan shields every track; say so instead of reporting
         // nothing to do. One blamed on no process still failed somewhere.
@@ -166,13 +184,49 @@ pub fn survey(project: &Path, grace: Duration) -> Result<Survey> {
             blocked: out,
             opaque: scan.opaque,
             scan_failed,
+            vouched,
         });
     }
     out.retain(|t| !super::occupied::shields(&t.path, &scan));
     Ok(Survey {
         stale: out,
+        vouched,
         ..Survey::default()
     })
+}
+
+/// No track to judge: still refuse an `ignore` pid the scan does not list,
+/// so a typo is never silently accepted (review on #2727).
+fn nothing_to_survey(ignore: &[u32]) -> Result<Survey> {
+    if !ignore.is_empty() {
+        vouch(&super::occupied::scan(), ignore)?;
+    }
+    Ok(Survey::default())
+}
+
+/// The processes in `scan` the user's `ignore` pids name. Each pid must be
+/// one that refused inspection in this scan, and its start time must be
+/// readable: without it a later process reusing the pid could not be told
+/// apart, so the vouch could not be held to this one.
+fn vouch(scan: &super::occupied::Scan, ignore: &[u32]) -> Result<Vec<OpaqueProcess>> {
+    ignore
+        .iter()
+        .map(|&pid| {
+            let Some(p) = scan.opaque.iter().find(|p| p.pid == pid) else {
+                bail!(
+                    "pid {pid} is not one of the processes that refused inspection in \
+                     this scan (it may have exited); run prune again without it"
+                );
+            };
+            if p.started.is_none() {
+                bail!(
+                    "pid {pid} would not say when it started, so a later process \
+                     reusing its pid could not be told apart; it cannot be ignored"
+                );
+            }
+            Ok(p.clone())
+        })
+        .collect()
 }
 
 /// Does git's admin dir `git_dir` belong to the worktree at `path`? Guards
@@ -301,14 +355,38 @@ fn judge_incomplete(git_dir: &Path, now: SystemTime, grace: Duration) -> Option<
 /// deleted-list) already holds an earlier salvage, a `-2`, `-3`, … suffix is
 /// reserved instead. Returns the path actually written.
 pub fn reclaim(project: &Path, track: &StaleTrack, patch: &Path) -> Result<PathBuf> {
+    reclaim_ignoring(project, track, patch, &[])
+}
+
+/// [`reclaim`] for a track found by [`survey_ignoring`], passed that
+/// survey's [`Survey::vouched`]. The rescan before the delete excuses
+/// those very processes, matched by pid and start time: if one has exited
+/// or its pid now names another process, the vouch is void and the track
+/// is kept; a new opaque process keeps it too. A process can still enter
+/// the track after this last scan — the same window [`reclaim`] has.
+pub fn reclaim_ignoring(
+    project: &Path,
+    track: &StaleTrack,
+    patch: &Path,
+    vouched: &[OpaqueProcess],
+) -> Result<PathBuf> {
     let patch = save_patch(track, patch)?;
     // `stale_tracks` may have run a while ago; look again right before the
     // delete so a process that has since entered the track keeps it. The
     // saved patch is dropped: nothing was reclaimed.
-    if super::occupied::shields(&track.path, &super::occupied::scan()) {
+    let scan = super::occupied::scan_excusing(vouched);
+    if super::occupied::shields(&track.path, &scan) {
         let _ = std::fs::remove_file(&patch);
         let _ = std::fs::remove_file(deleted_list(&patch));
-        anyhow::bail!(
+        if let Some(pid) = scan.vouch_lost {
+            bail!(
+                "{} kept: pid {pid} has exited or now belongs to another process \
+                 since the survey, so the --ignore-opaque vouch no longer holds; \
+                 run prune again",
+                track.path.display()
+            );
+        }
+        bail!(
             "{} is in use by a live process (or the process list could not be read); kept",
             track.path.display()
         );

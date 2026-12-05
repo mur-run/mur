@@ -1,7 +1,7 @@
 //! The occupancy scan's policy, driven with injected probes so the result
 //! does not depend on what else runs on the test machine (#2639).
 
-use super::occupied::{Probe, classify, probe_all, shields};
+use super::occupied::{Probe, classify, excuse, probe_all, shields};
 use std::ffi::OsString;
 use std::io;
 use std::path::PathBuf;
@@ -431,6 +431,133 @@ mod linux_live {
             shields(&track, &scan()),
             "the strict scan must keep the track"
         );
+    }
+}
+
+fn opaque(pid: u32) -> super::occupied::OpaqueProcess {
+    opaque_at(pid, 1)
+}
+
+fn opaque_at(pid: u32, started: u64) -> super::occupied::OpaqueProcess {
+    super::occupied::OpaqueProcess {
+        pid,
+        name: None,
+        started: Some(started),
+    }
+}
+
+/// #2723 `--ignore-opaque`: excusing every opaque process makes the scan
+/// complete again, so the tracks it saw nobody in can go.
+#[test]
+fn excusing_every_opaque_pid_completes_the_scan() {
+    let (_td, t) = track();
+    let mut scan = classify([Probe::Opaque], false);
+    scan.opaque = vec![opaque(7)];
+    excuse(&mut scan, &[opaque(7)]);
+    assert!(scan.complete);
+    assert!(scan.opaque.is_empty());
+    assert_eq!(scan.vouch_lost, None);
+    assert!(!shields(&t, &scan));
+}
+
+/// An opaque process the user did not vouch for still keeps everything.
+#[test]
+fn an_unexcused_opaque_pid_still_shields() {
+    let (_td, t) = track();
+    let mut scan = classify([Probe::Opaque, Probe::Opaque], false);
+    scan.opaque = vec![opaque(7), opaque(8)];
+    excuse(&mut scan, &[opaque(7)]);
+    assert!(!scan.complete);
+    assert_eq!(scan.opaque, vec![opaque(8)]);
+    assert!(shields(&t, &scan));
+}
+
+/// A read failure is not a pid; no `--ignore-opaque` can excuse it.
+#[test]
+fn a_failed_read_is_never_excused() {
+    let (_td, t) = track();
+    let mut scan = classify([Probe::Opaque, Probe::Failed], false);
+    scan.opaque = vec![opaque(7)];
+    excuse(&mut scan, &[opaque(7)]);
+    assert!(!scan.complete);
+    assert!(shields(&t, &scan));
+}
+
+/// An incomplete scan that names no process (only a failure) stays
+/// incomplete whatever is offered.
+#[test]
+fn excusing_nothing_named_changes_nothing() {
+    let mut scan = classify([Probe::Failed], false);
+    excuse(&mut scan, &[opaque(7)]);
+    assert!(!scan.complete);
+}
+
+/// Review on #2727: a vouched process that has exited voids the vouch —
+/// even when the scan is now complete — instead of being skipped.
+#[test]
+fn a_vouched_process_that_exited_voids_the_vouch() {
+    let (_td, t) = track();
+    let mut scan = classify([], false);
+    assert!(scan.complete);
+    excuse(&mut scan, &[opaque(7)]);
+    assert!(!scan.complete);
+    assert_eq!(scan.vouch_lost, Some(7));
+    assert!(shields(&t, &scan));
+}
+
+/// Review on #2727: a pid now held by a process that started later is not
+/// the process the user vouched for, so it is not excused.
+#[test]
+fn a_reused_pid_is_not_excused() {
+    let (_td, t) = track();
+    let mut scan = classify([Probe::Opaque], false);
+    scan.opaque = vec![opaque_at(7, 2)];
+    excuse(&mut scan, &[opaque_at(7, 1)]);
+    assert!(!scan.complete);
+    assert_eq!(scan.vouch_lost, Some(7));
+    assert_eq!(scan.opaque, vec![opaque_at(7, 2)]);
+    assert!(shields(&t, &scan));
+}
+
+/// A process whose start time could not be read cannot be told from a
+/// later one with its pid, so it never matches a vouch.
+#[test]
+fn a_process_without_a_start_time_is_never_excused() {
+    let mut scan = classify([Probe::Opaque], false);
+    let unknown = super::occupied::OpaqueProcess {
+        pid: 7,
+        name: None,
+        started: None,
+    };
+    scan.opaque = vec![unknown.clone()];
+    excuse(&mut scan, &[unknown]);
+    assert!(!scan.complete);
+    assert_eq!(scan.vouch_lost, Some(7));
+}
+
+#[test]
+fn stat_start_time_skips_a_name_with_spaces_and_parens() {
+    let stat = "42 (a) b (c)) S 1 42 42 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 1 0 98765 1000 10";
+    assert_eq!(super::occupied::status::start_time(stat), Some(98765));
+    assert_eq!(super::occupied::status::start_time("42 (x) S 1"), None);
+}
+
+/// A refusal is pinned to a start time only when the pid kept the same
+/// one across the inspection; a pid reused mid-probe yields no identity,
+/// so no later scan can excuse the newcomer (re-review on #2727).
+#[test]
+fn identity_is_kept_only_when_stable_across_the_probe() {
+    use super::occupied::OpaqueProcess;
+    let stable = OpaqueProcess::observed(7, None, Some(5), Some(5));
+    assert_eq!(stable.started, Some(5));
+    for (before, after) in [
+        (Some(5), Some(9)),
+        (Some(5), None),
+        (None, Some(9)),
+        (None, None),
+    ] {
+        let seen = OpaqueProcess::observed(7, None, before, after);
+        assert_eq!(seen.started, None, "{before:?} -> {after:?}");
     }
 }
 

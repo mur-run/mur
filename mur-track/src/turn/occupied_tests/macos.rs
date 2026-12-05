@@ -470,3 +470,28 @@ fn ident_refuses_id_zero() {
         &[row(7, Some(pid1), Probe::Cwd("/x".into()))]
     ));
 }
+
+/// The live start-time read answers for this very process, and twice the
+/// same: what a vouch compares between the survey and the rescan.
+#[test]
+fn our_own_start_time_is_readable_and_stable() {
+    let me = std::process::id() as libc::pid_t;
+    let first = imp::started(me);
+    assert!(first.is_some());
+    assert_eq!(first, imp::started(me));
+}
+
+/// The start time a vouch binds to is read only for a row whose unique id
+/// held across the probe and still holds after the read (#2727).
+#[test]
+fn start_time_binds_only_to_a_stable_identity() {
+    let me = std::process::id() as libc::pid_t;
+    let ident = imp::ident(me).ok();
+    assert_eq!(
+        imp::started_of(&row(me, ident, Probe::Opaque)),
+        imp::started(me)
+    );
+    assert_eq!(imp::started_of(&row(me, None, Probe::Opaque)), None);
+    let other = ident.map(|i| imp::Ident { id: i.id + 1, ..i });
+    assert_eq!(imp::started_of(&row(me, other, Probe::Opaque)), None);
+}

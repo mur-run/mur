@@ -34,7 +34,9 @@ fn opts(dry_run: bool) -> PruneOpts {
     PruneOpts {
         dry_run,
         grace: Duration::ZERO,
+        grace_arg: None,
         json: true,
+        ignore_opaque: Vec::new(),
     }
 }
 
@@ -242,6 +244,7 @@ fn blinded_release(p: &Path) -> PathBuf {
         vec![mur_track::turn::reclaim::OpaqueProcess {
             pid: 18076,
             name: Some("login".into()),
+            started: Some(1),
         }],
         false,
     )
@@ -320,6 +323,7 @@ fn blind_scan_reports_both_causes() {
         vec![mur_track::turn::reclaim::OpaqueProcess {
             pid: 18076,
             name: Some("login".into()),
+            started: Some(1),
         }],
         true,
     );
@@ -370,4 +374,158 @@ fn blind_scan_blaming_nothing_reports_a_failed_read() {
     assert_eq!(rows[0]["status"], "blocked");
     assert_eq!(rows[0]["scan_failed"], true);
     assert!(path.exists());
+}
+
+/// #2723: the blocked report ends with the exact `--ignore-opaque` command,
+/// and running it reclaims the track it was keeping.
+#[test]
+fn ignore_opaque_reclaims_what_the_blind_scan_kept() {
+    let (_td, p) = repo();
+    let home = tempfile::tempdir().unwrap();
+    let path = blinded_release(&p);
+
+    let mut buf = Vec::new();
+    let text = PruneOpts {
+        json: false,
+        ..opts(false)
+    };
+    prune(home.path(), &p, &text, &mut buf).unwrap();
+    let text = String::from_utf8(buf).unwrap();
+    let hint = format!(
+        "mur track prune --project {} --ignore-opaque 18076",
+        shell_words::quote(&p.to_string_lossy())
+    );
+    assert!(text.contains(&hint), "{text}");
+    assert!(path.exists());
+
+    let vouched = PruneOpts {
+        ignore_opaque: vec![18076],
+        ..opts(false)
+    };
+    let mut buf = Vec::new();
+    prune(home.path(), &p, &vouched, &mut buf).unwrap();
+    let rows: serde_json::Value = serde_json::from_slice(&buf).unwrap();
+    assert_eq!(rows[0]["status"], "reclaimed", "{rows}");
+    assert!(!path.exists());
+}
+
+/// A read failure cannot be vouched away, so the hint is not offered.
+#[test]
+fn no_ignore_hint_when_the_read_failed() {
+    let (_td, p) = repo();
+    let home = tempfile::tempdir().unwrap();
+    blinded_release_by(
+        &p,
+        vec![mur_track::turn::reclaim::OpaqueProcess {
+            pid: 18076,
+            name: None,
+            started: Some(1),
+        }],
+        true,
+    );
+    let mut buf = Vec::new();
+    let text = PruneOpts {
+        json: false,
+        ..opts(false)
+    };
+    prune(home.path(), &p, &text, &mut buf).unwrap();
+    let text = String::from_utf8(buf).unwrap();
+    assert!(!text.contains("--ignore-opaque"), "{text}");
+}
+
+#[test]
+fn ignore_opaque_parses_list_and_repeats() {
+    use clap::Parser;
+    #[derive(Parser)]
+    struct Cli {
+        #[command(subcommand)]
+        a: TrackAction,
+    }
+    let Cli {
+        a: TrackAction::Prune { ignore_opaque, .. },
+    } = Cli::try_parse_from([
+        "t",
+        "prune",
+        "--ignore-opaque",
+        "1,2",
+        "--ignore-opaque",
+        "3",
+    ])
+    .unwrap();
+    assert_eq!(ignore_opaque, vec![1, 2, 3]);
+}
+
+fn login() -> OpaqueProcess {
+    OpaqueProcess {
+        pid: 18076,
+        name: Some("login".into()),
+        started: Some(1),
+    }
+}
+
+/// Review on #2727: the hint names the project that was swept, quoted for
+/// the shell, so pasting it from another directory sweeps the same repo.
+#[test]
+fn ignore_hint_quotes_the_project() {
+    let hint = ignore_hint(
+        Path::new("/tmp/my project's repo"),
+        &[login()],
+        &[],
+        &opts(false),
+    );
+    let argv = shell_words::split(&hint).unwrap();
+    assert_eq!(
+        argv,
+        [
+            "mur",
+            "track",
+            "prune",
+            "--project",
+            "/tmp/my project's repo",
+            "--ignore-opaque",
+            "18076"
+        ]
+    );
+}
+
+/// Review on #2727: a hint printed by a dry run stays a dry run, and an
+/// explicit `--grace` is kept.
+#[test]
+fn ignore_hint_keeps_dry_run_and_grace() {
+    let o = PruneOpts {
+        grace_arg: Some("10m".into()),
+        ..opts(true)
+    };
+    let hint = ignore_hint(Path::new("/r"), &[login()], &[], &o);
+    let argv = shell_words::split(&hint).unwrap();
+    assert!(argv.contains(&"--dry-run".to_owned()), "{hint}");
+    let g = argv.iter().position(|a| a == "--grace").unwrap();
+    assert_eq!(argv[g + 1], "10m");
+}
+
+/// A rerun that is still blocked keeps what was already vouched for.
+#[test]
+fn ignore_hint_keeps_earlier_vouches() {
+    let other = OpaqueProcess {
+        pid: 7,
+        name: None,
+        started: Some(3),
+    };
+    let hint = ignore_hint(Path::new("/r"), &[other], &[login()], &opts(false));
+    assert!(hint.ends_with("--ignore-opaque 18076,7"), "{hint}");
+}
+
+/// Review on #2727: an `--ignore-opaque` pid is checked even when there is
+/// nothing to prune.
+#[test]
+fn ignore_opaque_rejects_an_unlisted_pid_with_nothing_to_prune() {
+    let (_td, p) = repo();
+    let home = tempfile::tempdir().unwrap();
+    mur_track::turn::occupancy_testing::pretend_scan_blind(vec![login()], false);
+    let o = PruneOpts {
+        ignore_opaque: vec![9999],
+        ..opts(false)
+    };
+    let err = prune(home.path(), &p, &o, &mut Vec::new()).unwrap_err();
+    assert!(format!("{err:#}").contains("pid 9999"), "{err:#}");
 }

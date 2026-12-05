@@ -113,6 +113,9 @@ pub(super) struct Scan {
     /// read at all — a cause of incompleteness no pid in `opaque` covers,
     /// so it must be reported alongside them, not instead of them.
     pub(super) failed: bool,
+    /// Set by [`excuse`]: a process the user vouched for has exited or its
+    /// pid now names another process, so the vouch no longer holds.
+    pub(super) vouch_lost: Option<u32>,
 }
 
 /// A process that would not tell us its working directory and may be ours:
@@ -124,6 +127,31 @@ pub struct OpaqueProcess {
     /// Its short command name, when the OS gives even that.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// When it started, in an OS-specific unit (clock ticks since boot on
+    /// Linux, microseconds since the epoch on macOS); `None` when even that
+    /// was refused. With `pid` it names *this* process, not whichever
+    /// later takes the pid over, which is what an `--ignore-opaque` vouch
+    /// binds to (review on #2727). Compared, never shown.
+    #[serde(skip)]
+    pub started: Option<u64>,
+}
+
+impl OpaqueProcess {
+    /// The process at `pid` that refused inspection, with the start time
+    /// read `before` and `after` that inspection. They must agree: if the
+    /// pid exited and was reused in between, the refusal belongs to one
+    /// process and the later start time to another, so the identity is
+    /// dropped (`None`, never vouchable) rather than pinned to the
+    /// newcomer (re-review on #2727).
+    pub fn observed(
+        pid: u32,
+        name: Option<String>,
+        before: Option<u64>,
+        after: Option<u64>,
+    ) -> Self {
+        let started = before.filter(|_| before == after);
+        Self { pid, name, started }
+    }
 }
 
 /// What inspecting one process (or one entry of the process list) gave.
@@ -154,12 +182,16 @@ pub(super) enum Probe {
 }
 
 pub(super) fn scan() -> Scan {
-    if let Some((opaque, failed)) = testing::blinded_by() {
+    if let Some(pretend) = testing::blinded_by() {
+        let Some((opaque, failed)) = pretend else {
+            return classify([], false);
+        };
         return Scan {
             cwds: Vec::new(),
             complete: false,
             opaque,
             failed,
+            vouch_lost: None,
         };
     }
     let mut opaque = Vec::new();
@@ -171,6 +203,42 @@ pub(super) fn scan() -> Scan {
     scan
 }
 
+/// [`scan`], then [`excuse`] the `vouched` processes.
+pub(super) fn scan_excusing(vouched: &[OpaqueProcess]) -> Scan {
+    let mut scan = scan();
+    excuse(&mut scan, vouched);
+    scan
+}
+
+/// Drop the opaque processes the user vouched for (`--ignore-opaque`,
+/// #2723). A vouch names one process — pid *and* start time — so it holds
+/// only while that very process still refuses inspection: if it exited,
+/// or its pid now belongs to another process, the scan stays incomplete
+/// and `vouch_lost` says which (review on #2727). Otherwise only those
+/// processes stop counting, and the scan turns complete again only when
+/// none is left and nothing failed to read — a read failure is never
+/// something a pid can excuse.
+pub(super) fn excuse(scan: &mut Scan, vouched: &[OpaqueProcess]) {
+    if vouched.is_empty() {
+        return;
+    }
+    let same = |v: &OpaqueProcess, p: &OpaqueProcess| {
+        p.pid == v.pid && v.started.is_some() && p.started == v.started
+    };
+    if let Some(lost) = vouched
+        .iter()
+        .find(|v| !scan.opaque.iter().any(|p| same(v, p)))
+    {
+        scan.complete = false;
+        scan.vouch_lost = Some(lost.pid);
+        return;
+    }
+    scan.opaque.retain(|p| !vouched.iter().any(|v| same(v, p)));
+    if scan.opaque.is_empty() && !scan.failed {
+        scan.complete = true;
+    }
+}
+
 /// Fold probes into a [`Scan`]. `lenient` skips [`Probe::Opaque`] instead
 /// of failing the scan on it; only tests set it, through
 /// [`testing::ignore_opaque_processes`].
@@ -179,6 +247,7 @@ pub(super) fn classify(probes: impl IntoIterator<Item = Probe>, lenient: bool) -
         cwds: Vec::new(),
         complete: true,
         opaque: Vec::new(),
+        vouch_lost: None,
         failed: false,
     };
     for p in probes {
@@ -240,6 +309,21 @@ pub(super) mod status {
         ids.try_into().ok()
     }
 
+    /// Fields of `/proc/<pid>/stat` after the `)` closing the command
+    /// name, before `starttime` (field 22; the first after `)` is 3).
+    const FIELDS_BEFORE_START: usize = 19;
+
+    /// `starttime` from a `/proc/<pid>/stat` text: clock ticks after boot.
+    /// The command name may hold spaces and parentheses, so fields are
+    /// counted from the *last* `)`.
+    pub(in super::super) fn start_time(stat: &str) -> Option<u64> {
+        let (_, rest) = stat.rsplit_once(')')?;
+        rest.split_whitespace()
+            .nth(FIELDS_BEFORE_START)?
+            .parse()
+            .ok()
+    }
+
     /// The command name on its `Name:` line: the same name `comm` holds.
     pub(in super::super) fn name(status: &str) -> Option<String> {
         let name = status.lines().find_map(|l| l.strip_prefix("Name:"))?.trim();
@@ -278,10 +362,15 @@ pub(super) fn shields(track: &Path, scan: &Scan) -> bool {
 pub mod testing {
     use super::OpaqueProcess;
     use std::cell::{Cell, RefCell};
+    use std::collections::VecDeque;
+
+    /// One pretended scan: blind, blaming these processes (and a read
+    /// failure when the flag is set), or `None` for a complete, empty one.
+    pub type PretendScan = Option<(Vec<OpaqueProcess>, bool)>;
 
     thread_local! {
         static LENIENT: Cell<bool> = const { Cell::new(false) };
-        static BLINDED_BY: RefCell<Option<(Vec<OpaqueProcess>, bool)>> = const { RefCell::new(None) };
+        static BLINDED_BY: RefCell<VecDeque<PretendScan>> = const { RefCell::new(VecDeque::new()) };
     }
 
     /// From now on, on this thread, every scan comes back incomplete and
@@ -290,11 +379,26 @@ pub mod testing {
     /// "kept because the scan was blind" report on a machine that has no
     /// opaque process of ours.
     pub fn pretend_scan_blind(procs: Vec<OpaqueProcess>, failed: bool) {
-        BLINDED_BY.with(|b| *b.borrow_mut() = Some((procs, failed)));
+        pretend_scans(vec![Some((procs, failed))]);
     }
 
-    pub(super) fn blinded_by() -> Option<(Vec<OpaqueProcess>, bool)> {
-        BLINDED_BY.with(|b| b.borrow().clone())
+    /// From now on, on this thread, successive scans come back as `scans`
+    /// in order, the last one repeating: how a test makes the world change
+    /// between the survey and the rescan right before a delete.
+    pub fn pretend_scans(scans: Vec<PretendScan>) {
+        BLINDED_BY.with(|b| *b.borrow_mut() = scans.into());
+    }
+
+    /// `None` when no scan is pretended; otherwise the next pretended one.
+    pub(super) fn blinded_by() -> Option<PretendScan> {
+        BLINDED_BY.with(|b| {
+            let mut b = b.borrow_mut();
+            if b.len() > 1 {
+                b.pop_front()
+            } else {
+                b.front().cloned()
+            }
+        })
     }
 
     /// From now on, on this thread, a process that refuses inspection and
@@ -319,7 +423,7 @@ mod testing {
         false
     }
 
-    pub(super) fn blinded_by() -> Option<(Vec<super::OpaqueProcess>, bool)> {
+    pub(super) fn blinded_by() -> Option<Option<(Vec<super::OpaqueProcess>, bool)>> {
         None
     }
 }
@@ -336,9 +440,10 @@ pub(super) mod imp {
             return vec![Probe::Failed];
         };
         super::probe_all(entries.map(|e| e.map(|e| e.file_name())), me, |pid| {
+            let before = started(pid);
             let (p, name) = inspect(pid, &mine);
             if p == Probe::Opaque {
-                opaque.push(OpaqueProcess { pid, name });
+                opaque.push(OpaqueProcess::observed(pid, name, before, started(pid)));
             }
             p
         })
@@ -363,6 +468,13 @@ pub(super) mod imp {
             }
             Err(_) => (Probe::Failed, None),
         }
+    }
+
+    /// When `pid` started, from `/proc/<pid>/stat`, which stays readable
+    /// when `cwd` does not.
+    fn started(pid: u32) -> Option<u64> {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        super::status::start_time(&stat)
     }
 
     /// Real, effective, saved and filesystem uids of `/proc/<pid>`.

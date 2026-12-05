@@ -9,7 +9,7 @@
 use anyhow::{Context, Result};
 use clap::Subcommand;
 use mur_track::turn::reclaim::{
-    OpaqueProcess, StaleReason, StaleTrack, project_root, reclaim, survey,
+    OpaqueProcess, StaleReason, StaleTrack, Survey, project_root, reclaim_ignoring, survey_ignoring,
 };
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -37,6 +37,11 @@ pub enum TrackAction {
         /// Machine-readable output: one JSON array on stdout.
         #[arg(long)]
         json: bool,
+        /// Vouch that these pids — ones a previous prune listed as refusing
+        /// inspection — are in none of the tracks. Only listed pids are
+        /// accepted; every other process is still checked.
+        #[arg(long = "ignore-opaque", value_name = "PID", num_args = 1.., value_delimiter = ',')]
+        ignore_opaque: Vec<u32>,
     },
 }
 
@@ -47,19 +52,23 @@ pub fn run(mur_home: &Path, action: TrackAction) -> Result<()> {
             dry_run,
             grace,
             json,
+            ignore_opaque,
         } => {
             let dir = match project {
                 Some(p) => p,
                 None => std::env::current_dir().context("current directory")?,
             };
-            let grace = match grace {
-                Some(g) => parse_grace(&g)?,
+            let grace_arg = grace;
+            let grace = match &grace_arg {
+                Some(g) => parse_grace(g)?,
                 None => configured_grace(mur_home),
             };
             let opts = PruneOpts {
                 dry_run,
                 grace,
+                grace_arg,
                 json,
+                ignore_opaque,
             };
             prune(mur_home, &dir, &opts, &mut std::io::stdout())
         }
@@ -69,7 +78,12 @@ pub fn run(mur_home: &Path, action: TrackAction) -> Result<()> {
 pub(crate) struct PruneOpts {
     pub dry_run: bool,
     pub grace: Duration,
+    /// `--grace` as typed, repeated in the `--ignore-opaque` hint so the
+    /// suggested rerun judges staleness the same way.
+    pub grace_arg: Option<String>,
     pub json: bool,
+    /// Opaque pids the user vouched for (`--ignore-opaque`).
+    pub ignore_opaque: Vec<u32>,
 }
 
 fn parse_grace(s: &str) -> Result<Duration> {
@@ -145,12 +159,12 @@ pub(crate) fn prune(
     out: &mut dyn Write,
 ) -> Result<()> {
     let project = project_root(dir)?;
-    let found = survey(&project, opts.grace)?;
+    let found = survey_ignoring(&project, opts.grace, &opts.ignore_opaque)?;
     let patches = patch_dir(mur_home, &project);
     let rows: Vec<Row> = found
         .stale
         .iter()
-        .map(|t| one(&project, t, &patches, opts.dry_run))
+        .map(|t| one(&project, t, &patches, opts, &found))
         .collect();
     let blocked: Vec<Row> = found
         .blocked
@@ -171,7 +185,7 @@ pub(crate) fn prune(
         if !(rows.is_empty() && !blocked.is_empty()) {
             print_table(out, &project, &rows, opts.dry_run)?;
         }
-        print_blocked(out, &project, &blocked, &found.opaque, found.scan_failed)?;
+        print_blocked(out, &project, &blocked, &found, opts)?;
     }
     if rows.iter().any(|r| r.status == "failed") {
         anyhow::bail!("some turn tracks could not be reclaimed");
@@ -192,13 +206,13 @@ fn row_for(t: &StaleTrack) -> Row {
     }
 }
 
-fn one(project: &Path, t: &StaleTrack, patches: &Path, dry_run: bool) -> Row {
+fn one(project: &Path, t: &StaleTrack, patches: &Path, opts: &PruneOpts, found: &Survey) -> Row {
     let mut row = row_for(t);
-    if dry_run {
+    if opts.dry_run {
         return row;
     }
     let want = patches.join(format!("{}.patch", t.name));
-    match reclaim(project, t, &want) {
+    match reclaim_ignoring(project, t, &want, &found.vouched) {
         Ok(patch) => {
             row.status = "reclaimed";
             // An empty diff is nothing to point the user at.
@@ -221,9 +235,10 @@ fn print_blocked(
     out: &mut dyn Write,
     project: &Path,
     blocked: &[Row],
-    opaque: &[OpaqueProcess],
-    scan_failed: bool,
+    found: &Survey,
+    opts: &PruneOpts,
 ) -> Result<()> {
+    let (opaque, scan_failed) = (&found.opaque, found.scan_failed);
     if blocked.is_empty() {
         return Ok(());
     }
@@ -264,7 +279,56 @@ fn print_blocked(
         "Once the process scan works again, run prune again to re-check; \
          tracks still in use stay protected."
     )?;
+    // A read failure keeps everything whatever is vouched for, so the hint
+    // would only lead to a second refusal.
+    if !opaque.is_empty() && !scan_failed {
+        writeln!(
+            out,
+            "If you are sure none of those processes works in these tracks: {}",
+            ignore_hint(project, opaque, &found.vouched, opts)
+        )?;
+    }
     Ok(())
+}
+
+/// The rerun that vouches for `opaque` (and keeps what was already
+/// vouched): the same project, `--dry-run` and `--grace` as this run, so
+/// pasting it never sweeps another repository or turns a dry run into a
+/// real one (review on #2727). Shell-quoted.
+pub(crate) fn ignore_hint(
+    project: &Path,
+    opaque: &[OpaqueProcess],
+    vouched: &[OpaqueProcess],
+    opts: &PruneOpts,
+) -> String {
+    let pids: Vec<String> = vouched
+        .iter()
+        .chain(opaque)
+        .map(|p| p.pid)
+        .fold(Vec::new(), |mut seen, pid| {
+            if !seen.contains(&pid) {
+                seen.push(pid);
+            }
+            seen
+        })
+        .iter()
+        .map(u32::to_string)
+        .collect();
+    let mut cmd = vec![
+        "mur track prune".to_owned(),
+        format!(
+            "--project {}",
+            shell_words::quote(&project.to_string_lossy())
+        ),
+    ];
+    if opts.dry_run {
+        cmd.push("--dry-run".into());
+    }
+    if let Some(g) = &opts.grace_arg {
+        cmd.push(format!("--grace {}", shell_words::quote(g)));
+    }
+    cmd.push(format!("--ignore-opaque {}", pids.join(",")));
+    cmd.join(" ")
 }
 
 fn print_table(out: &mut dyn Write, project: &Path, rows: &[Row], dry_run: bool) -> Result<()> {

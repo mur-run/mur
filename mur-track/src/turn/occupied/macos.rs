@@ -20,14 +20,27 @@ pub(super) fn probes(me: u32, opaque: &mut Vec<OpaqueProcess>) -> Vec<Probe> {
     rows.into_iter()
         .map(|r| {
             if r.probe == Probe::Opaque {
+                let started = started_of(&r);
                 opaque.push(OpaqueProcess {
                     pid: r.pid as u32,
                     name: r.name,
+                    started,
                 });
             }
             r.probe
         })
         .collect()
+}
+
+/// When the process a row was judged on started, for an `--ignore-opaque`
+/// vouch to bind to (#2727). Read only for a row whose unique id held
+/// across the probe, and kept only if that id still holds after the read:
+/// ids are never reused, so the start time is that very process's and not
+/// a newcomer's at the pid. `None` otherwise, which is never vouchable.
+pub(in super::super) fn started_of(r: &Row) -> Option<u64> {
+    let seen = r.ident?;
+    let t = started(r.pid)?;
+    (ident(r.pid).ok()? == seen).then_some(t)
 }
 
 /// One process as the scan saw it.
@@ -328,6 +341,51 @@ struct ProcBsdShortInfo {
 }
 
 const _: () = assert!(size_of::<ProcBsdShortInfo>() == 64);
+
+/// When `pid` started, in microseconds since the epoch. Read through
+/// `sysctl(KERN_PROC_PID)`, as `ps` does: it answers for processes that
+/// refuse every `proc_pidinfo` flavor. The start time is the first
+/// field of the `kinfo_proc` it fills, which the `libc` this workspace
+/// locks does not declare.
+pub(in super::super) fn started(pid: libc::pid_t) -> Option<u64> {
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, pid];
+    let mut len = 0usize;
+    // SAFETY: a null buffer asks only for the size.
+    let sized = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            4,
+            std::ptr::null_mut(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if sized != 0 || len < size_of::<libc::timeval>() {
+        return None;
+    }
+    let mut buf = vec![0u8; len];
+    // SAFETY: `buf` is `len` writable bytes; the kernel writes at most that.
+    let got = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            4,
+            buf.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    // A pid that has exited answers with no bytes rather than an error.
+    if got != 0 || len < size_of::<libc::timeval>() {
+        return None;
+    }
+    // SAFETY: at least a `timeval` of initialized bytes; unaligned read.
+    let tv: libc::timeval = unsafe { std::ptr::read_unaligned(buf.as_ptr().cast()) };
+    let secs = u64::try_from(tv.tv_sec).ok()?;
+    let micros = u64::try_from(tv.tv_usec).ok()?;
+    secs.checked_mul(1_000_000)?.checked_add(micros)
+}
 
 /// Effective, real and saved uids of `pid`.
 pub(in super::super) fn uids(pid: libc::pid_t) -> std::io::Result<[libc::uid_t; 3]> {
