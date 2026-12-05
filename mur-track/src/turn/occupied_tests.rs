@@ -434,177 +434,6 @@ mod linux_live {
     }
 }
 
-#[cfg(target_os = "macos")]
-mod macos {
-    use super::super::occupied::{Probe, imp};
-
-    fn mine() -> [libc::uid_t; 3] {
-        imp::uids(std::process::id() as libc::pid_t).unwrap()
-    }
-
-    #[test]
-    fn own_uids_are_read_from_bsdinfo() {
-        // SAFETY: plain getters.
-        let (uid, euid) = unsafe { (libc::getuid(), libc::geteuid()) };
-        let ids = mine();
-        assert!(ids.contains(&uid) && ids.contains(&euid), "{ids:?}");
-    }
-
-    fn denied() -> std::io::Result<()> {
-        Err(std::io::Error::from_raw_os_error(libc::EPERM))
-    }
-
-    fn exited() -> std::io::Error {
-        std::io::Error::from_raw_os_error(libc::ESRCH)
-    }
-
-    /// A process of ours that answers the task-info query was refused only
-    /// by a policy on its directory (a sandboxed scanner, #2642): skipped.
-    #[test]
-    fn readable_process_of_ours_is_hidden() {
-        assert_eq!(imp::judge(Ok([501; 3]), &[501], || Ok(())), Probe::Hidden);
-        let me = std::process::id() as libc::pid_t;
-        assert_eq!(imp::inspect_refused(me, &mine()).0, Probe::Hidden);
-    }
-
-    /// A process of ours that refuses the task-info query too might be
-    /// anywhere, so it must never be skipped.
-    #[test]
-    fn unreadable_process_of_ours_is_opaque() {
-        assert_eq!(imp::judge(Ok([501; 3]), &[501], denied), Probe::Opaque);
-    }
-
-    /// No owner, no verdict: the scan fails closed.
-    #[test]
-    fn unknown_owner_is_opaque() {
-        let owner = Err(std::io::Error::from_raw_os_error(libc::EPERM));
-        assert_eq!(imp::judge(owner, &[501], || Ok(())), Probe::Opaque);
-    }
-
-    /// Only a process that shares none of our uids is a stranger's, and the
-    /// task-info question is never asked of one.
-    #[test]
-    fn process_sharing_no_uid_is_foreign() {
-        let probe = imp::judge(Ok([0, 0, 0]), &[501, 501, 501], || unreachable!());
-        assert_eq!(probe, Probe::Foreign);
-    }
-
-    /// The reviewer's case on #2642: a setuid helper a child of ours exec'd
-    /// inside a track runs as root but keeps our real uid. The kernel then
-    /// refuses the task-info query too (same uid check), so it is opaque,
-    /// never skipped.
-    #[test]
-    fn setuid_occupant_of_ours_is_opaque() {
-        let helper = [0, 501, 0]; // effective, real, saved
-        assert_eq!(
-            imp::judge(Ok(helper), &[501, 501, 501], denied),
-            Probe::Opaque
-        );
-    }
-
-    #[test]
-    fn exit_during_either_query_is_gone() {
-        assert_eq!(imp::judge(Err(exited()), &[501], || Ok(())), Probe::Gone);
-        assert_eq!(
-            imp::judge(Ok([501; 3]), &[501], || Err(exited())),
-            Probe::Gone
-        );
-    }
-
-    /// pid 1 runs as root, so a refusal from it is a stranger's.
-    #[test]
-    fn refusing_process_of_another_user_is_foreign() {
-        // SAFETY: plain getter.
-        if unsafe { libc::geteuid() } == 0 {
-            return; // as root, pid 1's uid is ours
-        }
-        assert_eq!(imp::inspect_refused(1, &mine()).0, Probe::Foreign);
-    }
-
-    fn sealed(_: &std::path::Path) -> bool {
-        true
-    }
-
-    /// #2723: the setuid `login` behind a terminal tab, past authentication,
-    /// does no work in a track; its shell child is inspected on its own.
-    #[test]
-    fn session_wrapper_with_child_is_skipped() {
-        let login = Some(std::path::Path::new("/usr/bin/login"));
-        assert!(imp::is_session_wrapper(login, true, sealed));
-        let scan = super::super::occupied::classify([Probe::Wrapper], false);
-        assert!(scan.complete, "a wrapper must not make the scan incomplete");
-    }
-
-    /// Each guard alone keeps the process opaque.
-    #[test]
-    fn session_wrapper_rule_is_narrow() {
-        let p = |s: &'static str| Some(std::path::Path::new(s));
-        // Still at its password prompt, in the directory it started in.
-        assert!(!imp::is_session_wrapper(p("/usr/bin/login"), false, sealed));
-        // Its child runs as root and is skipped, so the parent must keep it.
-        assert!(!imp::is_session_wrapper(p("/usr/bin/sudo"), true, sealed));
-        assert!(!imp::is_session_wrapper(p("/usr/bin/su"), true, sealed));
-        // A lookalike anywhere else, or a file the OS did not seal.
-        assert!(!imp::is_session_wrapper(
-            p("/tmp/usr/bin/login"),
-            true,
-            sealed
-        ));
-        assert!(!imp::is_session_wrapper(p("/usr/bin/login"), true, |_| {
-            false
-        }));
-        // The kernel would not name the executable.
-        assert!(!imp::is_session_wrapper(None, true, sealed));
-    }
-
-    /// The seal check reads the real file: macOS ships `login` root-owned,
-    /// setuid and SIP-restricted; a file we can write is none of those.
-    #[test]
-    fn os_sealed_tells_shipped_login_from_a_copy() {
-        let login = std::path::Path::new("/usr/bin/login");
-        if login.exists() {
-            assert!(imp::os_sealed(login));
-        }
-        let td = tempfile::tempdir().unwrap();
-        let copy = td.path().join("login");
-        std::fs::write(&copy, b"").unwrap();
-        assert!(!imp::os_sealed(&copy));
-        assert!(!imp::os_sealed(&td.path().join("missing")));
-    }
-
-    #[test]
-    fn exe_of_names_the_running_binary() {
-        let me = imp::exe_of(std::process::id() as libc::pid_t).unwrap();
-        let want = std::env::current_exe().unwrap().canonicalize().unwrap();
-        assert_eq!(me.canonicalize().unwrap(), want);
-    }
-
-    #[test]
-    fn refusing_process_that_exited_is_gone() {
-        // SAFETY: the child exits at once; we reap it before probing.
-        let pid = unsafe { libc::fork() };
-        assert!(pid >= 0, "fork failed");
-        if pid == 0 {
-            unsafe { libc::_exit(0) };
-        }
-        unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
-        assert_eq!(imp::inspect_refused(pid, &mine()), (Probe::Gone, None));
-    }
-
-    /// Review on #2725: the name comes from the same `short_info` answer
-    /// as the owner, through the real kernel query — pid 1 is `launchd`.
-    #[test]
-    fn refused_process_name_comes_with_the_verdict() {
-        // SAFETY: plain getter.
-        if unsafe { libc::geteuid() } == 0 {
-            return; // as root, pid 1's uid is ours
-        }
-        let (probe, name) = imp::inspect_refused(1, &mine());
-        assert_eq!(probe, Probe::Foreign);
-        assert_eq!(name.as_deref(), Some("launchd"));
-    }
-}
-
 fn opaque(pid: u32) -> super::occupied::OpaqueProcess {
     opaque_at(pid, 1)
 }
@@ -713,17 +542,6 @@ fn stat_start_time_skips_a_name_with_spaces_and_parens() {
     assert_eq!(super::occupied::status::start_time("42 (x) S 1"), None);
 }
 
-/// The live start-time read answers for this very process, and twice the
-/// same: what a vouch compares between the survey and the rescan.
-#[cfg(target_os = "macos")]
-#[test]
-fn our_own_start_time_is_readable_and_stable() {
-    let me = std::process::id() as libc::pid_t;
-    let first = super::occupied::imp::started(me);
-    assert!(first.is_some());
-    assert_eq!(first, super::occupied::imp::started(me));
-}
-
 /// A refusal is pinned to a start time only when the pid kept the same
 /// one across the inspection; a pid reused mid-probe yields no identity,
 /// so no later scan can excuse the newcomer (re-review on #2727).
@@ -742,3 +560,6 @@ fn identity_is_kept_only_when_stable_across_the_probe() {
         assert_eq!(seen.started, None, "{before:?} -> {after:?}");
     }
 }
+
+#[cfg(target_os = "macos")]
+mod macos;
