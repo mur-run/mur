@@ -642,3 +642,21 @@ fn blind_scan_reports_failure_alongside_opaque_processes() {
     assert!(found.scan_failed, "the read failure must not be dropped");
     assert!(t.path().exists());
 }
+
+/// Review on #2725: a scan that came back incomplete yet blamed no process
+/// and flagged no failure still failed somewhere, so it is reported as a
+/// failure rather than as a blind spot with no cause.
+#[test]
+fn blind_scan_blaming_nothing_counts_as_failed() {
+    let (_td, p) = repo();
+    let t = TurnTrack::create(&p, "turn-blank", TreeClone::Copy).unwrap();
+    t.release().unwrap();
+    super::occupied::testing::pretend_scan_blind(Vec::new(), false);
+
+    let found = survey(&p, Duration::ZERO).unwrap();
+    assert!(found.stale.is_empty(), "a blind scan must not reclaim");
+    assert_eq!(found.blocked.len(), 1);
+    assert!(found.opaque.is_empty());
+    assert!(found.scan_failed, "an unexplained blind scan is a failure");
+    assert!(t.path().exists());
+}

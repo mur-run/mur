@@ -128,7 +128,8 @@ struct Row {
     patch: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
-    /// For a `blocked` row: the processes of ours that refused inspection.
+    /// For a `blocked` row: the processes that refused inspection and may
+    /// be ours (we could not rule that out).
     #[serde(skip_serializing_if = "Option::is_none")]
     blocked_by: Option<Vec<OpaqueProcess>>,
     /// For a `blocked` row: the process list, or some process in it, could
@@ -251,7 +252,7 @@ fn print_blocked(
             .collect();
         writeln!(
             out,
-            "  Processes of yours that refused inspection: {}",
+            "  Processes that refused inspection and may belong to you: {}",
             who.join(", ")
         )?;
     }

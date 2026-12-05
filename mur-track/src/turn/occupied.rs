@@ -64,7 +64,8 @@ pub(super) struct Scan {
     /// False when some process we should have been able to inspect could
     /// not be read. Such a scan proves nothing about any track.
     pub(super) complete: bool,
-    /// The processes of ours that refused inspection, filled only when the
+    /// The processes that refused inspection and may be ours (they run as
+    /// us, or their owner could not be read), filled only when the
     /// scan is incomplete, so a caller can say *why* it kept everything
     /// instead of reporting nothing to do (#2723).
     pub(super) opaque: Vec<OpaqueProcess>,
@@ -74,8 +75,9 @@ pub(super) struct Scan {
     pub(super) failed: bool,
 }
 
-/// A process that runs as us but would not tell us its working directory,
-/// so it might be inside any track.
+/// A process that would not tell us its working directory and may be ours:
+/// it runs as us, or its owner could not be read either. It might be inside
+/// any track.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct OpaqueProcess {
     pub pid: u32,

@@ -88,11 +88,12 @@ pub struct Survey {
     /// Tracks safe to reclaim now.
     pub stale: Vec<StaleTrack>,
     /// Tracks that met every rule but were kept because the process scan
-    /// was incomplete: some process of ours could not be inspected, so it
-    /// might be standing in any of them (#2723). Empty when the scan saw
-    /// everything.
+    /// was incomplete: some process that may be ours could not be
+    /// inspected, so it might be standing in any of them (#2723). Empty
+    /// when the scan saw everything.
     pub blocked: Vec<StaleTrack>,
-    /// The processes of ours that refused inspection and so made the scan
+    /// The processes that refused inspection and may be ours (they run as
+    /// us, or their owner could not be read), and so made the scan
     /// incomplete.
     pub opaque: Vec<OpaqueProcess>,
     /// The process list, or some process in it, could not be read at all.

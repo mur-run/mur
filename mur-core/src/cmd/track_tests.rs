@@ -265,6 +265,8 @@ fn blind_scan_says_why_it_kept_tracks() {
     assert!(!text.contains("No stale turn tracks"), "{text}");
     assert!(text.contains("Kept 1 stale turn track(s)"), "{text}");
     assert!(text.contains("18076 login"), "{text}");
+    assert!(text.contains("may belong to you"), "{text}");
+    assert!(!text.contains("of yours"), "{text}");
     assert!(text.contains("turn-blind"), "{text}");
     assert!(path.exists());
 
@@ -337,6 +339,35 @@ fn blind_scan_reports_both_causes() {
 
     let rows = run_json(home.path(), &p, false);
     assert_eq!(rows[0]["blocked_by"][0]["pid"], 18076);
+    assert_eq!(rows[0]["scan_failed"], true);
+    assert!(path.exists());
+}
+
+/// Review on #2725: an incomplete scan that names no process and flags no
+/// failure is still reported as a failed read, never as nothing to do.
+#[test]
+fn blind_scan_blaming_nothing_reports_a_failed_read() {
+    let (_td, p) = repo();
+    let home = tempfile::tempdir().unwrap();
+    let path = blinded_release_by(&p, Vec::new(), false);
+
+    let mut buf = Vec::new();
+    let text = PruneOpts {
+        json: false,
+        ..opts(false)
+    };
+    prune(home.path(), &p, &text, &mut buf).unwrap();
+    let text = String::from_utf8(buf).unwrap();
+    assert!(!text.contains("No stale turn tracks"), "{text}");
+    assert!(
+        text.contains("The process list, or a process in it, could not be read."),
+        "{text}"
+    );
+    assert!(!text.contains("refused inspection"), "{text}");
+    assert!(path.exists());
+
+    let rows = run_json(home.path(), &p, false);
+    assert_eq!(rows[0]["status"], "blocked");
     assert_eq!(rows[0]["scan_failed"], true);
     assert!(path.exists());
 }
