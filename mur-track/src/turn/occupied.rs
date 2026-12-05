@@ -5,7 +5,8 @@
 //! build, or a sub-agent whose working directory is a track would be left
 //! standing in a deleted directory. Before reclaiming, ask the OS for every
 //! visible process's current directory and keep any track one of them sits
-//! in.
+//! in. The edges below say which processes are judged without one, the
+//! macOS `login` exception among them.
 //!
 //! Only the working directory is checked, not open files: it is one cheap
 //! query per process, and it is what a process "in" a track has.
@@ -26,6 +27,8 @@
 //!   entered a track looks exactly the same, and no uid tells them apart.
 //!   Both are kept, so while such a program of ours runs nothing is
 //!   reclaimed. Skipping them would delete the helper's directory under it.
+//!   The one exception, a `login` past authentication, is the next-but-one
+//!   item.
 //! - macOS splits the refusal further, because a sandboxed scanner (the
 //!   runtime's own sweep runs in one) is refused for reasons no uid check
 //!   gives. A process that shares a uid with us and answers
@@ -34,19 +37,43 @@
 //!   then is one we cannot read, so not inside a track we could delete; it
 //!   is skipped too. One edge remains, and it is narrow: a track entered
 //!   through a firmlink or symlink path the policy denies.
-//! - One refusing program of ours is skipped by name, on macOS only: the
-//!   setuid `/usr/bin/login` a terminal tab runs (#2723). After it starts
-//!   the session it only waits for its child and closes the session; it
-//!   does no work in its directory. The child, the shell that does, runs
-//!   as us and is inspected on its own. Three checks make the skip narrow:
-//!   the kernel's path of the running executable is exactly one in
-//!   [`SESSION_WRAPPERS`](imp::SESSION_WRAPPERS); that file is root-owned,
-//!   setuid and SIP-restricted, so no user or agent put it there; and the
-//!   process has a live child, so it is past authentication rather than
-//!   prompting in whatever directory it was started from. `sudo` and `su`
-//!   are deliberately not on the list: their child runs as root, is
-//!   skipped as foreign, and the setuid parent is the only thing left
-//!   that keeps the track it works in.
+//! - One refusing program of ours is skipped, on macOS only: the setuid
+//!   `/usr/bin/login` a terminal tab runs (#2723). This is a deliberate
+//!   exception to "never remove a track a live process is in": the
+//!   wrapper's *own* working directory is not checked, and cannot be, since
+//!   it refuses. If it was started inside a track, the track can be
+//!   reclaimed under it. That is accepted because after it starts the
+//!   session it only waits for its child and closes the session; it does
+//!   no work in its directory and never reads it again. The child, the
+//!   shell that does work, runs as us and keeps its track on its own.
+//!   Every check below fails closed, leaving the process opaque:
+//!   - the kernel's path of the running executable is exactly one in
+//!     [`SESSION_WRAPPERS`](imp::SESSION_WRAPPERS), and that file is
+//!     root-owned, setuid and SIP-restricted, so no user or agent put it
+//!     there;
+//!   - some child of it, at the moment that child was probed, gave a
+//!     verdict of its own (a working directory, or a policy hiding one),
+//!     so it is past authentication rather than prompting. The check does
+//!     not know that child is the shell, nor that it is still alive when
+//!     the wrapper is judged; it proves only that a process the wrapper
+//!     started was inspected on its own. A child that refused, exited or
+//!     could not be read does not count;
+//!   - parent and child are matched by the kernel's boot-unique process id
+//!     (`PROC_PIDUNIQIDENTIFIERINFO`; 0 is refused), never by pid, and the
+//!     wrapper's id is read again after the executable lookup.
+//! - Every process's id is read before and after its probe, on macOS. If
+//!   the two differ, the pid changed hands mid-probe and the verdict may be
+//!   about the newcomer (its owner, its task info), so it is thrown away
+//!   and the pid observed again, a few times, before the probe is called
+//!   failed. If nothing holds the pid afterwards, the process exited and
+//!   is gone. If an id read fails otherwise, any verdict but a block
+//!   becomes a failure, a working directory included: it keeps one track,
+//!   not an unseen newcomer's. No verdict about two processes is ever
+//!   used to skip one.
+//!
+//!   `sudo` and `su` are deliberately not on the list: their child runs as
+//!   root, is skipped as foreign, and the setuid parent is the only thing
+//!   left that keeps the track it works in.
 //! - Any other failure to inspect (an unreadable `/proc`, an error while
 //!   listing it, an unexpected error) also makes the scan incomplete.
 //! - An incomplete scan shields every track: when we cannot tell, we keep.
@@ -100,7 +127,7 @@ pub struct OpaqueProcess {
 }
 
 /// What inspecting one process (or one entry of the process list) gave.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 // Some platforms list no processes at all; the classification is shared
 // regardless.
 #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
@@ -115,8 +142,9 @@ pub(super) enum Probe {
     /// hid its directory, which then is not one we could delete.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     Hidden,
-    /// Refused, runs as us, but is a session wrapper whose working child
-    /// is inspected on its own (macOS `login`, #2723).
+    /// Refused, runs as us, but is a session wrapper some child of which
+    /// was inspected on its own (macOS `login`, #2723). Its own directory
+    /// is not known; see the module docs for why that is accepted.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     Wrapper,
     /// Refused, and it runs as us — or we could not tell whose it is.
@@ -345,285 +373,8 @@ pub(super) mod imp {
 }
 
 #[cfg(target_os = "macos")]
-pub(super) mod imp {
-    use super::{OpaqueProcess, Probe};
-    use std::collections::HashSet;
-    use std::ffi::CStr;
-    use std::os::macos::fs::MetadataExt;
-    use std::os::unix::ffi::OsStrExt;
-    use std::path::{Path, PathBuf};
-
-    /// Slack added to the pid buffer: processes started between sizing the
-    /// buffer and filling it.
-    const PID_SLACK: usize = 64;
-
-    /// Probe every process but `me`; the ones that come back
-    /// [`Probe::Opaque`] are also pushed onto `opaque`.
-    pub(super) fn probes(me: u32, opaque: &mut Vec<OpaqueProcess>) -> Vec<Probe> {
-        let (Some(pids), Ok(mine)) = (pids(), uids(me as libc::pid_t)) else {
-            return vec![Probe::Failed];
-        };
-        let mut probes: Vec<(libc::pid_t, Probe, Option<String>)> = pids
-            .iter()
-            .filter(|&&p| p > 0 && p as u32 != me)
-            .map(|&p| {
-                let (probe, name) = cwd_of(p, &mine);
-                (p, probe, name)
-            })
-            .collect();
-        if probes.iter().any(|(_, p, _)| *p == Probe::Opaque) {
-            let parents = parents_of(&pids);
-            for (pid, probe, _) in &mut probes {
-                if *probe == Probe::Opaque && wraps_session(*pid, &parents) {
-                    *probe = Probe::Wrapper;
-                }
-            }
-        }
-        probes
-            .into_iter()
-            .map(|(p, probe, name)| {
-                if probe == Probe::Opaque {
-                    opaque.push(OpaqueProcess {
-                        pid: p as u32,
-                        name,
-                    });
-                }
-                probe
-            })
-            .collect()
-    }
-
-    /// Executables that only wrap a login session; see the module docs for
-    /// why each is safe to skip and why `sudo` and `su` are not here.
-    pub(in super::super) const SESSION_WRAPPERS: &[&str] = &["/usr/bin/login"];
-
-    /// `SF_RESTRICTED` from `<sys/stat.h>`: the file is protected by SIP.
-    /// Not in the `libc` release this workspace locks.
-    const SF_RESTRICTED: u32 = 0x0008_0000;
-
-    /// Every pid that is some listed process's parent.
-    fn parents_of(pids: &[libc::pid_t]) -> HashSet<u32> {
-        pids.iter()
-            .filter_map(|&p| short_info(p).ok())
-            .map(|info| info.ppid)
-            .collect()
-    }
-
-    /// Is the refusing `pid` a session wrapper past authentication?
-    fn wraps_session(pid: libc::pid_t, parents: &HashSet<u32>) -> bool {
-        is_session_wrapper(
-            exe_of(pid).as_deref(),
-            parents.contains(&(pid as u32)),
-            os_sealed,
-        )
-    }
-
-    /// The skip rule on its own, so tests can drive every branch: the
-    /// running executable is a listed wrapper, the OS sealed that file, and
-    /// the process has a child.
-    pub(in super::super) fn is_session_wrapper(
-        exe: Option<&Path>,
-        has_child: bool,
-        sealed: impl FnOnce(&Path) -> bool,
-    ) -> bool {
-        let Some(exe) = exe else { return false };
-        has_child && SESSION_WRAPPERS.iter().any(|w| exe == Path::new(w)) && sealed(exe)
-    }
-
-    /// Root-owned, setuid and SIP-restricted: shipped by the OS, not put
-    /// there by anyone running as us.
-    pub(in super::super) fn os_sealed(path: &Path) -> bool {
-        std::fs::symlink_metadata(path).is_ok_and(|m| {
-            m.st_uid() == 0
-                && m.st_mode() & libc::S_ISUID as u32 != 0
-                && m.st_flags() & SF_RESTRICTED != 0
-        })
-    }
-
-    /// The kernel's path of `pid`'s executable. Unlike `argv[0]` the process
-    /// cannot set it, and the kernel answers it for a refusing process.
-    pub(in super::super) fn exe_of(pid: libc::pid_t) -> Option<PathBuf> {
-        let mut buf = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
-        // SAFETY: `buf` holds `buf.len()` writable bytes.
-        let n = unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
-        if n <= 0 {
-            return None;
-        }
-        buf.truncate(n as usize);
-        Some(PathBuf::from(std::ffi::OsStr::from_bytes(&buf)))
-    }
-
-    /// The short command name in `info`.
-    fn comm(info: &ProcBsdShortInfo) -> Option<String> {
-        let bytes: Vec<u8> = info
-            .comm
-            .iter()
-            .take_while(|&&c| c != 0)
-            .map(|&c| c as u8)
-            .collect();
-        Some(String::from_utf8_lossy(&bytes).into_owned()).filter(|n| !n.is_empty())
-    }
-
-    fn pids() -> Option<Vec<libc::pid_t>> {
-        // SAFETY: a null buffer asks only for the count.
-        let n = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
-        if n <= 0 {
-            return None;
-        }
-        let mut buf: Vec<libc::pid_t> = vec![0; n as usize + PID_SLACK];
-        let bytes = (buf.len() * size_of::<libc::pid_t>()) as libc::c_int;
-        // SAFETY: `buf` holds `bytes` writable bytes.
-        let got = unsafe { libc::proc_listallpids(buf.as_mut_ptr().cast(), bytes) };
-        if got <= 0 {
-            return None;
-        }
-        buf.truncate((got as usize).min(buf.len()));
-        Some(buf)
-    }
-
-    /// Inspect `pid`; `mine` are our own uids. The name is set only when
-    /// `pid` refused its directory, see [`inspect_refused`].
-    fn cwd_of(pid: libc::pid_t, mine: &[libc::uid_t]) -> (Probe, Option<String>) {
-        // SAFETY: an all-zero proc_vnodepathinfo is a valid value.
-        let mut info: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
-        let size = size_of::<libc::proc_vnodepathinfo>() as libc::c_int;
-        // SAFETY: `info` is `size` writable bytes of the flavor's struct.
-        let got = unsafe {
-            libc::proc_pidinfo(
-                pid,
-                libc::PROC_PIDVNODEPATHINFO,
-                0,
-                (&raw mut info).cast(),
-                size,
-            )
-        };
-        if got != size {
-            return match std::io::Error::last_os_error().raw_os_error() {
-                Some(libc::ESRCH) => (Probe::Gone, None),
-                Some(libc::EPERM) => inspect_refused(pid, mine),
-                _ => (Probe::Failed, None),
-            };
-        }
-        let raw = &info.pvi_cdir.vip_path;
-        // SAFETY: `raw` is MAXPATHLEN initialized bytes; a path with no NUL
-        // in them is rejected below rather than read past.
-        let bytes: &[u8] =
-            unsafe { std::slice::from_raw_parts(raw.as_ptr().cast(), size_of_val(raw)) };
-        let Ok(path) = CStr::from_bytes_until_nul(bytes) else {
-            return (Probe::Failed, None);
-        };
-        let probe = match path.to_bytes() {
-            [] => Probe::Gone,
-            p => Probe::Cwd(PathBuf::from(std::ffi::OsStr::from_bytes(p))),
-        };
-        (probe, None)
-    }
-
-    /// Classify a process whose working directory was refused to us. A
-    /// sandbox can refuse our own processes, so `EPERM` alone proves
-    /// nothing; see the module docs for the rule.
-    ///
-    /// Alongside the verdict comes the command name. Owner and name come
-    /// from one `short_info` answer, so a pid reused after the scan cannot
-    /// lend the report another process's name.
-    pub(in super::super) fn inspect_refused(
-        pid: libc::pid_t,
-        mine: &[libc::uid_t],
-    ) -> (Probe, Option<String>) {
-        let info = short_info(pid);
-        let name = info.as_ref().ok().and_then(comm);
-        (
-            judge(info.map(|i| owner(&i)), mine, || task_info(pid)),
-            name,
-        )
-    }
-
-    /// The refusal rule on its own, fed the owner query's result and a way
-    /// to ask the task-info question, so tests can drive every branch.
-    pub(in super::super) fn judge(
-        owner: std::io::Result<[libc::uid_t; 3]>,
-        mine: &[libc::uid_t],
-        task_info: impl FnOnce() -> std::io::Result<()>,
-    ) -> Probe {
-        let gone = |e: &std::io::Error| e.raw_os_error() == Some(libc::ESRCH);
-        match owner {
-            Err(e) if gone(&e) => Probe::Gone,
-            Err(_) => Probe::Opaque,
-            Ok(ids) if !ids.iter().any(|id| mine.contains(id)) => Probe::Foreign,
-            Ok(_) => match task_info() {
-                Ok(()) => Probe::Hidden,
-                Err(e) if gone(&e) => Probe::Gone,
-                Err(_) => Probe::Opaque,
-            },
-        }
-    }
-
-    /// Does `pid` answer `PROC_PIDTASKINFO`? That flavor passes the same
-    /// uid check as the working-directory one, so an answer means only a
-    /// policy on the directory stood in the way.
-    pub(in super::super) fn task_info(pid: libc::pid_t) -> std::io::Result<()> {
-        // SAFETY: an all-zero proc_taskinfo is a valid value.
-        let mut info: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
-        let size = size_of::<libc::proc_taskinfo>() as libc::c_int;
-        // SAFETY: `info` is `size` writable bytes of the flavor's struct.
-        let got = unsafe {
-            libc::proc_pidinfo(pid, libc::PROC_PIDTASKINFO, 0, (&raw mut info).cast(), size)
-        };
-        if got != size {
-            return Err(std::io::Error::last_os_error());
-        }
-        Ok(())
-    }
-
-    /// `PROC_PIDT_SHORTBSDINFO` from `<sys/proc_info.h>`. Not in the `libc`
-    /// release this workspace locks, so declared here; unlike
-    /// `PROC_PIDTBSDINFO`, the kernel answers it for other users' processes.
-    const PROC_PIDT_SHORTBSDINFO: libc::c_int = 13;
-
-    /// `struct proc_bsdshortinfo` from `<sys/proc_info.h>`.
-    #[repr(C)]
-    struct ProcBsdShortInfo {
-        pid: u32,
-        ppid: u32,
-        pgid: u32,
-        status: u32,
-        comm: [libc::c_char; 16],
-        flags: u32,
-        uid: libc::uid_t,
-        gid: libc::gid_t,
-        ruid: libc::uid_t,
-        rgid: libc::gid_t,
-        svuid: libc::uid_t,
-        svgid: libc::gid_t,
-        rfu: u32,
-    }
-
-    const _: () = assert!(size_of::<ProcBsdShortInfo>() == 64);
-
-    /// Effective, real and saved uids of `pid`.
-    pub(in super::super) fn uids(pid: libc::pid_t) -> std::io::Result<[libc::uid_t; 3]> {
-        short_info(pid).map(|i| owner(&i))
-    }
-
-    fn owner(info: &ProcBsdShortInfo) -> [libc::uid_t; 3] {
-        [info.uid, info.ruid, info.svuid]
-    }
-
-    fn short_info(pid: libc::pid_t) -> std::io::Result<ProcBsdShortInfo> {
-        // SAFETY: the struct is plain integers; all-zero is a valid value.
-        let mut info: ProcBsdShortInfo = unsafe { std::mem::zeroed() };
-        let size = size_of::<ProcBsdShortInfo>() as libc::c_int;
-        // SAFETY: `info` is `size` writable bytes laid out as the flavor's
-        // struct.
-        let got = unsafe {
-            libc::proc_pidinfo(pid, PROC_PIDT_SHORTBSDINFO, 0, (&raw mut info).cast(), size)
-        };
-        if got != size {
-            return Err(std::io::Error::last_os_error());
-        }
-        Ok(info)
-    }
-}
+#[path = "occupied/macos.rs"]
+pub(super) mod imp;
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 mod imp {

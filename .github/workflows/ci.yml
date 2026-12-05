@@ -308,6 +308,11 @@ jobs:
           # ssh_client_env_tests (O2): hosted Unix runners ship OpenSSH, so a
           # missing ssh must fail rather than skip. #[cfg(unix)]; Windows ignores it.
           MUR_TEST_REQUIRE_SSH: "1"
+          # occupied_tests::macos real-login test (#2723): it skips when the
+          # OS refuses to run /usr/bin/login, and test output is swallowed on
+          # a pass, so on the runner a skip must fail. #[cfg(target_os =
+          # "macos")]; Linux and Windows ignore it.
+          MUR_TEST_REQUIRE_LOGIN: "1"
       - name: Socket-backed regression tests (Unix)
         # These tests early-return unless MUR_TEST_SOCKETS=1 (some sandboxes
         # forbid AF_UNIX connects), so the workspace run above passes them
