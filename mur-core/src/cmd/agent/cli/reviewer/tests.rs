@@ -155,3 +155,43 @@ fn for_tui_with_no_profile_is_enabled_but_off() {
     assert_eq!(s.mode, mur_common::hitl::reviewer::ReviewerMode::Off);
     assert!(why.is_none());
 }
+
+fn root_of(eligible: bool, root: serde_json::Value) -> Option<std::path::PathBuf> {
+    let mut v = one_call(json!(eligible));
+    v["calls"][0]["track_root"] = root;
+    HitlRequest::from_params(v).remove(0).track_root
+}
+
+/// PR-2 Task 2: the CLI keeps a runtime-sent root only alongside
+/// `reviewer_eligible: true`, and only when it passes every local check.
+#[test]
+fn track_root_is_parsed_only_when_eligible_and_well_formed() {
+    let t = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(t.path()).unwrap();
+    let s = |p: &std::path::Path| json!(p.to_str().unwrap());
+    assert_eq!(root_of(true, s(&root)), Some(root.clone()), "the good case");
+    assert_eq!(root_of(false, s(&root)), None, "not eligible");
+    assert_eq!(root_of(true, serde_json::Value::Null), None, "absent");
+    assert_eq!(root_of(true, json!(42)), None, "not a string");
+    assert_eq!(root_of(true, json!("rel/track")), None, "relative");
+    assert_eq!(root_of(true, json!("/")), None, "the filesystem root");
+    assert_eq!(root_of(true, s(&root.join("missing"))), None, "missing");
+
+    let file = root.join("f");
+    std::fs::write(&file, "x").unwrap();
+    assert_eq!(root_of(true, s(&file)), None, "a file");
+
+    std::fs::create_dir(root.join("d")).unwrap();
+    assert_eq!(
+        root_of(true, s(&root.join("d").join(".."))),
+        None,
+        "not canonical"
+    );
+
+    #[cfg(unix)]
+    {
+        let link = root.join("link");
+        std::os::unix::fs::symlink(root.join("d"), &link).unwrap();
+        assert_eq!(root_of(true, s(&link)), None, "a symlink");
+    }
+}
