@@ -16,17 +16,15 @@ dirs = "6"
 sha2 = "0.10"
 fs2 = { workspace = true }
 
-[target.'cfg(target_os = "macos")'.dependencies]
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+# macOS: libproc and sysctl. Linux: pidfd_open and fstatfs for the process
+# identity an `--ignore-opaque` vouch binds to; also the tests' fork/prctl.
 libc = "0.2"
 
 [features]
 # Exposes `turn::occupancy_testing` to other crates' tests. Dev-dependency
 # only; never enable it in a normal build.
 test-support = []
-
-[target.'cfg(target_os = "linux")'.dev-dependencies]
-# The nondumpable-occupant regression test forks and calls prctl.
-libc = "0.2"
 
 [dev-dependencies]
 tempfile = "3"

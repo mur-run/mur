@@ -127,30 +127,55 @@ pub struct OpaqueProcess {
     /// Its short command name, when the OS gives even that.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    /// When it started, in an OS-specific unit (clock ticks since boot on
-    /// Linux, microseconds since the epoch on macOS); `None` when even that
-    /// was refused. With `pid` it names *this* process, not whichever
-    /// later takes the pid over, which is what an `--ignore-opaque` vouch
-    /// binds to (review on #2727). Compared, never shown.
-    #[serde(skip)]
-    pub started: Option<u64>,
+    /// Which process this is, as an opaque token: a hash of the boot and
+    /// an id the OS never reuses within one (the unique process id on
+    /// macOS, the pidfs inode on Linux). `None` when the OS would not say,
+    /// or the id changed across the probe; such a process can never be
+    /// vouched for. The blocked report prints it next to the pid, and an
+    /// `--ignore-opaque <pid>:<token>` vouch binds to it, so a later
+    /// process that takes the pid over is never excused in its place
+    /// (review on #2727).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+}
+
+/// Hex digits of the hash kept in a token: 64 bits, so two processes at
+/// one pid collide with odds of 2^-64.
+const TOKEN_HEX_LEN: usize = 16;
+
+/// The token naming process `id` (unique within `boot`) on boot `boot`.
+pub(super) fn token(boot: &str, id: u64) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(boot.as_bytes());
+    h.update([0]);
+    h.update(id.to_le_bytes());
+    let hex: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    hex[..TOKEN_HEX_LEN].to_owned()
 }
 
 impl OpaqueProcess {
-    /// The process at `pid` that refused inspection, with the start time
-    /// read `before` and `after` that inspection. They must agree: if the
-    /// pid exited and was reused in between, the refusal belongs to one
-    /// process and the later start time to another, so the identity is
-    /// dropped (`None`, never vouchable) rather than pinned to the
-    /// newcomer (re-review on #2727).
+    /// The process at `pid` that refused inspection, whose never-reused
+    /// `id` is known (`None` when it is not), on boot `boot`. Without
+    /// both there is no token, and it can never be vouched for.
+    pub fn identified(pid: u32, name: Option<String>, id: Option<u64>, boot: Option<&str>) -> Self {
+        let token = id.zip(boot).map(|(id, boot)| token(boot, id));
+        Self { pid, name, token }
+    }
+
+    /// The process at `pid` that refused inspection, with its id read
+    /// `before` and `after` that inspection. They must agree: if the pid
+    /// exited and was reused in between, the refusal belongs to one
+    /// process and the later id to another, so the identity is dropped
+    /// rather than pinned to the newcomer (re-review on #2727).
     pub fn observed(
         pid: u32,
         name: Option<String>,
         before: Option<u64>,
         after: Option<u64>,
+        boot: Option<&str>,
     ) -> Self {
-        let started = before.filter(|_| before == after);
-        Self { pid, name, started }
+        Self::identified(pid, name, before.filter(|_| before == after), boot)
     }
 }
 
@@ -211,7 +236,7 @@ pub(super) fn scan_excusing(vouched: &[OpaqueProcess]) -> Scan {
 }
 
 /// Drop the opaque processes the user vouched for (`--ignore-opaque`,
-/// #2723). A vouch names one process — pid *and* start time — so it holds
+/// #2723). A vouch names one process — pid *and* token — so it holds
 /// only while that very process still refuses inspection: if it exited,
 /// or its pid now belongs to another process, the scan stays incomplete
 /// and `vouch_lost` says which (review on #2727). Otherwise only those
@@ -223,7 +248,7 @@ pub(super) fn excuse(scan: &mut Scan, vouched: &[OpaqueProcess]) {
         return;
     }
     let same = |v: &OpaqueProcess, p: &OpaqueProcess| {
-        p.pid == v.pid && v.started.is_some() && p.started == v.started
+        p.pid == v.pid && v.token.is_some() && p.token == v.token
     };
     if let Some(lost) = vouched
         .iter()
@@ -307,21 +332,6 @@ pub(super) mod status {
             .map(|n| n.parse().ok())
             .collect::<Option<_>>()?;
         ids.try_into().ok()
-    }
-
-    /// Fields of `/proc/<pid>/stat` after the `)` closing the command
-    /// name, before `starttime` (field 22; the first after `)` is 3).
-    const FIELDS_BEFORE_START: usize = 19;
-
-    /// `starttime` from a `/proc/<pid>/stat` text: clock ticks after boot.
-    /// The command name may hold spaces and parentheses, so fields are
-    /// counted from the *last* `)`.
-    pub(in super::super) fn start_time(stat: &str) -> Option<u64> {
-        let (_, rest) = stat.rsplit_once(')')?;
-        rest.split_whitespace()
-            .nth(FIELDS_BEFORE_START)?
-            .parse()
-            .ok()
     }
 
     /// The command name on its `Name:` line: the same name `comm` holds.
@@ -439,11 +449,19 @@ pub(super) mod imp {
         let (Ok(entries), Ok(mine)) = (std::fs::read_dir("/proc"), uids("self")) else {
             return vec![Probe::Failed];
         };
+        let boot = boot_id();
         super::probe_all(entries.map(|e| e.map(|e| e.file_name())), me, |pid| {
-            let before = started(pid);
+            let before = identity(pid);
             let (p, name) = inspect(pid, &mine);
             if p == Probe::Opaque {
-                opaque.push(OpaqueProcess::observed(pid, name, before, started(pid)));
+                let after = identity(pid);
+                opaque.push(OpaqueProcess::observed(
+                    pid,
+                    name,
+                    before,
+                    after,
+                    boot.as_deref(),
+                ));
             }
             p
         })
@@ -470,12 +488,49 @@ pub(super) mod imp {
         }
     }
 
-    /// When `pid` started, from `/proc/<pid>/stat`, which stays readable
-    /// when `cwd` does not.
-    fn started(pid: u32) -> Option<u64> {
-        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-        super::status::start_time(&stat)
+    /// This boot's id, which `/proc` keeps readable to everyone.
+    fn boot_id() -> Option<String> {
+        let id = std::fs::read_to_string(BOOT_ID).ok()?;
+        Some(id.trim().to_owned()).filter(|i| !i.is_empty())
     }
+
+    /// `pid`'s never-reused id: the inode of a pidfd for it, which pidfs
+    /// (Linux 6.9+) numbers uniquely per process for the whole boot.
+    /// `None` on an older kernel, where every pidfd shares one anonymous
+    /// inode, so no vouch is possible there; and on a 32-bit `ino_t`,
+    /// which pidfs cannot keep unique. `pidfd_open` needs no access to
+    /// the process, so it answers for one that refuses `cwd`.
+    // `f_type` and `ino_t` are 64-bit on some targets and narrower on
+    // others, so the widening `from`s are no-ops only on some.
+    #[allow(clippy::useless_conversion)]
+    pub(in super::super) fn identity(pid: u32) -> Option<u64> {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        if size_of::<libc::ino_t>() < size_of::<u64>() {
+            return None;
+        }
+        let pid = libc::pid_t::try_from(pid).ok()?;
+        // SAFETY: pidfd_open takes a pid and flags and returns a new fd.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+        let fd = libc::c_int::try_from(fd).ok().filter(|fd| *fd >= 0)?;
+        // SAFETY: a fresh fd we own.
+        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        // SAFETY: plain-integer structs; all-zero is valid, and each is
+        // filled by the call on the fd we own.
+        let (mut fs, mut st): (libc::statfs, libc::stat) = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstatfs(fd.as_raw_fd(), &mut fs) } != 0
+            || i64::from(fs.f_type) != PIDFS_MAGIC
+            || unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } != 0
+        {
+            return None;
+        }
+        Some(u64::from(st.st_ino))
+    }
+
+    /// Where Linux keeps this boot's random id.
+    const BOOT_ID: &str = "/proc/sys/kernel/random/boot_id";
+
+    /// `PID_FS_MAGIC` from `<linux/magic.h>`: the pidfs filesystem.
+    const PIDFS_MAGIC: i64 = 0x5049_4446;
 
     /// Real, effective, saved and filesystem uids of `/proc/<pid>`.
     pub(in super::super) fn uids(pid: &str) -> io::Result<[u32; super::status::UID_SLOTS]> {

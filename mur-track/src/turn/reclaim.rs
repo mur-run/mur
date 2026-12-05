@@ -100,7 +100,7 @@ pub struct Survey {
     /// Independent of `opaque`: a scan can fail on both counts at once.
     pub scan_failed: bool,
     /// The processes [`survey_ignoring`] was told to ignore, as this scan
-    /// saw them (pid and start time). Hand them to [`reclaim_ignoring`] so
+    /// saw them (pid and token). Hand them to [`reclaim_ignoring`] so
     /// the rescan before each delete excuses these very processes and no
     /// later holder of the same pid.
     pub vouched: Vec<OpaqueProcess>,
@@ -135,7 +135,7 @@ pub fn survey(project: &Path, grace: Duration) -> Result<Survey> {
 /// inspection in this very scan is an error rather than silently
 /// accepted — even when there is nothing to reclaim: the user must be
 /// excusing what they were shown.
-pub fn survey_ignoring(project: &Path, grace: Duration, ignore: &[u32]) -> Result<Survey> {
+pub fn survey_ignoring(project: &Path, grace: Duration, ignore: &[Vouch]) -> Result<Survey> {
     let root = project.join(WORKTREES_DIR);
     let Ok(entries) = std::fs::read_dir(&root) else {
         return nothing_to_survey(ignore);
@@ -197,34 +197,93 @@ pub fn survey_ignoring(project: &Path, grace: Duration, ignore: &[u32]) -> Resul
 
 /// No track to judge: still refuse an `ignore` pid the scan does not list,
 /// so a typo is never silently accepted (review on #2727).
-fn nothing_to_survey(ignore: &[u32]) -> Result<Survey> {
+fn nothing_to_survey(ignore: &[Vouch]) -> Result<Survey> {
     if !ignore.is_empty() {
         vouch(&super::occupied::scan(), ignore)?;
     }
     Ok(Survey::default())
 }
 
-/// The processes in `scan` the user's `ignore` pids name. Each pid must be
-/// one that refused inspection in this scan, and its start time must be
-/// readable: without it a later process reusing the pid could not be told
-/// apart, so the vouch could not be held to this one.
-fn vouch(scan: &super::occupied::Scan, ignore: &[u32]) -> Result<Vec<OpaqueProcess>> {
+/// One `--ignore-opaque` vouch: a pid and the token the blocked report
+/// printed next to it, written `<pid>:<token>`. The token names the very
+/// process the user was shown, so if that one exits and another takes its
+/// pid before the rerun, the vouch is refused rather than moved onto the
+/// newcomer (review on #2727).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Vouch {
+    pub pid: u32,
+    pub token: String,
+}
+
+impl std::fmt::Display for Vouch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}:{}", self.pid, self.token)
+    }
+}
+
+impl std::str::FromStr for Vouch {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        let (pid, token) = s.split_once(':').with_context(|| {
+            format!(
+                "`{s}` is not <pid>:<token>; copy the pid and token prune printed \
+                 for the process"
+            )
+        })?;
+        let pid = pid
+            .parse()
+            .with_context(|| format!("`{pid}` in `{s}` is not a pid"))?;
+        if token.is_empty() || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+            bail!("`{token}` in `{s}` is not a token prune printed");
+        }
+        Ok(Self {
+            pid,
+            token: token.to_ascii_lowercase(),
+        })
+    }
+}
+
+impl OpaqueProcess {
+    /// The vouch for this process, if it has a token to bind one to.
+    pub fn vouch(&self) -> Option<Vouch> {
+        let token = self.token.clone()?;
+        Some(Vouch {
+            pid: self.pid,
+            token,
+        })
+    }
+}
+
+/// The processes in `scan` the user's `ignore` vouches name. Each must be
+/// one that refused inspection in this scan, under the very token the
+/// report showed: a different token at that pid is another process, which
+/// the user never saw, and a process with no token cannot be told from a
+/// later one at its pid, so neither is accepted.
+fn vouch(scan: &super::occupied::Scan, ignore: &[Vouch]) -> Result<Vec<OpaqueProcess>> {
     ignore
         .iter()
-        .map(|&pid| {
+        .map(|v| {
+            let pid = v.pid;
             let Some(p) = scan.opaque.iter().find(|p| p.pid == pid) else {
                 bail!(
                     "pid {pid} is not one of the processes that refused inspection in \
                      this scan (it may have exited); run prune again without it"
                 );
             };
-            if p.started.is_none() {
-                bail!(
-                    "pid {pid} would not say when it started, so a later process \
+            match &p.token {
+                None => bail!(
+                    "pid {pid} would not say which process it is, so a later process \
                      reusing its pid could not be told apart; it cannot be ignored"
-                );
+                ),
+                Some(t) if *t != v.token => bail!(
+                    "pid {pid} now belongs to a different process than the one prune \
+                     reported (token {}, not {}); run prune again and check it",
+                    t,
+                    v.token
+                ),
+                Some(_) => Ok(p.clone()),
             }
-            Ok(p.clone())
         })
         .collect()
 }
@@ -360,7 +419,7 @@ pub fn reclaim(project: &Path, track: &StaleTrack, patch: &Path) -> Result<PathB
 
 /// [`reclaim`] for a track found by [`survey_ignoring`], passed that
 /// survey's [`Survey::vouched`]. The rescan before the delete excuses
-/// those very processes, matched by pid and start time: if one has exited
+/// those very processes, matched by pid and token: if one has exited
 /// or its pid now names another process, the vouch is void and the track
 /// is kept; a new opaque process keeps it too. A process can still enter
 /// the track after this last scan — the same window [`reclaim`] has.

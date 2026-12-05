@@ -9,7 +9,8 @@
 use anyhow::{Context, Result};
 use clap::Subcommand;
 use mur_track::turn::reclaim::{
-    OpaqueProcess, StaleReason, StaleTrack, Survey, project_root, reclaim_ignoring, survey_ignoring,
+    OpaqueProcess, StaleReason, StaleTrack, Survey, Vouch, project_root, reclaim_ignoring,
+    survey_ignoring,
 };
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -37,11 +38,17 @@ pub enum TrackAction {
         /// Machine-readable output: one JSON array on stdout.
         #[arg(long)]
         json: bool,
-        /// Vouch that these pids — ones a previous prune listed as refusing
-        /// inspection — are in none of the tracks. Only listed pids are
-        /// accepted; every other process is still checked.
-        #[arg(long = "ignore-opaque", value_name = "PID", num_args = 1.., value_delimiter = ',')]
-        ignore_opaque: Vec<u32>,
+        /// Vouch that these processes — ones a previous prune listed as
+        /// refusing inspection, each as `<pid>:<token>` — are in none of the
+        /// tracks. Only that very process is accepted (a pid reused since
+        /// carries another token); every other process is still checked.
+        #[arg(
+            long = "ignore-opaque",
+            value_name = "PID:TOKEN",
+            num_args = 1..,
+            value_delimiter = ','
+        )]
+        ignore_opaque: Vec<Vouch>,
     },
 }
 
@@ -82,8 +89,8 @@ pub(crate) struct PruneOpts {
     /// suggested rerun judges staleness the same way.
     pub grace_arg: Option<String>,
     pub json: bool,
-    /// Opaque pids the user vouched for (`--ignore-opaque`).
-    pub ignore_opaque: Vec<u32>,
+    /// Opaque processes the user vouched for (`--ignore-opaque`).
+    pub ignore_opaque: Vec<Vouch>,
 }
 
 fn parse_grace(s: &str) -> Result<Duration> {
@@ -260,9 +267,16 @@ fn print_blocked(
     if !opaque.is_empty() {
         let who: Vec<String> = opaque
             .iter()
-            .map(|p| match &p.name {
-                Some(n) => format!("{} {n}", p.pid),
-                None => p.pid.to_string(),
+            .map(|p| {
+                let mut who = p.pid.to_string();
+                if let Some(n) = &p.name {
+                    who.push_str(&format!(" {n}"));
+                }
+                match &p.token {
+                    Some(t) => who.push_str(&format!(" (token {t})")),
+                    None => who.push_str(" (no token: cannot be ignored)"),
+                }
+                who
             })
             .collect();
         writeln!(
@@ -279,9 +293,9 @@ fn print_blocked(
         "Once the process scan works again, run prune again to re-check; \
          tracks still in use stay protected."
     )?;
-    // A read failure keeps everything whatever is vouched for, so the hint
-    // would only lead to a second refusal.
-    if !opaque.is_empty() && !scan_failed {
+    // A read failure keeps everything whatever is vouched for, and so does
+    // a process with no token, so the hint would only lead to a refusal.
+    if !opaque.is_empty() && !scan_failed && opaque.iter().all(|p| p.token.is_some()) {
         writeln!(
             out,
             "If you are sure none of those processes works in these tracks: {}",
@@ -301,18 +315,18 @@ pub(crate) fn ignore_hint(
     vouched: &[OpaqueProcess],
     opts: &PruneOpts,
 ) -> String {
-    let pids: Vec<String> = vouched
+    let vouches: Vec<String> = vouched
         .iter()
         .chain(opaque)
-        .map(|p| p.pid)
-        .fold(Vec::new(), |mut seen, pid| {
-            if !seen.contains(&pid) {
-                seen.push(pid);
+        .filter_map(OpaqueProcess::vouch)
+        .fold(Vec::new(), |mut seen, v| {
+            if !seen.contains(&v) {
+                seen.push(v);
             }
             seen
         })
         .iter()
-        .map(u32::to_string)
+        .map(Vouch::to_string)
         .collect();
     let mut cmd = vec![
         "mur track prune".to_owned(),
@@ -327,7 +341,7 @@ pub(crate) fn ignore_hint(
     if let Some(g) = &opts.grace_arg {
         cmd.push(format!("--grace {}", shell_words::quote(g)));
     }
-    cmd.push(format!("--ignore-opaque {}", pids.join(",")));
+    cmd.push(format!("--ignore-opaque {}", vouches.join(",")));
     cmd.join(" ")
 }
 
