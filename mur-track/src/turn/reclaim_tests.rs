@@ -539,6 +539,7 @@ fn incomplete_scan_shields_every_track() {
         complete: false,
         opaque: Vec::new(),
         failed: true,
+        vouch_lost: None,
     };
     assert!(super::occupied::shields(t.path(), &blind));
     let sighted = super::occupied::Scan {
@@ -546,6 +547,7 @@ fn incomplete_scan_shields_every_track() {
         complete: true,
         opaque: Vec::new(),
         failed: false,
+        vouch_lost: None,
     };
     assert!(!super::occupied::shields(t.path(), &sighted));
 }
@@ -597,6 +599,7 @@ fn blind_scan_reports_what_it_kept_and_why() {
     let login = OpaqueProcess {
         pid: 4242,
         name: Some("login".into()),
+        started: Some(1),
     };
     super::occupied::testing::pretend_scan_blind(vec![login.clone()], false);
 
@@ -616,7 +619,14 @@ fn blind_scan_reports_what_it_kept_and_why() {
 fn blind_scan_with_no_candidates_blocks_nothing() {
     let (_td, p) = repo();
     let _live = TurnTrack::create(&p, "turn-live", TreeClone::Copy).unwrap();
-    super::occupied::testing::pretend_scan_blind(vec![OpaqueProcess { pid: 1, name: None }], true);
+    super::occupied::testing::pretend_scan_blind(
+        vec![OpaqueProcess {
+            pid: 1,
+            name: None,
+            started: Some(1),
+        }],
+        true,
+    );
     let found = survey(&p, Duration::ZERO).unwrap();
     assert!(found.stale.is_empty() && found.blocked.is_empty() && found.opaque.is_empty());
     assert!(!found.scan_failed);
@@ -633,6 +643,7 @@ fn blind_scan_reports_failure_alongside_opaque_processes() {
     let login = OpaqueProcess {
         pid: 4242,
         name: Some("login".into()),
+        started: Some(1),
     };
     super::occupied::testing::pretend_scan_blind(vec![login.clone()], true);
 
@@ -659,62 +670,4 @@ fn blind_scan_blaming_nothing_counts_as_failed() {
     assert!(found.opaque.is_empty());
     assert!(found.scan_failed, "an unexplained blind scan is a failure");
     assert!(t.path().exists());
-}
-
-/// #2723 `--ignore-opaque`: vouching for the one opaque process frees the
-/// tracks it was blocking; nothing is reported blocked.
-#[test]
-fn ignoring_the_listed_opaque_pid_frees_its_tracks() {
-    let (_td, p) = repo();
-    let t = TurnTrack::create(&p, "turn-vouched", TreeClone::Copy).unwrap();
-    t.release().unwrap();
-    super::occupied::testing::pretend_scan_blind(
-        vec![OpaqueProcess {
-            pid: 4242,
-            name: Some("login".into()),
-        }],
-        false,
-    );
-    let found = survey_ignoring(&p, Duration::ZERO, &[4242]).unwrap();
-    assert_eq!(found.stale.len(), 1);
-    assert!(found.blocked.is_empty() && found.opaque.is_empty());
-    assert!(!found.scan_failed);
-}
-
-/// A pid the scan did not list is refused: the user must be excusing what
-/// they were shown, not guessing.
-#[test]
-fn ignoring_an_unlisted_pid_is_an_error() {
-    let (_td, p) = repo();
-    let t = TurnTrack::create(&p, "turn-guess", TreeClone::Copy).unwrap();
-    t.release().unwrap();
-    super::occupied::testing::pretend_scan_blind(
-        vec![OpaqueProcess {
-            pid: 4242,
-            name: None,
-        }],
-        false,
-    );
-    let err = survey_ignoring(&p, Duration::ZERO, &[4242, 9999]).unwrap_err();
-    assert!(format!("{err:#}").contains("pid 9999"), "{err:#}");
-    assert!(t.path().exists());
-}
-
-/// Vouching for every named pid does not override a read failure.
-#[test]
-fn ignoring_opaque_pids_never_overrides_a_failed_read() {
-    let (_td, p) = repo();
-    let t = TurnTrack::create(&p, "turn-failed", TreeClone::Copy).unwrap();
-    t.release().unwrap();
-    super::occupied::testing::pretend_scan_blind(
-        vec![OpaqueProcess {
-            pid: 4242,
-            name: None,
-        }],
-        true,
-    );
-    let found = survey_ignoring(&p, Duration::ZERO, &[4242]).unwrap();
-    assert!(found.stale.is_empty());
-    assert_eq!(found.blocked.len(), 1);
-    assert!(found.scan_failed);
 }

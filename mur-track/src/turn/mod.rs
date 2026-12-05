@@ -30,6 +30,8 @@ pub mod warm;
 #[cfg(test)]
 mod occupied_tests;
 #[cfg(test)]
+mod reclaim_ignore_tests;
+#[cfg(test)]
 mod reclaim_tests;
 
 #[cfg(test)]
