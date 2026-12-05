@@ -8,6 +8,11 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::Duration;
 
+/// The vouch for pid `pid` under token `token`, as the CLI would parse it.
+fn v(pid: u32, token: &str) -> Vouch {
+    format!("{pid}:{token}").parse().unwrap()
+}
+
 fn repo() -> (tempfile::TempDir, PathBuf) {
     testing::ignore_opaque_processes();
     let td = tempfile::tempdir().unwrap();
@@ -45,11 +50,11 @@ fn ignoring_the_listed_opaque_pid_frees_its_tracks() {
         vec![OpaqueProcess {
             pid: 4242,
             name: Some("login".into()),
-            started: Some(1),
+            token: Some(format!("{:x}", 1)),
         }],
         false,
     );
-    let found = survey_ignoring(&p, Duration::ZERO, &[4242]).unwrap();
+    let found = survey_ignoring(&p, Duration::ZERO, &[v(4242, "1")]).unwrap();
     assert_eq!(found.stale.len(), 1);
     assert!(found.blocked.is_empty() && found.opaque.is_empty());
     assert!(!found.scan_failed);
@@ -66,11 +71,11 @@ fn ignoring_an_unlisted_pid_is_an_error() {
         vec![OpaqueProcess {
             pid: 4242,
             name: None,
-            started: Some(1),
+            token: Some(format!("{:x}", 1)),
         }],
         false,
     );
-    let err = survey_ignoring(&p, Duration::ZERO, &[4242, 9999]).unwrap_err();
+    let err = survey_ignoring(&p, Duration::ZERO, &[v(4242, "1"), v(9999, "1")]).unwrap_err();
     assert!(format!("{err:#}").contains("pid 9999"), "{err:#}");
     assert!(t.path().exists());
 }
@@ -85,21 +90,21 @@ fn ignoring_opaque_pids_never_overrides_a_failed_read() {
         vec![OpaqueProcess {
             pid: 4242,
             name: None,
-            started: Some(1),
+            token: Some(format!("{:x}", 1)),
         }],
         true,
     );
-    let found = survey_ignoring(&p, Duration::ZERO, &[4242]).unwrap();
+    let found = survey_ignoring(&p, Duration::ZERO, &[v(4242, "1")]).unwrap();
     assert!(found.stale.is_empty());
     assert_eq!(found.blocked.len(), 1);
     assert!(found.scan_failed);
 }
 
-fn login(started: u64) -> OpaqueProcess {
+fn login(id: u64) -> OpaqueProcess {
     OpaqueProcess {
         pid: 4242,
         name: Some("login".into()),
-        started: Some(started),
+        token: Some(format!("{id:x}")),
     }
 }
 
@@ -114,7 +119,7 @@ fn reclaim_after(
     let path = t.path().to_path_buf();
     drop(t);
     testing::pretend_scans(vec![Some((vec![login(1)], false)), rescan]);
-    let found = survey_ignoring(&p, Duration::ZERO, &[4242]).unwrap();
+    let found = survey_ignoring(&p, Duration::ZERO, &[v(4242, "1")]).unwrap();
     assert_eq!(found.stale.len(), 1);
     assert_eq!(found.vouched, vec![login(1)]);
     let patch = p.join("salvage.patch");
@@ -157,7 +162,7 @@ fn a_new_opaque_process_before_the_delete_keeps_the_track() {
     let stranger = OpaqueProcess {
         pid: 5151,
         name: None,
-        started: Some(9),
+        token: Some(format!("{:x}", 9)),
     };
     let (_td, p, res) = reclaim_after(Some((vec![login(1), stranger], false)));
     let err = format!("{:#}", res.unwrap_err());
@@ -173,9 +178,9 @@ fn the_same_vouched_process_at_the_rescan_lets_the_track_go() {
     assert!(!p.join(WORKTREES_DIR).join("turn-race").exists());
 }
 
-/// A process whose start time is unreadable cannot be vouched for.
+/// A process with no token cannot be vouched for.
 #[test]
-fn ignoring_a_pid_without_a_start_time_is_an_error() {
+fn ignoring_a_pid_without_a_token_is_an_error() {
     let (_td, p) = repo();
     let t = TurnTrack::create(&p, "turn-nostart", TreeClone::Copy).unwrap();
     t.release().unwrap();
@@ -183,13 +188,13 @@ fn ignoring_a_pid_without_a_start_time_is_an_error() {
         vec![OpaqueProcess {
             pid: 4242,
             name: None,
-            started: None,
+            token: None,
         }],
         false,
     );
-    let err = survey_ignoring(&p, Duration::ZERO, &[4242]).unwrap_err();
+    let err = survey_ignoring(&p, Duration::ZERO, &[v(4242, "1")]).unwrap_err();
     assert!(
-        format!("{err:#}").contains("would not say when it started"),
+        format!("{err:#}").contains("would not say which process it is"),
         "{err:#}"
     );
     assert!(t.path().exists());
@@ -201,9 +206,9 @@ fn ignoring_a_pid_without_a_start_time_is_an_error() {
 fn ignoring_an_unlisted_pid_is_an_error_without_tracks_dir() {
     let (_td, p) = repo();
     testing::pretend_scan_blind(vec![login(1)], false);
-    let err = survey_ignoring(&p, Duration::ZERO, &[9999]).unwrap_err();
+    let err = survey_ignoring(&p, Duration::ZERO, &[v(9999, "1")]).unwrap_err();
     assert!(format!("{err:#}").contains("pid 9999"), "{err:#}");
-    assert!(survey_ignoring(&p, Duration::ZERO, &[4242]).is_ok());
+    assert!(survey_ignoring(&p, Duration::ZERO, &[v(4242, "1")]).is_ok());
 }
 
 /// Review on #2727: an unlisted pid is refused when tracks exist but none
@@ -213,6 +218,36 @@ fn ignoring_an_unlisted_pid_is_an_error_with_no_candidates() {
     let (_td, p) = repo();
     let _live = TurnTrack::create(&p, "turn-live", TreeClone::Copy).unwrap();
     testing::pretend_scan_blind(vec![login(1)], false);
-    let err = survey_ignoring(&p, Duration::ZERO, &[9999]).unwrap_err();
+    let err = survey_ignoring(&p, Duration::ZERO, &[v(9999, "1")]).unwrap_err();
     assert!(format!("{err:#}").contains("pid 9999"), "{err:#}");
+}
+
+/// Review on #2727: the reported process exits and another takes its pid
+/// before the user reruns. The vouch carries the token they were shown,
+/// so it is refused instead of moving onto the process they never saw.
+#[test]
+fn a_pid_reused_since_the_report_is_refused() {
+    let (_td, p) = repo();
+    let t = TurnTrack::create(&p, "turn-reused", TreeClone::Copy).unwrap();
+    t.release().unwrap();
+    testing::pretend_scan_blind(vec![login(2)], false);
+    let err = survey_ignoring(&p, Duration::ZERO, &[v(4242, "1")]).unwrap_err();
+    let err = format!("{err:#}");
+    assert!(err.contains("now belongs to a different process"), "{err}");
+    assert!(t.path().exists());
+}
+
+#[test]
+fn a_vouch_parses_only_as_pid_and_hex_token() {
+    assert_eq!(
+        v(7, "AbC1"),
+        Vouch {
+            pid: 7,
+            token: "abc1".into()
+        }
+    );
+    assert_eq!(v(7, "abc1").to_string(), "7:abc1");
+    for bad in ["7", "7:", ":ab", "x:ab", "7:zz", "7:ab:cd"] {
+        assert!(bad.parse::<Vouch>().is_err(), "{bad}");
+    }
 }

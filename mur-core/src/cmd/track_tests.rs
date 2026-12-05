@@ -244,7 +244,7 @@ fn blinded_release(p: &Path) -> PathBuf {
         vec![mur_track::turn::reclaim::OpaqueProcess {
             pid: 18076,
             name: Some("login".into()),
-            started: Some(1),
+            token: Some(format!("{:x}", 1)),
         }],
         false,
     )
@@ -323,7 +323,7 @@ fn blind_scan_reports_both_causes() {
         vec![mur_track::turn::reclaim::OpaqueProcess {
             pid: 18076,
             name: Some("login".into()),
-            started: Some(1),
+            token: Some(format!("{:x}", 1)),
         }],
         true,
     );
@@ -392,14 +392,14 @@ fn ignore_opaque_reclaims_what_the_blind_scan_kept() {
     prune(home.path(), &p, &text, &mut buf).unwrap();
     let text = String::from_utf8(buf).unwrap();
     let hint = format!(
-        "mur track prune --project {} --ignore-opaque 18076",
+        "mur track prune --project {} --ignore-opaque 18076:1",
         shell_words::quote(&p.to_string_lossy())
     );
     assert!(text.contains(&hint), "{text}");
     assert!(path.exists());
 
     let vouched = PruneOpts {
-        ignore_opaque: vec![18076],
+        ignore_opaque: vec!["18076:1".parse().unwrap()],
         ..opts(false)
     };
     let mut buf = Vec::new();
@@ -419,7 +419,7 @@ fn no_ignore_hint_when_the_read_failed() {
         vec![mur_track::turn::reclaim::OpaqueProcess {
             pid: 18076,
             name: None,
-            started: Some(1),
+            token: Some(format!("{:x}", 1)),
         }],
         true,
     );
@@ -447,19 +447,22 @@ fn ignore_opaque_parses_list_and_repeats() {
         "t",
         "prune",
         "--ignore-opaque",
-        "1,2",
+        "1:a,2:b",
         "--ignore-opaque",
-        "3",
+        "3:c",
     ])
     .unwrap();
-    assert_eq!(ignore_opaque, vec![1, 2, 3]);
+    let shown: Vec<String> = ignore_opaque.iter().map(ToString::to_string).collect();
+    assert_eq!(shown, ["1:a", "2:b", "3:c"]);
+    // A bare pid, the old form, is refused: it names no one process.
+    assert!(Cli::try_parse_from(["t", "prune", "--ignore-opaque", "1"]).is_err());
 }
 
 fn login() -> OpaqueProcess {
     OpaqueProcess {
         pid: 18076,
         name: Some("login".into()),
-        started: Some(1),
+        token: Some(format!("{:x}", 1)),
     }
 }
 
@@ -483,7 +486,7 @@ fn ignore_hint_quotes_the_project() {
             "--project",
             "/tmp/my project's repo",
             "--ignore-opaque",
-            "18076"
+            "18076:1"
         ]
     );
 }
@@ -509,10 +512,10 @@ fn ignore_hint_keeps_earlier_vouches() {
     let other = OpaqueProcess {
         pid: 7,
         name: None,
-        started: Some(3),
+        token: Some(format!("{:x}", 3)),
     };
     let hint = ignore_hint(Path::new("/r"), &[other], &[login()], &opts(false));
-    assert!(hint.ends_with("--ignore-opaque 18076,7"), "{hint}");
+    assert!(hint.ends_with("--ignore-opaque 18076:1,7:3"), "{hint}");
 }
 
 /// Review on #2727: an `--ignore-opaque` pid is checked even when there is
@@ -523,9 +526,41 @@ fn ignore_opaque_rejects_an_unlisted_pid_with_nothing_to_prune() {
     let home = tempfile::tempdir().unwrap();
     mur_track::turn::occupancy_testing::pretend_scan_blind(vec![login()], false);
     let o = PruneOpts {
-        ignore_opaque: vec![9999],
+        ignore_opaque: vec!["9999:1".parse().unwrap()],
         ..opts(false)
     };
     let err = prune(home.path(), &p, &o, &mut Vec::new()).unwrap_err();
     assert!(format!("{err:#}").contains("pid 9999"), "{err:#}");
+}
+
+/// Review on #2727: the report prints each process's token, and a process
+/// with none is marked unignorable and gets no hint (it would be refused).
+#[test]
+fn report_prints_tokens_and_no_hint_without_one() {
+    let (_td, p) = repo();
+    let home = tempfile::tempdir().unwrap();
+    blinded_release_by(
+        &p,
+        vec![
+            login(),
+            OpaqueProcess {
+                pid: 7,
+                name: None,
+                token: None,
+            },
+        ],
+        false,
+    );
+    let mut buf = Vec::new();
+    let text = PruneOpts {
+        json: false,
+        ..opts(false)
+    };
+    prune(home.path(), &p, &text, &mut buf).unwrap();
+    let text = String::from_utf8(buf).unwrap();
+    assert!(text.contains("18076 login (token 1)"), "{text}");
+    assert!(text.contains("7 (no token: cannot be ignored)"), "{text}");
+    assert!(!text.contains("--ignore-opaque"), "{text}");
+    let rows = run_json(home.path(), &p, false);
+    assert_eq!(rows[0]["blocked_by"][0]["token"], "1");
 }

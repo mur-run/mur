@@ -599,7 +599,7 @@ fn blind_scan_reports_what_it_kept_and_why() {
     let login = OpaqueProcess {
         pid: 4242,
         name: Some("login".into()),
-        started: Some(1),
+        token: Some(format!("{:x}", 1)),
     };
     super::occupied::testing::pretend_scan_blind(vec![login.clone()], false);
 
@@ -623,7 +623,7 @@ fn blind_scan_with_no_candidates_blocks_nothing() {
         vec![OpaqueProcess {
             pid: 1,
             name: None,
-            started: Some(1),
+            token: Some(format!("{:x}", 1)),
         }],
         true,
     );
@@ -643,7 +643,7 @@ fn blind_scan_reports_failure_alongside_opaque_processes() {
     let login = OpaqueProcess {
         pid: 4242,
         name: Some("login".into()),
-        started: Some(1),
+        token: Some(format!("{:x}", 1)),
     };
     super::occupied::testing::pretend_scan_blind(vec![login.clone()], true);
 

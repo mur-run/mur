@@ -349,11 +349,21 @@ fn real_login_left_in_a_track_is_a_wrapper() {
     let _ = login_proc.wait();
     let me = rows.iter().find(|r| r.pid == pid).unwrap();
     assert_eq!(me.probe, Probe::Wrapper, "login past authentication");
-    let probes = rows.into_iter().map(|r| r.probe);
-    let scan = super::super::occupied::classify(probes, false);
-    let track = track.path().canonicalize().unwrap();
+    // Judge the track on login and the session it started only: any other
+    // process on this machine that refuses inspection would make the whole
+    // scan incomplete and shield every track, hiding what this test pins.
+    let login_id = me.ident.expect("login's identity held").id;
+    let session = rows
+        .iter()
+        .filter(|r| r.pid == pid || r.ident.is_some_and(|i| i.parent == login_id))
+        .map(|r| r.probe.clone());
+    let scan = super::super::occupied::classify(session, false);
     assert!(
-        !scan.cwds.iter().any(|c| c.starts_with(&track)),
+        scan.complete,
+        "login and its session leave the scan complete"
+    );
+    assert!(
+        !super::super::occupied::shields(track.path(), &scan),
         "the accepted exception: login's own directory does not shield"
     );
 }
@@ -471,27 +481,33 @@ fn ident_refuses_id_zero() {
     ));
 }
 
-/// The live start-time read answers for this very process, and twice the
-/// same: what a vouch compares between the survey and the rescan.
+/// The vouch id is the row's unique id only while `read` still gives it,
+/// driven with scripted reads so the race and the failure are both hit
+/// (review on #2727).
 #[test]
-fn our_own_start_time_is_readable_and_stable() {
-    let me = std::process::id() as libc::pid_t;
-    let first = imp::started(me);
-    assert!(first.is_some());
-    assert_eq!(first, imp::started(me));
+fn vouch_id_binds_only_to_a_stable_identity() {
+    let seen = imp::Ident { id: 10, parent: 1 };
+    let r = row(7, Some(seen), Probe::Opaque);
+    assert_eq!(imp::vouchable_id(&r, |_| Ok(seen)), Some(10));
+    // The pid changed hands after the probe: another process now.
+    let newcomer = imp::Ident { id: 11, parent: 1 };
+    assert_eq!(imp::vouchable_id(&r, |_| Ok(newcomer)), None);
+    // It exited, or the read failed: no identity, never `None == None`.
+    assert_eq!(imp::vouchable_id(&r, |_| Err(esrch())), None);
+    // The row's own id did not hold across the probe: nothing to bind.
+    let unstable = row(7, None, Probe::Opaque);
+    assert_eq!(imp::vouchable_id(&unstable, |_| Ok(seen)), None);
 }
 
-/// The start time a vouch binds to is read only for a row whose unique id
-/// held across the probe and still holds after the read (#2727).
+/// The live reads a token is made of answer for this very process, and
+/// twice the same: what a vouch compares between the report and a rerun.
 #[test]
-fn start_time_binds_only_to_a_stable_identity() {
+fn our_own_identity_and_boot_are_readable_and_stable() {
     let me = std::process::id() as libc::pid_t;
-    let ident = imp::ident(me).ok();
-    assert_eq!(
-        imp::started_of(&row(me, ident, Probe::Opaque)),
-        imp::started(me)
-    );
-    assert_eq!(imp::started_of(&row(me, None, Probe::Opaque)), None);
-    let other = ident.map(|i| imp::Ident { id: i.id + 1, ..i });
-    assert_eq!(imp::started_of(&row(me, other, Probe::Opaque)), None);
+    let first = imp::ident(me).expect("our own unique id");
+    assert_eq!(imp::ident(me).unwrap(), first);
+    let r = row(me, Some(first), Probe::Opaque);
+    assert_eq!(imp::vouchable_id(&r, imp::ident), Some(first.id));
+    let boot = imp::boot_session().expect("kern.bootsessionuuid");
+    assert_eq!(imp::boot_session().as_deref(), Some(boot.as_str()));
 }
