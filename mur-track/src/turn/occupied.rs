@@ -66,8 +66,9 @@
 //!   about the newcomer (its owner, its task info), so it is thrown away
 //!   and the pid observed again, a few times, before the probe is called
 //!   failed. If nothing holds the pid afterwards, the process exited and
-//!   is gone. If an id read fails otherwise, a verdict that would skip the
-//!   process becomes a failure. No verdict about two processes is ever
+//!   is gone. If an id read fails otherwise, any verdict but a block
+//!   becomes a failure, a working directory included: it keeps one track,
+//!   not an unseen newcomer's. No verdict about two processes is ever
 //!   used to skip one.
 //!
 //!   `sudo` and `su` are deliberately not on the list: their child runs as

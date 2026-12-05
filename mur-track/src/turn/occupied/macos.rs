@@ -84,8 +84,9 @@ pub(in super::super) const OBSERVE_ATTEMPTS: usize = 3;
 /// - nothing holds the pid afterwards: whatever was there exited, so it
 ///   is gone, but a directory it was seen in is kept;
 /// - an identity read failed otherwise: nothing is known about whose
-///   verdict this was, so a verdict that would skip the process
-///   becomes a failure, and one that keeps or blocks stands.
+///   verdict this was, nor whether an unseen newcomer now holds the pid,
+///   so anything but a block becomes a failure. A directory is no
+///   exception: it keeps one track, not the newcomer's.
 pub(in super::super) fn observe(
     mut attempt: impl FnMut() -> (
         std::io::Result<Ident>,
@@ -108,7 +109,7 @@ pub(in super::super) fn observe(
             continue;
         }
         let probe = match probe {
-            Probe::Cwd(_) => probe,
+            Probe::Cwd(_) if gone(&after) => probe,
             _ if gone(&after) => Probe::Gone,
             Probe::Opaque | Probe::Failed => probe,
             _ => Probe::Failed,

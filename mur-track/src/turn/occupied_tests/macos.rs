@@ -434,19 +434,26 @@ fn exit_during_the_probe_is_gone() {
     assert_eq!(probe, Probe::Gone);
 }
 
-/// An identity read failing for any other reason proves nothing: a skip
-/// verdict becomes a failure, while a directory or a refusal stands.
+/// An identity read failing for any other reason proves nothing (review
+/// round 2 on #2728): the pid may now hold an unseen newcomer, which a
+/// directory seen for whatever was there before does not account for. Any
+/// verdict but a block becomes a failure; a block stands.
 #[test]
 fn unreadable_identity_fails_closed() {
     let odd = || io::Error::from_raw_os_error(libc::EINVAL);
-    for (before, after) in [(Err(odd()), ok(10)), (ok(10), Err(odd()))] {
-        let (_, probe, _) = observe(vec![(before, Probe::Hidden, after)]);
-        assert_eq!(probe, Probe::Failed);
+    let cwd = || Probe::Cwd("/outside".into());
+    for p in [cwd(), Probe::Hidden, Probe::Foreign, Probe::Gone] {
+        for (before, after) in [
+            (Err(odd()), ok(10)),
+            (ok(10), Err(odd())),
+            (Err(odd()), Err(odd())),
+        ] {
+            let (ident, probe, used) = observe(vec![(before, p.clone(), after)]);
+            assert_eq!((ident, probe, used), (None, Probe::Failed, 1), "{p:?}");
+        }
     }
-    for keep in [Probe::Cwd("/t".into()), Probe::Opaque] {
-        let (ident, probe, _) = observe(vec![(Err(odd()), keep.clone(), Err(odd()))]);
-        assert_eq!((ident, probe), (None, keep));
-    }
+    let (_, probe, _) = observe(vec![(Err(odd()), Probe::Opaque, ok(10))]);
+    assert_eq!(probe, Probe::Opaque);
 }
 
 /// The kernel never hands a live process unique id 0 (pid 0, the kernel
