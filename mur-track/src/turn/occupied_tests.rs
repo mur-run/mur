@@ -438,11 +438,11 @@ fn opaque(pid: u32) -> super::occupied::OpaqueProcess {
     opaque_at(pid, 1)
 }
 
-fn opaque_at(pid: u32, started: u64) -> super::occupied::OpaqueProcess {
+fn opaque_at(pid: u32, id: u64) -> super::occupied::OpaqueProcess {
     super::occupied::OpaqueProcess {
         pid,
         name: None,
-        started: Some(started),
+        token: Some(format!("{id:x}")),
     }
 }
 
@@ -505,8 +505,8 @@ fn a_vouched_process_that_exited_voids_the_vouch() {
     assert!(shields(&t, &scan));
 }
 
-/// Review on #2727: a pid now held by a process that started later is not
-/// the process the user vouched for, so it is not excused.
+/// Review on #2727: a pid now held by another process (another token) is
+/// not the process the user vouched for, so it is not excused.
 #[test]
 fn a_reused_pid_is_not_excused() {
     let (_td, t) = track();
@@ -519,15 +519,15 @@ fn a_reused_pid_is_not_excused() {
     assert!(shields(&t, &scan));
 }
 
-/// A process whose start time could not be read cannot be told from a
-/// later one with its pid, so it never matches a vouch.
+/// A process with no token cannot be told from a later one with its pid,
+/// so it never matches a vouch.
 #[test]
-fn a_process_without_a_start_time_is_never_excused() {
+fn a_process_without_a_token_is_never_excused() {
     let mut scan = classify([Probe::Opaque], false);
     let unknown = super::occupied::OpaqueProcess {
         pid: 7,
         name: None,
-        started: None,
+        token: None,
     };
     scan.opaque = vec![unknown.clone()];
     excuse(&mut scan, &[unknown]);
@@ -535,30 +535,66 @@ fn a_process_without_a_start_time_is_never_excused() {
     assert_eq!(scan.vouch_lost, Some(7));
 }
 
-#[test]
-fn stat_start_time_skips_a_name_with_spaces_and_parens() {
-    let stat = "42 (a) b (c)) S 1 42 42 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 1 0 98765 1000 10";
-    assert_eq!(super::occupied::status::start_time(stat), Some(98765));
-    assert_eq!(super::occupied::status::start_time("42 (x) S 1"), None);
-}
-
-/// A refusal is pinned to a start time only when the pid kept the same
-/// one across the inspection; a pid reused mid-probe yields no identity,
-/// so no later scan can excuse the newcomer (re-review on #2727).
+/// A refusal gets a token only when the pid kept the same id across the
+/// inspection, and the boot is known; a pid reused mid-probe yields no
+/// identity, so no later scan can excuse the newcomer (re-review on #2727).
 #[test]
 fn identity_is_kept_only_when_stable_across_the_probe() {
     use super::occupied::OpaqueProcess;
-    let stable = OpaqueProcess::observed(7, None, Some(5), Some(5));
-    assert_eq!(stable.started, Some(5));
-    for (before, after) in [
-        (Some(5), Some(9)),
-        (Some(5), None),
-        (None, Some(9)),
-        (None, None),
+    let stable = OpaqueProcess::observed(7, None, Some(5), Some(5), Some("b"));
+    assert_eq!(stable.token, Some(super::occupied::token("b", 5)));
+    for (before, after, boot) in [
+        (Some(5), Some(9), Some("b")),
+        (Some(5), None, Some("b")),
+        (None, Some(9), Some("b")),
+        (None, None, Some("b")),
+        (Some(5), Some(5), None),
     ] {
-        let seen = OpaqueProcess::observed(7, None, before, after);
-        assert_eq!(seen.started, None, "{before:?} -> {after:?}");
+        let seen = OpaqueProcess::observed(7, None, before, after, boot);
+        assert_eq!(seen.token, None, "{before:?} -> {after:?} on {boot:?}");
     }
+}
+
+/// Review on #2727: a token tells processes apart by id *and* boot, never
+/// by a coarse clock, and is a fixed-width hex string the CLI accepts.
+#[test]
+fn tokens_differ_by_id_and_by_boot() {
+    use super::occupied::token;
+    let t = token("boot-a", 5);
+    assert_eq!(t, token("boot-a", 5));
+    assert_ne!(t, token("boot-a", 6));
+    assert_ne!(t, token("boot-b", 5));
+    assert!(
+        t.len() == 16 && t.bytes().all(|b| b.is_ascii_hexdigit()),
+        "{t}"
+    );
+    let v: super::reclaim::Vouch = format!("7:{t}").parse().unwrap();
+    assert_eq!(v.token, t);
+}
+
+/// Linux: a token comes from the pidfs inode, which is per process for
+/// the boot. Where pidfs is not there (kernel < 6.9), no identity at all,
+/// so nothing is vouchable — never a weaker stand-in.
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_identity_is_the_pidfs_inode_or_nothing() {
+    use super::occupied::imp::identity;
+    let me = std::process::id();
+    let mut child = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let mine = identity(me);
+    assert_eq!(mine, identity(me), "stable for one process");
+    if let Some(id) = mine {
+        let other = identity(child.id()).expect("pidfs is per process");
+        assert_ne!(id, other);
+    } else {
+        assert_eq!(identity(child.id()), None, "no pidfs, no identity");
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    assert_eq!(identity(u32::MAX >> 1), None, "no such process");
 }
 
 #[cfg(target_os = "macos")]
