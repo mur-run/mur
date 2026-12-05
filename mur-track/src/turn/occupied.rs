@@ -109,6 +109,24 @@ pub struct OpaqueProcess {
     pub started: Option<u64>,
 }
 
+impl OpaqueProcess {
+    /// The process at `pid` that refused inspection, with the start time
+    /// read `before` and `after` that inspection. They must agree: if the
+    /// pid exited and was reused in between, the refusal belongs to one
+    /// process and the later start time to another, so the identity is
+    /// dropped (`None`, never vouchable) rather than pinned to the
+    /// newcomer (re-review on #2727).
+    pub fn observed(
+        pid: u32,
+        name: Option<String>,
+        before: Option<u64>,
+        after: Option<u64>,
+    ) -> Self {
+        let started = before.filter(|_| before == after);
+        Self { pid, name, started }
+    }
+}
+
 /// What inspecting one process (or one entry of the process list) gave.
 #[derive(Debug, PartialEq)]
 // Some platforms list no processes at all; the classification is shared
@@ -394,13 +412,10 @@ pub(super) mod imp {
             return vec![Probe::Failed];
         };
         super::probe_all(entries.map(|e| e.map(|e| e.file_name())), me, |pid| {
+            let before = started(pid);
             let (p, name) = inspect(pid, &mine);
             if p == Probe::Opaque {
-                opaque.push(OpaqueProcess {
-                    pid,
-                    name,
-                    started: started(pid),
-                });
+                opaque.push(OpaqueProcess::observed(pid, name, before, started(pid)));
             }
             p
         })
@@ -460,12 +475,15 @@ pub(super) mod imp {
         let (Some(pids), Ok(mine)) = (pids(), uids(me as libc::pid_t)) else {
             return vec![Probe::Failed];
         };
-        let mut probes: Vec<(libc::pid_t, Probe, Option<String>)> = pids
+        // The start time read before each probe; see `OpaqueProcess::observed`.
+        type Seen = (Option<String>, Option<u64>);
+        let mut probes: Vec<(libc::pid_t, Probe, Seen)> = pids
             .iter()
             .filter(|&&p| p > 0 && p as u32 != me)
             .map(|&p| {
+                let before = started(p);
                 let (probe, name) = cwd_of(p, &mine);
-                (p, probe, name)
+                (p, probe, (name, before))
             })
             .collect();
         if probes.iter().any(|(_, p, _)| *p == Probe::Opaque) {
@@ -478,13 +496,10 @@ pub(super) mod imp {
         }
         probes
             .into_iter()
-            .map(|(p, probe, name)| {
+            .map(|(p, probe, (name, before))| {
                 if probe == Probe::Opaque {
-                    opaque.push(OpaqueProcess {
-                        pid: p as u32,
-                        name,
-                        started: started(p),
-                    });
+                    let after = started(p);
+                    opaque.push(OpaqueProcess::observed(p as u32, name, before, after));
                 }
                 probe
             })

@@ -723,3 +723,22 @@ fn our_own_start_time_is_readable_and_stable() {
     assert!(first.is_some());
     assert_eq!(first, super::occupied::imp::started(me));
 }
+
+/// A refusal is pinned to a start time only when the pid kept the same
+/// one across the inspection; a pid reused mid-probe yields no identity,
+/// so no later scan can excuse the newcomer (re-review on #2727).
+#[test]
+fn identity_is_kept_only_when_stable_across_the_probe() {
+    use super::occupied::OpaqueProcess;
+    let stable = OpaqueProcess::observed(7, None, Some(5), Some(5));
+    assert_eq!(stable.started, Some(5));
+    for (before, after) in [
+        (Some(5), Some(9)),
+        (Some(5), None),
+        (None, Some(9)),
+        (None, None),
+    ] {
+        let seen = OpaqueProcess::observed(7, None, before, after);
+        assert_eq!(seen.started, None, "{before:?} -> {after:?}");
+    }
+}
