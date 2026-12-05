@@ -26,6 +26,8 @@
 //!   entered a track looks exactly the same, and no uid tells them apart.
 //!   Both are kept, so while such a program of ours runs nothing is
 //!   reclaimed. Skipping them would delete the helper's directory under it.
+//!   The one exception, a `login` past authentication, is the next-but-one
+//!   item.
 //! - macOS splits the refusal further, because a sandboxed scanner (the
 //!   runtime's own sweep runs in one) is refused for reasons no uid check
 //!   gives. A process that shares a uid with us and answers
@@ -34,19 +36,33 @@
 //!   then is one we cannot read, so not inside a track we could delete; it
 //!   is skipped too. One edge remains, and it is narrow: a track entered
 //!   through a firmlink or symlink path the policy denies.
-//! - One refusing program of ours is skipped by name, on macOS only: the
-//!   setuid `/usr/bin/login` a terminal tab runs (#2723). After it starts
-//!   the session it only waits for its child and closes the session; it
-//!   does no work in its directory. The child, the shell that does, runs
-//!   as us and is inspected on its own. Three checks make the skip narrow:
-//!   the kernel's path of the running executable is exactly one in
-//!   [`SESSION_WRAPPERS`](imp::SESSION_WRAPPERS); that file is root-owned,
-//!   setuid and SIP-restricted, so no user or agent put it there; and the
-//!   process has a live child, so it is past authentication rather than
-//!   prompting in whatever directory it was started from. `sudo` and `su`
-//!   are deliberately not on the list: their child runs as root, is
-//!   skipped as foreign, and the setuid parent is the only thing left
-//!   that keeps the track it works in.
+//! - One refusing program of ours is skipped, on macOS only: the setuid
+//!   `/usr/bin/login` a terminal tab runs (#2723). This is a deliberate
+//!   exception to "never remove a track a live process is in": the
+//!   wrapper's *own* working directory is not checked, and cannot be, since
+//!   it refuses. If it was started inside a track, the track can be
+//!   reclaimed under it. That is accepted because after it starts the
+//!   session it only waits for its child and closes the session; it does
+//!   no work in its directory and never reads it again. The child, the
+//!   shell that does work, runs as us and keeps its track on its own.
+//!   Every check below fails closed, leaving the process opaque:
+//!   - the kernel's path of the running executable is exactly one in
+//!     [`SESSION_WRAPPERS`](imp::SESSION_WRAPPERS), and that file is
+//!     root-owned, setuid and SIP-restricted, so no user or agent put it
+//!     there;
+//!   - it has a child whose own probe gave a verdict (a working directory,
+//!     or a policy hiding one), so it is past authentication rather than
+//!     prompting, and the session it wraps is really inspected. A child
+//!     that refused, exited or could not be read does not count;
+//!   - parent and child are matched by the kernel's boot-unique process id
+//!     (`PROC_PIDUNIQIDENTIFIERINFO`), never by pid, and each process's id
+//!     is read before and after its probe and again after the executable
+//!     lookup. A pid that exited and was reused in between changes the id,
+//!     so its observations are not combined.
+//!
+//!   `sudo` and `su` are deliberately not on the list: their child runs as
+//!   root, is skipped as foreign, and the setuid parent is the only thing
+//!   left that keeps the track it works in.
 //! - Any other failure to inspect (an unreadable `/proc`, an error while
 //!   listing it, an unexpected error) also makes the scan incomplete.
 //! - An incomplete scan shields every track: when we cannot tell, we keep.
@@ -116,7 +132,8 @@ pub(super) enum Probe {
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     Hidden,
     /// Refused, runs as us, but is a session wrapper whose working child
-    /// is inspected on its own (macOS `login`, #2723).
+    /// was inspected on its own (macOS `login`, #2723). Its own directory
+    /// is not known; see the module docs for why that is accepted.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     Wrapper,
     /// Refused, and it runs as us — or we could not tell whose it is.
@@ -347,7 +364,6 @@ pub(super) mod imp {
 #[cfg(target_os = "macos")]
 pub(super) mod imp {
     use super::{OpaqueProcess, Probe};
-    use std::collections::HashSet;
     use std::ffi::CStr;
     use std::os::macos::fs::MetadataExt;
     use std::os::unix::ffi::OsStrExt;
@@ -360,37 +376,62 @@ pub(super) mod imp {
     /// Probe every process but `me`; the ones that come back
     /// [`Probe::Opaque`] are also pushed onto `opaque`.
     pub(super) fn probes(me: u32, opaque: &mut Vec<OpaqueProcess>) -> Vec<Probe> {
-        let (Some(pids), Ok(mine)) = (pids(), uids(me as libc::pid_t)) else {
+        let Some(rows) = rows(me) else {
             return vec![Probe::Failed];
         };
-        let mut probes: Vec<(libc::pid_t, Probe, Option<String>)> = pids
-            .iter()
-            .filter(|&&p| p > 0 && p as u32 != me)
-            .map(|&p| {
-                let (probe, name) = cwd_of(p, &mine);
-                (p, probe, name)
-            })
-            .collect();
-        if probes.iter().any(|(_, p, _)| *p == Probe::Opaque) {
-            let parents = parents_of(&pids);
-            for (pid, probe, _) in &mut probes {
-                if *probe == Probe::Opaque && wraps_session(*pid, &parents) {
-                    *probe = Probe::Wrapper;
-                }
-            }
-        }
-        probes
-            .into_iter()
-            .map(|(p, probe, name)| {
-                if probe == Probe::Opaque {
+        rows.into_iter()
+            .map(|r| {
+                if r.probe == Probe::Opaque {
                     opaque.push(OpaqueProcess {
-                        pid: p as u32,
-                        name,
+                        pid: r.pid as u32,
+                        name: r.name,
                     });
                 }
-                probe
+                r.probe
             })
             .collect()
+    }
+
+    /// One process as the scan saw it.
+    pub(in super::super) struct Row {
+        pub(in super::super) pid: libc::pid_t,
+        /// Its boot-unique identity, read before and after the probe;
+        /// `None` when either read failed or the two differ, so the probe
+        /// may have been of another process.
+        pub(in super::super) ident: Option<Ident>,
+        pub(in super::super) probe: Probe,
+        pub(in super::super) name: Option<String>,
+    }
+
+    /// Probe every process but `me`, then turn the opaque session wrappers
+    /// into [`Probe::Wrapper`]. `None` when the process list or our own
+    /// uids could not be read.
+    pub(in super::super) fn rows(me: u32) -> Option<Vec<Row>> {
+        let (Some(pids), Ok(mine)) = (pids(), uids(me as libc::pid_t)) else {
+            return None;
+        };
+        let mut rows: Vec<Row> = pids
+            .iter()
+            .filter(|&&p| p > 0 && p as u32 != me)
+            .map(|&pid| {
+                let before = ident(pid).ok();
+                let (probe, name) = cwd_of(pid, &mine);
+                let ident = before.filter(|b| ident(pid).is_ok_and(|a| a == *b));
+                Row {
+                    pid,
+                    ident,
+                    probe,
+                    name,
+                }
+            })
+            .collect();
+        let wrappers: Vec<usize> = (0..rows.len())
+            .filter(|&i| rows[i].probe == Probe::Opaque && wraps_session(&rows[i], &rows))
+            .collect();
+        for i in wrappers {
+            rows[i].probe = Probe::Wrapper;
+        }
+        Some(rows)
     }
 
     /// Executables that only wrap a login session; see the module docs for
@@ -401,21 +442,25 @@ pub(super) mod imp {
     /// Not in the `libc` release this workspace locks.
     const SF_RESTRICTED: u32 = 0x0008_0000;
 
-    /// Every pid that is some listed process's parent.
-    fn parents_of(pids: &[libc::pid_t]) -> HashSet<u32> {
-        pids.iter()
-            .filter_map(|&p| short_info(p).ok())
-            .map(|info| info.ppid)
-            .collect()
+    /// Is the refusing `row` a session wrapper past authentication? The
+    /// executable path is read after the probe, so it is trusted only if
+    /// the pid still names the same process afterwards.
+    pub(in super::super) fn wraps_session(row: &Row, rows: &[Row]) -> bool {
+        let Some(me) = row.ident else { return false };
+        let exe = exe_of(row.pid);
+        let same = ident(row.pid).is_ok_and(|now| now == me);
+        same && is_session_wrapper(exe.as_deref(), has_inspected_child(me, rows), os_sealed)
     }
 
-    /// Is the refusing `pid` a session wrapper past authentication?
-    fn wraps_session(pid: libc::pid_t, parents: &HashSet<u32>) -> bool {
-        is_session_wrapper(
-            exe_of(pid).as_deref(),
-            parents.contains(&(pid as u32)),
-            os_sealed,
-        )
+    /// Did a child of `parent` give a verdict of its own? The child is
+    /// matched by its parent's unique id, which no other process can carry,
+    /// and only a stable identity counts. A working directory or a policy
+    /// hiding it is a verdict; a refusal, an exit or a read failure is not.
+    pub(in super::super) fn has_inspected_child(parent: Ident, rows: &[Row]) -> bool {
+        rows.iter().any(|r| {
+            r.ident.is_some_and(|c| c.parent == parent.id)
+                && matches!(r.probe, Probe::Cwd(_) | Probe::Hidden)
+        })
     }
 
     /// The skip rule on its own, so tests can drive every branch: the
@@ -607,6 +652,58 @@ pub(super) mod imp {
 
     fn owner(info: &ProcBsdShortInfo) -> [libc::uid_t; 3] {
         [info.uid, info.ruid, info.svuid]
+    }
+
+    /// `PROC_PIDUNIQIDENTIFIERINFO` from `<sys/proc_info.h>`. Not in the
+    /// `libc` release this workspace locks. Like the short info, the kernel
+    /// answers it for any process.
+    const PROC_PIDUNIQIDENTIFIERINFO: libc::c_int = 17;
+
+    /// `struct proc_uniqidentifierinfo` from `<sys/proc_info.h>`.
+    #[repr(C)]
+    struct ProcUniqIdentifierInfo {
+        uuid: [u8; 16],
+        uniqueid: u64,
+        puniqueid: u64,
+        idversion: i32,
+        reserve2: u32,
+        reserve3: u64,
+        reserve4: u64,
+    }
+
+    const _: () = assert!(size_of::<ProcUniqIdentifierInfo>() == 56);
+
+    /// A process's identity for this boot. Unlike a pid it is never reused,
+    /// so two queries that return the same `id` were about one process.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub(in super::super) struct Ident {
+        pub(in super::super) id: u64,
+        /// The `id` of the process that forked it.
+        pub(in super::super) parent: u64,
+    }
+
+    pub(in super::super) fn ident(pid: libc::pid_t) -> std::io::Result<Ident> {
+        // SAFETY: the struct is plain integers; all-zero is a valid value.
+        let mut info: ProcUniqIdentifierInfo = unsafe { std::mem::zeroed() };
+        let size = size_of::<ProcUniqIdentifierInfo>() as libc::c_int;
+        // SAFETY: `info` is `size` writable bytes laid out as the flavor's
+        // struct.
+        let got = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                PROC_PIDUNIQIDENTIFIERINFO,
+                0,
+                (&raw mut info).cast(),
+                size,
+            )
+        };
+        if got != size {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Ident {
+            id: info.uniqueid,
+            parent: info.puniqueid,
+        })
     }
 
     fn short_info(pid: libc::pid_t) -> std::io::Result<ProcBsdShortInfo> {

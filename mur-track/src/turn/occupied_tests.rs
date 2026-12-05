@@ -603,4 +603,161 @@ mod macos {
         assert_eq!(probe, Probe::Foreign);
         assert_eq!(name.as_deref(), Some("launchd"));
     }
+
+    fn row(pid: i32, ident: Option<imp::Ident>, probe: Probe) -> imp::Row {
+        imp::Row {
+            pid,
+            ident,
+            probe,
+            name: None,
+        }
+    }
+
+    fn id(id: u64, parent: u64) -> Option<imp::Ident> {
+        Some(imp::Ident { id, parent })
+    }
+
+    /// Review on #2726: only a child that gave a verdict, matched by its
+    /// parent's unique id with a stable identity of its own, proves the
+    /// session is inspected.
+    #[test]
+    fn wrapper_needs_an_inspected_child() {
+        let parent = imp::Ident { id: 10, parent: 1 };
+        let cwd = || Probe::Cwd("/x".into());
+        let has = |rows: &[imp::Row]| imp::has_inspected_child(parent, rows);
+        assert!(has(&[row(7, id(11, 10), cwd())]));
+        assert!(has(&[row(7, id(11, 10), Probe::Hidden)]));
+        // A child that refused, exited or could not be read is no verdict.
+        for p in [Probe::Opaque, Probe::Gone, Probe::Failed, Probe::Foreign] {
+            assert!(!has(&[row(7, id(11, 10), p)]));
+        }
+        // Its identity changed during the probe: maybe another process.
+        assert!(!has(&[row(7, None, cwd())]));
+        // A child of whatever held the parent's pid before: another id.
+        assert!(!has(&[row(7, id(11, 9), cwd())]));
+        // The parent is not its own child.
+        assert!(!has(&[row(8, id(10, 1), cwd())]));
+    }
+
+    /// The wrapper's own identity must hold, or nothing is trusted.
+    #[test]
+    fn wrapper_with_unstable_identity_stays_opaque() {
+        let me = std::process::id() as libc::pid_t;
+        let child = row(7, id(99, 1), Probe::Cwd("/x".into()));
+        assert!(!imp::wraps_session(&row(me, None, Probe::Opaque), &[child]));
+    }
+
+    /// The unique id is stable and links a child to its parent.
+    #[test]
+    fn ident_links_child_to_parent() {
+        let me = std::process::id() as libc::pid_t;
+        let a = imp::ident(me).unwrap();
+        assert_eq!(a, imp::ident(me).unwrap());
+        // SAFETY: plain getter.
+        let ppid = unsafe { libc::getppid() };
+        assert_eq!(a.parent, imp::ident(ppid).unwrap().id);
+        let mut c = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let ci = imp::ident(c.id() as libc::pid_t).unwrap();
+        c.kill().unwrap();
+        c.wait().unwrap();
+        assert_eq!(ci.parent, a.id);
+        let err = imp::ident(c.id() as libc::pid_t).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ESRCH));
+    }
+
+    /// The production scan sees a child of ours with a stable identity
+    /// whose parent is us, the evidence a wrapper check relies on.
+    #[test]
+    fn rows_bind_a_live_child_to_its_parent() {
+        let td = tempfile::tempdir().unwrap();
+        let mut c = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .current_dir(td.path())
+            .spawn()
+            .unwrap();
+        let me = std::process::id();
+        let rows = imp::rows(me).unwrap();
+        c.kill().unwrap();
+        c.wait().unwrap();
+        let mine = imp::ident(me as libc::pid_t).unwrap();
+        let r = rows.iter().find(|r| r.pid == c.id() as i32).unwrap();
+        assert_eq!(r.ident.map(|i| i.parent), Some(mine.id));
+        let want = td.path().canonicalize().unwrap();
+        assert!(
+            matches!(&r.probe, Probe::Cwd(p) if *p == want),
+            "{:?}",
+            r.probe
+        );
+        assert!(imp::has_inspected_child(mine, &rows));
+    }
+
+    /// End to end, through the real `login` (#2723, review on #2726): a
+    /// login that stays in a track while its session moved elsewhere is a
+    /// wrapper, and the track is no longer shielded by it. That is the
+    /// accepted exception the module docs describe, pinned here so a change
+    /// to it is a deliberate one. Skips, saying why, when this machine
+    /// cannot run the setup.
+    #[test]
+    fn real_login_left_in_a_track_is_a_wrapper() {
+        let skip = |why: &str| eprintln!("SKIP real_login_left_in_a_track_is_a_wrapper: {why}");
+        // SAFETY: plain getter.
+        if unsafe { libc::geteuid() } == 0 {
+            return skip("as root, login runs as us and is not opaque");
+        }
+        let login = std::path::Path::new(imp::SESSION_WRAPPERS[0]);
+        if !imp::os_sealed(login) {
+            return skip("no OS-sealed /usr/bin/login");
+        }
+        let Ok(user) = std::env::var("USER") else {
+            return skip("USER is not set");
+        };
+        let track = tempfile::tempdir().unwrap();
+        let spawned = std::process::Command::new(login)
+            .args(["-pfq", &user, "/bin/sh", "-c", "cd / && exec /bin/sleep 30"])
+            .current_dir(track.path())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+        let mut login_proc = match spawned {
+            Ok(c) => c,
+            Err(e) => return skip(&format!("cannot start login: {e}")),
+        };
+        let pid = login_proc.id() as i32;
+        let mut seen = None;
+        for _ in 0..50 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let rows = imp::rows(std::process::id()).unwrap();
+            let Some(me) = rows.iter().find(|r| r.pid == pid) else {
+                break;
+            };
+            let child_moved = me.ident.is_some_and(|m| {
+                rows.iter().any(|r| {
+                    r.ident.is_some_and(|c| c.parent == m.id)
+                        && matches!(&r.probe, Probe::Cwd(p) if p == std::path::Path::new("/"))
+                })
+            });
+            if child_moved {
+                seen = Some(rows);
+                break;
+            }
+        }
+        let _ = login_proc.kill();
+        let _ = login_proc.wait();
+        let Some(rows) = seen else {
+            return skip("login did not start its session here (no login session for this user?)");
+        };
+        let me = rows.iter().find(|r| r.pid == pid).unwrap();
+        assert_eq!(me.probe, Probe::Wrapper, "login past authentication");
+        let probes = rows.into_iter().map(|r| r.probe);
+        let scan = super::super::occupied::classify(probes, true);
+        let track = track.path().canonicalize().unwrap();
+        assert!(
+            !scan.cwds.iter().any(|c| c.starts_with(&track)),
+            "the accepted exception: login's own directory does not shield"
+        );
+    }
 }
