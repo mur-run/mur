@@ -572,6 +572,48 @@ fn tokens_differ_by_id_and_by_boot() {
     assert_eq!(v.token, t);
 }
 
+/// The first kernel whose pidfds live on pidfs (major, minor).
+const PIDFS_SINCE: (u32, u32) = (6, 9);
+
+/// Whether a kernel release string is at least `want`; `false` when the
+/// string does not start with `major.minor`, so an odd release never
+/// demands an identity.
+fn kernel_at_least(release: &str, want: (u32, u32)) -> bool {
+    let mut parts = release.trim().split(['.', '-']);
+    let num = |p: Option<&str>| {
+        p.map(|p| {
+            p.chars()
+                .take_while(char::is_ascii_digit)
+                .collect::<String>()
+        })
+        .and_then(|d| d.parse::<u32>().ok())
+    };
+    match (num(parts.next()), num(parts.next())) {
+        (Some(major), Some(minor)) => (major, minor) >= want,
+        _ => false,
+    }
+}
+
+#[test]
+fn kernel_release_compares_by_major_and_minor() {
+    for (release, at_least) in [
+        ("6.9.0", true),
+        ("6.11.0-1015-azure\n", true),
+        ("7.0", true),
+        ("6.8.0-1021-azure", false),
+        ("5.15.0", false),
+        ("6.10rc1", true),
+        ("", false),
+        ("garbage", false),
+    ] {
+        assert_eq!(
+            kernel_at_least(release, PIDFS_SINCE),
+            at_least,
+            "{release:?}"
+        );
+    }
+}
+
 /// Linux: a token comes from the pidfs inode, which is per process for
 /// the boot. Where pidfs is not there (kernel < 6.9), no identity at all,
 /// so nothing is vouchable — never a weaker stand-in.
@@ -586,6 +628,14 @@ fn linux_identity_is_the_pidfs_inode_or_nothing() {
         .unwrap();
     let mine = identity(me);
     assert_eq!(mine, identity(me), "stable for one process");
+    // A kernel with pidfs must yield one: a bug returning `None` there
+    // would leave every process unvouchable and this test still green.
+    /// Where Linux prints the running kernel's release, e.g. `6.11.0-1015-azure`.
+    const OSRELEASE: &str = "/proc/sys/kernel/osrelease";
+    let release = std::fs::read_to_string(OSRELEASE).unwrap();
+    if kernel_at_least(&release, PIDFS_SINCE) && size_of::<libc::ino_t>() >= size_of::<u64>() {
+        assert!(mine.is_some(), "pidfs kernel {release:?} gave no identity");
+    }
     if let Some(id) = mine {
         let other = identity(child.id()).expect("pidfs is per process");
         assert_ne!(id, other);

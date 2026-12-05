@@ -349,9 +349,12 @@ fn real_login_left_in_a_track_is_a_wrapper() {
     let _ = login_proc.wait();
     let me = rows.iter().find(|r| r.pid == pid).unwrap();
     assert_eq!(me.probe, Probe::Wrapper, "login past authentication");
-    // Judge the track on login and the session it started only: any other
-    // process on this machine that refuses inspection would make the whole
-    // scan incomplete and shield every track, hiding what this test pins.
+    // Judge the track on login and those of its children whose identity we
+    // could read, the only ones we can tie to it: any other process on this
+    // machine that refuses inspection would make the whole scan incomplete
+    // and shield every track, hiding what this test pins. A child whose
+    // identity read failed is left out, so "complete" covers this subset,
+    // not every process login started.
     let login_id = me.ident.expect("login's identity held").id;
     let session = rows
         .iter()
@@ -360,7 +363,7 @@ fn real_login_left_in_a_track_is_a_wrapper() {
     let scan = super::super::occupied::classify(session, false);
     assert!(
         scan.complete,
-        "login and its session leave the scan complete"
+        "login and its identified children leave the scan complete"
     );
     assert!(
         !super::super::occupied::shields(track.path(), &scan),
