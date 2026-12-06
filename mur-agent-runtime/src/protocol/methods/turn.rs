@@ -63,7 +63,12 @@ impl MethodHandler for TurnBackgroundHandler {
                 .ok_or_else(|| HandlerError::InvalidParams("background must be a bool".into()))?,
         };
         self.runner.set_turn_background(task_id, background).await?;
-        Ok(json!({"task_id": task_id, "background": background}))
+        Ok(json!({
+            "task_id": task_id,
+            "background": background,
+            (mur_common::channel::TURN_BACKGROUND_WRITES_REPLY_KEY):
+                background && self.runner.writes_background_replies(),
+        }))
     }
 }
 
@@ -172,5 +177,22 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, HandlerError::TaskNotFound(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn turn_background_says_whether_the_runtime_writes_the_reply() {
+        let runner = Arc::new(TaskRunner::new_stub_echo());
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        runner.register_client_notifier("t", tx, true).await;
+        let h = TurnBackgroundHandler { runner };
+        let v = h
+            .handle(Some(json!({"task_id": "t"})), &RequestContext::none())
+            .await
+            .unwrap();
+        // No channel signer: the client keeps the write.
+        assert_eq!(
+            v[mur_common::channel::TURN_BACKGROUND_WRITES_REPLY_KEY],
+            false
+        );
     }
 }

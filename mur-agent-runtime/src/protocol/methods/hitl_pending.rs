@@ -46,6 +46,7 @@ mod tests {
             label: "bash: rm …".into(),
             parked_at: now,
             expires_at: now,
+            channel_id: None,
         });
         let v = HitlPendingHandler::new(parking)
             .handle(None, &RequestContext::none())

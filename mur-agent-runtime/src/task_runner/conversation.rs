@@ -463,7 +463,7 @@ impl TaskRunner {
         channel: Option<&crate::protocol::methods::message_send::ChannelContext>,
         input: &Message,
         stop: crate::turn_ledger::StopKind,
-    ) {
+    ) -> String {
         let mut ledger = self.take_partial_ledger(key).unwrap_or_default();
         ledger.stop = stop;
         // A ledger carries the agent name once the loop has started; a turn
@@ -474,6 +474,8 @@ impl TaskRunner {
         let text = format!("turn ended: {}", end_marker(&ledger));
         let reply = settle(text.clone(), &ledger);
         self.remember_turn(key, ctx, channel, input, &reply, &text);
+        // The marker, for a backgrounded turn's channel reply (#2712).
+        text
     }
 }
 

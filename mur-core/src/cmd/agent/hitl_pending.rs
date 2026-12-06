@@ -112,13 +112,18 @@ fn resolve(pending: &[Pending], id: &str) -> Result<Pending> {
 
 /// Shortest prefix length (at least `SHORT_ID`) that tells every id apart.
 fn unique_len(pending: &[Pending]) -> usize {
-    let longest = pending.iter().map(|p| p.hitl_id.len()).max().unwrap_or(0);
+    let ids: Vec<&str> = pending.iter().map(|p| p.hitl_id.as_str()).collect();
+    unique_prefix_len(&ids)
+}
+
+/// Shortest prefix length (at least `SHORT_ID`) that tells every id apart.
+/// Shared with murmur's `/approve`, so both surfaces show ids the same width.
+pub(crate) fn unique_prefix_len(ids: &[&str]) -> usize {
+    let longest = ids.iter().map(|id| id.len()).max().unwrap_or(0);
     (SHORT_ID..=longest.max(SHORT_ID))
         .find(|&n| {
             let mut seen = std::collections::HashSet::new();
-            pending
-                .iter()
-                .all(|p| seen.insert(&p.hitl_id[..p.hitl_id.len().min(n)]))
+            ids.iter().all(|id| seen.insert(&id[..id.len().min(n)]))
         })
         .unwrap_or(longest)
 }

@@ -136,6 +136,7 @@ impl SshSignGate {
             parked_at: now,
             expires_at: now
                 + chrono::Duration::from_std(PENDING_LISTED_FOR).unwrap_or(chrono::Duration::MAX),
+            channel_id: None,
         });
         if self
             .notifier

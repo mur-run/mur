@@ -143,6 +143,12 @@ pub enum SlashCmd {
     Bg,
     /// `/jobs kill [N]` — stop job N (default: the latest).
     Kill(Option<u64>),
+    /// `/approve [id]` / `/deny [id]` — answer an approval a background turn
+    /// parked. No id: the one waiting in the channel in front, if only one.
+    Approve {
+        id: Option<String>,
+        allow: bool,
+    },
     /// A bare `/fg` or `/kill` typed out of shell habit. Nothing runs: it
     /// only names the `/jobs` form, so a stop is never one stray word away.
     JobsMoved {
@@ -284,6 +290,10 @@ pub fn parse_slash(line: &str) -> Option<SlashCmd> {
             arg => with_job_arg(word, arg, SlashCmd::Jobs),
         },
         "bg" | "background" => SlashCmd::Bg,
+        "approve" | "deny" => SlashCmd::Approve {
+            id: words.next().map(str::to_string),
+            allow: word == "approve",
+        },
         "fg" | "kill" => SlashCmd::JobsMoved {
             verb: word.to_string(),
             id: job_arg(words.next()).ok().flatten(),

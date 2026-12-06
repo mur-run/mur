@@ -9,6 +9,8 @@
 mod access;
 mod app;
 mod autostart;
+mod bg_approve;
+mod bg_turn;
 use mur_common::hitl::bash_class;
 mod browser_allow_cmd;
 mod browser_cmd;
@@ -337,8 +339,9 @@ fn help_text() -> String {
         "  search    /search <query> [--all] [--limit N] [--lines N] [--send] · /search --expand <id>[,<id>] (full content for a hit)",
         "  more      /panel [tab] (Hub companion window) · /help · /quit (or /exit)",
         "  !cmd      run a local shell command; its output is sent to the agent as your message · Tab completes commands and paths",
-        "  jobs      !cmd & or Ctrl+B (background a command) · /bg (/background) · /jobs [N] (list, or view N's output) · /jobs fg [N] · /jobs kill [N]",
-        "keys        Enter send · Shift+Enter or Option/Alt+Enter newline · Ctrl+V image · Ctrl+O transcript · Ctrl+C cancel/clear · Ctrl+B background a running !cmd (press twice inside tmux) · Ctrl+D quit · PageUp/PageDown scroll",
+        "  jobs      !cmd & or Ctrl+B (background a command, then a running agent turn) · /bg (/background) · /jobs [N] (list, or view N's output) · /jobs fg [N] · /jobs kill [N]",
+        "  approve   /approve [id] · /deny [id] (answer a background turn's waiting approval; no id = the one in this channel)",
+        "keys        Enter send · Shift+Enter or Option/Alt+Enter newline · Ctrl+V image · Ctrl+O transcript · Ctrl+C cancel/clear · Ctrl+B background a running !cmd or agent turn (press twice inside tmux) · Ctrl+D quit · PageUp/PageDown scroll",
         "menus       ↑↓ move · Tab accept · Esc close",
     ]
     .join("\n")

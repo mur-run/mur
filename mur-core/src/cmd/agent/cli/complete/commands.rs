@@ -177,6 +177,11 @@ const CHANNEL_ACTIONS: &[(&str, &str, &str)] = &[
 /// Every command the parser accepts must appear here — the guard test
 /// `every_command_is_parsed_documented_and_offered` in `mod.rs` enforces it.
 pub(super) const COMMANDS: &[(&str, &str, Args)] = &[
+    (
+        "approve",
+        "approve a background turn's waiting call (no id: the one here)",
+        Args::None,
+    ),
     ("auto", "session-wide auto-approval", Args::Fixed(ON_OFF)),
     (
         "background",
@@ -204,6 +209,11 @@ pub(super) const COMMANDS: &[(&str, &str, Args)] = &[
         "deep-research",
         "run the research fleet, or show its status",
         Args::Fixed(DEEP_RESEARCH_SUBS),
+    ),
+    (
+        "deny",
+        "deny a background turn's waiting call (no id: the one here)",
+        Args::None,
     ),
     ("effort", "reasoning effort for this model", Args::Effort),
     ("forget", "drop an agent-local memory", Args::Note),

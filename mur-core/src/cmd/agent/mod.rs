@@ -40,7 +40,7 @@ mod effort;
 pub mod export;
 mod hitl_baseline;
 mod hitl_memory;
-mod hitl_pending;
+pub(crate) mod hitl_pending;
 mod hitl_releases;
 mod hub;
 pub(crate) mod install;

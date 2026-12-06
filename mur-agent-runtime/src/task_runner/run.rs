@@ -1,4 +1,5 @@
 use super::*;
+use mur_common::channel::BackgroundEnd;
 
 impl TaskRunner {
     pub async fn run_sync(&self, spec: TaskSpec) -> TaskOutcome {
@@ -374,13 +375,14 @@ impl TaskRunner {
                 self.task_usage.insert(&id, usage.clone());
                 // #2071: what ran before the cancel is still the next turn's
                 // context. Before `Cancelled` is set, as with usage.
-                self.remember_ended_turn(
+                let marker = self.remember_ended_turn(
                     &id,
                     spec.context_task_id.as_deref(),
                     channel,
                     &spec.input,
                     crate::turn_ledger::StopKind::Cancelled,
                 );
+                self.settle_background_reply(&id, channel, BackgroundEnd::Stopped, &marker);
                 self.set_state(&id, TaskState::Cancelled);
                 return TaskOutcome::Cancelled(Task {
                     id,
@@ -410,6 +412,9 @@ impl TaskRunner {
                     &reply,
                     &pre_settlement,
                 );
+                // The text the provisional tail holds, so the next turn's
+                // reconcile confirms it instead of dropping it.
+                self.settle_background_reply(&id, channel, BackgroundEnd::Done, &pre_settlement);
                 // Artifact detection (#715 Part B): when the caller set an
                 // output_artifact_path and the agent wrote to it, replace the
                 // reply with a short path reference and populate Task.artifacts
@@ -500,7 +505,7 @@ impl TaskRunner {
                 // next turn had no record of the request or of the work done
                 // before the gate closed. Remember it with a marker in the
                 // reply slot and whatever ledger the loop had built.
-                self.remember_ended_turn(
+                let marker = self.remember_ended_turn(
                     &id,
                     spec.context_task_id.as_deref(),
                     channel,
@@ -509,6 +514,7 @@ impl TaskRunner {
                         error: err.message.clone(),
                     },
                 );
+                self.settle_background_reply(&id, channel, BackgroundEnd::Failed, &marker);
                 self.set_state(&id, TaskState::Failed);
                 TaskOutcome::Failed(Task {
                     id,
@@ -669,4 +675,31 @@ pub(super) fn append_note(mut reply: Message, note: &str) -> Message {
         }),
     }
     reply
+}
+
+impl TaskRunner {
+    /// #2712: a channel turn moved to the background has no client left to
+    /// persist its reply, so the runtime writes it. A no-op for every other
+    /// turn. Runs before the turn's window closes, which clears the flags.
+    fn settle_background_reply(
+        &self,
+        id: &str,
+        channel: Option<&crate::protocol::methods::message_send::ChannelContext>,
+        end: BackgroundEnd,
+        text: &str,
+    ) {
+        // Settled on every channel turn, owned or not: from here a move to
+        // the background is refused, so the reply cannot fall between us
+        // and a client that stopped tracking the turn.
+        let Some(ch) = channel else { return };
+        if !self.parking.settle_reply(id) {
+            return;
+        }
+        self.write_background_reply(super::turn_background::BackgroundReply {
+            task_id: id,
+            channel_id: &ch.channel_id,
+            end,
+            text,
+        });
+    }
 }

@@ -172,6 +172,9 @@ pub(super) fn render_status(f: &mut Frame, app: &App, area: Rect) {
     if let Some(hint) = queued_hint(app) {
         spans.push(Span::styled(format!("{FOOTER_SEP}{hint}"), theme.accent));
     }
+    if let Some(note) = super::super::bg_turn::status_note(app) {
+        spans.push(Span::styled(format!("{FOOTER_SEP}{note}"), theme.accent));
+    }
 
     // Glass Box observability: tokens · cost · ctx · timer.
     //
