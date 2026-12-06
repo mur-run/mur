@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use mur_common::hitl::RiskTier;
 use mur_common::hitl::reviewer::{
     Eligibility, IneligibleReason, TrackRoot, classify_eligibility, in_reviewer_scope,
+    unparsed_detail,
 };
 use mur_common::hitl::surface::is_human_surface;
 
@@ -56,7 +57,7 @@ impl super::GuardedToolCall {
             return ReviewerTriage::OutOfScope;
         }
         if let Some(r) = f.first_failure() {
-            return ReviewerTriage::NotEligible(r);
+            return ReviewerTriage::NotEligible(r, None);
         }
         let root = self
             .track_roots
@@ -98,9 +99,15 @@ impl super::GuardedToolCall {
                         track_root,
                     })
                 }
-                None => ReviewerTriage::NotEligible(IneligibleReason::NoTrack),
+                None => ReviewerTriage::NotEligible(IneligibleReason::NoTrack, None),
             },
-            Eligibility::NotEligible(r) => ReviewerTriage::NotEligible(r),
+            Eligibility::NotEligible(r) => {
+                // Only the parser's own failure has a detail worth keeping.
+                let detail = (r == IneligibleReason::UnparsedCommand)
+                    .then(|| unparsed_detail(&call.input))
+                    .flatten();
+                ReviewerTriage::NotEligible(r, detail)
+            }
             Eligibility::OutOfScope => ReviewerTriage::OutOfScope,
         }
     }

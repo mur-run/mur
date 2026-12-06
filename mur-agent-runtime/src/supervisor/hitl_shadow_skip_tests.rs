@@ -19,7 +19,7 @@ fn skip_rig() -> (Rig, HitlShadowSkipHandler) {
     r.registry.insert(
         "n1",
         "hash-n1",
-        &ReviewerTriage::NotEligible(IneligibleReason::UnparsedCommand),
+        &ReviewerTriage::NotEligible(IneligibleReason::UnparsedCommand, None),
     );
     let h = HitlShadowSkipHandler::new(
         r.store.clone(),

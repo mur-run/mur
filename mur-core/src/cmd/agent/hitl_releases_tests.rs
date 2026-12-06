@@ -392,6 +392,8 @@ mod skip_report {
                 .record_shadow_skip(&HitlShadowSkip {
                     hitl_id: hitl_id.into(),
                     action_hash: format!("hash-{hitl_id}"),
+                    detail: matches!(outcome, ShadowOutcome::NotEligible(_))
+                        .then(|| "segment_head:cd".into()),
                     outcome,
                 })
                 .unwrap();
@@ -465,6 +467,11 @@ mod skip_report {
             "{out}"
         );
         assert!(lines[1].contains("not_eligible") && lines[1].contains("unparsed_command"));
+        assert!(lines[1].contains("segment_head:cd"), "{out}");
+        assert!(
+            lines[0].contains("DETAIL") && lines[2].contains(" - "),
+            "{out}"
+        );
         assert!(
             lines[2].contains("untrusted_origin")
                 && lines[2].contains("allow")
@@ -479,6 +486,8 @@ mod skip_report {
         assert_eq!(rows[1]["reason"], "untrusted_origin");
         assert_eq!(rows[1]["label"], "bash: rm abc.txt");
         assert_eq!(rows[1]["human"], true);
+        assert!(rows[1].get("detail").is_none(), "no detail, no key");
+        assert_eq!(rows[0]["detail"], "segment_head:cd");
     }
 
     #[test]

@@ -46,8 +46,10 @@ pub struct PendingCall {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum ReviewerTriage {
     Eligible(EligibleCall),
-    /// In scope (static-`Destructive` `bash`), excluded by the named rule.
-    NotEligible(mur_common::hitl::reviewer::IneligibleReason),
+    /// In scope (static-`Destructive` `bash`), excluded by the named rule,
+    /// with the audit-only detail the shadow-skip note carries (`None` for
+    /// most reasons; see `mur_common::hitl::reviewer::unparsed_detail`).
+    NotEligible(mur_common::hitl::reviewer::IneligibleReason, Option<String>),
     /// Outside the reviewer's population: no wire field, no record.
     #[default]
     OutOfScope,
@@ -216,7 +218,7 @@ impl BatchGate<'_> {
                             obj.insert(REVIEWER_ELIGIBLE_FIELD.into(), serde_json::json!(true));
                             obj.insert(TRACK_ROOT_FIELD.into(), serde_json::json!(e.track_root));
                         }
-                        ReviewerTriage::NotEligible(r) => {
+                        ReviewerTriage::NotEligible(r, _) => {
                             obj.insert(REVIEWER_INELIGIBLE_FIELD.into(), serde_json::json!(r));
                         }
                         ReviewerTriage::OutOfScope => {}
