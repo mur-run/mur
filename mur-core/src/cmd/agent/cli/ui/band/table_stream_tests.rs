@@ -1,0 +1,259 @@
+//! Review on #2743: a pipe row whose delimiter had not arrived yet could be
+//! committed raw to scrollback when the band overflowed, and the rest of its
+//! block — the whole table — was then latched raw behind it. The original
+//! tests separated every paragraph with a blank line, the one shape that
+//! never takes that path, so this file streams several shapes through every
+//! band height and many delta splits and checks the same invariants on each.
+
+use super::table_hold_tests::Run;
+
+/// Prose with no blank lines (the shape that tears), then a table, then prose.
+fn dense() -> String {
+    let mut s = String::new();
+    for i in 0..10 {
+        s.push_str(&format!("Para P{i:02} line.\n"));
+    }
+    s.push_str("| HDRA | HDRB |\n|---|---|\n");
+    for i in 0..4 {
+        s.push_str(&format!("| T{i:02} | v{i} |\n"));
+    }
+    s.push_str("\nTail Z00 line.\n");
+    s
+}
+
+/// The same, paragraphs separated by blank lines.
+fn spaced() -> String {
+    dense().replace(" line.\n", " line.\n\n")
+}
+
+/// Pipe lines that are prose: no delimiter ever follows them.
+fn pipe_prose() -> String {
+    let mut s = String::new();
+    for i in 0..10 {
+        s.push_str(&format!("| Pipe Q{i:02} is just prose\n"));
+    }
+    s.push_str("Tail Z00 line.\n");
+    s
+}
+
+fn markers(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| {
+            w.len() == 3
+                && w.as_bytes()[0].is_ascii_uppercase()
+                && w[1..].bytes().all(|b| b.is_ascii_digit())
+        })
+        .map(str::to_string)
+        .chain(text.contains("HDRA").then(|| "HDRA".to_string()))
+        .collect()
+}
+
+/// Stream `text` in the given deltas, settle, and check the invariants.
+fn check(text: &str, deltas: &[&str], vh: u16, what: &str) {
+    let mut r = Run::with_rows(80, vh, vh + 3);
+    for d in deltas {
+        r.app.append_delta(d, false);
+        r.tick();
+    }
+    r.app.finish_agent_turn(text.to_string(), None);
+    r.app.push_system("next note");
+    for _ in 0..3 {
+        r.tick();
+    }
+    let all = [r.scrollback(), r.screen()].concat().join("\n");
+    let ctx = || format!("{what} vh={vh}:\n{all}");
+    if text.contains("|---|") {
+        assert!(
+            !all.contains("| HDRA") && !all.contains("|---|") && !all.contains("| T0"),
+            "raw table text: {}",
+            ctx()
+        );
+        assert!(
+            all.contains('╭') && all.contains('╰'),
+            "not framed: {}",
+            ctx()
+        );
+    }
+    for m in markers(text) {
+        assert_eq!(
+            all.matches(m.as_str()).count(),
+            1,
+            "{m} not exactly once: {}",
+            ctx()
+        );
+    }
+}
+
+fn corpora() -> [(&'static str, String); 3] {
+    [
+        ("dense", dense()),
+        ("spaced", spaced()),
+        ("pipe_prose", pipe_prose()),
+    ]
+}
+
+// One `#[test]` per corpus for each sweep below: nextest runs them in
+// parallel, so no single test carries the whole sweep past CI's per-test
+// timeout on slow runners (Windows ran the combined sweep > 120s).
+macro_rules! per_corpus {
+    ($sweep:ident: $($test:ident => $corpus:ident),+ $(,)?) => {
+        $(
+            #[test]
+            fn $test() {
+                $sweep(stringify!($corpus), &$corpus());
+            }
+        )+
+    };
+}
+
+per_corpus!(whole_line_and_char_deltas:
+    whole_line_and_char_deltas_dense => dense,
+    whole_line_and_char_deltas_spaced => spaced,
+    whole_line_and_char_deltas_pipe_prose => pipe_prose,
+);
+
+fn whole_line_and_char_deltas(name: &str, text: &str) {
+    let text = text.to_string();
+    {
+        let lines: Vec<&str> = text.split_inclusive('\n').collect();
+        let chars: Vec<String> = text.chars().map(String::from).collect();
+        let chars: Vec<&str> = chars.iter().map(String::as_str).collect();
+        for vh in 4..=20 {
+            check(&text, &[&text], vh, &format!("{name} whole"));
+            check(&text, &lines, vh, &format!("{name} by line"));
+        }
+        // Per-char streaming is the slow case; the heights where the band is
+        // short enough to overflow mid-table are the ones that matter.
+        for vh in [4u16, 5, 6, 7, 8, 12, 20] {
+            check(&text, &chars, vh, &format!("{name} by char"));
+        }
+    }
+}
+
+// The reply delivered as one head delta ending at each line start, then the
+// rest a line at a time: covers "header complete, delimiter not yet" at every
+// band fill level. Mid-line splits are the char-by-char case above.
+// Sharded by band height as well as corpus: one corpus over every height
+// still ran > 120s on the Windows runner. Each shard stays below the
+// whole_line_and_char_deltas tests, which pass there.
+macro_rules! per_corpus_height {
+    ($($corpus:ident: $($test:ident => $heights:expr),+);+ $(;)?) => {
+        $($(
+            #[test]
+            fn $test() {
+                every_line_split(stringify!($corpus), &$corpus(), &$heights);
+            }
+        )+)+
+    };
+}
+
+per_corpus_height!(
+    dense:
+        every_line_split_dense_vh4_5 => [4, 5],
+        every_line_split_dense_vh6_7 => [6, 7],
+        every_line_split_dense_vh8_10 => [8, 10],
+        every_line_split_dense_vh14 => [14];
+    spaced:
+        every_line_split_spaced_vh4_5 => [4, 5],
+        every_line_split_spaced_vh6_7 => [6, 7],
+        every_line_split_spaced_vh8_10 => [8, 10],
+        every_line_split_spaced_vh14 => [14];
+    pipe_prose:
+        every_line_split_pipe_prose_vh4_5 => [4, 5],
+        every_line_split_pipe_prose_vh6_7 => [6, 7],
+        every_line_split_pipe_prose_vh8_10 => [8, 10],
+        every_line_split_pipe_prose_vh14 => [14];
+);
+
+fn every_line_split(name: &str, text: &str, heights: &[u16]) {
+    let text = text.to_string();
+    {
+        let starts: Vec<usize> = text.match_indices('\n').map(|(i, _)| i + 1).collect();
+        for &vh in heights {
+            for &k in &starts {
+                let (head, tail) = text.split_at(k);
+                let mut deltas = vec![head];
+                deltas.extend(tail.split_inclusive('\n'));
+                check(&text, &deltas, vh, &format!("{name} split@{k}"));
+            }
+        }
+    }
+}
+
+/// Stream the first `k` bytes of `text`, then end the turn with `end`.
+fn interrupted(text: &str, k: usize, vh: u16, end: impl Fn(&mut Run)) -> String {
+    let mut r = Run::with_rows(80, vh, vh + 3);
+    for d in text[..k].split_inclusive('\n') {
+        r.app.append_delta(d, false);
+        r.tick();
+    }
+    end(&mut r);
+    for _ in 0..3 {
+        r.tick();
+    }
+    [r.scrollback(), r.screen()].concat().join("\n")
+}
+
+/// `confirmed`: the delimiter had arrived, so the lines are a table. Before
+/// that, a lone `| HDRA | HDRB |` is prose and correctly settles as text.
+fn assert_clean(all: &str, confirmed: bool, ctx: &str) {
+    if confirmed {
+        assert!(
+            !all.contains("| HDRA") && !all.contains("|---|") && !all.contains("| T0"),
+            "raw table text: {ctx}:\n{all}"
+        );
+    }
+    for m in ["P00", "P09", "HDRA", "T00"] {
+        assert!(all.matches(m).count() <= 1, "{m} duplicated: {ctx}:\n{all}");
+    }
+}
+
+/// Esc mid-table: whatever streamed settles drawn, never raw, never twice.
+#[test]
+fn esc_mid_table_settles_drawn() {
+    let text = dense();
+    let starts: Vec<usize> = text.match_indices('\n').map(|(i, _)| i + 1).collect();
+    for vh in [4u16, 6, 8, 12] {
+        for &k in &starts {
+            let all = interrupted(&text, k, vh, |r| {
+                r.app.finish_partial();
+                r.app.push_system("cancelled");
+            });
+            let ctx = format!("esc@{k} vh={vh}");
+            let confirmed = text[..k].contains("|---|");
+            assert_clean(&all, confirmed, &ctx);
+            if confirmed {
+                assert!(all.contains('╭'), "not framed: {ctx}:\n{all}");
+            }
+        }
+    }
+}
+
+/// A failed turn drops its unsettled tail; what already reached scrollback
+/// must still be clean.
+#[test]
+fn error_mid_table_leaves_scrollback_clean() {
+    let text = dense();
+    let starts: Vec<usize> = text.match_indices('\n').map(|(i, _)| i + 1).collect();
+    for vh in [4u16, 6, 8, 12] {
+        for &k in &starts {
+            let all = interrupted(&text, k, vh, |r| r.app.fail_turn("boom"));
+            let confirmed = text[..k].contains("|---|");
+            assert_clean(&all, confirmed, &format!("error@{k} vh={vh}"));
+        }
+    }
+}
+
+/// `--plain` and piped output print deltas through `scrub_str` only — no
+/// table detection, no holdback. A table reply must come out byte-for-byte.
+#[test]
+fn plain_output_is_the_reply_verbatim() {
+    use crate::cmd::agent::cli::scrub::scrub_str;
+    for (_, text) in corpora() {
+        let out: String = text
+            .split_inclusive('\n')
+            .map(|d| scrub_str(d).into_owned())
+            .collect();
+        assert_eq!(out, text);
+    }
+}

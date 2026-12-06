@@ -9,11 +9,13 @@ mod approval;
 mod band;
 mod band_window;
 mod chooser;
+mod fence;
 mod hitl;
 mod live;
 mod message;
 mod rail;
 mod status;
+mod stream_body;
 #[cfg(test)]
 mod theme_paint_tests;
 

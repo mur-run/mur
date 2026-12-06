@@ -1,0 +1,169 @@
+use super::*;
+use crate::cmd::agent::cli::theme::ANSI;
+
+const TABLE: &str = "| a | b |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |\n";
+
+fn text(lines: &[Line<'static>]) -> Vec<String> {
+    lines
+        .iter()
+        .map(|l| {
+            l.spans
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect::<String>()
+        })
+        .collect()
+}
+
+#[test]
+fn header_plus_delimiter_confirms_a_table() {
+    let s = format!("intro\n\n{TABLE}\nafter\n");
+    let t = table_spans(&s);
+    assert_eq!(t.len(), 1);
+    assert_eq!(t[0].start, 7);
+    assert_eq!(t[0].rows_end, 7 + TABLE.len());
+    assert!(t[0].closed);
+    assert_eq!(t[0].end, 7 + TABLE.len() + 1);
+}
+
+#[test]
+fn a_lone_pipe_line_is_prose() {
+    assert!(table_spans("| just a line with a pipe\nmore prose\n").is_empty());
+    assert!(
+        table_spans("a | b\n---|---\n").is_empty(),
+        "no leading pipe"
+    );
+    // Delimiter cell count must match the header.
+    assert!(table_spans("| a | b |\n|---|\n").is_empty());
+}
+
+#[test]
+fn a_table_inside_a_fence_stays_code() {
+    let s = format!("```\n{TABLE}```\n");
+    assert!(table_spans(&s).is_empty());
+}
+
+#[test]
+fn delimiter_still_arriving_does_not_confirm() {
+    assert!(table_spans("| a | b |\n|---|--").is_empty());
+}
+
+#[test]
+fn open_table_counts_only_complete_rows() {
+    let s = "| a | b |\n|---|---|\n| 1 | 2 |\n| 3 |";
+    let t = table_spans(s);
+    assert_eq!(t.len(), 1);
+    assert!(!t[0].closed);
+    assert_eq!(t[0].rows_end, s.rfind('\n').unwrap() + 1);
+}
+
+#[test]
+fn a_heading_or_fence_closes_a_table() {
+    let h = format!("{TABLE}## next\n");
+    let t = table_spans(&h)[0];
+    assert!(t.closed);
+    assert_eq!(t.end, TABLE.len(), "next block starts at the heading");
+    let f = format!("{TABLE}```\ncode\n```\n");
+    assert!(table_spans(&f)[0].closed);
+}
+
+#[test]
+fn table_head_is_a_cut_even_without_a_blank_line() {
+    let s = format!("intro line:\n{TABLE}");
+    assert_eq!(next_cut_after(&s, 0), Some("intro line:\n".len()));
+    assert!(is_cut(&s, "intro line:\n".len()));
+}
+
+#[test]
+fn streaming_table_renders_complete_rows_only() {
+    let s = "| name | v |\n|---|---|\n| alpha | 1 |\n| bet";
+    let out = text(&body_lines(s, 60, &ANSI, 0)).join("\n");
+    assert!(out.contains('╭'), "drawn as a table: {out}");
+    assert!(out.contains("alpha"));
+    assert!(!out.contains("bet"), "the half row is held back: {out}");
+    assert!(!out.contains("|---|"), "no raw delimiter: {out}");
+}
+
+#[test]
+fn prose_around_a_closed_table_stays_raw() {
+    let s = format!("**intro**\n\n{TABLE}\ntail");
+    let out = text(&body_lines(&s, 60, &ANSI, 0)).join("\n");
+    assert!(out.contains("**intro**"), "prose is raw while streaming");
+    assert!(out.contains('╰'));
+    assert!(out.ends_with("tail"));
+}
+
+#[test]
+fn trimming_keeps_the_header_and_newest_row() {
+    let mut s = String::from("| col | val |\n|---|---|\n");
+    for i in 0..20 {
+        s.push_str(&format!("| r{i:02} | {i} |\n"));
+    }
+    let full = body_lines(&s, 60, &ANSI, 0).len();
+    let trimmed = text(&body_lines(&s, 60, &ANSI, 10));
+    assert!(trimmed.len() <= full - 10, "{} vs {full}", trimmed.len());
+    let joined = trimmed.join("\n");
+    assert!(joined.contains("col"), "header stays: {joined}");
+    assert!(joined.contains("r19"), "newest row stays");
+    assert!(!joined.contains("r00"), "oldest row elided");
+    assert!(joined.contains("earlier rows"), "marker shown");
+}
+
+#[test]
+fn trimming_never_drops_the_last_row() {
+    let s = "| a |\n|---|\n| only |\n";
+    let out = text(&body_lines(s, 60, &ANSI, 50)).join("\n");
+    assert!(out.contains("only"));
+    assert!(!out.contains("earlier rows"));
+}
+
+#[test]
+fn a_row_with_extra_cells_ends_the_table() {
+    let s = "| a | b |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |glued words\n";
+    let t = table_spans(s)[0];
+    assert!(t.closed);
+    assert_eq!(&s[t.end..], "| 3 | 4 |glued words\n");
+}
+
+#[test]
+fn another_marker_inside_a_fence_does_not_close_it() {
+    // Review on #2743: a `~~~` line inside a backtick fence toggled the old
+    // detector out of code, so the table pasted after it was "confirmed".
+    for s in [
+        format!("```\n~~~\n{TABLE}```\n"),
+        format!("~~~\n```\n{TABLE}~~~\n"),
+        format!("````\n```\n{TABLE}````\n"),
+    ] {
+        assert!(table_spans(&s).is_empty(), "table inside a fence:\n{s}");
+        assert!(
+            next_cut_after(&s, 0).is_none_or(|c| c == s.len()),
+            "no cut inside the fence:\n{s}"
+        );
+    }
+    // The fence really closes, and a table after it is a table.
+    let s = format!("```\n~~~\n```\n\n{TABLE}");
+    assert_eq!(table_spans(&s).len(), 1);
+}
+
+#[test]
+fn an_undecided_pipe_row_is_held_out_of_a_raw_commit() {
+    let head = "prose a\nprose b\n";
+    let hdr = "| a | b |\n";
+    // Next line not here yet, or still arriving: hold the header back.
+    for tail in ["", "|---", "| no"] {
+        let s = format!("{head}{hdr}{tail}");
+        let end = head.len() + hdr.len();
+        assert_eq!(stable_raw_end(&s, end), head.len(), "tail {tail:?}");
+    }
+    // Delimiter arrived: still held (the table spill takes it from here).
+    let s = format!("{head}{hdr}|---|---|\n");
+    assert_eq!(stable_raw_end(&s, head.len() + hdr.len()), head.len());
+    // Next line is complete prose: the pipe row was prose, commit it.
+    let s = format!("{head}{hdr}more prose\n");
+    let end = head.len() + hdr.len();
+    assert_eq!(stable_raw_end(&s, end), end);
+    // Not a pipe row, or inside a fence: nothing to hold.
+    assert_eq!(stable_raw_end(head, head.len()), head.len());
+    let s = format!("```\n{hdr}");
+    assert_eq!(stable_raw_end(&s, s.len()), s.len());
+}
