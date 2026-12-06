@@ -1,17 +1,7 @@
+use super::test_support::{answer_human, req, request_ids};
 use super::*;
 use mur_common::channel::ChannelActor;
 use tempfile::TempDir;
-
-fn req(tier: RiskTier) -> ActionRequest {
-    ActionRequest {
-        tier,
-        tool_name: "bash".into(),
-        tool_input: serde_json::json!({ "cmd": "echo hi" }),
-        step_or_call_id: "s0".into(),
-        agent_id: "mur".into(),
-        summary: "echo".into(),
-    }
-}
 
 #[tokio::test]
 async fn read_tier_runs_unattended() {
@@ -425,57 +415,6 @@ async fn an_agent_cannot_approve_its_own_gated_action() {
 
 // ── Defer / durable-approval behaviour (unattended HITL, P0) ────────────
 
-/// Read back the ids of every HitlRequest in a channel, oldest first.
-fn pending_request_ids(home: &Path, ch: &str) -> Vec<String> {
-    let svc = ChannelService::open(home).unwrap();
-    svc.load_events(ch)
-        .unwrap()
-        .iter()
-        .filter(|e| e.kind == EventKind::HitlRequest)
-        .filter_map(|e| serde_json::from_value::<HitlRequest>(e.payload.clone()).ok())
-        .map(|r| r.hitl_id)
-        .collect()
-}
-
-/// Answer a parked request the way `mur channel approve` does: echo the
-/// request's own `action_hash` so the pin re-verify passes.
-/// Answer a parked request the way `mur channel approve` does — SIGNED by
-/// the router (`append_as_writer`), not through a bare
-/// `ChannelService::append`. Under `MUR_CHANNEL_REQUIRE_SIG=1` the gate
-/// drops an unsigned `HitlResponse`, so an unsigned fixture here would be
-/// answering on a path no real approval ever takes. Callers must have
-/// planted a router identity (`plant_router_identity`) in `home`.
-fn answer(home: &Path, ch: &str, hitl_id: &str, allow: bool) {
-    let svc = ChannelService::open(home).unwrap();
-    let req: HitlRequest = svc
-        .load_events(ch)
-        .unwrap()
-        .iter()
-        .filter(|e| e.kind == EventKind::HitlRequest)
-        .filter_map(|e| serde_json::from_value::<HitlRequest>(e.payload.clone()).ok())
-        .find(|r| r.hitl_id == hitl_id)
-        .expect("request exists");
-    let resp = HitlResponse {
-        hitl_id: req.hitl_id,
-        action_hash: req.action_hash,
-        allow,
-        reason: "test".into(),
-        surface: "cli".into(),
-        issued_at: Some(chrono::Utc::now()),
-        label: None,
-    };
-    crate::channel_writer::append_as_writer(
-        &svc,
-        home,
-        ch,
-        crate::channel_writer::Authorship::local_human(),
-        EventKind::HitlResponse,
-        serde_json::to_value(&resp).unwrap(),
-        None,
-    )
-    .unwrap();
-}
-
 /// Unattended, an unanswered gate must park immediately — not spend the
 /// wait window discovering that nobody is watching. Elapsed time is the
 /// assertion: the old path would sit here for the full 300 s timeout.
@@ -516,7 +455,7 @@ async fn defer_parks_immediately_instead_of_waiting() {
         "must not wait out the gate timeout: {:?}",
         t0.elapsed()
     );
-    assert_eq!(pending_request_ids(tmp.path(), &ch.id).len(), 1);
+    assert_eq!(request_ids(tmp.path(), &ch.id).len(), 1);
 }
 
 /// The point of the whole feature: an approval given AFTER the run gave up
@@ -549,8 +488,8 @@ async fn approval_from_an_earlier_run_releases_a_later_one() {
     assert!(first.deferred);
 
     // A human answers hours later, from any surface.
-    let id = pending_request_ids(tmp.path(), &ch.id).pop().unwrap();
-    answer(tmp.path(), &ch.id, &id, true);
+    let id = request_ids(tmp.path(), &ch.id).pop().unwrap();
+    answer_human(tmp.path(), &ch.id, &id, true);
 
     let second = gate(
         tmp.path(),
@@ -600,8 +539,8 @@ async fn denial_persists_and_is_not_re_asked() {
     )
     .await
     .unwrap();
-    let id = pending_request_ids(tmp.path(), &ch.id).pop().unwrap();
-    answer(tmp.path(), &ch.id, &id, false);
+    let id = request_ids(tmp.path(), &ch.id).pop().unwrap();
+    answer_human(tmp.path(), &ch.id, &id, false);
 
     let d = gate(
         tmp.path(),
@@ -619,7 +558,7 @@ async fn denial_persists_and_is_not_re_asked() {
     .unwrap();
     assert!(!d.allow && !d.deferred, "denied, and not asked again");
     assert_eq!(
-        pending_request_ids(tmp.path(), &ch.id).len(),
+        request_ids(tmp.path(), &ch.id).len(),
         1,
         "no second request written"
     );
@@ -655,7 +594,7 @@ async fn repeated_defers_reuse_the_parked_request() {
         assert!(d.deferred);
     }
     assert_eq!(
-        pending_request_ids(tmp.path(), &ch.id).len(),
+        request_ids(tmp.path(), &ch.id).len(),
         1,
         "three iterations, one question"
     );
@@ -690,8 +629,8 @@ async fn an_approval_does_not_carry_to_a_different_action() {
     )
     .await
     .unwrap();
-    let id = pending_request_ids(tmp.path(), &ch.id).pop().unwrap();
-    answer(tmp.path(), &ch.id, &id, true);
+    let id = request_ids(tmp.path(), &ch.id).pop().unwrap();
+    answer_human(tmp.path(), &ch.id, &id, true);
 
     let mut other = req(RiskTier::Destructive);
     other.tool_input = serde_json::json!({ "cmd": "rm -rf /" });
@@ -746,8 +685,8 @@ async fn deny_mode_outranks_an_existing_approval() {
     )
     .await
     .unwrap();
-    let id = pending_request_ids(tmp.path(), &ch.id).pop().unwrap();
-    answer(tmp.path(), &ch.id, &id, true);
+    let id = request_ids(tmp.path(), &ch.id).pop().unwrap();
+    answer_human(tmp.path(), &ch.id, &id, true);
 
     // Same action, now under `deny`.
     let d = gate(
@@ -767,7 +706,7 @@ async fn deny_mode_outranks_an_existing_approval() {
     assert!(!d.allow, "policy floor must outrank a prior approval");
     assert!(!d.deferred, "deny is a verdict, not a parked question");
     assert_eq!(
-        pending_request_ids(tmp.path(), &ch.id).len(),
+        request_ids(tmp.path(), &ch.id).len(),
         1,
         "deny must not write a request nobody can answer"
     );
@@ -800,141 +739,4 @@ async fn deny_mode_outranks_yes() {
     .await
     .unwrap();
     assert!(!d.allow, "a floor that --yes can lift is not a floor");
-}
-
-// ── Standing tier grants (P1b) ────────────────────────────────────────
-
-fn write_policy(grant: bool) -> GatePolicy {
-    GatePolicy {
-        yes: false,
-        unanswered: Unanswered::Defer,
-        auto_approve_tiers: if grant {
-            vec![RiskTier::Write]
-        } else {
-            Vec::new()
-        },
-    }
-}
-
-/// A granted tier runs without a human — but the run must stay answerable:
-/// the auto-approval is recorded on the channel as a request+response pair,
-/// so "what did this unattended run do without asking me?" has an answer.
-#[tokio::test]
-async fn granted_write_tier_runs_and_is_audited() {
-    let tmp = TempDir::new().unwrap();
-    crate::channel_writer::plant_writer_identity(tmp.path());
-    let svc = ChannelService::open(tmp.path()).unwrap();
-    let ch = svc
-        .create_for_workflow("g", mur_channel::service::ChannelOwner::Legacy)
-        .unwrap();
-    drop(svc);
-
-    let mut r = req(RiskTier::Write);
-    r.tool_input = serde_json::json!({ "cmd": "touch ./x" });
-    let d = gate(
-        tmp.path(),
-        &ch.id,
-        &r,
-        &write_policy(true),
-        None,
-        Some("run-1"),
-    )
-    .await
-    .unwrap();
-    assert!(d.allow, "granted tier must not ask: {d:?}");
-    assert!(!d.deferred);
-
-    let svc = ChannelService::open(tmp.path()).unwrap();
-    let responses: Vec<HitlResponse> = svc
-        .load_events(&ch.id)
-        .unwrap()
-        .iter()
-        .filter(|e| e.kind == EventKind::HitlResponse)
-        .filter_map(|e| serde_json::from_value(e.payload.clone()).ok())
-        .collect();
-    assert_eq!(
-        responses.len(),
-        1,
-        "the auto-approval must be on the channel"
-    );
-    assert!(responses[0].allow);
-    assert!(
-        responses[0].reason.contains("pre-approved"),
-        "reason must say WHERE the authority came from: {:?}",
-        responses[0].reason
-    );
-}
-
-/// A human's explicit "no" to THIS action outranks a standing grant for its
-/// tier — a decision someone actually made beats a blanket one made in
-/// advance.
-#[tokio::test]
-async fn a_human_denial_outranks_a_tier_grant() {
-    let tmp = TempDir::new().unwrap();
-    let _router = plant_router_identity(tmp.path());
-    let svc = ChannelService::open(tmp.path()).unwrap();
-    let ch = svc
-        .create_for_workflow("g", mur_channel::service::ChannelOwner::Legacy)
-        .unwrap();
-    drop(svc);
-
-    // Ask under a no-grant policy, and get denied.
-    gate(
-        tmp.path(),
-        &ch.id,
-        &req(RiskTier::Write),
-        &write_policy(false),
-        None,
-        Some("run-1"),
-    )
-    .await
-    .unwrap();
-    let id = pending_request_ids(tmp.path(), &ch.id).pop().unwrap();
-    answer(tmp.path(), &ch.id, &id, false);
-
-    // Same action, now under a write grant.
-    let d = gate(
-        tmp.path(),
-        &ch.id,
-        &req(RiskTier::Write),
-        &write_policy(true),
-        None,
-        Some("run-2"),
-    )
-    .await
-    .unwrap();
-    assert!(!d.allow, "the human said no; the grant must not override");
-}
-
-/// The ceiling is enforced inside the gate too, so a hand-edited
-/// fleet.yaml that skipped validation still cannot grant `destructive`.
-#[tokio::test]
-async fn an_ungrantable_tier_is_ignored_even_if_listed() {
-    let tmp = TempDir::new().unwrap();
-    crate::channel_writer::plant_writer_identity(tmp.path());
-    let svc = ChannelService::open(tmp.path()).unwrap();
-    let ch = svc
-        .create_for_workflow("g", mur_channel::service::ChannelOwner::Legacy)
-        .unwrap();
-    drop(svc);
-
-    let policy = GatePolicy {
-        yes: false,
-        unanswered: Unanswered::Defer,
-        auto_approve_tiers: vec![RiskTier::Destructive],
-    };
-    let d = gate(
-        tmp.path(),
-        &ch.id,
-        &req(RiskTier::Destructive),
-        &policy,
-        None,
-        Some("run-1"),
-    )
-    .await
-    .unwrap();
-    assert!(
-        d.deferred && !d.allow,
-        "destructive must still wait for a person, not honor the config line"
-    );
 }

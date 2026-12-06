@@ -7,40 +7,11 @@
 //! action than its request names, answers a request that was re-issued under
 //! the same `hitl_id`, or lands after its request expired.
 
+use super::test_support::{
+    ago, append_router, destructive_cmd as action, hash_of, setup, unattended,
+};
 use super::*;
 use mur_common::channel::ChannelActor;
-use tempfile::TempDir;
-
-fn action(cmd: &str) -> ActionRequest {
-    ActionRequest {
-        tier: RiskTier::Destructive,
-        tool_name: "bash".into(),
-        tool_input: serde_json::json!({ "cmd": cmd }),
-        step_or_call_id: "s0".into(),
-        agent_id: "mur".into(),
-        summary: cmd.into(),
-    }
-}
-
-/// Nobody is watching: park and report blocked.
-fn unattended() -> GatePolicy {
-    GatePolicy {
-        yes: false,
-        unanswered: Unanswered::Defer,
-        auto_approve_tiers: vec![],
-    }
-}
-
-/// A home with a router identity and one workflow channel.
-fn setup() -> (TempDir, String) {
-    let tmp = TempDir::new().unwrap();
-    crate::channel_writer::plant_writer_identity(tmp.path());
-    let ch = ChannelService::open(tmp.path())
-        .unwrap()
-        .create_for_workflow("g", mur_channel::service::ChannelOwner::Legacy)
-        .unwrap();
-    (tmp, ch.id)
-}
 
 /// Run the gate unattended for `a` and return the parked request's
 /// `(hitl_id, action_hash)`.
@@ -48,30 +19,6 @@ async fn park(home: &Path, ch: &str, a: &ActionRequest) -> (String, String) {
     let d = gate(home, ch, a, &unattended(), None, None).await.unwrap();
     assert!(!d.allow && d.deferred, "precondition: parked: {d:?}");
     (d.hitl_id.expect("parked id"), d.action_hash)
-}
-
-/// Append a router-signed event, as the router would.
-fn append_router(
-    home: &Path,
-    ch: &str,
-    actor: ChannelActor,
-    kind: EventKind,
-    payload: serde_json::Value,
-) {
-    let svc = ChannelService::open(home).unwrap();
-    crate::channel_writer::append_as_writer(
-        &svc,
-        home,
-        ch,
-        crate::channel_writer::Authorship::out_of_role(
-            crate::channel_writer::Signer::ControlPlane,
-            actor,
-        ),
-        kind,
-        payload,
-        None,
-    )
-    .unwrap();
 }
 
 /// The human approves `hitl_id` for `hash` — router-signed, `Human` actor.
@@ -170,21 +117,6 @@ fn rewrite_ts(home: &Path, ch: &str, to: chrono::DateTime<chrono::Utc>) {
         out.push('\n');
     }
     std::fs::write(&path, out).unwrap();
-}
-
-fn ago(d: chrono::Duration) -> chrono::DateTime<chrono::Utc> {
-    chrono::Utc::now() - d
-}
-
-/// The `action_hash` the gate computes for `a` on `ch`.
-fn hash_of(ch: &str, a: &ActionRequest) -> String {
-    action_hash(
-        &a.tool_name,
-        &a.tool_input,
-        ch,
-        &a.step_or_call_id,
-        &a.agent_id,
-    )
 }
 
 fn ttl() -> chrono::Duration {
