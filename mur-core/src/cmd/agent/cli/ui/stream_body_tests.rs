@@ -167,3 +167,63 @@ fn an_undecided_pipe_row_is_held_out_of_a_raw_commit() {
     let s = format!("```\n{hdr}");
     assert_eq!(stable_raw_end(&s, s.len()), s.len());
 }
+
+#[test]
+fn atx_heading_rule() {
+    // (line, heading?)
+    let cases = [
+        ("# h\n", true),
+        ("###### h\n", true),
+        ("#\n", true),
+        ("##", true),
+        ("#\th\n", true),
+        ("   ## h\n", true),
+        ("    ## h\n", false),
+        ("####### h\n", false),
+        ("#hashtag\n", false),
+        ("#123 is the issue\n", false),
+        ("x # y\n", false),
+    ];
+    for (line, want) in cases {
+        assert_eq!(is_atx_heading(line), want, "{line:?}");
+    }
+}
+
+#[test]
+fn a_hashtag_row_does_not_end_a_table() {
+    // Issue #2751: `#hashtag` is text, so GFM keeps it in the table as a row.
+    let s = format!("{TABLE}#hashtag\n| 5 | 6 |\n");
+    let t = table_spans(&s);
+    assert_eq!(t.len(), 1);
+    assert!(!t[0].closed, "a hashtag line must not close the table");
+    assert_eq!(t[0].rows_end, s.len());
+}
+
+/// Byte offset where pulldown-cmark (the renderer's parser) ends the first table.
+fn pulldown_table_end(text: &str) -> Option<usize> {
+    use pulldown_cmark::{Event, Options, Parser, Tag};
+    Parser::new_ext(text, Options::all())
+        .into_offset_iter()
+        .find_map(|(ev, r)| matches!(ev, Event::Start(Tag::Table(_))).then_some(r.end))
+}
+
+#[test]
+fn table_end_agrees_with_pulldown_cmark_around_hashes() {
+    for next in [
+        "## next\n",
+        "# h\n",
+        "#hashtag\n",
+        "#123 done\n",
+        "####### seven\n",
+    ] {
+        let s = format!("{TABLE}{next}\ntail\n");
+        let ours = table_spans(&s)[0];
+        let theirs = pulldown_table_end(&s).expect("pulldown sees a table");
+        let ours_end = if is_atx_heading(next) {
+            ours.end
+        } else {
+            ours.rows_end
+        };
+        assert_eq!(ours_end, theirs, "table end differs before {next:?}");
+    }
+}
