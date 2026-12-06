@@ -313,8 +313,9 @@ async fn elicit(
 }
 
 /// Params for `tool/hitl_respond`. The shim relays an MCP client's elicitation
-/// answer, so it names the `mcp` human surface (spec §7, D1); a missing
-/// surface would be recorded as `unknown` and never replayed.
+/// answer under the `mcp` surface. That surface is not human (#2638): the
+/// answer still decides this one waiting call, but it is never remembered,
+/// never replays for the TTL, and never settles a parked gate.
 fn respond_params(hitl_id: &str, allow: bool) -> Value {
     json!({ "hitl_id": hitl_id, "allow": allow, "surface": mur_common::hitl::surface::MCP_SURFACE })
 }

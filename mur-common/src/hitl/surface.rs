@@ -5,9 +5,14 @@
 //! remembering to add it. `auto` (a CLI session lane) and `unknown` (a writer
 //! that named no surface) are not human.
 
-/// Surfaces where a person pressed the key. `mcp` = an MCP client's
-/// elicitation answer relayed by the shim.
-pub const HUMAN_SURFACES: &[&str] = &[CLI_SURFACE, HUB_SURFACE, IOS_SURFACE, MCP_SURFACE];
+/// Surfaces where a person pressed the key.
+///
+/// `mcp` is deliberately absent (#2638): an MCP client's elicitation answer
+/// cannot be shown to come from a person. A headless backend (`claude -p`)
+/// answers `cancel` without asking anyone, and nothing stops another client
+/// from auto-accepting. So an `mcp` answer is recorded but never settles the
+/// gate, is never remembered, and never replays.
+pub const HUMAN_SURFACES: &[&str] = &[CLI_SURFACE, HUB_SURFACE, IOS_SURFACE];
 
 /// The surface tests write. Accepted only where the caller opts in under
 /// its own `#[cfg(test)]`: `cfg(test)` here would apply to this crate's
@@ -25,7 +30,8 @@ pub const HUB_SURFACE: &str = "hub";
 /// A terminal: murmur, `mur agent hitl`, `mur channel`, a review session.
 pub const CLI_SURFACE: &str = "cli";
 
-/// An MCP client's elicitation answer, relayed by the runtime's shim.
+/// An MCP client's elicitation answer, relayed by the runtime's shim. Not a
+/// human surface: see [`HUMAN_SURFACES`].
 pub const MCP_SURFACE: &str = "mcp";
 
 /// The iOS companion app, when a person approved or rejected on the phone.
@@ -81,18 +87,18 @@ mod tests {
 
     #[test]
     fn human_surfaces_are_an_allowlist() {
-        for s in ["cli", "hub", "ios", "mcp"] {
+        for s in ["cli", "hub", "ios"] {
             assert!(is_human_surface(s), "{s}");
         }
         for s in [
-            "reviewer", "shadow", "auto", "policy", "unknown", "", "CLI", "test",
+            "reviewer", "shadow", "auto", "policy", "unknown", "", "CLI", "test", "mcp",
         ] {
             assert!(!is_human_surface(s), "{s}");
         }
         assert!(!is_human_surface(AUTO_SURFACE));
         assert!(is_human_surface(HUB_SURFACE));
         assert!(is_human_surface(CLI_SURFACE));
-        assert!(is_human_surface(MCP_SURFACE));
+        assert!(!is_human_surface(MCP_SURFACE));
         assert!(is_human_surface(IOS_SURFACE));
         assert!(!is_human_surface(POLICY_SURFACE));
         assert!(!is_human_surface(UNKNOWN_SURFACE));
@@ -117,7 +123,7 @@ mod tests {
             ("cli", false, true, false),
             ("hub", false, true, false),
             ("ios", false, true, false),
-            ("mcp", false, true, false),
+            ("mcp", false, false, false),
             ("auto", true, false, false),
             ("policy", true, false, false),
             ("reviewer", false, false, false),
