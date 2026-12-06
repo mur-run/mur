@@ -27,7 +27,7 @@ pub(super) fn indent_line(mut line: Line<'static>) -> Line<'static> {
 /// only `Wrap` broke mixed CJK prose far short of the edge. Each row now fits
 /// the pane, so the paint-time wrap never fires and measured rows equal
 /// painted rows.
-fn indent_wrapped(line: Line<'static>, cols: usize) -> Vec<Line<'static>> {
+pub(super) fn indent_wrapped(line: Line<'static>, cols: usize) -> Vec<Line<'static>> {
     if line.width() == 0 {
         return vec![line];
     }
@@ -154,16 +154,7 @@ pub(super) fn agent_body_lines(
 ) -> Vec<Line<'static>> {
     let cols = markdown::body_cols(width, theme.inner_padding);
     if streaming {
-        let mut body = raw_body_lines(text, cols);
-        // Trailing spinner so the user sees liveness.
-        let spin = SPINNER[spinner % SPINNER.len()];
-        match body.last_mut() {
-            Some(last) => last
-                .spans
-                .push(Span::styled(format!(" {spin}"), theme.accent)),
-            None => body.push(Line::styled(spin.to_string(), theme.accent)),
-        }
-        body
+        streaming_body_lines(text, spinner, theme, width, 0)
     } else if let Some(cached) = cached {
         // Finished reply: reuse the markdown rendered once at finish time.
         cached
@@ -178,6 +169,28 @@ pub(super) fn agent_body_lines(
             .flat_map(|l| indent_wrapped(l, cols))
             .collect()
     }
+}
+
+/// Body lines of a streaming agent turn: raw text, confirmed pipe tables drawn
+/// as tables (`stream_body`), and a trailing spinner so the user sees liveness.
+/// `trim` is how many rows the band needs the last table to shed (0 = none).
+pub(super) fn streaming_body_lines(
+    text: &str,
+    spinner: usize,
+    theme: &'static crate::cmd::agent::cli::theme::Theme,
+    width: u16,
+    trim: u16,
+) -> Vec<Line<'static>> {
+    let cols = markdown::body_cols(width, theme.inner_padding);
+    let mut body = super::stream_body::body_lines(text, cols, theme, trim);
+    let spin = SPINNER[spinner % SPINNER.len()];
+    match body.last_mut() {
+        Some(last) => last
+            .spans
+            .push(Span::styled(format!(" {spin}"), theme.accent)),
+        None => body.push(Line::styled(spin.to_string(), theme.accent)),
+    }
+    body
 }
 
 /// Body lines of raw (not yet markdown-rendered) text, indented like every

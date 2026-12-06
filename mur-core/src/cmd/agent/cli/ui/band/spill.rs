@@ -182,7 +182,31 @@ pub fn flush_finished<B: Backend>(
         }
         let rest = m.text.get(skip..).unwrap_or("");
         let need = total - cap;
-        let closed = next_boundary_after(&m.text, skip).map_or(0, |b| b - skip);
+        // A table is never torn into scrollback: it reshapes as rows arrive,
+        // and a row already committed cannot be redrawn. An open table stays
+        // in the band (which pins its header and sheds its oldest rows); a
+        // closed one goes up whole and rendered, however tall — the height
+        // limit is the band's, not scrollback's.
+        if !raw && let Some(t) = super::super::stream_body::leading_table(rest) {
+            if !t.closed {
+                break;
+            }
+            let lines = spill_head(app, m, skip, theme, &rest[..t.end], width);
+            emit(terminal, lines, pad, width)?;
+            skip += t.end;
+            commit(app, skip);
+            raw = app.flushed_raw;
+            total = u32::from(live_rows(
+                app,
+                app.flushed_upto,
+                &app.messages[app.flushed_upto],
+                skip,
+                width,
+            ));
+            continue;
+        }
+        let closed =
+            super::super::stream_body::next_cut_after(&m.text, skip).map_or(0, |b| b - skip);
         // A spill sends either one whole block, rendered, or just enough of a
         // block's complete lines, raw, to clear the overflow. Whole and
         // rendered is the default — it is what keeps scrollback styled. The
@@ -218,48 +242,20 @@ pub fn flush_finished<B: Backend>(
         }
         raw = as_raw;
         let chunk = &rest[..block_end];
-        let mut lines: Vec<Line<'static>> = Vec::new();
-        if skip == 0 {
-            if app.flushed_upto > 0 {
-                // This path only ever emits an agent turn's own body, which
-                // always opens a turn, but
-                // the row itself comes from the one builder.
-                lines.push(gap_row(theme, app.messages.get(app.flushed_upto - 1), m));
-            }
-            lines.push(Line::from(Span::styled(
-                format!("● {}", app.agent_label),
-                theme.accent.add_modifier(Modifier::BOLD),
-            )));
-        }
-        // Reasoning can keep arriving after the body began spilling; commit
-        // whatever of it has not gone up yet, ahead of this block.
-        super::super::message::push_thinking(&mut lines, unflushed_thinking(app, m, skip), theme);
-        if raw {
+        let lines = if raw {
+            let mut lines = spill_head(app, m, skip, theme, "", width);
             lines.extend(raw_body_lines(
                 chunk,
                 crate::cmd::agent::cli::markdown::body_cols(width, theme.inner_padding),
             ));
+            lines
         } else {
-            lines.extend(agent_body_lines(
-                chunk,
-                false,
-                app.spinner,
-                theme,
-                None,
-                width,
-            ));
-            // The block ended at a blank line and the renderer trims its own
-            // trailing blank; put the separator back, or every paragraph a
-            // streaming reply spilled sat flush against the next.
-            lines.push(Line::default());
-        }
+            spill_head(app, m, skip, theme, chunk, width)
+        };
         emit(terminal, lines, pad, width)?;
         skip += block_end;
-        app.flushed_bytes = skip;
-        app.flushed_text = app.messages[app.flushed_upto].text[..skip].to_string();
-        app.flushed_thinking = app.messages[app.flushed_upto].thinking.len();
-        raw = !is_block_boundary(&app.messages[app.flushed_upto].text, skip);
-        app.flushed_raw = raw;
+        commit(app, skip);
+        raw = app.flushed_raw;
 
         total = u32::from(live_rows(
             app,
@@ -270,4 +266,58 @@ pub fn flush_finished<B: Backend>(
         ));
     }
     Ok(())
+}
+
+/// Lines that commit one rendered chunk of a streaming reply: the turn header
+/// when nothing of it is in scrollback yet, any reasoning not yet committed,
+/// then `chunk` rendered as markdown (none when `chunk` is empty — the raw
+/// path appends its own lines).
+fn spill_head(
+    app: &App,
+    m: &ChatMsg,
+    skip: usize,
+    theme: &'static crate::cmd::agent::cli::theme::Theme,
+    chunk: &str,
+    width: u16,
+) -> Vec<Line<'static>> {
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    if skip == 0 {
+        if app.flushed_upto > 0 {
+            // This path only ever emits an agent turn's own body, which
+            // always opens a turn, but the row itself comes from the one
+            // builder.
+            lines.push(gap_row(theme, app.messages.get(app.flushed_upto - 1), m));
+        }
+        lines.push(Line::from(Span::styled(
+            format!("● {}", app.agent_label),
+            theme.accent.add_modifier(Modifier::BOLD),
+        )));
+    }
+    // Reasoning can keep arriving after the body began spilling; commit
+    // whatever of it has not gone up yet, ahead of this block.
+    super::super::message::push_thinking(&mut lines, unflushed_thinking(app, m, skip), theme);
+    if !chunk.is_empty() {
+        lines.extend(agent_body_lines(
+            chunk,
+            false,
+            app.spinner,
+            theme,
+            None,
+            width,
+        ));
+        // The block ended at a blank line and the renderer trims its own
+        // trailing blank; put the separator back, or every paragraph a
+        // streaming reply spilled sat flush against the next.
+        lines.push(Line::default());
+    }
+    lines
+}
+
+/// Record that the streaming turn is committed up to byte `skip`.
+fn commit(app: &mut App, skip: usize) {
+    let text = &app.messages[app.flushed_upto].text;
+    app.flushed_bytes = skip;
+    app.flushed_text = text[..skip].to_string();
+    app.flushed_raw = !super::super::stream_body::is_cut(text, skip);
+    app.flushed_thinking = app.messages[app.flushed_upto].thinking.len();
 }

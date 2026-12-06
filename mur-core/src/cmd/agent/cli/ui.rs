@@ -14,6 +14,7 @@ mod live;
 mod message;
 mod rail;
 mod status;
+mod stream_body;
 #[cfg(test)]
 mod theme_paint_tests;
 

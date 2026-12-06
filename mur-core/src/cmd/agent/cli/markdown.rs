@@ -48,6 +48,17 @@ pub(crate) fn body_cols(pane_width: u16, inner_padding: u8) -> usize {
 /// the text will be painted into; prose wraps at paint time, but a table has
 /// to know its width here to decide column widths and wrap its cells.
 pub fn render(src: &str, width: usize, theme: &'static Theme) -> Text<'static> {
+    render_with_rows(src, width, theme).0
+}
+
+/// [`render`], plus the line index each table BODY row starts at (every table,
+/// in source order). The streaming band uses it to elide whole rows from a
+/// table taller than the band while keeping its header pinned.
+pub fn render_with_rows(
+    src: &str,
+    width: usize,
+    theme: &'static Theme,
+) -> (Text<'static>, Vec<usize>) {
     let mut r = Renderer {
         width: width.max(MIN_BODY_COLS),
         skin: Skin(theme),
@@ -57,7 +68,8 @@ pub fn render(src: &str, width: usize, theme: &'static Theme) -> Text<'static> {
     for ev in cjk_emphasis::fix(parser) {
         r.event(ev);
     }
-    r.finish()
+    let rows = std::mem::take(&mut r.row_marks);
+    (r.finish(), rows)
 }
 
 /// The skin a render paints with. A newtype only so `Renderer` keeps
@@ -91,6 +103,8 @@ struct Renderer {
     in_table: bool,
     table_rows: Vec<Vec<Vec<Span<'static>>>>,
     table_cur_cell: Vec<Span<'static>>,
+    /// Line index where each table body row starts (see `render_with_rows`).
+    row_marks: Vec<usize>,
 }
 
 impl Renderer {
@@ -397,6 +411,9 @@ impl Renderer {
             // the eye can track a row across a wide table without a rule
             // between every line. Row 0 is the header and never striped.
             let stripe = ri > 0 && ri % 2 == 0;
+            if ri > 0 {
+                self.row_marks.push(self.lines.len());
+            }
             for k in 0..height {
                 let mut line: Vec<Span<'static>> =
                     vec![Span::styled("│", border), Span::styled(pad.clone(), border)];

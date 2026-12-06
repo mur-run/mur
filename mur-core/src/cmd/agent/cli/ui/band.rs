@@ -35,6 +35,8 @@ mod settled_md_tests;
 #[cfg(test)]
 mod stack_tests;
 #[cfg(test)]
+mod table_hold_tests;
+#[cfg(test)]
 mod table_tail_tests;
 #[cfg(test)]
 mod tests;
@@ -206,12 +208,6 @@ pub(super) fn is_block_boundary(text: &str, at: usize) -> bool {
     at == 0 || next_boundary_after(text, at.saturating_sub(1)) == Some(at)
 }
 
-/// Lines the live band paints for one message, honoring a committed prefix on
-/// the band's head message (its committed part is already in scrollback).
-pub(super) fn push_live(lines: &mut Vec<Line<'static>>, app: &App, m: &ChatMsg, skip: usize) {
-    push_live_inner(lines, app, m, skip, false)
-}
-
 /// Lines for one message, including the gap that precedes it.
 ///
 /// One function for all three callers — the viewport, the scrollback emit, and
@@ -233,6 +229,20 @@ pub(super) fn message_block(
     skip: usize,
     measured: bool,
 ) -> Vec<Line<'static>> {
+    message_block_trimmed(app, idx, m, skip, measured, 0)
+}
+
+/// [`message_block`] with the streaming tail table shedding `trim` rows (see
+/// `stream_body::body_lines`). Only the band paint passes a non-zero `trim`;
+/// every measurement uses the full shape.
+pub(super) fn message_block_trimmed(
+    app: &App,
+    idx: usize,
+    m: &crate::cmd::agent::cli::app::ChatMsg,
+    skip: usize,
+    measured: bool,
+    trim: u16,
+) -> Vec<Line<'static>> {
     let mut lines: Vec<Line<'static>> = Vec::new();
     // Never before a continuation: `skip > 0` resumes a message whose head is
     // already committed above.
@@ -243,11 +253,7 @@ pub(super) fn message_block(
     if idx > 0 && skip == 0 && !stacked {
         lines.push(gap_row(app.theme, prev, m));
     }
-    if measured {
-        push_live_measured(&mut lines, app, m, skip);
-    } else {
-        push_live(&mut lines, app, m, skip);
-    }
+    push_live_inner(&mut lines, app, m, skip, measured, trim);
     lines
 }
 
@@ -272,24 +278,20 @@ pub(super) fn live_rows(app: &App, idx: usize, m: &ChatMsg, skip: usize, width: 
     ))
 }
 
-pub(super) fn push_live_measured(
-    lines: &mut Vec<Line<'static>>,
-    app: &App,
-    m: &ChatMsg,
-    skip: usize,
-) {
-    push_live_inner(lines, app, m, skip, true)
-}
-
+/// Lines the live band paints for one message, honoring a committed prefix on
+/// the band's head message (its committed part is already in scrollback).
+/// `as_settled` measures a streaming turn as the markdown it settles into.
 pub(super) fn push_live_inner(
     lines: &mut Vec<Line<'static>>,
     app: &App,
     m: &ChatMsg,
     skip: usize,
     as_settled: bool,
+    trim: u16,
 ) {
     let streaming_agent = m.streaming && m.role == Role::Agent && m.step.is_none();
-    if skip == 0 && !(as_settled && streaming_agent) {
+    let trimming = trim > 0 && streaming_agent && !as_settled;
+    if skip == 0 && !(as_settled && streaming_agent) && !trimming {
         push_message(
             lines,
             m,
@@ -302,7 +304,8 @@ pub(super) fn push_live_inner(
         return;
     }
     if skip == 0 {
-        // Measuring a streaming turn: header + reasoning, then the settled body.
+        // Measuring a streaming turn (or painting one whose tail table must
+        // shed rows): header + reasoning, then the body.
         push_agent_header(lines, m, app.spinner, app.theme, &app.agent_label);
     }
     // Continuation of a partially-committed agent turn: no header; only the
@@ -314,12 +317,23 @@ pub(super) fn push_live_inner(
         // Its head went up as raw lines from mid-block; rendering the rest of
         // THAT block as markdown would open it with a torn table. Only the
         // torn block stays raw — every block after it renders (#1649).
-        let torn = next_boundary_after(&m.text, skip).map_or(rest.len(), |b| b - skip);
+        let torn =
+            super::stream_body::next_cut_after(&m.text, skip).map_or(rest.len(), |b| b - skip);
         lines.extend(raw_body_lines(&rest[..torn], app.body_cols()));
         rest = &rest[torn..];
         if rest.trim().is_empty() {
             return;
         }
+    }
+    if trimming {
+        lines.extend(super::message::streaming_body_lines(
+            rest,
+            app.spinner,
+            app.theme,
+            app.width,
+            trim,
+        ));
+        return;
     }
     lines.extend(agent_body_lines(
         rest,
@@ -517,15 +531,29 @@ pub(super) fn render_transcript(f: &mut Frame, app: &mut App, area: Rect) {
     // The head message may be partially committed to scrollback already (a
     // streaming reply spills complete blocks); paint only what follows.
     let skip = effective_skip(app);
-    let mut lines: Vec<Line> = welcome_head::lines(app, start < app.messages.len());
-    for (n, m) in app.messages[start..].iter().enumerate() {
-        lines.extend(message_block(
-            app,
-            start + n,
-            m,
-            if n == 0 { skip } else { 0 },
-            false,
-        ));
+    let build = |trim: u16| {
+        let mut lines: Vec<Line> = welcome_head::lines(app, start < app.messages.len());
+        let last = app.messages.len().saturating_sub(1);
+        for (n, m) in app.messages[start..].iter().enumerate() {
+            lines.extend(message_block_trimmed(
+                app,
+                start + n,
+                m,
+                if n == 0 { skip } else { 0 },
+                false,
+                if start + n == last { trim } else { 0 },
+            ));
+        }
+        lines
+    };
+    let mut lines = build(0);
+    // A table still streaming cannot go to scrollback (it would land torn),
+    // so when it outgrows the band, shed its oldest body rows instead and keep
+    // the header on screen — never "↑ N more" hiding the column names. Only
+    // while following the tail: an operator paging up wants the full rows.
+    let overflow = band_rows(theme, lines.clone(), area.width).saturating_sub(inner.height);
+    if overflow > 0 && app.scroll_back == 0 {
+        lines = build(overflow);
     }
 
     // Same wrapped-row accounting as before (`line_count`, not `lines.len()`).
