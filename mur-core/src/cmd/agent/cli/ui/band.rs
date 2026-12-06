@@ -37,6 +37,8 @@ mod stack_tests;
 #[cfg(test)]
 mod table_hold_tests;
 #[cfg(test)]
+mod table_stream_tests;
+#[cfg(test)]
 mod table_tail_tests;
 #[cfg(test)]
 mod tests;
@@ -311,7 +313,8 @@ pub(super) fn push_live_inner(
     super::message::push_thinking(lines, unflushed_thinking(app, m, skip), app.theme);
     let rest = m.text.get(skip..).unwrap_or("");
     let mut rest = rest;
-    if skip > 0 && app.flushed_raw && (!m.streaming || as_settled) {
+    let latched = app.flushed_raw && !super::stream_body::is_cut(&m.text, skip);
+    if skip > 0 && latched && (!m.streaming || as_settled) {
         // Its head went up as raw lines from mid-block; rendering the rest of
         // THAT block as markdown would open it with a torn table. Only the
         // torn block stays raw — every block after it renders (#1649).

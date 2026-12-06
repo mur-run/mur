@@ -144,3 +144,26 @@ fn another_marker_inside_a_fence_does_not_close_it() {
     let s = format!("```\n~~~\n```\n\n{TABLE}");
     assert_eq!(table_spans(&s).len(), 1);
 }
+
+#[test]
+fn an_undecided_pipe_row_is_held_out_of_a_raw_commit() {
+    let head = "prose a\nprose b\n";
+    let hdr = "| a | b |\n";
+    // Next line not here yet, or still arriving: hold the header back.
+    for tail in ["", "|---", "| no"] {
+        let s = format!("{head}{hdr}{tail}");
+        let end = head.len() + hdr.len();
+        assert_eq!(stable_raw_end(&s, end), head.len(), "tail {tail:?}");
+    }
+    // Delimiter arrived: still held (the table spill takes it from here).
+    let s = format!("{head}{hdr}|---|---|\n");
+    assert_eq!(stable_raw_end(&s, head.len() + hdr.len()), head.len());
+    // Next line is complete prose: the pipe row was prose, commit it.
+    let s = format!("{head}{hdr}more prose\n");
+    let end = head.len() + hdr.len();
+    assert_eq!(stable_raw_end(&s, end), end);
+    // Not a pipe row, or inside a fence: nothing to hold.
+    assert_eq!(stable_raw_end(head, head.len()), head.len());
+    let s = format!("```\n{hdr}");
+    assert_eq!(stable_raw_end(&s, s.len()), s.len());
+}

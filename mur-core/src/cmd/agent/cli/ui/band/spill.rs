@@ -171,7 +171,7 @@ pub fn flush_finished<B: Backend>(
     // raw: rendered as markdown from mid-table it would open with a torn
     // table. Once a spill reaches a real boundary again the latch clears, so
     // later headings and tables go up rendered (#1649).
-    let mut raw = app.flushed_raw;
+    let mut raw = raw_latch(app, skip);
     while total > cap {
         let Some(m) = app.messages.get(app.flushed_upto) else {
             break;
@@ -236,6 +236,12 @@ pub fn flush_finished<B: Backend>(
             } else {
                 (raw_lines_for(theme, &rest[..closed], need, width), true)
             }
+        };
+        // A raw commit never ends on a pipe row whose fate is undecided.
+        let block_end = if as_raw && block_end > 0 {
+            super::super::stream_body::stable_raw_end(&m.text, skip + block_end) - skip
+        } else {
+            block_end
         };
         if block_end == 0 {
             break;
@@ -311,6 +317,21 @@ fn spill_head(
         lines.push(Line::default());
     }
     lines
+}
+
+/// Whether the committed prefix (up to `skip`) still ends mid-block.
+///
+/// The latch is recomputed against the current text rather than trusted: a
+/// raw commit can stop on the line before a pipe row whose delimiter had not
+/// arrived (see `stable_raw_end`). Once it arrives, `skip` is the head of a
+/// confirmed table — a clean cut — and the table must go up rendered, not as
+/// the "rest of a torn block".
+fn raw_latch(app: &App, skip: usize) -> bool {
+    app.flushed_raw
+        && app
+            .messages
+            .get(app.flushed_upto)
+            .is_none_or(|m| !super::super::stream_body::is_cut(&m.text, skip))
 }
 
 /// Record that the streaming turn is committed up to byte `skip`.

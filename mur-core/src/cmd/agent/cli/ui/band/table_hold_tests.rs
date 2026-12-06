@@ -22,7 +22,7 @@ fn reply(rows: usize) -> String {
     s
 }
 
-fn rows_of(buf: &ratatui::buffer::Buffer) -> Vec<String> {
+pub(super) fn rows_of(buf: &ratatui::buffer::Buffer) -> Vec<String> {
     let w = usize::from(buf.area.width).max(1);
     buf.content
         .chunks(w)
@@ -43,18 +43,18 @@ fn rows_of(buf: &ratatui::buffer::Buffer) -> Vec<String> {
         .collect()
 }
 
-struct Run {
-    term: Terminal<TestBackend>,
-    app: App,
+pub(super) struct Run {
+    pub(super) term: Terminal<TestBackend>,
+    pub(super) app: App,
     vh: u16,
 }
 
 impl Run {
-    fn new(cols: u16, vh: u16) -> Self {
+    pub(super) fn new(cols: u16, vh: u16) -> Self {
         Self::with_rows(cols, vh, ROWS)
     }
 
-    fn with_rows(cols: u16, vh: u16, rows: u16) -> Self {
+    pub(super) fn with_rows(cols: u16, vh: u16, rows: u16) -> Self {
         let mut app = App::test_fixture();
         app.render_mode = RenderMode::Inline;
         app.width = cols;
@@ -69,12 +69,12 @@ impl Run {
         Run { term, app, vh }
     }
 
-    fn tick(&mut self) {
+    pub(super) fn tick(&mut self) {
         flush_finished(&mut self.term, &mut self.app, self.vh).unwrap();
         self.term.draw(|f| render(f, &mut self.app)).unwrap();
     }
 
-    fn stream(&mut self, text: &str, chunk: usize) {
+    pub(super) fn stream(&mut self, text: &str, chunk: usize) {
         let chars: Vec<char> = text.chars().collect();
         for c in chars.chunks(chunk) {
             self.app.append_delta(&c.iter().collect::<String>(), false);
@@ -82,11 +82,11 @@ impl Run {
         }
     }
 
-    fn scrollback(&self) -> Vec<String> {
+    pub(super) fn scrollback(&self) -> Vec<String> {
         rows_of(self.term.backend().scrollback())
     }
 
-    fn screen(&self) -> Vec<String> {
+    pub(super) fn screen(&self) -> Vec<String> {
         rows_of(self.term.backend().buffer())
     }
 }

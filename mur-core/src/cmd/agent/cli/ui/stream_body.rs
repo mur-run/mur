@@ -163,6 +163,40 @@ pub(super) fn is_cut(text: &str, at: usize) -> bool {
     is_block_boundary(text, at) || table_cuts(text).any(|c| c == at)
 }
 
+/// `end` pulled back to the start of its last line when that line could still
+/// turn out to be a table header: a pipe row outside a fence whose next line
+/// has not arrived yet (or is the delimiter that confirms it). Used by every
+/// path that commits a streaming reply's lines raw.
+///
+/// Whether `| a | b |` is a header or prose is only decided by the NEXT line.
+/// Committed raw before that, the header sat in scrollback, which cannot be
+/// redrawn — and because the commit landed mid-block, the rest of the block,
+/// table included, was latched raw too (review on #2743). Holding the one line
+/// back costs at most one line of band height, and only until the next line
+/// completes: then it is either a table (rendered whole) or prose (committed).
+///
+/// `text` is the whole reply, so fence state is walked from its start; `end`
+/// must sit on a line start (every raw path cuts after a newline).
+pub(super) fn stable_raw_end(text: &str, end: usize) -> usize {
+    let mut fence = FenceState::default();
+    let mut last: Option<(usize, &str, bool)> = None;
+    let mut at = 0usize;
+    for line in text[..end].split_inclusive('\n') {
+        let fenced = fence.step(line) || fence.inside();
+        last = Some((at, line, fenced));
+        at += line.len();
+    }
+    let Some((start, line, fenced)) = last else {
+        return end;
+    };
+    let Some(cells) = pipe_cells(line).filter(|_| !fenced) else {
+        return end;
+    };
+    let next = text[end..].split_inclusive('\n').next().unwrap_or("");
+    let decided_prose = next.ends_with('\n') && !is_delimiter_row(next, cells.len());
+    if decided_prose { end } else { start }
+}
+
 /// Whether `rest` opens with a confirmed table, and that table's span.
 pub(super) fn leading_table(rest: &str) -> Option<TableSpan> {
     table_spans(rest).into_iter().find(|t| t.start == 0)
