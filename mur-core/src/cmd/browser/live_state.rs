@@ -16,7 +16,7 @@
 //! accepts; a cookie collision between them refuses the launch.
 
 use anyhow::{Context, Result};
-use mur_browser::{abandon, paths, pending, state::KeychainStateKeyStore};
+use mur_browser::{abandon, paths, pending, state::StateKeyStore};
 use std::path::Path;
 use std::time::Instant;
 
@@ -46,7 +46,14 @@ impl InjectedState {
 /// one is legitimate (public pages), so this is not an error. An unreadable
 /// profile IS an error: silently launching without a session is what
 /// produced the login-page bounce this exists to fix.
-pub fn prepare(mur_home: &Path, sites: &[String]) -> Result<Option<InjectedState>> {
+///
+/// `store` holds the state key; the caller's composition root picks it (the
+/// Keychain in production), so the same path runs under test (#2562).
+pub fn prepare(
+    mur_home: &Path,
+    sites: &[String],
+    store: &impl StateKeyStore,
+) -> Result<Option<InjectedState>> {
     if sites.is_empty() {
         return Ok(None);
     }
@@ -65,7 +72,7 @@ pub fn prepare(mur_home: &Path, sites: &[String]) -> Result<Option<InjectedState
             );
         }
         let deadline = Instant::now() + abandon::LOCK_WAIT;
-        let (one, state) = pending::load(mur_home, site, &KeychainStateKeyStore, deadline)
+        let (one, state) = pending::load(mur_home, site, store, deadline)
             .with_context(|| {
                 format!(
                     "decrypt browser profile {site:?} for live mode ({}) — run `mur browser auth {site} --url <login url>` first",
@@ -130,6 +137,7 @@ pub fn args(state: Option<&InjectedState>, args_so_far: &[String]) -> Vec<String
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mur_browser::state::KeychainStateKeyStore;
 
     /// The runtime (via `mur_common`) and the browser child (via `mur_browser`)
     /// name the same Keychain item and the same handover env var; neither
@@ -145,7 +153,7 @@ mod tests {
     #[test]
     fn no_profile_injects_nothing() {
         let home = tempfile::tempdir().unwrap();
-        let state = prepare(home.path(), &[]).unwrap();
+        let state = prepare(home.path(), &[], &KeychainStateKeyStore).unwrap();
         assert!(state.is_none());
         assert!(args(state.as_ref(), &[]).is_empty());
     }
@@ -155,7 +163,9 @@ mod tests {
     #[test]
     fn missing_profile_is_an_error_not_a_silent_skip() {
         let home = tempfile::tempdir().unwrap();
-        let err = prepare(home.path(), &["nope".to_owned()]).unwrap_err();
+        // The file check runs before the store is asked, so the Keychain is
+        // never touched here.
+        let err = prepare(home.path(), &["nope".to_owned()], &KeychainStateKeyStore).unwrap_err();
         let text = format!("{err:#}");
         assert!(text.contains("mur browser auth nope"), "{text}");
     }
