@@ -53,6 +53,9 @@ pub struct McpPool {
     /// Retired clients still being stopped in the background (eviction or
     /// agent stop), and the stop deadline they must all meet once set.
     retiring: super::retire::Retiring,
+    /// (server, command) pairs whose Hub GUI refusal was already warned about:
+    /// the refusal repeats on every call, the warning must not (#2676).
+    refused: std::sync::Mutex<std::collections::HashSet<(String, String)>>,
 }
 
 impl McpPool {
@@ -72,6 +75,7 @@ impl McpPool {
             clients: Mutex::new(HashMap::new()),
             stopped: AtomicBool::new(false),
             retiring: super::retire::Retiring::default(),
+            refused: std::sync::Mutex::default(),
         })
     }
 
@@ -128,7 +132,18 @@ impl McpPool {
         // reload gate is only one line — never spawn the Hub GUI from here.
         if mur_common::mcp_first_party::is_hub_gui_command(&entry.command) {
             let reason = crate::live_profile::mcp::hub_gui_refusal(&entry.command);
-            tracing::warn!(mcp = %server, reason = %reason, "MCP server not started");
+            // Warn once per (server, command); repeats are debug so a caller
+            // that retries cannot flood the log. The error is unchanged.
+            let first = self
+                .refused
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert((server.to_string(), entry.command.clone()));
+            if first {
+                tracing::warn!(mcp = %server, reason = %reason, "MCP server not started");
+            } else {
+                tracing::debug!(mcp = %server, reason = %reason, "MCP server not started");
+            }
             return Err(McpError::Server(format!("MCP server `{server}`: {reason}")));
         }
         let slot = self
@@ -332,5 +347,104 @@ mod tests {
             pool.clients.lock().await.get("probe").is_none(),
             "no slot taken"
         );
+    }
+
+    /// A log sink the test subscriber writes into.
+    #[derive(Clone, Default)]
+    struct LogBuf(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogBuf {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuf {
+        type Writer = LogBuf;
+        fn make_writer(&'a self) -> LogBuf {
+            self.clone()
+        }
+    }
+
+    impl LogBuf {
+        fn subscriber(&self) -> impl tracing::Subscriber + Send + Sync + 'static {
+            tracing_subscriber::fmt()
+                .with_writer(self.clone())
+                .with_ansi(false)
+                .with_max_level(tracing::Level::DEBUG)
+                .finish()
+        }
+
+        /// How many "not started" refusal lines were logged at `level`.
+        fn refusals_at(&self, level: &str) -> usize {
+            let log = String::from_utf8(self.0.lock().unwrap().clone()).unwrap();
+            log.lines()
+                .filter(|l| l.contains("MCP server not started") && l.contains(level))
+                .count()
+        }
+    }
+
+    fn hub_gui_pool(command: Arc<std::sync::Mutex<String>>) -> Arc<McpPool> {
+        let boot = McpServerEntry {
+            name: "probe".into(),
+            command: "/nonexistent/probe-server".into(),
+            ..Default::default()
+        };
+        let pool = McpPool::new(vec![boot], SandboxPolicy::default(), None, None);
+        pool.attach_live(Box::new(move |server| {
+            Some(McpServerEntry {
+                name: server.into(),
+                command: command.lock().unwrap().clone(),
+                ..Default::default()
+            })
+        }));
+        pool
+    }
+
+    /// #2676: the refusal repeats on every call, but the `warn!` must not —
+    /// once per (server, command), `debug!` after, and the error unchanged.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_repeated_hub_gui_refusal_warns_once_and_errors_every_time() {
+        let buf = LogBuf::default();
+        let _guard = tracing::subscriber::set_default(buf.subscriber());
+        let command = Arc::new(std::sync::Mutex::new(
+            "/nonexistent/mur-hub-gui".to_string(),
+        ));
+        let pool = hub_gui_pool(command);
+        let mut errors = Vec::new();
+        for _ in 0..3 {
+            let Err(e) = pool.client("probe").await else {
+                panic!("a Hub GUI entry must not start a client");
+            };
+            errors.push(e.to_string());
+        }
+        assert!(
+            errors
+                .iter()
+                .all(|e| *e == errors[0] && e.contains("Hub GUI")),
+            "every refusal keeps the same error: {errors:?}"
+        );
+        assert_eq!(buf.refusals_at(" WARN "), 1, "one warn for three refusals");
+        assert_eq!(buf.refusals_at(" DEBUG "), 2, "repeats drop to debug");
+    }
+
+    /// A different command for the same server is a new refusal worth a warn.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_new_refused_command_warns_again() {
+        let buf = LogBuf::default();
+        let _guard = tracing::subscriber::set_default(buf.subscriber());
+        let command = Arc::new(std::sync::Mutex::new(
+            "/nonexistent/mur-hub-gui".to_string(),
+        ));
+        let pool = hub_gui_pool(command.clone());
+        let _ = pool.client("probe").await;
+        let _ = pool.client("probe").await;
+        *command.lock().unwrap() = "/elsewhere/mur-hub-gui".to_string();
+        let _ = pool.client("probe").await;
+        assert_eq!(buf.refusals_at(" WARN "), 2, "same server, new command");
     }
 }
