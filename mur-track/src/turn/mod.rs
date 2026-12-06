@@ -13,19 +13,24 @@
 //! `promote` carries that reversal into the project.
 
 use anyhow::{Context, Result, bail};
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
+mod clone;
 mod occupied;
 pub mod reclaim;
+mod sentinel;
 
 #[cfg(any(test, feature = "test-support"))]
 pub use occupied::testing as occupancy_testing;
 pub mod target;
 pub mod warm;
+
+pub use clone::TreeClone;
+use clone::clone_tree;
+use sentinel::Sentinel;
 
 #[cfg(test)]
 mod occupied_tests;
@@ -92,40 +97,10 @@ pub const MASS_DELETE_MIN: usize = 20;
 /// [`MASS_DELETE_MIN`]).
 pub const MASS_DELETE_RATIO: f64 = 0.5;
 
-/// How the project working tree is cloned into the track.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TreeClone {
-    /// Plain recursive copy. Always available; cost is linear in bytes.
-    Copy,
-    /// macOS APFS `clonefile(2)` per entry: metadata-only, blocks are shared
-    /// until written. Requires track and project on one APFS volume —
-    /// `.worktrees/` under the project guarantees that. Falls back to a byte
-    /// copy per file when the kernel refuses (non-APFS volume, special file).
-    #[cfg(target_os = "macos")]
-    ApfsClone,
-}
-
-impl TreeClone {
-    /// The best clone method for this host.
-    pub fn detect() -> Self {
-        #[cfg(target_os = "macos")]
-        return TreeClone::ApfsClone;
-        #[cfg(not(target_os = "macos"))]
-        TreeClone::Copy
-    }
-}
-
 /// Content fingerprint of every path that was dirty or untracked at turn
 /// start, keyed by path relative to the project root. `None` = absent on disk
 /// (a staged deletion).
 type BaseState = BTreeMap<PathBuf, Option<String>>;
-
-#[derive(Serialize, Deserialize)]
-struct Sentinel {
-    project: PathBuf,
-    base: BaseState,
-}
-
 /// One turn's track. Create it before the model sees the prompt, hand the
 /// model [`TurnTrack::path`] as its working directory, then `diff_files` /
 /// `promote` / `destroy` at turn end.
@@ -179,8 +154,7 @@ impl TurnTrack {
                 project: project.clone(),
                 base: base.clone(),
             };
-            std::fs::write(git_dir.join(BASE_FILE), serde_json::to_vec(&sentinel)?)
-                .context("write turn base")?;
+            sentinel.write(&git_dir)?;
             reclaim::write_owner(
                 &git_dir,
                 &reclaim::Owner {
@@ -219,9 +193,7 @@ impl TurnTrack {
         let project = repo_root(project)?;
         let path = project.join(WORKTREES_DIR).join(name);
         let git_dir = absolute_git_dir(&path)?;
-        let raw = std::fs::read(git_dir.join(BASE_FILE))
-            .with_context(|| format!("no turn base in {}: not a turn track?", path.display()))?;
-        let sentinel: Sentinel = serde_json::from_slice(&raw).context("parse turn base")?;
+        let sentinel = Sentinel::read(&git_dir, &path)?;
         Ok(Self {
             project,
             path,
@@ -645,105 +617,6 @@ fn fingerprint_path(p: &Path) -> Result<Option<String>> {
         h.update(std::fs::read(p).with_context(|| format!("read {}", p.display()))?);
     }
     Ok(Some(format!("{:x}", h.finalize())))
-}
-
-/// Clone `src`'s working tree into `dst` (which already holds the `.git`
-/// pointer), skipping [`SKIP_DIRS`] at every depth.
-fn clone_tree(src: &Path, dst: &Path, method: TreeClone) -> Result<()> {
-    let leaf: &dyn Fn(&Path, &Path) -> Result<()> = match method {
-        TreeClone::Copy => &copy_entry,
-        #[cfg(target_os = "macos")]
-        TreeClone::ApfsClone => &apfs::clone_entry,
-    };
-    let tracked = tracked_dirs(src)?;
-    walk_tree(src, Path::new(""), dst, leaf, &tracked)
-}
-
-/// Recreate `src`'s directory structure under `dst`, calling `leaf` for every
-/// non-directory entry and skipping [`SKIP_DIRS`] and `CACHEDIR.TAG`-tagged
-/// directories at every depth. Directories are walked rather than cloned
-/// whole so a nested `target/` is skipped too.
-fn walk_tree(
-    root: &Path,
-    rel: &Path,
-    dst: &Path,
-    leaf: &dyn Fn(&Path, &Path) -> Result<()>,
-    tracked: &HashSet<PathBuf>,
-) -> Result<()> {
-    let src = root.join(rel);
-    for entry in std::fs::read_dir(&src).with_context(|| format!("read {}", src.display()))? {
-        let entry = entry?;
-        let name = entry.file_name();
-        if SKIP_DIRS.iter().any(|s| name == *s) {
-            continue;
-        }
-        let from = entry.path();
-        let to = dst.join(&name);
-        if entry.file_type()?.is_dir() {
-            let sub = rel.join(&name);
-            if skipped_cache_dir(root, &sub, tracked) {
-                continue;
-            }
-            std::fs::create_dir_all(&to)?;
-            walk_tree(root, &sub, &to, leaf, tracked)?;
-        } else {
-            leaf(&from, &to)?;
-        }
-    }
-    Ok(())
-}
-
-#[cfg(target_os = "macos")]
-mod apfs {
-    use super::copy_entry;
-    use anyhow::Result;
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-    use std::path::Path;
-
-    /// `CLONE_NOFOLLOW` from `<sys/clonefile.h>`; `libc` does not export it.
-    const CLONE_NOFOLLOW: u32 = 0x0001;
-
-    /// `clonefile(2)` one entry; a symlink is cloned as a symlink
-    /// (`CLONE_NOFOLLOW`). Any refusal degrades to a byte copy of that one
-    /// entry, so a stray non-APFS mount or special file never fails the turn.
-    pub(super) fn clone_entry(from: &Path, to: &Path) -> Result<()> {
-        if try_clonefile(from, to) {
-            return Ok(());
-        }
-        copy_entry(from, to)
-    }
-
-    /// True when the kernel cloned `from` to `to`; false means the caller
-    /// must copy bytes.
-    pub(super) fn try_clonefile(from: &Path, to: &Path) -> bool {
-        let (Ok(src), Ok(dst)) = (
-            CString::new(from.as_os_str().as_bytes()),
-            CString::new(to.as_os_str().as_bytes()),
-        ) else {
-            return false;
-        };
-        // SAFETY: both pointers are valid NUL-terminated paths for the call.
-        unsafe { libc::clonefile(src.as_ptr(), dst.as_ptr(), CLONE_NOFOLLOW) == 0 }
-    }
-
-    #[cfg(test)]
-    mod tests {
-        #[test]
-        fn clonefile_is_really_used_on_this_volume() {
-            let td = tempfile::tempdir().unwrap();
-            let from = td.path().join("a");
-            std::fs::write(&from, "bytes").unwrap();
-            assert!(
-                super::try_clonefile(&from, &td.path().join("b")),
-                "clonefile(2) refused on the temp volume — the fast path is dead here"
-            );
-            assert_eq!(
-                std::fs::read_to_string(td.path().join("b")).unwrap(),
-                "bytes"
-            );
-        }
-    }
 }
 
 /// Copy one non-directory entry, preserving symlinks as symlinks.

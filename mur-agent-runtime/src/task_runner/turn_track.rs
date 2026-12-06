@@ -11,6 +11,9 @@
 //! `/project/src/a.rs` in a result starts using it in bash, and that path
 //! bypasses the track.
 
+#[cfg(test)]
+use super::track_close::TrackClose;
+use super::track_close::close_track;
 use super::*;
 use mur_track::turn::target::{remove_turn_target, sweep_orphan_turn_targets, turn_target_dir};
 use mur_track::{TreeClone, TurnTrack, UndoStore};
@@ -291,95 +294,6 @@ impl TaskRunner {
     }
 }
 
-/// Snapshot the before-bytes, promote the track to the project, record what
-/// moved (project-relative) in the ledger, destroy the track. A failed
-/// promote keeps the track on disk and says so in the ledger rather than
-/// losing work; a failed destroy after a good promote is only logged — the
-/// edits are already home. A failed snapshot is logged and the promote goes
-/// ahead: the turn's edits are the deliverable, the undo is the safety net,
-/// and a net that blocks the deliverable would get switched off.
-fn close_track(
-    turn: &str,
-    track: TurnTrack,
-    undo: Option<&UndoStore>,
-    ledger: &mut crate::turn_ledger::TurnLedger,
-) -> TrackClose {
-    let name = track_dir_name(&track).unwrap_or_default();
-    let path = track.path().display().to_string();
-    if let Some(store) = undo {
-        match track.diff_files() {
-            Ok(files) => {
-                if let Err(e) = store.snapshot(turn, track.project(), track.path(), &files) {
-                    tracing::warn!(turn, error = %e, "undo snapshot failed; promoting without it");
-                }
-            }
-            Err(e) => tracing::warn!(turn, error = %e, "undo snapshot skipped: diff failed"),
-        }
-    }
-    let (outcome, files) = match track.promote() {
-        Ok(files) => {
-            let count = files.len();
-            ledger.files_changed = Some(
-                files
-                    .iter()
-                    .map(|f| f.to_string_lossy().into_owned())
-                    .collect(),
-            );
-            let turn_dir = turn_target_dir_of(&track);
-            // Released first because `destroy` consumes the track: if it
-            // then fails, the sweep can still take the leftover (#2152).
-            super::track_reclaim::release(turn, &track);
-            if let Err(e) = track.destroy() {
-                tracing::warn!(turn, error = %e, "turn track promoted but not destroyed");
-                (TrackClose::PromotedNotDestroyed, count)
-            } else {
-                if let Some(dir) = turn_dir {
-                    remove_turn_target_in_background(turn, dir);
-                }
-                (TrackClose::Promoted, count)
-            }
-        }
-        Err(e) => {
-            tracing::error!(turn, track = %track.path().display(), error = %e, "promote failed; track kept for review");
-            ledger.track_kept = Some(track.path().to_string_lossy().into_owned());
-            super::track_reclaim::release(turn, &track);
-            (TrackClose::Kept, 0)
-        }
-    };
-    // One line per close, success included: a `turn track open` with no
-    // matching close means the runtime died before closing (#1909).
-    tracing::info!(
-        turn,
-        track_name = %name,
-        track = %path,
-        outcome = outcome.as_str(),
-        files,
-        "turn track closed"
-    );
-    outcome
-}
-
-/// How a turn track was closed; `as_str` is the `outcome` log field.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum TrackClose {
-    /// Promoted and the worktree removed.
-    Promoted,
-    /// Promoted, but the worktree is still on disk.
-    PromotedNotDestroyed,
-    /// Promote failed; the worktree is kept for review.
-    Kept,
-}
-
-impl TrackClose {
-    pub(super) fn as_str(self) -> &'static str {
-        match self {
-            Self::Promoted => "promoted",
-            Self::PromotedNotDestroyed => "promoted_not_destroyed",
-            Self::Kept => "kept",
-        }
-    }
-}
-
 /// The track's directory name — what `git worktree list` shows, so an
 /// operator can grep the log for a leftover worktree by its dir name.
 /// `turn_track.warm_build_cache.turn_target_subdir`, validated.
@@ -408,12 +322,12 @@ fn sweep_turn_targets(turn: &str, project: &Path) {
 }
 
 /// The track's directory name — what `git worktree list` shows.
-fn track_dir_name(track: &TurnTrack) -> Option<String> {
+pub(super) fn track_dir_name(track: &TurnTrack) -> Option<String> {
     Some(track.path().file_name()?.to_str()?.to_string())
 }
 
 /// `<project>/target/<subdir>/<track-name>` for this track.
-fn turn_target_dir_of(track: &TurnTrack) -> Option<PathBuf> {
+pub(super) fn turn_target_dir_of(track: &TurnTrack) -> Option<PathBuf> {
     let name = track.path().file_name()?.to_str()?;
     Some(turn_target_dir(
         track.project(),
@@ -425,7 +339,7 @@ fn turn_target_dir_of(track: &TurnTrack) -> Option<PathBuf> {
 /// Delete the destroyed track's turn dir off this thread: a warm target is
 /// many GiB and the turn must not wait for it. A failure is left to the
 /// next sweep.
-fn remove_turn_target_in_background(turn: &str, dir: PathBuf) {
+pub(super) fn remove_turn_target_in_background(turn: &str, dir: PathBuf) {
     let turn = turn.to_string();
     std::thread::spawn(move || {
         if let Err(e) = remove_turn_target(&dir) {
