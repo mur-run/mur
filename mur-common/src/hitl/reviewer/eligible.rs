@@ -145,6 +145,18 @@ pub fn classify_eligibility(
     }
 }
 
+/// The shadow-skip `detail` for a call [`classify_eligibility`] named
+/// [`IneligibleReason::UnparsedCommand`]: which segment head, flag or
+/// construct stopped the parse (e.g. `segment_head:cd`). `None` for any other
+/// call. Audit only: nothing decides on it.
+///
+/// Only meaningful after that verdict. By then the redaction gate has passed,
+/// and the code is drawn from a bounded vocabulary, never a raw word.
+pub fn unparsed_detail(input: &Value) -> Option<String> {
+    let cmd = input.get("command").and_then(Value::as_str)?;
+    rm_operands(cmd).err().map(|f| f.code())
+}
+
 fn paths_or_reason(
     input: &Value,
     static_tier: RiskTier,
@@ -167,7 +179,7 @@ fn paths_or_reason(
         return Err(R::InputRedacted);
     }
     // Rule 3: complete parse.
-    let operands = rm_operands(cmd).ok_or(R::UnparsedCommand)?;
+    let operands = rm_operands(cmd).map_err(|_| R::UnparsedCommand)?;
     let cwd = match input.get("cwd").and_then(Value::as_str) {
         Some(c) => PathBuf::from(c),
         None => track.cwd.to_path_buf(),

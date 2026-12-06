@@ -14,7 +14,7 @@ pub mod verdict;
 pub use config::{ReviewerConfig, ReviewerMode, effective_mode};
 pub use eligible::{
     Eligibility, IneligibleReason, TrackRoot, classify_eligibility, eligible_paths,
-    in_reviewer_scope, reviewer_eligible,
+    in_reviewer_scope, reviewer_eligible, unparsed_detail,
 };
 pub use skip::{HitlShadowSkip, SHADOW_SKIP_PAYLOAD_KEY, ShadowOutcome, SkipReason};
 pub use verdict::{

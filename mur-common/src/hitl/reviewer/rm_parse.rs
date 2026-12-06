@@ -1,10 +1,26 @@
-//! Operands of a single `rm` / `rmdir`, or `None`. The allowlist in §4 rule 3:
-//! every word is a known flag or a literal path. Anything this cannot account
-//! for (globs, variables, `~`, substitution, a second command) is `None`.
+//! Operands of the `rm` / `rmdir` segments of a command, or `None`. The
+//! allowlist in §4 rule 3 (rev 4): every `;` `&&` `||` `|`-separated segment is
+//! either an unquoted `rm`/`rmdir` whose every word is a known flag or a
+//! literal path, or an unquoted command from the closed [`INERT_HEADS`] set.
+//! Every word of every segment is literal. Anything this cannot account for
+//! (globs, variables, `~`, substitution, any other command) is `None`.
+//!
+//! Control flow is ignored on purpose: the operand set is the union across all
+//! segments, assuming any segment may run. That is also why the separator kind
+//! does not matter and the shared tokenizer collapses them all to `Sep`.
 
-use crate::hitl::dest::{Token, segments, tokenize};
+use crate::hitl::dest::{Token, Word, segments, tokenize};
 
 const RM_HEADS: &[&str] = &["rm", "rmdir"];
+/// Commands that may share a line with `rm` without leaving the allowlist.
+///
+/// INVARIANT: nothing here may write a file, execute another command, or
+/// change shell state (cwd, variables, aliases, functions). That rules out
+/// `cd`, `printf` (`printf -v PATH …`), `export`, `builtin`, `command`,
+/// `exec`, `cat`, `tee`, `xargs`, `env`, `find`, and anything that can run a
+/// program. A candidate must clear this invariant before it is added; the
+/// list is closed, never a blocklist of known-bad heads.
+const INERT_HEADS: &[&str] = &["echo", "true", "false", "pwd", "ls"];
 /// Flags that change only *how* the operands are removed, never *which*.
 const KNOWN_FLAGS: &[&str] = &[
     "-r",
@@ -26,23 +42,106 @@ const NOT_LITERAL: &[char] = &['*', '?', '[', ']', '{', '}', '~', '$', '`', '\\'
 /// The flag terminator: everything after it is an operand, even `-weird`.
 const END_OF_FLAGS: &str = "--";
 
-pub(super) fn rm_operands(cmd: &str) -> Option<Vec<String>> {
+/// Why [`rm_operands`] gave up, for the shadow-skip `detail` (audit only;
+/// nothing decides on it). Coarse on purpose: a word the parser rejected is
+/// never echoed, only a command name or flag that passes [`safe_token`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParseFailure {
+    /// A heredoc or a newline: more than one line to account for.
+    Multiline,
+    /// The shared tokenizer refused: substitution, `&`, an open quote.
+    Tokenize,
+    /// A word with a glob, variable, `~`, brace or escape.
+    NotLiteral,
+    /// A quoted command name (`"rm"`), which can name a function or alias.
+    QuotedHead,
+    /// A leading `NAME=value` assignment.
+    Assignment,
+    /// A segment whose command is neither `rm`/`rmdir` nor inert.
+    Head(String),
+    /// An `rm` flag outside [`KNOWN_FLAGS`].
+    RmFlag(String),
+    /// An `rm` segment naming no path.
+    NoOperand,
+    /// Every segment was inert: nothing is removed.
+    NoRm,
+}
+
+/// Longest command name or flag echoed into a detail.
+const DETAIL_TOKEN_MAX: usize = 32;
+/// Stands in for a token that is too long or carries other characters.
+const DETAIL_OTHER: &str = "other";
+
+impl ParseFailure {
+    /// The stable detail code, e.g. `segment_head:cd`. A new code is not a
+    /// breaking change: the note stores it as a plain string.
+    pub fn code(&self) -> String {
+        match self {
+            Self::Multiline => "multiline".into(),
+            Self::Tokenize => "tokenize".into(),
+            Self::NotLiteral => "not_literal".into(),
+            Self::QuotedHead => "quoted_head".into(),
+            Self::Assignment => "assignment".into(),
+            Self::Head(h) => match h.rsplit_once('/') {
+                Some((_, base)) => format!("path_head:{}", safe_token(base)),
+                None => format!("segment_head:{}", safe_token(h)),
+            },
+            Self::RmFlag(f) => format!("rm_flag:{}", safe_token(f)),
+            Self::NoOperand => "no_operand".into(),
+            Self::NoRm => "no_rm".into(),
+        }
+    }
+}
+
+/// `t` if it is a short run of `[A-Za-z0-9._+-]`, else [`DETAIL_OTHER`]. A
+/// command name is not a secret, but a long or odd token may be a path or a
+/// value, and the detail must stay a bounded vocabulary.
+fn safe_token(t: &str) -> &str {
+    let ok = !t.is_empty()
+        && t.len() <= DETAIL_TOKEN_MAX
+        && t.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '-'));
+    if ok { t } else { DETAIL_OTHER }
+}
+
+pub(super) fn rm_operands(cmd: &str) -> Result<Vec<String>, ParseFailure> {
+    use ParseFailure as F;
     if cmd.contains("<<") || cmd.contains('\n') {
-        return None;
+        return Err(F::Multiline);
     }
-    let toks = tokenize(cmd)?;
-    if toks.iter().any(|t| matches!(t, Token::Sep)) {
-        return None;
+    let toks: Vec<Token> = tokenize(cmd).ok_or(F::Tokenize)?;
+    let mut paths = Vec::new();
+    for words in segments(toks) {
+        // `${X:=y}` in an `echo` assigns; a literal-only line cannot.
+        if words
+            .iter()
+            .any(|w| w.text.is_empty() || w.text.contains(NOT_LITERAL))
+        {
+            return Err(F::NotLiteral);
+        }
+        let Some((head, rest)) = words.split_first() else {
+            continue; // `segments` never yields an empty one
+        };
+        if head.quoted {
+            return Err(F::QuotedHead);
+        }
+        let name = head.text.as_str();
+        if RM_HEADS.contains(&name) {
+            paths.extend(rm_args(rest)?);
+        } else if name.contains('=') {
+            return Err(F::Assignment);
+        } else if !INERT_HEADS.contains(&name) {
+            return Err(F::Head(name.to_string()));
+        }
     }
-    let mut segs = segments(toks);
-    if segs.len() != 1 {
-        return None;
+    if paths.is_empty() {
+        return Err(F::NoRm);
     }
-    let words = segs.pop()?;
-    let (head, rest) = words.split_first()?;
-    if head.quoted || !RM_HEADS.contains(&head.text.as_str()) {
-        return None;
-    }
+    Ok(paths)
+}
+
+/// The operands of one `rm` segment.
+fn rm_args(rest: &[Word]) -> Result<Vec<String>, ParseFailure> {
     let mut paths = Vec::new();
     let mut end_of_flags = false;
     for w in rest {
@@ -51,20 +150,25 @@ pub(super) fn rm_operands(cmd: &str) -> Option<Vec<String>> {
             end_of_flags = true;
         } else if !end_of_flags && t.starts_with('-') {
             if !KNOWN_FLAGS.contains(&t) {
-                return None;
+                return Err(ParseFailure::RmFlag(t.to_string()));
             }
-        } else if t.is_empty() || t.contains(NOT_LITERAL) {
-            return None;
         } else {
             paths.push(t.to_string());
         }
     }
-    (!paths.is_empty()).then_some(paths)
+    if paths.is_empty() {
+        return Err(ParseFailure::NoOperand);
+    }
+    Ok(paths)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::rm_operands;
+    use super::{ParseFailure, rm_operands as parse};
+
+    fn rm_operands(c: &str) -> Option<Vec<String>> {
+        parse(c).ok()
+    }
 
     #[test]
     fn literal_operands_only() {
@@ -86,7 +190,6 @@ mod tests {
             "rm $X",
             "rm -i a",
             "cd a && rm b",
-            "rm a; ls",
             "rm a | cat",
             "xargs rm a",
             "find . -delete",
@@ -96,5 +199,75 @@ mod tests {
         ] {
             assert_eq!(rm_operands(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn chained_segments_union_their_operands() {
+        let v = |xs: &[&str]| Some(xs.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(rm_operands("rm /a/x && echo done"), v(&["/a/x"]));
+        assert_eq!(rm_operands("rm a; rmdir d"), v(&["a", "d"]));
+        assert_eq!(rm_operands("rm a && ls"), v(&["a"]));
+        assert_eq!(rm_operands("rm a; ls"), v(&["a"]));
+        assert_eq!(rm_operands("ls | rm a || true"), v(&["a"]));
+        assert_eq!(rm_operands("rm a 2>/dev/null && pwd"), v(&["a"]));
+    }
+
+    #[test]
+    fn a_chain_leaves_the_allowlist_on_any_unaccounted_segment() {
+        for bad in [
+            "echo done",
+            "ls && true",
+            "cd / && rm a",
+            "builtin cd / && rm a",
+            "command rm a",
+            "PATH=/x rm a",
+            "printf -v PATH /x && rm a",
+            "export PATH=/x; rm a",
+            "echo ${X:=y} && rm a",
+            "echo $HOME && rm a",
+            "rm a & ls",
+            "rm a |& cat",
+            "rm a && git reset --hard",
+            "rm a && ls > f",
+            "rm a || exec sh",
+            "rm a && \"echo\" b",
+            "rm a && rm",
+            "rm a && rm -i b",
+            "rm a && sh -c x",
+        ] {
+            assert_eq!(rm_operands(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_failure_names_what_stopped_the_parse() {
+        let code = |c: &str| parse(c).unwrap_err().code();
+        assert_eq!(code("cd / && rm a"), "segment_head:cd");
+        assert_eq!(code("rm a && git reset --hard"), "segment_head:git");
+        assert_eq!(code("/bin/rm a"), "path_head:rm");
+        assert_eq!(code("PATH=/x rm a"), "assignment");
+        assert_eq!(code("rm -i a"), "rm_flag:-i");
+        assert_eq!(code("rm -rf"), "no_operand");
+        assert_eq!(code("echo done"), "no_rm");
+        assert_eq!(code("rm $X"), "not_literal");
+        assert_eq!(code("\"rm\" a"), "quoted_head");
+        assert_eq!(code("rm $(ls)"), "tokenize");
+        assert_eq!(code("rm a & ls"), "tokenize");
+        assert_eq!(code("rm a\nrm b"), "multiline");
+    }
+
+    #[test]
+    fn a_detail_never_echoes_an_odd_or_long_token() {
+        let long = "x".repeat(super::DETAIL_TOKEN_MAX + 1);
+        assert_eq!(ParseFailure::Head(long).code(), "segment_head:other");
+        assert_eq!(
+            ParseFailure::Head("a:b".into()).code(),
+            "segment_head:other"
+        );
+        assert_eq!(
+            ParseFailure::RmFlag("--x=/home/me".into()).code(),
+            "rm_flag:other"
+        );
+        assert_eq!(ParseFailure::Head("/a/b/".into()).code(), "path_head:other");
     }
 }

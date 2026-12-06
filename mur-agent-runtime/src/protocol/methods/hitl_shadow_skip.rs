@@ -70,10 +70,10 @@ impl MethodHandler for HitlShadowSkipHandler {
             // Taken between peek and take by a concurrent request.
             return Ok(json!({ "recorded": false }));
         };
-        let outcome = match reg {
-            Registered::NotEligible(r) => ShadowOutcome::NotEligible(r),
+        let (outcome, detail) = match reg {
+            Registered::NotEligible(r, d) => (ShadowOutcome::NotEligible(r), d),
             Registered::Eligible(_) => match q.reason {
-                Some(r) => ShadowOutcome::Skipped(r),
+                Some(r) => (ShadowOutcome::Skipped(r), None),
                 // Peeked as eligible with a reason; a concurrent insert under
                 // the same id is the only way here. Record nothing.
                 None => return Ok(json!({ "recorded": false })),
@@ -83,6 +83,7 @@ impl MethodHandler for HitlShadowSkipHandler {
             hitl_id: q.hitl_id,
             action_hash,
             outcome,
+            detail,
         };
         let store = self.store.clone();
         tokio::task::spawn_blocking(move || store.record_shadow_skip(&skip))

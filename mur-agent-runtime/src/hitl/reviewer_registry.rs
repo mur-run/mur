@@ -20,7 +20,8 @@ pub const REGISTRY_CAP: usize = 256;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Registered {
     Eligible(EligibleCall),
-    NotEligible(IneligibleReason),
+    /// The gate's reason and its detail, recorded as computed.
+    NotEligible(IneligibleReason, Option<String>),
 }
 
 /// Which kind an id holds, without taking it.
@@ -49,7 +50,7 @@ impl ReviewerRegistry {
     pub fn insert(&self, hitl_id: &str, action_hash: &str, call: &ReviewerTriage) {
         let reg = match call {
             ReviewerTriage::Eligible(c) => Registered::Eligible(c.clone()),
-            ReviewerTriage::NotEligible(r) => Registered::NotEligible(*r),
+            ReviewerTriage::NotEligible(r, d) => Registered::NotEligible(*r, d.clone()),
             ReviewerTriage::OutOfScope => return,
         };
         let mut q = self.entries.lock().unwrap_or_else(|e| e.into_inner());
@@ -63,7 +64,7 @@ impl ReviewerRegistry {
         let q = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         match q.iter().find(|(id, _, _)| id == hitl_id) {
             Some((_, _, Registered::Eligible(_))) => Peek::Eligible,
-            Some((_, _, Registered::NotEligible(_))) => Peek::NotEligible,
+            Some((_, _, Registered::NotEligible(..))) => Peek::NotEligible,
             None if self.spent(hitl_id) => Peek::Spent,
             None => Peek::Unknown,
         }
@@ -76,7 +77,7 @@ impl ReviewerRegistry {
         self.take_if(hitl_id, |r| matches!(r, Registered::Eligible(_)))
             .map(|(h, r)| match r {
                 Registered::Eligible(c) => (h, c),
-                Registered::NotEligible(_) => unreachable!("filtered above"),
+                Registered::NotEligible(..) => unreachable!("filtered above"),
             })
     }
 
@@ -122,7 +123,7 @@ mod tests {
     }
 
     fn excluded() -> ReviewerTriage {
-        ReviewerTriage::NotEligible(IneligibleReason::UnparsedCommand)
+        ReviewerTriage::NotEligible(IneligibleReason::UnparsedCommand, None)
     }
 
     #[test]
@@ -165,7 +166,7 @@ mod tests {
         assert_eq!(h, "h");
         assert_eq!(
             got,
-            Registered::NotEligible(IneligibleReason::UnparsedCommand)
+            Registered::NotEligible(IneligibleReason::UnparsedCommand, None)
         );
         assert_eq!(r.peek("id"), Peek::Spent);
     }

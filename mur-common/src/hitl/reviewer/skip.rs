@@ -75,6 +75,12 @@ pub struct HitlShadowSkip {
     pub action_hash: String,
     #[serde(flatten)]
     pub outcome: ShadowOutcome,
+    /// What, within `reason`, stopped the gate: today only for
+    /// `unparsed_command`, e.g. `segment_head:cd` (parent spec rev 4, §14).
+    /// From the registry, never from the CLI. Optional and additive: a note
+    /// without it, or an older `mur` reading one with it, parses unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 impl HitlShadowSkip {
@@ -97,6 +103,7 @@ mod tests {
             hitl_id: "h".into(),
             action_hash: "a".into(),
             outcome,
+            detail: None,
         }
     }
 
@@ -111,6 +118,22 @@ mod tests {
         assert_eq!(HitlShadowSkip::from_payload(&p), Some(s));
         let s = skip(ShadowOutcome::Skipped(SkipReason::ModelTimeout));
         assert_eq!(HitlShadowSkip::from_payload(&s.to_payload()), Some(s));
+    }
+
+    #[test]
+    fn detail_is_optional_both_ways() {
+        let mut s = skip(ShadowOutcome::NotEligible(
+            IneligibleReason::UnparsedCommand,
+        ));
+        assert!(
+            s.to_payload()[SHADOW_SKIP_PAYLOAD_KEY]
+                .get("detail")
+                .is_none()
+        );
+        s.detail = Some("segment_head:cd".into());
+        let p = s.to_payload();
+        assert_eq!(p[SHADOW_SKIP_PAYLOAD_KEY]["detail"], "segment_head:cd");
+        assert_eq!(HitlShadowSkip::from_payload(&p), Some(s));
     }
 
     #[test]
