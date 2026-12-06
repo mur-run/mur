@@ -167,7 +167,7 @@ fn root_of(eligible: bool, root: serde_json::Value) -> Option<std::path::PathBuf
 #[test]
 fn track_root_is_parsed_only_when_eligible_and_well_formed() {
     let t = tempfile::tempdir().unwrap();
-    let root = std::fs::canonicalize(t.path()).unwrap();
+    let root = mur_track::turn::canonicalize(t.path()).unwrap();
     let s = |p: &std::path::Path| json!(p.to_str().unwrap());
     assert_eq!(root_of(true, s(&root)), Some(root.clone()), "the good case");
     assert_eq!(root_of(false, s(&root)), None, "not eligible");

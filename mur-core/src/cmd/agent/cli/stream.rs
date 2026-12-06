@@ -276,7 +276,7 @@ pub(crate) fn checked_track_root(s: &str) -> Option<std::path::PathBuf> {
     if !meta.is_dir() {
         return None;
     }
-    (std::fs::canonicalize(p).ok()? == p).then(|| p.to_path_buf())
+    (mur_track::turn::canonicalize(p).ok()? == p).then(|| p.to_path_buf())
 }
 
 /// The deadline for a request received at `received`: plus the runtime's

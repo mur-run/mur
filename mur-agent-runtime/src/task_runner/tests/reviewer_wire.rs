@@ -366,7 +366,11 @@ async fn an_eligible_call_carries_the_track_root_and_nothing_else_does() {
         "{:?}",
         calls[0]
     );
-    assert_eq!(std::fs::canonicalize(&root).unwrap(), root, "canonical");
+    assert_eq!(
+        mur_track::turn::canonicalize(&root).unwrap(),
+        root,
+        "canonical"
+    );
     assert!(calls[1].get(TRACK_ROOT_FIELD).is_none(), "{:?}", calls[1]);
     let id = calls[0]["hitl_id"].as_str().unwrap();
     let (_, call) = registry.take_eligible(id).unwrap();
