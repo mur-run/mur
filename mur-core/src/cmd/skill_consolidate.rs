@@ -1,6 +1,5 @@
 //! CLI dispatcher for `mur skill consolidate` (M5b + M6c.1).
 
-use std::io::IsTerminal;
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -16,7 +15,7 @@ pub async fn cmd_consolidate(
     method: ConsolidateMethod,
     llm_adjudicate: bool,
 ) -> Result<()> {
-    if apply && std::io::stdin().is_terminal() {
+    if apply && mur_common::presence::human_stdin() {
         eprint!(
             "About to apply consolidation changes (archive orphans, deprecate duplicates). Continue? [y/N] "
         );

@@ -9,7 +9,7 @@
 //! place, preserving channel history. Egress consent requires the literal
 //! word "yes" — never defaulted or implied.
 
-use std::io::{BufRead, IsTerminal, Write};
+use std::io::{BufRead, Write};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
@@ -164,7 +164,7 @@ pub fn run_wizard(
 }
 
 pub fn cmd_setup(mur_home: &Path) -> Result<()> {
-    if !std::io::stdin().is_terminal() {
+    if !mur_common::presence::human_stdin() {
         bail!(
             "`setup` is interactive; in scripts use \
              `mur deep-research provision --model <m> --count <n> [--grant-egress --yes]`"

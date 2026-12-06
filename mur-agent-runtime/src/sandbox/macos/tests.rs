@@ -716,7 +716,7 @@ fn proxy_only_sbpl_allows_loopback_and_dns_but_no_wildcard() {
 /// the nested-seal tests on CI too, dropping their coverage.
 #[test]
 fn sandbox_check_reports_launchd_unsealed() {
-    assert!(!pid_sealed(1));
+    assert!(!mur_common::presence::pid_sealed(1));
 }
 
 /// Seatbelt matches `subpath` against the RESOLVED path. With the shared temp

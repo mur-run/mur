@@ -1,5 +1,4 @@
 //! `mur official` — browse + install from the official MUR catalog.
-use std::io::{IsTerminal, stdin, stdout};
 
 use anyhow::{Result, bail};
 
@@ -99,7 +98,7 @@ pub(crate) async fn cmd_official_install(
     model_ref: Option<String>,
     fallbacks: Vec<String>,
 ) -> Result<()> {
-    let is_tty = stdin().is_terminal() && stdout().is_terminal();
+    let is_tty = mur_common::presence::human_terminal_stdout();
     let base = crate::auth::server_url();
     let catalog = fetch_catalog(&reqwest::Client::new(), &base).await?;
     let item = catalog

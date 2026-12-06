@@ -45,8 +45,8 @@ pub struct SetupCli {
 /// `mur code-nav setup`, with or without `--wizard`. Blocking: call it off
 /// the async runtime.
 pub fn run_setup(c: SetupCli) -> anyhow::Result<()> {
-    use std::io::IsTerminal;
-    let consent = crate::cmd::browser::setup::Consent::new(std::io::stdin().is_terminal(), c.yes);
+    let consent =
+        crate::cmd::browser::setup::Consent::new(mur_common::presence::human_stdin(), c.yes);
     let (input, out) = (&mut std::io::stdin().lock(), &mut std::io::stdout());
     if c.wizard {
         let args = wizard::Args {

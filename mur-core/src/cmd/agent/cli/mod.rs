@@ -430,7 +430,7 @@ pub async fn cmd_cli(
         }
         let home2 = home.clone();
         let agent2 = agent.clone();
-        let interactive = io::stdin().is_terminal() && io::stdout().is_terminal();
+        let interactive = mur_common::presence::human_terminal_stdout();
         return tokio::task::spawn_blocking(move || {
             run_plain(&home2, &agent2, auto, auto_reads, interactive)
         })

@@ -8,7 +8,7 @@
 //! BEFORE autostart (#1939): a stopped agent then seals with the grant already
 //! in place, and a live one is offered a restart right there.
 
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
@@ -181,7 +181,7 @@ pub(super) fn ensure_cwd_access(agent: &str) -> Result<CwdAccess> {
     }
 
     // Non-interactive (piped) launch: never block on stdin; just inform.
-    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+    if !mur_common::presence::human_terminal_stdout() {
         eprintln!(
             "note: '{agent}' has no filesystem access to {}.\n      Grant it with: mur agent perm allow-write {agent} {}",
             grant.display(),

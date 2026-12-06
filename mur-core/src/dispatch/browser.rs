@@ -115,13 +115,13 @@ pub(super) async fn run_browser(action: BrowserAction) -> Result<()> {
             }
         }
         BrowserAction::Setup { agent, yes } => {
-            use std::io::IsTerminal;
             let home = dirs::home_dir();
             let browsers =
                 cmd::browser::doctor::browsers_dir(&|k: &str| std::env::var_os(k), home.as_deref());
             let stdin = std::io::stdin();
             let mut out = std::io::stdout();
-            let consent = cmd::browser::setup::Consent::new(stdin.is_terminal(), yes);
+            let consent =
+                cmd::browser::setup::Consent::new(mur_common::presence::human_stdin(), yes);
             cmd::browser::setup::prepare(
                 consent,
                 &mut stdin.lock(),

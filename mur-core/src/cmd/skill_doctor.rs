@@ -240,8 +240,8 @@ pub fn cmd_doctor(
         if apply {
             let fixable = findings.iter().filter(|f| f.fixable).count();
             if fixable > 0 {
-                use std::io::{self, IsTerminal, Write};
-                let is_tty = std::io::stdin().is_terminal();
+                use std::io::{self, Write};
+                let is_tty = mur_common::presence::human_stdin();
                 if is_tty {
                     print!(
                         "About to repair {} fixable finding(s). Continue? [y/N] ",

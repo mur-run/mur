@@ -230,8 +230,12 @@ fn apply_seccomp_denylist() -> anyhow::Result<()> {
         i64::from(libc::SYS_pivot_root),
     ];
 
-    let rules: BTreeMap<i64, Vec<seccompiler::SeccompRule>> =
+    let mut rules: BTreeMap<i64, Vec<seccompiler::SeccompRule>> =
         syscalls.iter().map(|&nr| (nr, vec![])).collect();
+    // Spec 2026-12-06 D4: no terminal-injection ioctls, for every agent.
+    #[allow(clippy::useless_conversion)]
+    let ioctl_nr = i64::from(libc::SYS_ioctl);
+    rules.insert(ioctl_nr, tty_injection_rules()?);
 
     let filter = SeccompFilter::new(
         rules,
@@ -251,6 +255,37 @@ fn apply_seccomp_denylist() -> anyhow::Result<()> {
     seccompiler::apply_filter_all_threads(&prog).context("apply seccomp filter")?;
 
     Ok(())
+}
+
+/// `ioctl` commands that push input into a terminal: `TIOCSTI` fakes a
+/// keystroke, `TIOCLINUX` subcode 6/7 can paste a selection. Kernels before
+/// 6.2 allow `TIOCSTI` unconditionally, so a tty fd an agent inherits (a
+/// runtime started in the foreground of the user's terminal) would let it
+/// type into that shell. Nothing legitimate in an agent needs either.
+#[cfg(target_os = "linux")]
+pub(crate) const TTY_INJECTION_IOCTLS: [u64; 2] = [libc::TIOCSTI as u64, libc::TIOCLINUX as u64];
+
+/// One rule per command; the rules OR together. `Dword` compares only the low
+/// 32 bits of the argument, which is what the kernel uses: `cmd` is
+/// truncated to `unsigned int`, so a 64-bit equality check is bypassed by
+/// setting high bits.
+#[cfg(target_os = "linux")]
+fn tty_injection_rules() -> anyhow::Result<Vec<seccompiler::SeccompRule>> {
+    use seccompiler::{SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompRule};
+    const IOCTL_CMD_ARG: u8 = 1;
+    TTY_INJECTION_IOCTLS
+        .iter()
+        .map(|&cmd| {
+            let cond = SeccompCondition::new(
+                IOCTL_CMD_ARG,
+                SeccompCmpArgLen::Dword,
+                SeccompCmpOp::Eq,
+                cmd,
+            )
+            .context("build ioctl condition")?;
+            SeccompRule::new(vec![cond]).context("build ioctl rule")
+        })
+        .collect()
 }
 
 /// Split write grants into those Landlock can safely install and those it
@@ -282,6 +317,8 @@ mod literal_exec_probe;
 mod redirected_interp_probe;
 #[cfg(all(test, target_os = "linux"))]
 mod strict_exec_probe;
+#[cfg(all(test, target_os = "linux"))]
+mod tiocsti_probe;
 #[cfg(all(test, target_os = "linux"))]
 mod unix_connect_probe;
 #[cfg(all(test, target_os = "linux"))]

@@ -2,8 +2,6 @@
 //! confirmation step, the orchestrator, and the outcome as a message and an
 //! exit code. Applied (on time or late) exits 0; everything else fails.
 
-use std::io::IsTerminal as _;
-
 use anyhow::{Result, bail};
 use mur_common::agent::OverrideFlags;
 use mur_common::agent_name::validate_agent_name;
@@ -72,7 +70,7 @@ fn run(name: &str, mode: Mode, flags: OverrideFlags, flag_confirm: bool) -> Resu
     let prepared = prepare(&req).map_err(|s| anyhow::anyhow!(step_text(&s)))?;
 
     let stdin = std::io::stdin();
-    let is_tty = stdin.is_terminal() && std::io::stderr().is_terminal();
+    let is_tty = mur_common::presence::human_terminal();
     let confirmed_by = match confirm(
         name,
         flags,

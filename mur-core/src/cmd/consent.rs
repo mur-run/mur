@@ -42,10 +42,9 @@ impl Consent {
     /// two — not stdout — decide whether a person can be asked. Redirecting
     /// stdout (`| tee log`) still prompts.
     pub fn detect(yes: bool) -> Self {
-        use std::io::IsTerminal;
         if yes {
             Self::Yes
-        } else if std::io::stdin().is_terminal() && std::io::stderr().is_terminal() {
+        } else if mur_common::presence::human_terminal() {
             Self::Ask
         } else {
             Self::Impossible
