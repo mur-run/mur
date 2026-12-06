@@ -92,9 +92,29 @@ fn corpora() -> [(&'static str, String); 3] {
     ]
 }
 
-#[test]
-fn whole_line_and_char_deltas() {
-    for (name, text) in corpora() {
+/// One `#[test]` per corpus for each sweep below: nextest runs them in
+/// parallel, so no single test carries the whole sweep past CI's per-test
+/// timeout on slow runners (Windows ran the combined sweep > 120s).
+macro_rules! per_corpus {
+    ($sweep:ident: $($test:ident => $corpus:ident),+ $(,)?) => {
+        $(
+            #[test]
+            fn $test() {
+                $sweep(stringify!($corpus), &$corpus());
+            }
+        )+
+    };
+}
+
+per_corpus!(whole_line_and_char_deltas:
+    whole_line_and_char_deltas_dense => dense,
+    whole_line_and_char_deltas_spaced => spaced,
+    whole_line_and_char_deltas_pipe_prose => pipe_prose,
+);
+
+fn whole_line_and_char_deltas(name: &str, text: &str) {
+    let text = text.to_string();
+    {
         let lines: Vec<&str> = text.split_inclusive('\n').collect();
         let chars: Vec<String> = text.chars().map(String::from).collect();
         let chars: Vec<&str> = chars.iter().map(String::as_str).collect();
@@ -113,9 +133,15 @@ fn whole_line_and_char_deltas() {
 /// The reply delivered as one head delta ending at each line start, then the
 /// rest a line at a time: covers "header complete, delimiter not yet" at every
 /// band fill level. Mid-line splits are the char-by-char case above.
-#[test]
-fn every_line_split() {
-    for (name, text) in corpora() {
+per_corpus!(every_line_split:
+    every_line_split_dense => dense,
+    every_line_split_spaced => spaced,
+    every_line_split_pipe_prose => pipe_prose,
+);
+
+fn every_line_split(name: &str, text: &str) {
+    let text = text.to_string();
+    {
         let starts: Vec<usize> = text.match_indices('\n').map(|(i, _)| i + 1).collect();
         for vh in [4u16, 5, 6, 7, 8, 10, 14] {
             for &k in &starts {
