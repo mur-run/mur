@@ -61,3 +61,29 @@ fn a_hub_gui_entry_alone_does_not_bind_the_egress_proxy() {
     });
     assert!(needs_egress_proxy(&profile));
 }
+
+/// #2737: the cross-agent cargo cap flocks files under `<mur_home>/locks/cargo/`
+/// from inside the sealed runtime. With no write grant there, `try_acquire`'s
+/// `create_dir_all` failed with EPERM and `cargo_slot` ran every build
+/// unthrottled — the cap was a no-op for every sandboxed agent. The seal must
+/// create the slot dir (Landlock skips absent paths) and grant exactly it,
+/// not the whole `locks/` tree.
+#[test]
+fn cargo_slot_dir_exists_and_is_writable_after_the_seal() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mur_home = tmp.path();
+    let slot_dir = crate::tools::bash_cargo_slot::slot_dir(mur_home);
+
+    ensure_write_grant_dirs(mur_home);
+    assert!(slot_dir.is_dir(), "slot dir must exist before the seal");
+
+    let paths = extra_write_paths(mur_home);
+    assert!(
+        paths.contains(&slot_dir),
+        "slot dir must be write-granted: {paths:?}"
+    );
+    assert!(
+        !paths.contains(&mur_home.join("locks")),
+        "grant only locks/cargo, not the whole locks/ tree: {paths:?}"
+    );
+}

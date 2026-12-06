@@ -177,6 +177,7 @@ pub(super) fn prepare_and_seal(
         );
     }
     ensure_read_grant_dirs(mur_home);
+    ensure_write_grant_dirs(mur_home);
     let extra_write_paths = extra_write_paths(mur_home);
     if let Some(vlc) = &vlc {
         extra_ports.push(vlc.port);
@@ -649,8 +650,14 @@ fn needs_egress_proxy(profile: &mur_common::AgentProfile) -> bool {
 /// - Co-watching: the whole `<mur_home>/runtime` directory (a per-file grant cannot
 ///   confer the directory-level rights a temp-file + rename needs under Landlock) and the
 ///   VLC snapshot dir, which `vlc.json` may point elsewhere. Gated on `vlc.json` existing.
+/// - `<mur_home>/locks/cargo`: the cross-agent cargo slot files (#2737). The runtime
+///   flocks them itself after the seal; without this grant every slot open failed and
+///   builds ran unthrottled. Only the slot dir: the rest of `locks/` stays out of reach.
 pub fn extra_write_paths(mur_home: &Path) -> Vec<std::path::PathBuf> {
-    let mut paths = vec![mur_home.join("inbox")];
+    let mut paths = vec![
+        mur_home.join("inbox"),
+        crate::tools::bash_cargo_slot::slot_dir(mur_home),
+    ];
     if let Some(vlc) = mur_common::media::load_runtime(mur_home) {
         paths.push(mur_common::media::runtime_dir(mur_home));
         paths.push(vlc.snapshot_dir);
@@ -677,6 +684,13 @@ fn ensure_read_grant_dirs(mur_home: &Path) {
     ] {
         let _ = std::fs::create_dir_all(dir);
     }
+}
+
+/// Directories [`extra_write_paths`] grants that nothing else creates before the
+/// seal. Landlock skips a path-beneath rule for a path absent at seal time, so a
+/// missing one stays unwritable until restart.
+fn ensure_write_grant_dirs(mur_home: &Path) {
+    let _ = std::fs::create_dir_all(crate::tools::bash_cargo_slot::slot_dir(mur_home));
 }
 
 /// Create the agent's scratch dir and drop entries past `scratch.retention_days`.
