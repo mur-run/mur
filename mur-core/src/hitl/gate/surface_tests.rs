@@ -5,38 +5,13 @@
 //! could then settle the gate for a person. Gate B already filters on
 //! `mur_common::hitl::surface::is_human_surface` (#2627); gate A must too.
 
+use super::test_support::{answer_signed, control_plane_as, destructive, requests, unattended};
 use super::*;
 use mur_common::channel::ChannelActor;
 use tempfile::TempDir;
 
-fn destructive() -> ActionRequest {
-    ActionRequest {
-        tier: RiskTier::Destructive,
-        tool_name: "bash".into(),
-        tool_input: serde_json::json!({ "cmd": "rm -rf build" }),
-        step_or_call_id: "s0".into(),
-        agent_id: "mur".into(),
-        summary: "rm".into(),
-    }
-}
-
-/// Nobody is watching: park and report blocked.
-fn unattended() -> GatePolicy {
-    GatePolicy {
-        yes: false,
-        unanswered: Unanswered::Defer,
-        auto_approve_tiers: vec![],
-    }
-}
-
 fn request_count(home: &Path, ch: &str) -> usize {
-    ChannelService::open(home)
-        .unwrap()
-        .load_events(ch)
-        .unwrap()
-        .iter()
-        .filter(|e| e.kind == EventKind::HitlRequest)
-        .count()
+    requests(home, ch).len()
 }
 
 /// Answer `hitl_id` as the human actor, router-signed, from `surface`.
@@ -46,37 +21,8 @@ fn allow_from(home: &Path, ch: &str, hitl_id: &str, surface: &str) {
 
 /// Like `allow_from`, with the verdict chosen by the caller.
 fn answer_from(home: &Path, ch: &str, hitl_id: &str, surface: &str, allow: bool) {
-    let svc = ChannelService::open(home).unwrap();
-    let req: HitlRequest = svc
-        .load_events(ch)
-        .unwrap()
-        .iter()
-        .filter(|e| e.kind == EventKind::HitlRequest)
-        .filter_map(|e| serde_json::from_value::<HitlRequest>(e.payload.clone()).ok())
-        .find(|r| r.hitl_id == hitl_id)
-        .expect("request exists");
-    let resp = HitlResponse {
-        hitl_id: req.hitl_id,
-        action_hash: req.action_hash,
-        allow,
-        reason: "test".into(),
-        surface: surface.into(),
-        issued_at: Some(chrono::Utc::now()),
-        label: None,
-    };
-    crate::channel_writer::append_as_writer(
-        &svc,
-        home,
-        ch,
-        crate::channel_writer::Authorship::out_of_role(
-            crate::channel_writer::Signer::ControlPlane,
-            ChannelActor::local_human(),
-        ),
-        EventKind::HitlResponse,
-        serde_json::to_value(&resp).unwrap(),
-        None,
-    )
-    .unwrap();
+    let as_human = control_plane_as(ChannelActor::local_human());
+    answer_signed(home, ch, hitl_id, allow, surface, as_human);
 }
 
 /// Park a request, answer it from `surface`, then re-run the gate unattended.

@@ -7,29 +7,10 @@
 //! decision, one `--yes` run would silently approve every later run of the
 //! same action — including runs without `--yes`.
 
+use super::test_support::{answer_signed, control_plane_as, destructive, request_ids, unattended};
 use super::*;
 use mur_common::channel::ChannelActor;
 use tempfile::TempDir;
-
-fn destructive() -> ActionRequest {
-    ActionRequest {
-        tier: RiskTier::Destructive,
-        tool_name: "bash".into(),
-        tool_input: serde_json::json!({ "cmd": "rm -rf build" }),
-        step_or_call_id: "s0".into(),
-        agent_id: "mur".into(),
-        summary: "rm".into(),
-    }
-}
-
-/// Nobody is watching: park and report blocked.
-fn unattended() -> GatePolicy {
-    GatePolicy {
-        yes: false,
-        unanswered: Unanswered::Defer,
-        auto_approve_tiers: vec![],
-    }
-}
 
 /// `--yes` at a terminal — the only mode in which it auto-approves.
 fn interactive_yes() -> GatePolicy {
@@ -40,51 +21,9 @@ fn interactive_yes() -> GatePolicy {
     }
 }
 
-fn request_ids(home: &Path, ch: &str) -> Vec<String> {
-    ChannelService::open(home)
-        .unwrap()
-        .load_events(ch)
-        .unwrap()
-        .iter()
-        .filter(|e| e.kind == EventKind::HitlRequest)
-        .filter_map(|e| serde_json::from_value::<HitlRequest>(e.payload.clone()).ok())
-        .map(|r| r.hitl_id)
-        .collect()
-}
-
-/// Answer `hitl_id` with the router's key, speaking as `actor`.
+/// Allow `hitl_id` with the router's key, speaking as `actor`.
 fn answer_as(home: &Path, ch: &str, hitl_id: &str, actor: ChannelActor) {
-    let svc = ChannelService::open(home).unwrap();
-    let req: HitlRequest = svc
-        .load_events(ch)
-        .unwrap()
-        .iter()
-        .filter(|e| e.kind == EventKind::HitlRequest)
-        .filter_map(|e| serde_json::from_value::<HitlRequest>(e.payload.clone()).ok())
-        .find(|r| r.hitl_id == hitl_id)
-        .expect("request exists");
-    let resp = HitlResponse {
-        hitl_id: req.hitl_id,
-        action_hash: req.action_hash,
-        allow: true,
-        reason: "test".into(),
-        surface: "cli".into(),
-        issued_at: Some(chrono::Utc::now()),
-        label: None,
-    };
-    crate::channel_writer::append_as_writer(
-        &svc,
-        home,
-        ch,
-        crate::channel_writer::Authorship::out_of_role(
-            crate::channel_writer::Signer::ControlPlane,
-            actor,
-        ),
-        EventKind::HitlResponse,
-        serde_json::to_value(&resp).unwrap(),
-        None,
-    )
-    .unwrap();
+    answer_signed(home, ch, hitl_id, true, "cli", control_plane_as(actor));
 }
 
 /// `--yes` is "Interactive/explicit only" (`GatePolicy::yes`). Its audit

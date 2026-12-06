@@ -670,4 +670,8 @@ mod sealed_head_tests;
 #[cfg(test)]
 mod surface_tests;
 #[cfg(test)]
+mod test_support;
+#[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tier_grant_tests;
