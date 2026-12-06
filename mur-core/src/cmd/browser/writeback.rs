@@ -6,14 +6,53 @@
 //! from both and reported on next use (`mur_browser::abandon`), instead of
 //! the merged session not being written back at all.
 
-use std::path::Path;
+use std::future::Future;
+use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use mur_browser::{abandon, paths, pending, refresh, split, state::StateKeyStore};
 use std::time::Instant;
 
 use super::bind_plan::profile_domains;
+use super::live_state::InjectedState;
 use super::read_profile_meta;
+
+/// One session's state cycle around `session`: give it the path its browser
+/// exports to on exit, then write that export back to the profiles it loaded
+/// (`injected`, from [`super::live_state::prepare`]) with `store`.
+///
+/// `session` is the running proxy in production (`run_stdio_exporting`).
+/// Split out of `record` so the load → export → write-back cycle, and two
+/// generations of it back to back (#2543), run under test with a fake server
+/// and an in-memory key store (#2562). The export and the write-back share
+/// one stop window: the export is bounded by `EXPORT_TIMEOUT` inside the
+/// proxy, the write-back by `WRITEBACK_BUDGET` from when it starts (#2360).
+pub(super) async fn around_session<F, Fut>(
+    mur_home: &Path,
+    profiles: &[String],
+    injected: Option<&mut InjectedState>,
+    store: &impl StateKeyStore,
+    session: F,
+) -> Result<()>
+where
+    F: FnOnce(Option<PathBuf>) -> Fut,
+    Fut: Future<Output = Result<()>>,
+{
+    let targets = targets(mur_home, profiles);
+    let scratch = match targets.sites.is_empty() {
+        false => Some(refresh::scratch_dir(mur_home)?),
+        true => None,
+    };
+    let export = scratch.as_ref().map(|dir| refresh::export_path(dir.path()));
+    let result = session(export.clone()).await;
+    let loaded = injected.map(InjectedState::take_loaded).unwrap_or_default();
+    if let Some(export) = &export {
+        let deadline = Instant::now() + refresh::WRITEBACK_BUDGET;
+        write_back(mur_home, &targets, loaded, export, deadline, store);
+    }
+    drop(scratch);
+    result
+}
 
 /// Profiles a session will write back to, with the domains its split uses.
 pub(super) struct Targets {
@@ -104,3 +143,7 @@ pub(super) fn status_suffix(mur_home: &Path, site: &str) -> Result<Option<&'stat
 #[cfg(test)]
 #[path = "writeback_tests.rs"]
 mod tests;
+
+#[cfg(all(test, unix))]
+#[path = "session_cycle_tests.rs"]
+mod session_cycle_tests;

@@ -121,7 +121,10 @@ pub async fn record(
     // admin area is exactly the case that needs a session, and asking the
     // person to log in by hand inside each recording defeats `browser auth`.
     writeback::startup_notices(&mur_home()?, profiles);
-    let mut injected = live_state::prepare(&mur_home()?, profiles)?;
+    // The one place the state key's store is chosen; everything below takes
+    // it as a parameter so the session's state cycle runs under test (#2562).
+    let store = KeychainStateKeyStore;
+    let mut injected = live_state::prepare(&mur_home()?, profiles, &store)?;
     let state_args = live_state::args(injected.as_ref(), &args);
     args.extend(state_args);
     // Without this, test/automation recording fell through to
@@ -212,28 +215,11 @@ pub async fn record(
     // The session hands its rotated state back on exit: whole for one
     // profile, split per profile by host for several (#2360). Any login
     // dropped on the way is reported on the profile's next use.
-    let targets = writeback::targets(&mur_home, profiles);
-    let scratch = match targets.sites.is_empty() {
-        false => Some(mur_browser::refresh::scratch_dir(&mur_home)?),
-        true => None,
-    };
-    let export = scratch
-        .as_ref()
-        .map(|dir| mur_browser::refresh::export_path(dir.path()));
-    // The export and the write-back share one stop window: the export is
-    // bounded by `EXPORT_TIMEOUT` inside the proxy, the write-back by
-    // `WRITEBACK_BUDGET` from when it starts (#2360).
-    let result = run_stdio_exporting(server, hook, export.clone()).await;
-    let loaded = injected
-        .as_mut()
-        .map(live_state::InjectedState::take_loaded)
-        .unwrap_or_default();
-    if let Some(export) = &export {
-        let deadline = std::time::Instant::now() + mur_browser::refresh::WRITEBACK_BUDGET;
-        let store = mur_browser::state::KeychainStateKeyStore;
-        writeback::write_back(&mur_home, &targets, loaded, export, deadline, &store);
-    }
-    drop(scratch);
+    let result =
+        writeback::around_session(&mur_home, profiles, injected.as_mut(), &store, |export| {
+            run_stdio_exporting(server, hook, export)
+        })
+        .await;
     // Removes the token-bearing config directory (no-op for test/automation)
     // and the decrypted session file.
     drop(live_config);

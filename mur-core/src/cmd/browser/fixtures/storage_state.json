@@ -1,0 +1,33 @@
+{
+  "cookies": [
+    {
+      "name": "sid",
+      "value": "{{TOKEN}}",
+      "domain": ".app.example.com",
+      "path": "/",
+      "expires": {{EXPIRES}},
+      "httpOnly": true,
+      "secure": true,
+      "sameSite": "Lax"
+    },
+    {
+      "name": "_ga",
+      "value": "GA1.1.123456789.1700000000",
+      "domain": ".example.com",
+      "path": "/",
+      "expires": {{EXPIRES}},
+      "httpOnly": false,
+      "secure": false,
+      "sameSite": "Lax"
+    }
+  ],
+  "origins": [
+    {
+      "origin": "https://app.example.com",
+      "localStorage": [
+        { "name": "userToken", "value": "{{TOKEN}}" },
+        { "name": "theme", "value": "dark" }
+      ]
+    }
+  ]
+}

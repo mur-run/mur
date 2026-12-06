@@ -491,6 +491,26 @@ where
     run_io_inner(agent_in, agent_out, server_in, server_out, hook, None).await
 }
 
+/// [`run_io`] with [`run_stdio_exporting`]'s session-end export, so a test
+/// can drive the real export path with in-memory pipes and a fake server.
+pub async fn run_io_exporting<H, AI, AO, SI, SO>(
+    agent_in: AI,
+    agent_out: AO,
+    server_in: SI,
+    server_out: SO,
+    hook: H,
+    export: Option<&std::path::Path>,
+) -> Result<()>
+where
+    H: Hook,
+    AI: AsyncRead + Unpin + Send + 'static,
+    AO: AsyncWrite + Unpin + Send + 'static,
+    SI: AsyncWrite + Unpin + Send + 'static,
+    SO: AsyncRead + Unpin + Send + 'static,
+{
+    run_io_inner(agent_in, agent_out, server_in, server_out, hook, export).await
+}
+
 pub(crate) async fn run_io_inner<H, AI, AO, SI, SO>(
     agent_in: AI,
     mut agent_out: AO,
