@@ -241,6 +241,7 @@ async fn review_hitl_reply_dropped_when_the_review_ends() {
     super::on_finished(
         &mut app,
         crate::cmd::fleet::review::murmur::bridge::Outcome::Err("x".into()),
+        &super::test_fixtures::tx(),
     );
     assert!(app.hitl.is_none(), "no orphan review modal");
     assert_eq!(app.hitl_origin, HitlOrigin::Own);

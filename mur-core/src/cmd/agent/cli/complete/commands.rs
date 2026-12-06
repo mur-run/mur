@@ -180,7 +180,7 @@ pub(super) const COMMANDS: &[(&str, &str, Args)] = &[
     ("auto", "session-wide auto-approval", Args::Fixed(ON_OFF)),
     (
         "background",
-        "move the running !command to the background (same as /bg)",
+        "move the running !command, else the running turn, to the background (same as /bg)",
         Args::None,
     ),
     (

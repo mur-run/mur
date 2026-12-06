@@ -312,6 +312,43 @@ async fn request_quit_while_attached_defers_quit() {
     assert!(app.review.is_none());
 }
 
+/// A graceful close quits through `finish_quit`: the Ctrl+D that armed it
+/// returned before cancelling anything, so a turn sent to the background
+/// during the review must be cancelled when `Finished` lands, not orphaned.
+#[tokio::test]
+async fn graceful_close_cancels_background_turns() {
+    use crate::cmd::agent::cli::bg_turn::{BgState, BgTurn};
+    let tmp = home();
+    let mut app = app_at(tmp.path());
+    attach(&mut app);
+    start_turn(&mut app, Some(TASK));
+    app.bg_turns.push_for_test(BgTurn {
+        task_id: "BG-1".into(),
+        channel_id: "ch-bg".into(),
+        handle: "7".into(),
+        started: std::time::Instant::now(),
+        state: BgState::Running,
+        note: None,
+    });
+    let (stx, mut srx) = super::test_fixtures::stream();
+
+    handle_event(&mut app, ctrl_d(), &stx).await;
+    assert!(!app.should_quit, "closing defers the quit");
+    assert!(srx.try_recv().is_err(), "nothing cancelled yet");
+
+    handle_stream(&mut app, StreamMsg::ReviewFinished(ran()), &stx);
+
+    assert!(app.should_quit);
+    // No runtime is up, so the cancel dial fails and says so: proof it ran.
+    let msg = tokio::time::timeout(std::time::Duration::from_secs(10), srx.recv())
+        .await
+        .expect("cancel attempted in time");
+    assert!(
+        matches!(&msg, Some(StreamMsg::Note(n)) if n.starts_with("cancel failed")),
+        "got {msg:?}"
+    );
+}
+
 /// Control: `Finished` without closing leaves MURMUR open.
 #[test]
 fn finished_without_closing_does_not_quit() {

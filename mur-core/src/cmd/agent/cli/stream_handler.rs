@@ -5,6 +5,11 @@
 use super::*;
 
 pub(super) fn handle_stream(app: &mut App, msg: StreamMsg, tx: &mpsc::Sender<StreamMsg>) {
+    // A turn moved to the background (#2712) is no longer `current_task_id`;
+    // its events are its own, not noise to drop.
+    let Some(msg) = bg_turn::route(app, msg) else {
+        return;
+    };
     // Drop events from a turn that is no longer current (cancelled, cleared, or
     // already finished) so a still-running worker can't splice its tokens/reply
     // into a later turn. `Note` carries no task id and is always shown.
@@ -322,7 +327,7 @@ pub(super) fn handle_stream(app: &mut App, msg: StreamMsg, tx: &mpsc::Sender<Str
         } => app.update_step_tokens(&step_id, tokens),
         StreamMsg::EgressDenied(ev) => on_egress_denied(app, ev),
         StreamMsg::ReviewReq(req) => review::on_request(app, req),
-        StreamMsg::ReviewFinished(outcome) => review::on_finished(app, outcome),
+        StreamMsg::ReviewFinished(outcome) => review::on_finished(app, outcome, tx),
         StreamMsg::ReviewCancelFailed(e) => review::keys::on_cancel_failed(app, &e),
         StreamMsg::ManageDone(res) => {
             app.manage_busy = None;
