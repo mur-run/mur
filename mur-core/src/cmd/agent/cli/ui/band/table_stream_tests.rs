@@ -92,9 +92,9 @@ fn corpora() -> [(&'static str, String); 3] {
     ]
 }
 
-/// One `#[test]` per corpus for each sweep below: nextest runs them in
-/// parallel, so no single test carries the whole sweep past CI's per-test
-/// timeout on slow runners (Windows ran the combined sweep > 120s).
+// One `#[test]` per corpus for each sweep below: nextest runs them in
+// parallel, so no single test carries the whole sweep past CI's per-test
+// timeout on slow runners (Windows ran the combined sweep > 120s).
 macro_rules! per_corpus {
     ($sweep:ident: $($test:ident => $corpus:ident),+ $(,)?) => {
         $(
@@ -130,20 +130,46 @@ fn whole_line_and_char_deltas(name: &str, text: &str) {
     }
 }
 
-/// The reply delivered as one head delta ending at each line start, then the
-/// rest a line at a time: covers "header complete, delimiter not yet" at every
-/// band fill level. Mid-line splits are the char-by-char case above.
-per_corpus!(every_line_split:
-    every_line_split_dense => dense,
-    every_line_split_spaced => spaced,
-    every_line_split_pipe_prose => pipe_prose,
+// The reply delivered as one head delta ending at each line start, then the
+// rest a line at a time: covers "header complete, delimiter not yet" at every
+// band fill level. Mid-line splits are the char-by-char case above.
+// Sharded by band height as well as corpus: one corpus over every height
+// still ran > 120s on the Windows runner. Each shard stays below the
+// whole_line_and_char_deltas tests, which pass there.
+macro_rules! per_corpus_height {
+    ($($corpus:ident: $($test:ident => $heights:expr),+);+ $(;)?) => {
+        $($(
+            #[test]
+            fn $test() {
+                every_line_split(stringify!($corpus), &$corpus(), &$heights);
+            }
+        )+)+
+    };
+}
+
+per_corpus_height!(
+    dense:
+        every_line_split_dense_vh4_5 => [4, 5],
+        every_line_split_dense_vh6_7 => [6, 7],
+        every_line_split_dense_vh8_10 => [8, 10],
+        every_line_split_dense_vh14 => [14];
+    spaced:
+        every_line_split_spaced_vh4_5 => [4, 5],
+        every_line_split_spaced_vh6_7 => [6, 7],
+        every_line_split_spaced_vh8_10 => [8, 10],
+        every_line_split_spaced_vh14 => [14];
+    pipe_prose:
+        every_line_split_pipe_prose_vh4_5 => [4, 5],
+        every_line_split_pipe_prose_vh6_7 => [6, 7],
+        every_line_split_pipe_prose_vh8_10 => [8, 10],
+        every_line_split_pipe_prose_vh14 => [14];
 );
 
-fn every_line_split(name: &str, text: &str) {
+fn every_line_split(name: &str, text: &str, heights: &[u16]) {
     let text = text.to_string();
     {
         let starts: Vec<usize> = text.match_indices('\n').map(|(i, _)| i + 1).collect();
-        for vh in [4u16, 5, 6, 7, 8, 10, 14] {
+        for &vh in heights {
             for &k in &starts {
                 let (head, tail) = text.split_at(k);
                 let mut deltas = vec![head];
