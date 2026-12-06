@@ -47,7 +47,9 @@ fn allow(hash: &str, id: &str, surface: &str) -> HitlResponse {
 
 #[tokio::test]
 async fn a_machine_surface_allow_still_reaches_the_human() {
-    for surface in ["reviewer", "shadow", "auto", "unknown", "made-up", ""] {
+    for surface in [
+        "reviewer", "shadow", "auto", "unknown", "made-up", "", "mcp",
+    ] {
         let tmp = tempfile::tempdir().unwrap();
         let id = Arc::new(AgentIdentity::generate());
         let s = store_with(tmp.path(), id.clone());
@@ -67,7 +69,7 @@ async fn a_machine_surface_allow_still_reaches_the_human() {
 
 #[tokio::test]
 async fn a_human_surface_allow_still_settles() {
-    for surface in ["cli", "hub", "ios", "mcp"] {
+    for surface in ["cli", "hub", "ios"] {
         let tmp = tempfile::tempdir().unwrap();
         let s = store(tmp.path());
         s.record(allow("h", "a", surface)).await;

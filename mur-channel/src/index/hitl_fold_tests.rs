@@ -106,7 +106,7 @@ fn fold_hitl_agrees_with_closes_request_for_every_actor_and_surface() {
         (CLI_SURFACE, true, false),
         (HUB_SURFACE, true, false),
         (IOS_SURFACE, true, false),
-        (MCP_SURFACE, true, false),
+        (MCP_SURFACE, false, false),
         (AUTO_SURFACE, false, true),
         (POLICY_SURFACE, false, true),
         (REVIEWER_SURFACE, false, false),

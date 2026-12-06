@@ -115,7 +115,7 @@ async fn park_answer_rerun(surface: &str) -> (GateDecision, usize) {
 
 #[tokio::test]
 async fn a_non_human_surface_answer_does_not_settle_the_gate() {
-    for surface in ["auto", "policy", "reviewer", "shadow", "unknown", ""] {
+    for surface in ["auto", "policy", "reviewer", "shadow", "unknown", "", "mcp"] {
         let (next, requests) = park_answer_rerun(surface).await;
         assert!(
             !next.allow && next.deferred,
@@ -127,7 +127,7 @@ async fn a_non_human_surface_answer_does_not_settle_the_gate() {
 
 #[tokio::test]
 async fn a_human_surface_answer_still_settles_the_gate() {
-    for surface in ["hub", "cli", "mcp", "ios"] {
+    for surface in ["hub", "cli", "ios"] {
         let (next, _) = park_answer_rerun(surface).await;
         assert!(next.allow, "a `{surface}` answer must release: {next:?}");
     }
@@ -182,7 +182,7 @@ async fn park_answer_wait(surface: &str) -> GateDecision {
 /// answer is ignored and the wait times out closed.
 #[tokio::test]
 async fn a_non_human_surface_answer_does_not_release_a_waiting_gate() {
-    for surface in ["auto", "policy", "reviewer", "shadow", "unknown", ""] {
+    for surface in ["auto", "policy", "reviewer", "shadow", "unknown", "", "mcp"] {
         let d = park_answer_wait(surface).await;
         assert!(
             !d.allow && d.reason == "hitl timeout",
@@ -193,7 +193,7 @@ async fn a_non_human_surface_answer_does_not_release_a_waiting_gate() {
 
 #[tokio::test]
 async fn a_human_surface_answer_still_releases_a_waiting_gate() {
-    for surface in ["hub", "cli", "mcp", "ios"] {
+    for surface in ["hub", "cli", "ios"] {
         let d = park_answer_wait(surface).await;
         assert!(d.allow, "a `{surface}` answer must release: {d:?}");
     }
@@ -204,7 +204,7 @@ async fn a_human_surface_answer_still_releases_a_waiting_gate() {
 /// it does not settle the gate, so the re-run asks again.
 #[tokio::test]
 async fn a_machine_surface_deny_does_not_settle_the_gate() {
-    for surface in ["auto", "policy", "reviewer", "shadow", "unknown", ""] {
+    for surface in ["auto", "policy", "reviewer", "shadow", "unknown", "", "mcp"] {
         let tmp = TempDir::new().unwrap();
         let _router = crate::channel_writer::plant_writer_identity(tmp.path());
         let ch = ChannelService::open(tmp.path())
@@ -292,7 +292,7 @@ async fn a_machine_answer_newer_than_a_human_allow_does_not_override_it() {
 /// Wait path: a machine deny does not end the wait; it times out closed.
 #[tokio::test]
 async fn a_machine_surface_deny_does_not_release_or_end_a_waiting_gate() {
-    for surface in ["auto", "policy", "reviewer", "shadow", "unknown", ""] {
+    for surface in ["auto", "policy", "reviewer", "shadow", "unknown", "", "mcp"] {
         let tmp = TempDir::new().unwrap();
         let _router = crate::channel_writer::plant_writer_identity(tmp.path());
         let ch = ChannelService::open(tmp.path())
