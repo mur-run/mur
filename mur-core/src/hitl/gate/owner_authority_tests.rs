@@ -2,6 +2,7 @@
 //! the predicate. Each case parks a request, writes one answer, and asks the
 //! gate again: `allow` means the answer settled it.
 
+use super::test_support::{destructive, unattended};
 use super::*;
 use crate::hitl::authority_fixtures::{
     Labelled, enroll, human_signer, human_write, owned_workflow, previous_human_key, rekey_human,
@@ -10,25 +11,6 @@ use mur_channel::service::HumanSign;
 use mur_common::channel::ChannelActor;
 use mur_common::identity::AgentIdentity;
 use tempfile::TempDir;
-
-fn destructive() -> ActionRequest {
-    ActionRequest {
-        tier: RiskTier::Destructive,
-        tool_name: "bash".into(),
-        tool_input: serde_json::json!({ "cmd": "rm -rf build" }),
-        step_or_call_id: "s0".into(),
-        agent_id: "mur".into(),
-        summary: "rm".into(),
-    }
-}
-
-fn unattended() -> GatePolicy {
-    GatePolicy {
-        yes: false,
-        unanswered: Unanswered::Defer,
-        auto_approve_tiers: vec![],
-    }
-}
 
 /// `--yes` at a terminal: the gate writes its own `System` audit answer.
 fn interactive_yes() -> GatePolicy {

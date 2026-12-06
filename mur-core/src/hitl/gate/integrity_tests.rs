@@ -5,85 +5,13 @@
 //! the signed head in `channel-heads/`. The gate must treat a log that fails
 //! either as untrustworthy: never release on it, ask again or deny.
 
+use super::test_support::{
+    ago, append_router, attended, destructive as action, hash_of, setup, unattended,
+};
 use super::*;
 use crate::channel_writer::CONTROL_PLANE_AGENT;
 use mur_common::channel::ChannelActor;
 use tempfile::TempDir;
-
-fn action() -> ActionRequest {
-    ActionRequest {
-        tier: RiskTier::Destructive,
-        tool_name: "bash".into(),
-        tool_input: serde_json::json!({ "cmd": "rm -rf build" }),
-        step_or_call_id: "s0".into(),
-        agent_id: "mur".into(),
-        summary: "rm".into(),
-    }
-}
-
-fn unattended() -> GatePolicy {
-    GatePolicy {
-        yes: false,
-        unanswered: Unanswered::Defer,
-        auto_approve_tiers: vec![],
-    }
-}
-
-fn attended() -> GatePolicy {
-    GatePolicy {
-        yes: false,
-        unanswered: Unanswered::Wait,
-        auto_approve_tiers: vec![],
-    }
-}
-
-/// A disk-keyed home (so every router append seals the head) and a channel.
-fn setup() -> (TempDir, String) {
-    let tmp = TempDir::new().unwrap();
-    crate::channel_writer::plant_writer_identity(tmp.path());
-    let ch = ChannelService::open(tmp.path())
-        .unwrap()
-        .create_for_workflow("g", mur_channel::service::ChannelOwner::Legacy)
-        .unwrap();
-    (tmp, ch.id)
-}
-
-fn hash_of(ch: &str, a: &ActionRequest) -> String {
-    action_hash(
-        &a.tool_name,
-        &a.tool_input,
-        ch,
-        &a.step_or_call_id,
-        &a.agent_id,
-    )
-}
-
-fn ago(d: chrono::Duration) -> chrono::DateTime<chrono::Utc> {
-    chrono::Utc::now() - d
-}
-
-fn append_router(
-    home: &Path,
-    ch: &str,
-    actor: ChannelActor,
-    kind: EventKind,
-    payload: serde_json::Value,
-) {
-    let svc = ChannelService::open(home).unwrap();
-    crate::channel_writer::append_as_writer(
-        &svc,
-        home,
-        ch,
-        crate::channel_writer::Authorship::out_of_role(
-            crate::channel_writer::Signer::ControlPlane,
-            actor,
-        ),
-        kind,
-        payload,
-        None,
-    )
-    .unwrap();
-}
 
 fn request_at(home: &Path, ch: &str, id: &str, hash: &str, at: chrono::DateTime<chrono::Utc>) {
     let q = HitlRequest {

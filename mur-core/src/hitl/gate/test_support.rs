@@ -108,3 +108,71 @@ pub(super) fn control_plane_as(actor: ChannelActor) -> Authorship<'static> {
 pub(super) fn answer_human(home: &Path, ch: &str, hitl_id: &str, allow: bool) {
     answer_signed(home, ch, hitl_id, allow, "cli", Authorship::local_human());
 }
+
+/// A destructive `bash` call running `cmd` (summary = `cmd`), for tests
+/// that need several distinct actions.
+pub(super) fn destructive_cmd(cmd: &str) -> ActionRequest {
+    ActionRequest {
+        tool_input: serde_json::json!({ "cmd": cmd }),
+        summary: cmd.into(),
+        ..destructive()
+    }
+}
+
+/// Someone is at the terminal: wait for the answer instead of parking.
+pub(super) fn attended() -> GatePolicy {
+    GatePolicy {
+        yes: false,
+        unanswered: Unanswered::Wait,
+        auto_approve_tiers: vec![],
+    }
+}
+
+/// A disk-keyed home (router identity planted, so every router append seals
+/// the head) and one workflow channel in it.
+pub(super) fn setup() -> (tempfile::TempDir, String) {
+    let tmp = tempfile::TempDir::new().unwrap();
+    crate::channel_writer::plant_writer_identity(tmp.path());
+    let ch = ChannelService::open(tmp.path())
+        .unwrap()
+        .create_for_workflow("g", mur_channel::service::ChannelOwner::Legacy)
+        .unwrap();
+    (tmp, ch.id)
+}
+
+/// The `action_hash` the gate computes for `a` on `ch`.
+pub(super) fn hash_of(ch: &str, a: &ActionRequest) -> String {
+    action_hash(
+        &a.tool_name,
+        &a.tool_input,
+        ch,
+        &a.step_or_call_id,
+        &a.agent_id,
+    )
+}
+
+/// `d` before now.
+pub(super) fn ago(d: chrono::Duration) -> chrono::DateTime<chrono::Utc> {
+    chrono::Utc::now() - d
+}
+
+/// Append a router-signed event speaking as `actor`, as the router would.
+pub(super) fn append_router(
+    home: &Path,
+    ch: &str,
+    actor: ChannelActor,
+    kind: EventKind,
+    payload: serde_json::Value,
+) {
+    let svc = ChannelService::open(home).unwrap();
+    crate::channel_writer::append_as_writer(
+        &svc,
+        home,
+        ch,
+        control_plane_as(actor),
+        kind,
+        payload,
+        None,
+    )
+    .unwrap();
+}
