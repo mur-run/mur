@@ -2,10 +2,13 @@
 //! §5, §7.2): the send gate answered from the composer, transcript `Show`s,
 //! and `Finished`.
 
+use tokio::sync::mpsc;
+
 use super::render::finished_block;
 use super::state::Awaiting;
 use crate::cmd::agent::cli::ReviewEsc;
 use crate::cmd::agent::cli::app::App;
+use crate::cmd::agent::cli::stream::StreamMsg;
 use crate::cmd::fleet::review::constants::REVIEW_LEFT_PAUSED_NOTICE;
 use crate::cmd::fleet::review::murmur::bridge::{DriverReq, Outcome};
 use crate::cmd::fleet::review::note::{LineMode, send_answer_for};
@@ -116,13 +119,15 @@ pub(super) fn answer_confirm(app: &mut App, line: &str) {
 }
 
 /// §7.2: render the outcome, join the worker, release the session. A
-/// graceful close (§4.4.1) quits only now, after the turn was ledgered.
-pub fn on_finished(app: &mut App, outcome: Outcome) {
+/// graceful close (§4.4.1) quits only now, after the turn was ledgered, and
+/// through `finish_quit`: the Ctrl+D that armed it returned before cancelling
+/// anything, so this is the only place left to do it.
+pub fn on_finished(app: &mut App, outcome: Outcome, tx: &mpsc::Sender<StreamMsg>) {
     app.push_system(finished_block(&outcome));
     super::hitl::drop_all(app);
     let session = app.review.take();
     if session.as_ref().is_some_and(|s| s.closing) {
-        app.should_quit = true;
+        crate::cmd::agent::cli::hitl::finish_quit(app, tx);
     }
     if let Some(handle) = session.and_then(|s| s.handle) {
         // `Finished` is the worker's last statement, so this returns at once;

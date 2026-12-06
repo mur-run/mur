@@ -134,7 +134,7 @@ pub(super) async fn handle_slash(app: &mut App, cmd: SlashCmd, tx: &mpsc::Sender
             // fresh conversation after the reset. Same reason for a running
             // `!cmd` (D8): otherwise the process runs on invisibly and its
             // report lands in the new conversation.
-            cancel_in_flight(app, tx);
+            bg_turn::park_or_cancel(app, tx);
             stop_shell(app, false);
             match Session::create(&app.home, &app.agent) {
                 Ok(s) => app.start_new_session(s),
@@ -148,9 +148,9 @@ pub(super) async fn handle_slash(app: &mut App, cmd: SlashCmd, tx: &mpsc::Sender
                 app.push_system(format!("{n} background job{s} still running — /jobs"));
             }
         }
+        SlashCmd::Bg => bg_turn::background(app, tx),
         cmd @ (SlashCmd::Jobs(_)
         | SlashCmd::Fg(_)
-        | SlashCmd::Bg
         | SlashCmd::Kill(_)
         | SlashCmd::JobsMoved { .. }) => jobs_cmd::dispatch(app, cmd),
         SlashCmd::Sessions => match persist::list_recent(&app.home, &app.agent, RECENT_LIMIT) {
@@ -215,12 +215,10 @@ pub(super) async fn handle_slash(app: &mut App, cmd: SlashCmd, tx: &mpsc::Sender
                 }
                 return;
             }
-            // Cancel any in-flight stream before we potentially switch channels.
+            // An in-flight turn keeps running in the background when it can;
+            // otherwise it is cancelled before we potentially switch channels.
             if app.streaming {
-                if let Some(tid) = app.current_task_id.clone() {
-                    let _ = cancel_task(app.home.clone(), app.agent.clone(), tid).await;
-                }
-                app.finish_partial();
+                bg_turn::park_or_cancel(app, tx);
             }
             match target {
                 Some(t) => {
@@ -267,7 +265,11 @@ pub(super) async fn handle_slash(app: &mut App, cmd: SlashCmd, tx: &mpsc::Sender
                         });
                     match listed {
                         Ok((conversations, runs)) => match listing(&conversations, &runs) {
-                            Some(out) => app.push_system(out),
+                            Some(out) => app.push_system(bg_turn::mark_rows(
+                                &app.bg_turns,
+                                &conversations,
+                                out,
+                            )),
                             None => app.push_system("no channels yet"),
                         },
                         Err(e) => app.push_system(format!("could not list channels: {e}")),

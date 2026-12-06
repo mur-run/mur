@@ -13,13 +13,14 @@ pub(super) fn cancel_in_flight(app: &mut App, tx: &mpsc::Sender<StreamMsg>) {
     }
     if let Some(task_id) = app.current_task_id.clone() {
         let (h, a, t) = (app.home.clone(), app.agent.clone(), tx.clone());
-        tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
             if let Err(e) = cancel_task(h, a, task_id).await {
                 let _ = t
                     .send(StreamMsg::Note(format!("cancel failed: {e:#}")))
                     .await;
             }
         });
+        app.track_cancel(handle);
     }
     app.finish_partial();
 }
@@ -36,7 +37,17 @@ pub(super) fn request_quit(app: &mut App, tx: &mpsc::Sender<StreamMsg>) {
     if jobs_cmd::quit_needs_confirm(app) {
         return;
     }
+    finish_quit(app, tx);
+}
+
+/// The one way MURMUR actually stops. Every quit that gets past its own
+/// confirmation (Ctrl+D, double Ctrl+C, a review's graceful close) ends
+/// here, so none of them can leave a turn or a process group behind.
+pub(super) fn finish_quit(app: &mut App, tx: &mpsc::Sender<StreamMsg>) {
     cancel_in_flight(app, tx);
+    // The runtime has no disconnect fallback for a backgrounded turn: one
+    // not cancelled here runs on until its deadline.
+    bg_turn::cancel_all(app, tx);
     // Hard: the event loop is about to stop, so nothing is left to run the
     // escalation timer, and dropping the task would only `kill_on_drop` the
     // direct shell and leave its group. Covers a slot still `Cancelling`
@@ -72,7 +83,7 @@ pub(super) fn handle_ctrl_c(app: &mut App, tx: &mpsc::Sender<StreamMsg>) {
             if jobs_cmd::quit_needs_confirm(app) {
                 return;
             }
-            app.should_quit = true;
+            finish_quit(app, tx);
         } else {
             app.last_ctrl_c_at = Some(std::time::Instant::now());
             app.ctrl_c_hint = true;
@@ -406,4 +417,33 @@ fn deny_row(app: &App) -> Option<usize> {
     ui::hitl_choices(app.hitl_origin)
         .iter()
         .position(|c| *c == ui::HitlChoice::Deny)
+}
+
+/// How long teardown waits for outstanding `tasks/cancel` dials. A dial is a
+/// local socket round-trip, so this only bites when the runtime is wedged;
+/// then quitting still wins over waiting.
+pub(super) const CANCEL_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+impl App {
+    /// Remember a spawned cancel so teardown can wait for it. Finished
+    /// handles are pruned here, so the list never grows past what is live.
+    pub(super) fn track_cancel(&mut self, handle: tokio::task::JoinHandle<()>) {
+        self.cancels.retain(|h| !h.is_finished());
+        self.cancels.push(handle);
+    }
+}
+
+/// Await every outstanding cancel, bounded by `timeout`. Returns `false`
+/// when the bound hit first; the stragglers are aborted so nothing outlives
+/// the TUI.
+pub(super) async fn drain_cancels(app: &mut App, timeout: std::time::Duration) -> bool {
+    let handles = std::mem::take(&mut app.cancels);
+    let aborts: Vec<_> = handles.iter().map(|h| h.abort_handle()).collect();
+    let done = tokio::time::timeout(timeout, futures::future::join_all(handles))
+        .await
+        .is_ok();
+    if !done {
+        aborts.iter().for_each(|a| a.abort());
+    }
+    done
 }

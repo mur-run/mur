@@ -199,12 +199,20 @@ pub(super) async fn run_tui(
     let (panel_rx, panel_handle) = panel::start(&app.home, &app.agent, &cwd);
     app.panel = Some(panel_handle);
     let result = event_loop(&mut terminal, &mut app, panel_rx).await;
+    // A quit spawns `tasks/cancel` dials and returns at once; without this
+    // wait the runtime drops them with the process and a backgrounded turn
+    // runs on to its deadline.
+    let cancels_drained = hitl::drain_cancels(&mut app, hitl::CANCEL_DRAIN_TIMEOUT).await;
     // Before the guard drop: a job writing from its TERM handler must not
     // land on a restored terminal.
     jobs_cmd::shutdown(&mut app).await;
 
     drop(_guard);
     let _ = terminal.show_cursor();
+    // After the guard: raw mode would mangle the line.
+    if !cancels_drained {
+        eprintln!("murmur: some cancels did not finish in time; those turns may still be running");
+    }
     result
 }
 

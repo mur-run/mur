@@ -196,14 +196,15 @@ async fn dispatch_event(app: &mut App, ev: Event, tx: &mpsc::Sender<StreamMsg>) 
             match key.code {
                 KeyCode::Char('d') if ctrl => request_quit(app, tx),
                 KeyCode::Char('c') if ctrl => handle_ctrl_c(app, tx),
-                // Ctrl+B backgrounds a running `!cmd`; otherwise it keeps
-                // its emacs meaning (cursor back) via the fallthrough.
+                // Ctrl+B backgrounds a running `!cmd`, else the running agent
+                // turn; with neither it keeps its emacs meaning (cursor
+                // back) via the fallthrough.
                 KeyCode::Char('b')
-                    if ctrl && app.live_shell.as_ref().is_some_and(|l| l.detachable) =>
+                    if ctrl
+                        && (app.live_shell.as_ref().is_some_and(|l| l.detachable)
+                            || (app.live_shell.is_none() && app.streaming)) =>
                 {
-                    if let Err(note) = jobs_cmd::detach_foreground(app) {
-                        app.push_system(note);
-                    }
+                    bg_turn::background(app, tx);
                 }
                 KeyCode::Char('u') if ctrl => app.clear_input(),
                 KeyCode::Char('v') if ctrl => {

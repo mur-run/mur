@@ -156,6 +156,9 @@ pub struct App {
     pub chooser_grow: i16,
     pub spinner: usize,
     pub should_quit: bool,
+    /// `tasks/cancel` dials still in flight. Teardown awaits them (bounded)
+    /// so a quit never exits before the runtime hears the cancel.
+    pub cancels: Vec<tokio::task::JoinHandle<()>>,
     /// Session-wide auto-approval of every tool call. ON by default: a
     /// session starts approving, `--ask` or `/auto off` makes it ask first.
     /// Never persisted — the next `mur agent cli` starts from the default
@@ -240,6 +243,8 @@ pub struct App {
     pub live_shell: Option<LiveShell>,
     /// Background `!cmd &` jobs (cap, routing, per-channel queue).
     pub jobs: super::shell::Jobs,
+    /// Agent turns moved to the background (#2712).
+    pub bg_turns: super::bg_turn::BgTurns,
     /// Bumped by `/new` and a channel switch, so a job knows which
     /// conversation it started in.
     pub session_epoch: u64,
@@ -476,6 +481,7 @@ impl App {
             chooser_grow: 0,
             spinner: 0,
             should_quit: false,
+            cancels: Vec::new(),
             auto_approve: true,
             session_tool_allow: HashSet::new(),
             persist_warned: false,
@@ -503,6 +509,7 @@ impl App {
             shell: Default::default(),
             live_shell: None,
             jobs: Default::default(),
+            bg_turns: Default::default(),
             session_epoch: 0,
             jobs_quit_armed_at: None,
             overlay_title: None,

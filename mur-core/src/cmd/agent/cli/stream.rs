@@ -564,6 +564,22 @@ pub async fn steer_turn(
     Ok(())
 }
 
+/// Tell the runtime this turn is now unattended (#2712): an approval nobody
+/// answers parks for a human instead of timing out.
+pub async fn background_turn(home: PathBuf, agent: String, task_id: String) -> Result<()> {
+    tokio::task::spawn_blocking(move || {
+        dial_method(
+            &home,
+            &agent,
+            "turn/background",
+            json!({ "task_id": task_id, "background": true }),
+            DialMode::RequireRunning,
+        )
+    })
+    .await??;
+    Ok(())
+}
+
 /// Cancel the in-flight task by id on a fresh connection. Best-effort: the
 /// partial reply already streamed is kept by the caller.
 pub async fn cancel_task(home: PathBuf, agent: String, task_id: String) -> Result<()> {

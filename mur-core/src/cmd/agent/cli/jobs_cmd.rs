@@ -304,6 +304,7 @@ pub(super) fn list_text(app: &App, now: Instant) -> String {
             format!("{head} {} {elapsed}", j.cmd)
         })
         .collect();
+    lines.extend(super::bg_turn::list_lines(app, now));
     if lines.is_empty() {
         lines.push("no background jobs".into());
     }

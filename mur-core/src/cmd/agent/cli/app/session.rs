@@ -49,6 +49,7 @@ impl App {
         let session = Session::open_existing(&self.home, &self.agent, channel_id)?;
         let turns = super::super::persist::load(&self.home, channel_id, &self.agent)?;
         self.session = session;
+        self.bg_turns.mark_read(channel_id);
         self.session_epoch += 1;
         self.channel = None;
         self.pending_channel = None;
