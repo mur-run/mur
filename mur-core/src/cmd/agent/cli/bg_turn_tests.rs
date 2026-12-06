@@ -1,0 +1,190 @@
+//! #2712: `/bg`, Ctrl+B, `/new` and a channel switch move a running agent
+//! turn to the background; its end and its approvals are routed by task id,
+//! never into the conversation in front.
+
+use super::super::app::{App, SlashCmd};
+use super::super::slash_cmds::handle_slash;
+use super::super::stream::StreamMsg;
+use super::super::stream_handler::handle_stream;
+use super::*;
+use serde_json::json;
+
+/// A fixture with a running turn in a real channel: the user line is
+/// persisted (so `app.channel` is set), the agent is mid-reply.
+fn running_turn() -> (App, String, String) {
+    let mut app = App::test_fixture();
+    let task = app.begin_user_turn("long job").expect("persisted");
+    let channel = app.channel.as_ref().expect("channel").id.clone();
+    (app, task, channel)
+}
+
+fn done(task_id: &str, reply: &str) -> StreamMsg {
+    StreamMsg::Done {
+        task_id: task_id.into(),
+        task: Box::new(json!({
+            "id": task_id,
+            "state": "completed",
+            "messages": [{"role": "agent", "parts": [{"kind": "text", "text": reply}]}],
+        })),
+    }
+}
+
+fn agent_lines(app: &App, channel: &str) -> Vec<String> {
+    super::super::persist::load(&app.home, channel, &app.agent)
+        .unwrap()
+        .into_iter()
+        .filter(|t| t.role == "agent")
+        .map(|t| t.text)
+        .collect()
+}
+
+#[tokio::test]
+async fn bg_moves_the_turn_and_opens_a_fresh_conversation() {
+    let (tx, _rx) = mpsc::channel(16);
+    let (mut app, task, channel) = running_turn();
+    handle_slash(&mut app, SlashCmd::Bg, &tx).await;
+    assert!(!app.streaming && app.current_task_id.is_none());
+    assert!(app.bg_turns.contains(&task));
+    assert!(
+        app.channel.is_none(),
+        "a new, empty conversation is in front"
+    );
+    assert!(
+        app.messages
+            .iter()
+            .any(|m| m.text.contains("moved to the background"))
+    );
+    assert!(app.bg_turns.in_channel(&channel));
+}
+
+#[tokio::test]
+async fn bg_with_nothing_running_is_only_a_hint() {
+    let (tx, _rx) = mpsc::channel(16);
+    let mut app = App::test_fixture();
+    handle_slash(&mut app, SlashCmd::Bg, &tx).await;
+    assert!(app.bg_turns.len() == 0);
+    assert!(
+        app.messages
+            .last()
+            .unwrap()
+            .text
+            .contains("nothing running")
+    );
+}
+
+#[tokio::test]
+async fn bg_takes_the_bang_command_before_the_turn() {
+    let (tx, _rx) = mpsc::channel(16);
+    let (mut app, task, _) = running_turn();
+    let (c, _r) = tokio::sync::oneshot::channel();
+    app.shell.begin(0, c).unwrap();
+    app.begin_shell("sleep 9");
+    handle_slash(&mut app, SlashCmd::Bg, &tx).await;
+    assert_eq!(app.jobs.len(), 1, "first press: the command");
+    assert!(app.bg_turns.len() == 0 && app.streaming);
+    handle_slash(&mut app, SlashCmd::Bg, &tx).await;
+    assert!(app.bg_turns.contains(&task), "second press: the turn");
+}
+
+#[tokio::test]
+async fn new_leaves_the_turn_running() {
+    let (tx, _rx) = mpsc::channel(16);
+    let (mut app, task, _) = running_turn();
+    handle_slash(&mut app, SlashCmd::Clear, &tx).await;
+    assert!(
+        app.bg_turns.contains(&task),
+        "/new backgrounds, never cancels"
+    );
+    assert!(
+        app.messages
+            .iter()
+            .any(|m| m.text.contains("keeps running in the background"))
+    );
+}
+
+#[tokio::test]
+async fn runtime_accepted_turn_is_not_written_twice() {
+    let (tx, _rx) = mpsc::channel(16);
+    let (mut app, task, channel) = running_turn();
+    detach_turn(&mut app, &tx).unwrap();
+    handle_stream(
+        &mut app,
+        StreamMsg::BgResult {
+            task_id: task.clone(),
+            result: Ok(()),
+        },
+        &tx,
+    );
+    handle_stream(&mut app, done(&task, "all done"), &tx);
+    assert!(app.bg_turns.len() == 0);
+    assert!(
+        agent_lines(&app, &channel).is_empty(),
+        "the runtime writes it, not murmur"
+    );
+    assert!(app.messages.iter().any(|m| m.text.contains("finished")));
+}
+
+#[tokio::test]
+async fn refused_turn_is_written_by_murmur_even_if_it_ended_first() {
+    let (tx, _rx) = mpsc::channel(16);
+    let (mut app, task, channel) = running_turn();
+    detach_turn(&mut app, &tx).unwrap();
+    // The stream ends before `turn/background` answers…
+    handle_stream(&mut app, done(&task, "all done"), &tx);
+    assert!(
+        app.bg_turns.contains(&task),
+        "held until we know who writes"
+    );
+    // …and the runtime refuses: the turn had already settled.
+    handle_stream(
+        &mut app,
+        StreamMsg::BgResult {
+            task_id: task.clone(),
+            result: Err("task already completed".into()),
+        },
+        &tx,
+    );
+    assert_eq!(agent_lines(&app, &channel), vec!["all done".to_string()]);
+}
+
+#[tokio::test]
+async fn a_background_approval_never_takes_the_front_modal() {
+    let (tx, _rx) = mpsc::channel(16);
+    let (mut app, task, _) = running_turn();
+    detach_turn(&mut app, &tx).unwrap();
+    let req = super::super::stream::HitlRequest::from_params(json!({
+        "hitl_id": "h-1",
+        "tool_name": "bash",
+        "tool_input": {"command": "rm -rf build"},
+        "timeout_ms": 1000,
+    }))
+    .remove(0);
+    handle_stream(&mut app, StreamMsg::Hitl { task_id: task, req }, &tx);
+    assert!(app.hitl.is_none());
+    assert!(app.messages.last().unwrap().text.contains(WAITING_MARKER));
+}
+
+#[test]
+fn a_parked_call_marks_its_channel_waiting() {
+    let app = App::test_fixture();
+    let parked = Parked::from_value(&json!({"pending": [
+        {"hitl_id": "h", "task_id": "t", "tool_name": "bash", "label": "bash: ls", "channel_id": "c1"},
+        {"hitl_id": "s", "task_id": "-", "tool_name": "ssh_sign", "label": "ssh"},
+    ]}));
+    assert_eq!(marker_for(&app, &parked, "c1"), Some(WAITING_MARKER));
+    assert_eq!(marker_for(&app, &parked, "c2"), None);
+}
+
+#[test]
+fn status_note_counts_background_turns() {
+    let mut app = App::test_fixture();
+    assert_eq!(status_note(&app), None);
+    app.bg_turns.insert(BgTurn {
+        task_id: "t".into(),
+        channel_id: "c".into(),
+        started: Instant::now(),
+        owner: Owner::Runtime,
+        ended: None,
+    });
+    assert!(status_note(&app).unwrap().starts_with("1 bg turn · "));
+}

@@ -219,6 +219,9 @@ fn empty_pending_approvals() -> HitlApprovals {
 
 mod approval;
 mod background_turn;
+
+/// #2712 (B): the runtime persists a backgrounded turn's reply.
+mod background_reply;
 mod bash_ceiling;
 mod basics;
 mod channel_conversation;

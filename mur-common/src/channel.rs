@@ -308,6 +308,43 @@ pub fn retract_refused_idempotency_key(target_seq: u64) -> String {
     format!("retract-refused:{target_seq}")
 }
 
+/// #2712: key inside an `Agent` `Message` payload marking a reply the runtime
+/// wrote itself, because the turn had been moved to the background and no
+/// client was left to persist it. The value is the turn's end state in the
+/// `mur_job_status` vocabulary ([`BackgroundEnd`]). Additive: readers that do
+/// not know it see an ordinary agent message.
+pub const BACKGROUND_REPLY_PAYLOAD_KEY: &str = "background";
+
+/// How a backgrounded turn ended (`mur_job_status` vocabulary).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum BackgroundEnd {
+    Done,
+    Failed,
+    Stopped,
+}
+
+impl BackgroundEnd {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Done => "done",
+            Self::Failed => "failed",
+            Self::Stopped => "stopped",
+        }
+    }
+
+    /// `None` = not a runtime-written background reply.
+    pub fn from_payload(payload: &serde_json::Value) -> Option<Self> {
+        serde_json::from_value(payload.get(BACKGROUND_REPLY_PAYLOAD_KEY)?.clone()).ok()
+    }
+}
+
+/// The `idempotency_key` of the reply the runtime writes for backgrounded
+/// turn `task_id`, so a retried append is a no-op.
+pub fn background_reply_idempotency_key(task_id: &str) -> String {
+    format!("bg-reply:{task_id}")
+}
+
 /// One append-only line in `~/.mur/channels/<id>/events.jsonl`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChannelEvent {

@@ -5,6 +5,14 @@
 use super::*;
 
 pub(super) fn handle_stream(app: &mut App, msg: StreamMsg, tx: &mpsc::Sender<StreamMsg>) {
+    // #2712: a turn moved to the background is no longer current, but its
+    // end and its approvals still mean something to this session.
+    if let Some(tid) = msg.task_id()
+        && app.current_task_id.as_deref() != Some(tid)
+        && app.bg_turns.contains(tid)
+    {
+        return route_background(app, msg);
+    }
     // Drop events from a turn that is no longer current (cancelled, cleared, or
     // already finished) so a still-running worker can't splice its tokens/reply
     // into a later turn. `Note` carries no task id and is always shown.
@@ -331,6 +339,9 @@ pub(super) fn handle_stream(app: &mut App, msg: StreamMsg, tx: &mpsc::Sender<Str
         }
         StreamMsg::SshCard(m) => super::ssh_card::on_msg(app, m, tx),
         StreamMsg::BrowserCard(m) => super::browser_card::on_msg(app, m, tx),
+        StreamMsg::BgResult { task_id, result } => {
+            super::bg_turn::on_bg_result(app, &task_id, result);
+        }
     }
 }
 
@@ -358,6 +369,31 @@ fn on_egress_denied(app: &mut App, ev: mur_common::egress_event::EgressDenied) {
 }
 
 // ── OS notifications ─────────────────────────────────────────────────────────
+
+/// A backgrounded turn's stream message: its end settles the turn, its
+/// approval is announced (never shown as a modal over another
+/// conversation), and its deltas and steps are dropped — the reply lands in
+/// its own channel.
+fn route_background(app: &mut App, msg: StreamMsg) {
+    match msg {
+        StreamMsg::Done { task_id, task } => {
+            let end = stream::task_outcome(&task).map(|(reply, _)| reply);
+            super::bg_turn::on_stream_end(app, &task_id, end);
+        }
+        StreamMsg::Err { task_id, error }
+        | StreamMsg::TurnLost {
+            task_id,
+            note: error,
+            ..
+        } => {
+            super::bg_turn::on_stream_end(app, &task_id, Err(error));
+        }
+        StreamMsg::Hitl { task_id, req } => {
+            super::bg_turn::on_hitl(app, &task_id, &req.tool_name);
+        }
+        _ => {}
+    }
+}
 
 #[cfg(test)]
 mod tests {
