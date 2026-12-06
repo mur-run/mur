@@ -28,11 +28,13 @@ fn all_four_readers_agree_on_whether_a_response_closed_the_request() {
         (human(), "cli", true),
         (human(), "hub", true),
         (human(), "ios", true),
-        (human(), "mcp", true),
         (ChannelActor::System, "auto", true),
         (ChannelActor::System, "policy", true),
         (human(), "auto", false),
         (human(), "policy", false),
+        // an MCP elicitation answer is never a person: a headless client can
+        // answer it on its own (#2638)
+        (human(), "mcp", false),
         (agent(), "auto", false),
         (agent(), "policy", false),
         // only a Human closes on a human surface: the gate's authority check

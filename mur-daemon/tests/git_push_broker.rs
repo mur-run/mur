@@ -457,7 +457,7 @@ fn decide(w: &World, pending: &[(&str, &str)]) -> Vec<(Folded, bool)> {
 }
 
 /// Machine and unnamed surfaces, signed with an accepted human key (#2628 class).
-const NON_HUMAN: &[&str] = &["auto", "policy", "reviewer", "shadow", "unknown", ""];
+const NON_HUMAN: &[&str] = &["auto", "policy", "reviewer", "shadow", "unknown", "", "mcp"];
 
 #[test]
 fn a_non_human_surface_allow_does_not_release_a_push() {
@@ -491,7 +491,7 @@ fn a_non_human_surface_deny_does_not_end_a_row() {
 
 #[test]
 fn every_human_surface_still_releases_a_push() {
-    for s in ["hub", "cli", "mcp", "ios"] {
+    for s in ["hub", "cli", "ios"] {
         let w = world();
         ask(&w, "r1", H);
         human_says_on(&w, s, "r1", H, true, Utc::now());
