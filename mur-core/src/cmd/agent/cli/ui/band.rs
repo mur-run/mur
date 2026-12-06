@@ -169,13 +169,11 @@ pub(super) fn relocate_prefix(text: &str, prefix: &str) -> Option<usize> {
 /// same alone as it does in context, so the renderer can never want to rewrite
 /// a line that is already in scrollback and can no longer be redrawn.
 pub(super) fn next_block_end(rest: &str) -> usize {
-    let mut in_fence = false;
+    let mut fence = super::fence::FenceState::default();
     let mut off = 0usize;
     for line in rest.split_inclusive('\n') {
-        let trimmed = line.trim();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            in_fence = !in_fence;
-        } else if !in_fence && trimmed.is_empty() {
+        // `step` runs on every line, so the fence state stays in sync.
+        if !fence.step(line) && !fence.inside() && line.trim().is_empty() {
             return off + line.len();
         }
         off += line.len();

@@ -9,6 +9,7 @@ mod approval;
 mod band;
 mod band_window;
 mod chooser;
+mod fence;
 mod hitl;
 mod live;
 mod message;

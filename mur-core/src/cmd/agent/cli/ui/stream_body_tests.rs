@@ -124,3 +124,23 @@ fn a_row_with_extra_cells_ends_the_table() {
     assert!(t.closed);
     assert_eq!(&s[t.end..], "| 3 | 4 |glued words\n");
 }
+
+#[test]
+fn another_marker_inside_a_fence_does_not_close_it() {
+    // Review on #2743: a `~~~` line inside a backtick fence toggled the old
+    // detector out of code, so the table pasted after it was "confirmed".
+    for s in [
+        format!("```\n~~~\n{TABLE}```\n"),
+        format!("~~~\n```\n{TABLE}~~~\n"),
+        format!("````\n```\n{TABLE}````\n"),
+    ] {
+        assert!(table_spans(&s).is_empty(), "table inside a fence:\n{s}");
+        assert!(
+            next_cut_after(&s, 0).is_none_or(|c| c == s.len()),
+            "no cut inside the fence:\n{s}"
+        );
+    }
+    // The fence really closes, and a table after it is a table.
+    let s = format!("```\n~~~\n```\n\n{TABLE}");
+    assert_eq!(table_spans(&s).len(), 1);
+}

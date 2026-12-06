@@ -15,6 +15,7 @@ use ratatui::text::{Line, Span};
 
 use super::super::markdown;
 use super::band::{is_block_boundary, next_boundary_after};
+use super::fence::{FenceState, opener};
 use super::message::{indent_wrapped, raw_body_lines};
 
 /// One confirmed pipe table in a reply's source, as byte offsets.
@@ -30,11 +31,6 @@ pub(super) struct TableSpan {
     /// Where the next block starts once the table is closed: past the blank
     /// line that ended it, or `rows_end` when a fence or heading did.
     pub end: usize,
-}
-
-fn is_fence(line: &str) -> bool {
-    let t = line.trim();
-    t.starts_with("```") || t.starts_with("~~~")
 }
 
 /// Cells of a pipe-table row, or `None` when the line does not open with `|`
@@ -76,16 +72,15 @@ pub(super) fn table_spans(text: &str) -> Vec<TableSpan> {
         })
         .collect();
     let mut out = Vec::new();
-    let mut in_fence = false;
+    let mut fence = FenceState::default();
     let mut i = 0;
     while i < lines.len() {
         let (at, line) = lines[i];
-        if is_fence(line) {
-            in_fence = !in_fence;
+        if fence.step(line) {
             i += 1;
             continue;
         }
-        let confirmed = !in_fence
+        let confirmed = !fence.inside()
             && line.ends_with('\n')
             && lines.get(i + 1).is_some_and(|(_, d)| {
                 d.ends_with('\n') && pipe_cells(line).is_some_and(|h| is_delimiter_row(d, h.len()))
@@ -100,7 +95,7 @@ pub(super) fn table_spans(text: &str) -> Vec<TableSpan> {
         let mut closed = false;
         let mut end = rows_end;
         while let Some(&(row_at, row)) = lines.get(j) {
-            if row.trim().is_empty() || is_fence(row) || row.trim_start().starts_with('#') {
+            if row.trim().is_empty() || opener(row).is_some() || row.trim_start().starts_with('#') {
                 // A blank line still being typed is not an end yet; a fence
                 // or a heading interrupts the table outright.
                 closed = row.ends_with('\n') || !row.trim().is_empty();
