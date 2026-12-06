@@ -21,6 +21,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Context;
 use mur_common::config::Config;
 use mur_common::identity::AgentIdentity;
+use mur_track::daemon_heartbeat::DaemonHeartbeat;
 use mur_track::fleet_dispatch_request::{
     FLEET_DISPATCH_RECORD_FILE, FLEET_DISPATCH_REQUEST_DIR, FLEET_RUN_LOG_FILE as RUN_LOG_FILE,
     FleetDispatchRecord, FleetDispatchRequest, FleetDispatchStatus,
@@ -29,17 +30,31 @@ use mur_track::fleet_dispatch_request::{
 pub fn spawn(mur_dir: PathBuf) {
     tokio::spawn(async move {
         let dir = mur_dir.join(FLEET_DISPATCH_REQUEST_DIR);
+        // The last pass that could read the config and so swept (#2547).
+        let mut last_sweep_ok_at = None;
+        let mut warned_poll: Option<String> = None;
         loop {
             // Re-read every pass: the allowlist is the user's to change at
             // any time, and a revoked fleet must stop launching immediately.
             let cfg = Config::try_load(&mur_dir.join("config.yaml"));
-            let period = cfg
+            let dispatch_cfg = cfg
                 .as_ref()
-                .map(|c| c.fleet_dispatch.poll_secs)
-                .unwrap_or_else(|_| mur_common::config::FleetDispatchConfig::default().poll_secs);
-            // Beat BEFORE sweeping: an agent checks this to know a request
-            // will be served, and a sweep that errors is still a live sweeper.
-            if let Err(e) = write_heartbeat(&mur_dir, chrono::Utc::now()) {
+                .map(|c| c.fleet_dispatch.clone())
+                .unwrap_or_default();
+            let warning = dispatch_cfg.poll_secs_warning();
+            if warning.is_some() && warning != warned_poll {
+                tracing::warn!("fleet-dispatch: {}", warning.as_deref().unwrap_or_default());
+            }
+            warned_poll = warning;
+            let now = chrono::Utc::now();
+            if cfg.is_ok() {
+                last_sweep_ok_at = Some(now);
+            }
+            // Beat BEFORE sweeping, and on EVERY pass: an agent checks this
+            // to know a request will be served, a sweep that errors is still
+            // a live sweeper, and an unreadable config must read as "up, not
+            // serving" rather than "down".
+            if let Err(e) = write_heartbeat(&mur_dir, now, last_sweep_ok_at) {
                 tracing::warn!(error = %e, "fleet-dispatch: heartbeat write failed");
             }
             match &cfg {
@@ -54,7 +69,8 @@ pub fn spawn(mur_dir: PathBuf) {
                     tracing::warn!(error = %e, "fleet-dispatch: config unreadable; not sweeping")
                 }
             }
-            tokio::time::sleep(std::time::Duration::from_secs(period.max(1))).await;
+            let period = dispatch_cfg.effective_poll_secs();
+            tokio::time::sleep(std::time::Duration::from_secs(period)).await;
         }
     });
 }
@@ -63,20 +79,22 @@ pub fn spawn(mur_dir: PathBuf) {
 ///
 /// Written here, by the sweeper, and not by the lock-file loop: its meaning is
 /// "requests in the inbox are being served", which only this loop can promise.
+/// It carries this build's [`mur_track::daemon_heartbeat::DAEMON_PROTOCOL`] so
+/// a runtime can tell a daemon too old for its dispatch rules from a current
+/// one, and `last_sweep_ok_at` so it can tell "up, not serving" from "down".
 /// tmp + rename inside the granted directory, so a sealed reader always sees a
 /// whole file and the directory grant keeps covering the replaced inode.
-pub fn write_heartbeat(mur_dir: &Path, now: chrono::DateTime<chrono::Utc>) -> anyhow::Result<()> {
+pub fn write_heartbeat(
+    mur_dir: &Path,
+    now: chrono::DateTime<chrono::Utc>,
+    last_sweep_ok_at: Option<chrono::DateTime<chrono::Utc>>,
+) -> anyhow::Result<()> {
     let path = mur_common::paths::daemon_heartbeat_path(mur_dir);
     let dir = path.parent().context("heartbeat path has no parent")?;
     std::fs::create_dir_all(dir)?;
     let tmp = dir.join(format!(".{}.tmp", mur_common::paths::DAEMON_HEARTBEAT_FILE));
-    std::fs::write(
-        &tmp,
-        serde_json::to_vec(&serde_json::json!({
-            "pid": std::process::id(),
-            "heartbeat_at": now.to_rfc3339(),
-        }))?,
-    )?;
+    let beat = DaemonHeartbeat::current(std::process::id(), now, last_sweep_ok_at);
+    std::fs::write(&tmp, serde_json::to_vec(&beat)?)?;
     std::fs::rename(&tmp, &path)?;
     Ok(())
 }

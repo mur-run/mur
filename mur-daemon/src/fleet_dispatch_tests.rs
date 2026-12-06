@@ -571,7 +571,8 @@ async fn a_rejected_dispatch_polls_as_failed_with_its_reason() {
     // Allowed when submitted, revoked before the sweep: the daemon must
     // re-check from config, and the handle must say why it never started.
     let f = fixture("council");
-    write_heartbeat(f.home(), Utc::now()).unwrap();
+    let now = Utc::now();
+    write_heartbeat(f.home(), now, Some(now)).unwrap();
     let _env = mur_common::test_env::EnvGuard::set([("MUR_BIN", "/nonexistent/mur")]);
     let tool = mur_agent_runtime::tools::fleet_run::FleetRunTool {
         mur_home: f.home().to_path_buf(),
@@ -616,11 +617,11 @@ async fn a_rejected_dispatch_polls_as_failed_with_its_reason() {
 fn heartbeat_is_a_whole_file_replaced_in_its_granted_directory() {
     let tmp = tempfile::TempDir::new().unwrap();
     let at = Utc::now();
-    write_heartbeat(tmp.path(), at).unwrap();
-    write_heartbeat(tmp.path(), at).unwrap();
+    write_heartbeat(tmp.path(), at, Some(at)).unwrap();
+    write_heartbeat(tmp.path(), at, Some(at)).unwrap();
     let path = mur_common::paths::daemon_heartbeat_path(tmp.path());
-    let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    assert_eq!(v["heartbeat_at"], at.to_rfc3339());
+    let v: DaemonHeartbeat = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(v.heartbeat_at, at);
     let names: Vec<_> = std::fs::read_dir(path.parent().unwrap())
         .unwrap()
         .map(|e| e.unwrap().file_name())
@@ -629,5 +630,35 @@ fn heartbeat_is_a_whole_file_replaced_in_its_granted_directory() {
         names,
         vec![mur_common::paths::DAEMON_HEARTBEAT_FILE],
         "no tmp left behind"
+    );
+}
+
+/// #2547: the heartbeat names this build's protocol and whether the last
+/// pass swept — including when the config is unreadable and nothing is.
+#[test]
+fn heartbeat_carries_protocol_and_serving_state() {
+    use mur_track::daemon_heartbeat::{DAEMON_PROTOCOL, DaemonState};
+    let tmp = tempfile::TempDir::new().unwrap();
+    let path = mur_common::paths::daemon_heartbeat_path(tmp.path());
+    let now = Utc::now();
+    let read = || std::fs::read_to_string(&path).unwrap();
+
+    write_heartbeat(tmp.path(), now, Some(now)).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&read()).unwrap();
+    assert_eq!(v["protocol"], DAEMON_PROTOCOL);
+    assert!(v["last_sweep_ok_at"].is_string());
+    assert_eq!(
+        DaemonHeartbeat::classify(Some(&read()), 60, now),
+        DaemonState::Serving
+    );
+
+    // Unreadable config: still beats, but reads as up-and-not-serving.
+    write_heartbeat(tmp.path(), now, None).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&read()).unwrap();
+    assert_eq!(v["protocol"], DAEMON_PROTOCOL);
+    assert!(v.get("last_sweep_ok_at").is_none());
+    assert_eq!(
+        DaemonHeartbeat::classify(Some(&read()), 60, now),
+        DaemonState::NotServing
     );
 }

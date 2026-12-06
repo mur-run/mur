@@ -183,7 +183,8 @@ fn fresh_home(work: &Path, case: &str, router: &str) -> PathBuf {
 }
 
 fn beat(home: &Path) {
-    mur_daemon::fleet_dispatch::write_heartbeat(home, chrono::Utc::now()).unwrap();
+    let now = chrono::Utc::now();
+    mur_daemon::fleet_dispatch::write_heartbeat(home, now, Some(now)).unwrap();
 }
 
 fn reexec(case: &str, home: &Path, work: &Path) -> Command {

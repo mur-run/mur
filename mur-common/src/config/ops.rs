@@ -288,6 +288,30 @@ impl Default for FleetDispatchConfig {
     }
 }
 
+impl FleetDispatchConfig {
+    /// The daemon's real tick period: `poll_secs`, but always strictly below
+    /// `heartbeat_stale_secs` (#2547). The daemon beats once per tick and the
+    /// runtime calls it down after `heartbeat_stale_secs`, so a tick that long
+    /// makes a healthy daemon read as down. Clamped to half the window, never
+    /// below one second.
+    pub fn effective_poll_secs(&self) -> u64 {
+        let ceiling = (self.heartbeat_stale_secs / 2).max(1);
+        self.poll_secs.clamp(1, ceiling)
+    }
+
+    /// Why [`Self::effective_poll_secs`] differs from `poll_secs`, if it does.
+    pub fn poll_secs_warning(&self) -> Option<String> {
+        let eff = self.effective_poll_secs();
+        (self.poll_secs > eff).then(|| {
+            format!(
+                "fleet_dispatch.poll_secs ({}) is not below half of heartbeat_stale_secs ({}); \
+                 agents would read the daemon as down between beats, so it polls every {eff}s",
+                self.poll_secs, self.heartbeat_stale_secs
+            )
+        })
+    }
+}
+
 /// Gate for the git push broker (`git_push:` in `~/.mur/config.yaml`).
 /// Deny-by-default on BOTH axes, like [`FleetRunConfig`]: `enabled` is the
 /// broker-wide switch (off: the daemon sweeper does not run and no agent gets
@@ -644,5 +668,40 @@ mod notifications_config_tests {
         let c: Config = serde_yaml::from_str("triage:\n  enabled: true\n").unwrap();
         assert!(c.triage.enabled);
         assert!(!c.triage.enforces());
+    }
+}
+
+#[cfg(test)]
+mod fleet_dispatch_poll_tests {
+    use super::FleetDispatchConfig;
+
+    fn cfg(poll_secs: u64, heartbeat_stale_secs: u64) -> FleetDispatchConfig {
+        FleetDispatchConfig {
+            poll_secs,
+            heartbeat_stale_secs,
+            ..FleetDispatchConfig::default()
+        }
+    }
+
+    #[test]
+    fn defaults_are_untouched() {
+        let d = FleetDispatchConfig::default();
+        assert_eq!(d.effective_poll_secs(), d.poll_secs);
+        assert!(d.poll_secs_warning().is_none());
+    }
+
+    #[test]
+    fn a_poll_at_or_past_the_stale_window_is_clamped_and_warned() {
+        assert_eq!(cfg(60, 60).effective_poll_secs(), 30);
+        assert_eq!(cfg(120, 60).effective_poll_secs(), 30);
+        assert!(cfg(60, 60).poll_secs_warning().unwrap().contains("30s"));
+    }
+
+    #[test]
+    fn degenerate_values_never_reach_zero() {
+        assert_eq!(cfg(0, 60).effective_poll_secs(), 1);
+        assert_eq!(cfg(5, 1).effective_poll_secs(), 1);
+        assert_eq!(cfg(5, 0).effective_poll_secs(), 1);
+        assert!(cfg(0, 60).poll_secs_warning().is_none());
     }
 }

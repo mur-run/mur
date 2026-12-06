@@ -9,6 +9,7 @@
 //! pulling LanceDB + Arrow into every agent process.
 
 pub mod backend;
+pub mod daemon_heartbeat;
 pub mod fleet_dispatch_request;
 pub mod jobs_dispatch_request;
 pub mod signed_request;
