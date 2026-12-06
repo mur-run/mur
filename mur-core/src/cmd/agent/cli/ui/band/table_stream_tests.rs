@@ -127,3 +127,81 @@ fn every_line_split() {
         }
     }
 }
+
+/// Stream the first `k` bytes of `text`, then end the turn with `end`.
+fn interrupted(text: &str, k: usize, vh: u16, end: impl Fn(&mut Run)) -> String {
+    let mut r = Run::with_rows(80, vh, vh + 3);
+    for d in text[..k].split_inclusive('\n') {
+        r.app.append_delta(d, false);
+        r.tick();
+    }
+    end(&mut r);
+    for _ in 0..3 {
+        r.tick();
+    }
+    [r.scrollback(), r.screen()].concat().join("\n")
+}
+
+/// `confirmed`: the delimiter had arrived, so the lines are a table. Before
+/// that, a lone `| HDRA | HDRB |` is prose and correctly settles as text.
+fn assert_clean(all: &str, confirmed: bool, ctx: &str) {
+    if confirmed {
+        assert!(
+            !all.contains("| HDRA") && !all.contains("|---|") && !all.contains("| T0"),
+            "raw table text: {ctx}:\n{all}"
+        );
+    }
+    for m in ["P00", "P09", "HDRA", "T00"] {
+        assert!(all.matches(m).count() <= 1, "{m} duplicated: {ctx}:\n{all}");
+    }
+}
+
+/// Esc mid-table: whatever streamed settles drawn, never raw, never twice.
+#[test]
+fn esc_mid_table_settles_drawn() {
+    let text = dense();
+    let starts: Vec<usize> = text.match_indices('\n').map(|(i, _)| i + 1).collect();
+    for vh in [4u16, 6, 8, 12] {
+        for &k in &starts {
+            let all = interrupted(&text, k, vh, |r| {
+                r.app.finish_partial();
+                r.app.push_system("cancelled");
+            });
+            let ctx = format!("esc@{k} vh={vh}");
+            let confirmed = text[..k].contains("|---|");
+            assert_clean(&all, confirmed, &ctx);
+            if confirmed {
+                assert!(all.contains('╭'), "not framed: {ctx}:\n{all}");
+            }
+        }
+    }
+}
+
+/// A failed turn drops its unsettled tail; what already reached scrollback
+/// must still be clean.
+#[test]
+fn error_mid_table_leaves_scrollback_clean() {
+    let text = dense();
+    let starts: Vec<usize> = text.match_indices('\n').map(|(i, _)| i + 1).collect();
+    for vh in [4u16, 6, 8, 12] {
+        for &k in &starts {
+            let all = interrupted(&text, k, vh, |r| r.app.fail_turn("boom"));
+            let confirmed = text[..k].contains("|---|");
+            assert_clean(&all, confirmed, &format!("error@{k} vh={vh}"));
+        }
+    }
+}
+
+/// `--plain` and piped output print deltas through `scrub_str` only — no
+/// table detection, no holdback. A table reply must come out byte-for-byte.
+#[test]
+fn plain_output_is_the_reply_verbatim() {
+    use crate::cmd::agent::cli::scrub::scrub_str;
+    for (_, text) in corpora() {
+        let out: String = text
+            .split_inclusive('\n')
+            .map(|d| scrub_str(d).into_owned())
+            .collect();
+        assert_eq!(out, text);
+    }
+}
