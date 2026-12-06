@@ -34,10 +34,13 @@ pub fn spawn(mur_dir: PathBuf) {
             // Re-read every pass: the allowlists are the user's to change at
             // any time, and a revoked agent must stop launching immediately.
             let cfg = Config::try_load(&mur_dir.join("config.yaml"));
+            // Same clamped period as the fleet sweep (#2547): it shares the tick.
             let period = cfg
                 .as_ref()
-                .map(|c| c.fleet_dispatch.poll_secs)
-                .unwrap_or_else(|_| mur_common::config::FleetDispatchConfig::default().poll_secs);
+                .map(|c| c.fleet_dispatch.effective_poll_secs())
+                .unwrap_or_else(|_| {
+                    mur_common::config::FleetDispatchConfig::default().effective_poll_secs()
+                });
             match &cfg {
                 Ok(cfg) => {
                     if let Err(e) = sweep(&mur_dir, &dir, cfg, &crate::fleet_dispatch::mur_bin()) {
@@ -50,7 +53,7 @@ pub fn spawn(mur_dir: PathBuf) {
                     tracing::warn!(error = %e, "jobs-dispatch: config unreadable; not sweeping")
                 }
             }
-            tokio::time::sleep(std::time::Duration::from_secs(period.max(1))).await;
+            tokio::time::sleep(std::time::Duration::from_secs(period)).await;
         }
     });
 }

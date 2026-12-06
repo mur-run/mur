@@ -1,7 +1,7 @@
 //! #2116: a fleet routed by another agent goes to the daemon, never a local
 //! spawn; a same-router fleet keeps the local handoff path.
 
-use super::daemon_request::{daemon_alive, write_request};
+use super::daemon_request::{daemon_state, daemon_unavailable, write_request};
 use super::*;
 use mur_track::fleet_dispatch_request::{FLEET_DISPATCH_REQUEST_DIR, FleetDispatchRequest};
 
@@ -52,7 +52,12 @@ fn beat(home: &std::path::Path, at: chrono::DateTime<chrono::Utc>) {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(
         &path,
-        serde_json::json!({"pid": 1, "started_at": at, "heartbeat_at": at}).to_string(),
+        serde_json::to_string(&mur_track::daemon_heartbeat::DaemonHeartbeat::current(
+            1,
+            at,
+            Some(at),
+        ))
+        .unwrap(),
     )
     .unwrap();
 }
@@ -123,13 +128,14 @@ async fn cross_router_fleet_writes_a_signed_request_instead_of_spawning() {
 async fn cross_router_refuses_when_the_daemon_is_down() {
     let tmp = home_with(Some("orchestrator"));
     let home = tmp.path();
-    // A heartbeat from an hour ago: the daemon is gone.
+    // A heartbeat from an hour ago: the daemon is dead or hung. `restart`
+    // covers both (#2547); `start` beside a hung daemon exits on the lock.
     beat(home, chrono::Utc::now() - chrono::Duration::hours(1));
     let err = tool(home, Some(mur_common::identity::AgentIdentity::generate()))
         .execute(serde_json::json!({"fleet": "council"}))
         .await
         .unwrap_err();
-    assert!(err.to_string().contains("mur daemon start"), "{err}");
+    assert!(err.to_string().contains("mur daemon restart"), "{err}");
     assert!(
         pending(home).is_empty(),
         "no request may be queued into nothing"
@@ -212,7 +218,7 @@ async fn self_routed_fleet_of_another_agent_goes_to_the_daemon() {
 async fn a_self_routed_refusal_names_the_control_plane_not_the_router() {
     let cannot_sign_as_itself = format!("signs as '{OTHER_AGENT}'; this agent cannot");
     for (signing, daemon_up, needle) in [
-        (true, false, "mur daemon start"),
+        (true, false, "mur daemon restart"),
         (false, true, "signing key"),
     ] {
         let tmp = home_for(OTHER_AGENT, Some(OTHER_AGENT));
@@ -236,16 +242,67 @@ async fn a_self_routed_refusal_names_the_control_plane_not_the_router() {
 }
 
 #[test]
-fn daemon_alive_reads_the_heartbeat_not_the_pid() {
+fn daemon_state_reads_the_heartbeat_not_the_pid() {
+    use mur_track::daemon_heartbeat::DaemonState;
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path();
     let now = chrono::Utc::now();
-    assert!(!daemon_alive(home, 60, now), "no heartbeat file");
+    assert_eq!(daemon_state(home, 60, now), DaemonState::Absent, "no file");
     beat(home, now - chrono::Duration::seconds(30));
-    assert!(daemon_alive(home, 60, now));
-    assert!(!daemon_alive(home, 10, now));
+    assert_eq!(daemon_state(home, 60, now), DaemonState::Serving);
+    assert!(matches!(
+        daemon_state(home, 10, now),
+        DaemonState::Stale { .. }
+    ));
+    beat(home, now + chrono::Duration::seconds(600));
+    assert!(matches!(
+        daemon_state(home, 60, now),
+        DaemonState::FutureDated { .. }
+    ));
     std::fs::write(mur_common::paths::daemon_heartbeat_path(home), "not json").unwrap();
-    assert!(!daemon_alive(home, 60, now));
+    assert_eq!(daemon_state(home, 60, now), DaemonState::Absent);
+}
+
+#[test]
+fn only_an_absent_daemon_is_told_to_start() {
+    use mur_track::daemon_heartbeat::DaemonState;
+    assert!(daemon_unavailable(&DaemonState::Serving).is_none());
+    let absent = daemon_unavailable(&DaemonState::Absent).unwrap();
+    assert!(absent.contains("mur daemon start"), "{absent}");
+    for live in [
+        DaemonState::Stale { age_secs: 90 },
+        DaemonState::FutureDated { ahead_secs: 90 },
+        DaemonState::TooOld { protocol: None },
+    ] {
+        let msg = daemon_unavailable(&live).unwrap();
+        assert!(msg.contains("mur daemon restart"), "{live:?}: {msg}");
+        assert!(!msg.contains("mur daemon start"), "{live:?}: {msg}");
+    }
+    let not_serving = daemon_unavailable(&DaemonState::NotServing).unwrap();
+    assert!(not_serving.contains("config.yaml"), "{not_serving}");
+}
+
+/// #2547: a pre-versioning daemon gets the restart message, not "start".
+#[tokio::test]
+async fn a_too_old_daemon_refuses_with_the_restart_message() {
+    let tmp = home_with(Some("orchestrator"));
+    let home = tmp.path();
+    let path = mur_common::paths::daemon_heartbeat_path(home);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let now = chrono::Utc::now().to_rfc3339();
+    std::fs::write(
+        &path,
+        serde_json::json!({"pid": 1, "heartbeat_at": now}).to_string(),
+    )
+    .unwrap();
+    let err = tool(home, Some(mur_common::identity::AgentIdentity::generate()))
+        .execute(serde_json::json!({"fleet": "council", "goal": "decide", "cwd": WORK}))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("mur daemon restart"), "{err}");
+    assert!(err.contains("unversioned"), "{err}");
+    assert!(pending(home).is_empty());
 }
 
 #[test]

@@ -10,6 +10,9 @@
 
 use std::path::Path;
 
+use mur_track::daemon_heartbeat::{
+    DAEMON_PROTOCOL, DaemonHeartbeat, DaemonState, MIN_DAEMON_PROTOCOL,
+};
 use mur_track::fleet_dispatch_request::{
     FLEET_DISPATCH_REQUEST_DIR, FLEET_RUN_LOG_FILE, FleetDispatch, FleetDispatchRequest,
 };
@@ -39,10 +42,10 @@ pub(super) fn dispatch_via_daemon(
     };
     // A request nobody sweeps is a run that silently never starts, while the
     // caller holds a handle that claims "dispatched".
-    if !daemon_alive(&tool.mur_home, cfg.heartbeat_stale_secs, chrono::Utc::now()) {
+    let state = daemon_state(&tool.mur_home, cfg.heartbeat_stale_secs, chrono::Utc::now());
+    if let Some(reason) = daemon_unavailable(&state) {
         return Err(ToolError::Execution(format!(
-            "{why}, so the MUR daemon has to launch it, and the daemon is not running. Start \
-             it with `mur daemon start`, then dispatch again."
+            "{why}, so the MUR daemon has to launch it, and {reason}"
         )));
     }
 
@@ -70,28 +73,56 @@ pub(super) fn write_request(mur_home: &Path, req: &FleetDispatchRequest) -> anyh
     Ok(())
 }
 
-/// Is the daemon's heartbeat fresh? A pid probe is not used: whether a sealed
-/// process may signal another is up to the sandbox, the heartbeat is not.
+/// What the daemon's heartbeat says about a request dropped now (#2547). A
+/// pid probe is not used: whether a sealed process may signal another is up
+/// to the sandbox, the heartbeat is not.
 ///
 /// Reads [`mur_common::paths::daemon_heartbeat_path`], not `murmurd.lock`:
 /// the sandbox grants a read on the heartbeat DIRECTORY (Landlock pins a file
 /// grant to one inode), and only a daemon that sweeps the request inbox
-/// writes it — an older daemon correctly reads as down.
-pub(crate) fn daemon_alive(
+/// writes it. Its `protocol` says which dispatch rules that daemon applies.
+pub(crate) fn daemon_state(
     mur_home: &Path,
     stale_secs: u64,
     now: chrono::DateTime<chrono::Utc>,
-) -> bool {
-    let Ok(body) = std::fs::read_to_string(mur_common::paths::daemon_heartbeat_path(mur_home))
-    else {
-        return false;
-    };
-    serde_json::from_str::<serde_json::Value>(&body)
-        .ok()
-        .and_then(|v| v.get("heartbeat_at")?.as_str().map(str::to_owned))
-        .and_then(|s| chrono::DateTime::parse_from_rfc3339(&s).ok())
-        .is_some_and(|hb| {
-            let age = now.signed_duration_since(hb.with_timezone(&chrono::Utc));
-            age <= chrono::Duration::seconds(stale_secs as i64)
-        })
+) -> DaemonState {
+    let body = std::fs::read_to_string(mur_common::paths::daemon_heartbeat_path(mur_home)).ok();
+    DaemonHeartbeat::classify(body.as_deref(), stale_secs, now)
+}
+
+/// The closing clause of a refusal ("..., and {this}") for every state but
+/// [`DaemonState::Serving`]. Each names the one remedy that works for it: a
+/// second `mur daemon start` beside a live daemon exits on the singleton
+/// lock, so a live-but-unfit daemon gets `mur daemon restart`.
+pub(crate) fn daemon_unavailable(state: &DaemonState) -> Option<String> {
+    Some(match state {
+        DaemonState::Serving => return None,
+        DaemonState::Absent => "the daemon is not running. Start it with `mur daemon start`, \
+             then dispatch again."
+            .to_string(),
+        DaemonState::Stale { age_secs } => format!(
+            "the daemon's last heartbeat is {age_secs}s old, so it is down or hung. Restart it \
+             with `mur daemon restart`, then dispatch again."
+        ),
+        DaemonState::FutureDated { ahead_secs } => format!(
+            "the daemon's heartbeat is dated {ahead_secs}s in the future, so it cannot show the \
+             daemon is up. Check the system clock, restart it with `mur daemon restart`, then \
+             dispatch again."
+        ),
+        DaemonState::TooOld { protocol } => format!(
+            "the running daemon is older than this agent (dispatch protocol {}, this agent \
+             needs {MIN_DAEMON_PROTOCOL} or later), so it would apply different dispatch rules. \
+             Restart it onto the installed build with `mur daemon restart`, then dispatch again.",
+            protocol.map_or_else(|| "unversioned".to_string(), |p| p.to_string())
+        ),
+        DaemonState::TooNew { protocol } => format!(
+            "the running daemon speaks dispatch protocol {protocol}, newer than this agent \
+             understands ({DAEMON_PROTOCOL}). Restart this agent onto the installed build, then \
+             dispatch again."
+        ),
+        DaemonState::NotServing => "the daemon is running but not serving requests: it cannot \
+             read ~/.mur/config.yaml, so nothing is launched. Fix the config (the daemon log \
+             names the error); the daemon re-reads it on every pass. Then dispatch again."
+            .to_string(),
+    })
 }

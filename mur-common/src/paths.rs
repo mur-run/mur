@@ -265,7 +265,8 @@ pub fn holds_links(dir: &Path) -> bool {
 pub const DAEMON_HEARTBEAT_DIR: &str = "daemon-heartbeat";
 
 /// The heartbeat file inside [`DAEMON_HEARTBEAT_DIR`]: JSON carrying an
-/// RFC 3339 `heartbeat_at`.
+/// RFC 3339 `heartbeat_at`, the daemon's dispatch `protocol`, and
+/// `last_sweep_ok_at` (#2547). Shape: `mur_track::daemon_heartbeat`.
 pub const DAEMON_HEARTBEAT_FILE: &str = "heartbeat.json";
 
 /// `<mur_home>/daemon-heartbeat/heartbeat.json`.

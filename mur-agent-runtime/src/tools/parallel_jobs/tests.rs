@@ -21,7 +21,12 @@ fn beat(home: &Path, at: chrono::DateTime<chrono::Utc>) {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(
         &path,
-        serde_json::json!({"pid": 1, "started_at": at, "heartbeat_at": at}).to_string(),
+        serde_json::to_string(&mur_track::daemon_heartbeat::DaemonHeartbeat::current(
+            1,
+            at,
+            Some(at),
+        ))
+        .unwrap(),
     )
     .unwrap();
 }
@@ -148,6 +153,29 @@ async fn a_dead_daemon_refuses_and_writes_nothing() {
         .unwrap_err()
         .to_string();
     assert!(err.contains("mur daemon start"), "{err}");
+    assert!(pending(h.path()).is_empty());
+}
+
+/// #2547: a live daemon from before protocol versioning cannot be fixed by
+/// `mur daemon start` (it would exit on the singleton lock).
+#[tokio::test]
+async fn a_too_old_daemon_refuses_with_the_restart_message() {
+    let h = home(CFG);
+    let path = mur_common::paths::daemon_heartbeat_path(h.path());
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let now = chrono::Utc::now().to_rfc3339();
+    std::fs::write(
+        &path,
+        serde_json::json!({"pid": 1, "heartbeat_at": now}).to_string(),
+    )
+    .unwrap();
+    let err = tool(h.path(), Some(AgentIdentity::generate()))
+        .execute(input())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("mur daemon restart"), "{err}");
+    assert!(!err.contains("mur daemon start"), "{err}");
     assert!(pending(h.path()).is_empty());
 }
 

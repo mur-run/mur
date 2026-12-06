@@ -215,17 +215,16 @@ approve it yourself)."
                 .fleet_dispatch;
         // A request nobody sweeps is a run that never starts behind a handle
         // that says "dispatched".
-        if !crate::tools::fleet_run::daemon_request::daemon_alive(
+        let state = crate::tools::fleet_run::daemon_request::daemon_state(
             &self.mur_home,
             dispatch_cfg.heartbeat_stale_secs,
             chrono::Utc::now(),
-        ) {
-            return Err(ToolError::Execution(
+        );
+        if let Some(reason) = crate::tools::fleet_run::daemon_request::daemon_unavailable(&state) {
+            return Err(ToolError::Execution(format!(
                 "parallel_jobs is launched by the MUR daemon (it signs the run's approvals; this \
-                 agent cannot), and the daemon is not running. Start it with `mur daemon start`, \
-                 then dispatch again."
-                    .into(),
-            ));
+                 agent cannot), and {reason}"
+            )));
         }
 
         let dispatch = JobsDispatch {

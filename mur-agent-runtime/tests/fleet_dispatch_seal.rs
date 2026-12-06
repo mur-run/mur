@@ -31,8 +31,8 @@ fn beat(home: &Path, at: chrono::DateTime<chrono::Utc>) {
     let path = mur_common::paths::daemon_heartbeat_path(home);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     let tmp = path.with_extension("tmp");
-    let body = serde_json::json!({"pid": 1, "heartbeat_at": at.to_rfc3339()});
-    std::fs::write(&tmp, body.to_string()).unwrap();
+    let body = mur_track::daemon_heartbeat::DaemonHeartbeat::current(1, at, Some(at));
+    std::fs::write(&tmp, serde_json::to_string(&body).unwrap()).unwrap();
     std::fs::rename(&tmp, &path).unwrap();
 }
 
