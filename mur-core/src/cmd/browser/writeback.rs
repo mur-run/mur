@@ -143,3 +143,7 @@ pub(super) fn status_suffix(mur_home: &Path, site: &str) -> Result<Option<&'stat
 #[cfg(test)]
 #[path = "writeback_tests.rs"]
 mod tests;
+
+#[cfg(all(test, unix))]
+#[path = "session_cycle_tests.rs"]
+mod session_cycle_tests;
