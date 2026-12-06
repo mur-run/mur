@@ -129,6 +129,9 @@ pub(crate) fn shadow_plan(app: &App, task_id: &str, req: &HitlRequest) -> Shadow
     if app.cwd.is_none() {
         return skip(SkipReason::NoCwd);
     }
+    if req.track_root.is_none() {
+        return skip(SkipReason::NoTrackRoot);
+    }
     if input_needs_redaction(&req.tool_input) {
         return skip(SkipReason::InputRedacted);
     }
@@ -183,7 +186,11 @@ fn spawn_skip(app: &mut App, hitl_id: &str, reason: Option<SkipReason>) {
 /// Review `req` in the background and record the verdict, or a skip when the
 /// model gives none. Call only after [`shadow_plan`] returned `Review`.
 fn spawn_shadow(app: &mut App, task_id: &str, req: &HitlRequest, msgs: Vec<String>) {
-    let (Some(cfg), Some(cwd)) = (app.reviewer.config.clone(), app.cwd.clone()) else {
+    let (Some(cfg), Some(cwd), Some(track_root)) = (
+        app.reviewer.config.clone(),
+        app.cwd.clone(),
+        req.track_root.clone(),
+    ) else {
         return;
     };
     let Some(model_id) = cfg.model.clone() else {
@@ -191,11 +198,6 @@ fn spawn_shadow(app: &mut App, task_id: &str, req: &HitlRequest, msgs: Vec<Strin
     };
     app.reviewer.shadow.done.insert(req.hitl_id.clone());
     let (static_tier, trigger) = classify_with_trigger(&req.tool_name, Some(&req.tool_input));
-    // Known gap, and a PR-2 merge condition (plan "PR-2 merge conditions"):
-    // the CLI does not know the turn's track root, so the prompt states an
-    // unverified value. The runtime redirects the turn's cwd into the track,
-    // so the cwd is under it. PR-2 sends the root on the wire; `on` must not
-    // ship while this is still the cwd.
     let user = user_prompt(&PromptInput {
         user_messages: &msgs,
         tool: &req.tool_name,
@@ -203,7 +205,7 @@ fn spawn_shadow(app: &mut App, task_id: &str, req: &HitlRequest, msgs: Vec<Strin
         static_tier,
         trigger: trigger.as_deref(),
         cwd: &cwd,
-        track_root: &cwd,
+        track_root: &track_root,
     });
     let model = app.reviewer.shadow.seams.model.clone();
     let sink = sink(app);

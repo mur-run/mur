@@ -17,6 +17,9 @@ use crate::cmd::agent::cli::{decide_hitl, handle_stream};
 use mur_common::hitl::reviewer::SkipReason;
 
 const TASK: &str = "t1";
+/// The root the runtime sends; distinct from `shadow_app`'s cwd so a prompt
+/// that states the cwd as the root is caught.
+const TRACK_ROOT: &str = "/wire/track/root";
 const ALLOW: &str = r#"{"decision":"allow","matches_user_request":true,"blast_radius":"turn_track","reason":"user asked to clean build"}"#;
 /// Long enough for a spawned task to finish on a loaded CI runner.
 const SETTLE: Duration = Duration::from_millis(500);
@@ -68,6 +71,7 @@ fn req(hitl_id: &str, tool: &str, input: Value, eligible: bool) -> HitlRequest {
         declared_risk: None,
         reviewer_eligible: eligible,
         reviewer_ineligible: None,
+        track_root: eligible.then(|| TRACK_ROOT.into()),
     }
 }
 
@@ -272,6 +276,11 @@ fn shadow_plan_names_every_skip_and_ignores_what_is_not_its_business() {
         skip(SkipReason::NoModel)
     );
     assert_eq!(plan(&|a, _| a.cwd = None), skip(SkipReason::NoCwd));
+    // PR-2 Task 2: no usable root narrows; it never falls back to the cwd.
+    assert_eq!(
+        plan(&|_, r| r.track_root = None),
+        skip(SkipReason::NoTrackRoot)
+    );
     // First failure wins: no model is checked before the origin.
     assert_eq!(
         plan(&|a, _| {
@@ -429,4 +438,63 @@ async fn a_timed_out_model_records_model_timeout() {
     let s = skipped(&rec);
     assert_eq!(s.len(), 1);
     assert_eq!(s[0]["reason"], "model_timeout");
+}
+
+/// Records the user prompt it was handed.
+#[derive(Default)]
+struct Capture(Mutex<Vec<String>>);
+
+impl ReviewerModel for Capture {
+    fn ask<'a>(&'a self, _s: &'a str, u: &'a str) -> BoxFuture<'a, anyhow::Result<String>> {
+        self.0.lock().unwrap().push(u.to_string());
+        Box::pin(async { Ok(ALLOW.to_string()) })
+    }
+}
+
+/// PR-2 Task 2 positive case: an eligible gate with a root reaches the model,
+/// and the prompt states the runtime's root, not the CLI's cwd. A parser that
+/// always yields `None` fails here instead of silently disabling review.
+#[tokio::test]
+async fn the_prompt_states_the_wire_track_root_not_the_cwd() {
+    let (mut app, rec) = shadow_app();
+    let cap = Arc::new(Capture::default());
+    app.reviewer.shadow.seams.model = Some(cap.clone());
+    let cwd = app.cwd.clone().unwrap();
+    let (tx, _rx) = mpsc::channel(16);
+    gate(&mut app, rm_build("h1"), &tx);
+    tokio::time::sleep(SETTLE).await;
+
+    let prompts = cap.0.lock().unwrap().clone();
+    assert_eq!(prompts.len(), 1, "the model was asked once");
+    assert!(
+        prompts[0].contains(&format!("Turn track root: {TRACK_ROOT}\n")),
+        "{}",
+        prompts[0]
+    );
+    assert!(
+        !prompts[0].contains(&format!("Turn track root: {}", cwd.display())),
+        "the cwd is not passed off as the root"
+    );
+    assert_eq!(recorded(&rec).len(), 1, "one verdict");
+}
+
+/// No root on an eligible gate: one `no_track_root` skip, the model is never
+/// asked, and the gate stays with the human.
+#[tokio::test]
+async fn a_missing_track_root_skips_without_asking_the_model() {
+    let (mut app, rec) = shadow_app();
+    let cap = Arc::new(Capture::default());
+    app.reviewer.shadow.seams.model = Some(cap.clone());
+    let mut r = rm_build("h1");
+    r.track_root = None;
+    let (tx, _rx) = mpsc::channel(16);
+    gate(&mut app, r, &tx);
+    tokio::time::sleep(SETTLE).await;
+
+    assert!(cap.0.lock().unwrap().is_empty(), "the model was not asked");
+    assert!(recorded(&rec).is_empty(), "no verdict");
+    let s = skipped(&rec);
+    assert_eq!(s.len(), 1);
+    assert_eq!(s[0]["reason"], "no_track_root");
+    assert_eq!(app.hitl.as_ref().map(|r| r.hitl_id.as_str()), Some("h1"));
 }

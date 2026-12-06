@@ -153,7 +153,9 @@ impl StreamMsg {
 /// The per-call wire key the runtime sets on a reviewer-eligible call.
 /// Imported, never copied: a rename on one side must not silently turn
 /// every call ineligible on the other.
-pub use mur_agent_runtime::hitl::batch::{REVIEWER_ELIGIBLE_FIELD, REVIEWER_INELIGIBLE_FIELD};
+pub use mur_agent_runtime::hitl::batch::{
+    REVIEWER_ELIGIBLE_FIELD, REVIEWER_INELIGIBLE_FIELD, TRACK_ROOT_FIELD,
+};
 
 /// A human-in-the-loop tool-approval request, parsed from a
 /// `tool/approval_needed` notification's params.
@@ -185,6 +187,11 @@ pub struct HitlRequest {
     /// presence to send `hitl/shadow_skip`, and the runtime records its own
     /// copy of the reason, never this one.
     pub reviewer_ineligible: Option<String>,
+    /// The turn track's canonical root, sent by the runtime next to
+    /// `reviewer_eligible: true` and nowhere else. `None` when absent or when
+    /// it fails [`checked_track_root`]; the reviewer then narrows (skips),
+    /// never falling back to the cwd.
+    pub track_root: Option<std::path::PathBuf>,
 }
 
 impl HitlRequest {
@@ -210,6 +217,12 @@ impl HitlRequest {
             .and_then(Value::as_str)
             .unwrap_or("tool")
             .to_string();
+        let reviewer_eligible =
+            v.get(REVIEWER_ELIGIBLE_FIELD).and_then(Value::as_bool) == Some(true);
+        let track_root = reviewer_eligible
+            .then(|| v.get(TRACK_ROOT_FIELD).and_then(Value::as_str))
+            .flatten()
+            .and_then(checked_track_root);
         Self {
             hitl_id: v
                 .get("hitl_id")
@@ -223,8 +236,8 @@ impl HitlRequest {
             declared_risk: v
                 .get("risk")
                 .and_then(|r| serde_json::from_value(r.clone()).ok()),
-            reviewer_eligible: v.get(REVIEWER_ELIGIBLE_FIELD).and_then(Value::as_bool)
-                == Some(true),
+            reviewer_eligible,
+            track_root,
             reviewer_ineligible: v
                 .get(REVIEWER_INELIGIBLE_FIELD)
                 .and_then(Value::as_str)
@@ -248,6 +261,22 @@ impl HitlRequest {
             _ => vec![Self::from_value(v, deadline)],
         }
     }
+}
+
+/// The checks the CLI can make on a runtime-sent track root without knowing
+/// the turn (reviewer PR-2 plan, Task 2): absolute, an existing directory, not
+/// a symlink, already canonical, and not `/`. Ancestry against the turn's
+/// real track is the runtime's job, not this one's.
+pub(crate) fn checked_track_root(s: &str) -> Option<std::path::PathBuf> {
+    let p = std::path::Path::new(s);
+    if !p.is_absolute() || p.parent().is_none() {
+        return None;
+    }
+    let meta = std::fs::symlink_metadata(p).ok()?;
+    if !meta.is_dir() {
+        return None;
+    }
+    (mur_track::turn::canonicalize(p).ok()? == p).then(|| p.to_path_buf())
 }
 
 /// The deadline for a request received at `received`: plus the runtime's

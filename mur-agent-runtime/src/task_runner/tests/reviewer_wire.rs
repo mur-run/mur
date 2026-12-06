@@ -5,7 +5,7 @@
 //! auto-allowing reviewer to the same cases.
 
 use super::*;
-use crate::hitl::batch::{REVIEWER_ELIGIBLE_FIELD, REVIEWER_INELIGIBLE_FIELD};
+use crate::hitl::batch::{REVIEWER_ELIGIBLE_FIELD, REVIEWER_INELIGIBLE_FIELD, TRACK_ROOT_FIELD};
 use crate::hooks::{Decision, HookChain, HookCtx, HookError};
 use mur_common::agent::{ToolPolicy, ToolRule};
 use mur_common::hitl::surface::CLI_SURFACE;
@@ -337,4 +337,42 @@ async fn a_human_deny_holds_until_a_human_approves() {
         eligible(&calls[0]),
         "released by the human's approval in t2"
     );
+}
+
+/// PR-2 Task 2: an eligible entry carries the canonical root the runtime
+/// checked it against (`TrackRoots`); an ineligible batch mate carries none.
+#[tokio::test]
+async fn an_eligible_call_carries_the_track_root_and_nothing_else_does() {
+    let registry = Arc::new(crate::hitl::reviewer_registry::ReviewerRegistry::default());
+    let mut w = wire(ToolPolicy::Allow, |r| {
+        r.with_reviewer_registry(registry.clone())
+    });
+    w.begin("t1", None, true).await;
+    let root = w
+        .runner
+        .track_roots
+        .lock()
+        .unwrap()
+        .get("t1")
+        .cloned()
+        .expect("the turn published its root");
+    let calls = w
+        .ask("t1", &[bash("c1", INSIDE), bash("c2", OUTSIDE)], true)
+        .await;
+    assert!(eligible(&calls[0]));
+    assert_eq!(
+        calls[0][TRACK_ROOT_FIELD],
+        serde_json::json!(root),
+        "{:?}",
+        calls[0]
+    );
+    assert_eq!(
+        mur_track::turn::canonicalize(&root).unwrap(),
+        root,
+        "canonical"
+    );
+    assert!(calls[1].get(TRACK_ROOT_FIELD).is_none(), "{:?}", calls[1]);
+    let id = calls[0]["hitl_id"].as_str().unwrap();
+    let (_, call) = registry.take_eligible(id).unwrap();
+    assert_eq!(call.track_root, root);
 }

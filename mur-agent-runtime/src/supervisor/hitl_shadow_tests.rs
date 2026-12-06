@@ -48,6 +48,7 @@ pub(super) fn rig() -> Rig {
         &ReviewerTriage::Eligible(EligibleCall {
             paths: vec![PathBuf::from("/track/build/out")],
             bytes: Some(42),
+            track_root: PathBuf::from("/track"),
         }),
     );
     let handler = HitlShadowHandler::new(

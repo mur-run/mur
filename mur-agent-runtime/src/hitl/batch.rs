@@ -60,6 +60,10 @@ pub struct EligibleCall {
     pub paths: Vec<std::path::PathBuf>,
     /// Total bytes under `paths`; `None` = past the sizing ceiling.
     pub bytes: Option<u64>,
+    /// The turn track's canonical root the paths were checked against
+    /// (`TrackRoots`). Sent on the wire so the reviewer's prompt states the
+    /// real root, not the CLI's cwd.
+    pub track_root: std::path::PathBuf,
 }
 
 pub struct BatchGate<'a> {
@@ -96,6 +100,10 @@ pub const REVIEWER_ELIGIBLE_FIELD: &str = "reviewer_eligible";
 /// The wire key an in-scope, excluded call carries: the reason code.
 /// Informational for the CLI; the runtime never reads it back.
 pub const REVIEWER_INELIGIBLE_FIELD: &str = "reviewer_ineligible";
+
+/// The wire key an eligible call carries next to [`REVIEWER_ELIGIBLE_FIELD`]:
+/// the canonical turn-track root. Never sent on any other call.
+pub const TRACK_ROOT_FIELD: &str = "track_root";
 
 pub(crate) const TIMED_OUT: &str = "timed out";
 
@@ -204,8 +212,9 @@ impl BatchGate<'_> {
                 }
                 if let Some(obj) = wire.last_mut().and_then(|w| w.as_object_mut()) {
                     match &c.reviewer {
-                        ReviewerTriage::Eligible(_) => {
+                        ReviewerTriage::Eligible(e) => {
                             obj.insert(REVIEWER_ELIGIBLE_FIELD.into(), serde_json::json!(true));
+                            obj.insert(TRACK_ROOT_FIELD.into(), serde_json::json!(e.track_root));
                         }
                         ReviewerTriage::NotEligible(r) => {
                             obj.insert(REVIEWER_INELIGIBLE_FIELD.into(), serde_json::json!(r));
