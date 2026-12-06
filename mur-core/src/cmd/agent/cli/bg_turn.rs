@@ -135,7 +135,7 @@ pub(super) fn detach_turn(app: &mut App, tx: &mpsc::Sender<StreamMsg>) -> Result
         ended: None,
     });
     // An approval this turn already raised moves with it: it parks in the
-    // runtime and is answered from the channel list or `mur agent hitl`.
+    // runtime and is answered with `/approve` or `mur agent hitl`.
     if app.hitl.as_ref().is_some_and(|_| {
         app.hitl_origin == crate::cmd::fleet::review::murmur::bridge::HitlOrigin::Own
     }) {
@@ -288,7 +288,7 @@ pub(super) fn on_hitl(app: &mut App, task_id: &str, tool: &str) -> bool {
     let handle = super::persist::handle_for(&app.home, &t.channel_id);
     app.push_system(format!(
         "{WAITING_MARKER} background turn in {handle} wants approval for `{tool}` — \
-         /channels {handle} to answer it there"
+         /channels {handle}, then /approve or /deny"
     ));
     if !app.focused {
         super::notify::notify_unfocused(&app.agent, &format!("Tool approval needed: {tool}"));
@@ -302,7 +302,7 @@ pub(super) struct Parked {
     pub calls: Vec<ParkedCall>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(super) struct ParkedCall {
     pub hitl_id: String,
     pub tool_name: String,
@@ -369,24 +369,13 @@ pub(super) fn marker_for(app: &App, parked: &Parked, channel_id: &str) -> Option
     }
 }
 
-/// After switching to `channel_id`: name every approval parked there and how
-/// to answer it. murmur does not rebuild the approval modal for a parked call
-/// (the original prompt went to the connection that started the turn); the
-/// answer goes through the same authority `mur agent hitl approve` uses.
+/// After switching to `channel_id`: name every approval parked there and the
+/// command that answers it. murmur does not rebuild the approval modal for a
+/// parked call (the original prompt went to the connection that started the
+/// turn); `/approve` / `/deny` answer it through the same authority.
 pub(super) fn announce_parked(app: &mut App, parked: &Parked, channel_id: &str) {
-    let agent = app.agent.clone();
-    let lines: Vec<String> = parked
-        .in_channel(channel_id)
-        .map(|c| {
-            let short: String = c.hitl_id.chars().take(8).collect();
-            let what = if c.label.is_empty() {
-                &c.tool_name
-            } else {
-                &c.label
-            };
-            format!("  {WAITING_MARKER} {what} — mur agent hitl {agent} approve {short} (or deny)")
-        })
-        .collect();
+    let width = super::bg_approve::short_ids(parked);
+    let lines = super::bg_approve::answer_lines(parked.in_channel(channel_id), width);
     if lines.is_empty() {
         return;
     }

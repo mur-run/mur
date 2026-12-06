@@ -163,6 +163,7 @@ pub(super) async fn handle_slash(app: &mut App, cmd: SlashCmd, tx: &mpsc::Sender
             }
         }
         SlashCmd::Bg => bg_turn::background_foreground(app, tx),
+        SlashCmd::Approve { id, allow } => bg_approve::dispatch(app, id, allow).await,
         cmd @ (SlashCmd::Jobs(_)
         | SlashCmd::Fg(_)
         | SlashCmd::Kill(_)

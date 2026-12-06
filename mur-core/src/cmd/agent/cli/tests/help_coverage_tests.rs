@@ -55,6 +55,8 @@ fn help_name(cmd: &SlashCmd) -> Option<&'static str> {
         SlashCmd::Jobs(_) => Some("jobs"),
         SlashCmd::Fg(_) => Some("jobs fg"),
         SlashCmd::Bg => Some("bg"),
+        SlashCmd::Approve { allow: true, .. } => Some("approve"),
+        SlashCmd::Approve { allow: false, .. } => Some("deny"),
         SlashCmd::Kill(_) => Some("jobs kill"),
         // Not a command: a pointer to `/jobs fg|kill` for shell habit.
         SlashCmd::JobsMoved { .. } => None,
@@ -115,6 +117,14 @@ fn one_of_each() -> Vec<SlashCmd> {
         SlashCmd::Jobs(None),
         SlashCmd::Fg(None),
         SlashCmd::Bg,
+        SlashCmd::Approve {
+            id: None,
+            allow: true,
+        },
+        SlashCmd::Approve {
+            id: None,
+            allow: false,
+        },
         SlashCmd::Kill(None),
         SlashCmd::JobsMoved {
             verb: "kill".into(),
