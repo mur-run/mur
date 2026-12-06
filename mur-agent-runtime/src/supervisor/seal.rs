@@ -354,7 +354,7 @@ pub(super) fn prepare_and_seal(
 
     // The live browser's profile key, for the same reason (#2369).
     super::browser_key::cache_before_seal(
-        &profile.inner.enabled_mcp_servers(),
+        &super::browser_key::key_entries(&profile.inner),
         agent_home,
         &profile.inner.name,
         keychain_timeout,

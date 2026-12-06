@@ -27,6 +27,14 @@ fn needs_key(entries: &[McpServerEntry]) -> bool {
     entries.iter().any(|e| is_live_browser(&e.args))
 }
 
+/// The entries the seal checks for a live browser: the ones this agent will
+/// actually spawn. Over `enabled_mcp_servers`, so a Hub GUI entry (#2533),
+/// which is never spawned, never makes the seal read the Keychain. `seal.rs`
+/// calls this, so the test below exercises the production path (#2675).
+pub(super) fn key_entries(profile: &mur_common::AgentProfile) -> Vec<McpServerEntry> {
+    profile.enabled_mcp_servers()
+}
+
 /// Cache the key before the seal when [`needs_key`]. Never fails startup: a
 /// miss leaves the child to try the Keychain itself, which is exactly the
 /// behaviour before this existed. `timeout` is the caller's: longer when a
@@ -122,16 +130,26 @@ mod tests {
         assert!(!needs_key(&[]));
     }
 
-    /// #2533: a live-browser entry that launches the Hub GUI is never
-    /// spawned, so it must not make the seal read the Keychain. The caller
-    /// passes `enabled_mcp_servers`, which is what drops it.
+    /// #2533 / #2675: a live-browser entry that launches the Hub GUI is never
+    /// spawned, so it must not make the seal read the Keychain. Goes through
+    /// [`key_entries`], the helper `seal.rs` calls, so a regression back to
+    /// the raw `mcp_servers` fails here. The control case proves the helper
+    /// does not simply drop every live browser.
     #[test]
     fn a_hub_gui_live_browser_entry_does_not_need_the_key() {
-        let mut live = entry(&["browser", "record", "--mode", "live"]);
-        live.command = "/Applications/MUR Hub/mur-hub-gui".into();
+        let live_args = ["browser", "record", "--mode", "live"];
+        let mut hub = entry(&live_args);
+        hub.command = "/Applications/MUR Hub/mur-hub-gui".into();
         let mut profile = mur_common::agent::AgentProfile::default_for_tests();
-        profile.mcp_servers = vec![live];
-        assert!(!needs_key(&profile.enabled_mcp_servers()));
+        profile.mcp_servers = vec![hub];
+        assert!(
+            needs_key(&profile.mcp_servers),
+            "raw list must still see it"
+        );
+        assert!(!needs_key(&key_entries(&profile)));
+
+        profile.mcp_servers.push(entry(&live_args));
+        assert!(needs_key(&key_entries(&profile)));
     }
 
     /// A missing key is "no profile saved yet", not an error; anything else
