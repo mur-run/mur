@@ -151,6 +151,20 @@ impl Session {
         task_id: Option<&str>,
         suggested: &[super::suggest::Suggestion],
     ) -> Result<u64> {
+        self.append_keyed(role, text, task_id, suggested, None)
+    }
+
+    /// [`Self::append`] with an idempotency key: a second append under the
+    /// same key hands back the first event and writes nothing (#2712, the
+    /// background reply the runtime may already have written).
+    pub fn append_keyed(
+        &mut self,
+        role: &str,
+        text: &str,
+        task_id: Option<&str>,
+        suggested: &[super::suggest::Suggestion],
+        idem: Option<String>,
+    ) -> Result<u64> {
         let (actor, kind) = match role {
             "agent" => (
                 ChannelActor::Agent {
@@ -215,10 +229,10 @@ impl Session {
         };
         let ev = match author {
             None => crate::human_writer::append_as_human(
-                &self.svc, &self.home, &id, kind, payload, None,
+                &self.svc, &self.home, &id, kind, payload, idem,
             )?,
             Some(author) => crate::channel_writer::append_as_writer(
-                &self.svc, &self.home, &id, author, kind, payload, None,
+                &self.svc, &self.home, &id, author, kind, payload, idem,
             )?,
         };
         Ok(ev.seq)

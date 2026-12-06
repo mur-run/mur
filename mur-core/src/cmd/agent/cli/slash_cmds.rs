@@ -240,20 +240,6 @@ pub(super) async fn handle_slash(app: &mut App, cmd: SlashCmd, tx: &mpsc::Sender
                 }
                 return;
             }
-            // #2712: a switch leaves the running turn going in the
-            // background. Only one with nowhere to finish is cancelled.
-            if app.streaming && target.is_some() {
-                if bg_turn::refuse_when_full(app) {
-                    return;
-                }
-                let moved = bg_turn::can_background(app) && bg_turn::detach_turn(app, tx).is_ok();
-                if !moved {
-                    if let Some(tid) = app.current_task_id.clone() {
-                        let _ = cancel_task(app.home.clone(), app.agent.clone(), tid).await;
-                    }
-                    app.finish_partial();
-                }
-            }
             match target {
                 Some(t) => {
                     // Lookup window, not the listing window; see the constant.
@@ -268,6 +254,26 @@ pub(super) async fn handle_slash(app: &mut App, cmd: SlashCmd, tx: &mpsc::Sender
                     match resolve(&recent, &t) {
                         Ok(s) => {
                             let (id, handle) = (s.id.clone(), s.handle.clone());
+                            // #2712: a switch leaves the running turn going in
+                            // the background. Only once the target resolved: a
+                            // bad name must change nothing, not strand the turn
+                            // in front's channel. Only a turn with nowhere to
+                            // finish is cancelled.
+                            if app.streaming {
+                                if bg_turn::refuse_when_full(app) {
+                                    return;
+                                }
+                                let moved = bg_turn::can_background(app)
+                                    && bg_turn::detach_turn(app, tx).is_ok();
+                                if !moved {
+                                    if let Some(tid) = app.current_task_id.clone() {
+                                        let _ =
+                                            cancel_task(app.home.clone(), app.agent.clone(), tid)
+                                                .await;
+                                    }
+                                    app.finish_partial();
+                                }
+                            }
                             stop_shell(app, false);
                             match app.switch_channel(&id) {
                                 Ok(()) => {

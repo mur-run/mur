@@ -146,14 +146,6 @@ impl Parking {
         self.lock().reply_owned.contains(task_id)
     }
 
-    /// Undo a move to the background that raced the turn's end: the turn is
-    /// gone, so neither flag may outlive it.
-    pub fn forget_background(&self, task_id: &str) {
-        let mut g = self.lock();
-        g.background.remove(task_id);
-        g.reply_owned.remove(task_id);
-    }
-
     /// Whether an undecided call of this turn must park for a human.
     pub fn is_background(&self, task_id: &str) -> bool {
         self.lock().background.contains(task_id)
@@ -255,9 +247,6 @@ mod tests {
         assert!(p.owns_reply("t1"), "bringing a turn back keeps the write");
         p.close_window("t1");
         assert!(!p.owns_reply("t1"));
-        p.set_background("t2", true);
-        p.forget_background("t2");
-        assert!(!p.owns_reply("t2") && !p.is_background("t2"));
     }
 
     #[test]

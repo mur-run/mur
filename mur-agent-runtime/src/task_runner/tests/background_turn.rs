@@ -365,3 +365,37 @@ async fn an_upgraded_call_is_unlisted_as_soon_as_it_is_answered() {
     );
     run.abort();
 }
+
+/// #2748 review: `turn/background` racing the turn's end. Whatever the
+/// interleaving, the answer the client gets must match who writes the reply:
+/// `Ok` exactly when the turn's end finds the write owned. An `Err` for a
+/// turn whose reply the runtime then wrote made murmur write it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_background_answer_always_matches_who_writes_the_reply() {
+    for i in 0..500 {
+        let task = format!("t-{i}");
+        let runner = Arc::new(TaskRunner::new_stub_echo());
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        runner.register_client_notifier(&task, tx, true).await;
+        let ask = tokio::spawn({
+            let (runner, task) = (runner.clone(), task.clone());
+            async move { runner.set_turn_background(&task, true).await }
+        });
+        // The turn's end, in the order `run.rs` and the caller run it.
+        let end = tokio::spawn({
+            let (runner, task) = (runner.clone(), task.clone());
+            async move {
+                tokio::task::yield_now().await;
+                let owned = runner.parking().settle_reply(&task);
+                runner.unregister_client_notifier(&task).await;
+                owned
+            }
+        });
+        let (answer, owned) = (ask.await.unwrap(), end.await.unwrap());
+        assert_eq!(
+            answer.is_ok(),
+            owned,
+            "iteration {i}: answered {answer:?} but runtime-owned = {owned}"
+        );
+    }
+}

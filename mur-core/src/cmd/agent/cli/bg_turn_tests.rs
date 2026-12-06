@@ -147,6 +147,39 @@ async fn refused_turn_is_written_by_murmur_even_if_it_ended_first() {
     assert_eq!(agent_lines(&app, &channel), vec!["all done".to_string()]);
 }
 
+/// #2748 review: `turn/background` succeeded but its answer was lost, so
+/// murmur takes the write while the runtime also writes. Both use the
+/// runtime's reply key: the channel keeps one reply, not two.
+#[tokio::test]
+async fn a_lost_answer_does_not_write_the_reply_twice() {
+    let (tx, _rx) = mpsc::channel(16);
+    let (mut app, task, channel) = running_turn();
+    detach_turn(&mut app, &tx).unwrap();
+    // The runtime took the turn and wrote its reply under its key…
+    super::super::persist::Session::open_existing(&app.home, &app.agent, &channel)
+        .and_then(|mut s| {
+            s.append_keyed(
+                "agent",
+                "all done",
+                Some(&task),
+                &[],
+                Some(mur_common::channel::background_reply_idempotency_key(&task)),
+            )
+        })
+        .unwrap();
+    handle_stream(&mut app, done(&task, "all done"), &tx);
+    // …but murmur only saw the dial fail.
+    handle_stream(
+        &mut app,
+        StreamMsg::BgResult {
+            task_id: task.clone(),
+            result: Err("connection reset".into()),
+        },
+        &tx,
+    );
+    assert_eq!(agent_lines(&app, &channel), vec!["all done".to_string()]);
+}
+
 #[tokio::test]
 async fn a_background_approval_never_takes_the_front_modal() {
     let (tx, _rx) = mpsc::channel(16);
@@ -322,4 +355,24 @@ async fn quit_asks_twice_while_murmur_still_holds_a_reply() {
     detach_turn(&mut app, &tx).unwrap();
     on_bg_result(&mut app, &task, Ok(true));
     assert!(!super::super::jobs_cmd::quit_needs_confirm(&mut app));
+}
+
+/// #2748 review: `/channels` with a name that resolves to nothing changes
+/// nothing — the turn stays running in front, not moved to the background.
+#[tokio::test]
+async fn a_switch_to_an_unknown_channel_keeps_the_turn_in_front() {
+    let (tx, _rx) = mpsc::channel(16);
+    let (mut app, task, _channel) = running_turn();
+    let cmd = super::super::app::parse_slash("/channels 99").expect("parses");
+    assert!(matches!(
+        cmd,
+        SlashCmd::Channels {
+            target: Some(_),
+            ..
+        }
+    ));
+    handle_slash(&mut app, cmd, &tx).await;
+    assert!(app.streaming, "still running in front");
+    assert!(!app.bg_turns.contains(&task), "not moved to the background");
+    assert_eq!(app.current_task_id.as_deref(), Some(task.as_str()));
 }

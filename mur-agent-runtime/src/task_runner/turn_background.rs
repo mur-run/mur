@@ -22,7 +22,14 @@ impl TaskRunner {
         task_id: &str,
         background: bool,
     ) -> Result<(), HandlerError> {
-        if !self.approval_sinks.lock().await.contains_key(task_id) {
+        // Held across the check AND the flag write. The turn's end removes its
+        // sink under this same lock, after `settle_reply`, so the answer below
+        // is final: `Ok` with `background` means the turn had not settled and
+        // will find the write owned; any refusal means it never will. A
+        // re-check after the write (and undoing it) answered `Err` for a turn
+        // that had already written its reply, and the client wrote it again.
+        let sinks = self.approval_sinks.lock().await;
+        if !sinks.contains_key(task_id) {
             return Err(HandlerError::TaskNotFound(task_id.to_string()));
         }
         // Past the point where the turn decided who writes its reply: it is
@@ -31,12 +38,7 @@ impl TaskRunner {
         if !self.parking().set_background(task_id, background) {
             return Err(HandlerError::TaskAlreadyCompleted(task_id.to_string()));
         }
-        // The turn may have ended between the check and the write; its window
-        // is closed by then, so the flag would otherwise outlive it.
-        if background && !self.approval_sinks.lock().await.contains_key(task_id) {
-            self.parking().forget_background(task_id);
-            return Err(HandlerError::TaskNotFound(task_id.to_string()));
-        }
+        drop(sinks);
         Ok(())
     }
 }

@@ -310,7 +310,9 @@ pub(super) fn open_fresh(app: &mut App) {
 
 /// `turn/background` answered. A refusal, or a runtime that does not write
 /// background replies, hands the reply back to murmur; if the stream already
-/// ended, settle it now.
+/// ended, settle it now. A runtime refusal is final (it will not write), but a
+/// transport error may hide a success, so murmur's write is keyed the same as
+/// the runtime's and the second of the two is a no-op.
 pub(super) fn on_bg_result(app: &mut App, task_id: &str, result: Result<bool, String>) {
     let Some(t) = app.bg_turns.get_mut(task_id) else {
         return;
@@ -360,8 +362,12 @@ fn settle(app: &mut App, task_id: &str, end: End, lost: bool) {
             Ok(reply) => super::settlement::split(reply).0,
             Err(cause) => format!("turn ended: {cause}"),
         };
+        // Under the runtime's own key for this reply: when `turn/background`
+        // succeeded but its answer was lost, the runtime writes too, and
+        // whichever lands second is a no-op instead of a duplicate.
+        let key = mur_common::channel::background_reply_idempotency_key(task_id);
         let written = super::persist::Session::open_existing(&app.home, &app.agent, &t.channel_id)
-            .and_then(|mut s| s.append("agent", &text, Some(task_id), &[]));
+            .and_then(|mut s| s.append_keyed("agent", &text, Some(task_id), &[], Some(key)));
         if let Err(e) = written {
             app.push_system(format!("background reply for {handle} not saved: {e:#}"));
         }
