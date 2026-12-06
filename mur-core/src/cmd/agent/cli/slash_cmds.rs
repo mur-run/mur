@@ -130,6 +130,9 @@ pub(super) async fn handle_slash(app: &mut App, cmd: SlashCmd, tx: &mpsc::Sender
         SlashCmd::Help => app.push_system(help_text()),
         SlashCmd::Quit => request_quit(app, tx),
         SlashCmd::Clear => {
+            if bg_turn::refuse_when_full(app) {
+                return;
+            }
             // #2712: a running turn keeps running in the background and
             // finishes in its own channel. One that cannot (no channel to
             // write to) is stopped, as before, so its worker cannot write
@@ -164,6 +167,13 @@ pub(super) async fn handle_slash(app: &mut App, cmd: SlashCmd, tx: &mpsc::Sender
         }
         SlashCmd::Bg => bg_turn::background_foreground(app, tx),
         SlashCmd::Approve { id, allow } => bg_approve::dispatch(app, id, allow).await,
+        SlashCmd::Jobs(None) => {
+            let parked = bg_turn::parked_now(app).await;
+            let now = std::time::Instant::now();
+            let turns = bg_turn::list_lines(app, &parked, now);
+            let text = jobs_cmd::list_text_with(app, &turns, now);
+            app.push_system(text);
+        }
         cmd @ (SlashCmd::Jobs(_)
         | SlashCmd::Fg(_)
         | SlashCmd::Kill(_)
@@ -233,6 +243,9 @@ pub(super) async fn handle_slash(app: &mut App, cmd: SlashCmd, tx: &mpsc::Sender
             // #2712: a switch leaves the running turn going in the
             // background. Only one with nowhere to finish is cancelled.
             if app.streaming && target.is_some() {
+                if bg_turn::refuse_when_full(app) {
+                    return;
+                }
                 let moved = bg_turn::can_background(app) && bg_turn::detach_turn(app, tx).is_ok();
                 if !moved {
                     if let Some(tid) = app.current_task_id.clone() {
@@ -270,6 +283,7 @@ pub(super) async fn handle_slash(app: &mut App, cmd: SlashCmd, tx: &mpsc::Sender
                                     bg_turn::announce_parked(app, &parked, &id);
                                     // Read up to here: what was waiting is on screen now.
                                     mark_channel_read(app, &id);
+                                    app.bg_turns.forget_ended(&id);
                                 }
                                 Err(e) => app.push_system(format!("could not switch channel: {e}")),
                             }
@@ -761,14 +775,7 @@ mod handle_tests;
 #[cfg(test)]
 mod lookup_window_tests;
 
-/// #2712: the calls the runtime holds for a human, off the UI thread. Empty
-/// when the agent is not running (nothing can be parked then).
-async fn parked_now(app: &App) -> bg_turn::Parked {
-    let (h, a) = (app.home.clone(), app.agent.clone());
-    tokio::task::spawn_blocking(move || bg_turn::fetch_parked(&h, &a))
-        .await
-        .unwrap_or_default()
-}
+use bg_turn::parked_now;
 
 /// #2712: the persisted read position ("done but unread" survives a restart):
 /// opening a channel reads it to its end. Best effort; the index is a view.

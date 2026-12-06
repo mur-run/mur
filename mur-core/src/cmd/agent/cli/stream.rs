@@ -120,11 +120,12 @@ pub enum StreamMsg {
     SshCard(super::ssh_card::CardMsg),
     /// A browser card read or settle finished off the UI thread.
     BrowserCard(super::browser_card::CardMsg),
-    /// #2712: the runtime answered `turn/background` for this turn. `Err`
-    /// = it refused, so the reply stays this murmur's to persist.
+    /// #2712: the runtime answered `turn/background` for this turn.
+    /// `Ok(true)` = it writes the reply; `Ok(false)` (an older runtime) or
+    /// `Err` (it refused) = the reply stays this murmur's to persist.
     BgResult {
         task_id: String,
-        result: Result<(), String>,
+        result: Result<bool, String>,
     },
 }
 

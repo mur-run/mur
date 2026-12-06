@@ -168,3 +168,23 @@ fn the_reply_key_makes_a_retry_a_no_op() {
         .unwrap();
     assert_eq!(a.seq, b.seq);
 }
+
+/// `turn/background` promises the reply write only when the runtime can sign
+/// it; murmur keeps the write otherwise, so a reply is never written by
+/// nobody (#2712, version skew).
+#[test]
+fn the_runtime_only_promises_the_write_with_a_signer() {
+    let fx = fixture();
+    assert!(!TaskRunner::new_stub_echo().writes_background_replies());
+    let unsigned = TaskRunner::new_stub_echo().with_channel_conversations(
+        fx.tmp.path().to_path_buf(),
+        None,
+        4,
+    );
+    assert!(!unsigned.writes_background_replies());
+    let signed = TaskRunner::new_stub_echo()
+        .with_agent_name(AGENT)
+        .with_channel_conversations(fx.tmp.path().to_path_buf(), None, 4)
+        .with_retract_signer(fx.identity.clone(), 0);
+    assert!(signed.writes_background_replies());
+}

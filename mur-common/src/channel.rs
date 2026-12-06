@@ -339,6 +339,12 @@ impl BackgroundEnd {
     }
 }
 
+/// #2712: key in the `turn/background` answer, `true` when the runtime will
+/// write the turn's reply into its channel itself. A runtime that predates
+/// this (it parks approvals but writes nothing) omits it, so a client reads
+/// absent as `false` and keeps the write.
+pub const TURN_BACKGROUND_WRITES_REPLY_KEY: &str = "writes_reply";
+
 /// The `idempotency_key` of the reply the runtime writes for backgrounded
 /// turn `task_id`, so a retried append is a no-op.
 pub fn background_reply_idempotency_key(task_id: &str) -> String {

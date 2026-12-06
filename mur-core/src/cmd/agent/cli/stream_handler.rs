@@ -378,15 +378,13 @@ fn route_background(app: &mut App, msg: StreamMsg) {
     match msg {
         StreamMsg::Done { task_id, task } => {
             let end = stream::task_outcome(&task).map(|(reply, _)| reply);
-            super::bg_turn::on_stream_end(app, &task_id, end);
+            super::bg_turn::on_stream_end(app, &task_id, end, false);
         }
-        StreamMsg::Err { task_id, error }
-        | StreamMsg::TurnLost {
-            task_id,
-            note: error,
-            ..
-        } => {
-            super::bg_turn::on_stream_end(app, &task_id, Err(error));
+        StreamMsg::Err { task_id, error } => {
+            super::bg_turn::on_stream_end(app, &task_id, Err(error), false);
+        }
+        StreamMsg::TurnLost { task_id, note, .. } => {
+            super::bg_turn::on_stream_end(app, &task_id, Err(note), true);
         }
         StreamMsg::Hitl { task_id, req } => {
             super::bg_turn::on_hitl(app, &task_id, &req.tool_name);

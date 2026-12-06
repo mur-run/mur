@@ -41,6 +41,17 @@ impl TaskRunner {
     }
 }
 
+impl TaskRunner {
+    /// Whether a backgrounded channel turn's reply is written here: only with
+    /// a channel signer. The client keeps the write otherwise
+    /// (`turn/background` says which, so nothing is written twice or never).
+    pub fn writes_background_replies(&self) -> bool {
+        self.channel_conversations
+            .as_ref()
+            .is_some_and(|cc| cc.signer.is_some())
+    }
+}
+
 /// What a backgrounded channel turn leaves in its channel.
 pub(super) struct BackgroundReply<'a> {
     pub task_id: &'a str,

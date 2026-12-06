@@ -111,7 +111,7 @@ async fn runtime_accepted_turn_is_not_written_twice() {
         &mut app,
         StreamMsg::BgResult {
             task_id: task.clone(),
-            result: Ok(()),
+            result: Ok(true),
         },
         &tx,
     );
@@ -187,4 +187,139 @@ fn status_note_counts_background_turns() {
         ended: None,
     });
     assert!(status_note(&app).unwrap().starts_with("1 bg turn · "));
+}
+
+/// A turn already in the background, as `detach_turn` leaves it.
+fn seed(app: &mut App, n: usize) {
+    for i in 0..n {
+        app.bg_turns.insert(BgTurn {
+            task_id: format!("seed-{i}"),
+            channel_id: format!("c-{i}"),
+            started: Instant::now(),
+            owner: Owner::Runtime,
+            ended: None,
+        });
+    }
+}
+
+#[tokio::test]
+async fn a_full_background_refuses_and_keeps_the_turn_in_front() {
+    let (tx, _rx) = mpsc::channel(16);
+    let (mut app, task, channel) = running_turn();
+    seed(&mut app, MAX_BG_TURNS);
+    handle_slash(&mut app, SlashCmd::Bg, &tx).await;
+    assert!(app.streaming && app.current_task_id.as_deref() == Some(task.as_str()));
+    assert_eq!(app.bg_turns.len(), MAX_BG_TURNS);
+    assert!(
+        app.messages
+            .last()
+            .unwrap()
+            .text
+            .contains("already in the background")
+    );
+    // `/new` must not fall back to cancelling the turn either.
+    handle_slash(&mut app, SlashCmd::Clear, &tx).await;
+    assert!(app.streaming, "/new refused, the turn still runs in front");
+    assert_eq!(app.channel.as_ref().map(|c| c.id.clone()), Some(channel));
+}
+
+#[tokio::test]
+async fn jobs_lists_background_turns_beside_bang_jobs() {
+    let (tx, _rx) = mpsc::channel(16);
+    let (mut app, task, channel) = running_turn();
+    detach_turn(&mut app, &tx).unwrap();
+    let parked = Parked::default();
+    let lines = list_lines(&app, &parked, Instant::now());
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains("running"), "{lines:?}");
+    // A parked approval in its channel makes it `blocked`.
+    let parked = Parked::from_value(&json!({"pending": [
+        {"hitl_id": "h", "task_id": task, "tool_name": "bash", "channel_id": channel},
+    ]}));
+    assert!(list_lines(&app, &parked, Instant::now())[0].contains("blocked"));
+    let text = super::super::jobs_cmd::list_text_with(&app, &lines, Instant::now());
+    assert!(!text.contains("no background jobs"), "{text}");
+}
+
+#[tokio::test]
+async fn an_unseen_end_stays_in_jobs_until_its_channel_is_opened() {
+    let (tx, _rx) = mpsc::channel(16);
+    let (mut app, task, channel) = running_turn();
+    handle_slash(&mut app, SlashCmd::Bg, &tx).await;
+    on_bg_result(&mut app, &task, Ok(true));
+    handle_stream(
+        &mut app,
+        StreamMsg::TurnLost {
+            task_id: task.clone(),
+            note: "stream dropped".into(),
+            resend: None,
+        },
+        &tx,
+    );
+    let lines = list_lines(&app, &Parked::default(), Instant::now());
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(
+        lines[0].contains("stopped"),
+        "a lost stream is `stopped`: {lines:?}"
+    );
+    app.bg_turns.forget_ended(&channel);
+    assert!(list_lines(&app, &Parked::default(), Instant::now()).is_empty());
+}
+
+/// Version skew (#2712): a runtime from before it wrote background replies
+/// answers `turn/background` without `writes_reply`. murmur must keep the
+/// write, or the reply is lost.
+#[test]
+fn an_answer_without_writes_reply_means_the_runtime_does_not() {
+    assert!(!runtime_writes_reply(
+        &json!({"task_id": "t", "background": true})
+    ));
+    assert!(!runtime_writes_reply(&json!({"writes_reply": false})));
+    assert!(runtime_writes_reply(&json!({"writes_reply": true})));
+}
+
+#[tokio::test]
+async fn an_older_runtime_leaves_the_reply_to_murmur() {
+    let (tx, _rx) = mpsc::channel(16);
+    let (mut app, task, channel) = running_turn();
+    detach_turn(&mut app, &tx).unwrap();
+    handle_stream(
+        &mut app,
+        StreamMsg::BgResult {
+            task_id: task.clone(),
+            result: Ok(false),
+        },
+        &tx,
+    );
+    assert!(
+        app.messages
+            .iter()
+            .any(|m| m.text.contains("does not save a background reply")),
+        "the user is told to keep murmur open"
+    );
+    assert_eq!(app.bg_turns.held_here(), 1, "quit is gated on it");
+    handle_stream(&mut app, done(&task, "all done"), &tx);
+    assert_eq!(agent_lines(&app, &channel), vec!["all done".to_string()]);
+}
+
+#[tokio::test]
+async fn quit_asks_twice_while_murmur_still_holds_a_reply() {
+    let (tx, _rx) = mpsc::channel(16);
+    let (mut app, task, _) = running_turn();
+    detach_turn(&mut app, &tx).unwrap();
+    on_bg_result(&mut app, &task, Ok(false));
+    assert!(super::super::jobs_cmd::quit_needs_confirm(&mut app));
+    assert!(
+        app.messages
+            .last()
+            .unwrap()
+            .text
+            .contains("quit loses its reply")
+    );
+    assert!(!super::super::jobs_cmd::quit_needs_confirm(&mut app));
+    // Once the runtime owns the reply, quitting loses nothing.
+    let (mut app, task, _) = running_turn();
+    detach_turn(&mut app, &tx).unwrap();
+    on_bg_result(&mut app, &task, Ok(true));
+    assert!(!super::super::jobs_cmd::quit_needs_confirm(&mut app));
 }

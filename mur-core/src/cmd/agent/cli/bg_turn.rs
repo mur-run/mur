@@ -27,6 +27,43 @@ use crate::a2a_dial::{DialMode, dial_method};
 pub(super) const WAITING_MARKER: &str = "🔔";
 /// The marker a channel row carries while a backgrounded turn in it runs.
 pub(super) const RUNNING_MARKER: &str = "⋯";
+/// At most this many turns run in the background at once (spec §6). Past it
+/// `/bg`, `/new` and a channel switch refuse rather than cancel the turn.
+pub(super) const MAX_BG_TURNS: usize = 8;
+
+/// A background turn's state, in the `mur_job_status` vocabulary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BgState {
+    Running,
+    /// An approval is parked, waiting on a human.
+    Blocked,
+    Done,
+    Failed,
+    /// The stream to the runtime was lost before the turn said how it ended.
+    Stopped,
+}
+
+impl BgState {
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Blocked => "blocked",
+            Self::Done => "done",
+            Self::Failed => "failed",
+            Self::Stopped => "stopped",
+        }
+    }
+}
+
+/// A background turn that ended while its channel was not on screen. Kept
+/// for `/jobs` until that channel is opened; the reply itself is in the
+/// channel log.
+#[derive(Debug, Clone)]
+pub(super) struct Ended {
+    pub channel_id: String,
+    pub state: BgState,
+    pub took_ms: u64,
+}
 
 /// Who writes a backgrounded turn's reply into its channel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,8 +88,9 @@ pub(super) struct BgTurn {
     pub channel_id: String,
     pub started: Instant,
     pub owner: Owner,
-    /// The stream ended before `turn/background` answered; settled when it does.
-    pub ended: Option<End>,
+    /// The stream ended before `turn/background` answered; settled when it
+    /// does. `true` = the stream was lost rather than ended.
+    pub ended: Option<(End, bool)>,
 }
 
 /// This session's backgrounded turns. A view, not state: the runtime owns
@@ -60,6 +98,7 @@ pub(super) struct BgTurn {
 #[derive(Debug, Default)]
 pub(super) struct BgTurns {
     turns: Vec<BgTurn>,
+    ended: Vec<Ended>,
 }
 
 impl BgTurns {
@@ -86,11 +125,39 @@ impl BgTurns {
     pub fn in_channel(&self, channel_id: &str) -> bool {
         self.turns.iter().any(|t| t.channel_id == channel_id)
     }
+    /// Turns whose reply only this murmur can save (or may have to, until
+    /// `turn/background` answers): quitting loses it.
+    pub fn held_here(&self) -> usize {
+        self.turns
+            .iter()
+            .filter(|t| t.owner != Owner::Runtime)
+            .count()
+    }
+    pub fn ended(&self) -> &[Ended] {
+        &self.ended
+    }
+    /// Remember an unseen end, oldest dropped past `MAX_BG_TURNS`.
+    pub fn push_ended(&mut self, e: Ended) {
+        self.ended.push(e);
+        if self.ended.len() > MAX_BG_TURNS {
+            self.ended.remove(0);
+        }
+    }
+    /// The user opened `channel_id`: its ended turns have been seen.
+    pub fn forget_ended(&mut self, channel_id: &str) {
+        self.ended.retain(|e| e.channel_id != channel_id);
+    }
 }
 
 /// Ask the runtime to own `task_id`: park its approvals, write its reply.
-pub async fn background_task(home: PathBuf, agent: String, task_id: String) -> anyhow::Result<()> {
-    tokio::task::spawn_blocking(move || {
+/// `Ok(false)` = it parks the approvals but will not write the reply (a
+/// runtime from before it did, or one without a channel signer).
+pub async fn background_task(
+    home: PathBuf,
+    agent: String,
+    task_id: String,
+) -> anyhow::Result<bool> {
+    let answer = tokio::task::spawn_blocking(move || {
         dial_method(
             &home,
             &agent,
@@ -100,7 +167,35 @@ pub async fn background_task(home: PathBuf, agent: String, task_id: String) -> a
         )
     })
     .await??;
-    Ok(())
+    Ok(runtime_writes_reply(&answer))
+}
+
+/// Whether a `turn/background` answer promises the runtime writes the
+/// reply. Absent = a runtime that predates the promise: it does not.
+pub(super) fn runtime_writes_reply(answer: &Value) -> bool {
+    answer
+        .get(mur_common::channel::TURN_BACKGROUND_WRITES_REPLY_KEY)
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// What `/bg`, `/new` and a switch say when the background is full.
+fn full_note() -> String {
+    format!(
+        "{MAX_BG_TURNS} turns already in the background — wait for one to finish, \
+         or Esc Esc stops this one; nothing changed"
+    )
+}
+
+/// `/new` and a channel switch would background the running turn: when the
+/// background is full, say so and keep everything as it is (never cancel the
+/// turn instead). `true` = refused, the caller stops.
+pub(super) fn refuse_when_full(app: &mut App) -> bool {
+    if can_background(app) && app.bg_turns.len() >= MAX_BG_TURNS {
+        app.push_system(full_note());
+        return true;
+    }
+    false
 }
 
 /// Whether a backgroundable agent turn is in the foreground: one that has a
@@ -127,6 +222,9 @@ pub(super) fn detach_turn(app: &mut App, tx: &mpsc::Sender<StreamMsg>) -> Result
         // whose append failed; the runtime has nowhere to write the reply.
         return Err("this turn has no channel to finish in — Esc Esc cancels it".into());
     };
+    if app.bg_turns.len() >= MAX_BG_TURNS {
+        return Err(full_note());
+    }
     app.bg_turns.insert(BgTurn {
         task_id: task_id.clone(),
         channel_id: channel,
@@ -210,38 +308,49 @@ pub(super) fn open_fresh(app: &mut App) {
     }
 }
 
-/// `turn/background` answered. A refusal hands the reply back to murmur;
-/// if the stream already ended, settle it now.
-pub(super) fn on_bg_result(app: &mut App, task_id: &str, result: Result<(), String>) {
+/// `turn/background` answered. A refusal, or a runtime that does not write
+/// background replies, hands the reply back to murmur; if the stream already
+/// ended, settle it now.
+pub(super) fn on_bg_result(app: &mut App, task_id: &str, result: Result<bool, String>) {
     let Some(t) = app.bg_turns.get_mut(task_id) else {
         return;
     };
     t.owner = match &result {
-        Ok(()) => Owner::Runtime,
-        Err(_) => Owner::Murmur,
+        Ok(true) => Owner::Runtime,
+        Ok(false) | Err(_) => Owner::Murmur,
     };
-    if let Some(end) = t.ended.take() {
-        settle(app, task_id, end);
+    let ended = t.ended.take();
+    if result == Ok(false) && ended.is_none() {
+        let agent = app.agent.clone();
+        app.push_system(format!(
+            "this agent's runtime does not save a background reply itself (it is older \
+             than this murmur) — keep murmur open until the turn ends, or \
+             `mur agent restart {agent}` before backgrounding the next one"
+        ));
+    }
+    if let Some((end, lost)) = ended {
+        settle(app, task_id, end, lost);
     }
 }
 
-/// A backgrounded turn's stream ended. `true` = it was one of ours and is
-/// handled; `false` = not a background turn, the caller drops or handles it.
-pub(super) fn on_stream_end(app: &mut App, task_id: &str, end: End) -> bool {
+/// A backgrounded turn's stream ended (`lost` = the stream dropped before
+/// the turn said how it ended). `true` = it was one of ours and is handled;
+/// `false` = not a background turn, the caller drops or handles it.
+pub(super) fn on_stream_end(app: &mut App, task_id: &str, end: End, lost: bool) -> bool {
     let Some(t) = app.bg_turns.get_mut(task_id) else {
         return false;
     };
     if t.owner == Owner::Pending {
-        t.ended = Some(end);
+        t.ended = Some((end, lost));
         return true;
     }
-    settle(app, task_id, end);
+    settle(app, task_id, end, lost);
     true
 }
 
 /// The reply is in the channel (written by the runtime, or here when the
 /// runtime refused the turn): say so, and show it if that channel is open.
-fn settle(app: &mut App, task_id: &str, end: End) {
+fn settle(app: &mut App, task_id: &str, end: End, lost: bool) {
     let Some(t) = app.bg_turns.remove(task_id) else {
         return;
     };
@@ -269,6 +378,17 @@ fn settle(app: &mut App, task_id: &str, end: End) {
         }
         app.push_system(format!("background turn {what}"));
     } else {
+        let state = match (&end, lost) {
+            (_, true) => BgState::Stopped,
+            (Ok(_), false) => BgState::Done,
+            (Err(_), false) => BgState::Failed,
+        };
+        let took_ms = u64::try_from(t.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        app.bg_turns.push_ended(Ended {
+            channel_id: t.channel_id.clone(),
+            state,
+            took_ms,
+        });
         app.push_system(format!(
             "background turn in {handle} {what} — /channels {handle} to read it"
         ));
@@ -343,6 +463,41 @@ impl Parked {
             .iter()
             .filter(move |c| c.channel_id.as_deref() == Some(channel_id))
     }
+}
+
+/// The parked calls, off the UI thread. Empty when the agent is not running
+/// (nothing can be parked then).
+pub(super) async fn parked_now(app: &App) -> Parked {
+    let (h, a) = (app.home.clone(), app.agent.clone());
+    tokio::task::spawn_blocking(move || fetch_parked(&h, &a))
+        .await
+        .unwrap_or_default()
+}
+
+/// `/jobs` lines for this session's background turns, one each: the live
+/// ones (`blocked` when an approval of theirs is parked), then the ones that
+/// ended while their channel was not on screen.
+pub(super) fn list_lines(app: &App, parked: &Parked, now: Instant) -> Vec<String> {
+    let handle = |id: &str| super::persist::handle_for(&app.home, id);
+    let live = app.bg_turns.iter().map(|t| {
+        let state = if parked.in_channel(&t.channel_id).next().is_some() {
+            BgState::Blocked
+        } else {
+            BgState::Running
+        };
+        let ms = now.saturating_duration_since(t.started).as_millis();
+        let age = super::call_summary::fmt_duration(u64::try_from(ms).unwrap_or(u64::MAX));
+        format!("turn {} {} {age}", handle(&t.channel_id), state.word())
+    });
+    let ended = app.bg_turns.ended().iter().map(|e| {
+        let h = handle(&e.channel_id);
+        let took = super::call_summary::fmt_duration(e.took_ms);
+        format!(
+            "turn {h} {} after {took} — /channels {h} to read",
+            e.state.word()
+        )
+    });
+    live.chain(ended).collect()
 }
 
 /// `hitl/pending`, best effort: an agent that is not running parks nothing.
