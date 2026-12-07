@@ -188,7 +188,9 @@ mod unix {
             };
             // `/dev/fd/N`, not `<&N`: dash (Debian's /bin/sh) rejects
             // multi-digit fds in redirects, and under a full parallel test
-            // run the pipe routinely lands above fd 9.
+            // run the pipe routinely lands above fd 9. Assumes `/dev/fd`
+            // exists: devfs on macOS/BSD, a procfs symlink on Linux, so a
+            // container without /proc mounted cannot run this test.
             let mut cmd = Command::new("sh");
             cmd.arg("-c")
                 .arg(format!("cat /dev/fd/${FD_ENV}"))

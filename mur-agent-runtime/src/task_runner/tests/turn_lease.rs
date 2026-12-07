@@ -12,35 +12,6 @@ use mur_channel::turn_lease::{agent_history_dir, try_exclusive};
 use mur_common::channel::{ChannelActor, EventKind};
 
 const AGENT: &str = "smith";
-/// How long the post-turn check waits for the lease to come free (#2755).
-const RELEASE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
-/// Gap between two post-turn probes.
-const RELEASE_POLL: std::time::Duration = std::time::Duration::from_millis(10);
-
-/// The exclusive lease once it is free, or `None` at the deadline.
-///
-/// Not a single try (#2755): `flock` belongs to the open file description,
-/// so a child that another test forks in the instant before the turn drops
-/// its lease inherits a duplicate and holds the lock until that child
-/// execs (O_CLOEXEC closes it then). The turn did release; the duplicate
-/// just outlives it by a fork-to-exec window. Only this check can see that:
-/// mid-turn the turn holds the lock itself, and an inherited duplicate can
-/// only keep it *more* held, so `a delete could run mid-turn` stays exact.
-async fn exclusive_once_free(
-    dir: &std::path::Path,
-    ch: &str,
-) -> Option<mur_channel::turn_lease::DeleteLease> {
-    let deadline = tokio::time::Instant::now() + RELEASE_DEADLINE;
-    loop {
-        if let Some(l) = try_exclusive(dir, ch).unwrap() {
-            return Some(l);
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return None;
-        }
-        tokio::time::sleep(RELEASE_POLL).await;
-    }
-}
 
 /// Records whether a delete could take the lease while the model "runs".
 struct Probe {
@@ -108,20 +79,21 @@ async fn a_channel_turn_holds_the_lease_until_its_history_is_written() {
     let outcome = runner.run_sync(spec).await;
 
     assert!(matches!(outcome, TaskOutcome::Completed(_)), "{outcome:?}");
-    {
-        let seen = seen.lock().unwrap();
-        assert!(!seen.is_empty(), "model never called");
-        assert!(
-            seen.iter().all(|free| !free),
-            "a delete could run mid-turn: {seen:?}"
-        );
-    }
+    let seen = seen.lock().unwrap();
+    assert!(!seen.is_empty(), "model never called");
+    assert!(
+        seen.iter().all(|free| !free),
+        "a delete could run mid-turn: {seen:?}"
+    );
     assert!(
         lease_dir.join(format!("{ch}.json")).exists(),
         "history must be written by the turn under test"
     );
+    // Immediately, with no retry: `TurnLease` unlocks on drop, so even a
+    // duplicate a parallel test's fork inherited mid-turn cannot hold it
+    // past the turn (#2755).
     assert!(
-        exclusive_once_free(&lease_dir, &ch).await.is_some(),
-        "lease must end with the turn (still held after {RELEASE_DEADLINE:?})"
+        try_exclusive(&lease_dir, &ch).unwrap().is_some(),
+        "lease must end with the turn"
     );
 }

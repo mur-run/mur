@@ -59,7 +59,19 @@ fn open(dir: &Path, channel_id: &str) -> Result<File> {
 /// Held by a running turn; dropping it ends the lease.
 #[derive(Debug)]
 pub struct TurnLease {
-    _lock: File,
+    lock: File,
+}
+
+impl Drop for TurnLease {
+    /// Unlock explicitly instead of relying on the close (#2755). An flock
+    /// belongs to the open file description, and a child forked by another
+    /// thread holds a duplicate of it until it execs, so the close alone can
+    /// leave the lease held past the turn. Unlocking releases it for every
+    /// duplicate. A failed unlock is not reported: the close that follows
+    /// still releases it once no duplicate is left.
+    fn drop(&mut self) {
+        let _ = FileExt::unlock(&self.lock);
+    }
 }
 
 /// Take `channel_id`'s lease for one turn, waiting while a delete holds it.
@@ -67,13 +79,21 @@ pub struct TurnLease {
 pub fn begin_turn(dir: &Path, channel_id: &str) -> Result<TurnLease> {
     let f = open(dir, channel_id)?;
     FileExt::lock_shared(&f).context("lock turn lease (shared)")?;
-    Ok(TurnLease { _lock: f })
+    Ok(TurnLease { lock: f })
 }
 
 /// Held by a delete; while it lives no turn can be admitted.
 #[derive(Debug)]
 pub struct DeleteLease {
-    _lock: File,
+    lock: File,
+}
+
+impl Drop for DeleteLease {
+    /// Same as [`TurnLease`]'s: an inherited duplicate must not keep turns
+    /// waiting after the delete is done.
+    fn drop(&mut self) {
+        let _ = FileExt::unlock(&self.lock);
+    }
 }
 
 /// The exclusive lease, or `None` when a turn holds it right now. Never
@@ -81,7 +101,7 @@ pub struct DeleteLease {
 pub fn try_exclusive(dir: &Path, channel_id: &str) -> Result<Option<DeleteLease>> {
     let f = open(dir, channel_id)?;
     match FileExt::try_lock_exclusive(&f) {
-        Ok(()) => Ok(Some(DeleteLease { _lock: f })),
+        Ok(()) => Ok(Some(DeleteLease { lock: f })),
         Err(e) if e.kind() == fs2::lock_contended_error().kind() => Ok(None),
         Err(e) => Err(anyhow::Error::new(e).context("lock turn lease (exclusive)")),
     }
@@ -100,6 +120,18 @@ mod tests {
         assert!(try_exclusive(tmp.path(), ID).unwrap().is_none());
         drop(turn);
         assert!(try_exclusive(tmp.path(), ID).unwrap().is_some());
+    }
+
+    /// #2755: a duplicate of the lease fd (what a child forked mid-turn
+    /// inherits until it execs) must not outlive the turn's lease.
+    #[test]
+    fn an_inherited_duplicate_does_not_keep_the_lease() {
+        let tmp = tempfile::tempdir().unwrap();
+        let turn = begin_turn(tmp.path(), ID).unwrap();
+        let dup = turn.lock.try_clone().unwrap();
+        drop(turn);
+        assert!(try_exclusive(tmp.path(), ID).unwrap().is_some());
+        drop(dup);
     }
 
     #[test]
