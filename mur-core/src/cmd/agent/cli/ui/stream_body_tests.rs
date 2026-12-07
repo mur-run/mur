@@ -199,6 +199,34 @@ fn a_hashtag_row_does_not_end_a_table() {
     assert_eq!(t[0].rows_end, s.len());
 }
 
+#[test]
+fn a_bare_hash_still_streaming_does_not_close_a_table() {
+    // `#` with nothing after it yet could become `# h` or `#hashtag`; closing
+    // here would spill the table before the next byte decides (review of #2752).
+    for tail in ["#", "######", "   ##"] {
+        let s = format!("{TABLE}{tail}");
+        let t = table_spans(&s);
+        assert_eq!(t.len(), 1, "{tail:?}");
+        assert!(!t[0].closed, "undecided {tail:?} must not close the table");
+        assert_eq!(t[0].rows_end, TABLE.len(), "{tail:?}");
+    }
+    // Once whitespace or a newline follows, it is a heading and closes.
+    for tail in ["# ", "##\t", "#\n"] {
+        let s = format!("{TABLE}{tail}");
+        assert!(table_spans(&s)[0].closed, "{tail:?} is a heading");
+    }
+    // Seven hashes or a four-space indent can never become a heading: once the
+    // line ends it is a plain row, never a close.
+    for tail in ["#######", "    #"] {
+        let s = format!("{TABLE}{tail}");
+        assert!(!table_spans(&s)[0].closed, "{tail:?} mid-stream");
+        let s = format!("{TABLE}{tail}\n");
+        let t = table_spans(&s)[0];
+        assert!(!t.closed, "{tail:?} is a row");
+        assert_eq!(t.rows_end, s.len(), "{tail:?} is a row");
+    }
+}
+
 /// Byte offset where pulldown-cmark (the renderer's parser) ends the first table.
 fn pulldown_table_end(text: &str) -> Option<usize> {
     use pulldown_cmark::{Event, Options, Parser, Tag};
@@ -219,11 +247,6 @@ fn table_end_agrees_with_pulldown_cmark_around_hashes() {
         let s = format!("{TABLE}{next}\ntail\n");
         let ours = table_spans(&s)[0];
         let theirs = pulldown_table_end(&s).expect("pulldown sees a table");
-        let ours_end = if is_atx_heading(next) {
-            ours.end
-        } else {
-            ours.rows_end
-        };
-        assert_eq!(ours_end, theirs, "table end differs before {next:?}");
+        assert_eq!(ours.rows_end, theirs, "table end differs before {next:?}");
     }
 }
