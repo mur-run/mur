@@ -20,6 +20,18 @@ pub(in crate::cmd::agent::cli) async fn switch(
             return;
         }
     };
+    switch_prepared(app, tx, prepared, id, handle).await;
+}
+
+/// The half of [`switch`] after the target loaded. Split out so a test can
+/// append to the target between the load and the switch (#2712 read race).
+pub(in crate::cmd::agent::cli) async fn switch_prepared(
+    app: &mut App,
+    tx: &mpsc::Sender<StreamMsg>,
+    prepared: super::super::app::PreparedChannel,
+    id: &str,
+    handle: &str,
+) {
     if app.streaming {
         if bg_turn::refuse_when_full(app) {
             return;
@@ -33,7 +45,7 @@ pub(in crate::cmd::agent::cli) async fn switch(
         }
     }
     stop_shell(app, false);
-    app.apply_channel(prepared);
+    let shown_upto = app.apply_channel(prepared);
     app.push_system(format!(
         "switched to channel {} ({} turns)",
         handle,
@@ -44,7 +56,10 @@ pub(in crate::cmd::agent::cli) async fn switch(
     ));
     let parked = parked_now(app).await;
     bg_turn::announce_parked(app, &parked, id);
-    // Read up to here: what was waiting is on screen now.
-    mark_channel_read(app, id);
+    // Read up to what is on screen — not to the log's end: a reply appended
+    // after the load was never shown, so it stays unread (#2712).
+    if let Some(seq) = shown_upto {
+        mark_channel_read(app, id, seq);
+    }
     app.bg_turns.forget_ended(id);
 }

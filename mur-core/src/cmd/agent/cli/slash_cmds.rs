@@ -750,12 +750,11 @@ mod lookup_window_tests;
 use bg_turn::parked_now;
 
 /// #2712: the persisted read position ("done but unread" survives a restart):
-/// opening a channel reads it to its end. Best effort; the index is a view.
-fn mark_channel_read(app: &App, channel_id: &str) {
-    if let Ok(svc) = mur_channel::ChannelService::open(&app.home)
-        && let Ok(evs) = svc.load_events(channel_id)
-        && let Some(last) = evs.last()
-    {
-        let _ = svc.mark_read(channel_id, last.seq);
+/// opening a channel reads it up to `seq`, the last event the pane loaded.
+/// Never re-read the log's end here: an event appended between the load and
+/// this call was not on screen. Best effort; the index is a view.
+fn mark_channel_read(app: &App, channel_id: &str, seq: u64) {
+    if let Ok(svc) = mur_channel::ChannelService::open(&app.home) {
+        let _ = svc.mark_read(channel_id, seq);
     }
 }

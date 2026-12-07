@@ -328,10 +328,22 @@ fn event_to_turn(ev: &ChannelEvent) -> TurnRecord {
 /// nothing, and its refusal note replays as a `system` notice so the user
 /// sees why the message is still there.
 pub fn load(home: &Path, channel_id: &str, agent: &str) -> Result<Vec<TurnRecord>> {
+    Ok(load_upto(home, channel_id, agent)?.0)
+}
+
+/// [`load`], plus the seq of the last event that load read (`None` for an
+/// empty log). #2712: marking a channel read must stop there — an event
+/// appended after the load was never on screen, so it stays unread.
+pub fn load_upto(
+    home: &Path,
+    channel_id: &str,
+    agent: &str,
+) -> Result<(Vec<TurnRecord>, Option<u64>)> {
     let svc = ChannelService::open(home)?;
     let events = svc.load_events(channel_id)?;
+    let upto = events.last().map(|e| e.seq);
     let withdrawn = mur_channel::conversation::retract::scan(&events, agent, u64::MAX).targets;
-    Ok(events
+    let turns = events
         .iter()
         // A human line that is not a `Message` (owner record, HITL answer,
         // retract) is control, never a user turn (C7).
@@ -346,7 +358,8 @@ pub fn load(home: &Path, channel_id: &str, agent: &str) -> Result<Vec<TurnRecord
             }
             t
         })
-        .collect())
+        .collect();
+    Ok((turns, upto))
 }
 
 /// [`TurnRecord::role`] of a replayed retract-refusal note: a local notice,

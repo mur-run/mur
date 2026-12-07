@@ -586,3 +586,46 @@ async fn a_stream_error_on_a_background_turn_is_a_lost_stream() {
     let lines = agent_lines(&app, &channel);
     assert!(lines[0].contains("broken pipe"), "{lines:?}");
 }
+
+/// The read position the index holds for `channel`.
+fn last_read(app: &App, channel: &str) -> i64 {
+    mur_channel::ChannelService::open(&app.home)
+        .unwrap()
+        .list(1000)
+        .unwrap()
+        .into_iter()
+        .find(|r| r.id == channel)
+        .expect("indexed")
+        .last_read_seq
+}
+
+/// #2712 review: a background reply appended to the target after the switch
+/// loaded it — but before the switch marked it read — was never on screen,
+/// so it must stay unread rather than be swallowed by the read mark.
+#[tokio::test]
+async fn a_reply_landing_mid_switch_stays_unread() {
+    let (tx, _rx) = mpsc::channel(16);
+    let mut app = App::test_fixture();
+    let mut other = super::super::persist::Session::create(&app.home, &app.agent).unwrap();
+    let shown = other.append("user", "elsewhere", None, &[]).unwrap();
+    let other_id = other.channel_id().expect("created").to_string();
+    let prepared = app.prepare_channel(&other_id).unwrap();
+    // The race: the runtime writes a background reply right after the load.
+    let late = other
+        .append_keyed("agent", "late reply", Default::default())
+        .unwrap();
+    assert!(late > shown);
+    super::super::slash_cmds::channel_switch::switch_prepared(
+        &mut app, &tx, prepared, &other_id, "#2",
+    )
+    .await;
+    assert_eq!(
+        last_read(&app, &other_id),
+        i64::try_from(shown).unwrap(),
+        "read only up to what the switch loaded"
+    );
+    assert!(
+        !app.messages.iter().any(|m| m.text.contains("late reply")),
+        "the late reply was not on screen"
+    );
+}

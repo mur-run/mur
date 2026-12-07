@@ -9,6 +9,9 @@ use super::*;
 pub struct PreparedChannel {
     session: Session,
     turns: Vec<super::super::persist::TurnRecord>,
+    /// Seq of the last event `turns` was loaded from; see
+    /// [`super::super::persist::load_upto`].
+    read_upto: Option<u64>,
 }
 
 impl App {
@@ -52,10 +55,10 @@ impl App {
 
     /// Switch live conversation to a channel by id: reopen its session, clear
     /// the transcript, rehydrate its turns, and refresh the status bar.
-    pub fn switch_channel(&mut self, channel_id: &str) -> anyhow::Result<()> {
+    /// `Ok` carries the seq the pane now shows up to ([`Self::apply_channel`]).
+    pub fn switch_channel(&mut self, channel_id: &str) -> anyhow::Result<Option<u64>> {
         let prepared = self.prepare_channel(channel_id)?;
-        self.apply_channel(prepared);
-        Ok(())
+        Ok(self.apply_channel(prepared))
     }
 
     /// The fallible half of [`Self::switch_channel`]: open the target's
@@ -63,16 +66,26 @@ impl App {
     /// must change something else first (#2748: move the running turn away)
     /// does it only after this succeeded, so a failed switch changes nothing.
     pub fn prepare_channel(&self, channel_id: &str) -> anyhow::Result<PreparedChannel> {
+        let session = Session::open_existing(&self.home, &self.agent, channel_id)?;
+        let (turns, read_upto) =
+            super::super::persist::load_upto(&self.home, channel_id, &self.agent)?;
         Ok(PreparedChannel {
-            session: Session::open_existing(&self.home, &self.agent, channel_id)?,
-            turns: super::super::persist::load(&self.home, channel_id, &self.agent)?,
+            session,
+            turns,
+            read_upto,
         })
     }
 
     /// The infallible half of [`Self::switch_channel`]: put a prepared
-    /// channel in front.
-    pub fn apply_channel(&mut self, prepared: PreparedChannel) {
-        let PreparedChannel { session, turns } = prepared;
+    /// channel in front. Returns the seq of the last event now on screen —
+    /// the most a caller may mark read (#2712: an event appended after the
+    /// load was never shown).
+    pub fn apply_channel(&mut self, prepared: PreparedChannel) -> Option<u64> {
+        let PreparedChannel {
+            session,
+            turns,
+            read_upto,
+        } = prepared;
         self.session = session;
         self.session_epoch += 1;
         self.channel = None;
@@ -94,6 +107,7 @@ impl App {
         self.reviewer.reset_conversation();
         self.load_history(turns);
         self.refresh_channel();
+        read_upto
     }
 
     /// Begin live-tailing `channel_id` (`/channels N --follow`). Refuses this

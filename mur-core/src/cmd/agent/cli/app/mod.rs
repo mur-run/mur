@@ -700,6 +700,7 @@ mod composer;
 mod keys;
 mod msg;
 mod session;
+pub use session::PreparedChannel;
 mod slash;
 mod transcript;
 mod usage;
