@@ -94,3 +94,49 @@ fn agrees_with_pulldown_cmark() {
         assert_eq!(ours(s), pulldown(s), "fence lines differ for:\n{s}");
     }
 }
+
+/// Quoted fences (#2750). Every consumer of the fence state acts only on a
+/// line whose first non-space byte is a fence marker, `|`, `#`, or nothing —
+/// never `>`. So a quoted line can neither open a fence for us nor be misread
+/// as a table row or a block cut, whatever pulldown-cmark makes of it. What
+/// must hold is that the UNQUOTED lines around a quote agree with the renderer.
+#[test]
+fn quoted_fences_leave_unquoted_lines_agreeing_with_pulldown_cmark() {
+    let corpus = [
+        "> ```\n> | a | b |\n> |---|---|\n> ```\n",
+        "> ```\n> code\n```\nnow code\n```\nprose\n",
+        "> ```\n> unclosed in the quote\n\n| a | b |\n|---|---|\n",
+        "> > ```\n> > nested\n> > ```\nprose\n",
+        "```\n> ```\nstill code\n```\nprose\n",
+        "> ~~~\n> ```\n> ~~~\n```\ncode\n",
+        "  > ```\n  > x\nafter\n",
+    ];
+    for s in corpus {
+        let quoted: Vec<bool> = s
+            .split_inclusive('\n')
+            .map(|l| l.trim_start().starts_with('>'))
+            .collect();
+        let pick = |v: Vec<bool>| -> Vec<bool> {
+            v.into_iter()
+                .zip(&quoted)
+                .filter(|(_, q)| !**q)
+                .map(|(b, _)| b)
+                .collect()
+        };
+        assert_eq!(
+            pick(ours(s)),
+            pick(pulldown(s)),
+            "unquoted lines differ for:\n{s}"
+        );
+    }
+}
+
+#[test]
+fn quoted_fence_content_drives_no_scanner() {
+    use super::super::band::next_block_end;
+    use super::super::stream_body::{stable_raw_end, table_spans};
+    let s = "> ```\n> | a | b |\n> |---|---|\n>\n> ```\n";
+    assert!(table_spans(s).is_empty(), "no table inside a quoted fence");
+    assert_eq!(next_block_end(s), 0, "a `>` line is not a blank cut");
+    assert_eq!(stable_raw_end(s, s.len()), s.len(), "nothing held back");
+}
