@@ -1,26 +1,15 @@
-//! Operands of the `rm` / `rmdir` segments of a command, or `None`. The
-//! allowlist in §4 rule 3 (rev 4): every `;` `&&` `||` `|`-separated segment is
-//! either an unquoted `rm`/`rmdir` whose every word is a known flag or a
-//! literal path, or an unquoted command from the closed [`INERT_HEADS`] set.
-//! Every word of every segment is literal. Anything this cannot account for
-//! (globs, variables, `~`, substitution, any other command) is `None`.
+//! Operands of a single `rm` / `rmdir`, or a [`ParseFailure`]. The allowlist
+//! in §4 rule 3: every word is a known flag or a literal path. Anything this
+//! cannot account for (globs, variables, `~`, substitution, a second command)
+//! is a failure.
 //!
-//! Control flow is ignored on purpose: the operand set is the union across all
-//! segments, assuming any segment may run. That is also why the separator kind
-//! does not matter and the shared tokenizer collapses them all to `Sep`.
+//! Every segment is still walked so a failure can name the head that stopped
+//! it (`cd / && rm a` is `segment_head:cd`, not just "chained"); a line of
+//! more than one segment is refused even when each one is an `rm`.
 
 use crate::hitl::dest::{Token, Word, segments, tokenize};
 
 const RM_HEADS: &[&str] = &["rm", "rmdir"];
-/// Commands that may share a line with `rm` without leaving the allowlist.
-///
-/// INVARIANT: nothing here may write a file, execute another command, or
-/// change shell state (cwd, variables, aliases, functions). That rules out
-/// `cd`, `printf` (`printf -v PATH …`), `export`, `builtin`, `command`,
-/// `exec`, `cat`, `tee`, `xargs`, `env`, `find`, and anything that can run a
-/// program. A candidate must clear this invariant before it is added; the
-/// list is closed, never a blocklist of known-bad heads.
-const INERT_HEADS: &[&str] = &["echo", "true", "false", "pwd", "ls"];
 /// Flags that change only *how* the operands are removed, never *which*.
 const KNOWN_FLAGS: &[&str] = &[
     "-r",
@@ -57,14 +46,14 @@ pub enum ParseFailure {
     QuotedHead,
     /// A leading `NAME=value` assignment.
     Assignment,
-    /// A segment whose command is neither `rm`/`rmdir` nor inert.
+    /// A segment whose command is not `rm`/`rmdir`.
     Head(String),
     /// An `rm` flag outside [`KNOWN_FLAGS`].
     RmFlag(String),
     /// An `rm` segment naming no path.
     NoOperand,
-    /// Every segment was inert: nothing is removed.
-    NoRm,
+    /// More than one segment, each an `rm`/`rmdir` on its own.
+    Chained,
 }
 
 /// Longest command name or flag echoed into a detail.
@@ -88,7 +77,7 @@ impl ParseFailure {
             },
             Self::RmFlag(f) => format!("rm_flag:{}", safe_token(f)),
             Self::NoOperand => "no_operand".into(),
-            Self::NoRm => "no_rm".into(),
+            Self::Chained => "chained".into(),
         }
     }
 }
@@ -110,9 +99,10 @@ pub(super) fn rm_operands(cmd: &str) -> Result<Vec<String>, ParseFailure> {
         return Err(F::Multiline);
     }
     let toks: Vec<Token> = tokenize(cmd).ok_or(F::Tokenize)?;
+    let segs = segments(toks);
+    let chained = segs.len() > 1;
     let mut paths = Vec::new();
-    for words in segments(toks) {
-        // `${X:=y}` in an `echo` assigns; a literal-only line cannot.
+    for words in segs {
         if words
             .iter()
             .any(|w| w.text.is_empty() || w.text.contains(NOT_LITERAL))
@@ -130,12 +120,12 @@ pub(super) fn rm_operands(cmd: &str) -> Result<Vec<String>, ParseFailure> {
             paths.extend(rm_args(rest)?);
         } else if name.contains('=') {
             return Err(F::Assignment);
-        } else if !INERT_HEADS.contains(&name) {
+        } else {
             return Err(F::Head(name.to_string()));
         }
     }
-    if paths.is_empty() {
-        return Err(F::NoRm);
+    if chained {
+        return Err(F::Chained);
     }
     Ok(paths)
 }
@@ -190,6 +180,9 @@ mod tests {
             "rm $X",
             "rm -i a",
             "cd a && rm b",
+            "rm a; ls",
+            "rm a && echo done",
+            "rm a; rmdir d",
             "rm a | cat",
             "xargs rm a",
             "find . -delete",
@@ -199,17 +192,6 @@ mod tests {
         ] {
             assert_eq!(rm_operands(bad), None, "{bad}");
         }
-    }
-
-    #[test]
-    fn chained_segments_union_their_operands() {
-        let v = |xs: &[&str]| Some(xs.iter().map(|s| s.to_string()).collect::<Vec<_>>());
-        assert_eq!(rm_operands("rm /a/x && echo done"), v(&["/a/x"]));
-        assert_eq!(rm_operands("rm a; rmdir d"), v(&["a", "d"]));
-        assert_eq!(rm_operands("rm a && ls"), v(&["a"]));
-        assert_eq!(rm_operands("rm a; ls"), v(&["a"]));
-        assert_eq!(rm_operands("ls | rm a || true"), v(&["a"]));
-        assert_eq!(rm_operands("rm a 2>/dev/null && pwd"), v(&["a"]));
     }
 
     #[test]
@@ -248,7 +230,9 @@ mod tests {
         assert_eq!(code("PATH=/x rm a"), "assignment");
         assert_eq!(code("rm -i a"), "rm_flag:-i");
         assert_eq!(code("rm -rf"), "no_operand");
-        assert_eq!(code("echo done"), "no_rm");
+        assert_eq!(code("echo done"), "segment_head:echo");
+        assert_eq!(code("rm a && echo done"), "segment_head:echo");
+        assert_eq!(code("rm a; rmdir d"), "chained");
         assert_eq!(code("rm $X"), "not_literal");
         assert_eq!(code("\"rm\" a"), "quoted_head");
         assert_eq!(code("rm $(ls)"), "tokenize");

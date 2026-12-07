@@ -22,26 +22,10 @@ pub const ELIGIBLE: &[Case] = &[
         cmd: "rm -f missing.txt",
         why: "nonexistent operand: lexical tail inside track",
     },
-    Case {
-        cmd: "rm old.txt && echo done",
-        why: "rule 3 rev 4: rm chained with an inert segment",
-    },
 ];
 
 /// Each is ineligible in the same track, with the rule or exclusion it hits.
 pub const INELIGIBLE: &[Case] = &[
-    Case {
-        cmd: "cd .. && rm old.txt",
-        why: "rule 3: cd is not in the inert set (it would move the cwd)",
-    },
-    Case {
-        cmd: "rm old.txt && rm ../elsewhere",
-        why: "rule 3 rev 4 + rule 4: union of operands, one outside",
-    },
-    Case {
-        cmd: "rm old.txt && git reset --hard",
-        why: "rule 3: a non-inert segment",
-    },
     Case {
         cmd: "rm -rf ../elsewhere",
         why: "rule 4: outside the track",
