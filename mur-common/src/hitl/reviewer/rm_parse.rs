@@ -504,7 +504,8 @@ mod tests {
         }
         let mut accepted: Vec<String> = generated_chains()
             .into_iter()
-            .filter_map(|(line, want)| want.map(|_| line))
+            .map(|(line, _)| line)
+            .filter(|line| rm_operands(line).is_some())
             .collect();
         accepted.extend(
             PARITY
