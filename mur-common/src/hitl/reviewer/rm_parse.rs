@@ -6,10 +6,12 @@
 //! (globs, variables, `~`, substitution, any other command) is `None`.
 //!
 //! Control flow is ignored on purpose: the operand set is the union across all
-//! segments, assuming any segment may run. That is also why the separator kind
-//! does not matter and the shared tokenizer collapses them all to `Sep`.
+//! segments, assuming any segment may run. The separator kind does not change
+//! the operand set; it matters only to [`well_formed`], which refuses a line
+//! bash itself would reject (`;rm a`, `rm a &&`, `rm a ;; ls`) instead of
+//! letting the empty runs [`segments`] drops pass as "nothing there".
 
-use crate::hitl::dest::{Token, Word, segments, tokenize};
+use crate::hitl::dest::{SepKind, Token, Word, segments, tokenize};
 
 const RM_HEADS: &[&str] = &["rm", "rmdir"];
 /// Commands that may share a line with `rm` without leaving the allowlist.
@@ -51,6 +53,9 @@ pub enum ParseFailure {
     Multiline,
     /// The shared tokenizer refused: substitution, `&`, an open quote.
     Tokenize,
+    /// Separators bash would reject: a leading one, two in a row, or a
+    /// trailing `&&` `||` `|`.
+    Syntax,
     /// A word with a glob, variable, `~`, brace or escape.
     NotLiteral,
     /// A quoted command name (`"rm"`), which can name a function or alias.
@@ -79,6 +84,7 @@ impl ParseFailure {
         match self {
             Self::Multiline => "multiline".into(),
             Self::Tokenize => "tokenize".into(),
+            Self::Syntax => "syntax".into(),
             Self::NotLiteral => "not_literal".into(),
             Self::QuotedHead => "quoted_head".into(),
             Self::Assignment => "assignment".into(),
@@ -110,6 +116,9 @@ pub(super) fn rm_operands(cmd: &str) -> Result<Vec<String>, ParseFailure> {
         return Err(F::Multiline);
     }
     let toks: Vec<Token> = tokenize(cmd).ok_or(F::Tokenize)?;
+    if !well_formed(&toks) {
+        return Err(F::Syntax);
+    }
     let mut paths = Vec::new();
     for words in segments(toks) {
         // `${X:=y}` in an `echo` assigns; a literal-only line cannot.
@@ -138,6 +147,27 @@ pub(super) fn rm_operands(cmd: &str) -> Result<Vec<String>, ParseFailure> {
         return Err(F::NoRm);
     }
     Ok(paths)
+}
+
+/// Whether every separator has a command on its left, and a trailing one is
+/// `;`. Fail-closed: bash also accepts a few lines this refuses (a lone
+/// `2>/dev/null` between separators), never the other way round.
+fn well_formed(toks: &[Token]) -> bool {
+    let mut word_since_sep = false;
+    let mut last_sep = None;
+    for t in toks {
+        match t {
+            Token::Word(_) => word_since_sep = true,
+            Token::Sep(kind) => {
+                if !word_since_sep {
+                    return false;
+                }
+                word_since_sep = false;
+                last_sep = Some(*kind);
+            }
+        }
+    }
+    word_since_sep || last_sep != Some(SepKind::Binary)
 }
 
 /// The operands of one `rm` segment.
@@ -265,7 +295,7 @@ mod tests {
             return None;
         }
         let toks = tokenize(cmd)?;
-        if toks.iter().any(|t| matches!(t, Token::Sep)) {
+        if toks.iter().any(|t| matches!(t, Token::Sep(_))) {
             return None;
         }
         let mut segs = segments(toks);
@@ -309,6 +339,11 @@ mod tests {
         "rm a &&",
         "rm a ||",
         "rm a |",
+        "rm a ;; ls",
+        "rm a; ; ls",
+        "rm a && && ls",
+        "rm a; ls;",
+        "rm a && true",
         "&& rm a",
         "",
         "   ",
@@ -334,15 +369,14 @@ mod tests {
         "rm 'a b'",
     ];
 
-    /// Exactly the lines rev 4 lets through that main refused.
+    /// The lines in [`PARITY`] that rev 4 lets through and main refused. A
+    /// sample, not a proof of the whole widening: [`generated_chains`] covers
+    /// separator placement exhaustively over a small vocabulary.
     const WIDENED: &[&str] = &[
         "rm a;",
         "rm a ;",
-        ";rm a",
-        "rm a &&",
-        "rm a ||",
-        "rm a |",
-        "&& rm a",
+        "rm a; ls;",
+        "rm a && true",
         "rm a; ls",
         "rm a; rmdir d",
         "rm a && echo done",
@@ -359,6 +393,144 @@ mod tests {
                 assert_eq!(new.is_some(), WIDENED.contains(c), "{c:?}: {new:?}");
             }
         }
+    }
+
+    #[test]
+    fn a_line_bash_would_refuse_is_refused() {
+        for c in [
+            ";rm a",
+            "&& rm a",
+            "| rm a",
+            "rm a &&",
+            "rm a ||",
+            "rm a |",
+            "rm a ;; ls",
+            "rm a; ; ls",
+            "rm a && && ls",
+            "rm a | ; ls",
+        ] {
+            assert_eq!(parse(c).unwrap_err().code(), "syntax", "{c:?}");
+        }
+        // A trailing `;` is well-formed bash and stays accepted.
+        assert_eq!(rm_operands("rm a; ls;"), Some(vec!["a".into()]));
+    }
+
+    /// One simple command in [`generated_chains`]: its text, whether its head
+    /// is in the allowlist, and the operands it removes.
+    const VOCAB: &[(&str, bool, &[&str])] = &[
+        ("rm a", true, &["a"]),
+        ("rm -rf b", true, &["b"]),
+        ("ls", true, &[]),
+        ("echo x", true, &[]),
+        ("cd /", false, &[]),
+    ];
+    /// Stands for a missing command between separators (`;;`, `&& &&`).
+    const GAP: usize = VOCAB.len();
+    const SEPS: &[&str] = &[";", " ; ", " && ", "||", " | "];
+    const LEADS: &[&str] = &["", ";", "&& "];
+    const TRAILS: &[&str] = &["", ";", " &&", "|"];
+
+    /// Every line of up to three commands (or gaps) over [`VOCAB`] and
+    /// [`SEPS`], with each lead and trail. The expected verdict is built from
+    /// the structure, not from the parser: accepted iff there is no lead, no
+    /// gap, the trail is empty or `;`, every command is allowed, and one
+    /// removes something. Returns each line with that expectation.
+    fn generated_chains() -> Vec<(String, Option<Vec<String>>)> {
+        let mut out = Vec::new();
+        // A gap last is just a trail (`rm a ; ` = `rm a;`); [`TRAILS`] has those.
+        let bodies = (1..=MAX_CHAIN)
+            .flat_map(|n| choices(n, GAP + 1))
+            .filter(|b| b.last() != Some(&GAP));
+        for body in bodies {
+            for seps in choices(body.len() - 1, SEPS.len()) {
+                for (li, lead) in LEADS.iter().enumerate() {
+                    for (ti, trail) in TRAILS.iter().enumerate() {
+                        let mut line = lead.to_string();
+                        for (k, &s) in body.iter().enumerate() {
+                            if k > 0 {
+                                line.push_str(SEPS[seps[k - 1]]);
+                            }
+                            if s != GAP {
+                                line.push_str(VOCAB[s].0);
+                            }
+                        }
+                        line.push_str(trail);
+                        let shape_ok = li == 0 && ti <= 1 && !body.contains(&GAP);
+                        let allowed = body.iter().all(|&s| s == GAP || VOCAB[s].1);
+                        let ops: Vec<String> = body
+                            .iter()
+                            .filter(|&&s| s != GAP)
+                            .flat_map(|&s| VOCAB[s].2.iter().map(|p| p.to_string()))
+                            .collect();
+                        let want = (shape_ok && allowed && !ops.is_empty()).then_some(ops);
+                        out.push((line, want));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    const MAX_CHAIN: usize = 3;
+
+    /// Every length-`n` sequence over `0..k`.
+    fn choices(n: usize, k: usize) -> Vec<Vec<usize>> {
+        (0..n).fold(vec![vec![]], |acc, _| {
+            acc.iter()
+                .flat_map(|p| (0..k).map(move |s| [p.as_slice(), &[s]].concat()))
+                .collect()
+        })
+    }
+
+    #[test]
+    fn generated_chains_match_their_structure() {
+        let cases = generated_chains();
+        assert!(cases.len() > 10_000, "generator shrank: {}", cases.len());
+        for (line, want) in &cases {
+            assert_eq!(&rm_operands(line), want, "{line:?}");
+            if let Some(old) = main_rm_operands(line) {
+                assert_eq!(rm_operands(line), Some(old), "{line:?}: main accepted it");
+            }
+        }
+    }
+
+    /// The safety claim itself, checked against the real shell where one
+    /// exists: nothing rev 4 accepts is a line bash refuses to parse.
+    #[test]
+    fn every_accepted_line_parses_in_bash() {
+        use std::process::Command;
+        if Command::new("bash").arg("-c").arg(":").output().is_err() {
+            return; // no bash on this runner; the structural test still holds
+        }
+        let mut accepted: Vec<String> = generated_chains()
+            .into_iter()
+            .filter_map(|(line, want)| want.map(|_| line))
+            .collect();
+        accepted.extend(
+            PARITY
+                .iter()
+                .filter(|c| rm_operands(c).is_some())
+                .map(|c| c.to_string()),
+        );
+        assert!(!accepted.is_empty());
+        // One `bash -n` over every line, each in its own `{ …\n}` group so a
+        // trailing `&&` cannot borrow the next line: it hits the `}` instead.
+        let script: String = accepted.iter().map(|l| format!("{{ {l}\n}}\n")).collect();
+        let out = Command::new("bash")
+            .args(["-n", "-c", &script])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        // And the wrapper does catch what it must: a rejected shape fails.
+        let bad = Command::new("bash")
+            .args(["-n", "-c", "{ rm a &&\n}\n"])
+            .output()
+            .unwrap();
+        assert!(!bad.status.success());
     }
 
     #[test]
