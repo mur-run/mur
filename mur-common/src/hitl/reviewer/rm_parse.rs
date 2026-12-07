@@ -501,6 +501,13 @@ mod tests {
         use std::process::Command;
         // A usable bash must actually run, not merely spawn: on Windows the
         // `bash` found first can be the WSL launcher, which exits at once.
+        //
+        // Where no usable bash is found this test returns early, and nextest
+        // still reports it as PASS, not SKIP. In practice the windows-latest
+        // CI job takes this path (it finishes in ~0.1s, too fast to even
+        // generate the chains), so `bash -n` is verified on Linux and macOS
+        // only. That is deliberate: whether bash accepts a line is a property
+        // of bash, not of the OS. The structural test above runs everywhere.
         let usable = Command::new("bash")
             .args(["-c", "echo ok"])
             .output()
