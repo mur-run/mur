@@ -121,6 +121,7 @@ impl TaskRunner {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .remove(&id);
+                    self.settle_unstarted(&id, Some(ctx), &e.to_string()).await;
                     self.set_state(&id, TaskState::Failed);
                     return TaskOutcome::Failed(
                         crate::protocol::methods::message_send::failed_task_before_start(
@@ -147,16 +148,18 @@ impl TaskRunner {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .remove(&id);
+                let msg = format!(
+                    "this turn's channel event is not signed by the human, so it runs \
+                     read-only; the `{backend}` backend runs tools MUR cannot confine"
+                );
+                self.settle_unstarted(&id, channel.as_ref(), &msg).await;
                 self.set_state(&id, TaskState::Failed);
                 return TaskOutcome::Failed(
                     crate::protocol::methods::message_send::failed_task_before_start(
                         Some(id),
                         spec.input,
                         "backend_cannot_confine",
-                        &format!(
-                            "this turn's channel event is not signed by the human, so it runs \
-                             read-only; the `{backend}` backend runs tools MUR cannot confine"
-                        ),
+                        &msg,
                     ),
                 );
             }
@@ -684,6 +687,22 @@ impl TaskRunner {
     /// #2712: a channel turn moved to the background has no client left to
     /// persist its reply, so the runtime writes it. A no-op for every other
     /// turn. Runs before the turn's window closes, which clears the flags.
+    /// #2748 review: a channel turn refused before it ran (its channel gate,
+    /// or a backend that cannot confine it) still settles, or one the user
+    /// backgrounded while it waited for its channel's lock would leave no
+    /// line at all: murmur handed the write over and the runtime never wrote.
+    async fn settle_unstarted(
+        &self,
+        id: &str,
+        channel: Option<&crate::protocol::methods::message_send::ChannelContext>,
+        error: &str,
+    ) {
+        use mur_common::channel::{TURN_STOP_FAILED, turn_ended_marker};
+        let marker = turn_ended_marker(TURN_STOP_FAILED, Some(error));
+        self.settle_background_reply(id, channel, BackgroundEnd::Failed, &marker)
+            .await;
+    }
+
     async fn settle_background_reply(
         &self,
         id: &str,

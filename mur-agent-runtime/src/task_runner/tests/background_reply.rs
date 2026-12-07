@@ -300,3 +300,22 @@ fn a_refused_channel_write_spools_the_reply_and_a_replay_saves_it() {
     );
     assert_eq!(agent_lines(&fx).len(), 1);
 }
+
+/// #2748 review: a backgrounded turn its channel gate refuses (here: it
+/// names an event the channel does not have) never runs, but murmur has
+/// already handed the write over, so the runtime still leaves its line.
+#[tokio::test]
+async fn a_backgrounded_turn_refused_before_it_ran_says_so_in_the_channel() {
+    let mut fx = fixture();
+    fx.seq += 99;
+    let llm = Arc::new(crate::llm::stub::SequenceLlm::new(vec![]));
+    run(&fx, "t-refused", true, llm).await;
+    let lines = agent_lines(&fx);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(
+        BackgroundEnd::from_payload(&lines[0].payload),
+        Some(BackgroundEnd::Failed)
+    );
+    let text = lines[0].payload["text"].as_str().unwrap();
+    assert!(text.starts_with("turn ended: failed"), "{text}");
+}
