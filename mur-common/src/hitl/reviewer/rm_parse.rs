@@ -517,21 +517,35 @@ mod tests {
         // One `bash -n` over every line, each in its own `{ …\n}` group so a
         // trailing `&&` cannot borrow the next line: it hits the `}` instead.
         let script: String = accepted.iter().map(|l| format!("{{ {l}\n}}\n")).collect();
-        let out = Command::new("bash")
-            .args(["-n", "-c", &script])
-            .output()
-            .unwrap();
+        let out = bash_check(&script);
         assert!(
             out.status.success(),
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
         // And the wrapper does catch what it must: a rejected shape fails.
-        let bad = Command::new("bash")
-            .args(["-n", "-c", "{ rm a &&\n}\n"])
-            .output()
+        assert!(!bash_check("{ rm a &&\n}\n").status.success());
+    }
+
+    /// `bash -n` over a script fed on stdin, not `-c`: the generated script
+    /// outgrows Windows' ~32K command-line limit (os error 206).
+    fn bash_check(script: &str) -> std::process::Output {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let mut child = Command::new("bash")
+            .arg("-n")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
             .unwrap();
-        assert!(!bad.status.success());
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(script.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
     }
 
     #[test]
