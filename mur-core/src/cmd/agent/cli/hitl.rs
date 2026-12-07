@@ -56,6 +56,22 @@ pub(super) fn finish_quit(app: &mut App, tx: &mpsc::Sender<StreamMsg>) {
     app.should_quit = true;
 }
 
+/// After the event loop returns, by any path. A loop that ended on an error
+/// never reached `finish_quit`, so nothing asked the runtime to stop the
+/// background turns and the cancel drain had nothing to wait for. A normal
+/// quit already did this; `should_quit` says so.
+pub(super) fn ensure_quit_teardown(app: &mut App) {
+    if app.should_quit {
+        return;
+    }
+    // Nothing reads replies once the loop is gone; a sink keeps the
+    // cancels' failure notes from erroring on a closed channel.
+    let (tx, _rx) = mpsc::channel(1);
+    cancel_in_flight(app, &tx);
+    bg_turn::cancel_all(app, &tx);
+    app.should_quit = true;
+}
+
 pub(super) fn handle_ctrl_c(app: &mut App, tx: &mpsc::Sender<StreamMsg>) {
     // D3: a running `!cmd` is what Ctrl-C ends — it is the thing the user
     // just launched and is watching. Any agent turn keeps running and still

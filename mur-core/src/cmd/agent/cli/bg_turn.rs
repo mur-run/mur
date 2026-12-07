@@ -195,39 +195,69 @@ pub(super) fn background(app: &mut App, tx: &mpsc::Sender<StreamMsg>) {
                 "turn #{handle} moved to the background — /channels {handle} to open it, /jobs to list"
             ));
         }
-        Err(note) => app.push_system(note),
+        Err(e) => app.push_system(e.note()),
     }
 }
 
 /// What `/new` and `/channels N` do with a running turn: leave it running in
-/// the background when that is possible, cancel it otherwise (a turn whose
-/// conversation was never saved has nowhere to put its reply).
-pub(super) fn park_or_cancel(app: &mut App, tx: &mpsc::Sender<StreamMsg>) {
+/// the background when that is possible, cancel it when its conversation was
+/// never saved (its reply has nowhere to go).
+///
+/// Returns `false` when the caller must stay put: the background is full, so
+/// the turn is neither moved nor cancelled — switching away would drop work
+/// the user expects to keep.
+#[must_use]
+pub(super) fn park_or_cancel(app: &mut App, tx: &mpsc::Sender<StreamMsg>) -> bool {
     if !app.streaming {
-        return;
+        return true;
     }
     match detach_turn(app, tx) {
         Ok(handle) => {
             app.finish_partial();
             app.push_system(format!("turn #{handle} keeps running in the background"));
+            true
         }
-        Err(_) => super::hitl::cancel_in_flight(app, tx),
+        Err(Detach::Full(note)) => {
+            app.push_system(format!("{note}; this turn stays here"));
+            false
+        }
+        Err(Detach::Unsaved(_) | Detach::Idle(_)) => {
+            super::hitl::cancel_in_flight(app, tx);
+            true
+        }
+    }
+}
+
+/// Why a turn could not be moved to the background.
+enum Detach {
+    Idle(String),
+    Unsaved(String),
+    Full(String),
+}
+
+impl Detach {
+    fn note(self) -> String {
+        match self {
+            Self::Idle(n) | Self::Unsaved(n) | Self::Full(n) => n,
+        }
     }
 }
 
 /// Register the foreground turn as a background one and tell the runtime.
 /// Leaves the foreground state alone — the caller resets it.
-fn detach_turn(app: &mut App, tx: &mpsc::Sender<StreamMsg>) -> Result<String, String> {
+fn detach_turn(app: &mut App, tx: &mpsc::Sender<StreamMsg>) -> Result<String, Detach> {
     let Some(task_id) = app.current_task_id.clone() else {
-        return Err("nothing is running in the foreground".into());
+        return Err(Detach::Idle("nothing is running in the foreground".into()));
     };
     let Some(ch) = app.channel.clone() else {
-        return Err("this conversation is not saved yet — nowhere to put the reply".into());
+        return Err(Detach::Unsaved(
+            "this conversation is not saved yet — nowhere to put the reply".into(),
+        ));
     };
     if app.bg_turns.live() >= MAX_BG_TURNS {
-        return Err(format!(
+        return Err(Detach::Full(format!(
             "{MAX_BG_TURNS} turns already in the background — wait for one to finish"
-        ));
+        )));
     }
     let handle = handle_of(ch.ordinal, &ch.handle);
     app.bg_turns.turns.push(BgTurn {

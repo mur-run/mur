@@ -199,6 +199,9 @@ pub(super) async fn run_tui(
     let (panel_rx, panel_handle) = panel::start(&app.home, &app.agent, &cwd);
     app.panel = Some(panel_handle);
     let result = event_loop(&mut terminal, &mut app, panel_rx).await;
+    // An error exit skipped `finish_quit`; cancel here so the drain below
+    // has something to wait for.
+    hitl::ensure_quit_teardown(&mut app);
     // A quit spawns `tasks/cancel` dials and returns at once; without this
     // wait the runtime drops them with the process and a backgrounded turn
     // runs on to its deadline.

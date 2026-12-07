@@ -134,7 +134,9 @@ pub(super) async fn handle_slash(app: &mut App, cmd: SlashCmd, tx: &mpsc::Sender
             // fresh conversation after the reset. Same reason for a running
             // `!cmd` (D8): otherwise the process runs on invisibly and its
             // report lands in the new conversation.
-            bg_turn::park_or_cancel(app, tx);
+            if !bg_turn::park_or_cancel(app, tx) {
+                return;
+            }
             stop_shell(app, false);
             match Session::create(&app.home, &app.agent) {
                 Ok(s) => app.start_new_session(s),
@@ -217,8 +219,9 @@ pub(super) async fn handle_slash(app: &mut App, cmd: SlashCmd, tx: &mpsc::Sender
             }
             // An in-flight turn keeps running in the background when it can;
             // otherwise it is cancelled before we potentially switch channels.
-            if app.streaming {
-                bg_turn::park_or_cancel(app, tx);
+            // A full background keeps it here, so no switch happens.
+            if app.streaming && !bg_turn::park_or_cancel(app, tx) && target.is_some() {
+                return;
             }
             match target {
                 Some(t) => {

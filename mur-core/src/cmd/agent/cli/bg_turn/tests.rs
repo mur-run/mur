@@ -251,3 +251,72 @@ async fn drain_cancels_gives_up_after_timeout() {
         !super::super::hitl::drain_cancels(&mut app, std::time::Duration::from_millis(20)).await
     );
 }
+
+/// Review of #2746: with the background full, `/new` used to fall into the
+/// cancel branch and silently drop a saved conversation's running turn.
+#[tokio::test]
+async fn park_refuses_when_background_is_full_and_keeps_the_turn() {
+    let (mut app, task) = mid_turn();
+    for i in 0..MAX_BG_TURNS {
+        app.bg_turns
+            .turns
+            .push(turn(&format!("BG-{i}"), "c1", BgState::Running));
+    }
+    let (tx, _rx) = mpsc::channel(16);
+    assert!(!park_or_cancel(&mut app, &tx), "caller must not switch");
+    assert!(app.streaming, "turn stays in the foreground");
+    assert_eq!(app.current_task_id.as_deref(), Some(task.as_str()));
+    assert!(app.cancels.is_empty(), "no cancel was sent");
+    assert_eq!(app.bg_turns.live(), MAX_BG_TURNS);
+    assert!(
+        app.messages
+            .last()
+            .unwrap()
+            .text
+            .contains("already in the background")
+    );
+}
+
+#[tokio::test]
+async fn park_still_cancels_an_unsaved_turn_and_lets_the_caller_go_on() {
+    let mut app = App::test_fixture();
+    app.begin_turn();
+    let (tx, _rx) = mpsc::channel(16);
+    assert!(park_or_cancel(&mut app, &tx));
+    assert!(!app.streaming);
+    assert_eq!(app.cancels.len(), 1, "the unsaved turn was cancelled");
+}
+
+#[tokio::test]
+async fn park_moves_a_saved_turn_and_lets_the_caller_go_on() {
+    let (mut app, _task) = mid_turn();
+    let (tx, _rx) = mpsc::channel(16);
+    assert!(park_or_cancel(&mut app, &tx));
+    assert_eq!(app.bg_turns.live(), 1);
+    assert!(app.cancels.is_empty());
+}
+
+/// Review of #2746: an `event_loop` error skipped `finish_quit`, so the
+/// drain afterwards had nothing to wait for and background turns ran on.
+#[tokio::test]
+async fn teardown_after_a_loop_error_cancels_background_turns() {
+    let mut app = App::test_fixture();
+    app.bg_turns
+        .turns
+        .push(turn("BG-1", "c1", BgState::Running));
+    assert!(!app.should_quit, "loop died without a quit");
+    super::super::hitl::ensure_quit_teardown(&mut app);
+    assert!(app.should_quit);
+    assert_eq!(app.cancels.len(), 1, "a cancel is in flight for the drain");
+}
+
+#[tokio::test]
+async fn teardown_after_a_normal_quit_does_not_cancel_twice() {
+    let mut app = App::test_fixture();
+    app.bg_turns
+        .turns
+        .push(turn("BG-1", "c1", BgState::Running));
+    app.should_quit = true; // finish_quit already ran
+    super::super::hitl::ensure_quit_teardown(&mut app);
+    assert!(app.cancels.is_empty());
+}
