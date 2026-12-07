@@ -165,7 +165,18 @@ pub struct Word {
 pub enum Token {
     Word(Word),
     /// A separator that ends one simple command: `;` `&&` `||` `|` or newline.
-    Sep,
+    Sep(SepKind),
+}
+
+/// Which separator a [`Token::Sep`] was. Most callers only split on it; the
+/// kind matters to one that must tell a well-formed line from one bash would
+/// refuse (`rm a;` runs, `rm a &&` is a syntax error).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SepKind {
+    /// `;` or a newline: a command may end on it.
+    Semi,
+    /// `&&`, `||`, `|`: needs a command on its right.
+    Binary,
 }
 
 /// Placeholder left in the line where a heredoc body was lifted out. Uses
@@ -352,13 +363,13 @@ pub fn tokenize(line: &str) -> Option<Vec<Token>> {
             '(' | ')' => return None,
             ';' | '\n' => {
                 flush!();
-                out.push(Token::Sep);
+                out.push(Token::Sep(SepKind::Semi));
                 i += 1;
             }
             '&' => {
                 if b.get(i + 1) == Some(&'&') {
                     flush!();
-                    out.push(Token::Sep);
+                    out.push(Token::Sep(SepKind::Binary));
                     i += 2;
                 } else {
                     return None; // background: the command outlives the gate
@@ -366,7 +377,7 @@ pub fn tokenize(line: &str) -> Option<Vec<Token>> {
             }
             '|' => {
                 flush!();
-                out.push(Token::Sep);
+                out.push(Token::Sep(SepKind::Binary));
                 i += if b.get(i + 1) == Some(&'|') { 2 } else { 1 };
             }
             c if c.is_whitespace() => {
@@ -420,7 +431,7 @@ pub fn segments(tokens: Vec<Token>) -> Vec<Vec<Word>> {
     let mut cur: Vec<Word> = Vec::new();
     for t in tokens {
         match t {
-            Token::Sep => {
+            Token::Sep(_) => {
                 if !cur.is_empty() {
                     out.push(std::mem::take(&mut cur));
                 }
