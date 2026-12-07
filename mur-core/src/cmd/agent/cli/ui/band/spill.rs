@@ -205,6 +205,24 @@ pub fn flush_finished<B: Backend>(
             ));
             continue;
         }
+        // A complete Setext heading goes up whole and rendered, like a closed
+        // table: a raw commit never carries one (`setext::raw_end`), so this
+        // is the only way it leaves the band (#2749).
+        if !raw && let Some(h) = super::super::setext::leading(rest).filter(|h| h.complete) {
+            let lines = spill_head(app, m, skip, theme, &rest[..h.end], width);
+            emit(terminal, lines, pad, width)?;
+            skip += h.end;
+            commit(app, skip);
+            raw = app.flushed_raw;
+            total = u32::from(live_rows(
+                app,
+                app.flushed_upto,
+                &app.messages[app.flushed_upto],
+                skip,
+                width,
+            ));
+            continue;
+        }
         let closed =
             super::super::stream_body::next_cut_after(&m.text, skip).map_or(0, |b| b - skip);
         // A spill sends either one whole block, rendered, or just enough of a
@@ -237,9 +255,11 @@ pub fn flush_finished<B: Backend>(
                 (raw_lines_for(theme, &rest[..closed], need, width), true)
             }
         };
-        // A raw commit never ends on a pipe row whose fate is undecided.
+        // A raw commit never ends on a pipe row whose fate is undecided, nor
+        // carries a Setext heading's text line or underline raw.
         let block_end = if as_raw && block_end > 0 {
-            super::super::stream_body::stable_raw_end(&m.text, skip + block_end) - skip
+            let end = super::super::stream_body::stable_raw_end(&m.text, skip + block_end);
+            super::super::setext::raw_end(&m.text, skip, end) - skip
         } else {
             block_end
         };

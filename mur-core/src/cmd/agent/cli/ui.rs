@@ -14,6 +14,7 @@ mod hitl;
 mod live;
 mod message;
 mod rail;
+mod setext;
 mod status;
 mod stream_body;
 #[cfg(test)]

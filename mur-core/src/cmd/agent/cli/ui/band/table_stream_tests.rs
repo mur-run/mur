@@ -36,6 +36,35 @@ fn pipe_prose() -> String {
     s
 }
 
+/// Setext headings (#2749) inside a dense paragraph run and after a blank
+/// line, one `=` and one `-` underline each. Committed raw between the text
+/// line and its underline, the underline used to land in scrollback as `===`
+/// (or `---` as a thematic break).
+fn setext_dense() -> String {
+    let mut s = String::new();
+    for i in 0..5 {
+        s.push_str(&format!("Para P{i:02} line.\n"));
+    }
+    s.push_str("Title S00\n=========\n");
+    for i in 0..5 {
+        s.push_str(&format!("Body B{i:02} line.\n"));
+    }
+    s.push_str("Other S01\n---------\nTail Z00 line.\n");
+    s
+}
+
+/// The same, every line its own paragraph — the heading text then opens a
+/// block of its own.
+fn setext_spaced() -> String {
+    setext_dense()
+        .replace(" line.\n", " line.\n\n")
+        .replace("=\n", "=\n\n")
+        .replace("-\n", "-\n\n")
+}
+
+/// The 24-column rule the renderer draws for a thematic break.
+const RULE: &str = "────────────────────────";
+
 fn markers(text: &str) -> Vec<String> {
     text.split(|c: char| !c.is_alphanumeric())
         .filter(|w| {
@@ -74,6 +103,16 @@ fn check(text: &str, deltas: &[&str], vh: u16, what: &str) {
             ctx()
         );
     }
+    if text.contains("=========") {
+        assert!(
+            !all.lines().any(|l| {
+                let t = l.trim();
+                t == "=========" || t == "---------" || t == RULE
+            }),
+            "raw setext underline: {}",
+            ctx()
+        );
+    }
     for m in markers(text) {
         assert_eq!(
             all.matches(m.as_str()).count(),
@@ -84,11 +123,13 @@ fn check(text: &str, deltas: &[&str], vh: u16, what: &str) {
     }
 }
 
-fn corpora() -> [(&'static str, String); 3] {
+fn corpora() -> [(&'static str, String); 5] {
     [
         ("dense", dense()),
         ("spaced", spaced()),
         ("pipe_prose", pipe_prose()),
+        ("setext_dense", setext_dense()),
+        ("setext_spaced", setext_spaced()),
     ]
 }
 
@@ -110,6 +151,8 @@ per_corpus!(whole_line_and_char_deltas:
     whole_line_and_char_deltas_dense => dense,
     whole_line_and_char_deltas_spaced => spaced,
     whole_line_and_char_deltas_pipe_prose => pipe_prose,
+    whole_line_and_char_deltas_setext_dense => setext_dense,
+    whole_line_and_char_deltas_setext_spaced => setext_spaced,
 );
 
 fn whole_line_and_char_deltas(name: &str, text: &str) {
@@ -163,6 +206,16 @@ per_corpus_height!(
         every_line_split_pipe_prose_vh6_7 => [6, 7],
         every_line_split_pipe_prose_vh8_10 => [8, 10],
         every_line_split_pipe_prose_vh14 => [14];
+    setext_dense:
+        every_line_split_setext_dense_vh4_5 => [4, 5],
+        every_line_split_setext_dense_vh6_7 => [6, 7],
+        every_line_split_setext_dense_vh8_10 => [8, 10],
+        every_line_split_setext_dense_vh14 => [14];
+    setext_spaced:
+        every_line_split_setext_spaced_vh4_5 => [4, 5],
+        every_line_split_setext_spaced_vh6_7 => [6, 7],
+        every_line_split_setext_spaced_vh8_10 => [8, 10],
+        every_line_split_setext_spaced_vh14 => [14];
 );
 
 fn every_line_split(name: &str, text: &str, heights: &[u16]) {
