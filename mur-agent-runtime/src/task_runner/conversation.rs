@@ -471,20 +471,12 @@ impl TaskRunner {
         if ledger.agent.is_empty() {
             ledger.agent = self.agent_name.clone();
         }
-        let text = format!("turn ended: {}", end_marker(&ledger));
+        let remedy = ledger.stop.remedy(&ledger.agent);
+        let text = mur_common::channel::turn_ended_marker(ledger.stop.as_str(), remedy.as_deref());
         let reply = settle(text.clone(), &ledger);
         self.remember_turn(key, ctx, channel, input, &reply, &text);
         // The marker, for a backgrounded turn's channel reply (#2712).
         text
-    }
-}
-
-/// `<stop> — <remedy>` for the end marker, or just `<stop>` when the kind
-/// carries no remedy.
-fn end_marker(ledger: &crate::turn_ledger::TurnLedger) -> String {
-    match ledger.stop.remedy(&ledger.agent) {
-        Some(r) => format!("{} — {r}", ledger.stop.as_str()),
-        None => ledger.stop.as_str().to_string(),
     }
 }
 

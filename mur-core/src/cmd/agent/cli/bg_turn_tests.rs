@@ -161,9 +161,11 @@ async fn a_lost_answer_does_not_write_the_reply_twice() {
             s.append_keyed(
                 "agent",
                 "all done",
-                Some(&task),
-                &[],
-                Some(mur_common::channel::background_reply_idempotency_key(&task)),
+                super::super::persist::AppendExtras {
+                    task_id: Some(&task),
+                    idem: Some(mur_common::channel::background_reply_idempotency_key(&task)),
+                    ..Default::default()
+                },
             )
         })
         .unwrap();
@@ -178,6 +180,73 @@ async fn a_lost_answer_does_not_write_the_reply_twice() {
         &tx,
     );
     assert_eq!(agent_lines(&app, &channel), vec!["all done".to_string()]);
+}
+
+fn ended(task_id: &str, state: &str, message: &str) -> StreamMsg {
+    StreamMsg::Done {
+        task_id: task_id.into(),
+        task: Box::new(json!({
+            "id": task_id,
+            "state": state,
+            "error": {"message": message},
+        })),
+    }
+}
+
+/// The agent lines' `background` stamps, oldest first.
+fn stamps(app: &App, channel: &str) -> Vec<Option<String>> {
+    mur_channel::ChannelService::open(&app.home)
+        .unwrap()
+        .load_events(channel)
+        .unwrap()
+        .into_iter()
+        .filter(|e| matches!(e.actor, mur_common::channel::ChannelActor::Agent { .. }))
+        .map(|e| mur_common::channel::BackgroundEnd::from_payload(&e.payload))
+        .map(|b| b.map(|b| b.as_str().to_string()))
+        .collect()
+}
+
+/// #2748 review: when murmur writes a backgrounded turn's end in the
+/// runtime's stead, it writes what the runtime would have — the same
+/// marker and the same `background` stamp — so whichever lands first under
+/// the shared key reads the same, and the next turn confirms it.
+#[tokio::test]
+async fn murmur_writes_a_failed_or_cancelled_end_as_the_runtime_does() {
+    use mur_common::channel::{cancelled_turn_marker, failed_turn_marker};
+    for (state, marker, stamp) in [
+        ("failed", failed_turn_marker("provider 500"), "failed"),
+        ("cancelled", cancelled_turn_marker(), "stopped"),
+    ] {
+        let (tx, _rx) = mpsc::channel(16);
+        let (mut app, task, channel) = running_turn();
+        detach_turn(&mut app, &tx).unwrap();
+        handle_stream(&mut app, ended(&task, state, "provider 500"), &tx);
+        let refused = StreamMsg::BgResult {
+            task_id: task.clone(),
+            result: Err("connection reset".into()),
+        };
+        handle_stream(&mut app, refused, &tx);
+        assert_eq!(agent_lines(&app, &channel), vec![marker], "{state}");
+        assert_eq!(
+            stamps(&app, &channel),
+            vec![Some(stamp.to_string())],
+            "{state}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn murmur_stamps_a_completed_background_reply_done() {
+    let (tx, _rx) = mpsc::channel(16);
+    let (mut app, task, channel) = running_turn();
+    detach_turn(&mut app, &tx).unwrap();
+    handle_stream(&mut app, done(&task, "all done"), &tx);
+    let refused = StreamMsg::BgResult {
+        task_id: task.clone(),
+        result: Err("task already completed".into()),
+    };
+    handle_stream(&mut app, refused, &tx);
+    assert_eq!(stamps(&app, &channel), vec![Some("done".to_string())]);
 }
 
 #[tokio::test]
@@ -327,7 +396,7 @@ async fn an_older_runtime_leaves_the_reply_to_murmur() {
     assert!(
         app.messages
             .iter()
-            .any(|m| m.text.contains("does not save a background reply")),
+            .any(|m| m.text.contains("will not save this background reply")),
         "the user is told to keep murmur open"
     );
     assert_eq!(app.bg_turns.held_here(), 1, "quit is gated on it");
@@ -410,4 +479,110 @@ async fn a_switch_to_an_unopenable_channel_keeps_the_turn_in_front() {
         app.channel.as_ref().map(|c| c.id.as_str()),
         Some(channel.as_str())
     );
+}
+
+fn said(app: &App, needle: &str) -> bool {
+    app.messages.iter().any(|m| m.text.contains(needle))
+}
+
+/// #2748 review: a background reply that lands in the open channel while a
+/// turn runs in front is not pointed at with `/channels`, and is on screen
+/// once the front turn ends.
+#[tokio::test]
+async fn a_background_reply_in_the_open_channel_shows_after_the_front_turn() {
+    let (tx, _rx) = mpsc::channel(16);
+    let (mut app, task, channel) = running_turn();
+    detach_turn(&mut app, &tx).unwrap();
+    // Back in the same channel, with a new turn running in front.
+    app.switch_channel(&channel).unwrap();
+    let front = app.begin_user_turn("meanwhile").expect("persisted");
+    assert!(app.streaming);
+    let ok = StreamMsg::BgResult {
+        task_id: task.clone(),
+        result: Ok(false),
+    };
+    handle_stream(&mut app, ok, &tx);
+    handle_stream(&mut app, done(&task, "all done"), &tx);
+    assert!(!said(&app, "/channels"), "the channel is already open");
+    assert!(!app.messages.iter().any(|m| m.text == "all done"));
+    handle_stream(&mut app, done(&front, "front reply"), &tx);
+    assert!(!app.streaming);
+    assert!(
+        app.messages.iter().any(|m| m.text == "all done"),
+        "the background reply is shown once the front turn ends"
+    );
+}
+
+/// #2748 review: a `turn/background` that failed outright leaves the write
+/// to murmur, and says so.
+#[tokio::test]
+async fn a_failed_move_says_murmur_must_stay_open() {
+    let (tx, _rx) = mpsc::channel(16);
+    let (mut app, task, _channel) = running_turn();
+    detach_turn(&mut app, &tx).unwrap();
+    let failed = StreamMsg::BgResult {
+        task_id: task.clone(),
+        result: Err("connection reset".into()),
+    };
+    handle_stream(&mut app, failed, &tx);
+    assert!(said(&app, "connection reset") && said(&app, "keep murmur open"));
+}
+
+/// #2748 review: the move failed (murmur owns the write) and then the stream
+/// was lost. The turn may still be running on the runtime, which did take it:
+/// murmur's note must not take the reply's key, or the real reply that lands
+/// later is dropped as a duplicate.
+#[tokio::test]
+async fn a_lost_stream_never_shadows_the_reply_the_runtime_writes_later() {
+    let (tx, _rx) = mpsc::channel(16);
+    let (mut app, task, channel) = running_turn();
+    detach_turn(&mut app, &tx).unwrap();
+    let failed = StreamMsg::BgResult {
+        task_id: task.clone(),
+        result: Err("connection reset".into()),
+    };
+    handle_stream(&mut app, failed, &tx);
+    let lost = StreamMsg::TurnLost {
+        task_id: task.clone(),
+        note: "stream dropped".into(),
+        resend: None,
+    };
+    handle_stream(&mut app, lost, &tx);
+    // …the runtime finishes the turn after all and writes its reply.
+    super::super::persist::Session::open_existing(&app.home, &app.agent, &channel)
+        .and_then(|mut s| {
+            s.append_keyed(
+                "agent",
+                "all done",
+                super::super::persist::AppendExtras {
+                    task_id: Some(&task),
+                    idem: Some(mur_common::channel::background_reply_idempotency_key(&task)),
+                    ..Default::default()
+                },
+            )
+        })
+        .unwrap();
+    let lines = agent_lines(&app, &channel);
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(lines[0].contains("stream lost"), "{lines:?}");
+    assert_eq!(lines[1], "all done");
+}
+
+/// A dial error on a background turn's stream is a lost stream too: the
+/// turn's end is unknown, so it is not written under the reply's key.
+#[tokio::test]
+async fn a_stream_error_on_a_background_turn_is_a_lost_stream() {
+    let (tx, _rx) = mpsc::channel(16);
+    let (mut app, task, channel) = running_turn();
+    detach_turn(&mut app, &tx).unwrap();
+    on_bg_result(&mut app, &task, Err("connection reset".into()));
+    let err = StreamMsg::Err {
+        task_id: task.clone(),
+        error: "broken pipe".into(),
+    };
+    handle_stream(&mut app, err, &tx);
+    let stamps = stamps(&app, &channel);
+    assert_eq!(stamps, vec![Some("stopped".to_string())]);
+    let lines = agent_lines(&app, &channel);
+    assert!(lines[0].contains("broken pipe"), "{lines:?}");
 }

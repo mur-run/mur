@@ -60,6 +60,10 @@ struct Inner {
     /// would be nobody's: the runtime already passed on it and the client
     /// has stopped tracking the turn.
     settled: HashSet<String>,
+    /// #2712: turns that belong to a channel conversation, noted before the
+    /// turn can be moved. Only these have a channel to write a reply into;
+    /// for any other the client keeps the write. Cleared with the turn.
+    with_channel: HashSet<String>,
 }
 
 /// Shared by the runner (which parks) and the `hitl/pending` handler (which
@@ -108,13 +112,16 @@ impl Parking {
     /// [`Self::background_signal`]. Bringing a turn back does not shorten a
     /// wait that is already parked.
     ///
-    /// Returns `false`, changing nothing, when a move to the background comes
-    /// after the turn was [settled](Self::settle_reply).
-    pub fn set_background(&self, task_id: &str, background: bool) -> bool {
+    /// Returns `None`, changing nothing, when a move to the background comes
+    /// after the turn was [settled](Self::settle_reply). Otherwise
+    /// `Some(has_channel)`: whether [`Self::note_channel`] was called for the
+    /// turn, read under the same lock as the flag write, so a turn closing
+    /// in between cannot turn a write the runtime owns into a `false`.
+    pub fn set_background(&self, task_id: &str, background: bool) -> Option<bool> {
         let mut g = self.lock();
         if background {
             if g.settled.contains(task_id) {
-                return false;
+                return None;
             }
             g.background.insert(task_id.to_string());
             g.reply_owned.insert(task_id.to_string());
@@ -122,7 +129,7 @@ impl Parking {
         } else {
             g.background.remove(task_id);
         }
-        true
+        Some(g.with_channel.contains(task_id))
     }
 
     /// #2712: the turn is ending; decide, once and atomically with
@@ -138,6 +145,13 @@ impl Parking {
     /// is missed.
     pub fn background_signal(&self) -> Arc<tokio::sync::Notify> {
         self.lock().background_signal.clone()
+    }
+
+    /// #2712: this turn belongs to a channel conversation. Noted before the
+    /// turn is registered, so no move to the background can precede it.
+    /// Read back by [`Self::set_background`].
+    pub fn note_channel(&self, task_id: &str) {
+        self.lock().with_channel.insert(task_id.to_string());
     }
 
     /// #2712: whether this turn's reply is the runtime's to write to its
@@ -158,6 +172,7 @@ impl Parking {
         g.background.remove(task_id);
         g.reply_owned.remove(task_id);
         g.settled.remove(task_id);
+        g.with_channel.remove(task_id);
         g.calls.retain(|_, c| c.task_id != task_id);
     }
 
@@ -257,14 +272,30 @@ mod tests {
             "never backgrounded: the client writes"
         );
         assert!(
-            !p.set_background("t1", true),
+            p.set_background("t1", true).is_none(),
             "too late to hand the write over"
         );
         assert!(!p.owns_reply("t1"));
-        assert!(p.set_background("t2", true));
+        assert!(p.set_background("t2", true).is_some());
         assert!(
             p.settle_reply("t2"),
             "backgrounded first: the runtime writes"
+        );
+    }
+
+    /// #2748 review: the channel answer comes from the move itself, so it
+    /// cannot be read after the turn closed and forgot it.
+    #[test]
+    fn the_move_reports_the_channel_noted_before_it() {
+        let p = Parking::default();
+        p.note_channel("t1");
+        assert_eq!(p.set_background("t1", true), Some(true));
+        assert_eq!(p.set_background("t2", true), Some(false));
+        p.close_window("t1");
+        assert_eq!(
+            p.set_background("t1", true),
+            Some(false),
+            "closing forgets the channel"
         );
     }
 

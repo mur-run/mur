@@ -151,20 +151,27 @@ impl Session {
         task_id: Option<&str>,
         suggested: &[super::suggest::Suggestion],
     ) -> Result<u64> {
-        self.append_keyed(role, text, task_id, suggested, None)
+        self.append_keyed(
+            role,
+            text,
+            AppendExtras {
+                task_id,
+                suggested,
+                ..AppendExtras::default()
+            },
+        )
     }
 
     /// [`Self::append`] with an idempotency key: a second append under the
     /// same key hands back the first event and writes nothing (#2712, the
     /// background reply the runtime may already have written).
-    pub fn append_keyed(
-        &mut self,
-        role: &str,
-        text: &str,
-        task_id: Option<&str>,
-        suggested: &[super::suggest::Suggestion],
-        idem: Option<String>,
-    ) -> Result<u64> {
+    pub fn append_keyed(&mut self, role: &str, text: &str, x: AppendExtras<'_>) -> Result<u64> {
+        let AppendExtras {
+            task_id,
+            suggested,
+            idem,
+            background,
+        } = x;
         let (actor, kind) = match role {
             "agent" => (
                 ChannelActor::Agent {
@@ -205,6 +212,9 @@ impl Session {
         // payload they carry; no fold/verify change).
         if role == "agent" && !suggested.is_empty() {
             payload["suggested_replies"] = suggestions_to_json(suggested);
+        }
+        if let Some(end) = background {
+            payload[mur_common::channel::BACKGROUND_REPLY_PAYLOAD_KEY] = end.as_str().into();
         }
         // C2: a typed turn is signed with the human key (router-sealed,
         // enrolling the owner on first write); the reply and the `!cmd`
@@ -258,6 +268,17 @@ impl Session {
         )?;
         Ok(ev.seq)
     }
+}
+
+/// The optional parts of an [`Session::append_keyed`] event.
+#[derive(Default)]
+pub struct AppendExtras<'a> {
+    pub task_id: Option<&'a str>,
+    pub suggested: &'a [super::suggest::Suggestion],
+    /// A second append under this key hands back the first event.
+    pub idem: Option<String>,
+    /// #2712: a backgrounded turn's reply, stamped as the runtime stamps it.
+    pub background: Option<mur_common::channel::BackgroundEnd>,
 }
 
 /// Serialize offered quick-reply options for the channel payload: a bare

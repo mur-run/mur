@@ -179,8 +179,8 @@ impl StopKind {
             StopKind::Deadline => "deadline",
             StopKind::Stuck { .. } => "stuck",
             StopKind::ToolWithdrawn => "tool withdrawn",
-            StopKind::Failed { .. } => "failed",
-            StopKind::Cancelled => "cancelled",
+            StopKind::Failed { .. } => mur_common::channel::TURN_STOP_FAILED,
+            StopKind::Cancelled => mur_common::channel::TURN_STOP_CANCELLED,
         }
     }
 
@@ -230,13 +230,9 @@ impl StopKind {
                 "a tool was refused and withdrawn for the turn, and the model kept calling it — \
                  allow it and retry: mur agent perm tool-allow {agent} <tool>"
             ),
-            StopKind::Failed { error } => format!(
-                "{error} — the work above is kept; say `continue` to pick it up from here"
-            ),
-            StopKind::Cancelled => {
-                "cancelled — the work above is kept; say `continue` to pick it up from here"
-                    .to_string()
-            }
+            // Shared with murmur, which may write a backgrounded turn's marker.
+            StopKind::Failed { error } => mur_common::channel::failed_turn_remedy(error),
+            StopKind::Cancelled => mur_common::channel::cancelled_turn_remedy(),
         })
     }
 }

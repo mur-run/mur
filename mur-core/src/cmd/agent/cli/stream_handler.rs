@@ -5,6 +5,15 @@
 use super::*;
 
 pub(super) fn handle_stream(app: &mut App, msg: StreamMsg, tx: &mpsc::Sender<StreamMsg>) {
+    dispatch_stream(app, msg, tx);
+    // #2748 review: a background reply that landed in the open channel while
+    // a turn ran in front is shown once that turn is over.
+    if !app.streaming {
+        super::bg_turn::after_front_turn(app);
+    }
+}
+
+fn dispatch_stream(app: &mut App, msg: StreamMsg, tx: &mpsc::Sender<StreamMsg>) {
     // #2712: a turn moved to the background is no longer current, but its
     // end and its approvals still mean something to this session.
     if let Some(tid) = msg.task_id()
@@ -377,14 +386,22 @@ fn on_egress_denied(app: &mut App, ev: mur_common::egress_event::EgressDenied) {
 fn route_background(app: &mut App, msg: StreamMsg) {
     match msg {
         StreamMsg::Done { task_id, task } => {
-            let end = stream::task_outcome(&task).map(|(reply, _)| reply);
+            use super::bg_turn::Stop;
+            let end = match Stop::of_task(&task) {
+                Some(stop) => Err(stop),
+                None => Ok(stream::extract_reply(&task).0),
+            };
             super::bg_turn::on_stream_end(app, &task_id, end, false);
         }
+        // #2748 review: the stream died, not the turn — it may still be
+        // running on the runtime, so its end is unknown, like `TurnLost`.
         StreamMsg::Err { task_id, error } => {
-            super::bg_turn::on_stream_end(app, &task_id, Err(error), false);
+            let end = Err(super::bg_turn::Stop::failed(error));
+            super::bg_turn::on_stream_end(app, &task_id, end, true);
         }
         StreamMsg::TurnLost { task_id, note, .. } => {
-            super::bg_turn::on_stream_end(app, &task_id, Err(note), true);
+            let end = Err(super::bg_turn::Stop::failed(note));
+            super::bg_turn::on_stream_end(app, &task_id, end, true);
         }
         StreamMsg::Hitl { task_id, req } => {
             super::bg_turn::on_hitl(app, &task_id, &req.tool_name);

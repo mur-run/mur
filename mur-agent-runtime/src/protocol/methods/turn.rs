@@ -62,12 +62,11 @@ impl MethodHandler for TurnBackgroundHandler {
                 .as_bool()
                 .ok_or_else(|| HandlerError::InvalidParams("background must be a bool".into()))?,
         };
-        self.runner.set_turn_background(task_id, background).await?;
+        let writes_reply = self.runner.set_turn_background(task_id, background).await?;
         Ok(json!({
             "task_id": task_id,
             "background": background,
-            (mur_common::channel::TURN_BACKGROUND_WRITES_REPLY_KEY):
-                background && self.runner.writes_background_replies(),
+            (mur_common::channel::TURN_BACKGROUND_WRITES_REPLY_KEY): writes_reply,
         }))
     }
 }

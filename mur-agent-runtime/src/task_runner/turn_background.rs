@@ -17,11 +17,16 @@ impl TaskRunner {
     /// Move a running turn to the background (`true`) or back to the
     /// foreground (`false`). Errors with `TaskNotFound` when no such turn is
     /// running, so a stale id never silently does nothing.
+    ///
+    /// `Ok(true)` = the runtime writes the turn's reply into its channel;
+    /// `Ok(false)` = the client keeps the write (brought back, no channel
+    /// signer, or a turn with no channel to write into). Decided under the
+    /// same lock as the flag, so it cannot go stale before it is answered.
     pub async fn set_turn_background(
         &self,
         task_id: &str,
         background: bool,
-    ) -> Result<(), HandlerError> {
+    ) -> Result<bool, HandlerError> {
         // Held across the check AND the flag write. The turn's end removes its
         // sink under this same lock, after `settle_reply`, so the answer below
         // is final: `Ok` with `background` means the turn had not settled and
@@ -35,13 +40,17 @@ impl TaskRunner {
         // Past the point where the turn decided who writes its reply: it is
         // over in all but name, and its reply goes to the client that is
         // still waiting for it.
-        if !self.parking().set_background(task_id, background) {
+        // The channel answer comes out of the same Parking lock as the flag
+        // write: read separately, a turn closing in between (which forgets
+        // its channel) answered `false` for a reply the runtime then wrote.
+        let Some(has_channel) = self.parking().set_background(task_id, background) else {
             return Err(HandlerError::TaskAlreadyCompleted(task_id.to_string()));
-        }
+        };
+        let writes = background && self.writes_background_replies() && has_channel;
         #[cfg(test)]
         handoff_pause::wait().await;
         drop(sinks);
-        Ok(())
+        Ok(writes)
     }
 }
 
@@ -55,6 +64,9 @@ impl TaskRunner {
             .is_some_and(|cc| cc.signer.is_some())
     }
 }
+
+/// Attempts at a backgrounded turn's channel write before it is spooled.
+pub(super) const BACKGROUND_REPLY_WRITE_ATTEMPTS: usize = 3;
 
 /// What a backgrounded channel turn leaves in its channel.
 pub(super) struct BackgroundReply<'a> {
@@ -77,15 +89,17 @@ impl TaskRunner {
     ///
     /// Only for turns [`crate::hitl::parked::Parking::owns_reply`] says are
     /// the runtime's; an attended turn's reply stays the client's to write.
+    ///
+    /// A reply the channel keeps refusing is spooled and raised as an open
+    /// item (`super::background_spool`); replies spooled earlier are retried
+    /// first, since a write going through now says the channel is back.
     pub(super) fn write_background_reply(&self, r: BackgroundReply<'_>) {
         use super::channel_conversation::AUDIT;
-        use mur_common::channel::{
-            BACKGROUND_REPLY_PAYLOAD_KEY, ChannelActor, EventKind, background_reply_idempotency_key,
-        };
+        use mur_common::channel::BACKGROUND_REPLY_PAYLOAD_KEY;
         let Some(cc) = &self.channel_conversations else {
             return;
         };
-        let Some((identity, kv)) = &cc.signer else {
+        if cc.signer.is_none() {
             tracing::warn!(
                 target: AUDIT,
                 task_id = r.task_id,
@@ -93,37 +107,55 @@ impl TaskRunner {
                 "background reply not written: this runtime has no channel signer"
             );
             return;
-        };
-        let svc = match mur_channel::ChannelService::open(&cc.mur_home) {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::warn!(target: AUDIT, task_id = r.task_id, "background reply not written: {e:#}");
-                return;
-            }
-        };
+        }
+        self.replay_spooled_background_replies();
         let payload = serde_json::json!({
             "text": r.text,
             "task_id": r.task_id,
             BACKGROUND_REPLY_PAYLOAD_KEY: r.end,
         });
-        if let Err(e) = svc.append_signed(
-            r.channel_id,
+        let mut last_err = None;
+        for _ in 0..BACKGROUND_REPLY_WRITE_ATTEMPTS {
+            match self.append_background_reply(r.channel_id, r.task_id, &payload) {
+                Ok(()) => return,
+                Err(e) => last_err = Some(e),
+            }
+        }
+        let e = last_err.map(|e| format!("{e:#}")).unwrap_or_default();
+        // No client is left to write it either: keep it on disk and in front
+        // of the user, not only in an audit line.
+        self.spool_unwritten_reply(r.channel_id, r.task_id, &payload, &e);
+    }
+
+    /// One signed, keyed append of a background reply: `Agent{self}`, under
+    /// [`mur_common::channel::background_reply_idempotency_key`], so a retry
+    /// after a write that did land is a no-op. Errors without a signer.
+    pub(super) fn append_background_reply(
+        &self,
+        channel_id: &str,
+        task_id: &str,
+        payload: &serde_json::Value,
+    ) -> anyhow::Result<()> {
+        use mur_common::channel::{ChannelActor, EventKind, background_reply_idempotency_key};
+        let Some(cc) = &self.channel_conversations else {
+            anyhow::bail!("this runtime serves no channel conversations");
+        };
+        let Some((identity, kv)) = &cc.signer else {
+            anyhow::bail!("this runtime has no channel signer");
+        };
+        let svc = mur_channel::ChannelService::open(&cc.mur_home)?;
+        svc.append_signed(
+            channel_id,
             identity,
             *kv,
             ChannelActor::Agent {
                 id: self.agent_name.clone(),
             },
             EventKind::Message,
-            payload,
-            Some(background_reply_idempotency_key(r.task_id)),
-        ) {
-            tracing::warn!(
-                target: AUDIT,
-                task_id = r.task_id,
-                channel_id = r.channel_id,
-                "background reply not written: {e:#}"
-            );
-        }
+            payload.clone(),
+            Some(background_reply_idempotency_key(task_id)),
+        )?;
+        Ok(())
     }
 }
 

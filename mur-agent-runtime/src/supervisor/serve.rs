@@ -181,6 +181,13 @@ pub(super) async fn serve(boot: boot::Boot) -> anyhow::Result<()> {
             "warning: {unsettled} unsettled turn track(s) from a previous run; see `mur open`"
         );
     }
+    // #2748 review: background replies a channel refused last run.
+    let unsaved = runner.replay_spooled_background_replies();
+    if unsaved > 0 {
+        eprintln!(
+            "warning: {unsaved} background repl(ies) still not saved to their channel; see `mur open`"
+        );
+    }
     let dispatcher = Arc::new(build_dispatcher(
         &profile_arc,
         &runner,

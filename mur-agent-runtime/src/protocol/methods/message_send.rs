@@ -282,6 +282,11 @@ impl MethodHandler for MessageSendHandler {
         let stream_notifier = ctx.notifier.clone().or_else(|| self.notifier.clone());
         let outcome = match stream_notifier {
             Some(notifier) => {
+                // #2712: before the turn can be moved, so a move to the
+                // background knows whether there is a channel to write into.
+                if spec.channel.is_some() {
+                    self.runner.parking().note_channel(&turn_task_id);
+                }
                 // Route this turn's HITL approval prompts back to this same
                 // connection (looked up by task id inside the runner).
                 self.runner

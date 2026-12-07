@@ -78,8 +78,44 @@ pub(super) enum Owner {
     Murmur,
 }
 
-/// How a turn's stream ended: the reply text, or why it failed.
-pub(super) type End = Result<String, String>;
+/// Why a turn's stream ended without a reply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Stop {
+    pub cause: String,
+    /// The task was cancelled, not failed: its marker and end state differ.
+    pub cancelled: bool,
+}
+
+impl Stop {
+    pub fn failed(cause: impl Into<String>) -> Self {
+        Self {
+            cause: cause.into(),
+            cancelled: false,
+        }
+    }
+
+    /// A finished task's stop, read from its state: `None` = it completed.
+    pub fn of_task(task: &Value) -> Option<Self> {
+        let cancelled = task.get("state").and_then(Value::as_str) == Some("cancelled");
+        super::stream::task_outcome(task)
+            .err()
+            .map(|cause| Self { cause, cancelled })
+    }
+
+    /// The reply slot the runtime fills for this end, byte for byte: under
+    /// the shared key the second write is a no-op, and the next turn only
+    /// confirms the reply when it matches the runtime's own.
+    fn marker(&self) -> String {
+        if self.cancelled {
+            mur_common::channel::cancelled_turn_marker()
+        } else {
+            mur_common::channel::failed_turn_marker(&self.cause)
+        }
+    }
+}
+
+/// How a turn's stream ended: the reply text, or why it did not complete.
+pub(super) type End = Result<String, Stop>;
 
 /// One turn this murmur moved to the background.
 #[derive(Debug, Clone)]
@@ -99,6 +135,7 @@ pub(super) struct BgTurn {
 pub(super) struct BgTurns {
     turns: Vec<BgTurn>,
     ended: Vec<Ended>,
+    reload_after_front: Option<String>,
 }
 
 impl BgTurns {
@@ -146,6 +183,14 @@ impl BgTurns {
     /// The user opened `channel_id`: its ended turns have been seen.
     pub fn forget_ended(&mut self, channel_id: &str) {
         self.ended.retain(|e| e.channel_id != channel_id);
+    }
+    /// A background reply landed in the open channel while a turn ran in
+    /// front: reload the pane once that turn ends.
+    pub fn defer_reload(&mut self, channel_id: &str) {
+        self.reload_after_front = Some(channel_id.to_string());
+    }
+    pub fn take_deferred_reload(&mut self) -> Option<String> {
+        self.reload_after_front.take()
     }
 }
 
@@ -322,13 +367,24 @@ pub(super) fn on_bg_result(app: &mut App, task_id: &str, result: Result<bool, St
         Ok(false) | Err(_) => Owner::Murmur,
     };
     let ended = t.ended.take();
-    if result == Ok(false) && ended.is_none() {
-        let agent = app.agent.clone();
-        app.push_system(format!(
-            "this agent's runtime does not save a background reply itself (it is older \
-             than this murmur) — keep murmur open until the turn ends, or \
-             `mur agent restart {agent}` before backgrounding the next one"
-        ));
+    if ended.is_none() {
+        match &result {
+            Ok(true) => {}
+            Ok(false) => {
+                let agent = app.agent.clone();
+                app.push_system(format!(
+                    "this agent's runtime will not save this background reply itself \
+                     (it is older than this murmur, or the turn has no channel signer) — \
+                     keep murmur open until the turn ends, or `mur agent restart {agent}` \
+                     before backgrounding the next one"
+                ));
+            }
+            // #2748 review: the move itself failed, so murmur keeps the write.
+            Err(e) => app.push_system(format!(
+                "could not hand this background turn to the runtime ({e}) — \
+                 keep murmur open until it ends, or its reply is not saved"
+            )),
+        }
     }
     if let Some((end, lost)) = ended {
         settle(app, task_id, end, lost);
@@ -358,23 +414,22 @@ fn settle(app: &mut App, task_id: &str, end: End, lost: bool) {
     };
     let handle = super::persist::handle_for(&app.home, &t.channel_id);
     if t.owner == Owner::Murmur {
-        let text = match &end {
-            Ok(reply) => super::settlement::split(reply).0,
-            Err(cause) => format!("turn ended: {cause}"),
+        let (text, stamp, idem) = murmur_write(task_id, &end, lost);
+        let extras = super::persist::AppendExtras {
+            task_id: Some(task_id),
+            idem: Some(idem),
+            background: Some(stamp),
+            ..Default::default()
         };
-        // Under the runtime's own key for this reply: when `turn/background`
-        // succeeded but its answer was lost, the runtime writes too, and
-        // whichever lands second is a no-op instead of a duplicate.
-        let key = mur_common::channel::background_reply_idempotency_key(task_id);
         let written = super::persist::Session::open_existing(&app.home, &app.agent, &t.channel_id)
-            .and_then(|mut s| s.append_keyed("agent", &text, Some(task_id), &[], Some(key)));
+            .and_then(|mut s| s.append_keyed("agent", &text, extras));
         if let Err(e) = written {
             app.push_system(format!("background reply for {handle} not saved: {e:#}"));
         }
     }
     let what = match &end {
         Ok(_) => "finished".to_string(),
-        Err(e) => format!("ended: {e}"),
+        Err(e) => format!("ended: {}", e.cause),
     };
     let here = app.channel.as_ref().is_some_and(|c| c.id == t.channel_id);
     // Reload only an idle pane: a turn running in front owns the transcript.
@@ -383,6 +438,13 @@ fn settle(app: &mut App, task_id: &str, end: End, lost: bool) {
             app.push_system(format!("could not reload {handle}: {e:#}"));
         }
         app.push_system(format!("background turn {what}"));
+    } else if here {
+        // #2748 review: the turn in front owns the pane; show the reply
+        // when it ends instead of pointing at the channel already open.
+        app.bg_turns.defer_reload(&t.channel_id);
+        app.push_system(format!(
+            "background turn {what} — its reply shows when this turn ends"
+        ));
     } else {
         let state = match (&end, lost) {
             (_, true) => BgState::Stopped,
@@ -401,6 +463,57 @@ fn settle(app: &mut App, task_id: &str, end: End, lost: bool) {
     }
     if !app.focused {
         super::notify::notify_unfocused(&app.agent, &format!("Background turn {what}"));
+    }
+}
+
+/// What murmur writes for a backgrounded turn it owns: `(text, stamp, key)`.
+///
+/// A turn murmur saw end is written under the runtime's own key, in the
+/// runtime's own shape: when `turn/background` succeeded but its answer was
+/// lost, the runtime writes the same reply too, and whichever lands second is
+/// a no-op. A `lost` stream says nothing about the turn — it may still be
+/// running, owned by the runtime — so its note takes a key of its own and
+/// never shadows the reply the runtime may yet write (#2748 review).
+fn murmur_write(
+    task_id: &str,
+    end: &End,
+    lost: bool,
+) -> (String, mur_common::channel::BackgroundEnd, String) {
+    use mur_common::channel::{
+        BackgroundEnd, background_lost_idempotency_key, background_reply_idempotency_key,
+        stream_lost_marker,
+    };
+    if lost {
+        let cause = match end {
+            Ok(_) => "the stream ended without the turn's result",
+            Err(stop) => stop.cause.as_str(),
+        };
+        return (
+            stream_lost_marker(cause),
+            BackgroundEnd::Stopped,
+            background_lost_idempotency_key(task_id),
+        );
+    }
+    let (text, stamp) = match end {
+        Ok(reply) => (super::settlement::split(reply).0, BackgroundEnd::Done),
+        Err(stop) if stop.cancelled => (stop.marker(), BackgroundEnd::Stopped),
+        Err(stop) => (stop.marker(), BackgroundEnd::Failed),
+    };
+    (text, stamp, background_reply_idempotency_key(task_id))
+}
+
+/// The turn in front ended: show a background reply that landed meanwhile in
+/// the channel still open. Call only once `app.streaming` is false.
+pub(super) fn after_front_turn(app: &mut App) {
+    let Some(channel_id) = app.bg_turns.take_deferred_reload() else {
+        return;
+    };
+    if app.channel.as_ref().is_none_or(|c| c.id != channel_id) {
+        return;
+    }
+    if let Err(e) = app.switch_channel(&channel_id) {
+        let handle = super::persist::handle_for(&app.home, &channel_id);
+        app.push_system(format!("could not reload {handle}: {e:#}"));
     }
 }
 
