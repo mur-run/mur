@@ -67,6 +67,20 @@ impl TaskRunner {
 
 /// Attempts at a backgrounded turn's channel write before it is spooled.
 pub(super) const BACKGROUND_REPLY_WRITE_ATTEMPTS: usize = 3;
+/// Wait before the second attempt, doubled before each later one: a write
+/// refused by a contended lock is not retried into the same contention.
+pub(super) const BACKGROUND_REPLY_RETRY_DELAY: std::time::Duration =
+    std::time::Duration::from_millis(50);
+
+/// What a background reply write needs, owned, so it runs on a blocking
+/// thread: the channel append, the spool's fsyncs and the replay before it
+/// are all file and SQLite I/O, and must not hold an async worker.
+#[derive(Clone)]
+pub(super) struct ReplyWriter {
+    pub(super) mur_home: std::path::PathBuf,
+    pub(super) agent: String,
+    pub(super) signer: Option<super::channel_conversation::RefusalSigner>,
+}
 
 /// What a backgrounded channel turn leaves in its channel.
 pub(super) struct BackgroundReply<'a> {
@@ -81,6 +95,27 @@ pub(super) struct BackgroundReply<'a> {
 }
 
 impl TaskRunner {
+    /// The owned writer for this runtime's background replies; `None` when it
+    /// serves no channel conversations.
+    pub(super) fn reply_writer(&self) -> Option<ReplyWriter> {
+        let cc = self.channel_conversations.as_ref()?;
+        Some(ReplyWriter {
+            mur_home: cc.mur_home.clone(),
+            agent: self.agent_name.clone(),
+            signer: cc.signer.clone(),
+        })
+    }
+
+    /// [`ReplyWriter::write`] on the calling thread. The turn path goes
+    /// through `settle_background_reply`, which moves it to a blocking thread.
+    pub(super) fn write_background_reply(&self, r: BackgroundReply<'_>) {
+        if let Some(w) = self.reply_writer() {
+            w.write(r);
+        }
+    }
+}
+
+impl ReplyWriter {
     /// #2712: persist a backgrounded turn's reply into its channel, because
     /// no client is left to. Signed `Agent{self}` with this agent's key and
     /// keyed by the task id, so a retried append is a no-op. Best effort, like
@@ -93,13 +128,13 @@ impl TaskRunner {
     /// A reply the channel keeps refusing is spooled and raised as an open
     /// item (`super::background_spool`); replies spooled earlier are retried
     /// first, since a write going through now says the channel is back.
-    pub(super) fn write_background_reply(&self, r: BackgroundReply<'_>) {
+    ///
+    /// Blocking: file and SQLite I/O plus the retry waits. Call it from a
+    /// blocking thread, never on an async worker.
+    pub(super) fn write(&self, r: BackgroundReply<'_>) {
         use super::channel_conversation::AUDIT;
         use mur_common::channel::BACKGROUND_REPLY_PAYLOAD_KEY;
-        let Some(cc) = &self.channel_conversations else {
-            return;
-        };
-        if cc.signer.is_none() {
+        if self.signer.is_none() {
             tracing::warn!(
                 target: AUDIT,
                 task_id = r.task_id,
@@ -108,15 +143,20 @@ impl TaskRunner {
             );
             return;
         }
-        self.replay_spooled_background_replies();
+        self.replay_spooled();
         let payload = serde_json::json!({
             "text": r.text,
             "task_id": r.task_id,
             BACKGROUND_REPLY_PAYLOAD_KEY: r.end,
         });
         let mut last_err = None;
-        for _ in 0..BACKGROUND_REPLY_WRITE_ATTEMPTS {
-            match self.append_background_reply(r.channel_id, r.task_id, &payload) {
+        let mut delay = BACKGROUND_REPLY_RETRY_DELAY;
+        for attempt in 0..BACKGROUND_REPLY_WRITE_ATTEMPTS {
+            if attempt > 0 {
+                std::thread::sleep(delay);
+                delay = delay.saturating_mul(2);
+            }
+            match self.append(r.channel_id, r.task_id, &payload) {
                 Ok(()) => return,
                 Err(e) => last_err = Some(e),
             }
@@ -124,32 +164,29 @@ impl TaskRunner {
         let e = last_err.map(|e| format!("{e:#}")).unwrap_or_default();
         // No client is left to write it either: keep it on disk and in front
         // of the user, not only in an audit line.
-        self.spool_unwritten_reply(r.channel_id, r.task_id, &payload, &e);
+        self.spool_unwritten(r.channel_id, r.task_id, &payload, &e);
     }
 
     /// One signed, keyed append of a background reply: `Agent{self}`, under
     /// [`mur_common::channel::background_reply_idempotency_key`], so a retry
     /// after a write that did land is a no-op. Errors without a signer.
-    pub(super) fn append_background_reply(
+    pub(super) fn append(
         &self,
         channel_id: &str,
         task_id: &str,
         payload: &serde_json::Value,
     ) -> anyhow::Result<()> {
         use mur_common::channel::{ChannelActor, EventKind, background_reply_idempotency_key};
-        let Some(cc) = &self.channel_conversations else {
-            anyhow::bail!("this runtime serves no channel conversations");
-        };
-        let Some((identity, kv)) = &cc.signer else {
+        let Some((identity, kv)) = &self.signer else {
             anyhow::bail!("this runtime has no channel signer");
         };
-        let svc = mur_channel::ChannelService::open(&cc.mur_home)?;
+        let svc = mur_channel::ChannelService::open(&self.mur_home)?;
         svc.append_signed(
             channel_id,
             identity,
             *kv,
             ChannelActor::Agent {
-                id: self.agent_name.clone(),
+                id: self.agent.clone(),
             },
             EventKind::Message,
             payload.clone(),

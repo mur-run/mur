@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use super::TaskRunner;
 use super::channel_conversation::AUDIT;
+use super::turn_background::ReplyWriter;
 
 /// Under `<mur home>/agents/<agent>/`: replies whose channel write failed.
 pub(super) const BACKGROUND_REPLY_SPOOL_DIR: &str = "background-replies";
@@ -111,34 +112,31 @@ pub(super) fn list(mur_home: &Path, agent: &str) -> Vec<(PathBuf, Spooled)> {
     out
 }
 
-impl TaskRunner {
+impl ReplyWriter {
     /// The reply could not be written: keep it on disk and raise an open
     /// item. Both failing is said in the audit log with the reply's text,
     /// the last place left for it.
-    pub(super) fn spool_unwritten_reply(
+    pub(super) fn spool_unwritten(
         &self,
         channel_id: &str,
         task_id: &str,
         payload: &serde_json::Value,
         write_error: &str,
     ) {
-        let Some(cc) = &self.channel_conversations else {
-            return;
-        };
         let s = Spooled {
             channel_id: channel_id.to_string(),
             task_id: task_id.to_string(),
             event: payload.clone(),
         };
-        let agent = &self.agent_name;
-        match spool(&cc.mur_home, agent, &s) {
+        let agent = &self.agent;
+        match spool(&self.mur_home, agent, &s) {
             Ok(path) => {
                 let next = format!(
                     "the reply is kept in {} and written again when {agent} next starts",
                     path.display()
                 );
                 let title = item_title(channel_id, task_id);
-                if let Err(e) = mur_open_items::report(&cc.mur_home, agent, &title, Some(&next)) {
+                if let Err(e) = mur_open_items::report(&self.mur_home, agent, &title, Some(&next)) {
                     tracing::warn!(target: AUDIT, task_id, channel_id, error = %e, "could not raise open item for spooled background reply");
                 }
                 tracing::warn!(target: AUDIT, task_id, channel_id, spooled = %path.display(), "background reply not written to its channel: {write_error}");
@@ -158,16 +156,13 @@ impl TaskRunner {
     /// deleted and its open item resolved; one still refused stays for the
     /// next try. Returns how many remain. Call at boot and before each new
     /// background reply.
-    pub fn replay_spooled_background_replies(&self) -> usize {
-        let Some(cc) = &self.channel_conversations else {
-            return 0;
-        };
-        if cc.signer.is_none() {
-            return list(&cc.mur_home, &self.agent_name).len();
+    pub(super) fn replay_spooled(&self) -> usize {
+        if self.signer.is_none() {
+            return list(&self.mur_home, &self.agent).len();
         }
         let mut left = 0;
-        for (path, s) in list(&cc.mur_home, &self.agent_name) {
-            if let Err(e) = self.append_background_reply(&s.channel_id, &s.task_id, &s.event) {
+        for (path, s) in list(&self.mur_home, &self.agent) {
+            if let Err(e) = self.append(&s.channel_id, &s.task_id, &s.event) {
                 tracing::warn!(target: AUDIT, task_id = %s.task_id, channel_id = %s.channel_id, error = %format_args!("{e:#}"), "spooled background reply still not written");
                 left += 1;
                 continue;
@@ -177,11 +172,19 @@ impl TaskRunner {
                 tracing::warn!(target: AUDIT, path = %path.display(), error = %e, "written spooled reply not removed");
             }
             let title = item_title(&s.channel_id, &s.task_id);
-            if let Err(e) = mur_open_items::resolve(&cc.mur_home, &title) {
+            if let Err(e) = mur_open_items::resolve(&self.mur_home, &title) {
                 tracing::warn!(target: AUDIT, task_id = %s.task_id, error = %e, "could not resolve open item of a written spooled reply");
             }
         }
         left
+    }
+}
+
+impl TaskRunner {
+    /// [`ReplyWriter::replay_spooled`] for this runtime; 0 when it serves no
+    /// channel conversations. Blocking file and SQLite I/O.
+    pub fn replay_spooled_background_replies(&self) -> usize {
+        self.reply_writer().map_or(0, |w| w.replay_spooled())
     }
 }
 

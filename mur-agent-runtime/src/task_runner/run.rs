@@ -382,7 +382,8 @@ impl TaskRunner {
                     &spec.input,
                     crate::turn_ledger::StopKind::Cancelled,
                 );
-                self.settle_background_reply(&id, channel, BackgroundEnd::Stopped, &marker);
+                self.settle_background_reply(&id, channel, BackgroundEnd::Stopped, &marker)
+                    .await;
                 self.set_state(&id, TaskState::Cancelled);
                 return TaskOutcome::Cancelled(Task {
                     id,
@@ -414,7 +415,8 @@ impl TaskRunner {
                 );
                 // The text the provisional tail holds, so the next turn's
                 // reconcile confirms it instead of dropping it.
-                self.settle_background_reply(&id, channel, BackgroundEnd::Done, &pre_settlement);
+                self.settle_background_reply(&id, channel, BackgroundEnd::Done, &pre_settlement)
+                    .await;
                 // Artifact detection (#715 Part B): when the caller set an
                 // output_artifact_path and the agent wrote to it, replace the
                 // reply with a short path reference and populate Task.artifacts
@@ -514,7 +516,8 @@ impl TaskRunner {
                         error: err.message.clone(),
                     },
                 );
-                self.settle_background_reply(&id, channel, BackgroundEnd::Failed, &marker);
+                self.settle_background_reply(&id, channel, BackgroundEnd::Failed, &marker)
+                    .await;
                 self.set_state(&id, TaskState::Failed);
                 TaskOutcome::Failed(Task {
                     id,
@@ -681,7 +684,7 @@ impl TaskRunner {
     /// #2712: a channel turn moved to the background has no client left to
     /// persist its reply, so the runtime writes it. A no-op for every other
     /// turn. Runs before the turn's window closes, which clears the flags.
-    fn settle_background_reply(
+    async fn settle_background_reply(
         &self,
         id: &str,
         channel: Option<&crate::protocol::methods::message_send::ChannelContext>,
@@ -695,11 +698,27 @@ impl TaskRunner {
         if !self.parking.settle_reply(id) {
             return;
         }
-        self.write_background_reply(super::turn_background::BackgroundReply {
-            task_id: id,
-            channel_id: &ch.channel_id,
-            end,
-            text,
+        let Some(writer) = self.reply_writer() else {
+            return;
+        };
+        let (task_id, channel_id, text) = (id.to_string(), ch.channel_id.clone(), text.to_string());
+        // Awaited, so the reply is in the channel before the turn's outcome
+        // is: a client that reads the channel on `completed` finds it.
+        let write = tokio::task::spawn_blocking(move || {
+            writer.write(super::turn_background::BackgroundReply {
+                task_id: &task_id,
+                channel_id: &channel_id,
+                end,
+                text: &text,
+            });
         });
+        if let Err(e) = write.await {
+            tracing::error!(
+                target: super::channel_conversation::AUDIT,
+                task_id = id,
+                error = %e,
+                "background reply writer panicked"
+            );
+        }
     }
 }
