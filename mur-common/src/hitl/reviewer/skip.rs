@@ -75,6 +75,12 @@ pub struct HitlShadowSkip {
     pub action_hash: String,
     #[serde(flatten)]
     pub outcome: ShadowOutcome,
+    /// What, within `reason`, stopped the gate: today only for
+    /// `unparsed_command`, e.g. `segment_head:cd` (parent spec rev 4, §14).
+    /// From the registry, never from the CLI. Optional and additive: a note
+    /// without it, or an older `mur` reading one with it, parses unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 impl HitlShadowSkip {
@@ -97,6 +103,7 @@ mod tests {
             hitl_id: "h".into(),
             action_hash: "a".into(),
             outcome,
+            detail: None,
         }
     }
 
@@ -111,6 +118,58 @@ mod tests {
         assert_eq!(HitlShadowSkip::from_payload(&p), Some(s));
         let s = skip(ShadowOutcome::Skipped(SkipReason::ModelTimeout));
         assert_eq!(HitlShadowSkip::from_payload(&s.to_payload()), Some(s));
+    }
+
+    #[test]
+    fn detail_is_optional_both_ways() {
+        let mut s = skip(ShadowOutcome::NotEligible(
+            IneligibleReason::UnparsedCommand,
+        ));
+        assert!(
+            s.to_payload()[SHADOW_SKIP_PAYLOAD_KEY]
+                .get("detail")
+                .is_none()
+        );
+        s.detail = Some("segment_head:cd".into());
+        let p = s.to_payload();
+        assert_eq!(p[SHADOW_SKIP_PAYLOAD_KEY]["detail"], "segment_head:cd");
+        assert_eq!(HitlShadowSkip::from_payload(&p), Some(s));
+    }
+
+    /// A note written before `detail` existed, as stored bytes: it must
+    /// still parse, with no detail, and re-serialize without the key.
+    #[test]
+    fn a_legacy_note_without_detail_parses() {
+        let raw = r#"{"hitl_shadow_skip":{"hitl_id":"h","action_hash":"a","stage":"not_eligible","reason":"unparsed_command"}}"#;
+        let p: serde_json::Value = serde_json::from_str(raw).unwrap();
+        let s = HitlShadowSkip::from_payload(&p).expect("legacy note parses");
+        assert_eq!(
+            s,
+            skip(ShadowOutcome::NotEligible(
+                IneligibleReason::UnparsedCommand
+            ))
+        );
+        assert_eq!(s.to_payload(), p, "no detail key is added on rewrite");
+        let raw = r#"{"hitl_shadow_skip":{"hitl_id":"h","action_hash":"a","stage":"skipped","reason":"model_timeout"}}"#;
+        let p: serde_json::Value = serde_json::from_str(raw).unwrap();
+        assert_eq!(
+            HitlShadowSkip::from_payload(&p).and_then(|s| s.detail),
+            None
+        );
+    }
+
+    /// A note with `detail`, as the new runtime stores it: fixed bytes, so a
+    /// renamed field or key breaks this test rather than old readers.
+    #[test]
+    fn a_note_with_detail_has_a_stable_shape() {
+        let raw = r#"{"hitl_shadow_skip":{"hitl_id":"h","action_hash":"a","stage":"not_eligible","reason":"unparsed_command","detail":"segment_head:cd"}}"#;
+        let p: serde_json::Value = serde_json::from_str(raw).unwrap();
+        let mut want = skip(ShadowOutcome::NotEligible(
+            IneligibleReason::UnparsedCommand,
+        ));
+        want.detail = Some("segment_head:cd".into());
+        assert_eq!(HitlShadowSkip::from_payload(&p), Some(want.clone()));
+        assert_eq!(want.to_payload(), p);
     }
 
     #[test]

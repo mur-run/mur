@@ -17,6 +17,8 @@ use super::{NO_ANSWER, human, human_answers, printable, signed, yes_no};
 pub(super) const UNREADABLE_SKIP_NOTES: &str = "warning: {n} signed shadow skip record(s) could \
                                                 not be read by this version of MUR and are not \
                                                 counted";
+/// The DETAIL cell of a record without one.
+const NO_DETAIL: &str = "-";
 const NO_SKIP_ROWS: &str = "no shadow skip records yet\n";
 
 /// One skip / not-eligible record joined to the human's answer.
@@ -28,6 +30,10 @@ pub struct SkipRow {
     /// excluded it).
     pub stage: &'static str,
     pub reason: &'static str,
+    /// The gate's detail within `reason` (e.g. `segment_head:cd`), when the
+    /// runtime recorded one. Absent from older notes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
     pub label: Option<String>,
     pub human: Option<bool>,
 }
@@ -52,6 +58,7 @@ pub(super) fn skip_rows(
                 at: e.ts,
                 stage: s.outcome.stage(),
                 reason: s.outcome.code(),
+                detail: s.detail,
                 label: answer.and_then(|a| a.label.clone()),
                 human: answer.map(|a| a.allow),
                 hitl_id: s.hitl_id,
@@ -101,15 +108,16 @@ pub(super) fn render_skipped(rows: &[SkipRow], now: DateTime<Utc>) -> String {
         return NO_SKIP_ROWS.into();
     }
     let mut out = format!(
-        "{:<8}  {:<12}  {:<18}  {:<5}  WHAT\n",
-        "WHEN", "STAGE", "REASON", "YOU"
+        "{:<8}  {:<12}  {:<18}  {:<22}  {:<5}  WHAT\n",
+        "WHEN", "STAGE", "REASON", "DETAIL", "YOU"
     );
     for r in rows {
         out += &format!(
-            "{:<8}  {:<12}  {:<18}  {:<5}  {}\n",
+            "{:<8}  {:<12}  {:<18}  {:<22}  {:<5}  {}\n",
             format!("{} ago", human(now - r.at)),
             r.stage,
             r.reason,
+            printable(r.detail.as_deref().unwrap_or(NO_DETAIL)),
             r.human.map(yes_no).unwrap_or(NO_ANSWER),
             printable(r.label.as_deref().unwrap_or(&r.hitl_id)),
         );

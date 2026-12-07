@@ -210,7 +210,7 @@ async fn a_compound_rm_carries_its_reason_and_a_read_carries_nothing() {
     let calls = w
         .ask(
             "t1",
-            &[bash("c1", "rm probe.tmp && echo done"), bash("c2", "ls")],
+            &[bash("c1", "rm probe.tmp && git status"), bash("c2", "ls")],
             true,
         )
         .await;
@@ -227,12 +227,26 @@ async fn a_compound_rm_carries_its_reason_and_a_read_carries_nothing() {
         calls[1]
     );
 
-    let mut w = wire(ToolPolicy::Allow, |r| r);
+    // A chained command is outside the allowlist, and the registry keeps
+    // which head stopped the parse.
+    let registry = Arc::new(crate::hitl::reviewer_registry::ReviewerRegistry::default());
+    let mut w = wire(ToolPolicy::Allow, |r| {
+        r.with_reviewer_registry(registry.clone())
+    });
     w.begin("t2", None, true).await;
     let calls = w
-        .ask("t2", &[bash("c3", "rm probe.tmp && echo done")], true)
+        .ask("t2", &[bash("c3", "rm probe.tmp && git status")], true)
         .await;
     assert_eq!(ineligible(&calls[0]), Some("unparsed_command"));
+    let id = calls[0]["hitl_id"].as_str().unwrap();
+    let (_, reg) = registry.take_any(id).expect("registered");
+    assert_eq!(
+        reg,
+        crate::hitl::reviewer_registry::Registered::NotEligible(
+            mur_common::hitl::reviewer::IneligibleReason::UnparsedCommand,
+            Some("segment_head:git".into()),
+        )
+    );
 }
 
 /// Case 5: no open track, no eligibility.

@@ -19,7 +19,7 @@ fn skip_rig() -> (Rig, HitlShadowSkipHandler) {
     r.registry.insert(
         "n1",
         "hash-n1",
-        &ReviewerTriage::NotEligible(IneligibleReason::UnparsedCommand),
+        &ReviewerTriage::NotEligible(IneligibleReason::UnparsedCommand, None),
     );
     let h = HitlShadowSkipHandler::new(
         r.store.clone(),
@@ -77,6 +77,32 @@ async fn not_eligible_records_the_gates_reason_and_ignores_params() {
         "the gate's, not params'"
     );
     assert_eq!(note["action_hash"], "hash-n1");
+}
+
+#[tokio::test]
+async fn the_gates_detail_reaches_the_stored_note() {
+    let (r, h) = skip_rig();
+    r.registry.insert(
+        "n2",
+        "hash-n2",
+        &ReviewerTriage::NotEligible(
+            IneligibleReason::UnparsedCommand,
+            Some("segment_head:cd".into()),
+        ),
+    );
+    skip(&h, skip_params("n2", None, Some(TOKEN)))
+        .await
+        .unwrap();
+    skip(&h, skip_params("n1", None, Some(TOKEN)))
+        .await
+        .unwrap();
+    let (_, ev) = events(&r);
+    assert_eq!(ev.len(), 2);
+    let with = &ev[0].payload[SHADOW_SKIP_PAYLOAD_KEY];
+    assert_eq!(with["action_hash"], "hash-n2");
+    assert_eq!(with["detail"], "segment_head:cd");
+    let without = &ev[1].payload[SHADOW_SKIP_PAYLOAD_KEY];
+    assert!(without.get("detail").is_none(), "None writes no key");
 }
 
 #[tokio::test]
