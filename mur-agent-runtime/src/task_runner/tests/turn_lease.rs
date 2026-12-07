@@ -108,12 +108,14 @@ async fn a_channel_turn_holds_the_lease_until_its_history_is_written() {
     let outcome = runner.run_sync(spec).await;
 
     assert!(matches!(outcome, TaskOutcome::Completed(_)), "{outcome:?}");
-    let seen = seen.lock().unwrap();
-    assert!(!seen.is_empty(), "model never called");
-    assert!(
-        seen.iter().all(|free| !free),
-        "a delete could run mid-turn: {seen:?}"
-    );
+    {
+        let seen = seen.lock().unwrap();
+        assert!(!seen.is_empty(), "model never called");
+        assert!(
+            seen.iter().all(|free| !free),
+            "a delete could run mid-turn: {seen:?}"
+        );
+    }
     assert!(
         lease_dir.join(format!("{ch}.json")).exists(),
         "history must be written by the turn under test"
