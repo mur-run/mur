@@ -38,6 +38,8 @@ impl TaskRunner {
         if !self.parking().set_background(task_id, background) {
             return Err(HandlerError::TaskAlreadyCompleted(task_id.to_string()));
         }
+        #[cfg(test)]
+        handoff_pause::wait().await;
         drop(sinks);
         Ok(())
     }
@@ -121,6 +123,34 @@ impl TaskRunner {
                 channel_id = r.channel_id,
                 "background reply not written: {e:#}"
             );
+        }
+    }
+}
+
+/// Test-only seam: hold `set_turn_background` between the flag write and the
+/// answer, so a test can land the turn's end exactly in that window instead
+/// of hoping a scheduler does.
+#[cfg(test)]
+pub(super) mod handoff_pause {
+    use std::cell::RefCell;
+    use tokio::sync::oneshot;
+
+    /// `(reached, resume)`: signalled on arrival, awaited before going on.
+    type Pause = (oneshot::Sender<()>, oneshot::Receiver<()>);
+
+    tokio::task_local! {
+        static PAUSE: RefCell<Option<Pause>>;
+    }
+
+    /// Run `fut` with the pause armed for its first handoff.
+    pub async fn armed<F: std::future::Future>(pause: Pause, fut: F) -> F::Output {
+        PAUSE.scope(RefCell::new(Some(pause)), fut).await
+    }
+
+    pub(super) async fn wait() {
+        if let Ok(Some((reached, resume))) = PAUSE.try_with(|p| p.borrow_mut().take()) {
+            let _ = reached.send(());
+            let _ = resume.await;
         }
     }
 }

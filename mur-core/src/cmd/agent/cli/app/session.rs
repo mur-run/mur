@@ -4,6 +4,13 @@
 
 use super::*;
 
+/// A channel opened and loaded but not yet in front; see
+/// [`App::prepare_channel`].
+pub struct PreparedChannel {
+    session: Session,
+    turns: Vec<super::super::persist::TurnRecord>,
+}
+
 impl App {
     /// Empty the approval slot for a new conversation. A review member's
     /// gate is not this conversation's: it stays up for the review.
@@ -46,8 +53,26 @@ impl App {
     /// Switch live conversation to a channel by id: reopen its session, clear
     /// the transcript, rehydrate its turns, and refresh the status bar.
     pub fn switch_channel(&mut self, channel_id: &str) -> anyhow::Result<()> {
-        let session = Session::open_existing(&self.home, &self.agent, channel_id)?;
-        let turns = super::super::persist::load(&self.home, channel_id, &self.agent)?;
+        let prepared = self.prepare_channel(channel_id)?;
+        self.apply_channel(prepared);
+        Ok(())
+    }
+
+    /// The fallible half of [`Self::switch_channel`]: open the target's
+    /// session and load its turns without touching the pane. A caller that
+    /// must change something else first (#2748: move the running turn away)
+    /// does it only after this succeeded, so a failed switch changes nothing.
+    pub fn prepare_channel(&self, channel_id: &str) -> anyhow::Result<PreparedChannel> {
+        Ok(PreparedChannel {
+            session: Session::open_existing(&self.home, &self.agent, channel_id)?,
+            turns: super::super::persist::load(&self.home, channel_id, &self.agent)?,
+        })
+    }
+
+    /// The infallible half of [`Self::switch_channel`]: put a prepared
+    /// channel in front.
+    pub fn apply_channel(&mut self, prepared: PreparedChannel) {
+        let PreparedChannel { session, turns } = prepared;
         self.session = session;
         self.session_epoch += 1;
         self.channel = None;
@@ -69,7 +94,6 @@ impl App {
         self.reviewer.reset_conversation();
         self.load_history(turns);
         self.refresh_channel();
-        Ok(())
     }
 
     /// Begin live-tailing `channel_id` (`/channels N --follow`). Refuses this

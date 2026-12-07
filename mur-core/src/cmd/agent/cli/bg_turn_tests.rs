@@ -376,3 +376,38 @@ async fn a_switch_to_an_unknown_channel_keeps_the_turn_in_front() {
     assert!(!app.bg_turns.contains(&task), "not moved to the background");
     assert_eq!(app.current_task_id.as_deref(), Some(task.as_str()));
 }
+
+/// #2748 re-review: a target that resolved but cannot be opened changes
+/// nothing either — the turn is not moved or cancelled before the switch is
+/// known to succeed. The log turning unreadable between the listing and the
+/// switch is staged by calling the switch with the resolved id directly: the
+/// listing reads the same log, so a log broken beforehand never resolves.
+#[tokio::test]
+async fn a_switch_to_an_unopenable_channel_keeps_the_turn_in_front() {
+    let (tx, _rx) = mpsc::channel(16);
+    let (mut app, task, channel) = running_turn();
+    let mut other = super::super::persist::Session::create(&app.home, &app.agent).unwrap();
+    other.append("user", "elsewhere", None, &[]).unwrap();
+    let other_id = other.channel_id().expect("created").to_string();
+    // Resolved a moment ago; unreadable now: a directory where the log is.
+    let log = mur_channel::ChannelStore::new(&app.home)
+        .events_path(&other_id)
+        .unwrap();
+    std::fs::remove_file(&log).unwrap();
+    std::fs::create_dir(&log).unwrap();
+    super::super::slash_cmds::channel_switch::switch(&mut app, &tx, &other_id, "#2").await;
+    assert!(
+        app.messages
+            .iter()
+            .any(|m| m.text.contains("could not switch")),
+        "the failure is reported: {:?}",
+        app.messages.iter().map(|m| &m.text).collect::<Vec<_>>()
+    );
+    assert!(app.streaming, "still running in front");
+    assert!(!app.bg_turns.contains(&task), "not moved to the background");
+    assert_eq!(app.current_task_id.as_deref(), Some(task.as_str()));
+    assert_eq!(
+        app.channel.as_ref().map(|c| c.id.as_str()),
+        Some(channel.as_str())
+    );
+}
