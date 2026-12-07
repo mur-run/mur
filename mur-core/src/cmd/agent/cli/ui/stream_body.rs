@@ -18,6 +18,36 @@ use super::band::{is_block_boundary, next_boundary_after};
 use super::fence::{FenceState, opener};
 use super::message::{indent_wrapped, raw_body_lines};
 
+/// Whether `line` is an ATX heading (CommonMark §4.2): up to three spaces of
+/// indent, a run of 1–6 `#`, then whitespace or the end of the line. Anything
+/// else — `#hashtag`, `#123`, `####### seven` — is ordinary text, and inside a
+/// table GFM reads it as one more row rather than an interruption.
+fn is_atx_heading(line: &str) -> bool {
+    let indent = line.bytes().take_while(|&b| b == b' ').count();
+    if indent > 3 {
+        return false;
+    }
+    let t = &line[indent..];
+    let hashes = t.bytes().take_while(|&b| b == b'#').count();
+    (1..=6).contains(&hashes)
+        && t[hashes..]
+            .bytes()
+            .next()
+            .is_none_or(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
+}
+
+/// Whether `line` is a run of `#` still arriving with nothing after it yet.
+/// The next byte decides between `# h` (a heading) and `#hashtag` (text), so
+/// until it lands the line must neither close a table nor count as a row.
+fn heading_undecided(line: &str) -> bool {
+    let t = line.trim_start_matches(' ');
+    // Four or more spaces of indent can never be a heading, so it is decided.
+    line.len() - t.len() <= 3
+        && !line.ends_with('\n')
+        && (1..=6).contains(&t.len())
+        && t.bytes().all(|b| b == b'#')
+}
+
 /// One confirmed pipe table in a reply's source, as byte offsets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct TableSpan {
@@ -95,7 +125,10 @@ pub(super) fn table_spans(text: &str) -> Vec<TableSpan> {
         let mut closed = false;
         let mut end = rows_end;
         while let Some(&(row_at, row)) = lines.get(j) {
-            if row.trim().is_empty() || opener(row).is_some() || row.trim_start().starts_with('#') {
+            if heading_undecided(row) {
+                break;
+            }
+            if row.trim().is_empty() || opener(row).is_some() || is_atx_heading(row) {
                 // A blank line still being typed is not an end yet; a fence
                 // or a heading interrupts the table outright.
                 closed = row.ends_with('\n') || !row.trim().is_empty();
