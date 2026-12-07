@@ -52,8 +52,11 @@ pub enum ParseFailure {
     RmFlag(String),
     /// An `rm` segment naming no path.
     NoOperand,
-    /// More than one segment, each an `rm`/`rmdir` on its own.
+    /// More than one segment, each an `rm`/`rmdir` on its own, or any
+    /// separator at all (`rm a;`, `;rm a`): the gate is main's `any(Sep)`.
     Chained,
+    /// Nothing to parse: an empty or blank command.
+    Empty,
 }
 
 /// Longest command name or flag echoed into a detail.
@@ -78,6 +81,7 @@ impl ParseFailure {
             Self::RmFlag(f) => format!("rm_flag:{}", safe_token(f)),
             Self::NoOperand => "no_operand".into(),
             Self::Chained => "chained".into(),
+            Self::Empty => "empty".into(),
         }
     }
 }
@@ -99,8 +103,14 @@ pub(super) fn rm_operands(cmd: &str) -> Result<Vec<String>, ParseFailure> {
         return Err(F::Multiline);
     }
     let toks: Vec<Token> = tokenize(cmd).ok_or(F::Tokenize)?;
+    // The gate, as on main: any separator refuses the line, even one that
+    // leaves a single segment (`rm a;`). Segment count alone is not enough.
+    let has_sep = toks.iter().any(|t| matches!(t, Token::Sep));
     let segs = segments(toks);
-    let chained = segs.len() > 1;
+    if segs.is_empty() {
+        return Err(F::Empty);
+    }
+    let chained = has_sep || segs.len() > 1;
     let mut paths = Vec::new();
     for words in segs {
         if words
@@ -238,6 +248,98 @@ mod tests {
         assert_eq!(code("rm $(ls)"), "tokenize");
         assert_eq!(code("rm a & ls"), "tokenize");
         assert_eq!(code("rm a\nrm b"), "multiline");
+    }
+
+    /// origin/main's `rm_operands` (before this change), verbatim: the
+    /// oracle for "eligibility is unchanged; only the detail is new".
+    fn main_rm_operands(cmd: &str) -> Option<Vec<String>> {
+        use super::{END_OF_FLAGS, KNOWN_FLAGS, NOT_LITERAL, RM_HEADS};
+        use crate::hitl::dest::{Token, segments, tokenize};
+        if cmd.contains("<<") || cmd.contains('\n') {
+            return None;
+        }
+        let toks = tokenize(cmd)?;
+        if toks.iter().any(|t| matches!(t, Token::Sep)) {
+            return None;
+        }
+        let mut segs = segments(toks);
+        if segs.len() != 1 {
+            return None;
+        }
+        let words = segs.pop()?;
+        let (head, rest) = words.split_first()?;
+        if head.quoted || !RM_HEADS.contains(&head.text.as_str()) {
+            return None;
+        }
+        let mut paths = Vec::new();
+        let mut end_of_flags = false;
+        for w in rest {
+            let t = w.text.as_str();
+            if !end_of_flags && t == END_OF_FLAGS {
+                end_of_flags = true;
+            } else if !end_of_flags && t.starts_with('-') {
+                if !KNOWN_FLAGS.contains(&t) {
+                    return None;
+                }
+            } else if t.is_empty() || t.contains(NOT_LITERAL) {
+                return None;
+            } else {
+                paths.push(t.to_string());
+            }
+        }
+        (!paths.is_empty()).then_some(paths)
+    }
+
+    #[test]
+    fn eligibility_matches_main_exactly() {
+        for c in [
+            "rm a",
+            "rm -rf build/out",
+            "rm -- -weird",
+            "rmdir a b",
+            "rm a;",
+            "rm a ;",
+            ";rm a",
+            "rm a &&",
+            "rm a ||",
+            "rm a |",
+            "&& rm a",
+            "",
+            "   ",
+            ";",
+            "rm",
+            "rm --",
+            "rm -rf",
+            "rm -i a",
+            "rm a; ls",
+            "rm a; rmdir d",
+            "rm a && echo done",
+            "ls foo && rm -rf foo",
+            "cd / && rm a",
+            "/bin/rm a",
+            "PATH=/x rm a",
+            "\"rm\" a",
+            "rm $X",
+            "rm *.o",
+            "rm $(ls)",
+            "rm a & ls",
+            "rm a\nrm b",
+            "rm '' a",
+            "rm 'a b'",
+        ] {
+            assert_eq!(rm_operands(c), main_rm_operands(c), "{c:?}");
+        }
+    }
+
+    #[test]
+    fn a_trailing_or_leading_separator_is_chained() {
+        let code = |c: &str| parse(c).unwrap_err().code();
+        for c in ["rm a;", "rm a &&", ";rm a", "rm a ||"] {
+            assert!(parse(c).is_err(), "{c:?}");
+        }
+        assert_eq!(code("rm a;"), "chained");
+        assert_eq!(code(";rm a"), "chained");
+        assert!(parse("").is_err() && parse("   ").is_err());
     }
 
     #[test]

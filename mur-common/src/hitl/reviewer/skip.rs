@@ -136,6 +136,42 @@ mod tests {
         assert_eq!(HitlShadowSkip::from_payload(&p), Some(s));
     }
 
+    /// A note written before `detail` existed, as stored bytes: it must
+    /// still parse, with no detail, and re-serialize without the key.
+    #[test]
+    fn a_legacy_note_without_detail_parses() {
+        let raw = r#"{"hitl_shadow_skip":{"hitl_id":"h","action_hash":"a","stage":"not_eligible","reason":"unparsed_command"}}"#;
+        let p: serde_json::Value = serde_json::from_str(raw).unwrap();
+        let s = HitlShadowSkip::from_payload(&p).expect("legacy note parses");
+        assert_eq!(
+            s,
+            skip(ShadowOutcome::NotEligible(
+                IneligibleReason::UnparsedCommand
+            ))
+        );
+        assert_eq!(s.to_payload(), p, "no detail key is added on rewrite");
+        let raw = r#"{"hitl_shadow_skip":{"hitl_id":"h","action_hash":"a","stage":"skipped","reason":"model_timeout"}}"#;
+        let p: serde_json::Value = serde_json::from_str(raw).unwrap();
+        assert_eq!(
+            HitlShadowSkip::from_payload(&p).and_then(|s| s.detail),
+            None
+        );
+    }
+
+    /// A note with `detail`, as the new runtime stores it: fixed bytes, so a
+    /// renamed field or key breaks this test rather than old readers.
+    #[test]
+    fn a_note_with_detail_has_a_stable_shape() {
+        let raw = r#"{"hitl_shadow_skip":{"hitl_id":"h","action_hash":"a","stage":"not_eligible","reason":"unparsed_command","detail":"segment_head:cd"}}"#;
+        let p: serde_json::Value = serde_json::from_str(raw).unwrap();
+        let mut want = skip(ShadowOutcome::NotEligible(
+            IneligibleReason::UnparsedCommand,
+        ));
+        want.detail = Some("segment_head:cd".into());
+        assert_eq!(HitlShadowSkip::from_payload(&p), Some(want.clone()));
+        assert_eq!(want.to_payload(), p);
+    }
+
     #[test]
     fn a_skip_is_not_a_verdict_nor_a_revocation() {
         let p = skip(ShadowOutcome::Skipped(SkipReason::UntrustedOrigin)).to_payload();
