@@ -499,8 +499,14 @@ mod tests {
     #[test]
     fn every_accepted_line_parses_in_bash() {
         use std::process::Command;
-        if Command::new("bash").arg("-c").arg(":").output().is_err() {
-            return; // no bash on this runner; the structural test still holds
+        // A usable bash must actually run, not merely spawn: on Windows the
+        // `bash` found first can be the WSL launcher, which exits at once.
+        let usable = Command::new("bash")
+            .args(["-c", "echo ok"])
+            .output()
+            .is_ok_and(|o| o.status.success() && o.stdout.starts_with(b"ok"));
+        if !usable {
+            return; // no usable bash here; the structural test still holds
         }
         let mut accepted: Vec<String> = generated_chains()
             .into_iter()
@@ -539,12 +545,9 @@ mod tests {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(script.as_bytes())
-            .unwrap();
+        // A write error (bash quit early) is not the verdict: the exit status
+        // and stderr below are, and the caller's assert prints them.
+        let _ = child.stdin.take().unwrap().write_all(script.as_bytes());
         child.wait_with_output().unwrap()
     }
 
