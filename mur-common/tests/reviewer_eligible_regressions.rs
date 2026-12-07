@@ -176,8 +176,14 @@ fn classify_names_the_first_failing_rule() {
         ne(R::InputRedacted)
     );
     assert_eq!(
-        why(cmd("rm probe.tmp && echo done"), d, d, Some(&track)),
+        why(cmd("rm probe.tmp && git status"), d, d, Some(&track)),
         ne(R::UnparsedCommand)
+    );
+    // Rule 3 rev 4: an inert segment no longer hides the operands, so a chain
+    // is judged on its paths.
+    assert_eq!(
+        why(cmd("rm probe.tmp && rm ../x"), d, d, Some(&track)),
+        ne(R::OutsideTrack)
     );
     assert_eq!(why(cmd("rm ../x"), d, d, Some(&track)), ne(R::OutsideTrack));
     assert_eq!(

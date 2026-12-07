@@ -227,8 +227,8 @@ async fn a_compound_rm_carries_its_reason_and_a_read_carries_nothing() {
         calls[1]
     );
 
-    // A chained command is outside the allowlist, and the registry keeps
-    // which head stopped the parse.
+    // Rule 3 rev 4 accepts `&& echo done`; `git` is still outside the
+    // allowlist, and the registry keeps which head stopped the parse.
     let registry = Arc::new(crate::hitl::reviewer_registry::ReviewerRegistry::default());
     let mut w = wire(ToolPolicy::Allow, |r| {
         r.with_reviewer_registry(registry.clone())
