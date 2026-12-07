@@ -186,9 +186,14 @@ mod unix {
                     .to_vec(),
                 ..Default::default()
             };
+            // `/dev/fd/N`, not `<&N`: dash (Debian's /bin/sh) rejects
+            // multi-digit fds in redirects, and under a full parallel test
+            // run the pipe routinely lands above fd 9. Assumes `/dev/fd`
+            // exists: devfs on macOS/BSD, a procfs symlink on Linux, so a
+            // container without /proc mounted cannot run this test.
             let mut cmd = Command::new("sh");
             cmd.arg("-c")
-                .arg(format!("cat <&${FD_ENV}"))
+                .arg(format!("cat /dev/fd/${FD_ENV}"))
                 .stdout(std::process::Stdio::piped());
             let value = secrecy::SecretString::from("AGE-SECRET-KEY-1TESTVALUE");
             let armed = arm_with(&mut cmd, &entry, Some(value)).expect("armed");

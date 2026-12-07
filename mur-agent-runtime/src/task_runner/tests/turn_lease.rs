@@ -89,6 +89,9 @@ async fn a_channel_turn_holds_the_lease_until_its_history_is_written() {
         lease_dir.join(format!("{ch}.json")).exists(),
         "history must be written by the turn under test"
     );
+    // Immediately, with no retry: `TurnLease` unlocks on drop, so even a
+    // duplicate a parallel test's fork inherited mid-turn cannot hold it
+    // past the turn (#2755).
     assert!(
         try_exclusive(&lease_dir, &ch).unwrap().is_some(),
         "lease must end with the turn"
