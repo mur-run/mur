@@ -134,6 +134,18 @@ mod tests {
         drop(dup);
     }
 
+    /// Same as above for a delete: an inherited duplicate of its fd must not
+    /// keep the next delete (or a turn) out once the delete is done.
+    #[test]
+    fn an_inherited_duplicate_does_not_keep_the_delete_lease() {
+        let tmp = tempfile::tempdir().unwrap();
+        let del = try_exclusive(tmp.path(), ID).unwrap().unwrap();
+        let dup = del.lock.try_clone().unwrap();
+        drop(del);
+        assert!(try_exclusive(tmp.path(), ID).unwrap().is_some());
+        drop(dup);
+    }
+
     #[test]
     fn turns_of_several_agents_share_it() {
         let tmp = tempfile::tempdir().unwrap();
