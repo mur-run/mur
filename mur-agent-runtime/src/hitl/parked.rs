@@ -134,9 +134,16 @@ impl Parking {
 
     /// #2712: the turn is ending; decide, once and atomically with
     /// [`Self::set_background`], whether its reply is the runtime's to write.
+    ///
+    /// Recorded only for a turn noted by [`Self::note_channel`]: that is the
+    /// only kind [`Self::close_window`] later clears, and the only kind a
+    /// client can move to the background. A channel turn run without a
+    /// stream would otherwise stay in `settled` for the runtime's lifetime.
     pub fn settle_reply(&self, task_id: &str) -> bool {
         let mut g = self.lock();
-        g.settled.insert(task_id.to_string());
+        if g.with_channel.contains(task_id) {
+            g.settled.insert(task_id.to_string());
+        }
         g.reply_owned.contains(task_id)
     }
 
@@ -267,6 +274,8 @@ mod tests {
     #[test]
     fn a_move_after_the_turn_settled_is_refused() {
         let p = Parking::default();
+        p.note_channel("t1");
+        p.note_channel("t2");
         assert!(
             !p.settle_reply("t1"),
             "never backgrounded: the client writes"
@@ -280,6 +289,24 @@ mod tests {
         assert!(
             p.settle_reply("t2"),
             "backgrounded first: the runtime writes"
+        );
+    }
+
+    /// #2748 review: a channel turn run without a stream never closes a
+    /// window, so settling it must leave nothing behind to accumulate.
+    #[test]
+    fn settling_an_unstreamed_turn_keeps_nothing() {
+        let p = Parking::default();
+        for i in 0..100 {
+            assert!(!p.settle_reply(&format!("t{i}")));
+        }
+        assert!(p.lock().settled.is_empty());
+        p.note_channel("s");
+        p.settle_reply("s");
+        p.close_window("s");
+        assert!(
+            p.lock().settled.is_empty(),
+            "a streamed turn is cleared on close"
         );
     }
 
