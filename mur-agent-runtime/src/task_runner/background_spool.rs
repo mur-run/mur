@@ -67,8 +67,21 @@ pub(super) fn spool(mur_home: &Path, agent: &str, s: &Spooled) -> anyhow::Result
     tmp.write_all(&serde_json::to_vec_pretty(s)?)?;
     tmp.as_file().sync_all()?;
     tmp.persist(&path).map_err(|e| e.error)?;
-    std::fs::File::open(&dir)?.sync_all()?;
+    sync_dir(&dir)?;
     Ok(path)
+}
+
+/// fsync a directory so the rename into it is durable.
+#[cfg(unix)]
+fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::File::open(dir)?.sync_all()
+}
+
+/// Windows cannot open a directory as a file (`Access is denied`); NTFS
+/// journals the rename itself, so there is nothing to sync.
+#[cfg(not(unix))]
+fn sync_dir(_dir: &Path) -> std::io::Result<()> {
+    Ok(())
 }
 
 /// Every readable spooled reply, with its path. An unreadable file is left
