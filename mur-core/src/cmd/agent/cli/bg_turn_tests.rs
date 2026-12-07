@@ -361,11 +361,27 @@ async fn an_unseen_end_stays_in_jobs_until_its_channel_is_opened() {
     let lines = list_lines(&app, &Parked::default(), Instant::now());
     assert_eq!(lines.len(), 1, "{lines:?}");
     assert!(
-        lines[0].contains("stopped"),
-        "a lost stream is `stopped`: {lines:?}"
+        lines[0].contains("abandoned"),
+        "a lost stream is `abandoned`, not `stopped`: {lines:?}"
     );
     app.bg_turns.forget_ended(&channel);
     assert!(list_lines(&app, &Parked::default(), Instant::now()).is_empty());
+}
+
+/// #2748 review: `/jobs` says how a turn ended in the word its channel
+/// stamp uses — a cancelled turn is `stopped`, never `failed`.
+#[tokio::test]
+async fn jobs_names_an_ended_turn_as_its_channel_stamp_does() {
+    for (state, word) in [("cancelled", "stopped"), ("failed", "failed")] {
+        let (tx, _rx) = mpsc::channel(16);
+        let (mut app, task, _channel) = running_turn();
+        handle_slash(&mut app, SlashCmd::Bg, &tx).await;
+        on_bg_result(&mut app, &task, Ok(true));
+        handle_stream(&mut app, ended(&task, state, "provider 500"), &tx);
+        let lines = list_lines(&app, &Parked::default(), Instant::now());
+        assert_eq!(lines.len(), 1, "{state}: {lines:?}");
+        assert!(lines[0].contains(word), "{state}: {lines:?}");
+    }
 }
 
 /// Version skew (#2712): a runtime from before it wrote background replies
@@ -582,7 +598,7 @@ async fn a_stream_error_on_a_background_turn_is_a_lost_stream() {
     };
     handle_stream(&mut app, err, &tx);
     let stamps = stamps(&app, &channel);
-    assert_eq!(stamps, vec![Some("stopped".to_string())]);
+    assert_eq!(stamps, vec![Some("abandoned".to_string())]);
     let lines = agent_lines(&app, &channel);
     assert!(lines[0].contains("broken pipe"), "{lines:?}");
 }

@@ -39,8 +39,12 @@ pub(super) enum BgState {
     Blocked,
     Done,
     Failed,
-    /// The stream to the runtime was lost before the turn said how it ended.
+    /// Stopped by a human (the task was cancelled).
     Stopped,
+    /// The stream to the runtime was lost before the turn said how it ended.
+    /// Not a verdict: the turn may still be running, and its reply may still
+    /// land in the channel (`mur_job_status`'s `abandoned`, #2748 review).
+    Abandoned,
 }
 
 impl BgState {
@@ -51,6 +55,7 @@ impl BgState {
             Self::Done => "done",
             Self::Failed => "failed",
             Self::Stopped => "stopped",
+            Self::Abandoned => "abandoned",
         }
     }
 }
@@ -447,8 +452,9 @@ fn settle(app: &mut App, task_id: &str, end: End, lost: bool) {
         ));
     } else {
         let state = match (&end, lost) {
-            (_, true) => BgState::Stopped,
+            (_, true) => BgState::Abandoned,
             (Ok(_), false) => BgState::Done,
+            (Err(e), false) if e.cancelled => BgState::Stopped,
             (Err(_), false) => BgState::Failed,
         };
         let took_ms = u64::try_from(t.started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -490,7 +496,7 @@ fn murmur_write(
         };
         return (
             stream_lost_marker(cause),
-            BackgroundEnd::Stopped,
+            BackgroundEnd::Abandoned,
             background_lost_idempotency_key(task_id),
         );
     }

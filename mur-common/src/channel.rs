@@ -361,6 +361,10 @@ pub enum BackgroundEnd {
     Done,
     Failed,
     Stopped,
+    /// Written by a client that lost the turn's stream: its end is unknown,
+    /// and the runtime may still write the real reply after this note. Never
+    /// written by the runtime, which always knows how its turn ended.
+    Abandoned,
 }
 
 impl BackgroundEnd {
@@ -369,6 +373,7 @@ impl BackgroundEnd {
             Self::Done => "done",
             Self::Failed => "failed",
             Self::Stopped => "stopped",
+            Self::Abandoned => "abandoned",
         }
     }
 
