@@ -5,6 +5,8 @@
 # - `ci`: used in `.github/workflows/ci.yml`. Tighter timeouts + structured
 #         failure output; vector-DB heavy tests in mur-core run with limited
 #         concurrency to avoid OOM on 16 GB hosted runners.
+# - `ci-windows`: `ci` with a longer global-timeout; ci.yml uses it for the
+#         main nextest step on Windows.
 #
 # Reference: https://nexte.st/docs/configuration/reference/
 
@@ -18,6 +20,19 @@ slow-timeout = { period = "60s", terminate-after = 2 }
 global-timeout = "30m"
 failure-output = "immediate-final"
 status-level = "skip"
+
+# Windows runs the same suite under a longer global budget. The hosted Windows
+# runner is the slowest of the three: a fully green workspace run took 1766 s
+# of the 1800 s above, and a run with no failing test hit 1800 s and was killed
+# with 286 tests unrun (#2762). Every setting is inherited from `ci`, including
+# the `heavy` override below — but overrides only follow `inherits` from
+# nextest 0.9.145 on (nextest #3585). Older nextest silently drops the `ci`
+# override for this profile, and with it the OOM guard. CI installs the latest
+# nextest, so CI is covered; do not pin it below 0.9.145.
+# ci.yml picks this profile on Windows.
+[profile.ci-windows]
+inherits = "ci"
+global-timeout = "45m"
 
 # Limit concurrency for the heaviest tests so we don't OOM 16 GB Windows
 # runners when 4 lance/qdrant/tantivy tests collide. mur-core's vector
