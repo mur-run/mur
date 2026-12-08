@@ -49,10 +49,10 @@ const MD_BLANK: [char; 4] = [' ', '\t', '\n', '\r'];
 /// which unlike Rust's has VT): [`MD_BLANK`] plus VT and FF. Never Unicode
 /// spaces such as U+00A0, which to the renderer are text — a line of them
 /// is not blank and a `|` before one still splits a table row.
-const MD_SPACE: [char; 6] = [' ', '\t', '\n', '\x0b', '\x0c', '\r'];
+pub(super) const MD_SPACE: [char; 6] = [' ', '\t', '\n', '\x0b', '\x0c', '\r'];
 
 /// `s` without its indent ([`MD_INDENT`]) or trailing [`MD_SPACE`].
-fn md_trim(s: &str) -> &str {
+pub(super) fn md_trim(s: &str) -> &str {
     s.trim_start_matches(MD_INDENT).trim_end_matches(MD_SPACE)
 }
 
@@ -146,7 +146,7 @@ fn is_html_start(t: &str, in_para: bool) -> bool {
 /// `count_header_cols`): a `|` right after a `\` never splits, however many
 /// backslashes run before it, and a leading or trailing `|` closes no cell.
 /// `None` when no `|` splits the line: it cannot head a table.
-fn header_cells(line: &str) -> Option<usize> {
+pub(super) fn header_cells(line: &str) -> Option<usize> {
     let t = md_trim(line);
     let b = t.as_bytes();
     let pipes: Vec<usize> = (0..b.len())
@@ -160,7 +160,7 @@ fn header_cells(line: &str) -> Option<usize> {
 /// `scan_table_head`): up to three spaces of indent, then only space, `:`,
 /// `-` and `|`, with a `-` in every cell a `|` closes, at least one `|` and
 /// one `-`. A bare `---` has no `|` and stays an underline or a break.
-fn delimiter_cells(line: &str) -> Option<usize> {
+pub(super) fn delimiter_cells(line: &str) -> Option<usize> {
     let body = line.trim_end_matches(['\n', '\r']);
     let indent = body.bytes().take_while(|&b| b == b' ').count();
     if indent > 3 {

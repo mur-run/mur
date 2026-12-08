@@ -357,3 +357,57 @@ fn plain_output_is_the_reply_verbatim() {
         assert_eq!(out, text);
     }
 }
+
+/// Whole-PR review on #2761: `| Hd |<NBSP>` / `|---|` / `===` is a Setext
+/// heading to the renderer, but table detection trimmed the NBSP and saw a
+/// table. With no blank line after it that table never closed, and the spill
+/// checks tables first, so the heading never left the band.
+///
+/// The plain heading runs first as the control: the lines under it are one
+/// dense paragraph, which stays in the band until it ends (#2761), so only
+/// the heading itself is expected to go up.
+#[test]
+fn review7_unicode_space_pipe_heading_streams_as_a_heading() {
+    for head in [
+        "Hd S00\n=========\n",
+        "| Hd S00 |\u{a0}\n|---|\n=========\n",
+    ] {
+        let mut text = String::new();
+        for i in 0..6 {
+            text.push_str(&format!("Para P{i:02} line.\n\n"));
+        }
+        text.push_str(head);
+        let heading_end = text.len();
+        for i in 0..12 {
+            text.push_str(&format!("Body B{i:02} line.\n"));
+        }
+        let vh = 8;
+        let mut r = Run::with_rows(80, vh, vh + 3);
+        for line in text.split_inclusive('\n') {
+            r.app.append_delta(line, false);
+            r.tick();
+        }
+        assert!(
+            r.app.flushed_bytes >= heading_end,
+            "{head:?}: heading held in the band, committed {} of {heading_end}",
+            r.app.flushed_bytes
+        );
+        r.app.finish_agent_turn(text.clone(), None);
+        r.app.push_system("next note");
+        for _ in 0..3 {
+            r.tick();
+        }
+        let all = [r.scrollback(), r.screen()].concat().join("\n");
+        assert!(
+            !all.lines().any(|l| l.trim() == "========="),
+            "{head:?}: raw underline:\n{all}"
+        );
+        for m in markers(&text) {
+            assert_eq!(
+                all.matches(m.as_str()).count(),
+                1,
+                "{head:?}: {m} not once:\n{all}"
+            );
+        }
+    }
+}

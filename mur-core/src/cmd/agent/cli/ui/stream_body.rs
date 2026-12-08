@@ -17,6 +17,7 @@ use super::super::markdown;
 use super::band::{is_block_boundary, next_boundary_after};
 use super::fence::{FenceState, opener};
 use super::message::{indent_wrapped, raw_body_lines};
+use super::setext;
 
 /// Whether `line` is an ATX heading (CommonMark §4.2): up to three spaces of
 /// indent, a run of 1–6 `#`, then whitespace or the end of the line. Anything
@@ -63,31 +64,33 @@ pub(super) struct TableSpan {
     pub end: usize,
 }
 
-/// Cells of a pipe-table row, or `None` when the line does not open with `|`
-/// (after at most three spaces of indent — four is an indented code block).
-fn pipe_cells(line: &str) -> Option<Vec<&str>> {
-    let body = line.trim_end_matches(['\n', '\r']);
-    let lead = body.len() - body.trim_start_matches(' ').len();
-    let t = body.trim();
-    if lead > 3 || !t.starts_with('|') {
+/// Cells of a pipe-table row as the renderer counts them
+/// ([`setext::header_cells`]), or `None` when the line does not open with
+/// `|` after at most three spaces of indent (four is an indented code block).
+///
+/// Whitespace is the renderer's, never Rust's `trim`: a `|` followed by a
+/// U+00A0 does not end the row, so `| a |<NBSP>` has two cells and no
+/// `|---|` makes it a table (#2761 review — it was a Setext heading to the
+/// renderer and an endless table to the holdback).
+fn pipe_cells(line: &str) -> Option<usize> {
+    let lead = line.bytes().take_while(|&b| b == b' ').count();
+    if lead > 3 || !line[lead..].starts_with('|') {
         return None;
     }
-    let inner = t.strip_prefix('|').unwrap_or(t);
-    let inner = inner.strip_suffix('|').unwrap_or(inner);
-    Some(inner.split('|').collect())
+    setext::header_cells(line)
 }
 
+/// Whether `line` is a delimiter row for a header of `header_cells` cells,
+/// by the renderer's scan ([`setext::delimiter_cells`]).
 fn is_delimiter_row(line: &str, header_cells: usize) -> bool {
-    let Some(cells) = pipe_cells(line) else {
-        return false;
-    };
-    cells.len() == header_cells
-        && cells.iter().all(|c| {
-            let c = c.trim();
-            let c = c.strip_prefix(':').unwrap_or(c);
-            let c = c.strip_suffix(':').unwrap_or(c);
-            !c.is_empty() && c.bytes().all(|b| b == b'-')
-        })
+    setext::delimiter_cells(line) == Some(header_cells)
+}
+
+/// Whether a line under a table's rows ends it as a blank line: only the
+/// renderer's whitespace ([`setext::MD_SPACE`]). A line of U+00A0 is one more
+/// row to the renderer.
+fn is_table_blank(row: &str) -> bool {
+    row.trim_matches(setext::MD_SPACE).is_empty()
 }
 
 /// Every confirmed table in `text`, in order. Fenced code is skipped, so a
@@ -113,13 +116,13 @@ pub(super) fn table_spans(text: &str) -> Vec<TableSpan> {
         let confirmed = !fence.inside()
             && line.ends_with('\n')
             && lines.get(i + 1).is_some_and(|(_, d)| {
-                d.ends_with('\n') && pipe_cells(line).is_some_and(|h| is_delimiter_row(d, h.len()))
+                d.ends_with('\n') && pipe_cells(line).is_some_and(|h| is_delimiter_row(d, h))
             });
         if !confirmed {
             i += 1;
             continue;
         }
-        let header_cells = pipe_cells(line).map_or(0, |h| h.len());
+        let header_cells = pipe_cells(line).unwrap_or(0);
         let mut j = i + 2;
         let mut rows_end = lines[i + 1].0 + lines[i + 1].1.len();
         let mut closed = false;
@@ -128,21 +131,20 @@ pub(super) fn table_spans(text: &str) -> Vec<TableSpan> {
             if heading_undecided(row) {
                 break;
             }
-            if row.trim().is_empty() || opener(row).is_some() || is_atx_heading(row) {
+            let blank = is_table_blank(row);
+            if blank || opener(row).is_some() || is_atx_heading(row) {
                 // A blank line still being typed is not an end yet; a fence
                 // or a heading interrupts the table outright.
-                closed = row.ends_with('\n') || !row.trim().is_empty();
-                end = if row.trim().is_empty() {
-                    row_at + row.len()
-                } else {
-                    row_at
-                };
+                closed = row.ends_with('\n') || !blank;
+                end = if blank { row_at + row.len() } else { row_at };
                 break;
             }
             if !row.ends_with('\n') {
                 break;
             }
-            if pipe_cells(row).map_or(0, |c| c.len()) > header_cells {
+            // Rust's `trim_end` on purpose: this only guesses at glued words,
+            // and trailing U+00A0 after the last `|` is no words at all.
+            if pipe_cells(row.trim_end()).unwrap_or(0) > header_cells {
                 // More cells than the header: usually a model call's next
                 // words glued onto the last row. The renderer drops excess
                 // cells, so the row ends the table and goes up as prose —
@@ -232,7 +234,7 @@ pub(super) fn stable_raw_end(text: &str, end: usize) -> usize {
         return end;
     };
     let next = text[end..].split_inclusive('\n').next().unwrap_or("");
-    let decided_prose = next.ends_with('\n') && !is_delimiter_row(next, cells.len());
+    let decided_prose = next.ends_with('\n') && !is_delimiter_row(next, cells);
     if decided_prose { end } else { start }
 }
 
