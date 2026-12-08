@@ -1,5 +1,11 @@
-//! One-time shim tickets: how a CLI-spawn turn's MCP shim earns the right to
-//! answer `allow` on its own turn's approvals without the home token.
+//! One-time shim tickets: how a CLI-spawn turn's MCP shim proves it is the
+//! shim this turn spawned.
+//!
+//! Since #2747 that proof no longer releases anything: the shim only relays
+//! an MCP client's elicitation answer, which no person may have seen, so a
+//! trusted shim may deny its own turn's approvals but never allow them (see
+//! `hitl::authority`). Trust still decides which refusal an allow gets and
+//! that a deny is recorded under the `mcp` surface.
 //!
 //! The shim cannot read `secrets/approval.token` — it runs under the CLI,
 //! which runs under the sealed agent. The processes we must refuse (the

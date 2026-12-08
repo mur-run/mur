@@ -360,7 +360,9 @@ fn parent_pid() -> u32 {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[tokio::test]
-async fn the_turns_own_shim_may_allow_without_the_home_token() {
+async fn the_turns_own_shim_may_not_allow_without_the_home_token() {
+    // #2747: the shim only relays an MCP client's answer, so even the turn's
+    // own redeemed shim may deny but never allow.
     let trust = crate::hitl::shim_ticket::ShimTrust::default();
     let t = trust.issue(TASK);
     t.bind_cli_pid(parent_pid());
@@ -378,8 +380,24 @@ async fn the_turns_own_shim_may_allow_without_the_home_token() {
     let resp = r
         .respond(2, json!({ "hitl_id": id, "allow": true, "surface": "cli" }))
         .await;
+    assert_eq!(resp["error"]["code"], -32013, "{resp}");
+    assert!(!r.gate.is_finished(), "a relayed allow settled the gate");
+
+    // Its deny still blocks, recorded under the non-human `mcp` surface
+    // whatever surface it claimed.
+    let resp = r
+        .respond(
+            3,
+            json!({ "hitl_id": id, "allow": false, "surface": "cli" }),
+        )
+        .await;
     assert!(resp["error"].is_null(), "{resp}");
-    assert!(r.gate.await.unwrap()["c1"].allow);
+    let d = &r.gate.await.unwrap()["c1"];
+    assert!(!d.allow);
+    assert_eq!(
+        d.surface.as_deref(),
+        Some(mur_common::hitl::surface::MCP_SURFACE)
+    );
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]

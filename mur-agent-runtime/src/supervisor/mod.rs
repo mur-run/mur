@@ -74,6 +74,8 @@ pub use test_private_agent::start_private_agent_for_test;
 // Drives the real unix-socket transport, which does not exist on Windows.
 #[cfg(all(test, unix))]
 mod self_approval_tests;
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+mod elicitation_relay_tests;
 
 #[cfg(test)]
 mod hitl_shadow_skip_tests;

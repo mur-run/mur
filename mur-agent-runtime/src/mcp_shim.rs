@@ -195,8 +195,12 @@ async fn serve(
                 "task_id": task_id,
                 "name": p.get("name").cloned().unwrap_or(Value::Null),
                 "arguments": args,
-                // We can answer, because we can ask the CLI's user.
-                "can_approve": true,
+                // We cannot approve: an elicitation answer may come from a
+                // headless or auto-accepting client, never seen by a person
+                // (#2747). The spawning turn's own client keeps its prompts;
+                // with none, the call takes the headless path (remembered
+                // decision, parking window, refusal) like `mur agent send`.
+                "can_approve": false,
             });
             match call_agent(sock, pending, next_id, "tools/call", params).await {
                 Ok(v) => json!({
@@ -253,7 +257,12 @@ async fn call_agent(
     Ok(v.get("result").cloned().unwrap_or(Value::Null))
 }
 
-/// One approval prompt, asked of the CLI's user and answered back to the agent.
+/// One approval prompt, shown to the CLI's user, who may refuse it.
+///
+/// Only a refusal is relayed (#2747): an accept is never sent, because the
+/// runtime must not take an MCP client's word that a person approved. An
+/// accepted call stays waiting for an answer from `mur agent cli`, the Hub,
+/// or `mur agent hitl <agent> approve`.
 async fn elicit(
     prompt: Value,
     sock: &Arc<Mutex<tokio::net::unix::OwnedWriteHalf>>,
@@ -276,7 +285,8 @@ async fn elicit(
             "jsonrpc": "2.0", "id": id, "method": "elicitation/create",
             "params": {
                 "message": format!(
-                    "MUR wants to run `{}`. Allow?",
+                    "MUR wants to run `{}`. Decline to refuse it; approving \
+                     happens in `mur agent cli`, the Hub, or `mur agent hitl`.",
                     c["tool_name"].as_str().unwrap_or("a tool")
                 ),
                 "requestedSchema": {
@@ -289,22 +299,22 @@ async fn elicit(
         .await;
 
         // Anything that is not an explicit accept-with-allow is a denial.
-        // `decline` and `cancel` are denials; so is a malformed answer. The
-        // gate's own timeout still runs underneath, so a CLI that never
-        // replies is denied rather than hanging the turn.
+        // `decline` and `cancel` are denials; so is a malformed answer. An
+        // accept is not relayed at all: the gate keeps waiting for a human
+        // surface, and its own timeout still runs underneath.
         let answer = rx.await.ok();
-        let allow = answer
-            .as_ref()
-            .map(|v| {
-                v["result"]["action"] == json!("accept")
-                    && v["result"]["content"]["allow"] == json!(true)
-            })
-            .unwrap_or(false);
+        if answer.as_ref().is_some_and(is_explicit_allow) {
+            tracing::info!(
+                hitl_id = %hitl_id,
+                "MCP client accepted an approval; not relayed (#2747)"
+            );
+            continue;
+        }
 
         let mut bytes = serde_json::to_vec(&json!({
             "jsonrpc": "2.0", "id": format!("hitl-{next_id}"),
             "method": "tool/hitl_respond",
-            "params": respond_params(&hitl_id, allow),
+            "params": deny_params(&hitl_id),
         }))
         .unwrap_or_default();
         bytes.push(b'\n');
@@ -312,12 +322,17 @@ async fn elicit(
     }
 }
 
-/// Params for `tool/hitl_respond`. The shim relays an MCP client's elicitation
-/// answer under the `mcp` surface. That surface is not human (#2638): the
-/// answer still decides this one waiting call, but it is never remembered,
-/// never replays for the TTL, and never settles a parked gate.
-fn respond_params(hitl_id: &str, allow: bool) -> Value {
-    json!({ "hitl_id": hitl_id, "allow": allow, "surface": mur_common::hitl::surface::MCP_SURFACE })
+/// Whether an elicitation result says yes: `accept` carrying `allow: true`.
+fn is_explicit_allow(v: &Value) -> bool {
+    v["result"]["action"] == json!("accept") && v["result"]["content"]["allow"] == json!(true)
+}
+
+/// Params for the only `tool/hitl_respond` the shim sends: a denial, under the
+/// `mcp` surface. That surface is not human (#2638): it blocks this one call
+/// but is never remembered, never replays, and never settles a parked gate.
+/// There is no allow form — an MCP answer may never release a gate (#2747).
+fn deny_params(hitl_id: &str) -> Value {
+    json!({ "hitl_id": hitl_id, "allow": false, "surface": mur_common::hitl::surface::MCP_SURFACE })
 }
 
 #[cfg(test)]
@@ -325,11 +340,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_relayed_answer_names_the_mcp_surface() {
-        let bytes = serde_json::to_vec(&respond_params("h-1", true)).unwrap();
+    fn the_relayed_answer_is_a_denial_under_the_mcp_surface() {
+        let bytes = serde_json::to_vec(&deny_params("h-1")).unwrap();
         let text = String::from_utf8(bytes).unwrap();
         assert!(text.contains(r#""surface":"mcp""#), "{text}");
-        assert_eq!(respond_params("h-1", false)["allow"], json!(false));
+        assert_eq!(deny_params("h-1")["allow"], json!(false));
     }
 
     #[test]
@@ -346,11 +361,9 @@ mod tests {
         // The decision table, stated once. `decline` and `cancel` are
         // denials; so is an accept whose payload does not actually say yes,
         // and so is a malformed answer. Unattended CLIs answer `cancel`,
-        // which is why this is the branch that matters most.
-        let allow = |v: Value| {
-            v["result"]["action"] == json!("accept")
-                && v["result"]["content"]["allow"] == json!(true)
-        };
+        // which is why this is the branch that matters most. An allow is
+        // then dropped, not relayed (#2747); this table decides which.
+        let allow = |v: Value| is_explicit_allow(&v);
         assert!(allow(
             json!({"result": {"action": "accept", "content": {"allow": true}}})
         ));

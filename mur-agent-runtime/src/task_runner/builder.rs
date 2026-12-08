@@ -543,40 +543,35 @@ impl TaskRunner {
             .insert(task_id.to_string(), (tx, can_approve));
     }
 
-    /// Take this task's approval sink over for the duration of one call,
-    /// handing back whatever was there so the caller can put it back.
+    /// Use `tx` as this task's approval sink for one call, but only if the
+    /// task has none. Returns whether it was installed, for
+    /// [`Self::drop_lent_approval_sink`].
     ///
     /// A CLI-spawn turn registers its client's sink under the turn's task id
-    /// and then hands that SAME id to the shim, so the shim's `tools/call`
-    /// arrives keyed on a task that already has an owner. Replacing it and
-    /// then deleting it left the spawning turn unable to reach its client,
-    /// and any later approval for that turn failing closed with a human
-    /// sitting right there. Borrowing makes the nesting explicit instead of
-    /// making the inner caller the last writer.
-    pub async fn borrow_approval_sink(
+    /// and hands that SAME id to the shim. That client (murmur, the Hub) is
+    /// where a person answers with the home's token, and the shim is not: it
+    /// could only relay an MCP elicitation answer nobody may have seen
+    /// (#2747). So an existing sink keeps the prompt — and an existing
+    /// headless or unattended sink keeps its fail-closed answer.
+    pub async fn lend_approval_sink(
         &self,
         task_id: &str,
         tx: tokio::sync::mpsc::Sender<serde_json::Value>,
         can_approve: bool,
-    ) -> Option<ApprovalSink> {
-        self.approval_sinks
-            .lock()
-            .await
-            .insert(task_id.to_string(), (tx, can_approve))
+    ) -> bool {
+        let mut map = self.approval_sinks.lock().await;
+        if map.contains_key(task_id) {
+            return false;
+        }
+        map.insert(task_id.to_string(), (tx, can_approve));
+        true
     }
 
-    /// Put back what `borrow_client_notifier` displaced, or clear the slot if
-    /// it was empty before. Restoring `None` by removing is the point: the
-    /// borrower must not leave its own sink behind after it has gone.
-    pub async fn restore_approval_sink(&self, task_id: &str, prior: Option<ApprovalSink>) {
-        let mut map = self.approval_sinks.lock().await;
-        match prior {
-            Some(p) => {
-                map.insert(task_id.to_string(), p);
-            }
-            None => {
-                map.remove(task_id);
-            }
+    /// Remove the sink [`Self::lend_approval_sink`] installed, if it did. A
+    /// lender must not leave its own sink behind after it has gone.
+    pub async fn drop_lent_approval_sink(&self, task_id: &str, installed: bool) {
+        if installed {
+            self.approval_sinks.lock().await.remove(task_id);
         }
     }
 
