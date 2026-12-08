@@ -27,6 +27,11 @@ pub enum Refusal {
     NoToken,
     /// The allow came without a token, or with the wrong one.
     BadToken,
+    /// The allow came from a CLI turn's MCP shim, relaying an elicitation
+    /// answer. Nothing shows that answer to a human — a headless or
+    /// auto-accepting MCP client produces it unattended — so it may deny but
+    /// never allow (#2747).
+    RelayedAllow,
 }
 
 impl Refusal {
@@ -46,6 +51,12 @@ impl Refusal {
                 "the approval did not carry this MUR home's approval token, so \
                  it was not accepted; the call stays denied. Approve from the \
                  Hub or `mur agent cli` running as the same user and MUR_HOME"
+            }
+            Self::RelayedAllow => {
+                "an approval relayed by the MCP client cannot release a gated \
+                 call, because nothing shows that prompt to a person; the call \
+                 stays denied. Approve it from `mur agent cli` or the Hub, or \
+                 with `mur agent hitl <agent> approve <id>` while it is parked"
             }
         }
     }
@@ -71,8 +82,9 @@ impl ApprovalAuthority {
 
     /// `check`, where `trusted_shim` says the request came over a connection
     /// that redeemed this turn's shim ticket for the approval's own task
-    /// (`hitl::shim_ticket`). That replaces the token, never the seal: with
-    /// the sandbox advisory nothing on this boot is trusted.
+    /// (`hitl::shim_ticket`). It no longer stands in for the token (#2747):
+    /// the shim only relays what an MCP client answered, and nothing proves a
+    /// person saw the question. It only picks the refusal that names why.
     pub fn check_from(
         &self,
         allow: bool,
@@ -85,9 +97,16 @@ impl ApprovalAuthority {
         if !self.sandbox_enforcing {
             return Err(Refusal::SandboxNotEnforcing);
         }
-        if trusted_shim {
-            return Ok(());
-        }
+        self.token_matches(presented).map_err(|r| {
+            if trusted_shim {
+                Refusal::RelayedAllow
+            } else {
+                r
+            }
+        })
+    }
+
+    fn token_matches(&self, presented: Option<&str>) -> Result<(), Refusal> {
         let expected = self.token.as_deref().ok_or(Refusal::NoToken)?;
         let presented = presented.ok_or(Refusal::BadToken)?;
         // Length leaks nothing: every valid token is the same length.
@@ -103,9 +122,10 @@ impl ApprovalAuthority {
     /// Whether the caller proved it is the owner, by the same rules an allow
     /// is held to. A deny passes `check_from` unauthenticated (it can only
     /// block), so this is what decides whether its asserted surface may be
-    /// believed (#2637).
-    pub fn authenticates(&self, presented: Option<&str>, trusted_shim: bool) -> bool {
-        self.check_from(true, presented, trusted_shim).is_ok()
+    /// believed (#2637). A trusted shim is not the owner (#2747): its deny
+    /// still blocks, but is recorded as a non-human answer.
+    pub fn authenticates(&self, presented: Option<&str>) -> bool {
+        self.check(true, presented).is_ok()
     }
 
     /// Check that `proof` shows this exact owner-method call on `agent` came
@@ -183,12 +203,11 @@ mod tests {
     #[test]
     fn authenticates_matches_what_an_allow_must_prove() {
         let sealed = ApprovalAuthority::new(Some(T.into()), true);
-        assert!(sealed.authenticates(Some(T), false));
-        assert!(sealed.authenticates(None, true));
-        assert!(!sealed.authenticates(None, false));
-        assert!(!sealed.authenticates(Some("wrong"), false));
+        assert!(sealed.authenticates(Some(T)));
+        assert!(!sealed.authenticates(None));
+        assert!(!sealed.authenticates(Some("wrong")));
         let advisory = ApprovalAuthority::new(Some(T.into()), false);
-        assert!(!advisory.authenticates(Some(T), false));
+        assert!(!advisory.authenticates(Some(T)));
     }
 
     #[test]
@@ -198,9 +217,20 @@ mod tests {
     }
 
     #[test]
-    fn a_trusted_shim_replaces_the_token_but_not_the_seal() {
+    fn a_trusted_shim_can_deny_but_never_allow_on_its_own() {
+        // #2747: the shim relays an MCP client's answer, which no person may
+        // have seen. It may block; only the token may release.
         let sealed = ApprovalAuthority::new(Some(T.into()), true);
-        assert_eq!(sealed.check_from(true, None, true), Ok(()));
+        assert_eq!(sealed.check_from(false, None, true), Ok(()));
+        assert_eq!(
+            sealed.check_from(true, None, true),
+            Err(Refusal::RelayedAllow)
+        );
+        assert_eq!(
+            sealed.check_from(true, Some("wrong"), true),
+            Err(Refusal::RelayedAllow)
+        );
+        assert_eq!(sealed.check_from(true, Some(T), true), Ok(()));
         assert_eq!(sealed.check_from(true, None, false), Err(Refusal::BadToken));
         let advisory = ApprovalAuthority::new(Some(T.into()), false);
         assert_eq!(
@@ -210,8 +240,14 @@ mod tests {
         let tokenless = ApprovalAuthority::new(None, true);
         assert_eq!(
             tokenless.check_from(true, None, true),
-            Ok(()),
-            "a missing home token must not strand the CLI track"
+            Err(Refusal::RelayedAllow)
         );
+    }
+
+    #[test]
+    fn the_relayed_refusal_names_where_to_approve_instead() {
+        let m = Refusal::RelayedAllow.message();
+        assert!(m.contains("mur agent cli"), "{m}");
+        assert!(m.contains("mur agent hitl"), "{m}");
     }
 }

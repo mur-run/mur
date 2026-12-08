@@ -5,8 +5,9 @@ use super::*;
 /// `tool/hitl_respond`: deliver a decision to a pending in-chat tool gate.
 ///
 /// Trust boundary: `surface` is asserted by the caller and is NOT verified
-/// here. What authenticates an allow is the home's approval token (or a
-/// trusted shim connection), checked by `authority.check_from`. Anything that
+/// here. What authenticates an allow is the home's approval token, checked by
+/// `authority.check_from`. A trusted shim connection is NOT enough: it may
+/// deny its own turn's approvals, never allow them (#2747). Anything that
 /// holds that token can therefore claim a human surface (`cli`, `hub`, ...)
 /// and have its decision replayed (spec §7). The reviewer / shadow code paths
 /// must never read the approval token nor dial this method; they record
@@ -57,13 +58,21 @@ impl crate::protocol::a2a_server::MethodHandler for HitlRespondHandler {
         // the full TTL as the owner's decision, so anyone who can reach the
         // socket could plant one (#2637). It still blocks this request; it
         // is just recorded as a non-human answer.
+        // A trusted shim's deny is an MCP client's answer: pinned to `mcp`
+        // whatever it claims, so it is never mistaken for the owner's.
         if !allow
-            && !self.authority.authenticates(
-                p[mur_common::hitl::approval_token::PARAM].as_str(),
-                trusted_shim,
-            )
+            && !self
+                .authority
+                .authenticates(p[mur_common::hitl::approval_token::PARAM].as_str())
         {
-            surface = Some(mur_common::hitl::surface::UNKNOWN_SURFACE.to_string());
+            surface = Some(
+                if trusted_shim {
+                    mur_common::hitl::surface::MCP_SURFACE
+                } else {
+                    mur_common::hitl::surface::UNKNOWN_SURFACE
+                }
+                .to_string(),
+            );
         }
         let tx = self
             .pending_approvals

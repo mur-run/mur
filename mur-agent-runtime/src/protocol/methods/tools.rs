@@ -98,8 +98,12 @@ impl MethodHandler for ToolsCallHandler {
         // `handle_tool_call` without `gate_response` would skip the HITL
         // prompt for an `Ask` tool and execute it unasked.
         // Route this task's approval prompts back to the connection that
-        // asked, exactly as `message_send` does. Without this the gate has
-        // no sink and an `Ask` tool is denied — correct, but unusable.
+        // asked, exactly as `message_send` does — unless the task already
+        // has a sink. A CLI-spawn turn's shim arrives keyed on the spawning
+        // turn's id, whose client (murmur, the Hub) is where a person can
+        // answer; the shim could only relay an elicitation answer nobody may
+        // have seen (#2747). Without any sink the gate denies an `Ask` tool —
+        // correct, but unusable.
         //
         // `can_approve` defaults to false: a caller that cannot answer must
         // say so, because claiming otherwise makes the gate wait out its
@@ -108,14 +112,12 @@ impl MethodHandler for ToolsCallHandler {
             .get("can_approve")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        // Borrowed, not claimed: the spawning turn may already own this
-        // task's sink, and it needs it back when this call returns.
-        let prior = match ctx.notifier.clone() {
-            Some(n) => Some(
+        let lent = match ctx.notifier.clone() {
+            Some(n) => {
                 self.runner
-                    .borrow_approval_sink(&task_id, n, can_approve)
-                    .await,
-            ),
+                    .lend_approval_sink(&task_id, n, can_approve)
+                    .await
+            }
             None => None,
         };
         let guarded = self.runner.guarded();
@@ -140,9 +142,7 @@ impl MethodHandler for ToolsCallHandler {
             // nothing. The code travels with it so the shim can still tell a
             // refusal from a crash instead of guessing from a message string.
             Err(e) => {
-                if let Some(p) = prior {
-                    self.runner.restore_approval_sink(&task_id, p).await;
-                }
+                self.runner.drop_lent_approval_sink(&task_id, lent).await;
                 return Ok(json!({
                     "call_id": call_id,
                     "content": e.message,
@@ -152,9 +152,7 @@ impl MethodHandler for ToolsCallHandler {
             }
         };
 
-        if let Some(p) = prior {
-            self.runner.restore_approval_sink(&task_id, p).await;
-        }
+        self.runner.drop_lent_approval_sink(&task_id, lent).await;
         Ok(json!({
             "call_id": entry.call_id,
             "content": entry.content,

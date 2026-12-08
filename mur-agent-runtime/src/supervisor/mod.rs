@@ -71,6 +71,11 @@ pub use test_bridge::{
 #[cfg(unix)]
 pub use test_private_agent::start_private_agent_for_test;
 
+// Portable; its cases that redeem a real shim ticket gate themselves on
+// the process-lineage probe's platforms.
+#[cfg(test)]
+mod elicitation_relay_tests;
+
 // Drives the real unix-socket transport, which does not exist on Windows.
 #[cfg(all(test, unix))]
 mod self_approval_tests;
