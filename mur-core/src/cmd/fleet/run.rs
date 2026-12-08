@@ -215,10 +215,9 @@ pub const EXEC_FLAG_ENV: &str = "MUR_PARALLEL_EXEC";
 /// What a launcher sets [`EXEC_FLAG_ENV`] to when the run it starts must not
 /// take the worktree path. An explicit value, not an absent variable: `mur`
 /// loads `~/.mur/.env` at startup, and that fills in only what is not set.
-#[allow(dead_code)] // consumed by mur-daemon; the `mur` bin target compiles this module too
 pub const EXEC_FLAG_OFF: &str = "0";
 
-pub(crate) fn parallel_exec_enabled(force: bool) -> bool {
+pub fn parallel_exec_enabled(force: bool) -> bool {
     force || std::env::var(EXEC_FLAG_ENV).as_deref() == Ok("1")
 }
 

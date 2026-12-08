@@ -15,13 +15,20 @@ pub mod channel_owner;
 pub mod channel_verify;
 pub mod channel_writer;
 pub mod character_card;
+// The `mur` CLI surface: the clap parser (`cli`) and the top-level
+// subcommand router (`dispatch`). They live in the library, not in
+// `main.rs`, so the binary links them instead of recompiling every module
+// — which also ran every unit test twice, once per target (#2767).
+#[doc(hidden)]
+pub mod cli;
 pub mod codebase;
 pub mod daemon;
-// `cmd` is shared with the binary (`main.rs`). When compiled as part of the
-// library, most CLI dispatch fns are unreachable — they're only invoked by
-// the binary's clap parser — so `dead_code` warnings here are expected.
-// `agent_admin` calls into the small subset (perm/mcp/skill/prompt mutators
-// + helpers like `load_profile_for_edit`).
+#[doc(hidden)]
+pub mod dispatch;
+// `cmd` holds the CLI subcommand handlers; `dispatch` routes to them and
+// `agent_admin` calls a small subset (perm/mcp/skill/prompt mutators +
+// helpers like `load_profile_for_edit`). Some handlers are reachable only
+// from feature-gated or test paths, so `dead_code` stays allowed here.
 #[doc(hidden)]
 #[allow(dead_code)]
 pub mod cmd;

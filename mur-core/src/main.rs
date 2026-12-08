@@ -2,111 +2,8 @@ use anyhow::Result;
 use clap::Parser;
 use tracing_subscriber::EnvFilter;
 
-mod a2a_dial;
-mod agent_wizard;
-mod auth;
-mod bridge_keychain;
-mod capabilities;
-mod capture;
-#[allow(dead_code)] // `owner()` is used by the lib (creators), not the bin yet
-mod channel_owner;
-mod channel_verify;
-mod channel_writer;
-mod codebase;
-// `--format card` is a D4 milestone; M2.7 only ships the schema + helper
-// (callable from the library), so the bin target sees the types as unused.
-#[allow(dead_code)]
-mod character_card;
-mod cli;
-mod cmd;
-mod community;
-// Shared with the daemon + lib; the binary uses only a subset of the helpers.
-mod context_api;
-mod conversations;
-#[allow(dead_code)]
-mod cross_agent;
-mod daemon;
-mod dispatch;
-#[allow(dead_code)]
-mod mobile;
-mod model_discovery;
-mod model_prices;
-#[allow(dead_code)]
-mod model_setup;
-// Discovery items (cache constants, LLM preference table, test-only fns) are
-// defined for library consumers and tests; the binary only uses a subset.
-mod action_pipeline;
-#[allow(dead_code)]
-mod discovery;
-mod evolve;
-mod executor;
-mod extract;
-mod extract_llm;
-#[allow(dead_code)]
-mod federation;
-mod harvest;
-mod hitl;
-mod human_writer;
-// `ensure_enrolled` and `HumanSigner::sign_bytes` are for later phases (D-2, B3);
-// the CLI only mints and rotates.
-#[allow(dead_code)]
-mod identity_enroll;
-mod inject;
-#[allow(dead_code)]
-mod install_request;
-mod interactive;
-// `service.rs` (daemon tick/recover) and the subprocess adapter's
-// `write_record` are consumed by the daemon binary; the CLI only calls
-// `registry()` from `cmd::monitor`.
-#[allow(dead_code)]
-mod monitor;
-#[allow(dead_code, unused_imports)]
-mod nudge;
-mod official;
-mod open_items;
-mod parallel;
-mod paths;
-// wired via dispatch in the lib crate; this bin re-declaration is unused.
-#[allow(dead_code)]
-mod recommend;
-mod retrieve;
-mod route;
-// The recording side (save/update/Heartbeat) is exercised by execute_dag;
-// the query/classify side (status_of, classify, RunStatus, Liveness, ...)
-// has no bin subcommand yet, so the bin target sees it as unused.
-#[allow(dead_code)]
-mod run_status;
-// wired via dispatch in the lib crate; this bin re-declaration is unused.
-#[allow(dead_code)]
-mod schedule_status;
-mod server;
-#[cfg(feature = "server")]
-mod server_agents;
-mod session;
-mod skill_consolidate;
-#[allow(dead_code)]
-mod skill_gen;
-#[allow(dead_code)]
-mod skill_index;
-mod skill_lifecycle;
-mod skill_llm;
-mod skill_repair;
-mod skill_stats;
-mod skill_traces;
-#[cfg(feature = "sources")]
-mod sources;
-mod store;
-#[allow(dead_code)]
-mod sync;
-mod team;
-mod update;
-mod verify;
-// The bin target calls `write_atomic` but not `set_top_level_scalar`,
-// whose only caller is the library test (`mur-core/tests/yaml_edit.rs`).
-#[allow(dead_code)]
-mod yaml_edit;
-
-use cli::Cli;
+use mur_core::cli::{self, Cli};
+use mur_core::{channel_writer, cmd, dispatch};
 
 /// Load .env file from `~/.mur/.env` (preferred), `~/.mur/commander/.env`, or `./.env` (fallback).
 fn load_dotenv() {
@@ -213,8 +110,8 @@ fn parse_or_exit(parsed: Result<Cli, clap::Error>) -> Cli {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cli::Commands;
     use clap::Parser;
+    use mur_core::cli::Commands;
 
     /// Helper: parse a full argv and return the `Commands::Ask` variant fields
     /// we care about. Panics on any other variant.
