@@ -118,7 +118,7 @@ impl MethodHandler for ToolsCallHandler {
                     .lend_approval_sink(&task_id, n, can_approve)
                     .await
             }
-            None => false,
+            None => None,
         };
         let guarded = self.runner.guarded();
         let (decisions, step_ids) = guarded

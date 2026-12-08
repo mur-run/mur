@@ -16,8 +16,7 @@ use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{Mutex, oneshot};
 
-/// Answers still owed to us, by request id: elicitations sent to the CLI and
-/// method calls sent to the agent.
+/// Answers still owed to us by the agent, by request id.
 type Pending = Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>>;
 
 pub async fn run(socket: std::path::PathBuf, task_id: String) -> anyhow::Result<()> {
@@ -28,10 +27,8 @@ pub async fn run(socket: std::path::PathBuf, task_id: String) -> anyhow::Result<
     let sock_write = Arc::new(Mutex::new(sock_write));
 
     let pending_calls: Pending = Default::default();
-    let pending_elicits: Pending = Default::default();
-    let (prompt_tx, mut prompt_rx) = tokio::sync::mpsc::channel::<Value>(16);
 
-    // ── socket reader: method results, and prompts arriving mid-call ──
+    // ── socket reader: method results ──
     {
         let pending_calls = pending_calls.clone();
         tokio::spawn(async move {
@@ -40,8 +37,12 @@ pub async fn run(socket: std::path::PathBuf, task_id: String) -> anyhow::Result<
                 let Ok(v) = serde_json::from_str::<Value>(&line) else {
                     continue;
                 };
+                // Approval prompts are not ours to show (#2747): the spawning
+                // turn's client keeps them, and with none our `tools/call`
+                // takes the headless path, which prompts nobody. Should one
+                // arrive anyway, it is dropped and the gate fails closed.
                 if v.get("method").and_then(|m| m.as_str()) == Some("tool/approval_needed") {
-                    let _ = prompt_tx.send(v).await;
+                    tracing::warn!("approval prompt routed to the MCP shim; ignored (#2747)");
                     continue;
                 }
                 if let Some(id) = v.get("id").and_then(id_key)
@@ -60,10 +61,9 @@ pub async fn run(socket: std::path::PathBuf, task_id: String) -> anyhow::Result<
     let mut next_id: u64 = 0;
     hello(&sock_write, &pending_calls, &mut next_id, &task_id).await;
 
-    // ── stdin reader: the CLI's requests, and answers to our elicitations ──
+    // ── stdin reader: the CLI's requests ──
     let (req_tx, mut req_rx) = tokio::sync::mpsc::channel::<Request>(16);
     {
-        let pending_elicits = pending_elicits.clone();
         // Blocking: stdin has no async form here, and this thread does
         // nothing but read, so it may block freely.
         std::thread::spawn(move || {
@@ -76,19 +76,9 @@ pub async fn run(socket: std::path::PathBuf, task_id: String) -> anyhow::Result<
                             break;
                         }
                     }
+                    // We send the CLI no requests, so no answer is owed.
                     Incoming::Response(resp) => {
-                        let Some(id) = resp.get("id").and_then(id_key) else {
-                            continue;
-                        };
-                        let pe = pending_elicits.clone();
-                        let v = resp;
-                        // The map is async-locked; hand the wake-up to the
-                        // runtime rather than blocking this thread on it.
-                        tokio::runtime::Handle::current().spawn(async move {
-                            if let Some(tx) = pe.lock().await.remove(&id) {
-                                let _ = tx.send(v);
-                            }
-                        });
+                        tracing::debug!(resp = %resp, "unsolicited response from the CLI");
                     }
                     Incoming::Unparseable(raw) => {
                         tracing::warn!(raw = %raw, "unparseable frame from the CLI");
@@ -103,9 +93,6 @@ pub async fn run(socket: std::path::PathBuf, task_id: String) -> anyhow::Result<
             Some(req) = req_rx.recv() => {
                 let resp = serve(&req, &task_id, &sock_write, &pending_calls, &mut next_id).await;
                 write_stdout(&resp).await;
-            }
-            Some(prompt) = prompt_rx.recv() => {
-                elicit(prompt, &sock_write, &pending_elicits, &mut next_id).await;
             }
             else => break,
         }
@@ -257,95 +244,9 @@ async fn call_agent(
     Ok(v.get("result").cloned().unwrap_or(Value::Null))
 }
 
-/// One approval prompt, shown to the CLI's user, who may refuse it.
-///
-/// Only a refusal is relayed (#2747): an accept is never sent, because the
-/// runtime must not take an MCP client's word that a person approved. An
-/// accepted call stays waiting for an answer from `mur agent cli`, the Hub,
-/// or `mur agent hitl <agent> approve`.
-async fn elicit(
-    prompt: Value,
-    sock: &Arc<Mutex<tokio::net::unix::OwnedWriteHalf>>,
-    pending: &Pending,
-    next_id: &mut u64,
-) {
-    let calls = prompt["params"]["calls"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    for c in calls {
-        let Some(hitl_id) = c["hitl_id"].as_str().map(String::from) else {
-            continue;
-        };
-        *next_id += 1;
-        let id = format!("elicit-{next_id}");
-        let (tx, rx) = oneshot::channel();
-        pending.lock().await.insert(id.clone(), tx);
-        write_stdout(&json!({
-            "jsonrpc": "2.0", "id": id, "method": "elicitation/create",
-            "params": {
-                "message": format!(
-                    "MUR wants to run `{}`. Decline to refuse it; approving \
-                     happens in `mur agent cli`, the Hub, or `mur agent hitl`.",
-                    c["tool_name"].as_str().unwrap_or("a tool")
-                ),
-                "requestedSchema": {
-                    "type": "object",
-                    "properties": { "allow": { "type": "boolean" } },
-                    "required": ["allow"],
-                },
-            }
-        }))
-        .await;
-
-        // Anything that is not an explicit accept-with-allow is a denial.
-        // `decline` and `cancel` are denials; so is a malformed answer. An
-        // accept is not relayed at all: the gate keeps waiting for a human
-        // surface, and its own timeout still runs underneath.
-        let answer = rx.await.ok();
-        if answer.as_ref().is_some_and(is_explicit_allow) {
-            tracing::info!(
-                hitl_id = %hitl_id,
-                "MCP client accepted an approval; not relayed (#2747)"
-            );
-            continue;
-        }
-
-        let mut bytes = serde_json::to_vec(&json!({
-            "jsonrpc": "2.0", "id": format!("hitl-{next_id}"),
-            "method": "tool/hitl_respond",
-            "params": deny_params(&hitl_id),
-        }))
-        .unwrap_or_default();
-        bytes.push(b'\n');
-        let _ = sock.lock().await.write_all(&bytes).await;
-    }
-}
-
-/// Whether an elicitation result says yes: `accept` carrying `allow: true`.
-fn is_explicit_allow(v: &Value) -> bool {
-    v["result"]["action"] == json!("accept") && v["result"]["content"]["allow"] == json!(true)
-}
-
-/// Params for the only `tool/hitl_respond` the shim sends: a denial, under the
-/// `mcp` surface. That surface is not human (#2638): it blocks this one call
-/// but is never remembered, never replays, and never settles a parked gate.
-/// There is no allow form — an MCP answer may never release a gate (#2747).
-fn deny_params(hitl_id: &str) -> Value {
-    json!({ "hitl_id": hitl_id, "allow": false, "surface": mur_common::hitl::surface::MCP_SURFACE })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_relayed_answer_is_a_denial_under_the_mcp_surface() {
-        let bytes = serde_json::to_vec(&deny_params("h-1")).unwrap();
-        let text = String::from_utf8(bytes).unwrap();
-        assert!(text.contains(r#""surface":"mcp""#), "{text}");
-        assert_eq!(deny_params("h-1")["allow"], json!(false));
-    }
 
     #[test]
     fn a_numeric_and_a_string_id_key_the_same_map() {
@@ -354,25 +255,5 @@ mod tests {
         assert_eq!(id_key(&json!("e-1")).as_deref(), Some("e-1"));
         assert_eq!(id_key(&json!(7)).as_deref(), Some("7"));
         assert!(id_key(&Value::Null).is_none());
-    }
-
-    #[test]
-    fn only_an_explicit_allow_is_an_approval() {
-        // The decision table, stated once. `decline` and `cancel` are
-        // denials; so is an accept whose payload does not actually say yes,
-        // and so is a malformed answer. Unattended CLIs answer `cancel`,
-        // which is why this is the branch that matters most. An allow is
-        // then dropped, not relayed (#2747); this table decides which.
-        let allow = |v: Value| is_explicit_allow(&v);
-        assert!(allow(
-            json!({"result": {"action": "accept", "content": {"allow": true}}})
-        ));
-        assert!(!allow(
-            json!({"result": {"action": "accept", "content": {"allow": false}}})
-        ));
-        assert!(!allow(json!({"result": {"action": "decline"}})));
-        assert!(!allow(json!({"result": {"action": "cancel"}})));
-        assert!(!allow(json!({"error": {"code": -32601}})));
-        assert!(!allow(json!({})));
     }
 }

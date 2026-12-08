@@ -544,7 +544,7 @@ impl TaskRunner {
     }
 
     /// Use `tx` as this task's approval sink for one call, but only if the
-    /// task has none. Returns whether it was installed, for
+    /// task has none. Returns the sink it installed, if it did, for
     /// [`Self::drop_lent_approval_sink`].
     ///
     /// A CLI-spawn turn registers its client's sink under the turn's task id
@@ -558,20 +558,30 @@ impl TaskRunner {
         task_id: &str,
         tx: tokio::sync::mpsc::Sender<serde_json::Value>,
         can_approve: bool,
-    ) -> bool {
+    ) -> Option<tokio::sync::mpsc::Sender<serde_json::Value>> {
         let mut map = self.approval_sinks.lock().await;
         if map.contains_key(task_id) {
-            return false;
+            return None;
         }
-        map.insert(task_id.to_string(), (tx, can_approve));
-        true
+        map.insert(task_id.to_string(), (tx.clone(), can_approve));
+        Some(tx)
     }
 
-    /// Remove the sink [`Self::lend_approval_sink`] installed, if it did. A
-    /// lender must not leave its own sink behind after it has gone.
-    pub async fn drop_lent_approval_sink(&self, task_id: &str, installed: bool) {
-        if installed {
-            self.approval_sinks.lock().await.remove(task_id);
+    /// Remove the sink [`Self::lend_approval_sink`] installed — only if it is
+    /// still the one there. A lender must not leave its sink behind, nor take
+    /// a client's sink registered under the same task while it was lent.
+    pub async fn drop_lent_approval_sink(
+        &self,
+        task_id: &str,
+        lent: Option<tokio::sync::mpsc::Sender<serde_json::Value>>,
+    ) {
+        let Some(lent) = lent else { return };
+        let mut map = self.approval_sinks.lock().await;
+        if map
+            .get(task_id)
+            .is_some_and(|(tx, _)| tx.same_channel(&lent))
+        {
+            map.remove(task_id);
         }
     }
 

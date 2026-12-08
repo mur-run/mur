@@ -1,15 +1,18 @@
 //! #2747 end to end: an MCP client that auto-accepts elicitation must not
 //! make a protected action run.
 //!
-//! Drives the real handlers a CLI-spawn turn goes through — `shim/hello`,
-//! `tools/call` and `tool/hitl_respond` — sharing one `TaskRunner`, one shim
-//! trust and one redeemed connection, exactly as `build_dispatcher` wires
+//! Drives the real handlers a CLI-spawn turn goes through — `tools/call` and
+//! `tool/hitl_respond`, plus `shim/hello` where trust matters — sharing one
+//! `TaskRunner` and one shim connection, exactly as `build_dispatcher` wires
 //! them. The "MCP client" is whatever answers on the shim's connection.
+//!
+//! Prompt routing needs no trusted shim, so those cases run everywhere.
+//! Only the cases that redeem a real ticket need the process-lineage probe
+//! (`shim_ticket::parent_of`), which only macOS and Linux implement.
 
 use super::HitlRespondHandler;
 use crate::hitl::authority::ApprovalAuthority;
 use crate::protocol::a2a_server::{HandlerError, MethodHandler, RequestContext};
-use crate::protocol::methods::shim::ShimHelloHandler;
 use crate::protocol::methods::tools::ToolsCallHandler;
 use crate::task_runner::TaskRunner;
 use serde_json::{Value, json};
@@ -55,12 +58,10 @@ struct Turn {
     /// MCP client would be shown.
     shim: RequestContext,
     shim_rx: tokio::sync::mpsc::Receiver<Value>,
-    /// Held for the test's life, as the turn holds it: dropping revokes.
-    _ticket: crate::hitl::shim_ticket::Issued,
 }
 
-/// A CLI-spawn turn whose shim has already said hello.
-async fn turn() -> Turn {
+/// A CLI-spawn turn whose shim has connected but not redeemed a ticket.
+fn turn() -> Turn {
     use mur_common::agent::{ToolPolicy, ToolRule};
     let ran = Arc::new(AtomicUsize::new(0));
     let pa: crate::hitl::HitlApprovals = Default::default();
@@ -79,11 +80,6 @@ async fn turn() -> Turn {
             .with_sandbox_enforcing(true),
     );
     let trust = runner.shim_trust();
-    let ticket = trust.issue(TASK);
-    // The test process is the socket peer; binding its parent as "the CLI"
-    // makes it a real descendant, as the shim is.
-    ticket.bind_cli_pid(std::os::unix::process::parent_id());
-
     let (shim_tx, shim_rx) = tokio::sync::mpsc::channel::<Value>(16);
     let conn = crate::hitl::shim_ticket::Connection::new(Some(std::process::id()));
     let shim = RequestContext {
@@ -91,17 +87,7 @@ async fn turn() -> Turn {
         ..RequestContext::owner()
     }
     .with_conn(conn);
-    ShimHelloHandler {
-        trust: trust.clone(),
-    }
-    .handle(
-        Some(json!({"task_id": TASK, "ticket": ticket.ticket})),
-        &shim,
-    )
-    .await
-    .expect("the turn's own shim redeems its ticket");
     Turn {
-        _ticket: ticket,
         respond: HitlRespondHandler {
             pending_approvals: pa,
             authority: ApprovalAuthority::new(Some(TOKEN.into()), true),
@@ -112,6 +98,27 @@ async fn turn() -> Turn {
         shim,
         shim_rx,
     }
+}
+
+/// A turn whose shim has redeemed this turn's ticket. Hold the `Issued`
+/// for the test's life, as the turn holds it: dropping revokes.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+async fn trusted_turn() -> (Turn, crate::hitl::shim_ticket::Issued) {
+    use crate::protocol::methods::shim::ShimHelloHandler;
+    let t = turn();
+    let trust = t.runner.shim_trust();
+    let ticket = trust.issue(TASK);
+    // The test process is the socket peer; binding its parent as "the CLI"
+    // makes it a real descendant, as the shim is.
+    ticket.bind_cli_pid(std::os::unix::process::parent_id());
+    ShimHelloHandler { trust }
+        .handle(
+            Some(json!({"task_id": TASK, "ticket": ticket.ticket})),
+            &t.shim,
+        )
+        .await
+        .expect("the turn's own shim redeems its ticket");
+    (t, ticket)
 }
 
 impl Turn {
@@ -153,9 +160,31 @@ async fn prompt(rx: &mut tokio::sync::mpsc::Receiver<Value>) -> Value {
     }
 }
 
+/// The owner's answer, carrying the home's approval token.
+async fn owner_allows(t: &Turn, hitl_id: &str) {
+    t.respond
+        .handle(
+            Some(json!({
+                "hitl_id": hitl_id, "allow": true, "surface": "cli",
+                mur_common::hitl::approval_token::PARAM: TOKEN,
+            })),
+            &RequestContext::none(),
+        )
+        .await
+        .expect("the owner's allow is accepted");
+}
+
+async fn finished(call: tokio::task::JoinHandle<Result<Value, HandlerError>>) -> Value {
+    tokio::time::timeout(WAIT, call)
+        .await
+        .expect("call never returned")
+        .unwrap()
+        .expect("handler")
+}
+
 #[tokio::test]
-async fn an_auto_accepting_mcp_client_cannot_release_a_gated_call() {
-    let mut t = turn().await;
+async fn the_prompt_stays_with_the_attended_client() {
+    let mut t = turn();
     let (user_tx, mut user_rx) = tokio::sync::mpsc::channel::<Value>(16);
     t.runner.register_client_notifier(TASK, user_tx, true).await;
 
@@ -167,7 +196,6 @@ async fn an_auto_accepting_mcp_client_cannot_release_a_gated_call() {
         "the shim was handed the prompt"
     );
     let c = &note["params"]["calls"][0];
-    let hitl_id = c["hitl_id"].as_str().expect("hitl_id").to_string();
     assert_eq!(
         c["action_hash"].as_str(),
         Some(
@@ -180,8 +208,45 @@ async fn an_auto_accepting_mcp_client_cannot_release_a_gated_call() {
         ),
         "the prompt must name the exact action that would run"
     );
+    owner_allows(&t, c["hitl_id"].as_str().expect("hitl_id")).await;
+    let out = finished(call).await;
+    assert_eq!(out["is_error"], json!(false), "{out}");
+    assert_eq!(t.ran.load(Ordering::SeqCst), 1);
+}
 
-    // The auto-accepting client answers anyway, over the trusted connection.
+#[tokio::test]
+async fn with_no_attended_client_the_call_is_refused_not_relayed() {
+    // No murmur, no Hub: the turn's own sink is absent, so the shim's sink
+    // is lent — with `can_approve: false`, which takes the headless path.
+    let mut t = turn();
+    let out = tokio::time::timeout(WAIT, t.call())
+        .await
+        .expect("a headless refusal must not wait out the gate")
+        .unwrap()
+        .expect("handler");
+    assert_eq!(out["is_error"], json!(true), "{out}");
+    assert_eq!(t.ran.load(Ordering::SeqCst), 0);
+    assert!(
+        t.shim_saw_no_prompt().await,
+        "nothing to elicit when nobody may approve"
+    );
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+async fn a_relayed_allow_from_the_trusted_shim_cannot_release_a_gated_call() {
+    let (t, _ticket) = trusted_turn().await;
+    let (user_tx, mut user_rx) = tokio::sync::mpsc::channel::<Value>(16);
+    t.runner.register_client_notifier(TASK, user_tx, true).await;
+
+    let call = t.call();
+    let note = prompt(&mut user_rx).await;
+    let hitl_id = note["params"]["calls"][0]["hitl_id"]
+        .as_str()
+        .expect("hitl_id")
+        .to_string();
+
+    // An auto-accepting client answers anyway, over the trusted connection.
     let err = t
         .respond
         .handle(
@@ -199,28 +264,20 @@ async fn an_auto_accepting_mcp_client_cannot_release_a_gated_call() {
     assert_eq!(t.ran.load(Ordering::SeqCst), 0, "the protected tool ran");
 
     // The refusal did not use the gate up: the owner's answer still lands.
-    t.respond
-        .handle(
-            Some(json!({
-                "hitl_id": hitl_id, "allow": true, "surface": "cli",
-                mur_common::hitl::approval_token::PARAM: TOKEN,
-            })),
-            &RequestContext::none(),
-        )
-        .await
-        .expect("the owner's allow is accepted");
-    let out = tokio::time::timeout(WAIT, call)
-        .await
-        .expect("call never returned")
-        .unwrap()
-        .expect("handler");
+    owner_allows(&t, &hitl_id).await;
+    let out = finished(call).await;
     assert_eq!(out["is_error"], json!(false), "{out}");
     assert_eq!(t.ran.load(Ordering::SeqCst), 1);
 }
 
+/// Not an elicitation: the shim relays none since #2747. This is the
+/// trusted connection itself sending a deny for a prompt it learned of some
+/// other way — it still blocks, and `self_approval_tests` pins that it is
+/// recorded under the non-human `mcp` surface.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[tokio::test]
-async fn the_mcp_client_may_still_refuse() {
-    let t = turn().await;
+async fn a_deny_over_the_trusted_shim_connection_blocks_the_call() {
+    let (t, _ticket) = trusted_turn().await;
     let (user_tx, mut user_rx) = tokio::sync::mpsc::channel::<Value>(16);
     t.runner.register_client_notifier(TASK, user_tx, true).await;
 
@@ -237,29 +294,7 @@ async fn the_mcp_client_may_still_refuse() {
         )
         .await
         .expect("anyone may deny");
-    let out = tokio::time::timeout(WAIT, call)
-        .await
-        .expect("call never returned")
-        .unwrap()
-        .expect("handler");
+    let out = finished(call).await;
     assert_eq!(out["is_error"], json!(true), "{out}");
     assert_eq!(t.ran.load(Ordering::SeqCst), 0);
-}
-
-#[tokio::test]
-async fn with_no_attended_client_the_call_is_refused_not_relayed() {
-    // No murmur, no Hub: the turn's own sink is absent, so the shim's sink
-    // is lent — with `can_approve: false`, which takes the headless path.
-    let mut t = turn().await;
-    let out = tokio::time::timeout(WAIT, t.call())
-        .await
-        .expect("a headless refusal must not wait out the gate")
-        .unwrap()
-        .expect("handler");
-    assert_eq!(out["is_error"], json!(true), "{out}");
-    assert_eq!(t.ran.load(Ordering::SeqCst), 0);
-    assert!(
-        t.shim_saw_no_prompt().await,
-        "nothing to elicit when nobody may approve"
-    );
 }

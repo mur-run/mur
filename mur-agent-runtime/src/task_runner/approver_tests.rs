@@ -115,3 +115,52 @@ async fn unregister_removes_the_entry() {
     r.unregister_client_notifier("t1").await;
     assert!(r.client_notifiers.lock().await.get("t1").is_none());
 }
+
+/// A lent sink is dropped when its call ends — but only if it is still the
+/// one there. A client that registered under the same task while the sink
+/// was lent must keep its own sink.
+#[tokio::test]
+async fn dropping_a_lent_sink_leaves_a_client_registered_since() {
+    let r = runner();
+    let (lent_tx, _lent_rx) = tokio::sync::mpsc::channel(4);
+    let lent = r.lend_approval_sink("t1", lent_tx, false).await;
+    assert!(lent.is_some(), "an empty slot must be lent");
+
+    let (client_tx, _client_rx) = tokio::sync::mpsc::channel(4);
+    r.register_client_notifier("t1", client_tx.clone(), true)
+        .await;
+    r.drop_lent_approval_sink("t1", lent).await;
+
+    let map = r.approval_sinks.lock().await;
+    let kept = map.get("t1").expect("the client's sink must survive");
+    assert!(kept.0.same_channel(&client_tx), "must be the client's sink");
+}
+
+/// Control: with nothing registered since, the lent sink is removed.
+#[tokio::test]
+async fn dropping_a_lent_sink_removes_it() {
+    let r = runner();
+    let (tx, _rx) = tokio::sync::mpsc::channel(4);
+    let lent = r.lend_approval_sink("t1", tx, false).await;
+    r.drop_lent_approval_sink("t1", lent).await;
+    assert!(r.approval_sinks.lock().await.get("t1").is_none());
+}
+
+/// A slot already taken is not lent, and dropping that `None` is a no-op.
+#[tokio::test]
+async fn a_taken_slot_is_not_lent() {
+    let r = runner();
+    let (client_tx, _client_rx) = tokio::sync::mpsc::channel(4);
+    r.register_client_notifier("t1", client_tx.clone(), true)
+        .await;
+    let (tx, _rx) = tokio::sync::mpsc::channel(4);
+    let lent = r.lend_approval_sink("t1", tx, false).await;
+    assert!(lent.is_none(), "a taken slot must not be lent");
+    r.drop_lent_approval_sink("t1", lent).await;
+    let map = r.approval_sinks.lock().await;
+    assert!(
+        map.get("t1")
+            .is_some_and(|(s, _)| s.same_channel(&client_tx)),
+        "the client's sink must be untouched"
+    );
+}
