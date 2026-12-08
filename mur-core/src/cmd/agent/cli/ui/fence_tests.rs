@@ -95,39 +95,70 @@ fn agrees_with_pulldown_cmark() {
     }
 }
 
+/// Per line: whether pulldown-cmark places its start inside a block quote.
+/// A line inside a fenced code block is code, not quote, even when it starts
+/// with `>` — which is why this asks the renderer instead of the first byte.
+fn pulldown_quoted(text: &str) -> Vec<bool> {
+    let mut ranges = Vec::new();
+    for (ev, r) in Parser::new_ext(text, Options::all()).into_offset_iter() {
+        if let Event::Start(Tag::BlockQuote(_)) = ev {
+            ranges.push(r);
+        }
+    }
+    let mut at = 0usize;
+    text.split_inclusive('\n')
+        .map(|l| {
+            let (here, body) = (at, l.trim_end().len());
+            at += l.len();
+            // Overlap, not start: an indented quote's range begins after
+            // the leading spaces, mid-line.
+            ranges.iter().any(|r| r.start < here + body && r.end > here)
+        })
+        .collect()
+}
+
 /// Quoted fences (#2750). Every consumer of the fence state acts only on a
 /// line whose first non-space byte is a fence marker, `|`, `#`, or nothing —
-/// never `>`. So a quoted line can neither open a fence for us nor be misread
-/// as a table row or a block cut, whatever pulldown-cmark makes of it. What
-/// must hold is that the UNQUOTED lines around a quote agree with the renderer.
+/// never `>`. So the detector treats a quoted line as prose: it can neither
+/// open a fence for us nor be misread as a table row or a block cut. That is
+/// a deliberate departure for the quote's own lines (pulldown-cmark renders a
+/// quoted fence as code), and it is pinned here rather than skipped. Every
+/// line the renderer does NOT place in a quote must agree with it exactly —
+/// including a `>`-led line that sits inside an unquoted fence.
 #[test]
-fn quoted_fences_leave_unquoted_lines_agreeing_with_pulldown_cmark() {
+fn quoted_fences_agree_with_pulldown_cmark_outside_the_quote() {
+    // (input, number of lines the renderer places in a quote)
     let corpus = [
-        "> ```\n> | a | b |\n> |---|---|\n> ```\n",
-        "> ```\n> code\n```\nnow code\n```\nprose\n",
-        "> ```\n> unclosed in the quote\n\n| a | b |\n|---|---|\n",
-        "> > ```\n> > nested\n> > ```\nprose\n",
-        "```\n> ```\nstill code\n```\nprose\n",
-        "> ~~~\n> ```\n> ~~~\n```\ncode\n",
-        "  > ```\n  > x\nafter\n",
+        ("> ```\n> | a | b |\n> |---|---|\n> ```\n", 4),
+        ("> ```\n> code\n```\nnow code\n```\nprose\n", 2),
+        (
+            "> ```\n> unclosed in the quote\n\n| a | b |\n|---|---|\n",
+            2,
+        ),
+        ("> > ```\n> > nested\n> > ```\nprose\n", 3),
+        ("```\n> ```\nstill code\n```\nprose\n", 0),
+        ("> ~~~\n> ```\n> ~~~\n```\ncode\n", 3),
+        ("  > ```\n  > x\nafter\n", 2),
     ];
-    for s in corpus {
-        let quoted: Vec<bool> = s
-            .split_inclusive('\n')
-            .map(|l| l.trim_start().starts_with('>'))
-            .collect();
-        let pick = |v: Vec<bool>| -> Vec<bool> {
-            v.into_iter()
-                .zip(&quoted)
-                .filter(|(_, q)| !**q)
-                .map(|(b, _)| b)
-                .collect()
-        };
+    for (s, want_quoted) in corpus {
+        let (ours, theirs, quoted) = (ours(s), pulldown(s), pulldown_quoted(s));
+        assert_eq!(ours.len(), theirs.len(), "line count differs for:\n{s}");
         assert_eq!(
-            pick(ours(s)),
-            pick(pulldown(s)),
-            "unquoted lines differ for:\n{s}"
+            quoted.iter().filter(|q| **q).count(),
+            want_quoted,
+            "renderer's quote lines changed for:\n{s}"
         );
+        for (i, ((o, t), q)) in ours.iter().zip(&theirs).zip(&quoted).enumerate() {
+            let line = s.split_inclusive('\n').nth(i).unwrap_or_default();
+            if *q {
+                assert!(
+                    !o,
+                    "quoted line {i} {line:?} must stay prose for us in:\n{s}"
+                );
+            } else {
+                assert_eq!(o, t, "unquoted line {i} {line:?} differs for:\n{s}");
+            }
+        }
     }
 }
 
