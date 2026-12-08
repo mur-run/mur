@@ -22,10 +22,10 @@ status-level = "skip"
 # Windows runs the same suite under a longer global budget. The hosted Windows
 # runner is the slowest of the three: a fully green workspace run took 1766 s
 # of the 1800 s above, and a run with no failing test hit 1800 s and was killed
-# with 286 tests unrun (#2762). Every setting is inherited from `ci`; the
-# `heavy` override below is repeated for this profile rather than trusted to
-# inherit, because Windows is the runner it protects from OOM. ci.yml picks
-# this profile on Windows.
+# with 286 tests unrun (#2762). Every setting is inherited from `ci`, including
+# the `heavy` override below: nextest consults overrides "for the selected
+# profile and then for each profile in its inheritance chain"
+# (https://nexte.st/docs/configuration/). ci.yml picks this profile on Windows.
 [profile.ci-windows]
 inherits = "ci"
 global-timeout = "45m"
@@ -38,11 +38,6 @@ global-timeout = "45m"
 # Test names in mur-core are all lowercase, so no case-insensitive flag needed.
 # Nextest's filterset regex syntax uses `/pattern/` literals; `/i` flag is
 # not supported (use inline `(?i)` if needed).
-filter = 'package(mur-core) and test(/lance|vector|qdrant|tantivy|index/)'
-test-group = 'heavy'
-
-# Same filter as the `ci` override above. Keep the two in sync.
-[[profile.ci-windows.overrides]]
 filter = 'package(mur-core) and test(/lance|vector|qdrant|tantivy|index/)'
 test-group = 'heavy'
 
