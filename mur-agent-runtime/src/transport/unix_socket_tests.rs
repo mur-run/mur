@@ -33,6 +33,10 @@ impl MethodHandler for Tools {
 const TOKEN: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
 
 async fn serve(self_pid: u32) -> (tempfile::TempDir, PathBuf) {
+    serve_with(self_pid, &["*"]).await
+}
+
+async fn serve_with(self_pid: u32, accepts_from: &[&str]) -> (tempfile::TempDir, PathBuf) {
     let mut d = Dispatcher::new().with_owner_gate(
         "alice",
         crate::hitl::authority::ApprovalAuthority::new(Some(TOKEN.into()), true),
@@ -50,7 +54,7 @@ async fn serve(self_pid: u32) -> (tempfile::TempDir, PathBuf) {
         .unwrap();
     let sock = dir.path().join("a.sock");
     let policy = Arc::new(AcceptPolicy {
-        accepts_from: vec!["*".into()],
+        accepts_from: accepts_from.iter().map(|s| s.to_string()).collect(),
         agents_dir: dir.path().join("agents"),
         self_pid,
     });
@@ -171,4 +175,60 @@ async fn a_peer_agent_may_stop_the_task_it_submitted() {
         json!(-32011),
         "someone else's task: {v}"
     );
+}
+
+/// Write a running.lock under `agents_dir/<name>` naming this process.
+fn register_self_as(agents_dir: &std::path::Path, name: &str) {
+    let d = agents_dir.join(name);
+    std::fs::create_dir_all(&d).unwrap();
+    let lock = json!({
+        "schema": 1, "uuid": "u", "name": name, "pid": std::process::id(), "ppid": 0,
+        "started_at": "t", "binary_version": "v",
+        "transports": {"stdio": false, "unix_socket": null, "tcp": null, "webhook": null},
+        "card_digest": "d", "capabilities": []
+    });
+    std::fs::write(d.join("running.lock"), lock.to_string()).unwrap();
+}
+
+/// #2555: a fleet run started under a throwaway `MUR_HOME` reaches the real
+/// members with no more authority than `mur agent send`. The caller's home
+/// holds its own token and agent records; the member consults neither.
+///
+/// - An owner proof minted from the throwaway home's token is refused, the
+///   same as a call with no proof.
+/// - The caller is named from the member's own agents directory. A
+///   throwaway home that lists this process as an allowed agent changes
+///   nothing: the member still sees `bob`, whom its `accepts_from` refuses.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn a_throwaway_home_gains_no_authority_over_a_real_member() {
+    let throwaway = tempfile::tempdir().unwrap();
+    let foreign_token = "ff".repeat(32);
+    assert_ne!(foreign_token, TOKEN);
+
+    let (dir, sock) = serve_with(1, &["friend"]).await;
+    register_self_as(&dir.path().join("agents"), "bob");
+    register_self_as(&throwaway.path().join("agents"), "friend");
+
+    let v = call(&sock, "ping").await;
+    assert_eq!(v["error"]["code"], json!(-32011), "bob is refused: {v}");
+    assert!(
+        v["error"]["message"].as_str().unwrap().contains("'bob'"),
+        "named from the member's agents dir, not the caller's: {v}"
+    );
+
+    // Same caller, open list: it may talk, but a proof from its own home is
+    // no proof here.
+    let (dir, sock) = serve(1).await;
+    register_self_as(&dir.path().join("agents"), "bob");
+    let mut p = json!({});
+    p[mur_common::owner_call::PARAM] = json!(mur_common::owner_call::mint(
+        &foreign_token,
+        "alice",
+        "secret/set",
+        &json!({})
+    ));
+    let v = call_with(&sock, "secret/set", p).await;
+    assert_eq!(v["error"]["code"], json!(-32011), "foreign proof: {v}");
+    assert!(v.get("result").is_none(), "{v}");
 }
