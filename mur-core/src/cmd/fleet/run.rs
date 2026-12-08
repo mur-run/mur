@@ -217,6 +217,8 @@ pub const EXEC_FLAG_ENV: &str = "MUR_PARALLEL_EXEC";
 /// loads `~/.mur/.env` at startup, and that fills in only what is not set.
 pub const EXEC_FLAG_OFF: &str = "0";
 
+// `pub` only so the binary's tests (`main.rs`) can reach it; not API.
+#[doc(hidden)]
 pub fn parallel_exec_enabled(force: bool) -> bool {
     force || std::env::var(EXEC_FLAG_ENV).as_deref() == Ok("1")
 }
