@@ -80,8 +80,17 @@ fn a_trailing_text_line_is_held_until_its_next_line_completes() {
         let s = format!("{head}Title\n{tail}");
         assert_eq!(raw_end(&s, 0, end), head.len(), "tail {tail:?}");
     }
-    // The next line is complete prose: Title was prose, commit it.
+    // The next line is complete text: an underline after it would still
+    // make both lines the heading, so the whole paragraph is held.
     let s = format!("{head}Title\nmore\n");
+    assert_eq!(raw_end(&s, 0, end), head.len());
+    assert_eq!(raw_end(&s, 0, s.len()), head.len());
+    // The paragraph has ended (a blank line): it was prose, commit it.
+    let s = format!("{head}Title\nmore\n\n");
+    assert_eq!(raw_end(&s, 0, end), end);
+    assert_eq!(raw_end(&s, 0, s.len()), s.len());
+    // Or a block that interrupts it (a list item).
+    let s = format!("{head}Title\n- item\n");
     assert_eq!(raw_end(&s, 0, end), end);
     // The next line is the underline: hold Title (it goes up as a heading).
     let s = format!("{head}Title\n===\n");
@@ -95,7 +104,8 @@ fn only_paragraph_text_is_held() {
     for s in [
         "intro\n\n- item\n",
         "intro\n\n> quote\n",
-        "intro\n\n| a | b |\n",
+        "intro\n\n| a | b |\n|---|---|\n",
+        "intro\n\n<div>\n",
         "intro\n\n# atx\n",
         "intro\n\n```\ncode\n",
         "intro\n\n---\n",
@@ -142,4 +152,63 @@ fn leading_finds_only_a_heading_at_the_head() {
         })
     );
     assert_eq!(leading("intro\n\nTitle\n===\n"), None);
+}
+
+// ---- Review on #2761: reproductions ----
+
+/// Finding 1: a table whose rows have no leading `|` is a table to the
+/// renderer, never a Setext heading.
+#[test]
+fn review1_a_pipeless_table_is_never_a_heading() {
+    for text in [
+        "a | b\n--- | ---\nrow\n===\n",
+        "a | b\n--- | ---\nrow\n---\n",
+        "intro\n\na | b\n:-- | --:\nx | y\n===\n",
+    ] {
+        let ours: Vec<usize> = headings(text)
+            .iter()
+            .map(|h| line_of(text, h.start))
+            .collect();
+        let theirs = renderer_setext_starts(text);
+        assert!(
+            ours.iter().all(|s| theirs.contains(s)),
+            "false heading in {text:?}: ours {ours:?} theirs {theirs:?}"
+        );
+    }
+}
+
+/// Finding 2: paragraph text that merely starts with `<` or `|` is still a
+/// heading to the renderer, so its line must be held like any other.
+#[test]
+fn review2_text_opening_with_angle_or_pipe_is_held() {
+    for line in [
+        "<https://example.com>\n",
+        "| title\n",
+        "<b>bold</b> words\n",
+    ] {
+        let text = format!("{line}===\n");
+        assert_eq!(
+            headings(&text).len(),
+            renderer_setext_starts(&text).len(),
+            "{text:?}"
+        );
+        let s = format!("intro\n\n{line}");
+        assert_eq!(
+            raw_end(&s, 0, s.len()),
+            "intro\n\n".len(),
+            "not held: {s:?}"
+        );
+    }
+}
+
+/// Finding 3: every line of a multi-line Setext heading is held, not only
+/// the last one.
+#[test]
+fn review3_a_multi_line_heading_is_held_whole() {
+    let head = "intro\n\n";
+    let s = format!("{head}first\nsecond\n");
+    assert_eq!(raw_end(&s, 0, s.len()), head.len(), "{s:?}");
+    let s = format!("{head}first\nsecond\n===\n");
+    let second = s.find("second").unwrap();
+    assert_eq!(raw_end(&s, 0, second), head.len(), "{s:?}");
 }

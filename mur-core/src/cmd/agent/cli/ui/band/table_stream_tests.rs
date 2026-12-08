@@ -62,6 +62,19 @@ fn setext_spaced() -> String {
         .replace("-\n", "-\n\n")
 }
 
+/// Review on #2761: a two-line Setext heading and a heading whose text opens
+/// with `<`. (A pipeless table is covered in `setext_tests`: the table
+/// holdback only knows `|`-led rows, so one streams raw regardless.)
+fn setext_review() -> String {
+    let mut s = String::new();
+    for i in 0..4 {
+        s.push_str(&format!("Para P{i:02} line.\n"));
+    }
+    s.push_str("First S00\nSecond S01\n=========\n");
+    s.push_str("<https://example.com> S02\n---------\nTail Z00 line.\n");
+    s
+}
+
 /// The 24-column rule the renderer draws for a thematic break.
 const RULE: &str = "────────────────────────";
 
@@ -74,6 +87,20 @@ fn markers(text: &str) -> Vec<String> {
         })
         .map(str::to_string)
         .chain(text.contains("HDRA").then(|| "HDRA".to_string()))
+        .collect()
+}
+
+/// Rows of `buf` whose first visible cell is bold (how a heading renders).
+fn bold_rows(buf: &ratatui::buffer::Buffer) -> Vec<String> {
+    let w = usize::from(buf.area.width).max(1);
+    buf.content
+        .chunks(w)
+        .filter(|row| {
+            row.iter()
+                .find(|c| !c.symbol().trim().is_empty())
+                .is_some_and(|c| c.modifier.contains(ratatui::style::Modifier::BOLD))
+        })
+        .map(|row| row.iter().map(|c| c.symbol()).collect())
         .collect()
 }
 
@@ -113,6 +140,19 @@ fn check(text: &str, deltas: &[&str], vh: u16, what: &str) {
             ctx()
         );
     }
+    if text.contains("First S00") {
+        let bold = [r.term.backend().scrollback(), r.term.backend().buffer()]
+            .into_iter()
+            .flat_map(bold_rows)
+            .collect::<Vec<_>>();
+        for m in ["S00", "S01", "S02"] {
+            assert!(
+                bold.iter().any(|l| l.contains(m)),
+                "heading line {m} not styled: {}",
+                ctx()
+            );
+        }
+    }
     for m in markers(text) {
         assert_eq!(
             all.matches(m.as_str()).count(),
@@ -123,13 +163,14 @@ fn check(text: &str, deltas: &[&str], vh: u16, what: &str) {
     }
 }
 
-fn corpora() -> [(&'static str, String); 5] {
+fn corpora() -> [(&'static str, String); 6] {
     [
         ("dense", dense()),
         ("spaced", spaced()),
         ("pipe_prose", pipe_prose()),
         ("setext_dense", setext_dense()),
         ("setext_spaced", setext_spaced()),
+        ("setext_review", setext_review()),
     ]
 }
 
@@ -153,6 +194,7 @@ per_corpus!(whole_line_and_char_deltas:
     whole_line_and_char_deltas_pipe_prose => pipe_prose,
     whole_line_and_char_deltas_setext_dense => setext_dense,
     whole_line_and_char_deltas_setext_spaced => setext_spaced,
+    whole_line_and_char_deltas_setext_review => setext_review,
 );
 
 fn whole_line_and_char_deltas(name: &str, text: &str) {
@@ -216,6 +258,11 @@ per_corpus_height!(
         every_line_split_setext_spaced_vh6_7 => [6, 7],
         every_line_split_setext_spaced_vh8_10 => [8, 10],
         every_line_split_setext_spaced_vh14 => [14];
+    setext_review:
+        every_line_split_setext_review_vh4_5 => [4, 5],
+        every_line_split_setext_review_vh6_7 => [6, 7],
+        every_line_split_setext_review_vh8_10 => [8, 10],
+        every_line_split_setext_review_vh14 => [14];
 );
 
 fn every_line_split(name: &str, text: &str, heights: &[u16]) {
