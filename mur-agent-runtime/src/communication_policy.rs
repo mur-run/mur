@@ -196,6 +196,17 @@ pub struct AcceptPolicy {
 }
 
 impl AcceptPolicy {
+    /// The policy a member serves its socket with. Callers are named from
+    /// the member's own `<mur_home>/agents`, never from the caller's home
+    /// (#2555).
+    pub fn for_member(mur_home: &Path, accepts_from: Vec<String>, self_pid: u32) -> Self {
+        Self {
+            accepts_from,
+            agents_dir: mur_home.join("agents"),
+            self_pid,
+        }
+    }
+
     pub fn check(&self, peer_pid: Option<u32>) -> Result<Caller, String> {
         self.check_probing(
             peer_pid,

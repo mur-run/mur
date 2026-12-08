@@ -53,11 +53,12 @@ async fn serve_with(self_pid: u32, accepts_from: &[&str]) -> (tempfile::TempDir,
         .tempdir_in("/tmp")
         .unwrap();
     let sock = dir.path().join("a.sock");
-    let policy = Arc::new(AcceptPolicy {
-        accepts_from: accepts_from.iter().map(|s| s.to_string()).collect(),
-        agents_dir: dir.path().join("agents"),
+    // Built the way `serve` builds it, with the temp dir as the member's home.
+    let policy = Arc::new(AcceptPolicy::for_member(
+        dir.path(),
+        accepts_from.iter().map(|s| s.to_string()).collect(),
         self_pid,
-    });
+    ));
     let (_tx, rx) = mpsc::channel(1);
     tokio::spawn(serve_unix_gated(
         Arc::new(d),
@@ -190,25 +191,38 @@ fn register_self_as(agents_dir: &std::path::Path, name: &str) {
     std::fs::write(d.join("running.lock"), lock.to_string()).unwrap();
 }
 
-/// #2555: a fleet run started under a throwaway `MUR_HOME` reaches the real
-/// members with no more authority than `mur agent send`. The caller's home
-/// holds its own token and agent records; the member consults neither.
+/// #2555: the policy a member serves with reads the member's own
+/// `<home>/agents`. This is the constructor `serve` calls, so a change that
+/// pointed it at any other home fails here.
+#[test]
+fn a_members_accept_policy_reads_its_own_agents_dir() {
+    let member = tempfile::tempdir().unwrap();
+    let p = AcceptPolicy::for_member(member.path(), vec!["friend".into()], 7);
+    assert_eq!(p.agents_dir, member.path().join("agents"));
+    assert_eq!(p.accepts_from, ["friend"]);
+    assert_eq!(p.self_pid, 7);
+}
+
+/// #2555: a second `MUR_HOME`'s agent records and token gain a caller
+/// nothing at a member's socket. This drives the member's listener directly;
+/// it does not run `mur fleet run` or `mur agent send`.
 ///
-/// - An owner proof minted from the throwaway home's token is refused, the
-///   same as a call with no proof.
-/// - The caller is named from the member's own agents directory. A
-///   throwaway home that lists this process as an allowed agent changes
-///   nothing: the member still sees `bob`, whom its `accepts_from` refuses.
+/// - The member names its caller from its own `<home>/agents`. A running
+///   lock for this process under a second, unrelated home is never read:
+///   the member still sees `bob`, whom its `accepts_from` refuses.
+/// - An owner proof minted with a token the member does not hold (standing
+///   in for the one a throwaway home would carry) is refused, the same as a
+///   call with no proof.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
-async fn a_throwaway_home_gains_no_authority_over_a_real_member() {
-    let throwaway = tempfile::tempdir().unwrap();
+async fn a_second_homes_lock_and_token_gain_nothing_at_a_member_socket() {
+    let other_home = tempfile::tempdir().unwrap();
     let foreign_token = "ff".repeat(32);
     assert_ne!(foreign_token, TOKEN);
 
     let (dir, sock) = serve_with(1, &["friend"]).await;
     register_self_as(&dir.path().join("agents"), "bob");
-    register_self_as(&throwaway.path().join("agents"), "friend");
+    register_self_as(&other_home.path().join("agents"), "friend");
 
     let v = call(&sock, "ping").await;
     assert_eq!(v["error"]["code"], json!(-32011), "bob is refused: {v}");
@@ -217,8 +231,8 @@ async fn a_throwaway_home_gains_no_authority_over_a_real_member() {
         "named from the member's agents dir, not the caller's: {v}"
     );
 
-    // Same caller, open list: it may talk, but a proof from its own home is
-    // no proof here.
+    // Same caller, open list: it may talk, but a proof minted with a token
+    // the member does not hold is no proof here.
     let (dir, sock) = serve(1).await;
     register_self_as(&dir.path().join("agents"), "bob");
     let mut p = json!({});
