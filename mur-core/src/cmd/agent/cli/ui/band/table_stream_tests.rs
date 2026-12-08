@@ -362,6 +362,11 @@ fn plain_output_is_the_reply_verbatim() {
 /// heading to the renderer, but table detection trimmed the NBSP and saw a
 /// table that only a blank line closes. The spill checks tables first, so
 /// with no blank line after it every line piled up in the band.
+///
+/// The lines after it are list items, which no holdback keeps: a run of
+/// plain text lines would be one open paragraph, and that stays in the band
+/// until it ends whatever came before it (see `setext`'s module doc), so it
+/// could not tell a stalled spill from the one this test is about.
 #[test]
 fn review7_unicode_space_pipe_heading_does_not_stall_the_spill() {
     let mut text = String::new();
@@ -370,7 +375,7 @@ fn review7_unicode_space_pipe_heading_does_not_stall_the_spill() {
     }
     text.push_str("| Hd S00 |\u{a0}\n|---|\n=========\n");
     for i in 0..12 {
-        text.push_str(&format!("Body B{i:02} line.\n"));
+        text.push_str(&format!("- Body B{i:02} line.\n"));
     }
     let vh = 8;
     let mut r = Run::with_rows(80, vh, vh + 3);
@@ -379,14 +384,20 @@ fn review7_unicode_space_pipe_heading_does_not_stall_the_spill() {
         r.tick();
     }
     let sb = r.scrollback().join("\n");
-    assert!(sb.contains("S00") && sb.contains("B00"), "spill stalled:\n{sb}");
+    assert!(
+        sb.contains("S00") && sb.contains("B00"),
+        "spill stalled:\n{sb}"
+    );
     r.app.finish_agent_turn(text.clone(), None);
     r.app.push_system("next note");
     for _ in 0..3 {
         r.tick();
     }
     let all = [r.scrollback(), r.screen()].concat().join("\n");
-    assert!(!all.lines().any(|l| l.trim() == "========="), "raw underline:\n{all}");
+    assert!(
+        !all.lines().any(|l| l.trim() == "========="),
+        "raw underline:\n{all}"
+    );
     for m in markers(&text) {
         assert_eq!(all.matches(m.as_str()).count(), 1, "{m} not once:\n{all}");
     }

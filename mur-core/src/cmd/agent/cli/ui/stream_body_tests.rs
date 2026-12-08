@@ -292,3 +292,22 @@ fn review7_atx_heading_after_vt_ff_closes_a_table() {
         assert_eq!(Some(t.rows_end), pulldown_table_end(&s), "{next:?}");
     }
 }
+
+/// The table holdback only knows `|`-led rows: a delimiter row with no
+/// leading `|` confirms nothing here, though the renderer may draw a table
+/// from it. Sharing the Setext scan's delimiter check must not widen that —
+/// under a list item or a quote the renderer draws no table from these
+/// lines, and one seen there holds the band until a blank line.
+#[test]
+fn review7_pipeless_delimiter_row_confirms_no_table() {
+    for text in [
+        "| a | b |\n--- | ---\n| 1 | 2 |\n",
+        "1. one\n| a | b |\n--- | ---\n",
+        "> q\n| a | b |\n--- | ---\n",
+    ] {
+        assert!(table_spans(text).is_empty(), "{text:?}");
+    }
+    let header = "| a | b |\n";
+    let s = format!("{header}--- | ---\n");
+    assert_eq!(stable_raw_end(&s, header.len()), header.len(), "{s:?}");
+}

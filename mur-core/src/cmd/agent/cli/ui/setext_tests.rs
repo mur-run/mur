@@ -466,3 +466,31 @@ fn review7_atx_heading_ends_at_vt_or_ff() {
         assert_same_as_renderer(text);
     }
 }
+
+/// Edges of the HTML-block scan, each checked against the renderer: a
+/// type-1–5 block that ends on its own line, indent, case (pulldown-cmark
+/// matches `</pre>` case-sensitively), type 7 yielding to a fence, and a
+/// type-6 block interrupting a paragraph, a list or a table.
+#[test]
+fn review7_html_block_edges_match_the_renderer() {
+    for text in [
+        "<!-->\nTitle\n===\n",
+        "<!DOCTYPE html>\nTitle\n===\n",
+        "<DIV>\n***\nTitle\n===\n",
+        "<PRE>\n\nTitle\n===\n</PRE>\nT2\n===\n",
+        "<PRE>\n\nTitle\n===\n</pre>\nT2\n===\n",
+        "<pre>\nx</pre> tail\nT2\n===\n",
+        "<!-- a\nb --> c\nT2\n===\n",
+        "<custom>\n***\nTitle\n===\n",
+        "<custom>\n\nTitle\n===\n",
+        "<custom>\n```\n\nx\n```\nTitle\n===\n",
+        "a\n<custom>\nTitle\n===\n",
+        "- item\n<div>\nTitle\n===\n",
+        "<div>\n \t\nTitle\n===\n",
+        "<![CDATA[\n\nT\n===\n]]>\nU\n===\n",
+        "<div>\n|a|\n|-|\n\nT\n===\n",
+        "| a |\n|---|\n<div>\nT\n===\n",
+    ] {
+        assert_same_as_renderer(text);
+    }
+}

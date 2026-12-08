@@ -17,9 +17,11 @@ use super::super::markdown;
 use super::band::{is_block_boundary, next_boundary_after};
 use super::fence::{FenceState, opener};
 use super::message::{indent_wrapped, raw_body_lines};
+use super::setext::{MD_SPACE, is_delimiter_row};
 
 /// Whether `line` is an ATX heading (CommonMark §4.2): up to three spaces of
-/// indent, a run of 1–6 `#`, then whitespace or the end of the line. Anything
+/// indent, a run of 1–6 `#`, then whitespace or the end of the line — the
+/// renderer's ASCII whitespace, so VT and FF too (#2761 review). Anything
 /// else — `#hashtag`, `#123`, `####### seven` — is ordinary text, and inside a
 /// table GFM reads it as one more row rather than an interruption.
 pub(super) fn is_atx_heading(line: &str) -> bool {
@@ -33,7 +35,7 @@ pub(super) fn is_atx_heading(line: &str) -> bool {
         && t[hashes..]
             .bytes()
             .next()
-            .is_none_or(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
+            .is_none_or(|b| MD_SPACE.contains(&char::from(b)))
 }
 
 /// Whether `line` is a run of `#` still arriving with nothing after it yet.
@@ -77,17 +79,20 @@ fn pipe_cells(line: &str) -> Option<Vec<&str>> {
     Some(inner.split('|').collect())
 }
 
-fn is_delimiter_row(line: &str, header_cells: usize) -> bool {
-    let Some(cells) = pipe_cells(line) else {
-        return false;
-    };
-    cells.len() == header_cells
-        && cells.iter().all(|c| {
-            let c = c.trim();
-            let c = c.strip_prefix(':').unwrap_or(c);
-            let c = c.strip_suffix(':').unwrap_or(c);
-            !c.is_empty() && c.bytes().all(|b| b == b'-')
-        })
+/// Whether a table row is blank, ending the table: only the renderer's ASCII
+/// whitespace counts, so a row of NBSP is one more row (#2761 review).
+fn is_blank_row(row: &str) -> bool {
+    row.trim_matches(MD_SPACE).is_empty()
+}
+
+/// Whether `delim` confirms `header` as a table head: both open with `|`
+/// (the holdback's own rule, see the module doc) and `delim` is a delimiter
+/// row with as many cells, both counted as the renderer counts them
+/// (`setext::is_delimiter_row`). Trimming Unicode spaces here once saw a
+/// table the renderer drew as a heading (#2761 review).
+fn confirms(header: &str, delim: &str) -> bool {
+    let piped = |l: &str| l.trim_start_matches(' ').starts_with('|');
+    piped(header) && piped(delim) && is_delimiter_row(delim, header, true)
 }
 
 /// Every confirmed table in `text`, in order. Fenced code is skipped, so a
@@ -112,9 +117,9 @@ pub(super) fn table_spans(text: &str) -> Vec<TableSpan> {
         }
         let confirmed = !fence.inside()
             && line.ends_with('\n')
-            && lines.get(i + 1).is_some_and(|(_, d)| {
-                d.ends_with('\n') && pipe_cells(line).is_some_and(|h| is_delimiter_row(d, h.len()))
-            });
+            && lines
+                .get(i + 1)
+                .is_some_and(|(_, d)| d.ends_with('\n') && confirms(line, d));
         if !confirmed {
             i += 1;
             continue;
@@ -128,11 +133,11 @@ pub(super) fn table_spans(text: &str) -> Vec<TableSpan> {
             if heading_undecided(row) {
                 break;
             }
-            if row.trim().is_empty() || opener(row).is_some() || is_atx_heading(row) {
+            if is_blank_row(row) || opener(row).is_some() || is_atx_heading(row) {
                 // A blank line still being typed is not an end yet; a fence
                 // or a heading interrupts the table outright.
-                closed = row.ends_with('\n') || !row.trim().is_empty();
-                end = if row.trim().is_empty() {
+                closed = row.ends_with('\n') || !is_blank_row(row);
+                end = if is_blank_row(row) {
                     row_at + row.len()
                 } else {
                     row_at
@@ -228,11 +233,11 @@ pub(super) fn stable_raw_end(text: &str, end: usize) -> usize {
     let Some((start, line, fenced)) = last else {
         return end;
     };
-    let Some(cells) = pipe_cells(line).filter(|_| !fenced) else {
+    if fenced || pipe_cells(line).is_none() {
         return end;
-    };
+    }
     let next = text[end..].split_inclusive('\n').next().unwrap_or("");
-    let decided_prose = next.ends_with('\n') && !is_delimiter_row(next, cells.len());
+    let decided_prose = next.ends_with('\n') && !confirms(line, next);
     if decided_prose { end } else { start }
 }
 
