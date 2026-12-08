@@ -25,9 +25,11 @@ pub(super) struct Fence {
     len: usize,
 }
 
-/// Leading whitespace stripped, then the marker run (if any) and what follows.
+/// Indentation stripped, then the marker run (if any) and what follows.
+/// Only space and tab indent (CommonMark §2.1): after VT, FF or a Unicode
+/// space a marker run is text to the renderer, not a fence (#2761 review).
 fn marker_run(line: &str) -> Option<(u8, usize, &str)> {
-    let t = line.trim_start();
+    let t = line.trim_start_matches([' ', '\t']);
     let marker = *t.as_bytes().first()?;
     if marker != b'`' && marker != b'~' {
         return None;
@@ -49,7 +51,14 @@ impl Fence {
     /// Whether `line` closes this fence.
     pub(super) fn closed_by(self, line: &str) -> bool {
         marker_run(line).is_some_and(|(marker, len, rest)| {
-            marker == self.marker && len >= self.len && rest.trim().is_empty()
+            // Only spaces may trail a closer (pulldown-cmark's
+            // `scan_closing_code_fence`); after a tab, VT or FF it is code.
+            marker == self.marker
+                && len >= self.len
+                && rest
+                    .trim_end_matches(['\n', '\r'])
+                    .bytes()
+                    .all(|b| b == b' ')
         })
     }
 }

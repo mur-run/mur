@@ -347,3 +347,82 @@ fn review4_unicode_space_line_is_not_blank() {
         assert_same_as_renderer(text);
     }
 }
+
+// ---- Fifth review on #2761: reproductions ----
+
+/// Every line shape the holdback recognises, each with VT or FF put at the
+/// start or end of one line. The renderer indents only with space and tab,
+/// so a leading VT/FF makes the line text; a trailing one is whitespace.
+#[test]
+fn review5_vt_ff_around_every_shape_match_the_renderer() {
+    let bases = [
+        "title\n***\n===\n",
+        "title\n---\n",
+        "title\n===\n",
+        "title\n- - -\n===\n",
+        "intro\n| a | b\n| - | -\n===\n",
+        "a | b\n- | -\n===\n",
+        "a\n\nb\n===\n",
+        "a\n# h\nb\n===\n",
+        "a\n- item\n===\n",
+        "a\n1. item\n===\n",
+        "a\n> q\n===\n",
+        "a\n<div>\n===\n",
+        "a\n```\n===\n```\n",
+        "intro\n  | a | b\n| - | -\n===\n",
+        "a\n-\n===\n",
+        "a\nb |\n- |\n===\n",
+    ];
+    let mut failures = Vec::new();
+    for base in bases {
+        let lines: Vec<&str> = base.split_inclusive('\n').collect();
+        for i in 0..lines.len() {
+            for ws in ["\x0b", "\x0c", " \x0b", "\x0b "] {
+                for at_start in [true, false] {
+                    let text: String = lines
+                        .iter()
+                        .enumerate()
+                        .map(|(j, l)| match (j == i, at_start) {
+                            (false, _) => (*l).to_string(),
+                            (true, true) => format!("{ws}{l}"),
+                            (true, false) => format!("{}{ws}\n", l.trim_end_matches('\n')),
+                        })
+                        .collect();
+                    let ours: Vec<usize> = headings(&text)
+                        .iter()
+                        .map(|h| line_of(&text, h.start))
+                        .collect();
+                    let theirs = renderer_setext_starts(&text);
+                    if ours != theirs {
+                        failures.push(format!("{text:?}: ours {ours:?}, renderer {theirs:?}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} mismatches:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+/// A line of only VT or FF continues an open paragraph, so the underline
+/// below it still makes a heading; outside a paragraph the renderer skips
+/// it like a blank line, so it never heads one.
+#[test]
+fn review5_vt_ff_only_line_continues_a_paragraph_only() {
+    for text in [
+        "a\n\x0b\n===\n",
+        "a\n\x0b\x0c\n===\n",
+        "a\n \x0b \n\nb\n===\n",
+        "\x0b\n===\n",
+        "\x0b \n===\n",
+        "\x0c\n---\n",
+        "\x0b\nb\n===\n",
+        "\x0bx\n===\n",
+    ] {
+        assert_same_as_renderer(text);
+    }
+}

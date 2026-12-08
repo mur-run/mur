@@ -34,16 +34,31 @@ enum Kind {
     Other,
 }
 
-/// Whitespace as the renderer knows it (pulldown-cmark's
-/// `is_ascii_whitespace`): ASCII space, tab, LF, VT, FF and CR only. Rust's
-/// `trim` also strips Unicode spaces such as U+00A0, which to the renderer
-/// are text — a line of them is not blank and a `|` before one still splits
-/// a table row (#2761 review).
+/// Indentation, and the only gaps a thematic break allows: CommonMark
+/// indents with space and tab (§2.1, pulldown-cmark's `scan_hrule`). A
+/// leading VT or FF is not indent, so the line it opens is text (#2761
+/// review: `title` / `<VT>***` / `===` is a heading).
+const MD_INDENT: [char; 2] = [' ', '\t'];
+
+/// What a blank line holds: indent and the line ending. A line of VT or FF
+/// is paragraph text to the renderer, not a blank line.
+const MD_BLANK: [char; 4] = [' ', '\t', '\n', '\r'];
+
+/// Trailing whitespace the renderer skips after an underline or a table
+/// cell (pulldown-cmark's own `is_ascii_whitespace`, `\t..=\r` and space,
+/// which unlike Rust's has VT): [`MD_BLANK`] plus VT and FF. Never Unicode
+/// spaces such as U+00A0, which to the renderer are text — a line of them
+/// is not blank and a `|` before one still splits a table row.
 const MD_SPACE: [char; 6] = [' ', '\t', '\n', '\x0b', '\x0c', '\r'];
 
-/// `s` with leading and trailing [`MD_SPACE`] removed.
+/// `s` without its indent ([`MD_INDENT`]) or trailing [`MD_SPACE`].
 fn md_trim(s: &str) -> &str {
-    s.trim_matches(MD_SPACE)
+    s.trim_start_matches(MD_INDENT).trim_end_matches(MD_SPACE)
+}
+
+/// Whether `line` is blank to the renderer: only [`MD_BLANK`].
+fn is_blank(line: &str) -> bool {
+    line.trim_matches(MD_BLANK).is_empty()
 }
 
 /// Whether `line` is a Setext underline (CommonMark §4.3): up to three
@@ -66,7 +81,7 @@ fn is_underline(line: &str) -> bool {
 /// one of `-`, `*`, `_`, spaces allowed between, up to three spaces of indent.
 fn is_thematic_break(line: &str) -> bool {
     let indent = line.bytes().take_while(|&b| b == b' ').count();
-    let t = md_trim(line);
+    let t = line.trim_matches(MD_BLANK);
     let Some(first) = t.bytes().next().filter(|b| matches!(b, b'-' | b'*' | b'_')) else {
         return false;
     };
@@ -174,7 +189,7 @@ fn delimiter_cells(line: &str) -> Option<usize> {
 /// with `|` (only then may a table start there), and both rows have the
 /// same number of cells. Anything else is paragraph text.
 fn is_delimiter_row(line: &str, header: &str, header_first: bool) -> bool {
-    (header_first || header.trim_start_matches(MD_SPACE).starts_with('|'))
+    (header_first || header.trim_start_matches(MD_INDENT).starts_with('|'))
         && header_cells(header).is_some_and(|h| delimiter_cells(line) == Some(h))
 }
 
@@ -188,7 +203,10 @@ fn is_text(line: &str, in_para: bool) -> bool {
     }
     let t = md_trim(line);
     let Some(first) = t.bytes().next() else {
-        return false;
+        // Only VT or FF left (`classify` took blank lines): the renderer
+        // reads that as a continuation line inside a paragraph (#2761
+        // review: `a` / `<VT>` / `===` is a heading).
+        return in_para && !is_blank(line);
     };
     // A `|` line is text until a delimiter row turns it into a table header
     // (see `classify`); a `<` line only when it opens no HTML block.
@@ -256,7 +274,11 @@ fn classify(text: &str) -> Vec<(usize, &str, Kind)> {
             in_para = false;
             tainted = true;
             Kind::Other
-        } else if md_trim(line).is_empty() || is_atx_heading(line) || is_thematic_break(line) {
+        } else if is_blank(line)
+            // Outside a paragraph a line of VT or FF opens nothing: blank.
+            || (!in_para && md_trim(line).is_empty())
+            || is_atx_heading(line) || is_thematic_break(line)
+        {
             // A thematic break, like a heading, is a whole block on one line.
             in_para = false;
             tainted = false;
