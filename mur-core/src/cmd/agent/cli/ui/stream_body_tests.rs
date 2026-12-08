@@ -250,3 +250,45 @@ fn table_end_agrees_with_pulldown_cmark_around_hashes() {
         assert_eq!(ours.rows_end, theirs, "table end differs before {next:?}");
     }
 }
+
+/// First table pulldown-cmark draws in `text`, as (start, end) offsets.
+fn pulldown_table(text: &str) -> Option<(usize, usize)> {
+    use pulldown_cmark::{Event, Options, Parser, Tag};
+    Parser::new_ext(text, Options::all())
+        .into_offset_iter()
+        .find_map(|(ev, r)| matches!(ev, Event::Start(Tag::Table(_))).then_some((r.start, r.end)))
+}
+
+/// Whole-PR review on #2761: table detection trimmed Unicode spaces as the
+/// Setext scan no longer did, so `| a |<NBSP>` / `|---|` was a table here
+/// and a heading's text to the renderer. Only the renderer's ASCII
+/// whitespace counts, and a delimiter row takes only spaces.
+#[test]
+fn review7_table_whitespace_matches_the_renderer() {
+    for text in [
+        "| a |\u{a0}\n|---|\n===\n",
+        "| a | b |\u{a0}\n|---|---|\n| 1 | 2 |\n",
+        "| a | b |\x0b\n|---|---|\n| 1 | 2 |\n",
+        "| a |\n|\t---|\n| 1 |\n",
+        "| a |\n|---|\x0b\n| 1 |\n",
+        "| a |\n|---|\n\u{a0}\nnext\n",
+        "| a |\n|---|\n\x0b\nnext\n",
+        "| a |\n|---|\n| 1 |\n \t\nnext\n",
+        "|\u{a0}a |\n|---|\n| 1 |\n",
+        "| a |\n|---|\n| 1 |\u{a0}\n| 2 |\n",
+    ] {
+        let ours = table_spans(text).first().map(|t| (t.start, t.rows_end));
+        assert_eq!(ours, pulldown_table(text), "{text:?}");
+    }
+}
+
+/// An ATX heading opened by `#` then VT or FF ends a table, as `# ` does.
+#[test]
+fn review7_atx_heading_after_vt_ff_closes_a_table() {
+    for next in ["#\x0bh\n", "#\x0ch\n", "##\x0b\n"] {
+        let s = format!("{TABLE}{next}\ntail\n");
+        let t = table_spans(&s)[0];
+        assert!(t.closed, "{next:?}");
+        assert_eq!(Some(t.rows_end), pulldown_table_end(&s), "{next:?}");
+    }
+}

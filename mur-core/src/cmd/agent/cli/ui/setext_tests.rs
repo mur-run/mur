@@ -426,3 +426,43 @@ fn review5_vt_ff_only_line_continues_a_paragraph_only() {
         assert_same_as_renderer(text);
     }
 }
+
+// ---- Whole-PR review on #2761 (round 7): reproductions ----
+
+/// An HTML block of type 6 or 7 runs to a blank line, and one of types 1–5
+/// to its end tag: a thematic break or ATX heading inside it is HTML text,
+/// so nothing in it may become a heading. Once it ends, headings resume.
+#[test]
+fn review7_html_block_runs_to_its_own_end() {
+    for text in [
+        "<div>\n***\nTitle\n===\n",
+        "<div>\n# h\nTitle\n===\n",
+        "<div>\n- - -\nTitle\n---\n",
+        "<pre>\n\nTitle\n===\n</pre>\n",
+        "<!--\n\nTitle\n===\n-->\n",
+        "<?php\n\nTitle\n===\n?>\n",
+        "<!-- c -->\nTitle\n===\n",
+        "<pre>x</pre>\nTitle\n===\n",
+        "<div>\n\nTitle\n===\n",
+        "<div>\n\x0b\nTitle\n===\n",
+        "<div>\n```\nTitle\n===\n",
+        "<div>\n```\n\nTitle\n===\n",
+        "a\n<div>\n***\nTitle\n===\n",
+    ] {
+        assert_same_as_renderer(text);
+    }
+}
+
+/// The renderer ends an ATX heading's `#` run at any ASCII whitespace,
+/// VT and FF included: such a line is a heading, never paragraph text.
+#[test]
+fn review7_atx_heading_ends_at_vt_or_ff() {
+    for text in [
+        "before\n#\x0bheading\n===\n",
+        "before\n#\x0cheading\n===\n",
+        "##\x0bx\n===\n",
+        "#\x0b\n===\n",
+    ] {
+        assert_same_as_renderer(text);
+    }
+}
