@@ -55,7 +55,8 @@ impl Run {
     }
 
     pub(super) fn with_rows(cols: u16, vh: u16, rows: u16) -> Self {
-        let mut app = App::test_fixture();
+        // Render-only: nothing here reads the channel back (#2767).
+        let mut app = App::test_fixture_unpersisted();
         app.render_mode = RenderMode::Inline;
         app.width = cols;
         let term = Terminal::with_options(

@@ -171,6 +171,9 @@ pub struct App {
     /// writes land (and are signed) instead of failing on a vanished dir.
     #[cfg(test)]
     _test_home: Option<tempfile::TempDir>,
+    /// Set by `test_fixture_unpersisted`: turns are not written to a channel.
+    #[cfg(test)]
+    persist_off: bool,
     /// Panel server handle (`/panel` companion window). None only in tests;
     /// dropping it removes the session record + socket.
     pub panel: Option<super::panel::PanelHandle>,
@@ -485,6 +488,8 @@ impl App {
             persist_warned: false,
             #[cfg(test)]
             _test_home: None,
+            #[cfg(test)]
+            persist_off: false,
             panel: None,
             panel_stream: false,
             cwd: std::env::current_dir().ok(),

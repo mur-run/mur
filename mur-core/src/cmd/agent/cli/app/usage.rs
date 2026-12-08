@@ -77,6 +77,10 @@ impl App {
         task_id: Option<&str>,
         suggested: &[super::super::suggest::Suggestion],
     ) -> Option<u64> {
+        #[cfg(test)]
+        if self.persist_off {
+            return Some(0);
+        }
         match self.session.append(role, text, task_id, suggested) {
             Ok(seq) => {
                 self.channel = self.session.current();
