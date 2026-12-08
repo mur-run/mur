@@ -71,11 +71,14 @@ pub use test_bridge::{
 #[cfg(unix)]
 pub use test_private_agent::start_private_agent_for_test;
 
+// Redeems a real shim ticket, which needs the process-lineage probe
+// (`shim_ticket::parent_of`) that only macOS and Linux implement.
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+mod elicitation_relay_tests;
+
 // Drives the real unix-socket transport, which does not exist on Windows.
 #[cfg(all(test, unix))]
 mod self_approval_tests;
-#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
-mod elicitation_relay_tests;
 
 #[cfg(test)]
 mod hitl_shadow_skip_tests;
