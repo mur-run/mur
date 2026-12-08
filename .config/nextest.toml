@@ -42,7 +42,14 @@ global-timeout = "45m"
 # Test names in mur-core are all lowercase, so no case-insensitive flag needed.
 # Nextest's filterset regex syntax uses `/pattern/` literals; `/i` flag is
 # not supported (use inline `(?i)` if needed).
-filter = 'package(mur-core) and test(/lance|vector|qdrant|tantivy|index/)'
+#
+# Anchor on word boundaries so the group holds only the vector/full-text
+# modules (store::vector::*, sources::tantivy, conversations::index,
+# inject::index). Bare substrings pulled in ~45 unrelated tests per binary —
+# `lpt_balances_by_size` (ba-lance-s), `binary_sha256_matches_known_vector`,
+# `skill_not_in_index_returns_error` — and queued them behind max-threads = 2.
+# `_` is a word character, so `\bindex\b` skips `index_worker_*` and `reindex`.
+filter = 'package(mur-core) and test(/\blance|\bvector\b|qdrant|tantivy|\bindex\b/)'
 test-group = 'heavy'
 
 [test-groups]
