@@ -34,6 +34,18 @@ enum Kind {
     Other,
 }
 
+/// Whitespace as the renderer knows it (pulldown-cmark's
+/// `is_ascii_whitespace`): ASCII space, tab, LF, VT, FF and CR only. Rust's
+/// `trim` also strips Unicode spaces such as U+00A0, which to the renderer
+/// are text — a line of them is not blank and a `|` before one still splits
+/// a table row (#2761 review).
+const MD_SPACE: [char; 6] = [' ', '\t', '\n', '\x0b', '\x0c', '\r'];
+
+/// `s` with leading and trailing [`MD_SPACE`] removed.
+fn md_trim(s: &str) -> &str {
+    s.trim_matches(MD_SPACE)
+}
+
 /// Whether `line` is a Setext underline (CommonMark §4.3): up to three
 /// spaces of indent, a run of only `=` or only `-`, then optional trailing
 /// whitespace. Only meaningful directly under a paragraph line.
@@ -47,14 +59,14 @@ fn is_underline(line: &str) -> bool {
         return false;
     };
     let run = t.bytes().take_while(|&b| b == c).count();
-    t[run..].trim().is_empty()
+    md_trim(&t[run..]).is_empty()
 }
 
 /// Whether `line` is a thematic break (CommonMark §4.1): three or more of
 /// one of `-`, `*`, `_`, spaces allowed between, up to three spaces of indent.
 fn is_thematic_break(line: &str) -> bool {
     let indent = line.bytes().take_while(|&b| b == b' ').count();
-    let t = line.trim();
+    let t = md_trim(line);
     let Some(first) = t.bytes().next().filter(|b| matches!(b, b'-' | b'*' | b'_')) else {
         return false;
     };
@@ -120,7 +132,7 @@ fn is_html_start(t: &str, in_para: bool) -> bool {
 /// backslashes run before it, and a leading or trailing `|` closes no cell.
 /// `None` when no `|` splits the line: it cannot head a table.
 fn header_cells(line: &str) -> Option<usize> {
-    let t = line.trim();
+    let t = md_trim(line);
     let b = t.as_bytes();
     let pipes: Vec<usize> = (0..b.len())
         .filter(|&i| b[i] == b'|' && (i == 0 || b[i - 1] != b'\\'))
@@ -162,7 +174,7 @@ fn delimiter_cells(line: &str) -> Option<usize> {
 /// with `|` (only then may a table start there), and both rows have the
 /// same number of cells. Anything else is paragraph text.
 fn is_delimiter_row(line: &str, header: &str, header_first: bool) -> bool {
-    (header_first || header.trim_start().starts_with('|'))
+    (header_first || header.trim_start_matches(MD_SPACE).starts_with('|'))
         && header_cells(header).is_some_and(|h| delimiter_cells(line) == Some(h))
 }
 
@@ -174,7 +186,7 @@ fn is_text(line: &str, in_para: bool) -> bool {
     if indent > 3 && !in_para {
         return false;
     }
-    let t = line.trim_start().trim_end();
+    let t = md_trim(line);
     let Some(first) = t.bytes().next() else {
         return false;
     };
@@ -244,7 +256,7 @@ fn classify(text: &str) -> Vec<(usize, &str, Kind)> {
             in_para = false;
             tainted = true;
             Kind::Other
-        } else if line.trim().is_empty() || is_atx_heading(line) || is_thematic_break(line) {
+        } else if md_trim(line).is_empty() || is_atx_heading(line) || is_thematic_break(line) {
             // A thematic break, like a heading, is a whole block on one line.
             in_para = false;
             tainted = false;

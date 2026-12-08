@@ -314,3 +314,36 @@ fn review3_a_only_a_first_or_pipe_line_heads_a_table() {
         assert_same_as_renderer(text);
     }
 }
+
+// ---- Fourth review on #2761: reproductions ----
+
+/// Only ASCII space, tab, VT and FF are whitespace to the renderer: a
+/// non-breaking space after a `|` is cell content, so the `|` still splits
+/// and the delimiter row below confirms a table, not a heading.
+#[test]
+fn review4_unicode_space_is_cell_content_not_whitespace() {
+    for text in [
+        "a |\u{a0}\n-|-\n===\n",
+        "\u{a0}| a\n-|-\n===\n",
+        // Not a leading `|` to the renderer, so no table interrupts `intro`.
+        "intro\n\u{a0}| a | b\n| - | -\n===\n",
+    ] {
+        assert_same_as_renderer(text);
+    }
+    // A confirmed table is never held as a paragraph that could be a heading.
+    let s = "a |\u{a0}\n-|-\n===\n";
+    assert_eq!(raw_end(s, 0, s.len()), s.len(), "{s:?}");
+}
+
+/// A line of only Unicode spaces is paragraph text to the renderer, not a
+/// blank line: the paragraph runs through it into the heading.
+#[test]
+fn review4_unicode_space_line_is_not_blank() {
+    for text in [
+        "a\n\u{a0}\nb\n===\n",
+        "a\n\u{2003}\n===\n",
+        "Title\n=== \u{a0}\n",
+    ] {
+        assert_same_as_renderer(text);
+    }
+}
