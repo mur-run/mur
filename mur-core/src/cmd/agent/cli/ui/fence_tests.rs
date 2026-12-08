@@ -95,9 +95,11 @@ fn agrees_with_pulldown_cmark() {
     }
 }
 
-/// Per line: whether pulldown-cmark places its start inside a block quote.
-/// A line inside a fenced code block is code, not quote, even when it starts
-/// with `>` — which is why this asks the renderer instead of the first byte.
+/// Per line: whether the line's text (trailing whitespace excluded) overlaps
+/// a block quote's source range in pulldown-cmark. A whitespace-only line
+/// counts only when a quote range strictly spans its start. A line inside a
+/// fenced code block is code, not quote, even when it starts with `>` —
+/// which is why this asks the renderer instead of the first byte.
 fn pulldown_quoted(text: &str) -> Vec<bool> {
     let mut ranges = Vec::new();
     for (ev, r) in Parser::new_ext(text, Options::all()).into_offset_iter() {
@@ -139,6 +141,9 @@ fn quoted_fences_agree_with_pulldown_cmark_outside_the_quote() {
         ("```\n> ```\nstill code\n```\nprose\n", 0),
         ("> ~~~\n> ```\n> ~~~\n```\ncode\n", 3),
         ("  > ```\n  > x\nafter\n", 2),
+        // Whitespace-only lines: one ends the quote, one sits in a fence.
+        ("> ```\n> x\n   \n```\n  \ncode\n```\nprose\n", 2),
+        ("```\n \t \n> ```\n```\n\t\nprose\n", 0),
     ];
     for (s, want_quoted) in corpus {
         let (ours, theirs, quoted) = (ours(s), pulldown(s), pulldown_quoted(s));
