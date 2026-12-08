@@ -89,6 +89,14 @@ fn agrees_with_pulldown_cmark() {
         "``` a`b\nnot a fence\n",
         "```\nunclosed\n\nstill code\n",
         "a\n```\nb\n```\nc\n~~~\nd\n~~~\ne\n",
+        // Only space and tab indent: after VT, FF or U+00A0 a marker run is
+        // text, never a fence (#2761 review).
+        "\x0b```\ncode\n```\n",
+        "\x0c~~~\ncode\n~~~\n",
+        "\u{a0}```\ncode\n```\n",
+        "```\ncode\n\x0b```\nstill code\n```\n",
+        "```\ncode\n```\x0b\nstill code?\n```\n",
+        "```\ncode\n``` \t\nprose\n",
     ];
     for s in corpus {
         assert_eq!(ours(s), pulldown(s), "fence lines differ for:\n{s}");

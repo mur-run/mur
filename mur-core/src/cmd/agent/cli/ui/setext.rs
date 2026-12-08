@@ -1,0 +1,421 @@
+//! Setext headings in a still-streaming reply (#2749).
+//!
+//! A Setext heading is only known to be one when the line AFTER its text
+//! arrives: `Title` followed by `=====` (or `-----`) is a heading, followed
+//! by anything else it is a paragraph line. Committed raw to scrollback
+//! before that, the text sat there as prose and its underline landed raw
+//! behind it — `===` as text, `---` as a thematic break.
+//!
+//! An underline turns the whole paragraph above it into the heading, so a
+//! raw commit never carries any line of a paragraph that has not ended yet,
+//! and a heading, once its underline completes, is committed whole and
+//! rendered — the same rule as the pipe-table holdback in `stream_body`.
+//! The cost: a paragraph with no blank line in it stays in the band until it
+//! ends, as an open table does.
+//!
+//! The scan is deliberately conservative: a line counts as paragraph text
+//! only when nothing about it could open another block (list item, quote,
+//! table header or row, HTML block, thematic break, indented code). Missing a
+//! heading costs only the old raw rendering; inventing one would cut a block
+//! in two.
+
+use super::fence::FenceState;
+use super::stream_body::is_atx_heading;
+
+/// What one line of a reply is, as far as Setext headings care.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// A line of an open paragraph that an underline could turn into a
+    /// heading.
+    Text,
+    /// The underline that closes the paragraph above it as a heading.
+    Underline,
+    /// Anything else: blank, fence, heading, list, quote, table, code.
+    Other,
+}
+
+/// Indentation, and the only gaps a thematic break allows: CommonMark
+/// indents with space and tab (§2.1, pulldown-cmark's `scan_hrule`). A
+/// leading VT or FF is not indent, so the line it opens is text (#2761
+/// review: `title` / `<VT>***` / `===` is a heading).
+const MD_INDENT: [char; 2] = [' ', '\t'];
+
+/// What a blank line holds: indent and the line ending. A line of VT or FF
+/// is paragraph text to the renderer, not a blank line.
+const MD_BLANK: [char; 4] = [' ', '\t', '\n', '\r'];
+
+/// Trailing whitespace the renderer skips after an underline or a table
+/// cell (pulldown-cmark's own `is_ascii_whitespace`, `\t..=\r` and space,
+/// which unlike Rust's has VT): [`MD_BLANK`] plus VT and FF. Never Unicode
+/// spaces such as U+00A0, which to the renderer are text — a line of them
+/// is not blank and a `|` before one still splits a table row.
+const MD_SPACE: [char; 6] = [' ', '\t', '\n', '\x0b', '\x0c', '\r'];
+
+/// `s` without its indent ([`MD_INDENT`]) or trailing [`MD_SPACE`].
+fn md_trim(s: &str) -> &str {
+    s.trim_start_matches(MD_INDENT).trim_end_matches(MD_SPACE)
+}
+
+/// Whether `line` is blank to the renderer: only [`MD_BLANK`].
+fn is_blank(line: &str) -> bool {
+    line.trim_matches(MD_BLANK).is_empty()
+}
+
+/// Whether `line` is a Setext underline (CommonMark §4.3): up to three
+/// spaces of indent, a run of only `=` or only `-`, then optional trailing
+/// whitespace. Only meaningful directly under a paragraph line.
+fn is_underline(line: &str) -> bool {
+    let indent = line.bytes().take_while(|&b| b == b' ').count();
+    if indent > 3 {
+        return false;
+    }
+    let t = &line[indent..];
+    let Some(c) = t.bytes().next().filter(|&b| b == b'=' || b == b'-') else {
+        return false;
+    };
+    let run = t.bytes().take_while(|&b| b == c).count();
+    md_trim(&t[run..]).is_empty()
+}
+
+/// Whether `line` is a thematic break (CommonMark §4.1): three or more of
+/// one of `-`, `*`, `_`, spaces allowed between, up to three spaces of indent.
+fn is_thematic_break(line: &str) -> bool {
+    let indent = line.bytes().take_while(|&b| b == b' ').count();
+    let t = line.trim_matches(MD_BLANK);
+    let Some(first) = t.bytes().next().filter(|b| matches!(b, b'-' | b'*' | b'_')) else {
+        return false;
+    };
+    indent <= 3
+        && t.bytes().all(|b| b == first || b == b' ' || b == b'\t')
+        && t.bytes().filter(|&b| b == first).count() >= 3
+}
+
+/// Tag names that open an HTML block of type 1 (raw text: no blank line
+/// ends it) — CommonMark §4.6.
+const HTML_RAW_TAGS: &[&str] = &["pre", "script", "style", "textarea"];
+
+/// Tag names that open an HTML block of type 6, which may interrupt a
+/// paragraph — CommonMark §4.6. Space-separated.
+const HTML_BLOCK_TAGS: &str = "\
+    address article aside base basefont blockquote body caption center \
+    col colgroup dd details dialog dir div dl dt fieldset figcaption \
+    figure footer form frame frameset h1 h2 h3 h4 h5 h6 head header hr \
+    html iframe legend li link main menu menuitem nav noframes ol \
+    optgroup option p param search section summary table tbody td tfoot \
+    th thead title tr track ul";
+
+/// Whether `t` (a line, indent and trailing whitespace already trimmed)
+/// opens an HTML block (CommonMark §4.6). Types 1–6 are matched exactly;
+/// type 7 (any single complete tag on its line, which cannot interrupt a
+/// paragraph) by a superset: a tag name and a line ending in `>`. Erring
+/// that way only misses a heading. `<https://…>` (an autolink) and
+/// `<b>x</b> y` (inline HTML) are paragraph text.
+fn is_html_start(t: &str, in_para: bool) -> bool {
+    let Some(r) = t.strip_prefix('<') else {
+        return false;
+    };
+    if r.starts_with("!--") || r.starts_with('?') || r.starts_with("![CDATA[") {
+        return true;
+    }
+    if r.strip_prefix('!')
+        .and_then(|d| d.bytes().next())
+        .is_some_and(|b| b.is_ascii_alphabetic())
+    {
+        return true;
+    }
+    let closing = r.starts_with('/');
+    let r = r.strip_prefix('/').unwrap_or(r);
+    if !r.bytes().next().is_some_and(|b| b.is_ascii_alphabetic()) {
+        return false;
+    }
+    let len = r
+        .bytes()
+        .take_while(|b| b.is_ascii_alphanumeric() || *b == b'-')
+        .count();
+    let after = &r[len..];
+    if !(after.is_empty() || after.starts_with([' ', '\t', '>']) || after.starts_with("/>")) {
+        return false;
+    }
+    let name = r[..len].to_ascii_lowercase();
+    (!closing && HTML_RAW_TAGS.contains(&name.as_str()))
+        || HTML_BLOCK_TAGS.split_ascii_whitespace().any(|b| b == name)
+        || (!in_para && t.ends_with('>'))
+}
+
+/// Cells in a table header as the renderer counts them (pulldown-cmark's
+/// `count_header_cols`): a `|` right after a `\` never splits, however many
+/// backslashes run before it, and a leading or trailing `|` closes no cell.
+/// `None` when no `|` splits the line: it cannot head a table.
+fn header_cells(line: &str) -> Option<usize> {
+    let t = md_trim(line);
+    let b = t.as_bytes();
+    let pipes: Vec<usize> = (0..b.len())
+        .filter(|&i| b[i] == b'|' && (i == 0 || b[i - 1] != b'\\'))
+        .collect();
+    let (&first, &last) = (pipes.first()?, pipes.last()?);
+    Some(pipes.len() + 1 - usize::from(first == 0) - usize::from(last + 1 == t.len()))
+}
+
+/// Cells in a table delimiter row as the renderer scans it (pulldown-cmark's
+/// `scan_table_head`): up to three spaces of indent, then only space, `:`,
+/// `-` and `|`, with a `-` in every cell a `|` closes, at least one `|` and
+/// one `-`. A bare `---` has no `|` and stays an underline or a break.
+fn delimiter_cells(line: &str) -> Option<usize> {
+    let body = line.trim_end_matches(['\n', '\r']);
+    let indent = body.bytes().take_while(|&b| b == b' ').count();
+    if indent > 3 {
+        return None;
+    }
+    let t = &body[indent..];
+    let mut pipe = t.starts_with('|');
+    let t = t.strip_prefix('|').unwrap_or(t);
+    let (mut cells, mut hyphen, mut hyphen_in_cell, mut open) = (0, false, false, false);
+    for b in t.bytes() {
+        match b {
+            b' ' => {}
+            b':' => open = true,
+            b'-' => (open, hyphen, hyphen_in_cell) = (true, true, true),
+            b'|' if hyphen_in_cell => {
+                (cells, pipe, hyphen_in_cell, open) = (cells + 1, true, false, false);
+            }
+            _ => return None,
+        }
+    }
+    (pipe && hyphen).then_some(cells + usize::from(open))
+}
+
+/// Whether `line` is a table delimiter row under `header`, as the renderer
+/// decides (#2761 reviews): the header is a paragraph's first line or opens
+/// with `|` (only then may a table start there), and both rows have the
+/// same number of cells. Anything else is paragraph text.
+fn is_delimiter_row(line: &str, header: &str, header_first: bool) -> bool {
+    (header_first || header.trim_start_matches(MD_INDENT).starts_with('|'))
+        && header_cells(header).is_some_and(|h| delimiter_cells(line) == Some(h))
+}
+
+/// Whether `line` can only be paragraph text: it opens no other block.
+/// `in_para` decides indented lines — inside a paragraph they continue it,
+/// outside one they are indented code.
+fn is_text(line: &str, in_para: bool) -> bool {
+    let indent = line.bytes().take_while(|&b| b == b' ').count();
+    if indent > 3 && !in_para {
+        return false;
+    }
+    let t = md_trim(line);
+    let Some(first) = t.bytes().next() else {
+        // Only VT or FF left (`classify` took blank lines): the renderer
+        // reads that as a continuation line inside a paragraph (#2761
+        // review: `a` / `<VT>` / `===` is a heading).
+        return in_para && !is_blank(line);
+    };
+    // A `|` line is text until a delimiter row turns it into a table header
+    // (see `classify`); a `<` line only when it opens no HTML block.
+    if matches!(first, b'>' | b'\t') || is_html_start(t, in_para) {
+        return false;
+    }
+    // Inside a paragraph a list item only starts a list when it is not empty
+    // and, if ordered, starts at 1 (CommonMark §5.2); otherwise the line
+    // continues the paragraph (#2761 review: `first` / `2. item` / `===`).
+    // Bullet list item: a marker followed by whitespace or nothing.
+    if matches!(first, b'-' | b'*' | b'+')
+        && t[1..]
+            .bytes()
+            .next()
+            .is_none_or(|b| b == b' ' || b == b'\t')
+        && !(in_para && t.len() == 1)
+    {
+        return false;
+    }
+    if is_thematic_break(line) {
+        return false;
+    }
+    // Ordered list item: 1–9 digits, `.` or `)`, then whitespace or nothing.
+    let digits = t.bytes().take_while(u8::is_ascii_digit).count();
+    let ordered_item = (1..=9).contains(&digits)
+        && matches!(t.as_bytes().get(digits), Some(b'.' | b')'))
+        && t[digits + 1..]
+            .bytes()
+            .next()
+            .is_none_or(|b| b == b' ' || b == b'\t');
+    // `01.` parses to 1 too; a value that does not parse is taken as a list.
+    let interrupts = t[..digits].parse::<u32>().is_ok_and(|n| n == 1) && t.len() > digits + 1;
+    !(ordered_item && (!in_para || interrupts))
+}
+
+/// Every line of `text` with its start offset and [`Kind`].
+fn classify(text: &str) -> Vec<(usize, &str, Kind)> {
+    let mut out: Vec<(usize, &str, Kind)> = Vec::new();
+    let mut fence = FenceState::default();
+    // A paragraph of text lines is open (an underline would close it).
+    let mut in_para = false;
+    // Text lines in the open paragraph so far.
+    let mut para_lines = 0usize;
+    // The current block holds something other than text (a list, a quote, a
+    // table), so nothing in it may become a heading until a blank line.
+    let mut tainted = false;
+    let mut at = 0usize;
+    for line in text.split_inclusive('\n') {
+        let kind = if fence.step(line) || fence.inside() {
+            in_para = false;
+            tainted = false;
+            Kind::Other
+        } else if in_para && is_underline(line) {
+            in_para = false;
+            Kind::Underline
+        } else if in_para
+            && let Some(&(_, header, _)) = out.last()
+            && is_delimiter_row(line, header, para_lines == 1)
+        {
+            // A table: the line above was its header, not paragraph text,
+            // and nothing in the table may become a heading (#2761 review).
+            if in_para && let Some(prev) = out.last_mut() {
+                prev.2 = Kind::Other;
+            }
+            in_para = false;
+            tainted = true;
+            Kind::Other
+        } else if is_blank(line)
+            // Outside a paragraph a line of VT or FF opens nothing: blank.
+            || (!in_para && md_trim(line).is_empty())
+            || is_atx_heading(line) || is_thematic_break(line)
+        {
+            // A thematic break, like a heading, is a whole block on one line.
+            in_para = false;
+            tainted = false;
+            Kind::Other
+        } else if !tainted && is_text(line, in_para) {
+            para_lines = if in_para { para_lines + 1 } else { 1 };
+            in_para = true;
+            Kind::Text
+        } else {
+            in_para = false;
+            tainted = true;
+            Kind::Other
+        };
+        out.push((at, line, kind));
+        at += line.len();
+    }
+    out
+}
+
+/// One Setext heading in a reply's source, as byte offsets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Setext {
+    /// Start of the heading's first text line (a heading may span several).
+    pub start: usize,
+    /// Start of the underline.
+    pub underline: usize,
+    /// One past the underline.
+    pub end: usize,
+    /// Whether the underline is newline-terminated. One still arriving
+    /// could yet grow into text (`==x`), so nothing may be committed past it.
+    pub complete: bool,
+}
+
+/// Every Setext heading in `text` whose underline has started arriving.
+pub(super) fn headings(text: &str) -> Vec<Setext> {
+    let lines = classify(text);
+    let mut out = Vec::new();
+    for (i, &(at, line, kind)) in lines.iter().enumerate() {
+        if kind != Kind::Underline {
+            continue;
+        }
+        // An underline only follows text, so `i >= 1`; walk up the paragraph.
+        let mut j = i - 1;
+        while j > 0 && lines[j - 1].2 == Kind::Text {
+            j -= 1;
+        }
+        out.push(Setext {
+            start: lines[j].0,
+            underline: at,
+            end: at + line.len(),
+            complete: line.ends_with('\n'),
+        });
+    }
+    out
+}
+
+/// Offsets where a complete Setext heading opens or ends. Both are clean
+/// commit points: the text above the heading's first line always ended a
+/// block (blank line, fence, heading, or the start of the reply), and the
+/// line after its underline always starts one.
+pub(super) fn cuts(text: &str) -> impl Iterator<Item = usize> {
+    headings(text)
+        .into_iter()
+        .filter(|h| h.complete)
+        .flat_map(|h| [h.start, h.end])
+}
+
+/// Whether `rest` opens with a Setext heading, and that heading.
+pub(super) fn leading(rest: &str) -> Option<Setext> {
+    headings(rest).into_iter().find(|h| h.start == 0)
+}
+
+/// Whether `at` is a clean commit point because of a complete Setext
+/// heading: its start, its end, or the start of any of its text lines.
+/// Rendered from a text line on, the rest of the heading is still a heading
+/// — what a raw commit that stopped above the underline needs, so the rest
+/// goes up styled rather than latched raw. The underline's own start is
+/// never one: alone, `===` is a paragraph.
+pub(super) fn is_cut(text: &str, at: usize) -> bool {
+    headings(text)
+        .into_iter()
+        .any(|h| h.complete && h.start <= at && at <= h.end && at != h.underline)
+}
+
+/// `end` of a raw commit starting at `from`, pulled back so it never carries
+/// any line of a paragraph that is, or could still become, a Setext heading.
+/// An underline turns the WHOLE paragraph above it into the heading, so a
+/// line of it already committed raw would stay prose in scrollback.
+///
+/// It stops above the paragraph (or at `from`, if the paragraph began in an
+/// earlier commit) when the commit's last line is paragraph text and the
+/// paragraph is undecided — the line after its text has not completed — or
+/// is decided a heading. Once that line completes as anything else the
+/// paragraph is prose and commits as before; a heading goes up whole and
+/// rendered (`leading`). So a paragraph stays in the band until it ends.
+pub(super) fn raw_end(text: &str, from: usize, end: usize) -> usize {
+    let lines = classify(text);
+    // First line of the paragraph holding text line `i`.
+    let para_start = |i: usize| {
+        let mut s = i;
+        while s > 0 && lines[s - 1].2 == Kind::Text {
+            s -= 1;
+        }
+        lines[s].0
+    };
+    let mut end = end;
+    // A commit carrying an underline stops above its whole paragraph.
+    if let Some(u) = lines
+        .iter()
+        .position(|&(at, _, k)| k == Kind::Underline && at >= from && at < end)
+    {
+        end = para_start(u - 1).clamp(from, end);
+    }
+    let Some(i) = lines.iter().position(|&(at, l, _)| at + l.len() == end) else {
+        return end;
+    };
+    if lines[i].2 != Kind::Text {
+        return end;
+    }
+    // Past the paragraph's complete text lines: the line that decides it.
+    let mut next = i + 1;
+    while lines
+        .get(next)
+        .is_some_and(|&(_, l, k)| k == Kind::Text && l.ends_with('\n'))
+    {
+        next += 1;
+    }
+    let prose = lines
+        .get(next)
+        .is_some_and(|&(_, l, k)| l.ends_with('\n') && k != Kind::Underline);
+    if prose {
+        end
+    } else {
+        para_start(i).clamp(from, end)
+    }
+}
+
+#[cfg(test)]
+#[path = "setext_tests.rs"]
+mod tests;

@@ -22,7 +22,7 @@ use super::message::{indent_wrapped, raw_body_lines};
 /// indent, a run of 1–6 `#`, then whitespace or the end of the line. Anything
 /// else — `#hashtag`, `#123`, `####### seven` — is ordinary text, and inside a
 /// table GFM reads it as one more row rather than an interruption.
-fn is_atx_heading(line: &str) -> bool {
+pub(super) fn is_atx_heading(line: &str) -> bool {
     let indent = line.bytes().take_while(|&b| b == b' ').count();
     if indent > 3 {
         return false;
@@ -166,12 +166,16 @@ pub(super) fn table_spans(text: &str) -> Vec<TableSpan> {
     out
 }
 
-/// Offsets where a table opens or (once closed) hands over to the next block.
+/// Offsets where a table opens or (once closed) hands over to the next block,
+/// and where a complete Setext heading opens or ends (see `setext::cuts`).
 fn table_cuts(text: &str) -> impl Iterator<Item = usize> {
-    table_spans(text).into_iter().flat_map(|t| {
-        let end = t.closed.then_some(t.end);
-        std::iter::once(t.start).chain(end)
-    })
+    table_spans(text)
+        .into_iter()
+        .flat_map(|t| {
+            let end = t.closed.then_some(t.end);
+            std::iter::once(t.start).chain(end)
+        })
+        .chain(super::setext::cuts(text))
 }
 
 /// Byte offset of the next place in `text`, strictly past `from`, where a
@@ -193,7 +197,9 @@ pub(super) fn next_cut_after(text: &str, from: usize) -> Option<usize> {
 
 /// Whether `at` is a clean commit point (see [`next_cut_after`]).
 pub(super) fn is_cut(text: &str, at: usize) -> bool {
-    is_block_boundary(text, at) || table_cuts(text).any(|c| c == at)
+    is_block_boundary(text, at)
+        || table_cuts(text).any(|c| c == at)
+        || super::setext::is_cut(text, at)
 }
 
 /// `end` pulled back to the start of its last line when that line could still
