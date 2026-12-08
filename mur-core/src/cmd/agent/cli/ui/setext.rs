@@ -115,39 +115,55 @@ fn is_html_start(t: &str, in_para: bool) -> bool {
         || (!in_para && t.ends_with('>'))
 }
 
-/// Cells in a GFM table row: one leading and one trailing `|` dropped, the
-/// rest split on `|`. With `escapes`, a `\|` does not split.
-fn cell_count(line: &str, escapes: bool) -> usize {
+/// Cells in a table header as the renderer counts them (pulldown-cmark's
+/// `count_header_cols`): a `|` right after a `\` never splits, however many
+/// backslashes run before it, and a leading or trailing `|` closes no cell.
+/// `None` when no `|` splits the line: it cannot head a table.
+fn header_cells(line: &str) -> Option<usize> {
     let t = line.trim();
-    let t = t.strip_prefix('|').unwrap_or(t);
-    let bytes = t.as_bytes();
-    let mut pipes = Vec::new();
-    for (i, &b) in bytes.iter().enumerate() {
-        if b == b'|' && !(escapes && i > 0 && bytes[i - 1] == b'\\') {
-            pipes.push(i);
-        }
-    }
-    if pipes.last().is_some_and(|&p| p + 1 == t.len()) {
-        pipes.pop();
-    }
-    pipes.len() + 1
+    let b = t.as_bytes();
+    let pipes: Vec<usize> = (0..b.len())
+        .filter(|&i| b[i] == b'|' && (i == 0 || b[i - 1] != b'\\'))
+        .collect();
+    let (&first, &last) = (pipes.first()?, pipes.last()?);
+    Some(pipes.len() + 1 - usize::from(first == 0) - usize::from(last + 1 == t.len()))
 }
 
-/// Whether `line` is a GFM table delimiter row (`--- | :-:`) under `header`:
-/// only `|`, `:`, `-` and whitespace, at least one `|` and one `-`, and as
-/// many cells as the header. A bare `---` has no `|` and stays an underline
-/// or a thematic break. The shape check is wider than GFM's and the header
-/// counts both with and without `\|` escapes, so this errs towards a table,
-/// which only misses a heading. Without a matching header the line is not a
-/// table (#2761 review: `| -` above `===` is a heading).
-fn is_delimiter_row(line: &str, header: &str) -> bool {
-    let t = line.trim();
-    let shape = t.contains('|')
-        && t.contains('-')
-        && t.bytes()
-            .all(|b| matches!(b, b'|' | b':' | b'-' | b' ' | b'\t'));
-    let cells = cell_count(t, false);
-    shape && (cell_count(header, true) == cells || cell_count(header, false) == cells)
+/// Cells in a table delimiter row as the renderer scans it (pulldown-cmark's
+/// `scan_table_head`): up to three spaces of indent, then only space, `:`,
+/// `-` and `|`, with a `-` in every cell a `|` closes, at least one `|` and
+/// one `-`. A bare `---` has no `|` and stays an underline or a break.
+fn delimiter_cells(line: &str) -> Option<usize> {
+    let body = line.trim_end_matches(['\n', '\r']);
+    let indent = body.bytes().take_while(|&b| b == b' ').count();
+    if indent > 3 {
+        return None;
+    }
+    let t = &body[indent..];
+    let mut pipe = t.starts_with('|');
+    let t = t.strip_prefix('|').unwrap_or(t);
+    let (mut cells, mut hyphen, mut hyphen_in_cell, mut open) = (0, false, false, false);
+    for b in t.bytes() {
+        match b {
+            b' ' => {}
+            b':' => open = true,
+            b'-' => (open, hyphen, hyphen_in_cell) = (true, true, true),
+            b'|' if hyphen_in_cell => {
+                (cells, pipe, hyphen_in_cell, open) = (cells + 1, true, false, false);
+            }
+            _ => return None,
+        }
+    }
+    (pipe && hyphen).then_some(cells + usize::from(open))
+}
+
+/// Whether `line` is a table delimiter row under `header`, as the renderer
+/// decides (#2761 reviews): the header is a paragraph's first line or opens
+/// with `|` (only then may a table start there), and both rows have the
+/// same number of cells. Anything else is paragraph text.
+fn is_delimiter_row(line: &str, header: &str, header_first: bool) -> bool {
+    (header_first || header.trim_start().starts_with('|'))
+        && header_cells(header).is_some_and(|h| delimiter_cells(line) == Some(h))
 }
 
 /// Whether `line` can only be paragraph text: it opens no other block.
@@ -202,6 +218,8 @@ fn classify(text: &str) -> Vec<(usize, &str, Kind)> {
     let mut fence = FenceState::default();
     // A paragraph of text lines is open (an underline would close it).
     let mut in_para = false;
+    // Text lines in the open paragraph so far.
+    let mut para_lines = 0usize;
     // The current block holds something other than text (a list, a quote, a
     // table), so nothing in it may become a heading until a blank line.
     let mut tainted = false;
@@ -216,7 +234,7 @@ fn classify(text: &str) -> Vec<(usize, &str, Kind)> {
             Kind::Underline
         } else if in_para
             && let Some(&(_, header, _)) = out.last()
-            && is_delimiter_row(line, header)
+            && is_delimiter_row(line, header, para_lines == 1)
         {
             // A table: the line above was its header, not paragraph text,
             // and nothing in the table may become a heading (#2761 review).
@@ -232,6 +250,7 @@ fn classify(text: &str) -> Vec<(usize, &str, Kind)> {
             tainted = false;
             Kind::Other
         } else if !tainted && is_text(line, in_para) {
+            para_lines = if in_para { para_lines + 1 } else { 1 };
             in_para = true;
             Kind::Text
         } else {

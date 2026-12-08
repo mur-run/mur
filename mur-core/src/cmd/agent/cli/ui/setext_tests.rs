@@ -265,3 +265,52 @@ fn review_b_list_markers_that_cannot_interrupt_continue_the_paragraph() {
     let s = format!("{head}first\n2. item\n");
     assert_eq!(raw_end(&s, 0, s.len()), head.len(), "{s:?}");
 }
+
+// ---- Third review on #2761: reproductions ----
+// The oracle is the renderer (pulldown-cmark's `scan_table_head` and its
+// header pipe count), not the GFM spec: where the two differ, the renderer
+// decides what is drawn.
+
+/// Finding A-1: a delimiter row is checked cell by cell. Every `|`-closed
+/// cell needs a `-`, and only space, `:`, `-` and `|` may appear.
+#[test]
+fn review3_a1_delimiter_rows_are_checked_cell_by_cell() {
+    for text in [
+        "a | b\n: | -\n===\n",
+        "a | b | c\n-||-\n===\n",
+        "a | b\n:-\t| -\n===\n",
+        // The renderer's own laxness: the last, unclosed cell needs no `-`.
+        "a | b\n- | :\n===\n",
+        "a | b\n--- | ---\n===\n",
+    ] {
+        assert_same_as_renderer(text);
+    }
+}
+
+/// Finding A-2: header cells are counted once, the renderer's way: a `|`
+/// right after a `\` never splits, and a header needs a `|` at all.
+#[test]
+fn review3_a2_header_cells_are_counted_once_with_escapes() {
+    for text in [
+        "a \\| b | c\n--- | --- | ---\n===\n",
+        "a \\\\| b | c\n--- | --- | ---\n===\n",
+        "abc\n-|\n===\n",
+        // Still a table: two cells either way.
+        "a \\| b | c\n--- | ---\n===\n",
+    ] {
+        assert_same_as_renderer(text);
+    }
+}
+
+/// Only a paragraph's first line, or a line opening with `|`, can be a
+/// table header; any other paragraph line just continues it.
+#[test]
+fn review3_a_only_a_first_or_pipe_line_heads_a_table() {
+    for text in [
+        "intro\na | b\n--- | ---\n===\n",
+        // Still a table: a `|` line interrupts the paragraph.
+        "intro\n| a | b\n| --- | ---\n===\n",
+    ] {
+        assert_same_as_renderer(text);
+    }
+}
