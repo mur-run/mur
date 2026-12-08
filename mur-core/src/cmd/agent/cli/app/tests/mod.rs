@@ -3,6 +3,7 @@
 mod awaiting_tests;
 mod esc_action_tests;
 mod fixture;
+mod fixture_probe;
 mod footer_state_tests;
 mod monitor_refresh_tests;
 mod open_items_notice_tests;
