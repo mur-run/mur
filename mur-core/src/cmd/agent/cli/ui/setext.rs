@@ -115,17 +115,39 @@ fn is_html_start(t: &str, in_para: bool) -> bool {
         || (!in_para && t.ends_with('>'))
 }
 
-/// Whether `line` could be a GFM table delimiter row (`--- | :-:`): only
-/// `|`, `:`, `-` and whitespace, with at least one `|` and one `-`. A bare
-/// `---` has no `|` and stays an underline or a thematic break. Wider than
-/// GFM (cell counts are not matched against the header); erring that way
-/// only misses a heading.
-fn is_delimiter_row(line: &str) -> bool {
+/// Cells in a GFM table row: one leading and one trailing `|` dropped, the
+/// rest split on `|`. With `escapes`, a `\|` does not split.
+fn cell_count(line: &str, escapes: bool) -> usize {
     let t = line.trim();
-    t.contains('|')
+    let t = t.strip_prefix('|').unwrap_or(t);
+    let bytes = t.as_bytes();
+    let mut pipes = Vec::new();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'|' && !(escapes && i > 0 && bytes[i - 1] == b'\\') {
+            pipes.push(i);
+        }
+    }
+    if pipes.last().is_some_and(|&p| p + 1 == t.len()) {
+        pipes.pop();
+    }
+    pipes.len() + 1
+}
+
+/// Whether `line` is a GFM table delimiter row (`--- | :-:`) under `header`:
+/// only `|`, `:`, `-` and whitespace, at least one `|` and one `-`, and as
+/// many cells as the header. A bare `---` has no `|` and stays an underline
+/// or a thematic break. The shape check is wider than GFM's and the header
+/// counts both with and without `\|` escapes, so this errs towards a table,
+/// which only misses a heading. Without a matching header the line is not a
+/// table (#2761 review: `| -` above `===` is a heading).
+fn is_delimiter_row(line: &str, header: &str) -> bool {
+    let t = line.trim();
+    let shape = t.contains('|')
         && t.contains('-')
         && t.bytes()
-            .all(|b| matches!(b, b'|' | b':' | b'-' | b' ' | b'\t'))
+            .all(|b| matches!(b, b'|' | b':' | b'-' | b' ' | b'\t'));
+    let cells = cell_count(t, false);
+    shape && (cell_count(header, true) == cells || cell_count(header, false) == cells)
 }
 
 /// Whether `line` can only be paragraph text: it opens no other block.
@@ -145,12 +167,16 @@ fn is_text(line: &str, in_para: bool) -> bool {
     if matches!(first, b'>' | b'\t') || is_html_start(t, in_para) {
         return false;
     }
+    // Inside a paragraph a list item only starts a list when it is not empty
+    // and, if ordered, starts at 1 (CommonMark §5.2); otherwise the line
+    // continues the paragraph (#2761 review: `first` / `2. item` / `===`).
     // Bullet list item: a marker followed by whitespace or nothing.
     if matches!(first, b'-' | b'*' | b'+')
         && t[1..]
             .bytes()
             .next()
             .is_none_or(|b| b == b' ' || b == b'\t')
+        && !(in_para && t.len() == 1)
     {
         return false;
     }
@@ -165,7 +191,9 @@ fn is_text(line: &str, in_para: bool) -> bool {
             .bytes()
             .next()
             .is_none_or(|b| b == b' ' || b == b'\t');
-    !ordered_item
+    // `01.` parses to 1 too; a value that does not parse is taken as a list.
+    let interrupts = t[..digits].parse::<u32>().is_ok_and(|n| n == 1) && t.len() > digits + 1;
+    !(ordered_item && (!in_para || interrupts))
 }
 
 /// Every line of `text` with its start offset and [`Kind`].
@@ -186,7 +214,10 @@ fn classify(text: &str) -> Vec<(usize, &str, Kind)> {
         } else if in_para && is_underline(line) {
             in_para = false;
             Kind::Underline
-        } else if is_delimiter_row(line) {
+        } else if in_para
+            && let Some(&(_, header, _)) = out.last()
+            && is_delimiter_row(line, header)
+        {
             // A table: the line above was its header, not paragraph text,
             // and nothing in the table may become a heading (#2761 review).
             if in_para && let Some(prev) = out.last_mut() {

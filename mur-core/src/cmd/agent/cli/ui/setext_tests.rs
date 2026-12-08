@@ -212,3 +212,56 @@ fn review3_a_multi_line_heading_is_held_whole() {
     let second = s.find("second").unwrap();
     assert_eq!(raw_end(&s, 0, second), head.len(), "{s:?}");
 }
+
+// ---- Second review on #2761: reproductions ----
+
+/// Headings found, as first-line indices, must match the renderer exactly.
+fn assert_same_as_renderer(text: &str) {
+    let ours: Vec<usize> = headings(text)
+        .iter()
+        .map(|h| line_of(text, h.start))
+        .collect();
+    assert_eq!(ours, renderer_setext_starts(text), "{text:?}");
+}
+
+/// Finding A: a delimiter-shaped line is a table only under a header with
+/// as many cells; otherwise it is paragraph text and can be a heading.
+#[test]
+fn review_a_delimiter_shape_without_matching_header_is_text() {
+    for text in [
+        "| -\n===\n",
+        "a | b\n| -\n===\n",
+        "a | b | c\n--- | ---\n===\n",
+        // Still tables: no heading.
+        "| a\n| -\n===\n",
+        "a | b\n--- | ---\nrow\n===\n",
+        "a \\| b | c\n--- | ---\n===\n",
+    ] {
+        assert_same_as_renderer(text);
+    }
+    let s = "intro\n\n| -\n";
+    assert_eq!(raw_end(s, 0, s.len()), "intro\n\n".len(), "{s:?}");
+}
+
+/// Finding B: inside a paragraph only a non-empty list item, ordered from 1,
+/// starts a list (CommonMark 5.2); any other marker continues the paragraph.
+#[test]
+fn review_b_list_markers_that_cannot_interrupt_continue_the_paragraph() {
+    for text in [
+        "first\n2. item\n===\n",
+        "first\n2) x\n===\n",
+        "first\n1.\n===\n",
+        "first\n*\n===\n",
+        "first\n+\n===\n",
+        "first\n- \n===\n",
+        // These do start a list: no heading.
+        "first\n1. item\n===\n",
+        "first\n- item\n===\n",
+        "2. item\n===\n",
+    ] {
+        assert_same_as_renderer(text);
+    }
+    let head = "intro\n\n";
+    let s = format!("{head}first\n2. item\n");
+    assert_eq!(raw_end(&s, 0, s.len()), head.len(), "{s:?}");
+}
