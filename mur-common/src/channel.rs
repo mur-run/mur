@@ -308,6 +308,117 @@ pub fn retract_refused_idempotency_key(target_seq: u64) -> String {
     format!("retract-refused:{target_seq}")
 }
 
+/// The stop word of a turn that failed, in its `turn ended:` marker.
+pub const TURN_STOP_FAILED: &str = "failed";
+/// The stop word of a turn that was cancelled, in its `turn ended:` marker.
+pub const TURN_STOP_CANCELLED: &str = "cancelled";
+/// What a failed or cancelled turn's marker tells the user to do next.
+pub const TURN_ENDED_CONTINUE: &str =
+    "the work above is kept; say `continue` to pick it up from here";
+
+/// #2712: `turn ended: <stop> — <remedy>`, the reply slot of a turn that did
+/// not complete. One builder for the runtime and murmur: a backgrounded
+/// turn's reply may be written by either under the same idempotency key, and
+/// the next turn only confirms it when the text matches the runtime's own.
+pub fn turn_ended_marker(stop: &str, remedy: Option<&str>) -> String {
+    match remedy {
+        Some(r) => format!("turn ended: {stop} — {r}"),
+        None => format!("turn ended: {stop}"),
+    }
+}
+
+/// The remedy of a failed turn; `error` is the task error's message.
+pub fn failed_turn_remedy(error: &str) -> String {
+    format!("{error} — {TURN_ENDED_CONTINUE}")
+}
+
+/// The remedy of a cancelled turn.
+pub fn cancelled_turn_remedy() -> String {
+    format!("{TURN_STOP_CANCELLED} — {TURN_ENDED_CONTINUE}")
+}
+
+/// The whole marker of a failed turn.
+pub fn failed_turn_marker(error: &str) -> String {
+    turn_ended_marker(TURN_STOP_FAILED, Some(&failed_turn_remedy(error)))
+}
+
+/// The whole marker of a cancelled turn.
+pub fn cancelled_turn_marker() -> String {
+    turn_ended_marker(TURN_STOP_CANCELLED, Some(&cancelled_turn_remedy()))
+}
+
+/// #2712: key inside an `Agent` `Message` payload marking a reply written
+/// for a turn that had been moved to the background — by the runtime, or by
+/// murmur in its stead, in the same shape. The value is the turn's end state in the
+/// `mur_job_status` vocabulary ([`BackgroundEnd`]). Additive: readers that do
+/// not know it see an ordinary agent message.
+pub const BACKGROUND_REPLY_PAYLOAD_KEY: &str = "background";
+
+/// How a backgrounded turn ended (`mur_job_status` vocabulary).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum BackgroundEnd {
+    Done,
+    Failed,
+    Stopped,
+    /// Written by a client that lost the turn's stream: its end is unknown,
+    /// and the runtime may still write the real reply after this note. Never
+    /// written by the runtime, which always knows how its turn ended.
+    Abandoned,
+}
+
+impl BackgroundEnd {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Done => "done",
+            Self::Failed => "failed",
+            Self::Stopped => "stopped",
+            Self::Abandoned => "abandoned",
+        }
+    }
+
+    /// `None` = not a runtime-written background reply.
+    pub fn from_payload(payload: &serde_json::Value) -> Option<Self> {
+        serde_json::from_value(payload.get(BACKGROUND_REPLY_PAYLOAD_KEY)?.clone()).ok()
+    }
+}
+
+/// #2712: key in the `turn/background` answer, `true` when the runtime will
+/// write the turn's reply into its channel itself. A runtime that predates
+/// this (it parks approvals but writes nothing) omits it, so a client reads
+/// absent as `false` and keeps the write.
+pub const TURN_BACKGROUND_WRITES_REPLY_KEY: &str = "writes_reply";
+
+/// The `idempotency_key` of the reply the runtime writes for backgrounded
+/// turn `task_id`, so a retried append is a no-op.
+pub fn background_reply_idempotency_key(task_id: &str) -> String {
+    format!("bg-reply:{task_id}")
+}
+
+/// #2748 review: the key of the note murmur leaves when it lost a
+/// backgrounded turn's stream and cannot know how the turn ended. Never the
+/// reply's key: the runtime may still be running the turn, and a marker under
+/// [`background_reply_idempotency_key`] would turn its real reply into a
+/// duplicate and drop it.
+pub fn background_lost_idempotency_key(task_id: &str) -> String {
+    format!("bg-lost:{task_id}")
+}
+
+/// The stop word of a backgrounded turn whose stream the client lost.
+pub const TURN_STOP_STREAM_LOST: &str = "stream lost";
+
+/// What murmur leaves in the channel for a backgrounded turn whose stream it
+/// lost: the outcome is unknown, and a reply the agent still writes lands
+/// after it.
+pub fn stream_lost_marker(cause: &str) -> String {
+    turn_ended_marker(
+        TURN_STOP_STREAM_LOST,
+        Some(&format!(
+            "{cause} — if the agent still finishes this turn, its reply lands below"
+        )),
+    )
+}
+
 /// One append-only line in `~/.mur/channels/<id>/events.jsonl`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChannelEvent {

@@ -26,7 +26,9 @@ pub const QUIT_JOBS_WINDOW: Duration = Duration::from_secs(3);
 /// It never kills anything itself; the teardown after the loop does.
 pub(super) fn quit_needs_confirm(app: &mut App) -> bool {
     let n = app.jobs.len();
-    if n == 0 {
+    // #2712: a background turn whose reply only this murmur can save.
+    let held = app.bg_turns.held_here();
+    if n == 0 && held == 0 {
         return false;
     }
     if app
@@ -37,10 +39,22 @@ pub(super) fn quit_needs_confirm(app: &mut App) -> bool {
         return false;
     }
     app.jobs_quit_armed_at = Some(Instant::now());
-    let (s, them) = if n == 1 { ("", "it") } else { ("s", "them") };
-    app.push_system(format!(
-        "{n} job{s} running — quit kills {them}; quit again to confirm"
-    ));
+    let mut what = Vec::new();
+    if n > 0 {
+        let (s, them) = if n == 1 { ("", "it") } else { ("s", "them") };
+        what.push(format!("{n} job{s} running — quit kills {them}"));
+    }
+    if held > 0 {
+        let (s, its) = if held == 1 {
+            ("", "its")
+        } else {
+            ("s", "their")
+        };
+        what.push(format!(
+            "{held} background turn{s} — quit loses {its} reply"
+        ));
+    }
+    app.push_system(format!("{}; quit again to confirm", what.join("; ")));
     true
 }
 
@@ -294,8 +308,14 @@ pub(super) fn finish_job(
     // The spool file stays: `/jobs N` reads it until murmur exits.
 }
 
-/// `/jobs`: one row per running job, then a pointer to finished ones.
+/// `/jobs`: one row per running job, then one per background turn
+/// (`bg_turn::list_lines`), then a pointer to finished jobs.
 pub(super) fn list_text(app: &App, now: Instant) -> String {
+    list_text_with(app, &[], now)
+}
+
+/// [`list_text`] with the background-turn rows already built.
+pub(super) fn list_text_with(app: &App, turns: &[String], now: Instant) -> String {
     let mut lines: Vec<String> = app
         .jobs
         .iter()
@@ -304,6 +324,7 @@ pub(super) fn list_text(app: &App, now: Instant) -> String {
             format!("{head} {} {elapsed}", j.cmd)
         })
         .collect();
+    lines.extend(turns.iter().cloned());
     if lines.is_empty() {
         lines.push("no background jobs".into());
     }

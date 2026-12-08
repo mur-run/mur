@@ -22,6 +22,7 @@ pub(super) fn cancel_in_flight(app: &mut App, tx: &mpsc::Sender<StreamMsg>) {
         });
     }
     app.finish_partial();
+    super::bg_turn::after_front_turn(app);
 }
 
 /// Cancel any in-flight turn, then request TUI shutdown. Cancelling first lets

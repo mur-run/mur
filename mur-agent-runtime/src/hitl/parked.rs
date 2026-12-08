@@ -31,6 +31,11 @@ pub struct ParkedCall {
     pub label: String,
     pub parked_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
+    /// #2712: the conversation channel of the turn that asked, so a client
+    /// can mark that channel as waiting on a human. `None` for a call that
+    /// belongs to no channel turn (headless sends, the SSH gate).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_id: Option<String>,
 }
 
 #[derive(Default)]
@@ -45,6 +50,20 @@ struct Inner {
     /// Woken whenever a turn is moved to the background, so a wait already
     /// in progress can notice and stop counting down.
     background_signal: Arc<tokio::sync::Notify>,
+    /// #2712: turns whose reply the runtime writes to the channel itself.
+    /// Set on the first move to the background and kept when the turn is
+    /// brought back: the client that started it has stopped tracking it, so
+    /// handing the write back would lose the reply. Cleared with the turn.
+    reply_owned: HashSet<String>,
+    /// #2712: turns past the point where the runtime decides who writes the
+    /// reply. A move to the background after it is refused, or the reply
+    /// would be nobody's: the runtime already passed on it and the client
+    /// has stopped tracking the turn.
+    settled: HashSet<String>,
+    /// #2712: turns that belong to a channel conversation, noted before the
+    /// turn can be moved. Only these have a channel to write a reply into;
+    /// for any other the client keeps the write. Cleared with the turn.
+    with_channel: HashSet<String>,
 }
 
 /// Shared by the runner (which parks) and the `hitl/pending` handler (which
@@ -92,14 +111,40 @@ impl Parking {
     /// parked wait by `BatchGate::ask`, which listens on
     /// [`Self::background_signal`]. Bringing a turn back does not shorten a
     /// wait that is already parked.
-    pub fn set_background(&self, task_id: &str, background: bool) {
+    ///
+    /// Returns `None`, changing nothing, when a move to the background comes
+    /// after the turn was [settled](Self::settle_reply). Otherwise
+    /// `Some(has_channel)`: whether [`Self::note_channel`] was called for the
+    /// turn, read under the same lock as the flag write, so a turn closing
+    /// in between cannot turn a write the runtime owns into a `false`.
+    pub fn set_background(&self, task_id: &str, background: bool) -> Option<bool> {
         let mut g = self.lock();
         if background {
+            if g.settled.contains(task_id) {
+                return None;
+            }
             g.background.insert(task_id.to_string());
+            g.reply_owned.insert(task_id.to_string());
             g.background_signal.notify_waiters();
         } else {
             g.background.remove(task_id);
         }
+        Some(g.with_channel.contains(task_id))
+    }
+
+    /// #2712: the turn is ending; decide, once and atomically with
+    /// [`Self::set_background`], whether its reply is the runtime's to write.
+    ///
+    /// Recorded only for a turn noted by [`Self::note_channel`]: that is the
+    /// only kind [`Self::close_window`] later clears, and the only kind a
+    /// client can move to the background. A channel turn run without a
+    /// stream would otherwise stay in `settled` for the runtime's lifetime.
+    pub fn settle_reply(&self, task_id: &str) -> bool {
+        let mut g = self.lock();
+        if g.with_channel.contains(task_id) {
+            g.settled.insert(task_id.to_string());
+        }
+        g.reply_owned.contains(task_id)
     }
 
     /// Fires on every move to the background. Register the `notified()`
@@ -107,6 +152,19 @@ impl Parking {
     /// is missed.
     pub fn background_signal(&self) -> Arc<tokio::sync::Notify> {
         self.lock().background_signal.clone()
+    }
+
+    /// #2712: this turn belongs to a channel conversation. Noted before the
+    /// turn is registered, so no move to the background can precede it.
+    /// Read back by [`Self::set_background`].
+    pub fn note_channel(&self, task_id: &str) {
+        self.lock().with_channel.insert(task_id.to_string());
+    }
+
+    /// #2712: whether this turn's reply is the runtime's to write to its
+    /// channel (it was moved to the background at some point).
+    pub fn owns_reply(&self, task_id: &str) -> bool {
+        self.lock().reply_owned.contains(task_id)
     }
 
     /// Whether an undecided call of this turn must park for a human.
@@ -119,6 +177,9 @@ impl Parking {
         let mut g = self.lock();
         g.windows.remove(task_id);
         g.background.remove(task_id);
+        g.reply_owned.remove(task_id);
+        g.settled.remove(task_id);
+        g.with_channel.remove(task_id);
         g.calls.retain(|_, c| c.task_id != task_id);
     }
 
@@ -151,6 +212,7 @@ mod tests {
             label: "bash: ls".into(),
             parked_at: now,
             expires_at: now,
+            channel_id: None,
         }
     }
 
@@ -196,6 +258,72 @@ mod tests {
         p.set_background("t1", true);
         p.close_window("t1");
         assert!(!p.is_background("t1"));
+    }
+
+    #[test]
+    fn the_reply_stays_the_runtimes_once_backgrounded() {
+        let p = Parking::default();
+        assert!(!p.owns_reply("t1"));
+        p.set_background("t1", true);
+        p.set_background("t1", false);
+        assert!(p.owns_reply("t1"), "bringing a turn back keeps the write");
+        p.close_window("t1");
+        assert!(!p.owns_reply("t1"));
+    }
+
+    #[test]
+    fn a_move_after_the_turn_settled_is_refused() {
+        let p = Parking::default();
+        p.note_channel("t1");
+        p.note_channel("t2");
+        assert!(
+            !p.settle_reply("t1"),
+            "never backgrounded: the client writes"
+        );
+        assert!(
+            p.set_background("t1", true).is_none(),
+            "too late to hand the write over"
+        );
+        assert!(!p.owns_reply("t1"));
+        assert!(p.set_background("t2", true).is_some());
+        assert!(
+            p.settle_reply("t2"),
+            "backgrounded first: the runtime writes"
+        );
+    }
+
+    /// #2748 review: a channel turn run without a stream never closes a
+    /// window, so settling it must leave nothing behind to accumulate.
+    #[test]
+    fn settling_an_unstreamed_turn_keeps_nothing() {
+        let p = Parking::default();
+        for i in 0..100 {
+            assert!(!p.settle_reply(&format!("t{i}")));
+        }
+        assert!(p.lock().settled.is_empty());
+        p.note_channel("s");
+        p.settle_reply("s");
+        p.close_window("s");
+        assert!(
+            p.lock().settled.is_empty(),
+            "a streamed turn is cleared on close"
+        );
+    }
+
+    /// #2748 review: the channel answer comes from the move itself, so it
+    /// cannot be read after the turn closed and forgot it.
+    #[test]
+    fn the_move_reports_the_channel_noted_before_it() {
+        let p = Parking::default();
+        p.note_channel("t1");
+        assert_eq!(p.set_background("t1", true), Some(true));
+        assert_eq!(p.set_background("t2", true), Some(false));
+        p.close_window("t1");
+        assert_eq!(
+            p.set_background("t1", true),
+            Some(false),
+            "closing forgets the channel"
+        );
     }
 
     #[test]

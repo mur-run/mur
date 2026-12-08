@@ -151,6 +151,27 @@ impl Session {
         task_id: Option<&str>,
         suggested: &[super::suggest::Suggestion],
     ) -> Result<u64> {
+        self.append_keyed(
+            role,
+            text,
+            AppendExtras {
+                task_id,
+                suggested,
+                ..AppendExtras::default()
+            },
+        )
+    }
+
+    /// [`Self::append`] with an idempotency key: a second append under the
+    /// same key hands back the first event and writes nothing (#2712, the
+    /// background reply the runtime may already have written).
+    pub fn append_keyed(&mut self, role: &str, text: &str, x: AppendExtras<'_>) -> Result<u64> {
+        let AppendExtras {
+            task_id,
+            suggested,
+            idem,
+            background,
+        } = x;
         let (actor, kind) = match role {
             "agent" => (
                 ChannelActor::Agent {
@@ -192,6 +213,9 @@ impl Session {
         if role == "agent" && !suggested.is_empty() {
             payload["suggested_replies"] = suggestions_to_json(suggested);
         }
+        if let Some(end) = background {
+            payload[mur_common::channel::BACKGROUND_REPLY_PAYLOAD_KEY] = end.as_str().into();
+        }
         // C2: a typed turn is signed with the human key (router-sealed,
         // enrolling the owner on first write); the reply and the `!cmd`
         // card stay signed by the session agent.
@@ -215,10 +239,10 @@ impl Session {
         };
         let ev = match author {
             None => crate::human_writer::append_as_human(
-                &self.svc, &self.home, &id, kind, payload, None,
+                &self.svc, &self.home, &id, kind, payload, idem,
             )?,
             Some(author) => crate::channel_writer::append_as_writer(
-                &self.svc, &self.home, &id, author, kind, payload, None,
+                &self.svc, &self.home, &id, author, kind, payload, idem,
             )?,
         };
         Ok(ev.seq)
@@ -244,6 +268,17 @@ impl Session {
         )?;
         Ok(ev.seq)
     }
+}
+
+/// The optional parts of an [`Session::append_keyed`] event.
+#[derive(Default)]
+pub struct AppendExtras<'a> {
+    pub task_id: Option<&'a str>,
+    pub suggested: &'a [super::suggest::Suggestion],
+    /// A second append under this key hands back the first event.
+    pub idem: Option<String>,
+    /// #2712: a backgrounded turn's reply, stamped as the runtime stamps it.
+    pub background: Option<mur_common::channel::BackgroundEnd>,
 }
 
 /// Serialize offered quick-reply options for the channel payload: a bare
@@ -293,10 +328,22 @@ fn event_to_turn(ev: &ChannelEvent) -> TurnRecord {
 /// nothing, and its refusal note replays as a `system` notice so the user
 /// sees why the message is still there.
 pub fn load(home: &Path, channel_id: &str, agent: &str) -> Result<Vec<TurnRecord>> {
+    Ok(load_upto(home, channel_id, agent)?.0)
+}
+
+/// [`load`], plus the seq of the last event that load read (`None` for an
+/// empty log). #2712: marking a channel read must stop there — an event
+/// appended after the load was never on screen, so it stays unread.
+pub fn load_upto(
+    home: &Path,
+    channel_id: &str,
+    agent: &str,
+) -> Result<(Vec<TurnRecord>, Option<u64>)> {
     let svc = ChannelService::open(home)?;
     let events = svc.load_events(channel_id)?;
+    let upto = events.last().map(|e| e.seq);
     let withdrawn = mur_channel::conversation::retract::scan(&events, agent, u64::MAX).targets;
-    Ok(events
+    let turns = events
         .iter()
         // A human line that is not a `Message` (owner record, HITL answer,
         // retract) is control, never a user turn (C7).
@@ -311,7 +358,8 @@ pub fn load(home: &Path, channel_id: &str, agent: &str) -> Result<Vec<TurnRecord
             }
             t
         })
-        .collect())
+        .collect();
+    Ok((turns, upto))
 }
 
 /// [`TurnRecord::role`] of a replayed retract-refusal note: a local notice,

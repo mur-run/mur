@@ -365,3 +365,48 @@ async fn an_upgraded_call_is_unlisted_as_soon_as_it_is_answered() {
     );
     run.abort();
 }
+
+/// #2748 review: `turn/background` racing the turn's end. The answer the
+/// client gets must match who writes the reply. The turn's end is landed
+/// deterministically inside the handoff, right after the flag write — the
+/// window where the old re-check saw the sink gone, answered `Err` for a turn
+/// whose reply the runtime had already written, and murmur wrote it again.
+#[tokio::test]
+async fn the_background_answer_always_matches_who_writes_the_reply() {
+    use crate::task_runner::turn_background::handoff_pause;
+    use std::time::Duration;
+    /// Long enough for an uncontended unregister; it only has to expire
+    /// when the handoff (correctly) holds the sink lock.
+    const UNCONTENDED: Duration = Duration::from_millis(200);
+    let task = "t-race";
+    let runner = Arc::new(TaskRunner::new_stub_echo());
+    let (tx, _rx) = tokio::sync::mpsc::channel(1);
+    runner.register_client_notifier(task, tx, true).await;
+    let (reached_tx, reached_rx) = tokio::sync::oneshot::channel();
+    let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+    let ask = tokio::spawn({
+        let runner = runner.clone();
+        handoff_pause::armed((reached_tx, resume_rx), async move {
+            runner.set_turn_background(task, true).await
+        })
+    });
+    reached_rx.await.expect("handoff reached the window");
+    // The turn's end, in the order `run.rs` and the caller run it.
+    let owned = runner.parking().settle_reply(task);
+    let removed_early = tokio::time::timeout(UNCONTENDED, runner.unregister_client_notifier(task))
+        .await
+        .is_ok();
+    assert!(
+        !removed_early,
+        "the turn's end removed its sink while the handoff was still deciding"
+    );
+    resume_tx.send(()).unwrap();
+    let answer = ask.await.unwrap();
+    runner.unregister_client_notifier(task).await;
+    assert!(owned, "the flag was written before the turn settled");
+    assert_eq!(
+        answer.is_ok(),
+        owned,
+        "answered {answer:?} but runtime-owned = {owned}"
+    );
+}

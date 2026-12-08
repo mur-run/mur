@@ -25,6 +25,7 @@ mod builder;
 pub(crate) mod channel_conversation;
 pub(crate) mod channel_gate;
 pub use builder::DrainOutcome;
+mod background_spool;
 pub mod consult_scope;
 mod conversation;
 pub(crate) mod denial_ledger;

@@ -130,15 +130,32 @@ pub(super) async fn handle_slash(app: &mut App, cmd: SlashCmd, tx: &mpsc::Sender
         SlashCmd::Help => app.push_system(help_text()),
         SlashCmd::Quit => request_quit(app, tx),
         SlashCmd::Clear => {
-            // Stop the in-flight turn first so its worker can't write into the
-            // fresh conversation after the reset. Same reason for a running
-            // `!cmd` (D8): otherwise the process runs on invisibly and its
-            // report lands in the new conversation.
-            cancel_in_flight(app, tx);
+            if bg_turn::refuse_when_full(app) {
+                return;
+            }
+            // #2712: a running turn keeps running in the background and
+            // finishes in its own channel. One that cannot (no channel to
+            // write to) is stopped, as before, so its worker cannot write
+            // into the fresh conversation. A running `!cmd` is stopped (D8):
+            // otherwise its report lands in the new conversation.
+            let moved = bg_turn::can_background(app)
+                .then(|| bg_turn::detach_turn(app, tx).ok())
+                .flatten()
+                .map(|_| {
+                    app.channel
+                        .as_ref()
+                        .map(|c| c.handle.clone())
+                        .unwrap_or_default()
+                });
+            if moved.is_none() {
+                cancel_in_flight(app, tx);
+            }
             stop_shell(app, false);
-            match Session::create(&app.home, &app.agent) {
-                Ok(s) => app.start_new_session(s),
-                Err(e) => app.push_system(format!("could not start new session: {e}")),
+            bg_turn::open_fresh(app);
+            if let Some(handle) = moved {
+                app.push_system(format!(
+                    "conversation {handle} keeps running in the background — /channels shows it"
+                ));
             }
             // Jobs are not this conversation's: they keep running, and the
             // epoch bump sends their output back where they started.
@@ -148,9 +165,17 @@ pub(super) async fn handle_slash(app: &mut App, cmd: SlashCmd, tx: &mpsc::Sender
                 app.push_system(format!("{n} background job{s} still running — /jobs"));
             }
         }
+        SlashCmd::Bg => bg_turn::background_foreground(app, tx),
+        SlashCmd::Approve { id, allow } => bg_approve::dispatch(app, id, allow).await,
+        SlashCmd::Jobs(None) => {
+            let parked = bg_turn::parked_now(app).await;
+            let now = std::time::Instant::now();
+            let turns = bg_turn::list_lines(app, &parked, now);
+            let text = jobs_cmd::list_text_with(app, &turns, now);
+            app.push_system(text);
+        }
         cmd @ (SlashCmd::Jobs(_)
         | SlashCmd::Fg(_)
-        | SlashCmd::Bg
         | SlashCmd::Kill(_)
         | SlashCmd::JobsMoved { .. }) => jobs_cmd::dispatch(app, cmd),
         SlashCmd::Sessions => match persist::list_recent(&app.home, &app.agent, RECENT_LIMIT) {
@@ -215,13 +240,6 @@ pub(super) async fn handle_slash(app: &mut App, cmd: SlashCmd, tx: &mpsc::Sender
                 }
                 return;
             }
-            // Cancel any in-flight stream before we potentially switch channels.
-            if app.streaming {
-                if let Some(tid) = app.current_task_id.clone() {
-                    let _ = cancel_task(app.home.clone(), app.agent.clone(), tid).await;
-                }
-                app.finish_partial();
-            }
             match target {
                 Some(t) => {
                     // Lookup window, not the listing window; see the constant.
@@ -236,18 +254,7 @@ pub(super) async fn handle_slash(app: &mut App, cmd: SlashCmd, tx: &mpsc::Sender
                     match resolve(&recent, &t) {
                         Ok(s) => {
                             let (id, handle) = (s.id.clone(), s.handle.clone());
-                            stop_shell(app, false);
-                            match app.switch_channel(&id) {
-                                Ok(()) => app.push_system(format!(
-                                    "switched to channel {} ({} turns)",
-                                    handle,
-                                    app.messages
-                                        .iter()
-                                        .filter(|m| matches!(m.role, Role::User | Role::Agent))
-                                        .count()
-                                )),
-                                Err(e) => app.push_system(format!("could not switch channel: {e}")),
-                            }
+                            channel_switch::switch(app, tx, &id, &handle).await;
                         }
                         Err(e) => {
                             // Only "nothing switchable has that name" can mean
@@ -265,11 +272,19 @@ pub(super) async fn handle_slash(app: &mut App, cmd: SlashCmd, tx: &mpsc::Sender
                         .and_then(|c| {
                             Ok((c, persist::list_runs(&app.home, &app.agent, RECENT_LIMIT)?))
                         });
+                    let parked = parked_now(app).await;
                     match listed {
-                        Ok((conversations, runs)) => match listing(&conversations, &runs) {
-                            Some(out) => app.push_system(out),
-                            None => app.push_system("no channels yet"),
-                        },
+                        Ok((mut conversations, runs)) => {
+                            for s in &mut conversations {
+                                if let Some(m) = bg_turn::marker_for(app, &parked, &s.id) {
+                                    s.preview = format!("{m} {}", s.preview);
+                                }
+                            }
+                            match listing(&conversations, &runs) {
+                                Some(out) => app.push_system(out),
+                                None => app.push_system("no channels yet"),
+                            }
+                        }
                         Err(e) => app.push_system(format!("could not list channels: {e}")),
                     }
                 }
@@ -713,6 +728,10 @@ pub(super) async fn resolve_memory_confirm(app: &mut App, line: &str) {
 mod channel_listing;
 pub(in crate::cmd::agent::cli) use channel_listing::{follow_only_msg, listing};
 
+/// `/channels <target>`: the switch itself, kept out of this file for the
+/// 800-line rule.
+pub(in crate::cmd::agent::cli) mod channel_switch;
+
 #[cfg(test)]
 mod resolve_tests;
 
@@ -727,3 +746,15 @@ mod handle_tests;
 /// ten newer conversations pushed it off the listing.
 #[cfg(test)]
 mod lookup_window_tests;
+
+use bg_turn::parked_now;
+
+/// #2712: the persisted read position ("done but unread" survives a restart):
+/// opening a channel reads it up to `seq`, the last event the pane loaded.
+/// Never re-read the log's end here: an event appended between the load and
+/// this call was not on screen. Best effort; the index is a view.
+fn mark_channel_read(app: &App, channel_id: &str, seq: u64) {
+    if let Ok(svc) = mur_channel::ChannelService::open(&app.home) {
+        let _ = svc.mark_read(channel_id, seq);
+    }
+}

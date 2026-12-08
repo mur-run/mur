@@ -5,6 +5,23 @@
 use super::*;
 
 pub(super) fn handle_stream(app: &mut App, msg: StreamMsg, tx: &mpsc::Sender<StreamMsg>) {
+    dispatch_stream(app, msg, tx);
+    // #2748 review: a background reply that landed in the open channel while
+    // a turn ran in front is shown once that turn is over.
+    if !app.streaming {
+        super::bg_turn::after_front_turn(app);
+    }
+}
+
+fn dispatch_stream(app: &mut App, msg: StreamMsg, tx: &mpsc::Sender<StreamMsg>) {
+    // #2712: a turn moved to the background is no longer current, but its
+    // end and its approvals still mean something to this session.
+    if let Some(tid) = msg.task_id()
+        && app.current_task_id.as_deref() != Some(tid)
+        && app.bg_turns.contains(tid)
+    {
+        return route_background(app, msg);
+    }
     // Drop events from a turn that is no longer current (cancelled, cleared, or
     // already finished) so a still-running worker can't splice its tokens/reply
     // into a later turn. `Note` carries no task id and is always shown.
@@ -331,6 +348,9 @@ pub(super) fn handle_stream(app: &mut App, msg: StreamMsg, tx: &mpsc::Sender<Str
         }
         StreamMsg::SshCard(m) => super::ssh_card::on_msg(app, m, tx),
         StreamMsg::BrowserCard(m) => super::browser_card::on_msg(app, m, tx),
+        StreamMsg::BgResult { task_id, result } => {
+            super::bg_turn::on_bg_result(app, &task_id, result);
+        }
     }
 }
 
@@ -358,6 +378,37 @@ fn on_egress_denied(app: &mut App, ev: mur_common::egress_event::EgressDenied) {
 }
 
 // ── OS notifications ─────────────────────────────────────────────────────────
+
+/// A backgrounded turn's stream message: its end settles the turn, its
+/// approval is announced (never shown as a modal over another
+/// conversation), and its deltas and steps are dropped — the reply lands in
+/// its own channel.
+fn route_background(app: &mut App, msg: StreamMsg) {
+    match msg {
+        StreamMsg::Done { task_id, task } => {
+            use super::bg_turn::Stop;
+            let end = match Stop::of_task(&task) {
+                Some(stop) => Err(stop),
+                None => Ok(stream::extract_reply(&task).0),
+            };
+            super::bg_turn::on_stream_end(app, &task_id, end, false);
+        }
+        // #2748 review: the stream died, not the turn — it may still be
+        // running on the runtime, so its end is unknown, like `TurnLost`.
+        StreamMsg::Err { task_id, error } => {
+            let end = Err(super::bg_turn::Stop::failed(error));
+            super::bg_turn::on_stream_end(app, &task_id, end, true);
+        }
+        StreamMsg::TurnLost { task_id, note, .. } => {
+            let end = Err(super::bg_turn::Stop::failed(note));
+            super::bg_turn::on_stream_end(app, &task_id, end, true);
+        }
+        StreamMsg::Hitl { task_id, req } => {
+            super::bg_turn::on_hitl(app, &task_id, &req.tool_name);
+        }
+        _ => {}
+    }
+}
 
 #[cfg(test)]
 mod tests {

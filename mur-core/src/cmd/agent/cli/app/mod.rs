@@ -240,6 +240,10 @@ pub struct App {
     pub live_shell: Option<LiveShell>,
     /// Background `!cmd &` jobs (cap, routing, per-channel queue).
     pub jobs: super::shell::Jobs,
+    /// #2712: agent turns this session moved to the background. A view for
+    /// the status line and `/channels`; the runtime owns each turn and
+    /// writes its reply into its channel.
+    pub bg_turns: super::bg_turn::BgTurns,
     /// Bumped by `/new` and a channel switch, so a job knows which
     /// conversation it started in.
     pub session_epoch: u64,
@@ -503,6 +507,7 @@ impl App {
             shell: Default::default(),
             live_shell: None,
             jobs: Default::default(),
+            bg_turns: Default::default(),
             session_epoch: 0,
             jobs_quit_armed_at: None,
             overlay_title: None,
@@ -695,6 +700,7 @@ mod composer;
 mod keys;
 mod msg;
 mod session;
+pub use session::PreparedChannel;
 mod slash;
 mod transcript;
 mod usage;

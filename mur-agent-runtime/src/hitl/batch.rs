@@ -173,6 +173,9 @@ impl BatchGate<'_> {
             label: mur_common::hitl::label::decision_label(&c.tool_name, &c.tool_input),
             parked_at: now,
             expires_at: now + chrono::Duration::from_std(wait).unwrap_or(chrono::Duration::MAX),
+            // Asked from inside the turn's generation, where the channel
+            // scope is bound.
+            channel_id: crate::task_runner::origin_channel::current(),
         });
     }
 
