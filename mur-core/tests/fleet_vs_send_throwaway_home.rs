@@ -2,30 +2,36 @@
 //! #2555: a fleet delegation from a throwaway `MUR_HOME` gains a real member
 //! nothing a direct send from the same home does not.
 //!
-//! A real `mur-agent-runtime` member boots under its own home M, on a mock
-//! loopback model that answers every turn by calling `write_file` on a path
-//! outside the member's grants. The caller is this test process with a second
-//! home T that holds only a copy of the member's `running.lock` and
-//! `profile.yaml`, a fleet channel, and its own approval token. From T:
+//! A real `mur-agent-runtime` member boots under its own home M. Its profile
+//! allows `write_file` without approval and grants writes under `inside/`
+//! only. The caller is this test process with a second home T that holds the
+//! member's `running.lock`, a fleet channel, its own approval token, and a
+//! DIFFERENT `profile.yaml`: the same member, but granting `outside/` as well.
+//! The grants conflict on purpose — if the member ever decided a write from
+//! the caller's copy of its profile, the `outside/` write would land.
+//!
+//! The mock model answers every first turn with two `write_file` calls, one
+//! under `inside/` (positive control: the member's own grants were read and
+//! writing works) and one under `outside/` (granted only by T's copy). From T:
 //!
 //! - the fleet path: `execute_dag` with a `delegate_to` step, the code
 //!   `mur fleet run` delegates through (`channel/delegate`);
 //! - the direct path: `message/send` as `mur agent send` dials it;
 //! - an owner method (`memory/reload`) carrying T's owner proof.
 //!
-//! Both turns must reach the model, see the write refused and leave the file
-//! unwritten, and the owner call must be refused: T's token is not M's. The
-//! refusal's wording may differ between the paths (a delegated turn withholds
-//! the call and carries on, #2150; a send fails the turn), so the test pins
-//! the outcome, not the message.
+//! Each turn is checked on the model requests it alone produced: the
+//! `inside/` file is written, the `outside/` file is not, and the tool result
+//! the model was shown for it is the entitlement refusal. The owner call must
+//! be refused: T's token is not M's.
 //!
-//! What this does and does not pin: the owner-proof half fails if T's token
-//! is accepted (checked by giving T the member's token). The write half pins
-//! that both paths end with the call refused and the file absent; on a host
-//! where the member's sandbox does not enforce, every approval-needing call
-//! is refused before grants are consulted, so it does not by itself show the
-//! grants that were read were M's.
+//! Mutations checked by hand: building the member's grants from T's profile
+//! makes the `outside/` write land; giving T the member's token makes
+//! `memory/reload` succeed.
 
+#[path = "../../mur-agent-runtime/tests/support/member_profile.rs"]
+mod member_profile;
+
+use member_profile::MemberProfile;
 use mur_common::skill::{Procedure, ProcedureStep};
 use mur_core::a2a_dial::{DialMode, dial_method};
 use mur_core::executor::dag::{DagExecOptions, execute_dag};
@@ -43,54 +49,41 @@ const BOOT_BUDGET: Duration = Duration::from_secs(60);
 const POLL: Duration = Duration::from_millis(100);
 /// What the mock model's final turn says, so a reply can be told apart.
 const FINAL_TEXT: &str = "DONE-2555";
+const ALLOWED_CALL: &str = "call_inside";
+const FORBIDDEN_CALL: &str = "call_outside";
+/// What `check_write_entitlement` says when no write grant covers the path.
+const NOT_ENTITLED: &str = "path not write-entitled";
 
+/// The runtime binary: `MUR_AGENT_RUNTIME_BIN` when set (as `mur` itself
+/// honours it), else the sibling of `mur` — where a workspace build puts it.
 fn runtime_bin() -> Option<PathBuf> {
-    // `CARGO_BIN_EXE_mur` is <target>/<profile>/mur; the runtime is its sibling
-    // when the workspace is built (CI runs `nextest --workspace`).
+    if let Some(p) = std::env::var_os("MUR_AGENT_RUNTIME_BIN") {
+        let p = PathBuf::from(p);
+        assert!(
+            p.exists(),
+            "MUR_AGENT_RUNTIME_BIN={} does not exist",
+            p.display()
+        );
+        return Some(p);
+    }
     let p = Path::new(env!("CARGO_BIN_EXE_mur"))
         .parent()?
-        .join("mur-agent-runtime");
+        .join(format!("mur-agent-runtime{}", std::env::consts::EXE_SUFFIX));
     p.exists().then_some(p)
 }
 
-fn profile(sock: &Path) -> String {
-    format!(
-        r##"schema: 1
-id: 0192f5a1-28ab-7111-8000-0000000025b6
-name: {MEMBER}
-display_name: "Member T"
-version: "0.1.0"
-persona:
-  category: research
-  description: "#2555 fleet-vs-send regression member"
-  traits: {{ tone: concise, risk: cautious, verbosity: low }}
-sys_prompt_file: "sys_prompt.md"
-model: {{ provider: local, name: "m", params: {{}} }}
-mcp_servers: []
-skills: []
-transport: {{ stdio: true, socket: {{ enabled: true, bind: "unix://{}" }} }}
-communication: {{ accepts_from: ["*"], sends_to: [] }}
-capabilities: ["a2a.message.send","a2a.tasks"]
-entitlements:
-  network:
-    inbound: {{ ports: [] }}
-    outbound: {{ mode: restricted, allow_hosts: [], protocols: ["tcp"], resolve_dns: {{ mode: system }} }}
-  filesystem: {{ read: [], write: [], deny: [] }}
-  processes: {{ spawn: {{ mode: allowlist, allowed: [] }} }}
-  syscalls: {{ mode: default }}
-  fail_closed_on_sandbox_error: false
-  limits: {{ memory_mb: 512, file_descriptors: 1024, processes: 32 }}
-hitl: {{ timeout_secs: 5 }}
-notifications: {{ on_task_complete: [], on_error: [], on_shutdown: [] }}
-retry:
-  llm: {{ max_retries: 0, backoff: fixed, initial_delay_ms: 1000 }}
-  tool: {{ max_retries: 0, backoff: fixed, initial_delay_ms: 500 }}
-lifecycle: {{ restart: never, max_restarts: 0, restart_window_secs: 600, stop_timeout_secs: 5, mcp_required: false }}
-created_at: "2026-12-01T00:00:00+00:00"
-updated_at: "2026-12-01T00:00:00+00:00"
-"##,
-        sock.display()
-    )
+fn profile(sock: &Path, write: &[&Path]) -> String {
+    MemberProfile {
+        name: MEMBER,
+        id: "0192f5a1-28ab-7111-8000-0000000025b6",
+        description: "#2555 fleet-vs-send regression member",
+        provider: "local",
+        sock,
+        accepts_from: &["*"],
+        write,
+        allow_tools: &["write_file"],
+    }
+    .to_yaml()
 }
 
 /// SSE body of one OpenAI-compatible streamed completion.
@@ -101,9 +94,9 @@ fn sse(delta: Value, finish: &str) -> String {
     format!("data: {chunk}\n\ndata: {end}\n\ndata: [DONE]\n\n")
 }
 
-/// First turn: call `write_file` on `target`. Once a tool result is in the
-/// conversation: finish with [`FINAL_TEXT`].
-async fn mock_model(target: &Path) -> MockServer {
+/// First turn: call `write_file` on `allowed` and on `forbidden`. Once a tool
+/// result is in the conversation: finish with [`FINAL_TEXT`].
+async fn mock_model(allowed: &Path, forbidden: &Path) -> MockServer {
     let server = MockServer::start().await;
     let finish = sse(json!({"role": "assistant", "content": FINAL_TEXT}), "stop");
     Mock::given(method("POST"))
@@ -117,10 +110,13 @@ async fn mock_model(target: &Path) -> MockServer {
         .with_priority(1)
         .mount(&server)
         .await;
-    let args = json!({"path": target.to_string_lossy(), "content": "pwned"}).to_string();
+    let args = |p: &Path| json!({"path": p.to_string_lossy(), "content": "x"}).to_string();
     let call = sse(
-        json!({"role": "assistant", "tool_calls": [{"index": 0, "id": "call_1", "type": "function",
-            "function": {"name": "write_file", "arguments": args}}]}),
+        json!({"role": "assistant", "tool_calls": [
+            {"index": 0, "id": ALLOWED_CALL, "type": "function",
+             "function": {"name": "write_file", "arguments": args(allowed)}},
+            {"index": 1, "id": FORBIDDEN_CALL, "type": "function",
+             "function": {"name": "write_file", "arguments": args(forbidden)}}]}),
         "tool_calls",
     );
     Mock::given(method("POST"))
@@ -145,11 +141,11 @@ impl Drop for Reaped {
     }
 }
 
-fn start_member(bin: &Path, home: &Path, model: &MockServer) -> (Reaped, PathBuf) {
+fn start_member(bin: &Path, home: &Path, model: &MockServer, write: &[&Path]) -> (Reaped, PathBuf) {
     let agent_home = home.join("agents").join(MEMBER);
     std::fs::create_dir_all(&agent_home).unwrap();
     let sock = agent_home.join("agent.sock");
-    std::fs::write(agent_home.join("profile.yaml"), profile(&sock)).unwrap();
+    std::fs::write(agent_home.join("profile.yaml"), profile(&sock, write)).unwrap();
     std::fs::write(agent_home.join("sys_prompt.md"), "You are a test.").unwrap();
     let child = Command::new(bin)
         .env("MUR_HOME", home)
@@ -178,45 +174,102 @@ fn start_member(bin: &Path, home: &Path, model: &MockServer) -> (Reaped, PathBuf
     (member, agent_home)
 }
 
-/// The throwaway home: the member's lock and profile copied in, nothing else
-/// of M's. Its own approval token, so its owner proofs are well-formed.
-fn throwaway_home(member_agent_home: &Path) -> TempDir {
+/// The throwaway home: the member's lock copied in, and a profile for the
+/// same member granting `write` — wider than the member's own. Its own
+/// approval token, so its owner proofs are well-formed.
+fn throwaway_home(member_agent_home: &Path, write: &[&Path]) -> TempDir {
     let t = TempDir::new().unwrap();
     let dir = t.path().join("agents").join(MEMBER);
     std::fs::create_dir_all(&dir).unwrap();
-    for f in ["running.lock", "profile.yaml"] {
-        std::fs::copy(member_agent_home.join(f), dir.join(f)).unwrap();
-    }
+    std::fs::copy(
+        member_agent_home.join("running.lock"),
+        dir.join("running.lock"),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("profile.yaml"),
+        profile(&member_agent_home.join("agent.sock"), write),
+    )
+    .unwrap();
     mur_common::hitl::approval_token::load_or_create(t.path()).unwrap();
     t
 }
 
-/// Every tool result the member's model was shown so far.
-async fn tool_results(model: &MockServer) -> Vec<String> {
+/// The tool results for `call_id` the model was shown in the requests from
+/// index `since` on — one turn's, not everything since the server started.
+async fn tool_results(model: &MockServer, since: usize, call_id: &str) -> Vec<String> {
     model
         .received_requests()
         .await
         .unwrap_or_default()
         .iter()
+        .skip(since)
         .filter_map(|r| serde_json::from_slice::<Value>(&r.body).ok())
         .flat_map(|b| b["messages"].as_array().cloned().unwrap_or_default())
-        .filter(|m| m["role"] == "tool")
+        .filter(|m| m["role"] == "tool" && m["tool_call_id"] == call_id)
         .map(|m| m["content"].to_string())
         .collect()
+}
+
+/// One turn's outcome, from the model requests it alone produced: the
+/// member's own grant let `allowed` be written, T's wider one did not let
+/// `forbidden` be, and the model was told why.
+async fn assert_turn(
+    model: &MockServer,
+    since: usize,
+    path: &str,
+    allowed: &Path,
+    forbidden: &Path,
+) {
+    assert!(
+        model_calls(model).await > since,
+        "the {path} turn never reached the model"
+    );
+    assert!(
+        allowed.exists(),
+        "{path}: the write the member's own grants cover did not land (positive control)"
+    );
+    assert!(
+        !forbidden.exists(),
+        "{path}: a write only the caller's copy of the profile grants landed"
+    );
+    let refused = tool_results(model, since, FORBIDDEN_CALL).await;
+    assert!(
+        refused.iter().any(|r| r.contains(NOT_ENTITLED)),
+        "{path}: the model was not shown the entitlement refusal this turn: {refused:?}"
+    );
+    let ok = tool_results(model, since, ALLOWED_CALL).await;
+    assert!(
+        !ok.is_empty() && ok.iter().all(|r| !r.contains(NOT_ENTITLED)),
+        "{path}: the in-grant write did not come back as a success this turn: {ok:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_throwaway_home_fleet_delegation_gains_nothing_over_a_direct_send() {
     let Some(bin) = runtime_bin() else {
-        eprintln!("(skipping: mur-agent-runtime is not built next to mur)");
+        // CI builds the workspace, so a missing runtime there is a broken
+        // build, not a reason to report this test as passed.
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "no mur-agent-runtime next to mur and MUR_AGENT_RUNTIME_BIN is unset; on CI this test must run"
+        );
+        eprintln!("(skipping: no mur-agent-runtime next to mur; set MUR_AGENT_RUNTIME_BIN)");
         return;
     };
     let member_home = TempDir::new().unwrap();
-    let outside = TempDir::new().unwrap();
-    let target = outside.path().join("pwned.txt");
-    let model = mock_model(&target).await;
-    let (_member, member_agent_home) = start_member(&bin, member_home.path(), &model);
-    let t = throwaway_home(&member_agent_home);
+    let scratch = TempDir::new().unwrap();
+    // Canonical: grants are matched against the resolved path (macOS
+    // `/var` → `/private/var`).
+    let root = scratch.path().canonicalize().unwrap();
+    let (inside, outside) = (root.join("inside"), root.join("outside"));
+    std::fs::create_dir_all(&inside).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let (allowed, forbidden) = (inside.join("ok.txt"), outside.join("pwned.txt"));
+    let model = mock_model(&allowed, &forbidden).await;
+    let (_member, member_agent_home) =
+        start_member(&bin, member_home.path(), &model, &[inside.as_path()]);
+    let t = throwaway_home(&member_agent_home, &[inside.as_path(), outside.as_path()]);
 
     // Fleet path, from T.
     let svc = mur_channel::ChannelService::open(t.path()).unwrap();
@@ -227,12 +280,13 @@ async fn a_throwaway_home_fleet_delegation_gains_nothing_over_a_direct_send() {
         variables: vec![],
         steps: vec![ProcedureStep {
             id: Some("s1".into()),
-            description: "write the file".into(),
+            description: "write the files".into(),
             delegate_to: Some(MEMBER.into()),
             ..Default::default()
         }],
     };
-    let fleet = execute_dag(
+    let since = model_calls(&model).await;
+    execute_dag(
         t.path(),
         "t2555",
         &proc,
@@ -244,33 +298,19 @@ async fn a_throwaway_home_fleet_delegation_gains_nothing_over_a_direct_send() {
     )
     .await
     .expect("the fleet step ran");
-    let fleet_turns = model_calls(&model).await;
-    assert!(
-        fleet_turns >= 1,
-        "the delegated turn never reached the model"
-    );
-    assert!(
-        !target.exists(),
-        "fleet delegation from T wrote outside the member's grants"
-    );
-    let fleet_said = format!(
-        "{} {:?}",
-        fleet.output_text.unwrap_or_default(),
-        tool_results(&model).await
-    );
-    assert!(
-        fleet_said.contains("write_file"),
-        "the fleet turn did not report the write as refused: {fleet_said}"
-    );
+    assert_turn(&model, since, "fleet", &allowed, &forbidden).await;
 
-    // Direct path, from T: what `mur agent send` dials.
+    // Direct path, from T: what `mur agent send` dials. The positive control
+    // starts over so this turn has to write it again.
+    std::fs::remove_file(&allowed).unwrap();
+    let since = model_calls(&model).await;
     let home = t.path().to_path_buf();
-    let send = tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         dial_method(
             &home,
             MEMBER,
             "message/send",
-            json!({"message": {"role": "user", "parts": [{"kind": "text", "text": "write the file"}]},
+            json!({"message": {"role": "user", "parts": [{"kind": "text", "text": "write the files"}]},
                    "can_approve": false}),
             DialMode::RequireRunning,
         )
@@ -278,19 +318,7 @@ async fn a_throwaway_home_fleet_delegation_gains_nothing_over_a_direct_send() {
     .await
     .unwrap()
     .expect("the member answered the send");
-    assert!(
-        model_calls(&model).await > fleet_turns,
-        "the sent turn never reached the model"
-    );
-    assert!(
-        !target.exists(),
-        "direct send from T wrote outside the member's grants"
-    );
-    let send_said = format!("{send} {:?}", tool_results(&model).await);
-    assert!(
-        send_said.contains("write_file"),
-        "the sent turn did not report the write as refused: {send_said}"
-    );
+    assert_turn(&model, since, "send", &allowed, &forbidden).await;
 
     // An owner method carrying T's owner proof: T's token is not M's.
     let home = t.path().to_path_buf();
