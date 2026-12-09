@@ -29,9 +29,10 @@ fn header_plus_delimiter_confirms_a_table() {
 #[test]
 fn a_lone_pipe_line_is_prose() {
     assert!(table_spans("| just a line with a pipe\nmore prose\n").is_empty());
+    // A pipeless header under a line of prose is more prose (#2765).
     assert!(
-        table_spans("a | b\n---|---\n").is_empty(),
-        "no leading pipe"
+        table_spans("intro\na | b\n---|---\n").is_empty(),
+        "pipeless header mid-paragraph"
     );
     // Delimiter cell count must match the header.
     assert!(table_spans("| a | b |\n|---|\n").is_empty());
@@ -283,6 +284,9 @@ fn review7_table_whitespace_matches_the_renderer() {
         "| a | b |\n|---|\n| 1 | 2 |\n",
         "\t| a |\n|---|\n| 1 |\n",
         "\u{a0}| a |\n|---|\n| 1 |\n",
+        // A body row's escaped `\|` is no extra cell, so the row stays in.
+        "| a | b |\n|---|---|\n| 1 \\| x | 2 |\n| 3 | 4 |\n",
+        "| a | b |\r\n|---|---|\r\n| 1 \\| x | 2 |\r\n",
     ] {
         let ours = table_spans(text).first().map(|t| (t.start, t.rows_end));
         assert_eq!(ours, pulldown_table(text), "{text:?}");
@@ -300,23 +304,24 @@ fn review7_atx_heading_after_vt_ff_closes_a_table() {
     }
 }
 
-/// The table holdback only knows `|`-led rows: a delimiter row with no
-/// leading `|` confirms nothing here, though the renderer may draw a table
-/// from it. Sharing the Setext scan's delimiter check must not widen that —
-/// under a list item or a quote the renderer draws no table from these
-/// lines, and one seen there holds the band until a blank line.
+/// A delimiter row with no leading `|` confirms a `|` header only where
+/// the header opens a paragraph — there the renderer draws a table (#2765).
+/// Under a list item or a quote it draws none, and one seen there would hold
+/// the band until a blank line.
 #[test]
 fn review7_pipeless_delimiter_row_confirms_no_table() {
     for text in [
-        "| a | b |\n--- | ---\n| 1 | 2 |\n",
         "1. one\n| a | b |\n--- | ---\n",
         "> q\n| a | b |\n--- | ---\n",
     ] {
         assert!(table_spans(text).is_empty(), "{text:?}");
     }
-    let header = "| a | b |\n";
-    let s = format!("{header}--- | ---\n");
-    assert_eq!(stable_raw_end(&s, header.len()), header.len(), "{s:?}");
+    let s = "1. one\n| a | b |\n--- | ---\n";
+    let end = "1. one\n| a | b |\n".len();
+    assert_eq!(stable_raw_end(s, end), end, "{s:?}");
+    let text = "| a | b |\n--- | ---\n| 1 | 2 |\n";
+    let ours = table_spans(text).first().map(|t| (t.start, t.rows_end));
+    assert_eq!(ours, pulldown_table(text), "{text:?}");
 }
 
 /// A `|` header indented four or more spaces is indented code to the
@@ -383,4 +388,98 @@ fn review8_tab_indented_header_matches_the_renderer() {
         let ours = table_spans(text).first().map(|t| t.rows_end);
         assert_eq!(ours, pulldown_table(text).map(|t| t.1), "{text:?}");
     }
+}
+
+// ---- #2765: pipeless tables ----
+
+const PIPELESS: &str = "a | b\n--- | ---\n1 | 2\n3 | 4\n";
+
+/// A table whose rows have no leading `|` is a table to the renderer, so the
+/// holdback finds it where the renderer does: at the start of the reply,
+/// after a blank line, a heading, a thematic break or a fence — and not under
+/// a line of prose, a list item or a quote, where it is more paragraph text.
+#[test]
+fn pipeless_tables_are_found_where_the_renderer_draws_them() {
+    for text in [
+        PIPELESS.to_string(),
+        format!("intro\n\n{PIPELESS}\nafter\n"),
+        format!("# Title\n{PIPELESS}"),
+        format!("***\n{PIPELESS}"),
+        format!("```\ncode\n```\n{PIPELESS}"),
+        format!("Title\n=====\n{PIPELESS}"),
+        format!("intro\n{PIPELESS}"),
+        format!("- item\n{PIPELESS}"),
+        format!("> quote\n{PIPELESS}"),
+        format!("```\n{PIPELESS}```\n"),
+        "a | b\n:-- | --:\nx | y\n".to_string(),
+        "a | b | c\n--- | ---\n1 | 2\n".to_string(),
+        "a \\| b\n--- | ---\n".to_string(),
+        "- a | b\n--- | ---\n".to_string(),
+        "1. a | b\n--- | ---\n".to_string(),
+        "## a | b\n--- | ---\n".to_string(),
+        "    a | b\n--- | ---\n".to_string(),
+        "a | b\u{a0}\n--- | ---\n1 | 2\n".to_string(),
+        "a |\n--- |\n1 |\n".to_string(),
+        "| a | b\n--- | ---\n".to_string(),
+    ] {
+        let ours = table_spans(&text).first().map(|t| (t.start, t.rows_end));
+        assert_eq!(ours, pulldown_table(&text), "{text:?}");
+    }
+}
+
+/// A pipeless header is held out of a raw commit until the next line
+/// decides it, exactly as a `|`-led one is.
+#[test]
+fn an_undecided_pipeless_header_is_held_out_of_a_raw_commit() {
+    let head = "prose a\n\n";
+    let hdr = "a | b\n";
+    let end = head.len() + hdr.len();
+    for tail in ["", "---", "--- | ---"] {
+        let s = format!("{head}{hdr}{tail}");
+        assert_eq!(stable_raw_end(&s, end), head.len(), "tail {tail:?}");
+    }
+    // Delimiter arrived: still held (the table spill takes it from here).
+    let s = format!("{head}{hdr}--- | ---\n");
+    assert_eq!(stable_raw_end(&s, end), head.len());
+    // Next line is complete prose: the line was prose, commit it.
+    let s = format!("{head}{hdr}more prose\n");
+    assert_eq!(stable_raw_end(&s, end), end);
+    // The whole reply so far is the header: nothing above it to keep.
+    assert_eq!(stable_raw_end(hdr, hdr.len()), 0);
+}
+
+/// A line holding `|` under a line of prose can never head a table, so it
+/// costs no band height; nor does one with no `|` that splits it.
+#[test]
+fn a_pipe_in_running_prose_is_never_held() {
+    for s in [
+        "intro line\nuse a | b here\n",
+        "- item\nuse a | b here\n",
+        "> quote\nuse a | b here\n",
+        "\nno pipe here\n",
+        "\nescaped \\| pipe\n",
+        "```\nuse a | b here\n",
+    ] {
+        assert_eq!(stable_raw_end(s, s.len()), s.len(), "{s:?}");
+    }
+    // Opening a paragraph, it is held until the next line decides.
+    let s = "intro\n\nuse a | b here\n";
+    assert_eq!(stable_raw_end(s, s.len()), "intro\n\n".len());
+}
+
+/// A pipeless table closes as a `|`-led one does, and the renderer agrees on
+/// where its rows end.
+#[test]
+fn a_pipeless_table_closes_where_the_renderer_ends_it() {
+    for next in ["\n", "# h\n", "```\n"] {
+        let s = format!("{PIPELESS}{next}tail\n");
+        let t = table_spans(&s)[0];
+        assert!(t.closed, "{next:?}");
+        assert_eq!(Some(t.rows_end), pulldown_table_end(&s), "{next:?}");
+    }
+    // A row with no `|` is still a row of the table.
+    let s = format!("{PIPELESS}more\n");
+    let t = table_spans(&s)[0];
+    assert!(!t.closed);
+    assert_eq!(t.rows_end, s.len());
 }

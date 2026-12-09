@@ -7,9 +7,11 @@
 //! closed. Until then it stays in the live band, drawn as a table from its
 //! complete rows only, with its header pinned when it outgrows the band.
 //!
-//! Detection is deliberately conservative — the same rule as Codex CLI's table
-//! holdback: a line opening with `|`, directly followed by a complete delimiter
-//! row with the same number of cells. A lone line containing `|` is prose.
+//! Detection follows the renderer (pulldown-cmark): a header line directly
+//! followed by a complete delimiter row with the same number of cells. A
+//! header opening with `|` may interrupt a paragraph; a pipeless one
+//! (`a | b`) opens a table only as the first line of a paragraph (#2765).
+//! A lone line containing `|` is prose.
 
 use ratatui::text::{Line, Span};
 
@@ -69,19 +71,70 @@ pub(super) struct TableSpan {
     pub end: usize,
 }
 
-/// Cells of a pipe-table row as the renderer counts them
-/// ([`setext::header_cells`]: an escaped `\|` never splits), or `None` when
-/// the line does not open with `|` after at most three spaces of indent
-/// (four is an indented code block).
+/// Cells in a body row, for the "more cells than the header" stop only (see
+/// `table_spans`), counted as the renderer counts them
+/// ([`setext::header_cells`]: an escaped `\|` never splits, a leading or
+/// trailing `|` closes no cell). A row with no `|` is one cell, so a pipeless
+/// row (#2765) is counted like a `|`-led one.
 ///
-/// Whitespace is the renderer's, never Rust's `trim`: a `|` followed by a
-/// U+00A0 does not end the row, so `| a |<NBSP>` has two cells.
-fn pipe_cells(line: &str) -> Option<usize> {
+/// Rust's `trim` on purpose, not the renderer's whitespace: this only guesses
+/// at glued words, and a U+00A0 after the last `|` is no words at all, so
+/// `| 1 |<NBSP>` stays one cell and the row stays in the table, as the
+/// renderer draws it.
+fn row_cells(line: &str) -> usize {
+    setext::header_cells(line.trim()).unwrap_or(1)
+}
+
+/// Whether `line` may head a table where it stands, before its delimiter row
+/// is known: indented at most three spaces, holding a `|` that splits it, and
+/// either opening with `|` (which interrupts a paragraph) or, pipeless,
+/// opening a paragraph as plain text (#2765) — not a list item, quote,
+/// heading, fence, HTML block or thematic break.
+fn may_head(line: &str, para_start: bool) -> bool {
     let lead = line.bytes().take_while(|&b| b == b' ').count();
-    if lead > MAX_BLOCK_INDENT || !line[lead..].starts_with('|') {
-        return None;
+    if lead > MAX_BLOCK_INDENT || line[lead..].starts_with('\t') {
+        return false;
     }
-    setext::header_cells(line)
+    setext::header_cells(line).is_some()
+        && (line[lead..].starts_with('|')
+            || (para_start
+                && setext::is_text(line, false)
+                && !is_atx_heading(line)
+                && opener(line).is_none()))
+}
+
+/// For each line of `text` (`split_inclusive('\n')`), whether a text line
+/// there would open a paragraph: it is the first line, or the line above is
+/// blank, a fence line or fenced code, an ATX heading, a thematic break or
+/// the underline of a complete Setext heading.
+///
+/// Anything else above it (a paragraph, list item, quote, HTML block,
+/// indented code, a table row) may continue onto it, so a pipeless line there
+/// never heads a table. Erring that way only misses a table — it streams raw,
+/// as before #2765 — never invents one.
+fn para_starts(text: &str) -> Vec<bool> {
+    let heading_ends: Vec<usize> = setext::headings(text)
+        .into_iter()
+        .filter(|h| h.complete)
+        .map(|h| h.end)
+        .collect();
+    let mut out = Vec::new();
+    let mut fence = FenceState::default();
+    let mut prev: Option<(&str, bool)> = None;
+    let mut at = 0usize;
+    for line in text.split_inclusive('\n') {
+        out.push(prev.is_none_or(|(p, fenced)| {
+            fenced
+                || setext::is_blank(p)
+                || is_atx_heading(p)
+                || setext::is_thematic_break(p)
+                || heading_ends.contains(&at)
+        }));
+        let fenced = fence.step(line) || fence.inside();
+        prev = Some((line, fenced));
+        at += line.len();
+    }
+    out
 }
 
 /// Whether a table row is blank, ending the table: only the renderer's ASCII
@@ -90,20 +143,21 @@ fn is_blank_row(row: &str) -> bool {
     row.trim_matches(MD_SPACE).is_empty()
 }
 
-/// Whether `delim` confirms `header` as a table head: both open with `|`
-/// (the holdback's own rule, see the module doc) and `delim` is a delimiter
-/// row with as many cells, both counted as the renderer counts them
-/// (`setext::is_delimiter_row`). Trimming Unicode spaces here once saw a
+/// Whether `delim` confirms `header` as a table head: `header` may head a
+/// table where it stands ([`may_head`]; four spaces of indent make it code,
+/// #2775 review) and `delim` is a delimiter row with as many cells, both
+/// counted as the renderer counts them (`setext::is_delimiter_row`, the rule
+/// the Setext classifier uses too). Trimming Unicode spaces here once saw a
 /// table the renderer drew as a heading (#2761 review).
-fn confirms(header: &str, delim: &str) -> bool {
-    let piped = |l: &str| l.trim_start_matches(' ').starts_with('|');
-    // A header indented four or more spaces is indented code to the
-    // renderer, never a table header (#2775 review).
-    let indent = header.len() - header.trim_start_matches(' ').len();
-    indent <= MAX_BLOCK_INDENT
-        && piped(header)
-        && piped(delim)
-        && is_delimiter_row(delim, header, true)
+///
+/// A `|` header that interrupts a paragraph also needs a `|`-led delimiter:
+/// above it may be a list item or a quote, where the renderer draws no table
+/// from these lines, and a table seen there holds the band until a blank line
+/// (#2775 review).
+fn confirms(header: &str, delim: &str, para_start: bool) -> bool {
+    may_head(header, para_start)
+        && (para_start || delim.trim_start_matches(' ').starts_with('|'))
+        && is_delimiter_row(delim, header, para_start)
 }
 
 /// Every confirmed table in `text`, in order. Fenced code and HTML blocks
@@ -117,6 +171,7 @@ pub(super) fn table_spans(text: &str) -> Vec<TableSpan> {
             Some((at, l))
         })
         .collect();
+    let starts = para_starts(text);
     let mut out = Vec::new();
     let mut fence = FenceState::default();
     let mut html = HtmlBlock::default();
@@ -137,13 +192,13 @@ pub(super) fn table_spans(text: &str) -> Vec<TableSpan> {
         let confirmed = line.ends_with('\n')
             && lines
                 .get(i + 1)
-                .is_some_and(|(_, d)| d.ends_with('\n') && confirms(line, d));
+                .is_some_and(|(_, d)| d.ends_with('\n') && confirms(line, d, starts[i]));
         if !confirmed {
             in_para = !is_blank_row(line) && !is_atx_heading(line);
             i += 1;
             continue;
         }
-        let header_cells = pipe_cells(line).unwrap_or(0);
+        let header_cells = setext::header_cells(line).unwrap_or(0);
         let mut j = i + 2;
         let mut rows_end = lines[i + 1].0 + lines[i + 1].1.len();
         let mut closed = false;
@@ -170,9 +225,7 @@ pub(super) fn table_spans(text: &str) -> Vec<TableSpan> {
             if !row.ends_with('\n') {
                 break;
             }
-            // Rust's `trim_end` on purpose: this only guesses at glued words,
-            // and trailing U+00A0 after the last `|` is no words at all.
-            if pipe_cells(row.trim_end()).unwrap_or(0) > header_cells {
+            if row_cells(row) > header_cells {
                 // More cells than the header: usually a model call's next
                 // words glued onto the last row. The renderer drops excess
                 // cells, so the row ends the table and goes up as prose —
@@ -234,7 +287,7 @@ pub(super) fn is_cut(text: &str, at: usize) -> bool {
 }
 
 /// `end` pulled back to the start of its last line when that line could still
-/// turn out to be a table header: a pipe row outside a fence whose next line
+/// turn out to be a table header ([`may_head`]) outside a fence whose next line
 /// has not arrived yet (or is the delimiter that confirms it). Used by every
 /// path that commits a streaming reply's lines raw.
 ///
@@ -251,26 +304,28 @@ pub(super) fn stable_raw_end(text: &str, end: usize) -> usize {
     let mut fence = FenceState::default();
     let mut html = HtmlBlock::default();
     let mut in_para = false;
-    let mut last: Option<(usize, &str, bool)> = None;
+    let mut last: Option<(usize, usize, &str, bool)> = None;
     let mut at = 0usize;
-    for line in text[..end].split_inclusive('\n') {
+    for (n, line) in text[..end].split_inclusive('\n').enumerate() {
         // Fenced code or HTML text: never a table header (#2775 review).
         let fenced = html.holds(line, &mut fence)
             || fence.step(line)
             || fence.inside()
             || html.opens(line, in_para);
         in_para = !fenced && !is_blank_row(line) && !is_atx_heading(line);
-        last = Some((at, line, fenced));
+        last = Some((n, at, line, fenced));
         at += line.len();
     }
-    let Some((start, line, fenced)) = last else {
+    let Some((n, start, line, fenced)) = last else {
         return end;
     };
-    if fenced || pipe_cells(line).is_none() {
+    // Whether the line opens a paragraph only depends on the lines above it.
+    let para_start = para_starts(&text[..end])[n];
+    if fenced || !may_head(line, para_start) {
         return end;
     }
     let next = text[end..].split_inclusive('\n').next().unwrap_or("");
-    let decided_prose = next.ends_with('\n') && !confirms(line, next);
+    let decided_prose = next.ends_with('\n') && !confirms(line, next, para_start);
     if decided_prose { end } else { start }
 }
 
