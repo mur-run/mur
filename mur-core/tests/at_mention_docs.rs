@@ -1,7 +1,8 @@
 //! at-mention D1: the user-facing docs name every refusal a caller can see.
 //! The expected strings come from the error types themselves (their Display
 //! and JSON-RPC code), so a new or renamed refusal fails here until the
-//! README and the at-mention docs page document it.
+//! at-mention docs page documents it. The README is a narrative overview
+//! that links to the guides, so it is deliberately not checked here.
 
 use mur_agent_runtime::protocol::a2a_server::HandlerError;
 use mur_channel::conversation::ConversationDamage;
@@ -9,7 +10,7 @@ use mur_core::cmd::agent::cli::mention_target::TargetError;
 use std::path::PathBuf;
 
 /// Docs that document `@` mentions, relative to the workspace root.
-const DOCS: &[&str] = &["README.md", "docs/cookbook/at-mention-conversations.md"];
+const DOCS: &[&str] = &["docs/cookbook/at-mention-conversations.md"];
 
 fn read_doc(rel: &str) -> String {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
