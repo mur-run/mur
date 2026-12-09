@@ -168,6 +168,7 @@ async fn run_idle_loop(scheduler: IdleScheduler, cancel: CancellationToken) {
                         tool_allowlist: None,
                         consult_scope: None,
                         channel: None,
+                        session_override: None,
                     })
                     .await;
 

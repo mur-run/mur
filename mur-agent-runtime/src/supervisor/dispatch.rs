@@ -168,9 +168,17 @@ pub(super) fn build_dispatcher(
     // agent's name (#2488); see `mur_common::owner_call`.
     let mut d = Dispatcher::new().with_owner_gate(agent_name, approval_authority.clone());
     d.register("agent/card", Box::new(CardHandler::new(profile.clone())));
+    // One table for the life of the runtime: `/model` and `/effort` from a
+    // murmur window land here keyed by its session id, and that window's
+    // `message/send` turns read them back — no other window sees them.
+    let sessions = crate::protocol::methods::session_overrides::SessionOverrides::new();
     d.register(
         "message/send",
-        Box::new(MessageSendHandler::new(runner.clone()).with_streaming(notifier.clone())),
+        Box::new(
+            MessageSendHandler::new(runner.clone())
+                .with_streaming(notifier.clone())
+                .with_sessions(sessions.clone()),
+        ),
     );
     d.register(
         "channel/delegate",
@@ -271,6 +279,7 @@ pub(super) fn build_dispatcher(
             "model/set",
             Box::new(crate::protocol::methods::model_set::ModelSetHandler::new(
                 switch,
+                sessions.clone(),
             )),
         );
     }
@@ -281,6 +290,7 @@ pub(super) fn build_dispatcher(
         "effort/set",
         Box::new(crate::protocol::methods::effort_set::EffortSetHandler::new(
             runner.clone(),
+            sessions,
         )),
     );
     // murmur `/remember` and `/forget` run in the CLI process; this is how they

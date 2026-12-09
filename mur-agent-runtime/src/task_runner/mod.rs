@@ -41,6 +41,7 @@ mod track_close;
 mod track_reclaim;
 mod turn_background;
 pub(crate) mod turn_models;
+pub mod turn_override;
 mod turn_track;
 mod unsettled;
 
@@ -116,6 +117,9 @@ pub struct TaskSpec {
     /// turn belongs to a channel conversation and its history comes from the
     /// channel log. `None` keeps the task-id keyed history unchanged.
     pub channel: Option<crate::protocol::methods::message_send::ChannelContext>,
+    /// The caller session's own `/model` / `/effort` (`params.session_id` on
+    /// `message/send`). `None` = the agent's. Only `message/send` sets it.
+    pub session_override: Option<turn_override::TurnOverride>,
 }
 
 #[derive(Debug)]

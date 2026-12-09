@@ -149,6 +149,7 @@ fn ping_spec() -> TaskSpec {
         tool_allowlist: None,
         consult_scope: None,
         channel: None,
+        session_override: None,
     }
 }
 
@@ -170,6 +171,7 @@ fn user_turn(text: &str, task_id: &str, ctx: Option<&str>) -> TaskSpec {
         tool_allowlist: None,
         consult_scope: None,
         channel: None,
+        session_override: None,
     }
 }
 
@@ -210,6 +212,7 @@ fn loop_spec(text: &str) -> TaskSpec {
         tool_allowlist: None,
         consult_scope: None,
         channel: None,
+        session_override: None,
     }
 }
 
@@ -241,6 +244,7 @@ mod live_reload;
 mod originator_demotion;
 mod pre_tool_use_gate;
 mod reviewer_wire;
+mod session_override;
 mod startup_waiver;
 mod system_prompt;
 mod tool_allowlist;

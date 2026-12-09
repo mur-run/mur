@@ -112,7 +112,8 @@ impl App {
     /// The session half of what the settings menus mark as in force.
     pub fn current_values(&self) -> super::super::complete::Current {
         super::super::complete::Current {
-            session_effort: self.session_effort,
+            session_effort: self.choice.effort,
+            session_model: self.choice.model_ref.clone(),
             auto: self.auto_approve,
             verbose: self.cards_expanded,
             skin: super::super::theme::skin_name(self.theme),

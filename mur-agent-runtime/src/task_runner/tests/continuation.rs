@@ -19,6 +19,7 @@ fn continuation_spec(text: &str, attended: bool) -> TaskSpec {
         tool_allowlist: None,
         consult_scope: None,
         channel: None,
+        session_override: None,
     }
 }
 
@@ -233,6 +234,7 @@ async fn max_iterations_exceeded_yields_completed_with_summary() {
         tool_allowlist: None,
         consult_scope: None,
         channel: None,
+        session_override: None,
     };
     let outcome = runner.run_sync(spec).await;
     let TaskOutcome::Completed(task) = outcome else {

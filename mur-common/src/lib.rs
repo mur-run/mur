@@ -85,6 +85,7 @@ pub mod scope;
 pub mod secret;
 pub mod serena_ls_cmd;
 pub mod serena_vue;
+pub mod session_choice;
 pub mod signal;
 pub mod skill;
 pub mod ssh_proxy_refusals;

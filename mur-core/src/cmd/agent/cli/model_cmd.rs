@@ -1,10 +1,9 @@
-//! `/model` — list registry models and hot-switch the agent's model.
+//! `/model` — list registry models and switch this window's model.
 //!
 //! Listing is a pure read (provider groups, current model marked, per-1k
-//! rates when priced). Switching dials A2A `model/set`; when the dial fails
-//! (a runtime predating the method, or the agent not running) the pick is
-//! still saved to `profile.yaml` with a restart hint, so the operator's
-//! intent always lands and disk never trails what they asked for.
+//! rates when priced). Switching dials A2A `model/set` with this window's
+//! session id, so only this window's turns change; the profile is written
+//! only on `--save`, which makes the pick the agent's default.
 
 use std::path::Path;
 
@@ -90,25 +89,37 @@ pub(crate) fn current_model_ref(home: &Path, agent: &str) -> Option<String> {
 
 /// The raw vendor model id behind an alias, e.g. `fast` → `deepseek-v4`.
 ///
-/// Split from `current_model_id` so the registry lookup is testable without a
+/// Split from `window_model_id` so the registry lookup is testable without a
 /// registry file on disk.
 pub(crate) fn resolve_model_id(reg: &ModelRegistry, model_ref: Option<&str>) -> Option<String> {
     reg.models.get(model_ref?).map(|e| e.model.clone())
 }
 
-/// The raw model id this agent is configured with.
+/// The raw model id in force for a window: its own `/model` when it picked
+/// one the registry still knows, else the profile's.
+///
+/// The one derivation behind both the `/effort` handler and its completion
+/// menu, so the two cannot offer the levels of different models.
+pub(crate) fn in_force_model_id(
+    reg: &ModelRegistry,
+    session: Option<&str>,
+    profile: Option<&str>,
+) -> Option<String> {
+    resolve_model_id(reg, session).or_else(|| resolve_model_id(reg, profile))
+}
+
+/// [`in_force_model_id`] read from disk; `session` is the window's `/model`.
 ///
 /// Keyed on `ModelEntry.model`, never on `ModelEntry.provider` — that field
 /// records the wire protocol, so DeepSeek, Qwen and every other
 /// OpenAI-compatible third party all read `openai`. Anything asking "what can
 /// this model do" must go through the raw id. Best-effort: `None` when the
 /// profile, the registry, or the alias is missing.
-pub(crate) fn current_model_id(home: &Path, agent: &str) -> Option<String> {
-    let model_ref = current_model_ref(home, agent)?;
+pub(crate) fn window_model_id(home: &Path, agent: &str, session: Option<&str>) -> Option<String> {
     let reg = ModelRegistry::default_path()
         .and_then(|p| ModelRegistry::load_from(&p))
         .ok()?;
-    resolve_model_id(&reg, Some(&model_ref))
+    in_force_model_id(&reg, session, current_model_ref(home, agent).as_deref())
 }
 
 /// The effort stored on the agent's profile, if any.
@@ -121,8 +132,8 @@ pub(crate) fn current_effort(home: &Path, agent: &str) -> Option<mur_common::llm
     serde_yaml_ng::from_str::<AgentProfile>(&yaml).ok()?.effort
 }
 
-/// Fallback persistence when the dial can't reach a `model/set`-capable
-/// runtime: typed round-trip + temp/rename, mirroring the runtime handler.
+/// `/model --save`: make `model_ref` the agent's default (new windows,
+/// restarts). Typed round-trip + temp/rename.
 pub(crate) fn write_model_ref(home: &Path, agent: &str, model_ref: &str) -> Result<()> {
     let path = profile_path(home, agent);
     let yaml =
@@ -245,5 +256,27 @@ mod tests {
             resolve_model_id(&reg, current_model_ref(home.path(), "a").as_deref()),
             Some("deepseek-v4".to_string())
         );
+    }
+
+    /// Review finding: the `/effort` menu listed the profile model's levels
+    /// while the handler used the window's. Both now ask this.
+    #[test]
+    fn a_windows_own_model_decides_the_model_id_in_force() {
+        let reg = reg(&[
+            ("fast", "openai", "deepseek-v4"),
+            ("deep", "anthropic", "claude-opus-4-6"),
+        ]);
+        let id = |s, p| in_force_model_id(&reg, s, p);
+        assert_eq!(
+            id(Some("deep"), Some("fast")).as_deref(),
+            Some("claude-opus-4-6")
+        );
+        assert_eq!(id(None, Some("fast")).as_deref(), Some("deepseek-v4"));
+        // An alias removed from the registry falls back to the profile's.
+        assert_eq!(
+            id(Some("gone"), Some("fast")).as_deref(),
+            Some("deepseek-v4")
+        );
+        assert_eq!(id(None, None), None);
     }
 }

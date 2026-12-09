@@ -49,6 +49,7 @@ fn scheduled_task_spec(message: &str) -> TaskSpec {
         tool_allowlist: None,
         consult_scope: None,
         channel: None,
+        session_override: None,
     }
 }
 

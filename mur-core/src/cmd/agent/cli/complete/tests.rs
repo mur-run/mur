@@ -247,7 +247,7 @@ fn multiline_input_has_no_menu() {
 #[test]
 fn menu_context_is_fail_soft_on_a_missing_agent() {
     let home = tempfile::tempdir().unwrap();
-    let ctx = MenuContext::load(home.path(), "nope");
+    let ctx = MenuContext::load(home.path(), "nope", None);
     assert!(ctx.effort.is_empty());
     assert!(ctx.secrets.is_empty());
     assert!(ctx.notes.is_empty());
@@ -563,10 +563,14 @@ fn menu_context_lists_agents_from_the_given_home() {
             std::fs::write(agents.join(dir).join("profile.yaml"), "name: x\n").unwrap();
         }
     }
-    let ctx = MenuContext::load(home.path(), "coder");
+    let ctx = MenuContext::load(home.path(), "coder", None);
     assert_eq!(ctx.agents, ["coder", "mur"]);
     let empty = tempfile::tempdir().unwrap();
-    assert!(MenuContext::load(empty.path(), "nope").agents.is_empty());
+    assert!(
+        MenuContext::load(empty.path(), "nope", None)
+            .agents
+            .is_empty()
+    );
 }
 
 /// #2101 item 2: once the skill is attached, `--add` has nothing to do, so

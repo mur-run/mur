@@ -4,9 +4,13 @@ use std::path::Path;
 impl MenuContext {
     /// Read all four lists. Fail-soft throughout: any list that cannot be read
     /// stays empty and its command simply opens no argument menu.
-    pub fn load(home: &Path, agent: &str) -> Self {
+    ///
+    /// `session_model` is this window's own `/model`, when it picked one: the
+    /// effort levels are that model's, not the profile's.
+    pub fn load(home: &Path, agent: &str, session_model: Option<&str>) -> Self {
         let model_ref = super::super::model_cmd::current_model_ref(home, agent);
-        let model_id = super::super::model_cmd::current_model_id(home, agent).unwrap_or_default();
+        let model_id = super::super::model_cmd::window_model_id(home, agent, session_model)
+            .unwrap_or_default();
         // The levels are NOT a fixed scale — Opus 4.6 has no `xhigh`,
         // DeepSeek V4 has no `medium`, Qwen is a two-position switch. Ask
         // the table keyed on the raw model id; never restate it here.

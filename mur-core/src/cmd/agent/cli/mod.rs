@@ -71,6 +71,7 @@ mod reviewer;
 mod scrub;
 mod search;
 mod secret_cmd;
+pub(crate) mod session_choice;
 mod settlement;
 // Consumed by mur-hub-gui through the lib; the `mur` bin never calls it.
 mod browser_card;
@@ -324,7 +325,7 @@ async fn push_memory_reload(home: &std::path::Path, agent: &str) -> String {
 fn help_text() -> String {
     let skins = theme::SKIN_NAMES.replace(", ", "|");
     let settings = format!(
-        "  settings  /model [N|name] · /effort [level] · /skin [{skins}] · /auto [on|off] · /verbose [on|off] (expand tool cards)"
+        "  settings  /model [N|name] [--save] · /effort [level] [--save] · /skin [{skins}] · /auto [on|off] · /verbose [on|off] (expand tool cards)"
     );
     [
         "commands",

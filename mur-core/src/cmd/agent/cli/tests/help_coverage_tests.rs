@@ -46,7 +46,7 @@ fn help_name(cmd: &SlashCmd) -> Option<&'static str> {
         SlashCmd::DeepResearch(_) => Some("deep-research"),
         SlashCmd::Search(_) => Some("search"),
         SlashCmd::Monitor(_) => Some("monitor"),
-        SlashCmd::Model(_) => Some("model"),
+        SlashCmd::Model { .. } => Some("model"),
         SlashCmd::Effort { .. } => Some("effort"),
         SlashCmd::Login(_) => Some("login"),
         SlashCmd::Secret { .. } => Some("secret"),
@@ -102,7 +102,10 @@ fn one_of_each() -> Vec<SlashCmd> {
         SlashCmd::DeepResearch(vec![]),
         SlashCmd::Search(vec![]),
         SlashCmd::Monitor(vec![]),
-        SlashCmd::Model(None),
+        SlashCmd::Model {
+            pick: None,
+            save: false,
+        },
         SlashCmd::Effort {
             level: None,
             save: false,

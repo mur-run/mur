@@ -270,6 +270,7 @@ fn inject(runner: &Arc<TaskRunner>, text: &str) {
                 tool_allowlist: None,
                 consult_scope: None,
                 channel: None,
+                session_override: None,
             })
             .await;
     });

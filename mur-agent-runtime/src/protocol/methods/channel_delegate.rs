@@ -201,6 +201,7 @@ impl MethodHandler for ChannelDelegateHandler {
             tool_allowlist: None,
             consult_scope: None,
             channel: None,
+            session_override: None,
         };
 
         // Synchronous is not attended: the caller is a fleet router waiting on

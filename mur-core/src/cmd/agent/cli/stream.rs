@@ -360,84 +360,93 @@ pub fn spawn_stream(
     params: Value,
     task_id: String,
     tx: mpsc::Sender<StreamMsg>,
+    sync: super::session_choice::TurnSync,
 ) {
     std::thread::spawn(move || {
         let tid = task_id.clone();
-        let result = dial_message_streaming(
-            &home,
-            &agent,
-            params,
-            |delta, thinking, delta_task_id| {
-                // The runtime already routes deltas to this connection only;
-                // defensively drop any whose stamped id isn't this turn's (an
-                // empty id means a pre-routing runtime — accept it).
-                if !delta_task_id.is_empty() && delta_task_id != tid {
-                    return;
-                }
-                let _ = tx.blocking_send(StreamMsg::Delta {
-                    task_id: tid.clone(),
-                    text: delta.to_string(),
-                    thinking,
-                });
-            },
-            |hitl| {
-                for req in HitlRequest::from_params(hitl) {
-                    let _ = tx.blocking_send(StreamMsg::Hitl {
+        let dial_turn = |params: Value| {
+            dial_message_streaming(
+                &home,
+                &agent,
+                params,
+                |delta, thinking, delta_task_id| {
+                    // The runtime already routes deltas to this connection only;
+                    // defensively drop any whose stamped id isn't this turn's (an
+                    // empty id means a pre-routing runtime — accept it).
+                    if !delta_task_id.is_empty() && delta_task_id != tid {
+                        return;
+                    }
+                    let _ = tx.blocking_send(StreamMsg::Delta {
                         task_id: tid.clone(),
-                        req,
+                        text: delta.to_string(),
+                        thinking,
                     });
-                }
-            },
-            |step| {
-                let msg = match step {
-                    crate::a2a_dial::StepEvent::Started {
-                        step_id,
-                        task_id,
-                        name,
-                        args,
-                    } => StreamMsg::StepStarted {
-                        task_id,
-                        step_id,
-                        name,
-                        args,
-                    },
-                    crate::a2a_dial::StepEvent::Completed {
-                        step_id,
-                        task_id,
-                        ok,
-                        output,
-                        truncated,
-                        full_len,
-                        error,
-                        duration_ms,
-                        denied,
-                        running,
-                    } => StreamMsg::StepCompleted {
-                        task_id,
-                        step_id,
-                        ok,
-                        output,
-                        truncated,
-                        full_len,
-                        error,
-                        duration_ms,
-                        denied,
-                        running,
-                    },
-                    crate::a2a_dial::StepEvent::Tokens {
-                        step_id,
-                        task_id,
-                        tokens,
-                    } => StreamMsg::StepTokens {
-                        task_id,
-                        step_id,
-                        tokens,
-                    },
-                    crate::a2a_dial::StepEvent::EgressDenied(ev) => StreamMsg::EgressDenied(ev),
-                };
-                let _ = tx.blocking_send(msg);
-            },
-        );
+                },
+                |hitl| {
+                    for req in HitlRequest::from_params(hitl) {
+                        let _ = tx.blocking_send(StreamMsg::Hitl {
+                            task_id: tid.clone(),
+                            req,
+                        });
+                    }
+                },
+                |step| {
+                    let msg = match step {
+                        crate::a2a_dial::StepEvent::Started {
+                            step_id,
+                            task_id,
+                            name,
+                            args,
+                        } => StreamMsg::StepStarted {
+                            task_id,
+                            step_id,
+                            name,
+                            args,
+                        },
+                        crate::a2a_dial::StepEvent::Completed {
+                            step_id,
+                            task_id,
+                            ok,
+                            output,
+                            truncated,
+                            full_len,
+                            error,
+                            duration_ms,
+                            denied,
+                            running,
+                        } => StreamMsg::StepCompleted {
+                            task_id,
+                            step_id,
+                            ok,
+                            output,
+                            truncated,
+                            full_len,
+                            error,
+                            duration_ms,
+                            denied,
+                            running,
+                        },
+                        crate::a2a_dial::StepEvent::Tokens {
+                            step_id,
+                            task_id,
+                            tokens,
+                        } => StreamMsg::StepTokens {
+                            task_id,
+                            step_id,
+                            tokens,
+                        },
+                        crate::a2a_dial::StepEvent::EgressDenied(ev) => StreamMsg::EgressDenied(ev),
+                    };
+                    let _ = tx.blocking_send(msg);
+                },
+            )
+        };
+        // `sync` keeps this window's `/model` / `/effort` in force: resent
+        // first to a restarted runtime, and again — then the turn replayed —
+        // when the runtime refuses the turn because it holds something else.
+        let result = sync.run(&home, &agent, params, dial_turn, |note| {
+            let _ = tx.blocking_send(StreamMsg::Note(note));
+        });
         let _ = match result {
             Ok(task) => tx.blocking_send(StreamMsg::Done {
                 task_id,
