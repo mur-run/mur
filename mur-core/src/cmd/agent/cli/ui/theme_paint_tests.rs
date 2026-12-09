@@ -15,7 +15,7 @@ const STATUS_W: u16 = 140;
 /// read lane on) and AUTO:bash (one session-allowed tool). `auto_all` true:
 /// the global AUTO chip. Both carry MONITOR (2) with one issue.
 fn status_buffer(theme: &'static Theme, auto_all: bool) -> Buffer {
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     app.theme = theme;
     app.auto_approve = auto_all;
     app.auto_reads = true;

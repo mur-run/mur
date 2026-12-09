@@ -27,7 +27,7 @@ fn app_with_book() -> App {
     );
     key_of_model.insert("claude-haiku-4-5".to_string(), "claude_haiku".to_string());
 
-    let mut a = App::test_fixture();
+    let mut a = App::test_fixture_unpersisted();
     a.pricing_book = Some(PricingBook {
         by_key,
         key_of_model,

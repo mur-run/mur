@@ -27,7 +27,7 @@ fn restart_chip() -> Proposal {
 }
 
 fn app_with(p: Proposal) -> App {
-    let mut a = App::test_fixture();
+    let mut a = App::test_fixture_unpersisted();
     a.proposal = Some(p);
     a
 }
@@ -171,7 +171,7 @@ fn chip_line_always_shows_the_command() {
 // ── PR 3: the ghost is an insert-only chip (`ProposalKind::Reply`) ──
 
 fn app_with_ghost(text: &str) -> App {
-    let mut a = App::test_fixture();
+    let mut a = App::test_fixture_unpersisted();
     a.pending_suggestions = vec![suggest::Suggestion {
         text: text.into(),
         desc: None,
@@ -265,7 +265,7 @@ fn chooser(a: &mut App) {
 #[tokio::test]
 async fn tab_inserts_the_chip_even_with_the_reply_chooser_open() {
     let (tx, _rx) = mpsc::channel(8);
-    let mut a = App::test_fixture();
+    let mut a = App::test_fixture_unpersisted();
     offer(&mut a, shell_chip());
     chooser(&mut a);
     handle_event(&mut a, Event::Key(press(KeyCode::Tab)), &tx).await;
@@ -278,7 +278,7 @@ async fn tab_inserts_the_chip_even_with_the_reply_chooser_open() {
 #[tokio::test]
 async fn enter_after_tab_sends_the_inserted_command_not_option_one() {
     let (tx, _rx) = mpsc::channel(8);
-    let mut a = App::test_fixture();
+    let mut a = App::test_fixture_unpersisted();
     offer(&mut a, shell_chip());
     chooser(&mut a);
     handle_event(&mut a, Event::Key(press(KeyCode::Tab)), &tx).await;
@@ -295,7 +295,7 @@ async fn enter_after_tab_sends_the_inserted_command_not_option_one() {
 #[tokio::test]
 async fn tab_then_enter_submits_the_chip_command() {
     let (tx, _rx) = mpsc::channel(8);
-    let mut a = App::test_fixture();
+    let mut a = App::test_fixture_unpersisted();
     let cmd = "mur channel repair";
     offer(
         &mut a,
@@ -326,7 +326,7 @@ async fn tab_then_enter_submits_the_chip_command() {
 #[tokio::test]
 async fn enter_with_a_draft_never_picks_a_chooser_reply() {
     let (tx, _rx) = mpsc::channel(8);
-    let mut a = App::test_fixture();
+    let mut a = App::test_fixture_unpersisted();
     chooser(&mut a);
     a.set_input("my own words");
     handle_event(&mut a, Event::Key(press(KeyCode::Enter)), &tx).await;
@@ -345,7 +345,7 @@ async fn enter_with_a_draft_never_picks_a_chooser_reply() {
 #[tokio::test]
 async fn chooser_keeps_enter_and_digits_when_a_chip_is_up() {
     let (tx, _rx) = mpsc::channel(8);
-    let mut a = App::test_fixture();
+    let mut a = App::test_fixture_unpersisted();
     offer(&mut a, restart_chip());
     chooser(&mut a);
     // A restart chip inserts like any other: Tab is the chip's, digits and

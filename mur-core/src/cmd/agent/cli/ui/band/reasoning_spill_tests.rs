@@ -56,7 +56,7 @@ struct Run {
 
 fn run(chunk_chars: usize) -> Run {
     let viewport = crate::cmd::agent::cli::term::viewport_h_for(ROWS);
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     app.render_mode = RenderMode::Inline;
     app.width = COLS;
     let mut term = Terminal::with_options(
@@ -140,7 +140,7 @@ fn reasoning_and_every_paragraph_land_exactly_once() {
 #[test]
 fn reasoning_after_first_spill_lands_exactly_once() {
     let viewport = crate::cmd::agent::cli::term::viewport_h_for(ROWS);
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     app.render_mode = RenderMode::Inline;
     app.width = COLS;
     let mut term = Terminal::with_options(

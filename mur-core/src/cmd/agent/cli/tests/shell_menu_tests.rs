@@ -40,7 +40,7 @@ fn murmur_tree() -> tempfile::TempDir {
 }
 
 fn app_in(t: &tempfile::TempDir) -> App {
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     app.cwd = Some(t.path().to_path_buf());
     app.path_bins = Some(vec!["mur".into(), "cargo".into()]);
     app

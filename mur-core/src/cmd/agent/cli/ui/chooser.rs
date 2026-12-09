@@ -141,7 +141,7 @@ mod chooser_floor_tests {
     /// Three suggested replies, each with a description — the shape from the
     /// report.
     fn app_with_three_options() -> App {
-        let mut a = App::test_fixture();
+        let mut a = App::test_fixture_unpersisted();
         a.completion = Some(CompletionState {
             items: vec![
                 option("open the PR", "wait for CI, then tag"),

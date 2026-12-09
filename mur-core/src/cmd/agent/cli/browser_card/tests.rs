@@ -58,7 +58,7 @@ fn login_card_with(rows: Vec<ProfileRow>, port: Option<u16>, login_offer: Offer)
 }
 
 fn text(c: &State) -> String {
-    let t = crate::cmd::agent::cli::app::App::test_fixture().theme;
+    let t = crate::cmd::agent::cli::app::App::test_fixture_unpersisted().theme;
     lines(c, t)
         .iter()
         .map(|l| {
@@ -364,7 +364,7 @@ fn cancel_login_drops_the_sender() {
 #[test]
 fn ssh_card_outranks_the_browser_card() {
     let (tx, _rx) = tokio::sync::mpsc::channel(4);
-    let mut app = crate::cmd::agent::cli::app::App::test_fixture();
+    let mut app = crate::cmd::agent::cli::app::App::test_fixture_unpersisted();
     app.browser.card = Some(Box::new(login_card(vec![row("a", Offer::Offered)], None)));
     // Browser card alone: it owns the key and Esc closes it.
     assert!(crate::cmd::agent::cli::cards::on_key(
@@ -387,7 +387,7 @@ fn ssh_card_outranks_the_browser_card() {
 #[test]
 fn browser_requests_with_nothing_pending_says_so() {
     let (tx, _rx) = tokio::sync::mpsc::channel(4);
-    let mut app = crate::cmd::agent::cli::app::App::test_fixture();
+    let mut app = crate::cmd::agent::cli::app::App::test_fixture_unpersisted();
     let home = tempfile::tempdir().unwrap();
     app.home = home.path().to_path_buf();
     super::command(&mut app, &[], &tx);
