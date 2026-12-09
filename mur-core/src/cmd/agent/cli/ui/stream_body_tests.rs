@@ -284,6 +284,9 @@ fn review7_table_whitespace_matches_the_renderer() {
         "| a | b |\n|---|\n| 1 | 2 |\n",
         "\t| a |\n|---|\n| 1 |\n",
         "\u{a0}| a |\n|---|\n| 1 |\n",
+        // A body row's escaped `\|` is no extra cell, so the row stays in.
+        "| a | b |\n|---|---|\n| 1 \\| x | 2 |\n| 3 | 4 |\n",
+        "| a | b |\r\n|---|---|\r\n| 1 \\| x | 2 |\r\n",
     ] {
         let ours = table_spans(text).first().map(|t| (t.start, t.rows_end));
         assert_eq!(ours, pulldown_table(text), "{text:?}");
