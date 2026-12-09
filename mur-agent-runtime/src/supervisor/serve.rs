@@ -217,11 +217,11 @@ pub(super) async fn serve(boot: boot::Boot) -> anyhow::Result<()> {
     if let Some(sock) = pre_socket {
         lock_transports.unix_socket = Some(sock.canonical.to_string_lossy().to_string());
         let d = dispatcher.clone();
-        let policy = std::sync::Arc::new(crate::communication_policy::AcceptPolicy {
-            accepts_from: profile.inner.communication.accepts_from.clone(),
-            agents_dir: mur_home.join("agents"),
-            self_pid: std::process::id(),
-        });
+        let policy = std::sync::Arc::new(crate::communication_policy::AcceptPolicy::for_member(
+            &mur_home,
+            profile.inner.communication.accepts_from.clone(),
+            std::process::id(),
+        ));
         transport_tasks.push(tokio::spawn(async move {
             serve_unix_listener_reporting(
                 d,

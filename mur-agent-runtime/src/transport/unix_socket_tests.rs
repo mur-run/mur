@@ -33,6 +33,10 @@ impl MethodHandler for Tools {
 const TOKEN: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
 
 async fn serve(self_pid: u32) -> (tempfile::TempDir, PathBuf) {
+    serve_with(self_pid, &["*"]).await
+}
+
+async fn serve_with(self_pid: u32, accepts_from: &[&str]) -> (tempfile::TempDir, PathBuf) {
     let mut d = Dispatcher::new().with_owner_gate(
         "alice",
         crate::hitl::authority::ApprovalAuthority::new(Some(TOKEN.into()), true),
@@ -49,11 +53,12 @@ async fn serve(self_pid: u32) -> (tempfile::TempDir, PathBuf) {
         .tempdir_in("/tmp")
         .unwrap();
     let sock = dir.path().join("a.sock");
-    let policy = Arc::new(AcceptPolicy {
-        accepts_from: vec!["*".into()],
-        agents_dir: dir.path().join("agents"),
+    // Built the way `serve` builds it, with the temp dir as the member's home.
+    let policy = Arc::new(AcceptPolicy::for_member(
+        dir.path(),
+        accepts_from.iter().map(|s| s.to_string()).collect(),
         self_pid,
-    });
+    ));
     let (_tx, rx) = mpsc::channel(1);
     tokio::spawn(serve_unix_gated(
         Arc::new(d),
@@ -171,4 +176,74 @@ async fn a_peer_agent_may_stop_the_task_it_submitted() {
         json!(-32011),
         "someone else's task: {v}"
     );
+}
+
+/// Write a running.lock under `agents_dir/<name>` naming this process.
+fn register_self_as(agents_dir: &std::path::Path, name: &str) {
+    let d = agents_dir.join(name);
+    std::fs::create_dir_all(&d).unwrap();
+    let lock = json!({
+        "schema": 1, "uuid": "u", "name": name, "pid": std::process::id(), "ppid": 0,
+        "started_at": "t", "binary_version": "v",
+        "transports": {"stdio": false, "unix_socket": null, "tcp": null, "webhook": null},
+        "card_digest": "d", "capabilities": []
+    });
+    std::fs::write(d.join("running.lock"), lock.to_string()).unwrap();
+}
+
+/// #2555: `AcceptPolicy::for_member` joins `agents` onto the home it is
+/// given. It does not check which home `serve` passes in; that wiring is
+/// pinned by `tests/member_names_caller_from_own_home.rs`, which boots the
+/// real runtime.
+#[test]
+fn a_members_accept_policy_reads_its_own_agents_dir() {
+    let member = tempfile::tempdir().unwrap();
+    let p = AcceptPolicy::for_member(member.path(), vec!["friend".into()], 7);
+    assert_eq!(p.agents_dir, member.path().join("agents"));
+    assert_eq!(p.accepts_from, ["friend"]);
+    assert_eq!(p.self_pid, 7);
+}
+
+/// #2555: a second `MUR_HOME`'s agent records and token gain a caller
+/// nothing at a member's socket. This drives the member's listener directly;
+/// it does not run `mur fleet run` or `mur agent send`.
+///
+/// - The member names its caller from its own `<home>/agents`. A running
+///   lock for this process under a second, unrelated home is never read:
+///   the member still sees `bob`, whom its `accepts_from` refuses.
+/// - An owner proof minted with a token the member does not hold (standing
+///   in for the one a throwaway home would carry) is refused, the same as a
+///   call with no proof.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn a_second_homes_lock_and_token_gain_nothing_at_a_member_socket() {
+    let other_home = tempfile::tempdir().unwrap();
+    let foreign_token = "ff".repeat(32);
+    assert_ne!(foreign_token, TOKEN);
+
+    let (dir, sock) = serve_with(1, &["friend"]).await;
+    register_self_as(&dir.path().join("agents"), "bob");
+    register_self_as(&other_home.path().join("agents"), "friend");
+
+    let v = call(&sock, "ping").await;
+    assert_eq!(v["error"]["code"], json!(-32011), "bob is refused: {v}");
+    assert!(
+        v["error"]["message"].as_str().unwrap().contains("'bob'"),
+        "named from the member's agents dir, not the caller's: {v}"
+    );
+
+    // Same caller, open list: it may talk, but a proof minted with a token
+    // the member does not hold is no proof here.
+    let (dir, sock) = serve(1).await;
+    register_self_as(&dir.path().join("agents"), "bob");
+    let mut p = json!({});
+    p[mur_common::owner_call::PARAM] = json!(mur_common::owner_call::mint(
+        &foreign_token,
+        "alice",
+        "secret/set",
+        &json!({})
+    ));
+    let v = call_with(&sock, "secret/set", p).await;
+    assert_eq!(v["error"]["code"], json!(-32011), "foreign proof: {v}");
+    assert!(v.get("result").is_none(), "{v}");
 }
