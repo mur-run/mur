@@ -189,10 +189,25 @@ fn opaque_uses_ok(seg: &[Word], opaque: &HashSet<String>) -> bool {
             }
         }
         // The shape is counted in written words, but `test` dispatches on the
-        // arguments bash hands it. `test "$x" = $y` is three words and, with
-        // `y='a -o -v *'`, six arguments. So every operand must be one
-        // argument whatever it expands to: nothing bash may split or glob.
-        let one = |w: &Word| !w.bare_expansion;
+        // number of arguments bash hands it (POSIX `test`: the 0-4 argument
+        // rules; beyond four is unspecified). `test "$x" = $y` is three words
+        // and, with `y='a -o -v *'`, six arguments. Quoting alone does not
+        // fix the count either: `"$@"` and `"${a[@]}"` expand to any number
+        // of arguments, and `"${y@P}"` runs code while expanding.
+        //
+        // So operands are allowlisted, not screened: an operand is either a
+        // word with no expansion at all, or exactly `"$NAME"` / `"${NAME}"`
+        // of an opaque name. Those are the only two forms this pass can
+        // prove are one argument; everything else asks.
+        let one = |w: &Word| {
+            if w.bare_expansion {
+                return false;
+            }
+            if uses(w) {
+                return w.quoted && var_ref(&w.text).is_some_and(|n| opaque.contains(n));
+            }
+            !w.text.contains(['$', '`'])
+        };
         let fixed_shape = match args {
             [op, a] => lit(op, TEST_UNARY_OPS) && one(a),
             [a, op, b] => lit(op, TEST_BINARY_OPS) && one(a) && one(b),

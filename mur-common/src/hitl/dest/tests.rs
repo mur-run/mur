@@ -357,6 +357,23 @@ fn substitution_outside_the_proved_shapes_still_asks() {
         r#"x=$(cat f); test "-n" "$x""#,
         r#"x=$(cat f); [ -n "$x""#,
         r#"x=$(cat f); test "$x" "$x" 1"#,
+        // Quoted is not the same as one argument: `"$@"` / `"${a[@]}"` are
+        // any number of them, and `"${y@P}"` runs code while it expands.
+        // Operands are allowlisted: no expansion, or exactly the opaque name.
+        r#"x=$(cat f); test "$x" = "${y@P}""#,
+        r#"x=$(cat f); [ "$x" = "${y@P}" ]"#,
+        r#"x=$(cat f); test "$x" = "$@""#,
+        r#"x=$(cat f); [ "$x" != "$@" ]"#,
+        r#"x=$(cat f); test "$x" = "$*""#,
+        r#"x=$(cat f); test "$x" = "${BASH_VERSINFO[@]}""#,
+        r#"x=$(cat f); [ "$x" = "${BASH_VERSINFO[@]}" ]"#,
+        r#"x=$(cat f); test "$x" = "$y""#,
+        r#"x=$(cat f); [ "$x" = "$y" ]"#,
+        r#"x=$(cat f); test "$x" = "${y}""#,
+        r#"x=$(cat f); test "$x" = "a$y""#,
+        r#"x=$(cat f); test "$x" = "${y:-a}""#,
+        r#"x=$(cat f); test "$x" = "${!y}""#,
+        r#"x=$(cat f); test -z "$x" "$@""#,
         // Shapes are counted in written words, `test` in run-time arguments:
         // an unquoted operand can split or glob into `= a -o -v 'a[…]'`.
         r#"x=$(cat f); for y in 'a -o -v *'; do test "$x" = $y; done"#,
@@ -448,5 +465,99 @@ fn lift_refuses_a_comment_that_moves_a_quote_by_itself() {
         "x=$(cat f #'\n); rm -rf a; echo #')",
     ] {
         assert_eq!(lift(line, |_| true), None, "must refuse: {line:?}");
+    }
+}
+
+/// Operands the differential test below combines. The first two are the
+/// opaque value; the rest are siblings, some provable and some hostile.
+const DIFF_OPERANDS: &[&str] = &[
+    r#""$x""#,
+    r#""${x}""#,
+    "1",
+    "a/b.c",
+    "-v",
+    "''",
+    r#""a b""#,
+    "'a -o -v *'",
+    "$x",
+    "$y",
+    r#""$y""#,
+    r#""$@""#,
+    r#""$*""#,
+    r#""a$y""#,
+    "*",
+    "{a,-v}",
+];
+
+/// What the substitution "prints" in the differential test: values that turn
+/// into operators, vanish, or name an array index if bash re-reads them.
+const DIFF_HOSTILE_OUTPUT: &[&str] = &["a -o -v *", "", "-v", "! = (", "a[$(echo hi)]", "-n"];
+
+/// The proof counts written words; `test` dispatches on the arguments bash
+/// hands it (POSIX `test`, the 1-4 argument rules). This runs every accepted
+/// line in a real bash with `test` / `[` replaced by an argument counter and
+/// the substitution printing hostile text, and requires the two counts to
+/// agree. A form the classifier cannot prove is one argument must not be in
+/// the accepted set at all.
+#[test]
+fn every_accepted_test_shape_is_the_argument_count_bash_runs() {
+    use std::process::Command;
+    let usable = Command::new("bash")
+        .args(["-c", "echo ok"])
+        .output()
+        .is_ok_and(|o| o.status.success() && o.stdout.starts_with(b"ok"));
+    if !usable {
+        return; // no usable bash here; the structural tests above still hold
+    }
+    let is_opaque = |o: &str| o.contains("x\"") || o.contains("x}\"");
+    let mut cases: Vec<(String, usize)> = Vec::new();
+    for (open, close) in [("test", ""), ("[", " ]")] {
+        for a in DIFF_OPERANDS {
+            for op in ["-z", "-n"] {
+                cases.push((format!("x=$(cat f); {open} {op} {a}{close}"), 2));
+            }
+            for b in DIFF_OPERANDS
+                .iter()
+                .filter(|b| is_opaque(a) || is_opaque(b))
+            {
+                for op in ["=", "!="] {
+                    cases.push((format!("x=$(cat f); {open} {a} {op} {b}{close}"), 3));
+                }
+            }
+        }
+    }
+    cases.retain(|(cmd, _)| cmd.contains("\"$x\"") || cmd.contains("\"${x}\""));
+    let accepted: Vec<&(String, usize)> = cases
+        .iter()
+        .filter(|(cmd, _)| scope(cmd).as_deref() == Some("local:ro"))
+        .collect();
+    // Not vacuous, and not everything: the hostile siblings were filtered.
+    assert!(accepted.len() > 20, "accepted only {}", accepted.len());
+    assert!(accepted.len() < cases.len());
+    for hostile in [
+        "$y", "\"$y\"", "\"$@\"", "\"$*\"", "\"a$y\"", " * ", "{a,-v}", " $x",
+    ] {
+        assert!(
+            accepted.iter().all(|(cmd, _)| !cmd.contains(hostile)),
+            "accepted an operand that is not provably one argument: {hostile}"
+        );
+    }
+    let prelude = "function test { echo $#; }; function [ { echo $(($# - 1)); }; \
+                   cat() { printf '%s' \"$H\"; }; set -- p1 'p 2'; y='a -o -v *'";
+    let body: Vec<&str> = accepted.iter().map(|(cmd, _)| cmd.as_str()).collect();
+    let script = format!("{prelude}\n{}\n", body.join("\n"));
+    let want: Vec<String> = accepted.iter().map(|(_, n)| n.to_string()).collect();
+    for out in DIFF_HOSTILE_OUTPUT {
+        let run = Command::new("bash")
+            .args(["-c", &script])
+            .env("H", out)
+            .output()
+            .expect("bash runs");
+        assert!(run.status.success(), "bash failed: {run:?}");
+        let got: Vec<&str> = std::str::from_utf8(&run.stdout).unwrap().lines().collect();
+        for ((cmd, _), (g, w)) in accepted.iter().zip(got.iter().zip(&want)) {
+            assert_eq!(g, w, "output {out:?}: argument count differs for {cmd}");
+        }
+        assert_eq!(got.len(), want.len(), "output {out:?}: a line did not run");
     }
 }
