@@ -63,8 +63,7 @@ fn setext_spaced() -> String {
 }
 
 /// Review on #2761: a two-line Setext heading and a heading whose text opens
-/// with `<`. (A pipeless table is covered in `setext_tests`: the table
-/// holdback only knows `|`-led rows, so one streams raw regardless.)
+/// with `<`. (Pipeless tables have their own corpus, `pipeless`.)
 fn setext_review() -> String {
     let mut s = String::new();
     for i in 0..4 {
@@ -72,6 +71,33 @@ fn setext_review() -> String {
     }
     s.push_str("First S00\nSecond S01\n=========\n");
     s.push_str("<https://example.com> S02\n---------\nTail Z00 line.\n");
+    s
+}
+
+/// A pipeless table (#2765) after a dense paragraph run: its header opens a
+/// paragraph, so it needs the blank line above it. Before #2765 its rows
+/// streamed raw into scrollback whenever the band overflowed mid-table.
+fn pipeless() -> String {
+    let mut s = String::new();
+    for i in 0..6 {
+        s.push_str(&format!("Para P{i:02} line.\n"));
+    }
+    s.push_str("\nHDRA | HDRB\n--- | ---\n");
+    for i in 0..4 {
+        s.push_str(&format!("T{i:02} | v{i}\n"));
+    }
+    s.push_str("\nTail Z00 line.\n");
+    s
+}
+
+/// Pipeless lines that are prose: each opens a paragraph, so each is held
+/// back until the next line decides it, and none may stall the spill.
+fn pipeless_prose() -> String {
+    let mut s = String::new();
+    for i in 0..8 {
+        s.push_str(&format!("Pipe Q{i:02} | is just prose\n\n"));
+    }
+    s.push_str("Tail Z00 line.\n");
     s
 }
 
@@ -130,6 +156,18 @@ fn check(text: &str, deltas: &[&str], vh: u16, what: &str) {
             ctx()
         );
     }
+    if text.contains("--- | ---") {
+        assert!(
+            !all.contains("HDRA | HDRB") && !all.contains("--- | ---") && !all.contains("T00 |"),
+            "raw pipeless table text: {}",
+            ctx()
+        );
+        assert!(
+            all.contains('╭') && all.contains('╰'),
+            "pipeless table not framed: {}",
+            ctx()
+        );
+    }
     if text.contains("=========") {
         assert!(
             !all.lines().any(|l| {
@@ -163,7 +201,7 @@ fn check(text: &str, deltas: &[&str], vh: u16, what: &str) {
     }
 }
 
-fn corpora() -> [(&'static str, String); 6] {
+fn corpora() -> [(&'static str, String); 8] {
     [
         ("dense", dense()),
         ("spaced", spaced()),
@@ -171,6 +209,8 @@ fn corpora() -> [(&'static str, String); 6] {
         ("setext_dense", setext_dense()),
         ("setext_spaced", setext_spaced()),
         ("setext_review", setext_review()),
+        ("pipeless", pipeless()),
+        ("pipeless_prose", pipeless_prose()),
     ]
 }
 
@@ -195,6 +235,8 @@ per_corpus!(whole_line_and_char_deltas:
     whole_line_and_char_deltas_setext_dense => setext_dense,
     whole_line_and_char_deltas_setext_spaced => setext_spaced,
     whole_line_and_char_deltas_setext_review => setext_review,
+    whole_line_and_char_deltas_pipeless => pipeless,
+    whole_line_and_char_deltas_pipeless_prose => pipeless_prose,
 );
 
 fn whole_line_and_char_deltas(name: &str, text: &str) {
@@ -263,6 +305,16 @@ per_corpus_height!(
         every_line_split_setext_review_vh6_7 => [6, 7],
         every_line_split_setext_review_vh8_10 => [8, 10],
         every_line_split_setext_review_vh14 => [14];
+    pipeless:
+        every_line_split_pipeless_vh4_5 => [4, 5],
+        every_line_split_pipeless_vh6_7 => [6, 7],
+        every_line_split_pipeless_vh8_10 => [8, 10],
+        every_line_split_pipeless_vh14 => [14];
+    pipeless_prose:
+        every_line_split_pipeless_prose_vh4_5 => [4, 5],
+        every_line_split_pipeless_prose_vh6_7 => [6, 7],
+        every_line_split_pipeless_prose_vh8_10 => [8, 10],
+        every_line_split_pipeless_prose_vh14 => [14];
 );
 
 fn every_line_split(name: &str, text: &str, heights: &[u16]) {

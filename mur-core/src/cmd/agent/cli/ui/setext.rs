@@ -68,7 +68,7 @@ fn md_trim(s: &str) -> &str {
 }
 
 /// Whether `line` is blank to the renderer: only [`MD_BLANK`].
-fn is_blank(line: &str) -> bool {
+pub(super) fn is_blank(line: &str) -> bool {
     line.trim_matches(MD_BLANK).is_empty()
 }
 
@@ -90,7 +90,7 @@ fn is_underline(line: &str) -> bool {
 
 /// Whether `line` is a thematic break (CommonMark §4.1): three or more of
 /// one of `-`, `*`, `_`, spaces allowed between, up to three spaces of indent.
-fn is_thematic_break(line: &str) -> bool {
+pub(super) fn is_thematic_break(line: &str) -> bool {
     let indent = line.bytes().take_while(|&b| b == b' ').count();
     let t = line.trim_matches(MD_BLANK);
     let Some(first) = t.bytes().next().filter(|b| matches!(b, b'-' | b'*' | b'_')) else {
@@ -301,7 +301,7 @@ pub(super) fn is_delimiter_row(line: &str, header: &str, header_first: bool) -> 
 /// Whether `line` can only be paragraph text: it opens no other block.
 /// `in_para` decides indented lines — inside a paragraph they continue it,
 /// outside one they are indented code.
-fn is_text(line: &str, in_para: bool) -> bool {
+pub(super) fn is_text(line: &str, in_para: bool) -> bool {
     let indent = line.bytes().take_while(|&b| b == b' ').count();
     if indent > 3 && !in_para {
         return false;
