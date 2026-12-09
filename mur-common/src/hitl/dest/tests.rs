@@ -517,8 +517,11 @@ fn every_accepted_test_shape_is_the_argument_count_bash_runs() {
         .is_ok_and(|o| o.status.success() && o.stdout.starts_with(b"ok"));
     if !usable {
         // CI must run the differential half; elsewhere say that it did not.
+        // Windows is exempt: the `bash` found first there can be the WSL
+        // launcher, which exits at once (see `every_accepted_line_parses_in_bash`),
+        // and how bash counts arguments is a property of bash, not of the OS.
         assert!(
-            std::env::var_os("CI").is_none(),
+            cfg!(windows) || std::env::var_os("CI").is_none(),
             "bash is required for the differential test on CI"
         );
         eprintln!("skipped: no usable bash, the differential test did not run");
