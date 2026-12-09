@@ -6,6 +6,7 @@
 //! band height and many delta splits and checks the same invariants on each.
 
 use super::table_hold_tests::Run;
+use crate::cmd::agent::cli::ui::setext::HELD_LINES_MAX;
 
 /// Prose with no blank lines (the shape that tears), then a table, then prose.
 fn dense() -> String {
@@ -101,6 +102,50 @@ fn pipeless_prose() -> String {
     s
 }
 
+/// Review on #2775: the HTML-block cases of #2761 review 7 in the streaming
+/// matrix. Inside a `<div>` block a thematic break, an ATX heading, pipe
+/// rows and a `- - -` are HTML text; the block ends at the blank line and
+/// headings resume. A one-line comment ends on its own line. The block's
+/// lines carry no marker: the renderer draws nothing for HTML, so they show
+/// only where they were committed raw.
+fn setext_html() -> String {
+    let mut s = String::new();
+    for i in 0..4 {
+        s.push_str(&format!("Para P{i:02} line.\n"));
+    }
+    s.push_str(
+        "<div>\n***\n# Not a heading\n| x | y |\n|---|---|\n- - -\n\nTitle S00\n=========\n",
+    );
+    for i in 0..4 {
+        s.push_str(&format!("Body B{i:02} line.\n"));
+    }
+    s.push_str("<!-- c -->\nOther S01\n---------\nTail Z00 line.\n");
+    s
+}
+
+/// Review on #2775: the whitespace cases of #2761 reviews 4, 5 and 7 in the
+/// streaming matrix. A NBSP after a `|` is cell content, so `|---|` below
+/// it underlines a heading rather than confirming a table; a leading VT
+/// makes a line text; trailing VT/FF is whitespace on heading and underline.
+fn setext_ws() -> String {
+    let mut s = String::new();
+    for i in 0..2 {
+        s.push_str(&format!("Para P{i:02} line.\n"));
+    }
+    s.push_str("\n| Hd S00 |\u{a0}\n|---|\n=========\n");
+    // List items, which no holdback keeps: a spill stalled at the heading
+    // above them leaves them all in the band (see `check`).
+    for i in 0..12 {
+        s.push_str(&format!("- Body B{i:02} line.\n"));
+    }
+    s.push_str("\n\x0bLead S01\n=========\nTrail S02\x0c\n---------\x0b\n");
+    // Enough text below the last heading that it spills while streaming.
+    for i in 0..14 {
+        s.push_str(&format!("Tail Z{i:02} line.\n"));
+    }
+    s
+}
+
 /// The 24-column rule the renderer draws for a thematic break.
 const RULE: &str = "────────────────────────";
 
@@ -113,6 +158,22 @@ fn markers(text: &str) -> Vec<String> {
         })
         .map(str::to_string)
         .chain(text.contains("HDRA").then(|| "HDRA".to_string()))
+        .collect()
+}
+
+/// Markers on the line right above a Setext underline: whatever else of the
+/// paragraph spilled, that line is always held, so it must render as a
+/// heading. (A thematic-break-shaped `---` is one too: below paragraph text
+/// the renderer reads it as an underline.)
+fn underlined(text: &str) -> Vec<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    lines
+        .windows(2)
+        .filter(|w| {
+            let u = w[1].trim_matches(|c: char| c.is_ascii_whitespace() || c == '\x0b');
+            u.len() >= 3 && (u.bytes().all(|b| b == b'=') || u.bytes().all(|b| b == b'-'))
+        })
+        .flat_map(|w| markers(w[0]))
         .collect()
 }
 
@@ -130,12 +191,38 @@ fn bold_rows(buf: &ratatui::buffer::Buffer) -> Vec<String> {
         .collect()
 }
 
+/// While a reply streams, a line far enough above its tail has spilled: the
+/// band keeps at most its own height plus the Setext hold, so a line two
+/// bands up that is not in scrollback means the spill stalled there (#2761
+/// review 7, #2775 review).
+fn assert_spilling(r: &Run, fed: &str, vh: u16, what: &str) {
+    let lines: Vec<&str> = fed.lines().collect();
+    let spilled = lines
+        .len()
+        .saturating_sub(2 * usize::from(vh) + HELD_LINES_MAX);
+    if spilled == 0 {
+        return;
+    }
+    let sb = r.scrollback().join("\n");
+    for m in lines[..spilled].iter().flat_map(|l| markers(l)) {
+        assert!(
+            sb.contains(m.as_str()),
+            "{m} stalled in the band: {what} vh={vh}:\n{sb}"
+        );
+    }
+}
+
 /// Stream `text` in the given deltas, settle, and check the invariants.
 fn check(text: &str, deltas: &[&str], vh: u16, what: &str) {
     let mut r = Run::with_rows(80, vh, vh + 3);
+    let mut fed = 0usize;
     for d in deltas {
         r.app.append_delta(d, false);
         r.tick();
+        fed += d.len();
+        if d.ends_with('\n') {
+            assert_spilling(&r, &text[..fed], vh, what);
+        }
     }
     r.app.finish_agent_turn(text.to_string(), None);
     r.app.push_system("next note");
@@ -144,7 +231,7 @@ fn check(text: &str, deltas: &[&str], vh: u16, what: &str) {
     }
     let all = [r.scrollback(), r.screen()].concat().join("\n");
     let ctx = || format!("{what} vh={vh}:\n{all}");
-    if text.contains("|---|") {
+    if text.contains("| HDRA") {
         assert!(
             !all.contains("| HDRA") && !all.contains("|---|") && !all.contains("| T0"),
             "raw table text: {}",
@@ -155,6 +242,8 @@ fn check(text: &str, deltas: &[&str], vh: u16, what: &str) {
             "not framed: {}",
             ctx()
         );
+    } else if !text.contains("--- | ---") {
+        assert!(!all.contains('╭'), "framed as a table: {}", ctx());
     }
     if text.contains("--- | ---") {
         assert!(
@@ -171,21 +260,26 @@ fn check(text: &str, deltas: &[&str], vh: u16, what: &str) {
     if text.contains("=========") {
         assert!(
             !all.lines().any(|l| {
-                let t = l.trim();
+                // A trailing VT or FF reaches the screen as U+FFFD (`scrub`).
+                let t = l.trim_matches(|c: char| c.is_whitespace() || c == '\u{fffd}');
                 t == "=========" || t == "---------" || t == RULE
             }),
             "raw setext underline: {}",
             ctx()
         );
     }
-    if text.contains("First S00") {
+    let mut styled = underlined(text);
+    if text.contains("First S00") || text.contains("| Hd S00") {
+        styled.extend(["S00", "S01", "S02"].map(String::from));
+    }
+    if !styled.is_empty() {
         let bold = [r.term.backend().scrollback(), r.term.backend().buffer()]
             .into_iter()
             .flat_map(bold_rows)
             .collect::<Vec<_>>();
-        for m in ["S00", "S01", "S02"] {
+        for m in &styled {
             assert!(
-                bold.iter().any(|l| l.contains(m)),
+                bold.iter().any(|l| l.contains(m.as_str())),
                 "heading line {m} not styled: {}",
                 ctx()
             );
@@ -201,7 +295,9 @@ fn check(text: &str, deltas: &[&str], vh: u16, what: &str) {
     }
 }
 
-fn corpora() -> [(&'static str, String); 8] {
+/// Every corpus but `setext_ws`: its VT and FF are control characters, which
+/// plain output replaces by design (`scrub_str`), so it is not verbatim.
+fn corpora() -> [(&'static str, String); 9] {
     [
         ("dense", dense()),
         ("spaced", spaced()),
@@ -211,6 +307,7 @@ fn corpora() -> [(&'static str, String); 8] {
         ("setext_review", setext_review()),
         ("pipeless", pipeless()),
         ("pipeless_prose", pipeless_prose()),
+        ("setext_html", setext_html()),
     ]
 }
 
@@ -237,6 +334,8 @@ per_corpus!(whole_line_and_char_deltas:
     whole_line_and_char_deltas_setext_review => setext_review,
     whole_line_and_char_deltas_pipeless => pipeless,
     whole_line_and_char_deltas_pipeless_prose => pipeless_prose,
+    whole_line_and_char_deltas_setext_html => setext_html,
+    whole_line_and_char_deltas_setext_ws => setext_ws,
 );
 
 fn whole_line_and_char_deltas(name: &str, text: &str) {
@@ -315,6 +414,16 @@ per_corpus_height!(
         every_line_split_pipeless_prose_vh6_7 => [6, 7],
         every_line_split_pipeless_prose_vh8_10 => [8, 10],
         every_line_split_pipeless_prose_vh14 => [14];
+    setext_html:
+        every_line_split_setext_html_vh4_5 => [4, 5],
+        every_line_split_setext_html_vh6_7 => [6, 7],
+        every_line_split_setext_html_vh8_10 => [8, 10],
+        every_line_split_setext_html_vh14 => [14];
+    setext_ws:
+        every_line_split_setext_ws_vh4_5 => [4, 5],
+        every_line_split_setext_ws_vh6_7 => [6, 7],
+        every_line_split_setext_ws_vh8_10 => [8, 10],
+        every_line_split_setext_ws_vh14 => [14];
 );
 
 fn every_line_split(name: &str, text: &str, heights: &[u16]) {
@@ -462,7 +571,6 @@ fn review7_unicode_space_pipe_heading_does_not_stall_the_spill() {
 /// lands raw.
 #[test]
 fn long_paragraph_spills_while_it_streams() {
-    use crate::cmd::agent::cli::ui::setext::HELD_LINES_MAX;
     let mut para = String::new();
     for i in 0..24 {
         para.push_str(&format!("Long L{i:02} line.\n"));
