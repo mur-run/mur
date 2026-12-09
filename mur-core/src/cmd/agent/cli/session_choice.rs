@@ -6,21 +6,32 @@
 //! `message/send`; the runtime keys the choice by it, so it applies to this
 //! window's turns only.
 //!
-//! The runtime holds those choices in memory. When it restarts they are
-//! gone, so before each turn this module compares the runtime's start
-//! (`running.lock` pid + `started_at`) with the one the choices were sent
-//! to and, if it changed, sends them again.
+//! The runtime holds those choices in memory, and three things can make it
+//! hold something other than what this window shows:
+//!
+//! - it restarted. Seen here before each turn — the runtime's start
+//!   (`running.lock` pid + `started_at`) differs from the one the choices
+//!   were sent to — and the choices are sent again first.
+//! - it evicted this window's entry to make room for others.
+//! - a resend of an older choice landed after a newer one.
+//!
+//! The last two are invisible from here, so every turn also states what
+//! this window expects ([`EXPECT_PARAM`]). A runtime that holds something
+//! else refuses the turn before it starts; [`TurnSync`] then sends the whole
+//! choice again and replays the turn. A turn never runs on a setting the
+//! window is not showing without a note saying so.
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
+use mur_common::llm::Effort;
+use mur_common::session_choice::{
+    EXPECT_EFFORT, EXPECT_MODEL, EXPECT_PARAM, MISMATCH_MARKER, SESSION_PARAM,
+};
 use serde_json::{Value, json};
 
 use crate::a2a_dial::{DialMode, dial_method};
-
-/// The params key every session-scoped call carries.
-pub(crate) const SESSION_PARAM: &str = "session_id";
 
 /// Which runtime start (`pid@started_at`) holds each half of the choice.
 /// Tracked per half: a restart followed by a fresh `/model` must still
@@ -37,7 +48,7 @@ pub struct SessionChoice {
     pub id: String,
     pub model_ref: Option<String>,
     pub effort: Option<mur_common::llm::Effort>,
-    /// Shared with in-flight [`Reapply`]s, which record a resend only once
+    /// Shared with in-flight [`TurnSync`]s, which record a resend only once
     /// it succeeded — a failed one is retried on the next turn.
     applied: Arc<Mutex<Applied>>,
 }
@@ -82,22 +93,53 @@ impl SessionChoice {
         json!({ "level": level, SESSION_PARAM: self.id })
     }
 
-    /// Ready a turn's `message/send` params: tag them with this window's
-    /// session, and hand back what must be resent first if the runtime
-    /// restarted since this window chose anything.
-    pub fn prepare(&mut self, home: &Path, agent: &str, params: &mut Value) -> Option<Reapply> {
+    /// Ready a turn's `message/send` params — tag them with this window's
+    /// session and what it expects the runtime to hold for it — and hand
+    /// back what keeps that true while the turn is sent. Only a file read
+    /// here; the dials run on the turn's stream thread ([`TurnSync::run`]) so
+    /// a slow runtime never freezes the window.
+    pub fn prepare(&self, home: &Path, agent: &str, params: &mut Value) -> TurnSync {
         self.tag(params);
-        self.take_reapply(home, agent)
+        if let Some(o) = params.as_object_mut() {
+            o.insert(EXPECT_PARAM.to_string(), self.expectation());
+        }
+        self.turn_sync(runtime_start(home, agent))
     }
 
-    /// Record that the running runtime now holds this window's model.
-    pub fn mark_model_applied(&self, home: &Path, agent: &str) {
-        self.applied().model = runtime_start(home, agent);
+    /// What this window believes the runtime holds for it.
+    fn expectation(&self) -> Value {
+        json!({
+            EXPECT_MODEL: self.model_ref,
+            EXPECT_EFFORT: self.effort.map(|e| e.as_str()),
+        })
     }
 
-    /// Record that the running runtime now holds this window's effort.
-    pub fn mark_effort_applied(&self, home: &Path, agent: &str) {
-        self.applied().effort = runtime_start(home, agent);
+    fn turn_sync(&self, runtime: Option<String>) -> TurnSync {
+        TurnSync {
+            id: self.id.clone(),
+            model: self.model_ref.clone(),
+            effort: self.effort,
+            stale: self.stale(runtime.as_deref()),
+            runtime,
+            applied: Arc::clone(&self.applied),
+        }
+    }
+
+    /// The runtime start a `model/set` / `effort/set` is about to be sent
+    /// to. Read BEFORE the dial: read after, a runtime that restarted in
+    /// between would be recorded as holding a choice only its predecessor got.
+    pub fn runtime_now(home: &Path, agent: &str) -> Option<String> {
+        runtime_start(home, agent)
+    }
+
+    /// Record that the runtime running as `at` holds this window's model.
+    pub fn mark_model_applied(&self, at: Option<String>) {
+        self.applied().model = at;
+    }
+
+    /// Record that the runtime running as `at` holds this window's effort.
+    pub fn mark_effort_applied(&self, at: Option<String>) {
+        self.applied().effort = at;
     }
 
     /// What of the choice the runtime running as `now` does not hold:
@@ -112,62 +154,119 @@ impl SessionChoice {
             self.effort.is_some() && a.effort.as_deref() != Some(now),
         )
     }
-
-    /// Before a turn: what to resend because the runtime restarted since it
-    /// was sent. Only a file read here; the dials run on the turn's stream
-    /// thread ([`Reapply::run`]) so a slow runtime never freezes the window,
-    /// and each half is marked sent there, only when its dial succeeded.
-    pub fn take_reapply(&mut self, home: &Path, agent: &str) -> Option<Reapply> {
-        let now = runtime_start(home, agent)?;
-        let (model, effort) = self.stale(Some(&now));
-        (model || effort).then(|| Reapply {
-            model: model.then(|| self.model_ref.clone()).flatten(),
-            effort: effort.then_some(self.effort).flatten(),
-            id: self.id.clone(),
-            runtime: now,
-            applied: Arc::clone(&self.applied),
-        })
-    }
 }
 
-/// Choices to resend to a restarted runtime before this window's next turn.
+/// One turn's view of this window's choice, and the means to put it back on
+/// the runtime when the runtime does not hold it.
 #[derive(Debug)]
-pub struct Reapply {
+pub struct TurnSync {
     id: String,
     model: Option<String>,
-    effort: Option<mur_common::llm::Effort>,
-    /// The runtime start the resend is aimed at.
-    runtime: String,
+    effort: Option<Effort>,
+    /// `(model, effort)`: halves a restarted runtime has not been sent.
+    stale: (bool, bool),
+    /// The runtime start this turn is aimed at; `None` when none is running.
+    runtime: Option<String>,
     applied: Arc<Mutex<Applied>>,
 }
 
-impl Reapply {
-    /// Resend; `Some(note)` for the transcript when a resend failed, so the
-    /// user knows this turn runs on the agent's own setting. A failed half
-    /// stays unmarked and is tried again before the next turn.
-    pub fn run(&self, home: &Path, agent: &str) -> Option<String> {
-        self.run_with(|method, params| dial(home, agent, method, params).map(|_| ()))
+impl TurnSync {
+    /// Send the turn with `dial_turn`. `note` receives a transcript line
+    /// when this window's choice could not be put on the runtime, so the
+    /// user knows the turn ran without it.
+    pub fn run(
+        &self,
+        home: &Path,
+        agent: &str,
+        params: Value,
+        dial_turn: impl FnMut(Value) -> Result<Value>,
+        note: impl FnMut(String),
+    ) -> Result<Value> {
+        let send = |method: &str, p: Value| dial(home, agent, method, p).map(|_| ());
+        self.run_with(params, send, dial_turn, note)
     }
 
-    fn run_with(&self, mut send: impl FnMut(&str, Value) -> Result<()>) -> Option<String> {
-        let mut failed = Vec::new();
-        if let Some(m) = &self.model {
-            let params = json!({ "model_ref": m, SESSION_PARAM: self.id });
-            match send("model/set", params) {
-                Ok(()) => self.mark(|a| a.model = Some(self.runtime.clone())),
-                Err(e) => failed.push(format!("model {m}: {e:#}")),
-            }
+    fn run_with(
+        &self,
+        mut params: Value,
+        mut send: impl FnMut(&str, Value) -> Result<()>,
+        mut dial_turn: impl FnMut(Value) -> Result<Value>,
+        mut note: impl FnMut(String),
+    ) -> Result<Value> {
+        // A restarted runtime forgot the choice: restore it before the turn.
+        let (model, effort) = self.stale;
+        if let Some(n) = self.resend(model, effort, &mut send) {
+            note(n);
+            unexpect(&mut params);
         }
-        if let Some(e) = self.effort {
-            let params = json!({ "level": e.as_str(), SESSION_PARAM: self.id });
-            match send("effort/set", params) {
-                Ok(()) => self.mark(|a| a.effort = Some(self.runtime.clone())),
-                Err(err) => failed.push(format!("effort {}: {err:#}", e.as_str())),
+        match dial_turn(params.clone()) {
+            // The runtime refused before starting the turn: it holds
+            // something else for this window (evicted, or an older resend
+            // landed last). Send the whole choice — clears included — and
+            // replay under the same task id, which the refusal never
+            // registered.
+            Err(e) if is_mismatch(&e) => {
+                if let Some(n) = self.resend(true, true, &mut send) {
+                    note(n);
+                    unexpect(&mut params);
+                }
+                match dial_turn(params.clone()) {
+                    // Still not held (evicted again at once: more windows
+                    // in use than the runtime remembers). Say so and run.
+                    Err(e) if is_mismatch(&e) => {
+                        note(format!(
+                            "the agent isn't holding this window's /model and /effort — this turn runs without them ({e:#})"
+                        ));
+                        unexpect(&mut params);
+                        dial_turn(params)
+                    }
+                    other => other,
+                }
             }
+            other => other,
+        }
+    }
+
+    /// Send the named halves; `Some(note)` when one failed. A half is
+    /// recorded as held only once its dial succeeded; a failed one is left
+    /// unrecorded so the next turn sends it again.
+    fn resend(
+        &self,
+        model: bool,
+        effort: bool,
+        send: &mut impl FnMut(&str, Value) -> Result<()>,
+    ) -> Option<String> {
+        let mut failed = Vec::new();
+        if model {
+            let params = json!({ "model_ref": self.model, SESSION_PARAM: self.id });
+            let ok = match send("model/set", params) {
+                Ok(()) => true,
+                Err(e) => {
+                    let what = self.model.as_deref().unwrap_or("(the agent's)");
+                    failed.push(format!("model {what}: {e:#}"));
+                    false
+                }
+            };
+            let held = (ok && self.model.is_some()).then(|| self.runtime.clone());
+            self.mark(|a| a.model = held.flatten());
+        }
+        if effort {
+            let level = self.effort.map(|e| e.as_str());
+            let params = json!({ "level": level, SESSION_PARAM: self.id });
+            let ok = match send("effort/set", params) {
+                Ok(()) => true,
+                Err(e) => {
+                    let what = level.unwrap_or("(the agent's)");
+                    failed.push(format!("effort {what}: {e:#}"));
+                    false
+                }
+            };
+            let held = (ok && self.effort.is_some()).then(|| self.runtime.clone());
+            self.mark(|a| a.effort = held.flatten());
         }
         (!failed.is_empty()).then(|| {
             format!(
-                "agent restarted; couldn't restore this window's {} — this turn uses the agent's (retrying next turn)",
+                "couldn't put this window's {} on the agent — this turn runs without it (retrying next turn)",
                 failed.join(", ")
             )
         })
@@ -175,6 +274,18 @@ impl Reapply {
 
     fn mark(&self, f: impl FnOnce(&mut Applied)) {
         f(&mut self.applied.lock().unwrap_or_else(|e| e.into_inner()));
+    }
+}
+
+fn is_mismatch(e: &anyhow::Error) -> bool {
+    format!("{e:#}").contains(MISMATCH_MARKER)
+}
+
+/// Drop the expectation: the choice could not be put on the runtime, the
+/// user was told, and the turn should run rather than be refused again.
+fn unexpect(params: &mut Value) {
+    if let Some(o) = params.as_object_mut() {
+        o.remove(EXPECT_PARAM);
     }
 }
 
@@ -213,7 +324,6 @@ fn dial(home: &Path, agent: &str, method: &str, params: Value) -> Result<Value> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mur_common::llm::Effort;
 
     #[test]
     fn every_window_gets_its_own_id() {
@@ -259,49 +369,191 @@ mod tests {
         assert_eq!(c.stale(Some("2@u")), (false, true));
     }
 
-    fn reapply(c: &SessionChoice, now: &str) -> Reapply {
-        let (m, e) = c.stale(Some(now));
-        Reapply {
-            id: c.id.clone(),
-            model: m.then(|| c.model_ref.clone()).flatten(),
-            effort: e.then_some(c.effort).flatten(),
-            runtime: now.into(),
-            applied: Arc::clone(&c.applied),
+    type Sent = std::cell::RefCell<Vec<(String, Value)>>;
+
+    fn both() -> SessionChoice {
+        SessionChoice {
+            model_ref: Some("fast".into()),
+            effort: Some(Effort::Low),
+            ..Default::default()
         }
+    }
+
+    fn turn_params(c: &SessionChoice) -> Value {
+        let mut p = json!({"message": {}});
+        c.tag(&mut p);
+        p[EXPECT_PARAM] = c.expectation();
+        p
+    }
+
+    fn mismatch() -> anyhow::Error {
+        anyhow::anyhow!("agent 'a' returned error: {{\"message\":\"{MISMATCH_MARKER}: x\"}}")
+    }
+
+    #[test]
+    fn a_turn_states_what_the_window_expects() {
+        let c = SessionChoice {
+            model_ref: Some("fast".into()),
+            ..Default::default()
+        };
+        let p = turn_params(&c);
+        assert_eq!(p[EXPECT_PARAM][EXPECT_MODEL], json!("fast"));
+        assert_eq!(p[EXPECT_PARAM][EXPECT_EFFORT], Value::Null);
     }
 
     /// Review finding: the choice was marked applied before the resend ran,
     /// so one failure meant every later turn silently ran without it.
     #[test]
     fn a_failed_resend_is_retried_and_a_successful_one_is_not() {
-        let c = SessionChoice {
-            model_ref: Some("fast".into()),
-            effort: Some(Effort::Low),
-            ..Default::default()
+        let c = both();
+        let turns: Sent = Default::default();
+        let notes = std::cell::RefCell::new(Vec::new());
+        let dial_turn = |p: Value| {
+            turns.borrow_mut().push(("message/send".into(), p));
+            Ok(Value::Null)
         };
 
-        let note = reapply(&c, "2@u").run_with(|method, _| {
-            if method == "model/set" {
-                anyhow::bail!("socket closed")
-            }
-            Ok(())
-        });
-        assert!(note.unwrap().contains("model fast"));
+        let send = |method: &str, _: Value| match method {
+            "model/set" => anyhow::bail!("socket closed"),
+            _ => Ok(()),
+        };
+        let sync = c.turn_sync(Some("2@u".into()));
+        let p = turn_params(&c);
+        sync.run_with(p, send, dial_turn, |n| notes.borrow_mut().push(n))
+            .unwrap();
+        assert!(notes.borrow()[0].contains("model fast"));
+        assert!(
+            turns.borrow()[0].1.get(EXPECT_PARAM).is_none(),
+            "told the user, so the turn must run rather than be refused"
+        );
         assert_eq!(
             c.stale(Some("2@u")),
             (true, false),
             "model retried, effort done"
         );
 
-        let mut sent = Vec::new();
-        let note = reapply(&c, "2@u").run_with(|method, params| {
-            sent.push((method.to_string(), params));
+        let sent: Sent = Default::default();
+        let send = |method: &str, p: Value| {
+            sent.borrow_mut().push((method.to_string(), p));
             Ok(())
-        });
-        assert!(note.is_none());
-        assert_eq!(sent.len(), 1, "only the failed half is resent");
-        assert_eq!(sent[0].0, "model/set");
-        assert_eq!(sent[0].1[SESSION_PARAM], json!(c.id));
+        };
+        let sync = c.turn_sync(Some("2@u".into()));
+        sync.run_with(turn_params(&c), send, dial_turn, |n| {
+            notes.borrow_mut().push(n)
+        })
+        .unwrap();
+        assert_eq!(notes.borrow().len(), 1, "no new note");
+        assert_eq!(sent.borrow().len(), 1, "only the failed half is resent");
+        assert_eq!(sent.borrow()[0].0, "model/set");
+        assert_eq!(sent.borrow()[0].1[SESSION_PARAM], json!(c.id));
+        assert!(turns.borrow()[1].1.get(EXPECT_PARAM).is_some());
         assert_eq!(c.stale(Some("2@u")), (false, false));
+    }
+
+    /// Review finding: an evicted window, or one whose older resend landed
+    /// after a newer choice, ran on a setting its menu did not show. The
+    /// runtime now refuses such a turn; the whole choice is sent again and
+    /// the turn replayed.
+    #[test]
+    fn a_refused_turn_resends_the_whole_choice_and_replays() {
+        let c = SessionChoice {
+            effort: Some(Effort::High),
+            ..Default::default()
+        };
+        c.applied().effort = Some("1@t".into()); // believed held: nothing stale
+        let sent: Sent = Default::default();
+        let send = |method: &str, p: Value| {
+            sent.borrow_mut().push((method.to_string(), p));
+            Ok(())
+        };
+        let mut calls = 0;
+        let dial_turn = |p: Value| {
+            calls += 1;
+            if calls == 1 {
+                return Err(mismatch());
+            }
+            Ok(p)
+        };
+        let mut notes = Vec::new();
+        let sync = c.turn_sync(Some("1@t".into()));
+        let replayed = sync
+            .run_with(turn_params(&c), send, dial_turn, |n| notes.push(n))
+            .unwrap();
+
+        assert!(notes.is_empty(), "healed: nothing to tell the user");
+        assert!(replayed.get(EXPECT_PARAM).is_some(), "replay still checks");
+        let sent = sent.borrow();
+        assert_eq!(sent.len(), 2);
+        // The half this window did not choose is cleared, not skipped: the
+        // runtime may hold a stale value for it.
+        assert_eq!(sent[0].0, "model/set");
+        assert_eq!(sent[0].1["model_ref"], Value::Null);
+        assert_eq!(sent[1].0, "effort/set");
+        assert_eq!(sent[1].1["level"], json!("high"));
+    }
+
+    #[test]
+    fn a_refusal_that_cannot_be_healed_runs_the_turn_with_a_note() {
+        let c = both();
+        {
+            let mut a = c.applied();
+            a.model = Some("1@t".into());
+            a.effort = Some("1@t".into());
+        }
+        let send = |_: &str, _: Value| anyhow::bail!("socket closed");
+        let mut calls = 0;
+        let dial_turn = |p: Value| {
+            calls += 1;
+            if p.get(EXPECT_PARAM).is_some() {
+                return Err(mismatch());
+            }
+            Ok(p)
+        };
+        let mut notes = Vec::new();
+        let sync = c.turn_sync(Some("1@t".into()));
+        sync.run_with(turn_params(&c), send, dial_turn, |n| notes.push(n))
+            .unwrap();
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].contains("runs without it"));
+        assert_eq!(calls, 2);
+        assert_eq!(c.stale(Some("1@t")), (true, true), "both retried next");
+    }
+
+    #[test]
+    fn a_choice_the_runtime_keeps_dropping_runs_the_turn_with_a_note() {
+        let c = both();
+        let send = |_: &str, _: Value| Ok(());
+        let mut calls = 0;
+        let dial_turn = |p: Value| {
+            calls += 1;
+            if p.get(EXPECT_PARAM).is_some() {
+                return Err(mismatch());
+            }
+            Ok(p)
+        };
+        let mut notes = Vec::new();
+        let sync = c.turn_sync(Some("1@t".into()));
+        sync.run_with(turn_params(&c), send, dial_turn, |n| notes.push(n))
+            .unwrap();
+        assert_eq!(calls, 3, "sent, replayed, then run without the check");
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].contains("runs without them"));
+    }
+
+    #[test]
+    fn any_other_turn_error_is_passed_through_untouched() {
+        let c = both();
+        let send = |_: &str, _: Value| -> Result<()> { panic!("nothing to resend") };
+        let mut calls = 0;
+        let dial_turn = |_: Value| -> Result<Value> {
+            calls += 1;
+            anyhow::bail!("socket closed")
+        };
+        let sync = c.turn_sync(None);
+        let err = sync
+            .run_with(turn_params(&c), send, dial_turn, |_| {})
+            .unwrap_err();
+        assert_eq!(err.to_string(), "socket closed");
+        assert_eq!(calls, 1);
     }
 }

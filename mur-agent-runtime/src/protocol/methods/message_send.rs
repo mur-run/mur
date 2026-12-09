@@ -260,6 +260,18 @@ impl MethodHandler for MessageSendHandler {
         // The caller's working directory, sent on every turn by murmur so the
         // runtime — not the model's memory — owns where relative paths go.
         let cwd = caller_cwd(&p);
+        // This window's own `/model` / `/effort`. A caller that says what it
+        // expects is refused when that is not what is held, before any model
+        // call: it resends its choice and replays the turn.
+        let session_override = {
+            use crate::protocol::methods::session_overrides::{expected, session_id};
+            match (&self.sessions, session_id(&p)) {
+                (Some(s), Some(sid)) => s
+                    .for_turn_expecting(sid, expected(&p).as_ref())
+                    .map_err(HandlerError::InvalidParams)?,
+                _ => None,
+            }
+        };
         let spec = TaskSpec {
             cwd,
             input: message,
@@ -278,10 +290,7 @@ impl MethodHandler for MessageSendHandler {
             tool_allowlist: None,
             consult_scope: None,
             channel,
-            session_override: self.sessions.as_ref().and_then(|s| {
-                crate::protocol::methods::session_overrides::session_id(&p)
-                    .and_then(|sid| s.for_turn(sid))
-            }),
+            session_override,
         };
 
         // Fail at dispatch, not after the budget (spec §3.8): a declared need
@@ -415,6 +424,34 @@ mod tests {
             out.get("id").and_then(Value::as_str),
             Some("task-from-client")
         );
+    }
+
+    /// PR #2795 review: a window whose choice the runtime no longer holds
+    /// must not have its turn run on the agent's setting.
+    #[tokio::test]
+    async fn a_turn_whose_session_choice_is_not_held_is_refused_before_it_runs() {
+        use crate::protocol::methods::session_overrides::SessionOverrides;
+        use mur_common::session_choice::{EXPECT_EFFORT, EXPECT_PARAM, MISMATCH_MARKER};
+
+        let sessions = SessionOverrides::new();
+        let handler = MessageSendHandler::new(Arc::new(TaskRunner::new_stub_echo()))
+            .with_sessions(sessions.clone());
+        let mut p = user_params(Some("t1"));
+        p["session_id"] = json!("win-a");
+        p[EXPECT_PARAM] = json!({ EXPECT_EFFORT: "low" });
+
+        let err = handler
+            .handle(Some(p.clone()), &RequestContext::none())
+            .await
+            .expect_err("the runtime holds nothing for win-a");
+        assert!(err.to_string().contains(MISMATCH_MARKER), "{err}");
+
+        sessions.set_effort("win-a", Some(mur_common::llm::Effort::Low));
+        let out = handler
+            .handle(Some(p), &RequestContext::none())
+            .await
+            .expect("held: the turn runs");
+        assert_eq!(out.get("id").and_then(Value::as_str), Some("t1"));
     }
 
     /// A client whose turn takes long enough for the beat loop to tick. The

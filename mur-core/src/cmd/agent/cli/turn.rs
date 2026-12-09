@@ -260,7 +260,7 @@ pub(super) fn start_turn(
             .map(|(id, seq)| (id.as_str(), *seq)),
     );
     app.pending_image = None;
-    let reapply = app.choice.prepare(&app.home, &app.agent, &mut params);
+    let sync = app.choice.prepare(&app.home, &app.agent, &mut params);
     app.inflight_params = Some(params.clone());
     spawn_stream(
         app.home.clone(),
@@ -268,7 +268,7 @@ pub(super) fn start_turn(
         params,
         task_id,
         tx.clone(),
-        reapply,
+        sync,
     );
 }
 
@@ -330,7 +330,7 @@ pub(super) fn start_shell_turn(app: &mut App, block: String, tx: &mpsc::Sender<S
             .as_ref()
             .map(|(id, seq)| (id.as_str(), *seq)),
     );
-    let reapply = app.choice.prepare(&app.home, &app.agent, &mut params);
+    let sync = app.choice.prepare(&app.home, &app.agent, &mut params);
     app.inflight_params = Some(params.clone());
     spawn_stream(
         app.home.clone(),
@@ -338,7 +338,7 @@ pub(super) fn start_shell_turn(app: &mut App, block: String, tx: &mpsc::Sender<S
         params,
         task_id,
         tx.clone(),
-        reapply,
+        sync,
     );
 }
 

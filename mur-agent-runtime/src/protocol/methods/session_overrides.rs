@@ -13,10 +13,18 @@
 //! id would get the model the owner chose for it, nothing it picked itself.
 //!
 //! Held in memory only: a restarted runtime forgets every session, and
-//! murmur re-applies its choice when it sees the runtime changed.
+//! murmur re-applies its choice when it sees the runtime changed. A window
+//! cannot see the two other ways its entry stops matching — eviction past
+//! [`MAX_SESSIONS`], and an older resend landing after a newer choice — so
+//! each turn also says what it expects ([`SessionOverrides::for_turn_expecting`])
+//! and is refused, not run on the wrong setting, when that is not held.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
+
+use mur_common::session_choice::{
+    EXPECT_EFFORT, EXPECT_MODEL, EXPECT_PARAM, MISMATCH_MARKER, SESSION_PARAM,
+};
 
 use crate::llm::LlmClient;
 use crate::task_runner::turn_override::TurnOverride;
@@ -113,20 +121,82 @@ impl SessionOverrides {
     /// What a turn of `session` should run with; `None` when it chose nothing.
     /// Counts as a use: the session moves to the back of the eviction line.
     pub(crate) fn for_turn(&self, session: &str) -> Option<TurnOverride> {
+        self.for_turn_expecting(session, None).ok().flatten()
+    }
+
+    /// [`Self::for_turn`], refusing when the caller named what it believes
+    /// this session holds and that is not what is held — the session was
+    /// evicted past [`MAX_SESSIONS`], or an older resend landed after a newer
+    /// choice. Checked and read under one lock, so the turn runs on exactly
+    /// what was compared. The error leads with [`MISMATCH_MARKER`].
+    pub(crate) fn for_turn_expecting(
+        &self,
+        session: &str,
+        want: Option<&Expected>,
+    ) -> Result<Option<TurnOverride>, String> {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let ov = g.map.get(session).map(|e| TurnOverride {
+        let entry = g.map.get(session);
+        let held = Expected {
+            model_ref: entry.and_then(|e| e.model_ref.clone()),
+            effort: entry.and_then(|e| e.effort),
+        };
+        if let Some(want) = want
+            && *want != held
+        {
+            return Err(format!(
+                "{MISMATCH_MARKER}: this session holds {held}, the caller expected {want}"
+            ));
+        }
+        let Some(ov) = entry.map(|e| TurnOverride {
             client: e.client.clone(),
             effort: e.effort,
-        })?;
+        }) else {
+            return Ok(None);
+        };
         g.touch(session);
-        Some(ov)
+        Ok(Some(ov))
     }
+}
+
+/// What a caller believes its session holds ([`EXPECT_PARAM`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Expected {
+    pub model_ref: Option<String>,
+    pub effort: Option<mur_common::llm::Effort>,
+}
+
+impl std::fmt::Display for Expected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "model {} / effort {}",
+            self.model_ref.as_deref().unwrap_or("<agent's>"),
+            self.effort.map(|e| e.as_str()).unwrap_or("<agent's>")
+        )
+    }
+}
+
+/// `params.session_expect`, when the caller sent one. An effort level this
+/// runtime does not know parses as "none", which then fails the comparison
+/// rather than passing it.
+pub fn expected(params: &serde_json::Value) -> Option<Expected> {
+    let e = params.get(EXPECT_PARAM)?.as_object()?;
+    Some(Expected {
+        model_ref: e
+            .get(EXPECT_MODEL)
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
+        effort: e
+            .get(EXPECT_EFFORT)
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse().ok()),
+    })
 }
 
 /// `params.session_id`, when the caller sent a non-empty one.
 pub fn session_id(params: &serde_json::Value) -> Option<&str> {
     params
-        .get("session_id")
+        .get(SESSION_PARAM)
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
 }
@@ -176,6 +246,63 @@ mod tests {
         }
         assert!(s.for_turn("s0").is_none(), "the idle oldest went instead");
         assert_eq!(s.inner.lock().unwrap().map.len(), MAX_SESSIONS);
+    }
+
+    fn want(model_ref: Option<&str>, effort: Option<Effort>) -> Expected {
+        Expected {
+            model_ref: model_ref.map(str::to_string),
+            effort,
+        }
+    }
+
+    /// Review finding: an evicted window kept sending turns that silently ran
+    /// on the agent's setting. A turn that says what it expects is refused.
+    #[test]
+    fn a_turn_expecting_an_evicted_choice_is_refused() {
+        let s = SessionOverrides::new();
+        for i in 0..=MAX_SESSIONS {
+            s.set_effort(&format!("s{i}"), Some(Effort::Low));
+        }
+        let w = want(None, Some(Effort::Low));
+        let err = s
+            .for_turn_expecting("s0", Some(&w))
+            .map(|_| ())
+            .expect_err("evicted");
+        assert!(err.starts_with(MISMATCH_MARKER), "{err}");
+        // Sent again, the same turn runs on it.
+        s.set_effort("s0", Some(Effort::Low));
+        let ov = s.for_turn_expecting("s0", Some(&w)).unwrap().unwrap();
+        assert_eq!(ov.effort, Some(Effort::Low));
+    }
+
+    /// Review finding: a resend of an older choice could land after a newer
+    /// one and the window never learned the runtime held the old one.
+    #[test]
+    fn a_turn_expecting_a_newer_choice_than_is_held_is_refused() {
+        let s = SessionOverrides::new();
+        s.set_effort("w", Some(Effort::High)); // the newer choice
+        s.set_effort("w", Some(Effort::Low)); // the stale resend, landing last
+        let err = s
+            .for_turn_expecting("w", Some(&want(None, Some(Effort::High))))
+            .map(|_| ())
+            .expect_err("stale");
+        assert!(err.contains("effort low"), "{err}");
+        assert!(err.contains("effort high"), "{err}");
+    }
+
+    #[test]
+    fn a_turn_that_expects_nothing_is_never_refused() {
+        let s = SessionOverrides::new();
+        assert!(s.for_turn_expecting("gone", None).unwrap().is_none());
+        s.set_effort("w", Some(Effort::Low));
+        assert!(s.for_turn_expecting("w", None).unwrap().is_some());
+    }
+
+    #[test]
+    fn expected_reads_the_callers_view() {
+        let p = serde_json::json!({ EXPECT_PARAM: { EXPECT_MODEL: "fast", EXPECT_EFFORT: null } });
+        assert_eq!(expected(&p), Some(want(Some("fast"), None)));
+        assert_eq!(expected(&serde_json::json!({})), None);
     }
 
     #[test]

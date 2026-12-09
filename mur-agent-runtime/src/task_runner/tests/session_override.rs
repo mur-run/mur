@@ -94,6 +94,6 @@ async fn overlapping_turns_each_run_on_their_own_session_choice() {
             ("window-b", Some(Effort::Xhigh))
         ]
     );
-    // And neither leaked into the runner: a plain turn is back on the agent's.
+    // And neither leaked into the runner's own agent-wide effort.
     assert_eq!(runner.effort(), Some(Effort::Medium));
 }

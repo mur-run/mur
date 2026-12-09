@@ -372,6 +372,7 @@ pub(super) async fn handle_slash(app: &mut App, cmd: SlashCmd, tx: &mpsc::Sender
             // windows and restarts — which the sealed runtime cannot do itself.
             let (h, ag) = (app.home.clone(), app.agent.clone());
             let params = app.choice.model_params(&target);
+            let at = session_choice::SessionChoice::runtime_now(&app.home, &app.agent);
             let res = tokio::task::spawn_blocking(move || {
                 dial_method(&h, &ag, "model/set", params, DialMode::Auto)
             })
@@ -379,7 +380,7 @@ pub(super) async fn handle_slash(app: &mut App, cmd: SlashCmd, tx: &mpsc::Sender
             let switched = match res {
                 Ok(Ok(_)) => {
                     app.choice.model_ref = Some(target.clone());
-                    app.choice.mark_model_applied(&app.home, &app.agent);
+                    app.choice.mark_model_applied(at);
                     app.push_system(format!(
                         "model → {target} (this window, effective next turn)"
                     ));
@@ -463,6 +464,7 @@ pub(super) async fn handle_slash(app: &mut App, cmd: SlashCmd, tx: &mpsc::Sender
             // This window only, keyed by its session id — see `/model`.
             let (h, ag) = (app.home.clone(), app.agent.clone());
             let params = app.choice.effort_params(want.as_str());
+            let at = session_choice::SessionChoice::runtime_now(&app.home, &app.agent);
             let res = tokio::task::spawn_blocking(move || {
                 dial_method(&h, &ag, "effort/set", params, DialMode::Auto)
             })
@@ -480,7 +482,7 @@ pub(super) async fn handle_slash(app: &mut App, cmd: SlashCmd, tx: &mpsc::Sender
             match res {
                 Ok(Ok(_)) => {
                     app.choice.effort = Some(want);
-                    app.choice.mark_effort_applied(&app.home, &app.agent);
+                    app.choice.mark_effort_applied(at);
                     app.push_system(format!(
                         "effort → {}{suffix} (this window, effective next turn)",
                         want.as_str()
@@ -676,7 +678,7 @@ pub(super) fn retry_send(app: &mut App, mut params: Value, tx: &mpsc::Sender<Str
     }
     params["task_id"] = Value::String(task_id.clone());
     app.current_task_id = Some(task_id.clone());
-    let reapply = app.choice.prepare(&app.home, &app.agent, &mut params);
+    let sync = app.choice.prepare(&app.home, &app.agent, &mut params);
     app.inflight_params = Some(params.clone());
     spawn_stream(
         app.home.clone(),
@@ -684,7 +686,7 @@ pub(super) fn retry_send(app: &mut App, mut params: Value, tx: &mpsc::Sender<Str
         params,
         task_id,
         tx.clone(),
-        reapply,
+        sync,
     );
 }
 
