@@ -334,7 +334,9 @@ pub fn tokenize(line: &str) -> Option<Vec<Token>> {
                 let end = b[i + 1..].iter().position(|&x| x == '"')? + i + 1;
                 let inner: String = b[i + 1..end].iter().collect();
                 // A double-quoted string still expands `$(…)` and backticks.
-                if inner.contains('`') || inner.contains("$(") {
+                // A backslash can escape the closing `"`, so the end found
+                // above may not be where bash ends the string.
+                if inner.contains('`') || inner.contains("$(") || inner.contains('\\') {
                     return None;
                 }
                 cur.push_str(&inner);
@@ -345,6 +347,15 @@ pub fn tokenize(line: &str) -> Option<Vec<Token>> {
             // Substitution: the output is a command we cannot see.
             '`' => return None,
             '$' if b.get(i + 1) == Some(&'(') => return None,
+            // Bash reads these quotes differently from the two arms above:
+            // `#` at the start of a word comments out the rest of the line
+            // (so a quote after it opens nothing), `\` makes the next byte
+            // literal, and `$'…'` / `$"…"` are their own quoting forms. Any
+            // of them can end bash's string where this loop thinks one
+            // begins, and the line in between runs as a command.
+            '#' if !have_cur => return None,
+            '\\' => return None,
+            '$' if matches!(b.get(i + 1), Some('\'' | '"')) => return None,
             // #1878: `2>/dev/null`, `>/dev/null`, `2>&1` only discard or join
             // the command's own streams; they cannot write a file. Skip them
             // whole. Every other redirect is still refused below.
