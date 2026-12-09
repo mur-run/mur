@@ -1,4 +1,4 @@
-//! `/model` — list registry models and hot-switch the agent's model.
+//! `/model` — list registry models and switch this window's model.
 //!
 //! Listing is a pure read (provider groups, current model marked, per-1k
 //! rates when priced). Switching dials A2A `model/set`; when the dial fails
@@ -111,6 +111,14 @@ pub(crate) fn current_model_id(home: &Path, agent: &str) -> Option<String> {
     resolve_model_id(&reg, Some(&model_ref))
 }
 
+/// The raw model id behind a registry alias (a window's own `/model`).
+pub(crate) fn model_id_of(model_ref: &str) -> Option<String> {
+    let reg = ModelRegistry::default_path()
+        .and_then(|p| ModelRegistry::load_from(&p))
+        .ok()?;
+    resolve_model_id(&reg, Some(model_ref))
+}
+
 /// The effort stored on the agent's profile, if any.
 ///
 /// Read from the same file `current_model_ref` reads, so `/effort` reports the
@@ -121,8 +129,8 @@ pub(crate) fn current_effort(home: &Path, agent: &str) -> Option<mur_common::llm
     serde_yaml_ng::from_str::<AgentProfile>(&yaml).ok()?.effort
 }
 
-/// Fallback persistence when the dial can't reach a `model/set`-capable
-/// runtime: typed round-trip + temp/rename, mirroring the runtime handler.
+/// `/model --save`: make `model_ref` the agent's default (new windows,
+/// restarts). Typed round-trip + temp/rename.
 pub(crate) fn write_model_ref(home: &Path, agent: &str, model_ref: &str) -> Result<()> {
     let path = profile_path(home, agent);
     let yaml =

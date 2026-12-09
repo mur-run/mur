@@ -14,7 +14,11 @@
 //! rule, which is the duplication this whole design exists to prevent.
 //!
 //! It does not write `profile.yaml`. The persistent form is
-//! `mur agent effort`, and murmur's `/effort --save` calls that. A session
+//! `mur agent effort`, and murmur's `/effort --save` calls that.
+//!
+//! With `session_id` in the params the level is that session's alone
+//! ([`SessionOverrides`]), so `/effort` in one murmur window does not change
+//! the others. Without one it sets the runner's agent-wide level, as before. A session
 //! override that silently persisted would make the two surfaces mean the same
 //! thing, and then neither would mean anything.
 
@@ -24,15 +28,17 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 
 use crate::protocol::a2a_server::{HandlerError, MethodHandler, RequestContext};
+use crate::protocol::methods::session_overrides::{SessionOverrides, session_id};
 use crate::task_runner::TaskRunner;
 
 pub struct EffortSetHandler {
     runner: Arc<TaskRunner>,
+    sessions: Arc<SessionOverrides>,
 }
 
 impl EffortSetHandler {
-    pub fn new(runner: Arc<TaskRunner>) -> Self {
-        Self { runner }
+    pub fn new(runner: Arc<TaskRunner>, sessions: Arc<SessionOverrides>) -> Self {
+        Self { runner, sessions }
     }
 }
 
@@ -61,7 +67,21 @@ impl MethodHandler for EffortSetHandler {
         params: Option<Value>,
         _ctx: &RequestContext,
     ) -> Result<Value, HandlerError> {
+        let session = params.as_ref().and_then(session_id).map(str::to_string);
         let level = parse_level(params)?;
+        if let Some(sid) = session {
+            self.sessions.set_effort(&sid, level);
+            tracing::info!(
+                session = %sid,
+                level = level.map(|e| e.as_str()).unwrap_or("<cleared>"),
+                "effort/set: session effort changed"
+            );
+            return Ok(json!({
+                "level": level.map(|e| e.as_str()),
+                "effective": "next-turn",
+                "scope": "session",
+            }));
+        }
         self.runner.set_effort(level);
         tracing::info!(
             level = level.map(|e| e.as_str()).unwrap_or("<cleared>"),
@@ -70,6 +90,7 @@ impl MethodHandler for EffortSetHandler {
         Ok(json!({
             "level": level.map(|e| e.as_str()),
             "effective": "next-turn",
+            "scope": "agent",
         }))
     }
 }

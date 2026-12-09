@@ -89,6 +89,8 @@ pub struct MenuContext {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Current {
     pub session_effort: Option<mur_common::llm::Effort>,
+    /// This window's `/model`, when it picked one.
+    pub session_model: Option<String>,
     pub auto: bool,
     pub verbose: bool,
     pub skin: &'static str,
@@ -107,6 +109,7 @@ impl Default for Current {
     fn default() -> Self {
         Self {
             session_effort: None,
+            session_model: None,
             auto: false,
             verbose: false,
             skin: "ansi",
@@ -141,7 +144,7 @@ fn current_word(cmd: &str, ctx: &MenuContext, cur: &Current) -> Option<String> {
         "verbose" => on_off(cur.verbose),
         "skin" => Some(cur.skin.to_string()),
         "channels" => cur.active_channel.clone(),
-        "model" => ctx.model_ref.clone(),
+        "model" => cur.session_model.clone().or_else(|| ctx.model_ref.clone()),
         // Unset on both sides marks nothing: the API default is the model's
         // business, and a ✔ on a guess would be a lie.
         "effort" => {

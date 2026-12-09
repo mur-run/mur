@@ -360,9 +360,15 @@ pub fn spawn_stream(
     params: Value,
     task_id: String,
     tx: mpsc::Sender<StreamMsg>,
+    reapply: Option<super::session_choice::Reapply>,
 ) {
     std::thread::spawn(move || {
         let tid = task_id.clone();
+        // A restarted runtime forgot this window's `/model` / `/effort`:
+        // restore them before the turn that would otherwise run without.
+        if let Some(note) = reapply.and_then(|r| r.run(&home, &agent)) {
+            let _ = tx.blocking_send(StreamMsg::Note(note));
+        }
         let result = dial_message_streaming(
             &home,
             &agent,

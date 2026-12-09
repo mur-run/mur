@@ -231,7 +231,10 @@ impl TaskRunner {
                     .map_err(|e| task_error("cli_spawn_failed", format!("{e}"), false))?;
                     Ok((text_response(&reply), None))
                 }
-                RunnerBackend::Llm(client) => {
+                RunnerBackend::Llm(agent_client) => {
+                    // A session that ran `/model` brings its own client.
+                    let client =
+                        &super::turn_override::client().unwrap_or_else(|| agent_client.clone());
                     if self.pending_approvals.is_some() {
                         let mut system = self
                             .prepare_system_prompt(
@@ -301,6 +304,9 @@ impl TaskRunner {
         // instructions are built inside it. It is dropped with the future on
         // every outcome, cancel included (R10).
         let generation = consult_scope::scope(spec.consult_scope.clone(), generation);
+        // Per-session `/model` / `/effort`: bound to this turn alone, so
+        // another window's turn on the same runner keeps its own.
+        let generation = super::turn_override::scope(spec.session_override.clone(), generation);
         // #2464: tools that record where a request came from (`remind`) read
         // the turn's conversation from here.
         let generation =

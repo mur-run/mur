@@ -342,7 +342,7 @@ pub(super) async fn handle_slash(app: &mut App, cmd: SlashCmd, tx: &mpsc::Sender
                 app.push_system("verbose OFF — tool cards collapse to a one-line summary");
             }
         }
-        SlashCmd::Model(arg) => {
+        SlashCmd::Model { pick, save } => {
             let reg = mur_common::model::ModelRegistry::default_path()
                 .and_then(|p| mur_common::model::ModelRegistry::load_from(&p));
             let reg = match reg {
@@ -353,51 +353,56 @@ pub(super) async fn handle_slash(app: &mut App, cmd: SlashCmd, tx: &mpsc::Sender
                 }
             };
             let models = model_cmd::ordered_models(&reg);
-            match arg {
-                None => {
-                    let cur = model_cmd::current_model_ref(&app.home, &app.agent);
-                    app.push_system(model_cmd::render_list(&models, cur.as_deref()));
+            let Some(a) = pick else {
+                let cur = app
+                    .choice
+                    .model_ref
+                    .clone()
+                    .or_else(|| model_cmd::current_model_ref(&app.home, &app.agent));
+                app.push_system(model_cmd::render_list(&models, cur.as_deref()));
+                return;
+            };
+            let Some(target) = model_cmd::resolve_pick(&models, &a) else {
+                app.push_system(format!("no such model: {a} — /model to list"));
+                return;
+            };
+            // This window only: the runtime keys the switch by our session
+            // id, so the agent's other murmur windows keep their model.
+            // `--save` also writes the profile — the agent's default for new
+            // windows and restarts — which the sealed runtime cannot do itself.
+            let (h, ag) = (app.home.clone(), app.agent.clone());
+            let params = app.choice.model_params(&target);
+            let res = tokio::task::spawn_blocking(move || {
+                dial_method(&h, &ag, "model/set", params, DialMode::Auto)
+            })
+            .await;
+            let switched = match res {
+                Ok(Ok(_)) => {
+                    app.choice.model_ref = Some(target.clone());
+                    app.choice.mark_applied(&app.home, &app.agent);
+                    app.push_system(format!(
+                        "model → {target} (this window, effective next turn)"
+                    ));
+                    true
                 }
-                Some(a) => {
-                    let Some(target) = model_cmd::resolve_pick(&models, &a) else {
-                        app.push_system(format!("no such model: {a} — /model to list"));
-                        return;
-                    };
-                    // Dual-write, profile first: this process owns the file,
-                    // the sealed runtime does not (its launch chain denies the
-                    // write — the profile is the operator's), so `model/set`
-                    // only swaps the live client. Disk first means the pick
-                    // survives a runtime that cannot switch (old build, echo
-                    // agent, not running): a restart applies it.
-                    if let Err(w) = model_cmd::write_model_ref(&app.home, &app.agent, &target) {
-                        app.push_system(format!(
-                            "model switch failed: profile write failed: {w:#}"
-                        ));
-                        return;
-                    }
-                    let (h, ag, mref) = (app.home.clone(), app.agent.clone(), target.clone());
-                    let res = tokio::task::spawn_blocking(move || {
-                        dial_method(
-                            &h,
-                            &ag,
-                            "model/set",
-                            serde_json::json!({ "model_ref": mref }),
-                            DialMode::Auto,
-                        )
-                    })
-                    .await;
-                    match res {
-                        Ok(Ok(_)) => app.push_system(format!(
-                            "model → {target} (effective next turn; saved to profile)"
-                        )),
-                        Ok(Err(e)) => app.push_system(format!(
-                            "saved {target} to profile; couldn't hot-switch ({e:#}) — restart the agent to apply"
-                        )),
-                        Err(e) => app.push_system(format!(
-                            "saved {target} to profile; model task failed: {e} — restart the agent to apply"
-                        )),
-                    }
+                Ok(Err(e)) => {
+                    app.push_system(format!("couldn't switch this window ({e:#})"));
+                    false
                 }
+                Err(e) => {
+                    app.push_system(format!("model task failed: {e}"));
+                    false
+                }
+            };
+            if save {
+                match model_cmd::write_model_ref(&app.home, &app.agent, &target) {
+                    Ok(()) => app.push_system(format!(
+                        "saved {target} to profile (new windows and restarts use it)"
+                    )),
+                    Err(w) => app.push_system(format!("profile write failed: {w:#}")),
+                }
+            } else if !switched {
+                app.push_system("/model <name> --save to make it the agent's default");
             }
         }
         SlashCmd::Effort { level, save } => {
@@ -405,7 +410,13 @@ pub(super) async fn handle_slash(app: &mut App, cmd: SlashCmd, tx: &mpsc::Sender
             // configured with, so resolve it rather than listing the whole
             // scale. `provider:` is the wire protocol, never the vendor — the
             // raw id in `ModelEntry.model` is what the table keys on.
-            let model_id = model_cmd::current_model_id(&app.home, &app.agent).unwrap_or_default();
+            let model_id = app
+                .choice
+                .model_ref
+                .as_deref()
+                .and_then(model_cmd::model_id_of)
+                .or_else(|| model_cmd::current_model_id(&app.home, &app.agent))
+                .unwrap_or_default();
             let levels = mur_common::llm::effort_shape(&model_id).levels();
 
             if levels.is_empty() {
@@ -417,21 +428,18 @@ pub(super) async fn handle_slash(app: &mut App, cmd: SlashCmd, tx: &mpsc::Sender
 
             let profile_effort = model_cmd::current_effort(&app.home, &app.agent);
             let Some(raw) = level else {
-                let (eff, src) = mur_common::llm::effective_effort(
-                    app.session_effort,
-                    profile_effort,
-                    &model_id,
-                );
+                let (eff, src) =
+                    mur_common::llm::effective_effort(app.choice.effort, profile_effort, &model_id);
                 let offered: Vec<&str> = levels.iter().map(|e| e.as_str()).collect();
                 let now = match (eff, src) {
                     (Some(e), mur_common::llm::EffortSource::SessionOverride) => {
-                        format!("{} (this session)", e.as_str())
+                        format!("{} (this window)", e.as_str())
                     }
                     (Some(e), _) => format!("{} (profile)", e.as_str()),
                     (None, _) => "unset — the API default is high".to_string(),
                 };
                 app.push_system(format!(
-                    "{model_id} accepts: {}\ncurrent: {now}\n/effort <level> for this session, --save to persist",
+                    "{model_id} accepts: {}\ncurrent: {now}\n/effort <level> for this window, --save to persist",
                     offered.join(" · ")
                 ));
                 return;
@@ -450,16 +458,11 @@ pub(super) async fn handle_slash(app: &mut App, cmd: SlashCmd, tx: &mpsc::Sender
             // would leave the user believing a setting that never applied.
             let (applied, _) = mur_common::llm::effective_effort(Some(want), None, &model_id);
 
+            // This window only, keyed by its session id — see `/model`.
             let (h, ag) = (app.home.clone(), app.agent.clone());
-            let lvl = want.as_str();
+            let params = app.choice.effort_params(want.as_str());
             let res = tokio::task::spawn_blocking(move || {
-                dial_method(
-                    &h,
-                    &ag,
-                    "effort/set",
-                    serde_json::json!({ "level": lvl }),
-                    DialMode::Auto,
-                )
+                dial_method(&h, &ag, "effort/set", params, DialMode::Auto)
             })
             .await;
 
@@ -474,9 +477,10 @@ pub(super) async fn handle_slash(app: &mut App, cmd: SlashCmd, tx: &mpsc::Sender
             };
             match res {
                 Ok(Ok(_)) => {
-                    app.session_effort = Some(want);
+                    app.choice.effort = Some(want);
+                    app.choice.mark_applied(&app.home, &app.agent);
                     app.push_system(format!(
-                        "effort → {}{suffix} (this session, effective next turn)",
+                        "effort → {}{suffix} (this window, effective next turn)",
                         want.as_str()
                     ));
                 }
@@ -666,6 +670,7 @@ pub(super) fn retry_send(app: &mut App, mut params: Value, tx: &mpsc::Sender<Str
     }
     params["task_id"] = Value::String(task_id.clone());
     app.current_task_id = Some(task_id.clone());
+    let reapply = app.choice.prepare(&app.home, &app.agent, &mut params);
     app.inflight_params = Some(params.clone());
     spawn_stream(
         app.home.clone(),
@@ -673,6 +678,7 @@ pub(super) fn retry_send(app: &mut App, mut params: Value, tx: &mpsc::Sender<Str
         params,
         task_id,
         tx.clone(),
+        reapply,
     );
 }
 

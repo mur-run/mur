@@ -28,6 +28,7 @@ fn spec() -> TaskSpec {
         deadline_secs: None,
         tool_allowlist: None,
         consult_scope: None,
+        session_override: None,
         channel: None,
     }
 }

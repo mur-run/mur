@@ -707,6 +707,7 @@ async fn loop_ends_on_end_turn_no_tools() {
         tool_allowlist: None,
         consult_scope: None,
         channel: None,
+        session_override: None,
     };
     let outcome = runner.run_sync(spec).await;
     assert!(matches!(outcome, TaskOutcome::Completed(_)));

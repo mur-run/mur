@@ -247,7 +247,7 @@ pub(super) fn start_turn(
     app.reviewer.note_send(&trimmed, origin);
     // The working directory is NOT prose here — it rides as `context.cwd`
     // in `build_params`, every turn.
-    let params = build_params(
+    let mut params = build_params(
         &trimmed,
         &task_id,
         app.context_task_id.as_deref(),
@@ -260,6 +260,7 @@ pub(super) fn start_turn(
             .map(|(id, seq)| (id.as_str(), *seq)),
     );
     app.pending_image = None;
+    let reapply = app.choice.prepare(&app.home, &app.agent, &mut params);
     app.inflight_params = Some(params.clone());
     spawn_stream(
         app.home.clone(),
@@ -267,6 +268,7 @@ pub(super) fn start_turn(
         params,
         task_id,
         tx.clone(),
+        reapply,
     );
 }
 
@@ -318,7 +320,7 @@ pub(super) fn finish_shell_turn(
 pub(super) fn start_shell_turn(app: &mut App, block: String, tx: &mpsc::Sender<StreamMsg>) {
     let task_id = app.begin_turn();
     // S1: the turn answers the shell Note `finish_shell` just wrote.
-    let params = build_params(
+    let mut params = build_params(
         &block,
         &task_id,
         app.context_task_id.as_deref(),
@@ -328,6 +330,7 @@ pub(super) fn start_shell_turn(app: &mut App, block: String, tx: &mpsc::Sender<S
             .as_ref()
             .map(|(id, seq)| (id.as_str(), *seq)),
     );
+    let reapply = app.choice.prepare(&app.home, &app.agent, &mut params);
     app.inflight_params = Some(params.clone());
     spawn_stream(
         app.home.clone(),
@@ -335,6 +338,7 @@ pub(super) fn start_shell_turn(app: &mut App, block: String, tx: &mpsc::Sender<S
         params,
         task_id,
         tx.clone(),
+        reapply,
     );
 }
 

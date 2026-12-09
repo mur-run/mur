@@ -109,8 +109,12 @@ pub enum SlashCmd {
     /// list` rows), printed into the scrollback. Same handler as `Ctrl+T` /
     /// `Alt+M`.
     Monitor(Vec<String>),
-    /// `/model [N|name]` — list registry models, or hot-switch to one.
-    Model(Option<String>),
+    /// `/model [N|name] [--save]` — list registry models, or switch THIS
+    /// window to one. `--save` also writes the profile.
+    Model {
+        pick: Option<String>,
+        save: bool,
+    },
     /// `/effort [level] [--save]` — list the levels this model accepts, or set
     /// one. Session-scoped unless `--save` also writes the profile.
     Effort {
@@ -220,7 +224,16 @@ pub fn parse_slash(line: &str) -> Option<SlashCmd> {
                 follow: args.iter().any(|s| *s == "--follow" || *s == "-f"),
             }
         }
-        "model" => SlashCmd::Model(words.next().map(str::to_string)),
+        "model" => {
+            let args: Vec<&str> = words.collect();
+            SlashCmd::Model {
+                pick: args
+                    .iter()
+                    .find(|s| !s.starts_with("--"))
+                    .map(|s| (*s).to_string()),
+                save: args.contains(&"--save"),
+            }
+        }
         "effort" => {
             let args: Vec<&str> = words.collect();
             SlashCmd::Effort {

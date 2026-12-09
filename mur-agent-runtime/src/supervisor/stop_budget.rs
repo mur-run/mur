@@ -161,6 +161,7 @@ mod tests {
             tool_allowlist: None,
             consult_scope: None,
             channel: None,
+            session_override: None,
         };
         let (tx, _rx) = tokio::sync::mpsc::channel(8);
         let r = runner.clone();

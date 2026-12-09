@@ -19,6 +19,8 @@ const STEER_CAP: usize = 16;
 
 pub struct MessageSendHandler {
     runner: Arc<TaskRunner>,
+    /// Per-window `/model` / `/effort`, looked up by `params.session_id`.
+    sessions: Option<Arc<crate::protocol::methods::session_overrides::SessionOverrides>>,
     progress: Option<mpsc::Sender<Event>>,
     /// Socket notification channel. When present, LLM token deltas are streamed
     /// to connected clients as `message/delta` notifications as they generate.
@@ -31,6 +33,7 @@ impl MessageSendHandler {
     pub fn new(runner: Arc<TaskRunner>) -> Self {
         Self {
             runner,
+            sessions: None,
             progress: None,
             notifier: None,
             heartbeat_interval: crate::protocol::heartbeat::HEARTBEAT_INTERVAL,
@@ -40,10 +43,21 @@ impl MessageSendHandler {
     pub fn with_progress(runner: Arc<TaskRunner>, progress: mpsc::Sender<Event>) -> Self {
         Self {
             runner,
+            sessions: None,
             progress: Some(progress),
             notifier: None,
             heartbeat_interval: crate::protocol::heartbeat::HEARTBEAT_INTERVAL,
         }
+    }
+
+    /// Run turns that name a `session_id` with that session's `/model` and
+    /// `/effort`.
+    pub fn with_sessions(
+        mut self,
+        sessions: Arc<crate::protocol::methods::session_overrides::SessionOverrides>,
+    ) -> Self {
+        self.sessions = Some(sessions);
+        self
     }
 
     /// Stream token deltas over `notifier` (the socket notification channel).
@@ -264,6 +278,10 @@ impl MethodHandler for MessageSendHandler {
             tool_allowlist: None,
             consult_scope: None,
             channel,
+            session_override: self.sessions.as_ref().and_then(|s| {
+                crate::protocol::methods::session_overrides::session_id(&p)
+                    .and_then(|sid| s.for_turn(sid))
+            }),
         };
 
         // Fail at dispatch, not after the budget (spec §3.8): a declared need

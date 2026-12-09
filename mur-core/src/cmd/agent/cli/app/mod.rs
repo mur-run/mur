@@ -288,11 +288,12 @@ pub struct App {
     /// Token counts for the most recent completed turn.
     pub turn_in: u64,
     pub turn_out: u64,
+    /// This window's own `/model` and `/effort`, plus the session id the
+    /// runtime keys them by. Kept apart from the profile so the menus can
+    /// report WHICH one is in force, and so another window of the same agent
+    /// never sees them.
+    pub choice: super::session_choice::SessionChoice,
     /// Last-known context fill from the runtime's `Task.usage.context_tokens`.
-    /// Effort set with `/effort` this session, if any. Kept apart from the
-    /// profile value so `effective_effort` can report WHICH one is in force —
-    /// the user needs to know whether their change outlives the session.
-    pub session_effort: Option<mur_common::llm::Effort>,
     pub ctx_tokens: u64,
     /// Pricing for the model that answered the LAST turn — not necessarily the
     /// one this agent is configured with, because the runtime's fallback chain
@@ -532,7 +533,7 @@ impl App {
             session_out: 0,
             turn_in: 0,
             turn_out: 0,
-            session_effort: None,
+            choice: Default::default(),
             ctx_tokens: 0,
             pricing: super::footer::Pricing::default(),
             session_spent_usd: None,

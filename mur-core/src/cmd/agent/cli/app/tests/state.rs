@@ -330,15 +330,20 @@ fn effort_parses_bare_level_and_save() {
 
 #[test]
 fn parse_slash_model() {
-    assert_eq!(parse_slash("/model"), Some(SlashCmd::Model(None)));
-    assert_eq!(
-        parse_slash("/model 2"),
-        Some(SlashCmd::Model(Some("2".into())))
-    );
+    let m = |pick: Option<&str>, save| {
+        Some(SlashCmd::Model {
+            pick: pick.map(str::to_string),
+            save,
+        })
+    };
+    assert_eq!(parse_slash("/model"), m(None, false));
+    assert_eq!(parse_slash("/model 2"), m(Some("2"), false));
     assert_eq!(
         parse_slash("/model claude_opus"),
-        Some(SlashCmd::Model(Some("claude_opus".into())))
+        m(Some("claude_opus"), false)
     );
+    assert_eq!(parse_slash("/model fast --save"), m(Some("fast"), true));
+    assert_eq!(parse_slash("/model --save fast"), m(Some("fast"), true));
 }
 
 #[test]

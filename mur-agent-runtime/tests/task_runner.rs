@@ -23,6 +23,7 @@ async fn sync_task_reaches_completed_state() {
         deadline_secs: None,
         tool_allowlist: None,
         consult_scope: None,
+        session_override: None,
         channel: None,
     };
     let outcome = runner.run_sync(spec).await;
@@ -56,6 +57,7 @@ async fn cancellation_transitions_to_cancelled() {
         deadline_secs: None,
         tool_allowlist: None,
         consult_scope: None,
+        session_override: None,
         channel: None,
     };
     let handle = runner.start_async(spec);

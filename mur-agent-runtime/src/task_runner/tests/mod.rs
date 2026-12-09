@@ -149,6 +149,7 @@ fn ping_spec() -> TaskSpec {
         tool_allowlist: None,
         consult_scope: None,
         channel: None,
+        session_override: None,
     }
 }
 
@@ -170,6 +171,7 @@ fn user_turn(text: &str, task_id: &str, ctx: Option<&str>) -> TaskSpec {
         tool_allowlist: None,
         consult_scope: None,
         channel: None,
+        session_override: None,
     }
 }
 
@@ -210,6 +212,7 @@ fn loop_spec(text: &str) -> TaskSpec {
         tool_allowlist: None,
         consult_scope: None,
         channel: None,
+        session_override: None,
     }
 }
 
