@@ -49,9 +49,10 @@ const STANDALONE_KEYWORDS: &[&str] = &["done", "fi", "break", "continue"];
 /// print or compare a value; none can be steered into running it.
 const OPAQUE_SINKS: &[(&str, usize)] = &[("echo", 1), ("test", 1), ("[", 1)];
 
-/// The only dash operators `test`/`[` may carry beside an opaque value. `=`
-/// and `!=` need no entry: they do not start with `-`.
-const TEST_STRING_OPS: &[&str] = &["-z", "-n"];
+/// Unary `test`/`[` operators allowed beside an opaque value: `OP X`.
+const TEST_UNARY_OPS: &[&str] = &["-z", "-n"];
+/// Binary `test`/`[` operators allowed beside an opaque value: `X OP Y`.
+const TEST_BINARY_OPS: &[&str] = &["=", "!="];
 
 /// More combinations than this is not a command a reviewer reads; refuse.
 const MAX_EXPANSIONS: usize = 64;
@@ -174,13 +175,25 @@ fn opaque_uses_ok(seg: &[Word], opaque: &HashSet<String>) -> bool {
     };
     // `test`/`[` read some operands as more than a string: `-v` names a
     // variable and `-eq` evaluates arithmetic, and both expand an array index
-    // (`a[$(…)]`) in bash 4.2+. Beside an opaque value, only string
-    // comparisons may appear.
+    // (`a[$(…)]`) in bash 4.2+. An opaque value can itself *be* such an
+    // operator at run time, so checking literal words is not enough: beside
+    // an opaque value only the fixed shapes `OP X` and `X OP Y` are accepted,
+    // with OP a literal string operator, so every opaque word is an operand.
     if sink.is_some() && seg[0].text != "echo" && seg.iter().any(uses) {
-        let string_only = seg[1..].iter().all(|w| {
-            uses(w) || !w.text.starts_with('-') || TEST_STRING_OPS.contains(&w.text.as_str())
-        });
-        if !string_only {
+        let lit = |w: &Word, ops: &[&str]| !w.quoted && !uses(w) && ops.contains(&w.text.as_str());
+        let mut args = &seg[1..];
+        if seg[0].text == "[" {
+            match args.split_last() {
+                Some((close, rest)) if !close.quoted && close.text == "]" => args = rest,
+                _ => return false,
+            }
+        }
+        let fixed_shape = match args {
+            [op, _] => lit(op, TEST_UNARY_OPS),
+            [_, op, _] => lit(op, TEST_BINARY_OPS),
+            _ => false,
+        };
+        if !fixed_shape {
             return false;
         }
     }

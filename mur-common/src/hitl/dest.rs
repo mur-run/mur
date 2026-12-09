@@ -505,6 +505,13 @@ pub fn classify_bash(cmd: &str) -> Option<Scope> {
     classify_inner(cmd, 0, &RefCell::default())
 }
 
+/// Variables that make bash run code or change options before the script's
+/// first line: `BASH_ENV`/`ENV` source a file, and `SHELLOPTS`/`BASHOPTS`
+/// can switch on `allexport`, which would export every opaque binding. The
+/// proof cannot see any of that, so a runner drops these from a proved
+/// command's environment together with [`opaque_names`].
+pub const SHELL_STARTUP_ENV: &[&str] = &["BASH_ENV", "ENV", "SHELLOPTS", "BASHOPTS"];
+
 /// Names a proved `cmd` binds to `$(…)` output, which the runner must drop
 /// from the child's environment before it starts.
 ///
@@ -513,6 +520,9 @@ pub fn classify_bash(cmd: &str) -> Option<Scope> {
 /// so output nobody saw would reach every child as `x`. Removing the name from
 /// the environment is what makes the opaque binding a shell-local variable.
 /// Empty when `cmd` is not proved — a human approved that one as written.
+///
+/// The runner must also drop [`SHELL_STARTUP_ENV`] whenever this is
+/// non-empty.
 pub fn opaque_names(cmd: &str) -> Vec<String> {
     let names = RefCell::default();
     match classify_inner(cmd, 0, &names) {

@@ -294,6 +294,7 @@ fn ci_poll_loop_with_substitution_is_a_local_read() {
         r#"for i in $(seq 1 19); do out=$(gh pr view 2764 --json statusCheckRollup --jq '.statusCheckRollup[]|select(.name|test("^Test"))|"\(.name)\t\(.status)\t\(.conclusion)\t\(.startedAt)"'); if ! echo "$out" | grep -qE 'IN_PROGRESS|QUEUED|PENDING'; then break; fi; if echo "$out" | grep -q FAILURE; then break; fi; sleep 30; done; date +%T; echo "$out""#,
         r#"for i in $(seq 1 19); do out=$(gh pr view 2764 --json statusCheckRollup --jq '.statusCheckRollup[]|select(.name|test("^Test"))|"\(.name)\t\(.status)\t\(.conclusion)"'); if ! echo "$out" | grep -qE 'IN_PROGRESS|QUEUED|PENDING'; then break; fi; sleep 30; done; date +%T; echo "$out""#,
         r#"x=$(cat VERSION); echo "$x"; [ -n "$x" ] && test "$x" = 1"#,
+        r#"x=$(cat VERSION); [ "$x" != 1 ] || test -z "$x" || [ a = "$x" ]"#,
         "for n in a b; do grep -c x $n || continue; done",
     ] {
         assert_eq!(scope(cmd).as_deref(), Some("local:ro"), "must prove: {cmd}");
@@ -344,6 +345,17 @@ fn substitution_outside_the_proved_shapes_still_asks() {
         r#"x=$(cat f); test -v "$x""#,
         r#"x=$(cat f); [ "$x" -eq 1 ]"#,
         r#"x=$(cat f); [ 1 -lt "$x" ]"#,
+        // The opaque value can itself be the operator at run time (`f` holds
+        // `-v`): only `OP X` / `X OP Y` with a literal string OP is proved.
+        r#"x=$(cat f); test "$x" 'a[$(touch p)]'"#,
+        r#"x=$(cat f); [ "$x" 'a[$(touch p)]' ]"#,
+        r#"x=$(cat f); test 1 "$x" 'a[$(touch p)]'"#,
+        r#"x=$(cat f); test "$x" = 1 -o -v 'a[$(touch p)]'"#,
+        r#"x=$(cat f); test ! "$x""#,
+        r#"x=$(cat f); test "$x""#,
+        r#"x=$(cat f); test "-n" "$x""#,
+        r#"x=$(cat f); [ -n "$x""#,
+        r#"x=$(cat f); test "$x" "$x" 1"#,
         // A far end's environment is not ours to clean.
         r#"ssh h 'x=$(cat f); echo "$x"'"#,
     ] {
