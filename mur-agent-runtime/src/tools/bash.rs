@@ -331,6 +331,11 @@ Call `bash_wait` to wait longer, `bash_kill` to stop it. Pass `timeout_secs: 0` 
         if self.sealed {
             env.push((crate::sandbox::SEALED_ENV.to_owned(), "1".to_owned()));
         }
+        // After every layer: a name the HITL proof bound to `$(…)` output must
+        // not arrive exported, or `x=$(…)` would hand that unseen output to
+        // every child (`dest::opaque_names`). A layer that set one loses it.
+        let opaque = mur_common::hitl::dest::opaque_names(&command);
+        env.retain(|(k, _)| !opaque.contains(k));
         // Parallel first compiles race to start the agent's own server (#1860).
         crate::agent_paths::sccache_server::ensure_for(&command, &env).await;
         let slot = match super::bash_track::cargo_slot(self.agent.as_ref(), &command, timeout_secs)

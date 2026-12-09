@@ -49,6 +49,10 @@ const STANDALONE_KEYWORDS: &[&str] = &["done", "fi", "break", "continue"];
 /// print or compare a value; none can be steered into running it.
 const OPAQUE_SINKS: &[(&str, usize)] = &[("echo", 1), ("test", 1), ("[", 1)];
 
+/// The only dash operators `test`/`[` may carry beside an opaque value. `=`
+/// and `!=` need no entry: they do not start with `-`.
+const TEST_STRING_OPS: &[&str] = &["-z", "-n"];
+
 /// More combinations than this is not a command a reviewer reads; refuse.
 const MAX_EXPANSIONS: usize = 64;
 
@@ -163,6 +167,23 @@ fn opaque_uses_ok(seg: &[Word], opaque: &HashSet<String>) -> bool {
         .iter()
         .find(|(h, _)| !seg[0].quoted && seg[0].text == *h)
         .map(|(_, from)| *from);
+    let uses = |w: &Word| {
+        referenced_names(&w.text)
+            .iter()
+            .any(|n| opaque.contains(*n))
+    };
+    // `test`/`[` read some operands as more than a string: `-v` names a
+    // variable and `-eq` evaluates arithmetic, and both expand an array index
+    // (`a[$(…)]`) in bash 4.2+. Beside an opaque value, only string
+    // comparisons may appear.
+    if sink.is_some() && seg[0].text != "echo" && seg.iter().any(uses) {
+        let string_only = seg[1..].iter().all(|w| {
+            uses(w) || !w.text.starts_with('-') || TEST_STRING_OPS.contains(&w.text.as_str())
+        });
+        if !string_only {
+            return false;
+        }
+    }
     seg.iter().enumerate().all(|(i, w)| {
         let hits = referenced_names(&w.text)
             .iter()
@@ -175,7 +196,13 @@ fn opaque_uses_ok(seg: &[Word], opaque: &HashSet<String>) -> bool {
 }
 
 /// Rewrite `segs` into simple commands, or `None` when the shape is refused.
-pub(super) fn expand(segs: Vec<Vec<Word>>) -> Option<Vec<Vec<Word>>> {
+///
+/// Also returns every name bound to an opaque value. The classifier cannot
+/// see what the shell INHERITS: a name already exported in the environment it
+/// starts with keeps that attribute across `x=$(…)`, so the value reaches
+/// every child. The runtime closes that by dropping these names from the
+/// child's environment ([`super::opaque_names`]).
+pub(super) fn expand(segs: Vec<Vec<Word>>) -> Option<(Vec<Vec<Word>>, HashSet<String>)> {
     let mut vars: HashMap<String, Vec<String>> = HashMap::new();
     let mut opaque: HashSet<String> = HashSet::new();
     let exported = exported_names(&segs);
@@ -248,5 +275,5 @@ pub(super) fn expand(segs: Vec<Vec<Word>>) -> Option<Vec<Vec<Word>>> {
         }
         out.extend(combos);
     }
-    Some(out)
+    Some((out, opaque))
 }

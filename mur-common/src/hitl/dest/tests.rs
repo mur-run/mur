@@ -339,9 +339,33 @@ fn substitution_outside_the_proved_shapes_still_asks() {
         r#"x=$(cat f); test "${x@P}" = 1"#,
         r#"x=$(cat f); [ "${!x}" = 1 ]"#,
         r#"x=$(cat f); echo "a$x""#,
+        // `-v` names a variable and `-eq` evaluates arithmetic; both expand
+        // an array index (`a[$(…)]`) in bash 4.2+.
+        r#"x=$(cat f); test -v "$x""#,
+        r#"x=$(cat f); [ "$x" -eq 1 ]"#,
+        r#"x=$(cat f); [ 1 -lt "$x" ]"#,
+        // A far end's environment is not ours to clean.
+        r#"ssh h 'x=$(cat f); echo "$x"'"#,
     ] {
         assert_eq!(scope(cmd), None, "must still ask: {cmd}");
     }
+}
+
+/// The proof cannot see a name the shell inherits already exported, so the
+/// runner drops every opaque name from the child's environment. These are the
+/// names it is handed; an unproved command hands over none.
+#[test]
+fn opaque_names_are_what_the_runner_unsets() {
+    assert_eq!(
+        opaque_names(r#"x=$(cat f); for y in $(seq 1 2); do echo "$y"; done; [ -n "$x" ]"#),
+        ["x", "y"]
+    );
+    assert_eq!(
+        opaque_names(r#"x=$(cat f); test "$x" = 1 && [ -z "$x" ] && [ "$x" != b ]"#),
+        ["x"]
+    );
+    assert!(opaque_names("git status").is_empty());
+    assert!(opaque_names(r#"x=$(cat f); rg "$x" ."#).is_empty());
 }
 
 /// #2776's rule, applied to `subst::lift` and its body scan: where bash and
