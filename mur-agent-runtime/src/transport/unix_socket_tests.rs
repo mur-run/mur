@@ -191,9 +191,10 @@ fn register_self_as(agents_dir: &std::path::Path, name: &str) {
     std::fs::write(d.join("running.lock"), lock.to_string()).unwrap();
 }
 
-/// #2555: the policy a member serves with reads the member's own
-/// `<home>/agents`. This is the constructor `serve` calls, so a change that
-/// pointed it at any other home fails here.
+/// #2555: `AcceptPolicy::for_member` joins `agents` onto the home it is
+/// given. It does not check which home `serve` passes in; that wiring is
+/// pinned by `tests/member_names_caller_from_own_home.rs`, which boots the
+/// real runtime.
 #[test]
 fn a_members_accept_policy_reads_its_own_agents_dir() {
     let member = tempfile::tempdir().unwrap();
