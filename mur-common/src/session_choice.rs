@@ -3,6 +3,11 @@
 //! A murmur window names itself with [`SESSION_PARAM`] on `model/set`,
 //! `effort/set` and `message/send`; the runtime keys the choice by it. Both
 //! sides read these names, so they live below both.
+//!
+//! The reply says which meaning the runtime gave the call ([`SCOPE_KEY`]). A
+//! runtime that predates sessions ignores [`SESSION_PARAM`], switches the
+//! whole agent and sends no scope at all, so a caller that asked for a
+//! session must read the reply before telling its user "this window".
 
 /// The params key naming the caller's session.
 pub const SESSION_PARAM: &str = "session_id";
@@ -24,3 +29,12 @@ pub const EXPECT_EFFORT: &str = "effort";
 /// Leads the error a runtime returns when [`EXPECT_PARAM`] does not match
 /// what it holds. The caller resends its choice and replays the turn.
 pub const MISMATCH_MARKER: &str = "session choice mismatch";
+
+/// `model/set` / `effort/set` reply key: what the change applied to.
+pub const SCOPE_KEY: &str = "scope";
+
+/// [`SCOPE_KEY`] value: the caller's session only.
+pub const SCOPE_SESSION: &str = "session";
+
+/// [`SCOPE_KEY`] value: every session of the agent.
+pub const SCOPE_AGENT: &str = "agent";

@@ -354,6 +354,10 @@ pub(super) async fn handle_slash(app: &mut App, cmd: SlashCmd, tx: &mpsc::Sender
             };
             let models = model_cmd::ordered_models(&reg);
             let Some(a) = pick else {
+                if save {
+                    app.push_system("--save needs a model — /model <name> --save");
+                    return;
+                }
                 let cur = app
                     .choice
                     .model_ref
@@ -378,12 +382,11 @@ pub(super) async fn handle_slash(app: &mut App, cmd: SlashCmd, tx: &mpsc::Sender
             })
             .await;
             let switched = match res {
-                Ok(Ok(_)) => {
+                Ok(Ok(reply)) => {
                     app.choice.model_ref = Some(target.clone());
                     app.choice.mark_model_applied(at);
-                    app.push_system(format!(
-                        "model → {target} (this window, effective next turn)"
-                    ));
+                    let wh = session_choice::applied_where(&reply, &app.agent);
+                    app.push_system(format!("model → {target} ({wh})"));
                     true
                 }
                 Ok(Err(e)) => {
@@ -413,13 +416,9 @@ pub(super) async fn handle_slash(app: &mut App, cmd: SlashCmd, tx: &mpsc::Sender
             // configured with, so resolve it rather than listing the whole
             // scale. `provider:` is the wire protocol, never the vendor — the
             // raw id in `ModelEntry.model` is what the table keys on.
-            let model_id = app
-                .choice
-                .model_ref
-                .as_deref()
-                .and_then(model_cmd::model_id_of)
-                .or_else(|| model_cmd::current_model_id(&app.home, &app.agent))
-                .unwrap_or_default();
+            let model_id =
+                model_cmd::window_model_id(&app.home, &app.agent, app.choice.model_ref.as_deref())
+                    .unwrap_or_default();
             let levels = mur_common::llm::effort_shape(&model_id).levels();
 
             if levels.is_empty() {
@@ -480,13 +479,11 @@ pub(super) async fn handle_slash(app: &mut App, cmd: SlashCmd, tx: &mpsc::Sender
                 None => String::new(),
             };
             match res {
-                Ok(Ok(_)) => {
+                Ok(Ok(reply)) => {
                     app.choice.effort = Some(want);
                     app.choice.mark_effort_applied(at);
-                    app.push_system(format!(
-                        "effort → {}{suffix} (this window, effective next turn)",
-                        want.as_str()
-                    ));
+                    let wh = session_choice::applied_where(&reply, &app.agent);
+                    app.push_system(format!("effort → {}{suffix} ({wh})", want.as_str()));
                 }
                 Ok(Err(e)) => app.push_system(format!(
                     "couldn't set effort on the running agent ({e:#}){suffix}"

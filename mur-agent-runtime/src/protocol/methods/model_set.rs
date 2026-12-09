@@ -2,26 +2,28 @@
 //! model. The live process only: the runtime is sealed off from its own
 //! `profile.yaml` (the launch chain denies that write — the profile is the
 //! operator's file, see `sandbox::launch_chain`), so persisting the choice is
-//! the caller's job. murmur `/model` writes the profile first and then dials
-//! this, the same dual-write `/secret` uses; `mur agent dial` callers get the
-//! live switch and `"persisted": false` telling them the disk is theirs.
+//! the caller's job. murmur `/model --save` writes the profile and dials
+//! this; every caller gets the live switch and `"persisted": false` telling
+//! them the disk is theirs.
 //! Before this the handler persisted before swapping, and on a sandboxed
 //! runtime that write failed every time — no agent ever hot-switched.
 //!
 //! Registered when boot produced a [`ModelSwitchHandle`]: single-model agents
 //! swap the client, chain/routing agents swap the primary and keep the chain.
 //! Echo and misconfigured agents surface method-not-found, which murmur
-//! degrades to the profile write plus a restart hint.
+//! reports; nothing is written unless the user asked for `--save`.
 //!
 //! With `session_id` in the params the switch is that session's alone
 //! ([`SessionOverrides`]): murmur sends its window id so `/model` in one
 //! window leaves every other window of the agent where it was. Without one
 //! the agent-wide client is swapped, as before. `model_ref: null` with a
-//! session clears the session's choice.
+//! session clears the session's choice. The reply's `scope` names which of
+//! the two happened — murmur reads it, see `mur_common::session_choice`.
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use mur_common::session_choice::{SCOPE_AGENT, SCOPE_KEY, SCOPE_SESSION};
 use serde_json::{Value, json};
 
 use crate::llm::switchable::ModelSwitchHandle;
@@ -53,7 +55,7 @@ impl MethodHandler for ModelSetHandler {
         {
             self.sessions.set_model(sid, None);
             tracing::info!(session = sid, "model/set: session model cleared");
-            return Ok(json!({ "model_ref": null, "scope": "session", "persisted": false }));
+            return Ok(json!({ "model_ref": null, SCOPE_KEY: SCOPE_SESSION, "persisted": false }));
         }
         let model_ref = params
             .get("model_ref")
@@ -75,7 +77,7 @@ impl MethodHandler for ModelSetHandler {
             return Ok(json!({
                 "model_ref": model_ref,
                 "effective": "next-turn",
-                "scope": "session",
+                SCOPE_KEY: SCOPE_SESSION,
                 "persisted": false,
             }));
         }
@@ -84,7 +86,7 @@ impl MethodHandler for ModelSetHandler {
         Ok(json!({
             "model_ref": model_ref,
             "effective": "next-turn",
-            "scope": "agent",
+            SCOPE_KEY: SCOPE_AGENT,
             "persisted": false,
         }))
     }

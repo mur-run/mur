@@ -351,7 +351,8 @@ fn browser_add_then_mode_arg_reaches_a_live_agent_as_a_turn() {
         &theme::ANSI,
     );
     app.skills = complete::load_agent_skills(&app.agent);
-    app.menu_ctx = complete::MenuContext::load(&app.home, &app.agent);
+    app.menu_ctx =
+        complete::MenuContext::load(&app.home, &app.agent, app.choice.model_ref.as_deref());
     assert!(
         app.skills.iter().any(|c| c.display == "/browser"),
         "fixture must have the browser skill attached before the mode-arg branch is meaningful: {:?}",
@@ -415,7 +416,8 @@ fn browser_mode_arg_without_add_refuses_locally_no_turn() {
     // reach the network. Confirms the negative case the live test above
     // doesn't cover.
     let mut app = App::test_fixture();
-    app.menu_ctx = complete::MenuContext::load(&app.home, &app.agent); // no skills installed
+    app.menu_ctx =
+        complete::MenuContext::load(&app.home, &app.agent, app.choice.model_ref.as_deref()); // no skills installed
     let (tx, _rx) = mpsc::channel(STREAM_CHANNEL_CAP);
 
     tokio::runtime::Builder::new_current_thread()

@@ -27,7 +27,8 @@ use std::sync::{Arc, Mutex};
 use anyhow::Result;
 use mur_common::llm::Effort;
 use mur_common::session_choice::{
-    EXPECT_EFFORT, EXPECT_MODEL, EXPECT_PARAM, MISMATCH_MARKER, SESSION_PARAM,
+    EXPECT_EFFORT, EXPECT_MODEL, EXPECT_PARAM, MISMATCH_MARKER, SCOPE_KEY, SCOPE_SESSION,
+    SESSION_PARAM,
 };
 use serde_json::{Value, json};
 
@@ -317,6 +318,21 @@ pub(super) async fn save_note(app: &super::app::App, method: &str, params: Value
     }
 }
 
+/// Where a `/model` or `/effort` this window just sent actually landed, for
+/// the line that reports it. A runtime that predates sessions — upgraded on
+/// disk but not restarted — ignores the session id and switches the whole
+/// agent; its reply carries no session scope, and saying "this window" then
+/// would hide that every other window changed too.
+pub(super) fn applied_where(reply: &Value, agent: &str) -> String {
+    if reply.get(SCOPE_KEY).and_then(Value::as_str) == Some(SCOPE_SESSION) {
+        return "this window, effective next turn".into();
+    }
+    format!(
+        "EVERY window of this agent, effective next turn — the running agent predates \
+         per-window switching; `mur agent restart {agent}` to get it"
+    )
+}
+
 fn dial(home: &Path, agent: &str, method: &str, params: Value) -> Result<Value> {
     dial_method(home, agent, method, params, DialMode::RequireRunning)
 }
@@ -324,6 +340,20 @@ fn dial(home: &Path, agent: &str, method: &str, params: Value) -> Result<Value> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review finding: a runtime that ignores the session id switched the
+    /// whole agent while murmur still printed "this window".
+    #[test]
+    fn a_reply_without_session_scope_is_reported_as_agent_wide() {
+        let here = applied_where(&json!({ SCOPE_KEY: SCOPE_SESSION }), "coder");
+        assert!(here.starts_with("this window"), "{here}");
+        let agent_wide = json!({ SCOPE_KEY: mur_common::session_choice::SCOPE_AGENT });
+        for reply in [json!({ "model_ref": "fast" }), agent_wide, Value::Null] {
+            let all = applied_where(&reply, "coder");
+            assert!(all.starts_with("EVERY window"), "{reply}: {all}");
+            assert!(all.contains("mur agent restart coder"), "{all}");
+        }
+    }
 
     #[test]
     fn every_window_gets_its_own_id() {

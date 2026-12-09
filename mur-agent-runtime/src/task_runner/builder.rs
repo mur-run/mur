@@ -294,10 +294,7 @@ impl TaskRunner {
     /// while panicking here would take down a running agent mid-turn.
     pub fn effort(&self) -> Option<mur_common::llm::Effort> {
         // A session's own `/effort` wins for its turns only.
-        if let Some(e) = super::turn_override::effort() {
-            return Some(e);
-        }
-        self.effort.read().map(|g| *g).unwrap_or(None)
+        super::turn_override::effort().or_else(|| self.effort.read().map(|g| *g).unwrap_or(None))
     }
 
     /// Change the effort on a running agent (murmur `/effort`, via the

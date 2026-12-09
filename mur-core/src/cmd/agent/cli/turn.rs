@@ -32,7 +32,8 @@ pub(super) async fn submit(app: &mut App, tx: &mpsc::Sender<StreamMsg>) {
     if app.pending_memory_confirm.is_some() {
         app.clear_input();
         resolve_memory_confirm(app, &trimmed).await;
-        app.menu_ctx = complete::MenuContext::load(&app.home, &app.agent);
+        app.menu_ctx =
+            complete::MenuContext::load(&app.home, &app.agent, app.choice.model_ref.as_deref());
         return;
     }
 
@@ -59,7 +60,8 @@ pub(super) async fn submit(app: &mut App, tx: &mpsc::Sender<StreamMsg>) {
             // early returns in most arms, so a per-arm refresh would rot the
             // first time an arm gains a return. Slash commands are typed by a
             // human; three small file reads per command is not a cost.
-            app.menu_ctx = complete::MenuContext::load(&app.home, &app.agent);
+            app.menu_ctx =
+                complete::MenuContext::load(&app.home, &app.agent, app.choice.model_ref.as_deref());
             return;
         }
     }

@@ -56,11 +56,12 @@ pub struct CompletionState {
 ///
 /// `compute` is pure, so everything it needs that lives in a file is gathered
 /// here first. Rebuilt after every slash command (see `mod.rs`), which is what
-/// keeps `/effort` honest after a `/model` hot-switch: the levels are a
-/// property of the model, and the model can change mid-session.
+/// keeps `/effort` honest after a `/model` switch: the levels are a property
+/// of the model in force for this window, and that can change mid-session.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct MenuContext {
-    /// Effort levels this agent's model accepts, in the model's own order.
+    /// Effort levels the model in force for this window accepts (its own
+    /// `/model`, else the profile's), in the model's own order.
     /// Empty when the model takes no reasoning parameter at all.
     pub effort: Vec<String>,
     /// Registry aliases, each with the raw model id behind it.
@@ -69,8 +70,9 @@ pub struct MenuContext {
     pub secrets: Vec<String>,
     /// Agent-local note names, newest first, led by the literal `last`.
     pub notes: Vec<String>,
-    /// The profile's `effort`, the raw model id and the registry alias behind
-    /// it: the on-disk half of "what is in force" (`current_word`).
+    /// The profile's `effort` and registry alias: the on-disk half of "what
+    /// is in force" (`current_word`). `model_id` is the raw id `effort` was
+    /// read from — the window's model, which is not always `model_ref`'s.
     pub profile_effort: Option<mur_common::llm::Effort>,
     pub model_id: String,
     pub model_ref: Option<String>,

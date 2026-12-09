@@ -25,6 +25,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use mur_common::session_choice::{SCOPE_AGENT, SCOPE_KEY, SCOPE_SESSION};
 use serde_json::{Value, json};
 
 use crate::protocol::a2a_server::{HandlerError, MethodHandler, RequestContext};
@@ -79,7 +80,7 @@ impl MethodHandler for EffortSetHandler {
             return Ok(json!({
                 "level": level.map(|e| e.as_str()),
                 "effective": "next-turn",
-                "scope": "session",
+                SCOPE_KEY: SCOPE_SESSION,
             }));
         }
         self.runner.set_effort(level);
@@ -90,7 +91,7 @@ impl MethodHandler for EffortSetHandler {
         Ok(json!({
             "level": level.map(|e| e.as_str()),
             "effective": "next-turn",
-            "scope": "agent",
+            SCOPE_KEY: SCOPE_AGENT,
         }))
     }
 }

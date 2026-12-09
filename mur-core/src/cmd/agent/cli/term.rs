@@ -112,7 +112,7 @@ pub(super) async fn run_tui(
         app.push_system(why.to_string());
     }
     app.skills = complete::load_agent_skills(&agent);
-    app.menu_ctx = complete::MenuContext::load(&home, &agent);
+    app.menu_ctx = complete::MenuContext::load(&home, &agent, app.choice.model_ref.as_deref());
     let (initial_pricing, book) = load_pricing(&home, &agent);
     app.pricing = initial_pricing;
     app.pricing_book = Some(book);

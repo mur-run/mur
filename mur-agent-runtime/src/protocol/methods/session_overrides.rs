@@ -72,24 +72,26 @@ impl SessionOverrides {
 
     fn with_entry(&self, session: &str, f: impl FnOnce(&mut Entry)) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if g.map.contains_key(session) {
-            g.touch(session);
-        } else {
-            g.order.push_back(session.to_string());
-            while g.order.len() > MAX_SESSIONS {
-                if let Some(old) = g.order.pop_front() {
-                    g.map.remove(&old);
-                }
-            }
-        }
-        f(g.map.entry(session.to_string()).or_default());
-        // An entry that overrides nothing is the same as no entry.
-        if let Some(e) = g.map.get(session)
-            && e.client.is_none()
-            && e.effort.is_none()
-        {
-            g.map.remove(session);
+        let known = g.map.contains_key(session);
+        let mut entry = g.map.remove(session).unwrap_or_default();
+        f(&mut entry);
+        // An entry that overrides nothing is the same as no entry — decided
+        // before making room, so clearing a session that holds nothing never
+        // evicts one that does.
+        if entry.client.is_none() && entry.effort.is_none() {
             g.order.retain(|s| s != session);
+            return;
+        }
+        g.map.insert(session.to_string(), entry);
+        if known {
+            g.touch(session);
+            return;
+        }
+        g.order.push_back(session.to_string());
+        while g.order.len() > MAX_SESSIONS {
+            if let Some(old) = g.order.pop_front() {
+                g.map.remove(&old);
+            }
         }
     }
 
@@ -246,6 +248,21 @@ mod tests {
         }
         assert!(s.for_turn("s0").is_none(), "the idle oldest went instead");
         assert_eq!(s.inner.lock().unwrap().map.len(), MAX_SESSIONS);
+    }
+
+    /// Review finding: clearing a session the table never held made room
+    /// for it first, dropping a live session's choice for nothing.
+    #[test]
+    fn clearing_an_unknown_session_evicts_nobody_at_the_cap() {
+        let s = SessionOverrides::new();
+        for i in 0..MAX_SESSIONS {
+            s.set_effort(&format!("s{i}"), Some(Effort::Low));
+        }
+        s.set_effort("never-seen", None);
+        s.set_model("never-seen", None);
+        assert!(s.for_turn("s0").is_some(), "the oldest was evicted");
+        let g = s.inner.lock().unwrap();
+        assert_eq!((g.map.len(), g.order.len()), (MAX_SESSIONS, MAX_SESSIONS));
     }
 
     fn want(model_ref: Option<&str>, effort: Option<Effort>) -> Expected {
