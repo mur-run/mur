@@ -86,7 +86,7 @@ fn rm_build(hitl_id: &str) -> HitlRequest {
 
 /// A TUI session in shadow mode, a typed turn `TASK`, and the recorder.
 fn shadow_app() -> (App, Arc<Recorder>) {
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     app.cwd = Some(app.home.join("proj"));
     app.current_task_id = Some(TASK.into());
     let r = &mut app.reviewer;

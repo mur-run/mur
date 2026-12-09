@@ -131,7 +131,7 @@ async fn murmur_at_own_agent_non_member_channel_is_not_a_participant() {
 /// the dial is not replayed (the replay would hit the same refusal).
 #[test]
 fn a_conversation_refusal_is_denied_not_retried() {
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     let (tx, _rx) = mpsc::channel(16);
     app.current_task_id = Some("t1".into());
     app.streaming = true;
@@ -182,7 +182,7 @@ fn conversation_refusals_are_recognised_by_prefix() {
 /// the refusal usually arrives as `Done`, not as a dial `Err`.
 #[test]
 fn a_refused_channel_task_is_denied() {
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     let (tx, _rx) = mpsc::channel(16);
     app.current_task_id = Some("t1".into());
     app.streaming = true;

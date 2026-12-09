@@ -5,7 +5,7 @@ use super::super::*;
 use crate::cmd::agent::cli::step::StepState;
 
 fn app() -> App {
-    App::test_fixture()
+    App::test_fixture_unpersisted()
 }
 
 /// An app whose home outlives the call and holds the agent's writer key, for
@@ -189,7 +189,9 @@ fn the_fleet_start_line_offers_no_command_that_would_be_refused() {
 /// stop word so the transcript's first line already says why.
 #[test]
 fn the_headline_says_stopped_when_the_rail_reports_a_stop() {
-    let mut a = app();
+    // Persisted fixture: the signed router write below needs the writer key
+    // `test_fixture` plants (refused under MUR_CHANNEL_REQUIRE_SIG otherwise).
+    let mut a = App::test_fixture();
     a.arm_auto_fleet("s1", "dev", std::time::Instant::now());
     // Plant a stop event in the fleet's channel so the rail's final poll
     // folds it. The fixture home has no channel yet; create it.
