@@ -10,8 +10,13 @@
 //! raw commit never carries any line of a paragraph that has not ended yet,
 //! and a heading, once its underline completes, is committed whole and
 //! rendered — the same rule as the pipe-table holdback in `stream_body`.
-//! The cost: a paragraph with no blank line in it stays in the band until it
-//! ends, as an open table does.
+//! The hold is bounded by [`HELD_LINES_MAX`]: of a paragraph that has not
+//! ended, only its last few lines stay in the band, so a long paragraph with
+//! no blank line in it still spills as it streams instead of piling up in
+//! the band (#2775 review). The cost: when an underline closes a paragraph
+//! longer than that, the lines already in scrollback stay prose and only the
+//! held lines go up as the heading — where the renderer would style the whole
+//! paragraph. A heading that long is not one a reader meant.
 //!
 //! The scan is deliberately conservative: a line counts as paragraph text
 //! only when nothing about it could open another block (list item, quote,
@@ -50,6 +55,12 @@ const MD_BLANK: [char; 4] = [' ', '\t', '\n', '\r'];
 /// spaces such as U+00A0, which to the renderer are text — a line of them
 /// is not blank and a `|` before one still splits a table row.
 pub(super) const MD_SPACE: [char; 6] = [' ', '\t', '\n', '\x0b', '\x0c', '\r'];
+
+/// Most complete lines of one undecided paragraph a raw commit holds back.
+/// Enough for a heading of a few wrapped lines (`first` / `second` / `===`);
+/// past it the oldest lines commit as prose, so the hold cannot stall a long
+/// paragraph in the band.
+pub(super) const HELD_LINES_MAX: usize = 3;
 
 /// `s` without its indent ([`MD_INDENT`]) or trailing [`MD_SPACE`].
 fn md_trim(s: &str) -> &str {
@@ -488,7 +499,9 @@ pub(super) fn is_cut(text: &str, at: usize) -> bool {
 /// paragraph is undecided — the line after its text has not completed — or
 /// is decided a heading. Once that line completes as anything else the
 /// paragraph is prose and commits as before; a heading goes up whole and
-/// rendered (`leading`). So a paragraph stays in the band until it ends.
+/// rendered (`leading`). Only the paragraph's last [`HELD_LINES_MAX`]
+/// complete lines are held: the ones above them commit as prose, so a long
+/// paragraph keeps spilling while it streams.
 pub(super) fn raw_end(text: &str, from: usize, end: usize) -> usize {
     let lines = classify(text);
     // First line of the paragraph holding text line `i`.
@@ -527,7 +540,8 @@ pub(super) fn raw_end(text: &str, from: usize, end: usize) -> usize {
     if prose {
         end
     } else {
-        para_start(i).clamp(from, end)
+        let newest = lines[next.saturating_sub(HELD_LINES_MAX)].0;
+        para_start(i).max(newest).clamp(from, end)
     }
 }
 

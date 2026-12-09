@@ -494,3 +494,23 @@ fn review7_html_block_edges_match_the_renderer() {
         assert_same_as_renderer(text);
     }
 }
+
+/// Review on #2775: only the last `HELD_LINES_MAX` lines of an undecided
+/// paragraph are held, so a long one keeps committing while it streams.
+#[test]
+fn the_hold_is_bounded_to_the_paragraphs_last_lines() {
+    let head = "intro\n\n";
+    let mut s = head.to_string();
+    let mut starts = Vec::new();
+    for i in 0..10 {
+        starts.push(s.len());
+        s.push_str(&format!("line {i}\n"));
+    }
+    let keep = starts[10 - HELD_LINES_MAX];
+    assert_eq!(raw_end(&s, 0, s.len()), keep, "{s:?}");
+    // A commit ending above the held tail is not pulled back at all.
+    assert_eq!(raw_end(&s, 0, starts[5]), starts[5]);
+    // Short paragraphs are still held whole.
+    let s = format!("{head}a\nb\n");
+    assert_eq!(raw_end(&s, 0, s.len()), head.len());
+}
