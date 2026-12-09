@@ -32,9 +32,6 @@ irm https://mur.run/install.ps1 | iex
 # Homebrew (macOS arm64)
 brew install mur-run/tap/mur
 
-# From source
-cargo install mur-core        # installs the `mur` binary
-
 # Later: upgrade in place — agents AND the daemon restart onto the new
 # binary, each verified and reported in a per-agent summary table
 mur update --restart-agents
@@ -44,6 +41,26 @@ mur update --restart-agents
 # (`--check` reports without touching anything; Homebrew installs report only)
 mur update --check
 ```
+
+### From source
+
+`mur` is not a single crate on crates.io: the `mur-core` name there belongs to an
+unrelated, yanked package. Build the five binaries a release ships from a clone:
+
+```bash
+git clone https://github.com/mur-run/mur.git && cd mur
+cargo install --locked --path mur-core                                    # mur
+cargo install --locked --path mur-mcp-server                              # mur-mcp-server
+cargo install --locked --path mur-daemon                                  # murmurd
+cargo install --locked --path mur-agent-runtime --bin mur-agent-runtime
+cargo install --locked --path mur-research-gateway --bin mur-research-gateway
+ln -sf mur "$HOME/.cargo/bin/murmur"                                      # quick form of `mur agent cli`
+```
+
+The list matches [`release/binaries.toml`](../../release/binaries.toml). Toolchain
+notes: [docs/BUILD.md](../BUILD.md).
+
+## First steps
 
 ```bash
 mur init                                      # interactive setup wizard

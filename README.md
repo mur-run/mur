@@ -48,7 +48,7 @@ curl -fsSL https://mur.run/install.sh | sh
 irm https://mur.run/install.ps1 | iex   # Windows
 ```
 
-Also `brew install mur-run/tap/mur` or `cargo install mur-core`. Later, `mur update --restart-agents` upgrades in place.
+Also `brew install mur-run/tap/mur`, or [build from source](docs/guide/install-and-chat.md#from-source). Later, `mur update --restart-agents` upgrades in place.
 
 </td>
 </tr>
