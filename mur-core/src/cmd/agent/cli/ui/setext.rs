@@ -52,7 +52,7 @@ const MD_BLANK: [char; 4] = [' ', '\t', '\n', '\r'];
 pub(super) const MD_SPACE: [char; 6] = [' ', '\t', '\n', '\x0b', '\x0c', '\r'];
 
 /// `s` without its indent ([`MD_INDENT`]) or trailing [`MD_SPACE`].
-pub(super) fn md_trim(s: &str) -> &str {
+fn md_trim(s: &str) -> &str {
     s.trim_start_matches(MD_INDENT).trim_end_matches(MD_SPACE)
 }
 
