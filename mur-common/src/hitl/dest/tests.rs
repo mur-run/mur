@@ -293,7 +293,7 @@ fn ci_poll_loop_with_substitution_is_a_local_read() {
         r#"for i in $(seq 1 19); do out=$(gh pr view 2764 --json statusCheckRollup --jq '.statusCheckRollup[]|select(.name|test("^Test"))|"\(.name)\t\(.status)\t\(.conclusion)"'); if ! echo "$out" | grep -qE 'IN_PROGRESS|QUEUED|PENDING'; then break; fi; if echo "$out" | grep -q FAILURE; then break; fi; sleep 30; done; date +%T; echo "$out""#,
         r#"for i in $(seq 1 19); do out=$(gh pr view 2764 --json statusCheckRollup --jq '.statusCheckRollup[]|select(.name|test("^Test"))|"\(.name)\t\(.status)\t\(.conclusion)\t\(.startedAt)"'); if ! echo "$out" | grep -qE 'IN_PROGRESS|QUEUED|PENDING'; then break; fi; if echo "$out" | grep -q FAILURE; then break; fi; sleep 30; done; date +%T; echo "$out""#,
         r#"for i in $(seq 1 19); do out=$(gh pr view 2764 --json statusCheckRollup --jq '.statusCheckRollup[]|select(.name|test("^Test"))|"\(.name)\t\(.status)\t\(.conclusion)"'); if ! echo "$out" | grep -qE 'IN_PROGRESS|QUEUED|PENDING'; then break; fi; sleep 30; done; date +%T; echo "$out""#,
-        r#"x=$(cat VERSION); echo "$x"; [ -n "$x" ] && test "$x" = 1"#,
+        r#"x=$(cat VERSION); printf '%s\n' "$x"; [ -n "$x" ] && test "$x" = 1"#,
         r#"x=$(cat VERSION); [ "$x" != 1 ] || test -z "$x" || [ a = "$x" ]"#,
         r#"x=$(cat VERSION); test "$x" = 'a -o -v *' || [ "${x}" != "-v" ]"#,
         "for n in a b; do grep -c x $n || continue; done",
@@ -698,5 +698,30 @@ fn opaque_arithmetic_reads_run_code_in_real_bash() {
             fired.contains(&r#"x=$(cat f); test -v 'arr[x]'"#),
             "bash {version:?}: `test -v` on an array element did not run the value; fired: {fired:?}"
         );
+    }
+}
+
+/// `printf` reads only with a literal, flag-free format: `-v` assigns a
+/// variable and a `$`-bearing format lets a value steer the output.
+#[test]
+fn printf_is_a_read_only_with_a_literal_format() {
+    for cmd in [
+        "printf '%s\\n' a",
+        "printf ok",
+        r#"x=$(cat f); printf '%s' "$x""#,
+    ] {
+        assert_eq!(scope(cmd).as_deref(), Some("local:ro"), "must prove: {cmd}");
+    }
+    for cmd in [
+        "printf",
+        "printf -v x '%s' a",
+        "printf -- '%s' a",
+        r#"printf "$x" a"#,
+        "printf '%s' a > f",
+        "printf '%s' a | sh",
+        r#"x=$(cat f); printf -v y '%s' "$x""#,
+        r#"x=$(cat f); printf '%s' $x"#,
+    ] {
+        assert_ne!(scope(cmd).as_deref(), Some("local:ro"), "must ask: {cmd}");
     }
 }

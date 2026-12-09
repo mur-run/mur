@@ -494,6 +494,12 @@ pub fn segment_is_readonly(seg: &[Word]) -> bool {
         "awk" | "gawk" | "mawk" => !AWK_WRITE_MARKERS.iter().any(|m| whole.contains(m)),
         // `cd` moves the cursor, it does not touch bytes.
         "cd" => true,
+        // `printf` prints, but `-v NAME` assigns a shell variable and a
+        // non-literal format is a value steering the output: require a
+        // literal, flag-free format string.
+        "printf" => seg
+            .get(1)
+            .is_some_and(|f| !f.text.starts_with('-') && !f.text.contains('$')),
         other => {
             if EXTRA_READONLY_HEADS.contains(&other) {
                 return true;

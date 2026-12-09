@@ -20,9 +20,9 @@
 //!   by each of its values, and the segment is checked once per value.
 //! - A name bound to a `$(…)` marker (see `subst`) is OPAQUE: its value is
 //!   output nobody saw. `"$NAME"` may then appear only as an argument to a
-//!   sink that prints or compares it — `echo`, `test`, `[` — and nowhere
-//!   else. A marker anywhere but the whole value of a binding refuses the
-//!   command.
+//!   sink that prints or compares it — `echo`, `printf` after its format,
+//!   `test`, `[` — and nowhere else. A marker anywhere but the whole value of
+//!   a binding refuses the command.
 //!
 //! Assignments are accepted only for lowercase names. Tool-steering
 //! environment variables (`PATH`, `GIT_EXTERNAL_DIFF`, `LESSOPEN`, …) are
@@ -47,7 +47,7 @@ const STANDALONE_KEYWORDS: &[&str] = &["done", "fi", "break", "continue"];
 
 /// Where an opaque value may go: (head, first argument index allowed). These
 /// print or compare a value; none can be steered into running it.
-const OPAQUE_SINKS: &[(&str, usize)] = &[("echo", 1), ("test", 1), ("[", 1)];
+const OPAQUE_SINKS: &[(&str, usize)] = &[("echo", 1), ("printf", 2), ("test", 1), ("[", 1)];
 
 /// Unary `test`/`[` operators allowed beside an opaque value: `OP X`.
 const TEST_UNARY_OPS: &[&str] = &["-z", "-n"];
@@ -192,7 +192,8 @@ fn opaque_uses_ok(seg: &[Word], opaque: &HashSet<String>) -> bool {
     // operator at run time, so checking literal words is not enough: beside
     // an opaque value only the fixed shapes `OP X` and `X OP Y` are accepted,
     // with OP a literal string operator, so every opaque word is an operand.
-    if sink.is_some() && seg[0].text != "echo" {
+    // `echo` and `printf` only print, so the shape rules are for `test`/`[`.
+    if sink.is_some() && matches!(seg[0].text.as_str(), "test" | "[") {
         let lit = |w: &Word, ops: &[&str]| !w.quoted && !uses(w) && ops.contains(&w.text.as_str());
         let mut args = &seg[1..];
         if seg[0].text == "[" {
