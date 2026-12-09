@@ -462,7 +462,7 @@ mod status_chip_tests {
 
     #[test]
     fn the_channel_chip_states_the_id_and_leaves_the_state_word_to_the_live_one() {
-        let mut app = App::test_fixture();
+        let mut app = App::test_fixture_unpersisted();
         app.channel = Some(ChannelMeta {
             id: "019ff831dead".into(),
             ordinal: 2,
@@ -484,7 +484,7 @@ mod status_chip_tests {
     /// chip next to the id rather than living only in the listing.
     #[test]
     fn the_chip_shows_the_ordinal_beside_the_id() {
-        let mut app = App::test_fixture();
+        let mut app = App::test_fixture_unpersisted();
         app.channel = Some(ChannelMeta {
             id: "019ff831dead".into(),
             ordinal: 7,
@@ -501,7 +501,7 @@ mod status_chip_tests {
     /// it — `{agent}#{ordinal}` — so what you read is what you type.
     #[test]
     fn the_chip_reads_as_an_at_address() {
-        let mut app = App::test_fixture();
+        let mut app = App::test_fixture_unpersisted();
         app.channel = Some(ChannelMeta {
             id: "019ff831dead".into(),
             ordinal: 7,
@@ -518,7 +518,7 @@ mod status_chip_tests {
     /// ordinal 0 — a chip reading `⏵ 0 · …` would be a number you cannot type.
     #[test]
     fn an_unnumbered_channel_shows_the_id_alone() {
-        let mut app = App::test_fixture();
+        let mut app = App::test_fixture_unpersisted();
         app.channel = Some(ChannelMeta {
             id: "019ff831dead".into(),
             ordinal: 0,
@@ -544,7 +544,7 @@ mod monitor_badge_tests {
 
     #[test]
     fn silent_without_registered_monitors() {
-        let app = App::test_fixture();
+        let app = App::test_fixture_unpersisted();
         assert_eq!(app.monitor_total, 0);
         let mut term = Terminal::new(TestBackend::new(120, 1)).unwrap();
         term.draw(|f| render_status(f, &app, f.area())).unwrap();
@@ -557,7 +557,7 @@ mod monitor_badge_tests {
 
     #[test]
     fn shows_registered_count_even_without_conditions() {
-        let mut app = App::test_fixture();
+        let mut app = App::test_fixture_unpersisted();
         app.monitor_total = 2;
         let mut term = Terminal::new(TestBackend::new(120, 1)).unwrap();
         term.draw(|f| render_status(f, &app, f.area())).unwrap();
@@ -571,7 +571,7 @@ mod monitor_badge_tests {
 
     #[test]
     fn shows_conditions_as_a_separate_issue_suffix() {
-        let mut app = App::test_fixture();
+        let mut app = App::test_fixture_unpersisted();
         app.monitor_total = 2;
         app.monitor_conditions = 1;
         let mut term = Terminal::new(TestBackend::new(120, 1)).unwrap();

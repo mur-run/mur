@@ -5,7 +5,7 @@ use super::super::*;
 use crate::cmd::agent::cli::step::StepState;
 
 fn app() -> App {
-    App::test_fixture()
+    App::test_fixture_unpersisted()
 }
 
 /// An app whose home outlives the call and holds the agent's writer key, for

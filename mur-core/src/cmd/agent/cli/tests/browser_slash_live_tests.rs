@@ -414,7 +414,7 @@ fn browser_mode_arg_without_add_refuses_locally_no_turn() {
     // No runtime needed at all: this is the guard branch, which must never
     // reach the network. Confirms the negative case the live test above
     // doesn't cover.
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     app.menu_ctx = complete::MenuContext::load(&app.home, &app.agent); // no skills installed
     let (tx, _rx) = mpsc::channel(STREAM_CHANNEL_CAP);
 
