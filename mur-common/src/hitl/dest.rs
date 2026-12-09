@@ -32,9 +32,11 @@
 //! In particular:
 //!
 //! - **Unknown head ⇒ not read-only.** Never the other way round.
-//! - **Substitution is fatal.** A backtick or `$(…)` anywhere outside single
-//!   quotes ends the classification: its output is a command this parser
-//!   cannot see.
+//! - **Substitution: visible command, opaque value.** A backtick, a `$(…)`
+//!   inside double quotes, or a nested one ends the classification. A bare
+//!   `$(…)` is proved only when its body is itself a local read, and only in
+//!   `NAME=$(…)` / `for NAME in $(…)`; the bound name is then opaque. See
+//!   `subst` and `shell_flow`.
 //! - **Redirection is fatal.** `>`, `>>` and `<` all mean bytes move somewhere
 //!   this parser is not modelling. Heredocs are the one exception, because
 //!   they are parsed (below) rather than guessed at.
@@ -71,6 +73,7 @@ use std::fmt;
 use super::bash_class;
 
 mod shell_flow;
+mod subst;
 
 /// Where a command's effects land.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -540,6 +543,11 @@ fn classify_inner(cmd: &str, depth: u8) -> Option<Scope> {
         return None;
     }
     let (line, docs) = strip_heredocs(cmd)?;
+    // Each `$(…)` body must itself prove a LOCAL read (an ssh inside one is a
+    // hop the operator never named); it is then replaced by an opaque marker.
+    let line = subst::lift(&line, |body| {
+        classify_inner(body, depth).is_some_and(|s| s.dest == Destination::Local)
+    })?;
     // Loops, `if` blocks and literal bindings are rewritten into the plain
     // commands they run; see `shell_flow`.
     let segs = shell_flow::expand(segments(tokenize(&line)?))?;

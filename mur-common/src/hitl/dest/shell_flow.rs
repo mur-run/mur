@@ -18,6 +18,11 @@
 //!   (`rg --pre=CMD`) is exactly how a read is turned into an exec.
 //! - A word that is exactly `$NAME` / `${NAME}` for a bound name is replaced
 //!   by each of its values, and the segment is checked once per value.
+//! - A name bound to a `$(…)` marker (see `subst`) is OPAQUE: its value is
+//!   output nobody saw. `"$NAME"` may then appear only as an argument to a
+//!   sink that prints or compares it — `echo`, `test`, `[` — and nowhere
+//!   else. A marker anywhere but the whole value of a binding refuses the
+//!   command.
 //!
 //! Assignments are accepted only for lowercase names. Tool-steering
 //! environment variables (`PATH`, `GIT_EXTERNAL_DIFF`, `LESSOPEN`, …) are
@@ -28,15 +33,21 @@
 //! place, where the head check refuses it. This pass can only remove words it
 //! has proved run nothing; it never marks a command read on its own.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::Word;
+use super::subst::{MARK, is_marker};
 
 /// Keywords that may open a simple command and are not themselves a command.
 const LEADING_KEYWORDS: &[&str] = &["do", "then", "else", "elif", "if", "while", "until", "!"];
 
-/// Keywords that close a block and must stand alone in their segment.
-const CLOSING_KEYWORDS: &[&str] = &["done", "fi"];
+/// Keywords that run nothing and must stand alone in their segment: block
+/// closers, and the two loop jumps (`break 2` is not modelled).
+const STANDALONE_KEYWORDS: &[&str] = &["done", "fi", "break", "continue"];
+
+/// Where an opaque value may go: (head, first argument index allowed). These
+/// print or compare a value; none can be steered into running it.
+const OPAQUE_SINKS: &[(&str, usize)] = &[("echo", 1), ("test", 1), ("[", 1)];
 
 /// More combinations than this is not a command a reviewer reads; refuse.
 const MAX_EXPANSIONS: usize = 64;
@@ -104,26 +115,83 @@ fn binding(seg: &[Word]) -> Option<(String, Vec<String>)> {
     (is_name(k, true) && visible_value(v)).then(|| (k.to_string(), vec![v.to_string()]))
 }
 
+/// Every name a word expands: `$NAME` and `${NAME…}`. Over-reports on purpose
+/// (`${x:-y}` yields `x`); a false hit only refuses.
+fn referenced_names(w: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut rest = w;
+    while let Some(at) = rest.find('$') {
+        rest = &rest[at + 1..];
+        // `${!x}` / `${#x}` still read `x`.
+        let s = rest
+            .strip_prefix('{')
+            .map_or(rest, |s| s.trim_start_matches(['!', '#']));
+        let end = s
+            .find(|c: char| !(c == '_' || c.is_ascii_alphanumeric()))
+            .unwrap_or(s.len());
+        if end > 0 {
+            out.push(&s[..end]);
+        }
+    }
+    out
+}
+
+/// May this segment carry the opaque names it references? Only quoted, only
+/// in a sink, only at or past the sink's first value position.
+fn opaque_uses_ok(seg: &[Word], opaque: &HashSet<String>) -> bool {
+    let sink = OPAQUE_SINKS
+        .iter()
+        .find(|(h, _)| !seg[0].quoted && seg[0].text == *h)
+        .map(|(_, from)| *from);
+    seg.iter().enumerate().all(|(i, w)| {
+        let hits = referenced_names(&w.text)
+            .iter()
+            .any(|n| opaque.contains(*n));
+        !hits || (w.quoted && sink.is_some_and(|from| i >= from))
+    })
+}
+
 /// Rewrite `segs` into simple commands, or `None` when the shape is refused.
 pub(super) fn expand(segs: Vec<Vec<Word>>) -> Option<Vec<Vec<Word>>> {
     let mut vars: HashMap<String, Vec<String>> = HashMap::new();
+    let mut opaque: HashSet<String> = HashSet::new();
     let mut body: Vec<Vec<Word>> = Vec::new();
     for seg in &segs {
         let s = strip_keywords(seg);
         if s.is_empty() {
             continue;
         }
-        if CLOSING_KEYWORDS.contains(&s[0].text.as_str()) && !s[0].quoted {
+        if STANDALONE_KEYWORDS.contains(&s[0].text.as_str()) && !s[0].quoted {
             if s.len() > 1 {
                 return None; // `done <file`, `fi x` — not a shape this pass models
             }
             continue;
         }
         if let Some((name, vals)) = binding(s) {
-            vars.entry(name).or_default().extend(vals);
+            if vals.iter().any(|v| v.contains(MARK)) {
+                // `x=a$(…)`: output glued to text word-splits into anything.
+                if !vals.iter().all(|v| !v.contains(MARK) || is_marker(v)) {
+                    return None;
+                }
+                // Output nobody saw must not land in the environment: no
+                // `export`, and no uppercase name (`for PATH in $(…)`).
+                if s[0].text == "export" || !is_name(&name, true) {
+                    return None;
+                }
+                opaque.insert(name);
+            } else {
+                vars.entry(name).or_default().extend(vals);
+            }
             continue;
         }
         body.push(s.to_vec());
+    }
+    // A name that was ever opaque stays opaque, whatever else it was bound to.
+    vars.retain(|n, _| !opaque.contains(n));
+    for seg in &body {
+        if seg.iter().any(|w| w.text.contains(MARK)) || !opaque_uses_ok(seg, &opaque) {
+            return None;
+        }
     }
 
     let mut out = Vec::new();

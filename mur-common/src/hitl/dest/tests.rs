@@ -283,3 +283,102 @@ fn a_hash_inside_a_word_or_quotes_is_data() {
         assert_eq!(scope(cmd).as_deref(), Some("local:ro"), "cmd: {cmd:?}");
     }
 }
+
+/// PR 2764 (2026-12-08): a CI poll loop that stopped for a human on every
+/// variation, because `$(…)` ended the proof. From telemetry; the last two
+/// were cut at the 400-char telemetry limit, so they end at `echo "$out"`.
+#[test]
+fn ci_poll_loop_with_substitution_is_a_local_read() {
+    for cmd in [
+        r#"for i in $(seq 1 19); do out=$(gh pr view 2764 --json statusCheckRollup --jq '.statusCheckRollup[]|select(.name|test("^Test"))|"\(.name)\t\(.status)\t\(.conclusion)"'); if ! echo "$out" | grep -qE 'IN_PROGRESS|QUEUED|PENDING'; then break; fi; if echo "$out" | grep -q FAILURE; then break; fi; sleep 30; done; date +%T; echo "$out""#,
+        r#"for i in $(seq 1 19); do out=$(gh pr view 2764 --json statusCheckRollup --jq '.statusCheckRollup[]|select(.name|test("^Test"))|"\(.name)\t\(.status)\t\(.conclusion)\t\(.startedAt)"'); if ! echo "$out" | grep -qE 'IN_PROGRESS|QUEUED|PENDING'; then break; fi; if echo "$out" | grep -q FAILURE; then break; fi; sleep 30; done; date +%T; echo "$out""#,
+        r#"for i in $(seq 1 19); do out=$(gh pr view 2764 --json statusCheckRollup --jq '.statusCheckRollup[]|select(.name|test("^Test"))|"\(.name)\t\(.status)\t\(.conclusion)"'); if ! echo "$out" | grep -qE 'IN_PROGRESS|QUEUED|PENDING'; then break; fi; sleep 30; done; date +%T; echo "$out""#,
+        r#"x=$(cat VERSION); echo "$x"; [ -n "$x" ] && test "$x" = 1"#,
+        "for n in a b; do grep -c x $n || continue; done",
+    ] {
+        assert_eq!(scope(cmd).as_deref(), Some("local:ro"), "must prove: {cmd}");
+    }
+}
+
+/// The other half of "visible command, opaque value": the body must prove,
+/// and the output may never reach a flag, a head, or the environment.
+#[test]
+fn substitution_outside_the_proved_shapes_still_asks() {
+    for cmd in [
+        "x=$(rm -f a)",
+        r#"x=$(cat f); rg "$x" ."#,
+        "x=$(cat f); echo $x",
+        r#"x=$(cat f); grep -c "$x" f"#,
+        r#"x=$(cat f); printf "$x""#,
+        r#"x=$(cat f); "$x""#,
+        "$(gh pr view 1)",
+        "x=`date`",
+        "x=$(echo $(id))",
+        "x=$(ssh h cat f)",
+        "gh pr view $(cat n)",
+        r#"x="$(cat f)""#,
+        "x=a$(cat f)",
+        "export x=$(cat f)",
+        "PATH=$(cat f)",
+        "for PATH in $(cat f); do ls; done",
+        r#"x=$(cat f); x=ok; rg "$x" ."#,
+        r#"x=$(cat f); rg "${x}" ."#,
+        r#"x=$(cat f); rg "a${x:-b}" ."#,
+        "x=$(cat f \\) g)",
+        "break 2",
+        r#"x=$(cat f); y=$(rg "$x" .)"#,
+        "for f in a; do x=$(cat $f); done",
+    ] {
+        assert_eq!(scope(cmd), None, "must still ask: {cmd}");
+    }
+}
+
+/// #2776's rule, applied to `subst::lift` and its body scan: where bash and
+/// the scanner disagree about a quote (`#` at a word start opens a comment,
+/// `\` escapes, `$'…'` is its own quoting), a `$(…)` that bash runs could be
+/// copied through as "quoted data" and never proved.
+#[test]
+fn a_quote_bash_reads_differently_cannot_hide_a_substitution() {
+    for cmd in [
+        // bash: a comment, then `$(rm -rf a)` runs on the next line.
+        "x=$(cat f) #'\n$(rm -rf a) #'",
+        // bash: the comment ends at the newline, `)` closes, `rm` runs.
+        "x=$(cat f #'\n); rm -rf a #')",
+        // bash: `\'` is a literal quote, so `$(rm -rf a)` is unquoted.
+        "x=$(cat f); echo \\'$(rm -rf a) #'",
+        // bash: `$'\''` is one quote character; `$(rm -rf a)` is unquoted.
+        "x=$(cat f); echo $'\\'' $(rm -rf a) #'",
+    ] {
+        assert_eq!(scope(cmd), None, "must still ask: {cmd:?}");
+    }
+}
+
+/// The rule is about word starts: `#` inside a word or a quote stays data.
+#[test]
+fn a_hash_inside_a_word_still_lifts() {
+    for cmd in [
+        r#"x=$(cat f#1); echo "$x""#,
+        r#"x=$(grep -c '#' f); echo "$x""#,
+    ] {
+        assert_eq!(scope(cmd).as_deref(), Some("local:ro"), "must prove: {cmd}");
+    }
+}
+
+/// `lift` on its own, with a body proof that accepts anything: each comment
+/// guard must refuse here by itself, not lean on `tokenize` refusing the same
+/// line later. Run end to end, a tokenize-level `#` rule (#2776) hides
+/// whether these guards still work.
+#[test]
+fn lift_refuses_a_comment_that_moves_a_quote_by_itself() {
+    use super::subst::lift;
+    for line in [
+        // Line level: bash comments out `#'`, so `$(rm -rf a)` is a command
+        // on the next line — not quoted data inside `'…'`.
+        "echo ok #'\n$(rm -rf a) #'",
+        // Body level: bash ends the body at the first `)`, after the comment;
+        // this scanner would read `')'…'` as a quote and take `rm` as body.
+        "x=$(cat f #'\n); rm -rf a; echo #')",
+    ] {
+        assert_eq!(lift(line, |_| true), None, "must refuse: {line:?}");
+    }
+}
