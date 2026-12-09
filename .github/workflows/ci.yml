@@ -281,7 +281,18 @@ jobs:
               "https://github.com/ast-grep/ast-grep/releases/download/$AST_GREP_VERSION/app-$t.zip"
           fi
           echo "$sha  $zip" | $sum -c -
-          unzip -q -o "$zip" -d "$dir"
+          if [ "$RUNNER_OS" = Windows ]; then
+            # Not every windows-latest image ships `unzip` on the bash PATH
+            # (exit 127 on image 20261207.335.1). Expand-Archive is built
+            # into Windows PowerShell, so it does not depend on the image's
+            # optional tool set. Paths go through the environment so no
+            # quoting crosses the bash -> PowerShell boundary.
+            ZIP_W=$(cygpath -w "$zip") DIR_W=$(cygpath -w "$dir") \
+              powershell.exe -NoProfile -NonInteractive -Command \
+              '$ErrorActionPreference = "Stop"; Expand-Archive -LiteralPath $env:ZIP_W -DestinationPath $env:DIR_W -Force'
+          else
+            unzip -q -o "$zip" -d "$dir"
+          fi
           bin="$dir/$exe"
           "$bin" --version
           if [ "$RUNNER_OS" = Windows ]; then bin=$(cygpath -w "$bin"); fi
