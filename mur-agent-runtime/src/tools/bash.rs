@@ -336,11 +336,7 @@ Call `bash_wait` to wait longer, `bash_kill` to stop it. Pass `timeout_secs: 0` 
         // every child (`dest::opaque_names`). A layer that set one loses it.
         // Startup hooks (`BASH_ENV`, `SHELLOPTS`, …) go too: they run or
         // re-export before the proved script's first line.
-        let opaque = mur_common::hitl::dest::opaque_names(&command);
-        if !opaque.is_empty() {
-            use mur_common::hitl::dest::SHELL_STARTUP_ENV;
-            env.retain(|(k, _)| !opaque.contains(k) && !SHELL_STARTUP_ENV.contains(&k.as_str()));
-        }
+        crate::tools::bash_env::drop_opaque_env(&mut env, &command);
         // Parallel first compiles race to start the agent's own server (#1860).
         crate::agent_paths::sccache_server::ensure_for(&command, &env).await;
         let slot = match super::bash_track::cargo_slot(self.agent.as_ref(), &command, timeout_secs)

@@ -163,7 +163,15 @@ const AWK_WRITE_MARKERS: &[&str] = &["system(", ">", "close(", "|&", "ENVIRON["]
 pub struct Word {
     pub text: String,
     pub quoted: bool,
+    /// Some `$`, `*`, `?`, `[` or `{` stood outside every quote: bash may
+    /// word-split, glob or brace-expand this word into any number of
+    /// arguments. `quoted` alone cannot tell `"$x"` (one argument) from
+    /// `$x''` (split and globbed), since both strip to the text `$x`.
+    pub bare_expansion: bool,
 }
+
+/// Unquoted bytes that let one written word become several arguments.
+const BARE_EXPANSION_CHARS: &[char] = &['$', '*', '?', '[', '{'];
 
 /// What a tokenizer pass produced: words and the operators between them.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -305,6 +313,7 @@ pub fn tokenize(line: &str) -> Option<Vec<Token>> {
     let mut out: Vec<Token> = Vec::new();
     let mut cur = String::new();
     let mut cur_quoted = false;
+    let mut cur_bare = false;
     let mut have_cur = false;
     let b: Vec<char> = line.chars().collect();
     let mut i = 0usize;
@@ -315,10 +324,12 @@ pub fn tokenize(line: &str) -> Option<Vec<Token>> {
                 out.push(Token::Word(Word {
                     text: std::mem::take(&mut cur),
                     quoted: cur_quoted,
+                    bare_expansion: cur_bare,
                 }));
                 #[allow(unused_assignments)]
                 {
                     cur_quoted = false;
+                    cur_bare = false;
                     have_cur = false;
                 }
             }
@@ -402,6 +413,7 @@ pub fn tokenize(line: &str) -> Option<Vec<Token>> {
             }
             c => {
                 cur.push(c);
+                cur_bare |= BARE_EXPANSION_CHARS.contains(&c);
                 have_cur = true;
                 i += 1;
             }

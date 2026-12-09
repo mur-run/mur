@@ -188,9 +188,14 @@ fn opaque_uses_ok(seg: &[Word], opaque: &HashSet<String>) -> bool {
                 _ => return false,
             }
         }
+        // The shape is counted in written words, but `test` dispatches on the
+        // arguments bash hands it. `test "$x" = $y` is three words and, with
+        // `y='a -o -v *'`, six arguments. So every operand must be one
+        // argument whatever it expands to: nothing bash may split or glob.
+        let one = |w: &Word| !w.bare_expansion;
         let fixed_shape = match args {
-            [op, _] => lit(op, TEST_UNARY_OPS),
-            [_, op, _] => lit(op, TEST_BINARY_OPS),
+            [op, a] => lit(op, TEST_UNARY_OPS) && one(a),
+            [a, op, b] => lit(op, TEST_BINARY_OPS) && one(a) && one(b),
             _ => false,
         };
         if !fixed_shape {
@@ -203,6 +208,7 @@ fn opaque_uses_ok(seg: &[Word], opaque: &HashSet<String>) -> bool {
             .any(|n| opaque.contains(*n));
         !hits
             || (w.quoted
+                && !w.bare_expansion
                 && sink.is_some_and(|from| i >= from)
                 && var_ref(&w.text).is_some_and(|n| opaque.contains(n)))
     })
@@ -277,6 +283,7 @@ pub(super) fn expand(segs: Vec<Vec<Word>>) -> Option<(Vec<Vec<Word>>, HashSet<St
                                 c.push(Word {
                                     text: v.clone(),
                                     quoted: w.quoted,
+                                    bare_expansion: w.bare_expansion,
                                 });
                                 c
                             })

@@ -295,6 +295,7 @@ fn ci_poll_loop_with_substitution_is_a_local_read() {
         r#"for i in $(seq 1 19); do out=$(gh pr view 2764 --json statusCheckRollup --jq '.statusCheckRollup[]|select(.name|test("^Test"))|"\(.name)\t\(.status)\t\(.conclusion)"'); if ! echo "$out" | grep -qE 'IN_PROGRESS|QUEUED|PENDING'; then break; fi; sleep 30; done; date +%T; echo "$out""#,
         r#"x=$(cat VERSION); echo "$x"; [ -n "$x" ] && test "$x" = 1"#,
         r#"x=$(cat VERSION); [ "$x" != 1 ] || test -z "$x" || [ a = "$x" ]"#,
+        r#"x=$(cat VERSION); test "$x" = 'a -o -v *' || [ "${x}" != "-v" ]"#,
         "for n in a b; do grep -c x $n || continue; done",
     ] {
         assert_eq!(scope(cmd).as_deref(), Some("local:ro"), "must prove: {cmd}");
@@ -356,6 +357,26 @@ fn substitution_outside_the_proved_shapes_still_asks() {
         r#"x=$(cat f); test "-n" "$x""#,
         r#"x=$(cat f); [ -n "$x""#,
         r#"x=$(cat f); test "$x" "$x" 1"#,
+        // Shapes are counted in written words, `test` in run-time arguments:
+        // an unquoted operand can split or glob into `= a -o -v 'a[…]'`.
+        r#"x=$(cat f); for y in 'a -o -v *'; do test "$x" = $y; done"#,
+        r#"x=$(cat f); for y in 'a -o -v *'; do [ "$x" = $y ]; done"#,
+        r#"x=$(cat f); test "$x" = $y"#,
+        r#"x=$(cat f); [ $y != "$x" ]"#,
+        r#"x=$(cat f); test "$x" = *"#,
+        r#"x=$(cat f); [ "$x" = a? ]"#,
+        r#"x=$(cat f); test "$x" = [ab]"#,
+        r#"x=$(cat f); test "$x" = {a,-v}"#,
+        r#"x=$(cat f); [ "$x" = $e ]"#,
+        // Half-quoted: strips to `$x` but bash still splits and globs it.
+        r#"x=$(cat f); test $x'' = 1"#,
+        r#"x=$(cat f); echo ""$x"#,
+        // Modes that export every later assignment.
+        r#"set -a; x=$(cat f); echo "$x""#,
+        r#"set -o allexport; x=$(cat f); echo "$x""#,
+        r#"declare -x x; x=$(cat f); echo "$x""#,
+        r#"typeset -x x; x=$(cat f); echo "$x""#,
+        r#"declare -x x=ok; x=$(cat f); echo "$x""#,
         // A far end's environment is not ours to clean.
         r#"ssh h 'x=$(cat f); echo "$x"'"#,
     ] {
