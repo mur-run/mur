@@ -79,7 +79,7 @@ fn run(chunk_chars: usize) -> String {
 fn run_at(rows: u16, chunk_chars: usize) -> Terminal<TestBackend> {
     let reply = reply();
     let viewport = crate::cmd::agent::cli::term::viewport_h_for(rows);
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     app.render_mode = RenderMode::Inline;
     app.width = COLS;
     let mut term = Terminal::with_options(

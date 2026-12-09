@@ -20,7 +20,7 @@ fn key(code: KeyCode) -> Event {
 #[tokio::test]
 async fn browser_live_task_words_leave_the_chooser_open_after_enter() {
     let (tx, _rx) = mpsc::channel(16);
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     app.set_input("/browser live pro360 與家電");
 
     handle_event(&mut app, key(KeyCode::Enter), &tx).await;
@@ -36,7 +36,7 @@ async fn browser_live_task_words_leave_the_chooser_open_after_enter() {
 #[tokio::test]
 async fn typing_still_dismisses_an_open_chooser() {
     let (tx, _rx) = mpsc::channel(16);
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     app.set_input("/browser live pro360 與家電");
     handle_event(&mut app, key(KeyCode::Enter), &tx).await;
 

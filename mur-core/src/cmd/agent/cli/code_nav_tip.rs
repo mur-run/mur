@@ -132,7 +132,7 @@ mod tests {
         let proj = tmp.path().join("proj");
         std::fs::create_dir_all(&proj).unwrap();
         std::fs::write(proj.join("Cargo.toml"), b"").unwrap();
-        let mut app = App::test_fixture();
+        let mut app = App::test_fixture_unpersisted();
         app.home = tmp.path().join("home");
         app.cwd = Some(proj);
         (app, tmp)
@@ -184,7 +184,7 @@ mod tests {
     #[test]
     fn maybe_offer_is_silent_outside_a_workspace_or_once_set_up() {
         let tmp = tempfile::tempdir().unwrap();
-        let mut app = App::test_fixture();
+        let mut app = App::test_fixture_unpersisted();
         app.cwd = Some(tmp.path().to_path_buf());
         maybe_offer(&mut app);
         assert_eq!(tip_count(&app), 0);

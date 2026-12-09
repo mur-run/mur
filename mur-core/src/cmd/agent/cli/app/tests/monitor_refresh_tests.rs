@@ -10,7 +10,7 @@ use super::super::*;
 
 #[test]
 fn refresh_against_a_home_with_no_monitor_store_creates_nothing() {
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     let dir = mur_monitor::store::db_dir(&app.home);
     assert!(!dir.exists(), "sanity: fixture home has no monitor dir yet");
 

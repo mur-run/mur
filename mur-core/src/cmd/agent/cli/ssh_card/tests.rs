@@ -219,7 +219,7 @@ fn a_failed_ssh_add_stays_on_the_key_step_and_grants_nothing() {
 
 #[test]
 fn keys_right_after_an_auto_open_are_dropped() {
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     app.ssh.card = Some(Box::new(CardState::new(
         plan(Verdict::Trusted, Some(SpawnChange::NoneToStrict)),
         Origin::Direct,
@@ -314,7 +314,7 @@ fn reason_is_shown_as_the_agents_words() {
         plan(Verdict::Trusted, None),
         Origin::Pending(pending("rotate logs")),
     );
-    let theme = App::test_fixture().theme;
+    let theme = App::test_fixture_unpersisted().theme;
     let text: Vec<String> = render::lines(&c, theme)
         .iter()
         .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
@@ -362,7 +362,7 @@ fn wrapped_lines_are_counted_and_the_bottom_survives() {
     );
     assert_eq!(fitted.last().unwrap().to_string(), "consent (c)");
 
-    let theme = App::test_fixture().theme;
+    let theme = App::test_fixture_unpersisted().theme;
     let c = CardState::new(
         plan(Verdict::Trusted, Some(SpawnChange::NoneToStrict)),
         Origin::Direct,
@@ -377,7 +377,7 @@ fn wrapped_lines_are_counted_and_the_bottom_survives() {
 
 #[test]
 fn the_card_takes_the_panel_slot_and_a_gate_outranks_it() {
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     app.ssh.card = Some(Box::new(CardState::new(
         plan(Verdict::Trusted, None),
         Origin::Direct,
@@ -414,7 +414,7 @@ fn narrow_summary_drops_lines_above_the_fingerprints_first() {
 /// other step pins anything.
 #[test]
 fn summary_pin_covers_exactly_the_fingerprint_block() {
-    let theme = App::test_fixture().theme;
+    let theme = App::test_fixture_unpersisted().theme;
     let mut c = CardState::new(
         plan(Verdict::Trusted, Some(SpawnChange::AddSsh)),
         Origin::Pending(pending("rotate logs")),

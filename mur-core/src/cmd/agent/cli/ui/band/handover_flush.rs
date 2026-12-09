@@ -70,7 +70,7 @@ mod tests {
     const NOTICE: &str = "!false: handing over the terminal…";
 
     fn inline_app_and_term() -> (App, Terminal<TestBackend>) {
-        let mut app = App::test_fixture();
+        let mut app = App::test_fixture_unpersisted();
         app.messages.clear();
         app.render_mode = RenderMode::Inline;
         app.width = 80;
@@ -151,7 +151,7 @@ mod tests {
         app.streaming = true;
 
         // Negative control: pushing the notice now strands it in the band.
-        let mut early = App::test_fixture();
+        let mut early = App::test_fixture_unpersisted();
         early.messages = app.messages.clone();
         early.render_mode = RenderMode::Inline;
         early.streaming = true;

@@ -95,7 +95,7 @@ mod transcript_chrome_tests {
     use ratatui::backend::TestBackend;
 
     fn painted() -> String {
-        let mut app = App::test_fixture();
+        let mut app = App::test_fixture_unpersisted();
         let mut term = Terminal::new(TestBackend::new(60, 10)).unwrap();
         term.draw(|f| {
             let area = f.area();
@@ -166,7 +166,7 @@ mod band_growth_tests {
     /// A finished exchange with three suggested replies pending — the shape
     /// from the report: the reply the operator must read to choose.
     fn app_with_open_chooser() -> App {
-        let mut app = App::test_fixture();
+        let mut app = App::test_fixture_unpersisted();
         app.render_mode = RenderMode::Inline;
         let long = (1..=8)
             .map(|i| format!("earlier line {i}"))
@@ -228,7 +228,7 @@ mod band_growth_tests {
     /// disappears.
     #[test]
     fn flush_never_sacrifices_the_last_settled_reply_when_an_older_one_can_go_instead() {
-        let mut app = App::test_fixture();
+        let mut app = App::test_fixture_unpersisted();
         app.render_mode = RenderMode::Inline;
         for i in 1..=6 {
             app.messages
@@ -273,7 +273,7 @@ mod band_growth_tests {
     /// instead of scrolling into view above it.
     #[test]
     fn the_sole_remaining_settled_reply_flushes_when_nothing_else_can_go() {
-        let mut app = App::test_fixture();
+        let mut app = App::test_fixture_unpersisted();
         app.render_mode = RenderMode::Inline;
         let long_last = (1..=15)
             .map(|i| format!("only reply line {i}"))
@@ -319,7 +319,7 @@ mod band_growth_tests {
     /// row by itself when — and only when — rows are hidden.
     #[test]
     fn no_rule_above_the_band_and_the_marker_still_shows_when_needed() {
-        let mut app = App::test_fixture();
+        let mut app = App::test_fixture_unpersisted();
         app.messages.push(ChatMsg::for_test(Role::User, "hi"));
         app.messages.push(ChatMsg::for_test(Role::Agent, "hello"));
         let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
@@ -361,7 +361,7 @@ mod layout_guard_tests {
             ("mur", &MUR),
             ("clay", &CLAY),
         ] {
-            let mut app = App::test_fixture();
+            let mut app = App::test_fixture_unpersisted();
             app.theme = theme;
             app.messages.push(ChatMsg::for_test(Role::User, "hi"));
             app.messages.push(ChatMsg::for_test(Role::Agent, "hello"));
@@ -381,7 +381,7 @@ mod layout_guard_tests {
     /// the composer's bottom border marked the same seam the status bar does.
     #[test]
     fn composer_has_one_rule_and_the_status_bar_sits_under_the_input() {
-        let mut app = App::test_fixture();
+        let mut app = App::test_fixture_unpersisted();
         app.messages.push(ChatMsg::for_test(Role::User, "hi"));
         let mut term = Terminal::with_options(
             TestBackend::new(80, 20),
@@ -454,7 +454,7 @@ mod paragraph_spacing_tests {
     /// `Wrap { trim: false }` gives those two rows.
     #[test]
     fn a_blank_line_is_one_row_in_the_band() {
-        let mut app = App::test_fixture();
+        let mut app = App::test_fixture_unpersisted();
         app.messages
             .push(ChatMsg::for_test(Role::Agent, "first\n\nsecond"));
         let mut term = Terminal::new(TestBackend::new(60, 12)).unwrap();
@@ -469,7 +469,7 @@ mod paragraph_spacing_tests {
     /// the live tail double-spaced them. One row, both places.
     #[test]
     fn spilled_paragraphs_keep_one_blank_between_them() {
-        let mut app = App::test_fixture();
+        let mut app = App::test_fixture_unpersisted();
         app.render_mode = RenderMode::Inline;
         app.width = 80;
         app.messages.push(ChatMsg::for_test(Role::User, "hi"));
@@ -540,7 +540,7 @@ mod replay_bound_tests {
     /// re-wrapped and re-drew the entire transcript per resize event.
     #[test]
     fn a_rebuild_replay_stops_at_the_ceiling_and_says_so() {
-        let mut app = App::test_fixture();
+        let mut app = App::test_fixture_unpersisted();
         app.render_mode = RenderMode::Inline;
         // Derived from the ceiling, not a magic number: every message below
         // wraps to at least one row plus a blank, so this transcript is always
@@ -629,7 +629,7 @@ mod chooser_overflow_tests {
     /// viewport: every older message must go AND the protected reply must
     /// spill too, all within the single call the frame is drawn after.
     fn app_from_the_report() -> App {
-        let mut app = App::test_fixture();
+        let mut app = App::test_fixture_unpersisted();
         app.render_mode = RenderMode::Inline;
         for i in 1..=6 {
             app.messages
@@ -678,7 +678,7 @@ mod chooser_overflow_tests {
     /// the extra step must not fire while an earlier message could still go.
     #[test]
     fn the_extra_step_does_not_fire_while_an_older_message_remains() {
-        let mut app = App::test_fixture();
+        let mut app = App::test_fixture_unpersisted();
         app.render_mode = RenderMode::Inline;
         app.messages.push(ChatMsg::for_test(Role::User, "q"));
         app.messages

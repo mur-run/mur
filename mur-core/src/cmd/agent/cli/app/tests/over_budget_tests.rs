@@ -5,7 +5,7 @@ use super::super::*;
 
 #[test]
 fn over_budget_only_when_priced_and_at_or_past_cap() {
-    let mut a = App::test_fixture();
+    let mut a = App::test_fixture_unpersisted();
     a.pricing = super::super::super::footer::Pricing {
         in_per_1k: Some(3.0),
         out_per_1k: Some(15.0),
@@ -21,7 +21,7 @@ fn over_budget_only_when_priced_and_at_or_past_cap() {
     assert!(a.over_budget()); // at cap
     a.budget_usd = Some(5.0);
     assert!(a.over_budget()); // over
-    let mut b = App::test_fixture(); // unpriced → fail OPEN
+    let mut b = App::test_fixture_unpersisted(); // unpriced → fail OPEN
     b.apply_usage(&serde_json::json!({ "input_tokens": 1000, "output_tokens": 1000 }));
     b.budget_usd = Some(0.01);
     assert!(!b.over_budget());
@@ -35,7 +35,7 @@ fn an_unbilled_model_never_trips_the_cap() {
     use mur_common::model::BillingMode;
     let turn = serde_json::json!({ "input_tokens": 1000, "output_tokens": 1000 });
     let run = |billing| {
-        let mut a = App::test_fixture();
+        let mut a = App::test_fixture_unpersisted();
         a.budget_usd = Some(0.01);
         a.pricing = super::super::super::footer::Pricing {
             in_per_1k: Some(3.0),
@@ -84,7 +84,7 @@ fn mixed_book_app() -> App {
         },
     );
     key_of_model.insert("sub-model".to_string(), "sub".to_string());
-    let mut a = App::test_fixture();
+    let mut a = App::test_fixture_unpersisted();
     a.pricing = by_key["metered"];
     a.pricing_book = Some(PricingBook {
         by_key,

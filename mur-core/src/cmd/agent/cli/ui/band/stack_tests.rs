@@ -25,7 +25,7 @@ fn text_of(lines: &[ratatui::text::Line<'static>]) -> Vec<String> {
 
 #[test]
 fn consecutive_cards_stack() {
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     app.messages = vec![
         card("1"),
         card("2"),
@@ -54,7 +54,7 @@ fn consecutive_cards_stack() {
 
 #[test]
 fn role_label_is_the_display_name() {
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     app.agent_label = "MUR".into();
     app.messages = vec![ChatMsg::for_test(Role::Agent, "hello")];
     let rows = text_of(&message_block(&app, 0, &app.messages[0], 0, false));

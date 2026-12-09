@@ -5,7 +5,7 @@ use super::super::*;
 
 #[test]
 fn session_cost_accrues_each_turn_at_its_pricing_or_none() {
-    let mut a = App::test_fixture();
+    let mut a = App::test_fixture_unpersisted();
     // Nothing priced yet → None (fail-open: unknown cost never blocks).
     a.apply_usage(&serde_json::json!({ "input_tokens": 1000, "output_tokens": 1000 }));
     assert_eq!(a.session_cost(), None);

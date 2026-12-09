@@ -12,7 +12,7 @@ const WRAPPED: &str = "mur agent perm allow-read mur\n/private/tmp/claude-501/-U
 
 /// An App that has rendered once, so it knows the width it wrapped at.
 fn app_at_width(width: u16) -> App {
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     app.wrap_width = width;
     app
 }

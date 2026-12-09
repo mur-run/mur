@@ -11,7 +11,7 @@ fn sent(a: &mut App, text: &str) {
 
 #[test]
 fn withdraws_bubble_and_placeholder_when_nothing_ran() {
-    let mut a = App::test_fixture();
+    let mut a = App::test_fixture_unpersisted();
     sent(&mut a, "hello");
     assert!(a.withdraw_cancelled_turn());
     assert!(
@@ -27,7 +27,7 @@ fn withdraws_bubble_and_placeholder_when_nothing_ran() {
 
 #[test]
 fn keeps_turn_that_produced_output() {
-    let mut a = App::test_fixture();
+    let mut a = App::test_fixture_unpersisted();
     sent(&mut a, "hello");
     a.turn_produced_output = true;
     assert!(!a.withdraw_cancelled_turn());
@@ -36,7 +36,7 @@ fn keeps_turn_that_produced_output() {
 
 #[test]
 fn rewinds_flush_cursor_when_bubble_already_in_scrollback() {
-    let mut a = App::test_fixture();
+    let mut a = App::test_fixture_unpersisted();
     sent(&mut a, "hello");
     // Inline mode flushes the settled bubble while the reply streams.
     a.flushed_upto = a.messages.len() - 1;
@@ -48,7 +48,7 @@ fn rewinds_flush_cursor_when_bubble_already_in_scrollback() {
 
 #[test]
 fn no_wipe_when_bubble_still_in_live_band() {
-    let mut a = App::test_fixture();
+    let mut a = App::test_fixture_unpersisted();
     sent(&mut a, "hello");
     let before = a.flushed_upto;
     a.wants_screen_wipe = false;
@@ -61,7 +61,7 @@ fn no_wipe_when_bubble_still_in_live_band() {
 /// it must not reach back and withdraw the previous, completed turn.
 #[test]
 fn shell_turn_withdraws_nothing_from_an_earlier_turn() {
-    let mut a = App::test_fixture();
+    let mut a = App::test_fixture_unpersisted();
     a.begin_user_turn("earlier question").expect("turn starts");
     a.finish_agent_turn("earlier answer".into(), None);
     a.begin_turn(); // what `start_shell_turn` does
@@ -74,7 +74,7 @@ fn shell_turn_withdraws_nothing_from_an_earlier_turn() {
 
 #[test]
 fn user_turn_reports_its_bubble() {
-    let mut a = App::test_fixture();
+    let mut a = App::test_fixture_unpersisted();
     sent(&mut a, "hello");
     assert!(a.turn_has_bubble());
 }

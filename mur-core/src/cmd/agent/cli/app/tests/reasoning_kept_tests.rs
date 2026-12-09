@@ -5,7 +5,7 @@ use super::super::*;
 
 #[test]
 fn thinking_survives_turn_finish() {
-    let mut a = App::test_fixture();
+    let mut a = App::test_fixture_unpersisted();
     a.begin_user_turn("hi");
     a.append_delta("let me think", true); // thinking delta
     a.append_delta("the answer", false);

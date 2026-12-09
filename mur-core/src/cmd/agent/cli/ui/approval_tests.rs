@@ -41,7 +41,7 @@ fn edit_req() -> HitlRequest {
 
 /// An app with a little history and `r` open in the slot.
 fn gated(r: HitlRequest) -> App {
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     app.width = W;
     for i in 1..=6 {
         app.messages

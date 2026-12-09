@@ -48,7 +48,7 @@ fn opened_the_monitor_list(app: &App) -> bool {
 #[tokio::test]
 async fn ctrl_t_reaches_the_monitor_handler() {
     let (tx, _rx) = mpsc::channel(16);
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     assert!(!opened_the_monitor_list(&app), "sanity: nothing yet");
 
     handle_event(&mut app, ctrl('t'), &tx).await;
@@ -63,7 +63,7 @@ async fn ctrl_t_reaches_the_monitor_handler() {
 #[tokio::test]
 async fn alt_m_reaches_the_monitor_handler() {
     let (tx, _rx) = mpsc::channel(16);
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
 
     handle_event(&mut app, alt('m'), &tx).await;
 
@@ -81,7 +81,7 @@ async fn alt_m_reaches_the_monitor_handler() {
 #[tokio::test]
 async fn synthesized_ctrl_m_never_reaches_the_monitor_handler() {
     let (tx, _rx) = mpsc::channel(16);
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     let before = app.messages.len();
 
     handle_event(&mut app, ctrl('m'), &tx).await;
@@ -103,7 +103,7 @@ async fn synthesized_ctrl_m_never_reaches_the_monitor_handler() {
 #[tokio::test]
 async fn enter_still_submits_after_alt_m() {
     let (tx, _rx) = mpsc::channel(16);
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
 
     handle_event(&mut app, alt('m'), &tx).await;
     assert!(opened_the_monitor_list(&app), "sanity: Alt+M landed");
