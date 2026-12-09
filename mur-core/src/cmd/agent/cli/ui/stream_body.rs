@@ -17,9 +17,11 @@ use super::super::markdown;
 use super::band::{is_block_boundary, next_boundary_after};
 use super::fence::{FenceState, opener};
 use super::message::{indent_wrapped, raw_body_lines};
+use super::setext::{HtmlBlock, MD_SPACE, html_interrupts, is_delimiter_row};
 
 /// Whether `line` is an ATX heading (CommonMark §4.2): up to three spaces of
-/// indent, a run of 1–6 `#`, then whitespace or the end of the line. Anything
+/// indent, a run of 1–6 `#`, then whitespace or the end of the line — the
+/// renderer's ASCII whitespace, so VT and FF too (#2761 review). Anything
 /// else — `#hashtag`, `#123`, `####### seven` — is ordinary text, and inside a
 /// table GFM reads it as one more row rather than an interruption.
 pub(super) fn is_atx_heading(line: &str) -> bool {
@@ -33,8 +35,12 @@ pub(super) fn is_atx_heading(line: &str) -> bool {
         && t[hashes..]
             .bytes()
             .next()
-            .is_none_or(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
+            .is_none_or(|b| MD_SPACE.contains(&char::from(b)))
 }
+
+/// The most leading spaces a line can carry and still open a block; four or
+/// more make it indented code (CommonMark).
+const MAX_BLOCK_INDENT: usize = 3;
 
 /// Whether `line` is a run of `#` still arriving with nothing after it yet.
 /// The next byte decides between `# h` (a heading) and `#hashtag` (text), so
@@ -42,7 +48,7 @@ pub(super) fn is_atx_heading(line: &str) -> bool {
 fn heading_undecided(line: &str) -> bool {
     let t = line.trim_start_matches(' ');
     // Four or more spaces of indent can never be a heading, so it is decided.
-    line.len() - t.len() <= 3
+    line.len() - t.len() <= MAX_BLOCK_INDENT
         && !line.ends_with('\n')
         && (1..=6).contains(&t.len())
         && t.bytes().all(|b| b == b'#')
@@ -69,7 +75,7 @@ fn pipe_cells(line: &str) -> Option<Vec<&str>> {
     let body = line.trim_end_matches(['\n', '\r']);
     let lead = body.len() - body.trim_start_matches(' ').len();
     let t = body.trim();
-    if lead > 3 || !t.starts_with('|') {
+    if lead > MAX_BLOCK_INDENT || !t.starts_with('|') {
         return None;
     }
     let inner = t.strip_prefix('|').unwrap_or(t);
@@ -77,21 +83,30 @@ fn pipe_cells(line: &str) -> Option<Vec<&str>> {
     Some(inner.split('|').collect())
 }
 
-fn is_delimiter_row(line: &str, header_cells: usize) -> bool {
-    let Some(cells) = pipe_cells(line) else {
-        return false;
-    };
-    cells.len() == header_cells
-        && cells.iter().all(|c| {
-            let c = c.trim();
-            let c = c.strip_prefix(':').unwrap_or(c);
-            let c = c.strip_suffix(':').unwrap_or(c);
-            !c.is_empty() && c.bytes().all(|b| b == b'-')
-        })
+/// Whether a table row is blank, ending the table: only the renderer's ASCII
+/// whitespace counts, so a row of NBSP is one more row (#2761 review).
+fn is_blank_row(row: &str) -> bool {
+    row.trim_matches(MD_SPACE).is_empty()
 }
 
-/// Every confirmed table in `text`, in order. Fenced code is skipped, so a
-/// table pasted inside a code block stays code.
+/// Whether `delim` confirms `header` as a table head: both open with `|`
+/// (the holdback's own rule, see the module doc) and `delim` is a delimiter
+/// row with as many cells, both counted as the renderer counts them
+/// (`setext::is_delimiter_row`). Trimming Unicode spaces here once saw a
+/// table the renderer drew as a heading (#2761 review).
+fn confirms(header: &str, delim: &str) -> bool {
+    let piped = |l: &str| l.trim_start_matches(' ').starts_with('|');
+    // A header indented four or more spaces is indented code to the
+    // renderer, never a table header (#2775 review).
+    let indent = header.len() - header.trim_start_matches(' ').len();
+    indent <= MAX_BLOCK_INDENT
+        && piped(header)
+        && piped(delim)
+        && is_delimiter_row(delim, header, true)
+}
+
+/// Every confirmed table in `text`, in order. Fenced code and HTML blocks
+/// are skipped, so a table pasted inside either stays code or HTML text.
 pub(super) fn table_spans(text: &str) -> Vec<TableSpan> {
     let lines: Vec<(usize, &str)> = text
         .split_inclusive('\n')
@@ -103,19 +118,27 @@ pub(super) fn table_spans(text: &str) -> Vec<TableSpan> {
         .collect();
     let mut out = Vec::new();
     let mut fence = FenceState::default();
+    let mut html = HtmlBlock::default();
+    // A paragraph is open above `line`: a type-7 HTML line cannot open there.
+    let mut in_para = false;
     let mut i = 0;
     while i < lines.len() {
         let (at, line) = lines[i];
-        if fence.step(line) {
+        if html.holds(line, &mut fence)
+            || fence.step(line)
+            || fence.inside()
+            || html.opens(line, in_para)
+        {
+            in_para = false;
             i += 1;
             continue;
         }
-        let confirmed = !fence.inside()
-            && line.ends_with('\n')
-            && lines.get(i + 1).is_some_and(|(_, d)| {
-                d.ends_with('\n') && pipe_cells(line).is_some_and(|h| is_delimiter_row(d, h.len()))
-            });
+        let confirmed = line.ends_with('\n')
+            && lines
+                .get(i + 1)
+                .is_some_and(|(_, d)| d.ends_with('\n') && confirms(line, d));
         if !confirmed {
+            in_para = !is_blank_row(line) && !is_atx_heading(line);
             i += 1;
             continue;
         }
@@ -128,11 +151,15 @@ pub(super) fn table_spans(text: &str) -> Vec<TableSpan> {
             if heading_undecided(row) {
                 break;
             }
-            if row.trim().is_empty() || opener(row).is_some() || is_atx_heading(row) {
-                // A blank line still being typed is not an end yet; a fence
-                // or a heading interrupts the table outright.
-                closed = row.ends_with('\n') || !row.trim().is_empty();
-                end = if row.trim().is_empty() {
+            let interrupts = opener(row).is_some()
+                || is_atx_heading(row)
+                // Only a complete line: `<div` may yet become `<divx>`.
+                || (row.ends_with('\n') && html_interrupts(row));
+            if is_blank_row(row) || interrupts {
+                // A blank line still being typed is not an end yet; a fence,
+                // a heading or an HTML block interrupts the table outright.
+                closed = row.ends_with('\n') || !is_blank_row(row);
+                end = if is_blank_row(row) {
                     row_at + row.len()
                 } else {
                     row_at
@@ -161,6 +188,7 @@ pub(super) fn table_spans(text: &str) -> Vec<TableSpan> {
             closed,
             end,
         });
+        in_para = false;
         i = j;
     }
     out
@@ -218,21 +246,28 @@ pub(super) fn is_cut(text: &str, at: usize) -> bool {
 /// must sit on a line start (every raw path cuts after a newline).
 pub(super) fn stable_raw_end(text: &str, end: usize) -> usize {
     let mut fence = FenceState::default();
+    let mut html = HtmlBlock::default();
+    let mut in_para = false;
     let mut last: Option<(usize, &str, bool)> = None;
     let mut at = 0usize;
     for line in text[..end].split_inclusive('\n') {
-        let fenced = fence.step(line) || fence.inside();
+        // Fenced code or HTML text: never a table header (#2775 review).
+        let fenced = html.holds(line, &mut fence)
+            || fence.step(line)
+            || fence.inside()
+            || html.opens(line, in_para);
+        in_para = !fenced && !is_blank_row(line) && !is_atx_heading(line);
         last = Some((at, line, fenced));
         at += line.len();
     }
     let Some((start, line, fenced)) = last else {
         return end;
     };
-    let Some(cells) = pipe_cells(line).filter(|_| !fenced) else {
+    if fenced || pipe_cells(line).is_none() {
         return end;
-    };
+    }
     let next = text[end..].split_inclusive('\n').next().unwrap_or("");
-    let decided_prose = next.ends_with('\n') && !is_delimiter_row(next, cells.len());
+    let decided_prose = next.ends_with('\n') && !confirms(line, next);
     if decided_prose { end } else { start }
 }
 

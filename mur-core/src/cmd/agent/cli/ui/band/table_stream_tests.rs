@@ -357,3 +357,89 @@ fn plain_output_is_the_reply_verbatim() {
         assert_eq!(out, text);
     }
 }
+
+/// Whole-PR review on #2761: `| Hd |<NBSP>` / `|---|` / `===` is a Setext
+/// heading to the renderer, but table detection trimmed the NBSP and saw a
+/// table that only a blank line closes. The spill checks tables first, so
+/// with no blank line after it every line piled up in the band.
+///
+/// The lines after it are list items, which no holdback keeps, so a stall
+/// here can only be the table detection's. (A run of plain text lines is
+/// held too, but only its last `HELD_LINES_MAX` lines — see
+/// `long_paragraph_spills_while_it_streams`.)
+#[test]
+fn review7_unicode_space_pipe_heading_does_not_stall_the_spill() {
+    let mut text = String::new();
+    for i in 0..6 {
+        text.push_str(&format!("Para P{i:02} line.\n\n"));
+    }
+    text.push_str("| Hd S00 |\u{a0}\n|---|\n=========\n");
+    for i in 0..12 {
+        text.push_str(&format!("- Body B{i:02} line.\n"));
+    }
+    let vh = 8;
+    let mut r = Run::with_rows(80, vh, vh + 3);
+    for line in text.split_inclusive('\n') {
+        r.app.append_delta(line, false);
+        r.tick();
+    }
+    let sb = r.scrollback().join("\n");
+    assert!(
+        sb.contains("S00") && sb.contains("B00"),
+        "spill stalled:\n{sb}"
+    );
+    r.app.finish_agent_turn(text.clone(), None);
+    r.app.push_system("next note");
+    for _ in 0..3 {
+        r.tick();
+    }
+    let all = [r.scrollback(), r.screen()].concat().join("\n");
+    assert!(
+        !all.lines().any(|l| l.trim() == "========="),
+        "raw underline:\n{all}"
+    );
+    for m in markers(&text) {
+        assert_eq!(all.matches(m.as_str()).count(), 1, "{m} not once:\n{all}");
+    }
+}
+
+/// Review on #2775: the Setext hold kept every line of a paragraph that had
+/// not ended in the band, so a long paragraph with no blank line piled up
+/// there for as long as it streamed. The hold is now bounded: the oldest
+/// lines spill while it streams, and an underline at the end still never
+/// lands raw.
+#[test]
+fn long_paragraph_spills_while_it_streams() {
+    use crate::cmd::agent::cli::ui::setext::HELD_LINES_MAX;
+    let mut para = String::new();
+    for i in 0..24 {
+        para.push_str(&format!("Long L{i:02} line.\n"));
+    }
+    for vh in 4..=20u16 {
+        let mut r = Run::with_rows(80, vh, vh + 3);
+        for line in para.split_inclusive('\n') {
+            r.app.append_delta(line, false);
+            r.tick();
+        }
+        let sb = r.scrollback().join("\n");
+        // Everything but the held tail and a band's worth of lines is gone.
+        let spilled = 24 - usize::from(vh) - HELD_LINES_MAX;
+        for i in 0..spilled.min(24) {
+            assert!(
+                sb.contains(&format!("L{i:02}")),
+                "L{i:02} stalled vh={vh}:\n{sb}"
+            );
+        }
+    }
+    // Ending in an underline: no raw `===`, every line exactly once.
+    let text = format!("{para}=========\nTail Z00 line.\n");
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let chars: Vec<String> = text.chars().map(String::from).collect();
+    let chars: Vec<&str> = chars.iter().map(String::as_str).collect();
+    for vh in 4..=20 {
+        check(&text, &lines, vh, "long heading by line");
+    }
+    for vh in [4u16, 6, 8, 12] {
+        check(&text, &chars, vh, "long heading by char");
+    }
+}
