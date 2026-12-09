@@ -276,6 +276,13 @@ fn review7_table_whitespace_matches_the_renderer() {
         "| a |\n|---|\n| 1 |\n \t\nnext\n",
         "|\u{a0}a |\n|---|\n| 1 |\n",
         "| a |\n|---|\n| 1 |\u{a0}\n| 2 |\n",
+        // Cells are counted as the renderer counts them, escapes included.
+        "| a \\| b |\n|---|\n| 1 |\n",
+        "| a \\| b |\n|---|---|\n| 1 | 2 |\n",
+        "| a | b |\n|:--|--:|\n| 1 | 2 |\n",
+        "| a | b |\n|---|\n| 1 | 2 |\n",
+        "\t| a |\n|---|\n| 1 |\n",
+        "\u{a0}| a |\n|---|\n| 1 |\n",
     ] {
         let ours = table_spans(text).first().map(|t| (t.start, t.rows_end));
         assert_eq!(ours, pulldown_table(text), "{text:?}");

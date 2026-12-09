@@ -251,7 +251,7 @@ pub(super) fn html_interrupts(line: &str) -> bool {
 /// `count_header_cols`): a `|` right after a `\` never splits, however many
 /// backslashes run before it, and a leading or trailing `|` closes no cell.
 /// `None` when no `|` splits the line: it cannot head a table.
-fn header_cells(line: &str) -> Option<usize> {
+pub(super) fn header_cells(line: &str) -> Option<usize> {
     let t = md_trim(line);
     let b = t.as_bytes();
     let pipes: Vec<usize> = (0..b.len())
