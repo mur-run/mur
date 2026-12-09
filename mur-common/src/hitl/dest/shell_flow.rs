@@ -136,8 +136,28 @@ fn referenced_names(w: &str) -> Vec<&str> {
     out
 }
 
+/// Every name any segment hands to `export`. The export attribute outlives
+/// the line that set it (`export x=ok; x=$(…)` puts the output in the
+/// environment), so this is collected over the whole script, in any order.
+fn exported_names(segs: &[Vec<Word>]) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for seg in segs {
+        let s = strip_keywords(seg);
+        if s.first().is_some_and(|h| !h.quoted && h.text == "export") {
+            for w in &s[1..] {
+                let name = w.text.split_once('=').map_or(w.text.as_str(), |(k, _)| k);
+                out.insert(name.to_string());
+            }
+        }
+    }
+    out
+}
+
 /// May this segment carry the opaque names it references? Only quoted, only
-/// in a sink, only at or past the sink's first value position.
+/// in a sink, only at or past the sink's first value position, and only as
+/// the whole word `"$NAME"` / `"${NAME}"`: any operator inside the braces
+/// (`${x@P}` re-expands the value as a prompt string, running its `$(…)`;
+/// `${x:-$(…)}`, `${!x}`) is refused.
 fn opaque_uses_ok(seg: &[Word], opaque: &HashSet<String>) -> bool {
     let sink = OPAQUE_SINKS
         .iter()
@@ -147,7 +167,10 @@ fn opaque_uses_ok(seg: &[Word], opaque: &HashSet<String>) -> bool {
         let hits = referenced_names(&w.text)
             .iter()
             .any(|n| opaque.contains(*n));
-        !hits || (w.quoted && sink.is_some_and(|from| i >= from))
+        !hits
+            || (w.quoted
+                && sink.is_some_and(|from| i >= from)
+                && var_ref(&w.text).is_some_and(|n| opaque.contains(n)))
     })
 }
 
@@ -155,6 +178,7 @@ fn opaque_uses_ok(seg: &[Word], opaque: &HashSet<String>) -> bool {
 pub(super) fn expand(segs: Vec<Vec<Word>>) -> Option<Vec<Vec<Word>>> {
     let mut vars: HashMap<String, Vec<String>> = HashMap::new();
     let mut opaque: HashSet<String> = HashSet::new();
+    let exported = exported_names(&segs);
     let mut body: Vec<Vec<Word>> = Vec::new();
     for seg in &segs {
         let s = strip_keywords(seg);
@@ -174,8 +198,9 @@ pub(super) fn expand(segs: Vec<Vec<Word>>) -> Option<Vec<Vec<Word>>> {
                     return None;
                 }
                 // Output nobody saw must not land in the environment: no
-                // `export`, and no uppercase name (`for PATH in $(…)`).
-                if s[0].text == "export" || !is_name(&name, true) {
+                // `export` on this line or any other, and no uppercase name
+                // (`for PATH in $(…)`).
+                if s[0].text == "export" || exported.contains(&name) || !is_name(&name, true) {
                     return None;
                 }
                 opaque.insert(name);

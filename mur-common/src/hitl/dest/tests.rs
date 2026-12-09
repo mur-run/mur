@@ -328,6 +328,17 @@ fn substitution_outside_the_proved_shapes_still_asks() {
         "break 2",
         r#"x=$(cat f); y=$(rg "$x" .)"#,
         "for f in a; do x=$(cat $f); done",
+        // The export attribute outlives its line: the output reaches every
+        // later child's environment.
+        r#"export x=ok; x=$(cat f); echo "$x""#,
+        r#"export x=ok; for x in $(cat f); do echo "$x"; done"#,
+        r#"if true; then export x=ok; fi; x=$(cat f); echo "$x""#,
+        // `${x@P}` re-expands the value as a prompt string, running any
+        // `$(…)` inside it; only the bare `"$x"` / `"${x}"` is proved.
+        r#"x=$(cat f); echo "${x@P}""#,
+        r#"x=$(cat f); test "${x@P}" = 1"#,
+        r#"x=$(cat f); [ "${!x}" = 1 ]"#,
+        r#"x=$(cat f); echo "a$x""#,
     ] {
         assert_eq!(scope(cmd), None, "must still ask: {cmd}");
     }
