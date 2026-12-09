@@ -62,6 +62,11 @@ mur agent install-service coach              # hand it to launchd / systemd; it 
 murmur coach                                 # chat in the terminal (short for `mur agent cli coach`)
 ```
 
+<p align="center">
+  <img src="assets/demo.gif" width="92%" alt="Real recording: murmur streaming a chat with a local agent in the terminal">
+  <br><sub>A real recording, not a mock-up: <code>murmur</code> chatting with a local agent.</sub>
+</p>
+
 More install paths, the terminal chat, skins and models: **[Install and chat](docs/guide/install-and-chat.md)**.
 
 ## A day on your Mac
@@ -99,7 +104,7 @@ mur agent cli dev qa ops          # three agents, tiled panes; --resume picks up
 mur agent stop coach              # stops for real: the service is unloaded first
 ```
 
-→ [Agents: run, reach, share](docs/guide/agents.md)
+→ [Agents: run, reach, share](docs/guide/agents-and-sharing.md)
 
 ### 23:00 · Nothing left the house.
 
@@ -175,7 +180,7 @@ mur fleet review --main coder --reviewer critic "add retry to the fetcher"
                    # one agent works, another reviews, round after round
 ```
 
-→ [Teach the AI tools you already use](docs/guide/agents.md#teach-the-ai-tools-you-already-use)
+→ [Teach the AI tools you already use](docs/guide/agents-and-sharing.md#teach-the-ai-tools-you-already-use)
 
 ### 12:30 · Lunch: hand a friend an agent.
 
@@ -191,7 +196,7 @@ mur agent export coach                       # writes coach.muragent
 mur-agent-runtime --load coach.muragent      # or run it headless, no Hub needed
 ```
 
-→ [Be given away](docs/guide/agents.md#-be-given-away)
+→ [Be given away](docs/guide/agents-and-sharing.md#-be-given-away)
 
 ### 15:00 · Walls it can't climb.
 
@@ -217,7 +222,7 @@ local network with `mur agent pair`. Reach it from Slack, Telegram or Jira, or
 let the starling sit on your screen as a desktop pet. The Hub UI speaks English,
 繁體中文 and 简体中文.
 
-→ [Be everywhere you are](docs/guide/agents.md#-be-everywhere-you-are)
+→ [Be everywhere you are](docs/guide/agents-and-sharing.md#-be-everywhere-you-are)
 
 ### 18:47 · The flock comes home.
 
@@ -246,7 +251,7 @@ colleagues.
 | Guide page | Read it when you want to… |
 |---|---|
 | [Install and chat](docs/guide/install-and-chat.md) | install any way, chat in the terminal, write a skin, continue an `@agent#N` conversation, register models |
-| [Agents: run, reach, share](docs/guide/agents.md) | reach an agent by voice, iPhone, Slack or the Hub, export a `.muragent`, plug MUR into your AI tools |
+| [Agents: run, reach, share](docs/guide/agents-and-sharing.md) | reach an agent by voice, iPhone, Slack or the Hub, export a `.muragent`, plug MUR into your AI tools |
 | [Memory: learn and forget](docs/guide/memory.md) | see how knowledge is captured, matures, decays, and is pinned or forgotten |
 | [Security and permissions](docs/guide/security.md) | grant or revoke folders, hosts, SSH keys and browser logins; see how approvals stay tamper-evident |
 | [Fleets and automation](docs/guide/fleets-and-automation.md) | run a squad, a review loop, schedules, limits, durable monitors or deep research |
