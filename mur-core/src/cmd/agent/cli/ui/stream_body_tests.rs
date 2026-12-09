@@ -325,3 +325,55 @@ fn review7_four_space_indented_header_confirms_no_table() {
     }
     assert_eq!(table_spans("   | a |\n|---|\n| 1 |\n").len(), 1);
 }
+
+/// Whole-PR review on #2775: a `|` header and delimiter inside an HTML block
+/// are HTML text to the renderer, and an HTML block opening right after a
+/// table ends it. Every case is checked against pulldown-cmark.
+#[test]
+fn review8_html_blocks_match_the_renderer() {
+    for text in [
+        "<div>\n| a |\n|---|\nordinary text\nmore text\n",
+        "<div>\n| a | b |\n|---|---|\n| 1 | 2 |\n",
+        "<pre>\n| a |\n|---|\n| 1 |\n</pre>\nafter\n",
+        "<!--\n| a |\n|---|\n| 1 |\n-->\nafter\n",
+        "<div>\n\n| a |\n|---|\n| 1 |\n",
+        "| a |\n|---|\n| 1 |\n<div>\nx\n",
+        "| a |\n|---|\n| 1 |\n<!-- c\n| 2 |\n",
+        "| a |\n|---|\n| 1 |\n<pre>\n| 2 |\n",
+        "<!-- c -->\n| a |\n|---|\n| 1 |\n",
+        "<custom-tag>\n| a |\n|---|\n| 1 |\n",
+    ] {
+        let ours = table_spans(text).first().map(|t| (t.start, t.rows_end));
+        assert_eq!(ours, pulldown_table(text), "{text:?}");
+    }
+}
+
+/// Streaming the HTML case line by line never holds a table open, so the
+/// spill is never stuck behind it (#2775 review).
+#[test]
+fn review8_streamed_html_block_never_holds_a_table() {
+    let text = "<div>\n| a |\n|---|\nordinary text\nmore text\n";
+    let mut end = 0;
+    for line in text.split_inclusive('\n') {
+        end += line.len();
+        let prefix = &text[..end];
+        assert!(table_spans(prefix).is_empty(), "{prefix:?}");
+        assert_eq!(stable_raw_end(prefix, end), end, "{prefix:?}");
+    }
+}
+
+/// Tabs in a header's indent count to the next multiple of four columns, so
+/// any tab there makes it indented code to the renderer.
+#[test]
+fn review8_tab_indented_header_matches_the_renderer() {
+    for text in [
+        "\t| a |\n|---|\n| 1 |\n",
+        "  \t| a |\n|---|\n| 1 |\n",
+        " \t | a |\n|---|\n| 1 |\n",
+        "   | a |\n|---|\n| 1 |\n",
+    ] {
+        // Our span starts at the line, the renderer's past its indent.
+        let ours = table_spans(text).first().map(|t| t.rows_end);
+        assert_eq!(ours, pulldown_table(text).map(|t| t.1), "{text:?}");
+    }
+}

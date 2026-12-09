@@ -199,6 +199,43 @@ fn html_opens(line: &str, in_para: bool) -> Option<Option<Html>> {
     Some(open.then_some(html))
 }
 
+/// An HTML block open across lines, for scans other than `classify` (the
+/// table holdback): the same start and end rules, so a `|` line inside one
+/// is HTML text to the renderer, never a table (#2775 review).
+#[derive(Debug, Default)]
+pub(super) struct HtmlBlock(Option<Html>);
+
+impl HtmlBlock {
+    /// Whether `line` is text of the block already open, ending it when it
+    /// is the last line; a type-7 block yields to a fence as in `classify`.
+    pub(super) fn holds(&mut self, line: &str, fence: &mut FenceState) -> bool {
+        let Some(h) = self.0.filter(|&h| h != Html::Loose || !fence.inside()) else {
+            return false;
+        };
+        if h == Html::Loose {
+            fence.step(line);
+        }
+        if h.ends_at(line) {
+            self.0 = None;
+        }
+        true
+    }
+
+    /// Whether `line` opens an HTML block, which stays open unless it ends
+    /// on that same line.
+    pub(super) fn opens(&mut self, line: &str, in_para: bool) -> bool {
+        html_opens(line, in_para)
+            .map(|open| self.0 = open)
+            .is_some()
+    }
+}
+
+/// Whether `line` opens an HTML block that may interrupt a paragraph or a
+/// table (types 1–6) — pulldown-cmark ends the table before it.
+pub(super) fn html_interrupts(line: &str) -> bool {
+    html_opens(line, true).is_some()
+}
+
 /// Cells in a table header as the renderer counts them (pulldown-cmark's
 /// `count_header_cols`): a `|` right after a `\` never splits, however many
 /// backslashes run before it, and a leading or trailing `|` closes no cell.
