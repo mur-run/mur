@@ -12,6 +12,10 @@
 //! If `serve` ever built its policy from anything but the member's own home,
 //! the caller would not be named `bob` here and the first assertion fails.
 
+#[path = "support/member_profile.rs"]
+mod member_profile;
+
+use member_profile::MemberProfile;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -29,42 +33,17 @@ const BUDGET: Duration = Duration::from_secs(60);
 const COMMUNICATION_DENIED: i64 = -32011;
 
 fn profile(bind: &Path) -> String {
-    format!(
-        r##"schema: 1
-id: 0192f5a1-28ab-7111-8000-0000000025b5
-name: {MEMBER}
-display_name: "Member T"
-version: "0.1.0"
-persona:
-  category: research
-  description: "#2555 caller-home regression member"
-  traits: {{ tone: concise, risk: cautious, verbosity: low }}
-sys_prompt_file: "sys_prompt.md"
-model: {{ provider: ollama, name: "m", params: {{}} }}
-mcp_servers: []
-skills: []
-transport: {{ stdio: true, socket: {{ enabled: true, bind: "unix://{}" }} }}
-communication: {{ accepts_from: ["friend"], sends_to: [] }}
-capabilities: ["a2a.message.send","a2a.tasks"]
-entitlements:
-  network:
-    inbound: {{ ports: [] }}
-    outbound: {{ mode: restricted, allow_hosts: [], protocols: ["tcp"], resolve_dns: {{ mode: system }} }}
-  filesystem: {{ read: [], write: [], deny: [] }}
-  processes: {{ spawn: {{ mode: allowlist, allowed: [] }} }}
-  syscalls: {{ mode: default }}
-  fail_closed_on_sandbox_error: false
-  limits: {{ memory_mb: 512, file_descriptors: 1024, processes: 32 }}
-notifications: {{ on_task_complete: [], on_error: [], on_shutdown: [] }}
-retry:
-  llm: {{ max_retries: 0, backoff: fixed, initial_delay_ms: 1000 }}
-  tool: {{ max_retries: 0, backoff: fixed, initial_delay_ms: 500 }}
-lifecycle: {{ restart: never, max_restarts: 0, restart_window_secs: 600, stop_timeout_secs: 5, mcp_required: false }}
-created_at: "2026-12-01T00:00:00+00:00"
-updated_at: "2026-12-01T00:00:00+00:00"
-"##,
-        bind.display()
-    )
+    MemberProfile {
+        name: MEMBER,
+        id: "0192f5a1-28ab-7111-8000-0000000025b5",
+        description: "#2555 caller-home regression member",
+        provider: "ollama",
+        sock: bind,
+        accepts_from: &["friend"],
+        write: &[],
+        allow_tools: &[],
+    }
+    .to_yaml()
 }
 
 /// Make this test process look like a running agent called `name` in `home`.
