@@ -244,6 +244,7 @@ mod live_reload;
 mod originator_demotion;
 mod pre_tool_use_gate;
 mod reviewer_wire;
+mod session_override;
 mod startup_waiver;
 mod system_prompt;
 mod tool_allowlist;

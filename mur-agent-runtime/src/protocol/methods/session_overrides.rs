@@ -21,9 +21,10 @@ use std::sync::{Arc, Mutex};
 use crate::llm::LlmClient;
 use crate::task_runner::turn_override::TurnOverride;
 
-/// Sessions remembered at once. A window that outlives this many newer ones
-/// loses its choice and runs on the agent's own until it sets it again —
-/// a bound on a map one entry per window ever opened would otherwise grow.
+/// Sessions remembered at once — a bound on a map that would otherwise grow
+/// one entry per window ever opened. Eviction takes the session that went
+/// longest without a turn or a set, so a window in use is not dropped while
+/// windows idle longer than it remain.
 const MAX_SESSIONS: usize = 256;
 
 #[derive(Default)]
@@ -36,8 +37,19 @@ struct Entry {
 #[derive(Default)]
 struct Inner {
     map: HashMap<String, Entry>,
-    /// Insertion order, for eviction past [`MAX_SESSIONS`].
+    /// Least recently used first, for eviction past [`MAX_SESSIONS`].
     order: VecDeque<String>,
+}
+
+impl Inner {
+    /// Mark `session` the most recently used.
+    fn touch(&mut self, session: &str) {
+        if let Some(i) = self.order.iter().position(|s| s == session)
+            && let Some(s) = self.order.remove(i)
+        {
+            self.order.push_back(s);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -52,7 +64,9 @@ impl SessionOverrides {
 
     fn with_entry(&self, session: &str, f: impl FnOnce(&mut Entry)) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if !g.map.contains_key(session) {
+        if g.map.contains_key(session) {
+            g.touch(session);
+        } else {
             g.order.push_back(session.to_string());
             while g.order.len() > MAX_SESSIONS {
                 if let Some(old) = g.order.pop_front() {
@@ -97,12 +111,15 @@ impl SessionOverrides {
     }
 
     /// What a turn of `session` should run with; `None` when it chose nothing.
+    /// Counts as a use: the session moves to the back of the eviction line.
     pub(crate) fn for_turn(&self, session: &str) -> Option<TurnOverride> {
-        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        g.map.get(session).map(|e| TurnOverride {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let ov = g.map.get(session).map(|e| TurnOverride {
             client: e.client.clone(),
             effort: e.effort,
-        })
+        })?;
+        g.touch(session);
+        Some(ov)
     }
 }
 
@@ -144,6 +161,20 @@ mod tests {
         }
         assert!(s.for_turn("s0").is_none());
         assert!(s.for_turn(&format!("s{MAX_SESSIONS}")).is_some());
+        assert_eq!(s.inner.lock().unwrap().map.len(), MAX_SESSIONS);
+    }
+
+    /// Review finding: eviction was by insertion order, so the window opened
+    /// first lost its choice even while it was the one being used.
+    #[test]
+    fn a_session_in_use_outlives_idle_ones_past_the_cap() {
+        let s = SessionOverrides::new();
+        s.set_effort("busy", Some(Effort::Low));
+        for i in 0..MAX_SESSIONS {
+            s.set_effort(&format!("s{i}"), Some(Effort::Low));
+            assert!(s.for_turn("busy").is_some(), "evicted at s{i}");
+        }
+        assert!(s.for_turn("s0").is_none(), "the idle oldest went instead");
         assert_eq!(s.inner.lock().unwrap().map.len(), MAX_SESSIONS);
     }
 

@@ -379,7 +379,7 @@ pub(super) async fn handle_slash(app: &mut App, cmd: SlashCmd, tx: &mpsc::Sender
             let switched = match res {
                 Ok(Ok(_)) => {
                     app.choice.model_ref = Some(target.clone());
-                    app.choice.mark_applied(&app.home, &app.agent);
+                    app.choice.mark_model_applied(&app.home, &app.agent);
                     app.push_system(format!(
                         "model → {target} (this window, effective next turn)"
                     ));
@@ -396,9 +396,11 @@ pub(super) async fn handle_slash(app: &mut App, cmd: SlashCmd, tx: &mpsc::Sender
             };
             if save {
                 match model_cmd::write_model_ref(&app.home, &app.agent, &target) {
-                    Ok(()) => app.push_system(format!(
-                        "saved {target} to profile (new windows and restarts use it)"
-                    )),
+                    Ok(()) => {
+                        let p = serde_json::json!({ "model_ref": target });
+                        let note = session_choice::save_note(app, "model/set", p).await;
+                        app.push_system(format!("saved {target} to profile{note}"));
+                    }
                     Err(w) => app.push_system(format!("profile write failed: {w:#}")),
                 }
             } else if !switched {
@@ -478,7 +480,7 @@ pub(super) async fn handle_slash(app: &mut App, cmd: SlashCmd, tx: &mpsc::Sender
             match res {
                 Ok(Ok(_)) => {
                     app.choice.effort = Some(want);
-                    app.choice.mark_applied(&app.home, &app.agent);
+                    app.choice.mark_effort_applied(&app.home, &app.agent);
                     app.push_system(format!(
                         "effort → {}{suffix} (this window, effective next turn)",
                         want.as_str()
@@ -496,7 +498,11 @@ pub(super) async fn handle_slash(app: &mut App, cmd: SlashCmd, tx: &mpsc::Sender
                     Some(want.as_str().to_string()),
                     false,
                 ) {
-                    Ok(()) => app.push_system(format!("saved {} to profile", want.as_str())),
+                    Ok(()) => {
+                        let p = serde_json::json!({ "level": want.as_str() });
+                        let note = session_choice::save_note(app, "effort/set", p).await;
+                        app.push_system(format!("saved {} to profile{note}", want.as_str()));
+                    }
                     Err(e) => app.push_system(format!("profile write failed: {e:#}")),
                 }
             }
