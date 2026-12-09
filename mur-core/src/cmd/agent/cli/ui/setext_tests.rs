@@ -426,3 +426,91 @@ fn review5_vt_ff_only_line_continues_a_paragraph_only() {
         assert_same_as_renderer(text);
     }
 }
+
+// ---- Whole-PR review on #2761 (round 7): reproductions ----
+
+/// An HTML block of type 6 or 7 runs to a blank line, and one of types 1–5
+/// to its end tag: a thematic break or ATX heading inside it is HTML text,
+/// so nothing in it may become a heading. Once it ends, headings resume.
+#[test]
+fn review7_html_block_runs_to_its_own_end() {
+    for text in [
+        "<div>\n***\nTitle\n===\n",
+        "<div>\n# h\nTitle\n===\n",
+        "<div>\n- - -\nTitle\n---\n",
+        "<pre>\n\nTitle\n===\n</pre>\n",
+        "<!--\n\nTitle\n===\n-->\n",
+        "<?php\n\nTitle\n===\n?>\n",
+        "<!-- c -->\nTitle\n===\n",
+        "<pre>x</pre>\nTitle\n===\n",
+        "<div>\n\nTitle\n===\n",
+        "<div>\n\x0b\nTitle\n===\n",
+        "<div>\n```\nTitle\n===\n",
+        "<div>\n```\n\nTitle\n===\n",
+        "a\n<div>\n***\nTitle\n===\n",
+    ] {
+        assert_same_as_renderer(text);
+    }
+}
+
+/// The renderer ends an ATX heading's `#` run at any ASCII whitespace,
+/// VT and FF included: such a line is a heading, never paragraph text.
+#[test]
+fn review7_atx_heading_ends_at_vt_or_ff() {
+    for text in [
+        "before\n#\x0bheading\n===\n",
+        "before\n#\x0cheading\n===\n",
+        "##\x0bx\n===\n",
+        "#\x0b\n===\n",
+    ] {
+        assert_same_as_renderer(text);
+    }
+}
+
+/// Edges of the HTML-block scan, each checked against the renderer: a
+/// type-1–5 block that ends on its own line, indent, case (pulldown-cmark
+/// matches `</pre>` case-sensitively), type 7 yielding to a fence, and a
+/// type-6 block interrupting a paragraph, a list or a table.
+#[test]
+fn review7_html_block_edges_match_the_renderer() {
+    for text in [
+        "<!-->\nTitle\n===\n",
+        "<!DOCTYPE html>\nTitle\n===\n",
+        "<DIV>\n***\nTitle\n===\n",
+        "<PRE>\n\nTitle\n===\n</PRE>\nT2\n===\n",
+        "<PRE>\n\nTitle\n===\n</pre>\nT2\n===\n",
+        "<pre>\nx</pre> tail\nT2\n===\n",
+        "<!-- a\nb --> c\nT2\n===\n",
+        "<custom>\n***\nTitle\n===\n",
+        "<custom>\n\nTitle\n===\n",
+        "<custom>\n```\n\nx\n```\nTitle\n===\n",
+        "a\n<custom>\nTitle\n===\n",
+        "- item\n<div>\nTitle\n===\n",
+        "<div>\n \t\nTitle\n===\n",
+        "<![CDATA[\n\nT\n===\n]]>\nU\n===\n",
+        "<div>\n|a|\n|-|\n\nT\n===\n",
+        "| a |\n|---|\n<div>\nT\n===\n",
+    ] {
+        assert_same_as_renderer(text);
+    }
+}
+
+/// Review on #2775: only the last `HELD_LINES_MAX` lines of an undecided
+/// paragraph are held, so a long one keeps committing while it streams.
+#[test]
+fn the_hold_is_bounded_to_the_paragraphs_last_lines() {
+    let head = "intro\n\n";
+    let mut s = head.to_string();
+    let mut starts = Vec::new();
+    for i in 0..10 {
+        starts.push(s.len());
+        s.push_str(&format!("line {i}\n"));
+    }
+    let keep = starts[10 - HELD_LINES_MAX];
+    assert_eq!(raw_end(&s, 0, s.len()), keep, "{s:?}");
+    // A commit ending above the held tail is not pulled back at all.
+    assert_eq!(raw_end(&s, 0, starts[5]), starts[5]);
+    // Short paragraphs are still held whole.
+    let s = format!("{head}a\nb\n");
+    assert_eq!(raw_end(&s, 0, s.len()), head.len());
+}

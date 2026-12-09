@@ -279,7 +279,6 @@ fn review7_table_whitespace_matches_the_renderer() {
         // Cells are counted as the renderer counts them, escapes included.
         "| a \\| b |\n|---|\n| 1 |\n",
         "| a \\| b |\n|---|---|\n| 1 | 2 |\n",
-        "| a | b |\n--- | ---\n| 1 | 2 |\n",
         "| a | b |\n|:--|--:|\n| 1 | 2 |\n",
         "| a | b |\n|---|\n| 1 | 2 |\n",
         "\t| a |\n|---|\n| 1 |\n",
@@ -287,5 +286,101 @@ fn review7_table_whitespace_matches_the_renderer() {
     ] {
         let ours = table_spans(text).first().map(|t| (t.start, t.rows_end));
         assert_eq!(ours, pulldown_table(text), "{text:?}");
+    }
+}
+
+/// An ATX heading opened by `#` then VT or FF ends a table, as `# ` does.
+#[test]
+fn review7_atx_heading_after_vt_ff_closes_a_table() {
+    for next in ["#\x0bh\n", "#\x0ch\n", "##\x0b\n"] {
+        let s = format!("{TABLE}{next}\ntail\n");
+        let t = table_spans(&s)[0];
+        assert!(t.closed, "{next:?}");
+        assert_eq!(Some(t.rows_end), pulldown_table_end(&s), "{next:?}");
+    }
+}
+
+/// The table holdback only knows `|`-led rows: a delimiter row with no
+/// leading `|` confirms nothing here, though the renderer may draw a table
+/// from it. Sharing the Setext scan's delimiter check must not widen that —
+/// under a list item or a quote the renderer draws no table from these
+/// lines, and one seen there holds the band until a blank line.
+#[test]
+fn review7_pipeless_delimiter_row_confirms_no_table() {
+    for text in [
+        "| a | b |\n--- | ---\n| 1 | 2 |\n",
+        "1. one\n| a | b |\n--- | ---\n",
+        "> q\n| a | b |\n--- | ---\n",
+    ] {
+        assert!(table_spans(text).is_empty(), "{text:?}");
+    }
+    let header = "| a | b |\n";
+    let s = format!("{header}--- | ---\n");
+    assert_eq!(stable_raw_end(&s, header.len()), header.len(), "{s:?}");
+}
+
+/// A `|` header indented four or more spaces is indented code to the
+/// renderer, so the holdback must not confirm a table from it; three spaces
+/// still opens one.
+#[test]
+fn review7_four_space_indented_header_confirms_no_table() {
+    for text in [
+        "    | a |\n|---|\n| 1 |\n",
+        "    | a | b |\n|---|---|\n| 1 | 2 |\n",
+    ] {
+        assert!(table_spans(text).is_empty(), "{text:?}");
+    }
+    assert_eq!(table_spans("   | a |\n|---|\n| 1 |\n").len(), 1);
+}
+
+/// Whole-PR review on #2775: a `|` header and delimiter inside an HTML block
+/// are HTML text to the renderer, and an HTML block opening right after a
+/// table ends it. Every case is checked against pulldown-cmark.
+#[test]
+fn review8_html_blocks_match_the_renderer() {
+    for text in [
+        "<div>\n| a |\n|---|\nordinary text\nmore text\n",
+        "<div>\n| a | b |\n|---|---|\n| 1 | 2 |\n",
+        "<pre>\n| a |\n|---|\n| 1 |\n</pre>\nafter\n",
+        "<!--\n| a |\n|---|\n| 1 |\n-->\nafter\n",
+        "<div>\n\n| a |\n|---|\n| 1 |\n",
+        "| a |\n|---|\n| 1 |\n<div>\nx\n",
+        "| a |\n|---|\n| 1 |\n<!-- c\n| 2 |\n",
+        "| a |\n|---|\n| 1 |\n<pre>\n| 2 |\n",
+        "<!-- c -->\n| a |\n|---|\n| 1 |\n",
+        "<custom-tag>\n| a |\n|---|\n| 1 |\n",
+    ] {
+        let ours = table_spans(text).first().map(|t| (t.start, t.rows_end));
+        assert_eq!(ours, pulldown_table(text), "{text:?}");
+    }
+}
+
+/// Streaming the HTML case line by line never holds a table open, so the
+/// spill is never stuck behind it (#2775 review).
+#[test]
+fn review8_streamed_html_block_never_holds_a_table() {
+    let text = "<div>\n| a |\n|---|\nordinary text\nmore text\n";
+    let mut end = 0;
+    for line in text.split_inclusive('\n') {
+        end += line.len();
+        let prefix = &text[..end];
+        assert!(table_spans(prefix).is_empty(), "{prefix:?}");
+        assert_eq!(stable_raw_end(prefix, end), end, "{prefix:?}");
+    }
+}
+
+/// Tabs in a header's indent count to the next multiple of four columns, so
+/// any tab there makes it indented code to the renderer.
+#[test]
+fn review8_tab_indented_header_matches_the_renderer() {
+    for text in [
+        "\t| a |\n|---|\n| 1 |\n",
+        "  \t| a |\n|---|\n| 1 |\n",
+        " \t | a |\n|---|\n| 1 |\n",
+        "   | a |\n|---|\n| 1 |\n",
+    ] {
+        // Our span starts at the line, the renderer's past its indent.
+        let ours = table_spans(text).first().map(|t| t.rows_end);
+        assert_eq!(ours, pulldown_table(text).map(|t| t.1), "{text:?}");
     }
 }
