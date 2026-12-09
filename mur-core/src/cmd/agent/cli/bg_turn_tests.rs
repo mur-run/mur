@@ -60,7 +60,7 @@ async fn bg_moves_the_turn_and_opens_a_fresh_conversation() {
 #[tokio::test]
 async fn bg_with_nothing_running_is_only_a_hint() {
     let (tx, _rx) = mpsc::channel(16);
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     handle_slash(&mut app, SlashCmd::Bg, &tx).await;
     assert!(app.bg_turns.len() == 0);
     assert!(
@@ -268,7 +268,7 @@ async fn a_background_approval_never_takes_the_front_modal() {
 
 #[test]
 fn a_parked_call_marks_its_channel_waiting() {
-    let app = App::test_fixture();
+    let app = App::test_fixture_unpersisted();
     let parked = Parked::from_value(&json!({"pending": [
         {"hitl_id": "h", "task_id": "t", "tool_name": "bash", "label": "bash: ls", "channel_id": "c1"},
         {"hitl_id": "s", "task_id": "-", "tool_name": "ssh_sign", "label": "ssh"},
@@ -279,7 +279,7 @@ fn a_parked_call_marks_its_channel_waiting() {
 
 #[test]
 fn status_note_counts_background_turns() {
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     assert_eq!(status_note(&app), None);
     app.bg_turns.insert(BgTurn {
         task_id: "t".into(),

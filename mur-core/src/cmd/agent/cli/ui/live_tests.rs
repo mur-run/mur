@@ -62,14 +62,14 @@ fn screen(app: &mut App, w: u16, h: u16) -> String {
 
 #[test]
 fn no_shell_no_rows() {
-    let app = App::test_fixture();
+    let app = App::test_fixture_unpersisted();
     assert_eq!(live_height(&app, H), 0);
     assert_eq!(jobs_height(&app), 0);
 }
 
 #[test]
 fn live_region_caps_at_max_rows() {
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     app.begin_shell("cargo test");
     let out: String = (1..=50).map(|i| format!("line {i}\n")).collect();
     app.append_shell_output(&out);
@@ -94,7 +94,7 @@ fn live_region_caps_at_max_rows() {
 
 #[test]
 fn live_region_shrinks_on_tiny_viewports() {
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     app.begin_shell("yes");
     app.append_shell_output(&"y\n".repeat(50));
     let h = live_height(&app, 10);
@@ -106,7 +106,7 @@ fn live_region_shrinks_on_tiny_viewports() {
 
 #[test]
 fn jobs_row_folds_after_three() {
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     let now = Instant::now();
     for cmd in ["sleep 1", "sleep 2", "sleep 3", "sleep 4", "sleep 5"] {
         add_job(&mut app, cmd, now);
@@ -120,7 +120,7 @@ fn jobs_row_folds_after_three() {
 
 #[test]
 fn jobs_row_line_format() {
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     let started = Instant::now() - Duration::from_secs(192);
     let a = add_job(&mut app, "cargo test", started);
     let b = add_job(&mut app, "sleep 60", started);
@@ -140,7 +140,7 @@ fn a_long_command_is_cut_by_display_width() {
     let cut = cut_to_width("編譯全部的測試", 6);
     assert_eq!(cut, "編譯…");
     assert!(unicode_width::UnicodeWidthStr::width(cut.as_str()) <= 6);
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     add_job(&mut app, &"x".repeat(200), Instant::now());
     let s = screen(&mut app, 40, H);
     assert!(
@@ -151,7 +151,7 @@ fn a_long_command_is_cut_by_display_width() {
 
 #[test]
 fn header_drops_ctrl_b_hint_for_argv_commands() {
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     app.begin_shell_card("/deep-research q");
     let s = screen(&mut app, W, H);
     assert!(s.contains("$ /deep-research q"), "{s}");
@@ -161,7 +161,7 @@ fn header_drops_ctrl_b_hint_for_argv_commands() {
 #[test]
 fn queued_hint_shows_on_the_status_line() {
     use super::super::status::queued_hint;
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     assert_eq!(queued_hint(&app), None);
     let mine = origin(&app, None);
     app.jobs.enqueue(mine.clone(), "a".into());
@@ -182,7 +182,7 @@ fn queued_hint_shows_on_the_status_line() {
         Some("📎 2 finished job outputs queued")
     );
 
-    let mut other = App::test_fixture();
+    let mut other = App::test_fixture_unpersisted();
     let elsewhere = JobOrigin {
         epoch: other.session_epoch + 1,
         channel_id: Some("someone-else".into()),
@@ -195,7 +195,7 @@ fn queued_hint_shows_on_the_status_line() {
 #[test]
 fn band_capacity_counts_live_and_jobs_rows() {
     use super::super::band::band_inner_rows;
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     let before = band_inner_rows(&app, H);
     add_job(&mut app, "a", Instant::now());
     add_job(&mut app, "b", Instant::now());

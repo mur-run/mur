@@ -16,7 +16,7 @@ fn start_job(app: &mut App, cmd: &str) -> u64 {
 #[tokio::test]
 async fn detach_moves_the_running_command_into_a_job() {
     let (tx, _rx) = mpsc::channel(16);
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     let (c_tx, mut c_rx) = tokio::sync::oneshot::channel();
     let gen_id = app.shell.begin(0, c_tx).unwrap();
     app.begin_shell("cargo build");
@@ -38,13 +38,13 @@ async fn detach_moves_the_running_command_into_a_job() {
 
 #[tokio::test]
 async fn detach_with_nothing_running_says_so() {
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     assert!(jobs_cmd::detach_foreground(&mut app).is_err());
 }
 
 #[tokio::test]
 async fn argv_cards_cannot_be_detached() {
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     let (c_tx, _c) = tokio::sync::oneshot::channel();
     app.shell.begin(0, c_tx).unwrap();
     app.begin_shell_card("/deep-research x");
@@ -56,7 +56,7 @@ async fn argv_cards_cannot_be_detached() {
 #[tokio::test]
 async fn idle_completion_queues_and_rides_the_next_message() {
     let (tx, _rx) = mpsc::channel(16);
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     let gen_id = start_job(&mut app, "make");
     handle_stream(
         &mut app,
@@ -93,7 +93,7 @@ async fn idle_completion_queues_and_rides_the_next_message() {
 #[tokio::test]
 async fn busy_completion_steers_the_live_turn() {
     let (tx, _rx) = mpsc::channel(16);
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     let gen_id = start_job(&mut app, "make");
     app.streaming = true;
     app.current_task_id = Some("t-1".into());
@@ -156,7 +156,7 @@ async fn completion_after_a_channel_switch_goes_home() {
 #[tokio::test]
 async fn ninth_background_launch_is_refused() {
     let (tx, _rx) = mpsc::channel(16);
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     for i in 0..shell::MAX_JOBS {
         start_job(&mut app, &format!("j{i}"));
     }
@@ -184,7 +184,7 @@ fn ctrl(c: char) -> Event {
 #[tokio::test]
 async fn ctrl_b_detaches_only_while_a_bang_command_runs() {
     let (tx, _rx) = mpsc::channel(16);
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     app.set_input("abc");
     handle_event(&mut app, ctrl('b'), &tx).await;
     assert_eq!(app.input.cursor(), (0, 2), "idle: Ctrl+B stays cursor-back");
@@ -201,7 +201,7 @@ async fn ctrl_b_detaches_only_while_a_bang_command_runs() {
 #[tokio::test]
 async fn ctrl_c_never_reaches_background_jobs() {
     let (tx, _rx) = mpsc::channel(16);
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     let (jt, mut jr) = tokio::sync::oneshot::channel();
     let g = app.shell.alloc_gen();
     let origin = jobs_cmd::origin_now(&app);
@@ -234,7 +234,7 @@ async fn ctrl_c_never_reaches_background_jobs() {
 #[tokio::test]
 async fn trailing_ampersand_starts_a_job() {
     let (tx, _rx) = mpsc::channel(16);
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     app.set_input("!sleep 30 &");
     submit(&mut app, &tx).await;
     assert_eq!(app.jobs.len(), 1);
@@ -246,7 +246,7 @@ async fn trailing_ampersand_starts_a_job() {
 #[tokio::test]
 async fn interactive_command_with_ampersand_is_refused() {
     let (tx, _rx) = mpsc::channel(16);
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     app.set_input("!mur browser auth &");
     submit(&mut app, &tx).await;
     assert!(app.jobs.is_empty() && app.pending_handover.is_none());
@@ -263,7 +263,7 @@ async fn interactive_command_with_ampersand_is_refused() {
 #[tokio::test]
 async fn busy_note_offers_ctrl_b() {
     let (tx, _rx) = mpsc::channel(16);
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     let (c, _r) = tokio::sync::oneshot::channel();
     app.shell.begin(0, c).unwrap();
     app.begin_shell("sleep 9");
@@ -281,7 +281,7 @@ async fn busy_note_offers_ctrl_b() {
 #[tokio::test]
 async fn quit_with_running_jobs_confirms_once() {
     let (tx, _rx) = mpsc::channel(16);
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     start_job(&mut app, "build");
     request_quit(&mut app, &tx);
     assert!(!app.should_quit);
@@ -303,7 +303,7 @@ async fn quit_with_running_jobs_confirms_once() {
 #[tokio::test]
 async fn other_key_disarms_the_jobs_quit() {
     let (tx, _rx) = mpsc::channel(16);
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     start_job(&mut app, "build");
     handle_event(&mut app, ctrl('d'), &tx).await;
     assert!(app.jobs_quit_armed_at.is_some());
@@ -320,7 +320,7 @@ async fn other_key_disarms_the_jobs_quit() {
 #[tokio::test]
 async fn ctrl_c_double_press_confirms_with_jobs() {
     let (tx, _rx) = mpsc::channel(16);
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     start_job(&mut app, "build");
     handle_ctrl_c(&mut app, &tx);
     handle_ctrl_c(&mut app, &tx);
@@ -367,7 +367,7 @@ fn insert_job(
 
 #[tokio::test]
 async fn jobs_list_shows_every_job_with_its_channel_tag() {
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     insert_job(&mut app, "sleep 60", "", None);
     insert_job(&mut app, "cargo test", "", None);
     let text = jobs_cmd::list_text(&app, std::time::Instant::now());
@@ -385,7 +385,7 @@ async fn jobs_list_shows_every_job_with_its_channel_tag() {
 
 #[test]
 fn jobs_list_when_empty_says_so() {
-    let app = App::test_fixture();
+    let app = App::test_fixture_unpersisted();
     assert_eq!(
         jobs_cmd::list_text(&app, std::time::Instant::now()),
         "no background jobs"
@@ -394,7 +394,7 @@ fn jobs_list_when_empty_says_so() {
 
 #[tokio::test]
 async fn jobs_n_opens_the_spool_tail_in_the_overlay() {
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     let (id, _, _r) = insert_job(&mut app, "make", "", Some("hello\nworld\n"));
     jobs_cmd::open_view(&mut app, id).unwrap();
     assert!(app.overlay_open);
@@ -406,7 +406,7 @@ async fn jobs_n_opens_the_spool_tail_in_the_overlay() {
 #[tokio::test]
 async fn jobs_n_on_a_finished_job_still_reads_its_spool() {
     let (tx, _rx) = mpsc::channel(16);
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     let (id, gen_id, _r) = insert_job(&mut app, "make", "", Some("built ok\n"));
     handle_stream(
         &mut app,
@@ -426,7 +426,7 @@ async fn jobs_n_on_a_finished_job_still_reads_its_spool() {
 
 #[tokio::test]
 async fn fg_refuses_while_a_foreground_command_runs() {
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     insert_job(&mut app, "make", "", None);
     let (c, _r) = tokio::sync::oneshot::channel();
     app.shell.begin(0, c).unwrap();
@@ -440,7 +440,7 @@ async fn fg_refuses_while_a_foreground_command_runs() {
 
 #[tokio::test]
 async fn fg_rehomes_the_job_to_the_open_channel() {
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     let (id, gen_id, mut r) = insert_job(&mut app, "cargo build", "Compiling a\n", None);
     assert_eq!(jobs_cmd::foreground(&mut app, Some(id)), Ok(id));
     assert!(app.jobs.is_empty());
@@ -453,7 +453,7 @@ async fn fg_rehomes_the_job_to_the_open_channel() {
 
 #[tokio::test]
 async fn fg_on_a_stopping_job_puts_it_back() {
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     let (id, _, _r) = insert_job(&mut app, "make", "", None);
     jobs_cmd::kill(&mut app, Some(id)).unwrap();
     assert_eq!(
@@ -466,7 +466,7 @@ async fn fg_on_a_stopping_job_puts_it_back() {
 #[tokio::test]
 async fn kill_fires_cancel_and_the_job_finishes_as_cancelled() {
     let (tx, _rx) = mpsc::channel(16);
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     let (id, gen_id, mut r) = insert_job(&mut app, "sleep 60", "", None);
     assert_eq!(jobs_cmd::kill(&mut app, None), Ok(id), "latest by default");
     assert_eq!(r.try_recv(), Ok(()), "cancel fired");
@@ -498,7 +498,7 @@ async fn kill_fires_cancel_and_the_job_finishes_as_cancelled() {
 
 #[test]
 fn kill_unknown_job_says_so() {
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     insert_job(&mut app, "make", "", None);
     assert_eq!(
         jobs_cmd::kill(&mut app, Some(9)).unwrap_err(),
@@ -510,7 +510,7 @@ fn kill_unknown_job_says_so() {
 #[tokio::test]
 async fn bare_kill_and_fg_only_point_at_jobs() {
     let (tx, _rx) = mpsc::channel(16);
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     let id = start_job(&mut app, "sleep 9");
     let kill = parse_slash(&format!("/kill {id}")).unwrap();
     handle_slash(&mut app, kill, &tx).await;
@@ -525,7 +525,7 @@ async fn bare_kill_and_fg_only_point_at_jobs() {
 #[tokio::test]
 async fn slash_bg_and_clear_leave_jobs_running() {
     let (tx, _rx) = mpsc::channel(16);
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     let (c, mut r) = tokio::sync::oneshot::channel();
     app.shell.begin(0, c).unwrap();
     app.begin_shell("sleep 9");
@@ -581,7 +581,7 @@ async fn launch_real(
 #[tokio::test]
 async fn shutdown_terms_then_kills_and_removes_the_spool_dir() {
     let (tx, mut rx) = mpsc::channel(256);
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     let pid = launch_real(&mut app, "trap '' TERM", &tx, &mut rx).await;
     assert!(shell::pid_alive(pid));
     assert!(jobs_cmd::spool_dir(&app).exists());
@@ -597,7 +597,7 @@ async fn shutdown_terms_then_kills_and_removes_the_spool_dir() {
 
 #[tokio::test]
 async fn shutdown_with_no_jobs_is_instant() {
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     let t0 = std::time::Instant::now();
     jobs_cmd::shutdown(&mut app).await;
     assert!(t0.elapsed() < shell::KILL_GRACE / 4);
@@ -611,7 +611,7 @@ async fn shutdown_with_no_jobs_is_instant() {
 #[tokio::test]
 async fn shutdown_sends_term_first() {
     let (tx, mut rx) = mpsc::channel(256);
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     let pid = launch_real(&mut app, "trap 'echo bye; exit 0' TERM", &tx, &mut rx).await;
     let t0 = std::time::Instant::now();
     jobs_cmd::shutdown(&mut app).await;

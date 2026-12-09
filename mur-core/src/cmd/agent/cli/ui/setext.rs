@@ -10,8 +10,13 @@
 //! raw commit never carries any line of a paragraph that has not ended yet,
 //! and a heading, once its underline completes, is committed whole and
 //! rendered — the same rule as the pipe-table holdback in `stream_body`.
-//! The cost: a paragraph with no blank line in it stays in the band until it
-//! ends, as an open table does.
+//! The hold is bounded by [`HELD_LINES_MAX`]: of a paragraph that has not
+//! ended, only its last few lines stay in the band, so a long paragraph with
+//! no blank line in it still spills as it streams instead of piling up in
+//! the band (#2775 review). The cost: when an underline closes a paragraph
+//! longer than that, the lines already in scrollback stay prose and only the
+//! held lines go up as the heading — where the renderer would style the whole
+//! paragraph. A heading that long is not one a reader meant.
 //!
 //! The scan is deliberately conservative: a line counts as paragraph text
 //! only when nothing about it could open another block (list item, quote,
@@ -49,7 +54,13 @@ const MD_BLANK: [char; 4] = [' ', '\t', '\n', '\r'];
 /// which unlike Rust's has VT): [`MD_BLANK`] plus VT and FF. Never Unicode
 /// spaces such as U+00A0, which to the renderer are text — a line of them
 /// is not blank and a `|` before one still splits a table row.
-const MD_SPACE: [char; 6] = [' ', '\t', '\n', '\x0b', '\x0c', '\r'];
+pub(super) const MD_SPACE: [char; 6] = [' ', '\t', '\n', '\x0b', '\x0c', '\r'];
+
+/// Most complete lines of one undecided paragraph a raw commit holds back.
+/// Enough for a heading of a few wrapped lines (`first` / `second` / `===`);
+/// past it the oldest lines commit as prose, so the hold cannot stall a long
+/// paragraph in the band.
+pub(super) const HELD_LINES_MAX: usize = 3;
 
 /// `s` without its indent ([`MD_INDENT`]) or trailing [`MD_SPACE`].
 fn md_trim(s: &str) -> &str {
@@ -57,7 +68,7 @@ fn md_trim(s: &str) -> &str {
 }
 
 /// Whether `line` is blank to the renderer: only [`MD_BLANK`].
-fn is_blank(line: &str) -> bool {
+pub(super) fn is_blank(line: &str) -> bool {
     line.trim_matches(MD_BLANK).is_empty()
 }
 
@@ -79,7 +90,7 @@ fn is_underline(line: &str) -> bool {
 
 /// Whether `line` is a thematic break (CommonMark §4.1): three or more of
 /// one of `-`, `*`, `_`, spaces allowed between, up to three spaces of indent.
-fn is_thematic_break(line: &str) -> bool {
+pub(super) fn is_thematic_break(line: &str) -> bool {
     let indent = line.bytes().take_while(|&b| b == b' ').count();
     let t = line.trim_matches(MD_BLANK);
     let Some(first) = t.bytes().next().filter(|b| matches!(b, b'-' | b'*' | b'_')) else {
@@ -104,29 +115,66 @@ const HTML_BLOCK_TAGS: &str = "\
     optgroup option p param search section summary table tbody td tfoot \
     th thead title tr track ul";
 
-/// Whether `t` (a line, indent and trailing whitespace already trimmed)
-/// opens an HTML block (CommonMark §4.6). Types 1–6 are matched exactly;
+/// End tags that close an HTML block of type 1. The renderer matches them
+/// case-sensitively (pulldown-cmark 0.12: `<PRE>` … `</PRE>` stays open,
+/// unlike CommonMark), so they are lowercase only.
+const HTML_RAW_ENDS: &[&str] = &["</pre>", "</script>", "</style>", "</textarea>"];
+
+/// How an open HTML block ends (CommonMark §4.6). Every line until then,
+/// a thematic break or ATX heading included, is HTML text to the renderer,
+/// so nothing in the block may become a heading (#2761 review).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Html {
+    /// Types 1–5: on the first line holding one of these, that line
+    /// included — a blank line does not end them.
+    Marker(&'static [&'static str]),
+    /// Type 6: before the first blank line. Matched exactly, so a fence
+    /// line inside it is HTML text, not a fence.
+    Blank,
+    /// Type 7, matched by a superset: before the first blank line, with
+    /// fences still tracked. If the line was prose after all, that only
+    /// hides a heading; skipping a real fence could invent one.
+    Loose,
+}
+
+impl Html {
+    /// Whether `line`, already inside this block, is where it ends.
+    fn ends_at(self, line: &str) -> bool {
+        match self {
+            Html::Marker(ends) => ends.iter().any(|e| line.contains(e)),
+            // Blank to the renderer here is ASCII whitespace, VT included.
+            Html::Blank | Html::Loose => md_trim(line).is_empty(),
+        }
+    }
+}
+
+/// The HTML block `t` (a line, indent and trailing whitespace already
+/// trimmed) opens, if any (CommonMark §4.6). Types 1–6 are matched exactly;
 /// type 7 (any single complete tag on its line, which cannot interrupt a
 /// paragraph) by a superset: a tag name and a line ending in `>`. Erring
 /// that way only misses a heading. `<https://…>` (an autolink) and
 /// `<b>x</b> y` (inline HTML) are paragraph text.
-fn is_html_start(t: &str, in_para: bool) -> bool {
-    let Some(r) = t.strip_prefix('<') else {
-        return false;
-    };
-    if r.starts_with("!--") || r.starts_with('?') || r.starts_with("![CDATA[") {
-        return true;
+fn html_start(t: &str, in_para: bool) -> Option<Html> {
+    let r = t.strip_prefix('<')?;
+    if r.starts_with("!--") {
+        return Some(Html::Marker(&["-->"]));
+    }
+    if r.starts_with('?') {
+        return Some(Html::Marker(&["?>"]));
+    }
+    if r.starts_with("![CDATA[") {
+        return Some(Html::Marker(&["]]>"]));
     }
     if r.strip_prefix('!')
         .and_then(|d| d.bytes().next())
         .is_some_and(|b| b.is_ascii_alphabetic())
     {
-        return true;
+        return Some(Html::Marker(&[">"]));
     }
     let closing = r.starts_with('/');
     let r = r.strip_prefix('/').unwrap_or(r);
     if !r.bytes().next().is_some_and(|b| b.is_ascii_alphabetic()) {
-        return false;
+        return None;
     }
     let len = r
         .bytes()
@@ -134,19 +182,76 @@ fn is_html_start(t: &str, in_para: bool) -> bool {
         .count();
     let after = &r[len..];
     if !(after.is_empty() || after.starts_with([' ', '\t', '>']) || after.starts_with("/>")) {
-        return false;
+        return None;
     }
     let name = r[..len].to_ascii_lowercase();
-    (!closing && HTML_RAW_TAGS.contains(&name.as_str()))
-        || HTML_BLOCK_TAGS.split_ascii_whitespace().any(|b| b == name)
-        || (!in_para && t.ends_with('>'))
+    if !closing && HTML_RAW_TAGS.contains(&name.as_str()) {
+        Some(Html::Marker(HTML_RAW_ENDS))
+    } else if HTML_BLOCK_TAGS.split_ascii_whitespace().any(|b| b == name) {
+        Some(Html::Blank)
+    } else {
+        (!in_para && t.ends_with('>')).then_some(Html::Loose)
+    }
+}
+
+/// The HTML block `line` opens, if any: only up to three spaces of indent
+/// (four is indented code), and a type-1–5 block that ends on its own
+/// opening line (`<!-- c -->`, `<pre>x</pre>`) leaves nothing open.
+fn html_opens(line: &str, in_para: bool) -> Option<Option<Html>> {
+    let indent = line.bytes().take_while(|&b| b == b' ').count();
+    if indent > 3 {
+        return None;
+    }
+    let t = md_trim(line);
+    let html = html_start(t, in_para)?;
+    // Its own `<` never ends a type-1–5 block, so look past it.
+    let rest = &t[1..];
+    let open = !matches!(html, Html::Marker(_)) || !html.ends_at(rest);
+    Some(open.then_some(html))
+}
+
+/// An HTML block open across lines, for scans other than `classify` (the
+/// table holdback): the same start and end rules, so a `|` line inside one
+/// is HTML text to the renderer, never a table (#2775 review).
+#[derive(Debug, Default)]
+pub(super) struct HtmlBlock(Option<Html>);
+
+impl HtmlBlock {
+    /// Whether `line` is text of the block already open, ending it when it
+    /// is the last line; a type-7 block yields to a fence as in `classify`.
+    pub(super) fn holds(&mut self, line: &str, fence: &mut FenceState) -> bool {
+        let Some(h) = self.0.filter(|&h| h != Html::Loose || !fence.inside()) else {
+            return false;
+        };
+        if h == Html::Loose {
+            fence.step(line);
+        }
+        if h.ends_at(line) {
+            self.0 = None;
+        }
+        true
+    }
+
+    /// Whether `line` opens an HTML block, which stays open unless it ends
+    /// on that same line.
+    pub(super) fn opens(&mut self, line: &str, in_para: bool) -> bool {
+        html_opens(line, in_para)
+            .map(|open| self.0 = open)
+            .is_some()
+    }
+}
+
+/// Whether `line` opens an HTML block that may interrupt a paragraph or a
+/// table (types 1–6) — pulldown-cmark ends the table before it.
+pub(super) fn html_interrupts(line: &str) -> bool {
+    html_opens(line, true).is_some()
 }
 
 /// Cells in a table header as the renderer counts them (pulldown-cmark's
 /// `count_header_cols`): a `|` right after a `\` never splits, however many
 /// backslashes run before it, and a leading or trailing `|` closes no cell.
 /// `None` when no `|` splits the line: it cannot head a table.
-fn header_cells(line: &str) -> Option<usize> {
+pub(super) fn header_cells(line: &str) -> Option<usize> {
     let t = md_trim(line);
     let b = t.as_bytes();
     let pipes: Vec<usize> = (0..b.len())
@@ -188,7 +293,7 @@ fn delimiter_cells(line: &str) -> Option<usize> {
 /// decides (#2761 reviews): the header is a paragraph's first line or opens
 /// with `|` (only then may a table start there), and both rows have the
 /// same number of cells. Anything else is paragraph text.
-fn is_delimiter_row(line: &str, header: &str, header_first: bool) -> bool {
+pub(super) fn is_delimiter_row(line: &str, header: &str, header_first: bool) -> bool {
     (header_first || header.trim_start_matches(MD_INDENT).starts_with('|'))
         && header_cells(header).is_some_and(|h| delimiter_cells(line) == Some(h))
 }
@@ -196,7 +301,7 @@ fn is_delimiter_row(line: &str, header: &str, header_first: bool) -> bool {
 /// Whether `line` can only be paragraph text: it opens no other block.
 /// `in_para` decides indented lines — inside a paragraph they continue it,
 /// outside one they are indented code.
-fn is_text(line: &str, in_para: bool) -> bool {
+pub(super) fn is_text(line: &str, in_para: bool) -> bool {
     let indent = line.bytes().take_while(|&b| b == b' ').count();
     if indent > 3 && !in_para {
         return false;
@@ -210,7 +315,7 @@ fn is_text(line: &str, in_para: bool) -> bool {
     };
     // A `|` line is text until a delimiter row turns it into a table header
     // (see `classify`); a `<` line only when it opens no HTML block.
-    if matches!(first, b'>' | b'\t') || is_html_start(t, in_para) {
+    if matches!(first, b'>' | b'\t') || html_start(t, in_para).is_some() {
         return false;
     }
     // Inside a paragraph a list item only starts a list when it is not empty
@@ -253,9 +358,23 @@ fn classify(text: &str) -> Vec<(usize, &str, Kind)> {
     // The current block holds something other than text (a list, a quote, a
     // table), so nothing in it may become a heading until a blank line.
     let mut tainted = false;
+    // An open HTML block, and how it ends.
+    let mut html: Option<Html> = None;
     let mut at = 0usize;
     for line in text.split_inclusive('\n') {
-        let kind = if fence.step(line) || fence.inside() {
+        let kind = if let Some(h) = html.filter(|&h| h != Html::Loose || !fence.inside()) {
+            // HTML text, up to and including the line that ends the block;
+            // a type-7 one also yields to a fence (see `Html::Loose`).
+            if h == Html::Loose {
+                fence.step(line);
+            }
+            if h.ends_at(line) {
+                html = None;
+                tainted = false;
+            }
+            in_para = false;
+            Kind::Other
+        } else if fence.step(line) || fence.inside() {
             in_para = false;
             tainted = false;
             Kind::Other
@@ -282,6 +401,13 @@ fn classify(text: &str) -> Vec<(usize, &str, Kind)> {
             // A thematic break, like a heading, is a whole block on one line.
             in_para = false;
             tainted = false;
+            Kind::Other
+        } else if let Some(open) = html_opens(line, in_para) {
+            // Types 1–6 interrupt a paragraph, a list or a table alike.
+            // One that ends on its own line leaves the next to start afresh.
+            html = open;
+            in_para = false;
+            tainted = open.is_some();
             Kind::Other
         } else if !tainted && is_text(line, in_para) {
             para_lines = if in_para { para_lines + 1 } else { 1 };
@@ -373,7 +499,9 @@ pub(super) fn is_cut(text: &str, at: usize) -> bool {
 /// paragraph is undecided — the line after its text has not completed — or
 /// is decided a heading. Once that line completes as anything else the
 /// paragraph is prose and commits as before; a heading goes up whole and
-/// rendered (`leading`). So a paragraph stays in the band until it ends.
+/// rendered (`leading`). Only the paragraph's last [`HELD_LINES_MAX`]
+/// complete lines are held: the ones above them commit as prose, so a long
+/// paragraph keeps spilling while it streams.
 pub(super) fn raw_end(text: &str, from: usize, end: usize) -> usize {
     let lines = classify(text);
     // First line of the paragraph holding text line `i`.
@@ -412,7 +540,8 @@ pub(super) fn raw_end(text: &str, from: usize, end: usize) -> usize {
     if prose {
         end
     } else {
-        para_start(i).clamp(from, end)
+        let newest = lines[next.saturating_sub(HELD_LINES_MAX)].0;
+        para_start(i).max(newest).clamp(from, end)
     }
 }
 

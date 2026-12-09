@@ -5,7 +5,7 @@ use super::super::*;
 use tempfile::tempdir;
 
 fn app() -> App {
-    App::test_fixture()
+    App::test_fixture_unpersisted()
 }
 
 #[test]
