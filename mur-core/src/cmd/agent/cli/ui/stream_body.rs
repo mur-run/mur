@@ -41,10 +41,14 @@ pub(super) fn is_atx_heading(line: &str) -> bool {
 /// Whether `line` is a run of `#` still arriving with nothing after it yet.
 /// The next byte decides between `# h` (a heading) and `#hashtag` (text), so
 /// until it lands the line must neither close a table nor count as a row.
+/// The most leading spaces a line can carry and still open a block; four or
+/// more make it indented code (CommonMark).
+const MAX_BLOCK_INDENT: usize = 3;
+
 fn heading_undecided(line: &str) -> bool {
     let t = line.trim_start_matches(' ');
     // Four or more spaces of indent can never be a heading, so it is decided.
-    line.len() - t.len() <= 3
+    line.len() - t.len() <= MAX_BLOCK_INDENT
         && !line.ends_with('\n')
         && (1..=6).contains(&t.len())
         && t.bytes().all(|b| b == b'#')
@@ -92,7 +96,13 @@ fn is_blank_row(row: &str) -> bool {
 /// table the renderer drew as a heading (#2761 review).
 fn confirms(header: &str, delim: &str) -> bool {
     let piped = |l: &str| l.trim_start_matches(' ').starts_with('|');
-    piped(header) && piped(delim) && is_delimiter_row(delim, header, true)
+    // A header indented four or more spaces is indented code to the
+    // renderer, never a table header (#2775 review).
+    let indent = header.len() - header.trim_start_matches(' ').len();
+    indent <= MAX_BLOCK_INDENT
+        && piped(header)
+        && piped(delim)
+        && is_delimiter_row(delim, header, true)
 }
 
 /// Every confirmed table in `text`, in order. Fenced code is skipped, so a

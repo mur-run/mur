@@ -311,3 +311,17 @@ fn review7_pipeless_delimiter_row_confirms_no_table() {
     let s = format!("{header}--- | ---\n");
     assert_eq!(stable_raw_end(&s, header.len()), header.len(), "{s:?}");
 }
+
+/// A `|` header indented four or more spaces is indented code to the
+/// renderer, so the holdback must not confirm a table from it; three spaces
+/// still opens one.
+#[test]
+fn review7_four_space_indented_header_confirms_no_table() {
+    for text in [
+        "    | a |\n|---|\n| 1 |\n",
+        "    | a | b |\n|---|---|\n| 1 | 2 |\n",
+    ] {
+        assert!(table_spans(text).is_empty(), "{text:?}");
+    }
+    assert_eq!(table_spans("   | a |\n|---|\n| 1 |\n").len(), 1);
+}
