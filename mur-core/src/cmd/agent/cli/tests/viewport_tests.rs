@@ -55,7 +55,7 @@ fn the_anchor_never_leaves_rows_stranded_below_the_viewport() {
 
 #[test]
 fn a_handover_does_not_rewind_the_flush_cursor() {
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     app.flushed_upto = 3;
     app.flushed_bytes = 17;
 
@@ -76,7 +76,7 @@ fn a_handover_does_not_rewind_the_flush_cursor() {
 /// what keeps the mascot up through `/skills`), hence the explicit flag.
 #[test]
 fn a_handover_recomputes_the_height_after_its_notice_lands() {
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     app.messages.clear();
 
     let h = prepare_handover(&mut app, "Anthropic", 60);
@@ -98,7 +98,7 @@ fn a_handover_recomputes_the_height_after_its_notice_lands() {
 /// with it.
 #[test]
 fn a_handover_cancels_a_pending_screen_wipe() {
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     app.wants_screen_wipe = true;
 
     prepare_handover(&mut app, "Anthropic", 60);

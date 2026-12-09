@@ -18,7 +18,7 @@ fn backgrounds(app: &App) -> Vec<Color> {
 
 #[test]
 fn apply_theme_restripes_cached_tables() {
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     let width = app.body_cols();
     app.messages
         .push(ChatMsg::agent_rendered(TABLE.into(), width, &ANSI));
@@ -37,7 +37,7 @@ fn apply_theme_restripes_cached_tables() {
 
 #[test]
 fn the_placeholder_follows_the_skin_and_survives_a_clear() {
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     assert_eq!(app.input.placeholder_style(), Some(ANSI.muted));
     app.apply_theme(&MUR);
     assert_eq!(app.input.placeholder_style(), Some(MUR.muted));

@@ -8,7 +8,7 @@ use super::super::*;
 #[tokio::test]
 async fn shell_done_while_idle_starts_a_turn_without_a_user_bubble() {
     let (tx, _rx) = mpsc::channel(16);
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     let (c_tx, _c_rx) = tokio::sync::oneshot::channel();
     let gen_id = app.shell.begin(0, c_tx).expect("slot");
     app.begin_shell("ls");
@@ -47,7 +47,7 @@ async fn shell_done_while_idle_starts_a_turn_without_a_user_bubble() {
 #[tokio::test]
 async fn shell_done_while_streaming_steers_the_live_turn() {
     let (tx, _rx) = mpsc::channel(16);
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     let before = app.begin_user_turn("working").expect("turn started");
     let (c_tx, _c_rx) = tokio::sync::oneshot::channel();
     let gen_id = app.shell.begin(0, c_tx).expect("slot");
@@ -109,7 +109,7 @@ fn cancelled_shell_output_is_never_sent() {
 #[tokio::test]
 async fn ctrl_c_ends_the_shell_before_the_turn() {
     let (tx, _rx) = mpsc::channel(16);
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     let task = app.begin_user_turn("working").expect("turn started");
     let (c_tx, mut c_rx) = tokio::sync::oneshot::channel();
     app.shell.begin(0, c_tx).expect("slot");
@@ -134,7 +134,7 @@ async fn ctrl_c_ends_the_shell_before_the_turn() {
 #[tokio::test]
 async fn ctrl_c_finalises_the_card_immediately() {
     let (tx, _rx) = mpsc::channel(16);
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     let (c_tx, _c_rx) = tokio::sync::oneshot::channel();
     let gen_id = app.shell.begin(4242, c_tx).expect("slot");
     app.begin_shell("sleep 60");
@@ -174,7 +174,7 @@ async fn ctrl_c_finalises_the_card_immediately() {
 async fn every_teardown_path_stops_the_shell_and_retires_it() {
     for (name, trigger) in [("quit", 0u8), ("clear", 1u8), ("channel switch", 2u8)] {
         let (tx, _rx) = mpsc::channel(16);
-        let mut app = App::test_fixture();
+        let mut app = App::test_fixture_unpersisted();
         let (c_tx, mut c_rx) = tokio::sync::oneshot::channel();
         // `pid: 0` stands for "no real process" — `signal_group` refuses
         // it rather than signalling this test runner's own group. The
@@ -229,7 +229,7 @@ async fn every_teardown_path_stops_the_shell_and_retires_it() {
 #[tokio::test]
 async fn a_second_bang_command_is_refused() {
     let (tx, _rx) = mpsc::channel(16);
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     let (c_tx, mut c_rx) = tokio::sync::oneshot::channel();
     app.shell.begin(0, c_tx).expect("slot");
     app.set_input("!echo two");
@@ -254,7 +254,7 @@ async fn a_second_bang_command_is_refused() {
 #[tokio::test]
 async fn review_redirect_is_offered_while_a_bang_command_runs() {
     let (tx, _rx) = mpsc::channel(16);
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     let (c_tx, mut c_rx) = tokio::sync::oneshot::channel();
     app.shell.begin(0, c_tx).expect("slot");
     app.set_input("!mur fleet review-resume review-x1");
@@ -290,7 +290,7 @@ fn bang_lines_get_the_shell_menu_and_directories_descend() {
     let t = tempfile::tempdir().unwrap();
     std::fs::create_dir(t.path().join("docs")).unwrap();
     std::fs::write(t.path().join("docs/a.md"), "").unwrap();
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     app.cwd = Some(t.path().to_path_buf());
     app.path_bins = Some(vec!["cargo".into(), "cat".into()]);
 
@@ -336,7 +336,7 @@ fn bang_lines_get_the_shell_menu_and_directories_descend() {
 #[tokio::test]
 async fn foreground_shell_done_removes_its_spool() {
     let (tx, _rx) = mpsc::channel(16);
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     let (c_tx, _c_rx) = tokio::sync::oneshot::channel();
     let gen_id = app.shell.begin(0, c_tx).expect("slot");
     let dir = jobs_cmd::spool_dir(&app);

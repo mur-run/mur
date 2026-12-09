@@ -57,7 +57,7 @@ fn open_gate(app: &mut App, tool: &str, input: serde_json::Value) -> bool {
 
 /// The `/auto` lane: every tool call auto-approved.
 fn gate_survives_auto(tool: &str, input: serde_json::Value) -> bool {
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     app.auto_approve = true;
     open_gate(&mut app, tool, input)
 }
@@ -161,7 +161,7 @@ async fn auto_session_still_answers_read_and_write_calls() {
 /// ceiling. Granting `bash` once must not hand over `rm -rf` for the session.
 #[test]
 fn a_per_tool_session_grant_is_bounded_by_the_same_ceiling() {
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     app.auto_approve = false;
     app.session_tool_allow.insert("bash".into());
     assert!(
@@ -174,7 +174,7 @@ fn a_per_tool_session_grant_is_bounded_by_the_same_ceiling() {
 /// is a third way into the same auto branch, so it gets the same assertion.
 #[test]
 fn the_read_lane_cannot_carry_a_non_read_call() {
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     app.auto_approve = false;
     app.auto_reads = true;
     assert!(
@@ -249,7 +249,7 @@ async fn a_session_egress_grant_covers_only_its_own_scope() {
         .unwrap();
     let at = |c: &str| format!("cd '{}' && {c}", t.path().display());
 
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     let push = bash(&at("git push -u origin fix/x"));
     assert!(
         open_gate(&mut app, "bash", push.clone()),
@@ -302,7 +302,7 @@ fn auto_mode_alone_still_stops_on_a_push() {
     let r = git2::Repository::init(t.path()).unwrap();
     r.remote("origin", "git@github.com:mur-run/mur.git")
         .unwrap();
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     app.auto_approve = true;
     let cmd = format!("cd '{}' && git push origin fix/x", t.path().display());
     assert!(open_gate(&mut app, "bash", bash(&cmd)));
@@ -317,7 +317,7 @@ fn auto_mode_alone_still_stops_on_a_push() {
 /// alone would have called it a Write.
 #[test]
 fn auto_session_does_not_answer_a_declared_destructive_call() {
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     app.auto_approve = true;
     let (tx, _rx) = mpsc::channel(16);
     app.current_task_id = Some("t1".into());

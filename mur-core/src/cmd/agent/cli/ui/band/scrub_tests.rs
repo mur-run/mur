@@ -32,7 +32,7 @@ fn text_of(buf: &Buffer) -> String {
 
 #[test]
 fn live_band_never_holds_a_control_character() {
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     app.messages.push(ChatMsg::for_test(Role::User, "hi"));
     app.messages.push(ChatMsg::for_test(Role::Agent, HOSTILE));
     let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
@@ -51,7 +51,7 @@ fn live_band_never_holds_a_control_character() {
 #[test]
 fn scrollback_flush_never_holds_a_control_character() {
     const VIEWPORT: u16 = 8;
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     app.render_mode = RenderMode::Inline;
     app.width = 80;
     let mut term = Terminal::with_options(

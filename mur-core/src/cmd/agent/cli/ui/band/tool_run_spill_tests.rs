@@ -39,7 +39,7 @@ struct Harness {
 impl Harness {
     fn new() -> Self {
         let viewport = crate::cmd::agent::cli::term::viewport_h_for(ROWS);
-        let mut app = App::test_fixture();
+        let mut app = App::test_fixture_unpersisted();
         app.render_mode = RenderMode::Inline;
         app.width = COLS;
         let term = Terminal::with_options(

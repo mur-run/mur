@@ -25,7 +25,7 @@ fn table(rows: usize) -> String {
 }
 
 fn setup() -> (App, Terminal<TestBackend>) {
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     app.render_mode = RenderMode::Inline;
     app.width = COLS;
     let term = Terminal::with_options(

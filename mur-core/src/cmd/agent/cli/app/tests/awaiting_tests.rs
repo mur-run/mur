@@ -5,7 +5,7 @@ use super::super::*;
 
 #[test]
 fn mark_and_clear_awaiting_by_step_id() {
-    let mut a = App::test_fixture();
+    let mut a = App::test_fixture_unpersisted();
     a.begin_user_turn("edit it");
     a.push_step_started(
         "s1".into(),
@@ -27,7 +27,7 @@ fn mark_and_clear_awaiting_by_step_id() {
 /// the docked panel is always there.
 #[test]
 fn a_flushed_card_keeps_its_awaiting_marker() {
-    let mut a = App::test_fixture();
+    let mut a = App::test_fixture_unpersisted();
     a.begin_user_turn("edit it");
     a.push_step_started(
         "s1".into(),

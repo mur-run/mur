@@ -5,7 +5,7 @@ use super::super::*;
 
 #[test]
 fn apply_usage_accumulates_session_and_sets_turn() {
-    let mut a = App::test_fixture();
+    let mut a = App::test_fixture_unpersisted();
     a.apply_usage(
         &serde_json::json!({ "input_tokens": 100, "output_tokens": 20, "context_tokens": 100 }),
     );
@@ -21,7 +21,7 @@ fn apply_usage_accumulates_session_and_sets_turn() {
 
 #[test]
 fn begin_user_turn_resets_turn_counters_and_arms_clock() {
-    let mut a = App::test_fixture();
+    let mut a = App::test_fixture_unpersisted();
     // Prime some prior-turn state.
     a.apply_usage(&serde_json::json!({ "input_tokens": 100, "output_tokens": 20 }));
     a.begin_user_turn("hi");
@@ -36,7 +36,7 @@ fn begin_user_turn_resets_turn_counters_and_arms_clock() {
 
 #[test]
 fn begin_user_turn_clears_stale_pending_suggestions() {
-    let mut a = App::test_fixture();
+    let mut a = App::test_fixture_unpersisted();
     // Simulate a prior turn that set suggestions but never revealed them
     // (e.g., the turn ended in Err or was cancelled via Ctrl+C).
     a.pending_suggestions = vec![super::super::super::suggest::Suggestion {
@@ -52,7 +52,7 @@ fn begin_user_turn_clears_stale_pending_suggestions() {
 
 #[test]
 fn finish_agent_turn_clears_clock() {
-    let mut a = App::test_fixture();
+    let mut a = App::test_fixture_unpersisted();
     a.begin_user_turn("hi");
     assert!(a.turn_started.is_some());
     a.finish_agent_turn("ok".into(), None);
@@ -61,7 +61,7 @@ fn finish_agent_turn_clears_clock() {
 
 #[test]
 fn finish_partial_clears_clock() {
-    let mut a = App::test_fixture();
+    let mut a = App::test_fixture_unpersisted();
     a.begin_user_turn("hi");
     assert!(a.turn_started.is_some());
     a.finish_partial();
@@ -70,7 +70,7 @@ fn finish_partial_clears_clock() {
 
 #[test]
 fn context_tokens_update_on_apply() {
-    let mut a = App::test_fixture();
+    let mut a = App::test_fixture_unpersisted();
     a.apply_usage(&serde_json::json!({ "input_tokens": 10, "output_tokens": 5 }));
     assert_eq!(a.ctx_tokens, 0, "no context_tokens field → unchanged");
     a.apply_usage(
@@ -81,7 +81,7 @@ fn context_tokens_update_on_apply() {
 
 #[test]
 fn old_runtime_hitl_without_steps_shows_hint_once() {
-    let mut a = App::test_fixture();
+    let mut a = App::test_fixture_unpersisted();
     a.begin_user_turn("do it");
     a.saw_hitl_this_turn = true; // hitl arrived, no step events => old runtime
     a.maybe_step_hint();
@@ -106,7 +106,7 @@ fn old_runtime_hitl_without_steps_shows_hint_once() {
 
 #[test]
 fn new_runtime_with_steps_shows_no_hint() {
-    let mut a = App::test_fixture();
+    let mut a = App::test_fixture_unpersisted();
     a.begin_user_turn("do it");
     a.saw_hitl_this_turn = true;
     a.saw_step_this_turn = true; // new runtime emitted step events
@@ -121,7 +121,7 @@ fn new_runtime_with_steps_shows_no_hint() {
 #[test]
 fn reveal_with_typed_ahead_composer_defers_then_shows_when_empty() {
     use super::super::super::suggest::Suggestion;
-    let mut a = App::test_fixture();
+    let mut a = App::test_fixture_unpersisted();
     a.begin_user_turn("hi");
     a.input.insert_str("next question");
     a.pending_suggestions = vec![
@@ -175,7 +175,7 @@ fn reveal_with_typed_ahead_composer_defers_then_shows_when_empty() {
 #[test]
 fn deferred_suggestions_wait_while_streaming() {
     use super::super::super::suggest::Suggestion;
-    let mut a = App::test_fixture();
+    let mut a = App::test_fixture_unpersisted();
     a.pending_suggestions = vec![Suggestion {
         text: "yes".into(),
         desc: None,

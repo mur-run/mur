@@ -61,7 +61,7 @@ fn ctrl(c: char) -> Event {
 #[tokio::test]
 async fn ctrl_u_clears_the_composer_while_a_gate_is_open() {
     let (tx, _rx) = mpsc::channel(16);
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     gate(&mut app);
 
     type_str(&mut app, "why not", &tx).await;
@@ -114,7 +114,7 @@ fn gate_via_stream(app: &mut App, tx: &mpsc::Sender<StreamMsg>) {
 #[tokio::test]
 async fn image_does_not_ride_a_steer_and_stays_staged() {
     let (tx, mut rx) = mpsc::channel(16);
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     app.begin_user_turn("working");
     app.pending_image = Some(("image/png".into(), "AAAA".into()));
     app.set_input("do you see it?");
@@ -132,7 +132,7 @@ async fn image_does_not_ride_a_steer_and_stays_staged() {
 #[tokio::test]
 async fn denying_a_call_does_not_arm_the_old_runtime_hint() {
     let (tx, _rx) = mpsc::channel(16);
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     app.begin_user_turn("do it");
     gate_via_stream(&mut app, &tx);
     handle_event(&mut app, key('n'), &tx).await;
@@ -153,7 +153,7 @@ async fn denying_a_call_does_not_arm_the_old_runtime_hint() {
 #[tokio::test]
 async fn approving_a_call_still_arms_the_old_runtime_hint() {
     let (tx, _rx) = mpsc::channel(16);
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     app.begin_user_turn("do it");
     gate_via_stream(&mut app, &tx);
     handle_event(&mut app, key('y'), &tx).await;
@@ -171,7 +171,7 @@ async fn approving_a_call_still_arms_the_old_runtime_hint() {
 #[tokio::test]
 async fn typing_a_message_never_decides_the_gate() {
     let (tx, _rx) = mpsc::channel(16);
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     // Ask-first session (`--ask`): the gate is the operator's to decide.
     app.auto_approve = false;
     gate(&mut app);
@@ -189,7 +189,7 @@ async fn typing_a_message_never_decides_the_gate() {
 #[tokio::test]
 async fn decision_keys_are_text_once_the_composer_is_dirty() {
     let (tx, _rx) = mpsc::channel(16);
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     gate(&mut app);
 
     type_str(&mut app, "why", &tx).await; // 'y' must not approve
@@ -204,7 +204,7 @@ async fn decision_keys_are_text_once_the_composer_is_dirty() {
 #[tokio::test]
 async fn menu_grants_the_session_allow_on_enter() {
     let (tx, _rx) = mpsc::channel(16);
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     gate(&mut app);
     app.hitl_selected = 0;
 
@@ -224,7 +224,7 @@ async fn menu_grants_the_session_allow_on_enter() {
 #[tokio::test]
 async fn digit_shortcuts_pick_rows_directly() {
     let (tx, _rx) = mpsc::channel(16);
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     gate(&mut app);
 
     handle_event(&mut app, key('3'), &tx).await;
@@ -232,7 +232,7 @@ async fn digit_shortcuts_pick_rows_directly() {
     assert!(app.hitl.is_none());
     assert_eq!(app.input_text(), "", "the digit must not land as text");
 
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     app.auto_approve = false;
     gate(&mut app);
     handle_event(&mut app, key('4'), &tx).await;
@@ -251,7 +251,7 @@ async fn digit_shortcuts_pick_rows_directly() {
 #[tokio::test]
 async fn row_three_says_so_when_auto_was_already_on() {
     let (tx, _rx) = mpsc::channel(16);
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     assert!(app.auto_approve, "auto-approve is the session default");
     gate(&mut app);
 
@@ -270,7 +270,7 @@ async fn row_three_says_so_when_auto_was_already_on() {
 #[tokio::test]
 async fn row_three_reports_turning_auto_on() {
     let (tx, _rx) = mpsc::channel(16);
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     app.auto_approve = false;
     gate(&mut app);
 
@@ -290,7 +290,7 @@ async fn row_three_reports_turning_auto_on() {
 #[tokio::test]
 async fn menu_keys_stay_live_while_the_composer_has_text() {
     let (tx, _rx) = mpsc::channel(16);
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     app.auto_approve = false;
     gate(&mut app);
 
@@ -314,7 +314,7 @@ async fn menu_keys_stay_live_while_the_composer_has_text() {
 #[tokio::test]
 async fn auto_off_revokes_per_tool_session_grants() {
     let (tx, _rx) = mpsc::channel(16);
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     app.auto_approve = true;
     app.session_tool_allow.insert("write_file".into());
     app.session_tool_allow.insert("bash".into());
@@ -345,7 +345,7 @@ async fn auto_off_revokes_per_tool_session_grants() {
 /// the transcript already said it had been denied.
 #[test]
 fn stale_gate_is_retired_so_the_status_line_stops_asking() {
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     gate(&mut app);
 
     // Fresh: nothing to retire.
@@ -380,7 +380,7 @@ fn stale_gate_is_retired_so_the_status_line_stops_asking() {
 #[tokio::test]
 async fn a_reason_starting_with_n_or_y_types_once_on_the_no_row() {
     let (tx, _rx) = mpsc::channel(16);
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     app.auto_approve = false;
     gate(&mut app);
 
@@ -392,7 +392,7 @@ async fn a_reason_starting_with_n_or_y_types_once_on_the_no_row() {
     assert!(app.hitl.is_some(), "the leading `n` must not deny");
     assert_eq!(app.input_text(), "name it hello.txt instead");
 
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     app.auto_approve = false;
     gate(&mut app);
     handle_event(&mut app, key('4'), &tx).await;
@@ -411,7 +411,7 @@ async fn a_reason_starting_with_n_or_y_types_once_on_the_no_row() {
 async fn y_and_n_still_decide_from_the_default_row() {
     let (tx, _rx) = mpsc::channel(16);
     for (k, label) in [('y', "y approves"), ('n', "n denies")] {
-        let mut app = App::test_fixture();
+        let mut app = App::test_fixture_unpersisted();
         app.auto_approve = false;
         gate(&mut app);
         handle_event(&mut app, key(k), &tx).await;
@@ -425,7 +425,7 @@ async fn y_and_n_still_decide_from_the_default_row() {
 #[tokio::test]
 async fn enter_on_no_sends_the_reason_to_the_turn() {
     let (tx, _rx) = mpsc::channel(16);
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     app.auto_approve = false;
     app.streaming = true;
     app.current_task_id = Some("t1".into());

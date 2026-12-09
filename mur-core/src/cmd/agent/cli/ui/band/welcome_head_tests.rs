@@ -16,7 +16,7 @@ const VIEWPORT: u16 = 20;
 const LAST_WELCOME: &str = "for commands · Ctrl+V pastes a screenshot";
 
 fn fresh() -> (App, Terminal<TestBackend>) {
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     app.render_mode = RenderMode::Inline;
     app.reset_welcome_head();
     let term = Terminal::with_options(

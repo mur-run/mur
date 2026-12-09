@@ -19,7 +19,7 @@ fn esc() -> Event {
 #[tokio::test]
 async fn double_esc_on_shell_turn_keeps_the_earlier_turn() {
     let (tx, _rx) = mpsc::channel(16);
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     app.last_sent = Some("earlier question".into());
     app.begin_user_turn("earlier question")
         .expect("turn starts");
@@ -38,7 +38,7 @@ async fn double_esc_on_shell_turn_keeps_the_earlier_turn() {
 #[tokio::test]
 async fn double_esc_on_user_turn_still_restores_and_withdraws() {
     let (tx, _rx) = mpsc::channel(16);
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     app.last_sent = Some("hello".into());
     app.begin_user_turn("hello").expect("turn starts");
 

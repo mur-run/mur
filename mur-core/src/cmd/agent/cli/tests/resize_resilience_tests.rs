@@ -48,7 +48,7 @@ mod stale_geometry_gate {
     /// An app whose streaming reply is long enough that `flush_finished` has
     /// something to spill into scrollback.
     fn setup() -> (App, Terminal<TestBackend>) {
-        let mut app = App::test_fixture();
+        let mut app = App::test_fixture_unpersisted();
         app.render_mode = RenderMode::Inline;
         app.width = COLS;
         app.begin_user_turn("q");

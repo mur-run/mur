@@ -254,7 +254,7 @@ fn closing_after_the_write_never_says_nothing_changed() {
 
 #[test]
 fn esc_on_the_held_step_tells_the_transcript_the_grant_is_written() {
-    let mut app = crate::cmd::agent::cli::app::App::test_fixture();
+    let mut app = crate::cmd::agent::cli::app::App::test_fixture_unpersisted();
     let mut c = with_dedicated();
     c.install = true;
     let a = approved(&mut c);
@@ -274,7 +274,7 @@ fn esc_on_the_held_step_tells_the_transcript_the_grant_is_written() {
 
 #[test]
 fn esc_before_approve_tells_the_transcript_nothing_changed() {
-    let mut app = crate::cmd::agent::cli::app::App::test_fixture();
+    let mut app = crate::cmd::agent::cli::app::App::test_fixture_unpersisted();
     app.ssh.card = Some(Box::new(with_dedicated()));
     let (tx, _rx) = tokio::sync::mpsc::channel(1);
     on_key(
@@ -290,7 +290,7 @@ fn esc_before_approve_tells_the_transcript_nothing_changed() {
 
 #[test]
 fn a_crashed_job_gives_the_held_card_back() {
-    let mut app = crate::cmd::agent::cli::app::App::test_fixture();
+    let mut app = crate::cmd::agent::cli::app::App::test_fixture_unpersisted();
     let mut c = with_dedicated();
     c.install = true;
     let a = approved(&mut c);

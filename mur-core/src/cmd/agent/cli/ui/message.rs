@@ -426,7 +426,7 @@ mod block_tests {
     /// index — the rows must be identical, gap included.
     #[test]
     fn measured_and_rendered_blocks_agree() {
-        let app = App::test_fixture();
+        let app = App::test_fixture_unpersisted();
         let m = ChatMsg::for_test(Role::Agent, "hello");
         let rendered = text(&message_block(&app, 3, &m, 0, false));
         let measured = text(&message_block(&app, 3, &m, 0, true));
@@ -443,7 +443,7 @@ mod block_tests {
     /// of calls reads as one quiet block, and the gaps mark the turns.
     #[test]
     fn a_card_opens_a_gap_only_after_a_non_card() {
-        let mut app = App::test_fixture();
+        let mut app = App::test_fixture_unpersisted();
         app.messages.push(ChatMsg::for_test(Role::User, "hi"));
         app.messages.push(card());
         app.messages.push(card());
@@ -456,7 +456,7 @@ mod block_tests {
     /// Control — if this flips, gaps stop marking anything.
     #[test]
     fn a_spoken_turn_opens_a_gap() {
-        let app = App::test_fixture();
+        let app = App::test_fixture_unpersisted();
         let m = ChatMsg::for_test(Role::User, "hi");
         let lines = text(&message_block(&app, 3, &m, 0, false));
         assert!(lines.first().is_some_and(|l| is_gap(l)), "{lines:?}");
@@ -466,7 +466,7 @@ mod block_tests {
     /// resumes a message whose head is already committed above.
     #[test]
     fn the_first_message_and_continuations_open_no_gap() {
-        let app = App::test_fixture();
+        let app = App::test_fixture_unpersisted();
         let m = ChatMsg::for_test(Role::User, "hi");
         let first = text(&message_block(&app, 0, &m, 0, false));
         assert!(!first.first().is_some_and(|l| is_gap(l)), "{first:?}");

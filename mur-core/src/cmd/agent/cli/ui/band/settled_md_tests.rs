@@ -41,7 +41,7 @@ fn everything(term: &Terminal<TestBackend>) -> String {
 }
 
 fn run(cols: u16, reply: &str) -> String {
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     app.render_mode = RenderMode::Inline;
     app.width = cols;
     let mut term = Terminal::with_options(

@@ -10,7 +10,7 @@ use super::super::*;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn slow_manage_op_returns_immediately_and_reports_later() {
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     let (tx, mut rx) = mpsc::channel(STREAM_CHANNEL_CAP);
     // The op blocks until the test releases it — a stand-in for a probe
     // waiting on a server's `initialize`.
@@ -48,7 +48,7 @@ async fn slow_manage_op_returns_immediately_and_reports_later() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn failed_manage_op_clears_busy_and_shows_the_error() {
-    let mut app = App::test_fixture();
+    let mut app = App::test_fixture_unpersisted();
     let (tx, mut rx) = mpsc::channel(STREAM_CHANNEL_CAP);
     run_manage_bg(&mut app, "probing".into(), &tx, |_| {
         anyhow::bail!("probe timed out")

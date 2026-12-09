@@ -218,3 +218,68 @@ fn every_other_redirect_is_still_refused() {
         assert_eq!(scope(cmd), None, "cmd: {cmd}");
     }
 }
+
+/// Bash ends a word at an unquoted `#` and drops the rest of the line as a
+/// comment, so a quote character after it opens nothing. A tokenizer that
+/// reads that quote as an opener swallows the next line into one "quoted
+/// argument" — and the next line is a real command. Each of these made
+/// `bash -c` delete or create a file while classifying as a local read.
+#[test]
+fn a_comment_cannot_hide_the_next_line() {
+    for cmd in [
+        "echo a # '\nrm -rf ./victim #'",
+        "echo a # \"\nrm -rf ./victim #\"",
+        "cat README.md # '\ntouch ./pwned #'",
+        "ls #'\nrm -rf ./victim\n'",
+        "ssh h cat f # '\nrm -rf ./victim #'",
+    ] {
+        assert_eq!(scope(cmd), None, "cmd: {cmd:?}");
+    }
+}
+
+/// The same split, opened by an escape instead of a comment: `\'` is a
+/// literal quote to bash, and `$'\''` is a whole ANSI-C string. Bash runs
+/// the line between them; neither may be read as one quoted word.
+#[test]
+fn an_escaped_quote_cannot_hide_the_next_line() {
+    for cmd in [
+        "echo \\'\nrm -rf ./victim\necho \\'",
+        "echo $'\\'' \nrm -rf ./victim\necho \\'",
+        "echo \"\\\"\" '\nrm -rf ./victim\n'",
+    ] {
+        assert_eq!(scope(cmd), None, "cmd: {cmd:?}");
+    }
+}
+
+/// The tier the gate actually acts on: before the fix every one of these
+/// was `Read`, below `/auto`'s ceiling and on the read session key.
+#[test]
+fn a_hidden_write_is_not_a_read_tier() {
+    use crate::hitl::{RiskTier, tool_tier};
+    for cmd in [
+        "echo a # '\nrm -rf ./victim #'",
+        "cat README.md # '\ntouch ./pwned #'",
+        "echo \\'\nrm -rf ./victim\necho \\'",
+    ] {
+        let input = serde_json::json!({ "command": cmd });
+        assert_ne!(
+            tool_tier::classify("bash", Some(&input)),
+            RiskTier::Read,
+            "cmd: {cmd:?}"
+        );
+    }
+}
+
+/// A `#` that bash does NOT treat as a comment start — inside a word, or
+/// inside quotes — is ordinary data and stays grantable.
+#[test]
+fn a_hash_inside_a_word_or_quotes_is_data() {
+    for cmd in [
+        "grep -n '#' src/lib.rs",
+        "grep -n \"# TODO\" src/lib.rs",
+        "git log --format=%h#%s -3",
+        "gh issue view 12#x",
+    ] {
+        assert_eq!(scope(cmd).as_deref(), Some("local:ro"), "cmd: {cmd:?}");
+    }
+}
