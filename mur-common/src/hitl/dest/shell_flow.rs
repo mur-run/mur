@@ -195,10 +195,18 @@ fn opaque_uses_ok(seg: &[Word], opaque: &HashSet<String>) -> bool {
         // fix the count either: `"$@"` and `"${a[@]}"` expand to any number
         // of arguments, and `"${y@P}"` runs code while expanding.
         //
-        // So operands are allowlisted, not screened: an operand is either a
-        // word with no expansion at all, or exactly `"$NAME"` / `"${NAME}"`
-        // of an opaque name. Those are the only two forms this pass can
-        // prove are one argument; everything else asks.
+        // So operands are allowlisted, not screened. An operand is either
+        //  - a reference to an opaque name and nothing else: `$NAME` or
+        //    `${NAME}` inside quotes. `Word::quoted` is set by either quote
+        //    kind and adjacent quoted pieces join, so `'$x'` (the literal
+        //    text) and `"$x"''` land here too; both are one argument.
+        //  - a word with no `$` and no backtick. This branch leans on the
+        //    tokenizer: it refuses backslashes and `$'…'` outright and marks
+        //    unquoted globs and braces as `bare_expansion`. What is left can
+        //    still tilde-expand (`~`, `~/a`), which yields exactly one
+        //    argument and runs nothing.
+        // Everything else asks. The differential test in `tests.rs` runs
+        // each accepted form in a real bash and compares argument counts.
         let one = |w: &Word| {
             if w.bare_expansion {
                 return false;

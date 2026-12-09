@@ -374,6 +374,10 @@ fn substitution_outside_the_proved_shapes_still_asks() {
         r#"x=$(cat f); test "$x" = "${y:-a}""#,
         r#"x=$(cat f); test "$x" = "${!y}""#,
         r#"x=$(cat f); test -z "$x" "$@""#,
+        // The literal-operand branch relies on the tokenizer refusing these.
+        r#"x=$(cat f); test "$x" = a\ b"#,
+        r#"x=$(cat f); test "$x" = $'a'"#,
+        r#"x=$(cat f); [ "$x" = '$y' ]"#,
         // Shapes are counted in written words, `test` in run-time arguments:
         // an unquoted operand can split or glob into `= a -o -v 'a[…]'`.
         r#"x=$(cat f); for y in 'a -o -v *'; do test "$x" = $y; done"#,
@@ -487,6 +491,11 @@ const DIFF_OPERANDS: &[&str] = &[
     r#""a$y""#,
     "*",
     "{a,-v}",
+    // Tilde expansion and mixed quoting: accepted, and still one argument.
+    "~",
+    "~/a",
+    r#""$x"''"#,
+    "'$x'",
 ];
 
 /// What the substitution "prints" in the differential test: values that turn
@@ -507,7 +516,13 @@ fn every_accepted_test_shape_is_the_argument_count_bash_runs() {
         .output()
         .is_ok_and(|o| o.status.success() && o.stdout.starts_with(b"ok"));
     if !usable {
-        return; // no usable bash here; the structural tests above still hold
+        // CI must run the differential half; elsewhere say that it did not.
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "bash is required for the differential test on CI"
+        );
+        eprintln!("skipped: no usable bash, the differential test did not run");
+        return;
     }
     let is_opaque = |o: &str| o.contains("x\"") || o.contains("x}\"");
     let mut cases: Vec<(String, usize)> = Vec::new();
@@ -532,7 +547,19 @@ fn every_accepted_test_shape_is_the_argument_count_bash_runs() {
         .filter(|(cmd, _)| scope(cmd).as_deref() == Some("local:ro"))
         .collect();
     // Not vacuous, and not everything: the hostile siblings were filtered.
-    assert!(accepted.len() > 20, "accepted only {}", accepted.len());
+    for head in ["test ", "[ "] {
+        let n = accepted
+            .iter()
+            .filter(|(cmd, _)| cmd.starts_with(&format!("x=$(cat f); {head}")))
+            .count();
+        assert!(n > 10, "`{head}` accepted only {n}");
+    }
+    for form in ["= ~", "= ~/a", r#""$x"'' "#, "= '$x'"] {
+        assert!(
+            accepted.iter().any(|(cmd, _)| cmd.contains(form)),
+            "expected to accept and run: {form}"
+        );
+    }
     assert!(accepted.len() < cases.len());
     for hostile in [
         "$y", "\"$y\"", "\"$@\"", "\"$*\"", "\"a$y\"", " * ", "{a,-v}", " $x",
