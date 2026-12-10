@@ -25,7 +25,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use mur_common::session_choice::{SCOPE_AGENT, SCOPE_KEY, SCOPE_SESSION};
+use mur_common::session_choice::{CLEAR_LEVEL, SCOPE_AGENT, SCOPE_KEY, SCOPE_SESSION};
 use serde_json::{Value, json};
 
 use crate::protocol::a2a_server::{HandlerError, MethodHandler, RequestContext};
@@ -51,6 +51,8 @@ fn parse_level(params: Option<Value>) -> Result<Option<mur_common::llm::Effort>,
     match params.get("level") {
         // Explicit null clears the override.
         None | Some(Value::Null) => Ok(None),
+        // The session clear murmur sends; see [`CLEAR_LEVEL`].
+        Some(Value::String(raw)) if raw == CLEAR_LEVEL => Ok(None),
         Some(Value::String(raw)) => raw
             .parse::<mur_common::llm::Effort>()
             .map(Some)
@@ -111,6 +113,12 @@ mod tests {
     fn an_explicit_null_clears_the_override() {
         assert_eq!(parse_level(Some(json!({"level": null}))).unwrap(), None);
         assert_eq!(parse_level(Some(json!({}))).unwrap(), None);
+    }
+
+    #[test]
+    fn the_clear_word_clears_like_null() {
+        let p = Some(json!({"level": CLEAR_LEVEL}));
+        assert_eq!(parse_level(p).unwrap(), None);
     }
 
     #[test]

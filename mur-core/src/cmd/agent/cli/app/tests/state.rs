@@ -294,21 +294,24 @@ fn effort_parses_bare_level_and_save() {
         parse_slash("/effort"),
         Some(SlashCmd::Effort {
             level: None,
-            save: false
+            save: false,
+            clear: false,
         })
     );
     assert_eq!(
         parse_slash("/effort high"),
         Some(SlashCmd::Effort {
             level: Some("high".into()),
-            save: false
+            save: false,
+            clear: false,
         })
     );
     assert_eq!(
         parse_slash("/effort high --save"),
         Some(SlashCmd::Effort {
             level: Some("high".into()),
-            save: true
+            save: true,
+            clear: false,
         })
     );
     // Order must not matter, and `--save` alone is a listing, not a write.
@@ -316,14 +319,16 @@ fn effort_parses_bare_level_and_save() {
         parse_slash("/effort --save xhigh"),
         Some(SlashCmd::Effort {
             level: Some("xhigh".into()),
-            save: true
+            save: true,
+            clear: false,
         })
     );
     assert_eq!(
         parse_slash("/effort --save"),
         Some(SlashCmd::Effort {
             level: None,
-            save: true
+            save: true,
+            clear: false,
         })
     );
 }
@@ -334,6 +339,7 @@ fn parse_slash_model() {
         Some(SlashCmd::Model {
             pick: pick.map(str::to_string),
             save,
+            clear: false,
         })
     };
     assert_eq!(parse_slash("/model"), m(None, false));
@@ -343,6 +349,22 @@ fn parse_slash_model() {
         m(Some("claude_opus"), false)
     );
     assert_eq!(parse_slash("/model fast --save"), m(Some("fast"), true));
+    assert_eq!(
+        parse_slash("/model --clear"),
+        Some(SlashCmd::Model {
+            pick: None,
+            save: false,
+            clear: true
+        })
+    );
+    assert_eq!(
+        parse_slash("/effort --clear"),
+        Some(SlashCmd::Effort {
+            level: None,
+            save: false,
+            clear: true
+        })
+    );
     assert_eq!(parse_slash("/model --save fast"), m(Some("fast"), true));
 }
 

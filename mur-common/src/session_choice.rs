@@ -38,3 +38,10 @@ pub const SCOPE_SESSION: &str = "session";
 
 /// [`SCOPE_KEY`] value: every session of the agent.
 pub const SCOPE_AGENT: &str = "agent";
+
+/// `effort/set` `level` that drops the caller's session effort. Not `null`:
+/// a runtime that predates sessions ignores [`SESSION_PARAM`] and reads a
+/// null level as "clear the whole agent's effort". This word is no effort
+/// level, so such a runtime rejects it instead — whichever runtime the clear
+/// ends up reaching, it can never widen to every window.
+pub const CLEAR_LEVEL: &str = "default";

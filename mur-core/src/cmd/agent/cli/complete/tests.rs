@@ -616,3 +616,32 @@ fn job_commands_complete() {
     assert!(offers("bg") && offers("background"));
     assert!(!offers("fg") && !offers("kill"), "fg/kill live under /jobs");
 }
+
+#[test]
+fn clear_row_only_while_the_window_holds_its_own_choice() {
+    let c = MenuContext {
+        models: vec![("fast".into(), "deepseek-v4".into())],
+        ..effort_ctx("claude-opus-4-5")
+    };
+    let none = cur();
+    for cmd in ["/model ", "/effort "] {
+        let rows = displays(&compute(cmd, &[], &c, &none).unwrap());
+        assert!(!rows.iter().any(|r| r == "--clear"), "{cmd}: {rows:?}");
+    }
+    let own = Current {
+        session_effort: Some(mur_common::llm::Effort::Low),
+        session_model: Some("fast".into()),
+        ..cur()
+    };
+    for cmd in ["/model ", "/effort "] {
+        let rows = displays(&compute(cmd, &[], &c, &own).unwrap());
+        assert_eq!(rows.last().map(String::as_str), Some("--clear"), "{cmd}");
+    }
+    // Each half is independent.
+    let only_model = Current {
+        session_model: Some("fast".into()),
+        ..cur()
+    };
+    let rows = displays(&compute("/effort ", &[], &c, &only_model).unwrap());
+    assert!(!rows.iter().any(|r| r == "--clear"));
+}
