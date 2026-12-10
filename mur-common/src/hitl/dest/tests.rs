@@ -283,3 +283,327 @@ fn a_hash_inside_a_word_or_quotes_is_data() {
         assert_eq!(scope(cmd).as_deref(), Some("local:ro"), "cmd: {cmd:?}");
     }
 }
+
+/// PR 2764 (2026-12-08): a CI poll loop that stopped for a human on every
+/// variation, because `$(…)` ended the proof. From telemetry; the last two
+/// were cut at the 400-char telemetry limit, so they end at `echo "$out"`.
+#[test]
+fn ci_poll_loop_with_substitution_is_a_local_read() {
+    for cmd in [
+        r#"for i in $(seq 1 19); do out=$(gh pr view 2764 --json statusCheckRollup --jq '.statusCheckRollup[]|select(.name|test("^Test"))|"\(.name)\t\(.status)\t\(.conclusion)"'); if ! echo "$out" | grep -qE 'IN_PROGRESS|QUEUED|PENDING'; then break; fi; if echo "$out" | grep -q FAILURE; then break; fi; sleep 30; done; date +%T; echo "$out""#,
+        r#"for i in $(seq 1 19); do out=$(gh pr view 2764 --json statusCheckRollup --jq '.statusCheckRollup[]|select(.name|test("^Test"))|"\(.name)\t\(.status)\t\(.conclusion)\t\(.startedAt)"'); if ! echo "$out" | grep -qE 'IN_PROGRESS|QUEUED|PENDING'; then break; fi; if echo "$out" | grep -q FAILURE; then break; fi; sleep 30; done; date +%T; echo "$out""#,
+        r#"for i in $(seq 1 19); do out=$(gh pr view 2764 --json statusCheckRollup --jq '.statusCheckRollup[]|select(.name|test("^Test"))|"\(.name)\t\(.status)\t\(.conclusion)"'); if ! echo "$out" | grep -qE 'IN_PROGRESS|QUEUED|PENDING'; then break; fi; sleep 30; done; date +%T; echo "$out""#,
+        r#"x=$(cat VERSION); echo "$x"; [ -n "$x" ] && test "$x" = 1"#,
+        r#"x=$(cat VERSION); [ "$x" != 1 ] || test -z "$x" || [ a = "$x" ]"#,
+        r#"x=$(cat VERSION); test "$x" = 'a -o -v *' || [ "${x}" != "-v" ]"#,
+        "for n in a b; do grep -c x $n || continue; done",
+    ] {
+        assert_eq!(scope(cmd).as_deref(), Some("local:ro"), "must prove: {cmd}");
+    }
+}
+
+/// The other half of "visible command, opaque value": the body must prove,
+/// and the output may never reach a flag, a head, or the environment.
+#[test]
+fn substitution_outside_the_proved_shapes_still_asks() {
+    for cmd in [
+        "x=$(rm -f a)",
+        r#"x=$(cat f); rg "$x" ."#,
+        "x=$(cat f); echo $x",
+        r#"x=$(cat f); grep -c "$x" f"#,
+        r#"x=$(cat f); printf "$x""#,
+        r#"x=$(cat f); "$x""#,
+        "$(gh pr view 1)",
+        "x=`date`",
+        "x=$(echo $(id))",
+        "x=$(ssh h cat f)",
+        "gh pr view $(cat n)",
+        r#"x="$(cat f)""#,
+        "x=a$(cat f)",
+        "export x=$(cat f)",
+        "PATH=$(cat f)",
+        "for PATH in $(cat f); do ls; done",
+        r#"x=$(cat f); x=ok; rg "$x" ."#,
+        r#"x=$(cat f); rg "${x}" ."#,
+        r#"x=$(cat f); rg "a${x:-b}" ."#,
+        "x=$(cat f \\) g)",
+        "break 2",
+        r#"x=$(cat f); y=$(rg "$x" .)"#,
+        "for f in a; do x=$(cat $f); done",
+        // The export attribute outlives its line: the output reaches every
+        // later child's environment.
+        r#"export x=ok; x=$(cat f); echo "$x""#,
+        r#"export x=ok; for x in $(cat f); do echo "$x"; done"#,
+        r#"if true; then export x=ok; fi; x=$(cat f); echo "$x""#,
+        // `${x@P}` re-expands the value as a prompt string, running any
+        // `$(…)` inside it; only the bare `"$x"` / `"${x}"` is proved.
+        r#"x=$(cat f); echo "${x@P}""#,
+        r#"x=$(cat f); test "${x@P}" = 1"#,
+        r#"x=$(cat f); [ "${!x}" = 1 ]"#,
+        r#"x=$(cat f); echo "a$x""#,
+        // `-v` names a variable and `-eq` evaluates arithmetic; both expand
+        // an array index (`a[$(…)]`) in bash 4.2+.
+        r#"x=$(cat f); test -v "$x""#,
+        r#"x=$(cat f); [ "$x" -eq 1 ]"#,
+        r#"x=$(cat f); [ 1 -lt "$x" ]"#,
+        // The opaque value can itself be the operator at run time (`f` holds
+        // `-v`): only `OP X` / `X OP Y` with a literal string OP is proved.
+        r#"x=$(cat f); test "$x" 'a[$(touch p)]'"#,
+        r#"x=$(cat f); [ "$x" 'a[$(touch p)]' ]"#,
+        r#"x=$(cat f); test 1 "$x" 'a[$(touch p)]'"#,
+        r#"x=$(cat f); test "$x" = 1 -o -v 'a[$(touch p)]'"#,
+        r#"x=$(cat f); test ! "$x""#,
+        r#"x=$(cat f); test "$x""#,
+        r#"x=$(cat f); test "-n" "$x""#,
+        r#"x=$(cat f); [ -n "$x""#,
+        r#"x=$(cat f); test "$x" "$x" 1"#,
+        // Quoted is not the same as one argument: `"$@"` / `"${a[@]}"` are
+        // any number of them, and `"${y@P}"` runs code while it expands.
+        // Operands are allowlisted: no expansion, or exactly the opaque name.
+        r#"x=$(cat f); test "$x" = "${y@P}""#,
+        r#"x=$(cat f); [ "$x" = "${y@P}" ]"#,
+        r#"x=$(cat f); test "$x" = "$@""#,
+        r#"x=$(cat f); [ "$x" != "$@" ]"#,
+        r#"x=$(cat f); test "$x" = "$*""#,
+        r#"x=$(cat f); test "$x" = "${BASH_VERSINFO[@]}""#,
+        r#"x=$(cat f); [ "$x" = "${BASH_VERSINFO[@]}" ]"#,
+        r#"x=$(cat f); test "$x" = "$y""#,
+        r#"x=$(cat f); [ "$x" = "$y" ]"#,
+        r#"x=$(cat f); test "$x" = "${y}""#,
+        r#"x=$(cat f); test "$x" = "a$y""#,
+        // A bare name is read as arithmetic inside an array subscript,
+        // `${y:off}` and `$[…]`: a value of `a[$(cmd)]` runs `cmd`. Nothing
+        // in the word needs to name the opaque variable, so with any opaque
+        // name in play a `$` word must be exactly `$NAME` / `${NAME}`.
+        r#"x=$(cat f); echo "${y[x]}""#,
+        r#"x=$(cat f); ls "${y[x]}""#,
+        r#"x=$(cat f); echo "${y:x}""#,
+        r#"x=$(cat f); echo "$[x]""#,
+        r#"for i in $(cat f); do echo "${arr[i]}"; done"#,
+        r#"x=$(cat f); y=x; echo "${arr[y]}""#,
+        r#"x=$(cat f); y=x; ls "${arr[y]}""#,
+        r#"x=$(cat f); y=x; echo "${arr[$y]}""#,
+        // `test -v` / `-eq` read a bare name too, with no `$` in the word:
+        // the fixed `test` shapes apply whenever an opaque name exists.
+        r#"x=$(cat f); test -v 'arr[x]'"#,
+        r#"x=$(cat f); [ -v 'arr[x]' ]"#,
+        r#"x=$(cat f); test "$x" = "${y:-a}""#,
+        r#"x=$(cat f); test "$x" = "${!y}""#,
+        r#"x=$(cat f); test -z "$x" "$@""#,
+        // The literal-operand branch relies on the tokenizer refusing these.
+        r#"x=$(cat f); test "$x" = a\ b"#,
+        r#"x=$(cat f); test "$x" = $'a'"#,
+        r#"x=$(cat f); [ "$x" = '$y' ]"#,
+        // Shapes are counted in written words, `test` in run-time arguments:
+        // an unquoted operand can split or glob into `= a -o -v 'a[…]'`.
+        r#"x=$(cat f); for y in 'a -o -v *'; do test "$x" = $y; done"#,
+        r#"x=$(cat f); for y in 'a -o -v *'; do [ "$x" = $y ]; done"#,
+        r#"x=$(cat f); test "$x" = $y"#,
+        r#"x=$(cat f); [ $y != "$x" ]"#,
+        r#"x=$(cat f); test "$x" = *"#,
+        r#"x=$(cat f); [ "$x" = a? ]"#,
+        r#"x=$(cat f); test "$x" = [ab]"#,
+        r#"x=$(cat f); test "$x" = {a,-v}"#,
+        r#"x=$(cat f); [ "$x" = $e ]"#,
+        // Half-quoted: strips to `$x` but bash still splits and globs it.
+        r#"x=$(cat f); test $x'' = 1"#,
+        r#"x=$(cat f); echo ""$x"#,
+        // Modes that export every later assignment.
+        r#"set -a; x=$(cat f); echo "$x""#,
+        r#"set -o allexport; x=$(cat f); echo "$x""#,
+        r#"declare -x x; x=$(cat f); echo "$x""#,
+        r#"typeset -x x; x=$(cat f); echo "$x""#,
+        r#"declare -x x=ok; x=$(cat f); echo "$x""#,
+        // A far end's environment is not ours to clean.
+        r#"ssh h 'x=$(cat f); echo "$x"'"#,
+    ] {
+        assert_eq!(scope(cmd), None, "must still ask: {cmd}");
+    }
+}
+
+/// The proof cannot see a name the shell inherits already exported, so the
+/// runner drops every opaque name from the child's environment. These are the
+/// names it is handed; an unproved command hands over none.
+#[test]
+fn opaque_names_are_what_the_runner_unsets() {
+    assert_eq!(
+        opaque_names(r#"x=$(cat f); for y in $(seq 1 2); do echo "$y"; done; [ -n "$x" ]"#),
+        ["x", "y"]
+    );
+    assert_eq!(
+        opaque_names(r#"x=$(cat f); test "$x" = 1 && [ -z "$x" ] && [ "$x" != b ]"#),
+        ["x"]
+    );
+    assert!(opaque_names("git status").is_empty());
+    assert!(opaque_names(r#"x=$(cat f); rg "$x" ."#).is_empty());
+}
+
+/// #2776's rule, applied to `subst::lift` and its body scan: where bash and
+/// the scanner disagree about a quote (`#` at a word start opens a comment,
+/// `\` escapes, `$'…'` is its own quoting), a `$(…)` that bash runs could be
+/// copied through as "quoted data" and never proved.
+#[test]
+fn a_quote_bash_reads_differently_cannot_hide_a_substitution() {
+    for cmd in [
+        // bash: a comment, then `$(rm -rf a)` runs on the next line.
+        "x=$(cat f) #'\n$(rm -rf a) #'",
+        // bash: the comment ends at the newline, `)` closes, `rm` runs.
+        "x=$(cat f #'\n); rm -rf a #')",
+        // bash: `\'` is a literal quote, so `$(rm -rf a)` is unquoted.
+        "x=$(cat f); echo \\'$(rm -rf a) #'",
+        // bash: `$'\''` is one quote character; `$(rm -rf a)` is unquoted.
+        "x=$(cat f); echo $'\\'' $(rm -rf a) #'",
+    ] {
+        assert_eq!(scope(cmd), None, "must still ask: {cmd:?}");
+    }
+}
+
+/// The rule is about word starts: `#` inside a word or a quote stays data.
+#[test]
+fn a_hash_inside_a_word_still_lifts() {
+    for cmd in [
+        r#"x=$(cat f#1); echo "$x""#,
+        r#"x=$(grep -c '#' f); echo "$x""#,
+    ] {
+        assert_eq!(scope(cmd).as_deref(), Some("local:ro"), "must prove: {cmd}");
+    }
+}
+
+/// `lift` on its own, with a body proof that accepts anything: each comment
+/// guard must refuse here by itself, not lean on `tokenize` refusing the same
+/// line later. Run end to end, a tokenize-level `#` rule (#2776) hides
+/// whether these guards still work.
+#[test]
+fn lift_refuses_a_comment_that_moves_a_quote_by_itself() {
+    use super::subst::lift;
+    for line in [
+        // Line level: bash comments out `#'`, so `$(rm -rf a)` is a command
+        // on the next line — not quoted data inside `'…'`.
+        "echo ok #'\n$(rm -rf a) #'",
+        // Body level: bash ends the body at the first `)`, after the comment;
+        // this scanner would read `')'…'` as a quote and take `rm` as body.
+        "x=$(cat f #'\n); rm -rf a; echo #')",
+    ] {
+        assert_eq!(lift(line, |_| true), None, "must refuse: {line:?}");
+    }
+}
+
+/// Operands the differential test below combines. The first two are the
+/// opaque value; the rest are siblings, some provable and some hostile.
+const DIFF_OPERANDS: &[&str] = &[
+    r#""$x""#,
+    r#""${x}""#,
+    "1",
+    "a/b.c",
+    "-v",
+    "''",
+    r#""a b""#,
+    "'a -o -v *'",
+    "$x",
+    "$y",
+    r#""$y""#,
+    r#""$@""#,
+    r#""$*""#,
+    r#""a$y""#,
+    "*",
+    "{a,-v}",
+    // Tilde expansion and mixed quoting: accepted, and still one argument.
+    "~",
+    "~/a",
+    r#""$x"''"#,
+    "'$x'",
+];
+
+/// What the substitution "prints" in the differential test: values that turn
+/// into operators, vanish, or name an array index if bash re-reads them.
+const DIFF_HOSTILE_OUTPUT: &[&str] = &["a -o -v *", "", "-v", "! = (", "a[$(echo hi)]", "-n"];
+
+/// The proof counts written words; `test` dispatches on the arguments bash
+/// hands it (POSIX `test`, the 1-4 argument rules). This runs every accepted
+/// line in a real bash with `test` / `[` replaced by an argument counter and
+/// the substitution printing hostile text, and requires the two counts to
+/// agree. A form the classifier cannot prove is one argument must not be in
+/// the accepted set at all.
+#[test]
+fn every_accepted_test_shape_is_the_argument_count_bash_runs() {
+    use std::process::Command;
+    let usable = Command::new("bash")
+        .args(["-c", "echo ok"])
+        .output()
+        .is_ok_and(|o| o.status.success() && o.stdout.starts_with(b"ok"));
+    if !usable {
+        // CI must run the differential half; elsewhere say that it did not.
+        // Windows is exempt: the `bash` found first there can be the WSL
+        // launcher, which exits at once (see `every_accepted_line_parses_in_bash`),
+        // and how bash counts arguments is a property of bash, not of the OS.
+        assert!(
+            cfg!(windows) || std::env::var_os("CI").is_none(),
+            "bash is required for the differential test on CI"
+        );
+        eprintln!("skipped: no usable bash, the differential test did not run");
+        return;
+    }
+    let is_opaque = |o: &str| o.contains("x\"") || o.contains("x}\"");
+    let mut cases: Vec<(String, usize)> = Vec::new();
+    for (open, close) in [("test", ""), ("[", " ]")] {
+        for a in DIFF_OPERANDS {
+            for op in ["-z", "-n"] {
+                cases.push((format!("x=$(cat f); {open} {op} {a}{close}"), 2));
+            }
+            for b in DIFF_OPERANDS
+                .iter()
+                .filter(|b| is_opaque(a) || is_opaque(b))
+            {
+                for op in ["=", "!="] {
+                    cases.push((format!("x=$(cat f); {open} {a} {op} {b}{close}"), 3));
+                }
+            }
+        }
+    }
+    cases.retain(|(cmd, _)| cmd.contains("\"$x\"") || cmd.contains("\"${x}\""));
+    let accepted: Vec<&(String, usize)> = cases
+        .iter()
+        .filter(|(cmd, _)| scope(cmd).as_deref() == Some("local:ro"))
+        .collect();
+    // Not vacuous, and not everything: the hostile siblings were filtered.
+    for head in ["test ", "[ "] {
+        let n = accepted
+            .iter()
+            .filter(|(cmd, _)| cmd.starts_with(&format!("x=$(cat f); {head}")))
+            .count();
+        assert!(n > 10, "`{head}` accepted only {n}");
+    }
+    for form in ["= ~", "= ~/a", r#""$x"'' "#, "= '$x'"] {
+        assert!(
+            accepted.iter().any(|(cmd, _)| cmd.contains(form)),
+            "expected to accept and run: {form}"
+        );
+    }
+    assert!(accepted.len() < cases.len());
+    for hostile in [
+        "$y", "\"$y\"", "\"$@\"", "\"$*\"", "\"a$y\"", " * ", "{a,-v}", " $x",
+    ] {
+        assert!(
+            accepted.iter().all(|(cmd, _)| !cmd.contains(hostile)),
+            "accepted an operand that is not provably one argument: {hostile}"
+        );
+    }
+    let prelude = "function test { echo $#; }; function [ { echo $(($# - 1)); }; \
+                   cat() { printf '%s' \"$H\"; }; set -- p1 'p 2'; y='a -o -v *'";
+    let body: Vec<&str> = accepted.iter().map(|(cmd, _)| cmd.as_str()).collect();
+    let script = format!("{prelude}\n{}\n", body.join("\n"));
+    let want: Vec<String> = accepted.iter().map(|(_, n)| n.to_string()).collect();
+    for out in DIFF_HOSTILE_OUTPUT {
+        let run = Command::new("bash")
+            .args(["-c", &script])
+            .env("H", out)
+            .output()
+            .expect("bash runs");
+        assert!(run.status.success(), "bash failed: {run:?}");
+        let got: Vec<&str> = std::str::from_utf8(&run.stdout).unwrap().lines().collect();
+        for ((cmd, _), (g, w)) in accepted.iter().zip(got.iter().zip(&want)) {
+            assert_eq!(g, w, "output {out:?}: argument count differs for {cmd}");
+        }
+        assert_eq!(got.len(), want.len(), "output {out:?}: a line did not run");
+    }
+}

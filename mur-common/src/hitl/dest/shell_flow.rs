@@ -18,6 +18,11 @@
 //!   (`rg --pre=CMD`) is exactly how a read is turned into an exec.
 //! - A word that is exactly `$NAME` / `${NAME}` for a bound name is replaced
 //!   by each of its values, and the segment is checked once per value.
+//! - A name bound to a `$(…)` marker (see `subst`) is OPAQUE: its value is
+//!   output nobody saw. `"$NAME"` may then appear only as an argument to a
+//!   sink that prints or compares it — `echo`, `test`, `[` — and nowhere
+//!   else. A marker anywhere but the whole value of a binding refuses the
+//!   command.
 //!
 //! Assignments are accepted only for lowercase names. Tool-steering
 //! environment variables (`PATH`, `GIT_EXTERNAL_DIFF`, `LESSOPEN`, …) are
@@ -28,15 +33,26 @@
 //! place, where the head check refuses it. This pass can only remove words it
 //! has proved run nothing; it never marks a command read on its own.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::Word;
+use super::subst::{MARK, is_marker};
 
 /// Keywords that may open a simple command and are not themselves a command.
 const LEADING_KEYWORDS: &[&str] = &["do", "then", "else", "elif", "if", "while", "until", "!"];
 
-/// Keywords that close a block and must stand alone in their segment.
-const CLOSING_KEYWORDS: &[&str] = &["done", "fi"];
+/// Keywords that run nothing and must stand alone in their segment: block
+/// closers, and the two loop jumps (`break 2` is not modelled).
+const STANDALONE_KEYWORDS: &[&str] = &["done", "fi", "break", "continue"];
+
+/// Where an opaque value may go: (head, first argument index allowed). These
+/// print or compare a value; none can be steered into running it.
+const OPAQUE_SINKS: &[(&str, usize)] = &[("echo", 1), ("test", 1), ("[", 1)];
+
+/// Unary `test`/`[` operators allowed beside an opaque value: `OP X`.
+const TEST_UNARY_OPS: &[&str] = &["-z", "-n"];
+/// Binary `test`/`[` operators allowed beside an opaque value: `X OP Y`.
+const TEST_BINARY_OPS: &[&str] = &["=", "!="];
 
 /// More combinations than this is not a command a reviewer reads; refuse.
 const MAX_EXPANSIONS: usize = 64;
@@ -104,26 +120,182 @@ fn binding(seg: &[Word]) -> Option<(String, Vec<String>)> {
     (is_name(k, true) && visible_value(v)).then(|| (k.to_string(), vec![v.to_string()]))
 }
 
+/// Every name a word expands: `$NAME` and `${NAME…}`. Over-reports on purpose
+/// (`${x:-y}` yields `x`); a false hit only refuses.
+fn referenced_names(w: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut rest = w;
+    while let Some(at) = rest.find('$') {
+        rest = &rest[at + 1..];
+        // `${!x}` / `${#x}` still read `x`.
+        let s = rest
+            .strip_prefix('{')
+            .map_or(rest, |s| s.trim_start_matches(['!', '#']));
+        let end = s
+            .find(|c: char| !(c == '_' || c.is_ascii_alphanumeric()))
+            .unwrap_or(s.len());
+        if end > 0 {
+            out.push(&s[..end]);
+        }
+    }
+    out
+}
+
+/// Every name any segment hands to `export`. The export attribute outlives
+/// the line that set it (`export x=ok; x=$(…)` puts the output in the
+/// environment), so this is collected over the whole script, in any order.
+fn exported_names(segs: &[Vec<Word>]) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for seg in segs {
+        let s = strip_keywords(seg);
+        if s.first().is_some_and(|h| !h.quoted && h.text == "export") {
+            for w in &s[1..] {
+                let name = w.text.split_once('=').map_or(w.text.as_str(), |(k, _)| k);
+                out.insert(name.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// May this segment stand beside the opaque names? Two rules, both
+/// structural, because naming the variable is not the only way to read it:
+/// bash evaluates a bare name as arithmetic inside an array subscript
+/// (`${y[x]}`), an offset (`${y:x}`) and `$[x]`, and a value of `a[$(cmd)]`
+/// runs `cmd`. Nothing in such a word has to mention the opaque variable (it
+/// can arrive through a visible one: `y=x; "${arr[y]}"`), so with any opaque
+/// name in play:
+///  - a word holding `$` must be exactly `$NAME` / `${NAME}` (any other
+///    expansion form asks); and
+///  - a use of an opaque name is only ever quoted, in a sink, at or past the
+///    sink's first value position, as that whole word. `${x@P}` re-expands
+///    the value as a prompt string, `${x:-$(…)}` and `${!x}` run code: all
+///    refused by the first rule or the second.
+fn opaque_uses_ok(seg: &[Word], opaque: &HashSet<String>) -> bool {
+    if opaque.is_empty() {
+        return true;
+    }
+    let sink = OPAQUE_SINKS
+        .iter()
+        .find(|(h, _)| !seg[0].quoted && seg[0].text == *h)
+        .map(|(_, from)| *from);
+    let uses = |w: &Word| {
+        referenced_names(&w.text)
+            .iter()
+            .any(|n| opaque.contains(*n))
+    };
+    // The whole word is one reference to an opaque name and nothing else.
+    let whole_ref = |w: &Word| var_ref(&w.text).is_some_and(|n| opaque.contains(n));
+    // `test`/`[` read some operands as more than a string: `-v` names a
+    // variable and `-eq` evaluates arithmetic, and both expand an array index
+    // (`a[$(…)]`) in bash 4.2+. An opaque value can itself *be* such an
+    // operator at run time, so checking literal words is not enough: beside
+    // an opaque value only the fixed shapes `OP X` and `X OP Y` are accepted,
+    // with OP a literal string operator, so every opaque word is an operand.
+    if sink.is_some() && seg[0].text != "echo" {
+        let lit = |w: &Word, ops: &[&str]| !w.quoted && !uses(w) && ops.contains(&w.text.as_str());
+        let mut args = &seg[1..];
+        if seg[0].text == "[" {
+            match args.split_last() {
+                Some((close, rest)) if !close.quoted && close.text == "]" => args = rest,
+                _ => return false,
+            }
+        }
+        // The shape is counted in written words, but `test` dispatches on the
+        // number of arguments bash hands it (POSIX `test`: the 0-4 argument
+        // rules; beyond four is unspecified). `test "$x" = $y` is three words
+        // and, with `y='a -o -v *'`, six arguments. Quoting alone does not
+        // fix the count either: `"$@"` and `"${a[@]}"` expand to any number
+        // of arguments, and `"${y@P}"` runs code while expanding.
+        //
+        // So operands are allowlisted, not screened. An operand is either
+        //  - a reference to an opaque name and nothing else: `$NAME` or
+        //    `${NAME}` inside quotes. `Word::quoted` is set by either quote
+        //    kind and adjacent quoted pieces join, so `'$x'` (the literal
+        //    text) and `"$x"''` land here too; both are one argument.
+        //  - a word with no `$` and no backtick. This branch leans on the
+        //    tokenizer: it refuses backslashes and `$'…'` outright and marks
+        //    unquoted globs and braces as `bare_expansion`. What is left can
+        //    still tilde-expand (`~`, `~/a`), which yields exactly one
+        //    argument and runs nothing.
+        // Everything else asks. The differential test in `tests.rs` runs
+        // each accepted form in a real bash and compares argument counts.
+        let one = |w: &Word| {
+            if w.bare_expansion {
+                return false;
+            }
+            if uses(w) {
+                return w.quoted && whole_ref(w);
+            }
+            !w.text.contains(['$', '`'])
+        };
+        let fixed_shape = match args {
+            [op, a] => lit(op, TEST_UNARY_OPS) && one(a),
+            [a, op, b] => lit(op, TEST_BINARY_OPS) && one(a) && one(b),
+            _ => false,
+        };
+        if !fixed_shape {
+            return false;
+        }
+    }
+    seg.iter().enumerate().all(|(i, w)| {
+        if w.text.contains('$') && var_ref(&w.text).is_none() {
+            return false;
+        }
+        !uses(w)
+            || (w.quoted && !w.bare_expansion && sink.is_some_and(|from| i >= from) && whole_ref(w))
+    })
+}
+
 /// Rewrite `segs` into simple commands, or `None` when the shape is refused.
-pub(super) fn expand(segs: Vec<Vec<Word>>) -> Option<Vec<Vec<Word>>> {
+///
+/// Also returns every name bound to an opaque value. The classifier cannot
+/// see what the shell INHERITS: a name already exported in the environment it
+/// starts with keeps that attribute across `x=$(…)`, so the value reaches
+/// every child. The runtime closes that by dropping these names from the
+/// child's environment ([`super::opaque_names`]).
+pub(super) fn expand(segs: Vec<Vec<Word>>) -> Option<(Vec<Vec<Word>>, HashSet<String>)> {
     let mut vars: HashMap<String, Vec<String>> = HashMap::new();
+    let mut opaque: HashSet<String> = HashSet::new();
+    let exported = exported_names(&segs);
     let mut body: Vec<Vec<Word>> = Vec::new();
     for seg in &segs {
         let s = strip_keywords(seg);
         if s.is_empty() {
             continue;
         }
-        if CLOSING_KEYWORDS.contains(&s[0].text.as_str()) && !s[0].quoted {
+        if STANDALONE_KEYWORDS.contains(&s[0].text.as_str()) && !s[0].quoted {
             if s.len() > 1 {
                 return None; // `done <file`, `fi x` — not a shape this pass models
             }
             continue;
         }
         if let Some((name, vals)) = binding(s) {
-            vars.entry(name).or_default().extend(vals);
+            if vals.iter().any(|v| v.contains(MARK)) {
+                // `x=a$(…)`: output glued to text word-splits into anything.
+                if !vals.iter().all(|v| !v.contains(MARK) || is_marker(v)) {
+                    return None;
+                }
+                // Output nobody saw must not land in the environment: no
+                // `export` on this line or any other, and no uppercase name
+                // (`for PATH in $(…)`).
+                if s[0].text == "export" || exported.contains(&name) || !is_name(&name, true) {
+                    return None;
+                }
+                opaque.insert(name);
+            } else {
+                vars.entry(name).or_default().extend(vals);
+            }
             continue;
         }
         body.push(s.to_vec());
+    }
+    // A name that was ever opaque stays opaque, whatever else it was bound to.
+    vars.retain(|n, _| !opaque.contains(n));
+    for seg in &body {
+        if seg.iter().any(|w| w.text.contains(MARK)) || !opaque_uses_ok(seg, &opaque) {
+            return None;
+        }
     }
 
     let mut out = Vec::new();
@@ -144,6 +316,7 @@ pub(super) fn expand(segs: Vec<Vec<Word>>) -> Option<Vec<Vec<Word>>> {
                                 c.push(Word {
                                     text: v.clone(),
                                     quoted: w.quoted,
+                                    bare_expansion: w.bare_expansion,
                                 });
                                 c
                             })
@@ -155,5 +328,5 @@ pub(super) fn expand(segs: Vec<Vec<Word>>) -> Option<Vec<Vec<Word>>> {
         }
         out.extend(combos);
     }
-    Some(out)
+    Some((out, opaque))
 }

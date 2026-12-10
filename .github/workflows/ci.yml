@@ -154,7 +154,7 @@ jobs:
         # macos-latest → macOS-26 image migration breaks the
         # system-configuration-sys / lance build scripts. macos-14 is retired
         # on 2026-11-02 and fails during scheduled brownouts before that.
-        os: [ubuntu-latest, macos-15, windows-latest]
+        os: [ubuntu-24.04, macos-15, windows-latest]   # ubuntu-latest (26.04) apt mirror can't locate libdbus-1-dev
     steps:
       - uses: actions/checkout@v6
       - name: Free disk space (Linux)
@@ -281,7 +281,18 @@ jobs:
               "https://github.com/ast-grep/ast-grep/releases/download/$AST_GREP_VERSION/app-$t.zip"
           fi
           echo "$sha  $zip" | $sum -c -
-          unzip -q -o "$zip" -d "$dir"
+          if [ "$RUNNER_OS" = Windows ]; then
+            # Not every windows-latest image ships `unzip` on the bash PATH
+            # (exit 127 on image 20261207.335.1). Expand-Archive is built
+            # into Windows PowerShell, so it does not depend on the image's
+            # optional tool set. Paths go through the environment so no
+            # quoting crosses the bash -> PowerShell boundary.
+            ZIP_W=$(cygpath -w "$zip") DIR_W=$(cygpath -w "$dir") \
+              powershell.exe -NoProfile -NonInteractive -Command \
+              '$ErrorActionPreference = "Stop"; Expand-Archive -LiteralPath $env:ZIP_W -DestinationPath $env:DIR_W -Force'
+          else
+            unzip -q -o "$zip" -d "$dir"
+          fi
           bin="$dir/$exe"
           "$bin" --version
           if [ "$RUNNER_OS" = Windows ]; then bin=$(cygpath -w "$bin"); fi
@@ -354,7 +365,7 @@ jobs:
     name: Clippy
     needs: changes
     if: github.event_name != 'pull_request' || needs.changes.outputs.code == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04   # ubuntu-latest (26.04) apt mirror can't locate libdbus-1-dev
     # Headroom, because 45 proved too tight to recover from — NOT because a
     # cold build costs 45 minutes (measured: a cold run takes ~11 min).
     # Three runs in a row were killed at the 45m mark with "No cache found"
@@ -657,7 +668,7 @@ jobs:
     name: Pause-point tests
     needs: changes
     if: github.event_name != 'pull_request' || needs.changes.outputs.code == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04   # ubuntu-latest (26.04) apt mirror can't locate libdbus-1-dev
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v6
