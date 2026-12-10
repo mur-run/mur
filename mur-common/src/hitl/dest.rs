@@ -168,6 +168,10 @@ pub struct Word {
     /// arguments. `quoted` alone cannot tell `"$x"` (one argument) from
     /// `$x''` (split and globbed), since both strip to the text `$x`.
     pub bare_expansion: bool,
+    /// A `~` stood outside every quote. Bash replaces it at the start of a
+    /// word and after `=` or `:` in an assignment-shaped one, so the written
+    /// text is not the value. Any position counts: over-reporting only asks.
+    pub bare_tilde: bool,
 }
 
 /// Unquoted bytes that let one written word become several arguments.
@@ -314,6 +318,7 @@ pub fn tokenize(line: &str) -> Option<Vec<Token>> {
     let mut cur = String::new();
     let mut cur_quoted = false;
     let mut cur_bare = false;
+    let mut cur_tilde = false;
     let mut have_cur = false;
     let b: Vec<char> = line.chars().collect();
     let mut i = 0usize;
@@ -325,11 +330,13 @@ pub fn tokenize(line: &str) -> Option<Vec<Token>> {
                     text: std::mem::take(&mut cur),
                     quoted: cur_quoted,
                     bare_expansion: cur_bare,
+                    bare_tilde: cur_tilde,
                 }));
                 #[allow(unused_assignments)]
                 {
                     cur_quoted = false;
                     cur_bare = false;
+                    cur_tilde = false;
                     have_cur = false;
                 }
             }
@@ -414,6 +421,7 @@ pub fn tokenize(line: &str) -> Option<Vec<Token>> {
             c => {
                 cur.push(c);
                 cur_bare |= BARE_EXPANSION_CHARS.contains(&c);
+                cur_tilde |= c == '~';
                 have_cur = true;
                 i += 1;
             }
@@ -479,6 +487,38 @@ const SSH_FLAGS_WITH_VALUE: &[&str] = &[
     "-o", "-p", "-i", "-l", "-F", "-c", "-m", "-b", "-D", "-L", "-R", "-W", "-J", "-Q", "-E", "-S",
 ];
 
+/// Conversion characters a `printf` format may use and still only print.
+/// An allowlist, not a denylist: `%n` assigns a variable, and any conversion
+/// not listed here (including `%(...)T` and ones a future shell adds) asks.
+const PRINTF_PRINT_CONVERSIONS: &[char] = &[
+    'd', 'i', 'o', 'u', 'x', 'X', 'f', 'F', 'e', 'E', 'g', 'G', 'a', 'A', 'c', 's', 'b', 'q', '%',
+];
+
+/// Could a `printf` format do anything besides print? Walks it the way
+/// `printf` does: flags / width / precision / length sit between `%` and the
+/// conversion character, which must be in [`PRINTF_PRINT_CONVERSIONS`]
+/// (`%%` is a literal). A dangling `%` or unknown conversion counts as a write.
+fn printf_format_writes(fmt: &str) -> bool {
+    let mut chars = fmt.chars();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            continue;
+        }
+        let conv = chars.by_ref().find(|c| {
+            !matches!(
+                c,
+                '-' | '+' | ' ' | '#' | '0'
+                    ..='9' | '.' | '*' | '\'' | 'h' | 'l' | 'L' | 'j' | 'z' | 't'
+            )
+        });
+        match conv {
+            Some(c) if PRINTF_PRINT_CONVERSIONS.contains(&c) => {}
+            _ => return true,
+        }
+    }
+    false
+}
+
 /// Is this one simple command a read, ignoring where it runs?
 pub fn segment_is_readonly(seg: &[Word]) -> bool {
     let Some(head) = seg.first() else {
@@ -494,6 +534,26 @@ pub fn segment_is_readonly(seg: &[Word]) -> bool {
         "awk" | "gawk" | "mawk" => !AWK_WRITE_MARKERS.iter().any(|m| whole.contains(m)),
         // `cd` moves the cursor, it does not touch bytes.
         "cd" => true,
+        // `printf` prints, but `-v NAME` assigns a shell variable, `%n`
+        // stores a byte count into the variable its argument names, and a
+        // non-literal format is a value steering the output: require a
+        // literal, flag-free format string with no `%n` directive. The
+        // shell rewrites words before `printf` sees them: a bare glob can
+        // turn into a file named `%n` or `-v`, and `${x:=v}` assigns while
+        // expanding. So the format must not expand at all, and an operand
+        // may only reference a plain name (`$x`, `${x}`), nothing fancier.
+        // An unquoted `~` becomes `$HOME`, which may itself be `%n`; bash
+        // expands it mid-word too when the word looks like `a=~`.
+        "printf" => seg.get(1).is_some_and(|f| {
+            !f.bare_expansion
+                && !f.bare_tilde
+                && !f.text.starts_with('-')
+                && !f.text.contains('$')
+                && !printf_format_writes(&f.text)
+                && seg[2..]
+                    .iter()
+                    .all(|w| !w.text.contains('$') || shell_flow::var_ref(&w.text).is_some())
+        }),
         other => {
             if EXTRA_READONLY_HEADS.contains(&other) {
                 return true;
@@ -704,5 +764,7 @@ fn heredoc_for(word: &str, docs: &[Heredoc]) -> Option<Option<String>> {
     Some(None)
 }
 
+#[cfg(test)]
+mod printf_tests;
 #[cfg(test)]
 mod tests;
