@@ -42,6 +42,8 @@ pub const SCOPE_AGENT: &str = "agent";
 /// `effort/set` `level` that drops the caller's session effort. Not `null`:
 /// a runtime that predates sessions ignores [`SESSION_PARAM`] and reads a
 /// null level as "clear the whole agent's effort". This word is no effort
-/// level, so such a runtime rejects it instead — whichever runtime the clear
-/// ends up reaching, it can never widen to every window.
+/// level, so such a runtime rejects it instead — whichever runtime a
+/// `--clear` ends up reaching, that dial can never widen to every window.
+/// (A turn's resend of a window with no effort still sends a null level;
+/// this constant covers the typed clear only.)
 pub const CLEAR_LEVEL: &str = "default";
