@@ -74,7 +74,7 @@ fn visible_value(v: &str) -> bool {
 }
 
 /// `$NAME` or `${NAME}` → `NAME`.
-fn var_ref(w: &str) -> Option<&str> {
+pub(super) fn var_ref(w: &str) -> Option<&str> {
     let inner = w.strip_prefix('$')?;
     let name = inner
         .strip_prefix('{')

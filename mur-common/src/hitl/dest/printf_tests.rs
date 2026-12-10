@@ -93,3 +93,40 @@ fn accepted_printf_formats_have_no_side_effect_in_real_bash() {
         "`%q%n` did not assign; fired: {fired:?}"
     );
 }
+
+/// Review round 4: the shell rewrites words before `printf` sees them. A
+/// bare glob can become `%n` or `-v` from a file name, and `${x:=v}` assigns
+/// while expanding, whatever the format. None of these may be a read.
+#[test]
+fn printf_words_the_shell_rewrites_are_not_reads() {
+    for cmd in [
+        "printf * x",
+        "printf %* x",
+        "printf ? x",
+        "printf [%]n x",
+        "printf {%n,} x",
+        "printf '%s' \"${x:=changed}\"",
+        "printf '%s' \"${x=changed}\"",
+        "printf '%s' ${x:=changed}",
+        "printf '%s' \"${x:-a}\"",
+    ] {
+        assert_eq!(scope(cmd), None, "{cmd} must ask");
+    }
+}
+
+/// The glob attack is real: in a directory holding a file named `%n`,
+/// `printf * x` assigns `x`.
+#[test]
+fn bare_glob_format_assigns_in_real_bash() {
+    if !bash_ok() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("%n"), b"").unwrap();
+    let out = Command::new("bash")
+        .current_dir(dir.path())
+        .args(["-c", "x=; printf * x >/dev/null; printf %s \"$x\""])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "0");
+}

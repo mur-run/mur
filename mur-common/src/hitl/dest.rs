@@ -529,9 +529,19 @@ pub fn segment_is_readonly(seg: &[Word]) -> bool {
         // `printf` prints, but `-v NAME` assigns a shell variable, `%n`
         // stores a byte count into the variable its argument names, and a
         // non-literal format is a value steering the output: require a
-        // literal, flag-free format string with no `%n` directive.
+        // literal, flag-free format string with no `%n` directive. The
+        // shell rewrites words before `printf` sees them: a bare glob can
+        // turn into a file named `%n` or `-v`, and `${x:=v}` assigns while
+        // expanding. So the format must not expand at all, and an operand
+        // may only reference a plain name (`$x`, `${x}`), nothing fancier.
         "printf" => seg.get(1).is_some_and(|f| {
-            !f.text.starts_with('-') && !f.text.contains('$') && !printf_format_writes(&f.text)
+            !f.bare_expansion
+                && !f.text.starts_with('-')
+                && !f.text.contains('$')
+                && !printf_format_writes(&f.text)
+                && seg[2..]
+                    .iter()
+                    .all(|w| !w.text.contains('$') || shell_flow::var_ref(&w.text).is_some())
         }),
         other => {
             if EXTRA_READONLY_HEADS.contains(&other) {
