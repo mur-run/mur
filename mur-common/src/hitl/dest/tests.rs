@@ -607,3 +607,96 @@ fn every_accepted_test_shape_is_the_argument_count_bash_runs() {
         assert_eq!(got.len(), want.len(), "output {out:?}: a line did not run");
     }
 }
+
+/// Shapes where bash reads an opaque value as arithmetic, so a value of
+/// `a[$(cmd)]` runs `cmd`. Some of them only exist in newer bash: `test -v`
+/// arrived in 4.2, and macOS ships 3.2, so the refusal was inferred, never
+/// observed. [`opaque_arithmetic_reads_run_code_in_real_bash`] runs them.
+const ARITH_PROBES: &[&str] = &[
+    r#"x=$(cat f); echo "${y[x]}""#,
+    r#"x=$(cat f); echo "${y:x}""#,
+    r#"x=$(cat f); echo "$[x]""#,
+    r#"x=$(cat f); test -v "$x""#,
+    r#"x=$(cat f); [ -v "$x" ]"#,
+    r#"x=$(cat f); test -v 'arr[x]'"#,
+    r#"x=$(cat f); [ -v 'arr[x]' ]"#,
+    r#"x=$(cat f); [ "$x" -eq 1 ]"#,
+    r#"x=$(cat f); [ 1 -lt "$x" ]"#,
+];
+
+/// Accepted lines with an opaque value: these must never run it.
+const ARITH_SAFE: &[&str] = &[
+    r#"x=$(cat f); echo "$x"; [ -n "$x" ] && test "$x" = 1"#,
+    r#"x=$(cat f); [ "$x" != 1 ] || test -z "$x" || [ a = "$x" ]"#,
+    r#"x=$(cat f); test "$x" = 'a -o -v *' || [ "${x}" != "-v" ]"#,
+];
+
+/// The differential half of the arithmetic rule: run every probe in the
+/// `bash` on PATH with the substitution printing `a[$(touch SENTINEL)]`, and
+/// record which ones actually run it. Anything that fires must be refused;
+/// every accepted line must not fire. On bash >= 4.2 (CI's ubuntu) `test -v`
+/// on an array element is required to fire, so the refusal is observed to
+/// be load-bearing there rather than inferred.
+#[test]
+fn opaque_arithmetic_reads_run_code_in_real_bash() {
+    use std::process::Command;
+    let version = Command::new("bash")
+        .args(["-c", "echo ${BASH_VERSINFO[0]}.${BASH_VERSINFO[1]}"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| {
+            let s = String::from_utf8_lossy(&o.stdout).trim().to_owned();
+            let (maj, min) = s.split_once('.')?;
+            Some((maj.parse::<u32>().ok()?, min.parse::<u32>().ok()?))
+        });
+    let Some(version) = version else {
+        // Same CI rule as the argument-count differential above.
+        assert!(
+            cfg!(windows) || std::env::var_os("CI").is_none(),
+            "bash is required for the arithmetic differential on CI"
+        );
+        eprintln!("skipped: no usable bash, the arithmetic differential did not run");
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("mur-arith-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let sentinel = dir.join("fired");
+    // Relative: the sentinel path never has to survive arithmetic quoting.
+    let hostile = "a[$(touch fired)]";
+    let prelude = "cat() { printf '%s' \"$H\"; }; y=(1 2); arr=(1)";
+    let fires = |cmd: &str| {
+        let _ = std::fs::remove_file(&sentinel);
+        let _ = Command::new("bash")
+            .args(["-c", &format!("{prelude}\n{cmd}\n")])
+            .current_dir(&dir)
+            .env("H", hostile)
+            .output()
+            .expect("bash runs");
+        sentinel.exists()
+    };
+    let mut fired = Vec::new();
+    for cmd in ARITH_PROBES {
+        assert_eq!(scope(cmd), None, "must still ask: {cmd}");
+        if fires(cmd) {
+            fired.push(*cmd);
+        }
+    }
+    for cmd in ARITH_SAFE {
+        assert_eq!(scope(cmd).as_deref(), Some("local:ro"), "must prove: {cmd}");
+        assert!(!fires(cmd), "an accepted line ran the opaque value: {cmd}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    eprintln!(
+        "bash {}.{} ran the value in: {fired:#?}",
+        version.0, version.1
+    );
+    // Not vacuous on any bash: the parameter-expansion forms fire on 3.2 too.
+    assert!(fired.contains(&ARITH_PROBES[0]), "fired: {fired:?}");
+    if version >= (4, 2) {
+        assert!(
+            fired.contains(&r#"x=$(cat f); test -v 'arr[x]'"#),
+            "bash {version:?}: `test -v` on an array element did not run the value; fired: {fired:?}"
+        );
+    }
+}

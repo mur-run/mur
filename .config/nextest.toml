@@ -76,3 +76,10 @@ mcp-serial = { max-threads = 1 }
 [[profile.default.overrides]]
 filter = 'package(mur-mcp-server)'
 test-group = 'mcp-serial'
+
+# Show this test's stderr even when it passes: it prints the bash version and
+# which arithmetic probes ran the injected command, so the CI log is the
+# evidence that the bash >= 4.2 `test -v` branch actually executed (#2802).
+[[profile.ci.overrides]]
+filter = "test(opaque_arithmetic_reads_run_code_in_real_bash)"
+success-output = "immediate"
