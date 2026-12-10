@@ -192,9 +192,11 @@ fn bold_rows(buf: &ratatui::buffer::Buffer) -> Vec<String> {
 }
 
 /// While a reply streams, a line far enough above its tail has spilled: the
-/// band keeps at most its own height plus the Setext hold, so a line two
-/// bands up that is not in scrollback means the spill stalled there (#2761
-/// review 7, #2775 review).
+/// band keeps its own height plus the Setext hold, and a whole block held
+/// back (a table waiting for its end, an HTML block) can fill one more band,
+/// so a line two bands up that is not in scrollback means the spill stalled
+/// there (#2761 review 7, #2775 review). One band is too tight: `dense`,
+/// `spaced`, `pipeless` and `setext_html` legitimately lag past it at vh 4.
 fn assert_spilling(r: &Run, fed: &str, vh: u16, what: &str) {
     let lines: Vec<&str> = fed.lines().collect();
     let spilled = lines
@@ -269,6 +271,9 @@ fn check(text: &str, deltas: &[&str], vh: u16, what: &str) {
         );
     }
     let mut styled = underlined(text);
+    // Heading lines `underlined` cannot see: `First S00` is the first line of
+    // a two-line heading, and `| Hd S00 |` / `Lead S01` / `Trail S02` sit
+    // above `|---|` or carry VT/FF that the plain line split keeps.
     if text.contains("First S00") || text.contains("| Hd S00") {
         styled.extend(["S00", "S01", "S02"].map(String::from));
     }
@@ -284,6 +289,18 @@ fn check(text: &str, deltas: &[&str], vh: u16, what: &str) {
                 ctx()
             );
         }
+    }
+    // HTML text renders as text: an ATX line inside an HTML block is no heading.
+    if text.contains("# Not a heading") {
+        let bold = [r.term.backend().scrollback(), r.term.backend().buffer()]
+            .into_iter()
+            .flat_map(bold_rows)
+            .collect::<Vec<_>>();
+        assert!(
+            !bold.iter().any(|l| l.contains("Not a heading")),
+            "HTML text styled as a heading: {}",
+            ctx()
+        );
     }
     for m in markers(text) {
         assert_eq!(
