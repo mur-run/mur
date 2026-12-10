@@ -105,6 +105,14 @@ fn binding(seg: &[Word]) -> Option<(String, Vec<String>)> {
         if name.quoted || !is_name(&name.text, false) || seg.get(2)?.text != "in" {
             return None;
         }
+        // The written text stands in for the value only when bash passes it
+        // through unchanged: a glob, brace or tilde becomes something else.
+        if seg[3..]
+            .iter()
+            .any(|w| w.bare_expansion || w.text.starts_with('~'))
+        {
+            return None;
+        }
         let vals: Vec<String> = seg[3..].iter().map(|w| w.text.clone()).collect();
         return vals
             .iter()

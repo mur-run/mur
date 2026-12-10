@@ -174,3 +174,50 @@ fn bare_glob_format_assigns_in_real_bash() {
         .unwrap();
     assert_eq!(String::from_utf8_lossy(&out.stdout), "0");
 }
+
+/// Review round 5: tilde expansion and a `for` loop over a glob both hand
+/// `printf` a format the classifier never sees as text.
+const PRINTF_ROUND5: &[&str] = &[
+    "printf ~ x",
+    "printf ~/ x",
+    "printf ~root x",
+    "for v in a*; do printf \"$v\" y; done",
+    "for v in ~; do printf \"$v\" y; done",
+    "for v in {a,%n}; do printf \"$v\" y; done",
+];
+
+#[test]
+fn printf_format_from_tilde_or_loop_glob_is_not_a_read() {
+    for cmd in PRINTF_ROUND5 {
+        assert_eq!(scope(cmd), None, "{cmd} must ask");
+    }
+}
+
+/// Both round-5 attacks really assign in bash, and `${x:=v}` assigns when
+/// `x` starts unset (the earlier fixture pre-set it, so `:=` never fired).
+#[test]
+fn tilde_loop_and_unset_default_assign_in_real_bash() {
+    if !bash_ok() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a%n"), b"").unwrap();
+    let run = |script: &str| {
+        let out = Command::new("bash")
+            .current_dir(dir.path())
+            .env("HOME", "%n")
+            .args(["-c", script])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    assert_eq!(run("x=; printf ~ x >/dev/null; printf %s \"$x\""), "0");
+    assert_eq!(
+        run("y=; for v in a*; do printf \"$v\" y; done >/dev/null; printf %s \"$y\""),
+        "1"
+    );
+    assert_eq!(
+        run("unset x; printf '%s' \"${x:=changed}\" >/dev/null; printf %s \"$x\""),
+        "changed"
+    );
+}

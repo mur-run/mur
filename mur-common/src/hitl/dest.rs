@@ -534,8 +534,10 @@ pub fn segment_is_readonly(seg: &[Word]) -> bool {
         // turn into a file named `%n` or `-v`, and `${x:=v}` assigns while
         // expanding. So the format must not expand at all, and an operand
         // may only reference a plain name (`$x`, `${x}`), nothing fancier.
+        // A leading `~` becomes `$HOME`, which may itself be `%n`.
         "printf" => seg.get(1).is_some_and(|f| {
             !f.bare_expansion
+                && !f.text.starts_with('~')
                 && !f.text.starts_with('-')
                 && !f.text.contains('$')
                 && !printf_format_writes(&f.text)
