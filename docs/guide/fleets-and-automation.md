@@ -67,7 +67,9 @@
   ([#1783](https://github.com/mur-run/mur/issues/1783)).
 - **Loop settings that can't quietly mean something else** — a fleet loop ends
   when its job queue drains, when a member emits an agreed marker on a line of
-  its own, or when the router judges it done. `mur fleet set-loop` refuses a
+  its own, or when the router judges it done. A marker-mode synthesis shorter
+  than `loop.min_synthesis_chars` (default 200; `0` disables) does not count,
+  so a run that only produced a preamble keeps going. `mur fleet set-loop` refuses a
   value that would be silently reinterpreted: a calendar date is not a deadline,
   a cron expression that can never fire is not a schedule. `mur fleet stop`
   still ends everything, and ends it now: member turns in flight are
