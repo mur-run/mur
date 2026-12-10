@@ -329,6 +329,23 @@ pub(super) fn stable_raw_end(text: &str, end: usize) -> usize {
     if decided_prose { end } else { start }
 }
 
+/// Whether `at` (a line start) falls inside an HTML block that opened above
+/// it. A tail cut there no longer knows it is HTML: rendered on its own,
+/// `text` / `===` inside the block would come out a heading.
+pub(super) fn in_html_block(text: &str, at: usize) -> bool {
+    let mut fence = FenceState::default();
+    let mut html = HtmlBlock::default();
+    let mut in_para = false;
+    let mut open = false;
+    for line in text[..at.min(text.len())].split_inclusive('\n') {
+        let held = html.holds(line, &mut fence);
+        let fenced = held || fence.step(line) || fence.inside() || html.opens(line, in_para);
+        open = html.is_open();
+        in_para = !fenced && !is_blank_row(line) && !is_atx_heading(line);
+    }
+    open
+}
+
 /// Whether `rest` opens with a confirmed table, and that table's span.
 pub(super) fn leading_table(rest: &str) -> Option<TableSpan> {
     table_spans(rest).into_iter().find(|t| t.start == 0)

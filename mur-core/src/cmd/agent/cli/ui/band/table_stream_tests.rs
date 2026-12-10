@@ -104,22 +104,30 @@ fn pipeless_prose() -> String {
 
 /// Review on #2775: the HTML-block cases of #2761 review 7 in the streaming
 /// matrix. Inside a `<div>` block a thematic break, an ATX heading, pipe
-/// rows and a `- - -` are HTML text; the block ends at the blank line and
-/// headings resume. A one-line comment ends on its own line. The block's
-/// lines carry no marker: the renderer draws nothing for HTML, so they show
-/// only where they were committed raw.
+/// rows, a `- - -` and a text line over `===` are HTML text ([`HTML_TEXT`]);
+/// the block ends at the blank line and headings resume. A one-line comment
+/// ends on its own line. The block's lines carry no marker: the renderer
+/// draws nothing for HTML, so they show only where they were committed raw.
+/// The block's own `===` is three long on purpose: raw, it is HTML text and
+/// may show, and `check` looks for the nine-long runs of the real headings.
 fn setext_html() -> String {
     let mut s = String::new();
     for i in 0..4 {
         s.push_str(&format!("Para P{i:02} line.\n"));
     }
-    s.push_str(
-        "<div>\n***\n# Not a heading\n| x | y |\n|---|---|\n- - -\n\nTitle S00\n=========\n",
-    );
+    let [atx, title] = HTML_TEXT;
+    s.push_str(&format!(
+        "<div>\n***\n# {atx}\n| x | y |\n|---|---|\n- - -\n{title}\n===\n\n"
+    ));
+    s.push_str("Title S00\n=========\n");
     for i in 0..4 {
         s.push_str(&format!("Body B{i:02} line.\n"));
     }
-    s.push_str("<!-- c -->\nOther S01\n---------\nTail Z00 line.\n");
+    s.push_str("<!-- c -->\nOther S01\n---------\n");
+    // Enough text below the last heading that it spills while streaming.
+    for i in 0..9 {
+        s.push_str(&format!("Tail Z{i:02} line.\n"));
+    }
     s
 }
 
@@ -146,6 +154,10 @@ fn setext_ws() -> String {
     s
 }
 
+/// Lines of [`setext_html`]'s `<div>` block that would be headings outside
+/// it. To the renderer they are HTML text, so nothing may style them as one.
+const HTML_TEXT: [&str; 2] = ["Not a heading", "Not a title"];
+
 /// The 24-column rule the renderer draws for a thematic break.
 const RULE: &str = "────────────────────────";
 
@@ -165,6 +177,11 @@ fn markers(text: &str) -> Vec<String> {
 /// paragraph spilled, that line is always held, so it must render as a
 /// heading. (A thematic-break-shaped `---` is one too: below paragraph text
 /// the renderer reads it as an underline.)
+///
+/// It reads shapes, not blocks: it does not check that the line above is
+/// paragraph text, so it is only right for corpora whose every `===`/`---`
+/// run closes a paragraph. Underlines inside an HTML block sit below
+/// [`HTML_TEXT`] lines, which carry no marker and are checked the other way.
 fn underlined(text: &str) -> Vec<String> {
     let lines: Vec<&str> = text.lines().collect();
     lines
@@ -194,10 +211,14 @@ fn bold_rows(buf: &ratatui::buffer::Buffer) -> Vec<String> {
 /// While a reply streams, a line far enough above its tail has spilled: the
 /// band keeps its own height plus the Setext hold, and a whole block held
 /// back (a table waiting for its end, an HTML block) can fill one more band,
-/// so a line two bands up that is not in scrollback means the spill stalled
+/// so a line two bands up that was never committed means the spill stalled
 /// there (#2761 review 7, #2775 review). One band is too tight: `dense`,
 /// `spaced`, `pipeless` and `setext_html` legitimately lag past it at vh 4.
-fn assert_spilling(r: &Run, fed: &str, vh: u16, what: &str) {
+///
+/// Committed rows are scrollback AND the screen rows above the viewport: the
+/// terminal is taller than the viewport, so the newest rows `insert_before`
+/// wrote are still on screen there.
+fn assert_spilling(r: &mut Run, fed: &str, vh: u16, what: &str) {
     let lines: Vec<&str> = fed.lines().collect();
     let spilled = lines
         .len()
@@ -205,11 +226,30 @@ fn assert_spilling(r: &Run, fed: &str, vh: u16, what: &str) {
     if spilled == 0 {
         return;
     }
-    let sb = r.scrollback().join("\n");
+    let viewport_top = usize::from(r.term.get_frame().area().y);
+    let mut committed = r.scrollback();
+    committed.extend(r.screen().into_iter().take(viewport_top));
+    let sb = committed.join("\n");
     for m in lines[..spilled].iter().flat_map(|l| markers(l)) {
         assert!(
             sb.contains(m.as_str()),
             "{m} stalled in the band: {what} vh={vh}:\n{sb}"
+        );
+    }
+}
+
+/// No frame may style HTML-block text as a heading, not even one that a
+/// later frame repaints — checking only the settled screen would miss it.
+fn assert_no_html_heading(r: &Run, what: &str, vh: u16) {
+    let bold = [r.term.backend().scrollback(), r.term.backend().buffer()]
+        .into_iter()
+        .flat_map(bold_rows)
+        .collect::<Vec<_>>();
+    for t in HTML_TEXT {
+        assert!(
+            !bold.iter().any(|l| l.contains(t)),
+            "HTML text {t:?} styled as a heading mid-stream: {what} vh={vh}:\n{}",
+            bold.join("\n")
         );
     }
 }
@@ -222,8 +262,9 @@ fn check(text: &str, deltas: &[&str], vh: u16, what: &str) {
         r.app.append_delta(d, false);
         r.tick();
         fed += d.len();
+        assert_no_html_heading(&r, what, vh);
         if d.ends_with('\n') {
-            assert_spilling(&r, &text[..fed], vh, what);
+            assert_spilling(&mut r, &text[..fed], vh, what);
         }
     }
     r.app.finish_agent_turn(text.to_string(), None);
@@ -277,28 +318,21 @@ fn check(text: &str, deltas: &[&str], vh: u16, what: &str) {
     if text.contains("First S00") || text.contains("| Hd S00") {
         styled.extend(["S00", "S01", "S02"].map(String::from));
     }
-    if !styled.is_empty() {
-        let bold = [r.term.backend().scrollback(), r.term.backend().buffer()]
-            .into_iter()
-            .flat_map(bold_rows)
-            .collect::<Vec<_>>();
-        for m in &styled {
-            assert!(
-                bold.iter().any(|l| l.contains(m.as_str())),
-                "heading line {m} not styled: {}",
-                ctx()
-            );
-        }
-    }
-    // HTML text renders as text: an ATX line inside an HTML block is no heading.
-    if text.contains("# Not a heading") {
-        let bold = [r.term.backend().scrollback(), r.term.backend().buffer()]
-            .into_iter()
-            .flat_map(bold_rows)
-            .collect::<Vec<_>>();
+    let bold = [r.term.backend().scrollback(), r.term.backend().buffer()]
+        .into_iter()
+        .flat_map(bold_rows)
+        .collect::<Vec<_>>();
+    for m in &styled {
         assert!(
-            !bold.iter().any(|l| l.contains("Not a heading")),
-            "HTML text styled as a heading: {}",
+            bold.iter().any(|l| l.contains(m.as_str())),
+            "heading line {m} not styled: {}",
+            ctx()
+        );
+    }
+    for t in HTML_TEXT {
+        assert!(
+            !bold.iter().any(|l| l.contains(t)),
+            "HTML text {t:?} styled as a heading: {}",
             ctx()
         );
     }

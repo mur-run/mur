@@ -217,6 +217,11 @@ fn html_opens(line: &str, in_para: bool) -> Option<Option<Html>> {
 pub(super) struct HtmlBlock(Option<Html>);
 
 impl HtmlBlock {
+    /// Whether a block is open after the lines seen so far.
+    pub(super) fn is_open(&self) -> bool {
+        self.0.is_some()
+    }
+
     /// Whether `line` is text of the block already open, ending it when it
     /// is the last line; a type-7 block yields to a fence as in `classify`.
     pub(super) fn holds(&mut self, line: &str, fence: &mut FenceState) -> bool {
@@ -472,9 +477,20 @@ pub(super) fn cuts(text: &str) -> impl Iterator<Item = usize> {
         .flat_map(|h| [h.start, h.end])
 }
 
-/// Whether `rest` opens with a Setext heading, and that heading.
-pub(super) fn leading(rest: &str) -> Option<Setext> {
-    headings(rest).into_iter().find(|h| h.start == 0)
+/// The Setext heading of `text` that opens at `at`, offsets relative to
+/// `at`. Classified over the whole of `text`, not the tail from `at`: a tail
+/// cut inside an HTML block no longer knows it is in one, and its
+/// `text` / `===` would read as a heading the renderer never draws.
+pub(super) fn leading(text: &str, at: usize) -> Option<Setext> {
+    headings(text)
+        .into_iter()
+        .find(|h| h.start == at)
+        .map(|h| Setext {
+            start: 0,
+            underline: h.underline - at,
+            end: h.end - at,
+            complete: h.complete,
+        })
 }
 
 /// Whether `at` is a clean commit point because of a complete Setext

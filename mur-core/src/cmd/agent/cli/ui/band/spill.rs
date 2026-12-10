@@ -208,7 +208,8 @@ pub fn flush_finished<B: Backend>(
         // A complete Setext heading goes up whole and rendered, like a closed
         // table: a raw commit never carries one (`setext::raw_end`), so this
         // is the only way it leaves the band (#2749).
-        if !raw && let Some(h) = super::super::setext::leading(rest).filter(|h| h.complete) {
+        if !raw && let Some(h) = super::super::setext::leading(&m.text, skip).filter(|h| h.complete)
+        {
             let lines = spill_head(app, m, skip, theme, &rest[..h.end], width);
             emit(terminal, lines, pad, width)?;
             skip += h.end;
