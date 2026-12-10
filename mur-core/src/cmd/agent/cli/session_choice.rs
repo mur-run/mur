@@ -541,7 +541,7 @@ mod tests {
     }
 
     #[test]
-    fn clear_params_carry_null_and_the_session_id() {
+    fn clear_params_carry_each_halfs_clear_value_and_the_session_id() {
         let c = SessionChoice::default();
         assert_eq!(
             c.clear_model_params(),

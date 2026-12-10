@@ -65,7 +65,8 @@ pub(super) enum Plan {
     AlreadyDefault,
     /// The running runtime (if any) holds nothing for this window.
     LocalOnly,
-    /// Send the session-tagged null to the runtime running as this start.
+    /// Send the session-tagged clear request (`model_ref: null` for a model,
+    /// the clear word for an effort) to the runtime running as this start.
     Dial,
     /// Sending would risk clearing every window's effort.
     RefuseUnscoped,
