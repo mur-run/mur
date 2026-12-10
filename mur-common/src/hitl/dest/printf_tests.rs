@@ -1,6 +1,7 @@
 //! Differential tests for the `printf` read rule: the allowlist is only as
 //! good as its agreement with the real shell, so every accepted format is
-//! run in `bash` and must leave variables and the working directory alone.
+//! run in `bash` and must exit 0 and leave every shell variable, the cwd and the
+//! working directory's contents alone.
 
 use super::*;
 use std::process::Command;
@@ -39,23 +40,61 @@ fn bash_ok() -> bool {
         .is_ok_and(|o| o.status.success())
 }
 
-/// Run `cmd` with `x` and `y` preset; report whether either changed or a
-/// file appeared in a fresh directory.
-fn side_effect(dir: &std::path::Path, cmd: &str) -> bool {
+/// Shell variables that change on their own between two snapshots, plus the
+/// harness's own locals. Everything else must be byte-identical. bash 3.2
+/// prints some entries without a `declare` prefix, so both forms are matched.
+const VOLATILE: &str = "_|BASH_[A-Z_]+|BASHPID|PIPESTATUS|RANDOM|SRANDOM|SECONDS|LINENO|EPOCH[A-Z]*|FUNCNAME|MUR_[A-Z0-9]+";
+
+/// What running one line did, observed from inside the same bash process.
+struct Effect {
+    /// Any non-volatile shell variable changed (not just `x`/`y`).
+    vars_changed: bool,
+    /// `pwd -P` differs after the line.
+    moved: bool,
+    /// The fresh working directory is no longer empty.
+    wrote: bool,
+    /// Exit status of the line itself.
+    status: i32,
+}
+
+impl Effect {
+    fn any(&self) -> bool {
+        self.vars_changed || self.moved || self.wrote
+    }
+}
+
+/// Run `cmd` in a fresh directory with `x` and `y` preset, snapshotting every
+/// shell variable and the physical cwd before and after.
+fn side_effect(dir: &std::path::Path, cmd: &str) -> Effect {
     let _ = std::fs::remove_dir_all(dir);
     std::fs::create_dir_all(dir).unwrap();
+    let snap = format!("declare -p | grep -vE '^(declare -[^ ]* )?({VOLATILE})='");
+    let script = format!(
+        "x=keep; y=keep\nMUR_B=$({snap}); MUR_D=$(pwd -P)\n{cmd}\nMUR_RC=$?\n\
+         MUR_A=$({snap}); echo\n\
+         echo \"@@rc=$MUR_RC\"\n\
+         [ \"$MUR_B\" = \"$MUR_A\" ] && echo @@vars=same || echo @@vars=changed\n\
+         [ \"$MUR_D\" = \"$(pwd -P)\" ] && echo @@pwd=same || echo @@pwd=moved\n"
+    );
     let run = Command::new("bash")
-        .args([
-            "-c",
-            &format!("x=keep; y=keep\n{cmd}\necho; echo \"$x/$y\"\n"),
-        ])
+        .args(["-c", &script])
         .current_dir(dir)
         .output()
         .expect("bash runs");
     let out = String::from_utf8_lossy(&run.stdout);
-    let vars_changed = out.lines().last() != Some("keep/keep");
-    let wrote = std::fs::read_dir(dir).unwrap().next().is_some();
-    vars_changed || wrote
+    let tag = |k: &str| {
+        out.lines()
+            .rev()
+            .find_map(|l| l.strip_prefix(k))
+            .unwrap_or_else(|| panic!("harness lost {k} for {cmd}: {out}"))
+            .to_string()
+    };
+    Effect {
+        vars_changed: tag("@@vars=") != "same",
+        moved: tag("@@pwd=") != "same",
+        wrote: std::fs::read_dir(dir).unwrap().next().is_some(),
+        status: tag("@@rc=").parse().expect("numeric status"),
+    }
 }
 
 #[test]
@@ -71,15 +110,20 @@ fn accepted_printf_formats_have_no_side_effect_in_real_bash() {
     let dir = std::env::temp_dir().join(format!("mur-printf-{}", std::process::id()));
     for cmd in PRINTF_SAFE {
         assert_eq!(scope(cmd).as_deref(), Some("local:ro"), "must prove: {cmd}");
+        let e = side_effect(&dir, cmd);
         assert!(
-            !side_effect(&dir, cmd),
-            "an accepted printf had a side effect: {cmd}"
+            !e.vars_changed && !e.moved && !e.wrote,
+            "an accepted printf had a side effect: {cmd} (vars={}, pwd={}, files={})",
+            e.vars_changed,
+            e.moved,
+            e.wrote
         );
+        assert_eq!(e.status, 0, "an accepted printf failed in bash: {cmd}");
     }
     let mut fired = Vec::new();
     for cmd in PRINTF_WRITES {
         assert_ne!(scope(cmd).as_deref(), Some("local:ro"), "must ask: {cmd}");
-        if side_effect(&dir, cmd) {
+        if side_effect(&dir, cmd).any() {
             fired.push(*cmd);
         }
     }
