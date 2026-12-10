@@ -668,7 +668,7 @@ jobs:
     name: Pause-point tests
     needs: changes
     if: github.event_name != 'pull_request' || needs.changes.outputs.code == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04   # ubuntu-latest (26.04) apt mirror can't locate libdbus-1-dev
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v6
