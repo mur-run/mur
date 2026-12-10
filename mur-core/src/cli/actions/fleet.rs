@@ -173,6 +173,10 @@ pub enum FleetAction {
         /// (stop when nothing is queued), or leave unset for router judgment
         #[arg(long)]
         done_when: Option<String>,
+        /// Fewest characters a marker-mode final report needs before the run
+        /// may converge (default 200; 0 turns the check off)
+        #[arg(long)]
+        min_synthesis_chars: Option<usize>,
     },
     /// Show or edit this fleet's limits: block (alias of `mur limits <name>`)
     Limits {

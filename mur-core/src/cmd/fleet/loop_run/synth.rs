@@ -6,6 +6,33 @@ pub(super) fn build_synthesis_prompt(goal: &str, marker: &str, evidence: &str) -
     )
 }
 
+/// Default for the fewest characters a router reply needs to count as a
+/// report, used when the fleet sets no `loop.min_synthesis_chars`. Below it the
+/// reply is a preamble ("let me read a few sources first") or nothing at all,
+/// and stamping the convergence marker on it ends the run with an empty answer.
+pub(super) const DEFAULT_MIN_SYNTHESIS_CHARS: usize = 200;
+
+/// The threshold for `fleet`: its `loop.min_synthesis_chars`, else the default.
+/// `0` disables the check.
+pub(super) fn min_synthesis_chars(fleet: &mur_common::fleet::Fleet) -> usize {
+    fleet
+        .loop_cfg
+        .as_ref()
+        .and_then(|l| l.min_synthesis_chars)
+        .unwrap_or(DEFAULT_MIN_SYNTHESIS_CHARS)
+}
+
+/// Whether `reply` carries enough text to be a final answer, ignoring a
+/// trailing marker line the router may have emitted on its own.
+pub(super) fn is_substantive(reply: &str, marker: &str, min_chars: usize) -> bool {
+    let body: String = reply
+        .lines()
+        .filter(|line| line.trim() != marker)
+        .collect::<Vec<_>>()
+        .join("\n");
+    body.trim().chars().count() >= min_chars
+}
+
 pub(super) fn finalize_synthesis(reply: &str, marker: &str) -> String {
     let mut lines: Vec<&str> = reply.lines().collect();
     while lines.last().is_some_and(|line| line.trim().is_empty()) {
@@ -80,20 +107,38 @@ pub(super) fn synthesize_via_router(
         |_hitl| {},
         |_step| {},
     )?;
-    let reply = finalize_synthesis(
-        &{
-            let final_reply = extract_task_reply(&task);
-            if final_reply.trim().is_empty() {
-                streamed
-            } else {
-                final_reply
-            }
-        },
-        marker,
-    );
+    let raw = {
+        let final_reply = extract_task_reply(&task);
+        if final_reply.trim().is_empty() {
+            streamed
+        } else {
+            final_reply
+        }
+    };
+    // A reply too thin to be a report must not carry the marker: the marker is
+    // what ends the loop, so stamping it here would converge on nothing. Drop
+    // any marker the router wrote itself; the run goes on to another iteration.
+    let min_chars = min_synthesis_chars(fleet);
+    let reply = if is_substantive(&raw, marker, min_chars) {
+        finalize_synthesis(&raw, marker)
+    } else {
+        tracing::warn!(
+            fleet = %fleet.name,
+            chars = raw.chars().count(),
+            min = min_chars,
+            "fleet loop: the synthesis is too thin to be a report; not converging"
+        );
+        raw.lines()
+            .filter(|line| line.trim() != marker)
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
     // The turn is paid for once it returns: a synthesis that cannot be
     // written is a lost line, not a free turn (#2520).
     let usage = crate::executor::dag::extract_usage(&task);
+    if reply.trim().is_empty() {
+        return Ok(usage);
+    }
     if let Err(error) = record_synthesis(mur_home, fleet, &reply) {
         tracing::warn!(
             fleet = %fleet.name,

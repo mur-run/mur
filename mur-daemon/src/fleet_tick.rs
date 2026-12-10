@@ -235,6 +235,7 @@ mod tests {
                 budget_usd: 0.0,
                 deadline: String::new(),
                 done_when: String::new(),
+                min_synthesis_chars: None,
             }),
             team_id: None,
             parallel: None,

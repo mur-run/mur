@@ -322,6 +322,7 @@ fn queue_empty_loop(home: &Path) {
         budget_usd: 0.0,
         deadline: String::new(),
         done_when: "queue-empty".into(),
+        min_synthesis_chars: None,
     });
     crate::cmd::fleet::store::save_fleet(home, &f).unwrap();
 }

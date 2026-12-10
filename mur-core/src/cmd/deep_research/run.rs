@@ -101,6 +101,7 @@ mod tests {
                 budget_usd: 1.0,
                 deadline: String::new(),
                 done_when: "marker:RESEARCH_COMPLETE".into(),
+                min_synthesis_chars: None,
             }),
             parallel: None,
             hitl: None,

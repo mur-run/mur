@@ -351,6 +351,7 @@ mod tests {
                 budget_usd: 5.0,
                 deadline: "2h".into(),
                 done_when: String::new(),
+                min_synthesis_chars: None,
             }),
         );
         crate::cmd::fleet::store::save_fleet(home, &f).unwrap();

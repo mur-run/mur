@@ -486,6 +486,7 @@ mod tests {
                 budget_usd: 5.0,
                 deadline: "2h".into(),
                 done_when: String::new(),
+                min_synthesis_chars: None,
             }),
             None,
         );
@@ -625,6 +626,7 @@ mod tests {
                 budget_usd: 0.0,
                 deadline: String::new(),
                 done_when: String::new(),
+                min_synthesis_chars: None,
             }),
             None,
         );

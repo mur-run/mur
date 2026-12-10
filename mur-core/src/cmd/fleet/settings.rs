@@ -137,6 +137,7 @@ pub fn cmd_fleet_set_loop(
         budget_usd: 0.0,
         deadline: String::new(),
         done_when: String::new(),
+        min_synthesis_chars: None,
     });
 
     // Merge: only update fields that were explicitly passed
@@ -159,6 +160,24 @@ pub fn cmd_fleet_set_loop(
     fleet.loop_cfg = Some(lc);
     store::save_fleet(mur_home, &fleet)?;
     Ok(())
+}
+
+/// Set `loop.min_synthesis_chars`: the fewest characters a marker-mode
+/// synthesis needs before the loop may converge on it. `0` disables the check.
+/// Every other loop field is left as it was.
+pub fn cmd_fleet_set_min_synthesis_chars(mur_home: &Path, name: &str, chars: usize) -> Result<()> {
+    let mut fleet = store::load_fleet(mur_home, name)?;
+    let mut lc = fleet.loop_cfg.unwrap_or_else(|| FleetLoop {
+        trigger: "manual".to_string(),
+        max_iterations: 0,
+        budget_usd: 0.0,
+        deadline: String::new(),
+        done_when: String::new(),
+        min_synthesis_chars: None,
+    });
+    lc.min_synthesis_chars = Some(chars);
+    fleet.loop_cfg = Some(lc);
+    store::save_fleet(mur_home, &fleet)
 }
 
 #[cfg(test)]
@@ -299,6 +318,7 @@ mod tests {
             budget_usd: 0.0,
             deadline: "2026-12-31".into(),
             done_when: "all_tasks_done".into(),
+            min_synthesis_chars: None,
         });
         store::save_fleet(home, &f).unwrap();
 
@@ -348,5 +368,35 @@ mod tests {
         let l = store::load_fleet(home, "dev").unwrap().loop_cfg.unwrap();
         assert_eq!(l.trigger, "interval:30m", "no leading/trailing whitespace");
         assert_eq!(l.done_when, "marker:DONE", "no leading/trailing whitespace");
+    }
+
+    #[test]
+    fn min_synthesis_chars_is_set_without_touching_the_rest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        crate::cmd::fleet::roster::touch_agents_for_test(home, &["pm", "mur"]);
+        super::super::create::cmd_fleet_create(
+            home,
+            "dev",
+            vec!["pm".into()],
+            None,
+            Some("g".into()),
+            None,
+        )
+        .unwrap();
+        cmd_fleet_set_loop(
+            home,
+            "dev",
+            None,
+            None,
+            None,
+            None,
+            Some("marker:DONE".into()),
+        )
+        .unwrap();
+        cmd_fleet_set_min_synthesis_chars(home, "dev", 1500).unwrap();
+        let l = store::load_fleet(home, "dev").unwrap().loop_cfg.unwrap();
+        assert_eq!(l.min_synthesis_chars, Some(1500));
+        assert_eq!(l.done_when, "marker:DONE", "other loop fields survive");
     }
 }
