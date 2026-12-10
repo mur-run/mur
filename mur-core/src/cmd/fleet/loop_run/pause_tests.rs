@@ -41,6 +41,7 @@ async fn a_pause_during_an_iteration_checkpoints_and_leaves_the_job_running() {
         skills: vec![],
         loop_cfg: Some(FleetLoop {
             done_when: format!("marker:{MARKER}"),
+            min_synthesis_chars: None,
             ..serde_yaml::from_str("{}").unwrap()
         }),
         parallel: None,
@@ -234,6 +235,7 @@ async fn a_paused_run_resumes_under_its_run_id_and_finishes() {
         skills: vec![],
         loop_cfg: Some(FleetLoop {
             done_when: format!("marker:{MARKER}"),
+            min_synthesis_chars: None,
             ..serde_yaml::from_str("{}").unwrap()
         }),
         parallel: None,
@@ -425,6 +427,7 @@ async fn a_pause_between_iterations_names_the_next_one_and_resumes_there() {
         skills: vec![],
         loop_cfg: Some(FleetLoop {
             done_when: "the router says so".into(),
+            min_synthesis_chars: None,
             ..serde_yaml::from_str("{}").unwrap()
         }),
         parallel: None,

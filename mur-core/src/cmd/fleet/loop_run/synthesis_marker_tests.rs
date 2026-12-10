@@ -86,3 +86,43 @@ fn channel_has_marker_rejects_prose_mentions_of_the_marker() {
     let sentinel = vec![agent_event(2, "qa", "done:\n  DONE_TOKEN  ")];
     assert!(channel_has_marker(&sentinel, "DONE_TOKEN", 0));
 }
+
+#[test]
+fn a_thin_synthesis_is_not_a_report() {
+    use super::synth::{DEFAULT_MIN_SYNTHESIS_CHARS as MIN, is_substantive};
+    const M: &str = "RESEARCH_COMPLETE";
+    assert!(!is_substantive("", M, MIN));
+    assert!(!is_substantive("let me read a few sources first", M, MIN));
+    // A marker the router wrote itself adds no substance.
+    assert!(!is_substantive(M, M, MIN));
+    let long = "x".repeat(MIN);
+    assert!(is_substantive(&long, M, MIN));
+    assert!(!is_substantive(&long[1..], M, MIN));
+}
+
+#[test]
+fn the_synthesis_threshold_follows_the_fleet() {
+    use super::synth::{DEFAULT_MIN_SYNTHESIS_CHARS, is_substantive, min_synthesis_chars};
+    let mut f: mur_common::fleet::Fleet =
+        serde_yaml_ng::from_str("name: f\nchannel_id: c\nloop:\n  trigger: manual\n").unwrap();
+    assert_eq!(
+        min_synthesis_chars(&f),
+        DEFAULT_MIN_SYNTHESIS_CHARS,
+        "unset → default"
+    );
+
+    f = serde_yaml_ng::from_str(
+        "name: f\nchannel_id: c\nloop:\n  trigger: manual\n  min_synthesis_chars: 1500\n",
+    )
+    .unwrap();
+    assert_eq!(min_synthesis_chars(&f), 1500);
+    assert!(!is_substantive(&"x".repeat(1499), "DONE", 1500));
+
+    // 0 turns the check off: even an empty reply may converge.
+    assert!(is_substantive("", "DONE", 0));
+
+    // Unset stays out of the YAML, so existing fleet files are not rewritten.
+    f.loop_cfg.as_mut().unwrap().min_synthesis_chars = None;
+    let yaml = serde_yaml_ng::to_string(&f).unwrap();
+    assert!(!yaml.contains("min_synthesis_chars"), "{yaml}");
+}

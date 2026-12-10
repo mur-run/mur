@@ -420,7 +420,7 @@ pub fn fleet_set_loop(
     done_when: Option<String>,
 ) -> Result<(), String> {
     let home = mur_home_path();
-    settings::cmd_fleet_set_loop(&home, &name, trigger, None, None, None, done_when)
+    settings::cmd_fleet_set_loop(&home, &name, trigger, None, None, None, done_when, None)
         .map_err(|e| e.to_string())
 }
 

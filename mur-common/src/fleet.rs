@@ -199,6 +199,26 @@ pub struct FleetLoop {
     pub deadline: String,
     #[serde(default)]
     pub done_when: String,
+    /// Fewest characters a marker-mode synthesis must carry before it may
+    /// converge. Absent → the loop default (`DEFAULT_MIN_SYNTHESIS_CHARS`).
+    /// `0` turns the check off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_synthesis_chars: Option<usize>,
+}
+
+impl FleetLoop {
+    /// The loop block a fleet gets when a setter touches it before any was
+    /// written: manual trigger, every limit and field unset.
+    pub fn manual_default() -> Self {
+        Self {
+            trigger: "manual".to_string(),
+            max_iterations: 0,
+            budget_usd: 0.0,
+            deadline: String::new(),
+            done_when: String::new(),
+            min_synthesis_chars: None,
+        }
+    }
 }
 
 fn default_trigger() -> String {
@@ -669,6 +689,7 @@ mod limits_tests {
             budget_usd: 5.0,
             deadline: "2h".into(),
             done_when: String::new(),
+            min_synthesis_chars: None,
         };
         let legacy = fleet(Some(lc.clone()), None)
             .limits_or_legacy()

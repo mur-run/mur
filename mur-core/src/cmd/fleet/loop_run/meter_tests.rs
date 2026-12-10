@@ -142,6 +142,7 @@ async fn a_projection_over_the_cap_no_longer_blocks_iteration_one() {
             budget_usd: 0.0,
             deadline: String::new(),
             done_when: "queue-empty".into(),
+            min_synthesis_chars: None,
         }),
         parallel: None,
         hitl: None,

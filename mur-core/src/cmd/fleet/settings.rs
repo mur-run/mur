@@ -102,6 +102,7 @@ fn validate_loop_fields(
 /// per-field defaults, if the fleet has no `loop_cfg` yet) is preserved. This
 /// merge semantics matters: a partial update (e.g. "just bump the budget")
 /// must never silently reset the trigger/deadline/done_when someone already set.
+#[allow(clippy::too_many_arguments)] // one optional per `set-loop` flag
 pub fn cmd_fleet_set_loop(
     mur_home: &Path,
     name: &str,
@@ -110,6 +111,7 @@ pub fn cmd_fleet_set_loop(
     deadline: Option<String>,
     budget_usd: Option<f64>,
     done_when: Option<String>,
+    min_synthesis_chars: Option<usize>,
 ) -> Result<()> {
     // Trim once and reuse the trimmed value for both validation and the
     // merge below, so "what was validated is what gets stored". Deadline is
@@ -131,13 +133,7 @@ pub fn cmd_fleet_set_loop(
     let mut fleet = store::load_fleet(mur_home, name)?;
 
     // Get existing loop config or create a new one with defaults
-    let mut lc = fleet.loop_cfg.unwrap_or_else(|| FleetLoop {
-        trigger: "manual".to_string(),
-        max_iterations: 0,
-        budget_usd: 0.0,
-        deadline: String::new(),
-        done_when: String::new(),
-    });
+    let mut lc = fleet.loop_cfg.unwrap_or_else(FleetLoop::manual_default);
 
     // Merge: only update fields that were explicitly passed
     if let Some(t) = trigger {
@@ -154,6 +150,10 @@ pub fn cmd_fleet_set_loop(
     }
     if let Some(dw) = done_when {
         lc.done_when = dw;
+    }
+    // `0` disables the thin-synthesis check; unset keeps the default.
+    if let Some(chars) = min_synthesis_chars {
+        lc.min_synthesis_chars = Some(chars);
     }
 
     fleet.loop_cfg = Some(lc);
@@ -189,6 +189,7 @@ mod tests {
             None,
             Some(5.0),
             None,
+            None,
         )
         .unwrap();
 
@@ -201,7 +202,7 @@ mod tests {
 
         // Second update: only touch max_iterations
         // This must NOT reset trigger/budget to None
-        cmd_fleet_set_loop(home, "dev", None, Some(10), None, None, None).unwrap();
+        cmd_fleet_set_loop(home, "dev", None, Some(10), None, None, None, None).unwrap();
 
         let f = store::load_fleet(home, "dev").unwrap();
         let l = f.loop_cfg.as_ref().unwrap();
@@ -233,7 +234,7 @@ mod tests {
         )
         .unwrap();
 
-        cmd_fleet_set_loop(home, "dev", None, None, None, Some(2.0), None).unwrap();
+        cmd_fleet_set_loop(home, "dev", None, None, None, Some(2.0), None, None).unwrap();
         let f = store::load_fleet(home, "dev").unwrap();
         let l = f.loop_cfg.as_ref().unwrap();
         assert_eq!(
@@ -299,10 +300,11 @@ mod tests {
             budget_usd: 0.0,
             deadline: "2026-12-31".into(),
             done_when: "all_tasks_done".into(),
+            min_synthesis_chars: None,
         });
         store::save_fleet(home, &f).unwrap();
 
-        cmd_fleet_set_loop(home, "dev", None, None, None, Some(2.0), None).unwrap();
+        cmd_fleet_set_loop(home, "dev", None, None, None, Some(2.0), None, None).unwrap();
 
         let l = store::load_fleet(home, "dev").unwrap().loop_cfg.unwrap();
         assert_eq!(l.budget_usd, 2.0, "the field we passed was written");
@@ -342,11 +344,42 @@ mod tests {
             None,
             None,
             Some("  marker:DONE  ".to_string()),
+            None,
         )
         .unwrap();
 
         let l = store::load_fleet(home, "dev").unwrap().loop_cfg.unwrap();
         assert_eq!(l.trigger, "interval:30m", "no leading/trailing whitespace");
         assert_eq!(l.done_when, "marker:DONE", "no leading/trailing whitespace");
+    }
+
+    #[test]
+    fn min_synthesis_chars_is_set_without_touching_the_rest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        crate::cmd::fleet::roster::touch_agents_for_test(home, &["pm", "mur"]);
+        super::super::create::cmd_fleet_create(
+            home,
+            "dev",
+            vec!["pm".into()],
+            None,
+            Some("g".into()),
+            None,
+        )
+        .unwrap();
+        cmd_fleet_set_loop(
+            home,
+            "dev",
+            None,
+            None,
+            None,
+            None,
+            Some("marker:DONE".into()),
+            Some(1500),
+        )
+        .unwrap();
+        let l = store::load_fleet(home, "dev").unwrap().loop_cfg.unwrap();
+        assert_eq!(l.min_synthesis_chars, Some(1500));
+        assert_eq!(l.done_when, "marker:DONE", "other loop fields survive");
     }
 }

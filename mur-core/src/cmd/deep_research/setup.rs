@@ -265,6 +265,7 @@ pub fn cmd_setup(mur_home: &Path) -> Result<()> {
             budget_usd: 0.0,
             deadline: String::new(),
             done_when: String::new(),
+            min_synthesis_chars: None,
         });
     loop_cfg.budget_usd = a.budget_usd;
     fleet.loop_cfg = Some(loop_cfg);

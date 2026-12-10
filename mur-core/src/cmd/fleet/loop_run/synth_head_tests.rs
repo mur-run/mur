@@ -15,6 +15,8 @@ use crate::channel_writer::{CONTROL_PLANE_AGENT, append_with_key, plant_identity
 use crate::cmd::channel_integrity::check;
 
 const MARKER: &str = "RESEARCH_DONE";
+/// A router reply long enough to count as a report (see `synth::DEFAULT_MIN_SYNTHESIS_CHARS`).
+const REPORT: &str = "The report: findings from the workers, summarised with their sources and the limits of the evidence, long enough that the synthesis guard treats it as a real answer and lets the run converge on the marker as it should.";
 const FLEET_ROUTER: &str = "orchestrator";
 const MEMBER: &str = "member";
 const CHANNEL: &str = "fleet-dev";
@@ -40,6 +42,7 @@ fn fleet(router: Option<&str>) -> Fleet {
         skills: vec![],
         loop_cfg: Some(FleetLoop {
             done_when: format!("marker:{MARKER}"),
+            min_synthesis_chars: None,
             ..serde_yaml::from_str("{}").unwrap()
         }),
         parallel: None,
@@ -384,7 +387,7 @@ async fn a_custom_router_run_bills_its_synthesis_and_ends_intact() {
             .unwrap();
     });
     running_lock(&home, MEMBER, &home.join("m.sock"));
-    serve(home.join("r.sock"), "the report", || {});
+    serve(home.join("r.sock"), REPORT, || {});
     running_lock(&home, FLEET_ROUTER, &home.join("r.sock"));
 
     let (price_per_1k, _) = fleet_price_per_1k(&home);
@@ -430,7 +433,7 @@ fn a_synthesis_that_cannot_be_written_still_reports_its_tokens() {
     }
     let h = Home::new();
     h.system_note("delegated").unwrap();
-    serve(h.path().join("r.sock"), "the report", || {});
+    serve(h.path().join("r.sock"), REPORT, || {});
     running_lock(h.path(), FLEET_ROUTER, &h.path().join("r.sock"));
     let channel_dir = h.path().join("channels").join(CHANNEL);
     let log = channel_dir.join("events.jsonl");
@@ -505,7 +508,7 @@ async fn a_loop_iteration_bills_only_metered_turns_at_their_own_rates() {
             .unwrap();
     });
     running_lock(&home, MEMBER, &home.join("m.sock"));
-    serve(home.join("r.sock"), "the report", || {});
+    serve(home.join("r.sock"), REPORT, || {});
     running_lock(&home, FLEET_ROUTER, &home.join("r.sock"));
 
     let mut envg = mur_common::test_env::EnvGuard::hold();
