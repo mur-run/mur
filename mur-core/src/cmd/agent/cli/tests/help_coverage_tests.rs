@@ -105,10 +105,12 @@ fn one_of_each() -> Vec<SlashCmd> {
         SlashCmd::Model {
             pick: None,
             save: false,
+            clear: false,
         },
         SlashCmd::Effort {
             level: None,
             save: false,
+            clear: false,
         },
         SlashCmd::Login(None),
         SlashCmd::Secret {

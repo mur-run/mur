@@ -11,6 +11,7 @@ mod app;
 mod autostart;
 mod bg_approve;
 mod bg_turn;
+mod choice_clear;
 use mur_common::hitl::bash_class;
 mod browser_allow_cmd;
 mod browser_cmd;
@@ -325,7 +326,7 @@ async fn push_memory_reload(home: &std::path::Path, agent: &str) -> String {
 fn help_text() -> String {
     let skins = theme::SKIN_NAMES.replace(", ", "|");
     let settings = format!(
-        "  settings  /model [N|name] [--save] · /effort [level] [--save] · /skin [{skins}] · /auto [on|off] · /verbose [on|off] (expand tool cards)"
+        "  settings  /model [N|name|--clear] [--save] · /effort [level|--clear] [--save] · /skin [{skins}] · /auto [on|off] · /verbose [on|off] (expand tool cards)"
     );
     [
         "commands",

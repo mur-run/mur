@@ -109,17 +109,21 @@ pub enum SlashCmd {
     /// list` rows), printed into the scrollback. Same handler as `Ctrl+T` /
     /// `Alt+M`.
     Monitor(Vec<String>),
-    /// `/model [N|name] [--save]` — list registry models, or switch THIS
+    /// `/model [N|name|--clear] [--save]` — list registry models, or switch THIS
     /// window to one. `--save` also writes the profile.
     Model {
         pick: Option<String>,
         save: bool,
+        /// `--clear`: drop this window's own choice (agent default again).
+        clear: bool,
     },
-    /// `/effort [level] [--save]` — list the levels this model accepts, or set
+    /// `/effort [level|--clear] [--save]` — list the levels this model accepts, or set
     /// one. Session-scoped unless `--save` also writes the profile.
     Effort {
         level: Option<String>,
         save: bool,
+        /// `--clear`: drop this window's own choice (agent default again).
+        clear: bool,
     },
     /// `/login [anthropic|chatgpt]` — show OAuth health, or repair one provider.
     /// Unrelated to `mur auth login`, which signs in to mur.run.
@@ -232,6 +236,7 @@ pub fn parse_slash(line: &str) -> Option<SlashCmd> {
                     .find(|s| !s.starts_with("--"))
                     .map(|s| (*s).to_string()),
                 save: args.contains(&"--save"),
+                clear: args.contains(&"--clear"),
             }
         }
         "effort" => {
@@ -242,6 +247,7 @@ pub fn parse_slash(line: &str) -> Option<SlashCmd> {
                     .find(|s| !s.starts_with("--"))
                     .map(|s| (*s).to_string()),
                 save: args.contains(&"--save"),
+                clear: args.contains(&"--clear"),
             }
         }
         "login" => SlashCmd::Login(words.next().map(str::to_string)),

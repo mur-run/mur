@@ -342,7 +342,11 @@ pub(super) async fn handle_slash(app: &mut App, cmd: SlashCmd, tx: &mpsc::Sender
                 app.push_system("verbose OFF — tool cards collapse to a one-line summary");
             }
         }
-        SlashCmd::Model { pick, save } => {
+        SlashCmd::Model { pick, save, clear } => {
+            if clear {
+                choice_clear::clear_model(app, pick, save).await;
+                return;
+            }
             let reg = mur_common::model::ModelRegistry::default_path()
                 .and_then(|p| mur_common::model::ModelRegistry::load_from(&p));
             let reg = match reg {
@@ -411,7 +415,11 @@ pub(super) async fn handle_slash(app: &mut App, cmd: SlashCmd, tx: &mpsc::Sender
                 app.push_system("/model <name> --save to make it the agent's default");
             }
         }
-        SlashCmd::Effort { level, save } => {
+        SlashCmd::Effort { level, save, clear } => {
+            if clear {
+                choice_clear::clear_effort(app, level, save).await;
+                return;
+            }
             // The levels on offer are a property of the model this agent is
             // configured with, so resolve it rather than listing the whole
             // scale. `provider:` is the wire protocol, never the vendor — the
@@ -481,6 +489,7 @@ pub(super) async fn handle_slash(app: &mut App, cmd: SlashCmd, tx: &mpsc::Sender
             match res {
                 Ok(Ok(reply)) => {
                     app.choice.effort = Some(want);
+                    app.choice.effort_scoped = choice_clear::is_session_scoped(&reply);
                     app.choice.mark_effort_applied(at);
                     let wh = session_choice::applied_where(&reply, &app.agent);
                     app.push_system(format!("effort → {}{suffix} ({wh})", want.as_str()));

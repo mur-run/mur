@@ -49,6 +49,10 @@ pub struct SessionChoice {
     pub id: String,
     pub model_ref: Option<String>,
     pub effort: Option<mur_common::llm::Effort>,
+    /// This window's `/effort` was answered with `scope: session`: the
+    /// runtime keys effort by session. A clear is only safe to send then — a
+    /// runtime that predates sessions would clear the whole agent's effort.
+    pub effort_scoped: bool,
     /// Shared with in-flight [`TurnSync`]s, which record a resend only once
     /// it succeeded — a failed one is retried on the next turn.
     applied: Arc<Mutex<Applied>>,
@@ -60,6 +64,7 @@ impl Default for SessionChoice {
             id: format!("murmur-{}", uuid::Uuid::now_v7()),
             model_ref: None,
             effort: None,
+            effort_scoped: false,
             applied: Arc::default(),
         }
     }
@@ -92,6 +97,29 @@ impl SessionChoice {
     /// `effort/set` params for this window.
     pub fn effort_params(&self, level: &str) -> Value {
         json!({ "level": level, SESSION_PARAM: self.id })
+    }
+
+    /// `model/set` params that drop this window's choice.
+    pub fn clear_model_params(&self) -> Value {
+        json!({ "model_ref": null, SESSION_PARAM: self.id })
+    }
+
+    /// `effort/set` params that drop this window's choice.
+    pub fn clear_effort_params(&self) -> Value {
+        json!({ "level": null, SESSION_PARAM: self.id })
+    }
+
+    /// Back to the agent's model: the runtime no longer holds one for us.
+    pub fn clear_model(&mut self) {
+        self.model_ref = None;
+        self.applied().model = None;
+    }
+
+    /// Back to the agent's effort.
+    pub fn clear_effort(&mut self) {
+        self.effort = None;
+        self.effort_scoped = false;
+        self.applied().effort = None;
     }
 
     /// Ready a turn's `message/send` params — tag them with this window's
@@ -333,6 +361,11 @@ pub(super) fn applied_where(reply: &Value, agent: &str) -> String {
     )
 }
 
+/// Dial only a runtime that is already running.
+pub(super) fn dial_running(home: &Path, agent: &str, method: &str, params: Value) -> Result<Value> {
+    dial(home, agent, method, params)
+}
+
 fn dial(home: &Path, agent: &str, method: &str, params: Value) -> Result<Value> {
     dial_method(home, agent, method, params, DialMode::RequireRunning)
 }
@@ -397,6 +430,36 @@ mod tests {
         // Runtime restarted as 2@u; the user runs `/model` only.
         c.applied().model = Some("2@u".into());
         assert_eq!(c.stale(Some("2@u")), (false, true));
+    }
+
+    #[test]
+    fn clearing_a_half_forgets_it_and_its_applied_marker() {
+        let mut c = both();
+        c.effort_scoped = true;
+        c.applied().model = Some("1@t".into());
+        c.applied().effort = Some("1@t".into());
+        c.clear_model();
+        assert_eq!(c.model_ref, None);
+        assert_eq!(c.applied().model, None);
+        assert_eq!(c.effort, Some(Effort::Low), "the other half stays");
+        c.clear_effort();
+        assert_eq!(c.effort, None);
+        assert!(!c.effort_scoped);
+        assert_eq!(c.applied().effort, None);
+        assert_eq!(c.stale(Some("1@t")), (false, false), "nothing to resend");
+    }
+
+    #[test]
+    fn clear_params_carry_null_and_the_session_id() {
+        let c = SessionChoice::default();
+        assert_eq!(
+            c.clear_model_params(),
+            json!({ "model_ref": null, SESSION_PARAM: c.id })
+        );
+        assert_eq!(
+            c.clear_effort_params(),
+            json!({ "level": null, SESSION_PARAM: c.id })
+        );
     }
 
     type Sent = std::cell::RefCell<Vec<(String, Value)>>;

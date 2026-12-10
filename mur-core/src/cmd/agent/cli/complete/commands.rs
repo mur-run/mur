@@ -64,9 +64,11 @@ pub enum Args {
     None,
     /// Literal words, each with a description for the right-hand column.
     Fixed(&'static [(&'static str, &'static str)]),
-    /// `MenuContext::effort` — the levels THIS agent's model accepts.
+    /// `MenuContext::effort` — the levels THIS agent's model accepts, plus
+    /// `--clear` while this window holds its own.
     Effort,
-    /// `MenuContext::models` — registry aliases.
+    /// `MenuContext::models` — registry aliases, plus `--clear` while this
+    /// window holds its own.
     Model,
     /// `MenuContext::secrets` — KEYs already held, plus `--delete`.
     Secret,
@@ -80,6 +82,11 @@ pub enum Args {
     /// `BROWSER_MODES`, minus `--add` once `MenuContext::browser_attached`.
     Browser,
 }
+
+/// The row that drops this window's own `/model` / `/effort`.
+pub(super) const CLEAR_ROW: &str = "--clear";
+const CLEAR_MODEL_DESC: &str = "back to the agent's model";
+const CLEAR_EFFORT_DESC: &str = "back to the agent's effort";
 
 const ON_OFF: &[(&str, &str)] = &[("on", "enable"), ("off", "disable")];
 use super::super::theme::SKIN_CHOICES;
@@ -323,12 +330,26 @@ pub(super) fn build_args(
         // No description column: any wording would be invented. Which level
         // is in force is `CompletionState::current`, computed with the
         // session override in hand, not a label written here from disk.
-        Args::Effort => ctx
-            .effort
-            .iter()
-            .map(|l| (l.clone(), String::new()))
-            .collect(),
-        Args::Model => ctx.models.clone(),
+        Args::Effort => {
+            let mut v: Vec<(String, String)> = ctx
+                .effort
+                .iter()
+                .map(|l| (l.clone(), String::new()))
+                .collect();
+            // Only while this window holds its own choice: with none, there
+            // is nothing to clear.
+            if cur.session_effort.is_some() {
+                v.push((CLEAR_ROW.to_string(), CLEAR_EFFORT_DESC.to_string()));
+            }
+            v
+        }
+        Args::Model => {
+            let mut v = ctx.models.clone();
+            if cur.session_model.is_some() {
+                v.push((CLEAR_ROW.to_string(), CLEAR_MODEL_DESC.to_string()));
+            }
+            v
+        }
         Args::Note => ctx
             .notes
             .iter()
