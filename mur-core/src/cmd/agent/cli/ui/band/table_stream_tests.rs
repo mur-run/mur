@@ -654,3 +654,44 @@ fn long_paragraph_spills_while_it_streams() {
         check(&text, &chars, vh, "long heading by char");
     }
 }
+
+/// Tallest band height the sweeps above use.
+const VH_MAX: u16 = 20;
+
+/// The corpus followed by enough plain paragraphs (marker letter `K`,
+/// unused by any corpus) that, even at `VH_MAX`, every corpus line lies past the `assert_spilling` bound. The corpora are
+/// sized for the band, not for that bound, so on their own most heights
+/// check no marker at all (#2807).
+fn padded(text: &str) -> String {
+    let pad = 2 * usize::from(VH_MAX) + HELD_LINES_MAX;
+    let mut out = format!("{}\n", text.trim_end_matches('\n'));
+    for i in 0..pad.div_ceil(2) {
+        out.push_str(&format!("\nPad K{i:02} line.\n"));
+    }
+    out
+}
+
+/// Every corpus, padded, by whole reply and by line at every height: each
+/// corpus marker must reach scrollback. By-char and every-split stay on the
+/// unpadded corpora above — padding them would blow the Windows time budget.
+fn spill_reaches_every_height(name: &str, text: &str) {
+    let text = padded(text);
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    for vh in 4..=VH_MAX {
+        check(&text, &[&text], vh, &format!("{name} padded whole"));
+        check(&text, &lines, vh, &format!("{name} padded by line"));
+    }
+}
+
+per_corpus!(spill_reaches_every_height:
+    spill_reaches_every_height_dense => dense,
+    spill_reaches_every_height_spaced => spaced,
+    spill_reaches_every_height_pipe_prose => pipe_prose,
+    spill_reaches_every_height_setext_dense => setext_dense,
+    spill_reaches_every_height_setext_spaced => setext_spaced,
+    spill_reaches_every_height_setext_review => setext_review,
+    spill_reaches_every_height_pipeless => pipeless,
+    spill_reaches_every_height_pipeless_prose => pipeless_prose,
+    spill_reaches_every_height_setext_html => setext_html,
+    spill_reaches_every_height_setext_ws => setext_ws,
+);
