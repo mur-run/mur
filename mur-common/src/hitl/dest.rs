@@ -479,6 +479,38 @@ const SSH_FLAGS_WITH_VALUE: &[&str] = &[
     "-o", "-p", "-i", "-l", "-F", "-c", "-m", "-b", "-D", "-L", "-R", "-W", "-J", "-Q", "-E", "-S",
 ];
 
+/// Conversion characters a `printf` format may use and still only print.
+/// An allowlist, not a denylist: `%n` assigns a variable, and any conversion
+/// not listed here (including `%(...)T` and ones a future shell adds) asks.
+const PRINTF_PRINT_CONVERSIONS: &[char] = &[
+    'd', 'i', 'o', 'u', 'x', 'X', 'f', 'F', 'e', 'E', 'g', 'G', 'a', 'A', 'c', 's', 'b', 'q', '%',
+];
+
+/// Could a `printf` format do anything besides print? Walks it the way
+/// `printf` does: flags / width / precision / length sit between `%` and the
+/// conversion character, which must be in [`PRINTF_PRINT_CONVERSIONS`]
+/// (`%%` is a literal). A dangling `%` or unknown conversion counts as a write.
+fn printf_format_writes(fmt: &str) -> bool {
+    let mut chars = fmt.chars();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            continue;
+        }
+        let conv = chars.by_ref().find(|c| {
+            !matches!(
+                c,
+                '-' | '+' | ' ' | '#' | '0'
+                    ..='9' | '.' | '*' | '\'' | 'h' | 'l' | 'L' | 'j' | 'z' | 't'
+            )
+        });
+        match conv {
+            Some(c) if PRINTF_PRINT_CONVERSIONS.contains(&c) => {}
+            _ => return true,
+        }
+    }
+    false
+}
+
 /// Is this one simple command a read, ignoring where it runs?
 pub fn segment_is_readonly(seg: &[Word]) -> bool {
     let Some(head) = seg.first() else {
@@ -494,12 +526,13 @@ pub fn segment_is_readonly(seg: &[Word]) -> bool {
         "awk" | "gawk" | "mawk" => !AWK_WRITE_MARKERS.iter().any(|m| whole.contains(m)),
         // `cd` moves the cursor, it does not touch bytes.
         "cd" => true,
-        // `printf` prints, but `-v NAME` assigns a shell variable and a
+        // `printf` prints, but `-v NAME` assigns a shell variable, `%n`
+        // stores a byte count into the variable its argument names, and a
         // non-literal format is a value steering the output: require a
-        // literal, flag-free format string.
-        "printf" => seg
-            .get(1)
-            .is_some_and(|f| !f.text.starts_with('-') && !f.text.contains('$')),
+        // literal, flag-free format string with no `%n` directive.
+        "printf" => seg.get(1).is_some_and(|f| {
+            !f.text.starts_with('-') && !f.text.contains('$') && !printf_format_writes(&f.text)
+        }),
         other => {
             if EXTRA_READONLY_HEADS.contains(&other) {
                 return true;

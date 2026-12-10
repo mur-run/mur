@@ -701,13 +701,18 @@ fn opaque_arithmetic_reads_run_code_in_real_bash() {
     }
 }
 
-/// `printf` reads only with a literal, flag-free format: `-v` assigns a
-/// variable and a `$`-bearing format lets a value steer the output.
+/// `printf` reads only with a literal, flag-free format whose conversions are
+/// all allowlisted print-only ones: `-v` and `%n` assign a variable, unknown
+/// conversions ask, and a `$`-bearing format lets a value steer the output.
 #[test]
 fn printf_is_a_read_only_with_a_literal_format() {
     for cmd in [
         "printf '%s\\n' a",
         "printf ok",
+        "printf '%%n' x",
+        "printf '100%%\\n'",
+        "printf '%q\\n' a",
+        "printf '%5.2f %-3d %x %b' 1 2 3 a",
         r#"x=$(cat f); printf '%s' "$x""#,
     ] {
         assert_eq!(scope(cmd).as_deref(), Some("local:ro"), "must prove: {cmd}");
@@ -715,6 +720,19 @@ fn printf_is_a_read_only_with_a_literal_format() {
     for cmd in [
         "printf",
         "printf -v x '%s' a",
+        "printf '%n' x",
+        "printf 'ab%n' x",
+        "printf '%5n' x",
+        "printf '%-.*n' 1 x",
+        "printf '%s%n' a x",
+        "printf '%q%n' a x",
+        "printf '%lq%n' a x",
+        "printf '%(%n)T' -1",
+        "printf '%Z' a",
+        "printf 'a%'",
+        "printf %n x",
+        r#"x=$(cat f); printf '%n' "$x""#,
+        r#"x=$(cat f); printf 'a%n' $x"#,
         "printf -- '%s' a",
         r#"printf "$x" a"#,
         r#"x=$(cat f); printf "$x" a"#,
