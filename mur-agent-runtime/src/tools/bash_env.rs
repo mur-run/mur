@@ -105,6 +105,18 @@ pub fn ssh_mcp_env(ssh: Option<&SshChild>) -> Vec<(String, String)> {
     env
 }
 
+/// Drop from `env` every name the HITL proof bound to `$(…)` output, and
+/// the shell startup hooks (`BASH_ENV`, `SHELLOPTS`, …), when `command` has
+/// any. Call after every layer: `Command::envs` keeps the last entry for a
+/// key, so a later layer would otherwise put a dropped name back.
+pub fn drop_opaque_env(env: &mut Vec<(String, String)>, command: &str) {
+    let opaque = mur_common::hitl::dest::opaque_names(command);
+    if !opaque.is_empty() {
+        use mur_common::hitl::dest::SHELL_STARTUP_ENV;
+        env.retain(|(k, _)| !opaque.contains(k) && !SHELL_STARTUP_ENV.contains(&k.as_str()));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -181,5 +193,34 @@ mod tests {
                 "{k} must not be inherited"
             );
         }
+    }
+
+    /// Every entry for an opaque name goes, however many layers set it, and
+    /// so do the startup hooks; a command with no opaque name keeps both.
+    #[test]
+    fn opaque_names_and_startup_hooks_leave_every_layer() {
+        let layers = || -> Vec<(String, String)> {
+            [
+                ("PATH", "/bin"),
+                ("x", "base"),
+                ("BASH_ENV", "/h"),
+                ("SHELLOPTS", "allexport"),
+                ("ENV", "/e"),
+                ("BASHOPTS", "x"),
+                ("x", "vault"),
+                ("y", "1"),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .collect()
+        };
+        let mut env = layers();
+        drop_opaque_env(&mut env, r#"x=$(cat f); echo "$x""#);
+        let keys: Vec<&str> = env.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(keys, ["PATH", "y"]);
+
+        let mut env = layers();
+        drop_opaque_env(&mut env, "ls");
+        assert_eq!(env, layers());
     }
 }

@@ -32,9 +32,11 @@
 //! In particular:
 //!
 //! - **Unknown head ⇒ not read-only.** Never the other way round.
-//! - **Substitution is fatal.** A backtick or `$(…)` anywhere outside single
-//!   quotes ends the classification: its output is a command this parser
-//!   cannot see.
+//! - **Substitution: visible command, opaque value.** A backtick, a `$(…)`
+//!   inside double quotes, or a nested one ends the classification. A bare
+//!   `$(…)` is proved only when its body is itself a local read, and only in
+//!   `NAME=$(…)` / `for NAME in $(…)`; the bound name is then opaque. See
+//!   `subst` and `shell_flow`.
 //! - **Redirection is fatal.** `>`, `>>` and `<` all mean bytes move somewhere
 //!   this parser is not modelling. Heredocs are the one exception, because
 //!   they are parsed (below) rather than guessed at.
@@ -66,11 +68,14 @@
 //! the expansion is local execution this parser cannot see, and the whole
 //! command is refused.
 
+use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::fmt;
 
 use super::bash_class;
 
 mod shell_flow;
+mod subst;
 
 /// Where a command's effects land.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -158,7 +163,15 @@ const AWK_WRITE_MARKERS: &[&str] = &["system(", ">", "close(", "|&", "ENVIRON["]
 pub struct Word {
     pub text: String,
     pub quoted: bool,
+    /// Some `$`, `*`, `?`, `[` or `{` stood outside every quote: bash may
+    /// word-split, glob or brace-expand this word into any number of
+    /// arguments. `quoted` alone cannot tell `"$x"` (one argument) from
+    /// `$x''` (split and globbed), since both strip to the text `$x`.
+    pub bare_expansion: bool,
 }
+
+/// Unquoted bytes that let one written word become several arguments.
+const BARE_EXPANSION_CHARS: &[char] = &['$', '*', '?', '[', '{'];
 
 /// What a tokenizer pass produced: words and the operators between them.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -300,6 +313,7 @@ pub fn tokenize(line: &str) -> Option<Vec<Token>> {
     let mut out: Vec<Token> = Vec::new();
     let mut cur = String::new();
     let mut cur_quoted = false;
+    let mut cur_bare = false;
     let mut have_cur = false;
     let b: Vec<char> = line.chars().collect();
     let mut i = 0usize;
@@ -310,10 +324,12 @@ pub fn tokenize(line: &str) -> Option<Vec<Token>> {
                 out.push(Token::Word(Word {
                     text: std::mem::take(&mut cur),
                     quoted: cur_quoted,
+                    bare_expansion: cur_bare,
                 }));
                 #[allow(unused_assignments)]
                 {
                     cur_quoted = false;
+                    cur_bare = false;
                     have_cur = false;
                 }
             }
@@ -397,6 +413,7 @@ pub fn tokenize(line: &str) -> Option<Vec<Token>> {
             }
             c => {
                 cur.push(c);
+                cur_bare |= BARE_EXPANSION_CHARS.contains(&c);
                 have_cur = true;
                 i += 1;
             }
@@ -497,7 +514,33 @@ pub fn segment_is_readonly(seg: &[Word]) -> bool {
 /// `None` means "not grantable" and NEVER means "safe": every caller must
 /// treat it as an ordinary prompt.
 pub fn classify_bash(cmd: &str) -> Option<Scope> {
-    classify_inner(cmd, 0)
+    classify_inner(cmd, 0, &RefCell::default())
+}
+
+/// Variables that make bash run code or change options before the script's
+/// first line: `BASH_ENV`/`ENV` source a file, and `SHELLOPTS`/`BASHOPTS`
+/// can switch on `allexport`, which would export every opaque binding. The
+/// proof cannot see any of that, so a runner drops these from a proved
+/// command's environment together with [`opaque_names`].
+pub const SHELL_STARTUP_ENV: &[&str] = &["BASH_ENV", "ENV", "SHELLOPTS", "BASHOPTS"];
+
+/// Names a proved `cmd` binds to `$(…)` output, which the runner must drop
+/// from the child's environment before it starts.
+///
+/// The proof covers what the script does, not what it inherits: a name
+/// already exported where bash starts keeps the attribute through `x=$(…)`,
+/// so output nobody saw would reach every child as `x`. Removing the name from
+/// the environment is what makes the opaque binding a shell-local variable.
+/// Empty when `cmd` is not proved — a human approved that one as written.
+///
+/// The runner must also drop [`SHELL_STARTUP_ENV`] whenever this is
+/// non-empty.
+pub fn opaque_names(cmd: &str) -> Vec<String> {
+    let names = RefCell::default();
+    match classify_inner(cmd, 0, &names) {
+        Some(_) => names.into_inner().into_iter().collect(),
+        None => Vec::new(),
+    }
 }
 
 /// The text of every segment of `cmd` that is NOT proved read-only, joined by
@@ -513,7 +556,7 @@ pub fn unproven_text(cmd: &str) -> Option<String> {
     if cmd.contains("<<") {
         return None;
     }
-    let segs = shell_flow::expand(segments(tokenize(cmd)?))?;
+    let (segs, _) = shell_flow::expand(segments(tokenize(cmd)?))?;
     let rest: Vec<String> = segs
         .iter()
         .filter(|seg| !segment_is_readonly(seg))
@@ -535,14 +578,27 @@ pub fn unproven_text(cmd: &str) -> Option<String> {
 
 /// `depth` counts `ssh` hops. One is the most a grant may describe, because
 /// the operator named one host.
-fn classify_inner(cmd: &str, depth: u8) -> Option<Scope> {
+fn classify_inner(cmd: &str, depth: u8, opaque: &RefCell<BTreeSet<String>>) -> Option<Scope> {
     if depth > 1 {
         return None;
     }
     let (line, docs) = strip_heredocs(cmd)?;
+    // Each `$(…)` body must itself prove a LOCAL read (an ssh inside one is a
+    // hop the operator never named); it is then replaced by an opaque marker.
+    let line = subst::lift(&line, |body| {
+        classify_inner(body, depth, opaque).is_some_and(|s| s.dest == Destination::Local)
+    })?;
     // Loops, `if` blocks and literal bindings are rewritten into the plain
     // commands they run; see `shell_flow`.
-    let segs = shell_flow::expand(segments(tokenize(&line)?))?;
+    let (segs, names) = shell_flow::expand(segments(tokenize(&line)?))?;
+    if !names.is_empty() {
+        // A far end's environment is not ours to clean (see `opaque_names`),
+        // so an opaque binding is proved on this machine only.
+        if depth > 0 {
+            return None;
+        }
+        opaque.borrow_mut().extend(names);
+    }
     if segs.is_empty() {
         return None;
     }
@@ -554,7 +610,7 @@ fn classify_inner(cmd: &str, depth: u8) -> Option<Scope> {
             // The payload must itself be a read, at the far end. Recursing
             // through the same entry point is what makes a heredoc inside a
             // heredoc work without a second parser.
-            let inner = classify_inner(&payload, depth + 1)?;
+            let inner = classify_inner(&payload, depth + 1, opaque)?;
             if inner.dest != Destination::Local {
                 return None; // a second hop; the human named one host
             }
