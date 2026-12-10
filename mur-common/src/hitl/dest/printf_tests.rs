@@ -1,7 +1,13 @@
 //! Differential tests for the `printf` read rule: the allowlist is only as
 //! good as its agreement with the real shell, so every accepted format is
-//! run in `bash` and must exit 0 and leave every shell variable, the cwd and the
-//! working directory's contents alone.
+//! run in `bash` and must exit 0 and leave every shell variable and the cwd
+//! alone.
+//!
+//! The file check is narrow on purpose: it only sees an entry still present
+//! in the fresh, empty directory the command ran in. A write elsewhere, a
+//! change to a file that already existed, or a file created and removed again
+//! all pass it. It is a tripwire for the obvious case, not proof that an
+//! accepted command has no file side effect.
 
 use super::*;
 use std::process::Command;
@@ -92,6 +98,7 @@ fn side_effect(dir: &std::path::Path, cmd: &str) -> Effect {
     Effect {
         vars_changed: tag("@@vars=") != "same",
         moved: tag("@@pwd=") != "same",
+        // Only what is left in this directory; see the module note.
         wrote: std::fs::read_dir(dir).unwrap().next().is_some(),
         status: tag("@@rc=").parse().expect("numeric status"),
     }
@@ -220,4 +227,74 @@ fn tilde_loop_and_unset_default_assign_in_real_bash() {
         run("unset x; printf '%s' \"${x:=changed}\" >/dev/null; printf %s \"$x\""),
         "changed"
     );
+}
+
+/// Review round 6: bash also tilde-expands after `=` or `:` in an
+/// assignment-shaped word, so the text written in a binding (or a format
+/// like `a=~`) is not the value `printf` receives. `export` additionally
+/// brace-expands its argument on bash 3.2.
+const PRINTF_ROUND6: &[&str] = &[
+    "x=a:~; printf \"$x\" y",
+    "x=~; printf \"$x\" y",
+    "x=~+; printf \"$x\" y",
+    "x=~-; printf \"$x\" y",
+    "x=a:~+:b; printf \"$x\" y",
+    "x=\"a\":~; printf \"$x\" y",
+    "export x=a:~; printf \"$x\" y",
+    "printf a=~ y",
+    "printf a=b:~ y",
+    "for v in a=~; do printf \"$v\" y; done",
+    "export x=%{d,n}; printf \"$x\" y",
+    "x=a\"b\":~; printf \"$x\" y",
+    "printf a~ y",
+];
+
+/// Quoting the tilde keeps the written text, so these stay reads. (A quoted
+/// binding such as `x="a:~"` already asks for an unrelated reason: `binding`
+/// refuses any quoted assignment word.)
+const PRINTF_QUOTED_TILDE: &[&str] = &["printf '~' y", "printf \"a=~\" y"];
+
+#[test]
+fn printf_format_with_a_quoted_tilde_is_still_a_read() {
+    for cmd in PRINTF_QUOTED_TILDE {
+        assert!(scope(cmd).is_some(), "{cmd} must not ask");
+    }
+}
+
+#[test]
+fn printf_format_from_a_tilde_in_a_binding_is_not_a_read() {
+    let passed: Vec<_> = PRINTF_ROUND6
+        .iter()
+        .filter(|cmd| scope(cmd).is_some())
+        .collect();
+    assert!(passed.is_empty(), "these must ask: {passed:#?}");
+}
+
+/// The round-6 attack really assigns in bash, and quoting the tilde really
+/// disarms it. Only forms every bash version agrees on are asserted here.
+#[test]
+fn tilde_in_an_assignment_assigns_in_real_bash() {
+    if !bash_ok() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let run = |script: &str| {
+        let out = Command::new("bash")
+            .current_dir(dir.path())
+            .env("HOME", "%n")
+            .args(["-c", &format!("y=; {script} >/dev/null; printf %s \"$y\"")])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    assert_eq!(run("x=a:~; printf \"$x\" y"), "2");
+    assert_eq!(run("x=~; printf \"$x\" y"), "0");
+    assert_eq!(run("x=\"a\":~; printf \"$x\" y"), "2");
+    assert_eq!(run("export x=a:~; printf \"$x\" y"), "2");
+    assert_eq!(run("x=\"a:~\"; printf \"$x\" y"), "");
+    assert_eq!(run("x='~'; printf \"$x\" y"), "");
+    assert_eq!(run("printf a=~ y"), "2");
+    assert_eq!(run("for v in a=~; do printf \"$v\" y; done"), "2");
+    assert_eq!(run("printf '~' y"), "");
+    assert_eq!(run("printf \"a=~\" y"), "");
 }

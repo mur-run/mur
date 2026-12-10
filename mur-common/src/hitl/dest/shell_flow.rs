@@ -107,10 +107,7 @@ fn binding(seg: &[Word]) -> Option<(String, Vec<String>)> {
         }
         // The written text stands in for the value only when bash passes it
         // through unchanged: a glob, brace or tilde becomes something else.
-        if seg[3..]
-            .iter()
-            .any(|w| w.bare_expansion || w.text.starts_with('~'))
-        {
+        if seg[3..].iter().any(|w| w.bare_expansion || w.bare_tilde) {
             return None;
         }
         let vals: Vec<String> = seg[3..].iter().map(|w| w.text.clone()).collect();
@@ -124,6 +121,11 @@ fn binding(seg: &[Word]) -> Option<(String, Vec<String>)> {
         (_, 1) => head,
         _ => return None,
     };
+    // Same rule as the loop above. A plain assignment only tilde-expands
+    // (`x=a:~`); `export` is a command, so its word brace-expands as well.
+    if assign.bare_tilde || (seg.len() == 2 && assign.bare_expansion) {
+        return None;
+    }
     let (k, v) = assign.text.split_once('=')?;
     (is_name(k, true) && visible_value(v)).then(|| (k.to_string(), vec![v.to_string()]))
 }
@@ -327,6 +329,7 @@ pub(super) fn expand(segs: Vec<Vec<Word>>) -> Option<(Vec<Vec<Word>>, HashSet<St
                                     text: v.clone(),
                                     quoted: w.quoted,
                                     bare_expansion: w.bare_expansion,
+                                    bare_tilde: w.bare_tilde,
                                 });
                                 c
                             })

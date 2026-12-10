@@ -168,6 +168,10 @@ pub struct Word {
     /// arguments. `quoted` alone cannot tell `"$x"` (one argument) from
     /// `$x''` (split and globbed), since both strip to the text `$x`.
     pub bare_expansion: bool,
+    /// A `~` stood outside every quote. Bash replaces it at the start of a
+    /// word and after `=` or `:` in an assignment-shaped one, so the written
+    /// text is not the value. Any position counts: over-reporting only asks.
+    pub bare_tilde: bool,
 }
 
 /// Unquoted bytes that let one written word become several arguments.
@@ -314,6 +318,7 @@ pub fn tokenize(line: &str) -> Option<Vec<Token>> {
     let mut cur = String::new();
     let mut cur_quoted = false;
     let mut cur_bare = false;
+    let mut cur_tilde = false;
     let mut have_cur = false;
     let b: Vec<char> = line.chars().collect();
     let mut i = 0usize;
@@ -325,11 +330,13 @@ pub fn tokenize(line: &str) -> Option<Vec<Token>> {
                     text: std::mem::take(&mut cur),
                     quoted: cur_quoted,
                     bare_expansion: cur_bare,
+                    bare_tilde: cur_tilde,
                 }));
                 #[allow(unused_assignments)]
                 {
                     cur_quoted = false;
                     cur_bare = false;
+                    cur_tilde = false;
                     have_cur = false;
                 }
             }
@@ -414,6 +421,7 @@ pub fn tokenize(line: &str) -> Option<Vec<Token>> {
             c => {
                 cur.push(c);
                 cur_bare |= BARE_EXPANSION_CHARS.contains(&c);
+                cur_tilde |= c == '~';
                 have_cur = true;
                 i += 1;
             }
@@ -534,10 +542,11 @@ pub fn segment_is_readonly(seg: &[Word]) -> bool {
         // turn into a file named `%n` or `-v`, and `${x:=v}` assigns while
         // expanding. So the format must not expand at all, and an operand
         // may only reference a plain name (`$x`, `${x}`), nothing fancier.
-        // A leading `~` becomes `$HOME`, which may itself be `%n`.
+        // An unquoted `~` becomes `$HOME`, which may itself be `%n`; bash
+        // expands it mid-word too when the word looks like `a=~`.
         "printf" => seg.get(1).is_some_and(|f| {
             !f.bare_expansion
-                && !f.text.starts_with('~')
+                && !f.bare_tilde
                 && !f.text.starts_with('-')
                 && !f.text.contains('$')
                 && !printf_format_writes(&f.text)
