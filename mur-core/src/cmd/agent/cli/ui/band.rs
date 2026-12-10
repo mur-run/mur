@@ -314,7 +314,11 @@ pub(super) fn push_live_inner(
     let rest = m.text.get(skip..).unwrap_or("");
     let mut rest = rest;
     let latched = app.flushed_raw && !super::stream_body::is_cut(&m.text, skip);
-    if skip > 0 && latched && (!m.streaming || as_settled) {
+    // A raw commit that stopped inside an HTML block leaves the rest of the
+    // block raw even mid-stream: rendered alone it would lose the block and
+    // style its text as headings (#2798 review).
+    let in_html = skip > 0 && super::stream_body::in_html_block(&m.text, skip);
+    if skip > 0 && latched && (!m.streaming || as_settled || in_html) {
         // Its head went up as raw lines from mid-block; rendering the rest of
         // THAT block as markdown would open it with a torn table. Only the
         // torn block stays raw — every block after it renders (#1649).

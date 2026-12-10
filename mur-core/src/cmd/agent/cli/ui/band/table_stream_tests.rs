@@ -238,6 +238,22 @@ fn assert_spilling(r: &mut Run, fed: &str, vh: u16, what: &str) {
     }
 }
 
+/// No frame may style HTML-block text as a heading, not even one that a
+/// later frame repaints — checking only the settled screen would miss it.
+fn assert_no_html_heading(r: &Run, what: &str, vh: u16) {
+    let bold = [r.term.backend().scrollback(), r.term.backend().buffer()]
+        .into_iter()
+        .flat_map(bold_rows)
+        .collect::<Vec<_>>();
+    for t in HTML_TEXT {
+        assert!(
+            !bold.iter().any(|l| l.contains(t)),
+            "HTML text {t:?} styled as a heading mid-stream: {what} vh={vh}:\n{}",
+            bold.join("\n")
+        );
+    }
+}
+
 /// Stream `text` in the given deltas, settle, and check the invariants.
 fn check(text: &str, deltas: &[&str], vh: u16, what: &str) {
     let mut r = Run::with_rows(80, vh, vh + 3);
@@ -246,6 +262,7 @@ fn check(text: &str, deltas: &[&str], vh: u16, what: &str) {
         r.app.append_delta(d, false);
         r.tick();
         fed += d.len();
+        assert_no_html_heading(&r, what, vh);
         if d.ends_with('\n') {
             assert_spilling(&mut r, &text[..fed], vh, what);
         }

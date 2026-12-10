@@ -143,7 +143,7 @@ fn a_complete_heading_is_a_cut_at_its_edges_and_text_lines() {
 #[test]
 fn leading_finds_only_a_heading_at_the_head() {
     assert_eq!(
-        leading("Title\n===\nrest\n"),
+        leading("Title\n===\nrest\n", 0),
         Some(Setext {
             start: 0,
             underline: 6,
@@ -151,7 +151,16 @@ fn leading_finds_only_a_heading_at_the_head() {
             complete: true
         })
     );
-    assert_eq!(leading("intro\n\nTitle\n===\n"), None);
+    assert_eq!(leading("intro\n\nTitle\n===\n", 0), None);
+}
+
+/// A commit point inside an HTML block: the tail alone reads `Not a title` /
+/// `===` as a heading, but the block it sits in makes it HTML text.
+#[test]
+fn leading_inside_an_html_block_is_no_heading() {
+    let s = "<div>\n***\nNot a title\n===\n\n";
+    let at = s.find("Not").unwrap();
+    assert_eq!(leading(s, at), None);
 }
 
 // ---- Review on #2761: reproductions ----
