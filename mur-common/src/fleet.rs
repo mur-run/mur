@@ -206,6 +206,21 @@ pub struct FleetLoop {
     pub min_synthesis_chars: Option<usize>,
 }
 
+impl FleetLoop {
+    /// The loop block a fleet gets when a setter touches it before any was
+    /// written: manual trigger, every limit and field unset.
+    pub fn manual_default() -> Self {
+        Self {
+            trigger: "manual".to_string(),
+            max_iterations: 0,
+            budget_usd: 0.0,
+            deadline: String::new(),
+            done_when: String::new(),
+            min_synthesis_chars: None,
+        }
+    }
+}
+
 fn default_trigger() -> String {
     "manual".to_string()
 }

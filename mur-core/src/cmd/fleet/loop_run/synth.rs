@@ -25,12 +25,16 @@ pub(super) fn min_synthesis_chars(fleet: &mur_common::fleet::Fleet) -> usize {
 /// Whether `reply` carries enough text to be a final answer, ignoring a
 /// trailing marker line the router may have emitted on its own.
 pub(super) fn is_substantive(reply: &str, marker: &str, min_chars: usize) -> bool {
-    let body: String = reply
+    strip_marker_lines(reply, marker).trim().chars().count() >= min_chars
+}
+
+/// `reply` with every line that is exactly the marker removed.
+fn strip_marker_lines(reply: &str, marker: &str) -> String {
+    reply
         .lines()
         .filter(|line| line.trim() != marker)
         .collect::<Vec<_>>()
-        .join("\n");
-    body.trim().chars().count() >= min_chars
+        .join("\n")
 }
 
 pub(super) fn finalize_synthesis(reply: &str, marker: &str) -> String {
@@ -128,10 +132,7 @@ pub(super) fn synthesize_via_router(
             min = min_chars,
             "fleet loop: the synthesis is too thin to be a report; not converging"
         );
-        raw.lines()
-            .filter(|line| line.trim() != marker)
-            .collect::<Vec<_>>()
-            .join("\n")
+        strip_marker_lines(&raw, marker)
     };
     // The turn is paid for once it returns: a synthesis that cannot be
     // written is a lost line, not a free turn (#2520).

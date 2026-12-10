@@ -198,12 +198,8 @@ pub(super) async fn run_fleet(action: FleetAction) -> Result<()> {
                     deadline,
                     budget_usd,
                     done_when,
+                    min_synthesis_chars,
                 )?;
-                if let Some(chars) = min_synthesis_chars {
-                    cmd::fleet::settings::cmd_fleet_set_min_synthesis_chars(
-                        &mur_home, &name, chars,
-                    )?;
-                }
             }
             FleetAction::Send { name, job } => {
                 cmd::fleet::jobs::cmd_fleet_send(&mur_home, &name, &job)?
