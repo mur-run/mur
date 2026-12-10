@@ -717,6 +717,8 @@ fn printf_is_a_read_only_with_a_literal_format() {
         "printf -v x '%s' a",
         "printf -- '%s' a",
         r#"printf "$x" a"#,
+        r#"x=$(cat f); printf "$x" a"#,
+        r#"x=$(cat f); printf "a$x" '%s' b"#,
         "printf '%s' a > f",
         "printf '%s' a | sh",
         r#"x=$(cat f); printf -v y '%s' "$x""#,

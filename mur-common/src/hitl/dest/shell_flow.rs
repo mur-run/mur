@@ -192,8 +192,9 @@ fn opaque_uses_ok(seg: &[Word], opaque: &HashSet<String>) -> bool {
     // operator at run time, so checking literal words is not enough: beside
     // an opaque value only the fixed shapes `OP X` and `X OP Y` are accepted,
     // with OP a literal string operator, so every opaque word is an operand.
-    // `echo` and `printf` only print, so the shape rules are for `test`/`[`.
-    if sink.is_some() && matches!(seg[0].text.as_str(), "test" | "[") {
+    // `echo` and `printf` only print, so they skip the shape rules; any other
+    // sink gets them by default.
+    if sink.is_some() && !matches!(seg[0].text.as_str(), "echo" | "printf") {
         let lit = |w: &Word, ops: &[&str]| !w.quoted && !uses(w) && ops.contains(&w.text.as_str());
         let mut args = &seg[1..];
         if seg[0].text == "[" {
