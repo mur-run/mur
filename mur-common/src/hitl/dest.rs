@@ -744,4 +744,6 @@ fn heredoc_for(word: &str, docs: &[Heredoc]) -> Option<Option<String>> {
 }
 
 #[cfg(test)]
+mod printf_tests;
+#[cfg(test)]
 mod tests;

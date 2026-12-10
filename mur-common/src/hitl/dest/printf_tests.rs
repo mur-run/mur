@@ -1,0 +1,95 @@
+//! Differential tests for the `printf` read rule: the allowlist is only as
+//! good as its agreement with the real shell, so every accepted format is
+//! run in `bash` and must leave variables and the working directory alone.
+
+use super::*;
+use std::process::Command;
+
+fn scope(cmd: &str) -> Option<String> {
+    classify_bash(cmd).map(|s| s.key())
+}
+
+/// Accepted `printf` lines covering flags, `*` widths, escapes, argument
+/// reuse and adjacent `%`: none may assign a variable or create a file.
+const PRINTF_SAFE: &[&str] = &[
+    "printf '%-5s|%05d|%+.2f|%#x|% d' a 1 2 3 4",
+    "printf '%*s|%-*.*s|%.*d' 3 a 4 2 bc 3 7",
+    "printf '%lq %hd %Lf %jd %zd %td' a 1 2 3 4 5",
+    "printf 'a\\045n\\n' x y",
+    "printf '%b' 'a\\045n' x",
+    "printf '%s %s\\n' a b c d e x y",
+    "printf '%%%s%%%%n' x y",
+    "printf '%q%%n' a x",
+    "printf '%c%i%o%u%X%e%E%g%G%a%A%F' a 1 2 3 4 5 6 7 8 9 10 11",
+];
+
+/// Lines bash really does assign through; they must be refused, and at
+/// least one must be observed to fire so the harness is not vacuous.
+const PRINTF_WRITES: &[&str] = &[
+    "printf '%n' x",
+    "printf '%q%n' a x",
+    "printf '%lq%n' a x",
+    "printf '%5n' y",
+];
+
+fn bash_ok() -> bool {
+    Command::new("bash")
+        .args(["-c", "true"])
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+/// Run `cmd` with `x` and `y` preset; report whether either changed or a
+/// file appeared in a fresh directory.
+fn side_effect(dir: &std::path::Path, cmd: &str) -> bool {
+    let _ = std::fs::remove_dir_all(dir);
+    std::fs::create_dir_all(dir).unwrap();
+    let run = Command::new("bash")
+        .args([
+            "-c",
+            &format!("x=keep; y=keep\n{cmd}\necho; echo \"$x/$y\"\n"),
+        ])
+        .current_dir(dir)
+        .output()
+        .expect("bash runs");
+    let out = String::from_utf8_lossy(&run.stdout);
+    let vars_changed = out.lines().last() != Some("keep/keep");
+    let wrote = std::fs::read_dir(dir).unwrap().next().is_some();
+    vars_changed || wrote
+}
+
+#[test]
+fn accepted_printf_formats_have_no_side_effect_in_real_bash() {
+    if !bash_ok() {
+        assert!(
+            cfg!(windows) || std::env::var_os("CI").is_none(),
+            "bash is required for the printf differential on CI"
+        );
+        eprintln!("skipped: no usable bash, the printf differential did not run");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("mur-printf-{}", std::process::id()));
+    for cmd in PRINTF_SAFE {
+        assert_eq!(scope(cmd).as_deref(), Some("local:ro"), "must prove: {cmd}");
+        assert!(
+            !side_effect(&dir, cmd),
+            "an accepted printf had a side effect: {cmd}"
+        );
+    }
+    let mut fired = Vec::new();
+    for cmd in PRINTF_WRITES {
+        assert_ne!(scope(cmd).as_deref(), Some("local:ro"), "must ask: {cmd}");
+        if side_effect(&dir, cmd) {
+            fired.push(*cmd);
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        fired.contains(&PRINTF_WRITES[0]),
+        "`%n` did not assign; fired: {fired:?}"
+    );
+    assert!(
+        fired.contains(&PRINTF_WRITES[1]),
+        "`%q%n` did not assign; fired: {fired:?}"
+    );
+}
