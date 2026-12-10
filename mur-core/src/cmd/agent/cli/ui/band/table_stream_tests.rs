@@ -292,6 +292,13 @@ fn check(text: &str, deltas: &[&str], vh: u16, what: &str) {
     }
     // HTML text renders as text: an ATX line inside an HTML block is no heading.
     if text.contains("# Not a heading") {
+        // Present and verbatim (`#` kept), so the not-bold check cannot pass
+        // vacuously on a line that was dropped or stripped.
+        assert!(
+            all.contains("# Not a heading"),
+            "HTML text missing or stripped: {}",
+            ctx()
+        );
         let bold = [r.term.backend().scrollback(), r.term.backend().buffer()]
             .into_iter()
             .flat_map(bold_rows)
