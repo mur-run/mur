@@ -63,7 +63,8 @@ pub(super) fn spool_dir(app: &App) -> PathBuf {
 }
 
 /// Quit's teardown: give every job's group SIGTERM, wait up to `KILL_GRACE`
-/// for them to go, KILL whatever is left, then remove this session's spools.
+/// for them to go (not at all where TERM is already forced), KILL whatever
+/// is left, then remove this session's spools.
 ///
 /// Runs before the terminal is restored, so a job printing from its TERM
 /// handler cannot scribble over the shell prompt. `Drop for Jobs` stays the
@@ -74,7 +75,14 @@ pub(super) async fn shutdown(app: &mut App) {
         // pid 0 is a state-machine stand-in, never a process: `kill(0, 0)`
         // probes our own group and would always answer "alive".
         let pids: Vec<u32> = app.jobs.pids().into_iter().filter(|&p| p != 0).collect();
-        let deadline = Instant::now() + shell::KILL_GRACE;
+        // Where TERM is already a forced kill (Windows), waiting out the
+        // grace only delays quit: `pid_alive` cannot report the exit there.
+        let grace = if shell::TERM_IS_GRACEFUL {
+            shell::KILL_GRACE
+        } else {
+            Duration::ZERO
+        };
+        let deadline = Instant::now() + grace;
         while Instant::now() < deadline && pids.iter().any(|&p| shell::pid_alive(p)) {
             tokio::time::sleep(SHUTDOWN_POLL).await;
         }

@@ -68,7 +68,7 @@ pub use spool::{Spool, pid_alive, read_tail, session_dir, spool_path, sweep_stal
 
 pub use run::{
     KILL_GRACE, SHELL_CARD_MAX_BYTES, SHELL_MAX_BYTES, SIGKILL_NUM, SIGTERM_NUM, ShellEnd,
-    TermSize, cap_tail, run, signal_group, spawn, spawn_argv,
+    TERM_IS_GRACEFUL, TermSize, cap_tail, run, signal_group, spawn, spawn_argv,
 };
 
 use tokio::sync::oneshot;

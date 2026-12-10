@@ -543,6 +543,18 @@ async fn slash_bg_and_clear_leave_jobs_running() {
     );
 }
 
+/// Drain the stream until a freshly launched job prints its `ready` line.
+async fn await_ready(rx: &mut mpsc::Receiver<StreamMsg>) {
+    let mut out = String::new();
+    while !out.contains("ready") {
+        match tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv()).await {
+            Ok(Some(StreamMsg::ShellOutput { chunk, .. })) => out.push_str(&chunk),
+            Ok(Some(_)) => {}
+            other => panic!("job never got ready ({other:?}): {out:?}"),
+        }
+    }
+}
+
 /// Launch `cmd` as a real background job and wait for its `ready` line, so
 /// any `trap` before it is armed before the test signals the group.
 /// Returns the group pid.
@@ -564,14 +576,7 @@ async fn launch_real(
     .await;
     let pids = app.jobs.pids();
     assert_eq!(pids.len(), 1, "one job started");
-    let mut out = String::new();
-    while !out.contains("ready") {
-        match tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv()).await {
-            Ok(Some(StreamMsg::ShellOutput { chunk, .. })) => out.push_str(&chunk),
-            Ok(Some(_)) => {}
-            other => panic!("job never got ready ({other:?}): {out:?}"),
-        }
-    }
+    await_ready(rx).await;
     pids[0]
 }
 
@@ -601,6 +606,62 @@ async fn shutdown_with_no_jobs_is_instant() {
     let t0 = std::time::Instant::now();
     jobs_cmd::shutdown(&mut app).await;
     assert!(t0.elapsed() < shell::KILL_GRACE / 4);
+}
+
+/// How many times `shutdown` runs the forced kill on one job: once from
+/// `signal_all`, then TERM and KILL from `kill_all_now`.
+#[cfg(windows)]
+const KILLS_PER_JOB: u32 = 3;
+
+/// About 29 s of a process that needs no stdin. `ping`, not `timeout`: the
+/// latter refuses a null stdin. By full path, so the runner's PATH does not
+/// decide whether the job starts.
+#[cfg(windows)]
+const WIN_LONG_CMD: &str = r"%SystemRoot%\System32\PING.EXE -n 30 127.0.0.1 >NUL";
+
+/// Where TERM is already a forced tree kill, shutdown must not sit out the
+/// grace polling a `pid_alive` that can only answer "alive". The job still
+/// ends, and the spool directory goes even though the reader task has not
+/// been polled since and so still holds its log open.
+#[cfg(windows)]
+#[tokio::test]
+async fn shutdown_skips_the_grace_where_term_is_already_forced() {
+    // `taskkill` is a process per call and a loaded runner stretches it, so
+    // price the kills on a scratch tree first. Measured against the bare
+    // grace, three slow kills would read as a wait that never happened.
+    let (mut scratch, scratch_pid) = shell::spawn(WIN_LONG_CMD, None).await.expect("scratch");
+    let t0 = std::time::Instant::now();
+    for _ in 0..KILLS_PER_JOB {
+        shell::signal_group(scratch_pid, shell::SIGKILL_NUM);
+    }
+    let kills = t0.elapsed();
+    let _ = scratch.wait().await;
+
+    let (tx, mut rx) = mpsc::channel(256);
+    let mut app = App::test_fixture_unpersisted();
+    let cmd = format!("echo ready& {WIN_LONG_CMD}");
+    jobs_cmd::launch(&mut app, &cmd, true, &tx).await;
+    assert_eq!(app.jobs.pids().len(), 1, "one job started");
+    await_ready(&mut rx).await;
+    assert!(jobs_cmd::spool_dir(&app).exists());
+    let t0 = std::time::Instant::now();
+    jobs_cmd::shutdown(&mut app).await;
+    let took = t0.elapsed();
+    assert!(
+        took < kills + shell::KILL_GRACE / 2,
+        "waited out the grace: {took:?}, of which the kills cost about {kills:?}"
+    );
+    assert!(!jobs_cmd::spool_dir(&app).exists());
+    // There is no liveness probe to ask here, so the job's end is read off
+    // the stream, well inside the time `ping` had left to run.
+    let wait = std::time::Duration::from_secs(5);
+    loop {
+        match tokio::time::timeout(wait, rx.recv()).await {
+            Ok(Some(StreamMsg::ShellDone { .. })) => break,
+            Ok(Some(_)) => {}
+            other => panic!("job outlived shutdown ({other:?})"),
+        }
+    }
 }
 
 /// TERM goes first: a job that handles it gets to run its handler, and

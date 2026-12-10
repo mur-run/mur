@@ -22,6 +22,12 @@ pub const SHELL_MAX_BYTES: usize = 8 * 1024;
 pub const SHELL_CARD_MAX_BYTES: usize = 256 * 1024;
 /// SIGTERM -> this -> SIGKILL, on the whole group (D5).
 pub const KILL_GRACE: Duration = Duration::from_secs(2);
+
+/// Whether [`signal_group`] with `SIGTERM_NUM` leaves the target a grace to
+/// exit on its own. On Unix it is a real SIGTERM; on Windows it is already
+/// `taskkill /F`, so there is nothing to wait for — and `pid_alive` cannot
+/// tell us otherwise there, since it always answers `true`.
+pub const TERM_IS_GRACEFUL: bool = cfg!(unix);
 /// After the child exits, how long to keep draining its pipes. A grandchild
 /// can hold them open past the shell's own exit, so this must be bounded or
 /// a `!cmd` that spawned a daemon would never finish.
