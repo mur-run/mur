@@ -11,7 +11,7 @@ use std::time::Instant;
 
 use tokio::sync::oneshot;
 
-use super::{Detached, SIGKILL_NUM, SIGTERM_NUM, cap_tail, signal_group};
+use super::{Detached, SIGKILL_NUM, SIGTERM_NUM, TERM_IS_GRACEFUL, cap_tail, signal_group};
 
 /// Most background jobs one murmur session holds at once.
 pub const MAX_JOBS: usize = 8;
@@ -208,9 +208,19 @@ impl Jobs {
     /// TERM then KILL every group, synchronously and with no grace: the drop
     /// and panic path, where nothing is left to wait on an escalation.
     pub fn kill_all_now(&mut self) {
+        self.kill_all_with(TERM_IS_GRACEFUL, signal_group);
+    }
+
+    /// `kill_all_now` with the platform facts injected, so both shapes are
+    /// testable on any host. Where TERM is already a forced tree kill
+    /// (`taskkill /F /T` on Windows) a follow-up KILL would only re-run a
+    /// synchronous `taskkill` against a dead tree, so it is skipped (#2809).
+    fn kill_all_with(&self, term_is_graceful: bool, mut signal: impl FnMut(u32, i32)) {
         for job in &self.jobs {
-            signal_group(job.pid, SIGTERM_NUM);
-            signal_group(job.pid, SIGKILL_NUM);
+            signal(job.pid, SIGTERM_NUM);
+            if term_is_graceful {
+                signal(job.pid, SIGKILL_NUM);
+            }
         }
     }
 
@@ -459,5 +469,83 @@ mod tests {
         assert_eq!(j.take_queued(9, Some("c2")), vec!["b2".to_string()]);
         assert_eq!(j.take_queued(9, Some("c2")), Vec::<String>::new());
         assert_eq!(j.queued_for(9, Some("c1")), 1, "c1's output is untouched");
+    }
+
+    /// Record every `(pid, sig)` that `kill_all_with` would deliver. The jobs
+    /// use pid 0, so nothing real is signalled, even through `Drop`.
+    fn kill_calls(graceful: bool, jobs: u64) -> Vec<(u32, i32)> {
+        let mut j = Jobs::default();
+        for g in 1..=jobs {
+            j.insert(
+                det(g),
+                "x".into(),
+                Instant::now(),
+                String::new(),
+                origin(1, None),
+                None,
+            )
+            .unwrap();
+        }
+        let mut calls = Vec::new();
+        j.kill_all_with(graceful, |pid, sig| calls.push((pid, sig)));
+        calls
+    }
+
+    #[test]
+    fn kill_all_sends_term_then_kill_when_term_is_graceful() {
+        assert_eq!(
+            kill_calls(true, 2),
+            vec![
+                (0, SIGTERM_NUM),
+                (0, SIGKILL_NUM),
+                (0, SIGTERM_NUM),
+                (0, SIGKILL_NUM)
+            ]
+        );
+    }
+
+    #[test]
+    fn kill_all_sends_one_signal_per_job_when_term_already_forces() {
+        // Windows: `signal_group` is an unconditional `taskkill /F /T`, so a
+        // second call per job is a redundant process spawn.
+        assert_eq!(
+            kill_calls(false, 2),
+            vec![(0, SIGTERM_NUM), (0, SIGTERM_NUM)]
+        );
+    }
+
+    /// Only CI runs this: it needs real Windows processes.
+    #[cfg(windows)]
+    #[test]
+    fn kill_all_now_reaps_every_job_on_windows() {
+        let spawn = || {
+            std::process::Command::new("ping")
+                .args(["-n", "60", "127.0.0.1"])
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap()
+        };
+        let (mut a, mut b) = (spawn(), spawn());
+        let mut j = Jobs::default();
+        for (g, pid) in [(1, a.id()), (2, b.id())] {
+            let (cancel, _) = oneshot::channel();
+            j.insert(
+                Detached {
+                    gen_id: g,
+                    pid,
+                    cancel,
+                },
+                "ping".into(),
+                Instant::now(),
+                String::new(),
+                origin(1, None),
+                None,
+            )
+            .unwrap();
+        }
+        j.kill_all_now();
+        // A 60 s ping that exits 0 ran to completion: the kill missed it.
+        assert!(!a.wait().unwrap().success(), "first job survived");
+        assert!(!b.wait().unwrap().success(), "second job survived");
     }
 }
