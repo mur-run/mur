@@ -326,7 +326,7 @@ async fn push_memory_reload(home: &std::path::Path, agent: &str) -> String {
 fn help_text() -> String {
     let skins = theme::SKIN_NAMES.replace(", ", "|");
     let settings = format!(
-        "  settings  /model [N|name|--clear] [--save] · /effort [level|--clear] [--save] · /skin [{skins}] · /auto [on|off] · /verbose [on|off] (expand tool cards)"
+        "  settings  /model [N|name [--save] | --clear] · /effort [level [--save] | --clear] · /skin [{skins}] · /auto [on|off] · /verbose [on|off] (expand tool cards)"
     );
     [
         "commands",

@@ -41,6 +41,10 @@ use crate::a2a_dial::{DialMode, dial_method};
 struct Applied {
     model: Option<String>,
     effort: Option<String>,
+    /// Bumped whenever the window's choice changes. A [`TurnSync`] built
+    /// before the change must not resend its older snapshot — it would put a
+    /// cleared (or replaced) choice back on the runtime.
+    generation: u64,
 }
 
 /// One window's choices, plus which runtime start last received them.
@@ -49,10 +53,11 @@ pub struct SessionChoice {
     pub id: String,
     pub model_ref: Option<String>,
     pub effort: Option<mur_common::llm::Effort>,
-    /// This window's `/effort` was answered with `scope: session`: the
-    /// runtime keys effort by session. A clear is only safe to send then — a
-    /// runtime that predates sessions would clear the whole agent's effort.
-    pub effort_scoped: bool,
+    /// The runtime start (`pid@started_at`) that answered this window's
+    /// `/effort` with `scope: session`. A clear is only safe to send to that
+    /// same start: a runtime that restarted — possibly as an older build —
+    /// may predate sessions and clear the whole agent's effort.
+    pub effort_scoped_at: Option<String>,
     /// Shared with in-flight [`TurnSync`]s, which record a resend only once
     /// it succeeded — a failed one is retried on the next turn.
     applied: Arc<Mutex<Applied>>,
@@ -64,7 +69,7 @@ impl Default for SessionChoice {
             id: format!("murmur-{}", uuid::Uuid::now_v7()),
             model_ref: None,
             effort: None,
-            effort_scoped: false,
+            effort_scoped_at: None,
             applied: Arc::default(),
         }
     }
@@ -112,14 +117,18 @@ impl SessionChoice {
     /// Back to the agent's model: the runtime no longer holds one for us.
     pub fn clear_model(&mut self) {
         self.model_ref = None;
-        self.applied().model = None;
+        let mut a = self.applied();
+        a.model = None;
+        a.generation += 1;
     }
 
     /// Back to the agent's effort.
     pub fn clear_effort(&mut self) {
         self.effort = None;
-        self.effort_scoped = false;
-        self.applied().effort = None;
+        self.effort_scoped_at = None;
+        let mut a = self.applied();
+        a.effort = None;
+        a.generation += 1;
     }
 
     /// Ready a turn's `message/send` params — tag them with this window's
@@ -149,6 +158,7 @@ impl SessionChoice {
             model: self.model_ref.clone(),
             effort: self.effort,
             stale: self.stale(runtime.as_deref()),
+            generation: self.applied().generation,
             runtime,
             applied: Arc::clone(&self.applied),
         }
@@ -161,14 +171,29 @@ impl SessionChoice {
         runtime_start(home, agent)
     }
 
+    /// Whether the runtime running as `now` was sent this window's effort
+    /// (by `/effort` or a resend) — and so may still hold it.
+    pub fn effort_held_by(&self, now: &str) -> bool {
+        self.applied().effort.as_deref() == Some(now)
+    }
+
+    /// Whether the runtime running as `now` was sent this window's model.
+    pub fn model_held_by(&self, now: &str) -> bool {
+        self.applied().model.as_deref() == Some(now)
+    }
+
     /// Record that the runtime running as `at` holds this window's model.
     pub fn mark_model_applied(&self, at: Option<String>) {
-        self.applied().model = at;
+        let mut a = self.applied();
+        a.model = at;
+        a.generation += 1;
     }
 
     /// Record that the runtime running as `at` holds this window's effort.
     pub fn mark_effort_applied(&self, at: Option<String>) {
-        self.applied().effort = at;
+        let mut a = self.applied();
+        a.effort = at;
+        a.generation += 1;
     }
 
     /// What of the choice the runtime running as `now` does not hold:
@@ -196,6 +221,8 @@ pub struct TurnSync {
     stale: (bool, bool),
     /// The runtime start this turn is aimed at; `None` when none is running.
     runtime: Option<String>,
+    /// [`Applied::generation`] when this snapshot was taken.
+    generation: u64,
     applied: Arc<Mutex<Applied>>,
 }
 
@@ -265,6 +292,23 @@ impl TurnSync {
         effort: bool,
         send: &mut impl FnMut(&str, Value) -> Result<()>,
     ) -> Option<String> {
+        if !(model || effort) {
+            return None;
+        }
+        // The window's choice changed after this turn was readied (a
+        // `/model --clear` while it waited, say): this snapshot is older
+        // than what the window shows, so sending it would undo the change.
+        if self
+            .applied
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .generation
+            != self.generation
+        {
+            return Some(
+                "this window's /model or /effort changed while the turn was being sent — it runs on what the agent holds now".into(),
+            );
+        }
         let mut failed = Vec::new();
         if model {
             let params = json!({ "model_ref": self.model, SESSION_PARAM: self.id });
@@ -435,7 +479,7 @@ mod tests {
     #[test]
     fn clearing_a_half_forgets_it_and_its_applied_marker() {
         let mut c = both();
-        c.effort_scoped = true;
+        c.effort_scoped_at = Some("1@t".into());
         c.applied().model = Some("1@t".into());
         c.applied().effort = Some("1@t".into());
         c.clear_model();
@@ -444,7 +488,7 @@ mod tests {
         assert_eq!(c.effort, Some(Effort::Low), "the other half stays");
         c.clear_effort();
         assert_eq!(c.effort, None);
-        assert!(!c.effort_scoped);
+        assert_eq!(c.effort_scoped_at, None);
         assert_eq!(c.applied().effort, None);
         assert_eq!(c.stale(Some("1@t")), (false, false), "nothing to resend");
     }
@@ -648,5 +692,63 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.to_string(), "socket closed");
         assert_eq!(calls, 1);
+    }
+
+    /// Review finding: a turn readied before `/model --clear` must not put
+    /// the cleared model back when the runtime refuses it as a mismatch.
+    #[test]
+    fn a_turn_readied_before_a_clear_does_not_resend_the_old_choice() {
+        let mut c = both();
+        c.applied().model = Some("1@t".into());
+        c.applied().effort = Some("1@t".into());
+        let sync = c.turn_sync(Some("1@t".into()));
+        let p = turn_params(&c);
+        c.clear_model();
+
+        let sent: Sent = Default::default();
+        let turns = std::cell::Cell::new(0);
+        let dial_turn = |p: Value| {
+            turns.set(turns.get() + 1);
+            if p.get(EXPECT_PARAM).is_some() {
+                Err(mismatch())
+            } else {
+                Ok(Value::Null)
+            }
+        };
+        let send = |m: &str, p: Value| {
+            sent.borrow_mut().push((m.into(), p));
+            Ok(())
+        };
+        let mut notes = Vec::new();
+        sync.run_with(p, send, dial_turn, |n| notes.push(n))
+            .unwrap();
+        assert!(
+            sent.borrow().is_empty(),
+            "nothing resent: {:?}",
+            sent.borrow()
+        );
+        assert_eq!(
+            turns.get(),
+            2,
+            "refused once, then run without the expectation"
+        );
+        assert!(notes[0].contains("changed while the turn"), "{notes:?}");
+        assert_eq!(c.applied().model, None, "the clear stays recorded");
+    }
+
+    #[test]
+    fn a_turn_readied_after_the_change_still_resends() {
+        let mut c = both();
+        c.clear_model();
+        let sync = c.turn_sync(Some("2@u".into()));
+        let sent: Sent = Default::default();
+        let send = |m: &str, p: Value| {
+            sent.borrow_mut().push((m.into(), p));
+            Ok(())
+        };
+        sync.run_with(turn_params(&c), send, |_| Ok(Value::Null), |_| {})
+            .unwrap();
+        assert_eq!(sent.borrow().len(), 1, "the effort half is resent");
+        assert_eq!(sent.borrow()[0].0, "effort/set");
     }
 }

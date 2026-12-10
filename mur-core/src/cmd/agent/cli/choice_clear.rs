@@ -5,12 +5,18 @@
 //! (`model/set {model_ref: null}`, `effort/set {level: null}`); this is the
 //! typed command and the client-side reset of [`SessionChoice`].
 //!
-//! One trap is blocked here rather than in the runtime. A runtime that
-//! predates sessions ignores the session id, so `effort/set {level: null}`
-//! clears the *whole agent's* effort — the profile value loaded at boot
-//! included — until a restart. The clear is therefore only sent once this
-//! window's own earlier `/effort` was answered with `scope: session`.
-//! (`model/set` null is harmless there: it is rejected as a missing field.)
+//! Order of checks ([`plan`]):
+//!
+//! 1. Nothing chosen → nothing to do.
+//! 2. No runtime running, or the running start was never sent this window's
+//!    choice (it restarted since) → it holds nothing for this window, so a
+//!    local reset is the whole clear; no dial, no compatibility question.
+//! 3. Otherwise the clear is dialed — for effort only when THIS runtime
+//!    start answered our `/effort` with `scope: session`. A runtime that
+//!    predates sessions ignores the session id, so `effort/set {level: null}`
+//!    would clear the *whole agent's* effort until a restart; a scope seen on
+//!    an earlier start says nothing about the one running now.
+//!    (`model/set` null is harmless there: rejected as a missing field.)
 
 use mur_common::session_choice::{SCOPE_KEY, SCOPE_SESSION};
 use serde_json::Value;
@@ -37,107 +43,136 @@ pub(super) fn bad_combo(cmd: &str, arg: Option<&str>, save: bool) -> Option<Stri
     arg.map(|a| format!("/{cmd} --clear takes no argument (got {a})"))
 }
 
-pub(super) async fn clear_model(app: &mut App, arg: Option<String>, save: bool) {
-    if let Some(e) = bad_combo("model", arg.as_deref(), save) {
-        app.push_error(e);
-        return;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Half {
+    Model,
+    Effort,
+}
+
+/// What a clear will do, decided before any dial.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Plan {
+    AlreadyDefault,
+    /// The running runtime (if any) holds nothing for this window.
+    LocalOnly,
+    /// Send the session-tagged null to the runtime running as this start.
+    Dial,
+    /// Sending would risk clearing every window's effort.
+    RefuseUnscoped,
+}
+
+pub(super) fn plan(choice: &SessionChoice, half: Half, now: Option<&str>) -> Plan {
+    let chosen = match half {
+        Half::Model => choice.model_ref.is_some(),
+        Half::Effort => choice.effort.is_some(),
+    };
+    if !chosen {
+        return Plan::AlreadyDefault;
     }
-    if app.choice.model_ref.is_none() {
-        app.push_system(ALREADY_DEFAULT);
-        return;
-    }
-    let params = app.choice.clear_model_params();
-    match send(app, "model/set", params).await {
-        Sent::Held(reply) if !is_session_scoped(&reply) => {
-            app.push_system(format!(
-                "couldn't clear: the running agent predates per-window switching — `mur agent restart {}`",
-                app.agent
-            ));
-        }
-        Sent::Held(_) | Sent::NotRunning => {
-            app.choice.clear_model();
-            let def = model_cmd::current_model_ref(&app.home, &app.agent)
-                .unwrap_or_else(|| "unset".into());
-            app.push_system(format!("model → agent default ({def}, this window)"));
-        }
-        Sent::Failed(e) => app.push_system(format!("couldn't clear this window's model ({e})")),
+    let Some(now) = now else {
+        return Plan::LocalOnly;
+    };
+    match half {
+        Half::Model if !choice.model_held_by(now) => Plan::LocalOnly,
+        Half::Model => Plan::Dial,
+        Half::Effort if !choice.effort_held_by(now) => Plan::LocalOnly,
+        Half::Effort if choice.effort_scoped_at.as_deref() == Some(now) => Plan::Dial,
+        Half::Effort => Plan::RefuseUnscoped,
     }
 }
 
-pub(super) async fn clear_effort(app: &mut App, arg: Option<String>, save: bool) {
-    if let Some(e) = bad_combo("effort", arg.as_deref(), save) {
-        app.push_error(e);
-        return;
-    }
-    if app.choice.effort.is_none() {
-        app.push_system(ALREADY_DEFAULT);
-        return;
-    }
-    if !app.choice.effort_scoped {
-        app.push_error(format!(
-            "won't clear: the running agent predates per-window switching, so this would clear EVERY window's effort and the profile's until restart — `mur agent restart {}` first",
-            app.agent
-        ));
-        return;
-    }
-    let params = app.choice.clear_effort_params();
-    match send(app, "effort/set", params).await {
-        Sent::Held(reply) if !is_session_scoped(&reply) => app.push_error(format!(
-            "the running agent cleared effort agent-wide, not just here — `mur agent restart {}` to restore its profile value",
-            app.agent
-        )),
-        Sent::Held(_) | Sent::NotRunning => {
-            app.choice.clear_effort();
-            let def = model_cmd::current_effort(&app.home, &app.agent)
-                .map_or("unset".to_string(), |e| e.as_str().to_string());
-            app.push_system(format!("effort → agent default ({def}, this window)"));
-        }
-        Sent::Failed(e) => app.push_system(format!("couldn't clear this window's effort ({e})")),
-    }
-}
-
-enum Sent {
+/// How the dial went.
+#[derive(Debug)]
+pub(super) enum Sent {
     Held(Value),
-    /// No runtime running: it holds nothing for this window, so a local
-    /// reset is the whole clear.
-    NotRunning,
     Failed(String),
 }
 
-async fn send(app: &App, method: &'static str, params: Value) -> Sent {
-    if SessionChoice::runtime_now(&app.home, &app.agent).is_none() {
-        return Sent::NotRunning;
+pub(super) async fn clear_model(app: &mut App, arg: Option<String>, save: bool) {
+    run(app, Half::Model, arg, save).await
+}
+
+pub(super) async fn clear_effort(app: &mut App, arg: Option<String>, save: bool) {
+    run(app, Half::Effort, arg, save).await
+}
+
+async fn run(app: &mut App, half: Half, arg: Option<String>, save: bool) {
+    let cmd = name(half);
+    if let Some(e) = bad_combo(cmd, arg.as_deref(), save) {
+        app.push_error(e);
+        return;
     }
-    let (h, ag) = (app.home.clone(), app.agent.clone());
-    match tokio::task::spawn_blocking(move || dial_running(&h, &ag, method, params)).await {
-        Ok(Ok(reply)) => Sent::Held(reply),
-        Ok(Err(e)) => Sent::Failed(format!("{e:#}")),
-        Err(e) => Sent::Failed(e.to_string()),
+    let now = SessionChoice::runtime_now(&app.home, &app.agent);
+    let p = plan(&app.choice, half, now.as_deref());
+    let sent = if p == Plan::Dial {
+        let params = match half {
+            Half::Model => app.choice.clear_model_params(),
+            Half::Effort => app.choice.clear_effort_params(),
+        };
+        let method = if half == Half::Model {
+            "model/set"
+        } else {
+            "effort/set"
+        };
+        let (h, ag) = (app.home.clone(), app.agent.clone());
+        Some(
+            match tokio::task::spawn_blocking(move || dial_running(&h, &ag, method, params)).await {
+                Ok(Ok(reply)) => Sent::Held(reply),
+                Ok(Err(e)) => Sent::Failed(format!("{e:#}")),
+                Err(e) => Sent::Failed(e.to_string()),
+            },
+        )
+    } else {
+        None
+    };
+    apply(app, half, p, sent);
+}
+
+fn name(half: Half) -> &'static str {
+    match half {
+        Half::Model => "model",
+        Half::Effort => "effort",
+    }
+}
+
+/// Act on the plan and, for [`Plan::Dial`], the dial's outcome.
+pub(super) fn apply(app: &mut App, half: Half, plan: Plan, sent: Option<Sent>) {
+    let cmd = name(half);
+    let restart = format!("`mur agent restart {}`", app.agent);
+    match (plan, sent) {
+        (Plan::AlreadyDefault, _) => app.push_system(ALREADY_DEFAULT),
+        (Plan::RefuseUnscoped, _) => app.push_error(format!(
+            "won't clear: the running agent hasn't confirmed per-window effort since it started, so this might clear EVERY window's effort and the profile's until restart — run `/effort <level>` once to re-check, or {restart}"
+        )),
+        (Plan::Dial, Some(Sent::Held(r))) if !is_session_scoped(&r) => match half {
+            Half::Model => app.push_system(format!(
+                "couldn't clear: the running agent predates per-window switching — {restart}"
+            )),
+            Half::Effort => app.push_error(format!(
+                "the running agent cleared effort agent-wide, not just here — {restart} to restore its profile value"
+            )),
+        },
+        (Plan::Dial, Some(Sent::Failed(e))) => {
+            app.push_system(format!("couldn't clear this window's {cmd} ({e})"))
+        }
+        (Plan::Dial, None) => app.push_system(format!("couldn't clear this window's {cmd}")),
+        (Plan::LocalOnly | Plan::Dial, _) => {
+            let def = match half {
+                Half::Model => {
+                    app.choice.clear_model();
+                    model_cmd::current_model_ref(&app.home, &app.agent)
+                }
+                Half::Effort => {
+                    app.choice.clear_effort();
+                    model_cmd::current_effort(&app.home, &app.agent).map(|e| e.as_str().to_string())
+                }
+            }
+            .unwrap_or_else(|| "unset".into());
+            app.push_system(format!("{cmd} → agent default ({def}, this window)"));
+        }
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn only_a_session_scope_reply_counts_as_per_window() {
-        assert!(is_session_scoped(&json!({ SCOPE_KEY: SCOPE_SESSION })));
-        assert!(!is_session_scoped(&json!({ SCOPE_KEY: "agent" })));
-        assert!(!is_session_scoped(&json!({ "level": null })));
-        assert!(!is_session_scoped(&Value::Null));
-    }
-
-    #[test]
-    fn clear_refuses_save_and_a_name() {
-        assert!(bad_combo("model", None, false).is_none());
-        let save = bad_combo("effort", None, true).unwrap();
-        assert!(save.contains("mur agent effort <agent> --clear"), "{save}");
-        assert!(
-            bad_combo("model", Some("fast"), false)
-                .unwrap()
-                .contains("fast")
-        );
-    }
-}
+#[path = "choice_clear_tests.rs"]
+mod tests;

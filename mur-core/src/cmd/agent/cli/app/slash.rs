@@ -109,7 +109,7 @@ pub enum SlashCmd {
     /// list` rows), printed into the scrollback. Same handler as `Ctrl+T` /
     /// `Alt+M`.
     Monitor(Vec<String>),
-    /// `/model [N|name|--clear] [--save]` — list registry models, or switch THIS
+    /// `/model [N|name [--save] | --clear]` — list registry models, or switch THIS
     /// window to one. `--save` also writes the profile.
     Model {
         pick: Option<String>,
@@ -117,7 +117,7 @@ pub enum SlashCmd {
         /// `--clear`: drop this window's own choice (agent default again).
         clear: bool,
     },
-    /// `/effort [level|--clear] [--save]` — list the levels this model accepts, or set
+    /// `/effort [level [--save] | --clear]` — list the levels this model accepts, or set
     /// one. Session-scoped unless `--save` also writes the profile.
     Effort {
         level: Option<String>,

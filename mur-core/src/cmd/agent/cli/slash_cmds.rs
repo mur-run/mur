@@ -489,7 +489,9 @@ pub(super) async fn handle_slash(app: &mut App, cmd: SlashCmd, tx: &mpsc::Sender
             match res {
                 Ok(Ok(reply)) => {
                     app.choice.effort = Some(want);
-                    app.choice.effort_scoped = choice_clear::is_session_scoped(&reply);
+                    app.choice.effort_scoped_at = choice_clear::is_session_scoped(&reply)
+                        .then(|| at.clone())
+                        .flatten();
                     app.choice.mark_effort_applied(at);
                     let wh = session_choice::applied_where(&reply, &app.agent);
                     app.push_system(format!("effort → {}{suffix} ({wh})", want.as_str()));
