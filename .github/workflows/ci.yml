@@ -154,7 +154,7 @@ jobs:
         # macos-latest → macOS-26 image migration breaks the
         # system-configuration-sys / lance build scripts. macos-14 is retired
         # on 2026-11-02 and fails during scheduled brownouts before that.
-        os: [ubuntu-latest, macos-15, windows-latest]
+        os: [ubuntu-24.04, macos-15, windows-latest]   # ubuntu-latest (26.04) apt mirror can't locate libdbus-1-dev
     steps:
       - uses: actions/checkout@v6
       - name: Free disk space (Linux)
@@ -365,7 +365,7 @@ jobs:
     name: Clippy
     needs: changes
     if: github.event_name != 'pull_request' || needs.changes.outputs.code == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04   # ubuntu-latest (26.04) apt mirror can't locate libdbus-1-dev
     # Headroom, because 45 proved too tight to recover from — NOT because a
     # cold build costs 45 minutes (measured: a cold run takes ~11 min).
     # Three runs in a row were killed at the 45m mark with "No cache found"
