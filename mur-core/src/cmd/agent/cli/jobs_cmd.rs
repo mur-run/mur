@@ -63,7 +63,8 @@ pub(super) fn spool_dir(app: &App) -> PathBuf {
 }
 
 /// Quit's teardown: give every job's group SIGTERM, wait up to `KILL_GRACE`
-/// for them to go (not at all where TERM is already forced), KILL whatever is left, then remove this session's spools.
+/// for them to go (not at all where TERM is already forced), KILL whatever
+/// is left, then remove this session's spools.
 ///
 /// Runs before the terminal is restored, so a job printing from its TERM
 /// handler cannot scribble over the shell prompt. `Drop for Jobs` stays the
