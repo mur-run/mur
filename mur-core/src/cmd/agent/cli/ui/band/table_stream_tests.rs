@@ -208,6 +208,13 @@ fn bold_rows(buf: &ratatui::buffer::Buffer) -> Vec<String> {
         .collect()
 }
 
+/// How many lines at the tail of a streaming reply may still be in the band
+/// at height `vh`; `assert_spilling` checks only the lines above them. The one
+/// definition, so the padding below cannot drift from the check (#2807).
+fn spill_bound(vh: u16) -> usize {
+    2 * usize::from(vh) + HELD_LINES_MAX
+}
+
 /// While a reply streams, a line far enough above its tail has spilled: the
 /// band keeps its own height plus the Setext hold, and a whole block held
 /// back (a table waiting for its end, an HTML block) can fill one more band,
@@ -218,11 +225,12 @@ fn bold_rows(buf: &ratatui::buffer::Buffer) -> Vec<String> {
 /// Committed rows are scrollback AND the screen rows above the viewport: the
 /// terminal is taller than the viewport, so the newest rows `insert_before`
 /// wrote are still on screen there.
+///
+/// A reply no longer than `spill_bound` checks nothing here, so a corpus has
+/// to outgrow the bound to be covered — `padded` sizes itself from it.
 fn assert_spilling(r: &mut Run, fed: &str, vh: u16, what: &str) {
     let lines: Vec<&str> = fed.lines().collect();
-    let spilled = lines
-        .len()
-        .saturating_sub(2 * usize::from(vh) + HELD_LINES_MAX);
+    let spilled = lines.len().saturating_sub(spill_bound(vh));
     if spilled == 0 {
         return;
     }
@@ -663,7 +671,7 @@ const VH_MAX: u16 = 20;
 /// sized for the band, not for that bound, so on their own most heights
 /// check no marker at all (#2807).
 fn padded(text: &str) -> String {
-    let pad = 2 * usize::from(VH_MAX) + HELD_LINES_MAX;
+    let pad = spill_bound(VH_MAX);
     let mut out = format!("{}\n", text.trim_end_matches('\n'));
     for i in 0..pad.div_ceil(2) {
         out.push_str(&format!("\nPad K{i:02} line.\n"));
@@ -675,9 +683,17 @@ fn padded(text: &str) -> String {
 /// corpus marker must reach scrollback. By-char and every-split stay on the
 /// unpadded corpora above — padding them would blow the Windows time budget.
 fn spill_reaches_every_height(name: &str, text: &str) {
+    let corpus_lines = text.trim_end_matches('\n').lines().count();
     let text = padded(text);
     let lines: Vec<&str> = text.split_inclusive('\n').collect();
     for vh in 4..=VH_MAX {
+        // Without this the sweep passes vacuously the day the bound outgrows
+        // the padding — which is how #2807 went unnoticed.
+        let checked = text.lines().count().saturating_sub(spill_bound(vh));
+        assert!(
+            checked >= corpus_lines,
+            "{name} vh={vh}: only {checked} of {corpus_lines} corpus lines are checked"
+        );
         check(&text, &[&text], vh, &format!("{name} padded whole"));
         check(&text, &lines, vh, &format!("{name} padded by line"));
     }
