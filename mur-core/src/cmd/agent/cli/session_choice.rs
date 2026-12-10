@@ -114,7 +114,10 @@ impl SessionChoice {
         json!({ "model_ref": null, SESSION_PARAM: self.id })
     }
 
-    /// `effort/set` params that drop this window's choice.
+    /// `effort/set` params that drop this window's choice. Sends
+    /// [`CLEAR_LEVEL`] (`"default"`), never null: a runtime that predates
+    /// sessions reads a null level as an agent-wide clear, but rejects
+    /// `"default"` as an unknown level.
     pub fn clear_effort_params(&self) -> Value {
         json!({ "level": CLEAR_LEVEL, SESSION_PARAM: self.id })
     }

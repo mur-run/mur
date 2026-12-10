@@ -317,8 +317,28 @@ fn a_runtime_without_sessions_never_clears_the_window_choice() {
         let line = last_line(&app);
         let want = match half {
             Half::Model => "predates",
-            Half::Effort => "unknown effort",
+            Half::Effort => "predates `/effort --clear`",
         };
         assert!(line.contains(want), "{half:?}: {line}");
     }
+}
+
+/// Review follow-up: a runtime WITH sessions but from before the clear word
+/// (it answers `scope: session`, so the dial goes out) rejects `"default"`.
+/// The choice is kept and the user is told to restart, not just shown an error.
+#[test]
+fn a_session_runtime_that_predates_the_clear_word_asks_for_a_restart() {
+    let c = chosen();
+    let mut app = app_with(c);
+    apply(
+        &mut app,
+        Half::Effort,
+        Plan::Dial,
+        Some(Sent::Failed(
+            "unknown effort 'default' (valid: low, medium, high)".into(),
+        )),
+    );
+    assert_eq!(app.choice.effort, Some(Effort::Low));
+    let line = last_line(&app);
+    assert!(line.contains("mur agent restart"), "{line}");
 }

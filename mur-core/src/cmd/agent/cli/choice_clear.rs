@@ -1,9 +1,12 @@
 //! `/model --clear` and `/effort --clear`: put this window back on the
 //! agent's own model / effort.
 //!
-//! The runtime already drops a session's choice on a session-tagged null
-//! (`model/set {model_ref: null}`, `effort/set {level: "default"}`); this is the
-//! typed command and the client-side reset of [`SessionChoice`].
+//! The runtime drops a session's choice on a session-tagged clear — but the
+//! two halves send different values on purpose: `model/set {model_ref: null}`
+//! and `effort/set {level: "default"}`. Effort must NOT send null: a runtime
+//! that predates sessions reads a null level as an agent-wide clear, while
+//! `"default"` is not a valid level there and is rejected instead. This is
+//! the typed command and the client-side reset of [`SessionChoice`].
 //!
 //! Order of checks ([`plan`]):
 //!
@@ -25,7 +28,7 @@
 //! agent-wide clear. The dial also runs under [`ClearGuard::exclusive`], so
 //! no turn resends the old choice across it.
 
-use mur_common::session_choice::{SCOPE_KEY, SCOPE_SESSION};
+use mur_common::session_choice::{CLEAR_LEVEL, SCOPE_KEY, SCOPE_SESSION};
 use serde_json::Value;
 
 use super::app::App;
@@ -187,6 +190,15 @@ pub(super) fn apply(app: &mut App, half: Half, plan: Plan, sent: Option<Sent>) {
                 "the running agent cleared effort agent-wide, not just here — {restart} to restore its profile value"
             )),
         },
+        // A runtime from before this clear word (sessions or not) rejects it
+        // as an unknown level: the choice is kept, and only a restart helps.
+        (Plan::Dial, Some(Sent::Failed(e)))
+            if half == Half::Effort && rejects_clear_level(&e) =>
+        {
+            app.push_error(format!(
+                "couldn't clear: the running agent predates `/effort --clear` ({e}) — {restart}"
+            ))
+        }
         (Plan::Dial, Some(Sent::Failed(e))) => {
             app.push_system(format!("couldn't clear this window's {cmd} ({e})"))
         }
@@ -206,6 +218,12 @@ pub(super) fn apply(app: &mut App, half: Half, plan: Plan, sent: Option<Sent>) {
             app.push_system(format!("{cmd} → agent default ({def}, this window)"));
         }
     }
+}
+
+/// Whether a failed effort clear is a runtime that doesn't know
+/// [`CLEAR_LEVEL`] (its `unknown effort '<level>'` error).
+fn rejects_clear_level(err: &str) -> bool {
+    err.contains(&format!("'{CLEAR_LEVEL}'"))
 }
 
 #[cfg(test)]
