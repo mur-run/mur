@@ -109,30 +109,58 @@ async fn run(app: &mut App, half: Half, arg: Option<String>, save: bool) {
         app.push_error(e);
         return;
     }
-    let now = SessionChoice::runtime_now(&app.home, &app.agent);
-    let p = plan(&app.choice, half, now.as_deref());
-    let sent = if p == Plan::Dial {
-        let params = match half {
-            Half::Model => app.choice.clear_model_params(),
-            Half::Effort => app.choice.clear_effort_params(),
-        };
-        let method = if half == Half::Model {
-            "model/set"
-        } else {
-            "effort/set"
-        };
-        let (h, ag) = (app.home.clone(), app.agent.clone());
-        let guard: ClearGuard = app.choice.clear_guard();
-        let dial = move || guard.exclusive(|| dial_running(&h, &ag, method, params));
-        Some(match tokio::task::spawn_blocking(dial).await {
-            Ok(Ok(reply)) => Sent::Held(reply),
-            Ok(Err(e)) => Sent::Failed(format!("{e:#}")),
-            Err(e) => Sent::Failed(e.to_string()),
-        })
+    if plan(&app.choice, half, None) == Plan::AlreadyDefault {
+        apply(app, half, Plan::AlreadyDefault, None);
+        return;
+    }
+    let params = match half {
+        Half::Model => app.choice.clear_model_params(),
+        Half::Effort => app.choice.clear_effort_params(),
+    };
+    let method = if half == Half::Model {
+        "model/set"
     } else {
-        None
+        "effort/set"
+    };
+    // Plan AND dial under the resend lock: a resend in flight when the
+    // clear began finishes first, so the plan sees what it put on the
+    // runtime — a `LocalOnly` decided beside it would let it re-apply the
+    // choice this clear drops.
+    let (h, ag) = (app.home.clone(), app.agent.clone());
+    let snap = app.choice.clone();
+    let guard: ClearGuard = app.choice.clear_guard();
+    let work = move || {
+        guard.exclusive(|| {
+            decide(
+                &snap,
+                half,
+                || SessionChoice::runtime_now(&h, &ag),
+                || dial_running(&h, &ag, method, params),
+            )
+        })
+    };
+    let (p, sent) = match tokio::task::spawn_blocking(work).await {
+        Ok(r) => r,
+        Err(e) => (Plan::Dial, Some(Sent::Failed(e.to_string()))),
     };
     apply(app, half, p, sent);
+}
+
+/// Plan against the runtime running now and, for [`Plan::Dial`], dial it.
+/// Runs inside [`ClearGuard::exclusive`].
+pub(super) fn decide(
+    choice: &SessionChoice,
+    half: Half,
+    now: impl FnOnce() -> Option<String>,
+    dial: impl FnOnce() -> anyhow::Result<Value>,
+) -> (Plan, Option<Sent>) {
+    let now = now();
+    let p = plan(choice, half, now.as_deref());
+    let sent = (p == Plan::Dial).then(|| match dial() {
+        Ok(reply) => Sent::Held(reply),
+        Err(e) => Sent::Failed(format!("{e:#}")),
+    });
+    (p, sent)
 }
 
 fn name(half: Half) -> &'static str {

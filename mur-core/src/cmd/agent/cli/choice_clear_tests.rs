@@ -237,3 +237,58 @@ fn a_clear_waits_for_a_resend_in_flight_and_outdates_it() {
         "an outdated turn put the cleared choice back"
     );
 }
+
+/// A clear that finds the runtime not holding the choice must not decide
+/// `LocalOnly` beside a resend still putting it there: planned under the
+/// resend lock, it sees the resend's result and dials. Both halves.
+#[test]
+fn a_clear_planned_beside_a_resend_sees_what_it_put_on_the_runtime() {
+    use std::sync::mpsc;
+
+    for half in [Half::Model, Half::Effort] {
+        let mut c = SessionChoice::default();
+        match half {
+            Half::Model => c.model_ref = Some("m".into()),
+            Half::Effort => c.effort = Some(Effort::Low),
+        }
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        let a = c.prepare_for_test(Some("7@t"));
+        let turn = std::thread::spawn(move || {
+            let send = |_: &str, _: Value| {
+                entered_tx.send(()).unwrap();
+                go_rx.recv().unwrap();
+                Ok(())
+            };
+            a.run_with(json!({}), send, Ok, |_| {}).unwrap();
+        });
+        entered_rx.recv().unwrap();
+
+        // Mid-resend the runtime does not hold it yet: a lock-free plan
+        // would say LocalOnly.
+        assert_eq!(plan(&c, half, Some("7@t")), Plan::LocalOnly);
+        let (guard, snap) = (c.clear_guard(), c.clone());
+        let clear = std::thread::spawn(move || {
+            guard.exclusive(|| {
+                decide(
+                    &snap,
+                    half,
+                    || Some("7@t".into()),
+                    || Ok(json!({ SCOPE_KEY: SCOPE_SESSION })),
+                )
+            })
+        });
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        go_tx.send(()).unwrap();
+        turn.join().unwrap();
+        let (p, sent) = clear.join().unwrap();
+        // Effort held by a start that never confirmed session scope is
+        // refused rather than sent — still not a silent LocalOnly.
+        let want = match half {
+            Half::Model => Plan::Dial,
+            Half::Effort => Plan::RefuseUnscoped,
+        };
+        assert_eq!(p, want, "{half:?}");
+        assert_eq!(sent.is_some(), want == Plan::Dial);
+    }
+}
