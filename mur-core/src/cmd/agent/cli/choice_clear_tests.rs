@@ -292,3 +292,33 @@ fn a_clear_planned_beside_a_resend_sees_what_it_put_on_the_runtime() {
         assert_eq!(sent.is_some(), want == Plan::Dial);
     }
 }
+
+/// Review follow-up: a runtime with no session support at all. Its reply to a
+/// model clear carries no `scope`, and it rejects the effort clear word
+/// outright — both must keep the window's choice, never reset it locally.
+#[test]
+fn a_runtime_without_sessions_never_clears_the_window_choice() {
+    for half in [Half::Model, Half::Effort] {
+        let c = chosen();
+        let (p, sent) = decide(
+            &c,
+            half,
+            || Some(NOW.into()),
+            || match half {
+                Half::Model => Ok(json!({ "model_ref": null })),
+                Half::Effort => Err(anyhow::anyhow!("unknown effort 'default'")),
+            },
+        );
+        assert_eq!(p, Plan::Dial, "{half:?}");
+        let mut app = app_with(c);
+        apply(&mut app, half, p, sent);
+        assert_eq!(app.choice.model_ref.as_deref(), Some("fast"), "{half:?}");
+        assert_eq!(app.choice.effort, Some(Effort::Low), "{half:?}");
+        let line = last_line(&app);
+        let want = match half {
+            Half::Model => "predates",
+            Half::Effort => "unknown effort",
+        };
+        assert!(line.contains(want), "{half:?}: {line}");
+    }
+}
