@@ -158,12 +158,23 @@ fn exported_names(segs: &[Vec<Word>]) -> HashSet<String> {
     out
 }
 
-/// May this segment carry the opaque names it references? Only quoted, only
-/// in a sink, only at or past the sink's first value position, and only as
-/// the whole word `"$NAME"` / `"${NAME}"`: any operator inside the braces
-/// (`${x@P}` re-expands the value as a prompt string, running its `$(…)`;
-/// `${x:-$(…)}`, `${!x}`) is refused.
+/// May this segment stand beside the opaque names? Two rules, both
+/// structural, because naming the variable is not the only way to read it:
+/// bash evaluates a bare name as arithmetic inside an array subscript
+/// (`${y[x]}`), an offset (`${y:x}`) and `$[x]`, and a value of `a[$(cmd)]`
+/// runs `cmd`. Nothing in such a word has to mention the opaque variable (it
+/// can arrive through a visible one: `y=x; "${arr[y]}"`), so with any opaque
+/// name in play:
+///  - a word holding `$` must be exactly `$NAME` / `${NAME}` (any other
+///    expansion form asks); and
+///  - a use of an opaque name is only ever quoted, in a sink, at or past the
+///    sink's first value position, as that whole word. `${x@P}` re-expands
+///    the value as a prompt string, `${x:-$(…)}` and `${!x}` run code: all
+///    refused by the first rule or the second.
 fn opaque_uses_ok(seg: &[Word], opaque: &HashSet<String>) -> bool {
+    if opaque.is_empty() {
+        return true;
+    }
     let sink = OPAQUE_SINKS
         .iter()
         .find(|(h, _)| !seg[0].quoted && seg[0].text == *h)
@@ -173,13 +184,15 @@ fn opaque_uses_ok(seg: &[Word], opaque: &HashSet<String>) -> bool {
             .iter()
             .any(|n| opaque.contains(*n))
     };
+    // The whole word is one reference to an opaque name and nothing else.
+    let whole_ref = |w: &Word| var_ref(&w.text).is_some_and(|n| opaque.contains(n));
     // `test`/`[` read some operands as more than a string: `-v` names a
     // variable and `-eq` evaluates arithmetic, and both expand an array index
     // (`a[$(…)]`) in bash 4.2+. An opaque value can itself *be* such an
     // operator at run time, so checking literal words is not enough: beside
     // an opaque value only the fixed shapes `OP X` and `X OP Y` are accepted,
     // with OP a literal string operator, so every opaque word is an operand.
-    if sink.is_some() && seg[0].text != "echo" && seg.iter().any(uses) {
+    if sink.is_some() && seg[0].text != "echo" {
         let lit = |w: &Word, ops: &[&str]| !w.quoted && !uses(w) && ops.contains(&w.text.as_str());
         let mut args = &seg[1..];
         if seg[0].text == "[" {
@@ -212,7 +225,7 @@ fn opaque_uses_ok(seg: &[Word], opaque: &HashSet<String>) -> bool {
                 return false;
             }
             if uses(w) {
-                return w.quoted && var_ref(&w.text).is_some_and(|n| opaque.contains(n));
+                return w.quoted && whole_ref(w);
             }
             !w.text.contains(['$', '`'])
         };
@@ -226,14 +239,11 @@ fn opaque_uses_ok(seg: &[Word], opaque: &HashSet<String>) -> bool {
         }
     }
     seg.iter().enumerate().all(|(i, w)| {
-        let hits = referenced_names(&w.text)
-            .iter()
-            .any(|n| opaque.contains(*n));
-        !hits
-            || (w.quoted
-                && !w.bare_expansion
-                && sink.is_some_and(|from| i >= from)
-                && var_ref(&w.text).is_some_and(|n| opaque.contains(n)))
+        if w.text.contains('$') && var_ref(&w.text).is_none() {
+            return false;
+        }
+        !uses(w)
+            || (w.quoted && !w.bare_expansion && sink.is_some_and(|from| i >= from) && whole_ref(w))
     })
 }
 

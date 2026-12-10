@@ -371,6 +371,22 @@ fn substitution_outside_the_proved_shapes_still_asks() {
         r#"x=$(cat f); [ "$x" = "$y" ]"#,
         r#"x=$(cat f); test "$x" = "${y}""#,
         r#"x=$(cat f); test "$x" = "a$y""#,
+        // A bare name is read as arithmetic inside an array subscript,
+        // `${y:off}` and `$[…]`: a value of `a[$(cmd)]` runs `cmd`. Nothing
+        // in the word needs to name the opaque variable, so with any opaque
+        // name in play a `$` word must be exactly `$NAME` / `${NAME}`.
+        r#"x=$(cat f); echo "${y[x]}""#,
+        r#"x=$(cat f); ls "${y[x]}""#,
+        r#"x=$(cat f); echo "${y:x}""#,
+        r#"x=$(cat f); echo "$[x]""#,
+        r#"for i in $(cat f); do echo "${arr[i]}"; done"#,
+        r#"x=$(cat f); y=x; echo "${arr[y]}""#,
+        r#"x=$(cat f); y=x; ls "${arr[y]}""#,
+        r#"x=$(cat f); y=x; echo "${arr[$y]}""#,
+        // `test -v` / `-eq` read a bare name too, with no `$` in the word:
+        // the fixed `test` shapes apply whenever an opaque name exists.
+        r#"x=$(cat f); test -v 'arr[x]'"#,
+        r#"x=$(cat f); [ -v 'arr[x]' ]"#,
         r#"x=$(cat f); test "$x" = "${y:-a}""#,
         r#"x=$(cat f); test "$x" = "${!y}""#,
         r#"x=$(cat f); test -z "$x" "$@""#,
