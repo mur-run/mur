@@ -1,7 +1,7 @@
 //! Differential tests for the `printf` read rule: the allowlist is only as
-//! good as its agreement with the real shell, so every accepted format is
-//! run in `bash` and must exit 0 and leave every shell variable and the cwd
-//! alone.
+//! good as its agreement with the real shell, so each accepted format in the
+//! `PRINTF_SAFE` fixture is run in `bash` and must exit 0 and leave every
+//! shell variable and the cwd alone.
 //!
 //! The file check is narrow on purpose: it only sees an entry still present
 //! in the fresh, empty directory the command ran in. A write elsewhere, a
