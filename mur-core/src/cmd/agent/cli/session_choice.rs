@@ -27,8 +27,8 @@ use std::sync::{Arc, Mutex};
 use anyhow::Result;
 use mur_common::llm::Effort;
 use mur_common::session_choice::{
-    EXPECT_EFFORT, EXPECT_MODEL, EXPECT_PARAM, MISMATCH_MARKER, SCOPE_KEY, SCOPE_SESSION,
-    SESSION_PARAM,
+    CLEAR_LEVEL, EXPECT_EFFORT, EXPECT_MODEL, EXPECT_PARAM, MISMATCH_MARKER, SCOPE_KEY,
+    SCOPE_SESSION, SESSION_PARAM,
 };
 use serde_json::{Value, json};
 
@@ -61,6 +61,10 @@ pub struct SessionChoice {
     /// Shared with in-flight [`TurnSync`]s, which record a resend only once
     /// it succeeded — a failed one is retried on the next turn.
     applied: Arc<Mutex<Applied>>,
+    /// Held across a resend's generation check and its dials, and across a
+    /// clear's generation bump and its dial, so the two never interleave.
+    /// Separate from `applied` so the UI thread never waits on a dial.
+    sync: Arc<Mutex<()>>,
 }
 
 impl Default for SessionChoice {
@@ -71,6 +75,7 @@ impl Default for SessionChoice {
             effort: None,
             effort_scoped_at: None,
             applied: Arc::default(),
+            sync: Arc::default(),
         }
     }
 }
@@ -111,7 +116,16 @@ impl SessionChoice {
 
     /// `effort/set` params that drop this window's choice.
     pub fn clear_effort_params(&self) -> Value {
-        json!({ "level": null, SESSION_PARAM: self.id })
+        json!({ "level": CLEAR_LEVEL, SESSION_PARAM: self.id })
+    }
+
+    /// What a clear's dial runs under, movable to a blocking thread: see
+    /// [`ClearGuard::exclusive`].
+    pub fn clear_guard(&self) -> ClearGuard {
+        ClearGuard {
+            applied: Arc::clone(&self.applied),
+            sync: Arc::clone(&self.sync),
+        }
     }
 
     /// Back to the agent's model: the runtime no longer holds one for us.
@@ -152,6 +166,11 @@ impl SessionChoice {
         })
     }
 
+    #[cfg(test)]
+    pub(super) fn prepare_for_test(&self, runtime: Option<&str>) -> TurnSync {
+        self.turn_sync(runtime.map(str::to_string))
+    }
+
     fn turn_sync(&self, runtime: Option<String>) -> TurnSync {
         TurnSync {
             id: self.id.clone(),
@@ -161,6 +180,7 @@ impl SessionChoice {
             generation: self.applied().generation,
             runtime,
             applied: Arc::clone(&self.applied),
+            sync: Arc::clone(&self.sync),
         }
     }
 
@@ -210,6 +230,27 @@ impl SessionChoice {
     }
 }
 
+/// Serializes a clear against in-flight resends.
+#[derive(Debug, Clone)]
+pub struct ClearGuard {
+    applied: Arc<Mutex<Applied>>,
+    sync: Arc<Mutex<()>>,
+}
+
+impl ClearGuard {
+    /// Run `dial` with no resend in flight, after outdating every turn
+    /// readied so far: a resend either finished before this began, or runs
+    /// after it and sees a newer generation — never between.
+    pub fn exclusive<T>(&self, dial: impl FnOnce() -> T) -> T {
+        let _held = self.sync.lock().unwrap_or_else(|e| e.into_inner());
+        self.applied
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .generation += 1;
+        dial()
+    }
+}
+
 /// One turn's view of this window's choice, and the means to put it back on
 /// the runtime when the runtime does not hold it.
 #[derive(Debug)]
@@ -224,6 +265,7 @@ pub struct TurnSync {
     /// [`Applied::generation`] when this snapshot was taken.
     generation: u64,
     applied: Arc<Mutex<Applied>>,
+    sync: Arc<Mutex<()>>,
 }
 
 impl TurnSync {
@@ -242,7 +284,7 @@ impl TurnSync {
         self.run_with(params, send, dial_turn, note)
     }
 
-    fn run_with(
+    pub(super) fn run_with(
         &self,
         mut params: Value,
         mut send: impl FnMut(&str, Value) -> Result<()>,
@@ -295,6 +337,8 @@ impl TurnSync {
         if !(model || effort) {
             return None;
         }
+        // Check and send as one step against a clear ([`ClearGuard`]).
+        let _held = self.sync.lock().unwrap_or_else(|e| e.into_inner());
         // The window's choice changed after this turn was readied (a
         // `/model --clear` while it waited, say): this snapshot is older
         // than what the window shows, so sending it would undo the change.
@@ -502,7 +546,7 @@ mod tests {
         );
         assert_eq!(
             c.clear_effort_params(),
-            json!({ "level": null, SESSION_PARAM: c.id })
+            json!({ "level": CLEAR_LEVEL, SESSION_PARAM: c.id })
         );
     }
 

@@ -2,7 +2,7 @@
 //! agent's own model / effort.
 //!
 //! The runtime already drops a session's choice on a session-tagged null
-//! (`model/set {model_ref: null}`, `effort/set {level: null}`); this is the
+//! (`model/set {model_ref: null}`, `effort/set {level: "default"}`); this is the
 //! typed command and the client-side reset of [`SessionChoice`].
 //!
 //! Order of checks ([`plan`]):
@@ -13,17 +13,24 @@
 //!    local reset is the whole clear; no dial, no compatibility question.
 //! 3. Otherwise the clear is dialed — for effort only when THIS runtime
 //!    start answered our `/effort` with `scope: session`. A runtime that
-//!    predates sessions ignores the session id, so `effort/set {level: null}`
+//!    predates sessions ignores the session id, so a null level
 //!    would clear the *whole agent's* effort until a restart; a scope seen on
 //!    an earlier start says nothing about the one running now.
 //!    (`model/set` null is harmless there: rejected as a missing field.)
+//!
+//! The check in 3 is advice, not the safety: the runtime can be replaced
+//! between [`plan`] and the dial. What makes the dial safe is its params —
+//! `level: "default"` ([`mur_common::session_choice::CLEAR_LEVEL`]) is
+//! rejected by a runtime that predates sessions rather than read as an
+//! agent-wide clear. The dial also runs under [`ClearGuard::exclusive`], so
+//! no turn resends the old choice across it.
 
 use mur_common::session_choice::{SCOPE_KEY, SCOPE_SESSION};
 use serde_json::Value;
 
 use super::app::App;
 use super::model_cmd;
-use super::session_choice::{SessionChoice, dial_running};
+use super::session_choice::{ClearGuard, SessionChoice, dial_running};
 
 const ALREADY_DEFAULT: &str = "already on the agent's default";
 
@@ -115,13 +122,13 @@ async fn run(app: &mut App, half: Half, arg: Option<String>, save: bool) {
             "effort/set"
         };
         let (h, ag) = (app.home.clone(), app.agent.clone());
-        Some(
-            match tokio::task::spawn_blocking(move || dial_running(&h, &ag, method, params)).await {
-                Ok(Ok(reply)) => Sent::Held(reply),
-                Ok(Err(e)) => Sent::Failed(format!("{e:#}")),
-                Err(e) => Sent::Failed(e.to_string()),
-            },
-        )
+        let guard: ClearGuard = app.choice.clear_guard();
+        let dial = move || guard.exclusive(|| dial_running(&h, &ag, method, params));
+        Some(match tokio::task::spawn_blocking(dial).await {
+            Ok(Ok(reply)) => Sent::Held(reply),
+            Ok(Err(e)) => Sent::Failed(format!("{e:#}")),
+            Err(e) => Sent::Failed(e.to_string()),
+        })
     } else {
         None
     };

@@ -166,3 +166,74 @@ fn an_agent_wide_reply_keeps_the_choice_and_says_so() {
     assert_eq!(app.choice.effort, Some(Effort::Low));
     assert!(last_line(&app).contains("agent-wide"));
 }
+
+/// Re-review Critical: the runtime may be swapped for an older build between
+/// `plan` and the dial. The params alone must keep that from widening: an
+/// old runtime parses `level` as an effort, so it must not be null (= clear
+/// the agent) and must not be a real level.
+#[test]
+fn the_effort_clear_cannot_be_read_as_an_agent_wide_clear() {
+    let level = SessionChoice::default().clear_effort_params()["level"].clone();
+    let word = level.as_str().expect("a string, never null");
+    assert!(
+        word.parse::<Effort>().is_err(),
+        "{word} must not be a level"
+    );
+}
+
+/// Re-review Important: a resend that passed its generation check must not
+/// land after a clear. With a turn mid-resend, the clear waits for it; the
+/// turn readied before the clear then resends nothing.
+#[test]
+fn a_clear_waits_for_a_resend_in_flight_and_outdates_it() {
+    use std::sync::mpsc;
+    use std::sync::{Arc, Mutex};
+
+    let mut c = SessionChoice::default();
+    c.effort = Some(Effort::Low);
+    let order = Arc::new(Mutex::new(Vec::<&str>::new()));
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (go_tx, go_rx) = mpsc::channel::<()>();
+
+    // Turn A: stale effort, its resend parks inside the send.
+    let a = c.prepare_for_test(Some("7@t"));
+    let o = Arc::clone(&order);
+    let turn = std::thread::spawn(move || {
+        let send = |_: &str, _: Value| {
+            entered_tx.send(()).unwrap();
+            go_rx.recv().unwrap();
+            o.lock().unwrap().push("resend");
+            Ok(())
+        };
+        a.run_with(json!({}), send, Ok, |_| {}).unwrap();
+    });
+    entered_rx.recv().unwrap();
+
+    // The clear starts while A is mid-send: it must not dial until A is done.
+    let guard = c.clear_guard();
+    let o = Arc::clone(&order);
+    let clear = std::thread::spawn(move || guard.exclusive(|| o.lock().unwrap().push("clear")));
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert!(
+        order.lock().unwrap().is_empty(),
+        "clear ran during a resend"
+    );
+    go_tx.send(()).unwrap();
+    turn.join().unwrap();
+    clear.join().unwrap();
+    assert_eq!(*order.lock().unwrap(), ["resend", "clear"]);
+
+    // Turn B readied before the clear finished: its snapshot is outdated.
+    let b = c.prepare_for_test(Some("7@t"));
+    c.clear_guard().exclusive(|| ());
+    let resent = std::cell::Cell::new(false);
+    let send = |_: &str, _: Value| {
+        resent.set(true);
+        Ok(())
+    };
+    b.run_with(json!({}), send, Ok, |_| {}).unwrap();
+    assert!(
+        !resent.get(),
+        "an outdated turn put the cleared choice back"
+    );
+}
