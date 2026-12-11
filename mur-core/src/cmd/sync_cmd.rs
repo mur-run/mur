@@ -4,6 +4,8 @@ use crate::capture;
 use crate::inject;
 
 mod device;
+#[allow(dead_code)] // wired into ensure_mur_skill in Task 10, which removes this allow
+mod skill_bundle;
 mod skill_install;
 mod transport;
 
