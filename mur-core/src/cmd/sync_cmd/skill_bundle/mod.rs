@@ -14,7 +14,6 @@ mod state;
 #[cfg(test)]
 mod tests;
 
-#[allow(unused_imports)] // consumed from Task 3 on; Task 10 removes this allow
 pub(crate) use fsops::{BundleFs, ProcessTempNamer, RealFs, TempNamer};
 use std::collections::BTreeSet;
 use std::io;
@@ -96,7 +95,10 @@ pub(crate) fn install_skill_bundle(
 ) -> BundleOutcome {
     let name = skill.name;
     let dir = skills_root.join(name);
-    if !needs_bundle_install(fs, &dir, skill.entries) {
+    // A skill with a legacy list must run even with an empty table, or its
+    // pre-manifest files could never be cleaned up once a release drops them.
+    let has_legacy = !legacy_paths(name).is_empty();
+    if !has_legacy && !needs_bundle_install(fs, &dir, skill.entries) {
         return BundleOutcome::Untouched;
     }
     let _lock = match lock::lock_skill_dir(fs, &dir) {
@@ -135,4 +137,55 @@ pub(crate) fn install_skill_bundle(
         tracing::warn!(skill = name, path = %dir.join(MANIFEST_FILE).display(), error = %e, "bundle: final manifest not written; next install converges");
     }
     BundleOutcome::Completed
+}
+
+/// Row shape of the generated `BUILTIN_SKILL_BUNDLES` table (Task 1).
+pub(crate) type BundleTable = [(&'static str, &'static str, &'static [u8], bool)];
+
+pub(crate) fn entries_for(table: &'static BundleTable, skill: &str) -> Vec<BundleEntry> {
+    table
+        .iter()
+        .filter(|(s, ..)| *s == skill)
+        .map(|&(_, relpath, bytes, is_exec)| BundleEntry {
+            relpath,
+            bytes,
+            is_exec,
+        })
+        .collect()
+}
+
+/// Runs for every builtin name (not only table skills), so a skill whose
+/// last bundle file was dropped still has its manifest cleaned up.
+pub(crate) fn install_builtin_bundles(
+    fs: &dyn BundleFs,
+    namer: &dyn TempNamer,
+    skills_root: &Path,
+    names: &[&str],
+    shadowed: &std::collections::HashSet<&str>,
+    table: &'static BundleTable,
+) {
+    for name in names {
+        if shadowed.contains(name) {
+            continue; // step 1: shadowed skills are not read or written
+        }
+        let entries = entries_for(table, name);
+        install_skill_bundle(
+            fs,
+            namer,
+            skills_root,
+            &BundleSkill {
+                name,
+                entries: &entries,
+            },
+        );
+    }
+    for (skill, rel, ..) in table {
+        if !names.contains(skill) {
+            tracing::warn!(
+                skill,
+                path = rel,
+                "bundle: table skill is not in the builtin install list"
+            );
+        }
+    }
 }
