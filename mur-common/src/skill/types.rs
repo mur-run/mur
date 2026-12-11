@@ -111,6 +111,14 @@ pub enum TriggerKind {
     Manual,
 }
 
+/// Subdirectories of a skill directory that hold bundled files (spec
+/// 2026-12-11 builtin skill bundles §3). Single runtime source of the list,
+/// shared by the installer (`mur-core`) and the bundle hint
+/// (`mur-agent-runtime`). `mur-core/build/bundle_scan.rs` keeps a copy
+/// because a build script cannot depend on this crate; a unit test keeps
+/// the two equal.
+pub const SKILL_BUNDLE_SUBDIRS: &[&str] = &["scripts", "references", "assets"];
+
 #[cfg(test)]
 mod tests {
     use super::*;
