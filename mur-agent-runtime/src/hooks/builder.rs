@@ -12,6 +12,33 @@ use super::{
 use crate::companion::voice::{VoiceInput, compose_with_overrides};
 use crate::voice::stt::{VadGate, WhisperStt};
 
+/// Tool name `mur-mcp-server` serves the stub's retrieval route under.
+const RETRIEVE_TOOL: &str = "mur_retrieve";
+
+/// Whether `profile` has any way to read an offloaded output back: the `bash`
+/// builtin (`mur retrieve <hash>`) or a `mur-mcp-server` entry
+/// serving `mur_retrieve`, neither denied by a tool rule.
+///
+/// The compression stub tells the model to call `mur_retrieve`. An agent with
+/// neither route (a research worker whose only tool is its gateway) cannot, so
+/// offloading its page fetches strands the content behind a hash it can never
+/// open. Such agents must see their tool output in full.
+fn agent_can_retrieve(profile: &AgentProfile) -> bool {
+    use mur_common::agent::{ToolPolicy, resolve_tool_policy_opt};
+    let rules = &profile.entitlements.tools;
+    let open = |tool: &str| resolve_tool_policy_opt(rules, tool) != Some(ToolPolicy::Deny);
+    if open("bash") {
+        return true;
+    }
+    profile.mcp_servers.iter().any(|m| {
+        std::path::Path::new(&m.command)
+            .file_name()
+            .and_then(|n| n.to_str())
+            == Some(mur_common::exec::MCP_SERVER_BIN)
+            && open(&format!("mcp__{}__{RETRIEVE_TOOL}", m.name))
+    })
+}
+
 /// Build the `HookChain` for `profile`.
 ///
 /// Mandatory tier (always present, fixed order):
@@ -37,6 +64,7 @@ pub fn build_chain(profile: &AgentProfile, agent_home: &Path, mur_home: &Path) -
     let ccfg = mur_compress::CompressConfig::load(mur_home);
     if ccfg.auto.enabled
         && ccfg.auto.agent_runtime
+        && agent_can_retrieve(profile)
         && let Some(dir) = mur_compress::store_path::store_dir_for_home(agent_home)
     {
         chain.push(Arc::new(super::compress::CompressHook::new(
@@ -102,4 +130,64 @@ pub fn build_chain(profile: &AgentProfile, agent_home: &Path, mur_home: &Path) -
     }
 
     HookChain::new(chain)
+}
+
+#[cfg(test)]
+mod retrieve_tests {
+    use super::agent_can_retrieve;
+    use mur_common::agent::{AgentProfile, McpServerEntry, ToolPolicy, ToolRule};
+
+    fn rule(pattern: &str, policy: ToolPolicy) -> ToolRule {
+        serde_yaml_ng::from_str(&format!(
+            "pattern: \"{pattern}\"\npolicy: {}\n",
+            match policy {
+                ToolPolicy::Allow => "allow",
+                ToolPolicy::Ask => "ask",
+                ToolPolicy::Deny => "deny",
+            }
+        ))
+        .unwrap()
+    }
+
+    fn server(name: &str, command: &str) -> McpServerEntry {
+        serde_yaml_ng::from_str(&format!("name: {name}\ncommand: {command}\n")).unwrap()
+    }
+
+    /// A research worker: one gateway, `bash` denied. Nothing can open a hash.
+    #[test]
+    fn a_gateway_only_worker_cannot_retrieve() {
+        let mut p = AgentProfile::default_for_tests();
+        p.mcp_servers = vec![server("research-gateway", "mur-research-gateway")];
+        p.entitlements.tools = vec![rule("bash", ToolPolicy::Deny)];
+        assert!(!agent_can_retrieve(&p));
+    }
+
+    #[test]
+    fn bash_is_a_retrieval_route() {
+        let p = AgentProfile::default_for_tests();
+        assert!(agent_can_retrieve(&p));
+    }
+
+    #[test]
+    fn a_first_party_mcp_server_is_a_retrieval_route() {
+        let mut p = AgentProfile::default_for_tests();
+        p.entitlements.tools = vec![rule("bash", ToolPolicy::Deny)];
+        p.mcp_servers = vec![server(
+            "mur-tools",
+            "/home/x/.mur/mcp-servers/mur-mcp-server",
+        )];
+        assert!(agent_can_retrieve(&p));
+        p.entitlements
+            .tools
+            .push(rule("mcp__mur-tools__*", ToolPolicy::Deny));
+        assert!(!agent_can_retrieve(&p));
+    }
+
+    #[test]
+    fn a_third_party_server_is_not() {
+        let mut p = AgentProfile::default_for_tests();
+        p.entitlements.tools = vec![rule("bash", ToolPolicy::Deny)];
+        p.mcp_servers = vec![server("github", "/usr/bin/github-mcp")];
+        assert!(!agent_can_retrieve(&p));
+    }
 }
