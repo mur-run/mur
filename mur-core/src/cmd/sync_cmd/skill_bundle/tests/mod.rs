@@ -1,3 +1,4 @@
+mod apply_tests;
 mod atomic_tests;
 mod legacy_tests;
 mod lock_tests;
