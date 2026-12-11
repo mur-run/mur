@@ -3,6 +3,7 @@
 //! `BundleFs` so tests can fault-inject it (plan assumption A2). Invariant:
 //! no `Drop` impl in this module performs filesystem cleanup.
 
+mod atomic;
 mod fsops;
 mod lock;
 mod resolver;
