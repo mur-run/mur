@@ -701,6 +701,7 @@ export function NewProviderPanel({
         provider: preset.key,
         baseUrl: baseUrl.trim() || undefined,
         apiKey: apiKey.trim() || undefined,
+        secretKind,
       });
       setDiscovered(result);
       const pre = new Set(
@@ -768,12 +769,26 @@ export function NewProviderPanel({
       </div>
 
       <div className="ml-field">
-        <label className="ml-label">{t("lib.apiKey")}</label>
+        <label className="ml-label">
+          {t(
+            secretKind === "env"
+              ? "lib.envVarLabel"
+              : secretKind === "file"
+                ? "lib.filePathLabel"
+                : "lib.apiKey",
+          )}
+        </label>
         <input
           className="ml-input"
-          type="password"
+          type={secretKind === "keychain" ? "password" : "text"}
           value={apiKey}
-          placeholder={t("lib.apiKeyPlaceholder")}
+          placeholder={t(
+            secretKind === "env"
+              ? "lib.envVarPlaceholder"
+              : secretKind === "file"
+                ? "lib.filePathPlaceholder"
+                : "lib.apiKeyPlaceholder",
+          )}
           autoComplete="off"
           onChange={(e) => setApiKey(e.target.value)}
         />
