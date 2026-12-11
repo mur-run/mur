@@ -1,6 +1,8 @@
 mod apply_tests;
 mod atomic_tests;
+mod crash_tests;
 mod finish_tests;
+mod install_tests;
 mod legacy_tests;
 mod lock_tests;
 mod resolver_tests;

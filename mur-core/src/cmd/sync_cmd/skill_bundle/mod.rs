@@ -16,6 +16,9 @@ mod tests;
 
 #[allow(unused_imports)] // consumed from Task 3 on; Task 10 removes this allow
 pub(crate) use fsops::{BundleFs, ProcessTempNamer, RealFs, TempNamer};
+use std::collections::BTreeSet;
+use std::io;
+use std::path::Path;
 
 /// Per-skill manifest of the relpaths MUR wrote (spec §5).
 pub(crate) const MANIFEST_FILE: &str = ".mur-bundle-manifest";
@@ -53,4 +56,83 @@ pub(crate) struct BundleEntry {
     pub(crate) relpath: &'static str,
     pub(crate) bytes: &'static [u8],
     pub(crate) is_exec: bool,
+}
+
+/// One builtin skill's bundle table slice.
+pub(crate) struct BundleSkill<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) entries: &'a [BundleEntry],
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum BundleOutcome {
+    /// No entries and no manifest: nothing read, nothing created.
+    Untouched,
+    /// Skipped or stopped early with a warn (spec §5 failure table).
+    Skipped,
+    /// Steps 1–8 ran (individual entries may still have failed or conflicted).
+    Completed,
+}
+
+/// Spec §5 preamble: run only when the skill has table entries or already
+/// has a manifest. An inconclusive check runs it, so step 3 can warn.
+pub(crate) fn needs_bundle_install(
+    fs: &dyn BundleFs,
+    skill_dir: &Path,
+    entries: &[BundleEntry],
+) -> bool {
+    if !entries.is_empty() {
+        return true;
+    }
+    !matches!(fs.lstat(&skill_dir.join(MANIFEST_FILE)), Err(e) if e.kind() == io::ErrorKind::NotFound)
+}
+
+/// Steps 2–8 for one skill; step 1 (shadowing) is the caller's check.
+pub(crate) fn install_skill_bundle(
+    fs: &dyn BundleFs,
+    namer: &dyn TempNamer,
+    skills_root: &Path,
+    skill: &BundleSkill,
+) -> BundleOutcome {
+    let name = skill.name;
+    let dir = skills_root.join(name);
+    if !needs_bundle_install(fs, &dir, skill.entries) {
+        return BundleOutcome::Untouched;
+    }
+    let _lock = match lock::lock_skill_dir(fs, &dir) {
+        Ok(l) => l,
+        Err(why) => {
+            tracing::warn!(skill = name, path = %dir.display(), reason = why.as_str(), "bundle: install skipped");
+            return BundleOutcome::Skipped;
+        }
+    };
+    let plan = match state::plan_skill(fs, &dir, name, skill.entries) {
+        state::Step3::Proceed(p) => p,
+        state::Step3::Skip(why) => {
+            tracing::warn!(skill = name, path = %dir.display(), reason = why.as_str(), "bundle: install skipped");
+            return BundleOutcome::Skipped;
+        }
+    };
+    if let Err(why) = legacy::commit_legacy(fs, namer, &dir, name, &plan) {
+        tracing::warn!(skill = name, path = %dir.display(), reason = why.as_str(), "bundle: legacy migration not committed, install skipped");
+        return BundleOutcome::Skipped;
+    }
+    let confirmed = apply::write_entries(fs, namer, &dir, name, &plan);
+    let m1 = apply::m1_set(&plan, &confirmed);
+    if let Err(e) = apply::write_m1(fs, namer, &dir, &m1) {
+        tracing::warn!(skill = name, path = %dir.join(MANIFEST_FILE).display(), error = %e, "bundle: manifest not written, stale removal skipped");
+        return BundleOutcome::Skipped;
+    }
+    let new: BTreeSet<String> = skill
+        .entries
+        .iter()
+        .map(|e| e.relpath.to_string())
+        .collect();
+    let removed = finish::remove_stale(fs, &dir, name, &plan, &new);
+    finish::cleanup_empty_dirs(fs, &dir, &removed);
+    let fin = finish::final_manifest_set(fs, &dir, name, &m1, &plan.deferred);
+    if let Err(e) = finish::write_final_manifest(fs, namer, &dir, &fin) {
+        tracing::warn!(skill = name, path = %dir.join(MANIFEST_FILE).display(), error = %e, "bundle: final manifest not written; next install converges");
+    }
+    BundleOutcome::Completed
 }
