@@ -205,8 +205,9 @@ impl Jobs {
         Ok(())
     }
 
-    /// TERM then KILL every group, synchronously and with no grace: the drop
-    /// and panic path, where nothing is left to wait on an escalation.
+    /// Kill every group, synchronously and with no grace: TERM then KILL
+    /// where TERM is graceful, the single forced TERM where it is not. The
+    /// drop and panic path, where nothing is left to wait on an escalation.
     pub fn kill_all_now(&mut self) {
         self.kill_all_with(TERM_IS_GRACEFUL, signal_group);
     }

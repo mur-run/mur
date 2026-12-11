@@ -608,10 +608,10 @@ async fn shutdown_with_no_jobs_is_instant() {
     assert!(t0.elapsed() < shell::KILL_GRACE / 4);
 }
 
-/// How many times `shutdown` runs the forced kill on one job: once from
-/// `signal_all`, then TERM and KILL from `kill_all_now`.
+/// How many times `shutdown` runs the forced kill on one job: only the
+/// `signal_all` TERM, which is already `taskkill /F /T` (#2809).
 #[cfg(windows)]
-const KILLS_PER_JOB: u32 = 3;
+const KILLS_PER_JOB: u32 = 1;
 
 /// About 29 s of a process that needs no stdin. `ping`, not `timeout`: the
 /// latter refuses a null stdin. By full path, so the runner's PATH does not
@@ -628,7 +628,7 @@ const WIN_LONG_CMD: &str = r"%SystemRoot%\System32\PING.EXE -n 30 127.0.0.1 >NUL
 async fn shutdown_skips_the_grace_where_term_is_already_forced() {
     // `taskkill` is a process per call and a loaded runner stretches it, so
     // price the kills on a scratch tree first. Measured against the bare
-    // grace, three slow kills would read as a wait that never happened.
+    // grace, slow kills would read as a wait that never happened.
     let (mut scratch, scratch_pid) = shell::spawn(WIN_LONG_CMD, None).await.expect("scratch");
     let t0 = std::time::Instant::now();
     for _ in 0..KILLS_PER_JOB {

@@ -63,8 +63,9 @@ pub(super) fn spool_dir(app: &App) -> PathBuf {
 }
 
 /// Quit's teardown: give every job's group SIGTERM, wait up to `KILL_GRACE`
-/// for them to go (not at all where TERM is already forced), KILL whatever
-/// is left, then remove this session's spools.
+/// for them to go and KILL whatever is left, then remove this session's
+/// spools. Where TERM is already a forced tree kill (Windows) there is
+/// nothing left to wait on or escalate, so the TERM is the whole teardown.
 ///
 /// Runs before the terminal is restored, so a job printing from its TERM
 /// handler cannot scribble over the shell prompt. `Drop for Jobs` stays the
@@ -72,21 +73,19 @@ pub(super) fn spool_dir(app: &App) -> PathBuf {
 pub(super) async fn shutdown(app: &mut App) {
     if !app.jobs.is_empty() {
         app.jobs.signal_all(shell::SIGTERM_NUM);
-        // pid 0 is a state-machine stand-in, never a process: `kill(0, 0)`
-        // probes our own group and would always answer "alive".
-        let pids: Vec<u32> = app.jobs.pids().into_iter().filter(|&p| p != 0).collect();
         // Where TERM is already a forced kill (Windows), waiting out the
-        // grace only delays quit: `pid_alive` cannot report the exit there.
-        let grace = if shell::TERM_IS_GRACEFUL {
-            shell::KILL_GRACE
-        } else {
-            Duration::ZERO
-        };
-        let deadline = Instant::now() + grace;
-        while Instant::now() < deadline && pids.iter().any(|&p| shell::pid_alive(p)) {
-            tokio::time::sleep(SHUTDOWN_POLL).await;
+        // grace only delays quit (`pid_alive` cannot report the exit there)
+        // and a KILL would re-run a synchronous `taskkill` on a dead tree.
+        if shell::TERM_IS_GRACEFUL {
+            // pid 0 is a state-machine stand-in, never a process: `kill(0, 0)`
+            // probes our own group and would always answer "alive".
+            let pids: Vec<u32> = app.jobs.pids().into_iter().filter(|&p| p != 0).collect();
+            let deadline = Instant::now() + shell::KILL_GRACE;
+            while Instant::now() < deadline && pids.iter().any(|&p| shell::pid_alive(p)) {
+                tokio::time::sleep(SHUTDOWN_POLL).await;
+            }
+            app.jobs.kill_all_now();
         }
-        app.jobs.kill_all_now();
     }
     match std::fs::remove_dir_all(spool_dir(app)) {
         Ok(()) => {}
