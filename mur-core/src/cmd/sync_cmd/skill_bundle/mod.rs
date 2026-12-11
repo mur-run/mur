@@ -5,6 +5,7 @@
 
 mod apply;
 mod atomic;
+mod finish;
 mod fsops;
 mod legacy;
 mod lock;
