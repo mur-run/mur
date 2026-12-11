@@ -85,7 +85,10 @@ fn scan_root(root: &Path, skill: &str, out: &mut Vec<ScannedEntry>) -> Result<()
             ));
         }
         if !md.is_dir() {
-            return Err(format!("{}: bundle subdirectory must be a directory", dir.display()));
+            return Err(format!(
+                "{}: bundle subdirectory must be a directory",
+                dir.display()
+            ));
         }
         let mut files = Vec::new();
         walk(&dir, sub, &mut files)?;
@@ -121,7 +124,10 @@ pub fn scan(skills_dir: &Path, extra: &[(PathBuf, String)]) -> Result<Vec<Scanne
         let md = std::fs::symlink_metadata(&child)
             .map_err(|e| format!("{}: cannot stat: {e}", child.display()))?;
         if md.file_type().is_symlink() {
-            return Err(format!("{}: symlinks are not allowed in the skill root", child.display()));
+            return Err(format!(
+                "{}: symlinks are not allowed in the skill root",
+                child.display()
+            ));
         }
         if md.is_dir() {
             if !child.join(SKILL_MANIFEST).is_file() {
@@ -196,8 +202,14 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let skills = t.path().join("skills");
         write(&skills.join("mur_context.yaml"), "name: mur-context\n");
-        write(&skills.join("mur-brainstorm/skill.yaml"), "name: mur-brainstorm\n");
-        write(&skills.join("mur-brainstorm/scripts/new-spec.sh"), "#!/bin/sh\n");
+        write(
+            &skills.join("mur-brainstorm/skill.yaml"),
+            "name: mur-brainstorm\n",
+        );
+        write(
+            &skills.join("mur-brainstorm/scripts/new-spec.sh"),
+            "#!/bin/sh\n",
+        );
         write(&skills.join("mur-brainstorm/references/a.md"), "a");
         write(&skills.join("mur-brainstorm/scripts/.hidden"), "x");
         write(&skills.join("mur-brainstorm/notes.txt"), "not a bundle dir");
@@ -210,7 +222,10 @@ mod tests {
 
     #[test]
     fn subdirs_match_runtime_constant() {
-        assert_eq!(BUNDLE_SUBDIRS, mur_common::skill::types::SKILL_BUNDLE_SUBDIRS);
+        assert_eq!(
+            BUNDLE_SUBDIRS,
+            mur_common::skill::types::SKILL_BUNDLE_SUBDIRS
+        );
     }
 
     #[test]
@@ -234,7 +249,10 @@ mod tests {
     #[test]
     fn flat_and_directory_with_same_name_fails_naming_skill() {
         let (_t, skills, extra) = fixture();
-        write(&skills.join("mur_brainstorm.yaml"), "name: mur-brainstorm\n");
+        write(
+            &skills.join("mur_brainstorm.yaml"),
+            "name: mur-brainstorm\n",
+        );
         let err = scan(&skills, &extra).unwrap_err();
         assert!(err.contains("mur-brainstorm"), "{err}");
     }
@@ -244,7 +262,10 @@ mod tests {
         let (_t, skills, extra) = fixture();
         fs::create_dir_all(skills.join("orphan/scripts")).unwrap();
         let err = scan(&skills, &extra).unwrap_err();
-        assert!(err.contains("orphan") && err.contains(SKILL_MANIFEST), "{err}");
+        assert!(
+            err.contains("orphan") && err.contains(SKILL_MANIFEST),
+            "{err}"
+        );
     }
 
     #[cfg(unix)]
@@ -268,5 +289,56 @@ mod tests {
         let b = generate(&scan(&skills, &extra).unwrap()).unwrap();
         assert_eq!(a, b);
         assert!(a.contains("(\"browser\", \"references/auth.md\","), "{a}");
+    }
+
+    /// Compiles the generated table with `rustc` from PATH and checks the
+    /// bytes come back. Skipped with a notice when `rustc` is absent (A5).
+    #[test]
+    fn space_and_non_ascii_path_compiles_and_round_trips() {
+        let t = tempfile::tempdir().unwrap();
+        // On unix the root also holds a `"`, which raw interpolation cannot survive.
+        let root_name = if cfg!(unix) {
+            "sk ills é \"q\""
+        } else {
+            "sk ills é"
+        };
+        let skills = t.path().join(root_name);
+        write(&skills.join("café dir/skill.yaml"), "name: x\n");
+        write(
+            &skills.join("café dir/references/naïve file.md"),
+            "héllo bytes",
+        );
+        let table = generate(&scan(&skills, &[]).unwrap()).unwrap();
+        let src = t.path().join("main.rs");
+        fs::write(
+            &src,
+            format!(
+                "{table}\nfn main() {{ let (s, r, b, x) = BUILTIN_SKILL_BUNDLES[0]; \
+                 print!(\"{{}}|{{}}|{{}}|{{}}\", s, r, String::from_utf8_lossy(b), x); }}\n"
+            ),
+        )
+        .unwrap();
+        let bin = t.path().join("rt");
+        let status = match std::process::Command::new("rustc")
+            .arg(&src)
+            .arg("-o")
+            .arg(&bin)
+            .status()
+        {
+            Ok(s) => s,
+            Err(_) => {
+                eprintln!("NOTICE: rustc not on PATH; round-trip test skipped (assumption A5)");
+                return;
+            }
+        };
+        assert!(
+            status.success(),
+            "generated table did not compile:\n{table}"
+        );
+        let out = std::process::Command::new(&bin).output().unwrap();
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap(),
+            "café dir|references/naïve file.md|héllo bytes|false"
+        );
     }
 }
