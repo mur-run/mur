@@ -4,6 +4,7 @@
 //! no `Drop` impl in this module performs filesystem cleanup.
 
 mod fsops;
+mod lock;
 mod resolver;
 #[cfg(test)]
 mod tests;
