@@ -208,7 +208,7 @@ pub(crate) fn ensure_mur_skill(home: &std::path::Path, mur_root: &std::path::Pat
         ),
         (
             "mur-brainstorm",
-            include_str!("../../skills/mur_brainstorm.yaml"),
+            include_str!("../../skills/mur-brainstorm/skill.yaml"),
         ),
         (
             "mur-domain-modeling",

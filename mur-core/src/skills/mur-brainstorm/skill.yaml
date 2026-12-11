@@ -34,6 +34,7 @@ content:
        testing.
     6. Write the spec to `docs/superpowers/specs/YYYY-MM-DD-<topic>-design.md`
        (follow the project's own convention if it differs) and commit it.
+       To create the dated skeleton, run this skill's bundled `scripts/new-spec.sh <english-topic> [specs-dir]`; it prints the new path and never overwrites.
     7. Self-review the spec: placeholders, contradictions, ambiguity, scope.
        Fix inline.
     8. Ask the user to review the written spec. On approval, hand off to

@@ -388,3 +388,6 @@ mod gitattributes_tests;
 
 #[cfg(test)]
 mod never_shadow_tests;
+
+#[cfg(all(test, unix))]
+mod new_spec_script_tests;
