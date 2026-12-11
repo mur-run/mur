@@ -17,10 +17,59 @@ impl TiktokenCounter {
     }
 }
 
+/// Longest slice handed to tiktoken in one call.
+///
+/// cl100k matches a run of letters or whitespace as a single piece, and BPE on
+/// one piece is quadratic: a 64 KiB run of `x` takes ~10 s (debug build), and a 2 MiB run
+/// overflows fancy-regex's backtrack stack, which tiktoken unwraps into a
+/// panic. Bounding every slice bounds every piece, so the worst case is linear
+/// in the input. 256 B keeps a pathological slice well under a millisecond.
+const MAX_ENCODE_BYTES: usize = 256;
+
 impl TokenCounter for TiktokenCounter {
     fn count(&self, text: &str) -> usize {
-        self.bpe.encode_with_special_tokens(text).len()
+        encode_slices(text, MAX_ENCODE_BYTES)
+            .map(|s| self.bpe.encode_with_special_tokens(s).len())
+            .sum()
     }
+}
+
+/// Splits `text` into slices of at most `max` bytes (or one char, if a single
+/// char is wider). Each cut lands just before the last space in the window
+/// that follows a non-whitespace char: cl100k starts a ` word` piece there
+/// anyway, so ordinary prose counts the same as unsplit. Other whitespace is
+/// not a safe cut (`.\n` is one piece). A window with no such space is cut
+/// hard, which only shifts the count by a token or two per slice.
+fn encode_slices(text: &str, max: usize) -> impl Iterator<Item = &str> {
+    let mut rest = text;
+    std::iter::from_fn(move || {
+        if rest.is_empty() {
+            return None;
+        }
+        if rest.len() <= max {
+            return Some(std::mem::take(&mut rest));
+        }
+        let mut window = max;
+        while !rest.is_char_boundary(window) {
+            window -= 1;
+        }
+        if window == 0 {
+            window = rest.chars().next().map_or(rest.len(), char::len_utf8);
+        }
+        let cut = rest[..window]
+            .rmatch_indices(' ')
+            .map(|(i, _)| i)
+            .find(|&i| {
+                rest[..i]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| !c.is_whitespace())
+            })
+            .unwrap_or(window);
+        let (head, tail) = rest.split_at(cut);
+        rest = tail;
+        Some(head)
+    })
 }
 
 pub struct HeuristicCounter;
@@ -48,6 +97,38 @@ mod tests {
         let c = TiktokenCounter::new().expect("cl100k_base loads");
         // tiktoken may tokenize "hello world" as 2 tokens; allow >=2 for vocab flexibility
         assert!(c.count("hello world") >= 2);
+    }
+
+    /// Regression: a long run of one character class used to overflow
+    /// fancy-regex's backtrack stack inside tiktoken, which unwraps the
+    /// error and panics the runtime worker mid-turn.
+    #[test]
+    fn tiktoken_survives_long_single_class_runs() {
+        let c = TiktokenCounter::new().expect("cl100k_base loads");
+        for run in ["x", " "] {
+            let text = run.repeat(2 * 1024 * 1024);
+            assert!(c.count(&text) > 0, "run of {run:?} counted");
+        }
+    }
+
+    #[test]
+    fn slicing_leaves_prose_counts_unchanged() {
+        let c = TiktokenCounter::new().expect("cl100k_base loads");
+        let prose =
+            "The quick brown fox jumps over the lazy dog.\n  Indented, then\ttab.\n\n".repeat(120);
+        assert!(prose.len() > 4 * MAX_ENCODE_BYTES);
+        let unsplit = c.bpe.encode_with_special_tokens(&prose).len();
+        assert_eq!(c.count(&prose), unsplit);
+    }
+
+    #[test]
+    fn slices_cover_input_within_bound_on_char_boundaries() {
+        let text = format!("{}é漢字 tail{}", "x".repeat(3000), " y".repeat(900));
+        let slices: Vec<&str> = encode_slices(&text, 7).collect();
+        assert_eq!(slices.concat(), text);
+        assert!(slices.iter().all(|s| s.len() <= 7));
+        // A window narrower than one char still makes progress.
+        assert_eq!(encode_slices("漢字", 1).collect::<Vec<_>>(), ["漢", "字"]);
     }
 
     #[test]
