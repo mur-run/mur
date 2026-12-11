@@ -5,6 +5,7 @@
 
 mod atomic;
 mod fsops;
+mod legacy;
 mod lock;
 mod resolver;
 mod state;
