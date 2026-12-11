@@ -308,9 +308,9 @@ pub(crate) fn ensure_mur_skill(home: &std::path::Path, mur_root: &std::path::Pat
     // `symlink_skill_dir` below, so the whole-directory symlink into each
     // tool dir picks the files up unchanged.
     let names: Vec<&str> = skills.iter().map(|(n, _)| *n).collect();
-    crate::cmd::sync_cmd::skill_bundle::install_builtin_bundles(
-        &crate::cmd::sync_cmd::skill_bundle::RealFs,
-        &crate::cmd::sync_cmd::skill_bundle::ProcessTempNamer,
+    skill_bundle::install_builtin_bundles(
+        &skill_bundle::RealFs,
+        &skill_bundle::ProcessTempNamer,
         &mur_skills_dir,
         &names,
         &shadowed,
