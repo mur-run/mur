@@ -6,6 +6,7 @@
 mod fsops;
 mod lock;
 mod resolver;
+mod state;
 #[cfg(test)]
 mod tests;
 
@@ -40,4 +41,12 @@ pub(crate) fn legacy_paths(skill: &str) -> &'static [&'static str] {
         .find(|(name, _)| *name == skill)
         .map(|(_, paths)| *paths)
         .unwrap_or(&[])
+}
+
+/// One bundle file of a skill (a row of `BUILTIN_SKILL_BUNDLES`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BundleEntry {
+    pub(crate) relpath: &'static str,
+    pub(crate) bytes: &'static [u8],
+    pub(crate) is_exec: bool,
 }

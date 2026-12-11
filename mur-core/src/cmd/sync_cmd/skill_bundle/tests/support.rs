@@ -199,6 +199,21 @@ pub(crate) fn skill_dir(t: &tempfile::TempDir, name: &str) -> PathBuf {
     d
 }
 
+pub(crate) fn entry(rel: &'static str, bytes: &'static [u8]) -> super::super::BundleEntry {
+    super::super::BundleEntry {
+        relpath: rel,
+        bytes,
+        is_exec: rel.starts_with("scripts/"),
+    }
+}
+
+pub(crate) fn proceed(s: super::super::state::Step3) -> super::super::state::Plan {
+    match s {
+        super::super::state::Step3::Proceed(p) => p,
+        super::super::state::Step3::Skip(why) => panic!("expected Proceed, got Skip({why})"),
+    }
+}
+
 #[test]
 fn temp_name_is_hidden_and_tagged() {
     assert_eq!(
