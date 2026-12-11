@@ -42,7 +42,10 @@ fn existing_lock_file_is_not_truncated() {
     let t = tempfile::tempdir().unwrap();
     let d = skill_dir(&t, "s");
     write(&d.join(LOCK_FILE), "prior");
-    let _l = lock_skill_dir(&RealFs, &d).unwrap();
+    let l = lock_skill_dir(&RealFs, &d).unwrap();
+    // Release first: Windows byte-range locks are mandatory and block reads
+    // through a second handle. Truncation happens at open, so it is already visible.
+    drop(l);
     assert_eq!(read_string(&d.join(LOCK_FILE)), "prior");
 }
 

@@ -75,7 +75,7 @@ impl FaultFs {
             .lock()
             .unwrap()
             .iter()
-            .filter(|(o, p)| *o == op && p.to_string_lossy().contains(needle))
+            .filter(|(o, p)| *o == op && slashed(p).contains(needle))
             .count()
     }
 
@@ -85,7 +85,7 @@ impl FaultFs {
             let mut rules = self.rules.lock().unwrap();
             let mut fired = None;
             for r in rules.iter_mut().filter(|r| r.op == op) {
-                if p.to_string_lossy().contains(&r.needle) {
+                if slashed(p).contains(&r.needle) {
                     r.seen += 1;
                     if r.seen == r.nth && fired.is_none() {
                         fired = Some(r.action);
@@ -100,6 +100,11 @@ impl FaultFs {
             Some(Action::Kill) => std::panic::panic_any(KillMarker),
         }
     }
+}
+
+/// The path with `/` separators, so needles like `references/` match on Windows too.
+fn slashed(p: &Path) -> String {
+    p.to_string_lossy().replace('\\', "/")
 }
 
 impl BundleFs for FaultFs {
