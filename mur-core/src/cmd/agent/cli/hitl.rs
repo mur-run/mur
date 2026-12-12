@@ -204,6 +204,32 @@ pub(super) fn expire_stale_hitl(app: &mut App) -> bool {
     true
 }
 
+/// #2770: the runtime parked these approvals instead of denying them at the
+/// ordinary timeout. Move the on-screen request's and any queued one's
+/// `deadline` to now + `timeout_ms`, so neither the countdown nor
+/// [`expire_stale_hitl`] calls them auto-denied while they still wait.
+pub(super) fn extend_hitl(app: &mut App, hitl_ids: &[String], timeout_ms: u64) {
+    let deadline = StdInstant::now() + std::time::Duration::from_millis(timeout_ms);
+    let mut moved = false;
+    let shown = app.hitl.iter_mut();
+    let queued = app.hitl_queue.iter_mut().map(|(_, r)| r);
+    for req in shown.chain(queued) {
+        if hitl_ids.iter().any(|id| *id == req.hitl_id) {
+            req.deadline = deadline;
+            moved = true;
+        }
+    }
+    if moved {
+        app.push_system_sev(
+            "approval still waiting — nobody answered in time, so it is parked \
+             instead of denied"
+                .to_string(),
+            app::Severity::Info,
+        );
+        app.needs_full_redraw = true;
+    }
+}
+
 /// The slot emptied (decision, timeout, or auto-approval): show the next
 /// queued gate, if any. Runs after every event or stream message, so a gate
 /// answered by keypress promotes its successor on the same tick.

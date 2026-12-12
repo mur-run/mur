@@ -443,3 +443,34 @@ async fn enter_on_no_sends_the_reason_to_the_turn() {
         .any(|m| m.text.contains("steering: name it hello.txt instead"));
     assert!(steered, "the reason must reach the turn");
 }
+
+/// #2770: a parked approval's countdown moves, so the original deadline no
+/// longer retires it as "auto-denied"; requests not named keep theirs.
+#[test]
+fn approval_extended_moves_only_the_named_deadlines() {
+    let mut app = App::test_fixture_unpersisted();
+    gate(&mut app);
+    let past = std::time::Instant::now() - std::time::Duration::from_secs(1);
+    if let Some(req) = &mut app.hitl {
+        req.deadline = past;
+    }
+    let mut queued = app.hitl.clone().unwrap();
+    queued.hitl_id = "h2".into();
+    app.hitl_queue.push_back(("t1".into(), queued.clone()));
+    let mut other = queued;
+    other.hitl_id = "h3".into();
+    app.hitl_queue.push_back(("t1".into(), other));
+
+    extend_hitl(&mut app, &["h1".into(), "h2".into()], 7 * 24 * 3600 * 1000);
+
+    assert!(
+        !expire_stale_hitl(&mut app),
+        "the original deadline must not retire it"
+    );
+    assert!(app.hitl.is_some());
+    assert!(app.hitl_queue[0].1.deadline > std::time::Instant::now());
+    assert_eq!(
+        app.hitl_queue[1].1.deadline, past,
+        "unnamed request is untouched"
+    );
+}

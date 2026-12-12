@@ -100,3 +100,23 @@ fn parses_completed_running_flag() {
         other => panic!("{other:?}"),
     }
 }
+
+#[test]
+fn approval_extended_parses_and_a_frame_without_timeout_is_dropped() {
+    let p = serde_json::json!({
+        "batch_id": "b", "task_id": "t1", "hitl_ids": ["h1", "h2"], "timeout_ms": 5
+    });
+    match super::parse_approval_extended(&p) {
+        Some(StepEvent::ApprovalExtended {
+            task_id,
+            hitl_ids,
+            timeout_ms,
+        }) => assert_eq!(
+            (task_id.as_str(), hitl_ids, timeout_ms),
+            ("t1", vec!["h1".to_string(), "h2".to_string()], 5)
+        ),
+        other => panic!("expected ApprovalExtended, got {other:?}"),
+    }
+    let no_timeout = serde_json::json!({ "task_id": "t1", "hitl_ids": [] });
+    assert!(super::parse_approval_extended(&no_timeout).is_none());
+}

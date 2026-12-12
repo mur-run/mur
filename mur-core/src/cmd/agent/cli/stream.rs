@@ -107,6 +107,13 @@ pub enum StreamMsg {
     /// The egress proxy blocked a host (#1907). Turn-independent: the chip
     /// stays useful after the turn that triggered it ends.
     EgressDenied(mur_common::egress_event::EgressDenied),
+    /// #2770: the runtime parked these unanswered approvals instead of
+    /// denying them; their countdown moves to receipt + `timeout_ms`.
+    ApprovalExtended {
+        task_id: String,
+        hitl_ids: Vec<String>,
+        timeout_ms: u64,
+    },
     /// The attached `/review` worker asks the UI something (P3b-§4.1).
     ReviewReq(crate::cmd::fleet::review::murmur::bridge::DriverReq),
     /// The attached `/review` worker ended; sent once, last (P3b-§7.2).
@@ -140,7 +147,8 @@ impl StreamMsg {
             | StreamMsg::TurnLost { task_id, .. }
             | StreamMsg::StepStarted { task_id, .. }
             | StreamMsg::StepCompleted { task_id, .. }
-            | StreamMsg::StepTokens { task_id, .. } => Some(task_id),
+            | StreamMsg::StepTokens { task_id, .. }
+            | StreamMsg::ApprovalExtended { task_id, .. } => Some(task_id),
             StreamMsg::Note(_)
             | StreamMsg::EgressDenied(_)
             | StreamMsg::Expired { .. }
@@ -436,6 +444,15 @@ pub fn spawn_stream(
                             tokens,
                         },
                         crate::a2a_dial::StepEvent::EgressDenied(ev) => StreamMsg::EgressDenied(ev),
+                        crate::a2a_dial::StepEvent::ApprovalExtended {
+                            task_id,
+                            hitl_ids,
+                            timeout_ms,
+                        } => StreamMsg::ApprovalExtended {
+                            task_id,
+                            hitl_ids,
+                            timeout_ms,
+                        },
                     };
                     let _ = tx.blocking_send(msg);
                 },
