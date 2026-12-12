@@ -60,6 +60,7 @@ fn all_four_readers_agree_on_whether_a_response_closed_the_request() {
         let label = format!("{actor:?} / {surface:?} / allow={allow}");
         let tmp = TempDir::new().unwrap();
         let home = tmp.path();
+        let router = crate::channel_writer::plant_writer_identity(home);
         let svc = ChannelService::open(home).unwrap();
         let id = svc
             .create_for_agent("qa", mur_channel::service::ChannelOwner::Legacy)
@@ -81,8 +82,23 @@ fn all_four_readers_agree_on_whether_a_response_closed_the_request() {
             None,
         )
         .unwrap();
-        svc.append(&id, agent(), EventKind::HitlRequest, request, None)
+        svc.append(&id, agent(), EventKind::HitlRequest, request.clone(), None)
             .unwrap();
+        // The gate's own copy: router-signed with a signed issue time. The
+        // listing only shows a request `mur channel approve` would answer
+        // (#2836); the fleet rail folds the member's own.
+        let mut signed = request;
+        signed["issued_at"] = json!(chrono::Utc::now());
+        svc.append_signed(
+            &id,
+            &router,
+            0,
+            ChannelActor::System,
+            EventKind::HitlRequest,
+            signed,
+            None,
+        )
+        .unwrap();
         let resp_ev = svc
             .append(&id, actor, EventKind::HitlResponse, response, None)
             .unwrap();

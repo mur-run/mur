@@ -206,19 +206,38 @@ pub fn is_human_authority(ctx: &AuthorityCtx, ev: &ChannelEvent) -> bool {
     }
 }
 
-/// The request `hitl_id` names, if the router asked it.
+/// Why a `hitl_id` cannot be answered. One reason per refusal in
+/// [`request_to_answer`], so the pending listing and the answer path share a
+/// single rule (#2836): a gate is listed only if answering it can succeed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unanswerable {
+    /// No request carries this id.
+    NotFound,
+    /// Requests carry this id, but none is signed by the router.
+    NotRouterSigned,
+    /// The newest router-signed request has no signed `issued_at` (written
+    /// before MUR signed HITL times).
+    NoIssuedAt,
+    /// The newest router-signed request is outside its TTL or clock window.
+    Stale(mur_common::hitl::TimeFault),
+}
+
+/// The request `hitl_id` names, if it can still be answered at `now`.
 ///
 /// A response echoes its request's `action_hash`, and the gate releases on
 /// that hash. Answering a request an agent wrote would let it put a harmless
 /// `summary` in front of the hash of something else. The newest router-signed
 /// request with this id wins; one the router did not sign is never answered.
-pub fn request_to_answer(
-    mur_home: &Path,
-    channel_id: &str,
+/// A winner with no signed `issued_at`, or past its TTL, is refused rather
+/// than answered with a response the gate would ignore (#1764 option C).
+///
+/// Returns the winning event's `ts` with the request so a listing can show it.
+pub fn answerable_request(
+    ctx: &AuthorityCtx,
     events: &[ChannelEvent],
     hitl_id: &str,
-) -> Result<HitlRequest> {
-    let ctx = AuthorityCtx::load(mur_home, channel_id)?;
+    now: chrono::DateTime<chrono::Utc>,
+) -> std::result::Result<(chrono::DateTime<chrono::Utc>, HitlRequest), Unanswerable> {
     let mut unsigned_match = false;
     for e in events
         .iter()
@@ -231,34 +250,50 @@ pub fn request_to_answer(
         if r.hitl_id != hitl_id {
             continue;
         }
-        if is_control_plane_signed(&ctx, e) {
-            // Refuse what the gate would ignore, rather than write an answer
-            // that silently settles nothing (#1764 option C): a request with
-            // no signed `issued_at`, or one past its TTL, is not open.
-            let Some(asked) = r.issued_at else {
-                bail!(
-                    "HitlRequest {hitl_id} in channel {channel_id} has no signed issue time \
-                     (written before MUR signed HITL times) — it can no longer be answered; \
-                     re-run the action to be asked again"
-                );
-            };
-            if let Err(why) = mur_common::hitl::check_fresh(asked, chrono::Utc::now()) {
-                bail!(
-                    "HitlRequest {hitl_id} in channel {channel_id} can no longer be answered \
-                     ({why:?}); re-run the action to be asked again"
-                );
-            }
-            return Ok(r);
+        if !is_control_plane_signed(ctx, e) {
+            unsigned_match = true;
+            continue;
         }
-        unsigned_match = true;
+        let asked = r.issued_at.ok_or(Unanswerable::NoIssuedAt)?;
+        mur_common::hitl::check_fresh(asked, now).map_err(Unanswerable::Stale)?;
+        return Ok((e.ts, r));
     }
-    if unsigned_match {
-        bail!(
+    Err(if unsigned_match {
+        Unanswerable::NotRouterSigned
+    } else {
+        Unanswerable::NotFound
+    })
+}
+
+/// The request `hitl_id` names, if the router asked it and it can still be
+/// answered. [`answerable_request`] decides; this loads the channel's
+/// authority and turns a refusal into the operator-facing error.
+pub fn request_to_answer(
+    mur_home: &Path,
+    channel_id: &str,
+    events: &[ChannelEvent],
+    hitl_id: &str,
+) -> Result<HitlRequest> {
+    let ctx = AuthorityCtx::load(mur_home, channel_id)?;
+    match answerable_request(&ctx, events, hitl_id, chrono::Utc::now()) {
+        Ok((_, r)) => Ok(r),
+        Err(Unanswerable::NoIssuedAt) => bail!(
+            "HitlRequest {hitl_id} in channel {channel_id} has no signed issue time \
+             (written before MUR signed HITL times) — it can no longer be answered; \
+             re-run the action to be asked again"
+        ),
+        Err(Unanswerable::Stale(why)) => bail!(
+            "HitlRequest {hitl_id} in channel {channel_id} can no longer be answered \
+             ({why:?}); re-run the action to be asked again"
+        ),
+        Err(Unanswerable::NotRouterSigned) => bail!(
             "HitlRequest {hitl_id} in channel {channel_id} is not signed by MUR's router — \
              refusing to answer a question MUR did not ask"
-        );
+        ),
+        Err(Unanswerable::NotFound) => {
+            bail!("no pending HitlRequest {hitl_id} in channel {channel_id}")
+        }
     }
-    bail!("no pending HitlRequest {hitl_id} in channel {channel_id}")
 }
 
 #[cfg(test)]
