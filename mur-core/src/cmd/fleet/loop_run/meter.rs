@@ -65,26 +65,27 @@ pub(super) fn arm(meter: &OneShotBudget, cap: Option<f64>, spent: f64, metered: 
 /// ([`halt_signal`](super::super::control::halt_signal)): Stop, Cancel, the
 /// cap, Pause. A run whose budget is spent therefore ends on its limit instead
 /// of parking as a resumable pause. `pausable` gates only the pause half; the
-/// cap applies either way.
+/// cap applies either way. `job_id` is the job a cancel must name (`None`: no
+/// job is active, so cancel cannot fire); the returned latch records whether
+/// one did.
 pub(super) fn iteration_halt(
     mur_home: &Path,
     name: &str,
     run_id: &str,
+    job_id: Option<&str>,
     pausable: bool,
     meter: &Arc<OneShotBudget>,
-) -> HaltSignal {
+) -> (HaltSignal, super::super::control::CancelLatch) {
     super::super::control::halt_signal(
         mur_home,
         name,
         super::super::control::HaltScope {
             run_id,
-            // `None`: cancel is not wired into the loop yet.
-            job_id: None,
+            job_id,
             pausable,
             inner: Some(meter.halt_signal()),
         },
     )
-    .0
 }
 
 /// What one iteration is charged. Usage reported by either the member turns or

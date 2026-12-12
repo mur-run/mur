@@ -55,7 +55,7 @@ fn an_armed_meter_halts_mid_iteration_once_actual_spend_reaches_the_cap() {
     let m = meter();
     assert!(!arm(&m, Some(5.0), 0.0, 0.0), "nothing spent yet");
     let home = tempfile::tempdir().unwrap();
-    let halt = iteration_halt(home.path(), "dev", "r1", false, &m);
+    let halt = iteration_halt(home.path(), "dev", "r1", None, false, &m).0;
     spend(&m, 3_000);
     assert!(halt().is_none(), "$3 of $5 keeps running");
     spend(&m, 2_000);
@@ -101,7 +101,7 @@ fn an_uncapped_iteration_never_halts_on_cost() {
     assert!(!arm(&m, None, 0.0, 0.0));
     spend(&m, 10_000_000);
     let home = tempfile::tempdir().unwrap();
-    assert!(iteration_halt(home.path(), "dev", "r1", true, &m)().is_none());
+    assert!(iteration_halt(home.path(), "dev", "r1", None, true, &m).0().is_none());
 }
 
 /// Spec precedence is Stop, Cancel, Limit, Pause. This is the signal the loop
@@ -115,7 +115,7 @@ fn the_kill_switch_outranks_the_cap_and_the_cap_outranks_pause() {
     std::fs::create_dir_all(crate::cmd::fleet::store::fleet_dir(home, "dev")).unwrap();
     let m = meter();
     arm(&m, Some(1.0), 0.0, 0.0);
-    let halt = iteration_halt(home, "dev", "r1", true, &m);
+    let halt = iteration_halt(home, "dev", "r1", None, true, &m).0;
     std::fs::write(paused_path(home, "dev"), "run_id: r1\nrequested_at: t\n").unwrap();
     assert_eq!(
         halt(),
@@ -144,7 +144,7 @@ fn an_unpausable_iteration_still_halts_on_the_cap() {
     std::fs::create_dir_all(crate::cmd::fleet::store::fleet_dir(home, "dev")).unwrap();
     let m = meter();
     arm(&m, Some(1.0), 0.0, 0.0);
-    let halt = iteration_halt(home, "dev", "r1", false, &m);
+    let halt = iteration_halt(home, "dev", "r1", None, false, &m).0;
     std::fs::write(paused_path(home, "dev"), "run_id: r1\nrequested_at: t\n").unwrap();
     assert_eq!(halt(), None, "an unpausable run ignores the pause");
     spend(&m, 5_000);

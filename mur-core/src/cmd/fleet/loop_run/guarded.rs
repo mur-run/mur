@@ -490,6 +490,14 @@ async fn run_guarded_inner(
         } else {
             checkpoint::clear_pause_refusal(mur_home, name, &run_id);
         }
+        let (halt, cancel_latch) = super::meter::iteration_halt(
+            mur_home,
+            name,
+            &run_id,
+            active_job.as_ref().map(|j| j.id.as_str()),
+            pausable,
+            &meter,
+        );
         let opts = crate::executor::dag::DagExecOptions {
             // Fail-closed on the unattended loop path: never blanket-approve.
             // (No risk tier on fan-out steps today; this guards future
@@ -517,14 +525,13 @@ async fn run_guarded_inner(
             // yet started never start, and an in-flight member turn is
             // cancelled — instead of waiting for the next iteration's check.
             stop: Some(super::super::control::stop_signal(mur_home, name)),
-            // A pause reaches the in-flight iteration by the same route, but
-            // only when the checkpoint could carry this iteration's plan; a
-            // procedure over the cap makes the pause refused, not the run
-            // unresumable (design §4).
-            // #2082: the cost cap reaches into the iteration by the same route.
-            halt: Some(super::meter::iteration_halt(
-                mur_home, name, &run_id, pausable, &meter,
-            )),
+            // Pause, cancel and the cost cap reach the in-flight iteration by
+            // the same route, with precedence decided once in `halt_signal`
+            // (Stop, Cancel, the cap, Pause). `pausable` gates only the pause
+            // half (a procedure over the cap makes the pause refused, not the
+            // run unresumable, design §4). The latch is what the loop reads
+            // afterwards.
+            halt: Some(halt),
             deadline_at: Some(start.deadline_at(bounds.deadline)),
             needs: fleet.needs.clone(),
             // Same directory the routing note names: each delegate opens a
@@ -546,6 +553,34 @@ async fn run_guarded_inner(
         // Checked BEFORE synthesis on purpose: that turn is a paid LLM call,
         // and buying a summary of nothing is how the fabricated report got
         // written in the first place.
+        // `mur fleet cancel` named this iteration's job. The latch, not the
+        // sentinel file, answers: the DAG may have polled the signal more than
+        // once and the file is removed here. Checked before the pause and stop
+        // branches; a `.stopped` that is also set wins and falls through.
+        if cancel::cancelled_iteration(&cancel_latch, &out, mur_home, name, active_job.as_ref()) {
+            iteration += 1;
+            spent += iteration_cost(&meter, &mut metered);
+            cancel::record_cancel(
+                &cancel::CancelledIteration {
+                    mur_home,
+                    fleet: &fleet,
+                    svc: &svc,
+                    run_id: &run_id,
+                    iteration_run_id: &opts.run_id,
+                    iteration,
+                    spent,
+                },
+                active_job.as_mut(),
+                &progress,
+            );
+            cancel::advance_stuck_clock(
+                &svc,
+                &fleet.channel_id,
+                &mut last_seq,
+                &mut last_progress,
+            )?;
+            continue;
+        }
         // #2036: the kill-switch halted this iteration. Account what it burned,
         // mark the job canceled, and leave BEFORE synthesis — that turn is
         // another paid call the operator just asked not to make.
@@ -684,12 +719,12 @@ async fn run_guarded_inner(
         // is progress and resets the clock; a router-only iteration is not,
         // and neither is a consult (`Ask` / `AskReply`), which is written
         // beside the work rather than as part of it.
-        let events = svc.load_events(&fleet.channel_id)?;
-        let progressed = member_progressed(&events, last_seq);
-        last_seq = events.last().map(|e| e.seq).unwrap_or(last_seq);
-        if progressed {
-            last_progress = clock::Stopwatch::fresh();
-        }
+        let events = cancel::advance_stuck_clock(
+            &svc,
+            &fleet.channel_id,
+            &mut last_seq,
+            &mut last_progress,
+        )?;
 
         // Convergence: three policies, dispatched from the same `done_when`
         // string `done_policy()` classified against above. `Marker` is checked
