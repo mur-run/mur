@@ -42,6 +42,23 @@ pub const SCOPE_AGENT: &str = "agent";
 /// `effort/set` `level` that drops the caller's session effort. Not `null`:
 /// a runtime that predates sessions ignores [`SESSION_PARAM`] and reads a
 /// null level as "clear the whole agent's effort". This word is no effort
-/// level, so such a runtime rejects it instead — whichever runtime the clear
-/// ends up reaching, it can never widen to every window.
+/// level, so such a runtime rejects it instead — whichever runtime a
+/// `--clear` ends up reaching, that dial can never widen to every window.
+/// (A turn's resend of a window with no effort still sends a null level;
+/// this constant covers the typed clear only. That resend happens only after
+/// the runtime answered [`MISMATCH_MARKER`], which only a runtime that reads
+/// [`EXPECT_PARAM`] — and so has sessions — produces; a runtime that
+/// predates sessions never reaches it.)
 pub const CLEAR_LEVEL: &str = "default";
+
+/// The `model/set` error text for a `model_ref` that is absent or not a
+/// string. A runtime that predates sessions answers a model clear (a null
+/// `model_ref`) with it, and murmur reads it back to tell that runtime from
+/// a real failure — so both sides take it from here, and a reword on either
+/// side cannot silently break the other.
+pub const MISSING_MODEL_REF: &str = "missing 'model_ref' field";
+
+/// Prefix of the error `Effort`'s `FromStr` returns for a word that is no
+/// level, followed by the quoted word. A runtime that predates sessions
+/// rejects [`CLEAR_LEVEL`] with exactly this.
+pub const UNKNOWN_EFFORT_PREFIX: &str = "unknown effort";

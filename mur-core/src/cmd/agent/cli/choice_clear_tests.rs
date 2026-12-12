@@ -43,6 +43,11 @@ fn clear_refuses_save_and_a_name() {
     assert!(bad_combo("model", None, false).is_none());
     let save = bad_combo("effort", None, true).unwrap();
     assert!(save.contains("mur agent effort <agent> --clear"), "{save}");
+    // There is no `mur agent model` command: the model half must not point
+    // at one, but at the way a saved model is actually changed.
+    let save = bad_combo("model", None, true).unwrap();
+    assert!(!save.contains("mur agent model"), "{save}");
+    assert!(save.contains("/model <name> --save"), "{save}");
     assert!(
         bad_combo("model", Some("fast"), false)
             .unwrap()
@@ -304,9 +309,17 @@ fn a_runtime_without_sessions_never_clears_the_window_choice() {
             &c,
             half,
             || Some(NOW.into()),
+            // What such a runtime really answers, as `dial_method` reports
+            // it: a null `model_ref` is a missing field, and the clear word
+            // is not a level (the error is `Effort`'s own parse error).
             || match half {
-                Half::Model => Ok(json!({ "model_ref": null })),
-                Half::Effort => Err(anyhow::anyhow!("unknown effort 'default'")),
+                Half::Model => Err(anyhow::anyhow!(
+                    r#"agent 'coder' returned error: {{"code":-32602,"message":"invalid params: {MISSING_MODEL_REF}"}}"#
+                )),
+                Half::Effort => Err(anyhow::anyhow!(
+                    "{}",
+                    CLEAR_LEVEL.parse::<Effort>().unwrap_err()
+                )),
             },
         );
         assert_eq!(p, Plan::Dial, "{half:?}");
@@ -316,10 +329,11 @@ fn a_runtime_without_sessions_never_clears_the_window_choice() {
         assert_eq!(app.choice.effort, Some(Effort::Low), "{half:?}");
         let line = last_line(&app);
         let want = match half {
-            Half::Model => "predates",
+            Half::Model => "predates `/model --clear`",
             Half::Effort => "predates `/effort --clear`",
         };
         assert!(line.contains(want), "{half:?}: {line}");
+        assert!(line.contains("mur agent restart"), "{half:?}: {line}");
     }
 }
 
@@ -334,9 +348,7 @@ fn a_session_runtime_that_predates_the_clear_word_asks_for_a_restart() {
         &mut app,
         Half::Effort,
         Plan::Dial,
-        Some(Sent::Failed(
-            "unknown effort 'default' (valid: low, medium, high)".into(),
-        )),
+        Some(Sent::Failed(CLEAR_LEVEL.parse::<Effort>().unwrap_err())),
     );
     assert_eq!(app.choice.effort, Some(Effort::Low));
     let line = last_line(&app);

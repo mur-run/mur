@@ -28,12 +28,14 @@
 //! agent-wide clear. The dial also runs under [`ClearGuard::exclusive`], so
 //! no turn resends the old choice across it.
 
-use mur_common::session_choice::{CLEAR_LEVEL, SCOPE_KEY, SCOPE_SESSION};
+use mur_common::session_choice::{
+    CLEAR_LEVEL, MISSING_MODEL_REF, SCOPE_KEY, SCOPE_SESSION, UNKNOWN_EFFORT_PREFIX,
+};
 use serde_json::Value;
 
 use super::app::App;
 use super::model_cmd;
-use super::session_choice::{ClearGuard, SessionChoice, dial_running};
+use super::session_choice::{ClearGuard, SessionChoice, dial};
 
 const ALREADY_DEFAULT: &str = "already on the agent's default";
 
@@ -45,9 +47,15 @@ pub(super) fn is_session_scoped(reply: &Value) -> bool {
 /// What `--clear` may not be combined with, as the error to show.
 pub(super) fn bad_combo(cmd: &str, arg: Option<&str>, save: bool) -> Option<String> {
     if save {
+        // Effort has `mur agent effort <agent> --clear`; a saved model has
+        // no unset command, only a replacement.
+        let how = if cmd == "effort" {
+            "to reset the agent's saved default use `mur agent effort <agent> --clear`"
+        } else {
+            "to change the agent's saved default use `/model <name> --save`"
+        };
         return Some(format!(
-            "/{cmd} --clear can't be combined with --save — to reset the agent's saved default use `mur agent {} <agent> --clear`",
-            if cmd == "effort" { "effort" } else { "model" }
+            "/{cmd} --clear can't be combined with --save — {how}"
         ));
     }
     arg.map(|a| format!("/{cmd} --clear takes no argument (got {a})"))
@@ -139,7 +147,7 @@ async fn run(app: &mut App, half: Half, arg: Option<String>, save: bool) {
                 &snap,
                 half,
                 || SessionChoice::runtime_now(&h, &ag),
-                || dial_running(&h, &ag, method, params),
+                || dial(&h, &ag, method, params),
             )
         })
     };
@@ -193,13 +201,11 @@ pub(super) fn apply(app: &mut App, half: Half, plan: Plan, sent: Option<Sent>) {
         },
         // A runtime from before this clear word (sessions or not) rejects it
         // as an unknown level: the choice is kept, and only a restart helps.
-        (Plan::Dial, Some(Sent::Failed(e)))
-            if half == Half::Effort && rejects_clear_level(&e) =>
-        {
-            app.push_error(format!(
-                "couldn't clear: the running agent predates `/effort --clear` ({e}) — {restart}"
-            ))
-        }
+        // The same for a model: a runtime from before sessions reads
+        // `model_ref: null` as a missing field.
+        (Plan::Dial, Some(Sent::Failed(e))) if rejects_clear(half, &e) => app.push_error(
+            format!("couldn't clear: the running agent predates `/{cmd} --clear` ({e}) — {restart}"),
+        ),
         (Plan::Dial, Some(Sent::Failed(e))) => {
             app.push_system(format!("couldn't clear this window's {cmd} ({e})"))
         }
@@ -221,10 +227,14 @@ pub(super) fn apply(app: &mut App, half: Half, plan: Plan, sent: Option<Sent>) {
     }
 }
 
-/// Whether a failed effort clear is a runtime that doesn't know
-/// [`CLEAR_LEVEL`] (its `unknown effort '<level>'` error).
-fn rejects_clear_level(err: &str) -> bool {
-    err.contains(&format!("'{CLEAR_LEVEL}'"))
+/// Whether a failed clear is a runtime that doesn't know the clear request:
+/// for effort, [`CLEAR_LEVEL`] rejected as an unknown level (the error of
+/// `Effort`'s `FromStr`); for a model, a null `model_ref` read as missing.
+fn rejects_clear(half: Half, err: &str) -> bool {
+    match half {
+        Half::Model => err.contains(MISSING_MODEL_REF),
+        Half::Effort => err.contains(&format!("{UNKNOWN_EFFORT_PREFIX} '{CLEAR_LEVEL}'")),
+    }
 }
 
 #[cfg(test)]

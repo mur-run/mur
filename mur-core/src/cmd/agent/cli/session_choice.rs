@@ -453,11 +453,7 @@ pub(super) fn applied_where(reply: &Value, agent: &str) -> String {
 }
 
 /// Dial only a runtime that is already running.
-pub(super) fn dial_running(home: &Path, agent: &str, method: &str, params: Value) -> Result<Value> {
-    dial(home, agent, method, params)
-}
-
-fn dial(home: &Path, agent: &str, method: &str, params: Value) -> Result<Value> {
+pub(super) fn dial(home: &Path, agent: &str, method: &str, params: Value) -> Result<Value> {
     dial_method(home, agent, method, params, DialMode::RequireRunning)
 }
 

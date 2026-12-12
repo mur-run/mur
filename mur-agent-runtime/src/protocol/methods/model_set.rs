@@ -23,7 +23,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use mur_common::session_choice::{SCOPE_AGENT, SCOPE_KEY, SCOPE_SESSION};
+use mur_common::session_choice::{MISSING_MODEL_REF, SCOPE_AGENT, SCOPE_KEY, SCOPE_SESSION};
 use serde_json::{Value, json};
 
 use crate::llm::switchable::ModelSwitchHandle;
@@ -60,7 +60,7 @@ impl MethodHandler for ModelSetHandler {
         let model_ref = params
             .get("model_ref")
             .and_then(|v| v.as_str())
-            .ok_or_else(|| HandlerError::InvalidParams("missing 'model_ref' field".into()))?;
+            .ok_or_else(|| HandlerError::InvalidParams(MISSING_MODEL_REF.into()))?;
 
         // Build first, swap second: a ref the builder rejects leaves the old
         // client running and nothing half-switched.
@@ -231,5 +231,21 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, HandlerError::InvalidParams(_)));
+    }
+
+    /// Murmur tells a runtime without sessions from a real failure by this
+    /// text (see `MISSING_MODEL_REF`). Pin that a null `model_ref` with no
+    /// session — what such a runtime reads a clear as — still produces it.
+    #[tokio::test]
+    async fn a_null_model_ref_without_a_session_is_the_missing_field_error() {
+        let (h, _) = handle_with(Box::new(|_r| Ok(Arc::new(FixedClient { name: "x" }) as _)));
+        let err = h
+            .handle(Some(json!({"model_ref": null})), &RequestContext::none())
+            .await
+            .unwrap_err();
+        let HandlerError::InvalidParams(msg) = err else {
+            panic!("expected InvalidParams");
+        };
+        assert!(msg.contains(MISSING_MODEL_REF), "{msg}");
     }
 }
