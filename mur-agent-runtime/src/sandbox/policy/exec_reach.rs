@@ -100,6 +100,29 @@ impl SandboxPolicy {
         r
     }
 
+    /// Would this policy's seal on `backend` let the agent exec `path`?
+    /// `None` (no kernel backend on this platform) enforces nothing. Built
+    /// from [`Self::exec_reach`] plus the `mur` CLI denies (#2317), so it
+    /// answers the same question the kernel will. `path` should be canonical,
+    /// the form both backends check.
+    pub fn may_exec(&self, backend: Option<ExecBackend>, path: &Path) -> bool {
+        let Some(backend) = backend else {
+            return true;
+        };
+        let reach = self.exec_reach(backend);
+        if reach.unrestricted {
+            return true;
+        }
+        let denies = match backend {
+            ExecBackend::Seatbelt => self.mur_cli_exec_denies(),
+            ExecBackend::Landlock => self.landlock_exec_denies(),
+        };
+        if denies.iter().any(|d| d == path) {
+            return false;
+        }
+        reach.files.iter().any(|f| f == path) || reach.dirs.iter().any(|d| path.starts_with(d))
+    }
+
     /// Whether this backend's seal keeps the agent's own programs from
     /// reading its signing key (`identity.key`), so a HITL decision signed
     /// with that key can only have come from the runtime acting on a human

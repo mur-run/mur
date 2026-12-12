@@ -72,3 +72,47 @@ fn only_seatbelt_isolates_the_signing_key() {
     )));
     assert!(!SandboxPolicy::signing_key_isolated(None));
 }
+
+fn exe(path: &Path) {
+    std::fs::write(path, b"#!/bin/sh\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+/// A bin dir holding `mur` and an unrelated tool, granted as an exec dir:
+/// the tool runs, `mur` is refused (#2317) unless allowlisted by literal.
+#[test]
+fn may_exec_refuses_the_mur_cli_in_an_exec_dir_unless_allowlisted() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bin = std::fs::canonicalize(tmp.path()).unwrap();
+    exe(&bin.join("mur"));
+    exe(&bin.join("jq"));
+    for backend in [ExecBackend::Seatbelt, ExecBackend::Landlock] {
+        let mut pol = SandboxPolicy {
+            spawn_mode: SpawnMode::Allowlist,
+            fs_exec: vec![bin.clone()],
+            ..SandboxPolicy::default()
+        };
+        assert!(pol.may_exec(Some(backend), &bin.join("jq")), "{backend:?}");
+        assert!(
+            !pol.may_exec(Some(backend), &bin.join("mur")),
+            "{backend:?}"
+        );
+        pol.spawn_allowed_paths = vec![bin.join("mur")];
+        assert!(pol.may_exec(Some(backend), &bin.join("mur")), "{backend:?}");
+    }
+}
+
+#[test]
+fn may_exec_outside_every_grant_is_refused_and_any_or_no_backend_allows() {
+    let pol = strict_with_ssh();
+    assert!(!pol.may_exec(Some(ExecBackend::Seatbelt), &p("/elsewhere/mur")));
+    assert!(pol.may_exec(Some(ExecBackend::Seatbelt), &p("/usr/bin/ssh")));
+    assert!(pol.may_exec(None, &p("/elsewhere/mur")));
+    let mut any = strict_with_ssh();
+    any.spawn_mode = SpawnMode::Any;
+    assert!(any.may_exec(Some(ExecBackend::Landlock), &p("/elsewhere/mur")));
+}
