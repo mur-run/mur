@@ -84,6 +84,9 @@ pub struct Jobs {
     queued: Vec<Queued>,
     /// No cap: the spool dir is removed at exit and ids are per session.
     finished: Vec<Finished>,
+    /// Set once quit's teardown has signalled every group; `Drop` then has
+    /// nothing left to back-stop. Cleared by the next `insert`.
+    disarmed: bool,
 }
 
 impl Jobs {
@@ -114,6 +117,7 @@ impl Jobs {
             return Err(d);
         }
         self.next_id += 1;
+        self.disarmed = false;
         let id = self.next_id;
         self.jobs.push(Job {
             id,
@@ -225,6 +229,13 @@ impl Jobs {
         }
     }
 
+    /// Record that quit's teardown already signalled every group, so `Drop`
+    /// does not repeat it. Where TERM is a synchronous `taskkill` (Windows)
+    /// that repeat is a process spawn against a dead tree (#2809).
+    pub fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+
     pub fn signal_all(&self, sig: i32) {
         for job in &self.jobs {
             signal_group(job.pid, sig);
@@ -259,7 +270,9 @@ impl Jobs {
 
 impl Drop for Jobs {
     fn drop(&mut self) {
-        self.kill_all_now()
+        if !self.disarmed {
+            self.kill_all_now()
+        }
     }
 }
 
@@ -502,6 +515,26 @@ mod tests {
                 (0, SIGTERM_NUM),
                 (0, SIGKILL_NUM)
             ]
+        );
+    }
+
+    #[test]
+    fn insert_rearms_a_disarmed_table() {
+        let mut j = Jobs::default();
+        j.disarm();
+        assert!(j.disarmed);
+        j.insert(
+            det(1),
+            "x".into(),
+            Instant::now(),
+            String::new(),
+            origin(1, None),
+            None,
+        )
+        .unwrap();
+        assert!(
+            !j.disarmed,
+            "a job started after teardown must be killed on drop"
         );
     }
 

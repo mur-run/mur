@@ -86,6 +86,9 @@ pub(super) async fn shutdown(app: &mut App) {
             }
             app.jobs.kill_all_now();
         }
+        // Every group has been signalled; `Drop for Jobs` stays the backstop
+        // only for a panic that skips this function.
+        app.jobs.disarm();
     }
     match std::fs::remove_dir_all(spool_dir(app)) {
         Ok(()) => {}
