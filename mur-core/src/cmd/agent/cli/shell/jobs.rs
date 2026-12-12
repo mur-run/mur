@@ -77,7 +77,6 @@ pub struct Finished {
     pub spool: PathBuf,
 }
 
-#[derive(Default)]
 pub struct Jobs {
     next_id: u64,
     jobs: Vec<Job>,
@@ -87,6 +86,22 @@ pub struct Jobs {
     /// Set once quit's teardown has signalled every group; `Drop` then has
     /// nothing left to back-stop. Cleared by the next `insert`.
     disarmed: bool,
+    /// How a group is signalled. Always `signal_group` outside tests, which
+    /// swap in a recorder to count what quit's teardown really sends.
+    signal: fn(u32, i32),
+}
+
+impl Default for Jobs {
+    fn default() -> Self {
+        Self {
+            next_id: 0,
+            jobs: Vec::new(),
+            queued: Vec::new(),
+            finished: Vec::new(),
+            disarmed: false,
+            signal: signal_group,
+        }
+    }
 }
 
 impl Jobs {
@@ -213,7 +228,7 @@ impl Jobs {
     /// where TERM is graceful, the single forced TERM where it is not. The
     /// drop and panic path, where nothing is left to wait on an escalation.
     pub fn kill_all_now(&mut self) {
-        self.kill_all_with(TERM_IS_GRACEFUL, signal_group);
+        self.kill_all_with(TERM_IS_GRACEFUL, self.signal);
     }
 
     /// `kill_all_now` with the platform facts injected, so both shapes are
@@ -232,13 +247,23 @@ impl Jobs {
     /// Record that quit's teardown already signalled every group, so `Drop`
     /// does not repeat it. Where TERM is a synchronous `taskkill` (Windows)
     /// that repeat is a process spawn against a dead tree (#2809).
+    ///
+    /// The trade: `signal_group` reports no failure on either platform, so
+    /// a `taskkill` that missed a live group is not retried here either.
+    /// Before #2809 the second `taskkill` was that retry, by accident.
     pub fn disarm(&mut self) {
         self.disarmed = true;
     }
 
+    /// Test seam: route every group signal through `f` instead of the OS.
+    #[cfg(test)]
+    pub fn set_signal(&mut self, f: fn(u32, i32)) {
+        self.signal = f;
+    }
+
     pub fn signal_all(&self, sig: i32) {
         for job in &self.jobs {
-            signal_group(job.pid, sig);
+            (self.signal)(job.pid, sig);
         }
     }
 
@@ -301,6 +326,28 @@ pub fn route_job_output(
         ),
         (Home::Current, true, Some(task)) => JobRoute::Steer(task.to_string()),
         _ => JobRoute::Queue,
+    }
+}
+
+/// Stand-in for `signal_group` in tests (see `Jobs::set_signal`): records
+/// every `(pid, sig)` instead of delivering it. Thread-local, so tests that
+/// share a process (plain `cargo test`) never see each other's signals; every
+/// caller runs on one thread, `#[tokio::test]` being a current-thread runtime.
+#[cfg(test)]
+pub mod signal_probe {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static SENT: RefCell<Vec<(u32, i32)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub fn record(pid: u32, sig: i32) {
+        SENT.with(|s| s.borrow_mut().push((pid, sig)));
+    }
+
+    /// Everything recorded since the last call.
+    pub fn take() -> Vec<(u32, i32)> {
+        SENT.with(|s| std::mem::take(&mut *s.borrow_mut()))
     }
 }
 
@@ -518,24 +565,67 @@ mod tests {
         );
     }
 
+    /// A table of `n` pid-0 jobs whose signals go to the probe, with the
+    /// probe emptied. pid 0 is never delivered by `signal_group` either.
+    fn probed_table(n: u64) -> Jobs {
+        let mut j = Jobs::default();
+        j.set_signal(signal_probe::record);
+        for g in 1..=n {
+            j.insert(
+                det(g),
+                "x".into(),
+                Instant::now(),
+                String::new(),
+                origin(1, None),
+                None,
+            )
+            .unwrap();
+        }
+        signal_probe::take();
+        j
+    }
+
+    /// What one `kill_all_now` sends per job on this host.
+    fn one_kill_per_job() -> Vec<(u32, i32)> {
+        if TERM_IS_GRACEFUL {
+            vec![(0, SIGTERM_NUM), (0, SIGKILL_NUM)]
+        } else {
+            vec![(0, SIGTERM_NUM)]
+        }
+    }
+
+    #[test]
+    fn drop_is_the_backstop_for_an_armed_table() {
+        // The panic path never reaches `shutdown`, so nothing disarmed it.
+        drop(probed_table(2));
+        assert_eq!(signal_probe::take(), one_kill_per_job().repeat(2));
+    }
+
+    #[test]
+    fn drop_after_disarm_signals_nothing() {
+        let mut j = probed_table(2);
+        j.disarm();
+        drop(j);
+        assert_eq!(signal_probe::take(), vec![]);
+    }
+
     #[test]
     fn insert_rearms_a_disarmed_table() {
-        let mut j = Jobs::default();
+        let mut j = probed_table(1);
         j.disarm();
-        assert!(j.disarmed);
         j.insert(
-            det(1),
-            "x".into(),
+            det(9),
+            "late".into(),
             Instant::now(),
             String::new(),
             origin(1, None),
             None,
         )
         .unwrap();
-        assert!(
-            !j.disarmed,
-            "a job started after teardown must be killed on drop"
-        );
+        drop(j);
+        // Both jobs are in the table, so a job started after teardown is
+        // killed too rather than left behind.
+        assert_eq!(signal_probe::take(), one_kill_per_job().repeat(2));
     }
 
     #[test]
@@ -552,6 +642,8 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn kill_all_now_reaps_every_job_on_windows() {
+        use std::time::Duration;
+
         let spawn = || {
             std::process::Command::new("ping")
                 .args(["-n", "60", "127.0.0.1"])
@@ -559,7 +651,22 @@ mod tests {
                 .spawn()
                 .unwrap()
         };
+        // Poll rather than `wait()`: a kill that missed would otherwise
+        // block this test for the 60 s the ping has left.
+        let ended = |c: &mut std::process::Child| {
+            let end = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < end {
+                if let Some(status) = c.try_wait().unwrap() {
+                    return Some(status);
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            None
+        };
         let (mut a, mut b) = (spawn(), spawn());
+        // Both must be running first, or "ended" below proves nothing.
+        assert!(a.try_wait().unwrap().is_none(), "first job never ran");
+        assert!(b.try_wait().unwrap().is_none(), "second job never ran");
         let mut j = Jobs::default();
         for (g, pid) in [(1, a.id()), (2, b.id())] {
             let (cancel, _) = oneshot::channel();
@@ -578,8 +685,12 @@ mod tests {
             .unwrap();
         }
         j.kill_all_now();
+        let (a_end, b_end) = (ended(&mut a), ended(&mut b));
+        // Whatever happened, leave nothing running behind a failed test.
+        let _ = a.kill();
+        let _ = b.kill();
         // A 60 s ping that exits 0 ran to completion: the kill missed it.
-        assert!(!a.wait().unwrap().success(), "first job survived");
-        assert!(!b.wait().unwrap().success(), "second job survived");
+        assert!(a_end.is_some_and(|s| !s.success()), "first job survived");
+        assert!(b_end.is_some_and(|s| !s.success()), "second job survived");
     }
 }

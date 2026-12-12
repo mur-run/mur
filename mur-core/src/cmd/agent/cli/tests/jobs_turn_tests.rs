@@ -608,6 +608,73 @@ async fn shutdown_with_no_jobs_is_instant() {
     assert!(t0.elapsed() < shell::KILL_GRACE / 4);
 }
 
+/// What quit really sends: `shutdown`, then the `Drop` of the table it left
+/// behind. Counted at the signal itself, so it holds on every host and does
+/// not lean on timing (#2809). On Windows the one TERM is already a forced
+/// `taskkill /F /T`, so a job must see exactly that and nothing from `Drop`.
+#[tokio::test]
+async fn quit_signals_each_job_once_and_drop_adds_nothing() {
+    let mut app = App::test_fixture_unpersisted();
+    start_job(&mut app, "a");
+    start_job(&mut app, "b");
+    assert_eq!(app.jobs.pids(), vec![0, 0], "two pid-0 jobs");
+    app.jobs.set_signal(shell::signal_probe::record);
+    shell::signal_probe::take();
+
+    jobs_cmd::shutdown(&mut app).await;
+    let during = shell::signal_probe::take();
+    let term = shell::SIGTERM_NUM;
+    let kill = shell::SIGKILL_NUM;
+    let expected = if shell::TERM_IS_GRACEFUL {
+        // `signal_all` TERMs both, then `kill_all_now` TERM+KILLs each.
+        vec![
+            (0, term),
+            (0, term),
+            (0, term),
+            (0, kill),
+            (0, term),
+            (0, kill),
+        ]
+    } else {
+        // One forced TERM per job; no escalation, no second pass.
+        vec![(0, term), (0, term)]
+    };
+    assert_eq!(during, expected, "shutdown's signals");
+
+    drop(app);
+    assert_eq!(
+        shell::signal_probe::take(),
+        vec![],
+        "Drop re-signalled jobs that shutdown already handled"
+    );
+}
+
+/// The panic path skips `shutdown`, so nothing has disarmed the table and
+/// `Drop` must still kill every job. A job started after `shutdown` re-arms it.
+#[tokio::test]
+async fn drop_still_kills_when_shutdown_never_ran_or_a_job_came_after() {
+    let mut app = App::test_fixture_unpersisted();
+    start_job(&mut app, "a");
+    app.jobs.set_signal(shell::signal_probe::record);
+    shell::signal_probe::take();
+    drop(app);
+    let per_job = if shell::TERM_IS_GRACEFUL { 2 } else { 1 };
+    assert_eq!(shell::signal_probe::take().len(), per_job, "panic path");
+
+    let mut app = App::test_fixture_unpersisted();
+    start_job(&mut app, "a");
+    app.jobs.set_signal(shell::signal_probe::record);
+    jobs_cmd::shutdown(&mut app).await;
+    start_job(&mut app, "late");
+    shell::signal_probe::take();
+    drop(app);
+    assert_eq!(
+        shell::signal_probe::take().len(),
+        2 * per_job,
+        "both the old job and the one started after teardown"
+    );
+}
+
 /// How many times `shutdown` runs the forced kill on one job: only the
 /// `signal_all` TERM, which is already `taskkill /F /T` (#2809).
 #[cfg(windows)]
