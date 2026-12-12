@@ -55,7 +55,9 @@ pub(super) struct CancelledIteration<'a> {
 }
 
 /// Close a cancelled iteration: the job is `Canceled`, the spend is recorded,
-/// the channel gets its `job_canceled` note. The caller then `continue`s,
+/// the channel gets its `job_canceled` note. `settle_iteration_exit` also
+/// prints `iteration_summary_line` (a `Finished` exit, design §4 step 3), so
+/// no second print belongs here. The caller then `continue`s,
 /// before synthesis (a paid call) and before the tail of the loop.
 pub(super) fn record_cancel(
     c: &CancelledIteration<'_>,

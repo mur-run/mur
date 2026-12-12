@@ -579,3 +579,116 @@ fn the_stuck_clock_resets_only_on_member_progress() {
     assert_eq!(last_seq, tail);
     assert!(clock.elapsed() < old, "a member event resets the clock");
 }
+
+/// Design §4 finding 4: a procedure too large to checkpoint makes the pause
+/// half refused, never the cancel. The job text is the goal every step carries,
+/// so a job over the checkpoint limit plans an unpausable iteration.
+#[tokio::test]
+async fn cancel_still_cancels_when_the_iteration_is_not_pausable() {
+    if !sockets_enabled() {
+        return;
+    }
+    let _env = quiet_env();
+    let first_id = Arc::new(std::sync::Mutex::new(String::new()));
+    let id_for_member = first_id.clone();
+    let (_tmp, home, _turns) = fixture(
+        move |n, home| {
+            if n == 0 {
+                let id = id_for_member.lock().unwrap().clone();
+                control::request_cancel(home, "dev", &id).unwrap();
+            }
+        },
+        |n| n >= 1,
+    );
+    let huge = "x".repeat(super::checkpoint::CHECKPOINT_PROCEDURE_MAX_BYTES + 1);
+    let first = jobs::enqueue_job(&home, "dev", &huge, "cli").unwrap();
+    jobs::enqueue_job(&home, "dev", "second", "cli").unwrap();
+    *first_id.lock().unwrap() = first.id.clone();
+
+    let (stop, iterations, _) = run(&home, 4).await;
+    assert_eq!(
+        stop,
+        LoopStop::Converged,
+        "the second job converges the run"
+    );
+    assert_eq!(iterations, 2, "the cancelled iteration is counted");
+    let c = job(&home, &first.id);
+    assert_eq!(c.status, mur_common::fleet::JobStatus::Canceled);
+    assert_eq!(c.error.as_deref(), Some(super::cancel::CANCEL_JOB_ERROR));
+    assert!(
+        !control::canceled_path(&home, "dev", &first.id).exists(),
+        "the satisfied sentinel is removed"
+    );
+    assert_eq!(job_notes(&home).len(), 1, "exactly one job_canceled note");
+}
+
+/// Design §7: a `job_canceled` note is invisible to resume. Cancel job 1 in
+/// iteration 1, pause job 2 mid-turn in iteration 2, then resume: the run
+/// re-enters iteration 2 with job 2, converges, and counts nothing twice.
+#[tokio::test]
+async fn a_resume_across_a_cancelled_iteration_is_unaffected() {
+    if !sockets_enabled() {
+        return;
+    }
+    let _env = quiet_env();
+    let first_id = Arc::new(std::sync::Mutex::new(String::new()));
+    let id_for_member = first_id.clone();
+    let (_tmp, home, turns) = fixture(
+        move |n, home| match n {
+            0 => {
+                let id = id_for_member.lock().unwrap().clone();
+                control::request_cancel(home, "dev", &id).unwrap();
+            }
+            1 => std::fs::write(
+                control::paused_path(home, "dev"),
+                format!("run_id: {RUN}\nrequested_at: t\n"),
+            )
+            .unwrap(),
+            _ => {}
+        },
+        |n| n >= 2,
+    );
+    let first = jobs::enqueue_job(&home, "dev", "first", "cli").unwrap();
+    let second = jobs::enqueue_job(&home, "dev", "second", "cli").unwrap();
+    *first_id.lock().unwrap() = first.id.clone();
+
+    let (stop, iterations, _) = run(&home, 5).await;
+    assert_eq!(stop, LoopStop::Paused, "the pause lands in iteration 2");
+    assert_eq!(iterations, 1, "only the cancelled iteration completed");
+    let cp = checkpoint::load(&home, "dev", RUN)
+        .unwrap()
+        .expect("mid-iteration checkpoint");
+    assert_eq!(cp.iteration, 1);
+    assert_eq!(cp.iteration_run_id, format!("{RUN}-1"));
+    assert_eq!(cp.job_id.as_deref(), Some(second.id.as_str()));
+
+    let cp = super::resume::admit(&home, "dev").expect("resumable past a job_canceled note");
+    let from = super::resume::resume_from(&cp, None, true).unwrap();
+    assert_eq!(from.iteration, 1);
+    let (stop, iterations, _) = run_guarded_from(&home, "dev", None, None, Some(from))
+        .await
+        .unwrap();
+    assert_eq!(stop, LoopStop::Converged, "the resumed run finishes");
+    assert_eq!(iterations, 2, "no iteration counted twice or skipped");
+    assert_eq!(
+        turns.load(Ordering::SeqCst),
+        3,
+        "cancelled, paused, resumed"
+    );
+
+    assert_eq!(
+        job(&home, &first.id).status,
+        mur_common::fleet::JobStatus::Canceled,
+        "the resume leaves the cancelled job alone"
+    );
+    let d = job(&home, &second.id);
+    assert_eq!(d.status, mur_common::fleet::JobStatus::Done);
+    assert_eq!(d.run_id.as_deref(), Some(format!("{RUN}-1").as_str()));
+    assert_eq!(
+        job_notes(&home).len(),
+        1,
+        "the resume writes no second job_canceled"
+    );
+    let rec = crate::run_status::store::load(&home, RUN).unwrap().unwrap();
+    assert_eq!(rec.state, crate::run_status::State::Done);
+}
