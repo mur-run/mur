@@ -5,12 +5,71 @@ use std::time::Duration;
 use mur_common::agent::AgentProfile;
 use mur_common::companion::Formality;
 
+use super::mur_route::MurCliRoute;
 use super::{
     Hook, HookChain, b0::B0SafetyHook, companion_voice::CompanionVoiceHook, ledger::LedgerHook,
     telemetry::TelemetryHook, voice_input::VoiceInputHook,
 };
 use crate::companion::voice::{VoiceInput, compose_with_overrides};
 use crate::voice::stt::{VadGate, WhisperStt};
+
+/// Tool name `mur-mcp-server` serves the stub's retrieval route under.
+const RETRIEVE_TOOL: &str = "mur_retrieve";
+
+/// Whether `profile` has any way to read an offloaded output back: the `bash`
+/// builtin running `mur retrieve <hash>`, or a `mur-mcp-server` entry
+/// serving `mur_retrieve`, neither denied by a tool rule.
+///
+/// The bash route also needs `mur` on bash's PATH and the sandbox to let the
+/// agent exec it ([`MurCliRoute`]): an allowed `bash` whose spawn policy
+/// refuses `mur` (#2317 denies it in every exec dir unless allowlisted)
+/// cannot retrieve. Evaluated only when `bash` itself is open, because
+/// building the policy is not free. `None` when no route exists at all.
+///
+/// The compression stub tells the model to call `mur_retrieve`. An agent with
+/// neither route (a research worker whose only tool is its gateway) cannot, so
+/// offloading its page fetches strands the content behind a hash it can never
+/// open. Such agents must see their tool output in full.
+fn retrieval_routes<B>(
+    profile: &AgentProfile,
+    bash_route: impl FnOnce() -> Option<B>,
+) -> Option<RetrieveRoutes<B>> {
+    use mur_common::agent::{ToolPolicy, resolve_tool_policy_opt};
+    let rules = &profile.entitlements.tools;
+    let open = |tool: &str| resolve_tool_policy_opt(rules, tool) != Some(ToolPolicy::Deny);
+    let mcp = profile.mcp_servers.iter().any(|m| {
+        is_mcp_server_bin(&m.command) && open(&format!("mcp__{}__{RETRIEVE_TOOL}", m.name))
+    });
+    let bash = if open("bash") { bash_route() } else { None };
+    (mcp || bash.is_some()).then_some(RetrieveRoutes { mcp, bash })
+}
+
+/// The ways an agent can open an offloaded output. `bash` still depends on
+/// the turn's cwd ([`MurCliRoute::runs_from`]); `mcp` does not.
+#[derive(Debug, Clone)]
+pub struct RetrieveRoutes<B = MurCliRoute> {
+    pub mcp: bool,
+    pub bash: Option<B>,
+}
+
+/// Whether `command` names MUR's own MCP server binary. A profile may spell it
+/// with or without `.exe` on any platform, so the suffix is optional and the
+/// comparison ignores case (Windows file names are case-insensitive).
+fn is_mcp_server_bin(command: &str) -> bool {
+    const EXE_SUFFIX: &str = ".exe";
+    let bin = mur_common::exec::MCP_SERVER_BIN;
+    let bare = |s: &str| -> String {
+        let lower = s.to_ascii_lowercase();
+        lower
+            .strip_suffix(EXE_SUFFIX)
+            .map(str::to_owned)
+            .unwrap_or(lower)
+    };
+    std::path::Path::new(command)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| bare(name) == bare(bin))
+}
 
 /// Build the `HookChain` for `profile`.
 ///
@@ -37,12 +96,13 @@ pub fn build_chain(profile: &AgentProfile, agent_home: &Path, mur_home: &Path) -
     let ccfg = mur_compress::CompressConfig::load(mur_home);
     if ccfg.auto.enabled
         && ccfg.auto.agent_runtime
+        && let Some(routes) =
+            retrieval_routes(profile, || MurCliRoute::for_agent(profile, agent_home))
         && let Some(dir) = mur_compress::store_path::store_dir_for_home(agent_home)
     {
-        chain.push(Arc::new(super::compress::CompressHook::new(
-            dir,
-            ccfg.for_agent_store(),
-        )));
+        chain.push(Arc::new(
+            super::compress::CompressHook::new(dir, ccfg.for_agent_store()).with_routes(routes),
+        ));
     }
 
     if cfg.ledger {
@@ -102,4 +162,114 @@ pub fn build_chain(profile: &AgentProfile, agent_home: &Path, mur_home: &Path) -
     }
 
     HookChain::new(chain)
+}
+
+#[cfg(test)]
+mod retrieve_tests {
+    use super::retrieval_routes;
+    use mur_common::agent::{AgentProfile, McpServerEntry, ToolPolicy, ToolRule};
+
+    fn agent_can_retrieve(p: &AgentProfile, bash_runs: impl FnOnce() -> bool) -> bool {
+        retrieval_routes(p, || bash_runs().then_some(())).is_some()
+    }
+
+    fn rule(pattern: &str, policy: ToolPolicy) -> ToolRule {
+        serde_yaml_ng::from_str(&format!(
+            "pattern: \"{pattern}\"\npolicy: {}\n",
+            match policy {
+                ToolPolicy::Allow => "allow",
+                ToolPolicy::Ask => "ask",
+                ToolPolicy::Deny => "deny",
+            }
+        ))
+        .unwrap()
+    }
+
+    fn server(name: &str, command: &str) -> McpServerEntry {
+        serde_yaml_ng::from_str(&format!("name: {name}\ncommand: {command}\n")).unwrap()
+    }
+
+    /// A research worker: one gateway, `bash` denied. Nothing can open a hash.
+    #[test]
+    fn a_gateway_only_worker_cannot_retrieve() {
+        let mut p = AgentProfile::default_for_tests();
+        p.mcp_servers = vec![server("research-gateway", "mur-research-gateway")];
+        p.entitlements.tools = vec![rule("bash", ToolPolicy::Deny)];
+        assert!(!agent_can_retrieve(&p, || true));
+    }
+
+    #[test]
+    fn bash_is_a_retrieval_route() {
+        let p = AgentProfile::default_for_tests();
+        assert!(agent_can_retrieve(&p, || true));
+    }
+
+    /// `bash` is allowed but the sandbox will not exec `mur` (#2317): the
+    /// bash route is closed, and with no MCP route there is none at all.
+    #[test]
+    fn bash_without_the_mur_cli_is_not_a_retrieval_route() {
+        let mut p = AgentProfile::default_for_tests();
+        assert!(!agent_can_retrieve(&p, || false));
+        p.mcp_servers = vec![server("research-gateway", "mur-research-gateway")];
+        assert!(!agent_can_retrieve(&p, || false));
+        // An MCP route still works when the CLI cannot run.
+        p.mcp_servers = vec![server("mur-tools", "mur-mcp-server")];
+        assert!(agent_can_retrieve(&p, || false));
+    }
+
+    /// The exec check is skipped when `bash` is denied: no policy build.
+    #[test]
+    fn a_denied_bash_never_asks_the_sandbox() {
+        let mut p = AgentProfile::default_for_tests();
+        p.entitlements.tools = vec![rule("bash", ToolPolicy::Deny)];
+        assert!(!agent_can_retrieve(&p, || panic!("sandbox consulted")));
+    }
+
+    #[test]
+    fn a_first_party_mcp_server_is_a_retrieval_route() {
+        let mut p = AgentProfile::default_for_tests();
+        p.entitlements.tools = vec![rule("bash", ToolPolicy::Deny)];
+        p.mcp_servers = vec![server(
+            "mur-tools",
+            &format!(
+                "/home/x/.mur/mcp-servers/{}",
+                mur_common::exec::MCP_SERVER_BIN
+            ),
+        )];
+        assert!(agent_can_retrieve(&p, || true));
+        p.entitlements
+            .tools
+            .push(rule("mcp__mur-tools__*", ToolPolicy::Deny));
+        assert!(!agent_can_retrieve(&p, || true));
+    }
+
+    #[test]
+    fn the_server_matches_with_or_without_an_exe_suffix() {
+        let mut p = AgentProfile::default_for_tests();
+        p.entitlements.tools = vec![rule("bash", ToolPolicy::Deny)];
+        for cmd in [
+            "/home/x/.mur/mcp-servers/mur-mcp-server",
+            "/home/x/.mur/mcp-servers/mur-mcp-server.exe",
+            "/home/x/.mur/mcp-servers/MUR-MCP-SERVER.EXE",
+        ] {
+            p.mcp_servers = vec![server("mur-tools", cmd)];
+            assert!(
+                agent_can_retrieve(&p, || true),
+                "{cmd} should be a retrieval route"
+            );
+        }
+        p.mcp_servers = vec![server("mur-tools", "/home/x/bin/mur-mcp-server.sh")];
+        assert!(
+            !agent_can_retrieve(&p, || true),
+            "a lookalike script is not the server"
+        );
+    }
+
+    #[test]
+    fn a_third_party_server_is_not() {
+        let mut p = AgentProfile::default_for_tests();
+        p.entitlements.tools = vec![rule("bash", ToolPolicy::Deny)];
+        p.mcp_servers = vec![server("github", "/usr/bin/github-mcp")];
+        assert!(!agent_can_retrieve(&p, || true));
+    }
 }

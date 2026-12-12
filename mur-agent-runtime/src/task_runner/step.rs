@@ -320,6 +320,7 @@ impl TaskRunner {
     /// redaction, which is a worse failure than an unmeasured call.
     pub(super) async fn apply_post_tool_use(
         &self,
+        task_id: &str,
         calls: &[crate::llm::ToolCallResult],
         results: &mut [crate::llm::ToolResultEntry],
         durations_ms: &[u64],
@@ -331,6 +332,12 @@ impl TaskRunner {
         };
         let mut turn_ctx = ctx.clone();
         turn_ctx.turn_id = self.turn_counter.load(Ordering::Relaxed);
+        turn_ctx.cwd = self
+            .session_cwd
+            .as_ref()
+            .map(|(cwd, _)| cwd.for_turn(task_id));
+        // Read per batch: a vault `PATH` can be set or removed mid-session.
+        turn_ctx.bash_path = Some(crate::tools::bash_env::child_path(self.secrets.as_deref()));
         for (i, (call, entry)) in calls.iter().zip(results.iter_mut()).enumerate() {
             let tc = ToolCall {
                 tool_name: call.tool_name.clone(),

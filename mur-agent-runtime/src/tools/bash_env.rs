@@ -38,6 +38,16 @@ pub const INHERITED_ENV_KEYS: &[&str] = &[
     mur_common::home::MUR_HOME_ENV,
 ];
 
+/// The `PATH` a bash child runs with: a vault `PATH` (exported after the
+/// base layer, so it wins), else the runtime's own, augmented with the exec
+/// dirs. Both the bash tool and the retrieval-route check read it here, so
+/// the route judges the PATH bash searches (#2818).
+pub fn child_path(secrets: Option<&crate::secrets::SecretVault>) -> String {
+    secrets
+        .and_then(crate::secrets::SecretVault::path_override)
+        .unwrap_or_else(|| super::bash::augmented_path(std::env::var("PATH").ok().as_deref()))
+}
+
 /// `PATH` (augmented with the exec dirs) plus every allowlisted key the
 /// runtime has. Later layers append to this; `Command::envs` lets the last
 /// entry for a key win.
@@ -120,6 +130,19 @@ pub fn drop_opaque_env(env: &mut Vec<(String, String)>, command: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #2818: a vault `PATH` is the one bash's child runs with, so it is
+    /// the one `child_path` reports to the retrieval-route check.
+    #[test]
+    fn a_vault_path_is_the_child_path() {
+        let runtime = child_path(None);
+        let vault = crate::secrets::SecretVault::new();
+        assert_eq!(child_path(Some(&vault)), runtime, "empty vault");
+        vault.set("OTHER_TOKEN", "abcdefgh12345678").unwrap();
+        assert_eq!(child_path(Some(&vault)), runtime, "no PATH secret");
+        vault.set("PATH", "/vault/only/bin").unwrap();
+        assert_eq!(child_path(Some(&vault)), "/vault/only/bin");
+    }
 
     #[test]
     fn only_allowlisted_keys_pass_through() {
