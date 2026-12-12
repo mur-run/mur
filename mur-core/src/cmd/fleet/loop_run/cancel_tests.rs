@@ -17,6 +17,18 @@ use mur_common::fleet::{Fleet, FleetLoop, FleetStep};
 const MARKER: &str = "RESEARCH_DONE";
 const RUN: &str = "cancel-run";
 
+/// Every socket test here runs the loop, which signs channel notes under the
+/// process-wide `MUR_CHANNEL_REQUIRE_SIG`. A test that sets it (the resume
+/// signature tests) would refuse these notes mid-run, so hold the env lock
+/// with it unset for the whole test.
+fn quiet_env() -> mur_common::test_env::EnvGuard {
+    let mut envg = mur_common::test_env::EnvGuard::hold();
+    envg.unset_var(REQUIRE_SIG_ENV);
+    envg
+}
+
+const REQUIRE_SIG_ENV: &str = "MUR_CHANNEL_REQUIRE_SIG";
+
 fn sockets_enabled() -> bool {
     let on = std::env::var("MUR_TEST_SOCKETS").as_deref() == Ok("1");
     if !on {
@@ -29,8 +41,30 @@ fn sockets_enabled() -> bool {
 /// member. `on_turn(n, home)` runs while the member's n-th turn (0-based) is in
 /// flight; the turn writes the convergence marker only when `marker_on(n)`.
 fn fixture(
-    on_turn: impl Fn(usize, &Path) + Send + 'static,
-    marker_on: impl Fn(usize) -> bool + Send + 'static,
+    on_turn: impl Fn(usize, &Path) + Send + Sync + 'static,
+    marker_on: impl Fn(usize) -> bool + Send + Sync + 'static,
+) -> (tempfile::TempDir, PathBuf, Arc<AtomicUsize>) {
+    fixture_with(on_turn, marker_on, Member::default())
+}
+
+/// How the fake member behaves beyond the default.
+#[derive(Default, Clone, Copy)]
+struct Member {
+    /// Answer `tasks/cancel` with a JSON-RPC error, as a member that cannot
+    /// abort its turn would.
+    refuse_cancel: bool,
+    /// Tokens the first turn reports as usage (0 = no usage reported).
+    turn0_tokens: u64,
+    /// A second step `s2` after `s1`, so a cancel can land on a later turn
+    /// of the same iteration once the first turn's usage is already in.
+    two_steps: bool,
+}
+
+/// As [`fixture`], with the member shaped by `member`.
+fn fixture_with(
+    on_turn: impl Fn(usize, &Path) + Send + Sync + 'static,
+    marker_on: impl Fn(usize) -> bool + Send + Sync + 'static,
+    member: Member,
 ) -> (tempfile::TempDir, PathBuf, Arc<AtomicUsize>) {
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path().to_path_buf();
@@ -42,12 +76,19 @@ fn fixture(
         members: vec!["member".into()],
         team_id: None,
         channel_id: "fleet-dev".into(),
-        procedure: vec![FleetStep {
+        procedure: std::iter::once(FleetStep {
             id: "s1".into(),
             member: "member".into(),
             task: String::new(),
             depends_on: vec![],
-        }],
+        })
+        .chain(member.two_steps.then(|| FleetStep {
+            id: "s2".into(),
+            member: "member".into(),
+            task: String::new(),
+            depends_on: vec!["s1".into()],
+        }))
+        .collect(),
         rules: vec![],
         skills: vec![],
         loop_cfg: Some(FleetLoop {
@@ -89,45 +130,96 @@ fn fixture(
     let turns = Arc::new(AtomicUsize::new(0));
     let seen = turns.clone();
     let member_home = home.clone();
+    let (on_turn, marker_on) = (Arc::new(on_turn), Arc::new(marker_on));
+    // A refusing member holds turn 0 open until `tasks/cancel` arrives, so
+    // the cancel reaches it mid-turn (step level, not the rank boundary).
+    let Member {
+        refuse_cancel,
+        turn0_tokens,
+        ..
+    } = member;
+    let cancel_seen = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
     std::thread::spawn(move || {
         for conn in listener.incoming() {
             let Ok(conn) = conn else { break };
-            let mut w = conn.try_clone().unwrap();
-            let mut line = String::new();
-            if BufReader::new(conn).read_line(&mut line).unwrap_or(0) == 0 {
-                continue;
-            }
-            let req: serde_json::Value = serde_json::from_str(&line).unwrap();
-            let mut text = "findings".to_string();
-            if req["method"] == "channel/delegate" {
-                let n = seen.fetch_add(1, Ordering::SeqCst);
-                if marker_on(n) {
-                    text = format!("findings\n{MARKER}");
+            let (seen, member_home, on_turn, marker_on, cancel_seen) = (
+                seen.clone(),
+                member_home.clone(),
+                on_turn.clone(),
+                marker_on.clone(),
+                cancel_seen.clone(),
+            );
+            std::thread::spawn(move || {
+                let mut w = conn.try_clone().unwrap();
+                let mut line = String::new();
+                if BufReader::new(conn).read_line(&mut line).unwrap_or(0) == 0 {
+                    return;
                 }
-                mur_channel::ChannelService::open(&member_home)
-                    .unwrap()
-                    .append(
-                        "fleet-dev",
-                        ChannelActor::Agent {
-                            id: "member".into(),
-                        },
-                        mur_common::channel::EventKind::Message,
-                        serde_json::json!({ "text": text }),
-                        None,
-                    )
-                    .unwrap();
-                on_turn(n, &member_home);
-            }
-            let task = serde_json::json!({
-                "id": req["params"]["task_id"],
-                "status": { "state": "completed" },
-                "messages": [{ "role": "agent", "parts": [{ "kind": "text", "text": text }] }],
+                let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                let (lock, cv) = &*cancel_seen;
+                let reply = match req["method"].as_str().unwrap_or("") {
+                    "tasks/cancel" if refuse_cancel => {
+                        *lock.lock().unwrap() = true;
+                        cv.notify_all();
+                        serde_json::json!({"jsonrpc":"2.0","id":req["id"],
+                            "error":{"code":-32001,"message":"cannot cancel"}})
+                    }
+                    // Late-usage recovery after the refusal: "no record of the
+                    // turn" ends it at once instead of polling for usage.
+                    "tasks/get" if refuse_cancel => serde_json::json!({"jsonrpc":"2.0",
+                        "id":req["id"],"error":{"code":-32000,"message":"task not found"}}),
+                    "channel/delegate" => {
+                        let n = seen.fetch_add(1, Ordering::SeqCst);
+                        let text = if marker_on(n) {
+                            format!("findings\n{MARKER}")
+                        } else {
+                            "findings".to_string()
+                        };
+                        mur_channel::ChannelService::open(&member_home)
+                            .unwrap()
+                            .append(
+                                "fleet-dev",
+                                ChannelActor::Agent {
+                                    id: "member".into(),
+                                },
+                                mur_common::channel::EventKind::Message,
+                                serde_json::json!({ "text": text }),
+                                None,
+                            )
+                            .unwrap();
+                        on_turn(n, &member_home);
+                        if refuse_cancel && n == 0 {
+                            let g = lock.lock().unwrap();
+                            let _ = cv
+                                .wait_timeout_while(g, std::time::Duration::from_secs(20), |c| !*c)
+                                .unwrap();
+                        }
+                        let mut reply = completed(&req, &text);
+                        if n == 0 && turn0_tokens > 0 {
+                            reply["result"]["usage"] = serde_json::json!({
+                                "input_tokens": turn0_tokens,
+                                "output_tokens": turn0_tokens,
+                            });
+                        }
+                        reply
+                    }
+                    _ => completed(&req, "findings"),
+                };
+                let _ = writeln!(w, "{reply}");
             });
-            let reply = serde_json::json!({"jsonrpc":"2.0","id":req["id"],"result":task});
-            let _ = writeln!(w, "{reply}");
         }
     });
     (tmp, home, turns)
+}
+
+/// A `completed` task reply carrying `text`.
+fn completed(req: &serde_json::Value, text: &str) -> serde_json::Value {
+    let task = serde_json::json!({
+        "id": req["params"]["task_id"],
+        "status": { "state": "completed" },
+        "messages": [{ "role": "agent", "parts": [{ "kind": "text", "text": text }] }],
+    });
+    serde_json::json!({"jsonrpc":"2.0","id":req["id"],"result":task})
 }
 
 fn run(home: &Path, max: u32) -> impl std::future::Future<Output = (LoopStop, u32, f64)> {
@@ -178,6 +270,7 @@ async fn cancelling_a_running_job_ends_it_canceled_and_the_next_job_runs() {
     if !sockets_enabled() {
         return;
     }
+    let _env = quiet_env();
     let first_id = Arc::new(std::sync::Mutex::new(String::new()));
     let id_for_member = first_id.clone();
     let (_tmp, home, _turns) = fixture(
@@ -242,6 +335,7 @@ async fn a_stale_sentinel_for_another_job_neither_cancels_nor_survives_the_claim
     if !sockets_enabled() {
         return;
     }
+    let _env = quiet_env();
     let (_tmp, home, _turns) = fixture(|_, _| {}, |_| true);
     let queued = jobs::enqueue_job(&home, "dev", "only", "cli").unwrap();
     control::request_cancel(&home, "dev", "job-long-gone").unwrap();
@@ -266,6 +360,7 @@ async fn cancel_outranks_pause_and_writes_no_checkpoint() {
     if !sockets_enabled() {
         return;
     }
+    let _env = quiet_env();
     let first_id = Arc::new(std::sync::Mutex::new(String::new()));
     let id_for_member = first_id.clone();
     let (_tmp, home, _turns) = fixture(
@@ -314,6 +409,7 @@ async fn stop_outranks_cancel() {
     if !sockets_enabled() {
         return;
     }
+    let _env = quiet_env();
     let first_id = Arc::new(std::sync::Mutex::new(String::new()));
     let id_for_member = first_id.clone();
     let (_tmp, home, _turns) = fixture(
@@ -338,4 +434,148 @@ async fn stop_outranks_cancel() {
         job_notes(&home).is_empty(),
         "a stop is not an operator cancel"
     );
+}
+
+/// The member refuses `tasks/cancel`: its turn may still be billing, so the
+/// iteration must NOT be recorded as a clean cancel. The job ends `Failed`
+/// (not `Canceled`), no `job_canceled` note is written, and the satisfied
+/// sentinel is still removed.
+#[tokio::test]
+async fn a_member_that_refuses_the_cancel_fails_the_job_instead_of_cancelling_it() {
+    if !sockets_enabled() {
+        return;
+    }
+    let _env = quiet_env();
+    let first_id = Arc::new(std::sync::Mutex::new(String::new()));
+    let id_for_member = first_id.clone();
+    let (_tmp, home, _turns) = fixture_with(
+        move |n, home| {
+            if n == 0 {
+                let id = id_for_member.lock().unwrap().clone();
+                control::request_cancel(home, "dev", &id).unwrap();
+            }
+        },
+        // Converge on any later turn: if the loop wrongly carried on past the
+        // refused cancel, the run ends Converged and the assertion says so
+        // instead of running to the deadline.
+        |n| n >= 1,
+        Member {
+            refuse_cancel: true,
+            ..Member::default()
+        },
+    );
+    let first = jobs::enqueue_job(&home, "dev", "first", "cli").unwrap();
+    *first_id.lock().unwrap() = first.id.clone();
+
+    let (stop, iterations, _) = run(&home, 3).await;
+    assert_eq!(stop, LoopStop::IterationFailed);
+    assert_eq!(iterations, 1);
+    assert_eq!(
+        job(&home, &first.id).status,
+        mur_common::fleet::JobStatus::Failed
+    );
+    assert!(job_notes(&home).is_empty(), "no clean cancel was recorded");
+    assert!(!control::canceled_path(&home, "dev", &first.id).exists());
+}
+
+/// The cancelled iteration's spend is real money: it is added to the run
+/// total and carried on the `job_canceled` note, not dropped with the job.
+///
+/// Two steps, so the timing is deterministic: `s1` (turn 0) replies with
+/// usage, and the cancel is written during `s2` (turn 1). Whether the step
+/// watcher or the rank boundary then catches it, `s1`'s usage is already
+/// metered. Turns 2 and 3 are the next job, which converges.
+#[tokio::test]
+async fn a_cancelled_iteration_still_charges_what_its_turn_spent() {
+    if !sockets_enabled() {
+        return;
+    }
+    let _env = quiet_env();
+    let first_id = Arc::new(std::sync::Mutex::new(String::new()));
+    let id_for_member = first_id.clone();
+    let (_tmp, home, _turns) = fixture_with(
+        move |n, home| {
+            if n == 1 {
+                let id = id_for_member.lock().unwrap().clone();
+                control::request_cancel(home, "dev", &id).unwrap();
+            }
+        },
+        |n| n >= 2,
+        Member {
+            turn0_tokens: 10_000,
+            two_steps: true,
+            ..Member::default()
+        },
+    );
+    let first = jobs::enqueue_job(&home, "dev", "first", "cli").unwrap();
+    jobs::enqueue_job(&home, "dev", "second", "cli").unwrap();
+    *first_id.lock().unwrap() = first.id.clone();
+
+    let (stop, iterations, spent) = run(&home, 4).await;
+    assert_eq!(stop, LoopStop::Converged);
+    assert_eq!(iterations, 2);
+    assert_eq!(
+        job(&home, &first.id).status,
+        mur_common::fleet::JobStatus::Canceled
+    );
+
+    let notes = job_notes(&home);
+    let [note] = notes.as_slice() else {
+        panic!("exactly one job_canceled note, got {}", notes.len())
+    };
+    let super::job_events::FleetJobPayload::JobCanceled { spent_usd, .. } = &note.payload;
+    assert!(*spent_usd > 0.0, "the cancelled turn's usage is charged");
+    assert!(
+        spent > *spent_usd,
+        "the run total carries the cancelled iteration and the next one \
+         (total {spent}, cancelled iteration {spent_usd})"
+    );
+}
+
+/// The cancel path shares the stuck clock's bookkeeping with the normal
+/// tail: a member event since `last_seq` resets the clock, a system-only
+/// tail (the loop's own `job_canceled` note) does not, and `last_seq`
+/// always moves to the channel tail.
+#[test]
+fn the_stuck_clock_resets_only_on_member_progress() {
+    use super::clock::Stopwatch;
+    use std::time::Duration;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let svc = mur_channel::ChannelService::open(tmp.path()).unwrap();
+    let ch = svc
+        .create_for_workflow("t", mur_channel::service::ChannelOwner::Legacy)
+        .unwrap();
+    let append = |actor: ChannelActor| {
+        svc.append(
+            &ch.id,
+            actor,
+            mur_common::channel::EventKind::Note,
+            serde_json::json!({ "text": "x" }),
+            None,
+        )
+        .unwrap()
+    };
+    let old = Duration::from_secs(3600);
+
+    // System-only events since `last_seq`: no progress, the clock keeps its age.
+    let mut last_seq = 0;
+    let mut clock = Stopwatch::resumed(old);
+    append(ChannelActor::System);
+    let tail = append(ChannelActor::System).seq;
+    super::cancel::advance_stuck_clock(&svc, &ch.id, &mut last_seq, &mut clock).unwrap();
+    assert_eq!(last_seq, tail, "last_seq moves to the tail either way");
+    assert!(
+        clock.elapsed() >= old,
+        "no member event: the clock is not reset"
+    );
+
+    // A member event since `last_seq`: progress, the clock restarts.
+    let tail = append(ChannelActor::Agent {
+        id: "member".into(),
+    })
+    .seq;
+    super::cancel::advance_stuck_clock(&svc, &ch.id, &mut last_seq, &mut clock).unwrap();
+    assert_eq!(last_seq, tail);
+    assert!(clock.elapsed() < old, "a member event resets the clock");
 }
