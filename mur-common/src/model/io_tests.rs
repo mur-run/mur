@@ -156,3 +156,61 @@ fn lock_path_is_a_sidecar() {
         std::path::Path::new("/x/models.yaml.lock")
     );
 }
+
+mod retry {
+    use super::super::io::{PERSIST_RETRIES, retry_permission_denied};
+    use std::io::{Error, ErrorKind};
+    use std::time::Duration;
+
+    fn denied() -> Error {
+        Error::from(ErrorKind::PermissionDenied)
+    }
+
+    #[test]
+    fn succeeds_after_transient_permission_denied() {
+        let mut sleeps = Vec::new();
+        let out = retry_permission_denied(
+            0u32,
+            |n| if n < 3 { Err((denied(), n + 1)) } else { Ok(n) },
+            |d| sleeps.push(d),
+        )
+        .unwrap();
+        assert_eq!(out, 3);
+        assert_eq!(sleeps.len(), 3);
+        assert!(sleeps.windows(2).all(|w| w[0] < w[1]), "backoff grows");
+    }
+
+    #[test]
+    fn gives_up_after_the_retry_budget() {
+        let mut calls = 0u32;
+        let mut slept = Duration::ZERO;
+        let err = retry_permission_denied(
+            (),
+            |()| -> Result<(), _> {
+                calls += 1;
+                Err((denied(), ()))
+            },
+            |d| slept += d,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+        assert_eq!(calls, PERSIST_RETRIES + 1);
+        assert!(slept > Duration::ZERO);
+    }
+
+    #[test]
+    fn other_errors_are_not_retried() {
+        let mut calls = 0u32;
+        let err = retry_permission_denied(
+            (),
+            |()| -> Result<(), _> {
+                calls += 1;
+                Err((Error::from(ErrorKind::NotFound), ()))
+            },
+            |_| panic!("must not sleep"),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+        assert_eq!(calls, 1);
+    }
+}

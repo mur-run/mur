@@ -381,8 +381,17 @@ pub async fn run(args: ModelArgs) -> anyhow::Result<()> {
             }
         }
         ModelCmd::Remove { name } => {
-            let removed =
-                ModelRegistry::update(&path, |reg| Ok(reg.models.remove(&name).is_some()))?;
+            // Save only when something was removed: a no-op remove must not
+            // rewrite the file (or fail on a read-only one).
+            let removed = {
+                let guard = ModelRegistry::lock(&path)?;
+                let mut fresh = guard.load()?;
+                let removed = fresh.models.remove(&name).is_some();
+                if removed {
+                    guard.save(&fresh)?;
+                }
+                removed
+            };
             if removed {
                 reg.models.remove(&name);
                 println!("Removed {name}");

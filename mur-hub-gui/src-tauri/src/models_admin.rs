@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
 
 mod add;
+pub(crate) use add::lock_registry;
 
 const PROBE_TIMEOUT_SECS: u64 = 3;
 const DISCOVER_TIMEOUT_SECS: u64 = 10;

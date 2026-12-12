@@ -111,24 +111,24 @@ pub fn disconnect_chatgpt(reg: &mut ModelRegistry) -> u32 {
 }
 
 #[tauri::command]
-pub fn chatgpt_models_add(picks: Vec<ChatGptModelPick>) -> Result<(), String> {
+pub async fn chatgpt_models_add(picks: Vec<ChatGptModelPick>) -> Result<(), String> {
     let path = ModelRegistry::default_path().map_err(|e| e.to_string())?;
-    let guard = ModelRegistry::lock(&path).map_err(|e| e.to_string())?;
-    let mut reg = guard.load().map_err(|e| e.to_string())?;
+    let guard = crate::models_admin::lock_registry(&path).await?;
+    let mut reg = guard.file.load().map_err(|e| e.to_string())?;
     add_chatgpt_models(&mut reg, &picks)?;
-    guard.save(&reg).map_err(|e| e.to_string())
+    guard.file.save(&reg).map_err(|e| e.to_string())
 }
 
 /// Disconnect MUR from the subscription: registry entries only. The Codex
 /// login and the gateway are untouched — other Codex clients keep working.
 #[tauri::command]
-pub fn chatgpt_disconnect() -> Result<u32, String> {
+pub async fn chatgpt_disconnect() -> Result<u32, String> {
     let path = ModelRegistry::default_path().map_err(|e| e.to_string())?;
-    let guard = ModelRegistry::lock(&path).map_err(|e| e.to_string())?;
-    let mut reg = guard.load().map_err(|e| e.to_string())?;
+    let guard = crate::models_admin::lock_registry(&path).await?;
+    let mut reg = guard.file.load().map_err(|e| e.to_string())?;
     let removed = disconnect_chatgpt(&mut reg);
     if removed > 0 {
-        guard.save(&reg).map_err(|e| e.to_string())?;
+        guard.file.save(&reg).map_err(|e| e.to_string())?;
     }
     Ok(removed)
 }

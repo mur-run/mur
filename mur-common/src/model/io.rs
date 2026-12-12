@@ -10,6 +10,7 @@ use super::ModelRegistry;
 use fs2::FileExt;
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// Suffix appended to the registry file name to get the sidecar lock file.
 /// A sidecar (not the registry itself) because `save_to` replaces the
@@ -98,5 +99,38 @@ impl ModelRegistry {
         let out = f(&mut reg)?;
         guard.save(&reg)?;
         Ok(out)
+    }
+}
+
+/// Retries for a rename refused with `PermissionDenied` (Windows sharing
+/// violations). Backoff grows linearly: worst case ≈ step × n(n+1)/2.
+pub(super) const PERSIST_RETRIES: u32 = 20;
+pub(super) const PERSIST_RETRY_STEP: Duration = Duration::from_millis(10);
+
+/// Run `op` until it succeeds, fails with anything but `PermissionDenied`,
+/// or [`PERSIST_RETRIES`] retries are spent. Windows refuses to replace a
+/// file another process (or a concurrent rename) has open at that instant
+/// (`ERROR_ACCESS_DENIED`); that is transient. `op` hands its input back on
+/// failure (as `NamedTempFile::persist` does) so the next attempt can reuse
+/// it. `sleep` is injected so tests need not wait.
+pub(super) fn retry_permission_denied<S, T>(
+    mut state: S,
+    mut op: impl FnMut(S) -> Result<T, (std::io::Error, S)>,
+    mut sleep: impl FnMut(Duration),
+) -> std::io::Result<T> {
+    let mut attempt = 0;
+    loop {
+        match op(state) {
+            Ok(v) => return Ok(v),
+            Err((e, s))
+                if e.kind() == std::io::ErrorKind::PermissionDenied
+                    && attempt < PERSIST_RETRIES =>
+            {
+                attempt += 1;
+                state = s;
+                sleep(PERSIST_RETRY_STEP * attempt);
+            }
+            Err((e, _)) => return Err(e),
+        }
     }
 }
