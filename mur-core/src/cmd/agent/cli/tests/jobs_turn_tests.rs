@@ -4,8 +4,15 @@ use super::super::*;
 
 /// Begin a foreground command on pid 0 and detach it; returns its generation.
 fn start_job(app: &mut App, cmd: &str) -> u64 {
+    start_job_with_pid(app, cmd, 0)
+}
+
+/// Like `start_job`, but the job carries `pid`, so a recorded signal says
+/// which job it went to. Only ever probed (`kill(pid, 0)`) or recorded by the
+/// signal hook, never delivered, so pick one that is not a live process.
+fn start_job_with_pid(app: &mut App, cmd: &str, pid: u32) -> u64 {
     let (c_tx, _c_rx) = tokio::sync::oneshot::channel();
-    let gen_id = app.shell.begin(0, c_tx).expect("slot");
+    let gen_id = app.shell.begin(pid, c_tx).expect("slot");
     app.begin_shell(cmd);
     jobs_cmd::detach_foreground(app).expect("detached");
     gen_id
@@ -608,10 +615,88 @@ async fn shutdown_with_no_jobs_is_instant() {
     assert!(t0.elapsed() < shell::KILL_GRACE / 4);
 }
 
-/// How many times `shutdown` runs the forced kill on one job: once from
-/// `signal_all`, then TERM and KILL from `kill_all_now`.
+/// What quit really sends: `shutdown`, then the `Drop` of the table it left
+/// behind. Counted at the signal itself, so it holds on every host and does
+/// not lean on timing (#2809). On Windows the one TERM is already a forced
+/// `taskkill /F /T`, so a job must see exactly that and nothing from `Drop`.
+/// On Unix the pre-#2809 sequence is unchanged, `Drop`'s backstop included.
+#[tokio::test]
+async fn quit_signals_each_job_once_on_windows_and_unix_is_unchanged() {
+    // Distinct pids above any real `pid_max`, so each recorded signal names
+    // its job and `shutdown`'s liveness poll sees both as already gone.
+    const A: u32 = 4_100_001;
+    const B: u32 = 4_100_002;
+    let mut app = App::test_fixture_unpersisted();
+    start_job_with_pid(&mut app, "a", A);
+    start_job_with_pid(&mut app, "b", B);
+    assert_eq!(app.jobs.pids(), vec![A, B], "two distinct jobs");
+    app.jobs.set_signal(shell::signal_probe::record);
+    shell::signal_probe::take();
+
+    jobs_cmd::shutdown(&mut app).await;
+    let during = shell::signal_probe::take();
+    let term = shell::SIGTERM_NUM;
+    let kill = shell::SIGKILL_NUM;
+    let expected = if shell::TERM_IS_GRACEFUL {
+        // `signal_all` TERMs each job, then `kill_all_now` TERM+KILLs each.
+        vec![
+            (A, term),
+            (B, term),
+            (A, term),
+            (A, kill),
+            (B, term),
+            (B, kill),
+        ]
+    } else {
+        // One forced TERM per job; no escalation, no second pass.
+        vec![(A, term), (B, term)]
+    };
+    assert_eq!(during, expected, "shutdown's signals");
+
+    drop(app);
+    let after_drop = if shell::TERM_IS_GRACEFUL {
+        // Unix: `Drop` stays armed and runs its own TERM+KILL pass.
+        vec![(A, term), (A, kill), (B, term), (B, kill)]
+    } else {
+        vec![]
+    };
+    assert_eq!(
+        shell::signal_probe::take(),
+        after_drop,
+        "Drop's signals after shutdown"
+    );
+}
+
+/// The panic path skips `shutdown`, so nothing has disarmed the table and
+/// `Drop` must still kill every job. A job started after `shutdown` re-arms it.
+#[tokio::test]
+async fn drop_still_kills_when_shutdown_never_ran_or_a_job_came_after() {
+    let mut app = App::test_fixture_unpersisted();
+    start_job(&mut app, "a");
+    app.jobs.set_signal(shell::signal_probe::record);
+    shell::signal_probe::take();
+    drop(app);
+    let per_job = if shell::TERM_IS_GRACEFUL { 2 } else { 1 };
+    assert_eq!(shell::signal_probe::take().len(), per_job, "panic path");
+
+    let mut app = App::test_fixture_unpersisted();
+    start_job(&mut app, "a");
+    app.jobs.set_signal(shell::signal_probe::record);
+    jobs_cmd::shutdown(&mut app).await;
+    start_job(&mut app, "late");
+    shell::signal_probe::take();
+    drop(app);
+    assert_eq!(
+        shell::signal_probe::take().len(),
+        2 * per_job,
+        "both the old job and the one started after teardown"
+    );
+}
+
+/// How many times `shutdown` runs the forced kill on one job: only the
+/// `signal_all` TERM, which is already `taskkill /F /T` (#2809).
 #[cfg(windows)]
-const KILLS_PER_JOB: u32 = 3;
+const KILLS_PER_JOB: u32 = 1;
 
 /// About 29 s of a process that needs no stdin. `ping`, not `timeout`: the
 /// latter refuses a null stdin. By full path, so the runner's PATH does not
@@ -628,7 +713,7 @@ const WIN_LONG_CMD: &str = r"%SystemRoot%\System32\PING.EXE -n 30 127.0.0.1 >NUL
 async fn shutdown_skips_the_grace_where_term_is_already_forced() {
     // `taskkill` is a process per call and a loaded runner stretches it, so
     // price the kills on a scratch tree first. Measured against the bare
-    // grace, three slow kills would read as a wait that never happened.
+    // grace, slow kills would read as a wait that never happened.
     let (mut scratch, scratch_pid) = shell::spawn(WIN_LONG_CMD, None).await.expect("scratch");
     let t0 = std::time::Instant::now();
     for _ in 0..KILLS_PER_JOB {

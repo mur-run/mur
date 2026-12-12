@@ -11,7 +11,7 @@ use std::time::Instant;
 
 use tokio::sync::oneshot;
 
-use super::{Detached, SIGKILL_NUM, SIGTERM_NUM, cap_tail, signal_group};
+use super::{Detached, SIGKILL_NUM, SIGTERM_NUM, TERM_IS_GRACEFUL, cap_tail, signal_group};
 
 /// Most background jobs one murmur session holds at once.
 pub const MAX_JOBS: usize = 8;
@@ -77,13 +77,31 @@ pub struct Finished {
     pub spool: PathBuf,
 }
 
-#[derive(Default)]
 pub struct Jobs {
     next_id: u64,
     jobs: Vec<Job>,
     queued: Vec<Queued>,
     /// No cap: the spool dir is removed at exit and ids are per session.
     finished: Vec<Finished>,
+    /// Set once quit's teardown has signalled every group; `Drop` then has
+    /// nothing left to back-stop. Cleared by the next `insert`.
+    disarmed: bool,
+    /// How a group is signalled. Always `signal_group` outside tests, which
+    /// swap in a recorder to count what quit's teardown really sends.
+    signal: fn(u32, i32),
+}
+
+impl Default for Jobs {
+    fn default() -> Self {
+        Self {
+            next_id: 0,
+            jobs: Vec::new(),
+            queued: Vec::new(),
+            finished: Vec::new(),
+            disarmed: false,
+            signal: signal_group,
+        }
+    }
 }
 
 impl Jobs {
@@ -114,6 +132,7 @@ impl Jobs {
             return Err(d);
         }
         self.next_id += 1;
+        self.disarmed = false;
         let id = self.next_id;
         self.jobs.push(Job {
             id,
@@ -205,18 +224,47 @@ impl Jobs {
         Ok(())
     }
 
-    /// TERM then KILL every group, synchronously and with no grace: the drop
-    /// and panic path, where nothing is left to wait on an escalation.
+    /// Kill every group, synchronously and with no grace: TERM then KILL
+    /// where TERM is graceful, the single forced TERM where it is not. The
+    /// drop and panic path, where nothing is left to wait on an escalation.
     pub fn kill_all_now(&mut self) {
+        self.kill_all_with(TERM_IS_GRACEFUL, self.signal);
+    }
+
+    /// `kill_all_now` with the platform facts injected, so both shapes are
+    /// testable on any host. Where TERM is already a forced tree kill
+    /// (`taskkill /F /T` on Windows) a follow-up KILL would only re-run a
+    /// synchronous `taskkill` against a dead tree, so it is skipped (#2809).
+    fn kill_all_with(&self, term_is_graceful: bool, mut signal: impl FnMut(u32, i32)) {
         for job in &self.jobs {
-            signal_group(job.pid, SIGTERM_NUM);
-            signal_group(job.pid, SIGKILL_NUM);
+            signal(job.pid, SIGTERM_NUM);
+            if term_is_graceful {
+                signal(job.pid, SIGKILL_NUM);
+            }
         }
+    }
+
+    /// Record that quit's teardown already signalled every group, so `Drop`
+    /// does not repeat it. Only Windows quit calls this: there TERM is a
+    /// synchronous `taskkill` and the repeat is a process spawn against a
+    /// dead tree (#2809). Unix quit leaves `Drop`'s `killpg` backstop armed.
+    ///
+    /// The trade on Windows: `signal_group` reports no failure, so a
+    /// `taskkill` that missed a live group is not retried (#2822).
+    /// Before #2809 the second `taskkill` was that retry, by accident.
+    pub fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+
+    /// Test seam: route every group signal through `f` instead of the OS.
+    #[cfg(test)]
+    pub fn set_signal(&mut self, f: fn(u32, i32)) {
+        self.signal = f;
     }
 
     pub fn signal_all(&self, sig: i32) {
         for job in &self.jobs {
-            signal_group(job.pid, sig);
+            (self.signal)(job.pid, sig);
         }
     }
 
@@ -248,7 +296,9 @@ impl Jobs {
 
 impl Drop for Jobs {
     fn drop(&mut self) {
-        self.kill_all_now()
+        if !self.disarmed {
+            self.kill_all_now()
+        }
     }
 }
 
@@ -277,6 +327,28 @@ pub fn route_job_output(
         ),
         (Home::Current, true, Some(task)) => JobRoute::Steer(task.to_string()),
         _ => JobRoute::Queue,
+    }
+}
+
+/// Stand-in for `signal_group` in tests (see `Jobs::set_signal`): records
+/// every `(pid, sig)` instead of delivering it. Thread-local, so tests that
+/// share a process (plain `cargo test`) never see each other's signals; every
+/// caller runs on one thread, `#[tokio::test]` being a current-thread runtime.
+#[cfg(test)]
+pub mod signal_probe {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static SENT: RefCell<Vec<(u32, i32)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub fn record(pid: u32, sig: i32) {
+        SENT.with(|s| s.borrow_mut().push((pid, sig)));
+    }
+
+    /// Everything recorded since the last call.
+    pub fn take() -> Vec<(u32, i32)> {
+        SENT.with(|s| std::mem::take(&mut *s.borrow_mut()))
     }
 }
 
@@ -459,5 +531,179 @@ mod tests {
         assert_eq!(j.take_queued(9, Some("c2")), vec!["b2".to_string()]);
         assert_eq!(j.take_queued(9, Some("c2")), Vec::<String>::new());
         assert_eq!(j.queued_for(9, Some("c1")), 1, "c1's output is untouched");
+    }
+
+    /// Record every `(pid, sig)` that `kill_all_with` would deliver. The jobs
+    /// use pid 0, so nothing real is signalled, even through `Drop`.
+    fn kill_calls(graceful: bool, jobs: u64) -> Vec<(u32, i32)> {
+        let mut j = Jobs::default();
+        for g in 1..=jobs {
+            j.insert(
+                det(g),
+                "x".into(),
+                Instant::now(),
+                String::new(),
+                origin(1, None),
+                None,
+            )
+            .unwrap();
+        }
+        let mut calls = Vec::new();
+        j.kill_all_with(graceful, |pid, sig| calls.push((pid, sig)));
+        calls
+    }
+
+    #[test]
+    fn kill_all_sends_term_then_kill_when_term_is_graceful() {
+        assert_eq!(
+            kill_calls(true, 2),
+            vec![
+                (0, SIGTERM_NUM),
+                (0, SIGKILL_NUM),
+                (0, SIGTERM_NUM),
+                (0, SIGKILL_NUM)
+            ]
+        );
+    }
+
+    /// A table of `n` pid-0 jobs whose signals go to the probe, with the
+    /// probe emptied. pid 0 is never delivered by `signal_group` either.
+    fn probed_table(n: u64) -> Jobs {
+        let mut j = Jobs::default();
+        j.set_signal(signal_probe::record);
+        for g in 1..=n {
+            j.insert(
+                det(g),
+                "x".into(),
+                Instant::now(),
+                String::new(),
+                origin(1, None),
+                None,
+            )
+            .unwrap();
+        }
+        signal_probe::take();
+        j
+    }
+
+    /// What one `kill_all_now` sends per job on this host.
+    fn one_kill_per_job() -> Vec<(u32, i32)> {
+        if TERM_IS_GRACEFUL {
+            vec![(0, SIGTERM_NUM), (0, SIGKILL_NUM)]
+        } else {
+            vec![(0, SIGTERM_NUM)]
+        }
+    }
+
+    #[test]
+    fn drop_is_the_backstop_for_an_armed_table() {
+        // The panic path never reaches `shutdown`, so nothing disarmed it.
+        drop(probed_table(2));
+        assert_eq!(signal_probe::take(), one_kill_per_job().repeat(2));
+    }
+
+    #[test]
+    fn drop_after_disarm_signals_nothing() {
+        let mut j = probed_table(2);
+        j.disarm();
+        drop(j);
+        assert_eq!(signal_probe::take(), vec![]);
+    }
+
+    #[test]
+    fn insert_rearms_a_disarmed_table() {
+        let mut j = probed_table(1);
+        j.disarm();
+        j.insert(
+            det(9),
+            "late".into(),
+            Instant::now(),
+            String::new(),
+            origin(1, None),
+            None,
+        )
+        .unwrap();
+        drop(j);
+        // Both jobs are in the table, so a job started after teardown is
+        // killed too rather than left behind.
+        assert_eq!(signal_probe::take(), one_kill_per_job().repeat(2));
+    }
+
+    #[test]
+    fn kill_all_sends_one_signal_per_job_when_term_already_forces() {
+        // Windows: `signal_group` is an unconditional `taskkill /F /T`, so a
+        // second call per job is a redundant process spawn.
+        assert_eq!(
+            kill_calls(false, 2),
+            vec![(0, SIGTERM_NUM), (0, SIGTERM_NUM)]
+        );
+    }
+
+    /// Only CI runs this: it needs real Windows processes.
+    #[cfg(windows)]
+    #[test]
+    fn kill_all_now_reaps_every_job_on_windows() {
+        use std::time::Duration;
+
+        /// Kills and reaps whatever is still running when the test ends,
+        /// including on an early assert failure.
+        struct Pings(Vec<std::process::Child>);
+        impl Drop for Pings {
+            fn drop(&mut self) {
+                for c in &mut self.0 {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+            }
+        }
+
+        let spawn = || {
+            std::process::Command::new("ping")
+                .args(["-n", "60", "127.0.0.1"])
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap()
+        };
+        let mut pings = Pings(vec![spawn(), spawn()]);
+        // Both must be running first, or "ended" below proves nothing.
+        for (i, c) in pings.0.iter_mut().enumerate() {
+            assert!(c.try_wait().unwrap().is_none(), "job {i} never ran");
+        }
+        let ids: Vec<u32> = pings.0.iter().map(|c| c.id()).collect();
+        let mut j = Jobs::default();
+        for (g, pid) in [(1, ids[0]), (2, ids[1])] {
+            let (cancel, _) = oneshot::channel();
+            j.insert(
+                Detached {
+                    gen_id: g,
+                    pid,
+                    cancel,
+                },
+                "ping".into(),
+                Instant::now(),
+                String::new(),
+                origin(1, None),
+                None,
+            )
+            .unwrap();
+        }
+        j.kill_all_now();
+        // One deadline for both: poll rather than `wait()`, since a kill that
+        // missed would block for the 60 s the ping has left. (The `taskkill`
+        // inside `kill_all_now` is synchronous and not covered by this.)
+        let end = Instant::now() + Duration::from_secs(10);
+        let mut status = [None, None];
+        while Instant::now() < end && status.iter().any(Option::is_none) {
+            for (c, st) in pings.0.iter_mut().zip(&mut status) {
+                if st.is_none() {
+                    *st = c.try_wait().unwrap();
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        // A 60 s ping that exits 0 ran to completion: the kill missed it.
+        for (i, st) in status.iter().enumerate() {
+            assert!(st.is_some_and(|s| !s.success()), "job {i} survived");
+        }
     }
 }
