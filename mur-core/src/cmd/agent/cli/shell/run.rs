@@ -217,12 +217,15 @@ fn pid_listed(pid: u32) -> Option<bool> {
 /// Does `tasklist /FO CSV /NH` output carry a row for `pid`? Rows look like
 /// `"ping.exe","1234","Console","1","4,560 K"`; the pid is the second field.
 /// "Listed" needs only the matching row. "Gone" needs every non-blank line to
-/// be a well-formed row and at least one row seen: empty output, a truncated
-/// row or any stray text anywhere is unsure, never proof of absence (#2826).
+/// be strictly valid quoted CSV with a numeric pid and at least one row seen:
+/// empty output, broken quoting or any stray text anywhere is unsure, never
+/// proof of absence (#2826).
 ///
-/// A cut landing exactly between two rows still parses as a shorter table;
-/// the parser cannot tell it apart. `pid_listed` rules it out by reading to
-/// EOF and trusting only a successful exit.
+/// This checks CSV syntax, not table integrity. A cut that still leaves valid
+/// CSV is indistinguishable from a complete table: one landing between two
+/// rows, or one inside a last field that happens to close its quote. Extra
+/// columns are not rejected either. `pid_listed` rules truncation out by
+/// reading to EOF and trusting only a successful exit.
 #[cfg(any(not(unix), test))]
 pub(super) fn tasklist_lists(csv: &str, pid: u32) -> Option<bool> {
     let mut rows = 0usize;

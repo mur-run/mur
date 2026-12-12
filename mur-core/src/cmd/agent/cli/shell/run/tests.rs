@@ -464,3 +464,27 @@ fn a_row_with_broken_quoting_is_unsure() {
     assert_eq!(tasklist_lists(escaped, 1234), Some(false));
     assert_eq!(tasklist_lists(escaped, 4), Some(true));
 }
+
+/// The strict parser must still accept every valid quoted-CSV shape tasklist
+/// can emit: empty fields, commas and escaped quotes inside a field (#2826).
+#[test]
+fn strict_csv_accepts_valid_quoting() {
+    let cases: [(&str, &[&str]); 5] = [
+        (r#""a","","c""#, &["a", "", "c"]),
+        (r#""","","""#, &["", "", ""]),
+        (r#""a,b.exe","4""#, &["a,b.exe", "4"]),
+        (r#""ends ""q""","4""#, &["ends \"q\"", "4"]),
+        (r#""""","4""#, &["\"", "4"]),
+    ];
+    for (row, want) in cases {
+        let got = quoted_csv_fields(row).expect(row);
+        assert_eq!(got, want, "{row:?}");
+    }
+    // The same shapes inside a full tasklist table still read as a table.
+    let table = concat!(
+        "\"a,b.exe\",\"4\",\"Services\",\"0\",\"1,024 K\"\r\n",
+        "\"ends \"\"q\"\"\",\"8\",\"\",\"0\",\"N/A\"\r\n",
+    );
+    assert_eq!(tasklist_lists(table, 1234), Some(false));
+    assert_eq!(tasklist_lists(table, 8), Some(true));
+}
