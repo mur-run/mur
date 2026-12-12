@@ -417,3 +417,26 @@ fn tasklist_output_it_cannot_read_is_unsure() {
         );
     }
 }
+
+/// One good row proves the output is readable, not that it is whole: a
+/// truncated row or stray text beside it still keeps retry armed (#2826).
+#[test]
+fn a_good_row_does_not_excuse_a_bad_line_beside_it() {
+    let good = "\"System\",\"4\",\"Services\",\"0\",\"144 K\"\r\n";
+    let mixed = [
+        format!("{good}\"ping.exe\",\"12"),
+        format!("{good}INFO: output truncated\r\n"),
+        format!("INFO: header\r\n{good}"),
+        format!("{good}\"ping.exe\",\"1234\"\r\n"),
+    ];
+    for out in &mixed {
+        assert_eq!(tasklist_lists(out, 1234), None, "{out:?}");
+        assert!(
+            !taskkill_outcome(Some(128), || tasklist_lists(out, 1234)),
+            "{out:?} must not disarm"
+        );
+    }
+    // Blank lines are not damage: a clean table with them still proves "gone".
+    let spaced = format!("\r\n{good}\r\n");
+    assert_eq!(tasklist_lists(&spaced, 1234), Some(false));
+}

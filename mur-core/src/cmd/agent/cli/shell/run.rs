@@ -216,25 +216,29 @@ fn pid_listed(pid: u32) -> Option<bool> {
 
 /// Does `tasklist /FO CSV /NH` output carry a row for `pid`? Rows look like
 /// `"ping.exe","1234","Console","1","4,560 K"`; the pid is the second field.
-/// `None` unless at least one well-formed row was seen: empty, truncated or
-/// unrecognised output is unsure, never proof of absence (#2826).
+/// "Listed" needs only the matching row. "Gone" needs every non-blank line to
+/// be a well-formed row and at least one row seen: empty output, a truncated
+/// row or any stray text anywhere is unsure, never proof of absence (#2826).
+///
+/// A cut landing exactly between two rows still parses as a shorter table;
+/// the parser cannot tell it apart. `pid_listed` rules it out by reading to
+/// EOF and trusting only a successful exit.
 #[cfg(any(not(unix), test))]
 pub(super) fn tasklist_lists(csv: &str, pid: u32) -> Option<bool> {
-    let mut readable = false;
-    for row in csv.lines().map(str::trim) {
-        let Some(inner) = row.strip_prefix('"').and_then(|r| r.strip_suffix('"')) else {
-            continue;
-        };
+    let mut rows = 0usize;
+    for row in csv.lines().map(str::trim).filter(|r| !r.is_empty()) {
+        let inner = row.strip_prefix('"').and_then(|r| r.strip_suffix('"'))?;
         let fields: Vec<&str> = inner.split("\",\"").collect();
-        let Some(Ok(row_pid)) = (fields.len() >= 5).then(|| fields[1].parse::<u32>()) else {
-            continue;
-        };
+        if fields.len() < 5 {
+            return None;
+        }
+        let row_pid = fields[1].parse::<u32>().ok()?;
         if row_pid == pid {
             return Some(true);
         }
-        readable = true;
+        rows += 1;
     }
-    readable.then_some(false)
+    (rows > 0).then_some(false)
 }
 
 /// The terminal geometry a child should believe it has.
