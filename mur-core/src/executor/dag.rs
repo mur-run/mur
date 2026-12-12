@@ -23,7 +23,7 @@ pub use run::*;
 use step::*;
 pub(crate) use stop::STOP_POLL_INTERVAL;
 use stop::*;
-pub use stop::{HaltReason, HaltSignal, PAUSED_REASON, StopSignal};
+pub use stop::{CANCELED_REASON, HaltReason, HaltSignal, PAUSED_REASON, StopSignal};
 
 use std::collections::HashMap;
 use std::path::Path;

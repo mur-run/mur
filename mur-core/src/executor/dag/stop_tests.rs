@@ -705,3 +705,70 @@ async fn a_limit_halt_ends_the_run_stopped() {
     assert_eq!(out.status, PipelineStatus::Stopped);
     assert!(!marker.exists());
 }
+
+/// A cancel halts with its own reason (not the kill-switch's), outranks a
+/// limit, and is outranked by a stop.
+#[test]
+fn a_cancel_halt_reports_its_own_reason_between_stop_and_limit() {
+    let (f, stop) = flag();
+    let cancel = Arc::new(AtomicBool::new(true));
+    let c = cancel.clone();
+    let opts = DagExecOptions {
+        stop: Some(stop),
+        halt: Some(Arc::new(move || {
+            c.load(Ordering::SeqCst).then_some(HaltReason::Cancel)
+        })),
+        ..DagExecOptions::default()
+    };
+    assert_eq!(halt_reason(&opts), Some(HaltReason::Cancel));
+    assert_eq!(halted_reason_text(&opts), CANCELED_REASON);
+    assert_ne!(CANCELED_REASON, STOPPED_REASON);
+    f.store(true, Ordering::SeqCst);
+    assert_eq!(halt_reason(&opts), Some(HaltReason::Stop));
+    assert_eq!(halted_reason_text(&opts), STOPPED_REASON);
+}
+
+/// A cancel ends the run `Stopped` (not `Paused`), starts nothing further, and
+/// the step it catches at the boundary carries the cancel reason rather than
+/// the kill-switch's. The signal is quiet for the rank-boundary poll and fires
+/// on the step's own, so the step-level path is the one exercised.
+#[tokio::test]
+async fn a_cancel_halt_ends_the_run_stopped_with_the_cancel_reason() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let marker = tmp.path().join("ran");
+    let proc = Procedure {
+        variables: vec![],
+        steps: vec![echo_step("s0", &[], &format!("touch {}", marker.display()))],
+    };
+    let events: Arc<std::sync::Mutex<Vec<StepEvent>>> = Arc::default();
+    let sink = events.clone();
+    let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let out = execute_dag(
+        tmp.path(),
+        "t",
+        &proc,
+        &DagExecOptions {
+            halt: Some(Arc::new(move || {
+                (polls.fetch_add(1, Ordering::SeqCst) >= 1).then_some(HaltReason::Cancel)
+            })),
+            on_step: Some(Arc::new(move |e: StepEvent| sink.lock().unwrap().push(e))),
+            ..DagExecOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(out.status, PipelineStatus::Stopped);
+    assert!(!marker.exists(), "a canceled run must not start its step");
+    let events = events.lock().unwrap();
+    let stopped: Vec<_> = events
+        .iter()
+        .filter(|e| e.kind == StepEventKind::Stopped)
+        .collect();
+    assert!(
+        !stopped.is_empty(),
+        "the halted step reports Stopped: {events:?}"
+    );
+    for e in stopped {
+        assert_eq!(e.error.as_deref(), Some(CANCELED_REASON));
+    }
+}

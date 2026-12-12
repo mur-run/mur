@@ -62,20 +62,125 @@ pub fn stop_signal(mur_home: &Path, name: &str) -> crate::executor::dag::StopSig
     std::sync::Arc::new(move || is_stopped(&home, &name))
 }
 
-/// Stop or pause, as one signal a DAG run polls. Stop is checked first, so a
-/// run with both sentinels set halts as `Stop` (design §6).
-pub fn halt_signal(mur_home: &Path, name: &str, run_id: &str) -> crate::executor::dag::HaltSignal {
+/// File name of the cancel sentinel, beside `.stopped` / `.paused`.
+pub const CANCELED_FILE: &str = ".canceled";
+
+/// Sentinel naming the one job an operator asked to cancel while it runs.
+/// Operator-written only, like [`paused_path`]. Unlike `.stopped` it ends a
+/// job, not the fleet: the loop goes on to the next one.
+pub fn canceled_path(mur_home: &Path, name: &str) -> PathBuf {
+    store::fleet_dir(mur_home, name).join(CANCELED_FILE)
+}
+
+/// The job id the cancel sentinel targets, if the sentinel exists and parses.
+/// The id must be a single path segment, the same filter as [`paused_run_id`].
+pub fn canceled_job_id(mur_home: &Path, name: &str) -> Option<String> {
+    let text = std::fs::read_to_string(canceled_path(mur_home, name)).ok()?;
+    text.lines()
+        .find_map(|l| l.strip_prefix("job_id:"))
+        .map(|v| v.trim().to_string())
+        .filter(|v| mur_common::paths::is_single_segment(v))
+}
+
+/// Does the cancel sentinel name `job_id`? A sentinel for another job (a stale
+/// one) never cancels this one.
+pub fn is_cancel_for(mur_home: &Path, name: &str, job_id: &str) -> bool {
+    canceled_job_id(mur_home, name).is_some_and(|id| id == job_id)
+}
+
+/// Ask the running loop to cancel `job_id`: temp file + rename, so a reader
+/// never sees half a sentinel. One cancel is pending at a time; a second
+/// request replaces the first.
+// Called by `mur fleet cancel` (wired in a later PR of the cancel series).
+#[allow(dead_code)]
+pub fn request_cancel(mur_home: &Path, name: &str, job_id: &str) -> Result<()> {
+    anyhow::ensure!(
+        mur_common::paths::is_single_segment(job_id),
+        "job id '{job_id}' is not a single path segment"
+    );
+    let sentinel = canceled_path(mur_home, name);
+    let body = format!(
+        "job_id: {job_id}\nrequested_at: {}\n",
+        chrono::Utc::now().to_rfc3339()
+    );
+    let tmp = sentinel.with_extension("tmp");
+    std::fs::write(&tmp, body)?;
+    std::fs::rename(&tmp, &sentinel)?;
+    Ok(())
+}
+
+/// Remove the cancel sentinel, but only when it names `job_id`: a request for
+/// a later job must survive this job's cleanup. Returns whether it removed one.
+// Called by the loop's claim-time sweep (wired in a later PR of the cancel series).
+#[allow(dead_code)]
+pub fn clear_cancel_if(mur_home: &Path, name: &str, job_id: &str) -> bool {
+    is_cancel_for(mur_home, name, job_id)
+        && std::fs::remove_file(canceled_path(mur_home, name)).is_ok()
+}
+
+/// Did a cancel for the scoped job ever fire? Set by the signal the first
+/// time it sees the sentinel, and never cleared, so the loop reads one
+/// consistent answer after the executor returns instead of re-reading a file
+/// that may be gone by then.
+#[derive(Debug, Clone, Default)]
+pub struct CancelLatch(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl CancelLatch {
+    pub fn is_set(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    fn set(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// What one halt signal watches.
+pub struct HaltScope<'a> {
+    /// The outer run id a pause sentinel must name.
+    pub run_id: &'a str,
+    /// The job a cancel sentinel must name. `None`: cancel can never fire.
+    pub job_id: Option<&'a str>,
+    /// Gates only the pause half; a cancel needs no checkpoint.
+    pub pausable: bool,
+    /// A further signal (the cost cap), consulted after cancel and before pause.
+    pub inner: Option<crate::executor::dag::HaltSignal>,
+}
+
+/// Stop, cancel, a limit and a pause, as one signal a DAG run polls. Precedence,
+/// highest first: Stop, Cancel, the inner signal (a limit), Pause. Once a
+/// cancel has been seen the latch stays set and the signal keeps reporting it
+/// even if the sentinel disappears, so the executor's several polls per outcome
+/// cannot disagree.
+pub fn halt_signal(
+    mur_home: &Path,
+    name: &str,
+    scope: HaltScope<'_>,
+) -> (crate::executor::dag::HaltSignal, CancelLatch) {
     use crate::executor::dag::HaltReason;
-    let (home, name, run_id) = (mur_home.to_path_buf(), name.to_string(), run_id.to_string());
-    std::sync::Arc::new(move || {
+    let (home, name) = (mur_home.to_path_buf(), name.to_string());
+    let run_id = scope.run_id.to_string();
+    let job_id = scope.job_id.map(str::to_string);
+    let (pausable, inner) = (scope.pausable, scope.inner);
+    let latch = CancelLatch::default();
+    let seen = latch.clone();
+    let signal: crate::executor::dag::HaltSignal = std::sync::Arc::new(move || {
         if is_stopped(&home, &name) {
-            Some(HaltReason::Stop)
-        } else if is_paused(&home, &name, &run_id) {
-            Some(HaltReason::Pause)
-        } else {
-            None
+            return Some(HaltReason::Stop);
         }
-    })
+        if seen.is_set()
+            || job_id
+                .as_deref()
+                .is_some_and(|j| is_cancel_for(&home, &name, j))
+        {
+            seen.set();
+            return Some(HaltReason::Cancel);
+        }
+        if let Some(r) = inner.as_ref().and_then(|i| i()) {
+            return Some(r);
+        }
+        (pausable && is_paused(&home, &name, &run_id)).then_some(HaltReason::Pause)
+    });
+    (signal, latch)
 }
 
 /// `mur fleet stop <name>` — engage the kill-switch (idempotent). `load_fleet`
@@ -173,13 +278,22 @@ mod tests {
         assert_eq!(paused_run_id(home, "dev").as_deref(), Some("r1"));
     }
 
+    fn scope(run_id: &str) -> HaltScope<'_> {
+        HaltScope {
+            run_id,
+            job_id: None,
+            pausable: true,
+            inner: None,
+        }
+    }
+
     #[test]
     fn halt_signal_fires_on_either_sentinel_and_reports_stop_over_pause() {
         use crate::executor::dag::HaltReason;
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path();
         save_dev(home);
-        let sig = halt_signal(home, "dev", "r1");
+        let (sig, _) = halt_signal(home, "dev", scope("r1"));
         assert_eq!(sig(), None);
         write_pause(home, "r1");
         assert_eq!(sig(), Some(HaltReason::Pause));
@@ -188,7 +302,7 @@ mod tests {
         assert_eq!(sig(), Some(HaltReason::Stop));
         // Negative control: a pause for another run does not fire.
         cmd_fleet_start(home, "dev").unwrap();
-        assert_eq!(halt_signal(home, "dev", "r2")(), None);
+        assert_eq!(halt_signal(home, "dev", scope("r2")).0(), None);
     }
 
     #[test]
@@ -209,5 +323,128 @@ mod tests {
         }
         std::fs::write(&p, "run_id: fleet-dev-1\n").unwrap();
         assert_eq!(paused_run_id(home, "dev").as_deref(), Some("fleet-dev-1"));
+    }
+
+    fn cancel_scope<'a>(run_id: &'a str, job: &'a str, pausable: bool) -> HaltScope<'a> {
+        HaltScope {
+            run_id,
+            job_id: Some(job),
+            pausable,
+            inner: None,
+        }
+    }
+
+    #[test]
+    fn a_cancel_sentinel_round_trips_and_names_only_its_job() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        save_dev(home);
+        assert_eq!(canceled_job_id(home, "dev"), None);
+        request_cancel(home, "dev", "job-1").unwrap();
+        assert_eq!(canceled_job_id(home, "dev").as_deref(), Some("job-1"));
+        assert!(is_cancel_for(home, "dev", "job-1"));
+        assert!(!is_cancel_for(home, "dev", "job-2"));
+        // A second request replaces the first; no temp file is left behind.
+        request_cancel(home, "dev", "job-2").unwrap();
+        assert_eq!(canceled_job_id(home, "dev").as_deref(), Some("job-2"));
+        assert!(!canceled_path(home, "dev").with_extension("tmp").exists());
+    }
+
+    #[test]
+    fn a_cancel_sentinel_naming_a_path_is_not_a_job_id() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        save_dev(home);
+        for bad in ["../x", "a/b", ".."] {
+            std::fs::write(canceled_path(home, "dev"), format!("job_id: {bad}\n")).unwrap();
+            assert_eq!(canceled_job_id(home, "dev"), None, "{bad}");
+        }
+        assert!(request_cancel(home, "dev", "../x").is_err());
+    }
+
+    #[test]
+    fn clear_cancel_if_removes_only_a_sentinel_naming_that_job() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        save_dev(home);
+        request_cancel(home, "dev", "job-2").unwrap();
+        // A request for a later job survives the earlier job's cleanup.
+        assert!(!clear_cancel_if(home, "dev", "job-1"));
+        assert!(canceled_path(home, "dev").exists());
+        assert!(clear_cancel_if(home, "dev", "job-2"));
+        assert!(!canceled_path(home, "dev").exists());
+        assert!(
+            !clear_cancel_if(home, "dev", "job-2"),
+            "idempotent on absent"
+        );
+    }
+
+    #[test]
+    fn a_cancel_outranks_pause_and_limit_and_is_outranked_only_by_stop() {
+        use crate::executor::dag::HaltReason;
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        save_dev(home);
+        let limit: crate::executor::dag::HaltSignal =
+            std::sync::Arc::new(|| Some(HaltReason::Limit("cap".into())));
+        let scope = HaltScope {
+            inner: Some(limit),
+            ..cancel_scope("r1", "job-1", true)
+        };
+        let (sig, latch) = halt_signal(home, "dev", scope);
+        // Limit outranks pause.
+        write_pause(home, "r1");
+        assert_eq!(sig(), Some(HaltReason::Limit("cap".into())));
+        assert!(!latch.is_set());
+        // Cancel outranks both.
+        request_cancel(home, "dev", "job-1").unwrap();
+        assert_eq!(sig(), Some(HaltReason::Cancel));
+        assert!(latch.is_set());
+        // Stop outranks cancel.
+        cmd_fleet_stop(home, "dev").unwrap();
+        assert_eq!(sig(), Some(HaltReason::Stop));
+    }
+
+    #[test]
+    fn the_latch_keeps_reporting_cancel_after_the_sentinel_is_gone() {
+        use crate::executor::dag::HaltReason;
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        save_dev(home);
+        let (sig, latch) = halt_signal(home, "dev", cancel_scope("r1", "job-1", true));
+        assert_eq!(sig(), None);
+        request_cancel(home, "dev", "job-1").unwrap();
+        assert_eq!(sig(), Some(HaltReason::Cancel));
+        std::fs::remove_file(canceled_path(home, "dev")).unwrap();
+        assert_eq!(sig(), Some(HaltReason::Cancel), "one outcome, one answer");
+        assert!(latch.is_set());
+    }
+
+    #[test]
+    fn cancel_fires_even_when_the_run_is_not_pausable() {
+        use crate::executor::dag::HaltReason;
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        save_dev(home);
+        let (sig, _) = halt_signal(home, "dev", cancel_scope("r1", "job-1", false));
+        // Pause is skipped when not pausable...
+        write_pause(home, "r1");
+        assert_eq!(sig(), None);
+        // ...but a cancel still fires.
+        request_cancel(home, "dev", "job-1").unwrap();
+        assert_eq!(sig(), Some(HaltReason::Cancel));
+    }
+
+    #[test]
+    fn a_stale_cancel_for_another_job_never_fires_and_none_scope_never_cancels() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        save_dev(home);
+        request_cancel(home, "dev", "job-old").unwrap();
+        let (sig, latch) = halt_signal(home, "dev", cancel_scope("r1", "job-new", true));
+        assert_eq!(sig(), None);
+        assert!(!latch.is_set());
+        let (sig, _) = halt_signal(home, "dev", scope("r1"));
+        assert_eq!(sig(), None, "job_id: None can never cancel");
     }
 }

@@ -45,13 +45,12 @@ pub(super) fn step_observer(
             StepEventKind::Stopped => {
                 sp.state = StepState::Pending;
                 sp.ended_at = Some(now);
-                let paused = e.error.as_deref() == Some(crate::executor::dag::PAUSED_REASON);
-                println!(
-                    "{} {} {}",
-                    if paused { "⏸" } else { "⏹" },
-                    sp.id,
-                    if paused { "paused" } else { "stopped" }
-                );
+                let (icon, word) = match e.error.as_deref() {
+                    Some(crate::executor::dag::PAUSED_REASON) => ("⏸", "paused"),
+                    Some(crate::executor::dag::CANCELED_REASON) => ("⏹", "canceled"),
+                    _ => ("⏹", "stopped"),
+                };
+                println!("{icon} {} {word}", sp.id);
             }
             // Skipped only arises without a channel and a fleet run always
             // has one; should it ever arrive, it did not fail.
