@@ -114,7 +114,6 @@ pub fn request_cancel(mur_home: &Path, name: &str, job_id: &str) -> Result<()> {
 /// there was none: the CLI's "finished first" path and the loop may both clear
 /// it. Any other error is returned.
 // Called by the loop after the executor returns (wired in a later PR).
-#[allow(dead_code)]
 pub fn clear_cancel(mur_home: &Path, name: &str, job_id: &str) -> Result<bool> {
     if !mur_common::paths::is_single_segment(job_id) {
         return Ok(false);
@@ -128,7 +127,6 @@ pub fn clear_cancel(mur_home: &Path, name: &str, job_id: &str) -> Result<bool> {
 /// entries that are not single-segment regular files (an in-flight temp file
 /// is named `.tmp…` and is skipped). Returns how many it removed.
 // Called by the loop's claim-time sweep (wired in a later PR).
-#[allow(dead_code)]
 pub fn clear_stale_cancels(mur_home: &Path, name: &str, keep: Option<&str>) -> Result<usize> {
     let entries = match std::fs::read_dir(canceled_dir(mur_home, name)) {
         Ok(e) => e,
