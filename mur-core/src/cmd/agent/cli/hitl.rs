@@ -214,7 +214,7 @@ pub(super) fn extend_hitl(app: &mut App, hitl_ids: &[String], timeout_ms: u64) {
     let shown = app.hitl.iter_mut();
     let queued = app.hitl_queue.iter_mut().map(|(_, r)| r);
     for req in shown.chain(queued) {
-        if hitl_ids.iter().any(|id| *id == req.hitl_id) {
+        if hitl_ids.contains(&req.hitl_id) {
             req.deadline = deadline;
             moved = true;
         }
