@@ -1,4 +1,5 @@
 use super::*;
+use crate::cmd::agent::cli::app::Severity;
 use mur_common::llm::Effort;
 use serde_json::json;
 
@@ -353,4 +354,40 @@ fn a_session_runtime_that_predates_the_clear_word_asks_for_a_restart() {
     assert_eq!(app.choice.effort, Some(Effort::Low));
     let line = last_line(&app);
     assert!(line.contains("mur agent restart"), "{line}");
+}
+
+fn last_severity(app: &App) -> Severity {
+    app.messages.last().expect("a line was pushed").severity
+}
+
+/// A clear that did not happen is a failed command: each such path must
+/// render as an error, not an ordinary notice.
+#[test]
+fn a_clear_that_did_not_happen_is_an_error() {
+    let failures: [(Half, Option<Sent>); 3] = [
+        // An agent that predates per-window switching answers unscoped.
+        (Half::Model, Some(Sent::Held(json!({})))),
+        // The dial itself failed.
+        (Half::Model, Some(Sent::Failed("socket closed".into()))),
+        // The dial never answered.
+        (Half::Effort, None),
+    ];
+    for (half, sent) in failures {
+        let what = format!("{half:?} {sent:?}");
+        let mut app = app_with(chosen());
+        apply(&mut app, half, Plan::Dial, sent);
+        assert_eq!(last_severity(&app), Severity::Error, "{what}");
+    }
+}
+
+/// The informational outcomes stay ordinary notices.
+#[test]
+fn a_clear_with_nothing_to_do_or_done_is_a_notice() {
+    let mut app = app_with(SessionChoice::default());
+    apply(&mut app, Half::Model, Plan::AlreadyDefault, None);
+    assert_eq!(last_severity(&app), Severity::Info);
+
+    let mut app = app_with(chosen());
+    apply(&mut app, Half::Effort, Plan::LocalOnly, None);
+    assert_eq!(last_severity(&app), Severity::Info);
 }
