@@ -4,6 +4,7 @@ use crate::capture;
 use crate::inject;
 
 mod device;
+mod skill_bundle;
 mod skill_install;
 mod transport;
 
@@ -387,3 +388,6 @@ mod gitattributes_tests;
 
 #[cfg(test)]
 mod never_shadow_tests;
+
+#[cfg(all(test, unix))]
+mod new_spec_script_tests;

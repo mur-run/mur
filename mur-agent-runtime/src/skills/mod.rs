@@ -1,3 +1,4 @@
+pub mod bundle_hint;
 pub mod injector;
 pub mod sandbox_map;
 pub mod trigger_matcher;

@@ -115,7 +115,7 @@ fn new_builtin_skills_parse_and_respect_disclosure_budgets() {
         ),
         (
             "mur-brainstorm",
-            include_str!("../../skills/mur_brainstorm.yaml"),
+            include_str!("../../skills/mur-brainstorm/skill.yaml"),
             true,
         ),
         (
@@ -257,12 +257,30 @@ fn every_builtin_skill_yaml_parses() {
     let mut checked = 0;
     for entry in std::fs::read_dir(&dir).expect("read src/skills") {
         let path = entry.expect("dir entry").path();
-        if path.extension().and_then(|e| e.to_str()) != Some("yaml") {
+        let (file, dir_name) = if path.is_dir() {
+            (
+                path.join("skill.yaml"),
+                path.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(str::to_string),
+            )
+        } else if path.extension().and_then(|e| e.to_str()) == Some("yaml") {
+            (path.clone(), None)
+        } else {
             continue;
+        };
+        let raw =
+            std::fs::read_to_string(&file).unwrap_or_else(|e| panic!("{}: {e}", file.display()));
+        let m = mur_common::skill::parse_canonical(&raw)
+            .unwrap_or_else(|e| panic!("{} does not parse: {e}", file.display()));
+        if let Some(name) = dir_name {
+            assert_eq!(
+                m.name,
+                name,
+                "{}: directory name must equal the skill name",
+                file.display()
+            );
         }
-        let raw = std::fs::read_to_string(&path).expect("read skill yaml");
-        mur_common::skill::parse_canonical(&raw)
-            .unwrap_or_else(|e| panic!("{} does not parse: {e}", path.display()));
         checked += 1;
     }
     assert!(checked > 0, "no built-in skill YAML found in {dir:?}");

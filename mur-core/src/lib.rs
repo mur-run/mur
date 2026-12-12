@@ -92,3 +92,7 @@ pub mod server_agents;
 
 pub use mur_common::config::Config;
 pub use mur_common::event::MurEvent;
+
+#[cfg(test)]
+#[path = "../build/bundle_scan.rs"]
+mod bundle_scan;

@@ -5,7 +5,7 @@ fn dev_skill_keyword_triggers_compile() {
     let yamls: &[&str] = &[
         include_str!("../../skills/mur_dev.yaml"),
         include_str!("../../skills/mur_grilling.yaml"),
-        include_str!("../../skills/mur_brainstorm.yaml"),
+        include_str!("../../skills/mur-brainstorm/skill.yaml"),
         include_str!("../../skills/mur_domain_modeling.yaml"),
         include_str!("../../skills/mur_writing_plans.yaml"),
         include_str!("../../skills/mur_tickets.yaml"),
