@@ -28,7 +28,9 @@
 //! agent-wide clear. The dial also runs under [`ClearGuard::exclusive`], so
 //! no turn resends the old choice across it.
 
-use mur_common::session_choice::{CLEAR_LEVEL, SCOPE_KEY, SCOPE_SESSION};
+use mur_common::session_choice::{
+    CLEAR_LEVEL, MISSING_MODEL_REF, SCOPE_KEY, SCOPE_SESSION, UNKNOWN_EFFORT_PREFIX,
+};
 use serde_json::Value;
 
 use super::app::App;
@@ -225,17 +227,13 @@ pub(super) fn apply(app: &mut App, half: Half, plan: Plan, sent: Option<Sent>) {
     }
 }
 
-/// The runtime's `model/set` error for a `model_ref` that is not a string —
-/// what a runtime from before sessions answers the model clear.
-const MISSING_MODEL_REF: &str = "missing 'model_ref' field";
-
 /// Whether a failed clear is a runtime that doesn't know the clear request:
 /// for effort, [`CLEAR_LEVEL`] rejected as an unknown level (the error of
 /// `Effort`'s `FromStr`); for a model, a null `model_ref` read as missing.
 fn rejects_clear(half: Half, err: &str) -> bool {
     match half {
         Half::Model => err.contains(MISSING_MODEL_REF),
-        Half::Effort => err.contains(&format!("'{CLEAR_LEVEL}'")),
+        Half::Effort => err.contains(&format!("{UNKNOWN_EFFORT_PREFIX} '{CLEAR_LEVEL}'")),
     }
 }
 

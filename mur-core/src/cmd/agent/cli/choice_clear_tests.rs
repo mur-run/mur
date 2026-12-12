@@ -314,7 +314,7 @@ fn a_runtime_without_sessions_never_clears_the_window_choice() {
             // is not a level (the error is `Effort`'s own parse error).
             || match half {
                 Half::Model => Err(anyhow::anyhow!(
-                    r#"agent 'coder' returned error: {{"code":-32602,"message":"invalid params: missing 'model_ref' field"}}"#
+                    r#"agent 'coder' returned error: {{"code":-32602,"message":"invalid params: {MISSING_MODEL_REF}"}}"#
                 )),
                 Half::Effort => Err(anyhow::anyhow!(
                     "{}",

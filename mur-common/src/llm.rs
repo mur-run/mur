@@ -120,7 +120,11 @@ impl std::str::FromStr for Effort {
             .find(|e| e.as_str() == want)
             .ok_or_else(|| {
                 let valid: Vec<&str> = Effort::ALL.iter().map(|e| e.as_str()).collect();
-                format!("unknown effort '{s}' (valid: {})", valid.join(", "))
+                format!(
+                    "{} '{s}' (valid: {})",
+                    crate::session_choice::UNKNOWN_EFFORT_PREFIX,
+                    valid.join(", ")
+                )
             })
     }
 }
