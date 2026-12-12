@@ -8,7 +8,7 @@ use mur_common::model::{BillingMode, ModelEntry};
 
 use super::meter::{arm, iteration_halt};
 use crate::cmd::fleet::oneshot_budget::{AgentBilling, BUDGET_STOP_REASON, OneShotBudget};
-use crate::executor::dag::{HaltReason, HaltSignal, StepEvent, StepEventKind, TokenUsage};
+use crate::executor::dag::{HaltReason, StepEvent, StepEventKind, TokenUsage};
 
 /// An uncapped loop meter: `api` bills at the $1/1k fallback.
 fn meter() -> Arc<OneShotBudget> {
@@ -54,7 +54,8 @@ fn spend(m: &OneShotBudget, tokens: u64) {
 fn an_armed_meter_halts_mid_iteration_once_actual_spend_reaches_the_cap() {
     let m = meter();
     assert!(!arm(&m, Some(5.0), 0.0, 0.0), "nothing spent yet");
-    let halt = iteration_halt(None, &m);
+    let home = tempfile::tempdir().unwrap();
+    let halt = iteration_halt(home.path(), "dev", "r1", false, &m);
     spend(&m, 3_000);
     assert!(halt().is_none(), "$3 of $5 keeps running");
     spend(&m, 2_000);
@@ -99,18 +100,55 @@ fn an_uncapped_iteration_never_halts_on_cost() {
     let m = meter();
     assert!(!arm(&m, None, 0.0, 0.0));
     spend(&m, 10_000_000);
-    assert!(iteration_halt(None, &m)().is_none());
+    let home = tempfile::tempdir().unwrap();
+    assert!(iteration_halt(home.path(), "dev", "r1", true, &m)().is_none());
 }
 
+/// Spec precedence is Stop, Cancel, Limit, Pause. This is the signal the loop
+/// hands the executor, so a spent budget must end the run on its limit even
+/// while a pause for the same run is pending — not park it as resumable.
 #[test]
-fn the_kill_switch_and_pause_outrank_the_cap() {
+fn the_kill_switch_outranks_the_cap_and_the_cap_outranks_pause() {
+    use crate::cmd::fleet::control::{paused_path, stopped_path};
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    std::fs::create_dir_all(crate::cmd::fleet::store::fleet_dir(home, "dev")).unwrap();
     let m = meter();
     arm(&m, Some(1.0), 0.0, 0.0);
+    let halt = iteration_halt(home, "dev", "r1", true, &m);
+    std::fs::write(paused_path(home, "dev"), "run_id: r1\nrequested_at: t\n").unwrap();
+    assert_eq!(
+        halt(),
+        Some(HaltReason::Pause),
+        "under the cap, the pause fires"
+    );
     spend(&m, 5_000);
-    let control: HaltSignal = Arc::new(|| Some(HaltReason::Stop));
-    assert_eq!(iteration_halt(Some(control), &m)(), Some(HaltReason::Stop));
-    let pause: HaltSignal = Arc::new(|| Some(HaltReason::Pause));
-    assert_eq!(iteration_halt(Some(pause), &m)(), Some(HaltReason::Pause));
+    match halt() {
+        Some(HaltReason::Limit(why)) => assert!(why.starts_with(BUDGET_STOP_REASON), "{why}"),
+        other => panic!("a spent cap must outrank a pending pause, got {other:?}"),
+    }
+    std::fs::write(stopped_path(home, "dev"), "stopped\n").unwrap();
+    assert_eq!(
+        halt(),
+        Some(HaltReason::Stop),
+        "the kill-switch outranks the cap"
+    );
+}
+
+/// A run that cannot pause still halts on its cap, and ignores the pause.
+#[test]
+fn an_unpausable_iteration_still_halts_on_the_cap() {
+    use crate::cmd::fleet::control::paused_path;
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    std::fs::create_dir_all(crate::cmd::fleet::store::fleet_dir(home, "dev")).unwrap();
+    let m = meter();
+    arm(&m, Some(1.0), 0.0, 0.0);
+    let halt = iteration_halt(home, "dev", "r1", false, &m);
+    std::fs::write(paused_path(home, "dev"), "run_id: r1\nrequested_at: t\n").unwrap();
+    assert_eq!(halt(), None, "an unpausable run ignores the pause");
+    spend(&m, 5_000);
+    assert!(matches!(halt(), Some(HaltReason::Limit(_))));
 }
 
 /// #2082 as filed: a metered fleet whose iteration-1 PROJECTION exceeds its
