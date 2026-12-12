@@ -21,10 +21,12 @@ use super::run::build_fleet_procedure;
 use super::store;
 use crate::executor::delegation::cwd::{RunCwd, routing_note};
 
+mod cancel;
 pub(crate) mod checkpoint;
 mod clock;
 mod guarded;
 mod guarded_steps;
+pub(crate) mod job_events;
 mod meter;
 mod observer;
 mod pause;
@@ -332,6 +334,14 @@ fn iteration_goal(
     standing_goal: &str,
 ) -> Result<(String, Option<Job>)> {
     if let Some(mut job) = super::jobs::next_queued(mur_home, fleet_name)? {
+        // Before the claim: any other job's cancel sentinel names a finished
+        // job. The new job's own file is kept, and one written mid-sweep is
+        // never in the listing, so no fresh request can be swept.
+        if let Err(error) = super::control::clear_stale_cancels(mur_home, fleet_name, Some(&job.id))
+        {
+            // Not fatal: a stale file names another job, so it cannot match.
+            tracing::warn!(fleet = %fleet_name, %error, "fleet loop: stale cancel sweep failed");
+        }
         job.status = JobStatus::Running;
         job.started_at = Some(chrono::Utc::now().to_rfc3339());
         super::jobs::save_job(mur_home, fleet_name, &job)?;
@@ -614,6 +624,9 @@ pub async fn cmd_fleet_run_loop(
 mod blocked_cost_tests;
 #[cfg(test)]
 mod bounds_tests;
+// Fake agents bind unix sockets; the whole module is unix-only.
+#[cfg(all(test, unix))]
+mod cancel_tests;
 // Fake agents bind unix sockets; the whole module is unix-only.
 #[cfg(all(test, unix))]
 mod budget_stop_tests;
