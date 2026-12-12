@@ -345,14 +345,33 @@ impl ModelRegistry {
         Ok(serde_yaml_ng::from_str(&body)?)
     }
 
+    /// Atomically replace `path` with this registry.
+    ///
+    /// Each call writes a uniquely named temp file in the same directory and
+    /// renames it over `path`, so concurrent saves never share a temp file.
+    /// This alone does not stop a lost update — a read-modify-write must go
+    /// through [`Self::update`] (or hold [`Self::lock`]) for that.
     pub fn save_to(&self, path: &Path) -> anyhow::Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
+        let dir = match path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            Some(parent) => {
+                std::fs::create_dir_all(parent)?;
+                parent
+            }
+            None => Path::new("."),
+        };
         let body = serde_yaml_ng::to_string(self)?;
-        let tmp = path.with_extension("yaml.tmp");
-        std::fs::write(&tmp, body)?;
-        std::fs::rename(&tmp, path)?;
+        let prefix = format!(
+            "{}.",
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("models.yaml")
+        );
+        let mut tmp = tempfile::Builder::new()
+            .prefix(&prefix)
+            .suffix(".tmp")
+            .tempfile_in(dir)?;
+        std::io::Write::write_all(&mut tmp, body.as_bytes())?;
+        tmp.persist(path).map_err(|e| e.error)?;
         Ok(())
     }
 
@@ -520,6 +539,9 @@ pub fn pick_cheap_model(
         .min_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
         .map(|(_, k)| k)
 }
+
+mod io;
+pub use io::{RegistryLock, lock_path as registry_lock_path};
 
 #[cfg(test)]
 mod tests;

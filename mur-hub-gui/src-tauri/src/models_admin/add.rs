@@ -11,12 +11,14 @@
 //! 3. save the registry; if that fails, put the previous credential back
 //!    (or delete the item if there was none).
 //!
-//! All three steps run under [`REGISTRY_WRITE`]. Without it two adds for the
-//! same provider can interleave and a failed add's rollback restores a
-//! credential over one a concurrent add already committed.
+//! All three steps run under [`lock_registry`]: [`REGISTRY_WRITE`] inside this
+//! process plus the cross-process `models.yaml.lock` file lock, so the `mur`
+//! CLI cannot save between the load and the save either (#2827). Without it
+//! two adds for the same provider can interleave and a failed add's rollback
+//! restores a credential over one a concurrent add already committed.
 
 use super::{Pick, SecretPlan, plan_secret, provider_base_url, resolve_wire_target};
-use mur_common::model::{ModelEntry, ModelRegistry};
+use mur_common::model::{ModelEntry, ModelRegistry, RegistryLock};
 use mur_common::route::RouteTier;
 use mur_common::secret::SecretRef;
 use mur_core::model_prices;
@@ -32,9 +34,28 @@ pub(crate) trait KeychainStore {
 }
 
 /// Serializes every read-modify-write of the model registry (and the shared
-/// Keychain item an add touches). `ModelRegistry::save_to` also uses a fixed
-/// `<path>.tmp`, so overlapping saves would collide on it.
+/// Keychain item an add touches) among this process's tasks. Taken before
+/// the file lock so tasks queue here instead of parking blocking-pool
+/// threads on the flock.
 pub(crate) static REGISTRY_WRITE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Both halves of the registry critical section: the in-process mutex, then
+/// the cross-process file lock (blocking, so taken on the blocking pool).
+/// Field order releases the file lock before the mutex.
+pub(crate) struct RegistryGuard {
+    pub(crate) file: RegistryLock,
+    _task: tokio::sync::MutexGuard<'static, ()>,
+}
+
+pub(crate) async fn lock_registry(path: &Path) -> Result<RegistryGuard, String> {
+    let task = REGISTRY_WRITE.lock().await;
+    let p = path.to_path_buf();
+    let file = tokio::task::spawn_blocking(move || ModelRegistry::lock(&p))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("lock {}: {e}", path.display()))?;
+    Ok(RegistryGuard { file, _task: task })
+}
 
 pub(crate) struct OsKeychain;
 
@@ -81,8 +102,8 @@ pub(crate) async fn add_models_with(
 ) -> Result<(), String> {
     // Held from the load to the end of any rollback: the previous credential
     // read in step 2 must still be current when step 3 restores it.
-    let _guard = REGISTRY_WRITE.lock().await;
-    let mut reg = ModelRegistry::load_from(registry_path).map_err(|e| e.to_string())?;
+    let guard = lock_registry(registry_path).await?;
+    let mut reg = guard.file.load().map_err(|e| e.to_string())?;
     let provider = req.provider;
 
     // 1. Validate and stage — nothing outside this function changes here.
@@ -132,7 +153,7 @@ pub(crate) async fn add_models_with(
     };
 
     // 3. Registry; undo the Keychain write if it fails.
-    if let Err(e) = reg.save_to(registry_path) {
+    if let Err(e) = guard.file.save(&reg) {
         let mut msg = format!("save {}: {e}", registry_path.display());
         if let Some(w) = write
             && let Err(undo) = restore_keychain(keychain, &w).await

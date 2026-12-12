@@ -291,11 +291,10 @@ pub async fn cmd_connect(
     no_key: bool,
 ) -> Result<()> {
     let path = ModelRegistry::default_path()?;
-    let mut reg = if path.exists() {
-        ModelRegistry::load_from(&path)?
-    } else {
-        ModelRegistry::default()
-    };
+    // Read-only snapshot for key reuse. Discovery and key prompts can take a
+    // long time, so the registry lock is not held across them; the entries
+    // are merged into a freshly locked load at the end instead (#2827).
+    let reg = ModelRegistry::load_from(&path)?;
     let mur_home = mur_home_of(&path);
 
     let Some(vendor) = vendor else {
@@ -325,19 +324,20 @@ pub async fn cmd_connect(
                 bail!("{base} answered with zero models");
             }
             let picked = pick_from(&models, all, pick)?;
-            let (added, skipped) = add_entries(
-                &mut reg,
-                &mur_home,
-                &label,
-                &label,
-                "openai",
-                Some(base.as_str()),
-                secret.as_ref(),
-                None,
-                &models,
-                &picked,
-            );
-            reg.save_to(&path)?;
+            let (added, skipped) = ModelRegistry::update(&path, |reg| {
+                Ok(add_entries(
+                    reg,
+                    &mur_home,
+                    &label,
+                    &label,
+                    "openai",
+                    Some(base.as_str()),
+                    secret.as_ref(),
+                    None,
+                    &models,
+                    &picked,
+                ))
+            })?;
             summarize(&added, &skipped);
             return Ok(());
         }
@@ -348,6 +348,7 @@ pub async fn cmd_connect(
             println!("no local runtimes answered");
             return Ok(());
         }
+        let mut runtimes = Vec::new();
         for d in detected {
             println!("\n{} ({}):", d.name, d.base_url);
             if d.models.is_empty() {
@@ -355,6 +356,11 @@ pub async fn cmd_connect(
                 continue;
             }
             let picked = pick_from(&d.models, all, pick.clone())?;
+            runtimes.push((d, picked));
+        }
+        let guard = ModelRegistry::lock(&path)?;
+        let mut reg = guard.load()?;
+        for (d, picked) in runtimes {
             // Ollama has a native client; other local runtimes speak the
             // openai protocol. Local tier prices as zero.
             let provider = wire_protocol_for(&d.key);
@@ -370,9 +376,10 @@ pub async fn cmd_connect(
                 &d.models,
                 &picked,
             );
+            println!("\n{} ({}):", d.name, d.base_url);
             summarize(&added, &skipped);
         }
-        reg.save_to(&path)?;
+        guard.save(&reg)?;
         return Ok(());
     };
 
@@ -408,19 +415,20 @@ pub async fn cmd_connect(
     }
     let picked = pick_from(&models, all, pick)?;
     let prefix = name.unwrap_or_else(|| plan.vendor.clone());
-    let (added, skipped) = add_entries(
-        &mut reg,
-        &mur_home,
-        &prefix,
-        &plan.vendor,
-        &plan.provider,
-        plan.base_url.as_deref(),
-        secret.as_ref(),
-        None,
-        &models,
-        &picked,
-    );
-    reg.save_to(&path)?;
+    let (added, skipped) = ModelRegistry::update(&path, |reg| {
+        Ok(add_entries(
+            reg,
+            &mur_home,
+            &prefix,
+            &plan.vendor,
+            &plan.provider,
+            plan.base_url.as_deref(),
+            secret.as_ref(),
+            None,
+            &models,
+            &picked,
+        ))
+    })?;
     summarize(&added, &skipped);
     Ok(())
 }
@@ -429,14 +437,12 @@ pub async fn cmd_import(file: &Path, force: bool) -> Result<()> {
     let incoming = ModelRegistry::load_from(file)
         .with_context(|| format!("parse {} as models.yaml", file.display()))?;
     let path = ModelRegistry::default_path()?;
-    let mut local = if path.exists() {
-        ModelRegistry::load_from(&path)?
-    } else {
-        ModelRegistry::default()
-    };
-
-    let report = merge_registries(&mut local, incoming, force);
-    local.save_to(&path)?;
+    // The secret-ref audit below awaits, so it reads the merged copy returned
+    // here rather than holding the registry lock across it.
+    let (report, local) = ModelRegistry::update(&path, |local| {
+        let report = merge_registries(local, incoming, force);
+        Ok((report, local.clone()))
+    })?;
 
     println!(
         "models: {} added, {} skipped · roles: {} added, {} skipped",

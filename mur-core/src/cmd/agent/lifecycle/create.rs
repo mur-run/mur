@@ -338,7 +338,12 @@ pub(super) fn resolve_model_ref_for_create(
     }
 
     let reg_path = mur_home.join("models.yaml");
-    let mut reg = ModelRegistry::load_from(&reg_path)
+    // Held until return: the reuse check and the insert below are one
+    // read-modify-write.
+    let guard = ModelRegistry::lock(&reg_path)
+        .with_context(|| format!("lock model registry {}", reg_path.display()))?;
+    let mut reg = guard
+        .load()
         .with_context(|| format!("load model registry {}", reg_path.display()))?;
 
     // 1. Reuse an existing matching entry (case-insensitive provider match,

@@ -113,9 +113,10 @@ pub fn disconnect_chatgpt(reg: &mut ModelRegistry) -> u32 {
 #[tauri::command]
 pub fn chatgpt_models_add(picks: Vec<ChatGptModelPick>) -> Result<(), String> {
     let path = ModelRegistry::default_path().map_err(|e| e.to_string())?;
-    let mut reg = ModelRegistry::load_from(&path).map_err(|e| e.to_string())?;
+    let guard = ModelRegistry::lock(&path).map_err(|e| e.to_string())?;
+    let mut reg = guard.load().map_err(|e| e.to_string())?;
     add_chatgpt_models(&mut reg, &picks)?;
-    reg.save_to(&path).map_err(|e| e.to_string())
+    guard.save(&reg).map_err(|e| e.to_string())
 }
 
 /// Disconnect MUR from the subscription: registry entries only. The Codex
@@ -123,10 +124,11 @@ pub fn chatgpt_models_add(picks: Vec<ChatGptModelPick>) -> Result<(), String> {
 #[tauri::command]
 pub fn chatgpt_disconnect() -> Result<u32, String> {
     let path = ModelRegistry::default_path().map_err(|e| e.to_string())?;
-    let mut reg = ModelRegistry::load_from(&path).map_err(|e| e.to_string())?;
+    let guard = ModelRegistry::lock(&path).map_err(|e| e.to_string())?;
+    let mut reg = guard.load().map_err(|e| e.to_string())?;
     let removed = disconnect_chatgpt(&mut reg);
     if removed > 0 {
-        reg.save_to(&path).map_err(|e| e.to_string())?;
+        guard.save(&reg).map_err(|e| e.to_string())?;
     }
     Ok(removed)
 }

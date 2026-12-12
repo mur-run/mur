@@ -264,7 +264,8 @@ fn apply_model_bindings(
     report: &mut ApplyReport,
 ) -> Result<()> {
     let reg_path = mur_dir.join("models.yaml");
-    let mut reg = ModelRegistry::load_from(&reg_path).unwrap_or_default();
+    let guard = ModelRegistry::lock(&reg_path)?;
+    let mut reg = guard.load().unwrap_or_default();
     for e in ents {
         if e.deleted {
             reg.models.remove(&e.logical_id);

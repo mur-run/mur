@@ -253,7 +253,8 @@ fn write_role(role: &str, sel: &SlotSelection) -> Result<()> {
         bail!("this stage picks a registry model; pick a registry entry")
     };
     let path = ModelRegistry::default_path()?;
-    let mut reg = ModelRegistry::load_from(&path)?;
+    let guard = ModelRegistry::lock(&path)?;
+    let mut reg = guard.load()?;
     reg.roles.insert(
         role.to_string(),
         RoleEntry {

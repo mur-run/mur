@@ -367,11 +367,11 @@ pub async fn add_models(
 
 #[tauri::command]
 pub async fn remove_model(ref_name: String) -> Result<(), String> {
-    let _guard = add::REGISTRY_WRITE.lock().await;
     let path = ModelRegistry::default_path().map_err(|e| e.to_string())?;
-    let mut reg = ModelRegistry::load_from(&path).map_err(|e| e.to_string())?;
+    let guard = add::lock_registry(&path).await?;
+    let mut reg = guard.file.load().map_err(|e| e.to_string())?;
     reg.models.remove(&ref_name);
-    reg.save_to(&path).map_err(|e| e.to_string())
+    guard.file.save(&reg).map_err(|e| e.to_string())
 }
 
 /// Overwrite the cost-per-1k (USD) of an existing registry entry in place.
@@ -401,11 +401,11 @@ pub async fn update_model(
     input_cost: Option<f64>,
     output_cost: Option<f64>,
 ) -> Result<(), String> {
-    let _guard = add::REGISTRY_WRITE.lock().await;
     let path = ModelRegistry::default_path().map_err(|e| e.to_string())?;
-    let mut reg = ModelRegistry::load_from(&path).map_err(|e| e.to_string())?;
+    let guard = add::lock_registry(&path).await?;
+    let mut reg = guard.file.load().map_err(|e| e.to_string())?;
     apply_cost_update(&mut reg, &ref_name, input_cost, output_cost)?;
-    reg.save_to(&path).map_err(|e| e.to_string())
+    guard.file.save(&reg).map_err(|e| e.to_string())
 }
 
 /// The concierge agent's slug, which a registry model change restarts.

@@ -69,7 +69,8 @@ pub fn apply_model_choice(mur_home: &Path, slug: &str, choice: &ModelChoice) -> 
 
     // 1. Upsert the registry entry.
     let reg_path = ModelRegistry::default_path()?;
-    let mut reg = ModelRegistry::load_from(&reg_path)?;
+    let guard = ModelRegistry::lock(&reg_path)?;
+    let mut reg = guard.load()?;
     let key = choice_ref_name(choice);
     // Update in place when the key already exists. A `ModelChoice` carries
     // four fields; a registry entry also holds pricing, the context window,
@@ -91,6 +92,7 @@ pub fn apply_model_choice(mur_home: &Path, slug: &str, choice: &ModelChoice) -> 
     }
     reg.models.insert(key.clone(), entry);
     reg.save_to(&reg_path)?;
+    drop(guard);
 
     // 2. Point the agent at it.
     let mut profile: mur_common::AgentProfile =
