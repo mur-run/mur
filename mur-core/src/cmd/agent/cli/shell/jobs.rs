@@ -350,17 +350,23 @@ pub mod signal_probe {
 
     thread_local! {
         static SENT: RefCell<Vec<(u32, i32)>> = const { RefCell::new(Vec::new()) };
+        static FAILS: RefCell<Vec<(u32, i32)>> = const { RefCell::new(Vec::new()) };
     }
 
+    /// Records the signal; reports failure for a pair named by `fail_on`.
     pub fn record(pid: u32, sig: i32) -> bool {
         SENT.with(|s| s.borrow_mut().push((pid, sig)));
-        true
+        !FAILS.with(|f| f.borrow().contains(&(pid, sig)))
     }
 
-    /// Records like `record`, but reports a failed delivery.
-    pub fn record_failing(pid: u32, sig: i32) -> bool {
-        SENT.with(|s| s.borrow_mut().push((pid, sig)));
-        false
+    /// From now on, `record` reports `(pid, sig)` as a failed delivery.
+    pub fn fail_on(pid: u32, sig: i32) {
+        FAILS.with(|f| f.borrow_mut().push((pid, sig)));
+    }
+
+    /// Forget every `fail_on`.
+    pub fn clear_fails() {
+        FAILS.with(|f| f.borrow_mut().clear());
     }
 
     /// Everything recorded since the last call.
@@ -647,6 +653,62 @@ mod tests {
         // Both jobs are in the table, so a job started after teardown is
         // killed too rather than left behind.
         assert_eq!(signal_probe::take(), one_kill_per_job().repeat(2));
+    }
+
+    /// A table of jobs on distinct fake pids, so a recorded signal names
+    /// its job. Signals go to the probe; nothing is delivered.
+    fn probed_pids(pids: &[u32]) -> Jobs {
+        let mut j = Jobs::default();
+        j.set_signal(signal_probe::record);
+        for (g, &pid) in (1..).zip(pids) {
+            let mut d = det(g);
+            d.pid = pid;
+            j.insert(
+                d,
+                "x".into(),
+                Instant::now(),
+                String::new(),
+                origin(1, None),
+                None,
+            )
+            .unwrap();
+        }
+        j
+    }
+
+    /// One failure anywhere makes the whole pass `false`, and the pass still
+    /// reaches every job after it (#2822): first job, last job, or only the
+    /// KILL escalation after a TERM that landed.
+    #[test]
+    fn a_failure_anywhere_fails_the_pass_without_cutting_it_short() {
+        const A: u32 = 4_200_001;
+        const B: u32 = 4_200_002;
+        let (t, k) = (SIGTERM_NUM, SIGKILL_NUM);
+        for (graceful, fail, full) in [
+            (true, (A, t), vec![(A, t), (A, k), (B, t), (B, k)]),
+            (true, (B, k), vec![(A, t), (A, k), (B, t), (B, k)]),
+            (false, (A, t), vec![(A, t), (B, t)]),
+            (false, (B, t), vec![(A, t), (B, t)]),
+        ] {
+            let mut j = probed_pids(&[A, B]);
+            signal_probe::clear_fails();
+            assert!(j.kill_all_with(graceful, signal_probe::record), "all ok");
+            signal_probe::take();
+
+            signal_probe::fail_on(fail.0, fail.1);
+            assert!(!j.kill_all_with(graceful, signal_probe::record), "{fail:?}");
+            assert_eq!(
+                signal_probe::take(),
+                full,
+                "every job still signalled, {fail:?}"
+            );
+            assert_eq!(j.signal_all(t), fail.1 != t, "signal_all, {fail:?}");
+
+            signal_probe::clear_fails();
+            j.disarm();
+            drop(j);
+            signal_probe::take();
+        }
     }
 
     #[test]
