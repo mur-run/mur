@@ -41,6 +41,26 @@ pub fn enqueue_job(mur_home: &Path, fleet: &str, text: &str, source: &str) -> Re
     Ok(job)
 }
 
+/// [`save_job`] for paths that settle a job and must keep going (a loop
+/// iteration's exit, a stop while paused). The write is still best-effort —
+/// the next claim's own `save_job` fails loudly if the store is truly broken,
+/// and [`reconcile_jobs`] converges a stale `running` record — but a failure
+/// is reported instead of discarded, so the operator learns the YAML no longer
+/// matches what the loop did. Returns whether the job was persisted.
+pub fn save_job_or_warn(mur_home: &Path, fleet: &str, job: &Job) -> bool {
+    match save_job(mur_home, fleet, job) {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(fleet, job_id = %job.id, status = ?job.status, error = %format!("{error:#}"), "fleet job: settled state not saved");
+            eprintln!(
+                "warning: fleet '{fleet}': job {} could not be saved as {:?} ({error:#}); its record may still show the old state",
+                job.id, job.status
+            );
+            false
+        }
+    }
+}
+
 /// Atomic write (temp + rename), matching `store::save_fleet`.
 pub fn save_job(mur_home: &Path, fleet: &str, job: &Job) -> Result<()> {
     if !valid_fleet_name(fleet) {
@@ -655,5 +675,27 @@ mod tests {
         assert_eq!(next_queued(home, "dev").unwrap().unwrap().id, b.id);
         // already terminal → second cancel refused
         assert!(cmd_fleet_cancel(home, "dev", &a.id, true).is_err());
+    }
+
+    #[test]
+    fn save_job_or_warn_persists_and_reports_success() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut job = running_job("abcd1234-save", "2026-01-01T00:00:00Z");
+        job.status = JobStatus::Canceled;
+        assert!(save_job_or_warn(tmp.path(), "dev", &job));
+        let saved = list_jobs_raw(tmp.path(), "dev").unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].status, JobStatus::Canceled);
+    }
+
+    #[test]
+    fn save_job_or_warn_reports_a_failed_write_instead_of_panicking() {
+        let tmp = tempfile::tempdir().unwrap();
+        // A file where the jobs directory must go makes `create_dir_all` fail.
+        let dir = jobs_dir(tmp.path(), "dev");
+        std::fs::create_dir_all(dir.parent().unwrap()).unwrap();
+        std::fs::write(&dir, b"not a directory").unwrap();
+        let job = running_job("abcd1234-fail", "2026-01-01T00:00:00Z");
+        assert!(!save_job_or_warn(tmp.path(), "dev", &job));
     }
 }

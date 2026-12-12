@@ -441,7 +441,7 @@ async fn run_guarded_inner(
                 Err(halt) => {
                     let stop = super::super::plan_halt::settle(halt, active_job.as_mut(), &run_id);
                     if let Some(job) = active_job.as_ref() {
-                        let _ = super::super::jobs::save_job(mur_home, name, job);
+                        super::super::jobs::save_job_or_warn(mur_home, name, job);
                     }
                     break stop;
                 }
@@ -667,7 +667,7 @@ async fn run_guarded_inner(
             job.run_id = Some(opts.run_id.clone());
             job.status = JobStatus::Blocked;
             job.error = Some("awaiting approval".to_string());
-            let _ = super::super::jobs::save_job(mur_home, name, job);
+            super::super::jobs::save_job_or_warn(mur_home, name, job);
         }
         if blocked {
             break LoopStop::AwaitingApproval;
@@ -678,7 +678,7 @@ async fn run_guarded_inner(
             job.finished_at = Some(chrono::Utc::now().to_rfc3339());
             job.status = JobStatus::Done;
             job.result = out.output_text.clone().filter(|t| !t.is_empty());
-            let _ = super::super::jobs::save_job(mur_home, name, job);
+            super::super::jobs::save_job_or_warn(mur_home, name, job);
         }
 
         // Stuck-detection (§3.5, fleet half): an agent-authored channel event

@@ -154,7 +154,7 @@ pub(super) fn settle_iteration_exit(
             job.status = status;
             job.error = Some(error);
         }
-        let _ = super::super::jobs::save_job(mur_home, name, job);
+        super::super::jobs::save_job_or_warn(mur_home, name, job);
     }
     let mut g = lock_progress(progress);
     g.spend_usd = spent;
