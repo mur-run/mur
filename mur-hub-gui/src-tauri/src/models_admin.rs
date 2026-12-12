@@ -3,13 +3,14 @@
 //! shared `~/.mur/models.yaml` registry. Secrets are stored as SecretRef
 //! and never returned to the UI.
 
-use mur_common::model::{ModelEntry, ModelRegistry};
-use mur_common::route::RouteTier;
+use mur_common::model::ModelRegistry;
 use mur_common::secret::SecretRef;
 use mur_core::model_discovery::{self, default_alias, wire_protocol_for};
 use mur_core::model_prices::{self, PriceInfo};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
+
+mod add;
 
 const PROBE_TIMEOUT_SECS: u64 = 3;
 const DISCOVER_TIMEOUT_SECS: u64 = 10;
@@ -45,19 +46,78 @@ pub struct DetectedLocalView {
     pub models: Vec<EnrichedModelView>,
 }
 
+/// A secret ready to persist: the reference written to `models.yaml`, plus
+/// the key to put in the Keychain first (keychain kind only).
+pub struct SecretPlan {
+    pub secret: SecretRef,
+    pub keychain_value: Option<String>,
+}
+
 /// Build a SecretRef from a UI kind + value. Empty value → None.
-pub fn build_secret(kind: &str, value: &str) -> Option<SecretRef> {
+///
+/// For `env` / `file` the value *is* the reference (`OPENAI_API_KEY`,
+/// `file:/path`). For `keychain` the value is the key itself: it must be
+/// stored under `KEYCHAIN_SERVICE/<account>` and only that name written to
+/// the registry — never the key (that was the bug that put
+/// `keychain:mur/sk-…` into models.yaml).
+pub fn build_secret(kind: &str, value: &str, account: &str) -> Option<SecretPlan> {
+    let value = value.trim();
     if value.is_empty() {
         return None;
     }
     match kind {
-        "env" => Some(SecretRef::Env(value.to_string())),
-        "file" => value.parse::<SecretRef>().ok(),
-        _ => Some(SecretRef::Keychain {
-            service: KEYCHAIN_SERVICE.to_string(),
-            account: value.to_string(),
+        "env" => {
+            let name = value.strip_prefix("env:").unwrap_or(value);
+            is_env_var_name(name).then(|| SecretPlan {
+                secret: SecretRef::Env(name.to_string()),
+                keychain_value: None,
+            })
+        }
+        "file" => {
+            let path = value.strip_prefix("file:").unwrap_or(value);
+            (!path.is_empty()).then(|| SecretPlan {
+                secret: SecretRef::File(std::path::PathBuf::from(path)),
+                keychain_value: None,
+            })
+        }
+        _ => Some(SecretPlan {
+            secret: SecretRef::Keychain {
+                service: KEYCHAIN_SERVICE.to_string(),
+                account: account.to_string(),
+            },
+            keychain_value: Some(value.to_string()),
         }),
     }
+}
+
+/// `[A-Za-z_][A-Za-z0-9_]*` — a real variable name. Rejects a pasted key
+/// (`sk-…` has a dash), so it can never be written to models.yaml as `env:sk-…`.
+fn is_env_var_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Validate a UI kind + value without touching the Keychain. `None` value
+/// is fine (no secret); a non-empty value that is not a valid reference
+/// for its kind is an error the UI can show next to the field.
+fn plan_secret(
+    kind: &str,
+    value: Option<&str>,
+    account: &str,
+) -> Result<Option<SecretPlan>, String> {
+    let value = value.unwrap_or("").trim();
+    if value.is_empty() {
+        return Ok(None);
+    }
+    build_secret(kind, value, account)
+        .map(Some)
+        .ok_or_else(|| match kind {
+            "env" => "env mode expects a variable name like DEEPSEEK_API_KEY, not the key itself"
+                .to_string(),
+            "file" => "file mode expects a path to a file holding the key".to_string(),
+            _ => "invalid secret".to_string(),
+        })
 }
 
 fn mur_home() -> std::path::PathBuf {
@@ -178,9 +238,25 @@ pub async fn test_provider(
     provider: String,
     base_url: Option<String>,
     api_key: Option<String>,
+    secret_kind: Option<String>,
 ) -> Result<Vec<EnrichedModelView>, String> {
     let path = ModelRegistry::default_path().map_err(|e| e.to_string())?;
     let reg = ModelRegistry::load_from(&path).ok();
+
+    // In env/file mode the field holds a reference, not the key: resolve it
+    // instead of sending `DEEPSEEK_API_KEY` as a bearer token.
+    let api_key = match secret_kind.as_deref() {
+        Some(kind @ ("env" | "file")) => match plan_secret(kind, api_key.as_deref(), &provider)? {
+            Some(plan) => Some(
+                plan.secret
+                    .resolve_to_string()
+                    .await
+                    .ok_or_else(|| format!("could not read the key from {}", plan.secret))?,
+            ),
+            None => None,
+        },
+        _ => api_key,
+    };
 
     // Explicit key from the UI wins. Otherwise (re-exploring a connected
     // provider with no key field) resolve the provider's stored SecretRef so
@@ -269,7 +345,7 @@ pub fn resolve_wire_target(
 }
 
 #[tauri::command]
-pub fn add_models(
+pub async fn add_models(
     provider: String,
     base_url: Option<String>,
     tier: String,
@@ -278,49 +354,20 @@ pub fn add_models(
     picks: Vec<Pick>,
 ) -> Result<(), String> {
     let path = ModelRegistry::default_path().map_err(|e| e.to_string())?;
-    let mut reg = ModelRegistry::load_from(&path).map_err(|e| e.to_string())?;
-    let home = mur_home();
-    let route_tier = if tier == "local" {
-        RouteTier::Local
-    } else {
-        RouteTier::Frontier
+    let req = add::AddRequest {
+        provider,
+        base_url,
+        local: tier == "local",
+        secret_kind,
+        secret_value,
+        picks,
     };
-    let secret = build_secret(&secret_kind, secret_value.as_deref().unwrap_or(""));
-    let is_local = route_tier == RouteTier::Local;
-    // Resolve base_url: use the provided value, or fall back to an existing
-    // registry entry for the same provider (handles connected providers whose
-    // base_url was already stored), or leave None.
-    let resolved_base_url = base_url
-        .clone()
-        .or_else(|| provider_base_url(&reg, &provider));
-    // `provider` from the UI is a vendor; the registry field is a protocol.
-    let (wire, resolved_base_url) = resolve_wire_target(&provider, resolved_base_url)?;
-    for pick in picks {
-        // Pricing still keys off the VENDOR — models.dev files DeepSeek under
-        // `deepseek`, and knows nothing about the protocol used to reach it.
-        let price = model_prices::lookup(&home, &provider, &pick.model, is_local);
-        let entry = ModelEntry {
-            provider: wire.to_string(),
-            // Keep who makes it; `wire` only says how MUR dials it. Recorded
-            // only when it adds information.
-            vendor: (provider != wire).then(|| provider.clone()),
-            model: pick.model.clone(),
-            base_url: resolved_base_url.clone(),
-            secret: secret.clone(),
-            tier: Some(route_tier),
-            input_cost_per_1k: price.as_ref().map(|p| p.input_per_1k),
-            output_cost_per_1k: price.as_ref().map(|p| p.output_per_1k),
-            context_window: price.as_ref().and_then(|p| p.context_window),
-            ..Default::default()
-        };
-        // Non-destructive: only insert if the alias is new.
-        reg.models.entry(pick.alias).or_insert(entry);
-    }
-    reg.save_to(&path).map_err(|e| e.to_string())
+    add::add_models_with(&add::OsKeychain, &path, &mur_home(), req).await
 }
 
 #[tauri::command]
-pub fn remove_model(ref_name: String) -> Result<(), String> {
+pub async fn remove_model(ref_name: String) -> Result<(), String> {
+    let _guard = add::REGISTRY_WRITE.lock().await;
     let path = ModelRegistry::default_path().map_err(|e| e.to_string())?;
     let mut reg = ModelRegistry::load_from(&path).map_err(|e| e.to_string())?;
     reg.models.remove(&ref_name);
@@ -349,11 +396,12 @@ pub fn apply_cost_update(
 /// these from the models.dev catalog, but operators override stale or
 /// missing prices here.
 #[tauri::command]
-pub fn update_model(
+pub async fn update_model(
     ref_name: String,
     input_cost: Option<f64>,
     output_cost: Option<f64>,
 ) -> Result<(), String> {
+    let _guard = add::REGISTRY_WRITE.lock().await;
     let path = ModelRegistry::default_path().map_err(|e| e.to_string())?;
     let mut reg = ModelRegistry::load_from(&path).map_err(|e| e.to_string())?;
     apply_cost_update(&mut reg, &ref_name, input_cost, output_cost)?;
@@ -388,6 +436,8 @@ pub async fn use_registry_model(app: AppHandle, ref_name: String) -> Result<(), 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mur_common::model::ModelEntry;
+    use mur_common::route::RouteTier;
 
     #[test]
     fn enriched_view_carries_pricing_and_alias() {
@@ -480,15 +530,48 @@ mod tests {
 
     #[test]
     fn secret_ref_built_from_kind() {
-        assert!(matches!(
-            build_secret("env", "OPENAI_API_KEY"),
-            Some(SecretRef::Env(_))
-        ));
-        assert!(matches!(
-            build_secret("keychain", "sk-xxx"),
-            Some(SecretRef::Keychain { .. })
-        ));
-        assert!(build_secret("keychain", "").is_none()); // empty → no secret
+        let env = build_secret("env", "OPENAI_API_KEY", "openai").unwrap();
+        assert!(matches!(env.secret, SecretRef::Env(ref v) if v == "OPENAI_API_KEY"));
+        assert!(env.keychain_value.is_none());
+        assert!(build_secret("keychain", "", "deepseek").is_none()); // empty → no secret
+        assert!(build_secret("keychain", "  ", "deepseek").is_none());
+    }
+
+    #[test]
+    fn env_mode_takes_a_variable_name_never_a_key() {
+        let p = build_secret("env", "env:DEEPSEEK_API_KEY", "deepseek").unwrap();
+        assert!(matches!(p.secret, SecretRef::Env(ref v) if v == "DEEPSEEK_API_KEY"));
+        // A pasted key is rejected, not written as `env:sk-…`.
+        assert!(build_secret("env", "sk-9e87deadbeef", "deepseek").is_none());
+        assert!(plan_secret("env", Some("sk-9e87deadbeef"), "deepseek").is_err());
+        assert!(plan_secret("env", None, "deepseek").unwrap().is_none());
+    }
+
+    #[test]
+    fn file_mode_accepts_bare_or_prefixed_path() {
+        for v in ["/k/deepseek", "file:/k/deepseek"] {
+            let p = build_secret("file", v, "deepseek").unwrap();
+            assert!(
+                matches!(p.secret, SecretRef::File(ref f) if f.to_str() == Some("/k/deepseek"))
+            );
+        }
+    }
+
+    #[test]
+    fn keychain_secret_never_puts_the_key_in_the_registry() {
+        let key = "sk-9e87deadbeef";
+        let plan = build_secret("keychain", &format!(" {key}\n"), "deepseek").unwrap();
+        match &plan.secret {
+            SecretRef::Keychain { service, account } => {
+                assert_eq!(service, KEYCHAIN_SERVICE);
+                assert_eq!(account, "deepseek");
+            }
+            other => panic!("expected keychain ref, got {other:?}"),
+        }
+        // The key goes to the Keychain, trimmed…
+        assert_eq!(plan.keychain_value.as_deref(), Some(key));
+        // …and never into what models.yaml serialises.
+        assert!(!plan.secret.to_string().contains("sk-"));
     }
 
     #[test]

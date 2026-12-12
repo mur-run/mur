@@ -1,0 +1,186 @@
+//! `add_models` core, split out so its failure ordering is testable without
+//! the OS Keychain or the real `~/.mur/models.yaml`.
+//!
+//! The Keychain account is shared per provider (same as `mur model connect`),
+//! so writing it changes the credential of every existing model of that
+//! provider. The order below keeps a failed add from doing that:
+//!
+//! 1. validate everything (secret reference, wire target) and build the new
+//!    entries in memory — no side effects yet;
+//! 2. write the Keychain item, remembering what was there before;
+//! 3. save the registry; if that fails, put the previous credential back
+//!    (or delete the item if there was none).
+//!
+//! All three steps run under [`REGISTRY_WRITE`]. Without it two adds for the
+//! same provider can interleave and a failed add's rollback restores a
+//! credential over one a concurrent add already committed.
+
+use super::{Pick, SecretPlan, plan_secret, provider_base_url, resolve_wire_target};
+use mur_common::model::{ModelEntry, ModelRegistry};
+use mur_common::route::RouteTier;
+use mur_common::secret::SecretRef;
+use mur_core::model_prices;
+use secrecy::ExposeSecret;
+use std::path::Path;
+
+/// The three Keychain operations `add_models` needs. Production uses the OS
+/// Keychain; tests use an in-memory map.
+pub(crate) trait KeychainStore {
+    async fn get(&self, service: &str, account: &str) -> Result<Option<String>, String>;
+    async fn set(&self, service: &str, account: &str, value: &str) -> Result<(), String>;
+    async fn delete(&self, service: &str, account: &str) -> Result<(), String>;
+}
+
+/// Serializes every read-modify-write of the model registry (and the shared
+/// Keychain item an add touches). `ModelRegistry::save_to` also uses a fixed
+/// `<path>.tmp`, so overlapping saves would collide on it.
+pub(crate) static REGISTRY_WRITE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+pub(crate) struct OsKeychain;
+
+impl KeychainStore for OsKeychain {
+    async fn get(&self, service: &str, account: &str) -> Result<Option<String>, String> {
+        mur_common::secret::keychain_get(service, account)
+            .await
+            .map(|v| v.map(|s| s.expose_secret().to_string()))
+            .map_err(|e| e.to_string())
+    }
+    async fn set(&self, service: &str, account: &str, value: &str) -> Result<(), String> {
+        mur_common::secret::keychain_set(service, account, value)
+            .await
+            .map_err(|e| e.to_string())
+    }
+    async fn delete(&self, service: &str, account: &str) -> Result<(), String> {
+        mur_common::secret::keychain_delete(service, account)
+            .await
+            .map_err(|e| e.to_string())
+    }
+}
+
+pub(crate) struct AddRequest {
+    pub provider: String,
+    pub base_url: Option<String>,
+    pub local: bool,
+    pub secret_kind: String,
+    pub secret_value: Option<String>,
+    pub picks: Vec<Pick>,
+}
+
+/// A Keychain write that has happened and can be undone.
+struct KeychainWrite {
+    service: String,
+    account: String,
+    previous: Option<String>,
+}
+
+pub(crate) async fn add_models_with(
+    keychain: &impl KeychainStore,
+    registry_path: &Path,
+    mur_home: &Path,
+    req: AddRequest,
+) -> Result<(), String> {
+    // Held from the load to the end of any rollback: the previous credential
+    // read in step 2 must still be current when step 3 restores it.
+    let _guard = REGISTRY_WRITE.lock().await;
+    let mut reg = ModelRegistry::load_from(registry_path).map_err(|e| e.to_string())?;
+    let provider = req.provider;
+
+    // 1. Validate and stage — nothing outside this function changes here.
+    // Account is the vendor, same as `mur model connect`, so CLI and Hub
+    // share one Keychain item per provider.
+    let plan = plan_secret(&req.secret_kind, req.secret_value.as_deref(), &provider)?;
+    // Resolve base_url: the provided value, or an existing registry entry for
+    // the same provider (connected providers whose base_url is stored).
+    let resolved_base_url = req.base_url.or_else(|| provider_base_url(&reg, &provider));
+    // `provider` from the UI is a vendor; the registry field is a protocol.
+    let (wire, resolved_base_url) = resolve_wire_target(&provider, resolved_base_url)?;
+    let secret = plan.as_ref().map(|p| p.secret.clone());
+    let route_tier = if req.local {
+        RouteTier::Local
+    } else {
+        RouteTier::Frontier
+    };
+    for pick in req.picks {
+        // Pricing still keys off the VENDOR — models.dev files DeepSeek under
+        // `deepseek`, and knows nothing about the protocol used to reach it.
+        let price = model_prices::lookup(mur_home, &provider, &pick.model, req.local);
+        let entry = ModelEntry {
+            provider: wire.to_string(),
+            // Keep who makes it; `wire` only says how MUR dials it. Recorded
+            // only when it adds information.
+            vendor: (provider != wire).then(|| provider.clone()),
+            model: pick.model.clone(),
+            base_url: resolved_base_url.clone(),
+            secret: secret.clone(),
+            tier: Some(route_tier),
+            input_cost_per_1k: price.as_ref().map(|p| p.input_per_1k),
+            output_cost_per_1k: price.as_ref().map(|p| p.output_per_1k),
+            context_window: price.as_ref().and_then(|p| p.context_window),
+            ..Default::default()
+        };
+        // Non-destructive: only insert if the alias is new.
+        reg.models.entry(pick.alias).or_insert(entry);
+    }
+
+    // 2. Keychain, remembering the previous value so it can be restored.
+    let write = match plan {
+        Some(SecretPlan {
+            secret: SecretRef::Keychain { service, account },
+            keychain_value: Some(key),
+        }) => write_keychain(keychain, service, account, &key).await?,
+        _ => None,
+    };
+
+    // 3. Registry; undo the Keychain write if it fails.
+    if let Err(e) = reg.save_to(registry_path) {
+        let mut msg = format!("save {}: {e}", registry_path.display());
+        if let Some(w) = write
+            && let Err(undo) = restore_keychain(keychain, &w).await
+        {
+            msg.push_str(&format!(
+                "; restoring the previous Keychain credential {}/{} also failed: {undo}",
+                w.service, w.account
+            ));
+        }
+        return Err(msg);
+    }
+    Ok(())
+}
+
+/// Store `key`, returning what is needed to undo it. `None` when the item
+/// already held this exact key (nothing to write, nothing to undo).
+async fn write_keychain(
+    keychain: &impl KeychainStore,
+    service: String,
+    account: String,
+    key: &str,
+) -> Result<Option<KeychainWrite>, String> {
+    // A read failure aborts: without the old value the write could not be undone.
+    let previous = keychain
+        .get(&service, &account)
+        .await
+        .map_err(|e| format!("read Keychain {service}/{account}: {e}"))?;
+    if previous.as_deref() == Some(key) {
+        return Ok(None);
+    }
+    keychain
+        .set(&service, &account, key)
+        .await
+        .map_err(|e| format!("store key in Keychain {service}/{account}: {e}"))?;
+    Ok(Some(KeychainWrite {
+        service,
+        account,
+        previous,
+    }))
+}
+
+async fn restore_keychain(keychain: &impl KeychainStore, w: &KeychainWrite) -> Result<(), String> {
+    match &w.previous {
+        Some(old) => keychain.set(&w.service, &w.account, old).await,
+        None => keychain.delete(&w.service, &w.account).await,
+    }
+}
+
+#[cfg(test)]
+#[path = "add_tests.rs"]
+mod tests;
