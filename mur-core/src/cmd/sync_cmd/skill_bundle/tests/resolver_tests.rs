@@ -12,6 +12,8 @@ fn raw_string_rejections() {
         "references/a\\b",
         "scripts/a/",
         "scripts/a\0b",
+        "scripts/foo\nscripts/user",
+        "scripts/foo\rscripts/user",
         "../x",
         "./x",
         "/abs/x",

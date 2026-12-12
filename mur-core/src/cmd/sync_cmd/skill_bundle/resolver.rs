@@ -24,8 +24,11 @@ pub(crate) enum AncestorMode {
 
 /// Raw-string and component checks (before any filesystem call).
 pub(crate) fn check_relpath_str(rel: &str) -> Result<(), String> {
-    if rel.contains('\\') || rel.contains('\0') {
-        return Err(format!("{rel:?}: contains a backslash or NUL"));
+    // `\n` / `\r` would split one path into several manifest lines (the
+    // manifest is newline-delimited), letting a crafted name smuggle in a
+    // user's path and get it deleted as "installed by MUR".
+    if rel.contains(['\\', '\0', '\n', '\r']) {
+        return Err(format!("{rel:?}: contains a backslash, NUL, or line break"));
     }
     let segs: Vec<&str> = rel.split('/').collect();
     if segs.iter().any(|s| s.is_empty() || *s == "." || *s == "..") {

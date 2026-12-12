@@ -51,6 +51,14 @@ fn walk(dir: &Path, rel: &str, out: &mut Vec<(String, PathBuf)>) -> Result<(), S
         if is_hidden(&name) {
             continue;
         }
+        // The runtime manifest is newline-delimited; a line break in a name
+        // would forge extra manifest entries (mirrors `check_relpath_str`).
+        if name.contains(['\n', '\r']) {
+            return Err(format!(
+                "{}: file name contains a line break",
+                child.display()
+            ));
+        }
         let rel_child = format!("{rel}/{name}");
         let md = std::fs::symlink_metadata(&child)
             .map_err(|e| format!("{}: cannot stat: {e}", child.display()))?;
@@ -280,6 +288,18 @@ mod tests {
         .unwrap();
         let err = scan(&skills, &extra).unwrap_err();
         assert!(err.contains("link.md") && err.contains("symlink"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn line_break_in_file_name_fails_naming_path() {
+        let (_t, skills, extra) = fixture();
+        write(
+            &skills.join("mur-brainstorm/scripts/foo\nscripts-user"),
+            "x",
+        );
+        let err = scan(&skills, &extra).unwrap_err();
+        assert!(err.contains("line break"), "{err}");
     }
 
     #[test]

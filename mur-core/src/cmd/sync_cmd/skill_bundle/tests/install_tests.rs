@@ -234,6 +234,31 @@ fn rejected_old_path_is_absent_from_the_final_manifest() {
     assert_eq!(read_string(&t.path().join("skills/escape")), "keep");
 }
 
+/// A table path holding a line break must not be able to split into two
+/// manifest lines: the second half would name a user's file, and the next
+/// upgrade would delete it as "installed by MUR" (spec: only files MUR itself
+/// installed are ever deleted).
+#[test]
+fn line_break_in_a_table_path_cannot_forge_a_manifest_entry() {
+    let t = tempfile::tempdir().unwrap();
+    write(&sd(&t, "s").join("scripts/user"), "mine");
+    let hostile = [
+        entry("scripts/a.sh", b"a"),
+        entry("scripts/foo\nscripts/user", b"evil"),
+    ];
+    run(&RealFs, &t, "s", &hostile);
+    let d = sd(&t, "s");
+    let lines = manifest_lines(&d).unwrap_or_default();
+    assert!(
+        !lines.iter().any(|l| l == "scripts/user"),
+        "forged manifest entry: {lines:?}"
+    );
+    // Upgrade to a table without the hostile path: the user file must survive.
+    run(&RealFs, &t, "s", &[entry("scripts/a.sh", b"a")]);
+    assert_eq!(read_string(&d.join("scripts/user")), "mine");
+    assert_eq!(manifest_lines(&d).unwrap(), ["scripts/a.sh"]);
+}
+
 #[test]
 fn m1_write_failure_skips_steps_6_to_8_and_next_run_converges() {
     let t = tempfile::tempdir().unwrap();
