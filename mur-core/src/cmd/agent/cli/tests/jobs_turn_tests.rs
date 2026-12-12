@@ -693,6 +693,29 @@ async fn drop_still_kills_when_shutdown_never_ran_or_a_job_came_after() {
     );
 }
 
+/// A delivery that reports failure may leave a live group, so `shutdown`
+/// must not disarm: `Drop` stays the retry (#2822).
+#[tokio::test]
+async fn a_failed_signal_keeps_drop_armed_to_retry() {
+    const A: u32 = 4_100_011;
+    let mut app = App::test_fixture_unpersisted();
+    start_job_with_pid(&mut app, "a", A);
+    app.jobs.set_signal(shell::signal_probe::record_failing);
+    shell::signal_probe::take();
+
+    jobs_cmd::shutdown(&mut app).await;
+    let during = shell::signal_probe::take();
+    assert!(!during.is_empty(), "shutdown signalled the job");
+
+    drop(app);
+    let per_job = if shell::TERM_IS_GRACEFUL { 2 } else { 1 };
+    assert_eq!(
+        shell::signal_probe::take().len(),
+        per_job,
+        "Drop retried the job after a failed delivery"
+    );
+}
+
 /// How many times `shutdown` runs the forced kill on one job: only the
 /// `signal_all` TERM, which is already `taskkill /F /T` (#2809).
 #[cfg(windows)]

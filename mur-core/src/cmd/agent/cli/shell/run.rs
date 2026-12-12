@@ -126,38 +126,45 @@ pub const SIGKILL_NUM: i32 = 0;
 /// tool-execution internals. The group exists at all for the reason recorded
 /// as D9 in the 2026-09-12 bash-yield spec: killing the shell alone leaves
 /// `cargo`'s `rustc` children running.
+///
+/// Returns whether the signal was delivered or the group was already gone;
+/// `false` means a live group may remain and the caller may retry.
 #[cfg(unix)]
-pub fn signal_group(pid: u32, sig: i32) {
+pub fn signal_group(pid: u32, sig: i32) -> bool {
     // `killpg(0, …)` does NOT mean "no process" — POSIX defines pgid 0 as
     // THE CALLER'S OWN GROUP, so passing it here would signal murmur and the
     // terminal session it runs in. `spawn` refuses to produce a 0, which is
     // the real defence; this is the second lock on that door, and it also
     // lets a state-machine test use 0 to mean "no real process".
     if pid == 0 {
-        return;
+        return true;
     }
     // SAFETY: `pid` came from `Child::id()` of a child spawned as its own
     // group leader (`setsid` in `spawn`, `process_group(0)` in `spawn_argv`),
     // so it is also the group id. `killpg` on a raw pgid has no memory-safety
     // hazard; a group that is already gone gives ESRCH.
-    unsafe {
-        libc::killpg(pid as libc::pid_t, sig);
-    }
+    let rc = unsafe { libc::killpg(pid as libc::pid_t, sig) };
+    // A group that is already gone is the outcome the caller wanted.
+    rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
 }
 
 /// Windows: a tree kill, which reaches children but — unlike a Job Object —
 /// does not bind a process that deliberately detaches. Spec §3.7 states that
 /// weaker guarantee rather than pretending D5 holds identically here.
 #[cfg(not(unix))]
-pub fn signal_group(pid: u32, _sig: i32) {
+pub fn signal_group(pid: u32, _sig: i32) -> bool {
+    /// `taskkill` exit code for "process not found": already gone.
+    const TASKKILL_NOT_FOUND: i32 = 128;
     if pid == 0 {
-        return;
+        return true;
     }
-    let _ = std::process::Command::new("taskkill")
+    std::process::Command::new("taskkill")
         .args(["/F", "/T", "/PID", &pid.to_string()])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .status();
+        .status()
+        .map(|st| st.success() || st.code() == Some(TASKKILL_NOT_FOUND))
+        .unwrap_or(false)
 }
 
 /// The terminal geometry a child should believe it has.

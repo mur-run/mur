@@ -88,7 +88,7 @@ pub struct Jobs {
     disarmed: bool,
     /// How a group is signalled. Always `signal_group` outside tests, which
     /// swap in a recorder to count what quit's teardown really sends.
-    signal: fn(u32, i32),
+    signal: fn(u32, i32) -> bool,
 }
 
 impl Default for Jobs {
@@ -227,21 +227,29 @@ impl Jobs {
     /// Kill every group, synchronously and with no grace: TERM then KILL
     /// where TERM is graceful, the single forced TERM where it is not. The
     /// drop and panic path, where nothing is left to wait on an escalation.
-    pub fn kill_all_now(&mut self) {
-        self.kill_all_with(TERM_IS_GRACEFUL, self.signal);
+    /// Returns whether every signal was delivered (or its group was already
+    /// gone); `false` leaves a live group possible.
+    pub fn kill_all_now(&mut self) -> bool {
+        self.kill_all_with(TERM_IS_GRACEFUL, self.signal)
     }
 
     /// `kill_all_now` with the platform facts injected, so both shapes are
     /// testable on any host. Where TERM is already a forced tree kill
     /// (`taskkill /F /T` on Windows) a follow-up KILL would only re-run a
     /// synchronous `taskkill` against a dead tree, so it is skipped (#2809).
-    fn kill_all_with(&self, term_is_graceful: bool, mut signal: impl FnMut(u32, i32)) {
+    fn kill_all_with(
+        &self,
+        term_is_graceful: bool,
+        mut signal: impl FnMut(u32, i32) -> bool,
+    ) -> bool {
+        let mut all_ok = true;
         for job in &self.jobs {
-            signal(job.pid, SIGTERM_NUM);
+            all_ok &= signal(job.pid, SIGTERM_NUM);
             if term_is_graceful {
-                signal(job.pid, SIGKILL_NUM);
+                all_ok &= signal(job.pid, SIGKILL_NUM);
             }
         }
+        all_ok
     }
 
     /// Record that quit's teardown already signalled every group, so `Drop`
@@ -249,23 +257,25 @@ impl Jobs {
     /// synchronous `taskkill` and the repeat is a process spawn against a
     /// dead tree (#2809). Unix quit leaves `Drop`'s `killpg` backstop armed.
     ///
-    /// The trade on Windows: `signal_group` reports no failure, so a
-    /// `taskkill` that missed a live group is not retried (#2822).
-    /// Before #2809 the second `taskkill` was that retry, by accident.
+    /// Windows quit disarms only after every signal reported success
+    /// (#2822); a failed delivery stays armed so `Drop` retries it.
     pub fn disarm(&mut self) {
         self.disarmed = true;
     }
 
     /// Test seam: route every group signal through `f` instead of the OS.
     #[cfg(test)]
-    pub fn set_signal(&mut self, f: fn(u32, i32)) {
+    pub fn set_signal(&mut self, f: fn(u32, i32) -> bool) {
         self.signal = f;
     }
 
-    pub fn signal_all(&self, sig: i32) {
+    /// Signal every group; `true` only if every delivery succeeded.
+    pub fn signal_all(&self, sig: i32) -> bool {
+        let mut all_ok = true;
         for job in &self.jobs {
-            (self.signal)(job.pid, sig);
+            all_ok &= (self.signal)(job.pid, sig);
         }
+        all_ok
     }
 
     pub fn pids(&self) -> Vec<u32> {
@@ -297,7 +307,7 @@ impl Jobs {
 impl Drop for Jobs {
     fn drop(&mut self) {
         if !self.disarmed {
-            self.kill_all_now()
+            self.kill_all_now();
         }
     }
 }
@@ -342,8 +352,15 @@ pub mod signal_probe {
         static SENT: RefCell<Vec<(u32, i32)>> = const { RefCell::new(Vec::new()) };
     }
 
-    pub fn record(pid: u32, sig: i32) {
+    pub fn record(pid: u32, sig: i32) -> bool {
         SENT.with(|s| s.borrow_mut().push((pid, sig)));
+        true
+    }
+
+    /// Records like `record`, but reports a failed delivery.
+    pub fn record_failing(pid: u32, sig: i32) -> bool {
+        SENT.with(|s| s.borrow_mut().push((pid, sig)));
+        false
     }
 
     /// Everything recorded since the last call.
@@ -549,7 +566,10 @@ mod tests {
             .unwrap();
         }
         let mut calls = Vec::new();
-        j.kill_all_with(graceful, |pid, sig| calls.push((pid, sig)));
+        j.kill_all_with(graceful, |pid, sig| {
+            calls.push((pid, sig));
+            true
+        });
         calls
     }
 
