@@ -192,29 +192,49 @@ pub(super) fn taskkill_outcome(exit: Option<i32>, listed: impl FnOnce() -> Optio
     }
 }
 
-/// Whether `tasklist` still lists `pid`; `None` when it could not be asked.
+/// Whether `tasklist` still lists `pid`; `None` when it could not be asked
+/// or its answer could not be read.
+///
+/// The full table is listed, not filtered by pid: a filtered miss prints a
+/// localised "no tasks" line that cannot be told from garbage, while the full
+/// table always carries rows (`System`, this process), so a readable table
+/// without `pid` is a definite "gone". A pid is a number, not an identity: a
+/// recycled pid reads as listed, which only costs one extra retry.
 #[cfg(not(unix))]
 fn pid_listed(pid: u32) -> Option<bool> {
     let out = std::process::Command::new("tasklist")
-        .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
+        .args(["/NH", "/FO", "CSV"])
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .output()
         .ok()?;
-    out.status
-        .success()
-        .then(|| tasklist_lists(&String::from_utf8_lossy(&out.stdout), pid))
+    if !out.status.success() {
+        return None;
+    }
+    tasklist_lists(&String::from_utf8_lossy(&out.stdout), pid)
 }
 
 /// Does `tasklist /FO CSV /NH` output carry a row for `pid`? Rows look like
 /// `"ping.exe","1234","Console","1","4,560 K"`; the pid is the second field.
-/// Matched on the row, not on a message, because the "no tasks" line is
-/// localised.
+/// `None` unless at least one well-formed row was seen: empty, truncated or
+/// unrecognised output is unsure, never proof of absence (#2826).
 #[cfg(any(not(unix), test))]
-pub(super) fn tasklist_lists(csv: &str, pid: u32) -> bool {
-    let want = pid.to_string();
-    csv.lines()
-        .any(|row| row.trim().split("\",\"").nth(1) == Some(want.as_str()))
+pub(super) fn tasklist_lists(csv: &str, pid: u32) -> Option<bool> {
+    let mut readable = false;
+    for row in csv.lines().map(str::trim) {
+        let Some(inner) = row.strip_prefix('"').and_then(|r| r.strip_suffix('"')) else {
+            continue;
+        };
+        let fields: Vec<&str> = inner.split("\",\"").collect();
+        let Some(Ok(row_pid)) = (fields.len() >= 5).then(|| fields[1].parse::<u32>()) else {
+            continue;
+        };
+        if row_pid == pid {
+            return Some(true);
+        }
+        readable = true;
+    }
+    readable.then_some(false)
 }
 
 /// The terminal geometry a child should believe it has.

@@ -386,12 +386,34 @@ fn taskkill_trusts_exit_zero_and_otherwise_asks_whether_the_pid_is_listed() {
 
 #[test]
 fn tasklist_lists_matches_the_pid_field_only() {
-    let row = "\"ping.exe\",\"1234\",\"Console\",\"1\",\"4,560 K\"\r\n";
-    assert!(tasklist_lists(row, 1234));
-    assert!(!tasklist_lists(row, 123), "no prefix match");
-    assert!(!tasklist_lists(row, 1), "session number is not the pid");
-    // The empty-result line is localised; it never parses as a row.
-    let none = "INFO: No tasks are running which match the specified criteria.\r\n";
-    assert!(!tasklist_lists(none, 1234));
-    assert!(!tasklist_lists("", 1234));
+    let table = "\"System\",\"4\",\"Services\",\"0\",\"144 K\"\r\n\
+                 \"ping.exe\",\"1234\",\"Console\",\"1\",\"4,560 K\"\r\n";
+    assert_eq!(tasklist_lists(table, 1234), Some(true));
+    assert_eq!(tasklist_lists(table, 123), Some(false), "no prefix match");
+    assert_eq!(
+        tasklist_lists(table, 1),
+        Some(false),
+        "session is not the pid"
+    );
+}
+
+/// Only a readable table proves absence; anything else keeps retry armed.
+#[test]
+fn tasklist_output_it_cannot_read_is_unsure() {
+    let unsure = [
+        "",
+        "\r\n",
+        "INFO: No tasks are running which match the specified criteria.\r\n",
+        "\"ping.exe\",\"12",                                   // truncated
+        "\"ping.exe\",\"x\",\"Console\",\"1\",\"4 K\"\r\n",    // pid not a number
+        "\"ping.exe\",\"1234\"\r\n",                           // too few fields
+        "Image Name,PID,Session\r\nping.exe,1234,Console\r\n", // other format
+    ];
+    for out in unsure {
+        assert_eq!(tasklist_lists(out, 1234), None, "{out:?}");
+        assert!(
+            !taskkill_outcome(Some(128), || tasklist_lists(out, 1234)),
+            "{out:?} must not disarm"
+        );
+    }
 }
