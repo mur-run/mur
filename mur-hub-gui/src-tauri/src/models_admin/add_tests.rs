@@ -165,3 +165,84 @@ async fn successful_add_stores_key_in_keychain_and_only_the_reference_in_registr
         Some(SecretRef::Keychain { ref account, .. }) if account == "anthropic"
     ));
 }
+
+/// Keychain whose `set` of one value parks until released, and which runs a
+/// hook on every `set`. Lets a test pin the exact interleaving of two adds.
+struct GatedKeychain {
+    inner: FakeKeychain,
+    park_on: String,
+    parked: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+    on_set: Box<dyn Fn(&str)>,
+}
+
+impl KeychainStore for GatedKeychain {
+    async fn get(&self, service: &str, account: &str) -> Result<Option<String>, String> {
+        self.inner.get(service, account).await
+    }
+    async fn set(&self, service: &str, account: &str, value: &str) -> Result<(), String> {
+        self.inner.set(service, account, value).await?;
+        (self.on_set)(value);
+        if value == self.park_on {
+            self.parked.notify_one();
+            self.release.notified().await;
+        }
+        Ok(())
+    }
+    async fn delete(&self, service: &str, account: &str) -> Result<(), String> {
+        self.inner.delete(service, account).await
+    }
+}
+
+/// Add A writes `sk-a` and parks; add B for the same provider is started;
+/// then A's registry save fails and A rolls back. B must end up with its own
+/// credential — A's rollback may not undo a write that B already committed.
+#[tokio::test(flavor = "current_thread")]
+async fn failed_add_does_not_roll_back_a_concurrent_successful_add() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = seed_registry(dir.path(), "anthropic");
+    let tmp = path.with_extension("yaml.tmp");
+    let tmp_hook = tmp.clone();
+    let kc = GatedKeychain {
+        inner: FakeKeychain::with(SVC, "anthropic", "sk-old"),
+        park_on: "sk-a".into(),
+        parked: tokio::sync::Notify::new(),
+        release: tokio::sync::Notify::new(),
+        // A's rollback writes `sk-old` back; un-break the save at that point
+        // so whatever runs after A can save normally.
+        on_set: Box::new(move |v| {
+            if v == "sk-old" {
+                let _ = std::fs::remove_dir(&tmp_hook);
+            }
+        }),
+    };
+
+    let mut ra = req("anthropic", None, "sk-a");
+    ra.picks[0].alias = "alias_a".into();
+    let mut rb = req("anthropic", None, "sk-b");
+    rb.picks[0].alias = "alias_b".into();
+
+    let a = add_models_with(&kc, &path, dir.path(), ra);
+    let driver = async {
+        // A has written `sk-a` and is parked before its registry save.
+        kc.parked.notified().await;
+        let b = add_models_with(&kc, &path, dir.path(), rb);
+        let release_a = async {
+            // Let B run as far as it can while A is parked.
+            for _ in 0..200 {
+                tokio::task::yield_now().await;
+            }
+            std::fs::create_dir(&tmp).unwrap();
+            kc.release.notify_one();
+        };
+        tokio::join!(b, release_a).0
+    };
+    let (ra, rb) = tokio::join!(a, driver);
+
+    assert!(ra.is_err(), "A's save was meant to fail");
+    assert!(rb.is_ok(), "B should succeed: {rb:?}");
+    assert_eq!(kc.inner.value(SVC, "anthropic").as_deref(), Some("sk-b"));
+    let reg = ModelRegistry::load_from(&path).unwrap();
+    assert!(reg.models.contains_key("alias_b"));
+    assert!(!reg.models.contains_key("alias_a"));
+}

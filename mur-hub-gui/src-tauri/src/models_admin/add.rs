@@ -10,6 +10,10 @@
 //! 2. write the Keychain item, remembering what was there before;
 //! 3. save the registry; if that fails, put the previous credential back
 //!    (or delete the item if there was none).
+//!
+//! All three steps run under [`REGISTRY_WRITE`]. Without it two adds for the
+//! same provider can interleave and a failed add's rollback restores a
+//! credential over one a concurrent add already committed.
 
 use super::{Pick, SecretPlan, plan_secret, provider_base_url, resolve_wire_target};
 use mur_common::model::{ModelEntry, ModelRegistry};
@@ -26,6 +30,11 @@ pub(crate) trait KeychainStore {
     async fn set(&self, service: &str, account: &str, value: &str) -> Result<(), String>;
     async fn delete(&self, service: &str, account: &str) -> Result<(), String>;
 }
+
+/// Serializes every read-modify-write of the model registry (and the shared
+/// Keychain item an add touches). `ModelRegistry::save_to` also uses a fixed
+/// `<path>.tmp`, so overlapping saves would collide on it.
+pub(crate) static REGISTRY_WRITE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 pub(crate) struct OsKeychain;
 
@@ -70,6 +79,9 @@ pub(crate) async fn add_models_with(
     mur_home: &Path,
     req: AddRequest,
 ) -> Result<(), String> {
+    // Held from the load to the end of any rollback: the previous credential
+    // read in step 2 must still be current when step 3 restores it.
+    let _guard = REGISTRY_WRITE.lock().await;
     let mut reg = ModelRegistry::load_from(registry_path).map_err(|e| e.to_string())?;
     let provider = req.provider;
 

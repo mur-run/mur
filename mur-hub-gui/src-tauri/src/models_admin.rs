@@ -366,7 +366,8 @@ pub async fn add_models(
 }
 
 #[tauri::command]
-pub fn remove_model(ref_name: String) -> Result<(), String> {
+pub async fn remove_model(ref_name: String) -> Result<(), String> {
+    let _guard = add::REGISTRY_WRITE.lock().await;
     let path = ModelRegistry::default_path().map_err(|e| e.to_string())?;
     let mut reg = ModelRegistry::load_from(&path).map_err(|e| e.to_string())?;
     reg.models.remove(&ref_name);
@@ -395,11 +396,12 @@ pub fn apply_cost_update(
 /// these from the models.dev catalog, but operators override stale or
 /// missing prices here.
 #[tauri::command]
-pub fn update_model(
+pub async fn update_model(
     ref_name: String,
     input_cost: Option<f64>,
     output_cost: Option<f64>,
 ) -> Result<(), String> {
+    let _guard = add::REGISTRY_WRITE.lock().await;
     let path = ModelRegistry::default_path().map_err(|e| e.to_string())?;
     let mut reg = ModelRegistry::load_from(&path).map_err(|e| e.to_string())?;
     apply_cost_update(&mut reg, &ref_name, input_cost, output_cost)?;
