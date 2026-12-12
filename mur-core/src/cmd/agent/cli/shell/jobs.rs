@@ -644,6 +644,18 @@ mod tests {
     fn kill_all_now_reaps_every_job_on_windows() {
         use std::time::Duration;
 
+        /// Kills and reaps whatever is still running when the test ends,
+        /// including on an early assert failure.
+        struct Pings(Vec<std::process::Child>);
+        impl Drop for Pings {
+            fn drop(&mut self) {
+                for c in &mut self.0 {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+            }
+        }
+
         let spawn = || {
             std::process::Command::new("ping")
                 .args(["-n", "60", "127.0.0.1"])
@@ -651,24 +663,14 @@ mod tests {
                 .spawn()
                 .unwrap()
         };
-        // Poll rather than `wait()`: a kill that missed would otherwise
-        // block this test for the 60 s the ping has left.
-        let ended = |c: &mut std::process::Child| {
-            let end = Instant::now() + Duration::from_secs(10);
-            while Instant::now() < end {
-                if let Some(status) = c.try_wait().unwrap() {
-                    return Some(status);
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            None
-        };
-        let (mut a, mut b) = (spawn(), spawn());
+        let mut pings = Pings(vec![spawn(), spawn()]);
         // Both must be running first, or "ended" below proves nothing.
-        assert!(a.try_wait().unwrap().is_none(), "first job never ran");
-        assert!(b.try_wait().unwrap().is_none(), "second job never ran");
+        for (i, c) in pings.0.iter_mut().enumerate() {
+            assert!(c.try_wait().unwrap().is_none(), "job {i} never ran");
+        }
+        let ids: Vec<u32> = pings.0.iter().map(|c| c.id()).collect();
         let mut j = Jobs::default();
-        for (g, pid) in [(1, a.id()), (2, b.id())] {
+        for (g, pid) in [(1, ids[0]), (2, ids[1])] {
             let (cancel, _) = oneshot::channel();
             j.insert(
                 Detached {
@@ -685,12 +687,22 @@ mod tests {
             .unwrap();
         }
         j.kill_all_now();
-        let (a_end, b_end) = (ended(&mut a), ended(&mut b));
-        // Whatever happened, leave nothing running behind a failed test.
-        let _ = a.kill();
-        let _ = b.kill();
+        // One deadline for both: poll rather than `wait()`, since a kill that
+        // missed would block for the 60 s the ping has left. (The `taskkill`
+        // inside `kill_all_now` is synchronous and not covered by this.)
+        let end = Instant::now() + Duration::from_secs(10);
+        let mut status = [None, None];
+        while Instant::now() < end && status.iter().any(Option::is_none) {
+            for (c, st) in pings.0.iter_mut().zip(&mut status) {
+                if st.is_none() {
+                    *st = c.try_wait().unwrap();
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
         // A 60 s ping that exits 0 ran to completion: the kill missed it.
-        assert!(a_end.is_some_and(|s| !s.success()), "first job survived");
-        assert!(b_end.is_some_and(|s| !s.success()), "second job survived");
+        for (i, st) in status.iter().enumerate() {
+            assert!(st.is_some_and(|s| !s.success()), "job {i} survived");
+        }
     }
 }
