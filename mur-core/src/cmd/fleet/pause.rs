@@ -136,10 +136,26 @@ pub fn pause_fleet(mur_home: &Path, name: &str, progress: &mut dyn FnMut(&str)) 
     }
 }
 
+/// How a finished temp file is moved over the sentinel. A seam so tests can
+/// force an overlap, a contended replace, or a failure deterministically.
+type Persist<'a> =
+    dyn FnMut(tempfile::NamedTempFile, &Path) -> Result<(), tempfile::PersistError> + 'a;
+
 /// Atomically write the pause sentinel naming `run_id`. Each writer gets its
 /// own uniquely named temp file in the fleet dir, so two concurrent `pause`
 /// calls cannot interleave their bytes or race each other's rename (#2828).
 fn write_pause_sentinel(mur_home: &Path, name: &str, run_id: &str) -> Result<PathBuf> {
+    write_pause_sentinel_with(mur_home, name, run_id, &mut |tmp, target| {
+        tmp.persist(target).map(|_| ())
+    })
+}
+
+fn write_pause_sentinel_with(
+    mur_home: &Path,
+    name: &str,
+    run_id: &str,
+    persist: &mut Persist<'_>,
+) -> Result<PathBuf> {
     let sentinel = control::paused_path(mur_home, name);
     let dir = sentinel
         .parent()
@@ -151,7 +167,7 @@ fn write_pause_sentinel(mur_home: &Path, name: &str, run_id: &str) -> Result<Pat
         chrono::Utc::now().to_rfc3339()
     )?;
     tmp.as_file().sync_all()?;
-    persist_replacing(tmp, &sentinel)?;
+    persist_with_retry(tmp, &sentinel, cfg!(windows), PERSIST_RETRY_BUDGET, persist)?;
     Ok(sentinel)
 }
 
@@ -163,16 +179,23 @@ const PERSIST_RETRY_DELAY: Duration = Duration::from_millis(5);
 
 /// Move `tmp` over `target`. On Windows, `MoveFileEx` fails with
 /// `ERROR_ACCESS_DENIED` while another writer's replace of the same target is
-/// still in flight (the old file is delete-pending), so concurrent pauses
-/// retry that within `PERSIST_RETRY_BUDGET`. Elsewhere the first error is
-/// final, because `rename` replaces atomically and does not contend.
-fn persist_replacing(mut tmp: tempfile::NamedTempFile, target: &Path) -> std::io::Result<()> {
-    let deadline = Instant::now() + PERSIST_RETRY_BUDGET;
+/// still in flight (the old file is delete-pending), so with `retry_denied`
+/// a `PermissionDenied` is retried until `budget` is spent. Elsewhere the
+/// first error is final, because `rename` replaces atomically and does not
+/// contend. On any error the temp file is dropped, which deletes it.
+fn persist_with_retry(
+    mut tmp: tempfile::NamedTempFile,
+    target: &Path,
+    retry_denied: bool,
+    budget: Duration,
+    persist: &mut Persist<'_>,
+) -> std::io::Result<()> {
+    let deadline = Instant::now() + budget;
     loop {
-        match tmp.persist(target) {
-            Ok(_) => return Ok(()),
+        match persist(tmp, target) {
+            Ok(()) => return Ok(()),
             Err(e)
-                if cfg!(windows)
+                if retry_denied
                     && e.error.kind() == std::io::ErrorKind::PermissionDenied
                     && Instant::now() < deadline =>
             {
@@ -186,6 +209,23 @@ fn persist_replacing(mut tmp: tempfile::NamedTempFile, target: &Path) -> std::io
     }
 }
 
+/// Remove the sentinel only while it still names `run_id`, the run this
+/// `pause` call targeted. Another `pause` may have replaced it meanwhile:
+///
+/// - for the same run it is equivalent content, and that pauser reads the
+///   same refusal / stop / finished state, so it reaches the same verdict and
+///   its own cleanup is a no-op (errors ignored);
+/// - for a newer run it is a live request this caller must not delete, or
+///   that pauser would wait on a sentinel that is gone (#2828).
+///
+/// A tiny check-then-remove window remains, but only between callers that
+/// target the same run, where the outcome is the one described above.
+fn remove_own_sentinel(mur_home: &Path, name: &str, run_id: &str) {
+    if control::is_paused(mur_home, name, run_id) {
+        let _ = std::fs::remove_file(control::paused_path(mur_home, name));
+    }
+}
+
 fn request_pause(
     mur_home: &Path,
     name: &str,
@@ -193,7 +233,7 @@ fn request_pause(
     progress: &mut dyn FnMut(&str),
 ) -> Result<String> {
     checkpoint::clear_pause_refusal(mur_home, name, run_id);
-    let sentinel = write_pause_sentinel(mur_home, name, run_id)?;
+    write_pause_sentinel(mur_home, name, run_id)?;
     progress(&format!("Pausing fleet '{name}' (run {run_id})…"));
 
     let deadline = Instant::now() + PAUSE_WAIT;
@@ -207,16 +247,16 @@ fn request_pause(
                 ));
             }
             Poll::Refused(why) => {
-                let _ = std::fs::remove_file(&sentinel);
+                remove_own_sentinel(mur_home, name, run_id);
                 bail!("fleet '{name}' cannot be paused, the run keeps going: {why}");
             }
             Poll::Stopped => {
-                let _ = std::fs::remove_file(&sentinel);
+                remove_own_sentinel(mur_home, name, run_id);
                 bail!("fleet '{name}' was stopped while pausing; stop wins over pause");
             }
             Poll::Finished => {
                 // The run ended without a checkpoint (it finished first, or died).
-                let _ = std::fs::remove_file(&sentinel);
+                remove_own_sentinel(mur_home, name, run_id);
                 bail!(
                     "fleet '{name}': the run finished before the pause took effect — nothing to resume"
                 );
@@ -511,34 +551,250 @@ mod tests {
         assert!(cmd_fleet_pause(home.path(), "nope").is_err());
     }
 
+    /// Names of leftover temp files in the fleet dir. A directory read error
+    /// fails the test instead of silently shrinking the list.
+    fn leftover_tmp(home: &Path) -> Vec<String> {
+        let dir = store::fleet_dir(home, "dev");
+        std::fs::read_dir(&dir)
+            .unwrap()
+            .collect::<std::io::Result<Vec<_>>>()
+            .unwrap()
+            .into_iter()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(".tmp") || n.ends_with(".tmp"))
+            .collect()
+    }
+
+    fn denied(tmp: tempfile::NamedTempFile) -> tempfile::PersistError {
+        tempfile::PersistError {
+            error: std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+            file: tmp,
+        }
+    }
+
+    fn target_in(home: &Path) -> PathBuf {
+        let target = control::paused_path(home, "dev");
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        target
+    }
+
+    /// #2828 deterministic overlap: both writers hold their finished temp file
+    /// at the same moment (the barrier sits inside the persist seam), so the
+    /// old shared `<sentinel>.tmp` could not have served both.
     #[test]
-    fn concurrent_pause_sentinel_writes_never_tear_or_fail() {
-        // #2828: a fixed `<sentinel>.tmp` let two writers share one temp file,
-        // tearing the body or failing the loser's rename with ENOENT.
+    fn two_writers_hold_distinct_temp_files_at_the_same_time() {
         let home = tempfile::tempdir().unwrap();
         save_dev(home.path());
-        let ids: Vec<String> = (0..16).map(|i| format!("run-{i}")).collect();
-        let barrier = std::sync::Barrier::new(ids.len());
+        let barrier = std::sync::Barrier::new(2);
+        let seen_together = std::sync::atomic::AtomicUsize::new(0);
         std::thread::scope(|s| {
-            for id in &ids {
-                let (home, barrier) = (home.path(), &barrier);
+            for id in ["run-a", "run-b"] {
+                let (h, barrier, seen) = (home.path(), &barrier, &seen_together);
                 s.spawn(move || {
-                    barrier.wait();
-                    for _ in 0..20 {
-                        write_pause_sentinel(home, "dev", id).expect("write must not fail");
-                    }
+                    write_pause_sentinel_with(h, "dev", id, &mut |tmp, target| {
+                        barrier.wait();
+                        seen.fetch_max(leftover_tmp(h).len(), std::sync::atomic::Ordering::SeqCst);
+                        barrier.wait();
+                        tmp.persist(target).map(|_| ())
+                    })
+                    .expect("write must not fail");
                 });
             }
         });
+        assert_eq!(
+            seen_together.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "both temp files must coexist before either persists"
+        );
+        let got = control::paused_run_id(home.path(), "dev").expect("sentinel parses");
+        assert!(got == "run-a" || got == "run-b", "torn run_id: {got:?}");
+        assert!(leftover_tmp(home.path()).is_empty());
+    }
+
+    /// A reader running throughout the writes must only ever see a complete
+    /// body, never a half-written or empty sentinel.
+    #[test]
+    fn a_concurrent_reader_never_sees_a_torn_sentinel() {
+        let home = tempfile::tempdir().unwrap();
+        save_dev(home.path());
+        let ids: Vec<String> = (0..8).map(|i| format!("run-{i}")).collect();
+        let barrier = std::sync::Barrier::new(ids.len() + 1);
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let target = control::paused_path(home.path(), "dev");
+        std::thread::scope(|s| {
+            let reader = s.spawn(|| {
+                barrier.wait();
+                let mut reads = 0u32;
+                while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                    match std::fs::read_to_string(&target) {
+                        Ok(text) => {
+                            reads += 1;
+                            let mut lines = text.lines();
+                            let run = lines.next().unwrap_or_default();
+                            let at = lines.next().unwrap_or_default();
+                            assert!(
+                                ids.iter().any(|i| run == format!("run_id: {i}")),
+                                "torn run_id line: {text:?}"
+                            );
+                            assert!(at.starts_with("requested_at: "), "torn body: {text:?}");
+                            assert!(text.ends_with('\n'), "unterminated body: {text:?}");
+                        }
+                        // Before the first write; on Windows also mid-replace.
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+                            ) => {}
+                        Err(e) => panic!("unexpected read error: {e}"),
+                    }
+                }
+                reads
+            });
+            let writers: Vec<_> = ids
+                .iter()
+                .map(|id| {
+                    let (h, barrier) = (home.path(), &barrier);
+                    s.spawn(move || {
+                        barrier.wait();
+                        for _ in 0..10 {
+                            write_pause_sentinel(h, "dev", id).expect("write must not fail");
+                        }
+                    })
+                })
+                .collect();
+            for w in writers {
+                w.join().unwrap();
+            }
+            done.store(true, std::sync::atomic::Ordering::SeqCst);
+            reader.join().unwrap();
+        });
         let got = control::paused_run_id(home.path(), "dev").expect("sentinel parses");
         assert!(ids.contains(&got), "torn run_id: {got:?}");
-        let dir = store::fleet_dir(home.path(), "dev");
-        let strays: Vec<_> = std::fs::read_dir(&dir)
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|n| n.starts_with(".tmp") || n.ends_with(".tmp"))
-            .collect();
-        assert!(strays.is_empty(), "temp files left behind: {strays:?}");
+        assert!(leftover_tmp(home.path()).is_empty());
+    }
+
+    #[test]
+    fn a_failed_persist_leaves_the_old_sentinel_and_no_temp_file() {
+        let home = tempfile::tempdir().unwrap();
+        save_dev(home.path());
+        let target = target_in(home.path());
+        std::fs::write(&target, "run_id: old\n").unwrap();
+        let err = write_pause_sentinel_with(home.path(), "dev", "run-new", &mut |tmp, _| {
+            Err(tempfile::PersistError {
+                error: std::io::Error::other("injected"),
+                file: tmp,
+            })
+        })
+        .expect_err("persist failure must surface");
+        assert!(format!("{err}").contains("injected"), "{err}");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "run_id: old\n");
+        assert!(leftover_tmp(home.path()).is_empty());
+    }
+
+    #[test]
+    fn persist_retries_a_denied_replace_until_it_succeeds() {
+        let home = tempfile::tempdir().unwrap();
+        save_dev(home.path());
+        let target = target_in(home.path());
+        let tmp = tempfile::NamedTempFile::new_in(target.parent().unwrap()).unwrap();
+        let mut calls = 0;
+        persist_with_retry(
+            tmp,
+            &target,
+            true,
+            Duration::from_secs(30),
+            &mut |tmp, t| {
+                calls += 1;
+                if calls <= 3 {
+                    Err(denied(tmp))
+                } else {
+                    tmp.persist(t).map(|_| ())
+                }
+            },
+        )
+        .expect("retry must reach the successful replace");
+        assert_eq!(calls, 4);
+        assert!(target.exists());
+        assert!(leftover_tmp(home.path()).is_empty());
+    }
+
+    #[test]
+    fn persist_gives_up_when_the_retry_budget_is_spent() {
+        let home = tempfile::tempdir().unwrap();
+        save_dev(home.path());
+        let target = target_in(home.path());
+        let tmp = tempfile::NamedTempFile::new_in(target.parent().unwrap()).unwrap();
+        let mut calls = 0;
+        let err = persist_with_retry(tmp, &target, true, Duration::ZERO, &mut |tmp, _| {
+            calls += 1;
+            Err(denied(tmp))
+        })
+        .expect_err("an exhausted budget must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(calls, 1, "a spent budget allows no retry");
+        assert!(!target.exists());
+        assert!(leftover_tmp(home.path()).is_empty(), "temp file dropped");
+    }
+
+    #[test]
+    fn persist_does_not_retry_off_windows_or_on_other_errors() {
+        let home = tempfile::tempdir().unwrap();
+        save_dev(home.path());
+        let target = target_in(home.path());
+        let dir = target.parent().unwrap();
+
+        let mut calls = 0;
+        let tmp = tempfile::NamedTempFile::new_in(dir).unwrap();
+        persist_with_retry(
+            tmp,
+            &target,
+            false,
+            Duration::from_secs(30),
+            &mut |tmp, _| {
+                calls += 1;
+                Err(denied(tmp))
+            },
+        )
+        .expect_err("denied is final when retry is off");
+        assert_eq!(calls, 1);
+
+        let mut calls = 0;
+        let tmp = tempfile::NamedTempFile::new_in(dir).unwrap();
+        persist_with_retry(
+            tmp,
+            &target,
+            true,
+            Duration::from_secs(30),
+            &mut |tmp, _| {
+                calls += 1;
+                Err(tempfile::PersistError {
+                    error: std::io::Error::other("disk full"),
+                    file: tmp,
+                })
+            },
+        )
+        .expect_err("a non-denied error is final");
+        assert_eq!(calls, 1);
+        assert!(leftover_tmp(home.path()).is_empty());
+    }
+
+    /// #2828 cleanup question: a refused / stopped / finished pause must not
+    /// delete a sentinel another `pause` wrote for a different run.
+    #[test]
+    fn cleanup_removes_only_the_sentinel_for_its_own_run() {
+        let home = tempfile::tempdir().unwrap();
+        let h = home.path();
+        save_dev(h);
+        let target = target_in(h);
+
+        std::fs::write(&target, "run_id: r2\n").unwrap();
+        remove_own_sentinel(h, "dev", "r1");
+        assert!(target.exists(), "another run's sentinel must survive");
+
+        remove_own_sentinel(h, "dev", "r2");
+        assert!(!target.exists(), "its own sentinel is removed");
+
+        remove_own_sentinel(h, "dev", "r2");
+        assert!(!target.exists(), "an already-gone sentinel is fine");
     }
 }
