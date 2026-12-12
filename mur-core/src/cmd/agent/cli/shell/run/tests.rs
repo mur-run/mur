@@ -507,3 +507,30 @@ fn a_row_with_the_wrong_field_count_is_unsure() {
     }
     assert_eq!(tasklist_lists(&format!("{ok}\n"), 1234), Some(false));
 }
+
+/// Image names need not be ASCII: a UTF-8 name, one carrying an escaped quote
+/// and a comma, and the U+FFFD that `from_utf8_lossy` leaves for an OEM-codepage
+/// name must all still parse as rows (#2831 review).
+#[test]
+fn non_ascii_image_names_still_read_as_a_table() {
+    let cases: [(&str, &[&str]); 3] = [
+        (
+            r#""記事本.exe","42","Console","1","9,876 K""#,
+            &["記事本.exe", "42", "Console", "1", "9,876 K"],
+        ),
+        (
+            r#""ü ""ä"", é.exe","43","Console","1","1 K""#,
+            &["ü \"ä\", é.exe", "43", "Console", "1", "1 K"],
+        ),
+        (
+            "\"\u{FFFD}\u{FFFD}.exe\",\"44\",\"Console\",\"1\",\"1 K\"",
+            &["\u{FFFD}\u{FFFD}.exe", "44", "Console", "1", "1 K"],
+        ),
+    ];
+    for (row, want) in cases {
+        assert_eq!(quoted_csv_fields(row).expect(row), want, "{row:?}");
+    }
+    let table = cases.map(|(row, _)| row).join("\r\n");
+    assert_eq!(tasklist_lists(&table, 1234), Some(false));
+    assert_eq!(tasklist_lists(&table, 43), Some(true));
+}
