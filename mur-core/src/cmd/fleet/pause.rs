@@ -151,8 +151,39 @@ fn write_pause_sentinel(mur_home: &Path, name: &str, run_id: &str) -> Result<Pat
         chrono::Utc::now().to_rfc3339()
     )?;
     tmp.as_file().sync_all()?;
-    tmp.persist(&sentinel).map_err(|e| e.error)?;
+    persist_replacing(tmp, &sentinel)?;
     Ok(sentinel)
+}
+
+/// Wall-clock budget for retrying a contended sentinel replace on Windows.
+/// A deadline, not a count, so coarse sleep granularity cannot stretch it.
+const PERSIST_RETRY_BUDGET: Duration = Duration::from_secs(2);
+/// Pause between those retries.
+const PERSIST_RETRY_DELAY: Duration = Duration::from_millis(5);
+
+/// Move `tmp` over `target`. On Windows, `MoveFileEx` fails with
+/// `ERROR_ACCESS_DENIED` while another writer's replace of the same target is
+/// still in flight (the old file is delete-pending), so concurrent pauses
+/// retry that within `PERSIST_RETRY_BUDGET`. Elsewhere the first error is
+/// final, because `rename` replaces atomically and does not contend.
+fn persist_replacing(mut tmp: tempfile::NamedTempFile, target: &Path) -> std::io::Result<()> {
+    let deadline = Instant::now() + PERSIST_RETRY_BUDGET;
+    loop {
+        match tmp.persist(target) {
+            Ok(_) => return Ok(()),
+            Err(e)
+                if cfg!(windows)
+                    && e.error.kind() == std::io::ErrorKind::PermissionDenied
+                    && Instant::now() < deadline =>
+            {
+                tmp = e.file;
+                std::thread::sleep(
+                    PERSIST_RETRY_DELAY.min(deadline.saturating_duration_since(Instant::now())),
+                );
+            }
+            Err(e) => return Err(e.error),
+        }
+    }
 }
 
 fn request_pause(
