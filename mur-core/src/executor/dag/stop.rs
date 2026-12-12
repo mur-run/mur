@@ -132,10 +132,25 @@ pub(super) async fn dial_delegate_watched(
     let Some(stop) = stop else {
         return DelegateDial::Replied(joined(dial.await));
     };
-    let mut tick = tokio::time::interval(STOP_POLL_INTERVAL);
+    // First poll one interval out, not at once: the step already read the
+    // signal right before dialing (`step.rs`), so an immediate tick only
+    // re-reads it, and when the task is scheduled late that read lands after
+    // the member has answered — a pause or cap raised by the reply then
+    // cancels a turn that already spent (#2815).
+    let mut tick = tokio::time::interval_at(
+        tokio::time::Instant::now() + STOP_POLL_INTERVAL,
+        STOP_POLL_INTERVAL,
+    );
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
+            // A finished dial wins over a tick that is ready at the same
+            // time (#2815): the member already answered and spent, so
+            // cancelling it would throw the reply away and book a spend-less
+            // `Stopped` where the cap — or the pause — should read it. The
+            // default random pick made that a coin flip whenever the task was
+            // scheduled late.
+            biased;
             r = &mut dial => return DelegateDial::Replied(joined(r)),
             _ = tick.tick() => {
                 if stop() {

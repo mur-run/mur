@@ -104,6 +104,23 @@ fn serve(
     share: Option<&'static str>,
     on_delegate: impl Fn() + Send + 'static,
 ) -> Arc<AtomicUsize> {
+    serve_then(home, name, text, share, on_delegate, || {})
+}
+
+/// [`serve`], plus `after_reply` run once a delegate's answer is on the wire.
+/// A side effect the loop must only see AFTER the turn's spend is recorded
+/// belongs here, not in `on_delegate`: the DAG polls its halt signal while the
+/// dial is in flight (first poll immediately), so anything `on_delegate` does
+/// can be observed before the reply — and a turn halted before it answers
+/// spent nothing, so no cap was reached to win over it.
+fn serve_then(
+    home: &Path,
+    name: &str,
+    text: &'static str,
+    share: Option<&'static str>,
+    on_delegate: impl Fn() + Send + 'static,
+    after_reply: impl Fn() + Send + 'static,
+) -> Arc<AtomicUsize> {
     use std::io::{BufRead, BufReader, Write};
     let sock: PathBuf = home.join(format!("{name}.sock"));
     let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
@@ -149,6 +166,9 @@ fn serve(
                 "{}",
                 serde_json::json!({"jsonrpc":"2.0","id":req["id"],"result":task})
             );
+            if req["method"] == "channel/delegate" {
+                after_reply();
+            }
         }
     });
     calls
@@ -272,8 +292,11 @@ async fn a_cap_reached_while_a_pause_is_pending_stops_on_budget() {
     let home = dir.path();
     let post = member_posts(home);
     let pause_home = home.to_path_buf();
-    let _member = serve(home, MEMBER, "findings", None, move || {
-        post();
+    // The pause lands once the member has answered: the turn that reaches the
+    // cap is still "in flight" from the loop's view (its spend is being
+    // recorded), but a pause visible while the dial is open would halt the
+    // turn before it spends anything, and then there is no cap to win (#2815).
+    let _member = serve_then(home, MEMBER, "findings", None, post, move || {
         std::fs::write(
             crate::cmd::fleet::control::paused_path(&pause_home, "dev"),
             format!("run_id: {RUN}\nrequested_at: t\n"),
