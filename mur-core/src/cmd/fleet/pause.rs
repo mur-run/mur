@@ -156,6 +156,17 @@ fn write_pause_sentinel_with(
     run_id: &str,
     persist: &mut Persist<'_>,
 ) -> Result<PathBuf> {
+    let tmp = stage_pause_sentinel(mur_home, name, run_id)?;
+    commit_pause_sentinel(mur_home, name, tmp, persist)
+}
+
+/// Build the sentinel body in this writer's own temp file in the fleet dir.
+/// Unlocked: writers stage in parallel, and nothing reads a temp file.
+fn stage_pause_sentinel(
+    mur_home: &Path,
+    name: &str,
+    run_id: &str,
+) -> Result<tempfile::NamedTempFile> {
     let sentinel = control::paused_path(mur_home, name);
     let dir = sentinel
         .parent()
@@ -167,12 +178,48 @@ fn write_pause_sentinel_with(
         chrono::Utc::now().to_rfc3339()
     )?;
     tmp.as_file().sync_all()?;
+    Ok(tmp)
+}
+
+/// Move a staged temp file over the sentinel under [`sentinel_lock`], which
+/// orders it against [`remove_own_sentinel`]'s check-then-remove.
+fn commit_pause_sentinel(
+    mur_home: &Path,
+    name: &str,
+    tmp: tempfile::NamedTempFile,
+    persist: &mut Persist<'_>,
+) -> Result<PathBuf> {
+    let sentinel = control::paused_path(mur_home, name);
+    let _lock = sentinel_lock(mur_home, name)?;
     persist_with_retry(tmp, &sentinel, cfg!(windows), PERSIST_RETRY_BUDGET, persist)?;
     Ok(sentinel)
 }
 
+/// Lock file serializing every sentinel change `pause` makes, beside `.paused`.
+const PAUSED_LOCK_FILE: &str = ".paused.lock";
+
+/// Exclusive cross-process lock over the pause sentinel, released on drop.
+/// The lock file is never deleted: removing it would let a waiter lock an
+/// unlinked inode while a newcomer locks a fresh one, which is the race again.
+fn sentinel_lock(mur_home: &Path, name: &str) -> Result<std::fs::File> {
+    use anyhow::Context;
+    use fs2::FileExt;
+    let path = store::fleet_dir(mur_home, name).join(PAUSED_LOCK_FILE);
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .with_context(|| format!("open {}", path.display()))?;
+    file.lock_exclusive()
+        .with_context(|| format!("lock {}", path.display()))?;
+    Ok(file)
+}
+
 /// Wall-clock budget for retrying a contended sentinel replace on Windows.
-/// A deadline, not a count, so coarse sleep granularity cannot stretch it.
+/// A deadline, not a count, so coarse sleep granularity cannot stretch it. It
+/// gates whether another attempt starts, not the total: the attempt begun just
+/// before the deadline still runs, so the call can outlast it by one replace.
 const PERSIST_RETRY_BUDGET: Duration = Duration::from_secs(2);
 /// Pause between those retries.
 const PERSIST_RETRY_DELAY: Duration = Duration::from_millis(5);
@@ -210,18 +257,24 @@ fn persist_with_retry(
 }
 
 /// Remove the sentinel only while it still names `run_id`, the run this
-/// `pause` call targeted. Another `pause` may have replaced it meanwhile:
-///
-/// - for the same run it is equivalent content, and that pauser reads the
-///   same refusal / stop / finished state, so it reaches the same verdict and
-///   its own cleanup is a no-op (errors ignored);
-/// - for a newer run it is a live request this caller must not delete, or
-///   that pauser would wait on a sentinel that is gone (#2828).
-///
-/// A tiny check-then-remove window remains, but only between callers that
-/// target the same run, where the outcome is the one described above.
+/// `pause` call targeted. A sentinel another `pause` wrote for a newer run is
+/// a live request: deleting it would leave that pauser waiting on a request
+/// that is gone (#2828). The check and the remove happen under
+/// [`sentinel_lock`], which every `pause` writer also takes, so no write can
+/// land between them. If the lock cannot be taken the sentinel is left alone:
+/// a stale request is recoverable, a lost one is not.
 fn remove_own_sentinel(mur_home: &Path, name: &str, run_id: &str) {
+    remove_own_sentinel_with(mur_home, name, run_id, &mut || {});
+}
+
+/// [`remove_own_sentinel`] with a hook run between the check and the remove,
+/// still under the lock, so a test can attempt a write inside that window.
+fn remove_own_sentinel_with(mur_home: &Path, name: &str, run_id: &str, between: &mut dyn FnMut()) {
+    let Ok(_lock) = sentinel_lock(mur_home, name) else {
+        return;
+    };
     if control::is_paused(mur_home, name, run_id) {
+        between();
         let _ = std::fs::remove_file(control::paused_path(mur_home, name));
     }
 }

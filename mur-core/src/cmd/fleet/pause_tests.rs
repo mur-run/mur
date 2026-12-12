@@ -253,26 +253,27 @@ fn target_in(home: &Path) -> PathBuf {
     target
 }
 
-/// #2828 deterministic overlap: both writers hold their finished temp file
-/// at the same moment (the barrier sits inside the persist seam), so the
-/// old shared `<sentinel>.tmp` could not have served both.
+/// #2828 deterministic overlap: both writers hold a staged temp file at the
+/// same moment, so the old shared `<sentinel>.tmp` could not have served
+/// both. Each side waits on the barrier exactly once, before committing: a
+/// wait inside the persist seam would hang if a denied replace re-entered it.
 #[test]
 fn two_writers_hold_distinct_temp_files_at_the_same_time() {
     let home = tempfile::tempdir().unwrap();
-    save_dev(home.path());
+    let h = home.path();
+    save_dev(h);
     let barrier = std::sync::Barrier::new(2);
     let seen_together = std::sync::atomic::AtomicUsize::new(0);
     std::thread::scope(|s| {
         for id in ["run-a", "run-b"] {
-            let (h, barrier, seen) = (home.path(), &barrier, &seen_together);
+            let (barrier, seen) = (&barrier, &seen_together);
             s.spawn(move || {
-                write_pause_sentinel_with(h, "dev", id, &mut |tmp, target| {
-                    barrier.wait();
-                    seen.fetch_max(leftover_tmp(h).len(), std::sync::atomic::Ordering::SeqCst);
-                    barrier.wait();
-                    tmp.persist(target).map(|_| ())
-                })
-                .expect("write must not fail");
+                let tmp = stage_pause_sentinel(h, "dev", id).expect("stage");
+                barrier.wait();
+                seen.fetch_max(leftover_tmp(h).len(), std::sync::atomic::Ordering::SeqCst);
+                barrier.wait();
+                commit_pause_sentinel(h, "dev", tmp, &mut |t, p| t.persist(p).map(|_| ()))
+                    .expect("write must not fail");
             });
         }
     });
@@ -281,38 +282,53 @@ fn two_writers_hold_distinct_temp_files_at_the_same_time() {
         2,
         "both temp files must coexist before either persists"
     );
-    let got = control::paused_run_id(home.path(), "dev").expect("sentinel parses");
+    let got = control::paused_run_id(h, "dev").expect("sentinel parses");
     assert!(got == "run-a" || got == "run-b", "torn run_id: {got:?}");
-    assert!(leftover_tmp(home.path()).is_empty());
+    assert!(leftover_tmp(h).is_empty());
 }
 
+/// Assert `text` is one whole sentinel body for one of `ids`: exactly the two
+/// lines, a known run, a timestamp that parses in full, and the final newline.
+fn assert_whole_body(text: &str, ids: &[String]) {
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 2, "torn body: {text:?}");
+    let run = lines[0].strip_prefix("run_id: ").unwrap_or_default();
+    assert!(ids.iter().any(|i| i == run), "torn run_id line: {text:?}");
+    let at = lines[1].strip_prefix("requested_at: ").unwrap_or_default();
+    assert!(
+        chrono::DateTime::parse_from_rfc3339(at).is_ok(),
+        "torn timestamp: {text:?}"
+    );
+    assert!(text.ends_with('\n'), "unterminated body: {text:?}");
+}
+
+/// How long the reader test may run before it gives up waiting for its first
+/// successful read during the writes.
+const READER_DEADLINE: Duration = Duration::from_secs(30);
+
 /// A reader running throughout the writes must only ever see a complete
-/// body, never a half-written or empty sentinel.
+/// body, never a half-written or empty sentinel. The writers keep going until
+/// the reader has made at least one successful read while they were writing,
+/// so the test cannot pass by never reading anything.
 #[test]
 fn a_concurrent_reader_never_sees_a_torn_sentinel() {
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
     let home = tempfile::tempdir().unwrap();
     save_dev(home.path());
     let ids: Vec<String> = (0..8).map(|i| format!("run-{i}")).collect();
     let barrier = std::sync::Barrier::new(ids.len() + 1);
-    let done = std::sync::atomic::AtomicBool::new(false);
+    let done = AtomicBool::new(false);
+    let reads = AtomicU32::new(0);
     let target = control::paused_path(home.path(), "dev");
+    let deadline = Instant::now() + READER_DEADLINE;
     std::thread::scope(|s| {
         let reader = s.spawn(|| {
             barrier.wait();
-            let mut reads = 0u32;
-            while !done.load(std::sync::atomic::Ordering::SeqCst) {
+            while !done.load(SeqCst) {
                 match std::fs::read_to_string(&target) {
                     Ok(text) => {
-                        reads += 1;
-                        let mut lines = text.lines();
-                        let run = lines.next().unwrap_or_default();
-                        let at = lines.next().unwrap_or_default();
-                        assert!(
-                            ids.iter().any(|i| run == format!("run_id: {i}")),
-                            "torn run_id line: {text:?}"
-                        );
-                        assert!(at.starts_with("requested_at: "), "torn body: {text:?}");
-                        assert!(text.ends_with('\n'), "unterminated body: {text:?}");
+                        assert_whole_body(&text, &ids);
+                        reads.fetch_add(1, SeqCst);
                     }
                     // Before the first write; on Windows also mid-replace.
                     Err(e)
@@ -323,16 +339,18 @@ fn a_concurrent_reader_never_sees_a_torn_sentinel() {
                     Err(e) => panic!("unexpected read error: {e}"),
                 }
             }
-            reads
         });
         let writers: Vec<_> = ids
             .iter()
             .map(|id| {
-                let (h, barrier) = (home.path(), &barrier);
+                let (h, barrier, reads) = (home.path(), &barrier, &reads);
                 s.spawn(move || {
                     barrier.wait();
-                    for _ in 0..10 {
+                    let mut n = 0;
+                    while n < 10 || reads.load(SeqCst) == 0 {
+                        assert!(Instant::now() < deadline, "reader never read the sentinel");
                         write_pause_sentinel(h, "dev", id).expect("write must not fail");
+                        n += 1;
                     }
                 })
             })
@@ -340,11 +358,14 @@ fn a_concurrent_reader_never_sees_a_torn_sentinel() {
         for w in writers {
             w.join().unwrap();
         }
-        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        done.store(true, SeqCst);
         reader.join().unwrap();
     });
-    let got = control::paused_run_id(home.path(), "dev").expect("sentinel parses");
-    assert!(ids.contains(&got), "torn run_id: {got:?}");
+    assert!(
+        reads.load(SeqCst) > 0,
+        "the reader must have read during the writes"
+    );
+    assert_whole_body(&std::fs::read_to_string(&target).unwrap(), &ids);
     assert!(leftover_tmp(home.path()).is_empty());
 }
 
@@ -472,3 +493,44 @@ fn cleanup_removes_only_the_sentinel_for_its_own_run() {
     remove_own_sentinel(h, "dev", "r2");
     assert!(!target.exists(), "an already-gone sentinel is fine");
 }
+
+/// The cleanup race the second review found: a write landing between
+/// cleanup's "still mine?" check and its remove. The writer is started inside
+/// that window and must stay blocked on the sentinel lock until cleanup is
+/// done, so its newer request survives instead of being deleted.
+#[test]
+fn a_write_cannot_land_between_cleanups_check_and_remove() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let home = tempfile::tempdir().unwrap();
+    let h = home.path();
+    save_dev(h);
+    let target = target_in(h);
+    std::fs::write(&target, "run_id: r1\n").unwrap();
+    let committed = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let mut writer = None;
+        remove_own_sentinel_with(h, "dev", "r1", &mut || {
+            let committed = &committed;
+            writer = Some(s.spawn(move || {
+                write_pause_sentinel(h, "dev", "r2").expect("write must not fail");
+                committed.store(true, SeqCst);
+            }));
+            std::thread::sleep(LOCK_PROBE);
+            assert!(
+                !committed.load(SeqCst),
+                "a write landed inside cleanup's check-then-remove window"
+            );
+        });
+        writer.expect("hook ran").join().unwrap();
+    });
+    assert_eq!(
+        control::paused_run_id(h, "dev").as_deref(),
+        Some("r2"),
+        "the newer run's request must survive the older run's cleanup"
+    );
+    assert!(leftover_tmp(h).is_empty());
+}
+
+/// How long the window test gives a writer to (wrongly) get past the lock.
+/// Only a broken lock can fail it, so a slow machine cannot.
+const LOCK_PROBE: Duration = Duration::from_millis(300);
