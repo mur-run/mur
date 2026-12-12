@@ -488,3 +488,22 @@ fn strict_csv_accepts_valid_quoting() {
     assert_eq!(tasklist_lists(table, 1234), Some(false));
     assert_eq!(tasklist_lists(table, 8), Some(true));
 }
+
+/// A row whose field count is not exactly `TASKLIST_FIELDS` is a table we do
+/// not understand, so it is unsure, never evidence that the pid is gone (#2832).
+#[test]
+fn a_row_with_the_wrong_field_count_is_unsure() {
+    let ok = r#""ping.exe","8","Console","1","4,560 K""#;
+    for odd in [
+        r#""ping.exe","42","Console","1","4,560 K","extra""#,
+        r#""ping.exe","42","Console","1""#,
+    ] {
+        let out = format!("{ok}\n{odd}\n");
+        assert_eq!(tasklist_lists(&out, 1234), None, "{out:?}");
+        assert!(
+            !taskkill_outcome(Some(128), || tasklist_lists(&out, 1234)),
+            "{out:?}"
+        );
+    }
+    assert_eq!(tasklist_lists(&format!("{ok}\n"), 1234), Some(false));
+}

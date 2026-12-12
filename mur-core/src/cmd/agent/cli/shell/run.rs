@@ -214,6 +214,11 @@ fn pid_listed(pid: u32) -> Option<bool> {
     tasklist_lists(&String::from_utf8_lossy(&out.stdout), pid)
 }
 
+/// Fields per row of `tasklist /FO CSV /NH` without `/V`: image name, pid,
+/// session name, session number, memory usage.
+#[cfg(any(not(unix), test))]
+const TASKLIST_FIELDS: usize = 5;
+
 /// Does `tasklist /FO CSV /NH` output carry a row for `pid`? Rows look like
 /// `"ping.exe","1234","Console","1","4,560 K"`; the pid is the second field.
 /// "Listed" needs only the matching row. "Gone" needs every non-blank line to
@@ -223,15 +228,16 @@ fn pid_listed(pid: u32) -> Option<bool> {
 ///
 /// This checks CSV syntax, not table integrity. A cut that still leaves valid
 /// CSV is indistinguishable from a complete table: one landing between two
-/// rows, or one inside a last field that happens to close its quote. Extra
-/// columns are not rejected either. `pid_listed` rules truncation out by
-/// reading to EOF and trusting only a successful exit.
+/// rows, or one inside a last field that happens to close its quote. A row
+/// must carry exactly [`TASKLIST_FIELDS`] fields; any other count is unsure.
+/// `pid_listed` rules truncation out by reading to EOF and trusting only a
+/// successful exit.
 #[cfg(any(not(unix), test))]
 pub(super) fn tasklist_lists(csv: &str, pid: u32) -> Option<bool> {
     let mut rows = 0usize;
     for row in csv.lines().map(str::trim).filter(|r| !r.is_empty()) {
         let fields = quoted_csv_fields(row)?;
-        if fields.len() < 5 {
+        if fields.len() != TASKLIST_FIELDS {
             return None;
         }
         let row_pid = fields[1].parse::<u32>().ok()?;
