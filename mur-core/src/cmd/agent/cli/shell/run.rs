@@ -126,38 +126,119 @@ pub const SIGKILL_NUM: i32 = 0;
 /// tool-execution internals. The group exists at all for the reason recorded
 /// as D9 in the 2026-09-12 bash-yield spec: killing the shell alone leaves
 /// `cargo`'s `rustc` children running.
+///
+/// Returns whether the signal was delivered or the group was already gone;
+/// `false` means a live group may remain and the caller may retry.
 #[cfg(unix)]
-pub fn signal_group(pid: u32, sig: i32) {
+pub fn signal_group(pid: u32, sig: i32) -> bool {
     // `killpg(0, …)` does NOT mean "no process" — POSIX defines pgid 0 as
     // THE CALLER'S OWN GROUP, so passing it here would signal murmur and the
     // terminal session it runs in. `spawn` refuses to produce a 0, which is
     // the real defence; this is the second lock on that door, and it also
     // lets a state-machine test use 0 to mean "no real process".
     if pid == 0 {
-        return;
+        return true;
     }
     // SAFETY: `pid` came from `Child::id()` of a child spawned as its own
     // group leader (`setsid` in `spawn`, `process_group(0)` in `spawn_argv`),
     // so it is also the group id. `killpg` on a raw pgid has no memory-safety
     // hazard; a group that is already gone gives ESRCH.
-    unsafe {
-        libc::killpg(pid as libc::pid_t, sig);
-    }
+    let rc = unsafe { libc::killpg(pid as libc::pid_t, sig) };
+    // A group that is already gone is the outcome the caller wanted.
+    //
+    // Limit: `killpg` succeeds when it reaches ANY member, so `true` does not
+    // prove every member got it — a member it may not signal (a setuid child,
+    // e.g. `!sudo … &`) is skipped silently, and only an all-members denial
+    // comes back as EPERM (→ `false`). Nothing here can enumerate a group
+    // cheaply, and nothing on Unix gates on this result: quit never disarms
+    // `Drop` there (only Windows does), so the backstop pass still runs.
+    rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
 }
 
 /// Windows: a tree kill, which reaches children but — unlike a Job Object —
 /// does not bind a process that deliberately detaches. Spec §3.7 states that
 /// weaker guarantee rather than pretending D5 holds identically here.
 #[cfg(not(unix))]
-pub fn signal_group(pid: u32, _sig: i32) {
+pub fn signal_group(pid: u32, _sig: i32) -> bool {
     if pid == 0 {
-        return;
+        return true;
     }
-    let _ = std::process::Command::new("taskkill")
+    let exit = std::process::Command::new("taskkill")
         .args(["/F", "/T", "/PID", &pid.to_string()])
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .status();
+        .status()
+        .ok()
+        .and_then(|st| st.code());
+    taskkill_outcome(exit, || pid_listed(pid))
+}
+
+/// Judge one `taskkill /F /T` run. Exit 0 is the only code taken at its
+/// word: the others are undocumented, and "not found", "access denied" and a
+/// tree only partly killed are not reliably told apart by them (#2826). So
+/// any other outcome asks whether the root pid is still listed, and only a
+/// definite "not listed" counts as gone; an unsure answer is `false`, which
+/// keeps the caller's retry armed.
+///
+/// A root that died while a child it spawned survived also reads as gone.
+/// That is no lost retry: a repeat `taskkill /T` walks the tree from the
+/// root, so with the root gone it could not reach that child either.
+#[cfg(any(not(unix), test))]
+pub(super) fn taskkill_outcome(exit: Option<i32>, listed: impl FnOnce() -> Option<bool>) -> bool {
+    match exit {
+        Some(0) => true,
+        _ => listed() == Some(false),
+    }
+}
+
+/// Whether `tasklist` still lists `pid`; `None` when it could not be asked
+/// or its answer could not be read.
+///
+/// The full table is listed, not filtered by pid: a filtered miss prints a
+/// localised "no tasks" line that cannot be told from garbage, while the full
+/// table always carries rows (`System`, this process), so a readable table
+/// without `pid` is a definite "gone". A pid is a number, not an identity: a
+/// recycled pid reads as listed, which only costs one extra retry.
+#[cfg(not(unix))]
+fn pid_listed(pid: u32) -> Option<bool> {
+    let out = std::process::Command::new("tasklist")
+        .args(["/NH", "/FO", "CSV"])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    tasklist_lists(&String::from_utf8_lossy(&out.stdout), pid)
+}
+
+/// Does `tasklist /FO CSV /NH` output carry a row for `pid`? Rows look like
+/// `"ping.exe","1234","Console","1","4,560 K"`; the pid is the second field.
+/// "Listed" needs only the matching row. "Gone" needs every non-blank line to
+/// be a well-formed row and at least one row seen: empty output, a truncated
+/// row or any stray text anywhere is unsure, never proof of absence (#2826).
+///
+/// A cut landing exactly between two rows still parses as a shorter table;
+/// the parser cannot tell it apart. `pid_listed` rules it out by reading to
+/// EOF and trusting only a successful exit.
+#[cfg(any(not(unix), test))]
+pub(super) fn tasklist_lists(csv: &str, pid: u32) -> Option<bool> {
+    let mut rows = 0usize;
+    for row in csv.lines().map(str::trim).filter(|r| !r.is_empty()) {
+        let inner = row.strip_prefix('"').and_then(|r| r.strip_suffix('"'))?;
+        let fields: Vec<&str> = inner.split("\",\"").collect();
+        if fields.len() < 5 {
+            return None;
+        }
+        let row_pid = fields[1].parse::<u32>().ok()?;
+        if row_pid == pid {
+            return Some(true);
+        }
+        rows += 1;
+    }
+    (rows > 0).then_some(false)
 }
 
 /// The terminal geometry a child should believe it has.

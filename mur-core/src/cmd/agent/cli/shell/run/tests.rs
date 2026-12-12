@@ -363,3 +363,80 @@ async fn run_mirrors_every_chunk_into_the_spool() {
     let text = std::fs::read_to_string(path).unwrap();
     assert!(text.contains("one") && text.contains("two"), "{text}");
 }
+
+/// Only exit 0 is trusted; every other `taskkill` outcome counts as gone
+/// only when `tasklist` definitely no longer lists the pid (#2826).
+#[test]
+fn taskkill_trusts_exit_zero_and_otherwise_asks_whether_the_pid_is_listed() {
+    let never = || -> Option<bool> { panic!("exit 0 needs no second look") };
+    assert!(taskkill_outcome(Some(0), never));
+    // 128 ("not found") and 1 (e.g. access denied) alike: the listing decides.
+    for code in [Some(128), Some(1), Some(255), None] {
+        assert!(taskkill_outcome(code, || Some(false)), "{code:?}: gone");
+        assert!(
+            !taskkill_outcome(code, || Some(true)),
+            "{code:?}: still listed"
+        );
+        assert!(
+            !taskkill_outcome(code, || None),
+            "{code:?}: unsure keeps retry"
+        );
+    }
+}
+
+#[test]
+fn tasklist_lists_matches_the_pid_field_only() {
+    let table = "\"System\",\"4\",\"Services\",\"0\",\"144 K\"\r\n\
+                 \"ping.exe\",\"1234\",\"Console\",\"1\",\"4,560 K\"\r\n";
+    assert_eq!(tasklist_lists(table, 1234), Some(true));
+    assert_eq!(tasklist_lists(table, 123), Some(false), "no prefix match");
+    assert_eq!(
+        tasklist_lists(table, 1),
+        Some(false),
+        "session is not the pid"
+    );
+}
+
+/// Only a readable table proves absence; anything else keeps retry armed.
+#[test]
+fn tasklist_output_it_cannot_read_is_unsure() {
+    let unsure = [
+        "",
+        "\r\n",
+        "INFO: No tasks are running which match the specified criteria.\r\n",
+        "\"ping.exe\",\"12",                                   // truncated
+        "\"ping.exe\",\"x\",\"Console\",\"1\",\"4 K\"\r\n",    // pid not a number
+        "\"ping.exe\",\"1234\"\r\n",                           // too few fields
+        "Image Name,PID,Session\r\nping.exe,1234,Console\r\n", // other format
+    ];
+    for out in unsure {
+        assert_eq!(tasklist_lists(out, 1234), None, "{out:?}");
+        assert!(
+            !taskkill_outcome(Some(128), || tasklist_lists(out, 1234)),
+            "{out:?} must not disarm"
+        );
+    }
+}
+
+/// One good row proves the output is readable, not that it is whole: a
+/// truncated row or stray text beside it still keeps retry armed (#2826).
+#[test]
+fn a_good_row_does_not_excuse_a_bad_line_beside_it() {
+    let good = "\"System\",\"4\",\"Services\",\"0\",\"144 K\"\r\n";
+    let mixed = [
+        format!("{good}\"ping.exe\",\"12"),
+        format!("{good}INFO: output truncated\r\n"),
+        format!("INFO: header\r\n{good}"),
+        format!("{good}\"ping.exe\",\"1234\"\r\n"),
+    ];
+    for out in &mixed {
+        assert_eq!(tasklist_lists(out, 1234), None, "{out:?}");
+        assert!(
+            !taskkill_outcome(Some(128), || tasklist_lists(out, 1234)),
+            "{out:?} must not disarm"
+        );
+    }
+    // Blank lines are not damage: a clean table with them still proves "gone".
+    let spaced = format!("\r\n{good}\r\n");
+    assert_eq!(tasklist_lists(&spaced, 1234), Some(false));
+}

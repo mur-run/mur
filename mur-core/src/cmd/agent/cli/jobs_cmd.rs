@@ -72,7 +72,7 @@ pub(super) fn spool_dir(app: &App) -> PathBuf {
 /// backstop for a panic, where nothing is left to wait on a grace.
 pub(super) async fn shutdown(app: &mut App) {
     if !app.jobs.is_empty() {
-        app.jobs.signal_all(shell::SIGTERM_NUM);
+        let mut all_ok = app.jobs.signal_all(shell::SIGTERM_NUM);
         // Where TERM is already a forced kill (Windows), waiting out the
         // grace only delays quit (`pid_alive` cannot report the exit there)
         // and a KILL would re-run a synchronous `taskkill` on a dead tree.
@@ -84,12 +84,15 @@ pub(super) async fn shutdown(app: &mut App) {
             while Instant::now() < deadline && pids.iter().any(|&p| shell::pid_alive(p)) {
                 tokio::time::sleep(SHUTDOWN_POLL).await;
             }
-            app.jobs.kill_all_now();
+            all_ok &= app.jobs.kill_all_now();
             // Unix keeps `Drop for Jobs` armed, unchanged by #2809: its
             // TERM+KILL pass after this is a cheap `killpg` backstop.
-        } else {
-            // TERM was already a forced `taskkill /F /T`; `Drop` would only
-            // spawn another synchronous `taskkill` against a dead tree.
+        }
+        // Windows: TERM was already a forced `taskkill /F /T`, so `Drop` would
+        // only spawn another synchronous `taskkill` against a dead tree. Disarm
+        // only when every delivery succeeded (#2822); after a failure `Drop`
+        // stays armed and retries, as it does for a panic.
+        if !shell::TERM_IS_GRACEFUL && all_ok {
             app.jobs.disarm();
         }
     }
