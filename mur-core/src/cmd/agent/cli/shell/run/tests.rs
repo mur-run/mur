@@ -440,3 +440,51 @@ fn a_good_row_does_not_excuse_a_bad_line_beside_it() {
     let spaced = format!("\r\n{good}\r\n");
     assert_eq!(tasklist_lists(&spaced, 1234), Some(false));
 }
+
+/// A row only counts once it is valid quoted CSV: a lone inner quote or text
+/// after a closing quote is garbage, not proof of absence (#2826).
+#[test]
+fn a_row_with_broken_quoting_is_unsure() {
+    let broken = [
+        "\"System\",\"4\",\"Services\",\"0\",\"144 K\"junk\"\r\n", // lone inner quote
+        "\"System\",\"4\",\"Services\",\"0\",\"144 K\"junk\r\n",   // text after close
+        "\"System\",\"4\",\"Services\",0,\"144 K\"\r\n",           // unquoted field
+        "\"System\",\"4\",\"Services\",\"0\",\"144 K\",\r\n",      // trailing comma
+        "\"System\",\"4\" ,\"Services\",\"0\",\"144 K\"\r\n",      // space before comma
+    ];
+    for out in broken {
+        assert_eq!(tasklist_lists(out, 1234), None, "{out:?}");
+        assert!(
+            !taskkill_outcome(Some(128), || tasklist_lists(out, 1234)),
+            "{out:?} must not disarm"
+        );
+    }
+    // A properly doubled quote is valid CSV and still reads as a table.
+    let escaped = "\"say \"\"hi\"\".exe\",\"4\",\"Services\",\"0\",\"144 K\"\r\n";
+    assert_eq!(tasklist_lists(escaped, 1234), Some(false));
+    assert_eq!(tasklist_lists(escaped, 4), Some(true));
+}
+
+/// The strict parser must still accept every valid quoted-CSV shape tasklist
+/// can emit: empty fields, commas and escaped quotes inside a field (#2826).
+#[test]
+fn strict_csv_accepts_valid_quoting() {
+    let cases: [(&str, &[&str]); 5] = [
+        (r#""a","","c""#, &["a", "", "c"]),
+        (r#""","","""#, &["", "", ""]),
+        (r#""a,b.exe","4""#, &["a,b.exe", "4"]),
+        (r#""ends ""q""","4""#, &["ends \"q\"", "4"]),
+        (r#""""","4""#, &["\"", "4"]),
+    ];
+    for (row, want) in cases {
+        let got = quoted_csv_fields(row).expect(row);
+        assert_eq!(got, want, "{row:?}");
+    }
+    // The same shapes inside a full tasklist table still read as a table.
+    let table = concat!(
+        "\"a,b.exe\",\"4\",\"Services\",\"0\",\"1,024 K\"\r\n",
+        "\"ends \"\"q\"\"\",\"8\",\"\",\"0\",\"N/A\"\r\n",
+    );
+    assert_eq!(tasklist_lists(table, 1234), Some(false));
+    assert_eq!(tasklist_lists(table, 8), Some(true));
+}

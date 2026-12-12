@@ -217,18 +217,20 @@ fn pid_listed(pid: u32) -> Option<bool> {
 /// Does `tasklist /FO CSV /NH` output carry a row for `pid`? Rows look like
 /// `"ping.exe","1234","Console","1","4,560 K"`; the pid is the second field.
 /// "Listed" needs only the matching row. "Gone" needs every non-blank line to
-/// be a well-formed row and at least one row seen: empty output, a truncated
-/// row or any stray text anywhere is unsure, never proof of absence (#2826).
+/// be strictly valid quoted CSV with a numeric pid and at least one row seen:
+/// empty output, broken quoting or any stray text anywhere is unsure, never
+/// proof of absence (#2826).
 ///
-/// A cut landing exactly between two rows still parses as a shorter table;
-/// the parser cannot tell it apart. `pid_listed` rules it out by reading to
-/// EOF and trusting only a successful exit.
+/// This checks CSV syntax, not table integrity. A cut that still leaves valid
+/// CSV is indistinguishable from a complete table: one landing between two
+/// rows, or one inside a last field that happens to close its quote. Extra
+/// columns are not rejected either. `pid_listed` rules truncation out by
+/// reading to EOF and trusting only a successful exit.
 #[cfg(any(not(unix), test))]
 pub(super) fn tasklist_lists(csv: &str, pid: u32) -> Option<bool> {
     let mut rows = 0usize;
     for row in csv.lines().map(str::trim).filter(|r| !r.is_empty()) {
-        let inner = row.strip_prefix('"').and_then(|r| r.strip_suffix('"'))?;
-        let fields: Vec<&str> = inner.split("\",\"").collect();
+        let fields = quoted_csv_fields(row)?;
         if fields.len() < 5 {
             return None;
         }
@@ -239,6 +241,38 @@ pub(super) fn tasklist_lists(csv: &str, pid: u32) -> Option<bool> {
         rows += 1;
     }
     (rows > 0).then_some(false)
+}
+
+/// Strictly split one `tasklist` CSV row whose every field is quoted: each
+/// field opens and closes with `"`, an inner quote must be doubled (`""`),
+/// and fields are joined by a bare `,`. Anything else (a lone inner quote,
+/// text after a closing quote, an unquoted field) is `None` (#2826).
+#[cfg(any(not(unix), test))]
+fn quoted_csv_fields(row: &str) -> Option<Vec<String>> {
+    let mut fields = Vec::new();
+    let mut chars = row.chars().peekable();
+    loop {
+        if chars.next()? != '"' {
+            return None;
+        }
+        let mut field = String::new();
+        loop {
+            match chars.next()? {
+                '"' if chars.peek() == Some(&'"') => {
+                    chars.next();
+                    field.push('"');
+                }
+                '"' => break,
+                c => field.push(c),
+            }
+        }
+        fields.push(field);
+        match chars.next() {
+            None => return Some(fields),
+            Some(',') => {}
+            Some(_) => return None,
+        }
+    }
 }
 
 /// The terminal geometry a child should believe it has.
