@@ -104,6 +104,25 @@ fn serve(
     share: Option<&'static str>,
     on_delegate: impl Fn() + Send + 'static,
 ) -> Arc<AtomicUsize> {
+    serve_then(home, name, text, share, on_delegate, || {})
+}
+
+/// [`serve`], plus `before_reply` run for a delegate right before its answer
+/// goes on the wire. A side effect that must be on disk by the time the loop
+/// sees the turn's spend belongs here, not in `on_delegate`: the loop can only
+/// read the reply after this returns, so the effect is guaranteed to exist
+/// before the cap decision, with no timing race. The DAG's first halt-signal
+/// poll while the dial is open is one `STOP_POLL_INTERVAL` out, so the effect
+/// is not seen early either — a turn halted before it answers spent nothing,
+/// and then no cap was reached to win over it (#2815).
+fn serve_then(
+    home: &Path,
+    name: &str,
+    text: &'static str,
+    share: Option<&'static str>,
+    on_delegate: impl Fn() + Send + 'static,
+    before_reply: impl Fn() + Send + 'static,
+) -> Arc<AtomicUsize> {
     use std::io::{BufRead, BufReader, Write};
     let sock: PathBuf = home.join(format!("{name}.sock"));
     let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
@@ -144,6 +163,9 @@ fn serve(
                 "usage": usage,
                 "messages": [{ "role": "agent", "parts": [{ "kind": "text", "text": text }] }],
             });
+            if req["method"] == "channel/delegate" {
+                before_reply();
+            }
             let _ = writeln!(
                 w,
                 "{}",
@@ -272,8 +294,12 @@ async fn a_cap_reached_while_a_pause_is_pending_stops_on_budget() {
     let home = dir.path();
     let post = member_posts(home);
     let pause_home = home.to_path_buf();
-    let _member = serve(home, MEMBER, "findings", None, move || {
-        post();
+    // The pause is on disk before the member's answer is sent, so it is
+    // always pending when the turn that reaches the cap is recorded — no race
+    // on whether the loop saw it. It is not read while the dial is open (the
+    // first poll is one interval out), which would halt the turn before it
+    // spends anything and leave no cap to win (#2815).
+    let _member = serve_then(home, MEMBER, "findings", None, post, move || {
         std::fs::write(
             crate::cmd::fleet::control::paused_path(&pause_home, "dev"),
             format!("run_id: {RUN}\nrequested_at: t\n"),
