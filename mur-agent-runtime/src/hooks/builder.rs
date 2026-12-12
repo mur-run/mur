@@ -31,12 +31,27 @@ fn agent_can_retrieve(profile: &AgentProfile) -> bool {
         return true;
     }
     profile.mcp_servers.iter().any(|m| {
-        std::path::Path::new(&m.command)
-            .file_name()
-            .and_then(|n| n.to_str())
-            == Some(mur_common::exec::MCP_SERVER_BIN)
-            && open(&format!("mcp__{}__{RETRIEVE_TOOL}", m.name))
+        is_mcp_server_bin(&m.command) && open(&format!("mcp__{}__{RETRIEVE_TOOL}", m.name))
     })
+}
+
+/// Whether `command` names MUR's own MCP server binary. A profile may spell it
+/// with or without `.exe` on any platform, so the suffix is optional and the
+/// comparison ignores case (Windows file names are case-insensitive).
+fn is_mcp_server_bin(command: &str) -> bool {
+    const EXE_SUFFIX: &str = ".exe";
+    let bin = mur_common::exec::MCP_SERVER_BIN;
+    let bare = |s: &str| -> String {
+        let lower = s.to_ascii_lowercase();
+        lower
+            .strip_suffix(EXE_SUFFIX)
+            .map(str::to_owned)
+            .unwrap_or(lower)
+    };
+    std::path::Path::new(command)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| bare(name) == bare(bin))
 }
 
 /// Build the `HookChain` for `profile`.
@@ -174,13 +189,35 @@ mod retrieve_tests {
         p.entitlements.tools = vec![rule("bash", ToolPolicy::Deny)];
         p.mcp_servers = vec![server(
             "mur-tools",
-            "/home/x/.mur/mcp-servers/mur-mcp-server",
+            &format!(
+                "/home/x/.mur/mcp-servers/{}",
+                mur_common::exec::MCP_SERVER_BIN
+            ),
         )];
         assert!(agent_can_retrieve(&p));
         p.entitlements
             .tools
             .push(rule("mcp__mur-tools__*", ToolPolicy::Deny));
         assert!(!agent_can_retrieve(&p));
+    }
+
+    #[test]
+    fn the_server_matches_with_or_without_an_exe_suffix() {
+        let mut p = AgentProfile::default_for_tests();
+        p.entitlements.tools = vec![rule("bash", ToolPolicy::Deny)];
+        for cmd in [
+            "/home/x/.mur/mcp-servers/mur-mcp-server",
+            "/home/x/.mur/mcp-servers/mur-mcp-server.exe",
+            "/home/x/.mur/mcp-servers/MUR-MCP-SERVER.EXE",
+        ] {
+            p.mcp_servers = vec![server("mur-tools", cmd)];
+            assert!(agent_can_retrieve(&p), "{cmd} should be a retrieval route");
+        }
+        p.mcp_servers = vec![server("mur-tools", "/home/x/bin/mur-mcp-server.sh")];
+        assert!(
+            !agent_can_retrieve(&p),
+            "a lookalike script is not the server"
+        );
     }
 
     #[test]
