@@ -166,6 +166,10 @@ async fn build_runner_carries_an_enforcing_sandbox_to_the_gate() {
         true,
     );
 
+    // #2770: the unanswered ask parks; keep the park short so the turn ends.
+    runner
+        .parking()
+        .set_park_max(std::time::Duration::from_millis(10));
     let _ = runner.run_sync(loop_spec("sealed")).await;
 
     let mut asked = false;

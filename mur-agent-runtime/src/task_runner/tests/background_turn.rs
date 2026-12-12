@@ -188,13 +188,83 @@ async fn a_backgrounded_call_a_human_denies_does_not_run() {
     }
 }
 
-/// Control: a foreground turn is unchanged: nothing is parked and the
-/// ordinary timeout still denies.
+/// #2770: a foreground (watched) call nobody answers in time is no longer
+/// denied: once the ordinary timeout runs out it parks — listed, announced by
+/// `tool/approval_extended` — and a human answering later still runs it.
 #[tokio::test]
-async fn a_foreground_call_still_times_out_and_is_not_parked() {
-    let r = run_turn(false, None, 1).await;
-    assert!(!r.listed, "a watched turn does not park");
-    assert_eq!(r.executed, 0, "fail-closed");
+async fn a_foreground_call_parks_when_the_ordinary_timeout_runs_out() {
+    use crate::llm::stub::SequenceLlm;
+    let calls = Arc::new(AtomicU64::new(0));
+    let pa = empty_pending_approvals();
+    let (ntx, mut nrx) = tokio::sync::mpsc::channel(16);
+    let runner = TaskRunner::with_llm(Arc::new(SequenceLlm::new(vec![
+        tool_call_response("c-1", "echo hi"),
+        end_turn_response("OK"),
+    ])))
+    .with_tools(vec![Arc::new(CountingBashTool {
+        calls: calls.clone(),
+        seen_task: Default::default(),
+    })])
+    .with_tools_policy(vec![])
+    .with_pending_approvals(pa.clone())
+    .with_sandbox_enforcing(true)
+    .with_notifier(ntx.clone())
+    .with_decision_store(Arc::new(Undecided))
+    .with_hitl_timeout_secs(1)
+    .with_iteration_ceiling(3);
+    runner.register_client_notifier("t-fg", ntx, true).await;
+    let parking = runner.parking();
+    let runner = Arc::new(runner);
+    let run = tokio::spawn({
+        let runner = runner.clone();
+        async move {
+            let mut spec = loop_spec("foreground");
+            spec.task_id = Some("t-fg".into());
+            runner.run_sync(spec).await
+        }
+    });
+    let prompt = loop {
+        if let Some(n) = nrx.recv().await
+            && n["method"] == "tool/approval_needed"
+        {
+            break n;
+        }
+    };
+    assert!(parking.list().is_empty(), "not parked while still in time");
+    let extended = loop {
+        if let Some(n) = nrx.recv().await
+            && n["method"] == "tool/approval_extended"
+        {
+            break n;
+        }
+    };
+    assert_eq!(
+        extended["params"]["hitl_ids"],
+        serde_json::json!([prompt["params"]["hitl_id"]])
+    );
+    assert_eq!(parking.list().len(), 1, "listed for `hitl pending`");
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    assert!(!run.is_finished(), "past the timeout, still waiting");
+    let id = prompt["params"]["hitl_id"].as_str().unwrap();
+    let tx = pa
+        .lock()
+        .await
+        .remove(id)
+        .expect("still awaiting an answer");
+    let _ = tx.send(crate::hitl::HitlDecision {
+        allow: true,
+        reason: None,
+        surface: Some("cli".into()),
+        awaiting_human: false,
+        refusal_code: None,
+    });
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(10), run)
+        .await
+        .expect("answered, so the turn ends")
+        .unwrap();
+    assert!(matches!(outcome, TaskOutcome::Completed(_)), "{outcome:?}");
+    assert_eq!(calls.load(Ordering::Relaxed), 1, "runs once");
+    assert!(parking.list().is_empty(), "unlisted once settled");
 }
 
 /// Bringing the turn back stops the parking for calls asked afterwards.
