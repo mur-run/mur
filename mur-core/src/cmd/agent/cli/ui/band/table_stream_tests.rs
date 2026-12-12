@@ -370,31 +370,44 @@ fn corpora() -> [(&'static str, String); 9] {
     ]
 }
 
-// One `#[test]` per corpus for each sweep below: nextest runs them in
-// parallel, so no single test carries the whole sweep past CI's per-test
-// timeout on slow runners (Windows ran the combined sweep > 120s).
+/// Tallest band height every sweep in this file uses.
+const VH_MAX: u16 = 20;
+
+// One `#[test]` per corpus for each sweep: nextest runs them in parallel, so
+// no single test carries the whole sweep past CI's per-test timeout on slow
+// runners (Windows ran the combined sweep > 120s). Each sweep gets a module
+// named after it holding one test per corpus, so the corpus list is written
+// once for every sweep.
 macro_rules! per_corpus {
-    ($sweep:ident: $($test:ident => $corpus:ident),+ $(,)?) => {
-        $(
-            #[test]
-            fn $test() {
-                $sweep(stringify!($corpus), &$corpus());
-            }
-        )+
+    ([$($sweep:ident),+ $(,)?] $corpora:tt) => {
+        $(per_corpus!(@sweep $sweep $corpora);)+
+    };
+    (@sweep $sweep:ident [$($corpus:ident),+ $(,)?]) => {
+        mod $sweep {
+            $(
+                #[test]
+                fn $corpus() {
+                    super::$sweep(stringify!($corpus), &super::$corpus());
+                }
+            )+
+        }
     };
 }
 
-per_corpus!(whole_line_and_char_deltas:
-    whole_line_and_char_deltas_dense => dense,
-    whole_line_and_char_deltas_spaced => spaced,
-    whole_line_and_char_deltas_pipe_prose => pipe_prose,
-    whole_line_and_char_deltas_setext_dense => setext_dense,
-    whole_line_and_char_deltas_setext_spaced => setext_spaced,
-    whole_line_and_char_deltas_setext_review => setext_review,
-    whole_line_and_char_deltas_pipeless => pipeless,
-    whole_line_and_char_deltas_pipeless_prose => pipeless_prose,
-    whole_line_and_char_deltas_setext_html => setext_html,
-    whole_line_and_char_deltas_setext_ws => setext_ws,
+per_corpus!(
+    [whole_line_and_char_deltas, spill_reaches_every_height]
+    [
+        dense,
+        spaced,
+        pipe_prose,
+        setext_dense,
+        setext_spaced,
+        setext_review,
+        pipeless,
+        pipeless_prose,
+        setext_html,
+        setext_ws,
+    ]
 );
 
 fn whole_line_and_char_deltas(name: &str, text: &str) {
@@ -403,7 +416,7 @@ fn whole_line_and_char_deltas(name: &str, text: &str) {
         let lines: Vec<&str> = text.split_inclusive('\n').collect();
         let chars: Vec<String> = text.chars().map(String::from).collect();
         let chars: Vec<&str> = chars.iter().map(String::as_str).collect();
-        for vh in 4..=20 {
+        for vh in 4..=VH_MAX {
             check(&text, &[&text], vh, &format!("{name} whole"));
             check(&text, &lines, vh, &format!("{name} by line"));
         }
@@ -634,7 +647,7 @@ fn long_paragraph_spills_while_it_streams() {
     for i in 0..24 {
         para.push_str(&format!("Long L{i:02} line.\n"));
     }
-    for vh in 4..=20u16 {
+    for vh in 4..=VH_MAX {
         let mut r = Run::with_rows(80, vh, vh + 3);
         for line in para.split_inclusive('\n') {
             r.app.append_delta(line, false);
@@ -655,7 +668,7 @@ fn long_paragraph_spills_while_it_streams() {
     let lines: Vec<&str> = text.split_inclusive('\n').collect();
     let chars: Vec<String> = text.chars().map(String::from).collect();
     let chars: Vec<&str> = chars.iter().map(String::as_str).collect();
-    for vh in 4..=20 {
+    for vh in 4..=VH_MAX {
         check(&text, &lines, vh, "long heading by line");
     }
     for vh in [4u16, 6, 8, 12] {
@@ -663,13 +676,10 @@ fn long_paragraph_spills_while_it_streams() {
     }
 }
 
-/// Tallest band height the sweeps above use.
-const VH_MAX: u16 = 20;
-
 /// The corpus followed by enough plain paragraphs (marker letter `K`,
-/// unused by any corpus) that, even at `VH_MAX`, every corpus line lies past the `assert_spilling` bound. The corpora are
-/// sized for the band, not for that bound, so on their own most heights
-/// check no marker at all (#2807).
+/// unused by any corpus) that, even at `VH_MAX`, every corpus line lies past
+/// the `assert_spilling` bound. The corpora are sized for the band, not for
+/// that bound, so on their own most heights check no marker at all (#2807).
 fn padded(text: &str) -> String {
     let pad = spill_bound(VH_MAX);
     let mut out = format!("{}\n", text.trim_end_matches('\n'));
@@ -698,16 +708,3 @@ fn spill_reaches_every_height(name: &str, text: &str) {
         check(&text, &lines, vh, &format!("{name} padded by line"));
     }
 }
-
-per_corpus!(spill_reaches_every_height:
-    spill_reaches_every_height_dense => dense,
-    spill_reaches_every_height_spaced => spaced,
-    spill_reaches_every_height_pipe_prose => pipe_prose,
-    spill_reaches_every_height_setext_dense => setext_dense,
-    spill_reaches_every_height_setext_spaced => setext_spaced,
-    spill_reaches_every_height_setext_review => setext_review,
-    spill_reaches_every_height_pipeless => pipeless,
-    spill_reaches_every_height_pipeless_prose => pipeless_prose,
-    spill_reaches_every_height_setext_html => setext_html,
-    spill_reaches_every_height_setext_ws => setext_ws,
-);
