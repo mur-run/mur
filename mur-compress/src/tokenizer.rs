@@ -1,5 +1,5 @@
 use crate::types::CompressError;
-use tiktoken_rs::CoreBPE;
+use tiktoken_rs::{CoreBPE, ENDOFPROMPT, ENDOFTEXT, FIM_MIDDLE, FIM_PREFIX, FIM_SUFFIX};
 
 pub trait TokenCounter: Send + Sync {
     fn count(&self, text: &str) -> usize;
@@ -26,21 +26,35 @@ impl TiktokenCounter {
 /// in the input. 256 B keeps a pathological slice well under a millisecond.
 const MAX_ENCODE_BYTES: usize = 256;
 
+/// Special tokens `cl100k_base` registers. `encode_with_special_tokens` counts
+/// each as one token, but only when it lands whole inside one slice, so a hard
+/// cut must never split one.
+const CL100K_SPECIAL_TOKENS: [&str; 5] =
+    [ENDOFTEXT, FIM_PREFIX, FIM_MIDDLE, FIM_SUFFIX, ENDOFPROMPT];
+
 impl TokenCounter for TiktokenCounter {
     fn count(&self, text: &str) -> usize {
-        encode_slices(text, MAX_ENCODE_BYTES)
+        encode_slices(text, MAX_ENCODE_BYTES, &CL100K_SPECIAL_TOKENS)
             .map(|s| self.bpe.encode_with_special_tokens(s).len())
             .sum()
     }
 }
 
-/// Splits `text` into slices of at most `max` bytes (or one char, if a single
-/// char is wider). Each cut lands just before the last space in the window
-/// that follows a non-whitespace char: cl100k starts a ` word` piece there
-/// anyway, so ordinary prose counts the same as unsplit. Other whitespace is
-/// not a safe cut (`.\n` is one piece). A window with no such space is cut
-/// hard, which only shifts the count by a token or two per slice.
-fn encode_slices(text: &str, max: usize) -> impl Iterator<Item = &str> {
+/// Splits `text` into slices of at most `max` bytes (or one char / one special
+/// token, if that is wider). Each cut lands just before the last space in the
+/// window that follows a non-whitespace char: cl100k starts a ` word` piece
+/// there anyway, so ordinary prose counts the same as unsplit. Other
+/// whitespace is not a safe cut (`.\n` is one piece). A window with no such
+/// space is cut hard, which shifts the count by a token or two per hard cut.
+/// A hard cut that would split one of `specials` moves to just before it (or
+/// just after, if it starts the slice), so every special token is still
+/// counted as exactly one token. Space cuts never split one: none contains a
+/// space.
+fn encode_slices<'a>(
+    text: &'a str,
+    max: usize,
+    specials: &'a [&'a str],
+) -> impl Iterator<Item = &'a str> + 'a {
     let mut rest = text;
     std::iter::from_fn(move || {
         if rest.is_empty() {
@@ -65,11 +79,37 @@ fn encode_slices(text: &str, max: usize) -> impl Iterator<Item = &str> {
                     .next_back()
                     .is_some_and(|c| !c.is_whitespace())
             })
-            .unwrap_or(window);
+            .unwrap_or_else(|| avoid_special_split(rest, window, specials));
         let (head, tail) = rest.split_at(cut);
         rest = tail;
         Some(head)
     })
+}
+
+/// Returns `cut`, or a nearby cut that does not fall strictly inside an
+/// occurrence of any of `specials` in `text`. `cut` must be a char boundary
+/// greater than zero; the result is too.
+fn avoid_special_split(text: &str, cut: usize, specials: &[&str]) -> usize {
+    for special in specials {
+        // Widen the probe outward to char boundaries; narrowing it could drop
+        // the special next to a multibyte char.
+        let mut lo = cut.saturating_sub(special.len() - 1);
+        while !text.is_char_boundary(lo) {
+            lo -= 1;
+        }
+        let mut hi = (cut + special.len() - 1).min(text.len());
+        while !text.is_char_boundary(hi) {
+            hi += 1;
+        }
+        if let Some(start) = text[lo..hi]
+            .match_indices(special)
+            .map(|(i, _)| lo + i)
+            .find(|&s| s < cut && s + special.len() > cut)
+        {
+            return if start > 0 { start } else { special.len() };
+        }
+    }
+    cut
 }
 
 pub struct HeuristicCounter;
@@ -124,11 +164,52 @@ mod tests {
     #[test]
     fn slices_cover_input_within_bound_on_char_boundaries() {
         let text = format!("{}é漢字 tail{}", "x".repeat(3000), " y".repeat(900));
-        let slices: Vec<&str> = encode_slices(&text, 7).collect();
+        let slices: Vec<&str> = encode_slices(&text, 7, &CL100K_SPECIAL_TOKENS).collect();
         assert_eq!(slices.concat(), text);
         assert!(slices.iter().all(|s| s.len() <= 7));
         // A window narrower than one char still makes progress.
-        assert_eq!(encode_slices("漢字", 1).collect::<Vec<_>>(), ["漢", "字"]);
+        assert_eq!(
+            encode_slices("漢字", 1, &CL100K_SPECIAL_TOKENS).collect::<Vec<_>>(),
+            ["漢", "字"]
+        );
+    }
+
+    /// Regression: a hard cut straddling `<|endoftext|>` used to encode it as
+    /// several ordinary tokens, and the error grew with every occurrence.
+    #[test]
+    fn hard_cuts_never_split_special_tokens() {
+        let c = TiktokenCounter::new().expect("cl100k_base loads");
+        let endoftext = c.bpe.encode_with_special_tokens(ENDOFTEXT);
+        assert_eq!(endoftext.len(), 1);
+        // Every offset puts some occurrence across a hard-cut boundary.
+        for pad in 0..ENDOFTEXT.len() {
+            let unit = format!("{}{ENDOFTEXT}", "x".repeat(MAX_ENCODE_BYTES - pad));
+            let text = unit.repeat(40);
+            let slices: Vec<&str> =
+                encode_slices(&text, MAX_ENCODE_BYTES, &CL100K_SPECIAL_TOKENS).collect();
+            assert_eq!(slices.concat(), text);
+            let whole: usize = slices.iter().map(|s| s.matches(ENDOFTEXT).count()).sum();
+            assert_eq!(whole, 40, "pad {pad}: a slice split {ENDOFTEXT}");
+            let special_ids: usize = slices
+                .iter()
+                .flat_map(|s| c.bpe.encode_with_special_tokens(s))
+                .filter(|&t| t == endoftext[0])
+                .count();
+            assert_eq!(special_ids, 40, "pad {pad}");
+        }
+        // A special token wider than the window still comes out whole.
+        let short = format!("{ENDOFTEXT}ab");
+        let tight: Vec<&str> = encode_slices(&short, 4, &CL100K_SPECIAL_TOKENS).collect();
+        assert_eq!(tight, [ENDOFTEXT, "ab"]);
+        // Multibyte chars around the special must not hide it from the probe.
+        // pad 13 puts the probe's low end inside `é`.
+        for pad in 0..=ENDOFTEXT.len() {
+            let text = format!("{}é{ENDOFTEXT}漢{}", "x".repeat(64 - pad), "y".repeat(64));
+            let slices: Vec<&str> = encode_slices(&text, 64, &CL100K_SPECIAL_TOKENS).collect();
+            assert_eq!(slices.concat(), text);
+            let whole: usize = slices.iter().map(|s| s.matches(ENDOFTEXT).count()).sum();
+            assert_eq!(whole, 1, "pad {pad}: a slice split {ENDOFTEXT}");
+        }
     }
 
     #[test]
