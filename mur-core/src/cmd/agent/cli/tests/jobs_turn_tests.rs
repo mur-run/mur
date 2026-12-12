@@ -619,8 +619,9 @@ async fn shutdown_with_no_jobs_is_instant() {
 /// behind. Counted at the signal itself, so it holds on every host and does
 /// not lean on timing (#2809). On Windows the one TERM is already a forced
 /// `taskkill /F /T`, so a job must see exactly that and nothing from `Drop`.
+/// On Unix the pre-#2809 sequence is unchanged, `Drop`'s backstop included.
 #[tokio::test]
-async fn quit_signals_each_job_once_and_drop_adds_nothing() {
+async fn quit_signals_each_job_once_on_windows_and_unix_is_unchanged() {
     // Distinct pids above any real `pid_max`, so each recorded signal names
     // its job and `shutdown`'s liveness poll sees both as already gone.
     const A: u32 = 4_100_001;
@@ -653,10 +654,16 @@ async fn quit_signals_each_job_once_and_drop_adds_nothing() {
     assert_eq!(during, expected, "shutdown's signals");
 
     drop(app);
+    let after_drop = if shell::TERM_IS_GRACEFUL {
+        // Unix: `Drop` stays armed and runs its own TERM+KILL pass.
+        vec![(A, term), (A, kill), (B, term), (B, kill)]
+    } else {
+        vec![]
+    };
     assert_eq!(
         shell::signal_probe::take(),
-        vec![],
-        "Drop re-signalled jobs that shutdown already handled"
+        after_drop,
+        "Drop's signals after shutdown"
     );
 }
 

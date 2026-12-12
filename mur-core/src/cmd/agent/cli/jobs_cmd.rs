@@ -85,10 +85,13 @@ pub(super) async fn shutdown(app: &mut App) {
                 tokio::time::sleep(SHUTDOWN_POLL).await;
             }
             app.jobs.kill_all_now();
+            // Unix keeps `Drop for Jobs` armed, unchanged by #2809: its
+            // TERM+KILL pass after this is a cheap `killpg` backstop.
+        } else {
+            // TERM was already a forced `taskkill /F /T`; `Drop` would only
+            // spawn another synchronous `taskkill` against a dead tree.
+            app.jobs.disarm();
         }
-        // Every group has been signalled; `Drop for Jobs` stays the backstop
-        // only for a panic that skips this function.
-        app.jobs.disarm();
     }
     match std::fs::remove_dir_all(spool_dir(app)) {
         Ok(()) => {}

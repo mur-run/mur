@@ -245,11 +245,12 @@ impl Jobs {
     }
 
     /// Record that quit's teardown already signalled every group, so `Drop`
-    /// does not repeat it. Where TERM is a synchronous `taskkill` (Windows)
-    /// that repeat is a process spawn against a dead tree (#2809).
+    /// does not repeat it. Only Windows quit calls this: there TERM is a
+    /// synchronous `taskkill` and the repeat is a process spawn against a
+    /// dead tree (#2809). Unix quit leaves `Drop`'s `killpg` backstop armed.
     ///
-    /// The trade: `signal_group` reports no failure on either platform, so
-    /// a `taskkill` that missed a live group is not retried here either.
+    /// The trade on Windows: `signal_group` reports no failure, so a
+    /// `taskkill` that missed a live group is not retried (#2822).
     /// Before #2809 the second `taskkill` was that retry, by accident.
     pub fn disarm(&mut self) {
         self.disarmed = true;
