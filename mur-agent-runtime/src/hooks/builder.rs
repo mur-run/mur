@@ -60,21 +60,53 @@ fn is_mcp_server_bin(command: &str) -> bool {
         .is_some_and(|name| bare(name) == bare(bin))
 }
 
-/// Would this agent's sandbox let its `bash` tool exec the `mur` CLI? Asks
-/// the same policy the kernel seal is built from, for the CLI path the
-/// runtime resolves (`exec_dirs::mur_cli`). A CLI that cannot be located
-/// (bare-name fallback) counts as not runnable under a restricted spawn
-/// mode: the cost of a wrong "no" is uncompressed output, of a wrong "yes"
-/// stranded output.
+/// Would this agent's `bash` tool actually run `mur retrieve`? The stub names
+/// the CLI by bare name, so the shell resolves it on the PATH the bash tool
+/// hands its child (`augmented_path`) — not wherever the runtime would find
+/// `mur` (`MUR_BIN`, beside the runtime). See [`mur_cli_runs_on`].
 fn mur_cli_runs(profile: &AgentProfile, agent_home: &Path) -> bool {
+    let path = crate::tools::bash::augmented_path(std::env::var("PATH").ok().as_deref());
+    mur_cli_runs_on(profile, agent_home, std::ffi::OsStr::new(&path))
+}
+
+/// `mur_cli_runs` against an explicit bash `PATH`. First the CLI must exist
+/// on that PATH; a missing one is no route under any spawn mode or sandbox
+/// backend. Then the sandbox must let the agent exec the resolved absolute
+/// path, asked of the same policy the kernel seal is built from. A wrong
+/// "no" costs uncompressed output; a wrong "yes" strands it.
+fn mur_cli_runs_on(profile: &AgentProfile, agent_home: &Path, bash_path: &std::ffi::OsStr) -> bool {
     use crate::sandbox::{SandboxPolicy, policy::ExecBackend};
+    let Some(cli) = find_mur_on(bash_path) else {
+        return false;
+    };
     if profile.entitlements.processes.spawn.mode == mur_common::agent::SpawnMode::Any {
         return true;
     }
-    let cli = crate::exec_dirs::mur_cli();
     let cli = std::fs::canonicalize(&cli).unwrap_or(cli);
     SandboxPolicy::from_entitlements(&profile.entitlements, agent_home)
         .may_exec(ExecBackend::current(), &cli)
+}
+
+/// The first `mur` executable on `path`, as a shell would pick it.
+fn find_mur_on(path: &std::ffi::OsStr) -> Option<std::path::PathBuf> {
+    const CLI: &str = if cfg!(windows) { "mur.exe" } else { "mur" };
+    std::env::split_paths(path)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join(CLI))
+        .find(|f| is_executable(f))
+}
+
+fn is_executable(f: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        f.metadata()
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        f.is_file()
+    }
 }
 
 /// Build the `HookChain` for `profile`.
@@ -172,8 +204,8 @@ pub fn build_chain(profile: &AgentProfile, agent_home: &Path, mur_home: &Path) -
 
 #[cfg(test)]
 mod retrieve_tests {
-    use super::agent_can_retrieve;
-    use mur_common::agent::{AgentProfile, McpServerEntry, ToolPolicy, ToolRule};
+    use super::{agent_can_retrieve, mur_cli_runs_on};
+    use mur_common::agent::{AgentProfile, McpServerEntry, SpawnMode, ToolPolicy, ToolRule};
 
     fn rule(pattern: &str, policy: ToolPolicy) -> ToolRule {
         serde_yaml_ng::from_str(&format!(
@@ -265,6 +297,52 @@ mod retrieve_tests {
             !agent_can_retrieve(&p, || true),
             "a lookalike script is not the server"
         );
+    }
+
+    /// The bash route resolves `mur` the way the shell will: by name on the
+    /// PATH bash is given. Nothing there means no route, even when the spawn
+    /// policy would exec anything.
+    #[test]
+    fn bash_has_no_route_when_mur_is_not_on_its_path() {
+        let mut p = AgentProfile::default_for_tests();
+        p.entitlements.processes.spawn.mode = SpawnMode::Any;
+        let empty = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        assert!(!mur_cli_runs_on(&p, home.path(), empty.path().as_os_str()));
+    }
+
+    /// A `mur` that exists somewhere (`MUR_BIN`, beside the runtime) but not
+    /// on bash's PATH is not reachable by `mur retrieve`; one on it is.
+    #[test]
+    fn bash_finds_mur_only_on_its_own_path() {
+        let mut p = AgentProfile::default_for_tests();
+        p.entitlements.processes.spawn.mode = SpawnMode::Any;
+        let home = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        fake_mur(elsewhere.path());
+        let _env = mur_common::test_env::EnvGuard::set([(
+            "MUR_BIN",
+            elsewhere.path().join("mur").as_os_str().to_owned(),
+        )]);
+        let on_path = tempfile::tempdir().unwrap();
+        assert!(!mur_cli_runs_on(
+            &p,
+            home.path(),
+            on_path.path().as_os_str()
+        ));
+        fake_mur(on_path.path());
+        assert!(mur_cli_runs_on(&p, home.path(), on_path.path().as_os_str()));
+    }
+
+    fn fake_mur(dir: &std::path::Path) {
+        let name = if cfg!(windows) { "mur.exe" } else { "mur" };
+        let f = dir.join(name);
+        std::fs::write(&f, b"").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
     }
 
     #[test]
