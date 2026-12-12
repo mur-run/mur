@@ -6,7 +6,8 @@
 //! removed, the run keeps going). It never returns success without a
 //! checkpoint on disk.
 
-use std::path::Path;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
@@ -135,6 +136,25 @@ pub fn pause_fleet(mur_home: &Path, name: &str, progress: &mut dyn FnMut(&str)) 
     }
 }
 
+/// Atomically write the pause sentinel naming `run_id`. Each writer gets its
+/// own uniquely named temp file in the fleet dir, so two concurrent `pause`
+/// calls cannot interleave their bytes or race each other's rename (#2828).
+fn write_pause_sentinel(mur_home: &Path, name: &str, run_id: &str) -> Result<PathBuf> {
+    let sentinel = control::paused_path(mur_home, name);
+    let dir = sentinel
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("pause sentinel has no parent dir"))?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    write!(
+        tmp,
+        "run_id: {run_id}\nrequested_at: {}\n",
+        chrono::Utc::now().to_rfc3339()
+    )?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(&sentinel).map_err(|e| e.error)?;
+    Ok(sentinel)
+}
+
 fn request_pause(
     mur_home: &Path,
     name: &str,
@@ -142,14 +162,7 @@ fn request_pause(
     progress: &mut dyn FnMut(&str),
 ) -> Result<String> {
     checkpoint::clear_pause_refusal(mur_home, name, run_id);
-    let sentinel = control::paused_path(mur_home, name);
-    let body = format!(
-        "run_id: {run_id}\nrequested_at: {}\n",
-        chrono::Utc::now().to_rfc3339()
-    );
-    let tmp = sentinel.with_extension("tmp");
-    std::fs::write(&tmp, body)?;
-    std::fs::rename(&tmp, &sentinel)?;
+    let sentinel = write_pause_sentinel(mur_home, name, run_id)?;
     progress(&format!("Pausing fleet '{name}' (run {run_id})…"));
 
     let deadline = Instant::now() + PAUSE_WAIT;
@@ -465,5 +478,36 @@ mod tests {
     fn pause_unknown_fleet_errors() {
         let home = tempfile::tempdir().unwrap();
         assert!(cmd_fleet_pause(home.path(), "nope").is_err());
+    }
+
+    #[test]
+    fn concurrent_pause_sentinel_writes_never_tear_or_fail() {
+        // #2828: a fixed `<sentinel>.tmp` let two writers share one temp file,
+        // tearing the body or failing the loser's rename with ENOENT.
+        let home = tempfile::tempdir().unwrap();
+        save_dev(home.path());
+        let ids: Vec<String> = (0..16).map(|i| format!("run-{i}")).collect();
+        let barrier = std::sync::Barrier::new(ids.len());
+        std::thread::scope(|s| {
+            for id in &ids {
+                let (home, barrier) = (home.path(), &barrier);
+                s.spawn(move || {
+                    barrier.wait();
+                    for _ in 0..20 {
+                        write_pause_sentinel(home, "dev", id).expect("write must not fail");
+                    }
+                });
+            }
+        });
+        let got = control::paused_run_id(home.path(), "dev").expect("sentinel parses");
+        assert!(ids.contains(&got), "torn run_id: {got:?}");
+        let dir = store::fleet_dir(home.path(), "dev");
+        let strays: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(".tmp") || n.ends_with(".tmp"))
+            .collect();
+        assert!(strays.is_empty(), "temp files left behind: {strays:?}");
     }
 }
