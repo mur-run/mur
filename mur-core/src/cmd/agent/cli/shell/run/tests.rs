@@ -363,3 +363,35 @@ async fn run_mirrors_every_chunk_into_the_spool() {
     let text = std::fs::read_to_string(path).unwrap();
     assert!(text.contains("one") && text.contains("two"), "{text}");
 }
+
+/// Only exit 0 is trusted; every other `taskkill` outcome counts as gone
+/// only when `tasklist` definitely no longer lists the pid (#2826).
+#[test]
+fn taskkill_trusts_exit_zero_and_otherwise_asks_whether_the_pid_is_listed() {
+    let never = || -> Option<bool> { panic!("exit 0 needs no second look") };
+    assert!(taskkill_outcome(Some(0), never));
+    // 128 ("not found") and 1 (e.g. access denied) alike: the listing decides.
+    for code in [Some(128), Some(1), Some(255), None] {
+        assert!(taskkill_outcome(code, || Some(false)), "{code:?}: gone");
+        assert!(
+            !taskkill_outcome(code, || Some(true)),
+            "{code:?}: still listed"
+        );
+        assert!(
+            !taskkill_outcome(code, || None),
+            "{code:?}: unsure keeps retry"
+        );
+    }
+}
+
+#[test]
+fn tasklist_lists_matches_the_pid_field_only() {
+    let row = "\"ping.exe\",\"1234\",\"Console\",\"1\",\"4,560 K\"\r\n";
+    assert!(tasklist_lists(row, 1234));
+    assert!(!tasklist_lists(row, 123), "no prefix match");
+    assert!(!tasklist_lists(row, 1), "session number is not the pid");
+    // The empty-result line is localised; it never parses as a row.
+    let none = "INFO: No tasks are running which match the specified criteria.\r\n";
+    assert!(!tasklist_lists(none, 1234));
+    assert!(!tasklist_lists("", 1234));
+}

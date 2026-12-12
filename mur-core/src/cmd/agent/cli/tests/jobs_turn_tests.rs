@@ -693,6 +693,48 @@ async fn drop_still_kills_when_shutdown_never_ran_or_a_job_came_after() {
     );
 }
 
+/// A delivery that reports failure may leave a live group, so `shutdown`
+/// must not disarm: `Drop` stays the retry (#2822). Two jobs on distinct
+/// pids, one delivery failing — the first job's, the second's, or only a
+/// KILL escalation — and the whole sequence is pinned: `shutdown` still
+/// reaches every job, and `Drop` then retries every job with the right
+/// signals. (Unix never disarms, so its `Drop` pass is the same either way.)
+#[tokio::test]
+async fn a_failed_signal_keeps_drop_armed_to_retry() {
+    const A: u32 = 4_100_011;
+    const B: u32 = 4_100_012;
+    let (t, k) = (shell::SIGTERM_NUM, shell::SIGKILL_NUM);
+    let mut failures = vec![(A, t), (B, t)];
+    if shell::TERM_IS_GRACEFUL {
+        failures.push((A, k));
+    }
+    for fail in failures {
+        let mut app = App::test_fixture_unpersisted();
+        start_job_with_pid(&mut app, "a", A);
+        start_job_with_pid(&mut app, "b", B);
+        app.jobs.set_signal(shell::signal_probe::record);
+        shell::signal_probe::take();
+        shell::signal_probe::fail_on(fail.0, fail.1);
+
+        jobs_cmd::shutdown(&mut app).await;
+        let during = if shell::TERM_IS_GRACEFUL {
+            vec![(A, t), (B, t), (A, t), (A, k), (B, t), (B, k)]
+        } else {
+            vec![(A, t), (B, t)]
+        };
+        assert_eq!(shell::signal_probe::take(), during, "shutdown, {fail:?}");
+
+        drop(app);
+        let retry = if shell::TERM_IS_GRACEFUL {
+            vec![(A, t), (A, k), (B, t), (B, k)]
+        } else {
+            vec![(A, t), (B, t)]
+        };
+        assert_eq!(shell::signal_probe::take(), retry, "Drop retried, {fail:?}");
+        shell::signal_probe::clear_fails();
+    }
+}
+
 /// How many times `shutdown` runs the forced kill on one job: only the
 /// `signal_all` TERM, which is already `taskkill /F /T` (#2809).
 #[cfg(windows)]
