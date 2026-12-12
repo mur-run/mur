@@ -174,6 +174,24 @@ mod tests {
         );
     }
 
+    #[test]
+    fn edge_inputs_count_and_slice_sanely() {
+        let c = TiktokenCounter::new().expect("cl100k_base loads");
+        assert_eq!(c.count(""), 0);
+        assert_eq!(encode_slices("", 8, &CL100K_SPECIAL_TOKENS).count(), 0);
+        // max == 0 degrades to one char per slice instead of looping.
+        assert_eq!(
+            encode_slices("a漢", 0, &CL100K_SPECIAL_TOKENS).collect::<Vec<_>>(),
+            ["a", "漢"]
+        );
+        // Four-byte chars never split mid-codepoint.
+        let emoji = "🐦".repeat(300);
+        let slices: Vec<&str> = encode_slices(&emoji, 6, &CL100K_SPECIAL_TOKENS).collect();
+        assert_eq!(slices.concat(), emoji);
+        assert!(slices.iter().all(|s| s.len() == 4));
+        assert!(c.count(&emoji) > 0);
+    }
+
     /// Regression: a hard cut straddling `<|endoftext|>` used to encode it as
     /// several ordinary tokens, and the error grew with every occurrence.
     #[test]
