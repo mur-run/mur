@@ -11,6 +11,7 @@ use tokio_util::sync::CancellationToken;
 
 use mur_compress::{CompressConfig, CompressEngine};
 
+use crate::hooks::builder::RetrieveRoutes;
 use crate::hooks::{Hook, HookCtx, HookError, PostToolUsePatch, ToolCall, ToolResult};
 
 /// Tools whose output must never be offloaded to a hash placeholder — the
@@ -45,11 +46,41 @@ pub struct CompressHook {
     dir: PathBuf,
     /// Loaded compression config (carries the `auto` gates).
     cfg: CompressConfig,
+    /// How the agent opens an offload. `None` (the default) trusts the
+    /// caller: [`super::builder::build_chain`] only wires the hook for an
+    /// agent with a route.
+    routes: Option<RetrieveRoutes>,
 }
 
 impl CompressHook {
     pub fn new(dir: PathBuf, cfg: CompressConfig) -> Self {
-        Self { dir, cfg }
+        Self {
+            dir,
+            cfg,
+            routes: None,
+        }
+    }
+
+    /// Offload only when this turn can open the offload again.
+    pub fn with_routes(mut self, routes: RetrieveRoutes) -> Self {
+        self.routes = Some(routes);
+        self
+    }
+
+    /// Can the model reach the stub's retrieval route from this turn? An MCP
+    /// route always can. The bash route resolves `mur` against bash's cwd
+    /// (relative PATH components), so it is asked for the turn's cwd; with
+    /// none known it is not trusted.
+    fn turn_can_retrieve(&self, ctx: &HookCtx) -> bool {
+        let Some(routes) = &self.routes else {
+            return true;
+        };
+        routes.mcp
+            || routes
+                .bash
+                .as_ref()
+                .zip(ctx.cwd.as_deref())
+                .is_some_and(|(bash, cwd)| bash.runs_from(cwd))
     }
 }
 
@@ -57,12 +88,16 @@ impl CompressHook {
 impl Hook for CompressHook {
     async fn post_tool_use(
         &self,
-        _ctx: &HookCtx,
+        ctx: &HookCtx,
         call: &ToolCall,
         result: &ToolResult,
         _tok: &CancellationToken,
     ) -> Result<PostToolUsePatch, HookError> {
-        if !self.cfg.auto.enabled || !self.cfg.auto.agent_runtime || is_exempt(&call.tool_name) {
+        if !self.cfg.auto.enabled
+            || !self.cfg.auto.agent_runtime
+            || is_exempt(&call.tool_name)
+            || !self.turn_can_retrieve(ctx)
+        {
             return Ok(PostToolUsePatch::default());
         }
         // Per-call engine (cheap; mirrors the CLI/MCP per-call pattern and keeps
@@ -182,5 +217,44 @@ mod tests {
             patch.replace_output.is_none(),
             "re-compressing a retrieval is a loop"
         );
+    }
+
+    /// The bash route is asked per turn: the same hook offloads in a cwd
+    /// where bash finds `mur` and passes output through where it does not.
+    #[tokio::test]
+    async fn the_bash_route_is_judged_in_the_turns_cwd() {
+        use crate::hooks::mur_route::MurCliRoute;
+        let mut p = mur_common::agent::AgentProfile::default_for_tests();
+        p.entitlements.processes.spawn.mode = mur_common::agent::SpawnMode::Any;
+        let home = tempfile::tempdir().unwrap();
+        let with_mur = tempfile::tempdir().unwrap();
+        let without = tempfile::tempdir().unwrap();
+        let f = with_mur.path().join(crate::hooks::mur_route::CLI);
+        std::fs::write(&f, b"").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let bash = MurCliRoute::new(&p, home.path(), std::ffi::OsStr::new(".")).unwrap();
+        let (_dir, h) = hook();
+        let h = h.with_routes(RetrieveRoutes {
+            mcp: false,
+            bash: Some(bash),
+        });
+        let mut ctx = HookCtx::for_test_with_home(PathBuf::new(), 0);
+        let tok = CancellationToken::new();
+        for (cwd, offloads) in [
+            (Some(with_mur.path()), true),
+            (Some(without.path()), false),
+            (None, false),
+        ] {
+            ctx.cwd = cwd.map(PathBuf::from);
+            let patch = h
+                .post_tool_use(&ctx, &call("bash"), &result(), &tok)
+                .await
+                .unwrap();
+            assert_eq!(patch.replace_output.is_some(), offloads, "{cwd:?}");
+        }
     }
 }

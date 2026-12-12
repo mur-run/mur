@@ -145,6 +145,7 @@ pub(crate) async fn prepare_runtime(
         turn_flags: Vec::new(),
         entitlements: profile.inner.entitlements.clone(),
         mcp_server_binaries,
+        cwd: None,
     };
     let hook_cancel = CancellationToken::new();
     hook_chain

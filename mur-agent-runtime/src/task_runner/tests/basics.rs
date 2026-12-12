@@ -107,7 +107,7 @@ async fn post_tool_use_hooks_receive_the_measured_duration() {
     ];
 
     runner
-        .apply_post_tool_use(&calls, &mut results, &[42, 7])
+        .apply_post_tool_use("t1", &calls, &mut results, &[42, 7])
         .await;
 
     assert_eq!(
@@ -155,7 +155,7 @@ async fn apply_post_tool_use_rewrites_oversized_output() {
         },
     ];
     runner
-        .apply_post_tool_use(&calls, &mut results, &[7, 9])
+        .apply_post_tool_use("t1", &calls, &mut results, &[7, 9])
         .await;
     assert_eq!(
         results[0].content, "OFFLOADED",

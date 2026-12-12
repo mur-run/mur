@@ -20,6 +20,7 @@ pub mod builder;
 pub mod companion_voice;
 pub mod compress;
 pub mod ledger;
+pub mod mur_route;
 pub mod telemetry;
 pub mod voice_input;
 

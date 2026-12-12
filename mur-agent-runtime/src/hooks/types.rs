@@ -47,6 +47,10 @@ pub struct HookCtx {
     /// first whitespace-separated token. Read by `B0SafetyHook::on_startup`
     /// (rule 11) to verify code signatures on macOS/Windows.
     pub mcp_server_binaries: Vec<PathBuf>,
+    /// The `bash` tool's working directory for this turn (`SessionCwd`).
+    /// Set per tool batch by `TaskRunner::apply_post_tool_use`; `None` when
+    /// no session cwd is wired.
+    pub cwd: Option<PathBuf>,
 }
 
 impl HookCtx {
@@ -87,6 +91,7 @@ impl HookCtx {
             turn_flags: Vec::new(),
             entitlements: test_default_entitlements(),
             mcp_server_binaries: Vec::new(),
+            cwd: None,
         }
     }
 
@@ -104,6 +109,7 @@ impl HookCtx {
             turn_flags,
             entitlements: test_default_entitlements(),
             mcp_server_binaries: Vec::new(),
+            cwd: None,
         }
     }
 

@@ -610,7 +610,7 @@ impl TaskRunner {
             // CompressHook offloads oversized output (size-gated) and B0 rule 8
             // redacts PII. Patches are content-deterministic, so the doom-loop
             // fingerprint below stays stable.
-            self.apply_post_tool_use(&resp.tool_calls, &mut results, &durations_ms)
+            self.apply_post_tool_use(task_id, &resp.tool_calls, &mut results, &durations_ms)
                 .await;
             // What the model will actually read — counted AFTER the hooks, so
             // a compressed result reports the size of the note, not the blob.
