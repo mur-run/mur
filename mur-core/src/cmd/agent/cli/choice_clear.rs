@@ -192,7 +192,7 @@ pub(super) fn apply(app: &mut App, half: Half, plan: Plan, sent: Option<Sent>) {
             "won't clear: the running agent hasn't confirmed per-window effort since it started, so this might clear EVERY window's effort and the profile's until restart — run `/effort <level>` once to re-check, or {restart}"
         )),
         (Plan::Dial, Some(Sent::Held(r))) if !is_session_scoped(&r) => match half {
-            Half::Model => app.push_system(format!(
+            Half::Model => app.push_error(format!(
                 "couldn't clear: the running agent predates per-window switching — {restart}"
             )),
             Half::Effort => app.push_error(format!(
@@ -207,9 +207,9 @@ pub(super) fn apply(app: &mut App, half: Half, plan: Plan, sent: Option<Sent>) {
             format!("couldn't clear: the running agent predates `/{cmd} --clear` ({e}) — {restart}"),
         ),
         (Plan::Dial, Some(Sent::Failed(e))) => {
-            app.push_system(format!("couldn't clear this window's {cmd} ({e})"))
+            app.push_error(format!("couldn't clear this window's {cmd} ({e})"))
         }
-        (Plan::Dial, None) => app.push_system(format!("couldn't clear this window's {cmd}")),
+        (Plan::Dial, None) => app.push_error(format!("couldn't clear this window's {cmd}")),
         (Plan::LocalOnly | Plan::Dial, _) => {
             let def = match half {
                 Half::Model => {
