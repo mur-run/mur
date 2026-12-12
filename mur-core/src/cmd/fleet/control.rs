@@ -62,60 +62,106 @@ pub fn stop_signal(mur_home: &Path, name: &str) -> crate::executor::dag::StopSig
     std::sync::Arc::new(move || is_stopped(&home, &name))
 }
 
-/// File name of the cancel sentinel, beside `.stopped` / `.paused`.
-pub const CANCELED_FILE: &str = ".canceled";
+/// Directory of the cancel sentinels, beside `.stopped` / `.paused`.
+pub const CANCELED_DIR: &str = ".canceled";
 
-/// Sentinel naming the one job an operator asked to cancel while it runs.
-/// Operator-written only, like [`paused_path`]. Unlike `.stopped` it ends a
-/// job, not the fleet: the loop goes on to the next one.
-pub fn canceled_path(mur_home: &Path, name: &str) -> PathBuf {
-    store::fleet_dir(mur_home, name).join(CANCELED_FILE)
+/// Where the per-job cancel sentinels live: `fleets/<name>/.canceled/`.
+/// Operator-written only, like [`paused_path`]. Unlike `.stopped` a sentinel
+/// ends a job, not the fleet: the loop goes on to the next one.
+pub fn canceled_dir(mur_home: &Path, name: &str) -> PathBuf {
+    store::fleet_dir(mur_home, name).join(CANCELED_DIR)
 }
 
-/// The job id the cancel sentinel targets, if the sentinel exists and parses.
-/// The id must be a single path segment, the same filter as [`paused_run_id`].
-pub fn canceled_job_id(mur_home: &Path, name: &str) -> Option<String> {
-    let text = std::fs::read_to_string(canceled_path(mur_home, name)).ok()?;
-    text.lines()
-        .find_map(|l| l.strip_prefix("job_id:"))
-        .map(|v| v.trim().to_string())
-        .filter(|v| mur_common::paths::is_single_segment(v))
+/// The sentinel asking to cancel `job_id`. The file NAME is the request, one
+/// file per job, so clearing one job's request can never touch another's
+/// (running-job cancel design §1, revision 3). Callers check `job_id` with
+/// `is_single_segment` before joining it.
+pub fn canceled_path(mur_home: &Path, name: &str, job_id: &str) -> PathBuf {
+    canceled_dir(mur_home, name).join(job_id)
 }
 
-/// Does the cancel sentinel name `job_id`? A sentinel for another job (a stale
-/// one) never cancels this one.
+/// Is there a cancel request for `job_id`? One `stat`, no read or parse. An id
+/// that is not a single path segment never matches.
 pub fn is_cancel_for(mur_home: &Path, name: &str, job_id: &str) -> bool {
-    canceled_job_id(mur_home, name).is_some_and(|id| id == job_id)
+    mur_common::paths::is_single_segment(job_id)
+        && canceled_path(mur_home, name, job_id)
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file())
 }
 
-/// Ask the running loop to cancel `job_id`: temp file + rename, so a reader
-/// never sees half a sentinel. One cancel is pending at a time; a second
-/// request replaces the first.
+/// Ask the running loop to cancel `job_id`. Written through a uniquely named
+/// temp file and persisted, so a reader never sees half a sentinel and two
+/// concurrent requests never share a temp file. Idempotent.
 // Called by `mur fleet cancel` (wired in a later PR of the cancel series).
 #[allow(dead_code)]
 pub fn request_cancel(mur_home: &Path, name: &str, job_id: &str) -> Result<()> {
+    use std::io::Write;
     anyhow::ensure!(
         mur_common::paths::is_single_segment(job_id),
         "job id '{job_id}' is not a single path segment"
     );
-    let sentinel = canceled_path(mur_home, name);
-    let body = format!(
-        "job_id: {job_id}\nrequested_at: {}\n",
-        chrono::Utc::now().to_rfc3339()
-    );
-    let tmp = sentinel.with_extension("tmp");
-    std::fs::write(&tmp, body)?;
-    std::fs::rename(&tmp, &sentinel)?;
+    let dir = canceled_dir(mur_home, name);
+    std::fs::create_dir_all(&dir)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
+    writeln!(tmp, "requested_at: {}", chrono::Utc::now().to_rfc3339())?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(canceled_path(mur_home, name, job_id))
+        .map_err(|e| e.error)?;
     Ok(())
 }
 
-/// Remove the cancel sentinel, but only when it names `job_id`: a request for
-/// a later job must survive this job's cleanup. Returns whether it removed one.
-// Called by the loop's claim-time sweep (wired in a later PR of the cancel series).
+/// Remove the cancel request for `job_id`, and only that one. `Ok(false)` when
+/// there was none: the CLI's "finished first" path and the loop may both clear
+/// it. Any other error is returned.
+// Called by the loop after the executor returns (wired in a later PR).
 #[allow(dead_code)]
-pub fn clear_cancel_if(mur_home: &Path, name: &str, job_id: &str) -> bool {
-    is_cancel_for(mur_home, name, job_id)
-        && std::fs::remove_file(canceled_path(mur_home, name)).is_ok()
+pub fn clear_cancel(mur_home: &Path, name: &str, job_id: &str) -> Result<bool> {
+    if !mur_common::paths::is_single_segment(job_id) {
+        return Ok(false);
+    }
+    remove_if_present(&canceled_path(mur_home, name, job_id))
+}
+
+/// Remove every cancel request except `keep`'s. Called when the loop claims a
+/// job: any other request names a job that is no longer running. Deletes only
+/// names it listed, so a request written during the sweep survives, and skips
+/// entries that are not single-segment regular files (an in-flight temp file
+/// is named `.tmp…` and is skipped). Returns how many it removed.
+// Called by the loop's claim-time sweep (wired in a later PR).
+#[allow(dead_code)]
+pub fn clear_stale_cancels(mur_home: &Path, name: &str, keep: Option<&str>) -> Result<usize> {
+    let entries = match std::fs::read_dir(canceled_dir(mur_home, name)) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e.into()),
+    };
+    let mut removed = 0;
+    for entry in entries {
+        let entry = entry?;
+        let file_name = entry.file_name();
+        let Some(id) = file_name.to_str() else {
+            continue;
+        };
+        if !mur_common::paths::is_single_segment(id)
+            || keep == Some(id)
+            || !entry.file_type().is_ok_and(|t| t.is_file())
+        {
+            continue;
+        }
+        if remove_if_present(&entry.path())? {
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
+/// `remove_file`, with an already-absent file reported as `Ok(false)`.
+fn remove_if_present(path: &Path) -> Result<bool> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// Did a cancel for the scoped job ever fire? Set by the signal the first
@@ -339,44 +385,109 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path();
         save_dev(home);
-        assert_eq!(canceled_job_id(home, "dev"), None);
+        assert!(!is_cancel_for(home, "dev", "job-1"));
         request_cancel(home, "dev", "job-1").unwrap();
-        assert_eq!(canceled_job_id(home, "dev").as_deref(), Some("job-1"));
         assert!(is_cancel_for(home, "dev", "job-1"));
         assert!(!is_cancel_for(home, "dev", "job-2"));
-        // A second request replaces the first; no temp file is left behind.
+        // Idempotent, and a second job's request does not replace the first.
+        request_cancel(home, "dev", "job-1").unwrap();
         request_cancel(home, "dev", "job-2").unwrap();
-        assert_eq!(canceled_job_id(home, "dev").as_deref(), Some("job-2"));
-        assert!(!canceled_path(home, "dev").with_extension("tmp").exists());
+        assert!(is_cancel_for(home, "dev", "job-1"));
+        assert!(is_cancel_for(home, "dev", "job-2"));
+        assert_eq!(
+            sentinel_names(home),
+            ["job-1", "job-2"],
+            "no temp file left"
+        );
+    }
+
+    fn sentinel_names(home: &Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(canceled_dir(home, "dev"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        v.sort();
+        v
     }
 
     #[test]
-    fn a_cancel_sentinel_naming_a_path_is_not_a_job_id() {
+    fn a_job_id_naming_a_path_is_never_a_request() {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path();
         save_dev(home);
-        for bad in ["../x", "a/b", ".."] {
-            std::fs::write(canceled_path(home, "dev"), format!("job_id: {bad}\n")).unwrap();
-            assert_eq!(canceled_job_id(home, "dev"), None, "{bad}");
+        for bad in ["../x", "a/b", "..", ""] {
+            assert!(request_cancel(home, "dev", bad).is_err(), "{bad}");
+            assert!(!is_cancel_for(home, "dev", bad), "{bad}");
+            assert!(!clear_cancel(home, "dev", bad).unwrap(), "{bad}");
         }
-        assert!(request_cancel(home, "dev", "../x").is_err());
     }
 
     #[test]
-    fn clear_cancel_if_removes_only_a_sentinel_naming_that_job() {
+    fn clear_cancel_removes_only_that_jobs_request() {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path();
         save_dev(home);
         request_cancel(home, "dev", "job-2").unwrap();
         // A request for a later job survives the earlier job's cleanup.
-        assert!(!clear_cancel_if(home, "dev", "job-1"));
-        assert!(canceled_path(home, "dev").exists());
-        assert!(clear_cancel_if(home, "dev", "job-2"));
-        assert!(!canceled_path(home, "dev").exists());
+        assert!(!clear_cancel(home, "dev", "job-1").unwrap());
+        assert!(is_cancel_for(home, "dev", "job-2"));
+        assert!(clear_cancel(home, "dev", "job-2").unwrap());
+        assert!(!is_cancel_for(home, "dev", "job-2"));
         assert!(
-            !clear_cancel_if(home, "dev", "job-2"),
-            "idempotent on absent"
+            !clear_cancel(home, "dev", "job-2").unwrap(),
+            "absent is Ok(false), not an error"
         );
+    }
+
+    /// The order review of #2821 found losing a request in the single-file
+    /// form: J1's request is stale, the loop claims J2, the operator asks to
+    /// cancel J2, then the claim-time sweep runs.
+    #[test]
+    fn the_claim_time_sweep_never_loses_a_request_for_the_claimed_job() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        save_dev(home);
+        request_cancel(home, "dev", "job-1").unwrap();
+        request_cancel(home, "dev", "job-2").unwrap();
+        assert_eq!(clear_stale_cancels(home, "dev", Some("job-2")).unwrap(), 1);
+        assert!(!is_cancel_for(home, "dev", "job-1"));
+        assert!(is_cancel_for(home, "dev", "job-2"));
+        // No directory yet is not an error.
+        let fresh = tempfile::tempdir().unwrap();
+        save_dev(fresh.path());
+        assert_eq!(clear_stale_cancels(fresh.path(), "dev", None).unwrap(), 0);
+    }
+
+    #[test]
+    fn the_sweep_skips_entries_that_are_not_requests() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        save_dev(home);
+        request_cancel(home, "dev", "job-1").unwrap();
+        let dir = canceled_dir(home, "dev");
+        std::fs::write(dir.join(".tmpAbC123"), "in flight").unwrap();
+        std::fs::write(dir.join("not.a.segment"), "x").unwrap();
+        std::fs::create_dir(dir.join("job-dir")).unwrap();
+        assert_eq!(clear_stale_cancels(home, "dev", None).unwrap(), 1);
+        assert_eq!(
+            sentinel_names(home),
+            [".tmpAbC123", "job-dir", "not.a.segment"]
+        );
+    }
+
+    #[test]
+    fn concurrent_requests_for_distinct_jobs_all_land() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().to_path_buf();
+        save_dev(&home);
+        let ids: Vec<String> = (0..16).map(|i| format!("job-{i:02}")).collect();
+        std::thread::scope(|s| {
+            for id in &ids {
+                let home = &home;
+                s.spawn(move || request_cancel(home, "dev", id).unwrap());
+            }
+        });
+        assert_eq!(sentinel_names(&home), ids, "every request, no temp file");
     }
 
     #[test]
@@ -415,7 +526,7 @@ mod tests {
         assert_eq!(sig(), None);
         request_cancel(home, "dev", "job-1").unwrap();
         assert_eq!(sig(), Some(HaltReason::Cancel));
-        std::fs::remove_file(canceled_path(home, "dev")).unwrap();
+        std::fs::remove_file(canceled_path(home, "dev", "job-1")).unwrap();
         assert_eq!(sig(), Some(HaltReason::Cancel), "one outcome, one answer");
         assert!(latch.is_set());
     }
