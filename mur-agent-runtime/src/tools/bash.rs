@@ -294,7 +294,7 @@ Call `bash_wait` to wait longer, `bash_kill` to stop it. Pass `timeout_secs: 0` 
         // The child is spawned with a cleared env; this allowlist is all it
         // inherits from the runtime (see `bash_env`).
         let mut env =
-            super::bash_env::base_env(augmented_path(std::env::var("PATH").ok().as_deref()));
+            super::bash_env::base_env(super::bash_env::child_path(self.secrets.as_deref()));
         env.extend(super::bash_env::ssh_child_env(self.ssh.as_ref()));
         // Turn track: exec-granted CARGO_TARGET_DIR (+ warm clone). Before the vault so a user secret wins.
         let (target, warm_note) = super::bash_track::prepare_current_turn(

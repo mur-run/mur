@@ -1,5 +1,6 @@
 use super::*;
 use mur_common::agent::{AgentProfile, SpawnMode};
+use std::ffi::OsString;
 
 fn fake_mur(dir: &Path) -> PathBuf {
     std::fs::create_dir_all(dir).unwrap();
@@ -48,7 +49,7 @@ fn bash_finds_mur_only_on_its_own_path() {
     assert!(MurCliRoute::new(&p, home.path(), on_path.path().as_os_str()).is_none());
     fake_mur(on_path.path());
     let route = MurCliRoute::new(&p, home.path(), on_path.path().as_os_str()).unwrap();
-    assert!(route.runs_from(home.path()));
+    assert!(route.runs_from(home.path(), on_path.path().as_os_str()));
 }
 
 /// Reviewer finding on #2818: with `PATH=.:/allowed/bin`, bash runs `./mur`
@@ -73,12 +74,12 @@ fn a_relative_component_shadows_a_later_absolute_one() {
     route.backend = Some(ExecBackend::Seatbelt);
 
     assert!(
-        route.runs_from(cwd.path()),
+        route.runs_from(cwd.path(), &path),
         "no ./mur: the allowed one runs"
     );
     fake_mur(cwd.path());
     assert!(
-        !route.runs_from(cwd.path()),
+        !route.runs_from(cwd.path(), &path),
         "./mur shadows the allowed one and the sandbox refuses it"
     );
 }
@@ -94,7 +95,10 @@ fn empty_and_relative_components_resolve_against_the_cwd() {
         joined(&[OsStr::new("tools/bin")]),
     ] {
         let route = MurCliRoute::new(&p, home.path(), &path).expect("cwd-dependent");
-        assert!(!route.runs_from(cwd.path()), "{path:?}: nothing there yet");
+        assert!(
+            !route.runs_from(cwd.path(), &path),
+            "{path:?}: nothing there yet"
+        );
     }
     fake_mur(cwd.path());
     fake_mur(&cwd.path().join("tools/bin"));
@@ -103,6 +107,23 @@ fn empty_and_relative_components_resolve_against_the_cwd() {
         joined(&[OsStr::new("tools/bin")]),
     ] {
         let route = MurCliRoute::new(&p, home.path(), &path).unwrap();
-        assert!(route.runs_from(cwd.path()), "{path:?}");
+        assert!(route.runs_from(cwd.path(), &path), "{path:?}");
     }
+}
+
+/// Reviewer finding on #2818: a vault `PATH` reaches bash's child after the
+/// base layer, so the route must judge that PATH, not the runtime's. One
+/// route, built while the startup PATH holds no `mur`, answers by whichever
+/// PATH it is asked with.
+#[test]
+fn the_route_judges_the_path_it_is_asked_with() {
+    let p = any_spawn();
+    let home = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let with_mur = tempfile::tempdir().unwrap();
+    fake_mur(with_mur.path());
+    let without = tempfile::tempdir().unwrap();
+    let route = MurCliRoute::new(&p, home.path(), OsStr::new(".")).unwrap();
+    assert!(route.runs_from(cwd.path(), with_mur.path().as_os_str()));
+    assert!(!route.runs_from(cwd.path(), without.path().as_os_str()));
 }

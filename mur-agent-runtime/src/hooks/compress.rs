@@ -5,6 +5,7 @@
 //! the agent. The patch is consumed by `TaskRunner::apply_post_tool_use` in the
 //! agentic loop (same path as B0 rule 8), so the end-to-end offload is now effective.
 
+use std::ffi::OsStr;
 use std::path::PathBuf;
 
 use tokio_util::sync::CancellationToken;
@@ -69,8 +70,9 @@ impl CompressHook {
 
     /// Can the model reach the stub's retrieval route from this turn? An MCP
     /// route always can. The bash route resolves `mur` against bash's cwd
-    /// (relative PATH components), so it is asked for the turn's cwd; with
-    /// none known it is not trusted.
+    /// (relative PATH components) on the PATH bash's child really gets, so it
+    /// is asked for this batch's cwd and PATH; with either unknown it is not
+    /// trusted.
     fn turn_can_retrieve(&self, ctx: &HookCtx) -> bool {
         let Some(routes) = &self.routes else {
             return true;
@@ -79,8 +81,8 @@ impl CompressHook {
             || routes
                 .bash
                 .as_ref()
-                .zip(ctx.cwd.as_deref())
-                .is_some_and(|(bash, cwd)| bash.runs_from(cwd))
+                .zip(ctx.cwd.as_deref().zip(ctx.bash_path.as_deref()))
+                .is_some_and(|(bash, (cwd, path))| bash.runs_from(cwd, OsStr::new(path)))
     }
 }
 
@@ -219,8 +221,9 @@ mod tests {
         );
     }
 
-    /// The bash route is asked per turn: the same hook offloads in a cwd
-    /// where bash finds `mur` and passes output through where it does not.
+    /// The bash route is asked per batch: the same hook offloads where bash
+    /// finds `mur` — in that cwd, on that PATH — and passes output through
+    /// where it does not, or where either is unknown.
     #[tokio::test]
     async fn the_bash_route_is_judged_in_the_turns_cwd() {
         use crate::hooks::mur_route::MurCliRoute;
@@ -244,17 +247,24 @@ mod tests {
         });
         let mut ctx = HookCtx::for_test_with_home(PathBuf::new(), 0);
         let tok = CancellationToken::new();
-        for (cwd, offloads) in [
-            (Some(with_mur.path()), true),
-            (Some(without.path()), false),
-            (None, false),
+        let dot = Some(".".to_owned());
+        let elsewhere = Some(without.path().to_string_lossy().into_owned());
+        // (cwd, bash's PATH this batch, offloads?)
+        for (cwd, path, offloads) in [
+            (Some(with_mur.path()), &dot, true),
+            (Some(without.path()), &dot, false),
+            (None, &dot, false),
+            // #2818: a vault `PATH` without `mur` is what bash really gets.
+            (Some(with_mur.path()), &elsewhere, false),
+            (Some(with_mur.path()), &None, false),
         ] {
             ctx.cwd = cwd.map(PathBuf::from);
+            ctx.bash_path = path.clone();
             let patch = h
                 .post_tool_use(&ctx, &call("bash"), &result(), &tok)
                 .await
                 .unwrap();
-            assert_eq!(patch.replace_output.is_some(), offloads, "{cwd:?}");
+            assert_eq!(patch.replace_output.is_some(), offloads, "{cwd:?} {path:?}");
         }
     }
 }

@@ -146,6 +146,7 @@ pub(crate) async fn prepare_runtime(
         entitlements: profile.inner.entitlements.clone(),
         mcp_server_binaries,
         cwd: None,
+        bash_path: None,
     };
     let hook_cancel = CancellationToken::new();
     hook_chain

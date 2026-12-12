@@ -23,6 +23,9 @@ use secrecy::{ExposeSecret, SecretString};
 /// GitHub Actions warns at.
 pub const MIN_LEN: usize = 8;
 
+/// The env name a vault entry overrides bash's search path with.
+const PATH_ENV: &str = "PATH";
+
 /// Keychain service under which per-agent secrets live. Must stay in sync
 /// with `mur-core/src/cmd/agent/secret.rs::SECRET_SERVICE`.
 pub const KEYCHAIN_SERVICE: &str = "mur-agent";
@@ -84,6 +87,15 @@ impl SecretVault {
             .iter()
             .map(|(k, v)| (k.clone(), v.expose_secret().to_string()))
             .collect()
+    }
+
+    /// The vault's `PATH`, if it holds one. It is exported after the base
+    /// layer, so it is the `PATH` bash's child runs with
+    /// ([`crate::tools::bash_env::child_path`]). Not for anything else.
+    pub fn path_override(&self) -> Option<String> {
+        self.lock()
+            .get(PATH_ENV)
+            .map(|v| v.expose_secret().to_string())
     }
 
     /// Replace every stored value in `text` with `[SECRET:<NAME>]`. Longest

@@ -336,6 +336,8 @@ impl TaskRunner {
             .session_cwd
             .as_ref()
             .map(|(cwd, _)| cwd.for_turn(task_id));
+        // Read per batch: a vault `PATH` can be set or removed mid-session.
+        turn_ctx.bash_path = Some(crate::tools::bash_env::child_path(self.secrets.as_deref()));
         for (i, (call, entry)) in calls.iter().zip(results.iter_mut()).enumerate() {
             let tc = ToolCall {
                 tool_name: call.tool_name.clone(),

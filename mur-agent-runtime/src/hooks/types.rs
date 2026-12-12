@@ -51,6 +51,9 @@ pub struct HookCtx {
     /// Set per tool batch by `TaskRunner::apply_post_tool_use`; `None` when
     /// no session cwd is wired.
     pub cwd: Option<PathBuf>,
+    /// The `PATH` the `bash` tool's child gets this batch
+    /// (`bash_env::child_path`, vault included). Set alongside `cwd`.
+    pub bash_path: Option<String>,
 }
 
 impl HookCtx {
@@ -92,6 +95,7 @@ impl HookCtx {
             entitlements: test_default_entitlements(),
             mcp_server_binaries: Vec::new(),
             cwd: None,
+            bash_path: None,
         }
     }
 
@@ -110,6 +114,7 @@ impl HookCtx {
             entitlements: test_default_entitlements(),
             mcp_server_binaries: Vec::new(),
             cwd: None,
+            bash_path: None,
         }
     }
 

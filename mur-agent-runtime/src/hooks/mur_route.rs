@@ -1,15 +1,16 @@
 //! Whether an agent's `bash` tool would actually run `mur retrieve`.
 //!
 //! The compression stub names the CLI by bare name, so the shell resolves it
-//! on the PATH the bash tool hands its child (`augmented_path`) — not wherever
-//! the runtime would find `mur` (`MUR_BIN`, beside the runtime). That PATH may
-//! carry relative or empty components, which bash resolves against its
-//! working directory; the working directory is per turn (`SessionCwd`), so the
-//! answer is only final once a turn's cwd is known. [`MurCliRoute::new`] rules
-//! out the agents that can never reach `mur`; [`MurCliRoute::runs_from`]
-//! answers for one cwd.
+//! on the PATH the bash tool hands its child (`bash_env::child_path`: a vault
+//! `PATH` if set, else the augmented runtime one) — not wherever the runtime
+//! would find `mur` (`MUR_BIN`, beside the runtime). That PATH may carry
+//! relative or empty components, which bash resolves against its working
+//! directory. Both the PATH (the vault can change it) and the cwd
+//! (`SessionCwd`) are per batch, so the answer is only final then.
+//! [`MurCliRoute::new`] rules out, at chain build, the agents that can never
+//! reach `mur`; [`MurCliRoute::runs_from`] answers for one cwd and PATH.
 
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use mur_common::agent::{AgentProfile, SpawnMode};
@@ -19,48 +20,49 @@ use crate::sandbox::{SandboxPolicy, policy::ExecBackend};
 /// File name the shell looks up for `mur`.
 pub(crate) const CLI: &str = if cfg!(windows) { "mur.exe" } else { "mur" };
 
-/// The bash route to `mur retrieve`, minus the cwd.
+/// The bash route to `mur retrieve`, minus the cwd and PATH.
 #[derive(Debug, Clone)]
 pub struct MurCliRoute {
-    /// bash's child PATH, unresolved.
-    path: OsString,
     spawn_any: bool,
     policy: SandboxPolicy,
     backend: Option<ExecBackend>,
 }
 
 impl MurCliRoute {
-    /// The route for `profile`'s bash tool under the runtime's own PATH.
+    /// The route for `profile`'s bash tool, pruned against the PATH bash
+    /// would get at startup. The vault is not loaded yet, so a `PATH` secret
+    /// set later cannot revive a pruned route — a wrong "no", which only
+    /// costs uncompressed output.
     pub fn for_agent(profile: &AgentProfile, agent_home: &Path) -> Option<Self> {
-        let path = crate::tools::bash::augmented_path(std::env::var("PATH").ok().as_deref());
+        let path = crate::tools::bash_env::child_path(None);
         Self::new(profile, agent_home, OsStr::new(&path))
     }
 
-    /// The route for `bash_path`, or `None` when no cwd could make it run:
-    /// every component is absolute and none of them yields a `mur` the
-    /// sandbox lets the agent exec. A wrong "no" costs uncompressed output; a
-    /// wrong "yes" strands it, so anything cwd-dependent stays a maybe.
-    pub fn new(profile: &AgentProfile, agent_home: &Path, bash_path: &OsStr) -> Option<Self> {
+    /// The route, or `None` when no cwd could make it run under
+    /// `startup_path`: every component is absolute and none of them yields a
+    /// `mur` the sandbox lets the agent exec. A wrong "no" costs uncompressed
+    /// output; a wrong "yes" strands it, so anything cwd-dependent stays a
+    /// maybe — and a kept route is still asked per batch with the live PATH.
+    pub fn new(profile: &AgentProfile, agent_home: &Path, startup_path: &OsStr) -> Option<Self> {
         let route = Self {
-            path: bash_path.to_owned(),
             spawn_any: profile.entitlements.processes.spawn.mode == SpawnMode::Any,
             policy: SandboxPolicy::from_entitlements(&profile.entitlements, agent_home),
             backend: ExecBackend::current(),
         };
-        let cwd_free = std::env::split_paths(bash_path).all(|d| d.is_absolute());
-        (!cwd_free || route.resolves(None)).then_some(route)
+        let cwd_free = std::env::split_paths(startup_path).all(|d| d.is_absolute());
+        (!cwd_free || route.resolves(startup_path, None)).then_some(route)
     }
 
-    /// Would `mur` run from a bash started in `cwd`? First the CLI must be
-    /// on the PATH as bash resolves it there; then the sandbox must let the
-    /// agent exec that resolved path, asked of the same policy the kernel
-    /// seal is built from.
-    pub fn runs_from(&self, cwd: &Path) -> bool {
-        self.resolves(Some(cwd))
+    /// Would `mur` run from a bash started in `cwd` with `bash_path`? First
+    /// the CLI must be on that PATH as bash resolves it there; then the
+    /// sandbox must let the agent exec that resolved path, asked of the same
+    /// policy the kernel seal is built from.
+    pub fn runs_from(&self, cwd: &Path, bash_path: &OsStr) -> bool {
+        self.resolves(bash_path, Some(cwd))
     }
 
-    fn resolves(&self, cwd: Option<&Path>) -> bool {
-        let Some(cli) = find_mur_on(&self.path, cwd) else {
+    fn resolves(&self, bash_path: &OsStr, cwd: Option<&Path>) -> bool {
+        let Some(cli) = find_mur_on(bash_path, cwd) else {
             return false;
         };
         if self.spawn_any {
