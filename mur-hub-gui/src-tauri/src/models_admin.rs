@@ -3,13 +3,14 @@
 //! shared `~/.mur/models.yaml` registry. Secrets are stored as SecretRef
 //! and never returned to the UI.
 
-use mur_common::model::{ModelEntry, ModelRegistry};
-use mur_common::route::RouteTier;
+use mur_common::model::ModelRegistry;
 use mur_common::secret::SecretRef;
 use mur_core::model_discovery::{self, default_alias, wire_protocol_for};
 use mur_core::model_prices::{self, PriceInfo};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
+
+mod add;
 
 const PROBE_TIMEOUT_SECS: u64 = 3;
 const DISCOVER_TIMEOUT_SECS: u64 = 10;
@@ -353,61 +354,15 @@ pub async fn add_models(
     picks: Vec<Pick>,
 ) -> Result<(), String> {
     let path = ModelRegistry::default_path().map_err(|e| e.to_string())?;
-    let mut reg = ModelRegistry::load_from(&path).map_err(|e| e.to_string())?;
-    let home = mur_home();
-    let route_tier = if tier == "local" {
-        RouteTier::Local
-    } else {
-        RouteTier::Frontier
+    let req = add::AddRequest {
+        provider,
+        base_url,
+        local: tier == "local",
+        secret_kind,
+        secret_value,
+        picks,
     };
-    // Account is the vendor, same as `mur model connect`, so CLI and Hub
-    // share one Keychain item per provider.
-    let secret = match plan_secret(&secret_kind, secret_value.as_deref(), &provider)? {
-        Some(SecretPlan {
-            secret,
-            keychain_value,
-        }) => {
-            if let (Some(key), SecretRef::Keychain { service, account }) = (keychain_value, &secret)
-            {
-                mur_common::secret::keychain_set(service, account, &key)
-                    .await
-                    .map_err(|e| format!("store key in Keychain {service}/{account}: {e}"))?;
-            }
-            Some(secret)
-        }
-        None => None,
-    };
-    let is_local = route_tier == RouteTier::Local;
-    // Resolve base_url: use the provided value, or fall back to an existing
-    // registry entry for the same provider (handles connected providers whose
-    // base_url was already stored), or leave None.
-    let resolved_base_url = base_url
-        .clone()
-        .or_else(|| provider_base_url(&reg, &provider));
-    // `provider` from the UI is a vendor; the registry field is a protocol.
-    let (wire, resolved_base_url) = resolve_wire_target(&provider, resolved_base_url)?;
-    for pick in picks {
-        // Pricing still keys off the VENDOR — models.dev files DeepSeek under
-        // `deepseek`, and knows nothing about the protocol used to reach it.
-        let price = model_prices::lookup(&home, &provider, &pick.model, is_local);
-        let entry = ModelEntry {
-            provider: wire.to_string(),
-            // Keep who makes it; `wire` only says how MUR dials it. Recorded
-            // only when it adds information.
-            vendor: (provider != wire).then(|| provider.clone()),
-            model: pick.model.clone(),
-            base_url: resolved_base_url.clone(),
-            secret: secret.clone(),
-            tier: Some(route_tier),
-            input_cost_per_1k: price.as_ref().map(|p| p.input_per_1k),
-            output_cost_per_1k: price.as_ref().map(|p| p.output_per_1k),
-            context_window: price.as_ref().and_then(|p| p.context_window),
-            ..Default::default()
-        };
-        // Non-destructive: only insert if the alias is new.
-        reg.models.entry(pick.alias).or_insert(entry);
-    }
-    reg.save_to(&path).map_err(|e| e.to_string())
+    add::add_models_with(&add::OsKeychain, &path, &mur_home(), req).await
 }
 
 #[tauri::command]
@@ -479,6 +434,8 @@ pub async fn use_registry_model(app: AppHandle, ref_name: String) -> Result<(), 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mur_common::model::ModelEntry;
+    use mur_common::route::RouteTier;
 
     #[test]
     fn enriched_view_carries_pricing_and_alias() {

@@ -7543,6 +7543,7 @@ dependencies = [
  "notify-rust",
  "reqwest 0.12.28",
  "rfd",
+ "secrecy",
  "serde",
  "serde_json",
  "serde_yaml_ng",
