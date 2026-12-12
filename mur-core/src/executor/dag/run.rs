@@ -629,6 +629,9 @@ pub async fn execute_dag(
             Some(HaltReason::Limit(why)) => {
                 eprintln!("\n⏹ Run {why} — no further steps started.")
             }
+            Some(HaltReason::Cancel) => {
+                eprintln!("\n⏹ Run canceled by `mur fleet cancel` — no further steps started.")
+            }
             _ => eprintln!("\n⏹ Run stopped by the kill-switch — no further steps started."),
         }
     }
