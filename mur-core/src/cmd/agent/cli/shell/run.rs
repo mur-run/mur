@@ -227,8 +227,7 @@ fn pid_listed(pid: u32) -> Option<bool> {
 pub(super) fn tasklist_lists(csv: &str, pid: u32) -> Option<bool> {
     let mut rows = 0usize;
     for row in csv.lines().map(str::trim).filter(|r| !r.is_empty()) {
-        let inner = row.strip_prefix('"').and_then(|r| r.strip_suffix('"'))?;
-        let fields: Vec<&str> = inner.split("\",\"").collect();
+        let fields = quoted_csv_fields(row)?;
         if fields.len() < 5 {
             return None;
         }
@@ -239,6 +238,38 @@ pub(super) fn tasklist_lists(csv: &str, pid: u32) -> Option<bool> {
         rows += 1;
     }
     (rows > 0).then_some(false)
+}
+
+/// Strictly split one `tasklist` CSV row whose every field is quoted: each
+/// field opens and closes with `"`, an inner quote must be doubled (`""`),
+/// and fields are joined by a bare `,`. Anything else (a lone inner quote,
+/// text after a closing quote, an unquoted field) is `None` (#2826).
+#[cfg(any(not(unix), test))]
+fn quoted_csv_fields(row: &str) -> Option<Vec<String>> {
+    let mut fields = Vec::new();
+    let mut chars = row.chars().peekable();
+    loop {
+        if chars.next()? != '"' {
+            return None;
+        }
+        let mut field = String::new();
+        loop {
+            match chars.next()? {
+                '"' if chars.peek() == Some(&'"') => {
+                    chars.next();
+                    field.push('"');
+                }
+                '"' => break,
+                c => field.push(c),
+            }
+        }
+        fields.push(field);
+        match chars.next() {
+            None => return Some(fields),
+            Some(',') => {}
+            Some(_) => return None,
+        }
+    }
 }
 
 /// The terminal geometry a child should believe it has.
