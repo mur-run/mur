@@ -123,10 +123,16 @@ pub fn clear_cancel(mur_home: &Path, name: &str, job_id: &str) -> Result<bool> {
 }
 
 /// Remove every cancel request except `keep`'s. Called when the loop claims a
-/// job: any other request names a job that is no longer running. Deletes only
-/// names it listed, so a request written during the sweep survives, and skips
-/// entries that are not single-segment regular files (an in-flight temp file
-/// is named `.tmp…` and is skipped). Returns how many it removed.
+/// job: any other request names a job that is no longer running.
+///
+/// The one guarantee is that `keep`'s request is never removed. A request for
+/// any other job written while the sweep runs may or may not survive: the
+/// directory is read lazily, so a new file can show up in the listing and be
+/// removed, and a request re-persisted under a name already listed is replaced
+/// by the rename and then removed. Either way it names a job that is not
+/// running, so losing it is harmless. Skips entries that are not
+/// single-segment regular files (an in-flight temp file is named `.tmp…` and
+/// is skipped). Returns how many it removed.
 // Called by the loop's claim-time sweep (wired in a later PR).
 #[allow(dead_code)]
 pub fn clear_stale_cancels(mur_home: &Path, name: &str, keep: Option<&str>) -> Result<usize> {
