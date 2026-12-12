@@ -293,13 +293,15 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn line_break_in_file_name_fails_naming_path() {
-        let (_t, skills, extra) = fixture();
-        write(
-            &skills.join("mur-brainstorm/scripts/foo\nscripts-user"),
-            "x",
-        );
-        let err = scan(&skills, &extra).unwrap_err();
-        assert!(err.contains("line break"), "{err}");
+        for bad in ["foo\nscripts-user", "foo\rscripts-user"] {
+            let (_t, skills, extra) = fixture();
+            let rel = format!("mur-brainstorm/scripts/{bad}");
+            write(&skills.join(&rel), "x");
+            let err = scan(&skills, &extra).unwrap_err();
+            assert!(err.contains("line break"), "{err:?}");
+            // The message must name the offending path, not just the reason.
+            assert!(err.contains(&rel), "path missing from {err:?}");
+        }
     }
 
     #[test]
