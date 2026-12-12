@@ -313,3 +313,80 @@ async fn approve_while_the_notifier_is_full_settles_once() {
 async fn deny_while_the_notifier_is_full_settles_once() {
     answer_while_the_notifier_is_full(false).await;
 }
+
+fn alerting(dir: &std::path::Path) -> (Parking, std::path::PathBuf) {
+    let parking = Parking::default();
+    let inbox = dir.join("companion/inbox");
+    parking.set_alert(super::park_alert::ParkAlert {
+        inbox_dir: inbox.clone(),
+        agent: "mur".into(),
+        locale: "en-US".into(),
+    });
+    (parking, inbox)
+}
+
+fn inbox_entries(inbox: &std::path::Path) -> Vec<String> {
+    std::fs::read_dir(inbox)
+        .map(|d| {
+            d.filter_map(|e| std::fs::read_to_string(e.ok()?.path()).ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Slice 2: a batch parked at the ordinary timeout is announced once in the
+/// inbox, naming the first call and counting the rest.
+#[tokio::test(start_paused = true)]
+async fn timeout_park_writes_one_inbox_entry_per_batch() {
+    let dir = tempfile::tempdir().unwrap();
+    let (parking, inbox) = alerting(dir.path());
+    let approvals: HitlApprovals = Default::default();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let g = gate(&approvals, &tx, Some(&parking));
+
+    let ask = g.ask(vec![call("a"), call("b")]);
+    tokio::pin!(ask);
+    let ids = tokio::select! { _ = &mut ask => unreachable!(), ids = request_ids(&mut rx) => ids };
+    assert!(
+        inbox_entries(&inbox).is_empty(),
+        "announced before the timeout"
+    );
+    tokio::select! { _ = &mut ask => panic!("denied at timeout"), n = rx.recv() => { n.unwrap(); } };
+
+    let entries = inbox_entries(&inbox);
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    assert!(entries[0].contains("situation: approval_waiting"));
+    assert!(entries[0].contains("(+1 more)"), "{}", entries[0]);
+    assert!(entries[0].contains("mur agent hitl mur pending"));
+
+    for id in &ids {
+        assert!(respond(&approvals, id, true).await);
+    }
+    ask.await;
+    assert_eq!(inbox_entries(&inbox).len(), 1, "answering wrote another");
+}
+
+/// A move to the background parks too, but the user did that themselves and
+/// #2712 already tells them — no inbox entry.
+#[tokio::test(start_paused = true)]
+async fn background_park_writes_no_inbox_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let (parking, inbox) = alerting(dir.path());
+    let approvals: HitlApprovals = Default::default();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let g = gate(&approvals, &tx, Some(&parking));
+
+    let ask = g.ask(vec![call("a")]);
+    tokio::pin!(ask);
+    let ids = tokio::select! { _ = &mut ask => unreachable!(), ids = request_ids(&mut rx) => ids };
+    parking.note_channel("t");
+    assert_eq!(parking.set_background("t", true), Some(true));
+    tokio::select! { _ = &mut ask => panic!("returned"), n = rx.recv() => { n.unwrap(); } };
+    assert_eq!(listed(&parking), ids);
+    // Well past the ordinary timeout: the wait is already parked, so the
+    // timeout branch never runs and nothing is announced.
+    tokio::time::advance(TIMEOUT * 2).await;
+    assert!(respond(&approvals, &ids[0], true).await);
+    assert!(ask.await["a"].allow);
+    assert!(inbox_entries(&inbox).is_empty());
+}

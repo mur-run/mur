@@ -64,6 +64,9 @@ struct Inner {
     /// turn can be moved. Only these have a channel to write a reply into;
     /// for any other the client keeps the write. Cleared with the turn.
     with_channel: HashSet<String>,
+    /// #2770: where a batch parked at the ordinary timeout is announced.
+    /// `None` = nowhere (tests, or a runtime started without an agent home).
+    alert: Option<super::park_alert::ParkAlert>,
     /// Test-only override of [`BACKGROUND_PARK_MAX`], so a test can let a
     /// parked wait run out without waiting a week.
     #[cfg(test)]
@@ -163,6 +166,17 @@ impl Parking {
     #[cfg(test)]
     pub fn set_park_max(&self, d: Duration) {
         self.lock().park_max = Some(d);
+    }
+
+    /// #2770: announce timeout-parked batches through `alert`.
+    pub fn set_alert(&self, alert: super::park_alert::ParkAlert) {
+        self.lock().alert = Some(alert);
+    }
+
+    /// The announcer, if one is set. Cloned out so the write happens
+    /// without the lock held.
+    pub fn alert(&self) -> Option<super::park_alert::ParkAlert> {
+        self.lock().alert.clone()
     }
 
     /// Fires on every move to the background. Register the `notified()`

@@ -341,7 +341,8 @@ impl BatchGate<'_> {
             tokio::pin!(moved);
             moved.as_mut().enable();
             if watch.is_background(self.task_id) {
-                self.escalate(watch, wait, rest).await;
+                self.escalate(watch, wait, rest, Escalation::Background)
+                    .await;
                 continue;
             }
             tokio::select! {
@@ -351,7 +352,7 @@ impl BatchGate<'_> {
                     Err(_) => match rx.try_recv() {
                         Ok(d) => return Ok(Ok(d)),
                         // #2770: nobody answered in time — park, keep waiting.
-                        Err(_) => self.escalate(watch, wait, rest).await,
+                        Err(_) => self.escalate(watch, wait, rest, Escalation::TimedOut).await,
                     },
                     answered => return answered,
                 },
@@ -368,6 +369,7 @@ impl BatchGate<'_> {
         watch: &super::parked::Parking,
         wait: &mut Wait<'_>,
         rest: &[(String, PendingCall)],
+        why: Escalation,
     ) {
         wait.escalated = true;
         let park = watch.park_max();
@@ -402,7 +404,32 @@ impl BatchGate<'_> {
                 }
             }))
             .await;
+        // #2770: a timeout means whoever was at the terminal walked away;
+        // reach them outside it. A move to the background (#2712) was the
+        // user's own act and already announces its waiting calls.
+        if why == Escalation::TimedOut
+            && let Some(alert) = watch.alert()
+        {
+            let labels: Vec<String> = rest
+                .iter()
+                .map(|(_, c)| mur_common::hitl::label::decision_label(&c.tool_name, &c.tool_input))
+                .collect();
+            let calls: Vec<_> = labels
+                .iter()
+                .map(|l| super::park_alert::Waiting { label: l })
+                .collect();
+            alert.announce(wait.batch_id, &calls);
+        }
     }
+}
+
+/// Why a wait was turned into a parked one.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Escalation {
+    /// The turn was moved to the background (#2712).
+    Background,
+    /// Nobody answered within the ordinary timeout (#2770).
+    TimedOut,
 }
 
 /// #2712 / #2770: sent when still-waiting calls of an already-announced batch

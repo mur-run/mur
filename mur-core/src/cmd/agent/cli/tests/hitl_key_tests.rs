@@ -472,7 +472,9 @@ fn approval_extended_moves_only_the_named_deadlines() {
     other.hitl_id = "h3".into();
     app.hitl_queue.push_back(("t1".into(), other));
 
-    extend_hitl(&mut app, &["h1".into(), "h2".into()], 7 * 24 * 3600 * 1000);
+    app.focused = true;
+    let notice = extend_hitl(&mut app, &["h1".into(), "h2".into()], 7 * 24 * 3600 * 1000);
+    assert_eq!(notice, None, "a focused terminal already shows it");
 
     assert!(
         !expire_stale_hitl(&mut app),
@@ -530,4 +532,19 @@ fn extension_after_the_cli_retired_restores_the_card() {
     assert!(req.deadline > std::time::Instant::now());
     assert!(app.hitl_lapsed.is_none());
     assert!(!expire_stale_hitl(&mut app));
+}
+
+/// #2770 slice 2: an unfocused terminal gets a desktop notification naming the
+/// tool; ids this client never showed produce none.
+#[test]
+fn approval_extended_notifies_only_when_unfocused_and_shown() {
+    let mut app = App::test_fixture_unpersisted();
+    gate(&mut app);
+    app.focused = false;
+    let tool = app.hitl.as_ref().unwrap().tool_name.clone();
+    assert_eq!(
+        extend_hitl(&mut app, &["h1".into()], 1000),
+        Some(format!("Approval still waiting: {tool}"))
+    );
+    assert_eq!(extend_hitl(&mut app, &["not-ours".into()], 1000), None);
 }

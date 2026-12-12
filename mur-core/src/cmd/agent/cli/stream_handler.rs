@@ -343,7 +343,11 @@ fn dispatch_stream(app: &mut App, msg: StreamMsg, tx: &mpsc::Sender<StreamMsg>) 
             hitl_ids,
             timeout_ms,
             ..
-        } => super::hitl::extend_hitl(app, &hitl_ids, timeout_ms),
+        } => {
+            if let Some(msg) = super::hitl::extend_hitl(app, &hitl_ids, timeout_ms) {
+                super::notify::notify_unfocused(&app.agent, &msg);
+            }
+        }
         StreamMsg::ReviewReq(req) => review::on_request(app, req),
         StreamMsg::ReviewFinished(outcome) => review::on_finished(app, outcome),
         StreamMsg::ReviewCancelFailed(e) => review::keys::on_cancel_failed(app, &e),

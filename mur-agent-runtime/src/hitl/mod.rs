@@ -6,6 +6,7 @@ pub mod authority;
 pub mod batch;
 pub mod integrity;
 pub mod intent;
+pub mod park_alert;
 pub mod parked;
 pub mod remembered;
 pub mod reviewer_registry;

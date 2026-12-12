@@ -211,15 +211,20 @@ pub(super) fn expire_stale_hitl(app: &mut App) -> bool {
 /// ordinary timeout. Move the on-screen request's and any queued one's
 /// `deadline` to now + `timeout_ms`, so neither the countdown nor
 /// [`expire_stale_hitl`] calls them auto-denied while they still wait.
-pub(super) fn extend_hitl(app: &mut App, hitl_ids: &[String], timeout_ms: u64) {
+///
+/// Returns the desktop-notification text when one should go out: something
+/// was parked and the terminal is unfocused — whoever was watching it walked
+/// away (#2770 slice 2). The caller posts it; this stays free of side effects
+/// beyond `app` so it can be tested.
+pub(super) fn extend_hitl(app: &mut App, hitl_ids: &[String], timeout_ms: u64) -> Option<String> {
     let deadline = StdInstant::now() + std::time::Duration::from_millis(timeout_ms);
-    let mut moved = false;
+    let mut first_tool: Option<String> = None;
     let shown = app.hitl.iter_mut();
     let queued = app.hitl_queue.iter_mut().map(|(_, r)| r);
     for req in shown.chain(queued) {
         if hitl_ids.contains(&req.hitl_id) {
             req.deadline = deadline;
-            moved = true;
+            first_tool.get_or_insert_with(|| req.tool_name.clone());
         }
     }
     // Lost the race: the CLI already retired this one as auto-denied, but
@@ -232,15 +237,16 @@ pub(super) fn extend_hitl(app: &mut App, hitl_ids: &[String], timeout_ms: u64) {
         if let Some(sid) = req.step_id.clone() {
             app.mark_card_awaiting(&sid);
         }
+        first_tool.get_or_insert_with(|| req.tool_name.clone());
         if app.hitl.is_none() {
             app.hitl = Some(req);
             app.hitl_selected = 0;
         } else {
             app.hitl_queue.push_front((task_id, req));
         }
-        moved = true;
     }
-    if moved {
+    let tool = first_tool?;
+    {
         app.push_system_sev(
             "approval still waiting — nobody answered in time, so it is parked \
              instead of denied"
@@ -249,6 +255,7 @@ pub(super) fn extend_hitl(app: &mut App, hitl_ids: &[String], timeout_ms: u64) {
         );
         app.needs_full_redraw = true;
     }
+    (!app.focused).then(|| format!("Approval still waiting: {tool}"))
 }
 
 /// The slot emptied (decision, timeout, or auto-approval): show the next

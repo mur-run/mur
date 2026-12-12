@@ -403,6 +403,8 @@ fn situation_to_slug(s: &Situation) -> &'static str {
         // The arm exists because the enum is exhaustive, not because the
         // outbox handles schedules.
         Situation::Scheduled => "scheduled",
+        // Same as `Scheduled`: written straight to the inbox, never the outbox.
+        Situation::ApprovalWaiting => "approval_waiting",
     }
 }
 
