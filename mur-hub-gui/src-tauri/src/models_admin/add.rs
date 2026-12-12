@@ -153,7 +153,7 @@ pub(crate) async fn add_models_with(
     };
 
     // 3. Registry; undo the Keychain write if it fails.
-    if let Err(e) = guard.file.save(&reg) {
+    if let Err(e) = save_registry(&guard.file, &reg) {
         let mut msg = format!("save {}: {e}", registry_path.display());
         if let Some(w) = write
             && let Err(undo) = restore_keychain(keychain, &w).await
@@ -200,6 +200,16 @@ async fn restore_keychain(keychain: &impl KeychainStore, w: &KeychainWrite) -> R
         Some(old) => keychain.set(&w.service, &w.account, old).await,
         None => keychain.delete(&w.service, &w.account).await,
     }
+}
+
+fn save_registry(lock: &RegistryLock, reg: &ModelRegistry) -> anyhow::Result<()> {
+    // `save_to` uses a fresh temp name per call, so a test can no longer
+    // block it from the filesystem; it injects the failure here instead.
+    #[cfg(test)]
+    if tests::FAIL_SAVE.with(|f| f.get()) {
+        anyhow::bail!("injected save failure");
+    }
+    lock.save(reg)
 }
 
 #[cfg(test)]

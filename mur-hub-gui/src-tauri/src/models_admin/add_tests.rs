@@ -1,5 +1,5 @@
 use super::*;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 
 /// In-memory Keychain. Single-threaded tests, so `RefCell` is enough.
@@ -80,10 +80,20 @@ fn seed_registry(dir: &Path, provider: &str) -> std::path::PathBuf {
     path
 }
 
-/// `save_to` writes `<path>.tmp` then renames; a directory in the way makes
-/// the write fail while the existing registry still loads.
-fn break_registry_save(path: &Path) {
-    std::fs::create_dir(path.with_extension("yaml.tmp")).unwrap();
+thread_local! {
+    /// Makes [`save_registry`] fail on this thread. The tests run on a
+    /// current-thread runtime and the save is not moved off it, so a
+    /// thread-local is enough and cannot leak into a parallel test.
+    pub(super) static FAIL_SAVE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// The existing registry still loads; only the save fails.
+fn break_registry_save() {
+    FAIL_SAVE.with(|f| f.set(true));
+}
+
+fn unbreak_registry_save() {
+    FAIL_SAVE.with(|f| f.set(false));
 }
 
 #[tokio::test]
@@ -117,7 +127,7 @@ async fn invalid_env_reference_never_touches_the_keychain() {
 async fn registry_save_failure_restores_the_previous_credential() {
     let dir = tempfile::tempdir().unwrap();
     let path = seed_registry(dir.path(), "anthropic");
-    break_registry_save(&path);
+    break_registry_save();
     let kc = FakeKeychain::with(SVC, "anthropic", "sk-old");
 
     let err = add_models_with(&kc, &path, dir.path(), req("anthropic", None, "sk-new"))
@@ -134,7 +144,7 @@ async fn registry_save_failure_restores_the_previous_credential() {
 async fn registry_save_failure_removes_a_credential_that_did_not_exist() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("models.yaml");
-    break_registry_save(&path);
+    break_registry_save();
     let kc = FakeKeychain::default();
 
     assert!(
@@ -201,8 +211,6 @@ impl KeychainStore for GatedKeychain {
 async fn failed_add_does_not_roll_back_a_concurrent_successful_add() {
     let dir = tempfile::tempdir().unwrap();
     let path = seed_registry(dir.path(), "anthropic");
-    let tmp = path.with_extension("yaml.tmp");
-    let tmp_hook = tmp.clone();
     let kc = GatedKeychain {
         inner: FakeKeychain::with(SVC, "anthropic", "sk-old"),
         park_on: "sk-a".into(),
@@ -212,7 +220,7 @@ async fn failed_add_does_not_roll_back_a_concurrent_successful_add() {
         // so whatever runs after A can save normally.
         on_set: Box::new(move |v| {
             if v == "sk-old" {
-                let _ = std::fs::remove_dir(&tmp_hook);
+                unbreak_registry_save();
             }
         }),
     };
@@ -232,7 +240,7 @@ async fn failed_add_does_not_roll_back_a_concurrent_successful_add() {
             for _ in 0..200 {
                 tokio::task::yield_now().await;
             }
-            std::fs::create_dir(&tmp).unwrap();
+            break_registry_save();
             kc.release.notify_one();
         };
         tokio::join!(b, release_a).0

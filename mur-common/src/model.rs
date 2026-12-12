@@ -150,6 +150,11 @@ fn vendor_label_of_url(base_url: Option<&str>) -> Option<String> {
     (!first.is_empty()).then(|| first.to_string())
 }
 
+/// Retries for a rename refused with `PermissionDenied` (Windows sharing
+/// violations). Backoff grows linearly: worst case ≈ step × n(n+1)/2.
+const PERSIST_RETRIES: u32 = 20;
+const PERSIST_RETRY_STEP: std::time::Duration = std::time::Duration::from_millis(10);
+
 const LOCAL_MODEL_PROVIDERS: &[&str] = &[
     "ollama",
     "mlx",
@@ -371,8 +376,24 @@ impl ModelRegistry {
             .suffix(".tmp")
             .tempfile_in(dir)?;
         std::io::Write::write_all(&mut tmp, body.as_bytes())?;
-        tmp.persist(path).map_err(|e| e.error)?;
-        Ok(())
+        // Windows refuses to replace a file another process (or another
+        // rename) has open at that instant (`ERROR_ACCESS_DENIED`). That is
+        // transient, so retry with a growing backoff before giving up.
+        let mut attempt = 0;
+        loop {
+            match tmp.persist(path) {
+                Ok(_) => return Ok(()),
+                Err(e)
+                    if e.error.kind() == std::io::ErrorKind::PermissionDenied
+                        && attempt < PERSIST_RETRIES =>
+                {
+                    attempt += 1;
+                    tmp = e.file;
+                    std::thread::sleep(PERSIST_RETRY_STEP * attempt);
+                }
+                Err(e) => return Err(e.error.into()),
+            }
+        }
     }
 
     pub fn default_path() -> anyhow::Result<PathBuf> {
