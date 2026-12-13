@@ -16,6 +16,10 @@
 //! CLI cannot save between the load and the save either (#2827). Without it
 //! two adds for the same provider can interleave and a failed add's rollback
 //! restores a credential over one a concurrent add already committed.
+//!
+//! The `add_models` command runs this on its own spawned task, so a caller
+//! that goes away cannot cut it off between the Keychain write and the
+//! rollback.
 
 use super::{Pick, SecretPlan, plan_secret, provider_base_url, resolve_wire_target};
 use mur_common::model::{ModelEntry, ModelRegistry, RegistryLock};
@@ -24,6 +28,7 @@ use mur_common::secret::SecretRef;
 use mur_core::model_prices;
 use secrecy::ExposeSecret;
 use std::path::Path;
+use std::sync::Arc;
 
 /// The three Keychain operations `add_models` needs. Production uses the OS
 /// Keychain; tests use an in-memory map.
@@ -42,28 +47,47 @@ pub(crate) static REGISTRY_WRITE: tokio::sync::Mutex<()> = tokio::sync::Mutex::c
 /// Both halves of the registry critical section: the in-process mutex, then
 /// the cross-process file lock (blocking, so taken on the blocking pool).
 /// Field order releases the file lock before the mutex.
-pub(crate) struct RegistryGuard {
+struct Locks {
     file: RegistryLock,
     _task: tokio::sync::MutexGuard<'static, ()>,
 }
 
+/// Shared ownership of [`Locks`]. Every load/save on the blocking pool holds
+/// its own clone, so if the caller's future is dropped mid-write (a cancelled
+/// command) the locks are released only after the write has landed — another
+/// writer can never load before it and then be overwritten by it.
+pub(crate) struct RegistryGuard {
+    locks: Arc<Locks>,
+}
+
 impl RegistryGuard {
-    /// Load the registry on the blocking pool. The guard stays borrowed
-    /// across the await, so both locks are held until the read completes.
+    /// Load the registry on the blocking pool.
     pub(crate) async fn load(&self) -> Result<ModelRegistry, String> {
-        let path = self.file.registry_path().to_path_buf();
-        tokio::task::spawn_blocking(move || ModelRegistry::load_from(&path))
-            .await
-            .map_err(|e| e.to_string())?
-            .map_err(|e| e.to_string())
+        self.on_blocking_pool(ModelRegistry::load_from).await
     }
 
     /// Save `reg` on the blocking pool: `save_to` can sleep through
     /// Windows rename retries, which must not stall a runtime worker.
     pub(crate) async fn save(&self, reg: &ModelRegistry) -> Result<(), String> {
-        let path = self.file.registry_path().to_path_buf();
         let reg = reg.clone();
-        tokio::task::spawn_blocking(move || reg.save_to(&path))
+        self.on_blocking_pool(move |path| {
+            #[cfg(test)]
+            tests::wait_at_save_gate(path);
+            reg.save_to(path)
+        })
+        .await
+    }
+
+    async fn on_blocking_pool<T, E>(
+        &self,
+        op: impl FnOnce(&Path) -> Result<T, E> + Send + 'static,
+    ) -> Result<T, String>
+    where
+        T: Send + 'static,
+        E: std::fmt::Display + Send + 'static,
+    {
+        let locks = Arc::clone(&self.locks);
+        tokio::task::spawn_blocking(move || op(locks.file.registry_path()))
             .await
             .map_err(|e| e.to_string())?
             .map_err(|e| e.to_string())
@@ -77,7 +101,9 @@ pub(crate) async fn lock_registry(path: &Path) -> Result<RegistryGuard, String> 
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| format!("lock {}: {e}", path.display()))?;
-    Ok(RegistryGuard { file, _task: task })
+    Ok(RegistryGuard {
+        locks: Arc::new(Locks { file, _task: task }),
+    })
 }
 
 pub(crate) struct OsKeychain;

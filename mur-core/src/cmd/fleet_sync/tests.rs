@@ -514,6 +514,17 @@ fn build_fleet_skill_changes_sends_full_events_when_yaml_changed() {
     );
 }
 
+/// One model binding, shared by the corrupt-registry test and its control.
+fn gpt5_binding() -> FleetEntity {
+    FleetEntity {
+        logical_id: "gpt5".into(),
+        content_hash: "h".into(),
+        version: 1,
+        deleted: false,
+        payload: Some("provider: openai\nmodel: gpt-5\n".into()),
+    }
+}
+
 #[test]
 fn model_pull_leaves_an_unreadable_registry_untouched() {
     let mur = tempdir().unwrap();
@@ -521,16 +532,25 @@ fn model_pull_leaves_an_unreadable_registry_untouched() {
     // Not a registry: loading fails, so the pull must not save over it.
     let corrupt = "models: [this is: not a map\n";
     fs::write(&reg_path, corrupt).unwrap();
-    let ent = FleetEntity {
-        logical_id: "gpt5".into(),
-        content_hash: "h".into(),
-        version: 1,
-        deleted: false,
-        payload: Some("provider: openai\nmodel: gpt-5\n".into()),
-    };
 
-    let result = apply_fleet_pull(mur.path(), FleetEntityType::ModelBinding, &[ent]);
+    let result = apply_fleet_pull(mur.path(), FleetEntityType::ModelBinding, &[gpt5_binding()]);
 
     assert!(result.is_err(), "a corrupt models.yaml must fail the pull");
     assert_eq!(fs::read_to_string(&reg_path).unwrap(), corrupt);
+}
+
+/// Control for the test above: the same binding applies cleanly to a
+/// readable registry, so that test fails because of the YAML, not the payload.
+#[test]
+fn model_pull_applies_the_same_binding_to_a_readable_registry() {
+    let mur = tempdir().unwrap();
+    let reg_path = mur.path().join("models.yaml");
+    mur_common::model::ModelRegistry::default()
+        .save_to(&reg_path)
+        .unwrap();
+
+    apply_fleet_pull(mur.path(), FleetEntityType::ModelBinding, &[gpt5_binding()]).unwrap();
+
+    let reg = mur_common::model::ModelRegistry::load_from(&reg_path).unwrap();
+    assert_eq!(reg.models["gpt5"].model, "gpt-5");
 }
