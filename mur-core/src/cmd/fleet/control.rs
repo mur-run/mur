@@ -89,6 +89,8 @@ pub(crate) fn remove_pause_if_unchanged(mur_home: &Path, name: &str, seen: &Paus
 
 /// [`remove_pause_if_unchanged`] with a hook run between the check and the
 /// remove, still under the lock, so a test can attempt a write in that window.
+/// The hook is for tests only: production always passes a no-op, through
+/// `remove_pause_if_unchanged`.
 pub(crate) fn remove_pause_if_unchanged_with(
     mur_home: &Path,
     name: &str,

@@ -113,3 +113,32 @@ fn stale_cleanup_removes_the_request_it_judged() {
     refuse_fresh_run_over_pause_with(h, "dev", &mut || {}).expect("stale");
     assert!(!control::paused_path(h, "dev").exists());
 }
+
+/// #2829 review r5: the same window, reached through the real
+/// `run_guarded_from` call site instead of the helper. The resumed loop must
+/// see the newer request at its first pause check and pause again, under the
+/// same run, with that request still on disk.
+#[tokio::test]
+async fn a_pause_issued_inside_a_guarded_resume_survives_and_pauses_the_run() {
+    let home = paused_home(None);
+    let h = home.path().to_path_buf();
+    let from = resume_from(&admit(&h, "dev").unwrap(), None, false).unwrap();
+    let hook_home = h.clone();
+    COMMIT_HOOK.with(|c| {
+        *c.borrow_mut() = Some(Box::new(move || {
+            repause(&hook_home, "second-pause");
+        }))
+    });
+    let (stop, _, _) = super::super::run_guarded_from(&h, "dev", None, None, Some(from))
+        .await
+        .unwrap();
+    assert!(
+        COMMIT_HOOK.with(|c| c.borrow().is_none()),
+        "the guarded resume went through commit_resume"
+    );
+    let req = control::pause_request(&h, "dev").expect("the newer pause survived");
+    assert_eq!(req.request_id.as_deref(), Some("second-pause"));
+    assert_eq!(stop, LoopStop::Paused, "the loop honoured the newer pause");
+    let rec = crate::run_status::store::load(&h, RUN).unwrap().unwrap();
+    assert_eq!(rec.state, crate::run_status::State::Paused);
+}

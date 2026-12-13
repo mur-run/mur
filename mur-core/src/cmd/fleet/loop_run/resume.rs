@@ -564,6 +564,8 @@ pub(crate) fn refuse_fresh_run_over_pause(mur_home: &Path, name: &str) -> Result
 
 /// [`refuse_fresh_run_over_pause`] with a hook between judging the sentinel
 /// stale and removing it, so a test can land a new `pause` in that window.
+/// The hook is for tests only: production always passes a no-op, through
+/// `refuse_fresh_run_over_pause`.
 pub(super) fn refuse_fresh_run_over_pause_with(
     mur_home: &Path,
     name: &str,
@@ -616,11 +618,31 @@ pub(super) fn commit_resume(
     r: &ResumeFrom,
     admitted: &control::PauseRequest,
 ) {
+    #[cfg(not(test))]
     commit_resume_with(svc, mur_home, name, fleet, r, admitted, &mut || {});
+    #[cfg(test)]
+    {
+        let mut hook = COMMIT_HOOK.with(|h| h.borrow_mut().take());
+        commit_resume_with(svc, mur_home, name, fleet, r, admitted, &mut || {
+            if let Some(f) = hook.as_mut() {
+                f();
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only: run once inside the next [`commit_resume`] on this thread,
+    /// in the window [`commit_resume_with`] exposes. Lets a test drive the
+    /// real `run_guarded_from` call site, not just the helper (#2829 r5).
+    pub(super) static COMMIT_HOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// [`commit_resume`] with a hook between dropping the checkpoint and removing
-/// the sentinel, so a test can land a new `pause` in that window.
+/// the sentinel, so a test can land a new `pause` in that window. The hook is
+/// for tests only: production always passes a no-op, through `commit_resume`.
 pub(super) fn commit_resume_with(
     svc: &mur_channel::ChannelService,
     mur_home: &Path,
