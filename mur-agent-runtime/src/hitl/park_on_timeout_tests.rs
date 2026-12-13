@@ -390,3 +390,40 @@ async fn background_park_writes_no_inbox_entry() {
     assert!(ask.await["a"].allow);
     assert!(inbox_entries(&inbox).is_empty());
 }
+
+/// Review of #2838: the inbox entry must not wait behind a stream notifier
+/// nobody is draining, and must list only the calls still unanswered.
+#[tokio::test(start_paused = true)]
+async fn timeout_alert_does_not_wait_on_a_full_notifier() {
+    let dir = tempfile::tempdir().unwrap();
+    let (parking, inbox) = alerting(dir.path());
+    let approvals: HitlApprovals = Default::default();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let g = gate(&approvals, &tx, Some(&parking));
+
+    let ask = g.ask(vec![call("a"), call("b")]);
+    tokio::pin!(ask);
+    let ids = tokio::select! { _ = &mut ask => unreachable!(), ids = request_ids(&mut rx) => ids };
+    assert!(respond(&approvals, &ids[1], false).await, "b answered first");
+    // Fill the notifier so the extension notice cannot be sent.
+    tx.try_send(serde_json::json!({ "filler": true })).unwrap();
+    tokio::select! {
+        _ = &mut ask => panic!("a denied at timeout"),
+        _ = tokio::time::sleep(TIMEOUT + Duration::from_secs(1)) => {}
+    }
+
+    let entries = inbox_entries(&inbox);
+    assert_eq!(entries.len(), 1, "alert blocked behind the notifier: {entries:?}");
+    assert!(
+        !entries[0].contains("more)"),
+        "answered call counted: {}",
+        entries[0]
+    );
+
+    assert_eq!(rx.recv().await.unwrap()["filler"], true);
+    let ext = tokio::select! { _ = &mut ask => panic!("returned"), n = rx.recv() => n.unwrap() };
+    assert_eq!(ext["method"], APPROVAL_EXTENDED_METHOD);
+    assert!(respond(&approvals, &ids[0], true).await);
+    assert!(ask.await["a"].allow);
+    assert_eq!(inbox_entries(&inbox).len(), 1);
+}

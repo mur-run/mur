@@ -388,6 +388,26 @@ impl BatchGate<'_> {
         for (id, call) in &waiting {
             self.park_call(watch, id, call, park);
         }
+        // #2770: a timeout means whoever was at the terminal walked away;
+        // reach them outside it. A move to the background (#2712) was the
+        // user's own act and already announces its waiting calls.
+        // Announce before the stream notice below: that send can block on a
+        // full channel nobody is reading, and the alert must neither wait on
+        // it nor go out after an answer that landed meanwhile. Only calls
+        // still unanswered at this point are listed.
+        if why == Escalation::TimedOut
+            && let Some(alert) = watch.alert()
+        {
+            let labels: Vec<String> = waiting
+                .iter()
+                .map(|(_, c)| mur_common::hitl::label::decision_label(&c.tool_name, &c.tool_input))
+                .collect();
+            let calls: Vec<_> = labels
+                .iter()
+                .map(|l| super::park_alert::Waiting { label: l })
+                .collect();
+            alert.announce(wait.batch_id, &calls);
+        }
         // The prompt already went out with the ordinary `timeout_ms`; a
         // client counting down to it would show these calls as expired while
         // they are in fact still waiting.
@@ -404,22 +424,6 @@ impl BatchGate<'_> {
                 }
             }))
             .await;
-        // #2770: a timeout means whoever was at the terminal walked away;
-        // reach them outside it. A move to the background (#2712) was the
-        // user's own act and already announces its waiting calls.
-        if why == Escalation::TimedOut
-            && let Some(alert) = watch.alert()
-        {
-            let labels: Vec<String> = rest
-                .iter()
-                .map(|(_, c)| mur_common::hitl::label::decision_label(&c.tool_name, &c.tool_input))
-                .collect();
-            let calls: Vec<_> = labels
-                .iter()
-                .map(|l| super::park_alert::Waiting { label: l })
-                .collect();
-            alert.announce(wait.batch_id, &calls);
-        }
     }
 }
 
