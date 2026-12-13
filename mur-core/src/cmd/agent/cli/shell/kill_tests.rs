@@ -129,8 +129,18 @@ fn done_still_clears_an_unconfirmed_slot() {
 
 #[test]
 fn kill_group_with_reports_the_kill_not_the_term() {
-    let mut term_fails_kill_ok = |_pid: u32, sig: i32| sig == SIGKILL_NUM;
+    // Tell TERM from KILL by call order, not by signal number: on Windows
+    // both constants are 0, so comparing `sig` cannot separate them.
+    let mut n = 0;
+    let mut term_fails_kill_ok = |_pid: u32, _sig: i32| {
+        n += 1;
+        n == 2
+    };
     assert!(kill_group_with(PID, &mut term_fails_kill_ok));
-    let mut term_ok_kill_fails = |_pid: u32, sig: i32| sig == SIGTERM_NUM;
+    let mut n = 0;
+    let mut term_ok_kill_fails = |_pid: u32, _sig: i32| {
+        n += 1;
+        n == 1
+    };
     assert!(!kill_group_with(PID, &mut term_ok_kill_fails));
 }
