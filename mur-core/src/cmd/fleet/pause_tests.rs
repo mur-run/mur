@@ -253,25 +253,98 @@ fn target_in(home: &Path) -> PathBuf {
     target
 }
 
+/// How long a [`Rendezvous`] waits for the other writer before failing the
+/// test, so a stuck peer surfaces as a failure rather than a CI timeout.
+const RENDEZVOUS_DEADLINE: Duration = Duration::from_secs(30);
+
+/// A reusable meeting point for `parties` threads that, unlike
+/// [`std::sync::Barrier`], cannot hang: a party that panics breaks it (via
+/// [`RendezvousSeat`]), which releases everyone waiting, and every wait is
+/// bounded by [`RENDEZVOUS_DEADLINE`] (#2829 review).
+struct Rendezvous {
+    parties: usize,
+    /// (arrivals so far across all rounds, broken by a panicking party)
+    state: std::sync::Mutex<(usize, bool)>,
+    cv: std::sync::Condvar,
+}
+
+impl Rendezvous {
+    fn new(parties: usize) -> Self {
+        Self {
+            parties,
+            state: std::sync::Mutex::new((0, false)),
+            cv: std::sync::Condvar::new(),
+        }
+    }
+
+    /// Wait until every party has reached `round` (1-based). Returns `false`
+    /// when another party failed first: the caller should stop quietly and
+    /// let that party's panic be the reported failure. Panics on timeout.
+    fn wait(&self, round: usize) -> bool {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.0 += 1;
+        self.cv.notify_all();
+        let goal = self.parties * round;
+        let (st, timeout) = self
+            .cv
+            .wait_timeout_while(st, RENDEZVOUS_DEADLINE, |st| !st.1 && st.0 < goal)
+            .unwrap_or_else(|e| e.into_inner());
+        if st.1 {
+            return false;
+        }
+        assert!(
+            !timeout.timed_out(),
+            "rendezvous round {round}: only {} of {goal} arrivals within {RENDEZVOUS_DEADLINE:?}",
+            st.0
+        );
+        true
+    }
+
+    fn seat(&self) -> RendezvousSeat<'_> {
+        RendezvousSeat(self)
+    }
+}
+
+/// Held by each party for its whole run: if the party panics, dropping the
+/// seat breaks the rendezvous so the others stop waiting for it.
+struct RendezvousSeat<'a>(&'a Rendezvous);
+
+impl Drop for RendezvousSeat<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let mut st = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.1 = true;
+            self.0.cv.notify_all();
+        }
+    }
+}
+
 /// #2828 deterministic overlap: both writers hold a staged temp file at the
 /// same moment, so the old shared `<sentinel>.tmp` could not have served
-/// both. Each side waits on the barrier exactly once, before committing: a
-/// wait inside the persist seam would hang if a denied replace re-entered it.
+/// both. Neither wait sits inside the persist seam, so a denied replace that
+/// re-entered it could not hang. The waits go through [`Rendezvous`], so a
+/// writer that fails while staging or checking fails the test instead of
+/// leaving its peer parked forever.
 #[test]
 fn two_writers_hold_distinct_temp_files_at_the_same_time() {
     let home = tempfile::tempdir().unwrap();
     let h = home.path();
     save_dev(h);
-    let barrier = std::sync::Barrier::new(2);
+    let meet = Rendezvous::new(2);
     let seen_together = std::sync::atomic::AtomicUsize::new(0);
     std::thread::scope(|s| {
         for id in ["run-a", "run-b"] {
-            let (barrier, seen) = (&barrier, &seen_together);
+            let (meet, seen) = (&meet, &seen_together);
             s.spawn(move || {
+                let _seat = meet.seat();
                 let (tmp, _) = stage_pause_sentinel(h, "dev", id).expect("stage");
-                barrier.wait();
+                if !meet.wait(1) {
+                    return;
+                }
                 seen.fetch_max(leftover_tmp(h).len(), std::sync::atomic::Ordering::SeqCst);
-                barrier.wait();
+                if !meet.wait(2) {
+                    return;
+                }
                 commit_pause_sentinel(h, "dev", tmp, &mut |t, p| t.persist(p).map(|_| ()))
                     .expect("write must not fail");
             });
@@ -285,6 +358,31 @@ fn two_writers_hold_distinct_temp_files_at_the_same_time() {
     let got = control::paused_run_id(h, "dev").expect("sentinel parses");
     assert!(got == "run-a" || got == "run-b", "torn run_id: {got:?}");
     assert!(leftover_tmp(h).is_empty());
+}
+
+/// A party that fails before the first round must release its peer instead
+/// of leaving it waiting: this is the hang the plain `Barrier` had.
+#[test]
+fn a_failing_party_releases_its_peer_from_the_rendezvous() {
+    let meet = Rendezvous::new(2);
+    let started = Instant::now();
+    let (peer, failer) = std::thread::scope(|s| {
+        let peer = s.spawn(|| {
+            let _seat = meet.seat();
+            meet.wait(1)
+        });
+        let failer = s.spawn(|| {
+            let _seat = meet.seat();
+            panic!("staging failed");
+        });
+        (peer.join(), failer.join())
+    });
+    assert!(failer.is_err(), "the failing party panicked");
+    assert_eq!(peer.ok(), Some(false), "the peer was released, not passed");
+    assert!(
+        started.elapsed() < RENDEZVOUS_DEADLINE,
+        "released, not timed out"
+    );
 }
 
 /// Assert `text` is one whole sentinel body for one of `ids`: exactly the
