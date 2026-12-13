@@ -1,0 +1,244 @@
+# MUR A2A Profile
+
+> **Status: DRAFT.** Describes what the `mur-agent-runtime` crate implements today.
+> The wire surface is derived from A2A v0.3 (2025-07-30). The current A2A release is
+> v1.0.1 (2026-05-26), and MUR has **not** yet been brought up to it. This document is
+> a statement of the gap, not a claim of conformance. Do not claim interoperability with
+> stock A2A clients on the strength of it.
+
+## 1. Scope and positioning
+
+MUR agents talk to each other (and to local tools such as the `mur` CLI, the Hub GUI and
+chat bridges) over JSON-RPC 2.0. The method names and the message/task model follow
+A2A v0.3. The transports, discovery and identity model are MUR's own.
+
+A2A v1.0 has a section on custom protocol bindings. As we read it, a custom binding is
+permitted if it (a) implements every core operation, (b) keeps a data model equivalent to
+the specification, (c) fully documents how service parameters are carried, and (d) documents
+how each A2A error is mapped. MUR's `unix-socket`, `stdio` and `tcp+noise` transports are
+intended to become such custom bindings. **That is the target positioning, not today's
+state:** (a), (b) and (d) are not met until the work in section 8 is done, and (c) is only
+partly documented here (section 3).
+
+This document therefore has two jobs:
+
+1. Specify the MUR dialect as it exists now, so third parties can implement a compatible
+   client or server.
+2. Record, in section 8, every known difference from A2A v1.0.x, so the alignment work is
+   a checklist rather than a rediscovery.
+
+Normative keywords (MUST, SHOULD, MAY) are used as in RFC 2119.
+
+## 2. Versioning
+
+A MUR card carries two independent version fields:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `protocolVersion` | string, currently the literal text a2a/0.3 | The A2A revision the method names and message model are derived from. **Not** the `0.3.0` string the official v0.3 spec used. |
+| `proto_version` | integer, currently `8` | MUR method-surface version. Bumped only on an incompatible change to a method (a method is added, or its params/result contract changes). |
+
+A client MUST NOT call a method whose minimum proto version exceeds the `proto_version`
+the peer advertises. Features introduced after proto 1 are gated this way (for example
+`turn/heartbeat` is emitted from proto 2, `hitl/list` and `hitl/forget` from proto 3).
+
+### 2.1 Relation to A2A v1.0.x
+
+| Aspect | A2A v1.0.x | MUR today |
+|---|---|---|
+| Version declaration | Per interface: `supportedInterfaces[].protocolVersion` | Single top-level `protocolVersion` string |
+| Version negotiation | Client sends an `A2A-Version` header; unsupported versions get VersionNotSupportedError (-32009). An empty value from a 0.3 client is treated as 0.3. | None. `proto_version` is advertised, never negotiated. |
+
+Planned direction: when MUR adopts v1.0, the card advertises the A2A version per interface
+and keeps `proto_version` only for MUR extension methods. Until then, treat the a2a/0.3 string as
+"v0.3-derived", never as "v0.3 compatible".
+
+## 3. Transports
+
+An agent enables any subset of the following. The card's `endpoints` array lists the ones
+that are live.
+
+| Transport id | Framing | Authentication | Reachability |
+|---|---|---|---|
+| `unix-socket` | Newline-delimited JSON-RPC 2.0, max 16 MiB per line | OS peer credentials (`SO_PEERCRED`) | `local` |
+| `stdio` | Newline-delimited JSON-RPC 2.0, max 16 MiB per line | Parent process | `local` |
+| `tcp+noise` | `Noise_XK_25519_ChaChaPoly_BLAKE2s` handshake, then 4-byte big-endian length prefix + payload, max 16 MiB per frame | Noise static keys (see 3.1) | `lan` |
+
+Server-to-client notifications (for example `message/delta`, `task/progress`,
+`turn/heartbeat`) are JSON-RPC notifications (no `id`) written on the same connection.
+
+A separate HTTP webhook receiver (`POST /agents/<slug>/webhook`, HMAC-signed with
+`X-Mur-Signature`) exists for inbound platform events. It is **not** an A2A transport and
+does not carry JSON-RPC.
+
+### 3.1 Noise XK
+
+- The responder's static key is its X25519 secret, derived from its Ed25519 identity key.
+- The initiator MUST know the responder's static public key before dialing. It obtains it
+  from the responder's card (`pubkey`, converted to X25519).
+- Each Noise transport message carries one JSON-RPC payload in the length-prefixed frame
+  described above.
+
+## 4. Identity and authorization
+
+- Every agent has an Ed25519 identity. The card publishes `pubkey`, `algorithm` and
+  `key_version`.
+- Peers are **pinned**: an agent accepts calls only from peers whose public key is listed
+  in its own trusted-peer set. There is no certificate authority and no `securitySchemes`
+  negotiation.
+- Transport authentication does not by itself authorize a caller. Bridges and other
+  non-local senders wrap each request in a `SignedEnvelope`:
+
+```text
+SignedEnvelope {
+  payload: bytes                 // canonical-JSON JSON-RPC request
+  sig: bytes                     // 64-byte Ed25519 signature over payload
+  key_version: u32
+  bridge_pubkey_multibase: string
+}
+```
+
+  Verification runs regardless of transport and rejects any sender whose key is not pinned.
+
+### 4.1 Key rotation
+
+During a rotation grace window the card additionally carries:
+
+| Field | Meaning |
+|---|---|
+| `previous_pubkey` | The key being retired. |
+| `previous_key_version` | Its version. |
+| `grace_expires_at` | RFC 3339 timestamp. |
+
+These fields are present only while `grace_expires_at` is in the future. A peer that fails a
+handshake against `pubkey` MAY retry against `previous_pubkey` until that time.
+
+## 5. Agent Card
+
+The card is obtained by calling the JSON-RPC method `agent/card` (no params) over any
+enabled transport. MUR does **not** serve `/.well-known/agent-card.json`.
+
+Fields:
+
+| Field | Notes |
+|---|---|
+| `protocolVersion`, `proto_version` | See section 2. |
+| `name`, `id`, `displayName`, `version`, `description` | Identity and presentation. `name` is the lowercase slug. |
+| `pubkey`, `algorithm`, `key_version` | See section 4. |
+| `capabilities` | Free-form capability list from the agent profile. |
+| `transports` | Array of transport ids. |
+| `endpoints` | Array of `{transport, url, reachability}`. `url` is `tcp://host:port`, `unix://path` or `pipe://self`. |
+| `deployment` | `{type, region, environment}`. |
+| `persona` | `{category, traits}`. |
+| `skills` | Array of `{id}`. |
+| `installed_skills` | Array of `{name, version, publisher, description, category, tags, triggers, abstract, transfer_chain}`. |
+| `entitlements` | The agent's sandbox entitlements. |
+
+> TODO before publishing: replace this table with a full example captured from a real
+> `mur agent card <name>` run. Do not hand-write the example.
+
+## 6. Methods
+
+### 6.1 Core methods (names shared with A2A v0.3)
+
+| Method | Params | Result |
+|---|---|---|
+| `agent/card` | none | Card (section 5). |
+| `message/send` | `{message, context?, limits?, needs?, session_id?}` | Task result. Streams `message/delta` notifications while generating. |
+| `tasks/get` | `{id}` | `{id, state, ...}` |
+| `tasks/cancel` | `{id}` | `{id, state: "cancelled"}` |
+| `tasks/list` | optional filter | Currently returns an empty list; history is not persisted. |
+
+`message.role` is `user`, `agent` or `system`. `message.parts[]` items are tagged with `kind`:
+`text` (`{text}`) or `data` (`{mimeType, data}`).
+
+Task states: `submitted`, `working`, `completed`, `failed`, `cancelled`. MUR has no
+`input-required`, `rejected`, `auth-required` or `unknown` state; a human approval is a
+separate HITL request (section 6.2), not a task state.
+
+### 6.2 MUR extension methods
+
+These have no A2A counterpart. Clients that only need the core surface can ignore them.
+
+| Method | Purpose |
+|---|---|
+| `channel/delegate` | Hand work to an agent through a signed channel. |
+| `tools/list`, `tools/call` | Inspect and invoke the agent's tools. |
+| `turn/steer` | Inject a user message into a running turn. |
+| `skills/get` | Fetch an installed skill. |
+| `tool/hitl_respond` | Answer a pending human-in-the-loop approval. |
+| `shim/hello` | MCP shim handshake. |
+| `model/set`, `effort/set` | Per-session model and effort overrides. |
+| `memory/reload` | Reload agent memory. |
+| `secret/set`, `secret/delete` | Manage agent secrets (owner-only). |
+
+Notifications: `message/delta`, `task/progress`, `turn/heartbeat`, `tool/approval_needed`.
+
+### 6.3 Errors
+
+Errors use the JSON-RPC error object. Standard codes (-32700, -32600, -32602, -32603) apply.
+MUR-specific codes:
+
+| Code | Meaning |
+|---|---|
+| -32000 | Task not found |
+| -32001 | Task already completed |
+| -32002 | Task cancelled |
+| -32010 | Unsupported capability |
+| -32011 | Communication denied (peer not permitted) |
+| -32012 / -32013 | Approval expired / refused |
+| -32020 .. -32026 | Channel and conversation errors |
+| -32030 | Server busy |
+
+> Note: A2A v0.3 and v1.0.1 both assign -32001 to "task not found" and v1.0.1 assigns -32002
+> to "task not cancelable". MUR assigns -32000 to task not found, -32001 to "already completed"
+> and -32002 to "cancelled". A stock client will misread MUR's task errors.
+
+## 7. Security considerations
+
+- The Unix socket and stdio transports provide no peer authentication beyond the OS;
+  authorization comes from the pinned-peer check and `SignedEnvelope` verification.
+- Noise XK authenticates the responder to the initiator and proves the initiator holds a
+  static key. It does not prove the initiator is allowed to act in any particular role.
+- Frames above 16 MiB are rejected before allocation.
+
+## 8. Differences from A2A v1.0.x
+
+Comparison column source: the specification markdown and the protobuf definition in the
+`a2aproject/A2A` repository at tag `v1.0.1` (released 2026-05-28). The official site was
+unreachable from the authoring environment, so nothing here was cross-checked against it. The
+`v1.1.0-rc` tag was not read.
+
+| Area | A2A v1.0.x | MUR today | Work to align |
+|---|---|---|---|
+| Method names | SendMessage, GetTask, ListTasks, CancelTask, SubscribeToTask, GetExtendedAgentCard | `message/send`, `tasks/get`, `tasks/list`, `tasks/cancel`, `agent/card` | Rename; keep old names as aliases for one release |
+| Card structure | `supportedInterfaces[]` with `url`, `protocolBinding`, `protocolVersion` | Top-level `protocolVersion`, `endpoints[]`, `transports[]` | Emit `supportedInterfaces`; map each MUR transport to a custom binding |
+| Card discovery | HTTP(S) well-known card plus extended card | JSON-RPC `agent/card` only; no extended card | Add GetExtendedAgentCard; decide whether an HTTP surface is in scope |
+| Version negotiation | `Major.Minor` in the `A2A-Version` HTTP header; empty means `0.3`; unsupported returns VersionNotSupportedError (-32009) | None; MUR transports carry no HTTP headers | Define the carrier on each transport (custom-binding requirement c) |
+| Error codes | A2A errors occupy -32001 to -32009 (TaskNotFoundError -32001, TaskNotCancelableError -32002); `error.data` is an array of objects with `@type`, preferably `google.rpc.ErrorInfo` | Task not found is -32000; -32001 means "already completed" and -32002 "cancelled" (collide with A2A); MUR codes -32010 to -32030 sit inside the spec's `-32001..-32099` range; `data` is a single object, mostly absent | Remap -32000..-32002; move MUR codes to a block outside the A2A range; emit `data` as an array |
+| Task states | `TASK_STATE_*` enumeration: `UNSPECIFIED, SUBMITTED, WORKING, COMPLETED, FAILED, CANCELED, INPUT_REQUIRED, REJECTED, AUTH_REQUIRED` | 5 lowercase states, spelled `Cancelled`; HITL approval is a separate mechanism | Map HITL parking to `INPUT_REQUIRED`; add `REJECTED`; rename to the `TASK_STATE_*` wire form |
+| ListTasks | Specified, with filtering and pagination | `tasks/list` always returns an empty list | Implement or hide from the card |
+| Streaming | SubscribeToTask | `message/send` plus `message/delta` notifications | Add subscription method |
+| Push notifications | Defined | Not implemented | Out of scope for the first alignment |
+| Auth | Declared in the card | Pinned Ed25519 peers, Noise XK, `SignedEnvelope` | Document as a custom-binding security model |
+| Message and Task data model | Message: `message_id, context_id, task_id, role, parts, metadata, extensions, reference_task_ids`. Task: `id, context_id, status, artifacts, history, metadata` | v0.3-derived | Field names read from the proto only; **not compared field by field.** `Part`, `Artifact`, `AgentCard`, streaming event shapes, push notifications and pagination for the list-tasks method were not read. |
+| Transport binding | The JSON-RPC binding runs over HTTP(S), with SSE for streaming (spec 9.1) | Newline-framed JSON-RPC over unix socket, stdio and Noise XK TCP; one non-A2A webhook route | MUR stays a custom binding even after renaming methods; decide separately whether to add HTTP |
+
+Conformance to the custom-binding requirements (section 1) is blocked on the first four
+rows and on the data-model comparison in the last row.
+
+## 9. Conformance
+
+There is no conformance suite yet. Until one exists, an implementation is "MUR-profile
+compatible" only if it passes the card, `message/send`, `tasks/get` and `tasks/cancel`
+cases in `mur-agent-runtime/tests/` against a live agent.
+
+## 10. Open items before publishing
+
+- [ ] Replace the card table with captured `mur agent card` output.
+- [ ] Verify the v1.0.x comparison column against the official site (read from the GitHub `v1.0.1` copy only).
+- [ ] Compare the Message / Part / Artifact / Task data model against v1.0 field by field (section 8; only Message and Task field names were read).
+- [ ] Check whether an official conformance suite exists.
+- [ ] Confirm which extension methods are stable enough to document as public.
+- [ ] Decide whether `tasks/list` ships as empty or is hidden from the card.
+- [ ] Run `mur verify --file docs/architecture/a2a-profile.md`.
