@@ -6,7 +6,8 @@
 //! removed, the run keeps going). It never returns success without a
 //! checkpoint on disk.
 
-use std::path::Path;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
@@ -135,6 +136,122 @@ pub fn pause_fleet(mur_home: &Path, name: &str, progress: &mut dyn FnMut(&str)) 
     }
 }
 
+/// How a finished temp file is moved over the sentinel. A seam so tests can
+/// force an overlap, a contended replace, or a failure deterministically.
+type Persist<'a> =
+    dyn FnMut(tempfile::NamedTempFile, &Path) -> Result<(), tempfile::PersistError> + 'a;
+
+/// Atomically write the pause sentinel naming `run_id`, returning the request
+/// it recorded. Each writer gets its own uniquely named temp file in the fleet
+/// dir, so two concurrent `pause` calls cannot interleave their bytes or race
+/// each other's rename (#2828).
+fn write_pause_sentinel(
+    mur_home: &Path,
+    name: &str,
+    run_id: &str,
+) -> Result<control::PauseRequest> {
+    write_pause_sentinel_with(mur_home, name, run_id, &mut |tmp, target| {
+        tmp.persist(target).map(|_| ())
+    })
+}
+
+fn write_pause_sentinel_with(
+    mur_home: &Path,
+    name: &str,
+    run_id: &str,
+    persist: &mut Persist<'_>,
+) -> Result<control::PauseRequest> {
+    let (tmp, request) = stage_pause_sentinel(mur_home, name, run_id)?;
+    commit_pause_sentinel(mur_home, name, tmp, persist)?;
+    Ok(request)
+}
+
+/// Build the sentinel body in this writer's own temp file in the fleet dir,
+/// under a fresh `request_id` that names this one `pause` call. Unlocked:
+/// writers stage in parallel, and nothing reads a temp file.
+fn stage_pause_sentinel(
+    mur_home: &Path,
+    name: &str,
+    run_id: &str,
+) -> Result<(tempfile::NamedTempFile, control::PauseRequest)> {
+    let sentinel = control::paused_path(mur_home, name);
+    let dir = sentinel
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("pause sentinel has no parent dir"))?;
+    let request_id = uuid::Uuid::new_v4().to_string();
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    write!(
+        tmp,
+        "run_id: {run_id}\nrequest_id: {request_id}\nrequested_at: {}\n",
+        chrono::Utc::now().to_rfc3339()
+    )?;
+    tmp.as_file().sync_all()?;
+    let request = control::PauseRequest {
+        run_id: run_id.to_string(),
+        request_id: Some(request_id),
+    };
+    Ok((tmp, request))
+}
+
+/// Move a staged temp file over the sentinel under
+/// [`control::sentinel_lock`], which orders it against every check-then-remove
+/// of the sentinel.
+fn commit_pause_sentinel(
+    mur_home: &Path,
+    name: &str,
+    tmp: tempfile::NamedTempFile,
+    persist: &mut Persist<'_>,
+) -> Result<PathBuf> {
+    let sentinel = control::paused_path(mur_home, name);
+    let _lock = control::sentinel_lock(mur_home, name)?;
+    persist_with_retry(tmp, &sentinel, cfg!(windows), PERSIST_RETRY_BUDGET, persist)?;
+    Ok(sentinel)
+}
+
+/// Wall-clock budget for retrying a contended sentinel replace on Windows.
+/// A deadline, not a count, so coarse sleep granularity cannot stretch it. It
+/// gates whether another attempt starts, not the total: the attempt begun just
+/// before the deadline still runs, so the call can outlast it by one replace.
+const PERSIST_RETRY_BUDGET: Duration = Duration::from_secs(2);
+/// Pause between those retries.
+const PERSIST_RETRY_DELAY: Duration = Duration::from_millis(5);
+
+/// Move `tmp` over `target`. On Windows, `MoveFileEx` fails with
+/// `ERROR_ACCESS_DENIED` while another writer's replace of the same target is
+/// still in flight (the old file is delete-pending), so with `retry_denied`
+/// a `PermissionDenied` is retried until `budget` is spent. Elsewhere the
+/// first error is final, because `rename` replaces atomically and does not
+/// contend. On any error the temp file is dropped, which deletes it.
+fn persist_with_retry(
+    mut tmp: tempfile::NamedTempFile,
+    target: &Path,
+    retry_denied: bool,
+    budget: Duration,
+    persist: &mut Persist<'_>,
+) -> std::io::Result<()> {
+    let deadline = Instant::now() + budget;
+    loop {
+        match persist(tmp, target) {
+            Ok(()) => return Ok(()),
+            Err(e)
+                if retry_denied
+                    && e.error.kind() == std::io::ErrorKind::PermissionDenied
+                    && Instant::now() < deadline =>
+            {
+                tmp = e.file;
+                std::thread::sleep(
+                    PERSIST_RETRY_DELAY.min(deadline.saturating_duration_since(Instant::now())),
+                );
+                // The sleep can reach the deadline; no attempt starts past it.
+                if Instant::now() >= deadline {
+                    return Err(e.error);
+                }
+            }
+            Err(e) => return Err(e.error),
+        }
+    }
+}
+
 fn request_pause(
     mur_home: &Path,
     name: &str,
@@ -142,14 +259,7 @@ fn request_pause(
     progress: &mut dyn FnMut(&str),
 ) -> Result<String> {
     checkpoint::clear_pause_refusal(mur_home, name, run_id);
-    let sentinel = control::paused_path(mur_home, name);
-    let body = format!(
-        "run_id: {run_id}\nrequested_at: {}\n",
-        chrono::Utc::now().to_rfc3339()
-    );
-    let tmp = sentinel.with_extension("tmp");
-    std::fs::write(&tmp, body)?;
-    std::fs::rename(&tmp, &sentinel)?;
+    let request = write_pause_sentinel(mur_home, name, run_id)?;
     progress(&format!("Pausing fleet '{name}' (run {run_id})…"));
 
     let deadline = Instant::now() + PAUSE_WAIT;
@@ -163,16 +273,16 @@ fn request_pause(
                 ));
             }
             Poll::Refused(why) => {
-                let _ = std::fs::remove_file(&sentinel);
+                control::remove_pause_if_unchanged(mur_home, name, &request);
                 bail!("fleet '{name}' cannot be paused, the run keeps going: {why}");
             }
             Poll::Stopped => {
-                let _ = std::fs::remove_file(&sentinel);
+                control::remove_pause_if_unchanged(mur_home, name, &request);
                 bail!("fleet '{name}' was stopped while pausing; stop wins over pause");
             }
             Poll::Finished => {
                 // The run ended without a checkpoint (it finished first, or died).
-                let _ = std::fs::remove_file(&sentinel);
+                control::remove_pause_if_unchanged(mur_home, name, &request);
                 bail!(
                     "fleet '{name}': the run finished before the pause took effect — nothing to resume"
                 );
@@ -238,232 +348,5 @@ fn poll(mur_home: &Path, name: &str, run_id: &str, is_held: &mut dyn FnMut() -> 
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use mur_common::fleet::Fleet;
-
-    fn save_dev(home: &Path) {
-        store::save_fleet(
-            home,
-            &Fleet {
-                name: "dev".into(),
-                display_name: String::new(),
-                goal: "g".into(),
-                router: None,
-                members: vec!["pm".into()],
-                channel_id: "fleet-dev".into(),
-                procedure: vec![],
-                team_id: None,
-                rules: vec![],
-                skills: vec![],
-                loop_cfg: None,
-                parallel: None,
-                hitl: None,
-                requires_programs: vec![],
-                limits: None,
-                needs: vec![],
-            },
-        )
-        .unwrap();
-    }
-
-    #[test]
-    fn pause_with_no_running_run_is_refused_and_writes_nothing() {
-        let home = tempfile::tempdir().unwrap();
-        save_dev(home.path());
-        let err = cmd_fleet_pause(home.path(), "dev").expect_err("nothing to pause");
-        assert_eq!(format!("{err}"), "fleet 'dev' has no running run to pause");
-        assert!(!control::paused_path(home.path(), "dev").exists());
-    }
-
-    #[test]
-    fn pause_on_a_stopped_fleet_is_refused() {
-        let home = tempfile::tempdir().unwrap();
-        save_dev(home.path());
-        control::cmd_fleet_stop(home.path(), "dev").unwrap();
-        let err = cmd_fleet_pause(home.path(), "dev").expect_err("stopped");
-        assert_eq!(
-            format!("{err}"),
-            "fleet 'dev' is stopped; stop wins over pause"
-        );
-        assert!(!control::paused_path(home.path(), "dev").exists());
-    }
-
-    fn checkpoint_for(run_id: &str) -> checkpoint::Checkpoint {
-        checkpoint::Checkpoint {
-            schema: checkpoint::CHECKPOINT_SCHEMA,
-            run_id: run_id.into(),
-            iteration_run_id: format!("{run_id}-0"),
-            fleet: "dev".into(),
-            iteration: 0,
-            spent_usd: 0.0,
-            active_elapsed_ms: 0,
-            stuck_elapsed_ms: 0,
-            start_seq: 0,
-            job_id: None,
-            goal_override: None,
-            deadline_ms: 60_000,
-            stuck_ms: None,
-            cost_usd: None,
-            hitl_unanswered: "defer".into(),
-            target_cwd: None,
-            procedure: vec![],
-            paused_at: "t".into(),
-            binary_version: "test".into(),
-        }
-    }
-
-    /// Design §8.5 / §10 "Stale sentinel": the lock is held on the first
-    /// look, then the loop checkpoints and releases it before the second.
-    /// That run paused; `pause` must say so, not "finished".
-    #[test]
-    fn a_run_that_checkpoints_while_pause_looks_is_reported_paused() {
-        let home = tempfile::tempdir().unwrap();
-        save_dev(home.path());
-        let mut calls = 0;
-        let mut is_held = || {
-            calls += 1;
-            if calls == 1 {
-                return true;
-            }
-            checkpoint::save(home.path(), &checkpoint_for("r1")).unwrap();
-            false
-        };
-        assert_eq!(poll(home.path(), "dev", "r1", &mut is_held), Poll::Paused);
-    }
-
-    /// Negative control: the lock goes away with no checkpoint — finished.
-    #[test]
-    fn a_run_that_exits_without_a_checkpoint_is_reported_finished() {
-        let home = tempfile::tempdir().unwrap();
-        save_dev(home.path());
-        let mut calls = 0;
-        let mut is_held = || {
-            calls += 1;
-            calls == 1
-        };
-        assert_eq!(poll(home.path(), "dev", "r1", &mut is_held), Poll::Finished);
-    }
-
-    #[test]
-    fn phase_is_paused_only_once_the_record_says_so() {
-        use crate::run_status::{RUN_SCHEMA, RunKind, RunState, State};
-        let home = tempfile::tempdir().unwrap();
-        let h = home.path();
-        save_dev(h);
-        assert_eq!(phase(h, "dev"), PausePhase::None, "no sentinel");
-        std::fs::write(control::paused_path(h, "dev"), "run_id: r1\n").unwrap();
-        // Sentinel, no live run, no Paused record: nothing is pausing.
-        assert_eq!(phase(h, "dev"), PausePhase::None);
-        let now = chrono::Utc::now();
-        let rec = RunState {
-            schema: RUN_SCHEMA,
-            run_id: "r1".into(),
-            // A fleet run is recorded in its fleet's tree (#2316).
-            channel_id: Some("fleet-dev".into()),
-            kind: RunKind::Fleet,
-            label: "fleet dev loop".into(),
-            pid: 1,
-            started_at: now,
-            last_heartbeat_at: Some(now),
-            state: State::Paused,
-            steps: vec![],
-            blocked_on: None,
-            binary_version: "test".into(),
-            build_sha: String::new(),
-        };
-        crate::run_status::store::save(h, &rec).unwrap();
-        assert_eq!(phase(h, "dev"), PausePhase::Paused);
-        // A sentinel for another run never reads as this fleet being paused
-        // by r1's record.
-        std::fs::write(control::paused_path(h, "dev"), "run_id: r2\n").unwrap();
-        assert_eq!(phase(h, "dev"), PausePhase::None);
-    }
-
-    /// #2554: a crashed loop leaves progress with no `finished_at`. A one-shot
-    /// run then holds the lock, but it writes no progress and reads no pause
-    /// marker, so that stale record must not make it the run to pause.
-    #[test]
-    fn a_one_shot_run_over_a_crashed_loops_progress_is_not_pausable() {
-        let home = tempfile::tempdir().unwrap();
-        let h = home.path();
-        save_dev(h);
-        unfinished_progress("r1").save(h, "dev");
-        let lock = run_lock::acquire_one_shot(h, "dev").unwrap();
-        assert!(!pausable(h, "dev"));
-        let err = cmd_fleet_pause(h, "dev").expect_err("a one-shot cannot be paused");
-        assert_eq!(
-            format!("{err}"),
-            "fleet 'dev' is on a one-shot run, which cannot be paused; only a `--loop` run can"
-        );
-        assert!(
-            !control::paused_path(h, "dev").exists(),
-            "no pause marker for a run that will never read it"
-        );
-        drop(lock);
-    }
-
-    /// #2554 review: the same, with pause landing after the one-shot took the
-    /// run lock but before it rewrote the crashed loop's owner file.
-    #[test]
-    fn a_one_shot_is_not_pausable_before_its_owner_file_is_written() {
-        let home = tempfile::tempdir().unwrap();
-        let h = home.path();
-        save_dev(h);
-        drop(run_lock::acquire(h, "dev").unwrap());
-        unfinished_progress("r1").save(h, "dev");
-        let lock = run_lock::acquire_one_shot_before_owner_write(h, "dev");
-        assert!(!pausable(h, "dev"));
-        cmd_fleet_pause(h, "dev").expect_err("a one-shot cannot be paused");
-        assert!(!control::paused_path(h, "dev").exists());
-        drop(lock);
-    }
-
-    fn unfinished_progress(run_id: &str) -> crate::cmd::fleet::progress::RunProgress {
-        crate::cmd::fleet::progress::RunProgress {
-            schema_version: 1,
-            run_id: run_id.into(),
-            question: "g".into(),
-            started_at: "t".into(),
-            finished_at: None,
-            outcome: None,
-            iteration: 0,
-            model: None,
-            budget_usd: None,
-            spend_usd: 0.0,
-            billable: None,
-            steps: vec![],
-            artifact_path: None,
-            error: None,
-            paused_at: None,
-        }
-    }
-
-    /// A goal-mode loop holds the run lock and writes progress but queues no
-    /// job: it must still read as pausable, or the Hub never offers Pause.
-    #[test]
-    fn a_goal_loop_with_no_jobs_is_pausable_while_it_holds_the_lock() {
-        let home = tempfile::tempdir().unwrap();
-        let h = home.path();
-        save_dev(h);
-        assert!(!pausable(h, "dev"), "no run");
-        unfinished_progress("r1").save(h, "dev");
-        assert!(
-            super::super::jobs::list_jobs(h, "dev")
-                .unwrap_or_default()
-                .is_empty()
-        );
-        assert!(!pausable(h, "dev"), "progress alone is not a live run");
-        let lock = run_lock::acquire(h, "dev").unwrap();
-        assert!(pausable(h, "dev"));
-        control::cmd_fleet_stop(h, "dev").unwrap();
-        assert!(!pausable(h, "dev"), "stop wins over pause");
-        drop(lock);
-    }
-
-    #[test]
-    fn pause_unknown_fleet_errors() {
-        let home = tempfile::tempdir().unwrap();
-        assert!(cmd_fleet_pause(home.path(), "nope").is_err());
-    }
-}
+#[path = "pause_tests.rs"]
+mod tests;

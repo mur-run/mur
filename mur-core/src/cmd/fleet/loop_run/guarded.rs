@@ -86,10 +86,13 @@ async fn run_guarded_inner(
     // orphan the paused run and reset its limits, design §8.4); a resume
     // re-runs admission — a stop (§6) or another resume may have landed
     // since `admit` — and must still hold the pause it admitted.
-    match &resume {
-        None => super::resume::refuse_fresh_run_over_pause(mur_home, name)?,
-        Some(r) => super::resume::revalidate_under_lock(mur_home, name, r)?,
-    }
+    let admitted_pause = match &resume {
+        None => {
+            super::resume::refuse_fresh_run_over_pause(mur_home, name)?;
+            None
+        }
+        Some(r) => Some(super::resume::revalidate_under_lock(mur_home, name, r)?),
+    };
     let mut fleet = store::load_fleet(mur_home, name)?;
     // Kept for the checkpoint: `fleet.goal` is overwritten below, and a resume
     // must carry the run-scoped goal, never `fleet.yaml`'s.
@@ -236,19 +239,10 @@ async fn run_guarded_inner(
         resume.as_ref().map(|r| r.hitl_unanswered),
         crate::executor::dag::default_unanswered(),
     );
-    if let Some(r) = &resume {
-        // Record `Running` (above), write `run_resumed`, drop the checkpoint,
-        // and `.paused` LAST. Deleting the checkpoint is the one commit point:
-        // every recovery path finds a run through `.paused`, so a checkpoint
-        // must never outlive it (design §5.4 step 6). Before the commit a
-        // `Running` record beside both reads as an interrupted resume; after
-        // it, the run is an ordinary crashed run and `.paused` is a stale
-        // leftover the next run or `stop` removes (§8.5). The checkpoint can
-        // not wait for the first resumed iteration: after that it would roll
-        // spend and elapsed time back.
-        super::resume::record_resumed(&svc, mur_home, &fleet, r);
-        checkpoint::remove(mur_home, name, &run_id);
-        let _ = std::fs::remove_file(super::super::control::paused_path(mur_home, name));
+    if let (Some(r), Some(seen)) = (&resume, &admitted_pause) {
+        // Record `Running` (above), then `run_resumed`, the checkpoint, and
+        // `.paused` LAST (design §5.4 step 6); see `commit_resume`.
+        super::resume::commit_resume(&svc, mur_home, name, &fleet, r, seen);
     }
 
     // ── Pre-dispatch triage ────────────────────────────────────────────────
