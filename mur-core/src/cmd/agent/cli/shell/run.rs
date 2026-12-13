@@ -117,6 +117,38 @@ pub const SIGTERM_NUM: i32 = 0;
 #[cfg(not(unix))]
 pub const SIGKILL_NUM: i32 = 0;
 
+/// Pids of children murmur has spawned and not yet reaped (#2851).
+///
+/// A pid is a number, not an identity: once the child is reaped the OS may
+/// hand it to an unrelated process, yet the slot and the job table keep the
+/// number until the UI handles `ShellDone`. A quit, `/kill` or `Drop` in that
+/// gap would signal a group murmur no longer owns — on Windows
+/// `taskkill /F /T` would take a stranger's whole tree. So the number is
+/// claimed at spawn, released in the same task that reaps the child, and
+/// [`signal_group`] refuses anything not claimed.
+static OWNED_PIDS: std::sync::Mutex<std::collections::BTreeSet<u32>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+fn owned_pids() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<u32>> {
+    // A poisoned set is still a valid set: nothing here can leave it half-edited.
+    OWNED_PIDS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Whether murmur still owns `pid`: spawned by us and not yet reaped.
+fn owns_pid(pid: u32) -> bool {
+    owned_pids().contains(&pid)
+}
+
+fn claim_pid(pid: u32) {
+    owned_pids().insert(pid);
+}
+
+fn release_pid(pid: u32) {
+    owned_pids().remove(&pid);
+}
+
 /// Signal a whole process group.
 ///
 /// Deliberately a local copy rather than `mur-agent-runtime`'s: the shared
@@ -128,7 +160,9 @@ pub const SIGKILL_NUM: i32 = 0;
 /// `cargo`'s `rustc` children running.
 ///
 /// Returns whether the signal was delivered or the group was already gone;
-/// `false` means a live group may remain and the caller may retry.
+/// `false` means a live group may remain and the caller may retry. A pid
+/// murmur no longer owns (see [`OWNED_PIDS`]: never spawned by us, or already
+/// reaped) counts as gone and is never signalled (#2851).
 #[cfg(unix)]
 pub fn signal_group(pid: u32, sig: i32) -> bool {
     // `killpg(0, …)` does NOT mean "no process" — POSIX defines pgid 0 as
@@ -136,7 +170,7 @@ pub fn signal_group(pid: u32, sig: i32) -> bool {
     // terminal session it runs in. `spawn` refuses to produce a 0, which is
     // the real defence; this is the second lock on that door, and it also
     // lets a state-machine test use 0 to mean "no real process".
-    if pid == 0 {
+    if pid == 0 || !owns_pid(pid) {
         return true;
     }
     // SAFETY: `pid` came from `Child::id()` of a child spawned as its own
@@ -160,7 +194,7 @@ pub fn signal_group(pid: u32, sig: i32) -> bool {
 /// weaker guarantee rather than pretending D5 holds identically here.
 #[cfg(not(unix))]
 pub fn signal_group(pid: u32, _sig: i32) -> bool {
-    if pid == 0 {
+    if pid == 0 || !owns_pid(pid) {
         return true;
     }
     let exit = std::process::Command::new("taskkill")
@@ -371,6 +405,7 @@ pub async fn spawn(
             "spawned shell reported no pid; refusing to run a command we could not signal",
         ));
     };
+    claim_pid(pid);
     Ok((child, pid))
 }
 
@@ -404,6 +439,7 @@ pub async fn spawn_argv(
             "spawned command reported no pid; refusing to run a command we could not signal",
         ));
     };
+    claim_pid(pid);
     Ok((child, pid))
 }
 
@@ -511,7 +547,11 @@ pub async fn run(
 
     let (done_tx, mut done_rx) = oneshot::channel();
     tokio::spawn(async move {
-        let _ = done_tx.send(child.wait().await);
+        let status = child.wait().await;
+        // Reaped: the pid is no longer ours (#2851). Release it here, before
+        // anything else can observe the exit and signal a recycled number.
+        release_pid(pid);
+        let _ = done_tx.send(status);
     });
 
     let mut cancel = cancel;

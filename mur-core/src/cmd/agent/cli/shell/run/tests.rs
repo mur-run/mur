@@ -534,3 +534,53 @@ fn non_ascii_image_names_still_read_as_a_table() {
     assert_eq!(tasklist_lists(&table, 1234), Some(false));
     assert_eq!(tasklist_lists(&table, 43), Some(true));
 }
+
+/// #2851: a pid murmur never spawned (or has stopped owning) is not ours to
+/// signal. A live group of someone else's stands in for a recycled pid: the
+/// real `signal_group` must leave it alone and report "nothing of ours left".
+#[cfg(unix)]
+#[tokio::test]
+async fn signal_group_ignores_a_pid_it_does_not_own() {
+    use std::os::unix::process::CommandExt;
+    let mut stranger = std::process::Command::new("sleep")
+        .arg("30")
+        .process_group(0)
+        .spawn()
+        .expect("spawn stranger");
+    let pid = stranger.id();
+    assert!(signal_group(pid, SIGKILL_NUM), "unowned pid reads as gone");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let alive = stranger.try_wait().expect("try_wait").is_none();
+    // Clean up regardless of the verdict.
+    let _ = stranger.kill();
+    let _ = stranger.wait();
+    assert!(alive, "signal_group killed a process murmur does not own");
+}
+
+/// #2851: the pid is released where the child is reaped, before `run` returns
+/// and long before the UI handles `ShellDone`.
+#[cfg(unix)]
+#[tokio::test]
+async fn run_releases_the_pid_once_the_child_is_reaped() {
+    let (tx, mut rx) = mpsc::channel(256);
+    let (_c_tx, c_rx) = oneshot::channel();
+    let (child, pid) = spawn("true", None).await.expect("spawn");
+    assert!(owns_pid(pid), "a spawned child is owned until reaped");
+    let end = run(child, pid, 1, tx, c_rx, None).await;
+    while rx.try_recv().is_ok() {}
+    assert!(matches!(end, ShellEnd::Exited(0)), "{end:?}");
+    assert!(!owns_pid(pid), "pid still owned after the child was reaped");
+}
+
+/// #2851: an owned live group is still signalled normally.
+#[cfg(unix)]
+#[tokio::test]
+async fn signal_group_still_kills_an_owned_group() {
+    let (mut child, pid) = spawn("sleep 30", None).await.expect("spawn");
+    assert!(signal_group(pid, SIGKILL_NUM));
+    let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+        .await
+        .expect("child dies")
+        .expect("wait");
+    assert!(!status.success());
+}
