@@ -112,7 +112,7 @@ pub use signal::{
 };
 
 pub use a2a::Message as A2aMessage;
-pub use a2a::{JsonRpcError, JsonRpcRequest, JsonRpcResponse, Task, TaskState};
+pub use a2a::{JsonRpcError, JsonRpcRequest, JsonRpcResponse, Task, TaskState, WireVersion};
 pub use agent::{
     AgentAppearance, AgentProfile, BehaviorPreset, DeploymentConfig, DeploymentType, Entitlements,
     ExecutionMode, FederationConfig, FileTransferConfig, HitlConfig, IdentityConfig, LockFile,

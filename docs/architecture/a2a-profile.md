@@ -53,7 +53,7 @@ Planned direction: when MUR adopts v1.0, the card advertises the A2A version per
 and keeps `proto_version` only for MUR extension methods. Until then, treat the a2a/0.3 string as
 "v0.3-derived", never as "v0.3 compatible".
 
-### 2.2 Proposed version carrier
+### 2.2 Version carrier
 
 A caller declares the A2A version it speaks with an optional top-level `a2a_version` member on
 the JSON-RPC request envelope, next to `jsonrpc`, `id`, `method` and `params`:
@@ -71,7 +71,27 @@ the JSON-RPC request envelope, next to `jsonrpc`, `id`, `method` and `params`:
   so a new caller can talk to an old runtime and gets 0.3 behaviour.
 - A version the runtime does not serve returns VersionNotSupportedError (-32009).
 
-Status: proposed, not implemented. Nothing reads `a2a_version` today.
+Status: implemented. `Dispatcher::dispatch` (`mur-agent-runtime/src/protocol/a2a_server.rs`) reads it
+once into a `WireVersion` (`mur-common/src/a2a.rs`) and passes it to `HandlerError::code(wire)` and
+`HandlerError::data(wire)`. The shape each mode takes:
+
+| Declared | `WireVersion` | Error codes | `error.data` |
+|---|---|---|---|
+| absent, empty, `0.3` | `Legacy` | exactly as before | exactly as before |
+| `1.0` | `V1` | `TaskNotFound` -32001; `TaskAlreadyCompleted` -32040; every other MUR code unchanged | array: a `google.rpc.ErrorInfo`, then any MUR payload |
+| anything else | none | -32009 VersionNotSupportedError | array with one `ErrorInfo` |
+
+`ErrorInfo.domain` is `a2a-protocol.org` for the errors the A2A spec defines and `mur.run` for
+MUR's own. Both are chosen here, not by the spec, and are still open to change.
+
+Not covered yet:
+
+- `refuse()` in `mur-agent-runtime/src/transport/unix_socket.rs` answers before dispatch and always uses the legacy code.
+- `serve.rs` (TCP) parses the version a second time for its dispatch-failure branch.
+- `HandlerError::TaskCancelled` was removed: nothing ever constructed it, and its -32002 now
+  belongs to TaskNotCancelableError. Nothing produces TaskNotCancelableError yet.
+- Server-initiated frames (`message/delta`, `turn/heartbeat`) keep their current shape for every
+  caller.
 
 ## 3. Transports
 
@@ -199,20 +219,23 @@ Notifications: `message/delta`, `task/progress`, `turn/heartbeat`, `tool/approva
 Errors use the JSON-RPC error object. Standard codes (-32700, -32600, -32602, -32603) apply.
 MUR-specific codes:
 
-| Code | Meaning |
-|---|---|
-| -32000 | Task not found |
-| -32001 | Task already completed |
-| -32002 | Task cancelled |
-| -32010 | Unsupported capability |
-| -32011 | Communication denied (peer not permitted) |
-| -32012 / -32013 | Approval expired / refused |
-| -32020 .. -32026 | Channel and conversation errors |
-| -32030 | Server busy |
+| Code (legacy / v0.3 caller) | Code (`a2a_version` 1.0) | Meaning |
+|---|---|---|
+| -32000 | -32001 | Task not found |
+| -32001 | -32040 | Task already completed |
+| -32009 | -32009 | Unsupported `a2a_version` |
+| -32010 | -32010 | Unsupported capability |
+| -32011 | -32011 | Communication denied (peer not permitted) |
+| -32012 / -32013 | -32012 / -32013 | Approval expired / refused |
+| -32020 .. -32026 | -32020 .. -32026 | Channel and conversation errors |
+| -32030 | -32030 | Server busy |
 
-> Note: A2A v0.3 and v1.0.1 both assign -32001 to "task not found" and v1.0.1 assigns -32002
-> to "task not cancelable". MUR assigns -32000 to task not found, -32001 to "already completed"
-> and -32002 to "cancelled". A stock client will misread MUR's task errors.
+> Note: A2A v0.3 and v1.0.1 both assign -32001 to "task not found". A request without
+> `a2a_version` (or with `0.3`) keeps MUR's legacy codes, so existing callers see no change.
+> A request carrying `a2a_version: "1.0"` gets -32001 for task not found, and the MUR-only
+> "already completed" moves to -32040 so it cannot be read as an A2A error. The v1.0.1
+> -32002 "task not cancelable" is not produced yet; the old "task cancelled" code was never
+> emitted and has been removed.
 
 ## 7. Security considerations
 
@@ -266,5 +289,7 @@ cases in `mur-agent-runtime/tests/` against a live agent.
 - [ ] Confirm which extension methods are stable enough to document as public.
 - [ ] Decide whether `tasks/list` ships as empty or is hidden from the card.
 - [ ] Decide the canonical-name rule for aliases (one rewrite at the top of `dispatch`, or per-table entries), then add the 1.0 names to `OWNER_METHODS`, `SUBMIT_METHODS`, `SUBMITTER_METHODS` and `method_min_proto` in the same change as the first alias.
-- [ ] Implement the `a2a_version` carrier (section 2.2) in the same change as the version-gated error codes; check the Swift/Kotlin/Python SDK envelopes first.
+- [x] Implement the `a2a_version` carrier (section 2.2) and the version-gated error codes.
+- [ ] Check how the Swift/Kotlin/Python SDKs build the request envelope, and fix `late_usage.rs` (typed check on the decoded code, accept both) before `mur-core` declares `1.0`.
+- [ ] Add `a2a_version` to `mur agent dial` and `mur agent send` so a caller can opt in; nothing in this repo declares a version yet.
 - [ ] Run `mur verify --file docs/architecture/a2a-profile.md`.

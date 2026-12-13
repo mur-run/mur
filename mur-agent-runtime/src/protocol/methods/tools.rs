@@ -215,7 +215,7 @@ mod tests {
             .handle(None, &stranger)
             .await
             .unwrap_err();
-        assert_eq!(e.code(), -32011, "{e}");
+        assert_eq!(e.code(mur_common::WireVersion::Legacy), -32011, "{e}");
         let e = ToolsCallHandler::new(runner)
             .handle(
                 Some(json!({ "task_id": "t-1", "name": "probe_tool" })),
@@ -223,7 +223,7 @@ mod tests {
             )
             .await
             .unwrap_err();
-        assert_eq!(e.code(), -32011, "{e}");
+        assert_eq!(e.code(mur_common::WireVersion::Legacy), -32011, "{e}");
     }
 
     #[tokio::test]

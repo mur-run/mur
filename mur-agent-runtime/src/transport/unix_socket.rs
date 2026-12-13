@@ -4,7 +4,7 @@
 use crate::communication_policy::AcceptPolicy;
 use crate::protocol::a2a_server::{Dispatcher, HandlerError, RequestContext};
 use futures::StreamExt;
-use mur_common::{JsonRpcError, JsonRpcRequest, JsonRpcResponse};
+use mur_common::{JsonRpcError, JsonRpcRequest, JsonRpcResponse, WireVersion};
 use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -230,7 +230,7 @@ pub async fn serve_unix_listener(
 async fn refuse(stream: tokio::net::UnixStream, reason: &str) {
     let (read, mut write) = stream.into_split();
     let mut framed = FramedRead::new(read, LinesCodec::new_with_max_length(MAX_LINE_BYTES));
-    let code = HandlerError::CommunicationDenied(String::new()).code();
+    let code = HandlerError::CommunicationDenied(String::new()).code(WireVersion::Legacy);
     while let Some(Ok(line)) = framed.next().await {
         let Ok(req) = serde_json::from_str::<JsonRpcRequest>(line.trim()) else {
             continue;

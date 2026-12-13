@@ -56,6 +56,7 @@ async fn call(
         id: Some(json!(1)),
         method: method.into(),
         params: Some(params),
+        a2a_version: None,
     };
     d.dispatch(req, ctx).await.unwrap()
 }

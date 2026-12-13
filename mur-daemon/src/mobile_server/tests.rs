@@ -132,6 +132,7 @@ fn make_envelope(id: &AgentIdentity, text: &str) -> SignedEnvelope {
         id: None,
         method: "message/send".to_string(),
         params: Some(serde_json::Value::Object(params)),
+        a2a_version: None,
     };
     let payload = serde_json::to_vec(&req).unwrap();
     sign_payload(payload, id, 1)

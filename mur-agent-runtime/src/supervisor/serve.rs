@@ -273,6 +273,8 @@ pub(super) async fn serve(boot: boot::Boot) -> anyhow::Result<()> {
                 // map HandlerError to a JSON-RPC error envelope so the caller
                 // always receives a well-formed response frame.
                 // TCP is request/reply with no per-connection streaming sink.
+                let wire =
+                    mur_common::WireVersion::parse(req.a2a_version.as_deref()).unwrap_or_default();
                 let resp = match d
                     .dispatch(req, &crate::protocol::a2a_server::RequestContext::none())
                     .await
@@ -283,9 +285,9 @@ pub(super) async fn serve(boot: boot::Boot) -> anyhow::Result<()> {
                         id: serde_json::Value::Null,
                         result: None,
                         error: Some(JsonRpcError {
-                            code: e.code(),
+                            code: e.code(wire),
                             message: e.to_string(),
-                            data: e.data(),
+                            data: e.data(wire),
                         }),
                     },
                 };

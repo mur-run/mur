@@ -434,7 +434,7 @@ mod gate {
             matches!(&err, HandlerError::InvalidParams(m) if m.contains("channel_seq")),
             "{err}"
         );
-        assert_eq!(err.code(), -32602);
+        assert_eq!(err.code(mur_common::WireVersion::Legacy), -32602);
     }
 
     /// E1: who wrote the turn is read from its signature, never told.
@@ -453,7 +453,7 @@ mod gate {
             matches!(&err, HandlerError::InvalidParams(m) if m.contains("originator")),
             "{err}"
         );
-        assert_eq!(err.code(), -32602);
+        assert_eq!(err.code(mur_common::WireVersion::Legacy), -32602);
         // Even with no channel named: the field is refused, not ignored.
         let bare = json!({ "context": { "originator": { "Human": {} } } });
         assert!(matches!(
@@ -475,7 +475,7 @@ mod gate {
             (HandlerError::ConversationBusy(String::new()), -32026),
         ];
         for (e, code) in codes {
-            assert_eq!(e.code(), code, "{e}");
+            assert_eq!(e.code(mur_common::WireVersion::Legacy), code, "{e}");
         }
     }
 
