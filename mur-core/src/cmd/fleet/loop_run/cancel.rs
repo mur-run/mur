@@ -14,29 +14,48 @@ pub(super) const CANCEL_JOB_ERROR: &str = "canceled by `mur fleet cancel`";
 
 /// Did this iteration end because the operator cancelled its job?
 ///
-/// Also the one place a satisfied sentinel is removed: once the latch is set
-/// the file has done its work whatever the outcome (Done, Failed or Stopped),
-/// and the latch, not the file, is what the loop reads from here on.
-/// `.stopped` still wins: if it is set too, the stopped branch ends the run.
+/// The latch answers, not the sentinel file: it is set only when Cancel is
+/// the reason the executor halted on, so a cap or a pause that decided the
+/// halt first is never relabelled a cancel. `.stopped` still wins: if it is
+/// set too, the stopped branch ends the run.
+///
+/// The sentinel is NOT removed here: it goes only once the job's outcome is
+/// on disk ([`clear_satisfied`]), so a crash in between leaves the request
+/// for a restart to honour instead of a `Running` job nobody can cancel.
 pub(super) fn cancelled_iteration(
     latch: &CancelLatch,
     out: &mur_common::pipeline::PipelineOutput,
     mur_home: &Path,
     name: &str,
-    job: Option<&Job>,
 ) -> bool {
-    if !latch.is_set() {
-        return false;
+    latch.is_set()
+        && out.status == mur_common::pipeline::PipelineStatus::Stopped
+        && !control::is_stopped(mur_home, name)
+}
+
+/// Remove a satisfied cancel sentinel, once the job file that records the
+/// outcome (Canceled, Failed on a refused cancel, or Canceled by a stop) has
+/// been saved. `saved == false` keeps the request: the job still reads
+/// `Running` on disk, and the request is what a restart acts on.
+pub(super) fn clear_satisfied(
+    latch: &CancelLatch,
+    mur_home: &Path,
+    name: &str,
+    job: Option<&Job>,
+    saved: bool,
+) {
+    let Some(job) = job.filter(|_| latch.is_set()) else {
+        return;
+    };
+    if !saved {
+        tracing::warn!(fleet = %name, job = %job.id, "fleet loop: job outcome not saved; cancel request kept");
+        return;
     }
-    if let Some(job) = job
-        && let Err(error) = control::clear_cancel(mur_home, name, &job.id)
-    {
-        // The latch already holds the answer; a leftover file only names this
-        // finished job and the next claim sweeps it.
+    if let Err(error) = control::clear_cancel(mur_home, name, &job.id) {
+        // The outcome is on disk; a leftover file only names this finished
+        // job and the next claim sweeps it.
         tracing::warn!(fleet = %name, job = %job.id, %error, "fleet loop: cancel sentinel not removed");
     }
-    out.status == mur_common::pipeline::PipelineStatus::Stopped
-        && !control::is_stopped(mur_home, name)
 }
 
 /// What the loop knows about the iteration it is closing.
@@ -50,37 +69,42 @@ pub(super) struct CancelledIteration<'a> {
     pub iteration_run_id: &'a str,
     /// Already incremented: this iteration counts (design finding 6).
     pub iteration: u32,
-    /// Already includes what this iteration burned.
+    /// The run's total, already including what this iteration burned.
     pub spent: f64,
+    /// What this iteration alone burned: the `job_canceled` note's figure.
+    pub iteration_cost: f64,
 }
 
 /// Close a cancelled iteration: the job is `Canceled`, the spend is recorded,
 /// the channel gets its `job_canceled` note. `settle_iteration_exit` also
 /// prints `iteration_summary_line` (a `Finished` exit, design §4 step 3), so
 /// no second print belongs here. The caller then `continue`s,
-/// before synthesis (a paid call) and before the tail of the loop.
+/// before synthesis (a paid call) and before the tail of the loop. The
+/// sentinel is removed only after the job file is saved ([`clear_satisfied`]).
 pub(super) fn record_cancel(
     c: &CancelledIteration<'_>,
-    job: Option<&mut Job>,
+    latch: &CancelLatch,
+    mut job: Option<&mut Job>,
     progress: &Mutex<RunProgress>,
 ) {
     let job_id = job.as_ref().map(|j| j.id.clone());
-    settle_iteration_exit(
+    let saved = settle_iteration_exit(
         c.mur_home,
         &c.fleet.name,
         c.iteration_run_id,
-        job,
+        job.as_deref_mut(),
         JobExit::Finished(JobStatus::Canceled, CANCEL_JOB_ERROR.to_string()),
         c.spent,
         progress,
     );
+    clear_satisfied(latch, c.mur_home, &c.fleet.name, job.as_deref(), saved);
     let Some(job_id) = job_id else { return };
     let payload = FleetJobPayload::JobCanceled {
         job_id,
         run_id: c.run_id.to_string(),
         iteration_run_id: c.iteration_run_id.to_string(),
         iteration: c.iteration,
-        spent_usd: c.spent,
+        spent_usd: c.iteration_cost,
         reason: CancelReason::Operator,
     };
     // Best-effort: the job file is the record that matters.

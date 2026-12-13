@@ -35,6 +35,8 @@ pub enum FleetJobPayload {
         run_id: String,
         iteration_run_id: String,
         iteration: u32,
+        /// What the cancelled iteration alone burned, not the run's total
+        /// (the run total is in the progress file and the run record).
         spent_usd: f64,
         reason: CancelReason,
     },

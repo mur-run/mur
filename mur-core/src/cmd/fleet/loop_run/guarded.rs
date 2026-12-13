@@ -554,12 +554,13 @@ async fn run_guarded_inner(
         // and buying a summary of nothing is how the fabricated report got
         // written in the first place.
         // `mur fleet cancel` named this iteration's job. The latch, not the
-        // sentinel file, answers: the DAG may have polled the signal more than
-        // once and the file is removed here. Checked before the pause and stop
-        // branches; a `.stopped` that is also set wins and falls through.
-        if cancel::cancelled_iteration(&cancel_latch, &out, mur_home, name, active_job.as_ref()) {
+        // sentinel file, answers: it is set only when Cancel is the reason
+        // the DAG halted on. Checked before the pause and stop branches; a
+        // `.stopped` that is also set wins and falls through.
+        if cancel::cancelled_iteration(&cancel_latch, &out, mur_home, name) {
             iteration += 1;
-            spent += iteration_cost(&meter, &mut metered);
+            let cost = iteration_cost(&meter, &mut metered);
+            spent += cost;
             cancel::record_cancel(
                 &cancel::CancelledIteration {
                     mur_home,
@@ -569,7 +570,9 @@ async fn run_guarded_inner(
                     iteration_run_id: &opts.run_id,
                     iteration,
                     spent,
+                    iteration_cost: cost,
                 },
+                &cancel_latch,
                 active_job.as_mut(),
                 &progress,
             );
@@ -641,7 +644,7 @@ async fn run_guarded_inner(
         ) {
             iteration += 1;
             spent += halt.cost;
-            settle_iteration_exit(
+            let saved = settle_iteration_exit(
                 mur_home,
                 name,
                 &opts.run_id,
@@ -650,6 +653,9 @@ async fn run_guarded_inner(
                 spent,
                 &progress,
             );
+            // A refused cancel or a stop that outranked one: drop the request
+            // only once the job's outcome is saved.
+            cancel::clear_satisfied(&cancel_latch, mur_home, name, active_job.as_ref(), saved);
             break halt.stop;
         }
         // Marker policies need an explicit router synthesis turn. Planning is

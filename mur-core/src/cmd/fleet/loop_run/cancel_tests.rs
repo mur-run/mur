@@ -692,3 +692,7 @@ async fn a_resume_across_a_cancelled_iteration_is_unaffected() {
     let rec = crate::run_status::store::load(&home, RUN).unwrap().unwrap();
     assert_eq!(rec.state, crate::run_status::State::Done);
 }
+
+/// The review's race cases, on this file's fixture.
+#[path = "cancel_race_tests.rs"]
+mod race;

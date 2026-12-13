@@ -152,30 +152,44 @@ fn an_unpausable_iteration_still_halts_on_the_cap() {
 }
 
 /// The signal the loop hands the executor, wired as `guarded.rs` wires it: a
-/// claimed job id and the real meter. A cancel for that job outranks a spent
-/// cap, so the job ends `Cancel` (and the latch records it), not `Limit`.
+/// claimed job id and the real meter. A cancel pending when the cap trips
+/// outranks it, so the job ends `Cancel` (and the latch records it). A cancel
+/// that lands only AFTER the cap halted the iteration does not take the halt
+/// over: the run still ends on its limit and the request is left for later.
 #[test]
-fn a_cancel_for_the_claimed_job_outranks_a_spent_cap() {
-    use crate::cmd::fleet::control::request_cancel;
+fn a_cancel_outranks_a_spent_cap_only_when_it_is_there_first() {
+    use crate::cmd::fleet::control::{is_cancel_for, request_cancel};
     let home = tempfile::tempdir().unwrap();
     let home = home.path();
     std::fs::create_dir_all(crate::cmd::fleet::store::fleet_dir(home, "dev")).unwrap();
+
     let m = meter();
     arm(&m, Some(1.0), 0.0, 0.0);
     let (halt, latch) = iteration_halt(home, "dev", "r1", Some("job-1"), true, &m);
+    spend(&m, 5_000);
+    request_cancel(home, "dev", "job-1").unwrap();
+    assert_eq!(
+        halt(),
+        Some(HaltReason::Cancel),
+        "both pending at the deciding poll: cancel outranks the spent cap"
+    );
+    assert!(latch.is_set(), "the loop reads this latch after the DAG");
+
+    let m = meter();
+    arm(&m, Some(1.0), 0.0, 0.0);
+    let (halt, latch) = iteration_halt(home, "dev", "r1", Some("job-2"), true, &m);
     spend(&m, 5_000);
     assert!(
         matches!(halt(), Some(HaltReason::Limit(_))),
         "with no cancel pending, the spent cap fires"
     );
-    assert!(!latch.is_set());
-    request_cancel(home, "dev", "job-1").unwrap();
-    assert_eq!(
-        halt(),
-        Some(HaltReason::Cancel),
-        "a cancel outranks the spent cap"
+    request_cancel(home, "dev", "job-2").unwrap();
+    assert!(
+        matches!(halt(), Some(HaltReason::Limit(_))),
+        "a cancel after the cap decided does not relabel the halt"
     );
-    assert!(latch.is_set(), "the loop reads this latch after the DAG");
+    assert!(!latch.is_set());
+    assert!(is_cancel_for(home, "dev", "job-2"));
 }
 
 /// #2082 as filed: a metered fleet whose iteration-1 PROJECTION exceeds its

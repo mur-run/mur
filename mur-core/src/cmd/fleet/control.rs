@@ -168,10 +168,13 @@ fn remove_if_present(path: &Path) -> Result<bool> {
     }
 }
 
-/// Did a cancel for the scoped job ever fire? Set by the signal the first
-/// time it sees the sentinel, and never cleared, so the loop reads one
-/// consistent answer after the executor returns instead of re-reading a file
-/// that may be gone by then.
+/// Did a cancel for the scoped job decide the halt? Set when the signal
+/// reports Cancel: at the first halting poll (a cancel outranks a limit or a
+/// pause pending at the same poll), or later only if the halt that was
+/// decided no longer holds. Never cleared, so the loop reads one consistent
+/// answer after the executor returns instead of re-reading a file that may be
+/// gone by then. A cancel that lands while a cap or a pause it did not beat
+/// still holds does not set it: that halt keeps its own handling.
 #[derive(Debug, Clone, Default)]
 pub struct CancelLatch(std::sync::Arc<std::sync::atomic::AtomicBool>);
 
@@ -197,10 +200,12 @@ pub struct HaltScope<'a> {
 }
 
 /// Stop, cancel, a limit and a pause, as one signal a DAG run polls. Precedence,
-/// highest first: Stop, Cancel, the inner signal (a limit), Pause. Once a
-/// cancel has been seen the latch stays set and the signal keeps reporting it
-/// even if the sentinel disappears, so the executor's several polls per outcome
-/// cannot disagree.
+/// highest first: Stop, Cancel, the inner signal (a limit), Pause, decided at
+/// the first poll that reports a reason: that is the poll the executor halts
+/// on. After it, Stop still outranks everything, but a Cancel takes over a
+/// halt a limit or a pause decided only once that halt no longer holds. When Cancel decided it, the
+/// latch is set and the signal keeps reporting it even if the sentinel
+/// disappears, so the executor's several polls per outcome cannot disagree.
 pub fn halt_signal(
     mur_home: &Path,
     name: &str,
@@ -213,22 +218,37 @@ pub fn halt_signal(
     let (pausable, inner) = (scope.pausable, scope.inner);
     let latch = CancelLatch::default();
     let seen = latch.clone();
+    // The first reason reported: the one the executor halted on.
+    let decided = std::sync::Mutex::new(None::<HaltReason>);
     let signal: crate::executor::dag::HaltSignal = std::sync::Arc::new(move || {
-        if is_stopped(&home, &name) {
-            return Some(HaltReason::Stop);
+        let mut first = decided.lock().unwrap_or_else(|e| e.into_inner());
+        let fresh = if is_stopped(&home, &name) {
+            Some(HaltReason::Stop)
+        } else if seen.is_set() {
+            Some(HaltReason::Cancel)
+        } else {
+            let other = inner.as_ref().and_then(|i| i()).or_else(|| {
+                (pausable && is_paused(&home, &name, &run_id)).then_some(HaltReason::Pause)
+            });
+            // A cancel outranks a limit or a pause pending at the same poll,
+            // but never takes over a halt one of them already decided while
+            // it still holds (the cap is sticky; a lifted pause is not).
+            let may_cancel = first.is_none() || other.is_none();
+            if may_cancel
+                && job_id
+                    .as_deref()
+                    .is_some_and(|j| is_cancel_for(&home, &name, j))
+            {
+                seen.set();
+                Some(HaltReason::Cancel)
+            } else {
+                other
+            }
+        };
+        if first.is_none() && fresh.is_some() {
+            *first = fresh.clone();
         }
-        if seen.is_set()
-            || job_id
-                .as_deref()
-                .is_some_and(|j| is_cancel_for(&home, &name, j))
-        {
-            seen.set();
-            return Some(HaltReason::Cancel);
-        }
-        if let Some(r) = inner.as_ref().and_then(|i| i()) {
-            return Some(r);
-        }
-        (pausable && is_paused(&home, &name, &run_id)).then_some(HaltReason::Pause)
+        fresh
     });
     (signal, latch)
 }
@@ -507,17 +527,59 @@ mod tests {
             ..cancel_scope("r1", "job-1", true)
         };
         let (sig, latch) = halt_signal(home, "dev", scope);
-        // Limit outranks pause.
+        // All three pending at the deciding poll: Cancel outranks both.
         write_pause(home, "r1");
-        assert_eq!(sig(), Some(HaltReason::Limit("cap".into())));
-        assert!(!latch.is_set());
-        // Cancel outranks both.
         request_cancel(home, "dev", "job-1").unwrap();
         assert_eq!(sig(), Some(HaltReason::Cancel));
         assert!(latch.is_set());
-        // Stop outranks cancel.
+        // Stop outranks cancel, even after it decided.
         cmd_fleet_stop(home, "dev").unwrap();
         assert_eq!(sig(), Some(HaltReason::Stop));
+    }
+
+    /// The reviewer's race: a limit (or a pause) halted the run first, then a
+    /// cancel landed before the loop read the latch. The halt keeps its own
+    /// reason and the latch stays clear, so the cap's handling is not skipped.
+    #[test]
+    fn a_cancel_after_a_limit_or_pause_decided_does_not_take_the_halt_over() {
+        use crate::executor::dag::HaltReason;
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        save_dev(home);
+        let limit: crate::executor::dag::HaltSignal =
+            std::sync::Arc::new(|| Some(HaltReason::Limit("cap".into())));
+        let scope = HaltScope {
+            inner: Some(limit),
+            ..cancel_scope("r1", "job-1", true)
+        };
+        let (sig, latch) = halt_signal(home, "dev", scope);
+        assert_eq!(sig(), Some(HaltReason::Limit("cap".into())));
+        request_cancel(home, "dev", "job-1").unwrap();
+        assert_eq!(sig(), Some(HaltReason::Limit("cap".into())));
+        assert!(!latch.is_set(), "the cap decided this halt");
+        assert!(is_cancel_for(home, "dev", "job-1"), "the request is kept");
+
+        // A pause decided first: the cancel waits for the resumed iteration.
+        let (sig, latch) = halt_signal(home, "dev", cancel_scope("r2", "job-2", true));
+        write_pause(home, "r2");
+        assert_eq!(sig(), Some(HaltReason::Pause));
+        request_cancel(home, "dev", "job-2").unwrap();
+        assert_eq!(sig(), Some(HaltReason::Pause));
+        assert!(!latch.is_set(), "the pause decided this halt");
+        // A stop still outranks the decided pause.
+        cmd_fleet_stop(home, "dev").unwrap();
+        assert_eq!(sig(), Some(HaltReason::Stop));
+        assert!(!latch.is_set());
+        cmd_fleet_start(home, "dev").unwrap();
+
+        // A decided pause that is lifted no longer holds: the cancel applies.
+        let (sig, latch) = halt_signal(home, "dev", cancel_scope("r3", "job-3", true));
+        write_pause(home, "r3");
+        assert_eq!(sig(), Some(HaltReason::Pause));
+        std::fs::remove_file(paused_path(home, "dev")).unwrap();
+        request_cancel(home, "dev", "job-3").unwrap();
+        assert_eq!(sig(), Some(HaltReason::Cancel));
+        assert!(latch.is_set());
     }
 
     #[test]
