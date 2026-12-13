@@ -33,6 +33,7 @@ async fn a_stop_during_the_converging_iteration_is_recorded_stopped() {
             member: "member".into(),
             task: String::new(),
             depends_on: vec![],
+            on_failure: Default::default(),
         }],
         rules: vec![],
         skills: vec![],

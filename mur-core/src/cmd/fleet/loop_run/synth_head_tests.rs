@@ -37,6 +37,7 @@ fn fleet(router: Option<&str>) -> Fleet {
             member: MEMBER.into(),
             task: String::new(),
             depends_on: vec![],
+            on_failure: Default::default(),
         }],
         rules: vec![],
         skills: vec![],

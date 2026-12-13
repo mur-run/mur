@@ -10,7 +10,12 @@
   step names an `id`, a `member`, a `task` and optional `depends_on`) and the
   fleet runs exactly that graph instead of asking the router to plan. A typo'd
   member, a missing dependency or a cycle is rejected when the fleet loads or
-  runs — never quietly turned into a broadcast to everyone.
+  runs — never quietly turned into a broadcast to everyone. A step may set
+  `on_failure: skip` so one failed branch does not take the rest of the run
+  down with it: the step is still recorded as failed, and every step that
+  depends on it is told so instead of quietly missing its output. The
+  default (`abort`) ends the run at the first failure, as before; `retry`
+  re-runs the step once.
 - **One agent works, another reviews it** — `mur fleet review --main <agent>
   --reviewer <agent> "<task>"` runs round after round until the reviewer
   approves, blocks, or a limit trips. Findings get IDs from the system, not

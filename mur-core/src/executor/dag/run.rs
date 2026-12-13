@@ -496,6 +496,15 @@ pub async fn execute_dag(
                     FailureAction::Skip => {
                         eprintln!("  Step {sid} failed (exit {}), skipping", result.exit_code);
                         overall_exit_code = 0;
+                        // A dependent must learn the step failed, not just
+                        // find its output missing: a report step would
+                        // otherwise summarise the survivors as the whole run.
+                        if let Some(id) = step.id.as_deref() {
+                            completed_outputs.insert(
+                                id.to_string(),
+                                skipped_failure_note(result.exit_code, &result.output_text),
+                            );
+                        }
                     }
                     FailureAction::Retry => {
                         let max_retries = step.retry.as_ref().map(|r| r.max_retries).unwrap_or(1);
