@@ -405,6 +405,59 @@ fn substitution_outside_the_proved_shapes_still_asks() {
     }
 }
 
+/// Bash reads a variable by bare NAME wherever it evaluates arithmetic: an
+/// array index, a `${y:offset}`, `$[…]`. The value is then evaluated rather
+/// than printed, and `a[$(cmd)]` in it runs `cmd`. Matching the opaque name is
+/// not enough, because `y=x` reaches it through a name that is visible, so
+/// beside an opaque binding the context itself is refused (#2779 review).
+#[test]
+fn an_opaque_value_is_never_read_by_bare_name() {
+    let proved: Vec<&str> = [
+        r#"x=$(cat f); echo "${y[x]}""#,
+        r#"x=$(cat f); ls "${y[x]}""#,
+        r#"x=$(cat f); echo "${y:x}""#,
+        r#"x=$(cat f); echo "$[x]""#,
+        r#"for i in $(cat f); do echo "${arr[i]}"; done"#,
+        // Through a visible name: no word mentions `x`.
+        r#"x=$(cat f); y=x; echo "${arr[y]}""#,
+        r#"x=$(cat f); y=x; ls "${arr[y]}""#,
+        r#"x=$(cat f); y=x; echo "${arr[$y]}""#,
+        r#"x=$(cat f); for n in 'arr[x]'; do echo "${!n}"; done"#,
+    ]
+    .into_iter()
+    .filter(|cmd| scope(cmd).is_some())
+    .collect();
+    assert!(proved.is_empty(), "must still ask: {proved:#?}");
+}
+
+/// `test -v NAME[i]` evaluates the index without a `$` anywhere on the line,
+/// so no word "uses" the opaque name. Beside an opaque binding every `test` /
+/// `[` bash runs must have a proved shape: however the head is spelled, and
+/// inside a `$(…)` body too, whose subshell inherits the opaque variable.
+#[test]
+fn beside_an_opaque_value_every_test_command_has_a_proved_shape() {
+    let proved: Vec<&str> = [
+        r#"x=$(cat f); test -v 'arr[x]'"#,
+        r#"x=$(cat f); [ -v 'arr[x]' ]"#,
+        r#"x=$(cat f); if test -v 'arr[x]'; then echo a; fi"#,
+        // A quoted head is the same builtin.
+        r#"x=$(cat f); 'test' -v 'arr[x]'"#,
+        r#"x=$(cat f); "[" -v 'arr[x]' ]"#,
+        // The head, or the operand, through a visible name.
+        r#"x=$(cat f); t=test; $t -v 'arr[x]'"#,
+        r#"x=$(cat f); for t in test; do "$t" -v 'arr[x]'; done"#,
+        r#"x=$(cat f); n=arr[x]; test -v "$n""#,
+        // Inside a body, in either order.
+        r#"x=$(cat f); y=$(test -v 'arr[x]'); echo "$y""#,
+        r#"for i in 1 2; do y=$(test -v 'arr[x]'); x=$(cat f); echo "$y"; done"#,
+        r#"x=$(cat f); y=$([ -v 'arr[x]' ]); echo "$y""#,
+    ]
+    .into_iter()
+    .filter(|cmd| scope(cmd).is_some())
+    .collect();
+    assert!(proved.is_empty(), "must still ask: {proved:#?}");
+}
+
 /// The proof cannot see a name the shell inherits already exported, so the
 /// runner drops every opaque name from the child's environment. These are the
 /// names it is handed; an unproved command hands over none.
@@ -502,16 +555,10 @@ const DIFF_OPERANDS: &[&str] = &[
 /// into operators, vanish, or name an array index if bash re-reads them.
 const DIFF_HOSTILE_OUTPUT: &[&str] = &["a -o -v *", "", "-v", "! = (", "a[$(echo hi)]", "-n"];
 
-/// The proof counts written words; `test` dispatches on the arguments bash
-/// hands it (POSIX `test`, the 1-4 argument rules). This runs every accepted
-/// line in a real bash with `test` / `[` replaced by an argument counter and
-/// the substitution printing hostile text, and requires the two counts to
-/// agree. A form the classifier cannot prove is one argument must not be in
-/// the accepted set at all.
-#[test]
-fn every_accepted_test_shape_is_the_argument_count_bash_runs() {
-    use std::process::Command;
-    let usable = Command::new("bash")
+/// Is there a bash to run a differential test against? On CI the answer must
+/// be yes, so a differential test fails there instead of passing unrun.
+fn differential_bash() -> bool {
+    let usable = std::process::Command::new("bash")
         .args(["-c", "echo ok"])
         .output()
         .is_ok_and(|o| o.status.success() && o.stdout.starts_with(b"ok"));
@@ -525,6 +572,20 @@ fn every_accepted_test_shape_is_the_argument_count_bash_runs() {
             "bash is required for the differential test on CI"
         );
         eprintln!("skipped: no usable bash, the differential test did not run");
+    }
+    usable
+}
+
+/// The proof counts written words; `test` dispatches on the arguments bash
+/// hands it (POSIX `test`, the 1-4 argument rules). This runs every accepted
+/// line in a real bash with `test` / `[` replaced by an argument counter and
+/// the substitution printing hostile text, and requires the two counts to
+/// agree. A form the classifier cannot prove is one argument must not be in
+/// the accepted set at all.
+#[test]
+fn every_accepted_test_shape_is_the_argument_count_bash_runs() {
+    use std::process::Command;
+    if !differential_bash() {
         return;
     }
     let is_opaque = |o: &str| o.contains("x\"") || o.contains("x}\"");
@@ -589,5 +650,67 @@ fn every_accepted_test_shape_is_the_argument_count_bash_runs() {
             assert_eq!(g, w, "output {out:?}: argument count differs for {cmd}");
         }
         assert_eq!(got.len(), want.len(), "output {out:?}: a line did not run");
+    }
+}
+
+/// Lines that hand `$(…)` output to bash, proved and hostile alike; the test
+/// below runs whichever of them the classifier accepts.
+const DIFF_OPAQUE_LINES: &[&str] = &[
+    r#"x=$(cat f); echo "$x""#,
+    r#"x=$(cat f); echo "${x}""#,
+    r#"x=$(cat f); [ -n "$x" ] && test "$x" != 1"#,
+    r#"for i in $(cat f); do echo "$i"; done"#,
+    r#"x=$(cat f); y=x; echo "$y" "$x""#,
+    r#"x=$(cat f); echo "${y[x]}""#,
+    r#"x=$(cat f); y=abc; echo "${y:x}""#,
+    r#"x=$(cat f); echo "$[x]""#,
+    r#"for i in $(cat f); do echo "${arr[i]}"; done"#,
+    r#"x=$(cat f); y=x; echo "${arr[y]}""#,
+    r#"x=$(cat f); y=x; echo "${arr[$y]}""#,
+    r#"x=$(cat f); for n in 'arr[x]'; do echo "${!n}"; done"#,
+    r#"x=$(cat f); test -v 'arr[x]'"#,
+    r#"x=$(cat f); [ -v 'arr[x]' ]"#,
+    r#"x=$(cat f); y=$(test -v 'arr[x]'); echo "$y""#,
+];
+/// How many of `DIFF_OPAQUE_LINES`, from the top, only print or compare.
+const DIFF_OPAQUE_PROVED: usize = 5;
+/// The file a hostile substitution output creates if bash evaluates it.
+const DIFF_CANARY: &str = "pwned";
+
+/// A proved line prints or compares what a substitution read; it never runs
+/// it. The proof reasons about written words, so this runs every accepted
+/// line in a real bash, with `f` holding text that creates a file the moment
+/// bash evaluates it as arithmetic, and requires that no file appears.
+#[test]
+fn no_accepted_line_runs_the_output_it_read() {
+    if !differential_bash() {
+        return;
+    }
+    let accepted: Vec<&str> = DIFF_OPAQUE_LINES
+        .iter()
+        .copied()
+        .filter(|cmd| scope(cmd).as_deref() == Some("local:ro"))
+        .collect();
+    // Not vacuous: the plain reads are accepted, and so are run.
+    for cmd in &DIFF_OPAQUE_LINES[..DIFF_OPAQUE_PROVED] {
+        assert!(accepted.contains(cmd), "expected to accept and run: {cmd}");
+    }
+    for payload in [
+        format!("a[$(>{DIFF_CANARY})]"),
+        format!("a[`>{DIFF_CANARY}`]"),
+    ] {
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::write(dir.path().join("f"), &payload).expect("write f");
+        for cmd in &accepted {
+            std::process::Command::new("bash")
+                .args(["-c", cmd])
+                .current_dir(dir.path())
+                .output()
+                .expect("bash runs");
+            assert!(
+                !dir.path().join(DIFF_CANARY).exists(),
+                "bash ran the output {payload:?} of an accepted line: {cmd}"
+            );
+        }
     }
 }

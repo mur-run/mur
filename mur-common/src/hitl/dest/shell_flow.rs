@@ -23,6 +23,13 @@
 //!   sink that prints or compares it — `echo`, `test`, `[` — and nowhere
 //!   else. A marker anywhere but the whole value of a binding refuses the
 //!   command.
+//! - Beside an opaque name, nothing may EVALUATE a variable. Bash reads a
+//!   bare name as arithmetic in an array index, a `${y:offset}` and `$[…]`,
+//!   and `test -v a[i]` does it with no `$` on the line; a value holding
+//!   `a[$(cmd)]` then runs `cmd`. A visible name can stand in between
+//!   (`y=x`), so the forms are refused, not the names: every `${…}` that is
+//!   not exactly `${NAME}`, every `$[`, and every `test` / `[` outside the
+//!   two proved shapes (`OP X`, `X OP Y`), inside a `$(…)` body as well.
 //!
 //! Assignments are accepted only for lowercase names. Tool-steering
 //! environment variables (`PATH`, `GIT_EXTERNAL_DIFF`, `LESSOPEN`, …) are
@@ -53,6 +60,9 @@ const OPAQUE_SINKS: &[(&str, usize)] = &[("echo", 1), ("test", 1), ("[", 1)];
 const TEST_UNARY_OPS: &[&str] = &["-z", "-n"];
 /// Binary `test`/`[` operators allowed beside an opaque value: `X OP Y`.
 const TEST_BINARY_OPS: &[&str] = &["=", "!="];
+
+/// Heads bash runs as the `test` builtin, however the word is quoted.
+const TEST_HEADS: &[&str] = &["test", "["];
 
 /// More combinations than this is not a command a reviewer reads; refuse.
 const MAX_EXPANSIONS: usize = 64;
@@ -141,6 +151,17 @@ fn referenced_names(w: &str) -> Vec<&str> {
     out
 }
 
+/// Does `w` hold an expansion that evaluates a variable instead of printing
+/// it? An array index (`${a[i]}`), a substring offset (`${a:i}`) and `$[i]`
+/// read `i` by bare name and evaluate what it holds as arithmetic, where
+/// `a[$(cmd)]` runs `cmd`; `${!n}` does the same through the name `n` holds.
+/// The name need not be the opaque one (`y=x; echo "${a[y]}"` reaches `x`
+/// through a visible `y`), so the forms are refused rather than the names:
+/// only a word that is exactly `$NAME` / `${NAME}` is a plain read.
+fn evaluates_a_name(w: &str) -> bool {
+    w.contains("$[") || w.contains("${") && var_ref(w).is_none()
+}
+
 /// Every name any segment hands to `export`. The export attribute outlives
 /// the line that set it (`export x=ok; x=$(…)` puts the output in the
 /// environment), so this is collected over the whole script, in any order.
@@ -158,6 +179,62 @@ fn exported_names(segs: &[Vec<Word>]) -> HashSet<String> {
     out
 }
 
+/// Is this `test` / `[` command one of the proved shapes?
+fn test_shape_ok(seg: &[Word], opaque: &HashSet<String>) -> bool {
+    let uses = |w: &Word| {
+        referenced_names(&w.text)
+            .iter()
+            .any(|n| opaque.contains(*n))
+    };
+    // `test`/`[` read some operands as more than a string: `-v` names a
+    // variable and `-eq` evaluates arithmetic, and both expand an array index
+    // (`a[$(…)]`) in bash 4.2+. An opaque value can itself *be* such an
+    // operator at run time, so checking literal words is not enough: beside
+    // an opaque value only the fixed shapes `OP X` and `X OP Y` are accepted,
+    // with OP a literal string operator, so every opaque word is an operand.
+    let lit = |w: &Word, ops: &[&str]| !w.quoted && !uses(w) && ops.contains(&w.text.as_str());
+    let mut args = &seg[1..];
+    if seg[0].text == "[" {
+        match args.split_last() {
+            Some((close, rest)) if !close.quoted && close.text == "]" => args = rest,
+            _ => return false,
+        }
+    }
+    // The shape is counted in written words, but `test` dispatches on the
+    // number of arguments bash hands it (POSIX `test`: the 0-4 argument
+    // rules; beyond four is unspecified). `test "$x" = $y` is three words
+    // and, with `y='a -o -v *'`, six arguments. Quoting alone does not
+    // fix the count either: `"$@"` and `"${a[@]}"` expand to any number
+    // of arguments, and `"${y@P}"` runs code while expanding.
+    //
+    // So operands are allowlisted, not screened. An operand is either
+    //  - a reference to an opaque name and nothing else: `$NAME` or
+    //    `${NAME}` inside quotes. `Word::quoted` is set by either quote
+    //    kind and adjacent quoted pieces join, so `'$x'` (the literal
+    //    text) and `"$x"''` land here too; both are one argument.
+    //  - a word with no `$` and no backtick. This branch leans on the
+    //    tokenizer: it refuses backslashes and `$'…'` outright and marks
+    //    unquoted globs and braces as `bare_expansion`. What is left can
+    //    still tilde-expand (`~`, `~/a`), which yields exactly one
+    //    argument and runs nothing.
+    // Everything else asks. The differential test in `tests.rs` runs
+    // each accepted form in a real bash and compares argument counts.
+    let one = |w: &Word| {
+        if w.bare_expansion {
+            return false;
+        }
+        if uses(w) {
+            return w.quoted && var_ref(&w.text).is_some_and(|n| opaque.contains(n));
+        }
+        !w.text.contains(['$', '`'])
+    };
+    match args {
+        [op, a] => lit(op, TEST_UNARY_OPS) && one(a),
+        [a, op, b] => lit(op, TEST_BINARY_OPS) && one(a) && one(b),
+        _ => false,
+    }
+}
+
 /// May this segment carry the opaque names it references? Only quoted, only
 /// in a sink, only at or past the sink's first value position, and only as
 /// the whole word `"$NAME"` / `"${NAME}"`: any operator inside the braces
@@ -173,57 +250,12 @@ fn opaque_uses_ok(seg: &[Word], opaque: &HashSet<String>) -> bool {
             .iter()
             .any(|n| opaque.contains(*n))
     };
-    // `test`/`[` read some operands as more than a string: `-v` names a
-    // variable and `-eq` evaluates arithmetic, and both expand an array index
-    // (`a[$(…)]`) in bash 4.2+. An opaque value can itself *be* such an
-    // operator at run time, so checking literal words is not enough: beside
-    // an opaque value only the fixed shapes `OP X` and `X OP Y` are accepted,
-    // with OP a literal string operator, so every opaque word is an operand.
-    if sink.is_some() && seg[0].text != "echo" && seg.iter().any(uses) {
-        let lit = |w: &Word, ops: &[&str]| !w.quoted && !uses(w) && ops.contains(&w.text.as_str());
-        let mut args = &seg[1..];
-        if seg[0].text == "[" {
-            match args.split_last() {
-                Some((close, rest)) if !close.quoted && close.text == "]" => args = rest,
-                _ => return false,
-            }
-        }
-        // The shape is counted in written words, but `test` dispatches on the
-        // number of arguments bash hands it (POSIX `test`: the 0-4 argument
-        // rules; beyond four is unspecified). `test "$x" = $y` is three words
-        // and, with `y='a -o -v *'`, six arguments. Quoting alone does not
-        // fix the count either: `"$@"` and `"${a[@]}"` expand to any number
-        // of arguments, and `"${y@P}"` runs code while expanding.
-        //
-        // So operands are allowlisted, not screened. An operand is either
-        //  - a reference to an opaque name and nothing else: `$NAME` or
-        //    `${NAME}` inside quotes. `Word::quoted` is set by either quote
-        //    kind and adjacent quoted pieces join, so `'$x'` (the literal
-        //    text) and `"$x"''` land here too; both are one argument.
-        //  - a word with no `$` and no backtick. This branch leans on the
-        //    tokenizer: it refuses backslashes and `$'…'` outright and marks
-        //    unquoted globs and braces as `bare_expansion`. What is left can
-        //    still tilde-expand (`~`, `~/a`), which yields exactly one
-        //    argument and runs nothing.
-        // Everything else asks. The differential test in `tests.rs` runs
-        // each accepted form in a real bash and compares argument counts.
-        let one = |w: &Word| {
-            if w.bare_expansion {
-                return false;
-            }
-            if uses(w) {
-                return w.quoted && var_ref(&w.text).is_some_and(|n| opaque.contains(n));
-            }
-            !w.text.contains(['$', '`'])
-        };
-        let fixed_shape = match args {
-            [op, a] => lit(op, TEST_UNARY_OPS) && one(a),
-            [a, op, b] => lit(op, TEST_BINARY_OPS) && one(a) && one(b),
-            _ => false,
-        };
-        if !fixed_shape {
-            return false;
-        }
+    if sink.is_some()
+        && seg[0].text != "echo"
+        && seg.iter().any(uses)
+        && !test_shape_ok(seg, opaque)
+    {
+        return false;
     }
     seg.iter().enumerate().all(|(i, w)| {
         let hits = referenced_names(&w.text)
@@ -244,7 +276,10 @@ fn opaque_uses_ok(seg: &[Word], opaque: &HashSet<String>) -> bool {
 /// starts with keeps that attribute across `x=$(…)`, so the value reaches
 /// every child. The runtime closes that by dropping these names from the
 /// child's environment ([`super::opaque_names`]).
-pub(super) fn expand(segs: Vec<Vec<Word>>) -> Option<(Vec<Vec<Word>>, HashSet<String>)> {
+pub(super) fn expand(
+    segs: Vec<Vec<Word>>,
+    in_subst: bool,
+) -> Option<(Vec<Vec<Word>>, HashSet<String>)> {
     let mut vars: HashMap<String, Vec<String>> = HashMap::new();
     let mut opaque: HashSet<String> = HashSet::new();
     let exported = exported_names(&segs);
@@ -282,6 +317,9 @@ pub(super) fn expand(segs: Vec<Vec<Word>>) -> Option<(Vec<Vec<Word>>, HashSet<St
     }
     // A name that was ever opaque stays opaque, whatever else it was bound to.
     vars.retain(|n, _| !opaque.contains(n));
+    if !opaque.is_empty() && body.iter().flatten().any(|w| evaluates_a_name(&w.text)) {
+        return None;
+    }
     for seg in &body {
         if seg.iter().any(|w| w.text.contains(MARK)) || !opaque_uses_ok(seg, &opaque) {
             return None;
@@ -317,6 +355,24 @@ pub(super) fn expand(segs: Vec<Vec<Word>>) -> Option<(Vec<Vec<Word>>, HashSet<St
             }
         }
         out.extend(combos);
+    }
+    // Beside an opaque value `test` reads more than the words that mention
+    // it: `test -v 'a[x]'` evaluates `x` with no `$` on the line. So every
+    // `test` / `[` is held to a proved shape, checked on the expanded
+    // commands: the head and operands a visible name supplies (`t=test; $t
+    // -v …`) are the ones bash runs, quoted head or not. A `$(…)` body
+    // inherits the opaque variables of the line that runs it, whichever is
+    // written first, so a body is always held to this.
+    let is_test = |seg: &Vec<Word>| {
+        seg.first()
+            .is_some_and(|h| TEST_HEADS.contains(&h.text.as_str()))
+    };
+    if (in_subst || !opaque.is_empty())
+        && out
+            .iter()
+            .any(|seg| is_test(seg) && !test_shape_ok(seg, &opaque))
+    {
+        return None;
     }
     Some((out, opaque))
 }
