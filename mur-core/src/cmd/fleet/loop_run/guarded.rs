@@ -523,8 +523,7 @@ async fn run_guarded_inner(
             // unresumable (design §4).
             // #2082: the cost cap reaches into the iteration by the same route.
             halt: Some(super::meter::iteration_halt(
-                pausable.then(|| super::super::control::halt_signal(mur_home, name, &run_id)),
-                &meter,
+                mur_home, name, &run_id, pausable, &meter,
             )),
             deadline_at: Some(start.deadline_at(bounds.deadline)),
             needs: fleet.needs.clone(),
