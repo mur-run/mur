@@ -404,7 +404,10 @@ async fn timeout_alert_does_not_wait_on_a_full_notifier() {
     let ask = g.ask(vec![call("a"), call("b")]);
     tokio::pin!(ask);
     let ids = tokio::select! { _ = &mut ask => unreachable!(), ids = request_ids(&mut rx) => ids };
-    assert!(respond(&approvals, &ids[1], false).await, "b answered first");
+    assert!(
+        respond(&approvals, &ids[1], false).await,
+        "b answered first"
+    );
     // Fill the notifier so the extension notice cannot be sent.
     tx.try_send(serde_json::json!({ "filler": true })).unwrap();
     tokio::select! {
@@ -413,7 +416,11 @@ async fn timeout_alert_does_not_wait_on_a_full_notifier() {
     }
 
     let entries = inbox_entries(&inbox);
-    assert_eq!(entries.len(), 1, "alert blocked behind the notifier: {entries:?}");
+    assert_eq!(
+        entries.len(),
+        1,
+        "alert blocked behind the notifier: {entries:?}"
+    );
     assert!(
         !entries[0].contains("more)"),
         "answered call counted: {}",
