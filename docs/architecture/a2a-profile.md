@@ -221,7 +221,8 @@ unreachable from the authoring environment, so nothing here was cross-checked ag
 | Streaming | SubscribeToTask | `message/send` plus `message/delta` notifications | Add subscription method |
 | Push notifications | Defined | Not implemented | Out of scope for the first alignment |
 | Auth | Declared in the card | Pinned Ed25519 peers, Noise XK, `SignedEnvelope` | Document as a custom-binding security model |
-| Message and Task data model | Message: `message_id, context_id, task_id, role, parts, metadata, extensions, reference_task_ids`. Task: `id, context_id, status, artifacts, history, metadata` | v0.3-derived | Field names read from the proto only; **not compared field by field.** `Part`, `Artifact`, `AgentCard`, streaming event shapes, push notifications and pagination for the list-tasks method were not read. |
+| Message and Task data model | Message: `message_id, context_id, task_id, role, parts, metadata, extensions, reference_task_ids`. Task: `id, context_id, status, artifacts, history, metadata` | v0.3-derived | Field names read from the proto only; **not compared field by field.** `Artifact`, `AgentCard`, streaming event shapes, push notifications and pagination for the list-tasks method were not read. `Part` is compared in its own row. |
+| Part | `Part` (`a2a.proto:224`) has no `kind` discriminator: a `oneof content` of `text`, `raw` (bytes, base64 in JSON), `url` or `data`, with `filename`, `media_type` (`mediaType` in JSON) and `metadata` at the top level of every part | `MessagePart` is `kind`-tagged: `text`, `data`, and `file` (mur-run/mur#2848) with a nested `file` object carrying `name`, `mimeType`, `bytes` or `uri` | Migrate all three variants in one change: readers accept both shapes for at least one release; writers emit v1 only once the peer is known to read it (see the v1 alignment spec, section 6) |
 | Transport binding | The JSON-RPC binding runs over HTTP(S), with SSE for streaming (spec 9.1) | Newline-framed JSON-RPC over unix socket, stdio and Noise XK TCP; one non-A2A webhook route | MUR stays a custom binding even after renaming methods; decide separately whether to add HTTP |
 
 Conformance to the custom-binding requirements (section 1) is blocked on the first four
@@ -237,7 +238,7 @@ cases in `mur-agent-runtime/tests/` against a live agent.
 
 - [ ] Replace the card table with captured `mur agent card` output.
 - [ ] Verify the v1.0.x comparison column against the official site (read from the GitHub `v1.0.1` copy only).
-- [ ] Compare the Message / Part / Artifact / Task data model against v1.0 field by field (section 8; only Message and Task field names were read).
+- [ ] Compare the Message / Artifact / Task data model against v1.0 field by field (section 8; only Message and Task field names were read; Part is done).
 - [ ] Check whether an official conformance suite exists.
 - [ ] Confirm which extension methods are stable enough to document as public.
 - [ ] Decide whether `tasks/list` ships as empty or is hidden from the card.
