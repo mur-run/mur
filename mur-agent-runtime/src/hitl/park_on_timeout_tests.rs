@@ -434,3 +434,66 @@ async fn timeout_alert_does_not_wait_on_a_full_notifier() {
     assert!(ask.await["a"].allow);
     assert_eq!(inbox_entries(&inbox).len(), 1);
 }
+
+/// Review of #2835: an answer that lands while the timeout path waits for the
+/// approvals lock must win — the call is neither listed in `hitl/pending` nor
+/// named in an extension. The test holds the lock across the deadline, so
+/// the escalation is forced to queue behind the answer every run.
+#[tokio::test(start_paused = true)]
+async fn answer_racing_the_park_is_not_parked() {
+    let approvals: HitlApprovals = Default::default();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let parking = Parking::default();
+    let g = gate(&approvals, &tx, Some(&parking));
+
+    let ask = g.ask(vec![call("a")]);
+    tokio::pin!(ask);
+    let ids = tokio::select! { _ = &mut ask => unreachable!(), ids = request_ids(&mut rx) => ids };
+    let held = approvals.lock().await;
+    // Run the gate past its deadline: it times out and blocks on the lock.
+    tokio::select! {
+        _ = &mut ask => unreachable!("settled without an answer"),
+        () = tokio::time::sleep(TIMEOUT * 2) => {}
+    }
+    assert!(
+        listed(&parking).is_empty(),
+        "nothing parked before the lock"
+    );
+    let mut held = held;
+    let sender = held.remove(&ids[0]).expect("still waiting");
+    assert!(sender.send(answer(true)).is_ok());
+    drop(held);
+
+    let out = ask.await;
+    assert!(out["a"].allow);
+    assert!(!is_timeout(&out["a"]));
+    assert!(
+        listed(&parking).is_empty(),
+        "an answered call is never listed"
+    );
+    assert!(rx.try_recv().is_err(), "no extension for an answered call");
+}
+
+/// Review of #2835: an answer already waiting when the gate first looks
+/// after its deadline settles the call with no extension at all. Time is
+/// moved past the deadline before the gate is polled again, so this holds
+/// on every run rather than "at most one".
+#[tokio::test(start_paused = true)]
+async fn answer_waiting_at_the_deadline_never_escalates() {
+    let approvals: HitlApprovals = Default::default();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let parking = Parking::default();
+    let g = gate(&approvals, &tx, Some(&parking));
+
+    let ask = g.ask(vec![call("a")]);
+    tokio::pin!(ask);
+    let ids = tokio::select! { _ = &mut ask => unreachable!(), ids = request_ids(&mut rx) => ids };
+    tokio::time::advance(TIMEOUT * 2).await;
+    assert!(respond(&approvals, &ids[0], false).await, "answer lost");
+
+    let out = ask.await;
+    assert!(!out["a"].allow);
+    assert!(!is_timeout(&out["a"]), "an answer is not a timeout");
+    assert!(listed(&parking).is_empty());
+    assert!(rx.try_recv().is_err(), "no extension once answered");
+}

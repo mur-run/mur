@@ -377,16 +377,19 @@ impl BatchGate<'_> {
         // Only calls nobody has answered yet: an answer takes the sender out
         // of `approvals` (under this lock) before it sends, so a later call
         // answered out of order is gone from the map and must not be listed
-        // in `hitl/pending`, where it could never be answered again.
+        // in `hitl/pending`, where it could never be answered again. The
+        // check and the parking happen under ONE hold of the lock: released
+        // in between, an answer could land after the check and the call
+        // would be listed (and announced) though already settled.
         let waiting: Vec<&(String, PendingCall)> = {
             let pa = self.approvals.lock().await;
-            rest.iter().filter(|(id, _)| pa.contains_key(id)).collect()
+            rest.iter()
+                .filter(|(id, _)| pa.contains_key(id))
+                .inspect(|(id, call)| self.park_call(watch, id, call, park))
+                .collect()
         };
         if waiting.is_empty() {
             return;
-        }
-        for (id, call) in &waiting {
-            self.park_call(watch, id, call, park);
         }
         // #2770: a timeout means whoever was at the terminal walked away;
         // reach them outside it. A move to the background (#2712) was the
