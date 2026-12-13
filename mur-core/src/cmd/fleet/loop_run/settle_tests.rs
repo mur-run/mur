@@ -1,10 +1,13 @@
 //! #2845: a settled job whose save fails is reported, and the rest of the
-//! iteration-exit bookkeeping (the progress file) still runs.
+//! iteration-exit bookkeeping (the progress file) still runs. The warning is
+//! what proves the save was attempted: without it this test could not tell a
+//! failed save from no save at all.
 
 use std::sync::Mutex;
 
 use super::guarded_steps::{JobExit, settle_iteration_exit};
 use crate::cmd::fleet::progress::{self, RunProgress};
+use crate::cmd::fleet::save_warn::{SAVE_FAILED_EVENT, capture_warnings};
 use mur_common::fleet::{Job, JobStatus};
 
 fn progress_record() -> RunProgress {
@@ -54,17 +57,24 @@ fn a_failed_job_save_does_not_stop_the_settle_bookkeeping() {
 
     let mut job = running_job();
     let progress_state = Mutex::new(progress_record());
-    settle_iteration_exit(
-        home,
-        "dev",
-        "run-7",
-        Some(&mut job),
-        JobExit::Finished(JobStatus::Canceled, "canceled by operator".into()),
-        1.25,
-        &progress_state,
-    );
+    let ((), events) = capture_warnings(|| {
+        settle_iteration_exit(
+            home,
+            "dev",
+            "run-7",
+            Some(&mut job),
+            JobExit::Finished(JobStatus::Canceled, "canceled by operator".into()),
+            1.25,
+            &progress_state,
+        )
+    });
 
-    // The in-memory job was still settled ...
+    // The save was attempted, failed, and was reported for this job ...
+    assert_eq!(events.matches(SAVE_FAILED_EVENT).count(), 1, "{events}");
+    assert!(events.contains("job_id=abcd1234-settle"), "{events}");
+    assert!(events.contains("status=Canceled"), "{events}");
+
+    // ... the in-memory job was still settled ...
     assert_eq!(job.status, JobStatus::Canceled);
     assert_eq!(job.run_id.as_deref(), Some("run-7"));
     // ... nothing reached disk for it ...

@@ -41,36 +41,7 @@ pub fn enqueue_job(mur_home: &Path, fleet: &str, text: &str, source: &str) -> Re
     Ok(job)
 }
 
-/// [`save_job`] for paths that settle a job and must keep going (a loop
-/// iteration's exit, a stop while paused). The write stays best-effort, but a
-/// failure is reported instead of discarded, so the operator learns the YAML
-/// no longer matches what the loop did. Returns whether the job was persisted.
-///
-/// Nothing restores the intended outcome afterwards. A broken store still
-/// fails loudly at the next claim, whose own `save_job` propagates the error;
-/// a record left `running` is only cleaned up later by [`reconcile_jobs`] —
-/// from the channel's terminal event if there is one, otherwise as an orphan
-/// marked `Failed` once `RUNNING_GRACE_SECS` have passed — never as the
-/// `Canceled` / `Blocked` / `Done` this call meant to write.
-pub fn save_job_or_warn(mur_home: &Path, fleet: &str, job: &Job) -> bool {
-    match save_job(mur_home, fleet, job) {
-        Ok(()) => true,
-        Err(error) => {
-            tracing::warn!(fleet, job_id = %job.id, status = ?job.status, error = %format!("{error:#}"), "fleet job: settled state not saved");
-            eprintln!("{}", save_failure_warning(fleet, job, &error));
-            false
-        }
-    }
-}
-
-/// The operator-facing line for a settled job that could not be saved: names
-/// the fleet, the job id, the status it should have had, and the error.
-fn save_failure_warning(fleet: &str, job: &Job, error: &anyhow::Error) -> String {
-    format!(
-        "warning: fleet '{fleet}': job {} could not be saved as {:?} ({error:#}); its record may still show the old state",
-        job.id, job.status
-    )
-}
+pub use super::save_warn::save_job_or_warn;
 
 /// Atomic write (temp + rename), matching `store::save_fleet`.
 pub fn save_job(mur_home: &Path, fleet: &str, job: &Job) -> Result<()> {
@@ -177,11 +148,14 @@ pub(crate) fn paused_job_id(mur_home: &Path, fleet: &str) -> Option<String> {
         .and_then(|cp| cp.job_id)
 }
 
-/// Sweep a fleet's jobs and converge any zombie `running` records to their true
-/// terminal state (#10). Called lazily by [`list_jobs`], so `mur fleet show`
-/// and `mur fleet jobs` always report truth, and orphaned runs (crash/kill)
-/// self-heal on the next read. Best-effort: channel-read/save failures leave the
-/// job untouched rather than aborting the listing.
+/// Sweep a fleet's jobs and move zombie `running` records to a terminal state
+/// (#10). Called lazily by [`list_jobs`], so `mur fleet show` and
+/// `mur fleet jobs` usually stop showing a run that is gone. This is a
+/// best-effort cleanup, not a guarantee of truth: see [`reconcile_running`] for
+/// which records it leaves alone. A failed channel read only skips the
+/// channel rule. A failed save is ignored, so the listing still shows the
+/// reconciled status while the YAML keeps the old one, and the next read tries
+/// again.
 fn reconcile_jobs(mur_home: &Path, fleet: &str, jobs: &mut [Job]) {
     let running = jobs.iter().any(|j| j.status == JobStatus::Running);
     if !running {
@@ -686,36 +660,5 @@ mod tests {
         assert_eq!(next_queued(home, "dev").unwrap().unwrap().id, b.id);
         // already terminal → second cancel refused
         assert!(cmd_fleet_cancel(home, "dev", &a.id, true).is_err());
-    }
-
-    #[test]
-    fn save_job_or_warn_persists_and_reports_success() {
-        let tmp = tempfile::tempdir().unwrap();
-        let mut job = running_job("abcd1234-save", "2026-01-01T00:00:00Z");
-        job.status = JobStatus::Canceled;
-        assert!(save_job_or_warn(tmp.path(), "dev", &job));
-        let saved = list_jobs_raw(tmp.path(), "dev").unwrap();
-        assert_eq!(saved.len(), 1);
-        assert_eq!(saved[0].status, JobStatus::Canceled);
-    }
-
-    #[test]
-    fn save_job_or_warn_reports_a_failed_write_instead_of_panicking() {
-        let tmp = tempfile::tempdir().unwrap();
-        // A file where the jobs directory must go makes `create_dir_all` fail.
-        let dir = jobs_dir(tmp.path(), "dev");
-        std::fs::create_dir_all(dir.parent().unwrap()).unwrap();
-        std::fs::write(&dir, b"not a directory").unwrap();
-        let mut job = running_job("abcd1234-fail", "2026-01-01T00:00:00Z");
-        job.status = JobStatus::Canceled;
-        assert!(!save_job_or_warn(tmp.path(), "dev", &job));
-        // The warning printed for that failure names everything the operator
-        // needs: fleet, job id, the status that was not saved, and the cause.
-        let error = save_job(tmp.path(), "dev", &job).unwrap_err();
-        let line = save_failure_warning("dev", &job, &error);
-        assert!(line.starts_with("warning: fleet 'dev':"), "{line}");
-        assert!(line.contains("abcd1234-fail"), "{line}");
-        assert!(line.contains("Canceled"), "{line}");
-        assert!(line.contains("create jobs dir"), "{line}");
     }
 }
