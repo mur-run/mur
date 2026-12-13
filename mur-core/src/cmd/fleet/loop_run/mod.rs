@@ -630,6 +630,8 @@ mod outcome_tests;
 #[cfg(test)]
 mod pause_tests;
 #[cfg(test)]
+mod settle_tests;
+#[cfg(test)]
 mod stop_tests;
 #[cfg(test)]
 mod synth_head_tests;

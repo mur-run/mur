@@ -42,23 +42,34 @@ pub fn enqueue_job(mur_home: &Path, fleet: &str, text: &str, source: &str) -> Re
 }
 
 /// [`save_job`] for paths that settle a job and must keep going (a loop
-/// iteration's exit, a stop while paused). The write is still best-effort —
-/// the next claim's own `save_job` fails loudly if the store is truly broken,
-/// and [`reconcile_jobs`] converges a stale `running` record — but a failure
-/// is reported instead of discarded, so the operator learns the YAML no longer
-/// matches what the loop did. Returns whether the job was persisted.
+/// iteration's exit, a stop while paused). The write stays best-effort, but a
+/// failure is reported instead of discarded, so the operator learns the YAML
+/// no longer matches what the loop did. Returns whether the job was persisted.
+///
+/// Nothing restores the intended outcome afterwards. A broken store still
+/// fails loudly at the next claim, whose own `save_job` propagates the error;
+/// a record left `running` is only cleaned up later by [`reconcile_jobs`] —
+/// from the channel's terminal event if there is one, otherwise as an orphan
+/// marked `Failed` once `RUNNING_GRACE_SECS` have passed — never as the
+/// `Canceled` / `Blocked` / `Done` this call meant to write.
 pub fn save_job_or_warn(mur_home: &Path, fleet: &str, job: &Job) -> bool {
     match save_job(mur_home, fleet, job) {
         Ok(()) => true,
         Err(error) => {
             tracing::warn!(fleet, job_id = %job.id, status = ?job.status, error = %format!("{error:#}"), "fleet job: settled state not saved");
-            eprintln!(
-                "warning: fleet '{fleet}': job {} could not be saved as {:?} ({error:#}); its record may still show the old state",
-                job.id, job.status
-            );
+            eprintln!("{}", save_failure_warning(fleet, job, &error));
             false
         }
     }
+}
+
+/// The operator-facing line for a settled job that could not be saved: names
+/// the fleet, the job id, the status it should have had, and the error.
+fn save_failure_warning(fleet: &str, job: &Job, error: &anyhow::Error) -> String {
+    format!(
+        "warning: fleet '{fleet}': job {} could not be saved as {:?} ({error:#}); its record may still show the old state",
+        job.id, job.status
+    )
 }
 
 /// Atomic write (temp + rename), matching `store::save_fleet`.
@@ -695,7 +706,16 @@ mod tests {
         let dir = jobs_dir(tmp.path(), "dev");
         std::fs::create_dir_all(dir.parent().unwrap()).unwrap();
         std::fs::write(&dir, b"not a directory").unwrap();
-        let job = running_job("abcd1234-fail", "2026-01-01T00:00:00Z");
+        let mut job = running_job("abcd1234-fail", "2026-01-01T00:00:00Z");
+        job.status = JobStatus::Canceled;
         assert!(!save_job_or_warn(tmp.path(), "dev", &job));
+        // The warning printed for that failure names everything the operator
+        // needs: fleet, job id, the status that was not saved, and the cause.
+        let error = save_job(tmp.path(), "dev", &job).unwrap_err();
+        let line = save_failure_warning("dev", &job, &error);
+        assert!(line.starts_with("warning: fleet 'dev':"), "{line}");
+        assert!(line.contains("abcd1234-fail"), "{line}");
+        assert!(line.contains("Canceled"), "{line}");
+        assert!(line.contains("create jobs dir"), "{line}");
     }
 }
