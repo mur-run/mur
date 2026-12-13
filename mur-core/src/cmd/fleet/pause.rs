@@ -141,10 +141,15 @@ pub fn pause_fleet(mur_home: &Path, name: &str, progress: &mut dyn FnMut(&str)) 
 type Persist<'a> =
     dyn FnMut(tempfile::NamedTempFile, &Path) -> Result<(), tempfile::PersistError> + 'a;
 
-/// Atomically write the pause sentinel naming `run_id`. Each writer gets its
-/// own uniquely named temp file in the fleet dir, so two concurrent `pause`
-/// calls cannot interleave their bytes or race each other's rename (#2828).
-fn write_pause_sentinel(mur_home: &Path, name: &str, run_id: &str) -> Result<PathBuf> {
+/// Atomically write the pause sentinel naming `run_id`, returning the request
+/// it recorded. Each writer gets its own uniquely named temp file in the fleet
+/// dir, so two concurrent `pause` calls cannot interleave their bytes or race
+/// each other's rename (#2828).
+fn write_pause_sentinel(
+    mur_home: &Path,
+    name: &str,
+    run_id: &str,
+) -> Result<control::PauseRequest> {
     write_pause_sentinel_with(mur_home, name, run_id, &mut |tmp, target| {
         tmp.persist(target).map(|_| ())
     })
@@ -155,34 +160,42 @@ fn write_pause_sentinel_with(
     name: &str,
     run_id: &str,
     persist: &mut Persist<'_>,
-) -> Result<PathBuf> {
-    let tmp = stage_pause_sentinel(mur_home, name, run_id)?;
-    commit_pause_sentinel(mur_home, name, tmp, persist)
+) -> Result<control::PauseRequest> {
+    let (tmp, request) = stage_pause_sentinel(mur_home, name, run_id)?;
+    commit_pause_sentinel(mur_home, name, tmp, persist)?;
+    Ok(request)
 }
 
-/// Build the sentinel body in this writer's own temp file in the fleet dir.
-/// Unlocked: writers stage in parallel, and nothing reads a temp file.
+/// Build the sentinel body in this writer's own temp file in the fleet dir,
+/// under a fresh `request_id` that names this one `pause` call. Unlocked:
+/// writers stage in parallel, and nothing reads a temp file.
 fn stage_pause_sentinel(
     mur_home: &Path,
     name: &str,
     run_id: &str,
-) -> Result<tempfile::NamedTempFile> {
+) -> Result<(tempfile::NamedTempFile, control::PauseRequest)> {
     let sentinel = control::paused_path(mur_home, name);
     let dir = sentinel
         .parent()
         .ok_or_else(|| anyhow::anyhow!("pause sentinel has no parent dir"))?;
+    let request_id = uuid::Uuid::new_v4().to_string();
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
     write!(
         tmp,
-        "run_id: {run_id}\nrequested_at: {}\n",
+        "run_id: {run_id}\nrequest_id: {request_id}\nrequested_at: {}\n",
         chrono::Utc::now().to_rfc3339()
     )?;
     tmp.as_file().sync_all()?;
-    Ok(tmp)
+    let request = control::PauseRequest {
+        run_id: run_id.to_string(),
+        request_id: Some(request_id),
+    };
+    Ok((tmp, request))
 }
 
-/// Move a staged temp file over the sentinel under [`sentinel_lock`], which
-/// orders it against [`remove_own_sentinel`]'s check-then-remove.
+/// Move a staged temp file over the sentinel under
+/// [`control::sentinel_lock`], which orders it against every check-then-remove
+/// of the sentinel.
 fn commit_pause_sentinel(
     mur_home: &Path,
     name: &str,
@@ -190,30 +203,9 @@ fn commit_pause_sentinel(
     persist: &mut Persist<'_>,
 ) -> Result<PathBuf> {
     let sentinel = control::paused_path(mur_home, name);
-    let _lock = sentinel_lock(mur_home, name)?;
+    let _lock = control::sentinel_lock(mur_home, name)?;
     persist_with_retry(tmp, &sentinel, cfg!(windows), PERSIST_RETRY_BUDGET, persist)?;
     Ok(sentinel)
-}
-
-/// Lock file serializing every sentinel change `pause` makes, beside `.paused`.
-const PAUSED_LOCK_FILE: &str = ".paused.lock";
-
-/// Exclusive cross-process lock over the pause sentinel, released on drop.
-/// The lock file is never deleted: removing it would let a waiter lock an
-/// unlinked inode while a newcomer locks a fresh one, which is the race again.
-fn sentinel_lock(mur_home: &Path, name: &str) -> Result<std::fs::File> {
-    use anyhow::Context;
-    use fs2::FileExt;
-    let path = store::fleet_dir(mur_home, name).join(PAUSED_LOCK_FILE);
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&path)
-        .with_context(|| format!("open {}", path.display()))?;
-    file.lock_exclusive()
-        .with_context(|| format!("lock {}", path.display()))?;
-    Ok(file)
 }
 
 /// Wall-clock budget for retrying a contended sentinel replace on Windows.
@@ -256,29 +248,6 @@ fn persist_with_retry(
     }
 }
 
-/// Remove the sentinel only while it still names `run_id`, the run this
-/// `pause` call targeted. A sentinel another `pause` wrote for a newer run is
-/// a live request: deleting it would leave that pauser waiting on a request
-/// that is gone (#2828). The check and the remove happen under
-/// [`sentinel_lock`], which every `pause` writer also takes, so no write can
-/// land between them. If the lock cannot be taken the sentinel is left alone:
-/// a stale request is recoverable, a lost one is not.
-fn remove_own_sentinel(mur_home: &Path, name: &str, run_id: &str) {
-    remove_own_sentinel_with(mur_home, name, run_id, &mut || {});
-}
-
-/// [`remove_own_sentinel`] with a hook run between the check and the remove,
-/// still under the lock, so a test can attempt a write inside that window.
-fn remove_own_sentinel_with(mur_home: &Path, name: &str, run_id: &str, between: &mut dyn FnMut()) {
-    let Ok(_lock) = sentinel_lock(mur_home, name) else {
-        return;
-    };
-    if control::is_paused(mur_home, name, run_id) {
-        between();
-        let _ = std::fs::remove_file(control::paused_path(mur_home, name));
-    }
-}
-
 fn request_pause(
     mur_home: &Path,
     name: &str,
@@ -286,7 +255,7 @@ fn request_pause(
     progress: &mut dyn FnMut(&str),
 ) -> Result<String> {
     checkpoint::clear_pause_refusal(mur_home, name, run_id);
-    write_pause_sentinel(mur_home, name, run_id)?;
+    let request = write_pause_sentinel(mur_home, name, run_id)?;
     progress(&format!("Pausing fleet '{name}' (run {run_id})…"));
 
     let deadline = Instant::now() + PAUSE_WAIT;
@@ -300,16 +269,16 @@ fn request_pause(
                 ));
             }
             Poll::Refused(why) => {
-                remove_own_sentinel(mur_home, name, run_id);
+                control::remove_pause_if_unchanged(mur_home, name, &request);
                 bail!("fleet '{name}' cannot be paused, the run keeps going: {why}");
             }
             Poll::Stopped => {
-                remove_own_sentinel(mur_home, name, run_id);
+                control::remove_pause_if_unchanged(mur_home, name, &request);
                 bail!("fleet '{name}' was stopped while pausing; stop wins over pause");
             }
             Poll::Finished => {
                 // The run ended without a checkpoint (it finished first, or died).
-                remove_own_sentinel(mur_home, name, run_id);
+                control::remove_pause_if_unchanged(mur_home, name, &request);
                 bail!(
                     "fleet '{name}': the run finished before the pause took effect — nothing to resume"
                 );

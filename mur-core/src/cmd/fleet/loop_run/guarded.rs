@@ -86,10 +86,13 @@ async fn run_guarded_inner(
     // orphan the paused run and reset its limits, design §8.4); a resume
     // re-runs admission — a stop (§6) or another resume may have landed
     // since `admit` — and must still hold the pause it admitted.
-    match &resume {
-        None => super::resume::refuse_fresh_run_over_pause(mur_home, name)?,
-        Some(r) => super::resume::revalidate_under_lock(mur_home, name, r)?,
-    }
+    let admitted_pause = match &resume {
+        None => {
+            super::resume::refuse_fresh_run_over_pause(mur_home, name)?;
+            None
+        }
+        Some(r) => Some(super::resume::revalidate_under_lock(mur_home, name, r)?),
+    };
     let mut fleet = store::load_fleet(mur_home, name)?;
     // Kept for the checkpoint: `fleet.goal` is overwritten below, and a resume
     // must carry the run-scoped goal, never `fleet.yaml`'s.
@@ -248,7 +251,11 @@ async fn run_guarded_inner(
         // spend and elapsed time back.
         super::resume::record_resumed(&svc, mur_home, &fleet, r);
         checkpoint::remove(mur_home, name, &run_id);
-        let _ = std::fs::remove_file(super::super::control::paused_path(mur_home, name));
+        // Only the request this resume admitted: a `pause` issued since the
+        // record went back to `Running` is a new one and must stand.
+        if let Some(seen) = &admitted_pause {
+            super::super::control::remove_pause_if_unchanged(mur_home, name, seen);
+        }
     }
 
     // ── Pre-dispatch triage ────────────────────────────────────────────────

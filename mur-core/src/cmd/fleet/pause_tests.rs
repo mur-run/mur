@@ -268,7 +268,7 @@ fn two_writers_hold_distinct_temp_files_at_the_same_time() {
         for id in ["run-a", "run-b"] {
             let (barrier, seen) = (&barrier, &seen_together);
             s.spawn(move || {
-                let tmp = stage_pause_sentinel(h, "dev", id).expect("stage");
+                let (tmp, _) = stage_pause_sentinel(h, "dev", id).expect("stage");
                 barrier.wait();
                 seen.fetch_max(leftover_tmp(h).len(), std::sync::atomic::Ordering::SeqCst);
                 barrier.wait();
@@ -287,14 +287,20 @@ fn two_writers_hold_distinct_temp_files_at_the_same_time() {
     assert!(leftover_tmp(h).is_empty());
 }
 
-/// Assert `text` is one whole sentinel body for one of `ids`: exactly the two
-/// lines, a known run, a timestamp that parses in full, and the final newline.
+/// Assert `text` is one whole sentinel body for one of `ids`: exactly the
+/// three lines, a known run, a request id that parses as a UUID, a timestamp
+/// that parses in full, and the final newline.
 fn assert_whole_body(text: &str, ids: &[String]) {
     let lines: Vec<&str> = text.lines().collect();
-    assert_eq!(lines.len(), 2, "torn body: {text:?}");
+    assert_eq!(lines.len(), 3, "torn body: {text:?}");
     let run = lines[0].strip_prefix("run_id: ").unwrap_or_default();
     assert!(ids.iter().any(|i| i == run), "torn run_id line: {text:?}");
-    let at = lines[1].strip_prefix("requested_at: ").unwrap_or_default();
+    let req = lines[1].strip_prefix("request_id: ").unwrap_or_default();
+    assert!(
+        uuid::Uuid::parse_str(req).is_ok(),
+        "torn request_id: {text:?}"
+    );
+    let at = lines[2].strip_prefix("requested_at: ").unwrap_or_default();
     assert!(
         chrono::DateTime::parse_from_rfc3339(at).is_ok(),
         "torn timestamp: {text:?}"
@@ -355,11 +361,20 @@ fn a_concurrent_reader_never_sees_a_torn_sentinel() {
                 })
             })
             .collect();
-        for w in writers {
-            w.join().unwrap();
-        }
+        // Collect every writer's outcome before acting on any: a panicking
+        // writer must still let the reader stop, or the scope would wait on
+        // it forever and CI would show a timeout instead of the failure.
+        let outcomes: Vec<_> = writers.into_iter().map(|w| w.join()).collect();
         done.store(true, SeqCst);
-        reader.join().unwrap();
+        let read = reader.join();
+        for o in outcomes {
+            if let Err(p) = o {
+                std::panic::resume_unwind(p);
+            }
+        }
+        if let Err(p) = read {
+            std::panic::resume_unwind(p);
+        }
     });
     assert!(
         reads.load(SeqCst) > 0,
@@ -474,63 +489,131 @@ fn persist_does_not_retry_off_windows_or_on_other_errors() {
     assert!(leftover_tmp(home.path()).is_empty());
 }
 
-/// #2828 cleanup question: a refused / stopped / finished pause must not
-/// delete a sentinel another `pause` wrote for a different run.
-#[test]
-fn cleanup_removes_only_the_sentinel_for_its_own_run() {
-    let home = tempfile::tempdir().unwrap();
-    let h = home.path();
-    save_dev(h);
-    let target = target_in(h);
-
-    std::fs::write(&target, "run_id: r2\n").unwrap();
-    remove_own_sentinel(h, "dev", "r1");
-    assert!(target.exists(), "another run's sentinel must survive");
-
-    remove_own_sentinel(h, "dev", "r2");
-    assert!(!target.exists(), "its own sentinel is removed");
-
-    remove_own_sentinel(h, "dev", "r2");
-    assert!(!target.exists(), "an already-gone sentinel is fine");
+/// Is the sentinel lock taken by someone right now? Probes through a handle
+/// of its own, which is how another process would see it: `flock` and
+/// `LockFileEx` both refuse a second handle, in-process or not.
+fn sentinel_lock_is_held(home: &Path) -> bool {
+    use fs2::FileExt;
+    let path = store::fleet_dir(home, "dev").join(control::PAUSED_LOCK_FILE);
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)
+        .unwrap();
+    let held = f.try_lock_exclusive().is_err();
+    if !held {
+        f.unlock().unwrap();
+    }
+    held
 }
 
-/// The cleanup race the second review found: a write landing between
-/// cleanup's "still mine?" check and its remove. The writer is started inside
-/// that window and must stay blocked on the sentinel lock until cleanup is
-/// done, so its newer request survives instead of being deleted.
+/// #2828 cleanup question: a refused / stopped / finished pause must not
+/// delete a sentinel another `pause` wrote, for another run or the same one.
 #[test]
-fn a_write_cannot_land_between_cleanups_check_and_remove() {
-    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+fn cleanup_removes_only_the_request_it_wrote() {
     let home = tempfile::tempdir().unwrap();
     let h = home.path();
     save_dev(h);
-    let target = target_in(h);
-    std::fs::write(&target, "run_id: r1\n").unwrap();
-    let committed = AtomicBool::new(false);
+    let mine = write_pause_sentinel(h, "dev", "r1").unwrap();
+
+    let other_run = write_pause_sentinel(h, "dev", "r2").unwrap();
+    assert!(!control::remove_pause_if_unchanged(h, "dev", &mine));
+    assert_eq!(control::pause_request(h, "dev"), Some(other_run));
+
+    // A second `pause` of the same run is a new request, not this one.
+    let same_run_again = write_pause_sentinel(h, "dev", "r1").unwrap();
+    assert_ne!(same_run_again, mine, "every request gets its own id");
+    assert!(!control::remove_pause_if_unchanged(h, "dev", &mine));
+    assert_eq!(
+        control::pause_request(h, "dev"),
+        Some(same_run_again.clone())
+    );
+
+    assert!(control::remove_pause_if_unchanged(
+        h,
+        "dev",
+        &same_run_again
+    ));
+    assert_eq!(control::pause_request(h, "dev"), None);
+    assert!(
+        !control::remove_pause_if_unchanged(h, "dev", &same_run_again),
+        "an already-gone sentinel is fine"
+    );
+}
+
+/// The two halves of the cleanup race, each checked without timing: the
+/// replace runs with the sentinel lock held, and so does cleanup's span from
+/// its "still mine?" check to its remove. The lock is exclusive across
+/// handles, so the two spans cannot overlap and no write lands in between.
+#[test]
+fn writes_and_cleanup_hold_the_sentinel_lock_across_their_critical_spans() {
+    let home = tempfile::tempdir().unwrap();
+    let h = home.path();
+    save_dev(h);
+    assert!(!sentinel_lock_is_held(h), "nothing holds it yet");
+
+    let mut probed = false;
+    let mine = write_pause_sentinel_with(h, "dev", "r1", &mut |tmp, target| {
+        assert!(sentinel_lock_is_held(h), "replace must run under the lock");
+        probed = true;
+        tmp.persist(target).map(|_| ())
+    })
+    .unwrap();
+    assert!(probed, "persist seam ran");
+    assert!(!sentinel_lock_is_held(h), "released after the write");
+
+    let mut probed = false;
+    assert!(control::remove_pause_if_unchanged_with(
+        h,
+        "dev",
+        &mine,
+        &mut || {
+            assert!(
+                sentinel_lock_is_held(h),
+                "check-then-remove must run under the lock"
+            );
+            probed = true;
+        }
+    ));
+    assert!(probed, "window hook ran");
+    assert!(!sentinel_lock_is_held(h), "released after cleanup");
+}
+
+/// End to end, ordered by a channel instead of a sleep: a writer is staged
+/// and on its way into the lock while cleanup sits between its check and its
+/// remove. Cleanup removes its own request; the writer's newer one lands after
+/// and survives.
+#[test]
+fn a_write_started_inside_cleanups_window_lands_after_it() {
+    let home = tempfile::tempdir().unwrap();
+    let h = home.path();
+    save_dev(h);
+    let mine = write_pause_sentinel(h, "dev", "r1").unwrap();
+    let (staged_tx, staged_rx) = std::sync::mpsc::channel();
     std::thread::scope(|s| {
         let mut writer = None;
-        remove_own_sentinel_with(h, "dev", "r1", &mut || {
-            let committed = &committed;
+        let removed = control::remove_pause_if_unchanged_with(h, "dev", &mine, &mut || {
+            let staged_tx = staged_tx.clone();
             writer = Some(s.spawn(move || {
-                write_pause_sentinel(h, "dev", "r2").expect("write must not fail");
-                committed.store(true, SeqCst);
+                let (tmp, request) = stage_pause_sentinel(h, "dev", "r2").unwrap();
+                staged_tx.send(()).unwrap();
+                commit_pause_sentinel(h, "dev", tmp, &mut |t, p| t.persist(p).map(|_| ())).unwrap();
+                request
             }));
-            std::thread::sleep(LOCK_PROBE);
+            staged_rx.recv().unwrap();
             assert!(
-                !committed.load(SeqCst),
-                "a write landed inside cleanup's check-then-remove window"
+                sentinel_lock_is_held(h),
+                "cleanup holds the lock in its window"
             );
         });
-        writer.expect("hook ran").join().unwrap();
+        assert!(removed, "cleanup removed its own request");
+        let newer = writer.expect("hook ran").join().unwrap();
+        assert_eq!(
+            control::pause_request(h, "dev"),
+            Some(newer),
+            "the newer request must survive the older one's cleanup"
+        );
     });
-    assert_eq!(
-        control::paused_run_id(h, "dev").as_deref(),
-        Some("r2"),
-        "the newer run's request must survive the older run's cleanup"
-    );
     assert!(leftover_tmp(h).is_empty());
 }
-
-/// How long the window test gives a writer to (wrongly) get past the lock.
-/// Only a broken lock can fail it, so a slow machine cannot.
-const LOCK_PROBE: Duration = Duration::from_millis(300);

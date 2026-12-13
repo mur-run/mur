@@ -314,14 +314,28 @@ pub(super) fn admit(mur_home: &Path, name: &str) -> Result<Checkpoint> {
 /// before either takes the lock; the later one would otherwise reopen the run
 /// from a snapshot a newer pause (or a finish) has superseded, rolling back
 /// spend and elapsed time.
-pub(super) fn revalidate_under_lock(mur_home: &Path, name: &str, r: &ResumeFrom) -> Result<()> {
+///
+/// Returns the pause request read here, under the run lock. Resume removes the
+/// sentinel only while it still holds exactly this request: a `pause` issued
+/// once the run is `Running` again is a new request for the same run, and
+/// must survive (#2828).
+pub(super) fn revalidate_under_lock(
+    mur_home: &Path,
+    name: &str,
+    r: &ResumeFrom,
+) -> Result<control::PauseRequest> {
+    let seen = control::pause_request(mur_home, name);
     let cp = admit_state(mur_home, name)?;
-    if cp.run_id != r.run_id || cp.paused_at != r.paused_at {
-        bail!(
+    match seen {
+        Some(seen)
+            if seen.run_id == r.run_id && cp.run_id == r.run_id && cp.paused_at == r.paused_at =>
+        {
+            Ok(seen)
+        }
+        _ => bail!(
             "fleet '{name}': the pause this resume admitted is no longer current (another resume took it) — check `mur fleet status {name}`"
-        );
+        ),
     }
-    Ok(())
 }
 
 /// Every admission check except "is a run live": [`admit`] asks that before
@@ -545,9 +559,10 @@ fn pending_resume(mur_home: &Path, name: &str, run_id: &str) -> bool {
 /// checkpoint exists (design §8.5): a checkpoint is a pause nobody discarded,
 /// so only `mur fleet stop` may drop it.
 pub(crate) fn refuse_fresh_run_over_pause(mur_home: &Path, name: &str) -> Result<()> {
-    let Some(run_id) = control::paused_run_id(mur_home, name) else {
+    let Some(seen) = control::pause_request(mur_home, name) else {
         return Ok(());
     };
+    let run_id = seen.run_id.clone();
     if pending_resume(mur_home, name, &run_id) {
         bail!(
             "fleet '{name}' has a paused run ({run_id}): continue it with `mur fleet resume {name}`, or discard it with `mur fleet stop {name}`"
@@ -565,7 +580,8 @@ pub(crate) fn refuse_fresh_run_over_pause(mur_home: &Path, name: &str) -> Result
             "fleet '{name}': the checkpoint of run {run_id} cannot be read ({e:#}), so the pause is kept: discard it with `mur fleet stop {name}`"
         ),
     }
-    let _ = std::fs::remove_file(control::paused_path(mur_home, name));
+    // Only the stale request read above: one written since is live.
+    control::remove_pause_if_unchanged(mur_home, name, &seen);
     Ok(())
 }
 
@@ -617,7 +633,8 @@ pub(crate) fn end_paused_run(mur_home: &Path, name: &str) -> bool {
     }
     checkpoint::remove(mur_home, name, &run_id);
     checkpoint::clear_pause_refusal(mur_home, name, &run_id);
-    let _ = std::fs::remove_file(control::paused_path(mur_home, name));
+    // Stop discards any pause, whichever request it is (design §6).
+    control::remove_pause_unconditionally(mur_home, name);
     paused
 }
 
@@ -684,3 +701,7 @@ mod hardening_tests;
 #[cfg(test)]
 #[path = "resume_damaged_tests.rs"]
 mod damaged_tests;
+
+#[cfg(test)]
+#[path = "resume_repause_tests.rs"]
+mod repause_tests;

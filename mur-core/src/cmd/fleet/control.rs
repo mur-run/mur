@@ -25,14 +25,91 @@ pub fn paused_path(mur_home: &Path, name: &str) -> PathBuf {
     store::fleet_dir(mur_home, name).join(PAUSED_FILE)
 }
 
+/// One `pause` request as the sentinel records it. `request_id` is a fresh
+/// nonce per `pause` call, so two requests for the same run are still told
+/// apart; a sentinel written before it existed carries none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PauseRequest {
+    pub run_id: String,
+    pub request_id: Option<String>,
+}
+
+/// The pause request the sentinel holds, if it exists and parses.
+pub fn pause_request(mur_home: &Path, name: &str) -> Option<PauseRequest> {
+    let text = std::fs::read_to_string(paused_path(mur_home, name)).ok()?;
+    let field = |key: &str| {
+        text.lines()
+            .find_map(|l| l.strip_prefix(key))
+            .map(|v| v.trim().to_string())
+    };
+    let run_id = field("run_id:")
+        // The id becomes a path segment under the fleet's tree.
+        .filter(|v| mur_common::paths::is_single_segment(v))?;
+    Some(PauseRequest {
+        run_id,
+        request_id: field("request_id:"),
+    })
+}
+
 /// The `run_id` the pause sentinel targets, if the sentinel exists and parses.
 pub fn paused_run_id(mur_home: &Path, name: &str) -> Option<String> {
-    let text = std::fs::read_to_string(paused_path(mur_home, name)).ok()?;
-    text.lines()
-        .find_map(|l| l.strip_prefix("run_id:"))
-        .map(|v| v.trim().to_string())
-        // The id becomes a path segment under the fleet's tree.
-        .filter(|v| mur_common::paths::is_single_segment(v))
+    pause_request(mur_home, name).map(|r| r.run_id)
+}
+
+/// Lock file serializing every change to the pause sentinel, beside `.paused`.
+pub(crate) const PAUSED_LOCK_FILE: &str = ".paused.lock";
+
+/// Exclusive cross-process lock over the pause sentinel, released on drop.
+/// Every writer and every remover of `.paused` takes it (#2828). The lock
+/// file is never deleted: removing it would let a waiter lock an unlinked
+/// inode while a newcomer locks a fresh one, which is the race again.
+pub(crate) fn sentinel_lock(mur_home: &Path, name: &str) -> Result<std::fs::File> {
+    use anyhow::Context;
+    use fs2::FileExt;
+    let path = store::fleet_dir(mur_home, name).join(PAUSED_LOCK_FILE);
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .with_context(|| format!("open {}", path.display()))?;
+    file.lock_exclusive()
+        .with_context(|| format!("lock {}", path.display()))?;
+    Ok(file)
+}
+
+/// Remove the sentinel only while it still holds exactly the request `seen`.
+/// A `pause` that landed after `seen` was read is a new request, even for the
+/// same run, and must survive. Returns whether it removed the sentinel. If
+/// the lock cannot be taken nothing is removed: a stale request is
+/// recoverable, a lost one is not.
+pub(crate) fn remove_pause_if_unchanged(mur_home: &Path, name: &str, seen: &PauseRequest) -> bool {
+    remove_pause_if_unchanged_with(mur_home, name, seen, &mut || {})
+}
+
+/// [`remove_pause_if_unchanged`] with a hook run between the check and the
+/// remove, still under the lock, so a test can attempt a write in that window.
+pub(crate) fn remove_pause_if_unchanged_with(
+    mur_home: &Path,
+    name: &str,
+    seen: &PauseRequest,
+    between: &mut dyn FnMut(),
+) -> bool {
+    let Ok(_lock) = sentinel_lock(mur_home, name) else {
+        return false;
+    };
+    if pause_request(mur_home, name).as_ref() != Some(seen) {
+        return false;
+    }
+    between();
+    std::fs::remove_file(paused_path(mur_home, name)).is_ok()
+}
+
+/// Remove the sentinel whatever it holds, under [`sentinel_lock`] when it can
+/// be taken. Only for `stop`, which discards any pause by design (§6).
+pub(crate) fn remove_pause_unconditionally(mur_home: &Path, name: &str) {
+    let _lock = sentinel_lock(mur_home, name).ok();
+    let _ = std::fs::remove_file(paused_path(mur_home, name));
 }
 
 /// Is `run_id` the run the fleet's pause sentinel names? A sentinel for another
