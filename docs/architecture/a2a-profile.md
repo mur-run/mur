@@ -215,18 +215,19 @@ unreachable from the authoring environment, so nothing here was cross-checked ag
 | Card structure | `supportedInterfaces[]` with `url`, `protocolBinding`, `protocolVersion` | Top-level `protocolVersion`, `endpoints[]`, `transports[]` | Emit `supportedInterfaces`; map each MUR transport to a custom binding |
 | Card discovery | HTTP(S) well-known card plus extended card | JSON-RPC `agent/card` only; no extended card | Add GetExtendedAgentCard; decide whether an HTTP surface is in scope |
 | Version negotiation | `Major.Minor` in the `A2A-Version` HTTP header; empty means `0.3`; unsupported returns VersionNotSupportedError (-32009) | None; MUR transports carry no HTTP headers | Define the carrier on each transport (custom-binding requirement c) |
-| Error codes | A2A errors occupy -32001 to -32009 (TaskNotFoundError -32001, TaskNotCancelableError -32002); `error.data` is an array of objects with `@type`, preferably `google.rpc.ErrorInfo` | Task not found is -32000; -32001 means "already completed" and -32002 "cancelled" (collide with A2A); MUR codes -32010 to -32030 sit inside the spec's `-32001..-32099` range; `data` is a single object, mostly absent | Remap -32000..-32002; move MUR codes to a block outside the A2A range; emit `data` as an array |
+| Error codes | A2A errors occupy -32001 to -32009 (TaskNotFoundError -32001, TaskNotCancelableError -32002); `error.data` is an array of objects with `@type`, preferably `google.rpc.ErrorInfo` | Task not found is -32000; -32001 means "already completed" and -32002 "cancelled" (collide with A2A); MUR codes -32010 to -32030 sit inside the spec's `-32001..-32099` range; `data` is a single object, mostly absent | Version-gated remap: a caller that declares no version is treated as `0.3` and keeps today's codes; a caller that declares `1.0` gets `TaskNotFound` as -32001 and "not cancelable" as -32002. The two colliding MUR codes (-32001 already completed, -32002 cancelled) move to extension codes for 1.0 callers. `data` becomes an array of `google.rpc.ErrorInfo` objects for 1.0 callers. A single code cannot be an alias, so there is no alias period for errors |
 | Task states | `TASK_STATE_*` enumeration: `UNSPECIFIED, SUBMITTED, WORKING, COMPLETED, FAILED, CANCELED, INPUT_REQUIRED, REJECTED, AUTH_REQUIRED` | 5 lowercase states, spelled `Cancelled`; HITL approval is a separate mechanism | Map HITL parking to `INPUT_REQUIRED`; add `REJECTED`; rename to the `TASK_STATE_*` wire form |
 | ListTasks | Specified, with filtering and pagination | `tasks/list` always returns an empty list | Implement or hide from the card |
 | Streaming | SubscribeToTask | `message/send` plus `message/delta` notifications | Add subscription method |
 | Push notifications | Defined | Not implemented | Out of scope for the first alignment |
 | Auth | Declared in the card | Pinned Ed25519 peers, Noise XK, `SignedEnvelope` | Document as a custom-binding security model |
-| Message and Task data model | Message: `message_id, context_id, task_id, role, parts, metadata, extensions, reference_task_ids`. Task: `id, context_id, status, artifacts, history, metadata` | v0.3-derived | Field names read from the proto only; **not compared field by field.** `Artifact`, `AgentCard`, streaming event shapes, push notifications and pagination for the list-tasks method were not read. `Part` is compared in its own row. |
+| Message and Task data model | Message: `message_id, context_id, task_id, role, parts, metadata, extensions, reference_task_ids`. Task: `id, context_id, status, artifacts, history, metadata` | `Message` has `role` (a string) and `parts` only. `Task` has `id`, a flat `state`, `messages`, `createdAt`, `completedAt`, `error`, `usage`, `artifacts` | Add `message_id`, `context_id`, `task_id`, `metadata`, `extensions`, `reference_task_ids` to `Message`; make `role` an enum. Move `state` into a `status` object with `message` and `timestamp`; rename `messages` to `history`. Keep `usage`, `createdAt`, `completedAt` as extension metadata. `AgentCard`, streaming event shapes, push notifications and list-tasks pagination are compared in the alignment design, not here. `Part` is compared in its own row |
+| Artifact | `Artifact`: `artifact_id`, `name`, `description`, `parts`, `metadata`, `extensions`; content travels in `parts` | `ArtifactInfo`: `path`, `mimeType`, `sha256`, `size_bytes`; a reference to a file on the agent's local disk | Different concept, not a rename. An absolute local path must not be exposed as a 1.0 `Artifact`: inline the bytes as a `raw` part, or serve a `url` part from a binding that has HTTP. Keep `sha256` and `size_bytes` as part metadata |
 | Part | `Part` (`a2a.proto:224`) has no `kind` discriminator: a `oneof content` of `text`, `raw` (bytes, base64 in JSON), `url` or `data`, with `filename`, `media_type` (`mediaType` in JSON) and `metadata` at the top level of every part | `MessagePart` is `kind`-tagged: `text`, `data`, and `file` (mur-run/mur#2848) with a nested `file` object carrying `name`, `mimeType`, `bytes` or `uri` | Migrate all three variants in one change: readers accept both shapes for at least one release; writers emit v1 only once the peer is known to read it (see the v1 alignment spec, section 6) |
 | Transport binding | The JSON-RPC binding runs over HTTP(S), with SSE for streaming (spec 9.1) | Newline-framed JSON-RPC over unix socket, stdio and Noise XK TCP; one non-A2A webhook route | MUR stays a custom binding even after renaming methods; decide separately whether to add HTTP |
 
 Conformance to the custom-binding requirements (section 1) is blocked on the first four
-rows and on the data-model comparison in the last row.
+rows and on the data-model rows (Message, Task, Part, Artifact).
 
 ## 9. Conformance
 
@@ -238,7 +239,8 @@ cases in `mur-agent-runtime/tests/` against a live agent.
 
 - [ ] Replace the card table with captured `mur agent card` output.
 - [ ] Verify the v1.0.x comparison column against the official site (read from the GitHub `v1.0.1` copy only).
-- [ ] Compare the Message / Artifact / Task data model against v1.0 field by field (section 8; only Message and Task field names were read; Part is done).
+- [x] Compare Message / Artifact / Task / Part against v1.0 (section 8).
+- [ ] Compare `AgentCard`, streaming event shapes and list-tasks pagination against v1.0 field by field.
 - [ ] Check whether an official conformance suite exists.
 - [ ] Confirm which extension methods are stable enough to document as public.
 - [ ] Decide whether `tasks/list` ships as empty or is hidden from the card.
