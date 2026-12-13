@@ -365,11 +365,10 @@ pub async fn add_models(
     };
     // Detached from the command future: dropping that future must not stop
     // the add between its Keychain write and the registry save or rollback.
-    tokio::spawn(
-        async move { add::add_models_with(&add::OsKeychain, &path, &mur_home(), req).await },
-    )
+    add::run_detached(async move {
+        add::add_models_with(&add::OsKeychain, &path, &mur_home(), req).await
+    })
     .await
-    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]

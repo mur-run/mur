@@ -95,7 +95,11 @@ impl RegistryGuard {
 }
 
 pub(crate) async fn lock_registry(path: &Path) -> Result<RegistryGuard, String> {
+    #[cfg(test)]
+    tests::lock_event(path, tests::LockEvent::Wanted);
     let task = REGISTRY_WRITE.lock().await;
+    #[cfg(test)]
+    tests::lock_event(path, tests::LockEvent::Taken);
     let p = path.to_path_buf();
     let file = tokio::task::spawn_blocking(move || ModelRegistry::lock(&p))
         .await
@@ -104,6 +108,15 @@ pub(crate) async fn lock_registry(path: &Path) -> Result<RegistryGuard, String> 
     Ok(RegistryGuard {
         locks: Arc::new(Locks { file, _task: task }),
     })
+}
+
+/// Run `fut` on its own task and wait for its result. Dropping the returned
+/// future (a cancelled command) does not stop `fut`, so an add cannot be cut
+/// off between its Keychain write and the registry save or rollback.
+pub(crate) async fn run_detached<T: Send + 'static>(
+    fut: impl Future<Output = Result<T, String>> + Send + 'static,
+) -> Result<T, String> {
+    tokio::spawn(fut).await.map_err(|e| e.to_string())?
 }
 
 pub(crate) struct OsKeychain;
