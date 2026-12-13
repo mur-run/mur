@@ -265,3 +265,51 @@ async fn approve_at_the_deadline_settles_once() {
 async fn deny_at_the_deadline_settles_once() {
     answer_at_the_deadline(false).await;
 }
+
+/// Review of #2835: backpressure on the notifier. The client is not draining,
+/// so the extension notice blocks after the call is already parked; a human
+/// answer landing in that window settles exactly once, as that answer, and
+/// leaves nothing in `hitl/pending` once the notifier drains.
+async fn answer_while_the_notifier_is_full(allow: bool) {
+    let approvals: HitlApprovals = Default::default();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let parking = Parking::default();
+    let g = gate(&approvals, &tx, Some(&parking));
+
+    let ask = g.ask(vec![call("a")]);
+    tokio::pin!(ask);
+    let ids = tokio::select! { _ = &mut ask => unreachable!(), ids = request_ids(&mut rx) => ids };
+    // Fill the only slot: the extension notice will have to wait for it.
+    tx.send(serde_json::json!({ "filler": true }))
+        .await
+        .unwrap();
+    tokio::select! {
+        _ = &mut ask => panic!("settled with nobody answering"),
+        () = tokio::time::sleep(TIMEOUT + Duration::from_secs(1)) => {}
+    }
+    assert_eq!(listed(&parking), ids, "parked before the notice went out");
+
+    assert!(respond(&approvals, &ids[0], allow).await, "answer lost");
+    let filler = rx.recv().await.expect("filler");
+    assert_eq!(filler["filler"], true);
+    let (out, ext) = tokio::join!(&mut ask, rx.recv());
+    let ext = ext.expect("approval_extended");
+    assert_eq!(ext["method"], APPROVAL_EXTENDED_METHOD);
+    assert_eq!(ext["params"]["hitl_ids"], serde_json::json!(ids));
+
+    assert_eq!(out["a"].allow, allow);
+    assert!(!is_timeout(&out["a"]), "an answer is not a timeout");
+    assert!(listed(&parking).is_empty(), "settled call stays listed");
+    assert!(approvals.lock().await.is_empty(), "no sender left behind");
+    assert!(rx.try_recv().is_err(), "exactly one extension");
+}
+
+#[tokio::test(start_paused = true)]
+async fn approve_while_the_notifier_is_full_settles_once() {
+    answer_while_the_notifier_is_full(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn deny_while_the_notifier_is_full_settles_once() {
+    answer_while_the_notifier_is_full(false).await;
+}
