@@ -8,9 +8,9 @@ use super::batch::{APPROVAL_EXTENDED_METHOD, BatchGate, PendingCall, ReviewerTri
 use super::parked::{BACKGROUND_PARK_MAX, Parking};
 use super::{HitlApprovals, HitlDecision};
 
-const TIMEOUT: Duration = Duration::from_secs(300);
+pub(super) const TIMEOUT: Duration = Duration::from_secs(300);
 
-fn call(id: &str) -> PendingCall {
+pub(super) fn call(id: &str) -> PendingCall {
     PendingCall {
         call_id: id.into(),
         step_id: format!("step-{id}"),
@@ -25,7 +25,7 @@ fn call(id: &str) -> PendingCall {
     }
 }
 
-fn gate<'a>(
+pub(super) fn gate<'a>(
     approvals: &'a HitlApprovals,
     tx: &'a tokio::sync::mpsc::Sender<serde_json::Value>,
     watch: Option<&'a Parking>,
@@ -63,7 +63,9 @@ async fn respond(approvals: &HitlApprovals, hitl_id: &str, allow: bool) -> bool 
 }
 
 /// The hitl_ids of the one approval request the gate sent, in call order.
-async fn request_ids(rx: &mut tokio::sync::mpsc::Receiver<serde_json::Value>) -> Vec<String> {
+pub(super) async fn request_ids(
+    rx: &mut tokio::sync::mpsc::Receiver<serde_json::Value>,
+) -> Vec<String> {
     let n = rx.recv().await.expect("approval request");
     n["params"]["calls"]
         .as_array()
@@ -73,7 +75,7 @@ async fn request_ids(rx: &mut tokio::sync::mpsc::Receiver<serde_json::Value>) ->
         .collect()
 }
 
-fn listed(p: &Parking) -> Vec<String> {
+pub(super) fn listed(p: &Parking) -> Vec<String> {
     p.list().into_iter().map(|c| c.hitl_id).collect()
 }
 
@@ -101,6 +103,10 @@ async fn unanswered_attended_call_parks_then_approve_allows() {
     assert_eq!(
         ext["params"]["timeout_ms"],
         BACKGROUND_PARK_MAX.as_millis() as u64
+    );
+    assert_eq!(
+        ext["params"]["reason"],
+        super::batch::EXTENDED_REASON_TIMEOUT
     );
     assert_eq!(listed(&parking), ids);
 
@@ -314,7 +320,7 @@ async fn deny_while_the_notifier_is_full_settles_once() {
     answer_while_the_notifier_is_full(false).await;
 }
 
-fn alerting(dir: &std::path::Path) -> (Parking, std::path::PathBuf) {
+pub(super) fn alerting(dir: &std::path::Path) -> (Parking, std::path::PathBuf) {
     let parking = Parking::default();
     let inbox = dir.join("companion/inbox");
     parking.set_alert(super::park_alert::ParkAlert {
@@ -325,7 +331,7 @@ fn alerting(dir: &std::path::Path) -> (Parking, std::path::PathBuf) {
     (parking, inbox)
 }
 
-fn inbox_entries(inbox: &std::path::Path) -> Vec<String> {
+pub(super) fn inbox_entries(inbox: &std::path::Path) -> Vec<String> {
     std::fs::read_dir(inbox)
         .map(|d| {
             d.filter_map(|e| std::fs::read_to_string(e.ok()?.path()).ok())
@@ -381,7 +387,12 @@ async fn background_park_writes_no_inbox_entry() {
     let ids = tokio::select! { _ = &mut ask => unreachable!(), ids = request_ids(&mut rx) => ids };
     parking.note_channel("t");
     assert_eq!(parking.set_background("t", true), Some(true));
-    tokio::select! { _ = &mut ask => panic!("returned"), n = rx.recv() => { n.unwrap(); } };
+    let ext = tokio::select! { _ = &mut ask => panic!("returned"), n = rx.recv() => n.unwrap() };
+    assert_eq!(
+        ext["params"]["reason"],
+        super::batch::EXTENDED_REASON_BACKGROUND,
+        "a client must be able to tell this from a timeout"
+    );
     assert_eq!(listed(&parking), ids);
     // Well past the ordinary timeout: the wait is already parked, so the
     // timeout branch never runs and nothing is announced.

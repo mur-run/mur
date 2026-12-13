@@ -270,8 +270,8 @@ pub(super) fn run_plain(
                         let _ = writeln!(
                             out2.borrow_mut(),
                             "⏸ approval still waiting (parked, not denied) — \
-                             see it with `mur agent hitl {} pending`",
-                            super::scrub::scrub_str(agent)
+                             see it with `{}`",
+                            mur_common::hitl::pending_command(&super::scrub::scrub_str(agent))
                         );
                         let _ = out2.borrow_mut().flush();
                     }

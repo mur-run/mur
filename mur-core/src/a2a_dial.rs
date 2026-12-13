@@ -316,10 +316,13 @@ pub enum StepEvent {
     EgressDenied(mur_common::egress_event::EgressDenied),
     /// #2770: approvals of this turn nobody answered in time were parked, not
     /// denied. `timeout_ms` is their new wait, counted from receipt.
+    /// `timed_out` = parked because nobody answered, not because the turn was
+    /// moved to the background; a runtime that sends no `reason` reads false.
     ApprovalExtended {
         task_id: String,
         hitl_ids: Vec<String>,
         timeout_ms: u64,
+        timed_out: bool,
     },
 }
 
@@ -334,6 +337,8 @@ pub fn parse_approval_extended(p: &Value) -> Option<StepEvent> {
             .filter_map(|v| v.as_str().map(str::to_string))
             .collect(),
         timeout_ms: p.get("timeout_ms")?.as_u64()?,
+        timed_out: p.get("reason").and_then(Value::as_str)
+            == Some(mur_agent_runtime::hitl::batch::EXTENDED_REASON_TIMEOUT),
     })
 }
 

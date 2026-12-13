@@ -472,9 +472,12 @@ fn approval_extended_moves_only_the_named_deadlines() {
     other.hitl_id = "h3".into();
     app.hitl_queue.push_back(("t1".into(), other));
 
-    app.focused = true;
-    let notice = extend_hitl(&mut app, &["h1".into(), "h2".into()], 7 * 24 * 3600 * 1000);
-    assert_eq!(notice, None, "a focused terminal already shows it");
+    extend_hitl(
+        &mut app,
+        &["h1".into(), "h2".into()],
+        7 * 24 * 3600 * 1000,
+        true,
+    );
 
     assert!(
         !expire_stale_hitl(&mut app),
@@ -499,7 +502,7 @@ fn extension_inside_the_grace_keeps_the_card() {
         req.deadline = std::time::Instant::now() - std::time::Duration::from_millis(500);
     }
     assert!(!expire_stale_hitl(&mut app));
-    extend_hitl(&mut app, &["h1".into()], 7 * 24 * 3600 * 1000);
+    extend_hitl(&mut app, &["h1".into()], 7 * 24 * 3600 * 1000, true);
     assert!(app.hitl.is_some());
     assert!(!expire_stale_hitl(&mut app));
     assert!(
@@ -523,10 +526,10 @@ fn extension_after_the_cli_retired_restores_the_card() {
     assert!(expire_stale_hitl(&mut app));
     assert!(app.hitl.is_none());
 
-    extend_hitl(&mut app, &["other".into()], 1000);
+    extend_hitl(&mut app, &["other".into()], 1000, true);
     assert!(app.hitl.is_none(), "unrelated id restores nothing");
 
-    extend_hitl(&mut app, &["h1".into()], 7 * 24 * 3600 * 1000);
+    extend_hitl(&mut app, &["h1".into()], 7 * 24 * 3600 * 1000, true);
     let req = app.hitl.as_ref().expect("restored");
     assert_eq!(req.hitl_id, "h1");
     assert!(req.deadline > std::time::Instant::now());
@@ -534,17 +537,27 @@ fn extension_after_the_cli_retired_restores_the_card() {
     assert!(!expire_stale_hitl(&mut app));
 }
 
-/// #2770 slice 2: an unfocused terminal gets a desktop notification naming the
-/// tool; ids this client never showed produce none.
+/// Review of #2838: the line names why it parked — a move to the background
+/// must not read as "nobody answered" — and ids this client never showed
+/// leave nothing behind.
 #[test]
-fn approval_extended_notifies_only_when_unfocused_and_shown() {
+fn approval_extended_line_names_the_reason() {
+    let last = |app: &App| app.messages.last().map(|m| m.text.clone());
     let mut app = App::test_fixture_unpersisted();
     gate(&mut app);
-    app.focused = false;
-    let tool = app.hitl.as_ref().unwrap().tool_name.clone();
-    assert_eq!(
-        extend_hitl(&mut app, &["h1".into()], 1000),
-        Some(format!("Approval still waiting: {tool}"))
-    );
-    assert_eq!(extend_hitl(&mut app, &["not-ours".into()], 1000), None);
+    extend_hitl(&mut app, &["h1".into()], 1000, false);
+    let bg = last(&app).unwrap();
+    assert!(bg.contains("in the background"), "{bg}");
+    assert!(!bg.contains("nobody answered"), "{bg}");
+
+    let mut app = App::test_fixture_unpersisted();
+    gate(&mut app);
+    extend_hitl(&mut app, &["h1".into()], 1000, true);
+    assert!(last(&app).unwrap().contains("nobody answered in time"));
+
+    let mut app = App::test_fixture_unpersisted();
+    gate(&mut app);
+    let before = app.messages.len();
+    extend_hitl(&mut app, &["not-ours".into()], 1000, true);
+    assert_eq!(app.messages.len(), before);
 }

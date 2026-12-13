@@ -424,6 +424,7 @@ impl BatchGate<'_> {
                     "task_id": self.task_id,
                     "hitl_ids": waiting.iter().map(|(id, _)| id).collect::<Vec<_>>(),
                     "timeout_ms": park.as_millis() as u64,
+                    "reason": why.wire(),
                 }
             }))
             .await;
@@ -437,6 +438,22 @@ enum Escalation {
     Background,
     /// Nobody answered within the ordinary timeout (#2770).
     TimedOut,
+}
+
+/// `reason` of an [`APPROVAL_EXTENDED_METHOD`] notice: the ordinary timeout ran out.
+pub const EXTENDED_REASON_TIMEOUT: &str = "timeout";
+/// `reason` of an [`APPROVAL_EXTENDED_METHOD`] notice: the turn was moved to the background.
+pub const EXTENDED_REASON_BACKGROUND: &str = "background";
+
+impl Escalation {
+    /// The `reason` the notice carries, so a client can tell a user's own
+    /// move to the background from nobody answering (review of #2838).
+    fn wire(self) -> &'static str {
+        match self {
+            Self::Background => EXTENDED_REASON_BACKGROUND,
+            Self::TimedOut => EXTENDED_REASON_TIMEOUT,
+        }
+    }
 }
 
 /// #2712 / #2770: sent when still-waiting calls of an already-announced batch

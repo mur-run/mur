@@ -20,6 +20,8 @@ pub use ssh::ssh_action_hash;
 #[cfg(test)]
 mod park_on_timeout_tests;
 #[cfg(test)]
+mod park_safety_tests;
+#[cfg(test)]
 mod store_integrity_tests;
 #[cfg(test)]
 mod surface_gate_tests;

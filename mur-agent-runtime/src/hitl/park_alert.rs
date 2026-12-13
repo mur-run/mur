@@ -88,15 +88,16 @@ pub fn body(locale: &str, agent: &str, first: &str, more: usize) -> String {
         (n, true) => format!("（另有 {n} 個）"),
         (n, false) => format!(" (+{n} more)"),
     };
+    let cmd = mur_common::hitl::pending_command(agent);
     if zh {
         format!(
             "審批還在等你：{first}{more}。逾時沒有回覆，所以先暫停等待，沒有拒絕。\n\
-             回到對話回答，或執行：mur agent hitl {agent} pending"
+             回到對話回答，或執行：{cmd}"
         )
     } else {
         format!(
             "Approval still waiting: {first}{more}. Nobody answered in time, so it is \
-             parked, not denied.\nAnswer in chat, or run: mur agent hitl {agent} pending"
+             parked, not denied.\nAnswer in chat, or run: {cmd}"
         )
     }
 }

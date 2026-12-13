@@ -111,12 +111,34 @@ fn approval_extended_parses_and_a_frame_without_timeout_is_dropped() {
             task_id,
             hitl_ids,
             timeout_ms,
+            timed_out,
         }) => assert_eq!(
-            (task_id.as_str(), hitl_ids, timeout_ms),
-            ("t1", vec!["h1".to_string(), "h2".to_string()], 5)
+            (task_id.as_str(), hitl_ids, timeout_ms, timed_out),
+            ("t1", vec!["h1".to_string(), "h2".to_string()], 5, false),
+            "no `reason` (an older runtime) must not read as a timeout"
         ),
         other => panic!("expected ApprovalExtended, got {other:?}"),
     }
     let no_timeout = serde_json::json!({ "task_id": "t1", "hitl_ids": [] });
     assert!(super::parse_approval_extended(&no_timeout).is_none());
+}
+
+/// Review of #2838: `reason` tells a timeout park from a background one.
+#[test]
+fn approval_extended_reads_the_reason() {
+    let with = |r: &str| {
+        let p = serde_json::json!({
+            "task_id": "t", "hitl_ids": ["h"], "timeout_ms": 1, "reason": r
+        });
+        match super::parse_approval_extended(&p) {
+            Some(StepEvent::ApprovalExtended { timed_out, .. }) => timed_out,
+            other => panic!("{other:?}"),
+        }
+    };
+    assert!(with(
+        mur_agent_runtime::hitl::batch::EXTENDED_REASON_TIMEOUT
+    ));
+    assert!(!with(
+        mur_agent_runtime::hitl::batch::EXTENDED_REASON_BACKGROUND
+    ));
 }

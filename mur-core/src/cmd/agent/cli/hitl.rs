@@ -212,19 +212,18 @@ pub(super) fn expire_stale_hitl(app: &mut App) -> bool {
 /// `deadline` to now + `timeout_ms`, so neither the countdown nor
 /// [`expire_stale_hitl`] calls them auto-denied while they still wait.
 ///
-/// Returns the desktop-notification text when one should go out: something
-/// was parked and the terminal is unfocused — whoever was watching it walked
-/// away (#2770 slice 2). The caller posts it; this stays free of side effects
-/// beyond `app` so it can be tested.
-pub(super) fn extend_hitl(app: &mut App, hitl_ids: &[String], timeout_ms: u64) -> Option<String> {
+/// `timed_out` picks the line shown: nobody answered, or the turn was moved
+/// to the background (#2712). Posts no desktop notification — the runtime's
+/// companion inbox entry is the one announcement (review of #2838).
+pub(super) fn extend_hitl(app: &mut App, hitl_ids: &[String], timeout_ms: u64, timed_out: bool) {
     let deadline = StdInstant::now() + std::time::Duration::from_millis(timeout_ms);
-    let mut first_tool: Option<String> = None;
+    let mut moved = false;
     let shown = app.hitl.iter_mut();
     let queued = app.hitl_queue.iter_mut().map(|(_, r)| r);
     for req in shown.chain(queued) {
         if hitl_ids.contains(&req.hitl_id) {
             req.deadline = deadline;
-            first_tool.get_or_insert_with(|| req.tool_name.clone());
+            moved = true;
         }
     }
     // Lost the race: the CLI already retired this one as auto-denied, but
@@ -237,7 +236,7 @@ pub(super) fn extend_hitl(app: &mut App, hitl_ids: &[String], timeout_ms: u64) -
         if let Some(sid) = req.step_id.clone() {
             app.mark_card_awaiting(&sid);
         }
-        first_tool.get_or_insert_with(|| req.tool_name.clone());
+        moved = true;
         if app.hitl.is_none() {
             app.hitl = Some(req);
             app.hitl_selected = 0;
@@ -245,17 +244,19 @@ pub(super) fn extend_hitl(app: &mut App, hitl_ids: &[String], timeout_ms: u64) -
             app.hitl_queue.push_front((task_id, req));
         }
     }
-    let tool = first_tool?;
-    {
-        app.push_system_sev(
-            "approval still waiting — nobody answered in time, so it is parked \
-             instead of denied"
-                .to_string(),
-            app::Severity::Info,
-        );
-        app.needs_full_redraw = true;
+    if !moved {
+        return;
     }
-    (!app.focused).then(|| format!("Approval still waiting: {tool}"))
+    let why = if timed_out {
+        "nobody answered in time"
+    } else {
+        "the turn is in the background"
+    };
+    app.push_system_sev(
+        format!("approval still waiting — {why}, so it is parked instead of denied"),
+        app::Severity::Info,
+    );
+    app.needs_full_redraw = true;
 }
 
 /// The slot emptied (decision, timeout, or auto-approval): show the next
