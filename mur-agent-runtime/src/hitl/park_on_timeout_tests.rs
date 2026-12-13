@@ -188,3 +188,80 @@ async fn headless_gate_still_times_out() {
         "headless gate must not announce an extension"
     );
 }
+
+/// Review of #2835: a later call answered before an earlier one times out is
+/// settled, so it must not be parked or announced — `hitl/pending` would list
+/// a call nobody can answer again.
+#[tokio::test(start_paused = true)]
+async fn a_call_answered_out_of_order_is_not_parked() {
+    let approvals: HitlApprovals = Default::default();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let parking = Parking::default();
+    let g = gate(&approvals, &tx, Some(&parking));
+
+    let ask = g.ask(vec![call("a"), call("b")]);
+    tokio::pin!(ask);
+    let ids = tokio::select! { _ = &mut ask => unreachable!(), ids = request_ids(&mut rx) => ids };
+    assert!(
+        respond(&approvals, &ids[1], false).await,
+        "b answered first"
+    );
+    let ext = tokio::select! {
+        _ = &mut ask => panic!("a denied at timeout"),
+        n = rx.recv() => n.unwrap(),
+    };
+    assert_eq!(ext["method"], APPROVAL_EXTENDED_METHOD);
+    assert_eq!(
+        ext["params"]["hitl_ids"],
+        serde_json::json!([ids[0].clone()])
+    );
+    assert_eq!(listed(&parking), vec![ids[0].clone()], "b is not pending");
+    assert!(respond(&approvals, &ids[0], true).await);
+    let out = ask.await;
+    assert!(out["a"].allow, "a: the late human approve");
+    assert!(
+        !out["b"].allow && !is_timeout(&out["b"]),
+        "b: the human deny"
+    );
+    assert!(listed(&parking).is_empty());
+}
+
+/// An answer landing on the very instant the ordinary timeout fires settles
+/// exactly once, as that answer, and leaves nothing in `hitl/pending`,
+/// whichever of the two the scheduler runs first.
+async fn answer_at_the_deadline(allow: bool) {
+    let approvals: HitlApprovals = Default::default();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let parking = Parking::default();
+    let g = gate(&approvals, &tx, Some(&parking));
+
+    let ask = g.ask(vec![call("a")]);
+    tokio::pin!(ask);
+    let ids = tokio::select! { _ = &mut ask => unreachable!(), ids = request_ids(&mut rx) => ids };
+    let at = tokio::time::Instant::now() + TIMEOUT;
+    let answerer = async {
+        tokio::time::sleep_until(at).await;
+        assert!(respond(&approvals, &ids[0], allow).await, "answer lost");
+    };
+    let (out, ()) = tokio::join!(&mut ask, answerer);
+    assert_eq!(out["a"].allow, allow);
+    assert!(!is_timeout(&out["a"]), "an answer is not a timeout");
+    assert!(listed(&parking).is_empty(), "nothing left pending");
+    // At most one extension, and only if it went out before the answer.
+    let mut extensions = 0;
+    while let Ok(n) = rx.try_recv() {
+        assert_eq!(n["method"], APPROVAL_EXTENDED_METHOD);
+        extensions += 1;
+    }
+    assert!(extensions <= 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn approve_at_the_deadline_settles_once() {
+    answer_at_the_deadline(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn deny_at_the_deadline_settles_once() {
+    answer_at_the_deadline(false).await;
+}

@@ -346,8 +346,13 @@ impl BatchGate<'_> {
             }
             tokio::select! {
                 r = tokio::time::timeout_at(wait.deadline, &mut *rx) => match r {
-                    // #2770: nobody answered in time — park, keep waiting.
-                    Err(_) => self.escalate(watch, wait, rest).await,
+                    // An answer that landed in the same instant the clock ran
+                    // out is an answer: settle it, park nothing.
+                    Err(_) => match rx.try_recv() {
+                        Ok(d) => return Ok(Ok(d)),
+                        // #2770: nobody answered in time — park, keep waiting.
+                        Err(_) => self.escalate(watch, wait, rest).await,
+                    },
                     answered => return answered,
                 },
                 () = &mut moved => {}
@@ -367,7 +372,18 @@ impl BatchGate<'_> {
         wait.escalated = true;
         let park = watch.park_max();
         wait.deadline = tokio::time::Instant::now() + park;
-        for (id, call) in rest {
+        // Only calls nobody has answered yet: an answer takes the sender out
+        // of `approvals` (under this lock) before it sends, so a later call
+        // answered out of order is gone from the map and must not be listed
+        // in `hitl/pending`, where it could never be answered again.
+        let waiting: Vec<&(String, PendingCall)> = {
+            let pa = self.approvals.lock().await;
+            rest.iter().filter(|(id, _)| pa.contains_key(id)).collect()
+        };
+        if waiting.is_empty() {
+            return;
+        }
+        for (id, call) in &waiting {
             self.park_call(watch, id, call, park);
         }
         // The prompt already went out with the ordinary `timeout_ms`; a
@@ -381,7 +397,7 @@ impl BatchGate<'_> {
                 "params": {
                     "batch_id": wait.batch_id,
                     "task_id": self.task_id,
-                    "hitl_ids": rest.iter().map(|(id, _)| id).collect::<Vec<_>>(),
+                    "hitl_ids": waiting.iter().map(|(id, _)| id).collect::<Vec<_>>(),
                     "timeout_ms": park.as_millis() as u64,
                 }
             }))

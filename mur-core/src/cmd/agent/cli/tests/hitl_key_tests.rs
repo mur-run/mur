@@ -352,9 +352,20 @@ fn stale_gate_is_retired_so_the_status_line_stops_asking() {
     assert!(!expire_stale_hitl(&mut app));
     assert!(app.hitl.is_some());
 
-    // Past the gate's deadline: retired, and the operator is told why.
+    // Past the deadline but inside the grace: the runtime may still park it.
     if let Some(req) = &mut app.hitl {
         req.deadline = std::time::Instant::now() - std::time::Duration::from_secs(1);
+    }
+    assert!(
+        !expire_stale_hitl(&mut app),
+        "retired before the runtime spoke"
+    );
+
+    // Past deadline + grace: retired, and the operator is told why.
+    if let Some(req) = &mut app.hitl {
+        req.deadline = std::time::Instant::now()
+            - crate::cmd::agent::cli::stream::HITL_LAPSE_GRACE
+            - std::time::Duration::from_secs(1);
     }
     assert!(expire_stale_hitl(&mut app));
     assert!(app.hitl.is_none(), "status line must stop asking");
@@ -473,4 +484,50 @@ fn approval_extended_moves_only_the_named_deadlines() {
         app.hitl_queue[1].1.deadline, past,
         "unnamed request is untouched"
     );
+}
+
+/// Review of #2835, order 1: the runtime's `approval_extended` arrives after
+/// the deadline but before the CLI's grace runs out — the card never leaves
+/// and is never reported as auto-denied.
+#[test]
+fn extension_inside_the_grace_keeps_the_card() {
+    let mut app = App::test_fixture_unpersisted();
+    gate(&mut app);
+    if let Some(req) = &mut app.hitl {
+        req.deadline = std::time::Instant::now() - std::time::Duration::from_millis(500);
+    }
+    assert!(!expire_stale_hitl(&mut app));
+    extend_hitl(&mut app, &["h1".into()], 7 * 24 * 3600 * 1000);
+    assert!(app.hitl.is_some());
+    assert!(!expire_stale_hitl(&mut app));
+    assert!(
+        !app.messages.iter().any(|m| m.text.contains("timed out")),
+        "never told auto-denied"
+    );
+}
+
+/// Review of #2835, order 2: the CLI already retired the card when the
+/// extension lands (a stalled runtime) — the request comes back, answerable,
+/// with the parked deadline; an extension for some other id restores nothing.
+#[test]
+fn extension_after_the_cli_retired_restores_the_card() {
+    let mut app = App::test_fixture_unpersisted();
+    gate(&mut app);
+    if let Some(req) = &mut app.hitl {
+        req.deadline = std::time::Instant::now()
+            - crate::cmd::agent::cli::stream::HITL_LAPSE_GRACE
+            - std::time::Duration::from_secs(1);
+    }
+    assert!(expire_stale_hitl(&mut app));
+    assert!(app.hitl.is_none());
+
+    extend_hitl(&mut app, &["other".into()], 1000);
+    assert!(app.hitl.is_none(), "unrelated id restores nothing");
+
+    extend_hitl(&mut app, &["h1".into()], 7 * 24 * 3600 * 1000);
+    let req = app.hitl.as_ref().expect("restored");
+    assert_eq!(req.hitl_id, "h1");
+    assert!(req.deadline > std::time::Instant::now());
+    assert!(app.hitl_lapsed.is_none());
+    assert!(!expire_stale_hitl(&mut app));
 }

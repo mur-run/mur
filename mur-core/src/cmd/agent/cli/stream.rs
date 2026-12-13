@@ -20,6 +20,13 @@ use crate::a2a_dial::{DialMode, dial_message_streaming, dial_method};
 /// drains them every frame; this only bounds a runaway burst.
 pub const STREAM_CHANNEL_CAP: usize = 512;
 
+/// How long past a request's deadline the CLI keeps it open, waiting for the
+/// runtime's verdict (park → `tool/approval_extended`, or deny), before
+/// retiring it as timed out. The runtime sends the extension the moment its
+/// own deadline fires over a local socket; this only has to cover scheduling
+/// jitter and clock skew between the two processes, not a network.
+pub const HITL_LAPSE_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// One event from the streaming worker to the UI loop. Every turn-scoped
 /// variant carries the originating `task_id` so the UI can drop late events
 /// from a cancelled / superseded worker (the channel is shared across turns).
@@ -225,6 +232,15 @@ impl HitlRequest {
     /// Time left before the runtime denies this request on its own.
     pub fn remaining(&self, now: std::time::Instant) -> std::time::Duration {
         self.deadline.saturating_duration_since(now)
+    }
+
+    /// When the CLI may call this request dead without hearing from the
+    /// runtime: the deadline plus [`HITL_LAPSE_GRACE`]. #2770: an attended
+    /// runtime decides AT the deadline whether to deny or park, and says so
+    /// only then (`tool/approval_extended`); retiring at the deadline itself
+    /// raced that notice and could report a parked call as auto-denied.
+    pub fn retire_at(&self) -> std::time::Instant {
+        self.deadline + HITL_LAPSE_GRACE
     }
 
     fn from_value(v: Value, deadline: std::time::Instant) -> Self {

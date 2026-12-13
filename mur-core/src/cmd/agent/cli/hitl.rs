@@ -183,12 +183,15 @@ fn send_deny_reason(app: &mut App, tx: &mpsc::Sender<StreamMsg>) {
 /// Returns whether anything was retired.
 pub(super) fn expire_stale_hitl(app: &mut App) -> bool {
     let Some(req) = &app.hitl else { return false };
-    if StdInstant::now() < req.deadline {
+    // Not at `deadline`: the runtime may still park it (#2770). See
+    // [`HitlRequest::retire_at`].
+    if StdInstant::now() < req.retire_at() {
         return false;
     }
     let tool = req.tool_name.clone();
     let step = req.step_id.clone();
-    app.hitl = None;
+    let task = app.current_task_id.clone().unwrap_or_default();
+    app.hitl_lapsed = app.hitl.take().map(|r| (task, r));
     review::hitl::settle_cleared(app);
     // Same swallow window as a normal decision: a key pressed just as the gate
     // died must not land in the composer as text.
@@ -218,6 +221,24 @@ pub(super) fn extend_hitl(app: &mut App, hitl_ids: &[String], timeout_ms: u64) {
             req.deadline = deadline;
             moved = true;
         }
+    }
+    // Lost the race: the CLI already retired this one as auto-denied, but
+    // the runtime parked it. Bring it back so it can still be answered.
+    if let Some((task_id, mut req)) = app
+        .hitl_lapsed
+        .take_if(|(_, r)| hitl_ids.contains(&r.hitl_id))
+    {
+        req.deadline = deadline;
+        if let Some(sid) = req.step_id.clone() {
+            app.mark_card_awaiting(&sid);
+        }
+        if app.hitl.is_none() {
+            app.hitl = Some(req);
+            app.hitl_selected = 0;
+        } else {
+            app.hitl_queue.push_front((task_id, req));
+        }
+        moved = true;
     }
     if moved {
         app.push_system_sev(
