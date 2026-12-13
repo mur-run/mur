@@ -239,23 +239,10 @@ async fn run_guarded_inner(
         resume.as_ref().map(|r| r.hitl_unanswered),
         crate::executor::dag::default_unanswered(),
     );
-    if let Some(r) = &resume {
-        // Record `Running` (above), write `run_resumed`, drop the checkpoint,
-        // and `.paused` LAST. Deleting the checkpoint is the one commit point:
-        // every recovery path finds a run through `.paused`, so a checkpoint
-        // must never outlive it (design §5.4 step 6). Before the commit a
-        // `Running` record beside both reads as an interrupted resume; after
-        // it, the run is an ordinary crashed run and `.paused` is a stale
-        // leftover the next run or `stop` removes (§8.5). The checkpoint can
-        // not wait for the first resumed iteration: after that it would roll
-        // spend and elapsed time back.
-        super::resume::record_resumed(&svc, mur_home, &fleet, r);
-        checkpoint::remove(mur_home, name, &run_id);
-        // Only the request this resume admitted: a `pause` issued since the
-        // record went back to `Running` is a new one and must stand.
-        if let Some(seen) = &admitted_pause {
-            super::super::control::remove_pause_if_unchanged(mur_home, name, seen);
-        }
+    if let (Some(r), Some(seen)) = (&resume, &admitted_pause) {
+        // Record `Running` (above), then `run_resumed`, the checkpoint, and
+        // `.paused` LAST (design §5.4 step 6); see `commit_resume`.
+        super::resume::commit_resume(&svc, mur_home, name, &fleet, r, seen);
     }
 
     // ── Pre-dispatch triage ────────────────────────────────────────────────

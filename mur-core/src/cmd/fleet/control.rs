@@ -105,11 +105,20 @@ pub(crate) fn remove_pause_if_unchanged_with(
     std::fs::remove_file(paused_path(mur_home, name)).is_ok()
 }
 
-/// Remove the sentinel whatever it holds, under [`sentinel_lock`] when it can
-/// be taken. Only for `stop`, which discards any pause by design (§6).
-pub(crate) fn remove_pause_unconditionally(mur_home: &Path, name: &str) {
-    let _lock = sentinel_lock(mur_home, name).ok();
-    let _ = std::fs::remove_file(paused_path(mur_home, name));
+/// Remove the sentinel whatever it holds, under [`sentinel_lock`]. Only for
+/// `stop`, which discards any pause by design (§6). If the lock cannot be
+/// taken nothing is removed and the error is returned: a removal outside the
+/// lock could race a writer mid-replace. An absent sentinel is not an error.
+pub(crate) fn remove_pause_unconditionally(mur_home: &Path, name: &str) -> Result<()> {
+    use anyhow::Context;
+    let _lock = sentinel_lock(mur_home, name)?;
+    let path = paused_path(mur_home, name);
+    match std::fs::remove_file(&path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(e).with_context(|| format!("remove {}", path.display()))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Is `run_id` the run the fleet's pause sentinel names? A sentinel for another

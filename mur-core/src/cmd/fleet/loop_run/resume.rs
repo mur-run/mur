@@ -559,6 +559,16 @@ fn pending_resume(mur_home: &Path, name: &str, run_id: &str) -> bool {
 /// checkpoint exists (design §8.5): a checkpoint is a pause nobody discarded,
 /// so only `mur fleet stop` may drop it.
 pub(crate) fn refuse_fresh_run_over_pause(mur_home: &Path, name: &str) -> Result<()> {
+    refuse_fresh_run_over_pause_with(mur_home, name, &mut || {})
+}
+
+/// [`refuse_fresh_run_over_pause`] with a hook between judging the sentinel
+/// stale and removing it, so a test can land a new `pause` in that window.
+pub(super) fn refuse_fresh_run_over_pause_with(
+    mur_home: &Path,
+    name: &str,
+    between_check_and_remove: &mut dyn FnMut(),
+) -> Result<()> {
     let Some(seen) = control::pause_request(mur_home, name) else {
         return Ok(());
     };
@@ -581,8 +591,49 @@ pub(crate) fn refuse_fresh_run_over_pause(mur_home: &Path, name: &str) -> Result
         ),
     }
     // Only the stale request read above: one written since is live.
+    between_check_and_remove();
     control::remove_pause_if_unchanged(mur_home, name, &seen);
     Ok(())
+}
+
+/// The commit of a resume, once the record is back to `Running`: write
+/// `run_resumed`, drop the checkpoint, and remove `.paused` LAST. Deleting
+/// the checkpoint is the one commit point: every recovery path finds a run
+/// through `.paused`, so a checkpoint must never outlive it (design §5.4
+/// step 6). Before the commit a `Running` record beside both reads as an
+/// interrupted resume; after it, the run is an ordinary crashed run and
+/// `.paused` a stale leftover the next run or `stop` removes (§8.5). The
+/// checkpoint cannot wait for the first resumed iteration: after that it
+/// would roll spend and elapsed time back.
+///
+/// Only `admitted` is removed: a `pause` issued once the record went back to
+/// `Running` is a new request and must stand (#2828).
+pub(super) fn commit_resume(
+    svc: &mur_channel::ChannelService,
+    mur_home: &Path,
+    name: &str,
+    fleet: &mur_common::fleet::Fleet,
+    r: &ResumeFrom,
+    admitted: &control::PauseRequest,
+) {
+    commit_resume_with(svc, mur_home, name, fleet, r, admitted, &mut || {});
+}
+
+/// [`commit_resume`] with a hook between dropping the checkpoint and removing
+/// the sentinel, so a test can land a new `pause` in that window.
+pub(super) fn commit_resume_with(
+    svc: &mur_channel::ChannelService,
+    mur_home: &Path,
+    name: &str,
+    fleet: &mur_common::fleet::Fleet,
+    r: &ResumeFrom,
+    admitted: &control::PauseRequest,
+    between: &mut dyn FnMut(),
+) {
+    record_resumed(svc, mur_home, fleet, r);
+    checkpoint::remove(mur_home, name, &r.run_id);
+    between();
+    control::remove_pause_if_unchanged(mur_home, name, admitted);
 }
 
 /// `mur fleet stop` on a paused run (design §6): no loop process is alive to
@@ -633,8 +684,13 @@ pub(crate) fn end_paused_run(mur_home: &Path, name: &str) -> bool {
     }
     checkpoint::remove(mur_home, name, &run_id);
     checkpoint::clear_pause_refusal(mur_home, name, &run_id);
-    // Stop discards any pause, whichever request it is (design §6).
-    control::remove_pause_unconditionally(mur_home, name);
+    // Stop discards any pause, whichever request it is (design §6). Without
+    // the lock nothing is removed; the next `stop` retries the cleanup.
+    if let Err(error) = control::remove_pause_unconditionally(mur_home, name) {
+        eprintln!(
+            "warning: fleet '{name}': the pause sentinel was kept ({error:#}); run `mur fleet stop {name}` again to clear it"
+        );
+    }
     paused
 }
 

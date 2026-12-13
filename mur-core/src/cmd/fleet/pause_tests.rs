@@ -591,17 +591,20 @@ fn a_write_started_inside_cleanups_window_lands_after_it() {
     save_dev(h);
     let mine = write_pause_sentinel(h, "dev", "r1").unwrap();
     let (staged_tx, staged_rx) = std::sync::mpsc::channel();
+    // The only sender moves into the writer, so a writer that panics before
+    // it sends closes the channel and `recv` fails instead of hanging.
+    let mut staged_tx = Some(staged_tx);
     std::thread::scope(|s| {
         let mut writer = None;
         let removed = control::remove_pause_if_unchanged_with(h, "dev", &mine, &mut || {
-            let staged_tx = staged_tx.clone();
+            let staged_tx = staged_tx.take().expect("hook runs once");
             writer = Some(s.spawn(move || {
                 let (tmp, request) = stage_pause_sentinel(h, "dev", "r2").unwrap();
                 staged_tx.send(()).unwrap();
                 commit_pause_sentinel(h, "dev", tmp, &mut |t, p| t.persist(p).map(|_| ())).unwrap();
                 request
             }));
-            staged_rx.recv().unwrap();
+            staged_rx.recv().expect("the writer staged its temp file");
             assert!(
                 sentinel_lock_is_held(h),
                 "cleanup holds the lock in its window"
@@ -616,4 +619,74 @@ fn a_write_started_inside_cleanups_window_lands_after_it() {
         );
     });
     assert!(leftover_tmp(h).is_empty());
+}
+
+/// A retry never starts once the budget is spent: the sleep before it can
+/// run up to the deadline, so the deadline is checked again after it.
+#[test]
+fn persist_does_not_retry_after_sleeping_past_the_deadline() {
+    let home = tempfile::tempdir().unwrap();
+    save_dev(home.path());
+    let target = target_in(home.path());
+    let tmp = tempfile::NamedTempFile::new_in(target.parent().unwrap()).unwrap();
+    let mut calls = 0;
+    // A budget no longer than one delay: the first sleep reaches the deadline.
+    persist_with_retry(tmp, &target, true, PERSIST_RETRY_DELAY, &mut |tmp, _| {
+        calls += 1;
+        Err(denied(tmp))
+    })
+    .expect_err("an exhausted budget must fail");
+    assert_eq!(calls, 1, "no attempt after the deadline");
+    assert!(leftover_tmp(home.path()).is_empty(), "temp file dropped");
+}
+
+/// Mixed versions: a sentinel from a `mur` without `request_id` parses, but
+/// two such requests for one run are indistinguishable, so the guarantee
+/// needs every concurrent writer to be this version or later. A new request
+/// is still never mistaken for a legacy one.
+#[test]
+fn a_legacy_sentinel_parses_and_never_matches_a_new_request() {
+    let home = tempfile::tempdir().unwrap();
+    let h = home.path();
+    save_dev(h);
+    let legacy = |run: &str| {
+        std::fs::write(
+            control::paused_path(h, "dev"),
+            format!("run_id: {run}\nrequested_at: t\n"),
+        )
+        .unwrap();
+        control::pause_request(h, "dev").unwrap()
+    };
+    let old = legacy("r1");
+    assert_eq!(old.request_id, None);
+
+    let newer = write_pause_sentinel(h, "dev", "r1").unwrap();
+    assert!(!control::remove_pause_if_unchanged(h, "dev", &old));
+    assert_eq!(control::pause_request(h, "dev"), Some(newer.clone()));
+
+    legacy("r1");
+    assert!(!control::remove_pause_if_unchanged(h, "dev", &newer));
+    // The documented limit: an old-format rewrite of the same run is
+    // indistinguishable from the one read.
+    assert!(control::remove_pause_if_unchanged(h, "dev", &old));
+}
+
+/// `stop` that cannot take the sentinel lock removes nothing and says so,
+/// instead of deleting outside the lock.
+#[test]
+fn unconditional_removal_without_the_lock_removes_nothing() {
+    let home = tempfile::tempdir().unwrap();
+    let h = home.path();
+    save_dev(h);
+    write_pause_sentinel(h, "dev", "r1").unwrap();
+    // A directory where the lock file goes: opening it to lock fails.
+    let lock = store::fleet_dir(h, "dev").join(control::PAUSED_LOCK_FILE);
+    std::fs::remove_file(&lock).unwrap();
+    std::fs::create_dir(&lock).unwrap();
+    let err = control::remove_pause_unconditionally(h, "dev").unwrap_err();
+    assert!(format!("{err:#}").contains("lock"), "{err:#}");
+    assert!(
+        control::paused_path(h, "dev").exists(),
+        "kept without the lock"
+    );
 }

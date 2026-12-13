@@ -8,7 +8,7 @@ use mur_common::limits::Stuck;
 
 pub(super) const RUN: &str = "paused-run";
 
-fn fleet() -> Fleet {
+pub(super) fn fleet() -> Fleet {
     Fleet {
         name: "dev".into(),
         display_name: String::new(),
@@ -58,7 +58,7 @@ fn cp(job_id: Option<&str>) -> Checkpoint {
     }
 }
 
-fn record(home: &Path, state: crate::run_status::State) {
+pub(super) fn record(home: &Path, state: crate::run_status::State) {
     let now = chrono::Utc::now();
     crate::run_status::store::save(
         home,

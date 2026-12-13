@@ -242,6 +242,10 @@ fn persist_with_retry(
                 std::thread::sleep(
                     PERSIST_RETRY_DELAY.min(deadline.saturating_duration_since(Instant::now())),
                 );
+                // The sleep can reach the deadline; no attempt starts past it.
+                if Instant::now() >= deadline {
+                    return Err(e.error);
+                }
             }
             Err(e) => return Err(e.error),
         }

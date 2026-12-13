@@ -1,9 +1,11 @@
-//! #2829 review r3: resume removes `.paused` only while it still holds the
-//! request the resume admitted. A `pause` of the same run issued once the
-//! record is `Running` again carries the same `run_id`, so only its
-//! `request_id` tells it apart from the request being consumed.
+//! #2829 review r3/r4: resume and stale-sentinel cleanup remove `.paused`
+//! only while it still holds the request they judged. A `pause` of the same
+//! run issued in between carries the same `run_id`, so only its `request_id`
+//! tells it apart. Each test lands that `pause` inside the production path
+//! (`commit_resume_with`, `refuse_fresh_run_over_pause_with`), so a call site
+//! that went back to a bare `remove_file` fails here.
 
-use super::tests::{RUN, paused_home};
+use super::tests::{RUN, fleet, paused_home, record};
 use super::*;
 
 /// Write a sentinel for `RUN` the way a fresh `mur fleet pause` would: same
@@ -17,37 +19,58 @@ fn repause(home: &Path, request_id: &str) -> control::PauseRequest {
     control::pause_request(home, "dev").unwrap()
 }
 
+fn channel(home: &Path) -> mur_channel::ChannelService {
+    crate::channel_writer::plant_writer_identity(home);
+    let svc = mur_channel::ChannelService::open(home).unwrap();
+    svc.create_for_fleet(
+        "dev",
+        "mur",
+        &["pm".to_string()],
+        mur_channel::service::ChannelOwner::Legacy,
+    )
+    .unwrap();
+    svc
+}
+
 #[test]
-fn a_pause_issued_after_resume_reopened_the_run_survives_its_cleanup() {
+fn a_pause_issued_inside_the_resume_commit_survives_it() {
     let home = paused_home(None);
     let h = home.path();
+    let svc = channel(h);
     let from = resume_from(&admit(h, "dev").unwrap(), None, false).unwrap();
     let admitted = revalidate_under_lock(h, "dev", &from).expect("current");
-    assert_eq!(admitted.run_id, RUN);
 
-    // The resume flips the record to `Running`, and the operator pauses
-    // again before the resume gets to remove the sentinel.
-    let newer = repause(h, "second-pause");
+    let mut newer = None;
+    commit_resume_with(&svc, h, "dev", &fleet(), &from, &admitted, &mut || {
+        // The record is `Running` again; the operator pauses once more.
+        newer = Some(repause(h, "second-pause"));
+    });
+    let newer = newer.expect("hook ran");
     assert_eq!(
         newer.run_id, admitted.run_id,
         "same run, so run_id cannot tell"
     );
-
-    assert!(
-        !control::remove_pause_if_unchanged(h, "dev", &admitted),
+    assert_eq!(
+        control::pause_request(h, "dev"),
+        Some(newer),
         "the newer request is not the one this resume consumed"
     );
-    assert_eq!(control::pause_request(h, "dev"), Some(newer));
+    assert!(
+        checkpoint::load(h, "dev", RUN).unwrap().is_none(),
+        "committed"
+    );
 }
 
 #[test]
-fn resume_removes_the_request_it_admitted() {
+fn the_resume_commit_removes_the_request_it_admitted() {
     let home = paused_home(None);
     let h = home.path();
+    let svc = channel(h);
     let from = resume_from(&admit(h, "dev").unwrap(), None, false).unwrap();
     let admitted = revalidate_under_lock(h, "dev", &from).expect("current");
-    assert!(control::remove_pause_if_unchanged(h, "dev", &admitted));
+    commit_resume(&svc, h, "dev", &fleet(), &from, &admitted);
     assert!(!control::paused_path(h, "dev").exists());
+    assert!(checkpoint::load(h, "dev", RUN).unwrap().is_none());
 }
 
 /// Revalidation reads the request before it re-runs admission, so a request
@@ -66,14 +89,27 @@ fn a_replaced_request_is_never_the_admitted_one() {
     assert!(control::remove_pause_if_unchanged(h, "dev", &second));
 }
 
-/// A stale sentinel a fresh run clears is the one it judged stale: a request
-/// written after that judgement is left for its own run.
+/// A fresh run clears the sentinel it judged stale, not one written after
+/// that judgement.
 #[test]
 fn stale_cleanup_leaves_a_request_written_after_its_check() {
     let home = paused_home(None);
     let h = home.path();
-    let seen = control::pause_request(h, "dev").unwrap();
-    repause(h, "late");
-    assert!(!control::remove_pause_if_unchanged(h, "dev", &seen));
-    assert!(control::paused_path(h, "dev").exists());
+    record(h, crate::run_status::State::Failed);
+    checkpoint::remove(h, "dev", RUN);
+    let mut late = None;
+    refuse_fresh_run_over_pause_with(h, "dev", &mut || late = Some(repause(h, "late")))
+        .expect("the sentinel it judged was stale");
+    assert!(late.is_some(), "hook ran");
+    assert_eq!(control::pause_request(h, "dev"), late);
+}
+
+#[test]
+fn stale_cleanup_removes_the_request_it_judged() {
+    let home = paused_home(None);
+    let h = home.path();
+    record(h, crate::run_status::State::Failed);
+    checkpoint::remove(h, "dev", RUN);
+    refuse_fresh_run_over_pause_with(h, "dev", &mut || {}).expect("stale");
+    assert!(!control::paused_path(h, "dev").exists());
 }
