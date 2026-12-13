@@ -493,7 +493,7 @@ pub(crate) fn prepare_session(
 
 /// `mur fleet review --main <a> --reviewer <b> "<task>"`.
 pub fn cmd_fleet_review(mur_home: &Path, args: ReviewArgs) -> Result<()> {
-    if !std::io::stdin().is_terminal() {
+    if !mur_common::presence::human_stdin() {
         bail!(REVIEW_NEEDS_TERMINAL.replace("{cmd}", "review"));
     }
     let (fleet, limits, banner) = prepare_session(mur_home, &args)?;
@@ -562,7 +562,7 @@ pub fn render_resume_summary(r: &Resumable) -> String {
 /// `mur fleet review-resume <session>` (AC2): rebuild a paused session from
 /// its channel and continue at the same round, semi-auto, asking first.
 pub fn cmd_fleet_review_resume(mur_home: &Path, name: &str) -> Result<()> {
-    if !std::io::stdin().is_terminal() {
+    if !mur_common::presence::human_stdin() {
         bail!(REVIEW_NEEDS_TERMINAL.replace("{cmd}", "review-resume"));
     }
     let r = super::resume::prepare_resume(mur_home, name)?;

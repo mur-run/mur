@@ -72,7 +72,7 @@ pub enum Confirm<'a> {
 /// Run the command: print what happened and return the process exit code.
 pub fn run(mur_home: &Path, channel_id: &str, yes: bool) -> Result<i32> {
     let stdin = std::io::stdin();
-    let interactive = stdin.is_terminal();
+    let interactive = mur_common::presence::human_stdin();
     let mut lock = stdin.lock();
     let confirm = if yes {
         Confirm::Yes

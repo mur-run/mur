@@ -195,8 +195,12 @@ fn apply_seccomp_denylist() -> anyhow::Result<()> {
         i64::from(libc::SYS_pivot_root),
     ];
 
-    let rules: BTreeMap<i64, Vec<seccompiler::SeccompRule>> =
+    let mut rules: BTreeMap<i64, Vec<seccompiler::SeccompRule>> =
         syscalls.iter().map(|&nr| (nr, vec![])).collect();
+    rules.insert(
+        i64::from(libc::SYS_ioctl),
+        tty_injection_ioctl_rules().context("build tty ioctl rules")?,
+    );
 
     let filter = SeccompFilter::new(
         rules,
@@ -216,6 +220,31 @@ fn apply_seccomp_denylist() -> anyhow::Result<()> {
     seccompiler::apply_filter_all_threads(&prog).context("apply seccomp filter")?;
 
     Ok(())
+}
+
+/// `ioctl` requests that push input into a terminal (spec 2026-12-06 D4):
+/// `TIOCSTI` fakes a keystroke on any tty fd the process holds, and kernels
+/// before 6.2 always allow it; `TIOCLINUX` subcode 2 does the same through
+/// the console. Refused for every agent. Nothing legitimate needs them: a
+/// program that drives a terminal writes to the master side.
+#[cfg(target_os = "linux")]
+pub(crate) const TTY_INJECTION_IOCTLS: &[u64] = &[libc::TIOCSTI as u64, libc::TIOCLINUX as u64];
+
+/// One rule per [`TTY_INJECTION_IOCTLS`] request, matched on argument 1.
+///
+/// `Dword` compares only the low 32 bits. The kernel truncates `cmd` to
+/// `unsigned int`, so `TIOCSTI | 1 << 32` still means TIOCSTI to the tty
+/// layer; a 64-bit equality would let that spelling through.
+#[cfg(target_os = "linux")]
+pub(crate) fn tty_injection_ioctl_rules() -> anyhow::Result<Vec<seccompiler::SeccompRule>> {
+    use seccompiler::{SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompRule};
+    TTY_INJECTION_IOCTLS
+        .iter()
+        .map(|&cmd| {
+            let cond = SeccompCondition::new(1, SeccompCmpArgLen::Dword, SeccompCmpOp::Eq, cmd)?;
+            Ok(SeccompRule::new(vec![cond])?)
+        })
+        .collect()
 }
 
 /// Split write grants into those Landlock can safely install and those it
@@ -241,6 +270,8 @@ pub(crate) fn partition_read_grants(
 
 #[cfg(all(test, target_os = "linux"))]
 mod strict_exec_probe;
+#[cfg(all(test, target_os = "linux"))]
+mod tiocsti_probe;
 #[cfg(all(test, target_os = "linux"))]
 mod unix_connect_probe;
 

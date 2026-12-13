@@ -64,6 +64,10 @@ pub(crate) fn init_profile(profile: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Refuses opening any macOS user terminal (`/dev/ttys000`…) for reading.
+/// `/dev/tty` (the caller's own controlling terminal) does not match.
+pub(crate) const USER_TTY_READ_DENY: &str = r#"(deny file-read* (regex #"^/dev/ttys[0-9]+$"))"#;
+
 /// Standard macOS locations a process must be able to write to in order to
 /// function (per-user temp + cache used by dyld, confstr, NSURLSession, etc.).
 /// Under the default-deny-write baseline these are re-allowed so confinement
@@ -426,6 +430,12 @@ pub fn build_sbpl_profile(policy: &SandboxPolicy) -> String {
     }
     lines.extend(compress_store_denies(&policy.launch_chain));
 
+    // The user's terminals (spec 2026-12-06 D4). Under `(allow default)` an
+    // agent could open another session's tty for reading and race that
+    // shell for keystrokes; writes are already refused by the baseline. The
+    // agent's own stdio is untouched: it uses inherited fds, not a path open.
+    lines.push(USER_TTY_READ_DENY.to_string());
+
     // No-delete paths (#2582): writable, but unlink/rmdir is refused whatever
     // spelling the agent uses. Last-match-wins, so this must follow every
     // `allow file-write*` above — including the own-home re-allow — or that
@@ -578,23 +588,15 @@ fn loopback_tcp_rule(policy: &SandboxPolicy, port: u16) -> String {
 /// See [`super::current_process_sealed`]. `sandbox_check(pid, NULL, 0)`
 /// returns non-zero when `pid` runs under any sandbox profile.
 pub(super) fn current_process_sealed() -> bool {
-    pid_sealed(unsafe { libc::getpid() })
+    mur_common::presence::sandboxed()
 }
 
+#[cfg(test)]
 fn pid_sealed(pid: libc::pid_t) -> bool {
-    // SAFETY: plain libSystem call; a NULL operation with no filter
-    // arguments only queries whether a profile is attached.
-    unsafe { sandbox_check(pid, std::ptr::null(), 0) != 0 }
+    mur_common::presence::pid_sealed(pid)
 }
 
 unsafe extern "C" {
-    fn sandbox_check(
-        pid: libc::pid_t,
-        operation: *const libc::c_char,
-        filter_type: libc::c_int,
-        ...
-    ) -> libc::c_int;
-
     fn sandbox_init_with_parameters(
         profile: *const libc::c_char,
         flags: u64,
@@ -616,5 +618,7 @@ mod own_home_deny_tests;
 mod strict_e2e_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tty_deny_tests;
 #[cfg(test)]
 mod write_deny_tests;

@@ -181,7 +181,7 @@ pub(super) fn ensure_cwd_access(agent: &str) -> Result<CwdAccess> {
     }
 
     // Non-interactive (piped) launch: never block on stdin; just inform.
-    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+    if !mur_common::presence::human_stdin() || !io::stdout().is_terminal() {
         eprintln!(
             "note: '{agent}' has no filesystem access to {}.\n      Grant it with: mur agent perm allow-write {agent} {}",
             grant.display(),

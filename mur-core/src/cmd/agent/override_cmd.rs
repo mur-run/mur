@@ -72,7 +72,7 @@ fn run(name: &str, mode: Mode, flags: OverrideFlags, flag_confirm: bool) -> Resu
     let prepared = prepare(&req).map_err(|s| anyhow::anyhow!(step_text(&s)))?;
 
     let stdin = std::io::stdin();
-    let is_tty = stdin.is_terminal() && std::io::stderr().is_terminal();
+    let is_tty = mur_common::presence::human_terminal();
     let confirmed_by = match confirm(
         name,
         flags,

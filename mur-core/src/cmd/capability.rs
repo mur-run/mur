@@ -227,7 +227,7 @@ fn confirm_install(cap: &Capability, yes: bool) -> Result<bool> {
         );
     }
     use std::io::{self, IsTerminal, Write};
-    if !io::stdin().is_terminal() {
+    if !mur_common::presence::human_stdin() {
         bail!("not a TTY — re-run with --yes to install non-interactively");
     }
     print!("Proceed? [y/N] ");

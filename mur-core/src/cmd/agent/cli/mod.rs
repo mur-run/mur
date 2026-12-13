@@ -411,7 +411,9 @@ pub async fn cmd_cli(
     // terminal (piped / CI). `interactive` drives the prompt + HITL behaviour:
     // a real stdin TTY gets an echoed prompt and a [y/a/n] HITL question; a
     // pipe gets neither.
-    if plain || !io::stdout().is_terminal() {
+    // Inside an agent sandbox the TUI is never offered: a PTY would let the
+    // agent drive it and answer its own HITL rows (`mur_common::presence`).
+    if plain || !io::stdout().is_terminal() || mur_common::presence::sandboxed() {
         if budget_usd.is_some() {
             eprintln!(
                 "note: --budget-usd is only enforced in the interactive TUI; it is ignored in plain/piped mode."
@@ -424,7 +426,7 @@ pub async fn cmd_cli(
         }
         let home2 = home.clone();
         let agent2 = agent.clone();
-        let interactive = io::stdin().is_terminal() && io::stdout().is_terminal();
+        let interactive = mur_common::presence::human_stdin() && io::stdout().is_terminal();
         return tokio::task::spawn_blocking(move || {
             run_plain(&home2, &agent2, auto, auto_reads, interactive)
         })
