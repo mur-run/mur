@@ -53,6 +53,26 @@ Planned direction: when MUR adopts v1.0, the card advertises the A2A version per
 and keeps `proto_version` only for MUR extension methods. Until then, treat the a2a/0.3 string as
 "v0.3-derived", never as "v0.3 compatible".
 
+### 2.2 Proposed version carrier
+
+A caller declares the A2A version it speaks with an optional top-level `a2a_version` member on
+the JSON-RPC request envelope, next to `jsonrpc`, `id`, `method` and `params`:
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"tasks/get","a2a_version":"1.0","params":{"id":"t1"}}
+```
+
+- The value is `Major.Minor`. Absent or empty means `0.3`, matching A2A spec 3.6.
+- It is read once per request, so it works the same on stdio, the unix socket and TCP/Noise.
+  The TCP path hands the handler only the decrypted payload, so a per-connection carrier could not
+  reach it.
+- It is not part of `params`, so it is outside the owner proof.
+- A runtime that predates the member ignores it (`JsonRpcRequest` does not deny unknown fields),
+  so a new caller can talk to an old runtime and gets 0.3 behaviour.
+- A version the runtime does not serve returns VersionNotSupportedError (-32009).
+
+Status: proposed, not implemented. Nothing reads `a2a_version` today.
+
 ## 3. Transports
 
 An agent enables any subset of the following. The card's `endpoints` array lists the ones
@@ -215,7 +235,7 @@ unreachable from the authoring environment, so nothing here was cross-checked ag
 | Card structure | `supportedInterfaces[]` with `url`, `protocolBinding`, `protocolVersion` | Top-level `protocolVersion`, `endpoints[]`, `transports[]` | Emit `supportedInterfaces`; map each MUR transport to a custom binding |
 | Card fields | `AgentCard` (`a2a.proto:361`) requires `name`, `description`, `supported_interfaces`, `version`, `capabilities`, `default_input_modes`, `default_output_modes`, `skills`. `capabilities` is an object `{streaming, push_notifications, extensions, extended_agent_card}`. the v1.0 skill message requires `id`, `name`, `description`, `tags`. Optional: `provider`, `documentation_url`, `security_schemes`, `security_requirements`, `signatures` (JWS: `protected`, `signature`, `header`), `icon_url` | `capabilities` is a flat string array (`["a2a.message.send", "a2a.tasks"]`), the same key with a different type. `skills` is `[{id}]` only (no `name`, `description`, `tags`). No `default_input_modes`, `default_output_modes`, `provider`, `security_*`, `signatures` or `icon_url`. MUR-only fields: `protocolVersion`, `proto_version`, `id`, `pubkey`, `algorithm`, `key_version`, `displayName`, `transports`, `endpoints`, `deployment`, `persona`, `installed_skills`, `entitlements`, and during rotation `previous_pubkey`, `previous_key_version`, `grace_expires_at` | Version-gate the card like the error codes: a 1.0 caller gets `capabilities` as an object and `skills` with `name`, `description`, `tags` filled from the installed skill. The string capability list moves to a MUR-named field. Choose `default_*_modes` (likely `text/plain`). MUR extras stay as custom fields; check whether `entitlements` should be on a card at all |
 | Card discovery | HTTP(S) well-known card plus extended card | JSON-RPC `agent/card` only; no extended card | Add GetExtendedAgentCard; decide whether an HTTP surface is in scope |
-| Version negotiation | `Major.Minor` in the `A2A-Version` HTTP header; empty means `0.3`; unsupported returns VersionNotSupportedError (-32009) | None; MUR transports carry no HTTP headers | Define the carrier on each transport (custom-binding requirement c) |
+| Version negotiation | `Major.Minor` in the `A2A-Version` HTTP header; empty means `0.3`; unsupported returns VersionNotSupportedError (-32009) | None; MUR transports carry no HTTP headers | Carry `a2a_version` on the JSON-RPC request envelope (section 2.2); one carrier for every transport |
 | Error codes | A2A errors occupy -32001 to -32009 (TaskNotFoundError -32001, TaskNotCancelableError -32002); `error.data` is an array of objects with `@type`, preferably `google.rpc.ErrorInfo` | Task not found is -32000; -32001 means "already completed" and -32002 "cancelled" (collide with A2A); MUR codes -32010 to -32030 sit inside the spec's `-32001..-32099` range; `data` is a single object, mostly absent | Version-gated remap: a caller that declares no version is treated as `0.3` and keeps today's codes; a caller that declares `1.0` gets `TaskNotFound` as -32001 and "not cancelable" as -32002. The two colliding MUR codes (-32001 already completed, -32002 cancelled) move to extension codes for 1.0 callers. `data` becomes an array of `google.rpc.ErrorInfo` objects for 1.0 callers. A single code cannot be an alias, so there is no alias period for errors |
 | Task states | `TASK_STATE_*` enumeration: `UNSPECIFIED, SUBMITTED, WORKING, COMPLETED, FAILED, CANCELED, INPUT_REQUIRED, REJECTED, AUTH_REQUIRED` | 5 lowercase states, spelled `Cancelled`; HITL approval is a separate mechanism | Map HITL parking to `INPUT_REQUIRED`; add `REJECTED`; rename to the `TASK_STATE_*` wire form |
 | ListTasks | the v1.0 list request has `tenant`, `context_id`, `status`, `page_size`, `page_token`, `history_length`, `status_timestamp_after`, `include_artifacts`. the response is an object: `tasks`, `next_page_token`, `page_size`, `total_size` (all required) | `tasks/list` ignores its params and returns a bare empty array (`mur-agent-runtime/src/protocol/methods/tasks.rs:90`: `Ok(json!([]))`) | Implement or hide from the card. The response changes from an array to an object, so it is version-gated too; pagination needs persisted task state first |
@@ -246,4 +266,5 @@ cases in `mur-agent-runtime/tests/` against a live agent.
 - [ ] Confirm which extension methods are stable enough to document as public.
 - [ ] Decide whether `tasks/list` ships as empty or is hidden from the card.
 - [ ] Decide the canonical-name rule for aliases (one rewrite at the top of `dispatch`, or per-table entries), then add the 1.0 names to `OWNER_METHODS`, `SUBMIT_METHODS`, `SUBMITTER_METHODS` and `method_min_proto` in the same change as the first alias.
+- [ ] Implement the `a2a_version` carrier (section 2.2) in the same change as the version-gated error codes; check the Swift/Kotlin/Python SDK envelopes first.
 - [ ] Run `mur verify --file docs/architecture/a2a-profile.md`.
