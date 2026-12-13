@@ -64,6 +64,10 @@ struct Inner {
     /// turn can be moved. Only these have a channel to write a reply into;
     /// for any other the client keeps the write. Cleared with the turn.
     with_channel: HashSet<String>,
+    /// Test-only override of [`BACKGROUND_PARK_MAX`], so a test can let a
+    /// parked wait run out without waiting a week.
+    #[cfg(test)]
+    park_max: Option<Duration>,
 }
 
 /// Shared by the runner (which parks) and the `hitl/pending` handler (which
@@ -145,6 +149,20 @@ impl Parking {
             g.settled.insert(task_id.to_string());
         }
         g.reply_owned.contains(task_id)
+    }
+
+    /// How long an escalated (parked) wait lasts: [`BACKGROUND_PARK_MAX`].
+    pub fn park_max(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(d) = self.lock().park_max {
+            return d;
+        }
+        BACKGROUND_PARK_MAX
+    }
+
+    #[cfg(test)]
+    pub fn set_park_max(&self, d: Duration) {
+        self.lock().park_max = Some(d);
     }
 
     /// Fires on every move to the background. Register the `notified()`

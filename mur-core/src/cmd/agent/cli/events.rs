@@ -360,7 +360,7 @@ pub(super) async fn event_loop(
         let hitl_at = app
             .hitl
             .as_ref()
-            .map(|r| TokioInstant::from_std(r.deadline))
+            .map(|r| TokioInstant::from_std(r.retire_at()))
             .unwrap_or_else(|| TokioInstant::from_std(StdInstant::now()));
         // The chip countdown repaints once a second and must wake an idle
         // loop to retire the chip at zero.
