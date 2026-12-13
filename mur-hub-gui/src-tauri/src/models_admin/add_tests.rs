@@ -1,5 +1,5 @@
 use super::*;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 
 /// In-memory Keychain. Single-threaded tests, so `RefCell` is enough.
@@ -80,10 +80,21 @@ fn seed_registry(dir: &Path, provider: &str) -> std::path::PathBuf {
     path
 }
 
-/// `save_to` writes `<path>.tmp` then renames; a directory in the way makes
-/// the write fail while the existing registry still loads.
-fn break_registry_save(path: &Path) {
-    std::fs::create_dir(path.with_extension("yaml.tmp")).unwrap();
+thread_local! {
+    /// Makes [`save_registry`] fail on this thread. The tests run on a
+    /// current-thread runtime and the flag is read before the save moves to
+    /// the blocking pool, so a thread-local is enough and cannot leak into a
+    /// parallel test.
+    pub(super) static FAIL_SAVE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// The existing registry still loads; only the save fails.
+fn break_registry_save() {
+    FAIL_SAVE.with(|f| f.set(true));
+}
+
+fn unbreak_registry_save() {
+    FAIL_SAVE.with(|f| f.set(false));
 }
 
 #[tokio::test]
@@ -117,7 +128,7 @@ async fn invalid_env_reference_never_touches_the_keychain() {
 async fn registry_save_failure_restores_the_previous_credential() {
     let dir = tempfile::tempdir().unwrap();
     let path = seed_registry(dir.path(), "anthropic");
-    break_registry_save(&path);
+    break_registry_save();
     let kc = FakeKeychain::with(SVC, "anthropic", "sk-old");
 
     let err = add_models_with(&kc, &path, dir.path(), req("anthropic", None, "sk-new"))
@@ -134,7 +145,7 @@ async fn registry_save_failure_restores_the_previous_credential() {
 async fn registry_save_failure_removes_a_credential_that_did_not_exist() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("models.yaml");
-    break_registry_save(&path);
+    break_registry_save();
     let kc = FakeKeychain::default();
 
     assert!(
@@ -201,8 +212,6 @@ impl KeychainStore for GatedKeychain {
 async fn failed_add_does_not_roll_back_a_concurrent_successful_add() {
     let dir = tempfile::tempdir().unwrap();
     let path = seed_registry(dir.path(), "anthropic");
-    let tmp = path.with_extension("yaml.tmp");
-    let tmp_hook = tmp.clone();
     let kc = GatedKeychain {
         inner: FakeKeychain::with(SVC, "anthropic", "sk-old"),
         park_on: "sk-a".into(),
@@ -212,7 +221,7 @@ async fn failed_add_does_not_roll_back_a_concurrent_successful_add() {
         // so whatever runs after A can save normally.
         on_set: Box::new(move |v| {
             if v == "sk-old" {
-                let _ = std::fs::remove_dir(&tmp_hook);
+                unbreak_registry_save();
             }
         }),
     };
@@ -232,7 +241,7 @@ async fn failed_add_does_not_roll_back_a_concurrent_successful_add() {
             for _ in 0..200 {
                 tokio::task::yield_now().await;
             }
-            std::fs::create_dir(&tmp).unwrap();
+            break_registry_save();
             kc.release.notify_one();
         };
         tokio::join!(b, release_a).0
@@ -245,4 +254,87 @@ async fn failed_add_does_not_roll_back_a_concurrent_successful_add() {
     let reg = ModelRegistry::load_from(&path).unwrap();
     assert!(reg.models.contains_key("alias_b"));
     assert!(!reg.models.contains_key("alias_a"));
+}
+
+type SaveGate = (
+    std::path::PathBuf,
+    tokio::sync::oneshot::Sender<()>,
+    std::sync::mpsc::Receiver<()>,
+);
+
+/// Saves to a gated path park on the blocking pool until released. Keyed by
+/// path, so tests running in parallel never see each other's gate.
+static SAVE_GATES: std::sync::Mutex<Vec<SaveGate>> = std::sync::Mutex::new(Vec::new());
+
+/// Called by [`RegistryGuard::save`] on the blocking pool. Gates only the
+/// first save to `path`.
+pub(super) fn wait_at_save_gate(path: &Path) {
+    let gate = {
+        let mut gates = SAVE_GATES.lock().unwrap();
+        let i = gates.iter().position(|(p, ..)| p == path);
+        i.map(|i| gates.swap_remove(i))
+    };
+    if let Some((_, reached, release)) = gate {
+        let _ = reached.send(());
+        let _ = release.recv();
+    }
+}
+
+/// A writer is cancelled while its save is running on the blocking pool. The
+/// next writer must not get the lock until that save has landed — otherwise
+/// it loads the old file and the late save overwrites what it wrote.
+#[tokio::test]
+async fn cancelled_save_keeps_the_lock_until_the_write_lands() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = seed_registry(dir.path(), "anthropic");
+    let (reached_tx, reached_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    SAVE_GATES
+        .lock()
+        .unwrap()
+        .push((path.clone(), reached_tx, release_rx));
+
+    let insert = |reg: &mut ModelRegistry, alias: &str| {
+        reg.models.insert(alias.into(), ModelEntry::default());
+    };
+    let first = tokio::spawn({
+        let path = path.clone();
+        async move {
+            let guard = lock_registry(&path).await.unwrap();
+            let mut reg = guard.load().await.unwrap();
+            insert(&mut reg, "first");
+            guard.save(&reg).await
+        }
+    });
+    reached_rx.await.unwrap();
+    // Cancel the caller mid-save: its guard is dropped, the save is not.
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+
+    let second = tokio::spawn({
+        let path = path.clone();
+        async move {
+            let guard = lock_registry(&path).await.unwrap();
+            let mut reg = guard.load().await.unwrap();
+            insert(&mut reg, "second");
+            guard.save(&reg).await
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(
+        !second.is_finished(),
+        "second writer got the lock while the cancelled save was still running"
+    );
+    release_tx.send(()).unwrap();
+    second.await.unwrap().unwrap();
+
+    let reg = ModelRegistry::load_from(&path).unwrap();
+    assert!(
+        reg.models.contains_key("first"),
+        "the cancelled save never landed"
+    );
+    assert!(
+        reg.models.contains_key("second"),
+        "the late save overwrote the next writer"
+    );
 }

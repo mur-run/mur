@@ -347,8 +347,12 @@ pub async fn run(args: ModelArgs) -> anyhow::Result<()> {
             // One stamp point for every source of a rate — flags, catalog, or
             // both — so no path can record a price without dating it.
             entry.stamp_priced_at(chrono::Utc::now());
-            reg.models.insert(name.clone(), entry);
-            reg.save_to(&path)?;
+            // Re-load under the lock: `reg` was read before the price
+            // lookup, and another writer may have saved since.
+            ModelRegistry::update(&path, |reg| {
+                reg.models.insert(name.clone(), entry);
+                Ok(())
+            })?;
             println!("Added model {name} → {}", path.display());
         }
         ModelCmd::List => {
@@ -377,8 +381,19 @@ pub async fn run(args: ModelArgs) -> anyhow::Result<()> {
             }
         }
         ModelCmd::Remove { name } => {
-            if reg.models.remove(&name).is_some() {
-                reg.save_to(&path)?;
+            // Save only when something was removed: a no-op remove must not
+            // rewrite the file (or fail on a read-only one).
+            let removed = {
+                let guard = ModelRegistry::lock(&path)?;
+                let mut fresh = guard.load()?;
+                let removed = fresh.models.remove(&name).is_some();
+                if removed {
+                    guard.save(&fresh)?;
+                }
+                removed
+            };
+            if removed {
+                reg.models.remove(&name);
                 println!("Removed {name}");
                 // Warn-only: the removal already happened, but a stranded
                 // agent should not be a surprise at its next start.
@@ -487,7 +502,10 @@ fn cmd_prices(
 fn cmd_migrate(dry_run: bool) -> anyhow::Result<()> {
     let agents_dir = mur_common::home::mur_home_or_err()?.join("agents");
     let registry_path = ModelRegistry::default_path()?;
-    let mut reg = ModelRegistry::load_from(&registry_path)?;
+    // Held for the whole migration: the registry is rewritten at the end
+    // from this snapshot.
+    let guard = ModelRegistry::lock(&registry_path)?;
+    let mut reg = guard.load()?;
     let mut migrated_agents: Vec<String> = Vec::new();
 
     if !agents_dir.exists() {
@@ -529,7 +547,7 @@ fn cmd_migrate(dry_run: bool) -> anyhow::Result<()> {
         }
     }
     if !dry_run {
-        reg.save_to(&registry_path)?;
+        guard.save(&reg)?;
     }
     println!("{} agents would migrate:", migrated_agents.len());
     for line in migrated_agents {
@@ -564,17 +582,17 @@ fn cmd_role(
                 .as_deref()
                 .map(parse_route_policy)
                 .transpose()?;
-            reg.roles.insert(
-                role.clone(),
-                RoleEntry {
-                    primary: model.clone(),
-                    fallback,
-                    cost_budget_per_day_usd: budget,
-                    privacy_local_only,
-                    route_policy: policy,
-                },
-            );
-            reg.save_to(path)?;
+            let entry = RoleEntry {
+                primary: model.clone(),
+                fallback,
+                cost_budget_per_day_usd: budget,
+                privacy_local_only,
+                route_policy: policy,
+            };
+            *reg = ModelRegistry::update(path, |fresh| {
+                fresh.roles.insert(role.clone(), entry);
+                Ok(fresh.clone())
+            })?;
             println!("Role {role} → {model}");
             if let Some(ref p) = route_policy {
                 println!("  route policy: {p}");
