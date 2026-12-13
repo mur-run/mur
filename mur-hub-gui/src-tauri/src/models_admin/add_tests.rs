@@ -82,8 +82,9 @@ fn seed_registry(dir: &Path, provider: &str) -> std::path::PathBuf {
 
 thread_local! {
     /// Makes [`save_registry`] fail on this thread. The tests run on a
-    /// current-thread runtime and the save is not moved off it, so a
-    /// thread-local is enough and cannot leak into a parallel test.
+    /// current-thread runtime and the flag is read before the save moves to
+    /// the blocking pool, so a thread-local is enough and cannot leak into a
+    /// parallel test.
     pub(super) static FAIL_SAVE: Cell<bool> = const { Cell::new(false) };
 }
 

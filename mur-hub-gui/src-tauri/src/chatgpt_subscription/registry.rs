@@ -114,9 +114,9 @@ pub fn disconnect_chatgpt(reg: &mut ModelRegistry) -> u32 {
 pub async fn chatgpt_models_add(picks: Vec<ChatGptModelPick>) -> Result<(), String> {
     let path = ModelRegistry::default_path().map_err(|e| e.to_string())?;
     let guard = crate::models_admin::lock_registry(&path).await?;
-    let mut reg = guard.file.load().map_err(|e| e.to_string())?;
+    let mut reg = guard.load().await?;
     add_chatgpt_models(&mut reg, &picks)?;
-    guard.file.save(&reg).map_err(|e| e.to_string())
+    guard.save(&reg).await
 }
 
 /// Disconnect MUR from the subscription: registry entries only. The Codex
@@ -125,10 +125,10 @@ pub async fn chatgpt_models_add(picks: Vec<ChatGptModelPick>) -> Result<(), Stri
 pub async fn chatgpt_disconnect() -> Result<u32, String> {
     let path = ModelRegistry::default_path().map_err(|e| e.to_string())?;
     let guard = crate::models_admin::lock_registry(&path).await?;
-    let mut reg = guard.file.load().map_err(|e| e.to_string())?;
+    let mut reg = guard.load().await?;
     let removed = disconnect_chatgpt(&mut reg);
     if removed > 0 {
-        guard.file.save(&reg).map_err(|e| e.to_string())?;
+        guard.save(&reg).await?;
     }
     Ok(removed)
 }

@@ -65,6 +65,11 @@ impl Drop for RegistryLock {
 impl ModelRegistry {
     /// Block until this process holds the exclusive lock for `path`.
     ///
+    /// Not reentrant: calling `lock` or [`Self::update`] for the same path
+    /// while a guard is alive — even in the same thread — blocks forever.
+    /// While holding a guard, read and write through [`RegistryLock::load`]
+    /// and [`RegistryLock::save`].
+    ///
     /// Blocking: async callers should take it inside `spawn_blocking`.
     /// Use this when the critical section must span more than the registry
     /// (e.g. a Keychain write and its rollback); otherwise prefer [`Self::update`].
@@ -87,6 +92,9 @@ impl ModelRegistry {
     }
 
     /// Load → mutate → save `path` with the lock held across the whole cycle.
+    ///
+    /// Takes the lock itself, so it must not be called while a
+    /// [`RegistryLock`] for `path` is held (see [`Self::lock`]).
     ///
     /// The file is written only when `f` returns `Ok`; an `Err` leaves it
     /// untouched. Returns whatever `f` returned.

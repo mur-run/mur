@@ -90,9 +90,9 @@ pub async fn claude_models_list() -> Result<Vec<SubscriptionModelView>, String> 
 pub async fn claude_models_add(picks: Vec<SubscriptionModelPick>) -> Result<(), String> {
     let path = ModelRegistry::default_path().map_err(|e| e.to_string())?;
     let guard = crate::models_admin::lock_registry(&path).await?;
-    let mut reg = guard.file.load().map_err(|e| e.to_string())?;
+    let mut reg = guard.load().await?;
     add_subscription_models(&mut reg, CLAUDE_PROVIDER, CLAUDE_GATEWAY_BASE, &picks)?;
-    guard.file.save(&reg).map_err(|e| e.to_string())
+    guard.save(&reg).await
 }
 
 /// Registry entries only. The Claude Code login and the gateway are
@@ -101,10 +101,10 @@ pub async fn claude_models_add(picks: Vec<SubscriptionModelPick>) -> Result<(), 
 pub async fn claude_disconnect() -> Result<u32, String> {
     let path = ModelRegistry::default_path().map_err(|e| e.to_string())?;
     let guard = crate::models_admin::lock_registry(&path).await?;
-    let mut reg = guard.file.load().map_err(|e| e.to_string())?;
+    let mut reg = guard.load().await?;
     let removed = disconnect_subscription(&mut reg, CLAUDE_PROVIDER);
     if removed > 0 {
-        guard.file.save(&reg).map_err(|e| e.to_string())?;
+        guard.save(&reg).await?;
     }
     Ok(removed)
 }

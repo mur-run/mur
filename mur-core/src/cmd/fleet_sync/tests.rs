@@ -513,3 +513,24 @@ fn build_fleet_skill_changes_sends_full_events_when_yaml_changed() {
         "full events should be sent when yaml changed"
     );
 }
+
+#[test]
+fn model_pull_leaves_an_unreadable_registry_untouched() {
+    let mur = tempdir().unwrap();
+    let reg_path = mur.path().join("models.yaml");
+    // Not a registry: loading fails, so the pull must not save over it.
+    let corrupt = "models: [this is: not a map\n";
+    fs::write(&reg_path, corrupt).unwrap();
+    let ent = FleetEntity {
+        logical_id: "gpt5".into(),
+        content_hash: "h".into(),
+        version: 1,
+        deleted: false,
+        payload: Some("provider: openai\nmodel: gpt-5\n".into()),
+    };
+
+    let result = apply_fleet_pull(mur.path(), FleetEntityType::ModelBinding, &[ent]);
+
+    assert!(result.is_err(), "a corrupt models.yaml must fail the pull");
+    assert_eq!(fs::read_to_string(&reg_path).unwrap(), corrupt);
+}

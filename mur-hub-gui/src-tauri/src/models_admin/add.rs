@@ -43,8 +43,31 @@ pub(crate) static REGISTRY_WRITE: tokio::sync::Mutex<()> = tokio::sync::Mutex::c
 /// the cross-process file lock (blocking, so taken on the blocking pool).
 /// Field order releases the file lock before the mutex.
 pub(crate) struct RegistryGuard {
-    pub(crate) file: RegistryLock,
+    file: RegistryLock,
     _task: tokio::sync::MutexGuard<'static, ()>,
+}
+
+impl RegistryGuard {
+    /// Load the registry on the blocking pool. The guard stays borrowed
+    /// across the await, so both locks are held until the read completes.
+    pub(crate) async fn load(&self) -> Result<ModelRegistry, String> {
+        let path = self.file.registry_path().to_path_buf();
+        tokio::task::spawn_blocking(move || ModelRegistry::load_from(&path))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())
+    }
+
+    /// Save `reg` on the blocking pool: `save_to` can sleep through
+    /// Windows rename retries, which must not stall a runtime worker.
+    pub(crate) async fn save(&self, reg: &ModelRegistry) -> Result<(), String> {
+        let path = self.file.registry_path().to_path_buf();
+        let reg = reg.clone();
+        tokio::task::spawn_blocking(move || reg.save_to(&path))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())
+    }
 }
 
 pub(crate) async fn lock_registry(path: &Path) -> Result<RegistryGuard, String> {
@@ -103,7 +126,7 @@ pub(crate) async fn add_models_with(
     // Held from the load to the end of any rollback: the previous credential
     // read in step 2 must still be current when step 3 restores it.
     let guard = lock_registry(registry_path).await?;
-    let mut reg = guard.file.load().map_err(|e| e.to_string())?;
+    let mut reg = guard.load().await?;
     let provider = req.provider;
 
     // 1. Validate and stage — nothing outside this function changes here.
@@ -153,7 +176,7 @@ pub(crate) async fn add_models_with(
     };
 
     // 3. Registry; undo the Keychain write if it fails.
-    if let Err(e) = save_registry(&guard.file, &reg) {
+    if let Err(e) = save_registry(&guard, &reg).await {
         let mut msg = format!("save {}: {e}", registry_path.display());
         if let Some(w) = write
             && let Err(undo) = restore_keychain(keychain, &w).await
@@ -202,14 +225,15 @@ async fn restore_keychain(keychain: &impl KeychainStore, w: &KeychainWrite) -> R
     }
 }
 
-fn save_registry(lock: &RegistryLock, reg: &ModelRegistry) -> anyhow::Result<()> {
+async fn save_registry(guard: &RegistryGuard, reg: &ModelRegistry) -> Result<(), String> {
     // `save_to` uses a fresh temp name per call, so a test can no longer
     // block it from the filesystem; it injects the failure here instead.
+    // Checked before the hop to the blocking pool: the flag is thread-local.
     #[cfg(test)]
     if tests::FAIL_SAVE.with(|f| f.get()) {
-        anyhow::bail!("injected save failure");
+        return Err("injected save failure".into());
     }
-    lock.save(reg)
+    guard.save(reg).await
 }
 
 #[cfg(test)]

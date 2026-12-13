@@ -265,7 +265,9 @@ fn apply_model_bindings(
 ) -> Result<()> {
     let reg_path = mur_dir.join("models.yaml");
     let guard = ModelRegistry::lock(&reg_path)?;
-    let mut reg = guard.load().unwrap_or_default();
+    // Missing and empty files already load as default; anything else is a
+    // real error, and defaulting it would save the pull over every local model.
+    let mut reg = guard.load()?;
     for e in ents {
         if e.deleted {
             reg.models.remove(&e.logical_id);
@@ -285,7 +287,7 @@ fn apply_model_bindings(
         reg.models.insert(e.logical_id.clone(), entry);
         report.written += 1;
     }
-    reg.save_to(&reg_path)?;
+    guard.save(&reg)?;
     Ok(())
 }
 
