@@ -58,6 +58,14 @@ struct Member {
     /// A second step `s2` after `s1`, so a cancel can land on a later turn
     /// of the same iteration once the first turn's usage is already in.
     two_steps: bool,
+    /// With `two_steps`: `s2` does not depend on `s1`, so both turns are in
+    /// flight at once.
+    parallel: bool,
+    /// This turn (0-based) stays open until `tasks/cancel` arrives.
+    hold_turn: Option<usize>,
+    /// Runs when `tasks/cancel` arrives, before the member acks it: the
+    /// moment just after the executor decided its halt reason.
+    on_cancel: Option<fn(&Path)>,
 }
 
 /// As [`fixture`], with the member shaped by `member`.
@@ -86,7 +94,11 @@ fn fixture_with(
             id: "s2".into(),
             member: "member".into(),
             task: String::new(),
-            depends_on: vec!["s1".into()],
+            depends_on: if member.parallel {
+                vec![]
+            } else {
+                vec!["s1".into()]
+            },
         }))
         .collect(),
         rules: vec![],
@@ -136,6 +148,8 @@ fn fixture_with(
     let Member {
         refuse_cancel,
         turn0_tokens,
+        hold_turn,
+        on_cancel,
         ..
     } = member;
     let cancel_seen = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
@@ -168,6 +182,14 @@ fn fixture_with(
                     // turn" ends it at once instead of polling for usage.
                     "tasks/get" if refuse_cancel => serde_json::json!({"jsonrpc":"2.0",
                         "id":req["id"],"error":{"code":-32000,"message":"task not found"}}),
+                    "tasks/cancel" => {
+                        if let Some(f) = on_cancel {
+                            f(&member_home);
+                        }
+                        *lock.lock().unwrap() = true;
+                        cv.notify_all();
+                        completed(&req, "cancelled")
+                    }
                     "channel/delegate" => {
                         let n = seen.fetch_add(1, Ordering::SeqCst);
                         let text = if marker_on(n) {
@@ -188,7 +210,7 @@ fn fixture_with(
                             )
                             .unwrap();
                         on_turn(n, &member_home);
-                        if refuse_cancel && n == 0 {
+                        if (refuse_cancel && n == 0) || hold_turn == Some(n) {
                             let g = lock.lock().unwrap();
                             let _ = cv
                                 .wait_timeout_while(g, std::time::Duration::from_secs(20), |c| !*c)

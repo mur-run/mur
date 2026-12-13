@@ -81,12 +81,17 @@ pub(super) struct CancelledIteration<'a> {
 /// no second print belongs here. The caller then `continue`s,
 /// before synthesis (a paid call) and before the tail of the loop. The
 /// sentinel is removed only after the job file is saved ([`clear_satisfied`]).
+///
+/// Returns whether the outcome reached disk. `false` means the job still
+/// reads `Running` and its request is kept; the caller must end the run
+/// rather than claim another job, and no `job_canceled` note is written for
+/// an outcome that was not recorded.
 pub(super) fn record_cancel(
     c: &CancelledIteration<'_>,
     latch: &CancelLatch,
     mut job: Option<&mut Job>,
     progress: &Mutex<RunProgress>,
-) {
+) -> bool {
     let job_id = job.as_ref().map(|j| j.id.clone());
     let saved = settle_iteration_exit(
         c.mur_home,
@@ -98,7 +103,10 @@ pub(super) fn record_cancel(
         progress,
     );
     clear_satisfied(latch, c.mur_home, &c.fleet.name, job.as_deref(), saved);
-    let Some(job_id) = job_id else { return };
+    if !saved {
+        return false;
+    }
+    let Some(job_id) = job_id else { return true };
     let payload = FleetJobPayload::JobCanceled {
         job_id,
         run_id: c.run_id.to_string(),
@@ -119,6 +127,48 @@ pub(super) fn record_cancel(
     ) {
         tracing::warn!(fleet = %c.fleet.name, %error, "could not write job_canceled to the channel");
     }
+    true
+}
+
+/// Recovery for a cancel whose outcome never reached disk (a failed save, or
+/// a crash between the halt and the save): before a claim, every job that
+/// still reads `Running` and has a cancel request is finished `Canceled`.
+/// Runs under the fleet's run lock, so no live iteration owns such a job; a
+/// paused run's job is left alone (its cancel is the resume's to act on).
+///
+/// Returns the ids whose requests must survive the claim-time sweep: the
+/// ones whose save failed again, so the next claim retries them.
+pub(super) fn settle_unrecorded(mur_home: &Path, name: &str) -> Vec<String> {
+    let requested = match control::cancel_requests(mur_home, name) {
+        Ok(ids) if !ids.is_empty() => ids,
+        Ok(_) => return Vec::new(),
+        Err(error) => {
+            tracing::warn!(fleet = %name, %error, "fleet loop: cancel requests unreadable");
+            return Vec::new();
+        }
+    };
+    let paused = crate::cmd::fleet::jobs::paused_job_id(mur_home, name);
+    let Ok(jobs) = crate::cmd::fleet::jobs::list_jobs_raw(mur_home, name) else {
+        // Unreadable jobs: keep every request rather than sweep one blind.
+        return requested;
+    };
+    let mut keep = Vec::new();
+    for mut job in jobs {
+        if job.status != JobStatus::Running
+            || !requested.contains(&job.id)
+            || paused.as_deref() == Some(job.id.as_str())
+        {
+            continue;
+        }
+        job.status = JobStatus::Canceled;
+        job.error = Some(CANCEL_JOB_ERROR.to_string());
+        job.finished_at = Some(chrono::Utc::now().to_rfc3339());
+        if let Err(error) = crate::cmd::fleet::jobs::save_job(mur_home, name, &job) {
+            tracing::warn!(fleet = %name, job = %job.id, %error, "fleet loop: unrecorded cancel still not saved; request kept");
+            keep.push(job.id);
+        }
+    }
+    keep
 }
 
 /// Stuck-detection bookkeeping shared by the normal tail and a cancelled

@@ -2,6 +2,8 @@
 //! that lands beside the cost cap, a cancel naming another job that appears
 //! mid-run, the `job_canceled` spend figure on a later iteration, and the
 //! order of "save the outcome" and "drop the request" when the save fails.
+//! The second review added the loop-level orderings: cap first then cancel,
+//! a lifted pause then cancel, and a failed save with a second job queued.
 //!
 //! A child of `cancel_tests`, so it shares that file's socket fixture.
 
@@ -202,10 +204,17 @@ fn a_failed_job_save_keeps_the_cancel_request() {
         spent: 0.0,
         iteration_cost: 0.0,
     };
-    super::cancel::record_cancel(&c, &latch, Some(&mut claimed.clone()), &progress);
+    assert!(
+        !super::cancel::record_cancel(&c, &latch, Some(&mut claimed.clone()), &progress),
+        "the caller is told the outcome did not reach disk"
+    );
     assert!(
         control::is_cancel_for(home, "dev", &claimed.id),
         "the outcome is not on disk, so the request is kept"
+    );
+    assert!(
+        job_notes(home).is_empty(),
+        "no job_canceled for an unsaved outcome"
     );
 
     std::fs::remove_file(&dir).unwrap();
@@ -215,12 +224,240 @@ fn a_failed_job_save_keeps_the_cancel_request() {
         mur_common::fleet::JobStatus::Running,
         "what a restart sees: still running, request still there"
     );
-    super::cancel::record_cancel(&c, &latch, Some(&mut claimed), &progress);
+    assert!(super::cancel::record_cancel(
+        &c,
+        &latch,
+        Some(&mut claimed),
+        &progress
+    ));
     assert_eq!(
         job(home, &claimed.id).status,
         mur_common::fleet::JobStatus::Canceled
     );
     assert!(!control::canceled_path(home, "dev", &claimed.id).exists());
+}
+
+/// The job the loop is running right now (the fake member's hooks have no
+/// other way to learn its id).
+fn running_job(home: &Path) -> String {
+    jobs::list_jobs_raw(home, "dev")
+        .unwrap()
+        .into_iter()
+        .find(|j| j.status == mur_common::fleet::JobStatus::Running)
+        .expect("a running job")
+        .id
+}
+
+fn cancel_running(home: &Path) {
+    control::request_cancel(home, "dev", &running_job(home)).unwrap();
+}
+
+#[cfg(unix)]
+fn set_jobs_writable(home: &Path, writable: bool) {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = if writable { 0o755 } else { 0o555 };
+    std::fs::set_permissions(
+        jobs::jobs_dir(home, "dev"),
+        std::fs::Permissions::from_mode(mode),
+    )
+    .unwrap();
+}
+
+/// The original review order at loop level: the cost cap decides the halt
+/// first (turn 0's usage spends it while turn 1 is in flight), and the cancel
+/// lands only after, while the executor is cancelling turn 1. The cap keeps
+/// its handling: `Budget`, the cap's wording, no `job_canceled` note.
+#[tokio::test]
+async fn a_cancel_landing_after_the_cap_decided_does_not_relabel_the_halt() {
+    if !sockets_enabled() {
+        return;
+    }
+    let _env = quiet_env();
+    let (_tmp, home, _turns) = fixture_with(
+        |_, _| {},
+        |_| true,
+        Member {
+            turn0_tokens: 10_000,
+            two_steps: true,
+            parallel: true,
+            hold_turn: Some(1),
+            on_cancel: Some(cancel_running),
+            ..Member::default()
+        },
+    );
+    let first = jobs::enqueue_job(&home, "dev", "first", "cli").unwrap();
+    let second = jobs::enqueue_job(&home, "dev", "second", "cli").unwrap();
+
+    let (stop, iterations, _) = run_guarded(
+        &home,
+        "dev",
+        None,
+        None,
+        Some(0.000_001),
+        Some(RUN.into()),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        stop,
+        LoopStop::Budget,
+        "the cap decided, so the cap ends the run"
+    );
+    assert_eq!(iterations, 1);
+    let c = job(&home, &first.id);
+    assert_eq!(c.status, mur_common::fleet::JobStatus::Canceled);
+    assert_ne!(
+        c.error.as_deref(),
+        Some(super::cancel::CANCEL_JOB_ERROR),
+        "the job keeps the cap's reason"
+    );
+    assert!(
+        job_notes(&home).is_empty(),
+        "no job_canceled for a cap halt"
+    );
+    assert_eq!(
+        job(&home, &second.id).status,
+        mur_common::fleet::JobStatus::Queued
+    );
+}
+
+/// PR #2823 second review, P1-a: a pause decides the halt, the pause is
+/// lifted, and a cancel lands before the loop settles. The executor halted
+/// on the pause, so the late cancel must not take the halt over: no cancel
+/// wording, no `job_canceled` note, and the request is left for a later
+/// claim instead of being consumed as if it had been honoured.
+#[tokio::test]
+async fn a_cancel_after_a_lifted_pause_decided_does_not_relabel_the_halt() {
+    if !sockets_enabled() {
+        return;
+    }
+    let _env = quiet_env();
+    let (_tmp, home, _turns) = fixture_with(
+        |n, home| {
+            if n == 0 {
+                std::fs::write(
+                    control::paused_path(home, "dev"),
+                    format!("run_id: {RUN}\nrequested_at: t\n"),
+                )
+                .unwrap();
+            }
+        },
+        |_| true,
+        Member {
+            hold_turn: Some(0),
+            on_cancel: Some(|home| {
+                std::fs::remove_file(control::paused_path(home, "dev")).unwrap();
+                cancel_running(home);
+            }),
+            ..Member::default()
+        },
+    );
+    let only = jobs::enqueue_job(&home, "dev", "only", "cli").unwrap();
+
+    let (stop, iterations, _) = run(&home, 3).await;
+    assert_eq!(iterations, 1);
+    // The lifted pause takes the generic halted path (the run ends); what
+    // matters here is that it is not read as the operator's cancel.
+    assert_eq!(stop, LoopStop::Stopped);
+    assert_ne!(
+        job(&home, &only.id).error.as_deref(),
+        Some(super::cancel::CANCEL_JOB_ERROR)
+    );
+    assert!(
+        job_notes(&home).is_empty(),
+        "the cancel did not decide this halt"
+    );
+    assert!(
+        control::is_cancel_for(&home, "dev", &only.id),
+        "an unhonoured request is not consumed"
+    );
+}
+
+/// PR #2823 second review, P1-b, end to end: the cancelled job's outcome
+/// cannot be saved and a second job is queued. The loop must not claim the
+/// second job (that claim's sweep would drop the first job's request while
+/// it still reads `Running`). The run ends; once the store is writable again
+/// the next run records the cancel first, then runs the second job.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_cancel_whose_outcome_cannot_be_saved_survives_to_the_next_claim() {
+    if !sockets_enabled() {
+        return;
+    }
+    let _env = quiet_env();
+    let (_tmp, home, _turns) = fixture_with(
+        |n, home| {
+            if n == 0 {
+                cancel_running(home);
+            }
+        },
+        |n| n >= 1,
+        Member {
+            hold_turn: Some(0),
+            on_cancel: Some(|home| set_jobs_writable(home, false)),
+            ..Member::default()
+        },
+    );
+    let first = jobs::enqueue_job(&home, "dev", "first", "cli").unwrap();
+    let second = jobs::enqueue_job(&home, "dev", "second", "cli").unwrap();
+
+    let ended = run_guarded(
+        &home,
+        "dev",
+        Some(4),
+        None,
+        None,
+        Some(RUN.into()),
+        None,
+        None,
+    )
+    .await;
+    set_jobs_writable(&home, true);
+    let (stop, iterations, _) = ended.expect("the loop ends cleanly, it does not error");
+    assert_eq!(stop, LoopStop::IterationFailed);
+    assert_eq!(iterations, 1);
+    assert_eq!(
+        job(&home, &first.id).status,
+        mur_common::fleet::JobStatus::Running,
+        "the outcome never reached disk"
+    );
+    assert!(
+        control::is_cancel_for(&home, "dev", &first.id),
+        "the request survives: no second claim swept it"
+    );
+    assert_eq!(
+        job(&home, &second.id).status,
+        mur_common::fleet::JobStatus::Queued
+    );
+    assert!(
+        job_notes(&home).is_empty(),
+        "no job_canceled for an unsaved outcome"
+    );
+
+    // The next run's claim records the cancel before it sweeps.
+    let (stop, _, _) = run_guarded(
+        &home,
+        "dev",
+        Some(4),
+        None,
+        None,
+        Some(format!("{RUN}-again")),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(stop, LoopStop::Converged);
+    let c = job(&home, &first.id);
+    assert_eq!(c.status, mur_common::fleet::JobStatus::Canceled);
+    assert_eq!(c.error.as_deref(), Some(super::cancel::CANCEL_JOB_ERROR));
+    assert!(!control::canceled_path(&home, "dev", &first.id).exists());
+    assert_eq!(
+        job(&home, &second.id).status,
+        mur_common::fleet::JobStatus::Done
+    );
 }
 
 fn test_progress() -> RunProgress {

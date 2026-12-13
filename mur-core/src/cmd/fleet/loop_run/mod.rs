@@ -333,12 +333,18 @@ fn iteration_goal(
     fleet_name: &str,
     standing_goal: &str,
 ) -> Result<(String, Option<Job>)> {
+    // First, ahead of `next_queued` (whose reconcile could relabel the job
+    // from channel state) and whether or not anything is queued: a request
+    // whose job still reads `Running` is a cancel whose outcome never reached
+    // disk (PR #2823 review). Record it now.
+    let mut keep = cancel::settle_unrecorded(mur_home, fleet_name);
     if let Some(mut job) = super::jobs::next_queued(mur_home, fleet_name)? {
-        // Before the claim: any other job's cancel sentinel names a finished
-        // job. The new job's own file is kept, and one written mid-sweep is
-        // never in the listing, so no fresh request can be swept.
-        if let Err(error) = super::control::clear_stale_cancels(mur_home, fleet_name, Some(&job.id))
-        {
+        // Before the claim: any other job's request names a finished job.
+        // The new job's own file is kept, and so is one whose outcome still
+        // could not be saved.
+        keep.push(job.id.clone());
+        let keep: Vec<&str> = keep.iter().map(String::as_str).collect();
+        if let Err(error) = super::control::clear_stale_cancels(mur_home, fleet_name, &keep) {
             // Not fatal: a stale file names another job, so it cannot match.
             tracing::warn!(fleet = %fleet_name, %error, "fleet loop: stale cancel sweep failed");
         }

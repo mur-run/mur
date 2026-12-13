@@ -561,7 +561,7 @@ async fn run_guarded_inner(
             iteration += 1;
             let cost = iteration_cost(&meter, &mut metered);
             spent += cost;
-            cancel::record_cancel(
+            let recorded = cancel::record_cancel(
                 &cancel::CancelledIteration {
                     mur_home,
                     fleet: &fleet,
@@ -576,6 +576,11 @@ async fn run_guarded_inner(
                 active_job.as_mut(),
                 &progress,
             );
+            // The outcome is not on disk: claiming the next job would sweep
+            // this job's request. End the run; the next claim recovers it.
+            if !recorded {
+                break LoopStop::IterationFailed;
+            }
             cancel::advance_stuck_clock(
                 &svc,
                 &fleet.channel_id,
