@@ -18,6 +18,68 @@ pub enum MessagePart {
         mime_type: String,
         data: serde_json::Value,
     },
+    /// A2A v0.3 `FilePart`: `{"kind":"file","file":{...}}`. The file is
+    /// either inlined as base64 `bytes` or referenced by `uri`.
+    File {
+        file: FileContent,
+    },
+}
+
+/// Body of a [`MessagePart::File`]. Exactly one of `bytes` / `uri` is on the
+/// wire; serde picks the variant by which key is present.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum FileContent {
+    Bytes(FileWithBytes),
+    Uri(FileWithUri),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileWithBytes {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(rename = "mimeType", default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+    /// Standard base64 (RFC 4648, padded) of the file content.
+    pub bytes: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileWithUri {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(rename = "mimeType", default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+    pub uri: String,
+}
+
+impl MessagePart {
+    /// Inline file part; `content` is base64-encoded here.
+    pub fn file_bytes(name: Option<String>, mime_type: Option<String>, content: &[u8]) -> Self {
+        use base64::Engine as _;
+        MessagePart::File {
+            file: FileContent::Bytes(FileWithBytes {
+                name,
+                mime_type,
+                bytes: base64::engine::general_purpose::STANDARD.encode(content),
+            }),
+        }
+    }
+}
+
+impl FileWithBytes {
+    /// Decoded size without decoding, from the base64 length and padding.
+    pub fn decoded_len(&self) -> usize {
+        let b = self.bytes.as_bytes();
+        let pad = b.iter().rev().take_while(|&&c| c == b'=').count().min(2);
+        (b.len() / 4 * 3).saturating_sub(pad)
+    }
+
+    /// Decode the content. Fails on malformed base64.
+    pub fn decode(&self) -> Result<Vec<u8>, base64::DecodeError> {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD.decode(&self.bytes)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -149,7 +211,9 @@ pub struct JsonRpcError {
 
 #[cfg(test)]
 mod tests {
-    use super::{JsonRpcRequest, TaskError, WireVersion};
+    use super::{
+        FileContent, FileWithUri, JsonRpcRequest, Message, MessagePart, TaskError, WireVersion,
+    };
 
     #[test]
     fn wire_version_absent_empty_and_0_3_are_legacy() {
@@ -179,6 +243,78 @@ mod tests {
         let req: JsonRpcRequest = serde_json::from_str(new).unwrap();
         assert_eq!(req.a2a_version.as_deref(), Some("1.0"));
         assert_eq!(serde_json::to_string(&req).unwrap(), new);
+    }
+
+    /// The file part must match the A2A v0.3 wire shape exactly, so peers
+    /// built on other A2A stacks can read it.
+    #[test]
+    fn file_part_bytes_wire_format() {
+        let part =
+            MessagePart::file_bytes(Some("a.txt".into()), Some("text/plain".into()), b"hello");
+        let wire =
+            r#"{"kind":"file","file":{"name":"a.txt","mimeType":"text/plain","bytes":"aGVsbG8="}}"#;
+        assert_eq!(serde_json::to_string(&part).unwrap(), wire);
+        let back: MessagePart = serde_json::from_str(wire).unwrap();
+        let MessagePart::File {
+            file: FileContent::Bytes(f),
+        } = back
+        else {
+            panic!("expected bytes file part");
+        };
+        assert_eq!(f.decoded_len(), 5);
+        assert_eq!(f.decode().unwrap(), b"hello");
+    }
+
+    #[test]
+    fn file_part_uri_and_optional_fields() {
+        let wire = r#"{"kind":"file","file":{"uri":"file:///x.png"}}"#;
+        let part: MessagePart = serde_json::from_str(wire).unwrap();
+        let MessagePart::File {
+            file:
+                FileContent::Uri(FileWithUri {
+                    name,
+                    mime_type,
+                    uri,
+                }),
+        } = &part
+        else {
+            panic!("expected uri file part");
+        };
+        assert_eq!(
+            (name, mime_type, uri.as_str()),
+            (&None, &None, "file:///x.png")
+        );
+        assert_eq!(serde_json::to_string(&part).unwrap(), wire);
+    }
+
+    /// A file part with neither `bytes` nor `uri` is malformed, not empty.
+    #[test]
+    fn file_part_without_content_is_rejected() {
+        let wire = r#"{"kind":"file","file":{"name":"a.txt"}}"#;
+        assert!(serde_json::from_str::<MessagePart>(wire).is_err());
+    }
+
+    #[test]
+    fn decoded_len_matches_padding() {
+        for n in 0..8usize {
+            let content = vec![7u8; n];
+            let MessagePart::File {
+                file: FileContent::Bytes(f),
+            } = MessagePart::file_bytes(None, None, &content)
+            else {
+                unreachable!()
+            };
+            assert_eq!(f.decoded_len(), n, "len {n}");
+        }
+    }
+
+    /// Existing text/data messages keep their wire format.
+    #[test]
+    fn mixed_message_round_trips() {
+        let wire = r#"{"role":"user","parts":[{"kind":"text","text":"hi"},{"kind":"data","mimeType":"application/json","data":{"a":1}},{"kind":"file","file":{"uri":"https://e.x/f"}}]}"#;
+        let msg: Message = serde_json::from_str(wire).unwrap();
+        assert_eq!(msg.parts.len(), 3);
+        assert_eq!(serde_json::to_string(&msg).unwrap(), wire);
     }
 
     /// Boxing `details` must not change the wire format: peers on older
