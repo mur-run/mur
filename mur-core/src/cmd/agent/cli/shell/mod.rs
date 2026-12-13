@@ -140,17 +140,47 @@ impl Slot {
 /// Quit, panic, or any other exit that skips `cancel`: kill the whole group.
 /// `kill_on_drop` on the child only reaches the leader, so without this a
 /// `cargo` would outlive murmur with its `rustc` children. Same no-grace
-/// TERM + KILL pair as the hard branch of [`cancel`].
+/// TERM + KILL pair as the hard branch of [`cancel`]. It also covers a kill
+/// `cancel` could not confirm: that pid stays in the slot (see
+/// [`ShellState::kill_remaining`]) precisely so this last attempt has
+/// something to retry.
 impl Drop for ShellState {
     fn drop(&mut self) {
-        if let Some(pid) = self.slot.pid() {
-            signal_group(pid, SIGTERM_NUM);
-            signal_group(pid, SIGKILL_NUM);
-        }
+        self.kill_remaining(signal_group);
     }
 }
 
+/// The no-grace pair: TERM gives a fast-handling child its chance, KILL
+/// guarantees the rest. Returns whether the KILL was confirmed — delivered or
+/// the group already gone (`signal_group`'s contract). `false` means a live
+/// group may remain and the caller must keep the pid so it can retry.
+/// `signal` is injected so the retry decision is testable on every platform.
+fn kill_group_with(pid: u32, signal: &mut impl FnMut(u32, i32) -> bool) -> bool {
+    // TERM's own result is irrelevant: KILL's outcome says whether a group
+    // may still be alive, and KILL is sent regardless.
+    signal(pid, SIGTERM_NUM);
+    signal(pid, SIGKILL_NUM)
+}
+
 impl ShellState {
+    /// Hard-kill whatever pid the slot still holds. The slot goes `Idle` only
+    /// when the kill is confirmed; otherwise it becomes (or stays)
+    /// `Cancelling` with the same pid, so the next hard `cancel` and the
+    /// `Drop` backstop each get another try. No-op on an idle slot.
+    fn kill_remaining(&mut self, mut signal: impl FnMut(u32, i32) -> bool) {
+        let (gen_id, pid) = match (self.slot.gen_id(), self.slot.pid()) {
+            (Some(g), Some(p)) => (g, p),
+            _ => return,
+        };
+        // Replacing the slot drops a live `Running` sender, which resolves
+        // the task's receiver: the task then kills its own child as well.
+        self.slot = if kill_group_with(pid, &mut signal) {
+            Slot::Idle
+        } else {
+            Slot::Cancelling { gen_id, pid }
+        };
+    }
+
     /// A command the user can still Ctrl-C, and that the spinner ticks for.
     /// A `Cancelling` one is neither: its card is already finalised.
     pub fn is_running(&self) -> bool {
@@ -261,30 +291,41 @@ impl ShellState {
 /// Returns whether anything was stopped, so the call site knows whether to
 /// finalise a card (D11).
 pub fn cancel(state: &mut ShellState, hard: bool) -> bool {
-    let slot = std::mem::replace(&mut state.slot, Slot::Idle);
-    let (gen_id, pid) = match (slot.gen_id(), slot.pid()) {
+    cancel_with(state, hard, signal_group)
+}
+
+/// [`cancel`] with the signaller injected.
+///
+/// A hard kill that is not confirmed (`signal_group` returned `false` — on
+/// Windows, `taskkill` failed and the pid is still listed or cannot be
+/// checked) leaves the slot `Cancelling` with its pid rather than `Idle`.
+/// Forgetting the pid there would strand a live process tree with nothing
+/// left to retry; keeping it lets a later hard `cancel` and `Drop for
+/// ShellState` try again, and `done` clears it once the task reports the
+/// child gone.
+fn cancel_with(state: &mut ShellState, hard: bool, signal: impl FnMut(u32, i32) -> bool) -> bool {
+    let (gen_id, pid) = match (state.slot.gen_id(), state.slot.pid()) {
         (Some(g), Some(p)) => (g, p),
         _ => return false,
     };
     state.fg_gen = NO_GEN;
-    match slot {
-        Slot::Running { cancel, .. } if !hard => {
+    if !hard && state.is_running() {
+        // The pid stays ours until the task reports back.
+        let prev = std::mem::replace(&mut state.slot, Slot::Cancelling { gen_id, pid });
+        if let Slot::Running { cancel, .. } = prev {
             // Err = the command already exited and the receiver is gone.
             let _ = cancel.send(());
-            // The pid stays ours until the task reports back.
-            state.slot = Slot::Cancelling { gen_id, pid };
         }
-        _ => {
-            // Hard, or already cancelling: no grace, no waiting, no timer to
-            // outlive us. TERM gives a fast-handling child its chance; KILL
-            // guarantees the rest. The slot is left Idle — nothing survives
-            // this that we would need to kill again.
-            signal_group(pid, SIGTERM_NUM);
-            signal_group(pid, SIGKILL_NUM);
-        }
+    } else {
+        // Hard, or already cancelling: no grace, no waiting, no timer to
+        // outlive us.
+        state.kill_remaining(signal);
     }
     true
 }
+
+#[cfg(test)]
+mod kill_tests;
 
 #[cfg(test)]
 mod tests {
