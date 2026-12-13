@@ -155,10 +155,15 @@ pub(super) fn settle_iteration_exit(
             job.status = status;
             job.error = Some(error);
         }
-        if let Err(error) = super::super::jobs::save_job(mur_home, name, job) {
-            tracing::warn!(fleet = %name, job = %job.id, %error, "fleet loop: job outcome not saved");
-            saved = false;
-        }
+        // A finished job a cancel touched has its outcome recorded first, so
+        // recovery replays it if this save fails. A paused job stays open.
+        saved = if paused {
+            super::super::jobs::save_job(mur_home, name, job)
+                .inspect_err(|error| tracing::warn!(fleet = %name, job = %job.id, %error, "fleet loop: job outcome not saved"))
+                .is_ok()
+        } else {
+            super::cancel_recovery::save_outcome(mur_home, name, job)
+        };
     }
     let mut g = lock_progress(progress);
     g.spend_usd = spent;

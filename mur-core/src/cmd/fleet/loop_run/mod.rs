@@ -22,6 +22,7 @@ use super::store;
 use crate::executor::delegation::cwd::{RunCwd, routing_note};
 
 mod cancel;
+mod cancel_recovery;
 pub(crate) mod checkpoint;
 mod clock;
 mod guarded;
@@ -334,20 +335,14 @@ fn iteration_goal(
     standing_goal: &str,
 ) -> Result<(String, Option<Job>)> {
     // First, ahead of `next_queued` (whose reconcile could relabel the job
-    // from channel state) and whether or not anything is queued: a request
-    // whose job still reads `Running` is a cancel whose outcome never reached
-    // disk (PR #2823 review). Record it now.
-    let mut keep = cancel::settle_unrecorded(mur_home, fleet_name);
+    // from channel state) and whether or not anything is queued: finish any
+    // job a cancel touched whose outcome never reached its job file, from
+    // the recorded outcome, never from the request alone (PR #2823 review).
+    cancel_recovery::recover(mur_home, fleet_name);
     if let Some(mut job) = super::jobs::next_queued(mur_home, fleet_name)? {
-        // Before the claim: any other job's request names a finished job.
-        // The new job's own file is kept, and so is one whose outcome still
-        // could not be saved.
-        keep.push(job.id.clone());
-        let keep: Vec<&str> = keep.iter().map(String::as_str).collect();
-        if let Err(error) = super::control::clear_stale_cancels(mur_home, fleet_name, &keep) {
-            // Not fatal: a stale file names another job, so it cannot match.
-            tracing::warn!(fleet = %fleet_name, %error, "fleet loop: stale cancel sweep failed");
-        }
+        // Before the claim: drop only requests whose job can no longer run.
+        // A queued, running or paused job's request always survives.
+        cancel_recovery::sweep_settled(mur_home, fleet_name);
         job.status = JobStatus::Running;
         job.started_at = Some(chrono::Utc::now().to_rfc3339());
         super::jobs::save_job(mur_home, fleet_name, &job)?;

@@ -121,26 +121,25 @@ pub fn clear_cancel(mur_home: &Path, name: &str, job_id: &str) -> Result<bool> {
     remove_if_present(&canceled_path(mur_home, name, job_id))
 }
 
-/// Remove every cancel request except those named in `keep`. Called when the
-/// loop claims a job: any other request names a job that is no longer running
-/// (or one whose outcome the claim just recorded).
-///
-/// The one guarantee is that a request named in `keep` is never removed. A request for
-/// any other job written while the sweep runs may or may not survive: the
-/// directory is read lazily, so a new file can show up in the listing and be
-/// removed, and a request re-persisted under a name already listed is replaced
-/// by the rename and then removed. Either way it names a job that is not
-/// running, so losing it is harmless. Skips entries that are not
-/// single-segment regular files (an in-flight temp file is named `.tmp…` and
-/// is skipped). Returns how many it removed.
-// Called by the loop's claim-time sweep (wired in a later PR).
-pub fn clear_stale_cancels(mur_home: &Path, name: &str, keep: &[&str]) -> Result<usize> {
+/// Remove the requests in `listed` for which `moot(id)` holds, and nothing
+/// else. The caller lists the requests FIRST and judges them against state
+/// read after, so a request written after the listing is never touched: it is
+/// not in `listed`. A request re-persisted under a listed name is removed only
+/// if `moot` still says its job cannot run, which a terminal job never
+/// un-says. An id that is not a single path segment is skipped. Returns how
+/// many it removed.
+pub fn clear_listed_cancels(
+    mur_home: &Path,
+    name: &str,
+    listed: &[String],
+    moot: impl Fn(&str) -> bool,
+) -> Result<usize> {
     let mut removed = 0;
-    for (id, path) in request_entries(mur_home, name)? {
-        if keep.contains(&id.as_str()) {
+    for id in listed {
+        if !mur_common::paths::is_single_segment(id) || !moot(id) {
             continue;
         }
-        if remove_if_present(&path)? {
+        if remove_if_present(&canceled_path(mur_home, name, id))? {
             removed += 1;
         }
     }
@@ -491,13 +490,17 @@ mod tests {
         save_dev(home);
         request_cancel(home, "dev", "job-1").unwrap();
         request_cancel(home, "dev", "job-2").unwrap();
-        assert_eq!(clear_stale_cancels(home, "dev", &["job-2"]).unwrap(), 1);
+        let listed = cancel_requests(home, "dev").unwrap();
+        assert_eq!(
+            clear_listed_cancels(home, "dev", &listed, |id| id != "job-2").unwrap(),
+            1
+        );
         assert!(!is_cancel_for(home, "dev", "job-1"));
         assert!(is_cancel_for(home, "dev", "job-2"));
         // No directory yet is not an error.
         let fresh = tempfile::tempdir().unwrap();
         save_dev(fresh.path());
-        assert_eq!(clear_stale_cancels(fresh.path(), "dev", &[]).unwrap(), 0);
+        assert!(cancel_requests(fresh.path(), "dev").unwrap().is_empty());
     }
 
     #[test]
@@ -510,7 +513,12 @@ mod tests {
         std::fs::write(dir.join(".tmpAbC123"), "in flight").unwrap();
         std::fs::write(dir.join("not.a.segment"), "x").unwrap();
         std::fs::create_dir(dir.join("job-dir")).unwrap();
-        assert_eq!(clear_stale_cancels(home, "dev", &[]).unwrap(), 1);
+        let listed = cancel_requests(home, "dev").unwrap();
+        assert_eq!(listed, ["job-1"], "only real requests are listed");
+        assert_eq!(
+            clear_listed_cancels(home, "dev", &listed, |_| true).unwrap(),
+            1
+        );
         assert_eq!(
             sentinel_names(home),
             [".tmpAbC123", "job-dir", "not.a.segment"]

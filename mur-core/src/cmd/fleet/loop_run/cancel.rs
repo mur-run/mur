@@ -36,7 +36,8 @@ pub(super) fn cancelled_iteration(
 /// Remove a satisfied cancel sentinel, once the job file that records the
 /// outcome (Canceled, Failed on a refused cancel, or Canceled by a stop) has
 /// been saved. `saved == false` keeps the request: the job still reads
-/// `Running` on disk, and the request is what a restart acts on.
+/// `Running` on disk, and its recorded outcome (`cancel_recovery`) is what
+/// the next claim replays.
 pub(super) fn clear_satisfied(
     latch: &CancelLatch,
     mur_home: &Path,
@@ -128,47 +129,6 @@ pub(super) fn record_cancel(
         tracing::warn!(fleet = %c.fleet.name, %error, "could not write job_canceled to the channel");
     }
     true
-}
-
-/// Recovery for a cancel whose outcome never reached disk (a failed save, or
-/// a crash between the halt and the save): before a claim, every job that
-/// still reads `Running` and has a cancel request is finished `Canceled`.
-/// Runs under the fleet's run lock, so no live iteration owns such a job; a
-/// paused run's job is left alone (its cancel is the resume's to act on).
-///
-/// Returns the ids whose requests must survive the claim-time sweep: the
-/// ones whose save failed again, so the next claim retries them.
-pub(super) fn settle_unrecorded(mur_home: &Path, name: &str) -> Vec<String> {
-    let requested = match control::cancel_requests(mur_home, name) {
-        Ok(ids) if !ids.is_empty() => ids,
-        Ok(_) => return Vec::new(),
-        Err(error) => {
-            tracing::warn!(fleet = %name, %error, "fleet loop: cancel requests unreadable");
-            return Vec::new();
-        }
-    };
-    let paused = crate::cmd::fleet::jobs::paused_job_id(mur_home, name);
-    let Ok(jobs) = crate::cmd::fleet::jobs::list_jobs_raw(mur_home, name) else {
-        // Unreadable jobs: keep every request rather than sweep one blind.
-        return requested;
-    };
-    let mut keep = Vec::new();
-    for mut job in jobs {
-        if job.status != JobStatus::Running
-            || !requested.contains(&job.id)
-            || paused.as_deref() == Some(job.id.as_str())
-        {
-            continue;
-        }
-        job.status = JobStatus::Canceled;
-        job.error = Some(CANCEL_JOB_ERROR.to_string());
-        job.finished_at = Some(chrono::Utc::now().to_rfc3339());
-        if let Err(error) = crate::cmd::fleet::jobs::save_job(mur_home, name, &job) {
-            tracing::warn!(fleet = %name, job = %job.id, %error, "fleet loop: unrecorded cancel still not saved; request kept");
-            keep.push(job.id);
-        }
-    }
-    keep
 }
 
 /// Stuck-detection bookkeeping shared by the normal tail and a cancelled
