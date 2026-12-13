@@ -151,6 +151,33 @@ fn an_unpausable_iteration_still_halts_on_the_cap() {
     assert!(matches!(halt(), Some(HaltReason::Limit(_))));
 }
 
+/// The signal the loop hands the executor, wired as `guarded.rs` wires it: a
+/// claimed job id and the real meter. A cancel for that job outranks a spent
+/// cap, so the job ends `Cancel` (and the latch records it), not `Limit`.
+#[test]
+fn a_cancel_for_the_claimed_job_outranks_a_spent_cap() {
+    use crate::cmd::fleet::control::request_cancel;
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    std::fs::create_dir_all(crate::cmd::fleet::store::fleet_dir(home, "dev")).unwrap();
+    let m = meter();
+    arm(&m, Some(1.0), 0.0, 0.0);
+    let (halt, latch) = iteration_halt(home, "dev", "r1", Some("job-1"), true, &m);
+    spend(&m, 5_000);
+    assert!(
+        matches!(halt(), Some(HaltReason::Limit(_))),
+        "with no cancel pending, the spent cap fires"
+    );
+    assert!(!latch.is_set());
+    request_cancel(home, "dev", "job-1").unwrap();
+    assert_eq!(
+        halt(),
+        Some(HaltReason::Cancel),
+        "a cancel outranks the spent cap"
+    );
+    assert!(latch.is_set(), "the loop reads this latch after the DAG");
+}
+
 /// #2082 as filed: a metered fleet whose iteration-1 PROJECTION exceeds its
 /// cap ran zero iterations and stopped `Budget` without spending a cent. The
 /// projection now only warns; the loop starts, and here drains its (empty)
