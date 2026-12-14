@@ -34,6 +34,10 @@ pub struct RequestContext {
     /// lets a task's submitter `tasks/get` / `tasks/cancel` that task without
     /// the owner's proof (#2488). Set only by the unix socket transport.
     pub peer_agent: Option<String>,
+    /// The A2A wire version this request declared, read once by
+    /// [`Dispatcher::dispatch`]. Handlers use it to pick the response shape;
+    /// `Legacy` for anything built outside `dispatch`.
+    pub wire: WireVersion,
 }
 
 impl RequestContext {
@@ -51,6 +55,7 @@ impl RequestContext {
             runs_tools: false,
             owner: false,
             peer_agent: None,
+            wire: WireVersion::Legacy,
         }
     }
 
@@ -433,6 +438,12 @@ impl Dispatcher {
                     )])),
                 ));
             }
+        };
+        // Handlers see the version the caller declared, so they can answer
+        // in its shape.
+        let ctx = &RequestContext {
+            wire,
+            ..ctx.clone()
         };
         let mut params = req.params;
         if self.methods.contains_key(&req.method)
