@@ -369,7 +369,10 @@ async fn timeout_park_writes_one_inbox_entry_per_batch() {
         assert!(respond(&approvals, id, true).await);
     }
     ask.await;
-    assert_eq!(inbox_entries(&inbox).len(), 1, "answering wrote another");
+    assert!(
+        inbox_entries(&inbox).is_empty(),
+        "answered batch left its notice behind (#2839)"
+    );
 }
 
 /// A move to the background parks too, but the user did that themselves and
@@ -443,7 +446,7 @@ async fn timeout_alert_does_not_wait_on_a_full_notifier() {
     assert_eq!(ext["method"], APPROVAL_EXTENDED_METHOD);
     assert!(respond(&approvals, &ids[0], true).await);
     assert!(ask.await["a"].allow);
-    assert_eq!(inbox_entries(&inbox).len(), 1);
+    assert!(inbox_entries(&inbox).is_empty(), "answered: retracted");
 }
 
 /// Review of #2835: an answer that lands while the timeout path waits for the
@@ -507,4 +510,118 @@ async fn answer_waiting_at_the_deadline_never_escalates() {
     assert!(!is_timeout(&out["a"]), "an answer is not a timeout");
     assert!(listed(&parking).is_empty());
     assert!(rx.try_recv().is_err(), "no extension once answered");
+}
+
+/// #2839: a batch with one call still unanswered keeps its notice; only once
+/// every call is settled is the entry retracted.
+#[tokio::test(start_paused = true)]
+async fn partly_answered_batch_keeps_its_inbox_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let (parking, inbox) = alerting(dir.path());
+    let approvals: HitlApprovals = Default::default();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let g = gate(&approvals, &tx, Some(&parking));
+
+    let ask = g.ask(vec![call("a"), call("b")]);
+    tokio::pin!(ask);
+    let ids = tokio::select! { _ = &mut ask => unreachable!(), ids = request_ids(&mut rx) => ids };
+    tokio::select! { _ = &mut ask => panic!("denied at timeout"), n = rx.recv() => { n.unwrap(); } };
+    assert_eq!(inbox_entries(&inbox).len(), 1);
+
+    assert!(respond(&approvals, &ids[0], true).await);
+    tokio::select! {
+        _ = &mut ask => panic!("settled with b still waiting"),
+        () = tokio::time::sleep(Duration::from_secs(60)) => {}
+    }
+    assert_eq!(
+        inbox_entries(&inbox).len(),
+        1,
+        "b is still waiting: the notice must stay"
+    );
+
+    assert!(respond(&approvals, &ids[1], false).await);
+    ask.await;
+    assert!(inbox_entries(&inbox).is_empty(), "all answered: retracted");
+}
+
+/// #2839: the parked wait running out (nobody ever answers) retracts too.
+#[tokio::test(start_paused = true)]
+async fn expired_parked_batch_retracts_its_inbox_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let (parking, inbox) = alerting(dir.path());
+    let approvals: HitlApprovals = Default::default();
+    let (tx, _rx) = tokio::sync::mpsc::channel(8);
+    let out = gate(&approvals, &tx, Some(&parking))
+        .ask(vec![call("a")])
+        .await;
+    assert!(is_timeout(&out["a"]));
+    assert!(inbox_entries(&inbox).is_empty(), "expired: retracted");
+}
+
+/// #2839: a cancelled ask (its future dropped) must not leave the notice.
+#[tokio::test(start_paused = true)]
+async fn cancelled_ask_retracts_its_inbox_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let (parking, inbox) = alerting(dir.path());
+    let approvals: HitlApprovals = Default::default();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let g = gate(&approvals, &tx, Some(&parking));
+    {
+        let ask = g.ask(vec![call("a")]);
+        tokio::pin!(ask);
+        let _ =
+            tokio::select! { _ = &mut ask => unreachable!(), ids = request_ids(&mut rx) => ids };
+        tokio::select! { _ = &mut ask => panic!("denied"), n = rx.recv() => { n.unwrap(); } };
+        assert_eq!(inbox_entries(&inbox).len(), 1);
+    }
+    assert!(inbox_entries(&inbox).is_empty(), "cancelled: retracted");
+}
+
+/// #2839: a retraction that fails only warns; the approval outcome stands.
+#[tokio::test(start_paused = true)]
+async fn failed_retraction_does_not_change_the_outcome() {
+    let dir = tempfile::tempdir().unwrap();
+    let (parking, inbox) = alerting(dir.path());
+    let approvals: HitlApprovals = Default::default();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let g = gate(&approvals, &tx, Some(&parking));
+
+    let ask = g.ask(vec![call("a")]);
+    tokio::pin!(ask);
+    let ids = tokio::select! { _ = &mut ask => unreachable!(), ids = request_ids(&mut rx) => ids };
+    tokio::select! { _ = &mut ask => panic!("denied"), n = rx.recv() => { n.unwrap(); } };
+    // Swap the entry for a non-empty directory: `remove_file` refuses it.
+    let entry = std::fs::read_dir(&inbox)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    std::fs::remove_file(&entry).unwrap();
+    std::fs::create_dir_all(entry.join("keep")).unwrap();
+
+    assert!(respond(&approvals, &ids[0], true).await);
+    let out = ask.await;
+    assert!(out["a"].allow, "outcome must not depend on the retraction");
+}
+
+/// #2839: an entry that is already gone (the user cleared their inbox) is
+/// not an error either.
+#[tokio::test(start_paused = true)]
+async fn retracting_an_already_removed_entry_is_fine() {
+    let dir = tempfile::tempdir().unwrap();
+    let (parking, inbox) = alerting(dir.path());
+    let approvals: HitlApprovals = Default::default();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let g = gate(&approvals, &tx, Some(&parking));
+
+    let ask = g.ask(vec![call("a")]);
+    tokio::pin!(ask);
+    let ids = tokio::select! { _ = &mut ask => unreachable!(), ids = request_ids(&mut rx) => ids };
+    tokio::select! { _ = &mut ask => panic!("denied"), n = rx.recv() => { n.unwrap(); } };
+    for e in std::fs::read_dir(&inbox).unwrap() {
+        std::fs::remove_file(e.unwrap().path()).unwrap();
+    }
+    assert!(respond(&approvals, &ids[0], true).await);
+    assert!(ask.await["a"].allow);
 }

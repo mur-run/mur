@@ -230,5 +230,5 @@ async fn an_answer_cannot_land_between_the_check_and_the_announcement() {
     let out = ask.await;
     assert!(out["a"].allow);
     assert!(!out["b"].allow);
-    assert_eq!(inbox_entries(&inbox).len(), 1);
+    assert!(inbox_entries(&inbox).is_empty(), "all answered: retracted");
 }

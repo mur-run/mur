@@ -84,6 +84,37 @@ impl ParkAlert {
             }
         }
     }
+
+    /// #2839: take back the entry [`Self::announce`] wrote for `batch_id`,
+    /// now that no call of the batch is waiting. An entry that is already
+    /// gone (a background park writes none; the user may have cleared it) is
+    /// fine. A failure only logs: it must never touch the approval outcome.
+    pub fn retract(&self, batch_id: &str) {
+        let path = self.inbox_dir.join(format!("{TEMPLATE_ID}-{batch_id}.md"));
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                warn!(error = %e, batch_id, "parked approval notice could not be retracted");
+            }
+        }
+    }
+}
+
+/// #2839: removes a parked batch's inbox entry when the batch is over, even
+/// if the ask is cancelled mid-wait. Created once per `BatchGate::ask`; a batch
+/// that never parked wrote no entry, which `retract` treats as nothing to do.
+pub struct RetractOnDrop<'a> {
+    pub parking: &'a super::parked::Parking,
+    pub batch_id: String,
+}
+
+impl Drop for RetractOnDrop<'_> {
+    fn drop(&mut self) {
+        if let Some(alert) = self.parking.alert() {
+            alert.retract(&self.batch_id);
+        }
+    }
 }
 
 /// Fallback locale; its text file must always be embedded.
