@@ -423,29 +423,54 @@ async fn run_guarded_inner(
             Some(p) => Some(p),
             None => super::super::plan::static_procedure(&planning_fleet, &dispatch_goal)?,
         };
+        let closer = cancel::LoopScope {
+            mur_home,
+            fleet: &fleet,
+            svc: &svc,
+            run_id: &run_id,
+            meter: &meter,
+            progress: &progress,
+        };
         let proc = match static_plan {
             Some(p) => p,
-            None => match super::super::plan::plan_via_router(
-                mur_home,
-                &planning_fleet,
-                &dispatch_goal,
-                &pre_events,
-                Some(&super::super::control::stop_signal(mur_home, name)),
-                &meter,
-            ) {
-                Ok(plan) => plan.unwrap_or_else(|| {
-                    build_fleet_procedure(&dispatch_goal, &fleet.members, fleet.parallel.as_ref())
+            None => {
+                let (planned, plan_latch) = cancel::plan_for_job(
+                    mur_home,
+                    &planning_fleet,
+                    &dispatch_goal,
+                    &pre_events,
+                    &meter,
+                    active_job.as_ref().map(|j| j.id.as_str()),
+                );
+                match planned {
+                    Ok(plan) => plan.unwrap_or_else(|| {
+                        build_fleet_procedure(
+                            &dispatch_goal,
+                            &fleet.members,
+                            fleet.parallel.as_ref(),
+                        )
                         .expect("members validated by caller guard")
-                }),
-                // #2502: a stop during planning is a stop, never a broadcast.
-                Err(halt) => {
-                    let stop = super::super::plan_halt::settle(halt, active_job.as_mut(), &run_id);
-                    if let Some(job) = active_job.as_ref() {
-                        let _ = super::cancel_recovery::save_outcome(mur_home, name, job);
+                    }),
+                    // #2502: a stop during planning is a stop, never a broadcast;
+                    // a cancel of the claimed job closes the iteration and goes on.
+                    Err(halt) => {
+                        let tally = cancel::LoopTally::of(
+                            (&mut iteration, &mut spent, &mut metered),
+                            (&mut last_seq, &mut last_progress),
+                        );
+                        match cancel::settle_planning_halt(
+                            &closer,
+                            halt,
+                            &plan_latch,
+                            active_job.as_mut(),
+                            tally,
+                        )? {
+                            ControlFlow::Continue(()) => continue,
+                            ControlFlow::Break(stop) => break stop,
+                        }
                     }
-                    break stop;
                 }
-            },
+            }
         };
         // Record this iteration's planned steps as Pending (makes "N pending"
         // real) — replacing the prior iteration's so counts reflect the run now.
@@ -558,35 +583,16 @@ async fn run_guarded_inner(
         // the DAG halted on. Checked before the pause and stop branches; a
         // `.stopped` that is also set wins and falls through.
         if cancel::cancelled_iteration(&cancel_latch, &out, mur_home, name) {
-            iteration += 1;
-            let cost = iteration_cost(&meter, &mut metered);
-            spent += cost;
-            let recorded = cancel::record_cancel(
-                &cancel::CancelledIteration {
-                    mur_home,
-                    fleet: &fleet,
-                    svc: &svc,
-                    run_id: &run_id,
-                    iteration_run_id: &opts.run_id,
-                    iteration,
-                    spent,
-                    iteration_cost: cost,
-                },
-                &cancel_latch,
-                active_job.as_mut(),
-                &progress,
+            let t = cancel::LoopTally::of(
+                (&mut iteration, &mut spent, &mut metered),
+                (&mut last_seq, &mut last_progress),
             );
             // The outcome is not on disk: claiming the next job would sweep
             // this job's request. End the run; the next claim recovers it.
-            if !recorded {
+            let job = active_job.as_mut();
+            if !cancel::close_cancelled(&closer, &cancel_latch, &opts.run_id, job, t)? {
                 break LoopStop::IterationFailed;
             }
-            cancel::advance_stuck_clock(
-                &svc,
-                &fleet.channel_id,
-                &mut last_seq,
-                &mut last_progress,
-            )?;
             continue;
         }
         // #2036: the kill-switch halted this iteration. Account what it burned,

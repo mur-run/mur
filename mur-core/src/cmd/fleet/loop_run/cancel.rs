@@ -2,12 +2,17 @@
 //!
 //! `mur fleet cancel` writes a per-job `.canceled/<job_id>` sentinel. The halt
 //! signal the loop hands the DAG fires `HaltReason::Cancel` for that job and
-//! sets a latch; this module is what the loop does with the answer.
+//! sets a latch; this module is what the loop does with the answer. The
+//! router's planning turn polls the same sentinel once the job is claimed
+//! ([`planning_cancelled`]), so a cancel is not held back until the DAG starts.
 
 use super::guarded_steps::{JobExit, settle_iteration_exit};
 use super::job_events::{CancelReason, FleetJobPayload};
 use super::*;
 use crate::cmd::fleet::control::{self, CancelLatch};
+use crate::cmd::fleet::plan::PlanHalt;
+use mur_common::skill::manifest::Procedure;
+use std::ops::ControlFlow;
 
 /// The job's `error` text. Not the kill-switch's wording.
 pub(super) const CANCEL_JOB_ERROR: &str = "canceled by `mur fleet cancel`";
@@ -129,6 +134,183 @@ pub(super) fn record_cancel(
         tracing::warn!(fleet = %c.fleet.name, %error, "could not write job_canceled to the channel");
     }
     true
+}
+
+/// The job's `error` when the router refused the `tasks/cancel` a job cancel
+/// sent during planning: not a clean cancel, the turn may still be billing.
+pub(super) const PLANNING_CANCEL_REFUSED: &str = "canceled by `mur fleet cancel` while the router \
+     was planning, but the router refused the cancel; its planning turn may still be running";
+
+/// How a planning turn that a job cancel ended leaves the iteration.
+pub(super) enum PlanningCancel {
+    /// The router accepted: close the iteration as cancelled and go on.
+    Cancelled,
+    /// The router refused: the job fails and the run ends, as a member's
+    /// refused cancel does.
+    Refused(LoopStop),
+}
+
+/// Did `mur fleet cancel` end this iteration's planning turn? `None` when it
+/// did not (no cancel, or `.stopped` is set too and wins): the caller settles
+/// the halt as a stop. Like [`cancelled_iteration`], the sentinel is NOT
+/// removed here; it goes once the job's outcome is saved ([`clear_satisfied`]).
+/// A refused cancel is settled on the job (the caller saves it).
+pub(super) fn planning_cancelled(
+    latch: &CancelLatch,
+    halt: &PlanHalt,
+    mur_home: &Path,
+    name: &str,
+    job: Option<&mut Job>,
+    run_id: &str,
+) -> Option<PlanningCancel> {
+    if !latch.is_set() || control::is_stopped(mur_home, name) {
+        return None;
+    }
+    match halt {
+        PlanHalt::Stopped => Some(PlanningCancel::Cancelled),
+        PlanHalt::CancelRefused(e) => {
+            if let Some(job) = job {
+                job.run_id = Some(run_id.to_string());
+                job.finished_at = Some(chrono::Utc::now().to_rfc3339());
+                job.status = JobStatus::Failed;
+                job.error = Some(format!("{PLANNING_CANCEL_REFUSED}: {e:#}"));
+            }
+            Some(PlanningCancel::Refused(LoopStop::IterationFailed))
+        }
+    }
+}
+
+/// The router's planning turn for this iteration. The job is `Running` from
+/// its claim, so the turn polls a cancel naming `job_id` as well as the
+/// kill-switch (Stop still outranks it); the latch says a cancel ended it.
+pub(super) fn plan_for_job(
+    mur_home: &Path,
+    planning_fleet: &Fleet,
+    goal: &str,
+    events: &[mur_common::channel::ChannelEvent],
+    meter: &crate::cmd::fleet::oneshot_budget::OneShotBudget,
+    job_id: Option<&str>,
+) -> (Result<Option<Procedure>, PlanHalt>, CancelLatch) {
+    let (stop, latch) = control::planning_signal(mur_home, &planning_fleet.name, job_id);
+    let planned = crate::cmd::fleet::plan::plan_via_router(
+        mur_home,
+        planning_fleet,
+        goal,
+        events,
+        Some(&stop),
+        meter,
+    );
+    (planned, latch)
+}
+
+/// What the loop hands the code that closes a cancelled iteration.
+pub(super) struct LoopScope<'a> {
+    pub mur_home: &'a Path,
+    pub fleet: &'a Fleet,
+    pub svc: &'a mur_channel::ChannelService,
+    /// The outer run id.
+    pub run_id: &'a str,
+    pub meter: &'a crate::cmd::fleet::oneshot_budget::OneShotBudget,
+    pub progress: &'a Mutex<RunProgress>,
+}
+
+/// The loop counters a cancelled planning turn moves.
+pub(super) struct LoopTally<'a> {
+    pub iteration: &'a mut u32,
+    pub spent: &'a mut f64,
+    pub metered: &'a mut f64,
+    pub last_seq: &'a mut u64,
+    pub last_progress: &'a mut clock::Stopwatch,
+}
+
+impl<'a> LoopTally<'a> {
+    /// The loop's `(iteration, spent, metered)` and stuck-clock
+    /// `(last_seq, last_progress)` counters, borrowed for one close.
+    pub fn of(
+        (iteration, spent, metered): (&'a mut u32, &'a mut f64, &'a mut f64),
+        (last_seq, last_progress): (&'a mut u64, &'a mut clock::Stopwatch),
+    ) -> Self {
+        Self {
+            iteration,
+            spent,
+            metered,
+            last_seq,
+            last_progress,
+        }
+    }
+}
+
+/// Close an iteration `mur fleet cancel` ended (in the DAG or while the
+/// router planned): it counts, its burn is billed, the job is `Canceled` with
+/// the `job_canceled` note, and the stuck clock moves. Returns
+/// [`record_cancel`]'s answer: `false` means the outcome is not on disk and
+/// the caller must end the run instead of claiming another job.
+pub(super) fn close_cancelled(
+    s: &LoopScope<'_>,
+    latch: &CancelLatch,
+    iteration_run_id: &str,
+    job: Option<&mut Job>,
+    t: LoopTally<'_>,
+) -> Result<bool> {
+    *t.iteration += 1;
+    let cost = super::meter::iteration_cost(s.meter, t.metered);
+    *t.spent += cost;
+    let c = CancelledIteration {
+        mur_home: s.mur_home,
+        fleet: s.fleet,
+        svc: s.svc,
+        run_id: s.run_id,
+        iteration_run_id,
+        iteration: *t.iteration,
+        spent: *t.spent,
+        iteration_cost: cost,
+    };
+    if !record_cancel(&c, latch, job, s.progress) {
+        return Ok(false);
+    }
+    advance_stuck_clock(s.svc, &s.fleet.channel_id, t.last_seq, t.last_progress)?;
+    Ok(true)
+}
+
+/// The router's planning turn was halted (#2502 for a stop, this PR for a
+/// cancel). A clean cancel of the claimed job closes the iteration like a
+/// cancelled DAG does (counted, billed, `job_canceled` noted, stuck clock
+/// moved) and the loop goes on: `Continue`. A refused cancel or a stop ends
+/// the run: `Break`, with the job saved.
+pub(super) fn settle_planning_halt(
+    s: &LoopScope<'_>,
+    halt: PlanHalt,
+    latch: &CancelLatch,
+    mut job: Option<&mut Job>,
+    t: LoopTally<'_>,
+) -> Result<ControlFlow<LoopStop>> {
+    let name = s.fleet.name.as_str();
+    let iteration_run_id = format!("{}-{}", s.run_id, *t.iteration);
+    let verdict = planning_cancelled(
+        latch,
+        &halt,
+        s.mur_home,
+        name,
+        job.as_deref_mut(),
+        &iteration_run_id,
+    );
+    let stop = match verdict {
+        Some(PlanningCancel::Cancelled) => {
+            // Not on disk: end the run, the next claim recovers the request.
+            return Ok(if close_cancelled(s, latch, &iteration_run_id, job, t)? {
+                ControlFlow::Continue(())
+            } else {
+                ControlFlow::Break(LoopStop::IterationFailed)
+            });
+        }
+        Some(PlanningCancel::Refused(stop)) => stop,
+        None => crate::cmd::fleet::plan_halt::settle(halt, job.as_deref_mut(), s.run_id),
+    };
+    let saved = job
+        .as_deref()
+        .is_none_or(|j| super::cancel_recovery::save_outcome(s.mur_home, name, j));
+    clear_satisfied(latch, s.mur_home, name, job.as_deref(), saved);
+    Ok(ControlFlow::Break(stop))
 }
 
 /// Stuck-detection bookkeeping shared by the normal tail and a cancelled

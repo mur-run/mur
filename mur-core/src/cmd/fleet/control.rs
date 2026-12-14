@@ -270,6 +270,26 @@ pub fn halt_signal(
     (signal, latch)
 }
 
+/// What the router's planning turn polls once a job is claimed: the
+/// kill-switch, or a cancel naming `job_id`. Built on [`halt_signal`] (no
+/// pause, no inner limit), so Stop still outranks Cancel and the latch says
+/// which one ended the turn: it is set only by a cancel seen while the
+/// kill-switch was not engaged.
+pub fn planning_signal(
+    mur_home: &Path,
+    name: &str,
+    job_id: Option<&str>,
+) -> (crate::executor::dag::StopSignal, CancelLatch) {
+    let scope = HaltScope {
+        run_id: "",
+        job_id,
+        pausable: false,
+        inner: None,
+    };
+    let (halt, latch) = halt_signal(mur_home, name, scope);
+    (std::sync::Arc::new(move || halt().is_some()), latch)
+}
+
 /// `mur fleet stop <name>` — engage the kill-switch (idempotent). `load_fleet`
 /// validates the name (slug) and that the fleet exists.
 pub fn cmd_fleet_stop(mur_home: &Path, name: &str) -> Result<()> {
@@ -652,5 +672,33 @@ mod tests {
         assert!(!latch.is_set());
         let (sig, _) = halt_signal(home, "dev", scope("r1"));
         assert_eq!(sig(), None, "job_id: None can never cancel");
+    }
+
+    /// The planning poll trips on the claimed job's cancel and on the
+    /// kill-switch, never on a pause or another job's cancel; the latch is
+    /// set only when the cancel, not the stop, is what it saw.
+    #[test]
+    fn the_planning_signal_trips_on_its_jobs_cancel_and_on_stop() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        save_dev(home);
+        request_cancel(home, "dev", "job-old").unwrap();
+        write_pause(home, "r1");
+        let (sig, latch) = planning_signal(home, "dev", Some("job-1"));
+        assert!(
+            !sig(),
+            "a pause or another job's cancel does not halt planning"
+        );
+        request_cancel(home, "dev", "job-1").unwrap();
+        assert!(sig());
+        assert!(latch.is_set());
+
+        let (sig, latch) = planning_signal(home, "dev", Some("job-2"));
+        cmd_fleet_stop(home, "dev").unwrap();
+        assert!(sig());
+        assert!(!latch.is_set(), "a stop is not a cancel");
+        let (sig, latch) = planning_signal(home, "dev", None);
+        assert!(sig(), "no job: the kill-switch alone");
+        assert!(!latch.is_set());
     }
 }

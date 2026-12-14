@@ -643,6 +643,9 @@ mod meter_tests;
 mod outcome_tests;
 #[cfg(test)]
 mod pause_tests;
+// Fake router on a unix socket; the whole module is unix-only.
+#[cfg(all(test, unix))]
+mod plan_cancel_tests;
 #[cfg(test)]
 mod stop_tests;
 #[cfg(test)]
