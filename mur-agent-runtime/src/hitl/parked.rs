@@ -71,6 +71,10 @@ struct Inner {
     /// parked wait run out without waiting a week.
     #[cfg(test)]
     park_max: Option<Duration>,
+    /// Test-only probe run right before a timeout park is announced, so a
+    /// test can try to land an answer in exactly that spot.
+    #[cfg(test)]
+    before_announce: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 /// Shared by the runner (which parks) and the `hitl/pending` handler (which
@@ -166,6 +170,20 @@ impl Parking {
     #[cfg(test)]
     pub fn set_park_max(&self, d: Duration) {
         self.lock().park_max = Some(d);
+    }
+
+    #[cfg(test)]
+    pub fn set_before_announce(&self, probe: impl Fn() + Send + Sync + 'static) {
+        self.lock().before_announce = Some(Arc::new(probe));
+    }
+
+    /// Run the test probe, if any. Cloned out so it runs without the lock.
+    #[cfg(test)]
+    pub fn before_announce(&self) {
+        let probe = self.lock().before_announce.clone();
+        if let Some(probe) = probe {
+            probe();
+        }
     }
 
     /// #2770: announce timeout-parked batches through `alert`.

@@ -378,38 +378,46 @@ impl BatchGate<'_> {
         // of `approvals` (under this lock) before it sends, so a later call
         // answered out of order is gone from the map and must not be listed
         // in `hitl/pending`, where it could never be answered again. The
-        // check and the parking happen under ONE hold of the lock: released
-        // in between, an answer could land after the check and the call
-        // would be listed (and announced) though already settled.
+        // check, the parking and the announcement happen under ONE hold of
+        // the lock: released in between, an answer could land after the
+        // check and the call would be listed or announced though already
+        // settled (review of #2838).
         let waiting: Vec<&(String, PendingCall)> = {
             let pa = self.approvals.lock().await;
-            rest.iter()
+            let waiting: Vec<_> = rest
+                .iter()
                 .filter(|(id, _)| pa.contains_key(id))
                 .inspect(|(id, call)| self.park_call(watch, id, call, park))
-                .collect()
+                .collect();
+            // #2770: a timeout means whoever was at the terminal walked away;
+            // reach them outside it. A move to the background (#2712) was the
+            // user's own act and already announces its waiting calls.
+            // Announced before the stream notice below, which can block on a
+            // full channel nobody is reading. The write is one small inbox
+            // file and never awaits, so holding the lock across it is brief.
+            if why == Escalation::TimedOut
+                && !waiting.is_empty()
+                && let Some(alert) = watch.alert()
+            {
+                #[cfg(test)]
+                watch.before_announce();
+                let labels: Vec<String> = waiting
+                    .iter()
+                    .map(|(_, c)| {
+                        mur_common::hitl::label::decision_label(&c.tool_name, &c.tool_input)
+                    })
+                    .collect();
+                let calls: Vec<_> = labels
+                    .iter()
+                    .map(|l| super::park_alert::Waiting { label: l })
+                    .collect();
+                alert.announce(wait.batch_id, &calls);
+            }
+            drop(pa);
+            waiting
         };
         if waiting.is_empty() {
             return;
-        }
-        // #2770: a timeout means whoever was at the terminal walked away;
-        // reach them outside it. A move to the background (#2712) was the
-        // user's own act and already announces its waiting calls.
-        // Announce before the stream notice below: that send can block on a
-        // full channel nobody is reading, and the alert must neither wait on
-        // it nor go out after an answer that landed meanwhile. Only calls
-        // still unanswered at this point are listed.
-        if why == Escalation::TimedOut
-            && let Some(alert) = watch.alert()
-        {
-            let labels: Vec<String> = waiting
-                .iter()
-                .map(|(_, c)| mur_common::hitl::label::decision_label(&c.tool_name, &c.tool_input))
-                .collect();
-            let calls: Vec<_> = labels
-                .iter()
-                .map(|l| super::park_alert::Waiting { label: l })
-                .collect();
-            alert.announce(wait.batch_id, &calls);
         }
         // The prompt already went out with the ordinary `timeout_ms`; a
         // client counting down to it would show these calls as expired while

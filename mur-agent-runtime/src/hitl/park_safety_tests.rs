@@ -163,3 +163,72 @@ async fn store_matches_on_action_hash_not_hitl_id() {
     assert_eq!(s.lookup("same-id").await, None);
     assert_eq!(s.lookup("hash-y").await, None);
 }
+
+/// Re-review of #2838: an answer cannot slip in between deciding which calls
+/// are still waiting and announcing them. A probe runs at the exact point the
+/// inbox entry is written and tries to answer "b" right there; it must find
+/// the approvals lock still held, so the entry names only calls that really
+/// are waiting. Deterministic: the probe fires in that spot on every run.
+#[tokio::test(start_paused = true)]
+async fn an_answer_cannot_land_between_the_check_and_the_announcement() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (parking, inbox) = alerting(dir.path());
+    let approvals: HitlApprovals = Default::default();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let g = gate(&approvals, &tx, Some(&parking));
+
+    let ask = g.ask(vec![call("a"), call("b")]);
+    tokio::pin!(ask);
+    let ids = tokio::select! { _ = &mut ask => unreachable!(), ids = request_ids(&mut rx) => ids };
+
+    let slipped_in = Arc::new(AtomicBool::new(false));
+    let probed = Arc::new(AtomicBool::new(false));
+    {
+        let (approvals, b, slipped_in, probed) = (
+            approvals.clone(),
+            ids[1].clone(),
+            slipped_in.clone(),
+            probed.clone(),
+        );
+        parking.set_before_announce(move || {
+            probed.store(true, Ordering::SeqCst);
+            // Exactly what an answer does: take the sender out, then send.
+            if let Ok(mut pa) = approvals.try_lock()
+                && let Some(s) = pa.remove(&b)
+            {
+                slipped_in.store(true, Ordering::SeqCst);
+                let _ = s.send(human(false));
+            }
+        });
+    }
+
+    let ext = tokio::select! {
+        _ = &mut ask => panic!("denied at timeout"),
+        n = rx.recv() => n.unwrap(),
+    };
+    assert!(probed.load(Ordering::SeqCst), "the probe never ran");
+    assert!(
+        !slipped_in.load(Ordering::SeqCst),
+        "an answer landed between the check and the announcement"
+    );
+    let entries = inbox_entries(&inbox);
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    assert!(
+        entries[0].contains("1 more)"),
+        "both calls named: {}",
+        entries[0]
+    );
+    assert_eq!(ext["params"]["hitl_ids"].as_array().unwrap().len(), 2);
+
+    // Once the announcement is out the lock is free again: answers settle.
+    for (id, allow) in [(&ids[0], true), (&ids[1], false)] {
+        let s = approvals.lock().await.remove(id).expect("still waiting");
+        s.send(human(allow)).unwrap();
+    }
+    let out = ask.await;
+    assert!(out["a"].allow);
+    assert!(!out["b"].allow);
+    assert_eq!(inbox_entries(&inbox).len(), 1);
+}
