@@ -1,8 +1,10 @@
 //! tasks/* handlers.
 
 use crate::protocol::a2a_server::{HandlerError, MethodHandler, RequestContext};
+use crate::protocol::v1_task::to_v1_task;
 use crate::task_runner::TaskRunner;
 use async_trait::async_trait;
+use mur_common::WireVersion;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -21,11 +23,14 @@ impl MethodHandler for TasksGetHandler {
     async fn handle(
         &self,
         params: Option<Value>,
-        _ctx: &RequestContext,
+        ctx: &RequestContext,
     ) -> Result<Value, HandlerError> {
         let id = params
             .and_then(|p| p.get("id").and_then(|v| v.as_str().map(String::from)))
             .ok_or_else(|| HandlerError::InvalidParams("missing id".into()))?;
+        if ctx.wire == WireVersion::V1 {
+            return self.get_v1(id);
+        }
         match self.runner.get_state(&id) {
             Some(state) => {
                 let mut out = json!({"id": id, "state": state});
@@ -38,6 +43,24 @@ impl MethodHandler for TasksGetHandler {
             }
             None => Err(HandlerError::TaskNotFound(id)),
         }
+    }
+}
+
+impl TasksGetHandler {
+    /// The v1 `Task`: `id`, `contextId`, `status { state, timestamp }`. The
+    /// turn's real spend, once known, rides in `metadata.usage` — v1 has no
+    /// top-level `usage`, and dropping it would undo #2083 for v1 callers.
+    fn get_v1(&self, id: String) -> Result<Value, HandlerError> {
+        let record = self
+            .runner
+            .get_record(&id)
+            .ok_or_else(|| HandlerError::TaskNotFound(id.clone()))?;
+        let mut out = serde_json::to_value(to_v1_task(&id, &record))
+            .map_err(|e| HandlerError::Internal(e.to_string()))?;
+        if let Some(usage) = self.runner.get_usage(&id) {
+            out["metadata"] = json!({ "usage": usage });
+        }
+        Ok(out)
     }
 }
 
@@ -90,3 +113,7 @@ impl MethodHandler for TasksListHandler {
         Ok(json!([]))
     }
 }
+
+#[cfg(test)]
+#[path = "tasks_tests.rs"]
+mod tests;
