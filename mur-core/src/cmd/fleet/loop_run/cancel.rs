@@ -21,8 +21,9 @@ use crate::cmd::fleet::plan::PlanHalt;
 use mur_common::skill::manifest::Procedure;
 use std::ops::ControlFlow;
 
-/// The job's `error` text. Not the kill-switch's wording.
-pub(super) const CANCEL_JOB_ERROR: &str = "canceled by `mur fleet cancel`";
+/// The job's `error` text. Not the kill-switch's wording; the one-shot run
+/// uses the same constant.
+pub(super) use crate::cmd::fleet::cancel::CANCEL_JOB_ERROR;
 
 /// Did this iteration end because the operator cancelled its job?
 ///
