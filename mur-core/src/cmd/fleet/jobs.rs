@@ -11,9 +11,11 @@ use mur_common::fleet::{Job, JobStatus, valid_fleet_name};
 use super::store;
 
 /// A job left `running` can be a zombie (#10: `019f69d8` sat `running` for four
-/// days). If the channel yields no terminal event, reconcile marks it `failed`
-/// this long after `started_at`. This is an age heuristic: it does not check
-/// whether a run is still alive, so a live run past this age is marked too.
+/// days). When reconcile reaches the age check (the job is not paused and no
+/// channel terminal status was adopted for it), it marks the job `failed` once
+/// this long has passed since `started_at`. This is an age heuristic: it does
+/// not check whether a run is still alive, so a live run that reaches the age
+/// check past this age is marked too.
 const RUNNING_GRACE_SECS: i64 = 6 * 60 * 60; // 6h
 
 pub(crate) fn jobs_dir(mur_home: &Path, fleet: &str) -> PathBuf {
@@ -122,7 +124,8 @@ pub(crate) fn reconcile_running(
             return Some((term, reason.to_string()));
         }
     }
-    // No terminal channel signal → orphan check against the grace window.
+    // No channel terminal status adopted (none read, channel unavailable, or the
+    // job has no run_id) → orphan check against the grace window.
     let started = job
         .started_at
         .as_deref()
@@ -134,7 +137,7 @@ pub(crate) fn reconcile_running(
         return Some((
             JobStatus::Failed,
             format!(
-                "orphaned: still `running` with no terminal event {}h after start; age heuristic, run liveness not checked (state machine reconcile)",
+                "orphaned: still `running` at least {}h after start; no channel terminal status adopted; age heuristic, run liveness not checked (state machine reconcile)",
                 RUNNING_GRACE_SECS / 3600
             ),
         ));
@@ -159,8 +162,9 @@ pub(crate) fn paused_job_id(mur_home: &Path, fleet: &str) -> Option<String> {
 /// best-effort cleanup, not a guarantee of correctness: see [`reconcile_running`] for
 /// which records it leaves alone. A failed channel read only skips the
 /// channel rule. A failed save is ignored, so the listing still shows the
-/// reconciled status while the YAML keeps the old one, and the next read tries
-/// again.
+/// reconciled status while the YAML keeps the old one, and the next read
+/// reconciles afresh: by then the pause state or the channel may have changed,
+/// so the outcome can differ.
 fn reconcile_jobs(mur_home: &Path, fleet: &str, jobs: &mut [Job]) {
     let running = jobs.iter().any(|j| j.status == JobStatus::Running);
     if !running {
