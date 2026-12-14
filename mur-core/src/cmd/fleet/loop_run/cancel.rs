@@ -241,8 +241,10 @@ impl<'a> LoopTally<'a> {
 }
 
 /// Close an iteration `mur fleet cancel` ended (in the DAG or while the
-/// router planned): it counts, its burn is billed, the job is `Canceled` with
-/// the `job_canceled` note, and the stuck clock moves. Returns
+/// router planned): it counts, the meter's spend since the last iteration is
+/// billed, the job is `Canceled` with the `job_canceled` note, and the stuck
+/// clock moves. A planning turn the cancel cut short reports no usage, so its
+/// own tokens are not in that spend (the same gap a stop has, #2502). Returns
 /// [`record_cancel`]'s answer: `false` means the outcome is not on disk and
 /// the caller must end the run instead of claiming another job.
 pub(super) fn close_cancelled(
@@ -274,9 +276,11 @@ pub(super) fn close_cancelled(
 
 /// The router's planning turn was halted (#2502 for a stop, this PR for a
 /// cancel). A clean cancel of the claimed job closes the iteration like a
-/// cancelled DAG does (counted, billed, `job_canceled` noted, stuck clock
-/// moved) and the loop goes on: `Continue`. A refused cancel or a stop ends
-/// the run: `Break`, with the job saved.
+/// cancelled DAG does (counted, metered spend billed, `job_canceled` noted,
+/// stuck clock moved) and the loop goes on: `Continue`. A refused cancel
+/// counts and bills the iteration too, as a DAG's refused cancel does, then
+/// ends the run; a stop ends it as before (#2502). `Break`, with the job saved.
+/// Either way the progress file stops showing the previous iteration's plan.
 pub(super) fn settle_planning_halt(
     s: &LoopScope<'_>,
     halt: PlanHalt,
@@ -296,6 +300,7 @@ pub(super) fn settle_planning_halt(
     );
     let stop = match verdict {
         Some(PlanningCancel::Cancelled) => {
+            planning_progress(s.progress, *t.iteration + 1);
             // Not on disk: end the run, the next claim recovers the request.
             return Ok(if close_cancelled(s, latch, &iteration_run_id, job, t)? {
                 ControlFlow::Continue(())
@@ -303,7 +308,16 @@ pub(super) fn settle_planning_halt(
                 ControlFlow::Break(LoopStop::IterationFailed)
             });
         }
-        Some(PlanningCancel::Refused(stop)) => stop,
+        Some(PlanningCancel::Refused(stop)) => {
+            *t.iteration += 1;
+            *t.spent += super::meter::iteration_cost(s.meter, t.metered);
+            planning_progress(s.progress, *t.iteration);
+            let mut g = lock_progress(s.progress);
+            g.spend_usd = *t.spent;
+            g.save(s.mur_home, name);
+            drop(g);
+            stop
+        }
         None => crate::cmd::fleet::plan_halt::settle(halt, job.as_deref_mut(), s.run_id),
     };
     let saved = job
@@ -311,6 +325,14 @@ pub(super) fn settle_planning_halt(
         .is_none_or(|j| super::cancel_recovery::save_outcome(s.mur_home, name, j));
     clear_satisfied(latch, s.mur_home, name, job.as_deref(), saved);
     Ok(ControlFlow::Break(stop))
+}
+
+/// The iteration a planning halt closed has no plan: show its number and no
+/// steps, never the previous iteration's (saved by whoever settles the job).
+fn planning_progress(progress: &Mutex<RunProgress>, iteration: u32) {
+    let mut g = lock_progress(progress);
+    g.iteration = iteration;
+    g.steps.clear();
 }
 
 /// Stuck-detection bookkeeping shared by the normal tail and a cancelled
