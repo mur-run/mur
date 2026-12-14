@@ -247,3 +247,56 @@ async fn a_second_homes_lock_and_token_gain_nothing_at_a_member_socket() {
     assert_eq!(v["error"]["code"], json!(-32011), "foreign proof: {v}");
     assert!(v.get("result").is_none(), "{v}");
 }
+
+/// Sends many frames, then returns. Over a socket the response must come
+/// after every one of them: a v1 stream's last event is the response.
+struct Burst;
+
+#[async_trait]
+impl MethodHandler for Burst {
+    async fn handle(&self, _p: Option<Value>, c: &RequestContext) -> Result<Value, HandlerError> {
+        let tx = c.notifier.clone().expect("socket gives a sink");
+        for i in 0..200 {
+            tx.send(json!({"jsonrpc": "2.0", "id": c.request_id, "result": {"n": i}}))
+                .await
+                .unwrap();
+        }
+        Ok(json!({"n": "last"}))
+    }
+}
+
+#[tokio::test]
+async fn a_response_is_never_written_ahead_of_its_handlers_frames() {
+    let mut d = Dispatcher::new();
+    d.register("burst", Box::new(Burst));
+    let dir = tempfile::Builder::new()
+        .prefix("tord")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let sock = dir.path().join("a.sock");
+    let (_tx, rx) = mpsc::channel(1);
+    tokio::spawn(serve_unix(Arc::new(d), sock.clone(), rx));
+    for _ in 0..100 {
+        if sock.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let s = tokio::net::UnixStream::connect(&sock).await.unwrap();
+    let (r, mut w) = s.into_split();
+    let req = json!({"jsonrpc": "2.0", "id": 9, "method": "burst"});
+    w.write_all(format!("{req}\n").as_bytes()).await.unwrap();
+    let mut lines = BufReader::new(r).lines();
+    let mut seen = vec![];
+    loop {
+        let line = lines.next_line().await.unwrap().expect("socket closed");
+        let v: Value = serde_json::from_str(&line).unwrap();
+        let n = v["result"]["n"].clone();
+        seen.push(n.clone());
+        if n == json!("last") {
+            break;
+        }
+    }
+    let want: Vec<Value> = (0..200).map(|i| json!(i)).chain([json!("last")]).collect();
+    assert_eq!(seen, want);
+}

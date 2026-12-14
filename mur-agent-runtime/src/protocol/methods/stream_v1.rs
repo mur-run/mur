@@ -1,0 +1,204 @@
+//! `SendStreamingMessage` — A2A v1 streaming over MUR's newline transports.
+//!
+//! Binding (spec 9.4.2, carried over a line-framed socket instead of SSE):
+//! every stream event is one line holding a full JSON-RPC response whose
+//! `result` is a `StreamResponse` and whose `id` is the request's. The first
+//! event is the `task`; token deltas follow as `artifactUpdate`s; the last
+//! line is the dispatcher's own response, a `statusUpdate` with the terminal
+//! state, after which the stream is closed.
+//!
+//! Only a caller that declares `a2a_version: "1.0"` may open one (decision
+//! A1). `message/delta` is never sent on a v1 stream; `turn/heartbeat` and
+//! the HITL frames are, as JSON-RPC notifications (no `id`), which a v1 client
+//! can tell apart from stream events by that alone.
+//!
+//! Not emitted yet: a `statusUpdate` when the task parks on an approval
+//! (`INPUT_REQUIRED`) and resumes. The state is visible through `GetTask` and
+//! `ListTasks`; the approval itself arrives as `tool/approval_needed`.
+
+use crate::llm::StreamDelta;
+use crate::protocol::a2a_server::{HandlerError, MethodHandler, RequestContext};
+use crate::protocol::methods::message_send::MessageSendHandler;
+use crate::protocol::v1_task::v1_state_name;
+use async_trait::async_trait;
+use chrono::{SecondsFormat, Utc};
+use mur_common::WireVersion;
+use mur_common::a2a::Task;
+use serde_json::{Value, json};
+
+/// The v1 method name.
+pub const SEND_STREAMING_MESSAGE: &str = mur_common::build::SEND_STREAMING_MESSAGE_METHOD;
+
+/// Key under an artifact's `metadata` marking model reasoning, which v1 has
+/// no field for.
+const THINKING_KEY: &str = "mur.thinking";
+
+/// Frame builder for one v1 stream. Remembers which artifacts it opened so it
+/// can mark each one's last chunk at the end.
+#[derive(Debug, Clone)]
+pub(crate) struct V1Stream {
+    request_id: Value,
+    task_id: String,
+    context_id: String,
+    reply_open: bool,
+    thinking_open: bool,
+}
+
+impl V1Stream {
+    pub(crate) fn new(request_id: Value, task_id: &str, context_id: Option<&str>) -> Self {
+        Self {
+            request_id,
+            task_id: task_id.to_string(),
+            context_id: context_id.unwrap_or(task_id).to_string(),
+            reply_open: false,
+            thinking_open: false,
+        }
+    }
+
+    fn frame(&self, result: Value) -> Value {
+        json!({ "jsonrpc": "2.0", "id": self.request_id, "result": result })
+    }
+
+    fn artifact_id(&self, thinking: bool) -> String {
+        let kind = if thinking { "thinking" } else { "reply" };
+        format!("{}-{kind}", self.task_id)
+    }
+
+    /// The opening event: the task, `WORKING`.
+    pub(crate) fn opening(&self) -> Value {
+        self.frame(json!({ "task": {
+            "id": self.task_id,
+            "contextId": self.context_id,
+            "status": { "state": "TASK_STATE_WORKING", "timestamp": now() },
+        }}))
+    }
+
+    /// One token delta as an `artifactUpdate`. The first chunk of an
+    /// artifact starts it; later ones append.
+    pub(crate) fn delta(&mut self, d: &StreamDelta) -> Value {
+        let open = if d.thinking {
+            &mut self.thinking_open
+        } else {
+            &mut self.reply_open
+        };
+        let append = *open;
+        *open = true;
+        let mut artifact = json!({
+            "artifactId": self.artifact_id(d.thinking),
+            "parts": [{ "text": d.text }],
+        });
+        if d.thinking {
+            artifact["metadata"] = json!({ THINKING_KEY: true });
+        }
+        self.frame(json!({ "artifactUpdate": {
+            "taskId": self.task_id,
+            "contextId": self.context_id,
+            "artifact": artifact,
+            "append": append,
+            "lastChunk": false,
+        }}))
+    }
+
+    /// An empty `lastChunk` for every artifact this stream opened.
+    pub(crate) fn closing(&self) -> Vec<Value> {
+        [(self.thinking_open, true), (self.reply_open, false)]
+            .into_iter()
+            .filter(|(open, _)| *open)
+            .map(|(_, thinking)| {
+                self.frame(json!({ "artifactUpdate": {
+                    "taskId": self.task_id,
+                    "contextId": self.context_id,
+                    "artifact": { "artifactId": self.artifact_id(thinking), "parts": [] },
+                    "append": true,
+                    "lastChunk": true,
+                }}))
+            })
+            .collect()
+    }
+}
+
+fn now() -> String {
+    Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
+/// Accept a v1 `Message` (`ROLE_USER`, parts without a `kind`) by rewriting
+/// it into the legacy shape the runner reads. A legacy message passes through.
+pub(crate) fn normalize_message(p: &mut Value) {
+    let Some(msg) = p.get_mut("message").and_then(Value::as_object_mut) else {
+        return;
+    };
+    if let Some(role) = msg.get("role").and_then(Value::as_str)
+        && let Some(short) = role.strip_prefix("ROLE_")
+    {
+        let short = short.to_ascii_lowercase();
+        msg.insert("role".into(), json!(short));
+    }
+    if let Some(parts) = msg.get_mut("parts").and_then(Value::as_array_mut) {
+        for part in parts.iter_mut().filter_map(Value::as_object_mut) {
+            if !part.contains_key("kind") && part.contains_key("text") {
+                part.insert("kind".into(), json!("text"));
+            }
+        }
+    }
+}
+
+pub struct SendStreamingMessageHandler {
+    inner: MessageSendHandler,
+}
+
+impl SendStreamingMessageHandler {
+    pub fn new(inner: MessageSendHandler) -> Self {
+        Self { inner }
+    }
+
+    /// The terminal event: the task's end state, with its spend under
+    /// `metadata.usage` once known.
+    fn terminal(&self, task: &Task) -> Value {
+        let runner = self.inner.runner();
+        let (state, context_id) = match runner.get_record(&task.id) {
+            Some(r) => (v1_state_name(&r.state), r.context_id),
+            None => (v1_state_name(&task.state), task.id.clone()),
+        };
+        let mut update = json!({
+            "taskId": task.id,
+            "contextId": context_id,
+            "status": { "state": state, "timestamp": now() },
+        });
+        if let Some(usage) = runner.get_usage(&task.id).or_else(|| task.usage.clone()) {
+            update["metadata"] = json!({ "usage": usage });
+        }
+        json!({ "statusUpdate": update })
+    }
+}
+
+#[async_trait]
+impl MethodHandler for SendStreamingMessageHandler {
+    async fn handle(
+        &self,
+        params: Option<Value>,
+        ctx: &RequestContext,
+    ) -> Result<Value, HandlerError> {
+        if ctx.wire != WireVersion::V1 {
+            return Err(HandlerError::InvalidRequest(format!(
+                "{SEND_STREAMING_MESSAGE} needs a2a_version \"1.0\"; use message/send"
+            )));
+        }
+        // A stream is per connection. The baked fallback notifier fans out to
+        // every socket client, so it must never carry this caller's frames.
+        if ctx.notifier.is_none() {
+            return Err(HandlerError::UnsupportedCapability(format!(
+                "{SEND_STREAMING_MESSAGE} needs a connection that carries frames \
+                 (the unix socket); this transport does not"
+            )));
+        }
+        let mut p = params.ok_or_else(|| HandlerError::InvalidParams("missing params".into()))?;
+        normalize_message(&mut p);
+        let request_id = ctx.request_id.clone().unwrap_or(Value::Null);
+        let task = self.inner.run_turn(p, ctx, Some(request_id)).await?;
+        Ok(self.terminal(&task))
+    }
+}
+
+#[cfg(test)]
+#[path = "stream_v1_tests.rs"]
+mod tests;

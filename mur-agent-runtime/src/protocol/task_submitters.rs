@@ -20,7 +20,11 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 
 /// Methods that start a turn under a caller-supplied `task_id`.
-pub const SUBMIT_METHODS: &[&str] = &["message/send", "channel/delegate"];
+pub const SUBMIT_METHODS: &[&str] = &[
+    "message/send",
+    crate::protocol::methods::stream_v1::SEND_STREAMING_MESSAGE,
+    "channel/delegate",
+];
 
 /// Owner methods a task's submitter may call on that task.
 pub const SUBMITTER_METHODS: &[&str] = &["tasks/get", "tasks/cancel"];

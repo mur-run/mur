@@ -38,6 +38,10 @@ pub struct RequestContext {
     /// [`Dispatcher::dispatch`]. Handlers use it to pick the response shape;
     /// `Legacy` for anything built outside `dispatch`.
     pub wire: WireVersion,
+    /// The JSON-RPC `id` of the request being handled, set by
+    /// [`Dispatcher::dispatch`]. A streaming handler repeats it on every
+    /// event it sends (A2A v1 spec 9.4.2).
+    pub request_id: Option<Value>,
 }
 
 impl RequestContext {
@@ -56,6 +60,7 @@ impl RequestContext {
             owner: false,
             peer_agent: None,
             wire: WireVersion::Legacy,
+            request_id: None,
         }
     }
 
@@ -443,6 +448,7 @@ impl Dispatcher {
         // in its shape.
         let ctx = &RequestContext {
             wire,
+            request_id: req.id.clone(),
             ..ctx.clone()
         };
         let mut params = req.params;

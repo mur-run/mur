@@ -180,6 +180,16 @@ pub(super) fn build_dispatcher(
                 .with_sessions(sessions.clone()),
         ),
     );
+    // A2A v1 streaming (decision A1): the same turn as `message/send`, framed
+    // as `StreamResponse` events, for callers that declare `1.0` only.
+    d.register(
+        crate::protocol::methods::stream_v1::SEND_STREAMING_MESSAGE,
+        Box::new(
+            crate::protocol::methods::stream_v1::SendStreamingMessageHandler::new(
+                MessageSendHandler::new(runner.clone()).with_sessions(sessions.clone()),
+            ),
+        ),
+    );
     d.register(
         "channel/delegate",
         Box::new(
