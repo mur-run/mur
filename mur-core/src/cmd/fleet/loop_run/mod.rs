@@ -647,6 +647,8 @@ mod pause_tests;
 #[cfg(all(test, unix))]
 mod plan_cancel_tests;
 #[cfg(test)]
+mod planning_halt_tests;
+#[cfg(test)]
 mod stop_tests;
 #[cfg(test)]
 mod synth_head_tests;
