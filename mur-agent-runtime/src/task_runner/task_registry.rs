@@ -1,0 +1,162 @@
+//! In-memory record of recent tasks, keyed by task id.
+//!
+//! Each entry holds what an A2A v1 `Task` needs beyond its id: the current
+//! state, the `contextId` the task belongs to, and when the state last
+//! changed. `tasks/get` reads the state; the v1 output layer reads the whole
+//! record. Like the state map it replaces, this is in memory only and lost on
+//! restart, and the oldest entries are evicted past `MAX_REGISTRY_ENTRIES`.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::Mutex;
+
+use chrono::{DateTime, Utc};
+use mur_common::a2a::TaskState;
+
+use super::MAX_REGISTRY_ENTRIES;
+
+/// One task as the registry knows it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TaskRecord {
+    pub state: TaskState,
+    /// The conversation this task belongs to: the caller's `context.task_id`
+    /// when it sent one, otherwise the task's own id.
+    pub context_id: String,
+    /// When `state` last changed.
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct TaskRegistry {
+    inner: Mutex<Entries>,
+}
+
+#[derive(Debug, Default)]
+struct Entries {
+    by_id: HashMap<String, TaskRecord>,
+    /// Insertion order, oldest first, for eviction.
+    order: VecDeque<String>,
+}
+
+impl TaskRegistry {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Entries> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Record a task entering `state` at the start of a turn. `context_task_id`
+    /// is the caller's `context.task_id`, if it sent one.
+    pub(crate) fn begin(&self, id: &str, context_task_id: Option<&str>, state: TaskState) {
+        let context_id = context_task_id.unwrap_or(id).to_string();
+        self.put(id, state, Some(context_id), Utc::now());
+    }
+
+    /// Move a task to `state`. A task the registry no longer holds (evicted,
+    /// or never begun) is recorded afresh with its own id as `context_id`.
+    pub(crate) fn transition(&self, id: &str, state: TaskState) {
+        self.put(id, state, None, Utc::now());
+    }
+
+    fn put(&self, id: &str, state: TaskState, context_id: Option<String>, now: DateTime<Utc>) {
+        let mut e = self.lock();
+        if let Some(rec) = e.by_id.get_mut(id) {
+            rec.state = state;
+            rec.updated_at = now;
+            if let Some(c) = context_id {
+                rec.context_id = c;
+            }
+            return;
+        }
+        // Evict before inserting so the map never exceeds the cap.
+        while e.by_id.len() >= MAX_REGISTRY_ENTRIES {
+            match e.order.pop_front() {
+                Some(oldest) => {
+                    e.by_id.remove(&oldest);
+                }
+                None => break,
+            }
+        }
+        e.order.push_back(id.to_string());
+        let context_id = context_id.unwrap_or_else(|| id.to_string());
+        e.by_id.insert(
+            id.to_string(),
+            TaskRecord {
+                state,
+                context_id,
+                updated_at: now,
+            },
+        );
+    }
+
+    pub(crate) fn get(&self, id: &str) -> Option<TaskRecord> {
+        self.lock().by_id.get(id).cloned()
+    }
+
+    /// Whether any task is still `Working` (the shutdown idle check).
+    pub(crate) fn any_working(&self) -> bool {
+        self.lock()
+            .by_id
+            .values()
+            .any(|r| matches!(r.state, TaskState::Working))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn context_id_is_the_callers_context_task_id_when_sent() {
+        let r = TaskRegistry::default();
+        r.begin("t1", Some("conv-7"), TaskState::Working);
+        assert_eq!(r.get("t1").unwrap().context_id, "conv-7");
+    }
+
+    #[test]
+    fn context_id_falls_back_to_the_tasks_own_id() {
+        let r = TaskRegistry::default();
+        r.begin("t1", None, TaskState::Working);
+        assert_eq!(r.get("t1").unwrap().context_id, "t1");
+    }
+
+    #[test]
+    fn a_transition_changes_state_bumps_updated_at_and_keeps_context_id() {
+        let r = TaskRegistry::default();
+        let t0 = Utc::now() - chrono::Duration::seconds(10);
+        r.put("t1", TaskState::Working, Some("conv-7".into()), t0);
+        r.transition("t1", TaskState::Completed);
+        let rec = r.get("t1").unwrap();
+        assert_eq!(rec.state, TaskState::Completed);
+        assert!(rec.updated_at > t0, "updated_at moves on a transition");
+        assert_eq!(rec.context_id, "conv-7", "a transition keeps the context");
+    }
+
+    #[test]
+    fn a_transition_on_an_unknown_task_records_it_with_its_own_context() {
+        let r = TaskRegistry::default();
+        r.transition("gone", TaskState::Cancelled);
+        let rec = r.get("gone").unwrap();
+        assert_eq!(rec.state, TaskState::Cancelled);
+        assert_eq!(rec.context_id, "gone");
+    }
+
+    #[test]
+    fn any_working_tracks_live_tasks_only() {
+        let r = TaskRegistry::default();
+        assert!(!r.any_working());
+        r.begin("t1", None, TaskState::Working);
+        assert!(r.any_working());
+        r.transition("t1", TaskState::Failed);
+        assert!(!r.any_working(), "a finished task is not working");
+    }
+
+    #[test]
+    fn evicts_the_oldest_past_the_cap() {
+        let r = TaskRegistry::default();
+        for i in 0..=MAX_REGISTRY_ENTRIES {
+            r.begin(&format!("t{i}"), None, TaskState::Working);
+        }
+        assert!(r.get("t0").is_none(), "oldest evicted past the cap");
+        assert!(r.get(&format!("t{MAX_REGISTRY_ENTRIES}")).is_some());
+        assert_eq!(r.lock().by_id.len(), MAX_REGISTRY_ENTRIES);
+        assert_eq!(r.lock().order.len(), MAX_REGISTRY_ENTRIES);
+    }
+}

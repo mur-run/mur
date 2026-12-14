@@ -53,8 +53,7 @@ impl TaskRunner {
     pub fn with_backend(backend: RunnerBackend) -> Self {
         Self {
             backend,
-            registry: Arc::new(Mutex::new(HashMap::new())),
-            registry_keys: Arc::new(Mutex::new(VecDeque::new())),
+            registry: Arc::new(task_registry::TaskRegistry::default()),
             cancel_signals: Arc::new(Mutex::new(HashMap::new())),
             telemetry: None,
             telemetry_provider: None,
@@ -140,9 +139,7 @@ impl TaskRunner {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
             {
-                let reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
-                let working = reg.values().any(|s| matches!(s, TaskState::Working));
-                if !working {
+                if !self.registry.any_working() {
                     return true;
                 }
             }
