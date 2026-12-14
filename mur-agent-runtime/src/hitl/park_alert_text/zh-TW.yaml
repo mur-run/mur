@@ -1,0 +1,6 @@
+# Wording of the inbox entry for a timeout-parked approval (#2770).
+# Placeholders: see en-US.yaml.
+body: |-
+  審批還在等你：{first}{more}。逾時沒有回覆，所以先暫停等待，沒有拒絕。
+  回到對話回答，或執行：{cmd}
+more: "（另有 {n} 個）"

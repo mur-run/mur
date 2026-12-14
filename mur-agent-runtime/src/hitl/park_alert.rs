@@ -79,27 +79,57 @@ impl ParkAlert {
     }
 }
 
+/// Fallback locale; its text file must always be embedded.
+const FALLBACK_LOCALE: &str = "en-US";
+
+/// Every embedded wording, as `(locale, raw yaml)`.
+const TEXTS: &[(&str, &str)] = &[
+    ("en-US", include_str!("park_alert_text/en-US.yaml")),
+    ("zh-TW", include_str!("park_alert_text/zh-TW.yaml")),
+];
+
+/// One locale's wording; placeholders are documented in `en-US.yaml`.
+#[derive(Debug, serde::Deserialize)]
+struct Text {
+    body: String,
+    more: String,
+}
+
+/// Pick the embedded wording for `locale`: exact match, then the same
+/// language, then [`FALLBACK_LOCALE`] — the same chain as
+/// `mur_common::companion::voice_template::resolve_locale`.
+fn text_for(locale: &str) -> Text {
+    let lang = |l: &str| {
+        l.split(['-', '_'])
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+    };
+    let want = lang(locale);
+    let raw = TEXTS
+        .iter()
+        .find(|(l, _)| l.eq_ignore_ascii_case(locale))
+        .or_else(|| TEXTS.iter().find(|(l, _)| lang(l) == want))
+        .or_else(|| TEXTS.iter().find(|(l, _)| *l == FALLBACK_LOCALE))
+        .map(|(_, raw)| *raw)
+        .unwrap_or_default();
+    // Embedded and covered by `every_embedded_text_parses`; never fails at runtime.
+    serde_yaml_ng::from_str(raw).expect("embedded park alert text is valid")
+}
+
 /// The notification text. Names the first call, counts the rest, and gives
 /// the command that lists them from any terminal.
 pub fn body(locale: &str, agent: &str, first: &str, more: usize) -> String {
-    let zh = locale.to_ascii_lowercase().starts_with("zh");
-    let more = match (more, zh) {
-        (0, _) => String::new(),
-        (n, true) => format!("（另有 {n} 個）"),
-        (n, false) => format!(" (+{n} more)"),
+    let t = text_for(locale);
+    let more = match more {
+        0 => String::new(),
+        n => t.more.replace("{n}", &n.to_string()),
     };
-    let cmd = mur_common::hitl::pending_command(agent);
-    if zh {
-        format!(
-            "審批還在等你：{first}{more}。逾時沒有回覆，所以先暫停等待，沒有拒絕。\n\
-             回到對話回答，或執行：{cmd}"
-        )
-    } else {
-        format!(
-            "Approval still waiting: {first}{more}. Nobody answered in time, so it is \
-             parked, not denied.\nAnswer in chat, or run: {cmd}"
-        )
-    }
+    // `{first}` last: the label is caller data and must not be re-expanded.
+    t.body
+        .replace("{more}", &more)
+        .replace("{cmd}", &mur_common::hitl::pending_command(agent))
+        .replace("{first}", first)
 }
 
 #[cfg(test)]
@@ -120,6 +150,32 @@ mod tests {
         let b = body("zh-TW", "mur", "bash: ls", 1);
         assert!(b.contains("另有 1 個"), "{b}");
         assert!(b.contains("mur agent hitl mur pending"), "{b}");
+    }
+
+    #[test]
+    fn locale_falls_back_by_language_then_to_english() {
+        assert!(body("zh-CN", "mur", "x", 0).starts_with("審批"));
+        assert!(body("zh_TW", "mur", "x", 0).starts_with("審批"));
+        assert!(body("fr-FR", "mur", "x", 0).starts_with("Approval"));
+        assert!(body("", "mur", "x", 0).starts_with("Approval"));
+    }
+
+    #[test]
+    fn every_embedded_text_parses_with_all_placeholders() {
+        assert!(TEXTS.iter().any(|(l, _)| *l == FALLBACK_LOCALE));
+        for (locale, raw) in TEXTS {
+            let t: Text = serde_yaml_ng::from_str(raw).unwrap_or_else(|e| panic!("{locale}: {e}"));
+            for p in ["{first}", "{more}", "{cmd}"] {
+                assert!(t.body.contains(p), "{locale} body lacks {p}");
+            }
+            assert!(t.more.contains("{n}"), "{locale} more lacks {{n}}");
+        }
+    }
+
+    #[test]
+    fn a_label_is_not_expanded_as_a_placeholder() {
+        let b = body("en-US", "mur", "echo {cmd}", 0);
+        assert!(b.contains("echo {cmd}"), "{b}");
     }
 
     #[test]
