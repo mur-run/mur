@@ -169,6 +169,32 @@ fn a_request_written_after_the_sweep_listed_is_never_removed() {
     assert!(control::is_cancel_for(h, "dev", "job-new"));
 }
 
+/// P1-2, sweep order: a job enqueued and canceled after the sweep read the
+/// jobs is absent from that snapshot, so it looks nonexistent. Its request
+/// survives only because the requests were listed before the jobs; a sweep
+/// that re-lists the requests at removal time would delete it.
+#[test]
+fn a_request_for_a_job_enqueued_after_the_jobs_snapshot_survives_the_sweep() {
+    let tmp = home();
+    let h = tmp.path();
+    control::request_cancel(h, "dev", "job-long-gone").unwrap();
+    let mut late = None;
+    sweep_settled_with(h, "dev", || {
+        let job = jobs::enqueue_job(h, "dev", "late", "cli").unwrap();
+        control::request_cancel(h, "dev", &job.id).unwrap();
+        late = Some(job.id);
+    });
+    let late = late.expect("seam ran");
+    assert!(
+        control::is_cancel_for(h, "dev", &late),
+        "request for the late job kept"
+    );
+    assert!(
+        !control::is_cancel_for(h, "dev", "job-long-gone"),
+        "moot request swept"
+    );
+}
+
 /// P1-3: a paused job with a cancel request and another job queued. The
 /// claim neither ends the paused job nor drops its request.
 #[test]

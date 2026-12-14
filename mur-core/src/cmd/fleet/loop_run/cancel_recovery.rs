@@ -210,11 +210,19 @@ fn settle(mur_home: &Path, name: &str, job: &Job) {
 /// terminal or does not exist. A request for a job that is queued, running,
 /// paused or blocked is never removed here.
 pub(super) fn sweep_settled(mur_home: &Path, name: &str) {
+    sweep_settled_with(mur_home, name, || {});
+}
+
+/// [`sweep_settled`] with a seam that runs after the jobs listing and before
+/// any removal: the window in which a job enqueued and canceled is missing
+/// from the snapshot, so its request must be protected by not being listed.
+fn sweep_settled_with(mur_home: &Path, name: &str, after_jobs_listed: impl FnOnce()) {
     let swept = control::cancel_requests(mur_home, name).and_then(|listed| {
         if listed.is_empty() {
             return Ok(0);
         }
         let jobs = jobs::list_jobs_raw(mur_home, name)?;
+        after_jobs_listed();
         control::clear_listed_cancels(mur_home, name, &listed, |id| {
             jobs.iter()
                 .find(|j| j.id == id)
