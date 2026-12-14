@@ -38,6 +38,10 @@ pub enum Situation {
     /// questions the picker exists to answer (say something? say what?) were
     /// already answered by the person who wrote the schedule.
     Scheduled,
+    /// #2770: an attended approval nobody answered in time was parked, not
+    /// denied. Like `Scheduled`, never picked by the hourly picker and never
+    /// routed through the outbox: it is the user's own task waiting on them.
+    ApprovalWaiting,
 }
 
 #[cfg(test)]

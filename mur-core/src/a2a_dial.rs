@@ -316,10 +316,12 @@ pub enum StepEvent {
     EgressDenied(mur_common::egress_event::EgressDenied),
     /// #2770: approvals of this turn nobody answered in time were parked, not
     /// denied. `timeout_ms` is their new wait, counted from receipt.
+    /// `reason` says why; a runtime that sends none reads `Unknown`.
     ApprovalExtended {
         task_id: String,
         hitl_ids: Vec<String>,
         timeout_ms: u64,
+        reason: ParkReason,
     },
 }
 
@@ -334,6 +336,7 @@ pub fn parse_approval_extended(p: &Value) -> Option<StepEvent> {
             .filter_map(|v| v.as_str().map(str::to_string))
             .collect(),
         timeout_ms: p.get("timeout_ms")?.as_u64()?,
+        reason: ParkReason::from_wire(p.get("reason").and_then(Value::as_str)),
     })
 }
 
@@ -767,6 +770,8 @@ fn dial_ephemeral(
 
 mod deadline;
 pub use deadline::dial_method_until;
+mod park_reason;
+pub use park_reason::ParkReason;
 
 #[cfg(test)]
 mod tests;

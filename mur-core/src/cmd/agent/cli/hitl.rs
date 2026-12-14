@@ -211,7 +211,17 @@ pub(super) fn expire_stale_hitl(app: &mut App) -> bool {
 /// ordinary timeout. Move the on-screen request's and any queued one's
 /// `deadline` to now + `timeout_ms`, so neither the countdown nor
 /// [`expire_stale_hitl`] calls them auto-denied while they still wait.
-pub(super) fn extend_hitl(app: &mut App, hitl_ids: &[String], timeout_ms: u64) {
+///
+/// `reason` picks the line shown: nobody answered, the turn was moved to the
+/// background (#2712), or — from a runtime that does not say — neither is
+/// claimed. Posts no desktop notification — the runtime's
+/// companion inbox entry is the one announcement (review of #2838).
+pub(super) fn extend_hitl(
+    app: &mut App,
+    hitl_ids: &[String],
+    timeout_ms: u64,
+    reason: crate::a2a_dial::ParkReason,
+) {
     let deadline = StdInstant::now() + std::time::Duration::from_millis(timeout_ms);
     let mut moved = false;
     let shown = app.hitl.iter_mut();
@@ -232,23 +242,28 @@ pub(super) fn extend_hitl(app: &mut App, hitl_ids: &[String], timeout_ms: u64) {
         if let Some(sid) = req.step_id.clone() {
             app.mark_card_awaiting(&sid);
         }
+        moved = true;
         if app.hitl.is_none() {
             app.hitl = Some(req);
             app.hitl_selected = 0;
         } else {
             app.hitl_queue.push_front((task_id, req));
         }
-        moved = true;
     }
-    if moved {
-        app.push_system_sev(
-            "approval still waiting — nobody answered in time, so it is parked \
-             instead of denied"
-                .to_string(),
-            app::Severity::Info,
-        );
-        app.needs_full_redraw = true;
+    if !moved {
+        return;
     }
+    use crate::a2a_dial::ParkReason;
+    let why = match reason {
+        ParkReason::Timeout => " — nobody answered in time,",
+        ParkReason::Background => " — the turn is in the background,",
+        ParkReason::Unknown => ",",
+    };
+    app.push_system_sev(
+        format!("approval still waiting{why} so it is parked instead of denied"),
+        app::Severity::Info,
+    );
+    app.needs_full_redraw = true;
 }
 
 /// The slot emptied (decision, timeout, or auto-approval): show the next

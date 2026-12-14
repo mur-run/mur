@@ -62,6 +62,12 @@ pub enum HitlMode {
     Deny,
 }
 
+/// The command that lists `agent`'s approvals still waiting for a human.
+/// One spelling for every message that points at it (#2770).
+pub fn pending_command(agent: &str) -> String {
+    format!("mur agent hitl {agent} pending")
+}
+
 /// Default gate mode for a tier. Read runs unattended; everything mutating asks.
 /// A channel policy floor (future) may tighten Ask→Deny but never loosen.
 pub fn default_mode(tier: RiskTier) -> HitlMode {

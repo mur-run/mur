@@ -339,11 +339,15 @@ fn dispatch_stream(app: &mut App, msg: StreamMsg, tx: &mpsc::Sender<StreamMsg>) 
             step_id, tokens, ..
         } => app.update_step_tokens(&step_id, tokens),
         StreamMsg::EgressDenied(ev) => on_egress_denied(app, ev),
+        // No desktop notification here: the runtime's inbox entry is the one
+        // announcement of a timeout park (the Hub raises it), so a second one
+        // from the CLI would double it (review of #2838).
         StreamMsg::ApprovalExtended {
             hitl_ids,
             timeout_ms,
+            reason,
             ..
-        } => super::hitl::extend_hitl(app, &hitl_ids, timeout_ms),
+        } => super::hitl::extend_hitl(app, &hitl_ids, timeout_ms, reason),
         StreamMsg::ReviewReq(req) => review::on_request(app, req),
         StreamMsg::ReviewFinished(outcome) => review::on_finished(app, outcome),
         StreamMsg::ReviewCancelFailed(e) => review::keys::on_cancel_failed(app, &e),

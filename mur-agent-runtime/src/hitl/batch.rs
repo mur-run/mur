@@ -341,7 +341,8 @@ impl BatchGate<'_> {
             tokio::pin!(moved);
             moved.as_mut().enable();
             if watch.is_background(self.task_id) {
-                self.escalate(watch, wait, rest).await;
+                self.escalate(watch, wait, rest, Escalation::Background)
+                    .await;
                 continue;
             }
             tokio::select! {
@@ -351,7 +352,7 @@ impl BatchGate<'_> {
                     Err(_) => match rx.try_recv() {
                         Ok(d) => return Ok(Ok(d)),
                         // #2770: nobody answered in time — park, keep waiting.
-                        Err(_) => self.escalate(watch, wait, rest).await,
+                        Err(_) => self.escalate(watch, wait, rest, Escalation::TimedOut).await,
                     },
                     answered => return answered,
                 },
@@ -368,6 +369,7 @@ impl BatchGate<'_> {
         watch: &super::parked::Parking,
         wait: &mut Wait<'_>,
         rest: &[(String, PendingCall)],
+        why: Escalation,
     ) {
         wait.escalated = true;
         let park = watch.park_max();
@@ -375,16 +377,47 @@ impl BatchGate<'_> {
         // Only calls nobody has answered yet: an answer takes the sender out
         // of `approvals` (under this lock) before it sends, so a later call
         // answered out of order is gone from the map and must not be listed
-        // in `hitl/pending`, where it could never be answered again.
+        // in `hitl/pending`, where it could never be answered again. The
+        // check, the parking and the announcement happen under ONE hold of
+        // the lock: released in between, an answer could land after the
+        // check and the call would be listed or announced though already
+        // settled (review of #2838).
         let waiting: Vec<&(String, PendingCall)> = {
             let pa = self.approvals.lock().await;
-            rest.iter().filter(|(id, _)| pa.contains_key(id)).collect()
+            let waiting: Vec<_> = rest
+                .iter()
+                .filter(|(id, _)| pa.contains_key(id))
+                .inspect(|(id, call)| self.park_call(watch, id, call, park))
+                .collect();
+            // #2770: a timeout means whoever was at the terminal walked away;
+            // reach them outside it. A move to the background (#2712) was the
+            // user's own act and already announces its waiting calls.
+            // Announced before the stream notice below, which can block on a
+            // full channel nobody is reading. The write is one small inbox
+            // file and never awaits, so holding the lock across it is brief.
+            if why == Escalation::TimedOut
+                && !waiting.is_empty()
+                && let Some(alert) = watch.alert()
+            {
+                #[cfg(test)]
+                watch.before_announce();
+                let labels: Vec<String> = waiting
+                    .iter()
+                    .map(|(_, c)| {
+                        mur_common::hitl::label::decision_label(&c.tool_name, &c.tool_input)
+                    })
+                    .collect();
+                let calls: Vec<_> = labels
+                    .iter()
+                    .map(|l| super::park_alert::Waiting { label: l })
+                    .collect();
+                alert.announce(wait.batch_id, &calls);
+            }
+            drop(pa);
+            waiting
         };
         if waiting.is_empty() {
             return;
-        }
-        for (id, call) in &waiting {
-            self.park_call(watch, id, call, park);
         }
         // The prompt already went out with the ordinary `timeout_ms`; a
         // client counting down to it would show these calls as expired while
@@ -399,9 +432,35 @@ impl BatchGate<'_> {
                     "task_id": self.task_id,
                     "hitl_ids": waiting.iter().map(|(id, _)| id).collect::<Vec<_>>(),
                     "timeout_ms": park.as_millis() as u64,
+                    "reason": why.wire(),
                 }
             }))
             .await;
+    }
+}
+
+/// Why a wait was turned into a parked one.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Escalation {
+    /// The turn was moved to the background (#2712).
+    Background,
+    /// Nobody answered within the ordinary timeout (#2770).
+    TimedOut,
+}
+
+/// `reason` of an [`APPROVAL_EXTENDED_METHOD`] notice: the ordinary timeout ran out.
+pub const EXTENDED_REASON_TIMEOUT: &str = "timeout";
+/// `reason` of an [`APPROVAL_EXTENDED_METHOD`] notice: the turn was moved to the background.
+pub const EXTENDED_REASON_BACKGROUND: &str = "background";
+
+impl Escalation {
+    /// The `reason` the notice carries, so a client can tell a user's own
+    /// move to the background from nobody answering (review of #2838).
+    fn wire(self) -> &'static str {
+        match self {
+            Self::Background => EXTENDED_REASON_BACKGROUND,
+            Self::TimedOut => EXTENDED_REASON_TIMEOUT,
+        }
     }
 }
 

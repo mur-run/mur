@@ -63,8 +63,8 @@ pub(super) fn lines(lock: &LockFile, pid_alive: bool, waiting: Option<usize>) ->
         match waiting {
             Some(0) => {}
             Some(n) => out.push(format!(
-                "       {n} call(s) waiting for a human — `mur agent hitl {} pending`",
-                lock.name
+                "       {n} call(s) waiting for a human — `{}`",
+                mur_common::hitl::pending_command(&lock.name)
             )),
             None => out.push(
                 "       waiting calls: unknown (the agent did not answer `hitl/pending`)".into(),

@@ -8,9 +8,9 @@ use super::batch::{APPROVAL_EXTENDED_METHOD, BatchGate, PendingCall, ReviewerTri
 use super::parked::{BACKGROUND_PARK_MAX, Parking};
 use super::{HitlApprovals, HitlDecision};
 
-const TIMEOUT: Duration = Duration::from_secs(300);
+pub(super) const TIMEOUT: Duration = Duration::from_secs(300);
 
-fn call(id: &str) -> PendingCall {
+pub(super) fn call(id: &str) -> PendingCall {
     PendingCall {
         call_id: id.into(),
         step_id: format!("step-{id}"),
@@ -25,7 +25,7 @@ fn call(id: &str) -> PendingCall {
     }
 }
 
-fn gate<'a>(
+pub(super) fn gate<'a>(
     approvals: &'a HitlApprovals,
     tx: &'a tokio::sync::mpsc::Sender<serde_json::Value>,
     watch: Option<&'a Parking>,
@@ -63,7 +63,9 @@ async fn respond(approvals: &HitlApprovals, hitl_id: &str, allow: bool) -> bool 
 }
 
 /// The hitl_ids of the one approval request the gate sent, in call order.
-async fn request_ids(rx: &mut tokio::sync::mpsc::Receiver<serde_json::Value>) -> Vec<String> {
+pub(super) async fn request_ids(
+    rx: &mut tokio::sync::mpsc::Receiver<serde_json::Value>,
+) -> Vec<String> {
     let n = rx.recv().await.expect("approval request");
     n["params"]["calls"]
         .as_array()
@@ -73,7 +75,7 @@ async fn request_ids(rx: &mut tokio::sync::mpsc::Receiver<serde_json::Value>) ->
         .collect()
 }
 
-fn listed(p: &Parking) -> Vec<String> {
+pub(super) fn listed(p: &Parking) -> Vec<String> {
     p.list().into_iter().map(|c| c.hitl_id).collect()
 }
 
@@ -101,6 +103,10 @@ async fn unanswered_attended_call_parks_then_approve_allows() {
     assert_eq!(
         ext["params"]["timeout_ms"],
         BACKGROUND_PARK_MAX.as_millis() as u64
+    );
+    assert_eq!(
+        ext["params"]["reason"],
+        super::batch::EXTENDED_REASON_TIMEOUT
     );
     assert_eq!(listed(&parking), ids);
 
@@ -312,4 +318,193 @@ async fn approve_while_the_notifier_is_full_settles_once() {
 #[tokio::test(start_paused = true)]
 async fn deny_while_the_notifier_is_full_settles_once() {
     answer_while_the_notifier_is_full(false).await;
+}
+
+pub(super) fn alerting(dir: &std::path::Path) -> (Parking, std::path::PathBuf) {
+    let parking = Parking::default();
+    let inbox = dir.join("companion/inbox");
+    parking.set_alert(super::park_alert::ParkAlert {
+        inbox_dir: inbox.clone(),
+        agent: "mur".into(),
+        locale: "en-US".into(),
+    });
+    (parking, inbox)
+}
+
+pub(super) fn inbox_entries(inbox: &std::path::Path) -> Vec<String> {
+    std::fs::read_dir(inbox)
+        .map(|d| {
+            d.filter_map(|e| std::fs::read_to_string(e.ok()?.path()).ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Slice 2: a batch parked at the ordinary timeout is announced once in the
+/// inbox, naming the first call and counting the rest.
+#[tokio::test(start_paused = true)]
+async fn timeout_park_writes_one_inbox_entry_per_batch() {
+    let dir = tempfile::tempdir().unwrap();
+    let (parking, inbox) = alerting(dir.path());
+    let approvals: HitlApprovals = Default::default();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let g = gate(&approvals, &tx, Some(&parking));
+
+    let ask = g.ask(vec![call("a"), call("b")]);
+    tokio::pin!(ask);
+    let ids = tokio::select! { _ = &mut ask => unreachable!(), ids = request_ids(&mut rx) => ids };
+    assert!(
+        inbox_entries(&inbox).is_empty(),
+        "announced before the timeout"
+    );
+    tokio::select! { _ = &mut ask => panic!("denied at timeout"), n = rx.recv() => { n.unwrap(); } };
+
+    let entries = inbox_entries(&inbox);
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    assert!(entries[0].contains("situation: approval_waiting"));
+    assert!(entries[0].contains("(+1 more)"), "{}", entries[0]);
+    assert!(entries[0].contains("mur agent hitl mur pending"));
+
+    for id in &ids {
+        assert!(respond(&approvals, id, true).await);
+    }
+    ask.await;
+    assert_eq!(inbox_entries(&inbox).len(), 1, "answering wrote another");
+}
+
+/// A move to the background parks too, but the user did that themselves and
+/// #2712 already tells them — no inbox entry.
+#[tokio::test(start_paused = true)]
+async fn background_park_writes_no_inbox_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let (parking, inbox) = alerting(dir.path());
+    let approvals: HitlApprovals = Default::default();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let g = gate(&approvals, &tx, Some(&parking));
+
+    let ask = g.ask(vec![call("a")]);
+    tokio::pin!(ask);
+    let ids = tokio::select! { _ = &mut ask => unreachable!(), ids = request_ids(&mut rx) => ids };
+    parking.note_channel("t");
+    assert_eq!(parking.set_background("t", true), Some(true));
+    let ext = tokio::select! { _ = &mut ask => panic!("returned"), n = rx.recv() => n.unwrap() };
+    assert_eq!(
+        ext["params"]["reason"],
+        super::batch::EXTENDED_REASON_BACKGROUND,
+        "a client must be able to tell this from a timeout"
+    );
+    assert_eq!(listed(&parking), ids);
+    // Well past the ordinary timeout: the wait is already parked, so the
+    // timeout branch never runs and nothing is announced.
+    tokio::time::advance(TIMEOUT * 2).await;
+    assert!(respond(&approvals, &ids[0], true).await);
+    assert!(ask.await["a"].allow);
+    assert!(inbox_entries(&inbox).is_empty());
+}
+
+/// Review of #2838: the inbox entry must not wait behind a stream notifier
+/// nobody is draining, and must list only the calls still unanswered.
+#[tokio::test(start_paused = true)]
+async fn timeout_alert_does_not_wait_on_a_full_notifier() {
+    let dir = tempfile::tempdir().unwrap();
+    let (parking, inbox) = alerting(dir.path());
+    let approvals: HitlApprovals = Default::default();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let g = gate(&approvals, &tx, Some(&parking));
+
+    let ask = g.ask(vec![call("a"), call("b")]);
+    tokio::pin!(ask);
+    let ids = tokio::select! { _ = &mut ask => unreachable!(), ids = request_ids(&mut rx) => ids };
+    assert!(
+        respond(&approvals, &ids[1], false).await,
+        "b answered first"
+    );
+    // Fill the notifier so the extension notice cannot be sent.
+    tx.try_send(serde_json::json!({ "filler": true })).unwrap();
+    tokio::select! {
+        _ = &mut ask => panic!("a denied at timeout"),
+        _ = tokio::time::sleep(TIMEOUT + Duration::from_secs(1)) => {}
+    }
+
+    let entries = inbox_entries(&inbox);
+    assert_eq!(
+        entries.len(),
+        1,
+        "alert blocked behind the notifier: {entries:?}"
+    );
+    assert!(
+        !entries[0].contains("more)"),
+        "answered call counted: {}",
+        entries[0]
+    );
+
+    assert_eq!(rx.recv().await.unwrap()["filler"], true);
+    let ext = tokio::select! { _ = &mut ask => panic!("returned"), n = rx.recv() => n.unwrap() };
+    assert_eq!(ext["method"], APPROVAL_EXTENDED_METHOD);
+    assert!(respond(&approvals, &ids[0], true).await);
+    assert!(ask.await["a"].allow);
+    assert_eq!(inbox_entries(&inbox).len(), 1);
+}
+
+/// Review of #2835: an answer that lands while the timeout path waits for the
+/// approvals lock must win — the call is neither listed in `hitl/pending` nor
+/// named in an extension. The test holds the lock across the deadline, so
+/// the escalation is forced to queue behind the answer every run.
+#[tokio::test(start_paused = true)]
+async fn answer_racing_the_park_is_not_parked() {
+    let approvals: HitlApprovals = Default::default();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let parking = Parking::default();
+    let g = gate(&approvals, &tx, Some(&parking));
+
+    let ask = g.ask(vec![call("a")]);
+    tokio::pin!(ask);
+    let ids = tokio::select! { _ = &mut ask => unreachable!(), ids = request_ids(&mut rx) => ids };
+    let held = approvals.lock().await;
+    // Run the gate past its deadline: it times out and blocks on the lock.
+    tokio::select! {
+        _ = &mut ask => unreachable!("settled without an answer"),
+        () = tokio::time::sleep(TIMEOUT * 2) => {}
+    }
+    assert!(
+        listed(&parking).is_empty(),
+        "nothing parked before the lock"
+    );
+    let mut held = held;
+    let sender = held.remove(&ids[0]).expect("still waiting");
+    assert!(sender.send(answer(true)).is_ok());
+    drop(held);
+
+    let out = ask.await;
+    assert!(out["a"].allow);
+    assert!(!is_timeout(&out["a"]));
+    assert!(
+        listed(&parking).is_empty(),
+        "an answered call is never listed"
+    );
+    assert!(rx.try_recv().is_err(), "no extension for an answered call");
+}
+
+/// Review of #2835: an answer already waiting when the gate first looks
+/// after its deadline settles the call with no extension at all. Time is
+/// moved past the deadline before the gate is polled again, so this holds
+/// on every run rather than "at most one".
+#[tokio::test(start_paused = true)]
+async fn answer_waiting_at_the_deadline_never_escalates() {
+    let approvals: HitlApprovals = Default::default();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let parking = Parking::default();
+    let g = gate(&approvals, &tx, Some(&parking));
+
+    let ask = g.ask(vec![call("a")]);
+    tokio::pin!(ask);
+    let ids = tokio::select! { _ = &mut ask => unreachable!(), ids = request_ids(&mut rx) => ids };
+    tokio::time::advance(TIMEOUT * 2).await;
+    assert!(respond(&approvals, &ids[0], false).await, "answer lost");
+
+    let out = ask.await;
+    assert!(!out["a"].allow);
+    assert!(!is_timeout(&out["a"]), "an answer is not a timeout");
+    assert!(listed(&parking).is_empty());
+    assert!(rx.try_recv().is_err(), "no extension once answered");
 }
