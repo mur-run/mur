@@ -21,10 +21,13 @@ use super::run::build_fleet_procedure;
 use super::store;
 use crate::executor::delegation::cwd::{RunCwd, routing_note};
 
+mod cancel;
+mod cancel_recovery;
 pub(crate) mod checkpoint;
 mod clock;
 mod guarded;
 mod guarded_steps;
+pub(crate) mod job_events;
 mod meter;
 mod observer;
 mod pause;
@@ -331,7 +334,16 @@ fn iteration_goal(
     fleet_name: &str,
     standing_goal: &str,
 ) -> Result<(String, Option<Job>)> {
+    // First, ahead of `next_queued` (whose reconcile could relabel the job
+    // from channel state) and whether or not anything is queued: finish any
+    // job a cancel touched whose outcome never reached its job file, from
+    // the recorded outcome, never from the request alone (PR #2823 review).
+    // An outcome that cannot be saved ends the run here: no claim past it.
+    cancel_recovery::recover(mur_home, fleet_name)?;
     if let Some(mut job) = super::jobs::next_queued(mur_home, fleet_name)? {
+        // Before the claim: drop only requests whose job can no longer run.
+        // A queued, running or paused job's request always survives.
+        cancel_recovery::sweep_settled(mur_home, fleet_name);
         job.status = JobStatus::Running;
         job.started_at = Some(chrono::Utc::now().to_rfc3339());
         super::jobs::save_job(mur_home, fleet_name, &job)?;
@@ -616,6 +628,9 @@ mod blocked_cost_tests;
 mod bounds_tests;
 // Fake agents bind unix sockets; the whole module is unix-only.
 #[cfg(all(test, unix))]
+mod cancel_tests;
+// Fake agents bind unix sockets; the whole module is unix-only.
+#[cfg(all(test, unix))]
 mod budget_stop_tests;
 #[cfg(test)]
 mod commander_queue_tests;
@@ -629,6 +644,11 @@ mod meter_tests;
 mod outcome_tests;
 #[cfg(test)]
 mod pause_tests;
+// Fake router on a unix socket; the whole module is unix-only.
+#[cfg(all(test, unix))]
+mod plan_cancel_tests;
+#[cfg(test)]
+mod planning_halt_tests;
 #[cfg(test)]
 mod stop_tests;
 #[cfg(test)]

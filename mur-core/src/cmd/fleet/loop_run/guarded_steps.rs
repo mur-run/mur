@@ -145,8 +145,9 @@ pub(super) fn settle_iteration_exit(
     exit: JobExit,
     spent: f64,
     progress: &Mutex<RunProgress>,
-) {
+) -> bool {
     let paused = matches!(exit, JobExit::Paused);
+    let mut saved = true;
     if let Some(job) = active_job {
         job.run_id = Some(job_run_id.to_string());
         if let JobExit::Finished(status, error) = exit {
@@ -154,7 +155,15 @@ pub(super) fn settle_iteration_exit(
             job.status = status;
             job.error = Some(error);
         }
-        let _ = super::super::jobs::save_job(mur_home, name, job);
+        // A finished job a cancel touched has its outcome recorded first, so
+        // recovery replays it if this save fails. A paused job stays open.
+        saved = if paused {
+            super::super::jobs::save_job(mur_home, name, job)
+                .inspect_err(|error| tracing::warn!(fleet = %name, job = %job.id, %error, "fleet loop: job outcome not saved"))
+                .is_ok()
+        } else {
+            super::cancel_recovery::save_outcome(mur_home, name, job)
+        };
     }
     let mut g = lock_progress(progress);
     g.spend_usd = spent;
@@ -164,6 +173,7 @@ pub(super) fn settle_iteration_exit(
     } else {
         println!("{}", iteration_summary_line(&g));
     }
+    saved
 }
 
 /// How a halted iteration leaves the loop: the job's exit, what it burned,

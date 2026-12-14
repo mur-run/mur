@@ -202,7 +202,6 @@ pub fn request_cancel(mur_home: &Path, name: &str, job_id: &str) -> Result<()> {
 /// there was none: the CLI's "finished first" path and the loop may both clear
 /// it. Any other error is returned.
 // Called by the loop after the executor returns (wired in a later PR).
-#[allow(dead_code)]
 pub fn clear_cancel(mur_home: &Path, name: &str, job_id: &str) -> Result<bool> {
     if !mur_common::paths::is_single_segment(job_id) {
         return Ok(false);
@@ -210,43 +209,58 @@ pub fn clear_cancel(mur_home: &Path, name: &str, job_id: &str) -> Result<bool> {
     remove_if_present(&canceled_path(mur_home, name, job_id))
 }
 
-/// Remove every cancel request except `keep`'s. Called when the loop claims a
-/// job: any other request names a job that is no longer running.
-///
-/// The one guarantee is that `keep`'s request is never removed. A request for
-/// any other job written while the sweep runs may or may not survive: the
-/// directory is read lazily, so a new file can show up in the listing and be
-/// removed, and a request re-persisted under a name already listed is replaced
-/// by the rename and then removed. Either way it names a job that is not
-/// running, so losing it is harmless. Skips entries that are not
-/// single-segment regular files (an in-flight temp file is named `.tmp…` and
-/// is skipped). Returns how many it removed.
-// Called by the loop's claim-time sweep (wired in a later PR).
-#[allow(dead_code)]
-pub fn clear_stale_cancels(mur_home: &Path, name: &str, keep: Option<&str>) -> Result<usize> {
-    let entries = match std::fs::read_dir(canceled_dir(mur_home, name)) {
-        Ok(e) => e,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-        Err(e) => return Err(e.into()),
-    };
+/// Remove the requests in `listed` for which `moot(id)` holds, and nothing
+/// else. The caller lists the requests FIRST and judges them against state
+/// read after, so a request written after the listing is never touched: it is
+/// not in `listed`. A request re-persisted under a listed name is removed only
+/// if `moot` still says its job cannot run, which a terminal job never
+/// un-says. An id that is not a single path segment is skipped. Returns how
+/// many it removed.
+pub fn clear_listed_cancels(
+    mur_home: &Path,
+    name: &str,
+    listed: &[String],
+    moot: impl Fn(&str) -> bool,
+) -> Result<usize> {
     let mut removed = 0;
-    for entry in entries {
-        let entry = entry?;
-        let file_name = entry.file_name();
-        let Some(id) = file_name.to_str() else {
-            continue;
-        };
-        if !mur_common::paths::is_single_segment(id)
-            || keep == Some(id)
-            || !entry.file_type().is_ok_and(|t| t.is_file())
-        {
+    for id in listed {
+        if !mur_common::paths::is_single_segment(id) || !moot(id) {
             continue;
         }
-        if remove_if_present(&entry.path())? {
+        if remove_if_present(&canceled_path(mur_home, name, id))? {
             removed += 1;
         }
     }
     Ok(removed)
+}
+
+/// The job ids with a cancel request on disk, in no particular order. Same
+/// filter as the sweep: single-segment regular files only.
+pub fn cancel_requests(mur_home: &Path, name: &str) -> Result<Vec<String>> {
+    Ok(request_entries(mur_home, name)?
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect())
+}
+
+fn request_entries(mur_home: &Path, name: &str) -> Result<Vec<(String, PathBuf)>> {
+    let entries = match std::fs::read_dir(canceled_dir(mur_home, name)) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    };
+    let mut out = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let Some(id) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if mur_common::paths::is_single_segment(&id) && entry.file_type().is_ok_and(|t| t.is_file())
+        {
+            out.push((id, entry.path()));
+        }
+    }
+    Ok(out)
 }
 
 /// `remove_file`, with an already-absent file reported as `Ok(false)`.
@@ -258,10 +272,14 @@ fn remove_if_present(path: &Path) -> Result<bool> {
     }
 }
 
-/// Did a cancel for the scoped job ever fire? Set by the signal the first
-/// time it sees the sentinel, and never cleared, so the loop reads one
-/// consistent answer after the executor returns instead of re-reading a file
-/// that may be gone by then.
+/// Did a cancel for the scoped job decide the halt? Set only when Cancel is
+/// the reason at the first halting poll (a cancel outranks a limit or a pause
+/// pending at that same poll): that poll is the one the executor halted on.
+/// Never cleared, so the loop reads one consistent answer after the executor
+/// returns instead of re-reading a file that may be gone by then. A cancel
+/// that lands after a cap or a pause decided never sets it, even once that
+/// halt is lifted: the executor already stopped for the other reason, and the
+/// request is left for the next iteration that claims the job.
 #[derive(Debug, Clone, Default)]
 pub struct CancelLatch(std::sync::Arc<std::sync::atomic::AtomicBool>);
 
@@ -287,10 +305,12 @@ pub struct HaltScope<'a> {
 }
 
 /// Stop, cancel, a limit and a pause, as one signal a DAG run polls. Precedence,
-/// highest first: Stop, Cancel, the inner signal (a limit), Pause. Once a
-/// cancel has been seen the latch stays set and the signal keeps reporting it
-/// even if the sentinel disappears, so the executor's several polls per outcome
-/// cannot disagree.
+/// highest first: Stop, Cancel, the inner signal (a limit), Pause, decided at
+/// the first poll that reports a reason: that is the poll the executor halts
+/// on. After it, Stop still outranks everything, but a Cancel never takes
+/// over a halt a limit or a pause decided. When Cancel decided it, the
+/// latch is set and the signal keeps reporting it even if the sentinel
+/// disappears, so the executor's several polls per outcome cannot disagree.
 pub fn halt_signal(
     mur_home: &Path,
     name: &str,
@@ -303,24 +323,59 @@ pub fn halt_signal(
     let (pausable, inner) = (scope.pausable, scope.inner);
     let latch = CancelLatch::default();
     let seen = latch.clone();
+    // The first reason reported: the one the executor halted on.
+    let decided = std::sync::Mutex::new(None::<HaltReason>);
     let signal: crate::executor::dag::HaltSignal = std::sync::Arc::new(move || {
-        if is_stopped(&home, &name) {
-            return Some(HaltReason::Stop);
+        let mut first = decided.lock().unwrap_or_else(|e| e.into_inner());
+        let fresh = if is_stopped(&home, &name) {
+            Some(HaltReason::Stop)
+        } else if seen.is_set() {
+            Some(HaltReason::Cancel)
+        } else {
+            let other = inner.as_ref().and_then(|i| i()).or_else(|| {
+                (pausable && is_paused(&home, &name, &run_id)).then_some(HaltReason::Pause)
+            });
+            // A cancel outranks a limit or a pause pending at the same poll,
+            // but never takes over a halt one of them already decided, even
+            // after it is lifted: the executor halted on that reason.
+            let may_cancel = first.is_none();
+            if may_cancel
+                && job_id
+                    .as_deref()
+                    .is_some_and(|j| is_cancel_for(&home, &name, j))
+            {
+                seen.set();
+                Some(HaltReason::Cancel)
+            } else {
+                other
+            }
+        };
+        if first.is_none() && fresh.is_some() {
+            *first = fresh.clone();
         }
-        if seen.is_set()
-            || job_id
-                .as_deref()
-                .is_some_and(|j| is_cancel_for(&home, &name, j))
-        {
-            seen.set();
-            return Some(HaltReason::Cancel);
-        }
-        if let Some(r) = inner.as_ref().and_then(|i| i()) {
-            return Some(r);
-        }
-        (pausable && is_paused(&home, &name, &run_id)).then_some(HaltReason::Pause)
+        fresh
     });
     (signal, latch)
+}
+
+/// What the router's planning turn polls once a job is claimed: the
+/// kill-switch, or a cancel naming `job_id`. Built on [`halt_signal`] (no
+/// pause, no inner limit), so Stop still outranks Cancel and the latch says
+/// which one ended the turn: it is set only by a cancel seen while the
+/// kill-switch was not engaged.
+pub fn planning_signal(
+    mur_home: &Path,
+    name: &str,
+    job_id: Option<&str>,
+) -> (crate::executor::dag::StopSignal, CancelLatch) {
+    let scope = HaltScope {
+        run_id: "",
+        job_id,
+        pausable: false,
+        inner: None,
+    };
+    let (halt, latch) = halt_signal(mur_home, name, scope);
+    (std::sync::Arc::new(move || halt().is_some()), latch)
 }
 
 /// `mur fleet stop <name>` — engage the kill-switch (idempotent). `load_fleet`
@@ -543,13 +598,17 @@ mod tests {
         save_dev(home);
         request_cancel(home, "dev", "job-1").unwrap();
         request_cancel(home, "dev", "job-2").unwrap();
-        assert_eq!(clear_stale_cancels(home, "dev", Some("job-2")).unwrap(), 1);
+        let listed = cancel_requests(home, "dev").unwrap();
+        assert_eq!(
+            clear_listed_cancels(home, "dev", &listed, |id| id != "job-2").unwrap(),
+            1
+        );
         assert!(!is_cancel_for(home, "dev", "job-1"));
         assert!(is_cancel_for(home, "dev", "job-2"));
         // No directory yet is not an error.
         let fresh = tempfile::tempdir().unwrap();
         save_dev(fresh.path());
-        assert_eq!(clear_stale_cancels(fresh.path(), "dev", None).unwrap(), 0);
+        assert!(cancel_requests(fresh.path(), "dev").unwrap().is_empty());
     }
 
     #[test]
@@ -562,7 +621,12 @@ mod tests {
         std::fs::write(dir.join(".tmpAbC123"), "in flight").unwrap();
         std::fs::write(dir.join("not.a.segment"), "x").unwrap();
         std::fs::create_dir(dir.join("job-dir")).unwrap();
-        assert_eq!(clear_stale_cancels(home, "dev", None).unwrap(), 1);
+        let listed = cancel_requests(home, "dev").unwrap();
+        assert_eq!(listed, ["job-1"], "only real requests are listed");
+        assert_eq!(
+            clear_listed_cancels(home, "dev", &listed, |_| true).unwrap(),
+            1
+        );
         assert_eq!(
             sentinel_names(home),
             [".tmpAbC123", "job-dir", "not.a.segment"]
@@ -597,17 +661,62 @@ mod tests {
             ..cancel_scope("r1", "job-1", true)
         };
         let (sig, latch) = halt_signal(home, "dev", scope);
-        // Limit outranks pause.
+        // All three pending at the deciding poll: Cancel outranks both.
         write_pause(home, "r1");
-        assert_eq!(sig(), Some(HaltReason::Limit("cap".into())));
-        assert!(!latch.is_set());
-        // Cancel outranks both.
         request_cancel(home, "dev", "job-1").unwrap();
         assert_eq!(sig(), Some(HaltReason::Cancel));
         assert!(latch.is_set());
-        // Stop outranks cancel.
+        // Stop outranks cancel, even after it decided.
         cmd_fleet_stop(home, "dev").unwrap();
         assert_eq!(sig(), Some(HaltReason::Stop));
+    }
+
+    /// The reviewer's race: a limit (or a pause) halted the run first, then a
+    /// cancel landed before the loop read the latch. The halt keeps its own
+    /// reason and the latch stays clear, so the cap's handling is not skipped.
+    #[test]
+    fn a_cancel_after_a_limit_or_pause_decided_does_not_take_the_halt_over() {
+        use crate::executor::dag::HaltReason;
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        save_dev(home);
+        let limit: crate::executor::dag::HaltSignal =
+            std::sync::Arc::new(|| Some(HaltReason::Limit("cap".into())));
+        let scope = HaltScope {
+            inner: Some(limit),
+            ..cancel_scope("r1", "job-1", true)
+        };
+        let (sig, latch) = halt_signal(home, "dev", scope);
+        assert_eq!(sig(), Some(HaltReason::Limit("cap".into())));
+        request_cancel(home, "dev", "job-1").unwrap();
+        assert_eq!(sig(), Some(HaltReason::Limit("cap".into())));
+        assert!(!latch.is_set(), "the cap decided this halt");
+        assert!(is_cancel_for(home, "dev", "job-1"), "the request is kept");
+
+        // A pause decided first: the cancel waits for the resumed iteration.
+        let (sig, latch) = halt_signal(home, "dev", cancel_scope("r2", "job-2", true));
+        write_pause(home, "r2");
+        assert_eq!(sig(), Some(HaltReason::Pause));
+        request_cancel(home, "dev", "job-2").unwrap();
+        assert_eq!(sig(), Some(HaltReason::Pause));
+        assert!(!latch.is_set(), "the pause decided this halt");
+        // A stop still outranks the decided pause.
+        cmd_fleet_stop(home, "dev").unwrap();
+        assert_eq!(sig(), Some(HaltReason::Stop));
+        assert!(!latch.is_set());
+        cmd_fleet_start(home, "dev").unwrap();
+
+        // A decided pause that is then lifted: the executor already halted on
+        // the pause, so a later cancel still does not take the halt over
+        // (PR #2823 second review). The request waits for the next iteration.
+        let (sig, latch) = halt_signal(home, "dev", cancel_scope("r3", "job-3", true));
+        write_pause(home, "r3");
+        assert_eq!(sig(), Some(HaltReason::Pause));
+        std::fs::remove_file(paused_path(home, "dev")).unwrap();
+        request_cancel(home, "dev", "job-3").unwrap();
+        assert_eq!(sig(), None, "the decided pause no longer holds");
+        assert!(!latch.is_set(), "the pause decided this halt");
+        assert!(is_cancel_for(home, "dev", "job-3"), "the request is kept");
     }
 
     #[test]
@@ -651,5 +760,33 @@ mod tests {
         assert!(!latch.is_set());
         let (sig, _) = halt_signal(home, "dev", scope("r1"));
         assert_eq!(sig(), None, "job_id: None can never cancel");
+    }
+
+    /// The planning poll trips on the claimed job's cancel and on the
+    /// kill-switch, never on a pause or another job's cancel; the latch is
+    /// set only when the cancel, not the stop, is what it saw.
+    #[test]
+    fn the_planning_signal_trips_on_its_jobs_cancel_and_on_stop() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        save_dev(home);
+        request_cancel(home, "dev", "job-old").unwrap();
+        write_pause(home, "r1");
+        let (sig, latch) = planning_signal(home, "dev", Some("job-1"));
+        assert!(
+            !sig(),
+            "a pause or another job's cancel does not halt planning"
+        );
+        request_cancel(home, "dev", "job-1").unwrap();
+        assert!(sig());
+        assert!(latch.is_set());
+
+        let (sig, latch) = planning_signal(home, "dev", Some("job-2"));
+        cmd_fleet_stop(home, "dev").unwrap();
+        assert!(sig());
+        assert!(!latch.is_set(), "a stop is not a cancel");
+        let (sig, latch) = planning_signal(home, "dev", None);
+        assert!(sig(), "no job: the kill-switch alone");
+        assert!(!latch.is_set());
     }
 }
