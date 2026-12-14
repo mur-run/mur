@@ -650,6 +650,8 @@ mod plan_cancel_tests;
 #[cfg(test)]
 mod planning_halt_tests;
 #[cfg(test)]
+mod settle_tests;
+#[cfg(test)]
 mod stop_tests;
 #[cfg(test)]
 mod synth_head_tests;

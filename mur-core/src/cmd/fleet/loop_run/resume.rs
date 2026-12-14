@@ -682,7 +682,7 @@ pub(crate) fn end_paused_run(mur_home: &Path, name: &str) -> bool {
             job.status = mur_common::fleet::JobStatus::Canceled;
             job.finished_at = Some(chrono::Utc::now().to_rfc3339());
             job.error = Some("stopped by `mur fleet stop` while paused".to_string());
-            let _ = crate::cmd::fleet::jobs::save_job(mur_home, name, &job);
+            crate::cmd::fleet::jobs::save_job_or_warn(mur_home, name, &job);
         }
         // The loop's record AND the paused iteration's: `mur fleet status`
         // shows the iteration, which otherwise stayed `paused` forever.

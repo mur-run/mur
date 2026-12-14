@@ -158,9 +158,7 @@ pub(super) fn settle_iteration_exit(
         // A finished job a cancel touched has its outcome recorded first, so
         // recovery replays it if this save fails. A paused job stays open.
         saved = if paused {
-            super::super::jobs::save_job(mur_home, name, job)
-                .inspect_err(|error| tracing::warn!(fleet = %name, job = %job.id, %error, "fleet loop: job outcome not saved"))
-                .is_ok()
+            super::super::jobs::save_job_or_warn(mur_home, name, job)
         } else {
             super::cancel_recovery::save_outcome(mur_home, name, job)
         };

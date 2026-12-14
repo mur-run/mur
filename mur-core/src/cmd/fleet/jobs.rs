@@ -10,9 +10,12 @@ use mur_common::fleet::{Job, JobStatus, valid_fleet_name};
 
 use super::store;
 
-/// A `running` job with no live run is a zombie (#10: `019f69d8` sat `running`
-/// for four days). If neither the channel nor anything else ever terminates it,
-/// reconcile it to `failed` this long after `started_at` so it stops lying.
+/// A job left `running` can be a zombie (#10: `019f69d8` sat `running` for four
+/// days). When reconcile reaches the age check (the job is not paused and no
+/// channel terminal status was adopted for it), it marks the job `failed` once
+/// this long has passed since `started_at`. This is an age heuristic: it does
+/// not check whether a run is still alive, so a live run that reaches the age
+/// check past this age is marked too.
 const RUNNING_GRACE_SECS: i64 = 6 * 60 * 60; // 6h
 
 pub(crate) fn jobs_dir(mur_home: &Path, fleet: &str) -> PathBuf {
@@ -40,6 +43,8 @@ pub fn enqueue_job(mur_home: &Path, fleet: &str, text: &str, source: &str) -> Re
     save_job(mur_home, fleet, &job)?;
     Ok(job)
 }
+
+pub(super) use super::save_warn::save_job_or_warn;
 
 /// Atomic write (temp + rename), matching `store::save_fleet`.
 pub fn save_job(mur_home: &Path, fleet: &str, job: &Job) -> Result<()> {
@@ -77,16 +82,20 @@ pub(crate) fn channel_terminal_status(events: &[ChannelEvent]) -> Option<JobStat
 /// is testable without touching the filesystem. Returns `Some((status, reason))`
 /// when the job should be moved to a terminal state, `None` to leave it running.
 ///
-/// Priority:
-///  1. **Channel truth** — if the job's run drove a channel to a terminal
-///     StateChange, adopt it (this is what `mur fleet run` also does, so a job
-///     whose run crashed *after* the channel finished but *before* it stamped
-///     the yaml still ends up correct).
-///  0. **Paused** — a job the fleet's pause checkpoint names is left alone,
-///     ahead of both rules below.
-///  2. **Orphan staleness** — a job still `running` `RUNNING_GRACE_SECS` after
-///     `started_at`, with no terminal channel signal, has no live run: its
-///     process died (the four-day `019f69d8`). Mark `failed(orphaned)`.
+/// Rules, in order:
+///  1. **Paused** — a job the fleet's pause checkpoint names is left alone.
+///  2. **Channel state** — if the job has a `run_id` and `channel` carries a
+///     recognised terminal status, adopt it. `channel` is the last terminal
+///     event of the whole *fleet* channel, read once per sweep, not one
+///     matched to this job's run; it covers a run that crashed after the
+///     channel finished but before it stamped the yaml.
+///  3. **Orphan staleness** — otherwise, if `started_at` parses and is
+///     `RUNNING_GRACE_SECS` old, the orphan heuristic marks it
+///     `failed(orphaned)` (the four-day `019f69d8`). This is age only: it does
+///     not confirm the run is gone, so a run still alive past the grace
+///     period is marked too.
+///  4. Otherwise leave it `running`. An unparsable `started_at` only defeats
+///     rule 3; it does not stop rule 2.
 pub(crate) fn reconcile_running(
     job: &Job,
     channel: Option<JobStatus>,
@@ -97,7 +106,7 @@ pub(crate) fn reconcile_running(
         return None;
     }
     // A paused run's job stays `Running` on purpose and its process is gone, so
-    // both rules below would wrongly end it: channel truth (the pause writes no
+    // both rules below would wrongly end it: the channel rule (the pause writes no
     // terminal event, but an older iteration may have) and the 6h orphan check.
     // The caller has already matched the job to the checkpoint (pause/resume
     // design §5.5).
@@ -105,7 +114,7 @@ pub(crate) fn reconcile_running(
         return None;
     }
     if let Some(term) = channel {
-        // Only adopt channel truth for a job that actually drove a run.
+        // Only adopt the fleet channel's last terminal state for a job that drove a run.
         if job.run_id.is_some() {
             let reason = match term {
                 JobStatus::Failed => "run ended in channel state `failed`",
@@ -115,7 +124,8 @@ pub(crate) fn reconcile_running(
             return Some((term, reason.to_string()));
         }
     }
-    // No terminal channel signal → orphan check against the grace window.
+    // No channel terminal status adopted (none read, channel unavailable, or the
+    // job has no run_id) → orphan check against the grace window.
     let started = job
         .started_at
         .as_deref()
@@ -127,7 +137,7 @@ pub(crate) fn reconcile_running(
         return Some((
             JobStatus::Failed,
             format!(
-                "orphaned: still `running` with no live run {}h after start (state machine reconcile)",
+                "orphaned: still `running` at least {}h after start; no channel terminal status adopted; age heuristic, run liveness not checked (state machine reconcile)",
                 RUNNING_GRACE_SECS / 3600
             ),
         ));
@@ -146,17 +156,21 @@ pub(crate) fn paused_job_id(mur_home: &Path, fleet: &str) -> Option<String> {
         .and_then(|cp| cp.job_id)
 }
 
-/// Sweep a fleet's jobs and converge any zombie `running` records to their true
-/// terminal state (#10). Called lazily by [`list_jobs`], so `mur fleet show`
-/// and `mur fleet jobs` always report truth, and orphaned runs (crash/kill)
-/// self-heal on the next read. Best-effort: channel-read/save failures leave the
-/// job untouched rather than aborting the listing.
+/// Sweep a fleet's jobs and move zombie `running` records to a terminal state
+/// (#10). Called lazily by [`list_jobs`], so `mur fleet show` and
+/// `mur fleet jobs` usually stop showing a run that is gone. This is a
+/// best-effort cleanup, not a guarantee of correctness: see [`reconcile_running`] for
+/// which records it leaves alone. A failed channel read only skips the
+/// channel rule. A failed save is ignored, so the listing still shows the
+/// reconciled status while the YAML keeps the old one, and the next read
+/// reconciles afresh: by then the pause state or the channel may have changed,
+/// so the outcome can differ.
 fn reconcile_jobs(mur_home: &Path, fleet: &str, jobs: &mut [Job]) {
     let running = jobs.iter().any(|j| j.status == JobStatus::Running);
     if !running {
         return;
     }
-    // Resolve the fleet's channel once; skip channel-truth if unavailable.
+    // Resolve the fleet's channel once; skip the channel rule if unavailable.
     let channel_status = store::load_fleet(mur_home, fleet).ok().and_then(|f| {
         mur_channel::ChannelService::open(mur_home)
             .and_then(|svc| svc.load_events(&f.channel_id))
@@ -212,10 +226,11 @@ pub(crate) fn list_jobs_raw(mur_home: &Path, fleet: &str) -> Result<Vec<Job>> {
 /// All jobs sorted oldest-first (UUIDv7 lexical sort == time order).
 ///
 /// Reconciles zombie `running` jobs against the channel/orphan rules (#10)
-/// before returning, so every caller (`fleet show`, `fleet jobs`) sees truth.
+/// before returning. Best-effort: see [`reconcile_jobs`] for what it can miss,
+/// and note its saves can fail, leaving the YAML behind the returned list.
 pub fn list_jobs(mur_home: &Path, fleet: &str) -> Result<Vec<Job>> {
     let mut jobs = list_jobs_raw(mur_home, fleet)?;
-    // #10: converge zombie `running` records to their true terminal state.
+    // #10: best-effort move of zombie `running` records to a terminal state.
     reconcile_jobs(mur_home, fleet, &mut jobs);
     Ok(jobs)
 }

@@ -413,7 +413,7 @@ pub async fn cmd_fleet_run(
             job.status = JobStatus::Failed;
             job.finished_at = Some(chrono::Utc::now().to_rfc3339());
             job.error = Some(msg.clone());
-            let _ = super::jobs::save_job(mur_home, name, job);
+            super::jobs::save_job_or_warn(mur_home, name, job);
         }
         bail!("fleet '{name}': {msg}");
     }

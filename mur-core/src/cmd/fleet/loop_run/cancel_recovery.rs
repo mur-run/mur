@@ -56,8 +56,8 @@ pub(super) fn save_outcome(mur_home: &Path, name: &str, job: &Job) -> bool {
         // Recovery falls back to the conservative `Failed`.
         tracing::warn!(fleet = %name, job = %job.id, %error, "fleet loop: pending outcome not recorded");
     }
-    if let Err(error) = jobs::save_job(mur_home, name, job) {
-        tracing::warn!(fleet = %name, job = %job.id, %error, "fleet loop: job outcome not saved");
+    // A failed save is reported on tracing and stderr (#2845).
+    if !jobs::save_job_or_warn(mur_home, name, job) {
         return false;
     }
     if guarded {
