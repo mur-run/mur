@@ -269,6 +269,9 @@ mod tests {
         let t = text_in(&broken, "zh-TW").expect("falls back to en-US");
         assert!(t.body.starts_with("Approval"), "{}", t.body);
         assert!(text_in(&[("zh-TW", "body: [")], "zh-TW").is_none());
+        let both_broken = [("zh-TW", "body: ["), (FALLBACK_LOCALE, "body: [")];
+        assert!(text_in(&both_broken, "zh-TW").is_none());
+        assert!(text_in(&both_broken, FALLBACK_LOCALE).is_none());
         assert!(text_in(&[], "en-US").is_none());
     }
 
