@@ -653,7 +653,7 @@ pub async fn cmd_fleet_run(
                 job.status = JobStatus::Canceled;
                 job.error = Some(match &exec_result {
                     Ok(o) if o.status == mur_common::pipeline::PipelineStatus::Stopped => {
-                        stop_text(budget.as_deref())
+                        super::cancel::stop_text(budget.as_deref())
                     }
                     _ => "run was canceled/rejected".to_string(),
                 });
@@ -669,7 +669,7 @@ pub async fn cmd_fleet_run(
             // No channel terminal recorded, but the kill-switch halted it.
             (_, Ok(out)) if out.status == mur_common::pipeline::PipelineStatus::Stopped => {
                 job.status = JobStatus::Canceled;
-                job.error = Some(stop_text(budget.as_deref()));
+                job.error = Some(super::cancel::stop_text(budget.as_deref()));
             }
             (_, Ok(out)) if out.status == mur_common::pipeline::PipelineStatus::Skipped => {
                 job.status = JobStatus::Blocked;
@@ -775,14 +775,6 @@ pub async fn cmd_fleet_run(
         }
     }
     Ok(())
-}
-
-/// Who stopped a one-shot run: the cost cap (#2083) or the kill-switch.
-fn stop_text(budget: Option<&super::oneshot_budget::OneShotBudget>) -> String {
-    match budget.filter(|b| b.tripped()) {
-        Some(b) => b.stop_reason(),
-        None => "stopped by `mur fleet stop`".to_string(),
-    }
 }
 
 #[cfg(test)]
