@@ -164,11 +164,35 @@ async fn probe(mur_home: &Path, member: &str, task_id: &str, until: Instant) -> 
     }
 }
 
+/// The task's state in the legacy spelling (`working`, `input-required`), read
+/// from either generation of the wire: the flat `state` string, or the 1.0
+/// `status.state` enum (`TASK_STATE_INPUT_REQUIRED`).
+fn state_name(task: &Value) -> Option<String> {
+    let raw = task
+        .get("state")
+        .or_else(|| task.get("status").and_then(|s| s.get("state")))
+        .and_then(Value::as_str)?;
+    let bare = raw.strip_prefix("TASK_STATE_").unwrap_or(raw);
+    Some(bare.to_ascii_lowercase().replace('_', "-"))
+}
+
 fn classify(task: &Value) -> Probe {
-    match task.get("state").and_then(Value::as_str) {
-        Some("submitted" | "working") => Probe::Running,
-        _ => Probe::Ended(task.get("usage").map(|_| super::extract_usage(task))),
+    // An interrupted turn (`input-required`, `auth-required`) is parked, not
+    // finished: it can still resume and spend, so it must not be read as ended.
+    match state_name(task).as_deref() {
+        Some("submitted" | "working" | "input-required" | "auth-required") => Probe::Running,
+        _ => Probe::Ended(usage_holder(task).map(super::extract_usage)),
     }
+}
+
+/// The object whose `usage` field carries the turn's spend: the task itself on
+/// the legacy wire, or its `metadata` on 1.0, where the Task has no top-level
+/// `usage` and the runtime reports it under `metadata.usage`.
+fn usage_holder(task: &Value) -> Option<&Value> {
+    if task.get("usage").is_some() {
+        return Some(task);
+    }
+    task.get("metadata").filter(|m| m.get("usage").is_some())
 }
 
 /// One call to the member, finished by `until` on the socket itself — so
@@ -225,6 +249,43 @@ mod tests {
         match classify(&done) {
             Probe::Ended(Some(u)) => assert_eq!(u.total(), 12),
             _ => panic!("an ended turn with usage is known"),
+        }
+    }
+
+    #[test]
+    fn a_parked_or_v1_spelled_turn_is_still_running() {
+        for state in ["input-required", "auth-required"] {
+            let t = serde_json::json!({ "state": state });
+            assert!(matches!(classify(&t), Probe::Running), "{state}");
+        }
+        for state in [
+            "TASK_STATE_WORKING",
+            "TASK_STATE_SUBMITTED",
+            "TASK_STATE_INPUT_REQUIRED",
+            "TASK_STATE_AUTH_REQUIRED",
+        ] {
+            let t = serde_json::json!({ "status": { "state": state } });
+            assert!(matches!(classify(&t), Probe::Running), "{state}");
+        }
+        for state in [
+            "TASK_STATE_COMPLETED",
+            "TASK_STATE_REJECTED",
+            "TASK_STATE_CANCELED",
+        ] {
+            let t = serde_json::json!({ "status": { "state": state } });
+            assert!(matches!(classify(&t), Probe::Ended(None)), "{state}");
+        }
+    }
+
+    #[test]
+    fn a_v1_ended_turn_reports_usage_from_metadata() {
+        let t = serde_json::json!({
+            "status": { "state": "TASK_STATE_COMPLETED" },
+            "metadata": { "usage": { "input_tokens": 7, "output_tokens": 3 } }
+        });
+        match classify(&t) {
+            Probe::Ended(Some(u)) => assert_eq!(u.total(), 10),
+            _ => panic!("a v1 ended turn with metadata.usage is known"),
         }
     }
 }
