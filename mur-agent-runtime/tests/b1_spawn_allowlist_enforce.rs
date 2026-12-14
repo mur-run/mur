@@ -5,7 +5,7 @@
 //! `SPAWN_TOOLS` allowlisting had no OS-level backing.
 //!
 //! Gated behind `MUR_TEST_SANDBOX=1`, mirroring the `MUR_TEST_SOCKETS`
-//! pattern in `mur-core/src/a2a_dial.rs`: `sandbox-exec` refuses to apply
+//! pattern in `mur-core/src/a2a_dial/timeout_tests.rs`: `sandbox-exec` refuses to apply
 //! a *nested* sandbox profile from inside a process that is itself
 //! already sandboxed (observed as `sandbox_apply: Operation not
 //! permitted`), which is exactly the situation an AI coding agent's own

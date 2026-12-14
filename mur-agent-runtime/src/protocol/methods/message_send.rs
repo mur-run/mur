@@ -488,7 +488,7 @@ mod tests {
     /// Before the fix the beat was `turn_task_id.as_ref().map(...)`, so a turn
     /// like this emitted no proof of life at all and the dial's 90 s liveness
     /// check fired while the agent was healthy and thinking. The dial resets
-    /// that timer on ANY frame (`a2a_dial.rs`), so what matters is that beats
+    /// that timer on ANY frame (`a2a_dial/stream.rs`), so what matters is that beats
     /// exist at all.
     #[tokio::test]
     async fn a_caller_with_no_task_id_still_gets_heartbeats() {
