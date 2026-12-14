@@ -16,5 +16,6 @@ pub mod session_overrides;
 pub mod shim;
 pub mod skills;
 pub mod tasks;
+mod tasks_list;
 pub mod tools;
 pub mod turn;

@@ -90,6 +90,18 @@ impl TaskRegistry {
         self.lock().by_id.get(id).cloned()
     }
 
+    /// Every held task, newest first (reverse insertion order). Insertion
+    /// order never changes for a task, so a cursor taken from it stays put
+    /// while other tasks change state.
+    pub(crate) fn snapshot(&self) -> Vec<(String, TaskRecord)> {
+        let e = self.lock();
+        e.order
+            .iter()
+            .rev()
+            .filter_map(|id| e.by_id.get(id).map(|r| (id.clone(), r.clone())))
+            .collect()
+    }
+
     /// Whether any task is still live (the shutdown idle check). A task
     /// parked on an approval is live: it resumes once answered.
     pub(crate) fn any_working(&self) -> bool {
@@ -192,6 +204,16 @@ mod tests {
         assert_eq!(r.get("t1").unwrap().state, TaskState::Cancelled);
         r.park("unknown");
         assert!(r.get("unknown").is_none(), "park never creates a record");
+    }
+
+    #[test]
+    fn snapshot_is_newest_first_and_ignores_state_changes() {
+        let r = TaskRegistry::default();
+        r.begin("a", None, TaskState::Working);
+        r.begin("b", None, TaskState::Working);
+        r.transition("a", TaskState::Completed);
+        let ids: Vec<_> = r.snapshot().into_iter().map(|(id, _)| id).collect();
+        assert_eq!(ids, ["b", "a"]);
     }
 
     #[test]

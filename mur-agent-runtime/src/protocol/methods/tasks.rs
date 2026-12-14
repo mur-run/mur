@@ -2,7 +2,7 @@
 
 use crate::protocol::a2a_server::{HandlerError, MethodHandler, RequestContext};
 use crate::protocol::v1_task::to_v1_task;
-use crate::task_runner::TaskRunner;
+use crate::task_runner::{TaskRecord, TaskRunner};
 use async_trait::async_trait;
 use mur_common::WireVersion;
 use mur_common::a2a::TaskState;
@@ -67,13 +67,23 @@ impl TasksGetHandler {
             .runner
             .get_record(&id)
             .ok_or_else(|| HandlerError::TaskNotFound(id.clone()))?;
-        let mut out = serde_json::to_value(to_v1_task(&id, &record))
-            .map_err(|e| HandlerError::Internal(e.to_string()))?;
-        if let Some(usage) = self.runner.get_usage(&id) {
-            out["metadata"] = json!({ "usage": usage });
-        }
-        Ok(out)
+        v1_task_json(&self.runner, &id, &record)
     }
+}
+
+/// One task in the v1 shape, with its spend under `metadata.usage` once the
+/// turn has ended. Shared by `tasks/get` and `tasks/list`.
+pub(super) fn v1_task_json(
+    runner: &TaskRunner,
+    id: &str,
+    record: &TaskRecord,
+) -> Result<Value, HandlerError> {
+    let mut out = serde_json::to_value(to_v1_task(id, record))
+        .map_err(|e| HandlerError::Internal(e.to_string()))?;
+    if let Some(usage) = runner.get_usage(id) {
+        out["metadata"] = json!({ "usage": usage });
+    }
+    Ok(out)
 }
 
 pub struct TasksCancelHandler {
@@ -104,27 +114,7 @@ impl MethodHandler for TasksCancelHandler {
     }
 }
 
-pub struct TasksListHandler {
-    _runner: Arc<TaskRunner>,
-}
-
-impl TasksListHandler {
-    pub fn new(r: Arc<TaskRunner>) -> Self {
-        Self { _runner: r }
-    }
-}
-
-#[async_trait]
-impl MethodHandler for TasksListHandler {
-    async fn handle(
-        &self,
-        _params: Option<Value>,
-        _ctx: &RequestContext,
-    ) -> Result<Value, HandlerError> {
-        // P0a: return empty list; full history comes when we persist TaskRunner state.
-        Ok(json!([]))
-    }
-}
+pub use super::tasks_list::TasksListHandler;
 
 #[cfg(test)]
 #[path = "tasks_tests.rs"]

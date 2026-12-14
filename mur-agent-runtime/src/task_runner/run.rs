@@ -656,6 +656,11 @@ impl TaskRunner {
         self.registry.get(id)
     }
 
+    /// Every recent task with its record, newest first, for `ListTasks`.
+    pub fn list_records(&self) -> Vec<(String, TaskRecord)> {
+        self.registry.snapshot()
+    }
+
     #[cfg(test)]
     pub(crate) fn registry_for_tests(&self) -> &TaskRegistry {
         &self.registry
