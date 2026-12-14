@@ -59,13 +59,20 @@ impl ParkAlert {
             return false;
         };
         let locale = self.locale();
+        let Some(body) = body(&locale, &self.agent, first.label, calls.len() - 1) else {
+            warn!(
+                batch_id,
+                "parked approval not announced: no park alert text parses"
+            );
+            return false;
+        };
         let msg = CompanionMessage {
             // Keyed by batch: one entry per parked batch, and the inbox's
             // `create_new` refuses a second write for the same one.
             id: format!("{TEMPLATE_ID}-{batch_id}"),
             situation: Situation::ApprovalWaiting,
             template_id: TEMPLATE_ID.to_string(),
-            body: body(&locale, &self.agent, first.label, calls.len() - 1),
+            body,
             locale,
             generated_at: Utc::now(),
         };
@@ -95,10 +102,14 @@ struct Text {
     more: String,
 }
 
-/// Pick the embedded wording for `locale`: exact match, then the same
-/// language, then [`FALLBACK_LOCALE`] — the same chain as
-/// `mur_common::companion::voice_template::resolve_locale`.
-fn text_for(locale: &str) -> Text {
+/// Pick the embedded wording for `locale` from `texts`: exact match, then
+/// the same language, then [`FALLBACK_LOCALE`] — the same chain as
+/// `mur_common::companion::voice_template::resolve_locale`. A chosen text
+/// that does not parse falls back to [`FALLBACK_LOCALE`]; `None` only when
+/// that one is missing or broken too, which the tests rule out for the
+/// embedded set. Never panics: a broken text costs the notification, not
+/// the runtime.
+fn text_in(texts: &[(&str, &str)], locale: &str) -> Option<Text> {
     let lang = |l: &str| {
         l.split(['-', '_'])
             .next()
@@ -106,58 +117,104 @@ fn text_for(locale: &str) -> Text {
             .to_ascii_lowercase()
     };
     let want = lang(locale);
-    let raw = TEXTS
+    let parse = |raw: &str, l: &str| match serde_yaml_ng::from_str::<Text>(raw) {
+        Ok(t) => Some(t),
+        Err(e) => {
+            warn!(error = %e, locale = l, "park alert text does not parse");
+            None
+        }
+    };
+    let fallback = || {
+        texts
+            .iter()
+            .find(|(l, _)| *l == FALLBACK_LOCALE)
+            .and_then(|(l, raw)| parse(raw, l))
+    };
+    texts
         .iter()
         .find(|(l, _)| l.eq_ignore_ascii_case(locale))
-        .or_else(|| TEXTS.iter().find(|(l, _)| lang(l) == want))
-        .or_else(|| TEXTS.iter().find(|(l, _)| *l == FALLBACK_LOCALE))
-        .map(|(_, raw)| *raw)
-        .unwrap_or_default();
-    // Embedded and covered by `every_embedded_text_parses`; never fails at runtime.
-    serde_yaml_ng::from_str(raw).expect("embedded park alert text is valid")
+        .or_else(|| texts.iter().find(|(l, _)| lang(l) == want))
+        .and_then(|(l, raw)| parse(raw, l))
+        .or_else(fallback)
+}
+
+/// Expand `{name}` placeholders in ONE left-to-right pass. A substituted
+/// value is never scanned again, so caller data (a label, the command, the
+/// rendered `more` line) cannot expand a placeholder that happens to appear
+/// in it. Unknown `{...}` is kept verbatim.
+fn render(template: &str, vars: &[(&str, &str)]) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let tail = &rest[open..];
+        let hit = tail.find('}').and_then(|close| {
+            let name = &tail[1..close];
+            vars.iter()
+                .find(|(k, _)| *k == name)
+                .map(|(_, v)| (close, *v))
+        });
+        match hit {
+            Some((close, v)) => {
+                out.push_str(v);
+                rest = &tail[close + 1..];
+            }
+            None => {
+                out.push('{');
+                rest = &tail[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// The notification text. Names the first call, counts the rest, and gives
-/// the command that lists them from any terminal.
-pub fn body(locale: &str, agent: &str, first: &str, more: usize) -> String {
-    let t = text_for(locale);
+/// the command that lists them from any terminal. `None` only when no
+/// embedded text parses (see [`text_in`]).
+pub fn body(locale: &str, agent: &str, first: &str, more: usize) -> Option<String> {
+    let t = text_in(TEXTS, locale)?;
     let more = match more {
         0 => String::new(),
-        n => t.more.replace("{n}", &n.to_string()),
+        n => render(&t.more, &[("n", &n.to_string())]),
     };
-    // `{first}` last: the label is caller data and must not be re-expanded.
-    t.body
-        .replace("{more}", &more)
-        .replace("{cmd}", &mur_common::hitl::pending_command(agent))
-        .replace("{first}", first)
+    let cmd = mur_common::hitl::pending_command(agent);
+    Some(render(
+        &t.body,
+        &[("first", first), ("more", &more), ("cmd", &cmd)],
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn body_ok(locale: &str, agent: &str, first: &str, more: usize) -> String {
+        body(locale, agent, first, more).expect("embedded text parses")
+    }
+
     #[test]
     fn body_names_the_first_call_and_counts_the_rest() {
-        let b = body("en-US", "mur", "bash: ls", 2);
+        let b = body_ok("en-US", "mur", "bash: ls", 2);
         assert!(b.contains("bash: ls (+2 more)"), "{b}");
         assert!(b.contains("mur agent hitl mur pending"), "{b}");
-        let b = body("en-US", "mur", "bash: ls", 0);
+        let b = body_ok("en-US", "mur", "bash: ls", 0);
         assert!(!b.contains("more"), "{b}");
     }
 
     #[test]
     fn body_follows_a_chinese_locale() {
-        let b = body("zh-TW", "mur", "bash: ls", 1);
+        let b = body_ok("zh-TW", "mur", "bash: ls", 1);
         assert!(b.contains("另有 1 個"), "{b}");
         assert!(b.contains("mur agent hitl mur pending"), "{b}");
     }
 
     #[test]
     fn locale_falls_back_by_language_then_to_english() {
-        assert!(body("zh-CN", "mur", "x", 0).starts_with("審批"));
-        assert!(body("zh_TW", "mur", "x", 0).starts_with("審批"));
-        assert!(body("fr-FR", "mur", "x", 0).starts_with("Approval"));
-        assert!(body("", "mur", "x", 0).starts_with("Approval"));
+        assert!(body_ok("zh-CN", "mur", "x", 0).starts_with("審批"));
+        assert!(body_ok("zh_TW", "mur", "x", 0).starts_with("審批"));
+        assert!(body_ok("fr-FR", "mur", "x", 0).starts_with("Approval"));
+        assert!(body_ok("", "mur", "x", 0).starts_with("Approval"));
     }
 
     #[test]
@@ -174,8 +231,32 @@ mod tests {
 
     #[test]
     fn a_label_is_not_expanded_as_a_placeholder() {
-        let b = body("en-US", "mur", "echo {cmd}", 0);
-        assert!(b.contains("echo {cmd}"), "{b}");
+        for p in ["{first}", "{more}", "{cmd}", "{n}"] {
+            let label = format!("echo {p}");
+            for more in [0, 2] {
+                let b = body_ok("en-US", "mur", &label, more);
+                assert!(b.contains(&label), "{p} in label, more={more}: {b}");
+            }
+        }
+    }
+
+    #[test]
+    fn render_never_rescans_a_substituted_value() {
+        // A value carrying another placeholder — e.g. a `more` line or a
+        // command containing `{first}` — stays literal.
+        let vars = [("more", "{first}"), ("cmd", "{more}"), ("first", "X")];
+        assert_eq!(render("{first}|{more}|{cmd}", &vars), "X|{first}|{more}");
+        assert_eq!(render("a {unknown} {", &vars), "a {unknown} {");
+    }
+
+    #[test]
+    fn a_broken_text_falls_back_and_never_panics() {
+        let good = TEXTS.iter().find(|(l, _)| *l == FALLBACK_LOCALE).unwrap().1;
+        let broken = [("zh-TW", "body: ["), (FALLBACK_LOCALE, good)];
+        let t = text_in(&broken, "zh-TW").expect("falls back to en-US");
+        assert!(t.body.starts_with("Approval"), "{}", t.body);
+        assert!(text_in(&[("zh-TW", "body: [")], "zh-TW").is_none());
+        assert!(text_in(&[], "en-US").is_none());
     }
 
     #[test]
