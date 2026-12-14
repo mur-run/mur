@@ -10,9 +10,10 @@ use mur_common::fleet::{Job, JobStatus, valid_fleet_name};
 
 use super::store;
 
-/// A `running` job with no live run is a zombie (#10: `019f69d8` sat `running`
-/// for four days). If neither the channel nor anything else ever terminates it,
-/// reconcile it to `failed` this long after `started_at` so it stops lying.
+/// A job left `running` can be a zombie (#10: `019f69d8` sat `running` for four
+/// days). If the channel yields no terminal event, reconcile marks it `failed`
+/// this long after `started_at`. This is an age heuristic: it does not check
+/// whether a run is still alive, so a live run past this age is marked too.
 const RUNNING_GRACE_SECS: i64 = 6 * 60 * 60; // 6h
 
 pub(crate) fn jobs_dir(mur_home: &Path, fleet: &str) -> PathBuf {
@@ -133,7 +134,7 @@ pub(crate) fn reconcile_running(
         return Some((
             JobStatus::Failed,
             format!(
-                "orphaned: still `running` with no live run {}h after start (state machine reconcile)",
+                "orphaned: still `running` with no terminal event {}h after start; age heuristic, run liveness not checked (state machine reconcile)",
                 RUNNING_GRACE_SECS / 3600
             ),
         ));
