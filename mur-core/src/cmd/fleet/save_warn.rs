@@ -10,33 +10,32 @@ use mur_common::fleet::Job;
 use super::jobs::save_job;
 
 /// The `message` of the `tracing::warn!` event a failed save emits.
-pub(crate) const SAVE_FAILED_EVENT: &str = "fleet job: settled state not saved";
+pub(super) const SAVE_FAILED_EVENT: &str = "fleet job: settled state not saved";
 
 /// [`save_job`] for paths that settle a job and must keep going (a loop
 /// iteration's exit, a stop while paused). The write stays best-effort, but a
 /// failure is reported instead of discarded, so the operator learns the YAML
 /// no longer matches what the loop did. Returns whether the job was persisted.
 ///
-/// Nothing writes the intended status afterwards. A broken store still fails
-/// loudly at the next claim, whose own `save_job` propagates the error. A
-/// record left `running` may be cleaned up later by `jobs::reconcile_jobs`,
-/// but only on a best-effort basis and never from what this call meant to
-/// write: it can adopt the channel's last terminal event (which may or may not
-/// match), or mark an orphan `Failed` after `RUNNING_GRACE_SECS`; it never
-/// produces `Blocked`, and some records it skips entirely. The warning is the
-/// operator's signal.
-pub fn save_job_or_warn(mur_home: &Path, fleet: &str, job: &Job) -> bool {
+/// Nothing retries this write, and nothing guarantees the intended outcome is
+/// rebuilt or saved later. A broken store still fails loudly at the next
+/// claim, whose own `save_job` propagates the error. A record left `running`
+/// may be moved later by `jobs::reconcile_jobs`, best-effort only, working
+/// from other evidence than this call's `job`: in order, it leaves a paused
+/// job that matches the checkpoint alone; adopts the last recognised terminal
+/// event of the whole *fleet* channel (not matched to this job's run) if the
+/// job has a `run_id` and that read yields one; otherwise marks it
+/// `Failed` if `started_at` parses and is `RUNNING_GRACE_SECS` old; otherwise
+/// leaves it `running`. That can land on the same status by chance, but never
+/// restores this call's `error`/`result`, never produces `Blocked`, and its
+/// own save can fail. The warning is the operator's signal.
+pub(super) fn save_job_or_warn(mur_home: &Path, fleet: &str, job: &Job) -> bool {
     save_job_reporting(mur_home, fleet, job, &mut std::io::stderr())
 }
 
 /// [`save_job_or_warn`] with the operator-facing line written to `out`
 /// instead of stderr, so tests can check what is actually reported.
-pub(crate) fn save_job_reporting(
-    mur_home: &Path,
-    fleet: &str,
-    job: &Job,
-    out: &mut dyn Write,
-) -> bool {
+fn save_job_reporting(mur_home: &Path, fleet: &str, job: &Job, out: &mut dyn Write) -> bool {
     match save_job(mur_home, fleet, job) {
         Ok(()) => true,
         Err(error) => {
@@ -56,7 +55,7 @@ pub(crate) fn save_job_reporting(
 /// Runs `f` with a scoped subscriber that records `WARN` and above, and
 /// returns what it wrote. Lets a test see the `tracing::warn!` a call emitted.
 #[cfg(test)]
-pub(crate) fn capture_warnings<R>(f: impl FnOnce() -> R) -> (R, String) {
+pub(super) fn capture_warnings<R>(f: impl FnOnce() -> R) -> (R, String) {
     use std::sync::{Arc, Mutex};
 
     #[derive(Clone, Default)]

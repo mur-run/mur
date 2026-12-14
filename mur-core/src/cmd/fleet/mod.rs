@@ -26,7 +26,7 @@ pub mod roster;
 pub mod run;
 pub mod run_migrate;
 pub mod run_monitor;
-pub mod save_warn;
+mod save_warn;
 pub mod settings;
 pub mod show;
 pub(crate) mod sign_preflight;
