@@ -7,6 +7,7 @@
 
 use std::collections::HashSet;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use mur_common::agent_facts::{AgentFacts, ExecFacts, agent_facts};
 use mur_common::channel::ChannelEvent;
@@ -16,7 +17,9 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::a2a_dial::{DialMode, DialPoll, PollState};
-use crate::executor::dag::{STOP_POLL_INTERVAL, StopSignal, TokenUsage};
+use crate::executor::dag::{
+    Recovered, STOP_POLL_INTERVAL, StopSignal, TokenUsage, recover_turn_usage_blocking, wait_budget,
+};
 
 /// Upper bound on plan size — a runaway plan falls back to broadcast.
 const MAX_PLAN_STEPS: usize = 32;
@@ -201,9 +204,10 @@ pub fn plan_via_router(
     goal: &str,
     events: &[ChannelEvent],
     stop: Option<&StopSignal>,
+    deadline_at: Option<Instant>,
     meter: &super::oneshot_budget::OneShotBudget,
 ) -> Result<Option<Procedure>, PlanHalt> {
-    let turn = plan_via_router_metered(mur_home, fleet, goal, events, stop);
+    let turn = plan_via_router_metered(mur_home, fleet, goal, events, stop, deadline_at);
     meter.record_router(&turn.usage);
     match turn.halt {
         Some(halt) => Err(halt),
@@ -239,12 +243,16 @@ pub struct RouterTurn {
 /// router is thinking, as a delegated member turn does (#2502). The turn's id
 /// is minted here and sent with the request, so a stop that lands before the
 /// router's first frame can still cancel it by id.
+///
+/// `deadline_at` is the run's: reading back a halted turn's spend never
+/// waits past it, as a failed DAG step's read-back does not.
 pub fn plan_via_router_metered(
     mur_home: &Path,
     fleet: &Fleet,
     goal: &str,
     events: &[ChannelEvent],
     stop: Option<&StopSignal>,
+    deadline_at: Option<Instant>,
 ) -> RouterTurn {
     let mut turn = RouterTurn {
         plan: None,
@@ -296,23 +304,44 @@ pub fn plan_via_router_metered(
         // #2858: a halted turn was still paid for up to the halt. Its reply
         // is gone with the dial, so ask the router what the turn recorded,
         // as a failed DAG step does.
-        _ if turn.halt.is_some() => turn.usage = halted_turn_usage(mur_home, router, &task_id),
+        _ if turn.halt.is_some() => {
+            let wait = wait_budget(deadline_at, Instant::now());
+            turn.usage = halted_turn_usage(mur_home, &fleet.channel_id, router, &task_id, wait);
+        }
         _ => {}
     }
     turn
 }
 
-/// What the halted planning turn `task_id` spent, or zero (said aloud) when
-/// the router cannot tell.
-fn halted_turn_usage(mur_home: &Path, router: &str, task_id: &str) -> TokenUsage {
-    use crate::executor::dag::{LATE_USAGE_WAIT, Recovered, recover_turn_usage_blocking};
-    match recover_turn_usage_blocking(mur_home, router, task_id, LATE_USAGE_WAIT).spend {
+/// What the halted planning turn `task_id` spent, waiting at most `wait`, or
+/// zero when the router cannot tell — said in the fleet's channel, where an
+/// unattended run's operator looks, not only on stderr.
+fn halted_turn_usage(
+    mur_home: &Path,
+    channel_id: &str,
+    router: &str,
+    task_id: &str,
+    wait: Duration,
+) -> TokenUsage {
+    match recover_turn_usage_blocking(mur_home, router, task_id, wait).spend {
         Recovered::Known(usage) => usage,
         Recovered::Unknown(why) => {
-            eprintln!(
-                "  ⚠ router {router}: halted planning turn's spend unknown — {why}; \
+            let text = format!(
+                "router {router}: halted planning turn's spend unknown — {why}; \
                  counted as zero toward cost_usd"
             );
+            if let Ok(svc) = mur_channel::ChannelService::open(mur_home) {
+                let _ = crate::channel_writer::append_as_writer(
+                    &svc,
+                    mur_home,
+                    channel_id,
+                    crate::channel_writer::Authorship::system(),
+                    mur_common::channel::EventKind::Note,
+                    json!({ "text": text }),
+                    None,
+                );
+            }
+            eprintln!("  ⚠ {text}");
             TokenUsage::default()
         }
     }

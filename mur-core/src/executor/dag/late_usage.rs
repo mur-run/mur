@@ -178,7 +178,7 @@ fn no_usage_reported() -> String {
 
 /// How long a failed step may wait: [`LATE_USAGE_WAIT`], or less when the
 /// run's deadline is nearer.
-pub(super) fn wait_budget(deadline_at: Option<Instant>, now: Instant) -> Duration {
+pub(crate) fn wait_budget(deadline_at: Option<Instant>, now: Instant) -> Duration {
     match deadline_at {
         Some(d) => d.saturating_duration_since(now).min(LATE_USAGE_WAIT),
         None => LATE_USAGE_WAIT,

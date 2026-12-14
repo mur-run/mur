@@ -19,7 +19,7 @@ mod stop;
 use crate::channel_writer::CONTROL_PLANE_AGENT;
 pub(crate) use graph::validate_steps;
 use graph::*;
-pub(crate) use late_usage::{LATE_USAGE_WAIT, Recovered, recover_turn_usage_blocking};
+pub(crate) use late_usage::{Recovered, recover_turn_usage_blocking, wait_budget};
 pub use run::*;
 use step::*;
 pub(crate) use stop::STOP_POLL_INTERVAL;

@@ -435,6 +435,10 @@ pub async fn cmd_fleet_run(
             "warning: --worktree has no effect -- fleet '{name}' has no parallel: config block, so Tier 1 worktree isolation cannot activate; falling back to normal delegation"
         );
     }
+    // A one-shot run is unattended too: its members inherit the fleet's
+    // resolved deadline (spec §3.4). Resolved before planning so a halted
+    // planning turn's spend read-back is bounded by it as well (#2858).
+    let bounds = super::loop_run::fleet_bounds(mur_home, &fleet, None, None)?;
     // The router's planning turn is billable work of this run, but it runs
     // before the DAG and so never reaches the step observer (#2083).
     let mut router_usage = crate::executor::dag::TokenUsage::default();
@@ -487,6 +491,7 @@ pub async fn cmd_fleet_run(
                     &routed_goal,
                     &events,
                     Some(&stop),
+                    Some(std::time::Instant::now() + bounds.deadline),
                 );
                 router_usage = turn.usage;
                 // #2502: a stop during planning ends the run here; it must
@@ -517,9 +522,6 @@ pub async fn cmd_fleet_run(
     if let Some(msg) = super::run_monitor::register_fleet_run_monitor(mur_home, name, &run_id) {
         eprintln!("{msg}");
     }
-    // A one-shot run is unattended too: its members inherit the fleet's
-    // resolved deadline (spec §3.4).
-    let bounds = super::loop_run::fleet_bounds(mur_home, &fleet, None, None)?;
     // #2083: `cost_usd` binds a one-shot run too, on actual billable spend.
     // Armed whenever a positive cap is set, even on all-free primaries: a
     // fallback can still route a turn to a metered model.
