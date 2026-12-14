@@ -280,7 +280,8 @@ pub(super) fn close_cancelled(
 /// stuck clock moved) and the loop goes on: `Continue`. A refused cancel
 /// counts and bills the iteration too, as a DAG's refused cancel does, then
 /// ends the run; a stop ends it as before (#2502). `Break`, with the job saved.
-/// Either way the progress file stops showing the previous iteration's plan.
+/// After a cancel (clean or refused) the progress file stops showing the
+/// previous iteration's plan; a stop leaves it as before (#2502).
 pub(super) fn settle_planning_halt(
     s: &LoopScope<'_>,
     halt: PlanHalt,

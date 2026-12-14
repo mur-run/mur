@@ -223,8 +223,13 @@ async fn a_refused_planning_cancel_fails_the_job_and_the_run() {
     let home = _tmp.path();
     let first = jobs::enqueue_job(home, "dev", "first", "cli").unwrap();
 
-    let (stop, _, _) = run(home).await;
+    let (stop, iterations, spent) = run(home).await;
     assert_eq!(stop, LoopStop::IterationFailed);
+    assert_eq!(iterations, 1, "a refused cancel counts the iteration");
+    let (p, _) = crate::cmd::fleet::progress::load(home, "dev").expect("progress written");
+    assert_eq!(p.iteration, 1);
+    assert!(p.steps.is_empty(), "no stale plan in the progress file");
+    assert!((p.spend_usd - spent).abs() < 1e-9);
     let j = job(home, &first.id);
     assert_eq!(j.status, JobStatus::Failed);
     let err = j.error.unwrap();
