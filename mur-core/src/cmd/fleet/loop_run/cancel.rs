@@ -8,8 +8,10 @@
 //!
 //! Scope boundary: the router's synthesis turn is NOT cancelable. The latch
 //! is read once, when the DAG returns; a request that lands after that point
-//! does not interrupt synthesis, and the job ends `Done`. The CLI surface
-//! (PR4/4) must not offer cancel for a job in this phase.
+//! does not interrupt synthesis and does not itself cancel the job; the job
+//! follows the normal completion path (`Done`, or `Blocked` when the round
+//! is awaiting approval). The CLI surface (PR4/4) must not offer cancel for
+//! a job in this phase.
 
 use super::guarded_steps::{JobExit, settle_iteration_exit};
 use super::job_events::{CancelReason, FleetJobPayload};
