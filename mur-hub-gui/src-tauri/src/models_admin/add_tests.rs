@@ -1,24 +1,26 @@
 use super::*;
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::collections::BTreeMap;
 
-/// In-memory Keychain. Single-threaded tests, so `RefCell` is enough.
+/// In-memory Keychain. A `Mutex` only because [`KeychainStore`] is `Sync`.
 #[derive(Default)]
 struct FakeKeychain {
-    items: RefCell<BTreeMap<(String, String), String>>,
+    items: std::sync::Mutex<BTreeMap<(String, String), String>>,
 }
 
 impl FakeKeychain {
     fn with(service: &str, account: &str, value: &str) -> Self {
         let k = Self::default();
         k.items
-            .borrow_mut()
+            .lock()
+            .unwrap()
             .insert((service.into(), account.into()), value.into());
         k
     }
     fn value(&self, service: &str, account: &str) -> Option<String> {
         self.items
-            .borrow()
+            .lock()
+            .unwrap()
             .get(&(service.to_string(), account.to_string()))
             .cloned()
     }
@@ -30,13 +32,15 @@ impl KeychainStore for FakeKeychain {
     }
     async fn set(&self, service: &str, account: &str, value: &str) -> Result<(), String> {
         self.items
-            .borrow_mut()
+            .lock()
+            .unwrap()
             .insert((service.into(), account.into()), value.into());
         Ok(())
     }
     async fn delete(&self, service: &str, account: &str) -> Result<(), String> {
         self.items
-            .borrow_mut()
+            .lock()
+            .unwrap()
             .remove(&(service.to_string(), account.to_string()));
         Ok(())
     }
@@ -184,7 +188,7 @@ struct GatedKeychain {
     park_on: String,
     parked: tokio::sync::Notify,
     release: tokio::sync::Notify,
-    on_set: Box<dyn Fn(&str)>,
+    on_set: Box<dyn Fn(&str) + Send + Sync>,
 }
 
 impl KeychainStore for GatedKeychain {
@@ -301,6 +305,22 @@ pub(super) fn lock_event(path: &Path, event: LockEvent) {
         .push((path.to_path_buf(), event));
 }
 
+/// One in-process registry mutex per registry path; see
+/// [`super::registry_mutex`]. Leaked: a handful per test run.
+static REGISTRY_MUTEXES: std::sync::Mutex<
+    Vec<(std::path::PathBuf, &'static tokio::sync::Mutex<()>)>,
+> = std::sync::Mutex::new(Vec::new());
+
+pub(super) fn registry_mutex(path: &Path) -> &'static tokio::sync::Mutex<()> {
+    let mut all = REGISTRY_MUTEXES.lock().unwrap();
+    if let Some((_, m)) = all.iter().find(|(p, _)| p == path) {
+        return m;
+    }
+    let m: &'static _ = Box::leak(Box::new(tokio::sync::Mutex::const_new(())));
+    all.push((path.to_path_buf(), m));
+    m
+}
+
 fn lock_events(path: &Path, event: LockEvent) -> usize {
     LOCK_EVENTS
         .lock()
@@ -353,6 +373,8 @@ async fn cancelled_save_keeps_the_lock_until_the_write_lands() {
     // On this current-thread runtime the second writer yields only once its
     // lock request is Pending: had the lock been free it would already have
     // taken it in the same poll. So no sleep is needed to know it is waiting.
+    // The mutex is this registry's own (test builds key it by path), so the
+    // only holder it can be waiting on is the cancelled save.
     while lock_events(&path, LockEvent::Wanted) < 2 {
         tokio::task::yield_now().await;
     }
@@ -444,11 +466,13 @@ async fn cancelled_add_still_restores_the_keychain_when_the_save_fails() {
     // Thread-local; the detached add runs on this same current-thread runtime.
     break_registry_save();
 
-    // Same wrapper the `add_models` command uses.
-    let command = tokio::spawn(run_detached({
-        let (kc, path, home) = (Arc::clone(&kc), path.clone(), dir.path().to_path_buf());
-        async move { add_models_with(&*kc, &path, &home, req("anthropic", None, "sk-new")).await }
-    }));
+    // The `add_models` command body, with a test Keychain.
+    let command = tokio::spawn(add_models_detached(
+        Arc::clone(&kc),
+        path.clone(),
+        dir.path().to_path_buf(),
+        req("anthropic", None, "sk-new"),
+    ));
     kc.parked.notified().await;
     command.abort();
     assert!(command.await.unwrap_err().is_cancelled());
