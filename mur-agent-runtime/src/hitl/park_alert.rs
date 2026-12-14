@@ -141,7 +141,10 @@ fn text_in(texts: &[(&str, &str)], locale: &str) -> Option<Text> {
 /// Expand `{name}` placeholders in ONE left-to-right pass. A substituted
 /// value is never scanned again, so caller data (a label, the command, the
 /// rendered `more` line) cannot expand a placeholder that happens to appear
-/// in it. Unknown `{...}` is kept verbatim.
+/// in it. A `{` that does not open a known `{name}` is copied as-is and the
+/// scan resumes right after it, so a nested `{{first}}` keeps only its outer
+/// braces: it renders as `{<first>}`. There is no brace escaping; this only
+/// applies to the embedded template, never to a substituted value.
 fn render(template: &str, vars: &[(&str, &str)]) -> String {
     let mut out = String::with_capacity(template.len());
     let mut rest = template;
@@ -247,6 +250,16 @@ mod tests {
         let vars = [("more", "{first}"), ("cmd", "{more}"), ("first", "X")];
         assert_eq!(render("{first}|{more}|{cmd}", &vars), "X|{first}|{more}");
         assert_eq!(render("a {unknown} {", &vars), "a {unknown} {");
+    }
+
+    #[test]
+    fn render_keeps_an_unknown_outer_brace_and_expands_the_inner_name() {
+        // Documented behaviour for nested braces: the outer pair is not a
+        // known name, so it is kept; the inner `{first}` still expands once.
+        let vars = [("first", "X"), ("cmd", "{first}")];
+        assert_eq!(render("{{first}}", &vars), "{X}");
+        assert_eq!(render("{{cmd}}", &vars), "{{first}}");
+        assert_eq!(render("{ {first} }", &vars), "{ X }");
     }
 
     #[test]
