@@ -288,13 +288,34 @@ pub fn plan_via_router_metered(
         poll,
     );
     turn.halt = halt;
-    if let Ok(task) = reply
-        && turn.halt.is_none()
-    {
-        turn.plan = parse_router_plan(&out, &fleet.members, goal);
-        turn.usage = crate::executor::dag::extract_usage(&task);
+    match reply {
+        Ok(task) if turn.halt.is_none() => {
+            turn.plan = parse_router_plan(&out, &fleet.members, goal);
+            turn.usage = crate::executor::dag::extract_usage(&task);
+        }
+        // #2858: a halted turn was still paid for up to the halt. Its reply
+        // is gone with the dial, so ask the router what the turn recorded,
+        // as a failed DAG step does.
+        _ if turn.halt.is_some() => turn.usage = halted_turn_usage(mur_home, router, &task_id),
+        _ => {}
     }
     turn
+}
+
+/// What the halted planning turn `task_id` spent, or zero (said aloud) when
+/// the router cannot tell.
+fn halted_turn_usage(mur_home: &Path, router: &str, task_id: &str) -> TokenUsage {
+    use crate::executor::dag::{LATE_USAGE_WAIT, Recovered, recover_turn_usage_blocking};
+    match recover_turn_usage_blocking(mur_home, router, task_id, LATE_USAGE_WAIT).spend {
+        Recovered::Known(usage) => usage,
+        Recovered::Unknown(why) => {
+            eprintln!(
+                "  ⚠ router {router}: halted planning turn's spend unknown — {why}; \
+                 counted as zero toward cost_usd"
+            );
+            TokenUsage::default()
+        }
+    }
 }
 
 /// Ask the router's runtime to stop its planning turn `task_id`. The error is

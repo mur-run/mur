@@ -33,6 +33,11 @@ type Seen = Arc<Mutex<Vec<(String, Value)>>>;
 /// connection is held until the client hangs up) and whose `tasks/cancel`
 /// is answered by `cancel_ok`.
 fn hung_router(home: &Path, name: &str, cancel_ok: bool) -> Seen {
+    hung_router_answering(home, name, cancel_ok, None)
+}
+
+/// [`hung_router`] that also answers `tasks/get` with `task` (#2858).
+fn hung_router_answering(home: &Path, name: &str, cancel_ok: bool, task: Option<Value>) -> Seen {
     let sock = home.join(format!("{name}.sock"));
     let listener = UnixListener::bind(&sock).unwrap();
     let dir = home.join("agents").join(name);
@@ -54,6 +59,7 @@ fn hung_router(home: &Path, name: &str, cancel_ok: bool) -> Seen {
         for conn in listener.incoming() {
             let Ok(conn) = conn else { break };
             let log = log.clone();
+            let task = task.clone();
             std::thread::spawn(move || {
                 let mut w = conn.try_clone().unwrap();
                 let mut reader = BufReader::new(conn);
@@ -79,6 +85,10 @@ fn hung_router(home: &Path, name: &str, cancel_ok: bool) -> Seen {
                             json!({"jsonrpc": "2.0", "id": req["id"],
                                 "error": {"code": -32000, "message": "refused"}})
                         };
+                        let _ = writeln!(w, "{reply}");
+                    }
+                    "tasks/get" if task.is_some() => {
+                        let reply = json!({"jsonrpc": "2.0", "id": req["id"], "result": task});
                         let _ = writeln!(w, "{reply}");
                     }
                     _ => {}
@@ -164,6 +174,43 @@ fn a_refused_router_cancel_is_reported_not_swallowed() {
         matches!(turn.halt, Some(PlanHalt::CancelRefused(_))),
         "{:?}",
         turn.halt
+    );
+}
+
+/// #2858: the halted turn still billed up to the halt. The router's record
+/// of it is read back and returned, so the cost guard counts it.
+#[test]
+fn a_halted_planning_turn_bills_what_the_router_recorded() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ended = json!({"state": "canceled",
+        "usage": {"input_tokens": 1200, "output_tokens": 34}});
+    let seen = hung_router_answering(tmp.path(), "vpm", true, Some(ended));
+    let turn = plan_bounded(
+        tmp.path(),
+        stop_after(Duration::from_millis(200)),
+        STOP_BOUND,
+    )
+    .expect("planning must end once the kill-switch trips");
+    assert!(
+        matches!(turn.halt, Some(PlanHalt::Stopped)),
+        "{:?}",
+        turn.halt
+    );
+    assert_eq!((turn.usage.input, turn.usage.output), (1200, 34));
+    let seen = seen.lock().unwrap();
+    let id = seen
+        .iter()
+        .find(|(m, _)| m == "message/send")
+        .and_then(|(_, p)| p["task_id"].as_str().map(str::to_string))
+        .expect("planning carries its own id");
+    let get = seen
+        .iter()
+        .find(|(m, _)| m == "tasks/get")
+        .expect("usage asked for");
+    assert_eq!(
+        get.1["id"],
+        id.as_str(),
+        "the usage must be the planning turn's"
     );
 }
 
