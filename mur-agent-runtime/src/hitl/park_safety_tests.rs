@@ -76,6 +76,10 @@ async fn unattended_ask_defers_without_alert_or_memory() {
         "no extension notice for a headless ask"
     );
     assert!(inbox_entries(&inbox).is_empty(), "headless ask announced");
+    assert!(
+        parking.list().is_empty(),
+        "a headless ask whose wait ran out must not stay listed as parked"
+    );
     assert_eq!(
         s.lookup(&call("a").action_hash).await,
         None,

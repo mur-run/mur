@@ -111,11 +111,16 @@ fn approval_extended_parses_and_a_frame_without_timeout_is_dropped() {
             task_id,
             hitl_ids,
             timeout_ms,
-            timed_out,
+            reason,
         }) => assert_eq!(
-            (task_id.as_str(), hitl_ids, timeout_ms, timed_out),
-            ("t1", vec!["h1".to_string(), "h2".to_string()], 5, false),
-            "no `reason` (an older runtime) must not read as a timeout"
+            (task_id.as_str(), hitl_ids, timeout_ms, reason),
+            (
+                "t1",
+                vec!["h1".to_string(), "h2".to_string()],
+                5,
+                super::ParkReason::Unknown
+            ),
+            "no `reason` (an older runtime) reads as neither timeout nor background"
         ),
         other => panic!("expected ApprovalExtended, got {other:?}"),
     }
@@ -131,14 +136,13 @@ fn approval_extended_reads_the_reason() {
             "task_id": "t", "hitl_ids": ["h"], "timeout_ms": 1, "reason": r
         });
         match super::parse_approval_extended(&p) {
-            Some(StepEvent::ApprovalExtended { timed_out, .. }) => timed_out,
+            Some(StepEvent::ApprovalExtended { reason, .. }) => reason,
             other => panic!("{other:?}"),
         }
     };
-    assert!(with(
-        mur_agent_runtime::hitl::batch::EXTENDED_REASON_TIMEOUT
-    ));
-    assert!(!with(
-        mur_agent_runtime::hitl::batch::EXTENDED_REASON_BACKGROUND
-    ));
+    use super::ParkReason;
+    use mur_agent_runtime::hitl::batch::{EXTENDED_REASON_BACKGROUND, EXTENDED_REASON_TIMEOUT};
+    assert_eq!(with(EXTENDED_REASON_TIMEOUT), ParkReason::Timeout);
+    assert_eq!(with(EXTENDED_REASON_BACKGROUND), ParkReason::Background);
+    assert_eq!(with("snoozed"), ParkReason::Unknown, "an unknown reason");
 }

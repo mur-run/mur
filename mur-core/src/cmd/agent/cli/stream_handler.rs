@@ -345,9 +345,9 @@ fn dispatch_stream(app: &mut App, msg: StreamMsg, tx: &mpsc::Sender<StreamMsg>) 
         StreamMsg::ApprovalExtended {
             hitl_ids,
             timeout_ms,
-            timed_out,
+            reason,
             ..
-        } => super::hitl::extend_hitl(app, &hitl_ids, timeout_ms, timed_out),
+        } => super::hitl::extend_hitl(app, &hitl_ids, timeout_ms, reason),
         StreamMsg::ReviewReq(req) => review::on_request(app, req),
         StreamMsg::ReviewFinished(outcome) => review::on_finished(app, outcome),
         StreamMsg::ReviewCancelFailed(e) => review::keys::on_cancel_failed(app, &e),

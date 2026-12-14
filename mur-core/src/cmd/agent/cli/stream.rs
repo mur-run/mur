@@ -120,7 +120,7 @@ pub enum StreamMsg {
         task_id: String,
         hitl_ids: Vec<String>,
         timeout_ms: u64,
-        timed_out: bool,
+        reason: crate::a2a_dial::ParkReason,
     },
     /// The attached `/review` worker asks the UI something (P3b-§4.1).
     ReviewReq(crate::cmd::fleet::review::murmur::bridge::DriverReq),
@@ -465,12 +465,12 @@ pub fn spawn_stream(
                             task_id,
                             hitl_ids,
                             timeout_ms,
-                            timed_out,
+                            reason,
                         } => StreamMsg::ApprovalExtended {
                             task_id,
                             hitl_ids,
                             timeout_ms,
-                            timed_out,
+                            reason,
                         },
                     };
                     let _ = tx.blocking_send(msg);

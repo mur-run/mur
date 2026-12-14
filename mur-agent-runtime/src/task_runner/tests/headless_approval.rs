@@ -15,6 +15,21 @@ impl DecisionStore for Fixed {
     async fn record(&self, _r: mur_common::hitl::HitlResponse) {}
 }
 
+/// Counts what the run writes to the decision log, so a test can prove a
+/// wait that ran out is never recorded as a decision.
+#[derive(Default)]
+struct Recording(std::sync::atomic::AtomicUsize);
+
+#[async_trait::async_trait]
+impl DecisionStore for Recording {
+    async fn lookup(&self, _h: &str) -> Option<Settled> {
+        None
+    }
+    async fn record(&self, _r: mur_common::hitl::HitlResponse) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 struct Run {
     outcome: TaskOutcome,
     executed: u64,
@@ -112,6 +127,16 @@ async fn an_undecided_call_reports_approval_required_not_denied() {
 /// #2085 option C: a headless turn that opened an approval window.
 /// `answer` = what a human sends to the parked call (`None` = nobody does).
 async fn run_parked(answer: Option<bool>, wait: std::time::Duration) -> (Run, bool) {
+    let (run, listed, _) = run_parked_recording(answer, wait).await;
+    (run, listed)
+}
+
+/// [`run_parked`], also returning how many decisions the run recorded.
+async fn run_parked_recording(
+    answer: Option<bool>,
+    wait: std::time::Duration,
+) -> (Run, bool, usize) {
+    let store = Arc::new(Recording::default());
     use crate::llm::stub::SequenceLlm;
     let responses = vec![
         tool_call_response("c-1", "echo hi"),
@@ -129,7 +154,7 @@ async fn run_parked(answer: Option<bool>, wait: std::time::Duration) -> (Run, bo
         .with_pending_approvals(pa.clone())
         .with_sandbox_enforcing(true)
         .with_notifier(ntx.clone())
-        .with_decision_store(Arc::new(Fixed(None)))
+        .with_decision_store(store.clone())
         .with_hitl_timeout_secs(30)
         .with_iteration_ceiling(3);
     runner.register_client_notifier("t-park", ntx, false).await;
@@ -179,6 +204,7 @@ async fn run_parked(answer: Option<bool>, wait: std::time::Duration) -> (Run, bo
             asked: false,
         },
         listed,
+        store.0.load(Ordering::Relaxed),
     )
 }
 
@@ -213,6 +239,23 @@ async fn a_parked_call_nobody_answers_is_approval_required() {
     assert!(e.recoverable);
     assert!(e.message.contains("nobody answered"), "{}", e.message);
     assert_eq!(r.executed, 0, "fail-closed: never runs unapproved");
+}
+
+/// Re-review of #2838: the headless path turns a parked wait that ran out
+/// into a deferral — `hitl_approval_required`, recoverable — never a deny,
+/// and writes nothing to the decision log, so the next identical call asks
+/// a human again.
+#[tokio::test]
+async fn a_parked_wait_that_runs_out_defers_and_records_nothing() {
+    let (r, listed, recorded) =
+        run_parked_recording(None, std::time::Duration::from_millis(200)).await;
+    assert!(listed);
+    let e = error_of(&r.outcome);
+    assert_eq!(e.code, "hitl_approval_required", "deferred, not denied");
+    assert_ne!(e.code, "hitl_denied");
+    assert!(e.recoverable);
+    assert_eq!(r.executed, 0);
+    assert_eq!(recorded, 0, "a timeout was recorded as a decision");
 }
 
 /// #2150: a `channel/delegate` turn is one step of a fleet run. An `Ask`

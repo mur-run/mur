@@ -212,10 +212,16 @@ pub(super) fn expire_stale_hitl(app: &mut App) -> bool {
 /// `deadline` to now + `timeout_ms`, so neither the countdown nor
 /// [`expire_stale_hitl`] calls them auto-denied while they still wait.
 ///
-/// `timed_out` picks the line shown: nobody answered, or the turn was moved
-/// to the background (#2712). Posts no desktop notification — the runtime's
+/// `reason` picks the line shown: nobody answered, the turn was moved to the
+/// background (#2712), or — from a runtime that does not say — neither is
+/// claimed. Posts no desktop notification — the runtime's
 /// companion inbox entry is the one announcement (review of #2838).
-pub(super) fn extend_hitl(app: &mut App, hitl_ids: &[String], timeout_ms: u64, timed_out: bool) {
+pub(super) fn extend_hitl(
+    app: &mut App,
+    hitl_ids: &[String],
+    timeout_ms: u64,
+    reason: crate::a2a_dial::ParkReason,
+) {
     let deadline = StdInstant::now() + std::time::Duration::from_millis(timeout_ms);
     let mut moved = false;
     let shown = app.hitl.iter_mut();
@@ -247,13 +253,14 @@ pub(super) fn extend_hitl(app: &mut App, hitl_ids: &[String], timeout_ms: u64, t
     if !moved {
         return;
     }
-    let why = if timed_out {
-        "nobody answered in time"
-    } else {
-        "the turn is in the background"
+    use crate::a2a_dial::ParkReason;
+    let why = match reason {
+        ParkReason::Timeout => " — nobody answered in time,",
+        ParkReason::Background => " — the turn is in the background,",
+        ParkReason::Unknown => ",",
     };
     app.push_system_sev(
-        format!("approval still waiting — {why}, so it is parked instead of denied"),
+        format!("approval still waiting{why} so it is parked instead of denied"),
         app::Severity::Info,
     );
     app.needs_full_redraw = true;

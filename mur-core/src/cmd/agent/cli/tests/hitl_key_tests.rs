@@ -476,7 +476,7 @@ fn approval_extended_moves_only_the_named_deadlines() {
         &mut app,
         &["h1".into(), "h2".into()],
         7 * 24 * 3600 * 1000,
-        true,
+        crate::a2a_dial::ParkReason::Timeout,
     );
 
     assert!(
@@ -502,7 +502,12 @@ fn extension_inside_the_grace_keeps_the_card() {
         req.deadline = std::time::Instant::now() - std::time::Duration::from_millis(500);
     }
     assert!(!expire_stale_hitl(&mut app));
-    extend_hitl(&mut app, &["h1".into()], 7 * 24 * 3600 * 1000, true);
+    extend_hitl(
+        &mut app,
+        &["h1".into()],
+        7 * 24 * 3600 * 1000,
+        crate::a2a_dial::ParkReason::Timeout,
+    );
     assert!(app.hitl.is_some());
     assert!(!expire_stale_hitl(&mut app));
     assert!(
@@ -526,10 +531,20 @@ fn extension_after_the_cli_retired_restores_the_card() {
     assert!(expire_stale_hitl(&mut app));
     assert!(app.hitl.is_none());
 
-    extend_hitl(&mut app, &["other".into()], 1000, true);
+    extend_hitl(
+        &mut app,
+        &["other".into()],
+        1000,
+        crate::a2a_dial::ParkReason::Timeout,
+    );
     assert!(app.hitl.is_none(), "unrelated id restores nothing");
 
-    extend_hitl(&mut app, &["h1".into()], 7 * 24 * 3600 * 1000, true);
+    extend_hitl(
+        &mut app,
+        &["h1".into()],
+        7 * 24 * 3600 * 1000,
+        crate::a2a_dial::ParkReason::Timeout,
+    );
     let req = app.hitl.as_ref().expect("restored");
     assert_eq!(req.hitl_id, "h1");
     assert!(req.deadline > std::time::Instant::now());
@@ -545,19 +560,66 @@ fn approval_extended_line_names_the_reason() {
     let last = |app: &App| app.messages.last().map(|m| m.text.clone());
     let mut app = App::test_fixture_unpersisted();
     gate(&mut app);
-    extend_hitl(&mut app, &["h1".into()], 1000, false);
+    extend_hitl(
+        &mut app,
+        &["h1".into()],
+        1000,
+        crate::a2a_dial::ParkReason::Background,
+    );
     let bg = last(&app).unwrap();
     assert!(bg.contains("in the background"), "{bg}");
     assert!(!bg.contains("nobody answered"), "{bg}");
 
     let mut app = App::test_fixture_unpersisted();
     gate(&mut app);
-    extend_hitl(&mut app, &["h1".into()], 1000, true);
+    extend_hitl(
+        &mut app,
+        &["h1".into()],
+        1000,
+        crate::a2a_dial::ParkReason::Timeout,
+    );
     assert!(last(&app).unwrap().contains("nobody answered in time"));
 
     let mut app = App::test_fixture_unpersisted();
     gate(&mut app);
     let before = app.messages.len();
-    extend_hitl(&mut app, &["not-ours".into()], 1000, true);
+    extend_hitl(
+        &mut app,
+        &["not-ours".into()],
+        1000,
+        crate::a2a_dial::ParkReason::Timeout,
+    );
     assert_eq!(app.messages.len(), before);
+}
+
+/// Re-review of #2838: a notice with no `reason` (an older runtime) or one
+/// this client does not know, taken from the wire to the line shown, claims
+/// neither "nobody answered" nor "in the background" — but still says the
+/// approval is parked, not denied.
+#[test]
+fn approval_extended_without_a_known_reason_claims_neither() {
+    let frames = [
+        serde_json::json!({ "task_id": "t1", "hitl_ids": ["h1"], "timeout_ms": 1000 }),
+        serde_json::json!({
+            "task_id": "t1", "hitl_ids": ["h1"], "timeout_ms": 1000, "reason": "snoozed"
+        }),
+    ];
+    for p in frames {
+        let Some(crate::a2a_dial::StepEvent::ApprovalExtended {
+            hitl_ids,
+            timeout_ms,
+            reason,
+            ..
+        }) = crate::a2a_dial::parse_approval_extended(&p)
+        else {
+            panic!("expected ApprovalExtended from {p}");
+        };
+        let mut app = App::test_fixture_unpersisted();
+        gate(&mut app);
+        extend_hitl(&mut app, &hitl_ids, timeout_ms, reason);
+        let line = app.messages.last().map(|m| m.text.clone()).unwrap();
+        assert!(line.contains("parked instead of denied"), "{line}");
+        assert!(!line.contains("nobody answered"), "{line}");
+        assert!(!line.contains("background"), "{line}");
+    }
 }
