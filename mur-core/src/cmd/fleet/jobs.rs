@@ -87,8 +87,10 @@ pub(crate) fn channel_terminal_status(events: &[ChannelEvent]) -> Option<JobStat
 ///     matched to this job's run; it covers a run that crashed after the
 ///     channel finished but before it stamped the yaml.
 ///  3. **Orphan staleness** — otherwise, if `started_at` parses and is
-///     `RUNNING_GRACE_SECS` old, the job has no live run (the four-day
-///     `019f69d8`). Mark `failed(orphaned)`.
+///     `RUNNING_GRACE_SECS` old, the orphan heuristic marks it
+///     `failed(orphaned)` (the four-day `019f69d8`). This is age only: it does
+///     not confirm the run is gone, so a run still alive past the grace
+///     period is marked too.
 ///  4. Otherwise leave it `running`. An unparsable `started_at` only defeats
 ///     rule 3; it does not stop rule 2.
 pub(crate) fn reconcile_running(
