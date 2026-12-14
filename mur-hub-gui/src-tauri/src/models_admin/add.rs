@@ -27,22 +27,53 @@ use mur_common::route::RouteTier;
 use mur_common::secret::SecretRef;
 use mur_core::model_prices;
 use secrecy::ExposeSecret;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// The three Keychain operations `add_models` needs. Production uses the OS
 /// Keychain; tests use an in-memory map.
-pub(crate) trait KeychainStore {
-    async fn get(&self, service: &str, account: &str) -> Result<Option<String>, String>;
-    async fn set(&self, service: &str, account: &str, value: &str) -> Result<(), String>;
-    async fn delete(&self, service: &str, account: &str) -> Result<(), String>;
+///
+/// The futures are `Send` so an add can run on its own spawned task
+/// ([`add_models_detached`]) whatever store it is given.
+pub(crate) trait KeychainStore: Send + Sync {
+    fn get(
+        &self,
+        service: &str,
+        account: &str,
+    ) -> impl Future<Output = Result<Option<String>, String>> + Send;
+    fn set(
+        &self,
+        service: &str,
+        account: &str,
+        value: &str,
+    ) -> impl Future<Output = Result<(), String>> + Send;
+    fn delete(
+        &self,
+        service: &str,
+        account: &str,
+    ) -> impl Future<Output = Result<(), String>> + Send;
 }
 
 /// Serializes every read-modify-write of the model registry (and the shared
 /// Keychain item an add touches) among this process's tasks. Taken before
 /// the file lock so tasks queue here instead of parking blocking-pool
 /// threads on the flock.
+#[cfg_attr(test, allow(dead_code))]
 pub(crate) static REGISTRY_WRITE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// The in-process mutex guarding `path`. Production has one registry and so
+/// one mutex. Test builds give every registry path its own, so a test that
+/// holds a lock can only be waited on by writers of its own temp registry —
+/// a parallel test can never take the lock in its place.
+#[cfg(not(test))]
+fn registry_mutex(_path: &Path) -> &'static tokio::sync::Mutex<()> {
+    &REGISTRY_WRITE
+}
+
+#[cfg(test)]
+fn registry_mutex(path: &Path) -> &'static tokio::sync::Mutex<()> {
+    tests::registry_mutex(path)
+}
 
 /// Both halves of the registry critical section: the in-process mutex, then
 /// the cross-process file lock (blocking, so taken on the blocking pool).
@@ -95,7 +126,11 @@ impl RegistryGuard {
 }
 
 pub(crate) async fn lock_registry(path: &Path) -> Result<RegistryGuard, String> {
-    let task = REGISTRY_WRITE.lock().await;
+    #[cfg(test)]
+    tests::lock_event(path, tests::LockEvent::Wanted);
+    let task = registry_mutex(path).lock().await;
+    #[cfg(test)]
+    tests::lock_event(path, tests::LockEvent::Taken);
     let p = path.to_path_buf();
     let file = tokio::task::spawn_blocking(move || ModelRegistry::lock(&p))
         .await
@@ -104,6 +139,21 @@ pub(crate) async fn lock_registry(path: &Path) -> Result<RegistryGuard, String> 
     Ok(RegistryGuard {
         locks: Arc::new(Locks { file, _task: task }),
     })
+}
+
+/// The `add_models` command body: run the add on its own task and wait for
+/// it. Dropping the returned future (a cancelled command) does not stop the
+/// add, so it cannot be cut off between its Keychain write and the registry
+/// save or rollback.
+pub(crate) async fn add_models_detached(
+    keychain: Arc<impl KeychainStore + 'static>,
+    registry_path: PathBuf,
+    mur_home: PathBuf,
+    req: AddRequest,
+) -> Result<(), String> {
+    tokio::spawn(async move { add_models_with(&*keychain, &registry_path, &mur_home, req).await })
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 pub(crate) struct OsKeychain;

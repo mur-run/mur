@@ -1,24 +1,26 @@
 use super::*;
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::collections::BTreeMap;
 
-/// In-memory Keychain. Single-threaded tests, so `RefCell` is enough.
+/// In-memory Keychain. A `Mutex` only because [`KeychainStore`] is `Sync`.
 #[derive(Default)]
 struct FakeKeychain {
-    items: RefCell<BTreeMap<(String, String), String>>,
+    items: std::sync::Mutex<BTreeMap<(String, String), String>>,
 }
 
 impl FakeKeychain {
     fn with(service: &str, account: &str, value: &str) -> Self {
         let k = Self::default();
         k.items
-            .borrow_mut()
+            .lock()
+            .unwrap()
             .insert((service.into(), account.into()), value.into());
         k
     }
     fn value(&self, service: &str, account: &str) -> Option<String> {
         self.items
-            .borrow()
+            .lock()
+            .unwrap()
             .get(&(service.to_string(), account.to_string()))
             .cloned()
     }
@@ -30,13 +32,15 @@ impl KeychainStore for FakeKeychain {
     }
     async fn set(&self, service: &str, account: &str, value: &str) -> Result<(), String> {
         self.items
-            .borrow_mut()
+            .lock()
+            .unwrap()
             .insert((service.into(), account.into()), value.into());
         Ok(())
     }
     async fn delete(&self, service: &str, account: &str) -> Result<(), String> {
         self.items
-            .borrow_mut()
+            .lock()
+            .unwrap()
             .remove(&(service.to_string(), account.to_string()));
         Ok(())
     }
@@ -184,7 +188,7 @@ struct GatedKeychain {
     park_on: String,
     parked: tokio::sync::Notify,
     release: tokio::sync::Notify,
-    on_set: Box<dyn Fn(&str)>,
+    on_set: Box<dyn Fn(&str) + Send + Sync>,
 }
 
 impl KeychainStore for GatedKeychain {
@@ -280,10 +284,56 @@ pub(super) fn wait_at_save_gate(path: &Path) {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum LockEvent {
+    /// About to wait for the in-process registry mutex.
+    Wanted,
+    /// Got it.
+    Taken,
+}
+
+/// Every [`LockEvent`], keyed by registry path so parallel tests never see
+/// each other's events.
+static LOCK_EVENTS: std::sync::Mutex<Vec<(std::path::PathBuf, LockEvent)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Called by [`lock_registry`] around its wait for the in-process mutex.
+pub(super) fn lock_event(path: &Path, event: LockEvent) {
+    LOCK_EVENTS
+        .lock()
+        .unwrap()
+        .push((path.to_path_buf(), event));
+}
+
+/// One in-process registry mutex per registry path; see
+/// [`super::registry_mutex`]. Leaked: a handful per test run.
+static REGISTRY_MUTEXES: std::sync::Mutex<
+    Vec<(std::path::PathBuf, &'static tokio::sync::Mutex<()>)>,
+> = std::sync::Mutex::new(Vec::new());
+
+pub(super) fn registry_mutex(path: &Path) -> &'static tokio::sync::Mutex<()> {
+    let mut all = REGISTRY_MUTEXES.lock().unwrap();
+    if let Some((_, m)) = all.iter().find(|(p, _)| p == path) {
+        return m;
+    }
+    let m: &'static _ = Box::leak(Box::new(tokio::sync::Mutex::const_new(())));
+    all.push((path.to_path_buf(), m));
+    m
+}
+
+fn lock_events(path: &Path, event: LockEvent) -> usize {
+    LOCK_EVENTS
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(p, e)| p == path && *e == event)
+        .count()
+}
+
 /// A writer is cancelled while its save is running on the blocking pool. The
 /// next writer must not get the lock until that save has landed — otherwise
 /// it loads the old file and the late save overwrites what it wrote.
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn cancelled_save_keeps_the_lock_until_the_write_lands() {
     let dir = tempfile::tempdir().unwrap();
     let path = seed_registry(dir.path(), "anthropic");
@@ -320,9 +370,17 @@ async fn cancelled_save_keeps_the_lock_until_the_write_lands() {
             guard.save(&reg).await
         }
     });
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-    assert!(
-        !second.is_finished(),
+    // On this current-thread runtime the second writer yields only once its
+    // lock request is Pending: had the lock been free it would already have
+    // taken it in the same poll. So no sleep is needed to know it is waiting.
+    // The mutex is this registry's own (test builds key it by path), so the
+    // only holder it can be waiting on is the cancelled save.
+    while lock_events(&path, LockEvent::Wanted) < 2 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        lock_events(&path, LockEvent::Taken),
+        1,
         "second writer got the lock while the cancelled save was still running"
     );
     release_tx.send(()).unwrap();
@@ -337,4 +395,97 @@ async fn cancelled_save_keeps_the_lock_until_the_write_lands() {
         reg.models.contains_key("second"),
         "the late save overwrote the next writer"
     );
+}
+
+/// Thread-safe Keychain whose `set` of one value parks until released, and
+/// which signals once the previous credential has been written back.
+struct ParkingKeychain {
+    items: std::sync::Mutex<BTreeMap<(String, String), String>>,
+    park_on: String,
+    restore_to: String,
+    parked: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+    restored: tokio::sync::Notify,
+}
+
+impl ParkingKeychain {
+    fn value(&self, service: &str, account: &str) -> Option<String> {
+        self.items
+            .lock()
+            .unwrap()
+            .get(&(service.to_string(), account.to_string()))
+            .cloned()
+    }
+}
+
+impl KeychainStore for ParkingKeychain {
+    async fn get(&self, service: &str, account: &str) -> Result<Option<String>, String> {
+        Ok(self.value(service, account))
+    }
+    async fn set(&self, service: &str, account: &str, value: &str) -> Result<(), String> {
+        self.items
+            .lock()
+            .unwrap()
+            .insert((service.into(), account.into()), value.into());
+        if value == self.park_on {
+            self.parked.notify_one();
+            self.release.notified().await;
+        }
+        if value == self.restore_to {
+            self.restored.notify_one();
+        }
+        Ok(())
+    }
+    async fn delete(&self, service: &str, account: &str) -> Result<(), String> {
+        self.items
+            .lock()
+            .unwrap()
+            .remove(&(service.to_string(), account.to_string()));
+        Ok(())
+    }
+}
+
+/// The command is cancelled after its Keychain write and before the registry
+/// save. The save then fails, and the detached add must still put the
+/// previous credential back — a dropped command may not strand the new key.
+#[tokio::test(flavor = "current_thread")]
+async fn cancelled_add_still_restores_the_keychain_when_the_save_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = seed_registry(dir.path(), "anthropic");
+    let kc = Arc::new(ParkingKeychain {
+        items: std::sync::Mutex::new(BTreeMap::from([(
+            (SVC.to_string(), "anthropic".to_string()),
+            "sk-old".to_string(),
+        )])),
+        park_on: "sk-new".into(),
+        restore_to: "sk-old".into(),
+        parked: tokio::sync::Notify::new(),
+        release: tokio::sync::Notify::new(),
+        restored: tokio::sync::Notify::new(),
+    });
+    // Thread-local; the detached add runs on this same current-thread runtime.
+    break_registry_save();
+
+    // The `add_models` command body, with a test Keychain.
+    let command = tokio::spawn(add_models_detached(
+        Arc::clone(&kc),
+        path.clone(),
+        dir.path().to_path_buf(),
+        req("anthropic", None, "sk-new"),
+    ));
+    kc.parked.notified().await;
+    command.abort();
+    assert!(command.await.unwrap_err().is_cancelled());
+
+    kc.release.notify_one();
+    let restored =
+        tokio::time::timeout(std::time::Duration::from_secs(10), kc.restored.notified()).await;
+    unbreak_registry_save();
+    assert!(
+        restored.is_ok(),
+        "the cancelled add never restored the previous credential"
+    );
+    assert_eq!(kc.value(SVC, "anthropic").as_deref(), Some("sk-old"));
+    let reg = ModelRegistry::load_from(&path).unwrap();
+    assert!(!reg.models.contains_key("new_alias"));
 }
