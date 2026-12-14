@@ -74,14 +74,15 @@ fn replays_after_a_failed_save(status: JobStatus, error: &str) {
 
     jobs_writable(h, false);
     assert!(!save_outcome(h, "dev", &finished(&job, status, error)));
-    // A second failure (the next run's recovery) keeps record and request.
-    recover(h, "dev");
+    // A second failure (the next run's recovery) keeps record and request,
+    // and is an error: the caller must not claim past it.
+    assert!(recover(h, "dev").is_err());
     jobs_writable(h, true);
     assert_eq!(on_disk(h, &job.id).status, JobStatus::Running);
     assert!(has_pending(h, &job.id), "the decided outcome is on record");
     assert!(control::is_cancel_for(h, "dev", &job.id));
 
-    recover(h, "dev");
+    recover(h, "dev").unwrap();
     let j = on_disk(h, &job.id);
     assert_eq!(j.status, status);
     assert_eq!(j.error.as_deref(), Some(error));
@@ -113,7 +114,7 @@ fn a_request_without_a_recorded_outcome_ends_the_job_failed() {
     let job = running(h, "j");
     control::request_cancel(h, "dev", &job.id).unwrap();
 
-    recover(h, "dev");
+    recover(h, "dev").unwrap();
     let j = on_disk(h, &job.id);
     assert_eq!(j.status, JobStatus::Failed);
     assert_eq!(j.error.as_deref(), Some(UNRECORDED_ERROR));
@@ -131,7 +132,7 @@ fn a_record_for_an_already_saved_job_is_dropped_not_replayed() {
     write_pending(h, "dev", &finished(&job, JobStatus::Failed, REFUSED)).unwrap();
     jobs::save_job(h, "dev", &finished(&job, JobStatus::Done, "")).unwrap();
 
-    recover(h, "dev");
+    recover(h, "dev").unwrap();
     assert_eq!(on_disk(h, &job.id).status, JobStatus::Done);
     assert!(!has_pending(h, &job.id));
 }
@@ -144,7 +145,7 @@ fn a_request_written_between_recovery_and_the_sweep_survives() {
     let tmp = home();
     let h = tmp.path();
     let job = running(h, "j");
-    recover(h, "dev");
+    recover(h, "dev").unwrap();
     control::request_cancel(h, "dev", &job.id).unwrap();
     sweep_settled(h, "dev");
     assert!(control::is_cancel_for(h, "dev", &job.id));
@@ -268,4 +269,41 @@ fn paused_checkpoint(job_id: &str) -> Checkpoint {
         paused_at: "2026-10-22T00:00:00Z".into(),
         binary_version: "test".into(),
     }
+}
+
+/// Full-pass review P1-1: a refused cancel whose outcome cannot be saved,
+/// with another job queued behind it. While the save keeps failing, the
+/// claim must fail too: the next job stays `Queued`, the old one `Running`
+/// with its record and request. Once storage recovers, the old job settles
+/// first and only then is the next one claimed.
+#[test]
+fn a_recovery_that_cannot_save_blocks_the_next_claim() {
+    let tmp = home();
+    let h = tmp.path();
+    let stuck = running(h, "stuck");
+    let queued = jobs::enqueue_job(h, "dev", "next", "cli").unwrap();
+    control::request_cancel(h, "dev", &stuck.id).unwrap();
+    write_pending(h, "dev", &finished(&stuck, JobStatus::Failed, REFUSED)).unwrap();
+
+    // Only the stuck job's save fails: a directory squats on its temp file.
+    // A read-only jobs dir would fail the claim's own save too, and pass
+    // this test even with the recovery error swallowed.
+    let squat = jobs::jobs_dir(h, "dev").join(format!("{}.yaml.tmp", stuck.id));
+    std::fs::create_dir(&squat).unwrap();
+    let claim = super::super::iteration_goal(h, "dev", "standing");
+    std::fs::remove_dir(&squat).unwrap();
+    assert!(claim.is_err(), "no claim past an unsaved outcome");
+    assert_eq!(on_disk(h, &queued.id).status, JobStatus::Queued);
+    assert_eq!(on_disk(h, &stuck.id).status, JobStatus::Running);
+    assert!(has_pending(h, &stuck.id));
+    assert!(control::is_cancel_for(h, "dev", &stuck.id));
+
+    let (_, claimed) = super::super::iteration_goal(h, "dev", "standing").unwrap();
+    assert_eq!(claimed.unwrap().id, queued.id);
+    let j = on_disk(h, &stuck.id);
+    assert_eq!(
+        (j.status, j.error.as_deref()),
+        (JobStatus::Failed, Some(REFUSED))
+    );
+    assert!(!control::is_cancel_for(h, "dev", &stuck.id));
 }

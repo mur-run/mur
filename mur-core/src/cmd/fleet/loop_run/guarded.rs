@@ -669,6 +669,7 @@ async fn run_guarded_inner(
             cancel::clear_satisfied(&cancel_latch, mur_home, name, active_job.as_ref(), saved);
             break halt.stop;
         }
+        // Not cancelable past this point: see `cancel`'s scope boundary.
         // Marker policies need an explicit router synthesis turn. Planning is
         // JSON-only, and delegated workers cannot speak for the router, so
         // without this phase no one can legitimately emit the convergence

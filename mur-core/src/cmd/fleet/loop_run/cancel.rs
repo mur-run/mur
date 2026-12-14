@@ -5,6 +5,11 @@
 //! sets a latch; this module is what the loop does with the answer. The
 //! router's planning turn polls the same sentinel once the job is claimed
 //! ([`planning_cancelled`]), so a cancel is not held back until the DAG starts.
+//!
+//! Scope boundary: the router's synthesis turn is NOT cancelable. The latch
+//! is read once, when the DAG returns; a request that lands after that point
+//! does not interrupt synthesis, and the job ends `Done`. The CLI surface
+//! (PR4/4) must not offer cancel for a job in this phase.
 
 use super::guarded_steps::{JobExit, settle_iteration_exit};
 use super::job_events::{CancelReason, FleetJobPayload};

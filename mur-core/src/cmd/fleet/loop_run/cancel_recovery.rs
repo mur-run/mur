@@ -25,7 +25,7 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use mur_common::fleet::{Job, JobStatus};
 
 use crate::cmd::fleet::{control, jobs, store};
@@ -138,13 +138,13 @@ fn pending_outcomes(mur_home: &Path, name: &str) -> Result<Vec<Job>> {
 /// ([`UNRECORDED_ERROR`]). A paused run's job is left alone: its cancel is
 /// the resume's to act on. A save that fails again keeps the record and the
 /// request, so the next claim retries.
-pub(super) fn recover(mur_home: &Path, name: &str) {
-    if let Err(error) = try_recover(mur_home, name) {
-        tracing::warn!(fleet = %name, %error, "fleet loop: cancel recovery skipped");
-    }
-}
-
-fn try_recover(mur_home: &Path, name: &str) -> Result<()> {
+///
+/// Fail-closed: an error here (a listing that cannot be read, or an outcome
+/// that still cannot be saved) is returned, and the caller must not claim
+/// another job. Claiming past a job that still reads `Running`, whose member
+/// may have refused the cancel and still be working, would run two jobs at
+/// once with one of them unrecorded (PR #2823 review, full pass, P1-1).
+pub(super) fn recover(mur_home: &Path, name: &str) -> Result<()> {
     // The paused run's job, if any. A pause whose checkpoint cannot be read
     // could name any `Running` job: leave it all for the resume or the stop.
     let paused = match control::paused_run_id(mur_home, name) {
@@ -174,7 +174,7 @@ fn try_recover(mur_home: &Path, name: &str) -> Result<()> {
             }
             continue;
         }
-        settle(mur_home, name, outcome);
+        settle(mur_home, name, outcome)?;
     }
     for job in &jobs {
         if !requested.contains(&job.id)
@@ -187,22 +187,27 @@ fn try_recover(mur_home: &Path, name: &str) -> Result<()> {
         job.status = JobStatus::Failed;
         job.error = Some(UNRECORDED_ERROR.to_string());
         job.finished_at = Some(chrono::Utc::now().to_rfc3339());
-        settle(mur_home, name, &job);
+        settle(mur_home, name, &job)?;
     }
     Ok(())
 }
 
 /// Save a recovered outcome; once it is on disk, drop its record and request.
-fn settle(mur_home: &Path, name: &str, job: &Job) {
-    if let Err(error) = jobs::save_job(mur_home, name, job) {
-        tracing::warn!(fleet = %name, job = %job.id, %error, "fleet loop: recovered outcome still not saved; request kept");
-        return;
-    }
+/// A save that fails keeps both and is returned: the job still reads
+/// `Running`, so nothing may be claimed after it.
+fn settle(mur_home: &Path, name: &str, job: &Job) -> Result<()> {
+    jobs::save_job(mur_home, name, job).with_context(|| {
+        format!(
+            "job {} has a cancel outcome that cannot be saved; no further job is claimed until it is",
+            job.id
+        )
+    })?;
     forget_pending(mur_home, name, &job.id);
     if let Err(error) = control::clear_cancel(mur_home, name, &job.id) {
         // The job is terminal now; the next sweep takes the request.
         tracing::warn!(fleet = %name, job = %job.id, %error, "fleet loop: cancel request not removed");
     }
+    Ok(())
 }
 
 /// Remove the cancel requests that are moot: listed first, then judged

@@ -338,7 +338,8 @@ fn iteration_goal(
     // from channel state) and whether or not anything is queued: finish any
     // job a cancel touched whose outcome never reached its job file, from
     // the recorded outcome, never from the request alone (PR #2823 review).
-    cancel_recovery::recover(mur_home, fleet_name);
+    // An outcome that cannot be saved ends the run here: no claim past it.
+    cancel_recovery::recover(mur_home, fleet_name)?;
     if let Some(mut job) = super::jobs::next_queued(mur_home, fleet_name)? {
         // Before the claim: drop only requests whose job can no longer run.
         // A queued, running or paused job's request always survives.
