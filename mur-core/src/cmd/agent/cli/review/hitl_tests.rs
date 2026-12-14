@@ -202,7 +202,7 @@ async fn review_hitl_ui_never_calls_respond_hitl() {
 async fn review_hitl_timeout_denies() {
     let (_h, mut app) = attached_app();
     let mut r = req("H-1", "ls");
-    r.deadline = std::time::Instant::now();
+    r.deadline = std::time::Instant::now() - crate::cmd::agent::cli::stream::HITL_LAPSE_GRACE;
     let rx = gate(&mut app, r);
     assert!(expire_stale_hitl(&mut app), "the stale gate retires");
     assert_eq!(rx.try_recv(), Ok(false), "timeout → deny");

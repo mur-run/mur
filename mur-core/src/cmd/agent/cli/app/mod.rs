@@ -124,6 +124,11 @@ pub struct App {
     /// operator presses `y`, that keystroke would otherwise land in the
     /// composer as text.
     pub hitl_resolved_at: Option<std::time::Instant>,
+    /// #2770: the last request `expire_stale_hitl` retired unanswered. If the
+    /// runtime's `tool/approval_extended` for it arrives after all, the
+    /// request is still live there, so `extend_hitl` puts it back on screen
+    /// instead of leaving the operator told "auto-denied".
+    pub hitl_lapsed: Option<(String, HitlRequest)>,
     /// Which row of the approval menu is highlighted. A single stray keystroke
     /// must never hand a tool blanket approval, so the session-wide grants are
     /// not bare keys at all: they are menu rows the operator must move to and
@@ -472,6 +477,7 @@ impl App {
             hitl: None,
             hitl_queue: std::collections::VecDeque::new(),
             hitl_resolved_at: None,
+            hitl_lapsed: None,
             hitl_selected: 0,
             hitl_origin: crate::cmd::fleet::review::murmur::bridge::HitlOrigin::Own,
             review_gate: Default::default(),

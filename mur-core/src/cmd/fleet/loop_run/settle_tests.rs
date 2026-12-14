@@ -57,7 +57,7 @@ fn a_failed_job_save_does_not_stop_the_settle_bookkeeping() {
 
     let mut job = running_job();
     let progress_state = Mutex::new(progress_record());
-    let ((), events) = capture_warnings(|| {
+    let (job_saved, events) = capture_warnings(|| {
         settle_iteration_exit(
             home,
             "dev",
@@ -70,6 +70,7 @@ fn a_failed_job_save_does_not_stop_the_settle_bookkeeping() {
     });
 
     // The save was attempted, failed, and was reported for this job ...
+    assert!(!job_saved, "settle must report the failed job save");
     assert_eq!(events.matches(SAVE_FAILED_EVENT).count(), 1, "{events}");
     assert!(events.contains("job_id=abcd1234-settle"), "{events}");
     assert!(events.contains("status=Canceled"), "{events}");

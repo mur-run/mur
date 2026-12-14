@@ -314,6 +314,30 @@ pub enum StepEvent {
     /// The egress proxy refused a scoped MCP server a host (#1907). Not tied
     /// to a step: it arrives on the runtime's broadcast while a turn streams.
     EgressDenied(mur_common::egress_event::EgressDenied),
+    /// #2770: approvals of this turn nobody answered in time were parked, not
+    /// denied. `timeout_ms` is their new wait, counted from receipt.
+    /// `reason` says why; a runtime that sends none reads `Unknown`.
+    ApprovalExtended {
+        task_id: String,
+        hitl_ids: Vec<String>,
+        timeout_ms: u64,
+        reason: ParkReason,
+    },
+}
+
+/// Parse the `params` of a `tool/approval_extended` notification.
+pub fn parse_approval_extended(p: &Value) -> Option<StepEvent> {
+    Some(StepEvent::ApprovalExtended {
+        task_id: p.get("task_id")?.as_str()?.to_string(),
+        hitl_ids: p
+            .get("hitl_ids")?
+            .as_array()?
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect(),
+        timeout_ms: p.get("timeout_ms")?.as_u64()?,
+        reason: ParkReason::from_wire(p.get("reason").and_then(Value::as_str)),
+    })
 }
 
 /// Parse the `params` of a `step/tokens` notification, or `None` when the
@@ -596,6 +620,14 @@ pub fn dial_message_streaming_polled(
                 }
                 continue;
             }
+            if v.get("method").and_then(Value::as_str)
+                == Some(mur_agent_runtime::hitl::batch::APPROVAL_EXTENDED_METHOD)
+            {
+                if let Some(ev) = v.get("params").and_then(parse_approval_extended) {
+                    on_step(ev);
+                }
+                continue;
+            }
             if v.get("method").and_then(Value::as_str) == Some("tool/approval_needed") {
                 if let Some(params) = v.get("params").cloned() {
                     let asked = Instant::now();
@@ -738,6 +770,8 @@ fn dial_ephemeral(
 
 mod deadline;
 pub use deadline::dial_method_until;
+mod park_reason;
+pub use park_reason::ParkReason;
 
 #[cfg(test)]
 mod tests;

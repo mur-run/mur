@@ -34,16 +34,25 @@ pub(crate) const STOPPED_REASON: &str = "stopped: the kill-switch was engaged (`
 pub const PAUSED_REASON: &str =
     "paused: `mur fleet pause` halted this run at a safe point; it resumes from here";
 
+/// What a step halted by a single-job cancel says about itself. Unlike the
+/// kill-switch it ends one job, not the fleet: the loop goes on to the next.
+pub const CANCELED_REASON: &str =
+    "canceled: `mur fleet cancel` ended this job; the loop continues with the next one";
+
 /// Why a run was halted from outside. `Stop` is the kill-switch and ends the
 /// run for good; `Pause` halts it the same way but leaves it resumable, so the
 /// executor must close the channel differently (pause/resume design §5.2).
 /// `Limit` is a run limit (e.g. `cost_usd`) that ended the run as `Stop`
 /// does; it carries the text halted steps report, so a limit is never
-/// mistaken for an operator's `mur fleet stop` (#2130).
+/// mistaken for an operator's `mur fleet stop` (#2130). `Cancel` ends one job
+/// the same way but is not a fleet-wide stop: the run halts as `Stopped` and
+/// its steps carry [`CANCELED_REASON`]. Precedence, highest first: Stop,
+/// Cancel, Limit, Pause.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HaltReason {
     Stop,
     Pause,
+    Cancel,
     Limit(String),
 }
 
@@ -71,6 +80,7 @@ pub(super) fn stop_requested(opts: &DagExecOptions<'_>) -> bool {
 pub(super) fn halted_reason_text(opts: &DagExecOptions<'_>) -> String {
     match halt_reason(opts) {
         Some(HaltReason::Pause) => PAUSED_REASON.to_string(),
+        Some(HaltReason::Cancel) => CANCELED_REASON.to_string(),
         Some(HaltReason::Limit(why)) => why,
         _ => STOPPED_REASON.to_string(),
     }

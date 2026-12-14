@@ -87,22 +87,24 @@ pub async fn claude_models_list() -> Result<Vec<SubscriptionModelView>, String> 
 }
 
 #[tauri::command]
-pub fn claude_models_add(picks: Vec<SubscriptionModelPick>) -> Result<(), String> {
+pub async fn claude_models_add(picks: Vec<SubscriptionModelPick>) -> Result<(), String> {
     let path = ModelRegistry::default_path().map_err(|e| e.to_string())?;
-    let mut reg = ModelRegistry::load_from(&path).map_err(|e| e.to_string())?;
+    let guard = crate::models_admin::lock_registry(&path).await?;
+    let mut reg = guard.load().await?;
     add_subscription_models(&mut reg, CLAUDE_PROVIDER, CLAUDE_GATEWAY_BASE, &picks)?;
-    reg.save_to(&path).map_err(|e| e.to_string())
+    guard.save(&reg).await
 }
 
 /// Registry entries only. The Claude Code login and the gateway are
 /// untouched — every other Claude Code client keeps working.
 #[tauri::command]
-pub fn claude_disconnect() -> Result<u32, String> {
+pub async fn claude_disconnect() -> Result<u32, String> {
     let path = ModelRegistry::default_path().map_err(|e| e.to_string())?;
-    let mut reg = ModelRegistry::load_from(&path).map_err(|e| e.to_string())?;
+    let guard = crate::models_admin::lock_registry(&path).await?;
+    let mut reg = guard.load().await?;
     let removed = disconnect_subscription(&mut reg, CLAUDE_PROVIDER);
     if removed > 0 {
-        reg.save_to(&path).map_err(|e| e.to_string())?;
+        guard.save(&reg).await?;
     }
     Ok(removed)
 }

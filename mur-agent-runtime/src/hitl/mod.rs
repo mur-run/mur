@@ -6,6 +6,7 @@ pub mod authority;
 pub mod batch;
 pub mod integrity;
 pub mod intent;
+pub mod park_alert;
 pub mod parked;
 pub mod remembered;
 pub mod reviewer_registry;
@@ -16,6 +17,10 @@ pub mod store;
 
 pub use ssh::ssh_action_hash;
 
+#[cfg(test)]
+mod park_on_timeout_tests;
+#[cfg(test)]
+mod park_safety_tests;
 #[cfg(test)]
 mod store_integrity_tests;
 #[cfg(test)]

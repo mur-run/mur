@@ -20,6 +20,13 @@ use crate::a2a_dial::{DialMode, dial_message_streaming, dial_method};
 /// drains them every frame; this only bounds a runaway burst.
 pub const STREAM_CHANNEL_CAP: usize = 512;
 
+/// How long past a request's deadline the CLI keeps it open, waiting for the
+/// runtime's verdict (park → `tool/approval_extended`, or deny), before
+/// retiring it as timed out. The runtime sends the extension the moment its
+/// own deadline fires over a local socket; this only has to cover scheduling
+/// jitter and clock skew between the two processes, not a network.
+pub const HITL_LAPSE_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// One event from the streaming worker to the UI loop. Every turn-scoped
 /// variant carries the originating `task_id` so the UI can drop late events
 /// from a cancelled / superseded worker (the channel is shared across turns).
@@ -107,6 +114,14 @@ pub enum StreamMsg {
     /// The egress proxy blocked a host (#1907). Turn-independent: the chip
     /// stays useful after the turn that triggered it ends.
     EgressDenied(mur_common::egress_event::EgressDenied),
+    /// #2770: the runtime parked these unanswered approvals instead of
+    /// denying them; their countdown moves to receipt + `timeout_ms`.
+    ApprovalExtended {
+        task_id: String,
+        hitl_ids: Vec<String>,
+        timeout_ms: u64,
+        reason: crate::a2a_dial::ParkReason,
+    },
     /// The attached `/review` worker asks the UI something (P3b-§4.1).
     ReviewReq(crate::cmd::fleet::review::murmur::bridge::DriverReq),
     /// The attached `/review` worker ended; sent once, last (P3b-§7.2).
@@ -140,7 +155,8 @@ impl StreamMsg {
             | StreamMsg::TurnLost { task_id, .. }
             | StreamMsg::StepStarted { task_id, .. }
             | StreamMsg::StepCompleted { task_id, .. }
-            | StreamMsg::StepTokens { task_id, .. } => Some(task_id),
+            | StreamMsg::StepTokens { task_id, .. }
+            | StreamMsg::ApprovalExtended { task_id, .. } => Some(task_id),
             StreamMsg::Note(_)
             | StreamMsg::EgressDenied(_)
             | StreamMsg::Expired { .. }
@@ -217,6 +233,15 @@ impl HitlRequest {
     /// Time left before the runtime denies this request on its own.
     pub fn remaining(&self, now: std::time::Instant) -> std::time::Duration {
         self.deadline.saturating_duration_since(now)
+    }
+
+    /// When the CLI may call this request dead without hearing from the
+    /// runtime: the deadline plus [`HITL_LAPSE_GRACE`]. #2770: an attended
+    /// runtime decides AT the deadline whether to deny or park, and says so
+    /// only then (`tool/approval_extended`); retiring at the deadline itself
+    /// raced that notice and could report a parked call as auto-denied.
+    pub fn retire_at(&self) -> std::time::Instant {
+        self.deadline + HITL_LAPSE_GRACE
     }
 
     fn from_value(v: Value, deadline: std::time::Instant) -> Self {
@@ -436,6 +461,17 @@ pub fn spawn_stream(
                             tokens,
                         },
                         crate::a2a_dial::StepEvent::EgressDenied(ev) => StreamMsg::EgressDenied(ev),
+                        crate::a2a_dial::StepEvent::ApprovalExtended {
+                            task_id,
+                            hitl_ids,
+                            timeout_ms,
+                            reason,
+                        } => StreamMsg::ApprovalExtended {
+                            task_id,
+                            hitl_ids,
+                            timeout_ms,
+                            reason,
+                        },
                     };
                     let _ = tx.blocking_send(msg);
                 },

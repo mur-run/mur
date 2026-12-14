@@ -183,12 +183,15 @@ fn send_deny_reason(app: &mut App, tx: &mpsc::Sender<StreamMsg>) {
 /// Returns whether anything was retired.
 pub(super) fn expire_stale_hitl(app: &mut App) -> bool {
     let Some(req) = &app.hitl else { return false };
-    if StdInstant::now() < req.deadline {
+    // Not at `deadline`: the runtime may still park it (#2770). See
+    // [`HitlRequest::retire_at`].
+    if StdInstant::now() < req.retire_at() {
         return false;
     }
     let tool = req.tool_name.clone();
     let step = req.step_id.clone();
-    app.hitl = None;
+    let task = app.current_task_id.clone().unwrap_or_default();
+    app.hitl_lapsed = app.hitl.take().map(|r| (task, r));
     review::hitl::settle_cleared(app);
     // Same swallow window as a normal decision: a key pressed just as the gate
     // died must not land in the composer as text.
@@ -202,6 +205,65 @@ pub(super) fn expire_stale_hitl(app: &mut App) -> bool {
     );
     app.needs_full_redraw = true;
     true
+}
+
+/// #2770: the runtime parked these approvals instead of denying them at the
+/// ordinary timeout. Move the on-screen request's and any queued one's
+/// `deadline` to now + `timeout_ms`, so neither the countdown nor
+/// [`expire_stale_hitl`] calls them auto-denied while they still wait.
+///
+/// `reason` picks the line shown: nobody answered, the turn was moved to the
+/// background (#2712), or — from a runtime that does not say — neither is
+/// claimed. Posts no desktop notification — the runtime's
+/// companion inbox entry is the one announcement (review of #2838).
+pub(super) fn extend_hitl(
+    app: &mut App,
+    hitl_ids: &[String],
+    timeout_ms: u64,
+    reason: crate::a2a_dial::ParkReason,
+) {
+    let deadline = StdInstant::now() + std::time::Duration::from_millis(timeout_ms);
+    let mut moved = false;
+    let shown = app.hitl.iter_mut();
+    let queued = app.hitl_queue.iter_mut().map(|(_, r)| r);
+    for req in shown.chain(queued) {
+        if hitl_ids.contains(&req.hitl_id) {
+            req.deadline = deadline;
+            moved = true;
+        }
+    }
+    // Lost the race: the CLI already retired this one as auto-denied, but
+    // the runtime parked it. Bring it back so it can still be answered.
+    if let Some((task_id, mut req)) = app
+        .hitl_lapsed
+        .take_if(|(_, r)| hitl_ids.contains(&r.hitl_id))
+    {
+        req.deadline = deadline;
+        if let Some(sid) = req.step_id.clone() {
+            app.mark_card_awaiting(&sid);
+        }
+        moved = true;
+        if app.hitl.is_none() {
+            app.hitl = Some(req);
+            app.hitl_selected = 0;
+        } else {
+            app.hitl_queue.push_front((task_id, req));
+        }
+    }
+    if !moved {
+        return;
+    }
+    use crate::a2a_dial::ParkReason;
+    let why = match reason {
+        ParkReason::Timeout => " — nobody answered in time,",
+        ParkReason::Background => " — the turn is in the background,",
+        ParkReason::Unknown => ",",
+    };
+    app.push_system_sev(
+        format!("approval still waiting{why} so it is parked instead of denied"),
+        app::Severity::Info,
+    );
+    app.needs_full_redraw = true;
 }
 
 /// The slot emptied (decision, timeout, or auto-approval): show the next

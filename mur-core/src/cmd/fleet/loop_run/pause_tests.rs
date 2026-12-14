@@ -16,6 +16,10 @@ async fn a_pause_during_an_iteration_checkpoints_and_leaves_the_job_running() {
         eprintln!("skipping a_pause_during_an_iteration: set MUR_TEST_SOCKETS=1");
         return;
     }
+    // The loop signs its notes under `MUR_CHANNEL_REQUIRE_SIG`; a test that
+    // sets it concurrently would refuse them. Hold the env lock, unset.
+    let mut _env = mur_common::test_env::EnvGuard::hold();
+    _env.unset_var("MUR_CHANNEL_REQUIRE_SIG");
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixListener;
 
@@ -209,6 +213,10 @@ async fn a_paused_run_resumes_under_its_run_id_and_finishes() {
         eprintln!("skipping a_paused_run_resumes: set MUR_TEST_SOCKETS=1");
         return;
     }
+    // The loop signs its notes under `MUR_CHANNEL_REQUIRE_SIG`; a test that
+    // sets it concurrently would refuse them. Hold the env lock, unset.
+    let mut _env = mur_common::test_env::EnvGuard::hold();
+    _env.unset_var("MUR_CHANNEL_REQUIRE_SIG");
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixListener;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -400,6 +408,10 @@ async fn a_pause_between_iterations_names_the_next_one_and_resumes_there() {
         eprintln!("skipping a_pause_between_iterations: set MUR_TEST_SOCKETS=1");
         return;
     }
+    // The loop signs its notes under `MUR_CHANNEL_REQUIRE_SIG`; a test that
+    // sets it concurrently would refuse them. Hold the env lock, unset.
+    let mut _env = mur_common::test_env::EnvGuard::hold();
+    _env.unset_var("MUR_CHANNEL_REQUIRE_SIG");
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixListener;
     use std::sync::atomic::{AtomicUsize, Ordering};

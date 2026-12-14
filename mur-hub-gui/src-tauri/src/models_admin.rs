@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
 
 mod add;
+pub(crate) use add::lock_registry;
 
 const PROBE_TIMEOUT_SECS: u64 = 3;
 const DISCOVER_TIMEOUT_SECS: u64 = 10;
@@ -362,16 +363,18 @@ pub async fn add_models(
         secret_value,
         picks,
     };
-    add::add_models_with(&add::OsKeychain, &path, &mur_home(), req).await
+    // Detached from the command future: dropping that future must not stop
+    // the add between its Keychain write and the registry save or rollback.
+    add::add_models_detached(std::sync::Arc::new(add::OsKeychain), path, mur_home(), req).await
 }
 
 #[tauri::command]
 pub async fn remove_model(ref_name: String) -> Result<(), String> {
-    let _guard = add::REGISTRY_WRITE.lock().await;
     let path = ModelRegistry::default_path().map_err(|e| e.to_string())?;
-    let mut reg = ModelRegistry::load_from(&path).map_err(|e| e.to_string())?;
+    let guard = add::lock_registry(&path).await?;
+    let mut reg = guard.load().await?;
     reg.models.remove(&ref_name);
-    reg.save_to(&path).map_err(|e| e.to_string())
+    guard.save(&reg).await
 }
 
 /// Overwrite the cost-per-1k (USD) of an existing registry entry in place.
@@ -401,11 +404,11 @@ pub async fn update_model(
     input_cost: Option<f64>,
     output_cost: Option<f64>,
 ) -> Result<(), String> {
-    let _guard = add::REGISTRY_WRITE.lock().await;
     let path = ModelRegistry::default_path().map_err(|e| e.to_string())?;
-    let mut reg = ModelRegistry::load_from(&path).map_err(|e| e.to_string())?;
+    let guard = add::lock_registry(&path).await?;
+    let mut reg = guard.load().await?;
     apply_cost_update(&mut reg, &ref_name, input_cost, output_cost)?;
-    reg.save_to(&path).map_err(|e| e.to_string())
+    guard.save(&reg).await
 }
 
 /// The concierge agent's slug, which a registry model change restarts.

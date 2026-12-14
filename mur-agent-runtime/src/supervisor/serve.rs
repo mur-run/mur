@@ -148,6 +148,15 @@ pub(super) async fn serve(boot: boot::Boot) -> anyhow::Result<()> {
         )
         .await?;
     runner.attach_live(live.clone());
+    // #2770: an unanswered chat approval that parks is announced through the
+    // companion inbox, which the Hub turns into a desktop notification.
+    runner
+        .parking()
+        .set_alert(crate::hitl::park_alert::ParkAlert {
+            inbox_dir: agent_home.join("companion/inbox"),
+            agent: profile.inner.name.clone(),
+            locale: profile.inner.companion.locale.clone(),
+        });
     // The ssh-agent proxy has refused `hitl_unavailable` since the seal; from
     // here its sign requests are asked through gate B.
     if let Some(g) = ssh_gate {

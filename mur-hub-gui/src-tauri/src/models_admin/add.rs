@@ -11,30 +11,150 @@
 //! 3. save the registry; if that fails, put the previous credential back
 //!    (or delete the item if there was none).
 //!
-//! All three steps run under [`REGISTRY_WRITE`]. Without it two adds for the
-//! same provider can interleave and a failed add's rollback restores a
-//! credential over one a concurrent add already committed.
+//! All three steps run under [`lock_registry`]: [`REGISTRY_WRITE`] inside this
+//! process plus the cross-process `models.yaml.lock` file lock, so the `mur`
+//! CLI cannot save between the load and the save either (#2827). Without it
+//! two adds for the same provider can interleave and a failed add's rollback
+//! restores a credential over one a concurrent add already committed.
+//!
+//! The `add_models` command runs this on its own spawned task, so a caller
+//! that goes away cannot cut it off between the Keychain write and the
+//! rollback.
 
 use super::{Pick, SecretPlan, plan_secret, provider_base_url, resolve_wire_target};
-use mur_common::model::{ModelEntry, ModelRegistry};
+use mur_common::model::{ModelEntry, ModelRegistry, RegistryLock};
 use mur_common::route::RouteTier;
 use mur_common::secret::SecretRef;
 use mur_core::model_prices;
 use secrecy::ExposeSecret;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// The three Keychain operations `add_models` needs. Production uses the OS
 /// Keychain; tests use an in-memory map.
-pub(crate) trait KeychainStore {
-    async fn get(&self, service: &str, account: &str) -> Result<Option<String>, String>;
-    async fn set(&self, service: &str, account: &str, value: &str) -> Result<(), String>;
-    async fn delete(&self, service: &str, account: &str) -> Result<(), String>;
+///
+/// The futures are `Send` so an add can run on its own spawned task
+/// ([`add_models_detached`]) whatever store it is given.
+pub(crate) trait KeychainStore: Send + Sync {
+    fn get(
+        &self,
+        service: &str,
+        account: &str,
+    ) -> impl Future<Output = Result<Option<String>, String>> + Send;
+    fn set(
+        &self,
+        service: &str,
+        account: &str,
+        value: &str,
+    ) -> impl Future<Output = Result<(), String>> + Send;
+    fn delete(
+        &self,
+        service: &str,
+        account: &str,
+    ) -> impl Future<Output = Result<(), String>> + Send;
 }
 
 /// Serializes every read-modify-write of the model registry (and the shared
-/// Keychain item an add touches). `ModelRegistry::save_to` also uses a fixed
-/// `<path>.tmp`, so overlapping saves would collide on it.
+/// Keychain item an add touches) among this process's tasks. Taken before
+/// the file lock so tasks queue here instead of parking blocking-pool
+/// threads on the flock.
+#[cfg_attr(test, allow(dead_code))]
 pub(crate) static REGISTRY_WRITE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// The in-process mutex guarding `path`. Production has one registry and so
+/// one mutex. Test builds give every registry path its own, so a test that
+/// holds a lock can only be waited on by writers of its own temp registry —
+/// a parallel test can never take the lock in its place.
+#[cfg(not(test))]
+fn registry_mutex(_path: &Path) -> &'static tokio::sync::Mutex<()> {
+    &REGISTRY_WRITE
+}
+
+#[cfg(test)]
+fn registry_mutex(path: &Path) -> &'static tokio::sync::Mutex<()> {
+    tests::registry_mutex(path)
+}
+
+/// Both halves of the registry critical section: the in-process mutex, then
+/// the cross-process file lock (blocking, so taken on the blocking pool).
+/// Field order releases the file lock before the mutex.
+struct Locks {
+    file: RegistryLock,
+    _task: tokio::sync::MutexGuard<'static, ()>,
+}
+
+/// Shared ownership of [`Locks`]. Every load/save on the blocking pool holds
+/// its own clone, so if the caller's future is dropped mid-write (a cancelled
+/// command) the locks are released only after the write has landed — another
+/// writer can never load before it and then be overwritten by it.
+pub(crate) struct RegistryGuard {
+    locks: Arc<Locks>,
+}
+
+impl RegistryGuard {
+    /// Load the registry on the blocking pool.
+    pub(crate) async fn load(&self) -> Result<ModelRegistry, String> {
+        self.on_blocking_pool(ModelRegistry::load_from).await
+    }
+
+    /// Save `reg` on the blocking pool: `save_to` can sleep through
+    /// Windows rename retries, which must not stall a runtime worker.
+    pub(crate) async fn save(&self, reg: &ModelRegistry) -> Result<(), String> {
+        let reg = reg.clone();
+        self.on_blocking_pool(move |path| {
+            #[cfg(test)]
+            tests::wait_at_save_gate(path);
+            reg.save_to(path)
+        })
+        .await
+    }
+
+    async fn on_blocking_pool<T, E>(
+        &self,
+        op: impl FnOnce(&Path) -> Result<T, E> + Send + 'static,
+    ) -> Result<T, String>
+    where
+        T: Send + 'static,
+        E: std::fmt::Display + Send + 'static,
+    {
+        let locks = Arc::clone(&self.locks);
+        tokio::task::spawn_blocking(move || op(locks.file.registry_path()))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())
+    }
+}
+
+pub(crate) async fn lock_registry(path: &Path) -> Result<RegistryGuard, String> {
+    #[cfg(test)]
+    tests::lock_event(path, tests::LockEvent::Wanted);
+    let task = registry_mutex(path).lock().await;
+    #[cfg(test)]
+    tests::lock_event(path, tests::LockEvent::Taken);
+    let p = path.to_path_buf();
+    let file = tokio::task::spawn_blocking(move || ModelRegistry::lock(&p))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("lock {}: {e}", path.display()))?;
+    Ok(RegistryGuard {
+        locks: Arc::new(Locks { file, _task: task }),
+    })
+}
+
+/// The `add_models` command body: run the add on its own task and wait for
+/// it. Dropping the returned future (a cancelled command) does not stop the
+/// add, so it cannot be cut off between its Keychain write and the registry
+/// save or rollback.
+pub(crate) async fn add_models_detached(
+    keychain: Arc<impl KeychainStore + 'static>,
+    registry_path: PathBuf,
+    mur_home: PathBuf,
+    req: AddRequest,
+) -> Result<(), String> {
+    tokio::spawn(async move { add_models_with(&*keychain, &registry_path, &mur_home, req).await })
+        .await
+        .map_err(|e| e.to_string())?
+}
 
 pub(crate) struct OsKeychain;
 
@@ -81,8 +201,8 @@ pub(crate) async fn add_models_with(
 ) -> Result<(), String> {
     // Held from the load to the end of any rollback: the previous credential
     // read in step 2 must still be current when step 3 restores it.
-    let _guard = REGISTRY_WRITE.lock().await;
-    let mut reg = ModelRegistry::load_from(registry_path).map_err(|e| e.to_string())?;
+    let guard = lock_registry(registry_path).await?;
+    let mut reg = guard.load().await?;
     let provider = req.provider;
 
     // 1. Validate and stage — nothing outside this function changes here.
@@ -132,7 +252,7 @@ pub(crate) async fn add_models_with(
     };
 
     // 3. Registry; undo the Keychain write if it fails.
-    if let Err(e) = reg.save_to(registry_path) {
+    if let Err(e) = save_registry(&guard, &reg).await {
         let mut msg = format!("save {}: {e}", registry_path.display());
         if let Some(w) = write
             && let Err(undo) = restore_keychain(keychain, &w).await
@@ -179,6 +299,17 @@ async fn restore_keychain(keychain: &impl KeychainStore, w: &KeychainWrite) -> R
         Some(old) => keychain.set(&w.service, &w.account, old).await,
         None => keychain.delete(&w.service, &w.account).await,
     }
+}
+
+async fn save_registry(guard: &RegistryGuard, reg: &ModelRegistry) -> Result<(), String> {
+    // `save_to` uses a fresh temp name per call, so a test can no longer
+    // block it from the filesystem; it injects the failure here instead.
+    // Checked before the hop to the blocking pool: the flag is thread-local.
+    #[cfg(test)]
+    if tests::FAIL_SAVE.with(|f| f.get()) {
+        return Err("injected save failure".into());
+    }
+    guard.save(reg).await
 }
 
 #[cfg(test)]

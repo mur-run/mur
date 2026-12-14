@@ -352,9 +352,20 @@ fn stale_gate_is_retired_so_the_status_line_stops_asking() {
     assert!(!expire_stale_hitl(&mut app));
     assert!(app.hitl.is_some());
 
-    // Past the gate's deadline: retired, and the operator is told why.
+    // Past the deadline but inside the grace: the runtime may still park it.
     if let Some(req) = &mut app.hitl {
         req.deadline = std::time::Instant::now() - std::time::Duration::from_secs(1);
+    }
+    assert!(
+        !expire_stale_hitl(&mut app),
+        "retired before the runtime spoke"
+    );
+
+    // Past deadline + grace: retired, and the operator is told why.
+    if let Some(req) = &mut app.hitl {
+        req.deadline = std::time::Instant::now()
+            - crate::cmd::agent::cli::stream::HITL_LAPSE_GRACE
+            - std::time::Duration::from_secs(1);
     }
     assert!(expire_stale_hitl(&mut app));
     assert!(app.hitl.is_none(), "status line must stop asking");
@@ -442,4 +453,173 @@ async fn enter_on_no_sends_the_reason_to_the_turn() {
         .iter()
         .any(|m| m.text.contains("steering: name it hello.txt instead"));
     assert!(steered, "the reason must reach the turn");
+}
+
+/// #2770: a parked approval's countdown moves, so the original deadline no
+/// longer retires it as "auto-denied"; requests not named keep theirs.
+#[test]
+fn approval_extended_moves_only_the_named_deadlines() {
+    let mut app = App::test_fixture_unpersisted();
+    gate(&mut app);
+    let past = std::time::Instant::now() - std::time::Duration::from_secs(1);
+    if let Some(req) = &mut app.hitl {
+        req.deadline = past;
+    }
+    let mut queued = app.hitl.clone().unwrap();
+    queued.hitl_id = "h2".into();
+    app.hitl_queue.push_back(("t1".into(), queued.clone()));
+    let mut other = queued;
+    other.hitl_id = "h3".into();
+    app.hitl_queue.push_back(("t1".into(), other));
+
+    extend_hitl(
+        &mut app,
+        &["h1".into(), "h2".into()],
+        7 * 24 * 3600 * 1000,
+        crate::a2a_dial::ParkReason::Timeout,
+    );
+
+    assert!(
+        !expire_stale_hitl(&mut app),
+        "the original deadline must not retire it"
+    );
+    assert!(app.hitl.is_some());
+    assert!(app.hitl_queue[0].1.deadline > std::time::Instant::now());
+    assert_eq!(
+        app.hitl_queue[1].1.deadline, past,
+        "unnamed request is untouched"
+    );
+}
+
+/// Review of #2835, order 1: the runtime's `approval_extended` arrives after
+/// the deadline but before the CLI's grace runs out — the card never leaves
+/// and is never reported as auto-denied.
+#[test]
+fn extension_inside_the_grace_keeps_the_card() {
+    let mut app = App::test_fixture_unpersisted();
+    gate(&mut app);
+    if let Some(req) = &mut app.hitl {
+        req.deadline = std::time::Instant::now() - std::time::Duration::from_millis(500);
+    }
+    assert!(!expire_stale_hitl(&mut app));
+    extend_hitl(
+        &mut app,
+        &["h1".into()],
+        7 * 24 * 3600 * 1000,
+        crate::a2a_dial::ParkReason::Timeout,
+    );
+    assert!(app.hitl.is_some());
+    assert!(!expire_stale_hitl(&mut app));
+    assert!(
+        !app.messages.iter().any(|m| m.text.contains("timed out")),
+        "never told auto-denied"
+    );
+}
+
+/// Review of #2835, order 2: the CLI already retired the card when the
+/// extension lands (a stalled runtime) — the request comes back, answerable,
+/// with the parked deadline; an extension for some other id restores nothing.
+#[test]
+fn extension_after_the_cli_retired_restores_the_card() {
+    let mut app = App::test_fixture_unpersisted();
+    gate(&mut app);
+    if let Some(req) = &mut app.hitl {
+        req.deadline = std::time::Instant::now()
+            - crate::cmd::agent::cli::stream::HITL_LAPSE_GRACE
+            - std::time::Duration::from_secs(1);
+    }
+    assert!(expire_stale_hitl(&mut app));
+    assert!(app.hitl.is_none());
+
+    extend_hitl(
+        &mut app,
+        &["other".into()],
+        1000,
+        crate::a2a_dial::ParkReason::Timeout,
+    );
+    assert!(app.hitl.is_none(), "unrelated id restores nothing");
+
+    extend_hitl(
+        &mut app,
+        &["h1".into()],
+        7 * 24 * 3600 * 1000,
+        crate::a2a_dial::ParkReason::Timeout,
+    );
+    let req = app.hitl.as_ref().expect("restored");
+    assert_eq!(req.hitl_id, "h1");
+    assert!(req.deadline > std::time::Instant::now());
+    assert!(app.hitl_lapsed.is_none());
+    assert!(!expire_stale_hitl(&mut app));
+}
+
+/// Review of #2838: the line names why it parked — a move to the background
+/// must not read as "nobody answered" — and ids this client never showed
+/// leave nothing behind.
+#[test]
+fn approval_extended_line_names_the_reason() {
+    let last = |app: &App| app.messages.last().map(|m| m.text.clone());
+    let mut app = App::test_fixture_unpersisted();
+    gate(&mut app);
+    extend_hitl(
+        &mut app,
+        &["h1".into()],
+        1000,
+        crate::a2a_dial::ParkReason::Background,
+    );
+    let bg = last(&app).unwrap();
+    assert!(bg.contains("in the background"), "{bg}");
+    assert!(!bg.contains("nobody answered"), "{bg}");
+
+    let mut app = App::test_fixture_unpersisted();
+    gate(&mut app);
+    extend_hitl(
+        &mut app,
+        &["h1".into()],
+        1000,
+        crate::a2a_dial::ParkReason::Timeout,
+    );
+    assert!(last(&app).unwrap().contains("nobody answered in time"));
+
+    let mut app = App::test_fixture_unpersisted();
+    gate(&mut app);
+    let before = app.messages.len();
+    extend_hitl(
+        &mut app,
+        &["not-ours".into()],
+        1000,
+        crate::a2a_dial::ParkReason::Timeout,
+    );
+    assert_eq!(app.messages.len(), before);
+}
+
+/// Re-review of #2838: a notice with no `reason` (an older runtime) or one
+/// this client does not know, taken from the wire to the line shown, claims
+/// neither "nobody answered" nor "in the background" — but still says the
+/// approval is parked, not denied.
+#[test]
+fn approval_extended_without_a_known_reason_claims_neither() {
+    let frames = [
+        serde_json::json!({ "task_id": "t1", "hitl_ids": ["h1"], "timeout_ms": 1000 }),
+        serde_json::json!({
+            "task_id": "t1", "hitl_ids": ["h1"], "timeout_ms": 1000, "reason": "snoozed"
+        }),
+    ];
+    for p in frames {
+        let Some(crate::a2a_dial::StepEvent::ApprovalExtended {
+            hitl_ids,
+            timeout_ms,
+            reason,
+            ..
+        }) = crate::a2a_dial::parse_approval_extended(&p)
+        else {
+            panic!("expected ApprovalExtended from {p}");
+        };
+        let mut app = App::test_fixture_unpersisted();
+        gate(&mut app);
+        extend_hitl(&mut app, &hitl_ids, timeout_ms, reason);
+        let line = app.messages.last().map(|m| m.text.clone()).unwrap();
+        assert!(line.contains("parked instead of denied"), "{line}");
+        assert!(!line.contains("nobody answered"), "{line}");
+        assert!(!line.contains("background"), "{line}");
+    }
 }

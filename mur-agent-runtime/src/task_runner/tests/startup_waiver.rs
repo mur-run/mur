@@ -232,6 +232,11 @@ async fn run(s: Setup) -> Run {
     if s.waiver {
         runner.attach_startup_waiver(waiver());
     }
+    // #2770: an unanswered attended ask now parks before it times out; keep
+    // the park short so the turn still ends on the timeout these tests read.
+    runner
+        .parking()
+        .set_park_max(std::time::Duration::from_millis(10));
     let task = "t-waiver";
     runner
         .register_client_notifier(task, ntx, s.can_approve)

@@ -1,0 +1,8 @@
+# Wording of the inbox entry for a timeout-parked approval (#2770).
+# Placeholders: {first} the first call's redacted label, {more} the rendered
+# `more` line (empty when only one call waits), {cmd} the pending command,
+# {n} in `more` only: how many other calls wait.
+body: |-
+  Approval still waiting: {first}{more}. Nobody answered in time, so it is parked, not denied.
+  Answer in chat, or run: {cmd}
+more: " (+{n} more)"
