@@ -28,6 +28,13 @@ pub enum TaskState {
     Completed,
     Failed,
     Cancelled,
+    /// Parked on a human approval; resumes to `Working` once answered. The
+    /// runtime folds it to `working` on the legacy wire.
+    #[serde(rename = "input-required")]
+    InputRequired,
+    /// Ended because a human denied an approval. The runtime folds it to
+    /// `failed` on the legacy wire.
+    Rejected,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

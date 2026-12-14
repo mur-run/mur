@@ -39,6 +39,7 @@ mod system_prompt;
 mod task_registry;
 mod task_usage;
 pub use task_registry::TaskRecord;
+pub(crate) use task_registry::TaskRegistry;
 mod track_close;
 mod track_reclaim;
 mod turn_background;

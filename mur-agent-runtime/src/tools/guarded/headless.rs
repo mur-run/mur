@@ -86,7 +86,7 @@ impl GuardedToolCall {
                     wait_secs = wait.as_secs(),
                     "headless caller is waiting: approval parked for a human"
                 );
-                let answers = gate.ask(undecided.clone()).await;
+                let answers = self.ask_parked(task_id, &gate, undecided.clone()).await;
                 Some(answers)
             }
             _ => None,

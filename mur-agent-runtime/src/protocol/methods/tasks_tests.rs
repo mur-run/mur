@@ -68,3 +68,32 @@ async fn an_unknown_task_is_not_found_on_both_wires() {
         assert!(matches!(err, HandlerError::TaskNotFound(id) if id == "nope"));
     }
 }
+
+#[tokio::test]
+async fn parked_and_rejected_tasks_fold_for_legacy_and_show_for_v1() {
+    let runner = Arc::new(TaskRunner::new_stub_echo());
+    runner
+        .registry_for_tests()
+        .begin("t-park", None, TaskState::Working);
+    runner.registry_for_tests().park("t-park");
+    runner
+        .registry_for_tests()
+        .begin("t-rej", None, TaskState::Rejected);
+    let h = TasksGetHandler::new(runner);
+    let get = |id: &str, w| {
+        let h = &h;
+        let p = Some(json!({ "id": id }));
+        async move { h.handle(p, &ctx(w)).await.unwrap() }
+    };
+
+    assert_eq!(get("t-park", WireVersion::Legacy).await["state"], "working");
+    assert_eq!(
+        get("t-park", WireVersion::V1).await["status"]["state"],
+        "TASK_STATE_INPUT_REQUIRED"
+    );
+    assert_eq!(get("t-rej", WireVersion::Legacy).await["state"], "failed");
+    assert_eq!(
+        get("t-rej", WireVersion::V1).await["status"]["state"],
+        "TASK_STATE_REJECTED"
+    );
+}

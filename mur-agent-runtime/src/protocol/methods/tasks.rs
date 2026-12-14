@@ -5,6 +5,7 @@ use crate::protocol::v1_task::to_v1_task;
 use crate::task_runner::TaskRunner;
 use async_trait::async_trait;
 use mur_common::WireVersion;
+use mur_common::a2a::TaskState;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -33,7 +34,7 @@ impl MethodHandler for TasksGetHandler {
         }
         match self.runner.get_state(&id) {
             Some(state) => {
-                let mut out = json!({"id": id, "state": state});
+                let mut out = json!({"id": id, "state": legacy_state(state)});
                 // Present once the turn has ended: what it really spent, so a
                 // caller whose reply was lost can still account it (#2083).
                 if let Some(usage) = self.runner.get_usage(&id) {
@@ -43,6 +44,17 @@ impl MethodHandler for TasksGetHandler {
             }
             None => Err(HandlerError::TaskNotFound(id)),
         }
+    }
+}
+
+/// The state a legacy caller sees. The v1-only states fold into the nearest
+/// legacy one: a parked task is still `working`, a rejected one `failed`.
+/// Legacy clients match on the five original spellings and nothing else.
+pub(super) fn legacy_state(state: TaskState) -> TaskState {
+    match state {
+        TaskState::InputRequired => TaskState::Working,
+        TaskState::Rejected => TaskState::Failed,
+        s => s,
     }
 }
 

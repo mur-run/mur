@@ -528,7 +528,7 @@ impl TaskRunner {
                 );
                 self.settle_background_reply(&id, channel, BackgroundEnd::Failed, &marker)
                     .await;
-                self.set_state(&id, TaskState::Failed);
+                self.set_state(&id, end_state_for(&err));
                 TaskOutcome::Failed(Task {
                     id,
                     state: TaskState::Failed,
@@ -656,6 +656,11 @@ impl TaskRunner {
         self.registry.get(id)
     }
 
+    #[cfg(test)]
+    pub(crate) fn registry_for_tests(&self) -> &TaskRegistry {
+        &self.registry
+    }
+
     /// Unix timestamp of the last inbound task (`run_sync`/`start_async`).
     /// Returns 0 if no task has been handled yet.
     pub fn last_activity_at(&self) -> i64 {
@@ -735,6 +740,34 @@ impl TaskRunner {
                 error = %e,
                 "background reply writer panicked"
             );
+        }
+    }
+}
+
+/// The registry state a failed turn ends in: `Rejected` when a human denied
+/// an approval (A2A v1 `TASK_STATE_REJECTED`), `Failed` otherwise. Only the
+/// registry sees it; the returned `Task` stays `Failed` on the legacy wire.
+pub(super) fn end_state_for(err: &TaskError) -> TaskState {
+    if err.code == super::HITL_DENIED {
+        TaskState::Rejected
+    } else {
+        TaskState::Failed
+    }
+}
+
+#[cfg(test)]
+mod end_state_tests {
+    use super::*;
+
+    fn err(code: &str) -> TaskError {
+        task_error(code, String::new(), false)
+    }
+
+    #[test]
+    fn only_a_human_denial_ends_as_rejected() {
+        assert_eq!(end_state_for(&err(HITL_DENIED)), TaskState::Rejected);
+        for code in [HITL_APPROVAL_REQUIRED, "llm_error", "deadline_exceeded"] {
+            assert_eq!(end_state_for(&err(code)), TaskState::Failed, "{code}");
         }
     }
 }

@@ -90,12 +90,33 @@ impl TaskRegistry {
         self.lock().by_id.get(id).cloned()
     }
 
-    /// Whether any task is still `Working` (the shutdown idle check).
+    /// Whether any task is still live (the shutdown idle check). A task
+    /// parked on an approval is live: it resumes once answered.
     pub(crate) fn any_working(&self) -> bool {
         self.lock()
             .by_id
             .values()
-            .any(|r| matches!(r.state, TaskState::Working))
+            .any(|r| matches!(r.state, TaskState::Working | TaskState::InputRequired))
+    }
+
+    /// Move a `Working` task to `InputRequired` while it waits on a human.
+    /// Any other state is left alone: only a running turn can park.
+    pub(crate) fn park(&self, id: &str) {
+        self.swap(id, TaskState::Working, TaskState::InputRequired);
+    }
+
+    /// Move an `InputRequired` task back to `Working` once the wait ends.
+    /// A task that has since ended (cancelled, failed) keeps its end state.
+    pub(crate) fn resume(&self, id: &str) {
+        self.swap(id, TaskState::InputRequired, TaskState::Working);
+    }
+
+    fn swap(&self, id: &str, from: TaskState, to: TaskState) {
+        let mut e = self.lock();
+        if let Some(rec) = e.by_id.get_mut(id).filter(|r| r.state == from) {
+            rec.state = to;
+            rec.updated_at = Utc::now();
+        }
     }
 }
 
@@ -146,6 +167,31 @@ mod tests {
         assert!(r.any_working());
         r.transition("t1", TaskState::Failed);
         assert!(!r.any_working(), "a finished task is not working");
+    }
+
+    #[test]
+    fn a_parked_task_is_live_and_resumes_to_working() {
+        let r = TaskRegistry::default();
+        r.begin("t1", None, TaskState::Working);
+        r.park("t1");
+        assert_eq!(r.get("t1").unwrap().state, TaskState::InputRequired);
+        assert!(r.any_working(), "a parked task is still live");
+        r.resume("t1");
+        assert_eq!(r.get("t1").unwrap().state, TaskState::Working);
+    }
+
+    #[test]
+    fn park_and_resume_never_overwrite_an_ended_task() {
+        let r = TaskRegistry::default();
+        r.begin("t1", None, TaskState::Working);
+        r.park("t1");
+        r.transition("t1", TaskState::Cancelled);
+        r.resume("t1");
+        assert_eq!(r.get("t1").unwrap().state, TaskState::Cancelled);
+        r.park("t1");
+        assert_eq!(r.get("t1").unwrap().state, TaskState::Cancelled);
+        r.park("unknown");
+        assert!(r.get("unknown").is_none(), "park never creates a record");
     }
 
     #[test]

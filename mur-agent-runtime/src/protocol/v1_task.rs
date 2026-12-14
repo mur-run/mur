@@ -38,6 +38,8 @@ pub fn v1_state_name(state: &TaskState) -> &'static str {
         TaskState::Completed => "TASK_STATE_COMPLETED",
         TaskState::Failed => "TASK_STATE_FAILED",
         TaskState::Cancelled => "TASK_STATE_CANCELED",
+        TaskState::InputRequired => "TASK_STATE_INPUT_REQUIRED",
+        TaskState::Rejected => "TASK_STATE_REJECTED",
     }
 }
 
@@ -77,6 +79,8 @@ mod tests {
             (TaskState::Completed, "TASK_STATE_COMPLETED"),
             (TaskState::Failed, "TASK_STATE_FAILED"),
             (TaskState::Cancelled, "TASK_STATE_CANCELED"),
+            (TaskState::InputRequired, "TASK_STATE_INPUT_REQUIRED"),
+            (TaskState::Rejected, "TASK_STATE_REJECTED"),
         ];
         for (state, want) in cases {
             let got = to_v1_task("t-1", &record(state.clone()));
