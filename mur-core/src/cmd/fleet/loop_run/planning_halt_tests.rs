@@ -220,7 +220,21 @@ fn a_planning_stop_leaves_the_count_and_the_progress_alone() {
     assert_eq!(flow, ControlFlow::Break(LoopStop::Stopped));
     assert_eq!(iteration, PRIOR_ITERATIONS);
     assert!((spent - PRIOR).abs() < 1e-9);
-    let p = f.progress.lock().unwrap();
-    assert_eq!(p.iteration, PRIOR_ITERATIONS);
-    assert_eq!(p.steps.len(), 1, "a stop keeps the progress plan");
+    let mem = f.progress.lock().unwrap().clone();
+    let (disk, _) = crate::cmd::fleet::progress::load(f.home(), "dev").expect("progress");
+    for (what, p) in [("in memory", &mem), ("on disk", &disk)] {
+        assert_eq!(p.iteration, PRIOR_ITERATIONS, "{what}: iteration");
+        assert!(
+            (p.spend_usd - PRIOR).abs() < 1e-9,
+            "{what}: spend {}",
+            p.spend_usd
+        );
+        let [step] = p.steps.as_slice() else {
+            panic!("{what}: a stop keeps the progress plan: {:?}", p.steps);
+        };
+        assert_eq!(step.id, "stale", "{what}: the previous iteration's step");
+        assert_eq!(step.worker.as_deref(), Some("m1"), "{what}: worker");
+        assert_eq!(step.state, StepState::Done, "{what}: state");
+        assert_eq!(step.cost_usd, Some(PRIOR), "{what}: step cost");
+    }
 }
