@@ -630,14 +630,27 @@ async fn a_stale_handle_cannot_signal_a_recycled_pid() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     let survived = other_job.try_wait().expect("try_wait").is_none();
 
-    assert!(
-        signal_group(fresh, SIGKILL_NUM),
-        "the live claim is delivered"
-    );
-    let status = other_job.wait().expect("wait");
+    let delivered = signal_group(fresh, SIGKILL_NUM);
+    // Poll for the exit instead of blocking on `wait()`: if the live claim
+    // failed to reach the group, a bare wait would sit out the full `sleep 30`.
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let mut reaped = other_job.try_wait().expect("try_wait");
+    while reaped.is_none() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        reaped = other_job.try_wait().expect("try_wait");
+    }
+    if reaped.is_none() {
+        // Clean up before failing so the test never leaks a `sleep 30`.
+        let _ = other_job.kill();
+        let _ = other_job.wait();
+    }
     owned::release(fresh);
     assert!(survived, "a stale handle killed another job's group");
-    assert!(!status.success(), "the live claim did not reach its group");
+    assert!(delivered, "the live claim is delivered");
+    assert!(
+        reaped.is_some_and(|s| !s.success()),
+        "the live claim did not reach its group"
+    );
 }
 
 /// #2872: a cancel that arrives after the child exited — the UI has not yet
