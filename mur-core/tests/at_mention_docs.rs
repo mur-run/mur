@@ -6,6 +6,7 @@
 
 use mur_agent_runtime::protocol::a2a_server::HandlerError;
 use mur_channel::conversation::ConversationDamage;
+use mur_common::a2a::WireVersion;
 use mur_core::cmd::agent::cli::mention_target::TargetError;
 use std::path::PathBuf;
 
@@ -46,11 +47,16 @@ fn docs_list_every_runtime_refusal_with_its_jsonrpc_code() {
     for doc in DOCS {
         let text = read_doc(doc);
         for e in runtime_refusals() {
-            let (code, p) = (e.code().to_string(), prefix(&e));
-            assert!(
-                text.lines().any(|l| l.contains(&code) && l.contains(&p)),
-                "{doc}: no line names `{p}` together with code {code}"
-            );
+            let p = prefix(&e);
+            // The docs list one code per refusal, so it must hold on both
+            // wires; a v1-only code would need its own doc line.
+            for wire in [WireVersion::Legacy, WireVersion::V1] {
+                let code = e.code(wire).to_string();
+                assert!(
+                    text.lines().any(|l| l.contains(&code) && l.contains(&p)),
+                    "{doc}: no line names `{p}` together with code {code} ({wire:?})"
+                );
+            }
         }
     }
 }
