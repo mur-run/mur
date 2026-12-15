@@ -22,10 +22,11 @@ pub enum MessagePart {
     /// either inlined as base64 `bytes` or referenced by `uri`.
     File {
         file: FileContent,
-        /// Optional part-level metadata (v0.3 `Part.metadata`). Carried
-        /// verbatim so a peer's metadata survives a round trip.
+        /// Optional part-level metadata (v0.3 `Part.metadata`, a JSON
+        /// object). Carried verbatim so a peer's metadata survives a round
+        /// trip; a non-object value is rejected at deserialize time.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        metadata: Option<serde_json::Value>,
+        metadata: Option<serde_json::Map<String, serde_json::Value>>,
     },
 }
 
@@ -410,8 +411,8 @@ mod tests {
             panic!("expected file part");
         };
         assert_eq!(
-            metadata.as_ref(),
-            Some(&serde_json::json!({"origin": "peer", "n": 2}))
+            metadata.clone().map(serde_json::Value::Object),
+            Some(serde_json::json!({"origin": "peer", "n": 2}))
         );
         // Compare as values: serde_json does not preserve map key order.
         assert_eq!(
@@ -421,6 +422,19 @@ mod tests {
 
         let bare = MessagePart::file_bytes(None, None, b"x");
         assert!(!serde_json::to_string(&bare).unwrap().contains("metadata"));
+    }
+
+    /// v0.3 `Part.metadata` is an object; any other JSON value is rejected.
+    #[test]
+    fn file_part_non_object_metadata_is_rejected() {
+        for meta in [r#""s""#, "1", "true", "[1,2]"] {
+            let wire =
+                format!(r#"{{"kind":"file","file":{{"uri":"https://e.x/f"}},"metadata":{meta}}}"#);
+            assert!(
+                serde_json::from_str::<MessagePart>(&wire).is_err(),
+                "{wire}"
+            );
+        }
     }
 
     /// `decoded_len` does not validate; `decode` is what rejects bad input.
