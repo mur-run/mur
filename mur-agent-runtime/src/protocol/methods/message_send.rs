@@ -3,6 +3,7 @@
 use crate::llm::RequestIntent;
 use crate::protocol::a2a_server::{HandlerError, MethodHandler, RequestContext};
 use crate::protocol::methods::stream_v1::V1Stream;
+use crate::task_runner::task_subscribers::TaskEvent;
 use crate::task_runner::{TaskOutcome, TaskRunner, TaskSpec};
 use crate::telemetry_writer::Event;
 use async_trait::async_trait;
@@ -395,12 +396,18 @@ impl MessageSendHandler {
                     let _ = notifier.send(v.opening()).await;
                 }
                 let mut v1_frames = v1.clone();
-                // A v1 stream also carries the approval park/resume states.
-                // Same task as the deltas, so the two never reorder.
-                let mut state_rx = v1
-                    .is_some()
-                    .then(|| self.runner.watch_task_state(&turn_task_id));
+                // The approval park/resume states, for a v1 stream and for
+                // `SubscribeToTask` listeners. Same task as the deltas, so
+                // the two never reorder.
+                let mut state_rx = Some(self.runner.watch_task_state(&turn_task_id));
+                // This forwarder publishes the task's events to subscribers
+                // and, once dropped after the last delta, ends them.
+                let relay = self.runner.relay_task_events(&turn_task_id);
                 let forward = tokio::spawn(async move {
+                    // Whether this caller still reads. A gone caller stops
+                    // getting frames, but the loop keeps draining so the
+                    // task's subscribers hear the rest of the turn.
+                    let mut live = true;
                     loop {
                         // Deltas first: every delta queued before a park was
                         // produced before it, so it must reach the wire first.
@@ -414,38 +421,40 @@ impl MessageSendHandler {
                                     None => std::future::pending().await,
                                 }
                             } => {
-                                if let Some(v) = &v1_frames
-                                    && notifier.send(v.status(&state)).await.is_err()
-                                {
-                                    break;
+                                relay.publish(TaskEvent::State(state.clone()));
+                                if live && let Some(v) = &v1_frames {
+                                    live = notifier.send(v.status(&state)).await.is_ok();
                                 }
                                 let _ = ack.send(());
                                 continue;
                             }
                         };
                         let Some(d) = d else { break };
-                        if let Some(v) = v1_frames.as_mut() {
-                            if notifier.send(v.delta(&d)).await.is_err() {
-                                break;
-                            }
+                        relay.publish(TaskEvent::Delta(d.clone()));
+                        if !live {
                             continue;
                         }
-                        let mut delta_params = json!({ "text": d.text, "thinking": d.thinking });
-                        if let Some(t) = &delta_task_id {
-                            delta_params["task_id"] = json!(t);
-                        }
-                        if let Some(c) = &delta_context_id {
-                            delta_params["context_id"] = json!(c);
-                        }
-                        let note = json!({
-                            "jsonrpc": "2.0",
-                            "method": "message/delta",
-                            "params": delta_params,
-                        });
-                        if notifier.send(note).await.is_err() {
-                            break;
-                        }
+                        let frame = match v1_frames.as_mut() {
+                            Some(v) => v.delta(&d),
+                            None => {
+                                let mut delta_params =
+                                    json!({ "text": d.text, "thinking": d.thinking });
+                                if let Some(t) = &delta_task_id {
+                                    delta_params["task_id"] = json!(t);
+                                }
+                                if let Some(c) = &delta_context_id {
+                                    delta_params["context_id"] = json!(c);
+                                }
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "message/delta",
+                                    "params": delta_params,
+                                })
+                            }
+                        };
+                        live = notifier.send(frame).await.is_ok();
                     }
+                    drop(relay);
                     v1_frames
                 });
                 let outcome = self
@@ -459,9 +468,7 @@ impl MessageSendHandler {
                         let _ = notifier_for_close.send(frame).await;
                     }
                 }
-                if v1.is_some() {
-                    self.runner.unwatch_task_state(&turn_task_id);
-                }
+                self.runner.unwatch_task_state(&turn_task_id);
                 {
                     self.runner.unregister_client_notifier(&turn_task_id).await;
                     self.runner.unregister_steering(&turn_task_id).await;

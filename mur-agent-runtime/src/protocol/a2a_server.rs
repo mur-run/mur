@@ -122,6 +122,10 @@ pub enum HandlerError {
     TaskAlreadyCompleted(String),
     #[error("capability not supported: {0}")]
     UnsupportedCapability(String),
+    /// A2A v1 `UnsupportedOperationError`: the operation is not valid for
+    /// the target as it stands (e.g. subscribing to a task that has ended).
+    #[error("unsupported operation: {0}")]
+    UnsupportedOperation(String),
     #[error("communication denied: {0}")]
     CommunicationDenied(String),
     #[error("approval expired: {0}")]
@@ -168,6 +172,9 @@ const MUR_ERROR_DOMAIN: &str = "mur.run";
 const ERROR_INFO_TYPE: &str = "type.googleapis.com/google.rpc.ErrorInfo";
 /// VersionNotSupportedError (A2A v1.0.1 spec 5.4).
 pub const VERSION_NOT_SUPPORTED_CODE: i32 = -32009;
+/// UnsupportedOperationError (A2A v1.0.1 spec 5.4). Only v1 methods raise
+/// it, so it has the same value on both wires.
+pub const UNSUPPORTED_OPERATION_CODE: i32 = -32004;
 
 impl HandlerError {
     /// The JSON-RPC code. `Legacy` is every code MUR has always sent; `V1`
@@ -185,6 +192,7 @@ impl HandlerError {
             (Self::InvalidParams(_), _) => -32602,
             (Self::Internal(_), _) => -32603,
             (Self::UnsupportedCapability(_), _) => -32010,
+            (Self::UnsupportedOperation(_), _) => UNSUPPORTED_OPERATION_CODE,
             (Self::CommunicationDenied(_), _) => -32011,
             (Self::ApprovalExpired(_), _) => -32012,
             (Self::ApprovalRefused(_), _) => -32013,
@@ -209,6 +217,7 @@ impl HandlerError {
             Self::InvalidParams(_) => ("INVALID_PARAMS", MUR_ERROR_DOMAIN),
             Self::Internal(_) => ("INTERNAL", MUR_ERROR_DOMAIN),
             Self::UnsupportedCapability(_) => ("UNSUPPORTED_CAPABILITY", MUR_ERROR_DOMAIN),
+            Self::UnsupportedOperation(_) => ("UNSUPPORTED_OPERATION", A2A_ERROR_DOMAIN),
             Self::CommunicationDenied(_) => ("COMMUNICATION_DENIED", MUR_ERROR_DOMAIN),
             Self::ApprovalExpired(_) => ("APPROVAL_EXPIRED", MUR_ERROR_DOMAIN),
             Self::ApprovalRefused(_) => ("APPROVAL_REFUSED", MUR_ERROR_DOMAIN),

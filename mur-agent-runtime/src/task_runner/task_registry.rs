@@ -14,6 +14,7 @@ use mur_common::a2a::TaskState;
 use tokio::sync::{mpsc, oneshot};
 
 use super::MAX_REGISTRY_ENTRIES;
+use super::task_subscribers::{SubscribeRefusal, TaskEvent, TaskSubscribers, is_terminal};
 
 /// One task as the registry knows it.
 #[derive(Debug, Clone, PartialEq)]
@@ -33,6 +34,8 @@ pub(crate) struct TaskRegistry {
     /// stream). Each event carries an ack the listener fires once it has
     /// written the event, so the parker can wait for it.
     watchers: Mutex<HashMap<String, StateWatch>>,
+    /// `SubscribeToTask` listeners. Lock order: `inner`, then `subs`.
+    pub(super) subs: TaskSubscribers,
 }
 
 /// One park/resume event: the task's new state, and the ack to fire once
@@ -67,6 +70,11 @@ impl TaskRegistry {
 
     fn put(&self, id: &str, state: TaskState, context_id: Option<String>, now: DateTime<Utc>) {
         let mut e = self.lock();
+        // Under `inner`, so a subscribe either sees the end state or is
+        // already listed and hears it.
+        if is_terminal(&state) {
+            self.subs.end_unless_relayed(id, &state);
+        }
         if let Some(rec) = e.by_id.get_mut(id) {
             rec.state = state;
             rec.updated_at = now;
@@ -142,6 +150,8 @@ impl TaskRegistry {
             let rec = e.by_id.get_mut(id).filter(|r| r.state == from)?;
             rec.state = to.clone();
             rec.updated_at = Utc::now();
+            self.subs
+                .publish_unless_relayed(id, TaskEvent::State(to.clone()));
         }
         let watchers = self.watchers.lock().unwrap_or_else(|e| e.into_inner());
         let watch = watchers.get(id)?;
@@ -159,6 +169,27 @@ impl TaskRegistry {
             .unwrap_or_else(|e| e.into_inner())
             .insert(id.to_string(), tx);
         rx
+    }
+
+    /// Add a `SubscribeToTask` listener to a live task, returning the record
+    /// as of that moment. Checked and added under `inner`, so it can never
+    /// miss the end of the task, nor a change after the returned record.
+    pub(crate) fn subscribe(
+        &self,
+        id: &str,
+    ) -> Result<(TaskRecord, mpsc::Receiver<TaskEvent>), SubscribeRefusal> {
+        let e = self.lock();
+        let rec = e.by_id.get(id).ok_or(SubscribeRefusal::NotFound)?;
+        if is_terminal(&rec.state) {
+            return Err(SubscribeRefusal::Ended(rec.state.clone()));
+        }
+        Ok((rec.clone(), self.subs.add(id)))
+    }
+
+    /// A forwarder stopped relaying `id`; see [`TaskSubscribers::release`].
+    pub(super) fn release_relay(&self, id: &str) {
+        let e = self.lock();
+        self.subs.release(id, e.by_id.get(id).map(|r| &r.state));
     }
 
     pub(crate) fn unwatch(&self, id: &str) {

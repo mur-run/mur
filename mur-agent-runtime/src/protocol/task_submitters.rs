@@ -27,7 +27,11 @@ pub const SUBMIT_METHODS: &[&str] = &[
 ];
 
 /// Owner methods a task's submitter may call on that task.
-pub const SUBMITTER_METHODS: &[&str] = &["tasks/get", "tasks/cancel"];
+pub const SUBMITTER_METHODS: &[&str] = &[
+    "tasks/get",
+    "tasks/cancel",
+    mur_common::build::SUBSCRIBE_TO_TASK_METHOD,
+];
 
 /// Same bound as the task registry. Only settled claims are ever evicted: a
 /// claim whose submit call is still running (the turn itself, since

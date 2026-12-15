@@ -190,6 +190,13 @@ pub(super) fn build_dispatcher(
             ),
         ),
     );
+    // A2A v1 `SubscribeToTask`: a second connection follows a live task.
+    d.register(
+        crate::protocol::methods::subscribe_v1::SUBSCRIBE_TO_TASK,
+        Box::new(
+            crate::protocol::methods::subscribe_v1::SubscribeToTaskHandler::new(runner.clone()),
+        ),
+    );
     d.register(
         "channel/delegate",
         Box::new(

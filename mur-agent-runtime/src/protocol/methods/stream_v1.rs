@@ -157,6 +157,26 @@ pub(crate) fn normalize_message(p: &mut Value) {
     }
 }
 
+/// The terminal event of a stream over a task that ran: `state` is the end
+/// state the turn reported, `context_id` the one the opening frame named,
+/// and the spend is the runner's for `id` once known.
+pub(crate) fn terminal_update(
+    runner: &crate::task_runner::TaskRunner,
+    id: &str,
+    state: &mur_common::a2a::TaskState,
+    context_id: &str,
+) -> Value {
+    let mut update = json!({
+        "taskId": id,
+        "contextId": context_id,
+        "status": { "state": v1_state_name(state), "timestamp": now() },
+    });
+    if let Some(usage) = runner.get_usage(id) {
+        update["metadata"] = json!({ "usage": usage });
+    }
+    json!({ "statusUpdate": update })
+}
+
 pub struct SendStreamingMessageHandler {
     inner: MessageSendHandler,
 }

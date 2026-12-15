@@ -37,6 +37,7 @@ mod run;
 mod step;
 mod system_prompt;
 mod task_registry;
+pub(crate) mod task_subscribers;
 mod task_usage;
 pub use task_registry::TaskRecord;
 pub(crate) use task_registry::TaskRegistry;
