@@ -67,6 +67,22 @@ pub(super) fn stop_text(
     }
 }
 
+/// End a one-shot run halted during its router planning turn, pricing that
+/// turn's `usage` as the run's job meter would (#2864). The planning turn is
+/// the run's whole spend at this point; [`end_planning`] records it.
+pub(super) fn end_planning_turn(
+    mur_home: &Path,
+    name: &str,
+    fleet: &mur_common::fleet::Fleet,
+    halt: super::plan::PlanHalt,
+    latch: &super::control::CancelLatch,
+    job: Option<Job>,
+    usage: &crate::executor::dag::TokenUsage,
+) -> Result<()> {
+    let spent = super::oneshot_budget::OneShotBudget::router_spend(mur_home, fleet, usage);
+    end_planning(mur_home, name, halt, latch, job, spent)
+}
+
 /// End a one-shot run whose router planning turn was halted. A cancel naming
 /// the run's job (latched, kill-switch not engaged: Stop outranks Cancel)
 /// closes the job as the loop does: `Canceled`, or `Failed` with an error

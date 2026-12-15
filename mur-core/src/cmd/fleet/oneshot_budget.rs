@@ -504,4 +504,4 @@ fn dearest_rates(models: &BTreeMap<String, ModelEntry>) -> Option<ModelEntry> {
 
 #[cfg(test)]
 #[path = "oneshot_budget_tests.rs"]
-mod tests;
+pub(super) mod tests;

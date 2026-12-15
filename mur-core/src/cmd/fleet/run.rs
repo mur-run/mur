@@ -16,7 +16,7 @@ use crate::parallel::partition::{
 use crate::parallel::semantic::{SupportedLanguage, extract_units};
 use crate::parallel::track::{TrackSet, worktree};
 
-use super::{cancel::end_planning, oneshot_budget::OneShotBudget, store};
+use super::{cancel::end_planning_turn, oneshot_budget::OneShotBudget, store};
 pub use crate::executor::delegation::cwd::RunCwd;
 use crate::executor::delegation::cwd::{discover_repo_root, routing_note};
 
@@ -497,8 +497,8 @@ pub async fn cmd_fleet_run(
                 // #2502: a stop during planning ends the run here; it must
                 // not fall back to broadcasting the goal to every member.
                 if let Some(halt) = turn.halt {
-                    let spent = OneShotBudget::router_spend(mur_home, &fleet, &router_usage);
-                    return end_planning(mur_home, name, halt, &latch, active_job, spent);
+                    let (job, usage) = (active_job, &router_usage);
+                    return end_planning_turn(mur_home, name, &fleet, halt, &latch, job, usage);
                 }
                 turn.plan.unwrap_or_else(|| {
                     build_fleet_procedure(&routed_goal, &fleet.members, fleet.parallel.as_ref())

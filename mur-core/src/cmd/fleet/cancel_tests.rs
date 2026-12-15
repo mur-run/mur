@@ -572,3 +572,50 @@ fn a_free_planning_halt_leaves_the_spend_unset() {
     .unwrap();
     assert_eq!(saved(tmp.path(), &job.id).spent_usd, None);
 }
+
+/// #2864 re-review: the halt path prices the router turn with the fleet's own
+/// registry rates before it ends planning — a caller passing `0.0` (or an
+/// unpriced figure) would leave the job's spend unset or wrong.
+#[test]
+fn a_planning_halt_prices_the_router_turn_at_the_fleets_rates() {
+    use super::super::oneshot_budget::tests::write_agent;
+    use super::super::plan::PlanHalt;
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    std::fs::write(
+        home.join("models.yaml"),
+        "schema_version: 1\nmodels:\n  \
+         api:\n    provider: openai\n    model: gpt-x\n    billing: usage_billed\n    \
+         input_cost_per_1k: 0.1\n    output_cost_per_1k: 0.5\n",
+    )
+    .unwrap();
+    write_agent(home, "router", "api", &[]);
+    write_agent(home, "worker", "api", &[]);
+    let fleet: mur_common::fleet::Fleet = serde_yaml_ng::from_str(
+        "name: dev\ngoal: g\nrouter: router\nmembers: [worker]\nchannel_id: fleet-dev\n",
+    )
+    .unwrap();
+    let job = claimed_job(home);
+    let latch = cancelled_planning(home, &job);
+    let usage = TokenUsage {
+        input: 2_000,
+        output: 1_000,
+        model_ref: Some("gpt-x".into()),
+        by_model: vec![],
+    };
+    end_planning_turn(
+        home,
+        "dev",
+        &fleet,
+        PlanHalt::Stopped,
+        &latch,
+        Some(job.clone()),
+        &usage,
+    )
+    .unwrap();
+    // 2k in at $0.1/1k + 1k out at $0.5/1k.
+    let spent = saved(home, &job.id)
+        .spent_usd
+        .expect("the router turn was priced");
+    assert!((spent - 0.7).abs() < 1e-9, "{spent}");
+}
