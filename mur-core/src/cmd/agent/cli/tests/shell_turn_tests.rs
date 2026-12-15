@@ -10,7 +10,10 @@ async fn shell_done_while_idle_starts_a_turn_without_a_user_bubble() {
     let (tx, _rx) = mpsc::channel(16);
     let mut app = App::test_fixture_unpersisted();
     let (c_tx, _c_rx) = tokio::sync::oneshot::channel();
-    let gen_id = app.shell.begin(0, c_tx).expect("slot");
+    let gen_id = app
+        .shell
+        .begin(shell::OwnedPid::unowned(0), c_tx)
+        .expect("slot");
     app.begin_shell("ls");
     app.append_shell_output("a\nb");
     handle_stream(
@@ -50,7 +53,10 @@ async fn shell_done_while_streaming_steers_the_live_turn() {
     let mut app = App::test_fixture_unpersisted();
     let before = app.begin_user_turn("working").expect("turn started");
     let (c_tx, _c_rx) = tokio::sync::oneshot::channel();
-    let gen_id = app.shell.begin(0, c_tx).expect("slot");
+    let gen_id = app
+        .shell
+        .begin(shell::OwnedPid::unowned(0), c_tx)
+        .expect("slot");
     app.begin_shell("ls");
     app.append_shell_output("a");
     handle_stream(
@@ -112,7 +118,9 @@ async fn ctrl_c_ends_the_shell_before_the_turn() {
     let mut app = App::test_fixture_unpersisted();
     let task = app.begin_user_turn("working").expect("turn started");
     let (c_tx, mut c_rx) = tokio::sync::oneshot::channel();
-    app.shell.begin(0, c_tx).expect("slot");
+    app.shell
+        .begin(shell::OwnedPid::unowned(0), c_tx)
+        .expect("slot");
     app.begin_shell("sleep 60");
 
     handle_ctrl_c(&mut app, &tx);
@@ -136,7 +144,10 @@ async fn ctrl_c_finalises_the_card_immediately() {
     let (tx, _rx) = mpsc::channel(16);
     let mut app = App::test_fixture_unpersisted();
     let (c_tx, _c_rx) = tokio::sync::oneshot::channel();
-    let gen_id = app.shell.begin(4242, c_tx).expect("slot");
+    let gen_id = app
+        .shell
+        .begin(shell::OwnedPid::unowned(4242), c_tx)
+        .expect("slot");
     app.begin_shell("sleep 60");
     app.append_shell_output("partial");
 
@@ -179,7 +190,10 @@ async fn every_teardown_path_stops_the_shell_and_retires_it() {
         // `pid: 0` stands for "no real process" — `signal_group` refuses
         // it rather than signalling this test runner's own group. The
         // real-group kill is covered in `shell.rs`.
-        let gen_id = app.shell.begin(0, c_tx).expect("slot");
+        let gen_id = app
+            .shell
+            .begin(shell::OwnedPid::unowned(0), c_tx)
+            .expect("slot");
         app.begin_shell("sleep 60");
 
         match trigger {
@@ -231,7 +245,9 @@ async fn a_second_bang_command_is_refused() {
     let (tx, _rx) = mpsc::channel(16);
     let mut app = App::test_fixture_unpersisted();
     let (c_tx, mut c_rx) = tokio::sync::oneshot::channel();
-    app.shell.begin(0, c_tx).expect("slot");
+    app.shell
+        .begin(shell::OwnedPid::unowned(0), c_tx)
+        .expect("slot");
     app.set_input("!echo two");
 
     submit(&mut app, &tx).await;
@@ -256,7 +272,9 @@ async fn review_redirect_is_offered_while_a_bang_command_runs() {
     let (tx, _rx) = mpsc::channel(16);
     let mut app = App::test_fixture_unpersisted();
     let (c_tx, mut c_rx) = tokio::sync::oneshot::channel();
-    app.shell.begin(0, c_tx).expect("slot");
+    app.shell
+        .begin(shell::OwnedPid::unowned(0), c_tx)
+        .expect("slot");
     app.set_input("!mur fleet review-resume review-x1");
 
     submit(&mut app, &tx).await;
@@ -338,7 +356,10 @@ async fn foreground_shell_done_removes_its_spool() {
     let (tx, _rx) = mpsc::channel(16);
     let mut app = App::test_fixture_unpersisted();
     let (c_tx, _c_rx) = tokio::sync::oneshot::channel();
-    let gen_id = app.shell.begin(0, c_tx).expect("slot");
+    let gen_id = app
+        .shell
+        .begin(shell::OwnedPid::unowned(0), c_tx)
+        .expect("slot");
     let dir = jobs_cmd::spool_dir(&app);
     drop(shell::Spool::create(&dir, gen_id).expect("spool"));
     let path = shell::spool_path(&dir, gen_id);

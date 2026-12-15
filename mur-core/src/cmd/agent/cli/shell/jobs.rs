@@ -11,7 +11,8 @@ use std::time::Instant;
 
 use tokio::sync::oneshot;
 
-use super::{Detached, SIGKILL_NUM, SIGTERM_NUM, TERM_IS_GRACEFUL, cap_tail, signal_group};
+use super::{Detached, OwnedPid, cap_tail, signal_group};
+use super::{SIGKILL_NUM, SIGTERM_NUM, TERM_IS_GRACEFUL};
 
 /// Most background jobs one murmur session holds at once.
 pub const MAX_JOBS: usize = 8;
@@ -37,7 +38,7 @@ pub struct JobOrigin {
 pub struct Job {
     pub id: u64,
     pub gen_id: u64,
-    pub pid: u32,
+    pub pid: OwnedPid,
     /// `None` once `/jobs kill` fired.
     pub cancel: Option<oneshot::Sender<()>>,
     pub cmd: String,
@@ -88,7 +89,7 @@ pub struct Jobs {
     disarmed: bool,
     /// How a group is signalled. Always `signal_group` outside tests, which
     /// swap in a recorder to count what quit's teardown really sends.
-    signal: fn(u32, i32) -> bool,
+    signal: fn(OwnedPid, i32) -> bool,
 }
 
 impl Default for Jobs {
@@ -240,7 +241,7 @@ impl Jobs {
     fn kill_all_with(
         &self,
         term_is_graceful: bool,
-        mut signal: impl FnMut(u32, i32) -> bool,
+        mut signal: impl FnMut(OwnedPid, i32) -> bool,
     ) -> bool {
         let mut all_ok = true;
         for job in &self.jobs {
@@ -265,7 +266,7 @@ impl Jobs {
 
     /// Test seam: route every group signal through `f` instead of the OS.
     #[cfg(test)]
-    pub fn set_signal(&mut self, f: fn(u32, i32) -> bool) {
+    pub fn set_signal(&mut self, f: fn(OwnedPid, i32) -> bool) {
         self.signal = f;
     }
 
@@ -279,7 +280,7 @@ impl Jobs {
     }
 
     pub fn pids(&self) -> Vec<u32> {
-        self.jobs.iter().map(|j| j.pid).collect()
+        self.jobs.iter().map(|j| j.pid.pid()).collect()
     }
 
     pub fn enqueue(&mut self, origin: JobOrigin, block: String) {
@@ -354,9 +355,9 @@ pub mod signal_probe {
     }
 
     /// Records the signal; reports failure for a pair named by `fail_on`.
-    pub fn record(pid: u32, sig: i32) -> bool {
-        SENT.with(|s| s.borrow_mut().push((pid, sig)));
-        !FAILS.with(|f| f.borrow().contains(&(pid, sig)))
+    pub fn record(owned: super::OwnedPid, sig: i32) -> bool {
+        SENT.with(|s| s.borrow_mut().push((owned.pid(), sig)));
+        !FAILS.with(|f| f.borrow().contains(&(owned.pid(), sig)))
     }
 
     /// From now on, `record` reports `(pid, sig)` as a failed delivery.
@@ -384,7 +385,7 @@ mod tests {
         let (cancel, _) = oneshot::channel();
         Detached {
             gen_id,
-            pid: 0,
+            pid: OwnedPid::unowned(0),
             cancel,
         }
     }
@@ -486,7 +487,7 @@ mod tests {
             .insert(
                 Detached {
                     gen_id: 3,
-                    pid: 0,
+                    pid: OwnedPid::unowned(0),
                     cancel: t,
                 },
                 "s".into(),
@@ -573,7 +574,7 @@ mod tests {
         }
         let mut calls = Vec::new();
         j.kill_all_with(graceful, |pid, sig| {
-            calls.push((pid, sig));
+            calls.push((pid.pid(), sig));
             true
         });
         calls
@@ -662,7 +663,7 @@ mod tests {
         j.set_signal(signal_probe::record);
         for (g, &pid) in (1..).zip(pids) {
             let mut d = det(g);
-            d.pid = pid;
+            d.pid = OwnedPid::unowned(pid);
             j.insert(
                 d,
                 "x".into(),
@@ -729,13 +730,15 @@ mod tests {
 
         /// Kills and reaps whatever is still running when the test ends,
         /// including on an early assert failure.
-        struct Pings(Vec<std::process::Child>);
+        struct Pings(Vec<std::process::Child>, Vec<OwnedPid>);
         impl Drop for Pings {
             fn drop(&mut self) {
                 for c in &mut self.0 {
                     let _ = c.kill();
                     let _ = c.wait();
-                    super::super::run::release_pid(c.id());
+                }
+                for &o in &self.1 {
+                    super::super::owned::release(o);
                 }
             }
         }
@@ -747,7 +750,7 @@ mod tests {
                 .spawn()
                 .unwrap()
         };
-        let mut pings = Pings(vec![spawn(), spawn()]);
+        let mut pings = Pings(vec![spawn(), spawn()], Vec::new());
         // Both must be running first, or "ended" below proves nothing.
         for (i, c) in pings.0.iter_mut().enumerate() {
             assert!(c.try_wait().unwrap().is_none(), "job {i} never ran");
@@ -756,10 +759,10 @@ mod tests {
         // Spawned here rather than through `run::spawn`, so claim them the way
         // it would: `signal_group` refuses a pid murmur does not own (#2851).
         for &pid in &ids {
-            super::super::run::claim_pid(pid);
+            pings.1.push(super::super::owned::claim(pid));
         }
         let mut j = Jobs::default();
-        for (g, pid) in [(1, ids[0]), (2, ids[1])] {
+        for (g, pid) in [(1, pings.1[0]), (2, pings.1[1])] {
             let (cancel, _) = oneshot::channel();
             j.insert(
                 Detached {

@@ -57,6 +57,7 @@ pub(super) fn route_shell_output(
 mod bg;
 mod interactive;
 mod jobs;
+mod owned;
 mod run;
 mod spool;
 
@@ -65,6 +66,8 @@ pub use interactive::{handover_argv, needs_terminal, review_redirect_named};
 pub use jobs::*;
 
 pub use spool::{Spool, pid_alive, read_tail, session_dir, spool_path, sweep_stale};
+
+pub use owned::OwnedPid;
 
 pub use run::{
     KILL_GRACE, SHELL_CARD_MAX_BYTES, SHELL_MAX_BYTES, SIGKILL_NUM, SIGTERM_NUM, ShellEnd,
@@ -101,7 +104,7 @@ const NO_GEN: u64 = 0;
 #[derive(Debug)]
 pub struct Detached {
     pub gen_id: u64,
-    pub pid: u32,
+    pub pid: OwnedPid,
     pub cancel: oneshot::Sender<()>,
 }
 
@@ -112,13 +115,13 @@ enum Slot {
     /// Live: Ctrl-C ends it and the spinner ticks for it.
     Running {
         gen_id: u64,
-        pid: u32,
+        pid: OwnedPid,
         cancel: oneshot::Sender<()>,
     },
     /// Signalled, not yet reaped. The UI has moved on — the card is already
     /// finalised (D11) and this generation retired — but the pid stays so a
     /// quit inside the grace window still has a group to kill.
-    Cancelling { gen_id: u64, pid: u32 },
+    Cancelling { gen_id: u64, pid: OwnedPid },
 }
 
 impl Slot {
@@ -129,7 +132,7 @@ impl Slot {
         }
     }
 
-    fn pid(&self) -> Option<u32> {
+    fn pid(&self) -> Option<OwnedPid> {
         match self {
             Slot::Idle => None,
             Slot::Running { pid, .. } | Slot::Cancelling { pid, .. } => Some(*pid),
@@ -155,7 +158,7 @@ impl Drop for ShellState {
 /// the group already gone (`signal_group`'s contract). `false` means a live
 /// group may remain and the caller must keep the pid so it can retry.
 /// `signal` is injected so the retry decision is testable on every platform.
-fn kill_group_with(pid: u32, signal: &mut impl FnMut(u32, i32) -> bool) -> bool {
+fn kill_group_with(pid: OwnedPid, signal: &mut impl FnMut(OwnedPid, i32) -> bool) -> bool {
     // TERM's own result is irrelevant: KILL's outcome says whether a group
     // may still be alive, and KILL is sent regardless.
     signal(pid, SIGTERM_NUM);
@@ -167,7 +170,7 @@ impl ShellState {
     /// when the kill is confirmed; otherwise it becomes (or stays)
     /// `Cancelling` with the same pid, so the next hard `cancel` and the
     /// `Drop` backstop each get another try. No-op on an idle slot.
-    fn kill_remaining(&mut self, mut signal: impl FnMut(u32, i32) -> bool) {
+    fn kill_remaining(&mut self, mut signal: impl FnMut(OwnedPid, i32) -> bool) {
         let (gen_id, pid) = match (self.slot.gen_id(), self.slot.pid()) {
             (Some(g), Some(p)) => (g, p),
             _ => return,
@@ -212,7 +215,7 @@ impl ShellState {
     /// Never assign over a live handle: dropping an `oneshot::Sender`
     /// resolves its receiver, so an overwrite would silently cancel the
     /// command already running (§7, round 1, finding 1).
-    pub fn begin(&mut self, pid: u32, cancel: oneshot::Sender<()>) -> Option<u64> {
+    pub fn begin(&mut self, pid: OwnedPid, cancel: oneshot::Sender<()>) -> Option<u64> {
         if !self.is_idle() {
             return None;
         }
@@ -303,7 +306,11 @@ pub fn cancel(state: &mut ShellState, hard: bool) -> bool {
 /// left to retry; keeping it lets a later hard `cancel` and `Drop for
 /// ShellState` try again, and `done` clears it once the task reports the
 /// child gone.
-fn cancel_with(state: &mut ShellState, hard: bool, signal: impl FnMut(u32, i32) -> bool) -> bool {
+fn cancel_with(
+    state: &mut ShellState,
+    hard: bool,
+    signal: impl FnMut(OwnedPid, i32) -> bool,
+) -> bool {
     let (gen_id, pid) = match (state.slot.gen_id(), state.slot.pid()) {
         (Some(g), Some(p)) => (g, p),
         _ => return false,
@@ -375,9 +382,14 @@ mod tests {
     fn a_second_command_is_refused_and_the_first_survives() {
         let mut s = ShellState::default();
         let (tx1, mut rx1) = oneshot::channel();
-        let gen1 = s.begin(111, tx1).expect("first claims the slot");
+        let gen1 = s
+            .begin(OwnedPid::unowned(111), tx1)
+            .expect("first claims the slot");
         let (tx2, _rx2) = oneshot::channel();
-        assert!(s.begin(222, tx2).is_none(), "second refused");
+        assert!(
+            s.begin(OwnedPid::unowned(222), tx2).is_none(),
+            "second refused"
+        );
         assert!(
             s.accepts(gen1),
             "the refusal must not retire the running command's generation"
@@ -400,7 +412,7 @@ mod tests {
     fn cancel_retires_the_generation() {
         let mut s = ShellState::default();
         let (tx, mut rx) = oneshot::channel();
-        let gen_id = s.begin(0, tx).unwrap();
+        let gen_id = s.begin(OwnedPid::unowned(0), tx).unwrap();
         assert!(s.accepts(gen_id));
         assert!(cancel(&mut s, false), "something was stopped");
         assert!(!s.accepts(gen_id), "stale events are rejected");
@@ -461,7 +473,7 @@ mod tests {
             "the cancelling slot was still killable"
         );
 
-        for p in [pid, grandchild] {
+        for p in [pid.pid(), grandchild] {
             let deadline = std::time::Instant::now() + Duration::from_secs(2);
             while std::time::Instant::now() < deadline && alive(p) {
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -516,7 +528,7 @@ mod tests {
     fn done_clears_a_cancelling_slot_despite_the_retired_generation() {
         let mut s = ShellState::default();
         let (tx, _rx) = oneshot::channel();
-        let gen_id = s.begin(0, tx).unwrap();
+        let gen_id = s.begin(OwnedPid::unowned(0), tx).unwrap();
         cancel(&mut s, false);
         assert!(!s.accepts(gen_id), "the UI has moved on");
         s.done(gen_id);
@@ -531,7 +543,7 @@ mod tests {
     fn done_frees_the_slot_without_retiring_the_generation() {
         let mut s = ShellState::default();
         let (tx, _rx) = oneshot::channel();
-        let gen_id = s.begin(0, tx).unwrap();
+        let gen_id = s.begin(OwnedPid::unowned(0), tx).unwrap();
         s.done(gen_id);
         assert!(!s.is_running());
         assert!(s.accepts(gen_id), "its own ShellDone is still wanted");
@@ -543,7 +555,7 @@ mod tests {
     fn generations_are_never_reused_across_begin_and_alloc() {
         let mut s = ShellState::default();
         let (t, _r) = oneshot::channel();
-        let fg = s.begin(0, t).unwrap();
+        let fg = s.begin(OwnedPid::unowned(0), t).unwrap();
         let bg = s.alloc_gen();
         assert_ne!(fg, bg);
         assert!(s.accepts(fg) && !s.accepts(bg));
@@ -554,28 +566,28 @@ mod tests {
     fn detach_frees_the_slot_and_stops_accepting_without_signalling() {
         let mut s = ShellState::default();
         let (t, mut r) = oneshot::channel();
-        let g = s.begin(0, t).unwrap();
+        let g = s.begin(OwnedPid::unowned(0), t).unwrap();
         let d = s.detach().expect("running");
         assert_eq!(d.gen_id, g);
         assert!(s.is_idle() && !s.accepts(g));
         assert!(r.try_recv().is_err(), "detach must not cancel the task");
         // A new foreground command can start at once.
         let (t2, _r2) = oneshot::channel();
-        assert!(s.begin(0, t2).is_some());
+        assert!(s.begin(OwnedPid::unowned(0), t2).is_some());
     }
 
     #[test]
     fn adopt_restores_a_job_as_the_foreground() {
         let mut s = ShellState::default();
         let (t, _r) = oneshot::channel();
-        let g = s.begin(0, t).unwrap();
+        let g = s.begin(OwnedPid::unowned(0), t).unwrap();
         let d = s.detach().unwrap();
         assert!(s.adopt(d).is_ok(), "idle slot");
         assert!(s.is_running() && s.accepts(g));
         let (t2, _r2) = oneshot::channel();
         let busy = Detached {
             gen_id: s.alloc_gen(),
-            pid: 0,
+            pid: OwnedPid::unowned(0),
             cancel: t2,
         };
         assert!(s.adopt(busy).is_err(), "never adopt over a live slot");
@@ -586,7 +598,7 @@ mod tests {
     fn detach_refuses_a_cancelling_slot() {
         let mut s = ShellState::default();
         let (t, _r) = oneshot::channel();
-        s.begin(0, t).unwrap();
+        s.begin(OwnedPid::unowned(0), t).unwrap();
         cancel(&mut s, false);
         assert!(s.detach().is_none());
     }
