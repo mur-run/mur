@@ -195,6 +195,7 @@ pub(super) fn plan_for_job(
     planning_fleet: &Fleet,
     goal: &str,
     events: &[mur_common::channel::ChannelEvent],
+    deadline_at: Option<std::time::Instant>,
     meter: &crate::cmd::fleet::oneshot_budget::OneShotBudget,
     job_id: Option<&str>,
 ) -> (Result<Option<Procedure>, PlanHalt>, CancelLatch) {
@@ -205,6 +206,7 @@ pub(super) fn plan_for_job(
         goal,
         events,
         Some(&stop),
+        deadline_at,
         meter,
     );
     (planned, latch)

@@ -23,7 +23,7 @@ use super::TokenUsage;
 /// calls to the member included. A cancelled turn ends at its next yield
 /// point, normally within seconds; this only bounds a member that ignores the
 /// cancel or stops answering. The run's own deadline, when nearer, wins.
-pub(super) const LATE_USAGE_WAIT: Duration = Duration::from_secs(120);
+pub(crate) const LATE_USAGE_WAIT: Duration = Duration::from_secs(120);
 
 /// How often the member is asked again while its turn winds down.
 const LATE_USAGE_POLL: Duration = Duration::from_millis(500);
@@ -40,7 +40,7 @@ const TASK_NOT_FOUND_CODE: &str = "\"code\":-32000";
 
 /// What the member's turn is known to have spent.
 #[derive(Debug)]
-pub(super) enum Recovered {
+pub(crate) enum Recovered {
     /// The turn ended and reported this usage.
     Known(TokenUsage),
     /// The spend could not be learned; the reason is for the operator.
@@ -54,9 +54,9 @@ pub(super) enum Recovered {
 /// either all leave it true: that turn may still be billing, so a stop is not
 /// clean (#2590).
 #[derive(Debug)]
-pub(super) struct LateUsage {
-    pub(super) spend: Recovered,
-    pub(super) unconfirmed: bool,
+pub(crate) struct LateUsage {
+    pub(crate) spend: Recovered,
+    pub(crate) unconfirmed: bool,
 }
 
 /// One `tasks/get` answer, reduced to what accounting needs.
@@ -143,13 +143,42 @@ pub(super) async fn recover_delegate_usage(
     }
 }
 
+/// [`recover_delegate_usage`] for a caller that is not async — the router's
+/// planning turn (#2858). It runs on its own thread with its own runtime, so
+/// it works whether or not the caller sits on a tokio worker, and the
+/// recovery logic stays in one place.
+pub(crate) fn recover_turn_usage_blocking(
+    mur_home: &Path,
+    agent: &str,
+    task_id: &str,
+    wait: Duration,
+) -> LateUsage {
+    let lost = |why: String| LateUsage {
+        spend: Recovered::Unknown(why),
+        unconfirmed: true,
+    };
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt.block_on(recover_delegate_usage(mur_home, agent, task_id, wait)),
+                Err(e) => lost(format!("no runtime to ask with: {e}")),
+            }
+        })
+        .join()
+        .unwrap_or_else(|_| lost("usage recovery panicked".into()))
+    })
+}
+
 fn no_usage_reported() -> String {
     "the turn ended but the member reported no usage for it (restart it on a current build)".into()
 }
 
 /// How long a failed step may wait: [`LATE_USAGE_WAIT`], or less when the
 /// run's deadline is nearer.
-pub(super) fn wait_budget(deadline_at: Option<Instant>, now: Instant) -> Duration {
+pub(crate) fn wait_budget(deadline_at: Option<Instant>, now: Instant) -> Duration {
     match deadline_at {
         Some(d) => d.saturating_duration_since(now).min(LATE_USAGE_WAIT),
         None => LATE_USAGE_WAIT,

@@ -433,6 +433,7 @@ async fn run_guarded_inner(
                     &planning_fleet,
                     &dispatch_goal,
                     &pre_events,
+                    Some(start.deadline_at(bounds.deadline)),
                     &meter,
                     active_job.as_ref().map(|j| j.id.as_str()),
                 );
