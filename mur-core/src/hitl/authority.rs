@@ -8,6 +8,7 @@
 //! requests they answer, are held to a stricter rule that does not depend on
 //! that variable: only the router speaks for the human.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
@@ -238,7 +239,39 @@ pub fn answerable_request(
     hitl_id: &str,
     now: chrono::DateTime<chrono::Utc>,
 ) -> std::result::Result<(chrono::DateTime<chrono::Utc>, HitlRequest), Unanswerable> {
-    let mut unsigned_match = false;
+    fold_verdicts(ctx, events, now, Some(hitl_id))
+        .remove(hitl_id)
+        .unwrap_or(Err(Unanswerable::NotFound))
+}
+
+/// What [`answerable_request`] would return, for every `hitl_id` that has a
+/// request in `events`, in ONE pass over the log. A listing that called
+/// [`answerable_request`] once per id would rescan the whole channel per id
+/// — quadratic in the number of requests a long-lived channel accumulates.
+pub fn answerable_requests(
+    ctx: &AuthorityCtx,
+    events: &[ChannelEvent],
+    now: chrono::DateTime<chrono::Utc>,
+) -> HashMap<String, Verdict> {
+    fold_verdicts(ctx, events, now, None)
+}
+
+/// [`answerable_request`]'s answer for one id.
+pub type Verdict = std::result::Result<(chrono::DateTime<chrono::Utc>, HitlRequest), Unanswerable>;
+
+/// The single rule behind [`answerable_request`] and [`answerable_requests`]:
+/// walk requests newest-first; the first router-signed one per id decides
+/// (answerable, or refused for its time). An unsigned one only records
+/// `NotRouterSigned`, which a later-found (older) signed request replaces.
+/// `only` restricts the fold to one id, so a single lookup parses no more
+/// than it must keep.
+fn fold_verdicts(
+    ctx: &AuthorityCtx,
+    events: &[ChannelEvent],
+    now: chrono::DateTime<chrono::Utc>,
+    only: Option<&str>,
+) -> HashMap<String, Verdict> {
+    let mut out: HashMap<String, Verdict> = HashMap::new();
     for e in events
         .iter()
         .rev()
@@ -247,22 +280,30 @@ pub fn answerable_request(
         let Ok(r) = serde_json::from_value::<HitlRequest>(e.payload.clone()) else {
             continue;
         };
-        if r.hitl_id != hitl_id {
+        if only.is_some_and(|id| id != r.hitl_id) {
             continue;
         }
+        // A newer router-signed request already decided this id.
+        if out
+            .get(&r.hitl_id)
+            .is_some_and(|v| !matches!(v, Err(Unanswerable::NotRouterSigned)))
+        {
+            continue;
+        }
+        let id = r.hitl_id.clone();
         if !is_control_plane_signed(ctx, e) {
-            unsigned_match = true;
+            out.insert(id, Err(Unanswerable::NotRouterSigned));
             continue;
         }
-        let asked = r.issued_at.ok_or(Unanswerable::NoIssuedAt)?;
-        mur_common::hitl::check_fresh(asked, now).map_err(Unanswerable::Stale)?;
-        return Ok((e.ts, r));
+        let verdict = match r.issued_at {
+            None => Err(Unanswerable::NoIssuedAt),
+            Some(asked) => mur_common::hitl::check_fresh(asked, now)
+                .map_err(Unanswerable::Stale)
+                .map(|()| (e.ts, r)),
+        };
+        out.insert(id, verdict);
     }
-    Err(if unsigned_match {
-        Unanswerable::NotRouterSigned
-    } else {
-        Unanswerable::NotFound
-    })
+    out
 }
 
 /// The request `hitl_id` names, if the router asked it and it can still be

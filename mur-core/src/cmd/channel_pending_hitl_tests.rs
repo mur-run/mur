@@ -65,6 +65,12 @@ impl Home {
     }
 
     fn ask_at(&self, ch: &str, hitl_id: &str, issued_at: Option<chrono::DateTime<Utc>>) {
+        self.ask_payload(ch, request_payload(hitl_id, issued_at));
+    }
+
+    /// A router-signed request with an arbitrary payload; returns the
+    /// event's `ts` so a test can tell which of several requests is shown.
+    fn ask_payload(&self, ch: &str, payload: serde_json::Value) -> chrono::DateTime<Utc> {
         self.svc
             .append_signed(
                 ch,
@@ -72,20 +78,25 @@ impl Home {
                 0,
                 ChannelActor::System,
                 EventKind::HitlRequest,
-                request_payload(hitl_id, issued_at),
+                payload,
                 None,
             )
-            .unwrap();
+            .unwrap()
+            .ts
     }
 
     /// A request with no router signature, as an agent could write one.
     fn ask_unsigned(&self, ch: &str, hitl_id: &str) {
+        self.ask_unsigned_payload(ch, request_payload(hitl_id, Some(Utc::now())));
+    }
+
+    fn ask_unsigned_payload(&self, ch: &str, payload: serde_json::Value) {
         self.svc
             .append(
                 ch,
                 ChannelActor::System,
                 EventKind::HitlRequest,
-                request_payload(hitl_id, Some(Utc::now())),
+                payload,
                 None,
             )
             .unwrap();
@@ -251,13 +262,31 @@ fn a_router_signed_request_past_its_ttl_is_not_listed() {
 /// after it can neither replace it nor add a second row.
 #[test]
 fn the_newest_router_signed_request_wins_and_is_listed_once() {
+    // Every copy differs in summary, tier, and agent, so a listing that
+    // showed the wrong copy's fields (not just the wrong count) fails.
+    let variant = |summary: &str, tier: RiskTier, agent: &str| {
+        let mut p = request_payload("h1", Some(Utc::now()));
+        p["summary"] = summary.into();
+        p["tier"] = serde_json::to_value(tier).unwrap();
+        p["agent_id"] = agent.into();
+        p
+    };
     let home = Home::new();
     let ch = home.channel();
-    home.ask(&ch, "h1");
-    home.ask_unsigned(&ch, "h1");
+    home.ask_payload(&ch, variant("older signed", RiskTier::Read, "old-agent"));
+    // Event timestamps must differ for the `ts` assertion to mean anything.
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let newest_ts = home.ask_payload(&ch, variant("newest signed", RiskTier::Write, "new-agent"));
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    home.ask_unsigned_payload(&ch, variant("forged", RiskTier::Read, "forger"));
     let gates = home.gates_in(&ch);
     assert_eq!(gates.len(), 1, "{gates:?}");
-    assert_eq!(gates[0].hitl_id, "h1");
+    let g = &gates[0];
+    assert_eq!(g.hitl_id, "h1");
+    assert_eq!(g.summary, "newest signed", "{g:?}");
+    assert_eq!(g.risk, RiskTier::Write, "{g:?}");
+    assert_eq!(g.agent, "new-agent", "{g:?}");
+    assert_eq!(g.ts, newest_ts, "{g:?}");
 
     // A stale signed request re-asked fresh: the fresh one is answerable.
     let ch2 = home.channel();

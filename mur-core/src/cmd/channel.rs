@@ -9,7 +9,7 @@ use mur_channel::ChannelService;
 use mur_common::channel::{ChannelEvent, EventKind};
 use mur_common::hitl::{HitlRequest, HitlResponse, RiskTier};
 
-use crate::hitl::authority::{AuthorityCtx, answerable_request};
+use crate::hitl::authority::{AuthorityCtx, answerable_requests};
 
 /// One unresolved HITL gate, surfaced to a UI (Hub Home inbox, mobile, etc).
 /// Deliberately flat/serde-friendly rather than re-exporting `HitlRequest`
@@ -27,7 +27,7 @@ pub struct PendingHitlGate {
 
 /// Fold every channel's events and return the gates still waiting on a human
 /// that a human can actually answer: no closing `HitlResponse`, and
-/// [`answerable_request`] accepts the request — the same rule `mur channel
+/// [`answerable_request`](crate::hitl::authority::answerable_request) accepts the request — the same rule `mur channel
 /// approve` applies, so nothing is listed whose Approve and Deny would both
 /// fail (#2836).
 /// Read errors on an individual channel are skipped (fail-open: a corrupt or
@@ -66,7 +66,8 @@ pub fn pending_hitl_gates(mur_home: &Path) -> Result<Vec<PendingHitlGate>> {
 /// No I/O beyond what `ctx` already holds, so the fold is unit-testable
 /// without a `ChannelService` fixture beyond a temp dir of event files.
 /// One entry per `hitl_id`, in first-asked order; the request shown is the
-/// one [`answerable_request`] would answer.
+/// one `answerable_request` would answer. Verdicts come from one fold over
+/// the log ([`answerable_requests`]), not one rescan per id.
 fn unresolved_gates_in(
     ctx: &AuthorityCtx,
     channel_id: &str,
@@ -91,10 +92,14 @@ fn unresolved_gates_in(
         .filter(|id| !responded.contains(id) && seen.insert(id.clone()))
         .collect();
 
+    let mut verdicts = answerable_requests(ctx, events, now);
     asked
         .into_iter()
-        .filter_map(
-            |hitl_id| match answerable_request(ctx, events, &hitl_id, now) {
+        .filter_map(|hitl_id| {
+            match verdicts
+                .remove(&hitl_id)
+                .unwrap_or(Err(crate::hitl::authority::Unanswerable::NotFound))
+            {
                 Ok((ts, req)) => Some(PendingHitlGate {
                     channel_id: channel_id.to_string(),
                     hitl_id: req.hitl_id,
@@ -112,8 +117,8 @@ fn unresolved_gates_in(
                     );
                     None
                 }
-            },
-        )
+            }
+        })
         .collect()
 }
 
