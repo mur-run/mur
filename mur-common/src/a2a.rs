@@ -383,6 +383,8 @@ mod tests {
             r#"{"kind":"file","file":{"bytes":"aGk=","uri":null}}"#,
             r#"{"kind":"file","file":{"bytes":null,"uri":"https://e.x/f"}}"#,
             r#"{"kind":"file","file":{"bytes":null}}"#,
+            r#"{"kind":"file","file":{"uri":null}}"#,
+            r#"{"kind":"file","file":{"bytes":null,"uri":null}}"#,
         ] {
             let err = serde_json::from_str::<MessagePart>(wire).unwrap_err();
             assert!(err.to_string().contains("null"), "{wire}: {err}");
@@ -422,6 +424,21 @@ mod tests {
 
         let bare = MessagePart::file_bytes(None, None, b"x");
         assert!(!serde_json::to_string(&bare).unwrap().contains("metadata"));
+    }
+
+    /// An empty metadata object is kept as `{}`, not dropped to absent.
+    #[test]
+    fn file_part_empty_metadata_object_round_trips() {
+        let wire = r#"{"kind":"file","file":{"uri":"https://e.x/f"},"metadata":{}}"#;
+        let part: MessagePart = serde_json::from_str(wire).unwrap();
+        let MessagePart::File { metadata, .. } = &part else {
+            panic!("expected file part");
+        };
+        assert_eq!(metadata.as_ref().map(|m| m.len()), Some(0));
+        assert_eq!(
+            serde_json::to_value(&part).unwrap(),
+            serde_json::from_str::<serde_json::Value>(wire).unwrap()
+        );
     }
 
     /// v0.3 `Part.metadata` is an object; any other JSON value is rejected.
