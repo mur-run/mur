@@ -558,6 +558,7 @@ impl MobileClient {
             id: Some(serde_json::Value::from(id)),
             method: "message/send".to_string(),
             params: Some(serde_json::Value::Object(params)),
+            a2a_version: None,
         };
 
         // The envelope is signed over these exact bytes; the Mac verifies the
@@ -602,6 +603,7 @@ impl MobileClient {
             id: Some(serde_json::Value::from(id)),
             method: mur_common::mobile::HITL_RESPOND_METHOD.to_string(),
             params: Some(serde_json::Value::Object(params)),
+            a2a_version: None,
         };
         let payload = serde_json::to_vec(&req)?;
         Ok(sign_payload(payload, &self.identity, PHONE_KEY_VERSION))
