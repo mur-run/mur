@@ -244,7 +244,7 @@ impl MethodHandler for SendStreamingMessageHandler {
         if ctx.notifier.is_none() {
             return Err(HandlerError::UnsupportedCapability(format!(
                 "{SEND_STREAMING_MESSAGE} needs a connection that carries frames \
-                 (the unix socket or stdio); this transport does not"
+                 (the unix socket, stdio or Noise TCP); this transport does not"
             )));
         }
         let mut p = params.ok_or_else(|| HandlerError::InvalidParams("missing params".into()))?;

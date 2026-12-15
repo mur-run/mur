@@ -14,7 +14,7 @@ use crate::transport::unix_socket::serve_unix_listener_reporting;
 use crate::transport::webhook;
 use crate::watch_scheduler::WatchScheduler;
 use anyhow::Context;
-use mur_common::{JsonRpcError, JsonRpcRequest, JsonRpcResponse, agent::LockTransports};
+use mur_common::agent::LockTransports;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -255,53 +255,22 @@ pub(super) async fn serve(boot: boot::Boot) -> anyhow::Result<()> {
         if let Err(e) = validate_tcp_entitlement(&profile.inner) {
             anyhow::bail!("TCP transport misconfigured: {e}");
         }
+        // Name each trusted peer by the X25519 key the handshake authenticates,
+        // so a task a Noise peer submits stays that peer's to follow.
+        let peer_names: crate::transport::tcp_dispatch::PeerNames = profile
+            .inner
+            .trusted_peers
+            .iter()
+            .filter_map(|p| {
+                mur_common::identity::x25519_pub_from_multibase(&p.pubkey_multibase)
+                    .ok()
+                    .map(|k| (k, p.name.clone()))
+            })
+            .collect();
+        let peer_names = Arc::new(peer_names);
         let d = dispatcher.clone();
-        let handler = Arc::new(move |payload: Vec<u8>| {
-            let d = d.clone();
-            async move {
-                let req: JsonRpcRequest = match serde_json::from_slice(&payload) {
-                    Ok(r) => r,
-                    Err(e) => {
-                        let err_resp = JsonRpcResponse {
-                            jsonrpc: "2.0".into(),
-                            id: serde_json::Value::Null,
-                            result: None,
-                            error: Some(JsonRpcError {
-                                code: -32700,
-                                message: format!("parse error: {e}"),
-                                data: None,
-                            }),
-                        };
-                        return Ok::<_, std::io::Error>(
-                            serde_json::to_vec(&err_resp)
-                                .unwrap_or_else(|_| br#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"parse error"}}"#.to_vec()),
-                        );
-                    }
-                };
-                // Dispatcher::dispatch returns Result<JsonRpcResponse, HandlerError>;
-                // map HandlerError to a JSON-RPC error envelope so the caller
-                // always receives a well-formed response frame.
-                // TCP is request/reply with no per-connection streaming sink.
-                let wire =
-                    mur_common::WireVersion::parse(req.a2a_version.as_deref()).unwrap_or_default();
-                let resp = match d
-                    .dispatch(req, &crate::protocol::a2a_server::RequestContext::none())
-                    .await
-                {
-                    Ok(r) => r,
-                    Err(e) => JsonRpcResponse {
-                        jsonrpc: "2.0".into(),
-                        id: serde_json::Value::Null,
-                        result: None,
-                        error: Some(JsonRpcError {
-                            code: e.code(wire),
-                            message: e.to_string(),
-                            data: e.data(wire),
-                        }),
-                    },
-                };
-                serde_json::to_vec(&resp).map_err(|e| std::io::Error::other(e.to_string()))
-            }
+        let handler = Arc::new(move |conn: crate::transport::tcp::TcpConn| {
+            crate::transport::tcp_dispatch::serve_tcp_conn(d.clone(), peer_names.clone(), conn)
         });
         let (tcp_shutdown_tx, tcp_shutdown_rx) = tokio::sync::mpsc::channel::<()>(1);
         // Build the inbound peer allowlist: each trusted_peer's Ed25519 identity
