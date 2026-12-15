@@ -101,6 +101,19 @@
   (log in `~/.mur/fleet-state/<fleet>/runs/<run_id>/resume.log`). `stop` still wins: it ends a
   paused run for good. `mur fleet list` marks a paused fleet `▮`; the Hub and
   murmur's `/deep-research pause|resume` reach the same commands.
+- **Cancel one job, keep the run** — `mur fleet cancel <name> <job-id>` takes
+  a job id or a unique prefix of one (`mur fleet jobs <name>` lists them). A
+  queued job is marked `canceled` before any run claims it. A running job is
+  asked to end: the live run sees the request, closes the job as `canceled`
+  and moves on to its next job, one-shot runs included. The command waits up
+  to 60 s and reports one of three outcomes — canceled, finished first (the
+  job ended on its own before the cancel landed, and the request is cleared),
+  or still running (the request stays and the run honors it at its next
+  check). It refuses a job whose fleet is stopped, a job held by a paused run
+  (`resume` or `stop` it first), and a job that reads `running` with no live
+  run behind it (`mur fleet jobs <name>` reconciles those). It prompts for
+  y/N unless `--yes`. In murmur, `/cancel <fleet> <job-id>` does the same
+  without the prompt and reports the outcome as a note while you keep typing.
 - **Bounded, not budgeted** — three knobs, one schema at every scope:
   `deadline`, `stuck`, `cost_usd` in `config.yaml` → `fleet.yaml` → `profile.yaml`,
   inner scope replacing the outer. Nothing else stops a run: iteration caps and
