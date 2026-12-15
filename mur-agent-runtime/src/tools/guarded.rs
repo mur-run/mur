@@ -16,6 +16,7 @@ mod denial_escalation;
 mod headless;
 pub(crate) mod hook_gate;
 mod intent_raise;
+mod parked_state;
 mod reviewer_eligibility;
 mod startup_waiver;
 
@@ -76,6 +77,9 @@ pub struct GuardedToolCall {
     pub(crate) session_cwd: Option<crate::tools::fs_policy::SessionCwd>,
     /// Where eligible calls are remembered for the shadow reviewer.
     pub(crate) reviewer_registry: Option<Arc<crate::hitl::reviewer_registry::ReviewerRegistry>>,
+    /// Where the turn's task state lives, so a wait on a human shows as
+    /// `InputRequired`. `None` = no registry (the MCP server).
+    pub(crate) task_registry: Option<Arc<crate::task_runner::TaskRegistry>>,
 }
 
 /// D2 / D2b: with the B1 sandbox not enforcing, the agent can read its own
@@ -317,7 +321,7 @@ impl GuardedToolCall {
         for c in &ask {
             self.record_pending_ceiling(task_id, calls, c).await;
         }
-        out.extend(gate.ask(ask).await);
+        out.extend(self.ask_parked(task_id, &gate, ask).await);
         startup_waiver::explain_held(&mut out, &held);
         (out, step_ids)
     }
@@ -553,7 +557,9 @@ impl GuardedToolCall {
                     }
                     if !decision.allow {
                         return Err(task_error(
-                            decision.refusal_code.unwrap_or("hitl_denied"),
+                            decision
+                                .refusal_code
+                                .unwrap_or(crate::task_runner::HITL_DENIED),
                             deny_message(decision.reason.as_deref()),
                             false,
                         ));

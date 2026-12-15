@@ -28,6 +28,13 @@ pub enum TaskState {
     Completed,
     Failed,
     Cancelled,
+    /// Parked on a human approval; resumes to `Working` once answered. The
+    /// runtime folds it to `working` on the legacy wire.
+    #[serde(rename = "input-required")]
+    InputRequired,
+    /// Ended because a human denied an approval. The runtime folds it to
+    /// `failed` on the legacy wire.
+    Rejected,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -91,6 +98,35 @@ pub struct JsonRpcRequest {
     pub method: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub params: Option<serde_json::Value>,
+    /// The A2A version the caller speaks, `Major.Minor`. Absent or empty is
+    /// `0.3`. Read once by the dispatcher; see [`WireVersion`]. Not inside
+    /// `params`: the owner proof is minted over `params`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub a2a_version: Option<String>,
+}
+
+/// Which A2A wire dialect a caller declared on the request envelope.
+///
+/// `Legacy` is `0.3` and is what a caller that declares nothing gets, so
+/// nothing that works today changes. `V1` is `1.0`: A2A error codes and the
+/// `error.data` `ErrorInfo` array.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WireVersion {
+    #[default]
+    Legacy,
+    V1,
+}
+
+impl WireVersion {
+    /// Parse the declared `a2a_version`. `Err` carries the rejected value, for
+    /// a caller that asked for a version this runtime does not serve.
+    pub fn parse(declared: Option<&str>) -> Result<Self, String> {
+        match declared.map(str::trim) {
+            None | Some("") | Some("0.3") => Ok(Self::Legacy),
+            Some("1.0") => Ok(Self::V1),
+            Some(other) => Err(other.to_string()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -113,7 +149,37 @@ pub struct JsonRpcError {
 
 #[cfg(test)]
 mod tests {
-    use super::TaskError;
+    use super::{JsonRpcRequest, TaskError, WireVersion};
+
+    #[test]
+    fn wire_version_absent_empty_and_0_3_are_legacy() {
+        for declared in [None, Some(""), Some("  "), Some("0.3")] {
+            assert_eq!(WireVersion::parse(declared), Ok(WireVersion::Legacy));
+        }
+    }
+
+    #[test]
+    fn wire_version_1_0_is_v1_and_anything_else_is_refused() {
+        assert_eq!(WireVersion::parse(Some("1.0")), Ok(WireVersion::V1));
+        assert_eq!(WireVersion::parse(Some("2.0")), Err("2.0".into()));
+        assert_eq!(WireVersion::parse(Some("1.0.1")), Err("1.0.1".into()));
+        assert_eq!(WireVersion::parse(Some("v1")), Err("v1".into()));
+    }
+
+    /// A request from a build that predates the field still decodes, and one
+    /// that does not declare a version serialises exactly as before.
+    #[test]
+    fn a2a_version_is_optional_on_the_wire() {
+        let old = r#"{"jsonrpc":"2.0","id":1,"method":"tasks/get"}"#;
+        let req: JsonRpcRequest = serde_json::from_str(old).unwrap();
+        assert!(req.a2a_version.is_none());
+        assert_eq!(serde_json::to_string(&req).unwrap(), old);
+
+        let new = r#"{"jsonrpc":"2.0","id":1,"method":"tasks/get","a2a_version":"1.0"}"#;
+        let req: JsonRpcRequest = serde_json::from_str(new).unwrap();
+        assert_eq!(req.a2a_version.as_deref(), Some("1.0"));
+        assert_eq!(serde_json::to_string(&req).unwrap(), new);
+    }
 
     /// Boxing `details` must not change the wire format: peers on older
     /// builds send and expect a bare JSON value here.

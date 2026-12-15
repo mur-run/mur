@@ -9,7 +9,7 @@ pub const SHORT_SHA: &str = env!("MUR_GIT_SHA");
 /// method (added method, changed params/result contract). Carried in
 /// `running.lock` AgentCard; dial refuses a method whose
 /// `method_min_proto` exceeds the peer's advertised proto.
-pub const A2A_PROTO_VERSION: u32 = 8;
+pub const A2A_PROTO_VERSION: u32 = 9;
 
 /// The first proto whose runtimes emit `turn/heartbeat` (spec 2026-09-12
 /// execution-limits §3.6). The dial gives such a peer a 90 s idle timeout.
@@ -41,6 +41,18 @@ pub const OWNER_PROOF_V2_MIN_PROTO: u32 = 7;
 /// `reviewer_ineligible` on a gated call (shadow-skip spec §7).
 pub const HITL_SHADOW_SKIP_MIN_PROTO: u32 = 8;
 
+/// The first proto serving the A2A v1 `SendStreamingMessage` (alignment
+/// spec, decision A1).
+pub const V1_STREAMING_MIN_PROTO: u32 = 9;
+
+/// Name of the A2A v1 streaming send method, shared by its handler and its
+/// dialers.
+pub const SEND_STREAMING_MESSAGE_METHOD: &str = "SendStreamingMessage";
+
+/// Name of the A2A v1 method that streams a running task's events to a
+/// second connection. Served from `V1_STREAMING_MIN_PROTO`.
+pub const SUBSCRIBE_TO_TASK_METHOD: &str = "SubscribeToTask";
+
 /// Minimum proto a peer must advertise to accept the dialed `method`. `0` means
 /// always available (never gated). Add an entry per method introduced/changed.
 pub fn method_min_proto(method: &str) -> u32 {
@@ -51,6 +63,7 @@ pub fn method_min_proto(method: &str) -> u32 {
         CHANNEL_CONSULT_METHOD => CONSULT_MIN_PROTO,
         crate::hitl::HITL_SHADOW_VERDICT_METHOD => HITL_SHADOW_MIN_PROTO,
         crate::hitl::HITL_SHADOW_SKIP_METHOD => HITL_SHADOW_SKIP_MIN_PROTO,
+        SEND_STREAMING_MESSAGE_METHOD | SUBSCRIBE_TO_TASK_METHOD => V1_STREAMING_MIN_PROTO,
         _ => 0,
     };
     if crate::owner_call::is_owner_method(method) {
@@ -94,6 +107,11 @@ mod tests {
             HITL_SHADOW_SKIP_MIN_PROTO
         );
         const { assert!(A2A_PROTO_VERSION >= HITL_SHADOW_SKIP_MIN_PROTO) };
+        assert_eq!(
+            method_min_proto(SEND_STREAMING_MESSAGE_METHOD),
+            V1_STREAMING_MIN_PROTO
+        );
+        const { assert!(A2A_PROTO_VERSION >= V1_STREAMING_MIN_PROTO) };
         // The current proto is at least the highest gated method.
         const { assert!(A2A_PROTO_VERSION >= 1) };
     }
@@ -106,8 +124,13 @@ mod tests {
         const { assert!(A2A_PROTO_VERSION >= OWNER_PROOF_V2_MIN_PROTO) };
         const { assert!(OWNER_PROOF_V2_MIN_PROTO > HITL_SHADOW_MIN_PROTO) };
         for m in crate::owner_call::OWNER_METHODS {
-            assert_eq!(method_min_proto(m), OWNER_PROOF_V2_MIN_PROTO, "{m}");
+            assert!(method_min_proto(m) >= OWNER_PROOF_V2_MIN_PROTO, "{m}");
         }
+        // An owner method added later keeps its own, higher gate.
+        assert_eq!(
+            method_min_proto(SUBSCRIBE_TO_TASK_METHOD),
+            V1_STREAMING_MIN_PROTO
+        );
         // Peer-facing methods keep the proto that introduced them.
         assert_eq!(method_min_proto(CHANNEL_CONSULT_METHOD), CONSULT_MIN_PROTO);
         assert_eq!(method_min_proto("message/send"), 0);

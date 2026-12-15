@@ -1,7 +1,7 @@
 //! JSON-RPC 2.0 dispatch + error code mapping (spec §8.8).
 
 use async_trait::async_trait;
-use mur_common::{JsonRpcError, JsonRpcRequest, JsonRpcResponse};
+use mur_common::{JsonRpcError, JsonRpcRequest, JsonRpcResponse, WireVersion};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use tokio::sync::mpsc;
@@ -34,6 +34,14 @@ pub struct RequestContext {
     /// lets a task's submitter `tasks/get` / `tasks/cancel` that task without
     /// the owner's proof (#2488). Set only by the unix socket transport.
     pub peer_agent: Option<String>,
+    /// The A2A wire version this request declared, read once by
+    /// [`Dispatcher::dispatch`]. Handlers use it to pick the response shape;
+    /// `Legacy` for anything built outside `dispatch`.
+    pub wire: WireVersion,
+    /// The JSON-RPC `id` of the request being handled, set by
+    /// [`Dispatcher::dispatch`]. A streaming handler repeats it on every
+    /// event it sends (A2A v1 spec 9.4.2).
+    pub request_id: Option<Value>,
 }
 
 impl RequestContext {
@@ -51,6 +59,8 @@ impl RequestContext {
             runs_tools: false,
             owner: false,
             peer_agent: None,
+            wire: WireVersion::Legacy,
+            request_id: None,
         }
     }
 
@@ -110,10 +120,12 @@ pub enum HandlerError {
     TaskNotFound(String),
     #[error("task already completed: {0}")]
     TaskAlreadyCompleted(String),
-    #[error("task cancelled: {0}")]
-    TaskCancelled(String),
     #[error("capability not supported: {0}")]
     UnsupportedCapability(String),
+    /// A2A v1 `UnsupportedOperationError`: the operation is not valid for
+    /// the target as it stands (e.g. subscribing to a task that has ended).
+    #[error("unsupported operation: {0}")]
+    UnsupportedOperation(String),
     #[error("communication denied: {0}")]
     CommunicationDenied(String),
     #[error("approval expired: {0}")]
@@ -153,38 +165,100 @@ pub enum HandlerError {
     ServerBusy(String),
 }
 
+/// `ErrorInfo.domain` for the errors A2A v1.0 itself defines.
+const A2A_ERROR_DOMAIN: &str = "a2a-protocol.org";
+/// `ErrorInfo.domain` for MUR's own extension errors.
+const MUR_ERROR_DOMAIN: &str = "mur.run";
+const ERROR_INFO_TYPE: &str = "type.googleapis.com/google.rpc.ErrorInfo";
+/// VersionNotSupportedError (A2A v1.0.1 spec 5.4).
+pub const VERSION_NOT_SUPPORTED_CODE: i32 = -32009;
+/// UnsupportedOperationError (A2A v1.0.1 spec 5.4). Only v1 methods raise
+/// it, so it has the same value on both wires.
+pub const UNSUPPORTED_OPERATION_CODE: i32 = -32004;
+
 impl HandlerError {
-    pub fn code(&self) -> i32 {
-        match self {
-            Self::ParseError(_) => -32700,
-            Self::InvalidRequest(_) => -32600,
-            Self::InvalidParams(_) => -32602,
-            Self::Internal(_) => -32603,
-            Self::TaskNotFound(_) => -32000,
-            Self::TaskAlreadyCompleted(_) => -32001,
-            Self::TaskCancelled(_) => -32002,
-            Self::UnsupportedCapability(_) => -32010,
-            Self::CommunicationDenied(_) => -32011,
-            Self::ApprovalExpired(_) => -32012,
-            Self::ApprovalRefused(_) => -32013,
-            Self::UnknownConversation(_) => -32020,
-            Self::ChannelTooNew(_) => -32021,
-            Self::ChannelNotConversation(_) => -32022,
-            Self::NotAParticipant(_) => -32023,
-            Self::ConversationRepairing(_) => -32024,
-            Self::ConversationDamaged(_) => -32025,
-            Self::ConversationBusy(_) => -32026,
-            Self::ServerBusy(_) => -32030,
+    /// The JSON-RPC code. `Legacy` is every code MUR has always sent; `V1`
+    /// moves only the two codes that collide with the A2A table
+    /// (-32001/-32002), so a v1 caller never reads "already settled" as "not
+    /// found". Every other extension code keeps its value in both modes.
+    pub fn code(&self, wire: WireVersion) -> i32 {
+        match (self, wire) {
+            (Self::TaskNotFound(_), WireVersion::V1) => -32001,
+            (Self::TaskAlreadyCompleted(_), WireVersion::V1) => -32040,
+            (Self::TaskNotFound(_), _) => -32000,
+            (Self::TaskAlreadyCompleted(_), _) => -32001,
+            (Self::ParseError(_), _) => -32700,
+            (Self::InvalidRequest(_), _) => -32600,
+            (Self::InvalidParams(_), _) => -32602,
+            (Self::Internal(_), _) => -32603,
+            (Self::UnsupportedCapability(_), _) => -32010,
+            (Self::UnsupportedOperation(_), _) => UNSUPPORTED_OPERATION_CODE,
+            (Self::CommunicationDenied(_), _) => -32011,
+            (Self::ApprovalExpired(_), _) => -32012,
+            (Self::ApprovalRefused(_), _) => -32013,
+            (Self::UnknownConversation(_), _) => -32020,
+            (Self::ChannelTooNew(_), _) => -32021,
+            (Self::ChannelNotConversation(_), _) => -32022,
+            (Self::NotAParticipant(_), _) => -32023,
+            (Self::ConversationRepairing(_), _) => -32024,
+            (Self::ConversationDamaged(_), _) => -32025,
+            (Self::ConversationBusy(_), _) => -32026,
+            (Self::ServerBusy(_), _) => -32030,
         }
     }
 
-    /// Structured `JsonRpcError.data` for errors that carry more than text.
-    pub fn data(&self) -> Option<Value> {
+    /// `ErrorInfo.reason` and domain, for v1 mode.
+    fn reason(&self) -> (&'static str, &'static str) {
         match self {
-            Self::ConversationDamaged(d) => serde_json::to_value(d).ok(),
-            _ => None,
+            Self::TaskNotFound(_) => ("TASK_NOT_FOUND", A2A_ERROR_DOMAIN),
+            Self::TaskAlreadyCompleted(_) => ("TASK_ALREADY_SETTLED", MUR_ERROR_DOMAIN),
+            Self::ParseError(_) => ("PARSE_ERROR", MUR_ERROR_DOMAIN),
+            Self::InvalidRequest(_) => ("INVALID_REQUEST", MUR_ERROR_DOMAIN),
+            Self::InvalidParams(_) => ("INVALID_PARAMS", MUR_ERROR_DOMAIN),
+            Self::Internal(_) => ("INTERNAL", MUR_ERROR_DOMAIN),
+            Self::UnsupportedCapability(_) => ("UNSUPPORTED_CAPABILITY", MUR_ERROR_DOMAIN),
+            Self::UnsupportedOperation(_) => ("UNSUPPORTED_OPERATION", A2A_ERROR_DOMAIN),
+            Self::CommunicationDenied(_) => ("COMMUNICATION_DENIED", MUR_ERROR_DOMAIN),
+            Self::ApprovalExpired(_) => ("APPROVAL_EXPIRED", MUR_ERROR_DOMAIN),
+            Self::ApprovalRefused(_) => ("APPROVAL_REFUSED", MUR_ERROR_DOMAIN),
+            Self::UnknownConversation(_) => ("UNKNOWN_CONVERSATION", MUR_ERROR_DOMAIN),
+            Self::ChannelTooNew(_) => ("CHANNEL_TOO_NEW", MUR_ERROR_DOMAIN),
+            Self::ChannelNotConversation(_) => ("CHANNEL_NOT_CONVERSATION", MUR_ERROR_DOMAIN),
+            Self::NotAParticipant(_) => ("NOT_A_PARTICIPANT", MUR_ERROR_DOMAIN),
+            Self::ConversationRepairing(_) => ("CONVERSATION_REPAIRING", MUR_ERROR_DOMAIN),
+            Self::ConversationDamaged(_) => ("CONVERSATION_DAMAGED", MUR_ERROR_DOMAIN),
+            Self::ConversationBusy(_) => ("CONVERSATION_BUSY", MUR_ERROR_DOMAIN),
+            Self::ServerBusy(_) => ("SERVER_BUSY", MUR_ERROR_DOMAIN),
         }
     }
+
+    /// Structured `JsonRpcError.data`. Legacy: the bare payload some errors
+    /// carry, unchanged. V1: an array whose first element is a
+    /// `google.rpc.ErrorInfo`, then any MUR payload as a further element.
+    pub fn data(&self, wire: WireVersion) -> Option<Value> {
+        let payload = match self {
+            Self::ConversationDamaged(d) => serde_json::to_value(d).ok(),
+            _ => None,
+        };
+        match wire {
+            WireVersion::Legacy => payload,
+            WireVersion::V1 => {
+                let (reason, domain) = self.reason();
+                let mut items = vec![error_info(reason, domain)];
+                if let Some(mut p) = payload {
+                    if let Some(o) = p.as_object_mut() {
+                        o.insert("@type".into(), json!("type.mur.run/ConversationDamage"));
+                    }
+                    items.push(p);
+                }
+                Some(Value::Array(items))
+            }
+        }
+    }
+}
+
+fn error_info(reason: &str, domain: &str) -> Value {
+    json!({ "@type": ERROR_INFO_TYPE, "reason": reason, "domain": domain })
 }
 
 #[async_trait]
@@ -363,17 +437,52 @@ impl Dispatcher {
                 None,
             ));
         }
+        // Read once. A caller that asked for a version we do not serve is told
+        // so in the v1 shape, because it speaks v1.
+        let wire = match WireVersion::parse(req.a2a_version.as_deref()) {
+            Ok(w) => w,
+            Err(declared) => {
+                return Ok(Self::err_response(
+                    id,
+                    VERSION_NOT_SUPPORTED_CODE,
+                    &format!("a2a_version {declared:?} is not supported (serves 0.3, 1.0)"),
+                    Some(Value::Array(vec![error_info(
+                        "VERSION_NOT_SUPPORTED",
+                        A2A_ERROR_DOMAIN,
+                    )])),
+                ));
+            }
+        };
+        // Handlers see the version the caller declared, so they can answer
+        // in its shape.
+        let ctx = &RequestContext {
+            wire,
+            request_id: req.id.clone(),
+            ..ctx.clone()
+        };
         let mut params = req.params;
         if self.methods.contains_key(&req.method)
             && let Err(e) = self.gate_owner(&req.method, &mut params, ctx)
         {
             tracing::warn!(method = %req.method, "refused an owner method from a non-owner peer");
-            return Ok(Self::err_response(id, e.code(), &e.to_string(), e.data()));
+            return Ok(Self::err_response(
+                id,
+                e.code(wire),
+                &e.to_string(),
+                e.data(wire),
+            ));
         }
         let claimed = if self.methods.contains_key(&req.method) {
             match self.claim_task(&req.method, params.as_ref(), ctx) {
                 Ok(c) => c,
-                Err(e) => return Ok(Self::err_response(id, e.code(), &e.to_string(), e.data())),
+                Err(e) => {
+                    return Ok(Self::err_response(
+                        id,
+                        e.code(wire),
+                        &e.to_string(),
+                        e.data(wire),
+                    ));
+                }
             }
         } else {
             None
@@ -397,7 +506,12 @@ impl Dispatcher {
                     result: Some(result),
                     error: None,
                 }),
-                Err(e) => Ok(Self::err_response(id, e.code(), &e.to_string(), e.data())),
+                Err(e) => Ok(Self::err_response(
+                    id,
+                    e.code(wire),
+                    &e.to_string(),
+                    e.data(wire),
+                )),
             },
             None => Ok(Self::err_response(
                 id,

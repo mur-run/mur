@@ -55,7 +55,7 @@ async fn hitl_respond_after_timeout_reports_approval_expired() {
         )
         .await
         .unwrap_err();
-    assert_eq!(err.code(), -32012);
+    assert_eq!(err.code(mur_common::WireVersion::Legacy), -32012);
     let msg = err.to_string();
     assert!(msg.contains("approval expired"), "{msg}");
     assert!(msg.contains("auto-denied at timeout"), "{msg}");

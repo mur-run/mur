@@ -56,6 +56,7 @@ async fn call(
         id: Some(json!(1)),
         method: method.into(),
         params: Some(params),
+        a2a_version: None,
     };
     d.dispatch(req, ctx).await.unwrap()
 }
@@ -422,4 +423,33 @@ async fn null_params_are_signed_as_an_empty_object() {
     let over_null = stamped("tasks/cancel", &Value::Null, json!({}), &s);
     let r = call(&d, "tasks/cancel", over_null, &RequestContext::none()).await;
     assert!(denied(&r), "{r:?}");
+}
+
+/// Reports the wire version its handler was given.
+struct WireProbe;
+
+#[async_trait]
+impl MethodHandler for WireProbe {
+    async fn handle(&self, _p: Option<Value>, c: &RequestContext) -> Result<Value, HandlerError> {
+        Ok(json!(c.wire == WireVersion::V1))
+    }
+}
+
+/// A2A v1 step 5 prerequisite: a handler can tell which wire version the
+/// caller declared, so it can answer in that shape.
+#[tokio::test]
+async fn handlers_see_the_declared_wire_version() {
+    let mut d = Dispatcher::new();
+    d.register("probe", Box::new(WireProbe));
+    for (declared, v1) in [(None, false), (Some("0.3"), false), (Some("1.0"), true)] {
+        let req = JsonRpcRequest {
+            jsonrpc: "2.0".into(),
+            id: Some(json!(1)),
+            method: "probe".into(),
+            params: None,
+            a2a_version: declared.map(str::to_string),
+        };
+        let r = d.dispatch(req, &RequestContext::owner()).await.unwrap();
+        assert_eq!(r.result, Some(json!(v1)), "declared {declared:?}");
+    }
 }

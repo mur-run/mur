@@ -2,10 +2,12 @@
 
 use crate::llm::RequestIntent;
 use crate::protocol::a2a_server::{HandlerError, MethodHandler, RequestContext};
+use crate::protocol::methods::stream_v1::V1Stream;
+use crate::task_runner::task_subscribers::TaskEvent;
 use crate::task_runner::{TaskOutcome, TaskRunner, TaskSpec};
 use crate::telemetry_writer::Event;
 use async_trait::async_trait;
-use mur_common::a2a::Message;
+use mur_common::a2a::{Message, Task};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -58,6 +60,10 @@ impl MessageSendHandler {
     ) -> Self {
         self.sessions = Some(sessions);
         self
+    }
+
+    pub(crate) fn runner(&self) -> &TaskRunner {
+        &self.runner
     }
 
     /// Stream token deltas over `notifier` (the socket notification channel).
@@ -168,6 +174,9 @@ pub(crate) fn declared_needs(p: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// The error code of a task the dispatch preflight refused before it started.
+pub(crate) const CANNOT_START: &str = "cannot_start";
+
 /// A task that never started (spec §3.8): the input, a terminal Failed
 /// state, and the reason as a non-recoverable error — no model call, no
 /// tool, no settlement to draw.
@@ -211,6 +220,21 @@ impl MethodHandler for MessageSendHandler {
         ctx: &RequestContext,
     ) -> Result<Value, HandlerError> {
         let p = params.ok_or_else(|| HandlerError::InvalidParams("missing params".into()))?;
+        let task = self.run_turn(p, ctx, None).await?;
+        serde_json::to_value(&task).map_err(|e| HandlerError::Internal(e.to_string()))
+    }
+}
+
+impl MessageSendHandler {
+    /// One turn, start to end. `v1` set means the caller asked for a v1
+    /// stream (`SendStreamingMessage`): its frames replace `message/delta`
+    /// on this connection. `turn/heartbeat` and HITL frames are unchanged.
+    pub(crate) async fn run_turn(
+        &self,
+        p: Value,
+        ctx: &RequestContext,
+        v1_request_id: Option<Value>,
+    ) -> Result<Task, HandlerError> {
         let message: Message = serde_json::from_value(p["message"].clone())
             .map_err(|e| HandlerError::InvalidParams(format!("message: {e}")))?;
         // Whether a human is reading this connection and can answer an approval
@@ -253,6 +277,8 @@ impl MethodHandler for MessageSendHandler {
             .unwrap_or_else(|| format!("task-{}", uuid::Uuid::now_v7()));
         let task_id = Some(turn_task_id.clone());
         let turn_context_id = context_task_id.clone();
+        let v1 =
+            v1_request_id.map(|rid| V1Stream::new(rid, &turn_task_id, turn_context_id.as_deref()));
         let output_artifact_path = p
             .get("output_artifact_path")
             .and_then(|v| v.as_str())
@@ -297,9 +323,21 @@ impl MethodHandler for MessageSendHandler {
         // this runtime cannot offer ends the task before any model call.
         let missing = self.runner.missing_tools(&declared_needs(&p));
         if let Some(msg) = preflight_missing(self.runner.agent_name(), &missing) {
-            let task =
-                failed_task_before_start(spec.task_id.clone(), spec.input, "cannot_start", &msg);
-            return serde_json::to_value(&task).map_err(|e| HandlerError::Internal(e.to_string()));
+            // A v1 stream opens with the task even when it never starts
+            // (spec 3.5.2); the dispatcher's terminal `statusUpdate` follows.
+            if let Some(v) = &v1
+                && let Some(n) = ctx.notifier.clone().or_else(|| self.notifier.clone())
+            {
+                let _ = n
+                    .send(v.opening_as(&mur_common::a2a::TaskState::Failed))
+                    .await;
+            }
+            return Ok(failed_task_before_start(
+                spec.task_id.clone(),
+                spec.input,
+                CANNOT_START,
+                &msg,
+            ));
         }
 
         self.emit_progress("pending", "llm_reasoning", None).await;
@@ -347,35 +385,90 @@ impl MethodHandler for MessageSendHandler {
                 // Unconditional, deliberately. This was a `.map()` over an
                 // optional id, which is exactly how a healthy turn came to
                 // emit no proof of life at all (#1299).
+                let notifier_for_close = notifier.clone();
                 let _beat = crate::protocol::heartbeat::spawn(
                     notifier.clone(),
                     turn_task_id.clone(),
                     self.heartbeat_interval,
                 );
+                // A v1 stream opens with the task itself (spec 3.5.2).
+                if let Some(v) = &v1 {
+                    let _ = notifier.send(v.opening()).await;
+                }
+                let mut v1_frames = v1.clone();
+                // The approval park/resume states, for a v1 stream and for
+                // `SubscribeToTask` listeners. Same task as the deltas, so
+                // the two never reorder.
+                let mut state_rx = Some(self.runner.watch_task_state(&turn_task_id));
+                // This forwarder publishes the task's events to subscribers
+                // and, once dropped after the last delta, ends them.
+                let relay = self.runner.relay_task_events(&turn_task_id);
                 let forward = tokio::spawn(async move {
-                    while let Some(d) = delta_rx.recv().await {
-                        let mut delta_params = json!({ "text": d.text, "thinking": d.thinking });
-                        if let Some(t) = &delta_task_id {
-                            delta_params["task_id"] = json!(t);
+                    // Whether this caller still reads. A gone caller stops
+                    // getting frames, but the loop keeps draining so the
+                    // task's subscribers hear the rest of the turn.
+                    let mut live = true;
+                    loop {
+                        // Deltas first: every delta queued before a park was
+                        // produced before it, so it must reach the wire first.
+                        // A closed delta channel ends the turn's forwarding.
+                        let d = tokio::select! {
+                            biased;
+                            d = delta_rx.recv() => d,
+                            Some((state, ack)) = async {
+                                match state_rx.as_mut() {
+                                    Some(rx) => rx.recv().await,
+                                    None => std::future::pending().await,
+                                }
+                            } => {
+                                relay.publish(TaskEvent::State(state.clone()));
+                                if live && let Some(v) = &v1_frames {
+                                    live = notifier.send(v.status(&state)).await.is_ok();
+                                }
+                                let _ = ack.send(());
+                                continue;
+                            }
+                        };
+                        let Some(d) = d else { break };
+                        relay.publish(TaskEvent::Delta(d.clone()));
+                        if !live {
+                            continue;
                         }
-                        if let Some(c) = &delta_context_id {
-                            delta_params["context_id"] = json!(c);
-                        }
-                        let note = json!({
-                            "jsonrpc": "2.0",
-                            "method": "message/delta",
-                            "params": delta_params,
-                        });
-                        if notifier.send(note).await.is_err() {
-                            break;
-                        }
+                        let frame = match v1_frames.as_mut() {
+                            Some(v) => v.delta(&d),
+                            None => {
+                                let mut delta_params =
+                                    json!({ "text": d.text, "thinking": d.thinking });
+                                if let Some(t) = &delta_task_id {
+                                    delta_params["task_id"] = json!(t);
+                                }
+                                if let Some(c) = &delta_context_id {
+                                    delta_params["context_id"] = json!(c);
+                                }
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "message/delta",
+                                    "params": delta_params,
+                                })
+                            }
+                        };
+                        live = notifier.send(frame).await.is_ok();
                     }
+                    drop(relay);
+                    v1_frames
                 });
                 let outcome = self
                     .runner
                     .run_sync_streaming(spec, delta_tx, steer_rx)
                     .await;
-                let _ = forward.await;
+                // Close every artifact the stream opened before the terminal
+                // frame, which the dispatcher writes as the response.
+                if let Ok(Some(v)) = forward.await {
+                    for frame in v.closing() {
+                        let _ = notifier_for_close.send(frame).await;
+                    }
+                }
+                self.runner.unwatch_task_state(&turn_task_id);
                 {
                     self.runner.unregister_client_notifier(&turn_task_id).await;
                     self.runner.unregister_steering(&turn_task_id).await;
@@ -389,7 +482,7 @@ impl MethodHandler for MessageSendHandler {
             | TaskOutcome::Failed(task)
             | TaskOutcome::Cancelled(task) => {
                 self.emit_progress(&task.id, "synthesis", Some(100)).await;
-                serde_json::to_value(&task).map_err(|e| HandlerError::Internal(e.to_string()))
+                Ok(task)
             }
         }
     }

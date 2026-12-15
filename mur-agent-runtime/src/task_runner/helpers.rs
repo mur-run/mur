@@ -361,6 +361,10 @@ pub(crate) fn denied_args_preview(input: &serde_json::Value) -> String {
 /// it from an interactive surface, then resend.
 pub(crate) const HITL_APPROVAL_REQUIRED: &str = "hitl_approval_required";
 
+/// The `TaskError` code for a call a human (or a remembered decision) said
+/// no to. A turn that ends on it is `Rejected` in the task registry.
+pub(crate) const HITL_DENIED: &str = "hitl_denied";
+
 /// #2581: appended to every approval refusal the model can read. This text
 /// stays in the conversation, so a model asked to "resend" sees it again in
 /// the next turn too. In the incident the model got an `rm -rf` refusal,

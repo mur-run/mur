@@ -59,7 +59,7 @@ async fn tasks_get_returns_not_found_for_unknown_id() {
         .handle(Some(json!({"id": "task-ghost"})), &RequestContext::none())
         .await
         .unwrap_err();
-    assert_eq!(err.code(), -32000);
+    assert_eq!(err.code(mur_common::WireVersion::Legacy), -32000);
 }
 
 #[tokio::test]
@@ -70,7 +70,7 @@ async fn tasks_cancel_on_unknown_returns_not_found() {
         .handle(Some(json!({"id": "task-ghost"})), &RequestContext::none())
         .await
         .unwrap_err();
-    assert_eq!(err.code(), -32000);
+    assert_eq!(err.code(mur_common::WireVersion::Legacy), -32000);
 }
 
 #[tokio::test]

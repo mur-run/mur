@@ -6,6 +6,8 @@
 const PEER: &[&str] = &[
     "agent/card",
     "message/send",
+    // The same turn as `message/send`, framed for a v1 caller.
+    mur_common::build::SEND_STREAMING_MESSAGE_METHOD,
     "skills/get",
     "channel/delegate",
     mur_common::build::CHANNEL_CONSULT_METHOD,
@@ -33,6 +35,8 @@ fn registered() -> Vec<String> {
         } else {
             match first.rsplit("::").next().unwrap() {
                 "CHANNEL_CONSULT_METHOD" => mur_common::build::CHANNEL_CONSULT_METHOD,
+                "SEND_STREAMING_MESSAGE" => mur_common::build::SEND_STREAMING_MESSAGE_METHOD,
+                "SUBSCRIBE_TO_TASK" => mur_common::build::SUBSCRIBE_TO_TASK_METHOD,
                 "GRANT_METHOD" => mur_common::egress_event::GRANT_METHOD,
                 "HITL_LIST_METHOD" => mur_common::hitl::HITL_LIST_METHOD,
                 "HITL_FORGET_METHOD" => mur_common::hitl::HITL_FORGET_METHOD,

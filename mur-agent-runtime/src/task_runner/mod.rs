@@ -36,7 +36,11 @@ pub(crate) mod origin_channel;
 mod run;
 mod step;
 mod system_prompt;
+mod task_registry;
+pub(crate) mod task_subscribers;
 mod task_usage;
+pub use task_registry::TaskRecord;
+pub(crate) use task_registry::TaskRegistry;
 mod track_close;
 mod track_reclaim;
 mod turn_background;
@@ -243,10 +247,9 @@ pub(super) struct RefusedCwd {
 
 pub struct TaskRunner {
     backend: RunnerBackend,
-    registry: Arc<Mutex<HashMap<String, TaskState>>>,
-    /// Insertion-order index used to evict the oldest entry when `registry`
-    /// exceeds `MAX_REGISTRY_ENTRIES`.
-    registry_keys: Arc<Mutex<VecDeque<String>>>,
+    /// Recent tasks' state, `contextId` and last-change time (bounded by
+    /// `MAX_REGISTRY_ENTRIES`).
+    registry: Arc<task_registry::TaskRegistry>,
     cancel_signals: Arc<Mutex<HashMap<String, oneshot::Sender<()>>>>,
     telemetry: Option<mpsc::Sender<Event>>,
     /// Provider id stamped on `Event::LlmCall` (`gen_ai.provider.name`).

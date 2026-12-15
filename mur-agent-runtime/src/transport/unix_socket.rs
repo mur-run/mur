@@ -4,7 +4,7 @@
 use crate::communication_policy::AcceptPolicy;
 use crate::protocol::a2a_server::{Dispatcher, HandlerError, RequestContext};
 use futures::StreamExt;
-use mur_common::{JsonRpcError, JsonRpcRequest, JsonRpcResponse};
+use mur_common::{JsonRpcError, JsonRpcRequest, JsonRpcResponse, WireVersion};
 use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -23,6 +23,10 @@ const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
 /// unbounded backlog; overflow is lossy by design (a dropped token delta is
 /// preferable to blocking generation).
 const NOTIFY_CHANNEL_CAP: usize = 256;
+
+/// How long a closing connection waits for its queued frames and last
+/// response to be written before the writer is dropped.
+const RESPONSE_DRAIN: std::time::Duration = std::time::Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy)]
 pub struct PeerInfo {
@@ -182,6 +186,10 @@ pub async fn serve_unix_listener(
             // policy (tests only) means no known self pid: fail closed.
             let runs_tools = policy.as_deref().is_some_and(|p| p.is_self(peer_pid));
             let peer_agent = policy.as_deref().and_then(|p| p.peer_agent(peer_pid));
+            // Responses go through the same queue as this connection's
+            // request-scoped frames, so a response is never written ahead of
+            // a frame its handler sent first (A2A v1 stream order, 3.5.2).
+            let responses = conn_notif_tx.clone();
             let ctx = RequestContext::with_notifier(conn_notif_tx)
                 .with_conn(crate::hitl::shim_ticket::Connection::new(peer_pid))
                 .with_runs_tools(runs_tools)
@@ -209,18 +217,27 @@ pub async fn serve_unix_listener(
                     Ok(r) => r,
                     Err(_) => continue,
                 };
-                let out = match serde_json::to_string(&resp) {
-                    Ok(s) => format!("{s}\n"),
+                let out = match serde_json::to_value(&resp) {
+                    Ok(v) => v,
                     Err(_) => continue,
                 };
-                let mut w = write.lock().await;
-                if w.write_all(out.as_bytes()).await.is_err() {
+                if responses.send(out).await.is_err() {
                     break;
                 }
-                let _ = w.flush().await;
+            }
+            // Let the queue drain (the last response included) before the
+            // writer goes. A turn moved to the background may still hold a
+            // sender, so the wait is bounded rather than until every one drops.
+            drop(ctx);
+            drop(responses);
+            let mut req_notif_task = req_notif_task;
+            if tokio::time::timeout(RESPONSE_DRAIN, &mut req_notif_task)
+                .await
+                .is_err()
+            {
+                req_notif_task.abort();
             }
             notif_task.abort();
-            req_notif_task.abort();
         });
     }
 }
@@ -230,7 +247,7 @@ pub async fn serve_unix_listener(
 async fn refuse(stream: tokio::net::UnixStream, reason: &str) {
     let (read, mut write) = stream.into_split();
     let mut framed = FramedRead::new(read, LinesCodec::new_with_max_length(MAX_LINE_BYTES));
-    let code = HandlerError::CommunicationDenied(String::new()).code();
+    let code = HandlerError::CommunicationDenied(String::new()).code(WireVersion::Legacy);
     while let Some(Ok(line)) = framed.next().await {
         let Ok(req) = serde_json::from_str::<JsonRpcRequest>(line.trim()) else {
             continue;

@@ -89,7 +89,8 @@ impl TaskRunner {
             .task_id
             .clone()
             .unwrap_or_else(|| format!("task-{}", Uuid::now_v7()));
-        self.set_state(&id, TaskState::Working);
+        self.registry
+            .begin(&id, spec.context_task_id.as_deref(), TaskState::Working);
 
         // Register a cancel signal so `tasks/cancel{id}` can abort this in-flight
         // generation. Mirrors `start_async`, but for the inline return-value path.
@@ -527,7 +528,7 @@ impl TaskRunner {
                 );
                 self.settle_background_reply(&id, channel, BackgroundEnd::Failed, &marker)
                     .await;
-                self.set_state(&id, TaskState::Failed);
+                self.set_state(&id, end_state_for(&err));
                 TaskOutcome::Failed(Task {
                     id,
                     state: TaskState::Failed,
@@ -546,7 +547,7 @@ impl TaskRunner {
 
     pub fn start_async(&self, spec: TaskSpec) -> AsyncTaskHandle {
         // Drain guard: reject new tasks when the runtime is draining for restart.
-        // Must run BEFORE any set_state(_, Working) so await_idle is never blocked
+        // Must run BEFORE the task is registered as Working so await_idle is never blocked
         // by a phantom Working entry.
         if self.draining.load(Ordering::SeqCst) {
             tracing::debug!(
@@ -580,14 +581,15 @@ impl TaskRunner {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(id.clone(), tx_cancel);
-        self.set_state(&id, TaskState::Working);
+        self.registry
+            .begin(&id, spec.context_task_id.as_deref(), TaskState::Working);
         let id_clone = id.clone();
         let registry = self.registry.clone();
         tokio::spawn(async move {
             tokio::select! {
                 _ = tokio::time::sleep(std::time::Duration::from_secs(60)) => {
                     let reply = echo_response(&spec.input);
-                    registry.lock().unwrap_or_else(|e| e.into_inner()).insert(id_clone.clone(), TaskState::Completed);
+                    registry.transition(&id_clone, TaskState::Completed);
                     let _ = tx_done.send(TaskOutcome::Completed(Task {
                         id: id_clone.clone(),
                         state: TaskState::Completed,
@@ -600,7 +602,7 @@ impl TaskRunner {
                     }));
                 }
                 _ = &mut rx_cancel => {
-                    registry.lock().unwrap_or_else(|e| e.into_inner()).insert(id_clone.clone(), TaskState::Cancelled);
+                    registry.transition(&id_clone, TaskState::Cancelled);
                     let _ = tx_done.send(TaskOutcome::Cancelled(Task {
                         id: id_clone.clone(),
                         state: TaskState::Cancelled,
@@ -636,20 +638,7 @@ impl TaskRunner {
     }
 
     pub(super) fn set_state(&self, id: &str, state: TaskState) {
-        let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
-        let mut keys = self.registry_keys.lock().unwrap_or_else(|e| e.into_inner());
-        if !reg.contains_key(id) {
-            keys.push_back(id.to_string());
-            // Evict oldest entries when over the cap.
-            while reg.len() >= MAX_REGISTRY_ENTRIES {
-                if let Some(oldest) = keys.pop_front() {
-                    reg.remove(&oldest);
-                } else {
-                    break;
-                }
-            }
-        }
-        reg.insert(id.to_string(), state);
+        self.registry.transition(id, state);
     }
 
     /// The final `Task.usage` of a recent turn, for `tasks/get` (#2083).
@@ -658,11 +647,23 @@ impl TaskRunner {
     }
 
     pub fn get_state(&self, id: &str) -> Option<TaskState> {
-        self.registry
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(id)
-            .cloned()
+        self.registry.get(id).map(|r| r.state)
+    }
+
+    /// The whole registry record of a recent task: state, `contextId` and
+    /// last-change time, for the A2A v1 `Task` shape.
+    pub fn get_record(&self, id: &str) -> Option<TaskRecord> {
+        self.registry.get(id)
+    }
+
+    /// Every recent task with its record, newest first, for `ListTasks`.
+    pub fn list_records(&self) -> Vec<(String, TaskRecord)> {
+        self.registry.snapshot()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn registry_for_tests(&self) -> &TaskRegistry {
+        &self.registry
     }
 
     /// Unix timestamp of the last inbound task (`run_sync`/`start_async`).
@@ -744,6 +745,34 @@ impl TaskRunner {
                 error = %e,
                 "background reply writer panicked"
             );
+        }
+    }
+}
+
+/// The registry state a failed turn ends in: `Rejected` when a human denied
+/// an approval (A2A v1 `TASK_STATE_REJECTED`), `Failed` otherwise. Only the
+/// registry sees it; the returned `Task` stays `Failed` on the legacy wire.
+pub(super) fn end_state_for(err: &TaskError) -> TaskState {
+    if err.code == super::HITL_DENIED {
+        TaskState::Rejected
+    } else {
+        TaskState::Failed
+    }
+}
+
+#[cfg(test)]
+mod end_state_tests {
+    use super::*;
+
+    fn err(code: &str) -> TaskError {
+        task_error(code, String::new(), false)
+    }
+
+    #[test]
+    fn only_a_human_denial_ends_as_rejected() {
+        assert_eq!(end_state_for(&err(HITL_DENIED)), TaskState::Rejected);
+        for code in [HITL_APPROVAL_REQUIRED, "llm_error", "deadline_exceeded"] {
+            assert_eq!(end_state_for(&err(code)), TaskState::Failed, "{code}");
         }
     }
 }
