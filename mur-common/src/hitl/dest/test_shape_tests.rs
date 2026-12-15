@@ -67,7 +67,7 @@ fn proved_shapes_stay_in_the_read_lane() {
 /// Over-hold of an expanded `test` / `[` head beside an opaque operand,
 /// reported on #2855; the ignored tests below are its regression guard.
 const OVER_HOLD: &str = "expanded head beside an opaque operand is over-held, \
-    see https://github.com/mur-run/mur/pull/2855#issuecomment-7735227337";
+    see https://github.com/mur-run/mur/issues/2881";
 
 // `{a}` is replaced by the argument list; each template prints one count.
 const TEMPLATES: &[(&str, &str)] = &[
@@ -216,7 +216,7 @@ fn known_limitation_a_test_inside_a_substitution_is_held() {
 /// Coverage half of the differential: each template accepts its proved
 /// shapes, so the soundness check above is not vacuous for any of them.
 #[test]
-#[ignore = "expanded head beside an opaque operand is over-held, see https://github.com/mur-run/mur/pull/2855#issuecomment-7735227337"]
+#[ignore = "expanded head beside an opaque operand is over-held, see https://github.com/mur-run/mur/issues/2881"]
 fn every_expanded_template_accepts_its_proved_shapes() {
     let accepted = accepted_expanded_cases();
     for (label, _) in TEMPLATES {
@@ -228,7 +228,7 @@ fn every_expanded_template_accepts_its_proved_shapes() {
 /// A quoted or expanded head with an opaque operand in a proved shape is
 /// still a read: the fix refuses forms, not heads.
 #[test]
-#[ignore = "expanded head beside an opaque operand is over-held, see https://github.com/mur-run/mur/pull/2855#issuecomment-7735227337"]
+#[ignore = "expanded head beside an opaque operand is over-held, see https://github.com/mur-run/mur/issues/2881"]
 fn an_expanded_head_with_an_opaque_operand_in_shape_is_a_read() {
     for cmd in [
         r#"x=$(cat f); 'test' -n "$x""#,
