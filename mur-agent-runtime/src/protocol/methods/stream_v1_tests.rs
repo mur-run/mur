@@ -466,3 +466,55 @@ async fn a_turn_whose_record_is_evicted_mid_turn_ends_in_its_opening_context() {
     assert_eq!(status["contextId"], "ctx-thread", "{last}");
     assert_eq!(status["status"]["state"], "TASK_STATE_COMPLETED", "{last}");
 }
+
+/// The same stream over stdio: every event is a line on stdout carrying the
+/// request id, opening with the task and ending with the terminal status.
+#[tokio::test]
+async fn a_v1_stream_runs_over_stdio() {
+    use crate::protocol::a2a_server::Dispatcher;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, duplex};
+
+    let mut d = Dispatcher::new();
+    d.register(SEND_STREAMING_MESSAGE, Box::new(handler()));
+    let (client, server) = duplex(1 << 16);
+    let (server_read, server_write) = tokio::io::split(server);
+    let (_notif_tx, notif_rx) = mpsc::channel(4);
+    tokio::spawn(crate::transport::stdio::serve_stdio(
+        Arc::new(d),
+        server_read,
+        server_write,
+        notif_rx,
+    ));
+    let (client_read, mut client_write) = tokio::io::split(client);
+    let req = json!({
+        "jsonrpc": "2.0", "id": 7, "a2a_version": "1.0",
+        "method": SEND_STREAMING_MESSAGE, "params": params(),
+    });
+    client_write
+        .write_all(format!("{req}\n").as_bytes())
+        .await
+        .unwrap();
+
+    let mut lines = BufReader::new(client_read).lines();
+    let mut frames = vec![];
+    while let Some(line) = lines.next_line().await.unwrap() {
+        let f: Value = serde_json::from_str(&line).unwrap();
+        if f.get("method").and_then(Value::as_str) == Some("turn/heartbeat") {
+            continue;
+        }
+        let done = f["result"]["statusUpdate"]["status"]["state"] == "TASK_STATE_COMPLETED";
+        frames.push(f);
+        if done {
+            break;
+        }
+    }
+    assert!(frames.iter().all(|f| f["id"] == json!(7)), "{frames:?}");
+    assert_eq!(frames[0]["result"]["task"]["id"], "t-stream");
+    let text: String = frames
+        .iter()
+        .map(|f| &f["result"]["artifactUpdate"])
+        .filter(|u| u["artifact"]["artifactId"] == "t-stream-reply")
+        .filter_map(|u| u["artifact"]["parts"][0]["text"].as_str())
+        .collect();
+    assert_eq!(text, "hello world");
+}

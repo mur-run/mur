@@ -53,7 +53,7 @@ impl MethodHandler for SubscribeToTaskHandler {
         let Some(notifier) = ctx.notifier.clone() else {
             return Err(HandlerError::UnsupportedCapability(format!(
                 "{SUBSCRIBE_TO_TASK} needs a connection that carries frames \
-                 (the unix socket); this transport does not"
+                 (the unix socket or stdio); this transport does not"
             )));
         };
         let id = params
