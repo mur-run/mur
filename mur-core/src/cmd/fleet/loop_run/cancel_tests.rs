@@ -89,6 +89,7 @@ fn fixture_with(
             member: "member".into(),
             task: String::new(),
             depends_on: vec![],
+            on_failure: Default::default(),
         })
         .chain(member.two_steps.then(|| FleetStep {
             id: "s2".into(),
@@ -99,6 +100,7 @@ fn fixture_with(
             } else {
                 vec!["s1".into()]
             },
+            on_failure: Default::default(),
         }))
         .collect(),
         rules: vec![],
