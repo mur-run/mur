@@ -306,6 +306,21 @@ jobs:
       # caps heavy-test (lance/qdrant/tantivy) concurrency to avoid OOM on
       # 16 GB Windows runners. Windows uses `ci-windows`, the same profile
       # with a longer global-timeout (#2762).
+      # PROBE (#2767, do not merge): build the same test targets nextest
+      # builds, alone and with --timings, so compile time is measured apart
+      # from test run time. nextest below then reuses these artifacts.
+      - name: Build tests with --timings (macOS probe)
+        if: runner.os == 'macOS'
+        run: cargo test --workspace --locked --no-run --timings
+        env:
+          RUST_MIN_STACK: "16777216"
+      - name: Upload cargo timings (macOS probe)
+        if: runner.os == 'macOS' && always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cargo-timings-macos
+          path: target/cargo-timings/
+          if-no-files-found: warn
       - run: cargo nextest run --workspace --locked --profile ${{ runner.os == 'Windows' && 'ci-windows' || 'ci' }}
         env:
           # The large `mur` clap CLI needs a deeper per-thread stack to parse on
