@@ -24,10 +24,24 @@ pub enum MessagePart {
         file: FileContent,
         /// Optional part-level metadata (v0.3 `Part.metadata`, a JSON
         /// object). Carried verbatim so a peer's metadata survives a round
-        /// trip; a non-object value is rejected at deserialize time.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        /// trip; a non-object value (including an explicit `null`) is
+        /// rejected at deserialize time — omit the key instead.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "present_object"
+        )]
         metadata: Option<serde_json::Map<String, serde_json::Value>>,
     },
+}
+
+/// Only called when the `metadata` key is present (absent falls back to
+/// `default`), so an explicit `null` reaches `Map::deserialize` and fails
+/// instead of being read as `None`.
+fn present_object<'de, D: Deserializer<'de>>(
+    d: D,
+) -> Result<Option<serde_json::Map<String, serde_json::Value>>, D::Error> {
+    serde_json::Map::deserialize(d).map(Some)
 }
 
 /// Body of a [`MessagePart::File`]. Exactly one of `bytes` / `uri` is on the
@@ -441,10 +455,11 @@ mod tests {
         );
     }
 
-    /// v0.3 `Part.metadata` is an object; any other JSON value is rejected.
+    /// v0.3 `Part.metadata` is an object; any other JSON value, including
+    /// an explicit `null`, is rejected.
     #[test]
     fn file_part_non_object_metadata_is_rejected() {
-        for meta in [r#""s""#, "1", "true", "[1,2]"] {
+        for meta in ["null", r#""s""#, "1", "true", "[1,2]"] {
             let wire =
                 format!(r#"{{"kind":"file","file":{{"uri":"https://e.x/f"}},"metadata":{meta}}}"#);
             assert!(
