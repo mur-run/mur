@@ -23,7 +23,8 @@ impl GuardedToolCall {
         let registry = self.task_registry.as_deref();
         // Wait for a v1 stream to carry the change before the approval
         // prompt goes out, so `INPUT_REQUIRED` precedes the ask on the wire.
-        // A listener that went away drops the ack, which ends the wait.
+        // A listener that went away drops the ack, which ends the wait. A
+        // legacy stream hands back no ack, so its prompt is never held.
         if let Some(ack) = registry.and_then(|r| r.park(task_id)) {
             let _ = ack.await;
         }

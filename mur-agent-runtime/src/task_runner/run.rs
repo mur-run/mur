@@ -3,7 +3,7 @@ use mur_common::channel::BackgroundEnd;
 
 impl TaskRunner {
     pub async fn run_sync(&self, spec: TaskSpec) -> TaskOutcome {
-        self.run_sync_inner(spec, None, None).await
+        self.run_recorded(spec, None, None).await
     }
 
     /// Like `run_sync`, but forwards each LLM token delta to `sink` as it is
@@ -15,7 +15,7 @@ impl TaskRunner {
         sink: tokio::sync::mpsc::Sender<crate::llm::StreamDelta>,
         steer_rx: Option<tokio::sync::mpsc::Receiver<String>>,
     ) -> TaskOutcome {
-        self.run_sync_inner(spec, Some(sink), steer_rx).await
+        self.run_recorded(spec, Some(sink), steer_rx).await
     }
 
     pub(super) async fn run_sync_inner(

@@ -143,3 +143,39 @@ async fn bad_page_size_and_token_are_invalid_params() {
         assert!(matches!(err, HandlerError::InvalidParams(_)), "{params}");
     }
 }
+
+#[tokio::test]
+async fn v1_list_returns_full_tasks_with_history_and_artifacts_on_request() {
+    let r = Arc::new(TaskRunner::new_stub_echo());
+    let spec = crate::task_runner::TaskSpec {
+        cwd: None,
+        input: mur_common::a2a::Message {
+            role: "user".into(),
+            parts: vec![mur_common::a2a::MessagePart::Text { text: "hi".into() }],
+        },
+        context_task_id: None,
+        task_id: Some("t-run".into()),
+        intent: crate::llm::RequestIntent::Interactive,
+        output_artifact_path: None,
+        active_fleet: None,
+        active_team: None,
+        attended: false,
+        deadline_secs: None,
+        tool_allowlist: None,
+        consult_scope: None,
+        channel: None,
+        session_override: None,
+    };
+    let _ = r.run_sync(spec).await;
+    let plain = list(&r, json!({})).await;
+    let t = &plain["tasks"][0];
+    assert_eq!(t["history"][0]["parts"][0]["text"], "hi", "{t}");
+    assert!(
+        t.get("artifacts").is_none(),
+        "includeArtifacts defaults off"
+    );
+    let full = list(&r, json!({ "includeArtifacts": true, "historyLength": 1 })).await;
+    let t = &full["tasks"][0];
+    assert_eq!(t["artifacts"][0]["artifactId"], "t-run-reply", "{t}");
+    assert_eq!(t["history"].as_array().unwrap().len(), 1);
+}

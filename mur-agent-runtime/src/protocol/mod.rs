@@ -7,4 +7,5 @@ pub mod mcp_sse;
 pub mod methods;
 pub mod peer_dial;
 pub mod task_submitters;
+pub mod v1_parts;
 pub mod v1_task;

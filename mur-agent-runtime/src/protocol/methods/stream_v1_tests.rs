@@ -518,3 +518,131 @@ async fn a_v1_stream_runs_over_stdio() {
         .collect();
     assert_eq!(text, "hello world");
 }
+
+/// Fills a legacy caller's queue it never reads, then parks the task the way
+/// `ask_parked` does and reports whether the park handed back an ack to wait
+/// on. Waiting there would hold the approval prompt behind the stuck frames.
+struct StuckParker {
+    runner: std::sync::OnceLock<std::sync::Weak<TaskRunner>>,
+    ack: std::sync::Mutex<Option<bool>>,
+}
+
+#[async_trait]
+impl LlmClient for StuckParker {
+    async fn generate(&self, req: LlmRequest) -> Result<LlmResponse, LlmError> {
+        Chunky.generate(req).await
+    }
+
+    async fn generate_stream(
+        &self,
+        req: LlmRequest,
+        sink: mpsc::Sender<StreamDelta>,
+    ) -> Result<LlmResponse, LlmError> {
+        for _ in 0..8 {
+            let _ = sink
+                .send(StreamDelta {
+                    text: "x".into(),
+                    thinking: false,
+                })
+                .await;
+        }
+        // Let the forwarder block on the full client queue.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let runner = self
+            .runner
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+            .unwrap();
+        let ack = runner.registry_for_tests().park("t-stream");
+        *self.ack.lock().unwrap() = Some(ack.is_some());
+        runner.registry_for_tests().resume("t-stream");
+        self.generate(req).await
+    }
+
+    fn model_name(&self) -> &str {
+        "stuck-parker"
+    }
+}
+
+#[tokio::test]
+async fn a_legacy_caller_that_stops_reading_never_holds_the_approval() {
+    let llm = Arc::new(StuckParker {
+        runner: std::sync::OnceLock::new(),
+        ack: std::sync::Mutex::new(None),
+    });
+    let runner = Arc::new(TaskRunner::with_llm(llm.clone()));
+    llm.runner.set(Arc::downgrade(&runner)).unwrap();
+    let h = MessageSendHandler::new(runner.clone());
+    // Room for one frame, and nobody reads it.
+    let (tx, mut rx) = mpsc::channel(1);
+    let mut p = params();
+    normalize_message(&mut p);
+    let ctx = RequestContext {
+        wire: WireVersion::Legacy,
+        ..v1_ctx(Some(tx))
+    };
+    let turn = tokio::spawn(async move { h.handle(Some(p), &ctx).await });
+    let parked = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if let Some(acked) = *llm.ack.lock().unwrap() {
+                return acked;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the park returned while the client was not reading");
+    assert!(!parked, "a legacy stream must not hand the parker an ack");
+    // Now read, so the turn can finish.
+    while !turn.is_finished() {
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(50), rx.recv()).await;
+    }
+    turn.await.unwrap().expect("turn");
+}
+
+#[tokio::test]
+async fn v1_send_message_wraps_the_full_task_and_legacy_stays_bare() {
+    let h = MessageSendHandler::new(Arc::new(TaskRunner::with_llm(Arc::new(Chunky))));
+    let (tx, _rx) = mpsc::channel(64);
+    let v1 = h
+        .handle(Some(params()), &v1_ctx(Some(tx)))
+        .await
+        .expect("turn");
+    let task = &v1["task"];
+    assert_eq!(task["id"], "t-stream", "{v1}");
+    assert_eq!(task["status"]["state"], "TASK_STATE_COMPLETED");
+    assert_eq!(task["history"][0]["role"], "ROLE_USER");
+    assert_eq!(task["artifacts"][0]["parts"][0]["text"], "hello world");
+    assert!(task["metadata"]["usage"].is_object(), "{task}");
+
+    let (tx, _rx) = mpsc::channel(64);
+    let mut p = params();
+    normalize_message(&mut p);
+    let ctx = RequestContext {
+        wire: WireVersion::Legacy,
+        ..v1_ctx(Some(tx))
+    };
+    let legacy = h.handle(Some(p), &ctx).await.expect("turn");
+    assert!(legacy.get("task").is_none(), "{legacy}");
+    assert_eq!(legacy["state"], "completed");
+}
+
+#[tokio::test]
+async fn a_v1_stream_reads_every_part_kind() {
+    let mut p = params();
+    p["message"]["parts"] = json!([
+        { "text": "look" },
+        { "raw": "aGk=", "mediaType": "image/png" },
+        { "url": "https://example.com/a.pdf", "mediaType": "application/pdf" },
+        { "data": { "k": 1 } },
+    ]);
+    let (tx, _rx) = mpsc::channel(64);
+    let last = handler()
+        .handle(Some(p), &v1_ctx(Some(tx)))
+        .await
+        .expect("every v1 part kind is read");
+    assert_eq!(
+        last["statusUpdate"]["status"]["state"], "TASK_STATE_COMPLETED",
+        "{last}"
+    );
+}

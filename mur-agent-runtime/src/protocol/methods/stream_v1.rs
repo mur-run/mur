@@ -137,23 +137,12 @@ fn now() -> String {
 }
 
 /// Accept a v1 `Message` (`ROLE_USER`, parts without a `kind`) by rewriting
-/// it into the legacy shape the runner reads. A legacy message passes through.
+/// it into the legacy shape the runner reads: every v1 part kind (`text`,
+/// `raw`, `url`, `data`) folds, see `v1_parts`. A legacy message passes
+/// through.
 pub(crate) fn normalize_message(p: &mut Value) {
-    let Some(msg) = p.get_mut("message").and_then(Value::as_object_mut) else {
-        return;
-    };
-    if let Some(role) = msg.get("role").and_then(Value::as_str)
-        && let Some(short) = role.strip_prefix("ROLE_")
-    {
-        let short = short.to_ascii_lowercase();
-        msg.insert("role".into(), json!(short));
-    }
-    if let Some(parts) = msg.get_mut("parts").and_then(Value::as_array_mut) {
-        for part in parts.iter_mut().filter_map(Value::as_object_mut) {
-            if !part.contains_key("kind") && part.contains_key("text") {
-                part.insert("kind".into(), json!("text"));
-            }
-        }
+    if let Some(msg) = p.get_mut("message") {
+        crate::protocol::v1_parts::message_from_v1(msg);
     }
 }
 
