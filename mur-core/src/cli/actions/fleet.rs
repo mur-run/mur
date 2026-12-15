@@ -228,7 +228,7 @@ pub enum FleetAction {
         #[arg(long)]
         since: Option<String>,
     },
-    /// Cancel a queued job so no run picks it up
+    /// Cancel a job: drop a queued one, or end a running one and let the loop move on
     Cancel {
         /// Fleet name
         name: String,

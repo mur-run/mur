@@ -205,6 +205,7 @@ pub(super) const COMMANDS: &[(&str, &str, Args)] = &[
         "browser skill hub — auth, testing, automation, live",
         Args::Browser,
     ),
+    ("cancel", "cancel a queued or running fleet job", Args::None),
     ("card", "show this agent's card", Args::None),
     (
         "channels",

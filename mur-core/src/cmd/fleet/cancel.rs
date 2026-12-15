@@ -7,11 +7,13 @@
 //! job's `error` text. It also owns `mur fleet cancel` itself.
 
 use std::path::Path;
+use std::time::{Duration, Instant};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use mur_common::fleet::{Job, JobStatus};
 
 use super::jobs::{list_jobs, save_job};
+use super::loop_run::run_lock;
 use super::store;
 
 /// The job's `error` when `mur fleet cancel` ended it. Shared with the loop,
@@ -126,11 +128,17 @@ pub(super) fn clear_saved(
 
 // ── `mur fleet cancel` (moved from jobs.rs) ──
 
-/// Resolve `prefix` to exactly one cancelable job. Only `queued` jobs can be
-/// canceled: a `running` one has a live child process that this command cannot
-/// reach, and marking it terminal would only make the record lie.
-/// ponytail: queued-only. Canceling a running job means killing its run —
-/// `mur fleet stop` is the kill-switch for that today.
+/// How long `mur fleet cancel` waits for the loop to close a running job. The
+/// DAG polls the halt signal every second and cancels the member turn, so this
+/// covers that cancel plus one yaml write (pause waits 120 s because it also
+/// writes a checkpoint). Running-job cancel design §7.
+pub const CANCEL_WAIT: Duration = Duration::from_secs(60);
+/// How often the wait re-reads the job.
+const CANCEL_POLL: Duration = Duration::from_millis(250);
+
+/// Resolve `prefix` to exactly one cancelable job: `queued` (no run has it
+/// yet) or `running` (a run may be able to end it, see [`running_verdict`]).
+/// Anything else is refused, and so is a prefix matching more than one job.
 fn resolve_cancelable<'a>(jobs: &'a [Job], prefix: &str) -> Result<&'a Job> {
     if prefix.is_empty() {
         bail!("pass a job id (or a unique prefix of one)");
@@ -138,10 +146,10 @@ fn resolve_cancelable<'a>(jobs: &'a [Job], prefix: &str) -> Result<&'a Job> {
     let matches: Vec<&Job> = jobs.iter().filter(|j| j.id.starts_with(prefix)).collect();
     match matches.as_slice() {
         [] => bail!("no job matching '{prefix}'"),
-        [job] if job.status == JobStatus::Queued => Ok(job),
+        [job] if matches!(job.status, JobStatus::Queued | JobStatus::Running) => Ok(job),
         [job] => bail!(
-            "job {} is {}, not queued — only queued jobs can be canceled",
-            &job.id[..job.id.len().min(8)],
+            "job {} is {} — only queued or running jobs can be canceled",
+            short(&job.id),
             job.status.as_str()
         ),
         many => bail!(
@@ -151,23 +159,192 @@ fn resolve_cancelable<'a>(jobs: &'a [Job], prefix: &str) -> Result<&'a Job> {
     }
 }
 
-/// `mur fleet cancel <name> <id> [--yes]` — drop a queued job so no run picks
-/// it up. Terminal and irreversible (there is no un-cancel), so it prompts for
-/// y/N unless `yes` — same contract as `mur fleet delete`.
-pub fn cmd_fleet_cancel(mur_home: &Path, fleet: &str, id_prefix: &str, yes: bool) -> Result<()> {
-    let _ = store::load_fleet(mur_home, fleet)?;
-    let jobs = list_jobs(mur_home, fleet)?;
-    let mut job = resolve_cancelable(&jobs, id_prefix)?.clone();
-
-    if !yes && !confirm_cancel(&job)? {
-        println!("Aborted — job {} left queued.", short(&job.id));
+/// Can a cancel request for running job `job_id` be honored? Only while a run
+/// holds the fleet's run lock: with no live process nothing reads the
+/// request. Pure, so each refusal is testable without a live run.
+fn running_verdict(
+    name: &str,
+    job_id: &str,
+    stopped: bool,
+    held: bool,
+    paused_job: Option<&str>,
+) -> Result<()> {
+    if stopped {
+        bail!("fleet '{name}' is stopped; its run is already ending");
+    }
+    if held {
         return Ok(());
     }
+    if paused_job == Some(job_id) {
+        bail!(
+            "job {} belongs to a paused run of fleet '{name}', which is not reading cancels — \
+             `mur fleet resume {name}` first, or `mur fleet stop {name}`",
+            short(job_id)
+        );
+    }
+    bail!(
+        "job {} reads `running` but no run of fleet '{name}' is live to cancel it — \
+         `mur fleet jobs {name}` reconciles orphaned jobs",
+        short(job_id)
+    )
+}
 
-    job.status = JobStatus::Canceled;
-    job.finished_at = Some(chrono::Utc::now().to_rfc3339());
-    save_job(mur_home, fleet, &job)?;
-    println!("Canceled job {} for fleet '{fleet}'.", job.id);
+/// What `mur fleet cancel` did. Every variant is a success: the operator's
+/// request was handled and the text says how.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CancelReport {
+    /// A queued job, marked `Canceled` before any run took it.
+    Dequeued { id: String },
+    /// A running job the loop closed as `Canceled`; the loop has moved on.
+    Canceled { id: String },
+    /// The job ended on its own before the cancel took effect.
+    FinishedFirst {
+        id: String,
+        status: JobStatus,
+        error: Option<String>,
+    },
+    /// [`CANCEL_WAIT`] elapsed with the job still running. The request stays;
+    /// the run honors it when it next polls.
+    StillRunning { id: String },
+}
+
+impl CancelReport {
+    /// The operator-facing line, shared by the CLI and murmur.
+    pub fn message(&self, name: &str) -> String {
+        match self {
+            Self::Dequeued { id } => format!("Canceled queued job {id} for fleet '{name}'."),
+            Self::Canceled { id } => {
+                format!("Canceled running job {id}; fleet '{name}' moves on to its next job.")
+            }
+            Self::FinishedFirst { id, status, error } => {
+                let why = error
+                    .as_deref()
+                    .map(|e| format!(": {e}"))
+                    .unwrap_or_default();
+                format!(
+                    "Job {id} finished before the cancel took effect ({}{why}).",
+                    status.as_str()
+                )
+            }
+            Self::StillRunning { id } => format!(
+                "Cancel requested for job {id}, but it is still running after {}s; \
+                 the run will honor it — check `mur fleet jobs {name}`.",
+                CANCEL_WAIT.as_secs()
+            ),
+        }
+    }
+}
+
+/// Resolve `id_prefix` in fleet `name` to the job a cancel would act on.
+fn resolve(mur_home: &Path, name: &str, id_prefix: &str) -> Result<Job> {
+    let _ = store::load_fleet(mur_home, name)?;
+    let jobs = list_jobs(mur_home, name)?;
+    Ok(resolve_cancelable(&jobs, id_prefix)?.clone())
+}
+
+/// Cancel the job `id_prefix` names, for callers that own the terminal
+/// (murmur): `progress` gets the interim line, the report says what happened,
+/// nothing is printed. Blocks up to [`CANCEL_WAIT`] for a running job, so
+/// async callers must run it on a blocking thread.
+pub fn cancel_job(
+    mur_home: &Path,
+    name: &str,
+    id_prefix: &str,
+    progress: &mut dyn FnMut(&str),
+) -> Result<CancelReport> {
+    let job = resolve(mur_home, name, id_prefix)?;
+    cancel_resolved(mur_home, name, job, progress, CANCEL_WAIT)
+}
+
+fn cancel_resolved(
+    mur_home: &Path,
+    name: &str,
+    mut job: Job,
+    progress: &mut dyn FnMut(&str),
+    wait: Duration,
+) -> Result<CancelReport> {
+    if job.status == JobStatus::Queued {
+        job.status = JobStatus::Canceled;
+        job.finished_at = Some(chrono::Utc::now().to_rfc3339());
+        save_job(mur_home, name, &job)?;
+        return Ok(CancelReport::Dequeued { id: job.id });
+    }
+    running_verdict(
+        name,
+        &job.id,
+        super::control::is_stopped(mur_home, name),
+        run_lock::is_held(mur_home, name),
+        super::jobs::paused_job_id(mur_home, name).as_deref(),
+    )?;
+    super::control::request_cancel(mur_home, name, &job.id)?;
+    progress(&format!(
+        "Canceling job {} of fleet '{name}'…",
+        short(&job.id)
+    ));
+    wait_closed(mur_home, name, &job.id, wait)
+}
+
+/// Poll the job until the loop closes it, it ends on its own, or `wait` runs
+/// out. A job that finished first has its request removed here: the operator's
+/// process may, and the loop would only sweep it at its next claim.
+fn wait_closed(mur_home: &Path, name: &str, id: &str, wait: Duration) -> Result<CancelReport> {
+    let deadline = Instant::now() + wait;
+    loop {
+        // Look at the lock before the job: the run saves the job, then
+        // releases the lock, so a released lock with the job still running
+        // means the run exited without closing it.
+        let held = run_lock::is_held(mur_home, name);
+        let job = super::jobs::list_jobs_raw(mur_home, name)?
+            .into_iter()
+            .find(|j| j.id == id)
+            .with_context(|| format!("job {id} disappeared while canceling"))?;
+        match job.status {
+            JobStatus::Canceled => return Ok(CancelReport::Canceled { id: job.id }),
+            JobStatus::Done | JobStatus::Failed => {
+                super::control::clear_cancel(mur_home, name, id)?;
+                return Ok(CancelReport::FinishedFirst {
+                    id: job.id,
+                    status: job.status,
+                    error: job.error,
+                });
+            }
+            _ if !held => bail!(
+                "job {} is still `running` but fleet '{name}'s run has exited; \
+                 check `mur fleet jobs {name}`",
+                short(id)
+            ),
+            _ => {}
+        }
+        if Instant::now() >= deadline {
+            return Ok(CancelReport::StillRunning { id: job.id });
+        }
+        std::thread::sleep(CANCEL_POLL);
+    }
+}
+
+/// `mur fleet cancel <name> <id> [--yes]`. A queued job is dropped so no run
+/// picks it up; a running one is asked to end and this waits for the answer.
+/// Irreversible either way, so it prompts for y/N unless `yes` — same contract
+/// as `mur fleet delete`. Under murmur's null stdin the prompt reads EOF and
+/// aborts, the safe default.
+pub fn cmd_fleet_cancel(mur_home: &Path, fleet: &str, id_prefix: &str, yes: bool) -> Result<()> {
+    let job = resolve(mur_home, fleet, id_prefix)?;
+    if !yes && !confirm_cancel(&job)? {
+        println!(
+            "Aborted — job {} left {}.",
+            short(&job.id),
+            job.status.as_str()
+        );
+        return Ok(());
+    }
+    let report = cancel_resolved(
+        mur_home,
+        fleet,
+        job,
+        &mut |line| println!("{line}"),
+        CANCEL_WAIT,
+    )?;
+    println!("{}", report.message(fleet));
     Ok(())
 }
 
@@ -184,7 +361,8 @@ fn confirm_cancel(job: &Job) -> Result<bool> {
         .take(60)
         .collect();
     print!(
-        "Cancel queued job {} ({preview})? This cannot be undone. [y/N] ",
+        "Cancel {} job {} ({preview})? This cannot be undone. [y/N] ",
+        job.status.as_str(),
         short(&job.id)
     );
     std::io::stdout().flush()?;

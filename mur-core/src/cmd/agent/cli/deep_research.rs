@@ -175,6 +175,23 @@ pub(super) async fn handle(app: &mut App, args: &[String], tx: &mpsc::Sender<Str
     });
 }
 
+/// `/cancel <fleet> <job-id>`: the shared `cancel_job`, which waits up to
+/// `CANCEL_WAIT` for a running job, so it runs on a blocking thread and
+/// reports back as a note while murmur keeps taking input. Not `/kill`, which
+/// stays the shell-job verb.
+pub(super) fn cancel_fleet_job(app: &mut App, args: &[String], tx: &mpsc::Sender<StreamMsg>) {
+    let [fleet, id] = args else {
+        app.push_system("usage: /cancel <fleet> <job-id>  (ids: `mur fleet jobs <fleet>`)");
+        return;
+    };
+    app.push_system(format!("canceling job {id} of fleet '{fleet}'…"));
+    let (home, fleet, id) = (app.home.clone(), fleet.clone(), id.clone());
+    spawn_reporting(tx, "could not cancel the job", move || {
+        crate::cmd::fleet::cancel::cancel_job(&home, &fleet, &id, &mut |_| {})
+            .map(|report| report.message(&fleet))
+    });
+}
+
 /// Run a blocking control operation off the UI task and report its outcome
 /// as a [`StreamMsg::Note`]. Returns at once: the handler that calls this
 /// must not hold murmur's input loop while the operation waits.

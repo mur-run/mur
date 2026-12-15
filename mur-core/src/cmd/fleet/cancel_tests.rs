@@ -245,7 +245,7 @@ fn a_latch_that_never_fired_leaves_the_request_alone() {
 // ── `mur fleet cancel` on queued jobs (moved from jobs.rs) ──
 
 #[test]
-fn cancel_only_queued_and_only_on_unambiguous_prefix() {
+fn cancel_resolves_queued_or_running_on_an_unambiguous_prefix() {
     let mk = |id: &str, status| Job {
         id: id.into(),
         text: "t".into(),
@@ -270,8 +270,11 @@ fn cancel_only_queued_and_only_on_unambiguous_prefix() {
     );
     // shared prefix → refuse rather than cancel the wrong one
     assert!(resolve_cancelable(&jobs, "019f").is_err());
-    // running is not cancelable here (the run owns it)
-    assert!(resolve_cancelable(&jobs, "abcd").is_err());
+    // running resolves too: the run, not this lookup, decides
+    assert_eq!(
+        resolve_cancelable(&jobs, "abcd").unwrap().id,
+        "abcd1234-cccc"
+    );
     assert!(resolve_cancelable(&jobs, "nope").is_err());
     assert!(resolve_cancelable(&jobs, "").is_err());
 }
@@ -299,4 +302,172 @@ fn cancel_marks_job_terminal_so_next_queued_skips_it() {
     assert_eq!(next_queued(home, "dev").unwrap().unwrap().id, b.id);
     // already terminal → second cancel refused
     assert!(cmd_fleet_cancel(home, "dev", &a.id, true).is_err());
+}
+
+#[test]
+fn a_terminal_job_is_not_cancelable() {
+    let home = home_with_dev();
+    let mut job = enqueue_in(&home, "x");
+    for status in [JobStatus::Done, JobStatus::Failed, JobStatus::Canceled] {
+        job.status = status;
+        let err = resolve_cancelable(std::slice::from_ref(&job), &job.id).unwrap_err();
+        assert!(format!("{err}").contains("only queued or running"), "{err}");
+    }
+}
+
+// ── running-job cancel (design §7) ──
+
+fn home_with_dev() -> tempfile::TempDir {
+    let tmp = tempfile::tempdir().unwrap();
+    crate::cmd::fleet::roster::touch_agents_for_test(tmp.path(), &["pm", "mur"]);
+    crate::cmd::fleet::create::cmd_fleet_create(
+        tmp.path(),
+        "dev",
+        vec!["pm".into()],
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    tmp
+}
+
+fn enqueue_in(home: &tempfile::TempDir, text: &str) -> Job {
+    enqueue_job(home.path(), "dev", text, "cli").unwrap()
+}
+
+fn running_in(home: &tempfile::TempDir) -> Job {
+    let mut job = enqueue_in(home, "work");
+    job.status = JobStatus::Running;
+    job.started_at = Some(chrono::Utc::now().to_rfc3339());
+    save_job(home.path(), "dev", &job).unwrap();
+    job
+}
+
+fn status_of(home: &Path, id: &str) -> JobStatus {
+    crate::cmd::fleet::jobs::list_jobs_raw(home, "dev")
+        .unwrap()
+        .into_iter()
+        .find(|j| j.id == id)
+        .unwrap()
+        .status
+}
+
+/// Play the loop: once the request is on disk, close the job as `to`.
+fn close_when_requested(home: &Path, job: &Job, to: JobStatus) -> std::thread::JoinHandle<()> {
+    let (home, mut job) = (home.to_path_buf(), job.clone());
+    std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !control::is_cancel_for(&home, "dev", &job.id) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no cancel request written"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        job.status = to;
+        save_job(&home, "dev", &job).unwrap();
+    })
+}
+
+#[test]
+fn cancel_job_dequeues_a_queued_job_without_a_run() {
+    let home = home_with_dev();
+    let job = enqueue_in(&home, "later");
+    let report = cancel_job(home.path(), "dev", &job.id, &mut |_| {}).unwrap();
+    assert_eq!(report, CancelReport::Dequeued { id: job.id.clone() });
+    assert_eq!(status_of(home.path(), &job.id), JobStatus::Canceled);
+    assert!(!control::is_cancel_for(home.path(), "dev", &job.id));
+}
+
+#[test]
+fn a_running_job_the_loop_closes_reports_canceled() {
+    let home = home_with_dev();
+    let job = running_in(&home);
+    let _lock = crate::cmd::fleet::loop_run::run_lock::acquire(home.path(), "dev").unwrap();
+    let loop_ = close_when_requested(home.path(), &job, JobStatus::Canceled);
+    let mut lines = Vec::new();
+    let report = cancel_job(home.path(), "dev", &job.id, &mut |l| {
+        lines.push(l.to_string())
+    })
+    .unwrap();
+    loop_.join().unwrap();
+    assert_eq!(report, CancelReport::Canceled { id: job.id.clone() });
+    assert_eq!(lines.len(), 1, "one interim line: {lines:?}");
+    assert!(report.message("dev").contains("moves on"));
+}
+
+#[test]
+fn a_job_that_finishes_first_is_reported_and_its_request_removed() {
+    let home = home_with_dev();
+    let job = running_in(&home);
+    let _lock = crate::cmd::fleet::loop_run::run_lock::acquire(home.path(), "dev").unwrap();
+    let loop_ = close_when_requested(home.path(), &job, JobStatus::Done);
+    let report = cancel_job(home.path(), "dev", &job.id, &mut |_| {}).unwrap();
+    loop_.join().unwrap();
+    assert!(
+        matches!(
+            &report,
+            CancelReport::FinishedFirst {
+                status: JobStatus::Done,
+                ..
+            }
+        ),
+        "{report:?}"
+    );
+    assert!(
+        !control::is_cancel_for(home.path(), "dev", &job.id),
+        "finished first must remove the request"
+    );
+}
+
+#[test]
+fn a_job_still_running_when_the_wait_ends_keeps_its_request() {
+    let home = home_with_dev();
+    let job = running_in(&home);
+    let _lock = crate::cmd::fleet::loop_run::run_lock::acquire(home.path(), "dev").unwrap();
+    let report = cancel_resolved(
+        home.path(),
+        "dev",
+        job.clone(),
+        &mut |_| {},
+        std::time::Duration::ZERO,
+    )
+    .unwrap();
+    assert_eq!(report, CancelReport::StillRunning { id: job.id.clone() });
+    assert!(
+        control::is_cancel_for(home.path(), "dev", &job.id),
+        "the run must still find the request"
+    );
+    assert!(report.message("dev").contains("mur fleet jobs dev"));
+}
+
+#[test]
+fn a_running_job_with_no_live_run_is_refused_and_writes_nothing() {
+    let home = home_with_dev();
+    let job = running_in(&home);
+    let err = cancel_job(home.path(), "dev", &job.id, &mut |_| {}).unwrap_err();
+    assert!(
+        format!("{err}").contains("no run of fleet 'dev' is live"),
+        "{err}"
+    );
+    assert!(!control::is_cancel_for(home.path(), "dev", &job.id));
+    assert_eq!(status_of(home.path(), &job.id), JobStatus::Running);
+}
+
+#[test]
+fn running_verdict_refuses_stopped_and_paused_and_allows_a_live_run() {
+    let stopped = running_verdict("dev", "j1", true, true, None).unwrap_err();
+    assert!(format!("{stopped}").contains("is stopped"), "{stopped}");
+    let paused = running_verdict("dev", "j1", false, false, Some("j1")).unwrap_err();
+    assert!(
+        format!("{paused}").contains("mur fleet resume dev"),
+        "{paused}"
+    );
+    let orphan = running_verdict("dev", "j1", false, false, Some("other")).unwrap_err();
+    assert!(
+        format!("{orphan}").contains("mur fleet jobs dev"),
+        "{orphan}"
+    );
+    running_verdict("dev", "j1", false, true, None).unwrap();
 }

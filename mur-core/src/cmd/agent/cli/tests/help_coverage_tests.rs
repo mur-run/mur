@@ -44,6 +44,7 @@ fn help_name(cmd: &SlashCmd) -> Option<&'static str> {
         SlashCmd::Browser(_) => Some("browser"),
         SlashCmd::Open => Some("open"),
         SlashCmd::DeepResearch(_) => Some("deep-research"),
+        SlashCmd::Cancel(_) => Some("cancel"),
         SlashCmd::Search(_) => Some("search"),
         SlashCmd::Monitor(_) => Some("monitor"),
         SlashCmd::Model { .. } => Some("model"),
@@ -100,6 +101,7 @@ fn one_of_each() -> Vec<SlashCmd> {
         SlashCmd::Browser(vec![]),
         SlashCmd::Open,
         SlashCmd::DeepResearch(vec![]),
+        SlashCmd::Cancel(vec![]),
         SlashCmd::Search(vec![]),
         SlashCmd::Monitor(vec![]),
         SlashCmd::Model {
