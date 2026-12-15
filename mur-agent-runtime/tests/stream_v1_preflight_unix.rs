@@ -36,6 +36,8 @@ impl LlmClient for NeverCalled {
 const REQUEST_ID: i64 = 42;
 const TASK_ID: &str = "t-refused";
 const CONTEXT_ID: &str = "ctx-not-the-task-id";
+/// How long to listen past the terminal frame for one that should not come.
+const AFTER_TERMINAL: Duration = Duration::from_millis(300);
 
 #[tokio::test]
 async fn a_refused_stream_sends_task_then_status_with_one_context() {
@@ -90,6 +92,20 @@ async fn a_refused_stream_sends_task_then_status_with_one_context() {
                 frames.push(v);
                 if done {
                     break;
+                }
+            }
+            _ => break,
+        }
+    }
+
+    // Nothing follows the terminal frame: the stream is over.
+    loop {
+        let mut line = String::new();
+        match tokio::time::timeout(AFTER_TERMINAL, reader.read_line(&mut line)).await {
+            Ok(Ok(n)) if n > 0 => {
+                let v: Value = serde_json::from_str(line.trim()).unwrap();
+                if v.get("method").and_then(Value::as_str) != Some("turn/heartbeat") {
+                    panic!("a frame after the terminal statusUpdate: {v:#}");
                 }
             }
             _ => break,

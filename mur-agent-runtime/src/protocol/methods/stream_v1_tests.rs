@@ -342,3 +342,99 @@ async fn a_message_send_preflight_failure_sends_no_frame() {
         "message/send must not emit a v1 stream frame: {frames:?}"
     );
 }
+
+/// The context and state a stream ends with come from the stream, not from a
+/// registry record a refused request happens to share an id with.
+#[tokio::test]
+async fn a_refused_request_reusing_a_held_task_id_ends_in_its_own_context_and_state() {
+    let h = handler();
+    h.inner.runner().registry_for_tests().begin(
+        "t-stream",
+        Some("ctx-old"),
+        mur_common::a2a::TaskState::Completed,
+    );
+    let (tx, mut rx) = mpsc::channel(64);
+    let mut p = params();
+    p["needs"] = json!(["write_file"]);
+    p["context"] = json!({ "task_id": "ctx-new" });
+    let last = h
+        .handle(Some(p), &v1_ctx(Some(tx)))
+        .await
+        .expect("a terminal event, not an RPC error");
+    let first = &drain(&mut rx)[0]["result"]["task"];
+    let status = &last["statusUpdate"];
+    assert_eq!(first["contextId"], "ctx-new");
+    assert_eq!(status["contextId"], "ctx-new", "{last}");
+    assert_eq!(status["status"]["state"], "TASK_STATE_FAILED", "{last}");
+}
+
+/// Parks inside the model call until released, so a test can act mid-turn.
+struct Gated {
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait]
+impl LlmClient for Gated {
+    async fn generate(&self, req: LlmRequest) -> Result<LlmResponse, LlmError> {
+        self.entered.notify_one();
+        self.release.notified().await;
+        Chunky.generate(req).await
+    }
+
+    async fn generate_stream(
+        &self,
+        req: LlmRequest,
+        _sink: mpsc::Sender<StreamDelta>,
+    ) -> Result<LlmResponse, LlmError> {
+        self.generate(req).await
+    }
+
+    fn model_name(&self) -> &str {
+        "gated"
+    }
+}
+
+/// A long turn whose record is evicted and recreated under its own id still
+/// ends in the context it opened with.
+#[tokio::test]
+async fn a_turn_whose_record_is_evicted_mid_turn_ends_in_its_opening_context() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let runner = Arc::new(TaskRunner::with_llm(Arc::new(Gated {
+        entered: entered.clone(),
+        release: release.clone(),
+    })));
+    let h = SendStreamingMessageHandler::new(MessageSendHandler::new(runner.clone()));
+    let (tx, mut rx) = mpsc::channel(64);
+    let mut p = params();
+    p["context"] = json!({ "task_id": "ctx-thread" });
+    let turn = tokio::spawn(async move { h.handle(Some(p), &v1_ctx(Some(tx))).await });
+
+    entered.notified().await;
+    assert_eq!(
+        runner
+            .get_record("t-stream")
+            .map(|r| r.context_id)
+            .as_deref(),
+        Some("ctx-thread")
+    );
+    let registry = runner.registry_for_tests();
+    let mut n = 0;
+    while runner.get_record("t-stream").is_some() {
+        registry.begin(
+            &format!("filler-{n}"),
+            None,
+            mur_common::a2a::TaskState::Completed,
+        );
+        n += 1;
+    }
+    release.notify_one();
+
+    let last = turn.await.unwrap().expect("turn runs");
+    let first = &drain(&mut rx)[0]["result"]["task"];
+    let status = &last["statusUpdate"];
+    assert_eq!(first["contextId"], "ctx-thread");
+    assert_eq!(status["contextId"], "ctx-thread", "{last}");
+    assert_eq!(status["status"]["state"], "TASK_STATE_COMPLETED", "{last}");
+}

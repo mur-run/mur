@@ -173,6 +173,9 @@ pub(crate) fn declared_needs(p: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// The error code of a task the dispatch preflight refused before it started.
+pub(crate) const CANNOT_START: &str = "cannot_start";
+
 /// A task that never started (spec §3.8): the input, a terminal Failed
 /// state, and the reason as a non-recoverable error — no model call, no
 /// tool, no settlement to draw.
@@ -331,7 +334,7 @@ impl MessageSendHandler {
             return Ok(failed_task_before_start(
                 spec.task_id.clone(),
                 spec.input,
-                "cannot_start",
+                CANNOT_START,
                 &msg,
             ));
         }

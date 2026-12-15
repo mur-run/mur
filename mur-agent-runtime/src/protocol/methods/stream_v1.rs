@@ -18,7 +18,7 @@
 
 use crate::llm::StreamDelta;
 use crate::protocol::a2a_server::{HandlerError, MethodHandler, RequestContext};
-use crate::protocol::methods::message_send::MessageSendHandler;
+use crate::protocol::methods::message_send::{CANNOT_START, MessageSendHandler};
 use crate::protocol::v1_task::v1_state_name;
 use async_trait::async_trait;
 use chrono::{SecondsFormat, Utc};
@@ -167,17 +167,21 @@ impl SendStreamingMessageHandler {
     }
 
     /// The terminal event: the task's end state, with its spend under
-    /// `metadata.usage` once known. `context_id` is the caller's
-    /// `context.task_id`: a task the preflight refused never reaches the
-    /// registry, and its last frame must name the context its first did.
-    fn terminal(&self, task: &Task, context_id: Option<&str>) -> Value {
+    /// `metadata.usage` once known.
+    ///
+    /// `context_id` is the one the opening frame named (the caller's
+    /// `context.task_id`, else the task id): the stream owns its context, so
+    /// a registry record is never asked for it. That record may not be this
+    /// stream's — a refused request can reuse an id the registry still holds,
+    /// and a long turn's record can be evicted and recreated under its own id.
+    ///
+    /// For the same reason a task the preflight refused ends in its own
+    /// state; only a turn that ran reads the registry's.
+    fn terminal(&self, task: &Task, context_id: &str) -> Value {
         let runner = self.inner.runner();
-        let (state, context_id) = match runner.get_record(&task.id) {
-            Some(r) => (v1_state_name(&r.state), r.context_id),
-            None => (
-                v1_state_name(&task.state),
-                context_id.unwrap_or(&task.id).to_string(),
-            ),
+        let state = match runner.get_record(&task.id) {
+            Some(r) if !refused_before_start(task) => v1_state_name(&r.state),
+            _ => v1_state_name(&task.state),
         };
         let mut update = json!({
             "taskId": task.id,
@@ -189,6 +193,12 @@ impl SendStreamingMessageHandler {
         }
         json!({ "statusUpdate": update })
     }
+}
+
+/// Whether the dispatch preflight refused `task` before it started — it
+/// then never entered the registry, so any record under its id is another's.
+fn refused_before_start(task: &Task) -> bool {
+    task.error.as_ref().is_some_and(|e| e.code == CANNOT_START)
 }
 
 #[async_trait]
@@ -214,12 +224,15 @@ impl MethodHandler for SendStreamingMessageHandler {
         let mut p = params.ok_or_else(|| HandlerError::InvalidParams("missing params".into()))?;
         normalize_message(&mut p);
         let request_id = ctx.request_id.clone().unwrap_or(Value::Null);
+        // The same context `V1Stream::new` opens with: the caller's
+        // `context.task_id`, else the turn's own id.
         let context_id = p
             .pointer("/context/task_id")
             .and_then(Value::as_str)
             .map(str::to_string);
         let task = self.inner.run_turn(p, ctx, Some(request_id)).await?;
-        Ok(self.terminal(&task, context_id.as_deref()))
+        let context_id = context_id.unwrap_or_else(|| task.id.clone());
+        Ok(self.terminal(&task, &context_id))
     }
 }
 
