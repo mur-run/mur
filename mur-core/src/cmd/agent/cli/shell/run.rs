@@ -489,6 +489,21 @@ fn end_of(status: std::process::ExitStatus) -> ShellEnd {
     }
 }
 
+/// Dispose of a child that was spawned but found no shell or job slot (#2870).
+///
+/// Killing the group is not enough: the child must also be reaped, or it
+/// lingers as a zombie, and its claim must be released, or the number stays
+/// "owned" after the OS recycles it for an unrelated process — which murmur
+/// would then be willing to signal (#2851). [`run`] does both for a child
+/// that got a slot; this is the same ending for one that did not.
+pub async fn refuse_child(mut child: tokio::process::Child, owned: OwnedPid) {
+    signal_group(owned, SIGKILL_NUM);
+    // Reap before releasing, as `run` does: until the wait returns the number
+    // is still ours. An `Err` means there is nothing left to wait for.
+    let _ = child.wait().await;
+    owned::release(owned);
+}
+
 /// Drive a spawned `!command` to its end, streaming output as it arrives.
 ///
 /// Not bounded by any clock (D1): it returns when the command finishes or

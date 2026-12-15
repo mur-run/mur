@@ -71,7 +71,7 @@ pub use owned::OwnedPid;
 
 pub use run::{
     KILL_GRACE, SHELL_CARD_MAX_BYTES, SHELL_MAX_BYTES, SIGKILL_NUM, SIGTERM_NUM, ShellEnd,
-    TERM_IS_GRACEFUL, TermSize, cap_tail, run, signal_group, spawn, spawn_argv,
+    TERM_IS_GRACEFUL, TermSize, cap_tail, refuse_child, run, signal_group, spawn, spawn_argv,
 };
 
 use tokio::sync::oneshot;

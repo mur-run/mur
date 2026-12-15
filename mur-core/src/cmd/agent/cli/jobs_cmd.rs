@@ -170,7 +170,7 @@ pub(super) async fn launch(
             )),
             Err(_) => {
                 // Unreachable given the cap check above; refuse rather than leak.
-                shell::signal_group(pid, shell::SIGKILL_NUM);
+                shell::refuse_child(child, pid).await;
                 return;
             }
         }
@@ -178,7 +178,7 @@ pub(super) async fn launch(
     } else {
         let Some(gen_id) = app.shell.begin(pid, cancel_tx) else {
             // Unreachable given the caller's busy check; refuse rather than leak.
-            shell::signal_group(pid, shell::SIGKILL_NUM);
+            shell::refuse_child(child, pid).await;
             return;
         };
         // D2: the live region exists from the keypress, so `!sleep 45` is

@@ -153,7 +153,7 @@ pub(super) async fn handle(app: &mut App, args: &[String], tx: &mpsc::Sender<Str
 
     let (cancel_tx, cancel_rx) = oneshot::channel();
     let Some(gen_id) = app.shell.begin(pid, cancel_tx) else {
-        shell::signal_group(pid, shell::SIGKILL_NUM);
+        shell::refuse_child(child, pid).await;
         return;
     };
     app.begin_shell_card(&display);
