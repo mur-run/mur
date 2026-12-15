@@ -24,6 +24,13 @@ use crate::executor::dag::{
 /// Upper bound on plan size — a runaway plan falls back to broadcast.
 const MAX_PLAN_STEPS: usize = 32;
 
+/// The longest a halted planning turn's spend read-back may hold the
+/// kill-switch. A cancelled turn normally ends within seconds; a router
+/// still answering `working` past this is counted as zero (and said in the
+/// channel) rather than holding `mur fleet stop` for the DAG's 120 s
+/// late-usage ceiling. The run's deadline, when nearer, still wins.
+pub(crate) const HALT_USAGE_GRACE: Duration = Duration::from_secs(5);
+
 #[derive(Deserialize)]
 struct RouterPlan {
     #[serde(default)]
@@ -305,7 +312,7 @@ pub fn plan_via_router_metered(
         // is gone with the dial, so ask the router what the turn recorded,
         // as a failed DAG step does.
         _ if turn.halt.is_some() => {
-            let wait = wait_budget(deadline_at, Instant::now());
+            let wait = wait_budget(deadline_at, Instant::now()).min(HALT_USAGE_GRACE);
             turn.usage = halted_turn_usage(mur_home, &fleet.channel_id, router, &task_id, wait);
         }
         _ => {}

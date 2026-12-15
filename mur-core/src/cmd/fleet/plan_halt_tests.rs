@@ -12,7 +12,7 @@ use mur_common::fleet::{Fleet, Job, JobStatus};
 use serde_json::{Value, json};
 
 use super::super::loop_run::LoopStop;
-use super::super::plan::{PlanHalt, plan_via_router_metered};
+use super::super::plan::{HALT_USAGE_GRACE, PlanHalt, plan_via_router_metered};
 use super::*;
 use crate::executor::dag::StopSignal;
 
@@ -246,6 +246,35 @@ fn a_halted_turns_spend_read_back_stops_at_the_runs_deadline() {
     )
     .expect("the read-back must end at the run's deadline");
     assert!(started.elapsed() < STOP_BOUND);
+    assert!(
+        matches!(turn.halt, Some(PlanHalt::Stopped)),
+        "{:?}",
+        turn.halt
+    );
+    assert!(
+        turn.usage.is_zero(),
+        "a turn still running has no known spend"
+    );
+}
+
+/// #2858 re-review: with the run's deadline far off, a router still
+/// answering `working` after the cancel holds the kill-switch only for
+/// [`HALT_USAGE_GRACE`], not the 120 s late-usage ceiling.
+#[test]
+fn a_halted_turns_spend_read_back_is_short_even_with_a_distant_deadline() {
+    let tmp = tempfile::tempdir().unwrap();
+    let never_ends = json!({"state": "working"});
+    hung_router_answering(tmp.path(), "vpm", true, Some(never_ends));
+    let bound = HALT_USAGE_GRACE + STOP_BOUND;
+    let started = Instant::now();
+    let turn = plan_bounded_until(
+        tmp.path(),
+        stop_after(Duration::from_millis(200)),
+        bound,
+        Some(Instant::now() + Duration::from_secs(600)),
+    )
+    .expect("the read-back must end within the halt grace");
+    assert!(started.elapsed() < bound);
     assert!(
         matches!(turn.halt, Some(PlanHalt::Stopped)),
         "{:?}",
