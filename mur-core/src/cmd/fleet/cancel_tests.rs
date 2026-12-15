@@ -442,6 +442,65 @@ fn a_job_still_running_when_the_wait_ends_keeps_its_request() {
     assert!(report.message("dev").contains("mur fleet jobs dev"));
 }
 
+/// The CLI resolves before its y/N prompt; a run that claims the job while the
+/// prompt is open must not have its claim overwritten by the stale copy.
+#[test]
+fn a_job_claimed_during_the_prompt_is_canceled_as_running_not_dequeued() {
+    let home = home_with_dev();
+    let stale = enqueue_in(&home, "claimed mid-prompt");
+    let mut claimed = stale.clone();
+    claimed.status = JobStatus::Running;
+    claimed.started_at = Some(chrono::Utc::now().to_rfc3339());
+    save_job(home.path(), "dev", &claimed).unwrap();
+    let _lock = crate::cmd::fleet::loop_run::run_lock::acquire(home.path(), "dev").unwrap();
+    let loop_ = close_when_requested(home.path(), &claimed, JobStatus::Canceled);
+    let mut lines = Vec::new();
+    let report = cancel_resolved(
+        home.path(),
+        "dev",
+        stale.clone(),
+        &mut |l| lines.push(l.to_string()),
+        std::time::Duration::from_secs(10),
+    )
+    .unwrap();
+    loop_.join().unwrap();
+    assert_eq!(
+        report,
+        CancelReport::Canceled {
+            id: stale.id.clone()
+        }
+    );
+    assert_eq!(lines.len(), 1, "took the running path: {lines:?}");
+}
+
+#[test]
+fn a_job_that_finished_during_the_prompt_is_reported_not_overwritten() {
+    let home = home_with_dev();
+    let stale = enqueue_in(&home, "done mid-prompt");
+    let mut done = stale.clone();
+    done.status = JobStatus::Done;
+    save_job(home.path(), "dev", &done).unwrap();
+    let report = cancel_resolved(
+        home.path(),
+        "dev",
+        stale.clone(),
+        &mut |_| {},
+        std::time::Duration::ZERO,
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            &report,
+            CancelReport::FinishedFirst {
+                status: JobStatus::Done,
+                ..
+            }
+        ),
+        "{report:?}"
+    );
+    assert_eq!(status_of(home.path(), &stale.id), JobStatus::Done);
+}
+
 #[test]
 fn a_running_job_with_no_live_run_is_refused_and_writes_nothing() {
     let home = home_with_dev();

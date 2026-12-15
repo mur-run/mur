@@ -256,18 +256,39 @@ pub fn cancel_job(
     cancel_resolved(mur_home, name, job, progress, CANCEL_WAIT)
 }
 
+/// `resolved` was read before the y/N prompt, so a run may have claimed or
+/// finished it since. Act on the job as it is on disk now: writing the stale
+/// copy would overwrite a claim with `canceled` and report a dequeue while the
+/// job runs on. The re-read narrows the race to the gap before the save; no
+/// lock is shared with the claim yet, so it does not close it.
 fn cancel_resolved(
     mur_home: &Path,
     name: &str,
-    mut job: Job,
+    resolved: Job,
     progress: &mut dyn FnMut(&str),
     wait: Duration,
 ) -> Result<CancelReport> {
-    if job.status == JobStatus::Queued {
-        job.status = JobStatus::Canceled;
-        job.finished_at = Some(chrono::Utc::now().to_rfc3339());
-        save_job(mur_home, name, &job)?;
-        return Ok(CancelReport::Dequeued { id: job.id });
+    let mut job = reload(mur_home, name, &resolved.id)?;
+    match job.status {
+        JobStatus::Queued => {
+            job.status = JobStatus::Canceled;
+            job.finished_at = Some(chrono::Utc::now().to_rfc3339());
+            save_job(mur_home, name, &job)?;
+            return Ok(CancelReport::Dequeued { id: job.id });
+        }
+        JobStatus::Running => {}
+        JobStatus::Done | JobStatus::Failed => {
+            return Ok(CancelReport::FinishedFirst {
+                id: job.id,
+                status: job.status,
+                error: job.error,
+            });
+        }
+        JobStatus::Blocked | JobStatus::Canceled => bail!(
+            "job {} is now {} — only queued or running jobs can be canceled",
+            short(&job.id),
+            job.status.as_str()
+        ),
     }
     running_verdict(
         name,
@@ -294,10 +315,7 @@ fn wait_closed(mur_home: &Path, name: &str, id: &str, wait: Duration) -> Result<
         // releases the lock, so a released lock with the job still running
         // means the run exited without closing it.
         let held = run_lock::is_held(mur_home, name);
-        let job = super::jobs::list_jobs_raw(mur_home, name)?
-            .into_iter()
-            .find(|j| j.id == id)
-            .with_context(|| format!("job {id} disappeared while canceling"))?;
+        let job = reload(mur_home, name, id)?;
         match job.status {
             JobStatus::Canceled => return Ok(CancelReport::Canceled { id: job.id }),
             JobStatus::Done | JobStatus::Failed => {
@@ -320,6 +338,14 @@ fn wait_closed(mur_home: &Path, name: &str, id: &str, wait: Duration) -> Result<
         }
         std::thread::sleep(CANCEL_POLL);
     }
+}
+
+/// Read job `id` of fleet `name` as it is on disk now.
+fn reload(mur_home: &Path, name: &str, id: &str) -> Result<Job> {
+    super::jobs::list_jobs_raw(mur_home, name)?
+        .into_iter()
+        .find(|j| j.id == id)
+        .with_context(|| format!("job {id} disappeared while canceling"))
 }
 
 /// `mur fleet cancel <name> <id> [--yes]`. A queued job is dropped so no run
