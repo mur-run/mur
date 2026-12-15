@@ -505,13 +505,16 @@ impl FleetRail {
         // verified above also feed job reconciliation, the same convergence
         // `mur fleet show`/`mur fleet jobs` apply via `reconcile_jobs` — but
         // applied in memory only (no `save_job`); the rail stays read-only.
-        let channel_terminal = crate::cmd::fleet::jobs::channel_terminal_status(&events);
         let jobs_line_text = match crate::cmd::fleet::jobs::list_jobs_raw(home, &self.fleet) {
             Ok(mut jobs) => {
                 let now_utc = Utc::now();
                 let paused_job = crate::cmd::fleet::jobs::paused_job_id(home, &self.fleet);
                 for j in jobs.iter_mut() {
                     let paused = paused_job.as_deref() == Some(j.id.as_str());
+                    // Each job reads only its own run's terminal state.
+                    let channel_terminal = j.run_id.as_deref().and_then(|run| {
+                        crate::cmd::fleet::jobs::channel_terminal_status(&events, Some(run))
+                    });
                     if let Some((s, _)) = crate::cmd::fleet::jobs::reconcile_running(
                         j,
                         channel_terminal,

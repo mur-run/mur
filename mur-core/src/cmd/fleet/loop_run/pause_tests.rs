@@ -187,7 +187,7 @@ async fn a_pause_during_an_iteration_checkpoints_and_leaves_the_job_running() {
         .load_events("fleet-dev")
         .unwrap();
     assert_eq!(
-        crate::cmd::fleet::jobs::channel_terminal_status(&events),
+        crate::cmd::fleet::jobs::channel_terminal_status(&events, None),
         None,
         "a pause writes no terminal channel state"
     );

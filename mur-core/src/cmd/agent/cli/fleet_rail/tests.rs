@@ -484,14 +484,15 @@ fn an_unreadable_channel_degrades_instead_of_failing() {
 fn poll_reconciles_a_running_job_against_channel_truth() {
     let tmp = seed_home();
     let svc = mur_channel::ChannelService::open(tmp.path()).unwrap();
-    // The run drove the channel to a terminal state...
+    // The run drove the channel to a terminal state, stamped with its run id
+    // (reconciliation only adopts a job's own run's terminal state)...
     crate::channel_writer::append_as_writer(
         &svc,
         tmp.path(),
         "fleet-dev",
         crate::channel_writer::Authorship::system(),
         EventKind::StateChange,
-        serde_json::json!({"from": "working", "to": "completed"}),
+        serde_json::json!({"from": "working", "to": "completed", "run_id": "run-1"}),
         None,
     )
     .unwrap();

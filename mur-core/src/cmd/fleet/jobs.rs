@@ -64,10 +64,23 @@ pub fn save_job(mur_home: &Path, fleet: &str, job: &Job) -> Result<()> {
 /// The channel's terminal outcome for a run, read from its event log (#10):
 /// the last `StateChange` event whose `to` is terminal, mapped to a job status.
 /// `None` if the channel has no terminal StateChange yet (still working).
-pub(crate) fn channel_terminal_status(events: &[ChannelEvent]) -> Option<JobStatus> {
+///
+/// With `run_id`, only events stamped with that run count. A fleet channel is
+/// shared by every run, so without the filter a job re-entered after a resume
+/// (`Running`, already carrying its run id) would adopt an earlier run's
+/// `completed` and be closed while it runs on. A terminal event written
+/// without a run id never matches a filtered read; such a job falls through to
+/// the orphan check instead.
+pub(crate) fn channel_terminal_status(
+    events: &[ChannelEvent],
+    run_id: Option<&str>,
+) -> Option<JobStatus> {
     events
         .iter()
         .filter(|e| e.kind == EventKind::StateChange)
+        .filter(|e| {
+            run_id.is_none_or(|id| e.payload.get("run_id").and_then(|v| v.as_str()) == Some(id))
+        })
         .filter_map(|e| e.payload.get("to").and_then(|v| v.as_str()))
         .rev()
         .find_map(|to| match to {
@@ -85,9 +98,9 @@ pub(crate) fn channel_terminal_status(events: &[ChannelEvent]) -> Option<JobStat
 /// Rules, in order:
 ///  1. **Paused** — a job the fleet's pause checkpoint names is left alone.
 ///  2. **Channel state** — if the job has a `run_id` and `channel` carries a
-///     recognised terminal status, adopt it. `channel` is the last terminal
-///     event of the whole *fleet* channel, read once per sweep, not one
-///     matched to this job's run; it covers a run that crashed after the
+///     recognised terminal status, adopt it. The caller reads `channel` with
+///     [`channel_terminal_status`] filtered to this job's `run_id`, so another
+///     run's terminal state never ends it; it covers a run that crashed after the
 ///     channel finished but before it stamped the yaml.
 ///  3. **Orphan staleness** — otherwise, if `started_at` parses and is
 ///     `RUNNING_GRACE_SECS` old, the orphan heuristic marks it
@@ -170,17 +183,21 @@ fn reconcile_jobs(mur_home: &Path, fleet: &str, jobs: &mut [Job]) {
     if !running {
         return;
     }
-    // Resolve the fleet's channel once; skip the channel rule if unavailable.
-    let channel_status = store::load_fleet(mur_home, fleet).ok().and_then(|f| {
+    // Load the fleet's channel once; skip the channel rule if unavailable.
+    let events = store::load_fleet(mur_home, fleet).ok().and_then(|f| {
         mur_channel::ChannelService::open(mur_home)
             .and_then(|svc| svc.load_events(&f.channel_id))
             .ok()
-            .and_then(|evs| channel_terminal_status(&evs))
     });
     let now = chrono::Utc::now();
     let paused_job = paused_job_id(mur_home, fleet);
     for job in jobs.iter_mut() {
         let paused = paused_job.as_deref() == Some(job.id.as_str());
+        // Filtered to the job's own run; a job without a run id adopts nothing.
+        let channel_status = match (&events, job.run_id.as_deref()) {
+            (Some(evs), Some(run)) => channel_terminal_status(evs, Some(run)),
+            _ => None,
+        };
         if let Some((status, reason)) = reconcile_running(job, channel_status, now, paused) {
             job.status = status;
             if status == JobStatus::Failed || status == JobStatus::Canceled {
@@ -417,6 +434,57 @@ mod tests {
             JobStatus::Failed,
             "an unrelated zombie still self-heals"
         );
+    }
+
+    /// Open question 1 of the running-job cancel design: a job re-entered after
+    /// a resume is `Running` while already carrying the `run_id` its pause
+    /// stamped, and the checkpoint that shielded it is gone. A terminal state
+    /// some OTHER run left in the fleet channel must not end it; only a
+    /// terminal event of its own run may.
+    #[test]
+    fn a_resumed_job_ignores_another_runs_terminal_state() {
+        use mur_common::channel::{ChannelActor, ChannelState};
+        let home = tempfile::tempdir().unwrap();
+        let h = home.path();
+        crate::cmd::fleet::roster::touch_agents_for_test(h, &["pm", "mur"]);
+        crate::cmd::fleet::create::cmd_fleet_create(
+            h,
+            "dev",
+            vec!["pm".into()],
+            None,
+            Some("g".into()),
+            None,
+        )
+        .unwrap();
+        let svc = mur_channel::ChannelService::open(h).unwrap();
+        let end = |state, run: &str| {
+            svc.transition("fleet-dev", state, ChannelActor::System, Some(run))
+                .unwrap();
+        };
+        // An earlier run finished; then this run's iteration was paused and resumed.
+        end(ChannelState::Working, "earlier");
+        end(ChannelState::Completed, "earlier");
+        let now = chrono::Utc::now().to_rfc3339();
+        let mut resumed = running_job("resumed", &now);
+        resumed.run_id = Some("r1-0".into());
+        save_job(h, "dev", &resumed).unwrap();
+        let status = |h: &Path| {
+            list_jobs(h, "dev")
+                .unwrap()
+                .into_iter()
+                .find(|j| j.id == "resumed")
+                .unwrap()
+                .status
+        };
+        assert_eq!(
+            status(h),
+            JobStatus::Running,
+            "another run's `completed` must not end a resumed job"
+        );
+        // Negative control: its own run's terminal state is still adopted.
+        end(ChannelState::Working, "r1-0");
+        end(ChannelState::Canceled, "r1-0");
+        assert_eq!(status(h), JobStatus::Canceled);
     }
 
     #[test]
