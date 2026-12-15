@@ -68,10 +68,18 @@ impl<'de> Deserialize<'de> for FileContent {
             name: Option<String>,
             #[serde(rename = "mimeType", default)]
             mime_type: Option<String>,
-            #[serde(default)]
-            bytes: Option<String>,
-            #[serde(default)]
-            uri: Option<String>,
+            // Outer `Option` = key present; inner = value. A plain
+            // `Option<String>` reads an explicit `null` as absent, which
+            // would let `{"bytes":"..","uri":null}` slip past the
+            // exactly-one check and silently drop `uri`.
+            #[serde(default, deserialize_with = "present")]
+            bytes: Option<Option<String>>,
+            #[serde(default, deserialize_with = "present")]
+            uri: Option<Option<String>>,
+        }
+
+        fn present<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Option<String>>, D::Error> {
+            Option::<String>::deserialize(d).map(Some)
         }
 
         let Raw {
@@ -80,7 +88,14 @@ impl<'de> Deserialize<'de> for FileContent {
             bytes,
             uri,
         } = Raw::deserialize(deserializer)?;
-        match (bytes, uri) {
+        for (key, value) in [("bytes", &bytes), ("uri", &uri)] {
+            if matches!(value, Some(None)) {
+                return Err(D::Error::custom(format!(
+                    "file part has `{key}: null`; omit the key instead"
+                )));
+            }
+        }
+        match (bytes.flatten(), uri.flatten()) {
             (Some(bytes), None) => Ok(FileContent::Bytes(FileWithBytes {
                 name,
                 mime_type,
@@ -357,6 +372,31 @@ mod tests {
         let wire = r#"{"kind":"file","file":{"bytes":"aGk=","uri":"https://e.x/f"}}"#;
         let err = serde_json::from_str::<MessagePart>(wire).unwrap_err();
         assert!(err.to_string().contains("both"), "{err}");
+    }
+
+    /// An explicit `null` is not "absent": it must not let a file part
+    /// carry both keys and silently lose one of them.
+    #[test]
+    fn file_part_with_null_bytes_or_uri_is_rejected() {
+        for wire in [
+            r#"{"kind":"file","file":{"bytes":"aGk=","uri":null}}"#,
+            r#"{"kind":"file","file":{"bytes":null,"uri":"https://e.x/f"}}"#,
+            r#"{"kind":"file","file":{"bytes":null}}"#,
+        ] {
+            let err = serde_json::from_str::<MessagePart>(wire).unwrap_err();
+            assert!(err.to_string().contains("null"), "{wire}: {err}");
+        }
+    }
+
+    /// A non-string `bytes`/`uri` is a type error, not a fallback.
+    #[test]
+    fn file_part_with_non_string_content_is_rejected() {
+        for wire in [
+            r#"{"kind":"file","file":{"bytes":42}}"#,
+            r#"{"kind":"file","file":{"uri":["https://e.x/f"]}}"#,
+        ] {
+            assert!(serde_json::from_str::<MessagePart>(wire).is_err(), "{wire}");
+        }
     }
 
     /// Part-level metadata from a peer survives a round trip, and is
