@@ -92,6 +92,9 @@ async fn spawn_detaches_the_child_from_the_terminal() {
     // The whole group, as the quit path does: `kill()` would orphan `sleep`.
     signal_group(pid, SIGKILL_NUM);
     let _ = child.wait().await;
+    // Reaped here, not by `run`'s waiter: release it the way the waiter would
+    // so a recycled pid is not left owned for parallel tests (#2851).
+    release_pid(pid);
     assert_eq!(sid, pid as libc::pid_t, "session leader");
     assert_eq!(pgid, pid as libc::pid_t, "group leader");
 }
@@ -582,5 +585,8 @@ async fn signal_group_still_kills_an_owned_group() {
         .await
         .expect("child dies")
         .expect("wait");
+    // Reaped here, not by `run`'s waiter (#2851).
+    release_pid(pid);
     assert!(!status.success());
+    assert!(!owns_pid(pid), "pid still owned after the child was reaped");
 }
