@@ -28,3 +28,17 @@ export function knobFor(reason: string): "deadline" | "stuck" | "cost_usd" | nul
       return null;
   }
 }
+
+/** Whether a row offers Cancel: the statuses `mur fleet cancel` acts on.
+ *  Terminal jobs are refused by the core, so no button. */
+export function cancelable(status: JobRow["status"]): boolean {
+  return status === "queued" || status === "running";
+}
+
+/** The confirm prompt for a cancel: a running job loses work in flight,
+ *  a queued one only its place in line. */
+export function cancelConfirmKey(
+  status: JobRow["status"],
+): "fleet.confirmCancelJob" | "fleet.confirmCancelRunningJob" {
+  return status === "running" ? "fleet.confirmCancelRunningJob" : "fleet.confirmCancelJob";
+}

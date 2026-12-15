@@ -466,13 +466,19 @@ pub fn fleet_send(name: String, text: String) -> Result<String, String> {
     Ok(job.id)
 }
 
-/// Cancel a queued job. The UI only offers it on queued rows — see
-/// `cancel::cmd_fleet_cancel`.
+/// Cancel a queued or running job; returns the operator message. The same
+/// core entry murmur uses, so the Hub adds no admission rules of its own. A
+/// running job waits for the loop to close it (up to the core's bound), so
+/// this runs off the async workers. The UI has already confirmed.
 #[tauri::command]
-pub fn fleet_cancel_job(name: String, id: String) -> Result<(), String> {
+pub async fn fleet_cancel_job(name: String, id: String) -> Result<String, String> {
     let home = mur_home_path();
-    // yes: true — Hub already confirmed user via JS confirm()
-    cancel::cmd_fleet_cancel(&home, &name, &id, true).map_err(|e| e.to_string())
+    tokio::task::spawn_blocking(move || {
+        cancel::cancel_job(&home, &name, &id, &mut |_| {}).map(|report| report.message(&name))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]

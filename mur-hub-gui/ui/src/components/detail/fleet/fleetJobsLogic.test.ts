@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { statusLabel, knobFor } from "./fleetJobsLogic";
+import { statusLabel, knobFor, cancelable, cancelConfirmKey } from "./fleetJobsLogic";
 import type { JobRow } from "../../fleet/types";
 
 const t = (k: string) => k;
@@ -33,5 +33,22 @@ describe("knobFor", () => {
     expect(knobFor("budget")).toBe("cost_usd");
     expect(knobFor("converged")).toBeNull();
     expect(knobFor("max-iterations")).toBeNull();
+  });
+});
+
+describe("cancelable", () => {
+  it("offers cancel on queued and running jobs only", () => {
+    expect(cancelable("queued")).toBe(true);
+    expect(cancelable("running")).toBe(true);
+    for (const s of ["done", "failed", "canceled"] as const) {
+      expect(cancelable(s)).toBe(false);
+    }
+  });
+});
+
+describe("cancelConfirmKey", () => {
+  it("warns about in-flight work only for a running job", () => {
+    expect(cancelConfirmKey("running")).toBe("fleet.confirmCancelRunningJob");
+    expect(cancelConfirmKey("queued")).toBe("fleet.confirmCancelJob");
   });
 });

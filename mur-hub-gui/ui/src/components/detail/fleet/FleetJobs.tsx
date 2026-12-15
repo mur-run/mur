@@ -4,7 +4,7 @@ import { confirm } from "@tauri-apps/plugin-dialog";
 import type { FleetDetail as Detail, JobRow } from "../../fleet/types";
 import { useT } from "../../../i18n";
 import { showToast, useFleetCall } from "./fleetActions";
-import { statusLabel } from "./fleetJobsLogic";
+import { cancelable, cancelConfirmKey, statusLabel } from "./fleetJobsLogic";
 
 export interface FleetJobsProps {
   detail: Detail;
@@ -26,13 +26,19 @@ export function FleetJobs({ detail, jobs, onRefresh }: FleetJobsProps) {
   const [showAll, setShowAll] = useState(false);
   const [allJobs, setAllJobs] = useState<JobRow[]>([]);
 
-  async function handleCancelJob(job: { id: string; text: string }) {
-    const msg = t("fleet.confirmCancelJob").replace("{job}", job.text.split("\n")[0].slice(0, 60));
+  async function handleCancelJob(job: JobRow) {
+    const msg = t(cancelConfirmKey(job.status)).replace(
+      "{job}",
+      job.text.split("\n")[0].slice(0, 60),
+    );
     const ok = await confirm(msg, { title: t("fleet.cancelJob"), kind: "warning" });
     if (!ok) return;
     setBusy("fleet_cancel_job");
     try {
-      await invoke("fleet_cancel_job", { name: detail.name, id: job.id });
+      // A running job waits for the loop to close it; the message says
+      // whether it was canceled, finished first, or is still winding down.
+      const report = await invoke<string>("fleet_cancel_job", { name: detail.name, id: job.id });
+      showToast(report, 4000);
       onRefresh();
     } catch (err) {
       showToast(String(err), 4000);
@@ -77,7 +83,7 @@ export function FleetJobs({ detail, jobs, onRefresh }: FleetJobsProps) {
             <span className={jobStatusClass(job.status)}>{statusLabel(job, t)}</span>
             <span className="fleet-job__text">{job.text}</span>
             <span className="fleet-job__ts">{job.created_at.slice(0, 10)}</span>
-            {job.status === "queued" && (
+            {cancelable(job.status) && (
               <button
                 className="fleet-job__cancel"
                 title={t("fleet.cancelJob")}
