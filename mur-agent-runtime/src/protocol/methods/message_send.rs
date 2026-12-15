@@ -319,6 +319,15 @@ impl MessageSendHandler {
         // this runtime cannot offer ends the task before any model call.
         let missing = self.runner.missing_tools(&declared_needs(&p));
         if let Some(msg) = preflight_missing(self.runner.agent_name(), &missing) {
+            // A v1 stream opens with the task even when it never starts
+            // (spec 3.5.2); the dispatcher's terminal `statusUpdate` follows.
+            if let Some(v) = &v1
+                && let Some(n) = ctx.notifier.clone().or_else(|| self.notifier.clone())
+            {
+                let _ = n
+                    .send(v.opening_as(&mur_common::a2a::TaskState::Failed))
+                    .await;
+            }
             return Ok(failed_task_before_start(
                 spec.task_id.clone(),
                 spec.input,

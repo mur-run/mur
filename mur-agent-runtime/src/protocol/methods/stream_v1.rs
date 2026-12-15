@@ -66,10 +66,16 @@ impl V1Stream {
 
     /// The opening event: the task, `WORKING`.
     pub(crate) fn opening(&self) -> Value {
+        self.opening_as(&mur_common::a2a::TaskState::Working)
+    }
+
+    /// The opening event in a given state — `FAILED` for a task the
+    /// dispatch preflight refused before it started.
+    pub(crate) fn opening_as(&self, state: &mur_common::a2a::TaskState) -> Value {
         self.frame(json!({ "task": {
             "id": self.task_id,
             "contextId": self.context_id,
-            "status": { "state": "TASK_STATE_WORKING", "timestamp": now() },
+            "status": { "state": v1_state_name(state), "timestamp": now() },
         }}))
     }
 

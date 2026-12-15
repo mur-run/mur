@@ -128,6 +128,29 @@ async fn a_v1_stream_opens_with_the_task_appends_artifacts_and_ends_with_status(
 }
 
 #[tokio::test]
+async fn a_preflight_failure_still_opens_the_stream_with_the_task() {
+    let (tx, mut rx) = mpsc::channel(64);
+    let mut p = params();
+    p["needs"] = json!(["write_file"]);
+    let last = handler()
+        .handle(Some(p), &v1_ctx(Some(tx)))
+        .await
+        .expect("a terminal event, not an RPC error");
+    let frames = drain(&mut rx);
+
+    assert_eq!(frames.len(), 1, "only the opening task: {frames:?}");
+    assert_eq!(frames[0]["id"], json!(7), "{frames:?}");
+    let task = &frames[0]["result"]["task"];
+    assert_eq!(task["id"], "t-stream");
+    assert_eq!(task["status"]["state"], "TASK_STATE_FAILED");
+    assert_eq!(last["statusUpdate"]["taskId"], "t-stream", "{last}");
+    assert_eq!(
+        last["statusUpdate"]["status"]["state"], "TASK_STATE_FAILED",
+        "{last}"
+    );
+}
+
+#[tokio::test]
 async fn a_legacy_caller_is_refused_and_no_turn_runs() {
     let (tx, mut rx) = mpsc::channel(8);
     let ctx = RequestContext {
