@@ -167,12 +167,17 @@ impl SendStreamingMessageHandler {
     }
 
     /// The terminal event: the task's end state, with its spend under
-    /// `metadata.usage` once known.
-    fn terminal(&self, task: &Task) -> Value {
+    /// `metadata.usage` once known. `context_id` is the caller's
+    /// `context.task_id`: a task the preflight refused never reaches the
+    /// registry, and its last frame must name the context its first did.
+    fn terminal(&self, task: &Task, context_id: Option<&str>) -> Value {
         let runner = self.inner.runner();
         let (state, context_id) = match runner.get_record(&task.id) {
             Some(r) => (v1_state_name(&r.state), r.context_id),
-            None => (v1_state_name(&task.state), task.id.clone()),
+            None => (
+                v1_state_name(&task.state),
+                context_id.unwrap_or(&task.id).to_string(),
+            ),
         };
         let mut update = json!({
             "taskId": task.id,
@@ -209,8 +214,12 @@ impl MethodHandler for SendStreamingMessageHandler {
         let mut p = params.ok_or_else(|| HandlerError::InvalidParams("missing params".into()))?;
         normalize_message(&mut p);
         let request_id = ctx.request_id.clone().unwrap_or(Value::Null);
+        let context_id = p
+            .pointer("/context/task_id")
+            .and_then(Value::as_str)
+            .map(str::to_string);
         let task = self.inner.run_turn(p, ctx, Some(request_id)).await?;
-        Ok(self.terminal(&task))
+        Ok(self.terminal(&task, context_id.as_deref()))
     }
 }
 

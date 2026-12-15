@@ -132,6 +132,7 @@ async fn a_preflight_failure_still_opens_the_stream_with_the_task() {
     let (tx, mut rx) = mpsc::channel(64);
     let mut p = params();
     p["needs"] = json!(["write_file"]);
+    p["context"] = json!({ "task_id": "ctx-thread" });
     let last = handler()
         .handle(Some(p), &v1_ctx(Some(tx)))
         .await
@@ -143,7 +144,12 @@ async fn a_preflight_failure_still_opens_the_stream_with_the_task() {
     let task = &frames[0]["result"]["task"];
     assert_eq!(task["id"], "t-stream");
     assert_eq!(task["status"]["state"], "TASK_STATE_FAILED");
+    assert_eq!(task["contextId"], "ctx-thread", "{task}");
     assert_eq!(last["statusUpdate"]["taskId"], "t-stream", "{last}");
+    assert_eq!(
+        last["statusUpdate"]["contextId"], task["contextId"],
+        "first and last frame must name one context: {last}"
+    );
     assert_eq!(
         last["statusUpdate"]["status"]["state"], "TASK_STATE_FAILED",
         "{last}"
@@ -313,4 +319,26 @@ async fn an_approval_wait_streams_input_required_then_working_in_order() {
     let reg = runner.registry_for_tests();
     reg.transition("t-stream", mur_common::a2a::TaskState::Working);
     assert!(reg.park("t-stream").is_none(), "unwatched after the turn");
+}
+
+#[tokio::test]
+async fn a_message_send_preflight_failure_sends_no_frame() {
+    let (tx, mut rx) = mpsc::channel(64);
+    let mut p = params();
+    p["needs"] = json!(["write_file"]);
+    normalize_message(&mut p);
+    let ctx = RequestContext {
+        notifier: Some(tx),
+        ..RequestContext::owner()
+    };
+    let task = MessageSendHandler::new(Arc::new(TaskRunner::with_llm(Arc::new(Chunky))))
+        .handle(Some(p), &ctx)
+        .await
+        .expect("a failed task, not an RPC error");
+    assert_eq!(task["state"], json!("failed"), "{task}");
+    let frames = drain(&mut rx);
+    assert!(
+        frames.iter().all(|f| f.get("result").is_none()),
+        "message/send must not emit a v1 stream frame: {frames:?}"
+    );
 }
