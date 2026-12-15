@@ -1,5 +1,5 @@
 //! A2A v0.3 protocol envelope types.
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Message {
@@ -22,12 +22,17 @@ pub enum MessagePart {
     /// either inlined as base64 `bytes` or referenced by `uri`.
     File {
         file: FileContent,
+        /// Optional part-level metadata (v0.3 `Part.metadata`). Carried
+        /// verbatim so a peer's metadata survives a round trip.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metadata: Option<serde_json::Value>,
     },
 }
 
 /// Body of a [`MessagePart::File`]. Exactly one of `bytes` / `uri` is on the
-/// wire; serde picks the variant by which key is present.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// wire. Deserialization rejects an object carrying both or neither, rather
+/// than silently picking one and dropping the other.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
 pub enum FileContent {
     Bytes(FileWithBytes),
@@ -53,6 +58,49 @@ pub struct FileWithUri {
     pub uri: String,
 }
 
+impl<'de> Deserialize<'de> for FileContent {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error as _;
+
+        #[derive(Deserialize)]
+        struct Raw {
+            #[serde(default)]
+            name: Option<String>,
+            #[serde(rename = "mimeType", default)]
+            mime_type: Option<String>,
+            #[serde(default)]
+            bytes: Option<String>,
+            #[serde(default)]
+            uri: Option<String>,
+        }
+
+        let Raw {
+            name,
+            mime_type,
+            bytes,
+            uri,
+        } = Raw::deserialize(deserializer)?;
+        match (bytes, uri) {
+            (Some(bytes), None) => Ok(FileContent::Bytes(FileWithBytes {
+                name,
+                mime_type,
+                bytes,
+            })),
+            (None, Some(uri)) => Ok(FileContent::Uri(FileWithUri {
+                name,
+                mime_type,
+                uri,
+            })),
+            (Some(_), Some(_)) => Err(D::Error::custom(
+                "file part has both `bytes` and `uri`; A2A v0.3 allows exactly one",
+            )),
+            (None, None) => Err(D::Error::custom(
+                "file part has neither `bytes` nor `uri`; A2A v0.3 requires exactly one",
+            )),
+        }
+    }
+}
+
 impl MessagePart {
     /// Inline file part; `content` is base64-encoded here.
     pub fn file_bytes(name: Option<String>, mime_type: Option<String>, content: &[u8]) -> Self {
@@ -63,12 +111,18 @@ impl MessagePart {
                 mime_type,
                 bytes: base64::engine::general_purpose::STANDARD.encode(content),
             }),
+            metadata: None,
         }
     }
 }
 
 impl FileWithBytes {
     /// Decoded size without decoding, from the base64 length and padding.
+    ///
+    /// Only exact for well-formed, padded base64. It does not validate:
+    /// malformed input (e.g. `"a"`) yields a meaningless size. Use it as a
+    /// cheap pre-check for size limits, and still call [`Self::decode`] to
+    /// validate before trusting the content.
     pub fn decoded_len(&self) -> usize {
         let b = self.bytes.as_bytes();
         let pad = b.iter().rev().take_while(|&&c| c == b'=').count().min(2);
@@ -257,6 +311,7 @@ mod tests {
         let back: MessagePart = serde_json::from_str(wire).unwrap();
         let MessagePart::File {
             file: FileContent::Bytes(f),
+            ..
         } = back
         else {
             panic!("expected bytes file part");
@@ -276,6 +331,7 @@ mod tests {
                     mime_type,
                     uri,
                 }),
+            ..
         } = &part
         else {
             panic!("expected uri file part");
@@ -294,12 +350,88 @@ mod tests {
         assert!(serde_json::from_str::<MessagePart>(wire).is_err());
     }
 
+    /// Both `bytes` and `uri` is ambiguous: reject it instead of silently
+    /// keeping one and dropping the other.
+    #[test]
+    fn file_part_with_bytes_and_uri_is_rejected() {
+        let wire = r#"{"kind":"file","file":{"bytes":"aGk=","uri":"https://e.x/f"}}"#;
+        let err = serde_json::from_str::<MessagePart>(wire).unwrap_err();
+        assert!(err.to_string().contains("both"), "{err}");
+    }
+
+    /// Part-level metadata from a peer survives a round trip, and is
+    /// omitted from the wire when absent.
+    #[test]
+    fn file_part_metadata_round_trips() {
+        let wire =
+            r#"{"kind":"file","file":{"uri":"https://e.x/f"},"metadata":{"origin":"peer","n":2}}"#;
+        let part: MessagePart = serde_json::from_str(wire).unwrap();
+        let MessagePart::File { metadata, .. } = &part else {
+            panic!("expected file part");
+        };
+        assert_eq!(
+            metadata.as_ref(),
+            Some(&serde_json::json!({"origin": "peer", "n": 2}))
+        );
+        // Compare as values: serde_json does not preserve map key order.
+        assert_eq!(
+            serde_json::to_value(&part).unwrap(),
+            serde_json::from_str::<serde_json::Value>(wire).unwrap()
+        );
+
+        let bare = MessagePart::file_bytes(None, None, b"x");
+        assert!(!serde_json::to_string(&bare).unwrap().contains("metadata"));
+    }
+
+    /// `decoded_len` does not validate; `decode` is what rejects bad input.
+    #[test]
+    fn malformed_base64_is_caught_by_decode() {
+        for bad in ["a", "!!!!", "aGVsbG8"] {
+            let f = super::FileWithBytes {
+                name: None,
+                mime_type: None,
+                bytes: bad.into(),
+            };
+            let _ = f.decoded_len(); // must not panic
+            assert!(f.decode().is_err(), "{bad:?} should fail to decode");
+        }
+    }
+
+    #[test]
+    fn text_part_wire_format_unchanged() {
+        let wire = r#"{"kind":"text","text":"hi"}"#;
+        let part: MessagePart = serde_json::from_str(wire).unwrap();
+        assert!(matches!(&part, MessagePart::Text { text } if text == "hi"));
+        assert_eq!(serde_json::to_string(&part).unwrap(), wire);
+    }
+
+    #[test]
+    fn data_part_wire_format_unchanged() {
+        let wire = r#"{"kind":"data","mimeType":"application/json","data":{"a":1}}"#;
+        let part: MessagePart = serde_json::from_str(wire).unwrap();
+        assert!(
+            matches!(&part, MessagePart::Data { mime_type, .. } if mime_type == "application/json")
+        );
+        assert_eq!(serde_json::to_string(&part).unwrap(), wire);
+    }
+
+    #[test]
+    fn missing_or_unknown_kind_is_rejected() {
+        for wire in [r#"{"text":"hi"}"#, r#"{"kind":"video","text":"hi"}"#] {
+            assert!(
+                serde_json::from_str::<MessagePart>(wire).is_err(),
+                "{wire} should be rejected"
+            );
+        }
+    }
+
     #[test]
     fn decoded_len_matches_padding() {
         for n in 0..8usize {
             let content = vec![7u8; n];
             let MessagePart::File {
                 file: FileContent::Bytes(f),
+                ..
             } = MessagePart::file_bytes(None, None, &content)
             else {
                 unreachable!()
