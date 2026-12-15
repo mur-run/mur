@@ -8,15 +8,18 @@
 //! part becomes the v1 part it came from. Spec: all three non-text kinds
 //! migrate in one change.
 //!
-//! Folding rules (the legacy enum has two variants, so the non-text kinds
-//! travel as `Data` with the v1 fields in its JSON):
+//! Folding rules:
 //! - `raw` with an `image/*` media type becomes `Data{mimeType, data:{base64}}`,
 //!   the shape the runtime already renders as an image.
-//! - any other `raw` becomes `Data{mimeType, data:{raw, filename?}}`.
-//! - `url` becomes `Data{mimeType, data:{url, filename?}}`.
+//! - any other `raw` becomes `File{file:{bytes, mimeType?, name?}}`.
+//! - `url` becomes `File{file:{uri, mimeType?, name?}}`.
 //! - `data` becomes `Data{mimeType: mediaType or application/json, data}`.
 //!
-//! `mimeType` defaults to [`OCTET_STREAM`] when a raw or url part names none.
+//! A file part keeps `mediaType` absent when the v1 part names none (both
+//! specs make it optional), so the round trip gives back the same part. The
+//! v1 `metadata` object rides on the legacy `File` part's `metadata`.
+//! Outbound, `Data{raw|url}` (the pre-`File` folding) still reads as the v1
+//! part it stood for, with `mimeType` defaulting to [`OCTET_STREAM`].
 
 use serde_json::{Map, Value, json};
 
@@ -46,23 +49,60 @@ pub fn part_from_v1(part: &Value) -> Value {
         return json!({ "kind": "text", "text": text });
     }
     if let Some(raw) = p.get("raw") {
-        let mime = media.unwrap_or(OCTET_STREAM);
-        let data = if mime.starts_with("image/") {
-            with_name(Map::from_iter([("base64".to_string(), raw.clone())]))
-        } else {
-            with_name(Map::from_iter([("raw".to_string(), raw.clone())]))
-        };
-        return json!({ "kind": "data", "mimeType": mime, "data": data });
+        if let Some(mime) = media.filter(|m| m.starts_with("image/")) {
+            let data = with_name(Map::from_iter([("base64".to_string(), raw.clone())]));
+            return json!({ "kind": "data", "mimeType": mime, "data": data });
+        }
+        return file_from_v1(p, "bytes", raw);
     }
     if let Some(url) = p.get("url") {
-        let data = with_name(Map::from_iter([("url".to_string(), url.clone())]));
-        return json!({ "kind": "data", "mimeType": media.unwrap_or(OCTET_STREAM), "data": data });
+        return file_from_v1(p, "uri", url);
     }
     if let Some(data) = p.get("data") {
         return json!({ "kind": "data", "mimeType": media.unwrap_or(JSON_MEDIA_TYPE), "data": data });
     }
     // No content field: leave it for the deserializer to refuse by name.
     part.clone()
+}
+
+/// A v1 `raw` / `url` part as a legacy `File` part whose body holds the
+/// content under `key` (`bytes` / `uri`).
+fn file_from_v1(p: &Map<String, Value>, key: &str, content: &Value) -> Value {
+    let mut file = Map::from_iter([(key.to_string(), content.clone())]);
+    for (v1, legacy) in [("mediaType", "mimeType"), ("filename", "name")] {
+        if let Some(v) = p.get(v1) {
+            file.insert(legacy.into(), v.clone());
+        }
+    }
+    let mut out = json!({ "kind": "file", "file": file });
+    // Only an object: the legacy `File` part rejects any other metadata
+    // value, and one malformed field must not fail the whole message.
+    if let Some(m) = p.get("metadata").filter(|m| m.is_object()) {
+        out["metadata"] = m.clone();
+    }
+    out
+}
+
+/// A legacy `File` part as the v1 `raw` / `url` part it came from.
+fn file_to_v1(p: &Map<String, Value>) -> Value {
+    let Some(file) = p.get("file").and_then(Value::as_object) else {
+        return Value::Object(p.clone());
+    };
+    let mut out = Map::new();
+    for (legacy, v1) in [
+        ("bytes", "raw"),
+        ("uri", "url"),
+        ("mimeType", "mediaType"),
+        ("name", "filename"),
+    ] {
+        if let Some(v) = file.get(legacy) {
+            out.insert(v1.into(), v.clone());
+        }
+    }
+    if let Some(m) = p.get("metadata") {
+        out.insert("metadata".into(), m.clone());
+    }
+    Value::Object(out)
 }
 
 /// The v1 part a legacy part came from: the inverse of [`part_from_v1`].
@@ -95,6 +135,7 @@ pub fn part_to_v1(part: &Value) -> Value {
             }
             out
         }
+        Some("file") => file_to_v1(p),
         _ => part.clone(),
     }
 }
