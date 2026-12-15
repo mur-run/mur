@@ -343,16 +343,27 @@ async fn a_message_send_preflight_failure_sends_no_frame() {
     );
 }
 
-/// The context and state a stream ends with come from the stream, not from a
-/// registry record a refused request happens to share an id with.
+/// The context, state and usage a refused stream ends with are its own, not
+/// those of an earlier turn that ran under the same task id.
 #[tokio::test]
 async fn a_refused_request_reusing_a_held_task_id_ends_in_its_own_context_and_state() {
     let h = handler();
-    h.inner.runner().registry_for_tests().begin(
-        "t-stream",
-        Some("ctx-old"),
-        mur_common::a2a::TaskState::Completed,
+    let mut earlier = params();
+    earlier["context"] = json!({ "task_id": "ctx-old" });
+    let (tx, _rx) = mpsc::channel(64);
+    h.handle(Some(earlier), &v1_ctx(Some(tx)))
+        .await
+        .expect("the earlier turn runs");
+    let runner = h.inner.runner();
+    assert!(runner.get_usage("t-stream").is_some(), "earlier spend held");
+    assert_eq!(
+        runner
+            .get_record("t-stream")
+            .map(|r| r.context_id)
+            .as_deref(),
+        Some("ctx-old")
     );
+
     let (tx, mut rx) = mpsc::channel(64);
     let mut p = params();
     p["needs"] = json!(["write_file"]);
@@ -366,6 +377,10 @@ async fn a_refused_request_reusing_a_held_task_id_ends_in_its_own_context_and_st
     assert_eq!(first["contextId"], "ctx-new");
     assert_eq!(status["contextId"], "ctx-new", "{last}");
     assert_eq!(status["status"]["state"], "TASK_STATE_FAILED", "{last}");
+    assert!(
+        status.get("metadata").is_none(),
+        "no spend from the earlier turn: {last}"
+    );
 }
 
 /// Parks inside the model call until released, so a test can act mid-turn.
@@ -395,6 +410,12 @@ impl LlmClient for Gated {
     }
 }
 
+/// Upper bound on each wait in the eviction test, so a regression fails
+/// instead of hanging.
+const WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+/// More fillers than any registry cap this test should meet.
+const MAX_FILLERS: usize = 100_000;
+
 /// A long turn whose record is evicted and recreated under its own id still
 /// ends in the context it opened with.
 #[tokio::test]
@@ -411,7 +432,9 @@ async fn a_turn_whose_record_is_evicted_mid_turn_ends_in_its_opening_context() {
     p["context"] = json!({ "task_id": "ctx-thread" });
     let turn = tokio::spawn(async move { h.handle(Some(p), &v1_ctx(Some(tx))).await });
 
-    entered.notified().await;
+    tokio::time::timeout(WAIT, entered.notified())
+        .await
+        .expect("the turn reaches the model");
     assert_eq!(
         runner
             .get_record("t-stream")
@@ -422,6 +445,7 @@ async fn a_turn_whose_record_is_evicted_mid_turn_ends_in_its_opening_context() {
     let registry = runner.registry_for_tests();
     let mut n = 0;
     while runner.get_record("t-stream").is_some() {
+        assert!(n < MAX_FILLERS, "the record was never evicted");
         registry.begin(
             &format!("filler-{n}"),
             None,
@@ -431,7 +455,11 @@ async fn a_turn_whose_record_is_evicted_mid_turn_ends_in_its_opening_context() {
     }
     release.notify_one();
 
-    let last = turn.await.unwrap().expect("turn runs");
+    let last = tokio::time::timeout(WAIT, turn)
+        .await
+        .expect("the turn ends")
+        .unwrap()
+        .expect("turn runs");
     let first = &drain(&mut rx)[0]["result"]["task"];
     let status = &last["statusUpdate"];
     assert_eq!(first["contextId"], "ctx-thread");

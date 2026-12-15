@@ -176,19 +176,25 @@ impl SendStreamingMessageHandler {
     /// and a long turn's record can be evicted and recreated under its own id.
     ///
     /// For the same reason a task the preflight refused ends in its own
-    /// state; only a turn that ran reads the registry's.
+    /// state and usage: the runner's record and spend under that id belong
+    /// to an earlier turn. Only a turn that ran reads them.
     fn terminal(&self, task: &Task, context_id: &str) -> Value {
         let runner = self.inner.runner();
-        let state = match runner.get_record(&task.id) {
-            Some(r) if !refused_before_start(task) => v1_state_name(&r.state),
-            _ => v1_state_name(&task.state),
+        let ran = !refused_before_start(task);
+        let state = match runner.get_record(&task.id).filter(|_| ran) {
+            Some(r) => v1_state_name(&r.state),
+            None => v1_state_name(&task.state),
         };
+        let usage = ran
+            .then(|| runner.get_usage(&task.id))
+            .flatten()
+            .or_else(|| task.usage.clone());
         let mut update = json!({
             "taskId": task.id,
             "contextId": context_id,
             "status": { "state": state, "timestamp": now() },
         });
-        if let Some(usage) = runner.get_usage(&task.id).or_else(|| task.usage.clone()) {
+        if let Some(usage) = usage {
             update["metadata"] = json!({ "usage": usage });
         }
         json!({ "statusUpdate": update })
