@@ -291,6 +291,16 @@ fn a_halted_turns_spend_read_back_is_short_even_with_a_distant_deadline() {
 #[test]
 fn an_unknown_planning_spend_is_noted_in_the_fleets_channel() {
     let tmp = tempfile::tempdir().unwrap();
+    // The note is a System event, signed by the control plane; under
+    // MUR_CHANNEL_REQUIRE_SIG an unsigned one is refused (#2145).
+    let control_plane = tmp
+        .path()
+        .join("agents")
+        .join(mur_channel::verify::CONTROL_PLANE_AGENT);
+    std::fs::create_dir_all(&control_plane).unwrap();
+    mur_common::identity::AgentIdentity::generate()
+        .save(&control_plane)
+        .unwrap();
     let svc = mur_channel::ChannelService::open(tmp.path()).unwrap();
     let ch = svc
         .create_for_fleet(
