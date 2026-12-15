@@ -135,7 +135,8 @@ mur monitor add --file wait-for-ci.yaml        # validates, probes once, keeps w
 ```
 
 Every run has three limits (deadline, stuck time, cost in USD), and
-`mur fleet stop` is the kill switch.
+`mur fleet stop` is the kill switch. `mur fleet cancel` is the scalpel: it
+drops one job, queued or already running, and the loop moves on to the next.
 → [Fleets and automation](docs/guide/fleets-and-automation.md)
 
 ### 03:14 · Forgetting, on purpose.

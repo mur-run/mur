@@ -338,6 +338,7 @@ fn help_text() -> String {
         "            /pin <name> · /unpin <name> · /instruct-edit <name> <text>",
         "  review    /review --main <agent> --reviewer <agent> <task…> (main/reviewer loop in this pane) · /review resume <session> · /review (paused sessions)",
         "  research  /deep-research [question|status|stop|pause|resume|setup]  run the research fleet (/research)",
+        "  fleet     /cancel <fleet> <job-id>  cancel a queued or running fleet job (ids: `mur fleet jobs <fleet>`)",
         "  search    /search <query> [--all] [--limit N] [--lines N] [--send] · /search --expand <id>[,<id>] (full content for a hit)",
         "  more      /panel [tab] (Hub companion window) · /help · /quit (or /exit)",
         "  !cmd      run a local shell command; its output is sent to the agent as your message · Tab completes commands and paths",

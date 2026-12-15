@@ -103,6 +103,9 @@ pub enum SlashCmd {
     /// `/deep-research [ask <question>|<question>|status|stop|pause|resume|setup]` — research
     /// fleet control. Aliased as `/research`; bare text is the question.
     DeepResearch(Vec<String>),
+    /// `/cancel <fleet> <job-id>` — cancel a queued or running fleet job
+    /// (`mur fleet cancel`, no prompt: typing it is the confirmation).
+    Cancel(Vec<String>),
     /// `/search <query> [--all] [--limit N] [--send]` — search indexed project code.
     Search(Vec<String>),
     /// `/monitor` (or `/mon`) — list durable monitors (Task 13's `mur monitor
@@ -283,6 +286,7 @@ pub fn parse_slash(line: &str) -> Option<SlashCmd> {
         "skin" | "theme" => SlashCmd::Skin(words.next().map(str::to_string)),
         "panel" => SlashCmd::Panel(words.map(str::to_string).collect()),
         "browser" => SlashCmd::Browser(words.map(str::to_string).collect()),
+        "cancel" => SlashCmd::Cancel(words.map(str::to_string).collect()),
         "deep-research" | "research" => SlashCmd::DeepResearch(words.map(str::to_string).collect()),
         "search" => SlashCmd::Search(words.map(str::to_string).collect()),
         "monitor" | "mon" => SlashCmd::Monitor(words.map(str::to_string).collect()),

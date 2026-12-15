@@ -180,8 +180,6 @@ pub fn is_cancel_for(mur_home: &Path, name: &str, job_id: &str) -> bool {
 /// Ask the running loop to cancel `job_id`. Written through a uniquely named
 /// temp file and persisted, so a reader never sees half a sentinel and two
 /// concurrent requests never share a temp file. Idempotent.
-// Called by `mur fleet cancel` (wired in a later PR of the cancel series).
-#[allow(dead_code)]
 pub fn request_cancel(mur_home: &Path, name: &str, job_id: &str) -> Result<()> {
     use std::io::Write;
     anyhow::ensure!(
@@ -201,7 +199,6 @@ pub fn request_cancel(mur_home: &Path, name: &str, job_id: &str) -> Result<()> {
 /// Remove the cancel request for `job_id`, and only that one. `Ok(false)` when
 /// there was none: the CLI's "finished first" path and the loop may both clear
 /// it. Any other error is returned.
-// Called by the loop after the executor returns (wired in a later PR).
 pub fn clear_cancel(mur_home: &Path, name: &str, job_id: &str) -> Result<bool> {
     if !mur_common::paths::is_single_segment(job_id) {
         return Ok(false);
