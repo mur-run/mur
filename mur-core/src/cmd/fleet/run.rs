@@ -479,18 +479,20 @@ pub async fn cmd_fleet_run(
         let p = match super::plan::static_procedure(&routed_fleet, &routed_goal)? {
             Some(p) => p,
             None => {
+                let job_id = active_job.as_ref().map(|j| j.id.as_str());
+                let (stop, latch) = super::control::planning_signal(mur_home, name, job_id);
                 let turn = super::plan::plan_via_router_metered(
                     mur_home,
                     &routed_fleet,
                     &routed_goal,
                     &events,
-                    Some(&super::control::stop_signal(mur_home, name)),
+                    Some(&stop),
                 );
                 router_usage = turn.usage;
                 // #2502: a stop during planning ends the run here; it must
                 // not fall back to broadcasting the goal to every member.
                 if let Some(halt) = turn.halt {
-                    return super::plan_halt::end_one_shot(mur_home, name, halt, active_job);
+                    return super::cancel::end_planning(mur_home, name, halt, &latch, active_job);
                 }
                 turn.plan.unwrap_or_else(|| {
                     build_fleet_procedure(&routed_goal, &fleet.members, fleet.parallel.as_ref())
@@ -566,6 +568,14 @@ pub async fn cmd_fleet_run(
         }
     }
 
+    // Running-job cancel (§6): the cap is wrapped, not replaced.
+    let (halt, cancel_latch) = super::cancel::one_shot_halt(
+        mur_home,
+        name,
+        &run_id,
+        active_job.as_ref().map(|j| j.id.as_str()),
+        budget.as_ref(),
+    );
     let opts = crate::executor::dag::DagExecOptions {
         deadline_at: Some(std::time::Instant::now() + bounds.deadline),
         needs: fleet.needs.clone(),
@@ -594,9 +604,10 @@ pub async fn cmd_fleet_run(
         // #2036: `mur fleet stop` halts this run at the next step boundary
         // and cancels in-flight member turns — not only before it starts.
         stop: Some(super::control::stop_signal(mur_home, name)),
-        // #2083: so does reaching `cost_usd`. It halts through `halt`, not
-        // `stop`, so halted steps say the cap stopped them (#2130).
-        halt: budget.as_ref().map(|b| b.halt_signal()),
+        // #2083: so does reaching `cost_usd`, and `mur fleet cancel` for this
+        // run's job. Both halt through `halt`, not `stop`, so halted steps
+        // say what stopped them (#2130).
+        halt: Some(halt),
         on_step: budget.as_ref().map(|b| b.observer()),
         // Cap fan-out so N agents don't cascade past API rate limits.
         max_concurrency: Some(if exec_parallel {
@@ -621,6 +632,8 @@ pub async fn cmd_fleet_run(
     // the user ("done" while the channel said working→failed). We read the
     // channel state-change back and let it decide; `exec_result` only supplies
     // the error text and is the fallback when no StateChange was recorded.
+    // Stop outranks Cancel: a kill-switch engaged too keeps its own text.
+    let cancelled = cancel_latch.is_set() && !super::control::is_stopped(mur_home, name);
     if let Some(job) = active_job.as_mut() {
         job.run_id = Some(run_id.clone());
         job.finished_at = Some(chrono::Utc::now().to_rfc3339());
@@ -653,7 +666,7 @@ pub async fn cmd_fleet_run(
                 job.status = JobStatus::Canceled;
                 job.error = Some(match &exec_result {
                     Ok(o) if o.status == mur_common::pipeline::PipelineStatus::Stopped => {
-                        stop_text(budget.as_deref())
+                        super::cancel::stop_text(budget.as_deref(), cancelled)
                     }
                     _ => "run was canceled/rejected".to_string(),
                 });
@@ -666,10 +679,11 @@ pub async fn cmd_fleet_run(
             // every surface keeps showing that a human still owes it an
             // answer. Without this arm it would fall into the `Ok` case below
             // and be recorded as `done` — claiming work that never ran.
-            // No channel terminal recorded, but the kill-switch halted it.
+            // No channel terminal recorded, but the kill-switch, the cap or a
+            // cancel halted it.
             (_, Ok(out)) if out.status == mur_common::pipeline::PipelineStatus::Stopped => {
                 job.status = JobStatus::Canceled;
-                job.error = Some(stop_text(budget.as_deref()));
+                job.error = Some(super::cancel::stop_text(budget.as_deref(), cancelled));
             }
             (_, Ok(out)) if out.status == mur_common::pipeline::PipelineStatus::Skipped => {
                 job.status = JobStatus::Blocked;
@@ -688,6 +702,7 @@ pub async fn cmd_fleet_run(
             }
         }
         super::jobs::save_job(mur_home, name, job)?;
+        super::cancel::clear_saved(&cancel_latch, mur_home, name, job);
     }
     // ── Close the triage loop ──────────────────────────────────────────────
     // Recorded on BOTH exit paths, and before the `?` below, because the runs
@@ -775,14 +790,6 @@ pub async fn cmd_fleet_run(
         }
     }
     Ok(())
-}
-
-/// Who stopped a one-shot run: the cost cap (#2083) or the kill-switch.
-fn stop_text(budget: Option<&super::oneshot_budget::OneShotBudget>) -> String {
-    match budget.filter(|b| b.tripped()) {
-        Some(b) => b.stop_reason(),
-        None => "stopped by `mur fleet stop`".to_string(),
-    }
 }
 
 #[cfg(test)]

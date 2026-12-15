@@ -21,8 +21,9 @@ use crate::cmd::fleet::plan::PlanHalt;
 use mur_common::skill::manifest::Procedure;
 use std::ops::ControlFlow;
 
-/// The job's `error` text. Not the kill-switch's wording.
-pub(super) const CANCEL_JOB_ERROR: &str = "canceled by `mur fleet cancel`";
+/// The job's `error` text. Not the kill-switch's wording; the one-shot run
+/// uses the same constant.
+pub(super) use crate::cmd::fleet::cancel::CANCEL_JOB_ERROR;
 
 /// Did this iteration end because the operator cancelled its job?
 ///
@@ -143,10 +144,9 @@ pub(super) fn record_cancel(
     true
 }
 
-/// The job's `error` when the router refused the `tasks/cancel` a job cancel
-/// sent during planning: not a clean cancel, the turn may still be billing.
-pub(super) const PLANNING_CANCEL_REFUSED: &str = "canceled by `mur fleet cancel` while the router \
-     was planning, but the router refused the cancel; its planning turn may still be running";
+/// The job's `error` when the router refused a planning-time cancel; shared
+/// with the one-shot run.
+pub(super) use crate::cmd::fleet::cancel::PLANNING_CANCEL_REFUSED;
 
 /// How a planning turn that a job cancel ended leaves the iteration.
 pub(super) enum PlanningCancel {
