@@ -163,6 +163,7 @@ pub fn static_procedure(fleet: &Fleet, goal: &str) -> anyhow::Result<Option<Proc
                 delegate_to: Some(st.member.clone()),
                 id: Some(st.id.clone()),
                 depends_on: st.depends_on.clone(),
+                on_failure: st.on_failure.clone(),
                 ..Default::default()
             }
         })
@@ -445,6 +446,34 @@ mod tests {
         let f = proc_fleet("procedure:\n  - {id: a, member: ghost}\n");
         let err = static_procedure(&f, "g").unwrap_err().to_string();
         assert!(err.contains("ghost") && err.contains("council"), "{err}");
+    }
+
+    #[test]
+    fn static_procedure_threads_on_failure_and_defaults_to_abort() {
+        use mur_common::fleet::FailureAction;
+        let f = proc_fleet(
+            "procedure:\n  - {id: a, member: pm, on_failure: skip}\n  - {id: b, member: qa, depends_on: [a]}\n",
+        );
+        let p = static_procedure(&f, "g").unwrap().unwrap();
+        assert_eq!(p.steps[0].on_failure, FailureAction::Skip);
+        assert_eq!(p.steps[1].on_failure, FailureAction::Abort);
+        // The default is not written back out, so an untouched fleet.yaml
+        // round-trips byte-for-byte as before.
+        let yaml = serde_yaml::to_string(&f.procedure[1]).unwrap();
+        assert!(!yaml.contains("on_failure"), "{yaml}");
+        assert!(
+            serde_yaml::to_string(&f.procedure[0])
+                .unwrap()
+                .contains("on_failure: skip")
+        );
+    }
+
+    #[test]
+    fn static_procedure_rejects_unknown_on_failure() {
+        let r: Result<Fleet, _> = serde_yaml::from_str(
+            "name: council\nchannel_id: fleet-council\nmembers: [pm]\nprocedure:\n  - {id: a, member: pm, on_failure: ignore}\n",
+        );
+        assert!(r.is_err(), "a typo'd on_failure must not load as abort");
     }
 
     #[test]

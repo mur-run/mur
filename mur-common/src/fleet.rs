@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::deps::ProgramDep;
 use crate::parallel::ParallelConfig;
+pub use crate::skill::manifest::FailureAction;
 
 pub const CONCIERGE_AGENT: &str = "mur";
 
@@ -84,6 +85,18 @@ pub struct FleetStep {
     /// Upstream step ids. Their outputs are threaded in, in THIS order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub depends_on: Vec<String>,
+    /// What a failure of this step does to the run. `abort` (default) ends
+    /// the iteration `Failed`, as before; `skip` records the step failed and
+    /// lets independent branches and dependents run on — a dependent is told
+    /// the step failed rather than silently missing its output; `retry`
+    /// re-runs it once and aborts if that also fails. Same vocabulary as a
+    /// workflow step's `on_failure`.
+    #[serde(default, skip_serializing_if = "is_abort")]
+    pub on_failure: FailureAction,
+}
+
+fn is_abort(a: &FailureAction) -> bool {
+    *a == FailureAction::Abort
 }
 
 impl Fleet {

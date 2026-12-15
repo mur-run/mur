@@ -61,6 +61,18 @@ fn dep_output_excerpt(s: &str) -> String {
     format!("{}\n…[truncated]", &s[..end])
 }
 
+/// What a dependent sees in place of a step that failed under
+/// `on_failure: skip`. Leads with an unambiguous marker so a downstream
+/// summary cannot mistake the failure text for the step's result.
+fn skipped_failure_note(exit_code: i32, output: &str) -> String {
+    let marker = format!("[FAILED: exit {exit_code}; skipped by on_failure: skip]");
+    if output.trim().is_empty() {
+        marker
+    } else {
+        format!("{marker}\n{output}")
+    }
+}
+
 /// Thread completed dependency outputs into a delegated step's sub-goal.
 ///
 /// `depends_on` edges previously only sequenced execution — a delegated step
@@ -631,6 +643,9 @@ mod cancel_refused_retry_tests;
 #[cfg(test)]
 #[path = "dag/late_usage_tests.rs"]
 mod late_usage_tests;
+#[cfg(test)]
+#[path = "dag/on_failure_tests.rs"]
+mod on_failure_tests;
 #[cfg(test)]
 #[path = "dag/pause_halt_tests.rs"]
 mod pause_halt_tests;

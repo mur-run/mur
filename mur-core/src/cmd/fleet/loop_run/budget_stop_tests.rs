@@ -51,6 +51,7 @@ fn home(member_model: &str, router_model: &str) -> tempfile::TempDir {
             member: MEMBER.into(),
             task: String::new(),
             depends_on: vec![],
+            on_failure: Default::default(),
         }],
         rules: vec![],
         skills: vec![],
