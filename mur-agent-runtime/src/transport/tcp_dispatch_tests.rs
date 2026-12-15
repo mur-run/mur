@@ -142,9 +142,10 @@ async fn a_v1_stream_runs_over_noise() {
         let f = tokio::time::timeout(std::time::Duration::from_secs(10), recv_json(&mut conn))
             .await
             .expect("the stream ends");
-        if f.get("method").and_then(Value::as_str) == Some("turn/heartbeat") {
-            continue;
-        }
+        assert!(
+            f.get("method").is_none(),
+            "notification on a v1 stream: {f}"
+        );
         let state = f["result"]["statusUpdate"]["status"]["state"].clone();
         frames.push(f);
         if state.as_str().is_some_and(|s| s != "TASK_STATE_WORKING") {

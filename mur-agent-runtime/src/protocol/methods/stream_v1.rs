@@ -8,13 +8,15 @@
 //! state, after which the stream is closed.
 //!
 //! Only a caller that declares `a2a_version: "1.0"` may open one (decision
-//! A1). `message/delta` is never sent on a v1 stream; `turn/heartbeat` and
-//! the HITL frames are, as JSON-RPC notifications (no `id`), which a v1 client
-//! can tell apart from stream events by that alone.
+//! A1). A v1 stream carries no JSON-RPC notification at all: an official v1
+//! client fails the stream on one. `message/delta` and `turn/heartbeat` are
+//! not sent; the approval prompt is folded into a `statusUpdate` (see
+//! [`super::stream_v1_sink`]).
 //!
 //! When the task parks on an approval the stream carries a `statusUpdate`
-//! with `TASK_STATE_INPUT_REQUIRED` before the `tool/approval_needed` frame,
-//! and another with `TASK_STATE_WORKING` once the wait ends.
+//! with `TASK_STATE_INPUT_REQUIRED`, then another holding the prompt under
+//! `metadata["mur.notification"]`, and one with `TASK_STATE_WORKING` once
+//! the wait ends.
 
 use crate::llm::StreamDelta;
 use crate::protocol::a2a_server::{HandlerError, MethodHandler, RequestContext};
