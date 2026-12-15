@@ -383,8 +383,35 @@ impl MessageSendHandler {
                     let _ = notifier.send(v.opening()).await;
                 }
                 let mut v1_frames = v1.clone();
+                // A v1 stream also carries the approval park/resume states.
+                // Same task as the deltas, so the two never reorder.
+                let mut state_rx = v1
+                    .is_some()
+                    .then(|| self.runner.watch_task_state(&turn_task_id));
                 let forward = tokio::spawn(async move {
-                    while let Some(d) = delta_rx.recv().await {
+                    loop {
+                        // Deltas first: every delta queued before a park was
+                        // produced before it, so it must reach the wire first.
+                        // A closed delta channel ends the turn's forwarding.
+                        let d = tokio::select! {
+                            biased;
+                            d = delta_rx.recv() => d,
+                            Some((state, ack)) = async {
+                                match state_rx.as_mut() {
+                                    Some(rx) => rx.recv().await,
+                                    None => std::future::pending().await,
+                                }
+                            } => {
+                                if let Some(v) = &v1_frames
+                                    && notifier.send(v.status(&state)).await.is_err()
+                                {
+                                    break;
+                                }
+                                let _ = ack.send(());
+                                continue;
+                            }
+                        };
+                        let Some(d) = d else { break };
                         if let Some(v) = v1_frames.as_mut() {
                             if notifier.send(v.delta(&d)).await.is_err() {
                                 break;
@@ -419,6 +446,9 @@ impl MessageSendHandler {
                     for frame in v.closing() {
                         let _ = notifier_for_close.send(frame).await;
                     }
+                }
+                if v1.is_some() {
+                    self.runner.unwatch_task_state(&turn_task_id);
                 }
                 {
                     self.runner.unregister_client_notifier(&turn_task_id).await;

@@ -201,3 +201,93 @@ fn closing_marks_only_the_artifacts_that_were_opened() {
     assert_eq!(u["artifact"]["artifactId"], "t-reply");
     assert_eq!(u["lastChunk"], true);
 }
+
+/// Streams a chunk, parks the task on an approval mid-turn (as the guarded
+/// tool path does), resumes it, then streams another chunk.
+struct Parker(std::sync::OnceLock<std::sync::Weak<TaskRunner>>);
+
+#[async_trait]
+impl LlmClient for Parker {
+    async fn generate(&self, req: LlmRequest) -> Result<LlmResponse, LlmError> {
+        Chunky.generate(req).await
+    }
+
+    async fn generate_stream(
+        &self,
+        req: LlmRequest,
+        sink: mpsc::Sender<StreamDelta>,
+    ) -> Result<LlmResponse, LlmError> {
+        let chunk = |text: &str| StreamDelta {
+            text: text.into(),
+            thinking: false,
+        };
+        let _ = sink.send(chunk("before ")).await;
+        let runner = self.0.get().and_then(std::sync::Weak::upgrade).unwrap();
+        let reg = runner.registry_for_tests();
+        // The parker waits for the stream to carry each change, exactly as
+        // `ask_parked` does before the approval prompt goes out.
+        reg.park("t-stream")
+            .expect("a v1 stream watches")
+            .await
+            .unwrap();
+        reg.resume("t-stream")
+            .expect("still watched")
+            .await
+            .unwrap();
+        let _ = sink.send(chunk("after")).await;
+        self.generate(req).await
+    }
+
+    fn model_name(&self) -> &str {
+        "parker"
+    }
+}
+
+#[tokio::test]
+async fn an_approval_wait_streams_input_required_then_working_in_order() {
+    let llm = Arc::new(Parker(std::sync::OnceLock::new()));
+    let runner = Arc::new(TaskRunner::with_llm(llm.clone()));
+    llm.0.set(Arc::downgrade(&runner)).unwrap();
+    let h = SendStreamingMessageHandler::new(MessageSendHandler::new(runner.clone()));
+    let (tx, mut rx) = mpsc::channel(64);
+    let last = h
+        .handle(Some(params()), &v1_ctx(Some(tx)))
+        .await
+        .expect("turn runs");
+
+    // Reduce the stream to its event kinds, in wire order.
+    let seq: Vec<String> = drain(&mut rx)
+        .iter()
+        .map(|f| {
+            let r = &f["result"];
+            if let Some(s) = r["statusUpdate"]["status"]["state"].as_str() {
+                s.to_string()
+            } else if let Some(t) = r["artifactUpdate"]["artifact"]["parts"][0]["text"].as_str() {
+                format!("text:{t}")
+            } else if r["artifactUpdate"]["lastChunk"] == true {
+                "last".into()
+            } else {
+                "task".into()
+            }
+        })
+        .collect();
+    assert_eq!(
+        seq,
+        [
+            "task",
+            "text:before ",
+            "TASK_STATE_INPUT_REQUIRED",
+            "TASK_STATE_WORKING",
+            "text:after",
+            "last",
+        ],
+    );
+    assert_eq!(
+        last["statusUpdate"]["status"]["state"],
+        "TASK_STATE_COMPLETED"
+    );
+    // The watcher is gone once the turn ends: a later park tells no one.
+    let reg = runner.registry_for_tests();
+    reg.transition("t-stream", mur_common::a2a::TaskState::Working);
+    assert!(reg.park("t-stream").is_none(), "unwatched after the turn");
+}

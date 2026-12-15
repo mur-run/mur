@@ -11,6 +11,7 @@ use std::sync::Mutex;
 
 use chrono::{DateTime, Utc};
 use mur_common::a2a::TaskState;
+use tokio::sync::{mpsc, oneshot};
 
 use super::MAX_REGISTRY_ENTRIES;
 
@@ -28,7 +29,16 @@ pub struct TaskRecord {
 #[derive(Debug, Default)]
 pub(crate) struct TaskRegistry {
     inner: Mutex<Entries>,
+    /// Per-task listeners for the approval park/resume transitions (a v1
+    /// stream). Each event carries an ack the listener fires once it has
+    /// written the event, so the parker can wait for it.
+    watchers: Mutex<HashMap<String, StateWatch>>,
 }
+
+/// One park/resume event: the task's new state, and the ack to fire once
+/// the listener has written it.
+pub(crate) type StateEvent = (TaskState, oneshot::Sender<()>);
+type StateWatch = mpsc::UnboundedSender<StateEvent>;
 
 #[derive(Debug, Default)]
 struct Entries {
@@ -113,22 +123,61 @@ impl TaskRegistry {
 
     /// Move a `Working` task to `InputRequired` while it waits on a human.
     /// Any other state is left alone: only a running turn can park.
-    pub(crate) fn park(&self, id: &str) {
-        self.swap(id, TaskState::Working, TaskState::InputRequired);
+    ///
+    /// Returns the watcher's ack when one was told, so the caller can wait
+    /// until the change is on the wire before asking for the approval.
+    pub(crate) fn park(&self, id: &str) -> Option<oneshot::Receiver<()>> {
+        self.swap(id, TaskState::Working, TaskState::InputRequired)
     }
 
     /// Move an `InputRequired` task back to `Working` once the wait ends.
     /// A task that has since ended (cancelled, failed) keeps its end state.
-    pub(crate) fn resume(&self, id: &str) {
-        self.swap(id, TaskState::InputRequired, TaskState::Working);
+    pub(crate) fn resume(&self, id: &str) -> Option<oneshot::Receiver<()>> {
+        self.swap(id, TaskState::InputRequired, TaskState::Working)
     }
 
-    fn swap(&self, id: &str, from: TaskState, to: TaskState) {
-        let mut e = self.lock();
-        if let Some(rec) = e.by_id.get_mut(id).filter(|r| r.state == from) {
-            rec.state = to;
+    fn swap(&self, id: &str, from: TaskState, to: TaskState) -> Option<oneshot::Receiver<()>> {
+        {
+            let mut e = self.lock();
+            let rec = e.by_id.get_mut(id).filter(|r| r.state == from)?;
+            rec.state = to.clone();
             rec.updated_at = Utc::now();
         }
+        let watchers = self.watchers.lock().unwrap_or_else(|e| e.into_inner());
+        let watch = watchers.get(id)?;
+        let (ack_tx, ack_rx) = oneshot::channel();
+        watch.send((to, ack_tx)).ok()?;
+        Some(ack_rx)
+    }
+
+    /// Listen for `id`'s park/resume transitions. Replaces any earlier
+    /// listener for the same task.
+    pub(crate) fn watch(&self, id: &str) -> mpsc::UnboundedReceiver<StateEvent> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.watchers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id.to_string(), tx);
+        rx
+    }
+
+    pub(crate) fn unwatch(&self, id: &str) {
+        self.watchers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id);
+    }
+}
+
+impl super::TaskRunner {
+    /// Listen for `id`'s approval park/resume transitions (a v1 stream's
+    /// `INPUT_REQUIRED` status updates). Pair with [`Self::unwatch_task_state`].
+    pub(crate) fn watch_task_state(&self, id: &str) -> mpsc::UnboundedReceiver<StateEvent> {
+        self.registry.watch(id)
+    }
+
+    pub(crate) fn unwatch_task_state(&self, id: &str) {
+        self.registry.unwatch(id);
     }
 }
 
@@ -204,6 +253,28 @@ mod tests {
         assert_eq!(r.get("t1").unwrap().state, TaskState::Cancelled);
         r.park("unknown");
         assert!(r.get("unknown").is_none(), "park never creates a record");
+    }
+
+    #[tokio::test]
+    async fn a_watcher_hears_park_and_resume_and_nothing_else() {
+        let r = TaskRegistry::default();
+        r.begin("t1", None, TaskState::Working);
+        assert!(r.park("t1").is_none(), "no watcher, no ack");
+        r.resume("t1");
+        let mut rx = r.watch("t1");
+        let ack = r.park("t1").expect("watched park acks");
+        let (state, fire) = rx.recv().await.unwrap();
+        assert_eq!(state, TaskState::InputRequired);
+        fire.send(()).unwrap();
+        ack.await.expect("ack arrives");
+        r.resume("t1");
+        assert_eq!(rx.recv().await.unwrap().0, TaskState::Working);
+        r.transition("t1", TaskState::Cancelled);
+        assert!(r.resume("t1").is_none(), "an ended task emits nothing");
+        r.unwatch("t1");
+        r.begin("t1", None, TaskState::Working);
+        assert!(r.park("t1").is_none(), "unwatched");
+        assert!(rx.recv().await.is_none(), "the listener is closed");
     }
 
     #[test]

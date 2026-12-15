@@ -12,9 +12,9 @@
 //! the HITL frames are, as JSON-RPC notifications (no `id`), which a v1 client
 //! can tell apart from stream events by that alone.
 //!
-//! Not emitted yet: a `statusUpdate` when the task parks on an approval
-//! (`INPUT_REQUIRED`) and resumes. The state is visible through `GetTask` and
-//! `ListTasks`; the approval itself arrives as `tool/approval_needed`.
+//! When the task parks on an approval the stream carries a `statusUpdate`
+//! with `TASK_STATE_INPUT_REQUIRED` before the `tool/approval_needed` frame,
+//! and another with `TASK_STATE_WORKING` once the wait ends.
 
 use crate::llm::StreamDelta;
 use crate::protocol::a2a_server::{HandlerError, MethodHandler, RequestContext};
@@ -96,6 +96,15 @@ impl V1Stream {
             "artifact": artifact,
             "append": append,
             "lastChunk": false,
+        }}))
+    }
+
+    /// A mid-turn state change (approval park/resume) as a `statusUpdate`.
+    pub(crate) fn status(&self, state: &mur_common::a2a::TaskState) -> Value {
+        self.frame(json!({ "statusUpdate": {
+            "taskId": self.task_id,
+            "contextId": self.context_id,
+            "status": { "state": v1_state_name(state), "timestamp": now() },
         }}))
     }
 

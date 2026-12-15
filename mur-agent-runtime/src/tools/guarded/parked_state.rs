@@ -21,12 +21,15 @@ impl GuardedToolCall {
             return HashMap::new();
         }
         let registry = self.task_registry.as_deref();
-        if let Some(r) = registry {
-            r.park(task_id);
+        // Wait for a v1 stream to carry the change before the approval
+        // prompt goes out, so `INPUT_REQUIRED` precedes the ask on the wire.
+        // A listener that went away drops the ack, which ends the wait.
+        if let Some(ack) = registry.and_then(|r| r.park(task_id)) {
+            let _ = ack.await;
         }
         let out = gate.ask(ask).await;
-        if let Some(r) = registry {
-            r.resume(task_id);
+        if let Some(ack) = registry.and_then(|r| r.resume(task_id)) {
+            let _ = ack.await;
         }
         out
     }
