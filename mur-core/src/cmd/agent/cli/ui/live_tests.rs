@@ -7,7 +7,7 @@ use ratatui::backend::TestBackend;
 
 use super::{JOBS_ROW_MAX, LIVE_MAX_ROWS, cut_to_width, jobs_height, live_height};
 use crate::cmd::agent::cli::app::App;
-use crate::cmd::agent::cli::shell::{Detached, JobOrigin};
+use crate::cmd::agent::cli::shell::{Detached, JobOrigin, OwnedPid};
 use crate::cmd::agent::cli::ui::render;
 
 const W: u16 = 80;
@@ -29,7 +29,7 @@ fn add_job(app: &mut App, cmd: &str, started: Instant) -> u64 {
     let added = app.jobs.insert(
         Detached {
             gen_id,
-            pid: 0,
+            pid: OwnedPid::unowned(0),
             cancel,
         },
         cmd.into(),

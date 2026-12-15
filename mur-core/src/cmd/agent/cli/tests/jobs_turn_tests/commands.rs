@@ -66,7 +66,7 @@ async fn fg_refuses_while_a_foreground_command_runs() {
     let mut app = App::test_fixture_unpersisted();
     insert_job(&mut app, "make", "", None);
     let (c, _r) = tokio::sync::oneshot::channel();
-    app.shell.begin(0, c).unwrap();
+    app.shell.begin(shell::OwnedPid::unowned(0), c).unwrap();
     app.begin_shell("sleep 9");
     assert_eq!(
         jobs_cmd::foreground(&mut app, None).unwrap_err(),
@@ -164,7 +164,7 @@ async fn slash_bg_and_clear_leave_jobs_running() {
     let (tx, _rx) = mpsc::channel(16);
     let mut app = App::test_fixture_unpersisted();
     let (c, mut r) = tokio::sync::oneshot::channel();
-    app.shell.begin(0, c).unwrap();
+    app.shell.begin(shell::OwnedPid::unowned(0), c).unwrap();
     app.begin_shell("sleep 9");
     handle_slash(&mut app, SlashCmd::Bg, &tx).await;
     assert_eq!(app.jobs.len(), 1);

@@ -9,7 +9,7 @@ async fn detach_moves_the_running_command_into_a_job() {
     let (tx, _rx) = mpsc::channel(16);
     let mut app = App::test_fixture_unpersisted();
     let (c_tx, mut c_rx) = tokio::sync::oneshot::channel();
-    let gen_id = app.shell.begin(0, c_tx).unwrap();
+    let gen_id = app.shell.begin(shell::OwnedPid::unowned(0), c_tx).unwrap();
     app.begin_shell("cargo build");
     app.append_shell_output("Compiling a\n");
     let id = jobs_cmd::detach_foreground(&mut app).expect("detached");
@@ -37,7 +37,7 @@ async fn detach_with_nothing_running_says_so() {
 async fn argv_cards_cannot_be_detached() {
     let mut app = App::test_fixture_unpersisted();
     let (c_tx, _c) = tokio::sync::oneshot::channel();
-    app.shell.begin(0, c_tx).unwrap();
+    app.shell.begin(shell::OwnedPid::unowned(0), c_tx).unwrap();
     app.begin_shell_card("/deep-research x");
     assert!(jobs_cmd::detach_foreground(&mut app).is_err());
     assert!(app.shell.is_running(), "untouched");
@@ -172,7 +172,7 @@ async fn ctrl_b_detaches_only_while_a_bang_command_runs() {
     assert_eq!(app.input.cursor(), (0, 2), "idle: Ctrl+B stays cursor-back");
     assert!(app.jobs.is_empty());
     let (c, _r) = tokio::sync::oneshot::channel();
-    app.shell.begin(0, c).unwrap();
+    app.shell.begin(shell::OwnedPid::unowned(0), c).unwrap();
     app.begin_shell("sleep 9");
     handle_event(&mut app, ctrl('b'), &tx).await;
     assert_eq!(app.jobs.len(), 1);
@@ -191,7 +191,7 @@ async fn ctrl_c_never_reaches_background_jobs() {
         .insert(
             shell::Detached {
                 gen_id: g,
-                pid: 0,
+                pid: shell::OwnedPid::unowned(0),
                 cancel: jt,
             },
             "build".into(),
@@ -202,7 +202,7 @@ async fn ctrl_c_never_reaches_background_jobs() {
         )
         .unwrap();
     let (ft, _fr) = tokio::sync::oneshot::channel();
-    app.shell.begin(0, ft).unwrap();
+    app.shell.begin(shell::OwnedPid::unowned(0), ft).unwrap();
     app.begin_shell("sleep 9");
     handle_ctrl_c(&mut app, &tx); // stops the foreground
     app.streaming = true;
@@ -247,7 +247,7 @@ async fn busy_note_offers_ctrl_b() {
     let (tx, _rx) = mpsc::channel(16);
     let mut app = App::test_fixture_unpersisted();
     let (c, _r) = tokio::sync::oneshot::channel();
-    app.shell.begin(0, c).unwrap();
+    app.shell.begin(shell::OwnedPid::unowned(0), c).unwrap();
     app.begin_shell("sleep 9");
     app.set_input("!ls");
     submit(&mut app, &tx).await;
