@@ -359,6 +359,7 @@ fn running_job() -> Job {
         run_id: None,
         result: None,
         error: None,
+        spent_usd: None,
     }
 }
 

@@ -172,6 +172,7 @@ fn a_cancel_during_planning_cancels_the_job_and_clears_the_request() {
         PlanHalt::Stopped,
         &latch,
         Some(job.clone()),
+        0.0,
     )
     .unwrap();
     let j = saved(tmp.path(), &job.id);
@@ -192,7 +193,7 @@ fn a_refused_planning_cancel_fails_the_job_and_the_run() {
     let job = claimed_job(tmp.path());
     let latch = cancelled_planning(tmp.path(), &job);
     let halt = PlanHalt::CancelRefused(anyhow::anyhow!("refused"));
-    let err = end_planning(tmp.path(), "dev", halt, &latch, Some(job.clone())).unwrap_err();
+    let err = end_planning(tmp.path(), "dev", halt, &latch, Some(job.clone()), 0.0).unwrap_err();
     assert!(
         format!("{err:#}").contains(PLANNING_CANCEL_REFUSED),
         "{err:#}"
@@ -221,6 +222,7 @@ fn a_planning_stop_with_a_cancel_pending_stays_a_stop() {
         PlanHalt::Stopped,
         &latch,
         Some(job.clone()),
+        0.0,
     )
     .unwrap();
     let j = saved(tmp.path(), &job.id);
@@ -257,6 +259,7 @@ fn cancel_resolves_queued_or_running_on_an_unambiguous_prefix() {
         run_id: None,
         result: None,
         error: None,
+        spent_usd: None,
     };
     let jobs = vec![
         mk("019f0000-aaaa", JobStatus::Queued),
@@ -529,4 +532,43 @@ fn running_verdict_refuses_stopped_and_paused_and_allows_a_live_run() {
         "{orphan}"
     );
     running_verdict("dev", "j1", false, true, None).unwrap();
+}
+
+/// #2864: a run halted during planning returns before any run record or
+/// meter exists, so the planning turn's spend must still land on the job.
+#[test]
+fn a_planning_halt_records_the_router_spend_on_the_job() {
+    use super::super::plan::PlanHalt;
+    let tmp = tempfile::tempdir().unwrap();
+    let job = claimed_job(tmp.path());
+    let latch = cancelled_planning(tmp.path(), &job);
+    end_planning(
+        tmp.path(),
+        "dev",
+        PlanHalt::Stopped,
+        &latch,
+        Some(job.clone()),
+        0.25,
+    )
+    .unwrap();
+    assert_eq!(saved(tmp.path(), &job.id).spent_usd, Some(0.25));
+}
+
+/// A run that spent nothing leaves the job file without a spend field.
+#[test]
+fn a_free_planning_halt_leaves_the_spend_unset() {
+    use super::super::plan::PlanHalt;
+    let tmp = tempfile::tempdir().unwrap();
+    let job = claimed_job(tmp.path());
+    let latch = cancelled_planning(tmp.path(), &job);
+    end_planning(
+        tmp.path(),
+        "dev",
+        PlanHalt::Stopped,
+        &latch,
+        Some(job.clone()),
+        0.0,
+    )
+    .unwrap();
+    assert_eq!(saved(tmp.path(), &job.id).spent_usd, None);
 }

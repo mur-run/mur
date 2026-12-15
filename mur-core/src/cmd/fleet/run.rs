@@ -16,7 +16,7 @@ use crate::parallel::partition::{
 use crate::parallel::semantic::{SupportedLanguage, extract_units};
 use crate::parallel::track::{TrackSet, worktree};
 
-use super::store;
+use super::{cancel::end_planning, oneshot_budget::OneShotBudget, store};
 pub use crate::executor::delegation::cwd::RunCwd;
 use crate::executor::delegation::cwd::{discover_repo_root, routing_note};
 
@@ -497,7 +497,8 @@ pub async fn cmd_fleet_run(
                 // #2502: a stop during planning ends the run here; it must
                 // not fall back to broadcasting the goal to every member.
                 if let Some(halt) = turn.halt {
-                    return super::cancel::end_planning(mur_home, name, halt, &latch, active_job);
+                    let spent = OneShotBudget::router_spend(mur_home, &fleet, &router_usage);
+                    return end_planning(mur_home, name, halt, &latch, active_job, spent);
                 }
                 turn.plan.unwrap_or_else(|| {
                     build_fleet_procedure(&routed_goal, &fleet.members, fleet.parallel.as_ref())
@@ -524,14 +525,13 @@ pub async fn cmd_fleet_run(
     }
     // #2083: `cost_usd` binds a one-shot run too, on actual billable spend.
     // Armed whenever a positive cap is set, even on all-free primaries: a
-    // fallback can still route a turn to a metered model.
-    let budget = super::oneshot_budget::OneShotBudget::for_fleet(mur_home, &fleet, bounds.cost_usd);
+    // fallback can still route a turn to a metered model. Job spend: #2864.
+    let budget = OneShotBudget::for_fleet(mur_home, &fleet, bounds.cost_usd);
+    let meter = OneShotBudget::job_meter(mur_home, &fleet, budget.as_ref());
     // Bill the planning turn before any member step can start: if the router
     // alone reached the cap, the stop signal is already tripped and the DAG
     // halts at its first step boundary, ending `Stopped` like any other cap.
-    if let Some(b) = &budget {
-        b.record_router(&router_usage);
-    }
+    meter.record_router(&router_usage);
 
     // ── Pre-dispatch triage ────────────────────────────────────────────────
     // Ask whether this goal fits the budget it is about to be handed, BEFORE
@@ -610,7 +610,7 @@ pub async fn cmd_fleet_run(
         // run's job. Both halt through `halt`, not `stop`, so halted steps
         // say what stopped them (#2130).
         halt: Some(halt),
-        on_step: budget.as_ref().map(|b| b.observer()),
+        on_step: Some(meter.observer()),
         // Cap fan-out so N agents don't cascade past API rate limits.
         max_concurrency: Some(if exec_parallel {
             fanout_cap(proc.steps.len())
@@ -639,6 +639,7 @@ pub async fn cmd_fleet_run(
     if let Some(job) = active_job.as_mut() {
         job.run_id = Some(run_id.clone());
         job.finished_at = Some(chrono::Utc::now().to_rfc3339());
+        job.record_spend(meter.spent_usd());
 
         // Authoritative: last StateChange `to` from this run's events.
         let channel_terminal = svc

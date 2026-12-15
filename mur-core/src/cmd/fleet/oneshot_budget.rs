@@ -152,6 +152,22 @@ impl OneShotBudget {
         Self::new(f64::INFINITY, 0.0, router, agents, models).with_fallback(fallback)
     }
 
+    /// The meter a one-shot run's job spend is read from (#2864): the cap's
+    /// own guard when one is armed, so the job and the cap agree, else an
+    /// uncapped meter with the same pricing. Silent: with no cap its guessed
+    /// rates bind nothing, so they are not worth a warning.
+    pub fn job_meter(mur_home: &Path, fleet: &Fleet, budget: Option<&Arc<Self>>) -> Arc<Self> {
+        budget
+            .cloned()
+            .unwrap_or_else(|| Arc::new(Self::meter(mur_home, fleet).with_warnings(false)))
+    }
+
+    /// What `fleet`'s router turn `usage` cost, priced as [`Self::job_meter`]
+    /// prices it — for a run that ends before any meter is built (#2864).
+    pub fn router_spend(mur_home: &Path, fleet: &Fleet, usage: &TokenUsage) -> f64 {
+        Self::job_meter(mur_home, fleet, None).record_router(usage)
+    }
+
     /// A guard pricing an unpriced model at one flat `fallback_per_1k` rate
     /// for every token; [`Self::with_fallback`] sets separate rates.
     pub fn new(
