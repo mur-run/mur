@@ -263,8 +263,9 @@ pub type Verdict = std::result::Result<(chrono::DateTime<chrono::Utc>, HitlReque
 /// walk requests newest-first; the first router-signed one per id decides
 /// (answerable, or refused for its time). An unsigned one only records
 /// `NotRouterSigned`, which a later-found (older) signed request replaces.
-/// `only` restricts the fold to one id, so a single lookup parses no more
-/// than it must keep.
+/// `only` restricts the fold to one id and stops at the first router-signed
+/// request for it: nothing older can change a decided verdict, so a single
+/// lookup (`mur channel approve`) does not walk the rest of a long log.
 fn fold_verdicts(
     ctx: &AuthorityCtx,
     events: &[ChannelEvent],
@@ -302,6 +303,9 @@ fn fold_verdicts(
                 .map(|()| (e.ts, r)),
         };
         out.insert(id, verdict);
+        if only.is_some() {
+            break;
+        }
     }
     out
 }
