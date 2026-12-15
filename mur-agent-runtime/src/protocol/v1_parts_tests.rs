@@ -62,16 +62,88 @@ fn a_legacy_file_part_goes_out_in_the_v1_shape() {
     );
 }
 
-/// The pre-`File` folding (`Data{raw|url}`) still goes out as v1, with the
-/// octet-stream default when it names no media type.
+/// A `Data` part whose JSON happens to hold `url` / `raw` keys is still a
+/// v1 `data` part: nothing in it is dropped (review point 1).
 #[test]
-fn a_legacy_data_raw_part_still_goes_out_as_raw() {
-    let legacy =
-        json!({ "kind": "data", "mimeType": "application/pdf", "data": { "raw": "aGk=" } });
+fn data_with_url_or_raw_keys_goes_out_as_data() {
+    for data in [
+        json!({ "url": "https://x/y", "title": "Example" }),
+        json!({ "raw": "aGk=" }),
+        json!({ "base64": "aGk=", "caption": "c" }),
+    ] {
+        let legacy = json!({ "kind": "data", "mimeType": "image/png", "data": data });
+        assert_eq!(
+            part_to_v1(&legacy),
+            json!({ "data": data, "mediaType": "image/png" }),
+            "{legacy}"
+        );
+    }
+}
+
+/// An image `raw` part keeps its filename and metadata through the image
+/// `Data` shape (review point 2), and still renders as an image.
+#[test]
+fn an_image_part_keeps_filename_and_metadata() {
+    let v1 = json!({ "raw": "aGk=", "mediaType": "image/png", "filename": "a.png", "metadata": { "k": 1 } });
+    let legacy = part_from_v1(&v1);
+    assert_eq!(legacy["data"]["metadata"], json!({ "k": 1 }));
+    let parsed: MessagePart = serde_json::from_value(legacy).unwrap();
+    assert_eq!(part_to_v1(&serde_json::to_value(parsed).unwrap()), v1);
+}
+
+/// Two content fields, or none, are left for the deserializer to refuse
+/// instead of one being picked silently (review point 3).
+#[test]
+fn a_part_with_several_or_no_content_fields_is_refused() {
+    for v1 in [
+        json!({ "raw": "aGk=", "url": "https://x/y" }),
+        json!({ "text": "hi", "data": { "k": 1 } }),
+        json!({ "mediaType": "text/plain" }),
+    ] {
+        let legacy = part_from_v1(&v1);
+        assert_eq!(legacy, v1);
+        assert!(
+            serde_json::from_value::<MessagePart>(legacy).is_err(),
+            "{v1}"
+        );
+    }
+}
+
+/// Media types match without case and need a subtype (review point 4).
+#[test]
+fn image_detection_ignores_case_and_needs_a_subtype() {
+    let upper = part_from_v1(&json!({ "raw": "aGk=", "mediaType": "Image/PNG" }));
     assert_eq!(
-        part_to_v1(&legacy),
-        json!({ "raw": "aGk=", "mediaType": "application/pdf" })
+        upper,
+        json!({ "kind": "data", "mimeType": "image/png", "data": { "base64": "aGk=" } })
     );
+    let bare = part_from_v1(&json!({ "raw": "aGk=", "mediaType": "image/" }));
+    assert_eq!(bare["kind"], "file", "{bare}");
+    let parsed: MessagePart = serde_json::from_value(bare).unwrap();
+    assert!(matches!(parsed, MessagePart::File { .. }));
+}
+
+/// Optional fields of the wrong type are dropped, never fail the message
+/// (review point 5).
+#[test]
+fn wrongly_typed_optional_fields_are_dropped() {
+    for v1 in [
+        json!({ "raw": "AA==", "filename": 42 }),
+        json!({ "url": "https://x/y", "mediaType": ["a"] }),
+        json!({ "raw": "aGk=", "mediaType": "image/png", "filename": {}, "metadata": 1 }),
+    ] {
+        let legacy = part_from_v1(&v1);
+        serde_json::from_value::<MessagePart>(legacy.clone())
+            .unwrap_or_else(|e| panic!("refused {legacy}: {e}"));
+    }
+}
+
+/// A url part with a filename comes back with it.
+#[test]
+fn a_url_part_keeps_its_filename() {
+    let v1 = json!({ "url": "https://x/a.pdf", "filename": "a.pdf" });
+    let parsed: MessagePart = serde_json::from_value(part_from_v1(&v1)).unwrap();
+    assert_eq!(part_to_v1(&serde_json::to_value(parsed).unwrap()), v1);
 }
 
 /// Non-object v1 metadata is dropped, not carried into a `File` part the
