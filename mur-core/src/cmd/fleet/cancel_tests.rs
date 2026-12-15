@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::cmd::fleet::control;
+use crate::cmd::fleet::jobs::{enqueue_job, next_queued};
 use crate::cmd::fleet::oneshot_budget::{AgentBilling, BUDGET_STOP_REASON, OneShotBudget};
 use crate::executor::dag::{HaltReason, StepEvent, StepEventKind, TokenUsage};
 use std::collections::{BTreeMap, HashMap};
@@ -239,4 +240,63 @@ fn a_latch_that_never_fired_leaves_the_request_alone() {
     control::request_cancel(tmp.path(), "dev", &job.id).unwrap();
     clear_saved(&latch, tmp.path(), "dev", &job);
     assert!(control::canceled_path(tmp.path(), "dev", &job.id).exists());
+}
+
+// ── `mur fleet cancel` on queued jobs (moved from jobs.rs) ──
+
+#[test]
+fn cancel_only_queued_and_only_on_unambiguous_prefix() {
+    let mk = |id: &str, status| Job {
+        id: id.into(),
+        text: "t".into(),
+        source: "cli".into(),
+        status,
+        created_at: "now".into(),
+        started_at: None,
+        finished_at: None,
+        run_id: None,
+        result: None,
+        error: None,
+    };
+    let jobs = vec![
+        mk("019f0000-aaaa", JobStatus::Queued),
+        mk("019f0000-bbbb", JobStatus::Queued),
+        mk("abcd1234-cccc", JobStatus::Running),
+    ];
+    // unique prefix + queued → resolves
+    assert_eq!(
+        resolve_cancelable(&jobs, "019f0000-a").unwrap().id,
+        "019f0000-aaaa"
+    );
+    // shared prefix → refuse rather than cancel the wrong one
+    assert!(resolve_cancelable(&jobs, "019f").is_err());
+    // running is not cancelable here (the run owns it)
+    assert!(resolve_cancelable(&jobs, "abcd").is_err());
+    assert!(resolve_cancelable(&jobs, "nope").is_err());
+    assert!(resolve_cancelable(&jobs, "").is_err());
+}
+
+#[test]
+fn cancel_marks_job_terminal_so_next_queued_skips_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    crate::cmd::fleet::roster::touch_agents_for_test(home, &["pm", "mur"]);
+    crate::cmd::fleet::create::cmd_fleet_create(home, "dev", vec!["pm".into()], None, None, None)
+        .unwrap();
+    let a = enqueue_job(home, "dev", "first", "cli").unwrap();
+    let b = enqueue_job(home, "dev", "second", "cli").unwrap();
+
+    cmd_fleet_cancel(home, "dev", &a.id, true).unwrap();
+
+    let canceled = list_jobs(home, "dev")
+        .unwrap()
+        .into_iter()
+        .find(|j| j.id == a.id)
+        .unwrap();
+    assert_eq!(canceled.status, JobStatus::Canceled);
+    assert!(canceled.finished_at.is_some());
+    // the run picks up the next one, not the canceled one
+    assert_eq!(next_queued(home, "dev").unwrap().unwrap().id, b.id);
+    // already terminal → second cancel refused
+    assert!(cmd_fleet_cancel(home, "dev", &a.id, true).is_err());
 }
