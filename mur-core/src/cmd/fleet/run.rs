@@ -479,18 +479,20 @@ pub async fn cmd_fleet_run(
         let p = match super::plan::static_procedure(&routed_fleet, &routed_goal)? {
             Some(p) => p,
             None => {
+                let job_id = active_job.as_ref().map(|j| j.id.as_str());
+                let (stop, latch) = super::control::planning_signal(mur_home, name, job_id);
                 let turn = super::plan::plan_via_router_metered(
                     mur_home,
                     &routed_fleet,
                     &routed_goal,
                     &events,
-                    Some(&super::control::stop_signal(mur_home, name)),
+                    Some(&stop),
                 );
                 router_usage = turn.usage;
                 // #2502: a stop during planning ends the run here; it must
                 // not fall back to broadcasting the goal to every member.
                 if let Some(halt) = turn.halt {
-                    return super::plan_halt::end_one_shot(mur_home, name, halt, active_job);
+                    return super::cancel::end_planning(mur_home, name, halt, &latch, active_job);
                 }
                 turn.plan.unwrap_or_else(|| {
                     build_fleet_procedure(&routed_goal, &fleet.members, fleet.parallel.as_ref())
@@ -700,6 +702,7 @@ pub async fn cmd_fleet_run(
             }
         }
         super::jobs::save_job(mur_home, name, job)?;
+        super::cancel::clear_saved(&cancel_latch, mur_home, name, job);
     }
     // ── Close the triage loop ──────────────────────────────────────────────
     // Recorded on BOTH exit paths, and before the `?` below, because the runs

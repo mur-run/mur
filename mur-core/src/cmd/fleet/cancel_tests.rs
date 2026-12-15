@@ -134,3 +134,109 @@ fn the_kill_switch_outranks_a_cancel() {
     control::request_cancel(tmp.path(), "dev", "job-1").unwrap();
     assert_eq!(sig(), Some(HaltReason::Stop));
 }
+
+/// A queued job of fleet `dev`, claimed (`Running`) as the one-shot run does.
+fn claimed_job(home: &Path) -> mur_common::fleet::Job {
+    let mut job = super::super::jobs::enqueue_job(home, "dev", "t", "cli").unwrap();
+    job.status = mur_common::fleet::JobStatus::Running;
+    super::super::jobs::save_job(home, "dev", &job).unwrap();
+    job
+}
+
+fn saved(home: &Path, id: &str) -> mur_common::fleet::Job {
+    super::super::jobs::list_jobs(home, "dev")
+        .unwrap()
+        .into_iter()
+        .find(|j| j.id == id)
+        .unwrap()
+}
+
+/// The planning signal, tripped by a cancel naming `job`'s id.
+fn cancelled_planning(home: &Path, job: &mur_common::fleet::Job) -> control::CancelLatch {
+    let (stop, latch) = control::planning_signal(home, "dev", Some(&job.id));
+    control::request_cancel(home, "dev", &job.id).unwrap();
+    assert!(stop(), "a cancel naming the job ends planning");
+    latch
+}
+
+#[test]
+fn a_cancel_during_planning_cancels_the_job_and_clears_the_request() {
+    use super::super::plan::PlanHalt;
+    let tmp = tempfile::tempdir().unwrap();
+    let job = claimed_job(tmp.path());
+    let latch = cancelled_planning(tmp.path(), &job);
+    end_planning(
+        tmp.path(),
+        "dev",
+        PlanHalt::Stopped,
+        &latch,
+        Some(job.clone()),
+    )
+    .unwrap();
+    let j = saved(tmp.path(), &job.id);
+    assert_eq!(j.status, mur_common::fleet::JobStatus::Canceled);
+    assert_eq!(j.error.as_deref(), Some(CANCEL_JOB_ERROR));
+    assert!(j.finished_at.is_some());
+    assert!(
+        j.run_id.is_none(),
+        "no run id is minted before planning ends"
+    );
+    assert!(!control::canceled_path(tmp.path(), "dev", &job.id).exists());
+}
+
+#[test]
+fn a_refused_planning_cancel_fails_the_job_and_the_run() {
+    use super::super::plan::PlanHalt;
+    let tmp = tempfile::tempdir().unwrap();
+    let job = claimed_job(tmp.path());
+    let latch = cancelled_planning(tmp.path(), &job);
+    let halt = PlanHalt::CancelRefused(anyhow::anyhow!("refused"));
+    let err = end_planning(tmp.path(), "dev", halt, &latch, Some(job.clone())).unwrap_err();
+    assert!(
+        format!("{err:#}").contains(PLANNING_CANCEL_REFUSED),
+        "{err:#}"
+    );
+    let j = saved(tmp.path(), &job.id);
+    assert_eq!(j.status, mur_common::fleet::JobStatus::Failed);
+    let text = j.error.unwrap();
+    assert!(
+        text.starts_with(PLANNING_CANCEL_REFUSED) && text.ends_with("refused"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_planning_stop_with_a_cancel_pending_stays_a_stop() {
+    use super::super::plan::PlanHalt;
+    let tmp = tempfile::tempdir().unwrap();
+    let job = claimed_job(tmp.path());
+    let latch = cancelled_planning(tmp.path(), &job);
+    let stopped = control::stopped_path(tmp.path(), "dev");
+    std::fs::create_dir_all(stopped.parent().unwrap()).unwrap();
+    std::fs::write(&stopped, "stopped\n").unwrap();
+    end_planning(
+        tmp.path(),
+        "dev",
+        PlanHalt::Stopped,
+        &latch,
+        Some(job.clone()),
+    )
+    .unwrap();
+    let j = saved(tmp.path(), &job.id);
+    assert_eq!(j.status, mur_common::fleet::JobStatus::Canceled);
+    assert_eq!(
+        j.error.as_deref(),
+        Some(super::super::plan_halt::STOPPED_TEXT),
+        "Stop outranks Cancel"
+    );
+}
+
+#[test]
+fn a_latch_that_never_fired_leaves_the_request_alone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let job = claimed_job(tmp.path());
+    let (_, latch) = control::planning_signal(tmp.path(), "dev", Some(&job.id));
+    control::request_cancel(tmp.path(), "dev", &job.id).unwrap();
+    clear_saved(&latch, tmp.path(), "dev", &job);
+    assert!(control::canceled_path(tmp.path(), "dev", &job.id).exists());
+}

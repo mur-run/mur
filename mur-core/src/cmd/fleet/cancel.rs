@@ -10,6 +10,12 @@
 /// so both surfaces say the same thing.
 pub(super) const CANCEL_JOB_ERROR: &str = "canceled by `mur fleet cancel`";
 
+/// The job's `error` when the router refused the `tasks/cancel` a job cancel
+/// sent during planning: not a clean cancel, the turn may still be billing.
+/// Shared with the loop.
+pub(super) const PLANNING_CANCEL_REFUSED: &str = "canceled by `mur fleet cancel` while the router \
+     was planning, but the router refused the cancel; its planning turn may still be running";
+
 /// The halt a one-shot run hands the DAG: the kill-switch, a cancel naming
 /// `job_id`, then the cost cap, which is wrapped, not replaced. No pause half:
 /// a one-shot run has no checkpoint to resume from. `job_id: None` (a run
@@ -48,6 +54,66 @@ pub(super) fn stop_text(
     match budget.filter(|b| b.tripped()) {
         Some(b) => b.stop_reason(),
         None => "stopped by `mur fleet stop`".to_string(),
+    }
+}
+
+/// End a one-shot run whose router planning turn was halted. A cancel naming
+/// the run's job (latched, kill-switch not engaged: Stop outranks Cancel)
+/// closes the job as the loop does: `Canceled`, or `Failed` with an error
+/// when the router refused the `tasks/cancel`. Anything else is a stop
+/// (#2502, [`super::plan_halt::end_one_shot`]). The cancel request is removed
+/// only once the job's outcome is saved.
+pub(super) fn end_planning(
+    mur_home: &std::path::Path,
+    name: &str,
+    halt: super::plan::PlanHalt,
+    latch: &super::control::CancelLatch,
+    job: Option<mur_common::fleet::Job>,
+) -> anyhow::Result<()> {
+    use super::plan::PlanHalt;
+    use mur_common::fleet::JobStatus;
+    let cancelled = latch.is_set() && !super::control::is_stopped(mur_home, name);
+    let mut job = match job {
+        Some(job) if cancelled => job,
+        job => return super::plan_halt::end_one_shot(mur_home, name, halt, job),
+    };
+    // The run id is minted after planning, so none is recorded here.
+    job.finished_at = Some(chrono::Utc::now().to_rfc3339());
+    let refused = match &halt {
+        PlanHalt::Stopped => {
+            job.status = JobStatus::Canceled;
+            job.error = Some(CANCEL_JOB_ERROR.to_string());
+            None
+        }
+        PlanHalt::CancelRefused(e) => {
+            job.status = JobStatus::Failed;
+            job.error = Some(format!("{PLANNING_CANCEL_REFUSED}: {e:#}"));
+            job.error.clone()
+        }
+    };
+    super::jobs::save_job(mur_home, name, &job)?;
+    clear_saved(latch, mur_home, name, &job);
+    if let Some(text) = refused {
+        anyhow::bail!("fleet '{name}': {text}");
+    }
+    println!("── fleet '{name}': {CANCEL_JOB_ERROR} while the router was planning ──");
+    Ok(())
+}
+
+/// Remove the job's cancel request once its outcome is saved. A latch that
+/// never fired leaves any request alone. Best-effort: the outcome is on disk,
+/// and a leftover file only names a finished job.
+pub(super) fn clear_saved(
+    latch: &super::control::CancelLatch,
+    mur_home: &std::path::Path,
+    name: &str,
+    job: &mur_common::fleet::Job,
+) {
+    if !latch.is_set() {
+        return;
+    }
+    if let Err(error) = super::control::clear_cancel(mur_home, name, &job.id) {
+        tracing::warn!(fleet = %name, job = %job.id, %error, "could not remove the cancel request");
     }
 }
 
