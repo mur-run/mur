@@ -7,7 +7,8 @@ use mur_common::channel::{ChannelEvent, EventKind};
 use mur_common::fleet::Job;
 use mur_common::parallel::ParallelConfig;
 use mur_core::cmd::fleet::{
-    control, create, delete, export, import, jobs, labels, loop_run, roster, run, settings, store,
+    cancel, control, create, delete, export, import, jobs, labels, loop_run, roster, run, settings,
+    store,
 };
 use serde::Serialize;
 use tauri::Emitter;
@@ -465,12 +466,13 @@ pub fn fleet_send(name: String, text: String) -> Result<String, String> {
     Ok(job.id)
 }
 
-/// Cancel a queued job. Queued-only — see `jobs::cmd_fleet_cancel`.
+/// Cancel a queued job. The UI only offers it on queued rows — see
+/// `cancel::cmd_fleet_cancel`.
 #[tauri::command]
 pub fn fleet_cancel_job(name: String, id: String) -> Result<(), String> {
     let home = mur_home_path();
     // yes: true — Hub already confirmed user via JS confirm()
-    jobs::cmd_fleet_cancel(&home, &name, &id, true).map_err(|e| e.to_string())
+    cancel::cmd_fleet_cancel(&home, &name, &id, true).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
