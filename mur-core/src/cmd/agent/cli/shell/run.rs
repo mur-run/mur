@@ -141,11 +141,11 @@ fn owns_pid(pid: u32) -> bool {
     owned_pids().contains(&pid)
 }
 
-fn claim_pid(pid: u32) {
+pub(super) fn claim_pid(pid: u32) {
     owned_pids().insert(pid);
 }
 
-fn release_pid(pid: u32) {
+pub(super) fn release_pid(pid: u32) {
     owned_pids().remove(&pid);
 }
 

@@ -735,6 +735,7 @@ mod tests {
                 for c in &mut self.0 {
                     let _ = c.kill();
                     let _ = c.wait();
+                    super::super::run::release_pid(c.id());
                 }
             }
         }
@@ -752,6 +753,11 @@ mod tests {
             assert!(c.try_wait().unwrap().is_none(), "job {i} never ran");
         }
         let ids: Vec<u32> = pings.0.iter().map(|c| c.id()).collect();
+        // Spawned here rather than through `run::spawn`, so claim them the way
+        // it would: `signal_group` refuses a pid murmur does not own (#2851).
+        for &pid in &ids {
+            super::super::run::claim_pid(pid);
+        }
         let mut j = Jobs::default();
         for (g, pid) in [(1, ids[0]), (2, ids[1])] {
             let (cancel, _) = oneshot::channel();
