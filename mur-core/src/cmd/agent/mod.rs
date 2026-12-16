@@ -36,6 +36,7 @@ mod doctor_human_identity;
 mod doctor_mcp;
 mod doctor_no_delete;
 mod doctor_reload;
+mod doctor_trusted_peers;
 mod effort;
 pub mod export;
 mod hitl_baseline;
