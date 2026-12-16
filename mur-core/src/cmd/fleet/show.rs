@@ -8,6 +8,7 @@ use super::store;
 
 pub fn cmd_fleet_show(mur_home: &Path, name: &str) -> Result<()> {
     let f = store::load_fleet(mur_home, name)?;
+    super::step_refs_warn::warn_undeclared_step_refs(&f);
     println!("Fleet: {}", f.name);
     println!("Goal: {}", f.goal);
     println!("Router: {}", f.router_or_concierge());

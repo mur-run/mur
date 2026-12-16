@@ -16,7 +16,7 @@ use crate::parallel::partition::{
 use crate::parallel::semantic::{SupportedLanguage, extract_units};
 use crate::parallel::track::{TrackSet, worktree};
 
-use super::{cancel::end_planning_turn, oneshot_budget::OneShotBudget, store};
+use super::{cancel::end_planning_turn, oneshot_budget::OneShotBudget};
 pub use crate::executor::delegation::cwd::RunCwd;
 use crate::executor::delegation::cwd::{discover_repo_root, routing_note};
 
@@ -365,7 +365,7 @@ pub async fn cmd_fleet_run(
     run_id: Option<String>,
     cwd: RunCwd,
 ) -> Result<()> {
-    let fleet = store::load_fleet(mur_home, name)?;
+    let fleet = super::step_refs_warn::load_fleet_for_run(mur_home, name)?;
     let work_dir = cwd.resolve()?;
     if fleet.members.is_empty() {
         bail!("fleet '{name}' has no members");

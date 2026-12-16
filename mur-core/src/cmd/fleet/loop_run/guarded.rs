@@ -93,7 +93,7 @@ async fn run_guarded_inner(
         }
         Some(r) => Some(super::resume::revalidate_under_lock(mur_home, name, r)?),
     };
-    let mut fleet = store::load_fleet(mur_home, name)?;
+    let mut fleet = crate::cmd::fleet::step_refs_warn::load_fleet_for_run(mur_home, name)?;
     // Kept for the checkpoint: `fleet.goal` is overwritten below, and a resume
     // must carry the run-scoped goal, never `fleet.yaml`'s.
     let goal_override_text = goal_override.clone();
