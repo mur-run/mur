@@ -8,7 +8,7 @@ use crate::lock_file::write_lock;
 use crate::scheduler::CronScheduler;
 use crate::telemetry_writer::Event;
 use crate::transport::stdio::serve_stdio;
-use crate::transport::tcp::{TcpTransportConfig, spawn_tcp_listener};
+use crate::transport::tcp::serve_tcp_listener;
 #[cfg(unix)]
 use crate::transport::unix_socket::serve_unix_listener_reporting;
 use crate::transport::webhook;
@@ -37,6 +37,7 @@ pub(super) async fn serve(boot: boot::Boot) -> anyhow::Result<()> {
         pre,
         #[cfg(unix)]
         pre_socket,
+        pre_listeners,
     } = boot;
     let seal::Sealed {
         egress_proxy,
@@ -278,16 +279,18 @@ pub(super) async fn serve(boot: boot::Boot) -> anyhow::Result<()> {
             crate::transport::tcp_dispatch::serve_tcp_conn(d.clone(), peer_names.clone(), conn)
         });
         let (tcp_shutdown_tx, tcp_shutdown_rx) = tokio::sync::mpsc::channel::<()>(1);
-        let tcp_handle = spawn_tcp_listener(
-            TcpTransportConfig {
-                bind: profile.inner.transport.tcp.bind.clone(),
-            },
+        // Bound before the seal (#2890); adopt it into this runtime.
+        let tcp_listener = pre_listeners
+            .tcp
+            .context("TCP transport enabled but its listener was not bound before the seal")
+            .and_then(|l| tokio::net::TcpListener::from_std(l).context("adopt the TCP listener"))?;
+        let tcp_handle = serve_tcp_listener(
+            tcp_listener,
             identity.clone(),
             handler,
             allowed_peers,
             tcp_shutdown_rx,
-        )
-        .await?;
+        )?;
         let tcp_addr = tcp_handle.local_addr();
         info!("TCP Noise listener at {tcp_addr}");
         lock_transports.tcp = Some(tcp_addr.to_string());
@@ -327,7 +330,13 @@ pub(super) async fn serve(boot: boot::Boot) -> anyhow::Result<()> {
             secret.expose_secret().as_bytes(),
             agent_home.clone(),
         );
-        let handle = webhook::spawn_webhook_listener(&cfg.bind, cfg.port, state).await?;
+        let webhook_listener = pre_listeners
+            .webhook
+            .context("webhook enabled but its listener was not bound before the seal")
+            .and_then(|l| {
+                tokio::net::TcpListener::from_std(l).context("adopt the webhook listener")
+            })?;
+        let handle = webhook::serve_webhook_listener(webhook_listener, state)?;
         info!(
             "webhook listener at http://{} (slug: {})",
             handle.local_addr, profile.inner.name,

@@ -66,4 +66,6 @@ pub(super) struct Boot {
     pub(super) pre: seal::PreSeal,
     #[cfg(unix)]
     pub(super) pre_socket: Option<super::socket_boot::PreBoundSocket>,
+    /// The TCP and webhook listeners, bound before the seal (#2890).
+    pub(super) pre_listeners: super::listener_boot::PreBoundListeners,
 }

@@ -414,6 +414,17 @@ pub async fn spawn_webhook_listener(
     let listener = tokio::net::TcpListener::bind(&addr)
         .await
         .with_context(|| format!("bind webhook listener at {addr}"))?;
+    serve_webhook_listener(listener, state)
+}
+
+/// [`spawn_webhook_listener`] over a listener bound earlier (#2890): after the
+/// Landlock seal a bind is refused when outbound is restricted, so the
+/// supervisor binds first and serves the socket here.
+pub fn serve_webhook_listener(
+    listener: tokio::net::TcpListener,
+    state: WebhookState,
+) -> anyhow::Result<WebhookHandle> {
+    use anyhow::Context;
     let local_addr = listener.local_addr().context("read local_addr")?;
     let app = router(state);
     // `into_make_service_with_connect_info::<SocketAddr>()` lets
