@@ -276,7 +276,47 @@ pub fn cancel_job(
     progress: &mut dyn FnMut(&str),
 ) -> Result<CancelReport> {
     let job = resolve(mur_home, name, id_prefix)?;
-    cancel_resolved(mur_home, name, job, progress, CANCEL_WAIT)
+    cancel_resolved(mur_home, name, job, None, progress, CANCEL_WAIT)
+}
+
+/// The job began running after the operator confirmed canceling it as
+/// `seen`, so the warning they agreed to was the wrong one. Nothing was
+/// written; ask again with the running warning, then retry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StateChanged {
+    pub id: String,
+    pub seen: JobStatus,
+    pub now: JobStatus,
+}
+
+impl std::fmt::Display for StateChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "job {} is now {} (it was {} when the cancel was confirmed); confirm again",
+            short(&self.id),
+            self.now.as_str(),
+            self.seen.as_str()
+        )
+    }
+}
+
+impl std::error::Error for StateChanged {}
+
+/// [`cancel_job`] for a UI that confirmed against a status it displayed:
+/// a job that has started running since `seen` is refused with
+/// [`StateChanged`] (downcast the error) instead of being stopped mid-work
+/// under a queued-job warning. A job that finished meanwhile still reports
+/// [`CancelReport::FinishedFirst`]; nothing is lost by saying so.
+pub fn cancel_job_as_seen(
+    mur_home: &Path,
+    name: &str,
+    id_prefix: &str,
+    seen: JobStatus,
+    progress: &mut dyn FnMut(&str),
+) -> Result<CancelReport> {
+    let job = resolve(mur_home, name, id_prefix)?;
+    cancel_resolved(mur_home, name, job, Some(seen), progress, CANCEL_WAIT)
 }
 
 /// `resolved` was read before the y/N prompt, so a run may have claimed or
@@ -288,10 +328,22 @@ fn cancel_resolved(
     mur_home: &Path,
     name: &str,
     resolved: Job,
+    seen: Option<JobStatus>,
     progress: &mut dyn FnMut(&str),
     wait: Duration,
 ) -> Result<CancelReport> {
     let mut job = reload(mur_home, name, &resolved.id)?;
+    if let Some(seen) = seen
+        && seen != JobStatus::Running
+        && job.status == JobStatus::Running
+    {
+        return Err(StateChanged {
+            id: job.id,
+            seen,
+            now: job.status,
+        }
+        .into());
+    }
     match job.status {
         JobStatus::Queued => {
             job.status = JobStatus::Canceled;
@@ -390,6 +442,7 @@ pub fn cmd_fleet_cancel(mur_home: &Path, fleet: &str, id_prefix: &str, yes: bool
         mur_home,
         fleet,
         job,
+        None,
         &mut |line| println!("{line}"),
         CANCEL_WAIT,
     )?;

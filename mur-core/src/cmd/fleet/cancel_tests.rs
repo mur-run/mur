@@ -433,6 +433,7 @@ fn a_job_still_running_when_the_wait_ends_keeps_its_request() {
         home.path(),
         "dev",
         job.clone(),
+        None,
         &mut |_| {},
         std::time::Duration::ZERO,
     )
@@ -462,6 +463,7 @@ fn a_job_claimed_during_the_prompt_is_canceled_as_running_not_dequeued() {
         home.path(),
         "dev",
         stale.clone(),
+        None,
         &mut |l| lines.push(l.to_string()),
         std::time::Duration::from_secs(10),
     )
@@ -487,6 +489,7 @@ fn a_job_that_finished_during_the_prompt_is_reported_not_overwritten() {
         home.path(),
         "dev",
         stale.clone(),
+        None,
         &mut |_| {},
         std::time::Duration::ZERO,
     )
@@ -618,4 +621,65 @@ fn a_planning_halt_prices_the_router_turn_at_the_fleets_rates() {
         .spent_usd
         .expect("the router turn was priced");
     assert!((spent - 0.7).abs() < 1e-9, "{spent}");
+}
+
+/// The Hub confirmed a queued job, but it started running before the click
+/// landed: refuse with `StateChanged` and leave no request behind, so the
+/// operator is asked again under the running-job warning.
+#[test]
+fn a_job_that_started_after_a_queued_confirm_is_refused() {
+    let home = home_with_dev();
+    let job = running_in(&home);
+    let _lock = crate::cmd::fleet::loop_run::run_lock::acquire(home.path(), "dev").unwrap();
+    let err = cancel_resolved(
+        home.path(),
+        "dev",
+        job.clone(),
+        Some(JobStatus::Queued),
+        &mut |_| {},
+        std::time::Duration::ZERO,
+    )
+    .unwrap_err();
+    let changed = err.downcast_ref::<StateChanged>().expect("a StateChanged");
+    assert_eq!(changed.seen, JobStatus::Queued);
+    assert_eq!(changed.now, JobStatus::Running);
+    assert!(
+        !control::is_cancel_for(home.path(), "dev", &job.id),
+        "a refused cancel must not leave a request"
+    );
+}
+
+/// Confirmed as running and still running: the cancel goes through.
+#[test]
+fn a_job_confirmed_as_running_is_still_canceled() {
+    let home = home_with_dev();
+    let job = running_in(&home);
+    let _lock = crate::cmd::fleet::loop_run::run_lock::acquire(home.path(), "dev").unwrap();
+    let report = cancel_resolved(
+        home.path(),
+        "dev",
+        job.clone(),
+        Some(JobStatus::Running),
+        &mut |_| {},
+        std::time::Duration::ZERO,
+    )
+    .unwrap();
+    assert_eq!(report, CancelReport::StillRunning { id: job.id.clone() });
+}
+
+/// A queued confirm on a job still queued dequeues it as before.
+#[test]
+fn a_queued_confirm_on_a_queued_job_dequeues() {
+    let home = home_with_dev();
+    let job = enqueue_in(&home, "x");
+    let report = cancel_resolved(
+        home.path(),
+        "dev",
+        job.clone(),
+        Some(JobStatus::Queued),
+        &mut |_| {},
+        std::time::Duration::ZERO,
+    )
+    .unwrap();
+    assert_eq!(report, CancelReport::Dequeued { id: job.id });
 }

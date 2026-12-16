@@ -4,7 +4,13 @@ import { confirm } from "@tauri-apps/plugin-dialog";
 import type { FleetDetail as Detail, JobRow } from "../../fleet/types";
 import { useT } from "../../../i18n";
 import { showToast, useFleetCall } from "./fleetActions";
-import { statusLabel } from "./fleetJobsLogic";
+import {
+  CANCEL_TOAST_MS,
+  cancelable,
+  runCancel,
+  statusLabel,
+  type CancelOutcome,
+} from "./fleetJobsLogic";
 
 export interface FleetJobsProps {
   detail: Detail;
@@ -26,16 +32,17 @@ export function FleetJobs({ detail, jobs, onRefresh }: FleetJobsProps) {
   const [showAll, setShowAll] = useState(false);
   const [allJobs, setAllJobs] = useState<JobRow[]>([]);
 
-  async function handleCancelJob(job: { id: string; text: string }) {
-    const msg = t("fleet.confirmCancelJob").replace("{job}", job.text.split("\n")[0].slice(0, 60));
-    const ok = await confirm(msg, { title: t("fleet.cancelJob"), kind: "warning" });
-    if (!ok) return;
+  async function handleCancelJob(job: JobRow) {
     setBusy("fleet_cancel_job");
     try {
-      await invoke("fleet_cancel_job", { name: detail.name, id: job.id });
-      onRefresh();
-    } catch (err) {
-      showToast(String(err), 4000);
+      const sent = await runCancel(job, {
+        t,
+        confirm: (msg) => confirm(msg, { title: t("fleet.cancelJob"), kind: "warning" }),
+        invoke: (seen) =>
+          invoke<CancelOutcome>("fleet_cancel_job", { name: detail.name, id: job.id, seen }),
+        toast: (msg) => showToast(msg, CANCEL_TOAST_MS),
+      });
+      if (sent) onRefresh();
     } finally {
       setBusy(null);
     }
@@ -53,7 +60,7 @@ export function FleetJobs({ detail, jobs, onRefresh }: FleetJobsProps) {
       setAllJobs(rows);
       setShowAll(true);
     } catch (err) {
-      showToast(String(err), 4000);
+      showToast(String(err), CANCEL_TOAST_MS);
     } finally {
       setBusy(null);
     }
@@ -77,7 +84,7 @@ export function FleetJobs({ detail, jobs, onRefresh }: FleetJobsProps) {
             <span className={jobStatusClass(job.status)}>{statusLabel(job, t)}</span>
             <span className="fleet-job__text">{job.text}</span>
             <span className="fleet-job__ts">{job.created_at.slice(0, 10)}</span>
-            {job.status === "queued" && (
+            {cancelable(job.status) && (
               <button
                 className="fleet-job__cancel"
                 title={t("fleet.cancelJob")}
