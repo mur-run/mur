@@ -105,6 +105,7 @@ mod tests {
             run_id: Some("run-0".into()),
             result: None,
             error: None,
+            spent_usd: None,
         }
     }
 

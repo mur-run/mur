@@ -172,6 +172,7 @@ fn a_cancel_during_planning_cancels_the_job_and_clears_the_request() {
         PlanHalt::Stopped,
         &latch,
         Some(job.clone()),
+        0.0,
     )
     .unwrap();
     let j = saved(tmp.path(), &job.id);
@@ -192,7 +193,7 @@ fn a_refused_planning_cancel_fails_the_job_and_the_run() {
     let job = claimed_job(tmp.path());
     let latch = cancelled_planning(tmp.path(), &job);
     let halt = PlanHalt::CancelRefused(anyhow::anyhow!("refused"));
-    let err = end_planning(tmp.path(), "dev", halt, &latch, Some(job.clone())).unwrap_err();
+    let err = end_planning(tmp.path(), "dev", halt, &latch, Some(job.clone()), 0.0).unwrap_err();
     assert!(
         format!("{err:#}").contains(PLANNING_CANCEL_REFUSED),
         "{err:#}"
@@ -221,6 +222,7 @@ fn a_planning_stop_with_a_cancel_pending_stays_a_stop() {
         PlanHalt::Stopped,
         &latch,
         Some(job.clone()),
+        0.0,
     )
     .unwrap();
     let j = saved(tmp.path(), &job.id);
@@ -257,6 +259,7 @@ fn cancel_resolves_queued_or_running_on_an_unambiguous_prefix() {
         run_id: None,
         result: None,
         error: None,
+        spent_usd: None,
     };
     let jobs = vec![
         mk("019f0000-aaaa", JobStatus::Queued),
@@ -529,4 +532,90 @@ fn running_verdict_refuses_stopped_and_paused_and_allows_a_live_run() {
         "{orphan}"
     );
     running_verdict("dev", "j1", false, true, None).unwrap();
+}
+
+/// #2864: a run halted during planning returns before any run record or
+/// meter exists, so the planning turn's spend must still land on the job.
+#[test]
+fn a_planning_halt_records_the_router_spend_on_the_job() {
+    use super::super::plan::PlanHalt;
+    let tmp = tempfile::tempdir().unwrap();
+    let job = claimed_job(tmp.path());
+    let latch = cancelled_planning(tmp.path(), &job);
+    end_planning(
+        tmp.path(),
+        "dev",
+        PlanHalt::Stopped,
+        &latch,
+        Some(job.clone()),
+        0.25,
+    )
+    .unwrap();
+    assert_eq!(saved(tmp.path(), &job.id).spent_usd, Some(0.25));
+}
+
+/// A run that spent nothing leaves the job file without a spend field.
+#[test]
+fn a_free_planning_halt_leaves_the_spend_unset() {
+    use super::super::plan::PlanHalt;
+    let tmp = tempfile::tempdir().unwrap();
+    let job = claimed_job(tmp.path());
+    let latch = cancelled_planning(tmp.path(), &job);
+    end_planning(
+        tmp.path(),
+        "dev",
+        PlanHalt::Stopped,
+        &latch,
+        Some(job.clone()),
+        0.0,
+    )
+    .unwrap();
+    assert_eq!(saved(tmp.path(), &job.id).spent_usd, None);
+}
+
+/// #2864 re-review: the halt path prices the router turn with the fleet's own
+/// registry rates before it ends planning — a caller passing `0.0` (or an
+/// unpriced figure) would leave the job's spend unset or wrong.
+#[test]
+fn a_planning_halt_prices_the_router_turn_at_the_fleets_rates() {
+    use super::super::oneshot_budget::tests::write_agent;
+    use super::super::plan::PlanHalt;
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    std::fs::write(
+        home.join("models.yaml"),
+        "schema_version: 1\nmodels:\n  \
+         api:\n    provider: openai\n    model: gpt-x\n    billing: usage_billed\n    \
+         input_cost_per_1k: 0.1\n    output_cost_per_1k: 0.5\n",
+    )
+    .unwrap();
+    write_agent(home, "router", "api", &[]);
+    write_agent(home, "worker", "api", &[]);
+    let fleet: mur_common::fleet::Fleet = serde_yaml_ng::from_str(
+        "name: dev\ngoal: g\nrouter: router\nmembers: [worker]\nchannel_id: fleet-dev\n",
+    )
+    .unwrap();
+    let job = claimed_job(home);
+    let latch = cancelled_planning(home, &job);
+    let usage = TokenUsage {
+        input: 2_000,
+        output: 1_000,
+        model_ref: Some("gpt-x".into()),
+        by_model: vec![],
+    };
+    end_planning_turn(
+        home,
+        "dev",
+        &fleet,
+        PlanHalt::Stopped,
+        &latch,
+        Some(job.clone()),
+        &usage,
+    )
+    .unwrap();
+    // 2k in at $0.1/1k + 1k out at $0.5/1k.
+    let spent = saved(home, &job.id)
+        .spent_usd
+        .expect("the router turn was priced");
+    assert!((spent - 0.7).abs() < 1e-9, "{spent}");
 }

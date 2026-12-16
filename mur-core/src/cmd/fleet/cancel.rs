@@ -67,20 +67,43 @@ pub(super) fn stop_text(
     }
 }
 
+/// End a one-shot run halted during its router planning turn, pricing that
+/// turn's `usage` as the run's job meter would (#2864). The planning turn is
+/// the run's whole spend at this point; [`end_planning`] records it.
+pub(super) fn end_planning_turn(
+    mur_home: &Path,
+    name: &str,
+    fleet: &mur_common::fleet::Fleet,
+    halt: super::plan::PlanHalt,
+    latch: &super::control::CancelLatch,
+    job: Option<Job>,
+    usage: &crate::executor::dag::TokenUsage,
+) -> Result<()> {
+    let spent = super::oneshot_budget::OneShotBudget::router_spend(mur_home, fleet, usage);
+    end_planning(mur_home, name, halt, latch, job, spent)
+}
+
 /// End a one-shot run whose router planning turn was halted. A cancel naming
 /// the run's job (latched, kill-switch not engaged: Stop outranks Cancel)
 /// closes the job as the loop does: `Canceled`, or `Failed` with an error
 /// when the router refused the `tasks/cancel`. Anything else is a stop
 /// (#2502, [`super::plan_halt::end_one_shot`]). The cancel request is removed
-/// only once the job's outcome is saved.
+/// only once the job's outcome is saved. `spent_usd` is the halted planning
+/// turn's priced usage, recorded on the job either way (#2864).
 pub(super) fn end_planning(
     mur_home: &std::path::Path,
     name: &str,
     halt: super::plan::PlanHalt,
     latch: &super::control::CancelLatch,
-    job: Option<mur_common::fleet::Job>,
+    mut job: Option<mur_common::fleet::Job>,
+    spent_usd: f64,
 ) -> anyhow::Result<()> {
     use super::plan::PlanHalt;
+    // #2864: the halted planning turn is the run's whole spend, and no run
+    // record exists yet, so the job is the only durable place it can land.
+    if let Some(job) = job.as_mut() {
+        job.record_spend(spent_usd);
+    }
     let cancelled = latch.is_set() && !super::control::is_stopped(mur_home, name);
     let mut job = match job {
         Some(job) if cancelled => job,

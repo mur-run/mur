@@ -337,6 +337,7 @@ fn job(id: &str, status: JobStatus) -> Job {
         run_id: None,
         result: None,
         error: None,
+        spent_usd: None,
     }
 }
 

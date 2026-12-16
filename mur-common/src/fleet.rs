@@ -359,7 +359,7 @@ impl std::fmt::Display for JobStatus {
 
 /// A job represents a unit of work submitted to a fleet for execution.
 /// The `id` is a UUIDv7 — time-sortable, so FIFO ordering is just a filename sort.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Job {
     pub id: String,
     pub text: String,
@@ -379,6 +379,19 @@ pub struct Job {
     pub result: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Billable spend of the run that executed this job, in USD, priced with
+    /// the fleet's meter (#2864). `None` when nothing billable was spent or
+    /// the job predates the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spent_usd: Option<f64>,
+}
+
+impl Job {
+    /// Record the run's billable spend. A run that spent nothing leaves the
+    /// field unset, so its job file stays as it was.
+    pub fn record_spend(&mut self, usd: f64) {
+        self.spent_usd = (usd > 0.0).then_some(usd);
+    }
 }
 
 #[cfg(test)]
@@ -596,6 +609,7 @@ mod tests {
             run_id: None,
             result: None,
             error: None,
+            spent_usd: None,
         };
         let yaml = serde_yaml::to_string(&j).unwrap();
         assert!(

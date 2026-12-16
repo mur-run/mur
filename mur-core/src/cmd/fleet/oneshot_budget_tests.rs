@@ -470,7 +470,7 @@ fn the_runtime_split_survives_extraction() {
 /// hand-trimmed profile fails to parse, and the billing lookup's `.ok()`
 /// would turn that into "unknown" — metered — passing for the wrong reason).
 /// Line-by-line so a CRLF checkout still matches.
-fn write_agent(home: &std::path::Path, name: &str, model_ref: &str, chain: &[&str]) {
+pub(crate) fn write_agent(home: &std::path::Path, name: &str, model_ref: &str, chain: &[&str]) {
     let tmpl = std::fs::read_to_string(
         env!("CARGO_MANIFEST_DIR").to_string()
             + "/../mur-hub-gui/src-tauri/resources/mur-agent-template/profile.yaml",

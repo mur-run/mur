@@ -39,6 +39,7 @@ pub fn enqueue_job(mur_home: &Path, fleet: &str, text: &str, source: &str) -> Re
         run_id: None,
         result: None,
         error: None,
+        spent_usd: None,
     };
     save_job(mur_home, fleet, &job)?;
     Ok(job)
@@ -321,6 +322,7 @@ mod tests {
             run_id: Some("run-0".into()),
             result: None,
             error: None,
+            spent_usd: None,
         }
     }
 
@@ -432,6 +434,7 @@ mod tests {
             run_id: None,
             result: None,
             error: None,
+            spent_usd: None,
         };
         let jobs = vec![
             mk(JobStatus::Queued),
@@ -463,6 +466,7 @@ mod tests {
             run_id: run_id.map(str::to_string),
             result: None,
             error: None,
+            spent_usd: None,
         };
         let jobs = vec![
             mk(Some("fleet-dev-old"), JobStatus::Failed), // unrelated earlier dispatch
