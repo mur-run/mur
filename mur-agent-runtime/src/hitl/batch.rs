@@ -234,6 +234,16 @@ impl BatchGate<'_> {
                 rxs.push(rx);
             }
         }
+        // #2839: whatever ends this ask (every call settled, the parked wait
+        // expiring, or the future being dropped) retracts the batch's inbox
+        // notice, if one was written. Held until the end of the function, so a
+        // partly answered batch keeps it.
+        let _retract = self
+            .background_watch
+            .map(|parking| super::park_alert::RetractOnDrop {
+                parking,
+                batch_id: batch_id.clone(),
+            });
         let first = &wire[0];
         let notification = serde_json::json!({
             "jsonrpc": "2.0",
