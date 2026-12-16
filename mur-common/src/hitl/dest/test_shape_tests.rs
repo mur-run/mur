@@ -65,7 +65,8 @@ fn proved_shapes_stay_in_the_read_lane() {
 }
 
 /// Over-hold of an expanded `test` / `[` head beside an opaque operand,
-/// reported on #2855; the ignored tests below are its regression guard.
+/// reported on #2855 (#2881); the two tests that cite it are its
+/// regression guard.
 const OVER_HOLD: &str = "expanded head beside an opaque operand is over-held, \
     see https://github.com/mur-run/mur/issues/2881";
 
@@ -216,7 +217,6 @@ fn known_limitation_a_test_inside_a_substitution_is_held() {
 /// Coverage half of the differential: each template accepts its proved
 /// shapes, so the soundness check above is not vacuous for any of them.
 #[test]
-#[ignore = "expanded head beside an opaque operand is over-held, see https://github.com/mur-run/mur/issues/2881"]
 fn every_expanded_template_accepts_its_proved_shapes() {
     let accepted = accepted_expanded_cases();
     for (label, _) in TEMPLATES {
@@ -228,7 +228,6 @@ fn every_expanded_template_accepts_its_proved_shapes() {
 /// A quoted or expanded head with an opaque operand in a proved shape is
 /// still a read: the fix refuses forms, not heads.
 #[test]
-#[ignore = "expanded head beside an opaque operand is over-held, see https://github.com/mur-run/mur/issues/2881"]
 fn an_expanded_head_with_an_opaque_operand_in_shape_is_a_read() {
     for cmd in [
         r#"x=$(cat f); 'test' -n "$x""#,
@@ -242,6 +241,25 @@ fn an_expanded_head_with_an_opaque_operand_in_shape_is_a_read() {
             Some("local:ro"),
             "cmd: {cmd}; {OVER_HOLD}"
         );
+    }
+}
+
+/// A head is resolved only from a binding the line cannot change under it:
+/// a rebound, unset, appended or read-into name, a `declare`, or a line that
+/// binds `IFS` (which can split the unquoted head) stays held.
+#[test]
+fn an_expanded_head_bash_may_not_run_as_written_asks() {
+    for cmd in [
+        r#"x=$(cat f); t=test; t=rm; $t "$x""#,
+        r#"x=$(cat f); t=test; unset t; $t -n "$x""#,
+        r#"x=$(cat f); t=test; t+=x; $t -n "$x""#,
+        r#"x=$(cat f); t=test; read t; $t -n "$x""#,
+        r#"x=$(cat f); declare t=test; $t -n "$x""#,
+        r#"x=$(cat f); IFS=s; t=test; $t -n "$x""#,
+        r#"x=$(cat f); export IFS=t; t=test; $t -n "$x""#,
+        r#"x=$(cat f); for IFS in s; do t=test; $t -n "$x"; done"#,
+    ] {
+        assert_eq!(scope(cmd), None, "cmd: {cmd}");
     }
 }
 
