@@ -886,10 +886,11 @@ export const en = {
   "fleet.delete": "Delete Fleet",
   "fleet.confirmDelete": "Delete fleet \"{name}\"? This cannot be undone.",
   "fleet.cancelJob": "Cancel Job",
+  "fleet.cancelKeptChanging": "The job's status kept changing. Refresh and try again.",
   "fleet.cancelNoLonger": "The job is now {status} and can no longer be canceled.",
   "fleet.confirmCancelJob": "Cancel queued job \"{job}\"? This cannot be undone.",
   "fleet.confirmCancelRunningJob":
-    "Request a cancel of running job \"{job}\"? Work in progress may be lost; output already posted stays in the channel. If the cancel lands, the fleet moves on to its next job.",
+    "Request a cancel of running job \"{job}\"? Work in progress may be lost; output already posted stays in the channel. If the cancel lands, a looping fleet may go on to its next job.",
   "fleet.dangerZone": "Danger Zone",
   "fleet.deleteDesc": "Permanently delete this fleet and all its configuration.",
   "fleet.jobs": "Jobs",

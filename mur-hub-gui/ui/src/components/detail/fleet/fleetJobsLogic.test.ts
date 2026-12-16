@@ -133,13 +133,21 @@ describe("runCancel", () => {
     );
     expect(await runCancel(row("queued"), d)).toBe(false);
     expect(d.confirm).toHaveBeenCalledTimes(CANCEL_MAX_CONFIRMS);
-    expect(d.toast.mock.calls[0][0]).toContain("fleet.cancelNoLonger");
+    expect(d.toast.mock.calls[0][0]).toContain("fleet.cancelKeptChanging");
   });
 
   it("toasts a backend error", async () => {
     const d = deps([true], [new Error("fleet dev is stopped")]);
     expect(await runCancel(row("running"), d)).toBe(false);
     expect(d.toast.mock.calls[0][0]).toContain("fleet dev is stopped");
+  });
+
+  it("toasts a confirm-dialog error and sends nothing", async () => {
+    const d = deps([], []);
+    d.confirm.mockRejectedValueOnce(new Error("dialog unavailable"));
+    expect(await runCancel(row("queued"), d)).toBe(false);
+    expect(d.invoke).not.toHaveBeenCalled();
+    expect(d.toast.mock.calls[0][0]).toContain("dialog unavailable");
   });
 
   it("quotes only the first line, capped", async () => {

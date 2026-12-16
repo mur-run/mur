@@ -75,10 +75,10 @@ export async function runCancel(job: JobRow, deps: CancelDeps): Promise<boolean>
       deps.toast(deps.t("fleet.cancelNoLonger", { status: seen }));
       return false;
     }
-    const ok = await deps.confirm(deps.t(cancelConfirmKey(seen), { job: preview }));
-    if (!ok) return false;
     let outcome: CancelOutcome;
     try {
+      const ok = await deps.confirm(deps.t(cancelConfirmKey(seen), { job: preview }));
+      if (!ok) return false;
       outcome = await deps.invoke(seen);
     } catch (err) {
       deps.toast(String(err));
@@ -90,6 +90,6 @@ export async function runCancel(job: JobRow, deps: CancelDeps): Promise<boolean>
     }
     seen = outcome.now;
   }
-  deps.toast(deps.t("fleet.cancelNoLonger", { status: seen }));
+  deps.toast(deps.t("fleet.cancelKeptChanging"));
   return false;
 }
