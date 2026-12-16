@@ -73,8 +73,12 @@ fn is_name(s: &str, lowercase_only: bool) -> bool {
 }
 
 /// A value whose expansion is the literal text itself, and cannot become a flag.
+///
+/// A leading `[` may open a glob bracket class (`[ab]c`), but a lone `[` has
+/// no closing bracket and stays one literal word under every glob option
+/// (`nullglob`, `failglob` included); it is the `[` builtin's own name.
 fn visible_value(v: &str) -> bool {
-    !v.contains('$') && !v.starts_with(['-', '*', '?', '['])
+    !v.contains('$') && (v == "[" || !v.starts_with(['-', '*', '?', '[']))
 }
 
 /// `$NAME` or `${NAME}` → `NAME`.
@@ -173,8 +177,9 @@ fn exported_names(segs: &[Vec<Word>]) -> HashSet<String> {
 }
 
 /// Is this `test` / `[` command one of the shapes proved safe beside an
-/// opaque value? `seg[0]` is the head; it is not re-checked here.
-fn test_shape_ok(seg: &[Word], opaque: &HashSet<String>) -> bool {
+/// opaque value? `seg[0]` is the head and `head` the name bash runs for it
+/// (see [`resolved_heads`]); the head is not re-checked here.
+fn test_shape_ok(seg: &[Word], head: &str, opaque: &HashSet<String>) -> bool {
     let uses = |w: &Word| {
         referenced_names(&w.text)
             .iter()
@@ -188,7 +193,7 @@ fn test_shape_ok(seg: &[Word], opaque: &HashSet<String>) -> bool {
     // with OP a literal string operator, so every opaque word is an operand.
     let lit = |w: &Word, ops: &[&str]| !w.quoted && !uses(w) && ops.contains(&w.text.as_str());
     let mut args = &seg[1..];
-    if seg[0].text == "[" {
+    if head == "[" {
         match args.split_last() {
             Some((close, rest)) if !close.quoted && close.text == "]" => args = rest,
             _ => return false,
@@ -242,13 +247,16 @@ fn test_shape_ok(seg: &[Word], opaque: &HashSet<String>) -> bool {
 ///    sink's first value position, as that whole word. `${x@P}` re-expands
 ///    the value as a prompt string, `${x:-$(…)}` and `${!x}` run code: all
 ///    refused by the first rule or the second.
-fn opaque_uses_ok(seg: &[Word], opaque: &HashSet<String>) -> bool {
+///
+/// `head` is the command name bash runs for `seg`, which [`resolved_heads`]
+/// works out from `seg[0]`; it is checked once per possible name.
+fn opaque_uses_ok(seg: &[Word], head: &str, opaque: &HashSet<String>) -> bool {
     if opaque.is_empty() {
         return true;
     }
     let sink = OPAQUE_SINKS
         .iter()
-        .find(|(h, _)| !seg[0].quoted && seg[0].text == *h)
+        .find(|(h, _)| head == *h)
         .map(|(_, from)| *from);
     let uses = |w: &Word| {
         referenced_names(&w.text)
@@ -259,10 +267,7 @@ fn opaque_uses_ok(seg: &[Word], opaque: &HashSet<String>) -> bool {
     let whole_ref = |w: &Word| var_ref(&w.text).is_some_and(|n| opaque.contains(n));
     // `echo` and `printf` only print, so they skip the shape rules; any other
     // sink gets them by default.
-    if sink.is_some()
-        && !matches!(seg[0].text.as_str(), "echo" | "printf")
-        && !test_shape_ok(seg, opaque)
-    {
+    if sink.is_some() && !matches!(head, "echo" | "printf") && !test_shape_ok(seg, head, opaque) {
         return false;
     }
     seg.iter().enumerate().all(|(i, w)| {
@@ -272,6 +277,28 @@ fn opaque_uses_ok(seg: &[Word], opaque: &HashSet<String>) -> bool {
         !uses(w)
             || (w.quoted && !w.bare_expansion && sink.is_some_and(|from| i >= from) && whole_ref(w))
     })
+}
+
+/// Every command name bash may run for `head`, before the line is expanded.
+///
+/// Quoting does not change which builtin runs (`'test'` is `test`), and a
+/// head that is one reference to a visible binding (`$t`, `"$t"`) runs one of
+/// that binding's values. An unquoted `$t` whose value would word-split or
+/// glob is no sink name, so such a head is never mistaken for one: the
+/// values that match a sink (`echo`, `printf`, `test`, `[`) contain no IFS
+/// character, and a lone `[` is not a glob. Anything else is returned as
+/// written, which names no sink and so gets the strict rules.
+///
+/// A line that binds `IFS` itself (`for IFS in s`) can make any unquoted
+/// value split, so there the head is never resolved.
+fn resolved_heads(head: &Word, vars: &HashMap<String, Vec<String>>) -> Vec<String> {
+    if !head.quoted && vars.contains_key("IFS") {
+        return vec![head.text.clone()];
+    }
+    match var_ref(&head.text).and_then(|n| vars.get(n)) {
+        Some(vals) if !vals.is_empty() => vals.clone(),
+        _ => vec![head.text.clone()],
+    }
 }
 
 /// Rewrite `segs` into simple commands, or `None` when the shape is refused.
@@ -328,7 +355,11 @@ pub(super) fn expand(
     // A name that was ever opaque stays opaque, whatever else it was bound to.
     vars.retain(|n, _| !opaque.contains(n));
     for seg in &body {
-        if seg.iter().any(|w| w.text.contains(MARK)) || !opaque_uses_ok(seg, &opaque) {
+        if seg.iter().any(|w| w.text.contains(MARK))
+            || !resolved_heads(&seg[0], &vars)
+                .iter()
+                .all(|h| opaque_uses_ok(seg, h, &opaque))
+        {
             return None;
         }
     }
@@ -376,7 +407,7 @@ pub(super) fn expand(
     if (in_subst || !opaque.is_empty())
         && out
             .iter()
-            .any(|seg| is_test(seg) && !test_shape_ok(seg, &opaque))
+            .any(|seg| is_test(seg) && !test_shape_ok(seg, &seg[0].text, &opaque))
     {
         return None;
     }
