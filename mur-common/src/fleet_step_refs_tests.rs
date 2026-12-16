@@ -17,6 +17,7 @@ fn flags_task_mention_missing_from_depends_on() {
         vec![UndeclaredStepRefs {
             step: "tally-2".into(),
             missing: vec!["tally-1".into()],
+            mutual: vec![],
         }]
     );
 }
@@ -68,4 +69,61 @@ fn reports_every_missing_id_in_procedure_order() {
         "  - {id: b1, member: a}\n  - {id: a1, member: a}\n  - {id: s, member: b, task: 'a1 then b1'}\n",
     );
     assert_eq!(f.undeclared_step_refs()[0].missing, vec!["b1", "a1"]);
+}
+
+#[test]
+fn transitive_upstream_mention_is_still_flagged() {
+    // `c` runs after `a` (via `b`) but only `b`'s output is threaded in, so a
+    // mention of `a` is still a missing edge.
+    let f = fleet(
+        "  - {id: a, member: a}\n  - {id: b, member: b, depends_on: [a]}\n  - {id: c, member: a, depends_on: [b], task: 'compare a with b'}\n",
+    );
+    assert_eq!(
+        f.undeclared_step_refs(),
+        vec![UndeclaredStepRefs {
+            step: "c".into(),
+            missing: vec!["a".into()],
+            mutual: vec![],
+        }]
+    );
+}
+
+#[test]
+fn mutual_mentions_are_marked_so_both_edges_are_not_added() {
+    let f = fleet(
+        "  - {id: x, member: a, task: 'agree with y'}\n  - {id: y, member: b, task: 'agree with x'}\n",
+    );
+    let refs = f.undeclared_step_refs();
+    assert_eq!(refs.len(), 2);
+    assert_eq!(refs[0].mutual, vec!["y"]);
+    assert_eq!(refs[1].mutual, vec!["x"]);
+}
+
+#[test]
+fn prefix_id_is_found_beside_a_longer_one() {
+    let f = fleet(
+        "  - {id: tally-1, member: a}\n  - {id: tally-10, member: a}\n  - {id: s, member: b, task: 'tally-10 then tally-1'}\n",
+    );
+    assert_eq!(
+        f.undeclared_step_refs()[0].missing,
+        vec!["tally-1", "tally-10"]
+    );
+}
+
+#[test]
+fn id_inside_a_longer_mentioned_id_is_not_matched() {
+    // Ids have no format rule, so `build.v2` is legal; a mention of it must
+    // not also count as a mention of `build`.
+    let f = fleet(
+        "  - {id: build, member: a}\n  - {id: build.v2, member: a}\n  - {id: s, member: b, task: 'use build.v2 output'}\n",
+    );
+    assert_eq!(f.undeclared_step_refs()[0].missing, vec!["build.v2"]);
+}
+
+#[test]
+fn non_ascii_letters_are_separators() {
+    // Pinned on purpose: an id written inside a CJK sentence with no spaces
+    // must still match, at the cost of `éplan` also matching `plan`.
+    let f = fleet("  - {id: plan, member: a}\n  - {id: s, member: b, task: '先看plan的結果'}\n");
+    assert_eq!(f.undeclared_step_refs()[0].missing, vec!["plan"]);
 }

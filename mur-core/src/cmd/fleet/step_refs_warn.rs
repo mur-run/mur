@@ -22,19 +22,42 @@ pub(super) fn warn_undeclared_step_refs(fleet: &Fleet) {
 }
 
 /// [`warn_undeclared_step_refs`] into `out`, so tests can read the text.
+/// Only `out` is written: the CLI's tracing subscriber also goes to stderr,
+/// so a `tracing::warn!` here would print every warning twice.
 fn write_undeclared_step_refs(fleet: &Fleet, out: &mut dyn Write) {
     for r in fleet.undeclared_step_refs() {
         let missing = r.missing.join(", ");
-        tracing::warn!(fleet = %fleet.name, step = %r.step, missing = %missing, "fleet procedure: task mentions undeclared steps");
+        let pronoun = if r.missing.len() == 1 { "it" } else { "them" };
+        let output = if r.missing.len() == 1 {
+            "that output"
+        } else {
+            "their output"
+        };
         // A closed stderr is not worth failing the command over.
         let _ = writeln!(
             out,
             "warning: fleet '{}': step `{}` mentions {missing} in its task but does not list \
-             it in depends_on, so it will not receive that output — add it to depends_on, \
-             or ignore this if the mention is ordinary prose",
-            fleet.name, r.step
+             {pronoun} in depends_on, so it will not receive {output} — add it to depends_on \
+             if it needs it, or ignore this if the mention is ordinary prose{}",
+            fleet.name,
+            r.step,
+            mutual_note(&r.step, &r.mutual)
         );
     }
+}
+
+/// Extra clause when two steps mention each other: adding both suggested
+/// edges would make a cycle.
+fn mutual_note(step: &str, mutual: &[String]) -> String {
+    mutual
+        .iter()
+        .map(|m| {
+            format!(
+                " (`{step}` and `{m}` mention each other: add at most one of the two edges, \
+                 or the procedure gets a cycle)"
+            )
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -65,5 +88,26 @@ mod tests {
             "name: mk\nchannel_id: fleet-mk\nmembers: [a]\nprocedure:\n  - {id: p1, member: a}\n  - {id: p2, member: a, depends_on: [p1], task: 'read p1'}\n",
         );
         assert!(out.is_empty(), "{out}");
+    }
+
+    #[test]
+    fn several_missing_ids_use_plural() {
+        let out = render(
+            "name: mk\nchannel_id: fleet-mk\nmembers: [a]\nprocedure:\n  - {id: p1, member: a}\n  - {id: p2, member: a}\n  - {id: s, member: a, task: 'p1 and p2'}\n",
+        );
+        assert!(
+            out.contains("mentions p1, p2 in its task but does not list them"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn mutual_mention_warns_about_the_cycle() {
+        let out = render(
+            "name: mk\nchannel_id: fleet-mk\nmembers: [a]\nprocedure:\n  - {id: x, member: a, task: 'see y'}\n  - {id: y, member: a, task: 'see x'}\n",
+        );
+        assert_eq!(out.lines().count(), 2, "{out}");
+        assert!(out.contains("`x` and `y` mention each other"), "{out}");
+        assert!(out.contains("cycle"), "{out}");
     }
 }
