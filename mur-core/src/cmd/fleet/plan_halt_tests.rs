@@ -329,6 +329,56 @@ fn an_unknown_planning_spend_is_noted_in_the_fleets_channel() {
     assert!(noted, "no spend-unknown note in the fleet's channel");
 }
 
+/// #2871: a spend-unknown note the channel refuses is reported, not dropped.
+/// Under MUR_CHANNEL_REQUIRE_SIG with no control-plane key, the system note
+/// cannot be signed, so the append must fail and the warning must say where.
+#[test]
+fn a_refused_spend_unknown_note_is_reported_not_swallowed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let svc = mur_channel::ChannelService::open(tmp.path()).unwrap();
+    let ch = svc
+        .create_for_fleet(
+            "vstop",
+            "vpm",
+            &["vpm".into(), "vqa".into()],
+            mur_channel::service::ChannelOwner::Legacy,
+        )
+        .unwrap();
+    let notes = |svc: &mur_channel::ChannelService| {
+        svc.load_events(&ch.id)
+            .unwrap()
+            .iter()
+            .filter(|e| e.payload.get("text").is_some())
+            .count()
+    };
+
+    // Same fixture, enforcement off: the note lands and nothing is reported,
+    // so the refusal below is the signature check and nothing else.
+    let mut _env = mur_common::test_env::EnvGuard::unset(["MUR_CHANNEL_REQUIRE_SIG"]);
+    let mut report = Vec::new();
+    super::super::plan::note_or_report(tmp.path(), &ch.id, "spend unknown", &mut report);
+    assert!(report.is_empty(), "{}", String::from_utf8_lossy(&report));
+    assert_eq!(notes(&svc), 1);
+
+    _env.set_var("MUR_CHANNEL_REQUIRE_SIG", "1");
+    let mut report = Vec::new();
+    super::super::plan::note_or_report(tmp.path(), &ch.id, "spend unknown", &mut report);
+    let said = String::from_utf8_lossy(&report);
+    assert!(
+        said.contains("could not record spend-unknown note") && said.contains(&ch.id),
+        "the refusal must name the channel: {said}"
+    );
+    assert!(
+        said.contains("refusing to write an unsigned event"),
+        "the refusal must be the signature check: {said}"
+    );
+    assert_eq!(
+        notes(&svc),
+        1,
+        "a refused note must not land in the channel"
+    );
+}
+
 /// With no stop, nothing is cancelled: the poll only reads the signal.
 #[test]
 fn an_untripped_signal_cancels_nothing() {
