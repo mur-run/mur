@@ -325,6 +325,12 @@ jobs:
           # a pass, so on the runner a skip must fail. #[cfg(target_os =
           # "macos")]; Linux and Windows ignore it.
           MUR_TEST_REQUIRE_LOGIN: "1"
+          # HITL bash differentials (mur-common hitl::dest::bash_gate): they
+          # run accepted shell lines in real bash and, without one, skip as a
+          # silent PASS. Hosted Unix runners ship bash, so a missing one must
+          # fail. Windows is exempt in the helper (WSL launcher); it still
+          # runs them when bash works there.
+          MUR_TEST_REQUIRE_BASH: "1"
       - name: Socket-backed regression tests (Unix)
         # These tests early-return unless MUR_TEST_SOCKETS=1 (some sandboxes
         # forbid AF_UNIX connects), so the workspace run above passes them
