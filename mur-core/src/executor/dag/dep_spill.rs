@@ -34,10 +34,19 @@ pub(crate) struct DepSpill {
 impl DepSpill {
     /// The spill location for `run_id`, authored by the run owner
     /// ([`mur_common::paths::RUN_OWNER_ENV`]) or, failing that, the control
-    /// plane. `None` for a legacy run with no `run_id`: there is no run
-    /// directory to name, so the excerpt falls back to the bare marker.
+    /// plane. `None` for a legacy run with no `run_id`, or one that is not a
+    /// safe path segment: there is no run directory to name, so the excerpt
+    /// falls back to the bare marker.
     pub(crate) fn for_run(mur_home: &Path, run_id: &str) -> Option<Self> {
-        let run = safe_segment(run_id)?;
+        let Some(run) = safe_segment(run_id) else {
+            if !run_id.is_empty() {
+                tracing::warn!(
+                    run_id,
+                    "run_id is not a safe path segment; dep outputs will not spill"
+                );
+            }
+            return None;
+        };
         let author = mur_common::paths::run_owner_from_env()
             .unwrap_or_else(|| crate::channel_writer::CONTROL_PLANE_AGENT.to_string());
         let dir = mur_common::paths::agent_shared_dir(mur_home, &author)
@@ -51,16 +60,23 @@ impl DepSpill {
         Self { dir }
     }
 
-    /// Write `text` as `<dep>.md` (temp file + rename), returning its path.
+    /// Write `text` as `<dep>.md`, returning its path. The temp file is
+    /// created exclusively under a random name (so concurrent writers never
+    /// share it and a planted symlink is never followed), renamed into place,
+    /// and removed on any failure.
     fn write(&self, dep: &str, text: &str) -> std::io::Result<PathBuf> {
+        use std::io::Write as _;
         let name = safe_segment(dep).ok_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::InvalidInput, "unsafe step id")
         })?;
         std::fs::create_dir_all(&self.dir)?;
         let path = self.dir.join(format!("{name}.md"));
-        let tmp = self.dir.join(format!(".{name}.md.tmp"));
-        std::fs::write(&tmp, text)?;
-        std::fs::rename(&tmp, &path)?;
+        let mut tmp = tempfile::Builder::new()
+            .prefix(&format!(".{name}.md."))
+            .suffix(".tmp")
+            .tempfile_in(&self.dir)?;
+        tmp.write_all(text.as_bytes())?;
+        tmp.persist(&path).map_err(|e| e.error)?;
         Ok(path)
     }
 }
@@ -93,7 +109,7 @@ pub(super) fn dep_output_excerpt(dep: &str, s: &str, spill: Option<&DepSpill>) -
             tracing::warn!(dep, error = %e, "could not spill dependency output");
             format!("full output could not be saved: {e}")
         }
-        None => "full output not saved (run has no run_id)".to_string(),
+        None => "full output not saved (run has a missing or invalid run_id)".to_string(),
     };
     format!(
         "{}\n…[truncated: showing {shown} of {total} chars; {where_}]",
