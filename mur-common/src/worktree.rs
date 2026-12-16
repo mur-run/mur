@@ -97,6 +97,15 @@ pub fn main_checkout_of(start: &Path) -> Option<PathBuf> {
     }
 }
 
+/// Git's admin id for the linked worktree rooted at `worktree_root`: the
+/// `<id>` in `<main>/.git/worktrees/<id>`. Unique within its main checkout,
+/// unlike the worktree directory's basename. `None` for a main checkout or a
+/// path that is not a worktree root.
+pub fn admin_id_of(worktree_root: &Path) -> Option<String> {
+    let gitdir = gitdir_pointer(&worktree_root.join(".git"))?;
+    Some(gitdir.file_name()?.to_str()?.to_string())
+}
+
 /// Walk up from `start` to the nearest directory holding a `.git` entry of
 /// either shape. Mirrors `project::repo_root_of` but is kept separate because
 /// that function's contract (one project id per checkout) is deliberately

@@ -1,35 +1,8 @@
-//! Turn-track hooks for the `bash` tool (turn-track warm target design).
-//!
-//! Inside a turn track, Cargo must build into `<project>/target/<subdir>/<track>`:
-//! that path sits under the project's `target/`, where the sandbox lets build
-//! scripts execute. The track's own `target/` does not, so a build there dies
-//! with exit 126 the moment a crate has a `build.rs`.
+//! Cargo helpers for the `bash` tool: which commands are builds, and the
+//! cross-agent cargo slot. Where a build's output goes is `bash_lane`.
 
-use crate::tools::fs_policy::SessionCwd;
-use mur_common::config::{Config, WarmBuildCacheConfig};
-use mur_track::turn::target::turn_target_dir;
-use mur_track::turn::warm::{SkipReason, WarmOutcome, warm_build_cache};
-use std::path::{Path, PathBuf};
-
-/// The variable Cargo reads for its target dir.
-pub const CARGO_TARGET_DIR_ENV: &str = "CARGO_TARGET_DIR";
-/// Marks a project as a Cargo project.
-const CARGO_MANIFEST: &str = "Cargo.toml";
-
-/// `CARGO_TARGET_DIR=<project>/target/<subdir>/<track-name>` when `project`
-/// is a Cargo project, else `None`. The dir is not created: Cargo does that.
-pub fn target_env(
-    project: &Path,
-    track: &Path,
-    cfg: &WarmBuildCacheConfig,
-) -> Option<(String, String)> {
-    if !project.join(CARGO_MANIFEST).is_file() {
-        return None;
-    }
-    let name = track.file_name()?.to_str()?;
-    let dir = turn_target_dir(project, cfg.validated_subdir(), name);
-    Some((CARGO_TARGET_DIR_ENV.to_string(), dir.display().to_string()))
-}
+use mur_common::config::Config;
+use std::path::PathBuf;
 
 /// Command separators [`command_triggers`] splits on.
 const SEPARATORS: &[&str] = &["&&", "||", ";", "|", "\n"];
@@ -58,74 +31,6 @@ pub(crate) fn is_assignment(word: &str) -> bool {
     word.split_once('=').is_some_and(|(k, _)| {
         !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
     })
-}
-
-/// Warm the turn dir on a background thread; a one-line note for the model
-/// when it cloned or had to skip for a reason worth knowing.
-pub async fn maybe_warm(
-    project: PathBuf,
-    track: PathBuf,
-    track_name: String,
-    cfg: WarmBuildCacheConfig,
-) -> Option<String> {
-    let out =
-        tokio::task::spawn_blocking(move || warm_build_cache(&project, &track, &track_name, &cfg))
-            .await
-            .unwrap_or_else(|e| WarmOutcome::Skipped(SkipReason::Failed(e.to_string())));
-    match out {
-        WarmOutcome::Warmed { elapsed } => Some(format!(
-            "[warm build cache: cloned in {:.1}s]",
-            elapsed.as_secs_f64()
-        )),
-        WarmOutcome::Skipped(SkipReason::LowDisk {
-            free_gib,
-            floor_gib,
-        }) => Some(format!(
-            "[warm build cache skipped: {free_gib} GiB free < {floor_gib} GiB floor; building cold]"
-        )),
-        WarmOutcome::Skipped(SkipReason::Failed(e)) => {
-            Some(format!("[warm build cache skipped: {e}; building cold]"))
-        }
-        _ => None,
-    }
-}
-
-/// For the calling turn, if it is inside a track: the `CARGO_TARGET_DIR`
-/// pair, plus — when `command` runs a trigger — a warm clone and its note.
-/// Config comes from `<mur_home>/config.yaml` when the tool knows its agent,
-/// else defaults.
-pub(crate) async fn prepare_current_turn(
-    session_cwd: &SessionCwd,
-    agent: Option<&(PathBuf, String)>,
-    command: &str,
-) -> (Option<(String, String)>, Option<String>) {
-    let Some(id) = crate::tools::bash_jobs::current_task_id() else {
-        return (None, None);
-    };
-    let Some((project, track)) = session_cwd.track_of(&id) else {
-        return (None, None);
-    };
-    let cfg = agent
-        .map(|(home, _)| {
-            Config::load_or_default(&home.join("config.yaml"))
-                .turn_track
-                .warm_build_cache
-        })
-        .unwrap_or_default();
-    let Some(pair) = target_env(&project, &track, &cfg) else {
-        return (None, None);
-    };
-    let name = track
-        .file_name()
-        .and_then(|n| n.to_str())
-        .map(str::to_string);
-    let note = match name {
-        Some(name) if command_triggers(command, &cfg.triggers) => {
-            maybe_warm(project, track.clone(), name, cfg).await
-        }
-        _ => None,
-    };
-    (Some(pair), note)
 }
 
 /// Take a cross-agent cargo slot when `command` runs a build trigger.

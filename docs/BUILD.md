@@ -66,6 +66,31 @@ turn_track:
     turn_target_subdir: turns # target/<this>/<track>/
 ```
 
+### Worktrees created after the agent started (build lanes)
+
+An agent's sandbox fixes which directories may run programs when it starts.
+A linked worktree made later (the normal fleet order) has a `target/` the
+sandbox will not let build scripts run from. Before every `bash` command the
+agent therefore picks a *build lane*, a target dir that was executable when
+the sandbox sealed. The first match wins:
+
+1. The checkout's own `target/` was granted. Nothing changes; inside a turn
+   track the build goes to `target/turns/<track>/` as above.
+2. The checkout is a linked worktree and its main checkout's matching
+   `target/` was granted. The build goes to
+   `<main>/<workspace>/target/turns/<name>/`, where `<name>` is the track name
+   or the worktree's git admin id. It warm-clones from the main checkout's
+   target.
+3. Neither. Nothing is redirected. A `cargo` command gets a one-line note
+   naming the `target/` to add to `processes.spawn.allowed_dirs`, after which
+   the agent must be restarted.
+
+A command that sets `CARGO_TARGET_DIR` or passes `--target-dir` is never
+rerouted. Each lane has an owner marker in `target/turns/.owners/`. A sweep
+keeps a lane while its owner's process is alive or its worktree still
+exists. A lane without a marker is kept for 24 hours. Running `cargo clean`
+in the main checkout also deletes the lanes of its worktrees.
+
 ## Build profiles
 
 - `Cargo.toml` `[profile.dev]` is CI-tuned: `debug = 0`, `incremental = false`.

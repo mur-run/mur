@@ -1,7 +1,7 @@
 //! Closing a turn track: snapshot for undo, promote to the project, record
 //! the outcome in the ledger, destroy the worktree.
 
-use super::turn_track::{remove_turn_target_in_background, track_dir_name, turn_target_dir_of};
+use super::turn_track::{remove_turn_target_in_background, track_dir_name, turn_target_dirs_of};
 use mur_track::{TurnTrack, UndoStore};
 
 /// Snapshot the before-bytes, promote the track to the project, record what
@@ -38,7 +38,7 @@ pub(super) fn close_track(
                     .map(|f| f.to_string_lossy().into_owned())
                     .collect(),
             );
-            let turn_dir = turn_target_dir_of(&track);
+            let turn_dirs = turn_target_dirs_of(&track);
             // Released first because `destroy` consumes the track: if it
             // then fails, the sweep can still take the leftover (#2152).
             super::track_reclaim::release(turn, &track);
@@ -46,7 +46,7 @@ pub(super) fn close_track(
                 tracing::warn!(turn, error = %e, "turn track promoted but not destroyed");
                 (TrackClose::PromotedNotDestroyed, count)
             } else {
-                if let Some(dir) = turn_dir {
+                for dir in turn_dirs {
                     remove_turn_target_in_background(turn, dir);
                 }
                 (TrackClose::Promoted, count)

@@ -296,11 +296,14 @@ Call `bash_wait` to wait longer, `bash_kill` to stop it. Pass `timeout_secs: 0` 
         let mut env =
             super::bash_env::base_env(super::bash_env::child_path(self.secrets.as_deref()));
         env.extend(super::bash_env::ssh_child_env(self.ssh.as_ref()));
-        // Turn track: exec-granted CARGO_TARGET_DIR (+ warm clone). Before the vault so a user secret wins.
-        let (target, warm_note) = super::bash_track::prepare_current_turn(
+        // Build lane: an exec-granted CARGO_TARGET_DIR (+ warm clone), judged
+        // against the installed seal. Before the vault so a user secret wins.
+        let (target, warm_note) = super::bash_lane::prepare(
             &self.session_cwd,
             self.agent.as_ref(),
+            &working_dir,
             &command,
+            crate::sandbox::sealed_exec::sealed_may_exec,
         )
         .await;
         env.extend(target);
