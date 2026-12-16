@@ -7,7 +7,7 @@
 //! because what matters is that startup actually stops — a validator that is
 //! written but never consulted would pass those unit tests.
 
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -53,6 +53,14 @@ fn profile_with_peers(peers: &[(&str, String)]) -> String {
 /// How long the control waits for the listener before calling it a failure.
 const LISTENER_DEADLINE: Duration = Duration::from_secs(30);
 
+/// How long a profile that must be refused gets to exit on its own. A runtime
+/// that skipped the check would bind and keep running, so without a bound the
+/// regression this suite guards against would hang it instead of failing it.
+const REFUSAL_DEADLINE: Duration = Duration::from_secs(30);
+
+/// How often the refusal wait polls for exit.
+const EXIT_POLL: Duration = Duration::from_millis(50);
+
 /// A runtime command over a fresh `MUR_HOME`. The `TempDir` must outlive the
 /// process, so it is handed back alongside the command.
 fn command(peers: &[(&str, String)]) -> (TempDir, Command) {
@@ -69,10 +77,47 @@ fn command(peers: &[(&str, String)]) -> (TempDir, Command) {
 }
 
 /// Run to exit. Only for profiles that must be refused: the check fires before
-/// the listener binds, so the process ends on its own.
+/// the listener binds, so the process ends on its own. One still running at
+/// `REFUSAL_DEADLINE` is killed and fails the test with its stderr so far.
 fn start(peers: &[(&str, String)]) -> std::process::Output {
     let (_tmp, mut cmd) = command(peers);
-    cmd.output().expect("spawn runtime")
+    let mut child = cmd
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn runtime");
+    // Drain stderr on its own thread so a chatty runtime cannot block on a
+    // full pipe while we wait for it to exit.
+    let mut pipe = child.stderr.take().unwrap();
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = pipe.read_to_end(&mut buf);
+        buf
+    });
+    let deadline = Instant::now() + REFUSAL_DEADLINE;
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("poll runtime") {
+            break Some(status);
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(EXIT_POLL);
+    };
+    let stderr = reader.join().expect("stderr reader");
+    let Some(status) = status else {
+        panic!(
+            "runtime was still running after {REFUSAL_DEADLINE:?}; it must refuse to start.\nstderr:\n{}",
+            String::from_utf8_lossy(&stderr)
+        );
+    };
+    std::process::Output {
+        status,
+        stdout: Vec::new(),
+        stderr,
+    }
 }
 
 fn key() -> String {
