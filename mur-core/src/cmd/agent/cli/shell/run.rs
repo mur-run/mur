@@ -489,6 +489,10 @@ fn end_of(status: std::process::ExitStatus) -> ShellEnd {
     }
 }
 
+/// How long [`refuse_child`] waits in the foreground for a killed child to be
+/// reaped before handing the rest of the wait to a background task.
+pub const REFUSE_REAP_GRACE: Duration = Duration::from_secs(2);
+
 /// Dispose of a child that was spawned but found no shell or job slot (#2870).
 ///
 /// Killing the group is not enough: the child must also be reaped, or it
@@ -496,11 +500,48 @@ fn end_of(status: std::process::ExitStatus) -> ShellEnd {
 /// "owned" after the OS recycles it for an unrelated process — which murmur
 /// would then be willing to signal (#2851). [`run`] does both for a child
 /// that got a slot; this is the same ending for one that did not.
+///
+/// The caller is never held longer than [`REFUSE_REAP_GRACE`]: a child that
+/// outlives both kills is left to a background task that keeps waiting. The
+/// claim is released only after a reap, never when the grace runs out — the
+/// child may still be alive then, and releasing would let its number be
+/// treated as a stranger's while it is in fact still ours.
 pub async fn refuse_child(mut child: tokio::process::Child, owned: OwnedPid) {
     signal_group(owned, SIGKILL_NUM);
-    // Reap before releasing, as `run` does: until the wait returns the number
-    // is still ours. An `Err` means there is nothing left to wait for.
-    let _ = child.wait().await;
+    // Fallback for the direct child: `killpg` reports success when it reaches
+    // ANY member and fails outright on EPERM, so the group kill alone does not
+    // prove the shell itself got it. The child is not yet reaped, so its pid
+    // is still ours and this cannot hit a stranger. Skipped once the child has
+    // exited: on Windows, terminating an exited process is an error, and the
+    // warning would be noise. `try_wait` keeps the status for `wait` below.
+    if matches!(child.try_wait(), Ok(None))
+        && let Err(e) = child.start_kill()
+    {
+        tracing::warn!(pid = owned.pid(), error = %e, "refused child: direct kill failed");
+    }
+    match tokio::time::timeout(REFUSE_REAP_GRACE, child.wait()).await {
+        Ok(r) => reaped(r, owned),
+        Err(_) => {
+            tracing::warn!(
+                pid = owned.pid(),
+                grace = ?REFUSE_REAP_GRACE,
+                "refused child not reaped within the grace; waiting in the background"
+            );
+            tokio::spawn(async move { reaped(child.wait().await, owned) });
+        }
+    }
+}
+
+/// Release `owned` once its wait has returned. Reap before releasing, as
+/// `run` does: until the wait returns the number is still ours.
+fn reaped(r: std::io::Result<std::process::ExitStatus>, owned: OwnedPid) {
+    // An `Err` here is not expected for a child we spawned and still hold. It
+    // is logged rather than trusted: the likeliest cause is that something
+    // else reaped it (SIGCHLD set to ignore, for one), but that is not proven,
+    // so the claim is released on the same terms as a clean reap.
+    if let Err(e) = r {
+        tracing::warn!(pid = owned.pid(), error = %e, "refused child: wait failed; releasing the claim anyway");
+    }
     owned::release(owned);
 }
 
