@@ -9,10 +9,11 @@
 //! becomes the v1 part it came from.
 //!
 //! Folding rules:
-//! - `raw` with an image media type (`image/<subtype>`, any case) becomes
-//!   `Data{mimeType, data:{base64, filename?, metadata?}}`, the shape the
-//!   runtime already renders as an image. The media type is lowercased so
-//!   the runtime's image check matches it.
+//! - `raw` with an image media type (`image/<subtype>`, any case, optional
+//!   `;` parameters) becomes `Data{mimeType, data:{base64, filename?,
+//!   metadata?}}`, the shape the runtime already renders as an image. Only
+//!   the `type/subtype` is lowercased, so the runtime's image check matches
+//!   it; parameters keep their case.
 //! - any other `raw` becomes `File{file:{bytes, mimeType?, name?}, metadata?}`.
 //! - `url` becomes `File{file:{uri, mimeType?, name?}, metadata?}`.
 //! - `data` becomes `Data{mimeType: mediaType or application/json, data}`.
@@ -23,10 +24,16 @@
 //! (`mediaType` / `filename` not a string, `metadata` not an object) are
 //! dropped, never carried into a legacy part that would refuse them.
 //!
-//! The round trip gives back the same part for every well-formed v1 part,
-//! except that an image media type comes back lowercased. Outbound, a
-//! `Data` part is a v1 `data` part unless it is exactly the image shape
-//! above; its JSON is never searched for `raw` / `url` keys.
+//! What does not round-trip: an image media type comes back with its
+//! `type/subtype` lowercased; `filename` / `metadata` on a `text` part are
+//! dropped (legacy `Text` has nowhere to hold them); a `data` part with no
+//! `mediaType` comes back with `application/json`.
+//!
+//! Outbound, a legacy `Data` part is a v1 `data` part unless it is exactly
+//! the image shape above (an image media type and a body of a string
+//! `base64`, an optional string `filename` and an optional object
+//! `metadata`, nothing else); then it goes out as `raw`. Its JSON is never
+//! searched for `raw` / `url` keys.
 
 use serde_json::{Map, Value, json};
 
@@ -39,12 +46,27 @@ const CONTENT_KEYS: [&str; 4] = ["text", "raw", "url", "data"];
 const IMAGE_BODY_KEYS: [&str; 3] = ["base64", "filename", "metadata"];
 const IMAGE_PREFIX: &str = "image/";
 
+/// The `type/subtype` of a media type, before any `;` parameters.
+fn essence(media: &str) -> &str {
+    media.split(';').next().unwrap_or_default().trim()
+}
+
 /// `image/<subtype>`, compared without case (media types are
-/// case-insensitive) and with a non-empty subtype.
+/// case-insensitive) and with a non-empty subtype. Parameters are ignored.
 fn is_image(media: &str) -> bool {
-    media.len() > IMAGE_PREFIX.len()
-        && media.is_char_boundary(IMAGE_PREFIX.len())
-        && media[..IMAGE_PREFIX.len()].eq_ignore_ascii_case(IMAGE_PREFIX)
+    let head = essence(media);
+    head.len() > IMAGE_PREFIX.len()
+        && head.is_char_boundary(IMAGE_PREFIX.len())
+        && head[..IMAGE_PREFIX.len()].eq_ignore_ascii_case(IMAGE_PREFIX)
+}
+
+/// `media` with its `type/subtype` lowercased and its parameters (whose
+/// values can be case-sensitive) untouched.
+fn lowercase_essence(media: &str) -> String {
+    match media.split_once(';') {
+        Some((_, params)) => format!("{};{params}", essence(media).to_ascii_lowercase()),
+        None => essence(media).to_ascii_lowercase(),
+    }
 }
 
 fn str_field<'a>(p: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
@@ -94,7 +116,7 @@ fn image_from_v1(p: &Map<String, Value>, mime: &str, raw: &Value) -> Value {
     if let Some(m) = object_field(p, "metadata") {
         body.insert("metadata".into(), m.clone());
     }
-    json!({ "kind": "data", "mimeType": mime.to_ascii_lowercase(), "data": body })
+    json!({ "kind": "data", "mimeType": lowercase_essence(mime), "data": body })
 }
 
 /// A v1 `raw` / `url` part as a legacy `File` part whose body holds the
@@ -158,11 +180,18 @@ fn image_to_v1(mime: &str, data: &Value) -> Option<Value> {
     if body.keys().any(|k| !IMAGE_BODY_KEYS.contains(&k.as_str())) {
         return None;
     }
-    let mut out = json!({ "raw": b64, "mediaType": mime });
-    if let Some(name) = str_field(body, "filename") {
-        out["filename"] = json!(name);
+    // A wrongly typed optional field means this is not the image shape but
+    // user JSON; send it as `data` rather than drop the field.
+    let name = body.get("filename");
+    let meta = body.get("metadata");
+    if name.is_some_and(|v| !v.is_string()) || meta.is_some_and(|v| !v.is_object()) {
+        return None;
     }
-    if let Some(m) = object_field(body, "metadata") {
+    let mut out = json!({ "raw": b64, "mediaType": mime });
+    if let Some(name) = name {
+        out["filename"] = name.clone();
+    }
+    if let Some(m) = meta {
         out["metadata"] = m.clone();
     }
     Some(out)

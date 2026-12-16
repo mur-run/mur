@@ -135,7 +135,65 @@ fn wrongly_typed_optional_fields_are_dropped() {
         let legacy = part_from_v1(&v1);
         serde_json::from_value::<MessagePart>(legacy.clone())
             .unwrap_or_else(|e| panic!("refused {legacy}: {e}"));
+        let body = legacy.get("file").unwrap_or(&legacy["data"]);
+        for key in ["name", "filename", "mimeType"] {
+            if key == "mimeType" && legacy["kind"] == "data" {
+                continue; // the image's own media type, well-typed
+            }
+            assert!(body.get(key).is_none(), "{key} kept in {legacy}");
+        }
+        assert!(body.get("metadata").is_none(), "metadata kept in {legacy}");
+        assert!(
+            legacy.get("metadata").is_none(),
+            "metadata kept in {legacy}"
+        );
     }
+}
+
+/// An image-looking `Data` body with a wrongly typed optional field is
+/// user JSON, not the image shape: it goes out as v1 `data` whole
+/// (re-review point A).
+#[test]
+fn an_image_body_with_wrongly_typed_fields_goes_out_as_data() {
+    for data in [
+        json!({ "base64": "aGk=", "filename": 42, "metadata": ["important"] }),
+        json!({ "base64": "aGk=", "filename": 42 }),
+        json!({ "base64": "aGk=", "metadata": "x" }),
+    ] {
+        let legacy = json!({ "kind": "data", "mimeType": "image/png", "data": data });
+        assert_eq!(
+            part_to_v1(&legacy),
+            json!({ "data": data, "mediaType": "image/png" })
+        );
+    }
+}
+
+/// Only the `type/subtype` is lowercased; parameter values keep their case,
+/// and an empty subtype before parameters is not an image (re-review B).
+#[test]
+fn media_type_parameters_keep_their_case() {
+    let legacy = part_from_v1(&json!({
+        "raw": "aGk=", "mediaType": "Image/SVG+XML; profile=\"https://example.org/ProfileA\"",
+    }));
+    assert_eq!(
+        legacy["mimeType"],
+        "image/svg+xml; profile=\"https://example.org/ProfileA\""
+    );
+    let empty = part_from_v1(&json!({ "raw": "aGk=", "mediaType": "image/;foo=bar" }));
+    assert_eq!(empty["kind"], "file", "{empty}");
+    assert_eq!(empty["file"]["mimeType"], "image/;foo=bar");
+}
+
+/// The pre-#2875 `Data{url, filename}` shape is ordinary JSON now: it goes
+/// out as v1 `data`, unchanged (re-review D).
+#[test]
+fn a_legacy_data_url_shape_goes_out_as_data() {
+    let data = json!({ "url": "https://x/a.pdf", "filename": "a.pdf" });
+    let legacy = json!({ "kind": "data", "mimeType": "application/pdf", "data": data });
+    assert_eq!(
+        part_to_v1(&legacy),
+        json!({ "data": data, "mediaType": "application/pdf" })
+    );
 }
 
 /// A url part with a filename comes back with it.
