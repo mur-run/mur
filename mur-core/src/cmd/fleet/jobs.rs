@@ -17,7 +17,7 @@ use super::store;
 /// this long has passed since `started_at`. This is an age heuristic: it does
 /// not check whether a run is still alive, so a live run that reaches the age
 /// check past this age is marked too.
-const RUNNING_GRACE_SECS: i64 = 6 * 60 * 60; // 6h
+pub(crate) const RUNNING_GRACE_SECS: i64 = 6 * 60 * 60; // 6h
 
 pub(crate) fn jobs_dir(mur_home: &Path, fleet: &str) -> PathBuf {
     store::state_dir(mur_home, fleet).join("jobs")

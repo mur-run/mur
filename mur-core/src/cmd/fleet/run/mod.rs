@@ -100,7 +100,7 @@ pub fn resolve_run_goal(
         // Explicit arg: enqueue and persist (one-shot, marked Done on finish).
         let job = super::jobs::enqueue_job(mur_home, name, &text, "cli")?;
         let Some(claimed) = claim(mur_home, name, Pick::Id(&job.id))? else {
-            bail!("job {} was canceled before this run could claim it", job.id);
+            bail!("job {} is no longer queued and cannot be claimed", job.id);
         };
         Some(claimed)
     } else {
