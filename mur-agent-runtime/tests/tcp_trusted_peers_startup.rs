@@ -30,6 +30,12 @@ fn profile_with_peers(peers: &[(&str, String)]) -> String {
     // agent running this suite) cannot apply its own; without this the run
     // would stop at the sandbox check and never reach the TCP one.
     v["entitlements"]["fail_closed_on_sandbox_error"] = serde_yaml_ng::Value::Bool(false);
+    // Restricted outbound makes Landlock handle every AccessNet right, and the
+    // seal only grants ConnectTcp, so on Linux the post-seal TCP bind gets
+    // EACCES. Unrestricted outbound leaves AccessNet unhandled, keeping this
+    // test about trusted_peers rather than about the seal's bind grants.
+    v["entitlements"]["network"]["outbound"]["mode"] =
+        serde_yaml_ng::Value::String("unrestricted".into());
     v["trusted_peers"] = serde_yaml_ng::Value::Sequence(
         peers
             .iter()
