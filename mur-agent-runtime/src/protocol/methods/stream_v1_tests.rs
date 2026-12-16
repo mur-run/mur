@@ -66,15 +66,53 @@ fn params() -> Value {
     })
 }
 
-/// Every frame the handler sent before returning, heartbeats dropped.
+/// Every frame the handler sent before returning. Nothing is filtered: a
+/// v1 stream carries no notification, heartbeats included.
 fn drain(rx: &mut mpsc::Receiver<Value>) -> Vec<Value> {
     let mut out = vec![];
     while let Ok(f) = rx.try_recv() {
-        if f.get("method").and_then(Value::as_str) != Some("turn/heartbeat") {
-            out.push(f);
-        }
+        out.push(f);
     }
     out
+}
+
+/// Answers after a pause long enough for several heartbeats.
+struct Slow;
+
+#[async_trait]
+impl LlmClient for Slow {
+    async fn generate(&self, req: LlmRequest) -> Result<LlmResponse, LlmError> {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        Chunky.generate(req).await
+    }
+
+    fn model_name(&self) -> &str {
+        "slow"
+    }
+}
+
+/// An official v1 client fails the whole stream on a JSON-RPC notification
+/// (a2a-sdk 1.4.1), so a turn that beats on a legacy connection must not
+/// beat on a v1 stream.
+#[tokio::test]
+async fn a_v1_stream_carries_no_heartbeat() {
+    let h = SendStreamingMessageHandler::new(
+        MessageSendHandler::new(Arc::new(TaskRunner::with_llm(Arc::new(Slow))))
+            .with_heartbeat_interval(std::time::Duration::from_millis(20)),
+    );
+    let (tx, mut rx) = mpsc::channel(256);
+    h.handle(Some(params()), &v1_ctx(Some(tx)))
+        .await
+        .expect("turn runs");
+    let frames = drain(&mut rx);
+    assert!(!frames.is_empty());
+    for f in &frames {
+        assert_eq!(f["id"], json!(7), "{f}");
+        assert!(
+            f.get("method").is_none(),
+            "notification on a v1 stream: {f}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -259,6 +297,14 @@ impl LlmClient for Parker {
             .expect("a v1 stream watches")
             .await
             .unwrap();
+        // What the approval gate and the beat send while parked: the prompt
+        // is folded into the stream, the beat never reaches it.
+        let frames = runner.client_notifier_for_tests("t-stream").await.unwrap();
+        for method in ["tool/approval_needed", "turn/heartbeat"] {
+            let params = json!({ "task_id": "t-stream", "hitl_id": "h1" });
+            let frame = json!({ "jsonrpc": "2.0", "method": method, "params": params });
+            frames.send(frame).await.unwrap();
+        }
         reg.resume("t-stream")
             .expect("still watched")
             .await
@@ -289,7 +335,11 @@ async fn an_approval_wait_streams_input_required_then_working_in_order() {
         .iter()
         .map(|f| {
             let r = &f["result"];
-            if let Some(s) = r["statusUpdate"]["status"]["state"].as_str() {
+            let prompt = &r["statusUpdate"]["metadata"]["mur.notification"];
+            if let Some(m) = prompt["method"].as_str() {
+                assert_eq!(prompt["params"]["hitl_id"], "h1");
+                format!("prompt:{m}")
+            } else if let Some(s) = r["statusUpdate"]["status"]["state"].as_str() {
                 s.to_string()
             } else if let Some(t) = r["artifactUpdate"]["artifact"]["parts"][0]["text"].as_str() {
                 format!("text:{t}")
@@ -306,6 +356,7 @@ async fn an_approval_wait_streams_input_required_then_working_in_order() {
             "task",
             "text:before ",
             "TASK_STATE_INPUT_REQUIRED",
+            "prompt:tool/approval_needed",
             "TASK_STATE_WORKING",
             "text:after",
             "last",
@@ -499,9 +550,10 @@ async fn a_v1_stream_runs_over_stdio() {
     let mut frames = vec![];
     while let Some(line) = lines.next_line().await.unwrap() {
         let f: Value = serde_json::from_str(&line).unwrap();
-        if f.get("method").and_then(Value::as_str) == Some("turn/heartbeat") {
-            continue;
-        }
+        assert!(
+            f.get("method").is_none(),
+            "notification on a v1 stream: {f}"
+        );
         let done = f["result"]["statusUpdate"]["status"]["state"] == "TASK_STATE_COMPLETED";
         frames.push(f);
         if done {

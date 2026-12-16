@@ -77,7 +77,9 @@ async fn bg_takes_the_bang_command_before_the_turn() {
     let (tx, _rx) = mpsc::channel(16);
     let (mut app, task, _) = running_turn();
     let (c, _r) = tokio::sync::oneshot::channel();
-    app.shell.begin(0, c).unwrap();
+    app.shell
+        .begin(super::super::shell::OwnedPid::unowned(0), c)
+        .unwrap();
     app.begin_shell("sleep 9");
     handle_slash(&mut app, SlashCmd::Bg, &tx).await;
     assert_eq!(app.jobs.len(), 1, "first press: the command");

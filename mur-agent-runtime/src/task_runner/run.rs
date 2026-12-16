@@ -666,6 +666,19 @@ impl TaskRunner {
         &self.registry
     }
 
+    /// The sink a running turn's approval prompts and step frames go to.
+    #[cfg(test)]
+    pub(crate) async fn client_notifier_for_tests(
+        &self,
+        id: &str,
+    ) -> Option<tokio::sync::mpsc::Sender<serde_json::Value>> {
+        self.client_notifiers
+            .lock()
+            .await
+            .get(id)
+            .map(|(tx, _)| tx.clone())
+    }
+
     /// Unix timestamp of the last inbound task (`run_sync`/`start_async`).
     /// Returns 0 if no task has been handled yet.
     pub fn last_activity_at(&self) -> i64 {

@@ -11,6 +11,7 @@ use tokio::io::AsyncReadExt;
 use tokio::sync::{mpsc, oneshot};
 
 use super::super::stream::StreamMsg;
+use super::owned::{self, OwnedPid};
 use super::spool::Spool;
 
 /// Cap on the `!command` block forwarded to the agent. Value unchanged from
@@ -117,38 +118,6 @@ pub const SIGTERM_NUM: i32 = 0;
 #[cfg(not(unix))]
 pub const SIGKILL_NUM: i32 = 0;
 
-/// Pids of children murmur has spawned and not yet reaped (#2851).
-///
-/// A pid is a number, not an identity: once the child is reaped the OS may
-/// hand it to an unrelated process, yet the slot and the job table keep the
-/// number until the UI handles `ShellDone`. A quit, `/kill` or `Drop` in that
-/// gap would signal a group murmur no longer owns — on Windows
-/// `taskkill /F /T` would take a stranger's whole tree. So the number is
-/// claimed at spawn, released in the same task that reaps the child, and
-/// [`signal_group`] refuses anything not claimed.
-static OWNED_PIDS: std::sync::Mutex<std::collections::BTreeSet<u32>> =
-    std::sync::Mutex::new(std::collections::BTreeSet::new());
-
-fn owned_pids() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<u32>> {
-    // A poisoned set is still a valid set: nothing here can leave it half-edited.
-    OWNED_PIDS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-/// Whether murmur still owns `pid`: spawned by us and not yet reaped.
-fn owns_pid(pid: u32) -> bool {
-    owned_pids().contains(&pid)
-}
-
-pub(super) fn claim_pid(pid: u32) {
-    owned_pids().insert(pid);
-}
-
-pub(super) fn release_pid(pid: u32) {
-    owned_pids().remove(&pid);
-}
-
 /// Signal a whole process group.
 ///
 /// Deliberately a local copy rather than `mur-agent-runtime`'s: the shared
@@ -160,25 +129,32 @@ pub(super) fn release_pid(pid: u32) {
 /// `cargo`'s `rustc` children running.
 ///
 /// Returns whether the signal was delivered or the group was already gone;
-/// `false` means a live group may remain and the caller may retry. A pid
-/// murmur no longer owns (see [`OWNED_PIDS`]: never spawned by us, or already
-/// reaped) counts as gone and is never signalled (#2851).
+/// `false` means a live group may remain and the caller may retry. A claim
+/// murmur no longer holds (see [`super::owned`]: never spawned by us, already
+/// reaped, or the number since recycled into another job) counts as gone and
+/// is never signalled (#2851, #2872). The ownership table stays locked until
+/// the signal is out, so a release cannot interleave.
 #[cfg(unix)]
-pub fn signal_group(pid: u32, sig: i32) -> bool {
+pub fn signal_group(owned: OwnedPid, sig: i32) -> bool {
     // `killpg(0, …)` does NOT mean "no process" — POSIX defines pgid 0 as
     // THE CALLER'S OWN GROUP, so passing it here would signal murmur and the
     // terminal session it runs in. `spawn` refuses to produce a 0, which is
     // the real defence; this is the second lock on that door, and it also
     // lets a state-machine test use 0 to mean "no real process".
-    if pid == 0 || !owns_pid(pid) {
-        return true;
-    }
-    // SAFETY: `pid` came from `Child::id()` of a child spawned as its own
+    // SAFETY: the pid came from `Child::id()` of a child spawned as its own
     // group leader (`setsid` in `spawn`, `process_group(0)` in `spawn_argv`),
     // so it is also the group id. `killpg` on a raw pgid has no memory-safety
     // hazard; a group that is already gone gives ESRCH.
-    let rc = unsafe { libc::killpg(pid as libc::pid_t, sig) };
-    // A group that is already gone is the outcome the caller wanted.
+    let rc = owned::while_owned(owned, |pid| {
+        // `killpg(0, …)` does NOT mean "no process" — POSIX defines pgid 0
+        // as THE CALLER'S OWN GROUP, so passing it here would signal murmur
+        // and the terminal session it runs in. `spawn` refuses to produce a
+        // 0, which is the real defence; this is the second lock on that door.
+        (pid != 0).then(|| unsafe { libc::killpg(pid as libc::pid_t, sig) })
+    })
+    .flatten();
+    // An unowned claim and a group that is already gone are both the
+    // outcome the caller wanted.
     //
     // Limit: `killpg` succeeds when it reaches ANY member, so `true` does not
     // prove every member got it — a member it may not signal (a setuid child,
@@ -186,26 +162,37 @@ pub fn signal_group(pid: u32, sig: i32) -> bool {
     // comes back as EPERM (→ `false`). Nothing here can enumerate a group
     // cheaply, and nothing on Unix gates on this result: quit never disarms
     // `Drop` there (only Windows does), so the backstop pass still runs.
-    rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    match rc {
+        None => true,
+        Some(rc) => rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH),
+    }
 }
 
 /// Windows: a tree kill, which reaches children but — unlike a Job Object —
 /// does not bind a process that deliberately detaches. Spec §3.7 states that
 /// weaker guarantee rather than pretending D5 holds identically here.
+///
+/// The ownership table stays locked across the whole `taskkill`, a process
+/// launch: without that, the waiter could release and drop the child's handle
+/// in between, freeing the number for a stranger's tree (#2872). Claims and
+/// releases wait that long; nothing else does.
 #[cfg(not(unix))]
-pub fn signal_group(pid: u32, _sig: i32) -> bool {
-    if pid == 0 || !owns_pid(pid) {
-        return true;
-    }
-    let exit = std::process::Command::new("taskkill")
-        .args(["/F", "/T", "/PID", &pid.to_string()])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .ok()
-        .and_then(|st| st.code());
-    taskkill_outcome(exit, || pid_listed(pid))
+pub fn signal_group(owned: OwnedPid, _sig: i32) -> bool {
+    owned::while_owned(owned, |pid| {
+        if pid == 0 {
+            return true;
+        }
+        let exit = std::process::Command::new("taskkill")
+            .args(["/F", "/T", "/PID", &pid.to_string()])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .ok()
+            .and_then(|st| st.code());
+        taskkill_outcome(exit, || pid_listed(pid))
+    })
+    .unwrap_or(true)
 }
 
 /// Judge one `taskkill /F /T` run. Exit 0 is the only code taken at its
@@ -350,7 +337,7 @@ impl TermSize {
 pub async fn spawn(
     cmd: &str,
     size: Option<TermSize>,
-) -> std::io::Result<(tokio::process::Child, u32)> {
+) -> std::io::Result<(tokio::process::Child, OwnedPid)> {
     use tokio::process::Command;
     #[cfg(unix)]
     let (shell, flag) = (
@@ -405,8 +392,7 @@ pub async fn spawn(
             "spawned shell reported no pid; refusing to run a command we could not signal",
         ));
     };
-    claim_pid(pid);
-    Ok((child, pid))
+    Ok((child, owned::claim(pid)))
 }
 
 /// Start an argv-shaped command as its own process group.
@@ -419,7 +405,7 @@ pub async fn spawn_argv(
     program: &std::path::Path,
     args: &[String],
     env: &[(&str, &str)],
-) -> std::io::Result<(tokio::process::Child, u32)> {
+) -> std::io::Result<(tokio::process::Child, OwnedPid)> {
     use tokio::process::Command;
 
     let mut command = Command::new(program);
@@ -439,8 +425,7 @@ pub async fn spawn_argv(
             "spawned command reported no pid; refusing to run a command we could not signal",
         ));
     };
-    claim_pid(pid);
-    Ok((child, pid))
+    Ok((child, owned::claim(pid)))
 }
 
 /// Read one pipe to EOF, forwarding decoded text.
@@ -517,7 +502,7 @@ fn end_of(status: std::process::ExitStatus) -> ShellEnd {
 /// is backgrounded and nobody is reading `tx`.
 pub async fn run(
     child: tokio::process::Child,
-    pid: u32,
+    owned: OwnedPid,
     gen_id: u64,
     tx: mpsc::Sender<StreamMsg>,
     cancel: oneshot::Receiver<()>,
@@ -548,9 +533,10 @@ pub async fn run(
     let (done_tx, mut done_rx) = oneshot::channel();
     tokio::spawn(async move {
         let status = child.wait().await;
-        // Reaped: the pid is no longer ours (#2851). Release it here, before
-        // anything else can observe the exit and signal a recycled number.
-        release_pid(pid);
+        // Exited: the pid is no longer ours (#2851). Release it here, before
+        // anything else can observe the exit, and before `child` (on Windows,
+        // the handle that keeps the number from being reused) is dropped.
+        owned::release(owned);
         let _ = done_tx.send(status);
     });
 
@@ -578,7 +564,7 @@ pub async fn run(
             }
             _ = &mut cancel, if !cancelled => {
                 cancelled = true;
-                signal_group(pid, SIGTERM_NUM);
+                signal_group(owned, SIGTERM_NUM);
                 // D5: the escalation is OWNED BY THIS LOOP, not detached. A
                 // child that exits inside the grace breaks below and drops
                 // this timer, so no delayed `killpg` is ever left in flight —
@@ -589,7 +575,7 @@ pub async fn run(
             () = async { escalate.as_mut().expect("guarded by the condition").await },
                  if escalate.is_some() =>
             {
-                signal_group(pid, SIGKILL_NUM);
+                signal_group(owned, SIGKILL_NUM);
                 escalate = None; // fires once
             }
         }

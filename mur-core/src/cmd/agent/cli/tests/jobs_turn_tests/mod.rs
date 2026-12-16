@@ -16,7 +16,10 @@ fn start_job(app: &mut App, cmd: &str) -> u64 {
 /// signal hook, never delivered, so pick one that is not a live process.
 fn start_job_with_pid(app: &mut App, cmd: &str, pid: u32) -> u64 {
     let (c_tx, _c_rx) = tokio::sync::oneshot::channel();
-    let gen_id = app.shell.begin(pid, c_tx).expect("slot");
+    let gen_id = app
+        .shell
+        .begin(shell::OwnedPid::unowned(pid), c_tx)
+        .expect("slot");
     app.begin_shell(cmd);
     jobs_cmd::detach_foreground(app).expect("detached");
     gen_id
@@ -53,7 +56,7 @@ fn insert_job(
         .insert(
             shell::Detached {
                 gen_id,
-                pid: 0,
+                pid: shell::OwnedPid::unowned(0),
                 cancel: t,
             },
             cmd.into(),

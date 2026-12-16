@@ -3,6 +3,7 @@
 use crate::llm::RequestIntent;
 use crate::protocol::a2a_server::{HandlerError, MethodHandler, RequestContext};
 use crate::protocol::methods::stream_v1::V1Stream;
+use crate::protocol::methods::stream_v1_sink::V1Sink;
 use crate::task_runner::task_subscribers::TaskEvent;
 use crate::task_runner::{TaskOutcome, TaskRunner, TaskSpec};
 use crate::telemetry_writer::Event;
@@ -268,7 +269,8 @@ pub(crate) fn v1_task_of(runner: &TaskRunner, task: &Task, context_id: Option<St
 impl MessageSendHandler {
     /// One turn, start to end. `v1` set means the caller asked for a v1
     /// stream (`SendStreamingMessage`): its frames replace `message/delta`
-    /// on this connection. `turn/heartbeat` and HITL frames are unchanged.
+    /// on this connection, and its notifications are folded or dropped
+    /// (see [`V1Sink`]).
     pub(crate) async fn run_turn(
         &self,
         p: Value,
@@ -385,6 +387,17 @@ impl MessageSendHandler {
         // ONLY this client); fall back to any baked-in notifier for transports
         // that don't route per-connection.
         let stream_notifier = ctx.notifier.clone().or_else(|| self.notifier.clone());
+        // A v1 stream carries stream events only: every frame of this turn
+        // goes through a sink that folds approval prompts into a
+        // `statusUpdate` and drops the other notifications.
+        let v1_sink = match (&v1, &stream_notifier) {
+            (Some(v), Some(n)) => Some(V1Sink::new(n.clone(), v.clone())),
+            _ => None,
+        };
+        let stream_notifier = match &v1_sink {
+            Some(s) => Some(s.sender()),
+            None => stream_notifier,
+        };
         let outcome = match stream_notifier {
             Some(notifier) => {
                 // #2712: before the turn can be moved, so a move to the
@@ -513,6 +526,10 @@ impl MessageSendHandler {
                     for frame in v.closing() {
                         let _ = notifier_for_close.send(frame).await;
                     }
+                }
+                // Everything above reaches the wire before the response does.
+                if let Some(s) = &v1_sink {
+                    s.flush().await;
                 }
                 self.runner.unwatch_task_state(&turn_task_id);
                 {

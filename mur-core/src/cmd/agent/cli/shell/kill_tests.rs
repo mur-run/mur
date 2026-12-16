@@ -8,13 +8,13 @@
 use super::*;
 
 /// pid and signal of every call, in order.
-type Calls = Vec<(u32, i32)>;
+type Calls = Vec<(OwnedPid, i32)>;
 
 /// pid 0 is never delivered by the real `signal_group` (it returns early), so
 /// a test that ends with the pid still in the slot cannot make the real
 /// `Drop` signal an unrelated process group. The injected signaller records
 /// the pid whatever it is.
-const PID: u32 = 0;
+const PID: OwnedPid = OwnedPid::unowned(0);
 
 fn running() -> ShellState {
     let mut s = ShellState::default();
@@ -25,14 +25,14 @@ fn running() -> ShellState {
     s
 }
 
-fn signaller(calls: &mut Calls, confirmed: bool) -> impl FnMut(u32, i32) -> bool + '_ {
+fn signaller(calls: &mut Calls, confirmed: bool) -> impl FnMut(OwnedPid, i32) -> bool + '_ {
     move |pid, sig| {
         calls.push((pid, sig));
         confirmed
     }
 }
 
-const TERM_KILL: [(u32, i32); 2] = [(PID, SIGTERM_NUM), (PID, SIGKILL_NUM)];
+const TERM_KILL: [(OwnedPid, i32); 2] = [(PID, SIGTERM_NUM), (PID, SIGKILL_NUM)];
 
 #[test]
 fn confirmed_hard_cancel_leaves_the_slot_idle() {
@@ -132,13 +132,13 @@ fn kill_group_with_reports_the_kill_not_the_term() {
     // Tell TERM from KILL by call order, not by signal number: on Windows
     // both constants are 0, so comparing `sig` cannot separate them.
     let mut n = 0;
-    let mut term_fails_kill_ok = |_pid: u32, _sig: i32| {
+    let mut term_fails_kill_ok = |_pid: OwnedPid, _sig: i32| {
         n += 1;
         n == 2
     };
     assert!(kill_group_with(PID, &mut term_fails_kill_ok));
     let mut n = 0;
-    let mut term_ok_kill_fails = |_pid: u32, _sig: i32| {
+    let mut term_ok_kill_fails = |_pid: OwnedPid, _sig: i32| {
         n += 1;
         n == 1
     };

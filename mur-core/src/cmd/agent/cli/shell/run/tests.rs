@@ -81,7 +81,8 @@ async fn spawn_exports_the_supplied_terminal_size() {
 #[cfg(unix)]
 #[tokio::test]
 async fn spawn_detaches_the_child_from_the_terminal() {
-    let (mut child, pid) = spawn("sleep 5", None).await.expect("spawn");
+    let (mut child, owned) = spawn("sleep 5", None).await.expect("spawn");
+    let pid = owned.pid();
     // SAFETY: plain queries on a pid we own and have not reaped.
     let (sid, pgid) = unsafe {
         (
@@ -90,11 +91,11 @@ async fn spawn_detaches_the_child_from_the_terminal() {
         )
     };
     // The whole group, as the quit path does: `kill()` would orphan `sleep`.
-    signal_group(pid, SIGKILL_NUM);
+    signal_group(owned, SIGKILL_NUM);
     let _ = child.wait().await;
     // Reaped here, not by `run`'s waiter: release it the way the waiter would
     // so a recycled pid is not left owned for parallel tests (#2851).
-    release_pid(pid);
+    super::owned::release(owned);
     assert_eq!(sid, pid as libc::pid_t, "session leader");
     assert_eq!(pgid, pid as libc::pid_t, "group leader");
 }
@@ -551,7 +552,10 @@ async fn signal_group_ignores_a_pid_it_does_not_own() {
         .spawn()
         .expect("spawn stranger");
     let pid = stranger.id();
-    assert!(signal_group(pid, SIGKILL_NUM), "unowned pid reads as gone");
+    assert!(
+        signal_group(OwnedPid::unowned(pid), SIGKILL_NUM),
+        "unowned pid reads as gone"
+    );
     tokio::time::sleep(Duration::from_millis(100)).await;
     let alive = stranger.try_wait().expect("try_wait").is_none();
     // Clean up regardless of the verdict.
@@ -568,11 +572,17 @@ async fn run_releases_the_pid_once_the_child_is_reaped() {
     let (tx, mut rx) = mpsc::channel(256);
     let (_c_tx, c_rx) = oneshot::channel();
     let (child, pid) = spawn("true", None).await.expect("spawn");
-    assert!(owns_pid(pid), "a spawned child is owned until reaped");
+    assert!(
+        super::owned::owns(pid),
+        "a spawned child is owned until reaped"
+    );
     let end = run(child, pid, 1, tx, c_rx, None).await;
     while rx.try_recv().is_ok() {}
     assert!(matches!(end, ShellEnd::Exited(0)), "{end:?}");
-    assert!(!owns_pid(pid), "pid still owned after the child was reaped");
+    assert!(
+        !super::owned::owns(pid),
+        "pid still owned after the child was reaped"
+    );
 }
 
 /// #2851: an owned live group is still signalled normally.
@@ -586,7 +596,83 @@ async fn signal_group_still_kills_an_owned_group() {
         .expect("child dies")
         .expect("wait");
     // Reaped here, not by `run`'s waiter (#2851).
-    release_pid(pid);
+    super::owned::release(pid);
     assert!(!status.success());
-    assert!(!owns_pid(pid), "pid still owned after the child was reaped");
+    assert!(
+        !super::owned::owns(pid),
+        "pid still owned after the child was reaped"
+    );
+}
+
+/// #2872: a job's handle outlives its claim. Once the number is reclaimed for
+/// another job, the stale handle must not reach the new group, while the new
+/// job's own handle still does. A live group stands in for the recycled pid.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_stale_handle_cannot_signal_a_recycled_pid() {
+    use std::os::unix::process::CommandExt;
+    let mut other_job = std::process::Command::new("sleep")
+        .arg("30")
+        .process_group(0)
+        .spawn()
+        .expect("spawn the second job");
+    let pid = other_job.id();
+    // The first job's claim on that number, already given up when it exited…
+    let stale = owned::claim(pid);
+    owned::release(stale);
+    // …and the second job's claim on the same number.
+    let fresh = owned::claim(pid);
+
+    assert!(
+        signal_group(stale, SIGKILL_NUM),
+        "a stale claim reads as gone"
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let survived = other_job.try_wait().expect("try_wait").is_none();
+
+    let delivered = signal_group(fresh, SIGKILL_NUM);
+    // Poll for the exit instead of blocking on `wait()`: if the live claim
+    // failed to reach the group, a bare wait would sit out the full `sleep 30`.
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let mut reaped = other_job.try_wait().expect("try_wait");
+    while reaped.is_none() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        reaped = other_job.try_wait().expect("try_wait");
+    }
+    if reaped.is_none() {
+        // Clean up before failing so the test never leaks a `sleep 30`.
+        let _ = other_job.kill();
+        let _ = other_job.wait();
+    }
+    owned::release(fresh);
+    assert!(survived, "a stale handle killed another job's group");
+    assert!(delivered, "the live claim is delivered");
+    assert!(
+        reaped.is_some_and(|s| !s.success()),
+        "the live claim did not reach its group"
+    );
+}
+
+/// #2872: a cancel that arrives after the child exited — the UI has not yet
+/// handled `ShellDone`, so the slot still holds the handle — must reach no
+/// process at all. The claim went with the reap, so the signal path never
+/// even gets the number.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_cancel_after_the_exit_signals_nothing() {
+    let (tx, mut rx) = mpsc::channel(256);
+    let (_c_tx, c_rx) = oneshot::channel();
+    let (child, owned) = spawn("true", None).await.expect("spawn");
+    let end = run(child, owned, 1, tx, c_rx, None).await;
+    while rx.try_recv().is_ok() {}
+    assert!(matches!(end, ShellEnd::Exited(0)), "{end:?}");
+
+    assert_eq!(
+        super::owned::while_owned(owned, |_| ()),
+        None,
+        "the signal path still reaches a reaped child's number"
+    );
+    for sig in [SIGTERM_NUM, SIGKILL_NUM] {
+        assert!(signal_group(owned, sig), "a reaped claim reads as gone");
+    }
 }

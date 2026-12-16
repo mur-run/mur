@@ -138,7 +138,10 @@ async fn a_shell_started_turn_sends_the_notes_seq() {
     let mut app = app_in(&home);
     let (tx, _rx) = mpsc::channel(16);
     let (c_tx, _c_rx) = tokio::sync::oneshot::channel();
-    let gen_id = app.shell.begin(0, c_tx).expect("slot");
+    let gen_id = app
+        .shell
+        .begin(shell::OwnedPid::unowned(0), c_tx)
+        .expect("slot");
     app.begin_shell("ls");
     app.append_shell_output("a");
     handle_stream(

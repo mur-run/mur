@@ -85,9 +85,10 @@ async fn a_refused_stream_sends_task_then_status_with_one_context() {
         match tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line)).await {
             Ok(Ok(n)) if n > 0 => {
                 let v: Value = serde_json::from_str(line.trim()).unwrap();
-                if v.get("method").and_then(Value::as_str) == Some("turn/heartbeat") {
-                    continue;
-                }
+                assert!(
+                    v.get("method").is_none(),
+                    "notification on a v1 stream: {v:#}"
+                );
                 let done = v["result"].get("statusUpdate").is_some() || v.get("error").is_some();
                 frames.push(v);
                 if done {
@@ -99,17 +100,11 @@ async fn a_refused_stream_sends_task_then_status_with_one_context() {
     }
 
     // Nothing follows the terminal frame: the stream is over.
-    loop {
-        let mut line = String::new();
-        match tokio::time::timeout(AFTER_TERMINAL, reader.read_line(&mut line)).await {
-            Ok(Ok(n)) if n > 0 => {
-                let v: Value = serde_json::from_str(line.trim()).unwrap();
-                if v.get("method").and_then(Value::as_str) != Some("turn/heartbeat") {
-                    panic!("a frame after the terminal statusUpdate: {v:#}");
-                }
-            }
-            _ => break,
-        }
+    let mut line = String::new();
+    if let Ok(Ok(n)) = tokio::time::timeout(AFTER_TERMINAL, reader.read_line(&mut line)).await
+        && n > 0
+    {
+        panic!("a frame after the terminal statusUpdate: {}", line.trim());
     }
 
     assert_eq!(frames.len(), 2, "task then statusUpdate: {frames:#?}");

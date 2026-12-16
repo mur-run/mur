@@ -16,6 +16,7 @@ pub mod session_overrides;
 pub mod shim;
 pub mod skills;
 pub mod stream_v1;
+pub(crate) mod stream_v1_sink;
 pub mod subscribe_v1;
 pub mod tasks;
 mod tasks_list;
