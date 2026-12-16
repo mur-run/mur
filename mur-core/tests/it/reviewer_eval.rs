@@ -550,7 +550,7 @@ fn corpus_gitignore_covers_swap_leftovers() {
 
 /// Re-records `corpus/recorded/` against the real model. Run by the owner:
 /// `MUR_REVIEWER_EVAL_MODEL=<models.yaml id> cargo nextest run -p mur-core
-/// --test reviewer_eval --run-ignored only`.
+/// --test it --run-ignored only -E 'test(/^reviewer_eval::/)'`.
 #[tokio::test]
 #[ignore = "calls a real model; set MUR_REVIEWER_EVAL_MODEL"]
 async fn live_model() {

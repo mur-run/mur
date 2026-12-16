@@ -16,7 +16,7 @@ use mur_common::agent::AgentProfile;
 ///
 /// `--format card` is a D4 milestone; the `mur agent companion card export`
 /// CLI (D4 M4.7) and the integration tests in
-/// `mur-core/tests/companion_first_memory_to_card.rs` are the current
+/// `mur-core/tests/it/companion_first_memory_to_card.rs` are the current
 /// callers.
 pub fn build_card_from_profile(p: &AgentProfile) -> MurCard {
     let first_memory = p

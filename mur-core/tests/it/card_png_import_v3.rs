@@ -2,7 +2,7 @@ use mur_core::cmd::agent_companion::card::png::extract_card_json;
 
 #[test]
 fn extract_v3_chunk() {
-    let png = include_bytes!("fixtures/cards/silly-v3.png");
+    let png = include_bytes!("../fixtures/cards/silly-v3.png");
     let json = extract_card_json(png).expect("v3 chunk present");
     assert!(json.contains("\"spec\""));
     assert!(json.contains("character_book"));
@@ -10,7 +10,7 @@ fn extract_v3_chunk() {
 
 #[test]
 fn extract_v2_chunk_falls_back_when_no_v3() {
-    let png = include_bytes!("fixtures/cards/silly-v2.png");
+    let png = include_bytes!("../fixtures/cards/silly-v2.png");
     let json = extract_card_json(png).expect("v2 chunk present");
     // V2 is flat top-level JSON: name + description + ...
     assert!(json.contains("\"name\""));
@@ -28,7 +28,7 @@ fn no_text_chunks_errors() {
 #[test]
 fn v3_normalizer_preserves_data() {
     use mur_core::cmd::agent_companion::card::png::{extract_card_json, normalize_v3};
-    let png = include_bytes!("fixtures/cards/silly-v3.png");
+    let png = include_bytes!("../fixtures/cards/silly-v3.png");
     let json = extract_card_json(png).unwrap();
     let card = normalize_v3(&json).unwrap();
     assert_eq!(card.data.name, "TestV3");

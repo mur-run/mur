@@ -76,7 +76,7 @@ fn export_bin_unsupported_format_errors() {
 /// Full bin-format build is e2e and slow (drives `cargo build` for the
 /// runtime with the embedded-agent feature). Marked #[ignore] so default
 /// `cargo test` runs stay fast; opt-in with
-/// `cargo test --test agent_export -- --ignored`.
+/// `cargo test -p mur-core --test it -- --ignored agent_export::`.
 #[test]
 #[ignore]
 fn export_bin_produces_self_contained_executable() {

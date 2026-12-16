@@ -4,13 +4,13 @@
 //!
 //! `AgentProfile` does not derive `Default`, so we build profiles by
 //! parsing the shared P0a fixture (same pattern as
-//! `mur-core/tests/companion_init_5step.rs`).
+//! `mur-core/tests/it/companion_init_5step.rs`).
 
 use mur_common::agent::{AgentProfile, FirstMemory, OnboardingState};
 
 /// Load the shared P0a fixture and rename it so each test starts from a
 /// known-parseable baseline. Mirrors the helper in
-/// `mur-core/tests/companion_init_5step.rs`.
+/// `mur-core/tests/it/companion_init_5step.rs`.
 fn fixture_with_name(name: &str) -> AgentProfile {
     let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()

@@ -250,7 +250,7 @@ while other builds compete for the CPU.
 falls back to the default):
 
 ```bash
-MUR_TEST_RUNTIME_STARTUP_SECS=60 cargo nextest run -p mur-core --test skill_install_agent_wire
+MUR_TEST_RUNTIME_STARTUP_SECS=60 cargo nextest run -p mur-core --test it -E 'test(/^skill_install_agent_wire::/)'
 ```
 
 The ceiling is not a sleep: a healthy runtime is picked up within one 50 ms

@@ -2,7 +2,7 @@ use mur_core::cmd::agent_companion::card::cai::normalize_cai;
 
 #[test]
 fn cai_aiko_maps_correctly() {
-    let json = include_str!("fixtures/cards/cai-aiko.json");
+    let json = include_str!("../fixtures/cards/cai-aiko.json");
     let card = normalize_cai(json).unwrap();
     assert_eq!(card.data.name, "Aiko");
     assert!(card.data.description.contains("tokio debugging"));

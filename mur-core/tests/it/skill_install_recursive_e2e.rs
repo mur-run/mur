@@ -1,5 +1,4 @@
-mod common;
-use common::TestRegistry;
+use crate::common::TestRegistry;
 use mur_common::skill::SkillLock;
 use mur_common::trust::skills::SkillTrustStore;
 use mur_core::cmd::skill_install::cmd_install;

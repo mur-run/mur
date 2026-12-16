@@ -12,7 +12,7 @@ use mur_common::entitlements_pin::{self, PinCheck};
 use mur_core::store::versioned::agent::VersionedAgentStore;
 
 const AGENT: &str = "bridge_test";
-const V1_FIXTURE: &str = include_str!("../../mur-common/tests/fixtures/minimal_profile.yaml");
+const V1_FIXTURE: &str = include_str!("../../../mur-common/tests/fixtures/minimal_profile.yaml");
 
 /// The fixture with LF endings. A Windows checkout (`core.autocrlf=true`)
 /// gives CRLF, and the agents repo stores and returns LF, so byte-equality

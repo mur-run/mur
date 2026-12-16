@@ -1,8 +1,7 @@
-mod route_fixtures;
+use crate::route_fixtures::test_registry;
 use mur_common::model::RoleEntry;
 use mur_common::route::{RouteDecision, RoutePolicy, TaskType};
 use mur_core::route::Router;
-use route_fixtures::test_registry;
 
 #[test]
 fn easy_task_routes_to_local() {

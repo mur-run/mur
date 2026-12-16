@@ -66,7 +66,7 @@ async fn generates_skill_from_fixture() {
 
     let rec_dir = home.path().join("session").join("recordings");
     std::fs::create_dir_all(&rec_dir).unwrap();
-    let fixture = include_str!("fixtures/skill_gen/sample_session.jsonl");
+    let fixture = include_str!("../fixtures/skill_gen/sample_session.jsonl");
     std::fs::write(rec_dir.join("test-sess.jsonl"), fixture).unwrap();
 
     let llm = Arc::new(ScriptedLlm {
@@ -137,7 +137,7 @@ async fn dry_run_does_not_write_to_disk() {
 
     let rec_dir = home.path().join("session").join("recordings");
     std::fs::create_dir_all(&rec_dir).unwrap();
-    let fixture = include_str!("fixtures/skill_gen/sample_session.jsonl");
+    let fixture = include_str!("../fixtures/skill_gen/sample_session.jsonl");
     std::fs::write(rec_dir.join("dry-sess.jsonl"), fixture).unwrap();
 
     let llm = Arc::new(ScriptedLlm {

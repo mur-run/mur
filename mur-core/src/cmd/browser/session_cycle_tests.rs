@@ -15,7 +15,7 @@
 //! call, the profile lock, the encryption and the write-back are the
 //! production code. A real-browser counterpart, which also pins this
 //! fixture to what Playwright really exports, is opt-in (`MUR_BROWSER_E2E`)
-//! beside `mur-core/tests/browser_live_f1.rs`.
+//! beside `mur-core/tests/it/browser_live_f1.rs`.
 
 use super::*;
 use crate::cmd::browser::live_state;

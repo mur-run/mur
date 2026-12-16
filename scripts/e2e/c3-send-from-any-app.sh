@@ -37,11 +37,11 @@ echo "==> 1/8 mur-core unit + integration tests (M-c3.0 SendIngestor + B0 wrappi
 cargo test -p mur-agent-runtime --quiet send -- --skip companion --test-threads=1
 
 echo "==> 2/8 mur-core URL scheme injection (M-c3.1.4)"
-cargo test -p mur-core --test agent_export_gui_url_scheme --quiet
+cargo test -p mur-core --test it --quiet -- agent_export_gui_url_scheme::
 
 if [[ "$UNAME" == "Darwin" ]]; then
     echo "==> 3/8 mur-core NSServices Info.plist injection (M-c3.3.3, macOS)"
-    cargo test -p mur-core --test agent_export_gui_nsservices --quiet
+    cargo test -p mur-core --test it --quiet -- agent_export_gui_nsservices::
 else
     echo "==> 3/8 SKIP NSServices (macOS-only)"
 fi

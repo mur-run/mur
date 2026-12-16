@@ -9,7 +9,7 @@
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use crate::runtime_startup::{
+use super::runtime_startup::{
     DEFAULT_STARTUP_TIMEOUT, is_ready, parse_startup_timeout, wait_for_runtime,
 };
 

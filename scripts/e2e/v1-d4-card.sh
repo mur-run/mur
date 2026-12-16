@@ -26,16 +26,16 @@ echo "==> 1/3 build mur-core (release)"
 cargo build --release -p mur-core --quiet
 
 echo "==> 2/3 D4 card schema + import + accept + CLI round-trip"
-cargo test --release -p mur-core --quiet \
-    --test card_schema_roundtrip \
-    --test card_canonical_signature \
-    --test card_png_import_v3 \
-    --test card_png_import_v2 \
-    --test card_cai_import \
-    --test card_inbox_quarantine \
-    --test card_accept_promotes \
-    --test card_cli_dispatch \
-    --test card_malicious_description_blocks
+cargo test --release -p mur-core --quiet --test it -- \
+    card_schema_roundtrip:: \
+    card_canonical_signature:: \
+    card_png_import_v3:: \
+    card_png_import_v2:: \
+    card_cai_import:: \
+    card_inbox_quarantine:: \
+    card_accept_promotes:: \
+    card_cli_dispatch:: \
+    card_malicious_description_blocks::
 
 echo "==> 3/3 B0SafetyHook handles card_import provenance entries"
 cargo test --release -p mur-agent-runtime --quiet \
