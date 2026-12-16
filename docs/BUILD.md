@@ -24,8 +24,18 @@ cargo nextest run -p mur-core --lib -E 'test(/fleet::review::/)'   # one area
   CLI-parse tests overflow the default 2 MiB stack in debug builds and
   SIGABRT without it. nextest has no `[env]` of its own, so it lives there.
 - nextest settings: `.config/nextest.toml`.
-- Prefer `--lib` scoped runs while iterating; `--tests` also builds every
-  integration-test binary and is much slower.
+- Prefer `--lib` scoped runs while iterating; `--tests` also builds the
+  integration-test binaries and is much slower.
+- `mur-core`'s integration tests are ONE binary, `it` (`mur-core/tests/it/`,
+  #2884); a test's name is `<file>::<test>`. Run them with nextest, e.g.
+  `cargo nextest run -p mur-core --test it -E 'test(/^agent_send::/)'`.
+  Plain `cargo test` runs every module as threads of one process, so tests
+  that set env vars, change cwd, or fill a `OnceLock` can leak into each
+  other; `--test-threads=1` removes the races but not the leftover global
+  state. nextest's process-per-test is what isolates them, the same way the
+  old one-binary-per-file layout did.
+- A new `mur-core` integration test file needs a `mod <name>;` line in
+  `mur-core/tests/it/main.rs`, or it is never compiled or run.
 
 ## Workspace layout that affects builds
 

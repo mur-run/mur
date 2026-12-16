@@ -26,16 +26,12 @@ echo "==> 1/3 build mur-core (release)"
 cargo build --release -p mur-core --quiet
 
 echo "==> 2/3 D4 card schema + import + accept + CLI round-trip"
-cargo test --release -p mur-core --quiet --test it -- \
-    card_schema_roundtrip:: \
-    card_canonical_signature:: \
-    card_png_import_v3:: \
-    card_png_import_v2:: \
-    card_cai_import:: \
-    card_inbox_quarantine:: \
-    card_accept_promotes:: \
-    card_cli_dispatch:: \
-    card_malicious_description_blocks::
+# nextest, not `cargo test`: these modules share ONE `it` binary (#2884), and
+# only nextest's process-per-test keeps their global state (env, cwd) apart.
+# nextest also fails on an empty match by default, so a misspelled module
+# name cannot pass silently.
+cargo nextest run --cargo-profile release -p mur-core --test it \
+    -E 'test(/^(card_schema_roundtrip|card_canonical_signature|card_png_import_v3|card_png_import_v2|card_cai_import|card_inbox_quarantine|card_accept_promotes|card_cli_dispatch|card_malicious_description_blocks)::/)'
 
 echo "==> 3/3 B0SafetyHook handles card_import provenance entries"
 cargo test --release -p mur-agent-runtime --quiet \
