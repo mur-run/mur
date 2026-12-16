@@ -340,16 +340,19 @@ fn iteration_goal(
     // the recorded outcome, never from the request alone (PR #2823 review).
     // An outcome that cannot be saved ends the run here: no claim past it.
     cancel_recovery::recover(mur_home, fleet_name)?;
-    if let Some(mut job) = super::jobs::next_queued(mur_home, fleet_name)? {
-        // Before the claim: drop only requests whose job can no longer run.
-        // A queued, running or paused job's request always survives.
-        cancel_recovery::sweep_settled(mur_home, fleet_name);
-        job.status = JobStatus::Running;
-        job.started_at = Some(chrono::Utc::now().to_rfc3339());
-        super::jobs::save_job(mur_home, fleet_name, &job)?;
-        Ok((job.text.clone(), Some(job)))
-    } else {
-        Ok((standing_goal.to_string(), None))
+    if super::jobs::next_queued(mur_home, fleet_name)?.is_none() {
+        return Ok((standing_goal.to_string(), None));
+    }
+    // Before the claim: drop only requests whose job can no longer run.
+    // A queued, running or paused job's request always survives.
+    cancel_recovery::sweep_settled(mur_home, fleet_name);
+    // The claim itself re-reads under the queue lock a `mur fleet cancel`
+    // also takes, so neither overwrites the other (#2883). A job canceled
+    // since the peek above is simply not claimed.
+    use super::job_lock::{Pick, claim};
+    match claim(mur_home, fleet_name, Pick::NextQueued)? {
+        Some(job) => Ok((job.text.clone(), Some(job))),
+        None => Ok((standing_goal.to_string(), None)),
     }
 }
 

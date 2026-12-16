@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::cmd::fleet::control;
-use crate::cmd::fleet::jobs::{enqueue_job, next_queued};
+use crate::cmd::fleet::jobs::{enqueue_job, next_queued, save_job};
 use crate::cmd::fleet::oneshot_budget::{AgentBilling, BUDGET_STOP_REASON, OneShotBudget};
 use crate::executor::dag::{HaltReason, StepEvent, StepEventKind, TokenUsage};
 use std::collections::{BTreeMap, HashMap};
