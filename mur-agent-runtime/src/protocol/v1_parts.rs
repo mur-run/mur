@@ -25,8 +25,10 @@
 //! dropped, never carried into a legacy part that would refuse them.
 //!
 //! What does not round-trip: an image media type comes back with its
-//! `type/subtype` lowercased; `filename` / `metadata` on a `text` part are
-//! dropped (legacy `Text` has nowhere to hold them); a `data` part with no
+//! `type/subtype` lowercased; `mediaType` / `filename` / `metadata` on a
+//! `text` part are dropped (legacy `Text` has nowhere to hold them);
+//! `filename` / `metadata` beside a `data` part's `data` are dropped
+//! (legacy `Data` holds only `mimeType` and `data`); a `data` part with no
 //! `mediaType` comes back with `application/json`.
 //!
 //! Outbound, a legacy `Data` part is a v1 `data` part unless it is exactly
