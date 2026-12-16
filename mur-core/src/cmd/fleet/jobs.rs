@@ -566,6 +566,28 @@ mod tests {
         assert_eq!(any_run_terminal_status(&events), Some(JobStatus::Done));
     }
 
+    /// Within one run the *last* terminal event wins: a run that failed, was
+    /// resumed, and then completed is `Done`, not stuck on its first outcome.
+    #[test]
+    fn run_terminal_statuses_takes_a_runs_last_terminal_event() {
+        use mur_common::channel::{ChannelActor, ChannelState};
+        let (_home, svc) = fleet_channel();
+        for state in [
+            ChannelState::Working,
+            ChannelState::Failed,
+            ChannelState::Working,
+            ChannelState::Completed,
+        ] {
+            svc.transition("fleet-dev", state, ChannelActor::System, Some("a"))
+                .unwrap();
+        }
+        let events = svc.load_events("fleet-dev").unwrap();
+        assert_eq!(
+            run_terminal_statuses(&events).get("a"),
+            Some(&JobStatus::Done)
+        );
+    }
+
     /// A running job with no run id adopts no channel state, even when the
     /// channel ended; it is only ever closed by the orphan rule.
     #[test]
