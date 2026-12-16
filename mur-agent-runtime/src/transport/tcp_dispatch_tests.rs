@@ -81,12 +81,34 @@ async fn listen(
     mpsc::Sender<()>,
     crate::transport::tcp::TcpListenerHandle,
 ) {
+    let (mut conns, shutdown_tx, handle) = listen_peers(d, &[peer]).await;
+    (conns.remove(0), shutdown_tx, handle)
+}
+
+/// A listener serving `d` for one trusted client per name in `peers`, each
+/// with its own key and its own connection, in the order given.
+async fn listen_peers(
+    d: Dispatcher,
+    peers: &[&str],
+) -> (
+    Vec<TcpConnector>,
+    mpsc::Sender<()>,
+    crate::transport::tcp::TcpListenerHandle,
+) {
     let server_id = Arc::new(AgentIdentity::generate());
-    let client_id = Arc::new(AgentIdentity::generate());
-    let client_pub =
-        *x25519_dalek::PublicKey::from(&client_id.to_x25519_static_secret()).as_bytes();
+    let clients: Vec<_> = peers
+        .iter()
+        .map(|name| {
+            let id = Arc::new(AgentIdentity::generate());
+            let key = *x25519_dalek::PublicKey::from(&id.to_x25519_static_secret()).as_bytes();
+            (id, key, name.to_string())
+        })
+        .collect();
     let d = Arc::new(d);
-    let names = Arc::new(PeerNames::from([(client_pub, peer.to_string())]));
+    let names = Arc::new(PeerNames::from_iter(
+        clients.iter().map(|(_, key, name)| (*key, name.clone())),
+    ));
+    let trusted = Arc::new(clients.iter().map(|(_, key, _)| *key).collect::<Vec<_>>());
     let (shutdown_tx, shutdown_rx) = mpsc::channel(1);
     let handle = spawn_tcp_listener(
         TcpTransportConfig {
@@ -94,20 +116,21 @@ async fn listen(
         },
         server_id.clone(),
         Arc::new(move |conn| serve_tcp_conn(d.clone(), names.clone(), conn)),
-        Arc::new(vec![client_pub]),
+        trusted,
         shutdown_rx,
     )
     .await
     .unwrap();
     let server_pub = x25519_dalek::PublicKey::from(&server_id.to_x25519_static_secret());
-    let conn = TcpConnector::dial(
-        &handle.local_addr().to_string(),
-        client_id,
-        server_pub.as_bytes(),
-    )
-    .await
-    .unwrap();
-    (conn, shutdown_tx, handle)
+    let mut conns = Vec::new();
+    for (id, _, _) in clients {
+        conns.push(
+            TcpConnector::dial(&handle.local_addr().to_string(), id, server_pub.as_bytes())
+                .await
+                .unwrap(),
+        );
+    }
+    (conns, shutdown_tx, handle)
 }
 
 async fn recv_json(conn: &mut TcpConnector) -> Value {
@@ -264,6 +287,58 @@ async fn a_noise_turn_cannot_approve() {
     assert_eq!(recv_json(&mut conn).await["id"], 1);
     let params = seen.lock().unwrap()[0].clone().unwrap();
     assert_eq!(params["can_approve"], false, "{params}");
+    drop(shutdown_tx);
+    handle.await_shutdown().await;
+}
+
+/// One JSON-RPC round trip on `conn`.
+async fn call(conn: &mut TcpConnector, id: i64, method: &str, params: Value) -> Value {
+    let req = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+    conn.send(req.to_string().as_bytes()).await.unwrap();
+    let resp = recv_json(conn).await;
+    assert_eq!(resp["id"], id, "{resp}");
+    resp
+}
+
+/// Two trusted Noise peers on one agent: each follows the task it submitted,
+/// and neither can read or cancel the other's, even by resubmitting its id.
+#[tokio::test]
+async fn two_noise_peers_cannot_see_each_others_tasks() {
+    let mut d = Dispatcher::new();
+    d.register("message/send", Box::new(Chatty::default()));
+    for owner_method in ["tasks/get", "tasks/cancel"] {
+        d.register(owner_method, Box::new(Chatty::default()));
+    }
+    let (mut conns, shutdown_tx, handle) = listen_peers(d, &["alice", "bob"]).await;
+    let (alice, bob) = conns.split_at_mut(1);
+    let (alice, bob) = (&mut alice[0], &mut bob[0]);
+
+    let sent = call(alice, 1, "message/send", json!({ "task_id": "t-alice" })).await;
+    assert_eq!(sent["result"], "ok", "{sent}");
+    let own = call(alice, 2, "tasks/get", json!({ "id": "t-alice" })).await;
+    assert_eq!(
+        own["result"], "ok",
+        "the submitter follows its own task: {own}"
+    );
+
+    // Bob reusing alice's id does not make the task his.
+    let resent = call(bob, 3, "message/send", json!({ "task_id": "t-alice" })).await;
+    assert_eq!(resent["result"], "ok", "{resent}");
+    for (id, method) in [(4, "tasks/get"), (5, "tasks/cancel")] {
+        let resp = call(bob, id, method, json!({ "id": "t-alice" })).await;
+        assert_eq!(resp["error"]["code"], -32011, "{method} by bob: {resp}");
+    }
+
+    let sent = call(bob, 6, "message/send", json!({ "task_id": "t-bob" })).await;
+    assert_eq!(sent["result"], "ok", "{sent}");
+    let theirs = call(alice, 7, "tasks/get", json!({ "id": "t-bob" })).await;
+    assert_eq!(
+        theirs["error"]["code"], -32011,
+        "tasks/get by alice: {theirs}"
+    );
+    let own = call(bob, 8, "tasks/get", json!({ "id": "t-bob" })).await;
+    assert_eq!(own["result"], "ok", "{own}");
+
     drop(shutdown_tx);
     handle.await_shutdown().await;
 }
