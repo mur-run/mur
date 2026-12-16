@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use mur_common::fleet::{Job, JobStatus};
 
-use super::jobs::{list_jobs, save_job};
+use super::jobs::list_jobs;
 use super::loop_run::run_lock;
 use super::store;
 
@@ -322,8 +322,9 @@ pub fn cancel_job_as_seen(
 /// `resolved` was read before the y/N prompt, so a run may have claimed or
 /// finished it since. Act on the job as it is on disk now: writing the stale
 /// copy would overwrite a claim with `canceled` and report a dequeue while the
-/// job runs on. The re-read narrows the race to the gap before the save; no
-/// lock is shared with the claim yet, so it does not close it.
+/// job runs on. The re-read, check and save of a queued job hold the queue
+/// lock a claim also takes, so neither lands between the other's read and
+/// save (#2883).
 fn cancel_resolved(
     mur_home: &Path,
     name: &str,
@@ -332,7 +333,11 @@ fn cancel_resolved(
     progress: &mut dyn FnMut(&str),
     wait: Duration,
 ) -> Result<CancelReport> {
-    let mut job = reload(mur_home, name, &resolved.id)?;
+    use super::job_lock::{Dequeue, dequeue};
+    let job = match dequeue(mur_home, name, &resolved.id)? {
+        Dequeue::Dequeued(job) => return Ok(CancelReport::Dequeued { id: job.id }),
+        Dequeue::Current(job) => job,
+    };
     if let Some(seen) = seen
         && seen != JobStatus::Running
         && job.status == JobStatus::Running
@@ -345,13 +350,8 @@ fn cancel_resolved(
         .into());
     }
     match job.status {
-        JobStatus::Queued => {
-            job.status = JobStatus::Canceled;
-            job.finished_at = Some(chrono::Utc::now().to_rfc3339());
-            save_job(mur_home, name, &job)?;
-            return Ok(CancelReport::Dequeued { id: job.id });
-        }
-        JobStatus::Running => {}
+        // `dequeue` saves a queued job itself; it never hands one back.
+        JobStatus::Queued | JobStatus::Running => {}
         JobStatus::Done | JobStatus::Failed => {
             return Ok(CancelReport::FinishedFirst {
                 id: job.id,

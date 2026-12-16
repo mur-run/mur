@@ -11,6 +11,7 @@ pub mod delete;
 pub mod done_policy;
 pub mod export;
 pub mod import;
+pub(crate) mod job_lock;
 pub mod jobs;
 pub mod judge_cmd;
 pub mod labels;

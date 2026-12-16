@@ -188,22 +188,22 @@ pub fn resolve_run_goal(
     job_arg: Option<String>,
     standing_goal: &str,
 ) -> Result<(String, Option<Job>)> {
-    let mut active: Option<Job> = if let Some(text) = job_arg {
+    use super::job_lock::{Pick, claim};
+    // Claimed under the queue lock `mur fleet cancel` also takes (#2883).
+    let active: Option<Job> = if let Some(text) = job_arg {
         // Explicit arg: enqueue and persist (one-shot, marked Done on finish).
         let job = super::jobs::enqueue_job(mur_home, name, &text, "cli")?;
-        Some(job)
+        let Some(claimed) = claim(mur_home, name, Pick::Id(&job.id))? else {
+            bail!("job {} was canceled before this run could claim it", job.id);
+        };
+        Some(claimed)
     } else {
-        super::jobs::next_queued(mur_home, name)?
+        claim(mur_home, name, Pick::NextQueued)?
     };
     let goal = active
         .as_ref()
         .map(|j| j.text.clone())
         .unwrap_or_else(|| standing_goal.to_string());
-    if let Some(job) = active.as_mut() {
-        job.status = JobStatus::Running;
-        job.started_at = Some(chrono::Utc::now().to_rfc3339());
-        super::jobs::save_job(mur_home, name, job)?;
-    }
     Ok((goal, active))
 }
 
