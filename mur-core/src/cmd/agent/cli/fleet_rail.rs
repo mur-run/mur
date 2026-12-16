@@ -509,12 +509,21 @@ impl FleetRail {
             Ok(mut jobs) => {
                 let now_utc = Utc::now();
                 let paused_job = crate::cmd::fleet::jobs::paused_job_id(home, &self.fleet);
+                // One pass over the channel for every job (only built when a
+                // job is running); each job reads only its own run's entry.
+                let terminals = jobs
+                    .iter()
+                    .any(|j| j.status == JobStatus::Running)
+                    .then(|| crate::cmd::fleet::jobs::run_terminal_statuses(&events));
                 for j in jobs.iter_mut() {
+                    if j.status != JobStatus::Running {
+                        continue;
+                    }
                     let paused = paused_job.as_deref() == Some(j.id.as_str());
-                    // Each job reads only its own run's terminal state.
-                    let channel_terminal = j.run_id.as_deref().and_then(|run| {
-                        crate::cmd::fleet::jobs::channel_terminal_status(&events, Some(run))
-                    });
+                    let channel_terminal = match (&terminals, j.run_id.as_deref()) {
+                        (Some(map), Some(run)) if !paused => map.get(run).copied(),
+                        _ => None,
+                    };
                     if let Some((s, _)) = crate::cmd::fleet::jobs::reconcile_running(
                         j,
                         channel_terminal,

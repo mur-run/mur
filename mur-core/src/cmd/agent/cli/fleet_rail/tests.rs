@@ -515,6 +515,35 @@ fn poll_reconciles_a_running_job_against_channel_truth() {
     );
 }
 
+/// The rail keys reconciliation by run id too: another run's terminal state
+/// leaves a running job running.
+#[test]
+fn poll_ignores_another_runs_terminal_state() {
+    let tmp = seed_home();
+    let svc = mur_channel::ChannelService::open(tmp.path()).unwrap();
+    crate::channel_writer::append_as_writer(
+        &svc,
+        tmp.path(),
+        "fleet-dev",
+        crate::channel_writer::Authorship::system(),
+        EventKind::StateChange,
+        serde_json::json!({"from": "working", "to": "completed", "run_id": "other"}),
+        None,
+    )
+    .unwrap();
+    let mut j = job("1", JobStatus::Running);
+    j.run_id = Some("run-1".to_string());
+    crate::cmd::fleet::jobs::save_job(tmp.path(), "dev", &j).unwrap();
+
+    let mut rail = FleetRail::start("dev");
+    rail.poll(tmp.path(), Instant::now());
+    let line = &rail.view().jobs_line;
+    assert!(
+        line.contains("running"),
+        "another run's `completed` must not end the job, got: {line}"
+    );
+}
+
 #[test]
 fn poll_falls_back_to_channel_summary_when_jobs_store_is_unreadable() {
     let tmp = seed_home();

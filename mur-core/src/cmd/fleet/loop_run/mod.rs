@@ -544,7 +544,7 @@ pub fn stop_remedy(stop: LoopStop, fleet: &str) -> Option<String> {
 }
 
 /// The channel terminal state a stop implies, in the kebab-case wire form
-/// `channel_terminal_status` and the rail already fold. Done is `completed`; a
+/// `run_terminal_statuses` and the rail already fold. Done is `completed`; a
 /// kill is `canceled`; waiting on a person is `input-required`; a guard trip
 /// is `failed`, because the goal was not reached — the run ending is not the
 /// same as the work being done.

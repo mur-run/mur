@@ -2,6 +2,7 @@
 //! A job is a unit of work handed to a fleet by command; it becomes the goal
 //! for one run. FIFO ordering is the UUIDv7 filename sort (no index file).
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -61,34 +62,59 @@ pub fn save_job(mur_home: &Path, fleet: &str, job: &Job) -> Result<()> {
     Ok(())
 }
 
-/// The channel's terminal outcome for a run, read from its event log (#10):
-/// the last `StateChange` event whose `to` is terminal, mapped to a job status.
-/// `None` if the channel has no terminal StateChange yet (still working).
+/// Map a channel `StateChange` target to the job status it ends a run in, or
+/// `None` for a non-terminal target.
+fn terminal_job_status(to: &str) -> Option<JobStatus> {
+    match to {
+        "completed" => Some(JobStatus::Done),
+        "failed" => Some(JobStatus::Failed),
+        "canceled" | "rejected" => Some(JobStatus::Canceled),
+        _ => None,
+    }
+}
+
+/// Each run's terminal outcome in the channel's event log (#10), built in one
+/// pass: for every run id, the last `StateChange` stamped with that run whose
+/// `to` is terminal, mapped to a job status. A run with no terminal
+/// StateChange yet (still working) has no entry.
 ///
-/// With `run_id`, only events stamped with that run count. A fleet channel is
-/// shared by every run, so without the filter a job re-entered after a resume
-/// (`Running`, already carrying its run id) would adopt an earlier run's
-/// `completed` and be closed while it runs on. A terminal event written
-/// without a run id never matches a filtered read; such a job falls through to
-/// the orphan check instead.
-pub(crate) fn channel_terminal_status(
-    events: &[ChannelEvent],
-    run_id: Option<&str>,
-) -> Option<JobStatus> {
+/// A fleet channel is shared by every run, so a job may only adopt its *own*
+/// run's entry: without that, a job re-entered after a resume (`Running`,
+/// already carrying its run id) would adopt an earlier run's `completed` and
+/// be closed while it runs on. A terminal event written without a run id is
+/// never keyed; such a job falls through to the orphan check instead.
+///
+/// One map serves every job, so reconciling J jobs against E events stays
+/// O(J + E) rather than one scan per job.
+pub(crate) fn run_terminal_statuses(events: &[ChannelEvent]) -> HashMap<String, JobStatus> {
+    let mut out = HashMap::new();
+    for e in events.iter().filter(|e| e.kind == EventKind::StateChange) {
+        let Some(run) = e.payload.get("run_id").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if let Some(status) = e
+            .payload
+            .get("to")
+            .and_then(|v| v.as_str())
+            .and_then(terminal_job_status)
+        {
+            out.insert(run.to_string(), status);
+        }
+    }
+    out
+}
+
+/// The channel's last terminal outcome regardless of run — test-only. Real
+/// callers must key by run id via [`run_terminal_statuses`]; an unfiltered
+/// read is the cross-run bug the map exists to prevent.
+#[cfg(test)]
+pub(crate) fn any_run_terminal_status(events: &[ChannelEvent]) -> Option<JobStatus> {
     events
         .iter()
         .filter(|e| e.kind == EventKind::StateChange)
-        .filter(|e| {
-            run_id.is_none_or(|id| e.payload.get("run_id").and_then(|v| v.as_str()) == Some(id))
-        })
         .filter_map(|e| e.payload.get("to").and_then(|v| v.as_str()))
         .rev()
-        .find_map(|to| match to {
-            "completed" => Some(JobStatus::Done),
-            "failed" => Some(JobStatus::Failed),
-            "canceled" | "rejected" => Some(JobStatus::Canceled),
-            _ => None,
-        })
+        .find_map(terminal_job_status)
 }
 
 /// Decide the reconciled terminal status of a **running** job (#10), pure so it
@@ -98,8 +124,8 @@ pub(crate) fn channel_terminal_status(
 /// Rules, in order:
 ///  1. **Paused** — a job the fleet's pause checkpoint names is left alone.
 ///  2. **Channel state** — if the job has a `run_id` and `channel` carries a
-///     recognised terminal status, adopt it. The caller reads `channel` with
-///     [`channel_terminal_status`] filtered to this job's `run_id`, so another
+///     recognised terminal status, adopt it. The caller looks `channel` up in
+///     [`run_terminal_statuses`] by this job's `run_id`, so another
 ///     run's terminal state never ends it; it covers a run that crashed after the
 ///     channel finished but before it stamped the yaml.
 ///  3. **Orphan staleness** — otherwise, if `started_at` parses and is
@@ -189,13 +215,17 @@ fn reconcile_jobs(mur_home: &Path, fleet: &str, jobs: &mut [Job]) {
             .and_then(|svc| svc.load_events(&f.channel_id))
             .ok()
     });
+    let terminals = events.as_deref().map(run_terminal_statuses);
     let now = chrono::Utc::now();
     let paused_job = paused_job_id(mur_home, fleet);
     for job in jobs.iter_mut() {
+        if job.status != JobStatus::Running {
+            continue;
+        }
         let paused = paused_job.as_deref() == Some(job.id.as_str());
-        // Filtered to the job's own run; a job without a run id adopts nothing.
-        let channel_status = match (&events, job.run_id.as_deref()) {
-            (Some(evs), Some(run)) => channel_terminal_status(evs, Some(run)),
+        // Keyed by the job's own run; a job without a run id adopts nothing.
+        let channel_status = match (&terminals, job.run_id.as_deref()) {
+            (Some(map), Some(run)) if !paused => map.get(run).copied(),
             _ => None,
         };
         if let Some((status, reason)) = reconcile_running(job, channel_status, now, paused) {
@@ -485,6 +515,94 @@ mod tests {
         end(ChannelState::Working, "r1-0");
         end(ChannelState::Canceled, "r1-0");
         assert_eq!(status(h), JobStatus::Canceled);
+    }
+
+    /// A fleet channel to write StateChanges into, plus its service.
+    fn fleet_channel() -> (tempfile::TempDir, mur_channel::ChannelService) {
+        let home = tempfile::tempdir().unwrap();
+        crate::cmd::fleet::roster::touch_agents_for_test(home.path(), &["pm", "mur"]);
+        crate::cmd::fleet::create::cmd_fleet_create(
+            home.path(),
+            "dev",
+            vec!["pm".into()],
+            None,
+            Some("g".into()),
+            None,
+        )
+        .unwrap();
+        let svc = mur_channel::ChannelService::open(home.path()).unwrap();
+        (home, svc)
+    }
+
+    /// The map keys each run to its own last terminal state: a terminal event
+    /// without a run id is never keyed, and a later event of another run does
+    /// not overwrite a run's own outcome.
+    #[test]
+    fn run_terminal_statuses_keys_each_run_to_its_own_outcome() {
+        use mur_common::channel::{ChannelActor, ChannelState};
+        let (_home, svc) = fleet_channel();
+        let t = |state, run: Option<&str>| {
+            svc.transition("fleet-dev", state, ChannelActor::System, run)
+                .unwrap();
+        };
+        t(ChannelState::Working, None);
+        t(ChannelState::Completed, None); // no run id: never keyed
+        t(ChannelState::Working, Some("a"));
+        t(ChannelState::Failed, Some("a"));
+        t(ChannelState::Working, Some("b"));
+        t(ChannelState::Completed, Some("b")); // later, other run
+        t(ChannelState::Working, Some("c")); // still working: no entry
+        let events = svc.load_events("fleet-dev").unwrap();
+        let map = run_terminal_statuses(&events);
+        assert_eq!(map.get("a"), Some(&JobStatus::Failed));
+        assert_eq!(map.get("b"), Some(&JobStatus::Done));
+        assert_eq!(map.get("c"), None);
+        assert_eq!(
+            map.len(),
+            2,
+            "the run-less terminal event is not keyed: {map:?}"
+        );
+        // The unfiltered read sees the newest terminal event of any run.
+        assert_eq!(any_run_terminal_status(&events), Some(JobStatus::Done));
+    }
+
+    /// A running job with no run id adopts no channel state, even when the
+    /// channel ended; it is only ever closed by the orphan rule.
+    #[test]
+    fn a_job_without_run_id_falls_through_to_the_orphan_rule() {
+        use mur_common::channel::{ChannelActor, ChannelState};
+        let (home, svc) = fleet_channel();
+        let h = home.path();
+        svc.transition(
+            "fleet-dev",
+            ChannelState::Working,
+            ChannelActor::System,
+            Some("r"),
+        )
+        .unwrap();
+        svc.transition(
+            "fleet-dev",
+            ChannelState::Completed,
+            ChannelActor::System,
+            Some("r"),
+        )
+        .unwrap();
+        let fresh = chrono::Utc::now().to_rfc3339();
+        let stale =
+            (chrono::Utc::now() - chrono::Duration::seconds(RUNNING_GRACE_SECS + 60)).to_rfc3339();
+        for (id, started) in [("fresh", &fresh), ("stale", &stale)] {
+            let mut j = running_job(id, started);
+            j.run_id = None;
+            save_job(h, "dev", &j).unwrap();
+        }
+        let jobs = list_jobs(h, "dev").unwrap();
+        let get = |id: &str| jobs.iter().find(|j| j.id == id).unwrap();
+        assert_eq!(get("fresh").status, JobStatus::Running);
+        assert_eq!(
+            get("stale").status,
+            JobStatus::Failed,
+            "orphan rule still applies"
+        );
     }
 
     #[test]

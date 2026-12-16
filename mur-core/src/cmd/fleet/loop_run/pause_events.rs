@@ -4,7 +4,7 @@
 //! Encoding follows the review driver's precedent (`review/schema.rs`): no new
 //! `EventKind` variant exists, the events ride inside `EventKind::Note` as
 //! `Note.payload == {"fleet_run": {"v": 1, "type": "<kind>", ...}}`. They are
-//! deliberately NOT `StateChange`s, so `channel_terminal_status` (`jobs.rs`)
+//! deliberately NOT `StateChange`s, so `run_terminal_statuses` (`jobs.rs`)
 //! ignores them and a paused job is never read as canceled.
 //! `run_status::rebuild` does read them, but only as the non-terminal
 //! `Paused` / `Running`. A `Note` with no `"fleet_run"` key is an
