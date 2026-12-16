@@ -55,7 +55,9 @@ async fn post_seal_worktree_builds_into_the_main_checkout() {
     let (tmp, main, wt) = repo();
     grant(vec![main.join("target")]);
     let (pair, _) = prep(tmp.path(), &wt, "echo hi").await;
-    let lane = main.join("target/turns/wt");
+    // Joined per component: the env value is compared as a string, and a
+    // `/` literal would not match the `\` the lane builds on Windows.
+    let lane = main.join("target").join("turns").join("wt");
     assert_eq!(
         pair,
         Some((CARGO_TARGET_DIR_ENV.into(), lane.display().to_string()))
