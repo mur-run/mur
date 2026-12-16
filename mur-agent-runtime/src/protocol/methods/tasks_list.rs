@@ -6,12 +6,12 @@
 //!
 //! The registry is in memory, holds at most `MAX_REGISTRY_ENTRIES` tasks and
 //! is lost on restart, so `totalSize` counts only what this process still
-//! holds. Tasks carry no message history or artifacts, so `historyLength`
-//! and `includeArtifacts` are accepted and have nothing to trim or add.
+//! holds. Each task is the full v1 `Task`: `historyLength` trims its
+//! history and `includeArtifacts` (default off, as in v1) adds its artifacts.
 
 use crate::protocol::a2a_server::{HandlerError, MethodHandler, RequestContext};
 use crate::protocol::methods::tasks::v1_task_json;
-use crate::protocol::v1_task::v1_state_name;
+use crate::protocol::v1_task::{V1TaskView, v1_state_name};
 use crate::task_runner::{TaskRecord, TaskRunner};
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -46,6 +46,10 @@ struct ListParams {
     page_size: Option<i64>,
     page_token: Option<String>,
     status_timestamp_after: Option<DateTime<Utc>>,
+    /// v1 `historyLength`: absent is every message.
+    history_length: Option<u64>,
+    #[serde(default)]
+    include_artifacts: bool,
 }
 
 #[async_trait]
@@ -79,10 +83,14 @@ impl MethodHandler for TasksListHandler {
             Some((id, _)) if rest.next().is_some() => encode_token(id),
             _ => String::new(),
         };
-        let tasks = page
+        let view = V1TaskView {
+            history_length: p.history_length.map(|n| n as usize),
+            artifacts: p.include_artifacts,
+        };
+        let tasks: Vec<Value> = page
             .iter()
-            .map(|(id, r)| v1_task_json(&self.runner, id, r))
-            .collect::<Result<Vec<_>, _>>()?;
+            .map(|(id, r)| v1_task_json(&self.runner, id, r, view))
+            .collect();
         Ok(json!({
             "tasks": tasks,
             "nextPageToken": next_page_token,

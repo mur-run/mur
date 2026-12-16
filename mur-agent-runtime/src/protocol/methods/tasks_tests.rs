@@ -97,3 +97,63 @@ async fn parked_and_rejected_tasks_fold_for_legacy_and_show_for_v1() {
         "TASK_STATE_REJECTED"
     );
 }
+
+#[tokio::test]
+async fn v1_get_returns_the_full_task_with_history_and_the_reply_artifact() {
+    let runner = Arc::new(TaskRunner::new_stub_echo());
+    let _ = runner.run_sync(spec("t-full", "ctx-full")).await;
+    let h = TasksGetHandler::new(runner);
+    let v = h
+        .handle(Some(json!({ "id": "t-full" })), &ctx(WireVersion::V1))
+        .await
+        .unwrap();
+    let history = v["history"].as_array().unwrap();
+    assert_eq!(history[0]["role"], "ROLE_USER");
+    assert_eq!(history[0]["parts"][0]["text"], "hi");
+    assert_eq!(history.last().unwrap()["role"], "ROLE_AGENT");
+    assert_eq!(v["artifacts"][0]["artifactId"], "t-full-reply");
+    let trimmed = h
+        .handle(
+            Some(json!({ "id": "t-full", "historyLength": 0 })),
+            &ctx(WireVersion::V1),
+        )
+        .await
+        .unwrap();
+    assert_eq!(trimmed["history"], json!([]));
+}
+
+#[tokio::test]
+async fn v1_cancel_of_an_ended_task_is_not_cancelable_and_legacy_is_unchanged() {
+    let runner = Arc::new(TaskRunner::new_stub_echo());
+    let _ = runner.run_sync(spec("t-done", "c")).await;
+    let h = TasksCancelHandler::new(runner);
+    let p = || Some(json!({ "id": "t-done" }));
+    let err = h.handle(p(), &ctx(WireVersion::V1)).await.unwrap_err();
+    assert!(matches!(err, HandlerError::TaskNotCancelable(_)), "{err}");
+    assert_eq!(err.code(WireVersion::V1), -32002);
+    let err = h
+        .handle(Some(json!({ "id": "nope" })), &ctx(WireVersion::V1))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(WireVersion::V1), -32001, "unknown is not found");
+    let legacy = h.handle(p(), &ctx(WireVersion::Legacy)).await.unwrap_err();
+    assert!(matches!(legacy, HandlerError::TaskNotFound(_)), "{legacy}");
+}
+
+#[tokio::test]
+async fn v1_cancel_of_a_running_task_returns_the_task_canceled() {
+    let runner = Arc::new(TaskRunner::new_stub_slow());
+    let r2 = runner.clone();
+    let turn = tokio::spawn(async move { r2.run_sync(spec("t-live", "c")).await });
+    while runner.get_record("t-live").is_none() {
+        tokio::task::yield_now().await;
+    }
+    let v = TasksCancelHandler::new(runner)
+        .handle(Some(json!({ "id": "t-live" })), &ctx(WireVersion::V1))
+        .await
+        .unwrap();
+    assert_eq!(v["id"], "t-live");
+    assert_eq!(v["status"]["state"], "TASK_STATE_CANCELED");
+    assert_eq!(v["history"][0]["parts"][0]["text"], "hi", "{v}");
+    let _ = turn.await;
+}

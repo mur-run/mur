@@ -120,6 +120,11 @@ pub enum HandlerError {
     TaskNotFound(String),
     #[error("task already completed: {0}")]
     TaskAlreadyCompleted(String),
+    /// A2A v1 `TaskNotCancelableError`: the task exists but cannot be
+    /// cancelled (it has ended, or has no live generation to stop). Only
+    /// produced for v1 callers; legacy `tasks/cancel` keeps `TaskNotFound`.
+    #[error("task not cancelable: {0}")]
+    TaskNotCancelable(String),
     #[error("capability not supported: {0}")]
     UnsupportedCapability(String),
     /// A2A v1 `UnsupportedOperationError`: the operation is not valid for
@@ -176,6 +181,10 @@ pub const VERSION_NOT_SUPPORTED_CODE: i32 = -32009;
 /// it, so it has the same value on both wires.
 pub const UNSUPPORTED_OPERATION_CODE: i32 = -32004;
 
+/// A2A v1 `TaskNotCancelableError`. Only v1 `CancelTask` produces it; the
+/// legacy -32002 "task cancelled" it collided with was never sent.
+pub const TASK_NOT_CANCELABLE_CODE: i32 = -32002;
+
 impl HandlerError {
     /// The JSON-RPC code. `Legacy` is every code MUR has always sent; `V1`
     /// moves only the two codes that collide with the A2A table
@@ -187,6 +196,7 @@ impl HandlerError {
             (Self::TaskAlreadyCompleted(_), WireVersion::V1) => -32040,
             (Self::TaskNotFound(_), _) => -32000,
             (Self::TaskAlreadyCompleted(_), _) => -32001,
+            (Self::TaskNotCancelable(_), _) => TASK_NOT_CANCELABLE_CODE,
             (Self::ParseError(_), _) => -32700,
             (Self::InvalidRequest(_), _) => -32600,
             (Self::InvalidParams(_), _) => -32602,
@@ -212,6 +222,7 @@ impl HandlerError {
         match self {
             Self::TaskNotFound(_) => ("TASK_NOT_FOUND", A2A_ERROR_DOMAIN),
             Self::TaskAlreadyCompleted(_) => ("TASK_ALREADY_SETTLED", MUR_ERROR_DOMAIN),
+            Self::TaskNotCancelable(_) => ("TASK_NOT_CANCELABLE", A2A_ERROR_DOMAIN),
             Self::ParseError(_) => ("PARSE_ERROR", MUR_ERROR_DOMAIN),
             Self::InvalidRequest(_) => ("INVALID_REQUEST", MUR_ERROR_DOMAIN),
             Self::InvalidParams(_) => ("INVALID_PARAMS", MUR_ERROR_DOMAIN),

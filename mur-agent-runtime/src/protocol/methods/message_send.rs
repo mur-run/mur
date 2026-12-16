@@ -221,9 +221,49 @@ impl MethodHandler for MessageSendHandler {
         ctx: &RequestContext,
     ) -> Result<Value, HandlerError> {
         let p = params.ok_or_else(|| HandlerError::InvalidParams("missing params".into()))?;
+        if ctx.wire == mur_common::WireVersion::V1 {
+            return self.send_v1(p, ctx).await;
+        }
         let task = self.run_turn(p, ctx, None).await?;
         serde_json::to_value(&task).map_err(|e| HandlerError::Internal(e.to_string()))
     }
+}
+
+impl MessageSendHandler {
+    /// v1 `SendMessage`: the result is `{"task": Task}`, the full v1 `Task`
+    /// (spec: a `SendMessageResponse` holds `task` or `message`; a turn here
+    /// always has a task). `message/delta` still streams on this method, as
+    /// it always has; only the final result changes shape.
+    async fn send_v1(&self, mut p: Value, ctx: &RequestContext) -> Result<Value, HandlerError> {
+        crate::protocol::methods::stream_v1::normalize_message(&mut p);
+        let context_id = p
+            .pointer("/context/task_id")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let task = self.run_turn(p, ctx, None).await?;
+        Ok(json!({ "task": v1_task_of(&self.runner, &task, context_id) }))
+    }
+}
+
+/// The full v1 `Task` of a turn that just returned. A turn that ran reads its
+/// record; one refused before it started never entered the registry (any
+/// record under its id is another turn's), so it is built from `task` alone.
+pub(crate) fn v1_task_of(runner: &TaskRunner, task: &Task, context_id: Option<String>) -> Value {
+    use crate::protocol::v1_task::{V1TaskView, to_v1_task_full};
+    let ran = task.error.as_ref().is_none_or(|e| e.code != CANNOT_START);
+    let record = runner
+        .get_record(&task.id)
+        .filter(|_| ran)
+        .unwrap_or_else(|| crate::task_runner::TaskRecord {
+            state: task.state.clone(),
+            context_id: context_id.unwrap_or_else(|| task.id.clone()),
+            updated_at: chrono::Utc::now(),
+        });
+    let usage = ran
+        .then(|| runner.get_usage(&task.id))
+        .flatten()
+        .or_else(|| task.usage.clone());
+    to_v1_task_full(&task.id, &record, Some(task), usage, V1TaskView::FULL)
 }
 
 impl MessageSendHandler {
@@ -411,8 +451,14 @@ impl MessageSendHandler {
                 let mut v1_frames = v1.clone();
                 // The approval park/resume states, for a v1 stream and for
                 // `SubscribeToTask` listeners. Same task as the deltas, so
-                // the two never reorder.
-                let mut state_rx = Some(self.runner.watch_task_state(&turn_task_id));
+                // the two never reorder. Only a v1 stream holds the approval
+                // prompt until its status frame is out: a legacy caller never
+                // sees the state, and one that stops reading must not stall
+                // the prompt behind its queued deltas.
+                let mut state_rx = Some(
+                    self.runner
+                        .watch_task_state(&turn_task_id, v1_frames.is_some()),
+                );
                 // This forwarder publishes the task's events to subscribers
                 // and, once dropped after the last delta, ends them.
                 let relay = self.runner.relay_task_events(&turn_task_id);

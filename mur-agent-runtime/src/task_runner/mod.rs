@@ -36,11 +36,13 @@ pub(crate) mod origin_channel;
 mod run;
 mod step;
 mod system_prompt;
+mod task_contents;
 mod task_registry;
 pub(crate) mod task_subscribers;
 mod task_usage;
 pub use task_registry::TaskRecord;
 pub(crate) use task_registry::TaskRegistry;
+pub(crate) use task_subscribers::is_terminal as is_terminal_state;
 mod track_close;
 mod track_reclaim;
 mod turn_background;
@@ -268,6 +270,8 @@ pub struct TaskRunner {
     cumulative_output_tokens: AtomicU64,
     /// Final `Task.usage` per recent task id, for `tasks/get` (see `task_usage`).
     task_usage: task_usage::TaskUsageStore,
+    /// History and artifacts per recent task id, for the v1 `Task` shape.
+    task_contents: task_contents::TaskContentsStore,
     /// Input-token count of the most recent single LLM call. Approximates the
     /// current context window fill, unlike the cumulative total. Read by the
     /// `token_usage` closure to populate `context_tokens` in per-turn usage JSON

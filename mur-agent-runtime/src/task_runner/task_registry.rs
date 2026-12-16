@@ -41,7 +41,12 @@ pub(crate) struct TaskRegistry {
 /// One park/resume event: the task's new state, and the ack to fire once
 /// the listener has written it.
 pub(crate) type StateEvent = (TaskState, oneshot::Sender<()>);
-type StateWatch = mpsc::UnboundedSender<StateEvent>;
+/// A listener, and whether the parker waits for its ack. Only a v1 stream
+/// writes the change to its caller, so only it is waited for: a legacy
+/// stream's caller never sees the state, and waiting on a forwarder that may
+/// be stuck behind a client that does not read would hold back the approval
+/// prompt (and its timeout) for good.
+type StateWatch = (mpsc::UnboundedSender<StateEvent>, bool);
 
 #[derive(Debug, Default)]
 struct Entries {
@@ -154,20 +159,21 @@ impl TaskRegistry {
                 .publish_unless_relayed(id, TaskEvent::State(to.clone()));
         }
         let watchers = self.watchers.lock().unwrap_or_else(|e| e.into_inner());
-        let watch = watchers.get(id)?;
+        let (watch, acked) = watchers.get(id)?;
         let (ack_tx, ack_rx) = oneshot::channel();
         watch.send((to, ack_tx)).ok()?;
-        Some(ack_rx)
+        acked.then_some(ack_rx)
     }
 
     /// Listen for `id`'s park/resume transitions. Replaces any earlier
-    /// listener for the same task.
-    pub(crate) fn watch(&self, id: &str) -> mpsc::UnboundedReceiver<StateEvent> {
+    /// listener for the same task. `acked`: whether the parker waits until
+    /// the listener fires the event's ack (see [`StateWatch`]).
+    pub(crate) fn watch(&self, id: &str, acked: bool) -> mpsc::UnboundedReceiver<StateEvent> {
         let (tx, rx) = mpsc::unbounded_channel();
         self.watchers
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(id.to_string(), tx);
+            .insert(id.to_string(), (tx, acked));
         rx
     }
 
@@ -202,9 +208,14 @@ impl TaskRegistry {
 
 impl super::TaskRunner {
     /// Listen for `id`'s approval park/resume transitions (a v1 stream's
-    /// `INPUT_REQUIRED` status updates). Pair with [`Self::unwatch_task_state`].
-    pub(crate) fn watch_task_state(&self, id: &str) -> mpsc::UnboundedReceiver<StateEvent> {
-        self.registry.watch(id)
+    /// `INPUT_REQUIRED` status updates). `acked` only for a v1 stream, see
+    /// `StateWatch`. Pair with [`Self::unwatch_task_state`].
+    pub(crate) fn watch_task_state(
+        &self,
+        id: &str,
+        acked: bool,
+    ) -> mpsc::UnboundedReceiver<StateEvent> {
+        self.registry.watch(id, acked)
     }
 
     pub(crate) fn unwatch_task_state(&self, id: &str) {
@@ -292,7 +303,7 @@ mod tests {
         r.begin("t1", None, TaskState::Working);
         assert!(r.park("t1").is_none(), "no watcher, no ack");
         r.resume("t1");
-        let mut rx = r.watch("t1");
+        let mut rx = r.watch("t1", true);
         let ack = r.park("t1").expect("watched park acks");
         let (state, fire) = rx.recv().await.unwrap();
         assert_eq!(state, TaskState::InputRequired);
@@ -306,6 +317,15 @@ mod tests {
         r.begin("t1", None, TaskState::Working);
         assert!(r.park("t1").is_none(), "unwatched");
         assert!(rx.recv().await.is_none(), "the listener is closed");
+    }
+
+    #[tokio::test]
+    async fn an_unacked_watcher_hears_the_change_but_is_never_waited_for() {
+        let r = TaskRegistry::default();
+        r.begin("t1", None, TaskState::Working);
+        let mut rx = r.watch("t1", false);
+        assert!(r.park("t1").is_none(), "nothing to wait for");
+        assert_eq!(rx.recv().await.unwrap().0, TaskState::InputRequired);
     }
 
     #[test]

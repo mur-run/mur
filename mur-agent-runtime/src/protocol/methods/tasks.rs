@@ -1,7 +1,7 @@
 //! tasks/* handlers.
 
 use crate::protocol::a2a_server::{HandlerError, MethodHandler, RequestContext};
-use crate::protocol::v1_task::to_v1_task;
+use crate::protocol::v1_task::{V1TaskView, to_v1_task_full};
 use crate::task_runner::{TaskRecord, TaskRunner};
 use async_trait::async_trait;
 use mur_common::WireVersion;
@@ -27,10 +27,15 @@ impl MethodHandler for TasksGetHandler {
         ctx: &RequestContext,
     ) -> Result<Value, HandlerError> {
         let id = params
+            .as_ref()
             .and_then(|p| p.get("id").and_then(|v| v.as_str().map(String::from)))
             .ok_or_else(|| HandlerError::InvalidParams("missing id".into()))?;
         if ctx.wire == WireVersion::V1 {
-            return self.get_v1(id);
+            let view = V1TaskView {
+                history_length: history_length(params.as_ref())?,
+                artifacts: true,
+            };
+            return self.get_v1(id, view);
         }
         match self.runner.get_state(&id) {
             Some(state) => {
@@ -59,31 +64,41 @@ pub(super) fn legacy_state(state: TaskState) -> TaskState {
 }
 
 impl TasksGetHandler {
-    /// The v1 `Task`: `id`, `contextId`, `status { state, timestamp }`. The
-    /// turn's real spend, once known, rides in `metadata.usage` — v1 has no
-    /// top-level `usage`, and dropping it would undo #2083 for v1 callers.
-    fn get_v1(&self, id: String) -> Result<Value, HandlerError> {
+    /// The full v1 `Task`. The turn's real spend, once known, rides in
+    /// `metadata.usage` — v1 has no top-level `usage`, and dropping it would
+    /// undo #2083 for v1 callers.
+    fn get_v1(&self, id: String, view: V1TaskView) -> Result<Value, HandlerError> {
         let record = self
             .runner
             .get_record(&id)
             .ok_or_else(|| HandlerError::TaskNotFound(id.clone()))?;
-        v1_task_json(&self.runner, &id, &record)
+        Ok(v1_task_json(&self.runner, &id, &record, view))
     }
 }
 
-/// One task in the v1 shape, with its spend under `metadata.usage` once the
-/// turn has ended. Shared by `tasks/get` and `tasks/list`.
+/// v1 `historyLength`: absent or null is every message; a negative value is
+/// refused.
+pub(super) fn history_length(params: Option<&Value>) -> Result<Option<usize>, HandlerError> {
+    match params.and_then(|p| p.get("historyLength")) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .map(|n| Some(n as usize))
+            .ok_or_else(|| HandlerError::InvalidParams(format!("historyLength {v} is not >= 0"))),
+    }
+}
+
+/// One task in the full v1 shape: history and artifacts from what the turn
+/// recorded, spend under `metadata.usage` once the turn has ended. Shared by
+/// `tasks/get`, `tasks/list` and `tasks/cancel`.
 pub(super) fn v1_task_json(
     runner: &TaskRunner,
     id: &str,
     record: &TaskRecord,
-) -> Result<Value, HandlerError> {
-    let mut out = serde_json::to_value(to_v1_task(id, record))
-        .map_err(|e| HandlerError::Internal(e.to_string()))?;
-    if let Some(usage) = runner.get_usage(id) {
-        out["metadata"] = json!({ "usage": usage });
-    }
-    Ok(out)
+    view: V1TaskView,
+) -> Value {
+    let contents = runner.get_contents(id);
+    to_v1_task_full(id, record, contents.as_ref(), runner.get_usage(id), view)
 }
 
 pub struct TasksCancelHandler {
@@ -101,16 +116,53 @@ impl MethodHandler for TasksCancelHandler {
     async fn handle(
         &self,
         params: Option<Value>,
-        _ctx: &RequestContext,
+        ctx: &RequestContext,
     ) -> Result<Value, HandlerError> {
         let id = params
             .and_then(|p| p.get("id").and_then(|v| v.as_str().map(String::from)))
             .ok_or_else(|| HandlerError::InvalidParams("missing id".into()))?;
+        if ctx.wire == WireVersion::V1 {
+            return self.cancel_v1(id).await;
+        }
         self.runner
             .cancel(&id)
             .await
             .map_err(|_| HandlerError::TaskNotFound(id.clone()))?;
         Ok(json!({"id": id, "state": "cancelled"}))
+    }
+}
+
+impl TasksCancelHandler {
+    /// v1 `CancelTask`: the result is the `Task`. An unknown task is
+    /// `TaskNotFoundError`; one that has already ended, or has no live
+    /// generation to stop, is `TaskNotCancelableError`.
+    async fn cancel_v1(&self, id: String) -> Result<Value, HandlerError> {
+        let record = self
+            .runner
+            .get_record(&id)
+            .ok_or_else(|| HandlerError::TaskNotFound(id.clone()))?;
+        if crate::task_runner::is_terminal_state(&record.state) {
+            return Err(HandlerError::TaskNotCancelable(format!(
+                "task {id} has ended ({})",
+                crate::protocol::v1_task::v1_state_name(&record.state)
+            )));
+        }
+        self.runner
+            .cancel(&id)
+            .await
+            .map_err(HandlerError::TaskNotCancelable)?;
+        // The cancel lands when the turn notices it; report the task as it
+        // stands then, ended if the turn has already caught up.
+        let record = self.runner.get_record(&id).unwrap_or(record);
+        let record = crate::task_runner::TaskRecord {
+            state: if crate::task_runner::is_terminal_state(&record.state) {
+                record.state
+            } else {
+                TaskState::Cancelled
+            },
+            ..record
+        };
+        Ok(v1_task_json(&self.runner, &id, &record, V1TaskView::FULL))
     }
 }
 
