@@ -15,7 +15,6 @@ use crate::protocol::methods::stream_v1::SEND_STREAMING_MESSAGE;
 use crate::transport::tcp::TcpConn;
 use mur_common::{JsonRpcError, JsonRpcRequest, JsonRpcResponse, WireVersion};
 use serde_json::{Value, json};
-use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
@@ -28,7 +27,7 @@ const FRAME_CAP: usize = 256;
 pub const NOISE_PEER_PREFIX: &str = "noise:";
 
 /// Trusted peers by the X25519 static key the handshake authenticates.
-pub type PeerNames = HashMap<[u8; 32], String>;
+pub type PeerNames = mur_common::bridge::peer::NoisePeerNames;
 
 /// Methods that start a turn; a remote peer's turn never waits on it for an
 /// approval it cannot give.

@@ -389,6 +389,9 @@ pub fn cmd_doctor(json: bool, fix: bool) -> Result<()> {
                 for line in super::doctor_no_delete::lines(&r.name, &prof.entitlements.filesystem) {
                     println!("{line}");
                 }
+                for line in super::doctor_trusted_peers::lines(&r.name, &prof.trusted_peers) {
+                    println!("{line}");
+                }
             }
             for (p, reason) in neutralised(&r.name) {
                 println!("  {}: grant has NO EFFECT: {}", r.name, p.display());

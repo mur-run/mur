@@ -255,49 +255,29 @@ pub(super) async fn serve(boot: boot::Boot) -> anyhow::Result<()> {
         if let Err(e) = validate_tcp_entitlement(&profile.inner) {
             anyhow::bail!("TCP transport misconfigured: {e}");
         }
-        // Name each trusted peer by the X25519 key the handshake authenticates,
-        // so a task a Noise peer submits stays that peer's to follow.
-        let peer_names: crate::transport::tcp_dispatch::PeerNames = profile
-            .inner
-            .trusted_peers
-            .iter()
-            .filter_map(|p| {
-                mur_common::identity::x25519_pub_from_multibase(&p.pubkey_multibase)
-                    .ok()
-                    .map(|k| (k, p.name.clone()))
-            })
-            .collect();
-        let peer_names = Arc::new(peer_names);
-        let d = dispatcher.clone();
-        let handler = Arc::new(move |conn: crate::transport::tcp::TcpConn| {
-            crate::transport::tcp_dispatch::serve_tcp_conn(d.clone(), peer_names.clone(), conn)
-        });
-        let (tcp_shutdown_tx, tcp_shutdown_rx) = tokio::sync::mpsc::channel::<()>(1);
-        // Build the inbound peer allowlist: each trusted_peer's Ed25519 identity
-        // mapped to its X25519 static key (what Noise-XK authenticates). Invalid
-        // pubkeys are skipped with a warning. Fail-closed: if this ends up empty,
-        // every inbound TCP connection is rejected by the listener.
-        let allowed_peers: Vec<[u8; 32]> = profile
-            .inner
-            .trusted_peers
-            .iter()
-            .filter_map(|p| {
-                match mur_common::identity::x25519_pub_from_multibase(&p.pubkey_multibase) {
-                    Ok(k) => Some(k),
-                    Err(e) => {
-                        warn!(peer = %p.name, error = %e, "skipping trusted_peer with invalid pubkey");
-                        None
-                    }
-                }
-            })
-            .collect();
-        if allowed_peers.is_empty() {
+        // One key → name table feeds both the Noise allowlist and the identity
+        // a peer's submitted tasks are filed under, so the two cannot drift.
+        // A duplicate or empty name would let two keys share one identity —
+        // refuse to start rather than serve it (fail-closed).
+        let resolved = mur_common::bridge::peer::resolve_noise_peers(&profile.inner.trusted_peers)
+            .map_err(|e| anyhow::anyhow!("TCP transport misconfigured: {e}"))?;
+        for (name, error) in &resolved.invalid {
+            warn!(peer = %name, %error, "skipping trusted_peer with invalid pubkey");
+        }
+        if resolved.names.is_empty() {
             warn!(
                 "TCP transport enabled but no valid trusted_peers — all inbound \
                  TCP connections will be rejected (fail-closed)"
             );
         }
+        let allowed_peers: Vec<[u8; 32]> = resolved.names.keys().copied().collect();
         let allowed_peers = Arc::new(allowed_peers);
+        let peer_names = Arc::new(resolved.names);
+        let d = dispatcher.clone();
+        let handler = Arc::new(move |conn: crate::transport::tcp::TcpConn| {
+            crate::transport::tcp_dispatch::serve_tcp_conn(d.clone(), peer_names.clone(), conn)
+        });
+        let (tcp_shutdown_tx, tcp_shutdown_rx) = tokio::sync::mpsc::channel::<()>(1);
         let tcp_handle = spawn_tcp_listener(
             TcpTransportConfig {
                 bind: profile.inner.transport.tcp.bind.clone(),
