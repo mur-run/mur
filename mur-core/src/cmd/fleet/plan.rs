@@ -337,21 +337,44 @@ fn halted_turn_usage(
                 "router {router}: halted planning turn's spend unknown — {why}; \
                  counted as zero toward cost_usd"
             );
-            if let Ok(svc) = mur_channel::ChannelService::open(mur_home) {
-                let _ = crate::channel_writer::append_as_writer(
-                    &svc,
-                    mur_home,
-                    channel_id,
-                    crate::channel_writer::Authorship::system(),
-                    mur_common::channel::EventKind::Note,
-                    json!({ "text": text }),
-                    None,
-                );
-            }
             eprintln!("  ⚠ {text}");
+            note_or_report(mur_home, channel_id, &text, &mut std::io::stderr());
             TokenUsage::default()
         }
     }
+}
+
+/// Note `text` in the fleet's channel; when the channel refuses it, say so on
+/// `report` (stderr in production) and in tracing. The note was the
+/// operator's signal, so losing it must not be silent too (#2871).
+pub(super) fn note_or_report(
+    mur_home: &Path,
+    channel_id: &str,
+    text: &str,
+    report: &mut dyn std::io::Write,
+) {
+    if let Err(error) = note_in_channel(mur_home, channel_id, text) {
+        tracing::warn!(channel_id, error = %format!("{error:#}"), "could not record the spend-unknown note");
+        let _ = writeln!(
+            report,
+            "  ⚠ could not record spend-unknown note in channel {channel_id}: {error:#}"
+        );
+    }
+}
+
+/// Append `text` to the fleet's channel as a control-plane note.
+fn note_in_channel(mur_home: &Path, channel_id: &str, text: &str) -> anyhow::Result<()> {
+    let svc = mur_channel::ChannelService::open(mur_home)?;
+    crate::channel_writer::append_as_writer(
+        &svc,
+        mur_home,
+        channel_id,
+        crate::channel_writer::Authorship::system(),
+        mur_common::channel::EventKind::Note,
+        json!({ "text": text }),
+        None,
+    )
+    .map(|_| ())
 }
 
 /// Ask the router's runtime to stop its planning turn `task_id`. The error is
