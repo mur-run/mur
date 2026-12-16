@@ -74,7 +74,7 @@ pub struct NotarizeCreds {
 }
 
 /// Build the argv vector for `xcrun notarytool submit ...`. Pure
-/// function — no IO. Tested in `mur-core/tests/agent_export_macos.rs`.
+/// function — no IO. Tested in `mur-core/tests/it/agent_export_macos.rs`.
 pub fn notarize_args(zip_path: &Path, creds: &NotarizeCreds) -> Vec<String> {
     vec![
         "notarytool".to_string(),

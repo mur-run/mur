@@ -4,12 +4,11 @@
 //! a role with routing overrides, route several tasks, and verify the
 //! escalation ledger captures decisions + cost savings correctly.
 
-mod route_fixtures;
+use crate::route_fixtures::test_registry;
 use mur_common::model::RoleEntry;
 use mur_common::route::{RouteDecision, RoutePolicy, TaskType};
 use mur_core::route::Router;
 use mur_core::route::ledger::EscalationLedger;
-use route_fixtures::test_registry;
 use tempfile::TempDir;
 
 fn setup_registry_with_roles() -> mur_common::model::ModelRegistry {

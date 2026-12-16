@@ -11,7 +11,7 @@ use std::fs;
 // in its own process under `cargo nextest`, but this lock is cheap insurance
 // against a future run under plain `cargo test` (which multiplexes tests onto
 // threads within one process) — matches the pattern in
-// `mur-core/tests/cmd_hooks_show.rs`.
+// `mur-core/tests/it/cmd_hooks_show.rs`.
 #[test]
 fn load_config_migrates_legacy_fields_and_writes_back() {
     let mut envg = mur_common::test_env::EnvGuard::hold();

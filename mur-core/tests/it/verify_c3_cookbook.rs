@@ -5,7 +5,7 @@
 //! sits in repo-root `docs/cookbook/` so the working dir resolves to
 //! the workspace root.
 
-const COOKBOOK: &str = include_str!("../../docs/cookbook/c3-send-from-any-app.md");
+const COOKBOOK: &str = include_str!("../../../docs/cookbook/c3-send-from-any-app.md");
 
 #[test]
 fn cookbook_documents_all_four_channels() {

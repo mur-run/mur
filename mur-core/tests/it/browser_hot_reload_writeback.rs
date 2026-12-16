@@ -43,7 +43,7 @@ const CALL_TIMEOUT_SECS: u32 = 90;
 const RUN_DEADLINE: Duration = Duration::from_secs(300);
 /// Cookie lifetime well past the write-back's minimum session lifetime.
 const COOKIE_MAX_AGE_SECS: i64 = 30 * 24 * 3600;
-const FIXTURE: &str = include_str!("../src/cmd/browser/fixtures/storage_state.json");
+const FIXTURE: &str = include_str!("../../src/cmd/browser/fixtures/storage_state.json");
 
 fn gated() -> bool {
     if std::env::var_os(GATE).is_some_and(|v| !v.is_empty() && v != "0") {

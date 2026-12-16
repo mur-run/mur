@@ -8,7 +8,7 @@
 # of exactly `127.0.0.1`.
 #
 # This is the LLM-in-the-loop version. The tool-level version (no model, same
-# proxy, same fixture) is `cargo test -p mur-core --test browser_live_f1` with
+# proxy, same fixture) is `cargo test -p mur-core --test it -- browser_live_f1::` with
 # `MUR_BROWSER_E2E=1`, and runs first here as a gate.
 #
 # Must run OUTSIDE any agent seal: Chromium needs to spawn, and openssl mints
@@ -123,7 +123,7 @@ save_evidence() {
 trap cleanup EXIT
 
 echo "==> 0/5 tool-level gate (same proxy, same fixture, no model)"
-MUR_BROWSER_E2E=1 cargo test -p mur-core --test browser_live_f1 --quiet
+MUR_BROWSER_E2E=1 cargo test -p mur-core --test it --quiet -- browser_live_f1::
 
 echo "==> 1/5 fixture: two HTTPS shops on 127.0.0.1"
 FIXTURE_OUT="$(mktemp)"

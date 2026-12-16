@@ -17,7 +17,7 @@ fn write_bridge_fixture(dir: &std::path::Path) {
     // off the on-disk directory name (matching `~/.mur/agents/<name>/`).
     std::fs::write(
         dir.join("profile.yaml"),
-        include_str!("fixtures/bridge_profile.yaml"),
+        include_str!("../fixtures/bridge_profile.yaml"),
     )
     .unwrap();
 }

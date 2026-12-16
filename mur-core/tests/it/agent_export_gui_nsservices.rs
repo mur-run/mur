@@ -6,7 +6,7 @@
 
 use mur_core::cmd::agent_export_gui::rewrite_nsservices;
 
-const TEMPLATE: &str = include_str!("../../mur-agent-gui/src-tauri/Info.plist.template");
+const TEMPLATE: &str = include_str!("../../../mur-agent-gui/src-tauri/Info.plist.template");
 
 #[test]
 fn rewrite_injects_three_nsservices_entries() {

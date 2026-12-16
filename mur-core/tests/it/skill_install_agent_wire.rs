@@ -24,9 +24,9 @@ use mur_common::trust::skills::SkillTrustStore;
 use mur_core::cmd::skill_install::cmd_install;
 use tempfile::TempDir;
 
-#[path = "support/runtime_startup.rs"]
+#[path = "../support/runtime_startup.rs"]
 mod runtime_startup;
-#[path = "support/runtime_startup_tests.rs"]
+#[path = "../support/runtime_startup_tests.rs"]
 mod runtime_startup_tests;
 
 fn locate_runtime_binary() -> Option<PathBuf> {

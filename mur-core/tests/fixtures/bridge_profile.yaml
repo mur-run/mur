@@ -5,7 +5,7 @@ display_name: "Bridge Test Fixture"
 version: "0.1.0"
 persona:
   category: research
-  description: "Bridge fixture used by mur-core/tests/doctor_bridges_section.rs"
+  description: "Bridge fixture used by mur-core/tests/it/doctor_bridges_section.rs"
   traits: { tone: concise, risk: cautious, verbosity: low }
 sys_prompt_file: "sys_prompt.md"
 model: { provider: ollama, name: "llama3.2:3b", params: { temperature: 0.2, max_tokens: 4096 } }

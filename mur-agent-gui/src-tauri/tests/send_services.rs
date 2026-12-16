@@ -10,7 +10,7 @@
 //! - M-c3.3.2: `extract_payload_from_pasteboard` decodes text/url/image
 //!   into a `SharePayload`.
 //! - M-c3.3.3: `Info.plist` injection (covered in
-//!   `mur-core/tests/agent_export_gui_nsservices.rs`).
+//!   `mur-core/tests/it/agent_export_gui_nsservices.rs`).
 //! - M-c3.3.4: `MockApp::invoke_services_selector` end-to-end via
 //!   harness, bypasses NSApplication round-trip.
 

@@ -20,7 +20,7 @@ fn write_telegram_bridge_profile(dir: &std::path::Path) {
         // Inlined here so this test crate doesn't reach into a sibling
         // crate's tests/fixtures (the file would not be packaged with
         // the runtime crate either).
-        include_str!("fixtures/bridge_profile_telegram.yaml"),
+        include_str!("../fixtures/bridge_profile_telegram.yaml"),
     )
     .unwrap();
 }

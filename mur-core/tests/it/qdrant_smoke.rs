@@ -3,7 +3,7 @@
 //!
 //! CI recipe:
 //!   docker compose -f docker/qdrant-compose.yml up -d
-//!   QDRANT_URL=http://localhost:6333 cargo test --test qdrant_smoke --features qdrant
+//!   QDRANT_URL=http://localhost:6333 cargo test -p mur-core --test it --features qdrant -- qdrant_smoke::
 #![cfg(feature = "qdrant")]
 
 use mur_core::store::vector::{QdrantStore, VectorStore};

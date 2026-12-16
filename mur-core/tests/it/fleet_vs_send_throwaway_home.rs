@@ -28,7 +28,7 @@
 //! makes the `outside/` write land; giving T the member's token makes
 //! `memory/reload` succeed.
 
-#[path = "../../mur-agent-runtime/tests/support/member_profile.rs"]
+#[path = "../../../mur-agent-runtime/tests/support/member_profile.rs"]
 mod member_profile;
 
 use member_profile::MemberProfile;

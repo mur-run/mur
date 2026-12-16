@@ -1,7 +1,6 @@
-mod route_fixtures;
+use crate::route_fixtures::make_event;
 use mur_common::route::RouteDecision;
 use mur_core::route::ledger::EscalationLedger;
-use route_fixtures::make_event;
 use tempfile::TempDir;
 
 #[test]
