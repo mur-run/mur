@@ -5,7 +5,7 @@
 //! `FleetRunPayload` exhaustively, so a new variant there would force a
 //! run-state mapping nobody designed; a separate key classifies as
 //! `NotFleetRun` for both and needs no edit to either. Like the pause notes it
-//! is not a `StateChange`, so `channel_terminal_status` ignores it.
+//! is not a `StateChange`, so `run_terminal_statuses` ignores it.
 //!
 //! The note is a record for timelines and audit. Nothing reads it for control;
 //! losing it loses only the label.

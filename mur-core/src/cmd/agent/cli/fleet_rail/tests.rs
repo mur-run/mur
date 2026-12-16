@@ -485,14 +485,15 @@ fn an_unreadable_channel_degrades_instead_of_failing() {
 fn poll_reconciles_a_running_job_against_channel_truth() {
     let tmp = seed_home();
     let svc = mur_channel::ChannelService::open(tmp.path()).unwrap();
-    // The run drove the channel to a terminal state...
+    // The run drove the channel to a terminal state, stamped with its run id
+    // (reconciliation only adopts a job's own run's terminal state)...
     crate::channel_writer::append_as_writer(
         &svc,
         tmp.path(),
         "fleet-dev",
         crate::channel_writer::Authorship::system(),
         EventKind::StateChange,
-        serde_json::json!({"from": "working", "to": "completed"}),
+        serde_json::json!({"from": "working", "to": "completed", "run_id": "run-1"}),
         None,
     )
     .unwrap();
@@ -512,6 +513,35 @@ fn poll_reconciles_a_running_job_against_channel_truth() {
     assert!(
         !line.contains("running"),
         "must not still report it running, got: {line}"
+    );
+}
+
+/// The rail keys reconciliation by run id too: another run's terminal state
+/// leaves a running job running.
+#[test]
+fn poll_ignores_another_runs_terminal_state() {
+    let tmp = seed_home();
+    let svc = mur_channel::ChannelService::open(tmp.path()).unwrap();
+    crate::channel_writer::append_as_writer(
+        &svc,
+        tmp.path(),
+        "fleet-dev",
+        crate::channel_writer::Authorship::system(),
+        EventKind::StateChange,
+        serde_json::json!({"from": "working", "to": "completed", "run_id": "other"}),
+        None,
+    )
+    .unwrap();
+    let mut j = job("1", JobStatus::Running);
+    j.run_id = Some("run-1".to_string());
+    crate::cmd::fleet::jobs::save_job(tmp.path(), "dev", &j).unwrap();
+
+    let mut rail = FleetRail::start("dev");
+    rail.poll(tmp.path(), Instant::now());
+    let line = &rail.view().jobs_line;
+    assert!(
+        line.contains("running"),
+        "another run's `completed` must not end the job, got: {line}"
     );
 }
 
