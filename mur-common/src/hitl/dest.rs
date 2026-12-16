@@ -574,7 +574,7 @@ pub fn segment_is_readonly(seg: &[Word]) -> bool {
 /// `None` means "not grantable" and NEVER means "safe": every caller must
 /// treat it as an ordinary prompt.
 pub fn classify_bash(cmd: &str) -> Option<Scope> {
-    classify_inner(cmd, 0, &RefCell::default())
+    classify_inner(cmd, 0, false, &RefCell::default())
 }
 
 /// Variables that make bash run code or change options before the script's
@@ -597,7 +597,7 @@ pub const SHELL_STARTUP_ENV: &[&str] = &["BASH_ENV", "ENV", "SHELLOPTS", "BASHOP
 /// non-empty.
 pub fn opaque_names(cmd: &str) -> Vec<String> {
     let names = RefCell::default();
-    match classify_inner(cmd, 0, &names) {
+    match classify_inner(cmd, 0, false, &names) {
         Some(_) => names.into_inner().into_iter().collect(),
         None => Vec::new(),
     }
@@ -616,7 +616,7 @@ pub fn unproven_text(cmd: &str) -> Option<String> {
     if cmd.contains("<<") {
         return None;
     }
-    let (segs, _) = shell_flow::expand(segments(tokenize(cmd)?))?;
+    let (segs, _) = shell_flow::expand(segments(tokenize(cmd)?), false)?;
     let rest: Vec<String> = segs
         .iter()
         .filter(|seg| !segment_is_readonly(seg))
@@ -638,7 +638,13 @@ pub fn unproven_text(cmd: &str) -> Option<String> {
 
 /// `depth` counts `ssh` hops. One is the most a grant may describe, because
 /// the operator named one host.
-fn classify_inner(cmd: &str, depth: u8, opaque: &RefCell<BTreeSet<String>>) -> Option<Scope> {
+/// `in_subst` marks the body of a `$(…)`; see [`shell_flow::expand`].
+fn classify_inner(
+    cmd: &str,
+    depth: u8,
+    in_subst: bool,
+    opaque: &RefCell<BTreeSet<String>>,
+) -> Option<Scope> {
     if depth > 1 {
         return None;
     }
@@ -646,11 +652,11 @@ fn classify_inner(cmd: &str, depth: u8, opaque: &RefCell<BTreeSet<String>>) -> O
     // Each `$(…)` body must itself prove a LOCAL read (an ssh inside one is a
     // hop the operator never named); it is then replaced by an opaque marker.
     let line = subst::lift(&line, |body| {
-        classify_inner(body, depth, opaque).is_some_and(|s| s.dest == Destination::Local)
+        classify_inner(body, depth, true, opaque).is_some_and(|s| s.dest == Destination::Local)
     })?;
     // Loops, `if` blocks and literal bindings are rewritten into the plain
     // commands they run; see `shell_flow`.
-    let (segs, names) = shell_flow::expand(segments(tokenize(&line)?))?;
+    let (segs, names) = shell_flow::expand(segments(tokenize(&line)?), in_subst)?;
     if !names.is_empty() {
         // A far end's environment is not ours to clean (see `opaque_names`),
         // so an opaque binding is proved on this machine only.
@@ -670,7 +676,7 @@ fn classify_inner(cmd: &str, depth: u8, opaque: &RefCell<BTreeSet<String>>) -> O
             // The payload must itself be a read, at the far end. Recursing
             // through the same entry point is what makes a heredoc inside a
             // heredoc work without a second parser.
-            let inner = classify_inner(&payload, depth + 1, opaque)?;
+            let inner = classify_inner(&payload, depth + 1, false, opaque)?;
             if inner.dest != Destination::Local {
                 return None; // a second hop; the human named one host
             }
@@ -766,5 +772,7 @@ fn heredoc_for(word: &str, docs: &[Heredoc]) -> Option<Option<String>> {
 
 #[cfg(test)]
 mod printf_tests;
+#[cfg(test)]
+mod test_shape_tests;
 #[cfg(test)]
 mod tests;
