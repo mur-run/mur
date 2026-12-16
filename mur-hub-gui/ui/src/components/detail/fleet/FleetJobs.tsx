@@ -4,7 +4,13 @@ import { confirm } from "@tauri-apps/plugin-dialog";
 import type { FleetDetail as Detail, JobRow } from "../../fleet/types";
 import { useT } from "../../../i18n";
 import { showToast, useFleetCall } from "./fleetActions";
-import { cancelable, cancelConfirmKey, statusLabel } from "./fleetJobsLogic";
+import {
+  CANCEL_TOAST_MS,
+  cancelable,
+  runCancel,
+  statusLabel,
+  type CancelOutcome,
+} from "./fleetJobsLogic";
 
 export interface FleetJobsProps {
   detail: Detail;
@@ -27,21 +33,16 @@ export function FleetJobs({ detail, jobs, onRefresh }: FleetJobsProps) {
   const [allJobs, setAllJobs] = useState<JobRow[]>([]);
 
   async function handleCancelJob(job: JobRow) {
-    const msg = t(cancelConfirmKey(job.status)).replace(
-      "{job}",
-      job.text.split("\n")[0].slice(0, 60),
-    );
-    const ok = await confirm(msg, { title: t("fleet.cancelJob"), kind: "warning" });
-    if (!ok) return;
     setBusy("fleet_cancel_job");
     try {
-      // A running job waits for the loop to close it; the message says
-      // whether it was canceled, finished first, or is still winding down.
-      const report = await invoke<string>("fleet_cancel_job", { name: detail.name, id: job.id });
-      showToast(report, 4000);
-      onRefresh();
-    } catch (err) {
-      showToast(String(err), 4000);
+      const sent = await runCancel(job, {
+        t,
+        confirm: (msg) => confirm(msg, { title: t("fleet.cancelJob"), kind: "warning" }),
+        invoke: (seen) =>
+          invoke<CancelOutcome>("fleet_cancel_job", { name: detail.name, id: job.id, seen }),
+        toast: (msg) => showToast(msg, CANCEL_TOAST_MS),
+      });
+      if (sent) onRefresh();
     } finally {
       setBusy(null);
     }
@@ -59,7 +60,7 @@ export function FleetJobs({ detail, jobs, onRefresh }: FleetJobsProps) {
       setAllJobs(rows);
       setShowAll(true);
     } catch (err) {
-      showToast(String(err), 4000);
+      showToast(String(err), CANCEL_TOAST_MS);
     } finally {
       setBusy(null);
     }

@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use mur_channel::ChannelService;
 use mur_common::channel::{ChannelEvent, EventKind};
-use mur_common::fleet::Job;
+use mur_common::fleet::{Job, JobStatus};
 use mur_common::parallel::ParallelConfig;
 use mur_core::cmd::fleet::{
     cancel, control, create, delete, export, import, jobs, labels, loop_run, roster, run, settings,
@@ -466,19 +466,41 @@ pub fn fleet_send(name: String, text: String) -> Result<String, String> {
     Ok(job.id)
 }
 
-/// Cancel a queued or running job; returns the operator message. The same
-/// core entry murmur uses, so the Hub adds no admission rules of its own. A
-/// running job waits for the loop to close it (up to the core's bound), so
-/// this runs off the async workers. The UI has already confirmed.
+/// What a Hub cancel came to. `StateChanged` means the job started running
+/// after the operator confirmed it as queued: nothing was written, and the UI
+/// asks again under the running-job warning before retrying.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CancelOutcome {
+    Reported { message: String },
+    StateChanged { now: JobStatus },
+}
+
+/// Cancel a queued or running job the operator confirmed as `seen`. The same
+/// core entry murmur uses, so the Hub adds no admission rules of its own; the
+/// core refuses a job that began running since the confirm. A running job
+/// waits for the loop to close it (up to the core's bound), so this runs off
+/// the async workers.
 #[tauri::command]
-pub async fn fleet_cancel_job(name: String, id: String) -> Result<String, String> {
+pub async fn fleet_cancel_job(
+    name: String,
+    id: String,
+    seen: JobStatus,
+) -> Result<CancelOutcome, String> {
     let home = mur_home_path();
     tokio::task::spawn_blocking(move || {
-        cancel::cancel_job(&home, &name, &id, &mut |_| {}).map(|report| report.message(&name))
+        match cancel::cancel_job_as_seen(&home, &name, &id, seen, &mut |_| {}) {
+            Ok(report) => Ok(CancelOutcome::Reported {
+                message: report.message(&name),
+            }),
+            Err(e) => match e.downcast_ref::<cancel::StateChanged>() {
+                Some(changed) => Ok(CancelOutcome::StateChanged { now: changed.now }),
+                None => Err(e.to_string()),
+            },
+        }
     })
     .await
     .map_err(|e| e.to_string())?
-    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
