@@ -16,7 +16,8 @@ fn git(dir: &Path, args: &[&str]) {
 /// A Cargo repo `<tmp>/main` and a worktree `<tmp>/wt` of it.
 fn repo() -> (tempfile::TempDir, PathBuf, PathBuf) {
     let tmp = tempfile::tempdir().unwrap();
-    let root = std::fs::canonicalize(tmp.path()).unwrap();
+    // `\\?\`-free on Windows, where git refuses the verbatim form.
+    let root = mur_track::turn::canonicalize(tmp.path()).unwrap();
     let main = root.join("main");
     std::fs::create_dir_all(main.join("target")).unwrap();
     git(&main, &["init", "-q"]);
