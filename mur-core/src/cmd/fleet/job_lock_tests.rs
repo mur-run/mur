@@ -1,7 +1,11 @@
 //! #2883: claim and dequeue are serialized by the queue lock. Each test
-//! starts the other side inside the first one's read-check-save window, after
-//! proving the window holds the queue lock (a fresh `try_lock` on the same
-//! file is refused); after the first saves, the second sees its result.
+//! starts the other side from the hook between the first one's read and its
+//! save, after proving the queue lock is held exclusively at that hook (fresh
+//! exclusive and shared `try_lock`s on the same file are both refused); after
+//! the first saves, the second sees its result. The probe shows the lock is
+//! held at the hook, not that it was taken before the read: that ordering is
+//! `job_lock.rs`'s to keep, and the waiting contender seeing the first side's
+//! write is what these tests check.
 
 use std::sync::mpsc;
 use std::time::Duration;
@@ -37,15 +41,22 @@ fn on_disk(home: &Path, id: &str) -> Job {
         .unwrap()
 }
 
-/// Assert the queue lock is held right now, by a non-blocking attempt on a
-/// fresh handle: an operation that skipped the lock would let this succeed.
+/// Assert the queue lock is held exclusively right now, by non-blocking
+/// attempts on a fresh handle: an operation that skipped the lock lets the
+/// exclusive attempt succeed, and one that took it only shared lets the
+/// shared attempt succeed. The handle is opened for writing like the real
+/// lock's, since some filesystems refuse an exclusive lock on a read handle.
 fn assert_queue_locked(home: &Path) {
     let path = store::state_dir(home, "dev").join(QUEUE_LOCK_FILE);
-    let probe = std::fs::File::open(&path).unwrap();
+    let probe = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    let contended = fs2::lock_contended_error().kind();
     let err = probe
         .try_lock_exclusive()
-        .expect_err("the read-check-save window does not hold the queue lock");
-    assert_eq!(err.kind(), fs2::lock_contended_error().kind(), "{err}");
+        .expect_err("the hook between read and save does not hold the queue lock");
+    assert_eq!(err.kind(), contended, "{err}");
+    let err =
+        FileExt::try_lock_shared(&probe).expect_err("the queue lock is held shared, not exclusive");
+    assert_eq!(err.kind(), contended, "{err}");
 }
 
 /// Run `contender` on a thread started from inside the window, once the
@@ -142,10 +153,12 @@ fn claiming_by_id_skips_older_queued_jobs() {
 
 /// The next-queued claim reads the raw store: it skips a running and a
 /// canceled job and takes the oldest queued one. The running job is a stale
-/// orphan that `list_jobs`'s reconcile would save as `failed`, and reconcile
-/// is the only path that reads the fleet's channel; finding both records
-/// byte-for-byte as they were proves the claim never reconciled, so never
-/// read the channel, while it held the queue lock.
+/// orphan that `list_jobs`'s reconcile would save as `failed`, so finding
+/// both records byte-for-byte as they were catches a claim that goes back
+/// through `list_jobs`'s reconcile path, and with it that path's channel
+/// read, under the queue lock. It does not catch a direct channel read that
+/// bypasses reconcile, nor a reconcile whose save fails (`list_jobs` drops
+/// that error).
 #[test]
 fn claiming_the_next_job_skips_reconcile_and_leaves_other_jobs_untouched() {
     let tmp = home_with_dev();
