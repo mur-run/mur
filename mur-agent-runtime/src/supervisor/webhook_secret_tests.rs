@@ -128,7 +128,7 @@ fn a_keychain_that_does_not_answer_fails_the_start() {
     let err = resolve_with(&p, SHORT, move |_| {
         let _ = release_rx.recv();
         // Acknowledge from the reader itself, so the test proves the late
-        // read actually finished, not merely that it was released.
+        // read resumed after the failure, not merely that it was released.
         let _ = done_tx.send(());
         Ok(secret("too-late"))
     })
@@ -144,7 +144,7 @@ fn a_keychain_that_does_not_answer_fails_the_start() {
     release_tx.send(()).expect("reader still waiting");
     done_rx
         .recv_timeout(TIMEOUT)
-        .expect("the late read finishes after the failure");
+        .expect("the late read resumes after the failure");
 }
 
 #[test]
