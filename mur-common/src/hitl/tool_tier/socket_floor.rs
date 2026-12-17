@@ -64,15 +64,21 @@ const QUOTING: &[char] = &['"', '\'', '\\'];
 /// The trigger to record when `cmd` may open a raw socket, `None` when it
 /// cannot. Raise-only: a `Some` costs one ask.
 ///
-/// Names the socket path that appears first, read through a continuation;
-/// [`TRIGGER_EITHER`] when only an expanded redirect target matched.
+/// Names the socket path that appears first, read through a continuation,
+/// whether it was written literally or only matched as a redirect target
+/// once quotes were removed (`< /dev/"udp"/h/53 > /dev/tcp/h/80` is UDP);
+/// [`TRIGGER_EITHER`] when that first match is an expanded target.
 pub(super) fn socket_trigger(cmd: &str) -> Option<&'static str> {
     let lower = cmd.replace(LINE_CONTINUATION, "").to_ascii_lowercase();
-    first_socket_path(&lower).or_else(|| {
-        redirect_targets(&lower)
-            .iter()
-            .find_map(|t| socket_target(t))
-    })
+    let literal = first_socket_path(&lower);
+    let target = redirect_targets(&lower)
+        .into_iter()
+        .find_map(|(at, t)| socket_target(&t).map(|trigger| (at, trigger)));
+    [literal, target]
+        .into_iter()
+        .flatten()
+        .min_by_key(|&(at, _)| at)
+        .map(|(_, trigger)| trigger)
 }
 
 /// May `cmd` open a raw socket?
@@ -81,43 +87,47 @@ pub(super) fn opens_raw_socket(cmd: &str) -> bool {
     socket_trigger(cmd).is_some()
 }
 
-/// The trigger of the socket path that appears first in `text`.
-fn first_socket_path(text: &str) -> Option<&'static str> {
+/// The byte offset and trigger of the socket path that appears first in
+/// `text`.
+fn first_socket_path(text: &str) -> Option<(usize, &'static str)> {
     SOCKET_PATHS
         .iter()
         .filter_map(|&(path, trigger)| text.find(path).map(|at| (at, trigger)))
         .min_by_key(|&(at, _)| at)
-        .map(|(_, trigger)| trigger)
 }
 
-/// Every redirect target in `cmd`, quotes and backslashes removed.
-fn redirect_targets(cmd: &str) -> Vec<String> {
-    let chars: Vec<char> = cmd.chars().collect();
+/// Every redirect target in `cmd`, quotes and backslashes removed, with the
+/// byte offset in `cmd` where it starts, in the order they appear.
+fn redirect_targets(cmd: &str) -> Vec<(usize, String)> {
+    let chars: Vec<(usize, char)> = cmd.char_indices().collect();
     let mut out = Vec::new();
     let mut i = 0;
     while i < chars.len() {
-        if !REDIRECT_OPS.contains(&chars[i]) {
+        if !REDIRECT_OPS.contains(&chars[i].1) {
             i += 1;
             continue;
         }
         let mut j = i + 1;
-        while j < chars.len() && OP_TAIL.contains(&chars[j]) {
+        while j < chars.len() && OP_TAIL.contains(&chars[j].1) {
             j += 1;
         }
         // The whole run is one operator: the next scan starts past it, so
         // each character is visited once.
         i = j;
-        while j < chars.len() && chars[j].is_whitespace() {
+        while j < chars.len() && chars[j].1.is_whitespace() {
             j += 1;
         }
+        let Some(&(at, _)) = chars.get(j) else {
+            break;
+        };
         let word: String = chars[j..]
             .iter()
-            .copied()
+            .map(|&(_, c)| c)
             .take_while(|c| !c.is_whitespace() && !WORD_END.contains(c))
             .filter(|c| !QUOTING.contains(c))
             .collect();
         if !word.is_empty() {
-            out.push(word);
+            out.push((at, word));
         }
     }
     out
@@ -128,7 +138,7 @@ fn socket_target(target: &str) -> Option<&'static str> {
     if !target.starts_with('/') {
         return None;
     }
-    first_socket_path(target).or_else(|| {
+    first_socket_path(target).map(|(_, t)| t).or_else(|| {
         target
             .find(EXPANSION)
             .is_some_and(|i| {

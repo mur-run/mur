@@ -79,7 +79,12 @@ fn an_operator_run_yields_one_target() {
     const RUN: usize = 4096;
     for op in [">", "<>", ">&"] {
         let cmd = format!("echo hi {}/dev/tcp/h/80", op.repeat(RUN));
-        assert_eq!(redirect_targets(&cmd), vec!["/dev/tcp/h/80"], "op: {op}");
+        let at = cmd.find("/dev/").unwrap();
+        assert_eq!(
+            redirect_targets(&cmd),
+            vec![(at, "/dev/tcp/h/80".to_string())],
+            "op: {op}"
+        );
     }
 }
 
@@ -93,6 +98,10 @@ fn the_trigger_names_the_path_that_matched() {
         ("cat </dev/u\\\ndp/h/53", TRIGGER_UDP),
         ("echo x | tee '/dev/udp/h/53'", TRIGGER_UDP),
         ("cat </dev/udp/h/53 >/dev/tcp/h/80", TRIGGER_UDP),
+        // The first occurrence wins whether it is quoted or not (#2936).
+        (r#"cat </dev/"udp"/h/53 >/dev/tcp/h/80"#, TRIGGER_UDP),
+        (r#"cat >/dev/tcp/h/80 </dev/"udp"/h/53"#, TRIGGER_TCP),
+        ("cat </dev/$p/h/53 >/dev/tcp/h/80", TRIGGER_EITHER),
         ("cat f > /dev/t*/h/80", TRIGGER_EITHER),
         ("cat f > /dev/$p/h/80", TRIGGER_EITHER),
     ];

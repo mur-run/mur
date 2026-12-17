@@ -33,9 +33,13 @@
 //! deny-list, where refusing a name would hide its values:
 //! `for X in push; do git "$X"; done` must still be seen as `git push`. There
 //! an uppercase loop name is expanded like any other, and its binding segment
-//! is kept in the output as well, so the scan only ever sees more words.
-//! Assignments stay lowercase in both modes: binding `IFS=:` would make an
-//! unquoted `$c` unexpandable and lower the line's tier.
+//! is kept in the output as well. That is the whole relaxation: it applies to
+//! `for` loop names only, and assignments stay lowercase in both modes
+//! (binding `IFS=:` would make an unquoted `$c` unexpandable and lower the
+//! line's tier). It does not make the scan a superset of the proof's
+//! output: an uppercase loop name the proof refuses outright, the scan may
+//! itself refuse later on (a line that binds `IFS` leaves no unquoted value
+//! expandable), and a refused scan falls back to the whole command.
 //!
 //! Anything else — an unbound `$X`, an unknown keyword form — is left in
 //! place, where the head check refuses it. This pass can only remove words it
@@ -377,8 +381,10 @@ pub(super) fn expand(
 }
 
 /// [`expand`] for the tier deny-list scan, never for a read proof: an
-/// uppercase name is expanded too, and its binding segment is kept, so the
-/// result holds every word the proof's would plus the values it substitutes.
+/// uppercase `for` loop name is expanded too, and its binding segment is
+/// kept, so its values reach the scan. Assignments are lowercase here as in
+/// the proof. `None` (the caller scans the whole command) whenever the shape
+/// is refused, including any unquoted value on a line that binds `IFS`.
 pub(super) fn expand_for_scan(segs: Vec<Vec<Word>>) -> Option<Vec<Vec<Word>>> {
     expand_with(segs, false, Names::Scan).map(|(segs, _)| segs)
 }

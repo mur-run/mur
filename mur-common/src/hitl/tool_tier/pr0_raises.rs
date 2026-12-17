@@ -212,3 +212,56 @@ fn an_uppercase_assignment_does_not_lower_the_tier() {
         assert_eq!(tier(cmd), want, "{cmd}");
     }
 }
+
+/// IFS-binding forms with each tool-steering head, and the tier the
+/// classifier gave them before #2916 (`43985be62^`), as measured. "PR 0 only
+/// raises" (§4.7) means none may go below it.
+///
+/// The `Write` floors are where `main` already stood, not targets: those
+/// lines still run `sudo`, `rm` or `curl`. Raising them is out of scope here.
+const IFS_FLOORS: &[(&str, RiskTier)] = &[
+    ("export IFS=:; c=sudo; $c ls", RiskTier::Privileged),
+    ("export IFS=:; c=rm; $c -rf /", RiskTier::Destructive),
+    ("export IFS=:; c=curl; $c http://x", RiskTier::NetworkEgress),
+    ("for IFS in :; do c=sudo; $c ls; done", RiskTier::Write),
+    ("for IFS in :; do c=rm; $c -rf /; done", RiskTier::Write),
+    (
+        "for IFS in :; do c=curl; $c http://x; done",
+        RiskTier::Write,
+    ),
+    ("Ifs=:; c=sudo; $c ls", RiskTier::Privileged),
+    ("iFS=:; c=sudo; $c ls", RiskTier::Privileged),
+    ("Ifs=:; c=rm; $c -rf /", RiskTier::Destructive),
+    ("iFS=:; c=curl; $c http://x", RiskTier::NetworkEgress),
+    ("declare IFS=:; c=sudo; $c ls", RiskTier::Privileged),
+    ("declare IFS=:; c=rm; $c -rf /", RiskTier::Destructive),
+    (
+        "declare IFS=:; c=curl; $c http://x",
+        RiskTier::NetworkEgress,
+    ),
+    ("local IFS=:; c=sudo; $c ls", RiskTier::Privileged),
+    ("local IFS=:; c=rm; $c -rf /", RiskTier::Destructive),
+    ("local IFS=:; c=curl; $c http://x", RiskTier::NetworkEgress),
+    ("env IFS=: sudo ls", RiskTier::Privileged),
+    ("env IFS=: rm -rf /", RiskTier::Destructive),
+    ("env IFS=: curl http://x", RiskTier::NetworkEgress),
+    ("read IFS <<< :; c=sudo; $c ls", RiskTier::Write),
+    ("read IFS <<< :; c=rm; $c -rf /", RiskTier::Write),
+    ("read IFS <<< :; c=curl; $c http://x", RiskTier::Write),
+    ("read IFS <<EOF\n:\nEOF\nc=sudo; $c ls", RiskTier::Write),
+    ("read IFS <<EOF\n:\nEOF\nc=rm; $c -rf /", RiskTier::Write),
+    (
+        "read IFS <<EOF\n:\nEOF\nc=curl; $c http://x",
+        RiskTier::Write,
+    ),
+    ("IFS=: read x <<< y; c=sudo; $c ls", RiskTier::Write),
+    ("IFS=: read x <<< y; c=rm; $c -rf /", RiskTier::Write),
+    ("IFS=: read x <<< y; c=curl; $c http://x", RiskTier::Write),
+];
+
+#[test]
+fn no_ifs_binding_form_goes_below_its_pre_pr0_tier() {
+    for &(cmd, floor) in IFS_FLOORS {
+        assert!(tier(cmd) >= floor, "lowered below {floor:?}: {cmd:?}");
+    }
+}
