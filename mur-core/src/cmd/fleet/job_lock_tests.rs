@@ -13,14 +13,12 @@ use std::time::Duration;
 use fs2::FileExt;
 
 use super::*;
-use crate::cmd::fleet::jobs::{RUNNING_GRACE_SECS, enqueue_job, reconcile_running};
+use crate::cmd::fleet::jobs::{
+    PAST_GRACE_MARGIN_SECS, RUNNING_GRACE_SECS, enqueue_job, reconcile_running,
+};
 
 /// Deadlock guard only: never evidence of contention.
 const JOIN_GUARD: Duration = Duration::from_secs(10);
-
-/// How far past `RUNNING_GRACE_SECS` a job's start is backdated so reconcile
-/// treats it as stale without racing the clock at the boundary.
-const PAST_GRACE_MARGIN_SECS: i64 = 60;
 
 fn home_with_dev() -> tempfile::TempDir {
     let tmp = tempfile::tempdir().unwrap();
