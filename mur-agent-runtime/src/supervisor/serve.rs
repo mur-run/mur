@@ -46,6 +46,7 @@ pub(super) async fn serve(boot: boot::Boot) -> anyhow::Result<()> {
         sandbox_record,
         ssh_child,
         ssh_gate,
+        webhook_secret,
     } = seal::start_after_seal(pre, &profile, &agent_home, &mur_home, &identity).await?;
     // `Some` on every path that reaches here; `None` would mean no seal was
     // attempted, which must not count as sealed. Every consumer below reads
@@ -305,25 +306,12 @@ pub(super) async fn serve(boot: boot::Boot) -> anyhow::Result<()> {
     // 7c. Conditionally spawn C5 webhook listener.
     //     Mirrors 7b's pattern: bind synchronously so failures
     //     surface before the agent claims ready, then drive
-    //     `axum::serve` on a transport task. HMAC secret comes
-    //     from the OS keychain — the `hmac_secret_ref` in
-    //     `profile.yaml` is the `service:account` lookup key
-    //     written by `mur agent webhook secret-set`.
-    if profile.inner.transport.webhook.enabled && !profile.inner.transport.webhook.bind.is_empty() {
-        let cfg = &profile.inner.transport.webhook;
-        let (svc, acct) = cfg.hmac_secret_ref.split_once(':').ok_or_else(|| {
-            anyhow::anyhow!(
-                "transport.webhook.hmac_secret_ref must be `service:account`, got `{}`",
-                cfg.hmac_secret_ref,
-            )
-        })?;
-        let secret = mur_common::secret::keychain_get(svc, acct)
-            .await
-            .with_context(|| format!("read webhook HMAC secret {svc}:{acct}"))?
-            .ok_or_else(|| anyhow::anyhow!(
-                "webhook enabled but HMAC secret missing — run `mur agent webhook secret-set {}`",
-                profile.inner.name,
-            ))?;
+    //     `axum::serve` on a transport task. The HMAC secret was
+    //     read from the OS keychain before the seal (#2930), as every
+    //     keychain read is; see `webhook_secret.rs`.
+    if super::listener_boot::webhook_enabled(&profile) {
+        let secret = webhook_secret
+            .context("webhook enabled but its HMAC secret was not read before the seal")?;
         use secrecy::ExposeSecret;
         let state = webhook::WebhookState::new(
             &profile.inner.name,
