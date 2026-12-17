@@ -198,3 +198,17 @@ fn no_socket_row_is_a_proved_read() {
         );
     }
 }
+
+/// A leading uppercase assignment must not hide an unquoted command word.
+/// The scan's uppercase rule is for `for` loop names only: binding `IFS=:`
+/// made `$c` unexpandable and dropped these to the `Write` fallback.
+#[test]
+fn an_uppercase_assignment_does_not_lower_the_tier() {
+    for (cmd, want) in [
+        ("IFS=:; c=sudo; $c ls", RiskTier::Privileged),
+        ("IFS=x; c=rm; $c -rf /", RiskTier::Destructive),
+        ("IFS=:; c=curl; $c http://x", RiskTier::NetworkEgress),
+    ] {
+        assert_eq!(tier(cmd), want, "{cmd}");
+    }
+}

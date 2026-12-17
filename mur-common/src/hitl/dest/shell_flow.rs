@@ -32,8 +32,10 @@
 //! That rule is for the read proof only. [`expand_for_scan`] feeds the tier
 //! deny-list, where refusing a name would hide its values:
 //! `for X in push; do git "$X"; done` must still be seen as `git push`. There
-//! an uppercase name is expanded like any other, and its binding segment is
-//! kept in the output as well, so the scan only ever sees more words.
+//! an uppercase loop name is expanded like any other, and its binding segment
+//! is kept in the output as well, so the scan only ever sees more words.
+//! Assignments stay lowercase in both modes: binding `IFS=:` would make an
+//! unquoted `$c` unexpandable and lower the line's tier.
 //!
 //! Anything else — an unbound `$X`, an unknown keyword form — is left in
 //! place, where the head check refuses it. This pass can only remove words it
@@ -128,7 +130,8 @@ fn strip_keywords(seg: &[Word]) -> &[Word] {
 enum Names {
     /// The read proof: lowercase names only (R2f).
     Proof,
-    /// The deny-list scan: any name, so no value is hidden from it.
+    /// The deny-list scan: any `for` loop name, so no value is hidden from
+    /// it. Assignments stay lowercase.
     Scan,
 }
 
@@ -178,8 +181,11 @@ fn binding(seg: &[Word], names: Names) -> Option<Binding> {
         return None;
     }
     let (k, v) = assign.text.split_once('=')?;
-    (is_name(k, lowercase_only) && visible_value(v)).then(|| Binding {
-        steering: !is_name(k, true),
+    // Lowercase only, in both modes. The scan's wider rule is for loop names:
+    // binding `IFS=:` here would leave an unquoted `$c` unexpanded, and the
+    // line would fall to the `Write` fallback below `main`'s tier.
+    (is_name(k, true) && visible_value(v)).then(|| Binding {
+        steering: false,
         name: k.to_string(),
         vals: vec![v.to_string()],
     })
