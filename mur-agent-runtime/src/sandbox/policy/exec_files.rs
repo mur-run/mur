@@ -11,9 +11,11 @@
 //! agent seals. Whoever can rewrite it can already choose what it runs, so
 //! its `PT_INTERP` adds no reach there — except that the interpreter rule
 //! also carries `ReadFile`, which is why an interpreter is granted only if it
-//! is a regular file, is not a denied `mur` CLI file, and passes the
-//! caller's `interp_ok` (the policy refuses the read-protected credential
-//! paths, so a doctored header cannot turn into a read grant on a key).
+//! is a regular file, is not a denied `mur` CLI file, and the caller's
+//! `interp_ok` accepts both its written path and the path of the object
+//! actually opened (the policy refuses the read-protected credential paths,
+//! so neither a doctored header nor a swap after the check can turn into a
+//! read grant on a key).
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -35,7 +37,15 @@ pub(crate) struct ExecFile {
 /// directory, a symlink to one, a FIFO) or when the opened file is one of
 /// `deny` under any name — symlink, hard link, or a path through a symlinked
 /// directory all reach the same inode. Its interpreter is then never looked
-/// at. An interpreter is dropped on the same tests plus `interp_ok`.
+/// at. An interpreter is dropped on the same tests, and `interp_ok` must
+/// accept both the path as written and the path of the object actually
+/// opened ([`opened_path`]); when the opened path cannot be read the
+/// interpreter is refused. Judging the opened object is what closes the
+/// window between checking a path and binding whatever it then names.
+///
+/// Rules are deduplicated by file identity, but every literal has its own
+/// `PT_INTERP` read even when the same file was already admitted as another
+/// literal's interpreter, so the result does not depend on allowlist order.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn open_exec_files(
     literals: &[PathBuf],
@@ -44,42 +54,104 @@ pub(crate) fn open_exec_files(
 ) -> Vec<ExecFile> {
     let deny_ids: Vec<FileId> = deny.iter().filter_map(|d| FileId::of_path(d)).collect();
     let mut out: Vec<ExecFile> = Vec::new();
-    let mut seen: Vec<FileId> = Vec::new();
-    let mut admit = |path: &Path, file: File, out: &mut Vec<ExecFile>| -> Option<usize> {
-        let id = FileId::of_file(&file, path)?;
-        if deny_ids.contains(&id) {
+    let mut granted: Vec<FileId> = Vec::new();
+    let mut expanded: Vec<FileId> = Vec::new();
+    let mut admit = |path: &Path, file: File, id: FileId, out: &mut Vec<ExecFile>| {
+        if !granted.contains(&id) {
+            granted.push(id);
+            out.push(ExecFile {
+                path: path.to_path_buf(),
+                file,
+            });
+        }
+    };
+    let denied = |path: &Path, id: &FileId| {
+        let hit = deny_ids.contains(id);
+        if hit {
             tracing::warn!(path = %path.display(), "exec file is a denied mur CLI file; not granted");
-            return None;
         }
-        if seen.contains(&id) {
-            return None;
-        }
-        seen.push(id);
-        out.push(ExecFile {
-            path: path.to_path_buf(),
-            file,
-        });
-        Some(out.len() - 1)
+        hit
     };
     for literal in literals {
-        let Some(file) = open_regular(literal) else {
+        let Some(mut file) = open_regular(literal) else {
             tracing::warn!(path = %literal.display(), "exec literal is not a regular file; not granted");
             continue;
         };
-        let Some(i) = admit(literal, file, &mut out) else {
+        let Some(id) = FileId::of_file(&file, literal) else {
             continue;
         };
-        for interp in interpreter_paths(&mut out[i].file) {
-            if !interp_ok(&interp) {
-                tracing::warn!(path = %interp.display(), "ELF interpreter is in a protected path; not granted");
+        if denied(literal, &id) {
+            continue;
+        }
+        let interps = if expanded.contains(&id) {
+            Vec::new()
+        } else {
+            expanded.push(id.clone());
+            interpreter_paths(&mut file)
+        };
+        admit(literal, file, id, &mut out);
+        for interp in interps {
+            let Some(f) = open_interpreter(&interp, &interp_ok) else {
                 continue;
-            }
-            if let Some(f) = open_regular(&interp) {
-                admit(&interp, f, &mut out);
+            };
+            let Some(iid) = FileId::of_file(&f, &interp) else {
+                continue;
+            };
+            if !denied(&interp, &iid) {
+                admit(&interp, f, iid, &mut out);
             }
         }
     }
     out
+}
+
+/// `interp` opened as a regular file, kept only if `interp_ok` accepts the
+/// path as written and the path of the opened object.
+fn open_interpreter(interp: &Path, interp_ok: &impl Fn(&Path) -> bool) -> Option<File> {
+    let refused = |p: &Path| {
+        tracing::warn!(path = %p.display(), "ELF interpreter is in a protected path; not granted");
+        None
+    };
+    if !interp_ok(interp) {
+        return refused(interp);
+    }
+    let f = open_regular(interp)?;
+    let Some(real) = opened_path(&f) else {
+        tracing::warn!(path = %interp.display(), "ELF interpreter's opened path is unknown; not granted");
+        return None;
+    };
+    if !interp_ok(&real) {
+        return refused(&real);
+    }
+    Some(f)
+}
+
+/// The path the kernel holds for an open file — the object a rule on `f`
+/// would bind, whatever its path named when it was checked. `None` where the
+/// platform cannot say, which refuses the interpreter.
+#[cfg(target_os = "linux")]
+fn opened_path(f: &File) -> Option<PathBuf> {
+    use std::os::fd::AsRawFd;
+    std::fs::read_link(format!("/proc/self/fd/{}", f.as_raw_fd())).ok()
+}
+
+#[cfg(target_os = "macos")]
+fn opened_path(f: &File) -> Option<PathBuf> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    let mut buf = vec![0u8; libc::PATH_MAX as usize];
+    // SAFETY: `F_GETPATH` writes at most `PATH_MAX` bytes into `buf`.
+    let rc = unsafe { libc::fcntl(f.as_raw_fd(), libc::F_GETPATH, buf.as_mut_ptr()) };
+    if rc == -1 {
+        return None;
+    }
+    let len = buf.iter().position(|&b| b == 0)?;
+    Some(PathBuf::from(std::ffi::OsStr::from_bytes(&buf[..len])))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn opened_path(_f: &File) -> Option<PathBuf> {
+    None
 }
 
 /// The paths [`open_exec_files`] would grant, as `exec_reach` reports them:
@@ -161,7 +233,7 @@ fn interpreter_paths(f: &mut File) -> Vec<PathBuf> {
 
 /// What makes two names the same file: device and inode on Unix, the
 /// canonical path elsewhere.
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct FileId(#[cfg(unix)] (u64, u64), #[cfg(not(unix))] PathBuf);
 
 impl FileId {

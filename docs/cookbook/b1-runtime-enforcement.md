@@ -151,8 +151,12 @@ gated at two layers:
      under any name (symlink, hard link, or a path through a symlinked
      directory), and its `PT_INTERP` is read from that same file. The
      interpreter gets a file rule only alongside its literal, only if it
-     is a regular file outside the read-protected credential paths, and
-     never if it is itself a denied `mur` CLI file. An allowlisted
+     is a regular file outside the read-protected credential paths —
+     checked on the path as written and again on the object actually
+     opened, so a swap between check and bind is refused — and never if
+     it is itself a denied `mur` CLI file. A literal that is also some
+     other literal's interpreter still brings its own interpreter, so the
+     grants do not depend on allowlist order. An allowlisted
      literal is trusted as it stands at seal time: whoever can rewrite
      it already decides what it runs.
    - **Windows**: the Job Object only caps memory and disables child

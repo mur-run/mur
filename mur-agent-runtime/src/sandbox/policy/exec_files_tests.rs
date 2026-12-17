@@ -24,6 +24,7 @@ fn paths(files: &[ExecFile]) -> Vec<PathBuf> {
     files.iter().map(|f| f.path.clone()).collect()
 }
 
+#[cfg(unix)]
 #[test]
 fn a_regular_literal_is_opened_with_its_interpreter() {
     let (_t, root) = root();
@@ -83,6 +84,7 @@ fn a_denied_interpreter_and_a_denied_alias_path_are_refused() {
 
 /// The interpreter is read from the descriptor that was type-checked, not by
 /// reopening the path: replacing the path after the open changes nothing.
+#[cfg(unix)]
 #[test]
 fn the_interpreter_comes_from_the_opened_file() {
     let (_t, root) = root();
@@ -124,4 +126,47 @@ fn a_refused_interpreter_is_dropped_but_its_literal_kept() {
         report_exec_files(std::slice::from_ref(&bin), not_loader),
         vec![bin]
     );
+}
+
+/// Review #2915 round 2 (A): the protected-path test is decided on the
+/// interpreter that was opened, not on its path checked beforehand. The
+/// check below swaps the loader for a symlink into `keys/` the moment it
+/// approves the written path; the object then opened must still be refused.
+#[cfg(unix)]
+#[test]
+fn an_interpreter_swapped_after_its_check_is_judged_on_the_opened_file() {
+    let (_t, root) = root();
+    let keys = root.join("keys");
+    std::fs::create_dir(&keys).unwrap();
+    let key = keys.join("key");
+    std::fs::write(&key, b"secret").unwrap();
+    let (bin, loader) = elf_with_loader(&root, "tool", "ld.so");
+    let swapped = std::cell::Cell::new(false);
+    let ok = |p: &Path| {
+        if p.starts_with(&keys) {
+            return false;
+        }
+        if p == loader && !swapped.replace(true) {
+            std::fs::remove_file(&loader).unwrap();
+            std::os::unix::fs::symlink(&key, &loader).unwrap();
+        }
+        true
+    };
+    let got = paths(&open_exec_files(std::slice::from_ref(&bin), &[], ok));
+    assert!(swapped.get(), "the written path was never checked");
+    assert_eq!(got, vec![bin]);
+}
+
+/// Review #2915 round 2 (C): a file first admitted as one literal's
+/// interpreter still has its own interpreter read when it is a literal too,
+/// so the grant set does not depend on allowlist order.
+#[cfg(unix)]
+#[test]
+fn a_literal_already_granted_as_an_interpreter_still_brings_its_own() {
+    let (_t, root) = root();
+    let (mid, inner) = elf_with_loader(&root, "mid", "inner.so");
+    let outer = root.join("outer");
+    std::fs::write(&outer, test_elf64_with_interp(&mid.to_string_lossy())).unwrap();
+    let got = paths(&open_exec_files(&[outer.clone(), mid.clone()], &[], any));
+    assert_eq!(got, vec![outer, mid, inner]);
 }
