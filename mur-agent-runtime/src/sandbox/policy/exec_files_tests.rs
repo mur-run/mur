@@ -318,3 +318,17 @@ fn a_literal_in_a_protected_path_is_refused_under_any_alias() {
     let lits = std::slice::from_ref(&good);
     assert!(paths(&open_exec_files(lits, &[], trusted, outside)).contains(&good));
 }
+
+/// #2931 review item 1: where the bound object's path is unknown, the
+/// literal is refused even when its written path passes — the same
+/// fail-closed rule an interpreter gets. A known path is judged as before.
+#[test]
+fn a_literal_whose_opened_path_is_unknown_is_refused() {
+    let keys = Path::new("/protected/keys");
+    let outside = |p: &Path| !p.starts_with(keys);
+    let lit = Path::new("/usr/bin/tool");
+    assert!(refused_on(lit, None, &outside), "unknown path must refuse");
+    assert!(!refused_on(lit, Some(lit), &outside));
+    assert!(refused_on(lit, Some(&keys.join("tool")), &outside));
+    assert!(refused_on(&keys.join("tool"), Some(lit), &outside));
+}

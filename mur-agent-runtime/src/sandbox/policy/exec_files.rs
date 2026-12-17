@@ -131,17 +131,38 @@ pub(crate) fn open_exec_files(
 
 /// Whether `grant_ok` refuses `literal` itself: its written path, or the
 /// object opened — so a symlink into a protected path, or a swap after the
-/// check, is judged on what the rule would bind. Where the opened path is
-/// unknown the canonical path stands in (no Landlock install runs there;
-/// only the report does). The literal rule carries `ReadFile`, so this is
-/// the same protected-path test an interpreter gets.
+/// check, is judged on what the rule would bind. The literal rule carries
+/// `ReadFile`, so this is the same protected-path test an interpreter gets.
 fn literal_refused(literal: &Path, f: &File, grant_ok: &impl Fn(&Path) -> bool) -> bool {
-    let real = opened_path(f).or_else(|| std::fs::canonicalize(literal).ok());
-    let refused = !grant_ok(literal) || real.is_some_and(|r| !grant_ok(&r));
+    let real = literal_real_path(literal, f);
+    let refused = refused_on(literal, real.as_deref(), grant_ok);
     if refused {
-        tracing::warn!(path = %literal.display(), "exec literal is in a protected path; not granted");
+        tracing::warn!(path = %literal.display(), "exec literal is in a protected path, or its opened path is unknown; not granted");
     }
     refused
+}
+
+/// The refusal itself, on the path the rule would bind. An unknown path
+/// (`None`) refuses: the literal cannot be shown to sit outside a protected
+/// path, so it fails closed exactly as [`literal_trusted`] and
+/// [`open_interpreter`] do (#2931 review item 1).
+fn refused_on(literal: &Path, real: Option<&Path>, grant_ok: &impl Fn(&Path) -> bool) -> bool {
+    !grant_ok(literal) || real.is_none_or(|r| !grant_ok(r))
+}
+
+/// The path of the object a literal's rule would bind. On Linux — the only
+/// platform that installs the rule — that is the kernel's own answer and
+/// nothing else: no path re-resolved after the open stands in for it.
+#[cfg(target_os = "linux")]
+fn literal_real_path(_literal: &Path, f: &File) -> Option<PathBuf> {
+    opened_path(f)
+}
+
+/// Elsewhere only the reach report runs, never an install, so where the
+/// platform cannot name the opened file the canonical path stands in.
+#[cfg(not(target_os = "linux"))]
+fn literal_real_path(literal: &Path, f: &File) -> Option<PathBuf> {
+    opened_path(f).or_else(|| std::fs::canonicalize(literal).ok())
 }
 
 /// Whether `literal`'s `PT_INTERP` may name an interpreter: `literal_ok`
