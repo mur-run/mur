@@ -62,8 +62,9 @@ where
     //
     // On timeout the thread is left behind, still blocked in the read. That
     // is bounded by construction: this runs once per process, and every error
-    // here propagates out of `prepare_and_seal` (`mod.rs`) to `main`, which
-    // exits — taking the thread with it. Nothing retries in-process. Any
+    // here propagates out of `prepare_and_seal` (`seal.rs`), through
+    // `entrypoint` (`mod.rs`), to `main`, which exits — taking the thread
+    // with it. Nothing retries in-process. Any
     // answer the keychain gives later goes to a dropped receiver and is lost,
     // so it can never let a failed start carry on.
     //
