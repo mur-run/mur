@@ -326,9 +326,9 @@ jobs:
           # "macos")]; Linux and Windows ignore it.
           MUR_TEST_REQUIRE_LOGIN: "1"
           # HITL bash differentials (mur-common hitl::dest::bash_gate): they
-          # run accepted shell lines in real bash and, without one, skip as a
-          # silent PASS. Hosted Unix runners ship bash, so a missing one must
-          # fail. Windows gets "0": the helper exempts it anyway (WSL
+          # run accepted shell lines in real bash. Optional native builds
+          # report a missing bash as ignored (cfg(mur_no_bash)); hosted Unix
+          # runners ship bash, so a missing one must fail. Windows gets "0": the helper exempts it anyway (WSL
           # launcher), and it still runs them when bash works there.
           MUR_TEST_REQUIRE_BASH: ${{ runner.os == 'Windows' && '0' || '1' }}
       - name: Socket-backed regression tests (Unix)
