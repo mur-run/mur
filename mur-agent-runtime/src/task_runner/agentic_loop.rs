@@ -588,12 +588,14 @@ impl TaskRunner {
                             &mut ledger,
                             &resp.tool_calls,
                             &results,
+                            self.secrets.as_deref(),
                         );
                         ledger.record(crate::turn_ledger::Action {
                             tool: call.tool_name.clone(),
                             target: crate::turn_ledger::describe_target(
                                 &call.tool_name,
                                 &call.input,
+                                self.secrets.as_deref(),
                             ),
                             outcome: crate::turn_ledger::Outcome::Denied(e.message.clone()),
                             excerpt: None,
@@ -637,6 +639,7 @@ impl TaskRunner {
                     &call.tool_name,
                     &call.input,
                     &entry.content,
+                    self.secrets.as_deref(),
                 );
                 let excerpt =
                     if call.tool_name == "bash" && outcome == crate::turn_ledger::Outcome::Ok {

@@ -462,8 +462,10 @@ impl GuardedToolCall {
                             true,
                             Vec::new(),
                         ),
+                        // Masked like the `Ok` arm: the error is saved with
+                        // the turn and can quote the command (#2917).
                         Err(e) => (
-                            format!("tool error: {e}"),
+                            self.masked(format!("tool error: {e}")),
                             crate::tools::ToolStatus::Failed { exit_code: -1 },
                             true,
                             Vec::new(),
@@ -613,7 +615,7 @@ impl GuardedToolCall {
                 Vec::new(),
             ),
             Err(e) => (
-                format!("tool error: {e}"),
+                self.masked(format!("tool error: {e}")),
                 crate::tools::ToolStatus::Failed { exit_code: -1 },
                 true,
                 Vec::new(),

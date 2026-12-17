@@ -7,8 +7,12 @@ use super::{RUNAWAY_BACKSTOP, truncate};
 /// Each tool's own most-identifying argument, falling back to a short rendering
 /// of the whole input for tools that aren't special-cased — a settlement is
 /// unreadable if half its rows say `{"cwd":null,"timeout_secs":null,…}`.
-pub fn describe_target(tool: &str, input: &serde_json::Value) -> String {
-    describe_target_with_result(tool, input, "")
+pub fn describe_target(
+    tool: &str,
+    input: &serde_json::Value,
+    vault: Option<&crate::secrets::SecretVault>,
+) -> String {
+    describe_target_with_result(tool, input, "", vault)
 }
 
 /// Reduce a tool call to a durable, recoverable identity.
@@ -17,7 +21,15 @@ pub fn describe_target(tool: &str, input: &serde_json::Value) -> String {
 /// exception: the useful identity is allocated by the executor and only
 /// appears in the result. Keep that handle in the ledger so a later turn can
 /// poll the job even if the conversational transcript is compacted.
-pub fn describe_target_with_result(tool: &str, input: &serde_json::Value, result: &str) -> String {
+///
+/// `vault` is required on purpose (#2917): the target is saved with the
+/// turn, so every caller has to say which values to mask.
+pub fn describe_target_with_result(
+    tool: &str,
+    input: &serde_json::Value,
+    result: &str,
+    vault: Option<&crate::secrets::SecretVault>,
+) -> String {
     let field = match tool {
         "bash" => "command",
         "write_file" | "edit_file" | "read_file" => "path",
@@ -39,7 +51,13 @@ pub fn describe_target_with_result(tool: &str, input: &serde_json::Value, result
     if raw == "{}" || raw == "null" {
         return String::new();
     }
-    let target = truncate(raw, RUNAWAY_BACKSTOP);
+    // Mask the whole text, then cut: a cut through a value leaves a prefix
+    // that `mask` no longer matches (#2917).
+    let raw = match vault {
+        Some(v) => v.mask(raw),
+        None => std::borrow::Cow::Borrowed(raw),
+    };
+    let target = truncate(&raw, RUNAWAY_BACKSTOP);
     if tool != "fleet_run" {
         return target;
     }

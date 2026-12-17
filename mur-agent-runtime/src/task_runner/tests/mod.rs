@@ -242,6 +242,7 @@ mod intent_gate;
 mod limits;
 mod live_reload;
 mod originator_demotion;
+mod persisted_masking;
 mod pre_tool_use_gate;
 mod reviewer_wire;
 mod session_override;
