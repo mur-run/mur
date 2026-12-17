@@ -51,9 +51,10 @@ pub fn shared_root(agent_home: &Path) -> Result<PathBuf, AgentPathError> {
 }
 
 /// `<mur_home>/skills/` for the agent at `agent_home`: the shared skill store
-/// every agent may read and none may write through its file tools. The one
-/// source for both the sandbox read grant and the file-tool read gate, so the
-/// two cannot drift (#2914). Same `<mur_home>` derivation as
+/// every agent may read. Read-only by default: neither gate grants a write
+/// here, though a profile that declares its own write grant over it is not
+/// overridden. The one source for both the sandbox read grant and the
+/// file-tool read gate, so the two cannot drift (#2914). Same `<mur_home>` derivation as
 /// [`agent_scratch_dir`].
 pub fn skills_root(agent_home: &Path) -> Result<PathBuf, AgentPathError> {
     let mur_home = mur_home_of(agent_home)?;

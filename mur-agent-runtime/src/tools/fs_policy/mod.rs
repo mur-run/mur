@@ -347,17 +347,6 @@ pub(crate) fn for_file_tools(
             fs.read.push(s);
         }
     }
-    // The shared skill store (#2914): read-only, as in the sandbox, from the
-    // same `agent_paths` helper as the kernel grant. Without it `read_file`
-    // refused a skill the sandbox lets `bash` read, and an `ask` answer
-    // (`read_file` only) could not open the skill it was told to follow.
-    // Never added to `write`: installs go through `mur skill install`.
-    if let Ok(skills) = crate::agent_paths::skills_root(agent_home) {
-        let s = skills.to_string_lossy().into_owned();
-        if !fs.read.contains(&s) {
-            fs.read.push(s);
-        }
-    }
     if let Some(mine) = crate::agent_paths::agent_shared_dir(agent_home) {
         let s = mine.to_string_lossy().into_owned();
         if !fs.write.contains(&s) {
@@ -624,7 +613,26 @@ fn decide_read(
     if under_any_or_worktree(&fs.read, canonical) || under_any_or_worktree(&fs.write, canonical) {
         return Ok(());
     }
+    if under_skills_root(canonical, chain) {
+        return Ok(());
+    }
     Err((ReadRefusal::NoGrant, ""))
+}
+
+/// The shared skill store (#2914): readable by every agent, as the sandbox
+/// already allows, so `read_file` (and an `ask` answer, which has only
+/// `read_file`) agrees with `bash`. The root comes from the same
+/// `agent_paths` helper as the kernel grant.
+///
+/// Deliberately NOT a `fs.read` entry: that list gets the worktree hop of
+/// [`under_any_or_worktree`], which would also admit a linked worktree
+/// outside the store whose main checkout is a skill, and the sandbox grants
+/// no such worktree (its expansion runs before the store is added). This is
+/// a literal prefix check, so the two gates admit exactly the same paths.
+/// Never a write grant: installs go through `mur skill install`.
+fn under_skills_root(canonical: &Path, chain: &crate::sandbox::launch_chain::LaunchChain) -> bool {
+    crate::agent_paths::skills_root(chain.agent_self_home())
+        .is_ok_and(|root| under_any(&[root.to_string_lossy().into_owned()], canonical))
 }
 
 /// Whether the agent whose policy is `fs`/`chain` can read `canonical`: the
