@@ -469,22 +469,29 @@ impl SandboxPolicy {
                 mur_common::limits::global_limits_dir(mur_home),
                 mur_home.join("compress.yaml"),
                 mur_home.join("fleets"),
-                // The shared skill store: `skills/get` serves manifests from
-                // it and the skill index hashes it. Since the seal moved
-                // before the tokio runtime (GHSA-j8mv-27gx-x7xj) these reads
-                // run sealed, so without the grant they fail with EACCES.
-                //
-                // Unlike its neighbours this one is not in audit §7.1, which
-                // lists `skills/` as unread by the runtime.
-                //
-                // The "not a widening" above also holds for the runtime only:
-                // Landlock is inherited, so every child the agent spawns
-                // (`bash`, MCP servers) can read the store too. It holds
-                // manifests and bundled scripts, no credentials; macOS has
-                // always allowed the read. The supervisor creates the
-                // directory before the seal, like the limits scope.
-                mur_common::skill::global_skills_root(mur_home),
-            ] {
+            ]
+            .into_iter()
+            // The shared skill store: `skills/get` serves manifests from
+            // it and the skill index hashes it. Since the seal moved
+            // before the tokio runtime (GHSA-j8mv-27gx-x7xj) these reads
+            // run sealed, so without the grant they fail with EACCES.
+            //
+            // Unlike its neighbours this one is not in audit §7.1, which
+            // lists `skills/` as unread by the runtime.
+            //
+            // The "not a widening" above also holds for the runtime only:
+            // Landlock is inherited, so every child the agent spawns
+            // (`bash`, MCP servers) can read the store too. It holds
+            // manifests and bundled scripts, no credentials; macOS has
+            // always allowed the read. The supervisor creates the
+            // directory before the seal, like the limits scope. The
+            // file tools' read gate takes the same root from the same
+            // helper (#2914), so `read_file` agrees with `bash`.
+            //
+            // No fallback on `Err`: a home the helper rejects gets no grant
+            // here, exactly as the file tools' read gate grants nothing.
+            .chain(crate::agent_paths::skills_root(agent_home).ok())
+            {
                 if std::fs::metadata(&p).is_ok() && !fs_read.contains(&p) {
                     fs_read.push(p);
                 }

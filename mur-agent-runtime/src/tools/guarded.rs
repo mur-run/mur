@@ -20,6 +20,9 @@ mod parked_state;
 mod reviewer_eligibility;
 mod startup_waiver;
 
+#[cfg(test)]
+pub(crate) use bash_ceiling::COMMAND_PREVIEW_CHARS;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
