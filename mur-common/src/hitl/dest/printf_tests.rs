@@ -9,6 +9,7 @@
 //! all pass it. It is a tripwire for the obvious case, not proof that an
 //! accepted command has no file side effect.
 
+use super::bash_gate::bash_or_skip;
 use super::*;
 use std::process::Command;
 
@@ -38,13 +39,6 @@ const PRINTF_WRITES: &[&str] = &[
     "printf '%lq%n' a x",
     "printf '%5n' y",
 ];
-
-fn bash_ok() -> bool {
-    Command::new("bash")
-        .args(["-c", "true"])
-        .output()
-        .is_ok_and(|o| o.status.success())
-}
 
 /// Shell variables that change on their own between two snapshots, plus the
 /// harness's own locals. Everything else must be byte-identical. bash 3.2
@@ -105,13 +99,12 @@ fn side_effect(dir: &std::path::Path, cmd: &str) -> Effect {
 }
 
 #[test]
+#[cfg_attr(
+    mur_no_bash,
+    ignore = "no usable bash on PATH; see hitl/dest/bash_gate.rs"
+)]
 fn accepted_printf_formats_have_no_side_effect_in_real_bash() {
-    if !bash_ok() {
-        assert!(
-            cfg!(windows) || std::env::var_os("CI").is_none(),
-            "bash is required for the printf differential on CI"
-        );
-        eprintln!("skipped: no usable bash, the printf differential did not run");
+    if !bash_or_skip("the printf differential") {
         return;
     }
     let dir = std::env::temp_dir().join(format!("mur-printf-{}", std::process::id()));
@@ -168,8 +161,12 @@ fn printf_words_the_shell_rewrites_are_not_reads() {
 /// The glob attack is real: in a directory holding a file named `%n`,
 /// `printf * x` assigns `x`.
 #[test]
+#[cfg_attr(
+    mur_no_bash,
+    ignore = "no usable bash on PATH; see hitl/dest/bash_gate.rs"
+)]
 fn bare_glob_format_assigns_in_real_bash() {
-    if !bash_ok() {
+    if !bash_or_skip("`bare_glob_format_assigns_in_real_bash`") {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
@@ -203,8 +200,12 @@ fn printf_format_from_tilde_or_loop_glob_is_not_a_read() {
 /// Both round-5 attacks really assign in bash, and `${x:=v}` assigns when
 /// `x` starts unset (the earlier fixture pre-set it, so `:=` never fired).
 #[test]
+#[cfg_attr(
+    mur_no_bash,
+    ignore = "no usable bash on PATH; see hitl/dest/bash_gate.rs"
+)]
 fn tilde_loop_and_unset_default_assign_in_real_bash() {
-    if !bash_ok() {
+    if !bash_or_skip("`tilde_loop_and_unset_default_assign_in_real_bash`") {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
@@ -273,8 +274,12 @@ fn printf_format_from_a_tilde_in_a_binding_is_not_a_read() {
 /// The round-6 attack really assigns in bash, and quoting the tilde really
 /// disarms it. Only forms every bash version agrees on are asserted here.
 #[test]
+#[cfg_attr(
+    mur_no_bash,
+    ignore = "no usable bash on PATH; see hitl/dest/bash_gate.rs"
+)]
 fn tilde_in_an_assignment_assigns_in_real_bash() {
-    if !bash_ok() {
+    if !bash_or_skip("`tilde_in_an_assignment_assigns_in_real_bash`") {
         return;
     }
     let dir = tempfile::tempdir().unwrap();

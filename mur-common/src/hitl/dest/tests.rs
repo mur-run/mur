@@ -1,3 +1,4 @@
+use super::bash_gate::bash_or_skip;
 use super::*;
 
 fn scope(cmd: &str) -> Option<String> {
@@ -341,8 +342,9 @@ fn substitution_outside_the_proved_shapes_still_asks() {
         r#"x=$(cat f); test "${x@P}" = 1"#,
         r#"x=$(cat f); [ "${!x}" = 1 ]"#,
         r#"x=$(cat f); echo "a$x""#,
-        // `-v` names a variable and `-eq` evaluates arithmetic; both expand
-        // an array index (`a[$(…)]`) in bash 4.2+.
+        // `-v` names a variable and expands an array index (`a[$(…)]`) in
+        // bash 4.2+. The integer operators take a plain integer in `test`/`[`
+        // but stay outside the fixed string shapes, so they are held too.
         r#"x=$(cat f); test -v "$x""#,
         r#"x=$(cat f); [ "$x" -eq 1 ]"#,
         r#"x=$(cat f); [ 1 -lt "$x" ]"#,
@@ -383,8 +385,8 @@ fn substitution_outside_the_proved_shapes_still_asks() {
         r#"x=$(cat f); y=x; echo "${arr[y]}""#,
         r#"x=$(cat f); y=x; ls "${arr[y]}""#,
         r#"x=$(cat f); y=x; echo "${arr[$y]}""#,
-        // `test -v` / `-eq` read a bare name too, with no `$` in the word:
-        // the fixed `test` shapes apply whenever an opaque name exists.
+        // `test -v` reads a bare name too, with no `$` in the word: the fixed
+        // `test` shapes apply whenever an opaque name exists.
         r#"x=$(cat f); test -v 'arr[x]'"#,
         r#"x=$(cat f); [ -v 'arr[x]' ]"#,
         r#"x=$(cat f); test "$x" = "${y:-a}""#,
@@ -525,22 +527,14 @@ const DIFF_HOSTILE_OUTPUT: &[&str] = &["a -o -v *", "", "-v", "! = (", "a[$(echo
 /// agree. A form the classifier cannot prove is one argument must not be in
 /// the accepted set at all.
 #[test]
+#[cfg_attr(
+    mur_no_bash,
+    ignore = "no usable bash on PATH; see hitl/dest/bash_gate.rs"
+)]
 fn every_accepted_test_shape_is_the_argument_count_bash_runs() {
     use std::process::Command;
-    let usable = Command::new("bash")
-        .args(["-c", "echo ok"])
-        .output()
-        .is_ok_and(|o| o.status.success() && o.stdout.starts_with(b"ok"));
-    if !usable {
-        // CI must run the differential half; elsewhere say that it did not.
-        // Windows is exempt: the `bash` found first there can be the WSL
-        // launcher, which exits at once (see `every_accepted_line_parses_in_bash`),
-        // and how bash counts arguments is a property of bash, not of the OS.
-        assert!(
-            cfg!(windows) || std::env::var_os("CI").is_none(),
-            "bash is required for the differential test on CI"
-        );
-        eprintln!("skipped: no usable bash, the differential test did not run");
+    // When bash is unusable: fail where a run requires it, else skip.
+    if !bash_or_skip("the argument-count differential") {
         return;
     }
     let is_opaque = |o: &str| o.contains("x\"") || o.contains("x}\"");
@@ -638,8 +632,15 @@ const ARITH_SAFE: &[&str] = &[
 /// on an array element is required to fire, so the refusal is observed to
 /// be load-bearing there rather than inferred.
 #[test]
+#[cfg_attr(
+    mur_no_bash,
+    ignore = "no usable bash on PATH; see hitl/dest/bash_gate.rs"
+)]
 fn opaque_arithmetic_reads_run_code_in_real_bash() {
     use std::process::Command;
+    if !bash_or_skip("the arithmetic differential") {
+        return;
+    }
     let version = Command::new("bash")
         .args(["-c", "echo ${BASH_VERSINFO[0]}.${BASH_VERSINFO[1]}"])
         .output()
@@ -650,15 +651,8 @@ fn opaque_arithmetic_reads_run_code_in_real_bash() {
             let (maj, min) = s.split_once('.')?;
             Some((maj.parse::<u32>().ok()?, min.parse::<u32>().ok()?))
         });
-    let Some(version) = version else {
-        // Same CI rule as the argument-count differential above.
-        assert!(
-            cfg!(windows) || std::env::var_os("CI").is_none(),
-            "bash is required for the arithmetic differential on CI"
-        );
-        eprintln!("skipped: no usable bash, the arithmetic differential did not run");
-        return;
-    };
+    // bash ran above, so an unreadable version is a broken bash, not a skip.
+    let version = version.expect("bash reports BASH_VERSINFO");
     let dir = std::env::temp_dir().join(format!("mur-arith-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let sentinel = dir.join("fired");

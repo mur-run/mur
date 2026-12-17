@@ -248,7 +248,13 @@
   `git diff --stat HEAD~1 HEAD --` are reads, while `git status`,
   `git ls-files` and a bare `git diff` are not, so `--ask` asks first. Put
   the prompt back on reads with `--no-auto-reads`, the strictest setting; the
-  old `--auto-reads` still parses and does nothing.
+  old `--auto-reads` still parses and does nothing. One boundary is
+  conservative on purpose: inside a command substitution, a `test` / `[` is a
+  read only in the narrow shapes allowed beside an unseen value (`-n X`,
+  `-z X`, `X = Y`, `X != Y`), so `y=$(test -f README.md)` asks while
+  `test -f README.md` on its own does not. The substitution runs with the
+  variables of the line around it, and `test -v` reads an operand as a
+  variable name, so the classifier cannot prove more there.
 - **A second opinion that can only add a prompt** — the static classifier
   rates an unknown command head as a plain write, so `python3 upload.py` runs
   under AUTO without asking. `mur agent perm intent-check <agent> <model_ref>`

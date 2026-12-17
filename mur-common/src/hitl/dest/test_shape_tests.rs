@@ -7,6 +7,7 @@
 //! a quoted head, a head supplied by a visible variable, and a `$(…)` body,
 //! which inherits the opaque names of the line that runs it.
 
+use super::bash_gate::bash_or_skip;
 use super::*;
 
 fn scope(cmd: &str) -> Option<String> {
@@ -96,9 +97,22 @@ const OPERANDS: &[&str] = &[
     r#""$y""#,
 ];
 
-/// One expanded-head line: template label, full command, the arguments
-/// spliced into the template, and the count bash must hand the builtin.
-type Case = (&'static str, String, String, usize);
+/// Operators of the proved shapes: `OP X` and `X OP Y`. Every template must
+/// accept at least one line for each, see
+/// `every_expanded_template_accepts_its_proved_shapes`.
+const UNARY_OPS: &[&str] = &["-n", "-z"];
+const BINARY_OPS: &[&str] = &["=", "!="];
+
+/// The operators the coverage check insists on, written out independently of
+/// `UNARY_OPS` / `BINARY_OPS`: dropping one from the generator lists must
+/// fail `every_expanded_template_accepts_its_proved_shapes`, not quietly
+/// shrink what it checks.
+const REQUIRED_OPS: &[&str] = &["-n", "-z", "=", "!="];
+
+/// One expanded-head line: template label, operator, full command, the
+/// arguments spliced into the template, and the count bash must hand the
+/// builtin.
+type Case = (&'static str, &'static str, String, String, usize);
 
 /// Every expanded-head case, kept to the lines the classifier accepts as a
 /// read.
@@ -106,29 +120,33 @@ fn accepted_expanded_cases() -> Vec<Case> {
     let mut cases: Vec<Case> = Vec::new();
     for (label, tpl) in TEMPLATES {
         for a in OPERANDS {
-            for op in ["-n", "-z"] {
+            for op in UNARY_OPS {
                 let args = format!("{op} {a}");
                 cases.push((
                     label,
+                    op,
                     format!("x=$(cat f); {}", tpl.replace("{a}", &args)),
                     args,
                     2,
                 ));
             }
-            for b in OPERANDS {
-                let args = format!("{a} = {b}");
-                cases.push((
-                    label,
-                    format!("x=$(cat f); {}", tpl.replace("{a}", &args)),
-                    args,
-                    3,
-                ));
+            for op in BINARY_OPS {
+                for b in OPERANDS {
+                    let args = format!("{a} {op} {b}");
+                    cases.push((
+                        label,
+                        op,
+                        format!("x=$(cat f); {}", tpl.replace("{a}", &args)),
+                        args,
+                        3,
+                    ));
+                }
             }
         }
     }
     cases
         .into_iter()
-        .filter(|(_, cmd, _, _)| scope(cmd).as_deref() == Some("local:ro"))
+        .filter(|(_, _, cmd, _, _)| scope(cmd).as_deref() == Some("local:ro"))
         .collect()
 }
 
@@ -141,19 +159,13 @@ fn accepted_expanded_cases() -> Vec<Case> {
 /// Soundness only: how many lines each template accepts is
 /// `every_expanded_template_accepts_its_proved_shapes`.
 #[test]
+#[cfg_attr(
+    mur_no_bash,
+    ignore = "no usable bash on PATH; see hitl/dest/bash_gate.rs"
+)]
 fn every_accepted_expanded_test_is_the_argument_count_bash_runs() {
     use std::process::Command;
-    let usable = Command::new("bash")
-        .args(["-c", "echo ok"])
-        .output()
-        .is_ok_and(|o| o.status.success() && o.stdout.starts_with(b"ok"));
-    if !usable {
-        // Same CI rule as the differential in `tests.rs`.
-        assert!(
-            cfg!(windows) || std::env::var_os("CI").is_none(),
-            "bash is required for the expanded-head differential on CI"
-        );
-        eprintln!("skipped: no usable bash, the expanded-head differential did not run");
+    if !bash_or_skip("the expanded-head differential") {
         return;
     }
     let accepted = accepted_expanded_cases();
@@ -170,15 +182,21 @@ fn every_accepted_expanded_test_is_the_argument_count_bash_runs() {
         assert!(
             accepted
                 .iter()
-                .all(|(_, _, args, _)| !format!(" {args} ").contains(hostile)),
+                .all(|(_, _, _, args, _)| !format!(" {args} ").contains(hostile)),
             "accepted an operand that is not provably one argument: {hostile}"
         );
     }
     let prelude = "function test { echo $#; }; function [ { echo $(($# - 1)); }; \
                    cat() { printf '%s' \"$H\"; }; y='a -o -v *'";
-    let body: Vec<&str> = accepted.iter().map(|(_, cmd, _, _)| cmd.as_str()).collect();
+    let body: Vec<&str> = accepted
+        .iter()
+        .map(|(_, _, cmd, _, _)| cmd.as_str())
+        .collect();
     let script = format!("{prelude}\n{}\n", body.join("\n"));
-    let want: Vec<String> = accepted.iter().map(|(_, _, _, n)| n.to_string()).collect();
+    let want: Vec<String> = accepted
+        .iter()
+        .map(|(_, _, _, _, n)| n.to_string())
+        .collect();
     for out in ["a -o -v *", "", "-v", "! = (", "a[$(echo hi)]", "-n"] {
         let run = Command::new("bash")
             .args(["-c", &script])
@@ -187,7 +205,7 @@ fn every_accepted_expanded_test_is_the_argument_count_bash_runs() {
             .expect("bash runs");
         assert!(run.status.success(), "bash failed: {run:?}");
         let got: Vec<&str> = std::str::from_utf8(&run.stdout).unwrap().lines().collect();
-        for ((_, cmd, _, _), (g, w)) in accepted.iter().zip(got.iter().zip(&want)) {
+        for ((_, _, cmd, _, _), (g, w)) in accepted.iter().zip(got.iter().zip(&want)) {
             assert_eq!(g, w, "output {out:?}: argument count differs for {cmd}");
         }
         assert_eq!(got.len(), want.len(), "output {out:?}: a line did not run");
@@ -214,15 +232,26 @@ fn known_limitation_a_test_inside_a_substitution_is_held() {
     }
 }
 
-/// Coverage half of the differential: each template accepts its proved
-/// shapes, so the soundness check above is not vacuous for any of them.
+/// Coverage half of the differential: each template accepts every proved
+/// shape, so the soundness check above is not vacuous for any (template,
+/// operator) pair. A count threshold would let a template lose a whole
+/// operator and still pass; this names the pair that went missing.
 #[test]
 fn every_expanded_template_accepts_its_proved_shapes() {
     let accepted = accepted_expanded_cases();
+    let mut missing = Vec::new();
     for (label, _) in TEMPLATES {
-        let n = accepted.iter().filter(|(l, _, _, _)| l == label).count();
-        assert!(n > 10, "`{label}` accepted only {n}; {OVER_HOLD}");
+        for op in REQUIRED_OPS {
+            if !accepted.iter().any(|(l, o, ..)| l == label && o == op) {
+                missing.push(format!("`{label}` × `{op}`"));
+            }
+        }
     }
+    assert!(
+        missing.is_empty(),
+        "no accepted line for: {}; {OVER_HOLD}",
+        missing.join(", ")
+    );
 }
 
 /// A quoted or expanded head with an opaque operand in a proved shape is
