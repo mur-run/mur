@@ -171,3 +171,17 @@ fn declared_longer_id_does_not_expose_the_shorter_one() {
         f.undeclared_step_refs()
     );
 }
+
+#[test]
+fn overlapping_multibyte_ids_step_whole_characters() {
+    // The overlap scan must advance by a full character: stepping one byte
+    // would slice `猫` mid-character and panic.
+    let f = fleet(
+        "  - {id: 猫.猫, member: a}\n  - {id: 猫.猫.猫, member: a}\n  - {id: s, member: b, depends_on: [猫.猫.猫], task: 'see 猫.猫.猫.猫'}\n",
+    );
+    assert!(
+        f.undeclared_step_refs().is_empty(),
+        "{:?}",
+        f.undeclared_step_refs()
+    );
+}
