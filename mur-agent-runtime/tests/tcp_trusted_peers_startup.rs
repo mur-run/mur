@@ -17,10 +17,15 @@ use tempfile::TempDir;
 
 const AGENT: &str = "agent_t";
 
+/// The fixture's own outbound mode; the refusal cases run under it.
+const FIXTURE_OUTBOUND: &str = "restricted";
+
 /// The stdio fixture with TCP switched on. `:0` passes the entitlement gate
-/// only if port 0 is declared, and the trusted_peers check runs before the
-/// listener binds, so a refused start never touches a real port.
-fn profile_with_peers(peers: &[(&str, String)]) -> String {
+/// only if port 0 is declared. That gate runs before the listener binds; the
+/// trusted_peers check runs after it (the bind moved before the seal, #2890),
+/// so a refused start does bind an ephemeral loopback port and releases it on
+/// exit — `:0` keeps that from ever colliding with anything.
+fn profile_with_peers(peers: &[(&str, String)], outbound: &str) -> String {
     let mut v: serde_yaml_ng::Value =
         serde_yaml_ng::from_str(include_str!("fixtures/profile_stdio.yaml")).unwrap();
     v["transport"]["tcp"] =
@@ -30,12 +35,12 @@ fn profile_with_peers(peers: &[(&str, String)]) -> String {
     // agent running this suite) cannot apply its own; without this the run
     // would stop at the sandbox check and never reach the TCP one.
     v["entitlements"]["fail_closed_on_sandbox_error"] = serde_yaml_ng::Value::Bool(false);
-    // Restricted outbound makes Landlock handle every AccessNet right, and the
-    // seal only grants ConnectTcp, so on Linux the post-seal TCP bind gets
-    // EACCES. Unrestricted outbound leaves AccessNet unhandled, keeping this
-    // test about trusted_peers rather than about the seal's bind grants.
+    // Every mode but `unrestricted` makes Landlock handle all of AccessNet
+    // with only ConnectTcp granted, so on Linux a TCP bind after the seal
+    // gets EACCES. The listener binds before the seal (#2890); the control
+    // runs under each mode to hold that.
     v["entitlements"]["network"]["outbound"]["mode"] =
-        serde_yaml_ng::Value::String("unrestricted".into());
+        serde_yaml_ng::Value::String(outbound.into());
     v["trusted_peers"] = serde_yaml_ng::Value::Sequence(
         peers
             .iter()
@@ -63,11 +68,15 @@ const EXIT_POLL: Duration = Duration::from_millis(50);
 
 /// A runtime command over a fresh `MUR_HOME`. The `TempDir` must outlive the
 /// process, so it is handed back alongside the command.
-fn command(peers: &[(&str, String)]) -> (TempDir, Command) {
+fn command(peers: &[(&str, String)], outbound: &str) -> (TempDir, Command) {
     let tmp = TempDir::new().unwrap();
     let home = tmp.path().join("agents").join(AGENT);
     std::fs::create_dir_all(&home).unwrap();
-    std::fs::write(home.join("profile.yaml"), profile_with_peers(peers)).unwrap();
+    std::fs::write(
+        home.join("profile.yaml"),
+        profile_with_peers(peers, outbound),
+    )
+    .unwrap();
     std::fs::write(home.join("sys_prompt.md"), "You are a test.").unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_mur-agent-runtime"));
     cmd.env("MUR_HOME", tmp.path())
@@ -77,10 +86,10 @@ fn command(peers: &[(&str, String)]) -> (TempDir, Command) {
 }
 
 /// Run to exit. Only for profiles that must be refused: the check fires before
-/// the listener binds, so the process ends on its own. One still running at
+/// the listener is served, so the process ends on its own. One still running at
 /// `REFUSAL_DEADLINE` is killed and fails the test with its stderr so far.
 fn start(peers: &[(&str, String)]) -> std::process::Output {
-    let (_tmp, mut cmd) = command(peers);
+    let (_tmp, mut cmd) = command(peers, FIXTURE_OUTBOUND);
     let mut child = cmd
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -154,13 +163,32 @@ fn an_empty_peer_name_refuses_to_start() {
 
 /// The control: the same profile with distinct names gets past the check and
 /// binds. Without it, the refusals above could be any other startup failure.
-///
-/// A runtime whose listener is up does not exit on stdin EOF, so this one
-/// watches stderr for the bind line and kills the process itself, with a
-/// deadline so a runtime that never binds fails the test instead of hanging it.
 #[test]
 fn distinct_peer_names_bring_the_listener_up() {
-    let (_tmp, mut cmd) = command(&[("bridge-a", key()), ("bridge-b", key())]);
+    assert_listener_comes_up(FIXTURE_OUTBOUND);
+}
+
+/// #2890: these modes all hand Landlock the bind right and grant none of it.
+#[test]
+fn listener_comes_up_under_proxy_only_outbound() {
+    assert_listener_comes_up("proxyonly");
+}
+
+#[test]
+fn listener_comes_up_under_off_outbound() {
+    assert_listener_comes_up("off");
+}
+
+#[test]
+fn listener_comes_up_under_unrestricted_outbound() {
+    assert_listener_comes_up("unrestricted");
+}
+
+/// A runtime whose listener is up does not exit on stdin EOF, so this watches
+/// stderr for the bind line and kills the process itself, with a deadline so a
+/// runtime that never binds fails the test instead of hanging it.
+fn assert_listener_comes_up(outbound: &str) {
+    let (_tmp, mut cmd) = command(&[("bridge-a", key()), ("bridge-b", key())], outbound);
     let mut child = cmd
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -189,6 +217,9 @@ fn distinct_peer_names_bring_the_listener_up() {
     let _ = child.kill();
     let _ = child.wait();
     let seen = seen.join("\n");
-    assert!(came_up, "listener must come up:\n{seen}");
+    assert!(
+        came_up,
+        "listener must come up under outbound `{outbound}`:\n{seen}"
+    );
     assert!(!seen.contains("TCP transport misconfigured"), "{seen}");
 }

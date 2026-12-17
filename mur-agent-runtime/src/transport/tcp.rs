@@ -97,13 +97,31 @@ pub async fn spawn_tcp_listener<F, Fut>(
     identity: Arc<AgentIdentity>,
     handler: Arc<F>,
     allowed_peers: Arc<Vec<[u8; 32]>>,
-    mut shutdown_rx: mpsc::Receiver<()>,
+    shutdown_rx: mpsc::Receiver<()>,
 ) -> io::Result<TcpListenerHandle>
 where
     F: Fn(TcpConn) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = ()> + Send + 'static,
 {
     let listener = TcpListener::bind(&cfg.bind).await?;
+    serve_tcp_listener(listener, identity, handler, allowed_peers, shutdown_rx)
+}
+
+/// [`spawn_tcp_listener`] over a listener bound earlier (see
+/// [`crate::supervisor`]'s pre-seal bind, #2890): after the Landlock seal a
+/// bind is refused when outbound is restricted, so the supervisor binds first
+/// and serves the socket here.
+pub fn serve_tcp_listener<F, Fut>(
+    listener: TcpListener,
+    identity: Arc<AgentIdentity>,
+    handler: Arc<F>,
+    allowed_peers: Arc<Vec<[u8; 32]>>,
+    mut shutdown_rx: mpsc::Receiver<()>,
+) -> io::Result<TcpListenerHandle>
+where
+    F: Fn(TcpConn) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
     let local_addr = listener.local_addr()?;
     info!(%local_addr, "TCP Noise listener bound");
 

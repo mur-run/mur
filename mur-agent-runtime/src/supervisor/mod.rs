@@ -38,6 +38,7 @@ mod bootstrap;
 mod browser_key;
 mod dispatch;
 mod identity;
+mod listener_boot;
 mod pin;
 #[cfg(unix)]
 mod private_agent;
@@ -281,6 +282,9 @@ pub fn entrypoint() -> anyhow::Result<()> {
     // 3c'. The unix socket binds while still unconfined (#2422).
     #[cfg(unix)]
     let pre_socket = socket_boot::bind_before_seal(&profile)?;
+    // 3c''. So do the TCP and webhook listeners (#2890): with restricted
+    //     outbound the seal refuses a bind made after it.
+    let pre_listeners = listener_boot::bind_before_seal(&profile)?;
     let pre = seal::prepare_and_seal(&mut profile, &agent_home, &mur_home, pin_trust)?;
     boot::build_runtime()?.block_on(serve::serve(boot::Boot {
         mur_home,
@@ -296,6 +300,7 @@ pub fn entrypoint() -> anyhow::Result<()> {
         pre,
         #[cfg(unix)]
         pre_socket,
+        pre_listeners,
     }))
 }
 
