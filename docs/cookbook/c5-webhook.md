@@ -44,6 +44,19 @@ hmac_secret_ref: mur-agent:coach/WEBHOOK_HMAC
 
 `running.lock` will carry `transports.webhook = "http://127.0.0.1:6789"` so peers and the commander can discover the live URL without re-reading `profile.yaml`.
 
+### Secret from somewhere other than the keychain
+
+`hmac_secret_ref` in `profile.yaml` (`transport.webhook`) also takes the `SecretRef` forms used elsewhere in MUR — handy on a host with no OS keychain, such as a Linux server or a CI runner:
+
+| `hmac_secret_ref` | Secret read from |
+|---|---|
+| `mur-agent:coach/WEBHOOK_HMAC` | OS keychain, service `mur-agent`, account `coach/WEBHOOK_HMAC` (what `enable` writes) |
+| `env:COACH_WEBHOOK_HMAC` | the agent process's environment variable |
+| `file:/path/to/hmac` | a file with mode `0600` (a `.age` file is decrypted) |
+| `keychain:mur-agent/coach` | OS keychain, `service/account` form |
+
+`cmd:` is refused: the secret is read before the sandbox seals, and nothing may spawn a child process at that point. A missing `env:` variable or unreadable file fails the start with that error; only a missing keychain item suggests `secret-set`.
+
 ## Sending — curl
 
 The HMAC is sha256 over the raw body. With `openssl`:

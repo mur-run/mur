@@ -15,12 +15,34 @@ use secrecy::SecretString;
 use std::sync::mpsc::RecvTimeoutError;
 use std::time::Duration;
 
-/// Split `hmac_secret_ref` into the keychain `(service, account)` pair.
-pub(super) fn parse_ref(secret_ref: &str) -> anyhow::Result<(&str, &str)> {
-    secret_ref.split_once(':').ok_or_else(|| {
+/// `SecretRef` schemes `hmac_secret_ref` may use (#2927). `cmd:` is not one:
+/// the read runs on a pre-seal leaf thread that must never spawn a child.
+const SCHEMES: [&str; 3] = ["env:", "file:", "keychain:"];
+
+/// Parse `hmac_secret_ref`. `env:` / `file:` / `keychain:` are `SecretRef`
+/// strings, as every other secret in MUR; anything else is the original
+/// `service:account` keychain form, so existing profiles read unchanged.
+pub(super) fn parse_ref(secret_ref: &str) -> anyhow::Result<SecretRef> {
+    if secret_ref.starts_with("cmd:") {
+        anyhow::bail!(
+            "transport.webhook.hmac_secret_ref cannot be a `cmd:` ref: the webhook secret is \
+             read before the sandbox seal, where no child process may be spawned"
+        );
+    }
+    if SCHEMES.iter().any(|s| secret_ref.starts_with(s)) {
+        return secret_ref.parse().map_err(|e: SecretError| {
+            anyhow::anyhow!("transport.webhook.hmac_secret_ref `{secret_ref}`: {e}")
+        });
+    }
+    let (service, account) = secret_ref.split_once(':').ok_or_else(|| {
         anyhow::anyhow!(
-            "transport.webhook.hmac_secret_ref must be `service:account`, got `{secret_ref}`",
+            "transport.webhook.hmac_secret_ref must be `service:account`, `env:VAR`, \
+             `file:/path` or `keychain:service/account`, got `{secret_ref}`",
         )
+    })?;
+    Ok(SecretRef::Keychain {
+        service: service.to_string(),
+        account: account.to_string(),
     })
 }
 
@@ -51,14 +73,13 @@ where
     if !super::listener_boot::webhook_enabled(profile) {
         return Ok(None);
     }
-    let (svc, acct) = parse_ref(&profile.inner.transport.webhook.hmac_secret_ref)?;
-    let keychain_ref = SecretRef::Keychain {
-        service: svc.to_string(),
-        account: acct.to_string(),
-    };
+    // Errors quote the ref as configured: the operator's own words, and never
+    // a `cmd:` line (rejected above), so nothing inline can leak.
+    let shown = &profile.inner.transport.webhook.hmac_secret_ref;
+    let secret_ref = parse_ref(shown)?;
     // Bounded, on its own thread, through the same `resolve_blocking` path the
     // user secrets in `seal.rs` take: an unauthorised keychain item raises a
-    // modal prompt and blocks the read.
+    // modal prompt and blocks the read. `env:` / `file:` answer at once.
     //
     // On timeout the thread is left behind, still blocked in the read. That
     // is bounded by construction: this runs once per process, and every error
@@ -72,7 +93,7 @@ where
     // supervisor::seal).
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let _ = tx.send(resolve(keychain_ref));
+        let _ = tx.send(resolve(secret_ref));
     });
     match rx.recv_timeout(timeout) {
         Ok(Ok(v)) => Ok(Some(v)),
@@ -82,17 +103,20 @@ where
             "webhook enabled but HMAC secret missing — run `mur agent webhook secret-set {}`",
             profile.inner.name,
         )),
+        // Anything else — a backend error, an unset `env:` var, an unreadable
+        // `file:` — is reported as itself: `secret-set` writes the keychain,
+        // so it is not the fix for these.
         Ok(Err(e)) => {
-            Err(anyhow::Error::new(e).context(format!("read webhook HMAC secret {svc}:{acct}")))
+            Err(anyhow::Error::new(e).context(format!("read webhook HMAC secret {shown}")))
         }
         Err(RecvTimeoutError::Timeout) => anyhow::bail!(
-            "read webhook HMAC secret {svc}:{acct}: the keychain did not answer within {timeout:?} \
+            "read webhook HMAC secret {shown}: the keychain did not answer within {timeout:?} \
              — most likely an authorisation prompt nobody is there to click",
         ),
         // The reader died without answering (it panicked): a failed read,
         // not a slow keychain, so it must not be reported as a prompt.
         Err(RecvTimeoutError::Disconnected) => anyhow::bail!(
-            "read webhook HMAC secret {svc}:{acct}: the keychain read failed without an answer"
+            "read webhook HMAC secret {shown}: the keychain read failed without an answer"
         ),
     }
 }

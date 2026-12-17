@@ -80,7 +80,8 @@ fn a_ref_without_a_colon_keeps_its_format_error() {
     let err = resolve_before_seal(&p, TIMEOUT).unwrap_err().to_string();
     assert_eq!(
         err,
-        "transport.webhook.hmac_secret_ref must be `service:account`, got `no-colon`"
+        "transport.webhook.hmac_secret_ref must be `service:account`, `env:VAR`, \
+         `file:/path` or `keychain:service/account`, got `no-colon`"
     );
 }
 
@@ -159,7 +160,100 @@ fn a_reader_that_dies_is_a_failed_read_not_a_timeout() {
     );
 }
 
+fn keychain(service: &str, account: &str) -> SecretRef {
+    SecretRef::Keychain {
+        service: service.into(),
+        account: account.into(),
+    }
+}
+
 #[test]
 fn parse_ref_splits_on_the_first_colon() {
-    assert_eq!(parse_ref("svc:acct:x").unwrap(), ("svc", "acct:x"));
+    assert_eq!(parse_ref("svc:acct:x").unwrap(), keychain("svc", "acct:x"));
+}
+
+/// What `mur agent webhook enable` writes must keep meaning the keychain.
+#[test]
+fn parse_ref_reads_the_cli_written_form_as_the_keychain() {
+    assert_eq!(
+        parse_ref("mur-agent:coach/WEBHOOK_HMAC").unwrap(),
+        keychain("mur-agent", "coach/WEBHOOK_HMAC")
+    );
+}
+
+#[test]
+fn parse_ref_accepts_secret_ref_schemes() {
+    assert_eq!(
+        parse_ref("env:HOOK_KEY").unwrap(),
+        SecretRef::Env("HOOK_KEY".into())
+    );
+    assert_eq!(
+        parse_ref("file:/run/secrets/hook").unwrap(),
+        SecretRef::File("/run/secrets/hook".into())
+    );
+    assert_eq!(
+        parse_ref("keychain:svc/acct").unwrap(),
+        keychain("svc", "acct")
+    );
+}
+
+#[test]
+fn parse_ref_keeps_the_secret_ref_syntax_error() {
+    let err = parse_ref("keychain:no-slash").unwrap_err().to_string();
+    assert_eq!(
+        err,
+        "transport.webhook.hmac_secret_ref `keychain:no-slash`: invalid SecretRef syntax: \
+         keychain ref needs service/account: keychain:no-slash"
+    );
+}
+
+/// The read runs on a pre-seal leaf thread that must never spawn a child.
+#[test]
+fn parse_ref_refuses_a_cmd_ref() {
+    let err = parse_ref("cmd:vault read --token=x")
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        err,
+        "transport.webhook.hmac_secret_ref cannot be a `cmd:` ref: the webhook secret is \
+         read before the sandbox seal, where no child process may be spawned"
+    );
+    assert!(!err.contains("token"), "{err}");
+}
+
+/// The real resolver: an `env:` ref reads the variable, with no keychain.
+#[test]
+fn an_env_ref_is_read_without_the_keychain() {
+    use secrecy::ExposeSecret;
+    const VAR: &str = "MUR_TEST_WEBHOOK_SECRET_2927_SET";
+    let mut env = no_keychain();
+    env.set_var(VAR, "from-env");
+    let p = profile_with(Some(&format!("env:{VAR}")));
+    let got = resolve_before_seal(&p, TIMEOUT)
+        .unwrap()
+        .expect("webhook on");
+    assert_eq!(got.expose_secret(), "from-env");
+}
+
+/// An unset variable is not a missing keychain item: `secret-set` would not
+/// fix it, so the error must not name it.
+#[test]
+fn an_unset_env_ref_is_reported_as_itself() {
+    const VAR: &str = "MUR_TEST_WEBHOOK_SECRET_2927_UNSET";
+    let mut env = no_keychain();
+    env.unset_var(VAR);
+    let p = profile_with(Some(&format!("env:{VAR}")));
+    let err = resolve_before_seal(&p, TIMEOUT).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        format!("read webhook HMAC secret env:{VAR}")
+    );
+    assert!(
+        matches!(
+            err.root_cause().downcast_ref::<SecretError>(),
+            Some(SecretError::EnvNotSet(v)) if v == VAR
+        ),
+        "{err:#}"
+    );
+    assert!(!format!("{err:#}").contains("secret-set"), "{err:#}");
 }
