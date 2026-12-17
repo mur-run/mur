@@ -18,6 +18,10 @@ use crate::cmd::fleet::jobs::{RUNNING_GRACE_SECS, enqueue_job, reconcile_running
 /// Deadlock guard only: never evidence of contention.
 const JOIN_GUARD: Duration = Duration::from_secs(10);
 
+/// How far past `RUNNING_GRACE_SECS` a job's start is backdated so reconcile
+/// treats it as stale without racing the clock at the boundary.
+const PAST_GRACE_MARGIN_SECS: i64 = 60;
+
 fn home_with_dev() -> tempfile::TempDir {
     let tmp = tempfile::tempdir().unwrap();
     crate::cmd::fleet::roster::touch_agents_for_test(tmp.path(), &["pm", "mur"]);
@@ -176,7 +180,7 @@ fn claiming_the_next_job_skips_reconcile_and_leaves_other_jobs_untouched() {
     let home = tmp.path();
     let mut stale = enqueue_job(home, "dev", "stale", "cli").unwrap();
     stale.status = JobStatus::Running;
-    let past_grace = chrono::Duration::seconds(RUNNING_GRACE_SECS + 60);
+    let past_grace = chrono::Duration::seconds(RUNNING_GRACE_SECS + PAST_GRACE_MARGIN_SECS);
     stale.started_at = Some((chrono::Utc::now() - past_grace).to_rfc3339());
     save_job(home, "dev", &stale).unwrap();
     let canceled = match dequeue(
