@@ -210,3 +210,21 @@ fn claiming_the_next_job_skips_reconcile_and_leaves_other_jobs_untouched() {
         );
     }
 }
+
+#[test]
+fn queue_lock_rejects_an_invalid_fleet_name_before_creating_anything() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    for bad in ["../escape", "a/b", "Dev", ""] {
+        let err = queue_lock(&home, bad).unwrap_err();
+        assert!(
+            err.to_string().contains("invalid fleet name"),
+            "{bad:?}: {err}"
+        );
+    }
+    assert!(
+        !home.exists(),
+        "queue_lock created state for an invalid name"
+    );
+    assert!(!tmp.path().join("escape").exists());
+}

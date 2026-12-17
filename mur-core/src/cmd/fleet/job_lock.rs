@@ -11,8 +11,8 @@
 
 use std::path::Path;
 
-use anyhow::{Context, Result};
-use mur_common::fleet::{Job, JobStatus};
+use anyhow::{Context, Result, bail};
+use mur_common::fleet::{Job, JobStatus, valid_fleet_name};
 
 use super::jobs::{list_jobs_raw, save_job};
 use super::store;
@@ -23,9 +23,14 @@ use super::store;
 pub(crate) const QUEUE_LOCK_FILE: &str = ".queue.lock";
 
 /// Exclusive cross-process lock over the fleet's queue transitions, released
-/// on drop (the kernel also drops it if the process dies).
+/// on drop (the kernel also drops it if the process dies). The fleet name is
+/// checked here, before any directory is created, so a caller that skipped
+/// `load_fleet` cannot make it create a state dir outside the fleet root.
 pub(crate) fn queue_lock(mur_home: &Path, fleet: &str) -> Result<std::fs::File> {
     use fs2::FileExt;
+    if !valid_fleet_name(fleet) {
+        bail!("invalid fleet name '{fleet}': use lowercase letters, digits, '-' or '_'");
+    }
     let dir = store::state_dir(mur_home, fleet);
     std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
     let path = dir.join(QUEUE_LOCK_FILE);
