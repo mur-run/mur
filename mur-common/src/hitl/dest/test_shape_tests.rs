@@ -103,6 +103,12 @@ const OPERANDS: &[&str] = &[
 const UNARY_OPS: &[&str] = &["-n", "-z"];
 const BINARY_OPS: &[&str] = &["=", "!="];
 
+/// The operators the coverage check insists on, written out independently of
+/// `UNARY_OPS` / `BINARY_OPS`: dropping one from the generator lists must
+/// fail `every_expanded_template_accepts_its_proved_shapes`, not quietly
+/// shrink what it checks.
+const REQUIRED_OPS: &[&str] = &["-n", "-z", "=", "!="];
+
 /// One expanded-head line: template label, operator, full command, the
 /// arguments spliced into the template, and the count bash must hand the
 /// builtin.
@@ -231,7 +237,7 @@ fn every_expanded_template_accepts_its_proved_shapes() {
     let accepted = accepted_expanded_cases();
     let mut missing = Vec::new();
     for (label, _) in TEMPLATES {
-        for op in UNARY_OPS.iter().chain(BINARY_OPS) {
+        for op in REQUIRED_OPS {
             if !accepted.iter().any(|(l, o, ..)| l == label && o == op) {
                 missing.push(format!("`{label}` × `{op}`"));
             }

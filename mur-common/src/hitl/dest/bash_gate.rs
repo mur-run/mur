@@ -30,7 +30,7 @@ fn bash_usable() -> bool {
     Command::new("bash")
         .args(["-c", "echo ok"])
         .output()
-        .is_ok_and(|o| o.status.success() && o.stdout.starts_with(b"ok"))
+        .is_ok_and(|o| o.status.success() && o.stdout.trim_ascii() == b"ok")
 }
 
 /// Must this run have a usable bash? See the module note.
