@@ -45,19 +45,19 @@ pub fn describe_target_with_result(
             .map(str::to_string)
             .unwrap_or_else(|| input.to_string())
     };
+    // Mask the whole untrimmed text first, then trim and cut: a trim or cut
+    // through a value leaves a fragment that `mask` no longer matches (#2917).
+    let raw = match vault {
+        Some(v) => v.mask(&raw),
+        None => std::borrow::Cow::Borrowed(raw.as_str()),
+    };
     let raw = raw.trim();
     // No-argument calls (`{}`) carry no identifying target — an empty cell
     // reads better on the card than JSON punctuation.
     if raw == "{}" || raw == "null" {
         return String::new();
     }
-    // Mask the whole text, then cut: a cut through a value leaves a prefix
-    // that `mask` no longer matches (#2917).
-    let raw = match vault {
-        Some(v) => v.mask(raw),
-        None => std::borrow::Cow::Borrowed(raw),
-    };
-    let target = truncate(&raw, RUNAWAY_BACKSTOP);
+    let target = truncate(raw, RUNAWAY_BACKSTOP);
     if tool != "fleet_run" {
         return target;
     }

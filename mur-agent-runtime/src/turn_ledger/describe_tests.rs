@@ -9,7 +9,7 @@ fn describe_target_picks_the_identifying_argument() {
     // Unknown tool: fall back to the whole input rather than an empty cell.
     assert!(!describe_target("mcp__media__x", &serde_json::json!({"q": 1}), None).is_empty());
     // Long commands are cut so the table stays a table.
-    let long = serde_json::json!({"command": "x".repeat(200)});
+    let long = serde_json::json!({"command": "x".repeat(RUNAWAY_BACKSTOP + 1)});
     assert!(describe_target("bash", &long, None).chars().count() <= RUNAWAY_BACKSTOP);
     // Newlines would break the row.
     let multi = serde_json::json!({"command": "a\nb"});
