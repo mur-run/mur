@@ -154,11 +154,12 @@ fn claiming_by_id_skips_older_queued_jobs() {
 /// The next-queued claim reads the raw store: it skips a running and a
 /// canceled job and takes the oldest queued one. The running job is a stale
 /// orphan that `list_jobs`'s reconcile would save as `failed`, so finding
-/// both records byte-for-byte as they were catches a claim that goes back
-/// through `list_jobs`'s reconcile path, and with it that path's channel
-/// read, under the queue lock. It does not catch a direct channel read that
-/// bypasses reconcile, nor a reconcile whose save fails (`list_jobs` drops
-/// that error).
+/// that both records still parse to the same serialized `Job` catches a
+/// claim that goes back through `list_jobs`'s reconcile path, and with it
+/// that path's channel read, under the queue lock. It does not catch a direct
+/// channel read that bypasses reconcile, nor a reconcile whose save fails
+/// (`list_jobs` drops that error), nor a rewrite that changes only the file's
+/// formatting: the comparison is of re-serialized jobs, not raw file bytes.
 #[test]
 fn claiming_the_next_job_skips_reconcile_and_leaves_other_jobs_untouched() {
     let tmp = home_with_dev();
