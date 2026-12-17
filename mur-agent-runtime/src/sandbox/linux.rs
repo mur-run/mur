@@ -183,10 +183,12 @@ fn add_file_exec_rules(
     access: landlock::BitFlags<AccessFs>,
     deny: &[PathBuf],
 ) -> anyhow::Result<landlock::RulesetCreated> {
-    let files =
-        super::policy::exec_files::open_exec_files(&policy.spawn_allowed_paths, deny, |p| {
-            policy.interp_grantable(p)
-        });
+    let files = super::policy::exec_files::open_exec_files(
+        &policy.spawn_allowed_paths,
+        deny,
+        |p| policy.literal_interp_trusted(p),
+        |p| policy.interp_grantable(p),
+    );
     for f in files {
         created = created
             .add_rule(landlock::PathBeneath::new(f.file, access))

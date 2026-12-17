@@ -301,7 +301,25 @@ impl SandboxPolicy {
     /// skipped unless it is a regular file, never widened to a directory
     /// (#2911), and an interpreter only from a literal that was installed.
     pub(crate) fn exec_grant_files(&self) -> Vec<PathBuf> {
-        exec_files::report_exec_files(&self.spawn_allowed_paths, |p| self.interp_grantable(p))
+        exec_files::report_exec_files(
+            &self.spawn_allowed_paths,
+            |p| self.literal_interp_trusted(p),
+            |p| self.interp_grantable(p),
+        )
+    }
+
+    /// Whether an allowlisted literal may name its ELF interpreter: no write
+    /// grant reaches it, compared on every spelling of both. A literal the
+    /// agent can rewrite would let it choose its `PT_INTERP`, and the
+    /// interpreter rule carries `ReadFile` (#2921). `fs_write` here is the
+    /// pre-partition list, a superset of what the kernel installs, so this
+    /// can only refuse more.
+    pub(crate) fn literal_interp_trusted(&self, p: &Path) -> bool {
+        let forms = with_resolved_aliases(vec![p.to_path_buf()]);
+        let writable = with_resolved_aliases(self.fs_write.clone());
+        !forms
+            .iter()
+            .any(|f| writable.iter().any(|w| f.starts_with(w)))
     }
 
     /// Whether an ELF interpreter read from an allowlisted literal may get a

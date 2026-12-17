@@ -64,6 +64,7 @@ pub(crate) struct ExecFile {
 pub(crate) fn open_exec_files(
     literals: &[PathBuf],
     deny: &[PathBuf],
+    literal_ok: impl Fn(&Path) -> bool,
     interp_ok: impl Fn(&Path) -> bool,
 ) -> Vec<ExecFile> {
     let deny_ids: Vec<FileId> = deny.iter().filter_map(|d| FileId::of_path(d)).collect();
@@ -97,7 +98,7 @@ pub(crate) fn open_exec_files(
         if denied(literal, &id) {
             continue;
         }
-        let interps = if expanded.contains(&id) {
+        let interps = if expanded.contains(&id) || !literal_trusted(literal, &file, &literal_ok) {
             Vec::new()
         } else {
             expanded.push(id.clone());
@@ -117,6 +118,21 @@ pub(crate) fn open_exec_files(
         }
     }
     out
+}
+
+/// Whether `literal`'s `PT_INTERP` may name an interpreter: `literal_ok`
+/// accepts both the path as written and the path of the object opened, so
+/// neither a symlink in a writable directory nor a swap after the check
+/// passes. An unknown opened path refuses.
+fn literal_trusted(literal: &Path, f: &File, literal_ok: &impl Fn(&Path) -> bool) -> bool {
+    let ok = literal_ok(literal) && opened_path(f).is_some_and(|real| literal_ok(&real));
+    if !ok {
+        tracing::warn!(
+            path = %literal.display(),
+            "exec literal is writable by the agent; its ELF interpreter is not granted"
+        );
+    }
+    ok
 }
 
 /// `interp` opened as a regular file, kept only if `interp_ok` accepts the
@@ -180,6 +196,7 @@ fn opened_path(_f: &File) -> Option<PathBuf> {
 /// is reported there, and the install drops it.
 pub(crate) fn report_exec_files(
     literals: &[PathBuf],
+    literal_ok: impl Fn(&Path) -> bool,
     interp_ok: impl Fn(&Path) -> bool,
 ) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::new();
@@ -190,7 +207,7 @@ pub(crate) fn report_exec_files(
     };
     for literal in literals {
         push(literal.clone());
-        let opened = open_exec_files(std::slice::from_ref(literal), &[], &interp_ok);
+        let opened = open_exec_files(std::slice::from_ref(literal), &[], &literal_ok, &interp_ok);
         for f in opened.into_iter().skip(1) {
             let canon = std::fs::canonicalize(&f.path).ok();
             push(f.path);

@@ -227,3 +227,24 @@ fn a_literal_brings_its_elf_interpreter_outside_strict_too() {
         );
     }
 }
+
+/// #2921: a literal under a write grant — written or through an alias that
+/// resolves there — may not name its interpreter; one outside may.
+#[cfg(unix)]
+#[test]
+fn a_literal_under_a_write_grant_is_not_trusted_for_its_interpreter() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(tmp.path()).unwrap();
+    let work = root.join("work");
+    std::fs::create_dir(&work).unwrap();
+    std::fs::write(work.join("tool"), b"").unwrap();
+    std::os::unix::fs::symlink(work.join("tool"), root.join("alias")).unwrap();
+    std::fs::write(root.join("sys"), b"").unwrap();
+    let pol = SandboxPolicy {
+        fs_write: vec![work.clone()],
+        ..SandboxPolicy::default()
+    };
+    assert!(!pol.literal_interp_trusted(&work.join("tool")));
+    assert!(!pol.literal_interp_trusted(&root.join("alias")));
+    assert!(pol.literal_interp_trusted(&root.join("sys")));
+}
