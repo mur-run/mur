@@ -13,10 +13,11 @@ const FAST: Timing = Timing {
 /// Upper bound for a background release the test is waiting to observe.
 const SETTLE: Duration = Duration::from_secs(5);
 
-/// A child whose `wait` answers from a script; an empty script blocks forever.
+/// A child whose `wait` answers from a script. A `None` step blocks (until
+/// the caller gives up on that `wait`); past the end it blocks forever.
 struct Fake {
     try_reap: Option<io::Result<Option<ExitStatus>>>,
-    waits: VecDeque<io::Result<ExitStatus>>,
+    waits: VecDeque<Option<io::Result<ExitStatus>>>,
     wait_calls: Arc<AtomicUsize>,
     kills: Arc<AtomicUsize>,
 }
@@ -25,10 +26,16 @@ impl Fake {
     fn new(try_reap: io::Result<Option<ExitStatus>>, waits: Vec<io::Result<ExitStatus>>) -> Self {
         Self {
             try_reap: Some(try_reap),
-            waits: waits.into(),
+            waits: waits.into_iter().map(Some).collect(),
             wait_calls: Arc::default(),
             kills: Arc::default(),
         }
+    }
+
+    /// Make the first `wait` block, so it outlives the grace.
+    fn blocking_first(mut self) -> Self {
+        self.waits.push_front(None);
+        self
     }
 }
 
@@ -42,7 +49,7 @@ impl Reap for Fake {
     }
     fn reap(&mut self) -> impl Future<Output = io::Result<ExitStatus>> + Send {
         self.wait_calls.fetch_add(1, Ordering::SeqCst);
-        let next = self.waits.pop_front();
+        let next = self.waits.pop_front().flatten();
         async move {
             match next {
                 Some(r) => r,
@@ -160,6 +167,23 @@ async fn a_wait_past_the_grace_returns_and_keeps_the_claim() {
         .await
         .expect("the caller is not held past the grace");
     assert!(owned::owns(owned), "the grace running out releases nothing");
+}
+
+#[tokio::test]
+async fn the_background_takes_over_a_wait_past_the_grace_and_releases() {
+    let owned = fake_claim(7);
+    let c = Fake::new(Ok(None), vec![Ok(exited())]).blocking_first();
+    let waits = c.wait_calls.clone();
+    tokio::time::timeout(SETTLE, dispose(c, owned, FAST))
+        .await
+        .expect("the caller is not held past the grace");
+    assert!(owned::owns(owned), "the grace running out releases nothing");
+    until_released(owned).await;
+    assert_eq!(
+        waits.load(Ordering::SeqCst),
+        2,
+        "released by the background's wait, not the timed-out one"
+    );
 }
 
 /// #2870: end to end with a real process: killed, reaped and released.

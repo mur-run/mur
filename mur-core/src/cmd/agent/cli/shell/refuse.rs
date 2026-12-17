@@ -79,10 +79,17 @@ impl Reap for tokio::process::Child {
 ///   deliberately not used: it cannot tell our child from a stranger that
 ///   reused the number, and a zombie still answers it.
 ///
-/// If `wait` never succeeds the claim is never released and an error is
-/// logged once. That leaks one table entry; releasing instead could leave a
-/// live child of ours signallable by number after it is recycled. Off unix
-/// there is no `ECHILD`, so every `wait` failure takes the retry path.
+/// If `wait` never succeeds, nothing is ever released: the claim's table
+/// entry, the background task and the `Child` it owns all live for the rest
+/// of the process, at the cost of one wake-up per [`REFUSE_RETRY_MAX`]; an
+/// error is logged once, when the pause first reaches that ceiling. Holding
+/// is the safe side because a number cannot be recycled while its child is
+/// unreaped, so as long as the failing `wait` means "not reaped yet" the
+/// claim still names our child. Releasing on a failure would drop that
+/// guarantee blind. The residual risk, accepted: a child reaped elsewhere
+/// without `wait` ever reporting `ECHILD` leaves the claim on a number the
+/// OS may hand to a stranger. Off unix there is no `ECHILD`, so every `wait`
+/// failure takes the retry path.
 pub async fn refuse_child(child: tokio::process::Child, owned: OwnedPid) {
     signal_group(owned, SIGKILL_NUM);
     dispose(child, owned, TIMING).await;
