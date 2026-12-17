@@ -117,14 +117,12 @@ fn a_worktree_of_a_skill_checkout_is_not_granted_by_the_store() {
     let _ = git(&["add", "SKILL.md"]);
     let _ = git(&["commit", "-qm", "init"]);
     std::fs::create_dir_all(wt.parent().unwrap()).unwrap();
-    assert!(git(&[
-        "worktree",
-        "add",
-        "-q",
-        wt.to_str().unwrap(),
-        "-b",
-        "feat"
-    ]));
+    // Same policy as `repo_with_worktree`: a runner whose git cannot add
+    // the worktree (seen on Windows CI) skips rather than fails.
+    if !git(&["worktree", "add", "-q", wt.to_str().unwrap(), "-b", "feat"]) {
+        eprintln!("skipping: git worktree add failed");
+        return;
+    }
     let in_wt = std::fs::canonicalize(&wt).unwrap().join("SKILL.md");
 
     let fs = for_file_tools(FilesystemEntitlement::default(), &home);
@@ -139,10 +137,14 @@ fn a_worktree_of_a_skill_checkout_is_not_granted_by_the_store() {
         Err((ReadRefusal::NoGrant, ""))
     );
     assert!(!can_read(&fs, &in_wt, &chain), "the ask pre-send check");
+    // Only grants inside this test's mur home count: the runner's system
+    // temp dir (where the fixture lives) is itself readable in the sandbox
+    // on macOS CI, which says nothing about the skills grant.
     assert!(
         !sandbox_for(&home)
             .fs_read
             .iter()
+            .filter(|r| r.starts_with(&root))
             .any(|r| in_wt.starts_with(r)),
         "the sandbox agrees"
     );
