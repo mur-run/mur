@@ -384,4 +384,7 @@ mod self_chmod;
 mod readonly_regressions;
 
 #[cfg(test)]
+mod pr0_raises;
+
+#[cfg(test)]
 mod tests;
