@@ -39,6 +39,7 @@ pub(super) struct PreSeal {
     ssh_dedicated: Option<super::private_agent::PreSealDedicated>,
     ssh_proxy: mur_common::ssh_proxy_status::SshProxyStatus,
     pin_trust: crate::ssh_proxy::policy::PinTrust,
+    webhook_secret: Option<secrecy::SecretString>,
 }
 
 /// What the pre-seal phase hands back to `entrypoint`.
@@ -52,6 +53,9 @@ pub(super) struct Sealed {
     /// The proxy's approval gate, filled by the supervisor once its HITL
     /// channel is built. `Some` exactly when the proxy is running.
     pub(super) ssh_gate: Option<SshGateSlot>,
+    /// The webhook's HMAC secret, read before the seal (#2930). `Some`
+    /// exactly when the webhook transport is enabled.
+    pub(super) webhook_secret: Option<secrecy::SecretString>,
 }
 
 /// What the supervisor needs to fill the proxy's approval gate.
@@ -361,6 +365,11 @@ pub(super) fn prepare_and_seal(
         keychain_timeout,
     );
 
+    // The webhook's HMAC secret, for the same reason (#2930). Unlike the
+    // best-effort reads above, a miss fails the start: the webhook cannot
+    // serve without it, and this is the error the post-seal read gave.
+    let webhook_secret = super::webhook_secret::resolve_before_seal(profile, keychain_timeout)?;
+
     // The approval token lives in `secrets/`, which the seal below makes
     // unreadable — to this process too. Load (or create) it now. Failure is
     // not fatal: the agent still runs, and every allow is refused with a
@@ -498,6 +507,7 @@ pub(super) fn prepare_and_seal(
         ssh_dedicated,
         ssh_proxy,
         pin_trust,
+        webhook_secret,
     })
 }
 
@@ -521,6 +531,7 @@ pub(super) async fn start_after_seal(
         ssh_dedicated,
         ssh_proxy,
         pin_trust,
+        webhook_secret,
     } = pre;
     let egress_proxy = match egress_proxy {
         Some((handle, accept)) => match accept.spawn() {
@@ -610,6 +621,7 @@ pub(super) async fn start_after_seal(
         sandbox_record,
         ssh_child,
         ssh_gate,
+        webhook_secret,
     })
 }
 
