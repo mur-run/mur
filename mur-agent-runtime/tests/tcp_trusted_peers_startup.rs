@@ -21,8 +21,10 @@ const AGENT: &str = "agent_t";
 const FIXTURE_OUTBOUND: &str = "restricted";
 
 /// The stdio fixture with TCP switched on. `:0` passes the entitlement gate
-/// only if port 0 is declared, and the trusted_peers check runs before the
-/// listener binds, so a refused start never touches a real port.
+/// only if port 0 is declared. That gate runs before the listener binds; the
+/// trusted_peers check runs after it (the bind moved before the seal, #2890),
+/// so a refused start does bind an ephemeral loopback port and releases it on
+/// exit — `:0` keeps that from ever colliding with anything.
 fn profile_with_peers(peers: &[(&str, String)], outbound: &str) -> String {
     let mut v: serde_yaml_ng::Value =
         serde_yaml_ng::from_str(include_str!("fixtures/profile_stdio.yaml")).unwrap();
@@ -84,7 +86,7 @@ fn command(peers: &[(&str, String)], outbound: &str) -> (TempDir, Command) {
 }
 
 /// Run to exit. Only for profiles that must be refused: the check fires before
-/// the listener binds, so the process ends on its own. One still running at
+/// the listener is served, so the process ends on its own. One still running at
 /// `REFUSAL_DEADLINE` is killed and fails the test with its stderr so far.
 fn start(peers: &[(&str, String)]) -> std::process::Output {
     let (_tmp, mut cmd) = command(peers, FIXTURE_OUTBOUND);

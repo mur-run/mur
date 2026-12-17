@@ -18,7 +18,7 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 use tempfile::TempDir;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::process::{Child, Command};
 
@@ -26,6 +26,9 @@ use tokio::process::{Child, Command};
 const BUDGET: Duration = Duration::from_secs(60);
 /// The first Landlock ABI that handles `AccessNet` (TCP bind/connect).
 const NET_ABI: libc::c_long = 4;
+/// What `supervisor/serve.rs` logs once the pre-bound listener has been
+/// adopted into tokio — i.e. after the seal, not merely after the bind.
+const LISTENER_READY: &str = "TCP Noise listener at";
 
 fn profile(port: u16, mode: &str) -> String {
     format!(
@@ -131,7 +134,13 @@ async fn sealed_runtime_accepts_tcp_with_off_outbound() {
     assert_sealed_runtime_accepts_tcp("off").await;
 }
 
-/// Starts the sealed runtime under outbound `mode` and waits for its listener.
+/// Starts the sealed runtime under outbound `mode`, waits for it to report the
+/// listener adopted, then connects.
+///
+/// A connect alone is not enough: the pre-seal `bind` already makes the kernel
+/// complete handshakes, so a runtime that bound and then died in the seal or
+/// in `from_std` would still be connectable for a moment. The ready line is
+/// logged only after both, and the process must still be alive afterwards.
 async fn assert_sealed_runtime_accepts_tcp(mode: &str) {
     if !landlock_net_or_skip() {
         return;
@@ -141,22 +150,33 @@ async fn assert_sealed_runtime_accepts_tcp(mode: &str) {
     let mut child = start(tmp.path(), port, mode);
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
 
-    let deadline = tokio::time::Instant::now() + BUDGET;
-    loop {
-        if TcpStream::connect(addr).await.is_ok() {
-            return;
+    let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+    let mut seen = Vec::new();
+    let ready = tokio::time::timeout(BUDGET, async {
+        while let Ok(Some(line)) = lines.next_line().await {
+            if line.contains(LISTENER_READY) {
+                return true;
+            }
+            seen.push(line);
         }
-        if let Ok(Some(status)) = child.try_wait() {
-            let mut log = String::new();
-            let _ = child.stderr.take().unwrap().read_to_string(&mut log).await;
-            panic!("runtime ({mode}) exited ({status}) before its TCP listener came up:\n{log}");
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "{addr} never accepted within {BUDGET:?}"
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        // stderr closed: the runtime exited.
+        false
+    })
+    .await;
+    let seen = seen.join("\n");
+    match ready {
+        Ok(true) => {}
+        Ok(false) => panic!("runtime ({mode}) exited before its TCP listener came up:\n{seen}"),
+        Err(_) => panic!("runtime ({mode}) never reported its listener within {BUDGET:?}:\n{seen}"),
     }
+
+    TcpStream::connect(addr)
+        .await
+        .unwrap_or_else(|e| panic!("{addr} refused after the listener was reported up: {e}"));
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "runtime ({mode}) exited after reporting its listener:\n{seen}"
+    );
 }
 
 #[tokio::test]
