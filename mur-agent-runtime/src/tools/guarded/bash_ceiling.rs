@@ -21,7 +21,7 @@ use crate::telemetry_writer::Event;
 
 /// Same cap as the turn ledger's `target`, so a record lines up with the
 /// ledger row for the same call.
-const COMMAND_PREVIEW_CHARS: usize = 400;
+pub(crate) const COMMAND_PREVIEW_CHARS: usize = 400;
 
 impl GuardedToolCall {
     /// Called for a call the gate stops: about to ask a human, or refusing
@@ -37,7 +37,9 @@ impl GuardedToolCall {
         else {
             return;
         };
-        let command = self.masked(command_preview(&call.input));
+        // Mask first, then cut (spec 2026-12-15 §5.2): `mask` finds whole
+        // values only, so cutting first can leave part of a secret behind.
+        let command = command_preview(&self.masked(raw_command(&call.input)));
         tracing::info!(
             agent = %self.agent_name,
             tool = %call.tool_name,
@@ -71,8 +73,18 @@ impl GuardedToolCall {
     }
 }
 
-fn command_preview(input: &serde_json::Value) -> String {
-    let cmd = input.get("command").and_then(|v| v.as_str()).unwrap_or("");
+/// The whole `command` of a `bash` call, uncut. Mask it before it is cut.
+fn raw_command(input: &serde_json::Value) -> String {
+    input
+        .get("command")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string()
+}
+
+/// `cmd` capped at [`COMMAND_PREVIEW_CHARS`] on a char boundary. Takes text
+/// that is already masked.
+fn command_preview(cmd: &str) -> String {
     match cmd.char_indices().nth(COMMAND_PREVIEW_CHARS) {
         Some((i, _)) => format!("{}…", &cmd[..i]),
         None => cmd.to_string(),
@@ -110,10 +122,17 @@ mod tests {
     #[test]
     fn preview_caps_on_a_char_boundary() {
         let long = "é".repeat(COMMAND_PREVIEW_CHARS + 5);
-        let p = command_preview(&serde_json::json!({ "command": long }));
+        let p = command_preview(&long);
         assert_eq!(p.chars().count(), COMMAND_PREVIEW_CHARS + 1);
         assert!(p.ends_with('…'));
-        let short = command_preview(&serde_json::json!({ "command": "git push" }));
+        let short = command_preview("git push");
         assert_eq!(short, "git push");
+    }
+
+    #[test]
+    fn raw_command_is_uncut() {
+        let long = "a".repeat(COMMAND_PREVIEW_CHARS * 2);
+        assert_eq!(raw_command(&serde_json::json!({ "command": long })), long);
+        assert_eq!(raw_command(&serde_json::json!({})), "");
     }
 }
