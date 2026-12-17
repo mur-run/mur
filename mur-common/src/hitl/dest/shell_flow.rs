@@ -153,26 +153,52 @@ fn binding(seg: &[Word]) -> Option<(String, Vec<String>)> {
     (is_name(k, true) && visible_value(v)).then(|| (k.to_string(), vec![v.to_string()]))
 }
 
-/// Does `w` hold a `${NAME=…}` / `${NAME:=…}` expansion?
+/// Can an expansion inside `w` assign a variable?
 ///
-/// That form ASSIGNS `NAME` when it is unset (or, with `:`, empty), from
-/// inside any word, quoted or not: `echo "${IFS:=s}"` rebinds `IFS` and
-/// nothing in [`binding`] sees it. The tracker models every binding it
-/// trusts, so a word that can bind behind its back refuses the line.
-/// Over-reports on purpose (`${a[i=1]}`, a quoted literal); a false hit only
+/// `${NAME=…}` / `${NAME:=…}` assign when `NAME` is unset (or, with `:`,
+/// empty), and arithmetic assigns wherever bash evaluates it: `$((IFS=1))`,
+/// `$[IFS=1]`, an array subscript `${a[IFS=1]}`, a substring offset
+/// `${x:IFS=1}`. Any of these rebinds `IFS` from inside a word, quoted or
+/// not, and nothing in [`binding`] sees it. The tracker models every binding
+/// it trusts, so a word that can bind behind its back refuses the line.
+///
+/// The check is shape-blind on purpose: any `=`, `++` or `--` inside a
+/// `${…}`, `$((…))` or `$[…]` body counts, nested bodies included. That
+/// over-reports (`${x:-a=b}`, `${x#--}`, a quoted literal); a false hit only
 /// refuses.
-fn assigns_by_default(w: &str) -> bool {
-    let mut rest = w;
-    while let Some(at) = rest.find("${") {
-        rest = &rest[at + 2..];
-        let s = rest.trim_start_matches(['!', '#']);
-        let end = s
-            .find(|c: char| !(c == '_' || c.is_ascii_alphanumeric()))
-            .unwrap_or(s.len());
-        let op = &s[end..];
-        if end > 0 && (op.starts_with('=') || op.starts_with(":=")) {
+fn assigns_in_expansion(w: &str) -> bool {
+    let b = w.as_bytes();
+    let mut i = 0;
+    while i + 1 < b.len() {
+        let close = match (b[i], b[i + 1]) {
+            (b'$', b'{') => b'}',
+            // `$((` only: a `$(…)` command-substitution body is split into
+            // its own segments and tracked like the outer line.
+            (b'$', b'(') if b.get(i + 2) == Some(&b'(') => b')',
+            (b'$', b'[') => b']',
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        let open = b[i + 1];
+        let start = i + 2;
+        let (mut depth, mut j) = (1usize, start);
+        while j < b.len() && depth > 0 {
+            if b[j] == open {
+                depth += 1;
+            } else if b[j] == close {
+                depth -= 1;
+            }
+            j += 1;
+        }
+        let end = if depth == 0 { j - 1 } else { b.len() };
+        let body = &w[start..end];
+        if body.contains('=') || body.contains("++") || body.contains("--") {
             return true;
         }
+        // Rescan from inside the body so nested expansions are seen too.
+        i = start;
     }
     false
 }
@@ -402,7 +428,7 @@ pub(super) fn expand(
     for seg in &body {
         if seg
             .iter()
-            .any(|w| w.text.contains(MARK) || assigns_by_default(&w.text))
+            .any(|w| w.text.contains(MARK) || assigns_in_expansion(&w.text))
             || !resolved_heads(&seg[0], &vars)
                 .iter()
                 .all(|h| opaque_uses_ok(seg, h, &opaque))

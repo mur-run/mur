@@ -132,3 +132,55 @@ fn the_portable_forms_really_rebind_ifs_in_bash() {
         );
     }
 }
+
+/// Pairs that differ only in the operator: the left side reads, the right
+/// side can assign. No opaque name appears, so the only thing that can tell
+/// the two apart is the expansion-assignment check itself (review of #2923).
+/// The words are quoted because an unquoted `${…}` and any `$((…))` are
+/// refused by other checks already, which would make a pair prove nothing.
+const OPERATOR_PAIRS: &[(&str, &str)] = &[
+    (r#"echo "${IFS-s}""#, r#"echo "${IFS=s}""#),
+    (r#"echo "${IFS:-s}""#, r#"echo "${IFS:=s}""#),
+    (r#"echo "${a[IFS]}""#, r#"echo "${a[IFS=1]}""#),
+    (r#"echo "${#a[IFS]}""#, r#"echo "${#a[IFS=1]}""#),
+    (r#"echo "${y:IFS}""#, r#"echo "${y:IFS=1}""#),
+    (r#"echo "$[IFS]""#, r#"echo "$[IFS=1]""#),
+    (r#"echo "$[IFS]""#, r#"echo "$[IFS++]""#),
+    (r#"echo "${y:-${IFS-s}}""#, r#"echo "${y:-${IFS:=s}}""#),
+    (r#"echo "${y:-${a[IFS]}}""#, r#"echo "${y:-${a[IFS=1]}}""#),
+];
+
+fn pair_lines(form: &str) -> [String; 2] {
+    [
+        format!("{form}; t=test; $t -n s"),
+        format!("{form}; v=as; ls $v"),
+    ]
+}
+
+#[test]
+fn the_read_side_of_each_pair_is_a_read() {
+    let bad: Vec<String> = OPERATOR_PAIRS
+        .iter()
+        .flat_map(|(read, _)| pair_lines(read))
+        .filter(|cmd| scope(cmd).as_deref() != Some("local:ro"))
+        .collect();
+    assert!(bad.is_empty(), "refused reads: {bad:#?}");
+}
+
+#[test]
+fn the_assigning_side_of_each_pair_is_held() {
+    let passed: Vec<String> = OPERATOR_PAIRS
+        .iter()
+        .flat_map(|(_, assign)| pair_lines(assign))
+        .filter(|cmd| scope(cmd).is_some())
+        .collect();
+    assert!(passed.is_empty(), "assignments let through: {passed:#?}");
+}
+
+/// A `$(…)` body is tracked as its own segments, so a long option inside one
+/// is not mistaken for arithmetic `--`.
+#[test]
+fn command_substitution_options_are_not_arithmetic() {
+    let cmd = r#"y=$(ls --color=never f); echo "$y""#;
+    assert_eq!(scope(cmd).as_deref(), Some("local:ro"), "cmd: {cmd}");
+}
