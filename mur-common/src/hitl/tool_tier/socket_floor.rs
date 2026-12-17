@@ -13,8 +13,12 @@
 //!    before it starts with `/dev/` or is a prefix of it.
 //!
 //! A target is the word after any `<` or `>`, past any `<`, `>`, `&` or `|`
-//! that follows it, read up to whitespace or one of `;|&()<>`. Text that is
-//! not a redirect can match too; each such match costs one ask.
+//! that follows it, read up to whitespace or one of `;|&()<>`. A run of
+//! operators is one redirection and yields one target. Text that is not a
+//! redirect can match too; each such match costs one ask.
+//!
+//! Both checks run after every backslash-newline is removed, as bash removes
+//! it before splitting words: `cat </dev/t\⏎cp/h/80` opens `/dev/tcp/h/80`.
 //!
 //! ## What it does not cover
 //!
@@ -46,12 +50,16 @@ const WORD_END: &[char] = &[';', '|', '&', '(', ')', '<', '>'];
 /// Characters that start an expansion inside a target.
 const EXPANSION: &[char] = &['$', '`', '*', '?', '[', '{'];
 
+/// A line continuation: bash deletes it outright, outside single quotes.
+/// Deleting it inside single quotes too only ever adds a match.
+const LINE_CONTINUATION: &str = "\\\n";
+
 /// Characters removed from a target before it is compared.
 const QUOTING: &[char] = &['"', '\'', '\\'];
 
 /// May `cmd` open a raw socket? Raise-only: a `true` costs one ask.
 pub(super) fn opens_raw_socket(cmd: &str) -> bool {
-    let lower = cmd.to_ascii_lowercase();
+    let lower = cmd.replace(LINE_CONTINUATION, "").to_ascii_lowercase();
     SOCKET_PATHS.iter().any(|p| lower.contains(p))
         || redirect_targets(&lower)
             .iter()
@@ -63,14 +71,19 @@ pub(super) fn opens_raw_socket(cmd: &str) -> bool {
 fn redirect_targets(cmd: &str) -> Vec<String> {
     let chars: Vec<char> = cmd.chars().collect();
     let mut out = Vec::new();
-    for (i, c) in chars.iter().enumerate() {
-        if !REDIRECT_OPS.contains(c) {
+    let mut i = 0;
+    while i < chars.len() {
+        if !REDIRECT_OPS.contains(&chars[i]) {
+            i += 1;
             continue;
         }
         let mut j = i + 1;
         while j < chars.len() && OP_TAIL.contains(&chars[j]) {
             j += 1;
         }
+        // The whole run is one operator: the next scan starts past it, so
+        // each character is visited once.
+        i = j;
         while j < chars.len() && chars[j].is_whitespace() {
             j += 1;
         }
