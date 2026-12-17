@@ -29,13 +29,11 @@ fn profile_with(tcp_bind: &str, ports: &[u16], webhook: Option<(&str, u16)>) -> 
     Profile::load(&agent_home).unwrap()
 }
 
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
+/// Port 0 asks the kernel for an ephemeral port at the bind itself, so no
+/// other test can take it between choosing and binding (a probe-then-rebind
+/// helper has that window). The entitlement gate compares ports literally,
+/// so declaring `0` admits it.
+const EPHEMERAL: u16 = 0;
 
 #[test]
 fn nothing_is_bound_when_no_listener_is_enabled() {
@@ -45,23 +43,30 @@ fn nothing_is_bound_when_no_listener_is_enabled() {
 }
 
 #[test]
-fn the_tcp_listener_is_bound_on_the_configured_port() {
-    let port = free_port();
-    let p = profile_with(&format!("127.0.0.1:{port}"), &[port], None);
+fn the_tcp_listener_is_bound_on_the_configured_address() {
+    let p = profile_with(&format!("127.0.0.1:{EPHEMERAL}"), &[EPHEMERAL], None);
     let bound = bind_before_seal(&p).unwrap();
     let l = bound.tcp.expect("tcp listener bound");
-    assert_eq!(l.local_addr().unwrap().port(), port);
+    let addr = l.local_addr().unwrap();
+    assert!(addr.ip().is_loopback(), "{addr}");
+    let port = addr.port();
+    assert_ne!(port, EPHEMERAL);
     // Already listening: a second bind on the same port is refused.
     assert!(TcpListener::bind(("127.0.0.1", port)).is_err());
 }
 
 #[test]
-fn the_webhook_listener_is_bound_on_the_configured_port() {
-    let port = free_port();
-    let p = profile_with("", &[], Some(("127.0.0.1", port)));
+fn the_webhook_listener_is_bound_on_the_configured_address() {
+    let p = profile_with("", &[], Some(("127.0.0.1", EPHEMERAL)));
     let bound = bind_before_seal(&p).unwrap();
-    assert_eq!(bound.webhook.unwrap().local_addr().unwrap().port(), port);
     assert!(bound.tcp.is_none());
+    let addr = bound
+        .webhook
+        .expect("webhook listener bound")
+        .local_addr()
+        .unwrap();
+    assert!(addr.ip().is_loopback(), "{addr}");
+    assert_ne!(addr.port(), EPHEMERAL);
 }
 
 #[test]
@@ -96,8 +101,8 @@ fn a_taken_webhook_port_fails_the_start_naming_the_address() {
 
 #[test]
 fn an_undeclared_tcp_port_keeps_the_entitlement_error() {
-    let port = free_port();
-    let p = profile_with(&format!("127.0.0.1:{port}"), &[], None);
+    // The gate fails before any bind, so no port is ever taken here.
+    let p = profile_with(&format!("127.0.0.1:{EPHEMERAL}"), &[], None);
     let err = bind_before_seal(&p).err().expect("must fail").to_string();
     assert!(err.contains("TCP transport misconfigured"), "{err}");
 }

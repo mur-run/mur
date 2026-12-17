@@ -94,13 +94,24 @@ fn landlock_net_or_skip() -> bool {
     false
 }
 
-/// A loopback port nothing is listening on right now.
-fn free_port() -> u16 {
-    StdListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+/// Port 0: the runtime's own pre-seal bind picks the port, so nothing can take
+/// it between choosing and binding. The test reads the real address back from
+/// the ready line.
+const EPHEMERAL: u16 = 0;
+/// Pinned for the child so the INFO ready line is always emitted, whatever
+/// `RUST_LOG` the test process inherited — today's subscriber ignores it, but
+/// one that honoured `warn` would turn the wait into a silent timeout.
+const CHILD_LOG_LEVEL: &str = "info";
+
+/// The address in a `TCP Noise listener at <addr>` line.
+fn ready_addr(line: &str) -> Option<SocketAddr> {
+    let (_, rest) = line.split_once(LISTENER_READY)?;
+    // The subscriber may colour the line, so stop at an escape as well.
+    rest.trim_start()
+        .split(|c: char| c.is_whitespace() || c == '\x1b')
+        .next()?
+        .parse()
+        .ok()
 }
 
 fn start(mur_home: &Path, port: u16, mode: &str) -> Child {
@@ -110,6 +121,7 @@ fn start(mur_home: &Path, port: u16, mode: &str) -> Child {
     std::fs::write(agent_home.join("sys_prompt.md"), "You are a test.").unwrap();
     Command::new(env!("CARGO_BIN_EXE_mur-agent-runtime"))
         .env("MUR_HOME", mur_home)
+        .env("RUST_LOG", CHILD_LOG_LEVEL)
         .args(["--profile", "agent_tcp", "start"])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -146,29 +158,29 @@ async fn assert_sealed_runtime_accepts_tcp(mode: &str) {
         return;
     }
     let tmp = TempDir::new().unwrap();
-    let port = free_port();
-    let mut child = start(tmp.path(), port, mode);
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut child = start(tmp.path(), EPHEMERAL, mode);
 
     let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
     let mut seen = Vec::new();
     let ready = tokio::time::timeout(BUDGET, async {
         while let Ok(Some(line)) = lines.next_line().await {
             if line.contains(LISTENER_READY) {
-                return true;
+                return Some(line);
             }
             seen.push(line);
         }
         // stderr closed: the runtime exited.
-        false
+        None
     })
     .await;
     let seen = seen.join("\n");
-    match ready {
-        Ok(true) => {}
-        Ok(false) => panic!("runtime ({mode}) exited before its TCP listener came up:\n{seen}"),
+    let addr = match ready {
+        Ok(Some(line)) => {
+            ready_addr(&line).unwrap_or_else(|| panic!("no address in the ready line: {line}"))
+        }
+        Ok(None) => panic!("runtime ({mode}) exited before its TCP listener came up:\n{seen}"),
         Err(_) => panic!("runtime ({mode}) never reported its listener within {BUDGET:?}:\n{seen}"),
-    }
+    };
 
     TcpStream::connect(addr)
         .await
