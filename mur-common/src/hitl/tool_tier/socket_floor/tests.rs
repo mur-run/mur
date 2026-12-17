@@ -82,3 +82,24 @@ fn an_operator_run_yields_one_target() {
         assert_eq!(redirect_targets(&cmd), vec!["/dev/tcp/h/80"], "op: {op}");
     }
 }
+
+/// The record names the socket path the line used, not always `/dev/tcp`.
+#[test]
+fn the_trigger_names_the_path_that_matched() {
+    use crate::hitl::tool_tier::{RiskTier, classify_with_trigger};
+    let cases = [
+        ("cat f > /dev/tcp/h/80", TRIGGER_TCP),
+        ("cat f > /dev/udp/h/53", TRIGGER_UDP),
+        ("cat </dev/u\\\ndp/h/53", TRIGGER_UDP),
+        ("echo x | tee '/dev/udp/h/53'", TRIGGER_UDP),
+        ("cat </dev/udp/h/53 >/dev/tcp/h/80", TRIGGER_UDP),
+        ("cat f > /dev/t*/h/80", TRIGGER_EITHER),
+        ("cat f > /dev/$p/h/80", TRIGGER_EITHER),
+    ];
+    for (cmd, want) in cases {
+        let input = serde_json::json!({ "command": cmd });
+        let (tier, trigger) = classify_with_trigger("bash", Some(&input));
+        assert_eq!(tier, RiskTier::NetworkEgress, "{cmd}");
+        assert_eq!(trigger.as_deref(), Some(want), "{cmd}");
+    }
+}

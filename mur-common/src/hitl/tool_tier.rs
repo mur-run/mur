@@ -212,16 +212,14 @@ pub fn classify_with_trigger(
     tool_input: Option<&Value>,
 ) -> (RiskTier, Option<String>) {
     let (tier, trigger) = classify_unfloored(tool_name, tool_input);
-    let socket = tool_name == "bash"
-        && tool_input
-            .and_then(|v| v.get("command"))
-            .and_then(Value::as_str)
-            .is_some_and(socket_floor::opens_raw_socket);
-    if socket && tier < RiskTier::NetworkEgress {
-        return (
-            RiskTier::NetworkEgress,
-            Some(socket_floor::TRIGGER.to_string()),
-        );
+    let socket = (tool_name == "bash")
+        .then(|| tool_input?.get("command")?.as_str())
+        .flatten()
+        .and_then(socket_floor::socket_trigger);
+    if let Some(socket) = socket
+        && tier < RiskTier::NetworkEgress
+    {
+        return (RiskTier::NetworkEgress, Some(socket.to_string()));
     }
     (tier, trigger)
 }

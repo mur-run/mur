@@ -29,11 +29,15 @@
 //!
 //! This is a deny-list rule, not the boundary; the network entitlement is.
 
-/// What a raised call's record names as its trigger.
-pub(super) const TRIGGER: &str = "/dev/tcp";
+/// Triggers a raised call's record names: the socket path the line used,
+/// or both when the path is built by an expansion and cannot be told apart.
+pub(super) const TRIGGER_TCP: &str = "/dev/tcp";
+pub(super) const TRIGGER_UDP: &str = "/dev/udp";
+pub(super) const TRIGGER_EITHER: &str = "/dev/{tcp,udp}";
 
-/// Socket paths bash opens itself in a redirection.
-const SOCKET_PATHS: &[&str] = &["/dev/tcp/", "/dev/udp/"];
+/// Socket paths bash opens itself in a redirection, with the trigger each
+/// one is recorded as.
+const SOCKET_PATHS: &[(&str, &str)] = &[("/dev/tcp/", TRIGGER_TCP), ("/dev/udp/", TRIGGER_UDP)];
 
 /// The directory both socket paths live in.
 const DEV_DIR: &str = "/dev/";
@@ -57,14 +61,33 @@ const LINE_CONTINUATION: &str = "\\\n";
 /// Characters removed from a target before it is compared.
 const QUOTING: &[char] = &['"', '\'', '\\'];
 
-/// May `cmd` open a raw socket? Raise-only: a `true` costs one ask.
-pub(super) fn opens_raw_socket(cmd: &str) -> bool {
+/// The trigger to record when `cmd` may open a raw socket, `None` when it
+/// cannot. Raise-only: a `Some` costs one ask.
+///
+/// Names the socket path that appears first, read through a continuation;
+/// [`TRIGGER_EITHER`] when only an expanded redirect target matched.
+pub(super) fn socket_trigger(cmd: &str) -> Option<&'static str> {
     let lower = cmd.replace(LINE_CONTINUATION, "").to_ascii_lowercase();
-    SOCKET_PATHS.iter().any(|p| lower.contains(p))
-        || redirect_targets(&lower)
+    first_socket_path(&lower).or_else(|| {
+        redirect_targets(&lower)
             .iter()
-            .map(String::as_str)
-            .any(may_be_socket)
+            .find_map(|t| socket_target(t))
+    })
+}
+
+/// May `cmd` open a raw socket?
+#[cfg(test)]
+pub(super) fn opens_raw_socket(cmd: &str) -> bool {
+    socket_trigger(cmd).is_some()
+}
+
+/// The trigger of the socket path that appears first in `text`.
+fn first_socket_path(text: &str) -> Option<&'static str> {
+    SOCKET_PATHS
+        .iter()
+        .filter_map(|&(path, trigger)| text.find(path).map(|at| (at, trigger)))
+        .min_by_key(|&(at, _)| at)
+        .map(|(_, trigger)| trigger)
 }
 
 /// Every redirect target in `cmd`, quotes and backslashes removed.
@@ -100,16 +123,19 @@ fn redirect_targets(cmd: &str) -> Vec<String> {
     out
 }
 
-fn may_be_socket(target: &str) -> bool {
+/// The trigger for a redirect target that may be a socket, `None` if not.
+fn socket_target(target: &str) -> Option<&'static str> {
     if !target.starts_with('/') {
-        return false;
+        return None;
     }
-    if SOCKET_PATHS.iter().any(|p| target.contains(p)) {
-        return true;
-    }
-    target.find(EXPANSION).is_some_and(|i| {
-        let before = &target[..i];
-        before.starts_with(DEV_DIR) || DEV_DIR.starts_with(before)
+    first_socket_path(target).or_else(|| {
+        target
+            .find(EXPANSION)
+            .is_some_and(|i| {
+                let before = &target[..i];
+                before.starts_with(DEV_DIR) || DEV_DIR.starts_with(before)
+            })
+            .then_some(TRIGGER_EITHER)
     })
 }
 
