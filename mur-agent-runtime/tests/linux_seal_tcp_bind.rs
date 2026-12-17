@@ -1,7 +1,8 @@
 //! #2890 regression: the REAL sealed runtime must bring its Noise TCP listener
-//! up when `network.outbound.mode` is `restricted`.
+//! up under every `network.outbound.mode` that sets `net_allow_ports`
+//! (`restricted`, `proxyonly`, `off` — all but `unrestricted`).
 //!
-//! Restricted outbound makes the Landlock seal handle every `AccessNet` right
+//! Each of those modes makes the Landlock seal handle every `AccessNet` right
 //! but grant only `ConnectTcp`, so a `bind` after the seal fails with
 //! `Permission denied (os error 13)`. The fix binds the listener BEFORE the
 //! seal (as #2422 did for the unix socket) and serves the bound socket after
@@ -26,7 +27,7 @@ const BUDGET: Duration = Duration::from_secs(60);
 /// The first Landlock ABI that handles `AccessNet` (TCP bind/connect).
 const NET_ABI: libc::c_long = 4;
 
-fn profile(port: u16) -> String {
+fn profile(port: u16, mode: &str) -> String {
     format!(
         r##"schema: 1
 id: 0192f5a1-28ab-7111-8000-0000000000b5
@@ -47,7 +48,7 @@ capabilities: ["a2a.message.send","a2a.tasks"]
 entitlements:
   network:
     inbound: {{ ports: [{port}] }}
-    outbound: {{ mode: restricted, allow_hosts: [], protocols: ["tcp"], resolve_dns: {{ mode: system }} }}
+    outbound: {{ mode: {mode}, allow_hosts: [], protocols: ["tcp"], resolve_dns: {{ mode: system }} }}
   filesystem: {{ read: [], write: [], deny: [] }}
   processes: {{ spawn: {{ mode: allowlist, allowed: [] }} }}
   syscalls: {{ mode: default }}
@@ -99,10 +100,10 @@ fn free_port() -> u16 {
         .port()
 }
 
-fn start(mur_home: &Path, port: u16) -> Child {
+fn start(mur_home: &Path, port: u16, mode: &str) -> Child {
     let agent_home = mur_home.join("agents").join("agent_tcp");
     std::fs::create_dir_all(&agent_home).unwrap();
-    std::fs::write(agent_home.join("profile.yaml"), profile(port)).unwrap();
+    std::fs::write(agent_home.join("profile.yaml"), profile(port, mode)).unwrap();
     std::fs::write(agent_home.join("sys_prompt.md"), "You are a test.").unwrap();
     Command::new(env!("CARGO_BIN_EXE_mur-agent-runtime"))
         .env("MUR_HOME", mur_home)
@@ -117,12 +118,27 @@ fn start(mur_home: &Path, port: u16) -> Child {
 
 #[tokio::test]
 async fn sealed_runtime_accepts_tcp_with_restricted_outbound() {
+    assert_sealed_runtime_accepts_tcp("restricted").await;
+}
+
+#[tokio::test]
+async fn sealed_runtime_accepts_tcp_with_proxyonly_outbound() {
+    assert_sealed_runtime_accepts_tcp("proxyonly").await;
+}
+
+#[tokio::test]
+async fn sealed_runtime_accepts_tcp_with_off_outbound() {
+    assert_sealed_runtime_accepts_tcp("off").await;
+}
+
+/// Starts the sealed runtime under outbound `mode` and waits for its listener.
+async fn assert_sealed_runtime_accepts_tcp(mode: &str) {
     if !landlock_net_or_skip() {
         return;
     }
     let tmp = TempDir::new().unwrap();
     let port = free_port();
-    let mut child = start(tmp.path(), port);
+    let mut child = start(tmp.path(), port, mode);
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
 
     let deadline = tokio::time::Instant::now() + BUDGET;
@@ -133,7 +149,7 @@ async fn sealed_runtime_accepts_tcp_with_restricted_outbound() {
         if let Ok(Some(status)) = child.try_wait() {
             let mut log = String::new();
             let _ = child.stderr.take().unwrap().read_to_string(&mut log).await;
-            panic!("runtime exited ({status}) before its TCP listener came up:\n{log}");
+            panic!("runtime ({mode}) exited ({status}) before its TCP listener came up:\n{log}");
         }
         assert!(
             tokio::time::Instant::now() < deadline,
@@ -151,7 +167,7 @@ async fn sealed_runtime_refuses_to_start_when_the_tcp_port_is_taken() {
     let tmp = TempDir::new().unwrap();
     let squatter = StdListener::bind("127.0.0.1:0").unwrap();
     let port = squatter.local_addr().unwrap().port();
-    let mut child = start(tmp.path(), port);
+    let mut child = start(tmp.path(), port, "restricted");
     let status = tokio::time::timeout(BUDGET, child.wait())
         .await
         .expect("runtime kept running with no TCP listener")
