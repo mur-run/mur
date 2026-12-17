@@ -379,6 +379,9 @@ fn git_sub_in(cmd: &str, subs: &[&str]) -> Option<String> {
 
 mod dotted;
 mod self_chmod;
+// Wired into `classify_with_trigger` by Task 3, which removes this allow.
+#[allow(dead_code)]
+mod socket_floor;
 
 #[cfg(test)]
 mod readonly_regressions;
