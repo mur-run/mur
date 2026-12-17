@@ -86,8 +86,44 @@ impl DepSpill {
             .suffix(".tmp")
             .tempfile_in(&self.dir)?;
         tmp.write_all(text.as_bytes())?;
-        tmp.persist(&path).map_err(|e| e.error)?;
+        persist_with_retry(tmp, &path)?;
         Ok(path)
+    }
+}
+
+/// How many times a rename refused with `PermissionDenied` is retried.
+#[cfg(windows)]
+const PERSIST_RETRIES: u32 = 10;
+/// Pause before the first retry; doubled on each one after.
+#[cfg(windows)]
+const PERSIST_RETRY_BASE: std::time::Duration = std::time::Duration::from_millis(5);
+
+/// Rename `tmp` onto `path`. On Windows `MoveFileEx` answers
+/// `ERROR_ACCESS_DENIED` while another writer's rename or a reader still
+/// holds the target open, so that error is retried with a bounded backoff;
+/// elsewhere a rename over an open file just succeeds. On final failure the
+/// temp file is dropped, which removes it.
+fn persist_with_retry(tmp: tempfile::NamedTempFile, path: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        let mut tmp = tmp;
+        let mut wait = PERSIST_RETRY_BASE;
+        for _ in 0..PERSIST_RETRIES {
+            match tmp.persist(path) {
+                Ok(_) => return Ok(()),
+                Err(e) if e.error.kind() == std::io::ErrorKind::PermissionDenied => {
+                    tmp = e.file;
+                    std::thread::sleep(wait);
+                    wait *= 2;
+                }
+                Err(e) => return Err(e.error),
+            }
+        }
+        tmp.persist(path).map(|_| ()).map_err(|e| e.error)
+    }
+    #[cfg(not(windows))]
+    {
+        tmp.persist(path).map(|_| ()).map_err(|e| e.error)
     }
 }
 
