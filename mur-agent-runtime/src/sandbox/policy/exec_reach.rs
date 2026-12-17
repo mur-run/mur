@@ -79,15 +79,13 @@ impl SandboxPolicy {
                 }
             }
             ExecBackend::Landlock => {
-                // A literal in exec_grants is a file rule (so is each ELF
-                // interpreter it adds); a prefix or fs_exec entry is a
-                // directory rule. Classified by what the policy said each was.
-                for p in self.exec_grants() {
-                    if self.fs_exec.contains(&p) || self.spawn_allowed_prefixes.contains(&p) {
-                        push(&mut r.dirs, &p);
-                    } else {
-                        push(&mut r.files, &p);
-                    }
+                // `linux::apply_linux` installs these two lists as directory
+                // and file rules respectively (#2911).
+                for p in self.exec_grant_dirs() {
+                    push(&mut r.dirs, &p);
+                }
+                for p in self.exec_grant_files() {
+                    push(&mut r.files, &p);
                 }
                 if self.landlock_read_write_exec() {
                     r.rw_exec = true;

@@ -2,7 +2,7 @@ use super::*;
 
 /// A minimal 64-bit little-endian ELF: header, one `PT_INTERP` program
 /// header, then the interpreter string.
-fn elf64_with_interp(interp: &str) -> Vec<u8> {
+pub(crate) fn elf64_with_interp(interp: &str) -> Vec<u8> {
     let phoff: u64 = 64;
     let phentsize: u16 = 56;
     let interp_off: u64 = phoff + u64::from(phentsize);

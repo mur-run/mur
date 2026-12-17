@@ -121,3 +121,100 @@ fn may_exec_outside_every_grant_is_refused_and_any_or_no_backend_allows() {
     any.spawn_mode = SpawnMode::Any;
     assert!(any.may_exec(Some(ExecBackend::Landlock), &p("/elsewhere/mur")));
 }
+
+/// #2912: what `exec_grants()` returns in each mode. The vector has one
+/// shape everywhere — `fs_exec`, the allowlist prefixes, then the literals —
+/// and Strict differs only by an empty `fs_exec`. `Any` carries the same
+/// grants (Landlock still handles `Execute` there) while its reported reach
+/// stays unrestricted on both backends.
+#[test]
+fn exec_grants_by_mode() {
+    let base = |mode| SandboxPolicy {
+        spawn_mode: mode,
+        fs_exec: if mode == SpawnMode::Strict {
+            vec![]
+        } else {
+            vec![p("/usr/bin")]
+        },
+        spawn_allowed_paths: vec![p("/opt/tool/bin/t")],
+        spawn_allowed_prefixes: vec![p("/opt/tool")],
+        ..SandboxPolicy::default()
+    };
+    let full = vec![p("/usr/bin"), p("/opt/tool"), p("/opt/tool/bin/t")];
+    for (mode, want) in [
+        (SpawnMode::None, full.clone()),
+        (SpawnMode::Allowlist, full.clone()),
+        (SpawnMode::Any, full),
+        (
+            SpawnMode::Strict,
+            vec![p("/opt/tool"), p("/opt/tool/bin/t")],
+        ),
+    ] {
+        let pol = base(mode);
+        assert_eq!(pol.exec_grants(), want, "{mode:?}");
+        assert_eq!(
+            pol.exec_grant_files(),
+            vec![p("/opt/tool/bin/t")],
+            "{mode:?}"
+        );
+        for backend in [ExecBackend::Seatbelt, ExecBackend::Landlock] {
+            let unrestricted = pol.exec_reach(backend).unrestricted;
+            assert_eq!(unrestricted, mode == SpawnMode::Any, "{mode:?} {backend:?}");
+        }
+    }
+}
+
+/// #2911: Landlock installs `exec_grant_dirs()` as directory rules and
+/// `exec_grant_files()` as file rules, so a literal is never in the
+/// directory list — not even one whose path now resolves to a directory.
+#[cfg(unix)]
+#[test]
+fn a_literal_is_never_a_directory_exec_rule() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(tmp.path()).unwrap();
+    let target = root.join("target");
+    std::fs::create_dir_all(&target).unwrap();
+    let link = root.join("link");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let pol = SandboxPolicy {
+        spawn_allowed_paths: vec![link.clone()],
+        ..SandboxPolicy::default()
+    };
+    assert!(!pol.exec_grant_dirs().contains(&link));
+    assert_eq!(pol.exec_grant_files(), vec![link.clone()]);
+    let r = pol.exec_reach(ExecBackend::Landlock);
+    assert!(!r.dirs.contains(&link), "{r:?}");
+    assert!(
+        !pol.may_exec(Some(ExecBackend::Landlock), &link.join("inner")),
+        "a directory literal must not reach beneath itself"
+    );
+}
+
+/// #2912: a dynamic literal's ELF interpreter is granted by name in every
+/// non-`Any` mode, so a custom loader outside the read grants still starts.
+#[test]
+fn a_literal_brings_its_elf_interpreter_outside_strict_too() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(tmp.path()).unwrap();
+    let loader = root.join("custom-ld.so");
+    std::fs::write(&loader, b"").unwrap();
+    let bin = root.join("tool");
+    std::fs::write(
+        &bin,
+        crate::sandbox::policy::elf_interp::test_elf64_with_interp(&loader.to_string_lossy()),
+    )
+    .unwrap();
+    for mode in [SpawnMode::Allowlist, SpawnMode::None, SpawnMode::Strict] {
+        let pol = SandboxPolicy {
+            spawn_mode: mode,
+            spawn_allowed_paths: vec![bin.clone()],
+            ..SandboxPolicy::default()
+        };
+        let files = pol.exec_grant_files();
+        assert!(files.contains(&loader), "{mode:?}: {files:?}");
+        assert!(
+            pol.may_exec(Some(ExecBackend::Landlock), &loader),
+            "{mode:?}"
+        );
+    }
+}

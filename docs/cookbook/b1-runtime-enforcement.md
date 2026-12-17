@@ -115,8 +115,32 @@ gated at two layers:
        kernel-enforced per-binary allowlist, matching the SBPL `Strict`
        arm.
 
-     In both modes the `mur` CLI files are carved out of every exec
-     reach unless `spawn_allowed_paths` names them explicitly (#2317).
+     In both modes each `spawn_allowed_paths` literal is installed as a
+     **file** rule together with its ELF interpreter (`PT_INTERP`), so a
+     binary with a custom loader outside every read grant still starts. A
+     literal that no longer opens as a regular file when the seal is
+     applied — say it became a directory, or a symlink to one — is skipped,
+     never widened to everything beneath it. Binaries reached only through
+     a directory grant get no such help: their loader must sit under a
+     grant that carries `Execute`, or they fail to start (fail closed).
+
+     The `mur` CLI files are carved out of every exec reach unless
+     `spawn_allowed_paths` names them explicitly (#2317).
+
+     `any` emits no exec clauses on macOS. On Linux Landlock still handles
+     `Execute` in `any` mode, so a child's exec there is bounded by the
+     same grants as `allowlist`; `mur agent doctor` reports both as
+     unrestricted.
+
+     **Replaced binaries (Landlock binds inodes, Seatbelt matches paths).**
+     A Landlock rule names the file object opened when the seal was
+     applied. If an allowlisted literal is later replaced by rename-over —
+     a package manager reinstall or upgrade — the new file is a different
+     inode with no rule, so the exec is refused until the agent restarts
+     and re-seals. Seatbelt matches the path and runs the new file. The
+     Linux behaviour is fail closed and pinned by
+     `sandbox::linux::literal_exec_probe`; an in-place write keeps the
+     inode and its grant on both backends.
    - **Windows**: the Job Object only caps memory and disables child
      breakaway; there is no exec-path allowlist enforcement at the OS
      layer — `spawn_allowed_paths` is enforced at the B0 hook layer only.

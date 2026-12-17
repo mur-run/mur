@@ -83,12 +83,23 @@ pub fn apply_linux(policy: &SandboxPolicy) -> anyhow::Result<SandboxStatus> {
 
     // FS exec paths (execute + read file + read dir). Under Strict this is
     // the resolved literals and prefixes, not the system exec dirs (#2343).
+    // Directories and literals go in separately: a literal is a FILE rule
+    // and is installed only while it still opens as a regular file — one
+    // that became a directory (or a symlink to one) since the policy was
+    // built is skipped, never widened to everything beneath it (#2911).
+    let exec_access = make_bitflags!(AccessFs::{ Execute | ReadFile | ReadDir });
     created = add_exec_split_rules(
         created,
-        &policy.exec_grants(),
-        make_bitflags!(AccessFs::{ Execute | ReadFile | ReadDir }),
+        &policy.exec_grant_dirs(),
+        exec_access,
         &deny,
         "fs_exec",
+    )?;
+    created = add_file_exec_rules(
+        created,
+        &policy.exec_grant_files(),
+        make_bitflags!(AccessFs::{ Execute | ReadFile }),
+        &deny,
     )?;
 
     // Network port rules — only when the mode restricts outbound TCP. The
@@ -157,6 +168,49 @@ fn add_exec_split_rules(
             .with_context(|| format!("add {what} rules"))?;
     }
     Ok(created)
+}
+
+/// Install each allowlisted literal (and ELF interpreter) as a file rule.
+/// The type is checked on the opened `O_PATH` descriptor — the very object
+/// the rule binds — so a path swapped for a directory between policy build
+/// and here can never become a recursive grant (#2911). A literal the
+/// `mur` CLI carve-out denies is dropped rather than split: a file rule has
+/// no siblings to keep.
+#[cfg(target_os = "linux")]
+fn add_file_exec_rules(
+    mut created: landlock::RulesetCreated,
+    files: &[PathBuf],
+    access: landlock::BitFlags<AccessFs>,
+    deny: &[PathBuf],
+) -> anyhow::Result<landlock::RulesetCreated> {
+    for path in files.iter().filter(|p| !deny.contains(*p)) {
+        let Ok(fd) = landlock::PathFd::new(path) else {
+            continue;
+        };
+        if !opened_as_regular_file(&fd) {
+            tracing::warn!(
+                path = %path.display(),
+                "exec literal is no longer a regular file; not granted"
+            );
+            continue;
+        }
+        created = created
+            .add_rule(landlock::PathBeneath::new(fd, access))
+            .with_context(|| format!("add fs_exec file rule {}", path.display()))?;
+    }
+    Ok(created)
+}
+
+/// `fstat` on the `O_PATH` descriptor itself, so the answer describes the
+/// inode the rule will bind rather than whatever the path names now.
+#[cfg(target_os = "linux")]
+fn opened_as_regular_file(fd: &landlock::PathFd) -> bool {
+    use std::os::fd::AsFd;
+    fd.as_fd()
+        .try_clone_to_owned()
+        .map(std::fs::File::from)
+        .and_then(|f| f.metadata())
+        .is_ok_and(|m| m.is_file())
 }
 
 /// Install a seccomp BPF denylist for syscalls that have no legitimate use in an agent process.
@@ -239,6 +293,8 @@ pub(crate) fn partition_read_grants(
     chain.partition_read_grants(grants)
 }
 
+#[cfg(all(test, target_os = "linux"))]
+mod literal_exec_probe;
 #[cfg(all(test, target_os = "linux"))]
 mod strict_exec_probe;
 #[cfg(all(test, target_os = "linux"))]

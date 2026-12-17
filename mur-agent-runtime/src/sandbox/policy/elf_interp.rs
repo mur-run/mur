@@ -131,3 +131,5 @@ impl Reader {
 #[cfg(test)]
 #[path = "elf_interp_tests.rs"]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::elf64_with_interp as test_elf64_with_interp;

@@ -254,51 +254,63 @@ impl SandboxPolicy {
         self.exec_denies_reached_by(&self.fs_exec)
     }
 
-    /// [`Self::mur_cli_exec_denies`] for Landlock, whose read and write
-    /// rights include `Execute`: every grant source reaches.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    /// Paths Landlock grants `Execute` (+ read) on, besides `fs_read`/`fs_write`.
+    /// Paths Landlock grants `Execute` (+ read) on, besides `fs_read`/`fs_write`:
+    /// [`Self::exec_grant_dirs`] then [`Self::exec_grant_files`].
     ///
-    /// Strict (#2343) has an empty `fs_exec`, so its exec reach is exactly
-    /// what the SBPL `Strict` arm allows: the resolved literals (the seeded
-    /// shell, each allowlisted binary) plus the derived and build-lane
-    /// prefixes. Landlock has no `path-literal`; a rule on a file covers just
-    /// that file, plus each dynamic literal's ELF interpreter.
-    ///
-    /// Every other mode gets the same literals and prefixes on top of
-    /// `fs_exec` — the reach `macos::exec_permitted` grants outside `Any`
-    /// (#2904), so an `allowed_dirs` prefix is executable on both backends
-    /// without also being a read or write grant. Only Strict needs the ELF
-    /// interpreters named: elsewhere the read grants still carry `Execute`.
+    /// The vector is the same shape in every mode (#2912): Strict differs
+    /// only in that `fs_exec` is empty and read/write rules lose `Execute`
+    /// ([`Self::landlock_read_write_exec`]). `Any` gets these grants too —
+    /// Landlock still handles `Execute` there, so on Linux `Any` is bounded
+    /// by this list plus the read/write grants, not unrestricted as on macOS.
     pub(crate) fn exec_grants(&self) -> Vec<PathBuf> {
-        let mut grants = self.fs_exec.clone();
-        for p in self
-            .spawn_allowed_paths
-            .iter()
-            .chain(&self.spawn_allowed_prefixes)
-        {
-            if !grants.contains(p) {
-                grants.push(p.clone());
-            }
-        }
-        if self.spawn_mode != SpawnMode::Strict {
-            return grants;
-        }
-        // Landlock checks `Execute` on the ELF loader as well, and Strict
-        // read grants no longer carry it (see `landlock_read_write_exec`),
-        // so each allowlisted binary's own interpreter is granted by name.
-        for literal in &self.spawn_allowed_paths {
-            let Some(interp) = elf_interp::elf_interpreter(literal) else {
-                continue;
-            };
-            let canon = std::fs::canonicalize(&interp).ok();
-            for p in std::iter::once(interp).chain(canon) {
-                if !grants.contains(&p) {
-                    grants.push(p);
-                }
+        let mut grants = self.exec_grant_dirs();
+        for p in self.exec_grant_files() {
+            if !grants.contains(&p) {
+                grants.push(p);
             }
         }
         grants
+    }
+
+    /// Directory exec rules: `fs_exec` plus the allowlist prefixes — the
+    /// `subpath` reach `macos::exec_permitted` grants outside `Any` (#2904),
+    /// so an `allowed_dirs` prefix is executable on both backends without
+    /// also being a read or write grant.
+    pub(crate) fn exec_grant_dirs(&self) -> Vec<PathBuf> {
+        let mut dirs = self.fs_exec.clone();
+        for p in &self.spawn_allowed_prefixes {
+            if !dirs.contains(p) {
+                dirs.push(p.clone());
+            }
+        }
+        dirs
+    }
+
+    /// File exec rules: each allowlisted literal plus its ELF interpreter.
+    ///
+    /// Landlock checks `Execute` on the loader as well as the binary. Strict
+    /// read grants carry no `Execute`, so there the interpreter must be named;
+    /// outside Strict it is named too (#2912), so a binary with a custom
+    /// loader outside every read grant still starts. Binaries reached only
+    /// through a directory grant get no such help: their loader must sit
+    /// under a grant carrying `Execute` (the read grants, outside Strict),
+    /// and one that does not fails closed. `linux::apply_linux` installs
+    /// these as file rules only — a path that no longer opens as a regular
+    /// file is skipped, never widened to a directory (#2911).
+    pub(crate) fn exec_grant_files(&self) -> Vec<PathBuf> {
+        let mut files: Vec<PathBuf> = Vec::new();
+        for literal in &self.spawn_allowed_paths {
+            let interp = elf_interp::elf_interpreter(literal);
+            let canon = interp
+                .as_deref()
+                .and_then(|i| std::fs::canonicalize(i).ok());
+            for p in std::iter::once(literal.clone()).chain(interp).chain(canon) {
+                if !files.contains(&p) {
+                    files.push(p);
+                }
+            }
+        }
+        files
     }
 
     /// Whether Landlock's `fs_read` / `fs_write` rules may carry `Execute`.
@@ -312,6 +324,8 @@ impl SandboxPolicy {
         self.spawn_mode != SpawnMode::Strict
     }
 
+    /// [`Self::mur_cli_exec_denies`] for Landlock, whose read and write
+    /// rights include `Execute`: every grant source reaches.
     pub(crate) fn landlock_exec_denies(&self) -> Vec<PathBuf> {
         let reach: Vec<PathBuf> = [
             self.exec_grants(),
