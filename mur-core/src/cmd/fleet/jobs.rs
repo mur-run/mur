@@ -19,6 +19,11 @@ use super::store;
 /// check past this age is marked too.
 pub(crate) const RUNNING_GRACE_SECS: i64 = 6 * 60 * 60; // 6h
 
+/// Test-only: how far past `RUNNING_GRACE_SECS` a job's start is backdated so
+/// reconcile treats it as stale without racing the clock at the boundary.
+#[cfg(test)]
+pub(crate) const PAST_GRACE_MARGIN_SECS: i64 = 60;
+
 pub(crate) fn jobs_dir(mur_home: &Path, fleet: &str) -> PathBuf {
     store::state_dir(mur_home, fleet).join("jobs")
 }
@@ -612,8 +617,9 @@ mod tests {
         )
         .unwrap();
         let fresh = chrono::Utc::now().to_rfc3339();
-        let stale =
-            (chrono::Utc::now() - chrono::Duration::seconds(RUNNING_GRACE_SECS + 60)).to_rfc3339();
+        let stale = (chrono::Utc::now()
+            - chrono::Duration::seconds(RUNNING_GRACE_SECS + PAST_GRACE_MARGIN_SECS))
+        .to_rfc3339();
         for (id, started) in [("fresh", &fresh), ("stale", &stale)] {
             let mut j = running_job(id, started);
             j.run_id = None;
