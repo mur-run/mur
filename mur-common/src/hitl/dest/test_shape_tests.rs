@@ -159,6 +159,10 @@ fn accepted_expanded_cases() -> Vec<Case> {
 /// Soundness only: how many lines each template accepts is
 /// `every_expanded_template_accepts_its_proved_shapes`.
 #[test]
+#[cfg_attr(
+    mur_no_bash,
+    ignore = "no usable bash on PATH; see hitl/dest/bash_gate.rs"
+)]
 fn every_accepted_expanded_test_is_the_argument_count_bash_runs() {
     use std::process::Command;
     if !bash_or_skip("the expanded-head differential") {

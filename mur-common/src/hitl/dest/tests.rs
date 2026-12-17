@@ -526,6 +526,10 @@ const DIFF_HOSTILE_OUTPUT: &[&str] = &["a -o -v *", "", "-v", "! = (", "a[$(echo
 /// agree. A form the classifier cannot prove is one argument must not be in
 /// the accepted set at all.
 #[test]
+#[cfg_attr(
+    mur_no_bash,
+    ignore = "no usable bash on PATH; see hitl/dest/bash_gate.rs"
+)]
 fn every_accepted_test_shape_is_the_argument_count_bash_runs() {
     use std::process::Command;
     // When bash is unusable: fail where a run requires it, else skip.
@@ -627,6 +631,10 @@ const ARITH_SAFE: &[&str] = &[
 /// on an array element is required to fire, so the refusal is observed to
 /// be load-bearing there rather than inferred.
 #[test]
+#[cfg_attr(
+    mur_no_bash,
+    ignore = "no usable bash on PATH; see hitl/dest/bash_gate.rs"
+)]
 fn opaque_arithmetic_reads_run_code_in_real_bash() {
     use std::process::Command;
     if !bash_or_skip("the arithmetic differential") {

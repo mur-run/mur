@@ -99,6 +99,10 @@ fn side_effect(dir: &std::path::Path, cmd: &str) -> Effect {
 }
 
 #[test]
+#[cfg_attr(
+    mur_no_bash,
+    ignore = "no usable bash on PATH; see hitl/dest/bash_gate.rs"
+)]
 fn accepted_printf_formats_have_no_side_effect_in_real_bash() {
     if !bash_or_skip("the printf differential") {
         return;
@@ -157,6 +161,10 @@ fn printf_words_the_shell_rewrites_are_not_reads() {
 /// The glob attack is real: in a directory holding a file named `%n`,
 /// `printf * x` assigns `x`.
 #[test]
+#[cfg_attr(
+    mur_no_bash,
+    ignore = "no usable bash on PATH; see hitl/dest/bash_gate.rs"
+)]
 fn bare_glob_format_assigns_in_real_bash() {
     if !bash_or_skip("`bare_glob_format_assigns_in_real_bash`") {
         return;
@@ -192,6 +200,10 @@ fn printf_format_from_tilde_or_loop_glob_is_not_a_read() {
 /// Both round-5 attacks really assign in bash, and `${x:=v}` assigns when
 /// `x` starts unset (the earlier fixture pre-set it, so `:=` never fired).
 #[test]
+#[cfg_attr(
+    mur_no_bash,
+    ignore = "no usable bash on PATH; see hitl/dest/bash_gate.rs"
+)]
 fn tilde_loop_and_unset_default_assign_in_real_bash() {
     if !bash_or_skip("`tilde_loop_and_unset_default_assign_in_real_bash`") {
         return;
@@ -262,6 +274,10 @@ fn printf_format_from_a_tilde_in_a_binding_is_not_a_read() {
 /// The round-6 attack really assigns in bash, and quoting the tilde really
 /// disarms it. Only forms every bash version agrees on are asserted here.
 #[test]
+#[cfg_attr(
+    mur_no_bash,
+    ignore = "no usable bash on PATH; see hitl/dest/bash_gate.rs"
+)]
 fn tilde_in_an_assignment_assigns_in_real_bash() {
     if !bash_or_skip("`tilde_in_an_assignment_assigns_in_real_bash`") {
         return;

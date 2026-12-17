@@ -2,6 +2,7 @@ use std::process::Command;
 
 fn main() {
     emit_git_rerun_paths();
+    emit_bash_skip_cfg();
     let sha =
         git_output(&["rev-parse", "--short=12", "HEAD"]).unwrap_or_else(|| "unknown".to_string());
     println!("cargo:rustc-env=MUR_GIT_SHA={sha}");
@@ -56,6 +57,48 @@ fn emit_git_rerun_paths() {
     for path in tracked.iter().filter(|p| p.exists()) {
         println!("cargo:rerun-if-changed={}", path.display());
     }
+}
+
+/// Env var that makes a missing bash fail the hitl::dest bash differentials.
+/// Mirrors `REQUIRE_BASH_ENV` in `src/hitl/dest/bash_gate.rs`; a build script
+/// cannot import from the crate it builds.
+const REQUIRE_BASH_ENV: &str = "MUR_TEST_REQUIRE_BASH";
+/// cfg set when those differentials cannot run and are allowed to skip.
+const NO_BASH_CFG: &str = "mur_no_bash";
+
+/// Emit `cfg(mur_no_bash)` when no usable bash is on PATH and this build is
+/// allowed to skip the hitl::dest bash differentials. The tests carry
+/// `#[cfg_attr(mur_no_bash, ignore)]`, so libtest and nextest report them as
+/// ignored instead of passed — a skip is visible in the test summary.
+///
+/// Never emitted where bash is required (same rule as `bash_gate.rs`:
+/// non-Windows target with `CI` or `MUR_TEST_REQUIRE_BASH=1`), so there the
+/// tests still run and the runtime gate fails them. Not probed when cross
+/// compiling: the host's bash says nothing about the target's. PATH is
+/// deliberately not a rerun trigger (it would rebuild mur-common whenever
+/// PATH differs); after installing bash, `cargo clean -p mur-common` re-probes.
+/// The runtime gate in `bash_gate.rs` stays the backstop for a stale probe.
+fn emit_bash_skip_cfg() {
+    println!("cargo:rustc-check-cfg=cfg({NO_BASH_CFG})");
+    println!("cargo:rerun-if-env-changed=CI");
+    println!("cargo:rerun-if-env-changed={REQUIRE_BASH_ENV}");
+    let windows = std::env::var("CARGO_CFG_WINDOWS").is_ok();
+    let required = !windows
+        && (std::env::var_os("CI").is_some()
+            || std::env::var(REQUIRE_BASH_ENV).is_ok_and(|v| v == "1"));
+    let cross = std::env::var("HOST").ok() != std::env::var("TARGET").ok();
+    if required || cross || bash_usable() {
+        return;
+    }
+    println!("cargo:rustc-cfg={NO_BASH_CFG}");
+}
+
+/// Same probe as `bash_usable()` in `src/hitl/dest/bash_gate.rs`.
+fn bash_usable() -> bool {
+    Command::new("bash")
+        .args(["-c", "echo ok"])
+        .output()
+        .is_ok_and(|o| o.status.success() && o.stdout.trim_ascii() == b"ok")
 }
 
 fn git_output(args: &[&str]) -> Option<String> {
