@@ -87,7 +87,30 @@ fn allowlist_mode_keeps_system_exec_dirs() {
     let policy = policy_for(SpawnMode::Allowlist, &[]);
     assert!(policy.fs_exec.contains(&PathBuf::from("/usr/bin")));
     assert!(exec_permitted(&policy, Path::new("/usr/bin/git")));
-    assert_eq!(policy.exec_grants(), policy.fs_exec);
+    assert!(
+        policy
+            .fs_exec
+            .iter()
+            .all(|d| policy.exec_grants().contains(d))
+    );
+}
+
+/// #2904: outside Strict, Landlock must reach every prefix and literal that
+/// `exec_permitted` (the SBPL `process-exec*` mirror) does — a bare
+/// `allowed_dirs` prefix is executable on both backends, not only on macOS.
+#[test]
+fn allowlist_landlock_exec_grants_match_seatbelt_reach() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("tools");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut policy = policy_for(SpawnMode::Allowlist, &[]);
+    policy.spawn_allowed_prefixes.push(dir.clone());
+    assert!(exec_permitted(&policy, &dir.join("bin")));
+    let grants = policy.exec_grants();
+    assert!(grants.contains(&dir), "{grants:?}");
+    for p in &policy.spawn_allowed_paths {
+        assert!(grants.contains(p), "literal {p:?} missing: {grants:?}");
+    }
 }
 
 /// PR #2347 review: Landlock rights are additive, so under strict the read
