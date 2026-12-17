@@ -200,10 +200,31 @@ pub fn classify(tool_name: &str, tool_input: Option<&Value>) -> RiskTier {
 /// [`classify`] plus, for `bash`, the rule that set the tier (#2362) — what
 /// the ceiling record names so a prompt can be explained afterwards without
 /// the full command. `None` when no deny-list rule fired.
+///
+/// R2e: a `bash` line that may open a raw socket is at least
+/// `NetworkEgress`, whatever the parsers proved, a proved read included.
+/// A higher tier keeps its own trigger.
 pub fn classify_with_trigger(
     tool_name: &str,
     tool_input: Option<&Value>,
 ) -> (RiskTier, Option<String>) {
+    let (tier, trigger) = classify_unfloored(tool_name, tool_input);
+    let socket = tool_name == "bash"
+        && tool_input
+            .and_then(|v| v.get("command"))
+            .and_then(Value::as_str)
+            .is_some_and(socket_floor::opens_raw_socket);
+    if socket && tier < RiskTier::NetworkEgress {
+        return (
+            RiskTier::NetworkEgress,
+            Some(socket_floor::TRIGGER.to_string()),
+        );
+    }
+    (tier, trigger)
+}
+
+/// Today's [`classify_with_trigger`], before the socket floor.
+fn classify_unfloored(tool_name: &str, tool_input: Option<&Value>) -> (RiskTier, Option<String>) {
     if is_spend_tool(tool_name) {
         return (RiskTier::Spend, Some(leaf(tool_name).to_string()));
     }
@@ -379,8 +400,6 @@ fn git_sub_in(cmd: &str, subs: &[&str]) -> Option<String> {
 
 mod dotted;
 mod self_chmod;
-// Wired into `classify_with_trigger` by Task 3, which removes this allow.
-#[allow(dead_code)]
 mod socket_floor;
 
 #[cfg(test)]

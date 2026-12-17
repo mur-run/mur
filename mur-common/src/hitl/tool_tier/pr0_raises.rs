@@ -37,7 +37,7 @@ const fn row(cmd: &'static str, rule: Rule, today: RiskTier, after: RiskTier) ->
 
 /// The rules already in the code. Each raise task adds its own, in the same
 /// commit as the rule.
-const LANDED: &[Rule] = &[];
+const LANDED: &[Rule] = &[Rule::Socket];
 
 fn expected(r: &Row) -> RiskTier {
     if LANDED.contains(&r.rule) {
