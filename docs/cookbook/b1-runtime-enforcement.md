@@ -67,8 +67,8 @@ Process spawning (the `bash` tool, MCP server children, any `exec`) is
 gated at two layers:
 
 1. **Hook coarse gate (B0)** — `B0SafetyHook`'s bash pre-tool-use check
-   (`hooks/b0.rs`) does a coarse allow/deny pass before the OS ever sees
-   the exec: it blocks obviously-dangerous command strings and, when
+   (`mur-agent-runtime/src/hooks/b0.rs`) does a coarse allow/deny pass
+   before the OS ever sees the exec: it blocks obviously-dangerous command strings and, when
    `spawn_mode: allowlist` is set, rejects tool calls that name a binary
    outside `spawn_allowed_paths` up front. This is advisory only — an LLM
    that shells out via an unanticipated code path bypasses it.
