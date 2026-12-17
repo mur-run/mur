@@ -13,8 +13,10 @@ fn git(dir: &Path, args: &[&str]) -> bool {
         .is_ok_and(|o| o.status.success())
 }
 
-/// Strict, because there `allowed_dirs` is the only exec rule on both
-/// backends; under Allowlist the system exec dirs and read grants also reach.
+/// Strict, because there `allowed_dirs` is the only directory-wide exec rule
+/// on both backends (the other Strict grants are named files: literals, the
+/// shell, ELF interpreters); under Allowlist the system exec dirs and read
+/// grants also reach.
 fn policy_granting(dir: &Path, home: &Path) -> SandboxPolicy {
     let mut ent = AgentProfile::default_for_tests().entitlements;
     ent.processes.spawn.mode = SpawnMode::Strict;

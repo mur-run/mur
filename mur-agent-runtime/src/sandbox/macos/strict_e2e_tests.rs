@@ -87,29 +87,42 @@ fn allowlist_mode_keeps_system_exec_dirs() {
     let policy = policy_for(SpawnMode::Allowlist, &[]);
     assert!(policy.fs_exec.contains(&PathBuf::from("/usr/bin")));
     assert!(exec_permitted(&policy, Path::new("/usr/bin/git")));
+    let grants = policy.exec_grants();
     assert!(
-        policy
-            .fs_exec
-            .iter()
-            .all(|d| policy.exec_grants().contains(d))
+        policy.fs_exec.iter().all(|d| grants.contains(d)),
+        "{grants:?}"
     );
 }
 
-/// #2904: outside Strict, Landlock must reach every prefix and literal that
-/// `exec_permitted` (the SBPL `process-exec*` mirror) does — a bare
-/// `allowed_dirs` prefix is executable on both backends, not only on macOS.
+/// #2904: outside Strict, Landlock must reach exactly what `exec_permitted`
+/// (the SBPL `process-exec*` mirror) does for the allowlist entries — a bare
+/// `allowed_dirs` prefix and a literal file are executable, a sibling of the
+/// literal is not, on both backends.
 #[test]
 fn allowlist_landlock_exec_grants_match_seatbelt_reach() {
     let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path().join("tools");
-    std::fs::create_dir_all(&dir).unwrap();
+    let root = std::fs::canonicalize(tmp.path()).unwrap();
+    let prefix = root.join("tools");
+    let lit_dir = root.join("lit");
+    std::fs::create_dir_all(&prefix).unwrap();
+    std::fs::create_dir_all(&lit_dir).unwrap();
+    let literal = lit_dir.join("granted");
+    let sibling = lit_dir.join("sibling");
+    for f in [&literal, &sibling] {
+        std::fs::write(f, b"#!/bin/sh\n").unwrap();
+    }
     let mut policy = policy_for(SpawnMode::Allowlist, &[]);
-    policy.spawn_allowed_prefixes.push(dir.clone());
-    assert!(exec_permitted(&policy, &dir.join("bin")));
+    policy.spawn_allowed_prefixes.push(prefix.clone());
+    policy.spawn_allowed_paths.push(literal.clone());
     let grants = policy.exec_grants();
-    assert!(grants.contains(&dir), "{grants:?}");
-    for p in &policy.spawn_allowed_paths {
-        assert!(grants.contains(p), "literal {p:?} missing: {grants:?}");
+    let landlock = |p: &Path| grants.iter().any(|g| p.starts_with(g));
+    for (path, want) in [
+        (prefix.join("bin"), true),
+        (literal.clone(), true),
+        (sibling.clone(), false),
+    ] {
+        assert_eq!(exec_permitted(&policy, &path), want, "seatbelt {path:?}");
+        assert_eq!(landlock(&path), want, "landlock {path:?}: {grants:?}");
     }
 }
 

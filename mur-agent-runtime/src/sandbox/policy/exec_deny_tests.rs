@@ -249,3 +249,68 @@ fn read_and_write_grants_reach_the_cli_on_landlock() {
     assert!(deny.contains(&deep.join("mur")), "{deny:?}");
     assert_no_exec_grant_reaches(&split_exec_grants(&fs_read, &deny), &deny);
 }
+
+/// #2904 review: non-Strict `exec_grants()` now carries the allowlist
+/// prefixes and literals, so the #2317 carve must reach through them — the
+/// CLI under an allowlisted prefix loses `Execute`, its siblings keep it.
+#[test]
+fn an_allowlisted_prefix_holding_the_cli_is_carved_on_landlock() {
+    let (_tmp, bin) = bin_dir();
+    let policy = crate::sandbox::policy::SandboxPolicy {
+        spawn_mode: SpawnMode::Allowlist,
+        spawn_allowed_prefixes: vec![bin.clone()],
+        ..Default::default()
+    };
+    let grants = policy.exec_grants();
+    assert!(grants.contains(&bin), "{grants:?}");
+    let deny = policy.landlock_exec_denies();
+    assert!(deny.contains(&bin.join("mur")), "{deny:?}");
+    #[cfg(unix)]
+    assert!(deny.contains(&bin.join("murmur")), "{deny:?}");
+
+    let split = split_exec_grants(&grants, &deny);
+    assert_no_exec_grant_reaches(&split, &deny);
+    assert!(split.exec_only.contains(&bin.join("jq")), "{split:?}");
+}
+
+/// A literal is a file rule, never its directory: allowlisting `jq` must not
+/// hand `Execute` to the CLI sitting next to it.
+#[test]
+fn an_allowlisted_literal_does_not_widen_to_its_directory() {
+    let (_tmp, bin) = bin_dir();
+    let policy = crate::sandbox::policy::SandboxPolicy {
+        spawn_mode: SpawnMode::Allowlist,
+        spawn_allowed_paths: vec![bin.join("jq")],
+        ..Default::default()
+    };
+    let grants = policy.exec_grants();
+    assert!(grants.contains(&bin.join("jq")), "{grants:?}");
+    for g in &grants {
+        assert!(
+            !bin.join("mur").starts_with(g),
+            "{g:?} reaches the sibling CLI: {grants:?}"
+        );
+    }
+}
+
+/// An explicit literal naming the CLI is consent (see
+/// `an_explicit_allowlist_entry_is_not_denied`), even when an allowlisted
+/// prefix also covers it.
+#[test]
+fn a_literal_naming_the_cli_survives_an_overlapping_prefix() {
+    let (_tmp, bin) = bin_dir();
+    let policy = crate::sandbox::policy::SandboxPolicy {
+        spawn_mode: SpawnMode::Allowlist,
+        spawn_allowed_paths: vec![bin.join("mur")],
+        spawn_allowed_prefixes: vec![bin.clone()],
+        ..Default::default()
+    };
+    let deny = policy.landlock_exec_denies();
+    assert!(!deny.contains(&bin.join("mur")), "{deny:?}");
+    let split = split_exec_grants(&policy.exec_grants(), &deny);
+    let reaches = |p: &Path| {
+        split.clean.iter().any(|g| p.starts_with(g)) || split.exec_only.contains(&p.to_path_buf())
+    };
+    assert!(reaches(&bin.join("mur")), "{split:?}");
+    assert!(reaches(&bin.join("jq")), "{split:?}");
+}
