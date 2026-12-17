@@ -266,3 +266,36 @@ fn a_writable_literal_keeps_its_rule_but_names_no_interpreter() {
         assert_eq!(report_exec_files(lits, not_writable, any), installed);
     }
 }
+
+/// #2921: a literal is held to the same protected-path test as an
+/// interpreter — its rule carries `ReadFile`. One written under `keys/`,
+/// and one outside it whose symlink resolves into `keys/`, are both
+/// refused by the install, and the report agrees.
+#[cfg(unix)]
+#[test]
+fn a_literal_in_a_protected_path_is_refused_under_any_alias() {
+    let (_t, root) = root();
+    let keys = root.join("keys");
+    std::fs::create_dir(&keys).unwrap();
+    let (inside, _) = elf_with_loader(&keys, "tool", "ld.so");
+    let via = root.join("tool-link");
+    std::os::unix::fs::symlink(&inside, &via).unwrap();
+    let (good, _) = elf_with_loader(&root, "good", "good-ld.so");
+    let outside = |p: &Path| !p.starts_with(&keys);
+    for lit in [&inside, &via] {
+        let lits = std::slice::from_ref(lit);
+        let installed = paths(&open_exec_files(lits, &[], trusted, outside));
+        assert!(
+            installed.is_empty(),
+            "{} installed: {installed:?}",
+            lit.display()
+        );
+        assert!(
+            report_exec_files(lits, trusted, outside).is_empty(),
+            "{}",
+            lit.display()
+        );
+    }
+    let lits = std::slice::from_ref(&good);
+    assert!(paths(&open_exec_files(lits, &[], trusted, outside)).contains(&good));
+}
