@@ -95,8 +95,13 @@ fn concurrent_spills_of_one_step_never_interleave() {
     let b = "b".repeat(DEP_OUTPUT_EXCERPT_MAX_CHARS * 4);
     std::thread::scope(|sc| {
         for _ in 0..8 {
-            sc.spawn(|| dep_output_excerpt("plan", &a, Some(&spill)));
-            sc.spawn(|| dep_output_excerpt("plan", &b, Some(&spill)));
+            for text in [&a, &b] {
+                let spill = &spill;
+                sc.spawn(move || {
+                    let e = dep_output_excerpt("plan", text, Some(spill));
+                    assert!(e.contains("full output: "), "a writer failed: {e}");
+                });
+            }
         }
     });
     let got = std::fs::read_to_string(dir.path().join("dep-outputs/plan.md")).unwrap();
