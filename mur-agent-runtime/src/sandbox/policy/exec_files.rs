@@ -15,13 +15,21 @@
 //! `interp_ok` accepts both its written path and the path of the object
 //! actually opened (the policy refuses the read-protected credential paths,
 //! so neither a doctored header nor a swap after the check can turn into a
-//! read grant on a key), and — when the opened file has more than one name —
-//! it is not, by device and inode, any file under the protected roots. A
-//! Landlock rule binds the inode, so a hard link to a key outside the
-//! protected paths would otherwise pass every path check. `Execute` alone is
-//! no way out: the kernel opens an ELF interpreter `O_RDONLY | __FMODE_EXEC`
-//! (`fs/exec.c` `do_open_execat`), and Landlock asks `ReadFile` for that open
-//! (`security/landlock/fs.c` `get_required_file_open_access`).
+//! read grant on a key). `Execute` alone is no way out: the kernel opens an
+//! ELF interpreter `O_RDONLY | __FMODE_EXEC` (`fs/exec.c` `do_open_execat`),
+//! and Landlock asks `ReadFile` for that open (`security/landlock/fs.c`
+//! `get_required_file_open_access`).
+//!
+//! The guarantee is by path, like every other read rule in the sandbox. A
+//! key with a second name outside the protected paths would pass — and would
+//! pass a plain `fs_read` grant on that directory just the same. No inode
+//! scan of the protected roots is done (#2915 round 4): a sandboxed agent
+//! cannot make such a name, because the roots are neither readable nor
+//! writable to it and Landlock (ABI ≥ 2, `Refer`) refuses a `link` or
+//! `rename` that would give a file more access at its new name —
+//! `linux::credential_link_probe` proves it on a real kernel. Only a process
+//! outside the sandbox under the same uid can, and it can already read the
+//! key. A scan would also race any change to the roots and grow with them.
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -47,10 +55,7 @@ pub(crate) struct ExecFile {
 /// accept both the path as written and the path of the object actually
 /// opened ([`opened_path`]); when the opened path cannot be read the
 /// interpreter is refused. Judging the opened object is what closes the
-/// window between checking a path and binding whatever it then names. An
-/// interpreter whose link count is above one must also not share an identity
-/// with any file under `protected` ([`ProtectedIds`]); when that cannot be
-/// established it is refused.
+/// window between checking a path and binding whatever it then names.
 ///
 /// Rules are deduplicated by file identity, but every literal has its own
 /// `PT_INTERP` read even when the same file was already admitted as another
@@ -60,9 +65,7 @@ pub(crate) fn open_exec_files(
     literals: &[PathBuf],
     deny: &[PathBuf],
     interp_ok: impl Fn(&Path) -> bool,
-    protected: &[PathBuf],
 ) -> Vec<ExecFile> {
-    let mut protected = ProtectedIds::new(protected);
     let deny_ids: Vec<FileId> = deny.iter().filter_map(|d| FileId::of_path(d)).collect();
     let mut out: Vec<ExecFile> = Vec::new();
     let mut granted: Vec<FileId> = Vec::new();
@@ -108,10 +111,6 @@ pub(crate) fn open_exec_files(
             let Some(iid) = FileId::of_file(&f, &interp) else {
                 continue;
             };
-            if protected.holds(&f, &iid) {
-                tracing::warn!(path = %interp.display(), "ELF interpreter is, or may be, a protected file under another name; not granted");
-                continue;
-            }
             if !denied(&interp, &iid) {
                 admit(&interp, f, iid, &mut out);
             }
@@ -172,14 +171,17 @@ fn opened_path(_f: &File) -> Option<PathBuf> {
 /// The paths [`open_exec_files`] would grant, as `exec_reach` reports them:
 /// every literal as configured (the report predicts the configured reach;
 /// the kernel install re-checks each one), and each interpreter — as written
-/// and canonical — in literal order, only when read from a literal that opens as a regular
-/// file and accepted by `interp_ok`.
+/// and canonical — in literal order.
+///
+/// Interpreters are decided by [`open_exec_files`] itself, so report and
+/// install cannot disagree on one. The single difference is `deny`: this is
+/// the reach *before* the `mur` CLI denies, because
+/// `SandboxPolicy::landlock_exec_denies` is computed from it; a denied file
+/// is reported there, and the install drops it.
 pub(crate) fn report_exec_files(
     literals: &[PathBuf],
     interp_ok: impl Fn(&Path) -> bool,
-    protected: &[PathBuf],
 ) -> Vec<PathBuf> {
-    let mut protected = ProtectedIds::new(protected);
     let mut out: Vec<PathBuf> = Vec::new();
     let mut push = |p: PathBuf| {
         if !out.contains(&p) {
@@ -188,17 +190,10 @@ pub(crate) fn report_exec_files(
     };
     for literal in literals {
         push(literal.clone());
-        let Some(mut f) = open_regular(literal) else {
-            continue;
-        };
-        for i in interpreter_paths(&mut f).into_iter().filter(|i| {
-            interp_ok(i)
-                && open_regular(i).is_some_and(|f| {
-                    FileId::of_file(&f, i).is_some_and(|id| !protected.holds(&f, &id))
-                })
-        }) {
-            let canon = std::fs::canonicalize(&i).ok();
-            push(i);
+        let opened = open_exec_files(std::slice::from_ref(literal), &[], &interp_ok);
+        for f in opened.into_iter().skip(1) {
+            let canon = std::fs::canonicalize(&f.path).ok();
+            push(f.path);
             if let Some(c) = canon {
                 push(c);
             }
@@ -276,71 +271,6 @@ impl FileId {
     fn of_path(p: &Path) -> Option<Self> {
         Some(Self(std::fs::canonicalize(p).ok()?))
     }
-}
-
-/// The identities of every file under the protected roots, collected on
-/// first need. Only an interpreter with more than one name needs it: a file
-/// with a single link has no name but the opened path `interp_ok` already
-/// judged. A root that is missing holds nothing; one that cannot be read in
-/// full makes the set unknown, and an unknown set refuses every multiply
-/// linked interpreter. Symlinks inside a root are not followed — the rule
-/// would bind their target, which is judged on its own path.
-struct ProtectedIds<'a> {
-    roots: &'a [PathBuf],
-    ids: Option<Option<Vec<FileId>>>,
-}
-
-impl<'a> ProtectedIds<'a> {
-    fn new(roots: &'a [PathBuf]) -> Self {
-        Self { roots, ids: None }
-    }
-
-    /// Whether the opened `f` is, or cannot be shown not to be, protected.
-    fn holds(&mut self, f: &File, id: &FileId) -> bool {
-        if !has_other_names(f) {
-            return false;
-        }
-        let roots = self.roots;
-        match self.ids.get_or_insert_with(|| collect_ids(roots)) {
-            Some(ids) => ids.contains(id),
-            None => true,
-        }
-    }
-}
-
-#[cfg(unix)]
-fn has_other_names(f: &File) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    f.metadata().map_or(true, |m| m.nlink() > 1)
-}
-
-/// Off Unix a `FileId` is the canonical path, which `interp_ok` judged.
-#[cfg(not(unix))]
-fn has_other_names(_f: &File) -> bool {
-    false
-}
-
-fn collect_ids(roots: &[PathBuf]) -> Option<Vec<FileId>> {
-    let mut ids = Vec::new();
-    let mut stack: Vec<PathBuf> = Vec::new();
-    for root in roots {
-        match std::fs::symlink_metadata(root) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => return None,
-            Ok(_) => stack.push(root.clone()),
-        }
-    }
-    while let Some(p) = stack.pop() {
-        let m = std::fs::symlink_metadata(&p).ok()?;
-        if m.is_dir() {
-            for e in std::fs::read_dir(&p).ok()? {
-                stack.push(e.ok()?.path());
-            }
-        } else if m.is_file() {
-            ids.push(FileId::of_path(&p)?);
-        }
-    }
-    Some(ids)
 }
 
 #[cfg(test)]

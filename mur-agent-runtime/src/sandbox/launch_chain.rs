@@ -603,7 +603,7 @@ impl LaunchChain {
     /// No after-seal gap any more: `keys/` is a fixed subtree in
     /// `credential_paths()`, so a private key created after the policy sealed
     /// is inside it by construction. That is what the move bought.
-    pub(crate) fn read_protected_paths(&self) -> Vec<PathBuf> {
+    fn read_protected_paths(&self) -> Vec<PathBuf> {
         // The credential paths: `keys/` is one of them, so every agent's
         // private key is covered as a subtree with no enumeration and no
         // after-seal gap (#850 option (c) step 3). Plus the CCR stores this

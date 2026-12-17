@@ -183,12 +183,10 @@ fn add_file_exec_rules(
     access: landlock::BitFlags<AccessFs>,
     deny: &[PathBuf],
 ) -> anyhow::Result<landlock::RulesetCreated> {
-    let files = super::policy::exec_files::open_exec_files(
-        &policy.spawn_allowed_paths,
-        deny,
-        |p| policy.interp_grantable(p),
-        &policy.interp_protected_roots(),
-    );
+    let files =
+        super::policy::exec_files::open_exec_files(&policy.spawn_allowed_paths, deny, |p| {
+            policy.interp_grantable(p)
+        });
     for f in files {
         created = created
             .add_rule(landlock::PathBeneath::new(f.file, access))
@@ -277,6 +275,8 @@ pub(crate) fn partition_read_grants(
     chain.partition_read_grants(grants)
 }
 
+#[cfg(all(test, target_os = "linux"))]
+mod credential_link_probe;
 #[cfg(all(test, target_os = "linux"))]
 mod literal_exec_probe;
 #[cfg(all(test, target_os = "linux"))]
