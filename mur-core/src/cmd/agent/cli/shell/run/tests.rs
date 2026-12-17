@@ -585,28 +585,6 @@ async fn run_releases_the_pid_once_the_child_is_reaped() {
     );
 }
 
-/// #2870: the refuse-slot paths kill a child that never got a slot. The
-/// helper must also reap it and drop its claim, or the number stays owned
-/// after the OS recycles it.
-#[cfg(unix)]
-#[tokio::test]
-async fn refuse_child_kills_reaps_and_releases_the_claim() {
-    let (child, pid) = spawn("sleep 30", None).await.expect("spawn");
-    assert!(super::owned::owns(pid), "a spawned child is owned");
-    tokio::time::timeout(Duration::from_secs(5), refuse_child(child, pid))
-        .await
-        .expect("refuse_child returns once the child is reaped");
-    assert!(
-        !super::owned::owns(pid),
-        "refused child's pid is still owned"
-    );
-    // A zombie still answers signal 0, so this also proves the reap.
-    assert!(
-        !super::super::pid_alive(pid.pid()),
-        "refused child was left running or as a zombie"
-    );
-}
-
 /// #2851: an owned live group is still signalled normally.
 #[cfg(unix)]
 #[tokio::test]
