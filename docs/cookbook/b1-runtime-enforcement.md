@@ -11,7 +11,7 @@ entitlements are blocked by the operating system, not just logged.
 
 | Platform | Mechanism | What it enforces |
 |---|---|---|
-| Linux 5.13+ | Landlock ABI v1–v4 | FS read/write + TCP port allowlist |
+| Linux 5.13+ | Landlock ABI v1–v4 | FS read/write/exec + TCP port allowlist |
 | Linux (all) | seccomp BPF | `ptrace`, `mount`, `kexec_load`, `bpf`, `unshare` denied |
 | macOS | SBPL `sandbox_init` | FS write deny + network host allowlist |
 | Windows | Job Object | memory cap + child breakaway disabled |
@@ -97,15 +97,28 @@ gated at two layers:
      mur agent perm set-mode <agent> processes.spawn strict
      ```
    - **Linux**: seccomp BPF denies dangerous syscalls (`ptrace`,
-     `mount`, `kexec_load`, `bpf`, `unshare`) but does **not** currently
-     enforce a per-binary exec allowlist — `spawn_allowed_paths` is
-     applied at the B0 hook layer only. A hijacked LLM that reaches
-     `exec` through a path the hook doesn't intercept is not blocked by
-     the kernel on Linux today. Landlock's `LANDLOCK_ACCESS_FS_EXECUTE`
-     (ABI v3+) is the intended v3 mechanism; not wired up yet.
+     `mount`, `kexec_load`, `bpf`, `unshare`), and Landlock enforces
+     `Execute` on every rule it installs. What that bounds depends on the
+     spawn mode:
+     - `allowlist`: Landlock read and write grants carry `Execute`, so a
+       child may exec anything under `fs_read`, `fs_write`, or the system
+       exec dirs (`/usr/bin`, `/usr/local/bin`, `/bin`, `~/.local/bin`).
+       That is a directory bound, not a per-binary allowlist:
+       `spawn_allowed_paths`/`spawn_allowed_prefixes` are applied at the
+       B0 hook layer only, and a prefix that is not also readable or
+       writable is **not** executable — unlike macOS, which execs from
+       those prefixes in this mode (tracked in #2904).
+     - `strict`: read and write grants carry no `Execute`. The only exec
+       rules are the resolved `spawn_allowed_paths` literals (each with
+       its ELF interpreter) and `spawn_allowed_prefixes` — a
+       kernel-enforced per-binary allowlist, matching the SBPL `Strict`
+       arm.
+
+     In both modes the `mur` CLI files are carved out of every exec
+     reach unless `spawn_allowed_paths` names them explicitly (#2317).
    - **Windows**: the Job Object only caps memory and disables child
      breakaway; there is no exec-path allowlist enforcement at the OS
-     layer. Same residual gap as Linux — hook-layer only.
+     layer — `spawn_allowed_paths` is enforced at the B0 hook layer only.
 
 See `mur-agent-runtime/tests/b1_spawn_allowlist_enforce.rs` for the
 macOS `sandbox-exec` end-to-end proof (gated behind `MUR_TEST_SANDBOX=1`)
@@ -130,12 +143,13 @@ allowlist as the parent.
   rules only (no hostname filtering at kernel level until netns sidecar).
 - **Nested sandboxes**: macOS rejects a second `sandbox_init` call.
   If the agent binary was already sandbox-exec'd, B1 SBPL is skipped.
-- **Process-spawn exec allowlist**: kernel-enforced today on macOS only
-  (SBPL `process-exec` deny + `spawn_allowed_paths`/system-path exemption
-  in `allowlist` mode, or the fully-fenced `strict` mode — see
-  "Process-spawn enforcement" above). Linux and Windows enforce
-  `spawn_allowed_paths` at the B0 hook layer only — no kernel-level
-  per-binary exec allowlist yet.
+- **Process-spawn exec allowlist**: kernel-enforced on macOS in both
+  `allowlist` and `strict` mode (SBPL `process-exec` deny plus the
+  allowlist), and on Linux in `strict` mode only (Landlock `Execute`).
+  Linux `allowlist` mode bounds exec by directory (readable, writable,
+  and system exec dirs) and applies the per-binary allowlist at the B0
+  hook layer — see "Process-spawn enforcement" above. Windows enforces
+  `spawn_allowed_paths` at the B0 hook layer only.
 
 ## See also
 
