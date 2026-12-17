@@ -783,6 +783,8 @@ fn heredoc_for(word: &str, docs: &[Heredoc]) -> Option<Option<String>> {
 #[cfg(test)]
 mod bash_gate;
 #[cfg(test)]
+mod ifs_binding_tests;
+#[cfg(test)]
 mod printf_tests;
 #[cfg(test)]
 mod test_shape_tests;

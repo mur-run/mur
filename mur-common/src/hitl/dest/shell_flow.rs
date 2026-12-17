@@ -153,6 +153,30 @@ fn binding(seg: &[Word]) -> Option<(String, Vec<String>)> {
     (is_name(k, true) && visible_value(v)).then(|| (k.to_string(), vec![v.to_string()]))
 }
 
+/// Does `w` hold a `${NAME=…}` / `${NAME:=…}` expansion?
+///
+/// That form ASSIGNS `NAME` when it is unset (or, with `:`, empty), from
+/// inside any word, quoted or not: `echo "${IFS:=s}"` rebinds `IFS` and
+/// nothing in [`binding`] sees it. The tracker models every binding it
+/// trusts, so a word that can bind behind its back refuses the line.
+/// Over-reports on purpose (`${a[i=1]}`, a quoted literal); a false hit only
+/// refuses.
+fn assigns_by_default(w: &str) -> bool {
+    let mut rest = w;
+    while let Some(at) = rest.find("${") {
+        rest = &rest[at + 2..];
+        let s = rest.trim_start_matches(['!', '#']);
+        let end = s
+            .find(|c: char| !(c == '_' || c.is_ascii_alphanumeric()))
+            .unwrap_or(s.len());
+        let op = &s[end..];
+        if end > 0 && (op.starts_with('=') || op.starts_with(":=")) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Every name a word expands: `$NAME` and `${NAME…}`. Over-reports on purpose
 /// (`${x:-y}` yields `x`); a false hit only refuses.
 fn referenced_names(w: &str) -> Vec<&str> {
@@ -308,7 +332,10 @@ fn opaque_uses_ok(seg: &[Word], head: &str, opaque: &HashSet<String>) -> bool {
 /// written, which names no sink and so gets the strict rules.
 ///
 /// A line that binds `IFS` itself (`for IFS in s`) can make any unquoted
-/// value split, so there the head is never resolved.
+/// value split, so there the head is never resolved. Only bindings the
+/// tracker records reach this check; every other way to change `IFS` on the
+/// line (`declare`, `read`, `printf -v`, `unset`, a prefix `IFS=… cmd`,
+/// `${IFS:=…}`) is refused before it, pinned by `ifs_binding_tests` (#2907).
 fn resolved_heads(head: &Word, vars: &HashMap<String, Vec<String>>) -> Vec<String> {
     if !head.quoted && vars.contains_key("IFS") {
         return vec![head.text.clone()];
@@ -373,7 +400,9 @@ pub(super) fn expand(
     // A name that was ever opaque stays opaque, whatever else it was bound to.
     vars.retain(|n, _| !opaque.contains(n));
     for seg in &body {
-        if seg.iter().any(|w| w.text.contains(MARK))
+        if seg
+            .iter()
+            .any(|w| w.text.contains(MARK) || assigns_by_default(&w.text))
             || !resolved_heads(&seg[0], &vars)
                 .iter()
                 .all(|h| opaque_uses_ok(seg, h, &opaque))
