@@ -174,8 +174,13 @@ async fn assert_sealed_runtime_accepts_tcp(mode: &str) {
     })
     .await;
     // Keep draining stderr for the rest of the test: an unread pipe fills up
-    // (~64 KiB) and the runtime then blocks on its next log write.
-    tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
+    // (~64 KiB) and the runtime then blocks on its next log write. Drain raw
+    // bytes, not lines: `next_line()` errors on invalid UTF-8, which would end
+    // a line loop and leave the pipe unread again.
+    let mut rest = lines.into_inner();
+    tokio::spawn(async move {
+        let _ = tokio::io::copy(&mut rest, &mut tokio::io::sink()).await;
+    });
     let seen = seen.join("\n");
     let addr = match ready {
         Ok(Some(line)) => {
