@@ -369,7 +369,7 @@ async fn a_refusal_with_no_approval_channel_is_recorded() {
 /// secret used to leave a part of it that nothing could find.
 #[tokio::test]
 async fn a_secret_across_the_preview_cap_is_masked_not_cut() {
-    use crate::tools::guarded::bash_ceiling::COMMAND_PREVIEW_CHARS;
+    use crate::tools::guarded::COMMAND_PREVIEW_CHARS;
     const SECRET: &str = "sk-probe-abcdefghijklmnop";
     // How many of the secret's chars fall before the cap.
     const BEFORE_CAP: usize = 10;
@@ -392,8 +392,12 @@ async fn a_secret_across_the_preview_cap_is_masked_not_cut() {
     assert_eq!(r.records.len(), 1, "the call must stop and be recorded");
     let command = r.records[0]["command"].as_str().expect("command");
     assert!(
-        !command.contains(&SECRET[..BEFORE_CAP]),
+        !command.contains(&SECRET.chars().take(BEFORE_CAP).collect::<String>()),
         "part of the secret was recorded: {command}"
+    );
+    assert!(
+        command.starts_with(&format!("{head}{pad}")),
+        "the text before the secret must survive: {command}"
     );
     assert!(
         command.chars().count() <= COMMAND_PREVIEW_CHARS + 1,

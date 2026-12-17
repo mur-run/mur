@@ -11,7 +11,7 @@
 //! tools to a spawned CLI — without that caller becoming a second path.
 //! See `docs/superpowers/specs/2026-09-16-mur-tool-mcp-server-design.md`.
 
-pub(crate) mod bash_ceiling;
+mod bash_ceiling;
 mod denial_escalation;
 mod headless;
 pub(crate) mod hook_gate;
@@ -19,6 +19,9 @@ mod intent_raise;
 mod parked_state;
 mod reviewer_eligibility;
 mod startup_waiver;
+
+#[cfg(test)]
+pub(crate) use bash_ceiling::COMMAND_PREVIEW_CHARS;
 
 use std::collections::HashMap;
 use std::sync::Arc;
