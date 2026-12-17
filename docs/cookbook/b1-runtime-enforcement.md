@@ -158,10 +158,18 @@ gated at two layers:
      the credential paths would pass it, and would pass a plain `fs_read`
      grant just the same. A sandboxed agent cannot make that name —
      Landlock (`Refer`) refuses a `link` or `rename` out of a directory it
-     holds no right on, and a Linux kernel probe test pins this. Only a
-     process outside the sandbox under the same uid can, and it can
-     already read the key, so no inode scan of the credential paths is
-     done.
+     holds no right on, and a Linux kernel probe test pins this (the test
+     fails, not skips, on a kernel without Landlock). No inode scan of the
+     credential paths is done.
+     **Out of scope, by decision:** a second name for a key that already
+     exists when the agent seals, or that a process outside the sandbox
+     creates. Nothing in the sandbox refuses such a hard link — not this
+     check, not `fs_read`. Credential isolation assumes the credential
+     paths hold the only names of their files; a same-uid process outside
+     the sandbox can read the key directly and is not what this boundary
+     contains. `exec_reach` reports interpreters from the same code as the
+     install, but it opens the files itself and lists them before the
+     `mur` CLI denies, so the install at seal time is what is enforced.
      The rule cannot drop to `Execute` alone: the kernel opens the loader
      for reading, and Landlock asks `ReadFile` for that open. Never granted
      either: an interpreter that is itself a denied `mur` CLI file. A literal that is also some
