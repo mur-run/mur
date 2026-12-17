@@ -121,10 +121,12 @@ fn a_backend_error_is_reported_as_itself_not_as_missing() {
 #[test]
 fn a_keychain_that_does_not_answer_fails_the_start() {
     let p = profile_with(Some("svc:acct"));
+    // The reader blocks until the test releases it, so the timeout is always
+    // observed first — no sleep racing the scheduler.
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
     let (done_tx, done_rx) = std::sync::mpsc::channel();
     let err = resolve_with(&p, SHORT, move |_| {
-        std::thread::sleep(SHORT * 4);
-        let _ = done_tx.send(());
+        let _ = release_rx.recv();
         Ok(secret("too-late"))
     })
     .unwrap_err()
@@ -134,11 +136,15 @@ fn a_keychain_that_does_not_answer_fails_the_start() {
         "read webhook HMAC secret svc:acct: the keychain did not answer within 50ms \
          — most likely an authorisation prompt nobody is there to click"
     );
-    // The late answer arrives after the failure and changes nothing: the
-    // result was already returned, and the send goes to a dropped receiver.
+    // Release the read only now, after the failure was returned: its answer
+    // goes to a dropped receiver and changes nothing.
+    std::thread::spawn(move || {
+        release_tx.send(()).expect("reader still waiting");
+        let _ = done_tx.send(());
+    });
     done_rx
         .recv_timeout(TIMEOUT)
-        .expect("the slow read finishes");
+        .expect("the late read is released after the failure");
 }
 
 #[test]
