@@ -136,11 +136,25 @@ gated at two layers:
      A Landlock rule names the file object opened when the seal was
      applied. If an allowlisted literal is later replaced by rename-over —
      a package manager reinstall or upgrade — the new file is a different
-     inode with no rule, so the exec is refused until the agent restarts
-     and re-seals. Seatbelt matches the path and runs the new file. The
-     Linux behaviour is fail closed and pinned by
-     `sandbox::linux::literal_exec_probe`; an in-place write keeps the
-     inode and its grant on both backends.
+     inode with no literal rule, so the exec is refused until the agent
+     restarts and re-seals — unless another grant also reaches the new
+     file (an `allowed_dirs` prefix above it, or outside `strict` a read
+     or write grant, which carry `Execute` there). Seatbelt matches the
+     path and runs the new file. The Linux behaviour is fail closed and
+     pinned by `sandbox::linux::literal_exec_probe`; an in-place write
+     keeps the inode and its grant on both backends.
+
+     **Literals and their ELF interpreters.** Each literal is opened once
+     at seal time and everything about it is decided on that open file:
+     it must be a regular file (a directory or a symlink to one is
+     skipped, never widened), it must not be a denied `mur` CLI file
+     under any name (symlink, hard link, or a path through a symlinked
+     directory), and its `PT_INTERP` is read from that same file. The
+     interpreter gets a file rule only alongside its literal, only if it
+     is a regular file outside the read-protected credential paths, and
+     never if it is itself a denied `mur` CLI file. An allowlisted
+     literal is trusted as it stands at seal time: whoever can rewrite
+     it already decides what it runs.
    - **Windows**: the Job Object only caps memory and disables child
      breakaway; there is no exec-path allowlist enforcement at the OS
      layer — `spawn_allowed_paths` is enforced at the B0 hook layer only.

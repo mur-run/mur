@@ -191,7 +191,8 @@ fn a_literal_is_never_a_directory_exec_rule() {
 }
 
 /// #2912: a dynamic literal's ELF interpreter is granted by name in every
-/// non-`Any` mode, so a custom loader outside the read grants still starts.
+/// mode, `Any` included — Landlock still handles `Execute` there, so a
+/// custom loader outside the read grants needs this file rule to start.
 #[test]
 fn a_literal_brings_its_elf_interpreter_outside_strict_too() {
     let tmp = tempfile::tempdir().unwrap();
@@ -204,7 +205,12 @@ fn a_literal_brings_its_elf_interpreter_outside_strict_too() {
         crate::sandbox::policy::elf_interp::test_elf64_with_interp(&loader.to_string_lossy()),
     )
     .unwrap();
-    for mode in [SpawnMode::Allowlist, SpawnMode::None, SpawnMode::Strict] {
+    for mode in [
+        SpawnMode::Allowlist,
+        SpawnMode::None,
+        SpawnMode::Strict,
+        SpawnMode::Any,
+    ] {
         let pol = SandboxPolicy {
             spawn_mode: mode,
             spawn_allowed_paths: vec![bin.clone()],

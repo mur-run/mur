@@ -10,7 +10,7 @@
 //! Pure parsing, compiled everywhere so it is tested on every host.
 
 use std::io::{Read, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
 const ELFCLASS32: u8 = 1;
@@ -26,9 +26,16 @@ const MAX_PHNUM: u16 = 512;
 /// The interpreter `path` names, or `None` for a static binary, a script, a
 /// non-ELF file, or anything unreadable or malformed. Never errors: a missing
 /// interpreter grant fails closed (the binary will not start), it never widens.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(crate) fn elf_interpreter(path: &Path) -> Option<PathBuf> {
-    let mut f = std::fs::File::open(path).ok()?;
+#[cfg(test)]
+pub(crate) fn elf_interpreter(path: &std::path::Path) -> Option<PathBuf> {
+    elf_interpreter_of(&mut std::fs::File::open(path).ok()?)
+}
+
+/// [`elf_interpreter`] on an already-open file, so a caller that has checked
+/// what it opened reads the interpreter from that same object rather than
+/// whatever the path names by now. Leaves the cursor wherever parsing ended.
+pub(crate) fn elf_interpreter_of<F: Read + Seek>(f: &mut F) -> Option<PathBuf> {
+    f.seek(SeekFrom::Start(0)).ok()?;
     let mut ident = [0u8; 16];
     f.read_exact(&mut ident).ok()?;
     if ident[..4] != ELF_MAGIC {

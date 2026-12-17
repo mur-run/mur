@@ -7,6 +7,7 @@ mod build;
 mod deny_carve;
 mod elf_interp;
 mod exec_deny;
+pub(crate) mod exec_files;
 mod no_delete;
 pub use no_delete::NO_DELETE_SUPPORTED;
 #[cfg_attr(not(target_os = "linux"), allow(unused_imports))]
@@ -286,7 +287,8 @@ impl SandboxPolicy {
         dirs
     }
 
-    /// File exec rules: each allowlisted literal plus its ELF interpreter.
+    /// File exec rules: each allowlisted literal plus its ELF interpreter,
+    /// as [`exec_files::report_exec_files`] predicts them.
     ///
     /// Landlock checks `Execute` on the loader as well as the binary. Strict
     /// read grants carry no `Execute`, so there the interpreter must be named;
@@ -295,22 +297,23 @@ impl SandboxPolicy {
     /// through a directory grant get no such help: their loader must sit
     /// under a grant carrying `Execute` (the read grants, outside Strict),
     /// and one that does not fails closed. `linux::apply_linux` installs
-    /// these as file rules only — a path that no longer opens as a regular
-    /// file is skipped, never widened to a directory (#2911).
+    /// these through [`exec_files::open_exec_files`]: one open per literal,
+    /// skipped unless it is a regular file, never widened to a directory
+    /// (#2911), and an interpreter only from a literal that was installed.
     pub(crate) fn exec_grant_files(&self) -> Vec<PathBuf> {
-        let mut files: Vec<PathBuf> = Vec::new();
-        for literal in &self.spawn_allowed_paths {
-            let interp = elf_interp::elf_interpreter(literal);
-            let canon = interp
-                .as_deref()
-                .and_then(|i| std::fs::canonicalize(i).ok());
-            for p in std::iter::once(literal.clone()).chain(interp).chain(canon) {
-                if !files.contains(&p) {
-                    files.push(p);
-                }
-            }
-        }
-        files
+        exec_files::report_exec_files(&self.spawn_allowed_paths, |p| self.interp_grantable(p))
+    }
+
+    /// Whether an ELF interpreter read from an allowlisted literal may get a
+    /// file rule: not inside a read-protected credential path. The rule
+    /// carries `ReadFile`, so a doctored `PT_INTERP` must not become a read
+    /// grant the read partition would have dropped.
+    pub(crate) fn interp_grantable(&self, p: &Path) -> bool {
+        !self
+            .launch_chain
+            .partition_read_grants(&[p.to_path_buf()])
+            .0
+            .is_empty()
     }
 
     /// Whether Landlock's `fs_read` / `fs_write` rules may carry `Execute`.

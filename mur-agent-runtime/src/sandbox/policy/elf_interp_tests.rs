@@ -1,4 +1,5 @@
 use super::*;
+use std::path::Path;
 
 /// A minimal 64-bit little-endian ELF: header, one `PT_INTERP` program
 /// header, then the interpreter string.
