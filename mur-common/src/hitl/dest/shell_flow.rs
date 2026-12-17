@@ -24,10 +24,10 @@
 //!   `test`, `[` — and nowhere else. A marker anywhere but the whole value of
 //!   a binding refuses the command.
 //!
-//! Assignments are accepted only for lowercase names. Tool-steering
-//! environment variables (`PATH`, `GIT_EXTERNAL_DIFF`, `LESSOPEN`, …) are
-//! uppercase, and a plain assignment to an already-exported name changes what
-//! every later child sees.
+//! Assignments and `for` loop names are accepted only for lowercase names
+//! (R2f). Tool-steering environment variables (`PATH`, `GIT_EXTERNAL_DIFF`,
+//! `LESSOPEN`, …) are uppercase, and a plain assignment to an
+//! already-exported name changes what every later child sees.
 //!
 //! Anything else — an unbound `$X`, an unknown keyword form — is left in
 //! place, where the head check refuses it. This pass can only remove words it
@@ -125,7 +125,9 @@ fn binding(seg: &[Word]) -> Option<(String, Vec<String>)> {
     }
     if head.text == "for" {
         let name = seg.get(1)?;
-        if name.quoted || !is_name(&name.text, false) || seg.get(2)?.text != "in" {
+        // R2f: lowercase only, like an assignment. `for PATH in /x` changes
+        // which `ls` runs; `for IFS in s` changes how words split.
+        if name.quoted || !is_name(&name.text, true) || seg.get(2)?.text != "in" {
             return None;
         }
         // The written text stands in for the value only when bash passes it

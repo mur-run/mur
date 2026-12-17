@@ -340,8 +340,22 @@ fn whole_reference_head_still_resolves() {
         r#"t=test; "$t" -n foo"#,
         r#"t=test; "${t}" -n foo"#,
         r#"x=$(cat f); t=test; "$t" -n "$x""#,
-        r#"x=$(cat f); for IFS in s; do t=test; "$t" -n "$x"; done"#,
     ] {
         assert_eq!(scope(cmd).as_deref(), Some("local:ro"), "cmd: {cmd}");
+    }
+}
+
+/// R2f (approval-friction spec §4.7): a loop name follows the assignment
+/// rule. `for PATH in /x/bin; do ls; done` runs the `ls` bash finds in
+/// `/x/bin`, and `for IFS in s` changes how every unquoted word splits.
+#[test]
+fn an_uppercase_loop_name_is_not_a_binding() {
+    for cmd in [
+        "for PATH in /x/bin; do ls; done",
+        "for HOME in /x; do git status; done",
+        r#"for IFS in s; do t=test; "$t" -n foo; done"#,
+        r#"x=$(cat f); for IFS in s; do t=test; "$t" -n "$x"; done"#,
+    ] {
+        assert_eq!(scope(cmd), None, "cmd: {cmd}");
     }
 }
