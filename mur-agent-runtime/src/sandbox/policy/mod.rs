@@ -301,7 +301,11 @@ impl SandboxPolicy {
     /// skipped unless it is a regular file, never widened to a directory
     /// (#2911), and an interpreter only from a literal that was installed.
     pub(crate) fn exec_grant_files(&self) -> Vec<PathBuf> {
-        exec_files::report_exec_files(&self.spawn_allowed_paths, |p| self.interp_grantable(p))
+        exec_files::report_exec_files(
+            &self.spawn_allowed_paths,
+            |p| self.interp_grantable(p),
+            &self.interp_protected_roots(),
+        )
     }
 
     /// Whether an ELF interpreter read from an allowlisted literal may get a
@@ -314,6 +318,13 @@ impl SandboxPolicy {
             .partition_read_grants(&[p.to_path_buf()])
             .0
             .is_empty()
+    }
+
+    /// The roots whose files an interpreter must not be under any name: the
+    /// read-protected credential paths [`Self::interp_grantable`] judges by
+    /// path, compared by identity for a hard link that lives outside them.
+    pub(crate) fn interp_protected_roots(&self) -> Vec<PathBuf> {
+        self.launch_chain.read_protected_paths()
     }
 
     /// Whether Landlock's `fs_read` / `fs_write` rules may carry `Execute`.

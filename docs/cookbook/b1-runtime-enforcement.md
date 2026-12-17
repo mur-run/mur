@@ -153,8 +153,14 @@ gated at two layers:
      interpreter gets a file rule only alongside its literal, only if it
      is a regular file outside the read-protected credential paths —
      checked on the path as written and again on the object actually
-     opened, so a swap between check and bind is refused — and never if
-     it is itself a denied `mur` CLI file. A literal that is also some
+     opened, so a swap between check and bind is refused. An interpreter
+     with more than one name is also compared, by device and inode, with
+     every file under those credential paths, so a hard link to a key
+     planted outside them is refused too; if a credential path cannot be
+     read in full, such an interpreter is refused rather than guessed at.
+     The rule cannot drop to `Execute` alone: the kernel opens the loader
+     for reading, and Landlock asks `ReadFile` for that open. Never granted
+     either: an interpreter that is itself a denied `mur` CLI file. A literal that is also some
      other literal's interpreter still brings its own interpreter, so the
      grants do not depend on allowlist order. An allowlisted
      literal is trusted as it stands at seal time: whoever can rewrite

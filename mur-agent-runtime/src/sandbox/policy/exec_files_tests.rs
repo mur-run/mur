@@ -24,12 +24,13 @@ fn paths(files: &[ExecFile]) -> Vec<PathBuf> {
     files.iter().map(|f| f.path.clone()).collect()
 }
 
-#[cfg(unix)]
+/// Linux and macOS only: elsewhere `opened_path` is unknown and refuses.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_regular_literal_is_opened_with_its_interpreter() {
     let (_t, root) = root();
     let (bin, loader) = elf_with_loader(&root, "tool", "ld.so");
-    let got = paths(&open_exec_files(std::slice::from_ref(&bin), &[], any));
+    let got = paths(&open_exec_files(std::slice::from_ref(&bin), &[], any, &[]));
     assert_eq!(got, vec![bin, loader]);
 }
 
@@ -43,7 +44,7 @@ fn a_skipped_literal_takes_its_interpreter_with_it() {
     std::fs::create_dir(&dir).unwrap();
     let link = root.join("link");
     std::os::unix::fs::symlink(&dir, &link).unwrap();
-    assert!(open_exec_files(&[dir, link, root.join("missing")], &[], any).is_empty());
+    assert!(open_exec_files(&[dir, link, root.join("missing")], &[], any, &[]).is_empty());
 }
 
 /// Review #2915 (2): the `mur` CLI deny is matched on the opened object, so
@@ -60,7 +61,7 @@ fn a_denied_file_is_refused_under_any_alias() {
     let hard = root.join("hard");
     std::fs::hard_link(&mur, &hard).unwrap();
     let deny = std::slice::from_ref(&mur);
-    assert!(open_exec_files(&[mur.clone(), sym, hard], deny, any).is_empty());
+    assert!(open_exec_files(&[mur.clone(), sym, hard], deny, any, &[]).is_empty());
 }
 
 /// A denied file named as some literal's interpreter is refused too, and a
@@ -74,11 +75,17 @@ fn a_denied_interpreter_and_a_denied_alias_path_are_refused() {
         std::slice::from_ref(&bin),
         std::slice::from_ref(&loader),
         any,
+        &[],
     ));
     assert_eq!(got, vec![bin.clone()]);
     let alias_dir = root.join("alias");
     std::os::unix::fs::symlink(&root, &alias_dir).unwrap();
-    let got = open_exec_files(std::slice::from_ref(&bin), &[alias_dir.join("tool")], any);
+    let got = open_exec_files(
+        std::slice::from_ref(&bin),
+        &[alias_dir.join("tool")],
+        any,
+        &[],
+    );
     assert!(got.is_empty(), "{:?}", paths(&got));
 }
 
@@ -104,7 +111,7 @@ fn the_report_lists_literals_and_only_derived_interpreters() {
     let (bin, loader) = elf_with_loader(&root, "tool", "ld.so");
     let gone = root.join("gone");
     assert_eq!(
-        report_exec_files(&[bin.clone(), gone.clone()], any),
+        report_exec_files(&[bin.clone(), gone.clone()], any, &[]),
         vec![bin, loader, gone]
     );
 }
@@ -120,10 +127,11 @@ fn a_refused_interpreter_is_dropped_but_its_literal_kept() {
         std::slice::from_ref(&bin),
         &[],
         not_loader,
+        &[],
     ));
     assert_eq!(got, vec![bin.clone()]);
     assert_eq!(
-        report_exec_files(std::slice::from_ref(&bin), not_loader),
+        report_exec_files(std::slice::from_ref(&bin), not_loader, &[]),
         vec![bin]
     );
 }
@@ -152,7 +160,7 @@ fn an_interpreter_swapped_after_its_check_is_judged_on_the_opened_file() {
         }
         true
     };
-    let got = paths(&open_exec_files(std::slice::from_ref(&bin), &[], ok));
+    let got = paths(&open_exec_files(std::slice::from_ref(&bin), &[], ok, &[]));
     assert!(swapped.get(), "the written path was never checked");
     assert_eq!(got, vec![bin]);
 }
@@ -160,13 +168,109 @@ fn an_interpreter_swapped_after_its_check_is_judged_on_the_opened_file() {
 /// Review #2915 round 2 (C): a file first admitted as one literal's
 /// interpreter still has its own interpreter read when it is a literal too,
 /// so the grant set does not depend on allowlist order.
-#[cfg(unix)]
+/// Linux and macOS only: elsewhere `opened_path` is unknown and refuses.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_literal_already_granted_as_an_interpreter_still_brings_its_own() {
     let (_t, root) = root();
     let (mid, inner) = elf_with_loader(&root, "mid", "inner.so");
     let outer = root.join("outer");
     std::fs::write(&outer, test_elf64_with_interp(&mid.to_string_lossy())).unwrap();
-    let got = paths(&open_exec_files(&[outer.clone(), mid.clone()], &[], any));
+    let got = paths(&open_exec_files(
+        &[outer.clone(), mid.clone()],
+        &[],
+        any,
+        &[],
+    ));
     assert_eq!(got, vec![outer, mid, inner]);
+}
+
+/// Review #2915 round 3: a hard link outside the protected paths that names
+/// a protected key is refused. Every path check passes here — the written
+/// and the opened path are both `root/ld.so` — so only the file identity
+/// can tell it is the key.
+#[cfg(unix)]
+#[test]
+fn a_hard_linked_credential_is_refused_as_an_interpreter() {
+    let (_t, root) = root();
+    let keys = root.join("keys");
+    std::fs::create_dir(&keys).unwrap();
+    let key = keys.join("key");
+    std::fs::write(&key, b"secret").unwrap();
+    let loader = root.join("ld.so");
+    std::fs::hard_link(&key, &loader).unwrap();
+    let bin = root.join("tool");
+    std::fs::write(&bin, test_elf64_with_interp(&loader.to_string_lossy())).unwrap();
+    let outside = |p: &Path| !p.starts_with(&keys);
+    let protected = std::slice::from_ref(&keys);
+    let got = paths(&open_exec_files(
+        std::slice::from_ref(&bin),
+        &[],
+        outside,
+        protected,
+    ));
+    assert_eq!(got, vec![bin.clone()]);
+    assert_eq!(
+        report_exec_files(std::slice::from_ref(&bin), outside, protected),
+        vec![bin]
+    );
+}
+
+/// A hard-linked interpreter that is not a protected file is still granted:
+/// the identity check refuses keys, not every file with a second name.
+/// Linux and macOS only: elsewhere `opened_path` is unknown and refuses.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_hard_linked_ordinary_interpreter_is_still_granted() {
+    let (_t, root) = root();
+    let keys = root.join("keys");
+    std::fs::create_dir(&keys).unwrap();
+    std::fs::write(keys.join("key"), b"secret").unwrap();
+    let (bin, loader) = elf_with_loader(&root, "tool", "ld.so");
+    std::fs::hard_link(&loader, root.join("ld.so.alias")).unwrap();
+    let got = paths(&open_exec_files(
+        std::slice::from_ref(&bin),
+        &[],
+        any,
+        std::slice::from_ref(&keys),
+    ));
+    assert_eq!(got, vec![bin, loader]);
+}
+
+/// A protected root that cannot be read leaves a multiply-linked
+/// interpreter unproven, and an unproven interpreter is refused.
+#[cfg(unix)]
+#[test]
+fn an_unreadable_protected_root_refuses_a_hard_linked_interpreter() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_t, root) = root();
+    let keys = root.join("keys");
+    std::fs::create_dir(&keys).unwrap();
+    let (bin, loader) = elf_with_loader(&root, "tool", "ld.so");
+    std::fs::hard_link(&loader, root.join("ld.so.alias")).unwrap();
+    std::fs::set_permissions(&keys, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read_dir(&keys).is_ok() {
+        // Running as root: permissions do not stop the walk.
+        std::fs::set_permissions(&keys, std::fs::Permissions::from_mode(0o700)).unwrap();
+        return;
+    }
+    let got = paths(&open_exec_files(
+        std::slice::from_ref(&bin),
+        &[],
+        any,
+        std::slice::from_ref(&keys),
+    ));
+    std::fs::set_permissions(&keys, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(got, vec![bin]);
+}
+
+/// Where the opened path cannot be read (`opened_path` is `None`), no
+/// interpreter is granted — the literal alone is.
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+#[test]
+fn an_interpreter_is_refused_where_its_opened_path_is_unknown() {
+    let (_t, root) = root();
+    let (bin, _loader) = elf_with_loader(&root, "tool", "ld.so");
+    let got = paths(&open_exec_files(std::slice::from_ref(&bin), &[], any, &[]));
+    assert_eq!(got, vec![bin]);
 }
