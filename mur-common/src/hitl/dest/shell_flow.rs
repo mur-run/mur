@@ -91,6 +91,21 @@ pub(super) fn var_ref(w: &str) -> Option<&str> {
     is_name(name, false).then_some(name)
 }
 
+/// The name `w` expands as one whole value, judged on the word as written.
+///
+/// Only `$NAME`, `${NAME}`, `"$NAME"` and `"${NAME}"` count. Bash keeps
+/// `'$t'` literal, ends the name at a quote in `"$t"x`, and word-splits the
+/// unquoted part of `$t""`; each of those strips to text that looks like a
+/// reference, which is why `text` alone cannot answer this.
+pub(super) fn whole_ref_name(w: &Word) -> Option<&str> {
+    let raw = w.raw.as_str();
+    let inner = raw
+        .strip_prefix('"')
+        .and_then(|r| r.strip_suffix('"'))
+        .unwrap_or(raw);
+    var_ref(inner)
+}
+
 fn strip_keywords(seg: &[Word]) -> &[Word] {
     let mut s = seg;
     while let Some(first) = s.first()
@@ -295,7 +310,7 @@ fn resolved_heads(head: &Word, vars: &HashMap<String, Vec<String>>) -> Vec<Strin
     if !head.quoted && vars.contains_key("IFS") {
         return vec![head.text.clone()];
     }
-    match var_ref(&head.text).and_then(|n| vars.get(n)) {
+    match whole_ref_name(head).and_then(|n| vars.get(n)) {
         Some(vals) if !vals.is_empty() => vals.clone(),
         _ => vec![head.text.clone()],
     }
@@ -368,7 +383,14 @@ pub(super) fn expand(
     for seg in body {
         let mut combos: Vec<Vec<Word>> = vec![Vec::new()];
         for w in seg {
-            let vals = var_ref(&w.text).and_then(|n| vars.get(n));
+            let name = whole_ref_name(&w).filter(|n| vars.contains_key(*n));
+            // An unquoted value on a line that binds `IFS` splits on
+            // characters this pass does not track: `for IFS in s` turns
+            // `xs-delete` into `x -delete`.
+            if name.is_some() && !w.quoted && vars.contains_key("IFS") {
+                return None;
+            }
+            let vals = name.and_then(|n| vars.get(n));
             match vals {
                 Some(vals) if !vals.is_empty() => {
                     if combos.len() * vals.len() > MAX_EXPANSIONS {
@@ -384,6 +406,9 @@ pub(super) fn expand(
                                     quoted: w.quoted,
                                     bare_expansion: w.bare_expansion,
                                     bare_tilde: w.bare_tilde,
+                                    // The value, not `$t`: an expanded
+                                    // word must not read as a reference.
+                                    raw: v.clone(),
                                 });
                                 c
                             })

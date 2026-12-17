@@ -280,3 +280,39 @@ fn quoted_operators_nesting_and_loop_bound_names_ask() {
         assert_eq!(scope(cmd), None, "cmd: {cmd}");
     }
 }
+
+/// A head that only LOOKS like `$t` once quotes are stripped is not `$t`.
+/// `'$t'` runs a command literally named `$t`, `\$t` likewise, and `$t""`
+/// on a line binding `IFS` runs whatever the split leaves (`te` for `test`
+/// split on `s`). None of them is the `test` builtin, so none may be scoped
+/// as it, with or without an opaque value beside it.
+#[test]
+fn quoted_or_split_head_is_not_the_bound_value() {
+    for cmd in [
+        r#"t=test; '$t' -n foo"#,
+        r#"t=test; \$t -n foo"#,
+        r#"for IFS in s; do t=test; $t"" -n foo; done"#,
+        r#"x=$(cat f); t=test; '$t' -n "$x""#,
+        r#"x=$(cat f); t=test; \$t -n "$x""#,
+        r#"x=$(cat f); for IFS in s; do t=test; $t"" -n "$x"; done"#,
+        r#"t=test; "$t"x -n foo"#,
+        r#"t=te; u=st; "$t""$u" -n foo"#,
+    ] {
+        assert_eq!(scope(cmd), None, "cmd: {cmd}");
+    }
+}
+
+/// The plain forms still resolve: one whole reference, bare or in double
+/// quotes, to a visible binding.
+#[test]
+fn whole_reference_head_still_resolves() {
+    for cmd in [
+        r#"t=test; $t -n foo"#,
+        r#"t=test; "$t" -n foo"#,
+        r#"t=test; "${t}" -n foo"#,
+        r#"x=$(cat f); t=test; "$t" -n "$x""#,
+        r#"x=$(cat f); for IFS in s; do t=test; "$t" -n "$x"; done"#,
+    ] {
+        assert_eq!(scope(cmd).as_deref(), Some("local:ro"), "cmd: {cmd}");
+    }
+}

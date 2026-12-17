@@ -172,6 +172,10 @@ pub struct Word {
     /// word and after `=` or `:` in an assignment-shaped one, so the written
     /// text is not the value. Any position counts: over-reporting only asks.
     pub bare_tilde: bool,
+    /// The word as written, quotes included. `text` cannot tell `'$t'`
+    /// (literal), `"$t"` (one value) or `$t""` (split by IFS) apart; only
+    /// the source says which of them bash expands, and how.
+    pub raw: String,
 }
 
 /// Unquoted bytes that let one written word become several arguments.
@@ -319,6 +323,7 @@ pub fn tokenize(line: &str) -> Option<Vec<Token>> {
     let mut cur_quoted = false;
     let mut cur_bare = false;
     let mut cur_tilde = false;
+    let mut cur_raw = String::new();
     let mut have_cur = false;
     let b: Vec<char> = line.chars().collect();
     let mut i = 0usize;
@@ -331,6 +336,7 @@ pub fn tokenize(line: &str) -> Option<Vec<Token>> {
                     quoted: cur_quoted,
                     bare_expansion: cur_bare,
                     bare_tilde: cur_tilde,
+                    raw: std::mem::take(&mut cur_raw),
                 }));
                 #[allow(unused_assignments)]
                 {
@@ -349,6 +355,7 @@ pub fn tokenize(line: &str) -> Option<Vec<Token>> {
             '\'' => {
                 let end = b[i + 1..].iter().position(|&x| x == '\'')? + i + 1;
                 cur.push_str(&b[i + 1..end].iter().collect::<String>());
+                cur_raw.extend(&b[i..=end]);
                 cur_quoted = true;
                 have_cur = true;
                 i = end + 1;
@@ -363,6 +370,7 @@ pub fn tokenize(line: &str) -> Option<Vec<Token>> {
                     return None;
                 }
                 cur.push_str(&inner);
+                cur_raw.extend(&b[i..=end]);
                 cur_quoted = true;
                 have_cur = true;
                 i = end + 1;
@@ -387,6 +395,7 @@ pub fn tokenize(line: &str) -> Option<Vec<Token>> {
                 None if c == '>' => return None,
                 None => {
                     cur.push(c);
+                    cur_raw.push(c);
                     have_cur = true;
                     i += 1;
                 }
@@ -420,6 +429,7 @@ pub fn tokenize(line: &str) -> Option<Vec<Token>> {
             }
             c => {
                 cur.push(c);
+                cur_raw.push(c);
                 cur_bare |= BARE_EXPANSION_CHARS.contains(&c);
                 cur_tilde |= c == '~';
                 have_cur = true;
