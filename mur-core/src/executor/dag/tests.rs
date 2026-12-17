@@ -99,7 +99,7 @@ fn thread_dep_outputs_appends_completed_dependency_outputs() {
         ("s2".to_string(), "CONFIRM x3".to_string()),
     ]
     .into();
-    thread_dep_outputs(&mut s, &outputs);
+    thread_dep_outputs(&mut s, &outputs, None);
     let intent = s.intent.unwrap();
     assert!(intent.starts_with("synthesize the brief"));
     assert!(intent.contains("[Outputs from completed dependency steps]"));
@@ -112,24 +112,14 @@ fn thread_dep_outputs_noop_without_delegate_or_deps_or_outputs() {
     // Non-delegated step: untouched even with completed deps.
     let mut cmd_step = step("s1", &["s0"], Some("echo hi"));
     let outputs: HashMap<String, String> = [("s0".to_string(), "out".to_string())].into();
-    thread_dep_outputs(&mut cmd_step, &outputs);
+    thread_dep_outputs(&mut cmd_step, &outputs, None);
     assert!(cmd_step.intent.is_none());
     // Delegated step whose deps produced nothing: intent unchanged.
     let mut d = step("s2", &["s9"], None);
     d.delegate_to = Some("w".into());
     d.intent = Some("go".into());
-    thread_dep_outputs(&mut d, &outputs);
+    thread_dep_outputs(&mut d, &outputs, None);
     assert_eq!(d.intent.as_deref(), Some("go"));
-}
-
-#[test]
-fn dep_output_excerpt_truncates_on_char_boundary() {
-    let s = "研".repeat(DEP_OUTPUT_EXCERPT_MAX); // 3 bytes per char
-    let e = dep_output_excerpt(&s);
-    assert!(e.len() <= DEP_OUTPUT_EXCERPT_MAX + "\n…[truncated]".len());
-    assert!(e.ends_with("…[truncated]"));
-    // Short input passes through untouched.
-    assert_eq!(dep_output_excerpt("ok"), "ok");
 }
 
 /// The bug this whole seam exists for: a turn a runtime guard aborted

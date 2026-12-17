@@ -10,6 +10,7 @@
 //! `Workflow` objects and `|`/`&&`/`,` pipeline composition — this module
 //! is for skill-based DAG workflows only.
 
+mod dep_spill;
 mod graph;
 mod late_usage;
 mod run;
@@ -17,6 +18,7 @@ mod step;
 mod stop;
 
 use crate::channel_writer::CONTROL_PLANE_AGENT;
+use dep_spill::*;
 pub(crate) use graph::validate_steps;
 use graph::*;
 pub(crate) use late_usage::{Recovered, recover_turn_usage_blocking, wait_budget};
@@ -44,24 +46,6 @@ use tokio::time::{Duration, sleep, timeout as tokio_timeout};
 /// instead of silent (issue #595).
 pub const DELEGATE_REPLY_CONTRACT: &str = "\n\n---\nReply contract: end with a 'Completion:' checklist naming EVERY requested item as done / skipped / blocked. If you run low on turns, deliver partial work and declare the shortfall — never report clean completion over partial execution.";
 
-/// Per-dependency cap on the output text threaded into a dependent step's
-/// delegated sub-goal (see `execute_dag`'s dispatch loop). Generous enough to
-/// carry a full research/verify reply; bounded so a runaway output can't blow
-/// the delegate's context.
-const DEP_OUTPUT_EXCERPT_MAX: usize = 24_000;
-
-/// Char-boundary-safe head excerpt of a dependency output.
-fn dep_output_excerpt(s: &str) -> String {
-    if s.len() <= DEP_OUTPUT_EXCERPT_MAX {
-        return s.to_string();
-    }
-    let mut end = DEP_OUTPUT_EXCERPT_MAX;
-    while !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}\n…[truncated]", &s[..end])
-}
-
 /// What a dependent sees in place of a step that failed under
 /// `on_failure: skip`. Leads with an unambiguous marker so a downstream
 /// summary cannot mistake the failure text for the step's result.
@@ -85,6 +69,7 @@ fn skipped_failure_note(exit_code: i32, output: &str) -> String {
 fn thread_dep_outputs(
     step: &mut mur_common::skill::manifest::ProcedureStep,
     completed_outputs: &HashMap<String, String>,
+    spill: Option<&DepSpill>,
 ) {
     if step.delegate_to.is_none() || step.depends_on.is_empty() {
         return;
@@ -94,7 +79,7 @@ fn thread_dep_outputs(
         if let Some(out) = completed_outputs.get(dep.as_str()) {
             ctx.push_str(&format!(
                 "\n--- output of dependency step {dep} ---\n{}\n",
-                dep_output_excerpt(out)
+                dep_output_excerpt(dep, out, spill)
             ));
         }
     }
@@ -641,6 +626,9 @@ fn delegate_result(
 #[cfg(test)]
 #[path = "dag/cancel_refused_retry_tests.rs"]
 mod cancel_refused_retry_tests;
+#[cfg(test)]
+#[path = "dag/dep_spill_tests.rs"]
+mod dep_spill_tests;
 #[cfg(test)]
 #[path = "dag/late_usage_tests.rs"]
 mod late_usage_tests;

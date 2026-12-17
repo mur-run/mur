@@ -114,7 +114,7 @@ fn a_dependent_delegate_sees_the_failure_marker() {
         ("fix1".to_string(), "PR #1 opened".to_string()),
     ]
     .into();
-    thread_dep_outputs(&mut report, &outputs);
+    thread_dep_outputs(&mut report, &outputs, None);
     let intent = report.intent.unwrap();
     assert!(intent.contains("--- output of dependency step fix0 ---\n[FAILED: exit 3"));
     assert!(intent.contains("PR #1 opened"));

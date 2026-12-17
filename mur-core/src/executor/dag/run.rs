@@ -234,6 +234,9 @@ pub async fn execute_dag(
     // step id → output_text of successfully completed steps, so later ranks
     // can thread dependency outputs into their delegated sub-goals.
     let mut completed_outputs: HashMap<String, String> = HashMap::new();
+    // Where an over-cap dependency output goes so the dependent can still
+    // read all of it (see `dep_spill`).
+    let dep_spill = DepSpill::for_run(mur_home, &opts.run_id);
     // Step ids waiting on a human, plus everything downstream of them. A
     // dependent must not run on a prerequisite that has not happened yet —
     // but unlike a failure this is not an abort: independent branches in the
@@ -318,7 +321,11 @@ pub async fn execute_dag(
         for &i in &indices {
             // Mutating the graph node (not the local clone) keeps retries
             // consistent with the augmented sub-goal.
-            thread_dep_outputs(&mut graph.nodes[i].step, &completed_outputs);
+            thread_dep_outputs(
+                &mut graph.nodes[i].step,
+                &completed_outputs,
+                dep_spill.as_ref(),
+            );
             let step = graph.nodes[i].step.clone();
             let env_override = opt_env_override.clone();
             let needs = opt_needs.clone();
