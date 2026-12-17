@@ -121,16 +121,28 @@ fn mentioned_ids<'a>(text: &str, ids: &[&'a str]) -> Vec<&'a str> {
 }
 
 /// Byte spans of `id` in `text` that are not flanked by id characters.
+/// Overlapping occurrences are all reported (`a.a.a` occurs at 0 and 2 in
+/// `a.a.a.a`); `match_indices` would skip the second, and a shorter id lying
+/// inside it would then be counted as a mention of its own.
 fn token_spans(text: &str, id: &str) -> Vec<(usize, usize)> {
     let is_id_char = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
-    text.match_indices(id)
-        .filter(|(at, _)| {
-            let before = text[..*at].chars().next_back();
-            let after = text[at + id.len()..].chars().next();
-            !before.is_some_and(is_id_char) && !after.is_some_and(is_id_char)
-        })
-        .map(|(at, _)| (at, at + id.len()))
-        .collect()
+    let mut spans = Vec::new();
+    if id.is_empty() {
+        return spans;
+    }
+    let mut from = 0;
+    while let Some(rel) = text[from..].find(id) {
+        let at = from + rel;
+        let end = at + id.len();
+        let before = text[..at].chars().next_back();
+        let after = text[end..].chars().next();
+        if !before.is_some_and(is_id_char) && !after.is_some_and(is_id_char) {
+            spans.push((at, end));
+        }
+        // Step one character, not past the match, so overlaps are found.
+        from = at + text[at..].chars().next().map_or(1, char::len_utf8);
+    }
+    spans
 }
 
 #[cfg(test)]
