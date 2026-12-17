@@ -127,6 +127,9 @@ fn a_keychain_that_does_not_answer_fails_the_start() {
     let (done_tx, done_rx) = std::sync::mpsc::channel();
     let err = resolve_with(&p, SHORT, move |_| {
         let _ = release_rx.recv();
+        // Acknowledge from the reader itself, so the test proves the late
+        // read actually finished, not merely that it was released.
+        let _ = done_tx.send(());
         Ok(secret("too-late"))
     })
     .unwrap_err()
@@ -138,13 +141,10 @@ fn a_keychain_that_does_not_answer_fails_the_start() {
     );
     // Release the read only now, after the failure was returned: its answer
     // goes to a dropped receiver and changes nothing.
-    std::thread::spawn(move || {
-        release_tx.send(()).expect("reader still waiting");
-        let _ = done_tx.send(());
-    });
+    release_tx.send(()).expect("reader still waiting");
     done_rx
         .recv_timeout(TIMEOUT)
-        .expect("the late read is released after the failure");
+        .expect("the late read finishes after the failure");
 }
 
 #[test]
