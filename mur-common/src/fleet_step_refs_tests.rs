@@ -127,3 +127,47 @@ fn non_ascii_letters_are_separators() {
     let f = fleet("  - {id: plan, member: a}\n  - {id: s, member: b, task: '先看plan的結果'}\n");
     assert_eq!(f.undeclared_step_refs()[0].missing, vec!["plan"]);
 }
+
+#[test]
+fn overlapping_longer_id_still_hides_the_shorter_one() {
+    // `match_indices` does not report overlapping hits: in `a.a.a.a` it finds
+    // `a.a.a` at 0 only, so the `a.a` at 4 must still count as inside the
+    // overlapping `a.a.a` at 2.
+    let f = fleet(
+        "  - {id: a.a, member: a}\n  - {id: a.a.a, member: a}\n  - {id: s, member: b, depends_on: [a.a.a], task: 'see a.a.a.a'}\n",
+    );
+    assert!(
+        f.undeclared_step_refs().is_empty(),
+        "{:?}",
+        f.undeclared_step_refs()
+    );
+}
+
+#[test]
+fn separate_mentions_of_short_and_long_id_both_count() {
+    let f = fleet(
+        "  - {id: build, member: a}\n  - {id: build.v2, member: a}\n  - {id: s, member: b, task: 'use build.v2 then compare build'}\n",
+    );
+    assert_eq!(
+        f.undeclared_step_refs(),
+        vec![UndeclaredStepRefs {
+            step: "s".into(),
+            missing: vec!["build".into(), "build.v2".into()],
+            mutual: vec![],
+        }]
+    );
+}
+
+#[test]
+fn declared_longer_id_does_not_expose_the_shorter_one() {
+    // Containment is resolved before `depends_on` is applied: `build` inside
+    // the declared `build.v2` is not a mention of `build`.
+    let f = fleet(
+        "  - {id: build, member: a}\n  - {id: build.v2, member: a}\n  - {id: s, member: b, depends_on: [build.v2], task: 'use build.v2'}\n",
+    );
+    assert!(
+        f.undeclared_step_refs().is_empty(),
+        "{:?}",
+        f.undeclared_step_refs()
+    );
+}

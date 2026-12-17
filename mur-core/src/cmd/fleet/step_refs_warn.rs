@@ -37,8 +37,8 @@ fn write_undeclared_step_refs(fleet: &Fleet, out: &mut dyn Write) {
         let _ = writeln!(
             out,
             "warning: fleet '{}': step `{}` mentions {missing} in its task but does not list \
-             {pronoun} in depends_on, so it will not receive {output} — add it to depends_on \
-             if it needs it, or ignore this if the mention is ordinary prose{}",
+             {pronoun} in depends_on, so it will not receive {output} — add {pronoun} to depends_on \
+             if it needs {pronoun}, or ignore this if the mention is ordinary prose{}",
             fleet.name,
             r.step,
             mutual_note(&r.step, &r.mutual)
@@ -79,7 +79,10 @@ mod tests {
         assert_eq!(out.lines().count(), 1, "{out}");
         assert!(out.contains("fleet 'mk'"), "{out}");
         assert!(out.contains("step `tally-2` mentions tally-1"), "{out}");
-        assert!(out.contains("depends_on"), "{out}");
+        assert!(
+            out.contains("add it to depends_on if it needs it,"),
+            "{out}"
+        );
     }
 
     #[test]
@@ -99,6 +102,11 @@ mod tests {
             out.contains("mentions p1, p2 in its task but does not list them"),
             "{out}"
         );
+        assert!(
+            out.contains("add them to depends_on if it needs them"),
+            "{out}"
+        );
+        assert!(!out.contains("add it to"), "{out}");
     }
 
     #[test]
