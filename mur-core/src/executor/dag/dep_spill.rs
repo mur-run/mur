@@ -92,6 +92,11 @@ impl DepSpill {
 }
 
 /// How many times a rename refused with `PermissionDenied` is retried.
+///
+/// The backoff is exponential, so the worst-case total sleep is
+/// `PERSIST_RETRY_BASE * (2^PERSIST_RETRIES - 1)` — about 5.1 s at 10 × 5 ms,
+/// on the synchronous executor path. Raising either constant grows that
+/// bound geometrically, not linearly.
 #[cfg(windows)]
 const PERSIST_RETRIES: u32 = 10;
 /// Pause before the first retry; doubled on each one after.
