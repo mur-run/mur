@@ -309,7 +309,7 @@ pub(super) async fn serve(boot: boot::Boot) -> anyhow::Result<()> {
     //     `axum::serve` on a transport task. The HMAC secret was
     //     read from the OS keychain before the seal (#2930), as every
     //     keychain read is; see `webhook_secret.rs`.
-    if profile.inner.transport.webhook.enabled && !profile.inner.transport.webhook.bind.is_empty() {
+    if super::listener_boot::webhook_enabled(&profile) {
         let secret = webhook_secret
             .context("webhook enabled but its HMAC secret was not read before the seal")?;
         use secrecy::ExposeSecret;

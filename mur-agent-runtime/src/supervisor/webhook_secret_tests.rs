@@ -32,31 +32,124 @@ fn no_keychain() -> mur_common::test_env::EnvGuard {
     g
 }
 
+const SHORT: Duration = Duration::from_millis(50);
+
+fn secret(v: &str) -> SecretString {
+    SecretString::from(v.to_string())
+}
+
 #[test]
 fn nothing_is_read_when_the_webhook_is_off() {
     let p = profile_with(None);
-    assert!(resolve_before_seal(&p, TIMEOUT).unwrap().is_none());
+    let called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen = called.clone();
+    let got = resolve_with(&p, TIMEOUT, move |_| {
+        seen.store(true, std::sync::atomic::Ordering::SeqCst);
+        Ok(secret("unused"))
+    })
+    .unwrap();
+    assert!(got.is_none());
+    assert!(
+        !called.load(std::sync::atomic::Ordering::SeqCst),
+        "resolver must not run"
+    );
+}
+
+#[test]
+fn a_found_secret_is_returned_for_the_parsed_ref() {
+    use secrecy::ExposeSecret;
+    let p = profile_with(Some("mur-webhook:agent_t"));
+    let got = resolve_with(&p, TIMEOUT, |r| {
+        assert_eq!(
+            r,
+            SecretRef::Keychain {
+                service: "mur-webhook".into(),
+                account: "agent_t".into()
+            }
+        );
+        Ok(secret("s3cret-for-test"))
+    })
+    .unwrap()
+    .expect("webhook is on, so a secret is returned");
+    assert_eq!(got.expose_secret(), "s3cret-for-test");
 }
 
 #[test]
 fn a_ref_without_a_colon_keeps_its_format_error() {
     let p = profile_with(Some("no-colon"));
     let err = resolve_before_seal(&p, TIMEOUT).unwrap_err().to_string();
-    assert!(
-        err.contains("hmac_secret_ref must be `service:account`") && err.contains("no-colon"),
-        "{err}"
+    assert_eq!(
+        err,
+        "transport.webhook.hmac_secret_ref must be `service:account`, got `no-colon`"
     );
 }
 
+/// The real `resolve_blocking` path, not a fake: an absent keychain item must
+/// still map to the message naming the fix, as `keychain_get` did.
 #[test]
 fn a_missing_secret_fails_the_start_naming_the_fix() {
     let _env = no_keychain();
     let p = profile_with(Some("mur-webhook:agent_t"));
     let err = resolve_before_seal(&p, TIMEOUT).unwrap_err().to_string();
+    assert_eq!(
+        err,
+        format!(
+            "webhook enabled but HMAC secret missing — run `mur agent webhook secret-set {}`",
+            p.inner.name
+        )
+    );
+}
+
+#[test]
+fn a_backend_error_is_reported_as_itself_not_as_missing() {
+    let p = profile_with(Some("svc:acct"));
+    let err = resolve_with(&p, TIMEOUT, |_| {
+        Err(SecretError::KeychainBackend("locked".into()))
+    })
+    .unwrap_err();
+    assert_eq!(err.to_string(), "read webhook HMAC secret svc:acct");
     assert!(
-        err.contains("HMAC secret missing")
-            && err.contains(&format!("mur agent webhook secret-set {}", p.inner.name)),
-        "{err}"
+        matches!(
+            err.root_cause().downcast_ref::<SecretError>(),
+            Some(SecretError::KeychainBackend(m)) if m == "locked"
+        ),
+        "{err:#}"
+    );
+    assert!(!format!("{err:#}").contains("secret-set"), "{err:#}");
+}
+
+#[test]
+fn a_keychain_that_does_not_answer_fails_the_start() {
+    let p = profile_with(Some("svc:acct"));
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let err = resolve_with(&p, SHORT, move |_| {
+        std::thread::sleep(SHORT * 4);
+        let _ = done_tx.send(());
+        Ok(secret("too-late"))
+    })
+    .unwrap_err()
+    .to_string();
+    assert_eq!(
+        err,
+        "read webhook HMAC secret svc:acct: the keychain did not answer within 50ms \
+         — most likely an authorisation prompt nobody is there to click"
+    );
+    // The late answer arrives after the failure and changes nothing: the
+    // result was already returned, and the send goes to a dropped receiver.
+    done_rx
+        .recv_timeout(TIMEOUT)
+        .expect("the slow read finishes");
+}
+
+#[test]
+fn a_reader_that_dies_is_a_failed_read_not_a_timeout() {
+    let p = profile_with(Some("svc:acct"));
+    let err = resolve_with(&p, TIMEOUT, |_| panic!("reader blew up"))
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        err,
+        "read webhook HMAC secret svc:acct: the keychain read failed without an answer"
     );
 }
 
