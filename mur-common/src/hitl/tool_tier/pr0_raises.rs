@@ -1,8 +1,8 @@
 //! PR 0 of the approval-friction spec (2026-12-15, §4.7 and §7): three raises.
 //!
 //! `today` is a row's tier before PR 0, as measured; `after` is the tier the
-//! spec's table wants. A row expects `after` once its rule is in `LANDED`,
-//! `today` before that. No row may go below `today`.
+//! spec's table wants, and what the code gives now. No row may go below
+//! `today`.
 
 use super::*;
 
@@ -32,18 +32,6 @@ const fn row(cmd: &'static str, rule: Rule, today: RiskTier, after: RiskTier) ->
         rule,
         today,
         after,
-    }
-}
-
-/// The rules already in the code. Each raise task adds its own, in the same
-/// commit as the rule.
-const LANDED: &[Rule] = &[Rule::Socket, Rule::Socat, Rule::LoopName];
-
-fn expected(r: &Row) -> RiskTier {
-    if LANDED.contains(&r.rule) {
-        r.after
-    } else {
-        r.today
     }
 }
 
@@ -180,7 +168,7 @@ fn tier(cmd: &str) -> RiskTier {
 #[test]
 fn every_row_gives_its_expected_tier() {
     for r in ROWS {
-        assert_eq!(tier(r.cmd), expected(r), "{:?} row: {}", r.rule, r.cmd);
+        assert_eq!(tier(r.cmd), r.after, "{:?} row: {}", r.rule, r.cmd);
     }
 }
 
