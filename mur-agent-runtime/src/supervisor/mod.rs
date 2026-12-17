@@ -55,6 +55,7 @@ mod startup_override;
 mod stop_budget;
 #[cfg(unix)]
 mod test_private_agent;
+mod webhook_secret;
 pub use seal::extra_write_paths;
 mod test_bridge;
 
