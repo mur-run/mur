@@ -46,12 +46,17 @@ fn on_disk(home: &Path, id: &str) -> Job {
 /// exclusive attempt succeed, and one that took it only shared lets the
 /// shared attempt succeed. The handle is opened read-write: some filesystems
 /// refuse an exclusive lock on a read-only handle, and POSIX record locks
-/// refuse a shared one on a write-only handle.
+/// refuse a shared one on a write-only handle. It creates the file if
+/// missing: an operation that never took the lock never created it either,
+/// and that must fail as the lock assertion below, not as a `NotFound` from
+/// the open.
 fn assert_queue_locked(home: &Path) {
     let path = store::state_dir(home, "dev").join(QUEUE_LOCK_FILE);
     let probe = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
+        .create(true)
+        .truncate(false)
         .open(&path)
         .unwrap();
     let contended = fs2::lock_contended_error().kind();
