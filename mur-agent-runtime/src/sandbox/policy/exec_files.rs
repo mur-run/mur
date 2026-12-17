@@ -27,9 +27,15 @@
 //! cannot make such a name, because the roots are neither readable nor
 //! writable to it and Landlock (ABI ≥ 2, `Refer`) refuses a `link` or
 //! `rename` that would give a file more access at its new name —
-//! `linux::credential_link_probe` proves it on a real kernel. Only a process
-//! outside the sandbox under the same uid can, and it can already read the
-//! key. A scan would also race any change to the roots and grow with them.
+//! `linux::credential_link_probe` proves it on a real kernel. A scan would
+//! also race any change to the roots and grow with them.
+//!
+//! Out of scope, by decision: a second name that already exists when the
+//! agent seals, or that a process outside the sandbox makes. Such a hard
+//! link is not refused here, by `fs_read`, or by anything else in the
+//! sandbox. Credential isolation assumes the protected roots hold the only
+//! names of their files; whoever runs outside the sandbox under the same
+//! uid can read the key directly and is not what this boundary contains.
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -173,11 +179,16 @@ fn opened_path(_f: &File) -> Option<PathBuf> {
 /// the kernel install re-checks each one), and each interpreter — as written
 /// and canonical — in literal order.
 ///
-/// Interpreters are decided by [`open_exec_files`] itself, so report and
-/// install cannot disagree on one. The single difference is `deny`: this is
-/// the reach *before* the `mur` CLI denies, because
-/// `SandboxPolicy::landlock_exec_denies` is computed from it; a denied file
-/// is reported there, and the install drops it.
+/// Interpreters are decided by the same code as the install
+/// ([`open_exec_files`]), on the same files as they stand when the report
+/// runs. Three things still differ, and the install is the one enforced:
+/// - `deny` is empty here — this is the reach *before* the `mur` CLI denies,
+///   because `SandboxPolicy::landlock_exec_denies` is computed from it; a
+///   denied file is reported, and the install drops it.
+/// - The report opens the files itself. A file changed between the report
+///   and the seal is judged again by the install, not by this list.
+/// - Each interpreter is listed as written and as canonicalized; the install
+///   binds one open file for both names.
 pub(crate) fn report_exec_files(
     literals: &[PathBuf],
     interp_ok: impl Fn(&Path) -> bool,

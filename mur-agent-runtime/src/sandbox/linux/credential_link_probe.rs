@@ -10,6 +10,16 @@
 //! fails, the premise is gone and the interpreter grant needs an identity
 //! check again; do not loosen the test.
 //!
+//! Controls: before sealing, the child links and renames sibling files out
+//! of the protected dir into the work dir, so DAC and the filesystem do
+//! allow both operations and a refusal afterwards is Landlock's. A refusal
+//! counts only as `EXDEV` or `EACCES` (Landlock's two answers for a denied
+//! reparenting); any other error fails the test instead of passing it.
+//!
+//! On a Linux kernel without Landlock enforcing, this test FAILS rather than
+//! skips: the premise it pins is a security property, and an unproven one
+//! must not read as green. Run it on a kernel with Landlock (ABI ≥ 2).
+//!
 //! `restrict_self` is irreversible, so the sandboxed half runs in a child
 //! re-exec of this test binary, selected by an env var.
 
@@ -26,14 +36,48 @@ const EXIT_RENAME_OK: i32 = 12;
 const EXIT_NOT_ENFORCING: i32 = 13;
 const EXIT_CONTROL_FAILED: i32 = 14;
 const EXIT_SETUP_FAILED: i32 = 15;
+const EXIT_UNEXPECTED_ERROR: i32 = 16;
 
 const PROTECTED: &str = "keys";
 const WORK: &str = "work";
 const KEY: &str = "agent.key";
+const LINK_CONTROL: &str = "link-control";
+const RENAME_CONTROL: &str = "rename-control";
+
+/// True when `e` is how Landlock refuses a reparenting.
+fn landlock_refusal(e: &std::io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(libc::EXDEV) | Some(libc::EACCES))
+}
+
+/// Exit for a `link`/`rename` attempt after sealing: success and any error
+/// other than a Landlock refusal both end the probe.
+fn expect_refused(what: &str, r: std::io::Result<()>, ok_code: i32) {
+    match r {
+        Ok(()) => {
+            eprintln!("probe: {what} out of the protected dir SUCCEEDED");
+            std::process::exit(ok_code);
+        }
+        Err(e) if landlock_refusal(&e) => {}
+        Err(e) => {
+            eprintln!("probe: {what} failed, but not as a Landlock refusal: {e}");
+            std::process::exit(EXIT_UNEXPECTED_ERROR);
+        }
+    }
+}
 
 fn child(root: &Path) -> ! {
     let keys = root.join(PROTECTED);
     let work = root.join(WORK);
+    // Positive controls, unsandboxed: the same two operations on siblings of
+    // the key succeed, so a refusal after sealing is not DAC or the fs.
+    if let Err(e) = std::fs::hard_link(keys.join(LINK_CONTROL), work.join("pre-linked")) {
+        eprintln!("probe: unsandboxed link control failed: {e}");
+        std::process::exit(EXIT_CONTROL_FAILED);
+    }
+    if let Err(e) = std::fs::rename(keys.join(RENAME_CONTROL), work.join("pre-moved")) {
+        eprintln!("probe: unsandboxed rename control failed: {e}");
+        std::process::exit(EXIT_CONTROL_FAILED);
+    }
     // The agent's shape: a writable work dir, nothing at all on the keys dir.
     let policy = SandboxPolicy {
         fs_write: vec![work.clone()],
@@ -57,14 +101,16 @@ fn child(root: &Path) -> ! {
         eprintln!("probe: control link inside the writable dir failed");
         std::process::exit(EXIT_CONTROL_FAILED);
     }
-    if let Ok(()) = std::fs::hard_link(keys.join(KEY), work.join("linked")) {
-        eprintln!("probe: link() out of the protected dir SUCCEEDED");
-        std::process::exit(EXIT_LINK_OK);
-    }
-    if let Ok(()) = std::fs::rename(keys.join(KEY), work.join("moved")) {
-        eprintln!("probe: rename() out of the protected dir SUCCEEDED");
-        std::process::exit(EXIT_RENAME_OK);
-    }
+    expect_refused(
+        "link()",
+        std::fs::hard_link(keys.join(KEY), work.join("linked")),
+        EXIT_LINK_OK,
+    );
+    expect_refused(
+        "rename()",
+        std::fs::rename(keys.join(KEY), work.join("moved")),
+        EXIT_RENAME_OK,
+    );
     std::process::exit(EXIT_ALL_REFUSED);
 }
 
@@ -77,7 +123,9 @@ fn a_sandboxed_agent_cannot_name_a_protected_file_outside_its_root() {
     let tmp = tempfile::tempdir().unwrap();
     std::fs::create_dir(tmp.path().join(PROTECTED)).unwrap();
     std::fs::create_dir(tmp.path().join(WORK)).unwrap();
-    std::fs::write(tmp.path().join(PROTECTED).join(KEY), "secret").unwrap();
+    for f in [KEY, LINK_CONTROL, RENAME_CONTROL] {
+        std::fs::write(tmp.path().join(PROTECTED).join(f), "secret").unwrap();
+    }
 
     let name = concat!(
         module_path!(),
@@ -104,6 +152,11 @@ fn a_sandboxed_agent_cannot_name_a_protected_file_outside_its_root() {
         "write-grant control failed"
     );
     assert_ne!(code, Some(EXIT_SETUP_FAILED), "sandbox setup failed");
+    assert_ne!(
+        code,
+        Some(EXIT_UNEXPECTED_ERROR),
+        "link/rename failed for a reason other than Landlock"
+    );
     assert_eq!(
         code,
         Some(EXIT_ALL_REFUSED),

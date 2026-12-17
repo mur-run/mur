@@ -173,9 +173,11 @@ fn a_literal_already_granted_as_an_interpreter_still_brings_its_own() {
     assert_eq!(got, vec![outer, mid, inner]);
 }
 
-/// Review #2915 round 4: the report is derived from the install itself, so
-/// they agree on every interpreter — including one refused after a swap
-/// that only the opened-path check catches.
+/// Review #2915 round 4: report and install agree on interpreters in both
+/// directions — every installed path is reported, and every reported
+/// interpreter (as written or canonical) is installed. `via.so` is a
+/// symlink made before the seal into `keys/`; only the opened-path check
+/// sees it is the key, so it must be in neither list.
 #[cfg(unix)]
 #[test]
 fn the_report_and_the_install_agree_on_interpreters() {
@@ -195,7 +197,24 @@ fn the_report_and_the_install_agree_on_interpreters() {
     for p in &installed {
         assert!(reported.contains(p), "{p:?} installed but not reported");
     }
+    let installed_canon: Vec<_> = installed
+        .iter()
+        .filter_map(|p| std::fs::canonicalize(p).ok())
+        .collect();
+    for p in reported.iter().filter(|p| !literals.contains(p)) {
+        let canon = std::fs::canonicalize(p).unwrap();
+        assert!(
+            installed_canon.contains(&canon),
+            "{p:?} reported but not installed"
+        );
+    }
     assert!(!reported.contains(&via), "symlinked key reported");
+    // Used on every platform: where the opened path is unknown neither side
+    // has the loader, elsewhere both do.
+    assert_eq!(
+        reported.contains(&good_loader),
+        installed.contains(&good_loader)
+    );
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     assert_eq!(installed, vec![good, good_loader, bad]);
 }
