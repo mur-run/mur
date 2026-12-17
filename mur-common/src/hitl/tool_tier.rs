@@ -90,6 +90,9 @@ const EGRESS_HEADS: &[&str] = &[
     "nc",
     "ncat",
     "telnet",
+    // A raw relay: `socat - TCP:h:80` moves bytes off this machine, like
+    // `nc`. It was missing, so it fell to the `Write` fallback.
+    "socat",
     "ssh",
     "http",
     "httpie",
