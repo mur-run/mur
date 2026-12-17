@@ -263,12 +263,14 @@ impl SandboxPolicy {
     /// what the SBPL `Strict` arm allows: the resolved literals (the seeded
     /// shell, each allowlisted binary) plus the derived and build-lane
     /// prefixes. Landlock has no `path-literal`; a rule on a file covers just
-    /// that file, plus each dynamic literal's ELF interpreter. Every other
-    /// mode keeps `fs_exec` alone, as before.
+    /// that file, plus each dynamic literal's ELF interpreter.
+    ///
+    /// Every other mode gets the same literals and prefixes on top of
+    /// `fs_exec` — the reach `macos::exec_permitted` grants outside `Any`
+    /// (#2904), so an `allowed_dirs` prefix is executable on both backends
+    /// without also being a read or write grant. Only Strict needs the ELF
+    /// interpreters named: elsewhere the read grants still carry `Execute`.
     pub(crate) fn exec_grants(&self) -> Vec<PathBuf> {
-        if self.spawn_mode != SpawnMode::Strict {
-            return self.fs_exec.clone();
-        }
         let mut grants = self.fs_exec.clone();
         for p in self
             .spawn_allowed_paths
@@ -278,6 +280,9 @@ impl SandboxPolicy {
             if !grants.contains(p) {
                 grants.push(p.clone());
             }
+        }
+        if self.spawn_mode != SpawnMode::Strict {
+            return grants;
         }
         // Landlock checks `Execute` on the ELF loader as well, and Strict
         // read grants no longer carry it (see `landlock_read_write_exec`),

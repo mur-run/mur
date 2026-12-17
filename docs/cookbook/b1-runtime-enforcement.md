@@ -103,11 +103,12 @@ gated at two layers:
      - `allowlist`: Landlock read and write grants carry `Execute`, so a
        child may exec anything under `fs_read`, `fs_write`, or the system
        exec dirs (`/usr/bin`, `/usr/local/bin`, `/bin`, `~/.local/bin`).
-       That is a directory bound, not a per-binary allowlist:
-       `spawn_allowed_paths`/`spawn_allowed_prefixes` are applied at the
-       B0 hook layer only, and a prefix that is not also readable or
-       writable is **not** executable — unlike macOS, which execs from
-       those prefixes in this mode (tracked in #2904).
+       `spawn_allowed_paths` and `spawn_allowed_prefixes` are exec rules
+       too, so a prefix is executable even when it is not also readable
+       or writable — matching macOS for these allowlist entries (#2904). Since
+       the read and write grants also carry `Execute`, this is a
+       directory bound rather than a per-binary allowlist; the B0 hook
+       layer still checks each named binary.
      - `strict`: read and write grants carry no `Execute`. The only exec
        rules are the resolved `spawn_allowed_paths` literals (each with
        its ELF interpreter) and `spawn_allowed_prefixes` — a
@@ -147,8 +148,8 @@ allowlist as the parent.
   `allowlist` and `strict` mode (SBPL `process-exec` deny plus the
   allowlist), and on Linux in `strict` mode only (Landlock `Execute`).
   Linux `allowlist` mode bounds exec by directory (readable, writable,
-  and system exec dirs) and applies the per-binary allowlist at the B0
-  hook layer — see "Process-spawn enforcement" above. Windows enforces
+  system exec, and allowlisted dirs) plus the allowlisted files, and applies the per-binary
+  allowlist at the B0 hook layer — see "Process-spawn enforcement" above. Windows enforces
   `spawn_allowed_paths` at the B0 hook layer only.
 
 ## See also

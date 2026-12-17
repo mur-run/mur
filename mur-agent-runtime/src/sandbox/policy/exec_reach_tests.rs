@@ -53,6 +53,11 @@ fn allowlist_differs_from_strict_on_both_backends() {
         lin.dirs.contains(&p("/work")),
         "a writable grant is executable"
     );
+    // #2904: both backends reach the allowlisted prefix and literal.
+    for r in [&mac, &lin] {
+        assert!(r.dirs.contains(&p("/opt/tool")), "{r:?}");
+        assert!(r.files.contains(&p("/usr/bin/ssh")), "{r:?}");
+    }
 }
 
 #[test]
