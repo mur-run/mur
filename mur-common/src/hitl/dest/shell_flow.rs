@@ -29,6 +29,12 @@
 //! `LESSOPEN`, …) are uppercase, and a plain assignment to an
 //! already-exported name changes what every later child sees.
 //!
+//! That rule is for the read proof only. [`expand_for_scan`] feeds the tier
+//! deny-list, where refusing a name would hide its values:
+//! `for X in push; do git "$X"; done` must still be seen as `git push`. There
+//! an uppercase name is expanded like any other, and its binding segment is
+//! kept in the output as well, so the scan only ever sees more words.
+//!
 //! Anything else — an unbound `$X`, an unknown keyword form — is left in
 //! place, where the head check refuses it. This pass can only remove words it
 //! has proved run nothing; it never marks a command read on its own.
@@ -117,8 +123,27 @@ fn strip_keywords(seg: &[Word]) -> &[Word] {
     s
 }
 
+/// Which names [`binding`] accepts.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Names {
+    /// The read proof: lowercase names only (R2f).
+    Proof,
+    /// The deny-list scan: any name, so no value is hidden from it.
+    Scan,
+}
+
+/// A name bound to literal values.
+struct Binding {
+    name: String,
+    vals: Vec<String>,
+    /// An uppercase name the proof would refuse; only [`Names::Scan`]
+    /// yields one.
+    steering: bool,
+}
+
 /// What a segment binds, if it is a binding and nothing else.
-fn binding(seg: &[Word]) -> Option<(String, Vec<String>)> {
+fn binding(seg: &[Word], names: Names) -> Option<Binding> {
+    let lowercase_only = names == Names::Proof;
     let head = seg.first()?;
     if head.quoted {
         return None;
@@ -127,7 +152,7 @@ fn binding(seg: &[Word]) -> Option<(String, Vec<String>)> {
         let name = seg.get(1)?;
         // R2f: lowercase only, like an assignment. `for PATH in /x` changes
         // which `ls` runs; `for IFS in s` changes how words split.
-        if name.quoted || !is_name(&name.text, true) || seg.get(2)?.text != "in" {
+        if name.quoted || !is_name(&name.text, lowercase_only) || seg.get(2)?.text != "in" {
             return None;
         }
         // The written text stands in for the value only when bash passes it
@@ -136,10 +161,11 @@ fn binding(seg: &[Word]) -> Option<(String, Vec<String>)> {
             return None;
         }
         let vals: Vec<String> = seg[3..].iter().map(|w| w.text.clone()).collect();
-        return vals
-            .iter()
-            .all(|v| visible_value(v))
-            .then(|| (name.text.clone(), vals));
+        return vals.iter().all(|v| visible_value(v)).then(|| Binding {
+            steering: !is_name(&name.text, true),
+            name: name.text.clone(),
+            vals,
+        });
     }
     let assign = match (head.text.as_str(), seg.len()) {
         ("export", 2) => &seg[1],
@@ -152,7 +178,11 @@ fn binding(seg: &[Word]) -> Option<(String, Vec<String>)> {
         return None;
     }
     let (k, v) = assign.text.split_once('=')?;
-    (is_name(k, true) && visible_value(v)).then(|| (k.to_string(), vec![v.to_string()]))
+    (is_name(k, lowercase_only) && visible_value(v)).then(|| Binding {
+        steering: !is_name(k, true),
+        name: k.to_string(),
+        vals: vec![v.to_string()],
+    })
 }
 
 /// Every name a word expands: `$NAME` and `${NAME…}`. Over-reports on purpose
@@ -337,6 +367,21 @@ pub(super) fn expand(
     segs: Vec<Vec<Word>>,
     in_subst: bool,
 ) -> Option<(Vec<Vec<Word>>, HashSet<String>)> {
+    expand_with(segs, in_subst, Names::Proof)
+}
+
+/// [`expand`] for the tier deny-list scan, never for a read proof: an
+/// uppercase name is expanded too, and its binding segment is kept, so the
+/// result holds every word the proof's would plus the values it substitutes.
+pub(super) fn expand_for_scan(segs: Vec<Vec<Word>>) -> Option<Vec<Vec<Word>>> {
+    expand_with(segs, false, Names::Scan).map(|(segs, _)| segs)
+}
+
+fn expand_with(
+    segs: Vec<Vec<Word>>,
+    in_subst: bool,
+    names: Names,
+) -> Option<(Vec<Vec<Word>>, HashSet<String>)> {
     let mut vars: HashMap<String, Vec<String>> = HashMap::new();
     let mut opaque: HashSet<String> = HashSet::new();
     let exported = exported_names(&segs);
@@ -352,7 +397,15 @@ pub(super) fn expand(
             }
             continue;
         }
-        if let Some((name, vals)) = binding(s) {
+        if let Some(Binding {
+            name,
+            vals,
+            steering,
+        }) = binding(s, names)
+        {
+            if steering {
+                body.push(s.to_vec());
+            }
             if vals.iter().any(|v| v.contains(MARK)) {
                 // `x=a$(…)`: output glued to text word-splits into anything.
                 if !vals.iter().all(|v| !v.contains(MARK) || is_marker(v)) {

@@ -51,11 +51,30 @@ fn the_same_shapes_with_an_acting_body_keep_their_tier() {
         ("cat f | ssh h 'cat > x'", RiskTier::NetworkEgress),
         ("export PATH=/tmp; ls", RiskTier::Write),
         ("for c in sudo; do $c ls; done", RiskTier::Write),
+        // R2f must not hide a loop value from the deny-list: the loop name is
+        // refused for the read proof, but its values still reach the scan.
+        (
+            r#"for X in push; do git "$X"; done"#,
+            RiskTier::NetworkEgress,
+        ),
+        (r#"for C in sudo; do $C ls; done"#, RiskTier::Privileged),
     ] {
         assert!(
             tier(cmd) >= want,
             "cmd: {cmd} tiered {:?}, want >= {want:?}",
             tier(cmd)
         );
+    }
+}
+
+/// R2f: an uppercase loop name is never proved read, whatever the body.
+#[test]
+fn an_uppercase_loop_name_is_never_a_read() {
+    for cmd in [
+        "for PATH in /x/bin; do ls; done",
+        r#"for IFS in s; do cat "$IFS"; done"#,
+        "for F in a.txt; do cat $F; done",
+    ] {
+        assert_ne!(tier(cmd), RiskTier::Read, "cmd: {cmd}");
     }
 }
