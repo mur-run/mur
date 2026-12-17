@@ -44,11 +44,16 @@ fn on_disk(home: &Path, id: &str) -> Job {
 /// Assert the queue lock is held exclusively right now, by non-blocking
 /// attempts on a fresh handle: an operation that skipped the lock lets the
 /// exclusive attempt succeed, and one that took it only shared lets the
-/// shared attempt succeed. The handle is opened for writing like the real
-/// lock's, since some filesystems refuse an exclusive lock on a read handle.
+/// shared attempt succeed. The handle is opened read-write: some filesystems
+/// refuse an exclusive lock on a read-only handle, and POSIX record locks
+/// refuse a shared one on a write-only handle.
 fn assert_queue_locked(home: &Path) {
     let path = store::state_dir(home, "dev").join(QUEUE_LOCK_FILE);
-    let probe = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    let probe = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
     let contended = fs2::lock_contended_error().kind();
     let err = probe
         .try_lock_exclusive()
