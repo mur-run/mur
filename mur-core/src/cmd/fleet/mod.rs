@@ -34,5 +34,6 @@ pub mod show;
 pub(crate) mod sign_preflight;
 pub mod state_migrate;
 pub mod status;
+mod step_refs_warn;
 pub mod store;
 pub mod triage_report;

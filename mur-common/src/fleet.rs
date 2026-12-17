@@ -680,6 +680,10 @@ mod shared_name_tests {
     }
 }
 
+#[path = "fleet_step_refs.rs"]
+mod step_refs;
+pub use step_refs::UndeclaredStepRefs;
+
 #[cfg(test)]
 #[path = "fleet_limits_tests.rs"]
 mod limits_tests;
