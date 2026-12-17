@@ -241,3 +241,28 @@ fn an_interpreter_is_refused_where_its_opened_path_is_unknown() {
 fn trusted(_: &Path) -> bool {
     true
 }
+
+/// #2921: a literal the agent can rewrite names no interpreter — its
+/// `PT_INTERP` would otherwise be a read grant on any file the uid can
+/// open. The literal itself is still granted, and the report agrees. A
+/// symlink outside the write grant into it is judged on the opened path.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_writable_literal_keeps_its_rule_but_names_no_interpreter() {
+    let (_t, root) = root();
+    let work = root.join("work");
+    std::fs::create_dir(&work).unwrap();
+    let key = root.join("id_ed25519");
+    std::fs::write(&key, b"secret").unwrap();
+    let bin = work.join("tool");
+    std::fs::write(&bin, test_elf64_with_interp(&key.to_string_lossy())).unwrap();
+    let alias = root.join("tool-link");
+    std::os::unix::fs::symlink(&bin, &alias).unwrap();
+    let not_writable = |p: &Path| !p.starts_with(&work);
+    for lit in [&bin, &alias] {
+        let lits = std::slice::from_ref(lit);
+        let installed = paths(&open_exec_files(lits, &[], not_writable, any));
+        assert_eq!(installed, vec![lit.clone()], "{}", lit.display());
+        assert_eq!(report_exec_files(lits, not_writable, any), installed);
+    }
+}

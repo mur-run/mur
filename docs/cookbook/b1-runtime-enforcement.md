@@ -166,9 +166,12 @@ gated at two layers:
      for reading, and Landlock asks `ReadFile` for that open. Never granted
      either: an interpreter that is itself a denied `mur` CLI file. A literal that is also some
      other literal's interpreter still brings its own interpreter, so the
-     grants do not depend on allowlist order. An allowlisted
-     literal is trusted as it stands at seal time: whoever can rewrite
-     it already decides what it runs.
+     grants do not depend on allowlist order. A literal the agent can
+     rewrite — under an `fs_write` grant, as written or through an alias
+     that resolves there — keeps its own exec rule but names no
+     interpreter (#2921): otherwise rewriting its `PT_INTERP` would turn
+     any file the uid can open into a read grant at the next seal. A
+     kernel probe test pins this too.
    - **Windows**: the Job Object only caps memory and disables child
      breakaway; there is no exec-path allowlist enforcement at the OS
      layer — `spawn_allowed_paths` is enforced at the B0 hook layer only.

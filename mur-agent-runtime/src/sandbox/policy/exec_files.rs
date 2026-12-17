@@ -12,10 +12,12 @@
 //! its `PT_INTERP` adds no reach there — except that the interpreter rule
 //! also carries `ReadFile`, which is why an interpreter is granted only if it
 //! is a regular file, is not a denied `mur` CLI file, the caller's
-//! `interp_ok` accepts both its written path and the path of the object
+//! `grant_ok` accepts both its written path and the path of the object
 //! actually opened (the policy refuses the read-protected credential paths,
 //! so neither a doctored header nor a swap after the check can turn into a
-//! read grant on a key). `Execute` alone is no way out: the kernel opens an
+//! read grant on a key). The literal's own rule carries `ReadFile` too, so
+//! it passes the same `grant_ok` test: an allowlist entry under `keys/`, or
+//! a symlink into it, is no read grant either. `Execute` alone is no way out: the kernel opens an
 //! ELF interpreter `O_RDONLY | __FMODE_EXEC` (`fs/exec.c` `do_open_execat`),
 //! and Landlock asks `ReadFile` for that open (`security/landlock/fs.c`
 //! `get_required_file_open_access`).
@@ -50,8 +52,9 @@ pub(crate) struct ExecFile {
 /// A literal is dropped when it does not open as a regular file (missing, a
 /// directory, a symlink to one, a FIFO) or when the opened file is one of
 /// `deny` under any name — symlink, hard link, or a path through a symlinked
-/// directory all reach the same inode. Its interpreter is then never looked
-/// at. An interpreter is dropped on the same tests, and `interp_ok` must
+/// directory all reach the same inode — or when `grant_ok` refuses it
+/// ([`literal_refused`]). Its interpreter is then never looked at. An
+/// interpreter is dropped on the same tests, and `grant_ok` must
 /// accept both the path as written and the path of the object actually
 /// opened ([`opened_path`]); when the opened path cannot be read the
 /// interpreter is refused. Judging the opened object is what closes the
@@ -65,7 +68,7 @@ pub(crate) fn open_exec_files(
     literals: &[PathBuf],
     deny: &[PathBuf],
     literal_ok: impl Fn(&Path) -> bool,
-    interp_ok: impl Fn(&Path) -> bool,
+    grant_ok: impl Fn(&Path) -> bool,
 ) -> Vec<ExecFile> {
     let deny_ids: Vec<FileId> = deny.iter().filter_map(|d| FileId::of_path(d)).collect();
     let mut out: Vec<ExecFile> = Vec::new();
@@ -95,7 +98,7 @@ pub(crate) fn open_exec_files(
         let Some(id) = FileId::of_file(&file, literal) else {
             continue;
         };
-        if denied(literal, &id) {
+        if denied(literal, &id) || literal_refused(literal, &file, &grant_ok) {
             continue;
         }
         let interps = if expanded.contains(&id) || !literal_trusted(literal, &file, &literal_ok) {
@@ -106,7 +109,7 @@ pub(crate) fn open_exec_files(
         };
         admit(literal, file, id, &mut out);
         for interp in interps {
-            let Some(f) = open_interpreter(&interp, &interp_ok) else {
+            let Some(f) = open_interpreter(&interp, &grant_ok) else {
                 continue;
             };
             let Some(iid) = FileId::of_file(&f, &interp) else {
@@ -118,6 +121,21 @@ pub(crate) fn open_exec_files(
         }
     }
     out
+}
+
+/// Whether `grant_ok` refuses `literal` itself: its written path, or the
+/// object opened — so a symlink into a protected path, or a swap after the
+/// check, is judged on what the rule would bind. Where the opened path is
+/// unknown the canonical path stands in (no Landlock install runs there;
+/// only the report does). The literal rule carries `ReadFile`, so this is
+/// the same protected-path test an interpreter gets.
+fn literal_refused(literal: &Path, f: &File, grant_ok: &impl Fn(&Path) -> bool) -> bool {
+    let real = opened_path(f).or_else(|| std::fs::canonicalize(literal).ok());
+    let refused = !grant_ok(literal) || real.is_some_and(|r| !grant_ok(&r));
+    if refused {
+        tracing::warn!(path = %literal.display(), "exec literal is in a protected path; not granted");
+    }
+    refused
 }
 
 /// Whether `literal`'s `PT_INTERP` may name an interpreter: `literal_ok`
@@ -135,14 +153,14 @@ fn literal_trusted(literal: &Path, f: &File, literal_ok: &impl Fn(&Path) -> bool
     ok
 }
 
-/// `interp` opened as a regular file, kept only if `interp_ok` accepts the
+/// `interp` opened as a regular file, kept only if `grant_ok` accepts the
 /// path as written and the path of the opened object.
-fn open_interpreter(interp: &Path, interp_ok: &impl Fn(&Path) -> bool) -> Option<File> {
+fn open_interpreter(interp: &Path, grant_ok: &impl Fn(&Path) -> bool) -> Option<File> {
     let refused = |p: &Path| {
         tracing::warn!(path = %p.display(), "ELF interpreter is in a protected path; not granted");
         None
     };
-    if !interp_ok(interp) {
+    if !grant_ok(interp) {
         return refused(interp);
     }
     let f = open_regular(interp)?;
@@ -150,7 +168,7 @@ fn open_interpreter(interp: &Path, interp_ok: &impl Fn(&Path) -> bool) -> Option
         tracing::warn!(path = %interp.display(), "ELF interpreter's opened path is unknown; not granted");
         return None;
     };
-    if !interp_ok(&real) {
+    if !grant_ok(&real) {
         return refused(&real);
     }
     Some(f)
@@ -186,8 +204,8 @@ fn opened_path(_f: &File) -> Option<PathBuf> {
 
 /// The paths [`open_exec_files`] would grant, as `exec_reach` reports them:
 /// every literal as configured (the report predicts the configured reach;
-/// the kernel install re-checks each one), and each interpreter — as written
-/// and canonical — in literal order.
+/// the kernel install re-checks each one) except one `grant_ok` refuses,
+/// and each interpreter — as written and canonical — in literal order.
 ///
 /// Interpreters are decided by [`open_exec_files`] itself, so report and
 /// install cannot disagree on one. The single difference is `deny`: this is
@@ -197,7 +215,7 @@ fn opened_path(_f: &File) -> Option<PathBuf> {
 pub(crate) fn report_exec_files(
     literals: &[PathBuf],
     literal_ok: impl Fn(&Path) -> bool,
-    interp_ok: impl Fn(&Path) -> bool,
+    grant_ok: impl Fn(&Path) -> bool,
 ) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::new();
     let mut push = |p: PathBuf| {
@@ -206,8 +224,11 @@ pub(crate) fn report_exec_files(
         }
     };
     for literal in literals {
+        if open_regular(literal).is_some_and(|f| literal_refused(literal, &f, &grant_ok)) {
+            continue;
+        }
         push(literal.clone());
-        let opened = open_exec_files(std::slice::from_ref(literal), &[], &literal_ok, &interp_ok);
+        let opened = open_exec_files(std::slice::from_ref(literal), &[], &literal_ok, &grant_ok);
         for f in opened.into_iter().skip(1) {
             let canon = std::fs::canonicalize(&f.path).ok();
             push(f.path);

@@ -187,7 +187,7 @@ fn add_file_exec_rules(
         &policy.spawn_allowed_paths,
         deny,
         |p| policy.literal_interp_trusted(p),
-        |p| policy.interp_grantable(p),
+        |p| policy.exec_file_grantable(p),
     );
     for f in files {
         created = created
@@ -285,6 +285,8 @@ mod literal_exec_probe;
 mod strict_exec_probe;
 #[cfg(all(test, target_os = "linux"))]
 mod unix_connect_probe;
+#[cfg(all(test, target_os = "linux"))]
+mod writable_literal_interp_probe;
 
 #[cfg(test)]
 mod tests {

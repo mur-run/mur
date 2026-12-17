@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 mod build;
 mod deny_carve;
 mod elf_interp;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use elf_interp::test_elf64_with_interp;
 mod exec_deny;
 pub(crate) mod exec_files;
 mod no_delete;
@@ -304,7 +306,7 @@ impl SandboxPolicy {
         exec_files::report_exec_files(
             &self.spawn_allowed_paths,
             |p| self.literal_interp_trusted(p),
-            |p| self.interp_grantable(p),
+            |p| self.exec_file_grantable(p),
         )
     }
 
@@ -322,11 +324,12 @@ impl SandboxPolicy {
             .any(|f| writable.iter().any(|w| f.starts_with(w)))
     }
 
-    /// Whether an ELF interpreter read from an allowlisted literal may get a
-    /// file rule: not inside a read-protected credential path. The rule
-    /// carries `ReadFile`, so a doctored `PT_INTERP` must not become a read
-    /// grant the read partition would have dropped.
-    pub(crate) fn interp_grantable(&self, p: &Path) -> bool {
+    /// Whether an exec file rule — an allowlisted literal or the ELF
+    /// interpreter read from one — may be installed: not inside a
+    /// read-protected credential path. The rule carries `ReadFile`, so
+    /// neither an allowlist entry nor a doctored `PT_INTERP` may become a
+    /// read grant the read partition would have dropped.
+    pub(crate) fn exec_file_grantable(&self, p: &Path) -> bool {
         !self
             .launch_chain
             .partition_read_grants(&[p.to_path_buf()])
