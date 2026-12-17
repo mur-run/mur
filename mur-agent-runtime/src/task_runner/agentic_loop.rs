@@ -597,7 +597,14 @@ impl TaskRunner {
                                 &call.input,
                                 self.secrets.as_deref(),
                             ),
-                            outcome: crate::turn_ledger::Outcome::Denied(e.message.clone()),
+                            // Defensive: today's denial reasons never carry the
+                            // raw input, but the ledger is persisted (#2917 I2).
+                            outcome: crate::turn_ledger::Outcome::Denied(
+                                self.secrets.as_deref().map_or_else(
+                                    || e.message.clone(),
+                                    |v| v.mask(&e.message).into_owned(),
+                                ),
+                            ),
                             excerpt: None,
                         });
                         ledger.iterations = iteration;
