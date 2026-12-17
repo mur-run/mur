@@ -1,6 +1,6 @@
 //! Ephemeral parallel-jobs fan-out: build an in-memory DAG of rank-0
 //! `delegate_to` steps (one per job) and run it through `execute_dag` — no
-//! authored workflow/skill file. Generalizes fleet broadcast (`cmd/fleet/run.rs`)
+//! authored workflow/skill file. Generalizes fleet broadcast (`cmd/fleet/run/`)
 //! to per-job prompts with a free assignee. See
 //! `docs/superpowers/specs/2026-06-24-parallel-jobs-dynamic-fanout-design.md`.
 

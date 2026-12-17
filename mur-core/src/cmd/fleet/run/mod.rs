@@ -1,6 +1,17 @@
 //! `mur fleet run` — one iteration: fan the goal out to each member over the
 //! shared channel via the existing DAG executor (delegation), then print replies.
 
+mod exec_flags;
+mod procedure;
+
+pub use exec_flags::*;
+pub use procedure::*;
+
+#[cfg(test)]
+use exec_flags::{DEFAULT_DELEGATE_FANOUT, FANOUT_ENV};
+use exec_flags::{delegate_fanout, fanout_cap};
+use procedure::inject_worktree_routing;
+
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -74,111 +85,6 @@ fn member_replies(events: &[mur_common::channel::ChannelEvent], since: u64) -> V
         .collect()
 }
 
-/// Phase 1 "plan": one parallel delegate-step per member (or per track if parallel config present),
-/// each handed the goal (with approach injection for tracks).
-/// (Phase 2 replaces this with a router-produced DAG.)
-pub fn build_fleet_procedure(
-    goal: &str,
-    members: &[String],
-    parallel: Option<&ParallelConfig>,
-) -> Result<Procedure> {
-    // Partition mode: read the target file and build per-region steps.
-    if let Some(cfg) = parallel
-        && cfg.mode == ParallelMode::Partition
-        && let Some(part) = &cfg.partition
-    {
-        let source = std::fs::read(&part.target_file)
-            .with_context(|| format!("read partition target {}", part.target_file))?;
-        return build_partition_procedure(goal, &part.target_file, &source, members, &cfg.tracks);
-    }
-
-    let steps = if let Some(cfg) = parallel {
-        if members.is_empty() {
-            bail!("parallel fleet requires at least one member");
-        }
-        // Parallel tracks: one step per track with approach injection into goal
-        cfg.tracks
-            .iter()
-            .enumerate()
-            .map(|(i, track_cfg)| {
-                let injected_goal = format!("{goal}\n\nApproach: {}", track_cfg.approach);
-                let member = members
-                    .get(i % members.len())
-                    .cloned()
-                    .expect("members guard ensures non-empty");
-                ProcedureStep {
-                    description: format!("{}: {injected_goal}", track_cfg.name),
-                    intent: Some(injected_goal),
-                    delegate_to: Some(member),
-                    id: Some(track_cfg.name.clone()),
-                    ..Default::default()
-                }
-            })
-            .collect()
-    } else {
-        // Regular fleet: one step per member with same goal
-        members
-            .iter()
-            .map(|m| ProcedureStep {
-                description: format!("{m}: {goal}"),
-                intent: Some(goal.to_string()),
-                delegate_to: Some(m.clone()),
-                id: Some(m.clone()),
-                ..Default::default()
-            })
-            .collect()
-    };
-    Ok(Procedure {
-        variables: vec![],
-        steps,
-    })
-}
-
-/// Build a partition-mode procedure: one step per track, each constrained to its region.
-pub fn build_partition_procedure(
-    goal: &str,
-    target_file: &str,
-    source: &[u8],
-    members: &[String],
-    tracks: &[mur_common::parallel::TrackConfig],
-) -> Result<Procedure> {
-    if members.is_empty() {
-        bail!("partition fleet requires at least one member");
-    }
-    let units = extract_units(source, SupportedLanguage::Rust)?;
-    if units.is_empty() {
-        bail!("no semantic units found in {target_file}");
-    }
-    let track_names: Vec<String> = tracks.iter().map(|t| t.name.clone()).collect();
-    let plan = plan_partition(&units, &track_names)?;
-    validate_coverage(&plan, &units)?;
-
-    let steps = plan
-        .assignments
-        .iter()
-        .enumerate()
-        .map(|(i, assignment)| {
-            let constraint = region_prompt(target_file, &units, assignment);
-            let injected = format!("{goal}\n\n{constraint}");
-            let member = members
-                .get(i % members.len())
-                .cloned()
-                .expect("members guard ensures non-empty");
-            ProcedureStep {
-                description: format!("{}: {target_file} region", assignment.track_name),
-                intent: Some(injected),
-                delegate_to: Some(member),
-                id: Some(assignment.track_name.clone()),
-                ..Default::default()
-            }
-        })
-        .collect();
-    Ok(Procedure {
-        variables: vec![],
-        steps,
-    })
-}
-
 /// Pure goal resolver: explicit arg > oldest queued job > standing goal.
 /// Marks the chosen job Running (if a job was selected) before returning.
 /// Returns (resolved_goal, active_job_or_none).
@@ -205,89 +111,6 @@ pub fn resolve_run_goal(
         .map(|j| j.text.clone())
         .unwrap_or_else(|| standing_goal.to_string());
     Ok((goal, active))
-}
-
-/// Tier 1 worktree execution is gated (experimental, default OFF). When set,
-/// a fleet that has a `parallel:` block fans each track into its own git
-/// worktree instead of broadcasting to members in the shared checkout.
-pub const EXEC_FLAG_ENV: &str = "MUR_PARALLEL_EXEC";
-
-/// What a launcher sets [`EXEC_FLAG_ENV`] to when the run it starts must not
-/// take the worktree path. An explicit value, not an absent variable: `mur`
-/// loads `~/.mur/.env` at startup, and that fills in only what is not set.
-pub const EXEC_FLAG_OFF: &str = "0";
-
-// `pub` only so the binary's tests (`main.rs`) can reach it; not API.
-#[doc(hidden)]
-pub fn parallel_exec_enabled(force: bool) -> bool {
-    force || std::env::var(EXEC_FLAG_ENV).as_deref() == Ok("1")
-}
-
-/// Does a one-shot run of `fleet` fan its tracks into git worktrees? The run
-/// asks this to pick its path, and the daemon asks it to refuse that run for
-/// a sandboxed requester (`mur-daemon/src/fleet_dispatch.rs`): one rule, so
-/// the refusal cannot drift from what the run does.
-pub fn takes_worktree_path(fleet: &mur_common::fleet::Fleet, force: bool) -> bool {
-    parallel_exec_enabled(force) && fleet.parallel.is_some()
-}
-
-/// Concurrency cap for the fan-out — closes the unbounded-spawn gap documented
-/// on `DagExecOptions::max_concurrency` (N worktree agents must not cascade past
-/// API rate limits). At most `cores-2`, never below 1, never above the step count.
-/// Default bound on simultaneous DELEGATE steps.
-///
-/// `fanout_cap` bounds CPU, which is the right resource for worktree tracks
-/// (each one compiles). A delegated step compiles nothing: it is another
-/// agent's turn against the same local model gateway and the same upstream
-/// quota, so a CPU-shaped cap does not bound what actually saturates. Left
-/// uncapped, a six-member fleet dialed at once and every step died — two on
-/// local connect refusals, four hung until the step gave up, upstream 429s
-/// throughout, and not one recorded reason (fleet develop-rust, 2026-09-09).
-const DEFAULT_DELEGATE_FANOUT: usize = 3;
-
-/// Env override for `DEFAULT_DELEGATE_FANOUT`. A bigger local gateway or a
-/// higher upstream tier can afford more; `0` and garbage fall back to the
-/// default rather than to "unbounded", because unbounded is the bug.
-const FANOUT_ENV: &str = "MUR_FLEET_FANOUT";
-
-fn delegate_fanout(n_steps: usize) -> usize {
-    let want = std::env::var(FANOUT_ENV)
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .filter(|n| *n > 0)
-        .unwrap_or(DEFAULT_DELEGATE_FANOUT);
-    want.min(n_steps.max(1)).max(1)
-}
-
-fn fanout_cap(n_steps: usize) -> usize {
-    let cores = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4);
-    n_steps.min(cores.saturating_sub(2).max(1)).max(1)
-}
-
-/// Prompt-route each track's delegate step to work + commit INSIDE its own
-/// worktree, via the bash tool's existing per-call `cwd` parameter (Tier 1:
-/// no runtime change, best-effort isolation). Steps match tracks by `id`.
-fn inject_worktree_routing(procedure: &mut Procedure, tracks: &TrackSet) {
-    for step in &mut procedure.steps {
-        let Some(id) = step.id.clone() else { continue };
-        let Some(track) = tracks.tracks.iter().find(|t| t.config.name == id) else {
-            continue;
-        };
-        let wt = track.worktree_path.display();
-        let routing = format!(
-            "\n\nIMPORTANT — you are in an ISOLATED worktree; stay inside it:\n\
-             - Working directory is `{wt}`. Pass cwd=`{wt}` on EVERY bash/shell call.\n\
-             - Edit only files under `{wt}` (absolute paths). Never touch files outside it.\n\
-             - When finished, commit so your result can be merged:\n\
-             \x20   cd {wt} && git add -A && git commit -m \"{id}: done\""
-        );
-        match &mut step.intent {
-            Some(intent) => intent.push_str(&routing),
-            None => step.intent = Some(routing),
-        }
-    }
 }
 
 /// State captured when a gated parallel run creates its worktrees — used after
@@ -796,5 +619,4 @@ pub async fn cmd_fleet_run(
 }
 
 #[cfg(test)]
-#[path = "run_tests.rs"]
 mod tests;
