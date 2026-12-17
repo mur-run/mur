@@ -133,21 +133,26 @@ fn the_portable_forms_really_rebind_ifs_in_bash() {
     }
 }
 
-/// Pairs that differ only in the operator: the left side reads, the right
+/// Pairs that differ only in an assignment: the left side reads, the right
 /// side can assign. No opaque name appears, so the only thing that can tell
 /// the two apart is the expansion-assignment check itself (review of #2923).
 /// The words are quoted because an unquoted `${…}` and any `$((…))` are
 /// refused by other checks already, which would make a pair prove nothing.
+/// Arithmetic reads go through `n=1`: a name bound to plain digits is the
+/// only thing an arithmetic context may read (see `VALUE_FORMS`).
 const OPERATOR_PAIRS: &[(&str, &str)] = &[
     (r#"echo "${IFS-s}""#, r#"echo "${IFS=s}""#),
     (r#"echo "${IFS:-s}""#, r#"echo "${IFS:=s}""#),
-    (r#"echo "${a[IFS]}""#, r#"echo "${a[IFS=1]}""#),
-    (r#"echo "${#a[IFS]}""#, r#"echo "${#a[IFS=1]}""#),
-    (r#"echo "${y:IFS}""#, r#"echo "${y:IFS=1}""#),
-    (r#"echo "$[IFS]""#, r#"echo "$[IFS=1]""#),
-    (r#"echo "$[IFS]""#, r#"echo "$[IFS++]""#),
+    (r#"n=1; echo "${a[n]}""#, r#"n=1; echo "${a[IFS=n]}""#),
+    (r#"n=1; echo "${#a[n]}""#, r#"n=1; echo "${#a[IFS=n]}""#),
+    (r#"n=1; echo "${y:n}""#, r#"n=1; echo "${y:IFS=n}""#),
+    (r#"n=1; echo "$[n]""#, r#"n=1; echo "$[IFS=n]""#),
+    (r#"n=1; echo "$[n]""#, r#"n=1; echo "$[n++]""#),
     (r#"echo "${y:-${IFS-s}}""#, r#"echo "${y:-${IFS:=s}}""#),
-    (r#"echo "${y:-${a[IFS]}}""#, r#"echo "${y:-${a[IFS=1]}}""#),
+    (
+        r#"n=1; echo "${y:-${a[n]}}""#,
+        r#"n=1; echo "${y:-${a[IFS=n]}}""#,
+    ),
 ];
 
 fn pair_lines(form: &str) -> [String; 2] {
@@ -183,4 +188,108 @@ fn the_assigning_side_of_each_pair_is_held() {
 fn command_substitution_options_are_not_arithmetic() {
     let cmd = r#"y=$(ls --color=never f); echo "$y""#;
     assert_eq!(scope(cmd).as_deref(), Some("local:ro"), "cmd: {cmd}");
+}
+
+/// Bash evaluates a variable's value as arithmetic in turn, so a context
+/// with no operator in its source can still assign: the operator is in the
+/// value (review of #2923). Each line is held whatever position the guard
+/// sits in.
+const VALUE_FORMS: &[&str] = &[
+    r#"n=IFS=1; echo "${a[n]}""#,
+    r#"n=IFS=1; echo "${#a[n]}""#,
+    r#"n=IFS=1; echo "${y:n}""#,
+    r#"n=IFS=1; echo "${y:0:n}""#,
+    r#"n=IFS=1; echo "$[n]""#,
+    r#"n=IFS=1; echo "$((n))""#,
+    r#"n=IFS++; echo "${a[n]}""#,
+    r#"n=m; m=IFS=1; echo "${a[n]}""#,
+    r#"for n in 1 IFS=1; do echo "${a[n]}"; done"#,
+    r#"n=IFS=1; echo "${@:n}""#,
+    r#"echo "${a[n]}""#,
+];
+
+#[test]
+fn a_value_read_by_arithmetic_is_held() {
+    let passed: Vec<String> = VALUE_FORMS
+        .iter()
+        .flat_map(|f| pair_lines(f))
+        .filter(|cmd| scope(cmd).is_some())
+        .collect();
+    assert!(passed.is_empty(), "value forms let through: {passed:#?}");
+}
+
+/// Controls: arithmetic over names bound only to plain digits, or with no
+/// name at all, stays a read.
+#[test]
+fn arithmetic_over_digit_values_is_a_read() {
+    let bad: Vec<String> = [
+        r#"n=2; echo "${a[n]}""#,
+        r#"n=2; echo "${y:0:n}""#,
+        r#"for n in 1 2; do echo "${a[n]}"; done"#,
+        r#"echo "${a[1]}""#,
+        r#"echo "${a[@]}""#,
+        r#"echo "${y:-x}""#,
+    ]
+    .iter()
+    .flat_map(|f| pair_lines(f))
+    .filter(|cmd| scope(cmd).as_deref() != Some("local:ro"))
+    .collect();
+    assert!(bad.is_empty(), "refused reads: {bad:#?}");
+}
+
+/// The scanner itself skips a `$(…)` body and still sees `$((…))`; the
+/// classifier-level test above cannot show this, because the binding takes
+/// the `y=$(…)` word before the scanner sees it.
+#[test]
+fn the_scanner_skips_command_substitution_bodies() {
+    let none = |_: &str| false;
+    assert!(!shell_flow::expansion_may_assign(
+        "$(ls --color=never f)",
+        &none
+    ));
+    assert!(!shell_flow::expansion_may_assign(
+        "$( (ls --color=never) )",
+        &none
+    ));
+    assert!(shell_flow::expansion_may_assign("$((x--))", &none));
+    assert!(shell_flow::expansion_may_assign("$(( x ))", &none));
+}
+
+/// Known over-report, pinned: the operator check is shape-blind, so a read
+/// whose pattern or default merely contains `--` or `=` is held too.
+/// Narrowing it needs a parser for each `${…}` operator; refusing is safe.
+#[test]
+fn known_limitation_operator_text_in_a_pattern_is_held() {
+    for cmd in [r#"echo "${x#--}""#, r#"echo "${url:-http://h?a=b}""#] {
+        assert_eq!(scope(cmd), None, "cmd: {cmd}");
+    }
+}
+
+/// `VALUE_FORMS` is not vacuous: real bash assigns `IFS` through the value.
+#[test]
+#[cfg_attr(
+    mur_no_bash,
+    ignore = "no usable bash on PATH; see hitl/dest/bash_gate.rs"
+)]
+fn a_value_really_assigns_through_arithmetic_in_bash() {
+    use std::process::Command;
+    if !bash_or_skip("the arithmetic-value differential") {
+        return;
+    }
+    // `${#a[n]}` and the unbound `${a[n]}` are left out: bash 3.2 does not
+    // evaluate a subscript to count an unset array, and an unbound name
+    // assigns nothing. The classifier holds them all the same.
+    let skip = [r#"n=IFS=1; echo "${#a[n]}""#, r#"echo "${a[n]}""#];
+    for form in VALUE_FORMS.iter().filter(|f| !skip.contains(f)) {
+        let script = format!(r#"y=abc; set -- a b; {form} >/dev/null; printf '<%s>' "$IFS""#);
+        let out = Command::new("bash")
+            .args(["-c", &script])
+            .output()
+            .expect("run bash");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "<1>",
+            "form did not assign IFS: {form}"
+        );
+    }
 }

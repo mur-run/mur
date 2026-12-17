@@ -162,45 +162,120 @@ fn binding(seg: &[Word]) -> Option<(String, Vec<String>)> {
 /// not, and nothing in [`binding`] sees it. The tracker models every binding
 /// it trusts, so a word that can bind behind its back refuses the line.
 ///
-/// The check is shape-blind on purpose: any `=`, `++` or `--` inside a
-/// `${…}`, `$((…))` or `$[…]` body counts, nested bodies included. That
-/// over-reports (`${x:-a=b}`, `${x#--}`, a quoted literal); a false hit only
-/// refuses.
-fn assigns_in_expansion(w: &str) -> bool {
+/// The operator check is shape-blind on purpose: any `=`, `++` or `--`
+/// inside a `${…}`, `$((…))` or `$[…]` body counts, nested bodies included.
+/// That over-reports (`${x:-a=b}`, `${x#--}`, a quoted literal); a false hit
+/// only refuses.
+///
+/// The source text alone cannot prove arithmetic read-only, because bash
+/// evaluates a variable's value as an expression in turn: `n=IFS=1;
+/// echo "${a[n]}"` assigns with no operator inside the brackets. So every
+/// name an arithmetic context reads must be one `is_int` vouches for, a name
+/// the line binds only to plain decimal digits; anything else (unbound,
+/// opaque, a non-digit value, a name bound to another name) refuses.
+pub(super) fn expansion_may_assign(w: &str, is_int: &dyn Fn(&str) -> bool) -> bool {
     let b = w.as_bytes();
     let mut i = 0;
     while i + 1 < b.len() {
-        let close = match (b[i], b[i + 1]) {
-            (b'$', b'{') => b'}',
+        let (open, close, whole_arith) = match (b[i], b[i + 1]) {
+            (b'$', b'{') => (b'{', b'}', false),
             // `$((` only: a `$(…)` command-substitution body is split into
             // its own segments and tracked like the outer line.
-            (b'$', b'(') if b.get(i + 2) == Some(&b'(') => b')',
-            (b'$', b'[') => b']',
+            (b'$', b'(') if b.get(i + 2) == Some(&b'(') => (b'(', b')', true),
+            (b'$', b'[') => (b'[', b']', true),
             _ => {
                 i += 1;
                 continue;
             }
         };
-        let open = b[i + 1];
         let start = i + 2;
-        let (mut depth, mut j) = (1usize, start);
-        while j < b.len() && depth > 0 {
-            if b[j] == open {
-                depth += 1;
-            } else if b[j] == close {
-                depth -= 1;
-            }
-            j += 1;
-        }
-        let end = if depth == 0 { j - 1 } else { b.len() };
-        let body = &w[start..end];
+        let body = &w[start..start + closing(&b[start..], open, close)];
         if body.contains('=') || body.contains("++") || body.contains("--") {
+            return true;
+        }
+        let spans = if whole_arith {
+            vec![body]
+        } else {
+            param_arith(body)
+        };
+        if spans.iter().any(|s| arith_names(s).any(|n| !is_int(n))) {
             return true;
         }
         // Rescan from inside the body so nested expansions are seen too.
         i = start;
     }
     false
+}
+
+/// Length of `b` up to the byte that closes a body already opened once.
+fn closing(b: &[u8], open: u8, close: u8) -> usize {
+    let mut depth = 1usize;
+    for (j, &c) in b.iter().enumerate() {
+        if c == open {
+            depth += 1;
+        } else if c == close {
+            depth -= 1;
+            if depth == 0 {
+                return j;
+            }
+        }
+    }
+    b.len()
+}
+
+/// The parts of a `${…}` body bash evaluates as arithmetic: an indexed
+/// subscript (`a[…]`, also under `#` / `!`) and a substring offset and
+/// length (`x:…`, but not the `:-` `:=` `:?` `:+` operators).
+fn param_arith(body: &str) -> Vec<&str> {
+    let s = match body.strip_prefix(['#', '!']) {
+        Some(r) if !r.is_empty() => r,
+        _ => body,
+    };
+    let mut n = s
+        .find(|c: char| !(c == '_' || c.is_ascii_alphanumeric()))
+        .unwrap_or(s.len());
+    // `${@:1:n}`, `${*:n}` and the other one-character parameters.
+    if n == 0 && s.starts_with(['@', '*', '?', '$', '!', '#', '-']) {
+        n = 1;
+    }
+    let mut rest = &s[n..];
+    let mut out = Vec::new();
+    if let Some(r) = rest.strip_prefix('[') {
+        let end = closing(r.as_bytes(), b'[', b']');
+        let sub = &r[..end];
+        if sub != "@" && sub != "*" {
+            out.push(sub);
+        }
+        rest = r.get(end + 1..).unwrap_or("");
+    }
+    if let Some(r) = rest.strip_prefix(':')
+        && !r.starts_with(['-', '=', '?', '+'])
+    {
+        out.push(r);
+    }
+    out
+}
+
+/// Every identifier in an arithmetic span, with or without a `$`. A run that
+/// continues a number (`0x1f`) is not a name; base digits (`16#ff`) are
+/// over-reported, which only refuses.
+fn arith_names(span: &str) -> impl Iterator<Item = &str> {
+    let b = span.as_bytes();
+    let word = |c: u8| c == b'_' || c.is_ascii_alphanumeric();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        if word(b[i]) {
+            let j = (i..b.len()).find(|&j| !word(b[j])).unwrap_or(b.len());
+            if !b[i].is_ascii_digit() {
+                out.push(&span[i..j]);
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    out.into_iter()
 }
 
 /// Every name a word expands: `$NAME` and `${NAME…}`. Over-reports on purpose
@@ -425,10 +500,18 @@ pub(super) fn expand(
     }
     // A name that was ever opaque stays opaque, whatever else it was bound to.
     vars.retain(|n, _| !opaque.contains(n));
+    let is_int = |n: &str| {
+        vars.get(n).is_some_and(|vs| {
+            !vs.is_empty()
+                && vs
+                    .iter()
+                    .all(|v| !v.is_empty() && v.bytes().all(|c| c.is_ascii_digit()))
+        })
+    };
     for seg in &body {
         if seg
             .iter()
-            .any(|w| w.text.contains(MARK) || assigns_in_expansion(&w.text))
+            .any(|w| w.text.contains(MARK) || expansion_may_assign(&w.text, &is_int))
             || !resolved_heads(&seg[0], &vars)
                 .iter()
                 .all(|h| opaque_uses_ok(seg, h, &opaque))
