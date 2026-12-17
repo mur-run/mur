@@ -326,14 +326,18 @@ pub(super) fn track_dir_name(track: &TurnTrack) -> Option<String> {
     Some(track.path().file_name()?.to_str()?.to_string())
 }
 
-/// `<project>/target/<subdir>/<track-name>` for this track.
-pub(super) fn turn_target_dir_of(track: &TurnTrack) -> Option<PathBuf> {
-    let name = track.path().file_name()?.to_str()?;
-    Some(turn_target_dir(
-        track.project(),
-        &turn_target_subdir(),
-        name,
-    ))
+/// Every lane this track's builds used: the ones `bash` routed (which may
+/// sit in the main checkout under rule 2), plus `<project>/target/<subdir>/
+/// <track-name>` for a build that ran before routing was recorded.
+pub(super) fn turn_target_dirs_of(track: &TurnTrack) -> Vec<PathBuf> {
+    let mut dirs = crate::tools::bash_lane::take_routed(track.path());
+    if let Some(name) = track.path().file_name().and_then(|n| n.to_str()) {
+        let own = turn_target_dir(track.project(), &turn_target_subdir(), name);
+        if !dirs.contains(&own) {
+            dirs.push(own);
+        }
+    }
+    dirs
 }
 
 /// Delete the destroyed track's turn dir off this thread: a warm target is

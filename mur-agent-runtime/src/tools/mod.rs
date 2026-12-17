@@ -8,6 +8,7 @@ pub mod bash_control;
 pub mod bash_env;
 pub(crate) mod bash_guard;
 pub mod bash_jobs;
+pub mod bash_lane;
 pub mod bash_spool_sweep;
 pub mod bash_track;
 pub mod bash_trash;

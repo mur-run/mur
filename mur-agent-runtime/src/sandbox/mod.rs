@@ -5,6 +5,7 @@ pub mod policy;
 pub mod ppid_oracle;
 pub mod protected;
 pub mod reqwest_guard;
+pub mod sealed_exec;
 pub mod search_dirs;
 pub mod ssh_bypass;
 
@@ -104,6 +105,11 @@ pub fn apply(
     let dropped = policy.dropped.clone();
     let mut status = apply_policy(&policy)?;
     status.dropped = dropped;
+    // Build-lane routing asks this, never a rebuild (#2783). Only an
+    // enforcing seal restricts anything.
+    if status.enforcing {
+        sealed_exec::record(&policy);
+    }
     // Store for attestation. OnceLock: if called twice, second call is ignored.
     let _ = SANDBOX_STATUS.set(status.clone());
     Ok(status)

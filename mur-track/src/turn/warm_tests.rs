@@ -27,17 +27,22 @@ fn project() -> tempfile::TempDir {
     tmp
 }
 
+fn lane(p: &Path) -> Lane {
+    Lane {
+        checkout: p.to_path_buf(),
+        rel: PathBuf::new(),
+        subdir: WarmBuildCacheConfig::default().turn_target_subdir,
+        name: TRACK.to_string(),
+    }
+}
+
 fn dst(p: &Path) -> PathBuf {
-    turn_target_dir(
-        p,
-        &WarmBuildCacheConfig::default().turn_target_subdir,
-        TRACK,
-    )
+    lane(p).dir()
 }
 
 fn warm(p: &Path, cfg: &WarmBuildCacheConfig, free: FreeSpace) -> WarmOutcome {
     let track = git_track();
-    warm_with(p, track.path(), TRACK, cfg, free, fake_clone)
+    warm_with(&lane(p), track.path(), cfg, free, fake_clone)
 }
 
 fn git_in(dir: &Path, args: &[&str]) {
@@ -109,8 +114,18 @@ fn low_disk_skips_without_touching_dst() {
 #[test]
 fn sweep_runs_before_floor() {
     let p = project();
-    let orphan = turn_target_dir(p.path(), "turns", "turn-gone");
+    let orphan = p.path().join("target/turns/turn-gone");
     fs::create_dir_all(&orphan).unwrap();
+    // Markerless dirs get a grace period; a dead owner does not.
+    crate::turn::lane_owner::write_owner(
+        &p.path().join("target/turns"),
+        "turn-gone",
+        &crate::turn::lane_owner::LaneOwner {
+            path: p.path().join(".worktrees/turn-gone"),
+            pid: 999_999_999,
+        },
+    )
+    .unwrap();
     warm(p.path(), &Default::default(), scarce);
     assert!(
         !orphan.exists(),
@@ -151,9 +166,8 @@ fn warm_bumps_track_sources_past_the_cloned_target() {
     let before = std::time::SystemTime::now() - Duration::from_secs(60);
 
     let out = warm_with(
-        p.path(),
+        &lane(p.path()),
         track.path(),
-        TRACK,
         &Default::default(),
         plenty,
         fake_clone,
@@ -169,9 +183,8 @@ fn warm_skips_and_drops_clone_when_sources_cannot_be_listed() {
     let p = project();
     let not_git = tempfile::TempDir::new().unwrap();
     let out = warm_with(
-        p.path(),
+        &lane(p.path()),
         not_git.path(),
-        TRACK,
         &Default::default(),
         plenty,
         fake_clone,
@@ -192,9 +205,8 @@ fn warm_drops_clone_when_track_is_not_a_work_tree_root() {
     let nested = outer.path().join("gone-track");
     fs::create_dir_all(&nested).unwrap();
     let out = warm_with(
-        p.path(),
+        &lane(p.path()),
         &nested,
-        TRACK,
         &Default::default(),
         plenty,
         fake_clone,

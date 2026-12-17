@@ -1,4 +1,4 @@
-//! Warm a turn's Cargo target dir from the project's main `target/`.
+//! Warm a build lane from the `target/` it lives under.
 //!
 //! Runs once per turn, on its first build command: sweep orphaned turn dirs,
 //! check the disk floor, then COW-clone the reusable parts of the main target
@@ -6,7 +6,10 @@
 //! track to now (see [`freshen_sources`]). Every failure is a skip — the build
 //! then runs cold, never wrong.
 
-use super::target::{PROJECT_TARGET_DIR, sweep_orphan_turn_targets, turn_target_dir};
+use super::WORKTREES_DIR;
+use super::lane::Lane;
+use super::reclaim::LEGACY_GRACE;
+use super::target::sweep_lane_root;
 use crate::backend::cow::{CachePlan, CopyOutcome, copy_build_cache_filtered};
 use mur_common::config::WarmBuildCacheConfig;
 use std::io;
@@ -35,18 +38,14 @@ pub enum SkipReason {
     Failed(String),
 }
 
-/// Clone `<project>/target` into this turn's dir. Never fails: problems come
-/// back as [`WarmOutcome::Skipped`].
-pub fn warm_build_cache(
-    project: &Path,
-    track: &Path,
-    track_name: &str,
-    cfg: &WarmBuildCacheConfig,
-) -> WarmOutcome {
+/// Clone the lane's checkout target (`<checkout>/<rel>/target` — the main
+/// checkout's under rule 2) into the lane, then freshen `sources` (the track
+/// or worktree being built). Never fails: problems come back as
+/// [`WarmOutcome::Skipped`].
+pub fn warm_build_cache(lane: &Lane, sources: &Path, cfg: &WarmBuildCacheConfig) -> WarmOutcome {
     warm_with(
-        project,
-        track,
-        track_name,
+        lane,
+        sources,
         cfg,
         available_space,
         copy_build_cache_filtered,
@@ -61,9 +60,8 @@ fn available_space(p: &Path) -> io::Result<u64> {
 }
 
 fn warm_with(
-    project: &Path,
+    lane: &Lane,
     track: &Path,
-    track_name: &str,
     cfg: &WarmBuildCacheConfig,
     free: FreeSpace,
     clone: Clone,
@@ -71,18 +69,22 @@ fn warm_with(
     if !cfg.enabled {
         return WarmOutcome::Skipped(SkipReason::Disabled);
     }
-    let subdir = cfg.validated_subdir();
-    let dst = turn_target_dir(project, subdir, track_name);
+    let subdir = lane.subdir.as_str();
+    let dst = lane.dir();
     if dst.exists() {
         return WarmOutcome::AlreadyWarm;
     }
-    let src = project.join(PROJECT_TARGET_DIR);
+    let src = lane.target();
     if !src.is_dir() {
         return WarmOutcome::Skipped(SkipReason::NoSourceTarget);
     }
     // Before the floor check: an orphan sweep is what frees the space.
-    sweep_orphan_turn_targets(project, subdir);
-    match free(project) {
+    sweep_lane_root(
+        &lane.root(),
+        &lane.checkout.join(WORKTREES_DIR),
+        LEGACY_GRACE,
+    );
+    match free(&lane.checkout) {
         Ok(bytes) if bytes / BYTES_PER_GIB < cfg.min_free_gib => {
             return WarmOutcome::Skipped(SkipReason::LowDisk {
                 free_gib: bytes / BYTES_PER_GIB,

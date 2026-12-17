@@ -1,12 +1,18 @@
-//! Per-turn Cargo target dirs: `<project>/target/<subdir>/<track-name>/`.
+//! Per-turn Cargo target dirs (lanes): `<checkout>/target/<subdir>/<name>/`.
 //!
-//! The dir lives under the project's own `target/` because that is the path
+//! The dir lives under a checkout's own `target/` because that is the path
 //! the sandbox lets build scripts execute from; the track's private `target/`
-//! is not. Its name is the track's name, so a turn dir is live exactly while
-//! `<project>/.worktrees/<name>` exists — no lock, no PID, and it also covers
-//! turns owned by other agents in the same project.
+//! is not. Which checkout is [`super::lane::resolve_build_lane`]'s call.
+//!
+//! Liveness: a lane with an owner marker ([`super::lane_owner`]) is live while
+//! its owner's pid is alive or its path exists. A markerless lane (an older
+//! runtime, or a marker not written yet) is live while
+//! `<checkout>/.worktrees/<name>` exists, and is never swept before the
+//! grace period has passed.
 
 use super::WORKTREES_DIR;
+use super::lane_owner::{OWNERS_DIR, read_owner, remove_owner};
+use super::reclaim::LEGACY_GRACE;
 use crate::backend::cow::TMP_SUFFIX;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -54,6 +60,8 @@ pub fn remove_turn_target(dir: &Path) -> io::Result<()> {
     if let Err(e) = std::fs::rename(dir, &trash) {
         return if dir.exists() { Err(e) } else { Ok(()) };
     }
+    // The winner of the rename drops the marker: the lane it named is gone.
+    remove_owner(parent, &name.to_string_lossy());
     delete_trash(&trash)
 }
 
@@ -95,29 +103,47 @@ fn owning_turn(name: &std::ffi::OsStr) -> std::ffi::OsString {
     }
 }
 
-/// Remove every turn dir under `<project>/target/<subdir>/` whose worktree
-/// `<project>/.worktrees/<name>` is gone (a `<name>.tmp-<pid>` warm-cache
-/// scratch dir is judged by `<name>`), plus leftover `.trash-*` dirs from an
-/// interrupted delete. A missing `<subdir>` is an empty report, not an error.
+/// [`sweep_lane_root`] over `<project>/target/<subdir>/`, judging markerless
+/// lanes against `<project>/.worktrees/` with [`LEGACY_GRACE`].
 pub fn sweep_orphan_turn_targets(project: &Path, subdir: &str) -> SweepReport {
+    sweep_lane_root(
+        &project.join(PROJECT_TARGET_DIR).join(subdir),
+        &project.join(WORKTREES_DIR),
+        LEGACY_GRACE,
+    )
+}
+
+/// Remove every dead lane under `root`, plus leftover `.trash-*` dirs from an
+/// interrupted delete and markers whose lane and owner are both gone.
+///
+/// A lane (`<name>`, or a warm-cache scratch `<name>.tmp-<pid>` judged by
+/// `<name>`) is kept when its marker's owner is live. Without a marker it is
+/// kept while `<worktrees>/<name>` exists or it is younger than `grace`. A
+/// missing `root` is an empty report, not an error.
+pub fn sweep_lane_root(root: &Path, worktrees: &Path, grace: Duration) -> SweepReport {
     let mut report = SweepReport::default();
-    let root = project.join(PROJECT_TARGET_DIR).join(subdir);
-    let Ok(entries) = std::fs::read_dir(&root) else {
+    let Ok(entries) = std::fs::read_dir(root) else {
         return report;
     };
-    let worktrees = project.join(WORKTREES_DIR);
     for entry in entries.flatten() {
         let name = entry.file_name();
         let path = entry.path();
-        if name.to_string_lossy().starts_with(TRASH_PREFIX) {
+        let lossy = name.to_string_lossy();
+        if lossy == OWNERS_DIR {
+            continue;
+        }
+        if lossy.starts_with(TRASH_PREFIX) {
             // Another runtime may be deleting it right now; losing that race
             // is fine, so errors are ignored.
             let _ = std::fs::remove_dir_all(&path);
             continue;
         }
-        // A warm-cache clone in flight is `<turn>.tmp-<pid>`; it belongs to
-        // `<turn>`, so it is live exactly while that turn's worktree is.
-        if worktrees.join(owning_turn(&name)).exists() {
+        let owner = owning_turn(&name);
+        let live = match read_owner(root, &owner.to_string_lossy()) {
+            Some(o) => o.is_live(),
+            None => worktrees.join(&owner).exists() || younger_than(&path, grace),
+        };
+        if live {
             continue;
         }
         match remove_turn_target(&path) {
@@ -125,5 +151,34 @@ pub fn sweep_orphan_turn_targets(project: &Path, subdir: &str) -> SweepReport {
             Err(e) => report.failed.push((path, e.to_string())),
         }
     }
+    sweep_stale_markers(root);
     report
+}
+
+/// True when `path` changed less than `grace` ago. An unreadable age counts
+/// as young: a dir we cannot judge is kept.
+fn younger_than(path: &Path, grace: Duration) -> bool {
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .map(|t| t.elapsed().map_or(true, |age| age < grace))
+        .unwrap_or(true)
+}
+
+/// Drop markers whose lane dir is gone and whose owner is dead.
+fn sweep_stale_markers(root: &Path) {
+    let Ok(entries) = std::fs::read_dir(root.join(OWNERS_DIR)) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_stem().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if path.extension().is_none_or(|e| e != "json") || root.join(name).exists() {
+            continue;
+        }
+        if read_owner(root, name).is_some_and(|o| !o.is_live()) {
+            remove_owner(root, name);
+        }
+    }
 }

@@ -109,10 +109,34 @@ fn failed_promote_keeps_turn_dir() {
 }
 
 #[test]
+fn opening_a_track_keeps_a_young_markerless_dir() {
+    // Created a moment ago with no marker yet: could be a lane between
+    // creation and its marker write, so the grace period keeps it.
+    let (_td, project) = git_repo();
+    let young = turn_target_dir(&project, SUBDIR, "turn-unmarked");
+    fake_build(&young);
+    let (runner, _cwd) = runner_for(&project);
+    let open = runner.open_turn_track("t1").expect("track at a repo root");
+    assert!(young.exists());
+    let mut ledger = crate::turn_ledger::TurnLedger::default();
+    runner.close_turn_track("t1", open, &mut ledger);
+}
+
+#[test]
 fn opening_a_track_sweeps_orphan_turn_dirs() {
     let (_td, project) = git_repo();
     let orphan = turn_target_dir(&project, SUBDIR, "turn-crashed");
     fake_build(&orphan);
+    // A crashed turn left its marker behind: dead pid, track gone.
+    mur_track::turn::lane_owner::write_owner(
+        orphan.parent().unwrap(),
+        "turn-crashed",
+        &mur_track::turn::lane_owner::LaneOwner {
+            path: project.join(".worktrees/turn-crashed"),
+            pid: 999_999_999,
+        },
+    )
+    .unwrap();
     let (runner, _cwd) = runner_for(&project);
 
     let open = runner.open_turn_track("t1").expect("track at a repo root");

@@ -25,6 +25,8 @@ mod sentinel;
 
 #[cfg(any(test, feature = "test-support"))]
 pub use occupied::testing as occupancy_testing;
+pub mod lane;
+pub mod lane_owner;
 pub mod target;
 pub mod warm;
 
