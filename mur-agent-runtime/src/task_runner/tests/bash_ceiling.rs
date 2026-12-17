@@ -97,6 +97,8 @@ struct Wiring {
     /// No notifier is wired, so a prompt has nowhere to go. (Dropping the
     /// pending-approvals table instead would skip the agentic loop entirely.)
     no_approval_channel: bool,
+    /// A vault whose values must never reach a record, whole or in part.
+    secrets: Option<Arc<crate::secrets::SecretVault>>,
 }
 
 async fn run_wired(
@@ -134,6 +136,9 @@ async fn run_wired(
     }
     if let Some(s) = store {
         runner = runner.with_decision_store(s);
+    }
+    if let Some(v) = wiring.secrets.clone() {
+        runner = runner.with_secrets(v);
     }
     let mut spec = loop_spec("bash-ceiling");
     if wiring.caller_cannot_approve {
@@ -357,4 +362,41 @@ async fn a_refusal_with_no_approval_channel_is_recorded() {
     assert!(r.asked.is_empty(), "{:?}", r.asked);
     assert_eq!(r.records.len(), 1, "{:?}", r.records);
     assert_eq!(r.records[0]["tier"], "network-egress");
+}
+
+/// Spec 2026-12-15 §5.2 (review M1): the record masks the whole command and
+/// then cuts it. `mask` replaces whole values only, so a cut through a
+/// secret used to leave a part of it that nothing could find.
+#[tokio::test]
+async fn a_secret_across_the_preview_cap_is_masked_not_cut() {
+    use crate::tools::guarded::bash_ceiling::COMMAND_PREVIEW_CHARS;
+    const SECRET: &str = "sk-probe-abcdefghijklmnop";
+    // How many of the secret's chars fall before the cap.
+    const BEFORE_CAP: usize = 10;
+    let vault = crate::secrets::SecretVault::new();
+    vault.set("PROBE_TOKEN", SECRET).expect("set");
+    let head = "git push origin main # ";
+    let pad = "x".repeat(COMMAND_PREVIEW_CHARS - BEFORE_CAP - head.chars().count());
+    let cmd = format!("{head}{pad}{SECRET}");
+    let r = run_wired(
+        &cmd,
+        FloorWaiver::Off,
+        None,
+        true,
+        Wiring {
+            secrets: Some(Arc::new(vault)),
+            ..Wiring::default()
+        },
+    )
+    .await;
+    assert_eq!(r.records.len(), 1, "the call must stop and be recorded");
+    let command = r.records[0]["command"].as_str().expect("command");
+    assert!(
+        !command.contains(&SECRET[..BEFORE_CAP]),
+        "part of the secret was recorded: {command}"
+    );
+    assert!(
+        command.chars().count() <= COMMAND_PREVIEW_CHARS + 1,
+        "the cap still holds"
+    );
 }

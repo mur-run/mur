@@ -11,7 +11,7 @@
 //! tools to a spawned CLI — without that caller becoming a second path.
 //! See `docs/superpowers/specs/2026-09-16-mur-tool-mcp-server-design.md`.
 
-mod bash_ceiling;
+pub(crate) mod bash_ceiling;
 mod denial_escalation;
 mod headless;
 pub(crate) mod hook_gate;
