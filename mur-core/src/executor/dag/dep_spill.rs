@@ -38,6 +38,17 @@ impl DepSpill {
     /// safe path segment: there is no run directory to name, so the excerpt
     /// falls back to the bare marker.
     pub(crate) fn for_run(mur_home: &Path, run_id: &str) -> Option<Self> {
+        Self::for_run_as(
+            mur_home,
+            run_id,
+            mur_common::paths::run_owner_from_env().as_deref(),
+        )
+    }
+
+    /// [`Self::for_run`] with the run owner passed in rather than read from
+    /// the environment, so the resolved path is testable without mutating
+    /// process-global env in parallel tests.
+    pub(super) fn for_run_as(mur_home: &Path, run_id: &str, owner: Option<&str>) -> Option<Self> {
         let Some(run) = safe_segment(run_id) else {
             if !run_id.is_empty() {
                 tracing::warn!(
@@ -47,9 +58,8 @@ impl DepSpill {
             }
             return None;
         };
-        let author = mur_common::paths::run_owner_from_env()
-            .unwrap_or_else(|| crate::channel_writer::CONTROL_PLANE_AGENT.to_string());
-        let dir = mur_common::paths::agent_shared_dir(mur_home, &author)
+        let author = owner.unwrap_or(crate::channel_writer::CONTROL_PLANE_AGENT);
+        let dir = mur_common::paths::agent_shared_dir(mur_home, author)
             .join(run)
             .join(SPILL_SUBDIR);
         Some(Self { dir })

@@ -12,7 +12,8 @@ fn dep_output_excerpt_counts_chars_not_bytes() {
 fn dep_output_excerpt_without_spill_says_nothing_was_saved() {
     let s = "研".repeat(DEP_OUTPUT_EXCERPT_MAX_CHARS + 5);
     let e = dep_output_excerpt("plan", &s, None);
-    assert!(e.starts_with(&"研".repeat(DEP_OUTPUT_EXCERPT_MAX_CHARS)));
+    let (kept, _) = e.split_once("\n…[truncated").expect("cut marker");
+    assert_eq!(kept, "研".repeat(DEP_OUTPUT_EXCERPT_MAX_CHARS));
     assert!(e.contains(&format!(
         "showing {DEP_OUTPUT_EXCERPT_MAX_CHARS} of {} chars",
         DEP_OUTPUT_EXCERPT_MAX_CHARS + 5
@@ -100,4 +101,62 @@ fn concurrent_spills_of_one_step_never_interleave() {
     });
     let got = std::fs::read_to_string(dir.path().join("dep-outputs/plan.md")).unwrap();
     assert!(got == a || got == b, "spill file is a mix of two writers");
+}
+
+/// The spill lands under the run owner's shared dir when one is named, and
+/// under the control plane's otherwise — resolved without touching the
+/// process environment, so this is safe under parallel tests.
+#[test]
+fn the_spill_dir_is_owned_by_the_run_owner_or_the_control_plane() {
+    let home = tempfile::tempdir().unwrap();
+    let shared = |agent: &str| {
+        mur_common::paths::agent_shared_dir(home.path(), agent)
+            .join("fleet-m-01a2")
+            .join("dep-outputs")
+    };
+    let s = "x".repeat(DEP_OUTPUT_EXCERPT_MAX_CHARS + 1);
+
+    let owned = DepSpill::for_run_as(home.path(), "fleet-m-01a2", Some("reviewer")).unwrap();
+    let e = dep_output_excerpt("plan", &s, Some(&owned));
+    let path = shared("reviewer").join("plan.md");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), s);
+    assert!(e.contains(&path.display().to_string()), "{e}");
+
+    let fallback = DepSpill::for_run_as(home.path(), "fleet-m-01a2", None).unwrap();
+    dep_output_excerpt("plan", &s, Some(&fallback));
+    let cp = crate::channel_writer::CONTROL_PLANE_AGENT;
+    assert!(shared(cp).join("plan.md").is_file());
+}
+
+/// When the spill directory itself cannot be created, the marker reports
+/// the failure and names no path.
+#[test]
+fn a_spill_dir_that_cannot_be_created_is_reported_not_named() {
+    let dir = tempfile::tempdir().unwrap();
+    // A regular file where a parent directory must go: create_dir_all fails.
+    let blocker = dir.path().join("blocker");
+    std::fs::write(&blocker, "not a dir").unwrap();
+    let spill_dir = blocker.join("dep-outputs");
+    let spill = DepSpill::at(spill_dir.clone());
+    let s = "x".repeat(DEP_OUTPUT_EXCERPT_MAX_CHARS + 1);
+    let e = dep_output_excerpt("plan", &s, Some(&spill));
+    assert!(e.contains("full output could not be saved"), "{e}");
+    assert!(!e.contains(&spill_dir.display().to_string()), "{e}");
+    assert!(!spill_dir.exists());
+}
+
+/// A 4-byte char straddling the cut: the excerpt keeps exactly the first
+/// MAX chars, char for char, and never splits the surrogate-sized char.
+#[test]
+fn the_cut_lands_exactly_on_a_char_boundary_next_to_a_4_byte_char() {
+    let head = format!("{}😀", "a".repeat(DEP_OUTPUT_EXCERPT_MAX_CHARS - 1));
+    let s = format!("{head}😀tail");
+    let e = dep_output_excerpt("plan", &s, None);
+    let (kept, marker) = e.split_once("\n…[truncated").expect("cut marker");
+    assert_eq!(kept, head);
+    assert_eq!(kept.chars().count(), DEP_OUTPUT_EXCERPT_MAX_CHARS);
+    assert!(marker.contains(&format!(
+        "showing {DEP_OUTPUT_EXCERPT_MAX_CHARS} of {} chars",
+        DEP_OUTPUT_EXCERPT_MAX_CHARS + 5
+    )));
 }
