@@ -9,6 +9,9 @@ use mur_common::agent::ToolPolicy;
 
 const SECRET: &str = "sk-probe-abcdefghijklmnop";
 const TAG: &str = "[SECRET:PROBE_TOKEN]";
+/// Shortest prefix of `SECRET` that counts as a leak: `sk-p` alone is too
+/// generic to prove anything, `sk-pr` and longer only comes from the value.
+const MIN_FRAGMENT: usize = 5;
 
 /// A `bash` that refuses and quotes the command, as `bash_guard` does.
 struct RefusingBash;
@@ -93,9 +96,19 @@ async fn a_secret_across_the_target_cut_is_masked_not_cut() {
     let head = "echo hi # ";
     let pad = "x".repeat(RUNAWAY_BACKSTOP - 1 - BEFORE_CUT - head.len());
     let row = remembered(&format!("{head}{pad}{SECRET}"), ToolPolicy::Allow).await;
+    // Any prefix of the value, not just the first `BEFORE_CUT` chars: a cut
+    // anywhere inside the value must leave none of it (#2917 review I3).
+    for n in MIN_FRAGMENT..=SECRET.len() {
+        assert!(
+            !row.target.contains(&SECRET[..n]),
+            "{n} chars of the secret were kept: {}",
+            row.target
+        );
+    }
+    // And the masking really ran: the tag's head survives the cut.
     assert!(
-        !row.target.contains(&SECRET[..BEFORE_CUT]),
-        "part of the secret was kept: {}",
+        row.target.contains("[SECRET:"),
+        "not masked: {}",
         row.target
     );
     assert!(

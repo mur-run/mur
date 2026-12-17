@@ -61,3 +61,24 @@ fn describe_target_drops_empty_args() {
         ""
     );
 }
+
+/// #2917 review I1: a value with surrounding whitespace sits at the edge of
+/// the command. Trimming first would strip that whitespace, `mask` would no
+/// longer match the stored value, and the whole secret would be saved.
+#[test]
+fn a_secret_with_edge_whitespace_is_masked_before_the_trim() {
+    for (name, value, cmd) in [
+        ("TRAIL", "sk-trail-abcdefgh\n", "echo sk-trail-abcdefgh\n"),
+        ("LEAD", " sk-lead-abcdefgh", " sk-lead-abcdefgh | wc -c"),
+    ] {
+        let vault = crate::secrets::SecretVault::new();
+        vault.set(name, value).unwrap();
+        let target = describe_target("bash", &serde_json::json!({"command": cmd}), Some(&vault));
+        let bare = value.trim();
+        assert!(!target.contains(bare), "{name}: secret kept: {target:?}");
+        assert!(
+            target.contains(&format!("[SECRET:{name}]")),
+            "{name}: not masked: {target:?}"
+        );
+    }
+}
