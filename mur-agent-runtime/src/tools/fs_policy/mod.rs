@@ -347,6 +347,17 @@ pub(crate) fn for_file_tools(
             fs.read.push(s);
         }
     }
+    // The shared skill store (#2914): read-only, as in the sandbox, from the
+    // same `agent_paths` helper as the kernel grant. Without it `read_file`
+    // refused a skill the sandbox lets `bash` read, and an `ask` answer
+    // (`read_file` only) could not open the skill it was told to follow.
+    // Never added to `write`: installs go through `mur skill install`.
+    if let Ok(skills) = crate::agent_paths::skills_root(agent_home) {
+        let s = skills.to_string_lossy().into_owned();
+        if !fs.read.contains(&s) {
+            fs.read.push(s);
+        }
+    }
     if let Some(mine) = crate::agent_paths::agent_shared_dir(agent_home) {
         let s = mine.to_string_lossy().into_owned();
         if !fs.write.contains(&s) {
@@ -721,5 +732,7 @@ mod consult_tests;
 mod effective_tests;
 #[cfg(test)]
 mod shared_area_tests;
+#[cfg(test)]
+mod skills_root_tests;
 #[cfg(test)]
 mod tests;

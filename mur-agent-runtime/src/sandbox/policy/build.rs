@@ -482,8 +482,11 @@ impl SandboxPolicy {
                 // (`bash`, MCP servers) can read the store too. It holds
                 // manifests and bundled scripts, no credentials; macOS has
                 // always allowed the read. The supervisor creates the
-                // directory before the seal, like the limits scope.
-                mur_common::skill::global_skills_root(mur_home),
+                // directory before the seal, like the limits scope. The
+                // file tools' read gate takes the same root from the same
+                // helper (#2914), so `read_file` agrees with `bash`.
+                crate::agent_paths::skills_root(agent_home)
+                    .unwrap_or_else(|_| mur_common::skill::global_skills_root(mur_home)),
             ] {
                 if std::fs::metadata(&p).is_ok() && !fs_read.contains(&p) {
                     fs_read.push(p);

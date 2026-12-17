@@ -50,6 +50,16 @@ pub fn shared_root(agent_home: &Path) -> Result<PathBuf, AgentPathError> {
     Ok(mur_common::paths::shared_dir(mur_home_of(agent_home)?))
 }
 
+/// `<mur_home>/skills/` for the agent at `agent_home`: the shared skill store
+/// every agent may read and none may write through its file tools. The one
+/// source for both the sandbox read grant and the file-tool read gate, so the
+/// two cannot drift (#2914). Same `<mur_home>` derivation as
+/// [`agent_scratch_dir`].
+pub fn skills_root(agent_home: &Path) -> Result<PathBuf, AgentPathError> {
+    let mur_home = mur_home_of(agent_home)?;
+    Ok(mur_common::skill::global_skills_root(mur_home))
+}
+
 /// `<mur_home>/shared/<agent>/` for the agent at `agent_home`: the only part
 /// of the shared area it may write. `None` for an agent without a usable
 /// identity — a home outside `<mur_home>/agents/<name>`, or a name that is
