@@ -153,11 +153,23 @@ gated at two layers:
      interpreter gets a file rule only alongside its literal, only if it
      is a regular file outside the read-protected credential paths —
      checked on the path as written and again on the object actually
-     opened, so a swap between check and bind is refused. An interpreter
-     with more than one name is also compared, by device and inode, with
-     every file under those credential paths, so a hard link to a key
-     planted outside them is refused too; if a credential path cannot be
-     read in full, such an interpreter is refused rather than guessed at.
+     opened, so a swap between check and bind is refused. The check is by
+     path, like every other read rule: a key with a second name outside
+     the credential paths would pass it, and would pass a plain `fs_read`
+     grant just the same. A sandboxed agent cannot make that name —
+     Landlock (`Refer`) refuses a `link` or `rename` out of a directory it
+     holds no right on, and a Linux kernel probe test pins this (the test
+     fails, not skips, on a kernel without Landlock). No inode scan of the
+     credential paths is done.
+     **Out of scope, by decision:** a second name for a key that already
+     exists when the agent seals, or that a process outside the sandbox
+     creates. Nothing in the sandbox refuses such a hard link — not this
+     check, not `fs_read`. Credential isolation assumes the credential
+     paths hold the only names of their files; a same-uid process outside
+     the sandbox can read the key directly and is not what this boundary
+     contains. `exec_reach` reports interpreters from the same code as the
+     install, but it opens the files itself and lists them before the
+     `mur` CLI denies, so the install at seal time is what is enforced.
      The rule cannot drop to `Execute` alone: the kernel opens the loader
      for reading, and Landlock asks `ReadFile` for that open. Never granted
      either: an interpreter that is itself a denied `mur` CLI file. A literal that is also some
