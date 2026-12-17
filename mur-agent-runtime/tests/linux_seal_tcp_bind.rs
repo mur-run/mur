@@ -18,7 +18,7 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 use tempfile::TempDir;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::process::{Child, Command};
 
@@ -173,6 +173,9 @@ async fn assert_sealed_runtime_accepts_tcp(mode: &str) {
         None
     })
     .await;
+    // Keep draining stderr for the rest of the test: an unread pipe fills up
+    // (~64 KiB) and the runtime then blocks on its next log write.
+    tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
     let seen = seen.join("\n");
     let addr = match ready {
         Ok(Some(line)) => {
@@ -199,20 +202,16 @@ async fn sealed_runtime_refuses_to_start_when_the_tcp_port_is_taken() {
     let tmp = TempDir::new().unwrap();
     let squatter = StdListener::bind("127.0.0.1:0").unwrap();
     let port = squatter.local_addr().unwrap().port();
-    let mut child = start(tmp.path(), port, "restricted");
-    let status = tokio::time::timeout(BUDGET, child.wait())
+    let child = start(tmp.path(), port, "restricted");
+    // `wait_with_output` reads stderr while waiting, so a chatty runtime can
+    // never block on a full pipe before it exits. On timeout the dropped
+    // child is killed (`kill_on_drop`).
+    let out = tokio::time::timeout(BUDGET, child.wait_with_output())
         .await
         .expect("runtime kept running with no TCP listener")
         .unwrap();
-    assert!(!status.success(), "startup must fail");
-    let mut log = String::new();
-    child
-        .stderr
-        .take()
-        .unwrap()
-        .read_to_string(&mut log)
-        .await
-        .unwrap();
+    assert!(!out.status.success(), "startup must fail");
+    let log = String::from_utf8_lossy(&out.stderr);
     assert!(
         log.contains("cannot bind the agent's TCP listener") && log.contains(&port.to_string()),
         "error must name the address:\n{log}"
