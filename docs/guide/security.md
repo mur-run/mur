@@ -253,8 +253,8 @@
   read only in the narrow shapes allowed beside an unseen value (`-n X`,
   `-z X`, `X = Y`, `X != Y`), so `y=$(test -f README.md)` asks while
   `test -f README.md` on its own does not. The substitution runs with the
-  variables of the line around it, and some `test` forms read an operand as a
-  variable name or as arithmetic, so the classifier cannot prove more there.
+  variables of the line around it, and `test -v` reads an operand as a
+  variable name, so the classifier cannot prove more there.
 - **A second opinion that can only add a prompt** — the static classifier
   rates an unknown command head as a plain write, so `python3 upload.py` runs
   under AUTO without asking. `mur agent perm intent-check <agent> <model_ref>`

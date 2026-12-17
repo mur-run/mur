@@ -342,8 +342,9 @@ fn substitution_outside_the_proved_shapes_still_asks() {
         r#"x=$(cat f); test "${x@P}" = 1"#,
         r#"x=$(cat f); [ "${!x}" = 1 ]"#,
         r#"x=$(cat f); echo "a$x""#,
-        // `-v` names a variable and `-eq` evaluates arithmetic; both expand
-        // an array index (`a[$(…)]`) in bash 4.2+.
+        // `-v` names a variable and expands an array index (`a[$(…)]`) in
+        // bash 4.2+. The integer operators take a plain integer in `test`/`[`
+        // but stay outside the fixed string shapes, so they are held too.
         r#"x=$(cat f); test -v "$x""#,
         r#"x=$(cat f); [ "$x" -eq 1 ]"#,
         r#"x=$(cat f); [ 1 -lt "$x" ]"#,
@@ -384,8 +385,8 @@ fn substitution_outside_the_proved_shapes_still_asks() {
         r#"x=$(cat f); y=x; echo "${arr[y]}""#,
         r#"x=$(cat f); y=x; ls "${arr[y]}""#,
         r#"x=$(cat f); y=x; echo "${arr[$y]}""#,
-        // `test -v` / `-eq` read a bare name too, with no `$` in the word:
-        // the fixed `test` shapes apply whenever an opaque name exists.
+        // `test -v` reads a bare name too, with no `$` in the word: the fixed
+        // `test` shapes apply whenever an opaque name exists.
         r#"x=$(cat f); test -v 'arr[x]'"#,
         r#"x=$(cat f); [ -v 'arr[x]' ]"#,
         r#"x=$(cat f); test "$x" = "${y:-a}""#,

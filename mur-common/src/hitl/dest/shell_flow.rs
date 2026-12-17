@@ -186,11 +186,14 @@ fn test_shape_ok(seg: &[Word], head: &str, opaque: &HashSet<String>) -> bool {
             .any(|n| opaque.contains(*n))
     };
     // `test`/`[` read some operands as more than a string: `-v` names a
-    // variable and `-eq` evaluates arithmetic, and both expand an array index
-    // (`a[$(…)]`) in bash 4.2+. An opaque value can itself *be* such an
-    // operator at run time, so checking literal words is not enough: beside
-    // an opaque value only the fixed shapes `OP X` and `X OP Y` are accepted,
-    // with OP a literal string operator, so every opaque word is an operand.
+    // variable and expands an array index (`a[$(…)]`) in bash 4.2+. The
+    // integer operators (`-eq`, `-lt`, …) take a plain integer here (bash
+    // evaluates arithmetic only inside `[[ ]]`), but they are held too: the
+    // rule allows the fixed string shapes rather than proving each operator.
+    // An opaque value can itself *be* an operator at run time, so checking
+    // literal words is not enough: beside an opaque value only the fixed
+    // shapes `OP X` and `X OP Y` are accepted, with OP a literal string
+    // operator, so every opaque word is an operand.
     let lit = |w: &Word, ops: &[&str]| !w.quoted && !uses(w) && ops.contains(&w.text.as_str());
     let mut args = &seg[1..];
     if head == "[" {
@@ -409,10 +412,10 @@ pub(super) fn expand(
     // `test -f README.md` is a read, and `y=$(test -n a)` stays a read. This
     // is a deliberate, conservative boundary, not an oversight: the body runs
     // with the variables of the shell around it, an opaque binding can come
-    // after the body in a loop, and `-v` / `-eq` read an operand as a name or
-    // as arithmetic, so "no opaque name in the body" proves nothing. Pinned
-    // by `known_limitation_a_test_inside_a_substitution_is_held`; narrowing
-    // it needs its own safety argument and security review (#2896).
+    // after the body in a loop, and `-v` reads an operand as a variable name
+    // (expanding an array index), so "no opaque name in the body" proves
+    // nothing. Pinned by `known_limitation_a_test_inside_a_substitution_is_held`;
+    // narrowing it needs its own safety argument and security review (#2896).
     let is_test = |seg: &Vec<Word>| {
         seg.first()
             .is_some_and(|h| TEST_HEADS.contains(&h.text.as_str()))
