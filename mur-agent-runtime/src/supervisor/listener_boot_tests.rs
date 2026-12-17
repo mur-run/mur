@@ -60,13 +60,13 @@ fn the_webhook_listener_is_bound_on_the_configured_address() {
     let p = profile_with("", &[], Some(("127.0.0.1", EPHEMERAL)));
     let bound = bind_before_seal(&p).unwrap();
     assert!(bound.tcp.is_none());
-    let addr = bound
-        .webhook
-        .expect("webhook listener bound")
-        .local_addr()
-        .unwrap();
+    // Held, not a temporary: the rebind check below needs it still listening.
+    let l = bound.webhook.expect("webhook listener bound");
+    let addr = l.local_addr().unwrap();
     assert!(addr.ip().is_loopback(), "{addr}");
     assert_ne!(addr.port(), EPHEMERAL);
+    // Already listening: a second bind on the same port is refused.
+    assert!(TcpListener::bind(addr).is_err());
 }
 
 #[test]
