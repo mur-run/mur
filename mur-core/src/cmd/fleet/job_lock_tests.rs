@@ -125,3 +125,29 @@ fn claiming_by_id_skips_older_queued_jobs() {
     assert_eq!(got.status, JobStatus::Running);
     assert_eq!(on_disk(tmp.path(), &older.id).status, JobStatus::Queued);
 }
+
+/// The next-queued claim reads the raw store: it skips a running and a
+/// canceled job, takes the oldest queued one, and leaves the running job's
+/// record exactly as it was (no reconcile under the lock).
+#[test]
+fn claiming_the_next_job_takes_the_oldest_queued_one_and_touches_nothing_else() {
+    let tmp = home_with_dev();
+    let home = tmp.path();
+    let mut running = enqueue_job(home, "dev", "running", "cli").unwrap();
+    running.status = JobStatus::Running;
+    save_job(home, "dev", &running).unwrap();
+    let canceled = enqueue_job(home, "dev", "canceled", "cli").unwrap();
+    assert!(matches!(
+        dequeue(home, "dev", &canceled.id).unwrap(),
+        Dequeue::Dequeued(_)
+    ));
+    let oldest = enqueue_job(home, "dev", "oldest", "cli").unwrap();
+    let newer = enqueue_job(home, "dev", "newer", "cli").unwrap();
+
+    let got = claim(home, "dev", Pick::NextQueued).unwrap().unwrap();
+    assert_eq!(got.id, oldest.id);
+    assert_eq!(on_disk(home, &newer.id).status, JobStatus::Queued);
+    let untouched = on_disk(home, &running.id);
+    assert_eq!(untouched.status, JobStatus::Running);
+    assert_eq!(untouched.finished_at, running.finished_at);
+}

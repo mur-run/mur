@@ -14,7 +14,7 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use mur_common::fleet::{Job, JobStatus};
 
-use super::jobs::{list_jobs_raw, next_queued, save_job};
+use super::jobs::{list_jobs_raw, save_job};
 use super::store;
 
 /// Lock file serializing claim and dequeue, in the fleet's state dir. It is
@@ -64,12 +64,17 @@ pub(crate) fn claim_with(
     between: &mut dyn FnMut(),
 ) -> Result<Option<Job>> {
     let _lock = queue_lock(mur_home, fleet)?;
-    let found = match pick {
-        Pick::NextQueued => next_queued(mur_home, fleet)?,
-        Pick::Id(id) => list_jobs_raw(mur_home, fleet)?
-            .into_iter()
-            .find(|j| j.id == id && j.status == JobStatus::Queued),
-    };
+    // The raw store, not `next_queued`: its reconcile only relabels `running`
+    // jobs, so it cannot change which queued job is oldest, and it reads the
+    // fleet's channel, which would hold the lock (and a waiting cancel) for
+    // as long as that read takes.
+    let found = list_jobs_raw(mur_home, fleet)?.into_iter().find(|j| {
+        j.status == JobStatus::Queued
+            && match pick {
+                Pick::NextQueued => true,
+                Pick::Id(id) => j.id == id,
+            }
+    });
     let Some(mut job) = found else {
         return Ok(None);
     };
