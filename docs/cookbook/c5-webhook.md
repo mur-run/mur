@@ -55,9 +55,9 @@ hmac_secret_ref: mur-agent:coach/WEBHOOK_HMAC
 | `file:/path/to/hmac` | a file with mode `0600` (a `.age` file is decrypted) |
 | `keychain:mur-agent/coach` | OS keychain, `service/account` form |
 
-`cmd:` is refused: the secret is read before the sandbox seals, and nothing may spawn a child process at that point. A missing `env:` variable or unreadable file fails the start with that error; only a missing keychain item suggests `secret-set`.
+`cmd:` is refused: the secret is read before the sandbox seals, and nothing may spawn a child process at that point. A missing `env:` variable or unreadable file fails the start with that error; only a missing keychain item suggests `secret-set`. An empty secret — an empty variable, or a file holding only whitespace — also fails the start, since an empty HMAC key would let anyone sign.
 
-A `service:account` ref whose service is literally `env`, `file` or `keychain` now reads as that scheme. Rewrite it in the `keychain:` form: `env:production` becomes `keychain:env/production`.
+A `service:account` ref whose service is literally `env`, `file`, `keychain` or `cmd` now reads as that scheme (and `cmd:` is refused). Rewrite it in the `keychain:` form: `env:production` becomes `keychain:env/production`, `cmd:production` becomes `keychain:cmd/production`.
 
 ## Sending — curl
 

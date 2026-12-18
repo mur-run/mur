@@ -211,6 +211,16 @@ fn a_scheme_named_service_is_reached_through_the_keychain_form() {
     );
     assert_eq!(parse_ref("file:x").unwrap(), SecretRef::File("x".into()));
     assert_eq!(parse_ref("keychain:file/x").unwrap(), keychain("file", "x"));
+    assert_eq!(
+        parse_ref("keychain:keychain/production").unwrap(),
+        keychain("keychain", "production")
+    );
+    // `cmd:production` is refused outright; the keychain form still reaches it.
+    assert!(parse_ref("cmd:production").is_err());
+    assert_eq!(
+        parse_ref("keychain:cmd/production").unwrap(),
+        keychain("cmd", "production")
+    );
 }
 
 #[test]
@@ -308,5 +318,35 @@ fn a_blank_file_secret_fails_the_start() {
         let p = profile_with(Some(&format!("file:{}", path.display())));
         let err = resolve_before_seal(&p, TIMEOUT).unwrap_err().to_string();
         assert!(err.contains("the secret is empty"), "{name}: {err}");
+    }
+}
+
+/// A `file:` path is shell-expanded before it is read, so an error quoting the
+/// expanded path would leak any variable in it. The whole chain must carry the
+/// ref as written, never the value.
+#[test]
+fn a_file_error_never_shows_the_expanded_path() {
+    const VAR: &str = "MUR_TEST_WEBHOOK_SECRET_2927_LEAK";
+    const SENTINEL: &str = "sentinel-value-must-not-appear";
+    let mut env = no_keychain();
+    env.set_var(VAR, SENTINEL);
+    let dir = tempfile::tempdir().unwrap();
+    // Missing file (FileRead) and, on unix, a world-readable one (FileMode).
+    let missing = format!("file:{}/${{{VAR}}}", dir.path().display());
+    let mut refs = vec![missing];
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.path().join(SENTINEL);
+        std::fs::write(&path, "k").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        refs.push(format!("file:{}/${{{VAR}}}", dir.path().display()));
+    }
+    for r in refs {
+        let p = profile_with(Some(&r));
+        let err = resolve_before_seal(&p, TIMEOUT).unwrap_err();
+        let chain = format!("{err:#} / {err:?}");
+        assert!(!chain.contains(SENTINEL), "{chain}");
+        assert!(chain.contains(&format!("${{{VAR}}}")), "{chain}");
     }
 }

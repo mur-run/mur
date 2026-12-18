@@ -113,9 +113,7 @@ where
         // Anything else — a backend error, an unset `env:` var, an unreadable
         // `file:` — is reported as itself: `secret-set` writes the keychain,
         // so it is not the fix for these.
-        Ok(Err(e)) => {
-            Err(anyhow::Error::new(e).context(format!("read webhook HMAC secret {shown}")))
-        }
+        Ok(Err(e)) => Err(report(e, shown)),
         Err(RecvTimeoutError::Timeout) => anyhow::bail!(
             "read webhook HMAC secret {shown}: the keychain did not answer within {timeout:?} \
              — most likely an authorisation prompt nobody is there to click",
@@ -126,6 +124,24 @@ where
             "read webhook HMAC secret {shown}: the keychain read failed without an answer"
         ),
     }
+}
+
+/// Wrap a read error under the ref as configured. A `file:` path is
+/// shell-expanded before it is read, so `FileRead` / `FileMode` /
+/// `AgeDecrypt` can carry the EXPANDED path — and `file:/x/${HOOK_KEY}` would
+/// put the variable's value into the error chain. Those are rebuilt from the
+/// error kind alone and not chained; the rest carry no path and stay chained
+/// so callers can still match the `SecretError`.
+fn report(e: SecretError, shown: &str) -> anyhow::Error {
+    let kind = match &e {
+        SecretError::FileRead { source, .. } => {
+            format!("cannot read the file ({})", source.kind())
+        }
+        SecretError::FileMode(_) => "the file's mode is not 0600".to_string(),
+        SecretError::AgeDecrypt(_) => "the file could not be decrypted".to_string(),
+        _ => return anyhow::Error::new(e).context(format!("read webhook HMAC secret {shown}")),
+    };
+    anyhow::anyhow!("read webhook HMAC secret {shown}: {kind}")
 }
 
 #[cfg(test)]
