@@ -151,6 +151,12 @@ pub async fn serve_unix_listener(
                 refuse(stream, &reason).await;
                 return;
             }
+            // Taken before the split: a duplicate the hangup watcher below
+            // can poll without touching the writer's own registration.
+            let hangup_fd = {
+                use std::os::fd::AsFd;
+                stream.as_fd().try_clone_to_owned().ok()
+            };
             let (read, write) = stream.into_split();
             let write = std::sync::Arc::new(tokio::sync::Mutex::new(write));
             let w_notif = write.clone();
@@ -180,6 +186,15 @@ pub async fn serve_unix_listener(
                     }
                     let _ = w.flush().await;
                 }
+            });
+            // A peer that hangs up while a request is being served is not seen
+            // by the read loop (it is inside `dispatch`). Closing the frame
+            // queue on hangup is what tells a running turn its client is gone
+            // (`hitl::client_gone`), even when the turn writes nothing.
+            let gone = req_notif_task.abort_handle();
+            let hangup_task = tokio::spawn(async move {
+                super::hangup::hung_up(hangup_fd).await;
+                gone.abort();
             });
             let peer_pid = peer.map(|p| p.pid);
             // Decided once per connection, like the accepts_from gate. No
@@ -238,6 +253,7 @@ pub async fn serve_unix_listener(
                 req_notif_task.abort();
             }
             notif_task.abort();
+            hangup_task.abort();
         });
     }
 }

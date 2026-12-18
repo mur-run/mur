@@ -6,9 +6,11 @@
 //! by nobody, and a call parked at the ordinary timeout (#2770) stayed in
 //! `hitl/pending` for the full [`super::parked::BACKGROUND_PARK_MAX`].
 //!
-//! The connection's frame queue closes once its writer finds the peer gone
-//! (the turn's heartbeat guarantees a write at least every interval). That is
-//! the signal watched here. The turn then becomes a background turn, so its
+//! The connection's frame queue closes once the peer is gone: the unix
+//! socket closes it as soon as the peer fully hangs up
+//! ([`crate::transport::hangup`]), even for an A2A v1 stream that writes
+//! nothing while it waits; elsewhere a failed write does (the legacy
+//! heartbeat bounds that to one interval). That is the signal watched here. The turn then becomes a background turn, so its
 //! approval can still be answered from `mur agent hitl approve` or the inbox,
 //! but only for [`super::parked::DISCONNECTED_PARK_MAX`].
 

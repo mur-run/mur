@@ -300,3 +300,78 @@ async fn a_response_is_never_written_ahead_of_its_handlers_frames() {
     let want: Vec<Value> = (0..200).map(|i| json!(i)).chain([json!("last")]).collect();
     assert_eq!(seen, want);
 }
+
+/// Waits, silently, for its connection's frame queue to close: the way a v1
+/// turn parked on an approval waits (no heartbeat, no writes). Reports
+/// whether the close was seen within the window.
+struct Silent(mpsc::Sender<bool>);
+
+#[async_trait]
+impl MethodHandler for Silent {
+    async fn handle(&self, _p: Option<Value>, c: &RequestContext) -> Result<Value, HandlerError> {
+        let n = c.notifier.clone().expect("socket requests carry a sink");
+        let seen = tokio::time::timeout(HANGUP_WINDOW, n.closed())
+            .await
+            .is_ok();
+        let _ = self.0.send(seen).await;
+        Ok(json!({ "closed": seen }))
+    }
+}
+
+const HANGUP_WINDOW: std::time::Duration = std::time::Duration::from_secs(3);
+
+async fn serve_silent() -> (tempfile::TempDir, PathBuf, mpsc::Receiver<bool>) {
+    let (tx, rx) = mpsc::channel(1);
+    let mut d = Dispatcher::new();
+    d.register("wait", Box::new(Silent(tx)));
+    let dir = tempfile::Builder::new()
+        .prefix("thup")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let sock = dir.path().join("a.sock");
+    let (_tx, nrx) = mpsc::channel(1);
+    tokio::spawn(serve_unix(Arc::new(d), sock.clone(), nrx));
+    for _ in 0..100 {
+        if sock.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    (dir, sock, rx)
+}
+
+#[tokio::test]
+async fn a_peer_that_hangs_up_mid_request_closes_its_frame_queue() {
+    let (_dir, sock, mut seen) = serve_silent().await;
+    let mut s = tokio::net::UnixStream::connect(&sock).await.unwrap();
+    let req = json!({"jsonrpc": "2.0", "id": 1, "method": "wait"});
+    s.write_all(format!("{req}\n").as_bytes()).await.unwrap();
+    // Let the request reach the handler before leaving.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    drop(s);
+    assert_eq!(
+        seen.recv().await,
+        Some(true),
+        "a silent request never learned its client was gone"
+    );
+}
+
+#[tokio::test]
+async fn a_half_closed_peer_still_gets_its_reply() {
+    let (_dir, sock, mut seen) = serve_silent().await;
+    let s = tokio::net::UnixStream::connect(&sock).await.unwrap();
+    let (r, mut w) = s.into_split();
+    let req = json!({"jsonrpc": "2.0", "id": 1, "method": "wait"});
+    w.write_all(format!("{req}\n").as_bytes()).await.unwrap();
+    // `nc -N`: done sending, still listening.
+    w.shutdown().await.unwrap();
+    assert_eq!(
+        seen.recv().await,
+        Some(false),
+        "a half-close read as a hangup"
+    );
+    let mut lines = BufReader::new(r).lines();
+    let line = lines.next_line().await.unwrap().expect("reply was lost");
+    let v: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(v["result"]["closed"], json!(false));
+}

@@ -2,6 +2,8 @@
 pub mod stdio;
 
 #[cfg(unix)]
+pub mod hangup;
+#[cfg(unix)]
 pub mod unix_socket;
 
 pub mod noise;
