@@ -64,14 +64,27 @@ const QUOTING: &[char] = &['"', '\'', '\\'];
 /// The trigger to record when `cmd` may open a raw socket, `None` when it
 /// cannot. Raise-only: a `Some` costs one ask.
 ///
-/// Names the socket path that appears first, read through a continuation;
-/// [`TRIGGER_EITHER`] when only an expanded redirect target matched.
+/// Names the socket path that appears first in the line, read through a
+/// continuation, whether it was spelled plainly or only became one once a
+/// redirect target's quotes were removed (#2936); [`TRIGGER_EITHER`] only
+/// when no target names a path outright.
 pub(super) fn socket_trigger(cmd: &str) -> Option<&'static str> {
     let lower = cmd.replace(LINE_CONTINUATION, "").to_ascii_lowercase();
-    first_socket_path(&lower).or_else(|| {
-        redirect_targets(&lower)
+    let targets = redirect_targets_at(&lower);
+    let in_text = first_socket_path_at(&lower);
+    let in_target = targets
+        .iter()
+        .filter_map(|(at, t)| socket_path_target(t).map(|trigger| (*at, trigger)))
+        .min_by_key(|&(at, _)| at);
+    let first = match (in_text, in_target) {
+        (Some(a), Some(b)) => Some(if b.0 < a.0 { b } else { a }),
+        (a, b) => a.or(b),
+    };
+    first.map(|(_, trigger)| trigger).or_else(|| {
+        targets
             .iter()
-            .find_map(|t| socket_target(t))
+            .any(|(_, t)| expanded_socket_target(t))
+            .then_some(TRIGGER_EITHER)
     })
 }
 
@@ -83,60 +96,75 @@ pub(super) fn opens_raw_socket(cmd: &str) -> bool {
 
 /// The trigger of the socket path that appears first in `text`.
 fn first_socket_path(text: &str) -> Option<&'static str> {
+    first_socket_path_at(text).map(|(_, trigger)| trigger)
+}
+
+/// [`first_socket_path`] with the byte offset it was found at.
+fn first_socket_path_at(text: &str) -> Option<(usize, &'static str)> {
     SOCKET_PATHS
         .iter()
         .filter_map(|&(path, trigger)| text.find(path).map(|at| (at, trigger)))
         .min_by_key(|&(at, _)| at)
-        .map(|(_, trigger)| trigger)
 }
 
 /// Every redirect target in `cmd`, quotes and backslashes removed.
+#[cfg(test)]
 fn redirect_targets(cmd: &str) -> Vec<String> {
-    let chars: Vec<char> = cmd.chars().collect();
+    redirect_targets_at(cmd)
+        .into_iter()
+        .map(|(_, t)| t)
+        .collect()
+}
+
+/// [`redirect_targets`], each with the byte offset its word starts at.
+fn redirect_targets_at(cmd: &str) -> Vec<(usize, String)> {
+    let chars: Vec<(usize, char)> = cmd.char_indices().collect();
     let mut out = Vec::new();
     let mut i = 0;
     while i < chars.len() {
-        if !REDIRECT_OPS.contains(&chars[i]) {
+        if !REDIRECT_OPS.contains(&chars[i].1) {
             i += 1;
             continue;
         }
         let mut j = i + 1;
-        while j < chars.len() && OP_TAIL.contains(&chars[j]) {
+        while j < chars.len() && OP_TAIL.contains(&chars[j].1) {
             j += 1;
         }
         // The whole run is one operator: the next scan starts past it, so
         // each character is visited once.
         i = j;
-        while j < chars.len() && chars[j].is_whitespace() {
+        while j < chars.len() && chars[j].1.is_whitespace() {
             j += 1;
         }
         let word: String = chars[j..]
             .iter()
-            .copied()
+            .map(|&(_, c)| c)
             .take_while(|c| !c.is_whitespace() && !WORD_END.contains(c))
             .filter(|c| !QUOTING.contains(c))
             .collect();
         if !word.is_empty() {
-            out.push(word);
+            out.push((chars[j].0, word));
         }
     }
     out
 }
 
-/// The trigger for a redirect target that may be a socket, `None` if not.
-fn socket_target(target: &str) -> Option<&'static str> {
-    if !target.starts_with('/') {
-        return None;
-    }
-    first_socket_path(target).or_else(|| {
-        target
-            .find(EXPANSION)
-            .is_some_and(|i| {
-                let before = &target[..i];
-                before.starts_with(DEV_DIR) || DEV_DIR.starts_with(before)
-            })
-            .then_some(TRIGGER_EITHER)
-    })
+/// The trigger for a redirect target that names a socket path outright.
+fn socket_path_target(target: &str) -> Option<&'static str> {
+    target
+        .starts_with('/')
+        .then(|| first_socket_path(target))
+        .flatten()
+}
+
+/// Is `target` a path under `/dev/` built by an expansion, which may be
+/// either socket?
+fn expanded_socket_target(target: &str) -> bool {
+    target.starts_with('/')
+        && target.find(EXPANSION).is_some_and(|i| {
+            let before = &target[..i];
+            before.starts_with(DEV_DIR) || DEV_DIR.starts_with(before)
+        })
 }
 
 #[cfg(test)]
