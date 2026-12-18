@@ -623,3 +623,30 @@ fn approval_extended_without_a_known_reason_claims_neither() {
         assert!(!line.contains("background"), "{line}");
     }
 }
+
+/// A card the CLI retires is not denied: the runtime parks it at the timeout
+/// (#2770). The line must say it is still waiting and name the `/approve` /
+/// `/deny` that answers it — never "auto-denied", which left the operator
+/// with a spinning turn and no idea where to answer it.
+#[test]
+fn a_retired_card_says_how_to_answer_it_from_murmur() {
+    let mut app = App::test_fixture_unpersisted();
+    gate(&mut app);
+    if let Some(req) = &mut app.hitl {
+        req.hitl_id = "01a287ef-f540-7363-9dd0-1969ba9623f5".into();
+        req.deadline = std::time::Instant::now()
+            - crate::cmd::agent::cli::stream::HITL_LAPSE_GRACE
+            - std::time::Duration::from_secs(1);
+    }
+    assert!(expire_stale_hitl(&mut app));
+    let said = app
+        .messages
+        .iter()
+        .rev()
+        .find(|m| m.role == Role::System)
+        .map(|m| m.text.clone())
+        .unwrap_or_default();
+    assert!(!said.contains("auto-denied"), "{said}");
+    assert!(said.contains("/approve 01a287ef-f540"), "{said}");
+    assert!(said.contains("/deny 01a287ef-f540"), "{said}");
+}

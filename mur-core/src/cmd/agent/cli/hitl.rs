@@ -189,6 +189,7 @@ pub(super) fn expire_stale_hitl(app: &mut App) -> bool {
         return false;
     }
     let tool = req.tool_name.clone();
+    let id = req.hitl_id.clone();
     let step = req.step_id.clone();
     let task = app.current_task_id.clone().unwrap_or_default();
     app.hitl_lapsed = app.hitl.take().map(|r| (task, r));
@@ -199,12 +200,25 @@ pub(super) fn expire_stale_hitl(app: &mut App) -> bool {
     if let Some(sid) = step {
         app.clear_card_awaiting(&sid);
     }
+    // Not "auto-denied": a runtime timeout parks the call (#2770), so the
+    // turn keeps waiting. Name the command that still answers it — with the
+    // card gone, it was the only way out the operator could not find.
+    let short = &id[..id.len().min(lapsed_id_width(&id))];
     app.push_system_sev(
-        format!("approval for `{tool}` timed out — auto-denied"),
+        format!(
+            "approval for `{tool}` timed out here, but the agent is still waiting on it — \
+             /approve {short} or /deny {short}"
+        ),
         app::Severity::Warn,
     );
     app.needs_full_redraw = true;
     true
+}
+
+/// Same id width `/approve` and `mur agent hitl pending` print, so the id in
+/// the lapse line is one `/approve` already accepts.
+fn lapsed_id_width(id: &str) -> usize {
+    crate::cmd::agent::hitl_pending::unique_prefix_len(&[id])
 }
 
 /// #2770: the runtime parked these approvals instead of denying them at the
