@@ -1,4 +1,4 @@
-//! Component-by-component path resolution that records every symlink hop.
+//! Component-by-component path resolution that records every name crossed.
 //!
 //! `canonicalize` reports only where a path ends; a caller deciding whether
 //! the agent can redirect a path also needs every name crossed in the

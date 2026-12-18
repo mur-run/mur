@@ -194,8 +194,9 @@ fn a_literal_is_never_a_directory_exec_rule() {
 /// mode, `Any` included — Landlock still handles `Execute` there, so a
 /// custom loader outside the read grants needs this file rule to start.
 // `PT_INTERP` is an absolute Unix path: a Windows temp dir never parses as
-// one, and there is no ELF loader to grant there.
-#[cfg(unix)]
+// one, and there is no ELF loader to grant there. Linux and macOS only:
+// elsewhere `opened_path` is unknown, so no literal is granted at all.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_literal_brings_its_elf_interpreter_outside_strict_too() {
     let tmp = tempfile::tempdir().unwrap();
@@ -289,8 +290,8 @@ fn a_literal_through_a_writable_middle_symlink_is_not_trusted() {
 /// trusted literal whose `PT_INTERP` is `work/ld.so` — a name in a write
 /// grant — gets that interpreter only when the file it opens is already
 /// readable. Keeps `literal_interp_trusted` / `exec_readable_roots` and the
-/// `redirected` check from drifting apart.
-#[cfg(unix)]
+/// `redirected` check from drifting apart. Linux and macOS only, as above.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_redirectable_interpreter_is_judged_by_the_real_policy() {
     let tmp = tempfile::tempdir().unwrap();
