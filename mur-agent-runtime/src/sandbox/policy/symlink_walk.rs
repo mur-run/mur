@@ -1,18 +1,22 @@
 //! Component-by-component path resolution that records every symlink hop.
 //!
 //! `canonicalize` reports only where a path ends; a caller deciding whether
-//! the agent can redirect a path also needs the links in the middle (#2931
-//! review). Shared by the no-delete launch check and exec-literal trust.
+//! the agent can redirect a path also needs every name crossed in the
+//! middle — symlinks, and plain or missing directories a `..` climbs back
+//! out of (#2931 review, twice). Shared by the no-delete launch check and exec-literal trust.
 
 use std::path::{Component, Path, PathBuf};
 
-/// Where a path resolves and the symlinks it crossed to get there.
+/// Where a path resolves and every name it crossed to get there.
 #[derive(Debug)]
 pub(crate) struct Walked {
     /// The physical path the kernel will reach.
     pub real: PathBuf,
-    /// Each symlink followed, as its own physical path, in order.
-    pub links: Vec<PathBuf>,
+    /// Every component visited, as its own physical path, in order:
+    /// symlinks followed, plain directories (a `..` may climb back out of
+    /// one the agent could swap for a link) and missing names (the agent
+    /// could create one). Only path text: nothing is opened.
+    pub crossed: Vec<PathBuf>,
 }
 
 /// Symlink hops followed before resolution gives up, matching the kernel's
@@ -28,8 +32,8 @@ const MAX_SYMLINK_HOPS: usize = 40;
 /// left the real tree deletable (review P1 on #2595, twice). A component that
 /// is genuinely absent is appended as written.
 ///
-/// Also returns every symlink followed on the way, each by its own physical
-/// path — the names an agent with write access there could repoint.
+/// Also returns every name visited on the way ([`Walked::crossed`]) — the
+/// names an agent with write access there could repoint or create.
 ///
 /// `None` when the entry has a `..`, a link loop exceeds
 /// [`MAX_SYMLINK_HOPS`], or a component cannot be inspected (e.g. a file
@@ -48,7 +52,8 @@ pub(crate) fn walk_symlinks(p: &Path) -> Option<Walked> {
         .map(|c| PathBuf::from(c.as_os_str()))
         .collect();
     let mut out = PathBuf::new();
-    let mut links = Vec::new();
+    let mut crossed: Vec<PathBuf> = Vec::new();
+    let mut hops = 0;
     while let Some(c) = todo.pop_front() {
         let Some(comp) = c.components().next() else {
             continue;
@@ -63,13 +68,14 @@ pub(crate) fn walk_symlinks(p: &Path) -> Option<Walked> {
             }
             Component::Normal(name) => {
                 let next = out.join(name);
+                crossed.push(next.clone());
                 match std::fs::symlink_metadata(&next) {
                     Ok(m) if m.file_type().is_symlink() => {
-                        if links.len() >= MAX_SYMLINK_HOPS {
+                        hops += 1;
+                        if hops > MAX_SYMLINK_HOPS {
                             return None;
                         }
                         let target = std::fs::read_link(&next).ok()?;
-                        links.push(next);
                         if target.is_absolute() {
                             out = PathBuf::new();
                         }
@@ -84,7 +90,7 @@ pub(crate) fn walk_symlinks(p: &Path) -> Option<Walked> {
             }
         }
     }
-    Some(Walked { real: out, links })
+    Some(Walked { real: out, crossed })
 }
 
 /// [`walk_symlinks`]'s resolved path alone.

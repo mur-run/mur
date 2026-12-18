@@ -357,16 +357,17 @@ impl SandboxPolicy {
     /// pre-partition list, a superset of what the kernel installs, so this
     /// can only refuse more.
     ///
-    /// Every symlink on the way counts, not just both ends: `literal ->
-    /// work/hop -> /usr/tool` is redirectable through `work/hop` (#2931
-    /// review). A path that cannot be walked is not trusted.
+    /// Every name crossed on the way counts, not just both ends: `literal ->
+    /// work/hop -> /usr/tool` is redirectable through `work/hop`, and
+    /// `literal -> work/d/../../usr/tool` through `work/d` (#2931 review).
+    /// A path that cannot be walked is not trusted.
     pub(crate) fn literal_interp_trusted(&self, p: &Path) -> bool {
         let Some(walked) = symlink_walk::walk_symlinks(p) else {
             return false;
         };
         let writable = with_resolved_aliases(self.fs_write.clone());
         let mut forms = vec![p.to_path_buf(), walked.real];
-        forms.extend(walked.links);
+        forms.extend(walked.crossed);
         !forms
             .iter()
             .any(|f| writable.iter().any(|w| f.starts_with(w)))

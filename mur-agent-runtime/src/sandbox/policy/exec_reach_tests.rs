@@ -274,4 +274,13 @@ fn a_literal_through_a_writable_middle_symlink_is_not_trusted() {
     assert!(!pol.literal_interp_trusted(&root.join("alias")));
     assert!(!pol.literal_interp_trusted(&root.join("diralias").join("tool")));
     assert!(pol.literal_interp_trusted(&sys.join("tool")));
+
+    // A `..` in a link target that climbs out through a writable directory:
+    // the agent can swap `work/d` for a symlink (or create `work/gone` as
+    // one), so where `../..` lands is theirs to choose (#2931 re-review).
+    std::fs::create_dir(work.join("d")).unwrap();
+    std::os::unix::fs::symlink("work/d/../../sys/tool", root.join("via-dir")).unwrap();
+    std::os::unix::fs::symlink("work/gone/../../sys/tool", root.join("via-gone")).unwrap();
+    assert!(!pol.literal_interp_trusted(&root.join("via-dir")));
+    assert!(!pol.literal_interp_trusted(&root.join("via-gone")));
 }
