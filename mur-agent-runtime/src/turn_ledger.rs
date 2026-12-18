@@ -476,64 +476,6 @@ impl TurnLedger {
     }
 }
 
-/// Reduce a tool call's input to the one thing worth showing.
-///
-/// Each tool's own most-identifying argument, falling back to a short rendering
-/// of the whole input for tools that aren't special-cased — a settlement is
-/// unreadable if half its rows say `{"cwd":null,"timeout_secs":null,…}`.
-pub fn describe_target(tool: &str, input: &serde_json::Value) -> String {
-    describe_target_with_result(tool, input, "")
-}
-
-/// Reduce a tool call to a durable, recoverable identity.
-///
-/// Most tools are identified entirely by their input. Dispatch tools are the
-/// exception: the useful identity is allocated by the executor and only
-/// appears in the result. Keep that handle in the ledger so a later turn can
-/// poll the job even if the conversational transcript is compacted.
-pub fn describe_target_with_result(tool: &str, input: &serde_json::Value, result: &str) -> String {
-    let field = match tool {
-        "bash" => "command",
-        "write_file" | "edit_file" | "read_file" => "path",
-        "fleet_run" => "fleet",
-        _ => "",
-    };
-    let raw = if field.is_empty() {
-        input.to_string()
-    } else {
-        input
-            .get(field)
-            .and_then(|v| v.as_str())
-            .map(str::to_string)
-            .unwrap_or_else(|| input.to_string())
-    };
-    let raw = raw.trim();
-    // No-argument calls (`{}`) carry no identifying target — an empty cell
-    // reads better on the card than JSON punctuation.
-    if raw == "{}" || raw == "null" {
-        return String::new();
-    }
-    let target = truncate(raw, RUNAWAY_BACKSTOP);
-    if tool != "fleet_run" {
-        return target;
-    }
-
-    let Ok(handle) = serde_json::from_str::<serde_json::Value>(result) else {
-        return target;
-    };
-    if handle.get("status").and_then(|v| v.as_str()) != Some("dispatched") {
-        return target;
-    }
-    let Some(run_id) = handle
-        .get("run_id")
-        .and_then(|v| v.as_str())
-        .filter(|id| !id.trim().is_empty())
-    else {
-        return target;
-    };
-    truncate(&format!("{target} → {run_id}"), RUNAWAY_BACKSTOP)
-}
-
 /// `mcp__server__tool` → `tool`. The server prefix is routing, not identity —
 /// on the card it only pushes the name the user knows off the line.
 fn short_tool(tool: &str) -> &str {
@@ -786,6 +728,8 @@ pub fn render(ledger: &TurnLedger) -> String {
     out
 }
 
+mod describe;
+pub use describe::{describe_target, describe_target_with_result};
 mod gate;
 pub(crate) use gate::gate_command;
 use gate::waited_job;

@@ -83,12 +83,23 @@ pub fn apply_linux(policy: &SandboxPolicy) -> anyhow::Result<SandboxStatus> {
 
     // FS exec paths (execute + read file + read dir). Under Strict this is
     // the resolved literals and prefixes, not the system exec dirs (#2343).
+    // Directories and literals go in separately: a literal is a FILE rule
+    // and is installed only while it still opens as a regular file — one
+    // that became a directory (or a symlink to one) since the policy was
+    // built is skipped, never widened to everything beneath it (#2911).
+    let exec_access = make_bitflags!(AccessFs::{ Execute | ReadFile | ReadDir });
     created = add_exec_split_rules(
         created,
-        &policy.exec_grants(),
-        make_bitflags!(AccessFs::{ Execute | ReadFile | ReadDir }),
+        &policy.exec_grant_dirs(),
+        exec_access,
         &deny,
         "fs_exec",
+    )?;
+    created = add_file_exec_rules(
+        created,
+        policy,
+        make_bitflags!(AccessFs::{ Execute | ReadFile }),
+        &deny,
     )?;
 
     // Network port rules — only when the mode restricts outbound TCP. The
@@ -155,6 +166,31 @@ fn add_exec_split_rules(
         created = created
             .add_rules(path_beneath_rules(paths.iter(), access))
             .with_context(|| format!("add {what} rules"))?;
+    }
+    Ok(created)
+}
+
+/// Install each allowlisted literal (and ELF interpreter) as a file rule.
+/// [`super::policy::exec_files::open_exec_files`] opens each one once and
+/// decides everything on that descriptor — the very object the rule binds —
+/// so a path swapped for a directory can never become a recursive grant
+/// (#2911), an alias of a denied `mur` CLI file is refused, and an
+/// interpreter is read from, and granted only alongside, its own literal.
+#[cfg(target_os = "linux")]
+fn add_file_exec_rules(
+    mut created: landlock::RulesetCreated,
+    policy: &SandboxPolicy,
+    access: landlock::BitFlags<AccessFs>,
+    deny: &[PathBuf],
+) -> anyhow::Result<landlock::RulesetCreated> {
+    let files =
+        super::policy::exec_files::open_exec_files(&policy.spawn_allowed_paths, deny, |p| {
+            policy.interp_grantable(p)
+        });
+    for f in files {
+        created = created
+            .add_rule(landlock::PathBeneath::new(f.file, access))
+            .with_context(|| format!("add fs_exec file rule {}", f.path.display()))?;
     }
     Ok(created)
 }
@@ -239,6 +275,10 @@ pub(crate) fn partition_read_grants(
     chain.partition_read_grants(grants)
 }
 
+#[cfg(all(test, target_os = "linux"))]
+mod credential_link_probe;
+#[cfg(all(test, target_os = "linux"))]
+mod literal_exec_probe;
 #[cfg(all(test, target_os = "linux"))]
 mod strict_exec_probe;
 #[cfg(all(test, target_os = "linux"))]

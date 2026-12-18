@@ -626,7 +626,10 @@ pub fn unproven_text(cmd: &str) -> Option<String> {
     if cmd.contains("<<") {
         return None;
     }
-    let (segs, _) = shell_flow::expand(tokenize(cmd)?, false)?;
+    // The scan form: an uppercase loop name the read proof refuses (R2f) is
+    // still expanded here, so `for X in push; do git "$X"; done` reads as
+    // `git push` to the deny-list.
+    let segs = shell_flow::expand_for_scan(tokenize(cmd)?)?;
     let rest: Vec<String> = segs
         .iter()
         .filter(|seg| !segment_is_readonly(seg))

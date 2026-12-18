@@ -435,7 +435,7 @@ impl TaskRunner {
         results: &[crate::llm::ToolResultEntry],
     ) {
         let mut snapshot = ledger.clone();
-        record_completed(&mut snapshot, calls, results);
+        record_completed(&mut snapshot, calls, results, self.secrets.as_deref());
         snapshot.iterations = iteration;
         self.park_partial_ledger(turn, &snapshot);
     }
@@ -487,6 +487,7 @@ pub(super) fn record_completed(
     ledger: &mut crate::turn_ledger::TurnLedger,
     calls: &[crate::llm::ToolCallResult],
     results: &[crate::llm::ToolResultEntry],
+    vault: Option<&crate::secrets::SecretVault>,
 ) {
     for (call, entry) in calls.iter().zip(results.iter()) {
         ledger.record(crate::turn_ledger::Action {
@@ -495,6 +496,7 @@ pub(super) fn record_completed(
                 &call.tool_name,
                 &call.input,
                 &entry.content,
+                vault,
             ),
             outcome: crate::turn_ledger::classify(&entry.content, entry.is_error, &entry.status),
             excerpt: None,

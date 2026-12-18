@@ -613,7 +613,26 @@ fn decide_read(
     if under_any_or_worktree(&fs.read, canonical) || under_any_or_worktree(&fs.write, canonical) {
         return Ok(());
     }
+    if under_skills_root(canonical, chain) {
+        return Ok(());
+    }
     Err((ReadRefusal::NoGrant, ""))
+}
+
+/// The shared skill store (#2914): readable by every agent, as the sandbox
+/// already allows, so `read_file` (and an `ask` answer, which has only
+/// `read_file`) agrees with `bash`. The root comes from the same
+/// `agent_paths` helper as the kernel grant.
+///
+/// Deliberately NOT a `fs.read` entry: that list gets the worktree hop of
+/// [`under_any_or_worktree`], which would also admit a linked worktree
+/// outside the store whose main checkout is a skill, and the sandbox grants
+/// no such worktree (its expansion runs before the store is added). This is
+/// a literal prefix check, so the two gates admit exactly the same paths.
+/// Never a write grant: installs go through `mur skill install`.
+fn under_skills_root(canonical: &Path, chain: &crate::sandbox::launch_chain::LaunchChain) -> bool {
+    crate::agent_paths::skills_root(chain.agent_self_home())
+        .is_ok_and(|root| under_any(&[root.to_string_lossy().into_owned()], canonical))
 }
 
 /// Whether the agent whose policy is `fs`/`chain` can read `canonical`: the
@@ -721,5 +740,7 @@ mod consult_tests;
 mod effective_tests;
 #[cfg(test)]
 mod shared_area_tests;
+#[cfg(test)]
+mod skills_root_tests;
 #[cfg(test)]
 mod tests;

@@ -92,6 +92,8 @@ struct Output {
 
 struct Job {
     owner: Option<String>,
+    /// For display only (the cap refusal, [`Poll`]), so masked whole at
+    /// spawn: a later cut cannot keep part of a value (#2917).
     command: String,
     /// A read-only `mur` status query: counted against `MAX_STATUS_JOBS`,
     /// not `MAX_JOBS`.
@@ -309,6 +311,10 @@ impl JobTable {
             spool_error,
             ..Default::default()
         }));
+        let shown = match &spec.vault {
+            Some(v) => v.mask(spec.command).into_owned(),
+            None => spec.command.to_string(),
+        };
         let (done_tx, done_rx) = watch::channel(None);
         let killed_by = Arc::new(Mutex::new(None));
         let stdout = child.stdout.take();
@@ -328,7 +334,7 @@ impl JobTable {
             id.clone(),
             Job {
                 owner: current_task_id(),
-                command: spec.command.to_string(),
+                command: shown,
                 status_query,
                 pid,
                 started_at: Instant::now(),

@@ -13,7 +13,9 @@ use std::time::Duration;
 use fs2::FileExt;
 
 use super::*;
-use crate::cmd::fleet::jobs::{RUNNING_GRACE_SECS, enqueue_job, reconcile_running};
+use crate::cmd::fleet::jobs::{
+    PAST_GRACE_MARGIN_SECS, RUNNING_GRACE_SECS, enqueue_job, reconcile_running,
+};
 
 /// Deadlock guard only: never evidence of contention.
 const JOIN_GUARD: Duration = Duration::from_secs(10);
@@ -176,7 +178,7 @@ fn claiming_the_next_job_skips_reconcile_and_leaves_other_jobs_untouched() {
     let home = tmp.path();
     let mut stale = enqueue_job(home, "dev", "stale", "cli").unwrap();
     stale.status = JobStatus::Running;
-    let past_grace = chrono::Duration::seconds(RUNNING_GRACE_SECS + 60);
+    let past_grace = chrono::Duration::seconds(RUNNING_GRACE_SECS + PAST_GRACE_MARGIN_SECS);
     stale.started_at = Some((chrono::Utc::now() - past_grace).to_rfc3339());
     save_job(home, "dev", &stale).unwrap();
     let canceled = match dequeue(
@@ -207,4 +209,22 @@ fn claiming_the_next_job_skips_reconcile_and_leaves_other_jobs_untouched() {
             before.id
         );
     }
+}
+
+#[test]
+fn queue_lock_rejects_an_invalid_fleet_name_before_creating_anything() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    for bad in ["../escape", "a/b", "Dev", ""] {
+        let err = queue_lock(&home, bad).unwrap_err();
+        assert!(
+            err.to_string().contains("invalid fleet name"),
+            "{bad:?}: {err}"
+        );
+    }
+    assert!(
+        !home.exists(),
+        "queue_lock created state for an invalid name"
+    );
+    assert!(!tmp.path().join("escape").exists());
 }

@@ -33,6 +33,7 @@ pub(crate) async fn intercept(
     trash: &BashTrash,
     command: &str,
     working_dir: &Path,
+    vault: Option<&crate::secrets::SecretVault>,
 ) -> Option<ToolOutput> {
     match mur_trash::plan(command, working_dir) {
         RmPlan::NotRm => None,
@@ -57,20 +58,28 @@ pub(crate) async fn intercept(
             }
         }
         RmPlan::Unrewritable { reason } => {
-            record(trash, command, &reason).await;
+            record(trash, vault, command, &reason).await;
             None
         }
         RmPlan::Unparseable => {
-            record(trash, command, "unparseable").await;
+            record(trash, vault, command, "unparseable").await;
             None
         }
     }
 }
 
-/// D7 audit line. The command runs whether or not this lands.
-async fn record(trash: &BashTrash, command: &str, reason: &str) {
+/// D7 audit line. The command runs whether or not this lands. The line stays
+/// on disk, so the command and the reason (which can quote a word of it) are
+/// masked first (#2917).
+async fn record(
+    trash: &BashTrash,
+    vault: Option<&crate::secrets::SecretVault>,
+    command: &str,
+    reason: &str,
+) {
+    let mask = |s: &str| vault.map_or_else(|| s.to_owned(), |v| v.mask(s).into_owned());
     let home = trash.agent_home.clone();
-    let (command, reason) = (command.to_owned(), reason.to_owned());
+    let (command, reason) = (mask(command), mask(reason));
     let res = tokio::task::spawn_blocking(move || {
         mur_trash::record_unprotected(&home, &command, &reason)
     })

@@ -24,10 +24,18 @@
 //!   `test`, `[` — and nowhere else. A marker anywhere but the whole value of
 //!   a binding refuses the command.
 //!
-//! Assignments are accepted only for lowercase names. Tool-steering
-//! environment variables (`PATH`, `GIT_EXTERNAL_DIFF`, `LESSOPEN`, …) are
-//! uppercase, and a plain assignment to an already-exported name changes what
-//! every later child sees.
+//! Assignments and `for` loop names are accepted only for lowercase names
+//! (R2f). Tool-steering environment variables (`PATH`, `GIT_EXTERNAL_DIFF`,
+//! `LESSOPEN`, …) are uppercase, and a plain assignment to an
+//! already-exported name changes what every later child sees.
+//!
+//! That rule is for the read proof only. [`expand_for_scan`] feeds the tier
+//! deny-list, where refusing a name would hide its values:
+//! `for X in push; do git "$X"; done` must still be seen as `git push`. There
+//! an uppercase loop name is expanded like any other, and its binding segment
+//! is kept in the output as well, so the scan only ever sees more words.
+//! Assignments stay lowercase in both modes: binding `IFS=:` would make an
+//! unquoted `$c` unexpandable and lower the line's tier.
 //!
 //! Anything else — an unbound `$X`, an unknown keyword form — is left in
 //! place, where the head check refuses it. This pass can only remove words it
@@ -127,15 +135,37 @@ fn strip_keywords(seg: &[Word]) -> &[Word] {
     s
 }
 
+/// Which names [`binding`] accepts.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Names {
+    /// The read proof: lowercase names only (R2f).
+    Proof,
+    /// The deny-list scan: any `for` loop name, so no value is hidden from
+    /// it. Assignments stay lowercase.
+    Scan,
+}
+
+/// A name bound to literal values.
+struct Binding {
+    name: String,
+    vals: Vec<String>,
+    /// An uppercase name the proof would refuse; only [`Names::Scan`]
+    /// yields one.
+    steering: bool,
+}
+
 /// What a segment binds, if it is a binding and nothing else.
-fn binding(seg: &[Word]) -> Option<(String, Vec<String>)> {
+fn binding(seg: &[Word], names: Names) -> Option<Binding> {
+    let lowercase_only = names == Names::Proof;
     let head = seg.first()?;
     if head.quoted {
         return None;
     }
     if head.text == "for" {
         let name = seg.get(1)?;
-        if name.quoted || !is_name(&name.text, false) || seg.get(2)?.text != "in" {
+        // R2f: lowercase only, like an assignment. `for PATH in /x` changes
+        // which `ls` runs; `for IFS in s` changes how words split.
+        if name.quoted || !is_name(&name.text, lowercase_only) || seg.get(2)?.text != "in" {
             return None;
         }
         // The written text stands in for the value only when bash passes it
@@ -144,10 +174,11 @@ fn binding(seg: &[Word]) -> Option<(String, Vec<String>)> {
             return None;
         }
         let vals: Vec<String> = seg[3..].iter().map(|w| w.text.clone()).collect();
-        return vals
-            .iter()
-            .all(|v| visible_value(v))
-            .then(|| (name.text.clone(), vals));
+        return vals.iter().all(|v| visible_value(v)).then(|| Binding {
+            steering: !is_name(&name.text, true),
+            name: name.text.clone(),
+            vals,
+        });
     }
     let assign = match (head.text.as_str(), seg.len()) {
         ("export", 2) => &seg[1],
@@ -160,7 +191,14 @@ fn binding(seg: &[Word]) -> Option<(String, Vec<String>)> {
         return None;
     }
     let (k, v) = assign.text.split_once('=')?;
-    (is_name(k, true) && visible_value(v)).then(|| (k.to_string(), vec![v.to_string()]))
+    // Lowercase only, in both modes. The scan's wider rule is for loop names:
+    // binding `IFS=:` here would leave an unquoted `$c` unexpanded, and the
+    // line would fall to the `Write` fallback below `main`'s tier.
+    (is_name(k, true) && visible_value(v)).then(|| Binding {
+        steering: false,
+        name: k.to_string(),
+        vals: vec![v.to_string()],
+    })
 }
 
 /// Can an expansion inside `w` assign a variable?
@@ -532,6 +570,21 @@ pub(super) fn expand(
     tokens: Vec<Token>,
     in_subst: bool,
 ) -> Option<(Vec<Vec<Word>>, HashSet<String>)> {
+    expand_with(tokens, in_subst, Names::Proof)
+}
+
+/// [`expand`] for the tier deny-list scan, never for a read proof: an
+/// uppercase name is expanded too, and its binding segment is kept, so the
+/// result holds every word the proof's would plus the values it substitutes.
+pub(super) fn expand_for_scan(tokens: Vec<Token>) -> Option<Vec<Vec<Word>>> {
+    expand_with(tokens, false, Names::Scan).map(|(segs, _)| segs)
+}
+
+fn expand_with(
+    tokens: Vec<Token>,
+    in_subst: bool,
+    names: Names,
+) -> Option<(Vec<Vec<Word>>, HashSet<String>)> {
     let (segs, sure_seps): (Vec<Vec<Word>>, Vec<bool>) = split(tokens).into_iter().unzip();
     let mut vars: HashMap<String, Vec<String>> = HashMap::new();
     let mut opaque: HashSet<String> = HashSet::new();
@@ -564,9 +617,19 @@ pub(super) fn expand(
             }
             continue;
         }
-        if let Some((name, vals)) = binding(s) {
-            if top {
+        if let Some(Binding {
+            name,
+            vals,
+            steering,
+        }) = binding(s, names)
+        {
+            // A loop header never proves a value: `for n in; do …; done`
+            // runs no iteration and leaves the inherited `n` in place.
+            if top && s[0].text != "for" {
                 sure_at.entry(name.clone()).or_insert(idx);
+            }
+            if steering {
+                body.push((idx, s.to_vec()));
             }
             if vals.iter().any(|v| v.contains(MARK)) {
                 // `x=a$(…)`: output glued to text word-splits into anything.
@@ -593,8 +656,12 @@ pub(super) fn expand(
     // is plain digits (a loop can run a later one first), and one of them
     // surely ran before `at`, so no inherited value is still in place
     // (`echo "${a[n]}"; n=1` reads whatever `n` the shell started with).
+    //
+    // `_` is never proved: bash rewrites it to the last argument of every
+    // command, so `_=1; echo x; echo "${a[_]}"` reads `x`.
     let is_int_at = |at: usize, n: &str| {
-        sure_at.get(n).is_some_and(|&b| b < at)
+        n != "_"
+            && sure_at.get(n).is_some_and(|&b| b < at)
             && vars.get(n).is_some_and(|vs| {
                 !vs.is_empty()
                     && vs

@@ -228,6 +228,19 @@ const VALUE_FORMS: &[&str] = &[
     r#"if false; then echo x; n=1; fi; echo "${a[n]}""#,
     r#"while false; do echo x; n=1; done; echo "${a[n]}""#,
     r#"for i in 1; do echo x; n=1; done; echo "${a[n]}""#,
+    // Fourth review: an empty loop list binds nothing, so the inherited `n`
+    // is read; the trailing `n=1` keeps `vars[n]` non-empty, which would
+    // otherwise hide the bug.
+    r#"for n in; do echo x; done; echo "${a[n]}"; n=1"#,
+    // Bash rewrites `_` after every command.
+    r#"_=1; echo IFS=1; echo "${a[_]}""#,
+    r#"_=1; echo "${a[_]}""#,
+    // A binding on the right of a pipe runs in a subshell; one after a
+    // binary separator and a newline may never run.
+    r#"true | n=1; echo "${a[n]}""#,
+    "true &&\nn=1; echo \"${a[n]}\"",
+    // Glued on the right: `${n}0` reads the name `a0` when `n=a`.
+    r#"n=a; a0=IFS=1; echo "${a[${n}0]}""#,
 ];
 
 #[test]
@@ -247,7 +260,6 @@ fn arithmetic_over_digit_values_is_a_read() {
     let bad: Vec<String> = [
         r#"n=2; echo "${a[n]}""#,
         r#"n=2; echo "${y:0:n}""#,
-        r#"for n in 1 2; do echo "${a[n]}"; done"#,
         r#"echo "${a[1]}""#,
         r#"echo "${a[@]}""#,
         r#"echo "${y:-x}""#,
@@ -351,6 +363,9 @@ fn the_third_review_forms_really_assign_in_bash() {
         r#"n=1; n1=IFS=1; echo "${a[n$n]}""#,
         r#"echo "${a[n]}"; n=1"#,
         r#"if false; then echo x; n=1; fi; echo "${a[n]}""#,
+        r#"for n in; do echo x; done; echo "${a[n]}"; n=1"#,
+        r#"_=1; echo IFS=1; echo "${a[_]}""#,
+        r#"n=a; a0=IFS=1; echo "${a[${n}0]}""#,
     ] {
         let script = format!(r#"n=IFS=1; {{ {form}; }} >/dev/null; printf '<%s>' "$IFS""#);
         let out = Command::new("bash")

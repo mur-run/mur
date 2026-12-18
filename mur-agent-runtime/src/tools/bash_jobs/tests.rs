@@ -438,3 +438,36 @@ async fn a_cancel_leaves_the_exit_for_the_foreground_waiter() {
         assert!(p.exit.as_ref().and_then(|e| e.killed_by).is_some(), "{p:?}");
     }
 }
+
+/// #2917: the cap refusal quotes up to `CMD_PREVIEW_CHARS` of each job's
+/// command, and that text reaches the model and the turn's saved memory. A
+/// vault value straddling the cut must leave no prefix behind: the command
+/// is masked whole before anything cuts it.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_cap_refusal_masks_a_secret_across_the_preview_cut() {
+    const SECRET: &str = "sk-probe-abcdefghijklmnop";
+    // How many of the secret's chars fall before the cut.
+    const BEFORE_CUT: usize = 10;
+    let vault = Arc::new(SecretVault::new());
+    vault.set("PROBE_TOKEN", SECRET).unwrap();
+    let head = "sleep 30 # ";
+    let pad = "x".repeat(CMD_PREVIEW_CHARS - BEFORE_CUT - head.len());
+    let cmd = format!("{head}{pad}{SECRET}");
+    let dir = tempfile::tempdir().unwrap();
+    let t = JobTable::new();
+    for _ in 0..MAX_JOBS {
+        t.spawn(spec(&cmd, dir.path(), Some(vault.clone())))
+            .unwrap();
+    }
+    let list = match t.spawn(spec("true", dir.path(), None)) {
+        Err(JobError::TooMany(list)) => list,
+        other => panic!("expected TooMany, got {other:?}"),
+    };
+    assert_eq!(t.kill_all().await, MAX_JOBS);
+    assert_eq!(list.matches("sleep 30 # x").count(), MAX_JOBS, "{list}");
+    assert!(
+        !list.contains(&SECRET[..BEFORE_CUT]),
+        "part of the secret was quoted: {list}"
+    );
+}
