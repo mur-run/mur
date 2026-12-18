@@ -267,8 +267,9 @@ async fn a_paused_run_resumes_under_its_run_id_and_finishes() {
     let job = crate::cmd::fleet::jobs::enqueue_job(&home, "dev", "the job", "cli").unwrap();
     let other = crate::cmd::fleet::jobs::enqueue_job(&home, "dev", "later job", "cli").unwrap();
 
-    // Fake member: the first turn is paused in flight; the second (the
-    // resumed run) completes and writes the marker.
+    // Fake member: the first turn is held open until the pause cancels it —
+    // a turn that completed would be recorded done and skipped on resume —
+    // and the second (the resumed run) completes and writes the marker.
     let sock = home.join("m.sock");
     let listener = UnixListener::bind(&sock).unwrap();
     let agent_dir = home.join("agents").join("member");
@@ -285,47 +286,62 @@ async fn a_paused_run_resumes_under_its_run_id_and_finishes() {
     )
     .unwrap();
     let turns = std::sync::Arc::new(AtomicUsize::new(0));
+    let cancelled = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
     let seen = turns.clone();
     let member_home = home.clone();
     std::thread::spawn(move || {
         for conn in listener.incoming() {
             let Ok(conn) = conn else { break };
-            let mut w = conn.try_clone().unwrap();
-            let mut line = String::new();
-            if BufReader::new(conn).read_line(&mut line).unwrap_or(0) == 0 {
-                continue;
-            }
-            let req: serde_json::Value = serde_json::from_str(&line).unwrap();
-            if req["method"] == "channel/delegate" {
-                let n = seen.fetch_add(1, Ordering::SeqCst);
-                if n == 0 {
-                    std::fs::write(
-                        crate::cmd::fleet::control::paused_path(&member_home, "dev"),
-                        format!("run_id: {RUN}\nrequested_at: t\n"),
-                    )
-                    .unwrap();
-                } else {
-                    mur_channel::ChannelService::open(&member_home)
-                        .unwrap()
-                        .append(
-                            "fleet-dev",
-                            ChannelActor::Agent {
-                                id: "member".into(),
-                            },
-                            mur_common::channel::EventKind::Message,
-                            serde_json::json!({ "text": format!("findings\n{MARKER}") }),
-                            None,
+            let (seen, member_home, cancelled) =
+                (seen.clone(), member_home.clone(), cancelled.clone());
+            std::thread::spawn(move || {
+                let mut w = conn.try_clone().unwrap();
+                let mut line = String::new();
+                if BufReader::new(conn).read_line(&mut line).unwrap_or(0) == 0 {
+                    return;
+                }
+                let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                let (lock, cv) = &*cancelled;
+                let mut state = "completed";
+                if req["method"] == "tasks/cancel" {
+                    *lock.lock().unwrap() = true;
+                    cv.notify_all();
+                } else if req["method"] == "channel/delegate" {
+                    let n = seen.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        std::fs::write(
+                            crate::cmd::fleet::control::paused_path(&member_home, "dev"),
+                            format!("run_id: {RUN}\nrequested_at: t\n"),
                         )
                         .unwrap();
+                        let g = lock.lock().unwrap();
+                        let _ = cv
+                            .wait_timeout_while(g, std::time::Duration::from_secs(20), |c| !*c)
+                            .unwrap();
+                        state = "canceled";
+                    } else {
+                        mur_channel::ChannelService::open(&member_home)
+                            .unwrap()
+                            .append(
+                                "fleet-dev",
+                                ChannelActor::Agent {
+                                    id: "member".into(),
+                                },
+                                mur_common::channel::EventKind::Message,
+                                serde_json::json!({ "text": format!("findings\n{MARKER}") }),
+                                None,
+                            )
+                            .unwrap();
+                    }
                 }
-            }
-            let task = serde_json::json!({
-                "id": req["params"]["task_id"],
-                "status": { "state": "completed" },
-                "messages": [{ "role": "agent", "parts": [{ "kind": "text", "text": "findings" }] }],
+                let task = serde_json::json!({
+                    "id": req["params"]["task_id"],
+                    "status": { "state": state },
+                    "messages": [{ "role": "agent", "parts": [{ "kind": "text", "text": "findings" }] }],
+                });
+                let reply = serde_json::json!({"jsonrpc":"2.0","id":req["id"],"result":task});
+                let _ = writeln!(w, "{reply}");
             });
-            let reply = serde_json::json!({"jsonrpc":"2.0","id":req["id"],"result":task});
-            let _ = writeln!(w, "{reply}");
         }
     });
 

@@ -175,6 +175,11 @@ pub struct DagExecOptions<'a> {
     /// ends: `Pause` leaves the channel open and the run resumable. `None` =
     /// nothing can pause the run from outside.
     pub halt: Option<HaltSignal>,
+    /// Step ids to run again even though this `run_id` already recorded them
+    /// as done (#2954 `mur fleet run --rerun`). Each runs under a fresh rerun
+    /// generation, so the original events stay untouched; every other step
+    /// still goes through the resume cursor. Empty = plain resume.
+    pub rerun: std::collections::HashSet<String>,
 }
 
 impl DagExecOptions<'_> {
@@ -209,6 +214,7 @@ impl<'a> Default for DagExecOptions<'a> {
             on_step: None,
             stop: None,
             halt: None,
+            rerun: Default::default(),
         }
     }
 }
@@ -646,6 +652,9 @@ mod pause_outcome_tests;
 #[cfg(test)]
 #[path = "dag/rerun_delegation_tests.rs"]
 mod rerun_delegation_tests;
+#[cfg(test)]
+#[path = "dag/rerun_steps_tests.rs"]
+mod rerun_steps_tests;
 #[cfg(test)]
 #[path = "dag/resume_dep_output_tests.rs"]
 mod resume_dep_output_tests;

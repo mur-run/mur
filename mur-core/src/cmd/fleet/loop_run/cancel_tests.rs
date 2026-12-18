@@ -657,7 +657,7 @@ async fn a_resume_across_a_cancelled_iteration_is_unaffected() {
     let _env = quiet_env();
     let first_id = Arc::new(std::sync::Mutex::new(String::new()));
     let id_for_member = first_id.clone();
-    let (_tmp, home, turns) = fixture(
+    let (_tmp, home, turns) = fixture_with(
         move |n, home| match n {
             0 => {
                 let id = id_for_member.lock().unwrap().clone();
@@ -671,6 +671,12 @@ async fn a_resume_across_a_cancelled_iteration_is_unaffected() {
             _ => {}
         },
         |n| n >= 2,
+        // Hold turn 1 open so the pause lands mid-turn and cancels it: a
+        // turn that completed would be recorded done and skipped on resume.
+        Member {
+            hold_turn: Some(1),
+            ..Default::default()
+        },
     );
     let first = jobs::enqueue_job(&home, "dev", "first", "cli").unwrap();
     let second = jobs::enqueue_job(&home, "dev", "second", "cli").unwrap();

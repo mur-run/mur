@@ -317,6 +317,7 @@ pub async fn execute_dag(
         let opt_on_step = composed_on_step.clone();
         let opt_stop = opts.stop.clone();
         let opt_halt = opts.halt.clone();
+        let opt_rerun = opts.rerun.clone();
         let mut handles = Vec::new();
         for &i in &indices {
             // Mutating the graph node (not the local clone) keeps retries
@@ -339,6 +340,7 @@ pub async fn execute_dag(
             let on_step = opt_on_step.clone();
             let stop = opt_stop.clone();
             let halt = opt_halt.clone();
+            let rerun = opt_rerun.clone();
             let hitl_tiers = opt_hitl_tiers.clone();
             let sem = sem.clone();
             let mh = mur_home.to_path_buf();
@@ -374,6 +376,7 @@ pub async fn execute_dag(
                     on_step,
                     stop,
                     halt,
+                    rerun,
                 };
                 execute_step(&step, &opts_clone, i, 0, &mh).await
             }));

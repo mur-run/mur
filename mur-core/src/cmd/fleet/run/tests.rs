@@ -286,6 +286,7 @@ async fn fleet_run_blocks_a_member_without_the_write_grant() {
             path: Some(project.clone()),
             inferred: false,
         },
+        None,
     )
     .await
     .expect_err("an ungranted member must not be dispatched");
