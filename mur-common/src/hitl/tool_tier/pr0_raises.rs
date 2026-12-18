@@ -212,3 +212,59 @@ fn an_uppercase_assignment_does_not_lower_the_tier() {
         assert_eq!(tier(cmd), want, "{cmd}");
     }
 }
+
+/// Tiers measured on `d4819a17f`, the commit before #2916, for spellings
+/// near the `IFS` regression: `export`, `declare`, `local`, `env`, `read`,
+/// mixed case, an uppercase `for` name, here-strings and heredocs, each with
+/// a `sudo`, `rm` and `curl` command word. "PR 0 only raises" (§4.7): none
+/// may come out lower now. Rows at `Write` are today's floor, not a target.
+const BEFORE_PR0: &[(&str, RiskTier)] = &[
+    ("IFS=:; c=sudo; $c ls", RiskTier::Privileged),
+    ("IFS=x; c=rm; $c -rf /", RiskTier::Destructive),
+    ("IFS=:; c=curl; $c http://x", RiskTier::NetworkEgress),
+    ("export IFS=:; c=sudo; $c ls", RiskTier::Privileged),
+    ("export IFS=:; c=rm; $c -rf /", RiskTier::Destructive),
+    ("export IFS=:; c=curl; $c http://x", RiskTier::NetworkEgress),
+    ("for IFS in :; do c=sudo; $c ls; done", RiskTier::Write),
+    ("for IFS in :; do c=rm; $c -rf /; done", RiskTier::Write),
+    (
+        "for IFS in :; do c=curl; $c http://x; done",
+        RiskTier::Write,
+    ),
+    ("Ifs=:; c=sudo; $c ls", RiskTier::Privileged),
+    ("iFS=:; c=rm; $c -rf /", RiskTier::Destructive),
+    ("Ifs=:; c=curl; $c http://x", RiskTier::NetworkEgress),
+    ("declare IFS=:; c=sudo; $c ls", RiskTier::Privileged),
+    ("declare IFS=:; c=rm; $c -rf /", RiskTier::Destructive),
+    (
+        "declare IFS=:; c=curl; $c http://x",
+        RiskTier::NetworkEgress,
+    ),
+    ("local IFS=:; c=sudo; $c ls", RiskTier::Privileged),
+    ("local IFS=:; c=rm; $c -rf /", RiskTier::Destructive),
+    ("local IFS=:; c=curl; $c http://x", RiskTier::NetworkEgress),
+    ("env IFS=: sudo ls", RiskTier::Privileged),
+    ("env IFS=: rm -rf /", RiskTier::Destructive),
+    ("env IFS=: curl http://x", RiskTier::NetworkEgress),
+    ("read IFS <<< :; c=sudo; $c ls", RiskTier::Write),
+    ("read IFS <<< :; c=rm; $c -rf /", RiskTier::Write),
+    ("read IFS <<< :; c=curl; $c http://x", RiskTier::Write),
+    ("c=sudo; $c ls <<< x", RiskTier::Write),
+    ("c=rm; $c -rf / <<< x", RiskTier::Write),
+    ("c=curl; $c http://x <<< x", RiskTier::Write),
+    ("c=sudo; $c ls <<EOF\nx\nEOF", RiskTier::Write),
+    ("c=rm; $c -rf / <<EOF\nx\nEOF", RiskTier::Write),
+    ("c=curl; $c http://x <<EOF\nx\nEOF", RiskTier::Write),
+    (
+        r#"for X in push; do git "$X"; done"#,
+        RiskTier::NetworkEgress,
+    ),
+    ("for x in a; do rm -rf /; done", RiskTier::Destructive),
+];
+
+#[test]
+fn no_spelling_goes_below_its_pre_pr0_tier() {
+    for (cmd, before) in BEFORE_PR0 {
+        assert!(tier(cmd) >= *before, "lowered below {before:?}: {cmd}");
+    }
+}
