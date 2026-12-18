@@ -156,3 +156,35 @@ async fn ordinary_commands_are_untouched() {
     assert!(out.text.contains("rmdir-is-just-text"), "{}", out.text);
     assert!(events(&f).is_empty());
 }
+
+/// #2917: the audit line stays on disk, so it carries the vault's tag, never
+/// the value: in the command, and in a reason that quotes a word of it.
+#[tokio::test]
+async fn an_unprotected_delete_is_recorded_masked() {
+    const SECRET: &str = "sk-probe-abcdefghijklmnop";
+    let f = fixture();
+    fs::write(f.work.join("a.txt"), b"x").unwrap();
+    let vault = std::sync::Arc::new(crate::secrets::SecretVault::new());
+    vault.set("PROBE_TOKEN", SECRET).unwrap();
+    // `--x=…` makes the delete unrewritable, with a reason that quotes it.
+    let cmd = format!("rm --x={SECRET} a.txt");
+
+    let _ = tool(&f, true)
+        .with_secrets(vault)
+        .execute(json!({"command": cmd, "cwd": f.work}))
+        .await
+        .unwrap();
+
+    match events(&f).as_slice() {
+        [
+            ActionEvent::UnprotectedDelete {
+                command, reason, ..
+            },
+        ] => {
+            assert_eq!(command, "rm --x=[SECRET:PROBE_TOKEN] a.txt");
+            assert!(!reason.contains(SECRET), "{reason}");
+            assert!(reason.contains("[SECRET:PROBE_TOKEN]"), "{reason}");
+        }
+        other => panic!("expected one UnprotectedDelete, got {other:?}"),
+    }
+}

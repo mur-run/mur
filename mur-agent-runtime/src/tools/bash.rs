@@ -279,7 +279,9 @@ Call `bash_wait` to wait longer, `bash_kill` to stop it. Pass `timeout_secs: 0` 
 
         // A refusal above wins; only then may a delete become a trash move.
         if let Some(trash) = &self.trash
-            && let Some(out) = super::bash_trash::intercept(trash, &command, &working_dir).await
+            && let Some(out) =
+                super::bash_trash::intercept(trash, &command, &working_dir, self.secrets.as_deref())
+                    .await
         {
             return Ok(out);
         }
