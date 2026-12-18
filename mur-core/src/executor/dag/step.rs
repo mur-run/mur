@@ -279,12 +279,9 @@ pub(super) async fn execute_step(
         {
             eprintln!("  Step {sid}: already completed (resume) — skipping");
             // #2954: hand the recorded output on, or dependents run blind.
-            let (output_text, truncated) = recorded_output(&done.payload);
-            if truncated {
-                eprintln!(
-                    "  warning: step {sid}: only a {CHANNEL_EXCERPT_MAX_CHARS}-char excerpt of its \
-                     output was recorded; dependents get the excerpt, not the full output"
-                );
+            let (output_text, _) = recorded_output(&done.payload);
+            if let Some(warning) = recorded_output_warning(&sid, &done.payload) {
+                eprintln!("  warning: {warning}");
             }
             emit(StepEventKind::Done, TokenUsage::default(), None);
             return StepResult {
@@ -690,12 +687,7 @@ pub(super) async fn execute_step(
     let result = execute_step_inner(step, opts, step_index).await;
 
     if let Some(cid) = opts.channel_id.as_deref() {
-        let excerpt = truncate_chars(&result.output_text, CHANNEL_EXCERPT_MAX_CHARS);
-        let truncated = result
-            .output_text
-            .chars()
-            .nth(CHANNEL_EXCERPT_MAX_CHARS)
-            .is_some();
+        let (excerpt, truncated) = output_excerpt(&result.output_text);
         // Use the deterministic idem_key so the resume cursor can match this row.
         let result_key = idem_key(cid, &opts.run_id, &sid, &key("result"));
         let _ = ChannelService::open(mur_home).and_then(|svc| {
@@ -766,20 +758,4 @@ pub(super) fn stopped_result(duration_ms: u64) -> StepResult {
         cancel_refused: false,
         usage: TokenUsage::default(),
     }
-}
-
-/// The output a recorded `ToolResult` carries, and whether it is only an
-/// excerpt. Rows written before the `truncated` flag existed are judged by
-/// shape: a full-length excerpt ending in the truncation mark.
-pub(super) fn recorded_output(payload: &serde_json::Value) -> (String, bool) {
-    let text = payload
-        .get("output")
-        .and_then(|v| v.as_str())
-        .unwrap_or_default()
-        .to_string();
-    let truncated = match payload.get("truncated").and_then(|v| v.as_bool()) {
-        Some(flag) => flag,
-        None => text.ends_with('…') && text.chars().count() > CHANNEL_EXCERPT_MAX_CHARS,
-    };
-    (text, truncated)
 }
