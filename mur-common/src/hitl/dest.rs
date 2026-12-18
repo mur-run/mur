@@ -626,7 +626,7 @@ pub fn unproven_text(cmd: &str) -> Option<String> {
     if cmd.contains("<<") {
         return None;
     }
-    let (segs, _) = shell_flow::expand(segments(tokenize(cmd)?), false)?;
+    let (segs, _) = shell_flow::expand(tokenize(cmd)?, false)?;
     let rest: Vec<String> = segs
         .iter()
         .filter(|seg| !segment_is_readonly(seg))
@@ -666,7 +666,7 @@ fn classify_inner(
     })?;
     // Loops, `if` blocks and literal bindings are rewritten into the plain
     // commands they run; see `shell_flow`.
-    let (segs, names) = shell_flow::expand(segments(tokenize(&line)?), in_subst)?;
+    let (segs, names) = shell_flow::expand(tokenize(&line)?, in_subst)?;
     if !names.is_empty() {
         // A far end's environment is not ours to clean (see `opaque_names`),
         // so an opaque binding is proved on this machine only.

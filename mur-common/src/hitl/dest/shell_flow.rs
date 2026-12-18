@@ -35,8 +35,8 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::Word;
 use super::subst::{MARK, is_marker};
+use super::{SepKind, Token, Word};
 
 /// Keywords that may open a simple command and are not themselves a command.
 const LEADING_KEYWORDS: &[&str] = &["do", "then", "else", "elif", "if", "while", "until", "!"];
@@ -60,6 +60,16 @@ const TEST_HEADS: &[&str] = &["test", "["];
 
 /// More combinations than this is not a command a reviewer reads; refuse.
 const MAX_EXPANSIONS: usize = 64;
+
+/// Leading keywords that open a block whose body may run zero times.
+const BLOCK_OPENERS: &[&str] = &["if", "while", "until", "for"];
+/// Keywords that close a block opened by [`BLOCK_OPENERS`].
+const BLOCK_CLOSERS: &[&str] = &["done", "fi"];
+
+/// Punctuation an arithmetic span may hold besides names, digits, `$NAME`
+/// and blanks. An allowlist: quotes, brackets, braces and anything a future
+/// shell adds make the span unproved. `=` never gets here (refused first).
+const ARITH_PUNCT: &[u8] = b"+-*/%<>&|^!~?:(),#";
 
 fn is_name(s: &str, lowercase_only: bool) -> bool {
     let mut cs = s.chars();
@@ -170,9 +180,10 @@ fn binding(seg: &[Word]) -> Option<(String, Vec<String>)> {
 /// The source text alone cannot prove arithmetic read-only, because bash
 /// evaluates a variable's value as an expression in turn: `n=IFS=1;
 /// echo "${a[n]}"` assigns with no operator inside the brackets. So every
-/// name an arithmetic context reads must be one `is_int` vouches for, a name
-/// the line binds only to plain decimal digits; anything else (unbound,
-/// opaque, a non-digit value, a name bound to another name) refuses.
+/// name an arithmetic context reads must be one `is_int` vouches for (see
+/// [`expand`]), and the span itself must pass [`arith_span_ok`]. `${!…}`
+/// refuses outright: the target of an indirection can itself be a
+/// subscript (`ref='a[n]'; ${!ref}`), and its text is not on the line.
 pub(super) fn expansion_may_assign(w: &str, is_int: &dyn Fn(&str) -> bool) -> bool {
     let b = w.as_bytes();
     let mut i = 0;
@@ -193,12 +204,20 @@ pub(super) fn expansion_may_assign(w: &str, is_int: &dyn Fn(&str) -> bool) -> bo
         if body.contains('=') || body.contains("++") || body.contains("--") {
             return true;
         }
-        let spans = if whole_arith {
+        if !whole_arith && body.starts_with('!') {
+            return true;
+        }
+        let mut spans = if whole_arith {
             vec![body]
         } else {
             param_arith(body)
         };
-        if spans.iter().any(|s| arith_names(s).any(|n| !is_int(n))) {
+        // `${#a[n]}` is a length and `${#:n}` the parameter `#`; bash picks
+        // by what follows, so both readings are scanned.
+        if !whole_arith && let Some(r) = body.strip_prefix('#') {
+            spans.extend(param_arith(r));
+        }
+        if spans.iter().any(|s| !arith_span_ok(s, is_int)) {
             return true;
         }
         // Rescan from inside the body so nested expansions are seen too.
@@ -223,14 +242,11 @@ fn closing(b: &[u8], open: u8, close: u8) -> usize {
     b.len()
 }
 
-/// The parts of a `${…}` body bash evaluates as arithmetic: an indexed
-/// subscript (`a[…]`, also under `#` / `!`) and a substring offset and
-/// length (`x:…`, but not the `:-` `:=` `:?` `:+` operators).
-fn param_arith(body: &str) -> Vec<&str> {
-    let s = match body.strip_prefix(['#', '!']) {
-        Some(r) if !r.is_empty() => r,
-        _ => body,
-    };
+/// The parts of a `${…}` body bash evaluates as arithmetic, read with the
+/// parameter starting at `s[0]`: an indexed subscript (`a[…]`) and a
+/// substring offset and length (`x:…`, but not the `:-` `:=` `:?` `:+`
+/// operators). The caller handles a leading `#` / `!`.
+fn param_arith(s: &str) -> Vec<&str> {
     let mut n = s
         .find(|c: char| !(c == '_' || c.is_ascii_alphanumeric()))
         .unwrap_or(s.len());
@@ -256,26 +272,50 @@ fn param_arith(body: &str) -> Vec<&str> {
     out
 }
 
-/// Every identifier in an arithmetic span, with or without a `$`. A run that
-/// continues a number (`0x1f`) is not a name; base digits (`16#ff`) are
-/// over-reported, which only refuses.
-fn arith_names(span: &str) -> impl Iterator<Item = &str> {
+/// Does every value `span` reads come from a name `is_int` vouches for?
+///
+/// Allowlist: digits (`0x1f` is one run), names `is_int` accepts, `$NAME` /
+/// `${NAME}` for such a name, blanks and [`ARITH_PUNCT`]. A `$` reference
+/// glued to a word character is refused, because the expanded text joins
+/// it into another name (`n$n` with `n=1` reads `n1`). Base digits
+/// (`16#ff`) are over-reported, which only refuses.
+fn arith_span_ok(span: &str, is_int: &dyn Fn(&str) -> bool) -> bool {
     let b = span.as_bytes();
     let word = |c: u8| c == b'_' || c.is_ascii_alphanumeric();
-    let mut out = Vec::new();
+    let run_end = |from: usize| (from..b.len()).find(|&j| !word(b[j])).unwrap_or(b.len());
     let mut i = 0;
     while i < b.len() {
-        if word(b[i]) {
-            let j = (i..b.len()).find(|&j| !word(b[j])).unwrap_or(b.len());
-            if !b[i].is_ascii_digit() {
-                out.push(&span[i..j]);
+        let c = b[i];
+        if word(c) {
+            let j = run_end(i);
+            if !c.is_ascii_digit() && !is_int(&span[i..j]) {
+                return false;
             }
             i = j;
-        } else {
+        } else if c == b'$' {
+            if i > 0 && word(b[i - 1]) {
+                return false;
+            }
+            let (name, j) = if b.get(i + 1) == Some(&b'{') {
+                match span[i + 2..].find('}') {
+                    Some(k) => (&span[i + 2..i + 2 + k], i + 3 + k),
+                    None => return false,
+                }
+            } else {
+                let j = run_end(i + 1);
+                (&span[i + 1..j], j)
+            };
+            if !is_name(name, false) || !is_int(name) || b.get(j).is_some_and(|&c| word(c)) {
+                return false;
+            }
+            i = j;
+        } else if c.is_ascii_whitespace() || ARITH_PUNCT.contains(&c) {
             i += 1;
+        } else {
+            return false;
         }
     }
-    out.into_iter()
+    true
 }
 
 /// Every name a word expands: `$NAME` and `${NAME…}`. Over-reports on purpose
@@ -447,7 +487,36 @@ fn resolved_heads(head: &Word, vars: &HashMap<String, Vec<String>>) -> Vec<Strin
     }
 }
 
-/// Rewrite `segs` into simple commands, or `None` when the shape is refused.
+/// Group tokens into simple commands, as [`super::segments`] does, marking
+/// the ones that surely run in this shell: both neighbours are `;` or a line
+/// end. After `&&` / `||` a command may be skipped, and each side of a `|`
+/// runs in a subshell whose bindings never come back.
+fn split(tokens: Vec<Token>) -> Vec<(Vec<Word>, bool)> {
+    let mut out = Vec::new();
+    let mut cur: Vec<Word> = Vec::new();
+    // A `&&` / `||` / `|` stood since the last command ended.
+    let mut after_binary = false;
+    for t in tokens {
+        match t {
+            Token::Word(w) => cur.push(w),
+            Token::Sep(k) => {
+                let binary = k == SepKind::Binary;
+                if cur.is_empty() {
+                    after_binary |= binary;
+                } else {
+                    out.push((std::mem::take(&mut cur), !after_binary && !binary));
+                    after_binary = binary;
+                }
+            }
+        }
+    }
+    if !cur.is_empty() {
+        out.push((cur, !after_binary));
+    }
+    out
+}
+
+/// Rewrite the tokens into simple commands, or `None` when the shape is refused.
 ///
 /// Also returns every name bound to an opaque value. The classifier cannot
 /// see what the shell INHERITS: a name already exported in the environment it
@@ -460,25 +529,45 @@ fn resolved_heads(head: &Word, vars: &HashMap<String, Vec<String>>) -> Vec<Strin
 /// or after it is written (`for …; do y=$(test …); x=$(…); done`); so a body
 /// is held to the `test` shapes as if an opaque name were in play.
 pub(super) fn expand(
-    segs: Vec<Vec<Word>>,
+    tokens: Vec<Token>,
     in_subst: bool,
 ) -> Option<(Vec<Vec<Word>>, HashSet<String>)> {
+    let (segs, sure_seps): (Vec<Vec<Word>>, Vec<bool>) = split(tokens).into_iter().unzip();
     let mut vars: HashMap<String, Vec<String>> = HashMap::new();
     let mut opaque: HashSet<String> = HashSet::new();
     let exported = exported_names(&segs);
-    let mut body: Vec<Vec<Word>> = Vec::new();
-    for seg in &segs {
+    // Where each name is first bound by a segment that surely ran, in this
+    // shell, before anything later on the line: see `is_int` below.
+    let mut sure_at: HashMap<String, usize> = HashMap::new();
+    let mut depth = 0usize;
+    let mut body: Vec<(usize, Vec<Word>)> = Vec::new();
+    for (idx, seg) in segs.iter().enumerate() {
         let s = strip_keywords(seg);
+        let keywords = &seg[..seg.len() - s.len()];
+        let top = depth == 0 && keywords.is_empty() && sure_seps[idx];
+        depth += keywords
+            .iter()
+            .filter(|w| BLOCK_OPENERS.contains(&w.text.as_str()))
+            .count();
         if s.is_empty() {
             continue;
+        }
+        if s[0].text == "for" && !s[0].quoted {
+            depth += 1;
         }
         if STANDALONE_KEYWORDS.contains(&s[0].text.as_str()) && !s[0].quoted {
             if s.len() > 1 {
                 return None; // `done <file`, `fi x` — not a shape this pass models
             }
+            if BLOCK_CLOSERS.contains(&s[0].text.as_str()) {
+                depth = depth.saturating_sub(1);
+            }
             continue;
         }
         if let Some((name, vals)) = binding(s) {
+            if top {
+                sure_at.entry(name.clone()).or_insert(idx);
+            }
             if vals.iter().any(|v| v.contains(MARK)) {
                 // `x=a$(…)`: output glued to text word-splits into anything.
                 if !vals.iter().all(|v| !v.contains(MARK) || is_marker(v)) {
@@ -496,19 +585,25 @@ pub(super) fn expand(
             }
             continue;
         }
-        body.push(s.to_vec());
+        body.push((idx, s.to_vec()));
     }
     // A name that was ever opaque stays opaque, whatever else it was bound to.
     vars.retain(|n, _| !opaque.contains(n));
-    let is_int = |n: &str| {
-        vars.get(n).is_some_and(|vs| {
-            !vs.is_empty()
-                && vs
-                    .iter()
-                    .all(|v| !v.is_empty() && v.bytes().all(|c| c.is_ascii_digit()))
-        })
+    // A name arithmetic may read at segment `at`: every binding on the line
+    // is plain digits (a loop can run a later one first), and one of them
+    // surely ran before `at`, so no inherited value is still in place
+    // (`echo "${a[n]}"; n=1` reads whatever `n` the shell started with).
+    let is_int_at = |at: usize, n: &str| {
+        sure_at.get(n).is_some_and(|&b| b < at)
+            && vars.get(n).is_some_and(|vs| {
+                !vs.is_empty()
+                    && vs
+                        .iter()
+                        .all(|v| !v.is_empty() && v.bytes().all(|c| c.is_ascii_digit()))
+            })
     };
-    for seg in &body {
+    for (at, seg) in &body {
+        let is_int = |n: &str| is_int_at(*at, n);
         if seg
             .iter()
             .any(|w| w.text.contains(MARK) || expansion_may_assign(&w.text, &is_int))
@@ -521,7 +616,7 @@ pub(super) fn expand(
     }
 
     let mut out = Vec::new();
-    for seg in body {
+    for (_, seg) in body {
         let mut combos: Vec<Vec<Word>> = vec![Vec::new()];
         for w in seg {
             let name = whole_ref_name(&w).filter(|n| vars.contains_key(*n));

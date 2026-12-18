@@ -206,6 +206,28 @@ const VALUE_FORMS: &[&str] = &[
     r#"for n in 1 IFS=1; do echo "${a[n]}"; done"#,
     r#"n=IFS=1; echo "${@:n}""#,
     r#"echo "${a[n]}""#,
+    // Third review of #2923: a special parameter's offset, an indirection,
+    // a name glued from expansions, and a binding that runs too late.
+    r#"n=IFS=1; echo "${#:n}""#,
+    r#"n=IFS=1; echo "${#:0:n}""#,
+    r#"n=IFS=1; echo "${1:n}""#,
+    r#"n=IFS=1; echo "${-:n}""#,
+    r#"ref=a[n]; n=IFS=1; echo "${!ref}""#,
+    r#"n=1; n1=IFS=1; echo "${a[n$n]}""#,
+    r#"n=1; n1=IFS=1; echo "${a[n${n}]}""#,
+    r#"n=1; n1=IFS=1; echo "$((n$n))""#,
+    r#"n=1; echo "${a[n]}"; n=IFS=1"#,
+    r#"echo "${a[n]}"; n=1"#,
+    r#"true && n=1; echo "${a[n]}""#,
+    r#"false || n=1; echo "${a[n]}""#,
+    r#"n=1 | true; echo "${a[n]}""#,
+    r#"if true; then n=1; fi; echo "${a[n]}""#,
+    r#"for i in 1; do n=1; done; echo "${a[n]}""#,
+    // Not the block's first statement, so no keyword marks it: only the
+    // block depth says it may never run.
+    r#"if false; then echo x; n=1; fi; echo "${a[n]}""#,
+    r#"while false; do echo x; n=1; done; echo "${a[n]}""#,
+    r#"for i in 1; do echo x; n=1; done; echo "${a[n]}""#,
 ];
 
 #[test]
@@ -229,6 +251,12 @@ fn arithmetic_over_digit_values_is_a_read() {
         r#"echo "${a[1]}""#,
         r#"echo "${a[@]}""#,
         r#"echo "${y:-x}""#,
+        r#"n=1; m=2; echo "${a[n+m]}""#,
+        r#"n=1; echo "${a[$n]}""#,
+        r#"n=1; echo "${a[${n}+1]}""#,
+        r#"n=1; echo "${#a[n]}""#,
+        r#"echo "${#:1}""#,
+        r#"n=1; for i in 1 2; do echo "${a[n]}"; done"#,
     ]
     .iter()
     .flat_map(|f| pair_lines(f))
@@ -279,9 +307,52 @@ fn a_value_really_assigns_through_arithmetic_in_bash() {
     // `${#a[n]}` and the unbound `${a[n]}` are left out: bash 3.2 does not
     // evaluate a subscript to count an unset array, and an unbound name
     // assigns nothing. The classifier holds them all the same.
+    // The forms past the first review are classifier shapes (order, glue,
+    // quoting); the ones bash really runs as assignments are pinned in
+    // `the_third_review_forms_really_assign_in_bash`.
     let skip = [r#"n=IFS=1; echo "${#a[n]}""#, r#"echo "${a[n]}""#];
-    for form in VALUE_FORMS.iter().filter(|f| !skip.contains(f)) {
+    let first_review = VALUE_FORMS
+        .iter()
+        .position(|f| f.starts_with(r#"n=IFS=1; echo "${#:n}""#))
+        .unwrap_or(VALUE_FORMS.len());
+    for form in VALUE_FORMS[..first_review]
+        .iter()
+        .filter(|f| !skip.contains(f))
+    {
         let script = format!(r#"y=abc; set -- a b; {form} >/dev/null; printf '<%s>' "$IFS""#);
+        let out = Command::new("bash")
+            .args(["-c", &script])
+            .output()
+            .expect("run bash");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "<1>",
+            "form did not assign IFS: {form}"
+        );
+    }
+}
+
+/// The third review's forms are not vacuous either: each really assigns
+/// `IFS` in bash. `n` starts as the inherited value the classifier cannot
+/// see.
+#[test]
+#[cfg_attr(
+    mur_no_bash,
+    ignore = "no usable bash on PATH; see hitl/dest/bash_gate.rs"
+)]
+fn the_third_review_forms_really_assign_in_bash() {
+    use std::process::Command;
+    if !bash_or_skip("the third-review differential") {
+        return;
+    }
+    for form in [
+        r#"set -- a b c; n=IFS=1; echo "${#:n}""#,
+        r#"ref=a[n]; n=IFS=1; echo "${!ref}""#,
+        r#"n=1; n1=IFS=1; echo "${a[n$n]}""#,
+        r#"echo "${a[n]}"; n=1"#,
+        r#"if false; then echo x; n=1; fi; echo "${a[n]}""#,
+    ] {
+        let script = format!(r#"n=IFS=1; {{ {form}; }} >/dev/null; printf '<%s>' "$IFS""#);
         let out = Command::new("bash")
             .args(["-c", &script])
             .output()
