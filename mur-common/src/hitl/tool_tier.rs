@@ -206,7 +206,7 @@ pub fn classify(tool_name: &str, tool_input: Option<&Value>) -> RiskTier {
 ///
 /// R2e: a `bash` line that may open a raw socket is at least
 /// `NetworkEgress`, whatever the parsers proved, a proved read included.
-/// A higher tier keeps its own trigger.
+/// A tier at or above `NetworkEgress` keeps its own trigger.
 pub fn classify_with_trigger(
     tool_name: &str,
     tool_input: Option<&Value>,

@@ -66,8 +66,10 @@ const QUOTING: &[char] = &['"', '\'', '\\'];
 ///
 /// Names the socket path that appears first in the line, read through a
 /// continuation, whether it was spelled plainly or only became one once a
-/// redirect target's quotes were removed (#2936); [`TRIGGER_EITHER`] only
-/// when no target names a path outright.
+/// redirect target's quotes were removed (#2936). A target that only
+/// becomes a path through an expansion (`/dev/$p/...`) names no path, so a
+/// spelled-out one anywhere in the line wins over it, earlier or not;
+/// [`TRIGGER_EITHER`] only when no target names a path outright.
 pub(super) fn socket_trigger(cmd: &str) -> Option<&'static str> {
     let lower = cmd.replace(LINE_CONTINUATION, "").to_ascii_lowercase();
     let targets = redirect_targets_at(&lower);

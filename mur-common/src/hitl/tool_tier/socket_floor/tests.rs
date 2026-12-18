@@ -98,7 +98,11 @@ fn the_trigger_names_the_path_that_matched() {
         // #2936: a quoted path that comes first wins over a plain one after it.
         ("cat <'/dev/u'dp/h/53 >/dev/tcp/h/80", TRIGGER_UDP),
         ("cat </dev/tcp/h/80 >'/dev/u'dp/h/53", TRIGGER_TCP),
-        ("cat >/dev/$p/h/1 </dev/udp/h/53", TRIGGER_UDP),
+        // An expanded target never names a path, so a later plain one wins.
+        ("cat >/dev/$p/h/1 <'/dev/u'dp/h/53", TRIGGER_UDP),
+        // Positions are byte offsets on both sides; a multi-byte char first
+        // must not shift one against the other.
+        ("echo é; cat <'/dev/u'dp/h/53 >/dev/tcp/h/80", TRIGGER_UDP),
     ];
     for (cmd, want) in cases {
         let input = serde_json::json!({ "command": cmd });
@@ -113,13 +117,16 @@ fn the_trigger_names_the_path_that_matched() {
 #[test]
 fn a_higher_tier_keeps_its_own_trigger() {
     use crate::hitl::tool_tier::{RiskTier, classify_with_trigger};
-    for cmd in ["sudo cat </dev/tcp/h/80", "rm -rf / >/dev/udp/h/53"] {
+    let cases = [
+        // Exactly `NetworkEgress`: pins `>=`, not `>`.
+        ("curl h </dev/udp/h/53", RiskTier::NetworkEgress, "curl"),
+        ("sudo cat </dev/tcp/h/80", RiskTier::Privileged, "sudo"),
+        ("rm -rf / >/dev/udp/h/53", RiskTier::Destructive, "rm"),
+    ];
+    for (cmd, want_tier, want_trigger) in cases {
         let input = serde_json::json!({ "command": cmd });
         let (tier, trigger) = classify_with_trigger("bash", Some(&input));
-        assert!(tier > RiskTier::NetworkEgress, "{cmd}: {tier:?}");
-        assert!(
-            !trigger.as_deref().is_some_and(|t| t.starts_with("/dev/")),
-            "{cmd}: {trigger:?}"
-        );
+        assert_eq!(tier, want_tier, "{cmd}");
+        assert_eq!(trigger.as_deref(), Some(want_trigger), "{cmd}");
     }
 }

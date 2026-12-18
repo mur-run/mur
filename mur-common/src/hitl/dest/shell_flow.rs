@@ -155,8 +155,9 @@ fn binding(seg: &[Word], names: Names) -> Option<Binding> {
     }
     if head.text == "for" {
         let name = seg.get(1)?;
-        // R2f: lowercase only, like an assignment. `for PATH in /x` changes
-        // which `ls` runs; `for IFS in s` changes how words split.
+        // R2f: lowercase only in the read proof (`Names::Scan` allows
+        // uppercase, see the module docs). `for PATH in /x` changes which
+        // `ls` runs; `for IFS in s` changes how words split.
         if name.quoted || !is_name(&name.text, lowercase_only) || seg.get(2)?.text != "in" {
             return None;
         }
