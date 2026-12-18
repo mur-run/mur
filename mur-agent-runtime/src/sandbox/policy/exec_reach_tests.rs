@@ -195,7 +195,8 @@ fn a_literal_is_never_a_directory_exec_rule() {
 /// custom loader outside the read grants needs this file rule to start.
 // `PT_INTERP` is an absolute Unix path: a Windows temp dir never parses as
 // one, and there is no ELF loader to grant there. Linux and macOS only:
-// elsewhere `opened_path` is unknown, so no literal is granted at all.
+// elsewhere `opened_path` is unknown, so the literal is still granted
+// (its canonical path stands in) but its interpreter is refused.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_literal_brings_its_elf_interpreter_outside_strict_too() {
