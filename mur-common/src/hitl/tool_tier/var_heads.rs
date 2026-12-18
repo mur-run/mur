@@ -1,0 +1,175 @@
+//! Values a variable head runs, for the whole-text fallback scan (#2942).
+//!
+//! When `dest::unproven_text` cannot rewrite a line (a heredoc, a
+//! here-string, a `for IFS` loop), the deny-list scans the text as written.
+//! There `c=sudo; $c ls` shows the word `c=sudo` and the word `$c`, never
+//! `sudo`, so the line fell to `Write` while `export IFS=:; c=sudo; $c ls`
+//! (which the rewrite handles) came out `Privileged`.
+//!
+//! This appends, for every command head that is a bare reference (`$c`,
+//! `${c}`, `"$c"`), each literal value the text binds to that name
+//! (`c=…`, `export c=…`, `for c in …`). It can only ADD words to the scan,
+//! so it can only raise a tier. It does not model word splitting: a value
+//! is appended as written, which is what every IFS-free run would execute.
+
+/// Words that may precede the real head of a simple command.
+const PREFIX_WORDS: &[&str] = &[
+    "do", "then", "else", "elif", "if", "while", "until", "!", "{", "time", "env", "command",
+    "exec", "nohup", "builtin", "nice",
+];
+
+/// Characters that end a simple command outside quotes.
+const SEPARATORS: &[char] = &[';', '&', '|', '\n', '(', ')', '`'];
+
+enum Tok {
+    Word(String),
+    Sep,
+}
+
+/// `text`, plus ` ; <value>` for each value a variable head may run.
+pub(super) fn with_values(text: &str) -> String {
+    let toks = split(text);
+    let mut bound: Vec<(String, String)> = Vec::new();
+    let mut heads: Vec<String> = Vec::new();
+    let mut at_head = true;
+    let mut i = 0;
+    while i < toks.len() {
+        let Tok::Word(w) = &toks[i] else {
+            at_head = true;
+            i += 1;
+            continue;
+        };
+        if let Some((k, v)) = assignment(w) {
+            bound.push((k.to_string(), dequote(v)));
+            i += 1;
+            continue;
+        }
+        if w == "for"
+            && let Some(Tok::Word(name)) = toks.get(i + 1)
+            && matches!(toks.get(i + 2), Some(Tok::Word(kw)) if kw == "in")
+        {
+            i += 3;
+            while let Some(Tok::Word(v)) = toks.get(i) {
+                bound.push((name.clone(), dequote(v)));
+                i += 1;
+            }
+            continue;
+        }
+        if at_head && !PREFIX_WORDS.contains(&w.as_str()) {
+            if let Some(name) = reference(w) {
+                heads.push(name.to_string());
+            }
+            at_head = false;
+        }
+        i += 1;
+    }
+    let mut out = text.to_string();
+    for (k, v) in &bound {
+        if heads.contains(k) && !v.is_empty() {
+            out.push_str(" ; ");
+            out.push_str(v);
+        }
+    }
+    out
+}
+
+/// Split into words and separators, keeping quotes inside words.
+fn split(text: &str) -> Vec<Tok> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let flush = |cur: &mut String, out: &mut Vec<Tok>| {
+        if !cur.is_empty() {
+            out.push(Tok::Word(std::mem::take(cur)));
+        }
+    };
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(q) => {
+                cur.push(c);
+                if c == q {
+                    quote = None;
+                }
+            }
+            None if c == '\'' || c == '"' => {
+                cur.push(c);
+                quote = Some(c);
+            }
+            None if c == '$' && chars.peek() == Some(&'(') => {
+                flush(&mut cur, &mut out);
+                chars.next();
+                out.push(Tok::Sep);
+            }
+            None if SEPARATORS.contains(&c) => {
+                flush(&mut cur, &mut out);
+                out.push(Tok::Sep);
+            }
+            None if c.is_whitespace() => flush(&mut cur, &mut out),
+            None => cur.push(c),
+        }
+    }
+    flush(&mut cur, &mut out);
+    out
+}
+
+fn is_name(s: &str) -> bool {
+    let mut cs = s.chars();
+    cs.next()
+        .is_some_and(|c| c == '_' || c.is_ascii_alphabetic())
+        && cs.all(|c| c == '_' || c.is_ascii_alphanumeric())
+}
+
+/// `name=value` with an unquoted, valid name.
+fn assignment(w: &str) -> Option<(&str, &str)> {
+    let (k, v) = w.split_once('=')?;
+    is_name(k).then_some((k, v))
+}
+
+/// `$name`, `${name}`, or either in double quotes.
+fn reference(w: &str) -> Option<&str> {
+    let w = w
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(w);
+    let r = w.strip_prefix('$')?;
+    let r = r
+        .strip_prefix('{')
+        .and_then(|s| s.strip_suffix('}'))
+        .unwrap_or(r);
+    is_name(r).then_some(r)
+}
+
+fn dequote(v: &str) -> String {
+    v.chars().filter(|c| *c != '\'' && *c != '"').collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::with_values;
+
+    #[test]
+    fn a_variable_head_adds_its_values() {
+        for (cmd, want) in [
+            ("read IFS <<< :; c=sudo; $c ls", "sudo"),
+            ("for IFS in :; do c=rm; $c -rf /; done", "rm"),
+            ("c='curl -s'; \"$c\" http://x <<< y", "curl -s"),
+            ("for h in sudo doas; do ${h} ls; done > f", "doas"),
+            ("x=1 $c ls; c=sudo", "sudo"),
+        ] {
+            let got = with_values(cmd);
+            assert!(got.ends_with(want), "{cmd} -> {got}");
+        }
+    }
+
+    #[test]
+    fn a_value_used_only_as_an_argument_adds_nothing() {
+        for cmd in [
+            "c=rm; echo $c > f",
+            "c=sudo; printf %s \"$c\" <<< x",
+            "c=sudo; $d ls <<< x",
+        ] {
+            assert_eq!(with_values(cmd), cmd);
+        }
+    }
+}
