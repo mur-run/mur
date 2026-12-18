@@ -343,6 +343,7 @@ mod tests {
     /// (imported `echo`, a `BASH_ENV` hook) is gone once the env is
     /// scrubbed. The raw run is the fixture check: on a bash that imports
     /// neither, the scrubbed run would pass for the wrong reason.
+    #[cfg(unix)]
     #[test]
     fn a_scrubbed_env_runs_the_real_builtin() {
         let dir = tempfile::tempdir().unwrap();
