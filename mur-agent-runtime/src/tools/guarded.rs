@@ -158,6 +158,12 @@ impl GuardedToolCall {
     /// The one place tool output is scrubbed before it can reach the model.
     /// BOTH tool-execution sites call this; a third site must too, or that
     /// tool's output reaches the model unmasked.
+    /// The `tool error:` text both execute sites persist with the turn,
+    /// masked whole — one builder so the two sites cannot drift (#2917).
+    fn masked_tool_error(&self, e: impl std::fmt::Display) -> String {
+        self.masked(format!("tool error: {e}"))
+    }
+
     pub(crate) fn masked(&self, output: String) -> String {
         match &self.secrets {
             Some(v) => v.mask(&output).into_owned(),
@@ -462,8 +468,10 @@ impl GuardedToolCall {
                             true,
                             Vec::new(),
                         ),
+                        // Masked like the `Ok` arm: the error is saved with
+                        // the turn and can quote the command (#2917).
                         Err(e) => (
-                            format!("tool error: {e}"),
+                            self.masked_tool_error(e),
                             crate::tools::ToolStatus::Failed { exit_code: -1 },
                             true,
                             Vec::new(),
@@ -613,7 +621,7 @@ impl GuardedToolCall {
                 Vec::new(),
             ),
             Err(e) => (
-                format!("tool error: {e}"),
+                self.masked_tool_error(e),
                 crate::tools::ToolStatus::Failed { exit_code: -1 },
                 true,
                 Vec::new(),

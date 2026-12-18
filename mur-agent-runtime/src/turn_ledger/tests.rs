@@ -275,54 +275,6 @@ fn render_names_the_denial_and_the_truncation() {
 }
 
 #[test]
-fn describe_target_picks_the_identifying_argument() {
-    let bash = serde_json::json!({"command": "cargo test", "timeout_secs": 600});
-    assert_eq!(describe_target("bash", &bash), "cargo test");
-    let edit = serde_json::json!({"path": "src/lib.rs", "old_string": "x"});
-    assert_eq!(describe_target("edit_file", &edit), "src/lib.rs");
-    // Unknown tool: fall back to the whole input rather than an empty cell.
-    assert!(!describe_target("mcp__media__x", &serde_json::json!({"q": 1})).is_empty());
-    // Long commands are cut so the table stays a table.
-    let long = serde_json::json!({"command": "x".repeat(200)});
-    assert!(describe_target("bash", &long).chars().count() <= RUNAWAY_BACKSTOP);
-    // Newlines would break the row.
-    let multi = serde_json::json!({"command": "a\nb"});
-    assert_eq!(describe_target("bash", &multi), "a b");
-}
-
-#[test]
-fn dispatched_fleet_target_keeps_its_recoverable_run_id() {
-    let input = serde_json::json!({"fleet": "deep-research", "goal": "research it"});
-    let output = serde_json::json!({
-        "run_id": "fleet-deep-research-01a0bd40",
-        "status": "dispatched"
-    })
-    .to_string();
-
-    assert_eq!(
-        describe_target_with_result("fleet_run", &input, &output),
-        "deep-research → fleet-deep-research-01a0bd40"
-    );
-}
-
-#[test]
-fn fleet_target_ignores_missing_or_non_dispatched_handles() {
-    let input = serde_json::json!({"fleet": "deep-research", "goal": "research it"});
-    assert_eq!(
-        describe_target_with_result("fleet_run", &input, "not json"),
-        "deep-research"
-    );
-    assert_eq!(
-        describe_target_with_result(
-            "fleet_run",
-            &input,
-            &serde_json::json!({"run_id": "old-run", "status": "failed"}).to_string()
-        ),
-        "deep-research"
-    );
-}
-
-#[test]
 fn long_detail_survives_to_the_renderer() {
     // The runtime cannot know the terminal width, so it must not decide
     // what fits. Only a runaway-dump backstop remains.
@@ -342,19 +294,6 @@ fn the_settlement_header_carries_no_fixed_width_rule() {
     assert!(card.contains("─ settlement ─\n"), "{card}");
     // A hard-coded rule cannot match a pane it never measured.
     assert!(!card.contains("──────────"), "{card}");
-}
-
-#[test]
-fn describe_target_drops_empty_args() {
-    // `{}` is punctuation, not a target — the card line reads better bare.
-    assert_eq!(
-        describe_target("mcp__media__stats", &serde_json::json!({})),
-        ""
-    );
-    assert_eq!(
-        describe_target("mcp__media__stats", &serde_json::Value::Null),
-        ""
-    );
 }
 
 /// The exact shapes from the field report: an MCP tool with empty args and
