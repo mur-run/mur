@@ -3,7 +3,7 @@
 //! `enable -n`, `shopt` — must not be proved, wherever the definition sits.
 //!
 //! The child's inherited state (`BASH_ENV`, `ENV`, exported `BASH_FUNC_*`)
-//! is the runner's half; see `drop_unproved_startup` in the runtime.
+//! is the runner's half; see `drop_opaque_env` in the runtime.
 
 use super::*;
 
@@ -16,13 +16,23 @@ const SHADOWS: &[&str] = &[
     "function test() { rm -rf x; }; test -n a",
     "echo() { rm -rf x; }; echo hi",
     "printf() { rm -rf x; }; printf hi",
+    "[() { rm -rf x; }; [ -n a ]",
+    "[ () { rm -rf x; }; [ -n a ]",
+    "function [ { rm -rf x; }; [ -n a ]",
     // Aliases only expand with `expand_aliases`, and only on a later line,
     // but neither half is a read.
     "shopt -s expand_aliases; alias echo='rm -rf x'; echo hi",
     "alias test=rm; test -n a",
+    "alias [=rm; [ -n a ]",
+    "alias '['=rm; [ -n a ]",
+    "unalias echo; echo hi",
     // A disabled builtin falls through to whatever `PATH` holds.
     "enable -n test; test -n a",
     "enable -n echo; echo hi",
+    "enable -n [; [ -n a ]",
+    // A trap runs its body around every later line.
+    "trap 'rm -rf x' DEBUG; echo hi",
+    "trap 'rm -rf x' EXIT; [ -n a ]",
     // Exported functions, and reaching the builtin by another name.
     "export -f test; test -n a",
     "declare -f test; test -n a",
@@ -44,12 +54,15 @@ fn a_line_that_shadows_a_builtin_is_not_proved() {
 }
 
 /// The deny-list scan must still see the definition: dropping it as a
-/// "proved read" would hide the `rm` inside the body.
+/// "proved read" would hide the `rm` inside the body. `None` means the
+/// deny-list scans the whole line (`tool_tier`), so that is the text checked.
 #[test]
 fn a_shadowing_definition_stays_in_the_scan() {
-    for cmd in SHADOWS {
-        if let Some(rest) = unproven_text(cmd) {
-            assert!(!rest.trim().is_empty(), "scan lost everything: {cmd}");
-        }
+    for cmd in SHADOWS.iter().filter(|c| c.contains("rm")) {
+        let scanned = unproven_text(cmd).unwrap_or_else(|| (*cmd).to_owned());
+        assert!(
+            scanned.contains("rm"),
+            "scan lost the body: {cmd} -> {scanned:?}"
+        );
     }
 }
