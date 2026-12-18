@@ -100,12 +100,35 @@ fn the_trigger_names_the_path_that_matched() {
         ("cat </dev/tcp/h/80 >'/dev/u'dp/h/53", TRIGGER_TCP),
         // An expanded target never names a path, so a later plain one wins.
         ("cat >/dev/$p/h/1 <'/dev/u'dp/h/53", TRIGGER_UDP),
-        // Positions are byte offsets on both sides. The plain path comes
-        // first in bytes, but the quoted target would come first if it were
-        // measured in chars: the multi-byte run makes that mix-up visible.
+    ];
+    for (cmd, want) in cases {
+        let input = serde_json::json!({ "command": cmd });
+        let (tier, trigger) = classify_with_trigger("bash", Some(&input));
+        assert_eq!(tier, RiskTier::NetworkEgress, "{cmd}");
+        assert_eq!(trigger.as_deref(), Some(want), "{cmd}");
+    }
+}
+
+/// Positions are byte offsets on both sides. Each case puts a run of
+/// two-byte chars first, so measuring one side in chars instead shifts it
+/// ahead of the other and flips the trigger.
+#[test]
+fn trigger_positions_are_bytes_on_both_sides() {
+    use crate::hitl::tool_tier::{RiskTier, classify_with_trigger};
+    // Each `é` is 2 bytes and 1 char. The first case stops catching the
+    // mix-up at 17 or fewer, the second at 23 or fewer: keep this above both.
+    const RUN: usize = 32;
+    let run = "é".repeat(RUN);
+    let cases = [
+        // Catches the redirect target measured in chars.
         (
-            "echo éééééééééééééééééééééééé /dev/tcp/ ; cat <'/dev/u'dp/h/53",
+            format!("echo {run} /dev/tcp/ ; cat <'/dev/u'dp/h/53"),
             TRIGGER_TCP,
+        ),
+        // Catches the plain path measured in chars.
+        (
+            format!("echo {run} ; cat <'/dev/u'dp/h/53 ; echo /dev/tcp/"),
+            TRIGGER_UDP,
         ),
     ];
     for (cmd, want) in cases {
