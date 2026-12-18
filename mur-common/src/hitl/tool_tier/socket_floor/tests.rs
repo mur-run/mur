@@ -116,7 +116,9 @@ fn the_trigger_names_the_path_that_matched() {
 fn trigger_positions_are_bytes_on_both_sides() {
     use crate::hitl::tool_tier::{RiskTier, classify_with_trigger};
     // Each `é` is 2 bytes and 1 char. The first case stops catching the
-    // mix-up at 17 or fewer, the second at 23 or fewer: keep this above both.
+    // mix-up at 17 or fewer, the second at 22 or fewer: keep this above both.
+    // Both thresholds assume a tie goes to the plain path (`b.0 < a.0` in
+    // `socket_trigger`); with `<=` they become 16 and 23.
     const RUN: usize = 32;
     let run = "é".repeat(RUN);
     let cases = [
