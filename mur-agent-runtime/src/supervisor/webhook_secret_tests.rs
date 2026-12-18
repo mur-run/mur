@@ -197,6 +197,22 @@ fn parse_ref_accepts_secret_ref_schemes() {
     );
 }
 
+/// A legacy `service:account` ref whose service is a scheme name now reads
+/// as that scheme; the `keychain:` form is how it keeps meaning the keychain.
+#[test]
+fn a_scheme_named_service_is_reached_through_the_keychain_form() {
+    assert_eq!(
+        parse_ref("env:production").unwrap(),
+        SecretRef::Env("production".into())
+    );
+    assert_eq!(
+        parse_ref("keychain:env/production").unwrap(),
+        keychain("env", "production")
+    );
+    assert_eq!(parse_ref("file:x").unwrap(), SecretRef::File("x".into()));
+    assert_eq!(parse_ref("keychain:file/x").unwrap(), keychain("file", "x"));
+}
+
 #[test]
 fn parse_ref_keeps_the_secret_ref_syntax_error() {
     let err = parse_ref("keychain:no-slash").unwrap_err().to_string();

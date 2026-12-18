@@ -57,6 +57,8 @@ hmac_secret_ref: mur-agent:coach/WEBHOOK_HMAC
 
 `cmd:` is refused: the secret is read before the sandbox seals, and nothing may spawn a child process at that point. A missing `env:` variable or unreadable file fails the start with that error; only a missing keychain item suggests `secret-set`.
 
+A `service:account` ref whose service is literally `env`, `file` or `keychain` now reads as that scheme. Rewrite it in the `keychain:` form: `env:production` becomes `keychain:env/production`.
+
 ## Sending — curl
 
 The HMAC is sha256 over the raw body. With `openssl`:
