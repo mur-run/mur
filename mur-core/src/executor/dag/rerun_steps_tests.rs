@@ -222,3 +222,156 @@ fn next_rerun_counts_past_every_recorded_generation() {
     assert_eq!(super::recorded::next_rerun(&events, "r", "s"), 3);
     assert_eq!(super::recorded::next_rerun(&events, "r", "t"), 1);
 }
+
+/// A hand-built channel event, for driving `recorded::` directly.
+fn event(
+    seq: u64,
+    actor: mur_common::channel::ChannelActor,
+    kind: EventKind,
+    payload: serde_json::Value,
+) -> mur_common::channel::ChannelEvent {
+    mur_common::channel::ChannelEvent {
+        seq,
+        ts: chrono::Utc::now(),
+        actor,
+        kind,
+        payload,
+        idempotency_key: None,
+        sig: None,
+        key_version: None,
+        prev_hash: None,
+    }
+}
+
+/// I2: a delegation's full reply reaches dependents even past the excerpt
+/// cap, and with it in hand there is nothing to warn about.
+#[test]
+fn a_delegations_full_reply_outranks_its_excerpt_without_a_warning() {
+    use mur_common::channel::ChannelActor;
+    let long = "r".repeat(CHANNEL_EXCERPT_MAX_CHARS + 500);
+    let (excerpt, truncated) = super::recorded::output_excerpt(&long);
+    let done = event(
+        2,
+        ChannelActor::System,
+        EventKind::ToolResult,
+        serde_json::json!({"run_id": "r", "step_id": "d", "success": true,
+            "child_task_id": "ct-1", "output": excerpt, "truncated": truncated}),
+    );
+    let events = vec![
+        event(
+            1,
+            ChannelActor::Agent {
+                id: "member".into(),
+            },
+            EventKind::Message,
+            serde_json::json!({"task_id": "ct-1", "text": long}),
+        ),
+        done.clone(),
+    ];
+    let (text, warning) = super::recorded::completed_output(&events, &done, "d");
+    assert_eq!(
+        text.chars().count(),
+        long.chars().count(),
+        "the full reply, not the excerpt"
+    );
+    assert_eq!(warning, None);
+}
+
+/// I2: a delegation with no reply on the channel falls back to its
+/// `ToolResult` — and says so when that excerpt is cut short or empty.
+#[test]
+fn a_delegation_falling_back_to_its_excerpt_is_warned_about() {
+    use mur_common::channel::ChannelActor;
+    let long = "r".repeat(CHANNEL_EXCERPT_MAX_CHARS + 500);
+    let (excerpt, truncated) = super::recorded::output_excerpt(&long);
+    // A reply to some OTHER task must not stand in for this one.
+    let stray = event(
+        1,
+        ChannelActor::Agent {
+            id: "member".into(),
+        },
+        EventKind::Message,
+        serde_json::json!({"task_id": "ct-other", "text": long}),
+    );
+    for (payload, expect) in [
+        (
+            serde_json::json!({"output": excerpt, "truncated": truncated}),
+            "excerpt",
+        ),
+        (serde_json::json!({}), "no output text"),
+    ] {
+        let mut payload = payload;
+        payload["child_task_id"] = "ct-1".into();
+        payload["success"] = true.into();
+        let done = event(2, ChannelActor::System, EventKind::ToolResult, payload);
+        let events = vec![stray.clone(), done.clone()];
+        let (_, warning) = super::recorded::completed_output(&events, &done, "d");
+        let warning = warning.expect("the fallback is warned about");
+        assert!(warning.contains(expect), "{warning:?}");
+    }
+}
+
+/// I1: a step counts as done only if its LATEST recorded row succeeded. A
+/// rerun that failed must not leave the older success standing in for it —
+/// and once the step does succeed again, that success is what later
+/// resumes see (it must not be swallowed by the original row's key).
+#[tokio::test]
+async fn a_failed_rerun_is_not_covered_by_an_older_success() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let cid = setup(tmp.path());
+    let (a_runs, b_runs, b_fail) = (
+        tmp.path().join("a-runs"),
+        tmp.path().join("b-runs"),
+        tmp.path().join("b-fail"),
+    );
+    let cmd = |id: &str, deps: &[&str], body: String| ProcedureStep {
+        id: Some(id.to_string()),
+        description: format!("{id} step"),
+        depends_on: deps.iter().map(|d| d.to_string()).collect(),
+        command: Some(body),
+        ..Default::default()
+    };
+    let procedure = Procedure {
+        variables: vec![],
+        steps: vec![
+            cmd(
+                "a",
+                &[],
+                format!("echo x >> '{}'; echo a-out", a_runs.display()),
+            ),
+            cmd(
+                "b",
+                &["a"],
+                format!(
+                    "echo x >> '{}'; test ! -e '{}'",
+                    b_runs.display(),
+                    b_fail.display()
+                ),
+            ),
+        ],
+    };
+    let count = |p: &Path| std::fs::read_to_string(p).map_or(0, |s| s.lines().count());
+    let run = |rerun: &'static [&'static str]| {
+        let (home, cid, procedure) = (tmp.path(), cid.clone(), procedure.clone());
+        async move { execute_dag(home, "rerun-steps", &procedure, &opts(&cid, rerun)).await }
+    };
+
+    assert_eq!(run(&[]).await.unwrap().status, PipelineStatus::Success);
+    std::fs::write(&b_fail, "").unwrap();
+    // `--rerun a --downstream`: a succeeds again, b fails.
+    let _ = run(&["a", "b"]).await;
+    assert_eq!((count(&a_runs), count(&b_runs)), (2, 2));
+    std::fs::remove_file(&b_fail).unwrap();
+
+    let resumed = run(&[]).await.unwrap();
+    assert_eq!(resumed.status, PipelineStatus::Success);
+    assert_eq!(count(&b_runs), 3, "b's latest row failed: it runs again");
+    assert_eq!(count(&a_runs), 2, "a's latest row succeeded: skipped");
+
+    assert_eq!(run(&[]).await.unwrap().status, PipelineStatus::Success);
+    assert_eq!(
+        count(&b_runs),
+        3,
+        "b's new success was recorded and is now latest"
+    );
+}

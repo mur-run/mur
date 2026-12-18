@@ -261,9 +261,20 @@ pub(super) async fn execute_step(
         .as_deref()
         .and_then(|cid| ChannelService::open(mur_home).ok()?.load_events(cid).ok())
         .unwrap_or_default();
-    // #2954: a step named in `--rerun` runs again under the next rerun
-    // generation, so none of its keys collide with the run it replaces.
-    let rerun = if opts.rerun.contains(&sid) {
+    // #2954: the step's latest recorded result in this run — the resume
+    // cursor's only evidence that it is done.
+    let latest = opts.channel_id.as_deref().and_then(|cid| {
+        let legacy_key = idem_key(cid, &opts.run_id, &sid, "result");
+        latest_result(&events, &legacy_key, &opts.run_id, &sid)
+    });
+    let done = latest.filter(|e| succeeded(e));
+    // A step named in `--rerun`, or one whose latest result failed, runs
+    // again under the next rerun generation, so none of its keys collide
+    // with the attempt it replaces. A retry stays in its dispatch's
+    // generation: the failed attempt it follows is already this run's.
+    let rerun = if attempt > 0 {
+        current_rerun(&events, &opts.run_id, &sid)
+    } else if opts.rerun.contains(&sid) || (latest.is_some() && done.is_none()) {
         next_rerun(&events, &opts.run_id, &sid)
     } else {
         0
@@ -285,31 +296,30 @@ pub(super) async fn execute_step(
     };
 
     // ── Resume cursor (v3c): skip steps whose ToolResult is already recorded ──
-    if let Some(cid) = opts.channel_id.as_deref()
+    if attempt == 0
         && rerun == 0
+        && let Some(done) = done
     {
-        let legacy_key = idem_key(cid, &opts.run_id, &sid, &key("result"));
-        if let Some(done) = find_completed(&events, &legacy_key, &opts.run_id, &sid) {
-            eprintln!("  Step {sid}: already completed (resume) — skipping");
-            // #2954: hand the recorded output on, or dependents run blind.
-            let (output_text, warning) = completed_output(&events, done, &sid);
-            if let Some(warning) = warning {
-                eprintln!("  warning: {warning}");
-            }
-            emit(StepEventKind::Done, TokenUsage::default(), None);
-            return StepResult {
-                exit_code: 0,
-                output_text,
-                duration_ms: 0,
-                failed_step: None,
-                success: true,
-                blocked: false,
-                stopped: false,
-                cancel_refused: false,
-                usage: TokenUsage::default(),
-            };
+        eprintln!("  Step {sid}: already completed (resume) — skipping");
+        // #2954: hand the recorded output on, or dependents run blind.
+        let (output_text, warning) = completed_output(&events, done, &sid);
+        if let Some(warning) = warning {
+            eprintln!("  warning: {warning}");
         }
+        emit(StepEventKind::Done, TokenUsage::default(), None);
+        return StepResult {
+            exit_code: 0,
+            output_text,
+            duration_ms: 0,
+            failed_step: None,
+            success: true,
+            blocked: false,
+            stopped: false,
+            cancel_refused: false,
+            usage: TokenUsage::default(),
+        };
     }
+
     if rerun > 0 {
         eprintln!("  Step {sid}: re-running (rerun {rerun}) — earlier results kept");
     }

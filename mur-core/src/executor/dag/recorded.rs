@@ -3,10 +3,11 @@
 //!
 //! Every finished step — command or delegation — leaves one `ToolResult`
 //! carrying its `run_id` and `step_id`. The resume cursor skips a step whose
-//! latest such row succeeded and hands that output to its dependents; a step
-//! named in `--rerun` ignores the cursor and runs again under a fresh rerun
-//! generation, so its keys never collide with the attempt it replaces and the
-//! original events stay as they were.
+//! latest such row succeeded and hands that output to its dependents. A step
+//! named in `--rerun`, or one whose latest row failed, runs again under a
+//! fresh rerun generation, so its keys never collide with the attempt it
+//! replaces (the dedup-aware writer would drop the new row) and the original
+//! events stay as they were. A retry stays in its dispatch's generation.
 
 use super::*;
 use mur_common::channel::{ChannelActor, ChannelEvent, EventKind};
@@ -67,10 +68,14 @@ fn of_step(e: &ChannelEvent, run_id: &str, sid: &str) -> bool {
         && e.payload.get("step_id").and_then(|v| v.as_str()) == Some(sid)
 }
 
-/// The latest successful `ToolResult` of `sid` in this run. Rows written
-/// before results carried a `run_id` are matched by the original attempt's
-/// deterministic key, `legacy_key`.
-pub(super) fn find_completed<'e>(
+/// The latest `ToolResult` of `sid` in this run, successful or not. Rows
+/// written before results carried a `run_id` are matched by the original
+/// attempt's deterministic key, `legacy_key`.
+///
+/// Only the latest row counts: a rerun that failed must not leave an older
+/// success standing in for the step, or its dependents resume on outputs
+/// from different generations and the run reports success regardless.
+pub(super) fn latest_result<'e>(
     events: &'e [ChannelEvent],
     legacy_key: &str,
     run_id: &str,
@@ -78,9 +83,13 @@ pub(super) fn find_completed<'e>(
 ) -> Option<&'e ChannelEvent> {
     events.iter().rev().find(|e| {
         e.kind == EventKind::ToolResult
-            && e.payload.get("success").and_then(|v| v.as_bool()) == Some(true)
             && (e.idempotency_key.as_deref() == Some(legacy_key) || of_step(e, run_id, sid))
     })
+}
+
+/// Whether a recorded `ToolResult` is a success.
+pub(super) fn succeeded(e: &ChannelEvent) -> bool {
+    e.payload.get("success").and_then(|v| v.as_bool()) == Some(true)
 }
 
 /// The output a completed step hands on, and a warning when that output may
@@ -106,15 +115,21 @@ pub(super) fn completed_output(
     (text, recorded_output_warning(sid, &done.payload))
 }
 
-/// The rerun generation a `--rerun` of `sid` runs under: one past every
-/// generation this run already recorded for it.
-pub(super) fn next_rerun(events: &[ChannelEvent], run_id: &str, sid: &str) -> u32 {
+/// The latest rerun generation this run recorded for `sid`, if any row has
+/// one; rows of the original dispatch carry none and count as generation 0.
+pub(super) fn current_rerun(events: &[ChannelEvent], run_id: &str, sid: &str) -> u32 {
     events
         .iter()
         .filter(|e| of_step(e, run_id, sid))
         .filter_map(|e| e.payload.get("rerun").and_then(|v| v.as_u64()))
         .max()
-        .map_or(1, |g| u32::try_from(g).unwrap_or(u32::MAX - 1) + 1)
+        .map_or(0, |g| u32::try_from(g).unwrap_or(u32::MAX - 1))
+}
+
+/// The rerun generation a fresh dispatch of `sid` runs under: one past every
+/// generation this run already recorded for it.
+pub(super) fn next_rerun(events: &[ChannelEvent], run_id: &str, sid: &str) -> u32 {
+    current_rerun(events, run_id, sid) + 1
 }
 
 /// The output a recorded `ToolResult` carries, and whether it is only an
