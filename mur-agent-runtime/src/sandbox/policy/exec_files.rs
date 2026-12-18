@@ -19,9 +19,10 @@
 //! it passes the same `grantable` test: an allowlist entry under `keys/`, or
 //! a symlink into it, is no read grant either.
 //! And where the agent could redirect
-//! the literal's name — it or a symlink on its path sits under a write
-//! grant — the file it opens must already be readable through a directory
-//! grant, so a swapped symlink cannot become a read grant (#2931 review). `Execute` alone is no way out: the kernel opens an
+//! the literal's name, or the interpreter path its `PT_INTERP` names — it
+//! or a name on its path sits under a write grant — the file it opens must
+//! already be readable through a directory grant, so a swapped symlink
+//! cannot become a read grant (#2931 review). `Execute` alone is no way out: the kernel opens an
 //! ELF interpreter `O_RDONLY | __FMODE_EXEC` (`fs/exec.c` `do_open_execat`),
 //! and Landlock asks `ReadFile` for that open (`security/landlock/fs.c`
 //! `get_required_file_open_access`).
@@ -167,7 +168,7 @@ fn walk_exec_files(literals: &[PathBuf], deny: &[PathBuf], judge: &ExecJudge<'_>
         };
         if denied(literal, &id)
             || literal_refused(literal, &file, &judge.grantable)
-            || literal_redirected(literal, &file, judge)
+            || redirected(literal, &file, judge)
         {
             continue;
         }
@@ -176,9 +177,7 @@ fn walk_exec_files(literals: &[PathBuf], deny: &[PathBuf], judge: &ExecJudge<'_>
         // the expansion its trusted real path is owed (#2931 re-review).
         let interps = if expanded.contains(&id) {
             Vec::new()
-        } else if let Some(found) =
-            literal_interpreters(literal, &mut file, &judge.interp_trusted, &judge.grantable)
-        {
+        } else if let Some(found) = literal_interpreters(literal, &mut file, judge) {
             expanded.push(id.clone());
             found
         } else {
@@ -194,21 +193,22 @@ fn walk_exec_files(literals: &[PathBuf], deny: &[PathBuf], judge: &ExecJudge<'_>
     out
 }
 
-/// Whether `literal`'s name is one the agent could point elsewhere — it, or
-/// a symlink on its way to the file, sits under a write grant — and the file
-/// it now opens is not one the agent can already read (#2931 review,
-/// Critical). The literal rule carries `ReadFile`, so such a name would turn
-/// a swapped symlink into a read grant on any file the uid can open. An
+/// Whether `name` — a literal, or an interpreter its `PT_INTERP` names — is
+/// one the agent could point elsewhere (it, or a name on its way to the
+/// file, sits under a write grant) and the file it now opens is not one the
+/// agent can already read (#2931 review, Critical; re-review for
+/// `PT_INTERP`). Both rules carry `ReadFile`, so such a name would turn a
+/// swapped symlink into a read grant on any file the uid can open. An
 /// unknown opened path refuses.
-fn literal_redirected(literal: &Path, f: &File, judge: &ExecJudge<'_>) -> bool {
-    if (judge.interp_trusted)(literal) {
+fn redirected(name: &Path, f: &File, judge: &ExecJudge<'_>) -> bool {
+    if (judge.interp_trusted)(name) {
         return false;
     }
-    let readable = literal_real_path(literal, f).is_some_and(|r| (judge.readable)(&r));
+    let readable = literal_real_path(name, f).is_some_and(|r| (judge.readable)(&r));
     if !readable {
         tracing::warn!(
-            path = %literal.display(),
-            "exec literal's name is writable by the agent and its file is not otherwise readable; not granted"
+            path = %name.display(),
+            "exec file's name is writable by the agent and its file is not otherwise readable; not granted"
         );
     }
     !readable
@@ -216,24 +216,27 @@ fn literal_redirected(literal: &Path, f: &File, judge: &ExecJudge<'_>) -> bool {
 
 /// The interpreters `literal`'s open file grants: `None` when
 /// [`literal_trusted`] refuses it, else its `PT_INTERP` (possibly empty),
-/// each opened and kept only if [`open_interpreter`] accepts it. `None` and
+/// each opened and kept only if [`open_interpreter`] accepts it and its name
+/// is not [`redirected`] to a file the agent cannot already read. `None` and
 /// `Some(vec![])` differ: only a trusted literal marks its file expanded.
 /// Shared by the install and the report, so both decide on one open file by
 /// the same code.
 fn literal_interpreters(
     literal: &Path,
     file: &mut File,
-    interp_trusted: &impl Fn(&Path) -> bool,
-    grantable: &impl Fn(&Path) -> bool,
+    judge: &ExecJudge<'_>,
 ) -> Option<Vec<(PathBuf, File, FileId)>> {
-    if !literal_trusted(literal, file, interp_trusted) {
+    if !literal_trusted(literal, file, &judge.interp_trusted) {
         return None;
     }
     let mut out = Vec::new();
     for interp in interpreter_paths(file) {
-        let Some(f) = open_interpreter(&interp, grantable) else {
+        let Some(f) = open_interpreter(&interp, &judge.grantable) else {
             continue;
         };
+        if redirected(&interp, &f, judge) {
+            continue;
+        }
         if let Some(iid) = FileId::of_file(&f, &interp) {
             out.push((interp, f, iid));
         }

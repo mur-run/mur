@@ -488,3 +488,33 @@ fn a_redirectable_literal_binds_only_a_file_already_readable() {
         vec![outside.clone()]
     );
 }
+
+/// #2931 re-review (blocking): a trusted literal whose `PT_INTERP` names a
+/// path the agent can redirect — `work/ld.so`, a symlink in a write grant —
+/// binds that interpreter only if the file it opens is already readable.
+/// The interpreter rule carries `ReadFile`, so otherwise repointing the link
+/// before the seal is a read grant on any file the uid can open.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_redirectable_interpreter_binds_only_a_file_already_readable() {
+    let (_t, root) = root();
+    let work = root.join("work");
+    std::fs::create_dir(&work).unwrap();
+    let secret = root.join("notes.txt");
+    std::fs::write(&secret, b"private").unwrap();
+    let loader = work.join("ld.so");
+    std::os::unix::fs::symlink(&secret, &loader).unwrap();
+    let bin = root.join("tool");
+    std::fs::write(&bin, test_elf64_with_interp(&loader.to_string_lossy())).unwrap();
+    let lits = std::slice::from_ref(&bin);
+    let not_writable = |p: &Path| !p.starts_with(&work);
+    let not_secret = |p: &Path| p != secret.as_path();
+    let refused = open_exec_files(lits, &[], &judge(&not_writable, &not_secret, &any));
+    assert_eq!(paths(&refused), vec![bin.clone()]);
+    assert_eq!(
+        report_exec_files(lits, &[], &judge(&not_writable, &not_secret, &any)),
+        paths(&refused)
+    );
+    let granted = open_exec_files(lits, &[], &judge(&not_writable, &any, &any));
+    assert_eq!(paths(&granted), vec![bin.clone(), loader.clone()]);
+}
