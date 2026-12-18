@@ -11,7 +11,7 @@
 
 use crate::profile::Profile;
 use mur_common::secret::{SecretError, SecretRef};
-use secrecy::SecretString;
+use secrecy::{ExposeSecret, SecretString};
 use std::sync::mpsc::RecvTimeoutError;
 use std::time::Duration;
 
@@ -96,6 +96,13 @@ where
         let _ = tx.send(resolve(secret_ref));
     });
     match rx.recv_timeout(timeout) {
+        // An empty key makes every HMAC computable by anyone: a set-but-empty
+        // `env:` var or a blank `file:` must not start an open webhook. The
+        // message names the ref only, never the value.
+        Ok(Ok(v)) if v.expose_secret().trim().is_empty() => anyhow::bail!(
+            "read webhook HMAC secret {shown}: the secret is empty — refusing to start a webhook \
+             anyone could sign for",
+        ),
         Ok(Ok(v)) => Ok(Some(v)),
         // Absent (or a keychain this process may not use): the message the
         // post-seal read gave, naming the command that fixes it.

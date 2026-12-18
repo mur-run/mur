@@ -4,9 +4,12 @@
 //! right but grants only `ConnectTcp`, so a post-seal `bind` fails (#2890), and
 //! the secret store is unreadable post-seal (#866). #2913 moved the webhook's
 //! bind before the seal and #2930 its HMAC secret read; these tests start the
-//! binary, so reverting either fails them.
+//! binary, so reverting the bind fails them.
 //!
-//! The secret comes from an `env:` ref: CI runners have no OS keychain.
+//! The secret comes from an `env:` ref: CI runners have no OS keychain. The
+//! environment stays readable after the seal, so these tests do NOT prove the
+//! secret read's ordering; `supervisor::webhook_secret`'s unit tests cover
+//! that read.
 //!
 //! Skips when Landlock is unavailable; fails instead under CI (`CI` set), as
 //! `linux_seal_tcp_bind.rs` does.
@@ -148,15 +151,18 @@ async fn unsigned_post_status(addr: SocketAddr) -> String {
          Connection: close\r\n\r\n{body}",
         body.len()
     );
-    let mut s = TcpStream::connect(addr)
-        .await
-        .unwrap_or_else(|e| panic!("{addr} refused after the webhook was reported up: {e}"));
-    s.write_all(req.as_bytes()).await.unwrap();
-    let mut resp = Vec::new();
-    tokio::time::timeout(BUDGET, s.read_to_end(&mut resp))
-        .await
-        .expect("webhook never answered")
-        .unwrap();
+    // One budget over connect, write and read, so no step can hang the test.
+    let resp = tokio::time::timeout(BUDGET, async {
+        let mut s = TcpStream::connect(addr)
+            .await
+            .unwrap_or_else(|e| panic!("{addr} refused after the webhook was reported up: {e}"));
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        s.read_to_end(&mut resp).await.unwrap();
+        resp
+    })
+    .await
+    .expect("webhook never answered");
     let resp = String::from_utf8_lossy(&resp);
     resp.lines().next().unwrap_or_default().to_string()
 }

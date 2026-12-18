@@ -273,3 +273,40 @@ fn an_unset_env_ref_is_reported_as_itself() {
     );
     assert!(!format!("{err:#}").contains("secret-set"), "{err:#}");
 }
+
+/// A set-but-empty variable is a key anyone can sign with: refuse to start,
+/// and never echo a value.
+#[test]
+fn an_empty_env_secret_fails_the_start() {
+    const VAR: &str = "MUR_TEST_WEBHOOK_SECRET_2927_EMPTY";
+    let mut env = no_keychain();
+    env.set_var(VAR, "");
+    let p = profile_with(Some(&format!("env:{VAR}")));
+    let err = resolve_before_seal(&p, TIMEOUT).unwrap_err().to_string();
+    assert!(
+        err.starts_with(&format!(
+            "read webhook HMAC secret env:{VAR}: the secret is empty"
+        )),
+        "{err}"
+    );
+}
+
+/// A blank or newline-only file resolves to "" and must be refused the same way.
+#[test]
+fn a_blank_file_secret_fails_the_start() {
+    let _env = no_keychain();
+    let dir = tempfile::tempdir().unwrap();
+    for (name, body) in [("empty", ""), ("newline", "\n"), ("spaces", "  \n")] {
+        let path = dir.path().join(name);
+        std::fs::write(&path, body).unwrap();
+        // `file:` refuses group/world-readable files before reading them.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let p = profile_with(Some(&format!("file:{}", path.display())));
+        let err = resolve_before_seal(&p, TIMEOUT).unwrap_err().to_string();
+        assert!(err.contains("the secret is empty"), "{name}: {err}");
+    }
+}
