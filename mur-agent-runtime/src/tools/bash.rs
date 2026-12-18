@@ -339,8 +339,9 @@ Call `bash_wait` to wait longer, `bash_kill` to stop it. Pass `timeout_secs: 0` 
         // After every layer: a name the HITL proof bound to `$(…)` output must
         // not arrive exported, or `x=$(…)` would hand that unseen output to
         // every child (`dest::opaque_names`). A layer that set one loses it.
-        // Startup hooks (`BASH_ENV`, `SHELLOPTS`, …) go too: they run or
-        // re-export before the proved script's first line.
+        // Startup hooks (`BASH_ENV`, `SHELLOPTS`, …) and imported functions
+        // go too: they run, re-export or shadow a builtin before the proved
+        // script's first line (#2908).
         crate::tools::bash_env::drop_opaque_env(&mut env, &command);
         // Parallel first compiles race to start the agent's own server (#1860).
         crate::agent_paths::sccache_server::ensure_for(&command, &env).await;

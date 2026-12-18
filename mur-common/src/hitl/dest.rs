@@ -603,8 +603,8 @@ pub const SHELL_STARTUP_ENV: &[&str] = &["BASH_ENV", "ENV", "SHELLOPTS", "BASHOP
 /// the environment is what makes the opaque binding a shell-local variable.
 /// Empty when `cmd` is not proved — a human approved that one as written.
 ///
-/// The runner must also drop [`SHELL_STARTUP_ENV`] whenever this is
-/// non-empty.
+/// The runner must also drop [`SHELL_STARTUP_ENV`] and imported functions
+/// whenever `cmd` is proved: either can shadow a builtin (#2908).
 pub fn opaque_names(cmd: &str) -> Vec<String> {
     let names = RefCell::default();
     match classify_inner(cmd, 0, false, &names) {
@@ -785,6 +785,8 @@ fn heredoc_for(word: &str, docs: &[Heredoc]) -> Option<Option<String>> {
 
 #[cfg(test)]
 mod bash_gate;
+#[cfg(test)]
+mod builtin_shadow_tests;
 #[cfg(test)]
 mod printf_tests;
 #[cfg(test)]

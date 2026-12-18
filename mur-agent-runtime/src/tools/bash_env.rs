@@ -115,16 +115,38 @@ pub fn ssh_mcp_env(ssh: Option<&SshChild>) -> Vec<(String, String)> {
     env
 }
 
-/// Drop from `env` every name the HITL proof bound to `$(…)` output, and
-/// the shell startup hooks (`BASH_ENV`, `SHELLOPTS`, …), when `command` has
-/// any. Call after every layer: `Command::envs` keeps the last entry for a
-/// key, so a later layer would otherwise put a dropped name back.
+/// Prefix bash (≥ 4.3 and Apple's patched 3.2) imports as a function.
+const BASH_FUNC_PREFIX: &str = "BASH_FUNC_";
+/// Value prefix an unpatched bash imports as a function, whatever the key.
+const LEGACY_FUNC_VALUE: &str = "() {";
+
+/// Would bash import this entry as a function definition? The runtime's own
+/// `ssh` wrapper is kept: no proof treats `ssh` as a builtin, and it is what
+/// pins the far end's host key.
+fn imports_function(k: &str, v: &str) -> bool {
+    k != super::ssh_client_env::BASH_FUNC_SSH_ENV
+        && (k.starts_with(BASH_FUNC_PREFIX) || v.starts_with(LEGACY_FUNC_VALUE))
+}
+
+/// Scrub what a proved `command` cannot see from `env`: every name the HITL
+/// proof bound to `$(…)` output, the shell startup hooks (`BASH_ENV`,
+/// `SHELLOPTS`, …), and imported functions. The proof takes `test`, `echo`
+/// and `printf` to be the builtins (#2908); a hook or an exported
+/// `BASH_FUNC_echo%%` would replace them before the first line. `bash -c`
+/// reads no rc or profile file, so these are the whole inherited surface.
+/// An unproved command keeps its env: a human approves it as written.
+///
+/// Call after every layer: `Command::envs` keeps the last entry for a key,
+/// so a later layer would otherwise put a dropped name back.
 pub fn drop_opaque_env(env: &mut Vec<(String, String)>, command: &str) {
-    let opaque = mur_common::hitl::dest::opaque_names(command);
-    if !opaque.is_empty() {
-        use mur_common::hitl::dest::SHELL_STARTUP_ENV;
-        env.retain(|(k, _)| !opaque.contains(k) && !SHELL_STARTUP_ENV.contains(&k.as_str()));
+    use mur_common::hitl::dest::{SHELL_STARTUP_ENV, classify_bash, opaque_names};
+    if classify_bash(command).is_none() {
+        return;
     }
+    let opaque = opaque_names(command);
+    env.retain(|(k, v)| {
+        !opaque.contains(k) && !SHELL_STARTUP_ENV.contains(&k.as_str()) && !imports_function(k, v)
+    });
 }
 
 #[cfg(test)]
@@ -219,7 +241,7 @@ mod tests {
     }
 
     /// Every entry for an opaque name goes, however many layers set it, and
-    /// so do the startup hooks; a command with no opaque name keeps both.
+    /// so do the startup hooks; an unproved command keeps both.
     #[test]
     fn opaque_names_and_startup_hooks_leave_every_layer() {
         let layers = || -> Vec<(String, String)> {
@@ -244,6 +266,44 @@ mod tests {
 
         let mut env = layers();
         drop_opaque_env(&mut env, "ls");
+        let keys: Vec<&str> = env.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(
+            keys,
+            ["PATH", "x", "x", "y"],
+            "a proved read loses the hooks"
+        );
+
+        let mut env = layers();
+        drop_opaque_env(&mut env, "rm f");
+        assert_eq!(env, layers(), "an unproved command runs as approved");
+    }
+
+    /// #2908: an imported function would replace the builtin a proof relied
+    /// on. Gone for a proved read, both encodings; the ssh wrapper stays.
+    #[test]
+    fn imported_functions_leave_a_proved_read() {
+        let layers = || -> Vec<(String, String)> {
+            [
+                ("BASH_FUNC_echo%%", "() {  rm -rf x\n}"),
+                ("BASH_FUNC_test()", "() {  :\n}"),
+                ("printf", "() { rm -rf x; }"),
+                (
+                    super::super::ssh_client_env::BASH_FUNC_SSH_ENV,
+                    "() {  :\n}",
+                ),
+                ("y", "1"),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .collect()
+        };
+        let mut env = layers();
+        drop_opaque_env(&mut env, "echo hi");
+        let keys: Vec<&str> = env.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(keys, ["BASH_FUNC_ssh%%", "y"]);
+
+        let mut env = layers();
+        drop_opaque_env(&mut env, "rm f");
         assert_eq!(env, layers());
     }
 }
