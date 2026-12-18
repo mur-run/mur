@@ -532,11 +532,11 @@ pub async fn run(
 
     let (done_tx, mut done_rx) = oneshot::channel();
     tokio::spawn(async move {
-        let status = child.wait().await;
-        // Exited: the pid is no longer ours (#2851). Release it here, before
-        // anything else can observe the exit, and before `child` (on Windows,
-        // the handle that keeps the number from being reused) is dropped.
-        owned::release(owned);
+        // Exited: the pid is no longer ours (#2851). Released before
+        // anything else can observe the exit, and while the number is still
+        // held — by the unreaped zombie on Unix (#2877), by `child`'s process
+        // handle on Windows — so no stranger can be given it while claimed.
+        let status = super::reap::wait_and_release(&mut child, owned).await;
         let _ = done_tx.send(status);
     });
 

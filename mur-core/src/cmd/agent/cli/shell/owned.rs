@@ -17,14 +17,15 @@
 //! - **cross-job attribution**: a stale handle whose number was recycled into
 //!   a later job carries the old token, so it matches nothing.
 //!
-//! What the lock cannot cover is the OS itself. On Windows the waiter in
-//! `run` releases while it still holds the child's process handle, and an
-//! open handle keeps the number from being reused, so no gap is left. On
-//! Unix tokio's `wait` reaps, and the release follows it by a few
-//! instructions: a stranger spawned in exactly that window and given exactly
-//! that number could still be signalled by a cancel racing the release.
-//! Closing that needs OS process identity (`pidfd_send_signal` on Linux; no
-//! equivalent on macOS), which #2872 leaves as the follow-up.
+//! The lock alone cannot cover the OS: a claim released only after the
+//! child is reaped would leave a moment where the number is free for a
+//! stranger yet still reads as ours. So the release always happens while the
+//! number is still held — on Unix by the unreaped zombie (the waiter observes
+//! the exit with `WNOWAIT`, releases, then reaps; see `super::reap`, #2877),
+//! on Windows by the child's open process handle. So no handle a cancel can
+//! hold is ever still claimed on a number the OS could have reused. (A child
+//! refused a slot is released after its reap, but no cancel ever holds its
+//! handle; see `super::refuse`.)
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
