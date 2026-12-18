@@ -332,3 +332,40 @@ fn a_literal_whose_opened_path_is_unknown_is_refused() {
     assert!(refused_on(lit, Some(&keys.join("tool")), &outside));
     assert!(refused_on(&keys.join("tool"), Some(lit), &outside));
 }
+
+/// #2931 review: a path test cannot see a hard link, so a literal with a
+/// second name — which might sit under `fs_write` — names no interpreter.
+/// The literal itself is still granted, by install and report alike; with
+/// the extra name gone its interpreter is granted again.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_hard_linked_literal_names_no_interpreter() {
+    let (_t, root) = root();
+    let (bin, loader) = elf_with_loader(&root, "tool", "ld.so");
+    let second = root.join("writable-name");
+    std::fs::hard_link(&bin, &second).unwrap();
+    let lits = std::slice::from_ref(&bin);
+    assert_eq!(
+        paths(&open_exec_files(lits, &[], trusted, any)),
+        vec![bin.clone()]
+    );
+    assert_eq!(report_exec_files(lits, trusted, any), vec![bin.clone()]);
+    std::fs::remove_file(&second).unwrap();
+    let got = paths(&open_exec_files(lits, &[], trusted, any));
+    assert_eq!(got, vec![bin.clone(), loader]);
+}
+
+/// #2931 review: a literal that does not open is still judged on its
+/// written path, so the report never lists one inside a protected path.
+#[test]
+fn the_report_refuses_an_unopenable_literal_in_a_protected_path() {
+    let (_t, root) = root();
+    let keys = root.join("keys");
+    let outside = |p: &Path| !p.starts_with(&keys);
+    let hidden = keys.join("missing-tool");
+    let gone = root.join("missing-tool");
+    assert_eq!(
+        report_exec_files(&[hidden, gone.clone()], trusted, outside),
+        vec![gone]
+    );
+}

@@ -10,7 +10,7 @@
 //! `PT_INTERP` names `lit/loader`. After the seal the key must read as
 //! `EACCES`, and — positive control, so the refusal is about trust and not a
 //! broken interpreter grant — `lit/loader` must read. Same re-exec shape as
-//! `protected_link_probe`: `restrict_self` is irreversible.
+//! `credential_link_probe`: `restrict_self` is irreversible.
 
 use super::apply_linux;
 use crate::sandbox::SandboxPolicy;

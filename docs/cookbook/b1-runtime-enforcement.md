@@ -179,7 +179,9 @@ gated at two layers:
      that resolves there — keeps its own exec rule but names no
      interpreter (#2921): otherwise rewriting its `PT_INTERP` would turn
      any file the uid can open into a read grant at the next seal. A
-     kernel probe test pins this too.
+     kernel probe test pins this too. Because that check is by path, a
+     literal with more than one hard link (`st_nlink > 1`) also names no
+     interpreter: its other name could sit under `fs_write`.
    - **Windows**: the Job Object only caps memory and disables child
      breakaway; there is no exec-path allowlist enforcement at the OS
      layer — `spawn_allowed_paths` is enforced at the B0 hook layer only.
