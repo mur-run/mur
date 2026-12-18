@@ -4,6 +4,7 @@
 
 pub mod authority;
 pub mod batch;
+pub mod client_gone;
 pub mod integrity;
 pub mod intent;
 pub mod park_alert;
