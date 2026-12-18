@@ -17,15 +17,14 @@
 //! so neither a doctored header nor a swap after the check can turn into a
 //! read grant on a key). The literal's own rule carries `ReadFile` too, so
 //! it passes the same `grantable` test: an allowlist entry under `keys/`, or
-//! a symlink into it, is no read grant either.
-//! And where the agent could redirect
-//! the literal's name, or the interpreter path its `PT_INTERP` names — it
-//! or a name on its path sits under a write grant — the file it opens must
-//! already be readable through a directory grant, so a swapped symlink
-//! cannot become a read grant (#2931 review). `Execute` alone is no way out: the kernel opens an
-//! ELF interpreter `O_RDONLY | __FMODE_EXEC` (`fs/exec.c` `do_open_execat`),
-//! and Landlock asks `ReadFile` for that open (`security/landlock/fs.c`
-//! `get_required_file_open_access`).
+//! a symlink into it, is no read grant either. And where the agent could
+//! redirect the literal's name, or the interpreter path its `PT_INTERP`
+//! names — it or a name on its path sits under a write grant — the file it
+//! opens must already be readable through a directory grant, so a swapped
+//! symlink cannot become a read grant (#2931 review). `Execute` alone is no
+//! way out: the kernel opens an ELF interpreter `O_RDONLY | __FMODE_EXEC`
+//! (`fs/exec.c` `do_open_execat`), and Landlock asks `ReadFile` for that
+//! open (`security/landlock/fs.c` `get_required_file_open_access`).
 //!
 //! The guarantee is by path, like every other read rule in the sandbox. A
 //! key with a second name outside the protected paths would pass — and would

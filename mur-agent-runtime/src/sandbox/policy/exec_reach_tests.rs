@@ -284,3 +284,42 @@ fn a_literal_through_a_writable_middle_symlink_is_not_trusted() {
     assert!(!pol.literal_interp_trusted(&root.join("via-dir")));
     assert!(!pol.literal_interp_trusted(&root.join("via-gone")));
 }
+
+/// #2931 re-review, through the real policy rather than a stub judge: a
+/// trusted literal whose `PT_INTERP` is `work/ld.so` — a name in a write
+/// grant — gets that interpreter only when the file it opens is already
+/// readable. Keeps `literal_interp_trusted` / `exec_readable_roots` and the
+/// `redirected` check from drifting apart.
+#[cfg(unix)]
+#[test]
+fn a_redirectable_interpreter_is_judged_by_the_real_policy() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(tmp.path()).unwrap();
+    let work = root.join("work");
+    let sys = root.join("sys");
+    std::fs::create_dir(&work).unwrap();
+    std::fs::create_dir(&sys).unwrap();
+    let secret = root.join("notes.txt");
+    std::fs::write(&secret, b"private").unwrap();
+    let loader = work.join("ld.so");
+    std::os::unix::fs::symlink(&secret, &loader).unwrap();
+    let bin = sys.join("tool");
+    std::fs::write(
+        &bin,
+        crate::sandbox::policy::elf_interp::test_elf64_with_interp(&loader.to_string_lossy()),
+    )
+    .unwrap();
+    let pol = |fs_read: Vec<PathBuf>| SandboxPolicy {
+        spawn_mode: SpawnMode::Allowlist,
+        fs_read,
+        fs_write: vec![work.clone()],
+        spawn_allowed_paths: vec![bin.clone()],
+        ..SandboxPolicy::default()
+    };
+    assert!(pol(vec![]).literal_interp_trusted(&bin));
+    let refused = pol(vec![]).exec_grant_files();
+    assert!(refused.contains(&bin), "{refused:?}");
+    assert!(!refused.contains(&loader), "{refused:?}");
+    let granted = pol(vec![root.clone()]).exec_grant_files();
+    assert!(granted.contains(&loader), "{granted:?}");
+}

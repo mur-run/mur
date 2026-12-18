@@ -3,7 +3,8 @@
 //! `canonicalize` reports only where a path ends; a caller deciding whether
 //! the agent can redirect a path also needs every name crossed in the
 //! middle — symlinks, and plain or missing directories a `..` climbs back
-//! out of (#2931 review, twice). Shared by the no-delete launch check and exec-literal trust.
+//! out of (#2931 review, twice). Shared by the no-delete launch check and
+//! exec-literal trust.
 
 use std::path::{Component, Path, PathBuf};
 
@@ -15,7 +16,10 @@ pub(crate) struct Walked {
     /// Every component visited, as its own physical path, in order:
     /// symlinks followed, plain directories (a `..` may climb back out of
     /// one the agent could swap for a link) and missing names (the agent
-    /// could create one). Only path text: nothing is opened.
+    /// could create one). Only path text: nothing is opened. Not a list
+    /// of symlinks: a caller that only wants the links must check each
+    /// entry itself, or it will refuse paths that merely pass through a
+    /// directory (#2931 re-review).
     pub crossed: Vec<PathBuf>,
 }
 
