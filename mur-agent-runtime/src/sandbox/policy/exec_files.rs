@@ -113,11 +113,18 @@ pub(crate) fn open_exec_files(
         if denied(literal, &id) || literal_refused(literal, &file, &grantable) {
             continue;
         }
+        // A file counts as expanded only once a trusted name expanded it: an
+        // untrusted alias (a symlink in a writable directory) must not use up
+        // the expansion its trusted real path is owed (#2931 re-review).
         let interps = if expanded.contains(&id) {
             Vec::new()
-        } else {
-            expanded.push(id.clone());
+        } else if let Some(found) =
             literal_interpreters(literal, &mut file, &interp_trusted, &grantable)
+        {
+            expanded.push(id.clone());
+            found
+        } else {
+            Vec::new()
         };
         admit(literal, file, id, &mut out);
         for (interp, f, iid) in interps {
@@ -129,18 +136,20 @@ pub(crate) fn open_exec_files(
     out
 }
 
-/// The interpreters `literal`'s open file grants: none unless
-/// [`literal_trusted`] holds, else its `PT_INTERP`, each opened and kept only
-/// if [`open_interpreter`] accepts it. Shared by the install and the report,
-/// so both decide on one open file by the same code.
+/// The interpreters `literal`'s open file grants: `None` when
+/// [`literal_trusted`] refuses it, else its `PT_INTERP` (possibly empty),
+/// each opened and kept only if [`open_interpreter`] accepts it. `None` and
+/// `Some(vec![])` differ: only a trusted literal marks its file expanded.
+/// Shared by the install and the report, so both decide on one open file by
+/// the same code.
 fn literal_interpreters(
     literal: &Path,
     file: &mut File,
     interp_trusted: &impl Fn(&Path) -> bool,
     grantable: &impl Fn(&Path) -> bool,
-) -> Vec<(PathBuf, File, FileId)> {
+) -> Option<Vec<(PathBuf, File, FileId)>> {
     if !literal_trusted(literal, file, interp_trusted) {
-        return Vec::new();
+        return None;
     }
     let mut out = Vec::new();
     for interp in interpreter_paths(file) {
@@ -151,7 +160,7 @@ fn literal_interpreters(
             out.push((interp, f, iid));
         }
     }
-    out
+    Some(out)
 }
 
 /// Whether `grantable` refuses `literal` itself: its written path, or the
@@ -209,8 +218,11 @@ fn literal_trusted(literal: &Path, f: &File, interp_trusted: &impl Fn(&Path) -> 
     if !interp_trusted(literal) || !interp_trusted(&real) {
         return warn("literal is writable by the agent");
     }
-    if link_count(f) != Some(1) {
-        return warn("literal has more than one name (hard link)");
+    match link_count(f) {
+        Some(1) => {}
+        Some(0) => return warn("literal has no name left (unlinked after open)"),
+        Some(_) => return warn("literal has more than one name (hard link)"),
+        None => return warn("literal's link count is unknown"),
     }
     true
 }
@@ -316,8 +328,8 @@ pub(crate) fn report_exec_files(
             continue;
         }
         push(literal.clone());
-        for (interp, _, _) in literal_interpreters(literal, &mut file, &interp_trusted, &grantable)
-        {
+        let interps = literal_interpreters(literal, &mut file, &interp_trusted, &grantable);
+        for (interp, _, _) in interps.unwrap_or_default() {
             let canon = std::fs::canonicalize(&interp).ok();
             push(interp);
             if let Some(c) = canon {

@@ -369,3 +369,31 @@ fn the_report_refuses_an_unopenable_literal_in_a_protected_path() {
         vec![gone]
     );
 }
+
+/// #2931 re-review: an untrusted alias of a file does not use up its
+/// expansion. A symlink in a writable directory names no interpreter, but
+/// the trusted real path of the same file still does, in either allowlist
+/// order, and the report agrees.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn an_untrusted_alias_does_not_block_the_trusted_path_from_its_interpreter() {
+    let (_t, root) = root();
+    let work = root.join("work");
+    std::fs::create_dir(&work).unwrap();
+    let (bin, loader) = elf_with_loader(&root, "tool", "ld.so");
+    let alias = work.join("tool-link");
+    std::os::unix::fs::symlink(&bin, &alias).unwrap();
+    let not_writable = |p: &Path| !p.starts_with(&work);
+    for lits in [[alias.clone(), bin.clone()], [bin.clone(), alias.clone()]] {
+        let installed = paths(&open_exec_files(&lits, &[], not_writable, any));
+        let reported = report_exec_files(&lits, not_writable, any);
+        assert!(
+            installed.contains(&loader),
+            "{lits:?}: install lost the loader"
+        );
+        assert!(
+            reported.contains(&loader),
+            "{lits:?}: report lost the loader"
+        );
+    }
+}
