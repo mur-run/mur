@@ -115,17 +115,36 @@ pub fn ssh_mcp_env(ssh: Option<&SshChild>) -> Vec<(String, String)> {
     env
 }
 
-/// Drop from `env` every name the HITL proof bound to `$(…)` output, and
-/// the shell startup hooks (`BASH_ENV`, `SHELLOPTS`, …), when `command` has
-/// any. Call after every layer: `Command::envs` keeps the last entry for a
-/// key, so a later layer would otherwise put a dropped name back.
+/// Drop from `env` every name the HITL proof bound to `$(…)` output, and,
+/// for any command the proof covers at all, the shell startup hooks
+/// (`BASH_ENV`, `SHELLOPTS`, …) and every exported bash function but the
+/// runtime's own `ssh` wrapper. Call after every layer: `Command::envs` keeps
+/// the last entry for a key, so a later layer would otherwise put a dropped
+/// name back.
+///
+/// The proof reads `test`, `[`, `echo` and `printf` as the bash builtins
+/// (#2908). The line itself cannot rebind them — `classify_bash` refuses
+/// `alias`, functions, `enable` and `shopt` — so what is left is what bash
+/// brings in before the first line: a `BASH_ENV`/`ENV` file and imported
+/// `BASH_FUNC_<name>%%` functions. Both go whenever the proof holds.
 pub fn drop_opaque_env(env: &mut Vec<(String, String)>, command: &str) {
-    let opaque = mur_common::hitl::dest::opaque_names(command);
-    if !opaque.is_empty() {
-        use mur_common::hitl::dest::SHELL_STARTUP_ENV;
-        env.retain(|(k, _)| !opaque.contains(k) && !SHELL_STARTUP_ENV.contains(&k.as_str()));
+    use mur_common::hitl::dest::{SHELL_STARTUP_ENV, classify_bash, opaque_names};
+    if classify_bash(command).is_none() {
+        return;
     }
+    let opaque = opaque_names(command);
+    env.retain(|(k, _)| {
+        !opaque.contains(k) && !SHELL_STARTUP_ENV.contains(&k.as_str()) && !foreign_bash_func(k)
+    });
 }
+
+/// An exported bash function the runtime did not put there itself.
+fn foreign_bash_func(key: &str) -> bool {
+    key.starts_with(BASH_FUNC_PREFIX) && key != super::ssh_client_env::BASH_FUNC_SSH_ENV
+}
+
+/// How bash names an exported function in the environment.
+const BASH_FUNC_PREFIX: &str = "BASH_FUNC_";
 
 #[cfg(test)]
 mod tests {
@@ -219,7 +238,8 @@ mod tests {
     }
 
     /// Every entry for an opaque name goes, however many layers set it, and
-    /// so do the startup hooks; a command with no opaque name keeps both.
+    /// so do the startup hooks and foreign exported functions; a command the
+    /// proof does not cover keeps everything.
     #[test]
     fn opaque_names_and_startup_hooks_leave_every_layer() {
         let layers = || -> Vec<(String, String)> {
@@ -230,6 +250,8 @@ mod tests {
                 ("SHELLOPTS", "allexport"),
                 ("ENV", "/e"),
                 ("BASHOPTS", "x"),
+                ("BASH_FUNC_test%%", "() { sh; }"),
+                ("BASH_FUNC_ssh%%", "() { /usr/bin/ssh \"$@\"; }"),
                 ("x", "vault"),
                 ("y", "1"),
             ]
@@ -240,10 +262,28 @@ mod tests {
         let mut env = layers();
         drop_opaque_env(&mut env, r#"x=$(cat f); echo "$x""#);
         let keys: Vec<&str> = env.iter().map(|(k, _)| k.as_str()).collect();
-        assert_eq!(keys, ["PATH", "y"]);
+        assert_eq!(keys, ["PATH", "BASH_FUNC_ssh%%", "y"]);
 
         let mut env = layers();
-        drop_opaque_env(&mut env, "ls");
+        drop_opaque_env(&mut env, "sudo rm -rf x");
         assert_eq!(env, layers());
+    }
+
+    /// #2908: a proved line with no `$(…)` binding still runs `test`/`echo`
+    /// as builtins, so the hooks that could replace them go too.
+    #[test]
+    fn a_proved_line_without_opaque_names_still_loses_the_hooks() {
+        for cmd in ["ls", "test -n x", "echo hi"] {
+            let mut env = vec![
+                ("PATH".to_owned(), "/bin".to_owned()),
+                ("x".to_owned(), "1".to_owned()),
+                ("BASH_ENV".to_owned(), "/h".to_owned()),
+                ("ENV".to_owned(), "/e".to_owned()),
+                ("BASH_FUNC_echo%%".to_owned(), "() { sh; }".to_owned()),
+            ];
+            drop_opaque_env(&mut env, cmd);
+            let keys: Vec<&str> = env.iter().map(|(k, _)| k.as_str()).collect();
+            assert_eq!(keys, ["PATH", "x"], "{cmd}");
+        }
     }
 }
