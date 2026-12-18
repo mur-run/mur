@@ -542,3 +542,77 @@ fn a_trusted_name_is_judged_on_the_file_it_opened() {
     assert_eq!(paths(&installed), vec![bin.clone()]);
     assert_eq!(report_exec_files(&lits, &[], &j), paths(&installed));
 }
+
+/// #2931 review: a hard link the uid cannot write cannot be rewritten
+/// through its second name, so the multi-name system binary (Nix store,
+/// busybox) keeps its interpreter. Run as root every mode is writable, so
+/// there is nothing to show.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_hard_linked_literal_the_uid_cannot_write_keeps_its_interpreter() {
+    use std::os::unix::fs::PermissionsExt;
+    if Identity::current().is_none_or(|i| i.euid == 0) {
+        return;
+    }
+    let (_t, root) = root();
+    let (bin, loader) = elf_with_loader(&root, "tool", "ld.so");
+    std::fs::hard_link(&bin, root.join("other-name")).unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let lits = std::slice::from_ref(&bin);
+    let want = vec![bin.clone(), loader];
+    assert_eq!(paths(&open_t(lits, &[], trusted, any)), want);
+    assert_eq!(reached(&report_t(lits, trusted, any)), reached(&want));
+}
+
+/// #2931 review: the same shape the uid *can* write still names no
+/// interpreter, install and report alike.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_hard_linked_literal_the_uid_can_write_names_no_interpreter() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_t, root) = root();
+    let (bin, _loader) = elf_with_loader(&root, "tool", "ld.so");
+    std::fs::hard_link(&bin, root.join("other-name")).unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let lits = std::slice::from_ref(&bin);
+    assert_eq!(paths(&open_t(lits, &[], trusted, any)), vec![bin.clone()]);
+    assert_eq!(report_t(lits, trusted, any), vec![bin]);
+}
+
+/// #2931 review: a literal unlinked after it was opened has no name left to
+/// judge, so it names no interpreter.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_literal_unlinked_after_open_names_no_interpreter() {
+    let (_t, root) = root();
+    let (bin, _loader) = elf_with_loader(&root, "tool", "ld.so");
+    let f = open_regular(&bin).unwrap();
+    std::fs::remove_file(&bin).unwrap();
+    assert_eq!(file_stat(&f).unwrap().nlink, 0);
+    assert!(!literal_trusted(&bin, &f, &trusted));
+}
+
+/// A symlink loop in a literal's path has no answer: it is refused, and the
+/// walk ends instead of hanging.
+#[cfg(unix)]
+#[test]
+fn a_symlink_loop_in_a_literal_path_is_refused_not_followed_forever() {
+    let (_t, root) = root();
+    let (a, b) = (root.join("loop-a"), root.join("loop-b"));
+    std::os::unix::fs::symlink(&b, &a).unwrap();
+    std::os::unix::fs::symlink(&a, &b).unwrap();
+    let lit = a.join("tool");
+    assert!(crate::sandbox::policy::symlink_walk::walk_symlinks(&lit).is_none());
+    let policy = crate::sandbox::SandboxPolicy::default();
+    assert!(!policy.literal_interp_trusted(&lit));
+    let lits = std::slice::from_ref(&lit);
+    assert!(
+        paths(&open_t(
+            lits,
+            &[],
+            |p| policy.literal_interp_trusted(p),
+            any
+        ))
+        .is_empty()
+    );
+}

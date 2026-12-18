@@ -10,6 +10,7 @@ mod elf_interp;
 pub(crate) use elf_interp::test_elf64_with_interp;
 mod exec_deny;
 pub(crate) mod exec_files;
+mod link_trust;
 mod no_delete;
 pub use no_delete::NO_DELETE_SUPPORTED;
 #[cfg_attr(not(target_os = "linux"), allow(unused_imports))]

@@ -36,11 +36,16 @@
 //! `linux::credential_link_probe` proves it on a real kernel. A scan would
 //! also race any change to the roots and grow with them.
 //!
-//! A literal with more than one name (`st_nlink > 1`) never names an
-//! interpreter: the write check is by path, and a second name under
-//! `fs_write` would let the agent rewrite the file the allowlisted name
-//! still passes as (#2931 review). The literal itself is still granted;
-//! only its `PT_INTERP` is not read.
+//! A literal with more than one name (`st_nlink > 1`) names no interpreter
+//! when the sandboxed uid can write the file's contents: the write check is
+//! by path, and a second name under `fs_write` would let the agent rewrite
+//! the file the allowlisted name still passes as (#2931 review). That
+//! threat needs write permission on the inode, so a multi-name file the uid
+//! cannot write — root-owned and not group/other-writable, as the Nix
+//! store, busybox, git's libexec and versioned perl/python are — is trusted
+//! like a single-name one (`link_trust`). Unknown owner, mode or identity
+//! refuses, and so does a file with no name left. The literal itself is
+//! granted either way; only its `PT_INTERP` is not read.
 //!
 //! Out of scope, by decision: a second name that already exists when the
 //! agent seals, or that a process outside the sandbox makes. Such a hard
@@ -53,6 +58,7 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use super::elf_interp::elf_interpreter_of;
+use super::link_trust::{Identity, LinkVerdict, file_stat, link_verdict};
 
 /// One file rule: the path it was opened through (for logs and reports) and
 /// the open file the rule binds.
@@ -294,9 +300,12 @@ fn literal_real_path(literal: &Path, f: &File) -> Option<PathBuf> {
 /// Whether `literal`'s `PT_INTERP` may name an interpreter: `interp_trusted`
 /// accepts both the path as written and the path of the object opened, so
 /// neither a symlink in a writable directory nor a swap after the check
-/// passes; and the open file has exactly one name, because a hard link is
-/// invisible to a path test (#2931 review). An unknown opened path or link
-/// count refuses.
+/// passes; and the open file must not be a writable hard link: a second name
+/// under a write grant would rewrite the file the allowlisted name passes
+/// as, and a path test cannot see it — but only if the uid can write the
+/// inode, so a multi-name file it cannot write is trusted
+/// ([`link_verdict`], #2931 review). An unknown opened path, owner, mode,
+/// identity or link count refuses.
 fn literal_trusted(literal: &Path, f: &File, interp_trusted: &impl Fn(&Path) -> bool) -> bool {
     let warn = |why: &str| {
         tracing::warn!(path = %literal.display(), why, "exec literal's ELF interpreter is not granted");
@@ -308,25 +317,17 @@ fn literal_trusted(literal: &Path, f: &File, interp_trusted: &impl Fn(&Path) -> 
     if !interp_trusted(literal) || !interp_trusted(&real) {
         return warn("literal is writable by the agent");
     }
-    match link_count(f) {
-        Some(1) => {}
-        Some(0) => return warn("literal has no name left (unlinked after open)"),
-        Some(_) => return warn("literal has more than one name (hard link)"),
-        None => return warn("literal's link count is unknown"),
+    let Some(stat) = file_stat(f) else {
+        return warn("literal's link count, owner or mode is unknown");
+    };
+    match link_verdict(&stat, Identity::current) {
+        LinkVerdict::Trusted => true,
+        LinkVerdict::Unlinked => warn("literal has no name left (unlinked after open)"),
+        LinkVerdict::WritableHardLink => {
+            warn("literal has more than one name and the agent's uid can write it (hard link)")
+        }
+        LinkVerdict::Unknown => warn("the agent's identity is unknown"),
     }
-    true
-}
-
-/// The open file's hard-link count, `None` where it cannot be read.
-#[cfg(unix)]
-fn link_count(f: &File) -> Option<u64> {
-    use std::os::unix::fs::MetadataExt;
-    f.metadata().ok().map(|m| m.nlink())
-}
-
-#[cfg(not(unix))]
-fn link_count(_f: &File) -> Option<u64> {
-    None
 }
 
 /// `interp` opened as a regular file, kept only if `grantable` accepts the
