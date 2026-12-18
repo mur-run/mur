@@ -8,10 +8,13 @@ fn profile_with(webhook: Option<&str>) -> Profile {
     let mut yaml: serde_yaml_ng::Value =
         serde_yaml_ng::from_str(include_str!("../../tests/fixtures/profile_stdio.yaml")).unwrap();
     if let Some(secret_ref) = webhook {
-        yaml["transport"]["webhook"] = serde_yaml_ng::from_str(&format!(
-            "{{ enabled: true, bind: \"127.0.0.1\", port: 0, hmac_secret_ref: \"{secret_ref}\" }}"
-        ))
-        .unwrap();
+        // Built as a value, not by splicing text into YAML: a Windows path
+        // (`file:C:\Users\...`) inside a double-quoted scalar parses `\U` as
+        // an escape.
+        let mut webhook: serde_yaml_ng::Value =
+            serde_yaml_ng::from_str("{ enabled: true, bind: \"127.0.0.1\", port: 0 }").unwrap();
+        webhook["hmac_secret_ref"] = serde_yaml_ng::Value::String(secret_ref.to_string());
+        yaml["transport"]["webhook"] = webhook;
     }
     std::fs::write(
         agent_home.join("profile.yaml"),
