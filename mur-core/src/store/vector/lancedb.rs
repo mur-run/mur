@@ -273,13 +273,20 @@ impl VectorStore for LanceDbStore {
             let table = self.db.open_table(SOURCES_TABLE).execute().await?;
             self.check_sources_dims(&table).await?;
 
-            // Delete any existing rows with these chunk_ids (idempotent upsert).
-            let ids: Vec<String> = chunks
+            // `merge_insert` rejects a source that names one key twice. The
+            // previous delete-then-add silently stored both rows, so collapse
+            // duplicates first; the last occurrence of a chunk_id wins.
+            let mut last_for: std::collections::HashMap<&str, usize> =
+                std::collections::HashMap::with_capacity(chunks.len());
+            for (i, c) in chunks.iter().enumerate() {
+                last_for.insert(c.chunk_id.as_str(), i);
+            }
+            let chunks: Vec<&EmbeddedChunk> = chunks
                 .iter()
-                .map(|c| format!("'{}'", c.chunk_id.replace('\'', "''")))
+                .enumerate()
+                .filter(|(i, c)| last_for.get(c.chunk_id.as_str()) == Some(i))
+                .map(|(_, c)| c)
                 .collect();
-            let predicate = format!("chunk_id IN ({})", ids.join(","));
-            let _ = table.delete(&predicate).await;
 
             // Build column arrays.
             let chunk_ids: Vec<&str> = chunks.iter().map(|c| c.chunk_id.as_str()).collect();
@@ -325,7 +332,14 @@ impl VectorStore for LanceDbStore {
 
             let batches = RecordBatchIterator::new(vec![Ok(batch)], Arc::new(schema));
             let reader: Box<dyn arrow_array::RecordBatchReader + Send> = Box::new(batches);
-            table.add(reader).execute().await?;
+            // One atomic commit: matched rows are replaced, new ones inserted.
+            // A crash can no longer land between a delete and an add, and a
+            // failure is returned instead of dropped.
+            let mut merge = table.merge_insert(&["chunk_id"]);
+            merge
+                .when_matched_update_all(None)
+                .when_not_matched_insert_all();
+            merge.execute(reader).await?;
             Ok(())
         })
         .await
