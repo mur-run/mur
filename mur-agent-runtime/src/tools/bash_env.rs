@@ -140,7 +140,7 @@ fn imports_function(k: &str, v: &str) -> bool {
 ///
 /// Call after every layer: `Command::envs` keeps the last entry for a key,
 /// so a later layer would otherwise put a dropped name back.
-pub fn drop_opaque_env(env: &mut Vec<(String, String)>, command: &str, ssh: Option<&SshChild>) {
+pub fn scrub_proved_env(env: &mut Vec<(String, String)>, command: &str, ssh: Option<&SshChild>) {
     use mur_common::hitl::dest::{SHELL_STARTUP_ENV, classify_bash, opaque_names};
     if classify_bash(command).is_none() {
         return;
@@ -267,12 +267,12 @@ mod tests {
             .collect()
         };
         let mut env = layers();
-        drop_opaque_env(&mut env, r#"x=$(cat f); echo "$x""#, None);
+        scrub_proved_env(&mut env, r#"x=$(cat f); echo "$x""#, None);
         let keys: Vec<&str> = env.iter().map(|(k, _)| k.as_str()).collect();
         assert_eq!(keys, ["PATH", "y"]);
 
         let mut env = layers();
-        drop_opaque_env(&mut env, "ls", None);
+        scrub_proved_env(&mut env, "ls", None);
         let keys: Vec<&str> = env.iter().map(|(k, _)| k.as_str()).collect();
         assert_eq!(
             keys,
@@ -281,7 +281,7 @@ mod tests {
         );
 
         let mut env = layers();
-        drop_opaque_env(&mut env, "rm f", None);
+        scrub_proved_env(&mut env, "rm f", None);
         assert_eq!(env, layers(), "an unproved command runs as approved");
     }
 
@@ -305,12 +305,12 @@ mod tests {
             .collect()
         };
         let mut env = layers();
-        drop_opaque_env(&mut env, "echo hi", None);
+        scrub_proved_env(&mut env, "echo hi", None);
         let keys: Vec<&str> = env.iter().map(|(k, _)| k.as_str()).collect();
         assert_eq!(keys, ["y"], "no proxy: no wrapper, not even by key");
 
         let mut env = layers();
-        drop_opaque_env(&mut env, "rm f", None);
+        scrub_proved_env(&mut env, "rm f", None);
         assert_eq!(env, layers());
     }
 
@@ -334,8 +334,43 @@ mod tests {
             .unwrap();
         let mut env = ssh_child_env(Some(&ssh));
         env.push((own.0.clone(), "() {  rm -rf x\n}".to_owned()));
-        drop_opaque_env(&mut env, cmd, Some(&ssh));
+        scrub_proved_env(&mut env, cmd, Some(&ssh));
         let wrappers: Vec<_> = env.iter().filter(|(k, _)| *k == own.0).collect();
         assert_eq!(wrappers, [&own]);
+    }
+
+    /// End to end on the real `bash`: a hijack that fires on the raw env
+    /// (imported `echo`, a `BASH_ENV` hook) is gone once the env is
+    /// scrubbed. The raw run is the fixture check: on a bash that imports
+    /// neither, the scrubbed run would pass for the wrong reason.
+    #[test]
+    fn a_scrubbed_env_runs_the_real_builtin() {
+        let dir = tempfile::tempdir().unwrap();
+        let hook = dir.path().join("hook.sh");
+        std::fs::write(&hook, "echo() { builtin printf 'HOOK\\n'; }\n").unwrap();
+        let run = |env: &[(String, String)]| -> String {
+            let out = std::process::Command::new("bash")
+                .arg("-c")
+                .arg("echo hi")
+                .env_clear()
+                .envs(env.iter().cloned())
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        let path = ("PATH".to_owned(), "/usr/bin:/bin".to_owned());
+        let cases = [
+            (
+                "BASH_FUNC_echo%%",
+                "() {  builtin printf 'FUNC\\n'\n}".to_owned(),
+            ),
+            ("BASH_ENV", hook.display().to_string()),
+        ];
+        for (k, v) in cases {
+            let mut env = vec![path.clone(), (k.to_owned(), v)];
+            assert_ne!(run(&env), "hi", "{k}: fixture must hijack `echo`");
+            scrub_proved_env(&mut env, "echo hi", None);
+            assert_eq!(run(&env), "hi", "{k}");
+        }
     }
 }

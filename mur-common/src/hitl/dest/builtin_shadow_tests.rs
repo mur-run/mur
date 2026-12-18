@@ -3,7 +3,7 @@
 //! `enable -n`, `shopt` — must not be proved, wherever the definition sits.
 //!
 //! The child's inherited state (`BASH_ENV`, `ENV`, exported `BASH_FUNC_*`)
-//! is the runner's half; see `drop_opaque_env` in the runtime.
+//! is the runner's half; see `scrub_proved_env` in the runtime.
 
 use super::*;
 
