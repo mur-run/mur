@@ -339,7 +339,12 @@ async fn a_cancel_after_a_lifted_pause_decided_does_not_relabel_the_halt() {
             if n == 0 {
                 std::fs::write(
                     control::paused_path(home, "dev"),
-                    format!("run_id: {RUN}\nrequested_at: t\n"),
+                    // `--now`: a plain pause waits for the turn, and this
+                    // turn is held open until a cancel reaches it.
+                    format!(
+                        "run_id: {RUN}\nmode: {}\nrequested_at: t\n",
+                        control::PAUSE_NOW_MODE
+                    ),
                 )
                 .unwrap();
             }
