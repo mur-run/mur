@@ -518,3 +518,27 @@ fn a_redirectable_interpreter_binds_only_a_file_already_readable() {
     let granted = open_exec_files(lits, &[], &judge(&not_writable, &any, &any));
     assert_eq!(paths(&granted), vec![bin.clone(), loader.clone()]);
 }
+
+/// #2931 council review: a name `interp_trusted` accepts still binds only a
+/// file already readable when the object it actually opened is not trusted
+/// — the shape of a link swapped between the path walk and the open. The
+/// stub trusts every path but the secret, so only the fd check can refuse.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_trusted_name_is_judged_on_the_file_it_opened() {
+    let (_t, root) = root();
+    let secret = root.join("notes.txt");
+    std::fs::write(&secret, b"private").unwrap();
+    let loader = root.join("ld.so");
+    std::os::unix::fs::symlink(&secret, &loader).unwrap();
+    let bin = root.join("tool");
+    std::fs::write(&bin, test_elf64_with_interp(&loader.to_string_lossy())).unwrap();
+    let alias = root.join("alias");
+    std::os::unix::fs::symlink(&secret, &alias).unwrap();
+    let lits = vec![bin.clone(), alias];
+    let not_secret = |p: &Path| p != secret.as_path();
+    let j = judge(&not_secret, &not_secret, &any);
+    let installed = open_exec_files(&lits, &[], &j);
+    assert_eq!(paths(&installed), vec![bin.clone()]);
+    assert_eq!(report_exec_files(&lits, &[], &j), paths(&installed));
+}

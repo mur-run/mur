@@ -199,11 +199,21 @@ fn walk_exec_files(literals: &[PathBuf], deny: &[PathBuf], judge: &ExecJudge<'_>
 /// `PT_INTERP`). Both rules carry `ReadFile`, so such a name would turn a
 /// swapped symlink into a read grant on any file the uid can open. An
 /// unknown opened path refuses.
+///
+/// A name counts as trusted only if the object actually opened is trusted
+/// too, as in [`literal_trusted`]: `interp_trusted` walks path text, so a
+/// link swapped between that walk and the open would otherwise bind a file
+/// the walk never saw (#2931 council review). No link-count test here: a
+/// hard link changes who can rewrite the file, not which file the name
+/// opens, and refusing it would drop multi-name system binaries in Strict.
 fn redirected(name: &Path, f: &File, judge: &ExecJudge<'_>) -> bool {
-    if (judge.interp_trusted)(name) {
+    let real = literal_real_path(name, f);
+    let trusted =
+        (judge.interp_trusted)(name) && real.as_deref().is_some_and(|r| (judge.interp_trusted)(r));
+    if trusted {
         return false;
     }
-    let readable = literal_real_path(name, f).is_some_and(|r| (judge.readable)(&r));
+    let readable = real.is_some_and(|r| (judge.readable)(&r));
     if !readable {
         tracing::warn!(
             path = %name.display(),

@@ -279,6 +279,8 @@ mod credential_link_probe;
 #[cfg(all(test, target_os = "linux"))]
 mod literal_exec_probe;
 #[cfg(all(test, target_os = "linux"))]
+mod redirected_interp_probe;
+#[cfg(all(test, target_os = "linux"))]
 mod strict_exec_probe;
 #[cfg(all(test, target_os = "linux"))]
 mod unix_connect_probe;
