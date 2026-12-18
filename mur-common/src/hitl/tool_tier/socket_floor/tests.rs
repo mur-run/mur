@@ -100,9 +100,13 @@ fn the_trigger_names_the_path_that_matched() {
         ("cat </dev/tcp/h/80 >'/dev/u'dp/h/53", TRIGGER_TCP),
         // An expanded target never names a path, so a later plain one wins.
         ("cat >/dev/$p/h/1 <'/dev/u'dp/h/53", TRIGGER_UDP),
-        // Positions are byte offsets on both sides; a multi-byte char first
-        // must not shift one against the other.
-        ("echo é; cat <'/dev/u'dp/h/53 >/dev/tcp/h/80", TRIGGER_UDP),
+        // Positions are byte offsets on both sides. The plain path comes
+        // first in bytes, but the quoted target would come first if it were
+        // measured in chars: the multi-byte run makes that mix-up visible.
+        (
+            "echo éééééééééééééééééééééééé /dev/tcp/ ; cat <'/dev/u'dp/h/53",
+            TRIGGER_TCP,
+        ),
     ];
     for (cmd, want) in cases {
         let input = serde_json::json!({ "command": cmd });
