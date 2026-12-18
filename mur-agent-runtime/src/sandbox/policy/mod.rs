@@ -20,6 +20,7 @@ pub(crate) use exec_deny::split_exec_grants;
 pub use exec_reach::{ExecBackend, ExecReach};
 pub use widen::LoopbackGrant;
 mod spawn;
+mod symlink_walk;
 mod widen;
 
 use deny_carve::{partition_against_denies, record_deny_drops};
@@ -355,9 +356,17 @@ impl SandboxPolicy {
     /// interpreter rule carries `ReadFile` (#2921). `fs_write` here is the
     /// pre-partition list, a superset of what the kernel installs, so this
     /// can only refuse more.
+    ///
+    /// Every symlink on the way counts, not just both ends: `literal ->
+    /// work/hop -> /usr/tool` is redirectable through `work/hop` (#2931
+    /// review). A path that cannot be walked is not trusted.
     pub(crate) fn literal_interp_trusted(&self, p: &Path) -> bool {
-        let forms = with_resolved_aliases(vec![p.to_path_buf()]);
+        let Some(walked) = symlink_walk::walk_symlinks(p) else {
+            return false;
+        };
         let writable = with_resolved_aliases(self.fs_write.clone());
+        let mut forms = vec![p.to_path_buf(), walked.real];
+        forms.extend(walked.links);
         !forms
             .iter()
             .any(|f| writable.iter().any(|w| f.starts_with(w)))

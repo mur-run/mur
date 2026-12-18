@@ -248,3 +248,30 @@ fn a_literal_under_a_write_grant_is_not_trusted_for_its_interpreter() {
     assert!(!pol.literal_interp_trusted(&root.join("alias")));
     assert!(pol.literal_interp_trusted(&root.join("sys")));
 }
+
+/// #2931 review: a literal outside every write grant that reaches a file
+/// outside them through a symlink *inside* one is still redirectable — the
+/// agent can repoint the middle hop — so neither end being clean trusts it.
+/// The same holds for a symlinked directory on the way.
+#[cfg(unix)]
+#[test]
+fn a_literal_through_a_writable_middle_symlink_is_not_trusted() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(tmp.path()).unwrap();
+    let work = root.join("work");
+    let sys = root.join("sys");
+    std::fs::create_dir(&work).unwrap();
+    std::fs::create_dir(&sys).unwrap();
+    std::fs::write(sys.join("tool"), b"").unwrap();
+    std::os::unix::fs::symlink(sys.join("tool"), work.join("hop")).unwrap();
+    std::os::unix::fs::symlink(work.join("hop"), root.join("alias")).unwrap();
+    std::os::unix::fs::symlink(&sys, work.join("dirhop")).unwrap();
+    std::os::unix::fs::symlink(work.join("dirhop"), root.join("diralias")).unwrap();
+    let pol = SandboxPolicy {
+        fs_write: vec![work.clone()],
+        ..SandboxPolicy::default()
+    };
+    assert!(!pol.literal_interp_trusted(&root.join("alias")));
+    assert!(!pol.literal_interp_trusted(&root.join("diralias").join("tool")));
+    assert!(pol.literal_interp_trusted(&sys.join("tool")));
+}

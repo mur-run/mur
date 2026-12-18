@@ -24,6 +24,17 @@ fn paths(files: &[ExecFile]) -> Vec<PathBuf> {
     files.iter().map(|f| f.path.clone()).collect()
 }
 
+/// The files `names` reach: canonicalized, sorted, deduplicated.
+fn reached(names: &[PathBuf]) -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = names
+        .iter()
+        .map(|p| std::fs::canonicalize(p).unwrap())
+        .collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
 /// The install with everything readable, so only `interp_trusted` and
 /// `grantable` decide — the shape these tests were written against.
 fn open_t(
@@ -393,6 +404,9 @@ fn an_untrusted_alias_does_not_block_the_trusted_path_from_its_interpreter() {
     let alias = work.join("tool-link");
     std::os::unix::fs::symlink(&bin, &alias).unwrap();
     let not_writable = |p: &Path| !p.starts_with(&work);
+    // Alias-first is the order that caught the bug: the alias marked the
+    // file expanded before the trusted path reached it. Bin-first passed
+    // with or without the fix; it stays to pin both orders. Keep both.
     for lits in [[alias.clone(), bin.clone()], [bin.clone(), alias.clone()]] {
         let installed = paths(&open_t(&lits, &[], not_writable, any));
         let reported = report_t(&lits, not_writable, any);
@@ -400,9 +414,12 @@ fn an_untrusted_alias_does_not_block_the_trusted_path_from_its_interpreter() {
             installed.contains(&loader),
             "{lits:?}: install lost the loader"
         );
-        assert!(
-            reported.contains(&loader),
-            "{lits:?}: report lost the loader"
+        // The install binds each file once and the report lists every name
+        // (documented on `report_exec_files`), so compare the files reached.
+        assert_eq!(
+            reached(&installed),
+            reached(&reported),
+            "{lits:?}: report and install reach different files"
         );
     }
 }
