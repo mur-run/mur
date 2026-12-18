@@ -24,18 +24,45 @@ fn paths(files: &[ExecFile]) -> Vec<PathBuf> {
     files.iter().map(|f| f.path.clone()).collect()
 }
 
+/// The install with everything readable, so only `interp_trusted` and
+/// `grantable` decide — the shape these tests were written against.
+fn open_t(
+    lits: &[PathBuf],
+    deny: &[PathBuf],
+    interp_trusted: impl Fn(&Path) -> bool,
+    grantable: impl Fn(&Path) -> bool,
+) -> Vec<ExecFile> {
+    open_exec_files(lits, deny, &judge(&interp_trusted, &any, &grantable))
+}
+
+/// [`open_t`] for the report, under no deny.
+fn report_t(
+    lits: &[PathBuf],
+    interp_trusted: impl Fn(&Path) -> bool,
+    grantable: impl Fn(&Path) -> bool,
+) -> Vec<PathBuf> {
+    report_exec_files(lits, &[], &judge(&interp_trusted, &any, &grantable))
+}
+
+fn judge<'a>(
+    interp_trusted: &'a dyn Fn(&Path) -> bool,
+    readable: &'a dyn Fn(&Path) -> bool,
+    grantable: &'a dyn Fn(&Path) -> bool,
+) -> ExecJudge<'a> {
+    ExecJudge {
+        interp_trusted,
+        readable,
+        grantable,
+    }
+}
+
 /// Linux and macOS only: elsewhere `opened_path` is unknown and refuses.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_regular_literal_is_opened_with_its_interpreter() {
     let (_t, root) = root();
     let (bin, loader) = elf_with_loader(&root, "tool", "ld.so");
-    let got = paths(&open_exec_files(
-        std::slice::from_ref(&bin),
-        &[],
-        trusted,
-        any,
-    ));
+    let got = paths(&open_t(std::slice::from_ref(&bin), &[], trusted, any));
     assert_eq!(got, vec![bin, loader]);
 }
 
@@ -49,7 +76,7 @@ fn a_skipped_literal_takes_its_interpreter_with_it() {
     std::fs::create_dir(&dir).unwrap();
     let link = root.join("link");
     std::os::unix::fs::symlink(&dir, &link).unwrap();
-    assert!(open_exec_files(&[dir, link, root.join("missing")], &[], trusted, any).is_empty());
+    assert!(open_t(&[dir, link, root.join("missing")], &[], trusted, any).is_empty());
 }
 
 /// Review #2915 (2): the `mur` CLI deny is matched on the opened object, so
@@ -66,7 +93,7 @@ fn a_denied_file_is_refused_under_any_alias() {
     let hard = root.join("hard");
     std::fs::hard_link(&mur, &hard).unwrap();
     let deny = std::slice::from_ref(&mur);
-    assert!(open_exec_files(&[mur.clone(), sym, hard], deny, trusted, any).is_empty());
+    assert!(open_t(&[mur.clone(), sym, hard], deny, trusted, any).is_empty());
 }
 
 /// A denied file named as some literal's interpreter is refused too, and a
@@ -76,7 +103,7 @@ fn a_denied_file_is_refused_under_any_alias() {
 fn a_denied_interpreter_and_a_denied_alias_path_are_refused() {
     let (_t, root) = root();
     let (bin, loader) = elf_with_loader(&root, "tool", "ld.so");
-    let got = paths(&open_exec_files(
+    let got = paths(&open_t(
         std::slice::from_ref(&bin),
         std::slice::from_ref(&loader),
         trusted,
@@ -85,7 +112,7 @@ fn a_denied_interpreter_and_a_denied_alias_path_are_refused() {
     assert_eq!(got, vec![bin.clone()]);
     let alias_dir = root.join("alias");
     std::os::unix::fs::symlink(&root, &alias_dir).unwrap();
-    let got = open_exec_files(
+    let got = open_t(
         std::slice::from_ref(&bin),
         &[alias_dir.join("tool")],
         trusted,
@@ -116,7 +143,7 @@ fn the_report_lists_literals_and_only_derived_interpreters() {
     let (bin, loader) = elf_with_loader(&root, "tool", "ld.so");
     let gone = root.join("gone");
     assert_eq!(
-        report_exec_files(&[bin.clone(), gone.clone()], trusted, any),
+        report_t(&[bin.clone(), gone.clone()], trusted, any),
         vec![bin, loader, gone]
     );
 }
@@ -128,7 +155,7 @@ fn a_refused_interpreter_is_dropped_but_its_literal_kept() {
     let (_t, root) = root();
     let (bin, loader) = elf_with_loader(&root, "tool", "key");
     let not_loader = |p: &Path| p != loader;
-    let got = paths(&open_exec_files(
+    let got = paths(&open_t(
         std::slice::from_ref(&bin),
         &[],
         trusted,
@@ -136,7 +163,7 @@ fn a_refused_interpreter_is_dropped_but_its_literal_kept() {
     ));
     assert_eq!(got, vec![bin.clone()]);
     assert_eq!(
-        report_exec_files(std::slice::from_ref(&bin), trusted, not_loader),
+        report_t(std::slice::from_ref(&bin), trusted, not_loader),
         vec![bin]
     );
 }
@@ -165,12 +192,7 @@ fn an_interpreter_swapped_after_its_check_is_judged_on_the_opened_file() {
         }
         true
     };
-    let got = paths(&open_exec_files(
-        std::slice::from_ref(&bin),
-        &[],
-        trusted,
-        ok,
-    ));
+    let got = paths(&open_t(std::slice::from_ref(&bin), &[], trusted, ok));
     assert!(swapped.get(), "the written path was never checked");
     assert_eq!(got, vec![bin]);
 }
@@ -186,12 +208,7 @@ fn a_literal_already_granted_as_an_interpreter_still_brings_its_own() {
     let (mid, inner) = elf_with_loader(&root, "mid", "inner.so");
     let outer = root.join("outer");
     std::fs::write(&outer, test_elf64_with_interp(&mid.to_string_lossy())).unwrap();
-    let got = paths(&open_exec_files(
-        &[outer.clone(), mid.clone()],
-        &[],
-        trusted,
-        any,
-    ));
+    let got = paths(&open_t(&[outer.clone(), mid.clone()], &[], trusted, any));
     assert_eq!(got, vec![outer, mid, inner]);
 }
 
@@ -214,8 +231,8 @@ fn the_report_and_the_install_agree_on_interpreters() {
     std::fs::write(&bad, test_elf64_with_interp(&via.to_string_lossy())).unwrap();
     let outside = |p: &Path| !p.starts_with(&keys);
     let literals = [good.clone(), bad.clone()];
-    let installed = paths(&open_exec_files(&literals, &[], trusted, outside));
-    let reported = report_exec_files(&literals, trusted, outside);
+    let installed = paths(&open_t(&literals, &[], trusted, outside));
+    let reported = report_t(&literals, trusted, outside);
     for p in &installed {
         assert!(reported.contains(p), "{p:?} installed but not reported");
     }
@@ -248,12 +265,7 @@ fn the_report_and_the_install_agree_on_interpreters() {
 fn an_interpreter_is_refused_where_its_opened_path_is_unknown() {
     let (_t, root) = root();
     let (bin, _loader) = elf_with_loader(&root, "tool", "ld.so");
-    let got = paths(&open_exec_files(
-        std::slice::from_ref(&bin),
-        &[],
-        trusted,
-        any,
-    ));
+    let got = paths(&open_t(std::slice::from_ref(&bin), &[], trusted, any));
     assert_eq!(got, vec![bin]);
 }
 
@@ -280,9 +292,9 @@ fn a_writable_literal_keeps_its_rule_but_names_no_interpreter() {
     let not_writable = |p: &Path| !p.starts_with(&work);
     for lit in [&bin, &alias] {
         let lits = std::slice::from_ref(lit);
-        let installed = paths(&open_exec_files(lits, &[], not_writable, any));
+        let installed = paths(&open_t(lits, &[], not_writable, any));
         assert_eq!(installed, vec![lit.clone()], "{}", lit.display());
-        assert_eq!(report_exec_files(lits, not_writable, any), installed);
+        assert_eq!(report_t(lits, not_writable, any), installed);
     }
 }
 
@@ -303,20 +315,20 @@ fn a_literal_in_a_protected_path_is_refused_under_any_alias() {
     let outside = |p: &Path| !p.starts_with(&keys);
     for lit in [&inside, &via] {
         let lits = std::slice::from_ref(lit);
-        let installed = paths(&open_exec_files(lits, &[], trusted, outside));
+        let installed = paths(&open_t(lits, &[], trusted, outside));
         assert!(
             installed.is_empty(),
             "{} installed: {installed:?}",
             lit.display()
         );
         assert!(
-            report_exec_files(lits, trusted, outside).is_empty(),
+            report_t(lits, trusted, outside).is_empty(),
             "{}",
             lit.display()
         );
     }
     let lits = std::slice::from_ref(&good);
-    assert!(paths(&open_exec_files(lits, &[], trusted, outside)).contains(&good));
+    assert!(paths(&open_t(lits, &[], trusted, outside)).contains(&good));
 }
 
 /// #2931 review item 1: where the bound object's path is unknown, the
@@ -345,13 +357,10 @@ fn a_hard_linked_literal_names_no_interpreter() {
     let second = root.join("writable-name");
     std::fs::hard_link(&bin, &second).unwrap();
     let lits = std::slice::from_ref(&bin);
-    assert_eq!(
-        paths(&open_exec_files(lits, &[], trusted, any)),
-        vec![bin.clone()]
-    );
-    assert_eq!(report_exec_files(lits, trusted, any), vec![bin.clone()]);
+    assert_eq!(paths(&open_t(lits, &[], trusted, any)), vec![bin.clone()]);
+    assert_eq!(report_t(lits, trusted, any), vec![bin.clone()]);
     std::fs::remove_file(&second).unwrap();
-    let got = paths(&open_exec_files(lits, &[], trusted, any));
+    let got = paths(&open_t(lits, &[], trusted, any));
     assert_eq!(got, vec![bin.clone(), loader]);
 }
 
@@ -365,7 +374,7 @@ fn the_report_refuses_an_unopenable_literal_in_a_protected_path() {
     let hidden = keys.join("missing-tool");
     let gone = root.join("missing-tool");
     assert_eq!(
-        report_exec_files(&[hidden, gone.clone()], trusted, outside),
+        report_t(&[hidden, gone.clone()], trusted, outside),
         vec![gone]
     );
 }
@@ -385,8 +394,8 @@ fn an_untrusted_alias_does_not_block_the_trusted_path_from_its_interpreter() {
     std::os::unix::fs::symlink(&bin, &alias).unwrap();
     let not_writable = |p: &Path| !p.starts_with(&work);
     for lits in [[alias.clone(), bin.clone()], [bin.clone(), alias.clone()]] {
-        let installed = paths(&open_exec_files(&lits, &[], not_writable, any));
-        let reported = report_exec_files(&lits, not_writable, any);
+        let installed = paths(&open_t(&lits, &[], not_writable, any));
+        let reported = report_t(&lits, not_writable, any);
         assert!(
             installed.contains(&loader),
             "{lits:?}: install lost the loader"
@@ -396,4 +405,69 @@ fn an_untrusted_alias_does_not_block_the_trusted_path_from_its_interpreter() {
             "{lits:?}: report lost the loader"
         );
     }
+}
+
+/// #2924: the report reads the install's judgement under the same `deny`,
+/// so a denied `mur` CLI file — or an alias of it — is never reported as
+/// reachable while the install drops it.
+#[cfg(unix)]
+#[test]
+fn the_report_drops_what_the_deny_drops() {
+    let (_t, root) = root();
+    let mur = root.join("bin/mur");
+    std::fs::create_dir_all(mur.parent().unwrap()).unwrap();
+    std::fs::write(&mur, b"#!/bin/sh\n").unwrap();
+    let alias = root.join("alias");
+    std::os::unix::fs::symlink(&mur, &alias).unwrap();
+    let ok = root.join("ok");
+    std::fs::write(&ok, b"#!/bin/sh\n").unwrap();
+    let lits = [mur.clone(), alias, ok.clone()];
+    let deny = std::slice::from_ref(&mur);
+    let j = judge(&trusted, &any, &any);
+    let installed = paths(&open_exec_files(&lits, deny, &j));
+    assert_eq!(installed, vec![ok.clone()]);
+    assert_eq!(report_exec_files(&lits, deny, &j), installed);
+}
+
+/// #2931 review (Critical): the literal rule carries `ReadFile`, so a
+/// literal whose name the agent can redirect — here a symlink under a
+/// write grant — binds only a file already readable through a directory
+/// grant. Pointed at a key outside every grant it is refused by install
+/// and report alike; pointed at a readable file it is kept. A trusted name
+/// needs no such test.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_redirectable_literal_binds_only_a_file_already_readable() {
+    let (_t, root) = root();
+    let work = root.join("work");
+    let usr = root.join("usr");
+    std::fs::create_dir(&work).unwrap();
+    std::fs::create_dir(&usr).unwrap();
+    let key = root.join("id_ed25519");
+    std::fs::write(&key, b"secret").unwrap();
+    let tool = usr.join("tool");
+    std::fs::write(&tool, b"#!/bin/sh\n").unwrap();
+    let link = work.join("tool");
+    let not_writable = |p: &Path| !p.starts_with(&work);
+    let readable = |p: &Path| p.starts_with(&work) || p.starts_with(&usr);
+    let j = judge(&not_writable, &readable, &any);
+    let lits = std::slice::from_ref(&link);
+
+    std::os::unix::fs::symlink(&key, &link).unwrap();
+    assert!(open_exec_files(lits, &[], &j).is_empty());
+    assert!(report_exec_files(lits, &[], &j).is_empty());
+
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&tool, &link).unwrap();
+    assert_eq!(paths(&open_exec_files(lits, &[], &j)), vec![link.clone()]);
+    assert_eq!(report_exec_files(lits, &[], &j), vec![link.clone()]);
+
+    // A name the agent cannot redirect is not held to readability.
+    let outside = root.join("key-literal");
+    std::os::unix::fs::symlink(&key, &outside).unwrap();
+    let lits = std::slice::from_ref(&outside);
+    assert_eq!(
+        paths(&open_exec_files(lits, &[], &j)),
+        vec![outside.clone()]
+    );
 }

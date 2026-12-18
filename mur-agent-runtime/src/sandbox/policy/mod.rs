@@ -302,12 +302,51 @@ impl SandboxPolicy {
     /// these through [`exec_files::open_exec_files`]: one open per literal,
     /// skipped unless it is a regular file, never widened to a directory
     /// (#2911), and an interpreter only from a literal that was installed.
+    ///
+    /// Read off the same judgement and the same `mur` CLI deny as the
+    /// install (#2924), so a denied file is not reported as reachable.
     pub(crate) fn exec_grant_files(&self) -> Vec<PathBuf> {
-        exec_files::report_exec_files(
-            &self.spawn_allowed_paths,
-            |p| self.literal_interp_trusted(p),
-            |p| self.exec_file_grantable(p),
-        )
+        self.exec_grant_files_under(&self.landlock_exec_denies())
+    }
+
+    /// [`Self::exec_grant_files`] under an explicit `deny`. The deny itself
+    /// is computed from the reach *before* it ([`Self::landlock_exec_denies`]
+    /// passes `&[]`), which is what breaks the cycle between the two.
+    fn exec_grant_files_under(&self, deny: &[PathBuf]) -> Vec<PathBuf> {
+        self.with_exec_judge(|judge| {
+            exec_files::report_exec_files(&self.spawn_allowed_paths, deny, judge)
+        })
+    }
+
+    /// Run `f` with the one [`exec_files::ExecJudge`] this policy answers
+    /// with, so the install and the report cannot be handed different ones.
+    pub(crate) fn with_exec_judge<R>(&self, f: impl FnOnce(&exec_files::ExecJudge<'_>) -> R) -> R {
+        let readable_roots = self.exec_readable_roots();
+        let interp_trusted = |p: &Path| self.literal_interp_trusted(p);
+        let readable = |p: &Path| readable_roots.iter().any(|r| p.starts_with(r));
+        let grantable = |p: &Path| self.exec_file_grantable(p);
+        f(&exec_files::ExecJudge {
+            interp_trusted: &interp_trusted,
+            readable: &readable,
+            grantable: &grantable,
+        })
+    }
+
+    /// Every directory grant the kernel installs with `ReadFile`, in each
+    /// spelling: the (already partitioned) read grants, the write grants
+    /// Landlock keeps, and the exec directories (`Execute | ReadFile |
+    /// ReadDir` — the `mur` CLI carve-out strips only `Execute`). A file
+    /// under one of these is readable to the agent without any literal rule,
+    /// so binding a redirectable literal to it adds no read reach (#2931).
+    /// `fs_write` is partitioned here because, unlike for
+    /// [`Self::literal_interp_trusted`], a superset would wrongly say yes.
+    fn exec_readable_roots(&self) -> Vec<PathBuf> {
+        let (writable, _) = self.launch_chain.partition_grants(&self.fs_write);
+        let roots: Vec<PathBuf> = [self.fs_read.clone(), writable, self.exec_grant_dirs()]
+            .into_iter()
+            .flatten()
+            .collect();
+        with_resolved_aliases(roots)
     }
 
     /// Whether an allowlisted literal may name its ELF interpreter: no write
@@ -351,8 +390,11 @@ impl SandboxPolicy {
     /// [`Self::mur_cli_exec_denies`] for Landlock, whose read and write
     /// rights include `Execute`: every grant source reaches.
     pub(crate) fn landlock_exec_denies(&self) -> Vec<PathBuf> {
+        // The literal files enter as they stand *before* this deny — the
+        // report under it is computed from this list (#2924).
         let reach: Vec<PathBuf> = [
-            self.exec_grants(),
+            self.exec_grant_dirs(),
+            self.exec_grant_files_under(&[]),
             self.fs_read.clone(),
             self.fs_write.clone(),
         ]

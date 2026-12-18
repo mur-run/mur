@@ -17,7 +17,11 @@
 //! so neither a doctored header nor a swap after the check can turn into a
 //! read grant on a key). The literal's own rule carries `ReadFile` too, so
 //! it passes the same `grantable` test: an allowlist entry under `keys/`, or
-//! a symlink into it, is no read grant either. `Execute` alone is no way out: the kernel opens an
+//! a symlink into it, is no read grant either.
+//! And where the agent could redirect
+//! the literal's name — it or a symlink on its path sits under a write
+//! grant — the file it opens must already be readable through a directory
+//! grant, so a swapped symlink cannot become a read grant (#2931 review). `Execute` alone is no way out: the kernel opens an
 //! ELF interpreter `O_RDONLY | __FMODE_EXEC` (`fs/exec.c` `do_open_execat`),
 //! and Landlock asks `ReadFile` for that open (`security/landlock/fs.c`
 //! `get_required_file_open_access`).
@@ -79,21 +83,64 @@ pub(crate) struct ExecFile {
 pub(crate) fn open_exec_files(
     literals: &[PathBuf],
     deny: &[PathBuf],
-    interp_trusted: impl Fn(&Path) -> bool,
-    grantable: impl Fn(&Path) -> bool,
+    judge: &ExecJudge<'_>,
 ) -> Vec<ExecFile> {
+    walk_exec_files(literals, deny, judge)
+        .into_iter()
+        .filter_map(|w| match (w.file, w.first) {
+            (Some(file), true) => Some(ExecFile { path: w.path, file }),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The three questions the policy answers about a path, bundled so the
+/// install and the report cannot be handed different ones.
+pub(crate) struct ExecJudge<'a> {
+    /// The agent can neither rewrite this name nor any symlink on its way
+    /// to the file ([`super::SandboxPolicy::literal_interp_trusted`]).
+    pub interp_trusted: &'a dyn Fn(&Path) -> bool,
+    /// Already readable to the agent through a read, write or exec
+    /// directory grant, so a rule on it adds no read reach.
+    pub readable: &'a dyn Fn(&Path) -> bool,
+    /// Not inside a read-protected credential path.
+    pub grantable: &'a dyn Fn(&Path) -> bool,
+}
+
+/// One step of [`walk_exec_files`]: a path the report lists, the open file
+/// when there is one, and whether this is the first admission of that file
+/// (the install binds each file once).
+struct Walked {
+    path: PathBuf,
+    file: Option<File>,
+    first: bool,
+    interp: bool,
+}
+
+/// The one judgement both [`open_exec_files`] and [`report_exec_files`]
+/// read (#2924): every literal opened once, judged on that descriptor —
+/// regular file, not a denied `mur` CLI file by identity, not refused by
+/// `grantable` on its written or opened path, and, when its name is one the
+/// agent could redirect, bound only to a file it can already read (#2921) —
+/// then its interpreters, under the same deny. A grantable literal that does
+/// not open is emitted without a file: the report lists it as configured,
+/// the install skips it.
+fn walk_exec_files(literals: &[PathBuf], deny: &[PathBuf], judge: &ExecJudge<'_>) -> Vec<Walked> {
     let deny_ids: Vec<FileId> = deny.iter().filter_map(|d| FileId::of_path(d)).collect();
-    let mut out: Vec<ExecFile> = Vec::new();
+    let mut out: Vec<Walked> = Vec::new();
     let mut granted: Vec<FileId> = Vec::new();
     let mut expanded: Vec<FileId> = Vec::new();
-    let mut admit = |path: &Path, file: File, id: FileId, out: &mut Vec<ExecFile>| {
-        if !granted.contains(&id) {
+    let mut emit = |path: &Path, file: File, id: FileId, interp: bool, out: &mut Vec<Walked>| {
+        let first = !granted.contains(&id);
+        if first {
             granted.push(id);
-            out.push(ExecFile {
-                path: path.to_path_buf(),
-                file,
-            });
         }
+        out.push(Walked {
+            path: path.to_path_buf(),
+            file: Some(file),
+            first,
+            interp,
+        });
     };
     let denied = |path: &Path, id: &FileId| {
         let hit = deny_ids.contains(id);
@@ -104,13 +151,24 @@ pub(crate) fn open_exec_files(
     };
     for literal in literals {
         let Some(mut file) = open_regular(literal) else {
-            tracing::warn!(path = %literal.display(), "exec literal is not a regular file; not granted");
+            if (judge.grantable)(literal) {
+                tracing::warn!(path = %literal.display(), "exec literal is not a regular file; not granted");
+                out.push(Walked {
+                    path: literal.clone(),
+                    file: None,
+                    first: false,
+                    interp: false,
+                });
+            }
             continue;
         };
         let Some(id) = FileId::of_file(&file, literal) else {
             continue;
         };
-        if denied(literal, &id) || literal_refused(literal, &file, &grantable) {
+        if denied(literal, &id)
+            || literal_refused(literal, &file, &judge.grantable)
+            || literal_redirected(literal, &file, judge)
+        {
             continue;
         }
         // A file counts as expanded only once a trusted name expanded it: an
@@ -119,21 +177,41 @@ pub(crate) fn open_exec_files(
         let interps = if expanded.contains(&id) {
             Vec::new()
         } else if let Some(found) =
-            literal_interpreters(literal, &mut file, &interp_trusted, &grantable)
+            literal_interpreters(literal, &mut file, &judge.interp_trusted, &judge.grantable)
         {
             expanded.push(id.clone());
             found
         } else {
             Vec::new()
         };
-        admit(literal, file, id, &mut out);
+        emit(literal, file, id, false, &mut out);
         for (interp, f, iid) in interps {
             if !denied(&interp, &iid) {
-                admit(&interp, f, iid, &mut out);
+                emit(&interp, f, iid, true, &mut out);
             }
         }
     }
     out
+}
+
+/// Whether `literal`'s name is one the agent could point elsewhere — it, or
+/// a symlink on its way to the file, sits under a write grant — and the file
+/// it now opens is not one the agent can already read (#2931 review,
+/// Critical). The literal rule carries `ReadFile`, so such a name would turn
+/// a swapped symlink into a read grant on any file the uid can open. An
+/// unknown opened path refuses.
+fn literal_redirected(literal: &Path, f: &File, judge: &ExecJudge<'_>) -> bool {
+    if (judge.interp_trusted)(literal) {
+        return false;
+    }
+    let readable = literal_real_path(literal, f).is_some_and(|r| (judge.readable)(&r));
+    if !readable {
+        tracing::warn!(
+            path = %literal.display(),
+            "exec literal's name is writable by the agent and its file is not otherwise readable; not granted"
+        );
+    }
+    !readable
 }
 
 /// The interpreters `literal`'s open file grants: `None` when
@@ -288,25 +366,21 @@ fn opened_path(_f: &File) -> Option<PathBuf> {
     None
 }
 
-/// The paths [`open_exec_files`] would grant, as `exec_reach` reports them:
-/// every literal as configured (the report predicts the configured reach;
-/// the kernel install re-checks each one) except one `grantable` refuses,
-/// and each interpreter — as written and canonical — in literal order.
-///
-/// Interpreters are decided by the same code as the install
-/// ([`literal_interpreters`]), on one open of each literal as it stands when
-/// the report runs. Three things still differ, and the install is the one enforced:
-/// - `deny` is empty here — this is the reach *before* the `mur` CLI denies,
-///   because `SandboxPolicy::landlock_exec_denies` is computed from it; a
-///   denied file is reported, and the install drops it.
-/// - The report opens the files itself. A file changed between the report
-///   and the seal is judged again by the install, not by this list.
+/// The paths [`open_exec_files`] would grant, as `exec_reach` reports them,
+/// in literal order: read off the same [`walk_exec_files`] judgement under
+/// the same `deny`, so the two cannot drift (#2924). Two documented
+/// differences remain, and the install is the one enforced:
+/// - A grantable literal that does not open is listed as configured (the
+///   report predicts the configured reach); the install skips it.
 /// - Each interpreter is listed as written and as canonicalized; the install
 ///   binds one open file for both names.
+///
+/// The report opens the files itself, so a file changed between the report
+/// and the seal is judged again by the install, not by this list.
 pub(crate) fn report_exec_files(
     literals: &[PathBuf],
-    interp_trusted: impl Fn(&Path) -> bool,
-    grantable: impl Fn(&Path) -> bool,
+    deny: &[PathBuf],
+    judge: &ExecJudge<'_>,
 ) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::new();
     let mut push = |p: PathBuf| {
@@ -314,27 +388,15 @@ pub(crate) fn report_exec_files(
             out.push(p);
         }
     };
-    for literal in literals {
-        // The written path is judged whether or not the literal opens; an
-        // opened one is then judged on that same descriptor throughout.
-        if !grantable(literal) {
-            continue;
-        }
-        let Some(mut file) = open_regular(literal) else {
-            push(literal.clone());
-            continue;
+    for w in walk_exec_files(literals, deny, judge) {
+        let canon = if w.interp {
+            std::fs::canonicalize(&w.path).ok()
+        } else {
+            None
         };
-        if literal_refused(literal, &file, &grantable) {
-            continue;
-        }
-        push(literal.clone());
-        let interps = literal_interpreters(literal, &mut file, &interp_trusted, &grantable);
-        for (interp, _, _) in interps.unwrap_or_default() {
-            let canon = std::fs::canonicalize(&interp).ok();
-            push(interp);
-            if let Some(c) = canon {
-                push(c);
-            }
+        push(w.path);
+        if let Some(c) = canon {
+            push(c);
         }
     }
     out
