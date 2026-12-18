@@ -28,9 +28,10 @@ pub struct TcpTransportConfig {
 /// External systems POST `SharePayload`-shaped JSON to
 /// `http://<bind>:<port>/agents/<slug>/webhook` with an
 /// `X-Mur-Signature: sha256=<hex>` header carrying an HMAC-SHA256
-/// over the raw body. The HMAC secret is stored in the OS keychain
-/// via `SecretRef` (same pattern as Telegram bot tokens in C2);
-/// `hmac_secret_ref` is the `service:account` lookup key.
+/// over the raw body. `hmac_secret_ref` names the HMAC secret: by
+/// default a `service:account` OS keychain item (same pattern as
+/// Telegram bot tokens in C2), or an `env:` / `file:` /
+/// `keychain:` `SecretRef` string (#2927).
 ///
 /// `bind` defaults to `127.0.0.1` so a fresh enable doesn't
 /// inadvertently expose the agent to the local network. Users who
@@ -44,9 +45,12 @@ pub struct WebhookTransportConfig {
     pub bind: String,
     #[serde(default = "default_webhook_port")]
     pub port: u16,
-    /// `service:account` key into the OS keychain. Empty string
-    /// when `enabled = false`; required (and validated) at startup
-    /// when enabled.
+    /// Where the HMAC secret lives: `service:account` (OS keychain,
+    /// what `mur agent webhook enable` writes), or `env:VAR`,
+    /// `file:/path`, `keychain:service/account`. `cmd:` is refused:
+    /// the secret is read before the sandbox seal, where no child may
+    /// be spawned. Empty string when `enabled = false`; required (and
+    /// validated) at startup when enabled.
     #[serde(default)]
     pub hmac_secret_ref: String,
 }
