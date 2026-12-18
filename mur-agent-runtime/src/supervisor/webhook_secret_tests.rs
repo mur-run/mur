@@ -332,21 +332,28 @@ fn a_file_error_never_shows_the_expanded_path() {
     env.set_var(VAR, SENTINEL);
     let dir = tempfile::tempdir().unwrap();
     // Missing file (FileRead) and, on unix, a world-readable one (FileMode).
-    let missing = format!("file:{}/${{{VAR}}}", dir.path().display());
-    let mut refs = vec![missing];
+    // The missing one sits under a directory that is never created, so it
+    // cannot collide with the file the FileMode case writes below.
+    let missing = format!("file:{}/absent/${{{VAR}}}", dir.path().display());
+    let mut refs = vec![(missing, "cannot read the file")];
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let path = dir.path().join(SENTINEL);
         std::fs::write(&path, "k").unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-        refs.push(format!("file:{}/${{{VAR}}}", dir.path().display()));
+        refs.push((
+            format!("file:{}/${{{VAR}}}", dir.path().display()),
+            "the file's mode is not 0600",
+        ));
     }
-    for r in refs {
+    for (r, kind) in refs {
         let p = profile_with(Some(&r));
         let err = resolve_before_seal(&p, TIMEOUT).unwrap_err();
         let chain = format!("{err:#} / {err:?}");
         assert!(!chain.contains(SENTINEL), "{chain}");
         assert!(chain.contains(&format!("${{{VAR}}}")), "{chain}");
+        // Each case must reach the error kind it is named for.
+        assert!(chain.contains(kind), "expected {kind:?}: {chain}");
     }
 }
