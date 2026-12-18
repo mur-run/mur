@@ -15,10 +15,33 @@ use anyhow::{Result, bail};
 use super::loop_run::{checkpoint, run_lock};
 use super::{control, progress, store};
 
-/// How long `pause` waits for the run to reach a safe point. A member turn can
-/// take minutes, but the DAG polls the halt signal every second and cancels
-/// it, so this only has to cover that cancel plus the checkpoint write.
-const PAUSE_WAIT: Duration = Duration::from_secs(120);
+/// How `pause` treats the member turns in flight (#2492).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PauseMode {
+    /// Let every turn in flight finish, then halt: nothing is discarded and
+    /// nothing is repeated on resume. Takes as long as the slowest turn.
+    #[default]
+    Graceful,
+    /// Cancel the turns in flight with `tasks/cancel` and halt at once. They
+    /// re-run from their start on resume; what they already did is not rolled
+    /// back and may be done again.
+    Now,
+}
+
+impl PauseMode {
+    /// How long `pause` waits for the run to reach a safe point. `Now` only
+    /// has to cover the cancel (the DAG polls the halt signal every second)
+    /// plus the checkpoint write. `Graceful` waits out a member turn, which
+    /// can run for many minutes (one took 877 s), so it gets a long bound; a
+    /// timeout leaves the pause requested and says so.
+    pub(crate) fn wait(self) -> Duration {
+        match self {
+            PauseMode::Now => Duration::from_secs(120),
+            PauseMode::Graceful => Duration::from_secs(30 * 60),
+        }
+    }
+}
+
 const PAUSE_POLL: Duration = Duration::from_millis(250);
 
 /// What `pause` found, decided before anything is written.
@@ -114,8 +137,8 @@ pub fn phase(mur_home: &Path, name: &str) -> PausePhase {
 }
 
 /// `mur fleet pause <name>`.
-pub fn cmd_fleet_pause(mur_home: &Path, name: &str) -> Result<()> {
-    let done = pause_fleet(mur_home, name, &mut |line| println!("{line}"))?;
+pub fn cmd_fleet_pause(mur_home: &Path, name: &str, mode: PauseMode) -> Result<()> {
+    let done = pause_fleet(mur_home, name, mode, &mut |line| println!("{line}"))?;
     println!("{done}");
     Ok(())
 }
@@ -124,15 +147,20 @@ pub fn cmd_fleet_pause(mur_home: &Path, name: &str) -> Result<()> {
 /// `progress` receives the interim "pausing…" line; the returned string is
 /// the final operator message. For callers that own the terminal (murmur's
 /// TUI), where a `println!` would tear the screen. Blocks for up to
-/// [`PAUSE_WAIT`], so async callers must run it on a blocking thread.
-pub fn pause_fleet(mur_home: &Path, name: &str, progress: &mut dyn FnMut(&str)) -> Result<String> {
+/// [`PauseMode::wait`], so async callers must run it on a blocking thread.
+pub fn pause_fleet(
+    mur_home: &Path,
+    name: &str,
+    mode: PauseMode,
+    progress: &mut dyn FnMut(&str),
+) -> Result<String> {
     let _ = store::load_fleet(mur_home, name)?;
     match verdict(mur_home, name) {
         Verdict::Refuse(msg) => bail!("{msg}"),
         Verdict::AlreadyPaused => Ok(format!(
             "Fleet '{name}' is already paused. Continue it with `mur fleet resume {name}`."
         )),
-        Verdict::Pause { run_id } => request_pause(mur_home, name, &run_id, progress),
+        Verdict::Pause { run_id } => request_pause(mur_home, name, &run_id, mode, progress),
     }
 }
 
@@ -149,8 +177,9 @@ fn write_pause_sentinel(
     mur_home: &Path,
     name: &str,
     run_id: &str,
+    mode: PauseMode,
 ) -> Result<control::PauseRequest> {
-    write_pause_sentinel_with(mur_home, name, run_id, &mut |tmp, target| {
+    write_pause_sentinel_with(mur_home, name, run_id, mode, &mut |tmp, target| {
         tmp.persist(target).map(|_| ())
     })
 }
@@ -159,9 +188,10 @@ fn write_pause_sentinel_with(
     mur_home: &Path,
     name: &str,
     run_id: &str,
+    mode: PauseMode,
     persist: &mut Persist<'_>,
 ) -> Result<control::PauseRequest> {
-    let (tmp, request) = stage_pause_sentinel(mur_home, name, run_id)?;
+    let (tmp, request) = stage_pause_sentinel(mur_home, name, run_id, mode)?;
     commit_pause_sentinel(mur_home, name, tmp, persist)?;
     Ok(request)
 }
@@ -173,6 +203,7 @@ fn stage_pause_sentinel(
     mur_home: &Path,
     name: &str,
     run_id: &str,
+    mode: PauseMode,
 ) -> Result<(tempfile::NamedTempFile, control::PauseRequest)> {
     let sentinel = control::paused_path(mur_home, name);
     let dir = sentinel
@@ -180,15 +211,20 @@ fn stage_pause_sentinel(
         .ok_or_else(|| anyhow::anyhow!("pause sentinel has no parent dir"))?;
     let request_id = uuid::Uuid::new_v4().to_string();
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    let now = mode == PauseMode::Now;
     write!(
         tmp,
         "run_id: {run_id}\nrequest_id: {request_id}\nrequested_at: {}\n",
         chrono::Utc::now().to_rfc3339()
     )?;
+    if now {
+        writeln!(tmp, "mode: {}", control::PAUSE_NOW_MODE)?;
+    }
     tmp.as_file().sync_all()?;
     let request = control::PauseRequest {
         run_id: run_id.to_string(),
         request_id: Some(request_id),
+        now,
     };
     Ok((tmp, request))
 }
@@ -256,13 +292,22 @@ fn request_pause(
     mur_home: &Path,
     name: &str,
     run_id: &str,
+    mode: PauseMode,
     progress: &mut dyn FnMut(&str),
 ) -> Result<String> {
     checkpoint::clear_pause_refusal(mur_home, name, run_id);
-    let request = write_pause_sentinel(mur_home, name, run_id)?;
-    progress(&format!("Pausing fleet '{name}' (run {run_id})…"));
+    let request = write_pause_sentinel(mur_home, name, run_id, mode)?;
+    progress(&match mode {
+        PauseMode::Now => format!(
+            "Pausing fleet '{name}' (run {run_id}) now: member turns in flight are cancelled and re-run on resume…"
+        ),
+        PauseMode::Graceful => format!(
+            "Pausing fleet '{name}' (run {run_id}): waiting for member turns in flight to finish; `--now` cancels them instead…"
+        ),
+    });
 
-    let deadline = Instant::now() + PAUSE_WAIT;
+    let wait = mode.wait();
+    let deadline = Instant::now() + wait;
     loop {
         match poll(mur_home, name, run_id, &mut || {
             run_lock::is_held(mur_home, name)
@@ -294,7 +339,7 @@ fn request_pause(
             // a second `pause` is idempotent. Say what is true.
             bail!(
                 "fleet '{name}': the run has not reached a safe point after {}s; the pause is still requested — check `mur fleet status {name}`",
-                PAUSE_WAIT.as_secs()
+                wait.as_secs()
             );
         }
         std::thread::sleep(PAUSE_POLL);

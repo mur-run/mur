@@ -25,36 +25,9 @@ pub fn paused_path(mur_home: &Path, name: &str) -> PathBuf {
     store::fleet_dir(mur_home, name).join(PAUSED_FILE)
 }
 
-/// One `pause` request as the sentinel records it. `request_id` is a fresh
-/// nonce per `pause` call, so two requests for the same run are still told
-/// apart; a sentinel written before it existed carries none.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PauseRequest {
-    pub run_id: String,
-    pub request_id: Option<String>,
-}
-
-/// The pause request the sentinel holds, if it exists and parses.
-pub fn pause_request(mur_home: &Path, name: &str) -> Option<PauseRequest> {
-    let text = std::fs::read_to_string(paused_path(mur_home, name)).ok()?;
-    let field = |key: &str| {
-        text.lines()
-            .find_map(|l| l.strip_prefix(key))
-            .map(|v| v.trim().to_string())
-    };
-    let run_id = field("run_id:")
-        // The id becomes a path segment under the fleet's tree.
-        .filter(|v| mur_common::paths::is_single_segment(v))?;
-    Some(PauseRequest {
-        run_id,
-        request_id: field("request_id:"),
-    })
-}
-
-/// The `run_id` the pause sentinel targets, if the sentinel exists and parses.
-pub fn paused_run_id(mur_home: &Path, name: &str) -> Option<String> {
-    pause_request(mur_home, name).map(|r| r.run_id)
-}
+mod request;
+pub(crate) use request::PAUSE_NOW_MODE;
+pub use request::{PauseRequest, pause_request, paused_run_id};
 
 /// Lock file serializing every change to the pause sentinel, beside `.paused`.
 pub(crate) const PAUSED_LOCK_FILE: &str = ".paused.lock";
@@ -127,6 +100,11 @@ pub(crate) fn remove_pause_unconditionally(mur_home: &Path, name: &str) -> Resul
 /// run (a stale one) never pauses this one.
 pub fn is_paused(mur_home: &Path, name: &str, run_id: &str) -> bool {
     paused_run_id(mur_home, name).is_some_and(|id| id == run_id)
+}
+
+/// Does the pause sentinel for `run_id` ask to cancel in-flight turns (`--now`)?
+fn is_paused_now(mur_home: &Path, name: &str, run_id: &str) -> bool {
+    pause_request(mur_home, name).is_some_and(|r| r.now && r.run_id == run_id)
 }
 
 /// Does the fleet carry any pause sentinel, whichever run it names? The daemon
@@ -330,7 +308,13 @@ pub fn halt_signal(
             Some(HaltReason::Cancel)
         } else {
             let other = inner.as_ref().and_then(|i| i()).or_else(|| {
-                (pausable && is_paused(&home, &name, &run_id)).then_some(HaltReason::Pause)
+                (pausable && is_paused(&home, &name, &run_id)).then(|| {
+                    if is_paused_now(&home, &name, &run_id) {
+                        HaltReason::PauseNow
+                    } else {
+                        HaltReason::Pause
+                    }
+                })
             });
             // A cancel outranks a limit or a pause pending at the same poll,
             // but never takes over a halt one of them already decided, even

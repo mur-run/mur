@@ -30,7 +30,8 @@ fn save_dev(home: &Path) {
 fn pause_with_no_running_run_is_refused_and_writes_nothing() {
     let home = tempfile::tempdir().unwrap();
     save_dev(home.path());
-    let err = cmd_fleet_pause(home.path(), "dev").expect_err("nothing to pause");
+    let err =
+        cmd_fleet_pause(home.path(), "dev", PauseMode::Graceful).expect_err("nothing to pause");
     assert_eq!(format!("{err}"), "fleet 'dev' has no running run to pause");
     assert!(!control::paused_path(home.path(), "dev").exists());
 }
@@ -40,7 +41,7 @@ fn pause_on_a_stopped_fleet_is_refused() {
     let home = tempfile::tempdir().unwrap();
     save_dev(home.path());
     control::cmd_fleet_stop(home.path(), "dev").unwrap();
-    let err = cmd_fleet_pause(home.path(), "dev").expect_err("stopped");
+    let err = cmd_fleet_pause(home.path(), "dev", PauseMode::Graceful).expect_err("stopped");
     assert_eq!(
         format!("{err}"),
         "fleet 'dev' is stopped; stop wins over pause"
@@ -150,7 +151,8 @@ fn a_one_shot_run_over_a_crashed_loops_progress_is_not_pausable() {
     unfinished_progress("r1").save(h, "dev");
     let lock = run_lock::acquire_one_shot(h, "dev").unwrap();
     assert!(!pausable(h, "dev"));
-    let err = cmd_fleet_pause(h, "dev").expect_err("a one-shot cannot be paused");
+    let err =
+        cmd_fleet_pause(h, "dev", PauseMode::Graceful).expect_err("a one-shot cannot be paused");
     assert_eq!(
         format!("{err}"),
         "fleet 'dev' is on a one-shot run, which cannot be paused; only a `--loop` run can"
@@ -173,7 +175,7 @@ fn a_one_shot_is_not_pausable_before_its_owner_file_is_written() {
     unfinished_progress("r1").save(h, "dev");
     let lock = run_lock::acquire_one_shot_before_owner_write(h, "dev");
     assert!(!pausable(h, "dev"));
-    cmd_fleet_pause(h, "dev").expect_err("a one-shot cannot be paused");
+    cmd_fleet_pause(h, "dev", PauseMode::Graceful).expect_err("a one-shot cannot be paused");
     assert!(!control::paused_path(h, "dev").exists());
     drop(lock);
 }
@@ -223,7 +225,7 @@ fn a_goal_loop_with_no_jobs_is_pausable_while_it_holds_the_lock() {
 #[test]
 fn pause_unknown_fleet_errors() {
     let home = tempfile::tempdir().unwrap();
-    assert!(cmd_fleet_pause(home.path(), "nope").is_err());
+    assert!(cmd_fleet_pause(home.path(), "nope", PauseMode::Graceful).is_err());
 }
 
 /// Names of leftover temp files in the fleet dir. A directory read error
@@ -337,7 +339,8 @@ fn two_writers_hold_distinct_temp_files_at_the_same_time() {
             let (meet, seen) = (&meet, &seen_together);
             s.spawn(move || {
                 let _seat = meet.seat();
-                let (tmp, _) = stage_pause_sentinel(h, "dev", id).expect("stage");
+                let (tmp, _) =
+                    stage_pause_sentinel(h, "dev", id, PauseMode::Graceful).expect("stage");
                 if !meet.wait(1) {
                     return;
                 }
@@ -453,7 +456,8 @@ fn a_concurrent_reader_never_sees_a_torn_sentinel() {
                     let mut n = 0;
                     while n < 10 || reads.load(SeqCst) == 0 {
                         assert!(Instant::now() < deadline, "reader never read the sentinel");
-                        write_pause_sentinel(h, "dev", id).expect("write must not fail");
+                        write_pause_sentinel(h, "dev", id, PauseMode::Graceful)
+                            .expect("write must not fail");
                         n += 1;
                     }
                 })
@@ -488,12 +492,18 @@ fn a_failed_persist_leaves_the_old_sentinel_and_no_temp_file() {
     save_dev(home.path());
     let target = target_in(home.path());
     std::fs::write(&target, "run_id: old\n").unwrap();
-    let err = write_pause_sentinel_with(home.path(), "dev", "run-new", &mut |tmp, _| {
-        Err(tempfile::PersistError {
-            error: std::io::Error::other("injected"),
-            file: tmp,
-        })
-    })
+    let err = write_pause_sentinel_with(
+        home.path(),
+        "dev",
+        "run-new",
+        PauseMode::Graceful,
+        &mut |tmp, _| {
+            Err(tempfile::PersistError {
+                error: std::io::Error::other("injected"),
+                file: tmp,
+            })
+        },
+    )
     .expect_err("persist failure must surface");
     assert!(format!("{err}").contains("injected"), "{err}");
     assert_eq!(std::fs::read_to_string(&target).unwrap(), "run_id: old\n");
@@ -613,14 +623,14 @@ fn cleanup_removes_only_the_request_it_wrote() {
     let home = tempfile::tempdir().unwrap();
     let h = home.path();
     save_dev(h);
-    let mine = write_pause_sentinel(h, "dev", "r1").unwrap();
+    let mine = write_pause_sentinel(h, "dev", "r1", PauseMode::Graceful).unwrap();
 
-    let other_run = write_pause_sentinel(h, "dev", "r2").unwrap();
+    let other_run = write_pause_sentinel(h, "dev", "r2", PauseMode::Graceful).unwrap();
     assert!(!control::remove_pause_if_unchanged(h, "dev", &mine));
     assert_eq!(control::pause_request(h, "dev"), Some(other_run));
 
     // A second `pause` of the same run is a new request, not this one.
-    let same_run_again = write_pause_sentinel(h, "dev", "r1").unwrap();
+    let same_run_again = write_pause_sentinel(h, "dev", "r1", PauseMode::Graceful).unwrap();
     assert_ne!(same_run_again, mine, "every request gets its own id");
     assert!(!control::remove_pause_if_unchanged(h, "dev", &mine));
     assert_eq!(
@@ -652,12 +662,13 @@ fn writes_and_cleanup_hold_the_sentinel_lock_across_their_critical_spans() {
     assert!(!sentinel_lock_is_held(h), "nothing holds it yet");
 
     let mut probed = false;
-    let mine = write_pause_sentinel_with(h, "dev", "r1", &mut |tmp, target| {
-        assert!(sentinel_lock_is_held(h), "replace must run under the lock");
-        probed = true;
-        tmp.persist(target).map(|_| ())
-    })
-    .unwrap();
+    let mine =
+        write_pause_sentinel_with(h, "dev", "r1", PauseMode::Graceful, &mut |tmp, target| {
+            assert!(sentinel_lock_is_held(h), "replace must run under the lock");
+            probed = true;
+            tmp.persist(target).map(|_| ())
+        })
+        .unwrap();
     assert!(probed, "persist seam ran");
     assert!(!sentinel_lock_is_held(h), "released after the write");
 
@@ -687,7 +698,7 @@ fn a_write_started_inside_cleanups_window_lands_after_it() {
     let home = tempfile::tempdir().unwrap();
     let h = home.path();
     save_dev(h);
-    let mine = write_pause_sentinel(h, "dev", "r1").unwrap();
+    let mine = write_pause_sentinel(h, "dev", "r1", PauseMode::Graceful).unwrap();
     let (staged_tx, staged_rx) = std::sync::mpsc::channel();
     // The only sender moves into the writer, so a writer that panics before
     // it sends closes the channel and `recv` fails instead of hanging.
@@ -697,7 +708,8 @@ fn a_write_started_inside_cleanups_window_lands_after_it() {
         let removed = control::remove_pause_if_unchanged_with(h, "dev", &mine, &mut || {
             let staged_tx = staged_tx.take().expect("hook runs once");
             writer = Some(s.spawn(move || {
-                let (tmp, request) = stage_pause_sentinel(h, "dev", "r2").unwrap();
+                let (tmp, request) =
+                    stage_pause_sentinel(h, "dev", "r2", PauseMode::Graceful).unwrap();
                 staged_tx.send(()).unwrap();
                 commit_pause_sentinel(h, "dev", tmp, &mut |t, p| t.persist(p).map(|_| ())).unwrap();
                 request
@@ -758,7 +770,7 @@ fn a_legacy_sentinel_parses_and_never_matches_a_new_request() {
     let old = legacy("r1");
     assert_eq!(old.request_id, None);
 
-    let newer = write_pause_sentinel(h, "dev", "r1").unwrap();
+    let newer = write_pause_sentinel(h, "dev", "r1", PauseMode::Graceful).unwrap();
     assert!(!control::remove_pause_if_unchanged(h, "dev", &old));
     assert_eq!(control::pause_request(h, "dev"), Some(newer.clone()));
 
@@ -776,7 +788,7 @@ fn unconditional_removal_without_the_lock_removes_nothing() {
     let home = tempfile::tempdir().unwrap();
     let h = home.path();
     save_dev(h);
-    write_pause_sentinel(h, "dev", "r1").unwrap();
+    write_pause_sentinel(h, "dev", "r1", PauseMode::Graceful).unwrap();
     // A directory where the lock file goes: opening it to lock fails.
     let lock = store::fleet_dir(h, "dev").join(control::PAUSED_LOCK_FILE);
     std::fs::remove_file(&lock).unwrap();
@@ -787,4 +799,40 @@ fn unconditional_removal_without_the_lock_removes_nothing() {
         control::paused_path(h, "dev").exists(),
         "kept without the lock"
     );
+}
+
+// ── #2492: `pause` is graceful by default, `--now` cancels ───────────────
+
+#[test]
+fn a_graceful_pause_writes_no_mode_line_and_now_writes_one() {
+    let home = tempfile::TempDir::new().unwrap();
+    let h = home.path();
+    save_dev(h);
+    let graceful = write_pause_sentinel(h, "dev", "r1", PauseMode::Graceful).unwrap();
+    assert!(!graceful.now);
+    assert!(!control::pause_request(h, "dev").unwrap().now);
+
+    let now = write_pause_sentinel(h, "dev", "r1", PauseMode::Now).unwrap();
+    assert!(now.now);
+    let read = control::pause_request(h, "dev").unwrap();
+    assert!(read.now, "the sentinel must carry the --now request");
+    assert_eq!(read.run_id, "r1");
+}
+
+#[test]
+fn a_later_graceful_pause_replaces_a_now_request() {
+    let home = tempfile::TempDir::new().unwrap();
+    let h = home.path();
+    save_dev(h);
+    write_pause_sentinel(h, "dev", "r1", PauseMode::Now).unwrap();
+    write_pause_sentinel(h, "dev", "r1", PauseMode::Graceful).unwrap();
+    assert!(!control::pause_request(h, "dev").unwrap().now);
+}
+
+#[test]
+fn graceful_waits_out_a_long_turn_and_now_stays_short() {
+    // One member turn took 877 s; the old 120 s bound would time out on it.
+    assert!(PauseMode::Graceful.wait() > Duration::from_secs(877));
+    assert!(PauseMode::Now.wait() <= Duration::from_secs(120));
+    assert_eq!(PauseMode::default(), PauseMode::Graceful);
 }

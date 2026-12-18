@@ -41,9 +41,14 @@ pub(crate) fn mur_binary() -> Result<PathBuf, String> {
 /// safe point like the CLI does (up to its own bound), so it runs off the
 /// async workers. Uses the stdout-free core entry: the Hub owns no terminal.
 #[tauri::command]
-pub async fn fleet_pause(name: String) -> Result<String, String> {
+pub async fn fleet_pause(name: String, now: Option<bool>) -> Result<String, String> {
     let home = mur_home_path();
-    tokio::task::spawn_blocking(move || pause::pause_fleet(&home, &name, &mut |_| {}))
+    let mode = if now.unwrap_or(false) {
+        pause::PauseMode::Now
+    } else {
+        pause::PauseMode::Graceful
+    };
+    tokio::task::spawn_blocking(move || pause::pause_fleet(&home, &name, mode, &mut |_| {}))
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())

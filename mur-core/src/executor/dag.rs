@@ -639,6 +639,9 @@ mod on_failure_tests;
 #[path = "dag/pause_halt_tests.rs"]
 mod pause_halt_tests;
 #[cfg(test)]
+#[path = "dag/pause_now_tests.rs"]
+mod pause_now_tests;
+#[cfg(test)]
 #[path = "dag/pause_outcome_tests.rs"]
 mod pause_outcome_tests;
 #[cfg(test)]

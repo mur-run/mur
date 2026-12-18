@@ -467,7 +467,7 @@ pub async fn execute_dag(
                 // A failure that lands after the stop (a cancelled member can
                 // answer with an error before the poll notices) is the stop's
                 // doing: no abort, no retry — the run ends `Stopped`.
-                if stop_requested(opts) {
+                if interrupt_requested(opts) {
                     stopped = true;
                     continue;
                 }
@@ -615,7 +615,7 @@ pub async fn execute_dag(
         // landed too (checked first inside `halt_reason`) wins, and a halt
         // whose signal has since cleared stays the conservative `Stopped`.
         match halt_reason(opts) {
-            Some(HaltReason::Pause) => RunOutcome::Paused,
+            Some(r) if r.is_pause() => RunOutcome::Paused,
             _ => RunOutcome::Stopped,
         }
     } else if overall_exit_code != 0 {
