@@ -347,6 +347,12 @@ fn opaque_uses_ok(seg: &[Word], head: &str, opaque: &HashSet<String>) -> bool {
 ///
 /// A line that binds `IFS` itself (`for IFS in s`) can make any unquoted
 /// value split, so there the head is never resolved.
+///
+/// The name is then read as the bash builtin. That holds because no proved
+/// line can rebind it (`alias`, a function, `enable`, `shopt`, `hash` are
+/// not read-only heads, so `classify_bash` refuses them) and the runner drops
+/// `BASH_ENV`, `ENV` and exported `BASH_FUNC_*` before a proved command runs
+/// (#2908; pinned in `builtin_shadow_tests`).
 fn resolved_heads(head: &Word, vars: &HashMap<String, Vec<String>>) -> Vec<String> {
     if !head.quoted && vars.contains_key("IFS") {
         return vec![head.text.clone()];

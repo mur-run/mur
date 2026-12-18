@@ -591,7 +591,11 @@ pub fn classify_bash(cmd: &str) -> Option<Scope> {
 /// first line: `BASH_ENV`/`ENV` source a file, and `SHELLOPTS`/`BASHOPTS`
 /// can switch on `allexport`, which would export every opaque binding. The
 /// proof cannot see any of that, so a runner drops these from a proved
-/// command's environment together with [`opaque_names`].
+/// command's environment together with [`opaque_names`] — for every proved
+/// command, not only one with an opaque binding: the shape rules read
+/// `test`/`echo`/`printf` as the bash builtins (#2908), and a startup file
+/// could redefine them. Exported `BASH_FUNC_<name>%%` functions go for the
+/// same reason.
 pub const SHELL_STARTUP_ENV: &[&str] = &["BASH_ENV", "ENV", "SHELLOPTS", "BASHOPTS"];
 
 /// Names a proved `cmd` binds to `$(…)` output, which the runner must drop
@@ -603,8 +607,8 @@ pub const SHELL_STARTUP_ENV: &[&str] = &["BASH_ENV", "ENV", "SHELLOPTS", "BASHOP
 /// the environment is what makes the opaque binding a shell-local variable.
 /// Empty when `cmd` is not proved — a human approved that one as written.
 ///
-/// The runner must also drop [`SHELL_STARTUP_ENV`] whenever this is
-/// non-empty.
+/// The runner must also drop [`SHELL_STARTUP_ENV`] whenever [`classify_bash`]
+/// proves `cmd`, empty or not.
 pub fn opaque_names(cmd: &str) -> Vec<String> {
     let names = RefCell::default();
     match classify_inner(cmd, 0, false, &names) {
@@ -785,6 +789,8 @@ fn heredoc_for(word: &str, docs: &[Heredoc]) -> Option<Option<String>> {
 
 #[cfg(test)]
 mod bash_gate;
+#[cfg(test)]
+mod builtin_shadow_tests;
 #[cfg(test)]
 mod printf_tests;
 #[cfg(test)]
