@@ -5,6 +5,7 @@ import type { TranslationKey } from "../../i18n/types";
 
 export type PageId =
   | "home"
+  | "inbox"
   | "chats"
   | "agents"
   | "fleets"
@@ -23,6 +24,7 @@ export interface NavItem {
 
 export const NAV_ITEMS: NavItem[] = [
   { id: "home", labelKey: "nav.home", group: "workspace" },
+  { id: "inbox", labelKey: "nav.inbox", group: "workspace" },
   { id: "chats", labelKey: "nav.chats", group: "workspace" },
   { id: "agents", labelKey: "nav.agents", group: "workspace" },
   { id: "fleets", labelKey: "nav.fleets", group: "workspace" },

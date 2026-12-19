@@ -22,6 +22,8 @@ interface Props {
   onDismiss: (item: InboxItem) => void;
   /** Peek the owning agent's conversation (spec 3(b) §4). */
   onPeekAgent: (name: string) => void;
+  /** Section heading; defaults to "Needs you". */
+  title?: string;
 }
 
 /**
@@ -30,14 +32,14 @@ interface Props {
  * the caller's dismissed-set so this list and the sidebar/Dock badge never
  * drift apart.
  */
-export function NeedsYou({ items, onRefresh, onDismiss, onPeekAgent }: Props) {
+export function NeedsYou({ items, onRefresh, onDismiss, onPeekAgent, title }: Props) {
   const { t } = useT();
 
   if (items.length === 0) return null;
 
   return (
     <section className="home-section home-needs-you">
-      <h2 className="home-section__title">{t("home.needsYou")}</h2>
+      <h2 className="home-section__title">{title ?? t("home.needsYou")}</h2>
       <div className="home-cards">
         {items.map((it) => {
           switch (it.kind) {
@@ -66,6 +68,7 @@ export function NeedsYou({ items, onRefresh, onDismiss, onPeekAgent }: Props) {
                   item={it}
                   raw={it.payload as RawCompanionEvent}
                   onPeekAgent={onPeekAgent}
+                  onAcked={onRefresh}
                 />
               );
             case "upgrade_blocked":
@@ -206,13 +209,29 @@ function CompanionInboxCard({
   item,
   raw,
   onPeekAgent,
+  onAcked,
 }: {
   item: InboxItem;
   raw: RawCompanionEvent;
   onPeekAgent: (name: string) => void;
+  /** Re-pull the inbox once the notice is permanently acknowledged. */
+  onAcked: () => void;
 }) {
   const { t } = useT();
   const agent = item.agent;
+  const [error, setError] = useState<string | null>(null);
+  // A permanent ack (spec §6). On failure the card stays and says why: a
+  // session-local fallback would silently bring the "never leaves" bug back.
+  async function dismiss() {
+    if (!agent) return;
+    setError(null);
+    try {
+      await invoke("companion_ack", { agent, msgId: item.id, signal: "dismiss" });
+      onAcked();
+    } catch (e) {
+      setError(String(e));
+    }
+  }
   return (
     <div className="home-card inbox-msg inbox-msg--unread">
       <div className="inbox-msg-header">
@@ -230,6 +249,14 @@ function CompanionInboxCard({
         </span>
       </div>
       <p className="inbox-body">{item.subtitle}</p>
+      {agent && (
+        <div className="inbox-actions">
+          <button type="button" className="btn btn--sm btn--secondary" onClick={dismiss}>
+            {t("companion.dismiss")}
+          </button>
+        </div>
+      )}
+      {error && <p className="inbox-error">{t("inbox.dismissFailed", { error })}</p>}
     </div>
   );
 }

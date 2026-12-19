@@ -34,6 +34,7 @@ const GEAR = (
 
 const GLYPHS: Record<PageId, ReactNode> = {
   home: <path d="M3 11.5 12 4l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z" />,
+  inbox: <path d="M3 13l3-8h12l3 8v6a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1zm0 0h5l1 3h6l1-3h5" />,
   chats: <path d="M21 12a8 8 0 0 1-8 8H5l2.3-3.1A8 8 0 1 1 21 12Z" />,
   agents: (
     <>
@@ -106,7 +107,7 @@ export function Sidebar({ active, badge, onSelect, collapsed, onSettings, onSear
         <Ico>{GLYPHS[id]}</Ico>
       </span>
       <span className="shell-sidebar-item__label">{t(labelKey)}</span>
-      {id === "home" && badge > 0 && (
+      {id === "inbox" && badge > 0 && (
         <span className="shell-sidebar-item__badge">{badge > 99 ? "99+" : badge}</span>
       )}
     </button>

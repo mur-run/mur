@@ -1,5 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { inboxBadge, mergeInbox, visibleInboxItems, type InboxItem } from "./inbox";
+import {
+  HOME_INBOX_LIMIT,
+  hitlBadge,
+  inboxBadge,
+  mergeInbox,
+  splitHome,
+  visibleInboxItems,
+  type InboxItem,
+} from "./inbox";
 
 function item(kind: InboxItem["kind"], id: string, ts: number, title = id): InboxItem {
   return { kind, id, ts, title, subtitle: "", payload: null };
@@ -80,5 +88,53 @@ describe("visibleInboxItems", () => {
     const visible = visibleInboxItems(items, dismissed);
     expect(inboxBadge(visible)).toBe(visible.length);
     expect(inboxBadge(visible)).toBe(1);
+  });
+});
+
+function many(kind: InboxItem["kind"], n: number): InboxItem[] {
+  return Array.from({ length: n }, (_, i) => item(kind, `${kind}-${i}`, 1000 - i));
+}
+
+describe("splitHome", () => {
+  it("uses 5 as the default limit", () => {
+    expect(HOME_INBOX_LIMIT).toBe(5);
+  });
+
+  it("returns nothing for an empty inbox", () => {
+    expect(splitHome([])).toEqual({ hitl: [], rest: [], overflow: 0 });
+  });
+
+  it("shows exactly 5 non-HITL items with no overflow", () => {
+    const s = splitHome(many("companion", 5));
+    expect(s.rest).toHaveLength(5);
+    expect(s.overflow).toBe(0);
+  });
+
+  it("caps at 5 and reports the overflow for 6", () => {
+    const items = many("companion", 6);
+    const s = splitHome(items);
+    expect(s.rest.map((i) => i.id)).toEqual(items.slice(0, 5).map((i) => i.id));
+    expect(s.overflow).toBe(1);
+  });
+
+  it("never counts HITL gates against the limit", () => {
+    const s = splitHome([...many("hitl", 8), ...many("companion", 6)]);
+    expect(s.hitl).toHaveLength(8);
+    expect(s.rest).toHaveLength(5);
+    expect(s.overflow).toBe(1);
+  });
+
+  it("honours an explicit limit", () => {
+    const s = splitHome(many("install", 4), 2);
+    expect(s.rest).toHaveLength(2);
+    expect(s.overflow).toBe(2);
+  });
+});
+
+describe("hitlBadge", () => {
+  it("counts only HITL items", () => {
+    const items = [...many("hitl", 3), ...many("companion", 4), ...many("install", 2)];
+    expect(hitlBadge(items)).toBe(3);
+    expect(inboxBadge(items)).toBe(9);
   });
 });

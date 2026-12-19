@@ -52,3 +52,37 @@ export function visibleInboxItems(
 ): InboxItem[] {
   return items.filter((it) => !dismissed.has(`${it.kind}:${it.id}`));
 }
+
+/** How many non-HITL items Home shows before "View all" (Hub inbox spec §5). */
+export const HOME_INBOX_LIMIT = 5;
+
+export interface HomeSplit {
+  /** Every HITL gate; never counted against the limit. */
+  hitl: InboxItem[];
+  /** The first `limit` non-HITL items, in input order. */
+  rest: InboxItem[];
+  /** How many non-HITL items did not fit in `rest`. */
+  overflow: number;
+}
+
+/**
+ * Split the visible inbox for Home: all HITL gates on top (a gate blocks
+ * work, so a cap must never hide one), then at most `limit` other items.
+ */
+export function splitHome(
+  items: InboxItem[],
+  limit: number = HOME_INBOX_LIMIT,
+): HomeSplit {
+  const hitl = items.filter((it) => it.kind === "hitl");
+  const others = items.filter((it) => it.kind !== "hitl");
+  return {
+    hitl,
+    rest: others.slice(0, limit),
+    overflow: Math.max(0, others.length - limit),
+  };
+}
+
+/** Dock badge: HITL gates only (spec §7.1). The sidebar keeps `inboxBadge`. */
+export function hitlBadge(items: InboxItem[]): number {
+  return items.filter((it) => it.kind === "hitl").length;
+}

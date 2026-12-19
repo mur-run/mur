@@ -5,6 +5,7 @@ describe("NAV_ITEMS", () => {
   it("is ordered exactly per spec §1", () => {
     expect(NAV_ITEMS.map((i) => i.id)).toEqual([
       "home",
+      "inbox",
       "chats",
       "agents",
       "fleets",
@@ -16,10 +17,10 @@ describe("NAV_ITEMS", () => {
     ]);
   });
 
-  it("splits into workspace (4) and library (5) groups", () => {
+  it("splits into workspace (5) and library (5) groups", () => {
     const workspace = NAV_ITEMS.filter((i) => i.group === "workspace");
     const library = NAV_ITEMS.filter((i) => i.group === "library");
-    expect(workspace).toHaveLength(4);
+    expect(workspace).toHaveLength(5);
     expect(library).toHaveLength(5);
   });
 });
@@ -37,6 +38,7 @@ describe("isPageId", () => {
   it("accepts nav ids and rejects strangers", () => {
     expect(isPageId("agents")).toBe(true);
     expect(isPageId("home")).toBe(true);
+    expect(isPageId("inbox")).toBe(true);
     expect(isPageId("settings")).toBe(true);
     expect(isPageId("nope")).toBe(false);
   });

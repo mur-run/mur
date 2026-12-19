@@ -14,10 +14,11 @@ import { ModelPickerModal } from "./ModelPickerModal";
 import { ModelsPage } from "./library/ModelsPage";
 import { InstallInboxModal } from "./InstallInboxModal";
 import { HomePage } from "./home/HomePage";
+import { InboxPage } from "./home/InboxPage";
 import { useChannels } from "./home/useChannels";
 import { needsYouCounts } from "./home/needsYouCounts";
 import { useInbox } from "./home/useInbox";
-import { inboxBadge, visibleInboxItems } from "./home/inbox";
+import { hitlBadge, inboxBadge, visibleInboxItems } from "./home/inbox";
 import type { InboxItem } from "./home/inbox";
 import { ChatsPage } from "./chats/ChatsPage";
 import { popOutChat } from "./chats/ChatPane";
@@ -73,7 +74,7 @@ type UpdaterEvent =
 
 export function DashboardApp() {
   const { t } = useT();
-  const { agents, runtimeStatuses, selectedAgent, setSelected } = useAgents();
+  const { agents, runtimeStatuses, selectedAgent, setSelected, setDesiredDetailTab } = useAgents();
   // Active shell page. Home is the default mission-control surface.
   const [page, setPage] = useState<PageId>("home");
   // Unified inbox — owned here so the sidebar + Dock badges stay in sync with
@@ -95,6 +96,16 @@ export function DashboardApp() {
       return next;
     });
   }
+  // "Manage schedules": the Agents page on the Schedule tab, for the agent that
+  // owns the first scheduled (companion) notice, else the selected one
+  // (Hub inbox spec §5). Per-agent schedules already live on that tab.
+  const manageSchedules = useCallback(() => {
+    const owner = visibleInbox.find((it) => it.kind === "companion" && it.agent)?.agent;
+    const target = owner ?? selectedAgent ?? agents[0]?.name;
+    if (target) setSelected(target);
+    setDesiredDetailTab("schedule");
+    setPage("agents");
+  }, [visibleInbox, selectedAgent, agents, setSelected, setDesiredDetailTab]);
   const [paletteOpen, setPaletteOpen] = useState(false);
   // Agents → Chat: which agent the Chats page should open on.
   const [chatInitial, setChatInitial] = useState<string | null>(null);
@@ -222,13 +233,16 @@ export function DashboardApp() {
     runtimeStatuses.map((s) => [s.name, s]),
   );
 
-  // Mirror the unified-inbox count to the macOS Dock / taskbar badge.
+  // The sidebar's Inbox badge counts every visible item; the macOS Dock /
+  // taskbar badge counts HITL gates only, because only a gate blocks work
+  // (Hub inbox spec §7.1).
   const badgeCount = inboxBadge(visibleInbox);
+  const dockCount = hitlBadge(visibleInbox);
   useEffect(() => {
     getCurrentWindow()
-      .setBadgeCount(badgeCount > 0 ? badgeCount : undefined)
+      .setBadgeCount(dockCount > 0 ? dockCount : undefined)
       .catch(() => {});
-  }, [badgeCount]);
+  }, [dockCount]);
 
   useEffect(() => {
     const unSelect = listen<string>("select-agent", (e) => {
@@ -586,8 +600,17 @@ export function DashboardApp() {
               onRefresh={refreshInbox}
               onDismiss={dismissInboxItem}
               onNavigate={(id) => setPage(id)}
+              onManageSchedules={manageSchedules}
               onCreateAgent={() => setWizardOpen(true)}
               onPeek={openPeek}
+            />
+          ) : page === "inbox" ? (
+            <InboxPage
+              items={visibleInbox}
+              onRefresh={refreshInbox}
+              onDismiss={dismissInboxItem}
+              onPeekAgent={(name) => openPeek({ kind: "chat", agent: name })}
+              onManageSchedules={manageSchedules}
             />
           ) : page === "chats" ? (
             <ChatsPage
