@@ -21,6 +21,12 @@ use serde::Serialize;
 /// running out (see [`crate::hitl::batch::is_timeout`]).
 pub const BACKGROUND_PARK_MAX: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
+/// How long an attended turn's undecided call waits once the client that
+/// started the turn has disconnected without moving it to the background.
+/// Nobody chose to leave it waiting, so it gets a day to be answered from
+/// `mur agent hitl approve` or the inbox, not a week.
+pub const DISCONNECTED_PARK_MAX: Duration = Duration::from_secs(24 * 60 * 60);
+
 /// One call waiting on a human. Carries the redacted label only — never the
 /// tool input, same rule as the decision log (#1806).
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -64,6 +70,13 @@ struct Inner {
     /// turn can be moved. Only these have a channel to write a reply into;
     /// for any other the client keeps the write. Cleared with the turn.
     with_channel: HashSet<String>,
+    /// Turns moved to the background because their client disconnected →
+    /// the latest instant any undecided call of theirs may still wait. Also
+    /// pulls in a wait that was already parked before the client left.
+    disconnected: HashMap<String, Instant>,
+    /// Test-only override of [`DISCONNECTED_PARK_MAX`].
+    #[cfg(test)]
+    disconnect_park_max: Option<Duration>,
     /// #2770: where a batch parked at the ordinary timeout is announced.
     /// `None` = nowhere (tests, or a runtime started without an agent home).
     alert: Option<super::park_alert::ParkAlert>,
@@ -82,6 +95,16 @@ struct Inner {
 /// operation, never held across an await.
 #[derive(Clone, Default)]
 pub struct Parking(Arc<Mutex<Inner>>);
+
+impl Inner {
+    fn disconnect_park_max(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(d) = self.disconnect_park_max {
+            return d;
+        }
+        DISCONNECTED_PARK_MAX
+    }
+}
 
 impl Parking {
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
@@ -141,6 +164,57 @@ impl Parking {
             g.background.remove(task_id);
         }
         Some(g.with_channel.contains(task_id))
+    }
+
+    /// The client of this attended turn disconnected without moving it to
+    /// the background. Moves it there, the way `turn/background` would, but
+    /// caps every wait of the turn, parked or not yet, at
+    /// [`DISCONNECTED_PARK_MAX`] from now.
+    ///
+    /// A turn the user already moved to the background keeps its own
+    /// deadline: leaving after that was the point. Returns whether it changed
+    /// anything; `false` too for a turn already [settled](Self::settle_reply).
+    pub fn client_gone(&self, task_id: &str) -> bool {
+        let mut g = self.lock();
+        if g.settled.contains(task_id)
+            || g.disconnected.contains_key(task_id)
+            || g.background.contains(task_id)
+        {
+            return false;
+        }
+        let wait = g.disconnect_park_max();
+        let until = Instant::now() + wait;
+        let expires =
+            Utc::now() + chrono::Duration::from_std(wait).unwrap_or(chrono::Duration::MAX);
+        g.disconnected.insert(task_id.to_string(), until);
+        g.background.insert(task_id.to_string());
+        g.reply_owned.insert(task_id.to_string());
+        for c in g.calls.values_mut().filter(|c| c.task_id == task_id) {
+            c.expires_at = c.expires_at.min(expires);
+        }
+        g.background_signal.notify_waiters();
+        true
+    }
+
+    /// Until when a wait of this turn may last at most, once its client
+    /// disconnected. `None` = no cap: the client is there, or the user moved
+    /// the turn to the background themselves.
+    pub fn disconnect_cap(&self, task_id: &str) -> Option<Instant> {
+        self.lock().disconnected.get(task_id).copied()
+    }
+
+    /// How long a call of this turn parked now may wait: what is left of its
+    /// disconnect cap, else [`Self::park_max`].
+    pub fn park_max_for(&self, task_id: &str) -> Duration {
+        match self.disconnect_cap(task_id) {
+            Some(until) => until.saturating_duration_since(Instant::now()),
+            None => self.park_max(),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn set_disconnect_park_max(&self, d: Duration) {
+        self.lock().disconnect_park_max = Some(d);
     }
 
     /// #2712: the turn is ending; decide, once and atomically with
@@ -230,6 +304,7 @@ impl Parking {
         g.reply_owned.remove(task_id);
         g.settled.remove(task_id);
         g.with_channel.remove(task_id);
+        g.disconnected.remove(task_id);
         g.calls.retain(|_, c| c.task_id != task_id);
     }
 
@@ -294,6 +369,47 @@ mod tests {
         p.open_window("t", Duration::from_secs(60));
         p.clamp_window("t", Some(Instant::now()));
         assert_eq!(p.remaining("t"), None);
+    }
+
+    #[test]
+    fn a_gone_client_caps_its_turns_parked_calls_only() {
+        let p = Parking::default();
+        p.set_disconnect_park_max(Duration::from_secs(60));
+        p.park(call("h1", "t1"));
+        let mut far = call("h2", "t2");
+        far.expires_at = Utc::now() + chrono::Duration::days(7);
+        p.park(far);
+        let mut far1 = call("h1", "t1");
+        far1.expires_at = Utc::now() + chrono::Duration::days(7);
+        p.park(far1);
+        assert!(p.client_gone("t1"));
+        assert!(p.is_background("t1") && p.owns_reply("t1"));
+        assert!(p.disconnect_cap("t1").is_some());
+        let soon = Utc::now() + chrono::Duration::seconds(61);
+        let by_id = |id: &str| p.list().into_iter().find(|c| c.hitl_id == id).unwrap();
+        assert!(by_id("h1").expires_at <= soon, "t1 capped");
+        assert!(by_id("h2").expires_at > soon, "t2 untouched");
+        assert!(p.park_max_for("t1") <= Duration::from_secs(60));
+        assert_eq!(p.park_max_for("t2"), BACKGROUND_PARK_MAX);
+        // Once: a second disconnect does not push the cap out.
+        assert!(!p.client_gone("t1"));
+        p.close_window("t1");
+        assert!(p.disconnect_cap("t1").is_none());
+    }
+
+    #[test]
+    fn a_turn_the_user_backgrounded_or_settled_keeps_its_wait() {
+        let p = Parking::default();
+        p.set_background("moved", true);
+        assert!(
+            !p.client_gone("moved"),
+            "leaving after a move was the point"
+        );
+        assert!(p.disconnect_cap("moved").is_none());
+        p.note_channel("done");
+        p.settle_reply("done");
+        assert!(!p.client_gone("done"));
+        assert!(!p.is_background("done"));
     }
 
     #[test]

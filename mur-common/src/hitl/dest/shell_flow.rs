@@ -33,9 +33,11 @@
 //! deny-list, where refusing a name would hide its values:
 //! `for X in push; do git "$X"; done` must still be seen as `git push`. There
 //! an uppercase loop name is expanded like any other, and its binding segment
-//! is kept in the output as well, so the scan only ever sees more words.
-//! Assignments stay lowercase in both modes: binding `IFS=:` would make an
-//! unquoted `$c` unexpandable and lower the line's tier.
+//! is kept in the output as well. That relaxation is the only difference
+//! between the two modes, and it is limited to `for` loop names:
+//! assignments stay lowercase in both, because binding `IFS=:` would make an
+//! unquoted `$c` unexpandable and lower the line's tier. The raise-only
+//! table in `tool_tier/pr0_raises.rs` pins the result (#2936).
 //!
 //! Anything else — an unbound `$X`, an unknown keyword form — is left in
 //! place, where the head check refuses it. This pass can only remove words it
@@ -163,8 +165,9 @@ fn binding(seg: &[Word], names: Names) -> Option<Binding> {
     }
     if head.text == "for" {
         let name = seg.get(1)?;
-        // R2f: lowercase only, like an assignment. `for PATH in /x` changes
-        // which `ls` runs; `for IFS in s` changes how words split.
+        // R2f: lowercase only in the read proof (`Names::Scan` allows
+        // uppercase, see the module docs). `for PATH in /x` changes which
+        // `ls` runs; `for IFS in s` changes how words split.
         if name.quoted || !is_name(&name.text, lowercase_only) || seg.get(2)?.text != "in" {
             return None;
         }
@@ -574,8 +577,8 @@ pub(super) fn expand(
 }
 
 /// [`expand`] for the tier deny-list scan, never for a read proof: an
-/// uppercase name is expanded too, and its binding segment is kept, so the
-/// result holds every word the proof's would plus the values it substitutes.
+/// uppercase `for` loop name is expanded too and its binding segment kept.
+/// Assignments are still lowercase only, as in [`expand`].
 pub(super) fn expand_for_scan(tokens: Vec<Token>) -> Option<Vec<Vec<Word>>> {
     expand_with(tokens, false, Names::Scan).map(|(segs, _)| segs)
 }

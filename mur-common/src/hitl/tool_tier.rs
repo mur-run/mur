@@ -206,19 +206,22 @@ pub fn classify(tool_name: &str, tool_input: Option<&Value>) -> RiskTier {
 ///
 /// R2e: a `bash` line that may open a raw socket is at least
 /// `NetworkEgress`, whatever the parsers proved, a proved read included.
-/// A higher tier keeps its own trigger.
+/// A tier at or above `NetworkEgress` keeps its own trigger.
 pub fn classify_with_trigger(
     tool_name: &str,
     tool_input: Option<&Value>,
 ) -> (RiskTier, Option<String>) {
     let (tier, trigger) = classify_unfloored(tool_name, tool_input);
+    // The floor can only raise to `NetworkEgress`: at or above it, skip the
+    // scan (#2936).
+    if tier >= RiskTier::NetworkEgress {
+        return (tier, trigger);
+    }
     let socket = (tool_name == "bash")
         .then(|| tool_input?.get("command")?.as_str())
         .flatten()
         .and_then(socket_floor::socket_trigger);
-    if let Some(socket) = socket
-        && tier < RiskTier::NetworkEgress
-    {
+    if let Some(socket) = socket {
         return (RiskTier::NetworkEgress, Some(socket.to_string()));
     }
     (tier, trigger)

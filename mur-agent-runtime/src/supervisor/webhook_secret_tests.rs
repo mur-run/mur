@@ -8,10 +8,13 @@ fn profile_with(webhook: Option<&str>) -> Profile {
     let mut yaml: serde_yaml_ng::Value =
         serde_yaml_ng::from_str(include_str!("../../tests/fixtures/profile_stdio.yaml")).unwrap();
     if let Some(secret_ref) = webhook {
-        yaml["transport"]["webhook"] = serde_yaml_ng::from_str(&format!(
-            "{{ enabled: true, bind: \"127.0.0.1\", port: 0, hmac_secret_ref: \"{secret_ref}\" }}"
-        ))
-        .unwrap();
+        // Built as a value, not by splicing text into YAML: a Windows path
+        // (`file:C:\Users\...`) inside a double-quoted scalar parses `\U` as
+        // an escape.
+        let mut webhook: serde_yaml_ng::Value =
+            serde_yaml_ng::from_str("{ enabled: true, bind: \"127.0.0.1\", port: 0 }").unwrap();
+        webhook["hmac_secret_ref"] = serde_yaml_ng::Value::String(secret_ref.to_string());
+        yaml["transport"]["webhook"] = webhook;
     }
     std::fs::write(
         agent_home.join("profile.yaml"),
@@ -80,7 +83,8 @@ fn a_ref_without_a_colon_keeps_its_format_error() {
     let err = resolve_before_seal(&p, TIMEOUT).unwrap_err().to_string();
     assert_eq!(
         err,
-        "transport.webhook.hmac_secret_ref must be `service:account`, got `no-colon`"
+        "transport.webhook.hmac_secret_ref must be `service:account`, `env:VAR`, \
+         `file:/path` or `keychain:service/account`, got `no-colon`"
     );
 }
 
@@ -159,7 +163,200 @@ fn a_reader_that_dies_is_a_failed_read_not_a_timeout() {
     );
 }
 
+fn keychain(service: &str, account: &str) -> SecretRef {
+    SecretRef::Keychain {
+        service: service.into(),
+        account: account.into(),
+    }
+}
+
 #[test]
 fn parse_ref_splits_on_the_first_colon() {
-    assert_eq!(parse_ref("svc:acct:x").unwrap(), ("svc", "acct:x"));
+    assert_eq!(parse_ref("svc:acct:x").unwrap(), keychain("svc", "acct:x"));
+}
+
+/// What `mur agent webhook enable` writes must keep meaning the keychain.
+#[test]
+fn parse_ref_reads_the_cli_written_form_as_the_keychain() {
+    assert_eq!(
+        parse_ref("mur-agent:coach/WEBHOOK_HMAC").unwrap(),
+        keychain("mur-agent", "coach/WEBHOOK_HMAC")
+    );
+}
+
+#[test]
+fn parse_ref_accepts_secret_ref_schemes() {
+    assert_eq!(
+        parse_ref("env:HOOK_KEY").unwrap(),
+        SecretRef::Env("HOOK_KEY".into())
+    );
+    assert_eq!(
+        parse_ref("file:/run/secrets/hook").unwrap(),
+        SecretRef::File("/run/secrets/hook".into())
+    );
+    assert_eq!(
+        parse_ref("keychain:svc/acct").unwrap(),
+        keychain("svc", "acct")
+    );
+}
+
+/// A legacy `service:account` ref whose service is a scheme name now reads
+/// as that scheme; the `keychain:` form is how it keeps meaning the keychain.
+#[test]
+fn a_scheme_named_service_is_reached_through_the_keychain_form() {
+    assert_eq!(
+        parse_ref("env:production").unwrap(),
+        SecretRef::Env("production".into())
+    );
+    assert_eq!(
+        parse_ref("keychain:env/production").unwrap(),
+        keychain("env", "production")
+    );
+    assert_eq!(parse_ref("file:x").unwrap(), SecretRef::File("x".into()));
+    assert_eq!(parse_ref("keychain:file/x").unwrap(), keychain("file", "x"));
+    assert_eq!(
+        parse_ref("keychain:keychain/production").unwrap(),
+        keychain("keychain", "production")
+    );
+    // `cmd:production` is refused outright; the keychain form still reaches it.
+    assert!(parse_ref("cmd:production").is_err());
+    assert_eq!(
+        parse_ref("keychain:cmd/production").unwrap(),
+        keychain("cmd", "production")
+    );
+}
+
+#[test]
+fn parse_ref_keeps_the_secret_ref_syntax_error() {
+    let err = parse_ref("keychain:no-slash").unwrap_err().to_string();
+    assert_eq!(
+        err,
+        "transport.webhook.hmac_secret_ref `keychain:no-slash`: invalid SecretRef syntax: \
+         keychain ref needs service/account: keychain:no-slash"
+    );
+}
+
+/// The read runs on a pre-seal leaf thread that must never spawn a child.
+#[test]
+fn parse_ref_refuses_a_cmd_ref() {
+    let err = parse_ref("cmd:vault read --token=x")
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        err,
+        "transport.webhook.hmac_secret_ref cannot be a `cmd:` ref: the webhook secret is \
+         read before the sandbox seal, where no child process may be spawned"
+    );
+    assert!(!err.contains("token"), "{err}");
+}
+
+/// The real resolver: an `env:` ref reads the variable, with no keychain.
+#[test]
+fn an_env_ref_is_read_without_the_keychain() {
+    use secrecy::ExposeSecret;
+    const VAR: &str = "MUR_TEST_WEBHOOK_SECRET_2927_SET";
+    let mut env = no_keychain();
+    env.set_var(VAR, "from-env");
+    let p = profile_with(Some(&format!("env:{VAR}")));
+    let got = resolve_before_seal(&p, TIMEOUT)
+        .unwrap()
+        .expect("webhook on");
+    assert_eq!(got.expose_secret(), "from-env");
+}
+
+/// An unset variable is not a missing keychain item: `secret-set` would not
+/// fix it, so the error must not name it.
+#[test]
+fn an_unset_env_ref_is_reported_as_itself() {
+    const VAR: &str = "MUR_TEST_WEBHOOK_SECRET_2927_UNSET";
+    let mut env = no_keychain();
+    env.unset_var(VAR);
+    let p = profile_with(Some(&format!("env:{VAR}")));
+    let err = resolve_before_seal(&p, TIMEOUT).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        format!("read webhook HMAC secret env:{VAR}")
+    );
+    assert!(
+        matches!(
+            err.root_cause().downcast_ref::<SecretError>(),
+            Some(SecretError::EnvNotSet(v)) if v == VAR
+        ),
+        "{err:#}"
+    );
+    assert!(!format!("{err:#}").contains("secret-set"), "{err:#}");
+}
+
+/// A set-but-empty variable is a key anyone can sign with: refuse to start,
+/// and never echo a value.
+#[test]
+fn an_empty_env_secret_fails_the_start() {
+    const VAR: &str = "MUR_TEST_WEBHOOK_SECRET_2927_EMPTY";
+    let mut env = no_keychain();
+    env.set_var(VAR, "");
+    let p = profile_with(Some(&format!("env:{VAR}")));
+    let err = resolve_before_seal(&p, TIMEOUT).unwrap_err().to_string();
+    assert!(
+        err.starts_with(&format!(
+            "read webhook HMAC secret env:{VAR}: the secret is empty"
+        )),
+        "{err}"
+    );
+}
+
+/// A blank or newline-only file resolves to "" and must be refused the same way.
+#[test]
+fn a_blank_file_secret_fails_the_start() {
+    let _env = no_keychain();
+    let dir = tempfile::tempdir().unwrap();
+    for (name, body) in [("empty", ""), ("newline", "\n"), ("spaces", "  \n")] {
+        let path = dir.path().join(name);
+        std::fs::write(&path, body).unwrap();
+        // `file:` refuses group/world-readable files before reading them.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let p = profile_with(Some(&format!("file:{}", path.display())));
+        let err = resolve_before_seal(&p, TIMEOUT).unwrap_err().to_string();
+        assert!(err.contains("the secret is empty"), "{name}: {err}");
+    }
+}
+
+/// A `file:` path is shell-expanded before it is read, so an error quoting the
+/// expanded path would leak any variable in it. The whole chain must carry the
+/// ref as written, never the value.
+#[test]
+fn a_file_error_never_shows_the_expanded_path() {
+    const VAR: &str = "MUR_TEST_WEBHOOK_SECRET_2927_LEAK";
+    const SENTINEL: &str = "sentinel-value-must-not-appear";
+    let mut env = no_keychain();
+    env.set_var(VAR, SENTINEL);
+    let dir = tempfile::tempdir().unwrap();
+    // Missing file (FileRead) and, on unix, a world-readable one (FileMode).
+    // The missing one sits under a directory that is never created, so it
+    // cannot collide with the file the FileMode case writes below.
+    let missing = format!("file:{}/absent/${{{VAR}}}", dir.path().display());
+    let mut refs = vec![(missing, "cannot read the file")];
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.path().join(SENTINEL);
+        std::fs::write(&path, "k").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        refs.push((
+            format!("file:{}/${{{VAR}}}", dir.path().display()),
+            "the file's mode is not 0600",
+        ));
+    }
+    for (r, kind) in refs {
+        let p = profile_with(Some(&r));
+        let err = resolve_before_seal(&p, TIMEOUT).unwrap_err();
+        let chain = format!("{err:#} / {err:?}");
+        assert!(!chain.contains(SENTINEL), "{chain}");
+        assert!(chain.contains(&format!("${{{VAR}}}")), "{chain}");
+        // Each case must reach the error kind it is named for.
+        assert!(chain.contains(kind), "expected {kind:?}: {chain}");
+    }
 }
