@@ -132,6 +132,59 @@ pub struct StepState {
     /// was grepping agent stderr in /tmp (fleet develop-rust, 2026-09-09).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Which attempt of the step this entry describes (#2954). Absent on
+    /// records written before it existed, and on a first attempt.
+    #[serde(default, skip_serializing_if = "StepAttempt::is_first")]
+    pub attempt: StepAttempt,
+}
+
+/// Which attempt of a step is current: its rerun generation (`--rerun`, or
+/// a resume re-running a failed step; 0 = the original dispatch), the retry
+/// within that generation, and whether it did not run at all but reused the
+/// recorded result of generation `rerun`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepAttempt {
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub rerun: u32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub retry: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reused: bool,
+}
+
+impl StepAttempt {
+    pub fn new(rerun: u32, retry: u32, reused: bool) -> Self {
+        Self {
+            rerun,
+            retry,
+            reused,
+        }
+    }
+
+    /// The original dispatch's first try — nothing worth recording.
+    pub fn is_first(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// `rerun 1 · retry 2`, `reused (rerun 1)`; `None` for a first attempt.
+    pub fn label(&self) -> Option<String> {
+        if self.reused {
+            return Some(match self.rerun {
+                0 => "reused".to_string(),
+                r => format!("reused (rerun {r})"),
+            });
+        }
+        let parts: Vec<String> = [("rerun", self.rerun), ("retry", self.retry)]
+            .into_iter()
+            .filter(|(_, n)| *n > 0)
+            .map(|(what, n)| format!("{what} {n}"))
+            .collect();
+        (!parts.is_empty()).then(|| parts.join(" · "))
+    }
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 /// Set while a run waits on a human decision. Plan B populates this; Plan A

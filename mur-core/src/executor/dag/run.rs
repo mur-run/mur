@@ -289,6 +289,7 @@ pub async fn execute_dag(
                     kind: StepEventKind::Blocked,
                     usage: TokenUsage::default(),
                     error: Some("depends on a step awaiting approval".into()),
+                    attempt: Default::default(),
                 });
             }
             blocked_ids.insert(sid);
@@ -538,8 +539,13 @@ pub async fn execute_dag(
                                 attempt + 1,
                                 max_retries
                             );
+                            // The composed observer, so the run record sees
+                            // the retry (and which attempt it is), not only
+                            // the attempt it replaces.
+                            let retry_opts = opts.observed_by(composed_on_step.clone());
                             let retry_result =
-                                execute_step(step, opts, indices[ri], attempt + 1, mur_home).await;
+                                execute_step(step, &retry_opts, indices[ri], attempt + 1, mur_home)
+                                    .await;
                             // Each retry is additional real spend (the original
                             // attempt was already counted once at the per-step
                             // accumulation); count every attempt so the budget

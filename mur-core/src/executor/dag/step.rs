@@ -1,4 +1,5 @@
 use super::*;
+use crate::run_status::StepAttempt;
 
 // ── Step execution ──────────────────────────────────────────────────────────
 
@@ -231,6 +232,8 @@ pub(super) async fn execute_step(
     let observer_agent = step.delegate_to.clone();
     // Display-only step lifecycle emit: MUST be cheap and MUST NOT panic
     // (plain Fn, never `?`'d — see `DagExecOptions.on_step` doc).
+    // Which attempt this is; settled once the history is read (#2954).
+    let current = std::sync::Mutex::new(StepAttempt::new(0, attempt, false));
     let emit = |kind: StepEventKind, usage: TokenUsage, error: Option<String>| {
         if let Some(cb) = &opts.on_step {
             cb(StepEvent {
@@ -239,6 +242,7 @@ pub(super) async fn execute_step(
                 kind,
                 usage,
                 error,
+                attempt: get_attempt(&current),
             });
         }
     };
@@ -267,20 +271,8 @@ pub(super) async fn execute_step(
     // #2954: the step's latest recorded result in this run — the resume
     // cursor's only evidence that it is done.
     let latest = step_latest_result(&events, opts, &sid, step);
-    let done = latest.filter(|e| succeeded(e));
-    // A step named in `--rerun`, or one whose latest result failed, runs
-    // again under the next rerun generation, so none of its keys collide
-    // with the attempt it replaces. A retry stays in its dispatch's
-    // generation: the failed attempt it follows is already this run's.
-    let rerun = if attempt > 0 {
-        current_rerun(&events, &opts.run_id, &sid)
-    } else if opts.rerun.contains(&sid)
-        || (opts.rerun.is_empty() && latest.is_some() && done.is_none())
-    {
-        next_rerun(&events, &opts.run_id, &sid)
-    } else {
-        0
-    };
+    let rerun = rerun_generation(&events, opts, &sid, attempt, latest);
+    set_attempt(&current, StepAttempt::new(rerun, attempt, false));
     // Retries reuse (run_id, step_id); without an attempt discriminator a
     // succeeding retry's events collide with the failed attempt's idem keys and
     // are dropped by the dedup-aware writer. attempt 0 of the original
@@ -316,6 +308,8 @@ pub(super) async fn execute_step(
         if let Some(warning) = warning {
             eprintln!("  warning: {warning}");
         }
+        let generation = latest.map_or(0, recorded_rerun);
+        set_attempt(&current, StepAttempt::new(generation, 0, true));
         emit(StepEventKind::Done, TokenUsage::default(), None);
         return skipped_result(output_text);
     }

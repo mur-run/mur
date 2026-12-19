@@ -239,6 +239,38 @@ pub(super) fn current_rerun(events: &[ChannelEvent], run_id: &str, sid: &str) ->
         .map_or(0, |g| u32::try_from(g).unwrap_or(u32::MAX - 1))
 }
 
+/// The rerun generation this dispatch of `sid` runs under. A step named in
+/// `--rerun`, or — on a plain resume — one whose latest result failed, runs
+/// again under the next generation, so none of its keys collide with the
+/// attempt it replaces. A retry stays in its dispatch's generation: the
+/// failed attempt it follows is already this run's. Anything else is 0.
+pub(super) fn rerun_generation(
+    events: &[ChannelEvent],
+    opts: &DagExecOptions<'_>,
+    sid: &str,
+    attempt: u32,
+    latest: Option<&ChannelEvent>,
+) -> u32 {
+    if attempt > 0 {
+        current_rerun(events, &opts.run_id, sid)
+    } else if opts.rerun.contains(sid)
+        || (opts.rerun.is_empty() && latest.is_some_and(|e| !succeeded(e)))
+    {
+        next_rerun(events, &opts.run_id, sid)
+    } else {
+        0
+    }
+}
+
+/// The rerun generation a recorded `ToolResult` belongs to (0 when it
+/// carries none: the original dispatch).
+pub(super) fn recorded_rerun(e: &ChannelEvent) -> u32 {
+    e.payload
+        .get("rerun")
+        .and_then(|v| v.as_u64())
+        .map_or(0, |g| u32::try_from(g).unwrap_or(u32::MAX))
+}
+
 /// The rerun generation a fresh dispatch of `sid` runs under: one past every
 /// generation this run already recorded for it.
 ///
@@ -405,4 +437,20 @@ pub(super) fn skipped_result(output_text: String) -> StepResult {
         cancel_refused: false,
         usage: TokenUsage::default(),
     }
+}
+
+/// Record which attempt later step events report. Poisoning cannot lose it:
+/// the value is `Copy` and written whole.
+pub(super) fn set_attempt(
+    current: &std::sync::Mutex<crate::run_status::StepAttempt>,
+    a: crate::run_status::StepAttempt,
+) {
+    *current.lock().unwrap_or_else(|e| e.into_inner()) = a;
+}
+
+/// The attempt step events currently report.
+pub(super) fn get_attempt(
+    current: &std::sync::Mutex<crate::run_status::StepAttempt>,
+) -> crate::run_status::StepAttempt {
+    *current.lock().unwrap_or_else(|e| e.into_inner())
 }
