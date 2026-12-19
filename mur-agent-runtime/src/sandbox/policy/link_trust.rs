@@ -3,14 +3,24 @@
 //! The exec-literal write check is by path. A second name for the same inode
 //! under `fs_write` is invisible to it, and would let the agent rewrite the
 //! file the allowlisted name still passes as — but only if the agent's uid
-//! can write that inode's contents. A multi-name file it cannot write
-//! (root-owned, not group/other-writable: the Nix store, busybox, git's
-//! libexec, versioned perl/python) is trusted like a single-name one.
+//! can write that inode's contents, now or after a `chmod` it may make. A
+//! multi-name file it cannot write (root-owned, not group/other-writable:
+//! the Nix store, busybox, git's libexec, versioned perl/python) is trusted
+//! like a single-name one.
 //!
-//! "Can write" is the POSIX mode-bit test against the process's effective
-//! uid, gid and supplementary groups, read from the open descriptor. ACLs and
-//! capabilities are not modelled: a file only an ACL makes writable reads as
-//! unwritable. Everything unknown refuses (fail closed).
+//! "Can write" is read from the open descriptor and the process, and every
+//! part of it errs towards yes (#2931 qa review):
+//! - The owner can always write: `chmod` needs no write bit and Landlock
+//!   (ABI ≤ 6) does not restrict it, so a 0555 file the uid owns is one
+//!   `chmod u+w` away from rewritable.
+//! - The superuser, and a process holding `CAP_CHOWN`, `CAP_DAC_OVERRIDE`
+//!   or `CAP_FOWNER`, can write any file.
+//! - Otherwise the POSIX group / other write bit decides — unless the file
+//!   carries an extended ACL, which may grant more than the mode shows.
+//!   Linux reads the ACL xattrs; where they cannot be read (other
+//!   platforms, which only run the reach report) the ACL is unknown.
+//!
+//! Everything unknown refuses (fail closed).
 
 // Only unix reads a descriptor's owner and mode; elsewhere the answer is "unknown".
 #![cfg_attr(not(unix), allow(dead_code))]
@@ -23,6 +33,14 @@ const MODE_WRITE_GROUP: u32 = 0o020;
 const MODE_WRITE_OTHER: u32 = 0o002;
 /// The uid that writes any file regardless of its mode.
 const SUPERUSER: u32 = 0;
+/// Linux capability bits that let a non-root process write, or re-own and
+/// then write, a file it would otherwise not: `CAP_CHOWN` (0),
+/// `CAP_DAC_OVERRIDE` (1), `CAP_FOWNER` (3).
+#[cfg(target_os = "linux")]
+const WRITE_CAPS: u64 = (1 << 0) | (1 << 1) | (1 << 3);
+/// The xattrs Linux stores an extended access ACL under (POSIX and NFSv4).
+#[cfg(target_os = "linux")]
+const ACL_XATTRS: [&std::ffi::CStr; 2] = [c"system.posix_acl_access", c"system.nfs4_acl"];
 
 /// What the test needs from the open file's `fstat`.
 #[derive(Debug, Clone, Copy)]
@@ -31,6 +49,9 @@ pub(super) struct FileStat {
     pub uid: u32,
     pub gid: u32,
     pub mode: u32,
+    /// Whether the file carries an extended ACL; `None` where it cannot be
+    /// read.
+    pub acl: Option<bool>,
 }
 
 /// The identity the sandboxed agent runs as: effective uid and gid plus its
@@ -40,6 +61,9 @@ pub(super) struct Identity {
     pub euid: u32,
     pub egid: u32,
     pub groups: Vec<u32>,
+    /// Holds a capability that overrides file ownership or mode
+    /// ([`WRITE_CAPS`] on Linux).
+    pub privileged: bool,
 }
 
 /// The verdict on a literal's names.
@@ -49,9 +73,10 @@ pub(super) enum LinkVerdict {
     Trusted,
     /// `st_nlink == 0`: unlinked after the open, no name left to judge.
     Unlinked,
-    /// More than one name and the uid can write the contents.
+    /// More than one name and the uid can, or may be able to, write the
+    /// contents.
     WritableHardLink,
-    /// The identity needed to answer could not be read.
+    /// The identity or the file's ACL needed to answer could not be read.
     Unknown,
 }
 
@@ -63,28 +88,35 @@ pub(super) fn link_verdict(st: &FileStat, who: impl FnOnce() -> Option<Identity>
         1 => LinkVerdict::Trusted,
         _ => match who() {
             None => LinkVerdict::Unknown,
-            Some(id) if id.can_write(st) => LinkVerdict::WritableHardLink,
-            Some(_) => LinkVerdict::Trusted,
+            Some(id) => match id.can_write(st) {
+                None => LinkVerdict::Unknown,
+                Some(true) => LinkVerdict::WritableHardLink,
+                Some(false) => LinkVerdict::Trusted,
+            },
         },
     }
 }
 
 impl Identity {
-    /// The POSIX write test: exactly one class applies — owner, else group
-    /// (primary or supplementary), else other — and the superuser passes any
-    /// mode.
-    pub(super) fn can_write(&self, st: &FileStat) -> bool {
-        if self.euid == SUPERUSER {
-            return true;
+    /// Whether this identity can write `st`'s contents, now or after a
+    /// `chmod` it may make; `None` when an ACL it would need is unknown.
+    /// The owner, the superuser and a privileged process always can; else
+    /// the one POSIX class that applies — group (primary or supplementary),
+    /// else other — decides, unless an extended ACL may grant more.
+    pub(super) fn can_write(&self, st: &FileStat) -> Option<bool> {
+        if self.euid == SUPERUSER || self.privileged || st.uid == self.euid {
+            return Some(true);
         }
-        let bit = if st.uid == self.euid {
-            MODE_WRITE_OWNER
-        } else if st.gid == self.egid || self.groups.contains(&st.gid) {
+        let bit = if st.gid == self.egid || self.groups.contains(&st.gid) {
             MODE_WRITE_GROUP
         } else {
             MODE_WRITE_OTHER
         };
-        st.mode & bit != 0
+        if st.mode & bit != 0 {
+            return Some(true);
+        }
+        // An ACL can grant this uid write the mode bits do not show.
+        st.acl
     }
 
     /// The running process's identity; `None` where it cannot be read.
@@ -100,7 +132,12 @@ impl Identity {
         // SAFETY: `groups` holds `count` writable `gid_t`s, the length passed.
         let got = unsafe { libc::getgroups(count, groups.as_mut_ptr()) };
         groups.truncate(usize::try_from(got).ok()?);
-        Some(Self { euid, egid, groups })
+        Some(Self {
+            euid,
+            egid,
+            groups,
+            privileged: privileged()?,
+        })
     }
 
     #[cfg(not(unix))]
@@ -109,8 +146,25 @@ impl Identity {
     }
 }
 
-/// The open file's link count, owner and mode from its descriptor; `None`
-/// where they cannot be read.
+/// Whether the process holds a [`WRITE_CAPS`] capability, from the
+/// effective set in `/proc/self/status`; `None` where it cannot be read.
+#[cfg(target_os = "linux")]
+fn privileged() -> Option<bool> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let hex = status.lines().find_map(|l| l.strip_prefix("CapEff:"))?;
+    let eff = u64::from_str_radix(hex.trim(), 16).ok()?;
+    Some(eff & WRITE_CAPS != 0)
+}
+
+/// Other Unix has no capability set to read; the superuser test covers
+/// its override.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn privileged() -> Option<bool> {
+    Some(false)
+}
+
+/// The open file's link count, owner, mode and ACL from its descriptor;
+/// `None` where the first three cannot be read.
 #[cfg(unix)]
 pub(super) fn file_stat(f: &File) -> Option<FileStat> {
     use std::os::unix::fs::MetadataExt;
@@ -119,7 +173,36 @@ pub(super) fn file_stat(f: &File) -> Option<FileStat> {
         uid: m.uid(),
         gid: m.gid(),
         mode: m.mode(),
+        acl: extended_acl(f),
     })
+}
+
+/// Whether `f` carries an extended access ACL: any of [`ACL_XATTRS`]
+/// present. Absent (`ENODATA`) or unsupported by the filesystem
+/// (`EOPNOTSUPP`) is no ACL; any other failure is unknown.
+#[cfg(target_os = "linux")]
+fn extended_acl(f: &File) -> Option<bool> {
+    use std::os::fd::AsRawFd;
+    for name in ACL_XATTRS {
+        // SAFETY: a zero-size query only returns the value length and never
+        // writes through the null buffer; `name` is NUL-terminated.
+        let n = unsafe { libc::fgetxattr(f.as_raw_fd(), name.as_ptr(), std::ptr::null_mut(), 0) };
+        if n >= 0 {
+            return Some(true);
+        }
+        match std::io::Error::last_os_error().raw_os_error() {
+            Some(libc::ENODATA | libc::EOPNOTSUPP) => {}
+            _ => return None,
+        }
+    }
+    Some(false)
+}
+
+/// Elsewhere the ACL is not read, so it is unknown and a multi-name file
+/// the uid does not own refuses. Only the reach report runs there.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn extended_acl(_f: &File) -> Option<bool> {
+    None
 }
 
 #[cfg(not(unix))]
@@ -142,6 +225,7 @@ mod tests {
             euid: AGENT_UID,
             egid: AGENT_GID,
             groups: vec![SUPP_GID],
+            privileged: false,
         }
     }
 
@@ -151,6 +235,7 @@ mod tests {
             uid,
             gid,
             mode,
+            acl: Some(false),
         }
     }
 
@@ -184,15 +269,47 @@ mod tests {
         assert_eq!(verdict(st(2, ROOT_UID, ROOT_UID, 0o100_757)), w);
     }
 
+    /// #2931 qa review, Critical: the owner can `chmod u+w` any file it owns,
+    /// so no mode makes an owned multi-name file trusted.
+    #[test]
+    fn a_multi_link_file_the_uid_owns_is_refused_at_any_mode() {
+        for mode in [0o100_555, 0o100_500, 0o100_000, 0o100_507] {
+            assert_eq!(
+                verdict(st(2, AGENT_UID, OTHER_GID, mode)),
+                LinkVerdict::WritableHardLink,
+                "{mode:o}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_privileged_identity_can_write_any_multi_link_file() {
+        let cap = Identity {
+            privileged: true,
+            ..agent()
+        };
+        let s = st(2, ROOT_UID, ROOT_UID, 0o100_555);
+        assert_eq!(
+            link_verdict(&s, || Some(cap)),
+            LinkVerdict::WritableHardLink
+        );
+    }
+
+    /// An ACL may grant write the mode bits do not show; an unknown one
+    /// refuses, a known absent one leaves the mode to decide.
+    #[test]
+    fn an_extended_or_unknown_acl_refuses_a_multi_link_file() {
+        let with = |acl| FileStat {
+            acl,
+            ..st(2, ROOT_UID, ROOT_UID, 0o100_755)
+        };
+        assert_eq!(verdict(with(Some(true))), LinkVerdict::WritableHardLink);
+        assert_eq!(verdict(with(None)), LinkVerdict::Unknown);
+        assert_eq!(verdict(with(Some(false))), LinkVerdict::Trusted);
+    }
+
     #[test]
     fn only_the_class_that_applies_counts() {
-        // Owned by the agent with the owner bit clear but other-writable:
-        // POSIX picks the owner class, which denies.
-        assert_eq!(
-            verdict(st(2, AGENT_UID, OTHER_GID, 0o100_507)),
-            LinkVerdict::Trusted
-        );
-        // A group the agent is not in, group-writable only.
         assert_eq!(
             verdict(st(2, ROOT_UID, OTHER_GID, 0o100_770)),
             LinkVerdict::Trusted
@@ -205,6 +322,7 @@ mod tests {
             euid: ROOT_UID,
             egid: ROOT_UID,
             groups: Vec::new(),
+            privileged: false,
         };
         let s = st(2, ROOT_UID, ROOT_UID, 0o100_555);
         assert_eq!(
@@ -243,16 +361,13 @@ mod tests {
     }
 
     /// A real file the test creates is owned by the running uid, so a
-    /// second name for it is refused when owner-writable and trusted once
-    /// the write bit is gone — through the real `fstat` path.
+    /// second name for it is refused at every mode — through the real
+    /// `fstat` path.
     #[cfg(unix)]
     #[test]
-    fn a_real_file_follows_its_own_mode() {
+    fn a_real_owned_file_is_refused_at_any_mode() {
         use std::os::unix::fs::PermissionsExt;
         let me = Identity::current().expect("identity");
-        if me.euid == SUPERUSER {
-            return; // root writes everything; the mode never decides
-        }
         let tmp = tempfile::tempdir().unwrap();
         let a = tmp.path().join("a");
         std::fs::write(&a, b"x").unwrap();
@@ -266,6 +381,6 @@ mod tests {
         );
         std::fs::set_permissions(&a, std::fs::Permissions::from_mode(0o555)).unwrap();
         let s = file_stat(&f).unwrap();
-        assert_eq!(link_verdict(&s, || Some(me)), LinkVerdict::Trusted);
+        assert_eq!(link_verdict(&s, || Some(me)), LinkVerdict::WritableHardLink);
     }
 }

@@ -181,7 +181,17 @@ gated at two layers:
      any file the uid can open into a read grant at the next seal. A
      kernel probe test pins this too. Because that check is by path, a
      literal with more than one hard link (`st_nlink > 1`) also names no
-     interpreter: its other name could sit under `fs_write`.
+     interpreter when the agent's uid could rewrite it through another
+     name: it owns the file (at any mode, since it may `chmod` it), a
+     group/other write bit applies, the file has an extended ACL, or the
+     process holds `CAP_DAC_OVERRIDE`/`CAP_FOWNER`/`CAP_CHOWN`. A
+     multi-name file it cannot write — root-owned system binaries such as
+     the Nix store, busybox or git's libexec — keeps its interpreter.
+     Anything that cannot be read refuses. A literal or interpreter whose
+     name the agent could redirect (it, or a symlink on its path, sits
+     under a write grant) binds only a file the agent can already read
+     through a directory grant; and an allowlisted literal inside a
+     read-protected path is dropped with a warning.
    - **Windows**: the Job Object only caps memory and disables child
      breakaway; there is no exec-path allowlist enforcement at the OS
      layer — `spawn_allowed_paths` is enforced at the B0 hook layer only.

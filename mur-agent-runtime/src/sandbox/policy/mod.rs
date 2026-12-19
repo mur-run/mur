@@ -107,6 +107,19 @@ pub fn expand_entitlement_path(s: &str) -> PathBuf {
 /// access under it was denied without a hint. The link path is kept as well:
 /// Landlock and the tool-level gate compare the name as written. Paths that do
 /// not resolve (a dead deny entry) are left as they are.
+/// [`SandboxPolicy::name_unredirectable`] against `writable`, the write
+/// grants already in every spelling ([`with_resolved_aliases`]).
+fn name_unredirectable_under(p: &Path, writable: &[PathBuf]) -> bool {
+    let Some(walked) = symlink_walk::walk_symlinks(p) else {
+        return false;
+    };
+    let mut forms = vec![p.to_path_buf(), walked.real];
+    forms.extend(walked.crossed);
+    !forms
+        .iter()
+        .any(|f| writable.iter().any(|w| f.starts_with(w)))
+}
+
 pub(crate) fn with_resolved_aliases(paths: Vec<PathBuf>) -> Vec<PathBuf> {
     let mut out = paths.clone();
     for p in &paths {
@@ -324,11 +337,13 @@ impl SandboxPolicy {
     /// with, so the install and the report cannot be handed different ones.
     pub(crate) fn with_exec_judge<R>(&self, f: impl FnOnce(&exec_files::ExecJudge<'_>) -> R) -> R {
         let readable_roots = self.exec_readable_roots();
-        let interp_trusted = |p: &Path| self.literal_interp_trusted(p);
+        // Resolved once per judge, not once per name asked (#2931 qa review).
+        let writable = with_resolved_aliases(self.fs_write.clone());
+        let unredirectable = |p: &Path| name_unredirectable_under(p, &writable);
         let readable = |p: &Path| readable_roots.iter().any(|r| p.starts_with(r));
         let grantable = |p: &Path| self.exec_file_grantable(p);
         f(&exec_files::ExecJudge {
-            interp_trusted: &interp_trusted,
+            unredirectable: &unredirectable,
             readable: &readable,
             grantable: &grantable,
         })
@@ -341,7 +356,7 @@ impl SandboxPolicy {
     /// under one of these is readable to the agent without any literal rule,
     /// so binding a redirectable literal to it adds no read reach (#2931).
     /// `fs_write` is partitioned here because, unlike for
-    /// [`Self::literal_interp_trusted`], a superset would wrongly say yes.
+    /// [`Self::name_unredirectable`], a superset would wrongly say yes.
     fn exec_readable_roots(&self) -> Vec<PathBuf> {
         let (writable, _) = self.launch_chain.partition_grants(&self.fs_write);
         let roots: Vec<PathBuf> = [self.fs_read.clone(), writable, self.exec_grant_dirs()]
@@ -351,9 +366,11 @@ impl SandboxPolicy {
         with_resolved_aliases(roots)
     }
 
-    /// Whether an allowlisted literal may name its ELF interpreter: no write
-    /// grant reaches it, compared on every spelling of both. A literal the
-    /// agent can rewrite would let it choose its `PT_INTERP`, and the
+    /// Whether the agent cannot redirect `p`: no write grant reaches it,
+    /// compared on every spelling of both. Asked of an allowlisted literal
+    /// (may it name its ELF interpreter?) and of any exec file name (may its
+    /// rule bind a file not already readable? — `exec_files::redirected`).
+    /// A literal the agent can rewrite would let it choose its `PT_INTERP`, and the
     /// interpreter rule carries `ReadFile` (#2921). `fs_write` here is the
     /// pre-partition list, a superset of what the kernel installs, so this
     /// can only refuse more.
@@ -362,16 +379,8 @@ impl SandboxPolicy {
     /// work/hop -> /usr/tool` is redirectable through `work/hop`, and
     /// `literal -> work/d/../../usr/tool` through `work/d` (#2931 review).
     /// A path that cannot be walked is not trusted.
-    pub(crate) fn literal_interp_trusted(&self, p: &Path) -> bool {
-        let Some(walked) = symlink_walk::walk_symlinks(p) else {
-            return false;
-        };
-        let writable = with_resolved_aliases(self.fs_write.clone());
-        let mut forms = vec![p.to_path_buf(), walked.real];
-        forms.extend(walked.crossed);
-        !forms
-            .iter()
-            .any(|f| writable.iter().any(|w| f.starts_with(w)))
+    pub(crate) fn name_unredirectable(&self, p: &Path) -> bool {
+        name_unredirectable_under(p, &with_resolved_aliases(self.fs_write.clone()))
     }
 
     /// Whether an exec file rule — an allowlisted literal or the ELF

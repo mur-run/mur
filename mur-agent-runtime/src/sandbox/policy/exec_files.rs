@@ -43,8 +43,11 @@
 //! threat needs write permission on the inode, so a multi-name file the uid
 //! cannot write — root-owned and not group/other-writable, as the Nix
 //! store, busybox, git's libexec and versioned perl/python are — is trusted
-//! like a single-name one (`link_trust`). Unknown owner, mode or identity
-//! refuses, and so does a file with no name left. The literal itself is
+//! like a single-name one (`link_trust`). A file the uid owns counts as
+//! writable at any mode (it may `chmod` it), and so does one with an
+//! extended ACL or under a write-overriding capability (#2931 qa review).
+//! Unknown owner, mode, ACL or identity refuses, and so does a file with no
+//! name left. The literal itself is
 //! granted either way; only its `PT_INTERP` is not read.
 //!
 //! Out of scope, by decision: a second name that already exists when the
@@ -104,8 +107,8 @@ pub(crate) fn open_exec_files(
 /// install and the report cannot be handed different ones.
 pub(crate) struct ExecJudge<'a> {
     /// The agent can neither rewrite this name nor any symlink on its way
-    /// to the file ([`super::SandboxPolicy::literal_interp_trusted`]).
-    pub interp_trusted: &'a dyn Fn(&Path) -> bool,
+    /// to the file ([`super::SandboxPolicy::name_unredirectable`]).
+    pub unredirectable: &'a dyn Fn(&Path) -> bool,
     /// Already readable to the agent through a read, write or exec
     /// directory grant, so a rule on it adds no read reach.
     pub readable: &'a dyn Fn(&Path) -> bool,
@@ -116,7 +119,7 @@ pub(crate) struct ExecJudge<'a> {
 /// One step of [`walk_exec_files`]: a path the report lists, the open file
 /// when there is one, and whether this is the first admission of that file
 /// (the install binds each file once).
-struct Walked {
+struct WalkStep {
     path: PathBuf,
     file: Option<File>,
     first: bool,
@@ -131,17 +134,17 @@ struct Walked {
 /// then its interpreters, under the same deny. A grantable literal that does
 /// not open is emitted without a file: the report lists it as configured,
 /// the install skips it.
-fn walk_exec_files(literals: &[PathBuf], deny: &[PathBuf], judge: &ExecJudge<'_>) -> Vec<Walked> {
+fn walk_exec_files(literals: &[PathBuf], deny: &[PathBuf], judge: &ExecJudge<'_>) -> Vec<WalkStep> {
     let deny_ids: Vec<FileId> = deny.iter().filter_map(|d| FileId::of_path(d)).collect();
-    let mut out: Vec<Walked> = Vec::new();
+    let mut out: Vec<WalkStep> = Vec::new();
     let mut granted: Vec<FileId> = Vec::new();
     let mut expanded: Vec<FileId> = Vec::new();
-    let mut emit = |path: &Path, file: File, id: FileId, interp: bool, out: &mut Vec<Walked>| {
+    let mut emit = |path: &Path, file: File, id: FileId, interp: bool, out: &mut Vec<WalkStep>| {
         let first = !granted.contains(&id);
         if first {
             granted.push(id);
         }
-        out.push(Walked {
+        out.push(WalkStep {
             path: path.to_path_buf(),
             file: Some(file),
             first,
@@ -159,7 +162,7 @@ fn walk_exec_files(literals: &[PathBuf], deny: &[PathBuf], judge: &ExecJudge<'_>
         let Some(mut file) = open_regular(literal) else {
             if (judge.grantable)(literal) {
                 tracing::warn!(path = %literal.display(), "exec literal is not a regular file; not granted");
-                out.push(Walked {
+                out.push(WalkStep {
                     path: literal.clone(),
                     file: None,
                     first: false,
@@ -206,8 +209,14 @@ fn walk_exec_files(literals: &[PathBuf], deny: &[PathBuf], judge: &ExecJudge<'_>
 /// swapped symlink into a read grant on any file the uid can open. An
 /// unknown opened path refuses.
 ///
+/// Only read reach is compared (#2931 qa review): `readable` is the
+/// `ReadFile` directory grants, whatever `Execute` they carry. The rule
+/// also carries `Execute`, so in Strict — where read grants carry none — a
+/// redirected name can still make an already-readable file executable.
+/// That is a known limit, not something this check claims to close.
+///
 /// A name counts as trusted only if the object actually opened is trusted
-/// too, as in [`literal_trusted`]: `interp_trusted` walks path text, so a
+/// too, as in [`literal_trusted`]: `unredirectable` walks path text, so a
 /// link swapped between that walk and the open would otherwise bind a file
 /// the walk never saw (#2931 council review). No link-count test here: a
 /// hard link changes who can rewrite the file, not which file the name
@@ -215,7 +224,7 @@ fn walk_exec_files(literals: &[PathBuf], deny: &[PathBuf], judge: &ExecJudge<'_>
 fn redirected(name: &Path, f: &File, judge: &ExecJudge<'_>) -> bool {
     let real = literal_real_path(name, f);
     let trusted =
-        (judge.interp_trusted)(name) && real.as_deref().is_some_and(|r| (judge.interp_trusted)(r));
+        (judge.unredirectable)(name) && real.as_deref().is_some_and(|r| (judge.unredirectable)(r));
     if trusted {
         return false;
     }
@@ -241,7 +250,7 @@ fn literal_interpreters(
     file: &mut File,
     judge: &ExecJudge<'_>,
 ) -> Option<Vec<(PathBuf, File, FileId)>> {
-    if !literal_trusted(literal, file, &judge.interp_trusted) {
+    if !literal_trusted(literal, file, &judge.unredirectable) {
         return None;
     }
     let mut out = Vec::new();
@@ -297,16 +306,16 @@ fn literal_real_path(literal: &Path, f: &File) -> Option<PathBuf> {
     opened_path(f).or_else(|| std::fs::canonicalize(literal).ok())
 }
 
-/// Whether `literal`'s `PT_INTERP` may name an interpreter: `interp_trusted`
+/// Whether `literal`'s `PT_INTERP` may name an interpreter: `unredirectable`
 /// accepts both the path as written and the path of the object opened, so
 /// neither a symlink in a writable directory nor a swap after the check
 /// passes; and the open file must not be a writable hard link: a second name
 /// under a write grant would rewrite the file the allowlisted name passes
 /// as, and a path test cannot see it — but only if the uid can write the
-/// inode, so a multi-name file it cannot write is trusted
-/// ([`link_verdict`], #2931 review). An unknown opened path, owner, mode,
+/// inode (or own it, or an ACL or capability may let it), so a multi-name
+/// file it cannot write is trusted ([`link_verdict`], #2931 review). An unknown opened path, owner, mode,
 /// identity or link count refuses.
-fn literal_trusted(literal: &Path, f: &File, interp_trusted: &impl Fn(&Path) -> bool) -> bool {
+fn literal_trusted(literal: &Path, f: &File, unredirectable: &impl Fn(&Path) -> bool) -> bool {
     let warn = |why: &str| {
         tracing::warn!(path = %literal.display(), why, "exec literal's ELF interpreter is not granted");
         false
@@ -314,7 +323,7 @@ fn literal_trusted(literal: &Path, f: &File, interp_trusted: &impl Fn(&Path) -> 
     let Some(real) = opened_path(f) else {
         return warn("opened path is unknown");
     };
-    if !interp_trusted(literal) || !interp_trusted(&real) {
+    if !unredirectable(literal) || !unredirectable(&real) {
         return warn("literal is writable by the agent");
     }
     let Some(stat) = file_stat(f) else {
@@ -323,10 +332,10 @@ fn literal_trusted(literal: &Path, f: &File, interp_trusted: &impl Fn(&Path) -> 
     match link_verdict(&stat, Identity::current) {
         LinkVerdict::Trusted => true,
         LinkVerdict::Unlinked => warn("literal has no name left (unlinked after open)"),
-        LinkVerdict::WritableHardLink => {
-            warn("literal has more than one name and the agent's uid can write it (hard link)")
-        }
-        LinkVerdict::Unknown => warn("the agent's identity is unknown"),
+        LinkVerdict::WritableHardLink => warn(
+            "literal has more than one name and the agent's uid owns or can write it (hard link)",
+        ),
+        LinkVerdict::Unknown => warn("the agent's identity or the literal's ACL is unknown"),
     }
 }
 

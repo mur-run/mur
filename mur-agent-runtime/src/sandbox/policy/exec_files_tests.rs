@@ -35,33 +35,33 @@ fn reached(names: &[PathBuf]) -> Vec<PathBuf> {
     v
 }
 
-/// The install with everything readable, so only `interp_trusted` and
+/// The install with everything readable, so only `unredirectable` and
 /// `grantable` decide — the shape these tests were written against.
 fn open_t(
     lits: &[PathBuf],
     deny: &[PathBuf],
-    interp_trusted: impl Fn(&Path) -> bool,
+    unredirectable: impl Fn(&Path) -> bool,
     grantable: impl Fn(&Path) -> bool,
 ) -> Vec<ExecFile> {
-    open_exec_files(lits, deny, &judge(&interp_trusted, &any, &grantable))
+    open_exec_files(lits, deny, &judge(&unredirectable, &any, &grantable))
 }
 
 /// [`open_t`] for the report, under no deny.
 fn report_t(
     lits: &[PathBuf],
-    interp_trusted: impl Fn(&Path) -> bool,
+    unredirectable: impl Fn(&Path) -> bool,
     grantable: impl Fn(&Path) -> bool,
 ) -> Vec<PathBuf> {
-    report_exec_files(lits, &[], &judge(&interp_trusted, &any, &grantable))
+    report_exec_files(lits, &[], &judge(&unredirectable, &any, &grantable))
 }
 
 fn judge<'a>(
-    interp_trusted: &'a dyn Fn(&Path) -> bool,
+    unredirectable: &'a dyn Fn(&Path) -> bool,
     readable: &'a dyn Fn(&Path) -> bool,
     grantable: &'a dyn Fn(&Path) -> bool,
 ) -> ExecJudge<'a> {
     ExecJudge {
-        interp_trusted,
+        unredirectable,
         readable,
         grantable,
     }
@@ -356,25 +356,6 @@ fn a_literal_whose_opened_path_is_unknown_is_refused() {
     assert!(refused_on(&keys.join("tool"), Some(lit), &outside));
 }
 
-/// #2931 review: a path test cannot see a hard link, so a literal with a
-/// second name — which might sit under `fs_write` — names no interpreter.
-/// The literal itself is still granted, by install and report alike; with
-/// the extra name gone its interpreter is granted again.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-#[test]
-fn a_hard_linked_literal_names_no_interpreter() {
-    let (_t, root) = root();
-    let (bin, loader) = elf_with_loader(&root, "tool", "ld.so");
-    let second = root.join("writable-name");
-    std::fs::hard_link(&bin, &second).unwrap();
-    let lits = std::slice::from_ref(&bin);
-    assert_eq!(paths(&open_t(lits, &[], trusted, any)), vec![bin.clone()]);
-    assert_eq!(report_t(lits, trusted, any), vec![bin.clone()]);
-    std::fs::remove_file(&second).unwrap();
-    let got = paths(&open_t(lits, &[], trusted, any));
-    assert_eq!(got, vec![bin.clone(), loader]);
-}
-
 /// #2931 review: a literal that does not open is still judged on its
 /// written path, so the report never lists one inside a protected path.
 #[test]
@@ -519,7 +500,7 @@ fn a_redirectable_interpreter_binds_only_a_file_already_readable() {
     assert_eq!(paths(&granted), vec![bin.clone(), loader.clone()]);
 }
 
-/// #2931 council review: a name `interp_trusted` accepts still binds only a
+/// #2931 council review: a name `unredirectable` accepts still binds only a
 /// file already readable when the object it actually opened is not trusted
 /// — the shape of a link swapped between the path walk and the open. The
 /// stub trusts every path but the secret, so only the fd check can refuse.
@@ -543,40 +524,36 @@ fn a_trusted_name_is_judged_on_the_file_it_opened() {
     assert_eq!(report_exec_files(&lits, &[], &j), paths(&installed));
 }
 
-/// #2931 review: a hard link the uid cannot write cannot be rewritten
-/// through its second name, so the multi-name system binary (Nix store,
-/// busybox) keeps its interpreter. Run as root every mode is writable, so
-/// there is nothing to show.
+/// #2931 qa review, Critical: a hard-linked literal the uid *owns* names no
+/// interpreter even at mode 0555 — the owner may `chmod u+w` it, rewrite its
+/// `PT_INTERP` and `chmod` it back, and Landlock does not restrict `chmod`.
+/// Owner-writable is refused alike, install and report; with the second name
+/// gone the interpreter is granted again. (A multi-name file another uid
+/// owns is covered by `link_trust`'s verdict tests: a test cannot create one
+/// without root.)
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
-fn a_hard_linked_literal_the_uid_cannot_write_keeps_its_interpreter() {
+fn a_hard_linked_literal_the_uid_owns_names_no_interpreter_at_any_mode() {
     use std::os::unix::fs::PermissionsExt;
-    if Identity::current().is_none_or(|i| i.euid == 0) {
-        return;
-    }
     let (_t, root) = root();
     let (bin, loader) = elf_with_loader(&root, "tool", "ld.so");
-    std::fs::hard_link(&bin, root.join("other-name")).unwrap();
-    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let second = root.join("other-name");
+    std::fs::hard_link(&bin, &second).unwrap();
     let lits = std::slice::from_ref(&bin);
-    let want = vec![bin.clone(), loader];
-    assert_eq!(paths(&open_t(lits, &[], trusted, any)), want);
-    assert_eq!(reached(&report_t(lits, trusted, any)), reached(&want));
-}
-
-/// #2931 review: the same shape the uid *can* write still names no
-/// interpreter, install and report alike.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-#[test]
-fn a_hard_linked_literal_the_uid_can_write_names_no_interpreter() {
-    use std::os::unix::fs::PermissionsExt;
-    let (_t, root) = root();
-    let (bin, _loader) = elf_with_loader(&root, "tool", "ld.so");
-    std::fs::hard_link(&bin, root.join("other-name")).unwrap();
-    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let lits = std::slice::from_ref(&bin);
-    assert_eq!(paths(&open_t(lits, &[], trusted, any)), vec![bin.clone()]);
-    assert_eq!(report_t(lits, trusted, any), vec![bin]);
+    for mode in [0o555, 0o755] {
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(mode)).unwrap();
+        assert_eq!(
+            paths(&open_t(lits, &[], trusted, any)),
+            vec![bin.clone()],
+            "{mode:o}"
+        );
+        assert_eq!(report_t(lits, trusted, any), vec![bin.clone()], "{mode:o}");
+    }
+    std::fs::remove_file(&second).unwrap();
+    assert_eq!(
+        paths(&open_t(lits, &[], trusted, any)),
+        vec![bin.clone(), loader]
+    );
 }
 
 /// #2931 review: a literal unlinked after it was opened has no name left to
@@ -604,15 +581,7 @@ fn a_symlink_loop_in_a_literal_path_is_refused_not_followed_forever() {
     let lit = a.join("tool");
     assert!(crate::sandbox::policy::symlink_walk::walk_symlinks(&lit).is_none());
     let policy = crate::sandbox::SandboxPolicy::default();
-    assert!(!policy.literal_interp_trusted(&lit));
+    assert!(!policy.name_unredirectable(&lit));
     let lits = std::slice::from_ref(&lit);
-    assert!(
-        paths(&open_t(
-            lits,
-            &[],
-            |p| policy.literal_interp_trusted(p),
-            any
-        ))
-        .is_empty()
-    );
+    assert!(paths(&open_t(lits, &[], |p| policy.name_unredirectable(p), any)).is_empty());
 }

@@ -246,9 +246,9 @@ fn a_literal_under_a_write_grant_is_not_trusted_for_its_interpreter() {
         fs_write: vec![work.clone()],
         ..SandboxPolicy::default()
     };
-    assert!(!pol.literal_interp_trusted(&work.join("tool")));
-    assert!(!pol.literal_interp_trusted(&root.join("alias")));
-    assert!(pol.literal_interp_trusted(&root.join("sys")));
+    assert!(!pol.name_unredirectable(&work.join("tool")));
+    assert!(!pol.name_unredirectable(&root.join("alias")));
+    assert!(pol.name_unredirectable(&root.join("sys")));
 }
 
 /// #2931 review: a literal outside every write grant that reaches a file
@@ -273,9 +273,9 @@ fn a_literal_through_a_writable_middle_symlink_is_not_trusted() {
         fs_write: vec![work.clone()],
         ..SandboxPolicy::default()
     };
-    assert!(!pol.literal_interp_trusted(&root.join("alias")));
-    assert!(!pol.literal_interp_trusted(&root.join("diralias").join("tool")));
-    assert!(pol.literal_interp_trusted(&sys.join("tool")));
+    assert!(!pol.name_unredirectable(&root.join("alias")));
+    assert!(!pol.name_unredirectable(&root.join("diralias").join("tool")));
+    assert!(pol.name_unredirectable(&sys.join("tool")));
 
     // A `..` in a link target that climbs out through a writable directory:
     // the agent can swap `work/d` for a symlink (or create `work/gone` as
@@ -283,14 +283,14 @@ fn a_literal_through_a_writable_middle_symlink_is_not_trusted() {
     std::fs::create_dir(work.join("d")).unwrap();
     std::os::unix::fs::symlink("work/d/../../sys/tool", root.join("via-dir")).unwrap();
     std::os::unix::fs::symlink("work/gone/../../sys/tool", root.join("via-gone")).unwrap();
-    assert!(!pol.literal_interp_trusted(&root.join("via-dir")));
-    assert!(!pol.literal_interp_trusted(&root.join("via-gone")));
+    assert!(!pol.name_unredirectable(&root.join("via-dir")));
+    assert!(!pol.name_unredirectable(&root.join("via-gone")));
 }
 
 /// #2931 re-review, through the real policy rather than a stub judge: a
 /// trusted literal whose `PT_INTERP` is `work/ld.so` — a name in a write
 /// grant — gets that interpreter only when the file it opens is already
-/// readable. Keeps `literal_interp_trusted` / `exec_readable_roots` and the
+/// readable. Keeps `name_unredirectable` / `exec_readable_roots` and the
 /// `redirected` check from drifting apart. Linux and macOS only, as above.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
@@ -318,7 +318,7 @@ fn a_redirectable_interpreter_is_judged_by_the_real_policy() {
         spawn_allowed_paths: vec![bin.clone()],
         ..SandboxPolicy::default()
     };
-    assert!(pol(vec![]).literal_interp_trusted(&bin));
+    assert!(pol(vec![]).name_unredirectable(&bin));
     let refused = pol(vec![]).exec_grant_files();
     assert!(refused.contains(&bin), "{refused:?}");
     assert!(!refused.contains(&loader), "{refused:?}");
