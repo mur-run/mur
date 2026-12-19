@@ -390,13 +390,23 @@ mod tests {
     /// capability, so a file any of them owns is the uid's own.
     #[test]
     fn a_file_a_saved_or_real_uid_owns_is_refused() {
-        const SAVED_UID: u32 = 4000;
-        let id = Identity {
-            uids: vec![AGENT_UID, AGENT_UID, SAVED_UID],
-            ..agent()
-        };
-        let s = st(2, SAVED_UID, OTHER_GID, 0o100_555);
-        assert_eq!(link_verdict(&s, || Some(id)), LinkVerdict::WritableHardLink);
+        const OWNER_UID: u32 = 4000;
+        // Order is real, effective, saved: the owner in each non-effective slot.
+        for uids in [
+            vec![AGENT_UID, AGENT_UID, OWNER_UID],
+            vec![OWNER_UID, AGENT_UID, AGENT_UID],
+        ] {
+            let id = Identity {
+                uids: uids.clone(),
+                ..agent()
+            };
+            let s = st(2, OWNER_UID, OTHER_GID, 0o100_555);
+            assert_eq!(
+                link_verdict(&s, || Some(id)),
+                LinkVerdict::WritableHardLink,
+                "uids {uids:?}"
+            );
+        }
     }
 
     /// Likewise a reachable gid: group class through a saved gid, and other
