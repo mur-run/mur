@@ -252,9 +252,11 @@ fn remove_if_present(path: &Path) -> Result<bool> {
 /// pending at that same poll): that poll is the one the executor halted on.
 /// Never cleared, so the loop reads one consistent answer after the executor
 /// returns instead of re-reading a file that may be gone by then. A cancel
-/// that lands after a cap or a pause decided never sets it, even once that
-/// halt is lifted: the executor already stopped for the other reason, and the
-/// request is left for the next iteration that claims the job.
+/// that lands after a halt that interrupts the turn decided (a cap, a stop,
+/// `pause --now`) never sets it, even once that halt is lifted: the executor
+/// already stopped for the other reason, and the request is left for the next
+/// iteration that claims the job. A graceful pause does not interrupt the
+/// turn, so it decides nothing and a later cancel still sets it.
 #[derive(Debug, Clone, Default)]
 pub struct CancelLatch(std::sync::Arc<std::sync::atomic::AtomicBool>);
 
@@ -282,10 +284,32 @@ pub struct HaltScope<'a> {
 /// Stop, cancel, a limit and a pause, as one signal a DAG run polls. Precedence,
 /// highest first: Stop, Cancel, the inner signal (a limit), Pause, decided at
 /// the first poll that reports a reason: that is the poll the executor halts
-/// on. After it, Stop still outranks everything, but a Cancel never takes
-/// over a halt a limit or a pause decided. When Cancel decided it, the
-/// latch is set and the signal keeps reporting it even if the sentinel
+/// on. Only a reason that interrupts the turn decides (a graceful pause waits
+/// the turn out, so it does not). After that, Stop still outranks everything,
+/// but a Cancel never takes over a halt a limit or `pause --now` decided.
+/// When Cancel decided it, the latch is set and the signal keeps reporting it even if the sentinel
 /// disappears, so the executor's several polls per outcome cannot disagree.
+/// Test-only: how many times the halt signals built over a home have been
+/// polled, so a test can order its steps on an observed poll, not a sleep.
+#[cfg(test)]
+pub(crate) mod poll_count {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{LazyLock, Mutex};
+
+    static POLLS: LazyLock<Mutex<HashMap<PathBuf, usize>>> = LazyLock::new(Default::default);
+
+    pub(super) fn bump(home: &Path) {
+        let mut m = POLLS.lock().unwrap_or_else(|e| e.into_inner());
+        *m.entry(home.to_path_buf()).or_default() += 1;
+    }
+
+    pub(crate) fn get(home: &Path) -> usize {
+        let m = POLLS.lock().unwrap_or_else(|e| e.into_inner());
+        m.get(home).copied().unwrap_or(0)
+    }
+}
+
 pub fn halt_signal(
     mur_home: &Path,
     name: &str,
@@ -336,6 +360,8 @@ pub fn halt_signal(
         if first.is_none() && fresh.as_ref().is_some_and(HaltReason::interrupts_turn) {
             *first = fresh.clone();
         }
+        #[cfg(test)]
+        poll_count::bump(&home);
         fresh
     });
     (signal, latch)

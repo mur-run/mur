@@ -395,18 +395,24 @@ async fn a_cancel_after_a_graceful_pause_was_seen_still_cancels_the_job() {
     let (_tmp, home, _turns) = fixture_with(
         |n, home| {
             if n == 0 {
-                // No `mode:` line: a graceful pause, written when the turn
-                // starts so the first halt poll reports it.
+                // No `mode:` line: a graceful pause, written once the turn is
+                // in flight. The cancel is ordered on an observed poll, not a
+                // sleep: two polls after the pause landed means at least one
+                // saw the pause on its own, before any cancel existed.
+                let home = home.to_path_buf();
+                let before = control::poll_count::get(&home);
                 std::fs::write(
-                    control::paused_path(home, "dev"),
+                    control::paused_path(&home, "dev"),
                     format!("run_id: {RUN}\nrequested_at: t\n"),
                 )
                 .unwrap();
-                // The cancel lands only after at least two polls have seen
-                // the pause (`STOP_POLL_INTERVAL` is one second).
-                let home = home.to_path_buf();
                 std::thread::spawn(move || {
-                    std::thread::sleep(crate::executor::dag::STOP_POLL_INTERVAL * 5 / 2);
+                    let give_up = std::time::Instant::now() + std::time::Duration::from_secs(15);
+                    while control::poll_count::get(&home) < before + 2
+                        && std::time::Instant::now() < give_up
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
                     cancel_running(&home);
                 });
             }

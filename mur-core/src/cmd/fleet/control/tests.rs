@@ -136,6 +136,36 @@ fn a_cancel_during_a_graceful_pause_still_lands() {
     assert_eq!(sig(), Some(HaltReason::Cancel));
 }
 
+/// A graceful pause decides nothing, so a limit that trips after it is seen
+/// is the halt the executor stops on. A cancel landing after that must not
+/// take the limit's halt over, exactly as when the limit came first.
+#[test]
+fn a_limit_after_a_graceful_pause_decides_and_a_later_cancel_waits() {
+    use crate::executor::dag::HaltReason;
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    save_dev(home);
+    let tripped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = tripped.clone();
+    let limit: crate::executor::dag::HaltSignal = std::sync::Arc::new(move || {
+        flag.load(std::sync::atomic::Ordering::SeqCst)
+            .then(|| HaltReason::Limit("cap".into()))
+    });
+    let scope = HaltScope {
+        inner: Some(limit),
+        ..cancel_scope("r1", "job-1", true)
+    };
+    let (sig, latch) = halt_signal(home, "dev", scope);
+    write_pause(home, "r1");
+    assert_eq!(sig(), Some(HaltReason::Pause));
+    tripped.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(sig(), Some(HaltReason::Limit("cap".into())));
+    request_cancel(home, "dev", "job-1").unwrap();
+    assert_eq!(sig(), Some(HaltReason::Limit("cap".into())));
+    assert!(!latch.is_set(), "the limit decided this halt");
+    assert!(is_cancel_for(home, "dev", "job-1"), "the request is kept");
+}
+
 #[test]
 fn stop_unknown_fleet_errors() {
     let tmp = tempfile::tempdir().unwrap();
