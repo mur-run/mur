@@ -194,8 +194,10 @@ fn a_literal_is_never_a_directory_exec_rule() {
 /// mode, `Any` included — Landlock still handles `Execute` there, so a
 /// custom loader outside the read grants needs this file rule to start.
 // `PT_INTERP` is an absolute Unix path: a Windows temp dir never parses as
-// one, and there is no ELF loader to grant there.
-#[cfg(unix)]
+// one, and there is no ELF loader to grant there. Linux and macOS only:
+// elsewhere `opened_path` is unknown, so the literal is still granted
+// (its canonical path stands in) but its interpreter is refused.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_literal_brings_its_elf_interpreter_outside_strict_too() {
     let tmp = tempfile::tempdir().unwrap();
@@ -226,4 +228,100 @@ fn a_literal_brings_its_elf_interpreter_outside_strict_too() {
             "{mode:?}"
         );
     }
+}
+
+/// #2921: a literal under a write grant — written or through an alias that
+/// resolves there — may not name its interpreter; one outside may.
+#[cfg(unix)]
+#[test]
+fn a_literal_under_a_write_grant_is_not_trusted_for_its_interpreter() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(tmp.path()).unwrap();
+    let work = root.join("work");
+    std::fs::create_dir(&work).unwrap();
+    std::fs::write(work.join("tool"), b"").unwrap();
+    std::os::unix::fs::symlink(work.join("tool"), root.join("alias")).unwrap();
+    std::fs::write(root.join("sys"), b"").unwrap();
+    let pol = SandboxPolicy {
+        fs_write: vec![work.clone()],
+        ..SandboxPolicy::default()
+    };
+    assert!(!pol.name_unredirectable(&work.join("tool")));
+    assert!(!pol.name_unredirectable(&root.join("alias")));
+    assert!(pol.name_unredirectable(&root.join("sys")));
+}
+
+/// #2931 review: a literal outside every write grant that reaches a file
+/// outside them through a symlink *inside* one is still redirectable — the
+/// agent can repoint the middle hop — so neither end being clean trusts it.
+/// The same holds for a symlinked directory on the way.
+#[cfg(unix)]
+#[test]
+fn a_literal_through_a_writable_middle_symlink_is_not_trusted() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(tmp.path()).unwrap();
+    let work = root.join("work");
+    let sys = root.join("sys");
+    std::fs::create_dir(&work).unwrap();
+    std::fs::create_dir(&sys).unwrap();
+    std::fs::write(sys.join("tool"), b"").unwrap();
+    std::os::unix::fs::symlink(sys.join("tool"), work.join("hop")).unwrap();
+    std::os::unix::fs::symlink(work.join("hop"), root.join("alias")).unwrap();
+    std::os::unix::fs::symlink(&sys, work.join("dirhop")).unwrap();
+    std::os::unix::fs::symlink(work.join("dirhop"), root.join("diralias")).unwrap();
+    let pol = SandboxPolicy {
+        fs_write: vec![work.clone()],
+        ..SandboxPolicy::default()
+    };
+    assert!(!pol.name_unredirectable(&root.join("alias")));
+    assert!(!pol.name_unredirectable(&root.join("diralias").join("tool")));
+    assert!(pol.name_unredirectable(&sys.join("tool")));
+
+    // A `..` in a link target that climbs out through a writable directory:
+    // the agent can swap `work/d` for a symlink (or create `work/gone` as
+    // one), so where `../..` lands is theirs to choose (#2931 re-review).
+    std::fs::create_dir(work.join("d")).unwrap();
+    std::os::unix::fs::symlink("work/d/../../sys/tool", root.join("via-dir")).unwrap();
+    std::os::unix::fs::symlink("work/gone/../../sys/tool", root.join("via-gone")).unwrap();
+    assert!(!pol.name_unredirectable(&root.join("via-dir")));
+    assert!(!pol.name_unredirectable(&root.join("via-gone")));
+}
+
+/// #2931 re-review, through the real policy rather than a stub judge: a
+/// trusted literal whose `PT_INTERP` is `work/ld.so` — a name in a write
+/// grant — gets that interpreter only when the file it opens is already
+/// readable. Keeps `name_unredirectable` / `exec_readable_roots` and the
+/// `redirected` check from drifting apart. Linux and macOS only, as above.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_redirectable_interpreter_is_judged_by_the_real_policy() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(tmp.path()).unwrap();
+    let work = root.join("work");
+    let sys = root.join("sys");
+    std::fs::create_dir(&work).unwrap();
+    std::fs::create_dir(&sys).unwrap();
+    let secret = root.join("notes.txt");
+    std::fs::write(&secret, b"private").unwrap();
+    let loader = work.join("ld.so");
+    std::os::unix::fs::symlink(&secret, &loader).unwrap();
+    let bin = sys.join("tool");
+    std::fs::write(
+        &bin,
+        crate::sandbox::policy::elf_interp::test_elf64_with_interp(&loader.to_string_lossy()),
+    )
+    .unwrap();
+    let pol = |fs_read: Vec<PathBuf>| SandboxPolicy {
+        spawn_mode: SpawnMode::Allowlist,
+        fs_read,
+        fs_write: vec![work.clone()],
+        spawn_allowed_paths: vec![bin.clone()],
+        ..SandboxPolicy::default()
+    };
+    assert!(pol(vec![]).name_unredirectable(&bin));
+    let refused = pol(vec![]).exec_grant_files();
+    assert!(refused.contains(&bin), "{refused:?}");
+    assert!(!refused.contains(&loader), "{refused:?}");
+    let granted = pol(vec![root.clone()]).exec_grant_files();
+    assert!(granted.contains(&loader), "{granted:?}");
 }
