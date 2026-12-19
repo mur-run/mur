@@ -405,3 +405,15 @@ fn a_test_operand_with_an_array_index_is_held() {
         assert_eq!(scope(cmd).as_deref(), Some("local:ro"), "cmd: {cmd}");
     }
 }
+
+/// Review finding M3 on #2975: a binding inside a real `case` arm may never
+/// run, so the full classifier must not prove the read after it.
+#[test]
+fn a_binding_inside_a_case_arm_is_not_proved_by_the_classifier() {
+    for cmd in [
+        r#"case x in y) n=1;; esac; echo "${a[n]}""#,
+        r#"case x in (y) n=1;; esac; echo "${a[n]}""#,
+    ] {
+        assert_eq!(scope(cmd), None, "cmd: {cmd}");
+    }
+}

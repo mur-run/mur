@@ -76,16 +76,38 @@ const TEST_HEADS: &[&str] = &["test", "["];
 /// More combinations than this is not a command a reviewer reads; refuse.
 const MAX_EXPANSIONS: usize = 64;
 
-/// Leading keywords that open a block whose body may run zero times.
-const BLOCK_OPENERS: &[&str] = &["if", "while", "until", "for"];
-/// Keywords that close a block opened by [`BLOCK_OPENERS`].
-const BLOCK_CLOSERS: &[&str] = &["done", "fi"];
-/// Heads that open a group whose body may not run: `{ …; }` after `||` /
-/// `&&`, and every `case` arm. Unlike [`BLOCK_OPENERS`] they stay in the
-/// segment, where the head check refuses them (#2974).
-const GROUP_OPENERS: &[&str] = &["{", "case"];
-/// Heads that close a group opened by [`GROUP_OPENERS`].
-const GROUP_CLOSERS: &[&str] = &["}", "esac"];
+/// A block whose body may run zero times, or not at all: a loop, an `if`,
+/// a `{ …; }` group (after `||` / `&&`) or a `case` arm. Each closer only
+/// closes its own kind, so a stray `}` cannot cancel an enclosing `if`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Block {
+    Loop,
+    If,
+    Brace,
+    Case,
+}
+
+/// The block a word opens, as a leading keyword or a segment head.
+fn opens(word: &str) -> Option<Block> {
+    match word {
+        "while" | "until" | "for" => Some(Block::Loop),
+        "if" => Some(Block::If),
+        "{" => Some(Block::Brace),
+        "case" => Some(Block::Case),
+        _ => None,
+    }
+}
+
+/// The block a segment head closes.
+fn closes(word: &str) -> Option<Block> {
+    match word {
+        "done" => Some(Block::Loop),
+        "fi" => Some(Block::If),
+        "}" => Some(Block::Brace),
+        "esac" => Some(Block::Case),
+        _ => None,
+    }
+}
 
 fn is_name(s: &str, lowercase_only: bool) -> bool {
     let mut cs = s.chars();
@@ -446,36 +468,38 @@ fn expand_with(
     // Where each name is first bound by a segment that surely ran, in this
     // shell, before anything later on the line: see `is_int` below.
     let mut sure_at: HashMap<String, usize> = HashMap::new();
-    let mut depth = 0usize;
+    let mut blocks: Vec<Block> = Vec::new();
     let mut body: Vec<(usize, Vec<Word>)> = Vec::new();
     for (idx, seg) in segs.iter().enumerate() {
         let s = strip_keywords(seg);
         let keywords = &seg[..seg.len() - s.len()];
-        let head = s.first().filter(|w| !w.quoted).map(|w| w.text.as_str());
-        let opens_group = head.is_some_and(|h| GROUP_OPENERS.contains(&h));
-        let top = depth == 0 && keywords.is_empty() && !opens_group && sure_seps[idx];
-        depth += keywords
+        // `{ {` and `{ case` open several groups in one segment: count each.
+        let groups: Vec<Block> = s
             .iter()
-            .filter(|w| BLOCK_OPENERS.contains(&w.text.as_str()))
-            .count();
+            .map_while(|w| (!w.quoted).then(|| opens(&w.text)).flatten())
+            .take_while(|b| matches!(b, Block::Brace | Block::Case))
+            .collect();
+        let top = blocks.is_empty() && keywords.is_empty() && groups.is_empty() && sure_seps[idx];
+        blocks.extend(keywords.iter().filter_map(|w| opens(&w.text)));
         if s.is_empty() {
             continue;
         }
-        if opens_group {
-            depth += 1;
-        }
-        if head.is_some_and(|h| GROUP_CLOSERS.contains(&h)) {
-            depth = depth.saturating_sub(1);
-        }
+        blocks.extend(groups);
         if s[0].text == "for" && !s[0].quoted {
-            depth += 1;
+            blocks.push(Block::Loop);
+        }
+        if !s[0].quoted
+            && let Some(kind) = closes(&s[0].text)
+        {
+            // A closer with nothing of its kind open is not a shape this
+            // pass models: refuse rather than guess which block it ends.
+            if blocks.pop() != Some(kind) {
+                return None;
+            }
         }
         if STANDALONE_KEYWORDS.contains(&s[0].text.as_str()) && !s[0].quoted {
             if s.len() > 1 {
                 return None; // `done <file`, `fi x` — not a shape this pass models
-            }
-            if BLOCK_CLOSERS.contains(&s[0].text.as_str()) {
-                depth = depth.saturating_sub(1);
             }
             continue;
         }
