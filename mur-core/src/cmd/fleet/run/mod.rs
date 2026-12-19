@@ -182,15 +182,31 @@ pub(crate) async fn gate_members(
     Ok(block_message(&results, &fleet.channel_id))
 }
 
-pub async fn cmd_fleet_run(
-    mur_home: &Path,
-    name: &str,
-    job_arg: Option<String>,
-    force_worktree: bool,
-    run_id: Option<String>,
-    cwd: RunCwd,
-    rerun: Option<RerunRequest>,
-) -> Result<()> {
+/// What one `mur fleet run` was asked to do, beyond which fleet. Every field
+/// defaults to "not asked": no job text, no forced worktree, a fresh run id,
+/// this process's cwd, no rerun.
+#[derive(Debug, Clone, Default)]
+pub struct FleetRunOptions {
+    /// Job text to queue and run; `None` claims the next queued job or the goal.
+    pub job: Option<String>,
+    /// Run members in parallel worktrees even when the fleet does not ask to.
+    pub force_worktree: bool,
+    /// Run id to record under; with `rerun`, the recorded run to re-run.
+    pub run_id: Option<String>,
+    /// Project the run works in.
+    pub cwd: RunCwd,
+    /// Steps of a recorded run to dispatch again (#2954).
+    pub rerun: Option<RerunRequest>,
+}
+
+pub async fn cmd_fleet_run(mur_home: &Path, name: &str, opts: FleetRunOptions) -> Result<()> {
+    let FleetRunOptions {
+        job: job_arg,
+        force_worktree,
+        run_id,
+        cwd,
+        rerun,
+    } = opts;
     let fleet = super::step_refs_warn::load_fleet_for_run(mur_home, name)?;
     // #2954: resolved before anything is queued or locked, so a bad step name
     // or an unknown run costs nothing.
