@@ -289,6 +289,7 @@ pub async fn execute_dag(
                     kind: StepEventKind::Blocked,
                     usage: TokenUsage::default(),
                     error: Some("depends on a step awaiting approval".into()),
+                    attempt: Default::default(),
                 });
             }
             blocked_ids.insert(sid);
@@ -317,6 +318,7 @@ pub async fn execute_dag(
         let opt_on_step = composed_on_step.clone();
         let opt_stop = opts.stop.clone();
         let opt_halt = opts.halt.clone();
+        let opt_rerun = opts.rerun.clone();
         let mut handles = Vec::new();
         for &i in &indices {
             // Mutating the graph node (not the local clone) keeps retries
@@ -339,6 +341,7 @@ pub async fn execute_dag(
             let on_step = opt_on_step.clone();
             let stop = opt_stop.clone();
             let halt = opt_halt.clone();
+            let rerun = opt_rerun.clone();
             let hitl_tiers = opt_hitl_tiers.clone();
             let sem = sem.clone();
             let mh = mur_home.to_path_buf();
@@ -374,17 +377,26 @@ pub async fn execute_dag(
                     on_step,
                     stop,
                     halt,
+                    rerun,
                 };
-                execute_step(&step, &opts_clone, i, 0, &mh).await
+                let mut tried = StepTry::default();
+                let result = execute_step(&step, &opts_clone, i, &mut tried, &mh).await;
+                (result, tried.rerun)
             }));
         }
 
         let mut results = Vec::with_capacity(indices.len());
+        // The rerun generation each dispatch settled, for its retries.
+        let mut generations = Vec::with_capacity(indices.len());
         for h in handles {
             match h.await {
-                Ok(r) => results.push(r),
+                Ok((r, generation)) => {
+                    results.push(r);
+                    generations.push(generation);
+                }
                 Err(e) => {
                     eprintln!("  ⚠ Task join error: {}", e);
+                    generations.push(None);
                     results.push(StepResult {
                         exit_code: 1,
                         output_text: format!("task join error: {e}"),
@@ -535,8 +547,21 @@ pub async fn execute_dag(
                                 attempt + 1,
                                 max_retries
                             );
-                            let retry_result =
-                                execute_step(step, opts, indices[ri], attempt + 1, mur_home).await;
+                            // The composed observer, so the run record sees
+                            // the retry (and which attempt it is), not only
+                            // the attempt it replaces.
+                            let retry_opts = opts.observed_by(composed_on_step.clone());
+                            let retry_result = execute_step(
+                                step,
+                                &retry_opts,
+                                indices[ri],
+                                &mut StepTry {
+                                    retry: attempt + 1,
+                                    rerun: generations[ri],
+                                },
+                                mur_home,
+                            )
+                            .await;
                             // Each retry is additional real spend (the original
                             // attempt was already counted once at the per-step
                             // accumulation); count every attempt so the budget

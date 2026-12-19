@@ -134,6 +134,7 @@ fn to_run_state(r: FleetDispatchRecord, log: &Path) -> RunState {
             started_at: Some(r.decided_at),
             ended_at: state.is_terminal().then_some(r.decided_at),
             error,
+            attempt: Default::default(),
         }],
         blocked_on: None,
         binary_version: env!("CARGO_PKG_VERSION").to_string(),

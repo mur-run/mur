@@ -63,6 +63,7 @@ async fn a_one_shot_run_that_cannot_sign_leaves_no_trace() {
         false,
         None,
         RunCwd::default(),
+        None,
     )
     .await;
     std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -95,6 +96,7 @@ async fn a_one_shot_run_is_refused_while_another_run_is_live() {
         false,
         None,
         RunCwd::default(),
+        None,
     )
     .await
     .expect_err("a second live run must be refused");

@@ -375,6 +375,7 @@ pub async fn fleet_run(name: String, worktree: bool, app: tauri::AppHandle) -> R
                 worktree,
                 None,
                 run::RunCwd::default(),
+                None,
             ))
             .is_ok();
         let _ = app.emit(

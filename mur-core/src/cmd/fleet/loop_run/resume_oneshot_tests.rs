@@ -15,6 +15,7 @@ async fn a_one_shot_run_over_a_paused_run_is_refused_and_leaves_it_resumable() {
         false,
         None,
         RunCwd::default(),
+        None,
     )
     .await
     .expect_err("a one-shot must not start over a paused run");
