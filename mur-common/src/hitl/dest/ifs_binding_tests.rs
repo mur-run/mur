@@ -47,7 +47,64 @@ const UNTRACKED_IFS_FORMS: &[&str] = &[
     r#"[ -v "a[IFS=1]" ]"#,
     "n=IFS=1; test -v 'a[n]'",
     "k='a[IFS=1]'; test -v \"$k\"",
+    // The name spelled through quote removal or computed at run time: a
+    // literal `IFS` match cannot see these, so they must be refused for
+    // the builtin itself (see `NAME_WRITING_FORMS`).
+    r#"declare I\FS=s"#,
+    r#"declare "I"FS=s"#,
+    r#"declare 'IFS'=s"#,
+    r#"declare I''FS=s"#,
+    r#"declare "IFS=s""#,
+    r#"local "IFS=s""#,
+    r#"printf -v I\FS s"#,
+    r#"read -r I\FS <<< s"#,
+    r#"mapfile "IFS" < f"#,
+    r#"let 'IF''S=1'"#,
+    r#"eval 'I''FS=s'"#,
+    r#"unset I\FS"#,
+    r#"n=I; printf -v "${n}FS" s"#,
+    r#"n=IFS; read "$n" <<< s"#,
+    r#"n=IFS; read $n <<< s"#,
+    r#"n=IFS; declare "$n=s""#,
+    r#"n=IFS; unset "$n""#,
+    "n=IFS; declare -n r=$n; r=s",
+    r#"n=IFS; printf -v "$n" s"#,
+    r#"n=IFS; eval "$n=s""#,
 ];
+
+/// Builtins that write a variable *named by an operand*, each with a name
+/// that is not `IFS`. They are refused whatever the name is, and that is
+/// what keeps the spelled and computed forms above out: no literal `IFS`
+/// ever has to be matched. Relaxing any of these to let a harmless name
+/// through means the name check must first see through quote removal and
+/// refuse any name it cannot resolve; this test fails to force that.
+const NAME_WRITING_FORMS: &[&str] = &[
+    "declare Q=s",
+    r#"declare "Q=s""#,
+    "typeset Q=s",
+    "local Q=s",
+    "declare -n r=Q; r=s",
+    "printf -v Q s",
+    "read -r Q <<< s",
+    "mapfile Q < f",
+    "readarray Q < f",
+    "let Q=1",
+    "eval Q=s",
+    "unset Q",
+    r#"n=Q; read "$n" <<< s"#,
+    r#"n=Q; printf -v "$n" s"#,
+];
+
+#[test]
+fn name_writing_builtins_are_held_whatever_the_name() {
+    for form in NAME_WRITING_FORMS {
+        let head = format!(r#"x=$(cat f); {form}; t=test; $t -n "$x""#);
+        let op = format!("{form}; v=as; ls $v");
+        for cmd in [head, op] {
+            assert_eq!(scope(&cmd), None, "cmd: {cmd}");
+        }
+    }
+}
 
 /// Controls: the same lines without the `IFS` form are reads, so a `None`
 /// below is the form's doing and not a shape refused for another reason.
@@ -123,6 +180,17 @@ fn the_portable_forms_really_rebind_ifs_in_bash() {
         r#"IFS=; : "${IFS:=s}""#,
         r#"unset IFS; : "${IFS=s}""#,
         r#"IFS=; echo "${IFS:=s}" >/dev/null"#,
+        r#"declare I\FS=s"#,
+        r#"declare "I"FS=s"#,
+        r#"declare I''FS=s"#,
+        r#"declare "IFS=s""#,
+        r#"printf -v I\FS s"#,
+        r#"read -r I\FS <<< s"#,
+        r#"eval 'I''FS=s'"#,
+        r#"n=I; printf -v "${n}FS" s"#,
+        r#"n=IFS; read "$n" <<< s"#,
+        r#"n=IFS; declare "$n=s""#,
+        r#"n=IFS; eval "$n=s""#,
     ] {
         let script = format!(r#"{form}; printf '<%s>' "$IFS""#);
         let out = Command::new("bash")
