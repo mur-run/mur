@@ -11,7 +11,8 @@
 //! hangup: such a client still reads its reply. Plain readability or `POLLHUP`
 //! cannot tell the two apart (macOS raises `POLLHUP` for a half-close too);
 //! write-side closure can: kqueue sets `EV_EOF` on the write filter and epoll
-//! raises `EPOLLHUP` only once both directions are shut, which tokio reports
+//! raises `EPOLLHUP` only once the peer has fully closed (a half-close yields
+//! just `EPOLLRDHUP`), which tokio reports
 //! as [`Ready::WRITE_CLOSED`](tokio::io::Ready::WRITE_CLOSED).
 
 use std::os::fd::OwnedFd;

@@ -12,6 +12,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::UnixListener;
 use tokio::sync::mpsc;
 use tokio_util::codec::{FramedRead, LinesCodec};
+use tokio_util::task::AbortOnDropHandle;
 
 /// Maximum bytes accepted for a single JSON-RPC line. `LinesCodec` enforces
 /// this at read time — the internal buffer never exceeds this limit, giving
@@ -160,7 +161,10 @@ pub async fn serve_unix_listener(
             let (read, write) = stream.into_split();
             let write = std::sync::Arc::new(tokio::sync::Mutex::new(write));
             let w_notif = write.clone();
-            let notif_task = tokio::spawn(async move {
+            // Every task spawned for this connection is aborted when the
+            // connection task ends, however it ends (early return, panic):
+            // none of them, nor the watcher's duplicate fd, outlives it.
+            let _notif_task = AbortOnDropHandle::new(tokio::spawn(async move {
                 while let Ok(n) = bcast_rx.recv().await {
                     let line = format!("{n}\n");
                     let mut w = w_notif.lock().await;
@@ -169,7 +173,7 @@ pub async fn serve_unix_listener(
                     }
                     let _ = w.flush().await;
                 }
-            });
+            }));
 
             // Per-connection sink for request-scoped notifications. Handlers
             // receive this via `RequestContext` and stream `message/delta` /
@@ -177,7 +181,7 @@ pub async fn serve_unix_listener(
             let (conn_notif_tx, mut conn_notif_rx) =
                 tokio::sync::mpsc::channel::<Value>(NOTIFY_CHANNEL_CAP);
             let w_req = write.clone();
-            let req_notif_task = tokio::spawn(async move {
+            let mut req_notif_task = AbortOnDropHandle::new(tokio::spawn(async move {
                 while let Some(n) = conn_notif_rx.recv().await {
                     let line = format!("{n}\n");
                     let mut w = w_req.lock().await;
@@ -186,16 +190,16 @@ pub async fn serve_unix_listener(
                     }
                     let _ = w.flush().await;
                 }
-            });
+            }));
             // A peer that hangs up while a request is being served is not seen
             // by the read loop (it is inside `dispatch`). Closing the frame
             // queue on hangup is what tells a running turn its client is gone
             // (`hitl::client_gone`), even when the turn writes nothing.
             let gone = req_notif_task.abort_handle();
-            let hangup_task = tokio::spawn(async move {
+            let _hangup_task = AbortOnDropHandle::new(tokio::spawn(async move {
                 super::hangup::hung_up(hangup_fd).await;
                 gone.abort();
-            });
+            }));
             let peer_pid = peer.map(|p| p.pid);
             // Decided once per connection, like the accepts_from gate. No
             // policy (tests only) means no known self pid: fail closed.
@@ -245,15 +249,10 @@ pub async fn serve_unix_listener(
             // sender, so the wait is bounded rather than until every one drops.
             drop(ctx);
             drop(responses);
-            let mut req_notif_task = req_notif_task;
-            if tokio::time::timeout(RESPONSE_DRAIN, &mut req_notif_task)
-                .await
-                .is_err()
-            {
-                req_notif_task.abort();
-            }
-            notif_task.abort();
-            hangup_task.abort();
+            // The writer may already have been aborted by the hangup watcher:
+            // its `JoinError` (cancelled) is as final as a clean exit, so the
+            // outcome is ignored. Anything still running is aborted on drop.
+            let _ = tokio::time::timeout(RESPONSE_DRAIN, &mut req_notif_task).await;
         });
     }
 }

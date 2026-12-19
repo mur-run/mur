@@ -10,9 +10,10 @@
 //! socket closes it as soon as the peer fully hangs up
 //! ([`crate::transport::hangup`]), even for an A2A v1 stream that writes
 //! nothing while it waits; elsewhere a failed write does (the legacy
-//! heartbeat bounds that to one interval). That is the signal watched here. The turn then becomes a background turn, so its
-//! approval can still be answered from `mur agent hitl approve` or the inbox,
-//! but only for [`super::parked::DISCONNECTED_PARK_MAX`].
+//! heartbeat bounds that to one interval). That is the signal watched here.
+//! The turn then becomes a background turn, so its approval can still be
+//! answered from `mur agent hitl approve` or the inbox, but only for
+//! [`super::parked::DISCONNECTED_PARK_MAX`].
 
 use serde_json::Value;
 use tokio::sync::mpsc;
