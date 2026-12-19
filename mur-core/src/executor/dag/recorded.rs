@@ -28,8 +28,9 @@ pub(super) struct Delegated<'a> {
     pub(super) child_task_id: &'a str,
 }
 
-/// Append the step's `ToolResult` under `key`. Best-effort, like every other
-/// channel write of the executor: bookkeeping never fails the step.
+/// Append the step's `ToolResult` under `key`. The step already ran, so a
+/// failed write cannot fail it — but it is said out loud: without this row
+/// the resume cursor never sees the step done and a resumed run repeats it.
 pub(super) fn append_result(
     mur_home: &Path,
     cid: &str,
@@ -55,7 +56,7 @@ pub(super) fn append_result(
         payload["member"] = d.member.into();
         payload["child_task_id"] = d.child_task_id.into();
     }
-    let _ = ChannelService::open(mur_home).and_then(|svc| {
+    let written = ChannelService::open(mur_home).and_then(|svc| {
         crate::channel_writer::append_as_writer(
             &svc,
             mur_home,
@@ -66,6 +67,76 @@ pub(super) fn append_result(
             Some(key),
         )
     });
+    if let Err(e) = written {
+        eprintln!(
+            "  warning: step {}: its result was not recorded ({e:#}); a resumed run \
+             will run it again",
+            row.sid
+        );
+    }
+}
+
+/// This run's channel history, in `seq` order — the resume cursor's only
+/// evidence of what already ran, and every "latest row" lookup below relies
+/// on that order. Without a channel there is no history to read.
+///
+/// An unreadable log is an error, not an empty history: read as empty, it
+/// would re-run (and re-bill) every step the run already finished. The step
+/// fails instead, with the reason, and does not start.
+pub(super) fn load_history(
+    mur_home: &Path,
+    cid: Option<&str>,
+    sid: &str,
+    step: &ProcedureStep,
+) -> Result<Vec<ChannelEvent>, Box<StepResult>> {
+    let Some(cid) = cid else {
+        return Ok(Vec::new());
+    };
+    match ChannelService::open(mur_home).and_then(|svc| svc.load_events(cid)) {
+        Ok(mut events) => {
+            events.sort_by_key(|e| e.seq);
+            Ok(events)
+        }
+        Err(e) => {
+            let reason = format!(
+                "cannot read this run's history on channel {cid} ({e:#}); step {sid} \
+                 not started, as it may already have run"
+            );
+            eprintln!("  Step {sid}: {reason}");
+            Err(Box::new(StepResult {
+                exit_code: 1,
+                output_text: reason,
+                duration_ms: 0,
+                failed_step: Some(step.description.clone()),
+                success: false,
+                blocked: false,
+                stopped: false,
+                cancel_refused: false,
+                usage: TokenUsage::default(),
+            }))
+        }
+    }
+}
+
+/// Upper bound on the retry attempts whose pre-`run_id` result keys are
+/// probed. Keys are hashes, so each is one more probe per step; a manifest
+/// asking for more retries than this predates no recorded run worth resuming.
+const LEGACY_RETRY_KEYS_MAX: u32 = 64;
+
+/// The keys a result row of `sid` was written under before rows carried a
+/// `run_id`: `result` for the first attempt, `result#a{n}` for retry `n`
+/// (`1..=max_retries`). A step that succeeded only on a retry is found by
+/// the latter, or resuming such a run would repeat it.
+pub(super) fn legacy_result_keys(
+    cid: &str,
+    run_id: &str,
+    sid: &str,
+    max_retries: u32,
+) -> Vec<String> {
+    std::iter::once("result".to_string())
+        .chain((1..=max_retries.min(LEGACY_RETRY_KEYS_MAX)).map(|a| format!("result#a{a}")))
+        .map(|suffix| idem_key(cid, run_id, sid, &suffix))
+        .collect()
 }
 
 fn of_step(e: &ChannelEvent, run_id: &str, sid: &str) -> bool {
@@ -75,9 +146,28 @@ fn of_step(e: &ChannelEvent, run_id: &str, sid: &str) -> bool {
         && e.payload.get("step_id").and_then(|v| v.as_str()) == Some(sid)
 }
 
-/// The latest `ToolResult` of `sid` in this run, successful or not. Rows
-/// written before results carried a `run_id` are matched by the original
-/// attempt's deterministic key, `legacy_key`.
+/// [`latest_result`] for `step`, probing the legacy key of every retry its
+/// manifest allows. Without a channel nothing was recorded.
+pub(super) fn step_latest_result<'e>(
+    events: &'e [ChannelEvent],
+    opts: &DagExecOptions<'_>,
+    sid: &str,
+    step: &ProcedureStep,
+) -> Option<&'e ChannelEvent> {
+    let (cid, run_id) = (opts.channel_id.as_deref()?, opts.run_id.as_str());
+    let tries = step.retry.as_ref().map_or(1, |r| r.max_retries);
+    latest_result(
+        events,
+        &legacy_result_keys(cid, run_id, sid, tries),
+        run_id,
+        sid,
+    )
+}
+
+/// The latest `ToolResult` of `sid` in this run, successful or not, from
+/// `events` in `seq` order ([`load_history`]). Rows written before results
+/// carried a `run_id` are matched by their deterministic keys, `legacy_keys`
+/// ([`legacy_result_keys`]).
 ///
 /// A run with no `run_id` matches nothing but that legacy key, and a
 /// delegation's key carries its child task id — so a delegation in such a
@@ -89,13 +179,17 @@ fn of_step(e: &ChannelEvent, run_id: &str, sid: &str) -> bool {
 /// from different generations and the run reports success regardless.
 pub(super) fn latest_result<'e>(
     events: &'e [ChannelEvent],
-    legacy_key: &str,
+    legacy_keys: &[String],
     run_id: &str,
     sid: &str,
 ) -> Option<&'e ChannelEvent> {
     events.iter().rev().find(|e| {
         e.kind == EventKind::ToolResult
-            && (e.idempotency_key.as_deref() == Some(legacy_key) || of_step(e, run_id, sid))
+            && (e
+                .idempotency_key
+                .as_ref()
+                .is_some_and(|k| legacy_keys.contains(k))
+                || of_step(e, run_id, sid))
     })
 }
 
@@ -153,7 +247,7 @@ pub(super) fn current_rerun(events: &[ChannelEvent], run_id: &str, sid: &str) ->
 /// generation shares across dispatches is `result`, which that rerun never
 /// wrote; delegate and reply keys carry the fresh child task id.
 pub(super) fn next_rerun(events: &[ChannelEvent], run_id: &str, sid: &str) -> u32 {
-    current_rerun(events, run_id, sid) + 1
+    current_rerun(events, run_id, sid).saturating_add(1)
 }
 
 /// The output a recorded `ToolResult` carries, and whether it is only an

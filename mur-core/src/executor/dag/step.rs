@@ -256,17 +256,17 @@ pub(super) async fn execute_step(
     emit(StepEventKind::Started, TokenUsage::default(), None);
     // The channel this run already wrote, read once: the resume cursor and a
     // rerun's generation both come from it.
-    let events = opts
-        .channel_id
-        .as_deref()
-        .and_then(|cid| ChannelService::open(mur_home).ok()?.load_events(cid).ok())
-        .unwrap_or_default();
+    let events = match load_history(mur_home, opts.channel_id.as_deref(), &sid, step) {
+        Ok(events) => events,
+        Err(failed) => {
+            let reason = step_failure_reason(&failed);
+            emit(StepEventKind::Failed, TokenUsage::default(), reason);
+            return *failed;
+        }
+    };
     // #2954: the step's latest recorded result in this run — the resume
     // cursor's only evidence that it is done.
-    let latest = opts.channel_id.as_deref().and_then(|cid| {
-        let legacy_key = idem_key(cid, &opts.run_id, &sid, "result");
-        latest_result(&events, &legacy_key, &opts.run_id, &sid)
-    });
+    let latest = step_latest_result(&events, opts, &sid, step);
     let done = latest.filter(|e| succeeded(e));
     // A step named in `--rerun`, or one whose latest result failed, runs
     // again under the next rerun generation, so none of its keys collide

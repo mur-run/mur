@@ -658,7 +658,7 @@ mod rerun_steps_tests;
 #[cfg(test)]
 #[path = "dag/resume_dep_output_tests.rs"]
 mod resume_dep_output_tests;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "dag/retry_resume_tests.rs"]
 mod retry_resume_tests;
 #[cfg(all(test, unix))]

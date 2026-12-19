@@ -1,6 +1,8 @@
 //! #2962: a step that failed on attempt 0 and succeeded on a retry records its
 //! success under `result#a1`. The resume cursor must still treat it as done:
 //! skip it, and hand its recorded output on to dependents.
+//!
+//! Unix-only: the steps are POSIX shell (`touch`, `[ -e ]`).
 
 use super::*;
 
@@ -71,6 +73,169 @@ async fn a_step_that_succeeded_on_retry_is_skipped_on_resume() {
         after_first,
         "resumed run must skip s0 (it already succeeded on retry), not run it again"
     );
+    let goals = delegated_goals(&svc, &ch.id);
+    assert_eq!(goals.len(), 2, "d1 dispatched once per run; got {goals:?}");
+    assert!(
+        goals[1].contains("retry-ok-99"),
+        "resumed run: s0 was skipped, yet d1 must get its retry's output: {:?}",
+        goals[1]
+    );
+}
+
+/// The goals of every delegation dispatched on `cid`, in order.
+fn delegated_goals(svc: &mur_channel::ChannelService, cid: &str) -> Vec<String> {
+    svc.load_events(cid)
+        .unwrap()
+        .iter()
+        .filter(|e| e.kind == mur_common::channel::EventKind::Delegation)
+        .filter_map(|e| e.payload["goal"].as_str().map(str::to_string))
+        .collect()
+}
+
+/// A fresh channel under `home` with a writer identity, and a one-step
+/// procedure whose step `s0` appends a line to `runs` each time it runs.
+fn one_counting_step(
+    home: &std::path::Path,
+    wf: &str,
+) -> (
+    mur_channel::ChannelService,
+    String,
+    std::path::PathBuf,
+    Procedure,
+) {
+    crate::channel_writer::plant_writer_identity(home);
+    let svc = mur_channel::ChannelService::open(home).unwrap();
+    let ch = svc
+        .create_for_workflow(wf, mur_channel::service::ChannelOwner::Legacy)
+        .unwrap();
+    let runs = home.join("s0-runs");
+    let procedure = Procedure {
+        variables: vec![],
+        steps: vec![ProcedureStep {
+            id: Some("s0".to_string()),
+            description: "count".to_string(),
+            command: Some(format!("echo x >> '{}'", runs.display())),
+            on_failure: mur_common::skill::manifest::FailureAction::Retry,
+            retry: Some(mur_common::skill::manifest::RetryConfig {
+                max_retries: 2,
+                backoff_secs: None,
+            }),
+            ..Default::default()
+        }],
+    };
+    (svc, ch.id, runs, procedure)
+}
+
+fn runs_of(runs: &std::path::Path) -> usize {
+    std::fs::read_to_string(runs).map_or(0, |s| s.lines().count())
+}
+
+/// Record a `ToolResult` for `s0` the way a build before #2962 did: under
+/// the bare attempt key, with no `run_id` in the payload.
+fn plant_legacy_result(
+    home: &std::path::Path,
+    svc: &mur_channel::ChannelService,
+    cid: &str,
+    run_id: &str,
+    suffix: &str,
+    success: bool,
+) {
+    crate::channel_writer::append_as_writer(
+        svc,
+        home,
+        cid,
+        crate::channel_writer::Authorship::system(),
+        mur_common::channel::EventKind::ToolResult,
+        serde_json::json!({
+            "step_id": "s0", "exit_code": i32::from(!success), "success": success,
+            "output": "legacy-out", "truncated": false,
+        }),
+        Some(idem_key(cid, run_id, "s0", suffix)),
+    )
+    .unwrap();
+}
+
+/// A run recorded before results carried a `run_id`, whose step succeeded
+/// only on its first retry (`result#a1`), resumes without running it again.
+#[tokio::test]
+async fn a_legacy_retry_success_without_run_id_is_skipped_on_resume() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let (svc, cid, runs, procedure) = one_counting_step(tmp.path(), "legacy-retry-wf");
+    let run_id = "run-legacy-retry";
+    plant_legacy_result(tmp.path(), &svc, &cid, run_id, "result", false);
+    plant_legacy_result(tmp.path(), &svc, &cid, run_id, "result#a1", true);
+    let opts = DagExecOptions {
+        channel_id: Some(cid),
+        run_id: run_id.into(),
+        yes: true,
+        ..Default::default()
+    };
+    let _ = execute_dag(tmp.path(), "legacy-retry-wf", &procedure, &opts).await;
+    assert_eq!(
+        runs_of(&runs),
+        0,
+        "s0 already succeeded on retry: not run again"
+    );
+}
+
+/// "Latest" means highest `seq`, not last line read: a log whose lines are
+/// out of order must not let an older success hide a later failure.
+#[tokio::test]
+async fn the_latest_result_is_judged_by_seq_not_line_order() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let (svc, cid, runs, procedure) = one_counting_step(tmp.path(), "seq-order-wf");
+    let run_id = "run-seq-order";
+    plant_legacy_result(tmp.path(), &svc, &cid, run_id, "result", true);
+    plant_legacy_result(tmp.path(), &svc, &cid, run_id, "result#a1", false);
+    let log = mur_channel::ChannelStore::new(tmp.path())
+        .events_path(&cid)
+        .unwrap();
+    let mut lines: Vec<String> = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    lines.reverse();
+    std::fs::write(&log, lines.join("\n") + "\n").unwrap();
+
+    let opts = DagExecOptions {
+        channel_id: Some(cid),
+        run_id: run_id.into(),
+        yes: true,
+        ..Default::default()
+    };
+    let _ = execute_dag(tmp.path(), "seq-order-wf", &procedure, &opts).await;
+    assert_eq!(
+        runs_of(&runs),
+        1,
+        "the latest row (by seq) failed: s0 runs again"
+    );
+}
+
+/// An unreadable history is not an empty one: the step must not start, or a
+/// resume would repeat every step the run already finished.
+#[tokio::test]
+async fn an_unreadable_history_fails_the_step_without_running_it() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let (_svc, cid, runs, procedure) = one_counting_step(tmp.path(), "unreadable-wf");
+    let log = mur_channel::ChannelStore::new(tmp.path())
+        .events_path(&cid)
+        .unwrap();
+    let _ = std::fs::remove_file(&log);
+    std::fs::create_dir_all(&log).unwrap();
+
+    let opts = DagExecOptions {
+        channel_id: Some(cid),
+        run_id: "run-unreadable".into(),
+        yes: true,
+        ..Default::default()
+    };
+    let out = execute_dag(tmp.path(), "unreadable-wf", &procedure, &opts).await;
+    assert!(
+        !matches!(&out, Ok(o) if o.status == PipelineStatus::Success),
+        "a step that could not read its history must not report success"
+    );
+    assert_eq!(runs_of(&runs), 0, "s0 must not run blind");
 }
 
 /// A step whose recorded result failed runs again on resume; that run's
