@@ -16,6 +16,7 @@ mod late_usage;
 mod recorded;
 mod run;
 mod step;
+mod step_inner;
 mod stop;
 
 use crate::channel_writer::CONTROL_PLANE_AGENT;
@@ -26,6 +27,7 @@ pub(crate) use late_usage::{Recovered, recover_turn_usage_blocking, wait_budget}
 use recorded::*;
 pub use run::*;
 use step::*;
+use step_inner::*;
 pub(crate) use stop::STOP_POLL_INTERVAL;
 use stop::*;
 pub use stop::{CANCELED_REASON, HaltReason, HaltSignal, PAUSED_REASON, StopSignal};
