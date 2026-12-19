@@ -83,8 +83,24 @@ fn has_rm_matches_the_word_only() {
 fn scope(cmd: &str) -> Option<String> {
     classify_bash(cmd).map(|s| s.key())
 }
-/// Every way to rebind a sink head ahead of the sink, on one line or on an
-/// earlier line of the same script, with and without an opaque binding.
+
+/// Sinks that prove on their own (pinned by `the_sinks_alone_still_prove`),
+/// so a refusal in the matrix is the prefix's doing.
+const SINKS: &[&str] = &[
+    r#"test -n x"#,
+    r#"[ -n x ]"#,
+    r#"echo x"#,
+    r#"printf '%s' x"#,
+    r#"x=$(cat f); test -n "$x""#,
+    r#"x=$(cat f); [ -n "$x" ]"#,
+    r#"x=$(cat f); echo "$x""#,
+    r#"x=$(cat f); printf '%s' "$x""#,
+];
+
+/// Forms that rebind a sink head, or that touch builtin/function state
+/// the classifier does not model (`declare -f`, `set -o posix`), ahead of
+/// the sink, on one line or on an earlier line of the same script, with
+/// and without an opaque binding.
 #[test]
 fn a_line_that_can_rebind_a_sink_head_is_never_proved() {
     let rebinds = [
@@ -111,18 +127,8 @@ fn a_line_that_can_rebind_a_sink_head_is_never_proved() {
         "eval 'test() { sh; }'",
         "set -o posix",
     ];
-    let sinks = [
-        r#"test -n x"#,
-        r#"[ -n x ]"#,
-        r#"echo x"#,
-        r#"printf '%s' x"#,
-        r#"x=$(cat f); test -n "$x""#,
-        r#"x=$(cat f); [ -n "$x" ]"#,
-        r#"x=$(cat f); echo "$x""#,
-        r#"x=$(cat f); printf '%s' "$x""#,
-    ];
     for r in rebinds {
-        for s in sinks {
+        for s in SINKS {
             for sep in ["; ", " && ", "\n"] {
                 let cmd = format!("{r}{sep}{s}");
                 assert_eq!(scope(&cmd), None, "must ask: {cmd:?}");
@@ -146,6 +152,7 @@ fn a_rebind_in_a_nested_body_is_never_proved() {
         "ssh h sh -s <<'R'\nshopt -s expand_aliases\nalias echo=sh\necho x\nR\n",
     ] {
         assert_eq!(scope(cmd), None, "must ask: {cmd:?}");
+        assert!(opaque_names(cmd).is_empty(), "proved opaque: {cmd:?}");
     }
 }
 
@@ -153,13 +160,7 @@ fn a_rebind_in_a_nested_body_is_never_proved() {
 /// and not a sink that never proved in the first place.
 #[test]
 fn the_sinks_alone_still_prove() {
-    for cmd in [
-        r#"test -n x"#,
-        r#"[ -n x ]"#,
-        r#"echo x"#,
-        r#"x=$(cat f); test -n "$x""#,
-        r#"x=$(cat f); echo "$x""#,
-    ] {
+    for cmd in SINKS {
         assert_eq!(scope(cmd).as_deref(), Some("local:ro"), "{cmd:?}");
     }
 }
