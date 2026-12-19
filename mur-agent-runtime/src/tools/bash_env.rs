@@ -364,7 +364,10 @@ mod tests {
         std::fs::write(&hook, "echo() { builtin printf 'HOOK\\n'; }\n").unwrap();
         // Whatever `bash` the host has, by absolute path: the child's own
         // `PATH` is cleared, and `/usr/bin` or `/bin` is not universal (NixOS).
+        // Relative entries are skipped: they resolve against the test's cwd,
+        // so they could pick up a `bash` that is not the host's.
         let bash = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .filter(|d| d.is_absolute())
             .map(|d| d.join("bash"))
             .find(|p| p.is_file())
             .expect("bash on PATH");
