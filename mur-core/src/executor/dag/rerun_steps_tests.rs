@@ -255,7 +255,8 @@ fn a_delegations_full_reply_outranks_its_excerpt_without_a_warning() {
         ChannelActor::System,
         EventKind::ToolResult,
         serde_json::json!({"run_id": "r", "step_id": "d", "success": true,
-            "child_task_id": "ct-1", "output": excerpt, "truncated": truncated}),
+            "member": "member", "child_task_id": "ct-1",
+            "output": excerpt, "truncated": truncated}),
     );
     let events = vec![
         event(
@@ -284,7 +285,8 @@ fn a_delegation_falling_back_to_its_excerpt_is_warned_about() {
     use mur_common::channel::ChannelActor;
     let long = "r".repeat(CHANNEL_EXCERPT_MAX_CHARS + 500);
     let (excerpt, truncated) = super::recorded::output_excerpt(&long);
-    // A reply to some OTHER task must not stand in for this one.
+    // A reply to some OTHER task must not stand in for this one, nor one
+    // under this task id from an agent the step was not delegated to.
     let stray = event(
         1,
         ChannelActor::Agent {
@@ -292,6 +294,14 @@ fn a_delegation_falling_back_to_its_excerpt_is_warned_about() {
         },
         EventKind::Message,
         serde_json::json!({"task_id": "ct-other", "text": long}),
+    );
+    let impostor = event(
+        2,
+        ChannelActor::Agent {
+            id: "someone-else".into(),
+        },
+        EventKind::Message,
+        serde_json::json!({"task_id": "ct-1", "text": long}),
     );
     for (payload, expect) in [
         (
@@ -301,10 +311,11 @@ fn a_delegation_falling_back_to_its_excerpt_is_warned_about() {
         (serde_json::json!({}), "no output text"),
     ] {
         let mut payload = payload;
+        payload["member"] = "member".into();
         payload["child_task_id"] = "ct-1".into();
         payload["success"] = true.into();
-        let done = event(2, ChannelActor::System, EventKind::ToolResult, payload);
-        let events = vec![stray.clone(), done.clone()];
+        let done = event(3, ChannelActor::System, EventKind::ToolResult, payload);
+        let events = vec![stray.clone(), impostor.clone(), done.clone()];
         let (_, warning) = super::recorded::completed_output(&events, &done, "d");
         let warning = warning.expect("the fallback is warned about");
         assert!(warning.contains(expect), "{warning:?}");

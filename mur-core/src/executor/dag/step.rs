@@ -529,7 +529,10 @@ pub(super) async fn execute_step(
             sid: &sid,
             run_id: &opts.run_id,
             rerun,
-            child_task_id: Some(&child_task_id),
+            delegation: Some(Delegated {
+                member: &canonical,
+                child_task_id: &child_task_id,
+            }),
         };
         let result_key = idem_key(
             cid,
@@ -736,7 +739,7 @@ pub(super) async fn execute_step(
             sid: &sid,
             run_id: &opts.run_id,
             rerun,
-            child_task_id: None,
+            delegation: None,
         };
         append_result(mur_home, cid, result_key, &row, &result);
     }

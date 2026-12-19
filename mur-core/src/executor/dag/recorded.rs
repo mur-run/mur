@@ -13,13 +13,19 @@ use super::*;
 use mur_common::channel::{ChannelActor, ChannelEvent, EventKind};
 
 /// Identity of one result row: which run, which step, which rerun generation
-/// (0 = the original dispatch), and for a delegation the member's task id —
-/// the key to its full reply on the channel.
+/// (0 = the original dispatch), and for a delegation the member it went to
+/// and the task id it ran under — together, the key to its full reply.
 pub(super) struct ResultRow<'a> {
     pub(super) sid: &'a str,
     pub(super) run_id: &'a str,
     pub(super) rerun: u32,
-    pub(super) child_task_id: Option<&'a str>,
+    pub(super) delegation: Option<Delegated<'a>>,
+}
+
+/// Which member a delegation went to, and the task id it ran under.
+pub(super) struct Delegated<'a> {
+    pub(super) member: &'a str,
+    pub(super) child_task_id: &'a str,
 }
 
 /// Append the step's `ToolResult` under `key`. Best-effort, like every other
@@ -45,8 +51,9 @@ pub(super) fn append_result(
     if row.rerun > 0 {
         payload["rerun"] = row.rerun.into();
     }
-    if let Some(ct) = row.child_task_id {
-        payload["child_task_id"] = ct.into();
+    if let Some(d) = &row.delegation {
+        payload["member"] = d.member.into();
+        payload["child_task_id"] = d.child_task_id.into();
     }
     let _ = ChannelService::open(mur_home).and_then(|svc| {
         crate::channel_writer::append_as_writer(
@@ -72,6 +79,11 @@ fn of_step(e: &ChannelEvent, run_id: &str, sid: &str) -> bool {
 /// written before results carried a `run_id` are matched by the original
 /// attempt's deterministic key, `legacy_key`.
 ///
+/// A run with no `run_id` matches nothing but that legacy key, and a
+/// delegation's key carries its child task id — so a delegation in such a
+/// run is never found and always re-dispatched on resume, as it was before
+/// delegations recorded results at all.
+///
 /// Only the latest row counts: a rerun that failed must not leave an older
 /// success standing in for the step, or its dependents resume on outputs
 /// from different generations and the run reports success regardless.
@@ -93,18 +105,25 @@ pub(super) fn succeeded(e: &ChannelEvent) -> bool {
 }
 
 /// The output a completed step hands on, and a warning when that output may
-/// not be what dependents need. A delegation's full reply is the member's own
-/// signed `Message`, found by its task id; without one, the `ToolResult`
+/// not be what dependents need. A delegation's full reply is a `Message` the
+/// member it went to wrote under its task id; without one, the `ToolResult`
 /// excerpt is all there is.
+///
+/// The reply is matched by actor id and task id, not by signature: the log
+/// is read unverified here, as everywhere else in the executor. The task id
+/// is a fresh UUID per dispatch, so only an agent that saw the delegation
+/// could answer under it. Should a member write several messages under one
+/// task id (progress, then the answer), the latest is taken as its reply.
 pub(super) fn completed_output(
     events: &[ChannelEvent],
     done: &ChannelEvent,
     sid: &str,
 ) -> (String, Option<String>) {
-    if let Some(ct) = done.payload.get("child_task_id").and_then(|v| v.as_str())
+    let field = |k: &str| done.payload.get(k).and_then(|v| v.as_str());
+    if let (Some(member), Some(ct)) = (field("member"), field("child_task_id"))
         && let Some(text) = events.iter().rev().find_map(|e| {
             let reply = e.kind == EventKind::Message
-                && matches!(e.actor, ChannelActor::Agent { .. })
+                && matches!(&e.actor, ChannelActor::Agent { id } if id == member)
                 && e.payload.get("task_id").and_then(|v| v.as_str()) == Some(ct);
             reply.then(|| e.payload.get("text").and_then(|v| v.as_str()))?
         })
@@ -128,6 +147,11 @@ pub(super) fn current_rerun(events: &[ChannelEvent], run_id: &str, sid: &str) ->
 
 /// The rerun generation a fresh dispatch of `sid` runs under: one past every
 /// generation this run already recorded for it.
+///
+/// Only `ToolResult` rows count, so a rerun that died before writing one
+/// leaves its generation to be reused. That is harmless: the only key a
+/// generation shares across dispatches is `result`, which that rerun never
+/// wrote; delegate and reply keys carry the fresh child task id.
 pub(super) fn next_rerun(events: &[ChannelEvent], run_id: &str, sid: &str) -> u32 {
     current_rerun(events, run_id, sid) + 1
 }
