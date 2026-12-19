@@ -99,8 +99,23 @@ async fn an_explicit_target_dir_wins() {
         "cargo build --target-dir=/x",
         "export CARGO_TARGET_DIR=/x; cargo b",
     ] {
-        assert_eq!(prep(tmp.path(), &wt, cmd).await, (None, None), "{cmd}");
+        let (env, note) = prep(tmp.path(), &wt, cmd).await;
+        assert_eq!(env, None, "never rerouted: {cmd}");
+        // `/x` is not granted, so the build is told it will hit the seal.
+        let note = note.unwrap_or_else(|| panic!("no warning for {cmd}"));
+        assert!(note.contains("/x is not executable"), "{cmd}: {note}");
     }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_explicit_target_dir_that_may_exec_stays_quiet() {
+    let (tmp, main, wt) = repo();
+    let own = main.join("target");
+    grant(vec![own.clone()]);
+    let cmd = format!("cargo build --target-dir {}", own.display());
+    assert_eq!(prep(tmp.path(), &wt, &cmd).await, (None, None));
+    let not_build = "CARGO_TARGET_DIR=/x ls";
+    assert_eq!(prep(tmp.path(), &wt, not_build).await, (None, None));
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -122,5 +137,38 @@ fn sets_target_dir_table() {
         ("cd x && cargo t --target-dir t2", true),
     ] {
         assert_eq!(sets_target_dir(cmd), want, "{cmd}");
+    }
+}
+
+#[test]
+fn explicit_target_dir_reads_flag_equals_and_env_forms() {
+    let cwd = Path::new("/repo");
+    for (cmd, want) in [
+        ("cargo build --target-dir /x/t", "/x/t"),
+        ("cargo build --target-dir=/x/t", "/x/t"),
+        ("CARGO_TARGET_DIR=/x/t cargo build", "/x/t"),
+        ("export CARGO_TARGET_DIR=\"/x/t\" && cargo build", "/x/t"),
+        ("cargo build --target-dir out", "/repo/out"),
+        ("CARGO_TARGET_DIR=/a cargo b --target-dir /b", "/b"),
+    ] {
+        assert_eq!(
+            explicit_target_dir(cmd, cwd),
+            Some(PathBuf::from(want)),
+            "{cmd}"
+        );
+    }
+}
+
+#[test]
+fn explicit_target_dir_skips_values_the_shell_would_expand() {
+    let cwd = Path::new("/repo");
+    for cmd in [
+        "cargo build",
+        "cargo build --target-dir $T",
+        "CARGO_TARGET_DIR=~/t cargo build",
+        "cargo build --target-dir=`pwd`/t",
+        "CARGO_TARGET_DIR= cargo build",
+    ] {
+        assert_eq!(explicit_target_dir(cmd, cwd), None, "{cmd}");
     }
 }
