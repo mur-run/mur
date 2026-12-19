@@ -46,6 +46,8 @@
 use std::collections::{HashMap, HashSet};
 
 mod arith;
+#[cfg(test)]
+mod depth_tests;
 
 use super::subst::{MARK, is_marker};
 use super::{SepKind, Token, Word};
@@ -78,6 +80,12 @@ const MAX_EXPANSIONS: usize = 64;
 const BLOCK_OPENERS: &[&str] = &["if", "while", "until", "for"];
 /// Keywords that close a block opened by [`BLOCK_OPENERS`].
 const BLOCK_CLOSERS: &[&str] = &["done", "fi"];
+/// Heads that open a group whose body may not run: `{ …; }` after `||` /
+/// `&&`, and every `case` arm. Unlike [`BLOCK_OPENERS`] they stay in the
+/// segment, where the head check refuses them (#2974).
+const GROUP_OPENERS: &[&str] = &["{", "case"];
+/// Heads that close a group opened by [`GROUP_OPENERS`].
+const GROUP_CLOSERS: &[&str] = &["}", "esac"];
 
 fn is_name(s: &str, lowercase_only: bool) -> bool {
     let mut cs = s.chars();
@@ -443,13 +451,21 @@ fn expand_with(
     for (idx, seg) in segs.iter().enumerate() {
         let s = strip_keywords(seg);
         let keywords = &seg[..seg.len() - s.len()];
-        let top = depth == 0 && keywords.is_empty() && sure_seps[idx];
+        let head = s.first().filter(|w| !w.quoted).map(|w| w.text.as_str());
+        let opens_group = head.is_some_and(|h| GROUP_OPENERS.contains(&h));
+        let top = depth == 0 && keywords.is_empty() && !opens_group && sure_seps[idx];
         depth += keywords
             .iter()
             .filter(|w| BLOCK_OPENERS.contains(&w.text.as_str()))
             .count();
         if s.is_empty() {
             continue;
+        }
+        if opens_group {
+            depth += 1;
+        }
+        if head.is_some_and(|h| GROUP_CLOSERS.contains(&h)) {
+            depth = depth.saturating_sub(1);
         }
         if s[0].text == "for" && !s[0].quoted {
             depth += 1;

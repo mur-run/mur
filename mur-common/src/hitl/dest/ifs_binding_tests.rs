@@ -245,9 +245,10 @@ const VALUE_FORMS: &[&str] = &[
     "true &&\nn=1; echo \"${a[n]}\"",
     // Glued on the right: `${n}0` reads the name `a0` when `n=a`.
     r#"n=a; a0=IFS=1; echo "${a[${n}0]}""#,
-    // Fifth review: `split` does not count `{ …; }` as depth, so it takes
-    // the `n=1` inside the skipped group as certain. Today a segment
-    // opening with `{` is never a read, which is what holds this; pin it.
+    // Fifth review: the `n=1` inside the skipped group is not certain.
+    // `expand` counts `{ …; }` as depth (#2974, pinned at that seam by
+    // `shell_flow::depth_tests`); a segment opening with `{` is also never
+    // a read, so this holds on both counts.
     r#"true || { echo x; n=1; }; echo "${a[n]}""#,
 ];
 
