@@ -58,6 +58,7 @@ mod bg;
 mod interactive;
 mod jobs;
 mod owned;
+mod reap;
 mod refuse;
 mod run;
 mod spool;

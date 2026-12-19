@@ -69,8 +69,9 @@ impl Reap for tokio::process::Child {
 /// left continues in a background task that owns the `Child`. The claim is
 /// released only when the child itself is accounted for, never on a clock:
 ///
-/// - reaped by `try_wait` or `wait` — released at once, so the window of
-///   #2877 is no wider than `run`'s;
+/// - reaped by `try_wait` or `wait` — released at once. Release-after-reap
+///   is safe here, unlike in `run` (#2877): a refused child never reached a
+///   slot or the job table, so no cancel holds its handle to race the gap;
 /// - `wait` reports `ECHILD` (unix only) — reaped elsewhere, so the number is
 ///   no longer ours to hold;
 /// - `wait` fails any other way — the `wait` is retried on the same `Child`
@@ -102,8 +103,8 @@ async fn dispose<C: Reap>(mut child: C, owned: OwnedPid, t: Timing) {
     // is still ours and this cannot hit a stranger. Skipped once the child has
     // exited: on Windows, terminating an exited process is an error.
     match child.try_reap() {
-        // Reaped by `try_wait` itself: release now; a further `wait` would
-        // only widen the #2877 window.
+        // Reaped by `try_wait` itself: release now; nothing else holds this
+        // handle, so the reap-to-release gap has no one to race it (#2877).
         Ok(Some(_)) => {
             owned::release(owned);
             return;
