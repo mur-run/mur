@@ -641,6 +641,9 @@ mod dep_spill_tests;
 #[path = "dag/late_usage_tests.rs"]
 mod late_usage_tests;
 #[cfg(test)]
+#[path = "dag/legacy_rerun_tests.rs"]
+mod legacy_rerun_tests;
+#[cfg(test)]
 #[path = "dag/on_failure_tests.rs"]
 mod on_failure_tests;
 #[cfg(test)]

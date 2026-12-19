@@ -274,7 +274,9 @@ pub(super) async fn execute_step(
     // generation: the failed attempt it follows is already this run's.
     let rerun = if attempt > 0 {
         current_rerun(&events, &opts.run_id, &sid)
-    } else if opts.rerun.contains(&sid) || (latest.is_some() && done.is_none()) {
+    } else if opts.rerun.contains(&sid)
+        || (opts.rerun.is_empty() && latest.is_some() && done.is_none())
+    {
         next_rerun(&events, &opts.run_id, &sid)
     } else {
         0
@@ -295,29 +297,27 @@ pub(super) async fn execute_step(
         k
     };
 
-    // ── Resume cursor (v3c): skip steps whose ToolResult is already recorded ──
+    // ── Resume cursor (v3c): skip steps whose ToolResult is already recorded;
+    // a step `--rerun` did not name never runs (#2954) ──
     if attempt == 0
         && rerun == 0
-        && let Some(done) = done
+        && let Some(kept) = kept_output(&events, opts, &sid, step, latest)
     {
+        let (output_text, warning) = match kept {
+            Ok(kept) => kept,
+            Err(failed) => {
+                let reason = step_failure_reason(&failed);
+                emit(StepEventKind::Failed, TokenUsage::default(), reason);
+                return *failed;
+            }
+        };
         eprintln!("  Step {sid}: already completed (resume) — skipping");
         // #2954: hand the recorded output on, or dependents run blind.
-        let (output_text, warning) = completed_output(&events, done, &sid);
         if let Some(warning) = warning {
             eprintln!("  warning: {warning}");
         }
         emit(StepEventKind::Done, TokenUsage::default(), None);
-        return StepResult {
-            exit_code: 0,
-            output_text,
-            duration_ms: 0,
-            failed_step: None,
-            success: true,
-            blocked: false,
-            stopped: false,
-            cancel_refused: false,
-            usage: TokenUsage::default(),
-        };
+        return skipped_result(output_text);
     }
 
     if rerun > 0 {

@@ -290,3 +290,119 @@ pub(super) fn recorded_output_warning(sid: &str, payload: &serde_json::Value) ->
         )
     })
 }
+
+/// A skipped step's output, and a warning when it may not be what its
+/// dependents need.
+pub(super) type KeptOutput = (String, Option<String>);
+
+/// What a step that already finished hands on instead of running: its
+/// recorded output (and a warning about it) — from its latest successful
+/// `ToolResult`, or for a delegation recorded before those existed, from the
+/// member's reply. A step `--rerun` did not name, with no such record, gets
+/// the refusal that fails it unrun. `None` lets the step run: a plain resume
+/// of an unfinished step, or a step the rerun names.
+///
+/// A rerun dispatches exactly the steps it names (#2954). Every other step
+/// either proves it finished or stops the rerun: dispatching it would repeat
+/// side effects the operator did not ask to repeat.
+pub(super) fn kept_output(
+    events: &[ChannelEvent],
+    opts: &DagExecOptions<'_>,
+    sid: &str,
+    step: &ProcedureStep,
+    latest: Option<&ChannelEvent>,
+) -> Option<Result<KeptOutput, Box<StepResult>>> {
+    if let Some(done) = latest.filter(|e| succeeded(e)) {
+        return Some(Ok(completed_output(events, done, sid)));
+    }
+    if latest.is_none()
+        && let Some(reply) = legacy_delegation_reply(events, opts, sid, step)
+    {
+        return Some(Ok((reply, None)));
+    }
+    if opts.rerun.is_empty() || opts.rerun.contains(sid) {
+        return None;
+    }
+    Some(Err({
+        let reason = format!(
+            "step {sid} has no successful recorded result in run {}; --rerun runs only \
+             the steps it names, so it was not dispatched — name it in --rerun to run it again",
+            opts.run_id
+        );
+        eprintln!("  Step {sid}: {reason}");
+        Box::new(StepResult {
+            exit_code: 1,
+            output_text: reason,
+            duration_ms: 0,
+            failed_step: Some(step.description.clone()),
+            success: false,
+            blocked: false,
+            stopped: false,
+            cancel_refused: false,
+            usage: TokenUsage::default(),
+        })
+    }))
+}
+
+/// The reply of a delegation recorded before delegations wrote a
+/// `ToolResult`: the latest `Delegation` this run made for `sid` — matched by
+/// its deterministic key, `delegate[#a{n}]#{child_task_id}` — answered by a
+/// `Message` from the member it went to under that task id. A delegation
+/// with no reply did not finish and yields `None`. Without this, resuming
+/// such a run dispatched every delegation it had already finished again.
+pub(super) fn legacy_delegation_reply(
+    events: &[ChannelEvent],
+    opts: &DagExecOptions<'_>,
+    sid: &str,
+    step: &ProcedureStep,
+) -> Option<String> {
+    let (cid, run_id) = (opts.channel_id.as_deref()?, opts.run_id.as_str());
+    step.delegate_to.as_ref()?;
+    let tries = step.retry.as_ref().map_or(1, |r| r.max_retries);
+    let bases: Vec<String> = std::iter::once("delegate".to_string())
+        .chain((1..=tries.min(LEGACY_RETRY_KEYS_MAX)).map(|a| format!("delegate#a{a}")))
+        .collect();
+    let field = |e: &'_ ChannelEvent, k: &str| -> Option<String> {
+        e.payload
+            .get(k)
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+    };
+    let deleg = events.iter().rev().find(|e| {
+        e.kind == EventKind::Delegation
+            && field(e, "child_task_id").is_some_and(|ct| {
+                bases.iter().any(|b| {
+                    e.idempotency_key.as_deref()
+                        == Some(idem_key(cid, run_id, sid, &format!("{b}#{ct}")).as_str())
+                })
+            })
+    })?;
+    let (member, ct) = (
+        field(deleg, "target_agent")?,
+        field(deleg, "child_task_id")?,
+    );
+    events.iter().rev().find_map(|e| {
+        let reply = e.kind == EventKind::Message
+            && matches!(&e.actor, ChannelActor::Agent { id } if *id == member)
+            && field(e, "task_id").as_deref() == Some(ct.as_str());
+        reply
+            .then(|| field(e, "text"))
+            .flatten()
+            .filter(|t| !t.trim().is_empty())
+    })
+}
+
+/// The result of a step skipped because it already finished.
+pub(super) fn skipped_result(output_text: String) -> StepResult {
+    StepResult {
+        exit_code: 0,
+        output_text,
+        duration_ms: 0,
+        failed_step: None,
+        success: true,
+        blocked: false,
+        stopped: false,
+        cancel_refused: false,
+        usage: TokenUsage::default(),
+    }
+}
