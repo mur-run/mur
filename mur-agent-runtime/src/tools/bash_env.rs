@@ -269,6 +269,7 @@ mod tests {
                 ("x", "base"),
                 ("BASH_ENV", "/h"),
                 ("SHELLOPTS", "allexport"),
+                ("EXECIGNORE", "*"),
                 ("ENV", "/e"),
                 ("BASHOPTS", "x"),
                 ("POSIXLY_CORRECT", "1"),

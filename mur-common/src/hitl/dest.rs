@@ -479,16 +479,16 @@ pub fn classify_bash(cmd: &str) -> Option<Scope> {
     classify_inner(cmd, 0, false, &RefCell::default())
 }
 
-/// Variables that change bash before the script's first line: `BASH_ENV`/
-/// `ENV` source a file, `SHELLOPTS`/`BASHOPTS` can set `allexport` (exporting
-/// every opaque binding), `POSIXLY_CORRECT` turns on POSIX mode. The proof
-/// sees none of it, so a runner drops them along with [`opaque_names`].
+/// Env the proof cannot see: `BASH_ENV`/`ENV` source a file, `SHELLOPTS`/`BASHOPTS`
+/// can set `allexport`, `POSIXLY_CORRECT` turns on POSIX mode, `EXECIGNORE`
+/// skips the trusted binary in `PATH` lookup. Dropped with [`opaque_names`].
 pub const SHELL_STARTUP_ENV: &[&str] = &[
     "BASH_ENV",
     "ENV",
     "SHELLOPTS",
     "BASHOPTS",
     "POSIXLY_CORRECT",
+    "EXECIGNORE",
 ];
 
 /// Names a proved `cmd` binds to `$(…)` output, which the runner must drop
