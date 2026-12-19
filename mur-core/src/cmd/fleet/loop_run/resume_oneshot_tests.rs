@@ -3,7 +3,7 @@
 
 use super::tests::paused_home;
 use super::*;
-use crate::cmd::fleet::run::{RunCwd, cmd_fleet_run};
+use crate::cmd::fleet::run::{FleetRunOptions, cmd_fleet_run};
 
 #[tokio::test]
 async fn a_one_shot_run_over_a_paused_run_is_refused_and_leaves_it_resumable() {
@@ -11,11 +11,10 @@ async fn a_one_shot_run_over_a_paused_run_is_refused_and_leaves_it_resumable() {
     let err = cmd_fleet_run(
         home.path(),
         "dev",
-        Some("x".into()),
-        false,
-        None,
-        RunCwd::default(),
-        None,
+        FleetRunOptions {
+            job: Some("x".into()),
+            ..Default::default()
+        },
     )
     .await
     .expect_err("a one-shot must not start over a paused run");
