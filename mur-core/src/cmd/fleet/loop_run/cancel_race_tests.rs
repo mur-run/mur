@@ -380,6 +380,60 @@ async fn a_cancel_after_a_lifted_pause_decided_does_not_relabel_the_halt() {
     );
 }
 
+/// A graceful pause is seen by a poll first, and the operator cancels the job
+/// while that same turn is still in flight. A graceful pause does not
+/// interrupt the turn, so it must not decide the halt: the later cancel still
+/// reaches the member and the job ends `Canceled`, with no checkpoint for it.
+/// (Before the fix the pause was latched on first sight and the turn ran to
+/// completion, holding the cancel for the whole wait.)
+#[tokio::test]
+async fn a_cancel_after_a_graceful_pause_was_seen_still_cancels_the_job() {
+    if !sockets_enabled() {
+        return;
+    }
+    let _env = quiet_env();
+    let (_tmp, home, _turns) = fixture_with(
+        |n, home| {
+            if n == 0 {
+                // No `mode:` line: a graceful pause, written when the turn
+                // starts so the first halt poll reports it.
+                std::fs::write(
+                    control::paused_path(home, "dev"),
+                    format!("run_id: {RUN}\nrequested_at: t\n"),
+                )
+                .unwrap();
+                // The cancel lands only after at least two polls have seen
+                // the pause (`STOP_POLL_INTERVAL` is one second).
+                let home = home.to_path_buf();
+                std::thread::spawn(move || {
+                    std::thread::sleep(crate::executor::dag::STOP_POLL_INTERVAL * 5 / 2);
+                    cancel_running(&home);
+                });
+            }
+        },
+        |_| true,
+        Member {
+            hold_turn: Some(0),
+            ..Member::default()
+        },
+    );
+    let only = jobs::enqueue_job(&home, "dev", "only", "cli").unwrap();
+
+    let (stop, iterations, _) = run(&home, 3).await;
+    assert_eq!(iterations, 1);
+    // The pause sentinel is still there, so the run pauses between iterations.
+    assert_eq!(stop, LoopStop::Paused);
+    let c = job(&home, &only.id);
+    assert_eq!(c.status, mur_common::fleet::JobStatus::Canceled);
+    assert_eq!(c.error.as_deref(), Some(super::cancel::CANCEL_JOB_ERROR));
+    assert!(!control::canceled_path(&home, "dev", &only.id).exists());
+    assert_eq!(job_notes(&home).len(), 1, "one job_canceled note");
+    let cp = checkpoint::load(&home, "dev", RUN)
+        .unwrap()
+        .expect("between-iterations pause");
+    assert_eq!(cp.job_id, None, "no checkpoint for the cancelled job");
+}
+
 /// PR #2823 second review, P1-b, end to end: the cancelled job's outcome
 /// cannot be saved and a second job is queued. The loop must not claim the
 /// second job (that claim's sweep would drop the first job's request while
