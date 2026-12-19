@@ -9,7 +9,6 @@ use super::*;
 /// must still skip it.
 #[tokio::test]
 async fn a_step_that_succeeded_on_retry_is_skipped_on_resume() {
-    use mur_common::channel::EventKind;
     use mur_common::skill::manifest::{FailureAction, RetryConfig};
 
     let tmp = tempfile::TempDir::new().unwrap();
