@@ -101,7 +101,7 @@ pub fn expand_entitlement_path(s: &str) -> PathBuf {
 }
 
 /// [`SandboxPolicy::name_unredirectable`] against `writable`, the write
-/// grants already in every spelling ([`with_resolved_aliases`]).
+/// grants as configured plus their resolved targets ([`with_resolved_aliases`]).
 fn name_unredirectable_under(p: &Path, writable: &[PathBuf]) -> bool {
     let Some(walked) = symlink_walk::walk_symlinks(p) else {
         return false;
@@ -122,7 +122,7 @@ fn name_unredirectable_under(p: &Path, writable: &[PathBuf]) -> bool {
 /// not resolve (a dead deny entry) are left as they are.
 ///
 /// It also feeds the Linux exec judge ([`SandboxPolicy::with_exec_judge`]), which
-/// compares the write grants in every spelling.
+/// compares the configured write paths and their resolved targets.
 pub(crate) fn with_resolved_aliases(paths: Vec<PathBuf>) -> Vec<PathBuf> {
     let mut out = paths.clone();
     for p in &paths {
@@ -369,8 +369,9 @@ impl SandboxPolicy {
         with_resolved_aliases(roots)
     }
 
-    /// Whether the agent cannot redirect `p`: no write grant reaches it,
-    /// compared on every spelling of both. Asked of an allowlisted literal
+    /// Whether the agent cannot redirect `p`: no write grant reaches it. `p` is
+    /// compared as written, resolved, and at each symlink it crosses; each
+    /// grant as configured and resolved. Asked of an allowlisted literal
     /// (may it name its ELF interpreter?) and of any exec file name (may its
     /// rule bind a file not already readable? — `exec_files::redirected`).
     /// A literal the agent can rewrite would let it choose its `PT_INTERP`, and the
