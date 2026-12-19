@@ -579,10 +579,10 @@ pub fn segment_is_readonly(seg: &[Word]) -> bool {
     }
 }
 
-/// Classify a whole `bash` command into a grantable scope, or `None`.
-///
-/// `None` means "not grantable" and NEVER means "safe": every caller must
-/// treat it as an ordinary prompt.
+/// Classify a whole `bash` command into a grantable scope, or `None` — which
+/// means "not grantable", NEVER "safe": callers treat it as an ordinary prompt.
+/// A proof assumes the vault `PATH` and sealed exec dirs are trusted (agent
+/// cannot write them); the sandbox, not this function, enforces that.
 pub fn classify_bash(cmd: &str) -> Option<Scope> {
     classify_inner(cmd, 0, false, &RefCell::default())
 }

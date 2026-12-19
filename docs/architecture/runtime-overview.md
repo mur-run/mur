@@ -205,6 +205,10 @@ OS-keychain CRUD for an agent's secrets (account format `{agent}/{KEY}`, service
 
 Gate B remembers each chat-turn approval answer for `APPROVAL_TTL_SECS` (7 days) as a signed `HitlResponse` in the agent's decision channel, and replays it instead of asking. `list` shows what is being replayed (verdict, a redacted tool/target label, age, expiry); `forget <hash-prefix>` or `forget --all` makes the agent ask again. Both are A2A methods (`hitl/list`, `hitl/forget`, proto 3) served by the running runtime, because a revocation is a signed `Note` appended with the agent key — nothing is deleted from the log (#1770). A revocation cancels covered decisions not newer than it; one recorded later stands. The label is built by `mur_common::hitl::label` from an allowlisted field per tool, redacted before it is truncated; decisions recorded before #1806 list as hash only.
 
+### Proved-read `bash` and its trust boundary
+
+`mur_common::hitl::dest::classify_bash` proves some `bash` commands read-only so they can run without a prompt. A proof covers only the command text, so it rests on two assumptions the sandbox (not the classifier) enforces: the vault `PATH` and the sealed exec directories are trusted — the agent cannot write to them — so a proved `ls` or `cat` resolves to the real binary. Before a proved command runs, `scrub_proved_env` (`mur-agent-runtime/src/tools/bash_env.rs`) drops imported functions, opaque bindings and every name in `SHELL_STARTUP_ENV` (`BASH_ENV`, `ENV`, `SHELLOPTS`, `BASHOPTS`, `POSIXLY_CORRECT`), since each changes bash before the first line and the proof sees none of it. Unproved commands keep their environment on purpose: they go to a human, who approves the command together with the environment it runs in (#2949, #2958).
+
 ### HITL layer 4: reviewer (shadow)
 
 The tier gate has four layers: (1) the sandbox/entitlement floor, which denies regardless of anything below; (2) the static tier in `mur_common::hitl::tool_tier`; (3) the intent check (`profile.yaml hitl.intent_check`, `mur_common::hitl::intent`), a model that may raise a `bash` call's tier but never lower one; (4) the reviewer below.
