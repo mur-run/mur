@@ -12,11 +12,23 @@
 //! so it can only raise a tier. It does not model word splitting: a value
 //! is appended as written, which is what every IFS-free run would execute.
 
-/// Words that may precede the real head of a simple command.
-const PREFIX_WORDS: &[&str] = &[
-    "do", "then", "else", "elif", "if", "while", "until", "!", "{", "time", "env", "command",
-    "exec", "nohup", "builtin", "nice",
+/// Reserved words that may precede the real head of a simple command.
+const KEYWORDS: &[&str] = &[
+    "do", "then", "else", "elif", "if", "while", "until", "!", "{",
 ];
+
+/// Commands that run another command named later in their arguments. Their
+/// options and option values (`time -p`, `nice -n 5`, `timeout 5s`) sit
+/// between them and the head, so every reference after one, up to the end
+/// of the simple command, is treated as a head. Over-reading is the safe
+/// direction on this fallback scan: it can only raise a tier.
+const RUNNERS: &[&str] = &[
+    "time", "env", "command", "exec", "nohup", "builtin", "nice", "timeout", "xargs", "setsid",
+    "stdbuf", "ionice",
+];
+
+/// `find` actions whose next words are a command it runs.
+const EXEC_ACTIONS: &[&str] = &["-exec", "-execdir", "-ok", "-okdir"];
 
 /// Characters that end a simple command outside quotes.
 const SEPARATORS: &[char] = &[';', '&', '|', '\n', '(', ')', '`'];
@@ -32,10 +44,13 @@ pub(super) fn with_values(text: &str) -> String {
     let mut bound: Vec<(String, String)> = Vec::new();
     let mut heads: Vec<String> = Vec::new();
     let mut at_head = true;
+    // After a runner or a `find -exec`: every reference is a head.
+    let mut runs_rest = false;
     let mut i = 0;
     while i < toks.len() {
         let Tok::Word(w) = &toks[i] else {
             at_head = true;
+            runs_rest = false;
             i += 1;
             continue;
         };
@@ -55,7 +70,9 @@ pub(super) fn with_values(text: &str) -> String {
             }
             continue;
         }
-        if at_head && !PREFIX_WORDS.contains(&w.as_str()) {
+        if RUNNERS.contains(&w.as_str()) || EXEC_ACTIONS.contains(&w.as_str()) {
+            runs_rest = true;
+        } else if runs_rest || (at_head && !KEYWORDS.contains(&w.as_str())) {
             if let Some(name) = reference(w) {
                 heads.push(name.to_string());
             }
@@ -156,6 +173,23 @@ mod tests {
             ("c='curl -s'; \"$c\" http://x <<< y", "curl -s"),
             ("for h in sudo doas; do ${h} ls; done > f", "doas"),
             ("x=1 $c ls; c=sudo", "sudo"),
+        ] {
+            let got = with_values(cmd);
+            assert!(got.ends_with(want), "{cmd} -> {got}");
+        }
+    }
+
+    #[test]
+    fn a_head_behind_prefix_options_or_an_exec_slot_adds_its_values() {
+        for (cmd, want) in [
+            ("read IFS <<< :; c=sudo; time -p $c ls", "sudo"),
+            ("read IFS <<< :; c=sudo; nice -n 5 $c ls", "sudo"),
+            ("read IFS <<< :; c=sudo; timeout 5s $c ls", "sudo"),
+            ("read IFS <<< :; c=sudo; env -i $c ls", "sudo"),
+            ("read IFS <<< :; c=rm; find . -exec $c {} +", "rm"),
+            ("read IFS <<< :; c=rm; find . -execdir \"$c\" {} \\;", "rm"),
+            ("read IFS <<< :; c=rm; find . -ok ${c} {} \\;", "rm"),
+            ("read IFS <<< :; c=rm; ls | xargs -0 $c", "rm"),
         ] {
             let got = with_values(cmd);
             assert!(got.ends_with(want), "{cmd} -> {got}");
