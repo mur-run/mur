@@ -120,6 +120,9 @@ fn name_unredirectable_under(p: &Path, writable: &[PathBuf]) -> bool {
 /// access under it was denied without a hint. The link path is kept as well:
 /// Landlock and the tool-level gate compare the name as written. Paths that do
 /// not resolve (a dead deny entry) are left as they are.
+///
+/// It also feeds the Linux exec judge ([`SandboxPolicy::with_exec_judge`]), which
+/// compares the write grants in every spelling.
 pub(crate) fn with_resolved_aliases(paths: Vec<PathBuf>) -> Vec<PathBuf> {
     let mut out = paths.clone();
     for p in &paths {

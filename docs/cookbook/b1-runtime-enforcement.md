@@ -184,7 +184,8 @@ gated at two layers:
      interpreter when the agent's uid could rewrite it through another
      name: its real, effective or saved uid owns the file (at any mode,
      since it may `chmod` it), a group/other write bit applies to one of
-     its gids, the file has an extended ACL, or the process has any
+     its gids or supplementary groups (any of them puts the file in the
+     group class), the file has an extended ACL, or the process has any
      capability in its permitted set. A
      multi-name file it cannot write — root-owned system binaries such as
      the Nix store, busybox or git's libexec — keeps its interpreter.

@@ -129,7 +129,9 @@ impl Identity {
         // Supplementary groups stay whatever gid it switches to.
         let in_groups = self.groups.contains(&st.gid);
         let as_group = in_groups || self.gids.contains(&st.gid);
-        let as_other = !in_groups && self.gids.iter().any(|g| *g != st.gid);
+        // No gid known at all is judged as "other": fail closed.
+        let as_other =
+            !in_groups && (self.gids.is_empty() || self.gids.iter().any(|g| *g != st.gid));
         if (as_group && st.mode & MODE_WRITE_GROUP != 0)
             || (as_other && st.mode & MODE_WRITE_OTHER != 0)
         {
@@ -387,30 +389,30 @@ mod tests {
     }
 
     /// #2931 qa re-review: `seteuid` reaches the real and saved uids with no
-    /// capability, so a file any of them owns is the uid's own.
+    /// capability, so a file any of them owns is the uid's own. Each slot
+    /// (real, effective, saved) is varied on its own.
     #[test]
-    fn a_file_a_saved_or_real_uid_owns_is_refused() {
+    fn a_file_any_uid_slot_owns_is_refused() {
         const OWNER_UID: u32 = 4000;
-        // Order is real, effective, saved: the owner in each non-effective slot.
-        for uids in [
-            vec![AGENT_UID, AGENT_UID, OWNER_UID],
-            vec![OWNER_UID, AGENT_UID, AGENT_UID],
+        let s = st(2, OWNER_UID, OTHER_GID, 0o100_555);
+        for (slot, uids) in [
+            ("real", vec![OWNER_UID, AGENT_UID, AGENT_UID]),
+            ("effective", vec![AGENT_UID, OWNER_UID, AGENT_UID]),
+            ("saved", vec![AGENT_UID, AGENT_UID, OWNER_UID]),
         ] {
-            let id = Identity {
-                uids: uids.clone(),
-                ..agent()
-            };
-            let s = st(2, OWNER_UID, OTHER_GID, 0o100_555);
+            let id = Identity { uids, ..agent() };
             assert_eq!(
                 link_verdict(&s, || Some(id)),
                 LinkVerdict::WritableHardLink,
-                "uids {uids:?}"
+                "{slot} uid owns the file"
             );
         }
+        // No slot owns it and the mode has no write bit: still trusted.
+        assert_eq!(link_verdict(&s, || Some(agent())), LinkVerdict::Trusted);
     }
 
-    /// Likewise a reachable gid: group class through a saved gid, and other
-    /// class through any gid that is not the file's.
+    /// Likewise a reachable gid, whichever slot holds it: group class through
+    /// that gid, and other class through any gid that is not the file's.
     #[test]
     fn every_reachable_gid_picks_its_class() {
         let id = |gids: Vec<u32>| Identity {
@@ -419,20 +421,55 @@ mod tests {
             ..agent()
         };
         let group_w = st(2, ROOT_UID, OTHER_GID, 0o100_775);
-        assert_eq!(
-            link_verdict(&group_w, || Some(id(vec![AGENT_GID, AGENT_GID, OTHER_GID]))),
-            LinkVerdict::WritableHardLink
-        );
+        for (slot, gids) in [
+            ("real", vec![OTHER_GID, AGENT_GID, AGENT_GID]),
+            ("effective", vec![AGENT_GID, OTHER_GID, AGENT_GID]),
+            ("saved", vec![AGENT_GID, AGENT_GID, OTHER_GID]),
+        ] {
+            assert_eq!(
+                link_verdict(&group_w, || Some(id(gids.clone()))),
+                LinkVerdict::WritableHardLink,
+                "{slot} gid is the file's group"
+            );
+        }
         let other_w = st(2, ROOT_UID, OTHER_GID, 0o100_757);
-        assert_eq!(
-            link_verdict(&other_w, || Some(id(vec![OTHER_GID, OTHER_GID, AGENT_GID]))),
-            LinkVerdict::WritableHardLink
-        );
+        // One slot is not the file's gid while the others are: that gid
+        // reaches the other class.
+        for (slot, gids) in [
+            ("real", vec![AGENT_GID, OTHER_GID, OTHER_GID]),
+            ("effective", vec![OTHER_GID, AGENT_GID, OTHER_GID]),
+            ("saved", vec![OTHER_GID, OTHER_GID, AGENT_GID]),
+        ] {
+            assert_eq!(
+                link_verdict(&other_w, || Some(id(gids.clone()))),
+                LinkVerdict::WritableHardLink,
+                "{slot} gid is not the file's group"
+            );
+        }
         // Only the file's gid, and the group class is not writable.
         assert_eq!(
             link_verdict(&other_w, || Some(id(vec![OTHER_GID; 3]))),
             LinkVerdict::Trusted
         );
+    }
+
+    /// No gid known at all is still the "other" class: an other-writable file
+    /// is refused rather than judged unwritable (fail closed).
+    #[test]
+    fn an_empty_gid_list_fails_closed() {
+        let id = || Identity {
+            gids: Vec::new(),
+            groups: Vec::new(),
+            ..agent()
+        };
+        let other_w = st(2, ROOT_UID, OTHER_GID, 0o100_757);
+        assert_eq!(
+            link_verdict(&other_w, || Some(id())),
+            LinkVerdict::WritableHardLink
+        );
+        // Not writable by other: still trusted.
+        let not_w = st(2, ROOT_UID, OTHER_GID, 0o100_755);
+        assert_eq!(link_verdict(&not_w, || Some(id())), LinkVerdict::Trusted);
     }
 
     /// The permitted set decides, not the effective one: `capset` raises a
