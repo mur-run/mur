@@ -115,3 +115,30 @@ fn quoted_or_argument_braces_are_not_delimiters() {
     .collect();
     assert!(refused.is_empty(), "refused: {refused:#?}");
 }
+
+/// Review finding I4 on #2975: a keyword opened inside a group (`{ if`) must
+/// not make the line fail, or the tier deny-list scan loses every segment
+/// already expanded before it.
+#[test]
+fn a_keyword_opened_inside_a_group_keeps_the_scan() {
+    let line = r#"for X in push; do git "$X"; done; { if true; then echo ok; fi; }"#;
+    let segs = super::expand_for_scan(tokenize(line).expect("tokenizes"));
+    assert!(segs.is_some(), "scan dropped the whole line: {line}");
+    for opener in [
+        "if true; then",
+        "while false; do",
+        "until true; do",
+        "for i in 1; do",
+    ] {
+        let closer = if opener.starts_with("if") {
+            "fi"
+        } else {
+            "done"
+        };
+        let line = format!("{{ {opener} echo ok; {closer}; }}");
+        assert!(
+            super::expand_for_scan(tokenize(&line).expect("tokenizes")).is_some(),
+            "scan refused a balanced block: {line}"
+        );
+    }
+}

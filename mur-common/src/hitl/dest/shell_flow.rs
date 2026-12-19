@@ -165,6 +165,28 @@ fn strip_keywords(seg: &[Word]) -> &[Word] {
     s
 }
 
+/// The blocks a segment's head opens, in order: leading keywords and `{`
+/// interleave freely (`{ if`, `if {`, `{ {`). `for` and `case` end the walk,
+/// since the word after them is a name or a subject, never a keyword.
+fn head_blocks(seg: &[Word]) -> Vec<Block> {
+    let mut out = Vec::new();
+    for w in seg {
+        if w.quoted {
+            break;
+        }
+        let t = w.text.as_str();
+        if t == "{" || LEADING_KEYWORDS.contains(&t) {
+            out.extend(opens(t));
+        } else {
+            if matches!(t, "for" | "case") {
+                out.extend(opens(t));
+            }
+            break;
+        }
+    }
+    out
+}
+
 /// Which names [`binding`] accepts.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Names {
@@ -473,29 +495,28 @@ fn expand_with(
     for (idx, seg) in segs.iter().enumerate() {
         let s = strip_keywords(seg);
         let keywords = &seg[..seg.len() - s.len()];
-        // `{ {` and `{ case` open several groups in one segment: count each.
-        let groups: Vec<Block> = s
-            .iter()
-            .map_while(|w| (!w.quoted).then(|| opens(&w.text)).flatten())
-            .take_while(|b| matches!(b, Block::Brace | Block::Case))
-            .collect();
-        let top = blocks.is_empty() && keywords.is_empty() && groups.is_empty() && sure_seps[idx];
-        blocks.extend(keywords.iter().filter_map(|w| opens(&w.text)));
+        let opened = head_blocks(seg);
+        let group_head = s
+            .first()
+            .is_some_and(|w| !w.quoted && matches!(w.text.as_str(), "{" | "case"));
+        let top = blocks.is_empty() && keywords.is_empty() && !group_head && sure_seps[idx];
+        // `{ {`, `{ if`, `if {`, `{ case`: every opener at the head, in order.
+        blocks.extend(opened);
         if s.is_empty() {
             continue;
         }
-        blocks.extend(groups);
-        if s[0].text == "for" && !s[0].quoted {
-            blocks.push(Block::Loop);
-        }
         if !s[0].quoted
             && let Some(kind) = closes(&s[0].text)
+            && blocks.pop() != Some(kind)
         {
             // A closer with nothing of its kind open is not a shape this
-            // pass models: refuse rather than guess which block it ends.
-            if blocks.pop() != Some(kind) {
+            // pass models. The proof refuses rather than guess which block
+            // it ends; the deny-list scan keeps going, because dropping the
+            // line would hide every value already expanded from it (I4).
+            if names == Names::Proof {
                 return None;
             }
+            blocks.clear();
         }
         if STANDALONE_KEYWORDS.contains(&s[0].text.as_str()) && !s[0].quoted {
             if s.len() > 1 {
