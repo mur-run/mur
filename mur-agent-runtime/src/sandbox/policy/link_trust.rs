@@ -117,7 +117,8 @@ pub(super) fn link_verdict(st: &FileStat, who: impl FnOnce() -> Option<Identity>
 
 impl Identity {
     /// Whether this identity can write `st`'s contents, now or after a
-    /// `chmod` it may make; `None` when an ACL it would need is unknown.
+    /// `chmod` it may make; `None` when an ACL it would need, or every gid
+    /// it holds, is unknown.
     /// The owner, the superuser and a privileged process always can; else
     /// the POSIX class each reachable gid puts it in — group (any of its
     /// gids or supplementary groups), else other — decides, unless an
@@ -126,12 +127,15 @@ impl Identity {
         if self.privileged || self.uids.contains(&SUPERUSER) || self.uids.contains(&st.uid) {
             return Some(true);
         }
+        // A process always holds a gid; none known means it is unread, and
+        // the class it puts the agent in cannot be judged (#2978).
+        if self.gids.is_empty() {
+            return None;
+        }
         // Supplementary groups stay whatever gid it switches to.
         let in_groups = self.groups.contains(&st.gid);
         let as_group = in_groups || self.gids.contains(&st.gid);
-        // No gid known at all is judged as "other": fail closed.
-        let as_other =
-            !in_groups && (self.gids.is_empty() || self.gids.iter().any(|g| *g != st.gid));
+        let as_other = !in_groups && self.gids.iter().any(|g| *g != st.gid);
         if (as_group && st.mode & MODE_WRITE_GROUP != 0)
             || (as_other && st.mode & MODE_WRITE_OTHER != 0)
         {
@@ -453,23 +457,36 @@ mod tests {
         );
     }
 
-    /// No gid known at all is still the "other" class: an other-writable file
-    /// is refused rather than judged unwritable (fail closed).
+    /// No gid known at all is unknown, whichever class bit is set: the
+    /// unread gid may be the file's group or not (#2978). The owner and the
+    /// superuser are still judged without one.
     #[test]
-    fn an_empty_gid_list_fails_closed() {
-        let id = || Identity {
+    fn an_empty_gid_list_is_unknown() {
+        let id = |uids: Vec<u32>| Identity {
+            uids,
             gids: Vec::new(),
             groups: Vec::new(),
             ..agent()
         };
-        let other_w = st(2, ROOT_UID, OTHER_GID, 0o100_757);
+        for mode in [0o100_775, 0o100_757, 0o100_755] {
+            assert_eq!(
+                link_verdict(&st(2, ROOT_UID, OTHER_GID, mode), || Some(id(
+                    vec![AGENT_UID; 3]
+                ))),
+                LinkVerdict::Unknown,
+                "mode {mode:o}"
+            );
+        }
+        let owned = st(2, AGENT_UID, OTHER_GID, 0o100_755);
         assert_eq!(
-            link_verdict(&other_w, || Some(id())),
+            link_verdict(&owned, || Some(id(vec![AGENT_UID; 3]))),
             LinkVerdict::WritableHardLink
         );
-        // Not writable by other: still trusted.
-        let not_w = st(2, ROOT_UID, OTHER_GID, 0o100_755);
-        assert_eq!(link_verdict(&not_w, || Some(id())), LinkVerdict::Trusted);
+        let root_owned = st(2, ROOT_UID, OTHER_GID, 0o100_755);
+        assert_eq!(
+            link_verdict(&root_owned, || Some(id(vec![ROOT_UID; 3]))),
+            LinkVerdict::WritableHardLink
+        );
     }
 
     /// The permitted set decides, not the effective one: `capset` raises a
