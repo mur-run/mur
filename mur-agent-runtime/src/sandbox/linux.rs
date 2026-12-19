@@ -183,10 +183,9 @@ fn add_file_exec_rules(
     access: landlock::BitFlags<AccessFs>,
     deny: &[PathBuf],
 ) -> anyhow::Result<landlock::RulesetCreated> {
-    let files =
-        super::policy::exec_files::open_exec_files(&policy.spawn_allowed_paths, deny, |p| {
-            policy.interp_grantable(p)
-        });
+    let files = policy.with_exec_judge(|judge| {
+        super::policy::exec_files::open_exec_files(&policy.spawn_allowed_paths, deny, judge)
+    });
     for f in files {
         created = created
             .add_rule(landlock::PathBeneath::new(f.file, access))
@@ -280,9 +279,13 @@ mod credential_link_probe;
 #[cfg(all(test, target_os = "linux"))]
 mod literal_exec_probe;
 #[cfg(all(test, target_os = "linux"))]
+mod redirected_interp_probe;
+#[cfg(all(test, target_os = "linux"))]
 mod strict_exec_probe;
 #[cfg(all(test, target_os = "linux"))]
 mod unix_connect_probe;
+#[cfg(all(test, target_os = "linux"))]
+mod writable_literal_interp_probe;
 
 #[cfg(test)]
 mod tests {
