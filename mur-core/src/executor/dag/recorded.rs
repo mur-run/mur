@@ -139,10 +139,15 @@ pub(super) fn legacy_result_keys(
         .collect()
 }
 
+/// Whether `e` is a `ToolResult` of `sid` in this run. A run with no
+/// `run_id` writes rows that carry none, so it matches exactly those: the
+/// same scope its deterministic keys already had (they hash an empty id),
+/// and without it a resume never found the `result#r{n}` row of a step it
+/// had re-run, and ran that step again every time.
 fn of_step(e: &ChannelEvent, run_id: &str, sid: &str) -> bool {
+    let recorded = e.payload.get("run_id").and_then(|v| v.as_str());
     e.kind == EventKind::ToolResult
-        && !run_id.is_empty()
-        && e.payload.get("run_id").and_then(|v| v.as_str()) == Some(run_id)
+        && recorded == (!run_id.is_empty()).then_some(run_id)
         && e.payload.get("step_id").and_then(|v| v.as_str()) == Some(sid)
 }
 
@@ -169,10 +174,7 @@ pub(super) fn step_latest_result<'e>(
 /// carried a `run_id` are matched by their deterministic keys, `legacy_keys`
 /// ([`legacy_result_keys`]).
 ///
-/// A run with no `run_id` matches nothing but that legacy key, and a
-/// delegation's key carries its child task id — so a delegation in such a
-/// run is never found and always re-dispatched on resume, as it was before
-/// delegations recorded results at all.
+/// A run with no `run_id` matches the rows that carry none ([`of_step`]).
 ///
 /// Only the latest row counts: a rerun that failed must not leave an older
 /// success standing in for the step, or its dependents resume on outputs
@@ -242,19 +244,19 @@ pub(super) fn current_rerun(events: &[ChannelEvent], run_id: &str, sid: &str) ->
 /// The rerun generation this dispatch of `sid` runs under. A step named in
 /// `--rerun`, or — on a plain resume — one whose latest result failed, runs
 /// again under the next generation, so none of its keys collide with the
-/// attempt it replaces. A retry stays in its dispatch's generation: the
-/// failed attempt it follows is already this run's. Anything else is 0.
+/// attempt it replaces. Anything else is 0.
+///
+/// Only a dispatch asks: its retries run under the generation it settled,
+/// handed over in [`StepTry`]. Re-read from the log instead, a retry whose
+/// failed attempt's row was never written would fall back a generation and
+/// write under the keys of the run it replaces.
 pub(super) fn rerun_generation(
     events: &[ChannelEvent],
     opts: &DagExecOptions<'_>,
     sid: &str,
-    attempt: u32,
     latest: Option<&ChannelEvent>,
 ) -> u32 {
-    if attempt > 0 {
-        current_rerun(events, &opts.run_id, sid)
-    } else if opts.rerun.contains(sid)
-        || (opts.rerun.is_empty() && latest.is_some_and(|e| !succeeded(e)))
+    if opts.rerun.contains(sid) || (opts.rerun.is_empty() && latest.is_some_and(|e| !succeeded(e)))
     {
         next_rerun(events, &opts.run_id, sid)
     } else {
@@ -352,28 +354,52 @@ pub(super) fn kept_output(
     {
         return Some(Ok((reply, None)));
     }
-    if opts.rerun.is_empty() || opts.rerun.contains(sid) {
+    if !excluded_by_rerun(opts, sid) {
         return None;
     }
-    Some(Err({
-        let reason = format!(
-            "step {sid} has no successful recorded result in run {}; --rerun runs only \
-             the steps it names, so it was not dispatched — name it in --rerun to run it again",
-            opts.run_id
-        );
-        eprintln!("  Step {sid}: {reason}");
-        Box::new(StepResult {
-            exit_code: 1,
-            output_text: reason,
-            duration_ms: 0,
-            failed_step: Some(step.description.clone()),
-            success: false,
-            blocked: false,
-            stopped: false,
-            cancel_refused: false,
-            usage: TokenUsage::default(),
-        })
-    }))
+    Some(Err(rerun_refusal(opts, sid, step)))
+}
+
+/// Which try of a step this is: `retry` 0 is its dispatch, `n` its `n`th
+/// retry. `rerun` is the generation the dispatch settled — `None` until it
+/// has — and every retry runs under that same one.
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct StepTry {
+    pub(super) retry: u32,
+    pub(super) rerun: Option<u32>,
+}
+
+/// Whether `--rerun` leaves `sid` out: this is a rerun, and `sid` is not
+/// one of the steps it names. Such a step may only hand on what it recorded.
+pub(super) fn excluded_by_rerun(opts: &DagExecOptions<'_>, sid: &str) -> bool {
+    !opts.rerun.is_empty() && !opts.rerun.contains(sid)
+}
+
+/// The failure of a step [`excluded_by_rerun`] that has nothing recorded
+/// to hand on — or that failed anyway and came up for a retry. Either way it
+/// is not dispatched: a rerun runs exactly the steps it names (#2954).
+pub(super) fn rerun_refusal(
+    opts: &DagExecOptions<'_>,
+    sid: &str,
+    step: &ProcedureStep,
+) -> Box<StepResult> {
+    let reason = format!(
+        "step {sid} has no successful recorded result in run {}; --rerun runs only \
+         the steps it names, so it was not dispatched — name it in --rerun to run it again",
+        opts.run_id
+    );
+    eprintln!("  Step {sid}: {reason}");
+    Box::new(StepResult {
+        exit_code: 1,
+        output_text: reason,
+        duration_ms: 0,
+        failed_step: Some(step.description.clone()),
+        success: false,
+        blocked: false,
+        stopped: false,
+        cancel_refused: false,
+        usage: TokenUsage::default(),
+    })
 }
 
 /// The reply of a delegation recorded before delegations wrote a

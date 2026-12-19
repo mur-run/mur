@@ -56,15 +56,34 @@ pub(super) fn resolve(
             run.state
         );
     }
-    let goal = super::super::jobs::list_jobs_raw(mur_home, name)?
+    let job = super::super::jobs::list_jobs_raw(mur_home, name)?
         .into_iter()
-        .find(|j| j.run_id.as_deref() == Some(run_id.as_str()))
-        .map_or_else(|| fleet.goal.clone(), |j| j.text);
+        .find(|j| j.run_id.as_deref() == Some(run_id.as_str()));
+    let goal = match job {
+        Some(j) => j.text,
+        None => {
+            eprintln!("  warning: {}", standing_goal_warning(name, &run_id));
+            fleet.goal.clone()
+        }
+    };
     Ok(RerunPlan {
         run_id,
         goal,
         steps,
     })
+}
+
+/// Said when a rerun's run has no job record, so it replays the fleet's
+/// standing goal *as it is now*. That is the goal the run had if it ran on
+/// the standing goal and nobody edited it since; if either is false, each
+/// step's sub-goal differs from the original run's, and the operator should
+/// know before trusting the comparison.
+pub(super) fn standing_goal_warning(fleet: &str, run_id: &str) -> String {
+    format!(
+        "run `{run_id}` has no job record, so --rerun uses fleet '{fleet}'s current \
+         standing goal; if that goal changed since the run, the rerun steps get \
+         different sub-goals than the original run did"
+    )
 }
 
 /// The named steps, checked against the procedure, plus — with

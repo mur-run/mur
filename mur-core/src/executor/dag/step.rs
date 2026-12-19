@@ -58,9 +58,10 @@ pub(super) async fn execute_step(
     step: &ProcedureStep,
     opts: &DagExecOptions<'_>,
     step_index: usize,
-    attempt: u32,
+    attempt: &mut StepTry,
     mur_home: &Path,
 ) -> StepResult {
+    let (attempt, dispatched) = (attempt.retry, &mut attempt.rerun);
     let start = std::time::Instant::now();
     let sid = step.id.clone().unwrap_or_else(|| step_index.to_string());
     let observer_agent = step.delegate_to.clone();
@@ -91,13 +92,13 @@ pub(super) async fn execute_step(
         );
         return stopped_result(start.elapsed().as_millis() as u64);
     }
-    emit(StepEventKind::Started, TokenUsage::default(), None);
     // The channel this run already wrote, read once: the resume cursor and a
     // rerun's generation both come from it.
     let events = match load_history(mur_home, opts.channel_id.as_deref(), &sid, step) {
         Ok(events) => events,
         Err(failed) => {
             let reason = step_failure_reason(&failed);
+            emit(StepEventKind::Started, TokenUsage::default(), None);
             emit(StepEventKind::Failed, TokenUsage::default(), reason);
             return *failed;
         }
@@ -105,8 +106,22 @@ pub(super) async fn execute_step(
     // #2954: the step's latest recorded result in this run — the resume
     // cursor's only evidence that it is done.
     let latest = step_latest_result(&events, opts, &sid, step);
-    let rerun = rerun_generation(&events, opts, &sid, attempt, latest);
+    // A retry runs under its dispatch's generation, handed over rather than
+    // re-read: the failed attempt's row may never have been written.
+    let rerun = *dispatched.get_or_insert_with(|| rerun_generation(&events, opts, &sid, latest));
     set_attempt(&current, StepAttempt::new(rerun, attempt, false));
+    // A retry of a step `--rerun` did not name is refused like its first
+    // attempt was: only the named steps may run (#2954).
+    if attempt > 0 && excluded_by_rerun(opts, &sid) {
+        let failed = rerun_refusal(opts, &sid, step);
+        emit(StepEventKind::Started, TokenUsage::default(), None);
+        emit(
+            StepEventKind::Failed,
+            TokenUsage::default(),
+            step_failure_reason(&failed),
+        );
+        return *failed;
+    }
     // Retries reuse (run_id, step_id); without an attempt discriminator a
     // succeeding retry's events collide with the failed attempt's idem keys and
     // are dropped by the dedup-aware writer. attempt 0 of the original
@@ -133,6 +148,7 @@ pub(super) async fn execute_step(
             Ok(kept) => kept,
             Err(failed) => {
                 let reason = step_failure_reason(&failed);
+                emit(StepEventKind::Started, TokenUsage::default(), None);
                 emit(StepEventKind::Failed, TokenUsage::default(), reason);
                 return *failed;
             }
@@ -144,9 +160,14 @@ pub(super) async fn execute_step(
         }
         let generation = latest.map_or(0, recorded_rerun);
         set_attempt(&current, StepAttempt::new(generation, 0, true));
+        emit(StepEventKind::Started, TokenUsage::default(), None);
         emit(StepEventKind::Done, TokenUsage::default(), None);
         return skipped_result(output_text);
     }
+
+    // Only now is it known which attempt this is, so `Started` reports it
+    // right while the step runs (#2954).
+    emit(StepEventKind::Started, TokenUsage::default(), None);
 
     if rerun > 0 {
         eprintln!("  Step {sid}: re-running (rerun {rerun}) — earlier results kept");

@@ -706,6 +706,9 @@ mod resume_dep_output_tests;
 #[path = "dag/retry_resume_tests.rs"]
 mod retry_resume_tests;
 #[cfg(all(test, unix))]
+#[path = "dag/review_fix_tests.rs"]
+mod review_fix_tests;
+#[cfg(all(test, unix))]
 #[path = "dag/stop_gaps_tests.rs"]
 mod stop_gaps_tests;
 #[cfg(test)]
