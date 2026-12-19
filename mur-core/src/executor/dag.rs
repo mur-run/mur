@@ -13,6 +13,7 @@
 mod dep_spill;
 mod graph;
 mod late_usage;
+mod recorded;
 mod run;
 mod step;
 mod stop;
@@ -22,6 +23,7 @@ use dep_spill::*;
 pub(crate) use graph::validate_steps;
 use graph::*;
 pub(crate) use late_usage::{Recovered, recover_turn_usage_blocking, wait_budget};
+use recorded::*;
 pub use run::*;
 use step::*;
 pub(crate) use stop::STOP_POLL_INTERVAL;
@@ -644,6 +646,9 @@ mod pause_outcome_tests;
 #[cfg(test)]
 #[path = "dag/rerun_delegation_tests.rs"]
 mod rerun_delegation_tests;
+#[cfg(test)]
+#[path = "dag/resume_dep_output_tests.rs"]
+mod resume_dep_output_tests;
 #[cfg(all(test, unix))]
 #[path = "dag/stop_gaps_tests.rs"]
 mod stop_gaps_tests;

@@ -271,17 +271,22 @@ pub(super) async fn execute_step(
         let result_key = idem_key(cid, &opts.run_id, &sid, &key("result"));
         if let Ok(svc) = ChannelService::open(mur_home)
             && let Ok(evs) = svc.load_events(cid)
-            && evs.iter().any(|e| {
+            && let Some(done) = evs.iter().find(|e| {
                 e.kind == mur_common::channel::EventKind::ToolResult
                     && e.idempotency_key.as_deref() == Some(result_key.as_str())
                     && e.payload.get("success").and_then(|v| v.as_bool()) == Some(true)
             })
         {
             eprintln!("  Step {sid}: already completed (resume) — skipping");
+            // #2954: hand the recorded output on, or dependents run blind.
+            let (output_text, _) = recorded_output(&done.payload);
+            if let Some(warning) = recorded_output_warning(&sid, &done.payload) {
+                eprintln!("  warning: {warning}");
+            }
             emit(StepEventKind::Done, TokenUsage::default(), None);
             return StepResult {
                 exit_code: 0,
-                output_text: String::new(),
+                output_text,
                 duration_ms: 0,
                 failed_step: None,
                 success: true,
@@ -682,7 +687,7 @@ pub(super) async fn execute_step(
     let result = execute_step_inner(step, opts, step_index).await;
 
     if let Some(cid) = opts.channel_id.as_deref() {
-        let excerpt = truncate_chars(&result.output_text, CHANNEL_EXCERPT_MAX_CHARS);
+        let (excerpt, truncated) = output_excerpt(&result.output_text);
         // Use the deterministic idem_key so the resume cursor can match this row.
         let result_key = idem_key(cid, &opts.run_id, &sid, &key("result"));
         let _ = ChannelService::open(mur_home).and_then(|svc| {
@@ -697,6 +702,7 @@ pub(super) async fn execute_step(
                     "exit_code": result.exit_code,
                     "success": result.success,
                     "output": excerpt,
+                    "truncated": truncated,
                 }),
                 Some(result_key),
             )
