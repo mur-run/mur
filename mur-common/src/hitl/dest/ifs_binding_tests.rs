@@ -43,6 +43,10 @@ const UNTRACKED_IFS_FORMS: &[&str] = &[
     r#"echo "${IFS:=s}""#,
     "unset IFS",
     "unset -v IFS",
+    "test -v 'a[IFS=1]'",
+    r#"[ -v "a[IFS=1]" ]"#,
+    "n=IFS=1; test -v 'a[n]'",
+    "k='a[IFS=1]'; test -v \"$k\"",
 ];
 
 /// Controls: the same lines without the `IFS` form are reads, so a `None`
@@ -381,5 +385,22 @@ fn the_third_review_forms_really_assign_in_bash() {
             "<1>",
             "form did not assign IFS: {form}"
         );
+    }
+}
+
+/// An array index under `test -v` is arithmetic and can run a command,
+/// whatever the line binds; plain `test` operands stay reads.
+#[test]
+fn a_test_operand_with_an_array_index_is_held() {
+    for cmd in [
+        "test -v 'a[$(touch pwned)]'",
+        "[ -v 'a[$(touch pwned)]' ]",
+        "t=test; $t -v 'a[$(touch pwned)]'",
+        "k='a[$(touch pwned)]'; test -v \"$k\"",
+    ] {
+        assert_eq!(scope(cmd), None, "cmd: {cmd}");
+    }
+    for cmd in ["test -v a", "test -f README.md", "[ -n s ]"] {
+        assert_eq!(scope(cmd).as_deref(), Some("local:ro"), "cmd: {cmd}");
     }
 }
