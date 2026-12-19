@@ -195,10 +195,11 @@ gated at two layers:
      has. A literal or interpreter whose
      name the agent could redirect (it, or a symlink on its path, sits
      under a write grant) binds only a file the agent can already read
-     and execute through a directory grant — in Strict, where read grants
-     carry no `Execute`, that means an exec directory (#2965); and an
-     allowlisted literal inside a read-protected path is dropped with a
-     warning.
+     through a directory grant; and an allowlisted literal inside a
+     read-protected path is dropped with a warning. Only read reach is
+     compared: in Strict, where read grants carry no `Execute`, such a
+     name can still make an already-readable file executable — a known
+     limit tracked in #2965.
    - **Windows**: the Job Object only caps memory and disables child
      breakaway; there is no exec-path allowlist enforcement at the OS
      layer — `spawn_allowed_paths` is enforced at the B0 hook layer only.

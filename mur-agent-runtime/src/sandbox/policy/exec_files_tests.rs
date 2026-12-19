@@ -60,20 +60,9 @@ fn judge<'a>(
     readable: &'a dyn Fn(&Path) -> bool,
     grantable: &'a dyn Fn(&Path) -> bool,
 ) -> ExecJudge<'a> {
-    judge_x(unredirectable, readable, &any, grantable)
-}
-
-/// [`judge`] with the exec reach spelled out too (#2965).
-fn judge_x<'a>(
-    unredirectable: &'a dyn Fn(&Path) -> bool,
-    readable: &'a dyn Fn(&Path) -> bool,
-    executable: &'a dyn Fn(&Path) -> bool,
-    grantable: &'a dyn Fn(&Path) -> bool,
-) -> ExecJudge<'a> {
     ExecJudge {
         unredirectable,
         readable,
-        executable,
         grantable,
     }
 }
@@ -479,44 +468,6 @@ fn a_redirectable_literal_binds_only_a_file_already_readable() {
         paths(&open_exec_files(lits, &[], &j)),
         vec![outside.clone()]
     );
-}
-
-/// #2965 (#2931 review, High): the rule carries `Execute` as well as
-/// `ReadFile`, so a redirectable name binds only a file the agent can
-/// already read *and* execute. In Strict read grants carry no `Execute`:
-/// a link into a readable-only tree is refused by install and report
-/// alike, and kept once that tree is also executable.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-#[test]
-fn a_redirectable_name_binds_only_a_file_already_executable() {
-    let (_t, root) = root();
-    let work = root.join("work");
-    let usr = root.join("usr");
-    std::fs::create_dir(&work).unwrap();
-    std::fs::create_dir(&usr).unwrap();
-    let tool = usr.join("tool");
-    std::fs::write(&tool, b"#!/bin/sh\n").unwrap();
-    let link = work.join("tool");
-    std::os::unix::fs::symlink(&tool, &link).unwrap();
-    let lits = std::slice::from_ref(&link);
-    let not_writable = |p: &Path| !p.starts_with(&work);
-    let readable = |p: &Path| p.starts_with(&usr);
-    let nothing = |_: &Path| false;
-
-    let strict = judge_x(&not_writable, &readable, &nothing, &any);
-    assert!(open_exec_files(lits, &[], &strict).is_empty());
-    assert!(report_exec_files(lits, &[], &strict).is_empty());
-
-    let exec = judge_x(&not_writable, &readable, &readable, &any);
-    assert_eq!(
-        paths(&open_exec_files(lits, &[], &exec)),
-        vec![link.clone()]
-    );
-    assert_eq!(report_exec_files(lits, &[], &exec), vec![link.clone()]);
-
-    // Executable but not readable is refused too: both rights must be held.
-    let exec_only = judge_x(&not_writable, &nothing, &readable, &any);
-    assert!(open_exec_files(lits, &[], &exec_only).is_empty());
 }
 
 /// #2931 re-review (blocking): a trusted literal whose `PT_INTERP` names a
