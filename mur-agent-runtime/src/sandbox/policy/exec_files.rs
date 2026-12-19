@@ -112,6 +112,10 @@ pub(crate) struct ExecJudge<'a> {
     /// Already readable to the agent through a read, write or exec
     /// directory grant, so a rule on it adds no read reach.
     pub readable: &'a dyn Fn(&Path) -> bool,
+    /// Already executable to the agent through a directory grant carrying
+    /// `Execute`, so a rule on it adds no exec reach either. In Strict that
+    /// is the exec directories alone (#2965).
+    pub executable: &'a dyn Fn(&Path) -> bool,
     /// Not inside a read-protected credential path.
     pub grantable: &'a dyn Fn(&Path) -> bool,
 }
@@ -130,7 +134,8 @@ struct WalkStep {
 /// read (#2924): every literal opened once, judged on that descriptor —
 /// regular file, not a denied `mur` CLI file by identity, not refused by
 /// `grantable` on its written or opened path, and, when its name is one the
-/// agent could redirect, bound only to a file it can already read (#2921) —
+/// agent could redirect, bound only to a file it can already read and
+/// execute (#2921, #2965) —
 /// then its interpreters, under the same deny. A grantable literal that does
 /// not open is emitted without a file: the report lists it as configured,
 /// the install skips it.
@@ -204,16 +209,16 @@ fn walk_exec_files(literals: &[PathBuf], deny: &[PathBuf], judge: &ExecJudge<'_>
 /// Whether `name` — a literal, or an interpreter its `PT_INTERP` names — is
 /// one the agent could point elsewhere (it, or a name on its way to the
 /// file, sits under a write grant) and the file it now opens is not one the
-/// agent can already read (#2931 review, Critical; re-review for
+/// agent can already read and execute (#2931 review, Critical; re-review for
 /// `PT_INTERP`). Both rules carry `ReadFile`, so such a name would turn a
 /// swapped symlink into a read grant on any file the uid can open. An
 /// unknown opened path refuses.
 ///
-/// Only read reach is compared (#2931 qa review): `readable` is the
-/// `ReadFile` directory grants, whatever `Execute` they carry. The rule
-/// also carries `Execute`, so in Strict — where read grants carry none — a
-/// redirected name can still make an already-readable file executable.
-/// That is a known limit, not something this check claims to close.
+/// Both rights the rule carries are compared: the file must already be
+/// readable (`ReadFile` directory grants) *and* executable (directory
+/// grants carrying `Execute`). Read reach alone was not enough: in Strict
+/// read grants carry no `Execute`, so a redirected name could make an
+/// already-readable file executable (#2965, #2931 review).
 ///
 /// A name counts as trusted only if the object actually opened is trusted
 /// too, as in [`literal_trusted`]: `unredirectable` walks path text, so a
@@ -228,14 +233,14 @@ fn redirected(name: &Path, f: &File, judge: &ExecJudge<'_>) -> bool {
     if trusted {
         return false;
     }
-    let readable = real.is_some_and(|r| (judge.readable)(&r));
-    if !readable {
+    let reached = real.is_some_and(|r| (judge.readable)(&r) && (judge.executable)(&r));
+    if !reached {
         tracing::warn!(
             path = %name.display(),
-            "exec file's name is writable by the agent and its file is not otherwise readable; not granted"
+            "exec file's name is writable by the agent and its file is not otherwise readable and executable; not granted"
         );
     }
-    !readable
+    !reached
 }
 
 /// The interpreters `literal`'s open file grants: `None` when
@@ -313,8 +318,8 @@ fn literal_real_path(literal: &Path, f: &File) -> Option<PathBuf> {
 /// under a write grant would rewrite the file the allowlisted name passes
 /// as, and a path test cannot see it — but only if the uid can write the
 /// inode (or own it, or an ACL or capability may let it), so a multi-name
-/// file it cannot write is trusted ([`link_verdict`], #2931 review). An unknown opened path, owner, mode,
-/// identity or link count refuses.
+/// file it cannot write is trusted ([`link_verdict`], #2931 review). An
+/// unknown opened path, owner, mode, identity or link count refuses.
 fn literal_trusted(literal: &Path, f: &File, unredirectable: &impl Fn(&Path) -> bool) -> bool {
     let warn = |why: &str| {
         tracing::warn!(path = %literal.display(), why, "exec literal's ELF interpreter is not granted");

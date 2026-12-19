@@ -12,33 +12,49 @@
 //! part of it errs towards yes (#2931 qa review):
 //! - The owner can always write: `chmod` needs no write bit and Landlock
 //!   (ABI ≤ 6) does not restrict it, so a 0555 file the uid owns is one
-//!   `chmod u+w` away from rewritable.
-//! - The superuser, and a process holding `CAP_CHOWN`, `CAP_DAC_OVERRIDE`
-//!   or `CAP_FOWNER`, can write any file.
+//!   `chmod u+w` away from rewritable. "The uid" is any of the real,
+//!   effective and saved uids: `seteuid` switches between them with no
+//!   capability (and the gids likewise).
+//! - The superuser can write any file, and so can a Linux process with any
+//!   capability in its permitted set: `capset` raises a permitted one into
+//!   the effective set at will, and `CAP_SETUID`, `CAP_SYS_ADMIN` and the
+//!   like reach a write as surely as `CAP_DAC_OVERRIDE` does.
 //! - Otherwise the POSIX group / other write bit decides — unless the file
 //!   carries an extended ACL, which may grant more than the mode shows.
 //!   Linux reads the ACL xattrs; where they cannot be read (other
 //!   platforms, which only run the reach report) the ACL is unknown.
 //!
 //! Everything unknown refuses (fail closed).
+//!
+//! The verdict describes the file as it stands when it is asked — at the
+//! seal — and nothing earlier. A link count of one proves no second name
+//! exists *now*; it does not prove the contents were never rewritten
+//! through a name since removed. That is the same trust boundary every
+//! literal has (`exec_files`: trusted as it stands when the agent seals):
+//! whoever rewrote it before the seal already chose what it runs. What the
+//! check closes is a second name that outlives the seal, through which the
+//! sealed agent could rewrite the file the allowlisted name passes as.
 
 // Only unix reads a descriptor's owner and mode; elsewhere the answer is "unknown".
 #![cfg_attr(not(unix), allow(dead_code))]
 
 use std::fs::File;
 
-/// Write bit of the owner / group / other class in `st_mode`.
-const MODE_WRITE_OWNER: u32 = 0o200;
+/// Write bit of the group / other class in `st_mode`. The owner's is never
+/// read: the owner can always set it.
 const MODE_WRITE_GROUP: u32 = 0o020;
 const MODE_WRITE_OTHER: u32 = 0o002;
 /// The uid that writes any file regardless of its mode.
 const SUPERUSER: u32 = 0;
-/// Linux capability bits that let a non-root process write, or re-own and
-/// then write, a file it would otherwise not: `CAP_CHOWN` (0),
-/// `CAP_DAC_OVERRIDE` (1), `CAP_FOWNER` (3).
-#[cfg(target_os = "linux")]
-const WRITE_CAPS: u64 = (1 << 0) | (1 << 1) | (1 << 3);
+/// The `/proc/self/status` field holding the permitted capability set.
+#[cfg(any(target_os = "linux", test))]
+const CAP_PERMITTED_FIELD: &str = "CapPrm:";
 /// The xattrs Linux stores an extended access ACL under (POSIX and NFSv4).
+///
+/// Network and userspace filesystems (FUSE, CIFS/SMB) may enforce access on
+/// the server and report mode bits that do not reflect it, with no ACL xattr
+/// to say so. The mode test cannot see that; such a mount is only as
+/// trustworthy as the mode bits it reports.
 #[cfg(target_os = "linux")]
 const ACL_XATTRS: [&std::ffi::CStr; 2] = [c"system.posix_acl_access", c"system.nfs4_acl"];
 
@@ -54,15 +70,17 @@ pub(super) struct FileStat {
     pub acl: Option<bool>,
 }
 
-/// The identity the sandboxed agent runs as: effective uid and gid plus its
-/// supplementary groups.
+/// Every identity the sandboxed agent can act as without a capability.
 #[derive(Debug, Clone)]
 pub(super) struct Identity {
-    pub euid: u32,
-    pub egid: u32,
+    /// Real, effective and saved uids (real and effective where the saved
+    /// one cannot be read).
+    pub uids: Vec<u32>,
+    /// Real, effective and saved gids, likewise.
+    pub gids: Vec<u32>,
+    /// Supplementary groups.
     pub groups: Vec<u32>,
-    /// Holds a capability that overrides file ownership or mode
-    /// ([`WRITE_CAPS`] on Linux).
+    /// Holds any capability (Linux: a non-empty permitted set).
     pub privileged: bool,
 }
 
@@ -101,18 +119,20 @@ impl Identity {
     /// Whether this identity can write `st`'s contents, now or after a
     /// `chmod` it may make; `None` when an ACL it would need is unknown.
     /// The owner, the superuser and a privileged process always can; else
-    /// the one POSIX class that applies — group (primary or supplementary),
-    /// else other — decides, unless an extended ACL may grant more.
+    /// the POSIX class each reachable gid puts it in — group (any of its
+    /// gids or supplementary groups), else other — decides, unless an
+    /// extended ACL may grant more.
     pub(super) fn can_write(&self, st: &FileStat) -> Option<bool> {
-        if self.euid == SUPERUSER || self.privileged || st.uid == self.euid {
+        if self.privileged || self.uids.contains(&SUPERUSER) || self.uids.contains(&st.uid) {
             return Some(true);
         }
-        let bit = if st.gid == self.egid || self.groups.contains(&st.gid) {
-            MODE_WRITE_GROUP
-        } else {
-            MODE_WRITE_OTHER
-        };
-        if st.mode & bit != 0 {
+        // Supplementary groups stay whatever gid it switches to.
+        let in_groups = self.groups.contains(&st.gid);
+        let as_group = in_groups || self.gids.contains(&st.gid);
+        let as_other = !in_groups && self.gids.iter().any(|g| *g != st.gid);
+        if (as_group && st.mode & MODE_WRITE_GROUP != 0)
+            || (as_other && st.mode & MODE_WRITE_OTHER != 0)
+        {
             return Some(true);
         }
         // An ACL can grant this uid write the mode bits do not show.
@@ -122,9 +142,7 @@ impl Identity {
     /// The running process's identity; `None` where it cannot be read.
     #[cfg(unix)]
     pub(super) fn current() -> Option<Self> {
-        // SAFETY: `geteuid` and `getegid` take no arguments, touch no memory
-        // and cannot fail.
-        let (euid, egid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        let (uids, gids) = ids()?;
         // SAFETY: a zero-length request only returns the group count and
         // never writes through the null pointer.
         let count = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
@@ -133,8 +151,8 @@ impl Identity {
         let got = unsafe { libc::getgroups(count, groups.as_mut_ptr()) };
         groups.truncate(usize::try_from(got).ok()?);
         Some(Self {
-            euid,
-            egid,
+            uids,
+            gids,
             groups,
             privileged: privileged()?,
         })
@@ -146,14 +164,51 @@ impl Identity {
     }
 }
 
-/// Whether the process holds a [`WRITE_CAPS`] capability, from the
-/// effective set in `/proc/self/status`; `None` where it cannot be read.
+/// Real, effective and saved uids and gids; `None` where they cannot be read.
+#[cfg(target_os = "linux")]
+fn ids() -> Option<(Vec<u32>, Vec<u32>)> {
+    let (mut ru, mut eu, mut su) = (0, 0, 0);
+    let (mut rg, mut eg, mut sg) = (0, 0, 0);
+    // SAFETY: each call writes three ids through valid, exclusive pointers.
+    let ok = unsafe {
+        libc::getresuid(&mut ru, &mut eu, &mut su) == 0
+            && libc::getresgid(&mut rg, &mut eg, &mut sg) == 0
+    };
+    ok.then(|| (vec![ru, eu, su], vec![rg, eg, sg]))
+}
+
+/// Real and effective ids. The saved ones are not read here; only the reach
+/// report runs on these platforms, and the unknown ACL already refuses any
+/// multi-name file the uid does not own.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn ids() -> Option<(Vec<u32>, Vec<u32>)> {
+    // SAFETY: these take no arguments, touch no memory and cannot fail.
+    let ids = unsafe {
+        (
+            vec![libc::getuid(), libc::geteuid()],
+            vec![libc::getgid(), libc::getegid()],
+        )
+    };
+    Some(ids)
+}
+
+/// Whether the process holds any capability, from `/proc/self/status`;
+/// `None` where it cannot be read.
 #[cfg(target_os = "linux")]
 fn privileged() -> Option<bool> {
-    let status = std::fs::read_to_string("/proc/self/status").ok()?;
-    let hex = status.lines().find_map(|l| l.strip_prefix("CapEff:"))?;
-    let eff = u64::from_str_radix(hex.trim(), 16).ok()?;
-    Some(eff & WRITE_CAPS != 0)
+    parse_caps(&std::fs::read_to_string("/proc/self/status").ok()?)
+}
+
+/// Whether a `/proc/<pid>/status` text has a non-empty permitted set.
+/// Permitted, not effective: `capset` raises any permitted capability into
+/// the effective set without asking.
+#[cfg(any(target_os = "linux", test))]
+fn parse_caps(status: &str) -> Option<bool> {
+    let hex = status
+        .lines()
+        .find_map(|l| l.strip_prefix(CAP_PERMITTED_FIELD))?;
+    let permitted = u64::from_str_radix(hex.trim(), 16).ok()?;
+    Some(permitted != 0)
 }
 
 /// Other Unix has no capability set to read; the superuser test covers
@@ -222,8 +277,8 @@ mod tests {
 
     fn agent() -> Identity {
         Identity {
-            euid: AGENT_UID,
-            egid: AGENT_GID,
+            uids: vec![AGENT_UID; 3],
+            gids: vec![AGENT_GID; 3],
             groups: vec![SUPP_GID],
             privileged: false,
         }
@@ -319,8 +374,8 @@ mod tests {
     #[test]
     fn the_superuser_can_write_any_multi_link_file() {
         let root = Identity {
-            euid: ROOT_UID,
-            egid: ROOT_UID,
+            uids: vec![ROOT_UID; 3],
+            gids: vec![ROOT_UID; 3],
             groups: Vec::new(),
             privileged: false,
         };
@@ -329,6 +384,68 @@ mod tests {
             link_verdict(&s, || Some(root)),
             LinkVerdict::WritableHardLink
         );
+    }
+
+    /// #2931 qa re-review: `seteuid` reaches the real and saved uids with no
+    /// capability, so a file any of them owns is the uid's own.
+    #[test]
+    fn a_file_a_saved_or_real_uid_owns_is_refused() {
+        const SAVED_UID: u32 = 4000;
+        let id = Identity {
+            uids: vec![AGENT_UID, AGENT_UID, SAVED_UID],
+            ..agent()
+        };
+        let s = st(2, SAVED_UID, OTHER_GID, 0o100_555);
+        assert_eq!(link_verdict(&s, || Some(id)), LinkVerdict::WritableHardLink);
+    }
+
+    /// Likewise a reachable gid: group class through a saved gid, and other
+    /// class through any gid that is not the file's.
+    #[test]
+    fn every_reachable_gid_picks_its_class() {
+        let id = |gids: Vec<u32>| Identity {
+            gids,
+            groups: Vec::new(),
+            ..agent()
+        };
+        let group_w = st(2, ROOT_UID, OTHER_GID, 0o100_775);
+        assert_eq!(
+            link_verdict(&group_w, || Some(id(vec![AGENT_GID, AGENT_GID, OTHER_GID]))),
+            LinkVerdict::WritableHardLink
+        );
+        let other_w = st(2, ROOT_UID, OTHER_GID, 0o100_757);
+        assert_eq!(
+            link_verdict(&other_w, || Some(id(vec![OTHER_GID, OTHER_GID, AGENT_GID]))),
+            LinkVerdict::WritableHardLink
+        );
+        // Only the file's gid, and the group class is not writable.
+        assert_eq!(
+            link_verdict(&other_w, || Some(id(vec![OTHER_GID; 3]))),
+            LinkVerdict::Trusted
+        );
+    }
+
+    /// The permitted set decides, not the effective one: `capset` raises a
+    /// permitted capability at will. Missing or malformed is unknown.
+    #[test]
+    fn caps_are_read_from_the_permitted_set() {
+        let status = |eff: &str, prm: &str| {
+            format!("Name:\tx\nCapInh:\t0\nCapPrm:\t{prm}\nCapEff:\t{eff}\n")
+        };
+        assert_eq!(
+            parse_caps(&status("0000000000000000", "0000000000000000")),
+            Some(false)
+        );
+        assert_eq!(
+            parse_caps(&status("0000000000000000", "0000000000000080")),
+            Some(true)
+        );
+        assert_eq!(
+            parse_caps(&status("000001ffffffffff", "000001ffffffffff")),
+            Some(true)
+        );
+        assert_eq!(parse_caps("Name:\tx\nCapEff:\t0\n"), None);
+        assert_eq!(parse_caps(&status("0", "not-hex")), None);
     }
 
     #[test]
@@ -357,7 +474,7 @@ mod tests {
     fn the_running_identity_is_readable() {
         let id = Identity::current().expect("identity");
         // SAFETY: `geteuid` takes no arguments and cannot fail.
-        assert_eq!(id.euid, unsafe { libc::geteuid() });
+        assert!(id.uids.contains(&unsafe { libc::geteuid() }));
     }
 
     /// A real file the test creates is owned by the running uid, so a
@@ -382,5 +499,86 @@ mod tests {
         std::fs::set_permissions(&a, std::fs::Permissions::from_mode(0o555)).unwrap();
         let s = file_stat(&f).unwrap();
         assert_eq!(link_verdict(&s, || Some(me)), LinkVerdict::WritableHardLink);
+    }
+
+    /// A fresh file carries no ACL: the real `fgetxattr` path answers a
+    /// known `false`, not unknown, so the mode test still decides.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_plain_file_reads_as_no_acl() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = tmp.path().join("a");
+        std::fs::write(&a, b"x").unwrap();
+        assert_eq!(extended_acl(&File::open(&a).unwrap()), Some(false));
+    }
+
+    /// With `setfacl` on the host, an ACL entry reads as present. Skipped
+    /// where the tool or the filesystem's ACL support is missing.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_with_an_acl_entry_reads_as_acl() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = tmp.path().join("a");
+        std::fs::write(&a, b"x").unwrap();
+        // SAFETY: `geteuid` takes no arguments and cannot fail.
+        let entry = format!("u:{}:rw", unsafe { libc::geteuid() });
+        let set = std::process::Command::new("setfacl")
+            .arg("-m")
+            .arg(&entry)
+            .arg(&a)
+            .status();
+        if !set.is_ok_and(|s| s.success()) {
+            eprintln!("skip: setfacl unavailable or unsupported here");
+            return;
+        }
+        assert_eq!(extended_acl(&File::open(&a).unwrap()), Some(true));
+    }
+
+    /// The positive control the owned-file tests cannot give: a real
+    /// multi-name file another uid owns and the agent cannot write stays
+    /// trusted through the real `fstat`, `fgetxattr` and `/proc` reads.
+    /// Runs only as a non-root, capability-free uid where such a file
+    /// exists (git's libexec on most distributions); skipped otherwise.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_real_root_owned_multi_name_file_is_trusted() {
+        use std::os::unix::fs::MetadataExt;
+        const DIRS: [&str; 3] = ["/usr/lib/git-core", "/usr/libexec/git-core", "/usr/bin"];
+        let Some(me) = Identity::current() else {
+            panic!("identity unreadable");
+        };
+        if me.privileged || me.uids.contains(&SUPERUSER) {
+            eprintln!("skip: running privileged");
+            return;
+        }
+        let found = DIRS
+            .iter()
+            .filter_map(|d| std::fs::read_dir(d).ok())
+            .flatten()
+            .filter_map(Result::ok)
+            .find(|e| {
+                e.metadata().is_ok_and(|m| {
+                    m.is_file() && m.nlink() > 1 && m.uid() == SUPERUSER && m.mode() & 0o022 == 0
+                })
+            });
+        let Some(entry) = found else {
+            eprintln!("skip: no root-owned multi-name file here");
+            return;
+        };
+        let f = File::open(entry.path()).unwrap();
+        let s = file_stat(&f).unwrap();
+        if s.acl != Some(false) {
+            eprintln!(
+                "skip: {} has an ACL or an unreadable one",
+                entry.path().display()
+            );
+            return;
+        }
+        assert_eq!(
+            link_verdict(&s, || Some(me)),
+            LinkVerdict::Trusted,
+            "{}",
+            entry.path().display()
+        );
     }
 }

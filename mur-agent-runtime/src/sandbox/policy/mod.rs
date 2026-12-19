@@ -100,13 +100,6 @@ pub fn expand_entitlement_path(s: &str) -> PathBuf {
     }
 }
 
-/// Append the resolved form of every path that differs from it, once.
-///
-/// Seatbelt evaluates `subpath` against the RESOLVED path, so a grant named by
-/// a symlink (a relocated cache, a `/tmp` path) matched nothing and every
-/// access under it was denied without a hint. The link path is kept as well:
-/// Landlock and the tool-level gate compare the name as written. Paths that do
-/// not resolve (a dead deny entry) are left as they are.
 /// [`SandboxPolicy::name_unredirectable`] against `writable`, the write
 /// grants already in every spelling ([`with_resolved_aliases`]).
 fn name_unredirectable_under(p: &Path, writable: &[PathBuf]) -> bool {
@@ -120,6 +113,13 @@ fn name_unredirectable_under(p: &Path, writable: &[PathBuf]) -> bool {
         .any(|f| writable.iter().any(|w| f.starts_with(w)))
 }
 
+/// Append the resolved form of every path that differs from it, once.
+///
+/// Seatbelt evaluates `subpath` against the RESOLVED path, so a grant named by
+/// a symlink (a relocated cache, a `/tmp` path) matched nothing and every
+/// access under it was denied without a hint. The link path is kept as well:
+/// Landlock and the tool-level gate compare the name as written. Paths that do
+/// not resolve (a dead deny entry) are left as they are.
 pub(crate) fn with_resolved_aliases(paths: Vec<PathBuf>) -> Vec<PathBuf> {
     let mut out = paths.clone();
     for p in &paths {
@@ -337,14 +337,17 @@ impl SandboxPolicy {
     /// with, so the install and the report cannot be handed different ones.
     pub(crate) fn with_exec_judge<R>(&self, f: impl FnOnce(&exec_files::ExecJudge<'_>) -> R) -> R {
         let readable_roots = self.exec_readable_roots();
+        let executable_roots = self.exec_executable_roots();
         // Resolved once per judge, not once per name asked (#2931 qa review).
         let writable = with_resolved_aliases(self.fs_write.clone());
         let unredirectable = |p: &Path| name_unredirectable_under(p, &writable);
         let readable = |p: &Path| readable_roots.iter().any(|r| p.starts_with(r));
+        let executable = |p: &Path| executable_roots.iter().any(|r| p.starts_with(r));
         let grantable = |p: &Path| self.exec_file_grantable(p);
         f(&exec_files::ExecJudge {
             unredirectable: &unredirectable,
             readable: &readable,
+            executable: &executable,
             grantable: &grantable,
         })
     }
@@ -366,10 +369,25 @@ impl SandboxPolicy {
         with_resolved_aliases(roots)
     }
 
+    /// Every directory grant Landlock installs with `Execute`, in each
+    /// spelling: the exec directories always, and the read and write grants
+    /// too outside Strict ([`Self::landlock_read_write_exec`]). A file under
+    /// one of these is executable without any literal rule, so binding a
+    /// redirectable name to it adds no exec reach (#2965). A `mur` CLI file
+    /// whose `Execute` the carve-out strips is refused by identity before
+    /// this is asked.
+    fn exec_executable_roots(&self) -> Vec<PathBuf> {
+        if self.landlock_read_write_exec() {
+            return self.exec_readable_roots();
+        }
+        with_resolved_aliases(self.exec_grant_dirs())
+    }
+
     /// Whether the agent cannot redirect `p`: no write grant reaches it,
     /// compared on every spelling of both. Asked of an allowlisted literal
     /// (may it name its ELF interpreter?) and of any exec file name (may its
-    /// rule bind a file not already readable? — `exec_files::redirected`).
+    /// rule bind a file not already readable and executable? —
+    /// `exec_files::redirected`).
     /// A literal the agent can rewrite would let it choose its `PT_INTERP`, and the
     /// interpreter rule carries `ReadFile` (#2921). `fs_write` here is the
     /// pre-partition list, a superset of what the kernel installs, so this

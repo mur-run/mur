@@ -182,16 +182,23 @@ gated at two layers:
      kernel probe test pins this too. Because that check is by path, a
      literal with more than one hard link (`st_nlink > 1`) also names no
      interpreter when the agent's uid could rewrite it through another
-     name: it owns the file (at any mode, since it may `chmod` it), a
-     group/other write bit applies, the file has an extended ACL, or the
-     process holds `CAP_DAC_OVERRIDE`/`CAP_FOWNER`/`CAP_CHOWN`. A
+     name: its real, effective or saved uid owns the file (at any mode,
+     since it may `chmod` it), a group/other write bit applies to one of
+     its gids, the file has an extended ACL, or the process has any
+     capability in its permitted set. A
      multi-name file it cannot write — root-owned system binaries such as
      the Nix store, busybox or git's libexec — keeps its interpreter.
-     Anything that cannot be read refuses. A literal or interpreter whose
+     Anything that cannot be read refuses. The link count is read at the
+     seal: it shows no second name outlives the seal, not that the file
+     was never rewritten through one since removed — the same
+     "trusted as it stands when the agent seals" boundary every literal
+     has. A literal or interpreter whose
      name the agent could redirect (it, or a symlink on its path, sits
      under a write grant) binds only a file the agent can already read
-     through a directory grant; and an allowlisted literal inside a
-     read-protected path is dropped with a warning.
+     and execute through a directory grant — in Strict, where read grants
+     carry no `Execute`, that means an exec directory (#2965); and an
+     allowlisted literal inside a read-protected path is dropped with a
+     warning.
    - **Windows**: the Job Object only caps memory and disables child
      breakaway; there is no exec-path allowlist enforcement at the OS
      layer — `spawn_allowed_paths` is enforced at the B0 hook layer only.

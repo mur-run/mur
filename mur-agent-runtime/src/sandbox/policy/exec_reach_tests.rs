@@ -325,3 +325,37 @@ fn a_redirectable_interpreter_is_judged_by_the_real_policy() {
     let granted = pol(vec![root.clone()]).exec_grant_files();
     assert!(granted.contains(&loader), "{granted:?}");
 }
+
+/// #2965 through the real policy: in Strict a literal that is a symlink in
+/// a write grant, pointing at a file only a read grant reaches, gains no
+/// exec rule — read grants carry no `Execute` there. Outside Strict the same
+/// read grant carries `Execute`, so the literal is kept; and in Strict an
+/// `fs_exec` directory over the target keeps it too.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn strict_does_not_let_a_redirected_literal_make_a_readable_file_executable() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(tmp.path()).unwrap();
+    let work = root.join("work");
+    let data = root.join("data");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    let target = data.join("script");
+    std::fs::write(&target, b"#!/bin/sh\n").unwrap();
+    let link = work.join("tool");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let pol = |mode, fs_exec: Vec<PathBuf>| SandboxPolicy {
+        spawn_mode: mode,
+        fs_read: vec![data.clone()],
+        fs_write: vec![work.clone()],
+        fs_exec,
+        spawn_allowed_paths: vec![link.clone()],
+        ..SandboxPolicy::default()
+    };
+    let strict = pol(SpawnMode::Strict, vec![]).exec_grant_files();
+    assert!(!strict.contains(&link), "{strict:?}");
+    let allow = pol(SpawnMode::Allowlist, vec![]).exec_grant_files();
+    assert!(allow.contains(&link), "{allow:?}");
+    let strict_exec = pol(SpawnMode::Strict, vec![data.clone()]).exec_grant_files();
+    assert!(strict_exec.contains(&link), "{strict_exec:?}");
+}
