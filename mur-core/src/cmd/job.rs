@@ -169,10 +169,13 @@ pub fn print_status(w: &mut dyn std::io::Write, s: &RunStatus) {
     for step in &s.run.steps {
         let _ = writeln!(
             w,
-            "  step {:<12} {:<9} {}",
+            "  step {:<12} {:<9} {}{}",
             step.id,
             state_label(step.state),
-            step.member.as_deref().unwrap_or("-")
+            step.member.as_deref().unwrap_or("-"),
+            step.attempt
+                .label()
+                .map_or(String::new(), |a| format!("  [{a}]"))
         );
         // The reason is the whole point of asking; print it on its own line
         // rather than squeezing it into the fixed-width row.
@@ -477,6 +480,41 @@ mod tests {
         assert!(
             text.contains(&format!("pid       {}\n", std::process::id())),
             "missing the pid line: {text}"
+        );
+    }
+
+    /// #2954: a step's row says which attempt is current, and a first
+    /// attempt adds nothing to the row.
+    #[test]
+    fn print_status_names_a_steps_current_attempt() {
+        let mut s = status(State::Done, 0, Some(1));
+        let step = |id: &str, attempt| crate::run_status::StepState {
+            id: id.into(),
+            member: None,
+            state: State::Done,
+            started_at: None,
+            ended_at: None,
+            error: None,
+            attempt,
+        };
+        s.run.steps = vec![
+            step("first", Default::default()),
+            step(
+                "again",
+                crate::run_status::StepAttempt {
+                    rerun: 1,
+                    retry: 2,
+                    reused: false,
+                },
+            ),
+        ];
+        let mut out = Vec::new();
+        print_status(&mut out, &s);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("step first        done      -\n"), "{text}");
+        assert!(
+            text.contains("step again        done      -  [rerun 1 · retry 2]\n"),
+            "{text}"
         );
     }
 

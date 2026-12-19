@@ -1,4 +1,5 @@
 use super::*;
+use crate::run_status::StepAttempt;
 
 // ── Step execution ──────────────────────────────────────────────────────────
 
@@ -231,6 +232,8 @@ pub(super) async fn execute_step(
     let observer_agent = step.delegate_to.clone();
     // Display-only step lifecycle emit: MUST be cheap and MUST NOT panic
     // (plain Fn, never `?`'d — see `DagExecOptions.on_step` doc).
+    // Which attempt this is; settled once the history is read (#2954).
+    let current = std::sync::Mutex::new(StepAttempt::new(0, attempt, false));
     let emit = |kind: StepEventKind, usage: TokenUsage, error: Option<String>| {
         if let Some(cb) = &opts.on_step {
             cb(StepEvent {
@@ -239,6 +242,7 @@ pub(super) async fn execute_step(
                 kind,
                 usage,
                 error,
+                attempt: get_attempt(&current),
             });
         }
     };
@@ -254,48 +258,64 @@ pub(super) async fn execute_step(
         return stopped_result(start.elapsed().as_millis() as u64);
     }
     emit(StepEventKind::Started, TokenUsage::default(), None);
-    // Retries reuse (run_id, step_id); without an attempt discriminator a
-    // succeeding retry's events collide with the failed attempt's idem keys and
-    // are dropped by the dedup-aware writer. attempt 0 keeps the original keys
-    // (back-compat with already-recorded events + the resume cursor).
-    let key = |base: &str| {
-        if attempt == 0 {
-            base.to_string()
-        } else {
-            format!("{base}#a{attempt}")
+    // The channel this run already wrote, read once: the resume cursor and a
+    // rerun's generation both come from it.
+    let events = match load_history(mur_home, opts.channel_id.as_deref(), &sid, step) {
+        Ok(events) => events,
+        Err(failed) => {
+            let reason = step_failure_reason(&failed);
+            emit(StepEventKind::Failed, TokenUsage::default(), reason);
+            return *failed;
         }
     };
-
-    // ── Resume cursor (v3c): skip steps whose ToolResult is already recorded ──
-    if let Some(cid) = opts.channel_id.as_deref() {
-        let result_key = idem_key(cid, &opts.run_id, &sid, &key("result"));
-        if let Ok(svc) = ChannelService::open(mur_home)
-            && let Ok(evs) = svc.load_events(cid)
-            && let Some(done) = evs.iter().find(|e| {
-                e.kind == mur_common::channel::EventKind::ToolResult
-                    && e.idempotency_key.as_deref() == Some(result_key.as_str())
-                    && e.payload.get("success").and_then(|v| v.as_bool()) == Some(true)
-            })
-        {
-            eprintln!("  Step {sid}: already completed (resume) — skipping");
-            // #2954: hand the recorded output on, or dependents run blind.
-            let (output_text, _) = recorded_output(&done.payload);
-            if let Some(warning) = recorded_output_warning(&sid, &done.payload) {
-                eprintln!("  warning: {warning}");
-            }
-            emit(StepEventKind::Done, TokenUsage::default(), None);
-            return StepResult {
-                exit_code: 0,
-                output_text,
-                duration_ms: 0,
-                failed_step: None,
-                success: true,
-                blocked: false,
-                stopped: false,
-                cancel_refused: false,
-                usage: TokenUsage::default(),
-            };
+    // #2954: the step's latest recorded result in this run — the resume
+    // cursor's only evidence that it is done.
+    let latest = step_latest_result(&events, opts, &sid, step);
+    let rerun = rerun_generation(&events, opts, &sid, attempt, latest);
+    set_attempt(&current, StepAttempt::new(rerun, attempt, false));
+    // Retries reuse (run_id, step_id); without an attempt discriminator a
+    // succeeding retry's events collide with the failed attempt's idem keys and
+    // are dropped by the dedup-aware writer. attempt 0 of the original
+    // dispatch keeps the original keys (back-compat with already-recorded
+    // events + the resume cursor).
+    let key = |base: &str| {
+        let mut k = base.to_string();
+        if rerun > 0 {
+            k.push_str(&format!("#r{rerun}"));
         }
+        if attempt > 0 {
+            k.push_str(&format!("#a{attempt}"));
+        }
+        k
+    };
+
+    // ── Resume cursor (v3c): skip steps whose ToolResult is already recorded;
+    // a step `--rerun` did not name never runs (#2954) ──
+    if attempt == 0
+        && rerun == 0
+        && let Some(kept) = kept_output(&events, opts, &sid, step, latest)
+    {
+        let (output_text, warning) = match kept {
+            Ok(kept) => kept,
+            Err(failed) => {
+                let reason = step_failure_reason(&failed);
+                emit(StepEventKind::Failed, TokenUsage::default(), reason);
+                return *failed;
+            }
+        };
+        eprintln!("  Step {sid}: already completed (resume) — skipping");
+        // #2954: hand the recorded output on, or dependents run blind.
+        if let Some(warning) = warning {
+            eprintln!("  warning: {warning}");
+        }
+        let generation = latest.map_or(0, recorded_rerun);
+        set_attempt(&current, StepAttempt::new(generation, 0, true));
+        emit(StepEventKind::Done, TokenUsage::default(), None);
+        return skipped_result(output_text);
+    }
+
+    if rerun > 0 {
+        eprintln!("  Step {sid}: re-running (rerun {rerun}) — earlier results kept");
     }
 
     // ── Delegation (v3d-2): dial a specialist via `channel/delegate`; the
@@ -495,6 +515,26 @@ pub(super) async fn execute_step(
                 }
             }
         };
+        // #2954: a delegation records its result like any step, or the resume
+        // cursor never sees it done and re-dispatches (and re-bills) it. The
+        // key carries the child task id: a failed dispatch's row must not
+        // shadow a later dispatch of the same step that succeeds.
+        let row = ResultRow {
+            sid: &sid,
+            run_id: &opts.run_id,
+            rerun,
+            delegation: Some(Delegated {
+                member: &canonical,
+                child_task_id: &child_task_id,
+            }),
+        };
+        let result_key = idem_key(
+            cid,
+            &opts.run_id,
+            &sid,
+            &format!("{}#{child_task_id}", key("result")),
+        );
+        append_result(mur_home, cid, result_key, &row, &result);
         emit(
             if result.success {
                 StepEventKind::Done
@@ -687,26 +727,15 @@ pub(super) async fn execute_step(
     let result = execute_step_inner(step, opts, step_index).await;
 
     if let Some(cid) = opts.channel_id.as_deref() {
-        let (excerpt, truncated) = output_excerpt(&result.output_text);
         // Use the deterministic idem_key so the resume cursor can match this row.
         let result_key = idem_key(cid, &opts.run_id, &sid, &key("result"));
-        let _ = ChannelService::open(mur_home).and_then(|svc| {
-            crate::channel_writer::append_as_writer(
-                &svc,
-                mur_home,
-                cid,
-                crate::channel_writer::Authorship::system(),
-                mur_common::channel::EventKind::ToolResult,
-                serde_json::json!({
-                    "step_id": sid,
-                    "exit_code": result.exit_code,
-                    "success": result.success,
-                    "output": excerpt,
-                    "truncated": truncated,
-                }),
-                Some(result_key),
-            )
-        });
+        let row = ResultRow {
+            sid: &sid,
+            run_id: &opts.run_id,
+            rerun,
+            delegation: None,
+        };
+        append_result(mur_home, cid, result_key, &row, &result);
     }
 
     if result.success && is_undelegated(step, opts) {
