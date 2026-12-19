@@ -307,7 +307,12 @@ impl GuardedToolCall {
         // instead of being denied when the ordinary timeout runs out.
         let background = self.parking.is_background(task_id);
         let timeout = if background {
-            crate::hitl::parked::BACKGROUND_PARK_MAX
+            // A turn whose client disconnected waits only what is left of
+            // its cap; one the user moved keeps the full background wait.
+            match self.parking.disconnect_cap(task_id) {
+                Some(until) => until.saturating_duration_since(std::time::Instant::now()),
+                None => crate::hitl::parked::BACKGROUND_PARK_MAX,
+            }
         } else {
             std::time::Duration::from_secs(self.hitl_timeout_secs as u64)
         };

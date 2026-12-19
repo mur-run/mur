@@ -341,7 +341,7 @@ impl BatchGate<'_> {
         tokio::time::error::Elapsed,
     > {
         loop {
-            let Some(watch) = self.background_watch.filter(|_| !wait.escalated) else {
+            let Some(watch) = self.background_watch else {
                 return tokio::time::timeout_at(wait.deadline, &mut *rx).await;
             };
             // Register for the signal before reading the flag, so a move to
@@ -350,6 +350,17 @@ impl BatchGate<'_> {
             let moved = signal.notified();
             tokio::pin!(moved);
             moved.as_mut().enable();
+            if wait.escalated {
+                // Already parked: only the client leaving can still shorten
+                // the wait, to its disconnect cap.
+                if let Some(cap) = watch.disconnect_cap(self.task_id) {
+                    wait.deadline = wait.deadline.min(cap.into());
+                }
+                tokio::select! {
+                    r = tokio::time::timeout_at(wait.deadline, &mut *rx) => return r,
+                    () = &mut moved => continue,
+                }
+            }
             if watch.is_background(self.task_id) {
                 self.escalate(watch, wait, rest, Escalation::Background)
                     .await;
@@ -382,7 +393,7 @@ impl BatchGate<'_> {
         why: Escalation,
     ) {
         wait.escalated = true;
-        let park = watch.park_max();
+        let park = watch.park_max_for(self.task_id);
         wait.deadline = tokio::time::Instant::now() + park;
         // Only calls nobody has answered yet: an answer takes the sender out
         // of `approvals` (under this lock) before it sends, so a later call
@@ -405,7 +416,10 @@ impl BatchGate<'_> {
             // Announced before the stream notice below, which can block on a
             // full channel nobody is reading. The write is one small inbox
             // file and never awaits, so holding the lock across it is brief.
-            if why == Escalation::TimedOut
+            // A client that disconnected did not choose to leave either.
+            let unchosen =
+                why == Escalation::TimedOut || watch.disconnect_cap(self.task_id).is_some();
+            if unchosen
                 && !waiting.is_empty()
                 && let Some(alert) = watch.alert()
             {
