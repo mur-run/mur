@@ -517,6 +517,24 @@ impl BashTool {
                     // exec into a whole lost turn (2026-09-13).
                     scope: DenialScope::Action,
                 };
+            } else if let Some(hit) =
+                super::cargo_denial::cargo_exec_denial(exit.code, &poll.new_stderr)
+            {
+                // cargo exit 101, not bash's 126: a build script the seal
+                // refused to run. Never a reason to widen the sandbox here.
+                let lane = super::bash_lane::lane_for(
+                    &self.session_cwd,
+                    self.agent.as_ref(),
+                    &cwd,
+                    crate::sandbox::sealed_exec::sealed_may_exec,
+                );
+                let hint = super::cargo_denial::cargo_denial_hint(&hit, lane.as_ref());
+                combined.push('\n');
+                combined.push_str(&hint);
+                status = ToolStatus::Denied {
+                    detail: hint,
+                    scope: DenialScope::Action,
+                };
             } else if let Some(hint) = self.explain_write_denial(&poll.new_stderr, working_dir) {
                 combined.push_str(&hint);
                 status = ToolStatus::Denied {
