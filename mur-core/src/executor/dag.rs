@@ -10,6 +10,7 @@
 //! `Workflow` objects and `|`/`&&`/`,` pipeline composition — this module
 //! is for skill-based DAG workflows only.
 
+mod delegate;
 mod dep_spill;
 mod graph;
 mod late_usage;
