@@ -361,3 +361,62 @@ async fn test_unified_index_filters_by_item_type() {
     assert_eq!(wf_results.len(), 1);
     assert!(wf_results.iter().all(|r| r.item_type == "workflow"));
 }
+
+fn text_chunk(id: &str, text: &str) -> super::EmbeddedChunk {
+    super::EmbeddedChunk {
+        text: text.into(),
+        ..dim_chunk(id, TEST_DIM as usize)
+    }
+}
+
+async fn stored_text(store: &LanceDbStore, id: &str) -> Vec<String> {
+    use futures::TryStreamExt;
+    use lancedb::query::{ExecutableQuery, QueryBase};
+    let table = store.db.open_table(SOURCES_TABLE).execute().await.unwrap();
+    let batches: Vec<_> = table
+        .query()
+        .only_if(format!("chunk_id = '{id}'"))
+        .execute()
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    let mut out = Vec::new();
+    for b in &batches {
+        let col = b.column_by_name("text").unwrap();
+        let col = col.as_any().downcast_ref::<StringArray>().unwrap();
+        out.extend((0..b.num_rows()).map(|i| col.value(i).to_string()));
+    }
+    out
+}
+
+#[tokio::test]
+async fn sources_upsert_replaces_an_existing_chunk_in_place() {
+    use super::VectorStore;
+    let tmp = TempDir::new().unwrap();
+    let store = LanceDbStore::open(tmp.path(), TEST_DIM).await.unwrap();
+    store
+        .upsert(&[text_chunk("c1", "old"), text_chunk("c2", "keep")])
+        .await
+        .unwrap();
+    store.upsert(&[text_chunk("c1", "new")]).await.unwrap();
+
+    assert_eq!(stored_text(&store, "c1").await, vec!["new".to_string()]);
+    assert_eq!(stored_text(&store, "c2").await, vec!["keep".to_string()]);
+    assert_eq!(store.count(None).await.unwrap(), 2);
+}
+
+#[tokio::test]
+async fn sources_upsert_collapses_a_repeated_chunk_id_in_one_batch() {
+    use super::VectorStore;
+    let tmp = TempDir::new().unwrap();
+    let store = LanceDbStore::open(tmp.path(), TEST_DIM).await.unwrap();
+    store
+        .upsert(&[text_chunk("dup", "first"), text_chunk("dup", "last")])
+        .await
+        .unwrap();
+
+    assert_eq!(stored_text(&store, "dup").await, vec!["last".to_string()]);
+    assert_eq!(store.count(None).await.unwrap(), 1);
+}
