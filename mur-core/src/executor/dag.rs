@@ -652,7 +652,7 @@ mod pause_outcome_tests;
 #[cfg(test)]
 #[path = "dag/rerun_delegation_tests.rs"]
 mod rerun_delegation_tests;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "dag/rerun_steps_tests.rs"]
 mod rerun_steps_tests;
 #[cfg(test)]
