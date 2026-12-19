@@ -127,11 +127,23 @@ fn imports_function(k: &str, v: &str) -> bool {
 
 /// Scrub what a proved `command` cannot see from `env`: every name the HITL
 /// proof bound to `$(…)` output, the shell startup hooks (`BASH_ENV`,
-/// `SHELLOPTS`, …), and imported functions. The proof takes `test`, `echo`
-/// and `printf` to be the builtins (#2908); a hook or an exported
-/// `BASH_FUNC_echo%%` would replace them before the first line. `bash -c`
-/// reads no rc or profile file, so these are the whole inherited surface.
-/// An unproved command keeps its env: a human approves it as written.
+/// `SHELLOPTS`, `POSIXLY_CORRECT`, …), and imported functions. The proof
+/// takes `test`, `echo` and `printf` to be the builtins (#2908); a hook or an
+/// exported `BASH_FUNC_echo%%` would replace them before the first line.
+/// `bash -c` reads no rc or profile file, so these are the whole inherited
+/// surface.
+///
+/// The scrub is not a sandbox for the command's own lookups. A proved head
+/// that is not a builtin (`cat`, `ls`, …) is found on `PATH`, so the proof
+/// also assumes the vault `PATH` and the sealed exec dirs are trusted: the
+/// agent cannot write to them. A writable directory there would let the agent
+/// plant a `cat` the proof never saw; that is the sandbox's job, not this
+/// function's.
+///
+/// An unproved command keeps its env on purpose, `BASH_ENV` and `SHELLOPTS`
+/// included. Nothing auto-approves it: a human approves the command together
+/// with the environment it runs under, so stripping a hook there would change
+/// what was approved. The scrub protects only the path that skips the human.
 ///
 /// Every imported function goes, whoever set it; the runtime's own `ssh`
 /// wrapper is then put back from `ssh` itself, not kept by key, so a layer
@@ -259,6 +271,7 @@ mod tests {
                 ("SHELLOPTS", "allexport"),
                 ("ENV", "/e"),
                 ("BASHOPTS", "x"),
+                ("POSIXLY_CORRECT", "1"),
                 ("x", "vault"),
                 ("y", "1"),
             ]
@@ -349,8 +362,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let hook = dir.path().join("hook.sh");
         std::fs::write(&hook, "echo() { builtin printf 'HOOK\\n'; }\n").unwrap();
+        // Whatever `bash` the host has, by absolute path: the child's own
+        // `PATH` is cleared, and `/usr/bin` or `/bin` is not universal (NixOS).
+        let bash = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .map(|d| d.join("bash"))
+            .find(|p| p.is_file())
+            .expect("bash on PATH");
+        let bin = bash.parent().unwrap().display().to_string();
         let run = |env: &[(String, String)]| -> String {
-            let out = std::process::Command::new("bash")
+            let out = std::process::Command::new(&bash)
                 .arg("-c")
                 .arg("echo hi")
                 .env_clear()
@@ -359,7 +379,7 @@ mod tests {
                 .unwrap();
             String::from_utf8_lossy(&out.stdout).trim().to_owned()
         };
-        let path = ("PATH".to_owned(), "/usr/bin:/bin".to_owned());
+        let path = ("PATH".to_owned(), bin);
         let cases = [
             (
                 "BASH_FUNC_echo%%",

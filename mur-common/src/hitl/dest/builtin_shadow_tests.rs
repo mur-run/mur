@@ -58,11 +58,22 @@ fn a_line_that_shadows_a_builtin_is_not_proved() {
 /// deny-list scans the whole line (`tool_tier`), so that is the text checked.
 #[test]
 fn a_shadowing_definition_stays_in_the_scan() {
-    for cmd in SHADOWS.iter().filter(|c| c.contains("rm")) {
+    for cmd in SHADOWS.iter().filter(|c| has_rm(c)) {
         let scanned = unproven_text(cmd).unwrap_or_else(|| (*cmd).to_owned());
-        assert!(
-            scanned.contains("rm"),
-            "scan lost the body: {cmd} -> {scanned:?}"
-        );
+        assert!(has_rm(&scanned), "scan lost the body: {cmd} -> {scanned:?}");
     }
+}
+
+/// `rm` as a word of its own, so `form` or `term` in a fixture cannot pass
+/// for the body it is meant to find.
+fn has_rm(s: &str) -> bool {
+    s.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+        .any(|w| w == "rm")
+}
+
+#[test]
+fn has_rm_matches_the_word_only() {
+    assert!(has_rm("alias test=rm; test -n a"));
+    assert!(has_rm("'rm -rf x'"));
+    assert!(!has_rm("printf form; echo term"));
 }

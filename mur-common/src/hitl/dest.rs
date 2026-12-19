@@ -579,20 +579,25 @@ pub fn segment_is_readonly(seg: &[Word]) -> bool {
     }
 }
 
-/// Classify a whole `bash` command into a grantable scope, or `None`.
-///
-/// `None` means "not grantable" and NEVER means "safe": every caller must
-/// treat it as an ordinary prompt.
+/// Classify a whole `bash` command into a grantable scope, or `None` — which
+/// means "not grantable", NEVER "safe": callers treat it as an ordinary prompt.
+/// A proof assumes the vault `PATH` and sealed exec dirs are trusted (agent
+/// cannot write them); the sandbox, not this function, enforces that.
 pub fn classify_bash(cmd: &str) -> Option<Scope> {
     classify_inner(cmd, 0, false, &RefCell::default())
 }
 
-/// Variables that make bash run code or change options before the script's
-/// first line: `BASH_ENV`/`ENV` source a file, and `SHELLOPTS`/`BASHOPTS`
-/// can switch on `allexport`, which would export every opaque binding. The
-/// proof cannot see any of that, so a runner drops these from a proved
-/// command's environment together with [`opaque_names`].
-pub const SHELL_STARTUP_ENV: &[&str] = &["BASH_ENV", "ENV", "SHELLOPTS", "BASHOPTS"];
+/// Variables that change bash before the script's first line: `BASH_ENV`/
+/// `ENV` source a file, `SHELLOPTS`/`BASHOPTS` can set `allexport` (exporting
+/// every opaque binding), `POSIXLY_CORRECT` turns on POSIX mode. The proof
+/// sees none of it, so a runner drops them along with [`opaque_names`].
+pub const SHELL_STARTUP_ENV: &[&str] = &[
+    "BASH_ENV",
+    "ENV",
+    "SHELLOPTS",
+    "BASHOPTS",
+    "POSIXLY_CORRECT",
+];
 
 /// Names a proved `cmd` binds to `$(…)` output, which the runner must drop
 /// from the child's environment before it starts.
