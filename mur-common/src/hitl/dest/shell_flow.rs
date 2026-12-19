@@ -748,6 +748,18 @@ fn expand_with(
         seg.first()
             .is_some_and(|h| TEST_HEADS.contains(&h.text.as_str()))
     };
+    // `test -v 'a[i]'` / `[ -v 'a[i]' ]` evaluates the index as arithmetic
+    // in bash 4.2+: `a[IFS=1]` rebinds `IFS` and `a[$(cmd)]` runs `cmd`,
+    // and no `${…}` / `$((…))` is there for `expansion_may_assign` to see.
+    // Checked on the expanded words, so `t=test; v='a[n]'; $t -v "$v"` is
+    // held too. Any `[` in an operand asks, not only after a literal `-v`,
+    // because an operator can arrive through a value.
+    if out
+        .iter()
+        .any(|seg| is_test(seg) && seg[1..].iter().any(|w| w.text.contains('[')))
+    {
+        return None;
+    }
     if (in_subst || !opaque.is_empty())
         && out
             .iter()
