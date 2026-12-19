@@ -189,7 +189,7 @@ fn owner_pid(lock: &Path) -> Option<u32> {
 /// A one-shot still contending for the run lock holds the marker briefly too,
 /// so a live loop can read as a one-shot for that instant. That errs toward
 /// refusing a pause, which the operator retries, never toward waiting out
-/// `PAUSE_WAIT` on a run that will not read the marker.
+/// `PauseMode::wait` on a run that will not read the marker.
 pub fn is_held_by_one_shot(mur_home: &Path, name: &str) -> bool {
     if !is_held(mur_home, name) {
         return false;
