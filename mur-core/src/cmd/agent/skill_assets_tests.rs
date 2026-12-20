@@ -152,7 +152,10 @@ fn failed_swap_rolls_back_manifest_and_every_asset_dir() {
         fs::write(src.join("references/guide.md"), "ref-v2").unwrap();
         fs::remove_dir_all(src.join("assets")).unwrap();
         let mut calls = 0;
-        let mut flaky = |a: &Path, b: &Path| {
+        let mut flaky = |step: SwapStep, a: &Path, b: &Path| {
+            if step == SwapStep::Restore {
+                return fs::rename(a, b);
+            }
             calls += 1;
             if calls - 1 == fail_at {
                 Err(std::io::Error::other("injected"))
@@ -184,7 +187,7 @@ fn failed_first_install_removes_created_dir() {
     let tmp = tempdir().unwrap();
     let yaml = full_bundle(&tmp.path().join("src"));
     let dest = tmp.path().join("skills/t");
-    let mut always = |_: &Path, _: &Path| Err(std::io::Error::other("injected"));
+    let mut always = |_: SwapStep, _: &Path, _: &Path| Err(std::io::Error::other("injected"));
     assert!(install_bundle_with(&yaml, &dest, &manifest("v1"), &mut always).is_err());
     assert!(!dest.exists());
 }
@@ -221,10 +224,122 @@ fn stale_scratch_from_a_crash_is_swept() {
     let tmp = tempdir().unwrap();
     let yaml = full_bundle(&tmp.path().join("src"));
     let dest = tmp.path().join("dest");
-    fs::create_dir_all(dest.join(".assets-staging-1-2/scripts")).unwrap();
-    fs::create_dir_all(dest.join(".assets-staging")).unwrap();
+    let stale = ".assets-staging-12-00000000deadbeef";
+    fs::create_dir_all(dest.join(stale).join("scripts")).unwrap();
+    // Not ours: merely share the prefix, or are a backup (possibly the only
+    // copy of an earlier version). The sweep must leave all of them.
+    for keep in [
+        ".assets-notes",
+        ".assets-staging",
+        ".assets-backup-12-00000000deadbeef",
+    ] {
+        fs::create_dir_all(dest.join(keep)).unwrap();
+    }
+    fs::write(dest.join(".assets-custom.txt"), "mine").unwrap();
+
     install(&yaml, &dest).unwrap();
-    assert_no_scratch(&dest);
+
+    assert!(!dest.join(stale).exists(), "stale staging swept");
+    for keep in [
+        ".assets-notes",
+        ".assets-staging",
+        ".assets-backup-12-00000000deadbeef",
+        ".assets-custom.txt",
+    ] {
+        assert!(dest.join(keep).exists(), "{keep} must survive the sweep");
+    }
+}
+
+#[test]
+fn scratch_name_matching_is_exact() {
+    let staging = scratch_name(STAGING_KIND);
+    assert!(is_scratch_name(&staging, STAGING_KIND));
+    assert!(!is_scratch_name(&staging, BACKUP_KIND));
+    for other in [
+        ".assets-staging",
+        ".assets-staging-",
+        ".assets-staging-1-xyz",
+        ".assets-staging-a-0000000000000000",
+        ".assets-staging-1-00000000000000000",
+        ".assets-notes",
+    ] {
+        assert!(!is_scratch_name(other, STAGING_KIND), "{other}");
+    }
+}
+
+/// Swap fails AND a restore fails (reviewer round 3, #1): the backup is the
+/// only copy left, so it must survive cleanup, be named in the error, and
+/// still hold the original data after a later successful install.
+#[test]
+fn unrecovered_rollback_keeps_backup_across_later_installs() {
+    let tmp = tempdir().unwrap();
+    let src = tmp.path().join("src");
+    let yaml = full_bundle(&src);
+    let dest = tmp.path().join("dest");
+    install(&yaml, &dest).unwrap();
+
+    let mut flaky = |step: SwapStep, a: &Path, b: &Path| {
+        let failing = match step {
+            SwapStep::MoveIn => true,
+            SwapStep::Restore => a.ends_with("scripts"),
+            SwapStep::MoveOut => false,
+        };
+        if failing {
+            Err(std::io::Error::other("injected"))
+        } else {
+            fs::rename(a, b)
+        }
+    };
+    let err = install_bundle_with(&yaml, &dest, &manifest("v2"), &mut flaky).unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(msg.contains("rollback was incomplete"), "{msg}");
+
+    let backup = fs::read_dir(&dest)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| is_scratch_name(&p.file_name().unwrap().to_string_lossy(), BACKUP_KIND))
+        .expect("backup survives cleanup");
+    assert!(
+        msg.contains(&backup.display().to_string()),
+        "error names {backup:?}"
+    );
+    let original = backup.join("scripts/nested/run.sh");
+    assert_eq!(fs::read_to_string(&original).unwrap(), "echo v1");
+    // The entries that DID restore are back in place.
+    assert!(live_manifest(&dest).contains("v1"));
+    assert!(dest.join("references/guide.md").is_file());
+
+    // A later install must not sweep the unresolved backup away.
+    install(&yaml, &dest).unwrap();
+    assert_eq!(fs::read_to_string(&original).unwrap(), "echo v1");
+}
+
+/// Only NotFound means "absent" (reviewer round 3, #2).
+#[cfg(unix)]
+#[test]
+fn live_exists_surfaces_non_notfound_errors() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path().join("d");
+    fs::create_dir_all(&dir).unwrap();
+    assert!(!live_exists(&dir.join("missing")).unwrap());
+    fs::write(dir.join("present"), "x").unwrap();
+    assert!(live_exists(&dir.join("present")).unwrap());
+
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o000)).unwrap();
+    let res = live_exists(&dir.join("present"));
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+    // Root ignores mode bits; there the probe legitimately succeeds.
+    if !nix_is_root() {
+        assert!(res.is_err(), "EACCES must not read as absent");
+    }
+}
+
+#[cfg(unix)]
+fn nix_is_root() -> bool {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    unsafe { libc::geteuid() == 0 }
 }
 
 #[test]

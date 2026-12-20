@@ -11,8 +11,11 @@
 //! 3. if any step of the swap fails, what moved in is removed and the backup
 //!    is moved back, so the previous version is restored as it was.
 //!
-//! A hard kill mid-swap is out of scope; its scratch dirs are swept by the
-//! next install of the same skill (under the lock).
+//! The backup is deleted only once it is provably redundant (swap committed,
+//! or rollback restored every entry). If a restore fails the backup is the
+//! only copy of the previous version: it is left in place, named in the
+//! error, and never matched by the stale-scratch sweep. A hard kill mid-swap
+//! is out of scope; its staging dir is swept by the next install.
 
 use std::fs;
 use std::io;
@@ -36,9 +39,14 @@ pub(crate) const BUNDLE_ASSET_DIRS: [&str; 3] = ["references", "scripts", "asset
 /// The manifest file inside a skill directory.
 const MANIFEST_FILE: &str = "skill.yaml";
 
-/// Prefix of every per-run scratch dir (staging and backup) inside the skill
-/// dir. Hidden, and never named `skill.yaml`, so it never loads as content.
+/// Prefix of every per-run scratch dir inside the skill dir. Hidden, and
+/// never named `skill.yaml`, so it never loads as content.
 const SCRATCH_PREFIX: &str = ".assets-";
+/// Staging scratch kind: disposable, swept when stale.
+const STAGING_KIND: &str = "staging";
+/// Backup scratch kind: may hold the only copy of the previous version, so
+/// the sweep never touches it.
+const BACKUP_KIND: &str = "backup";
 
 /// Suffix of the per-skill lock file, kept next to (not inside) the skill
 /// dir so it exists before the dir does. A file, so skill listings — which
@@ -62,18 +70,31 @@ pub(crate) fn install_bundle(
     dest_dir: &Path,
     manifest: &SkillManifest,
 ) -> Result<()> {
-    install_bundle_with(src_manifest, dest_dir, manifest, &mut |a, b| {
+    install_bundle_with(src_manifest, dest_dir, manifest, &mut |_, a, b| {
         fs::rename(a, b)
     })
 }
 
-/// [`install_bundle`] with the swap's rename injectable, so tests can fail
-/// any single step and check the rollback.
+/// Which rename of the swap a [`RenameFn`] call performs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SwapStep {
+    /// Live entry -> backup.
+    MoveOut,
+    /// Staged entry -> live.
+    MoveIn,
+    /// Backup -> live, during rollback.
+    Restore,
+}
+
+/// The swap's rename, injectable so tests can fail any single step.
+pub(crate) type RenameFn<'a> = dyn FnMut(SwapStep, &Path, &Path) -> io::Result<()> + 'a;
+
+/// [`install_bundle`] with the swap's rename injectable.
 pub(crate) fn install_bundle_with(
     src_manifest: &Path,
     dest_dir: &Path,
     manifest: &SkillManifest,
-    rename: &mut dyn FnMut(&Path, &Path) -> io::Result<()>,
+    rename: &mut RenameFn<'_>,
 ) -> Result<()> {
     // Validate before taking the lock or creating anything: a refused
     // bundle writes nothing at all.
@@ -148,34 +169,86 @@ fn scratch_name(kind: &str) -> String {
     )
 }
 
-/// Everything after the lock: sweep, stage, swap. Scratch dirs are always
-/// removed on the way out.
+/// True only for a name [`scratch_name`] generates for `kind` — exactly
+/// `<prefix><kind>-<pid digits>-<16 hex>`. Anything else that merely starts
+/// with the prefix (`.assets-notes`) is not ours and is left alone.
+fn is_scratch_name(name: &str, kind: &str) -> bool {
+    let Some(rest) = name
+        .strip_prefix(SCRATCH_PREFIX)
+        .and_then(|r| r.strip_prefix(kind))
+        .and_then(|r| r.strip_prefix('-'))
+    else {
+        return false;
+    };
+    let Some((pid, rand)) = rest.split_once('-') else {
+        return false;
+    };
+    !pid.is_empty()
+        && pid.bytes().all(|b| b.is_ascii_digit())
+        && rand.len() == 16
+        && rand.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Does `path` exist (without following a symlink)? Only `NotFound` means
+/// absent; any other error is surfaced, never mistaken for absence.
+fn live_exists(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e).with_context(|| format!("stat {}", path.display())),
+    }
+}
+
+/// How a swap ended, deciding whether its backup may be deleted.
+enum SwapOutcome {
+    /// Committed: the backup is the replaced version, no longer needed.
+    Committed,
+    /// Failed, but every entry was restored: the backup is empty/redundant.
+    RolledBack(anyhow::Error),
+    /// Failed and a restore failed too: the backup holds the only copy of
+    /// part of the previous version and must survive.
+    Unrecovered(anyhow::Error),
+}
+
+/// Everything after the lock: sweep, stage, swap. Staging is always
+/// removed on the way out; the backup only when [`SwapOutcome`] says it is
+/// redundant.
 fn install_locked(
     sources: &[(&'static str, PathBuf)],
     dest_dir: &Path,
     manifest: &SkillManifest,
-    rename: &mut dyn FnMut(&Path, &Path) -> io::Result<()>,
+    rename: &mut RenameFn<'_>,
 ) -> Result<()> {
-    sweep_scratch(dest_dir)?;
-    let staging = dest_dir.join(scratch_name("staging"));
-    let backup = dest_dir.join(scratch_name("backup"));
-    let res = stage(sources, &staging, manifest)
-        .and_then(|staged| swap(dest_dir, &staging, &backup, &staged, rename));
+    sweep_stale_staging(dest_dir)?;
+    let staging = dest_dir.join(scratch_name(STAGING_KIND));
+    let backup = dest_dir.join(scratch_name(BACKUP_KIND));
+    let outcome = match stage(sources, &staging, manifest) {
+        Ok(staged) => swap(dest_dir, &staging, &backup, &staged, rename),
+        Err(e) => SwapOutcome::RolledBack(e),
+    };
     let _ = remove_path(&staging);
-    let _ = remove_path(&backup);
-    res
+    match outcome {
+        SwapOutcome::Committed => {
+            let _ = remove_path(&backup);
+            Ok(())
+        }
+        SwapOutcome::RolledBack(e) => {
+            let _ = remove_path(&backup);
+            Err(e)
+        }
+        SwapOutcome::Unrecovered(e) => Err(e),
+    }
 }
 
-/// Remove scratch dirs a crashed earlier run left behind. Safe only under
-/// the lock: no live install of this skill can own them.
-fn sweep_scratch(dest_dir: &Path) -> Result<()> {
+/// Remove staging dirs a crashed earlier run left behind. Safe only under
+/// the lock: no live install of this skill can own them. Matches only the
+/// exact generated staging name — never a backup (which may be the only
+/// copy of a previous version) and never an unrelated `.assets-*` entry.
+fn sweep_stale_staging(dest_dir: &Path) -> Result<()> {
     let rd = fs::read_dir(dest_dir).with_context(|| format!("read {}", dest_dir.display()))?;
-    for entry in rd.flatten() {
-        if entry
-            .file_name()
-            .to_string_lossy()
-            .starts_with(SCRATCH_PREFIX)
-        {
+    for entry in rd {
+        let entry = entry.with_context(|| format!("read {}", dest_dir.display()))?;
+        if is_scratch_name(&entry.file_name().to_string_lossy(), STAGING_KIND) {
             remove_path(&entry.path())?;
         }
     }
@@ -211,59 +284,60 @@ fn swap(
     staging: &Path,
     backup: &Path,
     staged: &[&'static str],
-    rename: &mut dyn FnMut(&Path, &Path) -> io::Result<()>,
-) -> Result<()> {
-    fs::create_dir_all(backup).with_context(|| format!("create {}", backup.display()))?;
+    rename: &mut RenameFn<'_>,
+) -> SwapOutcome {
+    if let Err(e) = fs::create_dir_all(backup) {
+        return SwapOutcome::RolledBack(anyhow!(e).context(format!("create {}", backup.display())));
+    }
     let mut moved_out: Vec<&str> = Vec::new();
     let mut moved_in: Vec<&str> = Vec::new();
     let mut step = || -> Result<()> {
         for entry in std::iter::once(MANIFEST_FILE).chain(BUNDLE_ASSET_DIRS) {
             let live = dest_dir.join(entry);
-            if fs::symlink_metadata(&live).is_err() {
+            if !live_exists(&live)? {
                 continue;
             }
-            rename(&live, &backup.join(entry))
+            rename(SwapStep::MoveOut, &live, &backup.join(entry))
                 .with_context(|| format!("move aside {}", live.display()))?;
             moved_out.push(entry);
         }
         for entry in staged {
             let live = dest_dir.join(entry);
-            rename(&staging.join(entry), &live)
+            rename(SwapStep::MoveIn, &staging.join(entry), &live)
                 .with_context(|| format!("move {} into place", live.display()))?;
             moved_in.push(entry);
         }
         Ok(())
     };
-    let Err(err) = step() else { return Ok(()) };
+    let Err(err) = step() else {
+        return SwapOutcome::Committed;
+    };
 
-    // Roll back with the real filesystem, not the (possibly failing) hook.
     let mut rollback_errs = Vec::new();
     for entry in moved_in.iter().rev() {
         if let Err(e) = remove_path(&dest_dir.join(entry)) {
-            rollback_errs.push(e.to_string());
+            rollback_errs.push(format!("{e:#}"));
         }
     }
     for entry in moved_out.iter().rev() {
-        if let Err(e) = fs::rename(backup.join(entry), dest_dir.join(entry)) {
+        if let Err(e) = rename(
+            SwapStep::Restore,
+            &backup.join(entry),
+            &dest_dir.join(entry),
+        ) {
             rollback_errs.push(format!("restore {entry}: {e}"));
         }
     }
     if rollback_errs.is_empty() {
-        return Err(err.context("skill install rolled back; previous version kept"));
+        return SwapOutcome::RolledBack(
+            err.context("skill install rolled back; previous version kept"),
+        );
     }
-    // Keep what could not be restored: rename the backup out of the scratch
-    // namespace so neither our cleanup nor a later sweep deletes it.
-    let kept = dest_dir.join(format!(".rollback-failed-{}", std::process::id()));
-    let kept = if fs::rename(backup, &kept).is_ok() {
-        kept
-    } else {
-        backup.to_path_buf()
-    };
-    Err(err.context(format!(
+    SwapOutcome::Unrecovered(err.context(format!(
         "skill install failed AND rollback was incomplete ({}); the previous \
-         version is preserved in {}",
+         version is preserved in {} — move its entries back by hand",
         rollback_errs.join("; "),
-        kept.display()
+        backup.display()
     )))
 }
 
