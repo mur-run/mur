@@ -8,37 +8,6 @@ use mur_common::AgentProfile as _AgentProfile;
 
 use super::{load_profile_for_edit, resolve_mur_home, save_profile};
 
-/// The sibling directories a lone `SKILL.md` may reference (issue #005).
-///
-/// An explicit list, not "everything next to the manifest": the source of a
-/// `mur agent skill add` is a single file whose parent directory belongs to
-/// the user, not to the skill. Copying that parent wholesale would sweep in
-/// unrelated files — and when the parent is `MUR_HOME`, into the destination
-/// being written. The GitHub/plugin paths differ because there the directory
-/// handed to `copy_bundle` IS the bundle.
-const BUNDLE_ASSET_DIRS: [&str; 3] = ["references", "scripts", "assets"];
-
-/// Copy the [`BUNDLE_ASSET_DIRS`] that sit next to the manifest at `manifest`
-/// into `dest_dir`. Missing directories are skipped; nothing else in the
-/// manifest's parent is touched. Shared by `mur agent skill add` and the
-/// local-source path of `mur skill install`.
-pub(crate) fn copy_bundle_assets(manifest: &Path, dest_dir: &Path) -> Result<()> {
-    let Some(src_dir) = manifest.parent().filter(|d| !d.as_os_str().is_empty()) else {
-        return Ok(());
-    };
-    for asset in BUNDLE_ASSET_DIRS {
-        let from = src_dir.join(asset);
-        if !from.is_dir() {
-            continue;
-        }
-        let to = dest_dir.join(asset);
-        fs::create_dir_all(&to).with_context(|| format!("create {}", to.display()))?;
-        super::addon::import::copy_bundle(&from, &to)
-            .with_context(|| format!("copy skill assets from {}", from.display()))?;
-    }
-    Ok(())
-}
-
 /// Resolve a user-supplied skill query against a profile's skill list.
 /// Tries exact match, then trailing path component, then trailing path component
 /// without the `.md` suffix. Returns the canonical stored id on success.
@@ -167,6 +136,9 @@ pub fn cmd_skill_add(name: &str, source: &str) -> Result<String> {
     // reusing the same canonical writer the runtime loader reads from.
     let agent_home = path.parent().unwrap_or(Path::new(""));
     let dest_dir = agent_home.join("skills").join(&skill_name);
+    // Stage the bundle's assets first: every fallible copy happens before the
+    // manifest changes, so a failure leaves the previous install intact.
+    let staged = super::skill_assets::stage_bundle_assets(&src, &dest_dir)?;
     mur_common::skill::write_to_dir(&dest_dir, &manifest)
         .map_err(|e| anyhow!("write skill to {}: {e}", dest_dir.display()))?;
 
@@ -180,7 +152,9 @@ pub fn cmd_skill_add(name: &str, source: &str) -> Result<String> {
     // here the source is a lone manifest whose parent may be anything at all
     // — a downloads folder, or MUR_HOME itself, in which case copying the
     // parent wholesale recurses into the destination it is writing.
-    copy_bundle_assets(&src, &dest_dir)?;
+    // `commit` replaces each asset dir wholesale, so a reinstall never keeps
+    // files the new version dropped.
+    staged.commit()?;
 
     if report.has_blocking_findings() {
         eprintln!("⚠ {skill_name}: security findings — review before trusting");

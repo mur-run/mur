@@ -207,13 +207,16 @@ fn install_resolved_node(home: &Path, registry_dir: &Path, node: &ResolvedNode) 
     if from_registry {
         stamp_registry_origin(&mut manifest);
     }
+    // A local source is a bundle: its asset dirs travel with it, staged
+    // before the manifest is written so a failed copy changes nothing.
+    // Registry nodes are lone `versions/<v>.yaml` files with no bundle.
+    use crate::cmd::agent::skill_assets::stage_bundle_assets;
+    let staged = (!from_registry)
+        .then(|| stage_bundle_assets(&node.yaml_path, &dir))
+        .transpose()?;
     write_to_dir(&dir, &manifest)?;
-    // A local source is a bundle, not a lone manifest: its `references/`,
-    // `scripts/` and `assets/` must travel with it, exactly as
-    // `mur agent skill add` already does. Registry nodes are lone
-    // `versions/<v>.yaml` files with no bundle beside them.
-    if !from_registry {
-        crate::cmd::agent::skill::copy_bundle_assets(&node.yaml_path, &dir)?;
+    if let Some(staged) = staged {
+        staged.commit()?;
     }
     // Allow-list key: the trust hash of what was WRITTEN, origin stamp
     // included. The loader hashes the on-disk manifest, so keying this off the
