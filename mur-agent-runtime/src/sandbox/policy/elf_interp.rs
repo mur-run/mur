@@ -31,9 +31,11 @@ pub(crate) fn elf_interpreter(path: &std::path::Path) -> Option<PathBuf> {
     elf_interpreter_of(&mut std::fs::File::open(path).ok()?)
 }
 
-/// The test-only `elf_interpreter`, on an already-open file, so a caller that has checked
-/// what it opened reads the interpreter from that same object rather than
-/// whatever the path names by now. Leaves the cursor wherever parsing ended.
+/// The interpreter named by an already-open file's `PT_INTERP` header, or
+/// `None` on the same cases as the test-only `elf_interpreter`. This is the parser the
+/// sandbox uses; taking the open file means a caller that has checked what it
+/// opened reads the interpreter from that same object rather than whatever
+/// the path names by now. Leaves the cursor wherever parsing ended.
 pub(crate) fn elf_interpreter_of<F: Read + Seek>(f: &mut F) -> Option<PathBuf> {
     f.seek(SeekFrom::Start(0)).ok()?;
     let mut ident = [0u8; 16];
