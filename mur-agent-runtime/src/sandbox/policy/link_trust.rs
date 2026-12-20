@@ -117,8 +117,9 @@ pub(super) fn link_verdict(st: &FileStat, who: impl FnOnce() -> Option<Identity>
 
 impl Identity {
     /// Whether this identity can write `st`'s contents, now or after a
-    /// `chmod` it may make; `None` when an ACL it would need, or every gid
-    /// it holds, is unknown.
+    /// `chmod` it may make; `None` when an ACL it would need is unknown, or
+    /// when no real, effective or saved gid is known (supplementary groups
+    /// alone do not decide the class).
     /// The owner, the superuser and a privileged process always can; else
     /// the POSIX class each reachable gid puts it in — group (any of its
     /// gids or supplementary groups), else other — decides, unless an
@@ -459,8 +460,8 @@ mod tests {
     }
 
     /// No gid known at all is unknown, whichever class bit is set: the
-    /// unread gid may be the file's group or not (#2978). The owner and the
-    /// superuser are still judged without one.
+    /// unread gid may be the file's group or not (#2978). The owner, the
+    /// superuser and a privileged process are still judged without one.
     #[test]
     fn an_empty_gid_list_is_unknown() {
         let id = |uids: Vec<u32>| Identity {
@@ -487,6 +488,17 @@ mod tests {
         assert_eq!(
             link_verdict(&owned, || Some(id(vec![ROOT_UID; 3]))),
             LinkVerdict::WritableHardLink
+        );
+        // Supplementary groups do not stand in for the unread gids: one
+        // holding the file's group, with the group class writable, is still
+        // unknown, not writable (#2979 review).
+        let with_groups = Identity {
+            groups: vec![SUPP_GID],
+            ..id(vec![AGENT_UID; 3])
+        };
+        assert_eq!(
+            link_verdict(&st(2, ROOT_UID, SUPP_GID, 0o100_775), || Some(with_groups)),
+            LinkVerdict::Unknown
         );
         let root_owned = st(2, ROOT_UID, OTHER_GID, 0o100_755);
         let privileged = Identity {

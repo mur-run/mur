@@ -572,6 +572,22 @@ fn a_literal_unlinked_after_open_names_no_interpreter() {
     assert!(!literal_trusted(&bin, &f, &trusted));
 }
 
+/// #2979 review: an `Unknown` link verdict (an unread identity, gid list or
+/// ACL) refuses the literal's interpreter, as every verdict but `Trusted`
+/// does.
+#[test]
+fn only_a_trusted_link_verdict_admits_a_literal() {
+    let lit = Path::new("tool");
+    assert!(verdict_admits(lit, LinkVerdict::Trusted));
+    for v in [
+        LinkVerdict::Unknown,
+        LinkVerdict::Unlinked,
+        LinkVerdict::WritableHardLink,
+    ] {
+        assert!(!verdict_admits(lit, v));
+    }
+}
+
 /// A symlink loop in a literal's path has no answer: it is refused, and the
 /// walk ends instead of hanging.
 #[cfg(unix)]
