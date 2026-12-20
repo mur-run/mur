@@ -21,7 +21,7 @@ fn a_binding_inside_a_group_or_case_is_not_certain() {
         // M1: `n=1` sits after `echo x;`, not in the `{` segment, so these
         // exercise the depth tracking rather than the head-word check.
         r#"true || { { echo x; n=1; }; }; echo "${a[n]}""#,
-        r#"true || { echo x; n=1; }; echo "${a[n]}""#,
+        r#"while false; do { echo x; n=1; }; done; echo "${a[n]}""#,
         r#"if true; then { echo x; n=1; }; fi; echo "${a[n]}""#,
         // Not a shape `tokenize` lets through today (no `)`), but the depth
         // must not rely on that.
@@ -77,7 +77,8 @@ fn nested_groups_opened_in_one_segment_keep_their_depth() {
 #[test]
 fn a_mismatched_closer_does_not_cancel_another_block() {
     let let_through: Vec<&str> = [
-        r#"true || { esac; n=1; }; echo "${a[n]}""#,
+        // `esac` mid-group (not the `{` segment) reaches the unmatched path.
+        r#"true || { echo x; esac; n=1; }; echo "${a[n]}""#,
         r#"if false; then echo x; }; n=1; fi; echo "${a[n]}""#,
     ]
     .into_iter()
@@ -97,6 +98,10 @@ fn quoted_or_argument_braces_are_not_delimiters() {
         // A quoted `'}'` must not close the real group around `n=1`.
         r#"true || { echo '}'; n=1; }; echo "${a[n]}""#,
         r#"true || { echo x }; n=1; }; echo "${a[n]}""#,
+        // A quoted brace at a segment head is a command word, not an opener
+        // or closer, so the real group still holds `n=1`.
+        r#"true || { echo x; '}' y; n=1; }; echo "${a[n]}""#,
+        r#"true || { echo x; "}"; n=1; }; echo "${a[n]}""#,
     ]
     .into_iter()
     .filter(|l| proved(l))
@@ -109,6 +114,12 @@ fn quoted_or_argument_braces_are_not_delimiters() {
         // A quoted `'{'` opens nothing, so `n=1` after it is still certain.
         r#"echo '{'; n=1; echo "${a[n]}""#,
         r#"echo "{"; n=1; echo "${a[n]}""#,
+        // Quoted braces at a segment head open and close nothing.
+        r#"'{' x; n=1; echo "${a[n]}""#,
+        r#""}" x; n=1; echo "${a[n]}""#,
+        // Positive control: a balanced group whose body passes `}` as an
+        // argument closes once, at its real `}`.
+        r#"true || { echo x }; }; n=1; echo "${a[n]}""#,
     ]
     .into_iter()
     .filter(|l| !proved(l))
