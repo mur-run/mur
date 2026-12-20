@@ -23,7 +23,7 @@
 //!   2. Rule 1 (#2181) — `write_file`/`edit_file` into the launch chain
 //!      or an `fs.deny` root → Deny (the write scope is the tool's gate).
 //!   3. Rule 5 (M7.2) — process.spawn / shell with
-//!      `entitlements.processes.spawn.mode != Any` → Deny if argv[0]
+//!      `entitlements.processes.spawn.mode != Any` → Deny if `argv[0]`
 //!      not in allowed[].
 //!   4. Rule 2 (M7.3) — MCP browser/fetch tools (by leaf) and legacy
 //!      network.* with `outbound.mode == Off` → Deny;
