@@ -10,11 +10,14 @@
 //! `Workflow` objects and `|`/`&&`/`,` pipeline composition — this module
 //! is for skill-based DAG workflows only.
 
+mod delegate;
 mod dep_spill;
 mod graph;
 mod late_usage;
+mod recorded;
 mod run;
 mod step;
+mod step_inner;
 mod stop;
 
 use crate::channel_writer::CONTROL_PLANE_AGENT;
@@ -22,8 +25,10 @@ use dep_spill::*;
 pub(crate) use graph::validate_steps;
 use graph::*;
 pub(crate) use late_usage::{Recovered, recover_turn_usage_blocking, wait_budget};
+use recorded::*;
 pub use run::*;
 use step::*;
+use step_inner::*;
 pub(crate) use stop::STOP_POLL_INTERVAL;
 use stop::*;
 pub use stop::{CANCELED_REASON, HaltReason, HaltSignal, PAUSED_REASON, StopSignal};
@@ -173,6 +178,11 @@ pub struct DagExecOptions<'a> {
     /// ends: `Pause` leaves the channel open and the run resumable. `None` =
     /// nothing can pause the run from outside.
     pub halt: Option<HaltSignal>,
+    /// Step ids to run again even though this `run_id` already recorded them
+    /// as done (#2954 `mur fleet run --rerun`). Each runs under a fresh rerun
+    /// generation, so the original events stay untouched; every other step
+    /// still goes through the resume cursor. Empty = plain resume.
+    pub rerun: std::collections::HashSet<String>,
 }
 
 impl DagExecOptions<'_> {
@@ -182,6 +192,38 @@ impl DagExecOptions<'_> {
     /// events carry no run_id and are not claimed by any rebuild.
     pub fn event_run_id(&self) -> Option<&str> {
         (!self.run_id.is_empty()).then_some(self.run_id.as_str())
+    }
+}
+
+impl<'a> DagExecOptions<'a> {
+    /// These options with `on_step` replaced — for a retry, which must report
+    /// to the same observer as its first attempt (the run record's, too).
+    fn observed_by(
+        &self,
+        on_step: Option<std::sync::Arc<dyn Fn(StepEvent) + Send + Sync>>,
+    ) -> DagExecOptions<'a> {
+        DagExecOptions {
+            input: self.input.clone(),
+            yes: self.yes,
+            hitl_unanswered: self.hitl_unanswered,
+            hitl_auto_approve_tiers: self.hitl_auto_approve_tiers.clone(),
+            env_class_override: self.env_class_override,
+            variables: self.variables.clone(),
+            device_id: self.device_id.clone(),
+            trigger: self.trigger,
+            channel_id: self.channel_id.clone(),
+            run_id: self.run_id.clone(),
+            run_kind: self.run_kind,
+            run_label: self.run_label.clone(),
+            max_concurrency: self.max_concurrency,
+            deadline_at: self.deadline_at,
+            needs: self.needs.clone(),
+            cwd: self.cwd.clone(),
+            on_step,
+            stop: self.stop.clone(),
+            halt: self.halt.clone(),
+            rerun: self.rerun.clone(),
+        }
     }
 }
 
@@ -207,6 +249,7 @@ impl<'a> Default for DagExecOptions<'a> {
             on_step: None,
             stop: None,
             halt: None,
+            rerun: Default::default(),
         }
     }
 }
@@ -332,6 +375,8 @@ pub struct StepEvent {
     pub usage: TokenUsage,
     /// Why the step ended this way. Set on `Failed` and `Skipped`.
     pub error: Option<String>,
+    /// Which attempt of the step this is (#2954).
+    pub attempt: crate::run_status::StepAttempt,
 }
 
 /// Cap on a recorded step failure reason: long enough for a dial error or a
@@ -388,6 +433,7 @@ fn apply_step_event(record: &mut crate::run_status::RunState, event: &StepEvent)
         // Assign, never merge: a retry re-arms with `None` and must not leave
         // the previous attempt's reason sitting next to a running state.
         step.error = event.error.clone();
+        step.attempt = event.attempt;
         if let Some(ts) = started_at {
             step.started_at = Some(ts);
         }
@@ -403,6 +449,7 @@ fn apply_step_event(record: &mut crate::run_status::RunState, event: &StepEvent)
         started_at,
         ended_at,
         error: event.error.clone(),
+        attempt: event.attempt,
     });
 }
 
@@ -623,6 +670,9 @@ fn delegate_result(
         usage: extract_usage(task),
     }
 }
+#[cfg(all(test, unix))]
+#[path = "dag/attempt_status_tests.rs"]
+mod attempt_status_tests;
 #[cfg(test)]
 #[path = "dag/cancel_refused_retry_tests.rs"]
 mod cancel_refused_retry_tests;
@@ -632,6 +682,9 @@ mod dep_spill_tests;
 #[cfg(test)]
 #[path = "dag/late_usage_tests.rs"]
 mod late_usage_tests;
+#[cfg(test)]
+#[path = "dag/legacy_rerun_tests.rs"]
+mod legacy_rerun_tests;
 #[cfg(test)]
 #[path = "dag/on_failure_tests.rs"]
 mod on_failure_tests;
@@ -647,6 +700,18 @@ mod pause_outcome_tests;
 #[cfg(test)]
 #[path = "dag/rerun_delegation_tests.rs"]
 mod rerun_delegation_tests;
+#[cfg(all(test, unix))]
+#[path = "dag/rerun_steps_tests.rs"]
+mod rerun_steps_tests;
+#[cfg(test)]
+#[path = "dag/resume_dep_output_tests.rs"]
+mod resume_dep_output_tests;
+#[cfg(all(test, unix))]
+#[path = "dag/retry_resume_tests.rs"]
+mod retry_resume_tests;
+#[cfg(all(test, unix))]
+#[path = "dag/review_fix_tests.rs"]
+mod review_fix_tests;
 #[cfg(all(test, unix))]
 #[path = "dag/stop_gaps_tests.rs"]
 mod stop_gaps_tests;

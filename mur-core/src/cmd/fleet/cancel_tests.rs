@@ -37,6 +37,7 @@ fn trip(b: &OneShotBudget) {
             by_model: vec![],
         },
         error: None,
+        attempt: Default::default(),
     });
     assert!(b.tripped());
 }

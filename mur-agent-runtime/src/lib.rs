@@ -4,6 +4,10 @@
 //! `~/.mur/agents/<name>/` and runs an A2A v0.3 agent.
 
 #![allow(dead_code)]
+// This crate is not published (`publish = false`); its docs are read with
+// `--document-private-items`, where links to private items resolve and are
+// the useful cross-references. Broken links stay denied.
+#![allow(rustdoc::private_intra_doc_links)]
 
 /// Per-agent scratch dir (`<mur_home>/tmp/<agent>`), shared by grants,
 /// child env and prompt.

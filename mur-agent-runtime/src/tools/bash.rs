@@ -339,9 +339,10 @@ Call `bash_wait` to wait longer, `bash_kill` to stop it. Pass `timeout_secs: 0` 
         // After every layer: a name the HITL proof bound to `$(…)` output must
         // not arrive exported, or `x=$(…)` would hand that unseen output to
         // every child (`dest::opaque_names`). A layer that set one loses it.
-        // Startup hooks (`BASH_ENV`, `SHELLOPTS`, …) go too: they run or
-        // re-export before the proved script's first line.
-        crate::tools::bash_env::drop_opaque_env(&mut env, &command);
+        // Startup hooks (`BASH_ENV`, `SHELLOPTS`, …) and imported functions
+        // go too: they run, re-export or shadow a builtin before the proved
+        // script's first line (#2908).
+        crate::tools::bash_env::scrub_proved_env(&mut env, &command, self.ssh.as_ref());
         // Parallel first compiles race to start the agent's own server (#1860).
         crate::agent_paths::sccache_server::ensure_for(&command, &env).await;
         let slot = match super::bash_track::cargo_slot(self.agent.as_ref(), &command, timeout_secs)
@@ -514,6 +515,24 @@ impl BashTool {
                     // The sandbox denied a PATH or a BINARY, not `bash`.
                     // Withdrawing the tool here is what turned one denied
                     // exec into a whole lost turn (2026-09-13).
+                    scope: DenialScope::Action,
+                };
+            } else if let Some(hit) =
+                super::cargo_denial::cargo_exec_denial(exit.code, &poll.new_stderr)
+            {
+                // cargo exit 101, not bash's 126: a build script the seal
+                // refused to run. Never a reason to widen the sandbox here.
+                let lane = super::bash_lane::lane_for(
+                    &self.session_cwd,
+                    self.agent.as_ref(),
+                    &cwd,
+                    crate::sandbox::sealed_exec::sealed_may_exec,
+                );
+                let hint = super::cargo_denial::cargo_denial_hint(&hit, lane.as_ref());
+                combined.push('\n');
+                combined.push_str(&hint);
+                status = ToolStatus::Denied {
+                    detail: hint,
                     scope: DenialScope::Action,
                 };
             } else if let Some(hint) = self.explain_write_denial(&poll.new_stderr, working_dir) {

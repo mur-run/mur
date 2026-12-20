@@ -61,8 +61,8 @@ pub const WHISPER_SPEC: ModelSpec = ModelSpec {
 
 /// Download spec for the Kokoro v0.19 ONNX model (quantized, ~92 MB).
 ///
-/// Saved on disk as `kokoro-v0_19.onnx`. Inputs: `tokens` int64[1,N],
-/// `style` f32[1,256], `speed` f32[1,1]; output `audio` f32[samples].
+/// Saved on disk as `kokoro-v0_19.onnx`. Inputs: `tokens` `int64[1,N]`,
+/// `style` `f32[1,256]`, `speed` `f32[1,1]`; output `audio` `f32[samples]`.
 pub const KOKORO_ONNX_SPEC: ModelSpec = ModelSpec {
     name: "kokoro-v0_19.onnx",
     url: "https://huggingface.co/onnx-community/Kokoro-82M-ONNX/resolve/main/onnx/model_quantized.onnx",

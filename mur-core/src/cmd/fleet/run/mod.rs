@@ -3,9 +3,11 @@
 
 mod exec_flags;
 mod procedure;
+mod rerun;
 
 pub use exec_flags::*;
 pub use procedure::*;
+pub use rerun::RerunRequest;
 
 #[cfg(test)]
 use exec_flags::{DEFAULT_DELEGATE_FANOUT, FANOUT_ENV};
@@ -180,15 +182,43 @@ pub(crate) async fn gate_members(
     Ok(block_message(&results, &fleet.channel_id))
 }
 
-pub async fn cmd_fleet_run(
-    mur_home: &Path,
-    name: &str,
-    job_arg: Option<String>,
-    force_worktree: bool,
-    run_id: Option<String>,
-    cwd: RunCwd,
-) -> Result<()> {
+/// What one `mur fleet run` was asked to do, beyond which fleet. Every field
+/// defaults to "not asked": no job text, no forced worktree, a fresh run id,
+/// this process's cwd, no rerun.
+#[derive(Debug, Clone, Default)]
+pub struct FleetRunOptions {
+    /// Job text to queue and run; `None` claims the next queued job or the goal.
+    pub job: Option<String>,
+    /// Run members in parallel worktrees even when the fleet does not ask to.
+    pub force_worktree: bool,
+    /// Run id to record under; with `rerun`, the recorded run to re-run.
+    pub run_id: Option<String>,
+    /// Project the run works in.
+    pub cwd: RunCwd,
+    /// Steps of a recorded run to dispatch again (#2954).
+    pub rerun: Option<RerunRequest>,
+}
+
+pub async fn cmd_fleet_run(mur_home: &Path, name: &str, opts: FleetRunOptions) -> Result<()> {
+    let FleetRunOptions {
+        job: job_arg,
+        force_worktree,
+        run_id,
+        cwd,
+        rerun,
+    } = opts;
     let fleet = super::step_refs_warn::load_fleet_for_run(mur_home, name)?;
+    // #2954: resolved before anything is queued or locked, so a bad step name
+    // or an unknown run costs nothing.
+    let rerun = match &rerun {
+        Some(req) => {
+            if job_arg.is_some() {
+                bail!("--rerun re-runs steps of a recorded run; it takes no job text");
+            }
+            Some(rerun::resolve(mur_home, &fleet, run_id.as_deref(), req)?)
+        }
+        None => None,
+    };
     let work_dir = cwd.resolve()?;
     if fleet.members.is_empty() {
         bail!("fleet '{name}' has no members");
@@ -220,7 +250,11 @@ pub async fn cmd_fleet_run(
     // With the lock held, as `--loop` checks it: a run started over a paused
     // one would strand it, since `stop` and `pause` read this lock as "live".
     super::loop_run::resume::refuse_fresh_run_over_pause(mur_home, name)?;
-    let (goal, mut active_job) = resolve_run_goal(mur_home, name, job_arg, &fleet.goal)?;
+    // A rerun replays a recorded run's goal and claims no queued job.
+    let (goal, mut active_job) = match &rerun {
+        Some(plan) => (plan.goal.clone(), None),
+        None => resolve_run_goal(mur_home, name, job_arg, &fleet.goal)?,
+    };
     if goal.is_empty() {
         bail!(
             "fleet '{name}' has no goal and no queued job; pass one: mur fleet run {name} \"<job>\""
@@ -331,8 +365,9 @@ pub async fn cmd_fleet_run(
         };
         (p, None)
     };
-    let run_id = match run_id {
-        Some(id) => {
+    let run_id = match (&rerun, run_id) {
+        (Some(plan), _) => plan.run_id.clone(),
+        (None, Some(id)) => {
             if !crate::run_status::valid_run_id(&id) {
                 bail!(
                     "invalid --run-id `{id}`: letters, digits, `-` and `_` only, at most 96 chars"
@@ -340,8 +375,16 @@ pub async fn cmd_fleet_run(
             }
             id
         }
-        None => format!("run-{}", uuid::Uuid::now_v7()),
+        (None, None) => format!("run-{}", uuid::Uuid::now_v7()),
     };
+    if let Some(plan) = &rerun {
+        let mut ids: Vec<&str> = plan.steps.iter().map(String::as_str).collect();
+        ids.sort_unstable();
+        println!(
+            "rerun of {run_id}: {} — every other step reuses its recorded output",
+            ids.join(", ")
+        );
+    }
     // Best-effort monitor registration: never aborts the run (clause 2).
     if let Some(msg) = super::run_monitor::register_fleet_run_monitor(mur_home, name, &run_id) {
         eprintln!("{msg}");
@@ -369,7 +412,10 @@ pub async fn cmd_fleet_run(
         .triage
         .clone();
     let triage_started = std::time::Instant::now();
-    if triage_cfg.enabled {
+    // A rerun reuses a run id triage already scored; pairing it twice would
+    // count one run as two.
+    let triage_on = triage_cfg.enabled && rerun.is_none();
+    if triage_on {
         let g = crate::executor::triage_gate::gate(
             mur_home,
             &run_id,
@@ -440,6 +486,7 @@ pub async fn cmd_fleet_run(
         } else {
             delegate_fanout(proc.steps.len())
         }),
+        rerun: rerun.map(|p| p.steps).unwrap_or_default(),
         ..Default::default()
     };
     // skill_name here is a readable run-history label; channel routing still uses opts.channel_id.
@@ -535,7 +582,7 @@ pub async fn cmd_fleet_run(
     // that fail are precisely the ones triage was supposed to see coming.
     // Recording only successes would score triage against the sample that
     // makes it look best.
-    if triage_cfg.enabled {
+    if triage_on {
         let (price_per_1k, _) = super::loop_run::fleet_price_per_1k(mur_home);
         let (spent, stop_reason, success) = match &exec_result {
             Ok(o) => (

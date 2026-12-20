@@ -155,15 +155,15 @@ impl GuardedToolCall {
             .await
     }
 
-    /// The one place tool output is scrubbed before it can reach the model.
-    /// BOTH tool-execution sites call this; a third site must too, or that
-    /// tool's output reaches the model unmasked.
     /// The `tool error:` text both execute sites persist with the turn,
     /// masked whole — one builder so the two sites cannot drift (#2917).
     fn masked_tool_error(&self, e: impl std::fmt::Display) -> String {
         self.masked(format!("tool error: {e}"))
     }
 
+    /// The one place tool output is scrubbed before it can reach the model.
+    /// BOTH tool-execution sites call this; a third site must too, or that
+    /// tool's output reaches the model unmasked.
     pub(crate) fn masked(&self, output: String) -> String {
         match &self.secrets {
             Some(v) => v.mask(&output).into_owned(),
@@ -307,7 +307,12 @@ impl GuardedToolCall {
         // instead of being denied when the ordinary timeout runs out.
         let background = self.parking.is_background(task_id);
         let timeout = if background {
-            crate::hitl::parked::BACKGROUND_PARK_MAX
+            // A turn whose client disconnected waits only what is left of
+            // its cap; one the user moved keeps the full background wait.
+            match self.parking.disconnect_cap(task_id) {
+                Some(until) => until.saturating_duration_since(std::time::Instant::now()),
+                None => crate::hitl::parked::BACKGROUND_PARK_MAX,
+            }
         } else {
             std::time::Duration::from_secs(self.hitl_timeout_secs as u64)
         };

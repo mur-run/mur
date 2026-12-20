@@ -58,8 +58,8 @@ fn proved_shapes_stay_in_the_read_lane() {
         r#"x=$(cat f); t=test; $t -n a"#,
         r#"x=$(cat f); for t in test; do "$t" a = b; done"#,
         r#"x=$(cat f); y=$(test -n a); echo "$y""#,
-        r#"t=test; $t -v 'arr[x]'"#,
-        r#"'test' -v 'arr[x]'"#,
+        r#"t=test; $t -v arr"#,
+        r#"'test' -v arr"#,
     ] {
         assert_eq!(scope(cmd).as_deref(), Some("local:ro"), "cmd: {cmd}");
     }

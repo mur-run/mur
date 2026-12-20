@@ -100,7 +100,7 @@ pub fn register(
 
 /// An exact `parallel_jobs: ask` rule when a replaced MCP name would ask at
 /// call time but the built-in would not (review F1/F2, #2386). Both sides go
-/// through the call-time gate's own [`effective_tool_policy`], so every way
+/// through the call-time gate's own [`effective_tool_policy`](crate::task_runner::effective_tool_policy), so every way
 /// the MCP name asks counts: an explicit `ask`, no rule at all (the default),
 /// or an `allow` lifted to `ask` by a declared `risk:`. The carried rule keeps
 /// the strictest `risk:` declared on the replaced names, so the approval is

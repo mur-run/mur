@@ -300,3 +300,105 @@ async fn a_response_is_never_written_ahead_of_its_handlers_frames() {
     let want: Vec<Value> = (0..200).map(|i| json!(i)).chain([json!("last")]).collect();
     assert_eq!(seen, want);
 }
+
+/// Waits, silently, for its connection's frame queue to close: the way a v1
+/// turn parked on an approval waits (no heartbeat, no writes). Reports
+/// whether the close was seen within the window. `entered` fires once the
+/// handler is running, so a test can hang up provably mid-request.
+struct Silent {
+    entered: mpsc::Sender<()>,
+    seen: mpsc::Sender<bool>,
+}
+
+#[async_trait]
+impl MethodHandler for Silent {
+    async fn handle(&self, _p: Option<Value>, c: &RequestContext) -> Result<Value, HandlerError> {
+        let n = c.notifier.clone().expect("socket requests carry a sink");
+        let _ = self.entered.send(()).await;
+        let seen = tokio::time::timeout(HANGUP_WINDOW, n.closed())
+            .await
+            .is_ok();
+        let _ = self.seen.send(seen).await;
+        Ok(json!({ "closed": seen }))
+    }
+}
+
+/// Long enough for a real hangup to be noticed on a loaded CI box; also how
+/// long the half-close test waits to see that none is reported.
+const HANGUP_WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
+
+struct SilentServer {
+    _dir: tempfile::TempDir,
+    sock: PathBuf,
+    entered: mpsc::Receiver<()>,
+    seen: mpsc::Receiver<bool>,
+}
+
+async fn serve_silent() -> SilentServer {
+    let (tx, seen) = mpsc::channel(1);
+    let (etx, entered) = mpsc::channel(1);
+    let mut d = Dispatcher::new();
+    d.register(
+        "wait",
+        Box::new(Silent {
+            entered: etx,
+            seen: tx,
+        }),
+    );
+    let dir = tempfile::Builder::new()
+        .prefix("thup")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let sock = dir.path().join("a.sock");
+    let (_tx, nrx) = mpsc::channel(1);
+    tokio::spawn(serve_unix(Arc::new(d), sock.clone(), nrx));
+    for _ in 0..100 {
+        if sock.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    SilentServer {
+        _dir: dir,
+        sock,
+        entered,
+        seen,
+    }
+}
+
+#[tokio::test]
+async fn a_peer_that_hangs_up_mid_request_closes_its_frame_queue() {
+    let mut srv = serve_silent().await;
+    let mut s = tokio::net::UnixStream::connect(&srv.sock).await.unwrap();
+    let req = json!({"jsonrpc": "2.0", "id": 1, "method": "wait"});
+    s.write_all(format!("{req}\n").as_bytes()).await.unwrap();
+    // Leave only once the handler is running: the hangup is mid-request.
+    srv.entered.recv().await.expect("handler never ran");
+    drop(s);
+    assert_eq!(
+        srv.seen.recv().await,
+        Some(true),
+        "a silent request never learned its client was gone"
+    );
+}
+
+#[tokio::test]
+async fn a_half_closed_peer_still_gets_its_reply() {
+    let mut srv = serve_silent().await;
+    let s = tokio::net::UnixStream::connect(&srv.sock).await.unwrap();
+    let (r, mut w) = s.into_split();
+    let req = json!({"jsonrpc": "2.0", "id": 1, "method": "wait"});
+    w.write_all(format!("{req}\n").as_bytes()).await.unwrap();
+    // `nc -N`: done sending, still listening.
+    w.shutdown().await.unwrap();
+    srv.entered.recv().await.expect("handler never ran");
+    assert_eq!(
+        srv.seen.recv().await,
+        Some(false),
+        "a half-close read as a hangup"
+    );
+    let mut lines = BufReader::new(r).lines();
+    let line = lines.next_line().await.unwrap().expect("reply was lost");
+    let v: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(v["result"]["closed"], json!(false));
+}

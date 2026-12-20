@@ -80,7 +80,7 @@ pub fn static_sections(scratch: Option<&Path>, secret_names: &[String]) -> Strin
 
 /// Declares the session working directory in the system prompt every turn.
 /// It lives here and not in the first user message because history is
-/// trimmed oldest-first: a path stated once in message[0] was the first thing
+/// trimmed oldest-first: a path stated once in `message[0]` was the first thing
 /// dropped, after which the only path the model still knew was `~/.mur`.
 /// The value is read from the runtime's own `SessionCwd`, so it cannot go
 /// stale. `{path}` is substituted.

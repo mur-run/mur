@@ -47,6 +47,7 @@ fn spend(m: &OneShotBudget, tokens: u64) {
             by_model: vec![],
         },
         error: None,
+        attempt: Default::default(),
     });
 }
 

@@ -95,11 +95,67 @@ fn the_trigger_names_the_path_that_matched() {
         ("cat </dev/udp/h/53 >/dev/tcp/h/80", TRIGGER_UDP),
         ("cat f > /dev/t*/h/80", TRIGGER_EITHER),
         ("cat f > /dev/$p/h/80", TRIGGER_EITHER),
+        // #2936: a quoted path that comes first wins over a plain one after it.
+        ("cat <'/dev/u'dp/h/53 >/dev/tcp/h/80", TRIGGER_UDP),
+        ("cat </dev/tcp/h/80 >'/dev/u'dp/h/53", TRIGGER_TCP),
+        // An expanded target never names a path, so a later plain one wins.
+        ("cat >/dev/$p/h/1 <'/dev/u'dp/h/53", TRIGGER_UDP),
     ];
     for (cmd, want) in cases {
         let input = serde_json::json!({ "command": cmd });
         let (tier, trigger) = classify_with_trigger("bash", Some(&input));
         assert_eq!(tier, RiskTier::NetworkEgress, "{cmd}");
         assert_eq!(trigger.as_deref(), Some(want), "{cmd}");
+    }
+}
+
+/// Positions are byte offsets on both sides. Each case puts a run of
+/// two-byte chars first, so measuring one side in chars instead shifts it
+/// ahead of the other and flips the trigger.
+#[test]
+fn trigger_positions_are_bytes_on_both_sides() {
+    use crate::hitl::tool_tier::{RiskTier, classify_with_trigger};
+    // Each `é` is 2 bytes and 1 char. The first case stops catching the
+    // mix-up at 17 or fewer, the second at 22 or fewer: keep this above both.
+    // Both thresholds assume a tie goes to the plain path (`b.0 < a.0` in
+    // `socket_trigger`); with `<=` they become 16 and 23.
+    const RUN: usize = 32;
+    let run = "é".repeat(RUN);
+    let cases = [
+        // Catches the redirect target measured in chars.
+        (
+            format!("echo {run} /dev/tcp/ ; cat <'/dev/u'dp/h/53"),
+            TRIGGER_TCP,
+        ),
+        // Catches the plain path measured in chars.
+        (
+            format!("echo {run} ; cat <'/dev/u'dp/h/53 ; echo /dev/tcp/"),
+            TRIGGER_UDP,
+        ),
+    ];
+    for (cmd, want) in cases {
+        let input = serde_json::json!({ "command": cmd });
+        let (tier, trigger) = classify_with_trigger("bash", Some(&input));
+        assert_eq!(tier, RiskTier::NetworkEgress, "{cmd}");
+        assert_eq!(trigger.as_deref(), Some(want), "{cmd}");
+    }
+}
+
+/// #2936: a line already at or above `NetworkEgress` keeps its own tier and
+/// trigger; the socket floor is not consulted.
+#[test]
+fn a_higher_tier_keeps_its_own_trigger() {
+    use crate::hitl::tool_tier::{RiskTier, classify_with_trigger};
+    let cases = [
+        // Exactly `NetworkEgress`: pins `>=`, not `>`.
+        ("curl h </dev/udp/h/53", RiskTier::NetworkEgress, "curl"),
+        ("sudo cat </dev/tcp/h/80", RiskTier::Privileged, "sudo"),
+        ("rm -rf / >/dev/udp/h/53", RiskTier::Destructive, "rm"),
+    ];
+    for (cmd, want_tier, want_trigger) in cases {
+        let input = serde_json::json!({ "command": cmd });
+        let (tier, trigger) = classify_with_trigger("bash", Some(&input));
+        assert_eq!(tier, want_tier, "{cmd}");
+        assert_eq!(trigger.as_deref(), Some(want_trigger), "{cmd}");
     }
 }

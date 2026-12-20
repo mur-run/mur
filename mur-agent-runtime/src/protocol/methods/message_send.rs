@@ -387,6 +387,9 @@ impl MessageSendHandler {
         // ONLY this client); fall back to any baked-in notifier for transports
         // that don't route per-connection.
         let stream_notifier = ctx.notifier.clone().or_else(|| self.notifier.clone());
+        // The connection's own queue, not a v1 sink in front of it: the sink
+        // drops heartbeats, so only this queue sees its writer give up.
+        let connection = stream_notifier.clone();
         // A v1 stream carries stream events only: every frame of this turn
         // goes through a sink that folds approval prompts into a
         // `statusUpdate` and drops the other notifications.
@@ -410,6 +413,16 @@ impl MessageSendHandler {
                 self.runner
                     .register_client_notifier(&turn_task_id, notifier.clone(), can_approve)
                     .await;
+                // An attended turn whose client leaves without cancelling it
+                // must not keep its approvals listed for the full background
+                // wait: it is moved to the background with a short cap.
+                let _client_gone = connection.filter(|_| can_approve).map(|conn| {
+                    crate::hitl::client_gone::watch(
+                        self.runner.parking(),
+                        conn,
+                        turn_task_id.clone(),
+                    )
+                });
                 if !remember_decisions {
                     self.runner.mark_one_shot_approvals(&turn_task_id).await;
                 }

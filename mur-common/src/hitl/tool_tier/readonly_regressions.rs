@@ -78,3 +78,19 @@ fn an_uppercase_loop_name_is_never_a_read() {
         assert_ne!(tier(cmd), RiskTier::Read, "cmd: {cmd}");
     }
 }
+
+/// Review finding I4 on #2975: a trailing `{ if …; fi; }` made the deny-list
+/// scan drop the whole line, so the loop-expanded `git push` was never seen
+/// and the line tiered as `Write`. Main tiered it `NetworkEgress`.
+#[test]
+fn a_group_opened_keyword_does_not_hide_an_expanded_push() {
+    for opener in [
+        "{ if true; then echo ok; fi; }",
+        "{ while false; do :; done; }",
+        "{ for y in a; do :; done; }",
+        "{ echo x; fi; }",
+    ] {
+        let cmd = format!(r#"for X in push; do git "$X"; done; {opener}"#);
+        assert_eq!(tier(&cmd), RiskTier::NetworkEgress, "{cmd}");
+    }
+}

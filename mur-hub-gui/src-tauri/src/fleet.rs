@@ -371,10 +371,10 @@ pub async fn fleet_run(name: String, worktree: bool, app: tauri::AppHandle) -> R
             .block_on(run::cmd_fleet_run(
                 &home,
                 &fleet_name,
-                None,
-                worktree,
-                None,
-                run::RunCwd::default(),
+                run::FleetRunOptions {
+                    force_worktree: worktree,
+                    ..Default::default()
+                },
             ))
             .is_ok();
         let _ = app.emit(

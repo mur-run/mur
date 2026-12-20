@@ -595,3 +595,43 @@ fn run_ids_are_one_safe_path_segment() {
     assert!(!valid_run_id("../x"));
     assert!(!valid_run_id("a b"));
 }
+
+/// The on-disk shape of `StepState.attempt` is pinned: a first attempt
+/// writes nothing (so records stay as they were before #2954), every other
+/// writes only the fields it sets, and a record written before the field
+/// existed reads as a first attempt.
+#[test]
+fn step_attempt_json_shape_is_pinned() {
+    let step = |attempt: StepAttempt| StepState {
+        id: "s0".into(),
+        member: None,
+        state: State::Done,
+        started_at: None,
+        ended_at: None,
+        error: None,
+        attempt,
+    };
+    let json = |a| serde_json::to_value(step(a)).unwrap();
+    assert_eq!(
+        json(StepAttempt::default()),
+        serde_json::json!({"id":"s0","state":"done"})
+    );
+    assert_eq!(
+        json(StepAttempt::new(0, 2, false))["attempt"],
+        serde_json::json!({"retry": 2})
+    );
+    assert_eq!(
+        json(StepAttempt::new(1, 2, false))["attempt"],
+        serde_json::json!({"rerun": 1, "retry": 2})
+    );
+    assert_eq!(
+        json(StepAttempt::new(3, 0, true))["attempt"],
+        serde_json::json!({"rerun": 3, "reused": true})
+    );
+    let legacy: StepState = serde_json::from_str(r#"{"id":"s0","state":"done"}"#).unwrap();
+    assert!(legacy.attempt.is_first());
+    let read: StepState =
+        serde_json::from_str(r#"{"id":"s0","state":"done","attempt":{"rerun":1,"retry":2}}"#)
+            .unwrap();
+    assert_eq!(read.attempt, StepAttempt::new(1, 2, false));
+}

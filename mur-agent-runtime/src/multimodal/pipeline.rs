@@ -88,7 +88,7 @@ pub fn process_artifact(bytes: &[u8], mime: &str, agent_home: &Path) -> Result<P
 /// Stages a share-channel-delivered text or URL body alongside the
 /// same `telemetry/inputs.jsonl` ledger that [`process_artifact`]
 /// uses, but with a `--- share\n` marker prefix so
-/// [`crate::hooks::b0::B0SafetyHook::on_prompt_submit`] tags it as
+/// [`B0SafetyHook`](crate::hooks::b0::B0SafetyHook)`::on_prompt_submit` tags it as
 /// `<untrusted_share>` (as opposed to `<untrusted_pdf_text>` /
 /// `<untrusted_image_text>`).
 ///
