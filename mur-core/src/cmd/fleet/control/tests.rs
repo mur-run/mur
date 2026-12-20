@@ -119,6 +119,46 @@ fn a_now_request_upgrades_a_graceful_pause_already_seen() {
 }
 
 #[test]
+fn a_graceful_rewrite_does_not_downgrade_a_decided_now_but_resume_still_clears() {
+    use crate::executor::dag::HaltReason;
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    save_dev(home);
+    let (sig, _) = halt_signal(home, "dev", scope("r1"));
+    std::fs::write(
+        paused_path(home, "dev"),
+        format!("run_id: r1\nmode: {PAUSE_NOW_MODE}\n"),
+    )
+    .unwrap();
+    assert_eq!(sig(), Some(HaltReason::PauseNow));
+    write_pause(home, "r1");
+    assert_eq!(
+        sig(),
+        Some(HaltReason::PauseNow),
+        "a decided --now is locked"
+    );
+    // Resume (sentinel gone) still lifts it, and stop still outranks it.
+    std::fs::remove_file(paused_path(home, "dev")).unwrap();
+    assert_eq!(sig(), None);
+    cmd_fleet_stop(home, "dev").unwrap();
+    assert_eq!(sig(), Some(HaltReason::Stop));
+}
+
+#[test]
+fn a_now_sentinel_for_another_run_never_pauses_this_one() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    save_dev(home);
+    std::fs::write(
+        paused_path(home, "dev"),
+        format!("run_id: r2\nmode: {PAUSE_NOW_MODE}\n"),
+    )
+    .unwrap();
+    assert_eq!(halt_signal(home, "dev", scope("r1")).0(), None);
+    assert_eq!(pause_reason(home, "dev", "r1"), None);
+}
+
+#[test]
 fn a_cancel_during_a_graceful_pause_still_lands() {
     use crate::executor::dag::HaltReason;
     let tmp = tempfile::tempdir().unwrap();

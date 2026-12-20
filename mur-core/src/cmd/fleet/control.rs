@@ -102,9 +102,21 @@ pub fn is_paused(mur_home: &Path, name: &str, run_id: &str) -> bool {
     paused_run_id(mur_home, name).is_some_and(|id| id == run_id)
 }
 
-/// Does the pause sentinel for `run_id` ask to cancel in-flight turns (`--now`)?
-fn is_paused_now(mur_home: &Path, name: &str, run_id: &str) -> bool {
-    pause_request(mur_home, name).is_some_and(|r| r.now && r.run_id == run_id)
+/// The pause the sentinel asks of `run_id`, from ONE read of it: the run id and
+/// the mode must come from the same snapshot, or a resume or rewrite landing
+/// between two reads yields a reason neither snapshot held.
+fn pause_reason(
+    mur_home: &Path,
+    name: &str,
+    run_id: &str,
+) -> Option<crate::executor::dag::HaltReason> {
+    use crate::executor::dag::HaltReason;
+    let request = pause_request(mur_home, name).filter(|r| r.run_id == run_id)?;
+    Some(if request.now {
+        HaltReason::PauseNow
+    } else {
+        HaltReason::Pause
+    })
 }
 
 /// Does the fleet carry any pause sentinel, whichever run it names? The daemon
@@ -281,14 +293,6 @@ pub struct HaltScope<'a> {
     pub inner: Option<crate::executor::dag::HaltSignal>,
 }
 
-/// Stop, cancel, a limit and a pause, as one signal a DAG run polls. Precedence,
-/// highest first: Stop, Cancel, the inner signal (a limit), Pause, decided at
-/// the first poll that reports a reason: that is the poll the executor halts
-/// on. Only a reason that interrupts the turn decides (a graceful pause waits
-/// the turn out, so it does not). After that, Stop still outranks everything,
-/// but a Cancel never takes over a halt a limit or `pause --now` decided.
-/// When Cancel decided it, the latch is set and the signal keeps reporting it even if the sentinel
-/// disappears, so the executor's several polls per outcome cannot disagree.
 /// Test-only: how many times the halt signals built over a home have been
 /// polled, so a test can order its steps on an observed poll, not a sleep.
 #[cfg(test)]
@@ -310,6 +314,17 @@ pub(crate) mod poll_count {
     }
 }
 
+/// Stop, cancel, a limit and a pause, as one signal a DAG run polls. Precedence,
+/// highest first: Stop, Cancel, the inner signal (a limit), Pause, decided at
+/// the first poll that reports a reason: that is the poll the executor halts
+/// on. Only a reason that interrupts the turn decides (a graceful pause waits
+/// the turn out, so it does not). After that, Stop still outranks everything,
+/// but a Cancel never takes over a halt a limit or `pause --now` decided.
+/// When Cancel decided it, the latch is set and the signal keeps reporting it even if the sentinel
+/// disappears, so the executor's several polls per outcome cannot disagree.
+/// Once `pause --now` decided it, a later graceful sentinel for the run still
+/// reports `PauseNow`: the turns were already cancelled, and rewriting the
+/// sentinel cannot take that back.
 pub fn halt_signal(
     mur_home: &Path,
     name: &str,
@@ -332,13 +347,16 @@ pub fn halt_signal(
             Some(HaltReason::Cancel)
         } else {
             let other = inner.as_ref().and_then(|i| i()).or_else(|| {
-                (pausable && is_paused(&home, &name, &run_id)).then(|| {
-                    if is_paused_now(&home, &name, &run_id) {
-                        HaltReason::PauseNow
-                    } else {
-                        HaltReason::Pause
+                let pause = pausable
+                    .then(|| pause_reason(&home, &name, &run_id))
+                    .flatten();
+                // A cancelling pause already decided is never downgraded.
+                match (pause, first.as_ref()) {
+                    (Some(HaltReason::Pause), Some(HaltReason::PauseNow)) => {
+                        Some(HaltReason::PauseNow)
                     }
-                })
+                    (pause, _) => pause,
+                }
             });
             // A cancel outranks a limit or a pause pending at the same poll,
             // but never takes over a halt one of them already decided, even

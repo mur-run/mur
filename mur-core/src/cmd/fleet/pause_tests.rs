@@ -820,13 +820,28 @@ fn a_graceful_pause_writes_no_mode_line_and_now_writes_one() {
 }
 
 #[test]
-fn a_later_graceful_pause_replaces_a_now_request() {
+fn a_later_graceful_pause_cannot_downgrade_a_now_already_seen() {
+    use crate::executor::dag::HaltReason;
     let home = tempfile::TempDir::new().unwrap();
     let h = home.path();
     save_dev(h);
+    let (sig, _) = control::halt_signal(
+        h,
+        "dev",
+        control::HaltScope {
+            run_id: "r1",
+            job_id: None,
+            pausable: true,
+            inner: None,
+        },
+    );
     write_pause_sentinel(h, "dev", "r1", PauseMode::Now).unwrap();
+    assert_eq!(sig(), Some(HaltReason::PauseNow));
+    // The sentinel itself is rewritten graceful...
     write_pause_sentinel(h, "dev", "r1", PauseMode::Graceful).unwrap();
     assert!(!control::pause_request(h, "dev").unwrap().now);
+    // ...but the turns were already cancelled, so the run keeps the cancelling pause.
+    assert_eq!(sig(), Some(HaltReason::PauseNow));
 }
 
 #[test]
