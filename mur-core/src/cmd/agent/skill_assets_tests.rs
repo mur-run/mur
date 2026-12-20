@@ -250,6 +250,33 @@ fn stale_scratch_from_a_crash_is_swept() {
     }
 }
 
+/// A non-directory that happens to carry a staging name is not ours to
+/// delete (reviewer round 4, low): the sweep only removes directories.
+#[test]
+fn sweep_leaves_non_directory_with_staging_name() {
+    let tmp = tempdir().unwrap();
+    let yaml = full_bundle(&tmp.path().join("src"));
+    let dest = tmp.path().join("dest");
+    fs::create_dir_all(&dest).unwrap();
+    let file = ".assets-staging-12-00000000deadbeef";
+    fs::write(dest.join(file), "not a dir").unwrap();
+    #[cfg(unix)]
+    let link = ".assets-staging-13-00000000deadbeef";
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(tmp.path().join("src"), dest.join(link)).unwrap();
+
+    install(&yaml, &dest).unwrap();
+
+    assert_eq!(fs::read_to_string(dest.join(file)).unwrap(), "not a dir");
+    #[cfg(unix)]
+    assert!(
+        fs::symlink_metadata(dest.join(link))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+}
+
 #[test]
 fn scratch_name_matching_is_exact() {
     let staging = scratch_name(STAGING_KIND);
@@ -293,6 +320,10 @@ fn unrecovered_rollback_keeps_backup_across_later_installs() {
     let err = install_bundle_with(&yaml, &dest, &manifest("v2"), &mut flaky).unwrap_err();
     let msg = format!("{err:#}");
     assert!(msg.contains("rollback was incomplete"), "{msg}");
+    // Only the entry that failed to restore is still in the backup; the
+    // message must say so instead of claiming the whole version is there.
+    assert!(msg.contains("not restored: scripts"), "{msg}");
+    assert!(!msg.contains("previous version is preserved"), "{msg}");
 
     let backup = fs::read_dir(&dest)
         .unwrap()
