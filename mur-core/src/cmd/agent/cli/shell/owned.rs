@@ -12,20 +12,30 @@
 //! and keeps the table locked until the signal is out. That closes both gaps
 //! #2872 records:
 //!
-//! - **check-then-signal**: the release that follows a reap takes the same
-//!   lock, so it cannot slip between the ownership check and the signal;
+//! - **check-then-signal**: the release takes the same lock, so it cannot
+//!   slip between the ownership check and the signal;
 //! - **cross-job attribution**: a stale handle whose number was recycled into
 //!   a later job carries the old token, so it matches nothing.
 //!
 //! The lock alone cannot cover the OS: a claim released only after the
 //! child is reaped would leave a moment where the number is free for a
-//! stranger yet still reads as ours. So the release always happens while the
-//! number is still held — on Unix by the unreaped zombie (the waiter observes
-//! the exit with `WNOWAIT`, releases, then reaps; see `super::reap`, #2877),
-//! on Windows by the child's open process handle. So no handle a cancel can
-//! hold is ever still claimed on a number the OS could have reused. (A child
-//! refused a slot is released after its reap, but no cancel ever holds its
-//! handle; see `super::refuse`.)
+//! stranger yet still reads as ours. So the waiter orders the two (see
+//! `super::reap`, #2877):
+//!
+//! - **Unix, exit observed**: it observes the exit with `WNOWAIT`, releases,
+//!   then reaps. The release happens while the unreaped zombie still holds
+//!   the number.
+//! - **Unix, exit not observable**: it reaps with a non-blocking `try_wait`
+//!   inside [`reap_and_release`], so the reap and the claim's removal are one
+//!   critical section — a cancel sees either a live claim on a child not yet
+//!   reaped, or no claim, never a live claim on a reaped child.
+//! - **Unix, waiter dropped**: `Drop` releases before the `Child` is dropped.
+//! - **Windows**: the child's open process handle holds the number until
+//!   after the release.
+//!
+//! So no handle a cancel can hold is ever still claimed on a number the OS
+//! could have reused. (A child refused a slot is released after its reap, but
+//! no cancel ever holds its handle; see `super::refuse`.)
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -82,6 +92,36 @@ pub(super) fn release(owned: OwnedPid) {
     if t.get(&owned.pid) == Some(&owned.token) {
         t.remove(&owned.pid);
     }
+}
+
+/// Reap through `try_wait` and give up `owned` in one critical section.
+///
+/// `try_wait` must not block (it runs with the table locked), and neither
+/// closure may call back into this module. The claim is removed before the lock is
+/// released when the child is confirmed reaped (`Ok(Some(_))`) or when
+/// `gone(&err)` says the error means the child no longer exists (`ECHILD`):
+/// a cancel through [`while_owned`] therefore sees either a live claim on a
+/// child that is not reaped yet, or no claim — never a live claim on a reaped
+/// child. `Ok(None)` (still running) and any other error leave the claim in
+/// place: the child's state is unconfirmed, so it must stay signalable. The
+/// caller retries, pausing outside the lock. Only the claim `owned` is
+/// removed; a number since claimed by another spawn is left alone.
+#[cfg(unix)]
+pub(super) fn reap_and_release(
+    owned: OwnedPid,
+    try_wait: impl FnOnce() -> std::io::Result<Option<std::process::ExitStatus>>,
+    gone: impl FnOnce(&std::io::Error) -> bool,
+) -> std::io::Result<Option<std::process::ExitStatus>> {
+    let mut t = table();
+    let result = try_wait();
+    let settled = match &result {
+        Ok(status) => status.is_some(),
+        Err(e) => gone(e),
+    };
+    if settled && t.get(&owned.pid) == Some(&owned.token) {
+        t.remove(&owned.pid);
+    }
+    result
 }
 
 /// Whether `owned` is still a live claim: spawned by us and not yet released.

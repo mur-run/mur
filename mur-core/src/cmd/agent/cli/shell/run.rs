@@ -531,12 +531,20 @@ pub async fn run(
     }
 
     let (done_tx, mut done_rx) = oneshot::channel();
+    // The child and its claim move into the task as ONE value, built here
+    // synchronously: if this task is dropped before its first poll (runtime
+    // shutdown, abort), the `Waiter` drops and its `Drop` releases the claim
+    // before the child is dropped (#2877). A guard created inside the task
+    // body would not exist yet in that case. Not covered: `run` itself being
+    // dropped before its first poll, or a caller's task dropped before it
+    // calls `run` — then `child` and `owned` are still separate captures.
+    let waiter = super::reap::Waiter::new(child, owned);
     tokio::spawn(async move {
         // Exited: the pid is no longer ours (#2851). Released before
         // anything else can observe the exit, and while the number is still
         // held — by the unreaped zombie on Unix (#2877), by `child`'s process
         // handle on Windows — so no stranger can be given it while claimed.
-        let status = super::reap::wait_and_release(&mut child, owned).await;
+        let status = waiter.wait().await;
         let _ = done_tx.send(status);
     });
 
