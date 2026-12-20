@@ -94,3 +94,17 @@ fn a_group_opened_keyword_does_not_hide_an_expanded_push() {
         assert_eq!(tier(&cmd), RiskTier::NetworkEgress, "{cmd}");
     }
 }
+
+/// #2985: scan recovery must also hold when the unmatched closer comes
+/// *before* the loop — the segments after it are still scanned.
+#[test]
+fn an_unmatched_closer_before_a_loop_does_not_hide_an_expanded_push() {
+    for prefix in [
+        "{ echo x; fi; }",
+        "{ echo x; done; }",
+        "true || { echo x; esac; }",
+    ] {
+        let cmd = format!(r#"{prefix}; for X in push; do git "$X"; done"#);
+        assert_eq!(tier(&cmd), RiskTier::NetworkEgress, "{cmd}");
+    }
+}
