@@ -64,6 +64,12 @@ pub enum HaltReason {
 impl HaltReason {
     /// Does this halt cancel a member turn already in flight? Every halt does
     /// except the graceful [`HaltReason::Pause`], which waits the turn out.
+    ///
+    /// This also decides which halts a later `Cancel` must not take over: the
+    /// fleet halt signal settles on the first reason that interrupts a turn,
+    /// and a graceful `Pause` is not one, so a cancel that lands during it
+    /// still takes effect. The precedence order above and that rule in
+    /// `cmd::fleet::control` must change together.
     pub fn interrupts_turn(&self) -> bool {
         !matches!(self, HaltReason::Pause)
     }
