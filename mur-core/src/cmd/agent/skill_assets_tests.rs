@@ -1,5 +1,6 @@
-//! Staged asset copy: all three dirs travel, reinstall replaces instead of
-//! merging, and a bad bundle leaves the previous install untouched.
+//! Staged bundle install: all three dirs travel, reinstall replaces instead
+//! of merging, a bad bundle or a failed swap leaves the previous install
+//! untouched, and overlapping installs of one skill are serialized.
 
 use super::*;
 use std::fs;
@@ -22,8 +23,29 @@ fn full_bundle(dir: &Path) -> PathBuf {
     yaml
 }
 
-fn install(manifest: &Path, dest: &Path) -> Result<()> {
-    stage_bundle_assets(manifest, dest)?.commit()
+fn manifest(body: &str) -> SkillManifest {
+    mur_common::skill::parse_canonical(&format!(
+        "name: t\nversion: 1.0.0\npublisher: human:t\ndescription: test skill body\n\
+         category: context\ncontent:\n  abstract: hi\n  context: {body}\n"
+    ))
+    .unwrap()
+}
+
+fn install(src_manifest: &Path, dest: &Path) -> Result<()> {
+    install_bundle(src_manifest, dest, &manifest("v1"))
+}
+
+fn live_manifest(dest: &Path) -> String {
+    fs::read_to_string(dest.join("skill.yaml")).unwrap()
+}
+
+/// No `.assets-*` scratch dir survives an install, successful or not.
+fn assert_no_scratch(dest: &Path) {
+    let Ok(rd) = fs::read_dir(dest) else { return };
+    for e in rd.flatten() {
+        let n = e.file_name().to_string_lossy().into_owned();
+        assert!(!n.starts_with(SCRATCH_PREFIX), "leftover scratch {n}");
+    }
 }
 
 #[test]
@@ -44,7 +66,8 @@ fn copies_all_three_asset_dirs_and_nothing_else() {
         "<svg/>"
     );
     assert!(!dest.join("unrelated.txt").exists());
-    assert!(!dest.join(STAGING_DIR).exists(), "staging is cleaned up");
+    assert!(live_manifest(&dest).contains("v1"));
+    assert_no_scratch(&dest);
 }
 
 #[test]
@@ -87,7 +110,7 @@ fn symlinked_asset_root_is_refused_and_writes_nothing() {
     fs::write(&yaml, "name: t\n").unwrap();
     let dest = tmp.path().join("dest");
 
-    assert!(stage_bundle_assets(&yaml, &dest).is_err());
+    assert!(install(&yaml, &dest).is_err());
     assert!(!dest.exists(), "a refused install creates nothing");
 }
 
@@ -104,31 +127,104 @@ fn failed_reinstall_keeps_previous_assets() {
     fs::write(src.join("scripts/new.sh"), "echo v2").unwrap();
     std::os::unix::fs::symlink(tmp.path(), src.join("scripts/nested/escape")).unwrap();
 
-    assert!(stage_bundle_assets(&yaml, &dest).is_err());
+    assert!(install_bundle(&yaml, &dest, &manifest("v2")).is_err());
     assert!(
         dest.join("scripts/nested/run.sh").is_file(),
         "old assets intact"
     );
     assert!(!dest.join("scripts/new.sh").exists(), "no partial v2 files");
-    assert!(!dest.join(STAGING_DIR).exists());
+    assert!(live_manifest(&dest).contains("v1"), "old manifest intact");
+    assert_no_scratch(&dest);
 }
 
+/// Fail the swap at every step in turn: the live skill must come out
+/// byte-for-byte the previous version each time (reviewer round 2, #1).
 #[test]
-fn dropping_uncommitted_stage_leaves_install_untouched() {
+fn failed_swap_rolls_back_manifest_and_every_asset_dir() {
+    // v1 has 4 live entries (move-outs), v2 stages 3 (move-ins): 7 renames.
+    for fail_at in 0..7 {
+        let tmp = tempdir().unwrap();
+        let src = tmp.path().join("src");
+        let yaml = full_bundle(&src);
+        let dest = tmp.path().join("dest");
+        install(&yaml, &dest).unwrap();
+
+        fs::write(src.join("references/guide.md"), "ref-v2").unwrap();
+        fs::remove_dir_all(src.join("assets")).unwrap();
+        let mut calls = 0;
+        let mut flaky = |a: &Path, b: &Path| {
+            calls += 1;
+            if calls - 1 == fail_at {
+                Err(std::io::Error::other("injected"))
+            } else {
+                fs::rename(a, b)
+            }
+        };
+        let res = install_bundle_with(&yaml, &dest, &manifest("v2"), &mut flaky);
+
+        assert!(res.is_err(), "fail_at={fail_at} must surface the error");
+        assert!(live_manifest(&dest).contains("v1"), "fail_at={fail_at}");
+        assert_eq!(
+            fs::read_to_string(dest.join("references/guide.md")).unwrap(),
+            "ref-v1",
+            "fail_at={fail_at}"
+        );
+        assert!(
+            dest.join("scripts/nested/run.sh").is_file(),
+            "fail_at={fail_at}"
+        );
+        assert!(dest.join("assets/logo.svg").is_file(), "fail_at={fail_at}");
+        assert_no_scratch(&dest);
+    }
+}
+
+/// A first install whose swap fails leaves no half-created skill dir.
+#[test]
+fn failed_first_install_removes_created_dir() {
     let tmp = tempdir().unwrap();
-    let src = tmp.path().join("src");
-    let yaml = full_bundle(&src);
+    let yaml = full_bundle(&tmp.path().join("src"));
+    let dest = tmp.path().join("skills/t");
+    let mut always = |_: &Path, _: &Path| Err(std::io::Error::other("injected"));
+    assert!(install_bundle_with(&yaml, &dest, &manifest("v1"), &mut always).is_err());
+    assert!(!dest.exists());
+}
+
+/// Overlapping installs of one skill are serialized by the per-skill lock
+/// (reviewer round 2, #2): the second waits for the first to release.
+#[test]
+fn concurrent_install_waits_for_the_lock() {
+    let tmp = tempdir().unwrap();
+    let yaml = full_bundle(&tmp.path().join("src"));
+    let dest = tmp.path().join("skills/t");
+
+    let guard = lock_skill(&dest).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (y, d) = (yaml.clone(), dest.clone());
+    let worker = std::thread::spawn(move || {
+        let r = install(&y, &d);
+        tx.send(()).unwrap();
+        r
+    });
+    let held = std::time::Duration::from_millis(300);
+    assert!(rx.recv_timeout(held).is_err(), "install ran while locked");
+    assert!(!dest.join("skill.yaml").exists());
+
+    drop(guard);
+    worker.join().unwrap().unwrap();
+    assert!(live_manifest(&dest).contains("v1"));
+    assert_no_scratch(&dest);
+}
+
+/// A crashed earlier run's scratch dirs are swept under the lock.
+#[test]
+fn stale_scratch_from_a_crash_is_swept() {
+    let tmp = tempdir().unwrap();
+    let yaml = full_bundle(&tmp.path().join("src"));
     let dest = tmp.path().join("dest");
+    fs::create_dir_all(dest.join(".assets-staging-1-2/scripts")).unwrap();
+    fs::create_dir_all(dest.join(".assets-staging")).unwrap();
     install(&yaml, &dest).unwrap();
-
-    fs::write(src.join("references/guide.md"), "ref-v2").unwrap();
-    drop(stage_bundle_assets(&yaml, &dest).unwrap());
-
-    assert_eq!(
-        fs::read_to_string(dest.join("references/guide.md")).unwrap(),
-        "ref-v1"
-    );
-    assert!(!dest.join(STAGING_DIR).exists());
+    assert_no_scratch(&dest);
 }
 
 #[test]

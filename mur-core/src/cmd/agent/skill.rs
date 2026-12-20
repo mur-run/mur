@@ -136,25 +136,11 @@ pub fn cmd_skill_add(name: &str, source: &str) -> Result<String> {
     // reusing the same canonical writer the runtime loader reads from.
     let agent_home = path.parent().unwrap_or(Path::new(""));
     let dest_dir = agent_home.join("skills").join(&skill_name);
-    // Stage the bundle's assets first: every fallible copy happens before the
-    // manifest changes, so a failure leaves the previous install intact.
-    let staged = super::skill_assets::stage_bundle_assets(&src, &dest_dir)?;
-    mur_common::skill::write_to_dir(&dest_dir, &manifest)
-        .map_err(|e| anyhow!("write skill to {}: {e}", dest_dir.display()))?;
-
-    // #005: a skill is a bundle, not a lone manifest. Sibling assets next to
-    // the source (`references/`, `scripts/`, `assets/`) must travel with it,
-    // exactly as the GitHub and plugin-import paths already do — otherwise a
-    // manifest that references them installs into a broken skill.
-    //
-    // Only those three directories are copied, never the whole parent. The
-    // GitHub/plugin paths hand `copy_bundle` a directory that IS the bundle;
-    // here the source is a lone manifest whose parent may be anything at all
-    // — a downloads folder, or MUR_HOME itself, in which case copying the
-    // parent wholesale recurses into the destination it is writing.
-    // `commit` replaces each asset dir wholesale, so a reinstall never keeps
-    // files the new version dropped.
-    staged.commit()?;
+    // #005: a skill is a bundle, not a lone manifest — its `references/`,
+    // `scripts/` and `assets/` travel with it. `install_bundle` stages the
+    // manifest and assets together and swaps them in under a per-skill lock,
+    // rolling back on failure, so the previous install is never half-replaced.
+    super::skill_assets::install_bundle(&src, &dest_dir, &manifest)?;
 
     if report.has_blocking_findings() {
         eprintln!("⚠ {skill_name}: security findings — review before trusting");

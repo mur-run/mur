@@ -1,18 +1,25 @@
-//! Carry a skill bundle's asset directories (`references/`, `scripts/`,
-//! `assets/`) from a local source into an installed skill directory.
+//! Install a local skill bundle — manifest plus its asset directories
+//! (`references/`, `scripts/`, `assets/`) — into a skill directory.
 //!
 //! Shared by `mur agent skill add` and the local-source path of
-//! `mur skill install`. Two-phase so a failure never leaves a half-upgraded
-//! skill: [`stage_bundle_assets`] does every fallible copy into a hidden
-//! staging directory BEFORE the caller writes the new manifest, and
-//! [`StagedAssets::commit`] then swaps the staged trees in with renames.
-//! Dropping an uncommitted [`StagedAssets`] removes the staging directory, so
-//! an early return leaves the previous install exactly as it was.
+//! `mur skill install`. The whole install runs under a per-skill file lock
+//! so two installs of one skill never interleave. Inside the lock:
+//! 1. every fallible copy (assets AND the new manifest) goes into a private
+//!    staging dir, named per run, so nothing visible changes yet;
+//! 2. the swap moves each live entry into a private backup dir, then moves
+//!    each staged entry into place;
+//! 3. if any step of the swap fails, what moved in is removed and the backup
+//!    is moved back, so the previous version is restored as it was.
+//!
+//! A hard kill mid-swap is out of scope; its scratch dirs are swept by the
+//! next install of the same skill (under the lock).
 
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
+use mur_common::skill::SkillManifest;
 
 use super::addon::import::{copy_bundle, validate_bundle};
 
@@ -26,9 +33,17 @@ use super::addon::import::{copy_bundle, validate_bundle};
 /// `copy_bundle` IS the bundle.
 pub(crate) const BUNDLE_ASSET_DIRS: [&str; 3] = ["references", "scripts", "assets"];
 
-/// Hidden name of the per-install staging directory inside the skill dir.
-/// The loader only reads `skill.yaml`, so a leftover never loads as content.
-const STAGING_DIR: &str = ".assets-staging";
+/// The manifest file inside a skill directory.
+const MANIFEST_FILE: &str = "skill.yaml";
+
+/// Prefix of every per-run scratch dir (staging and backup) inside the skill
+/// dir. Hidden, and never named `skill.yaml`, so it never loads as content.
+const SCRATCH_PREFIX: &str = ".assets-";
+
+/// Suffix of the per-skill lock file, kept next to (not inside) the skill
+/// dir so it exists before the dir does. A file, so skill listings — which
+/// only count directories — never see it.
+const LOCK_SUFFIX: &str = ".install.lock";
 
 /// Directory holding the bundle whose manifest is `manifest`. A bare file
 /// name (`skill.yaml`) has an empty parent, which means the current
@@ -40,31 +55,52 @@ pub(crate) fn bundle_src_dir(manifest: &Path) -> PathBuf {
     }
 }
 
-/// Asset trees copied into staging, not yet visible in the skill directory.
-#[must_use = "staged assets are discarded unless committed"]
-pub(crate) struct StagedAssets {
-    dest_dir: PathBuf,
-    staging: PathBuf,
-    /// We created `dest_dir`; on abort remove it again if still empty.
-    created_dest: bool,
-    committed: bool,
+/// Install `manifest` plus the asset dirs next to `src_manifest` into
+/// `dest_dir`, replacing any previous version wholesale.
+pub(crate) fn install_bundle(
+    src_manifest: &Path,
+    dest_dir: &Path,
+    manifest: &SkillManifest,
+) -> Result<()> {
+    install_bundle_with(src_manifest, dest_dir, manifest, &mut |a, b| {
+        fs::rename(a, b)
+    })
 }
 
-/// Phase 1: validate and copy the bundle's asset dirs into staging.
-///
-/// Writes nothing visible: a symlinked asset root, a symlink anywhere inside,
-/// or a copy error fails here, before the caller writes the manifest.
-pub(crate) fn stage_bundle_assets(manifest: &Path, dest_dir: &Path) -> Result<StagedAssets> {
-    let src_dir = bundle_src_dir(manifest);
+/// [`install_bundle`] with the swap's rename injectable, so tests can fail
+/// any single step and check the rollback.
+pub(crate) fn install_bundle_with(
+    src_manifest: &Path,
+    dest_dir: &Path,
+    manifest: &SkillManifest,
+    rename: &mut dyn FnMut(&Path, &Path) -> io::Result<()>,
+) -> Result<()> {
+    // Validate before taking the lock or creating anything: a refused
+    // bundle writes nothing at all.
+    let sources = validated_sources(&bundle_src_dir(src_manifest))?;
+
+    let _lock = lock_skill(dest_dir)?;
+    let created_dest = !dest_dir.exists();
+    fs::create_dir_all(dest_dir).with_context(|| format!("create {}", dest_dir.display()))?;
+    let res = install_locked(&sources, dest_dir, manifest, rename);
+    if res.is_err() && created_dest {
+        // Only succeeds while empty: never deletes anything we did not make.
+        let _ = fs::remove_dir(dest_dir);
+    }
+    res
+}
+
+/// Asset dirs present in the bundle, each checked: the root itself must not
+/// be a symlink (`is_dir` would follow it out of the bundle; `copy_bundle`
+/// only checks entries *inside* the dir it is handed), and nothing inside
+/// may be one either.
+fn validated_sources(src_dir: &Path) -> Result<Vec<(&'static str, PathBuf)>> {
     let mut present = Vec::new();
     for asset in BUNDLE_ASSET_DIRS {
         let from = src_dir.join(asset);
-        // symlink_metadata, not is_dir(): `is_dir` follows a symlinked
-        // `references` out of the bundle; copy_bundle only checks entries
-        // *inside* the directory it is handed.
         let meta = match fs::symlink_metadata(&from) {
             Ok(m) => m,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             Err(e) => return Err(e).with_context(|| format!("stat {}", from.display())),
         };
         if meta.file_type().is_symlink() {
@@ -79,59 +115,156 @@ pub(crate) fn stage_bundle_assets(manifest: &Path, dest_dir: &Path) -> Result<St
         validate_bundle(&from).with_context(|| format!("skill assets in {}", from.display()))?;
         present.push((asset, from));
     }
+    Ok(present)
+}
 
-    let created_dest = !dest_dir.exists();
-    let staging = dest_dir.join(STAGING_DIR);
-    let staged = StagedAssets {
-        dest_dir: dest_dir.to_path_buf(),
-        staging: staging.clone(),
-        created_dest,
-        committed: false,
-    };
-    // A crash in an earlier run can leave staging behind; start clean.
-    remove_path(&staging)?;
-    fs::create_dir_all(&staging).with_context(|| format!("create {}", staging.display()))?;
-    for (asset, from) in present {
+/// Exclusive per-skill install lock; released when the guard drops.
+pub(crate) fn lock_skill(dest_dir: &Path) -> Result<fs::File> {
+    let parent = dest_dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let name = dest_dir
+        .file_name()
+        .ok_or_else(|| anyhow!("skill dir {} has no name", dest_dir.display()))?;
+    fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+    let path = parent.join(format!(".{}{LOCK_SUFFIX}", name.to_string_lossy()));
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .with_context(|| format!("open lock {}", path.display()))?;
+    fs2::FileExt::lock_exclusive(&file).with_context(|| format!("lock {}", path.display()))?;
+    Ok(file)
+}
+
+/// Per-run scratch dir name: no other install can collide with it.
+fn scratch_name(kind: &str) -> String {
+    format!(
+        "{SCRATCH_PREFIX}{kind}-{}-{:016x}",
+        std::process::id(),
+        rand::random::<u64>()
+    )
+}
+
+/// Everything after the lock: sweep, stage, swap. Scratch dirs are always
+/// removed on the way out.
+fn install_locked(
+    sources: &[(&'static str, PathBuf)],
+    dest_dir: &Path,
+    manifest: &SkillManifest,
+    rename: &mut dyn FnMut(&Path, &Path) -> io::Result<()>,
+) -> Result<()> {
+    sweep_scratch(dest_dir)?;
+    let staging = dest_dir.join(scratch_name("staging"));
+    let backup = dest_dir.join(scratch_name("backup"));
+    let res = stage(sources, &staging, manifest)
+        .and_then(|staged| swap(dest_dir, &staging, &backup, &staged, rename));
+    let _ = remove_path(&staging);
+    let _ = remove_path(&backup);
+    res
+}
+
+/// Remove scratch dirs a crashed earlier run left behind. Safe only under
+/// the lock: no live install of this skill can own them.
+fn sweep_scratch(dest_dir: &Path) -> Result<()> {
+    let rd = fs::read_dir(dest_dir).with_context(|| format!("read {}", dest_dir.display()))?;
+    for entry in rd.flatten() {
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(SCRATCH_PREFIX)
+        {
+            remove_path(&entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+/// Copy assets and write the manifest into `staging`. Returns the entries
+/// actually staged — recorded explicitly, never re-derived from `exists()`.
+fn stage(
+    sources: &[(&'static str, PathBuf)],
+    staging: &Path,
+    manifest: &SkillManifest,
+) -> Result<Vec<&'static str>> {
+    fs::create_dir_all(staging).with_context(|| format!("create {}", staging.display()))?;
+    let mut staged = Vec::with_capacity(sources.len() + 1);
+    for (asset, from) in sources {
         let to = staging.join(asset);
         fs::create_dir_all(&to).with_context(|| format!("create {}", to.display()))?;
-        copy_bundle(&from, &to)
+        copy_bundle(from, &to)
             .with_context(|| format!("copy skill assets from {}", from.display()))?;
+        staged.push(*asset);
     }
+    mur_common::skill::write_to_dir(staging, manifest)
+        .map_err(|e| anyhow!("stage manifest in {}: {e}", staging.display()))?;
+    staged.push(MANIFEST_FILE);
     Ok(staged)
 }
 
-impl StagedAssets {
-    /// Phase 2: replace each asset dir in the skill directory with the staged
-    /// copy. An asset dir the new bundle lacks is removed, so a reinstall
-    /// never keeps files the new version dropped. Only renames and removals
-    /// remain at this point; every copy already succeeded.
-    pub(crate) fn commit(mut self) -> Result<()> {
-        for asset in BUNDLE_ASSET_DIRS {
-            let live = self.dest_dir.join(asset);
-            let staged = self.staging.join(asset);
-            remove_path(&live)?;
-            if staged.exists() {
-                fs::rename(&staged, &live).with_context(|| {
-                    format!("move {} into place at {}", staged.display(), live.display())
-                })?;
+/// Move every live entry to `backup`, then every staged entry into place.
+/// Any failure undoes exactly the moves that happened, newest first.
+fn swap(
+    dest_dir: &Path,
+    staging: &Path,
+    backup: &Path,
+    staged: &[&'static str],
+    rename: &mut dyn FnMut(&Path, &Path) -> io::Result<()>,
+) -> Result<()> {
+    fs::create_dir_all(backup).with_context(|| format!("create {}", backup.display()))?;
+    let mut moved_out: Vec<&str> = Vec::new();
+    let mut moved_in: Vec<&str> = Vec::new();
+    let mut step = || -> Result<()> {
+        for entry in std::iter::once(MANIFEST_FILE).chain(BUNDLE_ASSET_DIRS) {
+            let live = dest_dir.join(entry);
+            if fs::symlink_metadata(&live).is_err() {
+                continue;
             }
+            rename(&live, &backup.join(entry))
+                .with_context(|| format!("move aside {}", live.display()))?;
+            moved_out.push(entry);
         }
-        self.committed = true;
-        remove_path(&self.staging)
-    }
-}
+        for entry in staged {
+            let live = dest_dir.join(entry);
+            rename(&staging.join(entry), &live)
+                .with_context(|| format!("move {} into place", live.display()))?;
+            moved_in.push(entry);
+        }
+        Ok(())
+    };
+    let Err(err) = step() else { return Ok(()) };
 
-impl Drop for StagedAssets {
-    fn drop(&mut self) {
-        if self.committed {
-            return;
-        }
-        let _ = fs::remove_dir_all(&self.staging);
-        if self.created_dest {
-            // Only succeeds while empty — never deletes a manifest.
-            let _ = fs::remove_dir(&self.dest_dir);
+    // Roll back with the real filesystem, not the (possibly failing) hook.
+    let mut rollback_errs = Vec::new();
+    for entry in moved_in.iter().rev() {
+        if let Err(e) = remove_path(&dest_dir.join(entry)) {
+            rollback_errs.push(e.to_string());
         }
     }
+    for entry in moved_out.iter().rev() {
+        if let Err(e) = fs::rename(backup.join(entry), dest_dir.join(entry)) {
+            rollback_errs.push(format!("restore {entry}: {e}"));
+        }
+    }
+    if rollback_errs.is_empty() {
+        return Err(err.context("skill install rolled back; previous version kept"));
+    }
+    // Keep what could not be restored: rename the backup out of the scratch
+    // namespace so neither our cleanup nor a later sweep deletes it.
+    let kept = dest_dir.join(format!(".rollback-failed-{}", std::process::id()));
+    let kept = if fs::rename(backup, &kept).is_ok() {
+        kept
+    } else {
+        backup.to_path_buf()
+    };
+    Err(err.context(format!(
+        "skill install failed AND rollback was incomplete ({}); the previous \
+         version is preserved in {}",
+        rollback_errs.join("; "),
+        kept.display()
+    )))
 }
 
 /// Remove a file, directory tree, or symlink at `path`; absent is fine.
