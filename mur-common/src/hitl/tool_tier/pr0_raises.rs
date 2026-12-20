@@ -280,6 +280,9 @@ fn an_ifs_steered_variable_head_reaches_its_heads_tier() {
         "read IFS <<< :; c={h}; $c {a}",
         "read IFS <<EOF\n:\nEOF\nc={h}; $c {a}",
         "IFS=: read x <<< y; c={h}; $c {a}",
+        "read IFS <<< :; c={h}; time -p $c {a}",
+        "read IFS <<< :; c={h}; nice -n 5 $c {a}",
+        "read IFS <<< :; c={h}; timeout 5s \"$c\" {a}",
     ];
     let heads = [
         ("sudo", "ls", RiskTier::Privileged),
@@ -291,5 +294,16 @@ fn an_ifs_steered_variable_head_reaches_its_heads_tier() {
             let cmd = form.replace("{h}", h).replace("{a}", a);
             assert_eq!(tier(&cmd), want, "{cmd}");
         }
+    }
+}
+
+/// #2942 follow-up: a reference in `find`'s exec slot runs too.
+#[test]
+fn a_variable_in_finds_exec_slot_reaches_its_heads_tier() {
+    for cmd in [
+        "read IFS <<< :; c=rm; find . -exec $c -rf {} +",
+        "read IFS <<< :; c=rm; find . -execdir ${c} -rf {} \\;",
+    ] {
+        assert_eq!(tier(cmd), RiskTier::Destructive, "{cmd}");
     }
 }
