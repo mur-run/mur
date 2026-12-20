@@ -245,9 +245,10 @@ const VALUE_FORMS: &[&str] = &[
     "true &&\nn=1; echo \"${a[n]}\"",
     // Glued on the right: `${n}0` reads the name `a0` when `n=a`.
     r#"n=a; a0=IFS=1; echo "${a[${n}0]}""#,
-    // Fifth review: `split` does not count `{ …; }` as depth, so it takes
-    // the `n=1` inside the skipped group as certain. Today a segment
-    // opening with `{` is never a read, which is what holds this; pin it.
+    // Fifth review: the `n=1` inside the skipped group is not certain.
+    // `expand` counts `{ …; }` as depth (#2974, pinned at that seam by
+    // `shell_flow::depth_tests`); a segment opening with `{` is also never
+    // a read, so this holds on both counts.
     r#"true || { echo x; n=1; }; echo "${a[n]}""#,
 ];
 
@@ -402,5 +403,17 @@ fn a_test_operand_with_an_array_index_is_held() {
     }
     for cmd in ["test -v a", "test -f README.md", "[ -n s ]"] {
         assert_eq!(scope(cmd).as_deref(), Some("local:ro"), "cmd: {cmd}");
+    }
+}
+
+/// Review finding M3 on #2975: a binding inside a real `case` arm may never
+/// run, so the full classifier must not prove the read after it.
+#[test]
+fn a_binding_inside_a_case_arm_is_not_proved_by_the_classifier() {
+    for cmd in [
+        r#"case x in y) n=1;; esac; echo "${a[n]}""#,
+        r#"case x in (y) n=1;; esac; echo "${a[n]}""#,
+    ] {
+        assert_eq!(scope(cmd), None, "cmd: {cmd}");
     }
 }

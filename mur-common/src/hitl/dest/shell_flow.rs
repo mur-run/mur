@@ -46,6 +46,8 @@
 use std::collections::{HashMap, HashSet};
 
 mod arith;
+#[cfg(test)]
+mod depth_tests;
 
 use super::subst::{MARK, is_marker};
 use super::{SepKind, Token, Word};
@@ -74,10 +76,38 @@ const TEST_HEADS: &[&str] = &["test", "["];
 /// More combinations than this is not a command a reviewer reads; refuse.
 const MAX_EXPANSIONS: usize = 64;
 
-/// Leading keywords that open a block whose body may run zero times.
-const BLOCK_OPENERS: &[&str] = &["if", "while", "until", "for"];
-/// Keywords that close a block opened by [`BLOCK_OPENERS`].
-const BLOCK_CLOSERS: &[&str] = &["done", "fi"];
+/// A block whose body may run zero times, or not at all: a loop, an `if`,
+/// a `{ …; }` group (after `||` / `&&`) or a `case` arm. Each closer only
+/// closes its own kind, so a stray `}` cannot cancel an enclosing `if`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Block {
+    Loop,
+    If,
+    Brace,
+    Case,
+}
+
+/// The block a word opens, as a leading keyword or a segment head.
+fn opens(word: &str) -> Option<Block> {
+    match word {
+        "while" | "until" | "for" => Some(Block::Loop),
+        "if" => Some(Block::If),
+        "{" => Some(Block::Brace),
+        "case" => Some(Block::Case),
+        _ => None,
+    }
+}
+
+/// The block a segment head closes.
+fn closes(word: &str) -> Option<Block> {
+    match word {
+        "done" => Some(Block::Loop),
+        "fi" => Some(Block::If),
+        "}" => Some(Block::Brace),
+        "esac" => Some(Block::Case),
+        _ => None,
+    }
+}
 
 fn is_name(s: &str, lowercase_only: bool) -> bool {
     let mut cs = s.chars();
@@ -133,6 +163,28 @@ fn strip_keywords(seg: &[Word]) -> &[Word] {
         s = &s[1..];
     }
     s
+}
+
+/// The blocks a segment's head opens, in order: leading keywords and `{`
+/// interleave freely (`{ if`, `if {`, `{ {`). `for` and `case` end the walk,
+/// since the word after them is a name or a subject, never a keyword.
+fn head_blocks(seg: &[Word]) -> Vec<Block> {
+    let mut out = Vec::new();
+    for w in seg {
+        if w.quoted {
+            break;
+        }
+        let t = w.text.as_str();
+        if t == "{" || LEADING_KEYWORDS.contains(&t) {
+            out.extend(opens(t));
+        } else {
+            if matches!(t, "for" | "case") {
+                out.extend(opens(t));
+            }
+            break;
+        }
+    }
+    out
 }
 
 /// Which names [`binding`] accepts.
@@ -438,28 +490,37 @@ fn expand_with(
     // Where each name is first bound by a segment that surely ran, in this
     // shell, before anything later on the line: see `is_int` below.
     let mut sure_at: HashMap<String, usize> = HashMap::new();
-    let mut depth = 0usize;
+    let mut blocks: Vec<Block> = Vec::new();
     let mut body: Vec<(usize, Vec<Word>)> = Vec::new();
     for (idx, seg) in segs.iter().enumerate() {
         let s = strip_keywords(seg);
         let keywords = &seg[..seg.len() - s.len()];
-        let top = depth == 0 && keywords.is_empty() && sure_seps[idx];
-        depth += keywords
-            .iter()
-            .filter(|w| BLOCK_OPENERS.contains(&w.text.as_str()))
-            .count();
+        let opened = head_blocks(seg);
+        let group_head = s
+            .first()
+            .is_some_and(|w| !w.quoted && matches!(w.text.as_str(), "{" | "case"));
+        let top = blocks.is_empty() && keywords.is_empty() && !group_head && sure_seps[idx];
+        // `{ {`, `{ if`, `if {`, `{ case`: every opener at the head, in order.
+        blocks.extend(opened);
         if s.is_empty() {
             continue;
         }
-        if s[0].text == "for" && !s[0].quoted {
-            depth += 1;
+        if !s[0].quoted
+            && let Some(kind) = closes(&s[0].text)
+            && blocks.pop() != Some(kind)
+        {
+            // A closer with nothing of its kind open is not a shape this
+            // pass models. The proof refuses rather than guess which block
+            // it ends; the deny-list scan keeps going, because dropping the
+            // line would hide every value already expanded from it (I4).
+            if names == Names::Proof {
+                return None;
+            }
+            blocks.clear();
         }
         if STANDALONE_KEYWORDS.contains(&s[0].text.as_str()) && !s[0].quoted {
             if s.len() > 1 {
                 return None; // `done <file`, `fi x` — not a shape this pass models
-            }
-            if BLOCK_CLOSERS.contains(&s[0].text.as_str()) {
-                depth = depth.saturating_sub(1);
             }
             continue;
         }
