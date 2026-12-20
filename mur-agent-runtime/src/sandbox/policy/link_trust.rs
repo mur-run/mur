@@ -385,7 +385,8 @@ mod tests {
             groups: Vec::new(),
             privileged: false,
         };
-        let s = st(2, ROOT_UID, ROOT_UID, 0o100_555);
+        // Owned by someone else, so only the superuser rule can grant it.
+        let s = st(2, AGENT_UID, AGENT_GID, 0o100_555);
         assert_eq!(
             link_verdict(&s, || Some(root)),
             LinkVerdict::WritableHardLink
@@ -482,9 +483,18 @@ mod tests {
             link_verdict(&owned, || Some(id(vec![AGENT_UID; 3]))),
             LinkVerdict::WritableHardLink
         );
-        let root_owned = st(2, ROOT_UID, OTHER_GID, 0o100_755);
+        // The superuser on a file it does not own: only that rule grants it.
         assert_eq!(
-            link_verdict(&root_owned, || Some(id(vec![ROOT_UID; 3]))),
+            link_verdict(&owned, || Some(id(vec![ROOT_UID; 3]))),
+            LinkVerdict::WritableHardLink
+        );
+        let root_owned = st(2, ROOT_UID, OTHER_GID, 0o100_755);
+        let privileged = Identity {
+            privileged: true,
+            ..id(vec![AGENT_UID; 3])
+        };
+        assert_eq!(
+            link_verdict(&root_owned, || Some(privileged)),
             LinkVerdict::WritableHardLink
         );
     }
