@@ -85,7 +85,7 @@ fn scope(cmd: &str) -> Option<String> {
 }
 
 /// Sinks that prove on their own (pinned by `the_sinks_alone_still_prove`),
-/// so a refusal in the matrix is the prefix's doing.
+/// so matrix refusals cannot be explained by an intrinsically unprovable sink.
 const SINKS: &[&str] = &[
     r#"test -n x"#,
     r#"[ -n x ]"#,
@@ -156,8 +156,8 @@ fn a_rebind_in_a_nested_body_is_never_proved() {
     }
 }
 
-/// The plain sinks still prove, so the refusal above is the rebind's doing
-/// and not a sink that never proved in the first place.
+/// Each sink proves independently, so matrix refusals cannot be
+/// explained by an intrinsically unprovable sink.
 #[test]
 fn the_sinks_alone_still_prove() {
     for cmd in SINKS {
