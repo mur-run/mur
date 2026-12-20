@@ -133,8 +133,8 @@ pub(super) async fn launch(
         app.push_system(shell::jobs_full_note());
         return;
     }
-    let (child, pid) = match shell::spawn(cmd, app.shell_term_size()).await {
-        Ok(v) => v,
+    let waiter = match shell::spawn(cmd, app.shell_term_size()).await {
+        Ok(w) => w,
         Err(e) => {
             // Nothing to cancel and nothing to stream: one finished card.
             app.begin_shell(cmd);
@@ -144,6 +144,7 @@ pub(super) async fn launch(
             return;
         }
     };
+    let pid = waiter.claim();
     let (cancel_tx, cancel_rx) = oneshot::channel();
     let (gen_id, spool) = if background {
         let gen_id = app.shell.alloc_gen();
@@ -170,7 +171,7 @@ pub(super) async fn launch(
             )),
             Err(_) => {
                 // Unreachable given the cap check above; refuse rather than leak.
-                shell::refuse_child(child, pid).await;
+                shell::refuse_child(waiter).await;
                 return;
             }
         }
@@ -178,7 +179,7 @@ pub(super) async fn launch(
     } else {
         let Some(gen_id) = app.shell.begin(pid, cancel_tx) else {
             // Unreachable given the caller's busy check; refuse rather than leak.
-            shell::refuse_child(child, pid).await;
+            shell::refuse_child(waiter).await;
             return;
         };
         // D2: the live region exists from the keypress, so `!sleep 45` is
@@ -188,7 +189,7 @@ pub(super) async fn launch(
     };
     let (cmd, t) = (cmd.to_string(), tx.clone());
     tokio::spawn(async move {
-        let end = shell::run(child, pid, gen_id, t.clone(), cancel_rx, spool).await;
+        let end = shell::run(waiter, gen_id, t.clone(), cancel_rx, spool).await;
         let _ = t.send(StreamMsg::ShellDone { gen_id, cmd, end }).await;
     });
 }

@@ -445,12 +445,13 @@ mod tests {
 
         // A group that ignores SIGTERM, so only the SIGKILL can end it —
         // which is the whole point: a polite signal would pass either way.
-        let (child, pid) = spawn("trap '' TERM; sleep 60 & echo $!; wait", None)
+        let waiter = spawn("trap '' TERM; sleep 60 & echo $!; wait", None)
             .await
             .expect("spawn");
+        let pid = waiter.claim();
         let (tx, mut rx) = mpsc::channel(64);
         let (c_tx, c_rx) = oneshot::channel();
-        let task = tokio::spawn(run(child, pid, 1, tx, c_rx, None));
+        let task = tokio::spawn(run(waiter, 1, tx, c_rx, None));
         let chunk = loop {
             match tokio::time::timeout(Duration::from_secs(5), rx.recv())
                 .await
@@ -495,10 +496,11 @@ mod tests {
         use std::time::Duration;
         use tokio::io::{AsyncBufReadExt, BufReader};
 
-        let (mut child, pid) = spawn("sleep 30 & echo $!; wait", None)
+        let mut waiter = spawn("sleep 30 & echo $!; wait", None)
             .await
             .expect("spawn");
-        let mut lines = BufReader::new(child.stdout.take().expect("piped")).lines();
+        let pid = waiter.claim();
+        let mut lines = BufReader::new(waiter.child_mut().stdout.take().expect("piped")).lines();
         let grandchild: u32 = tokio::time::timeout(Duration::from_secs(5), lines.next_line())
             .await
             .expect("pid line")
@@ -522,7 +524,8 @@ mod tests {
             !alive(grandchild),
             "grandchild {grandchild} outlived the drop"
         );
-        let _ = child.wait().await;
+        // Reaped here, not by `run`; the `Waiter` releases the claim on drop.
+        let _ = waiter.child_mut().wait().await;
     }
 
     /// `done` clears a `Cancelling` slot even though its generation is

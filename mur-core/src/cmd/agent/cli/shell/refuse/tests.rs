@@ -190,9 +190,10 @@ async fn the_background_takes_over_a_wait_past_the_grace_and_releases() {
 #[cfg(unix)]
 #[tokio::test]
 async fn refuse_child_kills_reaps_and_releases_the_claim() {
-    let (child, pid) = super::super::spawn("sleep 30", None).await.expect("spawn");
+    let waiter = super::super::spawn("sleep 30", None).await.expect("spawn");
+    let pid = waiter.claim();
     assert!(owned::owns(pid), "a spawned child is owned");
-    tokio::time::timeout(SETTLE, refuse_child(child, pid))
+    tokio::time::timeout(SETTLE, refuse_child(waiter))
         .await
         .expect("refuse_child returns once the child is reaped");
     assert!(!owned::owns(pid), "refused child's pid is still owned");

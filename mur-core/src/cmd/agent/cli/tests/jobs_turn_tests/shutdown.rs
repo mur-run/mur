@@ -171,12 +171,14 @@ async fn shutdown_skips_the_grace_where_term_is_already_forced() {
     // `taskkill` is a process per call and a loaded runner stretches it, so
     // price the kills on a scratch tree first. Measured against the bare
     // grace, slow kills would read as a wait that never happened.
-    let (mut scratch, scratch_pid) = shell::spawn(WIN_LONG_CMD, None).await.expect("scratch");
+    let scratch = shell::spawn(WIN_LONG_CMD, None).await.expect("scratch");
+    let scratch_pid = scratch.claim();
     let t0 = std::time::Instant::now();
     for _ in 0..KILLS_PER_JOB {
         shell::signal_group(scratch_pid, shell::SIGKILL_NUM);
     }
     let kills = t0.elapsed();
+    // `wait` also releases the claim.
     let _ = scratch.wait().await;
 
     let (tx, mut rx) = mpsc::channel(256);

@@ -12,8 +12,8 @@
 //! and keeps the table locked until the signal is out. That closes both gaps
 //! #2872 records:
 //!
-//! - **check-then-signal**: the release takes the same lock, so it cannot
-//!   slip between the ownership check and the signal;
+//! - **check-then-signal**: the release that follows a reap takes the same
+//!   lock, so it cannot slip between the ownership check and the signal;
 //! - **cross-job attribution**: a stale handle whose number was recycled into
 //!   a later job carries the old token, so it matches nothing.
 //!
@@ -30,12 +30,15 @@
 //!   critical section — a cancel sees either a live claim on a child not yet
 //!   reaped, or no claim, never a live claim on a reaped child.
 //! - **Unix, waiter dropped**: `Drop` releases before the `Child` is dropped.
-//! - **Windows**: the child's open process handle holds the number until
-//!   after the release.
+//! - **Windows**: reap, then release; nothing here keeps the number held
+//!   across that release (see `super::reap`). That window is accepted.
 //!
-//! So no handle a cancel can hold is ever still claimed on a number the OS
-//! could have reused. (A child refused a slot is released after its reap, but
-//! no cancel ever holds its handle; see `super::refuse`.)
+//! On Unix this closes the gap, under one assumption: the `Waiter` is the
+//! child's only reaper. Nothing else may `waitpid` it (or `waitpid(-1)`), and
+//! `SIGCHLD` must not be ignored; if one does, the child can be reaped
+//! behind the claim's back and `ECHILD` is only noticed afterwards. (A child
+//! refused a slot is released after its reap, but no cancel ever holds its
+//! handle; see `super::refuse`.)
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -77,7 +80,8 @@ fn table() -> MutexGuard<'static, BTreeMap<u32, u64>> {
 }
 
 /// Claim `pid` for a child just spawned. A stale entry for the same number
-/// (its owner's release cannot have been skipped, but a test may) is
+/// (normally its owner's release has run; if the previous child was reaped
+/// by something other than its `Waiter`, or a test skipped it, it has not) is
 /// replaced: the number now names this child.
 pub(super) fn claim(pid: u32) -> OwnedPid {
     let token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
@@ -122,6 +126,14 @@ pub(super) fn reap_and_release(
         t.remove(&owned.pid);
     }
     result
+}
+
+/// Test-only: is the table locked right now? Called from inside a
+/// [`reap_and_release`] closure it proves the closure runs under the lock.
+/// `try_lock` answers `WouldBlock` for a lock held by the calling thread too.
+#[cfg(all(test, unix))]
+pub(super) fn is_locked() -> bool {
+    matches!(OWNED.try_lock(), Err(std::sync::TryLockError::WouldBlock))
 }
 
 /// Whether `owned` is still a live claim: spawned by us and not yet released.

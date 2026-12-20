@@ -34,16 +34,25 @@
 //! - **A dropped `Waiter`** (abort, runtime shutdown, a task dropped before
 //!   its first poll) releases the claim in `Drop`, before the `Child` field
 //!   is dropped and tokio can kill and reap it. A child still not reaped
-//!   keeps its number, so that release is safe even while it lives on. This
-//!   covers a `Waiter` that exists; a `Child` and claim a caller still holds
-//!   separately are not covered (see `super::run::run`).
+//!   keeps its number, so that release is safe even while it lives on.
+//!
+//! The ownership is end to end: [`super::spawn`] and [`super::spawn_argv`]
+//! build the `Waiter` and return it, and `run` (or
+//! [`super::refuse_child`]) takes it by value, so a `Child` and its claim are
+//! never held apart. A caller's task, `run`'s own future, or the waiter task,
+//! dropped before its first poll drops the `Waiter` it captured, and `Drop`
+//! releases the claim. The one assumption is that the `Waiter` is the child's
+//! only reaper (nothing calls `waitpid(-1)` or sets `SIGCHLD` to ignore);
+//! `ECHILD` is the backstop when that does not hold.
 //!
 //! The observation is async: it wakes on `SIGCHLD` rather than parking a
 //! blocking thread on `waitid`, so a dropped waiter leaves nothing behind.
 //!
-//! On Windows the order is reap-then-release: the waiter still holds the
-//! child's process handle when it releases, and an open handle keeps the
-//! number from being reused.
+//! On Windows the order is reap-then-release, and nothing here guarantees the
+//! number is still held at the release: tokio replaces its inner child with
+//! the cached exit status once `wait` completes (`FusedChild::Done` in
+//! tokio's `process/mod.rs`, 1.52), so the process handle may already be
+//! closed. That window is accepted, not closed.
 
 use std::process::ExitStatus;
 #[cfg(unix)]
@@ -53,25 +62,26 @@ use super::owned::{self, OwnedPid};
 
 /// A spawned child together with the claim on its pid.
 ///
-/// Build it with [`Waiter::new`] before handing the child to a task, and move
-/// the whole value in: dropping it, whether or not it was ever polled,
+/// Built by [`super::spawn`] / [`super::spawn_argv`] and consumed by
+/// `run` or [`super::refuse_child`]. Move the whole value into the
+/// task that drives it: dropping it, whether or not anything ever polled,
 /// releases the claim first and only then drops the `Child`.
-pub(super) struct Waiter {
+pub struct Waiter {
     claim: OwnedPid,
     released: bool,
     /// Test seam: runs after the release, immediately before `child` drops.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     _before_child_drop: DropHook,
     // Last on purpose: fields drop in declaration order, after `Drop::drop`.
     child: tokio::process::Child,
 }
 
 /// Runs a closure when dropped. Test-only.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[derive(Default)]
 struct DropHook(Option<Box<dyn FnOnce() + Send>>);
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 impl Drop for DropHook {
     fn drop(&mut self) {
         if let Some(f) = self.0.take() {
@@ -87,14 +97,37 @@ impl Waiter {
         Self {
             claim,
             released: false,
-            #[cfg(test)]
+            #[cfg(all(test, unix))]
             _before_child_drop: DropHook::default(),
             child,
         }
     }
 
+    /// The claim on this child's pid. `Copy`, so a caller keeps it for the
+    /// slot and the job table while the `Waiter` itself moves into a task.
+    pub fn claim(&self) -> OwnedPid {
+        self.claim
+    }
+
+    /// Take the child's piped stdout, if still there.
+    pub(super) fn take_stdout(&mut self) -> Option<tokio::process::ChildStdout> {
+        self.child.stdout.take()
+    }
+
+    /// Take the child's piped stderr, if still there.
+    pub(super) fn take_stderr(&mut self) -> Option<tokio::process::ChildStderr> {
+        self.child.stderr.take()
+    }
+
+    /// The `Child`, for [`super::refuse`] (which reaps without `wait`'s
+    /// observation) and for tests. It must not be used to reap and then skip
+    /// the claim's release; `Drop` still covers that.
+    pub(super) fn child_mut(&mut self) -> &mut tokio::process::Child {
+        &mut self.child
+    }
+
     /// Run `f` when the `Child` is about to drop, after the claim's release.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn on_child_drop(&mut self, f: impl FnOnce() + Send + 'static) {
         self._before_child_drop = DropHook(Some(Box::new(f)));
     }
@@ -110,14 +143,15 @@ impl Waiter {
     /// Wait for the child to exit, give up the claim, and reap the child — in
     /// the order the module docs describe.
     #[cfg(unix)]
-    pub(super) async fn wait(self) -> std::io::Result<ExitStatus> {
+    pub async fn wait(self) -> std::io::Result<ExitStatus> {
         self.wait_with(exited_unreaped, OBSERVE_BACKOFF, |_| ())
             .await
     }
 
-    /// Windows: reap first; the open process handle keeps the number.
+    /// Windows: reap, then release. The module docs say why the process
+    /// handle is not relied on to hold the number across the release.
     #[cfg(not(unix))]
-    pub(super) async fn wait(mut self) -> std::io::Result<ExitStatus> {
+    pub async fn wait(mut self) -> std::io::Result<ExitStatus> {
         let status = self.child.wait().await;
         self.release();
         status
@@ -155,6 +189,13 @@ impl Waiter {
     /// The child's state could not be observed, so the claim stays until a
     /// reap is confirmed. The reap and the removal of the claim happen in one
     /// critical section; the pause between attempts happens outside it.
+    ///
+    /// A `try_wait` error other than `ECHILD` keeps the claim and is retried
+    /// at the capped pace with no end. If it persists this never returns, so
+    /// the claim stays in the table and no `ShellDone` is ever sent for the
+    /// job. That is the safe side (the child may be alive and must stay
+    /// killable); it is why the stall is logged at `warn`, once, when the
+    /// pause reaches its cap, rather than only at `debug`.
     #[cfg(unix)]
     async fn reap_unconfirmed(&mut self, pace: Pace) -> std::io::Result<ExitStatus> {
         tracing::warn!(
@@ -163,6 +204,7 @@ impl Waiter {
         );
         let claim = self.claim;
         let mut pause = pace.initial;
+        let mut stall_reported = false;
         loop {
             let reaped = owned::reap_and_release(
                 claim,
@@ -181,6 +223,15 @@ impl Waiter {
                 }
                 Ok(None) => {}
                 // Unconfirmed: the child may be alive, so the claim stays.
+                Err(e) if pause >= pace.max && !stall_reported => {
+                    stall_reported = true;
+                    tracing::warn!(
+                        pid = claim.pid(),
+                        error = %e,
+                        retry = ?pace.max,
+                        "shell: try_wait keeps failing; holding the claim and retrying"
+                    );
+                }
                 Err(e) => {
                     tracing::debug!(pid = claim.pid(), error = %e, "shell: try_wait failed; retrying");
                 }

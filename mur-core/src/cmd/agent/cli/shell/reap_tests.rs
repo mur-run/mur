@@ -50,13 +50,14 @@ fn probed(waiter: &mut Waiter, claim: owned::OwnedPid) -> Arc<Mutex<Option<bool>
 /// the claim is still held.
 #[tokio::test]
 async fn the_claim_is_released_before_the_child_is_reaped() {
-    let (child, claim) = spawn("exit 7", None).await.expect("spawn");
+    let waiter = spawn("exit 7", None).await.expect("spawn");
+    let claim = waiter.claim();
     let pid = claim.pid();
 
     let mut seen = None;
     let status = tokio::time::timeout(
         LIMIT,
-        Waiter::new(child, claim).wait_with(exited_unreaped, FAST, |p| {
+        waiter.wait_with(exited_unreaped, FAST, |p| {
             let mut signalled = false;
             let refused = owned::while_owned(claim, |_| signalled = true).is_none();
             seen = Some((
@@ -87,10 +88,11 @@ async fn the_claim_is_released_before_the_child_is_reaped() {
 /// A child that is still running is not reported as exited.
 #[tokio::test]
 async fn a_running_child_is_not_reported_exited() {
-    let (child, claim) = spawn("sleep 30", None).await.expect("spawn");
+    let waiter = spawn("sleep 30", None).await.expect("spawn");
+    let claim = waiter.claim();
     let running = has_exited(claim.pid()).expect("waitid");
     assert!(signal_group(claim, libc::SIGKILL));
-    let status = tokio::time::timeout(LIMIT, Waiter::new(child, claim).wait())
+    let status = tokio::time::timeout(LIMIT, waiter.wait())
         .await
         .expect("killed child exits")
         .expect("wait");
@@ -104,13 +106,13 @@ async fn a_running_child_is_not_reported_exited() {
 /// the claim, and the claim goes only once it has actually exited.
 #[tokio::test]
 async fn a_failed_observation_keeps_the_claim_and_retries() {
-    let (child, claim) = spawn("sleep 30", None).await.expect("spawn");
+    let waiter = spawn("sleep 30", None).await.expect("spawn");
+    let claim = waiter.claim();
     let attempts = Arc::new(AtomicUsize::new(0));
     let seen = Arc::clone(&attempts);
     let (reached_tx, reached_rx) = oneshot::channel::<()>();
     let (go_tx, go_rx) = oneshot::channel::<()>();
     let (mut reached_tx, mut go_rx) = (Some(reached_tx), Some(go_rx));
-    let waiter = Waiter::new(child, claim);
     let task = tokio::spawn(async move {
         let flaky = move |pid: u32| {
             let n = seen.fetch_add(1, Ordering::SeqCst);
@@ -159,12 +161,12 @@ async fn a_failed_observation_keeps_the_claim_and_retries() {
 /// inside the ownership lock via `try_wait`.
 #[tokio::test]
 async fn an_unobservable_child_keeps_its_claim_until_it_is_reaped() {
-    let (child, claim) = spawn("sleep 30", None).await.expect("spawn");
+    let waiter = spawn("sleep 30", None).await.expect("spawn");
+    let claim = waiter.claim();
     let attempts = Arc::new(AtomicUsize::new(0));
     let seen = Arc::clone(&attempts);
     let (last_tx, last_rx) = oneshot::channel::<()>();
     let mut last_tx = Some(last_tx);
-    let waiter = Waiter::new(child, claim);
     let task = tokio::spawn(async move {
         let broken = move |_: u32| {
             let n = seen.fetch_add(1, Ordering::SeqCst) + 1;
@@ -202,13 +204,13 @@ async fn an_unobservable_child_keeps_its_claim_until_it_is_reaped() {
 /// `try_wait`, the claim is gone when it returns, and the status is real.
 #[tokio::test]
 async fn the_fallback_reaps_a_zombie_and_drops_the_claim() {
-    let (child, claim) = spawn("exit 7", None).await.expect("spawn");
+    let mut waiter = spawn("exit 7", None).await.expect("spawn");
+    let claim = waiter.claim();
     let pid = claim.pid();
     tokio::time::timeout(LIMIT, exited_unreaped(pid))
         .await
         .expect("exits")
         .expect("observe");
-    let mut waiter = Waiter::new(child, claim);
     let status = tokio::time::timeout(LIMIT, waiter.reap_unconfirmed(FAST.pace))
         .await
         .expect("reaped")
@@ -221,11 +223,13 @@ async fn the_fallback_reaps_a_zombie_and_drops_the_claim() {
 
 /// The fallback boundary: a cancel that races the reap is refused, because
 /// the claim leaves the table in the same critical section as the reap. The
-/// canceller is started while the lock is held, so it can only run its
-/// ownership check after the claim is gone.
+/// closure first proves, with a `try_lock` probe, that the reap really runs
+/// under the ownership lock; the canceller is started inside it, so it can
+/// only run its ownership check after the claim is gone.
 #[tokio::test]
 async fn a_cancel_racing_the_fallback_reap_is_refused() {
-    let (mut child, claim) = spawn("exit 0", None).await.expect("spawn");
+    let mut waiter = spawn("exit 0", None).await.expect("spawn");
+    let claim = waiter.claim();
     let pid = claim.pid();
     tokio::time::timeout(LIMIT, exited_unreaped(pid))
         .await
@@ -237,16 +241,22 @@ async fn a_cancel_racing_the_fallback_reap_is_refused() {
     let reaped = owned::reap_and_release(
         claim,
         || {
-            let r = child.try_wait();
+            // The reap is inside the critical section: the table is locked.
+            assert!(
+                owned::is_locked(),
+                "the reap ran outside the ownership lock"
+            );
+            let r = waiter.child_mut().try_wait();
             canceller = Some(std::thread::spawn(move || {
                 started_tx.send(()).expect("test alive");
                 let mut signalled = false;
                 let refused = owned::while_owned(claim, |_| signalled = true).is_none();
                 (refused, signalled)
             }));
-            // The cancel is running (and, with the lock held here, about to
-            // block on it) before the reap is allowed to finish.
-            started_rx.recv().expect("canceller started");
+            // The cancel has started (and, with the lock held here, can only
+            // block on it) before the reap is allowed to finish. Bounded, so a
+            // regression fails instead of hanging with the global lock held.
+            started_rx.recv_timeout(LIMIT).expect("canceller started");
             r
         },
         is_echild,
@@ -306,12 +316,13 @@ fn reap_and_release_settles_only_on_a_confirmed_end() {
 /// (reaped elsewhere): there is nothing left to protect, so the claim goes.
 #[tokio::test]
 async fn echild_releases_the_claim() {
-    let (child, claim) = spawn("exit 0", None).await.expect("spawn");
+    let waiter = spawn("exit 0", None).await.expect("spawn");
+    let claim = waiter.claim();
     let mut seen = None;
     let gone = |_: u32| async { Err::<(), _>(std::io::Error::from_raw_os_error(libc::ECHILD)) };
     tokio::time::timeout(
         LIMIT,
-        Waiter::new(child, claim).wait_with(gone, FAST, |_| {
+        waiter.wait_with(gone, FAST, |_| {
             seen = Some(owned::owns(claim));
         }),
     )
@@ -325,7 +336,8 @@ async fn echild_releases_the_claim() {
 /// the child is left unreaped for the release-then-reap order.
 #[tokio::test]
 async fn polling_stands_in_for_a_missing_sigchld_listener() {
-    let (mut child, claim) = spawn("exit 0", None).await.expect("spawn");
+    let mut waiter = spawn("exit 0", None).await.expect("spawn");
+    let claim = waiter.claim();
     let pid = claim.pid();
     tokio::time::timeout(LIMIT, exited_unreaped_via(pid, None, FAST.pace))
         .await
@@ -337,7 +349,7 @@ async fn polling_stands_in_for_a_missing_sigchld_listener() {
     );
     assert!(owned::owns(claim), "polling is not the release");
     owned::release(claim);
-    child.wait().await.expect("reap");
+    waiter.child_mut().wait().await.expect("reap");
 }
 
 /// The cap the docs claim is the cap the schedule reaches.
@@ -358,8 +370,8 @@ fn the_observe_backoff_reaches_its_cap() {
 /// and handed to tokio's orphan reaper.
 #[tokio::test]
 async fn an_unpolled_waiter_releases_before_the_child_is_dropped() {
-    let (child, claim) = spawn("sleep 30", None).await.expect("spawn");
-    let mut waiter = Waiter::new(child, claim);
+    let mut waiter = spawn("sleep 30", None).await.expect("spawn");
+    let claim = waiter.claim();
     let held_at_drop = probed(&mut waiter, claim);
     let never_polled = waiter.wait();
     assert!(owned::owns(claim), "released before anything ran");
@@ -378,8 +390,8 @@ async fn an_unpolled_waiter_releases_before_the_child_is_dropped() {
 /// and before the child — owned by the waiter, `kill_on_drop` — is dropped.
 #[tokio::test]
 async fn an_aborted_waiter_releases_before_the_child_is_dropped() {
-    let (child, claim) = spawn("sleep 30", None).await.expect("spawn");
-    let mut waiter = Waiter::new(child, claim);
+    let mut waiter = spawn("sleep 30", None).await.expect("spawn");
+    let claim = waiter.claim();
     let held_at_drop = probed(&mut waiter, claim);
     let (parked_tx, parked_rx) = oneshot::channel::<()>();
     let mut parked_tx = Some(parked_tx);

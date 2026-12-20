@@ -12,6 +12,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use super::super::stream::StreamMsg;
 use super::owned::{self, OwnedPid};
+use super::reap::Waiter;
 use super::spool::Spool;
 
 /// Cap on the `!command` block forwarded to the agent. Value unchanged from
@@ -331,13 +332,12 @@ impl TermSize {
 /// assignment inside `cmd` still wins, since it applies after the inherited
 /// environment.
 ///
-/// Synchronous and separate from [`run`] so the caller holds the pid before
+/// Separate from [`run`] so the caller holds the pid (`Waiter::claim`) before
 /// the child moves into a task: the quit path signals the group directly and
-/// cannot wait for an async hop (§3.5).
-pub async fn spawn(
-    cmd: &str,
-    size: Option<TermSize>,
-) -> std::io::Result<(tokio::process::Child, OwnedPid)> {
+/// cannot wait for an async hop (§3.5). The child and its claim come back as
+/// one [`Waiter`], so there is no moment where a caller holds one without the
+/// other: dropping it, polled or not, releases the claim (#2877).
+pub async fn spawn(cmd: &str, size: Option<TermSize>) -> std::io::Result<Waiter> {
     use tokio::process::Command;
     #[cfg(unix)]
     let (shell, flag) = (
@@ -392,20 +392,20 @@ pub async fn spawn(
             "spawned shell reported no pid; refusing to run a command we could not signal",
         ));
     };
-    Ok((child, owned::claim(pid)))
+    Ok(Waiter::new(child, owned::claim(pid)))
 }
 
 /// Start an argv-shaped command as its own process group.
 ///
 /// Unlike [`spawn`], this never invokes a shell: every argument remains data,
 /// which is required for slash commands whose free-text tail came from the
-/// user. The returned child otherwise has the same streaming/cancellation
+/// user. The returned [`Waiter`] otherwise has the same streaming/cancellation
 /// contract as a `!command` child and can be passed straight to [`run`].
 pub async fn spawn_argv(
     program: &std::path::Path,
     args: &[String],
     env: &[(&str, &str)],
-) -> std::io::Result<(tokio::process::Child, OwnedPid)> {
+) -> std::io::Result<Waiter> {
     use tokio::process::Command;
 
     let mut command = Command::new(program);
@@ -425,7 +425,7 @@ pub async fn spawn_argv(
             "spawned command reported no pid; refusing to run a command we could not signal",
         ));
     };
-    Ok((child, owned::claim(pid)))
+    Ok(Waiter::new(child, owned::claim(pid)))
 }
 
 /// Read one pipe to EOF, forwarding decoded text.
@@ -500,17 +500,21 @@ fn end_of(status: std::process::ExitStatus) -> ShellEnd {
 /// When `spool` is `Some`, every forwarded chunk is mirrored into it first,
 /// so the file holds everything the card ever saw — including after the job
 /// is backgrounded and nobody is reading `tx`.
+///
+/// Takes the [`Waiter`] by value: an `async fn` keeps its arguments in the
+/// future it returns, so a `run` future dropped before its first poll drops
+/// the `Waiter` and releases the claim before the child is dropped (#2877).
+/// The same holds for any task that owns that future.
 pub async fn run(
-    child: tokio::process::Child,
-    owned: OwnedPid,
+    mut waiter: Waiter,
     gen_id: u64,
     tx: mpsc::Sender<StreamMsg>,
     cancel: oneshot::Receiver<()>,
     mut spool: Option<Spool>,
 ) -> ShellEnd {
-    let mut child = child;
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
+    let owned = waiter.claim();
+    let stdout = waiter.take_stdout();
+    let stderr = waiter.take_stderr();
 
     // One channel, two readers. Both clones must be moved into the tasks so
     // that EOF on both pipes closes the channel — a stray clone here would
@@ -531,19 +535,17 @@ pub async fn run(
     }
 
     let (done_tx, mut done_rx) = oneshot::channel();
-    // The child and its claim move into the task as ONE value, built here
-    // synchronously: if this task is dropped before its first poll (runtime
-    // shutdown, abort), the `Waiter` drops and its `Drop` releases the claim
-    // before the child is dropped (#2877). A guard created inside the task
-    // body would not exist yet in that case. Not covered: `run` itself being
-    // dropped before its first poll, or a caller's task dropped before it
-    // calls `run` — then `child` and `owned` are still separate captures.
-    let waiter = super::reap::Waiter::new(child, owned);
+    // The `Waiter` (child and claim as ONE value) moves into the task. If that
+    // task is dropped before its first poll (runtime shutdown, abort), the
+    // captured `Waiter` drops and releases the claim before the child is
+    // dropped (#2877); a guard created inside the task body would not exist
+    // yet in that case.
     tokio::spawn(async move {
-        // Exited: the pid is no longer ours (#2851). Released before
-        // anything else can observe the exit, and while the number is still
-        // held — by the unreaped zombie on Unix (#2877), by `child`'s process
-        // handle on Windows — so no stranger can be given it while claimed.
+        // Exited: the pid is no longer ours (#2851). On Unix the claim is
+        // released while the unreaped zombie still holds the number, then the
+        // child is reaped (#2877); if the exit cannot be observed, the reap
+        // and the release happen together under the ownership lock instead
+        // (`reap::Waiter::reap_unconfirmed`). Windows reaps, then releases.
         let status = waiter.wait().await;
         let _ = done_tx.send(status);
     });
