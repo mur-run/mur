@@ -10,6 +10,7 @@ use std::process::ExitStatus;
 use std::time::Duration;
 
 use super::owned::{self, OwnedPid};
+use super::reap::Waiter;
 use super::run::{SIGKILL_NUM, signal_group};
 
 /// How long [`refuse_child`] waits in the foreground for a killed child to be
@@ -58,6 +59,22 @@ impl Reap for tokio::process::Child {
     }
 }
 
+/// A `Waiter` is reaped through its `Child`. It still owns the claim, so a
+/// refusal task that is dropped (runtime shutdown) releases it before the
+/// `Child` goes; the explicit release in [`dispose`] stays the normal path and
+/// a second release is a no-op.
+impl Reap for Waiter {
+    fn try_reap(&mut self) -> io::Result<Option<ExitStatus>> {
+        self.child_mut().try_wait()
+    }
+    fn kill(&mut self) -> io::Result<()> {
+        self.child_mut().start_kill()
+    }
+    fn reap(&mut self) -> impl Future<Output = io::Result<ExitStatus>> + Send {
+        self.child_mut().wait()
+    }
+}
+
 /// Dispose of a child that was spawned but found no shell or job slot (#2870).
 ///
 /// Killing the group is not enough: the child must also be reaped, or it
@@ -69,8 +86,9 @@ impl Reap for tokio::process::Child {
 /// left continues in a background task that owns the `Child`. The claim is
 /// released only when the child itself is accounted for, never on a clock:
 ///
-/// - reaped by `try_wait` or `wait` — released at once, so the window of
-///   #2877 is no wider than `run`'s;
+/// - reaped by `try_wait` or `wait` — released at once. Release-after-reap
+///   is safe here, unlike in `run` (#2877): a refused child never reached a
+///   slot or the job table, so no cancel holds its handle to race the gap;
 /// - `wait` reports `ECHILD` (unix only) — reaped elsewhere, so the number is
 ///   no longer ours to hold;
 /// - `wait` fails any other way — the `wait` is retried on the same `Child`
@@ -79,9 +97,11 @@ impl Reap for tokio::process::Child {
 ///   deliberately not used: it cannot tell our child from a stranger that
 ///   reused the number, and a zombie still answers it.
 ///
-/// If `wait` never succeeds, nothing is ever released: the claim's table
-/// entry, the background task and the `Child` it owns all live for the rest
-/// of the process, at the cost of one wake-up per [`REFUSE_RETRY_MAX`]; an
+/// If `wait` never succeeds, the claim is released only when the background
+/// task itself is dropped (for example at runtime shutdown): dropping the
+/// task drops the `Waiter`, and `Waiter::drop` releases the claim. Until
+/// then the claim's table entry, the task and the `Child` it owns live on,
+/// at the cost of one wake-up per [`REFUSE_RETRY_MAX`]; an
 /// error is logged once, when the pause first reaches that ceiling. Holding
 /// is the safe side because a number cannot be recycled while its child is
 /// unreaped, so as long as the failing `wait` means "not reaped yet" the
@@ -90,9 +110,10 @@ impl Reap for tokio::process::Child {
 /// without `wait` ever reporting `ECHILD` leaves the claim on a number the
 /// OS may hand to a stranger. Off unix there is no `ECHILD`, so every `wait`
 /// failure takes the retry path.
-pub async fn refuse_child(child: tokio::process::Child, owned: OwnedPid) {
+pub async fn refuse_child(waiter: Waiter) {
+    let owned = waiter.claim();
     signal_group(owned, SIGKILL_NUM);
-    dispose(child, owned, TIMING).await;
+    dispose(waiter, owned, TIMING).await;
 }
 
 async fn dispose<C: Reap>(mut child: C, owned: OwnedPid, t: Timing) {
@@ -102,8 +123,8 @@ async fn dispose<C: Reap>(mut child: C, owned: OwnedPid, t: Timing) {
     // is still ours and this cannot hit a stranger. Skipped once the child has
     // exited: on Windows, terminating an exited process is an error.
     match child.try_reap() {
-        // Reaped by `try_wait` itself: release now; a further `wait` would
-        // only widen the #2877 window.
+        // Reaped by `try_wait` itself: release now; nothing else holds this
+        // handle, so the reap-to-release gap has no one to race it (#2877).
         Ok(Some(_)) => {
             owned::release(owned);
             return;
