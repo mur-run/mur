@@ -18,6 +18,27 @@ use super::{load_profile_for_edit, resolve_mur_home, save_profile};
 /// handed to `copy_bundle` IS the bundle.
 const BUNDLE_ASSET_DIRS: [&str; 3] = ["references", "scripts", "assets"];
 
+/// Copy the [`BUNDLE_ASSET_DIRS`] that sit next to the manifest at `manifest`
+/// into `dest_dir`. Missing directories are skipped; nothing else in the
+/// manifest's parent is touched. Shared by `mur agent skill add` and the
+/// local-source path of `mur skill install`.
+pub(crate) fn copy_bundle_assets(manifest: &Path, dest_dir: &Path) -> Result<()> {
+    let Some(src_dir) = manifest.parent().filter(|d| !d.as_os_str().is_empty()) else {
+        return Ok(());
+    };
+    for asset in BUNDLE_ASSET_DIRS {
+        let from = src_dir.join(asset);
+        if !from.is_dir() {
+            continue;
+        }
+        let to = dest_dir.join(asset);
+        fs::create_dir_all(&to).with_context(|| format!("create {}", to.display()))?;
+        super::addon::import::copy_bundle(&from, &to)
+            .with_context(|| format!("copy skill assets from {}", from.display()))?;
+    }
+    Ok(())
+}
+
 /// Resolve a user-supplied skill query against a profile's skill list.
 /// Tries exact match, then trailing path component, then trailing path component
 /// without the `.md` suffix. Returns the canonical stored id on success.
@@ -159,18 +180,7 @@ pub fn cmd_skill_add(name: &str, source: &str) -> Result<String> {
     // here the source is a lone manifest whose parent may be anything at all
     // — a downloads folder, or MUR_HOME itself, in which case copying the
     // parent wholesale recurses into the destination it is writing.
-    if let Some(src_dir) = src.parent().filter(|d| !d.as_os_str().is_empty()) {
-        for asset in BUNDLE_ASSET_DIRS {
-            let from = src_dir.join(asset);
-            if !from.is_dir() {
-                continue;
-            }
-            let to = dest_dir.join(asset);
-            fs::create_dir_all(&to).with_context(|| format!("create {}", to.display()))?;
-            super::addon::import::copy_bundle(&from, &to)
-                .with_context(|| format!("copy skill assets from {}", from.display()))?;
-        }
-    }
+    copy_bundle_assets(&src, &dest_dir)?;
 
     if report.has_blocking_findings() {
         eprintln!("⚠ {skill_name}: security findings — review before trusting");

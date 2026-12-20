@@ -203,10 +203,18 @@ fn install_resolved_node(home: &Path, registry_dir: &Path, node: &ResolvedNode) 
     // Registry-resolved nodes always load their yaml from inside the
     // registry cache dir (root via RegistryLatest, transitive deps always
     // via pick_best). A LocalFile root's yaml_path lives outside it.
-    if node.yaml_path.starts_with(registry_dir) {
+    let from_registry = node.yaml_path.starts_with(registry_dir);
+    if from_registry {
         stamp_registry_origin(&mut manifest);
     }
     write_to_dir(&dir, &manifest)?;
+    // A local source is a bundle, not a lone manifest: its `references/`,
+    // `scripts/` and `assets/` must travel with it, exactly as
+    // `mur agent skill add` already does. Registry nodes are lone
+    // `versions/<v>.yaml` files with no bundle beside them.
+    if !from_registry {
+        crate::cmd::agent::skill::copy_bundle_assets(&node.yaml_path, &dir)?;
+    }
     // Allow-list key: the trust hash of what was WRITTEN, origin stamp
     // included. The loader hashes the on-disk manifest, so keying this off the
     // pre-stamp registry manifest makes every registry install miss the lookup
@@ -780,3 +788,7 @@ content:
         }
     }
 }
+
+#[cfg(test)]
+#[path = "skill_install_assets_tests.rs"]
+mod assets_tests;
