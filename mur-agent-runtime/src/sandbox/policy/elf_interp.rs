@@ -31,7 +31,7 @@ pub(crate) fn elf_interpreter(path: &std::path::Path) -> Option<PathBuf> {
     elf_interpreter_of(&mut std::fs::File::open(path).ok()?)
 }
 
-/// [`elf_interpreter`] on an already-open file, so a caller that has checked
+/// The test-only `elf_interpreter`, on an already-open file, so a caller that has checked
 /// what it opened reads the interpreter from that same object rather than
 /// whatever the path names by now. Leaves the cursor wherever parsing ended.
 pub(crate) fn elf_interpreter_of<F: Read + Seek>(f: &mut F) -> Option<PathBuf> {

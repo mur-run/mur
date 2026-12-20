@@ -170,7 +170,7 @@ impl OpenAiClient {
         }
     }
 
-    /// Like [`from_secret_string`] but uses a pre-built reqwest client
+    /// Like [`Self::from_secret_string`] but uses a pre-built reqwest client
     /// (e.g. one carrying a B1 HostGuard DNS resolver).
     pub fn from_secret_string_with_http(
         key: &secrecy::SecretString,
@@ -185,7 +185,7 @@ impl OpenAiClient {
         Self::new_with_http_client(base, key.expose_secret().to_string(), model, http)
     }
 
-    /// Like [`from_agent_credentials`] but injects a pre-built reqwest client
+    /// Like [`Self::from_agent_credentials`] but injects a pre-built reqwest client
     /// (e.g. one carrying a B1 HostGuard DNS resolver).
     pub async fn from_agent_credentials_with_http(
         agent_name: &str,

@@ -538,7 +538,7 @@ pub fn proxy_env_for(
     proxy_lease_for(entry, proxy).0
 }
 
-/// [`proxy_env_for`] plus the lease on the token the env carries. `None`
+/// The test-only `proxy_env_for` plus the lease on the token the env carries. `None`
 /// exactly when the env is empty.
 pub fn proxy_lease_for(
     entry: &McpServerEntry,

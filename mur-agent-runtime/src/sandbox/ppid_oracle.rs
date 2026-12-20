@@ -205,7 +205,7 @@ pub fn install_before_seal() {
     }
 }
 
-/// The helper, when [`install_before_seal`] started one.
+/// The helper, when `install_before_seal` (Linux only) started one.
 pub fn installed() -> Option<&'static Oracle> {
     INSTALLED.get()
 }

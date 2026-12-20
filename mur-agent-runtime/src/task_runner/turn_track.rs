@@ -217,7 +217,7 @@ impl TaskRunner {
         }
     }
 
-    /// [`Self::close_turn_track`] with the disk work on a blocking thread.
+    /// The test-only `close_turn_track`, with the disk work on a blocking thread.
     async fn close_turn_track_blocking(
         &self,
         turn: &str,

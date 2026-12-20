@@ -1,4 +1,4 @@
-//! argv[0] dispatch + spoof defense.
+//! `argv[0]` dispatch + spoof defense.
 
 const SYMLINK_PREFIX: &str = "mur_agent_";
 const RUNTIME_BASENAME: &str = "mur-agent-runtime";
@@ -13,7 +13,7 @@ pub enum DispatchError {
     SpoofDetected { argv0: String, profile_name: String },
 }
 
-/// Extract profile name from argv[0] basename (stripping .exe on Windows).
+/// Extract profile name from the `argv[0]` basename (stripping .exe on Windows).
 /// Returns BareRuntime if invoked as `mur-agent-runtime` itself (caller should
 /// then parse a --profile flag).
 pub fn extract_profile_name(argv0: &str) -> Result<String, DispatchError> {
@@ -32,7 +32,7 @@ pub fn extract_profile_name(argv0: &str) -> Result<String, DispatchError> {
     }
 }
 
-/// Cross-check argv[0]-derived name against the profile's declared name.
+/// Cross-check the `argv[0]`-derived name against the profile's declared name.
 /// Called after profile load; refuses to run on mismatch.
 pub fn verify_name_match(argv0_name: &str, profile_name: &str) -> Result<(), DispatchError> {
     if argv0_name == profile_name {
