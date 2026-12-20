@@ -217,7 +217,9 @@ impl TaskRunner {
         }
     }
 
-    /// The test-only `close_turn_track`, with the disk work on a blocking thread.
+    /// End the turn: restore the cwd, then promote, record, and destroy the
+    /// track on a blocking thread. This is the path the turn loop uses; the
+    /// synchronous `close_turn_track` is a test-only equivalent.
     async fn close_turn_track_blocking(
         &self,
         turn: &str,
