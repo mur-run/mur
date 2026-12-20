@@ -635,6 +635,9 @@ mod late_usage_tests;
 #[cfg(test)]
 #[path = "dag/on_failure_tests.rs"]
 mod on_failure_tests;
+#[cfg(all(test, unix))]
+#[path = "dag/pause_e2e_tests.rs"]
+mod pause_e2e_tests;
 #[cfg(test)]
 #[path = "dag/pause_halt_tests.rs"]
 mod pause_halt_tests;
