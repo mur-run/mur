@@ -112,6 +112,9 @@ pub(crate) struct ExecJudge<'a> {
     /// Already readable to the agent through a read, write or exec
     /// directory grant, so a rule on it adds no read reach.
     pub readable: &'a dyn Fn(&Path) -> bool,
+    /// Already readable *and executable* through a directory grant carrying
+    /// both; in Strict only the exec directories (#2965).
+    pub executable: &'a dyn Fn(&Path) -> bool,
     /// Not inside a read-protected credential path.
     pub grantable: &'a dyn Fn(&Path) -> bool,
 }
@@ -209,12 +212,13 @@ fn walk_exec_files(literals: &[PathBuf], deny: &[PathBuf], judge: &ExecJudge<'_>
 /// swapped symlink into a read grant on any file the uid can open. An
 /// unknown opened path refuses.
 ///
-/// Only read reach is compared (#2931 qa review): `readable` is the
-/// `ReadFile` directory grants, whatever `Execute` they carry. The rule
-/// also carries `Execute`, so in Strict — where read grants carry none — a
-/// redirected name can still make an already-readable file executable.
-/// That is a known limit tracked in #2965, not something this check claims
-/// to close.
+/// A name that opens exactly the file it spells (no symlink on the way) is
+/// judged by `readable`: the user named that file, so `Execute` on it is
+/// what they asked for. A name that opens a different file is judged by
+/// `executable`, the grants carrying both `ReadFile` and `Execute` — in
+/// Strict the exec directories alone — so a redirected name cannot make an
+/// already-readable file executable (#2965). An alias spelling (e.g. macOS
+/// `/var` vs `/private/var`) counts as different and fails closed.
 ///
 /// A name counts as trusted only if the object actually opened is trusted
 /// too, as in [`literal_trusted`]: `unredirectable` walks path text, so a
@@ -229,7 +233,13 @@ fn redirected(name: &Path, f: &File, judge: &ExecJudge<'_>) -> bool {
     if trusted {
         return false;
     }
-    let readable = real.is_some_and(|r| (judge.readable)(&r));
+    let readable = real.is_some_and(|r| {
+        if r == name {
+            (judge.readable)(&r)
+        } else {
+            (judge.executable)(&r)
+        }
+    });
     if !readable {
         tracing::warn!(
             path = %name.display(),

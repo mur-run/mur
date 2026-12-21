@@ -340,14 +340,17 @@ impl SandboxPolicy {
     /// with, so the install and the report cannot be handed different ones.
     pub(crate) fn with_exec_judge<R>(&self, f: impl FnOnce(&exec_files::ExecJudge<'_>) -> R) -> R {
         let readable_roots = self.exec_readable_roots();
+        let executable_roots = self.exec_executable_roots();
         // Resolved once per judge, not once per name asked (#2931 qa review).
         let writable = with_resolved_aliases(self.fs_write.clone());
         let unredirectable = |p: &Path| name_unredirectable_under(p, &writable);
         let readable = |p: &Path| readable_roots.iter().any(|r| p.starts_with(r));
+        let executable = |p: &Path| executable_roots.iter().any(|r| p.starts_with(r));
         let grantable = |p: &Path| self.exec_file_grantable(p);
         f(&exec_files::ExecJudge {
             unredirectable: &unredirectable,
             readable: &readable,
+            executable: &executable,
             grantable: &grantable,
         })
     }
@@ -367,6 +370,19 @@ impl SandboxPolicy {
             .flatten()
             .collect();
         with_resolved_aliases(roots)
+    }
+
+    /// The directory grants the kernel installs with both `ReadFile` and
+    /// `Execute`: in Strict the exec directories alone, since read and write
+    /// grants lose `Execute` there ([`Self::landlock_read_write_exec`]);
+    /// otherwise the same set as [`Self::exec_readable_roots`]. A name that
+    /// opens a *different* file than it spells must land under one of these,
+    /// or the rule's `Execute` would make a readable file executable (#2965).
+    fn exec_executable_roots(&self) -> Vec<PathBuf> {
+        if self.landlock_read_write_exec() {
+            return self.exec_readable_roots();
+        }
+        with_resolved_aliases(self.exec_grant_dirs())
     }
 
     /// Whether the agent cannot redirect `p`: no write grant reaches it. `p` is
