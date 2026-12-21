@@ -158,13 +158,15 @@ mod tests {
         let main = tmp.path().join("main");
         fs::create_dir_all(&main).unwrap();
         let git = |dir: &Path, args: &[&str]| {
-            assert!(std::process::Command::new("git")
-                .args(["-c", "user.email=t@t", "-c", "user.name=t"])
-                .args(args)
-                .current_dir(dir)
-                .status()
-                .unwrap()
-                .success());
+            assert!(
+                std::process::Command::new("git")
+                    .args(["-c", "user.email=t@t", "-c", "user.name=t"])
+                    .args(args)
+                    .current_dir(dir)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
         };
         git(&main, &["init", "-q"]);
         git(&main, &["commit", "-q", "--allow-empty", "-m", "i"]);
