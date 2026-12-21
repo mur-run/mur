@@ -13,6 +13,11 @@
 //! inherits. `restrict_self` is irreversible, so the sealed half runs in a
 //! child re-exec of this test binary (same shape as `unix_connect_probe`).
 
+// `libc::Ioctl` and the `TIOC*` constants are `c_ulong` (= `u64` on 64-bit
+// glibc) but `c_int` on musl; the `as u64` casts here are no-ops only on
+// glibc, the same reason `TTY_INJECTION_IOCTLS` carries this allow.
+#![allow(clippy::unnecessary_cast)]
+
 use super::{TTY_INJECTION_IOCTLS, apply_linux};
 use crate::sandbox::SandboxPolicy;
 use std::process::Command;
@@ -126,8 +131,6 @@ fn child() -> ! {
 /// The production list names exactly the spec's commands, and libc agrees
 /// with the ABI numbers above.
 #[test]
-// Same no-op-on-glibc cast as `TTY_INJECTION_IOCTLS`.
-#[allow(clippy::unnecessary_cast)]
 fn production_list_matches_the_spec() {
     assert_eq!(libc::TIOCSTI as u64, REQUIRED_DENIED[0].1);
     assert_eq!(libc::TIOCLINUX as u64, REQUIRED_DENIED[1].1);
