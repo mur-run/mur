@@ -133,7 +133,10 @@ mod tests {
         git(&main, &["init", "-q"]);
         git(&main, &["commit", "-q", "--allow-empty", "-m", "i"]);
         let wt = tmp.path().join("wt");
-        git(&main, &["worktree", "add", "-q", wt.to_str().unwrap(), "-b", "w"]);
+        git(
+            &main,
+            &["worktree", "add", "-q", wt.to_str().unwrap(), "-b", "w"],
+        );
         assert_eq!(project_id(&wt), project_id(&main));
         assert!(project_id(&wt).is_some());
         // File location stays per-worktree.
