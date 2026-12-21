@@ -17,14 +17,28 @@
 //! - **cross-job attribution**: a stale handle whose number was recycled into
 //!   a later job carries the old token, so it matches nothing.
 //!
-//! What the lock cannot cover is the OS itself. On Windows the waiter in
-//! `run` releases while it still holds the child's process handle, and an
-//! open handle keeps the number from being reused, so no gap is left. On
-//! Unix tokio's `wait` reaps, and the release follows it by a few
-//! instructions: a stranger spawned in exactly that window and given exactly
-//! that number could still be signalled by a cancel racing the release.
-//! Closing that needs OS process identity (`pidfd_send_signal` on Linux; no
-//! equivalent on macOS), which #2872 leaves as the follow-up.
+//! The lock alone cannot cover the OS: a claim released only after the
+//! child is reaped would leave a moment where the number is free for a
+//! stranger yet still reads as ours. So the waiter orders the two (see
+//! `super::reap`, #2877):
+//!
+//! - **Unix, exit observed**: it observes the exit with `WNOWAIT`, releases,
+//!   then reaps. The release happens while the unreaped zombie still holds
+//!   the number.
+//! - **Unix, exit not observable**: it reaps with a non-blocking `try_wait`
+//!   inside [`reap_and_release`], so the reap and the claim's removal are one
+//!   critical section — a cancel sees either a live claim on a child not yet
+//!   reaped, or no claim, never a live claim on a reaped child.
+//! - **Unix, waiter dropped**: `Drop` releases before the `Child` is dropped.
+//! - **Windows**: reap, then release; nothing here keeps the number held
+//!   across that release (see `super::reap`). That window is accepted.
+//!
+//! On Unix this closes the gap, under one assumption: the `Waiter` is the
+//! child's only reaper. Nothing else may `waitpid` it (or `waitpid(-1)`), and
+//! `SIGCHLD` must not be ignored; if one does, the child can be reaped
+//! behind the claim's back and `ECHILD` is only noticed afterwards. (A child
+//! refused a slot is released after its reap, but no cancel ever holds its
+//! handle; see `super::refuse`.)
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -66,7 +80,8 @@ fn table() -> MutexGuard<'static, BTreeMap<u32, u64>> {
 }
 
 /// Claim `pid` for a child just spawned. A stale entry for the same number
-/// (its owner's release cannot have been skipped, but a test may) is
+/// (normally its owner's release has run; if the previous child was reaped
+/// by something other than its `Waiter`, or a test skipped it, it has not) is
 /// replaced: the number now names this child.
 pub(super) fn claim(pid: u32) -> OwnedPid {
     let token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
@@ -81,6 +96,44 @@ pub(super) fn release(owned: OwnedPid) {
     if t.get(&owned.pid) == Some(&owned.token) {
         t.remove(&owned.pid);
     }
+}
+
+/// Reap through `try_wait` and give up `owned` in one critical section.
+///
+/// `try_wait` must not block (it runs with the table locked), and neither
+/// closure may call back into this module. The claim is removed before the lock is
+/// released when the child is confirmed reaped (`Ok(Some(_))`) or when
+/// `gone(&err)` says the error means the child no longer exists (`ECHILD`):
+/// a cancel through [`while_owned`] therefore sees either a live claim on a
+/// child that is not reaped yet, or no claim — never a live claim on a reaped
+/// child. `Ok(None)` (still running) and any other error leave the claim in
+/// place: the child's state is unconfirmed, so it must stay signalable. The
+/// caller retries, pausing outside the lock. Only the claim `owned` is
+/// removed; a number since claimed by another spawn is left alone.
+#[cfg(unix)]
+pub(super) fn reap_and_release(
+    owned: OwnedPid,
+    try_wait: impl FnOnce() -> std::io::Result<Option<std::process::ExitStatus>>,
+    gone: impl FnOnce(&std::io::Error) -> bool,
+) -> std::io::Result<Option<std::process::ExitStatus>> {
+    let mut t = table();
+    let result = try_wait();
+    let settled = match &result {
+        Ok(status) => status.is_some(),
+        Err(e) => gone(e),
+    };
+    if settled && t.get(&owned.pid) == Some(&owned.token) {
+        t.remove(&owned.pid);
+    }
+    result
+}
+
+/// Test-only: is the table locked right now? Called from inside a
+/// [`reap_and_release`] closure it proves the closure runs under the lock.
+/// `try_lock` answers `WouldBlock` for a lock held by the calling thread too.
+#[cfg(all(test, unix))]
+pub(super) fn is_locked() -> bool {
+    matches!(OWNED.try_lock(), Err(std::sync::TryLockError::WouldBlock))
 }
 
 /// Whether `owned` is still a live claim: spawned by us and not yet released.

@@ -162,8 +162,8 @@ pub(super) async fn handle(app: &mut App, args: &[String], tx: &mpsc::Sender<Str
         env.extend(size.env().map(|(k, v)| (k.to_string(), v)));
     }
     let env_refs: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-    let (child, pid) = match shell::spawn_argv(&executable, &argv, &env_refs).await {
-        Ok(value) => value,
+    let waiter = match shell::spawn_argv(&executable, &argv, &env_refs).await {
+        Ok(waiter) => waiter,
         Err(error) => {
             app.begin_shell_card(&display);
             app.finish_shell(&shell::ShellEnd::SpawnFailed(error.to_string()));
@@ -171,9 +171,10 @@ pub(super) async fn handle(app: &mut App, args: &[String], tx: &mpsc::Sender<Str
         }
     };
 
+    let pid = waiter.claim();
     let (cancel_tx, cancel_rx) = oneshot::channel();
     let Some(gen_id) = app.shell.begin(pid, cancel_tx) else {
-        shell::refuse_child(child, pid).await;
+        shell::refuse_child(waiter).await;
         return;
     };
     app.begin_shell_card(&display);
@@ -181,7 +182,7 @@ pub(super) async fn handle(app: &mut App, args: &[String], tx: &mpsc::Sender<Str
     let tx = tx.clone();
     let home = app.home.clone();
     tokio::spawn(async move {
-        let end = shell::run(child, pid, gen_id, tx.clone(), cancel_rx, None).await;
+        let end = shell::run(waiter, gen_id, tx.clone(), cancel_rx, None).await;
         if is_research && end == shell::ShellEnd::Cancelled {
             let _ = crate::cmd::fleet::control::cmd_fleet_stop(&home, DEFAULT_FLEET_NAME);
             mark_interrupted_stopped(&home, &run_id);

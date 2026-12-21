@@ -10,8 +10,8 @@ use tokio::sync::{mpsc, oneshot};
 async fn drive(cmd: &str) -> (String, ShellEnd) {
     let (tx, mut rx) = mpsc::channel(256);
     let (_c_tx, c_rx) = oneshot::channel();
-    let (child, pid) = spawn(cmd, None).await.expect("spawn");
-    let end = run(child, pid, 1, tx, c_rx, None).await;
+    let waiter = spawn(cmd, None).await.expect("spawn");
+    let end = run(waiter, 1, tx, c_rx, None).await;
     let mut text = String::new();
     while let Ok(m) = rx.try_recv() {
         if let StreamMsg::ShellOutput { chunk, .. } = m {
@@ -26,8 +26,8 @@ async fn drive(cmd: &str) -> (String, ShellEnd) {
 async fn drive_sized(cmd: &str, size: Option<TermSize>) -> String {
     let (tx, mut rx) = mpsc::channel(256);
     let (_c_tx, c_rx) = oneshot::channel();
-    let (child, pid) = spawn(cmd, size).await.expect("spawn");
-    run(child, pid, 1, tx, c_rx, None).await;
+    let waiter = spawn(cmd, size).await.expect("spawn");
+    run(waiter, 1, tx, c_rx, None).await;
     let mut text = String::new();
     while let Ok(m) = rx.try_recv() {
         if let StreamMsg::ShellOutput { chunk, .. } = m {
@@ -81,7 +81,8 @@ async fn spawn_exports_the_supplied_terminal_size() {
 #[cfg(unix)]
 #[tokio::test]
 async fn spawn_detaches_the_child_from_the_terminal() {
-    let (mut child, owned) = spawn("sleep 5", None).await.expect("spawn");
+    let mut waiter = spawn("sleep 5", None).await.expect("spawn");
+    let owned = waiter.claim();
     let pid = owned.pid();
     // SAFETY: plain queries on a pid we own and have not reaped.
     let (sid, pgid) = unsafe {
@@ -92,9 +93,10 @@ async fn spawn_detaches_the_child_from_the_terminal() {
     };
     // The whole group, as the quit path does: `kill()` would orphan `sleep`.
     signal_group(owned, SIGKILL_NUM);
-    let _ = child.wait().await;
-    // Reaped here, not by `run`'s waiter: release it the way the waiter would
-    // so a recycled pid is not left owned for parallel tests (#2851).
+    let _ = waiter.child_mut().wait().await;
+    // Reaped here, not through `Waiter::wait`: release the claim the way the
+    // waiter would so a recycled pid is not left owned for parallel tests
+    // (#2851). (Dropping `waiter` would do the same.)
     super::owned::release(owned);
     assert_eq!(sid, pid as libc::pid_t, "session leader");
     assert_eq!(pgid, pid as libc::pid_t, "group leader");
@@ -167,10 +169,10 @@ async fn no_clock_ends_a_slow_command() {
 async fn output_arrives_before_the_command_ends() {
     let (tx, mut rx) = mpsc::channel(256);
     let (_c_tx, c_rx) = oneshot::channel();
-    let (child, pid) = spawn("echo one; sleep 0.6; echo two", None)
+    let waiter = spawn("echo one; sleep 0.6; echo two", None)
         .await
         .expect("spawn");
-    let task = tokio::spawn(run(child, pid, 1, tx, c_rx, None));
+    let task = tokio::spawn(run(waiter, 1, tx, c_rx, None));
     let first = tokio::time::timeout(Duration::from_secs(3), rx.recv())
         .await
         .expect("a chunk before the command finished")
@@ -194,8 +196,8 @@ async fn output_arrives_before_the_command_ends() {
 async fn the_last_chunk_is_forwarded_before_run_returns() {
     let (tx, mut rx) = mpsc::channel(256);
     let (_c_tx, c_rx) = oneshot::channel();
-    let (child, pid) = spawn("echo FINAL", None).await.expect("spawn");
-    let end = run(child, pid, 1, tx, c_rx, None).await;
+    let waiter = spawn("echo FINAL", None).await.expect("spawn");
+    let end = run(waiter, 1, tx, c_rx, None).await;
     assert_eq!(end, ShellEnd::Exited(0));
     // `run` has returned: everything it will ever send is already queued,
     // so a `ShellDone` sent now cannot overtake it on this channel.
@@ -209,7 +211,7 @@ async fn the_last_chunk_is_forwarded_before_run_returns() {
 #[cfg(unix)]
 #[tokio::test]
 async fn argv_spawn_does_not_interpret_shell_syntax() {
-    let (child, pid) = spawn_argv(
+    let waiter = spawn_argv(
         std::path::Path::new("/bin/echo"),
         &["$(printf injected)".to_string()],
         &[],
@@ -218,7 +220,7 @@ async fn argv_spawn_does_not_interpret_shell_syntax() {
     .expect("spawn argv");
     let (tx, mut rx) = mpsc::channel(16);
     let (_cancel_tx, cancel_rx) = oneshot::channel();
-    let end = run(child, pid, 1, tx, cancel_rx, None).await;
+    let end = run(waiter, 1, tx, cancel_rx, None).await;
     assert_eq!(end, ShellEnd::Exited(0));
     let mut output = String::new();
     while let Ok(StreamMsg::ShellOutput { chunk, .. }) = rx.try_recv() {
@@ -234,10 +236,10 @@ async fn argv_spawn_does_not_interpret_shell_syntax() {
 async fn cancel_kills_the_group_promptly() {
     let (tx, mut rx) = mpsc::channel(256);
     let (c_tx, c_rx) = oneshot::channel();
-    let (child, pid) = spawn("sleep 60 & echo $!; wait", None)
+    let waiter = spawn("sleep 60 & echo $!; wait", None)
         .await
         .expect("spawn");
-    let task = tokio::spawn(run(child, pid, 1, tx, c_rx, None));
+    let task = tokio::spawn(run(waiter, 1, tx, c_rx, None));
     let chunk = loop {
         match tokio::time::timeout(Duration::from_secs(5), rx.recv())
             .await
@@ -356,12 +358,12 @@ async fn run_mirrors_every_chunk_into_the_spool() {
     let d = tempfile::tempdir().unwrap();
     let spool = super::super::spool::Spool::create(d.path(), 9).unwrap();
     let path = spool.path().to_path_buf();
-    let (child, pid) = spawn("printf 'one\\n'; printf 'two\\n' >&2", None)
+    let waiter = spawn("printf 'one\\n'; printf 'two\\n' >&2", None)
         .await
         .unwrap();
     let (tx, mut rx) = mpsc::channel(64);
     let (_c, cr) = oneshot::channel();
-    let end = run(child, pid, 9, tx, cr, Some(spool)).await;
+    let end = run(waiter, 9, tx, cr, Some(spool)).await;
     assert_eq!(end, ShellEnd::Exited(0));
     while rx.try_recv().is_ok() {}
     let text = std::fs::read_to_string(path).unwrap();
@@ -571,12 +573,13 @@ async fn signal_group_ignores_a_pid_it_does_not_own() {
 async fn run_releases_the_pid_once_the_child_is_reaped() {
     let (tx, mut rx) = mpsc::channel(256);
     let (_c_tx, c_rx) = oneshot::channel();
-    let (child, pid) = spawn("true", None).await.expect("spawn");
+    let waiter = spawn("true", None).await.expect("spawn");
+    let pid = waiter.claim();
     assert!(
         super::owned::owns(pid),
         "a spawned child is owned until reaped"
     );
-    let end = run(child, pid, 1, tx, c_rx, None).await;
+    let end = run(waiter, 1, tx, c_rx, None).await;
     while rx.try_recv().is_ok() {}
     assert!(matches!(end, ShellEnd::Exited(0)), "{end:?}");
     assert!(
@@ -589,9 +592,10 @@ async fn run_releases_the_pid_once_the_child_is_reaped() {
 #[cfg(unix)]
 #[tokio::test]
 async fn signal_group_still_kills_an_owned_group() {
-    let (mut child, pid) = spawn("sleep 30", None).await.expect("spawn");
+    let mut waiter = spawn("sleep 30", None).await.expect("spawn");
+    let pid = waiter.claim();
     assert!(signal_group(pid, SIGKILL_NUM));
-    let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+    let status = tokio::time::timeout(Duration::from_secs(5), waiter.child_mut().wait())
         .await
         .expect("child dies")
         .expect("wait");
@@ -662,8 +666,9 @@ async fn a_stale_handle_cannot_signal_a_recycled_pid() {
 async fn a_cancel_after_the_exit_signals_nothing() {
     let (tx, mut rx) = mpsc::channel(256);
     let (_c_tx, c_rx) = oneshot::channel();
-    let (child, owned) = spawn("true", None).await.expect("spawn");
-    let end = run(child, owned, 1, tx, c_rx, None).await;
+    let waiter = spawn("true", None).await.expect("spawn");
+    let owned = waiter.claim();
+    let end = run(waiter, 1, tx, c_rx, None).await;
     while rx.try_recv().is_ok() {}
     assert!(matches!(end, ShellEnd::Exited(0)), "{end:?}");
 
@@ -674,5 +679,66 @@ async fn a_cancel_after_the_exit_signals_nothing() {
     );
     for sig in [SIGTERM_NUM, SIGKILL_NUM] {
         assert!(signal_group(owned, sig), "a reaped claim reads as gone");
+    }
+}
+
+/// #2877: the outer `run` future dropped WITHOUT ever being polled (the task
+/// that owns it is dropped at runtime shutdown, or aborted before it first
+/// ran). `spawn` hands back one `Waiter`, so there is no separate `Child` and
+/// claim to leak: dropping the future drops the `Waiter`, which releases the
+/// claim before the `Child` is dropped (and `kill_on_drop` / tokio's orphan
+/// reaper can take the number). Once the claim is gone `while_owned` refuses
+/// every signal, so a late cancel cannot reach a recycled pid.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_unpolled_run_future_releases_the_claim_before_the_child_drops() {
+    use std::sync::{Arc, Mutex};
+
+    // The real `run` future, and the shape every caller uses: an async block
+    // that owns the `Waiter` until its first poll moves it into `run`.
+    for via_task_body in [false, true] {
+        let mut waiter = spawn("sleep 30", None).await.expect("spawn");
+        let claim = waiter.claim();
+        assert!(super::owned::owns(claim), "a spawned child is owned");
+        let held_at_child_drop = Arc::new(Mutex::new(None));
+        let slot = Arc::clone(&held_at_child_drop);
+        waiter.on_child_drop(move || {
+            *slot.lock().unwrap() = Some(super::owned::owns(claim));
+        });
+
+        let (tx, _rx) = mpsc::channel(8);
+        let (_c_tx, c_rx) = oneshot::channel();
+        if via_task_body {
+            // Does more than await `run`, so clippy::redundant_async_block
+            // stays quiet — and it is the shape the callers have.
+            let outer = async move {
+                let end = run(waiter, 1, tx, c_rx, None).await;
+                end == ShellEnd::Cancelled
+            };
+            assert!(super::owned::owns(claim), "building the future released");
+            drop(outer);
+        } else {
+            let outer = run(waiter, 1, tx, c_rx, None);
+            assert!(super::owned::owns(claim), "building the future released");
+            drop(outer);
+        }
+
+        assert!(
+            !super::owned::owns(claim),
+            "an unpolled run future leaked its claim (via_task_body={via_task_body})"
+        );
+        assert_eq!(
+            *held_at_child_drop.lock().unwrap(),
+            Some(false),
+            "the claim was still held when the child dropped (via_task_body={via_task_body})"
+        );
+        assert_eq!(
+            super::owned::while_owned(claim, |_| ()),
+            None,
+            "a cancel could still signal after the drop"
+        );
+        for sig in [SIGTERM_NUM, SIGKILL_NUM] {
+            assert!(signal_group(claim, sig), "a released claim reads as gone");
+        }
     }
 }
