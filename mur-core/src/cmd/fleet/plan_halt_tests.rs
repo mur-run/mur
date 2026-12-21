@@ -356,13 +356,25 @@ fn a_refused_spend_unknown_note_is_reported_not_swallowed() {
     // so the refusal below is the signature check and nothing else.
     let mut _env = mur_common::test_env::EnvGuard::unset(["MUR_CHANNEL_REQUIRE_SIG"]);
     let mut report = Vec::new();
-    super::super::plan::note_or_report(tmp.path(), &ch.id, "spend unknown", &mut report);
+    super::super::plan::note_or_report(
+        tmp.path(),
+        &ch.id,
+        "spend-unknown",
+        "spend unknown",
+        &mut report,
+    );
     assert!(report.is_empty(), "{}", String::from_utf8_lossy(&report));
     assert_eq!(notes(&svc), 1);
 
     _env.set_var("MUR_CHANNEL_REQUIRE_SIG", "1");
     let mut report = Vec::new();
-    super::super::plan::note_or_report(tmp.path(), &ch.id, "spend unknown", &mut report);
+    super::super::plan::note_or_report(
+        tmp.path(),
+        &ch.id,
+        "spend-unknown",
+        "spend unknown",
+        &mut report,
+    );
     let said = String::from_utf8_lossy(&report);
     assert!(
         said.contains("could not record spend-unknown note") && said.contains(&ch.id),
