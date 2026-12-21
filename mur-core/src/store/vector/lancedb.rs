@@ -41,6 +41,9 @@ pub fn sources_schema(dimensions: i32) -> Schema {
     ])
 }
 
+/// File name of the sources prune lock, under the database directory.
+const PRUNE_LOCK_FILE: &str = "sources.prune.lock";
+
 /// LanceDB-backed vector index for patterns and workflows.
 pub struct LanceDbStore {
     db: lancedb::Connection,
@@ -55,6 +58,13 @@ impl LanceDbStore {
             .await
             .context("opening LanceDB")?;
         Ok(Self { db, dimensions })
+    }
+
+    /// Lock serialising duplicate pruning across processes. It sits next to
+    /// the tables; LanceDB only lists `<name>.lance` directories, so a loose
+    /// file is never mistaken for a table.
+    fn prune_lock_path(&self) -> std::path::PathBuf {
+        Path::new(self.db.uri()).join(PRUNE_LOCK_FILE)
     }
 
     /// On-disk directory of `table`, used only in error messages.
@@ -300,7 +310,7 @@ impl VectorStore for LanceDbStore {
                 .when_not_matched_insert_all();
             merge.execute(reader).await?;
             let ids: Vec<&str> = chunks.iter().map(|c| c.chunk_id.as_str()).collect();
-            prune_after_merge(&table, &ids).await
+            prune_after_merge(&table, &ids, &self.prune_lock_path()).await
         })
         .await
     }
@@ -563,14 +573,45 @@ impl std::fmt::Display for DuplicateCleanupFailed {
 /// Second step of an upsert: runs after the merge has committed, so a failure
 /// here is tagged [`DuplicateCleanupFailed`] rather than reported as a lost
 /// write.
-async fn prune_after_merge(table: &lancedb::Table, ids: &[&str]) -> Result<()> {
+///
+/// Pruners run one at a time under an exclusive file lock, and each reads the
+/// latest table version only once it holds the lock. Without that, two
+/// pruners reading either side of a partial compaction can pick different
+/// survivors and delete each other's, losing the key (pinned by
+/// `unlocked_prune_can_lose_a_key_under_partial_compaction`). Under the lock
+/// a single pruner's own deletions never include its survivor, and a
+/// compaction between its read and its delete only moves the survivor to a
+/// fresh address, so the worst case is a duplicate left in place.
+async fn prune_after_merge(table: &lancedb::Table, ids: &[&str], lock_path: &Path) -> Result<()> {
     async {
+        let _guard = acquire_prune_lock(lock_path).await?;
+        table.checkout_latest().await?;
         let extra = duplicate_row_ids(table, ids).await?;
         delete_row_ids(table, &extra).await
     }
     .await
     .map(drop)
     .context(DuplicateCleanupFailed)
+}
+
+/// Block (off the async runtime) until the exclusive prune lock is held. The
+/// lock is released when the returned file is dropped, or by the OS if the
+/// process dies.
+async fn acquire_prune_lock(path: &Path) -> Result<std::fs::File> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || -> Result<std::fs::File> {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .with_context(|| format!("opening {}", path.display()))?;
+        fs2::FileExt::lock_exclusive(&file)
+            .with_context(|| format!("locking {}", path.display()))?;
+        Ok(file)
+    })
+    .await
+    .context("prune lock task")?
 }
 
 /// `merge_insert` updates every target row that matches a key, so a
@@ -594,8 +635,10 @@ async fn prune_after_merge(table: &lancedb::Table, ids: &[&str]) -> Result<()> {
 /// - With stable row ids, `_rowid` survives compaction and still names the
 ///   same row.
 ///
-/// The worst case of a stale read is therefore a duplicate left in place,
-/// never a deleted survivor; `delete_after_rewrite_deletes_nothing` pins it.
+/// So a deletion target read before a compaction deletes nothing
+/// (`delete_after_rewrite_deletes_nothing`). This alone does not make two
+/// concurrent pruners agree on the survivor; [`prune_after_merge`] serialises
+/// them for that.
 async fn duplicate_row_ids(table: &lancedb::Table, ids: &[&str]) -> Result<Vec<u64>> {
     use lancedb::query::Select;
     if ids.is_empty() {

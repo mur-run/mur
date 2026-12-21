@@ -582,7 +582,9 @@ async fn cleanup_failure_is_tagged_as_committed() {
         .await
         .unwrap();
 
-    let err = super::prune_after_merge(&table, &["k"]).await.unwrap_err();
+    let err = super::prune_after_merge(&table, &["k"], &store.prune_lock_path())
+        .await
+        .unwrap_err();
 
     assert!(
         err.downcast_ref::<super::DuplicateCleanupFailed>()
@@ -606,4 +608,88 @@ async fn retry_after_failed_cleanup_converges() {
 
     assert_eq!(stored_text(&store, "k").await, vec!["v2".to_string()]);
     assert_eq!(store.count(None).await.unwrap(), 1);
+}
+
+/// Two `d` rows in separate fragments, where a compaction rewrites only the
+/// fragment holding the lowest-address one (its other row was deleted), so
+/// that row moves to an address above the other copy.
+async fn seed_partial_compaction(store: &LanceDbStore) -> lancedb::Table {
+    append_raw(
+        store,
+        &[text_chunk("d", "first"), text_chunk("f", "filler")],
+    )
+    .await;
+    append_raw(store, &[text_chunk("d", "second")]).await;
+    let table = sources_table(store).await;
+    table.delete("chunk_id = 'f'").await.unwrap();
+    table
+}
+
+async fn compact_rewritten_fragments_only(table: &lancedb::Table) {
+    use lancedb::table::{CompactionOptions, OptimizeAction};
+    // target 1 row: no fragment is "small", so only the one over the
+    // deletion threshold is rewritten.
+    let options = CompactionOptions {
+        target_rows_per_fragment: 1,
+        ..CompactionOptions::default()
+    };
+    let stats = table
+        .optimize(OptimizeAction::Compact {
+            options,
+            remap_options: None,
+        })
+        .await
+        .unwrap();
+    let c = stats.compaction.expect("compaction ran");
+    assert_eq!(c.fragments_removed, 1, "partial rewrite: {c:?}");
+}
+
+/// The reviewer's interleaving, run with the bare primitives: A and B read
+/// either side of a partial compaction, choose different survivors, and
+/// together delete every copy. This is why pruning takes a lock.
+#[tokio::test]
+async fn unlocked_prune_can_lose_a_key_under_partial_compaction() {
+    let tmp = TempDir::new().unwrap();
+    let store = LanceDbStore::open(tmp.path(), TEST_DIM).await.unwrap();
+    let table = seed_partial_compaction(&store).await;
+
+    let a = super::duplicate_row_ids(&table, &["d"]).await.unwrap();
+    compact_rewritten_fragments_only(&table).await;
+    let b = super::duplicate_row_ids(&table, &["d"]).await.unwrap();
+    assert_ne!(a, b, "survivor choice flipped across the rewrite");
+    super::delete_row_ids(&table, &a).await.unwrap();
+    super::delete_row_ids(&table, &b).await.unwrap();
+
+    assert!(
+        stored_text(&store, "d").await.is_empty(),
+        "hazard reproduced"
+    );
+}
+
+/// Same interleaving through `prune_after_merge`: B waits for A's lock and
+/// re-reads after A's delete, so one copy of `d` survives.
+#[tokio::test]
+async fn locked_prune_keeps_the_key_under_partial_compaction() {
+    let tmp = TempDir::new().unwrap();
+    let store = LanceDbStore::open(tmp.path(), TEST_DIM).await.unwrap();
+    let table = seed_partial_compaction(&store).await;
+    let lock = store.prune_lock_path();
+
+    // Pruner A, by hand, under the lock.
+    let guard = super::acquire_prune_lock(&lock).await.unwrap();
+    let a = super::duplicate_row_ids(&table, &["d"]).await.unwrap();
+    compact_rewritten_fragments_only(&table).await;
+
+    // Pruner B, through the real path, on its own handle.
+    let b_table = sources_table(&store).await;
+    let b_lock = lock.clone();
+    let b = tokio::spawn(async move { super::prune_after_merge(&b_table, &["d"], &b_lock).await });
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(!b.is_finished(), "B must wait for A's lock");
+
+    super::delete_row_ids(&table, &a).await.unwrap();
+    drop(guard);
+    b.await.unwrap().unwrap();
+
+    assert_eq!(stored_text(&store, "d").await.len(), 1, "one copy survives");
 }
