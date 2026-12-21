@@ -17,26 +17,33 @@
 //! checks the helpers themselves.
 //!
 //! Exemptions are per probe line, not per file: each names the file, the
-//! exact trimmed line, and why that probe approves nothing. A new probe in an
-//! exempt file still fails.
+//! exact trimmed line, how many times that line occurs, and why that probe
+//! approves nothing. A new probe in an exempt file still fails, and so does
+//! one more copy of an exempt line: the count covers only the copies
+//! reviewed.
 
+use std::collections::HashMap;
 use std::path::Path;
 
-/// `(file, exact trimmed line, reason)` for probes that decide no consent.
-const DISPLAY_OR_INPUT_ONLY: &[(&str, &str, &str)] = &[
+/// `(file, exact trimmed line, occurrences, reason)` for probes that decide
+/// no consent.
+const DISPLAY_OR_INPUT_ONLY: &[(&str, &str, usize, &str)] = &[
     (
         "src/cmd/deep_research/secret.rs",
         "if std::io::stdin().is_terminal() {",
+        1,
         "chooses hidden-prompt vs piped read for an API key; approves nothing",
     ),
     (
         "src/cmd/deep_research/secret.rs",
         "if !std::io::stdin().is_terminal() {",
+        1,
         "test guard: only runs the piped-read case when stdin is a pipe",
     ),
     (
         "src/cmd/agent/install.rs",
         "if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {",
+        1,
         "picks interactive model setup vs a printed hint; approves nothing",
     ),
 ];
@@ -78,19 +85,29 @@ fn touches_stdin(text: &str) -> bool {
         .any(|c| STDIN_MARKERS.iter().any(|m| c.contains(m)))
 }
 
-fn exempt(rel: &str, line: &str) -> bool {
+/// How many copies of `line` in `rel` are exempt (0 when none).
+fn exempt_count(rel: &str, line: &str) -> usize {
     DISPLAY_OR_INPUT_ONLY
         .iter()
-        .any(|(f, l, _)| *f == rel && *l == line)
+        .find(|(f, l, _, _)| *f == rel && *l == line)
+        .map_or(0, |(_, _, n, _)| *n)
 }
 
+/// Probe lines not covered by an exemption. Copies of an exempt line beyond
+/// its allowed count are offenders, so a duplicated line cannot ride on
+/// another copy's review.
 fn offenders_in(rel: &str, text: &str) -> Vec<String> {
     if !touches_stdin(text) {
         return Vec::new();
     }
+    let mut seen: HashMap<String, usize> = HashMap::new();
     probe_lines(text)
         .into_iter()
-        .filter(|(_, l)| !exempt(rel, l))
+        .filter(|(_, l)| {
+            let n = seen.entry(l.clone()).or_insert(0);
+            *n += 1;
+            *n > exempt_count(rel, l)
+        })
         .map(|(n, l)| format!("{rel}:{n}: {l}"))
         .collect()
 }
@@ -135,15 +152,16 @@ fn no_consent_gate_trusts_a_bare_stdin_tty() {
 #[test]
 fn allowlist_entries_still_exist() {
     let files = scanned_files();
-    for (f, line, why) in DISPLAY_OR_INPUT_ONLY {
+    for (f, line, count, why) in DISPLAY_OR_INPUT_ONLY {
         let text = files
             .iter()
             .find(|(rel, _)| rel == f)
             .map(|(_, t)| t)
             .unwrap_or_else(|| panic!("stale allowlist entry {f} ({why})"));
-        assert!(
-            text.lines().any(|l| l.trim() == *line),
-            "stale allowlist line in {f}: {line:?} ({why})"
+        let found = text.lines().filter(|l| l.trim() == *line).count();
+        assert_eq!(
+            found, *count,
+            "allowlist count for {f}: {line:?} is {count}, source has {found} ({why})"
         );
     }
 }
@@ -174,4 +192,22 @@ fn lint_catches_split_renamed_and_libc_probes() {
     // An exempt file gets no blanket pass: a new probe there still fails.
     let extra = "use std::io::IsTerminal;\nfn f() { let s = std::io::stdin(); s.is_terminal(); }";
     assert!(!offenders_in("src/cmd/deep_research/secret.rs", extra).is_empty());
+}
+
+/// An exemption covers only the copies it counts: a second identical line in
+/// the same file is an offender, the first is not.
+#[test]
+fn exemption_does_not_cover_extra_copies() {
+    let rel = "src/cmd/deep_research/secret.rs";
+    let line = "if std::io::stdin().is_terminal() {";
+    // Each copy sits on its own line so its trimmed text matches exactly.
+    let once = format!("use std::io::IsTerminal;\nfn f() {{\n{line}\n}}\n}}\n");
+    assert!(offenders_in(rel, &once).is_empty(), "first copy is exempt");
+    let twice = format!("use std::io::IsTerminal;\nfn f() {{\n{line}\n}}\n{line}\n}}\n}}\n");
+    let offenders = offenders_in(rel, &twice);
+    assert_eq!(offenders.len(), 1, "{offenders:?}");
+    assert!(
+        offenders[0].starts_with(&format!("{rel}:5:")),
+        "{offenders:?}"
+    );
 }

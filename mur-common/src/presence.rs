@@ -101,7 +101,7 @@ mod imp {
     /// The calling thread's status. `/proc/thread-self` needs Linux 3.17;
     /// older kernels get the same file through `/proc/self/task/<tid>`.
     /// `None` when neither reads, which the caller treats as sealed.
-    fn read_thread_status() -> Option<String> {
+    pub(crate) fn read_thread_status() -> Option<String> {
         std::fs::read_to_string(THREAD_STATUS_PATH)
             .or_else(|_| {
                 // SAFETY: gettid takes no arguments and cannot fail.
@@ -175,11 +175,14 @@ mod tests {
         }
     }
 
-    /// The live kernel agrees with the parser on this test thread.
+    /// The live kernel agrees with the parser on this test thread. Reads
+    /// through the production path, so a kernel without `/proc/thread-self`
+    /// (pre-3.17) takes the same `/proc/self/task/<tid>` fallback.
     #[cfg(target_os = "linux")]
     #[test]
     fn live_status_matches_parser() {
-        let status = std::fs::read_to_string("/proc/thread-self/status").unwrap();
+        let status = super::imp::read_thread_status()
+            .expect("neither /proc/thread-self nor /proc/self/task/<tid> status is readable");
         assert_eq!(super::process_sealed(), super::imp::status_sealed(&status));
     }
 
