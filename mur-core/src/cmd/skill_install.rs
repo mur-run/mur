@@ -207,9 +207,11 @@ pub fn stamp_registry_origin(m: &mut SkillManifest) {
 }
 
 /// Install every node of `order`, leaves first (the root is the last entry).
-/// All nodes are checked for asset loss before any is written, so one
-/// refusal leaves the whole order untouched; each write re-checks under its
-/// own lock in case a local install landed in between (#2991).
+/// All nodes are checked for asset loss before any is written, so a refusal
+/// found by that up-front check leaves the whole order untouched. Each write
+/// then re-checks under its own lock in case a local install landed in
+/// between (#2991); a refusal there stops the order but keeps the nodes
+/// already written — each is complete, yet the order is not all-or-nothing.
 fn install_order(
     home: &Path,
     registry_dir: &Path,

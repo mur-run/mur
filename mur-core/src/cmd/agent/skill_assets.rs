@@ -121,7 +121,20 @@ pub(crate) fn install_manifest_only_with(
     policy: AssetLossPolicy,
     rename: &mut RenameFn<'_>,
 ) -> Result<()> {
-    let _lock = lock_skill(dest_dir)?;
+    install_manifest_only_locking(skill, dest_dir, manifest, policy, rename, &mut lock_skill)
+}
+
+/// [`install_manifest_only_with`] with lock acquisition injectable, so a
+/// test can land a local install exactly while this one waits for the lock.
+pub(crate) fn install_manifest_only_locking(
+    skill: &str,
+    dest_dir: &Path,
+    manifest: &SkillManifest,
+    policy: AssetLossPolicy,
+    rename: &mut RenameFn<'_>,
+    acquire: &mut dyn FnMut(&Path) -> Result<fs::File>,
+) -> Result<()> {
+    let _lock = acquire(dest_dir)?;
     refuse_asset_loss(skill, dest_dir, policy == AssetLossPolicy::Allow)?;
     let created_dest = !dest_dir.exists();
     fs::create_dir_all(dest_dir).with_context(|| format!("create {}", dest_dir.display()))?;

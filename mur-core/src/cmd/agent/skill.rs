@@ -678,8 +678,20 @@ mod registry_add_install_tests {
         cmd_skill_add("a1", src.join("skill.yaml").to_str().unwrap()).unwrap();
         let reg = home.join("registry/skills/bundled/versions/1.0.0.yaml");
         fs::create_dir_all(reg.parent().unwrap()).unwrap();
-        fs::write(&reg, YAML).unwrap();
+        fs::write(&reg, YAML.replace("description: d", REGISTRY_DESC)).unwrap();
+        // Start unregistered, so a profile write is observable.
+        let (path, mut profile) = load_profile_for_edit("a1").unwrap();
+        profile.skills.retain(|s| s != SKILL_ID);
+        save_profile(&path, &mut profile).unwrap();
         (agent_dir.join("skills").join("bundled"), reg)
+    }
+
+    const SKILL_ID: &str = "skills/bundled";
+    const REGISTRY_DESC: &str = "description: from the registry";
+
+    fn registered() -> bool {
+        let (_, saved) = load_profile_for_edit("a1").unwrap();
+        saved.skills.iter().any(|s| s == SKILL_ID)
     }
 
     #[test]
@@ -696,6 +708,9 @@ mod registry_add_install_tests {
 
         assert!(err.contains("scripts/") && err.contains("--yes"), "{err}");
         assert!(dest.join("scripts/run.sh").is_file(), "assets kept");
+        let live = fs::read_to_string(dest.join("skill.yaml")).unwrap();
+        assert!(!live.contains(REGISTRY_DESC), "local manifest kept");
+        assert!(!registered(), "a refusal leaves the profile untouched");
     }
 
     #[test]
@@ -708,10 +723,13 @@ mod registry_add_install_tests {
 
         let id = cmd_skill_add_registry("a1", &reg, true).unwrap();
 
-        assert_eq!(id, "skills/bundled");
-        assert!(dest.join("skill.yaml").is_file());
+        assert_eq!(id, SKILL_ID);
+        let live = fs::read_to_string(dest.join("skill.yaml")).unwrap();
+        assert!(
+            live.contains(REGISTRY_DESC),
+            "registry manifest installed: {live}"
+        );
         assert!(!dest.join("scripts").exists(), "assets removed on --yes");
-        let (_, saved) = load_profile_for_edit("a1").unwrap();
-        assert!(saved.skills.contains(&id));
+        assert!(registered(), "registered by this call");
     }
 }

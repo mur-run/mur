@@ -453,6 +453,41 @@ fn manifest_only_rechecks_under_the_lock() {
     assert_no_scratch(&dest);
 }
 
+/// Review of #2998, round 2: the asset check must run *after* the lock is
+/// held, not merely twice. The injected lock step lands a local install
+/// while this install "waits" for the lock, then takes the real lock; a
+/// check placed before the lock would have seen an empty dir and deleted
+/// the freshly installed assets.
+#[test]
+fn manifest_only_checks_after_acquiring_the_lock() {
+    let tmp = tempdir().unwrap();
+    let yaml = full_bundle(&tmp.path().join("src"));
+    let dest = tmp.path().join("dest");
+    let mut landed = false;
+    let mut acquire = |dir: &Path| {
+        install(&yaml, dir).unwrap(); // a local install wins the lock first
+        landed = true;
+        lock_skill(dir)
+    };
+
+    let err = install_manifest_only_locking(
+        "t",
+        &dest,
+        &manifest("v2"),
+        AssetLossPolicy::Refuse,
+        &mut |_, a, b| fs::rename(a, b),
+        &mut acquire,
+    )
+    .unwrap_err()
+    .to_string();
+
+    assert!(landed);
+    assert!(err.contains("scripts/") && err.contains("--yes"), "{err}");
+    assert!(dest.join("scripts/nested/run.sh").is_file(), "assets kept");
+    assert!(live_manifest(&dest).contains("v1"), "manifest kept");
+    assert_no_scratch(&dest);
+}
+
 #[test]
 fn manifest_only_refuse_still_installs_where_nothing_is_lost() {
     let tmp = tempdir().unwrap();
