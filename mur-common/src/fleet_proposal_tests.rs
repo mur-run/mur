@@ -74,6 +74,15 @@ fn roster_limits_and_grants_are_sensitive() {
 }
 
 #[test]
+fn loop_budget_and_trigger_are_sensitive() {
+    let cur = parsed("loop:\n  trigger: manual\n  budget_usd: 5\n");
+    let budget = parsed("loop:\n  trigger: manual\n  budget_usd: 500\n");
+    assert_eq!(sensitive_changes(&cur, &budget), vec!["loop"]);
+    let cron = parsed("loop:\n  trigger: \"cron:0 * * * *\"\n  budget_usd: 5\n");
+    assert_eq!(sensitive_changes(&cur, &cron), vec!["loop"]);
+}
+
+#[test]
 fn only_a_generated_id_is_a_proposal_id() {
     let id = proposal_id("council", "abc", "x");
     assert!(is_proposal_id(&id));

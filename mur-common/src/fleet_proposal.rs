@@ -154,6 +154,10 @@ pub fn sensitive_changes(current: &Fleet, proposed: &Fleet) -> Vec<&'static str>
     check("members", current.members != proposed.members);
     check("router", current.router != proposed.router);
     check("limits", current.limits != proposed.limits);
+    // `loop:` carries the legacy budget/deadline that `limits_or_legacy`
+    // falls back to, and its `trigger` decides whether the daemon runs the
+    // fleet unasked.
+    check("loop", current.loop_cfg != proposed.loop_cfg);
     check("hitl", current.hitl != proposed.hitl);
     check("parallel", current.parallel != proposed.parallel);
     check(
