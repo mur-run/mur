@@ -339,7 +339,12 @@ async fn a_cancel_after_a_lifted_pause_decided_does_not_relabel_the_halt() {
             if n == 0 {
                 std::fs::write(
                     control::paused_path(home, "dev"),
-                    format!("run_id: {RUN}\nrequested_at: t\n"),
+                    // `--now`: a plain pause waits for the turn, and this
+                    // turn is held open until a cancel reaches it.
+                    format!(
+                        "run_id: {RUN}\nmode: {}\nrequested_at: t\n",
+                        control::PAUSE_NOW_MODE
+                    ),
                 )
                 .unwrap();
             }
@@ -373,6 +378,79 @@ async fn a_cancel_after_a_lifted_pause_decided_does_not_relabel_the_halt() {
         control::is_cancel_for(&home, "dev", &only.id),
         "an unhonoured request is not consumed"
     );
+}
+
+/// A graceful pause is seen by a poll first, and the operator cancels the job
+/// while that same turn is still in flight. A graceful pause does not
+/// interrupt the turn, so it must not decide the halt: the later cancel still
+/// reaches the member and the job ends `Canceled`, with no checkpoint for it.
+/// (Before the fix the pause was latched on first sight and the turn ran to
+/// completion, holding the cancel for the whole wait.)
+#[tokio::test]
+async fn a_cancel_after_a_graceful_pause_was_seen_still_cancels_the_job() {
+    if !sockets_enabled() {
+        return;
+    }
+    let _env = quiet_env();
+    let ordered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ordered_for_member = ordered.clone();
+    let (_tmp, home, _turns) = fixture_with(
+        move |n, home| {
+            if n == 0 {
+                // No `mode:` line: a graceful pause, written once the turn is
+                // in flight. The cancel is ordered on an observed poll, not a
+                // sleep. The baseline is read only AFTER the pause landed, so
+                // every counted poll started after it; two of them (one may
+                // have been mid-read during the write) means at least one saw
+                // the pause on its own, before any cancel existed.
+                let home = home.to_path_buf();
+                std::fs::write(
+                    control::paused_path(&home, "dev"),
+                    format!("run_id: {RUN}\nrequested_at: t\n"),
+                )
+                .unwrap();
+                let before = control::poll_count::get(&home);
+                let ordered = ordered_for_member.clone();
+                std::thread::spawn(move || {
+                    let give_up = std::time::Instant::now() + std::time::Duration::from_secs(15);
+                    while control::poll_count::get(&home) < before + 2 {
+                        if std::time::Instant::now() >= give_up {
+                            // Leave the job uncancelled: the test then fails on
+                            // `ordered` instead of passing down another path.
+                            return;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                    ordered.store(true, std::sync::atomic::Ordering::SeqCst);
+                    cancel_running(&home);
+                });
+            }
+        },
+        |_| true,
+        Member {
+            hold_turn: Some(0),
+            ..Member::default()
+        },
+    );
+    let only = jobs::enqueue_job(&home, "dev", "only", "cli").unwrap();
+
+    let (stop, iterations, _) = run(&home, 3).await;
+    assert!(
+        ordered.load(std::sync::atomic::Ordering::SeqCst),
+        "the cancel must follow two polls that saw the graceful pause"
+    );
+    assert_eq!(iterations, 1);
+    // The pause sentinel is still there, so the run pauses between iterations.
+    assert_eq!(stop, LoopStop::Paused);
+    let c = job(&home, &only.id);
+    assert_eq!(c.status, mur_common::fleet::JobStatus::Canceled);
+    assert_eq!(c.error.as_deref(), Some(super::cancel::CANCEL_JOB_ERROR));
+    assert!(!control::canceled_path(&home, "dev", &only.id).exists());
+    assert_eq!(job_notes(&home).len(), 1, "one job_canceled note");
+    let cp = checkpoint::load(&home, "dev", RUN)
+        .unwrap()
+        .expect("between-iterations pause");
+    assert_eq!(cp.job_id, None, "no checkpoint for the cancelled job");
 }
 
 /// PR #2823 second review, P1-b, end to end: the cancelled job's outcome

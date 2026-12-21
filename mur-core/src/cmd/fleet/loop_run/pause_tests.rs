@@ -309,9 +309,14 @@ async fn a_paused_run_resumes_under_its_run_id_and_finishes() {
                 } else if req["method"] == "channel/delegate" {
                     let n = seen.fetch_add(1, Ordering::SeqCst);
                     if n == 0 {
+                        // `--now`: a plain pause waits for the turn, and this
+                        // turn is held open until a cancel reaches it.
                         std::fs::write(
                             crate::cmd::fleet::control::paused_path(&member_home, "dev"),
-                            format!("run_id: {RUN}\nrequested_at: t\n"),
+                            format!(
+                                "run_id: {RUN}\nmode: {}\nrequested_at: t\n",
+                                crate::cmd::fleet::control::PAUSE_NOW_MODE
+                            ),
                         )
                         .unwrap();
                         let g = lock.lock().unwrap();

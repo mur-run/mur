@@ -219,7 +219,10 @@ pub(super) async fn run_fleet(action: FleetAction) -> Result<()> {
                 cmd::fleet::cancel::cmd_fleet_cancel(&mur_home, &name, &id, yes)?
             }
             FleetAction::Stop { name } => cmd::fleet::control::cmd_fleet_stop(&mur_home, &name)?,
-            FleetAction::Pause { name } => cmd::fleet::pause::cmd_fleet_pause(&mur_home, &name)?,
+            FleetAction::Pause { name, now } => {
+                let mode = cmd::fleet::pause::PauseMode::from_now(now);
+                cmd::fleet::pause::cmd_fleet_pause(&mur_home, &name, mode)?
+            }
             FleetAction::Resume { name, detach: true } => {
                 cmd::fleet::loop_run::resume_detach::cmd_fleet_resume_detached(&mur_home, &name)?
             }
