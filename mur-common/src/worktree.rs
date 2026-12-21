@@ -84,8 +84,22 @@ pub fn main_checkout_of(start: &Path) -> Option<PathBuf> {
         }
         // No `commondir` (very old git): fall back to the documented layout,
         // `<common>/worktrees/<id>` → up two.
-        Err(_) => gitdir.parent()?.parent()?.to_path_buf(),
+        // Only a real linked-worktree admin dir qualifies; a submodule's
+        // `.git/modules/<n>` has the same shape but is its own repository.
+        Err(_) => {
+            let worktrees = gitdir.parent()?;
+            if worktrees.file_name()? != "worktrees" {
+                return None;
+            }
+            worktrees.parent()?.to_path_buf()
+        }
     };
+    // The main checkout's common dir is literally `.git`. A bare repo
+    // (`foo.git`) or a submodule's modules dir has no checkout to name, and
+    // taking its parent would merge unrelated repos under one directory.
+    if common.file_name()? != ".git" {
+        return None;
+    }
     // `common` is the main repo's `.git`; the checkout is its parent. A bare
     // repo has no checkout to grant, so this correctly yields `None` only if
     // there is no parent at all.
@@ -383,5 +397,71 @@ mod tests {
             normalize(Path::new("/a/b/.git/worktrees/w/../..")),
             PathBuf::from("/a/b/.git")
         );
+    }
+
+    fn git_in(dir: &std::path::Path, args: &[&str]) -> bool {
+        std::process::Command::new("git")
+            .args(["-c", "user.email=t@t", "-c", "user.name=t"])
+            .args(["-c", "protocol.file.allow=always"])
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+
+    /// A submodule is its own repository: it must not resolve to the
+    /// superproject.
+    #[test]
+    fn submodule_is_not_a_linked_worktree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sub = tmp.path().join("sub");
+        let sup = tmp.path().join("sup");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&sup).unwrap();
+        if !(git_in(&sub, &["init", "-q"])
+            && git_in(&sub, &["commit", "-q", "--allow-empty", "-m", "i"])
+            && git_in(&sup, &["init", "-q"])
+            && git_in(&sup, &["commit", "-q", "--allow-empty", "-m", "i"])
+            && git_in(
+                &sup,
+                &["submodule", "add", "-q", sub.to_str().unwrap(), "s"],
+            ))
+        {
+            eprintln!("skipping: git unavailable");
+            return;
+        }
+        assert_eq!(main_checkout_of(&sup.join("s")), None);
+    }
+
+    /// Worktrees of a bare repo have no main checkout; the bare repo's parent
+    /// directory must not become a shared identity.
+    #[test]
+    fn bare_repo_worktree_has_no_main_checkout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bare = tmp.path().join("foo.git");
+        let wt = tmp.path().join("wt");
+        std::fs::create_dir_all(&bare).unwrap();
+        if !(git_in(&bare, &["init", "-q", "--bare"]) || false) {
+            eprintln!("skipping: git unavailable");
+            return;
+        }
+        let seed = tmp.path().join("seed");
+        std::fs::create_dir_all(&seed).unwrap();
+        if !(git_in(&seed, &["init", "-q"])
+            && git_in(&seed, &["commit", "-q", "--allow-empty", "-m", "i"])
+            && git_in(
+                &seed,
+                &["push", "-q", bare.to_str().unwrap(), "HEAD:refs/heads/main"],
+            )
+            && git_in(
+                &bare,
+                &["worktree", "add", "-q", wt.to_str().unwrap(), "main"],
+            ))
+        {
+            eprintln!("skipping: bare worktree setup failed");
+            return;
+        }
+        assert_eq!(main_checkout_of(&wt), None);
     }
 }
