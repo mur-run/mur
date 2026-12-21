@@ -186,20 +186,74 @@ mod tests {
     /// Leaves room under macOS's 104-byte `sun_path` (Linux allows 108).
     const MAX_SOCKET_PATH_BYTES: usize = 100;
     const SOCKET_NAME: &str = "z.sock";
+    /// Short temp dir name (`m` + 6 random chars) so a long base still fits.
+    const TEMP_DIR_PREFIX: &str = "m";
+    const TEMP_DIR_RAND_BYTES: usize = 6;
+    /// Secondary base dir: per-user, sandbox-writable, and short on Linux
+    /// (`/run/user/<uid>`). Never a hardcoded `/tmp`.
+    const FALLBACK_DIR_ENV: &str = "XDG_RUNTIME_DIR";
 
-    /// A socket path inside a fresh temp dir under `$TMPDIR` (which an agent
-    /// sandbox can write, unlike a hardcoded `/tmp`). The short file name keeps
-    /// it inside `sun_path`; an overlong `$TMPDIR` fails loudly, not with a
-    /// confusing bind error.
+    /// Bases to try in order: `$TMPDIR` first, then `$XDG_RUNTIME_DIR`.
+    fn socket_base_dirs() -> Vec<PathBuf> {
+        let mut bases = vec![std::env::temp_dir()];
+        if let Some(dir) = std::env::var_os(FALLBACK_DIR_ENV).filter(|d| !d.is_empty()) {
+            bases.push(PathBuf::from(dir));
+        }
+        bases
+    }
+
+    /// A socket path inside a fresh temp dir under the first base dir whose
+    /// result fits `sun_path`. Bases come from the environment (which an agent
+    /// sandbox can write), never a hardcoded `/tmp`. When none fits, fail
+    /// loudly with every path tried instead of a confusing bind error.
     fn socket_in_temp_dir() -> (tempfile::TempDir, PathBuf) {
-        let dir = tempfile::tempdir().unwrap();
-        let sock = dir.path().join(SOCKET_NAME);
-        assert!(
-            sock.as_os_str().len() <= MAX_SOCKET_PATH_BYTES,
-            "socket path {} exceeds {MAX_SOCKET_PATH_BYTES} bytes; set a shorter TMPDIR",
-            sock.display()
+        socket_in_first_fitting(&socket_base_dirs())
+    }
+
+    fn socket_in_first_fitting(bases: &[PathBuf]) -> (tempfile::TempDir, PathBuf) {
+        let mut tried = Vec::new();
+        for base in bases {
+            let Ok(dir) = tempfile::Builder::new()
+                .prefix(TEMP_DIR_PREFIX)
+                .rand_bytes(TEMP_DIR_RAND_BYTES)
+                .tempdir_in(base)
+            else {
+                tried.push(format!("{} (not writable)", base.display()));
+                continue;
+            };
+            let sock = dir.path().join(SOCKET_NAME);
+            if sock.as_os_str().len() <= MAX_SOCKET_PATH_BYTES {
+                return (dir, sock);
+            }
+            tried.push(format!("{} (too long)", sock.display()));
+        }
+        panic!(
+            "no socket path fits {MAX_SOCKET_PATH_BYTES} bytes; tried: {}. \
+             Set a shorter TMPDIR or {FALLBACK_DIR_ENV}",
+            tried.join(", ")
         );
-        (dir, sock)
+    }
+
+    /// An overlong first base is skipped in favour of the next that fits.
+    #[test]
+    fn socket_falls_back_when_first_base_is_too_long() {
+        let root = tempfile::tempdir().unwrap();
+        let long = root.path().join("x".repeat(MAX_SOCKET_PATH_BYTES));
+        std::fs::create_dir_all(&long).unwrap();
+        let short = root.path().to_path_buf();
+        let (dir, sock) = socket_in_first_fitting(&[long.clone(), short.clone()]);
+        assert!(sock.as_os_str().len() <= MAX_SOCKET_PATH_BYTES);
+        assert!(dir.path().starts_with(&short) && !dir.path().starts_with(&long));
+        UnixListener::bind(&sock).unwrap();
+    }
+
+    #[test]
+    #[should_panic(expected = "no socket path fits")]
+    fn socket_panics_when_no_base_fits() {
+        let root = tempfile::tempdir().unwrap();
+        let long = root.path().join("x".repeat(MAX_SOCKET_PATH_BYTES));
+        std::fs::create_dir_all(&long).unwrap();
+        socket_in_first_fitting(&[long]);
     }
 
     #[test]
