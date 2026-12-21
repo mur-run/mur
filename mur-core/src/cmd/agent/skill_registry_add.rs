@@ -401,18 +401,11 @@ pub async fn cmd_skill_registry_add(
 
     gate(&consent, accept)?;
 
-    // The registry version ships no asset dirs, so installing it removes any
-    // a previous local `skill add` left behind: refuse unless `--yes` (#2991).
-    let (profile_path, _) = super::load_profile_for_edit(agent)?;
-    let dest_dir = profile_path
-        .parent()
-        .unwrap_or(std::path::Path::new(""))
-        .join("skills")
-        .join(&consent.name);
-    super::skill_assets::refuse_asset_loss(&consent.name, &dest_dir, accept)?;
-
+    // The registry version ships no asset dirs: installing it over a local
+    // bundle removes them, which needs `--yes` (#2991). The check and the
+    // write share one dir and one lock inside `cmd_skill_add_registry`.
     let path = skill_registry::skill_yaml_path(&dir, skill, &consent.version);
-    super::skill::cmd_skill_add(agent, &path.to_string_lossy())?;
+    super::skill::cmd_skill_add_registry(agent, &path, accept)?;
 
     // Pin content hash + signer key in the trust store for future drift detection.
     {

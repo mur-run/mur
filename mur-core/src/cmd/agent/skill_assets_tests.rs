@@ -419,7 +419,7 @@ fn manifest_only_install_removes_every_asset_dir() {
     install(&yaml, &dest).unwrap();
     fs::write(dest.join("skill.lock"), "keep").unwrap();
 
-    install_manifest_only(&dest, &manifest("v2")).unwrap();
+    install_manifest_only("t", &dest, &manifest("v2"), AssetLossPolicy::Allow).unwrap();
 
     for asset in BUNDLE_ASSET_DIRS {
         assert!(!dest.join(asset).exists(), "{asset} survived");
@@ -430,4 +430,117 @@ fn manifest_only_install_removes_every_asset_dir() {
         "non-bundle files are untouched"
     );
     assert_no_scratch(&dest);
+}
+
+/// Review of #2998, blocker: a caller's early check can pass on an empty dir
+/// and a local install can land assets before the registry write takes the
+/// lock. The manifest-only install must re-check under the lock and refuse.
+#[test]
+fn manifest_only_rechecks_under_the_lock() {
+    let tmp = tempdir().unwrap();
+    let yaml = full_bundle(&tmp.path().join("src"));
+    let dest = tmp.path().join("dest");
+    refuse_asset_loss("t", &dest, false).unwrap(); // the early check passes
+    install(&yaml, &dest).unwrap(); // a local install wins the lock first
+
+    let err = install_manifest_only("t", &dest, &manifest("v2"), AssetLossPolicy::Refuse)
+        .unwrap_err()
+        .to_string();
+
+    assert!(err.contains("scripts/") && err.contains("--yes"), "{err}");
+    assert!(dest.join("scripts/nested/run.sh").is_file(), "assets kept");
+    assert!(live_manifest(&dest).contains("v1"), "manifest kept");
+    assert_no_scratch(&dest);
+}
+
+#[test]
+fn manifest_only_refuse_still_installs_where_nothing_is_lost() {
+    let tmp = tempdir().unwrap();
+    let dest = tmp.path().join("dest");
+    install_manifest_only("t", &dest, &manifest("v1"), AssetLossPolicy::Refuse).unwrap();
+    install_manifest_only("t", &dest, &manifest("v2"), AssetLossPolicy::Refuse).unwrap();
+    assert!(live_manifest(&dest).contains("v2"));
+}
+
+/// A failed manifest-only swap — while moving the old install aside, or
+/// while moving the new manifest in — restores the whole previous bundle.
+#[test]
+fn manifest_only_failed_swap_restores_the_previous_bundle() {
+    for fail_at in [SwapStep::MoveOut, SwapStep::MoveIn] {
+        let tmp = tempdir().unwrap();
+        let yaml = full_bundle(&tmp.path().join("src"));
+        let dest = tmp.path().join("dest");
+        install(&yaml, &dest).unwrap();
+
+        // MoveOut fails on `scripts`, after skill.yaml and references/ moved.
+        let mut flaky = |step: SwapStep, a: &Path, b: &Path| {
+            let failing = step == fail_at && (step != SwapStep::MoveOut || a.ends_with("scripts"));
+            if failing {
+                Err(std::io::Error::other("injected"))
+            } else {
+                fs::rename(a, b)
+            }
+        };
+        let err = install_manifest_only_with(
+            "t",
+            &dest,
+            &manifest("v2"),
+            AssetLossPolicy::Allow,
+            &mut flaky,
+        )
+        .unwrap_err();
+
+        let msg = format!("{err:#}");
+        assert!(msg.contains("rolled back"), "{fail_at:?}: {msg}");
+        assert!(live_manifest(&dest).contains("v1"), "{fail_at:?}");
+        assert!(dest.join("references/guide.md").is_file(), "{fail_at:?}");
+        assert!(dest.join("scripts/nested/run.sh").is_file(), "{fail_at:?}");
+        assert!(dest.join("assets/logo.svg").is_file(), "{fail_at:?}");
+        assert_no_scratch(&dest);
+    }
+}
+
+/// A rollback that itself fails leaves the unrestored entry in the backup
+/// and names it, exactly as a bundle install does.
+#[test]
+fn manifest_only_unrecovered_rollback_keeps_the_backup() {
+    let tmp = tempdir().unwrap();
+    let yaml = full_bundle(&tmp.path().join("src"));
+    let dest = tmp.path().join("dest");
+    install(&yaml, &dest).unwrap();
+
+    let mut flaky = |step: SwapStep, a: &Path, b: &Path| {
+        let failing = match step {
+            SwapStep::MoveIn => true,
+            SwapStep::Restore => a.ends_with("scripts"),
+            SwapStep::MoveOut => false,
+        };
+        if failing {
+            Err(std::io::Error::other("injected"))
+        } else {
+            fs::rename(a, b)
+        }
+    };
+    let err = install_manifest_only_with(
+        "t",
+        &dest,
+        &manifest("v2"),
+        AssetLossPolicy::Allow,
+        &mut flaky,
+    )
+    .unwrap_err();
+
+    let msg = format!("{err:#}");
+    assert!(msg.contains("not restored: scripts"), "{msg}");
+    let backup = fs::read_dir(&dest)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| is_scratch_name(&p.file_name().unwrap().to_string_lossy(), BACKUP_KIND))
+        .expect("backup survives cleanup");
+    assert_eq!(
+        fs::read_to_string(backup.join("scripts/nested/run.sh")).unwrap(),
+        "echo v1"
+    );
+    assert!(live_manifest(&dest).contains("v1"));
 }

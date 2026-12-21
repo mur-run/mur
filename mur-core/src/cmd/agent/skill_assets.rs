@@ -75,16 +75,57 @@ pub(crate) fn install_bundle(
     })
 }
 
-/// Install `manifest` alone into `dest_dir`, removing every asset dir a
-/// previous (local bundle) install left there. Same lock and swap as
-/// [`install_bundle`], with nothing staged but the manifest, so the old
-/// assets go only if the new manifest lands. Used for registry installs,
-/// whose `versions/<v>.yaml` carries no bundle (#2991).
-pub(crate) fn install_manifest_only(dest_dir: &Path, manifest: &SkillManifest) -> Result<()> {
+/// Whether a registry install may remove asset dirs a previous local
+/// bundle install left behind. Only the user's `--yes` is [`Allow`];
+/// unattended callers always pass [`Refuse`].
+///
+/// [`Allow`]: AssetLossPolicy::Allow
+/// [`Refuse`]: AssetLossPolicy::Refuse
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AssetLossPolicy {
+    Refuse,
+    Allow,
+}
+
+impl AssetLossPolicy {
+    pub(crate) fn from_accept(accept: bool) -> Self {
+        if accept { Self::Allow } else { Self::Refuse }
+    }
+}
+
+/// Install `manifest` alone into `dest_dir`, replacing a previous (local
+/// bundle) install wholesale. Same lock and swap as [`install_bundle`],
+/// with nothing staged but the manifest, so the old assets go only if the
+/// new manifest lands. Used for registry installs, whose `versions/<v>.yaml`
+/// carries no bundle (#2991).
+///
+/// Under [`AssetLossPolicy::Refuse`] the asset check runs again *after*
+/// taking the lock: a caller's earlier check can be overtaken by a local
+/// install landing in between, and only the locked check is authoritative.
+pub(crate) fn install_manifest_only(
+    skill: &str,
+    dest_dir: &Path,
+    manifest: &SkillManifest,
+    policy: AssetLossPolicy,
+) -> Result<()> {
+    install_manifest_only_with(skill, dest_dir, manifest, policy, &mut |_, a, b| {
+        fs::rename(a, b)
+    })
+}
+
+/// [`install_manifest_only`] with the swap's rename injectable.
+pub(crate) fn install_manifest_only_with(
+    skill: &str,
+    dest_dir: &Path,
+    manifest: &SkillManifest,
+    policy: AssetLossPolicy,
+    rename: &mut RenameFn<'_>,
+) -> Result<()> {
     let _lock = lock_skill(dest_dir)?;
+    refuse_asset_loss(skill, dest_dir, policy == AssetLossPolicy::Allow)?;
     let created_dest = !dest_dir.exists();
     fs::create_dir_all(dest_dir).with_context(|| format!("create {}", dest_dir.display()))?;
-    let res = install_locked(&[], dest_dir, manifest, &mut |_, a, b| fs::rename(a, b));
+    let res = install_locked(&[], dest_dir, manifest, rename);
     if res.is_err() && created_dest {
         let _ = fs::remove_dir(dest_dir);
     }

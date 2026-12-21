@@ -64,13 +64,7 @@ pub fn cmd_install_accept(
         bail!("resolver returned empty install order");
     }
 
-    // Refuse before writing anything, so a refusal leaves no node half-done.
-    check_asset_loss(home, &input.registry_dir, &order, accept)?;
-
-    // Install leaves first. The root is the last entry.
-    for node in &order {
-        install_resolved_node(home, &input.registry_dir, node)?;
-    }
+    install_order(home, &input.registry_dir, &order, accept)?;
 
     // Write lock at the root skill dir.
     let root = order.last().unwrap();
@@ -212,6 +206,23 @@ pub fn stamp_registry_origin(m: &mut SkillManifest) {
     m.origin_hash = mur_common::skill::hash::content_hash_for_origin(m).ok();
 }
 
+/// Install every node of `order`, leaves first (the root is the last entry).
+/// All nodes are checked for asset loss before any is written, so one
+/// refusal leaves the whole order untouched; each write re-checks under its
+/// own lock in case a local install landed in between (#2991).
+fn install_order(
+    home: &Path,
+    registry_dir: &Path,
+    order: &[ResolvedNode],
+    accept: bool,
+) -> Result<()> {
+    check_asset_loss(home, registry_dir, order, accept)?;
+    for node in order {
+        install_resolved_node(home, registry_dir, node, accept)?;
+    }
+    Ok(())
+}
+
 /// Refuse (without `accept`) when a registry node would replace a local
 /// install that has asset dirs — the registry version ships none (#2991).
 fn check_asset_loss(
@@ -230,7 +241,12 @@ fn check_asset_loss(
     Ok(())
 }
 
-fn install_resolved_node(home: &Path, registry_dir: &Path, node: &ResolvedNode) -> Result<()> {
+fn install_resolved_node(
+    home: &Path,
+    registry_dir: &Path,
+    node: &ResolvedNode,
+    accept: bool,
+) -> Result<()> {
     let report = scan_skill(&node.manifest)?;
     let dir = safe_skill_dir(home, &node.name)?;
     let mut manifest = node.manifest.clone();
@@ -244,10 +260,12 @@ fn install_resolved_node(home: &Path, registry_dir: &Path, node: &ResolvedNode) 
     // A local source is a bundle: manifest and asset dirs are swapped in
     // together under a per-skill lock, rolled back on failure. Registry
     // nodes are lone `versions/<v>.yaml` files with no bundle, so a registry
-    // install replaces a local one wholesale — asset dirs included — once
-    // `check_asset_loss` has had the user confirm it (#2991).
+    // install replaces a local one wholesale — asset dirs included — only
+    // with the user's `accept`, re-checked under the skill lock (#2991).
     if from_registry {
-        crate::cmd::agent::skill_assets::install_manifest_only(&dir, &manifest)?;
+        use crate::cmd::agent::skill_assets::{AssetLossPolicy, install_manifest_only};
+        let policy = AssetLossPolicy::from_accept(accept);
+        install_manifest_only(&node.name, &dir, &manifest, policy)?;
     } else {
         crate::cmd::agent::skill_assets::install_bundle(&node.yaml_path, &dir, &manifest)?;
     }

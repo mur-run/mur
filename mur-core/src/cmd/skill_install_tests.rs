@@ -37,7 +37,7 @@ fn install_writes_a_name_keyed_drift_baseline() {
     let registry = home.join("registry");
     std::fs::create_dir_all(&registry).unwrap();
 
-    install_resolved_node(home, &registry, &n).unwrap();
+    install_resolved_node(home, &registry, &n, false).unwrap();
 
     let trust = SkillTrustStore::load(home).unwrap();
     let hash = content_hash_for_trust(&n.manifest).unwrap();
@@ -72,7 +72,7 @@ fn the_baseline_makes_a_later_content_change_detectable() {
     std::fs::create_dir_all(&registry).unwrap();
 
     let first = node("demo", "1.0.0");
-    install_resolved_node(home, &registry, &first).unwrap();
+    install_resolved_node(home, &registry, &first, false).unwrap();
     let baseline = SkillTrustStore::load(home)
         .unwrap()
         .entries
@@ -105,7 +105,7 @@ fn registry_install_is_trusted_when_loaded_back_from_disk() {
     let mut n = node("demo", "1.0.0");
     n.yaml_path = registry.join("skills/demo/versions/1.0.0.yaml");
 
-    install_resolved_node(home, &registry, &n).unwrap();
+    install_resolved_node(home, &registry, &n, false).unwrap();
 
     let on_disk = mur_common::skill::read_from_dir(&global_skill_dir(home, "demo")).unwrap();
     assert!(on_disk.origin.is_some(), "precondition: origin is stamped");
