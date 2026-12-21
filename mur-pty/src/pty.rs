@@ -22,13 +22,16 @@ pub fn open_local(rows: u16, cols: u16) -> io::Result<PtyPair> {
     let mut slave: RawFd = -1;
     let mut ws = winsize(rows, cols);
     // SAFETY: out-params are valid; name and termios are null (not wanted).
+    // `winp` is `*const winsize` on glibc/musl but `*mut winsize` on Apple, so
+    // pass a raw `*mut` (coerces to both) rather than a reference, which trips
+    // `clippy::unnecessary_mut_passed` on Linux only.
     let rc = unsafe {
         libc::openpty(
             &mut master,
             &mut slave,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
-            &mut ws,
+            &raw mut ws,
         )
     };
     if rc != 0 {
