@@ -325,3 +325,35 @@ fn a_redirectable_interpreter_is_judged_by_the_real_policy() {
     let granted = pol(vec![root.clone()]).exec_grant_files();
     assert!(granted.contains(&loader), "{granted:?}");
 }
+
+/// #2965: in Strict, read grants carry no `Execute`, so a redirectable name
+/// (a symlink in a write grant) bound to a file that is readable but not
+/// executable must not get a rule — the rule carries `Execute`. Outside
+/// Strict the read grant already carries `Execute`, so the name adds no
+/// reach and stays granted.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn strict_redirected_name_cannot_make_a_readable_file_executable() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(tmp.path()).unwrap();
+    let work = root.join("work");
+    let data = root.join("data");
+    std::fs::create_dir(&work).unwrap();
+    std::fs::create_dir(&data).unwrap();
+    let target = data.join("payload");
+    std::fs::write(&target, b"#!/bin/sh\n").unwrap();
+    let link = work.join("tool");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let pol = |mode: SpawnMode| SandboxPolicy {
+        spawn_mode: mode,
+        fs_read: vec![data.clone()],
+        fs_write: vec![work.clone()],
+        spawn_allowed_paths: vec![link.clone()],
+        ..SandboxPolicy::default()
+    };
+    assert!(!pol(SpawnMode::Strict).name_unredirectable(&link));
+    let strict = pol(SpawnMode::Strict).exec_grant_files();
+    assert!(!strict.contains(&link), "{strict:?}");
+    let allow = pol(SpawnMode::Allowlist).exec_grant_files();
+    assert!(allow.contains(&link), "{allow:?}");
+}

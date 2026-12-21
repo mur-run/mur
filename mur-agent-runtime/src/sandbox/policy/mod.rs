@@ -360,12 +360,19 @@ impl SandboxPolicy {
     /// so binding a redirectable literal to it adds no read reach (#2931).
     /// `fs_write` is partitioned here because, unlike for
     /// [`Self::name_unredirectable`], a superset would wrongly say yes.
+    ///
+    /// The rule a name binds carries `Execute` as well, so only grants that
+    /// carry it too count: in Strict that is the exec directories alone,
+    /// since read and write grants lose `Execute` there
+    /// ([`Self::landlock_read_write_exec`]) — otherwise a redirected name
+    /// could make a readable file executable (#2965).
     fn exec_readable_roots(&self) -> Vec<PathBuf> {
-        let (writable, _) = self.launch_chain.partition_grants(&self.fs_write);
-        let roots: Vec<PathBuf> = [self.fs_read.clone(), writable, self.exec_grant_dirs()]
-            .into_iter()
-            .flatten()
-            .collect();
+        let mut roots = self.exec_grant_dirs();
+        if self.landlock_read_write_exec() {
+            let (writable, _) = self.launch_chain.partition_grants(&self.fs_write);
+            roots.extend(self.fs_read.iter().cloned());
+            roots.extend(writable);
+        }
         with_resolved_aliases(roots)
     }
 

@@ -209,12 +209,10 @@ fn walk_exec_files(literals: &[PathBuf], deny: &[PathBuf], judge: &ExecJudge<'_>
 /// swapped symlink into a read grant on any file the uid can open. An
 /// unknown opened path refuses.
 ///
-/// Only read reach is compared (#2931 qa review): `readable` is the
-/// `ReadFile` directory grants, whatever `Execute` they carry. The rule
-/// also carries `Execute`, so in Strict — where read grants carry none — a
-/// redirected name can still make an already-readable file executable.
-/// That is a known limit tracked in #2965, not something this check claims
-/// to close.
+/// `readable` is the directory grants that carry both `ReadFile` and
+/// `Execute`, because the rule carries both: in Strict, where read and write
+/// grants carry no `Execute`, that is the exec directories alone, so a
+/// redirected name cannot make an already-readable file executable (#2965).
 ///
 /// A name counts as trusted only if the object actually opened is trusted
 /// too, as in [`literal_trusted`]: `unredirectable` walks path text, so a
