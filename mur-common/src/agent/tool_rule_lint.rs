@@ -28,6 +28,7 @@ pub const BUILTIN_TOOL_NAMES: &[&str] = &[
     "ssh_request",
     "browser_request",
     "fleet_run",
+    crate::fleet_proposal::FLEET_PROPOSE_TOOL,
     "parallel_jobs",
     "ask",
     "git_push_request",

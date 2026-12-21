@@ -254,28 +254,29 @@ pub fn cmd_setup(mur_home: &Path) -> Result<()> {
         )?;
     }
 
-    let mut fleet = crate::cmd::fleet::store::load_fleet(mur_home, DEFAULT_FLEET_NAME)?;
-    fleet.members = target_names.clone();
-    let mut loop_cfg = fleet
-        .loop_cfg
-        .take()
-        .unwrap_or(mur_common::fleet::FleetLoop {
-            trigger: "manual".to_string(),
-            max_iterations: 0,
-            budget_usd: 0.0,
-            deadline: String::new(),
-            done_when: String::new(),
-            min_synthesis_chars: None,
-        });
-    loop_cfg.budget_usd = a.budget_usd;
-    fleet.loop_cfg = Some(loop_cfg);
-    // With browser consent, declare Lightpanda so `mur fleet doctor` /
-    // `install-deps deep-research` know about it. Re-running setup adds it to
-    // fleets created before this existed; declining never adds it.
-    if a.browser {
-        super::browser::declare_lightpanda(&mut fleet, &mur_common::deps::current_platform());
-    }
-    crate::cmd::fleet::store::save_fleet(mur_home, &fleet)?;
+    crate::cmd::fleet::store::update_fleet(mur_home, DEFAULT_FLEET_NAME, |fleet| {
+        fleet.members = target_names.clone();
+        let mut loop_cfg = fleet
+            .loop_cfg
+            .take()
+            .unwrap_or(mur_common::fleet::FleetLoop {
+                trigger: "manual".to_string(),
+                max_iterations: 0,
+                budget_usd: 0.0,
+                deadline: String::new(),
+                done_when: String::new(),
+                min_synthesis_chars: None,
+            });
+        loop_cfg.budget_usd = a.budget_usd;
+        fleet.loop_cfg = Some(loop_cfg);
+        // With browser consent, declare Lightpanda so `mur fleet doctor` /
+        // `install-deps deep-research` know about it. Re-running setup adds it to
+        // fleets created before this existed; declining never adds it.
+        if a.browser {
+            super::browser::declare_lightpanda(fleet, &mur_common::deps::current_platform());
+        }
+        Ok(())
+    })?;
 
     // Render browser: same consent discipline as egress — literal "yes" only,
     // applied to every target worker, never revoked here.

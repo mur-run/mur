@@ -389,6 +389,9 @@ pub enum FleetAction {
         #[arg(long)]
         target: Option<std::path::PathBuf>,
     },
+    /// Review fleet.yaml changes agents proposed with `fleet_propose`
+    #[command(subcommand)]
+    Proposal(FleetProposalAction),
     /// Report on the fleet's declared external program dependencies
     Doctor {
         /// Fleet name
@@ -405,6 +408,40 @@ pub enum FleetAction {
         /// Skip the per-item confirmation prompt
         #[arg(long)]
         yes: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum FleetProposalAction {
+    /// List pending proposals (all agents, or one)
+    List {
+        /// Only this agent's proposals
+        agent: Option<String>,
+    },
+    /// Show a proposal: reason, lint warnings, and the unified diff
+    Show {
+        /// Agent that made the proposal
+        agent: String,
+        /// Proposal id
+        id: String,
+    },
+    /// Apply a proposal; the previous fleet.yaml is kept under history/
+    Accept {
+        /// Agent that made the proposal
+        agent: String,
+        /// Proposal id
+        id: String,
+        /// Also accept changes to members, router, limits, hitl, parallel or
+        /// requires_programs
+        #[arg(long)]
+        allow_sensitive: bool,
+    },
+    /// Discard a proposal; fleet.yaml is not touched
+    Decline {
+        /// Agent that made the proposal
+        agent: String,
+        /// Proposal id
+        id: String,
     },
 }
 

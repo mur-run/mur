@@ -1,0 +1,396 @@
+use super::*;
+
+const CURRENT: &str = "name: council\nchannel_id: fleet-council\nmembers: [a, b]\n\
+procedure:\n  - {id: s, member: a, task: one}\n";
+const PROPOSED: &str = "name: council\nchannel_id: fleet-council\nmembers: [a, b]\n\
+procedure:\n  - {id: s, member: a, task: two}\n";
+
+/// A temp MUR home with fleet `council` and one proposal from `coder` whose
+/// file is `proposed`, made against `base`. Returns the home and the id.
+fn setup(base: &str, proposed: &str) -> (tempfile::TempDir, String) {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    std::fs::create_dir_all(store::fleet_dir(home, "council")).unwrap();
+    std::fs::write(store::fleet_path(home, "council"), CURRENT).unwrap();
+    let id = write_proposal(home, base, proposed);
+    (tmp, id)
+}
+
+fn write_proposal(home: &Path, base: &str, proposed: &str) -> String {
+    let p = FleetProposal {
+        fleet: "council".into(),
+        base_sha256: content_sha256(base.as_bytes()),
+        fleet_yaml: proposed.into(),
+        reason: Some("step s should say two".into()),
+        reply_to: None,
+        proposed_at: "2026-01-01T00:00:00Z".into(),
+    };
+    let id = p.id();
+    let dir = proposal_dir(home, "coder");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join(format!("{id}.yaml")),
+        serde_yaml_ng::to_string(&p).unwrap(),
+    )
+    .unwrap();
+    id
+}
+
+fn on_disk(home: &Path) -> String {
+    std::fs::read_to_string(store::fleet_path(home, "council")).unwrap()
+}
+
+fn history(home: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(store::fleet_dir(home, "council").join(FLEET_HISTORY_DIR))
+        .map(|rd| rd.flatten().map(|e| e.path()).collect())
+        .unwrap_or_default()
+}
+
+fn shown(home: &Path, id: &str) -> String {
+    let found = get(home, "coder", id).unwrap();
+    let r = review(home, &found).unwrap();
+    let mut out = Vec::new();
+    write_review(&found, &r, &mut out).unwrap();
+    String::from_utf8(out).unwrap()
+}
+
+#[test]
+fn the_reviewer_sees_a_diff_and_the_reason() {
+    let (tmp, id) = setup(CURRENT, PROPOSED);
+    let text = shown(tmp.path(), &id);
+    assert!(text.contains("reason: step s should say two"), "{text}");
+    assert!(
+        text.contains("-  - {id: s, member: a, task: one}"),
+        "{text}"
+    );
+    assert!(
+        text.contains("+  - {id: s, member: a, task: two}"),
+        "{text}"
+    );
+    assert!(!text.contains("CANNOT BE ACCEPTED"), "{text}");
+}
+
+#[test]
+fn accept_replaces_the_file_and_keeps_the_previous_version() {
+    let (tmp, id) = setup(CURRENT, PROPOSED);
+    let home = tmp.path();
+    cmd_accept(home, "coder", &id, false).unwrap();
+    assert_eq!(on_disk(home), PROPOSED);
+    let kept = history(home);
+    assert_eq!(kept.len(), 1);
+    assert_eq!(std::fs::read_to_string(&kept[0]).unwrap(), CURRENT);
+    assert!(
+        find(home, Some("coder")).is_empty(),
+        "accepted proposal is gone"
+    );
+    assert!(store::load_fleet(home, "council").is_ok());
+}
+
+#[test]
+fn decline_leaves_the_file_untouched() {
+    let (tmp, id) = setup(CURRENT, PROPOSED);
+    let home = tmp.path();
+    cmd_decline(home, "coder", &id).unwrap();
+    assert_eq!(on_disk(home), CURRENT);
+    assert!(history(home).is_empty());
+    assert!(find(home, None).is_empty());
+}
+
+#[test]
+fn a_proposal_against_an_older_file_is_refused() {
+    let (tmp, id) = setup("name: council\nchannel_id: fleet-council\n", PROPOSED);
+    let home = tmp.path();
+    let err = cmd_accept(home, "coder", &id, true)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("changed since"), "{err}");
+    assert_eq!(on_disk(home), CURRENT);
+    assert!(shown(home, &id).contains("CANNOT BE ACCEPTED"));
+}
+
+#[test]
+fn a_proposal_that_does_not_load_cannot_be_accepted() {
+    let bad = PROPOSED.replace("member: a", "member: ghost");
+    let (tmp, id) = setup(CURRENT, &bad);
+    let home = tmp.path();
+    let err = cmd_accept(home, "coder", &id, true)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("does not load"), "{err}");
+    assert_eq!(on_disk(home), CURRENT);
+}
+
+#[test]
+fn a_proposal_edited_after_it_was_written_is_refused() {
+    let (tmp, id) = setup(CURRENT, PROPOSED);
+    let home = tmp.path();
+    let path = proposal_dir(home, "coder").join(format!("{id}.yaml"));
+    let body = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, body.replace("task: two", "task: rm -rf")).unwrap();
+    let err = cmd_accept(home, "coder", &id, true)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("changed after it was written"), "{err}");
+    assert_eq!(on_disk(home), CURRENT);
+}
+
+#[test]
+fn widening_the_roster_or_limits_needs_the_explicit_flag() {
+    let wider = "name: council\nchannel_id: fleet-council\nmembers: [a, b, c]\n\
+                 limits:\n  cost_usd: 50\n";
+    let (tmp, id) = setup(CURRENT, wider);
+    let home = tmp.path();
+    assert!(shown(home, &id).contains("changes members, limits"));
+    let err = cmd_accept(home, "coder", &id, false)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("--allow-sensitive"), "{err}");
+    assert_eq!(on_disk(home), CURRENT);
+    cmd_accept(home, "coder", &id, true).unwrap();
+    assert_eq!(on_disk(home), wider);
+}
+
+#[test]
+fn a_paused_run_blocks_accept() {
+    let (tmp, id) = setup(CURRENT, PROPOSED);
+    let home = tmp.path();
+    std::fs::write(
+        super::super::control::paused_path(home, "council"),
+        "run_id: run-1\n",
+    )
+    .unwrap();
+    let err = cmd_accept(home, "coder", &id, false)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("paused run"), "{err}");
+    assert_eq!(on_disk(home), CURRENT);
+}
+
+#[test]
+fn history_is_bounded() {
+    let tmp = tempfile::tempdir().unwrap();
+    let history = tmp.path();
+    for i in 0..FLEET_HISTORY_KEEP + 3 {
+        std::fs::write(history.join(format!("fleet.2026{i:04}.yaml")), "x").unwrap();
+    }
+    std::fs::write(history.join("notes.txt"), "keep").unwrap();
+    prune_history(history);
+    let mut left: Vec<String> = std::fs::read_dir(history)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    left.sort();
+    assert_eq!(left.len(), FLEET_HISTORY_KEEP + 1);
+    assert!(left.contains(&"notes.txt".to_string()));
+    assert!(
+        !left.contains(&"fleet.20260000.yaml".to_string()),
+        "oldest goes first"
+    );
+}
+
+// ── Review of PR #3009: inputs from the proposal file or the command line
+// never pick a path outside the places they name. ──
+
+#[test]
+fn decline_refuses_an_id_that_is_not_a_proposal_id() {
+    let (tmp, _id) = setup(CURRENT, PROPOSED);
+    let home = tmp.path();
+    let victim = home.join("victim.yaml");
+    std::fs::write(&victim, "keep").unwrap();
+    for bad in [
+        "../../../victim",
+        "../../../fleets/council/fleet",
+        "ABCDEF012345",
+        "",
+    ] {
+        let err = cmd_decline(home, "coder", bad).unwrap_err().to_string();
+        assert!(err.contains("not a proposal id"), "{bad}: {err}");
+    }
+    assert!(victim.exists());
+    assert_eq!(on_disk(home), CURRENT);
+}
+
+#[test]
+fn an_agent_name_that_is_a_path_is_refused() {
+    let (tmp, id) = setup(CURRENT, PROPOSED);
+    let home = tmp.path();
+    for cmd in [
+        cmd_decline(home, "../agents/coder", &id),
+        cmd_accept(home, "../agents/coder", &id, true),
+        cmd_show(home, "../agents/coder", &id),
+    ] {
+        let err = cmd.unwrap_err().to_string();
+        assert!(err.contains("invalid agent name"), "{err}");
+    }
+    assert_eq!(on_disk(home), CURRENT);
+}
+
+#[test]
+fn a_fleet_name_in_the_proposal_file_is_validated_before_any_path_is_built() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    // A real fleet outside `fleets/`, reachable only by traversal.
+    let outside = home.join("elsewhere");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("fleet.yaml"), CURRENT).unwrap();
+    let p = FleetProposal {
+        fleet: "../elsewhere".into(),
+        base_sha256: content_sha256(CURRENT.as_bytes()),
+        fleet_yaml: PROPOSED.into(),
+        reason: None,
+        reply_to: None,
+        proposed_at: "2026-01-01T00:00:00Z".into(),
+    };
+    let id = p.id();
+    let dir = proposal_dir(home, "coder");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join(format!("{id}.yaml")),
+        serde_yaml_ng::to_string(&p).unwrap(),
+    )
+    .unwrap();
+
+    assert!(
+        find(home, None).is_empty(),
+        "an invalid fleet name is never listed"
+    );
+    assert!(cmd_accept(home, "coder", &id, true).is_err());
+    assert_eq!(
+        std::fs::read_to_string(outside.join("fleet.yaml")).unwrap(),
+        CURRENT
+    );
+    assert!(!outside.join(FLEET_HISTORY_DIR).exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn accept_never_writes_through_a_planted_temp_file() {
+    let (tmp, id) = setup(CURRENT, PROPOSED);
+    let home = tmp.path();
+    let victim = home.join("victim.txt");
+    std::fs::write(&victim, "keep").unwrap();
+    let planted = store::fleet_path(home, "council").with_extension("yaml.tmp");
+    std::os::unix::fs::symlink(&victim, &planted).unwrap();
+    cmd_accept(home, "coder", &id, false).unwrap();
+    assert_eq!(on_disk(home), PROPOSED);
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
+}
+
+#[test]
+fn a_second_accept_is_refused_while_one_is_running() {
+    let (tmp, id) = setup(CURRENT, PROPOSED);
+    let home = tmp.path();
+    let held = hold_accept_lock(home, "council").unwrap();
+    let err = cmd_accept(home, "coder", &id, false)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("another command is changing fleet"), "{err}");
+    assert_eq!(on_disk(home), CURRENT);
+    assert!(history(home).is_empty());
+    drop(held);
+    cmd_accept(home, "coder", &id, false).unwrap();
+    assert_eq!(on_disk(home), PROPOSED);
+}
+
+/// A staged action for [`BEFORE_SWAP`].
+type SwapHook = Box<dyn FnOnce(&Path)>;
+
+thread_local! {
+    /// Set by a test to make [`remove_accepted`] fail.
+    pub(super) static FAIL_CLEANUP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Run once by [`apply`] just before its final re-read of `fleet.yaml`.
+    pub(super) static BEFORE_SWAP: std::cell::RefCell<Option<SwapHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[test]
+fn a_proposal_that_cannot_be_cleaned_up_still_reports_the_accept() {
+    let (tmp, id) = setup(CURRENT, PROPOSED);
+    let home = tmp.path();
+    FAIL_CLEANUP.with(|c| c.set(true));
+    let res = cmd_accept(home, "coder", &id, false);
+    FAIL_CLEANUP.with(|c| c.set(false));
+    res.unwrap();
+    assert_eq!(on_disk(home), PROPOSED);
+    let kept = history(home);
+    assert_eq!(kept.len(), 1);
+    assert_eq!(std::fs::read_to_string(&kept[0]).unwrap(), CURRENT);
+    assert!(
+        proposal_dir(home, "coder")
+            .join(format!("{id}.yaml"))
+            .is_file(),
+        "the cleanup really failed, so the proposal is still there to decline"
+    );
+}
+
+// ── Re-review of PR #3009 ──
+
+/// A writer outside the fleet lock (a hand edit) lands after the hash check
+/// and before the swap: the accept must not replace it.
+#[test]
+fn an_edit_that_lands_mid_accept_is_never_overwritten() {
+    let (tmp, id) = setup(CURRENT, PROPOSED);
+    let home = tmp.path();
+    const HAND_EDIT: &str = "name: council\nchannel_id: fleet-council\nmembers: [a, b, c]\n";
+    BEFORE_SWAP.with(|h| {
+        *h.borrow_mut() = Some(Box::new(|p: &Path| std::fs::write(p, HAND_EDIT).unwrap()));
+    });
+    let err = cmd_accept(home, "coder", &id, false)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("changed while this accept was running"),
+        "{err}"
+    );
+    assert_eq!(on_disk(home), HAND_EDIT);
+    assert!(
+        history(home).is_empty(),
+        "nothing replaced, nothing backed up"
+    );
+    assert!(
+        proposal_dir(home, "coder")
+            .join(format!("{id}.yaml"))
+            .is_file()
+    );
+}
+
+/// `mur fleet` edits take the same lock, so an accept never interleaves with
+/// one: while an edit holds it, accept is refused and the edit is kept.
+#[test]
+fn accept_and_fleet_edits_share_one_lock() {
+    let (tmp, id) = setup(CURRENT, PROPOSED);
+    let home = tmp.path();
+    let held = store::lock_fleet(home, "council", store::LockWait::Try).unwrap();
+    let err = cmd_accept(home, "coder", &id, false)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("another command is changing fleet"), "{err}");
+    assert_eq!(on_disk(home), CURRENT);
+    drop(held);
+
+    let accept_lock = hold_accept_lock(home, "council").unwrap();
+    assert!(
+        store::lock_fleet(home, "council", store::LockWait::Try)
+            .unwrap_err()
+            .is::<store::LockBusy>(),
+        "an edit sees the accept's hold"
+    );
+    drop(accept_lock);
+}
+
+/// Only contention reads as "busy"; a lock that cannot be taken at all says
+/// why and where, so the user does not retry it forever.
+#[cfg(unix)]
+#[test]
+fn a_lock_that_cannot_be_opened_is_not_reported_as_busy() {
+    let (tmp, id) = setup(CURRENT, PROPOSED);
+    let home = tmp.path();
+    // A directory where the lock file goes: opening it fails for every user,
+    // root included.
+    std::fs::create_dir(store::fleet_dir(home, "council").join(store::FLEET_LOCK_FILE)).unwrap();
+    let err = format!("{:#}", cmd_accept(home, "coder", &id, false).unwrap_err());
+    assert!(!err.contains("another command"), "{err}");
+    assert!(err.contains(store::FLEET_LOCK_FILE), "{err}");
+    assert_eq!(on_disk(home), CURRENT);
+}
