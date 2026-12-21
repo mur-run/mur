@@ -32,9 +32,11 @@
 //!     `ECHILD` leaves the claim in place and is retried, because the child's
 //!     state is unconfirmed. There is no other reap path in this module.
 //! - **A dropped `Waiter`** (abort, runtime shutdown, a task dropped before
-//!   its first poll) releases the claim in `Drop`, before the `Child` field
-//!   is dropped and tokio can kill and reap it. A child still not reaped
-//!   keeps its number, so that release is safe even while it lives on.
+//!   its first poll) first `SIGKILL`s the child's whole group while the
+//!   claim still guards it (`kill_on_drop` reaches only the leader, and no
+//!   one else can signal the group once the claim is gone), then releases
+//!   the claim, then drops the `Child`. A child still not reaped keeps its
+//!   number, so the signal cannot reach a stranger.
 //!
 //! The ownership is end to end: [`super::spawn`] and [`super::spawn_argv`]
 //! build the `Waiter` and return it, and `run` (or
@@ -244,6 +246,16 @@ impl Waiter {
 
 impl Drop for Waiter {
     fn drop(&mut self) {
+        // A child dropped before its exit was handled (abort, shutdown, a
+        // task never polled) is only killed by `kill_on_drop`, and that
+        // reaches the leader alone. Once the claim is gone `ShellState`'s
+        // backstop can no longer reach the group either, so kill it here,
+        // while the claim is still live. `id()` is `None` once tokio reaped
+        // the child, and a reaped number is never signalled.
+        #[cfg(unix)]
+        if !self.released && self.child.id().is_some() {
+            super::run::signal_group(self.claim, super::run::SIGKILL_NUM);
+        }
         // Before the `Child` field drops: tokio may kill and reap it then.
         self.release();
     }

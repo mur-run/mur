@@ -423,3 +423,75 @@ async fn an_aborted_waiter_releases_before_the_child_is_dropped() {
     );
     assert_eq!(owned::while_owned(claim, |_| ()), None);
 }
+
+/// A `Waiter` dropped while its child still runs kills the whole group, not
+/// only the leader `kill_on_drop` reaches: once the claim is gone nothing
+/// else (`ShellState`'s backstop included) may signal that group, so a
+/// grandchild would otherwise outlive it.
+#[tokio::test]
+async fn a_dropped_waiter_kills_the_whole_group() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let mut waiter = spawn("sleep 30 & echo $!; wait", None)
+        .await
+        .expect("spawn");
+    let claim = waiter.claim();
+    let mut lines = BufReader::new(waiter.take_stdout().expect("piped")).lines();
+    let grandchild: u32 = tokio::time::timeout(LIMIT, lines.next_line())
+        .await
+        .expect("pid line")
+        .expect("read")
+        .expect("a line")
+        .trim()
+        .parse()
+        .expect("a pid");
+    assert!(alive(grandchild));
+
+    // Parked in the observation, then aborted: the path a shutdown takes.
+    let (parked_tx, parked_rx) = oneshot::channel::<()>();
+    let mut parked_tx = Some(parked_tx);
+    let task = tokio::spawn(async move {
+        let park = move |_: u32| {
+            let parked = parked_tx.take();
+            async move {
+                if let Some(tx) = parked {
+                    let _ = tx.send(());
+                }
+                std::future::pending::<std::io::Result<()>>().await
+            }
+        };
+        waiter.wait_with(park, FAST, |_| ()).await
+    });
+    tokio::time::timeout(LIMIT, parked_rx)
+        .await
+        .expect("parked")
+        .expect("sent");
+    task.abort();
+    let _ = task.await;
+
+    assert!(!owned::owns(claim), "the dropped waiter kept its claim");
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while std::time::Instant::now() < deadline && alive(grandchild) {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        !alive(grandchild),
+        "grandchild {grandchild} outlived the dropped waiter"
+    );
+}
+
+/// The normal path is untouched: a waiter whose exit was handled releases
+/// first and so sends no signal on drop — a group it no longer owns is never
+/// signalled.
+#[tokio::test]
+async fn a_finished_waiter_signals_nothing_on_drop() {
+    let waiter = spawn("exit 0", None).await.expect("spawn");
+    let claim = waiter.claim();
+    let status = tokio::time::timeout(LIMIT, waiter.wait())
+        .await
+        .expect("exits")
+        .expect("wait");
+    assert!(status.success());
+    assert!(!owned::owns(claim));
+    assert_eq!(owned::while_owned(claim, |_| ()), None);
+}
