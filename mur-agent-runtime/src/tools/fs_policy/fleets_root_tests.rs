@@ -45,6 +45,19 @@ fn a_member_without_an_explicit_grant_reads_a_fleet_asset() {
     let yaml = asset.parent().unwrap().with_file_name("fleet.yaml");
     assert_eq!(decide_read(&fs, &yaml, &chain), Ok(()), "fleet.yaml");
     assert!(can_read(&fs, &asset, &chain), "the ask pre-send check");
+    assert!(can_read(&fs, &yaml, &chain), "the ask pre-send check: yaml");
+}
+
+#[test]
+fn can_read_refuses_what_the_fleets_root_does_not_cover() {
+    let (_t, root, _) = mur_home_with_fleet_asset();
+    let home = root.join("agents/me");
+    let outside = root.join("private/secret");
+    std::fs::create_dir_all(outside.parent().unwrap()).unwrap();
+    std::fs::write(&outside, "x").unwrap();
+    let fs = for_file_tools(FilesystemEntitlement::default(), &home);
+
+    assert!(!can_read(&fs, &outside, &chain_for(&home)));
 }
 
 #[test]
@@ -145,4 +158,70 @@ fn a_symlink_into_a_fleet_does_not_launder_a_write() {
     let through = std::fs::canonicalize(link.join("README.md")).unwrap();
     assert_eq!(through, asset);
     assert!(check_write_entitlement(TEST_AGENT, &fs, &through, &chain_for(&home)).is_err());
+}
+
+/// The read-direction escapes go through the production caller, which is what
+/// canonicalizes before the gate: a link or `..` that starts under `fleets/`
+/// but lands elsewhere is judged by where it lands.
+mod read_escapes {
+    use super::*;
+    use crate::tools::ToolExecutor;
+
+    fn tool_for(home: &Path) -> crate::tools::read_file::ReadFileTool {
+        crate::tools::read_file::ReadFileTool::new(
+            SessionCwd::new(home.to_path_buf()),
+            for_file_tools(FilesystemEntitlement::default(), home),
+            chain_for(home),
+        )
+    }
+
+    fn secret_outside_fleets(root: &Path) -> PathBuf {
+        let secret = root.join("private/secret");
+        std::fs::create_dir_all(secret.parent().unwrap()).unwrap();
+        std::fs::write(&secret, "TOP-SECRET").unwrap();
+        secret
+    }
+
+    #[tokio::test]
+    async fn the_gate_is_open_for_a_real_fleet_asset_through_read_file() {
+        let (_t, root, asset) = mur_home_with_fleet_asset();
+        let tool = tool_for(&root.join("agents/me"));
+        let out = tool
+            .execute(serde_json::json!({"path": asset.to_string_lossy()}))
+            .await;
+        assert!(out.is_ok(), "{out:?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_symlink_under_fleets_to_a_private_file_is_refused() {
+        let (_t, root, asset) = mur_home_with_fleet_asset();
+        let secret = secret_outside_fleets(&root);
+        let link = asset.parent().unwrap().join("link");
+        std::os::unix::fs::symlink(&secret, &link).unwrap();
+        let tool = tool_for(&root.join("agents/me"));
+
+        let err = tool
+            .execute(serde_json::json!({"path": link.to_string_lossy()}))
+            .await
+            .expect_err("a link out of fleets/ must not read through");
+        assert!(format!("{err:?}").contains("not entitled"), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn dotdot_out_of_fleets_is_refused() {
+        let (_t, root, _) = mur_home_with_fleet_asset();
+        let secret = secret_outside_fleets(&root);
+        let sneaky = root
+            .join(mur_common::paths::FLEETS)
+            .join("acme/../../private/secret");
+        assert_eq!(std::fs::canonicalize(&sneaky).unwrap(), secret);
+        let tool = tool_for(&root.join("agents/me"));
+
+        let err = tool
+            .execute(serde_json::json!({"path": sneaky.to_string_lossy()}))
+            .await
+            .expect_err("`..` out of fleets/ must not read through");
+        assert!(format!("{err:?}").contains("not entitled"), "{err:?}");
+    }
 }
