@@ -20,6 +20,8 @@ use super::{control, progress, store};
 pub enum PauseMode {
     /// Let every turn in flight finish, then halt: nothing is discarded and
     /// nothing is repeated on resume. Takes as long as the slowest turn.
+    /// Only a run executing this version or later honors it: an older
+    /// executor reads any pause as a cancelling one (see the fleets guide).
     #[default]
     Graceful,
     /// Cancel the turns in flight with `tasks/cancel` and halt at once. They

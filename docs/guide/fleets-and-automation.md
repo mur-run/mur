@@ -84,7 +84,20 @@
   running loop as promptly as `stop`, but keeps it resumable: `mur fleet resume
   <name>` continues under the same run id, with the same spend, the same
   consumed deadline and the same claimed job, and work already paid for is not
-  redone. Paused time does not count against the deadline, and a resumed run
+  redone. By default `pause` lets every member turn in flight finish first,
+  so nothing is cancelled or repeated, and it takes effect only when the
+  slowest turn ends. `pause --now` cancels those turns instead: they re-run
+  from their start on resume, their tokens are lost, and what they already
+  did (file edits, commits, pushes, comments) is not rolled back and may be
+  done again. **Mixed versions:** the run reads the pause request, so the
+  graceful guarantee needs the *running* fleet to be on the same `mur` as the
+  `pause` (or later). A run started by an older `mur`, still running after
+  you upgrade the CLI or the Hub, cancels its turns on any pause, exactly as
+  `--now` does; let it finish, or `stop` and re-run it, before relying on a
+  graceful pause. Likewise, two pauses of one run written by a `mur` older
+  than 2.112.0 cannot be told apart, so resume may clear the later one along
+  with the earlier; have every `mur` that pauses the fleet on 2.112.0 or
+  later. Paused time does not count against the deadline, and a resumed run
   never gets wider limits than it had: its original limits come from the
   signed `run_paused` events on the fleet's channel (the tightest of them),
   not from the checkpoint the run itself wrote. With no signed pause to vouch
