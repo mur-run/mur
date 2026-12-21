@@ -22,6 +22,14 @@ const STOP_BOUND: std::time::Duration = std::time::Duration::from_secs(60);
 /// signal to be polled. Ordering on observed polls, not on a timer.
 const POLL_CEILING: std::time::Duration = std::time::Duration::from_secs(15);
 
+/// Independent deadline on the `run_guarded` await. The worker's fallback
+/// stop can be written without the executor ever observing it, and then no
+/// assertion after the await could fire: this turns that hang into a
+/// failure. Long enough for a stop issued at `POLL_CEILING` to still finish
+/// within `STOP_BOUND`.
+const RUN_DEADLINE: std::time::Duration =
+    std::time::Duration::from_secs(POLL_CEILING.as_secs() + STOP_BOUND.as_secs());
+
 /// How the fake member answers the `tasks/cancel` the stop sends.
 #[derive(Debug, Clone, Copy)]
 enum OnCancel {
@@ -106,8 +114,10 @@ async fn stop_during_pause(now: bool, on_cancel: OnCancel) {
     let only = jobs::enqueue_job(&home, "dev", "only", "cli").unwrap();
 
     let started = std::time::Instant::now();
-    let (stop, _, _) = run_guarded(&home, "dev", None, None, None, Some(RUN.into()), None, None)
+    let run = run_guarded(&home, "dev", None, None, None, Some(RUN.into()), None, None);
+    let (stop, _, _) = tokio::time::timeout(RUN_DEADLINE, run)
         .await
+        .unwrap_or_else(|_| panic!("{case}: the run did not end within {RUN_DEADLINE:?}"))
         .unwrap_or_else(|e| panic!("{case}: {e:#}"));
     let took = started.elapsed();
 
