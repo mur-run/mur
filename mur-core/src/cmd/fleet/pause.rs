@@ -7,7 +7,7 @@
 //! checkpoint on disk.
 
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
@@ -175,7 +175,7 @@ type Persist<'a> =
 /// it recorded. Each writer gets its own uniquely named temp file in the fleet
 /// dir, so two concurrent `pause` calls cannot interleave their bytes or race
 /// each other's rename (#2828).
-fn write_pause_sentinel(
+pub(crate) fn write_pause_sentinel(
     mur_home: &Path,
     name: &str,
     run_id: &str,
@@ -194,8 +194,7 @@ fn write_pause_sentinel_with(
     persist: &mut Persist<'_>,
 ) -> Result<control::PauseRequest> {
     let (tmp, request) = stage_pause_sentinel(mur_home, name, run_id, mode)?;
-    commit_pause_sentinel(mur_home, name, tmp, persist)?;
-    Ok(request)
+    commit_pause_sentinel(mur_home, name, tmp, request, persist)
 }
 
 /// Build the sentinel body in this writer's own temp file in the fleet dir,
@@ -213,37 +212,65 @@ fn stage_pause_sentinel(
         .ok_or_else(|| anyhow::anyhow!("pause sentinel has no parent dir"))?;
     let request_id = uuid::Uuid::new_v4().to_string();
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-    let now = mode == PauseMode::Now;
-    write!(
-        tmp,
-        "run_id: {run_id}\nrequest_id: {request_id}\nrequested_at: {}\n",
-        chrono::Utc::now().to_rfc3339()
-    )?;
-    if now {
-        writeln!(tmp, "mode: {}", control::PAUSE_NOW_MODE)?;
-    }
-    tmp.as_file().sync_all()?;
     let request = control::PauseRequest {
         run_id: run_id.to_string(),
         request_id: Some(request_id),
-        now,
+        now: mode == PauseMode::Now,
     };
+    write_sentinel_body(&mut tmp, &request)?;
     Ok((tmp, request))
+}
+
+/// Write `request` as the sentinel body into `tmp`, replacing whatever it held.
+fn write_sentinel_body(
+    tmp: &mut tempfile::NamedTempFile,
+    request: &control::PauseRequest,
+) -> std::io::Result<()> {
+    use std::io::Seek;
+    let file = tmp.as_file_mut();
+    file.set_len(0)?;
+    file.rewind()?;
+    write!(
+        file,
+        "run_id: {}\nrequest_id: {}\nrequested_at: {}\n",
+        request.run_id,
+        request.request_id.as_deref().unwrap_or_default(),
+        chrono::Utc::now().to_rfc3339()
+    )?;
+    if request.now {
+        writeln!(file, "mode: {}", control::PAUSE_NOW_MODE)?;
+    }
+    file.sync_all()
 }
 
 /// Move a staged temp file over the sentinel under
 /// [`control::sentinel_lock`], which orders it against every check-then-remove
-/// of the sentinel.
+/// of the sentinel. Returns the request the sentinel now holds.
+///
+/// The mode that takes effect is decided here, under the lock: a graceful
+/// request for a run whose sentinel already asks `--now` keeps `--now`. A
+/// `--now` request only stays pending until the executor polls it, so a plain
+/// `pause` landing in that window must not quietly turn it back into a wait
+/// (#2948 review). Only resume, stop or cleanup — which remove the sentinel —
+/// end it.
 fn commit_pause_sentinel(
     mur_home: &Path,
     name: &str,
-    tmp: tempfile::NamedTempFile,
+    mut tmp: tempfile::NamedTempFile,
+    mut request: control::PauseRequest,
     persist: &mut Persist<'_>,
-) -> Result<PathBuf> {
+) -> Result<control::PauseRequest> {
     let sentinel = control::paused_path(mur_home, name);
     let _lock = control::sentinel_lock(mur_home, name)?;
+    if !request.now
+        && control::pause_request(mur_home, name)
+            .is_some_and(|held| held.run_id == request.run_id && held.now)
+    {
+        request.now = true;
+        write_sentinel_body(&mut tmp, &request)?;
+    }
     persist_with_retry(tmp, &sentinel, cfg!(windows), PERSIST_RETRY_BUDGET, persist)?;
-    Ok(sentinel)
+    Ok(request)
 }
 
 /// Wall-clock budget for retrying a contended sentinel replace on Windows.
@@ -299,6 +326,9 @@ fn request_pause(
 ) -> Result<String> {
     checkpoint::clear_pause_refusal(mur_home, name, run_id);
     let request = write_pause_sentinel(mur_home, name, run_id, mode)?;
+    // A pending `--now` for this run wins over a graceful ask (see
+    // `commit_pause_sentinel`); report and wait on what actually took effect.
+    let mode = if request.now { PauseMode::Now } else { mode };
     progress(&match mode {
         PauseMode::Now => format!(
             "Pausing fleet '{name}' (run {run_id}) now: member turns in flight are cancelled and re-run on resume…"

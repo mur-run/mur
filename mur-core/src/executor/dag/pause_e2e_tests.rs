@@ -9,7 +9,8 @@
 //! Gated behind `MUR_TEST_SOCKETS=1` like the other socket tests.
 
 use super::stop_gaps_tests::{
-    Gate, canceled_task, delegate, ended_with_usage, fake_member, ok, rpc_err, sockets_enabled,
+    Gate, assert_members_ok, canceled_task, delegate, ended_with_usage, fake_member, ok, rpc_err,
+    sockets_enabled,
 };
 use super::*;
 use crate::cmd::fleet::control::{
@@ -59,13 +60,22 @@ fn stop(home: &Path) {
 
 /// Block until the run's halt signal has been polled `n` more times, so the
 /// in-flight watch has certainly seen whatever was written before the call.
+/// Panics if that does not happen within [`CEILING`]: the test's ordering
+/// did not hold, so it must not go on as if it had.
 fn wait_polls(home: &Path, n: usize) {
     let target = poll_count::get(home) + n;
     let deadline = std::time::Instant::now() + CEILING;
-    while poll_count::get(home) < target && std::time::Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(20));
+    while poll_count::get(home) < target {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the halt signal was not polled {n} more times within {CEILING:?}"
+        );
+        std::thread::sleep(POLL_WAIT_STEP);
     }
 }
+
+/// How often [`wait_polls`] re-reads the poll counter.
+const POLL_WAIT_STEP: Duration = Duration::from_millis(20);
 
 fn completed(req: &serde_json::Value, text: &str) -> Option<serde_json::Value> {
     ok(
@@ -182,6 +192,7 @@ async fn run(home: &Path, channel: &str, steps: Vec<ProcedureStep>) -> Ran {
     )
     .await
     .unwrap();
+    assert_members_ok(home);
     let state = crate::run_status::store::load(home, RUN)
         .ok()
         .flatten()

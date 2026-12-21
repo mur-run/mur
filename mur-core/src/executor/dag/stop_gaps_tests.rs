@@ -35,11 +35,47 @@ impl Gate {
         *lock.lock().unwrap() = true;
         cv.notify_all();
     }
+    /// Wait for the gate to open. Panics if it does not within
+    /// [`TURN_CEILING`]: the ordering the test relies on never happened, so
+    /// it must fail rather than carry on down a path its name does not claim.
+    /// Inside a fake member the panic is recorded by [`fake_member`] and
+    /// surfaced by [`assert_members_ok`].
     pub(super) fn wait(&self) {
         let (lock, cv) = &*self.0;
         let g = lock.lock().unwrap();
-        let _ = cv.wait_timeout_while(g, TURN_CEILING, |o| !*o).unwrap();
+        let (_g, timed_out) = cv.wait_timeout_while(g, TURN_CEILING, |o| !*o).unwrap();
+        assert!(
+            !timed_out.timed_out(),
+            "gate never opened within {TURN_CEILING:?}"
+        );
     }
+}
+
+/// Failures (panics) inside fake member handlers, keyed by the test's home.
+/// A handler runs on its own thread, so a panic there would only drop the
+/// connection and the test could still pass on whatever the executor made
+/// of that; recording it lets the test fail on it instead.
+static MEMBER_FAILURES: std::sync::LazyLock<
+    Mutex<std::collections::HashMap<std::path::PathBuf, Vec<String>>>,
+> = std::sync::LazyLock::new(Default::default);
+
+fn record_member_failure(home: &Path, what: String) {
+    MEMBER_FAILURES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(home.to_path_buf())
+        .or_default()
+        .push(what);
+}
+
+/// Fail the test if any fake member under `home` panicked.
+pub(super) fn assert_members_ok(home: &Path) {
+    let failures = MEMBER_FAILURES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(home)
+        .unwrap_or_default();
+    assert!(failures.is_empty(), "a fake member failed: {failures:?}");
 }
 
 pub(super) fn ok(req: &serde_json::Value, result: serde_json::Value) -> Option<serde_json::Value> {
@@ -92,10 +128,11 @@ where
     )
     .unwrap();
     let handler = Arc::new(handler);
+    let home = home.to_path_buf();
     std::thread::spawn(move || {
         for conn in listener.incoming() {
             let Ok(conn) = conn else { break };
-            let handler = handler.clone();
+            let (handler, home) = (handler.clone(), home.clone());
             std::thread::spawn(move || {
                 let mut w = conn.try_clone().unwrap();
                 let mut line = String::new();
@@ -104,8 +141,22 @@ where
                 }
                 let req: serde_json::Value = serde_json::from_str(&line).unwrap();
                 let method = req["method"].as_str().unwrap_or("").to_string();
-                if let Some(reply) = handler(&method, &req) {
-                    let _ = writeln!(w, "{reply}");
+                let handled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    handler(&method, &req)
+                }));
+                match handled {
+                    Ok(Some(reply)) => {
+                        let _ = writeln!(w, "{reply}");
+                    }
+                    Ok(None) => {}
+                    Err(panic) => {
+                        let why = panic
+                            .downcast_ref::<String>()
+                            .cloned()
+                            .or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()))
+                            .unwrap_or_else(|| "non-string panic".into());
+                        record_member_failure(&home, format!("{method}: {why}"));
+                    }
                 }
             });
         }
@@ -147,6 +198,7 @@ async fn run_stoppable(
     )
     .await
     .unwrap();
+    assert_members_ok(home);
     let events = events.lock().unwrap().clone();
     (out.status, events)
 }

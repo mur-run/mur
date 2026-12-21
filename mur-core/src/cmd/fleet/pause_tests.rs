@@ -267,11 +267,66 @@ fn a_later_graceful_pause_cannot_downgrade_a_now_already_seen() {
     );
     write_pause_sentinel(h, "dev", "r1", PauseMode::Now).unwrap();
     assert_eq!(sig(), Some(HaltReason::PauseNow));
-    // The sentinel itself is rewritten graceful...
-    write_pause_sentinel(h, "dev", "r1", PauseMode::Graceful).unwrap();
-    assert!(!control::pause_request(h, "dev").unwrap().now);
-    // ...but the turns were already cancelled, so the run keeps the cancelling pause.
+    let later = write_pause_sentinel(h, "dev", "r1", PauseMode::Graceful).unwrap();
+    assert!(
+        later.now,
+        "the later request reports the --now that took effect"
+    );
+    assert!(control::pause_request(h, "dev").unwrap().now);
     assert_eq!(sig(), Some(HaltReason::PauseNow));
+}
+
+#[test]
+fn a_graceful_pause_before_the_first_poll_cannot_downgrade_a_pending_now() {
+    // #2948 review: both writes land before the executor ever polls, so the
+    // signal's own latch cannot save `--now`; the sentinel writer must.
+    use crate::executor::dag::HaltReason;
+    let home = tempfile::TempDir::new().unwrap();
+    let h = home.path();
+    save_dev(h);
+    write_pause_sentinel(h, "dev", "r1", PauseMode::Now).unwrap();
+    let later = write_pause_sentinel(h, "dev", "r1", PauseMode::Graceful).unwrap();
+    assert!(later.now);
+    let held = control::pause_request(h, "dev").unwrap();
+    assert!(held.now, "the sentinel still asks --now");
+    assert_eq!(
+        held.request_id, later.request_id,
+        "the later request owns cleanup"
+    );
+    let (sig, _) = control::halt_signal(
+        h,
+        "dev",
+        control::HaltScope {
+            run_id: "r1",
+            job_id: None,
+            pausable: true,
+            inner: None,
+        },
+    );
+    assert_eq!(sig(), Some(HaltReason::PauseNow));
+}
+
+#[test]
+fn a_pending_now_for_another_run_does_not_upgrade_a_graceful_pause() {
+    let home = tempfile::TempDir::new().unwrap();
+    let h = home.path();
+    save_dev(h);
+    write_pause_sentinel(h, "dev", "stale", PauseMode::Now).unwrap();
+    let mine = write_pause_sentinel(h, "dev", "r1", PauseMode::Graceful).unwrap();
+    assert!(!mine.now);
+    assert!(!control::pause_request(h, "dev").unwrap().now);
+}
+
+#[test]
+fn a_now_after_resume_starts_fresh() {
+    // Removing the sentinel (resume, stop, cleanup) ends the pending --now.
+    let home = tempfile::TempDir::new().unwrap();
+    let h = home.path();
+    save_dev(h);
+    let first = write_pause_sentinel(h, "dev", "r1", PauseMode::Now).unwrap();
+    assert!(control::remove_pause_if_unchanged(h, "dev", &first));
+    let next = write_pause_sentinel(h, "dev", "r1", PauseMode::Graceful).unwrap();
+    assert!(!next.now);
 }
 
 #[test]

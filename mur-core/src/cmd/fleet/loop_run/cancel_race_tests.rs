@@ -392,27 +392,36 @@ async fn a_cancel_after_a_graceful_pause_was_seen_still_cancels_the_job() {
         return;
     }
     let _env = quiet_env();
+    let ordered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ordered_for_member = ordered.clone();
     let (_tmp, home, _turns) = fixture_with(
-        |n, home| {
+        move |n, home| {
             if n == 0 {
                 // No `mode:` line: a graceful pause, written once the turn is
                 // in flight. The cancel is ordered on an observed poll, not a
-                // sleep: two polls after the pause landed means at least one
-                // saw the pause on its own, before any cancel existed.
+                // sleep. The baseline is read only AFTER the pause landed, so
+                // every counted poll started after it; two of them (one may
+                // have been mid-read during the write) means at least one saw
+                // the pause on its own, before any cancel existed.
                 let home = home.to_path_buf();
-                let before = control::poll_count::get(&home);
                 std::fs::write(
                     control::paused_path(&home, "dev"),
                     format!("run_id: {RUN}\nrequested_at: t\n"),
                 )
                 .unwrap();
+                let before = control::poll_count::get(&home);
+                let ordered = ordered_for_member.clone();
                 std::thread::spawn(move || {
                     let give_up = std::time::Instant::now() + std::time::Duration::from_secs(15);
-                    while control::poll_count::get(&home) < before + 2
-                        && std::time::Instant::now() < give_up
-                    {
+                    while control::poll_count::get(&home) < before + 2 {
+                        if std::time::Instant::now() >= give_up {
+                            // Leave the job uncancelled: the test then fails on
+                            // `ordered` instead of passing down another path.
+                            return;
+                        }
                         std::thread::sleep(std::time::Duration::from_millis(20));
                     }
+                    ordered.store(true, std::sync::atomic::Ordering::SeqCst);
                     cancel_running(&home);
                 });
             }
@@ -426,6 +435,10 @@ async fn a_cancel_after_a_graceful_pause_was_seen_still_cancels_the_job() {
     let only = jobs::enqueue_job(&home, "dev", "only", "cli").unwrap();
 
     let (stop, iterations, _) = run(&home, 3).await;
+    assert!(
+        ordered.load(std::sync::atomic::Ordering::SeqCst),
+        "the cancel must follow two polls that saw the graceful pause"
+    );
     assert_eq!(iterations, 1);
     // The pause sentinel is still there, so the run pauses between iterations.
     assert_eq!(stop, LoopStop::Paused);

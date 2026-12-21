@@ -63,9 +63,13 @@ struct Member {
     parallel: bool,
     /// This turn (0-based) stays open until `tasks/cancel` arrives.
     hold_turn: Option<usize>,
-    /// Runs when `tasks/cancel` arrives, before the member acks it: the
-    /// moment just after the executor decided its halt reason.
+    /// Runs when `tasks/cancel` arrives, before the member answers it (with
+    /// an ack, a refusal, or nothing): the moment just after the executor
+    /// decided its halt reason.
     on_cancel: Option<fn(&Path)>,
+    /// Never answer `tasks/cancel` (drop the connection) and keep the held
+    /// turn open: a member that ignores the cancel outright.
+    ignore_cancel: bool,
 }
 
 /// As [`fixture`], with the member shaped by `member`.
@@ -152,6 +156,7 @@ fn fixture_with(
         turn0_tokens,
         hold_turn,
         on_cancel,
+        ignore_cancel,
         ..
     } = member;
     let cancel_seen = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
@@ -173,7 +178,16 @@ fn fixture_with(
                 }
                 let req: serde_json::Value = serde_json::from_str(&line).unwrap();
                 let (lock, cv) = &*cancel_seen;
-                let reply = match req["method"].as_str().unwrap_or("") {
+                let method = req["method"].as_str().unwrap_or("");
+                if method == "tasks/cancel" {
+                    if let Some(f) = on_cancel {
+                        f(&member_home);
+                    }
+                    if ignore_cancel {
+                        return;
+                    }
+                }
+                let reply = match method {
                     "tasks/cancel" if refuse_cancel => {
                         *lock.lock().unwrap() = true;
                         cv.notify_all();
@@ -185,9 +199,6 @@ fn fixture_with(
                     "tasks/get" if refuse_cancel => serde_json::json!({"jsonrpc":"2.0",
                         "id":req["id"],"error":{"code":-32000,"message":"task not found"}}),
                     "tasks/cancel" => {
-                        if let Some(f) = on_cancel {
-                            f(&member_home);
-                        }
                         *lock.lock().unwrap() = true;
                         cv.notify_all();
                         completed(&req, "cancelled")
@@ -211,12 +222,27 @@ fn fixture_with(
                                 None,
                             )
                             .unwrap();
-                        on_turn(n, &member_home);
+                        let turn = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            on_turn(n, &member_home)
+                        }));
+                        if turn.is_err() {
+                            record_member_failure(
+                                &member_home,
+                                format!("turn {n}: on_turn panicked"),
+                            );
+                        }
                         if (refuse_cancel && n == 0) || hold_turn == Some(n) {
                             let g = lock.lock().unwrap();
-                            let _ = cv
-                                .wait_timeout_while(g, std::time::Duration::from_secs(20), |c| !*c)
-                                .unwrap();
+                            let (_g, waited) =
+                                cv.wait_timeout_while(g, HOLD_CEILING, |c| !*c).unwrap();
+                            // A member that ignores the cancel is expected to
+                            // sit out the whole hold; any other must see one.
+                            if waited.timed_out() && !ignore_cancel {
+                                record_member_failure(
+                                    &member_home,
+                                    format!("turn {n}: no tasks/cancel within {HOLD_CEILING:?}"),
+                                );
+                            }
                         }
                         let mut reply = completed(&req, &text);
                         if n == 0 && turn0_tokens > 0 {
@@ -236,6 +262,37 @@ fn fixture_with(
     (tmp, home, turns)
 }
 
+/// How long a held turn waits for `tasks/cancel` before giving up, so a
+/// broken test fails instead of hanging CI.
+const HOLD_CEILING: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Failures inside the fake member's threads, keyed by the test's home. A
+/// panic or a missed cancel there would otherwise only change what the
+/// member answers, and the test could pass down a path its name does not
+/// claim; [`assert_member_ok`] fails the test on them instead.
+static MEMBER_FAILURES: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<PathBuf, Vec<String>>>,
+> = std::sync::LazyLock::new(Default::default);
+
+fn record_member_failure(home: &Path, what: String) {
+    MEMBER_FAILURES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(home.to_path_buf())
+        .or_default()
+        .push(what);
+}
+
+/// Fail the test if the fake member under `home` recorded a failure.
+fn assert_member_ok(home: &Path) {
+    let failures = MEMBER_FAILURES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(home)
+        .unwrap_or_default();
+    assert!(failures.is_empty(), "the fake member failed: {failures:?}");
+}
+
 /// A `completed` task reply carrying `text`.
 fn completed(req: &serde_json::Value, text: &str) -> serde_json::Value {
     let task = serde_json::json!({
@@ -249,7 +306,7 @@ fn completed(req: &serde_json::Value, text: &str) -> serde_json::Value {
 fn run(home: &Path, max: u32) -> impl std::future::Future<Output = (LoopStop, u32, f64)> {
     let home = home.to_path_buf();
     async move {
-        run_guarded(
+        let out = run_guarded(
             &home,
             "dev",
             Some(max),
@@ -259,8 +316,9 @@ fn run(home: &Path, max: u32) -> impl std::future::Future<Output = (LoopStop, u3
             None,
             None,
         )
-        .await
-        .unwrap()
+        .await;
+        assert_member_ok(&home);
+        out.unwrap()
     }
 }
 
@@ -731,3 +789,7 @@ async fn a_resume_across_a_cancelled_iteration_is_unaffected() {
 /// The review's race cases, on this file's fixture.
 #[path = "cancel_race_tests.rs"]
 mod race;
+
+/// `mur fleet stop` during either pause mode, at the loop level (#2948 review).
+#[path = "stop_during_pause_tests.rs"]
+mod stop_during_pause;

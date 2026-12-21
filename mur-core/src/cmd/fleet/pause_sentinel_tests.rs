@@ -2,6 +2,7 @@
 //! of `pause_tests.rs` to keep it under the 800-line limit. Pure move.
 
 use super::*;
+use std::path::PathBuf;
 
 /// Names of leftover temp files in the fleet dir. A directory read error
 /// fails the test instead of silently shrinking the list.
@@ -114,7 +115,7 @@ fn two_writers_hold_distinct_temp_files_at_the_same_time() {
             let (meet, seen) = (&meet, &seen_together);
             s.spawn(move || {
                 let _seat = meet.seat();
-                let (tmp, _) =
+                let (tmp, req) =
                     stage_pause_sentinel(h, "dev", id, PauseMode::Graceful).expect("stage");
                 if !meet.wait(1) {
                     return;
@@ -123,7 +124,7 @@ fn two_writers_hold_distinct_temp_files_at_the_same_time() {
                 if !meet.wait(2) {
                     return;
                 }
-                commit_pause_sentinel(h, "dev", tmp, &mut |t, p| t.persist(p).map(|_| ()))
+                commit_pause_sentinel(h, "dev", tmp, req, &mut |t, p| t.persist(p).map(|_| ()))
                     .expect("write must not fail");
             });
         }
@@ -486,8 +487,8 @@ fn a_write_started_inside_cleanups_window_lands_after_it() {
                 let (tmp, request) =
                     stage_pause_sentinel(h, "dev", "r2", PauseMode::Graceful).unwrap();
                 staged_tx.send(()).unwrap();
-                commit_pause_sentinel(h, "dev", tmp, &mut |t, p| t.persist(p).map(|_| ())).unwrap();
-                request
+                commit_pause_sentinel(h, "dev", tmp, request, &mut |t, p| t.persist(p).map(|_| ()))
+                    .unwrap()
             }));
             staged_rx.recv().expect("the writer staged its temp file");
             assert!(
