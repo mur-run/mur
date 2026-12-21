@@ -68,8 +68,73 @@ fn record_member_failure(home: &Path, what: String) {
         .push(what);
 }
 
-/// Fail the test if any fake member under `home` panicked.
+/// Handler threads still running, by the test's home. A handler can outlive
+/// the run that called it (a stop abandons the turn while the handler is still
+/// parked in [`Gate::wait`]), so [`assert_members_ok`] waits for this to drain
+/// before it reads [`MEMBER_FAILURES`]; otherwise a late panic is recorded
+/// after the check and no test fails.
+type InFlightMap = (
+    Mutex<std::collections::HashMap<std::path::PathBuf, usize>>,
+    Condvar,
+);
+static HANDLERS_IN_FLIGHT: std::sync::LazyLock<InFlightMap> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Counts one running handler thread and decrements on drop, so it also does
+/// when the thread unwinds. Created on the accept thread before the handler
+/// thread is spawned, so a connection is never uncounted in between.
+struct InFlight(std::path::PathBuf);
+
+impl InFlight {
+    fn enter(home: &Path) -> Self {
+        let (lock, _) = &*HANDLERS_IN_FLIGHT;
+        *lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(home.to_path_buf())
+            .or_default() += 1;
+        Self(home.to_path_buf())
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        let (lock, cv) = &*HANDLERS_IN_FLIGHT;
+        let mut map = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = map.get_mut(&self.0) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                map.remove(&self.0);
+            }
+        }
+        cv.notify_all();
+    }
+}
+
+/// Slack on top of [`TURN_CEILING`] for a handler to unwind and record its
+/// panic once its own wait has timed out.
+const HANDLER_DRAIN_SLACK: Duration = Duration::from_secs(5);
+
+/// Block until every fake-member handler under `home` has finished, or fail.
+fn wait_for_handlers(home: &Path) {
+    let limit = TURN_CEILING + HANDLER_DRAIN_SLACK;
+    let (lock, cv) = &*HANDLERS_IN_FLIGHT;
+    let map = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let (map, _) = cv
+        .wait_timeout_while(map, limit, |m| m.contains_key(home))
+        .unwrap_or_else(|e| e.into_inner());
+    let still = map.get(home).copied().unwrap_or(0);
+    drop(map);
+    assert!(
+        still == 0,
+        "{still} fake-member handler(s) still running {limit:?} after the run ended"
+    );
+}
+
+/// Fail the test if any fake member under `home` panicked. Waits for the
+/// member's handlers to finish first, including ones the run abandoned.
 pub(super) fn assert_members_ok(home: &Path) {
+    wait_for_handlers(home);
     let failures = MEMBER_FAILURES
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -133,7 +198,10 @@ where
         for conn in listener.incoming() {
             let Ok(conn) = conn else { break };
             let (handler, home) = (handler.clone(), home.clone());
+            let in_flight = InFlight::enter(&home);
             std::thread::spawn(move || {
+                // Dropped when the thread ends, after any panic is recorded.
+                let _in_flight = in_flight;
                 let mut w = conn.try_clone().unwrap();
                 let mut line = String::new();
                 if BufReader::new(conn).read_line(&mut line).unwrap_or(0) == 0 {
