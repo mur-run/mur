@@ -138,11 +138,43 @@ mod tests {
             &["worktree", "add", "-q", wt.to_str().unwrap(), "-b", "w"],
         );
         assert_eq!(project_id(&wt), project_id(&main));
-        assert!(project_id(&wt).is_some());
+        let id = project_id(&wt).unwrap();
+        assert!(
+            id.contains("main"),
+            "id should derive from main checkout: {id}"
+        );
+        assert!(!id.contains("wt"), "id must not derive from worktree: {id}");
         // File location stays per-worktree.
         assert_eq!(
             fs::canonicalize(repo_root_of(&wt).unwrap()).unwrap(),
             fs::canonicalize(&wt).unwrap()
         );
+    }
+
+    /// If the main checkout's `.git` is gone, fall back to the worktree itself.
+    #[test]
+    fn worktree_falls_back_when_main_checkout_missing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let main = tmp.path().join("main");
+        fs::create_dir_all(&main).unwrap();
+        let git = |dir: &Path, args: &[&str]| {
+            assert!(std::process::Command::new("git")
+                .args(["-c", "user.email=t@t", "-c", "user.name=t"])
+                .args(args)
+                .current_dir(dir)
+                .status()
+                .unwrap()
+                .success());
+        };
+        git(&main, &["init", "-q"]);
+        git(&main, &["commit", "-q", "--allow-empty", "-m", "i"]);
+        let wt = tmp.path().join("wt");
+        git(
+            &main,
+            &["worktree", "add", "-q", wt.to_str().unwrap(), "-b", "w"],
+        );
+        fs::remove_dir_all(main.join(".git")).unwrap();
+        let id = project_id(&wt).unwrap();
+        assert!(id.contains("wt"), "should fall back to worktree: {id}");
     }
 }
