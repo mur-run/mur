@@ -118,6 +118,10 @@ pub enum SkillAction {
     Install {
         /// Skill name (registry), local manifest file, or directory containing skill.yaml / SKILL.md.
         source: String,
+        /// Allow a registry install to remove the `references/`, `scripts/`
+        /// and `assets/` dirs a previous local install left behind.
+        #[arg(long)]
+        yes: bool,
     },
     #[command(display_order = 25)]
     /// Publish a local skill to the default registry.
@@ -142,6 +146,9 @@ pub enum SkillAction {
     Update {
         /// Name of installed skill to update.
         name: String,
+        /// Allow the update to remove local asset dirs (see `install --yes`).
+        #[arg(long)]
+        yes: bool,
     },
     #[command(display_order = 8)]
     /// Upgrade all origin-stamped (registry-installed) skills to the latest

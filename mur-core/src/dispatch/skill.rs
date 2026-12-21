@@ -46,8 +46,8 @@ pub(super) async fn run_skill(action: crate::cli::SkillAction) -> Result<()> {
         } => cmd::skill_cmd::cmd_info(&name, full, metrics)?,
         crate::cli::SkillAction::Audit { name } => cmd::skill_cmd::cmd_audit(&name)?,
         crate::cli::SkillAction::Trust { name, level } => cmd::skill_cmd::cmd_trust(&name, &level)?,
-        crate::cli::SkillAction::Install { source } => {
-            cmd::skill_install::cmd_install_cli(&source)?
+        crate::cli::SkillAction::Install { source, yes } => {
+            cmd::skill_install::cmd_install_cli(&source, yes)?
         }
         crate::cli::SkillAction::Publish { path } => cmd::skill_publish::cmd_publish(&path)?,
         crate::cli::SkillAction::RegistryIndex { dir, check } => {
@@ -64,7 +64,9 @@ pub(super) async fn run_skill(action: crate::cli::SkillAction) -> Result<()> {
                 println!("✓ regenerated index.yaml ({} skills)", idx.skills.len());
             }
         }
-        crate::cli::SkillAction::Update { name } => cmd::skill_install::cmd_update_cli(&name)?,
+        crate::cli::SkillAction::Update { name, yes } => {
+            cmd::skill_install::cmd_update_cli(&name, yes)?
+        }
         crate::cli::SkillAction::Upgrade { check, json } => {
             cmd::skill_upgrade_cmd::cmd_upgrade_cli(check, json)?
         }

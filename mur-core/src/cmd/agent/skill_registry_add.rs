@@ -401,6 +401,16 @@ pub async fn cmd_skill_registry_add(
 
     gate(&consent, accept)?;
 
+    // The registry version ships no asset dirs, so installing it removes any
+    // a previous local `skill add` left behind: refuse unless `--yes` (#2991).
+    let (profile_path, _) = super::load_profile_for_edit(agent)?;
+    let dest_dir = profile_path
+        .parent()
+        .unwrap_or(std::path::Path::new(""))
+        .join("skills")
+        .join(&consent.name);
+    super::skill_assets::refuse_asset_loss(&consent.name, &dest_dir, accept)?;
+
     let path = skill_registry::skill_yaml_path(&dir, skill, &consent.version);
     super::skill::cmd_skill_add(agent, &path.to_string_lossy())?;
 

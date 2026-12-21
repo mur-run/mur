@@ -381,3 +381,53 @@ fn bare_file_name_means_current_dir() {
         PathBuf::from("/a/b")
     );
 }
+
+#[test]
+fn local_asset_dirs_lists_only_present_dirs() {
+    let tmp = tempdir().unwrap();
+    let dest = tmp.path().join("dest");
+    assert!(local_asset_dirs(&dest).unwrap().is_empty(), "absent dir");
+    fs::create_dir_all(dest.join("references")).unwrap();
+    fs::create_dir_all(dest.join("assets")).unwrap();
+    fs::write(dest.join("skill.yaml"), "x").unwrap();
+    assert_eq!(
+        local_asset_dirs(&dest).unwrap(),
+        vec!["references", "assets"]
+    );
+}
+
+#[test]
+fn refuse_asset_loss_names_the_dirs_and_the_flag() {
+    let tmp = tempdir().unwrap();
+    let dest = tmp.path().join("dest");
+    fs::create_dir_all(dest.join("scripts")).unwrap();
+
+    let err = refuse_asset_loss("t", &dest, false)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("scripts/"), "{err}");
+    assert!(err.contains("--yes"), "{err}");
+    refuse_asset_loss("t", &dest, true).unwrap();
+    refuse_asset_loss("t", &tmp.path().join("none"), false).unwrap();
+}
+
+#[test]
+fn manifest_only_install_removes_every_asset_dir() {
+    let tmp = tempdir().unwrap();
+    let yaml = full_bundle(&tmp.path().join("src"));
+    let dest = tmp.path().join("dest");
+    install(&yaml, &dest).unwrap();
+    fs::write(dest.join("skill.lock"), "keep").unwrap();
+
+    install_manifest_only(&dest, &manifest("v2")).unwrap();
+
+    for asset in BUNDLE_ASSET_DIRS {
+        assert!(!dest.join(asset).exists(), "{asset} survived");
+    }
+    assert!(live_manifest(&dest).contains("v2"));
+    assert!(
+        dest.join("skill.lock").is_file(),
+        "non-bundle files are untouched"
+    );
+    assert_no_scratch(&dest);
+}
