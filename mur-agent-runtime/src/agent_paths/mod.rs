@@ -61,6 +61,17 @@ pub fn skills_root(agent_home: &Path) -> Result<PathBuf, AgentPathError> {
     Ok(mur_common::skill::global_skills_root(mur_home))
 }
 
+/// `<mur_home>/fleets/` for the agent at `agent_home`: the fleet definitions
+/// (`fleet.yaml`, `assets/`). The runtime reads them on its own
+/// (`channel/delegate`), so the sandbox grants the whole tree read-only; the
+/// file-tool read gate takes the same root from here so `read_file` agrees
+/// with `bash` (#2995). Never a write grant from either gate: members, limits,
+/// HITL pre-approvals and the `.stopped` kill-switch live there. Same
+/// `<mur_home>` derivation as [`agent_scratch_dir`].
+pub fn fleets_root(agent_home: &Path) -> Result<PathBuf, AgentPathError> {
+    Ok(mur_home_of(agent_home)?.join(mur_common::paths::FLEETS))
+}
+
 /// `<mur_home>/shared/<agent>/` for the agent at `agent_home`: the only part
 /// of the shared area it may write. `None` for an agent without a usable
 /// identity — a home outside `<mur_home>/agents/<name>`, or a name that is
