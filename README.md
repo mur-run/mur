@@ -219,9 +219,10 @@ mur agent perm list-paths coach   # every path the sandbox will allow or deny, a
 
 Talk to it by voice, with speech (Kokoro 82M) and listening (whisper.cpp) both
 on your device, respecting Do Not Disturb and Focus. Pair an iPhone over your
-local network with `mur agent pair`. Reach it from Slack, Telegram or Jira, or
-let the starling sit on your screen as a desktop pet. The Hub UI speaks English,
-繁體中文 and 简体中文.
+local network with `mur agent pair`. Reach it from Slack, Telegram, Jira or a
+signed [webhook](docs/cookbook/c5-webhook.md) (its HMAC secret in the keychain,
+an env var or a file), or let the starling sit on your screen as a desktop pet.
+The Hub UI speaks English, 繁體中文 and 简体中文.
 
 → [Be everywhere you are](docs/guide/agents-and-sharing.md#-be-everywhere-you-are)
 

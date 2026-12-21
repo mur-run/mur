@@ -174,9 +174,33 @@ gated at two layers:
      for reading, and Landlock asks `ReadFile` for that open. Never granted
      either: an interpreter that is itself a denied `mur` CLI file. A literal that is also some
      other literal's interpreter still brings its own interpreter, so the
-     grants do not depend on allowlist order. An allowlisted
-     literal is trusted as it stands at seal time: whoever can rewrite
-     it already decides what it runs.
+     grants do not depend on allowlist order. A literal the agent can
+     rewrite — under an `fs_write` grant, as written or through an alias
+     that resolves there — keeps its own exec rule but names no
+     interpreter (#2921): otherwise rewriting its `PT_INTERP` would turn
+     any file the uid can open into a read grant at the next seal. A
+     kernel probe test pins this too. Because that check is by path, a
+     literal with more than one hard link (`st_nlink > 1`) also names no
+     interpreter when the agent's uid could rewrite it through another
+     name: its real, effective or saved uid owns the file (at any mode,
+     since it may `chmod` it), a group/other write bit applies to one of
+     its gids or supplementary groups (any of them puts the file in the
+     group class), the file has an extended ACL, or the process has any
+     capability in its permitted set. A
+     multi-name file it cannot write — root-owned system binaries such as
+     the Nix store, busybox or git's libexec — keeps its interpreter.
+     Anything that cannot be read refuses. The link count is read at the
+     seal: it shows no second name outlives the seal, not that the file
+     was never rewritten through one since removed — the same
+     "trusted as it stands when the agent seals" boundary every literal
+     has. A literal or interpreter whose
+     name the agent could redirect (it, or a symlink on its path, sits
+     under a write grant) binds only a file the agent can already read
+     through a directory grant; and an allowlisted literal inside a
+     read-protected path is dropped with a warning. Only read reach is
+     compared: in Strict, where read grants carry no `Execute`, such a
+     name can still make an already-readable file executable — a known
+     limit tracked in #2965.
    - **Windows**: the Job Object only caps memory and disables child
      breakaway; there is no exec-path allowlist enforcement at the OS
      layer — `spawn_allowed_paths` is enforced at the B0 hook layer only.

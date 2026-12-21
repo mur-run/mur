@@ -268,3 +268,42 @@ fn no_spelling_goes_below_its_pre_pr0_tier() {
         assert!(tier(cmd) >= *before, "lowered below {before:?}: {cmd}");
     }
 }
+
+/// #2942: a binding the rewrite cannot model (`for IFS in`, `read IFS`, a
+/// heredoc or here-string on the line) left `$c` unread, so these fell to
+/// `Write`. Each must reach the tier of the head it runs, like the
+/// `export IFS=:` rows above.
+#[test]
+fn an_ifs_steered_variable_head_reaches_its_heads_tier() {
+    let forms = [
+        "for IFS in :; do c={h}; $c {a}; done",
+        "read IFS <<< :; c={h}; $c {a}",
+        "read IFS <<EOF\n:\nEOF\nc={h}; $c {a}",
+        "IFS=: read x <<< y; c={h}; $c {a}",
+        "read IFS <<< :; c={h}; time -p $c {a}",
+        "read IFS <<< :; c={h}; nice -n 5 $c {a}",
+        "read IFS <<< :; c={h}; timeout 5s \"$c\" {a}",
+    ];
+    let heads = [
+        ("sudo", "ls", RiskTier::Privileged),
+        ("rm", "-rf /", RiskTier::Destructive),
+        ("curl", "http://x", RiskTier::NetworkEgress),
+    ];
+    for form in forms {
+        for (h, a, want) in heads {
+            let cmd = form.replace("{h}", h).replace("{a}", a);
+            assert_eq!(tier(&cmd), want, "{cmd}");
+        }
+    }
+}
+
+/// #2942 follow-up: a reference in `find`'s exec slot runs too.
+#[test]
+fn a_variable_in_finds_exec_slot_reaches_its_heads_tier() {
+    for cmd in [
+        "read IFS <<< :; c=rm; find . -exec $c -rf {} +",
+        "read IFS <<< :; c=rm; find . -execdir ${c} -rf {} \\;",
+    ] {
+        assert_eq!(tier(cmd), RiskTier::Destructive, "{cmd}");
+    }
+}

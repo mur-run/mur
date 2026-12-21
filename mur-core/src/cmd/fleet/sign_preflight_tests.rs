@@ -1,7 +1,7 @@
 //! #2531: a fleet run that cannot sign is refused before it starts.
 
 use super::*;
-use crate::cmd::fleet::run::{RunCwd, cmd_fleet_run};
+use crate::cmd::fleet::run::{FleetRunOptions, cmd_fleet_run};
 
 fn fleet(router: Option<&str>) -> Fleet {
     let mut f: Fleet =
@@ -59,10 +59,10 @@ async fn a_one_shot_run_that_cannot_sign_leaves_no_trace() {
     let res = cmd_fleet_run(
         home,
         "dev",
-        Some("fix the build".into()),
-        false,
-        None,
-        RunCwd::default(),
+        FleetRunOptions {
+            job: Some("fix the build".into()),
+            ..Default::default()
+        },
     )
     .await;
     std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -91,10 +91,10 @@ async fn a_one_shot_run_is_refused_while_another_run_is_live() {
     let err = cmd_fleet_run(
         home,
         "dev",
-        Some("x".into()),
-        false,
-        None,
-        RunCwd::default(),
+        FleetRunOptions {
+            job: Some("x".into()),
+            ..Default::default()
+        },
     )
     .await
     .expect_err("a second live run must be refused");

@@ -89,6 +89,7 @@ pub(crate) mod secret;
 mod service;
 mod service_migrate;
 pub mod skill;
+pub(crate) mod skill_assets;
 pub mod skill_bundle;
 pub mod skill_github;
 pub mod skill_install_pack;

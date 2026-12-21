@@ -279,12 +279,13 @@ async fn fleet_run_blocks_a_member_without_the_write_grant() {
     let err = cmd_fleet_run(
         home,
         "dev",
-        Some("fix the build".into()),
-        false,
-        None,
-        RunCwd {
-            path: Some(project.clone()),
-            inferred: false,
+        FleetRunOptions {
+            job: Some("fix the build".into()),
+            cwd: RunCwd {
+                path: Some(project.clone()),
+                inferred: false,
+            },
+            ..Default::default()
         },
     )
     .await

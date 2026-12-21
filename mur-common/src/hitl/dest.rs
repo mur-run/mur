@@ -74,8 +74,11 @@ use std::fmt;
 
 use super::bash_class;
 
+mod heredoc;
 mod shell_flow;
 mod subst;
+
+use heredoc::{Heredoc, heredoc_for, strip_heredocs};
 
 /// Where a command's effects land.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -198,117 +201,6 @@ pub enum SepKind {
     Semi,
     /// `&&`, `||`, `|`: needs a command on its right.
     Binary,
-}
-
-/// Placeholder left in the line where a heredoc body was lifted out. Uses
-/// control characters so no real command can collide with it.
-fn heredoc_marker(i: usize) -> String {
-    format!("\u{1}HEREDOC{i}\u{1}")
-}
-
-/// A heredoc body lifted out of a command line.
-struct Heredoc {
-    body: String,
-    /// `<<'TAG'` / `<<"TAG"` — the body is sent literally. An unquoted tag is
-    /// expanded locally first, which is a different (and more dangerous) thing.
-    tag_quoted: bool,
-}
-
-/// Lift every heredoc body out of `cmd`, leaving a placeholder word where the
-/// `<<TAG` operator stood.
-///
-/// The placeholder matters: it keeps each body attached to the segment that
-/// redirected it, so `a <<X` and `b <<Y` cannot have their bodies swapped by a
-/// later pass. Returns `None` if a heredoc is opened and never terminated —
-/// an unterminated body is content this parser never sees.
-fn strip_heredocs(cmd: &str) -> Option<(String, Vec<Heredoc>)> {
-    let mut line = String::new();
-    let mut docs: Vec<Heredoc> = Vec::new();
-    let mut rest = cmd.to_string();
-    loop {
-        let Some(pos) = find_heredoc_op(&rest) else {
-            line.push_str(&rest);
-            return Some((line, docs));
-        };
-        line.push_str(&rest[..pos]);
-        // Past the `<<`, and past a `-` (tab-stripping form).
-        let after = &rest[pos + 2..];
-        let after = after.strip_prefix('-').unwrap_or(after);
-        let after = after.trim_start_matches(' ');
-        let (tag, tag_quoted, consumed) = read_heredoc_tag(after)?;
-        let body_start = &after[consumed..];
-        // The body begins on the NEXT line.
-        let nl = body_start.find('\n')?;
-        let (head_tail, body_and_rest) = body_start.split_at(nl + 1);
-        let (body, remainder) = split_at_tag(body_and_rest, &tag)?;
-        line.push_str(&heredoc_marker(docs.len()));
-        line.push_str(head_tail);
-        docs.push(Heredoc { body, tag_quoted });
-        rest = remainder;
-    }
-}
-
-/// Byte offset of the next `<<` that is a heredoc operator — outside quotes,
-/// and not the `<<<` here-string (whose word is data, not a body).
-fn find_heredoc_op(s: &str) -> Option<usize> {
-    let b = s.as_bytes();
-    let mut i = 0;
-    let mut quote: Option<u8> = None;
-    while i < b.len() {
-        let c = b[i];
-        match quote {
-            Some(q) => {
-                if c == q {
-                    quote = None;
-                }
-            }
-            None => {
-                if c == b'\'' || c == b'"' {
-                    quote = Some(c);
-                } else if c == b'<' && b.get(i + 1) == Some(&b'<') {
-                    if b.get(i + 2) == Some(&b'<') {
-                        return None; // here-string: not a body, refuse later
-                    }
-                    return Some(i);
-                }
-            }
-        }
-        i += 1;
-    }
-    None
-}
-
-/// Read the heredoc tag at the start of `s`. Returns the tag, whether it was
-/// quoted, and how many bytes it occupied.
-fn read_heredoc_tag(s: &str) -> Option<(String, bool, usize)> {
-    let b = s.as_bytes();
-    let first = *b.first()?;
-    if first == b'\'' || first == b'"' {
-        let end = s[1..].find(first as char)? + 1;
-        return Some((s[1..end].to_string(), true, end + 1));
-    }
-    let end = s
-        .find(|c: char| c.is_whitespace() || c == ';' || c == '&' || c == '|')
-        .unwrap_or(s.len());
-    if end == 0 {
-        return None;
-    }
-    Some((s[..end].to_string(), false, end))
-}
-
-/// Split a heredoc body at its terminator line. The terminator is a line that
-/// is exactly the tag (after trimming, which covers the `<<-` form).
-fn split_at_tag(s: &str, tag: &str) -> Option<(String, String)> {
-    let mut offset = 0usize;
-    for line in s.split_inclusive('\n') {
-        if line.trim() == tag {
-            let body = s[..offset].to_string();
-            let rest = s[offset + line.len()..].to_string();
-            return Some((body, rest));
-        }
-        offset += line.len();
-    }
-    None
 }
 
 /// Tokenize one heredoc-free command line.
@@ -579,20 +471,25 @@ pub fn segment_is_readonly(seg: &[Word]) -> bool {
     }
 }
 
-/// Classify a whole `bash` command into a grantable scope, or `None`.
-///
-/// `None` means "not grantable" and NEVER means "safe": every caller must
-/// treat it as an ordinary prompt.
+/// Classify a whole `bash` command into a grantable scope, or `None` — which
+/// means "not grantable", NEVER "safe": callers treat it as an ordinary prompt.
+/// A proof assumes the vault `PATH` and sealed exec dirs are trusted (agent
+/// cannot write them); the sandbox, not this function, enforces that.
 pub fn classify_bash(cmd: &str) -> Option<Scope> {
     classify_inner(cmd, 0, false, &RefCell::default())
 }
 
-/// Variables that make bash run code or change options before the script's
-/// first line: `BASH_ENV`/`ENV` source a file, and `SHELLOPTS`/`BASHOPTS`
-/// can switch on `allexport`, which would export every opaque binding. The
-/// proof cannot see any of that, so a runner drops these from a proved
-/// command's environment together with [`opaque_names`].
-pub const SHELL_STARTUP_ENV: &[&str] = &["BASH_ENV", "ENV", "SHELLOPTS", "BASHOPTS"];
+/// Env the proof cannot see: `BASH_ENV`/`ENV` source a file, `SHELLOPTS`/`BASHOPTS`
+/// can set `allexport`, `POSIXLY_CORRECT` turns on POSIX mode, `EXECIGNORE`
+/// skips the trusted binary in `PATH` lookup. Dropped with [`opaque_names`].
+pub const SHELL_STARTUP_ENV: &[&str] = &[
+    "BASH_ENV",
+    "ENV",
+    "SHELLOPTS",
+    "BASHOPTS",
+    "POSIXLY_CORRECT",
+    "EXECIGNORE",
+];
 
 /// Names a proved `cmd` binds to `$(…)` output, which the runner must drop
 /// from the child's environment before it starts.
@@ -603,8 +500,8 @@ pub const SHELL_STARTUP_ENV: &[&str] = &["BASH_ENV", "ENV", "SHELLOPTS", "BASHOP
 /// the environment is what makes the opaque binding a shell-local variable.
 /// Empty when `cmd` is not proved — a human approved that one as written.
 ///
-/// The runner must also drop [`SHELL_STARTUP_ENV`] whenever this is
-/// non-empty.
+/// The runner must also drop [`SHELL_STARTUP_ENV`] and imported functions
+/// whenever `cmd` is proved: either can shadow a builtin (#2908).
 pub fn opaque_names(cmd: &str) -> Vec<String> {
     let names = RefCell::default();
     match classify_inner(cmd, 0, false, &names) {
@@ -629,7 +526,7 @@ pub fn unproven_text(cmd: &str) -> Option<String> {
     // The scan form: an uppercase loop name the read proof refuses (R2f) is
     // still expanded here, so `for X in push; do git "$X"; done` reads as
     // `git push` to the deny-list.
-    let segs = shell_flow::expand_for_scan(segments(tokenize(cmd)?))?;
+    let segs = shell_flow::expand_for_scan(tokenize(cmd)?)?;
     let rest: Vec<String> = segs
         .iter()
         .filter(|seg| !segment_is_readonly(seg))
@@ -669,7 +566,7 @@ fn classify_inner(
     })?;
     // Loops, `if` blocks and literal bindings are rewritten into the plain
     // commands they run; see `shell_flow`.
-    let (segs, names) = shell_flow::expand(segments(tokenize(&line)?), in_subst)?;
+    let (segs, names) = shell_flow::expand(tokenize(&line)?, in_subst)?;
     if !names.is_empty() {
         // A far end's environment is not ours to clean (see `opaque_names`),
         // so an opaque binding is proved on this machine only.
@@ -765,26 +662,12 @@ fn ssh_target_and_payload(seg: &[Word], docs: &[Heredoc]) -> Option<(String, Str
     ))
 }
 
-/// Resolve a placeholder word to its body. The outer `Option` is "was this a
-/// placeholder at all"; the inner one is "is the body usable" — an unquoted
-/// tag whose body would be expanded locally is not.
-fn heredoc_for(word: &str, docs: &[Heredoc]) -> Option<Option<String>> {
-    if !word.contains('\u{1}') {
-        return None;
-    }
-    for (i, d) in docs.iter().enumerate() {
-        if word.contains(&heredoc_marker(i)) {
-            if !d.tag_quoted && (d.body.contains('$') || d.body.contains('`')) {
-                return Some(None);
-            }
-            return Some(Some(d.body.clone()));
-        }
-    }
-    Some(None)
-}
-
 #[cfg(test)]
 mod bash_gate;
+#[cfg(test)]
+mod builtin_shadow_tests;
+#[cfg(test)]
+mod ifs_binding_tests;
 #[cfg(test)]
 mod printf_tests;
 #[cfg(test)]

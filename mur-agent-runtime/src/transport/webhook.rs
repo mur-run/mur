@@ -3,7 +3,7 @@
 //! This module is the pure protocol layer: parse the incoming
 //! `POST /agents/<slug>/webhook`, verify the `X-Mur-Signature`
 //! HMAC against a caller-supplied secret, deserialize the body
-//! into a [`WebhookPayload`]. Routing the resulting payload through
+//! into a [`WebhookPayload`](crate::transport::webhook::WebhookPayload). Routing the resulting payload through
 //! the multimodal pipeline lives in M5.4; the supervisor wiring
 //! (start the Axum server, plug in the secret, plug in the
 //! ingestor) lives in M5.3.

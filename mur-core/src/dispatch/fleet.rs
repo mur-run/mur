@@ -29,6 +29,8 @@ pub(super) async fn run_fleet(action: FleetAction) -> Result<()> {
                 run_id,
                 cwd,
                 cwd_inferred,
+                rerun,
+                downstream,
             } => {
                 if loop_flag {
                     if worktree {
@@ -66,12 +68,18 @@ pub(super) async fn run_fleet(action: FleetAction) -> Result<()> {
                     cmd::fleet::run::cmd_fleet_run(
                         &mur_home,
                         &name,
-                        job,
-                        worktree,
-                        run_id,
-                        cmd::fleet::run::RunCwd {
-                            path: cwd,
-                            inferred: cwd_inferred,
+                        cmd::fleet::run::FleetRunOptions {
+                            job,
+                            force_worktree: worktree,
+                            run_id,
+                            cwd: cmd::fleet::run::RunCwd {
+                                path: cwd,
+                                inferred: cwd_inferred,
+                            },
+                            rerun: (!rerun.is_empty()).then_some(cmd::fleet::run::RerunRequest {
+                                steps: rerun,
+                                downstream,
+                            }),
                         },
                     )
                     .await?

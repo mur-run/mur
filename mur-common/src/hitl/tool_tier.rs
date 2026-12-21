@@ -206,19 +206,22 @@ pub fn classify(tool_name: &str, tool_input: Option<&Value>) -> RiskTier {
 ///
 /// R2e: a `bash` line that may open a raw socket is at least
 /// `NetworkEgress`, whatever the parsers proved, a proved read included.
-/// A higher tier keeps its own trigger.
+/// A tier at or above `NetworkEgress` keeps its own trigger.
 pub fn classify_with_trigger(
     tool_name: &str,
     tool_input: Option<&Value>,
 ) -> (RiskTier, Option<String>) {
     let (tier, trigger) = classify_unfloored(tool_name, tool_input);
+    // The floor can only raise to `NetworkEgress`: at or above it, skip the
+    // scan (#2936).
+    if tier >= RiskTier::NetworkEgress {
+        return (tier, trigger);
+    }
     let socket = (tool_name == "bash")
         .then(|| tool_input?.get("command")?.as_str())
         .flatten()
         .and_then(socket_floor::socket_trigger);
-    if let Some(socket) = socket
-        && tier < RiskTier::NetworkEgress
-    {
+    if let Some(socket) = socket {
         return (RiskTier::NetworkEgress, Some(socket.to_string()));
     }
     (tier, trigger)
@@ -296,8 +299,10 @@ fn classify_bash_trigger(cmd: &str) -> (RiskTier, Option<String>) {
     // anything — substitution, redirection, heredocs — the whole command is
     // scanned, except the bodies of heredocs written to a file: those are
     // data (`heredoc_data`). `opaque_shell` always sees the whole command.
+    // On that whole-text path a variable head (`c=sudo; $c ls`) is also read
+    // as the values it is bound to (#2942); see `var_heads`.
     let scanned = dest::unproven_text(cmd)
-        .unwrap_or_else(|| super::heredoc_data::scan_text(cmd).into_owned());
+        .unwrap_or_else(|| var_heads::with_values(&super::heredoc_data::scan_text(cmd)));
     let lower = scanned.to_ascii_lowercase();
 
     // Most-restrictive-wins: each check may only raise the tier, and the
@@ -402,6 +407,7 @@ fn git_sub_in(cmd: &str, subs: &[&str]) -> Option<String> {
 mod dotted;
 mod self_chmod;
 mod socket_floor;
+mod var_heads;
 
 #[cfg(test)]
 mod readonly_regressions;

@@ -164,6 +164,7 @@ pub fn from_channel(mur_home: &Path, run_id: &str, sidecar: &Sidecar) -> Result<
                     // A rebuild reconstructs from delegation events, which
                     // carry no outcome — `None` is honest, never a guess.
                     error: None,
+                    attempt: Default::default(),
                 });
             }
         }

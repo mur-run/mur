@@ -96,21 +96,16 @@ fn build_site(session_cwd: &SessionCwd, cwd: &Path) -> Option<BuildSite> {
     })
 }
 
-/// For this spawn: the `CARGO_TARGET_DIR` pair, plus a note for the model
-/// (a warm clone, or why there is no lane). `may_exec` answers for the seal.
-pub(crate) async fn prepare(
+/// The routing decision for `cwd`, with no side effects: the build site, the
+/// warm-cache config and what [`resolve_build_lane`] picked. `None` when no
+/// Cargo workspace holds `cwd`.
+fn decide(
     session_cwd: &SessionCwd,
     agent: Option<&(PathBuf, String)>,
     cwd: &Path,
-    command: &str,
     may_exec: fn(&Path) -> bool,
-) -> (Option<(String, String)>, Option<String>) {
-    if sets_target_dir(command) {
-        return (None, None);
-    }
-    let Some(site) = build_site(session_cwd, cwd) else {
-        return (None, None);
-    };
+) -> Option<(BuildSite, WarmBuildCacheConfig, BuildLane)> {
+    let site = build_site(session_cwd, cwd)?;
     let cfg = agent
         .map(|(home, _)| {
             Config::load_or_default(&home.join("config.yaml"))
@@ -118,7 +113,7 @@ pub(crate) async fn prepare(
                 .warm_build_cache
         })
         .unwrap_or_default();
-    let decision = resolve_build_lane(
+    let lane = resolve_build_lane(
         &LaneRequest {
             checkout: &site.checkout,
             rel: &site.rel,
@@ -127,7 +122,101 @@ pub(crate) async fn prepare(
         },
         &may_exec,
     );
+    Some((site, cfg, lane))
+}
+
+/// Where routing would build `cwd`, for a message after a build already
+/// failed. Read-only: no owner marker, no warm clone.
+pub(crate) fn lane_for(
+    session_cwd: &SessionCwd,
+    agent: Option<&(PathBuf, String)>,
+    cwd: &Path,
+    may_exec: fn(&Path) -> bool,
+) -> Option<BuildLane> {
+    decide(session_cwd, agent, cwd, may_exec).map(|(_, _, lane)| lane)
+}
+
+/// The target dir `cmd` picks for itself, resolved against `cwd`: the last of
+/// `--target-dir X`, `--target-dir=X` or `CARGO_TARGET_DIR=X`. `None` when the
+/// value is not a literal path (a variable, `~`, a substitution), because
+/// nothing here expands the shell.
+pub fn explicit_target_dir(cmd: &str, cwd: &Path) -> Option<PathBuf> {
+    let env_prefix = format!("{CARGO_TARGET_DIR_ENV}=");
+    let flag_prefix = format!("{TARGET_DIR_FLAG}=");
+    let mut found = None;
+    for seg in command_segments(cmd) {
+        let mut words = seg.split_whitespace().peekable();
+        while let Some(w) = words.next() {
+            let value = if w == TARGET_DIR_FLAG {
+                words.peek().copied()
+            } else if let Some(v) = w.strip_prefix(&flag_prefix) {
+                Some(v)
+            } else {
+                w.strip_prefix("export ")
+                    .unwrap_or(w)
+                    .strip_prefix(&env_prefix)
+            };
+            if let Some(v) = value.map(|v| v.trim_matches(['"', '\'']))
+                && !v.is_empty()
+                && !v.contains(['$', '`', '~', '*'])
+            {
+                found = Some(v.to_string());
+            }
+        }
+    }
+    found.map(|v| {
+        let p = PathBuf::from(v);
+        if p.is_absolute() { p } else { cwd.join(p) }
+    })
+}
+
+/// A build command picked its own target dir and the seal will refuse to run
+/// build scripts from it. The command still runs (spec §3.6 row 1): the
+/// operator's choice is theirs, but they hear why it may fail.
+fn explicit_dir_warning(dir: &Path, lane: Option<&BuildLane>) -> String {
+    let alt = match lane {
+        Some(BuildLane::Routed { lane, .. }) => {
+            format!("routing would build in {}", lane.dir().display())
+        }
+        Some(BuildLane::Default) => "the checkout's own target dir is executable".to_string(),
+        Some(BuildLane::NoLane { grant }) => format!(
+            "there is no build lane here; add {} to processes.spawn.allowed_dirs and \
+             restart the agent",
+            grant.display()
+        ),
+        None => "no build lane applies here".to_string(),
+    };
+    format!(
+        "[build lane: {} is not executable under this agent's sandbox, so build scripts \
+         may fail with \"Operation not permitted\"; {alt}.]",
+        dir.display()
+    )
+}
+
+/// For this spawn: the `CARGO_TARGET_DIR` pair, plus a note for the model
+/// (a warm clone, why there is no lane, or that an explicit target dir will
+/// not run). `may_exec` answers for the seal.
+pub(crate) async fn prepare(
+    session_cwd: &SessionCwd,
+    agent: Option<&(PathBuf, String)>,
+    cwd: &Path,
+    command: &str,
+    may_exec: fn(&Path) -> bool,
+) -> (Option<(String, String)>, Option<String>) {
+    let explicit = sets_target_dir(command);
+    let Some((site, cfg, decision)) = decide(session_cwd, agent, cwd, may_exec) else {
+        return (None, None);
+    };
     let triggered = command_triggers(command, &cfg.triggers);
+    if explicit {
+        // Never rerouted, but a build that will hit the seal is told so first.
+        let warn = triggered
+            .then(|| explicit_target_dir(command, cwd))
+            .flatten()
+            .filter(|dir| !may_exec(dir))
+            .map(|dir| explicit_dir_warning(&dir, Some(&decision)));
+        return (None, warn);
+    }
     let lane = match decision {
         BuildLane::Routed { lane, .. } => lane,
         BuildLane::Default => return (None, None),

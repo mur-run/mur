@@ -4,7 +4,7 @@
 //! Everything here is derived from the agent home and the entry's fixed
 //! `project:` — never from the session cwd and never from the profile's
 //! free-form fields — so the spawn site, the preflight and the tool filter
-//! all see the same paths. The pure preflight (C1–C9) is in [`preflight`];
+//! all see the same paths. The pure preflight (C1–C9) is in [`preflight()`];
 //! [`verify_entries`] is the startup gate (2.4); spawn wiring is 2.5–2.6.
 
 mod base_note;
@@ -241,7 +241,7 @@ pub enum SerenaEntryError {
 }
 
 /// Startup gate: every enabled `kind: serena` entry must name an absolute,
-/// existing `project` directory and pass [`preflight`]. Entries without a
+/// existing `project` directory and pass [`preflight()`]. Entries without a
 /// kind are untouched; there is no fallback to the session cwd.
 ///
 /// Failures are entry-scoped (#1979 for a missing `project`, #2136 for every
@@ -336,7 +336,7 @@ fn entry_paths(agent_home: &Path, entry: &McpServerEntry) -> Result<SerenaPaths,
     Ok(paths)
 }
 
-/// One entry: the `project` checks, then [`preflight`]. Returns the checked
+/// One entry: the `project` checks, then [`preflight()`]. Returns the checked
 /// project root so the caller launches serena on exactly what was verified.
 fn verify_entry<'e>(
     entry: &'e McpServerEntry,
@@ -361,7 +361,7 @@ pub struct LaunchAdditions {
 
 /// Spawn gate (code-nav 2.5). Serena rewrites its own config while it
 /// runs, so the startup check alone is stale by the next spawn: every
-/// spawn re-runs [`preflight`]. Entries without a kind get empty additions
+/// spawn re-runs [`preflight()`]. Entries without a kind get empty additions
 /// and are spawned exactly as before. `agent_home` is `None` when the
 /// sandbox policy carries none — a serena entry then refuses rather than
 /// guessing a `SERENA_HOME`.

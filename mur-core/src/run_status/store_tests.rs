@@ -125,6 +125,7 @@ fn save_is_atomic_under_concurrent_reads() {
                 started_at: None,
                 ended_at: None,
                 error: None,
+                attempt: Default::default(),
             })
             .collect();
         run
@@ -276,6 +277,7 @@ fn concurrent_updates_all_land_with_no_lost_writes() {
                         started_at: None,
                         ended_at: None,
                         error: None,
+                        attempt: Default::default(),
                     });
                 })
                 .unwrap();

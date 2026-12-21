@@ -13,6 +13,7 @@ fn ev(agent: &str, kind: StepEventKind, tokens: u64) -> StepEvent {
             by_model: vec![],
         },
         error: None,
+        attempt: Default::default(),
     }
 }
 

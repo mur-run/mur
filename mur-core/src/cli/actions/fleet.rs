@@ -75,6 +75,16 @@ pub enum FleetAction {
         /// agent's session directory. Marks the routing note as a guess.
         #[arg(long, requires = "cwd")]
         cwd_inferred: bool,
+        /// Run these steps of a finished run again (comma-separated ids from
+        /// the fleet's `procedure:`). Every other step reuses the output it
+        /// recorded; earlier events are kept. The run is `--run-id`, else the
+        /// fleet's latest.
+        #[arg(long, value_name = "STEP,...", value_delimiter = ',', conflicts_with_all = ["job", "loop_flag", "worktree"])]
+        rerun: Vec<String>,
+        /// With `--rerun`: also run again every step that depends on a named
+        /// one, transitively.
+        #[arg(long, requires = "rerun")]
+        downstream: bool,
     },
     /// Run an attended review session: `--main` does the task, `--reviewer`
     /// reviews it, round after round, until approve / blocked / a limit.
