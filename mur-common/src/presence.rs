@@ -39,7 +39,8 @@ pub fn human_stdin() -> bool {
 /// reports sealed too.
 ///
 /// - macOS: `sandbox_check(getpid(), NULL, 0) != 0` — any seatbelt profile.
-/// - Linux: sealed unless `/proc/self/status` positively reports `Seccomp: 0`
+/// - Linux: sealed unless the calling thread's `/proc/thread-self/status`
+///   reports exactly one `Seccomp: 0`
 ///   (no filter). Every sealed agent runs in filter mode (`2`) from the
 ///   runtime's seccomp denylist; an unreadable file, a missing or malformed
 ///   `Seccomp:` line, or any other value also counts as sealed.
@@ -85,23 +86,41 @@ mod imp {
     /// `Seccomp:` value for "no filter" (`SECCOMP_MODE_DISABLED`). The only
     /// value that proves this process is outside a sandbox.
     const SECCOMP_MODE_DISABLED: &str = "0";
-    const STATUS_PATH: &str = "/proc/self/status";
+    const SECCOMP_KEY: &str = "Seccomp:";
+    /// Seccomp mode is per thread, and `/proc/self/status` reports the
+    /// thread-group leader, so the calling thread's own view is read.
+    const THREAD_STATUS_PATH: &str = "/proc/thread-self/status";
 
     pub(super) fn process_sealed() -> bool {
-        match std::fs::read_to_string(STATUS_PATH) {
-            Ok(status) => status_sealed(&status),
-            Err(_) => true,
+        match read_thread_status() {
+            Some(status) => status_sealed(&status),
+            None => true,
         }
     }
 
-    /// Sealed unless the first `Seccomp:` line says exactly `0`. Missing,
-    /// malformed, strict (`1`), filter (`2`) and unknown values are all
-    /// sealed: only positive evidence of no confinement permits a prompt.
+    /// The calling thread's status. `/proc/thread-self` needs Linux 3.17;
+    /// older kernels get the same file through `/proc/self/task/<tid>`.
+    /// `None` when neither reads, which the caller treats as sealed.
+    fn read_thread_status() -> Option<String> {
+        std::fs::read_to_string(THREAD_STATUS_PATH)
+            .or_else(|_| {
+                // SAFETY: gettid takes no arguments and cannot fail.
+                let tid = unsafe { libc::gettid() };
+                std::fs::read_to_string(format!("/proc/self/task/{tid}/status"))
+            })
+            .ok()
+    }
+
+    /// Sealed unless exactly one `Seccomp:` line says exactly `0`.
+    /// Missing, duplicated, malformed, strict (`1`), filter (`2`) and
+    /// unknown values are all sealed: only unambiguous evidence of no
+    /// confinement permits a prompt.
     pub(crate) fn status_sealed(status: &str) -> bool {
-        status
-            .lines()
-            .find_map(|l| l.strip_prefix("Seccomp:"))
-            .is_none_or(|v| v.trim() != SECCOMP_MODE_DISABLED)
+        let mut values = status.lines().filter_map(|l| l.strip_prefix(SECCOMP_KEY));
+        match (values.next(), values.next()) {
+            (Some(v), None) => v.trim() != SECCOMP_MODE_DISABLED,
+            _ => true,
+        }
     }
 }
 
@@ -121,11 +140,7 @@ pub fn pid_sealed(pid: libc::pid_t) -> bool {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn launchd_is_not_sealed() {
-        assert!(!super::pid_sealed(1));
-    }
+    // `pid_sealed(1)` is pinned once, by the runtime's sandbox tests.
 
     #[cfg(target_os = "linux")]
     #[test]
@@ -150,16 +165,86 @@ mod tests {
             "Seccomp:\t3\n",
             // `Seccomp_filters:` must not stand in for a missing `Seccomp:`.
             "Seccomp_filters:\t0\n",
+            // Duplicate keys are ambiguous: any second line fails closed,
+            // whichever order the values come in.
+            "Seccomp:\t0\nSeccomp:\t2\n",
+            "Seccomp:\t2\nSeccomp:\t0\n",
+            "Seccomp:\t0\nSeccomp:\t0\n",
         ] {
             assert!(status_sealed(unknown), "{unknown:?} must count as sealed");
         }
     }
 
-    /// The live kernel agrees with the parser on this test process.
+    /// The live kernel agrees with the parser on this test thread.
     #[cfg(target_os = "linux")]
     #[test]
     fn live_status_matches_parser() {
-        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let status = std::fs::read_to_string("/proc/thread-self/status").unwrap();
         assert_eq!(super::process_sealed(), super::imp::status_sealed(&status));
+    }
+
+    /// Seccomp is per thread: a filter on one worker thread seals that
+    /// thread's answer and leaves the leader's alone. Reading the leader's
+    /// `/proc/self/status` instead would report the worker unsealed.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn worker_thread_filter_is_seen_by_that_thread() {
+        if super::process_sealed() {
+            // Already confined (CI in a seccomp container): no unsealed
+            // baseline to contrast with.
+            eprintln!("skipped: test process already under seccomp");
+            return;
+        }
+        let worker_sealed = std::thread::spawn(|| {
+            install_allow_all_filter_on_this_thread();
+            super::process_sealed()
+        })
+        .join()
+        .unwrap();
+        assert!(worker_sealed, "worker with a filter must read as sealed");
+        assert!(
+            !super::process_sealed(),
+            "the filter must not leak to the thread that did not install it"
+        );
+    }
+
+    /// Allow-all filter, no TSYNC: affects only the calling thread.
+    #[cfg(target_os = "linux")]
+    fn install_allow_all_filter_on_this_thread() {
+        let mut allow = [libc::sock_filter {
+            code: (libc::BPF_RET | libc::BPF_K) as u16,
+            jt: 0,
+            jf: 0,
+            k: libc::SECCOMP_RET_ALLOW,
+        }];
+        let prog = libc::sock_fprog {
+            len: allow.len() as u16,
+            filter: allow.as_mut_ptr(),
+        };
+        // SAFETY: plain prctl calls; `prog` outlives them and points at a
+        // valid one-instruction program. prctl is variadic and the kernel
+        // reads each argument as `unsigned long`, so every one is passed at
+        // that width (a bare `0` would be an `int` with undefined high bits).
+        unsafe {
+            let zero: libc::c_ulong = 0;
+            assert_eq!(
+                libc::prctl(
+                    libc::PR_SET_NO_NEW_PRIVS,
+                    1 as libc::c_ulong,
+                    zero,
+                    zero,
+                    zero
+                ),
+                0
+            );
+            assert_eq!(
+                libc::prctl(
+                    libc::PR_SET_SECCOMP,
+                    libc::SECCOMP_MODE_FILTER as libc::c_ulong,
+                    &prog as *const libc::sock_fprog,
+                ),
+                0
+            );
+        }
     }
 }

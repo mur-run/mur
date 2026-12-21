@@ -150,7 +150,7 @@ pub(crate) fn cmd_session_remove(
         }
 
         // Confirm unless --force (non-TTY without --force = error)
-        let is_tty = std::io::IsTerminal::is_terminal(&std::io::stdin());
+        let is_tty = mur_common::presence::human_stdin();
         if !force {
             if !is_tty {
                 anyhow::bail!("--force required when not running interactively.");
@@ -210,7 +210,7 @@ pub(crate) fn cmd_session_remove(
         }
 
         // Confirm
-        let is_tty = std::io::IsTerminal::is_terminal(&std::io::stdin());
+        let is_tty = mur_common::presence::human_stdin();
         if !force {
             if !is_tty {
                 anyhow::bail!("--force required when not running interactively.");

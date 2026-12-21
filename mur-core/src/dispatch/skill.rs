@@ -203,6 +203,9 @@ pub(super) async fn run_skill(action: crate::cli::SkillAction) -> Result<()> {
             yes,
         } => {
             let home = cmd::agent::resolve_mur_home()?;
+            // No consent gate on this branch: cross-agent `--apply` changes
+            // no skill, it only appends the JSONL report (read-only on peer
+            // state, see `cross_agent::consolidate`). Gate it if that changes.
             if cross_agent {
                 let cross_method = match method {
                     crate::cli::skill::Method::Jaccard => {

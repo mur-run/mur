@@ -24,7 +24,9 @@ use std::process::Command;
 
 const CHILD_ENV: &str = "MUR_D4_TIOCSTI_PROBE";
 
-const EXIT_OK: i32 = 0;
+/// Non-zero on purpose: a `--exact` filter that matches nothing makes
+/// libtest exit 0, and that must not read as a pass.
+const EXIT_OK: i32 = 47;
 const EXIT_SETUP_FAILED: i32 = 40;
 const EXIT_INJECT_ALLOWED: i32 = 41;
 const EXIT_HIGH_BITS_ALLOWED: i32 = 42;
@@ -166,6 +168,11 @@ fn sealed_agent_cannot_inject_into_a_tty() {
         eprintln!("skip: unsealed TIOCSTI is already EPERM here; cannot attribute the refusal");
         return;
     }
+    assert_ne!(
+        code,
+        Some(0),
+        "child ran no test: the --exact filter matched nothing"
+    );
     assert_ne!(code, Some(EXIT_SETUP_FAILED), "sandbox setup failed");
     assert_ne!(code, Some(EXIT_INJECT_ALLOWED), "TIOCSTI/TIOCLINUX allowed");
     assert_ne!(

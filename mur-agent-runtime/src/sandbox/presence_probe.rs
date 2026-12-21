@@ -7,7 +7,8 @@
 //! same PTY must read as a person there, or the sealed "no" proves nothing.
 //! Sealing is irreversible, so each run is a child re-exec of this test
 //! binary. The child answers through its exit code, because its stdio is the
-//! PTY.
+//! PTY. Success is a dedicated non-zero code: a `--exact` filter that matches
+//! nothing makes libtest exit 0, and that must not read as a pass.
 
 use super::SandboxPolicy;
 use std::process::Command;
@@ -16,7 +17,7 @@ const CHILD_ENV: &str = "MUR_D3_PRESENCE_PROBE";
 const MODE_UNSEALED: &str = "unsealed";
 const MODE_SEALED: &str = "sealed";
 
-const EXIT_OK: i32 = 0;
+const EXIT_OK: i32 = 55;
 const EXIT_NO_PTY: i32 = 50;
 const EXIT_SEAL_FAILED: i32 = 51;
 const EXIT_NOT_A_TTY: i32 = 52;
@@ -125,6 +126,7 @@ fn check(mode: &str) {
         }
         Some(EXIT_WRONG_ANSWER) => "control failed: an unsealed pty did not read as a person",
         Some(EXIT_ALREADY_SEALED) => "child started sealed",
+        Some(0) => "child ran no test: the --exact filter matched nothing",
         _ => "unexpected child exit",
     };
     panic!("{mode}: {why} (exit {code:?})");

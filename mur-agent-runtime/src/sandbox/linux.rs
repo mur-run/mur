@@ -258,7 +258,8 @@ fn apply_seccomp_denylist() -> anyhow::Result<()> {
 }
 
 /// `ioctl` commands that push input into a terminal: `TIOCSTI` fakes a
-/// keystroke, `TIOCLINUX` subcode 6/7 can paste a selection. The kernel
+/// keystroke, `TIOCLINUX` subcode 3 (`TIOCL_PASTESEL`) pastes the console
+/// selection as input. The whole ioctl is refused, every subcode. The kernel
 /// already limits `TIOCSTI` to the caller's controlling terminal (or
 /// `CAP_SYS_ADMIN`), and 6.2+ can turn it off with `legacy_tiocsti=0`; but on
 /// older kernels, or where that sysctl stays 1, an agent whose runtime was

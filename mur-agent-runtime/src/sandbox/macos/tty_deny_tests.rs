@@ -63,7 +63,9 @@ fn regex_matches_user_ttys_only() {
 // control: a refusal inside the child can only come from the profile.
 
 const CHILD_ENV: &str = "MUR_D4_TTY_PROBE";
-const EXIT_OPEN_DENIED: i32 = 0;
+/// Non-zero on purpose: a `--exact` filter that matches nothing makes
+/// libtest exit 0, and that must not read as a pass.
+const EXIT_OPEN_DENIED: i32 = 35;
 const EXIT_SEAL_FAILED: i32 = 30;
 const EXIT_OPEN_SUCCEEDED: i32 = 31;
 const EXIT_STDIO_BROKEN: i32 = 32;
@@ -183,6 +185,11 @@ fn sealed_agent_cannot_read_a_user_tty() {
     eprintln!(
         "child exit={code:?}\n{}",
         String::from_utf8_lossy(&out.stderr)
+    );
+    assert_ne!(
+        code,
+        Some(0),
+        "child ran no test: the --exact filter matched nothing"
     );
     assert_ne!(code, Some(EXIT_SEAL_FAILED), "sandbox_init failed");
     assert_ne!(code, Some(EXIT_STDIO_BROKEN), "D4 broke inherited stdio");

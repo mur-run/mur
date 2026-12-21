@@ -402,7 +402,7 @@ fn stopped_message(name: &str) -> String {
 pub async fn cmd_fleet_resume(mur_home: &Path, name: &str) -> Result<()> {
     let fleet = store::load_fleet(mur_home, name)?;
     let cp = admit(mur_home, name)?;
-    let unattended = !std::io::IsTerminal::is_terminal(&std::io::stdin());
+    let unattended = !mur_common::presence::human_stdin();
     let (from, damage) = checked_resume(
         mur_home,
         &fleet,
