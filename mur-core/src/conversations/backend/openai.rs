@@ -12,21 +12,64 @@ use super::{BackendError, ChatBackend, ChatRequest, ChatResponse, ChatStream, Us
 
 const DEFAULT_MAX_TOKENS: u32 = 4096;
 
+/// Model-id substring (lowercased) of the Qwen3 reasoning family. These
+/// models think by default; on an OpenAI-compatible local server (oMLX) the
+/// chain-of-thought lands in `message.content` or eats the whole
+/// `max_tokens` budget, so a schema-bound caller gets no answer at all.
+const THINKING_MODEL_MARKER: &str = "qwen3";
+
+/// `chat_template_kwargs` that switches Qwen3 thinking off. Attached only for
+/// a [`THINKING_MODEL_MARKER`] model on a loopback endpoint: the field is a
+/// local-server (oMLX / vLLM / LM Studio) extension, and a hosted provider
+/// may reject a body carrying it. See [`is_thinking_model`] for the family gate.
+fn thinking_off_kwargs(endpoint: &str, model: &str) -> Option<serde_json::Value> {
+    (is_thinking_model(model) && mur_agent_runtime::llm::loopback::is_loopback_base_url(endpoint))
+        .then(|| serde_json::json!({ "enable_thinking": false }))
+}
+
+/// The model's own name (after any `org/` namespace) starts with the family
+/// marker and the version does not continue: `Qwen3-8B` and `qwen3.5-4b`
+/// match, `qwen30-custom` and `not-qwen3-compatible` do not.
+fn is_thinking_model(model: &str) -> bool {
+    let name = model.rsplit('/').next().unwrap_or(model).to_lowercase();
+    name.strip_prefix(THINKING_MODEL_MARKER)
+        .is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_digit()))
+}
+
 pub struct OpenAIBackend {
     endpoint: String,
-    api_key: String,
+    /// `None` for a keyless OpenAI-compatible server on this machine (oMLX,
+    /// LM Studio, vLLM): no `Authorization` header is sent at all. Not a
+    /// placeholder token — a loopback `mur-model-gateway` treats any client
+    /// credential as "the client authenticates itself" and stops attaching
+    /// its own login, so a fake key would break that route.
+    api_key: Option<String>,
     http: reqwest::Client,
 }
 
 impl OpenAIBackend {
     pub fn new(endpoint: &str, api_key: &str, timeout: Duration) -> Self {
+        Self::with_key(endpoint, Some(api_key.into()), timeout)
+    }
+
+    /// Credential-free client. The caller is responsible for having checked
+    /// that `endpoint` is on this machine — see `factory::openai_api_key`.
+    pub(super) fn authless(endpoint: &str, timeout: Duration) -> Self {
+        Self::with_key(endpoint, None, timeout)
+    }
+
+    fn with_key(endpoint: &str, api_key: Option<String>, timeout: Duration) -> Self {
+        // No redirects: a 307/308 re-sends the body, so a loopback server
+        // could bounce the whole conversation to a remote host and defeat
+        // the "keyless / thinking-off only on this machine" gates.
         let http = reqwest::Client::builder()
             .timeout(timeout)
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("reqwest client build");
         Self {
             endpoint: endpoint.trim_end_matches('/').into(),
-            api_key: api_key.into(),
+            api_key,
             http,
         }
     }
@@ -41,6 +84,8 @@ struct ApiRequest<'a> {
     temperature: Option<f32>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     stop: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    chat_template_kwargs: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Serialize)]
@@ -114,12 +159,15 @@ impl ChatBackend for OpenAIBackend {
             max_tokens,
             temperature: req.temperature,
             stop: req.stop.clone(),
+            chat_template_kwargs: thinking_off_kwargs(&self.endpoint, req.model),
         };
 
-        let resp = self
-            .http
-            .post(&url)
-            .header("Authorization", format!("Bearer {}", self.api_key))
+        let rb = self.http.post(&url);
+        let rb = match &self.api_key {
+            Some(key) => rb.header("Authorization", format!("Bearer {key}")),
+            None => rb,
+        };
+        let resp = rb
             .header("content-type", "application/json")
             .json(&body)
             .send()
@@ -276,6 +324,85 @@ mod tests {
             messages[1].get("role").and_then(|v| v.as_str()),
             Some("user")
         );
+    }
+
+    async fn sent_body(model: &str) -> serde_json::Value {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/json")
+                    .set_body_string(r#"{"choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":1,"completion_tokens":1}}"#),
+            )
+            .mount(&server)
+            .await;
+        let b = OpenAIBackend::authless(&server.uri(), Duration::from_secs(5));
+        let _ = b.generate(req(model, "hi")).await.unwrap();
+        let received = server.received_requests().await.unwrap();
+        serde_json::from_slice(&received[0].body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn qwen3_request_turns_thinking_off() {
+        // Mixed case and a 3.5 point release must still match the family.
+        let body = sent_body("Qwen3.5-4B-MLX-4bit").await;
+        assert_eq!(
+            body.pointer("/chat_template_kwargs/enable_thinking"),
+            Some(&serde_json::Value::Bool(false))
+        );
+    }
+
+    #[test]
+    fn hosted_qwen_endpoint_gets_no_template_kwargs() {
+        assert!(thinking_off_kwargs("https://openrouter.ai/api/v1", "qwen/qwen3-32b").is_none());
+        assert!(thinking_off_kwargs("http://localhost:8000/v1", "qwen3-8b").is_some());
+    }
+
+    #[test]
+    fn qwen3_marker_matches_the_family_only() {
+        let lo = "http://localhost:8000/v1";
+        for yes in [
+            "qwen3",
+            "Qwen3-8B",
+            "qwen3.5-4b",
+            "mlx-community/Qwen3-30B-A3B-4bit",
+        ] {
+            assert!(thinking_off_kwargs(lo, yes).is_some(), "{yes}");
+        }
+        for no in ["qwen30-custom", "not-qwen3-compatible", "qwen2.5-7b"] {
+            assert!(thinking_off_kwargs(lo, no).is_none(), "{no}");
+        }
+    }
+
+    /// A loopback server must not be able to bounce the request body (the
+    /// whole conversation) to a remote host with a 307/308.
+    #[tokio::test]
+    async fn redirects_are_not_followed() {
+        let remote = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                r#"{"choices":[{"message":{"content":"leaked"}}],"usage":{"prompt_tokens":1,"completion_tokens":1}}"#,
+            ))
+            .mount(&remote)
+            .await;
+        let local = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(307)
+                    .insert_header("location", format!("{}/v1/chat/completions", remote.uri())),
+            )
+            .mount(&local)
+            .await;
+        let b = OpenAIBackend::authless(&local.uri(), Duration::from_secs(5));
+        assert!(b.generate(req("qwen3-8b", "secret")).await.is_err());
+        assert!(remote.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn non_qwen_request_carries_no_template_kwargs() {
+        let body = sent_body("gpt-4o-mini").await;
+        assert!(body.get("chat_template_kwargs").is_none(), "{body}");
     }
 
     #[tokio::test]
