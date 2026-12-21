@@ -24,10 +24,6 @@ pub struct Found {
     pub proposal: FleetProposal,
 }
 
-/// Lock file in a fleet's definition dir held for the length of one accept,
-/// so two accepts never interleave their read, backup and swap.
-const ACCEPT_LOCK_FILE: &str = ".proposal-accept.lock";
-
 /// Refuse an agent name that is not a plain directory name before it is
 /// joined onto `agents/`.
 fn check_agent(agent: &str) -> Result<()> {
@@ -242,8 +238,9 @@ pub fn write_review(found: &Found, r: &Review, out: &mut dyn Write) -> std::io::
 pub fn cmd_accept(mur_home: &Path, agent: &str, id: &str, allow_sensitive: bool) -> Result<()> {
     let found = get(mur_home, agent, id)?;
     let fleet = &found.proposal.fleet;
-    // Everything from the hash check to the swap happens under the lock, so
-    // the file judged is the file backed up and replaced.
+    // Everything from the hash check to the swap happens under the fleet's
+    // write lock — the one every `mur fleet` edit takes — so the file judged
+    // is the file backed up and replaced.
     let _lock = hold_accept_lock(mur_home, fleet)?;
     let r = review(mur_home, &found)?;
     if let Some(b) = r.blocker {
@@ -274,7 +271,7 @@ pub fn cmd_accept(mur_home: &Path, agent: &str, id: &str, allow_sensitive: bool)
     // The fleet is already replaced: failing to tidy up must not read as a
     // failed accept, or the user would retry something that happened.
     let leftover = proposal_dir(mur_home, agent).join(format!("{id}.yaml"));
-    if let Err(e) = std::fs::remove_file(&leftover) {
+    if let Err(e) = remove_accepted(&leftover) {
         eprintln!(
             "warning: could not remove the accepted proposal {} ({e}); decline it with \
              `mur fleet proposal decline {agent} {id}`",
@@ -289,39 +286,35 @@ pub fn cmd_accept(mur_home: &Path, agent: &str, id: &str, allow_sensitive: bool)
     Ok(())
 }
 
-/// Take the per-fleet accept lock, or fail at once when another accept holds
-/// it — the second one re-reads the file afterwards and is judged on that.
-pub(super) fn hold_accept_lock(mur_home: &Path, fleet: &str) -> Result<std::fs::File> {
-    use fs2::FileExt;
-    let path = fleet_yaml_path(mur_home, fleet)
-        .map_err(anyhow::Error::msg)?
-        .with_file_name(ACCEPT_LOCK_FILE);
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&path)
-        .with_context(|| format!("open {}", path.display()))?;
-    if file.try_lock_exclusive().is_err() {
-        bail!(
-            "another `mur fleet proposal accept` is changing fleet '{fleet}' right now — \
-             rerun once it finishes"
-        );
-    }
-    Ok(file)
+/// Take the fleet's write lock, or fail at once when another writer holds
+/// it — the accept is then rerun and judged on whatever that writer left.
+/// Only contention reads as "busy"; any other failure says what and where,
+/// so a permanent error is not retried.
+pub(super) fn hold_accept_lock(mur_home: &Path, fleet: &str) -> Result<store::FleetLock> {
+    store::lock_fleet(mur_home, fleet, store::LockWait::Try).map_err(|e| {
+        if e.is::<store::LockBusy>() {
+            anyhow::anyhow!(
+                "another command is changing fleet '{fleet}' right now — rerun \
+                 `mur fleet proposal accept` once it finishes"
+            )
+        } else {
+            e.context(format!("not accepted: cannot lock fleet '{fleet}'"))
+        }
+    })
 }
 
 /// Keep `current_raw` under `history/`, then replace `fleet.yaml` with
 /// `new_raw` by temp-file + rename. Both files are created fresh (`O_EXCL`),
 /// so nothing already at those names — a leftover, a link — is written
-/// through. Returns where the old version went.
+/// through. Just before the rename the live file is read again: if it is no
+/// longer `current_raw` — a writer that does not take the fleet lock, such
+/// as a hand edit — nothing is replaced, so no version is lost unbacked.
+/// Returns where the old version went.
 fn apply(mur_home: &Path, fleet: &str, current_raw: &str, new_raw: &str) -> Result<PathBuf> {
     let path = fleet_yaml_path(mur_home, fleet).map_err(anyhow::Error::msg)?;
     let dir = store::fleet_dir(mur_home, fleet);
     let history = dir.join(FLEET_HISTORY_DIR);
     std::fs::create_dir_all(&history).with_context(|| format!("create {}", history.display()))?;
-    let kept = keep_version(&history, current_raw)?;
-    prune_history(&history);
 
     let mut tmp = tempfile::Builder::new()
         .prefix(".fleet.")
@@ -331,10 +324,44 @@ fn apply(mur_home: &Path, fleet: &str, current_raw: &str, new_raw: &str) -> Resu
     tmp.write_all(new_raw.as_bytes())
         .and_then(|()| tmp.as_file().sync_all())
         .context("write the new fleet.yaml")?;
+
+    before_swap_hook(&path);
+    let live = std::fs::read(&path).with_context(|| format!("re-read {}", path.display()))?;
+    if content_sha256(&live) != content_sha256(current_raw.as_bytes()) {
+        bail!(
+            "not accepted: {} changed while this accept was running; nothing was replaced — \
+             review the proposal again",
+            path.display()
+        );
+    }
+    let kept = keep_version(&history, current_raw)?;
+    prune_history(&history);
     tmp.persist(&path)
         .map_err(|e| e.error)
         .with_context(|| format!("rename to {}", path.display()))?;
     Ok(kept)
+}
+
+/// Remove the accepted proposal file. Tests inject a failure here instead
+/// of relying on permission bits, which root ignores.
+fn remove_accepted(path: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if tests::FAIL_CLEANUP.with(std::cell::Cell::get) {
+        return Err(std::io::Error::other("injected cleanup failure"));
+    }
+    std::fs::remove_file(path)
+}
+
+/// Test seam: runs between the last write and the final re-read, so a test
+/// can stage an edit that lands mid-accept. A no-op outside tests.
+#[cfg(not(test))]
+fn before_swap_hook(_path: &Path) {}
+
+#[cfg(test)]
+fn before_swap_hook(path: &Path) {
+    if let Some(f) = tests::BEFORE_SWAP.with(|h| h.borrow_mut().take()) {
+        f(path);
+    }
 }
 
 /// Write `raw` to a new, uniquely named file in `history`. The name is the

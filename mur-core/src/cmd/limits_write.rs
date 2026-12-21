@@ -50,12 +50,13 @@ pub fn apply_patch(current: Option<Limits>, patch: &Patch) -> Result<Option<Limi
 }
 
 pub fn write_fleet_limits(mur_home: &Path, name: &str, patch: &Patch) -> Result<()> {
-    let mut fleet = crate::cmd::fleet::store::load_fleet(mur_home, name)?;
-    // A legacy fleet's first write materialises the derived block, so the
-    // user edits what `mur limits` showed them, not a hidden loop.* field.
-    let current = fleet.limits_or_legacy();
-    fleet.limits = apply_patch(current, patch).map_err(|e| anyhow!("{e}"))?;
-    crate::cmd::fleet::store::save_fleet(mur_home, &fleet)?;
+    crate::cmd::fleet::store::update_fleet(mur_home, name, |fleet| {
+        // A legacy fleet's first write materialises the derived block, so the
+        // user edits what `mur limits` showed them, not a hidden loop.* field.
+        let current = fleet.limits_or_legacy();
+        fleet.limits = apply_patch(current, patch).map_err(|e| anyhow!("{e}"))?;
+        Ok(())
+    })?;
     println!("limits for fleet '{name}' updated — takes effect on its next run");
     Ok(())
 }
@@ -150,15 +151,16 @@ pub fn remove_stale_key(
     use crate::cmd::limits::Target;
     match (target, key) {
         (Target::Fleet(name), "loop.max_iterations" | "loop.budget_usd" | "loop.deadline") => {
-            let mut fleet = crate::cmd::fleet::store::load_fleet(mur_home, name)?;
-            if let Some(lc) = fleet.loop_cfg.as_mut() {
-                match key {
-                    "loop.max_iterations" => lc.max_iterations = 0,
-                    "loop.budget_usd" => lc.budget_usd = 0.0,
-                    _ => lc.deadline.clear(),
+            crate::cmd::fleet::store::update_fleet(mur_home, name, |fleet| {
+                if let Some(lc) = fleet.loop_cfg.as_mut() {
+                    match key {
+                        "loop.max_iterations" => lc.max_iterations = 0,
+                        "loop.budget_usd" => lc.budget_usd = 0.0,
+                        _ => lc.deadline.clear(),
+                    }
                 }
-            }
-            crate::cmd::fleet::store::save_fleet(mur_home, &fleet)
+                Ok(())
+            })
         }
         (Target::Agent(name), "hitl.max_iterations" | "hitl.max_tokens") => {
             let (path, mut profile) = crate::cmd::agent::load_profile_for_edit(name)?;

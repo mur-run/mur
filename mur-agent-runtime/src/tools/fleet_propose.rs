@@ -16,6 +16,7 @@ use mur_common::fleet_proposal::{
     FLEET_PROPOSAL_DIR, FLEET_PROPOSE_TOOL, FleetProposal, check_identity, content_sha256,
     fleet_yaml_path, parse_fleet,
 };
+use mur_common::pinned_dir::PinnedDir;
 use std::path::Path;
 
 pub const FLEET_PROPOSE: &str = FLEET_PROPOSE_TOOL;
@@ -110,8 +111,9 @@ say that you have proposed the change, not that it is made."
             proposed_at: chrono::Utc::now().to_rfc3339(),
         };
         let id = proposal.id();
-        let dir = self.agent_home.join(FLEET_PROPOSAL_DIR);
-        ensure_real_dir(&dir)?;
+        // Opened once; every write, rename and unlink below goes through this
+        // handle, so swapping the path for a link afterwards changes nothing.
+        let dir = pin_proposal_dir(&self.agent_home.join(FLEET_PROPOSAL_DIR))?;
         // One live proposal per fleet from this agent: a revision replaces the
         // draft it revises, so the reviewer never accepts a superseded one.
         supersede(&dir, &fleet, &id);
@@ -130,60 +132,70 @@ say that you have proposed the change, not that it is made."
     }
 }
 
-/// Create `dir` if missing and refuse it when it is a symlink. The agent owns
-/// its home and can plant links there; the runtime writes with more reach
-/// than the agent, so it must not follow one out of the proposal directory.
-fn ensure_real_dir(dir: &Path) -> Result<(), ToolError> {
+/// Create `dir` if missing, then pin it: opened once without following a
+/// symlink at it. The agent owns its home and can plant links there; the
+/// runtime writes with more reach than the agent, so it must never be led
+/// out of the proposal directory — not at the check, and not after it.
+fn pin_proposal_dir(dir: &Path) -> Result<PinnedDir, ToolError> {
     match std::fs::symlink_metadata(dir) {
-        Ok(m) if m.file_type().is_symlink() => Err(ToolError::Execution(format!(
-            "{} is a symlink; proposals are only written to a real directory",
-            dir.display()
-        ))),
-        Ok(m) if m.is_dir() => Ok(()),
-        Ok(_) => Err(ToolError::Execution(format!(
-            "{} exists and is not a directory",
-            dir.display()
-        ))),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => std::fs::create_dir_all(dir)
-            .map_err(|e| ToolError::Execution(format!("create proposal dir: {e}"))),
-        Err(e) => Err(ToolError::Execution(format!("inspect proposal dir: {e}"))),
+            .map_err(|e| ToolError::Execution(format!("create proposal dir: {e}")))?,
+        Err(e) => return Err(ToolError::Execution(format!("inspect proposal dir: {e}"))),
+        Ok(_) => {}
     }
+    PinnedDir::open(dir).map_err(|e| {
+        ToolError::Execution(format!(
+            "{} is not a real directory (a symlink, or not a directory) — proposals are only \
+             written to one: {e}",
+            dir.display()
+        ))
+    })
 }
 
 /// Write `name` in `dir` without following anything already at that path:
-/// the bytes go to a freshly created (`O_EXCL`) temp file, which is then
-/// renamed over the name — a rename replaces a planted symlink itself, never
-/// the file it points at.
-fn write_no_follow(dir: &Path, name: &str, body: &[u8]) -> Result<(), ToolError> {
+/// the bytes go to a freshly created (`O_EXCL`) temp file inside the pinned
+/// directory, which is then renamed over the name — a rename replaces a
+/// planted symlink itself, never the file it points at.
+fn write_no_follow(dir: &PinnedDir, name: &str, body: &[u8]) -> Result<(), ToolError> {
     use std::io::Write;
     let err = |e: std::io::Error| ToolError::Execution(format!("write proposal: {e}"));
-    let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(err)?;
-    tmp.write_all(body).map_err(err)?;
-    tmp.persist(dir.join(name)).map_err(|e| err(e.error))?;
+    let tmp = format!(".{}.tmp", uuid::Uuid::now_v7().simple());
+    let written = dir
+        .create_new(&tmp)
+        .and_then(|mut f| f.write_all(body).and_then(|()| f.sync_all()))
+        .and_then(|()| dir.rename(&tmp, name));
+    if let Err(e) = written {
+        let _ = dir.unlink(&tmp);
+        return Err(err(e));
+    }
     Ok(())
 }
 
 /// Remove this agent's earlier proposals for `fleet`. Best-effort: a file
 /// that cannot be read is left for the user to decline, never deleted on a
-/// guess, and a failure here must not lose the new proposal.
-fn supersede(dir: &Path, fleet: &str, keep_id: &str) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
+/// guess, and a failure here must not lose the new proposal. Only regular
+/// files are read; a link or FIFO is skipped, never followed or blocked on.
+fn supersede(dir: &PinnedDir, fleet: &str, keep_id: &str) {
+    use std::io::Read;
+    let Ok(names) = dir.names() else {
         return;
     };
-    for e in entries.flatten() {
-        let p = e.path();
-        if p.extension().is_none_or(|x| x != "yaml")
-            || p.file_stem().is_some_and(|s| s == keep_id)
-            || e.file_type().is_ok_and(|t| !t.is_file())
-        {
+    let keep = format!("{keep_id}.yaml");
+    for name in names {
+        if !name.ends_with(".yaml") || name == keep {
             continue;
         }
-        let same_fleet = std::fs::read_to_string(&p)
-            .ok()
-            .and_then(|b| serde_yaml_ng::from_str::<FleetProposal>(&b).ok())
-            .is_some_and(|old| old.fleet == fleet);
+        let Ok(Some(mut f)) = dir.open_regular(&name) else {
+            continue;
+        };
+        let mut body = String::new();
+        if f.read_to_string(&mut body).is_err() {
+            continue;
+        }
+        let same_fleet =
+            serde_yaml_ng::from_str::<FleetProposal>(&body).is_ok_and(|old| old.fleet == fleet);
         if same_fleet {
-            let _ = std::fs::remove_file(&p);
+            let _ = dir.unlink(&name);
         }
     }
 }

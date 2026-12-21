@@ -1,4 +1,4 @@
-//! The requests directory, pinned once and then used only through that handle.
+//! A directory in an agent-writable tree, pinned once and then used only through that handle.
 //!
 //! The directory sits in a tree the agent can write. Checking the path and
 //! then reading or deleting by path again leaves a window in which the agent
@@ -60,6 +60,23 @@ impl PinnedDir {
         rustix::fs::unlinkat(&self.fd, name, rustix::fs::AtFlags::empty())?;
         Ok(())
     }
+
+    /// Create `name` fresh (`O_EXCL`, owner-only) inside the pinned
+    /// directory. Fails if anything — a file, a planted link — is there.
+    pub fn create_new(&self, name: &str) -> io::Result<File> {
+        use rustix::fs::{Mode, OFlags, openat};
+        let flags =
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let fd = openat(&self.fd, name, flags, Mode::from_raw_mode(0o600))?;
+        Ok(File::from(fd))
+    }
+
+    /// Rename `from` to `to`, both inside the pinned directory. A link at
+    /// `to` is replaced itself, never written through.
+    pub fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        rustix::fs::renameat(&self.fd, from, &self.fd, to)?;
+        Ok(())
+    }
 }
 
 /// No `openat` family: check the path, then act on it. The window is the
@@ -98,4 +115,19 @@ impl PinnedDir {
     pub fn unlink(&self, name: &str) -> io::Result<()> {
         std::fs::remove_file(self.path.join(name))
     }
+
+    pub fn create_new(&self, name: &str) -> io::Result<File> {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(self.path.join(name))
+    }
+
+    pub fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        std::fs::rename(self.path.join(from), self.path.join(to))
+    }
 }
+
+#[cfg(test)]
+#[path = "pinned_dir_tests.rs"]
+mod tests;

@@ -285,7 +285,7 @@ fn a_second_accept_is_refused_while_one_is_running() {
     let err = cmd_accept(home, "coder", &id, false)
         .unwrap_err()
         .to_string();
-    assert!(err.contains("another `mur fleet proposal accept`"), "{err}");
+    assert!(err.contains("another command is changing fleet"), "{err}");
     assert_eq!(on_disk(home), CURRENT);
     assert!(history(home).is_empty());
     drop(held);
@@ -293,21 +293,104 @@ fn a_second_accept_is_refused_while_one_is_running() {
     assert_eq!(on_disk(home), PROPOSED);
 }
 
-#[cfg(unix)]
+/// A staged action for [`BEFORE_SWAP`].
+type SwapHook = Box<dyn FnOnce(&Path)>;
+
+thread_local! {
+    /// Set by a test to make [`remove_accepted`] fail.
+    pub(super) static FAIL_CLEANUP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Run once by [`apply`] just before its final re-read of `fleet.yaml`.
+    pub(super) static BEFORE_SWAP: std::cell::RefCell<Option<SwapHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 #[test]
 fn a_proposal_that_cannot_be_cleaned_up_still_reports_the_accept() {
-    use std::os::unix::fs::PermissionsExt;
     let (tmp, id) = setup(CURRENT, PROPOSED);
     let home = tmp.path();
-    let dir = proposal_dir(home, "coder");
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
-    // Root ignores the mode bits; the case cannot be staged there.
-    let staged = std::fs::File::create(dir.join("probe")).is_err();
+    FAIL_CLEANUP.with(|c| c.set(true));
     let res = cmd_accept(home, "coder", &id, false);
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-    if staged {
-        res.unwrap();
-        assert_eq!(on_disk(home), PROPOSED);
-        assert_eq!(history(home).len(), 1);
-    }
+    FAIL_CLEANUP.with(|c| c.set(false));
+    res.unwrap();
+    assert_eq!(on_disk(home), PROPOSED);
+    let kept = history(home);
+    assert_eq!(kept.len(), 1);
+    assert_eq!(std::fs::read_to_string(&kept[0]).unwrap(), CURRENT);
+    assert!(
+        proposal_dir(home, "coder")
+            .join(format!("{id}.yaml"))
+            .is_file(),
+        "the cleanup really failed, so the proposal is still there to decline"
+    );
+}
+
+// ── Re-review of PR #3009 ──
+
+/// A writer outside the fleet lock (a hand edit) lands after the hash check
+/// and before the swap: the accept must not replace it.
+#[test]
+fn an_edit_that_lands_mid_accept_is_never_overwritten() {
+    let (tmp, id) = setup(CURRENT, PROPOSED);
+    let home = tmp.path();
+    const HAND_EDIT: &str = "name: council\nchannel_id: fleet-council\nmembers: [a, b, c]\n";
+    BEFORE_SWAP.with(|h| {
+        *h.borrow_mut() = Some(Box::new(|p: &Path| std::fs::write(p, HAND_EDIT).unwrap()));
+    });
+    let err = cmd_accept(home, "coder", &id, false)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("changed while this accept was running"),
+        "{err}"
+    );
+    assert_eq!(on_disk(home), HAND_EDIT);
+    assert!(
+        history(home).is_empty(),
+        "nothing replaced, nothing backed up"
+    );
+    assert!(
+        proposal_dir(home, "coder")
+            .join(format!("{id}.yaml"))
+            .is_file()
+    );
+}
+
+/// `mur fleet` edits take the same lock, so an accept never interleaves with
+/// one: while an edit holds it, accept is refused and the edit is kept.
+#[test]
+fn accept_and_fleet_edits_share_one_lock() {
+    let (tmp, id) = setup(CURRENT, PROPOSED);
+    let home = tmp.path();
+    let held = store::lock_fleet(home, "council", store::LockWait::Try).unwrap();
+    let err = cmd_accept(home, "coder", &id, false)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("another command is changing fleet"), "{err}");
+    assert_eq!(on_disk(home), CURRENT);
+    drop(held);
+
+    let accept_lock = hold_accept_lock(home, "council").unwrap();
+    assert!(
+        store::lock_fleet(home, "council", store::LockWait::Try)
+            .unwrap_err()
+            .is::<store::LockBusy>(),
+        "an edit sees the accept's hold"
+    );
+    drop(accept_lock);
+}
+
+/// Only contention reads as "busy"; a lock that cannot be taken at all says
+/// why and where, so the user does not retry it forever.
+#[cfg(unix)]
+#[test]
+fn a_lock_that_cannot_be_opened_is_not_reported_as_busy() {
+    let (tmp, id) = setup(CURRENT, PROPOSED);
+    let home = tmp.path();
+    // A directory where the lock file goes: opening it fails for every user,
+    // root included.
+    std::fs::create_dir(store::fleet_dir(home, "council").join(store::FLEET_LOCK_FILE)).unwrap();
+    let err = format!("{:#}", cmd_accept(home, "coder", &id, false).unwrap_err());
+    assert!(!err.contains("another command"), "{err}");
+    assert!(err.contains(store::FLEET_LOCK_FILE), "{err}");
+    assert_eq!(on_disk(home), CURRENT);
 }
