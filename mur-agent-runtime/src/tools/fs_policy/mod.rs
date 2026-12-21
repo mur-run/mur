@@ -613,7 +613,7 @@ fn decide_read(
     if under_any_or_worktree(&fs.read, canonical) || under_any_or_worktree(&fs.write, canonical) {
         return Ok(());
     }
-    if under_skills_root(canonical, chain) {
+    if under_skills_root(canonical, chain) || under_fleets_root(canonical, chain) {
         return Ok(());
     }
     Err((ReadRefusal::NoGrant, ""))
@@ -632,6 +632,16 @@ fn decide_read(
 /// Never a write grant: installs go through `mur skill install`.
 fn under_skills_root(canonical: &Path, chain: &crate::sandbox::launch_chain::LaunchChain) -> bool {
     crate::agent_paths::skills_root(chain.agent_self_home())
+        .is_ok_and(|root| under_any(&[root.to_string_lossy().into_owned()], canonical))
+}
+
+/// The fleet definitions (#2995): readable by every agent, as the sandbox
+/// already allows, so a member can `read_file` its fleet's `assets/` (and an
+/// `ask` answer can cite them). Same shape as [`under_skills_root`]: the root
+/// comes from the `agent_paths` helper the kernel grant uses, it is a literal
+/// prefix check with no worktree hop, and it is never a write grant.
+fn under_fleets_root(canonical: &Path, chain: &crate::sandbox::launch_chain::LaunchChain) -> bool {
+    crate::agent_paths::fleets_root(chain.agent_self_home())
         .is_ok_and(|root| under_any(&[root.to_string_lossy().into_owned()], canonical))
 }
 
@@ -738,6 +748,8 @@ fn own_read_decision(
 mod consult_tests;
 #[cfg(test)]
 mod effective_tests;
+#[cfg(test)]
+mod fleets_root_tests;
 #[cfg(test)]
 mod shared_area_tests;
 #[cfg(test)]

@@ -468,9 +468,12 @@ impl SandboxPolicy {
                 mur_home.join("config.yaml"),
                 mur_common::limits::global_limits_dir(mur_home),
                 mur_home.join("compress.yaml"),
-                mur_home.join("fleets"),
             ]
             .into_iter()
+            // Fleet definitions: `channel/delegate` reads `fleet.yaml`. From
+            // the same helper as the file tools' read gate (#2995), so
+            // `read_file` admits exactly what `bash` can read here.
+            .chain(crate::agent_paths::fleets_root(agent_home).ok())
             // The shared skill store: `skills/get` serves manifests from
             // it and the skill index hashes it. Since the seal moved
             // before the tokio runtime (GHSA-j8mv-27gx-x7xj) these reads
