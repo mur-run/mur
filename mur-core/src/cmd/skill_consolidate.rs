@@ -1,6 +1,5 @@
 //! CLI dispatcher for `mur skill consolidate` (M5b + M6c.1).
 
-use std::io::IsTerminal;
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -15,17 +14,17 @@ pub async fn cmd_consolidate(
     apply: bool,
     method: ConsolidateMethod,
     llm_adjudicate: bool,
+    yes: bool,
 ) -> Result<()> {
-    if apply && std::io::stdin().is_terminal() {
-        eprint!(
-            "About to apply consolidation changes (archive orphans, deprecate duplicates). Continue? [y/N] "
-        );
-        let mut line = String::new();
-        std::io::stdin().read_line(&mut line)?;
-        if line.trim().to_lowercase() != "y" {
-            println!("Aborted.");
-            return Ok(());
-        }
+    if apply
+        && !dry_run
+        && !crate::cmd::consent::confirm_apply_on_terminal(
+            yes,
+            "About to apply consolidation changes (archive orphans, deprecate duplicates)",
+        )?
+    {
+        println!("Aborted.");
+        return Ok(());
     }
 
     let cfg = mur_common::config::Config::load_or_default(&home.join("config.yaml"));

@@ -230,8 +230,12 @@ fn apply_seccomp_denylist() -> anyhow::Result<()> {
         i64::from(libc::SYS_pivot_root),
     ];
 
-    let rules: BTreeMap<i64, Vec<seccompiler::SeccompRule>> =
+    let mut rules: BTreeMap<i64, Vec<seccompiler::SeccompRule>> =
         syscalls.iter().map(|&nr| (nr, vec![])).collect();
+    // Spec 2026-12-06 D4: no terminal-injection ioctls, for every agent.
+    #[allow(clippy::useless_conversion)]
+    let ioctl_nr = i64::from(libc::SYS_ioctl);
+    rules.insert(ioctl_nr, tty_injection_rules()?);
 
     let filter = SeccompFilter::new(
         rules,
@@ -251,6 +255,45 @@ fn apply_seccomp_denylist() -> anyhow::Result<()> {
     seccompiler::apply_filter_all_threads(&prog).context("apply seccomp filter")?;
 
     Ok(())
+}
+
+/// `ioctl` commands that push input into a terminal: `TIOCSTI` fakes a
+/// keystroke, `TIOCLINUX` subcode 3 (`TIOCL_PASTESEL`) pastes the console
+/// selection as input. The whole ioctl is refused, every subcode. The kernel
+/// already limits `TIOCSTI` to the caller's controlling terminal (or
+/// `CAP_SYS_ADMIN`), and 6.2+ can turn it off with `legacy_tiocsti=0`; but on
+/// older kernels, or where that sysctl stays 1, an agent whose runtime was
+/// started in the foreground of the user's terminal shares that controlling
+/// tty and could type into the shell. Nothing legitimate in an agent needs
+/// either, so both are refused regardless of kernel.
+#[cfg(target_os = "linux")]
+// `libc::Ioctl` is `c_ulong` (= `u64` on 64-bit glibc, the only targets the
+// seccomp filter is built for) but `c_int` on musl; both command numbers are
+// small positives, so the cast is lossless either way.
+#[allow(clippy::unnecessary_cast)]
+pub(crate) const TTY_INJECTION_IOCTLS: [u64; 2] = [libc::TIOCSTI as u64, libc::TIOCLINUX as u64];
+
+/// One rule per command; the rules OR together. `Dword` compares only the low
+/// 32 bits of the argument, which is what the kernel uses: `cmd` is
+/// truncated to `unsigned int`, so a 64-bit equality check is bypassed by
+/// setting high bits.
+#[cfg(target_os = "linux")]
+fn tty_injection_rules() -> anyhow::Result<Vec<seccompiler::SeccompRule>> {
+    use seccompiler::{SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompRule};
+    const IOCTL_CMD_ARG: u8 = 1;
+    TTY_INJECTION_IOCTLS
+        .iter()
+        .map(|&cmd| {
+            let cond = SeccompCondition::new(
+                IOCTL_CMD_ARG,
+                SeccompCmpArgLen::Dword,
+                SeccompCmpOp::Eq,
+                cmd,
+            )
+            .context("build ioctl condition")?;
+            SeccompRule::new(vec![cond]).context("build ioctl rule")
+        })
+        .collect()
 }
 
 /// Split write grants into those Landlock can safely install and those it
@@ -282,6 +325,8 @@ mod literal_exec_probe;
 mod redirected_interp_probe;
 #[cfg(all(test, target_os = "linux"))]
 mod strict_exec_probe;
+#[cfg(all(test, target_os = "linux"))]
+mod tiocsti_probe;
 #[cfg(all(test, target_os = "linux"))]
 mod unix_connect_probe;
 #[cfg(all(test, target_os = "linux"))]

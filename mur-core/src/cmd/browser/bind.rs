@@ -11,7 +11,7 @@
 //! `/browser live`'s save path but refuses if the entries changed since the
 //! user reviewed them; each write appends a `profile_bound` trace event.
 
-use std::io::{BufRead, IsTerminal, Write};
+use std::io::{BufRead, Write};
 
 use anyhow::Result;
 use mur_common::agent::{McpNetMode, McpServerEntry};
@@ -324,7 +324,7 @@ fn refusal(agent: &str, site: &str, plan: &BindPlan) -> String {
 /// `Consent::Impossible` rule of `setup.rs`). Best-effort: the profile is
 /// already saved, so a failure here is reported, never propagated.
 pub(crate) fn after_auth(home: &std::path::Path, site: &str, out: &mut dyn Write) {
-    if let Err(e) = offer(home, site, std::io::stdin().is_terminal(), out) {
+    if let Err(e) = offer(home, site, mur_common::presence::human_stdin(), out) {
         let _ = writeln!(out, "could not offer a binding for {site:?}: {e:#}");
     }
 }

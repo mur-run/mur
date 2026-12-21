@@ -15,7 +15,7 @@
 //!   who later opened them up is not overridden on a re-run;
 //! - fleet channels are not touched: sessions create their own.
 
-use std::io::{BufRead, IsTerminal, Write};
+use std::io::{BufRead, Write};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
@@ -439,7 +439,7 @@ fn session_stuck(mur_home: &Path) -> Result<Stuck> {
 
 pub fn cmd_review_setup(mur_home: &Path, args: SetupArgs) -> Result<()> {
     let interactive = !args.no_interactive;
-    if interactive && !std::io::stdin().is_terminal() {
+    if interactive && !mur_common::presence::human_stdin() {
         bail!(
             "`review-setup` is interactive; in scripts pass --no-interactive \
              (with --main / --reviewer / --main-model / --reviewer-model as needed)"

@@ -425,6 +425,7 @@ pub fn build_sbpl_profile(policy: &SandboxPolicy) -> String {
         lines.push(format!("(deny file-write* (subpath \"{p}\"))"));
     }
     lines.extend(compress_store_denies(&policy.launch_chain));
+    lines.push(user_tty_read_deny());
 
     // No-delete paths (#2582): writable, but unlink/rmdir is refused whatever
     // spelling the agent uses. Last-match-wins, so this must follow every
@@ -549,8 +550,22 @@ pub fn build_sbpl_profile(policy: &SandboxPolicy) -> String {
     lines.join("\n")
 }
 
-/// The SBPL allow for one loopback carve-out port.
+/// Spec 2026-12-06 D4 (macOS part): no path open of a pseudo-terminal slave.
+/// Without this an agent can `open("/dev/ttys000", O_RDONLY)` and race the
+/// user's shell for keystrokes (write is already refused by the baseline).
+/// Emitted for every agent, after every read allow.
 ///
+/// Scope, exactly: this refuses opening `/dev/ttysN` by path. It does not
+/// touch a tty fd the agent already holds — its own inherited stdio, or the
+/// controlling terminal of a runtime started in the foreground of a shell —
+/// because SBPL checks path opens, not existing fds. `/dev/tty` and
+/// `/dev/console` are outside the pattern.
+pub(crate) const USER_TTY_REGEX: &str = r"^/dev/ttys[0-9]+$";
+
+fn user_tty_read_deny() -> String {
+    format!("(deny file-read* (regex #\"{USER_TTY_REGEX}\"))")
+}
+
 /// SBPL's `localhost` host means "any address of THIS machine", not just
 /// 127.0.0.1. Measured on macOS with `sandbox-exec` (#2541):
 ///
@@ -566,6 +581,8 @@ pub fn build_sbpl_profile(policy: &SandboxPolicy) -> String {
 /// URL naming `localhost` or `[::1]`, recorded in
 /// `net_allow_loopback_v6_ports`). Only those ports keep `tcp` and accept the
 /// `fe80::1` peer.
+///
+/// The SBPL allow for one loopback carve-out port.
 fn loopback_tcp_rule(policy: &SandboxPolicy, port: u16) -> String {
     let family = if policy.net_allow_loopback_v6_ports.contains(&port) {
         "tcp"
@@ -575,26 +592,13 @@ fn loopback_tcp_rule(policy: &SandboxPolicy, port: u16) -> String {
     format!("(allow network-outbound (remote {family} \"localhost:{port}\"))")
 }
 
-/// See [`super::current_process_sealed`]. `sandbox_check(pid, NULL, 0)`
-/// returns non-zero when `pid` runs under any sandbox profile.
+/// See [`super::current_process_sealed`]. The kernel query lives in
+/// `mur_common::presence` so consent gates in `mur-core` share it.
 pub(super) fn current_process_sealed() -> bool {
-    pid_sealed(unsafe { libc::getpid() })
-}
-
-fn pid_sealed(pid: libc::pid_t) -> bool {
-    // SAFETY: plain libSystem call; a NULL operation with no filter
-    // arguments only queries whether a profile is attached.
-    unsafe { sandbox_check(pid, std::ptr::null(), 0) != 0 }
+    mur_common::presence::process_sealed()
 }
 
 unsafe extern "C" {
-    fn sandbox_check(
-        pid: libc::pid_t,
-        operation: *const libc::c_char,
-        filter_type: libc::c_int,
-        ...
-    ) -> libc::c_int;
-
     fn sandbox_init_with_parameters(
         profile: *const libc::c_char,
         flags: u64,
@@ -616,5 +620,7 @@ mod own_home_deny_tests;
 mod strict_e2e_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tty_deny_tests;
 #[cfg(test)]
 mod write_deny_tests;

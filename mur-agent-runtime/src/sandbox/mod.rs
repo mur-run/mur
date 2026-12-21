@@ -181,6 +181,9 @@ pub struct SandboxedError {
     pub op: String,
 }
 
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod presence_probe;
+
 #[cfg(test)]
 mod tests {
     use super::*;

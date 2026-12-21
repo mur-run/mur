@@ -37,7 +37,7 @@ fn confirm_fuzzy_run(
     eprintln!(
         "⚠ No workflow named \"{query}\". Closest match (via {via}{score_str}): \"{resolved}\"."
     );
-    if !std::io::IsTerminal::is_terminal(&io::stdin()) {
+    if !mur_common::presence::human_stdin() {
         eprintln!(
             "Refusing to auto-run a fuzzy-matched workflow non-interactively. \
              Re-run with the exact name, `--prompt` to inspect, or `--yes` to confirm."

@@ -226,8 +226,8 @@ fn confirm_install(cap: &Capability, yes: bool) -> Result<bool> {
             cap.entitlements.network_hosts.join(", ")
         );
     }
-    use std::io::{self, IsTerminal, Write};
-    if !io::stdin().is_terminal() {
+    use std::io::{self, Write};
+    if !mur_common::presence::human_stdin() {
         bail!("not a TTY — re-run with --yes to install non-interactively");
     }
     print!("Proceed? [y/N] ");

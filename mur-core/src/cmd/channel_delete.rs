@@ -23,7 +23,7 @@
 //! - a pending HITL request refuses without `--force`;
 //! - an ambiguous handle deletes nothing and lists the matches.
 
-use std::io::{BufRead, IsTerminal, Write};
+use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
@@ -58,7 +58,7 @@ pub enum Outcome {
 
 pub fn run(mur_home: &Path, handle: &str, yes: bool, force: bool) -> Result<i32> {
     let stdin = std::io::stdin();
-    let interactive = stdin.is_terminal();
+    let interactive = mur_common::presence::human_stdin();
     let mut lock = stdin.lock();
     let confirm = if yes {
         Confirm::Yes
