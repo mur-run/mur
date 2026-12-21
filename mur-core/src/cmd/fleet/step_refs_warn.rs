@@ -173,6 +173,8 @@ mod tests {
         (tmp, serde_yaml::from_str(&yaml).unwrap())
     }
 
+    /// Every text-bearing event in the channel. Each one must be a
+    /// control-plane note: a regression to a plain message fails here.
     fn channel_notes(home: &Path, channel_id: &str) -> Vec<String> {
         mur_channel::ChannelService::open(home)
             .unwrap()
@@ -180,16 +182,16 @@ mod tests {
             .unwrap()
             .iter()
             .filter_map(|e| {
-                e.payload
-                    .get("text")
-                    .and_then(|t| t.as_str())
-                    .map(str::to_owned)
+                let text = e.payload.get("text").and_then(|t| t.as_str())?;
+                assert_eq!(e.kind, mur_common::channel::EventKind::Note, "{text}");
+                assert_eq!(e.actor, mur_common::channel::ChannelActor::System, "{text}");
+                Some(text.to_owned())
             })
             .collect()
     }
 
-    /// #2993: the run-time warning reaches the channel, as one note carrying
-    /// exactly the stderr text.
+    /// #2993: the run-time warning reaches the channel as one note whose text
+    /// is the stderr text with its trailing newline trimmed.
     #[test]
     fn findings_post_one_channel_note_matching_stderr() {
         let _env = mur_common::test_env::EnvGuard::unset(["MUR_CHANNEL_REQUIRE_SIG"]);
@@ -204,7 +206,7 @@ mod tests {
         assert_eq!(
             channel_notes(tmp.path(), &fleet.channel_id),
             vec![out.trim_end().to_owned()],
-            "one note, same text as stderr"
+            "one note, stderr text minus its trailing newline"
         );
     }
 
