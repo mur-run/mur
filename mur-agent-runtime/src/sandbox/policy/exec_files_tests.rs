@@ -63,6 +63,7 @@ fn judge<'a>(
     ExecJudge {
         unredirectable,
         readable,
+        executable: readable,
         grantable,
     }
 }

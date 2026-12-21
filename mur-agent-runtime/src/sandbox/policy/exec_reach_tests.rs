@@ -357,3 +357,25 @@ fn strict_redirected_name_cannot_make_a_readable_file_executable() {
     let allow = pol(SpawnMode::Allowlist).exec_grant_files();
     assert!(allow.contains(&link), "{allow:?}");
 }
+
+/// #2965 counterpart: a regular file in a write grant that the user names
+/// itself opens exactly what it spells, so Strict still binds it — the
+/// narrowing applies only to a name that opens a different file.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn strict_still_binds_an_allowlisted_literal_in_a_write_grant() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(tmp.path()).unwrap();
+    let work = root.join("work");
+    std::fs::create_dir(&work).unwrap();
+    let lit = work.join("tool");
+    std::fs::write(&lit, b"#!/bin/sh\n").unwrap();
+    let pol = SandboxPolicy {
+        spawn_mode: SpawnMode::Strict,
+        fs_write: vec![work.clone()],
+        spawn_allowed_paths: vec![lit.clone()],
+        ..SandboxPolicy::default()
+    };
+    let files = pol.exec_grant_files();
+    assert!(files.contains(&lit), "{files:?}");
+}
