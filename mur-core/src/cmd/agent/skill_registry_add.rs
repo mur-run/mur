@@ -401,8 +401,11 @@ pub async fn cmd_skill_registry_add(
 
     gate(&consent, accept)?;
 
+    // The registry version ships no asset dirs: installing it over a local
+    // bundle removes them, which needs `--yes` (#2991). The check and the
+    // write share one dir and one lock inside `cmd_skill_add_registry`.
     let path = skill_registry::skill_yaml_path(&dir, skill, &consent.version);
-    super::skill::cmd_skill_add(agent, &path.to_string_lossy())?;
+    super::skill::cmd_skill_add_registry(agent, &path, accept)?;
 
     // Pin content hash + signer key in the trust store for future drift detection.
     {

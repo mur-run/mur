@@ -75,6 +75,108 @@ pub(crate) fn install_bundle(
     })
 }
 
+/// Whether a registry install may remove asset dirs a previous local
+/// bundle install left behind. Only the user's `--yes` is [`Allow`];
+/// unattended callers always pass [`Refuse`].
+///
+/// [`Allow`]: AssetLossPolicy::Allow
+/// [`Refuse`]: AssetLossPolicy::Refuse
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AssetLossPolicy {
+    Refuse,
+    Allow,
+}
+
+impl AssetLossPolicy {
+    pub(crate) fn from_accept(accept: bool) -> Self {
+        if accept { Self::Allow } else { Self::Refuse }
+    }
+}
+
+/// Install `manifest` alone into `dest_dir`, replacing a previous (local
+/// bundle) install wholesale. Same lock and swap as [`install_bundle`],
+/// with nothing staged but the manifest, so the old assets go only if the
+/// new manifest lands. Used for registry installs, whose `versions/<v>.yaml`
+/// carries no bundle (#2991).
+///
+/// Under [`AssetLossPolicy::Refuse`] the asset check runs again *after*
+/// taking the lock: a caller's earlier check can be overtaken by a local
+/// install landing in between, and only the locked check is authoritative.
+pub(crate) fn install_manifest_only(
+    skill: &str,
+    dest_dir: &Path,
+    manifest: &SkillManifest,
+    policy: AssetLossPolicy,
+) -> Result<()> {
+    install_manifest_only_with(skill, dest_dir, manifest, policy, &mut |_, a, b| {
+        fs::rename(a, b)
+    })
+}
+
+/// [`install_manifest_only`] with the swap's rename injectable.
+pub(crate) fn install_manifest_only_with(
+    skill: &str,
+    dest_dir: &Path,
+    manifest: &SkillManifest,
+    policy: AssetLossPolicy,
+    rename: &mut RenameFn<'_>,
+) -> Result<()> {
+    install_manifest_only_locking(skill, dest_dir, manifest, policy, rename, &mut lock_skill)
+}
+
+/// [`install_manifest_only_with`] with lock acquisition injectable, so a
+/// test can land a local install exactly while this one waits for the lock.
+pub(crate) fn install_manifest_only_locking(
+    skill: &str,
+    dest_dir: &Path,
+    manifest: &SkillManifest,
+    policy: AssetLossPolicy,
+    rename: &mut RenameFn<'_>,
+    acquire: &mut dyn FnMut(&Path) -> Result<fs::File>,
+) -> Result<()> {
+    let _lock = acquire(dest_dir)?;
+    refuse_asset_loss(skill, dest_dir, policy == AssetLossPolicy::Allow)?;
+    let created_dest = !dest_dir.exists();
+    fs::create_dir_all(dest_dir).with_context(|| format!("create {}", dest_dir.display()))?;
+    let res = install_locked(&[], dest_dir, manifest, rename);
+    if res.is_err() && created_dest {
+        let _ = fs::remove_dir(dest_dir);
+    }
+    res
+}
+
+/// Asset dirs currently installed in `dest_dir`, in [`BUNDLE_ASSET_DIRS`]
+/// order. A missing `dest_dir` has none.
+pub(crate) fn local_asset_dirs(dest_dir: &Path) -> Result<Vec<&'static str>> {
+    let mut found = Vec::new();
+    for asset in BUNDLE_ASSET_DIRS {
+        if live_exists(&dest_dir.join(asset))? {
+            found.push(asset);
+        }
+    }
+    Ok(found)
+}
+
+/// Refuse a registry install that would remove asset dirs from `dest_dir`
+/// unless the user passed `--yes` (#2991). Never deletes anything itself.
+pub(crate) fn refuse_asset_loss(skill: &str, dest_dir: &Path, accept: bool) -> Result<()> {
+    if accept {
+        return Ok(());
+    }
+    let found = local_asset_dirs(dest_dir)?;
+    if found.is_empty() {
+        return Ok(());
+    }
+    let list: Vec<String> = found.iter().map(|d| format!("{d}/")).collect();
+    bail!(
+        "skill '{skill}' has local asset dirs the registry version does not ship: {} \
+         (in {}). Installing from the registry removes them; back up anything you \
+         need, then pass --yes to continue.",
+        list.join(", "),
+        dest_dir.display()
+    )
+}
+
 /// Which rename of the swap a [`RenameFn`] call performs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SwapStep {

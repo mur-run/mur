@@ -93,11 +93,41 @@ pub fn cmd_skill_list(name: &str) -> Result<()> {
 /// and so reported an id no profile ever contained.
 pub fn cmd_skill_add(name: &str, source: &str) -> Result<String> {
     let src = PathBuf::from(source);
+    add_parsed(name, &src, |dest_dir, manifest| {
+        // #005: a skill is a bundle, not a lone manifest — its `references/`,
+        // `scripts/` and `assets/` travel with it. `install_bundle` stages the
+        // manifest and assets together and swaps them in under a per-skill
+        // lock, rolling back on failure, so the previous install is never
+        // half-replaced.
+        super::skill_assets::install_bundle(&src, dest_dir, manifest)
+    })
+}
+
+/// `registry-add`'s install: `source` is a registry `versions/<v>.yaml`,
+/// which ships no bundle, so it replaces the install manifest-only. Asset
+/// dirs a previous local `skill add` left are removed only with `accept`;
+/// the check runs under the skill lock against the very dir being written
+/// (#2991).
+pub(crate) fn cmd_skill_add_registry(name: &str, source: &Path, accept: bool) -> Result<String> {
+    use super::skill_assets::{AssetLossPolicy, install_manifest_only};
+    add_parsed(name, source, |dest_dir, manifest| {
+        let policy = AssetLossPolicy::from_accept(accept);
+        install_manifest_only(&manifest.name, dest_dir, manifest, policy)
+    })
+}
+
+/// Parse, validate and scan the manifest at `src`, hand its install dir to
+/// `install`, then register the skill in the agent's profile.
+fn add_parsed(
+    name: &str,
+    src: &Path,
+    install: impl FnOnce(&Path, &mur_common::skill::SkillManifest) -> Result<()>,
+) -> Result<String> {
     if !src.exists() {
-        bail!("skill source '{source}' not found");
+        bail!("skill source '{}' not found", src.display());
     }
 
-    let text = fs::read_to_string(&src)
+    let text = fs::read_to_string(src)
         .with_context(|| format!("read skill source '{}'", src.display()))?;
 
     // Parse the input into a canonical manifest regardless of extension:
@@ -136,11 +166,7 @@ pub fn cmd_skill_add(name: &str, source: &str) -> Result<String> {
     // reusing the same canonical writer the runtime loader reads from.
     let agent_home = path.parent().unwrap_or(Path::new(""));
     let dest_dir = agent_home.join("skills").join(&skill_name);
-    // #005: a skill is a bundle, not a lone manifest — its `references/`,
-    // `scripts/` and `assets/` travel with it. `install_bundle` stages the
-    // manifest and assets together and swaps them in under a per-skill lock,
-    // rolling back on failure, so the previous install is never half-replaced.
-    super::skill_assets::install_bundle(&src, &dest_dir, &manifest)?;
+    install(&dest_dir, &manifest)?;
 
     if report.has_blocking_findings() {
         eprintln!("⚠ {skill_name}: security findings — review before trusting");
@@ -624,5 +650,86 @@ mod add_id_tests {
                 .join("skill.yaml")
                 .is_file()
         );
+    }
+}
+
+/// `registry-add`'s install step (#2991, review of #2998): the registry
+/// manifest replaces a local bundle only with `accept`, checked under the
+/// same lock and against the same dir the write uses.
+#[cfg(test)]
+mod registry_add_install_tests {
+    use super::*;
+
+    const YAML: &str = "name: bundled\nversion: 1.0.0\npublisher: human:t\n\
+                        description: d\ncategory: context\ncontent:\n  abstract: a\n  context: c\n";
+
+    /// An agent `a1` under a fresh MUR home that already has `bundled`
+    /// installed from a local bundle carrying `scripts/`.
+    fn agent_with_local_bundle(home: &Path) -> (PathBuf, PathBuf) {
+        let agent_dir = home.join("agents").join("a1");
+        fs::create_dir_all(&agent_dir).unwrap();
+        let mut profile = mur_common::AgentProfile::default_for_tests();
+        profile.name = "a1".into();
+        save_profile(&agent_dir.join("profile.yaml"), &mut profile).unwrap();
+        let src = home.join("src");
+        fs::create_dir_all(src.join("scripts")).unwrap();
+        fs::write(src.join("scripts/run.sh"), "echo").unwrap();
+        fs::write(src.join("skill.yaml"), YAML).unwrap();
+        cmd_skill_add("a1", src.join("skill.yaml").to_str().unwrap()).unwrap();
+        let reg = home.join("registry/skills/bundled/versions/1.0.0.yaml");
+        fs::create_dir_all(reg.parent().unwrap()).unwrap();
+        fs::write(&reg, YAML.replace("description: d", REGISTRY_DESC)).unwrap();
+        // Start unregistered, so a profile write is observable.
+        let (path, mut profile) = load_profile_for_edit("a1").unwrap();
+        profile.skills.retain(|s| s != SKILL_ID);
+        save_profile(&path, &mut profile).unwrap();
+        (agent_dir.join("skills").join("bundled"), reg)
+    }
+
+    const SKILL_ID: &str = "skills/bundled";
+    const REGISTRY_DESC: &str = "description: from the registry";
+
+    fn registered() -> bool {
+        let (_, saved) = load_profile_for_edit("a1").unwrap();
+        saved.skills.iter().any(|s| s == SKILL_ID)
+    }
+
+    #[test]
+    fn registry_add_refuses_to_drop_local_assets_without_yes() {
+        let home = tempfile::tempdir().unwrap();
+        // SAFETY: nextest runs each test in its own process.
+        let mut envg = mur_common::test_env::EnvGuard::hold();
+        envg.set_var("MUR_HOME", home.path());
+        let (dest, reg) = agent_with_local_bundle(home.path());
+
+        let err = cmd_skill_add_registry("a1", &reg, false)
+            .unwrap_err()
+            .to_string();
+
+        assert!(err.contains("scripts/") && err.contains("--yes"), "{err}");
+        assert!(dest.join("scripts/run.sh").is_file(), "assets kept");
+        let live = fs::read_to_string(dest.join("skill.yaml")).unwrap();
+        assert!(!live.contains(REGISTRY_DESC), "local manifest kept");
+        assert!(!registered(), "a refusal leaves the profile untouched");
+    }
+
+    #[test]
+    fn registry_add_with_yes_replaces_the_bundle() {
+        let home = tempfile::tempdir().unwrap();
+        // SAFETY: nextest runs each test in its own process.
+        let mut envg = mur_common::test_env::EnvGuard::hold();
+        envg.set_var("MUR_HOME", home.path());
+        let (dest, reg) = agent_with_local_bundle(home.path());
+
+        let id = cmd_skill_add_registry("a1", &reg, true).unwrap();
+
+        assert_eq!(id, SKILL_ID);
+        let live = fs::read_to_string(dest.join("skill.yaml")).unwrap();
+        assert!(
+            live.contains(REGISTRY_DESC),
+            "registry manifest installed: {live}"
+        );
+        assert!(!dest.join("scripts").exists(), "assets removed on --yes");
+        assert!(registered(), "registered by this call");
     }
 }
