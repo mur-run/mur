@@ -264,7 +264,9 @@ mod tests {
         let short = root.path().to_path_buf();
         let limit = limit_fitting_only(&short);
         let (dir, sock) = socket_in_first_fitting(&[long.clone(), short.clone()], limit);
-        assert!(sock.as_os_str().len() <= limit);
+        // Exact, not `<=`: `limit_fitting_only` must account for every byte
+        // appended under `root`, so a drift in the temp dir name fails here.
+        assert_eq!(sock.as_os_str().len(), limit);
         assert!(dir.path().starts_with(&short) && !dir.path().starts_with(&long));
         // The rejected candidate under `long` was cleaned up.
         assert_eq!(std::fs::read_dir(&long).unwrap().count(), 0);
