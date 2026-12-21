@@ -30,7 +30,10 @@
 //!     sees a live claim on a child that is not reaped yet, or no claim; the
 //!     lock is never held across an `.await`. A `try_wait` error other than
 //!     `ECHILD` leaves the claim in place and is retried, because the child's
-//!     state is unconfirmed. There is no other reap path in this module.
+//!     state is unconfirmed. The retries are bounded too: once they run out
+//!     the group is killed *while the claim is still held*, and only then is
+//!     the claim released and the wait failed, so the job still ends (#3007).
+//!     There is no other reap path in this module.
 //! - **A dropped `Waiter`** (abort, runtime shutdown, a task dropped before
 //!   its first poll) first `SIGKILL`s the child's whole group while the
 //!   claim still guards it (`kill_on_drop` reaches only the leader, and no
@@ -199,7 +202,7 @@ impl Waiter {
                 before_reap(self.claim.pid());
                 self.child.wait().await
             }
-            Observed::Unknown => self.reap_unconfirmed(backoff.pace).await,
+            Observed::Unknown => self.reap_unconfirmed(backoff, |c| c.try_wait()).await,
         }
     }
 
@@ -207,25 +210,34 @@ impl Waiter {
     /// reap is confirmed. The reap and the removal of the claim happen in one
     /// critical section; the pause between attempts happens outside it.
     ///
-    /// A `try_wait` error other than `ECHILD` keeps the claim and is retried
-    /// at the capped pace with no end. If it persists this never returns, so
-    /// the claim stays in the table and no `ShellDone` is ever sent for the
-    /// job. That is the safe side (the child may be alive and must stay
-    /// killable); it is why the stall is logged at `warn`, once, when the
-    /// pause reaches its cap, rather than only at `debug`.
+    /// A `try_wait` error other than `ECHILD` keeps the claim and is retried,
+    /// at most `backoff.attempts` times in all. If it is still failing then,
+    /// the group is killed while the claim is still held — the child may be
+    /// alive, and a held claim means its number cannot have been reused — and
+    /// only after that is the claim released and an error returned, so the
+    /// job gets its `ShellDone` instead of waiting forever (#3007). The kill
+    /// leaves the child a zombie nobody reaped, which keeps its number taken
+    /// until tokio's orphan reaper collects it after the `Child` drops.
+    ///
+    /// `try_wait` is injectable so a test can make it fail persistently.
     #[cfg(unix)]
-    async fn reap_unconfirmed(&mut self, pace: Pace) -> std::io::Result<ExitStatus> {
+    async fn reap_unconfirmed(
+        &mut self,
+        backoff: Backoff,
+        mut try_wait: impl FnMut(&mut tokio::process::Child) -> std::io::Result<Option<ExitStatus>>,
+    ) -> std::io::Result<ExitStatus> {
+        let pace = backoff.pace;
         tracing::warn!(
             pid = self.claim.pid(),
             "shell: exit could not be observed; reaping under the ownership lock"
         );
         let claim = self.claim;
         let mut pause = pace.initial;
-        let mut stall_reported = false;
+        let mut failures = 0usize;
         loop {
             let reaped = owned::reap_and_release(
                 claim,
-                || self.child.try_wait(),
+                || try_wait(&mut self.child),
                 |e| e.raw_os_error() == Some(libc::ECHILD),
             );
             match reaped {
@@ -240,22 +252,36 @@ impl Waiter {
                 }
                 Ok(None) => {}
                 // Unconfirmed: the child may be alive, so the claim stays.
-                Err(e) if pause >= pace.max && !stall_reported => {
-                    stall_reported = true;
-                    tracing::warn!(
-                        pid = claim.pid(),
-                        error = %e,
-                        retry = ?pace.max,
-                        "shell: try_wait keeps failing; holding the claim and retrying"
-                    );
-                }
                 Err(e) => {
+                    failures += 1;
+                    if failures >= backoff.attempts {
+                        return Err(self.give_up_unconfirmed(failures, e));
+                    }
                     tracing::debug!(pid = claim.pid(), error = %e, "shell: try_wait failed; retrying");
                 }
             }
             tokio::time::sleep(pause).await;
             pause = pace.grow(pause);
         }
+    }
+
+    /// The end of [`Waiter::reap_unconfirmed`]'s retries: kill the group under
+    /// the still-held claim, then release it, and say why the wait failed.
+    #[cfg(unix)]
+    fn give_up_unconfirmed(&mut self, failures: usize, last: std::io::Error) -> std::io::Error {
+        let killed = super::run::signal_group(self.claim, super::run::SIGKILL_NUM);
+        tracing::warn!(
+            pid = self.claim.pid(),
+            failures,
+            killed,
+            error = %last,
+            "shell: try_wait keeps failing; killed the group under its claim and gave up the wait"
+        );
+        // After the kill, never before: the claim is what kept the number ours.
+        self.release();
+        std::io::Error::other(format!(
+            "exit not confirmed after {failures} failed reaps; process group killed: {last}"
+        ))
     }
 }
 
