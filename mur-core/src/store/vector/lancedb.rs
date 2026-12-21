@@ -300,7 +300,7 @@ impl VectorStore for LanceDbStore {
                 .when_not_matched_insert_all();
             merge.execute(reader).await?;
             let ids: Vec<&str> = chunks.iter().map(|c| c.chunk_id.as_str()).collect();
-            prune_duplicate_chunks(&table, &ids).await
+            prune_after_merge(&table, &ids).await
         })
         .await
     }
@@ -547,18 +547,59 @@ const _: () = {
     }
 };
 
+/// The sources merge committed but the duplicate cleanup after it did not.
+/// The new rows are stored; at worst a duplicate is left, which the next
+/// upsert of that chunk_id collapses. Callers can tell this apart from a
+/// failed write with `err.downcast_ref::<DuplicateCleanupFailed>()`.
+#[derive(Debug)]
+pub struct DuplicateCleanupFailed;
+
+impl std::fmt::Display for DuplicateCleanupFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("sources merge committed; duplicate cleanup failed")
+    }
+}
+
+/// Second step of an upsert: runs after the merge has committed, so a failure
+/// here is tagged [`DuplicateCleanupFailed`] rather than reported as a lost
+/// write.
+async fn prune_after_merge(table: &lancedb::Table, ids: &[&str]) -> Result<()> {
+    async {
+        let extra = duplicate_row_ids(table, ids).await?;
+        delete_row_ids(table, &extra).await
+    }
+    .await
+    .map(drop)
+    .context(DuplicateCleanupFailed)
+}
+
 /// `merge_insert` updates every target row that matches a key, so a
 /// chunk_id already stored twice (the old delete-then-add path allowed it)
-/// stays twice, and two writers inserting one new key both succeed. Keep the
-/// lowest `_rowid` per id and delete the rest. The choice is deterministic so
-/// concurrent pruners agree on the survivor; row addresses are never reused,
-/// so a stale one deletes nothing rather than another row. This runs as its
-/// own commit, after the merge: a crash between them leaves a duplicate, never
-/// a missing row.
-async fn prune_duplicate_chunks(table: &lancedb::Table, ids: &[&str]) -> Result<()> {
+/// stays twice, and two writers inserting one new key both succeed. Return
+/// the `_rowid` of every row for `ids` except the lowest per chunk_id. The
+/// choice is deterministic so concurrent pruners agree on the survivor.
+///
+/// Why a row id read here can be deleted later without hitting another row
+/// (checked against lance 14.0.2 / lance-table 14.0.2):
+/// - Without stable row ids, `_rowid` is the row address
+///   `fragment_id << 32 | offset` (`lance-core` `RowAddress::new_from_parts`).
+///   A deletion only marks offsets in a deletion file, so the offsets of the
+///   remaining rows in a fragment never shift.
+/// - Fragment ids are a dataset-wide high-water mark and are never reused:
+///   new fragments, including the ones compaction writes, are numbered from
+///   `max_fragment_id + 1` (`transaction/manifest_build.rs`, "an id must
+///   never name two different sets of rows"). So an address read before a
+///   compaction names a fragment that no longer exists, and the delete
+///   matches nothing rather than a different row.
+/// - With stable row ids, `_rowid` survives compaction and still names the
+///   same row.
+///
+/// The worst case of a stale read is therefore a duplicate left in place,
+/// never a deleted survivor; `delete_after_rewrite_deletes_nothing` pins it.
+async fn duplicate_row_ids(table: &lancedb::Table, ids: &[&str]) -> Result<Vec<u64>> {
     use lancedb::query::Select;
     if ids.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let list: Vec<String> = ids
         .iter()
@@ -592,19 +633,25 @@ async fn prune_duplicate_chunks(table: &lancedb::Table, ids: &[&str]) -> Result<
             all.push((id, row));
         }
     }
-    let extra: Vec<String> = all
-        .iter()
+    Ok(all
+        .into_iter()
         .filter(|(id, row)| keep.get(id) != Some(row))
-        .map(|(_, row)| row.to_string())
-        .collect();
-    if extra.is_empty() {
-        return Ok(());
+        .map(|(_, row)| row)
+        .collect())
+}
+
+/// Delete rows by `_rowid`; returns how many were deleted. The predicate is
+/// built from integers only, never from a chunk_id.
+async fn delete_row_ids(table: &lancedb::Table, rows: &[u64]) -> Result<u64> {
+    if rows.is_empty() {
+        return Ok(0);
     }
-    table
-        .delete(&format!("_rowid IN ({})", extra.join(",")))
+    let list: Vec<String> = rows.iter().map(u64::to_string).collect();
+    let res = table
+        .delete(&format!("_rowid IN ({})", list.join(",")))
         .await
         .context("pruning duplicate chunk rows")?;
-    Ok(())
+    Ok(res.num_deleted_rows)
 }
 
 impl LanceDbStore {

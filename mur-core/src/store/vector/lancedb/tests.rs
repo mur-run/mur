@@ -471,6 +471,9 @@ async fn sources_upsert_commits_exactly_one_table_version() {
         .unwrap();
 
     assert_eq!(sources_version(&store).await, before + 1);
+    assert_eq!(stored_text(&store, "c1").await, vec!["new".to_string()]);
+    assert_eq!(stored_text(&store, "c2").await, vec!["keep".to_string()]);
+    assert_eq!(stored_text(&store, "c3").await, vec!["added".to_string()]);
 }
 
 #[tokio::test]
@@ -515,4 +518,92 @@ async fn sources_upsert_concurrent_writers_of_one_new_key() {
 
     let rows = stored_text(&a, "k").await;
     assert_eq!(rows.len(), 1, "two writers of one new key left {rows:?}");
+    assert!(
+        rows[0] == "from-a" || rows[0] == "from-b",
+        "survivor must be one writer's row, got {rows:?}"
+    );
+}
+
+async fn sources_table(store: &LanceDbStore) -> lancedb::Table {
+    store.db.open_table(SOURCES_TABLE).execute().await.unwrap()
+}
+
+/// Row ids read before a compaction must not hit a different row after it.
+/// Lance numbers compacted fragments above the old high-water mark, so a
+/// stale address names a fragment that no longer exists.
+#[tokio::test]
+async fn delete_after_rewrite_deletes_nothing() {
+    use lancedb::table::{CompactionOptions, OptimizeAction};
+    let tmp = TempDir::new().unwrap();
+    let store = LanceDbStore::open(tmp.path(), TEST_DIM).await.unwrap();
+    // Several fragments, one duplicate pair, so compaction has work to do.
+    append_raw(&store, &[text_chunk("d", "first")]).await;
+    append_raw(&store, &[text_chunk("d", "second")]).await;
+    append_raw(&store, &[text_chunk("other", "x")]).await;
+    let table = sources_table(&store).await;
+
+    let stale = super::duplicate_row_ids(&table, &["d"]).await.unwrap();
+    assert_eq!(stale.len(), 1, "one extra row for d");
+
+    let stats = table
+        .optimize(OptimizeAction::Compact {
+            options: CompactionOptions::default(),
+            remap_options: None,
+        })
+        .await
+        .unwrap();
+    let compaction = stats.compaction.expect("compaction ran");
+    assert!(
+        compaction.fragments_removed > 0,
+        "rewrite happened: {compaction:?}"
+    );
+
+    let deleted = super::delete_row_ids(&table, &stale).await.unwrap();
+
+    assert_eq!(deleted, 0, "stale row id must not match a rewritten row");
+    assert_eq!(stored_text(&store, "d").await.len(), 2, "nothing lost");
+    assert_eq!(stored_text(&store, "other").await, vec!["x".to_string()]);
+}
+
+#[tokio::test]
+async fn cleanup_failure_is_tagged_as_committed() {
+    let tmp = TempDir::new().unwrap();
+    let store = LanceDbStore::open(tmp.path(), TEST_DIM).await.unwrap();
+    // A table with no chunk_id column makes the cleanup query fail.
+    let schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+        "other",
+        arrow_schema::DataType::Utf8,
+        false,
+    )]));
+    let table = store
+        .db
+        .create_empty_table("no_chunk_id", schema)
+        .execute()
+        .await
+        .unwrap();
+
+    let err = super::prune_after_merge(&table, &["k"]).await.unwrap_err();
+
+    assert!(
+        err.downcast_ref::<super::DuplicateCleanupFailed>()
+            .is_some(),
+        "cleanup error must say the merge committed: {err:#}"
+    );
+    assert!(format!("{err}").contains("merge committed"), "{err}");
+}
+
+/// The state a failed cleanup leaves behind (the merge's rows stored, a
+/// duplicate still present) is collapsed by simply retrying the upsert.
+#[tokio::test]
+async fn retry_after_failed_cleanup_converges() {
+    use super::VectorStore;
+    let tmp = TempDir::new().unwrap();
+    let store = LanceDbStore::open(tmp.path(), TEST_DIM).await.unwrap();
+    append_raw(&store, &[text_chunk("k", "v2"), text_chunk("k", "v2")]).await;
+
+    store.upsert(&[text_chunk("k", "v2")]).await.unwrap();
+    store.upsert(&[text_chunk("k", "v2")]).await.unwrap();
+
+    assert_eq!(stored_text(&store, "k").await, vec!["v2".to_string()]);
+    assert_eq!(store.count(None).await.unwrap(), 1);
 }
