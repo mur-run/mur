@@ -3,6 +3,10 @@ use mur_common::knowledge::*;
 use tempfile::TempDir;
 
 const TEST_DIM: i32 = 64;
+/// Upper bound on waiting for a pruner to report it found the lock held.
+const CONTENTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// How often to check for that report while waiting.
+const CONTENTION_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(5);
 
 // Conformance suite — see store/vector/tests.rs
 crate::vector_store_conformance!(LanceDbStore, make_store_for_conformance);
@@ -684,7 +688,18 @@ async fn locked_prune_keeps_the_key_under_partial_compaction() {
     let b_table = sources_table(&store).await;
     let b_lock = lock.clone();
     let b = tokio::spawn(async move { super::prune_after_merge(&b_table, &["d"], &b_lock).await });
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    // Wait for B to report that it found the lock held, rather than
+    // sleeping and hoping it got that far (#2999). If pruning stops taking
+    // the lock, B either finishes here or never contends, and this fails.
+    let deadline = tokio::time::Instant::now() + CONTENTION_TIMEOUT;
+    while !super::contended::take(&lock) {
+        assert!(!b.is_finished(), "B finished without waiting for A's lock");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "B never contended for A's lock"
+        );
+        tokio::time::sleep(CONTENTION_POLL_INTERVAL).await;
+    }
     assert!(!b.is_finished(), "B must wait for A's lock");
 
     super::delete_row_ids(&table, &a).await.unwrap();

@@ -606,6 +606,17 @@ async fn acquire_prune_lock(path: &Path) -> Result<std::fs::File> {
             .write(true)
             .open(&path)
             .with_context(|| format!("opening {}", path.display()))?;
+        match fs2::FileExt::try_lock_exclusive(&file) {
+            Ok(()) => return Ok(file),
+            // Only a held lock counts as contention; any other error falls
+            // through to the blocking call, which reports it with context.
+            Err(e) if e.kind() == fs2::lock_contended_error().kind() => {
+                #[cfg(test)]
+                contended::record(&path);
+                tracing::debug!(path = %path.display(), "waiting for the sources prune lock");
+            }
+            Err(_) => {}
+        }
         fs2::FileExt::lock_exclusive(&file)
             .with_context(|| format!("locking {}", path.display()))?;
         Ok(file)
@@ -743,6 +754,29 @@ impl LanceDbStore {
                 Arc::new(vector_array),
             ],
         )?)
+    }
+}
+
+/// Test-only record of prune-lock paths a caller found held and had to wait
+/// on, so tests can observe "blocked on the lock" without sleeping (#2999).
+#[cfg(test)]
+mod contended {
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    static SEEN: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+    pub(super) fn record(path: &Path) {
+        SEEN.lock().unwrap().push(path.to_path_buf());
+    }
+
+    /// Report whether `path` was recorded, consuming the record so a later
+    /// use of the same path cannot read a stale entry.
+    pub(super) fn take(path: &Path) -> bool {
+        let mut seen = SEEN.lock().unwrap();
+        let before = seen.len();
+        seen.retain(|p| p != path);
+        seen.len() != before
     }
 }
 
