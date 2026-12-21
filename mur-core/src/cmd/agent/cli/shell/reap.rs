@@ -32,9 +32,11 @@
 //!     `ECHILD` leaves the claim in place and is retried, because the child's
 //!     state is unconfirmed. There is no other reap path in this module.
 //! - **A dropped `Waiter`** (abort, runtime shutdown, a task dropped before
-//!   its first poll) releases the claim in `Drop`, before the `Child` field
-//!   is dropped and tokio can kill and reap it. A child still not reaped
-//!   keeps its number, so that release is safe even while it lives on.
+//!   its first poll) first `SIGKILL`s the child's whole group while the
+//!   claim still guards it (`kill_on_drop` reaches only the leader, and no
+//!   one else can signal the group once the claim is gone), then releases
+//!   the claim, then drops the `Child`. A child still not reaped keeps its
+//!   number, so the signal cannot reach a stranger.
 //!
 //! The ownership is end to end: [`super::spawn`] and [`super::spawn_argv`]
 //! build the `Waiter` and return it, and `run` (or
@@ -72,6 +74,11 @@ pub struct Waiter {
     /// Test seam: runs after the release, immediately before `child` drops.
     #[cfg(all(test, unix))]
     _before_child_drop: DropHook,
+    /// Test seam: every group signal `Drop` attempts, per waiter (a global
+    /// counter would race other tests). Recorded before `signal_group`'s own
+    /// ownership check, so an unconditional signal is still seen.
+    #[cfg(all(test, unix))]
+    drop_signals: Option<std::sync::Arc<std::sync::Mutex<Vec<i32>>>>,
     // Last on purpose: fields drop in declaration order, after `Drop::drop`.
     child: tokio::process::Child,
 }
@@ -99,6 +106,8 @@ impl Waiter {
             released: false,
             #[cfg(all(test, unix))]
             _before_child_drop: DropHook::default(),
+            #[cfg(all(test, unix))]
+            drop_signals: None,
             child,
         }
     }
@@ -130,6 +139,14 @@ impl Waiter {
     #[cfg(all(test, unix))]
     pub(super) fn on_child_drop(&mut self, f: impl FnOnce() + Send + 'static) {
         self._before_child_drop = DropHook(Some(Box::new(f)));
+    }
+
+    /// Record every group signal `Drop` attempts for this waiter.
+    #[cfg(all(test, unix))]
+    pub(super) fn observe_drop_signals(&mut self) -> std::sync::Arc<std::sync::Mutex<Vec<i32>>> {
+        let seen = std::sync::Arc::default();
+        self.drop_signals = Some(std::sync::Arc::clone(&seen));
+        seen
     }
 
     /// Give up the claim, once.
@@ -244,6 +261,20 @@ impl Waiter {
 
 impl Drop for Waiter {
     fn drop(&mut self) {
+        // A child dropped before its exit was handled (abort, shutdown, a
+        // task never polled) is only killed by `kill_on_drop`, and that
+        // reaches the leader alone. Once the claim is gone `ShellState`'s
+        // backstop can no longer reach the group either, so kill it here,
+        // while the claim is still live. `id()` is `None` once tokio reaped
+        // the child, and a reaped number is never signalled.
+        #[cfg(unix)]
+        if !self.released && self.child.id().is_some() {
+            #[cfg(test)]
+            if let Some(Ok(mut seen)) = self.drop_signals.as_ref().map(|s| s.lock()) {
+                seen.push(super::run::SIGKILL_NUM);
+            }
+            super::run::signal_group(self.claim, super::run::SIGKILL_NUM);
+        }
         // Before the `Child` field drops: tokio may kill and reap it then.
         self.release();
     }

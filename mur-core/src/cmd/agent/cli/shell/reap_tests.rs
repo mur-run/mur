@@ -10,7 +10,7 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 
 use super::super::owned;
-use super::super::run::{alive, signal_group, spawn};
+use super::super::run::{SIGKILL_NUM, alive, signal_group, spawn, spawn_argv};
 use super::*;
 
 /// Bound on every wait here, so a regression fails instead of hanging.
@@ -422,4 +422,150 @@ async fn an_aborted_waiter_releases_before_the_child_is_dropped() {
         "claim was still held when the child was dropped (and so reaped)"
     );
     assert_eq!(owned::while_owned(claim, |_| ()), None);
+}
+
+/// A `Waiter` dropped while its child still runs kills the whole group, not
+/// only the leader `kill_on_drop` reaches: once the claim is gone nothing
+/// else (`ShellState`'s backstop included) may signal that group, so a
+/// grandchild would otherwise outlive it.
+///
+/// Death is read from the stdout pipe the grandchild inherits, not from
+/// `kill(pid, 0)`: a zombie no PID 1 has reaped yet still answers that, but it
+/// holds no file descriptors, so EOF means every writer is really gone.
+///
+/// A red run deliberately leaves its `sleep 30` to time out on its own: a
+/// cleanup `kill` by remembered pid could hit an unrelated process once that
+/// pid is reaped and reused — the very hazard this module guards against.
+#[tokio::test]
+async fn a_dropped_waiter_kills_the_whole_group() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    // The grandchild prints its own pid and then becomes `sleep`, so the line
+    // proves it is running and holds the pipe — `echo $!` from the parent
+    // would only prove it was forked. Run `/bin/sh` explicitly, not `$SHELL`.
+    let script = "/bin/sh -c 'echo $$; exec sleep 30' & wait".to_string();
+    let mut waiter = spawn_argv(std::path::Path::new("/bin/sh"), &["-c".into(), script], &[])
+        .await
+        .expect("spawn");
+    let claim = waiter.claim();
+    let signals = waiter.observe_drop_signals();
+    let mut lines = BufReader::new(waiter.take_stdout().expect("piped")).lines();
+    let grandchild: i32 = tokio::time::timeout(LIMIT, lines.next_line())
+        .await
+        .expect("pid line")
+        .expect("read")
+        .expect("a line")
+        .trim()
+        .parse()
+        .expect("a pid");
+
+    // Parked in the observation, then aborted: the path a shutdown takes.
+    let (parked_tx, parked_rx) = oneshot::channel::<()>();
+    let mut parked_tx = Some(parked_tx);
+    let task = tokio::spawn(async move {
+        let park = move |_: u32| {
+            let parked = parked_tx.take();
+            async move {
+                if let Some(tx) = parked {
+                    let _ = tx.send(());
+                }
+                std::future::pending::<std::io::Result<()>>().await
+            }
+        };
+        waiter.wait_with(park, FAST, |_| ()).await
+    });
+    tokio::time::timeout(LIMIT, parked_rx)
+        .await
+        .expect("parked")
+        .expect("sent");
+    task.abort();
+    assert!(task.await.expect_err("aborted").is_cancelled());
+
+    assert!(!owned::owns(claim), "the dropped waiter kept its claim");
+    assert_eq!(
+        *signals.lock().unwrap(),
+        vec![SIGKILL_NUM],
+        "drop must signal the live group exactly once"
+    );
+    let eof = tokio::time::timeout(LIMIT, lines.next_line())
+        .await
+        .unwrap_or_else(|_| {
+            panic!("grandchild {grandchild} outlived the dropped waiter (pipe still open)")
+        })
+        .expect("read");
+    assert_eq!(eof, None, "unexpected output after the pid line");
+}
+
+/// The normal path is untouched: a waiter whose exit was handled releases
+/// first and so attempts no signal on drop — a group it no longer owns is
+/// never signalled. Observed at the attempt, so an unconditional
+/// `signal_group` (which the ownership check would merely swallow) fails here.
+#[tokio::test]
+async fn a_finished_waiter_signals_nothing_on_drop() {
+    let mut waiter = spawn("exit 0", None).await.expect("spawn");
+    let claim = waiter.claim();
+    let signals = waiter.observe_drop_signals();
+    let status = tokio::time::timeout(LIMIT, waiter.wait())
+        .await
+        .expect("exits")
+        .expect("wait");
+    assert!(status.success());
+    assert!(!owned::owns(claim));
+    assert!(
+        signals.lock().unwrap().is_empty(),
+        "a finished waiter signalled on drop: {:?}",
+        signals.lock().unwrap()
+    );
+}
+
+/// The `released` guard alone: the child is still running (`id()` is
+/// `Some`), but the claim was already given up, so the group is no longer
+/// ours and drop must not signal it.
+#[tokio::test]
+async fn a_released_waiter_signals_nothing_on_drop() {
+    // `exec` so the shell becomes `sleep` itself: no forked grandchild can
+    // outlive the test, and the direct child is the only process to clean up.
+    let mut waiter = spawn("exec sleep 30", None).await.expect("spawn");
+    let claim = waiter.claim();
+    let signals = waiter.observe_drop_signals();
+    waiter.release();
+    assert!(!owned::owns(claim));
+    // Kill through the Child handle (not by pid, not through the drop path):
+    // the process is not left running for 30s, and since it is not waited
+    // on, `id()` stays `Some` so only the `released` guard is under test.
+    waiter.child_mut().start_kill().expect("kill child");
+    assert!(waiter.child_mut().id().is_some(), "child already reaped");
+    drop(waiter);
+    assert!(
+        signals.lock().unwrap().is_empty(),
+        "a released waiter signalled on drop: {:?}",
+        signals.lock().unwrap()
+    );
+}
+
+/// The `id()` guard alone: the claim is still held, but the child was
+/// already reaped behind the waiter's back, so its number may belong to
+/// someone else and drop must not signal it — while still releasing.
+#[tokio::test]
+async fn a_reaped_but_unreleased_waiter_signals_nothing_on_drop() {
+    let mut waiter = spawn("exit 0", None).await.expect("spawn");
+    let claim = waiter.claim();
+    let signals = waiter.observe_drop_signals();
+    let status = tokio::time::timeout(LIMIT, waiter.child_mut().wait())
+        .await
+        .expect("exits")
+        .expect("wait");
+    assert!(status.success());
+    assert!(waiter.child_mut().id().is_none(), "tokio did not reap");
+    assert!(
+        owned::owns(claim),
+        "released without going through the waiter"
+    );
+    drop(waiter);
+    assert!(!owned::owns(claim), "drop leaked the claim");
+    assert!(
+        signals.lock().unwrap().is_empty(),
+        "a reaped waiter signalled on drop: {:?}",
+        signals.lock().unwrap()
+    );
 }
