@@ -618,7 +618,8 @@ async fn acquire_prune_lock(path: &Path) -> Result<std::fs::File> {
 /// chunk_id already stored twice (the old delete-then-add path allowed it)
 /// stays twice, and two writers inserting one new key both succeed. Return
 /// the `_rowid` of every row for `ids` except the lowest per chunk_id. The
-/// choice is deterministic so concurrent pruners agree on the survivor.
+/// choice is deterministic within one snapshot only; across pruners, safety
+/// comes from [`prune_after_merge`] serialising them on a fresh snapshot.
 ///
 /// Why a row id read here can be deleted later without hitting another row
 /// (checked against lance 14.0.2 / lance-table 14.0.2):
