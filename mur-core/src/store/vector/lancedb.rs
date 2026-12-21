@@ -41,6 +41,9 @@ pub fn sources_schema(dimensions: i32) -> Schema {
     ])
 }
 
+/// File name of the sources prune lock, under the database directory.
+const PRUNE_LOCK_FILE: &str = "sources.prune.lock";
+
 /// LanceDB-backed vector index for patterns and workflows.
 pub struct LanceDbStore {
     db: lancedb::Connection,
@@ -55,6 +58,13 @@ impl LanceDbStore {
             .await
             .context("opening LanceDB")?;
         Ok(Self { db, dimensions })
+    }
+
+    /// Lock serialising duplicate pruning across processes. It sits next to
+    /// the tables; LanceDB only lists `<name>.lance` directories, so a loose
+    /// file is never mistaken for a table.
+    fn prune_lock_path(&self) -> std::path::PathBuf {
+        Path::new(self.db.uri()).join(PRUNE_LOCK_FILE)
     }
 
     /// On-disk directory of `table`, used only in error messages.
@@ -257,9 +267,8 @@ impl VectorStore for LanceDbStore {
             if chunks.is_empty() {
                 return Ok(());
             }
-            // Validate dimensions BEFORE touching the table. The upsert is
-            // delete-then-add; if the add fails on a dimension mismatch after the
-            // delete succeeded, the rows are silently lost.
+            // Validate dimensions BEFORE touching the table, so a bad batch is
+            // rejected with a clear error instead of a LanceDB schema failure.
             let want = self.dimensions as usize;
             if let Some(bad) = chunks.iter().find(|c| c.embedding.len() != want) {
                 anyhow::bail!(
@@ -273,60 +282,35 @@ impl VectorStore for LanceDbStore {
             let table = self.db.open_table(SOURCES_TABLE).execute().await?;
             self.check_sources_dims(&table).await?;
 
-            // Delete any existing rows with these chunk_ids (idempotent upsert).
-            let ids: Vec<String> = chunks
+            // `merge_insert` rejects a source that names one key twice. The
+            // previous delete-then-add silently stored both rows, so collapse
+            // duplicates first; the last occurrence of a chunk_id wins.
+            let mut last_for: std::collections::HashMap<&str, usize> =
+                std::collections::HashMap::with_capacity(chunks.len());
+            for (i, c) in chunks.iter().enumerate() {
+                last_for.insert(c.chunk_id.as_str(), i);
+            }
+            let chunks: Vec<&EmbeddedChunk> = chunks
                 .iter()
-                .map(|c| format!("'{}'", c.chunk_id.replace('\'', "''")))
-                .collect();
-            let predicate = format!("chunk_id IN ({})", ids.join(","));
-            let _ = table.delete(&predicate).await;
-
-            // Build column arrays.
-            let chunk_ids: Vec<&str> = chunks.iter().map(|c| c.chunk_id.as_str()).collect();
-            let source_ids: Vec<&str> = chunks.iter().map(|c| c.source_id.as_str()).collect();
-            let external_ids: Vec<&str> = chunks.iter().map(|c| c.external_id.as_str()).collect();
-            let ordinals: Vec<u64> = chunks.iter().map(|c| c.ordinal as u64).collect();
-            let texts: Vec<&str> = chunks.iter().map(|c| c.text.as_str()).collect();
-            let heading_paths: Vec<String> = chunks
-                .iter()
-                .map(|c| serde_json::to_string(&c.heading_path).unwrap_or_else(|_| "[]".into()))
-                .collect();
-            let heading_path_refs: Vec<&str> = heading_paths.iter().map(|s| s.as_str()).collect();
-            let char_starts: Vec<u64> = chunks.iter().map(|c| c.char_range.0 as u64).collect();
-            let char_ends: Vec<u64> = chunks.iter().map(|c| c.char_range.1 as u64).collect();
-            let updated_at_ms: Vec<i64> = chunks
-                .iter()
-                .map(|c| c.updated_at.timestamp_millis())
+                .enumerate()
+                .filter(|(i, c)| last_for.get(c.chunk_id.as_str()) == Some(i))
+                .map(|(_, c)| c)
                 .collect();
 
-            let all_vectors: Vec<f32> = chunks.iter().flat_map(|c| c.embedding.clone()).collect();
-            let values = Float32Array::from(all_vectors);
-            let item_field = Arc::new(Field::new("item", DataType::Float32, true));
-            let vector_array =
-                FixedSizeListArray::new(item_field, self.dimensions, Arc::new(values), None);
-
-            let schema = sources_schema(self.dimensions);
-            use arrow_array::{Int64Array, UInt64Array};
-            let batch = RecordBatch::try_new(
-                Arc::new(schema.clone()),
-                vec![
-                    Arc::new(StringArray::from(chunk_ids)),
-                    Arc::new(StringArray::from(source_ids)),
-                    Arc::new(StringArray::from(external_ids)),
-                    Arc::new(UInt64Array::from(ordinals)),
-                    Arc::new(StringArray::from(texts)),
-                    Arc::new(StringArray::from(heading_path_refs)),
-                    Arc::new(UInt64Array::from(char_starts)),
-                    Arc::new(UInt64Array::from(char_ends)),
-                    Arc::new(Int64Array::from(updated_at_ms)),
-                    Arc::new(vector_array),
-                ],
-            )?;
-
-            let batches = RecordBatchIterator::new(vec![Ok(batch)], Arc::new(schema));
+            let batch = self.sources_batch(&chunks)?;
+            let schema = batch.schema();
+            let batches = RecordBatchIterator::new(vec![Ok(batch)], schema);
             let reader: Box<dyn arrow_array::RecordBatchReader + Send> = Box::new(batches);
-            table.add(reader).execute().await?;
-            Ok(())
+            // One atomic commit: matched rows are replaced, new ones inserted.
+            // A crash can no longer land between a delete and an add, and a
+            // failure is returned instead of dropped.
+            let mut merge = table.merge_insert(&["chunk_id"]);
+            merge
+                .when_matched_update_all(None)
+                .when_not_matched_insert_all();
+            merge.execute(reader).await?;
+            let ids: Vec<&str> = chunks.iter().map(|c| c.chunk_id.as_str()).collect();
+            prune_after_merge(&table, &ids, &self.prune_lock_path()).await
         })
         .await
     }
@@ -572,6 +556,195 @@ const _: () = {
         _assert_impl::<LanceDbStore>();
     }
 };
+
+/// The sources merge committed but the duplicate cleanup after it did not.
+/// The new rows are stored; at worst a duplicate is left, which the next
+/// upsert of that chunk_id collapses. Callers can tell this apart from a
+/// failed write with `err.downcast_ref::<DuplicateCleanupFailed>()`.
+#[derive(Debug)]
+pub struct DuplicateCleanupFailed;
+
+impl std::fmt::Display for DuplicateCleanupFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("sources merge committed; duplicate cleanup failed")
+    }
+}
+
+/// Second step of an upsert: runs after the merge has committed, so a failure
+/// here is tagged [`DuplicateCleanupFailed`] rather than reported as a lost
+/// write.
+///
+/// Pruners run one at a time under an exclusive file lock, and each reads the
+/// latest table version only once it holds the lock. Without that, two
+/// pruners reading either side of a partial compaction can pick different
+/// survivors and delete each other's, losing the key (pinned by
+/// `unlocked_prune_can_lose_a_key_under_partial_compaction`). Under the lock
+/// a single pruner's own deletions never include its survivor, and a
+/// compaction between its read and its delete only moves the survivor to a
+/// fresh address, so the worst case is a duplicate left in place.
+async fn prune_after_merge(table: &lancedb::Table, ids: &[&str], lock_path: &Path) -> Result<()> {
+    async {
+        let _guard = acquire_prune_lock(lock_path).await?;
+        table.checkout_latest().await?;
+        let extra = duplicate_row_ids(table, ids).await?;
+        delete_row_ids(table, &extra).await
+    }
+    .await
+    .map(drop)
+    .context(DuplicateCleanupFailed)
+}
+
+/// Block (off the async runtime) until the exclusive prune lock is held. The
+/// lock is released when the returned file is dropped, or by the OS if the
+/// process dies.
+async fn acquire_prune_lock(path: &Path) -> Result<std::fs::File> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || -> Result<std::fs::File> {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .with_context(|| format!("opening {}", path.display()))?;
+        fs2::FileExt::lock_exclusive(&file)
+            .with_context(|| format!("locking {}", path.display()))?;
+        Ok(file)
+    })
+    .await
+    .context("prune lock task")?
+}
+
+/// `merge_insert` updates every target row that matches a key, so a
+/// chunk_id already stored twice (the old delete-then-add path allowed it)
+/// stays twice, and two writers inserting one new key both succeed. Return
+/// the `_rowid` of every row for `ids` except the lowest per chunk_id. The
+/// choice is deterministic within one snapshot only; across pruners, safety
+/// comes from [`prune_after_merge`] serialising them on a fresh snapshot.
+///
+/// Why a row id read here can be deleted later without hitting another row
+/// (checked against lance 14.0.2 / lance-table 14.0.2):
+/// - Without stable row ids, `_rowid` is the row address
+///   `fragment_id << 32 | offset` (`lance-core` `RowAddress::new_from_parts`).
+///   A deletion only marks offsets in a deletion file, so the offsets of the
+///   remaining rows in a fragment never shift.
+/// - Fragment ids are a dataset-wide high-water mark and are never reused:
+///   new fragments, including the ones compaction writes, are numbered from
+///   `max_fragment_id + 1` (`transaction/manifest_build.rs`, "an id must
+///   never name two different sets of rows"). So an address read before a
+///   compaction names a fragment that no longer exists, and the delete
+///   matches nothing rather than a different row.
+/// - With stable row ids, `_rowid` survives compaction and still names the
+///   same row.
+///
+/// So a deletion target read before a compaction deletes nothing
+/// (`delete_after_rewrite_deletes_nothing`). This alone does not make two
+/// concurrent pruners agree on the survivor; [`prune_after_merge`] serialises
+/// them for that.
+async fn duplicate_row_ids(table: &lancedb::Table, ids: &[&str]) -> Result<Vec<u64>> {
+    use lancedb::query::Select;
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let list: Vec<String> = ids
+        .iter()
+        .map(|id| format!("'{}'", id.replace('\'', "''")))
+        .collect();
+    let batches: Vec<RecordBatch> = table
+        .query()
+        .only_if(format!("chunk_id IN ({})", list.join(",")))
+        .select(Select::columns(&["chunk_id"]))
+        .with_row_id()
+        .execute()
+        .await?
+        .try_collect()
+        .await?;
+    let mut keep: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+    let mut all: Vec<(String, u64)> = Vec::new();
+    for b in &batches {
+        let ids = b
+            .column_by_name("chunk_id")
+            .and_then(|c| c.as_any().downcast_ref::<StringArray>())
+            .context("sources query returned no chunk_id column")?;
+        let rows = b
+            .column_by_name("_rowid")
+            .and_then(|c| c.as_any().downcast_ref::<arrow_array::UInt64Array>())
+            .context("sources query returned no _rowid column")?;
+        for i in 0..b.num_rows() {
+            let (id, row) = (ids.value(i).to_string(), rows.value(i));
+            keep.entry(id.clone())
+                .and_modify(|k| *k = (*k).min(row))
+                .or_insert(row);
+            all.push((id, row));
+        }
+    }
+    Ok(all
+        .into_iter()
+        .filter(|(id, row)| keep.get(id) != Some(row))
+        .map(|(_, row)| row)
+        .collect())
+}
+
+/// Delete rows by `_rowid`; returns how many were deleted. The predicate is
+/// built from integers only, never from a chunk_id.
+async fn delete_row_ids(table: &lancedb::Table, rows: &[u64]) -> Result<u64> {
+    if rows.is_empty() {
+        return Ok(0);
+    }
+    let list: Vec<String> = rows.iter().map(u64::to_string).collect();
+    let res = table
+        .delete(&format!("_rowid IN ({})", list.join(",")))
+        .await
+        .context("pruning duplicate chunk rows")?;
+    Ok(res.num_deleted_rows)
+}
+
+impl LanceDbStore {
+    /// Arrow batch for `chunks` in the sources schema. Callers have already
+    /// checked every embedding against `self.dimensions`.
+    fn sources_batch(&self, chunks: &[&EmbeddedChunk]) -> Result<RecordBatch> {
+        // Build column arrays.
+        let chunk_ids: Vec<&str> = chunks.iter().map(|c| c.chunk_id.as_str()).collect();
+        let source_ids: Vec<&str> = chunks.iter().map(|c| c.source_id.as_str()).collect();
+        let external_ids: Vec<&str> = chunks.iter().map(|c| c.external_id.as_str()).collect();
+        let ordinals: Vec<u64> = chunks.iter().map(|c| c.ordinal as u64).collect();
+        let texts: Vec<&str> = chunks.iter().map(|c| c.text.as_str()).collect();
+        let heading_paths: Vec<String> = chunks
+            .iter()
+            .map(|c| serde_json::to_string(&c.heading_path).unwrap_or_else(|_| "[]".into()))
+            .collect();
+        let heading_path_refs: Vec<&str> = heading_paths.iter().map(|s| s.as_str()).collect();
+        let char_starts: Vec<u64> = chunks.iter().map(|c| c.char_range.0 as u64).collect();
+        let char_ends: Vec<u64> = chunks.iter().map(|c| c.char_range.1 as u64).collect();
+        let updated_at_ms: Vec<i64> = chunks
+            .iter()
+            .map(|c| c.updated_at.timestamp_millis())
+            .collect();
+
+        let all_vectors: Vec<f32> = chunks.iter().flat_map(|c| c.embedding.clone()).collect();
+        let values = Float32Array::from(all_vectors);
+        let item_field = Arc::new(Field::new("item", DataType::Float32, true));
+        let vector_array =
+            FixedSizeListArray::new(item_field, self.dimensions, Arc::new(values), None);
+
+        let schema = sources_schema(self.dimensions);
+        use arrow_array::{Int64Array, UInt64Array};
+        Ok(RecordBatch::try_new(
+            Arc::new(schema),
+            vec![
+                Arc::new(StringArray::from(chunk_ids)),
+                Arc::new(StringArray::from(source_ids)),
+                Arc::new(StringArray::from(external_ids)),
+                Arc::new(UInt64Array::from(ordinals)),
+                Arc::new(StringArray::from(texts)),
+                Arc::new(StringArray::from(heading_path_refs)),
+                Arc::new(UInt64Array::from(char_starts)),
+                Arc::new(UInt64Array::from(char_ends)),
+                Arc::new(Int64Array::from(updated_at_ms)),
+                Arc::new(vector_array),
+            ],
+        )?)
+    }
+}
 
 #[cfg(test)]
 mod tests;
