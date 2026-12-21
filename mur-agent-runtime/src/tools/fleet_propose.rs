@@ -2,7 +2,7 @@
 //! change it may not make.
 //!
 //! `~/.mur/fleets/` is read-only to agents — the file holds the roster,
-//! limits, standing HITL approvals and the stop switch. An agent maintaining a
+//! limits, schedule and standing HITL approvals. An agent maintaining a
 //! fleet used to print a shell one-liner for the user to paste. Now it writes
 //! the whole proposed file into its own home; `mur fleet proposal accept`
 //! shows the user a diff and applies it.
@@ -40,7 +40,8 @@ impl ToolExecutor for FleetProposeTool {
 cannot write ~/.mur/fleets/, so use this instead of printing a shell or sed command for the user \
 to paste. Read the current fleet.yaml first, then pass the WHOLE new file. It is checked with the \
 same loader a fleet run uses; nothing changes until the user runs `mur fleet proposal accept`, so \
-say that you have proposed the change, not that it is made."
+say that you have proposed the change, not that it is made. Membership is not changed this way: \
+to add or remove a member, ask the user to run `mur fleet add` / `mur fleet remove`."
                 .into(),
             input_schema: serde_json::json!({
                 "type": "object",
@@ -114,12 +115,14 @@ say that you have proposed the change, not that it is made."
         // Opened once; every write, rename and unlink below goes through this
         // handle, so swapping the path for a link afterwards changes nothing.
         let dir = pin_proposal_dir(&self.agent_home.join(FLEET_PROPOSAL_DIR))?;
-        // One live proposal per fleet from this agent: a revision replaces the
-        // draft it revises, so the reviewer never accepts a superseded one.
-        supersede(&dir, &fleet, &id);
         let body = serde_yaml_ng::to_string(&proposal)
             .map_err(|e| ToolError::Execution(format!("serialise proposal: {e}")))?;
         write_no_follow(&dir, &format!("{id}.yaml"), body.as_bytes())?;
+        // One live proposal per fleet from this agent: a revision replaces the
+        // draft it revises, so the reviewer never accepts a superseded one.
+        // Only after the revision is published — a failed write above must
+        // leave the previous proposal pending, not leave nothing.
+        supersede(&dir, &fleet, &id);
 
         Ok(format!(
             "Proposed a change to fleet '{fleet}' ({id}). This is a PROPOSAL — nothing changed. \
@@ -159,6 +162,10 @@ fn pin_proposal_dir(dir: &Path) -> Result<PinnedDir, ToolError> {
 fn write_no_follow(dir: &PinnedDir, name: &str, body: &[u8]) -> Result<(), ToolError> {
     use std::io::Write;
     let err = |e: std::io::Error| ToolError::Execution(format!("write proposal: {e}"));
+    #[cfg(test)]
+    if tests::FAIL_WRITE.with(std::cell::Cell::get) {
+        return Err(err(std::io::Error::other("injected write failure")));
+    }
     let tmp = format!(".{}.tmp", uuid::Uuid::now_v7().simple());
     let written = dir
         .create_new(&tmp)
@@ -171,7 +178,8 @@ fn write_no_follow(dir: &PinnedDir, name: &str, body: &[u8]) -> Result<(), ToolE
     Ok(())
 }
 
-/// Remove this agent's earlier proposals for `fleet`. Best-effort: a file
+/// Remove this agent's earlier proposals for `fleet`. Runs only once the
+/// revision `keep_id` is on disk. Best-effort: a file
 /// that cannot be read is left for the user to decline, never deleted on a
 /// guess, and a failure here must not lose the new proposal. Only regular
 /// files are read; a link or FIFO is skipped, never followed or blocked on.
