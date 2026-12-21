@@ -257,9 +257,8 @@ impl VectorStore for LanceDbStore {
             if chunks.is_empty() {
                 return Ok(());
             }
-            // Validate dimensions BEFORE touching the table. The upsert is
-            // delete-then-add; if the add fails on a dimension mismatch after the
-            // delete succeeded, the rows are silently lost.
+            // Validate dimensions BEFORE touching the table, so a bad batch is
+            // rejected with a clear error instead of a LanceDB schema failure.
             let want = self.dimensions as usize;
             if let Some(bad) = chunks.iter().find(|c| c.embedding.len() != want) {
                 anyhow::bail!(
@@ -288,49 +287,9 @@ impl VectorStore for LanceDbStore {
                 .map(|(_, c)| c)
                 .collect();
 
-            // Build column arrays.
-            let chunk_ids: Vec<&str> = chunks.iter().map(|c| c.chunk_id.as_str()).collect();
-            let source_ids: Vec<&str> = chunks.iter().map(|c| c.source_id.as_str()).collect();
-            let external_ids: Vec<&str> = chunks.iter().map(|c| c.external_id.as_str()).collect();
-            let ordinals: Vec<u64> = chunks.iter().map(|c| c.ordinal as u64).collect();
-            let texts: Vec<&str> = chunks.iter().map(|c| c.text.as_str()).collect();
-            let heading_paths: Vec<String> = chunks
-                .iter()
-                .map(|c| serde_json::to_string(&c.heading_path).unwrap_or_else(|_| "[]".into()))
-                .collect();
-            let heading_path_refs: Vec<&str> = heading_paths.iter().map(|s| s.as_str()).collect();
-            let char_starts: Vec<u64> = chunks.iter().map(|c| c.char_range.0 as u64).collect();
-            let char_ends: Vec<u64> = chunks.iter().map(|c| c.char_range.1 as u64).collect();
-            let updated_at_ms: Vec<i64> = chunks
-                .iter()
-                .map(|c| c.updated_at.timestamp_millis())
-                .collect();
-
-            let all_vectors: Vec<f32> = chunks.iter().flat_map(|c| c.embedding.clone()).collect();
-            let values = Float32Array::from(all_vectors);
-            let item_field = Arc::new(Field::new("item", DataType::Float32, true));
-            let vector_array =
-                FixedSizeListArray::new(item_field, self.dimensions, Arc::new(values), None);
-
-            let schema = sources_schema(self.dimensions);
-            use arrow_array::{Int64Array, UInt64Array};
-            let batch = RecordBatch::try_new(
-                Arc::new(schema.clone()),
-                vec![
-                    Arc::new(StringArray::from(chunk_ids)),
-                    Arc::new(StringArray::from(source_ids)),
-                    Arc::new(StringArray::from(external_ids)),
-                    Arc::new(UInt64Array::from(ordinals)),
-                    Arc::new(StringArray::from(texts)),
-                    Arc::new(StringArray::from(heading_path_refs)),
-                    Arc::new(UInt64Array::from(char_starts)),
-                    Arc::new(UInt64Array::from(char_ends)),
-                    Arc::new(Int64Array::from(updated_at_ms)),
-                    Arc::new(vector_array),
-                ],
-            )?;
-
-            let batches = RecordBatchIterator::new(vec![Ok(batch)], Arc::new(schema));
+            let batch = self.sources_batch(&chunks)?;
+            let schema = batch.schema();
+            let batches = RecordBatchIterator::new(vec![Ok(batch)], schema);
             let reader: Box<dyn arrow_array::RecordBatchReader + Send> = Box::new(batches);
             // One atomic commit: matched rows are replaced, new ones inserted.
             // A crash can no longer land between a delete and an add, and a
@@ -340,7 +299,8 @@ impl VectorStore for LanceDbStore {
                 .when_matched_update_all(None)
                 .when_not_matched_insert_all();
             merge.execute(reader).await?;
-            Ok(())
+            let ids: Vec<&str> = chunks.iter().map(|c| c.chunk_id.as_str()).collect();
+            prune_duplicate_chunks(&table, &ids).await
         })
         .await
     }
@@ -586,6 +546,114 @@ const _: () = {
         _assert_impl::<LanceDbStore>();
     }
 };
+
+/// `merge_insert` updates every target row that matches a key, so a
+/// chunk_id already stored twice (the old delete-then-add path allowed it)
+/// stays twice, and two writers inserting one new key both succeed. Keep the
+/// lowest `_rowid` per id and delete the rest. The choice is deterministic so
+/// concurrent pruners agree on the survivor; row addresses are never reused,
+/// so a stale one deletes nothing rather than another row. This runs as its
+/// own commit, after the merge: a crash between them leaves a duplicate, never
+/// a missing row.
+async fn prune_duplicate_chunks(table: &lancedb::Table, ids: &[&str]) -> Result<()> {
+    use lancedb::query::Select;
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let list: Vec<String> = ids
+        .iter()
+        .map(|id| format!("'{}'", id.replace('\'', "''")))
+        .collect();
+    let batches: Vec<RecordBatch> = table
+        .query()
+        .only_if(format!("chunk_id IN ({})", list.join(",")))
+        .select(Select::columns(&["chunk_id"]))
+        .with_row_id()
+        .execute()
+        .await?
+        .try_collect()
+        .await?;
+    let mut keep: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+    let mut all: Vec<(String, u64)> = Vec::new();
+    for b in &batches {
+        let ids = b
+            .column_by_name("chunk_id")
+            .and_then(|c| c.as_any().downcast_ref::<StringArray>())
+            .context("sources query returned no chunk_id column")?;
+        let rows = b
+            .column_by_name("_rowid")
+            .and_then(|c| c.as_any().downcast_ref::<arrow_array::UInt64Array>())
+            .context("sources query returned no _rowid column")?;
+        for i in 0..b.num_rows() {
+            let (id, row) = (ids.value(i).to_string(), rows.value(i));
+            keep.entry(id.clone())
+                .and_modify(|k| *k = (*k).min(row))
+                .or_insert(row);
+            all.push((id, row));
+        }
+    }
+    let extra: Vec<String> = all
+        .iter()
+        .filter(|(id, row)| keep.get(id) != Some(row))
+        .map(|(_, row)| row.to_string())
+        .collect();
+    if extra.is_empty() {
+        return Ok(());
+    }
+    table
+        .delete(&format!("_rowid IN ({})", extra.join(",")))
+        .await
+        .context("pruning duplicate chunk rows")?;
+    Ok(())
+}
+
+impl LanceDbStore {
+    /// Arrow batch for `chunks` in the sources schema. Callers have already
+    /// checked every embedding against `self.dimensions`.
+    fn sources_batch(&self, chunks: &[&EmbeddedChunk]) -> Result<RecordBatch> {
+        // Build column arrays.
+        let chunk_ids: Vec<&str> = chunks.iter().map(|c| c.chunk_id.as_str()).collect();
+        let source_ids: Vec<&str> = chunks.iter().map(|c| c.source_id.as_str()).collect();
+        let external_ids: Vec<&str> = chunks.iter().map(|c| c.external_id.as_str()).collect();
+        let ordinals: Vec<u64> = chunks.iter().map(|c| c.ordinal as u64).collect();
+        let texts: Vec<&str> = chunks.iter().map(|c| c.text.as_str()).collect();
+        let heading_paths: Vec<String> = chunks
+            .iter()
+            .map(|c| serde_json::to_string(&c.heading_path).unwrap_or_else(|_| "[]".into()))
+            .collect();
+        let heading_path_refs: Vec<&str> = heading_paths.iter().map(|s| s.as_str()).collect();
+        let char_starts: Vec<u64> = chunks.iter().map(|c| c.char_range.0 as u64).collect();
+        let char_ends: Vec<u64> = chunks.iter().map(|c| c.char_range.1 as u64).collect();
+        let updated_at_ms: Vec<i64> = chunks
+            .iter()
+            .map(|c| c.updated_at.timestamp_millis())
+            .collect();
+
+        let all_vectors: Vec<f32> = chunks.iter().flat_map(|c| c.embedding.clone()).collect();
+        let values = Float32Array::from(all_vectors);
+        let item_field = Arc::new(Field::new("item", DataType::Float32, true));
+        let vector_array =
+            FixedSizeListArray::new(item_field, self.dimensions, Arc::new(values), None);
+
+        let schema = sources_schema(self.dimensions);
+        use arrow_array::{Int64Array, UInt64Array};
+        Ok(RecordBatch::try_new(
+            Arc::new(schema),
+            vec![
+                Arc::new(StringArray::from(chunk_ids)),
+                Arc::new(StringArray::from(source_ids)),
+                Arc::new(StringArray::from(external_ids)),
+                Arc::new(UInt64Array::from(ordinals)),
+                Arc::new(StringArray::from(texts)),
+                Arc::new(StringArray::from(heading_path_refs)),
+                Arc::new(UInt64Array::from(char_starts)),
+                Arc::new(UInt64Array::from(char_ends)),
+                Arc::new(Int64Array::from(updated_at_ms)),
+                Arc::new(vector_array),
+            ],
+        )?)
+    }
+}
 
 #[cfg(test)]
 mod tests;

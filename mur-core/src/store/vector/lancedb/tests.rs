@@ -375,7 +375,7 @@ async fn stored_text(store: &LanceDbStore, id: &str) -> Vec<String> {
     let table = store.db.open_table(SOURCES_TABLE).execute().await.unwrap();
     let batches: Vec<_> = table
         .query()
-        .only_if(format!("chunk_id = '{id}'"))
+        .only_if(format!("chunk_id = '{}'", id.replace('\'', "''")))
         .execute()
         .await
         .unwrap()
@@ -419,4 +419,100 @@ async fn sources_upsert_collapses_a_repeated_chunk_id_in_one_batch() {
 
     assert_eq!(stored_text(&store, "dup").await, vec!["last".to_string()]);
     assert_eq!(store.count(None).await.unwrap(), 1);
+}
+
+/// Append rows as-is, bypassing upsert, to seed states upsert itself must not
+/// produce (e.g. a chunk_id stored twice by the old delete-then-add path).
+async fn append_raw(store: &LanceDbStore, chunks: &[super::EmbeddedChunk]) {
+    store.ensure_sources_table().await.unwrap();
+    let refs: Vec<&super::EmbeddedChunk> = chunks.iter().collect();
+    let batch = store.sources_batch(&refs).unwrap();
+    let schema = batch.schema();
+    let reader: Box<dyn arrow_array::RecordBatchReader + Send> =
+        Box::new(RecordBatchIterator::new(vec![Ok(batch)], schema));
+    let table = store.db.open_table(SOURCES_TABLE).execute().await.unwrap();
+    table.add(reader).execute().await.unwrap();
+}
+
+async fn sources_version(store: &LanceDbStore) -> u64 {
+    let table = store.db.open_table(SOURCES_TABLE).execute().await.unwrap();
+    table.version().await.unwrap()
+}
+
+#[tokio::test]
+async fn sources_upsert_collapses_duplicates_already_in_the_table() {
+    use super::VectorStore;
+    let tmp = TempDir::new().unwrap();
+    let store = LanceDbStore::open(tmp.path(), TEST_DIM).await.unwrap();
+    append_raw(&store, &[text_chunk("c1", "a"), text_chunk("c1", "b")]).await;
+    assert_eq!(stored_text(&store, "c1").await.len(), 2, "seeded duplicate");
+
+    store.upsert(&[text_chunk("c1", "new")]).await.unwrap();
+
+    assert_eq!(stored_text(&store, "c1").await, vec!["new".to_string()]);
+}
+
+#[tokio::test]
+async fn sources_upsert_commits_exactly_one_table_version() {
+    use super::VectorStore;
+    let tmp = TempDir::new().unwrap();
+    let store = LanceDbStore::open(tmp.path(), TEST_DIM).await.unwrap();
+    store
+        .upsert(&[text_chunk("c1", "old"), text_chunk("c2", "keep")])
+        .await
+        .unwrap();
+    let before = sources_version(&store).await;
+
+    // A replace plus an insert: delete-then-add would commit two versions,
+    // leaving a readable state with c1 gone.
+    store
+        .upsert(&[text_chunk("c1", "new"), text_chunk("c3", "added")])
+        .await
+        .unwrap();
+
+    assert_eq!(sources_version(&store).await, before + 1);
+}
+
+#[tokio::test]
+async fn sources_upsert_collapses_a_batch_duplicate_of_an_existing_row() {
+    use super::VectorStore;
+    let tmp = TempDir::new().unwrap();
+    let store = LanceDbStore::open(tmp.path(), TEST_DIM).await.unwrap();
+    store.upsert(&[text_chunk("dup", "stored")]).await.unwrap();
+
+    store
+        .upsert(&[text_chunk("dup", "first"), text_chunk("dup", "last")])
+        .await
+        .unwrap();
+
+    assert_eq!(stored_text(&store, "dup").await, vec!["last".to_string()]);
+    assert_eq!(store.count(None).await.unwrap(), 1);
+}
+
+#[tokio::test]
+async fn sources_upsert_handles_a_quote_in_the_chunk_id() {
+    use super::VectorStore;
+    let tmp = TempDir::new().unwrap();
+    let store = LanceDbStore::open(tmp.path(), TEST_DIM).await.unwrap();
+    store.upsert(&[text_chunk("it's", "old")]).await.unwrap();
+    store.upsert(&[text_chunk("it's", "new")]).await.unwrap();
+
+    assert_eq!(stored_text(&store, "it's").await, vec!["new".to_string()]);
+}
+
+#[tokio::test]
+async fn sources_upsert_concurrent_writers_of_one_new_key() {
+    use super::VectorStore;
+    let tmp = TempDir::new().unwrap();
+    let a = LanceDbStore::open(tmp.path(), TEST_DIM).await.unwrap();
+    a.ensure_sources_table().await.unwrap();
+    let b = LanceDbStore::open(tmp.path(), TEST_DIM).await.unwrap();
+
+    let (ca, cb) = ([text_chunk("k", "from-a")], [text_chunk("k", "from-b")]);
+    let (ra, rb) = tokio::join!(a.upsert(&ca), b.upsert(&cb));
+    ra.unwrap();
+    rb.unwrap();
+
+    let rows = stored_text(&a, "k").await;
+    assert_eq!(rows.len(), 1, "two writers of one new key left {rows:?}");
 }
