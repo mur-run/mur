@@ -183,15 +183,33 @@ mod tests {
         });
     }
 
+    /// Leaves room under macOS's 104-byte `sun_path` (Linux allows 108).
+    const MAX_SOCKET_PATH_BYTES: usize = 100;
+    const SOCKET_NAME: &str = "z.sock";
+
+    /// A socket path inside a fresh temp dir under `$TMPDIR` (which an agent
+    /// sandbox can write, unlike a hardcoded `/tmp`). The short file name keeps
+    /// it inside `sun_path`; an overlong `$TMPDIR` fails loudly, not with a
+    /// confusing bind error.
+    fn socket_in_temp_dir() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join(SOCKET_NAME);
+        assert!(
+            sock.as_os_str().len() <= MAX_SOCKET_PATH_BYTES,
+            "socket path {} exceeds {MAX_SOCKET_PATH_BYTES} bytes; set a shorter TMPDIR",
+            sock.display()
+        );
+        (dir, sock)
+    }
+
     #[test]
     fn socket_backend_destroy_ok() {
-        let sock = PathBuf::from(format!("/tmp/mur-zfs-test-{}.sock", std::process::id()));
-        let _ = std::fs::remove_file(&sock);
+        let (dir, sock) = socket_in_temp_dir();
+        // `bind` completes before `mock_agent` returns, so the client can
+        // connect at once; no settle sleep is needed.
         mock_agent(&sock);
-        std::thread::sleep(std::time::Duration::from_millis(30));
-        let backend = ZfsSocketBackend::new(sock.clone(), "/tmp/fake-project".into());
-        let result = backend.destroy(Path::new("/tmp/fake-track"));
-        let _ = std::fs::remove_file(&sock);
-        assert!(result.is_ok());
+        let backend = ZfsSocketBackend::new(sock, dir.path().join("project"));
+        let result = backend.destroy(&dir.path().join("track"));
+        assert!(result.is_ok(), "{result:?}");
     }
 }
