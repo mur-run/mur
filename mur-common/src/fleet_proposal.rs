@@ -72,6 +72,30 @@ pub fn proposal_id(fleet: &str, base_sha256: &str, fleet_yaml: &str) -> String {
     hex::encode(h.finalize())[..PROPOSAL_ID_LEN].to_string()
 }
 
+/// Whether `s` has the exact shape [`proposal_id`] produces. Anything else —
+/// a typed argument, a file stem — is refused before it names a path.
+pub fn is_proposal_id(s: &str) -> bool {
+    s.len() == PROPOSAL_ID_LEN && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// `<mur_home>/fleets/<fleet>/fleet.yaml`, after checking the name is a
+/// fleet name and not a path. The one place both the tool and the CLI build
+/// it, so neither can join an unchecked name.
+pub fn fleet_yaml_path(
+    mur_home: &std::path::Path,
+    fleet: &str,
+) -> Result<std::path::PathBuf, String> {
+    if !crate::fleet::valid_fleet_name(fleet) {
+        return Err(format!(
+            "invalid fleet name {fleet:?}: lowercase letters, digits, '-' or '_'"
+        ));
+    }
+    Ok(mur_home
+        .join(crate::paths::FLEETS)
+        .join(fleet)
+        .join("fleet.yaml"))
+}
+
 /// SHA-256 of `bytes`, lowercase hex.
 pub fn content_sha256(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};

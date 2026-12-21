@@ -188,3 +188,126 @@ fn history_is_bounded() {
         "oldest goes first"
     );
 }
+
+// ── Review of PR #3009: inputs from the proposal file or the command line
+// never pick a path outside the places they name. ──
+
+#[test]
+fn decline_refuses_an_id_that_is_not_a_proposal_id() {
+    let (tmp, _id) = setup(CURRENT, PROPOSED);
+    let home = tmp.path();
+    let victim = home.join("victim.yaml");
+    std::fs::write(&victim, "keep").unwrap();
+    for bad in [
+        "../../../victim",
+        "../../../fleets/council/fleet",
+        "ABCDEF012345",
+        "",
+    ] {
+        let err = cmd_decline(home, "coder", bad).unwrap_err().to_string();
+        assert!(err.contains("not a proposal id"), "{bad}: {err}");
+    }
+    assert!(victim.exists());
+    assert_eq!(on_disk(home), CURRENT);
+}
+
+#[test]
+fn an_agent_name_that_is_a_path_is_refused() {
+    let (tmp, id) = setup(CURRENT, PROPOSED);
+    let home = tmp.path();
+    for cmd in [
+        cmd_decline(home, "../agents/coder", &id),
+        cmd_accept(home, "../agents/coder", &id, true),
+        cmd_show(home, "../agents/coder", &id),
+    ] {
+        let err = cmd.unwrap_err().to_string();
+        assert!(err.contains("invalid agent name"), "{err}");
+    }
+    assert_eq!(on_disk(home), CURRENT);
+}
+
+#[test]
+fn a_fleet_name_in_the_proposal_file_is_validated_before_any_path_is_built() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    // A real fleet outside `fleets/`, reachable only by traversal.
+    let outside = home.join("elsewhere");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("fleet.yaml"), CURRENT).unwrap();
+    let p = FleetProposal {
+        fleet: "../elsewhere".into(),
+        base_sha256: content_sha256(CURRENT.as_bytes()),
+        fleet_yaml: PROPOSED.into(),
+        reason: None,
+        reply_to: None,
+        proposed_at: "2026-01-01T00:00:00Z".into(),
+    };
+    let id = p.id();
+    let dir = proposal_dir(home, "coder");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join(format!("{id}.yaml")),
+        serde_yaml_ng::to_string(&p).unwrap(),
+    )
+    .unwrap();
+
+    assert!(
+        find(home, None).is_empty(),
+        "an invalid fleet name is never listed"
+    );
+    assert!(cmd_accept(home, "coder", &id, true).is_err());
+    assert_eq!(
+        std::fs::read_to_string(outside.join("fleet.yaml")).unwrap(),
+        CURRENT
+    );
+    assert!(!outside.join(FLEET_HISTORY_DIR).exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn accept_never_writes_through_a_planted_temp_file() {
+    let (tmp, id) = setup(CURRENT, PROPOSED);
+    let home = tmp.path();
+    let victim = home.join("victim.txt");
+    std::fs::write(&victim, "keep").unwrap();
+    let planted = store::fleet_path(home, "council").with_extension("yaml.tmp");
+    std::os::unix::fs::symlink(&victim, &planted).unwrap();
+    cmd_accept(home, "coder", &id, false).unwrap();
+    assert_eq!(on_disk(home), PROPOSED);
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
+}
+
+#[test]
+fn a_second_accept_is_refused_while_one_is_running() {
+    let (tmp, id) = setup(CURRENT, PROPOSED);
+    let home = tmp.path();
+    let held = hold_accept_lock(home, "council").unwrap();
+    let err = cmd_accept(home, "coder", &id, false)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("another `mur fleet proposal accept`"), "{err}");
+    assert_eq!(on_disk(home), CURRENT);
+    assert!(history(home).is_empty());
+    drop(held);
+    cmd_accept(home, "coder", &id, false).unwrap();
+    assert_eq!(on_disk(home), PROPOSED);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_proposal_that_cannot_be_cleaned_up_still_reports_the_accept() {
+    use std::os::unix::fs::PermissionsExt;
+    let (tmp, id) = setup(CURRENT, PROPOSED);
+    let home = tmp.path();
+    let dir = proposal_dir(home, "coder");
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    // Root ignores the mode bits; the case cannot be staged there.
+    let staged = std::fs::File::create(dir.join("probe")).is_err();
+    let res = cmd_accept(home, "coder", &id, false);
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if staged {
+        res.unwrap();
+        assert_eq!(on_disk(home), PROPOSED);
+        assert_eq!(history(home).len(), 1);
+    }
+}

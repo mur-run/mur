@@ -14,8 +14,9 @@
 use crate::tools::{ToolDef, ToolError, ToolExecutor, ToolOutput};
 use mur_common::fleet_proposal::{
     FLEET_PROPOSAL_DIR, FLEET_PROPOSE_TOOL, FleetProposal, check_identity, content_sha256,
-    parse_fleet,
+    fleet_yaml_path, parse_fleet,
 };
+use std::path::Path;
 
 pub const FLEET_PROPOSE: &str = FLEET_PROPOSE_TOOL;
 
@@ -75,13 +76,7 @@ say that you have proposed the change, not that it is made."
         let fleet_yaml = field("fleet_yaml").ok_or_else(|| {
             ToolError::InvalidInput("provide `fleet_yaml` — the whole proposed file".into())
         })?;
-        if !mur_common::fleet::valid_fleet_name(&fleet) {
-            return Err(ToolError::InvalidInput(format!(
-                "invalid fleet name {fleet:?}: lowercase letters, digits, '-' or '_'"
-            )));
-        }
-
-        let path = self.mur_home.join("fleets").join(&fleet).join("fleet.yaml");
+        let path = fleet_yaml_path(&self.mur_home, &fleet).map_err(ToolError::InvalidInput)?;
         let current_raw = std::fs::read_to_string(&path).map_err(|e| {
             ToolError::InvalidInput(format!(
                 "fleet '{fleet}' has no fleet.yaml at {} ({e}). A proposal changes an existing \
@@ -116,15 +111,13 @@ say that you have proposed the change, not that it is made."
         };
         let id = proposal.id();
         let dir = self.agent_home.join(FLEET_PROPOSAL_DIR);
-        std::fs::create_dir_all(&dir)
-            .map_err(|e| ToolError::Execution(format!("create proposal dir: {e}")))?;
+        ensure_real_dir(&dir)?;
         // One live proposal per fleet from this agent: a revision replaces the
         // draft it revises, so the reviewer never accepts a superseded one.
         supersede(&dir, &fleet, &id);
         let body = serde_yaml_ng::to_string(&proposal)
             .map_err(|e| ToolError::Execution(format!("serialise proposal: {e}")))?;
-        std::fs::write(dir.join(format!("{id}.yaml")), body)
-            .map_err(|e| ToolError::Execution(format!("write proposal: {e}")))?;
+        write_no_follow(&dir, &format!("{id}.yaml"), body.as_bytes())?;
 
         Ok(format!(
             "Proposed a change to fleet '{fleet}' ({id}). This is a PROPOSAL — nothing changed. \
@@ -137,16 +130,51 @@ say that you have proposed the change, not that it is made."
     }
 }
 
+/// Create `dir` if missing and refuse it when it is a symlink. The agent owns
+/// its home and can plant links there; the runtime writes with more reach
+/// than the agent, so it must not follow one out of the proposal directory.
+fn ensure_real_dir(dir: &Path) -> Result<(), ToolError> {
+    match std::fs::symlink_metadata(dir) {
+        Ok(m) if m.file_type().is_symlink() => Err(ToolError::Execution(format!(
+            "{} is a symlink; proposals are only written to a real directory",
+            dir.display()
+        ))),
+        Ok(m) if m.is_dir() => Ok(()),
+        Ok(_) => Err(ToolError::Execution(format!(
+            "{} exists and is not a directory",
+            dir.display()
+        ))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => std::fs::create_dir_all(dir)
+            .map_err(|e| ToolError::Execution(format!("create proposal dir: {e}"))),
+        Err(e) => Err(ToolError::Execution(format!("inspect proposal dir: {e}"))),
+    }
+}
+
+/// Write `name` in `dir` without following anything already at that path:
+/// the bytes go to a freshly created (`O_EXCL`) temp file, which is then
+/// renamed over the name — a rename replaces a planted symlink itself, never
+/// the file it points at.
+fn write_no_follow(dir: &Path, name: &str, body: &[u8]) -> Result<(), ToolError> {
+    use std::io::Write;
+    let err = |e: std::io::Error| ToolError::Execution(format!("write proposal: {e}"));
+    let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(err)?;
+    tmp.write_all(body).map_err(err)?;
+    tmp.persist(dir.join(name)).map_err(|e| err(e.error))?;
+    Ok(())
+}
+
 /// Remove this agent's earlier proposals for `fleet`. Best-effort: a file
 /// that cannot be read is left for the user to decline, never deleted on a
 /// guess, and a failure here must not lose the new proposal.
-fn supersede(dir: &std::path::Path, fleet: &str, keep_id: &str) {
+fn supersede(dir: &Path, fleet: &str, keep_id: &str) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for e in entries.flatten() {
         let p = e.path();
-        if p.extension().is_none_or(|x| x != "yaml") || p.file_stem().is_some_and(|s| s == keep_id)
+        if p.extension().is_none_or(|x| x != "yaml")
+            || p.file_stem().is_some_and(|s| s == keep_id)
+            || e.file_type().is_ok_and(|t| !t.is_file())
         {
             continue;
         }

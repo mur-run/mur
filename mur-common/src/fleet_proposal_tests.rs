@@ -72,3 +72,29 @@ fn roster_limits_and_grants_are_sensitive() {
         vec!["members", "router", "limits", "hitl"]
     );
 }
+
+#[test]
+fn only_a_generated_id_is_a_proposal_id() {
+    let id = proposal_id("council", "abc", "x");
+    assert!(is_proposal_id(&id));
+    for bad in [
+        "",
+        "../x",
+        "ABCDEF012345",
+        "abcdef01234",
+        "abcdef0123456",
+        "abcdef01234g",
+    ] {
+        assert!(!is_proposal_id(bad), "{bad}");
+    }
+}
+
+#[test]
+fn the_fleet_path_is_shared_and_refuses_a_bad_name() {
+    let home = std::path::Path::new("/h");
+    assert_eq!(
+        fleet_yaml_path(home, "council").unwrap(),
+        home.join("fleets").join("council").join("fleet.yaml")
+    );
+    assert!(fleet_yaml_path(home, "../x").is_err());
+}

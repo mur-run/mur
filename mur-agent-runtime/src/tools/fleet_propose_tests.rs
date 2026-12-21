@@ -120,3 +120,46 @@ async fn a_revision_replaces_the_draft_it_revises() {
     assert_eq!(ps.len(), 1, "one live proposal per fleet");
     assert_eq!(ps[0].fleet_yaml, revised);
 }
+
+// ── Review of PR #3009: the agent owns its home, so it can plant symlinks
+// there; the tool must never write through one. ──
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_symlinked_proposal_dir_is_refused() {
+    let e = env();
+    let outside = e._tmp.path().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, e.tool.agent_home.join(FLEET_PROPOSAL_DIR)).unwrap();
+    let err = e.propose(PROPOSED).await.unwrap_err().to_string();
+    assert!(err.contains("symlink"), "{err}");
+    assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_symlink_planted_at_the_proposal_path_is_never_followed() {
+    let e = env();
+    let victim = e._tmp.path().join("victim.txt");
+    std::fs::write(&victim, "keep").unwrap();
+    // The id is content-derived, so an agent can precompute it — and the
+    // timestamp is not part of it.
+    let id = mur_common::fleet_proposal::proposal_id(
+        "council",
+        &content_sha256(CURRENT.as_bytes()),
+        PROPOSED,
+    );
+    let dir = e.tool.agent_home.join(FLEET_PROPOSAL_DIR);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::os::unix::fs::symlink(&victim, dir.join(format!("{id}.yaml"))).unwrap();
+    e.propose(PROPOSED).await.unwrap();
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
+    let written = dir.join(format!("{id}.yaml"));
+    assert!(
+        !std::fs::symlink_metadata(&written)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(e.proposals().len(), 1);
+}
