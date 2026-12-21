@@ -127,3 +127,21 @@ async fn a_readable_key_is_still_sent_on_loopback() {
         "Bearer sk-test-local"
     );
 }
+
+/// Only an *unset* default env var goes keyless. A variable that is set but
+/// unreadable is a broken setup to report, not a reason to drop the key.
+#[cfg(unix)]
+#[test]
+fn unreadable_default_key_still_errors_on_loopback() {
+    use std::os::unix::ffi::OsStrExt;
+    let mut envg = mur_common::test_env::EnvGuard::hold();
+    clear_mock_env(&mut envg);
+    envg.set_var("OPENAI_API_KEY", std::ffi::OsStr::from_bytes(b"sk-\xff"));
+    let err = format!(
+        "{:#}",
+        build(&openai_cfg(Some("http://127.0.0.1:8000/v1")))
+            .err()
+            .expect("must still error")
+    );
+    assert!(err.contains("OPENAI_API_KEY"), "err was: {err}");
+}

@@ -141,9 +141,15 @@ pub(crate) fn resolve_api_key(cfg: &BackendConfig) -> Result<String> {
 fn openai_api_key(cfg: &BackendConfig) -> Result<Option<String>> {
     match resolve_api_key(cfg) {
         Ok(key) => Ok(Some(key)),
+        // Only an *unset* default var: a set-but-unreadable one is a broken
+        // setup to report, not a reason to drop the credential.
         Err(_)
             if cfg.api_key_env.is_none()
                 && cfg.api_key_ref.is_none()
+                && matches!(
+                    std::env::var(default_key_env(&cfg.provider)),
+                    Err(std::env::VarError::NotPresent)
+                )
                 && cfg
                     .endpoint
                     .as_deref()
