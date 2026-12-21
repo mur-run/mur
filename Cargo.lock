@@ -7207,6 +7207,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "mur-pty"
+version = "2.112.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
+]
+
+[[package]]
 name = "mur-research-gateway"
 version = "2.112.0"
 dependencies = [
