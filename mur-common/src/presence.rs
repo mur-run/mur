@@ -104,8 +104,10 @@ mod imp {
     pub(crate) fn read_thread_status() -> Option<String> {
         std::fs::read_to_string(THREAD_STATUS_PATH)
             .or_else(|_| {
-                // SAFETY: gettid takes no arguments and cannot fail.
-                let tid = unsafe { libc::gettid() };
+                // The raw syscall, not `libc::gettid()`: the wrapper needs
+                // glibc 2.30, the syscall works on every kernel we support.
+                // SAFETY: SYS_gettid takes no arguments and cannot fail.
+                let tid = unsafe { libc::syscall(libc::SYS_gettid) };
                 std::fs::read_to_string(format!("/proc/self/task/{tid}/status"))
             })
             .ok()
