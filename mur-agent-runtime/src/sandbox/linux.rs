@@ -263,6 +263,9 @@ fn apply_seccomp_denylist() -> anyhow::Result<()> {
 /// runtime started in the foreground of the user's terminal) would let it
 /// type into that shell. Nothing legitimate in an agent needs either.
 #[cfg(target_os = "linux")]
+// `libc::Ioctl` is `c_ulong` (= `u64`) on glibc but `c_int` on musl; both
+// command numbers are small positives, so the cast is lossless either way.
+#[allow(clippy::unnecessary_cast)]
 pub(crate) const TTY_INJECTION_IOCTLS: [u64; 2] = [libc::TIOCSTI as u64, libc::TIOCLINUX as u64];
 
 /// One rule per command; the rules OR together. `Dword` compares only the low
