@@ -13,7 +13,8 @@
 use super::*;
 use crate::cmd::fleet::pause::{PauseMode, write_pause_sentinel};
 
-/// Upper bound on the whole run once the stop lands. Covers one halt poll,
+/// Upper bound on the whole run, measured end-to-end from run start (not
+/// from the moment the stop lands). Covers one halt poll,
 /// the cancel dial, and the late-usage probe after a refused or dropped
 /// cancel — not the member's held turn, which a stop must never wait out.
 const STOP_BOUND: std::time::Duration = std::time::Duration::from_secs(60);
@@ -21,6 +22,14 @@ const STOP_BOUND: std::time::Duration = std::time::Duration::from_secs(60);
 /// How long the stop waits, after the graceful pause landed, for the halt
 /// signal to be polled. Ordering on observed polls, not on a timer.
 const POLL_CEILING: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Independent deadline on the `run_guarded` await. The worker's fallback
+/// stop can be written without the executor ever observing it, and then no
+/// assertion after the await could fire: this turns that hang into a
+/// failure. A hang backstop only, longer than `STOP_BOUND` so it never
+/// preempts a run that would pass the end-to-end `STOP_BOUND` assertion.
+const RUN_DEADLINE: std::time::Duration =
+    std::time::Duration::from_secs(POLL_CEILING.as_secs() + STOP_BOUND.as_secs());
 
 /// How the fake member answers the `tasks/cancel` the stop sends.
 #[derive(Debug, Clone, Copy)]
@@ -106,8 +115,17 @@ async fn stop_during_pause(now: bool, on_cancel: OnCancel) {
     let only = jobs::enqueue_job(&home, "dev", "only", "cli").unwrap();
 
     let started = std::time::Instant::now();
-    let (stop, _, _) = run_guarded(&home, "dev", None, None, None, Some(RUN.into()), None, None)
+    let run = run_guarded(&home, "dev", None, None, None, Some(RUN.into()), None, None);
+    let (stop, _, _) = tokio::time::timeout(RUN_DEADLINE, run)
         .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "{case}: the run did not end within {RUN_DEADLINE:?} \
+                 (stop issued: {}, halt poll timed out: {})",
+                stop_issued.load(std::sync::atomic::Ordering::SeqCst),
+                poll_timed_out.load(std::sync::atomic::Ordering::SeqCst),
+            )
+        })
         .unwrap_or_else(|e| panic!("{case}: {e:#}"));
     let took = started.elapsed();
 
