@@ -110,7 +110,7 @@ fn diff_reports_only_the_turns_edits_relative_to_project() {
 }
 
 #[test]
-fn promote_is_last_write_wins_and_propagates_deletions() {
+fn promote_propagates_edits_and_deletions() {
     let td = dirty_repo();
     let project = root(&td);
     let track = TurnTrack::create(&project, "turn-c", TreeClone::Copy).unwrap();
@@ -118,17 +118,73 @@ fn promote_is_last_write_wins_and_propagates_deletions() {
     std::fs::write(p.join("src/lib.rs"), "fn a() { changed }").unwrap();
     std::fs::write(p.join("brand-new.txt"), "hi").unwrap();
     std::fs::remove_file(p.join("gone.txt")).unwrap();
-    // The user edits the same file meanwhile — P0 policy: the turn wins.
-    std::fs::write(project.join("src/lib.rs"), "fn a() { user }").unwrap();
 
-    let promoted = track.promote().unwrap();
-    assert_eq!(promoted.len(), 3);
+    let out = track.promote().unwrap();
+    assert!(out.conflicts.is_empty());
+    assert_eq!(out.promoted.len(), 3);
     assert_eq!(read(&project.join("src/lib.rs")), "fn a() { changed }");
     assert_eq!(read(&project.join("brand-new.txt")), "hi");
     assert!(!project.join("gone.txt").exists(), "deletion propagated");
     // Untouched dirt is left exactly as the user had it.
     assert_eq!(read(&project.join("keep.txt")), "keep-dirty");
     assert_eq!(read(&project.join("untracked.txt")), "new");
+}
+
+/// #2987: a file changed in the project after the track was created and
+/// changed differently in the track is a conflict — the project keeps its
+/// content, the other files still promote.
+#[test]
+fn promote_never_overwrites_a_file_the_project_changed_meanwhile() {
+    let td = dirty_repo();
+    let project = root(&td);
+    let track = TurnTrack::create(&project, "turn-x", TreeClone::Copy).unwrap();
+    let p = track.path().to_path_buf();
+    std::fs::write(p.join("src/lib.rs"), "fn a() { turn }").unwrap();
+    std::fs::write(p.join("brand-new.txt"), "hi").unwrap();
+    std::fs::write(project.join("src/lib.rs"), "fn a() { user }").unwrap();
+
+    let out = track.promote().unwrap();
+    assert_eq!(out.conflicts, vec![PathBuf::from("src/lib.rs")]);
+    assert_eq!(out.promoted, vec![PathBuf::from("brand-new.txt")]);
+    assert_eq!(read(&project.join("src/lib.rs")), "fn a() { user }");
+    assert_eq!(read(&project.join("brand-new.txt")), "hi");
+    assert_eq!(
+        read(&p.join("src/lib.rs")),
+        "fn a() { turn }",
+        "track keeps its side"
+    );
+}
+
+/// #2987, the real incident: dirty base, `git checkout -- f` in the track
+/// (restores HEAD, not the base), the real edit lands in the project.
+#[test]
+fn promote_keeps_project_work_when_the_track_reverted_to_head() {
+    let td = dirty_repo();
+    let project = root(&td);
+    let track = TurnTrack::create(&project, "turn-r", TreeClone::Copy).unwrap();
+    let p = track.path().to_path_buf();
+    git(&p, &["checkout", "--", "keep.txt"]);
+    assert_eq!(read(&p.join("keep.txt")), "keep");
+    std::fs::write(project.join("keep.txt"), "keep-wip4").unwrap();
+
+    let out = track.promote().unwrap();
+    assert_eq!(out.conflicts, vec![PathBuf::from("keep.txt")]);
+    assert_eq!(read(&project.join("keep.txt")), "keep-wip4");
+}
+
+/// The project already holds exactly what the track has: nothing to copy,
+/// and not a conflict.
+#[test]
+fn promote_treats_identical_concurrent_change_as_done() {
+    let td = dirty_repo();
+    let project = root(&td);
+    let track = TurnTrack::create(&project, "turn-s", TreeClone::Copy).unwrap();
+    std::fs::write(track.path().join("src/lib.rs"), "same").unwrap();
+    std::fs::write(project.join("src/lib.rs"), "same").unwrap();
+
+    let out = track.promote().unwrap();
+    assert!(out.conflicts.is_empty());
+    assert_eq!(out.promoted, vec![PathBuf::from("src/lib.rs")]);
 }
 
 #[test]
@@ -284,7 +340,7 @@ fn skipped_dirs_in_the_project_are_never_reported_or_deleted() {
 
     let track = TurnTrack::create(&project, "turn-g", TreeClone::Copy).unwrap();
     assert!(track.diff_files().unwrap().is_empty());
-    assert!(track.promote().unwrap().is_empty());
+    assert!(track.promote().unwrap().promoted.is_empty());
     assert!(project.join("target/debug/bin").exists());
     assert!(project.join("sub/node_modules/x/i.js").exists());
     assert!(project.join(".worktrees/turn-old/a.txt").exists());
@@ -322,7 +378,7 @@ fn cachedir_tagged_dirs_are_skipped_whatever_their_name() {
     assert!(!t.join("sub/build-out").exists());
     assert_eq!(read(&t.join("notes/n.md")), "keep");
     assert!(track.diff_files().unwrap().is_empty());
-    assert!(track.promote().unwrap().is_empty());
+    assert!(track.promote().unwrap().promoted.is_empty());
     assert!(project.join(".cargo-target-qa/debug/bin").exists());
     assert!(project.join("sub/build-out/debug/bin").exists());
 }
@@ -424,7 +480,7 @@ fn promote_allows_deleting_a_minority_of_a_large_repo() {
     for i in 0..MASS_DELETE_MIN {
         std::fs::remove_file(track.path().join(format!("src/f{i}.rs"))).unwrap();
     }
-    assert_eq!(track.promote().unwrap().len(), MASS_DELETE_MIN);
+    assert_eq!(track.promote().unwrap().promoted.len(), MASS_DELETE_MIN);
     assert!(!project.join("src/f0.rs").exists());
 }
 
@@ -436,5 +492,5 @@ fn promote_allows_a_small_repo_to_delete_most_of_itself() {
     for i in 0..3 {
         std::fs::remove_file(track.path().join(format!("src/f{i}.rs"))).unwrap();
     }
-    assert_eq!(track.promote().unwrap().len(), 3);
+    assert_eq!(track.promote().unwrap().promoted.len(), 3);
 }

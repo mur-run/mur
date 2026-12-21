@@ -242,6 +242,7 @@ impl TaskRunner {
             Ok(l) => {
                 ledger.files_changed = l.files_changed;
                 ledger.track_kept = l.track_kept;
+                ledger.promote_conflicts = l.promote_conflicts;
             }
             Err(e) => tracing::error!(turn, error = %e, "turn track close panicked"),
         }
