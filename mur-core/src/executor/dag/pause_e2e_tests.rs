@@ -249,14 +249,10 @@ async fn a_graceful_pause_lets_the_held_turn_finish_and_starts_nothing_after_it(
     assert_eq!(paused.state, Some(State::Paused));
 }
 
-/// Resuming after that pause runs only the step that never started.
-///
-/// Ignored on this branch: here a delegate step that succeeds writes no
-/// `ToolResult`, so the resume cursor cannot see it done and dispatches it
-/// again. #2956 on `main` records delegation results; un-ignore once this
-/// branch carries it.
+/// Resuming after that pause runs only the step that never started. Relies on
+/// a finished delegation writing its `ToolResult` (#2956), which is what lets
+/// the resume cursor see the first step done instead of dispatching it again.
 #[tokio::test]
-#[ignore = "needs #2956 (delegation ToolResult) from main"]
 async fn resuming_a_graceful_pause_does_not_repeat_the_finished_turn() {
     if !sockets_enabled("resuming_a_graceful_pause_does_not_repeat") {
         return;

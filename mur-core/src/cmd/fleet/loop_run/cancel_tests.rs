@@ -663,9 +663,14 @@ async fn a_resume_across_a_cancelled_iteration_is_unaffected() {
                 let id = id_for_member.lock().unwrap().clone();
                 control::request_cancel(home, "dev", &id).unwrap();
             }
+            // `--now`: a plain pause waits for the turn, and turn 1 is held
+            // open until a cancel reaches it.
             1 => std::fs::write(
                 control::paused_path(home, "dev"),
-                format!("run_id: {RUN}\nrequested_at: t\n"),
+                format!(
+                    "run_id: {RUN}\nmode: {}\nrequested_at: t\n",
+                    control::PAUSE_NOW_MODE
+                ),
             )
             .unwrap(),
             _ => {}
