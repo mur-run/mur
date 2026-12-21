@@ -656,6 +656,9 @@ mod planning_halt_tests;
 mod settle_tests;
 #[cfg(test)]
 mod stop_tests;
+// Fake member on a unix socket; the whole module is unix-only.
+#[cfg(all(test, unix))]
+mod step_refs_loop_tests;
 #[cfg(test)]
 mod synth_head_tests;
 #[cfg(test)]
