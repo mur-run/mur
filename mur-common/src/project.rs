@@ -11,9 +11,10 @@ use std::path::{Path, PathBuf};
 /// Walk up from `start` to the directory containing a `.git` entry (the repo
 /// root). `None` if `start` isn't inside a git repo.
 ///
-/// Note: a `git worktree` has its own `.git` *file*, so it resolves to the
-/// worktree's own root — a worktree and its main checkout get distinct project
-/// ids (project-scoped skills don't cross between them). Acceptable for now.
+/// Note: a `git worktree` has its own `.git` *file*, so this resolves to the
+/// worktree's own root. That is right for *file* lookups (read the worktree's
+/// own `AGENTS.md`); for *identity* use [`project_id`], which maps a worktree
+/// onto its main checkout.
 ///
 /// The walk never climbs out of an agent scratch dir into a git-tracked
 /// `<mur_home>`; see [`crate::repo_walk`].
@@ -26,6 +27,11 @@ pub fn repo_root_of(start: &Path) -> Option<PathBuf> {
 /// (subdir, symlink, relative path) produce the same id.
 pub fn project_id(start: &Path) -> Option<String> {
     let root = repo_root_of(start)?;
+    // A worktree shares its main checkout's identity; otherwise project-scoped
+    // memories/skills stamped in a throwaway `.worktrees/turn-*` never match.
+    let root = crate::worktree::main_checkout_of(&root)
+        .filter(|m| m.join(".git").exists())
+        .unwrap_or(root);
     let canon = std::fs::canonicalize(&root).unwrap_or(root);
     // Non-UTF-8 repo path → None (treated as "not in a project" → global) so a
     // lossy id can never silently mismatch between stamp and inject time.
@@ -106,5 +112,34 @@ mod tests {
         fs::create_dir_all(&bare).unwrap();
         assert!(repo_root_of(&bare).is_none());
         assert!(project_id(&bare).is_none());
+    }
+
+    /// A linked worktree and its main checkout are one project.
+    #[test]
+    fn worktree_shares_project_id_with_main_checkout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let main = tmp.path().join("main");
+        fs::create_dir_all(&main).unwrap();
+        let git = |dir: &Path, args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .args(["-c", "user.email=t@t", "-c", "user.name=t"])
+                .args(args)
+                .current_dir(dir)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "git {args:?} failed");
+        };
+        git(&main, &["init", "-q"]);
+        git(&main, &["commit", "-q", "--allow-empty", "-m", "i"]);
+        let wt = tmp.path().join("wt");
+        git(&main, &["worktree", "add", "-q", wt.to_str().unwrap(), "-b", "w"]);
+        assert_eq!(project_id(&wt), project_id(&main));
+        assert!(project_id(&wt).is_some());
+        // File location stays per-worktree.
+        assert_eq!(
+            fs::canonicalize(repo_root_of(&wt).unwrap()).unwrap(),
+            fs::canonicalize(&wt).unwrap()
+        );
     }
 }
