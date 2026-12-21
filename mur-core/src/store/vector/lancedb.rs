@@ -606,8 +606,13 @@ async fn acquire_prune_lock(path: &Path) -> Result<std::fs::File> {
             .write(true)
             .open(&path)
             .with_context(|| format!("opening {}", path.display()))?;
-        fs2::FileExt::lock_exclusive(&file)
-            .with_context(|| format!("locking {}", path.display()))?;
+        if fs2::FileExt::try_lock_exclusive(&file).is_err() {
+            #[cfg(test)]
+            contended::record(&path);
+            tracing::debug!(path = %path.display(), "waiting for the sources prune lock");
+            fs2::FileExt::lock_exclusive(&file)
+                .with_context(|| format!("locking {}", path.display()))?;
+        }
         Ok(file)
     })
     .await
@@ -743,6 +748,24 @@ impl LanceDbStore {
                 Arc::new(vector_array),
             ],
         )?)
+    }
+}
+
+/// Test-only record of prune-lock paths a caller found held and had to wait
+/// on, so tests can observe "blocked on the lock" without sleeping (#2999).
+#[cfg(test)]
+mod contended {
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    static SEEN: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+    pub(super) fn record(path: &Path) {
+        SEEN.lock().unwrap().push(path.to_path_buf());
+    }
+
+    pub(super) fn seen(path: &Path) -> bool {
+        SEEN.lock().unwrap().iter().any(|p| p == path)
     }
 }
 
