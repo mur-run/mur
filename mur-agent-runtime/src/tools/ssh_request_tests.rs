@@ -9,6 +9,7 @@ fn processes(mode: SpawnMode) -> ProcessesEntitlement {
             allowed: vec![],
             allowed_dirs: vec![],
         },
+        pty: false,
     }
 }
 

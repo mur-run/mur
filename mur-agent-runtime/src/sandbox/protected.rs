@@ -178,6 +178,7 @@ mod tests {
                     allowed: vec![],
                     allowed_dirs: vec![],
                 },
+                pty: false,
             },
             syscalls: Default::default(),
             ssh: Default::default(),

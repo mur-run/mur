@@ -108,6 +108,9 @@ pub struct ProcessesView {
     /// a directory that did not exist at seal time is inactive until restart.
     #[serde(default)]
     pub dir_grants: Vec<PathGrantView>,
+    /// `processes.pty`: the agent may allocate its own PTYs.
+    #[serde(default)]
+    pub pty: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -348,6 +351,7 @@ pub fn permissions_view(
             allowed: ent.processes.spawn.allowed.clone(),
             allowed_dirs: ent.processes.spawn.allowed_dirs.clone(),
             dir_grants: dir_grants(spawn_dirs, sandbox, spawn_dirs_match),
+            pty: ent.processes.pty,
         },
         tools: ent
             .tools

@@ -57,6 +57,7 @@ fn allowlist_entitlements(allowed: &Path) -> Entitlements {
                 allowed: vec![allowed.to_string_lossy().into_owned()],
                 allowed_dirs: vec![],
             },
+            pty: false,
         },
         syscalls: Default::default(),
         limits: Default::default(),

@@ -325,6 +325,12 @@ pub fn build_sbpl_profile(policy: &SandboxPolicy) -> String {
         lines.push(format!("(allow file-write* (subpath \"{p}\"))"));
     }
 
+    // Agent-owned PTYs: after the write allows (the slave grant must beat the
+    // `/` write deny), before every deny (the user-tty read deny must win).
+    if policy.pty {
+        lines.extend(pty_allow_rules());
+    }
+
     // Deny reads (and keep an explicit write-deny) on sensitive paths.
     // Emitted AFTER the write allows: SBPL is last-match-wins, so a denied
     // path nested inside a granted write subtree (e.g. the agent's own
@@ -566,6 +572,23 @@ fn user_tty_read_deny() -> String {
     format!("(deny file-read* (regex #\"{USER_TTY_REGEX}\"))")
 }
 
+/// Sandbox extension the kernel attaches to a slave the process itself
+/// allocated through `/dev/ptmx`. Requiring it is what keeps the slave grant
+/// off terminals this agent did not open (Apple's `application.sb` shape).
+pub(crate) const PTY_EXTENSION: &str = "com.apple.sandbox.pty";
+
+/// Rules for `processes.pty`. No bare `ttys` grant: without the extension
+/// any slave, including the user's terminal, would be writable.
+pub(crate) fn pty_allow_rules() -> [String; 3] {
+    [
+        "(allow pseudo-tty)".to_string(),
+        "(allow file-read* file-write* file-ioctl (literal \"/dev/ptmx\"))".to_string(),
+        format!(
+            "(allow file-read* file-write* file-ioctl (require-all (regex #\"{USER_TTY_REGEX}\") (extension \"{PTY_EXTENSION}\")))"
+        ),
+    ]
+}
+
 /// SBPL's `localhost` host means "any address of THIS machine", not just
 /// 127.0.0.1. Measured on macOS with `sandbox-exec` (#2541):
 ///
@@ -616,6 +639,8 @@ mod loopback_family_tests;
 mod no_delete_tests;
 #[cfg(test)]
 mod own_home_deny_tests;
+#[cfg(test)]
+mod pty_tests;
 #[cfg(test)]
 mod strict_e2e_tests;
 #[cfg(test)]

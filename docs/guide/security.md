@@ -379,6 +379,17 @@
   registered before the agent started. A worktree added with `git worktree
   add` *after* that isn't covered until the agent restarts: the sandbox is
   sealed once, at start, and does not widen itself afterwards.
+- **Agent-owned terminals (opt-in)** — `mur agent perm allow-pty <agent>`
+  lets an agent allocate pseudo-terminals for programs it starts, so it can
+  test interactive tools with `tmux` or `script`. Off by default; granting it
+  asks for a literal `yes` (or `--yes`) and needs a restart, and
+  `mur agent perm deny-pty` takes it back. The agent still cannot open your
+  terminals, for reading or writing, and a PTY never counts as a person: every
+  MUR consent prompt run inside one refuses. On macOS the grant is scoped by
+  the kernel to PTYs the agent allocated itself. On Linux it is recorded but
+  has no effect yet — `mur agent doctor` shows `pty: on (Linux broker not
+  available yet)`. Give tmux a socket under the agent's own `$TMPDIR`
+  (`tmux -S "$TMPDIR/<name>.sock"`), never the shared default.
 - **A sealed agent's commits still refresh `mur project search`** — the
   `post-commit` hook re-indexes the repo, but a sealed agent can't write
   `~/.mur/indexes/codebase/`, so its commits used to leave the index stale
