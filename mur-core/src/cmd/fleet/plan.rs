@@ -338,7 +338,13 @@ fn halted_turn_usage(
                  counted as zero toward cost_usd"
             );
             eprintln!("  ⚠ {text}");
-            note_or_report(mur_home, channel_id, &text, &mut std::io::stderr());
+            note_or_report(
+                mur_home,
+                channel_id,
+                "spend-unknown",
+                &text,
+                &mut std::io::stderr(),
+            );
             TokenUsage::default()
         }
     }
@@ -346,18 +352,20 @@ fn halted_turn_usage(
 
 /// Note `text` in the fleet's channel; when the channel refuses it, say so on
 /// `report` (stderr in production) and in tracing. The note was the
-/// operator's signal, so losing it must not be silent too (#2871).
+/// operator's signal, so losing it must not be silent too (#2871). `what`
+/// names the note in that report, e.g. `spend-unknown`.
 pub(super) fn note_or_report(
     mur_home: &Path,
     channel_id: &str,
+    what: &str,
     text: &str,
     report: &mut dyn std::io::Write,
 ) {
     if let Err(error) = note_in_channel(mur_home, channel_id, text) {
-        tracing::warn!(channel_id, error = %format!("{error:#}"), "could not record the spend-unknown note");
+        tracing::warn!(channel_id, what, error = %format!("{error:#}"), "could not record a channel note");
         let _ = writeln!(
             report,
-            "  ⚠ could not record spend-unknown note in channel {channel_id}: {error:#}"
+            "  ⚠ could not record {what} note in channel {channel_id}: {error:#}"
         );
     }
 }
