@@ -94,6 +94,7 @@ mod obsidian_e2e;
 mod ollama_live_smoke;
 mod profile_legacy_load;
 mod propagate_pull_only;
+mod pty_consent_in_script;
 mod qdrant_smoke;
 mod release_packaging;
 mod retrieve_unified;
