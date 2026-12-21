@@ -221,13 +221,29 @@ async fn a_live_daemon_gets_a_signed_request_matching_the_handle() {
     assert_eq!(reply["status"], "dispatched");
     assert!(req.dispatch.check_shape().is_ok());
     // Q3: the request has no way to carry it, and the model is told.
-    assert!(!std::fs::read_to_string(&files[0]).unwrap().contains("yes"));
+    // Check for a `yes` key, not the substring: the file carries a base64
+    // signature and random ids, which spell "yes" by chance now and then.
+    let raw: serde_yaml_ng::Value =
+        serde_yaml_ng::from_str(&std::fs::read_to_string(&files[0]).unwrap()).unwrap();
+    assert!(!has_key(&raw, "yes"), "{raw:?}");
     assert!(
         reply["note"]
             .as_str()
             .unwrap()
             .contains("`yes` was ignored")
     );
+}
+
+/// True if `key` appears as a mapping key anywhere in `v`.
+fn has_key(v: &serde_yaml_ng::Value, key: &str) -> bool {
+    match v {
+        serde_yaml_ng::Value::Mapping(m) => m
+            .iter()
+            .any(|(k, val)| k.as_str() == Some(key) || has_key(val, key)),
+        serde_yaml_ng::Value::Sequence(xs) => xs.iter().any(|x| has_key(x, key)),
+        serde_yaml_ng::Value::Tagged(t) => has_key(&t.value, key),
+        _ => false,
+    }
 }
 
 fn map_with_mcp() -> std::collections::HashMap<String, Arc<dyn ToolExecutor>> {
