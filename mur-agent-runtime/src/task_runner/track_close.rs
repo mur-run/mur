@@ -30,7 +30,8 @@ pub(super) fn close_track(
         }
     }
     let (outcome, files) = match track.promote() {
-        Ok(files) => {
+        Ok(out) => {
+            let files = out.promoted;
             let count = files.len();
             ledger.files_changed = Some(
                 files
@@ -38,6 +39,19 @@ pub(super) fn close_track(
                     .map(|f| f.to_string_lossy().into_owned())
                     .collect(),
             );
+            if !out.conflicts.is_empty() {
+                // #2987: the project changed these too; its bytes were left
+                // alone, so the track is the only copy of the turn's side.
+                tracing::warn!(turn, track = %track.path().display(), conflicts = out.conflicts.len(), "promote conflict; track kept for review");
+                ledger.promote_conflicts = out
+                    .conflicts
+                    .iter()
+                    .map(|f| f.to_string_lossy().into_owned())
+                    .collect();
+                ledger.track_kept = Some(track.path().to_string_lossy().into_owned());
+                super::track_reclaim::release(turn, &track);
+                return finish(turn, &name, &path, TrackClose::Kept, count);
+            }
             let turn_dirs = turn_target_dirs_of(&track);
             // Released first because `destroy` consumes the track: if it
             // then fails, the sweep can still take the leftover (#2152).
@@ -59,12 +73,16 @@ pub(super) fn close_track(
             (TrackClose::Kept, 0)
         }
     };
-    // One line per close, success included: a `turn track open` with no
-    // matching close means the runtime died before closing (#1909).
+    finish(turn, &name, &path, outcome, files)
+}
+
+/// One line per close, success included: a `turn track open` with no
+/// matching close means the runtime died before closing (#1909).
+fn finish(turn: &str, name: &str, path: &str, outcome: TrackClose, files: usize) -> TrackClose {
     tracing::info!(
         turn,
-        track_name = %name,
-        track = %path,
+        track_name = name,
+        track = path,
         outcome = outcome.as_str(),
         files,
         "turn track closed"

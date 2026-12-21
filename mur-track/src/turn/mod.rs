@@ -103,6 +103,16 @@ pub const MASS_DELETE_RATIO: f64 = 0.5;
 /// start, keyed by path relative to the project root. `None` = absent on disk
 /// (a staged deletion).
 type BaseState = BTreeMap<PathBuf, Option<String>>;
+
+/// What [`TurnTrack::promote`] did, as paths relative to the project root.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct PromoteOutcome {
+    /// Now in the project with the turn's content.
+    pub promoted: Vec<PathBuf>,
+    /// Changed in both the project and the track since the track was
+    /// created, to different content: left alone in the project (#2987).
+    pub conflicts: Vec<PathBuf>,
+}
 /// One turn's track. Create it before the model sees the prompt, hand the
 /// model [`TurnTrack::path`] as its working directory, then `diff_files` /
 /// `promote` / `destroy` at turn end.
@@ -247,18 +257,38 @@ impl TurnTrack {
         Ok(out)
     }
 
-    /// Copy the turn's changes over the project working tree — last write
-    /// wins, deletions propagate. Returns what was promoted (relative paths).
-    /// `.git` is untouched: commits are already in the shared store.
+    /// Copy the turn's changes over the project working tree; deletions
+    /// propagate. `.git` is untouched: commits are already in the shared store.
+    ///
+    /// A file the project changed after the track was created is never
+    /// overwritten (#2987): if the project already holds the track's
+    /// content it counts as promoted, otherwise it is a conflict — the
+    /// project keeps its bytes and the caller must keep the track.
     ///
     /// Refuses (the track stays on disk) when the track is no longer a turn
     /// track or looks gutted — see [`Self::check_promotable`].
-    pub fn promote(&self) -> Result<Vec<PathBuf>> {
+    pub fn promote(&self) -> Result<PromoteOutcome> {
         let files = self.diff_files()?;
         self.check_promotable(&files)?;
-        for rel in &files {
-            let src = self.path.join(rel);
-            let dst = self.project.join(rel);
+        let project_dirty = fingerprint_dirty(&self.project)?;
+        let mut out = PromoteOutcome::default();
+        for rel in files {
+            let src = self.path.join(&rel);
+            let dst = self.project.join(&rel);
+            let project_now = fingerprint_path(&dst)?;
+            let project_moved = match self.base.get(&rel) {
+                Some(base) => &project_now != base,
+                // Clean at create: changed iff it is dirty now.
+                None => project_dirty.contains_key(&rel),
+            };
+            if project_moved {
+                if project_now == fingerprint_path(&src)? {
+                    out.promoted.push(rel);
+                } else {
+                    out.conflicts.push(rel);
+                }
+                continue;
+            }
             match std::fs::symlink_metadata(&src) {
                 Ok(_) => {
                     if let Some(parent) = dst.parent() {
@@ -277,8 +307,9 @@ impl TurnTrack {
                     }
                 }
             }
+            out.promoted.push(rel);
         }
-        Ok(files)
+        Ok(out)
     }
 
     /// Refuse to promote a track that something else removed or emptied

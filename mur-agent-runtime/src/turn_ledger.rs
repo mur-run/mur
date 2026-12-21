@@ -264,6 +264,10 @@ pub struct TurnLedger {
     /// Promote failed, so the track was left on disk for review. The path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub track_kept: Option<String>,
+    /// Paths changed in both the project and the track, left unpromoted so
+    /// the project's newer bytes survive (#2987). Additive on the wire.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub promote_conflicts: Vec<String>,
     /// Paths the reply quoted under a turn-scoped dir, which is reclaimed
     /// when the turn ends (#2441). Set by `settle`; additive on the wire.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -286,6 +290,7 @@ impl Default for TurnLedger {
             claims_external_state: false,
             files_changed: None,
             track_kept: None,
+            promote_conflicts: vec![],
             ephemeral_paths: vec![],
         }
     }
@@ -647,7 +652,16 @@ pub fn render(ledger: &TurnLedger) -> String {
             }
         }
     }
-    if let Some(kept) = &ledger.track_kept {
+    if !ledger.promote_conflicts.is_empty() {
+        let kept = ledger.track_kept.as_deref().unwrap_or("?");
+        out.push_str(&format!(
+            "  ⚠ conflict   {} file(s) changed in both the project and the turn — not promoted, track kept at {kept}\n",
+            ledger.promote_conflicts.len()
+        ));
+        for t in ledger.promote_conflicts.iter().take(CHANGED_SHOWN) {
+            out.push_str(&format!("      {t}\n"));
+        }
+    } else if let Some(kept) = &ledger.track_kept {
         out.push_str(&format!(
             "  ✘ promote    edits NOT applied to the project — track kept at {kept}\n"
         ));
