@@ -47,7 +47,7 @@ fn history(home: &Path) -> Vec<PathBuf> {
 }
 
 fn shown(home: &Path, id: &str) -> String {
-    let found = get(home, "coder", id).unwrap();
+    let (found, _dir) = get(home, "coder", id).unwrap();
     let r = review(home, &found).unwrap();
     let mut out = Vec::new();
     write_review(&found, &r, &mut out).unwrap();
@@ -135,12 +135,12 @@ fn a_proposal_edited_after_it_was_written_is_refused() {
 }
 
 #[test]
-fn widening_the_roster_or_limits_needs_the_explicit_flag() {
-    let wider = "name: council\nchannel_id: fleet-council\nmembers: [a, b, c]\n\
+fn widening_the_router_or_limits_needs_the_explicit_flag() {
+    let wider = "name: council\nchannel_id: fleet-council\nmembers: [a, b]\nrouter: b\n\
                  limits:\n  cost_usd: 50\n";
     let (tmp, id) = setup(CURRENT, wider);
     let home = tmp.path();
-    assert!(shown(home, &id).contains("changes members, limits"));
+    assert!(shown(home, &id).contains("changes router, limits"));
     let err = cmd_accept(home, "coder", &id, false)
         .unwrap_err()
         .to_string();
@@ -174,7 +174,9 @@ fn history_is_bounded() {
         std::fs::write(history.join(format!("fleet.2026{i:04}.yaml")), "x").unwrap();
     }
     std::fs::write(history.join("notes.txt"), "keep").unwrap();
-    prune_history(history);
+    let newest = history.join("fleet.29990000.yaml");
+    std::fs::write(&newest, "x").unwrap();
+    prune_history(history, &newest);
     let mut left: Vec<String> = std::fs::read_dir(history)
         .unwrap()
         .flatten()
@@ -299,7 +301,8 @@ type SwapHook = Box<dyn FnOnce(&Path)>;
 thread_local! {
     /// Set by a test to make [`remove_accepted`] fail.
     pub(super) static FAIL_CLEANUP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// Run once by [`apply`] just before its final re-read of `fleet.yaml`.
+    /// Run once by [`apply`] after the backup is synced, just before its final
+    /// re-read of `fleet.yaml`.
     pub(super) static BEFORE_SWAP: std::cell::RefCell<Option<SwapHook>> =
         const { std::cell::RefCell::new(None) };
 }
@@ -393,4 +396,241 @@ fn a_lock_that_cannot_be_opened_is_not_reported_as_busy() {
     assert!(!err.contains("another command"), "{err}");
     assert!(err.contains(store::FLEET_LOCK_FILE), "{err}");
     assert_eq!(on_disk(home), CURRENT);
+}
+
+// ── Third review of PR #3009: the final check sits right before the swap ──
+
+/// The edit lands after the backup is written and synced — the last moment
+/// before the rename. It is kept, the proposal is kept, and the history that
+/// was there before is untouched (no prune, no stray backup).
+#[test]
+fn an_edit_after_the_backup_is_written_is_never_overwritten() {
+    let (tmp, id) = setup(CURRENT, PROPOSED);
+    let home = tmp.path();
+    let hist = store::fleet_dir(home, "council").join(FLEET_HISTORY_DIR);
+    std::fs::create_dir_all(&hist).unwrap();
+    let mut before: Vec<PathBuf> = (0..FLEET_HISTORY_KEEP)
+        .map(|i| {
+            let p = hist.join(format!("fleet.2020{i:04}.yaml"));
+            std::fs::write(&p, "old").unwrap();
+            p
+        })
+        .collect();
+    before.sort();
+    const HAND_EDIT: &str = "name: council\nchannel_id: fleet-council\nmembers: [a, b, c]\n";
+    let seen = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    let seen2 = seen.clone();
+    let hist2 = hist.clone();
+    BEFORE_SWAP.with(|h| {
+        *h.borrow_mut() = Some(Box::new(move |p: &Path| {
+            seen2.set(std::fs::read_dir(&hist2).unwrap().count());
+            std::fs::write(p, HAND_EDIT).unwrap();
+        }));
+    });
+    let err = cmd_accept(home, "coder", &id, false)
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        seen.get(),
+        FLEET_HISTORY_KEEP + 1,
+        "the hook runs after the backup is on disk"
+    );
+    assert!(
+        err.contains("changed while this accept was running"),
+        "{err}"
+    );
+    assert_eq!(on_disk(home), HAND_EDIT);
+    let mut after = history(home);
+    after.sort();
+    assert_eq!(after, before, "old history kept, the fresh backup dropped");
+    assert!(
+        proposal_dir(home, "coder")
+            .join(format!("{id}.yaml"))
+            .is_file()
+    );
+}
+
+/// A successful accept still bounds the history, after the swap.
+#[test]
+fn a_successful_accept_still_prunes_history() {
+    let (tmp, id) = setup(CURRENT, PROPOSED);
+    let home = tmp.path();
+    let hist = store::fleet_dir(home, "council").join(FLEET_HISTORY_DIR);
+    std::fs::create_dir_all(&hist).unwrap();
+    for i in 0..FLEET_HISTORY_KEEP {
+        std::fs::write(hist.join(format!("fleet.2020{i:04}.yaml")), "old").unwrap();
+    }
+    cmd_accept(home, "coder", &id, false).unwrap();
+    assert_eq!(on_disk(home), PROPOSED);
+    let h = history(home);
+    assert_eq!(h.len(), FLEET_HISTORY_KEEP);
+    assert!(!h.iter().any(|p| p.ends_with("fleet.20200000.yaml")));
+    assert!(
+        h.iter()
+            .any(|p| std::fs::read_to_string(p).unwrap() == CURRENT)
+    );
+}
+
+// ── Fourth review of PR #3009 ──
+
+/// A backup that sorts before every older one — the clock stepped back — is
+/// still the one version prune never takes.
+#[test]
+fn prune_never_drops_the_backup_it_was_called_for() {
+    let tmp = tempfile::tempdir().unwrap();
+    let history = tmp.path();
+    for i in 0..FLEET_HISTORY_KEEP {
+        std::fs::write(history.join(format!("fleet.2026{i:04}.yaml")), "x").unwrap();
+    }
+    let newest = history.join("fleet.19700101.yaml");
+    std::fs::write(&newest, "just replaced").unwrap();
+    prune_history(history, &newest);
+    assert!(
+        newest.is_file(),
+        "the fresh backup survives a stepped-back clock"
+    );
+    assert_eq!(
+        std::fs::read_dir(history).unwrap().count(),
+        FLEET_HISTORY_KEEP
+    );
+}
+
+/// Adding or removing a member through a proposal would leave the signed
+/// channel's participants behind: refused even with --allow-sensitive.
+#[test]
+fn a_roster_change_is_never_accepted_through_a_proposal() {
+    for roster in ["[a, b, c]", "[a]"] {
+        let proposed = PROPOSED.replace("[a, b]", roster);
+        let (tmp, id) = setup(CURRENT, &proposed);
+        let home = tmp.path();
+        assert!(shown(home, &id).contains("CANNOT BE ACCEPTED"));
+        let err = cmd_accept(home, "coder", &id, true)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("mur fleet "), "{roster}: {err}");
+        assert_eq!(on_disk(home), CURRENT);
+        assert!(history(home).is_empty());
+    }
+}
+
+/// Reordering is not a roster change: the channel holds a set.
+#[test]
+fn reordering_members_is_not_a_roster_change() {
+    let (tmp, id) = setup(CURRENT, &PROPOSED.replace("[a, b]", "[b, a]"));
+    cmd_accept(tmp.path(), "coder", &id, true).unwrap();
+}
+
+/// Turning a manual fleet into a scheduled one needs the explicit flag.
+#[test]
+fn scheduling_a_fleet_needs_the_explicit_flag() {
+    let scheduled = format!("{PROPOSED}loop:\n  trigger: \"0 * * * *\"\n");
+    let (tmp, id) = setup(CURRENT, &scheduled);
+    let home = tmp.path();
+    assert!(shown(home, &id).contains("changes loop"));
+    let err = cmd_accept(home, "coder", &id, false)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("--allow-sensitive"), "{err}");
+    assert_eq!(on_disk(home), CURRENT);
+}
+
+/// Agent text reaches the reviewer's terminal escaped: no escape sequence,
+/// carriage return or bidi override survives, and the diff keeps its lines.
+#[test]
+fn agent_text_cannot_drive_the_reviewers_terminal() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    std::fs::create_dir_all(store::fleet_dir(home, "council")).unwrap();
+    std::fs::write(store::fleet_path(home, "council"), CURRENT).unwrap();
+    let p = FleetProposal {
+        fleet: "council".into(),
+        base_sha256: content_sha256(CURRENT.as_bytes()),
+        fleet_yaml: PROPOSED.replace("task: two", "task: \"two\u{202E}\""),
+        reason: Some("ok\x1b[2J\x1b]0;pwned\x07\rlooks safe".into()),
+        reply_to: None,
+        proposed_at: "2026-01-01T00:00:00Z\x1b[1A".into(),
+    };
+    let id = p.id();
+    let dir = proposal_dir(home, "coder");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join(format!("{id}.yaml")),
+        serde_yaml_ng::to_string(&p).unwrap(),
+    )
+    .unwrap();
+    let text = shown(home, &id);
+    for bad in ['\x1b', '\x07', '\r', '\u{202E}'] {
+        assert!(!text.contains(bad), "{bad:?} leaked: {text:?}");
+    }
+    assert!(text.contains("\\u{1b}[2J"), "{text}");
+    assert!(
+        text.contains("\n-  - {id: s, member: a, task: one}"),
+        "{text}"
+    );
+}
+
+/// The agent swaps its proposal directory for a link into another agent's:
+/// nothing there is listed, shown or deleted on its behalf.
+#[cfg(unix)]
+#[test]
+fn a_symlinked_proposal_dir_is_never_followed() {
+    let (tmp, id) = setup(CURRENT, PROPOSED);
+    let home = tmp.path();
+    let real = proposal_dir(home, "coder");
+    let other = proposal_dir(home, "victim");
+    std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+    std::fs::rename(&real, &other).unwrap();
+    std::os::unix::fs::symlink(&other, &real).unwrap();
+    assert!(find(home, Some("coder")).is_empty());
+    assert!(cmd_show(home, "coder", &id).is_err());
+    assert!(cmd_decline(home, "coder", &id).is_err());
+    assert!(cmd_accept(home, "coder", &id, true).is_err());
+    assert!(other.join(format!("{id}.yaml")).is_file());
+    assert_eq!(on_disk(home), CURRENT);
+}
+
+/// A proposal file that is a link — even to a valid proposal — is not one.
+#[cfg(unix)]
+#[test]
+fn a_symlinked_proposal_file_is_never_read_or_removed_through() {
+    let (tmp, id) = setup(CURRENT, PROPOSED);
+    let home = tmp.path();
+    let dir = proposal_dir(home, "coder");
+    let target = home.join("elsewhere.yaml");
+    std::fs::rename(dir.join(format!("{id}.yaml")), &target).unwrap();
+    std::os::unix::fs::symlink(&target, dir.join(format!("{id}.yaml"))).unwrap();
+    assert!(find(home, None).is_empty());
+    assert!(cmd_decline(home, "coder", &id).is_err());
+    assert!(target.is_file());
+}
+
+/// Accept removes the proposal through the handle it read it from: a
+/// directory swapped in after the read loses nothing.
+#[cfg(unix)]
+#[test]
+fn accept_cleanup_goes_through_the_pinned_dir() {
+    let (tmp, id) = setup(CURRENT, PROPOSED);
+    let home = tmp.path();
+    let real = proposal_dir(home, "coder");
+    let decoy = home.join("decoy");
+    std::fs::create_dir_all(&decoy).unwrap();
+    std::fs::write(decoy.join(format!("{id}.yaml")), "keep").unwrap();
+    let moved = home.join("moved");
+    let (r2, d2, m2) = (real.clone(), decoy.clone(), moved.clone());
+    BEFORE_SWAP.with(|h| {
+        *h.borrow_mut() = Some(Box::new(move |_p: &Path| {
+            std::fs::rename(&r2, &m2).unwrap();
+            std::os::unix::fs::symlink(&d2, &r2).unwrap();
+        }));
+    });
+    cmd_accept(home, "coder", &id, false).unwrap();
+    assert_eq!(on_disk(home), PROPOSED);
+    assert_eq!(
+        std::fs::read_to_string(decoy.join(format!("{id}.yaml"))).unwrap(),
+        "keep"
+    );
+    assert!(
+        !moved.join(format!("{id}.yaml")).exists(),
+        "the read file is gone"
+    );
 }

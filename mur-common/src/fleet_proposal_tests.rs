@@ -124,6 +124,19 @@ fn adding_a_loop_block_is_sensitive_but_tuning_convergence_is_not() {
 }
 
 #[test]
+fn proposal_id_carries_at_least_128_bits() {
+    // 4 bits per hex digit. Shorter ids let an agent grind two different
+    // files onto one id, so what the reviewer read is not what accept applies.
+    const { assert!(PROPOSAL_ID_LEN * 4 >= 128) };
+    let id = proposal_id("council", "abc", BASE);
+    assert!(is_proposal_id(&id));
+    assert!(
+        !is_proposal_id(&id[..12]),
+        "a 12-digit id is no longer valid"
+    );
+}
+
+#[test]
 fn only_a_generated_id_is_a_proposal_id() {
     let id = proposal_id("council", "abc", "x");
     assert!(is_proposal_id(&id));
