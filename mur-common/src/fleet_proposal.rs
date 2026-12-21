@@ -30,8 +30,11 @@ pub const FLEET_HISTORY_DIR: &str = "history";
 /// How many replaced versions `history/` keeps per fleet; older ones go.
 pub const FLEET_HISTORY_KEEP: usize = 20;
 
-/// Hex digits of the content hash used as a proposal id.
-const PROPOSAL_ID_LEN: usize = 12;
+/// Hex digits of the content hash used as a proposal id: 128 bits. The id is
+/// what the reviewer approves and what accept re-derives from the file, so it
+/// must resist an agent that grinds two different files onto one id (a 48-bit
+/// id falls to a birthday search; 128 bits does not).
+const PROPOSAL_ID_LEN: usize = 32;
 
 /// A proposed replacement for one fleet's `fleet.yaml`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
