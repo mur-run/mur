@@ -523,11 +523,17 @@ async fn a_finished_waiter_signals_nothing_on_drop() {
 /// ours and drop must not signal it.
 #[tokio::test]
 async fn a_released_waiter_signals_nothing_on_drop() {
-    let mut waiter = spawn("sleep 30", None).await.expect("spawn");
+    // `exec` so the shell becomes `sleep` itself: no forked grandchild can
+    // outlive the test, and the direct child is the only process to clean up.
+    let mut waiter = spawn("exec sleep 30", None).await.expect("spawn");
     let claim = waiter.claim();
     let signals = waiter.observe_drop_signals();
     waiter.release();
     assert!(!owned::owns(claim));
+    // Kill through the Child handle (not by pid, not through the drop path):
+    // the process is not left running for 30s, and since it is not waited
+    // on, `id()` stays `Some` so only the `released` guard is under test.
+    waiter.child_mut().start_kill().expect("kill child");
     assert!(waiter.child_mut().id().is_some(), "child already reaped");
     drop(waiter);
     assert!(
