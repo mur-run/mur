@@ -550,11 +550,16 @@ pub fn build_sbpl_profile(policy: &SandboxPolicy) -> String {
     lines.join("\n")
 }
 
-/// Spec 2026-12-06 D4: the user's terminals stay out of reach. Without this
-/// an agent can `open("/dev/ttys000", O_RDONLY)` and race the user's shell
-/// for keystrokes (write is already refused by the baseline). Emitted for
-/// every agent, after every read allow. The agent's own stdio is unaffected:
-/// it uses inherited fds, and SBPL checks path opens, not existing fds.
+/// Spec 2026-12-06 D4 (macOS part): no path open of a pseudo-terminal slave.
+/// Without this an agent can `open("/dev/ttys000", O_RDONLY)` and race the
+/// user's shell for keystrokes (write is already refused by the baseline).
+/// Emitted for every agent, after every read allow.
+///
+/// Scope, exactly: this refuses opening `/dev/ttysN` by path. It does not
+/// touch a tty fd the agent already holds — its own inherited stdio, or the
+/// controlling terminal of a runtime started in the foreground of a shell —
+/// because SBPL checks path opens, not existing fds. `/dev/tty` and
+/// `/dev/console` are outside the pattern.
 pub(crate) const USER_TTY_REGEX: &str = r"^/dev/ttys[0-9]+$";
 
 fn user_tty_read_deny() -> String {

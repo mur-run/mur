@@ -177,10 +177,11 @@ pub(super) async fn run_skill(action: crate::cli::SkillAction) -> Result<()> {
             strict,
             fix,
             apply,
+            yes,
             llm,
             llm_status,
         } => cmd::skill_doctor::cmd_doctor(
-            &names, &check, json, strict, fix, apply, llm, llm_status,
+            &names, &check, json, strict, fix, apply, yes, llm, llm_status,
         )?,
         crate::cli::SkillAction::Sweep { name, dry_run } => {
             cmd::skill_sweep::cmd_sweep(name.as_deref(), dry_run)?
@@ -199,6 +200,7 @@ pub(super) async fn run_skill(action: crate::cli::SkillAction) -> Result<()> {
             method,
             llm_adjudicate,
             cross_agent,
+            yes,
         } => {
             let home = cmd::agent::resolve_mur_home()?;
             if cross_agent {
@@ -286,6 +288,7 @@ pub(super) async fn run_skill(action: crate::cli::SkillAction) -> Result<()> {
                     apply,
                     method,
                     llm_adjudicate,
+                    yes,
                 )
                 .await?
             }

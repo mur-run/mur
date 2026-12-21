@@ -1,6 +1,13 @@
 //! Spec 2026-12-06 D4 (Linux): a sealed agent cannot inject keystrokes into a
-//! terminal. Kernels before 6.2 allow `TIOCSTI` on any tty fd the caller
-//! holds, so the seccomp denylist refuses it (and `TIOCLINUX`) outright.
+//! terminal through `TIOCSTI` or `TIOCLINUX`. Before 6.2 (and wherever
+//! `dev.tty.legacy_tiocsti` is still 1) `TIOCSTI` is permitted on the
+//! caller's controlling terminal, so an agent whose runtime was started in
+//! the foreground of the user's shell could type into it. The seccomp
+//! denylist refuses both commands outright.
+//!
+//! The commands the probe fires come from [`REQUIRED_DENIED`], written from
+//! the kernel ABI here — not from the production list — so a mistake in
+//! `TTY_INJECTION_IOCTLS` cannot also redefine what this test checks.
 //!
 //! The pty is opened BEFORE sealing — the shape of a tty fd an agent
 //! inherits. `restrict_self` is irreversible, so the sealed half runs in a
@@ -23,6 +30,11 @@ const EXIT_NO_PTY: i32 = 45;
 /// `legacy_tiocsti=0` reports EIO, but a missing controlling tty reports
 /// EPERM). The sealed EPERM would then prove nothing about the filter.
 const EXIT_INCONCLUSIVE: i32 = 46;
+
+/// The spec, independent of production: `TIOCSTI` and `TIOCLINUX` from
+/// `include/uapi/asm-generic/ioctls.h`, which both supported seccomp arches
+/// (x86_64, aarch64) use unchanged.
+const REQUIRED_DENIED: [(&str, u64); 2] = [("TIOCSTI", 0x5412), ("TIOCLINUX", 0x541C)];
 
 /// Bits above the 32 the kernel reads; a 64-bit compare would miss them.
 const HIGH_BITS: u64 = 0xdead_beef_0000_0000;
@@ -75,10 +87,10 @@ fn child() -> ! {
 
     let mut byte: u8 = b'x';
     let arg = (&mut byte as *mut u8).cast::<libc::c_void>();
-    for &cmd in &TTY_INJECTION_IOCTLS {
+    for &(label, cmd) in &REQUIRED_DENIED {
         match ioctl_errno(slave, cmd, arg) {
             None => {
-                eprintln!("probe: ioctl {cmd:#x} SUCCEEDED");
+                eprintln!("probe: ioctl {label} ({cmd:#x}) SUCCEEDED");
                 std::process::exit(EXIT_INJECT_ALLOWED);
             }
             Some(libc::EPERM) => {}
@@ -109,6 +121,21 @@ fn child() -> ! {
         std::process::exit(EXIT_CONTROL_BROKEN);
     }
     std::process::exit(EXIT_OK);
+}
+
+/// The production list names exactly the spec's commands, and libc agrees
+/// with the ABI numbers above.
+#[test]
+// Same no-op-on-glibc cast as `TTY_INJECTION_IOCTLS`.
+#[allow(clippy::unnecessary_cast)]
+fn production_list_matches_the_spec() {
+    assert_eq!(libc::TIOCSTI as u64, REQUIRED_DENIED[0].1);
+    assert_eq!(libc::TIOCLINUX as u64, REQUIRED_DENIED[1].1);
+    let mut prod = TTY_INJECTION_IOCTLS.to_vec();
+    let mut spec: Vec<u64> = REQUIRED_DENIED.iter().map(|&(_, c)| c).collect();
+    prod.sort_unstable();
+    spec.sort_unstable();
+    assert_eq!(prod, spec);
 }
 
 #[test]

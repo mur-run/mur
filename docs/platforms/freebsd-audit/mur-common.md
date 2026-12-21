@@ -36,3 +36,4 @@ Part of the [FreeBSD platform compatibility audit](../freebsd-audit.md). Every r
 | `mur-common/src/presence.rs` | `#[cfg(target_os = "macos")]` | not reachable (test-only) | `portable` | Test-only macOS check; never compiles on FreeBSD. | #2982 |
 | `mur-common/src/presence.rs` | `fn launchd_is_not_sealed() {` | not reachable (test-only) | `portable` | Test-only macOS check; never compiles on FreeBSD. | #2982 |
 | `mur-common/src/presence.rs` | `#[cfg(target_os = "linux")]` | not reachable (test-only) | `portable` | Test-only Linux `Seccomp:` parser check; never compiles on FreeBSD. | #2982 |
+| `mur-common/src/presence.rs` | `#[cfg(target_os = "linux")]` | not reachable (test-only) | `portable` | Test-only check that the live `/proc/self/status` agrees with the parser; never compiles on FreeBSD. | #2982 |

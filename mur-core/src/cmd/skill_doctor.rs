@@ -102,6 +102,7 @@ pub fn cmd_doctor(
     strict: bool,
     fix: bool,
     apply: bool,
+    yes: bool,
     llm: bool,
     llm_status: bool,
 ) -> Result<()> {
@@ -236,25 +237,18 @@ pub fn cmd_doctor(
             registry_url: &registry_url,
         };
 
-        // Confirmation prompt for destructive --apply (interactive only)
+        // Destructive --apply: ask a person, or require --yes. Never skip
+        // the confirmation silently when nobody can answer.
         if apply {
             let fixable = findings.iter().filter(|f| f.fixable).count();
-            if fixable > 0 {
-                use std::io::{self, Write};
-                let is_tty = mur_common::presence::human_stdin();
-                if is_tty {
-                    print!(
-                        "About to repair {} fixable finding(s). Continue? [y/N] ",
-                        fixable
-                    );
-                    io::stdout().flush().ok();
-                    let mut input = String::new();
-                    io::stdin().read_line(&mut input).ok();
-                    if !input.trim().eq_ignore_ascii_case("y") {
-                        println!("Aborted.");
-                        return Ok(());
-                    }
-                }
+            if fixable > 0
+                && !crate::cmd::consent::confirm_apply_on_terminal(
+                    yes,
+                    &format!("About to repair {fixable} fixable finding(s)"),
+                )?
+            {
+                println!("Aborted.");
+                return Ok(());
             }
         }
 

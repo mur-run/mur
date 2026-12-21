@@ -252,6 +252,10 @@ pub enum SkillAction {
         /// With --fix: actually write the repairs instead of dry-running.
         #[arg(long)]
         apply: bool,
+        /// With --apply: skip the confirmation prompt. Required when there is
+        /// no terminal to ask (scripts, pipes, agents).
+        #[arg(long, requires = "apply")]
+        yes: bool,
         /// Enable LLM-augmented checks (api-drift, coverage-gap).
         #[arg(long)]
         llm: bool,
@@ -294,6 +298,10 @@ pub enum SkillAction {
         /// Apply changes (archive orphans, deprecate duplicates).
         #[arg(long)]
         apply: bool,
+        /// With --apply: skip the confirmation prompt. Required when there is
+        /// no terminal to ask (scripts, pipes, agents).
+        #[arg(long, requires = "apply")]
+        yes: bool,
         /// Dedup method: jaccard (default), vector, or both.
         #[arg(long, value_enum, default_value_t = Method::Jaccard)]
         method: Method,

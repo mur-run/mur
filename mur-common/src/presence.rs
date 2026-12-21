@@ -39,12 +39,18 @@ pub fn human_stdin() -> bool {
 /// reports sealed too.
 ///
 /// - macOS: `sandbox_check(getpid(), NULL, 0) != 0` — any seatbelt profile.
-/// - Linux: `/proc/self/status` `Seccomp:` is `2` (filter mode), which every
-///   sealed agent has from the runtime's seccomp denylist.
-/// - Elsewhere: `false`; there is no MUR agent sandbox to detect.
+/// - Linux: sealed unless `/proc/self/status` positively reports `Seccomp: 0`
+///   (no filter). Every sealed agent runs in filter mode (`2`) from the
+///   runtime's seccomp denylist; an unreadable file, a missing or malformed
+///   `Seccomp:` line, or any other value also counts as sealed.
+/// - Elsewhere: `false`; there is no MUR agent sandbox to detect, so these
+///   platforms keep the tty-only answer. This branch is NOT fail-closed.
 ///
-/// Fail-closed where it matters: on Linux an unreadable `/proc/self/status`
-/// counts as sealed, so a gate refuses rather than asks.
+/// Fail-closed on macOS and Linux: an answer the kernel did not give
+/// explicitly counts as sealed, so a gate refuses rather than asks. The cost
+/// is a false "nobody here" for a person whose shell already runs under some
+/// other seccomp filter (e.g. a container's default profile); they pass the
+/// gate's explicit flag (`--yes`) instead of answering a prompt.
 pub fn process_sealed() -> bool {
     imp::process_sealed()
 }
@@ -76,22 +82,26 @@ mod imp {
 
 #[cfg(target_os = "linux")]
 mod imp {
-    /// `Seccomp:` value for filter mode (`SECCOMP_MODE_FILTER`).
-    const SECCOMP_MODE_FILTER: &str = "2";
+    /// `Seccomp:` value for "no filter" (`SECCOMP_MODE_DISABLED`). The only
+    /// value that proves this process is outside a sandbox.
+    const SECCOMP_MODE_DISABLED: &str = "0";
     const STATUS_PATH: &str = "/proc/self/status";
 
     pub(super) fn process_sealed() -> bool {
         match std::fs::read_to_string(STATUS_PATH) {
-            Ok(status) => seccomp_filtered(&status),
+            Ok(status) => status_sealed(&status),
             Err(_) => true,
         }
     }
 
-    pub(crate) fn seccomp_filtered(status: &str) -> bool {
+    /// Sealed unless the first `Seccomp:` line says exactly `0`. Missing,
+    /// malformed, strict (`1`), filter (`2`) and unknown values are all
+    /// sealed: only positive evidence of no confinement permits a prompt.
+    pub(crate) fn status_sealed(status: &str) -> bool {
         status
             .lines()
             .find_map(|l| l.strip_prefix("Seccomp:"))
-            .is_some_and(|v| v.trim() == SECCOMP_MODE_FILTER)
+            .is_none_or(|v| v.trim() != SECCOMP_MODE_DISABLED)
     }
 }
 
@@ -119,25 +129,37 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn seccomp_line_parsing() {
-        use super::imp::seccomp_filtered;
-        assert!(seccomp_filtered(
+    fn seccomp_status_parsing() {
+        use super::imp::status_sealed;
+        // The one unsealed answer: an explicit `0`.
+        assert!(!status_sealed(
+            "Name:\tx\nSeccomp:\t0\nSeccomp_filters:\t0\n"
+        ));
+        // Filter mode, the shape of every sealed agent.
+        assert!(status_sealed(
             "Name:\tx\nSeccomp:\t2\nSeccomp_filters:\t1\n"
         ));
-        assert!(!seccomp_filtered("Name:\tx\nSeccomp:\t0\n"));
-        // Strict mode (1) is not what MUR installs; do not count it.
-        assert!(!seccomp_filtered("Seccomp:\t1\n"));
-        // `Seccomp_filters:` must not be mistaken for `Seccomp:`.
-        assert!(!seccomp_filtered("Seccomp_filters:\t2\n"));
-        assert!(!seccomp_filtered(""));
+        // Anything not positively `0` fails closed.
+        for unknown in [
+            "",
+            "Name:\tx\n",
+            "Seccomp:\t1\n",
+            "Seccomp:\t\n",
+            "Seccomp:\tzero\n",
+            "Seccomp:\t00\n",
+            "Seccomp:\t3\n",
+            // `Seccomp_filters:` must not stand in for a missing `Seccomp:`.
+            "Seccomp_filters:\t0\n",
+        ] {
+            assert!(status_sealed(unknown), "{unknown:?} must count as sealed");
+        }
     }
 
+    /// The live kernel agrees with the parser on this test process.
+    #[cfg(target_os = "linux")]
     #[test]
-    fn human_terminal_implies_its_parts() {
-        use std::io::IsTerminal;
-        if super::human_terminal() {
-            assert!(std::io::stdin().is_terminal());
-            assert!(!super::process_sealed());
-        }
+    fn live_status_matches_parser() {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        assert_eq!(super::process_sealed(), super::imp::status_sealed(&status));
     }
 }

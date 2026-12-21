@@ -70,6 +70,46 @@ pub fn confirm_grant(
     }
 }
 
+/// Gate a destructive `--apply` whose plan is already known. `Ok(true)` runs
+/// it, `Ok(false)` is a declined prompt (print "Aborted." and change nothing).
+///
+/// Fail-closed like [`confirm_grant`]: with nobody to ask — a pipe, a script,
+/// or a sealed agent holding a PTY — it is refused unless the caller passed
+/// `--yes`. A prompt that is merely skipped must never turn into consent.
+/// The prompt itself keeps the `[y/N]` shape these commands always had.
+pub fn confirm_apply(
+    consent: Consent,
+    what: &str,
+    input: &mut dyn BufRead,
+    output: &mut dyn Write,
+) -> Result<bool> {
+    match consent {
+        Consent::Yes => Ok(true),
+        Consent::Impossible => bail!(
+            "{what} needs confirmation, but there is no terminal to ask — \
+             preview without --apply first, then re-run with --yes"
+        ),
+        Consent::Ask => {
+            write!(output, "{what}. Continue? [y/N] ")?;
+            output.flush()?;
+            let mut line = String::new();
+            input.read_line(&mut line)?;
+            Ok(line.trim().eq_ignore_ascii_case("y"))
+        }
+    }
+}
+
+/// [`confirm_apply`] on the real stdin/stderr.
+pub fn confirm_apply_on_terminal(yes: bool, what: &str) -> Result<bool> {
+    let stdin = std::io::stdin();
+    confirm_apply(
+        Consent::detect(yes),
+        what,
+        &mut stdin.lock(),
+        &mut std::io::stderr(),
+    )
+}
+
 /// [`confirm_grant`] on the real stdin/stderr.
 pub fn confirm_grant_on_terminal(yes: bool) -> Result<()> {
     let stdin = std::io::stdin();
@@ -113,6 +153,46 @@ mod tests {
             let err = grant(Consent::Ask, a).0.unwrap_err().to_string();
             assert!(err.contains("nothing was changed"), "{a:?}: {err}");
         }
+    }
+
+    fn apply(c: Consent, answer: &str) -> (Result<bool>, String) {
+        let mut out = Vec::new();
+        let r = confirm_apply(
+            c,
+            "About to repair 2 finding(s)",
+            &mut answer.as_bytes(),
+            &mut out,
+        );
+        (r, String::from_utf8(out).unwrap())
+    }
+
+    #[test]
+    fn apply_without_a_terminal_refuses_instead_of_skipping_the_prompt() {
+        // The bug this replaces: no tty meant "skip the prompt and apply".
+        let (r, out) = apply(Consent::Impossible, "y\n");
+        let err = r.unwrap_err().to_string();
+        assert!(err.contains("--yes"), "{err}");
+        assert!(err.contains("no terminal"), "{err}");
+        assert!(out.is_empty(), "must not prompt when nobody can answer");
+    }
+
+    #[test]
+    fn apply_with_yes_flag_never_reads_input() {
+        let (r, out) = apply(Consent::Yes, "");
+        assert!(r.unwrap());
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn apply_on_a_terminal_needs_y() {
+        for a in ["y\n", "Y\n", " y \n"] {
+            assert!(apply(Consent::Ask, a).0.unwrap(), "{a:?}");
+        }
+        for a in ["\n", "", "n\n", "yes please\n"] {
+            assert!(!apply(Consent::Ask, a).0.unwrap(), "{a:?}");
+        }
+        let (_, out) = apply(Consent::Ask, "\n");
+        assert_eq!(out, "About to repair 2 finding(s). Continue? [y/N] ");
     }
 
     #[test]

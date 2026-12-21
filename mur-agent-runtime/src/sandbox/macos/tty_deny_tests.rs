@@ -57,12 +57,21 @@ fn regex_matches_user_ttys_only() {
 }
 
 // --- Sealed end to end: re-exec this test binary, seal, try the open. ---
+//
+// The target is a pty this test opens itself (`/dev/ttysN` on macOS), so the
+// probe runs on headless runners too, and the unsealed open below is the
+// control: a refusal inside the child can only come from the profile.
 
 const CHILD_ENV: &str = "MUR_D4_TTY_PROBE";
 const EXIT_OPEN_DENIED: i32 = 0;
 const EXIT_SEAL_FAILED: i32 = 30;
 const EXIT_OPEN_SUCCEEDED: i32 = 31;
 const EXIT_STDIO_BROKEN: i32 = 32;
+const EXIT_WRONG_ERRNO: i32 = 33;
+const EXIT_CONTROL_BROKEN: i32 = 34;
+/// A readable non-tty device; the profile must still let the agent open it,
+/// or the tty refusal could be a deny-everything profile.
+const CONTROL_PATH: &str = "/dev/null";
 
 fn child(tty: &Path) -> ! {
     if let Err(e) = init_profile(&default_profile()) {
@@ -74,24 +83,74 @@ fn child(tty: &Path) -> ! {
     if writeln!(std::io::stderr(), "probe: sealed").is_err() {
         std::process::exit(EXIT_STDIO_BROKEN);
     }
+    if let Err(e) = std::fs::File::open(CONTROL_PATH) {
+        eprintln!("probe: control open {CONTROL_PATH} refused: {e}");
+        std::process::exit(EXIT_CONTROL_BROKEN);
+    }
     match std::fs::File::open(tty) {
         Ok(_) => std::process::exit(EXIT_OPEN_SUCCEEDED),
-        Err(e) => {
-            eprintln!("probe: open {} refused: {e}", tty.display());
+        // Seatbelt reports a profile denial as EPERM; anything else (ENOENT,
+        // EACCES, EBUSY) is not evidence of the D4 rule.
+        Err(e) if e.raw_os_error() == Some(libc::EPERM) => {
+            eprintln!("probe: open {} refused by profile: {e}", tty.display());
             std::process::exit(EXIT_OPEN_DENIED);
+        }
+        Err(e) => {
+            eprintln!("probe: open {} failed with {e}, want EPERM", tty.display());
+            std::process::exit(EXIT_WRONG_ERRNO);
         }
     }
 }
 
-/// A tty to aim at: one that exists and that this unsealed process can read,
-/// so a refusal inside the child can only come from the profile.
-fn readable_user_tty() -> Option<PathBuf> {
-    let re = regex::Regex::new(USER_TTY_REGEX).unwrap();
-    std::fs::read_dir("/dev")
-        .ok()?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| re.is_match(&p.to_string_lossy()))
-        .find(|p| std::fs::File::open(p).is_ok())
+/// A pty pair owned by this test. Both fds stay open (in the returned
+/// guard) while the child runs, so the slave path stays valid.
+struct Pty {
+    master: libc::c_int,
+    slave: libc::c_int,
+    path: PathBuf,
+}
+
+impl Drop for Pty {
+    fn drop(&mut self) {
+        // SAFETY: closing fds this struct owns.
+        unsafe {
+            libc::close(self.slave);
+            libc::close(self.master);
+        }
+    }
+}
+
+fn open_pty() -> Pty {
+    let (mut master, mut slave) = (0, 0);
+    // SAFETY: openpty writes two fds; NULL name/termios/winsize are allowed.
+    let rc = unsafe {
+        libc::openpty(
+            &mut master,
+            &mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(rc, 0, "openpty: {}", std::io::Error::last_os_error());
+    // SAFETY: `slave` is an open tty fd; ttyname returns a static buffer we
+    // copy out immediately.
+    let name = unsafe { libc::ttyname(slave) };
+    assert!(
+        !name.is_null(),
+        "ttyname: {}",
+        std::io::Error::last_os_error()
+    );
+    let path = PathBuf::from(
+        unsafe { std::ffi::CStr::from_ptr(name) }
+            .to_string_lossy()
+            .into_owned(),
+    );
+    Pty {
+        master,
+        slave,
+        path,
+    }
 }
 
 #[test]
@@ -103,15 +162,21 @@ fn sealed_agent_cannot_read_a_user_tty() {
         eprintln!("skip: already sealed; macOS refuses a nested sandbox_init (#1697)");
         return;
     }
-    let Some(tty) = readable_user_tty() else {
-        eprintln!("skip: no readable /dev/ttysN here (headless runner)");
-        return;
-    };
+    let pty = open_pty();
+    let re = regex::Regex::new(USER_TTY_REGEX).unwrap();
+    assert!(
+        re.is_match(&pty.path.to_string_lossy()),
+        "openpty gave {}, outside the D4 pattern",
+        pty.path.display()
+    );
+    // Control: unsealed, this process can open it.
+    std::fs::File::open(&pty.path).expect("unsealed open of our own pty");
+
     let name = concat!(module_path!(), "::sealed_agent_cannot_read_a_user_tty");
     let name = name.split_once("::").map_or(name, |(_, rest)| rest);
     let out = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", name, "--nocapture", "--test-threads=1"])
-        .env(CHILD_ENV, &tty)
+        .env(CHILD_ENV, &pty.path)
         .output()
         .unwrap();
     let code = out.status.code();
@@ -121,10 +186,20 @@ fn sealed_agent_cannot_read_a_user_tty() {
     );
     assert_ne!(code, Some(EXIT_SEAL_FAILED), "sandbox_init failed");
     assert_ne!(code, Some(EXIT_STDIO_BROKEN), "D4 broke inherited stdio");
+    assert_ne!(
+        code,
+        Some(EXIT_CONTROL_BROKEN),
+        "profile refused /dev/null too"
+    );
+    assert_ne!(
+        code,
+        Some(EXIT_WRONG_ERRNO),
+        "refused, but not by the profile"
+    );
     assert_eq!(
         code,
         Some(EXIT_OPEN_DENIED),
         "sealed agent opened {} for reading",
-        tty.display()
+        pty.path.display()
     );
 }

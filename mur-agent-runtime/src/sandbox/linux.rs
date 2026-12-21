@@ -258,13 +258,17 @@ fn apply_seccomp_denylist() -> anyhow::Result<()> {
 }
 
 /// `ioctl` commands that push input into a terminal: `TIOCSTI` fakes a
-/// keystroke, `TIOCLINUX` subcode 6/7 can paste a selection. Kernels before
-/// 6.2 allow `TIOCSTI` unconditionally, so a tty fd an agent inherits (a
-/// runtime started in the foreground of the user's terminal) would let it
-/// type into that shell. Nothing legitimate in an agent needs either.
+/// keystroke, `TIOCLINUX` subcode 6/7 can paste a selection. The kernel
+/// already limits `TIOCSTI` to the caller's controlling terminal (or
+/// `CAP_SYS_ADMIN`), and 6.2+ can turn it off with `legacy_tiocsti=0`; but on
+/// older kernels, or where that sysctl stays 1, an agent whose runtime was
+/// started in the foreground of the user's terminal shares that controlling
+/// tty and could type into the shell. Nothing legitimate in an agent needs
+/// either, so both are refused regardless of kernel.
 #[cfg(target_os = "linux")]
-// `libc::Ioctl` is `c_ulong` (= `u64`) on glibc but `c_int` on musl; both
-// command numbers are small positives, so the cast is lossless either way.
+// `libc::Ioctl` is `c_ulong` (= `u64` on 64-bit glibc, the only targets the
+// seccomp filter is built for) but `c_int` on musl; both command numbers are
+// small positives, so the cast is lossless either way.
 #[allow(clippy::unnecessary_cast)]
 pub(crate) const TTY_INJECTION_IOCTLS: [u64; 2] = [libc::TIOCSTI as u64, libc::TIOCLINUX as u64];
 
