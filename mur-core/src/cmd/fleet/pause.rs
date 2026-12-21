@@ -31,11 +31,6 @@ pub enum PauseMode {
 }
 
 impl PauseMode {
-    /// How long `pause` waits for the run to reach a safe point. `Now` only
-    /// has to cover the cancel (the DAG polls the halt signal every second)
-    /// plus the checkpoint write. `Graceful` waits out a member turn, which
-    /// can run for many minutes (one took 877 s), so it gets a long bound; a
-    /// timeout leaves the pause requested and says so.
     /// The mode a `--now` flag selects; the one conversion every surface
     /// (CLI, `/deep-research`, Hub IPC) shares.
     pub fn from_now(now: bool) -> Self {
@@ -46,6 +41,11 @@ impl PauseMode {
         }
     }
 
+    /// How long `pause` waits for the run to reach a safe point. `Now` only
+    /// has to cover the cancel (the DAG polls the halt signal every second)
+    /// plus the checkpoint write. `Graceful` waits out a member turn, which
+    /// can run for many minutes (one took 877 s), so it gets a long bound; a
+    /// timeout leaves the pause requested and says so.
     pub(crate) fn wait(self) -> Duration {
         match self {
             PauseMode::Now => PAUSE_NOW_WAIT,

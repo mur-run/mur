@@ -64,11 +64,12 @@ async fn stop_during_pause(now: bool, on_cancel: OnCancel) {
     let _env = quiet_env();
     let stop_issued = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let issued = stop_issued.clone();
-    let mode = if now {
-        PauseMode::Now
-    } else {
-        PauseMode::Graceful
-    };
+    // Set when the halt signal was never polled within `POLL_CEILING`. The
+    // stop is still sent so the run ends, and the test then fails on this
+    // flag instead of hanging or passing on a stop that was not ordered.
+    let poll_timed_out = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let timed_out = poll_timed_out.clone();
+    let mode = PauseMode::from_now(now);
     let (_tmp, home, _turns) = fixture_with(
         move |n, home| {
             if n != 0 {
@@ -83,12 +84,14 @@ async fn stop_during_pause(now: bool, on_cancel: OnCancel) {
             // interrupts the held turn. It lands only once the halt signal
             // was polled twice after the pause, so the run was certainly
             // waiting the turn out under the graceful pause.
-            let (home, issued) = (home.to_path_buf(), issued.clone());
+            let (home, issued, timed_out) = (home.to_path_buf(), issued.clone(), timed_out.clone());
             let before = control::poll_count::get(&home);
             std::thread::spawn(move || {
                 let give_up = std::time::Instant::now() + POLL_CEILING;
                 while control::poll_count::get(&home) < before + 2 {
                     if std::time::Instant::now() >= give_up {
+                        timed_out.store(true, std::sync::atomic::Ordering::SeqCst);
+                        stop_fleet(&home);
                         return;
                     }
                     std::thread::sleep(std::time::Duration::from_millis(20));
@@ -108,6 +111,11 @@ async fn stop_during_pause(now: bool, on_cancel: OnCancel) {
         .unwrap_or_else(|e| panic!("{case}: {e:#}"));
     let took = started.elapsed();
 
+    assert_member_ok(&home);
+    assert!(
+        !poll_timed_out.load(std::sync::atomic::Ordering::SeqCst),
+        "{case}: the halt signal was not polled twice within {POLL_CEILING:?} of the graceful pause"
+    );
     assert!(
         stop_issued.load(std::sync::atomic::Ordering::SeqCst),
         "{case}: the stop must have been issued during the pause"
