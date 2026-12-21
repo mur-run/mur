@@ -10,7 +10,7 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 
 use super::super::owned;
-use super::super::run::{alive, signal_group, spawn};
+use super::super::run::{SIGKILL_NUM, alive, signal_group, spawn, spawn_argv};
 use super::*;
 
 /// Bound on every wait here, so a regression fails instead of hanging.
@@ -428,16 +428,34 @@ async fn an_aborted_waiter_releases_before_the_child_is_dropped() {
 /// only the leader `kill_on_drop` reaches: once the claim is gone nothing
 /// else (`ShellState`'s backstop included) may signal that group, so a
 /// grandchild would otherwise outlive it.
+///
+/// Death is read from the stdout pipe the grandchild inherits, not from
+/// `kill(pid, 0)`: a zombie no PID 1 has reaped yet still answers that, but it
+/// holds no file descriptors, so EOF means every writer is really gone.
 #[tokio::test]
 async fn a_dropped_waiter_kills_the_whole_group() {
     use tokio::io::{AsyncBufReadExt, BufReader};
 
-    let mut waiter = spawn("sleep 30 & echo $!; wait", None)
+    /// Kills a grandchild the fix failed to, so a red run leaves no `sleep`.
+    struct Reap(Option<i32>);
+    impl Drop for Reap {
+        fn drop(&mut self) {
+            if let Some(pid) = self.0.take() {
+                // SAFETY: plain syscall on a pid this test spawned.
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+            }
+        }
+    }
+
+    // POSIX `$!` / `wait`: run `/bin/sh` explicitly, not the user's `$SHELL`.
+    let script = "sleep 30 & echo $!; wait".to_string();
+    let mut waiter = spawn_argv(std::path::Path::new("/bin/sh"), &["-c".into(), script], &[])
         .await
         .expect("spawn");
     let claim = waiter.claim();
+    let signals = waiter.observe_drop_signals();
     let mut lines = BufReader::new(waiter.take_stdout().expect("piped")).lines();
-    let grandchild: u32 = tokio::time::timeout(LIMIT, lines.next_line())
+    let grandchild: i32 = tokio::time::timeout(LIMIT, lines.next_line())
         .await
         .expect("pid line")
         .expect("read")
@@ -445,7 +463,7 @@ async fn a_dropped_waiter_kills_the_whole_group() {
         .trim()
         .parse()
         .expect("a pid");
-    assert!(alive(grandchild));
+    let mut reap = Reap(Some(grandchild));
 
     // Parked in the observation, then aborted: the path a shutdown takes.
     let (parked_tx, parked_rx) = oneshot::channel::<()>();
@@ -470,28 +488,39 @@ async fn a_dropped_waiter_kills_the_whole_group() {
     let _ = task.await;
 
     assert!(!owned::owns(claim), "the dropped waiter kept its claim");
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
-    while std::time::Instant::now() < deadline && alive(grandchild) {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert!(
-        !alive(grandchild),
-        "grandchild {grandchild} outlived the dropped waiter"
+    assert_eq!(
+        *signals.lock().unwrap(),
+        vec![SIGKILL_NUM],
+        "drop must signal the live group exactly once"
     );
+    let eof = tokio::time::timeout(LIMIT, lines.next_line())
+        .await
+        .unwrap_or_else(|_| {
+            panic!("grandchild {grandchild} outlived the dropped waiter (pipe still open)")
+        })
+        .expect("read");
+    assert_eq!(eof, None, "unexpected output after the pid line");
+    reap.0 = None;
 }
 
 /// The normal path is untouched: a waiter whose exit was handled releases
-/// first and so sends no signal on drop — a group it no longer owns is never
-/// signalled.
+/// first and so attempts no signal on drop — a group it no longer owns is
+/// never signalled. Observed at the attempt, so an unconditional
+/// `signal_group` (which the ownership check would merely swallow) fails here.
 #[tokio::test]
 async fn a_finished_waiter_signals_nothing_on_drop() {
-    let waiter = spawn("exit 0", None).await.expect("spawn");
+    let mut waiter = spawn("exit 0", None).await.expect("spawn");
     let claim = waiter.claim();
+    let signals = waiter.observe_drop_signals();
     let status = tokio::time::timeout(LIMIT, waiter.wait())
         .await
         .expect("exits")
         .expect("wait");
     assert!(status.success());
     assert!(!owned::owns(claim));
-    assert_eq!(owned::while_owned(claim, |_| ()), None);
+    assert!(
+        signals.lock().unwrap().is_empty(),
+        "a finished waiter signalled on drop: {:?}",
+        signals.lock().unwrap()
+    );
 }
