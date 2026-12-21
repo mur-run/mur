@@ -606,13 +606,19 @@ async fn acquire_prune_lock(path: &Path) -> Result<std::fs::File> {
             .write(true)
             .open(&path)
             .with_context(|| format!("opening {}", path.display()))?;
-        if fs2::FileExt::try_lock_exclusive(&file).is_err() {
-            #[cfg(test)]
-            contended::record(&path);
-            tracing::debug!(path = %path.display(), "waiting for the sources prune lock");
-            fs2::FileExt::lock_exclusive(&file)
-                .with_context(|| format!("locking {}", path.display()))?;
+        match fs2::FileExt::try_lock_exclusive(&file) {
+            Ok(()) => return Ok(file),
+            // Only a held lock counts as contention; any other error falls
+            // through to the blocking call, which reports it with context.
+            Err(e) if e.kind() == fs2::lock_contended_error().kind() => {
+                #[cfg(test)]
+                contended::record(&path);
+                tracing::debug!(path = %path.display(), "waiting for the sources prune lock");
+            }
+            Err(_) => {}
         }
+        fs2::FileExt::lock_exclusive(&file)
+            .with_context(|| format!("locking {}", path.display()))?;
         Ok(file)
     })
     .await
@@ -764,8 +770,13 @@ mod contended {
         SEEN.lock().unwrap().push(path.to_path_buf());
     }
 
-    pub(super) fn seen(path: &Path) -> bool {
-        SEEN.lock().unwrap().iter().any(|p| p == path)
+    /// Report whether `path` was recorded, consuming the record so a later
+    /// use of the same path cannot read a stale entry.
+    pub(super) fn take(path: &Path) -> bool {
+        let mut seen = SEEN.lock().unwrap();
+        let before = seen.len();
+        seen.retain(|p| p != path);
+        seen.len() != before
     }
 }
 
