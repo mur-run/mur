@@ -244,11 +244,21 @@ fn install_locked(
 /// the lock: no live install of this skill can own them. Matches only the
 /// exact generated staging name — never a backup (which may be the only
 /// copy of a previous version) and never an unrelated `.assets-*` entry.
+/// Only real directories qualify: staging is always created as one, so a
+/// file or symlink wearing the name was not made by us and is left alone.
 fn sweep_stale_staging(dest_dir: &Path) -> Result<()> {
     let rd = fs::read_dir(dest_dir).with_context(|| format!("read {}", dest_dir.display()))?;
     for entry in rd {
         let entry = entry.with_context(|| format!("read {}", dest_dir.display()))?;
-        if is_scratch_name(&entry.file_name().to_string_lossy(), STAGING_KIND) {
+        if !is_scratch_name(&entry.file_name().to_string_lossy(), STAGING_KIND) {
+            continue;
+        }
+        // DirEntry::file_type does not follow symlinks.
+        let is_dir = entry
+            .file_type()
+            .with_context(|| format!("stat {}", entry.path().display()))?
+            .is_dir();
+        if is_dir {
             remove_path(&entry.path())?;
         }
     }
@@ -314,6 +324,7 @@ fn swap(
     };
 
     let mut rollback_errs = Vec::new();
+    let mut not_restored: Vec<&str> = Vec::new();
     for entry in moved_in.iter().rev() {
         if let Err(e) = remove_path(&dest_dir.join(entry)) {
             rollback_errs.push(format!("{e:#}"));
@@ -326,6 +337,7 @@ fn swap(
             &dest_dir.join(entry),
         ) {
             rollback_errs.push(format!("restore {entry}: {e}"));
+            not_restored.push(entry);
         }
     }
     if rollback_errs.is_empty() {
@@ -334,9 +346,10 @@ fn swap(
         );
     }
     SwapOutcome::Unrecovered(err.context(format!(
-        "skill install failed AND rollback was incomplete ({}); the previous \
-         version is preserved in {} — move its entries back by hand",
+        "skill install failed AND rollback was incomplete ({}); not restored: \
+         {} — still in {}, move them back by hand",
         rollback_errs.join("; "),
+        not_restored.join(", "),
         backup.display()
     )))
 }

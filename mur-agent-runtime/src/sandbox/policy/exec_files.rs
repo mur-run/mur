@@ -330,7 +330,18 @@ fn literal_trusted(literal: &Path, f: &File, unredirectable: &impl Fn(&Path) -> 
     let Some(stat) = file_stat(f) else {
         return warn("literal's link count, owner or mode is unknown");
     };
-    match link_verdict(&stat, Identity::current) {
+    verdict_admits(literal, link_verdict(&stat, Identity::current))
+}
+
+/// Whether a literal judged `verdict` may name an interpreter: only
+/// [`LinkVerdict::Trusted`] does; every other verdict, `Unknown` included,
+/// refuses with a warning.
+fn verdict_admits(literal: &Path, verdict: LinkVerdict) -> bool {
+    let warn = |why: &str| {
+        tracing::warn!(path = %literal.display(), why, "exec literal's ELF interpreter is not granted");
+        false
+    };
+    match verdict {
         LinkVerdict::Trusted => true,
         LinkVerdict::Unlinked => warn("literal has no name left (unlinked after open)"),
         LinkVerdict::WritableHardLink => warn(

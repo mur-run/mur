@@ -83,3 +83,13 @@ test-group = 'mcp-serial'
 [[profile.ci.overrides]]
 filter = "test(opaque_arithmetic_reads_run_code_in_real_bash)"
 success-output = "immediate"
+
+# Show these tests' stderr even when they pass: each returns early with
+# `skip: …` when its host precondition is missing — `setfacl` absent or the
+# filesystem without ACL support; the test running privileged; no root-owned,
+# non-group/other-writable file with more than one name; or that file having
+# an ACL or an unreadable one — and a skip passes exactly like a real run.
+# The log is the only evidence of which one happened (#2978).
+[[profile.ci.overrides]]
+filter = "test(/link_trust::tests::(a_file_with_an_acl_entry_reads_as_acl|a_real_root_owned_multi_name_file_is_trusted)$/)"
+success-output = "immediate"
