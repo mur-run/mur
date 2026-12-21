@@ -440,7 +440,9 @@ async fn a_dropped_waiter_kills_the_whole_group() {
     struct Reap(Option<i32>);
     impl Drop for Reap {
         fn drop(&mut self) {
-            if let Some(pid) = self.0.take() {
+            // `kill(0, _)` hits our own group and `kill(-1, _)` every process
+            // we may signal: only a positive pid is a single target.
+            if let Some(pid) = self.0.take().filter(|pid| *pid > 0) {
                 // SAFETY: plain syscall on a pid this test spawned.
                 unsafe { libc::kill(pid, libc::SIGKILL) };
             }
@@ -463,6 +465,10 @@ async fn a_dropped_waiter_kills_the_whole_group() {
         .trim()
         .parse()
         .expect("a pid");
+    assert!(
+        grandchild > 0,
+        "`$!` printed a non-positive pid: {grandchild}"
+    );
     let mut reap = Reap(Some(grandchild));
 
     // Parked in the observation, then aborted: the path a shutdown takes.
