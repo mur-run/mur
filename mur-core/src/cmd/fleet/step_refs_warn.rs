@@ -24,8 +24,8 @@ pub(super) fn load_fleet_for_run(mur_home: &Path, name: &str) -> anyhow::Result<
     Ok(fleet)
 }
 
-/// Writes the warning to `out` and, when there is one, posts the same text to
-/// the fleet's channel as one note. A refused note is said on `report`, never
+/// Writes the warning to `out` and, when there is one, posts it to the
+/// fleet's channel as one note: the same text, minus the trailing newline. A refused note is said on `report`, never
 /// an error: the run goes on either way.
 fn report_undeclared_step_refs(
     mur_home: &Path,

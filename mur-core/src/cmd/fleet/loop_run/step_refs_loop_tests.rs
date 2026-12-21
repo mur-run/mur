@@ -9,16 +9,19 @@ use mur_common::channel::EventKind;
 use super::budget_stop_tests::{CHANNEL, MEMBER, home, serve, sockets_enabled};
 use super::*;
 
-/// Text every undeclared-`depends_on` warning line carries.
-const WARNING: &str = "in depends_on, so it will not receive";
-
 #[tokio::test]
 async fn a_two_iteration_run_posts_the_warning_once() {
     if !sockets_enabled("a_two_iteration_run_posts_the_warning_once") {
         return;
     }
+    let mut envg = mur_common::test_env::EnvGuard::hold();
+    envg.unset_var("MUR_FLEET_COST_PER_1K");
     let dir = home("sub", "sub");
     let home = dir.path();
+    // `home()` saves the budget tests' one-step fleet; this test needs a
+    // procedure with undeclared step refs, so it deliberately overwrites that
+    // fleet (same name, channel and member, so the fixture's identities and
+    // fake member still apply).
     // Two steps that mention each other without depends_on, and a
     // queue-empty loop: one iteration per queued job, then the run drains.
     let fleet: Fleet = serde_yaml::from_str(&format!(
@@ -29,6 +32,13 @@ async fn a_two_iteration_run_posts_the_warning_once() {
     ))
     .unwrap();
     crate::cmd::fleet::store::save_fleet(home, &fleet).unwrap();
+    // The note is the formatter's stderr text minus the trailing newline;
+    // derive it rather than pin a copy of the wording.
+    let mut expected = Vec::new();
+    crate::cmd::fleet::step_refs_warn::write_undeclared_step_refs(&fleet, &mut expected);
+    let expected = String::from_utf8(expected).unwrap();
+    let expected = expected.trim_end_matches('\n');
+    assert_eq!(expected.lines().count(), 2, "two warnings: {expected}");
     let member = serve(home, MEMBER, "done", None, || {});
     for job in ["job-1", "job-2"] {
         crate::cmd::fleet::jobs::enqueue_job(home, "dev", job, "cli").unwrap();
@@ -53,12 +63,11 @@ async fn a_two_iteration_run_posts_the_warning_once() {
             e.payload
                 .get("text")
                 .and_then(|t| t.as_str())
-                .is_some_and(|t| t.contains(WARNING))
+                .is_some_and(|t| t.contains("warning: fleet 'dev'"))
         })
         .collect();
     assert_eq!(warnings.len(), 1, "one note per run: {warnings:#?}");
     assert_eq!(warnings[0].kind, EventKind::Note);
     assert_eq!(warnings[0].actor, ChannelActor::System);
-    let text = warnings[0].payload["text"].as_str().unwrap();
-    assert_eq!(text.matches(WARNING).count(), 2, "{text}");
+    assert_eq!(warnings[0].payload["text"].as_str(), Some(expected));
 }
