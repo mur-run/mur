@@ -54,7 +54,7 @@ impl OpenAIBackend {
 
     /// Credential-free client. The caller is responsible for having checked
     /// that `endpoint` is on this machine — see `factory::openai_api_key`.
-    pub fn authless(endpoint: &str, timeout: Duration) -> Self {
+    pub(super) fn authless(endpoint: &str, timeout: Duration) -> Self {
         Self::with_key(endpoint, None, timeout)
     }
 

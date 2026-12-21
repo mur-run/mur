@@ -70,6 +70,10 @@ mod tests {
             "http://127.0.0.1:11434/v1/",
             "https://127.0.0.1:8000/v1",
             "http://[::1]:8000/v1",
+            // All of 127.0.0.0/8 is loopback, not just .1.
+            "http://127.0.0.2:8000/v1",
+            // Host names are case-insensitive.
+            "http://LOCALHOST:8000/v1",
         ] {
             assert!(is_loopback_base_url(ok), "{ok}");
         }
@@ -84,6 +88,10 @@ mod tests {
             "https://api.openai.com/v1",
             "http://localhost.evil.test:8000/v1",
             "http://192.168.1.10:8000/v1",
+            // Userinfo, not host: the request goes to remote.example.
+            "http://localhost@remote.example:8000/v1",
+            // Binds every interface; as a destination it is not loopback.
+            "http://0.0.0.0:8000/v1",
             "not a url",
         ] {
             assert!(!is_loopback_base_url(bad), "{bad}");
