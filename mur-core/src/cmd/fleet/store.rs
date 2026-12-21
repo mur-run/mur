@@ -57,23 +57,9 @@ pub fn load_fleet(mur_home: &Path, name: &str) -> Result<Fleet> {
     let path = fleet_path(mur_home, name);
     let raw = std::fs::read_to_string(&path)
         .with_context(|| format!("fleet '{name}' not found at {}", path.display()))?;
-    let fleet: Fleet =
-        serde_yaml::from_str(&raw).with_context(|| format!("parse fleet '{name}'"))?;
-    // Reject a policy that grants more than config is allowed to grant, at
-    // the moment a run (or daemon tick) would trust it — a fleet that sits on
-    // disk with an invalid grant must not stay silent until the gate quietly
-    // ignores it.
-    fleet
-        .hitl
-        .as_ref()
-        .map(|h| h.validate())
-        .transpose()
-        .map_err(anyhow::Error::msg)?;
-    // Same stance for a hand-written procedure: an unknown member or a
-    // `parallel:` that would silently override it fails at load, loudly.
-    fleet
-        .validate_procedure()
-        .map_err(|e| anyhow::anyhow!("fleet '{name}': {e}"))?;
+    // One parser for runs and for `fleet_propose` (#2994): what a proposal is
+    // checked against is exactly what a run will load.
+    let fleet = mur_common::fleet_proposal::parse_fleet(&raw, name).map_err(anyhow::Error::msg)?;
     Ok(fleet)
 }
 

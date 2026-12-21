@@ -24,7 +24,7 @@ pub(super) fn warn_undeclared_step_refs(fleet: &Fleet) {
 /// [`warn_undeclared_step_refs`] into `out`, so tests can read the text.
 /// Only `out` is written: the CLI's tracing subscriber also goes to stderr,
 /// so a `tracing::warn!` here would print every warning twice.
-fn write_undeclared_step_refs(fleet: &Fleet, out: &mut dyn Write) {
+pub(super) fn write_undeclared_step_refs(fleet: &Fleet, out: &mut dyn Write) {
     for r in fleet.undeclared_step_refs() {
         let missing = r.missing.join(", ");
         let pronoun = if r.missing.len() == 1 { "it" } else { "them" };

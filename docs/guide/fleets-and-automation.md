@@ -196,6 +196,19 @@
   tool-allow …`) instead of after its budget, and any `not authorized:`
   refusal withdraws that tool for the rest of the turn instead of being
   retried.
+- **Proposing a change to a fleet** — `~/.mur/fleets/` is read-only to
+  agents, because `fleet.yaml` holds the roster, limits, standing HITL
+  approvals and the stop switch. A member that wants to change its fleet calls
+  `fleet_propose` with the whole proposed file and a reason; the file is parsed
+  with the same loader a run uses, so a broken proposal fails at once instead of
+  sitting in a queue. `mur fleet proposal list` shows what is waiting,
+  `mur fleet proposal show <agent> <id>` prints the reason and a diff, and
+  `accept` / `decline` settle it. Accept refuses a proposal whose base
+  `fleet.yaml` has changed since it was written, one that renames the fleet, and
+  one that no longer loads. A change to `members`, `router`, `limits`, `hitl`,
+  `parallel` or `requires_programs` also needs `--allow-sensitive`. The previous
+  file is kept under `fleets/<name>/history/`, and a run already in progress
+  keeps the definition it started with.
 
 ---
 

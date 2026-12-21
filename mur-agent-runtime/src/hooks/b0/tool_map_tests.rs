@@ -1,9 +1,9 @@
 use super::*;
 use crate::tools::{
     ask::ASK, bash::BASH, bash_control, browser_request::BROWSER_REQUEST, edit_file::EDIT_FILE,
-    fleet_run::FLEET_RUN, git_push, open_item::OPEN_ITEM, parallel_jobs::PARALLEL_JOBS,
-    read_file::READ_FILE, recall::RECALL, remember::REMEMBER, remind::REMIND,
-    ssh_request::SSH_REQUEST, suggest::SUGGEST_REPLIES, write_file::WRITE_FILE,
+    fleet_propose::FLEET_PROPOSE, fleet_run::FLEET_RUN, git_push, open_item::OPEN_ITEM,
+    parallel_jobs::PARALLEL_JOBS, read_file::READ_FILE, recall::RECALL, remember::REMEMBER,
+    remind::REMIND, ssh_request::SSH_REQUEST, suggest::SUGGEST_REPLIES, write_file::WRITE_FILE,
 };
 use mur_common::agent::FilesystemEntitlement;
 use mur_common::proposal::PROPOSE_TOOL;
@@ -27,6 +27,7 @@ const BUILTINS: &[(&str, &str)] = &[
     ("SSH_REQUEST", SSH_REQUEST),
     ("BROWSER_REQUEST", BROWSER_REQUEST),
     ("FLEET_RUN", FLEET_RUN),
+    ("FLEET_PROPOSE", FLEET_PROPOSE),
     ("PARALLEL_JOBS", PARALLEL_JOBS),
     ("ASK", ASK),
     ("GIT_PUSH_REQUEST", git_push::GIT_PUSH_REQUEST),
@@ -98,6 +99,7 @@ fn side_effect_builtins_are_gated_by_rule_4() {
         OPEN_ITEM,
         BROWSER_REQUEST,
         FLEET_RUN,
+        FLEET_PROPOSE,
         PARALLEL_JOBS,
         ASK,
         git_push::GIT_PUSH_REQUEST,
