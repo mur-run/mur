@@ -211,7 +211,7 @@ async fn the_fallback_reaps_a_zombie_and_drops_the_claim() {
         .await
         .expect("exits")
         .expect("observe");
-    let status = tokio::time::timeout(LIMIT, waiter.reap_unconfirmed(FAST.pace))
+    let status = tokio::time::timeout(LIMIT, waiter.reap_unconfirmed(FAST, |c| c.try_wait()))
         .await
         .expect("reaped")
         .expect("status");
@@ -219,6 +219,51 @@ async fn the_fallback_reaps_a_zombie_and_drops_the_claim() {
     assert!(!owned::owns(claim));
     assert!(waiter.released, "the waiter forgot the claim was settled");
     assert!(has_exited(pid).is_err(), "child was not actually reaped");
+}
+
+/// #3007: a `try_wait` that never stops failing no longer leaves the wait
+/// pending forever. The retries are bounded; the group is killed while the
+/// claim is still held (`signal_group` refuses an unowned claim, so a dead
+/// child proves the claim was there at the kill), and only then is the claim
+/// released and the wait failed. The fake `try_wait` runs under the
+/// ownership lock, so it must not touch `owned` itself; it only proves the
+/// lock is held and never reaps, leaving the killed child a zombie that
+/// `has_exited` can still see.
+#[tokio::test]
+async fn a_persistent_try_wait_error_kills_under_the_claim_and_ends() {
+    let mut waiter = spawn("sleep 30", None).await.expect("spawn");
+    let claim = waiter.claim();
+    let pid = claim.pid();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let locked = Arc::new(AtomicUsize::new(0));
+    let (n, l) = (Arc::clone(&calls), Arc::clone(&locked));
+    let broken = move |_: &mut tokio::process::Child| {
+        n.fetch_add(1, Ordering::SeqCst);
+        if owned::is_locked() {
+            l.fetch_add(1, Ordering::SeqCst);
+        }
+        Err(std::io::Error::other("injected try_wait failure"))
+    };
+    let err = tokio::time::timeout(LIMIT, waiter.reap_unconfirmed(FAST, broken))
+        .await
+        .expect("a persistent try_wait error must not hang the wait")
+        .expect_err("an unconfirmed reap is not a status");
+    assert!(!is_echild(&err), "unexpected ECHILD: {err}");
+    let calls = calls.load(Ordering::SeqCst);
+    assert_eq!(calls, FAST.attempts, "retries are bounded");
+    assert_eq!(
+        locked.load(Ordering::SeqCst),
+        calls,
+        "a try_wait ran outside the lock"
+    );
+    // Wait for the exit the kill caused: delivery is not instant. A wait that
+    // runs into `LIMIT` means nothing was killed.
+    tokio::time::timeout(LIMIT, exited_unreaped(pid))
+        .await
+        .expect("the group was not killed while the claim was held")
+        .expect("still our unreaped child");
+    assert!(!owned::owns(claim), "claim kept after the group was killed");
+    assert!(waiter.released, "the waiter forgot it released the claim");
 }
 
 /// The fallback boundary: a cancel that races the reap is refused, because
