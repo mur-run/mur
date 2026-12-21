@@ -43,11 +43,7 @@ pub(crate) fn mur_binary() -> Result<PathBuf, String> {
 #[tauri::command]
 pub async fn fleet_pause(name: String, now: Option<bool>) -> Result<String, String> {
     let home = mur_home_path();
-    let mode = if now.unwrap_or(false) {
-        pause::PauseMode::Now
-    } else {
-        pause::PauseMode::Graceful
-    };
+    let mode = pause::PauseMode::from_now(now.unwrap_or(false));
     tokio::task::spawn_blocking(move || pause::pause_fleet(&home, &name, mode, &mut |_| {}))
         .await
         .map_err(|e| e.to_string())?

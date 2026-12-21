@@ -220,11 +220,7 @@ pub(super) async fn run_fleet(action: FleetAction) -> Result<()> {
             }
             FleetAction::Stop { name } => cmd::fleet::control::cmd_fleet_stop(&mur_home, &name)?,
             FleetAction::Pause { name, now } => {
-                let mode = if now {
-                    cmd::fleet::pause::PauseMode::Now
-                } else {
-                    cmd::fleet::pause::PauseMode::Graceful
-                };
+                let mode = cmd::fleet::pause::PauseMode::from_now(now);
                 cmd::fleet::pause::cmd_fleet_pause(&mur_home, &name, mode)?
             }
             FleetAction::Resume { name, detach: true } => {

@@ -75,17 +75,13 @@ pub(super) async fn handle(app: &mut App, args: &[String], tx: &mpsc::Sender<Str
         DeepResearchAction::Pause | DeepResearchAction::PauseNow
     ) {
         use crate::cmd::fleet::pause::PauseMode;
-        let mode = if action == DeepResearchAction::PauseNow {
-            PauseMode::Now
-        } else {
-            PauseMode::Graceful
-        };
+        let mode = PauseMode::from_now(action == DeepResearchAction::PauseNow);
         app.push_system(match mode {
             PauseMode::Now => {
                 "pausing deep-research now — in-flight member turns are cancelled and redone on resume (their side effects are not rolled back); `/deep-research resume` continues it"
             }
             PauseMode::Graceful => {
-                "pausing deep-research — waiting for in-flight member turns to finish, nothing is redone on resume; `/deep-research pause --now` cancels them instead"
+                "pausing deep-research — waiting for in-flight member turns to finish so they are not redone on resume (unless a `--now` pause is already pending, which still cancels them); `/deep-research pause --now` cancels them instead"
             }
         });
         let home = app.home.clone();

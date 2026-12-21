@@ -81,15 +81,17 @@
   cancelled, no further step starts, and the run is recorded `stopped` rather
   than `done`.
 - **Pause a run, resume the same run** — `mur fleet pause <name>` halts a
-  running loop as promptly as `stop`, but keeps it resumable: `mur fleet resume
+  running loop and keeps it resumable: `mur fleet resume
   <name>` continues under the same run id, with the same spend, the same
   consumed deadline and the same claimed job, and work already paid for is not
   redone. By default `pause` lets every member turn in flight finish first,
   so nothing is cancelled or repeated, and it takes effect only when the
-  slowest turn ends. `pause --now` cancels those turns instead: they re-run
+  slowest turn ends, so unlike `stop` it is not immediate. `pause --now`
+  halts as promptly as `stop` by cancelling those turns instead: they re-run
   from their start on resume, their tokens are lost, and what they already
   did (file edits, commits, pushes, comments) is not rolled back and may be
-  done again. **Mixed versions:** the run reads the pause request, so the
+  done again. A `--now` already pending for a run is not softened by a later
+  plain `pause`; the later one becomes `--now` too, until resume or stop. **Mixed versions:** the run reads the pause request, so the
   graceful guarantee needs the *running* fleet to be on the same `mur` as the
   `pause` (or later). A run started by an older `mur`, still running after
   you upgrade the CLI or the Hub, cancels its turns on any pause, exactly as

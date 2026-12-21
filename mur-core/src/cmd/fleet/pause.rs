@@ -36,13 +36,30 @@ impl PauseMode {
     /// plus the checkpoint write. `Graceful` waits out a member turn, which
     /// can run for many minutes (one took 877 s), so it gets a long bound; a
     /// timeout leaves the pause requested and says so.
+    /// The mode a `--now` flag selects; the one conversion every surface
+    /// (CLI, `/deep-research`, Hub IPC) shares.
+    pub fn from_now(now: bool) -> Self {
+        if now {
+            PauseMode::Now
+        } else {
+            PauseMode::Graceful
+        }
+    }
+
     pub(crate) fn wait(self) -> Duration {
         match self {
-            PauseMode::Now => Duration::from_secs(120),
-            PauseMode::Graceful => Duration::from_secs(30 * 60),
+            PauseMode::Now => PAUSE_NOW_WAIT,
+            PauseMode::Graceful => PAUSE_GRACEFUL_WAIT,
         }
     }
 }
+
+/// How long `pause --now` waits for the run to reach its safe point: turns
+/// are cancelled, so only the cancel round-trip and checkpoint remain.
+const PAUSE_NOW_WAIT: Duration = Duration::from_secs(120);
+/// How long a graceful `pause` waits: the slowest in-flight member turn must
+/// finish first, so the bound is a long turn, not a cancel round-trip.
+const PAUSE_GRACEFUL_WAIT: Duration = Duration::from_secs(30 * 60);
 
 const PAUSE_POLL: Duration = Duration::from_millis(250);
 
