@@ -14,7 +14,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::fleet::Fleet;
+use crate::fleet::{Fleet, FleetLoop};
 
 /// Directory in an agent's home holding its pending fleet proposals,
 /// `<agent_home>/fleet-proposals/<id>.yaml`.
@@ -121,10 +121,12 @@ pub fn parse_fleet(raw: &str, name: &str) -> Result<Fleet, String> {
     Ok(fleet)
 }
 
-/// Checks a proposal must pass beyond loading: it may not rename the fleet or
-/// move it to another channel. Both are identities other state is keyed on
-/// (the directory, the signed channel), so they change through `mur fleet`
-/// commands, never through an edit.
+/// Checks a proposal must pass beyond loading: it may not rename the fleet,
+/// move it to another channel, or change who is in it. All three are mirrored
+/// in other state (the directory, the signed channel and its participant
+/// list), so they change through `mur fleet` commands that update both sides,
+/// never through an edit of `fleet.yaml` alone. Reordering members is fine:
+/// the channel holds a set.
 pub fn check_identity(current: &Fleet, proposed: &Fleet) -> Result<(), String> {
     if proposed.name != current.name {
         return Err(format!(
@@ -136,6 +138,39 @@ pub fn check_identity(current: &Fleet, proposed: &Fleet) -> Result<(), String> {
         return Err(format!(
             "a proposal may not move fleet '{}' from channel '{}' to '{}'",
             current.name, current.channel_id, proposed.channel_id
+        ));
+    }
+    let set = |f: &Fleet| {
+        f.members
+            .iter()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let (before, after) = (set(current), set(proposed));
+    if before != after {
+        let added: Vec<&str> = after.difference(&before).map(String::as_str).collect();
+        let removed: Vec<&str> = before.difference(&after).map(String::as_str).collect();
+        let mut cmds = Vec::new();
+        if !added.is_empty() {
+            cmds.push(format!(
+                "mur fleet add {} {}",
+                current.name,
+                added.join(",")
+            ));
+        }
+        if !removed.is_empty() {
+            cmds.push(format!(
+                "mur fleet remove {} {}",
+                current.name,
+                removed.join(",")
+            ));
+        }
+        return Err(format!(
+            "a proposal may not change who is in fleet '{}' — the signed channel's \
+             participants must change with it. Ask the user to run `{}`, then propose the \
+             rest against the updated file",
+            current.name,
+            cmds.join("` and `")
         ));
     }
     Ok(())
@@ -154,17 +189,39 @@ pub fn sensitive_changes(current: &Fleet, proposed: &Fleet) -> Vec<&'static str>
     check("members", current.members != proposed.members);
     check("router", current.router != proposed.router);
     check("limits", current.limits != proposed.limits);
-    // `loop:` carries the legacy budget/deadline that `limits_or_legacy`
-    // falls back to, and its `trigger` decides whether the daemon runs the
-    // fleet unasked.
-    check("loop", current.loop_cfg != proposed.loop_cfg);
     check("hitl", current.hitl != proposed.hitl);
     check("parallel", current.parallel != proposed.parallel);
     check(
         "requires_programs",
         current.requires_programs != proposed.requires_programs,
     );
+    // `loop:` carries the legacy budget/deadline that `limits_or_legacy`
+    // falls back to, and its `trigger` decides whether the daemon runs the
+    // fleet unasked.
+    check(
+        "loop",
+        loop_spend_changed(&current.loop_cfg, &proposed.loop_cfg),
+    );
     out
+}
+
+/// `loop.trigger` decides whether the daemon starts runs on a schedule with
+/// no one asking, and a fleet without `limits:` derives its autorun cap from
+/// `loop:`, so the trigger, iteration cap, budget and deadline are limits in
+/// all but name.
+/// `done_when` and `min_synthesis_chars` only tune convergence, so editing
+/// them alone is not a spend change.
+fn loop_spend_changed(current: &Option<FleetLoop>, proposed: &Option<FleetLoop>) -> bool {
+    match (current, proposed) {
+        (None, None) => false,
+        (Some(a), Some(b)) => {
+            a.trigger != b.trigger
+                || a.max_iterations != b.max_iterations
+                || a.budget_usd != b.budget_usd
+                || a.deadline != b.deadline
+        }
+        _ => true,
+    }
 }
 
 #[cfg(test)]

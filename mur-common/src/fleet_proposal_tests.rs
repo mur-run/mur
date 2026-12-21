@@ -83,6 +83,47 @@ fn loop_budget_and_trigger_are_sensitive() {
 }
 
 #[test]
+fn loop_spend_and_trigger_edits_are_sensitive() {
+    // A legacy fleet with no `limits:` derives its cap from `loop:`, so the
+    // loop's trigger / iteration / budget / deadline fields are limits too.
+    let base = "loop:\n  trigger: manual\n  budget_usd: 1\n  deadline: 10m\n";
+    let cur = parsed(base);
+    for (label, extra) in [
+        (
+            "budget",
+            "loop:\n  trigger: manual\n  budget_usd: 99\n  deadline: 10m\n",
+        ),
+        (
+            "deadline",
+            "loop:\n  trigger: manual\n  budget_usd: 1\n  deadline: 24h\n",
+        ),
+        (
+            "trigger",
+            "loop:\n  trigger: cron\n  budget_usd: 1\n  deadline: 10m\n",
+        ),
+        (
+            "iterations",
+            "loop:\n  trigger: manual\n  budget_usd: 1\n  deadline: 10m\n  max_iterations: 500\n",
+        ),
+        ("removed", ""),
+    ] {
+        let new = parsed(extra);
+        assert_eq!(sensitive_changes(&cur, &new), vec!["loop"], "{label}");
+    }
+}
+
+#[test]
+fn adding_a_loop_block_is_sensitive_but_tuning_convergence_is_not() {
+    let none = parsed("");
+    let with_loop = parsed("loop:\n  trigger: manual\n  budget_usd: 5\n");
+    assert_eq!(sensitive_changes(&none, &with_loop), vec!["loop"]);
+
+    let a = parsed("loop:\n  trigger: manual\n  done_when: x\n");
+    let b = parsed("loop:\n  trigger: manual\n  done_when: y\n  min_synthesis_chars: 10\n");
+    assert!(sensitive_changes(&a, &b).is_empty());
+}
+
+#[test]
 fn only_a_generated_id_is_a_proposal_id() {
     let id = proposal_id("council", "abc", "x");
     assert!(is_proposal_id(&id));
@@ -106,4 +147,38 @@ fn the_fleet_path_is_shared_and_refuses_a_bad_name() {
         home.join("fleets").join("council").join("fleet.yaml")
     );
     assert!(fleet_yaml_path(home, "../x").is_err());
+}
+
+#[test]
+fn membership_changes_are_refused_but_order_is_not() {
+    let cur = parsed("");
+    let added = parse_fleet(
+        "name: council\nchannel_id: fleet-council\nmembers: [a, b, c]\n",
+        "council",
+    )
+    .unwrap();
+    let e = check_identity(&cur, &added).unwrap_err();
+    assert!(e.contains("mur fleet add council c"), "{e}");
+    let removed = parse_fleet(
+        "name: council\nchannel_id: fleet-council\nmembers: [a]\n",
+        "council",
+    )
+    .unwrap();
+    let e = check_identity(&cur, &removed).unwrap_err();
+    assert!(e.contains("mur fleet remove council b"), "{e}");
+    let reordered = parse_fleet(
+        "name: council\nchannel_id: fleet-council\nmembers: [b, a]\n",
+        "council",
+    )
+    .unwrap();
+    assert!(check_identity(&cur, &reordered).is_ok());
+}
+
+#[test]
+fn a_schedule_is_a_sensitive_change() {
+    let cur = parsed("");
+    let new = parsed("loop:\n  trigger: \"0 * * * *\"\n");
+    assert_eq!(sensitive_changes(&cur, &new), vec!["loop"]);
+    let tuned = parsed("loop:\n  trigger: \"0 * * * *\"\n  done_when: \"marker:DONE\"\n");
+    assert!(sensitive_changes(&new, &tuned).is_empty());
 }
