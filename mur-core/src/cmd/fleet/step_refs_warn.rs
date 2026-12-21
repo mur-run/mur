@@ -24,8 +24,8 @@ pub(super) fn load_fleet_for_run(mur_home: &Path, name: &str) -> anyhow::Result<
     Ok(fleet)
 }
 
-/// Writes the warning to `out` and, when there is one, posts the same text to
-/// the fleet's channel as one note. A refused note is said on `report`, never
+/// Writes the warning to `out` and, when there is one, posts it to the
+/// fleet's channel as one note: the same text, minus the trailing newline. A refused note is said on `report`, never
 /// an error: the run goes on either way.
 fn report_undeclared_step_refs(
     mur_home: &Path,
@@ -58,7 +58,7 @@ pub(super) fn warn_undeclared_step_refs(fleet: &Fleet) {
 /// [`warn_undeclared_step_refs`] into `out`, so tests can read the text.
 /// Only `out` is written: the CLI's tracing subscriber also goes to stderr,
 /// so a `tracing::warn!` here would print every warning twice.
-fn write_undeclared_step_refs(fleet: &Fleet, out: &mut dyn Write) {
+pub(super) fn write_undeclared_step_refs(fleet: &Fleet, out: &mut dyn Write) {
     for r in fleet.undeclared_step_refs() {
         let missing = r.missing.join(", ");
         let pronoun = if r.missing.len() == 1 { "it" } else { "them" };
