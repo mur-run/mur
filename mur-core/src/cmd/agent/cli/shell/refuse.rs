@@ -61,8 +61,8 @@ impl Reap for tokio::process::Child {
 
 /// A `Waiter` is reaped through its `Child`. It still owns the claim, so a
 /// refusal task that is dropped (runtime shutdown) releases it before the
-/// `Child` goes; the explicit release in [`dispose`] stays the normal path and
-/// a second release is a no-op.
+/// `Child` goes, unless its group could not be killed; the explicit release
+/// in [`dispose`] stays the normal path and a second release is a no-op.
 impl Reap for Waiter {
     fn try_reap(&mut self) -> io::Result<Option<ExitStatus>> {
         self.child_mut().try_wait()

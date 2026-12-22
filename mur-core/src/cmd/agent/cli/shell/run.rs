@@ -14,6 +14,7 @@ use super::super::stream::StreamMsg;
 use super::owned::{self, OwnedPid};
 use super::reap::Waiter;
 use super::spool::Spool;
+use super::unconfirmed::GroupKill;
 
 /// Cap on the `!command` block forwarded to the agent. Value unchanged from
 /// the buffered implementation; what changed is which end survives (§1.4).
@@ -86,12 +87,10 @@ pub enum ShellEnd {
     Cancelled,
     /// The shell could not be started at all.
     SpawnFailed(String),
-    /// Its exit could not be observed, so MUR tried to `SIGKILL` its process
-    /// group to end it (#3007). The real status is unknown, and the card
-    /// says so (#3027). `killed` is [`signal_group`]'s answer: `true` means
-    /// killed or already gone, which it does not tell apart (#3041); `false`
-    /// means the kill was refused and the group may still be running.
-    Unconfirmed { killed: bool },
+    /// Its exit could not be observed, so a `SIGKILL` of its process group
+    /// was attempted to end it (#3007). The real status is unknown, and the
+    /// card says so, along with what became of the kill (#3027, #3021).
+    Unconfirmed { kill: GroupKill },
 }
 
 impl ShellEnd {
@@ -105,13 +104,9 @@ impl ShellEnd {
             ShellEnd::Signaled(None) => Some("[killed by a signal]".to_string()),
             ShellEnd::Cancelled => Some("[cancelled]".to_string()),
             ShellEnd::SpawnFailed(e) => Some(format!("[failed to run: {e}]")),
-            ShellEnd::Unconfirmed { killed: true } => {
-                Some("[exit status unknown; process group killed or already gone]".to_string())
+            ShellEnd::Unconfirmed { kill } => {
+                Some(format!("[exit status unknown; {}]", kill.describe()))
             }
-            ShellEnd::Unconfirmed { killed: false } => Some(
-                "[exit status unknown; process group could not be killed and may still be running]"
-                    .to_string(),
-            ),
         }
     }
 
@@ -142,45 +137,93 @@ pub const SIGKILL_NUM: i32 = 0;
 /// as D9 in the 2026-09-12 bash-yield spec: killing the shell alone leaves
 /// `cargo`'s `rustc` children running.
 ///
-/// Returns whether the signal was delivered or the group was already gone;
-/// `false` means a live group may remain and the caller may retry. A claim
+/// Returns whether there is nothing left to retry: the signal was delivered,
+/// the group was already gone, or the number is no longer safely ours to
+/// signal (so `true` alone does not prove the group is dead). `false` means a
+/// live group of ours may remain and the caller may retry. A claim
 /// murmur no longer holds (see [`super::owned`]: never spawned by us, already
 /// reaped, or the number since recycled into another job) counts as gone and
 /// is never signalled (#2851, #2872). The ownership table stays locked until
 /// the signal is out, so a release cannot interleave.
+///
+/// The claim is murmur's own bookkeeping, so the kernel is asked as well
+/// (#3021): if something else reaped the child behind the claim's back, the
+/// number may already name a stranger's group. See [`leader_reaped_elsewhere`]
+/// for what that query does and does not prove.
 #[cfg(unix)]
 pub fn signal_group(owned: OwnedPid, sig: i32) -> bool {
-    // `killpg(0, …)` does NOT mean "no process" — POSIX defines pgid 0 as
-    // THE CALLER'S OWN GROUP, so passing it here would signal murmur and the
-    // terminal session it runs in. `spawn` refuses to produce a 0, which is
-    // the real defence; this is the second lock on that door, and it also
-    // lets a state-machine test use 0 to mean "no real process".
-    // SAFETY: the pid came from `Child::id()` of a child spawned as its own
-    // group leader (`setsid` in `spawn`, `process_group(0)` in `spawn_argv`),
-    // so it is also the group id. `killpg` on a raw pgid has no memory-safety
-    // hazard; a group that is already gone gives ESRCH.
-    let rc = owned::while_owned(owned, |pid| {
+    try_signal_group(owned, sig).settled()
+}
+
+/// [`signal_group`], telling a signal that went out from one withheld because
+/// the number is not ours. For callers that report the outcome.
+#[cfg(unix)]
+pub(super) fn try_signal_group(owned: OwnedPid, sig: i32) -> GroupKill {
+    // An unowned claim is the outcome the caller wanted, like a group that
+    // is already gone.
+    //
+    // Limit: `killpg` succeeds when it reaches ANY member, so `Done` does not
+    // prove every member got it — a member it may not signal (a setuid child,
+    // e.g. `!sudo … &`) is skipped silently, and only an all-members denial
+    // comes back as EPERM (→ `Denied`). Nothing here can enumerate a group
+    // cheaply. Callers that gate on this result (`reap`'s give-up kill,
+    // `linger`, and `Waiter`'s `Drop`, which keep the claim on `Denied`)
+    // therefore only learn "denied for every member", never "all dead".
+    let mut reaped_elsewhere = false;
+    let outcome = owned::while_owned(owned, |pid| {
         // `killpg(0, …)` does NOT mean "no process" — POSIX defines pgid 0
         // as THE CALLER'S OWN GROUP, so passing it here would signal murmur
         // and the terminal session it runs in. `spawn` refuses to produce a
-        // 0, which is the real defence; this is the second lock on that door.
-        (pid != 0).then(|| unsafe { libc::killpg(pid as libc::pid_t, sig) })
+        // 0, which is the real defence; this is the second lock on that door,
+        // and it also lets a state-machine test use 0 for "no real process".
+        if pid == 0 {
+            return GroupKill::NotOurs;
+        }
+        if leader_reaped_elsewhere(pid) {
+            reaped_elsewhere = true;
+            return GroupKill::NotOurs;
+        }
+        // SAFETY: the pid came from `Child::id()` of a child spawned as its
+        // own group leader (`setsid` in `spawn`, `process_group(0)` in
+        // `spawn_argv`), so it is also the group id. `killpg` on a raw pgid
+        // has no memory-safety hazard; a group already gone gives ESRCH.
+        let rc = unsafe { libc::killpg(pid as libc::pid_t, sig) };
+        if rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+            GroupKill::Done
+        } else {
+            GroupKill::Denied
+        }
     })
-    .flatten();
-    // An unowned claim and a group that is already gone are both the
-    // outcome the caller wanted.
-    //
-    // Limit: `killpg` succeeds when it reaches ANY member, so `true` does not
-    // prove every member got it — a member it may not signal (a setuid child,
-    // e.g. `!sudo … &`) is skipped silently, and only an all-members denial
-    // comes back as EPERM (→ `false`). Nothing here can enumerate a group
-    // cheaply. Callers that gate on this result (`reap`'s give-up kill,
-    // `linger`, and `Waiter`'s `Drop`, which keep the claim on `false`)
-    // therefore only learn "denied for every member", never "all dead".
-    match rc {
-        None => true,
-        Some(rc) => rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH),
+    .unwrap_or(GroupKill::NotOurs);
+    // Logged outside the lock: a slow subscriber must not stall every other
+    // claim, release and cancel.
+    if reaped_elsewhere {
+        tracing::warn!(
+            pid = owned.pid(),
+            "shell: child was reaped by something other than its waiter; not signalling its group"
+        );
     }
+    outcome
+}
+
+/// Whether the kernel says `pid` is no longer our child (`ECHILD`), so its
+/// number may have been recycled and must not be signalled.
+///
+/// Only `ECHILD` counts. A child that runs, or that exited and is not reaped,
+/// still holds the number. Any other failure proves nothing either way, and
+/// the claim stands: refusing there would leave a child whose state cannot be
+/// read running forever (#3007). Members left in the group of a leader reaped
+/// elsewhere are spared on purpose: they cannot be told from a stranger's.
+///
+/// This is a backstop, not proof of identity: `waitid` answers "is this number
+/// a child of ours", not "is it the child we claimed". Called with the
+/// ownership table locked, so no reap of ours can interleave, but two cases
+/// stay open once something else reaps our children: a foreign reap landing
+/// between this query and the signal, and a number recycled into another child
+/// of this same process that has not claimed it.
+#[cfg(unix)]
+fn leader_reaped_elsewhere(pid: u32) -> bool {
+    matches!(super::reap::has_exited(pid), Err(e) if e.raw_os_error() == Some(libc::ECHILD))
 }
 
 /// Windows: a tree kill, which reaches children but — unlike a Job Object —
@@ -340,6 +383,13 @@ impl TermSize {
     }
 }
 
+/// Whether tokio may kill a child whose `Child` is dropped. Not on Unix: it
+/// does `kill(pid)` with no ownership check, so it would undo the refusal in
+/// [`signal_group`] (#3021). `Waiter::drop` kills the whole group there. On
+/// Windows `Waiter::drop` sends nothing, and tokio's kill goes through the
+/// process handle, which cannot name a stranger.
+const TOKIO_KILLS_ON_DROP: bool = cfg!(not(unix));
+
 /// Start `cmd` under the user's shell, as its own process group.
 ///
 /// `size`, when known, is exported as `COLUMNS`/`LINES`. A `COLUMNS=120 cmd`
@@ -350,7 +400,8 @@ impl TermSize {
 /// the child moves into a task: the quit path signals the group directly and
 /// cannot wait for an async hop (§3.5). The child and its claim come back as
 /// one [`Waiter`], so there is no moment where a caller holds one without the
-/// other: dropping it, polled or not, releases the claim (#2877).
+/// other: dropping it, polled or not, releases the claim (#2877), unless its
+/// group could not be killed (see [`super::reap`]).
 pub async fn spawn(cmd: &str, size: Option<TermSize>) -> std::io::Result<Waiter> {
     use tokio::process::Command;
     #[cfg(unix)]
@@ -370,7 +421,7 @@ pub async fn spawn(cmd: &str, size: Option<TermSize>) -> std::io::Result<Waiter>
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
+        .kill_on_drop(TOKIO_KILLS_ON_DROP);
     if let Some(size) = size {
         command.envs(size.env());
     }
@@ -429,7 +480,7 @@ pub async fn spawn_argv(
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
+        .kill_on_drop(TOKIO_KILLS_ON_DROP);
     #[cfg(unix)]
     command.process_group(0);
     let mut child = command.spawn()?;
@@ -509,7 +560,7 @@ pub(super) fn end_of_wait(waited: std::io::Result<std::process::ExitStatus>) -> 
     match waited {
         Ok(status) => end_of(status),
         Err(e) => match super::unconfirmed::unconfirmed_kill(&e) {
-            Some(killed) => ShellEnd::Unconfirmed { killed },
+            Some(kill) => ShellEnd::Unconfirmed { kill },
             None => ShellEnd::Signaled(None),
         },
     }

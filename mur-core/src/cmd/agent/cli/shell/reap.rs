@@ -40,13 +40,13 @@
 //!     There is no other reap path in this module.
 //! - **A dropped `Waiter`** (abort, runtime shutdown, a task dropped before
 //!   its first poll) first `SIGKILL`s the child's whole group while the
-//!   claim still guards it (`kill_on_drop` reaches only the leader, and no
-//!   one else can signal the group once the claim is gone), then releases
-//!   the claim, then drops the `Child`. A child still not reaped keeps its
-//!   number, so the signal cannot reach a stranger. If that kill is denied
-//!   (e.g. a setuid `sudo …` leader in the group) — on abort, a cancelled
-//!   job, or shutdown alike — the claim is **kept**, the child's pipes are
-//!   closed, and the `Child` is handed to a detached [`Waiter::linger`] that
+//!   claim still guards it (no one else can signal the group once the claim
+//!   is gone), then releases the claim, then drops the `Child`. A child still
+//!   not reaped keeps its number, so the signal cannot reach a stranger.
+//!   tokio's `kill_on_drop` is off on Unix, so this is the only kill. If that
+//!   kill is denied (e.g. a setuid `sudo …` leader in the group) — on abort,
+//!   a cancelled job, or shutdown alike — the claim is **kept**, the child's
+//!   pipes are closed, and the `Child` is handed to a detached [`Waiter::linger`] that
 //!   reaps it once it exits (or kills it once a kill lands) and only then
 //!   releases the claim. Only when no runtime can take that task (no runtime
 //!   on this thread, or a shutdown that drops the task at once — the
@@ -60,12 +60,13 @@
 //! [`super::refuse_child`]) takes it by value, so a `Child` and its claim are
 //! never held apart. A caller's task, `run`'s own future, or the waiter task,
 //! dropped before its first poll drops the `Waiter` it captured, and `Drop`
-//! releases the claim. The one assumption is that the `Waiter` is the child's
-//! only reaper (nothing calls `waitpid(-1)` or sets `SIGCHLD` to ignore);
-//! `ECHILD` is the backstop when that does not hold.
+//! settles the claim as described above. The one assumption is that the
+//! `Waiter` is the child's only reaper (nothing calls `waitpid(-1)` or sets
+//! `SIGCHLD` to ignore); `ECHILD` is the backstop when that does not hold, both here and in
+//! `signal_group`, which asks the kernel before every signal (#3021).
 //!
 //! The observation is async: it wakes on `SIGCHLD` rather than parking a
-//! blocking thread on `waitid`, so a dropped waiter leaves nothing behind.
+//! blocking thread on `waitid`, so a dropped waiter leaves no thread behind.
 //!
 //! On Windows the order is reap-then-release, and nothing here guarantees the
 //! number is still held at the release: tokio replaces its inner child with
@@ -79,21 +80,26 @@ use std::time::Duration;
 
 use super::owned::{self, OwnedPid};
 #[cfg(unix)]
-use super::unconfirmed::UnconfirmedExit;
+use super::unconfirmed::{GroupKill, UnconfirmedExit};
 
 /// A spawned child together with the claim on its pid.
 ///
 /// Built by [`super::spawn`] / [`super::spawn_argv`] and consumed by
 /// `run` or [`super::refuse_child`]. Move the whole value into the
 /// task that drives it: dropping it, whether or not anything ever polled,
-/// releases the claim first and only then drops the `Child`.
+/// kills the group, then releases the claim, and only then drops the `Child`
+/// (a denied kill keeps both; see the module docs).
 pub struct Waiter {
     claim: OwnedPid,
     released: bool,
     /// Already given to a detached [`Waiter::linger`]. A `Drop` of this
     /// waiter must not hand it off again: during shutdown the new task would
     /// be dropped at once and loop back here.
+    #[cfg(unix)]
     handed_off: bool,
+    /// Test seam: hand-offs made by `Drop`, shared with the heir.
+    #[cfg(all(test, unix))]
+    hand_offs: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     /// Test seam: runs after the release, immediately before `child` drops.
     #[cfg(all(test, unix))]
     _before_child_drop: DropHook,
@@ -131,7 +137,10 @@ impl Waiter {
         Self {
             claim,
             released: false,
+            #[cfg(unix)]
             handed_off: false,
+            #[cfg(all(test, unix))]
+            hand_offs: Default::default(),
             #[cfg(all(test, unix))]
             _before_child_drop: DropHook::default(),
             #[cfg(all(test, unix))]
@@ -256,7 +265,7 @@ impl Waiter {
         T: FnMut(&mut tokio::process::Child) -> std::io::Result<Option<ExitStatus>>
             + Send
             + 'static,
-        K: FnMut(OwnedPid) -> bool + Send + 'static,
+        K: FnMut(OwnedPid) -> GroupKill + Send + 'static,
     {
         let observed = match self.child.id() {
             Some(pid) => observe_exit(pid, &mut observe, backoff).await,
@@ -306,7 +315,8 @@ impl Waiter {
     /// If the kill itself fails (`killpg` denied for every member), the claim
     /// is **kept** — the group may still be running — and the error says so.
     /// `released` stays `false`, and the caller hands the `Waiter` to
-    /// [`Waiter::linger`].
+    /// [`Waiter::linger`]. If the number turns out not to be ours any more, no
+    /// kill is sent, the claim goes, and the error says that (#3021).
     ///
     /// `try_wait` and `kill` are injectable so a test can make them fail.
     #[cfg(unix)]
@@ -314,7 +324,7 @@ impl Waiter {
         &mut self,
         backoff: Backoff,
         mut try_wait: impl FnMut(&mut tokio::process::Child) -> std::io::Result<Option<ExitStatus>>,
-        kill: impl FnOnce(OwnedPid) -> bool,
+        kill: impl FnOnce(OwnedPid) -> GroupKill,
     ) -> std::io::Result<ExitStatus> {
         let pace = backoff.pace;
         tracing::warn!(
@@ -367,37 +377,32 @@ impl Waiter {
     }
 
     /// The end of [`Waiter::reap_unconfirmed`]'s retries: kill the group under
-    /// the still-held claim, release it only if the kill went through, and
-    /// say why the wait failed and whether the kill went through.
+    /// the still-held claim, release it unless the kill was denied, and say
+    /// why the wait failed and what became of the kill.
     #[cfg(unix)]
     fn give_up_unconfirmed(
         &mut self,
         failures: usize,
         last: std::io::Error,
-        kill: impl FnOnce(OwnedPid) -> bool,
+        kill: impl FnOnce(OwnedPid) -> GroupKill,
     ) -> std::io::Error {
         let pid = self.claim.pid();
-        let killed = kill(self.claim);
-        if killed {
-            tracing::warn!(
-                pid,
-                failures,
-                error = %last,
-                "shell: try_wait keeps failing; the group was killed or already gone, gave up the wait"
-            );
+        let kill = kill(self.claim);
+        tracing::warn!(
+            pid,
+            failures,
+            error = %last,
+            claim_kept = !kill.settled(),
+            "shell: try_wait keeps failing; gave up the wait: {}",
+            kill.describe()
+        );
+        if kill.settled() {
             // After the kill, never before: the claim is what kept the number ours.
             self.release();
-        } else {
-            tracing::warn!(
-                pid,
-                failures,
-                error = %last,
-                "shell: try_wait keeps failing and the group could not be killed; keeping the claim"
-            );
         }
         std::io::Error::other(UnconfirmedExit {
             failures,
-            killed,
+            kill,
             last,
         })
     }
@@ -405,8 +410,8 @@ impl Waiter {
     /// After [`Waiter::reap_unconfirmed`] gave up without a kill: keep trying,
     /// on a slow pace, until the reap is confirmed (`Ok(Some)` or `ECHILD`,
     /// the claim leaving the table under the lock as before) or the group is
-    /// killed under the still-held claim — then release. No path here
-    /// releases the claim on anything less (#3007).
+    /// killed under the still-held claim, or the number is found not to be
+    /// ours — then release. No path here releases on anything less (#3007).
     ///
     /// Runs detached; a runtime shutdown that drops it hands over to `Drop`,
     /// which tries the group kill once more and releases only if it lands —
@@ -421,7 +426,7 @@ impl Waiter {
         mut self,
         pace: Pace,
         mut try_wait: impl FnMut(&mut tokio::process::Child) -> std::io::Result<Option<ExitStatus>>,
-        mut kill: impl FnMut(OwnedPid) -> bool,
+        mut kill: impl FnMut(OwnedPid) -> GroupKill,
     ) {
         let claim = self.claim;
         let mut pause = pace.initial;
@@ -439,10 +444,12 @@ impl Waiter {
                 }
                 // Not reaped: the claim is still ours, so a kill is safe.
                 Reap::Running | Reap::Unconfirmed(_) => {
-                    if kill(claim) {
+                    let outcome = kill(claim);
+                    if outcome.settled() {
                         tracing::info!(
                             pid = claim.pid(),
-                            "shell: lingering group killed; claim released"
+                            "shell: lingering claim released: {}",
+                            outcome.describe()
                         );
                         self.release();
                         return;
@@ -470,8 +477,8 @@ impl Waiter {
 
 /// The real group kill, `SIGKILL` under the claim.
 #[cfg(unix)]
-fn kill_group(claim: OwnedPid) -> bool {
-    super::run::signal_group(claim, super::run::SIGKILL_NUM)
+fn kill_group(claim: OwnedPid) -> GroupKill {
+    super::run::try_signal_group(claim, super::run::SIGKILL_NUM)
 }
 
 /// `ECHILD`: the child is no longer ours to wait for.
@@ -492,8 +499,8 @@ enum Reap {
 }
 
 impl Waiter {
-    /// `Drop`'s group kill under the still-held claim. `true` when the group
-    /// is dead or gone.
+    /// `Drop`'s group kill under the still-held claim. `true` when no
+    /// retry is needed, in `signal_group`'s sense.
     #[cfg(unix)]
     fn kill_group_on_drop(&self) -> bool {
         #[cfg(test)]
@@ -504,7 +511,7 @@ impl Waiter {
         if self.deny_drop_kill {
             return false;
         }
-        kill_group(self.claim)
+        kill_group(self.claim).settled()
     }
 
     /// `Drop`'s denied kill: give the `Child` and its still-held claim to a
@@ -532,11 +539,14 @@ impl Waiter {
         #[cfg(test)]
         {
             heir.deny_drop_kill = deny;
+            heir.hand_offs = std::sync::Arc::clone(&self.hand_offs);
+            heir.hand_offs
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
         let kill = move |c: OwnedPid| {
             #[cfg(test)]
             if deny {
-                return false;
+                return GroupKill::Denied;
             }
             kill_group(c)
         };
@@ -552,12 +562,18 @@ impl Waiter {
 impl Drop for Waiter {
     fn drop(&mut self) {
         // A child dropped before its exit was handled (abort, shutdown, a
-        // task never polled, a lingering waiter) is only killed by tokio's
-        // `kill_on_drop`, and that reaches the leader alone. Once the claim
-        // is gone `ShellState`'s backstop can no longer reach the group
-        // either, so kill it here, while the claim is still live. `id()` is
-        // `None` once tokio reaped the child, and a reaped number is never
-        // signalled.
+        // task never polled, a lingering waiter) is killed by nothing else:
+        // `kill_on_drop` is off on Unix, and once the claim is gone
+        // `ShellState`'s backstop can no longer reach the group. So kill it
+        // here, while the claim is live.
+        //
+        // `id()` is `None` once tokio reaped the child, and a reaped number
+        // is never signalled. `Some` does not prove the number is still ours
+        // (#3021): something else may have reaped it. That is decided in
+        // `signal_group`, which asks the kernel under the ownership lock and
+        // refuses on `ECHILD`. Decided there, not with an "unconfirmed" flag
+        // here, because no flag is set until a failing `try_wait` notices,
+        // and because `/kill`, cancel and quit need the same answer.
         #[cfg(unix)]
         if !self.released && self.child.id().is_some() && !self.kill_group_on_drop() {
             // Denied: the group may live on, so the claim stays. Nobody reads
@@ -580,7 +596,7 @@ impl Drop for Waiter {
             );
             return;
         }
-        // Before the `Child` drops: tokio may kill and reap it then.
+        // Before the `Child` drops: tokio may reap it then (Windows: kill it).
         self.release();
         #[cfg(all(test, unix))]
         drop(std::mem::take(&mut self._before_child_drop));
@@ -759,3 +775,7 @@ pub(super) fn has_exited(pid: u32) -> std::io::Result<bool> {
 #[cfg(all(test, unix))]
 #[path = "reap_tests.rs"]
 mod tests;
+
+#[cfg(all(test, unix))]
+#[path = "reap_ownership_tests.rs"]
+mod ownership_tests;

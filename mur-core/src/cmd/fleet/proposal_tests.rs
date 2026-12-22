@@ -659,19 +659,36 @@ fn a_proposal_with_an_old_id_is_reported_and_can_be_declined() {
     let home = tmp.path();
     let old = "0123456789ab";
     let path = proposal_dir(home, "coder").join(format!("{old}.yaml"));
-    std::fs::copy(
-        std::fs::read_dir(proposal_dir(home, "coder"))
-            .unwrap()
-            .flatten()
-            .next()
-            .unwrap()
-            .path(),
-        &path,
-    )
-    .unwrap();
+    let original = std::fs::read_dir(proposal_dir(home, "coder"))
+        .unwrap()
+        .flatten()
+        .next()
+        .unwrap()
+        .path();
+    // The reason is the agent's text: it is shown, and shown inert.
+    let body = std::fs::read_to_string(original).unwrap();
+    let body = body.replace("reason: step s should say two", "reason: \"sneaky \\e[2J\"");
+    assert!(body.contains("sneaky"), "fixture carries a reason: {body}");
+    std::fs::write(&path, body).unwrap();
+    let legacy = find_legacy(home, None);
+    assert_eq!(legacy.len(), 1, "{legacy:?}");
     assert_eq!(
-        find_legacy(home, None),
-        vec![("coder".to_string(), old.to_string())]
+        (legacy[0].agent.as_str(), legacy[0].id.as_str()),
+        ("coder", old)
+    );
+    assert_eq!(
+        legacy[0].fleet.as_deref(),
+        Some("council"),
+        "shows what it proposed"
+    );
+    assert_eq!(legacy[0].reason.as_deref(), Some("sneaky \u{1b}[2J"));
+    let shown = legacy_entry(&legacy[0]);
+    assert!(!shown.contains('\u{1b}'), "{shown:?}");
+    assert!(shown.contains("sneaky \\u{1b}[2J"), "{shown:?}");
+    assert!(shown.contains("fleet 'council'"), "{shown:?}");
+    assert!(
+        shown.contains(&format!("mur fleet proposal decline coder {old}")),
+        "{shown:?}"
     );
     for err in [
         cmd_show(home, "coder", old).unwrap_err(),
@@ -685,4 +702,66 @@ fn a_proposal_with_an_old_id_is_reported_and_can_be_declined() {
     assert!(!path.exists());
     assert!(find_legacy(home, None).is_empty());
     assert_eq!(on_disk(home), CURRENT);
+}
+
+/// Review of PR #3039: an old-id name that is not a regular file is not a
+/// proposal — decline would refuse it — so list must not offer it either.
+#[cfg(unix)]
+#[test]
+fn an_old_id_link_or_fifo_is_not_listed() {
+    let (tmp, _) = setup(CURRENT, PROPOSED);
+    let home = tmp.path();
+    let dir = proposal_dir(home, "coder");
+    // The link leads to a proposal that would list fine if it were followed.
+    let real = std::fs::read_dir(&dir).unwrap().flatten().next().unwrap();
+    let target = home.join("elsewhere.yaml");
+    std::fs::copy(real.path(), &target).unwrap();
+    std::os::unix::fs::symlink(&target, dir.join("0123456789ab.yaml")).unwrap();
+    let fifo = std::process::Command::new("mkfifo")
+        .arg(dir.join("0123456789ac.yaml"))
+        .status()
+        .unwrap();
+    assert!(fifo.success());
+    assert!(
+        find_legacy(home, None).is_empty(),
+        "{:?}",
+        find_legacy(home, None)
+    );
+}
+
+/// Review of PR #3039: the hand-kept list of invisible characters missed the
+/// tag block (hidden-ASCII smuggling), U+180E, the soft hyphen and the
+/// combining grapheme joiner. Review of PR #3042: the format category alone
+/// still missed variation selectors (`Mn`) and Hangul fillers (`Lo`).
+#[test]
+fn every_invisible_format_character_is_escaped() {
+    for c in [
+        '\u{E0041}',
+        '\u{E007F}',
+        '\u{180E}',
+        '\u{00AD}',
+        '\u{034F}',
+        '\u{FE0F}',
+        '\u{E0100}',
+        '\u{180B}',
+        '\u{115F}',
+        '\u{3164}',
+        '\u{FFA0}',
+        '\u{2028}',
+        '\u{200B}',
+        '\u{202E}',
+        '\u{061C}',
+        '\u{FEFF}',
+        '\u{1B}',
+        '\r',
+    ] {
+        let out = terminal_safe(&format!("a{c}b"));
+        assert!(!out.contains(c), "{:?} passed through: {out:?}", c);
+        assert!(out.contains("\\u{"), "{out:?}");
+    }
+    assert_eq!(
+        terminal_safe("x\n\ty é 中"),
+        "x\n\ty é 中",
+        "plain text is untouched"
+    );
 }

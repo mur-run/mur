@@ -20,8 +20,9 @@
 //! The partition helpers are platform-neutral so they are tested everywhere;
 //! only the call sites are Linux-gated.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
+use super::symlink_walk::resolve_through_ancestor;
 use super::{SELF_PROTECTED_AGENT_FILES, SandboxPolicy};
 
 /// `true` when either path contains the other (component-wise).
@@ -104,6 +105,55 @@ pub(crate) fn record_deny_drops(
             ),
         });
     }
+}
+
+/// What a PTY is made of on Linux: the allocator and the slave directory.
+const PTY_DEVICE_PATHS: [&str; 2] = ["/dev/ptmx", "/dev/pts"];
+
+/// The first deny that touches a PTY device. The broker hands terminals over
+/// as open fds, which no Landlock rule sees, so on Linux such a deny can only
+/// be honoured by withholding the grant whole: same either-direction overlap
+/// rule as [`partition_against_denies`]. macOS denies the path in SBPL.
+pub(crate) fn pty_denied_by(denies: &[PathBuf]) -> Option<&PathBuf> {
+    let hits = |d: &Path| {
+        PTY_DEVICE_PATHS
+            .iter()
+            .any(|dev| overlaps(Path::new(dev), d))
+    };
+    denies.iter().find(|d| {
+        // Slaves come and go, so a deny may name one that does not exist yet,
+        // through an alias `canonicalize` cannot finish resolving.
+        hits(d)
+            || match resolve_through_ancestor(d) {
+                Some(real) => hits(&real),
+                // A `..` that cannot be resolved could end anywhere: withhold.
+                None => {
+                    d.components().any(|c| c == Component::ParentDir)
+                        && std::fs::canonicalize(d).is_err()
+                }
+            }
+    })
+}
+
+/// `processes.pty` as this backend can honour it, recording a withheld grant.
+pub(crate) fn effective_pty(
+    granted: bool,
+    denies: &[PathBuf],
+    out: &mut Vec<mur_common::agent::DroppedGrant>,
+) -> bool {
+    let Some(deny) = pty_denied_by(denies).filter(|_| granted) else {
+        return granted;
+    };
+    tracing::warn!(
+        deny = %deny.display(),
+        "fs_deny covers a PTY device, so processes.pty is withheld"
+    );
+    out.push(mur_common::agent::DroppedGrant {
+        path: deny.display().to_string(),
+        verb: mur_common::agent::DroppedGrant::PTY_VERB.into(),
+        reason: "fs_deny covers a PTY device, which overrides processes.pty".into(),
+    });
+    false
 }
 
 impl SandboxPolicy {

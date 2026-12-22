@@ -4,6 +4,8 @@ pub mod launch_chain;
 pub mod policy;
 pub mod ppid_oracle;
 pub mod protected;
+#[cfg(unix)]
+pub mod pty_broker;
 pub mod reqwest_guard;
 pub mod sealed_exec;
 pub mod search_dirs;
@@ -93,6 +95,13 @@ pub fn apply(
         loopback_ports,
         extra_write_paths,
     );
+    apply_built(&policy, agent_home)
+}
+
+/// Install a policy [`build_policy`] already produced. For a caller that acts
+/// on the policy before the seal: rebuilding re-reads the filesystem and could
+/// install a different one.
+pub fn apply_built(policy: &SandboxPolicy, agent_home: &Path) -> anyhow::Result<SandboxStatus> {
     // E2 (#1875): judged on the finished policy, before anything is installed.
     // Same `<mur_home>` derivation as the `channels` grant in `policy/build.rs`.
     let mur_home = agent_home
@@ -100,15 +109,15 @@ pub fn apply(
         .and_then(Path::parent)
         .map(Path::to_path_buf)
         .unwrap_or_else(mur_common::home::mur_home);
-    protected::check_protected_writes(&policy, &mur_home)?;
+    protected::check_protected_writes(policy, &mur_home)?;
     policy.check_no_delete_enforceable()?;
     let dropped = policy.dropped.clone();
-    let mut status = apply_policy(&policy)?;
+    let mut status = apply_policy(policy)?;
     status.dropped = dropped;
     // Build-lane routing asks this, never a rebuild (#2783). Only an
     // enforcing seal restricts anything.
     if status.enforcing {
-        sealed_exec::record(&policy);
+        sealed_exec::record(policy);
     }
     // Store for attestation. OnceLock: if called twice, second call is ignored.
     let _ = SANDBOX_STATUS.set(status.clone());

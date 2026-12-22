@@ -1,0 +1,15 @@
+[package]
+name = "mur-pty"
+version.workspace = true
+edition.workspace = true
+# Internal to the workspace: consumed only via path deps, never from crates.io.
+publish = false
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+# socketpair / sendmsg / recvmsg with SCM_RIGHTS, posix_openpt, openpty.
+libc = "0.2"

@@ -3,6 +3,7 @@
 
 use anyhow::{Context as _, Result};
 use mur_common::LockFile;
+use mur_common::agent::DroppedGrant;
 use std::path::PathBuf;
 
 use super::{resolve_mur_home, stale};
@@ -91,20 +92,24 @@ pub fn missing_authoring_grants(
         .collect()
 }
 
-/// Doctor row for `processes.pty` (spec 2026-12-06 D5). Only macOS scopes
-/// the grant in the kernel. Linux names it inert until the PTY broker ships,
-/// and platforms with no sandbox at all (FreeBSD) say so, so a bare "on" is
-/// never misread as an enforced boundary.
-pub fn pty_line(granted: bool) -> Option<&'static str> {
+/// Doctor row for `processes.pty` (spec 2026-12-06 D5, D2L). `broker` is
+/// the running agent's recorded broker state (`SandboxRecord::pty_broker`):
+/// only `Some(false)` is a finding, so a lock from before the field existed
+/// reads as plain "on". Platforms with no sandbox at all (FreeBSD) say so,
+/// so a bare "on" is never misread as an enforced boundary. `withheld` = the
+/// seal dropped the grant because `fs_deny` covers a PTY device.
+pub fn pty_line(granted: bool, broker: Option<bool>, withheld: bool) -> Option<&'static str> {
     if !granted {
         return None;
     }
-    Some(if cfg!(target_os = "macos") {
-        "pty: on"
-    } else if cfg!(target_os = "linux") {
-        "pty: on (Linux broker not available yet)"
-    } else {
+    Some(if !cfg!(any(target_os = "macos", target_os = "linux")) {
         "pty: on (no sandbox on this platform: nothing is enforced)"
+    } else if withheld {
+        "pty: off (granted, but fs_deny covers the PTY devices)"
+    } else if broker == Some(false) {
+        "pty: on (broker down)"
+    } else {
+        "pty: on"
     })
 }
 
@@ -163,6 +168,9 @@ pub fn cmd_doctor(json: bool, fix: bool) -> Result<()> {
     let mut rows: Vec<AgentRow> = Vec::new();
     // Running PID per agent, for matching `mcp_status.json` to this boot.
     let mut pids: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+    // Recorded PTY broker state per running agent (spec 2026-12-06 D2L).
+    let mut brokers: std::collections::HashMap<String, Option<(Option<bool>, bool)>> =
+        std::collections::HashMap::new();
     let warn_size_mb = mur_common::config::Config::load_or_default(&mur_home.join("config.yaml"))
         .scratch
         .warn_size_mb;
@@ -195,6 +203,13 @@ pub fn cmd_doctor(json: bool, fix: bool) -> Result<()> {
             // resolves to, not the runtime next to `mur`. Memoized in `stale`.
             let disk_sha = stale::on_disk_sha_for(&agent_name);
             pids.insert(agent_name.clone(), lock.pid);
+            brokers.insert(
+                agent_name.clone(),
+                lock.sandbox.as_ref().map(|s| {
+                    let withheld = s.dropped.iter().any(|d| d.verb == DroppedGrant::PTY_VERB);
+                    (s.pty_broker, withheld)
+                }),
+            );
             rows.push(build_row(&agent_name, &lock, &disk_sha, drift));
         }
     }
@@ -211,9 +226,10 @@ pub fn cmd_doctor(json: bool, fix: bool) -> Result<()> {
     };
 
     let pty = |name: &str| -> Option<&'static str> {
+        let (broker, withheld) = brokers.get(name).copied().flatten().unwrap_or_default();
         super::load_profile_for_edit(name)
             .ok()
-            .and_then(|(_p, prof)| pty_line(prof.entitlements.processes.pty))
+            .and_then(|(_p, prof)| pty_line(prof.entitlements.processes.pty, broker, withheld))
     };
 
     // Grants the launch chain neutralised: profile says granted, sandbox says
@@ -287,6 +303,12 @@ pub fn cmd_doctor(json: bool, fix: bool) -> Result<()> {
                         }))
                         .collect::<Vec<_>>(),
                     "pty": pty(&r.name).is_some(),
+                    // Granted, but the seal withheld it over an `fs_deny`.
+                    "pty_withheld": brokers
+                        .get(&r.name)
+                        .copied()
+                        .flatten()
+                        .is_some_and(|(_, withheld)| withheld),
                 })
             })
             .collect();
@@ -642,11 +664,22 @@ mod tests {
 
     #[test]
     fn pty_line_only_when_granted() {
-        assert_eq!(pty_line(false), None);
-        let on = pty_line(true).unwrap();
-        assert!(on.starts_with("pty: on"));
-        assert_eq!(on.contains("Linux broker"), cfg!(target_os = "linux"));
-        assert_eq!(on == "pty: on", cfg!(target_os = "macos"));
+        assert_eq!(pty_line(false, None, false), None);
+        assert_eq!(pty_line(false, Some(false), true), None);
+        let sandboxed = cfg!(any(target_os = "macos", target_os = "linux"));
+        assert_eq!(pty_line(true, None, false) == Some("pty: on"), sandboxed);
+        assert_eq!(
+            pty_line(true, Some(true), false) == Some("pty: on"),
+            sandboxed
+        );
+        assert_eq!(
+            pty_line(true, Some(false), false) == Some("pty: on (broker down)"),
+            sandboxed
+        );
+        assert_eq!(
+            pty_line(true, None, true).is_some_and(|l| l.starts_with("pty: off")),
+            sandboxed
+        );
     }
 
     #[test]
