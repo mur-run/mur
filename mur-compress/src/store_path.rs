@@ -60,7 +60,14 @@ pub const RETRIEVABLE_NO: &str = "0";
 /// [`RETRIEVABLE_HEADER`] value it carried. Only an explicit
 /// [`RETRIEVABLE_NO`] refuses: an absent or unknown value keeps today's
 /// behaviour for callers that predate the header (Claude Code's hook, an
-/// older runtime). A wrong answer only costs compression, never exposure.
+/// older runtime).
+///
+/// The two wrong answers are not alike. A false [`RETRIEVABLE_NO`] only
+/// costs compression: the output is forwarded in full. A false
+/// [`RETRIEVABLE_YES`] (or an absent header from an agent that cannot
+/// retrieve) strands the output behind a hash the reader cannot open — the
+/// #2951 bug — so a sender in doubt must send [`RETRIEVABLE_NO`]. Neither
+/// exposes the output to anyone else: the store stays the agent's own.
 pub fn may_offload(retrievable: Option<&str>) -> bool {
     retrievable.map(str::trim) != Some(RETRIEVABLE_NO)
 }

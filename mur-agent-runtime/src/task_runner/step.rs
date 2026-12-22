@@ -55,6 +55,7 @@ impl TaskRunner {
             effort: self.effort(),
             intent,
             task_id: Some(task_id.to_string()),
+            retrievable: self.turn_retrievable(task_id),
             ..Default::default()
         };
         let start = std::time::Instant::now();
@@ -513,6 +514,7 @@ impl TaskRunner {
             // direction. Pinned low regardless of the profile.
             effort: Some(mur_common::llm::Effort::Low),
             tools: vec![], // tools disabled: force a textual summary
+            retrievable: self.turn_retrievable(task_id),
             ..Default::default()
         };
         let text = match client.generate(req).await {

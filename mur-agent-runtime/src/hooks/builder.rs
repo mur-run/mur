@@ -44,11 +44,26 @@ fn retrieval_routes<B>(
     (mcp || bash.is_some()).then_some(RetrieveRoutes { mcp, bash })
 }
 
-/// Whether `profile` can open an offloaded output at all — the same decision
-/// that gates [`super::compress::CompressHook`], exported so the model
-/// gateway's `x-mur-retrievable` header (#2951) never disagrees with it.
-pub(crate) fn can_retrieve(profile: &AgentProfile, agent_home: &Path) -> bool {
-    retrieval_routes(profile, || MurCliRoute::for_agent(profile, agent_home)).is_some()
+/// The agent's retrieval routes, with "no route at all" as an empty value
+/// rather than `None` — the runtime needs the answer for every agent, not
+/// only for the ones `CompressHook` is wired for. Probes the bash route
+/// ([`MurCliRoute::for_agent`]), so build it once at startup.
+pub(crate) fn retrieve_routes(profile: &AgentProfile, agent_home: &Path) -> RetrieveRoutes {
+    retrieval_routes(profile, || MurCliRoute::for_agent(profile, agent_home)).unwrap_or(
+        RetrieveRoutes {
+            mcp: false,
+            bash: None,
+        },
+    )
+}
+
+/// Whether `profile` can open an offload from any cwd: only the MCP route
+/// qualifies, because the bash route depends on the turn's cwd and PATH. The
+/// model gateway's per-client `x-mur-retrievable` default (#2951) uses this;
+/// the runner overrides it per turn with [`RetrieveRoutes::reachable_from`].
+/// Never probes the sandbox.
+pub(crate) fn retrievable_from_anywhere(profile: &AgentProfile) -> bool {
+    retrieval_routes::<()>(profile, || None).is_some()
 }
 
 /// The ways an agent can open an offloaded output. `bash` still depends on
@@ -57,6 +72,23 @@ pub(crate) fn can_retrieve(profile: &AgentProfile, agent_home: &Path) -> bool {
 pub struct RetrieveRoutes<B = MurCliRoute> {
     pub mcp: bool,
     pub bash: Option<B>,
+}
+
+impl RetrieveRoutes {
+    /// Can the model open an offload from a turn running in `cwd` with
+    /// `bash_path`? An MCP route always can. The bash route resolves `mur`
+    /// against that cwd (relative PATH components) on that PATH; with either
+    /// unknown it is not trusted. The one decision behind both
+    /// `CompressHook` and the gateway's `x-mur-retrievable` header, so they
+    /// cannot disagree.
+    pub fn reachable_from(&self, cwd: Option<&Path>, bash_path: Option<&str>) -> bool {
+        self.mcp
+            || self
+                .bash
+                .as_ref()
+                .zip(cwd.zip(bash_path))
+                .is_some_and(|(bash, (cwd, path))| bash.runs_from(cwd, std::ffi::OsStr::new(path)))
+    }
 }
 
 /// Whether `command` names MUR's own MCP server binary. A profile may spell it

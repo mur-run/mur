@@ -557,7 +557,10 @@ pub async fn build_provider_runner(
     // calls come back through the same gate. A ref that does not build is
     // logged and left off — off means the static tier, the pre-B behaviour.
     let intent = super::intent_boot::intent_checker(profile, &mur_home, llm_telemetry.clone());
+    // #2951: probed once here; each request then asks it for its turn.
+    let retrieve_routes = crate::hooks::builder::retrieve_routes(&profile.inner, agent_home);
     let build_base = |base: TaskRunner| {
+        let base = base.with_retrieve_routes(retrieve_routes.clone());
         let base = match &intent {
             Some(c) => base.with_intent_checker(c.clone()),
             None => base,

@@ -110,6 +110,7 @@ mod tests {
             pin_model_ref: None,
             task_id: None,
             effort: None,
+            retrievable: None,
         }
     }
 

@@ -69,6 +69,17 @@ impl OllamaClient {
             http,
         }
     }
+
+    /// POST to `url`, carrying this turn's `x-mur-retrievable` when the
+    /// endpoint is the local gateway (#2951).
+    fn tagged_post(
+        &self,
+        url: &str,
+        retrievable: Option<bool>,
+    ) -> Result<reqwest::RequestBuilder, LlmError> {
+        let rb = self.http.post(url).map_err(LlmError::Http)?;
+        Ok(super::retrievable::tag(rb, &self.base_url, retrievable))
+    }
 }
 
 /// The value for Ollama's top-level `think` field, or `None` to omit it.
@@ -124,9 +135,7 @@ impl LlmClient for OllamaClient {
             body["options"]["num_predict"] = json!(m);
         }
         let resp = self
-            .http
-            .post(&url)
-            .map_err(LlmError::Http)?
+            .tagged_post(&url, req.retrievable)?
             .json(&body)
             .send()
             .await
@@ -186,9 +195,7 @@ impl LlmClient for OllamaClient {
             body["options"]["num_predict"] = json!(m);
         }
         let mut resp = self
-            .http
-            .post(&url)
-            .map_err(LlmError::Http)?
+            .tagged_post(&url, req.retrievable)?
             .json(&body)
             .send()
             .await
