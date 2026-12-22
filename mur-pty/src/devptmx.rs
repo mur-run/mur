@@ -17,9 +17,15 @@ const RELEASE_RETRY: Duration = Duration::from_millis(10);
 /// could keep the broker checking non-stop.
 const RECHECK_INTERVAL: Duration = Duration::from_millis(100);
 
-/// Most masters one check may hold at once. PTYs are shared with the whole
-/// host, so a check must never come close to using them up.
-const MAX_CHECK_OPENS: usize = 64;
+/// Most masters the first check of a set of pairs may hold at once. PTYs are
+/// shared with the whole host, so a check must not come close to using them up.
+const FIRST_CHECK_OPENS: usize = 64;
+
+/// Each recheck of the same pairs may hold twice as many, up to this. Without
+/// growing, a pair opened while the host was busy could stay out of reach for
+/// good once the numbers below it came free. An eighth of the kernel's default
+/// `pty.max` (4096).
+const MAX_CHECK_OPENS: usize = 512;
 
 /// `/dev/pts/N` existing proves a pair is live, but its absence does not prove
 /// it closed: devpts removes the node when the *master* closes, while the
@@ -30,22 +36,30 @@ const MAX_CHECK_OPENS: usize = 64;
 /// Known limits, both of which over-count and so never exceed the limit:
 /// - A number reused by another session stays counted until that session ends.
 /// - A number with [`MAX_CHECK_OPENS`] or more free ones below it stays
-///   counted until a later check can reach it.
+///   counted until the host uses enough of those, which may be never.
 #[derive(Debug, Default)]
 pub struct DevPtmx {
-    /// The pairs the last check could not release, and when it finished.
-    fruitless: Option<(Vec<u32>, Instant)>,
+    fruitless: Option<Fruitless>,
+}
+
+/// A check that released nothing.
+#[derive(Debug, Clone, PartialEq)]
+struct Fruitless {
+    pairs: Vec<u32>,
+    finished: Instant,
+    max_opens: usize,
 }
 
 impl DevPtmx {
-    /// How many times to check `doubtful` now. A slave closing is invisible
-    /// here, so unchanged pairs must still be rechecked, only less often.
-    fn attempts(&self, doubtful: &[u32], now: Instant) -> u32 {
+    /// How to check `doubtful` now: how many times, and holding how many
+    /// masters. `None` means not yet. A slave closing is invisible here, so
+    /// unchanged pairs must still be rechecked, only less often.
+    fn plan(&self, doubtful: &[u32], now: Instant) -> Option<(u32, usize)> {
         match &self.fruitless {
-            Some((pairs, at)) if pairs == doubtful => {
-                u32::from(now.saturating_duration_since(*at) >= RECHECK_INTERVAL)
-            }
-            _ => RELEASE_ATTEMPTS,
+            Some(last) if last.pairs == doubtful => (now.saturating_duration_since(last.finished)
+                >= RECHECK_INTERVAL)
+                .then(|| (1, (last.max_opens * 2).min(MAX_CHECK_OPENS))),
+            _ => Some((RELEASE_ATTEMPTS, FIRST_CHECK_OPENS)),
         }
     }
 }
@@ -64,22 +78,25 @@ impl Allocator for DevPtmx {
         if doubtful.is_empty() {
             return;
         }
-        let attempts = self.attempts(&doubtful, Instant::now());
-        if attempts == 0 {
+        let Some((attempts, max_opens)) = self.plan(&doubtful, Instant::now()) else {
             return;
-        }
+        };
         for attempt in 0..attempts {
             if attempt > 0 {
                 std::thread::sleep(RELEASE_RETRY);
             }
-            let released = pty::released_numbers(&doubtful, MAX_CHECK_OPENS);
+            let released = pty::released_numbers(&doubtful, max_opens);
             if !released.is_empty() {
                 handed_out.retain(|pts| pts_number(pts).is_none_or(|n| !released.contains(&n)));
                 self.fruitless = None;
                 return;
             }
         }
-        self.fruitless = Some((doubtful, Instant::now()));
+        self.fruitless = Some(Fruitless {
+            pairs: doubtful,
+            finished: Instant::now(),
+            max_opens,
+        });
     }
 }
 
@@ -92,16 +109,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn unchanged_pairs_are_rechecked_only_after_the_interval() {
+    fn unchanged_pairs_are_rechecked_later_and_further() {
         let at = Instant::now();
-        let alloc = DevPtmx {
-            fruitless: Some((vec![3, 4], at)),
+        let after = |max_opens| DevPtmx {
+            fruitless: Some(Fruitless {
+                pairs: vec![3, 4],
+                finished: at,
+                max_opens,
+            }),
         };
-        assert_eq!(alloc.attempts(&[3, 4], at), 0);
-        assert_eq!(alloc.attempts(&[3, 4], at + RECHECK_INTERVAL / 2), 0);
-        assert_eq!(alloc.attempts(&[3, 4], at + RECHECK_INTERVAL), 1);
-        assert_eq!(alloc.attempts(&[3, 4, 5], at), RELEASE_ATTEMPTS);
-        assert_eq!(DevPtmx::default().attempts(&[3], at), RELEASE_ATTEMPTS);
+        let first = Some((RELEASE_ATTEMPTS, FIRST_CHECK_OPENS));
+        let alloc = after(FIRST_CHECK_OPENS);
+        assert_eq!(alloc.plan(&[3, 4], at), None);
+        assert_eq!(alloc.plan(&[3, 4], at + RECHECK_INTERVAL / 2), None);
+        let due = at + RECHECK_INTERVAL;
+        assert_eq!(alloc.plan(&[3, 4], due), Some((1, FIRST_CHECK_OPENS * 2)));
+        assert_eq!(
+            after(MAX_CHECK_OPENS).plan(&[3, 4], due),
+            Some((1, MAX_CHECK_OPENS))
+        );
+        assert_eq!(alloc.plan(&[3, 4, 5], at), first);
+        assert_eq!(DevPtmx::default().plan(&[3], at), first);
     }
 
     /// A client holding slaves with their masters closed is refused every
@@ -113,12 +141,15 @@ mod tests {
         drop(master);
         let mut handed_out = vec![pts];
         alloc.forget_closed(&mut handed_out);
-        let first = alloc.fruitless.clone().expect("nothing was released").1;
-        while first.elapsed() < RECHECK_INTERVAL / 2 {
+        let first = alloc.fruitless.clone().expect("a held slave was released");
+        while first.finished.elapsed() < RECHECK_INTERVAL / 2 {
             alloc.forget_closed(&mut handed_out);
-            let last = alloc.fruitless.clone().unwrap().1;
             // A stalled machine may legitimately pass the interval.
-            assert!(last == first || first.elapsed() >= RECHECK_INTERVAL);
+            assert!(
+                alloc.fruitless.as_ref() == Some(&first)
+                    || first.finished.elapsed() >= RECHECK_INTERVAL
+            );
+            std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(handed_out.len(), 1, "forgot a pair whose slave is held");
         drop(slave);
@@ -126,18 +157,31 @@ mod tests {
 
     #[test]
     fn a_check_opens_no_more_than_its_cap() {
-        let pairs: Vec<_> = (0..8).map(|_| pty::open_ptmx(24, 80).unwrap()).collect();
-        let highest = pairs.iter().filter_map(|p| pts_number(&p.pts)).max();
-        let highest = highest.unwrap();
-        drop(pairs);
-        // Seven lower numbers are free, so one open cannot reach the highest.
-        assert!(pty::released_numbers(&[highest], 1).is_empty());
-        assert!(pty::released_numbers(&[highest], 0).is_empty());
-        // Retried: a parallel test may briefly own the freed number.
-        let reached = (0..100).any(|_| {
+        // Every number a small host hands out is asked about, so each open
+        // reports one: the count is the number of opens.
+        let all: Vec<u32> = (0..4096).collect();
+        assert_eq!(pty::released_numbers(&all, 0).len(), 0);
+        assert_eq!(pty::released_numbers(&all, 3).len(), 3);
+    }
+
+    /// The host was busy when the pair was opened and has calmed down since:
+    /// more free numbers lie below it than the first check may open.
+    #[test]
+    fn a_closed_pair_far_above_the_free_numbers_is_still_forgotten() {
+        let busy: Vec<_> = (0..FIRST_CHECK_OPENS + 32)
+            .map(|_| pty::open_ptmx(24, 80).unwrap())
+            .collect();
+        let highest = busy.iter().max_by_key(|p| pts_number(&p.pts)).unwrap();
+        let mut handed_out = vec![highest.pts.clone()];
+        drop(busy);
+        let mut alloc = DevPtmx::default();
+        // Retried: rechecks are spaced out, and a parallel test may briefly
+        // own the freed number.
+        let gone = (0..300).any(|_| {
             std::thread::sleep(RELEASE_RETRY);
-            pty::released_numbers(&[highest], MAX_CHECK_OPENS) == [highest]
+            alloc.forget_closed(&mut handed_out);
+            handed_out.is_empty()
         });
-        assert!(reached, "{highest} not reported after both ends closed");
+        assert!(gone, "{handed_out:?} still counted after both ends closed");
     }
 }
