@@ -29,9 +29,9 @@ pub struct Found {
 /// A proposal file over [`FLEET_PROPOSAL_MAX_BYTES`]. It is never loaded, so
 /// all that is known is where it is — enough to decline it.
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Oversized {
-    pub agent: String,
-    pub id: String,
+struct Oversized {
+    agent: String,
+    id: String,
 }
 
 /// What one pass over the proposal directories found.
@@ -99,7 +99,7 @@ fn read_one(dir: &PinnedDir, name: &str) -> ReadOutcome {
 }
 
 /// [`read_one`] for a file already opened.
-fn parse_one(f: std::fs::File) -> ReadOutcome {
+fn parse_one(f: impl std::io::Read) -> ReadOutcome {
     let body = match read_proposal_text(f) {
         Ok(Some(body)) => body,
         Ok(None) => return ReadOutcome::TooLarge,
@@ -139,6 +139,8 @@ pub struct LegacyProposal {
     /// size limit — enough for the user to tell which change to ask the agent for again.
     pub fleet: Option<String>,
     pub reason: Option<String>,
+    /// Over the size limit, so it was not read.
+    pub too_large: bool,
 }
 
 /// Proposals from before ids were lengthened (#3025), sorted. They cannot be
@@ -161,15 +163,17 @@ pub fn find_legacy(mur_home: &Path, agent: Option<&str>) -> Vec<LegacyProposal> 
                         return None;
                     }
                     // Opened once: what was checked is what is read.
-                    let p = match parse_one(dir.open_regular(&n).ok().flatten()?) {
-                        ReadOutcome::Proposal(p) => Some(p),
-                        ReadOutcome::TooLarge | ReadOutcome::Unusable => None,
+                    let (p, too_large) = match parse_one(dir.open_regular(&n).ok().flatten()?) {
+                        ReadOutcome::Proposal(p) => (Some(p), false),
+                        ReadOutcome::TooLarge => (None, true),
+                        ReadOutcome::Unusable => (None, false),
                     };
                     Some(LegacyProposal {
                         agent: a.clone(),
                         id: id.to_string(),
                         fleet: p.as_ref().map(|p| p.fleet.clone()),
                         reason: p.and_then(|p| p.reason),
+                        too_large,
                     })
                 })
                 .collect::<Vec<_>>()
@@ -287,8 +291,14 @@ pub fn review(mur_home: &Path, found: &Found) -> Result<Review> {
 /// One old-id proposal as `cmd_list` prints it. The reason is the agent's
 /// text, so it is made terminal-safe; the rest is validated on read.
 fn legacy_entry(l: &LegacyProposal) -> String {
-    let fleet = l.fleet.as_deref().unwrap_or("(unreadable)");
-    let mut out = format!("    {}  {}  fleet '{fleet}'\n", l.id, l.agent);
+    let what = match &l.fleet {
+        Some(fleet) => format!("fleet '{fleet}'"),
+        None if l.too_large => {
+            format!("(not read: larger than {FLEET_PROPOSAL_MAX_BYTES} bytes)")
+        }
+        None => "(unreadable)".to_string(),
+    };
+    let mut out = format!("    {}  {}  {what}\n", l.id, l.agent);
     if let Some(r) = &l.reason {
         out.push_str(&format!("      {}\n", terminal_safe(r)));
     }
@@ -319,50 +329,60 @@ fn oversized_section(oversized: &[Oversized]) -> String {
 }
 
 pub fn cmd_list(mur_home: &Path, agent: Option<&str>) -> Result<()> {
+    write_list(mur_home, agent, &mut std::io::stdout())
+}
+
+/// What [`cmd_list`] prints, written to `out`.
+fn write_list(mur_home: &Path, agent: Option<&str>, out: &mut dyn Write) -> Result<()> {
     if let Some(a) = agent {
         check_agent(a)?;
     }
     let Listing { found, oversized } = list(mur_home, agent);
     let legacy = find_legacy(mur_home, agent);
     if found.is_empty() && legacy.is_empty() && oversized.is_empty() {
-        println!("no pending fleet proposals");
+        writeln!(out, "no pending fleet proposals")?;
         return Ok(());
     }
     if !oversized.is_empty() {
-        print!("{}", oversized_section(&oversized));
+        write!(out, "{}", oversized_section(&oversized))?;
         if found.is_empty() && legacy.is_empty() {
             return Ok(());
         }
-        println!();
+        writeln!(out)?;
     }
     if !legacy.is_empty() {
-        println!(
+        writeln!(
+            out,
             "{} proposal(s) from before proposal ids were lengthened cannot be reviewed; ask \
              the agent to propose again, then discard each one:",
             legacy.len()
-        );
+        )?;
         for l in &legacy {
-            print!("{}", legacy_entry(l));
+            write!(out, "{}", legacy_entry(l))?;
         }
         if found.is_empty() {
             return Ok(());
         }
-        println!();
+        writeln!(out)?;
     }
     for f in &found {
         let p = &f.proposal;
-        println!(
+        writeln!(
+            out,
             "{}  {}  fleet '{}'  {}",
             f.id,
             f.agent,
             p.fleet,
             terminal_safe(&p.proposed_at)
-        );
+        )?;
         if let Some(r) = &p.reason {
-            println!("      {}", terminal_safe(r));
+            writeln!(out, "      {}", terminal_safe(r))?;
         }
     }
-    println!("\nreview one with: mur fleet proposal show <agent> <id>");
+    writeln!(
+        out,
+        "\nreview one with: mur fleet proposal show <agent> <id>"
+    )?;
     Ok(())
 }
 

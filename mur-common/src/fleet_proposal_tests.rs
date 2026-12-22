@@ -217,24 +217,17 @@ fn legacy_ids_are_recognised_but_never_current() {
     assert!(is_proposal_id(&current) && !is_legacy_proposal_id(&current));
 }
 
-/// Counts the bytes handed out, to show how much of a file was really read.
-struct Counting<R>(R, usize);
-
-impl<R: std::io::Read> std::io::Read for Counting<R> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let n = self.0.read(buf)?;
-        self.1 += n;
-        Ok(n)
-    }
-}
-
 #[test]
 fn an_oversized_proposal_is_not_read_to_the_end() {
     use std::io::Read;
     let size = 4 * FLEET_PROPOSAL_MAX_BYTES as u64;
-    let mut r = Counting(std::io::repeat(b'x').take(size), 0);
+    let mut r = testing::Counting::new(std::io::repeat(b'x').take(size));
     assert_eq!(read_proposal_text(&mut r).unwrap(), None);
-    assert!(r.1 <= FLEET_PROPOSAL_MAX_BYTES + 1, "read {} bytes", r.1);
+    assert!(
+        r.read <= FLEET_PROPOSAL_MAX_BYTES + 1,
+        "read {} bytes",
+        r.read
+    );
 }
 
 #[test]

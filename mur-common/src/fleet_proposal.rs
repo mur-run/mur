@@ -277,6 +277,11 @@ fn loop_spend_changed(current: &Option<FleetLoop>, proposed: &Option<FleetLoop>)
     }
 }
 
+/// Fixtures for the size limit, shared by the tests of every reader.
+#[cfg(any(test, feature = "test-support"))]
+#[path = "fleet_proposal_testing.rs"]
+pub mod testing;
+
 #[cfg(test)]
 #[path = "fleet_proposal_tests.rs"]
 mod tests;

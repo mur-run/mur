@@ -66,6 +66,9 @@ globset = "0.4"
 # the release workflow fails if a shipped binary carries its marker
 # (`scripts/check-no-test-pause.sh`).
 test-pause = []
+# Exposes `fleet_proposal::testing` to other crates' tests. Dev-dependency
+# only; never enable it in a normal build.
+test-support = []
 
 [target.'cfg(unix)'.dependencies]
 # `pinned_dir`: open the requests dir once, then act relative to its descriptor.

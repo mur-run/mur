@@ -1,5 +1,6 @@
 use super::*;
-use mur_common::fleet_proposal::FLEET_PROPOSAL_MAX_BYTES;
+use mur_common::fleet_proposal::proposal_id;
+use mur_common::fleet_proposal::testing::{Counting, padded_to};
 
 const CURRENT: &str = "name: council\nchannel_id: fleet-council\nmembers: [a, b]\n\
 procedure:\n  - {id: s, member: a, task: one}\n";
@@ -396,27 +397,62 @@ async fn a_revision_the_tool_cannot_write_is_reported() {
 
 // ── #3049: proposal files are bounded. ──
 
-/// A proposal for `council` whose file text is exactly `size` bytes.
-fn proposal_of_size(size: usize) -> FleetProposal {
-    let mut p = FleetProposal {
+/// A proposal for `council`, and its file text of exactly `size` bytes.
+fn proposal_of_size(size: usize) -> (FleetProposal, String) {
+    let p = FleetProposal {
         fleet: "council".into(),
         base_sha256: content_sha256(CURRENT.as_bytes()),
         fleet_yaml: PROPOSED.into(),
-        reason: Some("x".into()),
+        reason: None,
         reply_to: None,
         proposed_at: "2026-01-01T00:00:00Z".into(),
     };
-    let pad = size + 1 - serde_yaml_ng::to_string(&p).unwrap().len();
-    p.reason = Some("x".repeat(pad));
-    assert_eq!(serde_yaml_ng::to_string(&p).unwrap().len(), size);
-    p
+    padded_to(p, size)
+}
+
+/// At the limit a proposal is written, and a later one still retires it: the
+/// tool can read back everything it is willing to write. Driven through
+/// `encode` and `publish` because `execute` stamps the current time, whose
+/// text length varies.
+#[tokio::test]
+async fn a_proposal_exactly_at_the_limit_is_written_and_later_retired() {
+    let e = env();
+    let (at, _) = proposal_of_size(FLEET_PROPOSAL_MAX_BYTES);
+    let body = encode(&at).unwrap();
+    let dir = pin_proposal_dir(&e.tool.agent_home.join(FLEET_PROPOSAL_DIR)).unwrap();
+    let cancelled = AtomicBool::new(false);
+    publish(
+        &dir,
+        "council",
+        &at.id(),
+        body.as_bytes(),
+        PROPOSAL_LOCK_WAIT,
+        &cancelled,
+    )
+    .unwrap();
+    assert_eq!(e.proposals(), [at]);
+
+    let revised = PROPOSED.replace("task: two", "task: three");
+    e.propose(&revised).await.unwrap();
+    let ps = e.proposals();
+    assert_eq!(ps.len(), 1);
+    assert_eq!(ps[0].fleet_yaml, revised);
+
+    let (over, _) = proposal_of_size(FLEET_PROPOSAL_MAX_BYTES + 1);
+    assert!(encode(&over).is_err());
 }
 
 #[test]
-fn a_proposal_may_be_exactly_the_size_limit() {
-    let at = encode(&proposal_of_size(FLEET_PROPOSAL_MAX_BYTES)).unwrap();
-    assert_eq!(at.len(), FLEET_PROPOSAL_MAX_BYTES);
-    assert!(encode(&proposal_of_size(FLEET_PROPOSAL_MAX_BYTES + 1)).is_err());
+fn retiring_drafts_stops_reading_at_the_limit() {
+    use std::io::Read;
+    let size = 4 * FLEET_PROPOSAL_MAX_BYTES as u64;
+    let mut r = Counting::new(std::io::repeat(b'x').take(size));
+    assert!(!proposes_for(&mut r, "council"));
+    assert!(
+        r.read <= FLEET_PROPOSAL_MAX_BYTES + 1,
+        "read {} bytes",
+        r.read
+    );
 }
 
 #[tokio::test]
@@ -443,8 +479,10 @@ async fn retiring_drafts_skips_an_oversized_file() {
     let e = env();
     e.propose(PROPOSED).await.unwrap();
     let dir = e.tool.agent_home.join(FLEET_PROPOSAL_DIR);
-    let big = dir.join(format!("{}.yaml", "0".repeat(32)));
-    let text = serde_yaml_ng::to_string(&proposal_of_size(FLEET_PROPOSAL_MAX_BYTES + 1)).unwrap();
+    let (over, text) = proposal_of_size(FLEET_PROPOSAL_MAX_BYTES + 1);
+    // Another base, so its id differs from the draft proposed above.
+    let id = proposal_id(&over.fleet, "another base", &over.fleet_yaml);
+    let big = dir.join(format!("{id}.yaml"));
     std::fs::write(&big, text).unwrap();
     let revised = PROPOSED.replace("task: two", "task: three");
     e.propose(&revised).await.unwrap();

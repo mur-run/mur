@@ -324,6 +324,13 @@ fn write_no_follow(dir: &PinnedDir, name: &str, body: &[u8]) -> Result<(), ToolE
     Ok(())
 }
 
+/// Whether the file `r` is a proposal for `fleet`. False when it cannot be
+/// read, does not parse, or is over the size limit.
+fn proposes_for(r: impl std::io::Read, fleet: &str) -> bool {
+    matches!(read_proposal_text(r), Ok(Some(body))
+        if serde_yaml_ng::from_str::<FleetProposal>(&body).is_ok_and(|old| old.fleet == fleet))
+}
+
 /// Remove this agent's earlier proposals for `fleet`. Runs only once the
 /// revision `keep_id` is on disk. Best-effort: a file that cannot be read, or
 /// is over the size limit, is left for the user to decline, never deleted on a
@@ -341,12 +348,7 @@ fn supersede(dir: &PinnedDir, fleet: &str, keep_id: &str) {
         let Ok(Some(f)) = dir.open_regular(&name) else {
             continue;
         };
-        let Ok(Some(body)) = read_proposal_text(f) else {
-            continue;
-        };
-        let same_fleet =
-            serde_yaml_ng::from_str::<FleetProposal>(&body).is_ok_and(|old| old.fleet == fleet);
-        if same_fleet {
+        if proposes_for(f, fleet) {
             let _ = dir.unlink(&name);
         }
     }
