@@ -130,6 +130,7 @@ pub fn cmd_start(name: &str) -> Result<()> {
             println!(
                 "started '{name}' (pid {lock_pid}) — UNSUPERVISED: no auto-restart on crash or login.\nFor a persistent service run: mur agent install-service {name}"
             );
+            reap_on_exit(child);
             return Ok(());
         }
         if let Ok(Some(status)) = child.try_wait() {
@@ -146,9 +147,28 @@ pub fn cmd_start(name: &str) -> Result<()> {
                 KEYCHAIN_HINT,
                 stderr_log.display()
             );
+            reap_on_exit(child);
             return Ok(());
         }
         std::thread::sleep(CONFIRM_POLL);
+    }
+}
+
+/// Wait for `child` in the background so its exit leaves no zombie.
+///
+/// `cmd_start` also runs inside murmur, which outlives the agents it starts.
+/// Unreaped, a crashed agent still answers `kill(pid, 0)`, so its stale
+/// `running.lock` reads as live and `mur agent start` declines to replace it
+/// (#3063). In the one-shot CLI the thread just ends with the process, and
+/// init adopts the agent.
+fn reap_on_exit(mut child: std::process::Child) {
+    let pid = child.id();
+    let reaper = std::thread::Builder::new()
+        .name("agent-reaper".into())
+        .spawn(move || child.wait());
+    // The agent is up either way; only the later cleanup is lost.
+    if let Err(e) = reaper {
+        tracing::warn!(pid, error = %e, "cannot watch the started agent for exit");
     }
 }
 
@@ -370,6 +390,32 @@ pub(crate) fn tail_of(path: &std::path::Path, max_bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::{refusal_since, tail_of};
+    use mur_common::{LockFile, agent::LockTransports};
+
+    fn lock_for(name: &str, pid: u32) -> LockFile {
+        LockFile {
+            schema: 1,
+            uuid: "0192f5a1-28ab-7111-8000-0000000000ab".into(),
+            name: name.into(),
+            pid,
+            ppid: 1,
+            started_at: chrono::Utc::now().to_rfc3339(),
+            binary_version: "test".into(),
+            transports: LockTransports {
+                stdio: true,
+                unix_socket: None,
+                tcp: None,
+                webhook: None,
+            },
+            card_digest: "sha256:x".into(),
+            capabilities: vec![],
+            build_sha: String::new(),
+            proto_version: 0,
+            sandbox: None,
+            startup_override: None,
+            override_rejected: None,
+        }
+    }
 
     #[test]
     fn only_a_refusal_from_this_start_counts() {
@@ -409,7 +455,6 @@ mod tests {
     #[test]
     fn start_of_a_running_agent_touches_no_keychain_markers() {
         use mur_common::secret::keychain_pending::{ATTENDED_FILE, is_pending, mark};
-        use mur_common::{LockFile, agent::LockTransports};
 
         let tmp = tempfile::tempdir().unwrap();
         let mur_home = tmp.path();
@@ -418,29 +463,8 @@ mod tests {
         let name = "already-up";
         let agent_home = mur_home.join("agents").join(name);
         std::fs::create_dir_all(&agent_home).unwrap();
-        let lock = LockFile {
-            schema: 1,
-            uuid: "0192f5a1-28ab-7111-8000-0000000000ab".into(),
-            name: name.into(),
-            // This test process: alive for the whole test.
-            pid: std::process::id(),
-            ppid: 1,
-            started_at: chrono::Utc::now().to_rfc3339(),
-            binary_version: "test".into(),
-            transports: LockTransports {
-                stdio: true,
-                unix_socket: None,
-                tcp: None,
-                webhook: None,
-            },
-            card_digest: "sha256:x".into(),
-            capabilities: vec![],
-            build_sha: String::new(),
-            proto_version: 0,
-            sandbox: None,
-            startup_override: None,
-            override_rejected: None,
-        };
+        // This test process: alive for the whole test.
+        let lock = lock_for(name, std::process::id());
         std::fs::write(
             agent_home.join("running.lock"),
             serde_json::to_vec(&lock).unwrap(),
@@ -458,6 +482,61 @@ mod tests {
             is_pending(&agent_home, "SOME_SECRET"),
             "a no-op start must not clear pending keychain markers"
         );
+    }
+
+    /// murmur starts agents in-process and then stays open for hours. An agent
+    /// that dies meanwhile must be reaped, or `kill(pid, 0)` keeps reporting the
+    /// zombie as running and `mur agent start` refuses to replace it (#3063).
+    #[cfg(unix)]
+    #[test]
+    fn an_agent_that_dies_after_start_is_reaped_by_a_live_parent() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::time::{Duration, Instant};
+
+        /// Stands in for the pid in the lock template; no real pid is this big.
+        const PID_SLOT: u32 = u32::MAX;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let name = "reap-probe-3063";
+        let agent_home = tmp.path().join("agents").join(name);
+        std::fs::create_dir_all(&agent_home).unwrap();
+        // Beside the test binary, not in $TMPDIR: a sandboxed shell may only
+        // execute files from the build dir.
+        let exe = std::env::current_exe().unwrap();
+        let bin = tempfile::tempdir_in(exe.parent().unwrap()).unwrap();
+        let mut envg = mur_common::test_env::EnvGuard::hold();
+        envg.set_var("MUR_HOME", tmp.path());
+        envg.set_var(mur_common::agent_bin::BIN_DIR_ENV, bin.path());
+
+        // A runtime that claims the lock, then exits once told to (or after
+        // ~30s, so a failed test leaves nothing behind).
+        let template = serde_json::to_string(&lock_for(name, PID_SLOT)).unwrap();
+        std::fs::write(agent_home.join("lock.tmpl"), template).unwrap();
+        let runtime = bin.path().join(mur_common::agent_bin::link_name(name));
+        std::fs::write(
+            &runtime,
+            format!(
+                "#!/bin/sh\ncd '{}' || exit 1\n\
+                 sed \"s/{PID_SLOT}/$$/\" lock.tmpl > lock.new && mv lock.new running.lock\n\
+                 i=0\nwhile [ ! -e die ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done\n",
+                agent_home.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        super::cmd_start(name).unwrap();
+        let pid = super::live_lock_pid(&agent_home).expect("the runtime is up");
+
+        std::fs::write(agent_home.join("die"), "").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while super::pid_alive(pid) {
+            assert!(
+                Instant::now() < deadline,
+                "pid {pid} exited but still counts as alive: nobody reaped it"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 
     #[test]
