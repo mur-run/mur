@@ -24,6 +24,8 @@ use crate::{DEFAULT_MAX_OPEN, MAX_MESSAGE_BYTES};
 
 /// Where pairs come from and how the broker tells one is still in use.
 pub trait Allocator {
+    /// A returned `pts` that was handed out before means the earlier pair is
+    /// closed: a name must not be reused while either of its ends is held.
     fn open(&mut self, rows: u16, cols: u16) -> io::Result<PtyPair>;
     /// Drop from `handed_out` every pair neither end of which is held any
     /// more. A pair that cannot be proven closed must stay.
