@@ -29,14 +29,17 @@
 //!   inside [`reap_and_release`], so the reap and the claim's removal are one
 //!   critical section — a cancel sees either a live claim on a child not yet
 //!   reaped, or no claim, never a live claim on a reaped child.
-//! - **Unix, waiter dropped**: `Drop` releases before the `Child` is dropped.
+//! - **Unix, waiter dropped**: `Drop` kills the group, releases, then drops
+//!   the `Child`. If the kill is denied it keeps the claim.
 //! - **Windows**: reap, then release; nothing here keeps the number held
 //!   across that release (see `super::reap`). That window is accepted.
 //!
 //! On Unix this closes the gap, under one assumption: the `Waiter` is the
 //! child's only reaper. Nothing else may `waitpid` it (or `waitpid(-1)`), and
 //! `SIGCHLD` must not be ignored; if one does, the child can be reaped
-//! behind the claim's back and `ECHILD` is only noticed afterwards. (A child
+//! behind the claim's back. `signal_group` therefore asks the kernel before
+//! each signal and refuses on `ECHILD` (#3021). That is a backstop, not proof
+//! of identity; `leader_reaped_elsewhere` lists what it misses. (A child
 //! refused a slot is released after its reap, but no cancel ever holds its
 //! handle; see `super::refuse`.)
 

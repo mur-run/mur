@@ -6,6 +6,7 @@ use std::os::unix::process::ExitStatusExt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use tokio::io::AsyncReadExt;
 use tokio::sync::oneshot;
 
 use super::*;
@@ -32,7 +33,7 @@ async fn a_denied_kill_in_wait_lingers_until_a_kill_lands() {
         assert!(owned::owns(c), "a kill ran without the claim");
         // Denied in the fallback and once in linger, then it lands.
         if k.fetch_add(1, Ordering::SeqCst) < 2 {
-            return false;
+            return GroupKill::Denied;
         }
         let landed = kill_group(c);
         if let Some(tx) = landed_tx.take() {
@@ -53,8 +54,10 @@ async fn a_denied_kill_in_wait_lingers_until_a_kill_lands() {
     );
     // The card must say the group may still be running, not that it was killed.
     assert_eq!(
-        super::super::super::run::end_of_wait(Err(err)),
-        super::super::super::run::ShellEnd::Unconfirmed { killed: false }
+        end_of_wait(Err(err)),
+        ShellEnd::Unconfirmed {
+            kill: GroupKill::Denied
+        }
     );
     assert!(
         owned::owns(claim),
@@ -84,6 +87,57 @@ async fn a_denied_kill_in_wait_lingers_until_a_kill_lands() {
     );
 }
 
+/// A group kill that is denied (EPERM for every member) must not release
+/// the claim: the group may still be running. The wait still ends with an
+/// error that says so, and `linger` then keeps the claim until a later kill
+/// goes through, every kill attempt running under the live claim.
+#[tokio::test]
+async fn a_denied_kill_keeps_the_claim_until_a_kill_lands() {
+    let mut waiter = spawn("sleep 30", None).await.expect("spawn");
+    let claim = waiter.claim();
+    let broken =
+        |_: &mut tokio::process::Child| Err(std::io::Error::other("injected try_wait failure"));
+    let err = tokio::time::timeout(
+        LIMIT,
+        waiter.reap_unconfirmed(FAST, broken, |_| GroupKill::Denied),
+    )
+    .await
+    .expect("a denied kill must not hang the wait")
+    .expect_err("an unconfirmed reap is not a status");
+    assert!(
+        err.to_string().contains("could not be killed"),
+        "misleading error: {err}"
+    );
+    assert!(
+        owned::owns(claim),
+        "claim released although the kill was denied"
+    );
+    assert!(
+        !waiter.released,
+        "the waiter claims a release that did not happen"
+    );
+
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let a = Arc::clone(&attempts);
+    let kill = move |c: owned::OwnedPid| {
+        assert!(owned::owns(c), "a kill ran without the claim");
+        // Denied once more, then it lands.
+        if a.fetch_add(1, Ordering::SeqCst) == 0 {
+            return GroupKill::Denied;
+        }
+        kill_group(c)
+    };
+    tokio::time::timeout(LIMIT, waiter.linger(FAST.pace, broken, kill))
+        .await
+        .expect("linger never confirmed the kill");
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        2,
+        "linger stopped before a kill landed"
+    );
+    assert!(!owned::owns(claim), "claim kept after the kill landed");
+}
+
 /// `linger` also ends on a confirmed reap: once `try_wait` works again the
 /// child is reaped under the lock and the claim goes with it, no kill sent.
 #[tokio::test]
@@ -107,7 +161,7 @@ async fn linger_ends_when_the_reap_is_confirmed() {
     let k = Arc::clone(&kills);
     let denied = move |_: owned::OwnedPid| {
         k.fetch_add(1, Ordering::SeqCst);
-        false
+        GroupKill::Denied
     };
     let signals = waiter.observe_drop_signals();
     tokio::time::timeout(LIMIT, waiter.linger(FAST.pace, flaky, denied))
@@ -140,7 +194,7 @@ async fn a_dropped_linger_kills_the_group_then_releases() {
         if let Some(tx) = denied_tx.take() {
             let _ = tx.send(());
         }
-        false
+        GroupKill::Denied
     };
     let broken =
         |_: &mut tokio::process::Child| Err(std::io::Error::other("injected try_wait failure"));
@@ -183,6 +237,15 @@ async fn a_denied_kill_on_drop_hands_off_and_reaps_once_it_exits() {
     let mut waiter = spawn("yes", None).await.expect("spawn");
     let claim = waiter.claim();
     let pid = claim.pid();
+    // `yes` really runs: without this a shell that failed to start it would
+    // exit by itself and prove nothing about the pipes.
+    let mut first = [0u8; 2];
+    let out = waiter.child_mut().stdout.as_mut().expect("piped");
+    tokio::time::timeout(LIMIT, out.read_exact(&mut first))
+        .await
+        .expect("`yes` writes")
+        .expect("read");
+    assert_eq!(&first, b"y\n");
     let signals = waiter.observe_drop_signals();
     let child_dropped = Arc::new(AtomicUsize::new(0));
     let d = Arc::clone(&child_dropped);
@@ -209,7 +272,7 @@ async fn a_denied_kill_on_drop_hands_off_and_reaps_once_it_exits() {
     .await
     .expect("the handed-off child was never reaped (pipes left open?)");
     assert!(
-        !alive(pid) || has_exited(pid).is_err(),
+        has_exited(pid).is_err_and(|e| is_echild(&e)),
         "released before the reap"
     );
 }
@@ -221,16 +284,87 @@ async fn a_denied_kill_on_drop_hands_off_and_reaps_once_it_exits() {
 async fn a_spent_hand_off_is_not_repeated() {
     let mut waiter = spawn("sleep 30", None).await.expect("spawn");
     let claim = waiter.claim();
+    let hand_offs = Arc::clone(&waiter.hand_offs);
     waiter.handed_off = true;
     waiter.deny_drop_kill();
     drop(waiter);
-    tokio::time::sleep(LINGER_PACE.initial * 2).await;
+    assert_eq!(hand_offs.load(Ordering::SeqCst), 0, "handed off again");
     assert!(owned::owns(claim), "a spent hand-off released the claim");
     assert_eq!(
         has_exited(claim.pid()).ok(),
         Some(false),
         "child no longer ours"
     );
+    kill_and_reap_by_hand(claim);
+}
+
+/// The heir carries the spent flag: a runtime shut down before it ever polled
+/// the `linger` task drops the heir, which must not hand off a second time.
+#[test]
+fn a_shutdown_before_the_first_poll_does_not_hand_off_again() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let (claim, hand_offs) = rt.block_on(async {
+        let mut waiter = spawn("sleep 30", None).await.expect("spawn");
+        waiter.deny_drop_kill();
+        let seen = (waiter.claim(), Arc::clone(&waiter.hand_offs));
+        drop(waiter);
+        seen
+    });
+    assert_eq!(hand_offs.load(Ordering::SeqCst), 1, "never handed off");
+    // Entered, so a second hand-off would find a runtime to spawn on.
+    let handle = rt.handle().clone();
+    let entered = handle.enter();
+    drop(rt);
+    drop(entered);
+    assert_eq!(hand_offs.load(Ordering::SeqCst), 1, "handed off again");
+    assert!(owned::owns(claim), "claim released without a kill");
+    kill_and_reap_by_hand(claim);
+}
+
+/// The same shutdown, but for the `linger` task that `wait_fallback` spawns:
+/// it spends the hand-off itself, so dropping that task unpolled must not
+/// hand off either.
+#[test]
+fn a_shutdown_before_the_wait_linger_is_polled_does_not_hand_off() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let kills = Arc::new(AtomicUsize::new(0));
+    let k = Arc::clone(&kills);
+    let (claim, hand_offs) = rt.block_on(async {
+        let mut waiter = spawn("sleep 30", None).await.expect("spawn");
+        waiter.deny_drop_kill();
+        let seen = (waiter.claim(), Arc::clone(&waiter.hand_offs));
+        let never =
+            |_: u32| async { Err::<(), _>(std::io::Error::other("injected observation failure")) };
+        let broken =
+            |_: &mut tokio::process::Child| Err(std::io::Error::other("injected try_wait failure"));
+        let denied = move |_: owned::OwnedPid| {
+            k.fetch_add(1, Ordering::SeqCst);
+            GroupKill::Denied
+        };
+        tokio::time::timeout(
+            LIMIT,
+            waiter.wait_fallback(never, FAST, |_| (), broken, denied, FAST.pace),
+        )
+        .await
+        .expect("a denied kill must not hang the wait")
+        .expect_err("an unconfirmed reap is not a status");
+        seen
+    });
+    // One kill, from the fallback: `linger` was spawned but never polled.
+    assert_eq!(kills.load(Ordering::SeqCst), 1, "linger already ran");
+    // Entered, so a hand-off from `Drop` would find a runtime to spawn on.
+    let handle = rt.handle().clone();
+    let entered = handle.enter();
+    drop(rt);
+    drop(entered);
+    assert_eq!(hand_offs.load(Ordering::SeqCst), 0, "handed off again");
+    assert!(owned::owns(claim), "claim released without a kill");
     kill_and_reap_by_hand(claim);
 }
 
