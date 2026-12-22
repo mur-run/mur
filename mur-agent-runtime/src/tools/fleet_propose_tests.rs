@@ -40,6 +40,20 @@ impl Env {
             .collect()
     }
 
+    /// Every proposal file by name with its exact bytes.
+    fn files(&self) -> std::collections::BTreeMap<String, Vec<u8>> {
+        let dir = self.tool.agent_home.join(FLEET_PROPOSAL_DIR);
+        std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .filter(|f| f.path().is_file() && f.path().extension().is_some_and(|x| x == "yaml"))
+            .map(|f| {
+                let name = f.file_name().to_string_lossy().into_owned();
+                (name, std::fs::read(f.path()).unwrap())
+            })
+            .collect()
+    }
+
     async fn propose(&self, yaml: &str) -> Result<ToolOutput, ToolError> {
         self.tool
             .execute(serde_json::json!({
@@ -170,35 +184,30 @@ thread_local! {
     pub(super) static FAIL_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// A revision that fails to publish leaves the earlier proposal pending.
+/// A revision that fails to publish leaves the earlier proposal pending —
+/// the same file, byte for byte, not merely one file.
 #[tokio::test]
 async fn a_failed_revision_keeps_the_previous_proposal() {
     let e = env();
     e.propose(PROPOSED).await.unwrap();
+    let before = e.files();
     // Driven through `publish` on this thread: the injected failure is
     // thread-local and the tool publishes on a blocking-pool thread.
     let dir = PinnedDir::open(&e.tool.agent_home.join(FLEET_PROPOSAL_DIR)).unwrap();
-    let revised = PROPOSED.replace("task: two", "task: three");
-    let id = mur_common::fleet_proposal::proposal_id(
-        "council",
-        &content_sha256(CURRENT.as_bytes()),
-        &revised,
-    );
+    let (id, body) = proposal_body(&PROPOSED.replace("task: two", "task: three"));
     FAIL_WRITE.with(|c| c.set(true));
     let res = publish(
         &dir,
         "council",
         &id,
-        revised.as_bytes(),
+        body.as_bytes(),
         PROPOSAL_LOCK_WAIT,
         &AtomicBool::new(false),
     );
     FAIL_WRITE.with(|c| c.set(false));
     let err = res.unwrap_err().to_string();
     assert!(err.contains("injected write failure"), "{err}");
-    let ps = e.proposals();
-    assert_eq!(ps.len(), 1, "the earlier proposal survives");
-    assert_eq!(ps[0].fleet_yaml, PROPOSED);
+    assert_eq!(e.files(), before, "the earlier proposal survives untouched");
 }
 
 /// Membership changes go through `mur fleet add/remove`, never a proposal.
@@ -314,7 +323,8 @@ fn a_lock_held_by_someone_else_times_out_instead_of_hanging() {
 }
 
 /// The other half of a bounded wait: a lock let go before the wait runs out
-/// is taken, and the revision lands. Fails against a try-once lock.
+/// is taken, and the revision lands. The lock is released only once the
+/// worker has tried and found it held, so a try-once lock always fails here.
 #[test]
 fn a_lock_released_in_time_is_waited_for() {
     let e = env();
@@ -323,58 +333,219 @@ fn a_lock_released_in_time_is_waited_for() {
     let dir = PinnedDir::open(&dir_path).unwrap();
     let held = fleet_lock(&dir, "council").unwrap();
     fs2::FileExt::lock_exclusive(&held).unwrap();
-    let (tx, rx) = std::sync::mpsc::channel();
-    let p = FleetProposal {
-        fleet: "council".into(),
-        base_sha256: content_sha256(CURRENT.as_bytes()),
-        fleet_yaml: PROPOSED.into(),
-        reason: None,
-        reply_to: None,
-        proposed_at: "2026-01-01T00:00:00Z".into(),
-    };
-    let body = serde_yaml_ng::to_string(&p).unwrap();
+    let (probe, events, _) = Probe::new(false);
+    let (_, body) = proposal_body(PROPOSED);
     let worker = std::thread::spawn(move || {
-        tx.send(publish(
+        let _probe = probe.install();
+        publish(
             &dir,
             "council",
             "x",
             body.as_bytes(),
             Duration::from_secs(5),
             &AtomicBool::new(false),
-        ))
+        )
     });
-    std::thread::sleep(PROPOSAL_LOCK_POLL * 3);
+    assert_eq!(next_event(&events), Event::Try);
     drop(held);
-    rx.recv_timeout(Duration::from_secs(5))
-        .expect("bounded wait")
-        .unwrap();
     worker.join().unwrap().unwrap();
     assert_eq!(e.proposals().len(), 1);
 }
 
-/// Review of PR #3042: cancelling a turn drops the tool future, not the
-/// blocking publish. Once the lock frees, the cancelled revision must not land
-/// — it could overwrite a newer one.
-#[tokio::test]
-async fn a_cancelled_revision_is_never_published() {
-    let e = env();
-    let dir_path = e.tool.agent_home.join(FLEET_PROPOSAL_DIR);
-    std::fs::create_dir_all(&dir_path).unwrap();
-    let held = fleet_lock(&PinnedDir::open(&dir_path).unwrap(), "council").unwrap();
-    fs2::FileExt::lock_exclusive(&held).unwrap();
-    let call = tokio::time::timeout(Duration::from_millis(200), e.propose(PROPOSED));
-    assert!(call.await.is_err(), "still waiting on the lock");
-    drop(held);
-    tokio::time::sleep(PROPOSAL_LOCK_POLL * 10).await;
-    assert!(e.proposals().is_empty(), "{:?}", e.proposals());
+/// Serialised like the tool serialises it, so retire logic reads it as real.
+fn proposal_body(yaml: &str) -> (String, String) {
+    let p = FleetProposal {
+        fleet: "council".into(),
+        base_sha256: content_sha256(CURRENT.as_bytes()),
+        fleet_yaml: yaml.into(),
+        reason: None,
+        reply_to: None,
+        proposed_at: "2026-01-01T00:00:00Z".into(),
+    };
+    (p.id(), serde_yaml_ng::to_string(&p).unwrap())
 }
 
-/// The same guarantee as above, through the tool: a real write failure (a
-/// directory sits where the revision goes) is reported and loses nothing.
+/// What a probed [`publish`] reports, in order.
+#[derive(Debug, PartialEq)]
+pub(super) enum Event {
+    /// About to try the lock.
+    Try,
+    /// Holds the lock; nothing written yet.
+    Locked,
+    /// The blocking publish returned (`Err` carries the message).
+    Finished(Result<(), String>),
+}
+
+struct ProbeInner {
+    events: std::sync::Mutex<std::sync::mpsc::Sender<Event>>,
+    /// When set, the worker stops right after taking the lock until resumed.
+    resume: Option<std::sync::Mutex<std::sync::mpsc::Receiver<()>>>,
+}
+
+/// Per-call test hook: lets a test see exactly where a publish is and hold it
+/// there, instead of guessing with sleeps. Thread-local, carried by the tool
+/// onto its blocking thread, so parallel tests never see each other's.
+#[derive(Clone)]
+pub(super) struct Probe(std::sync::Arc<ProbeInner>);
+
+thread_local! {
+    static PROBE: std::cell::RefCell<Option<Probe>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Clears this thread's probe when dropped.
+pub(super) struct ProbeGuard;
+
+impl Drop for ProbeGuard {
+    fn drop(&mut self) {
+        PROBE.with(|p| p.borrow_mut().take());
+    }
+}
+
+/// How long a test waits for a probe event before failing instead of hanging.
+const PROBE_WAIT: Duration = Duration::from_secs(5);
+
+impl Probe {
+    fn new(
+        pause_after_lock: bool,
+    ) -> (
+        Self,
+        std::sync::mpsc::Receiver<Event>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let (tx, events) = std::sync::mpsc::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        let inner = ProbeInner {
+            events: std::sync::Mutex::new(tx),
+            resume: pause_after_lock.then(|| std::sync::Mutex::new(resume_rx)),
+        };
+        (Self(std::sync::Arc::new(inner)), events, resume_tx)
+    }
+
+    pub(super) fn current() -> Option<Self> {
+        PROBE.with(|p| p.borrow().clone())
+    }
+
+    pub(super) fn install(self) -> ProbeGuard {
+        PROBE.with(|p| *p.borrow_mut() = Some(self));
+        ProbeGuard
+    }
+
+    fn emit(&self, ev: Event) {
+        let _ = self.0.events.lock().unwrap().send(ev);
+    }
+}
+
+pub(super) fn probe_try() {
+    if let Some(p) = Probe::current() {
+        p.emit(Event::Try);
+    }
+}
+
+pub(super) fn probe_locked() {
+    if let Some(p) = Probe::current() {
+        p.emit(Event::Locked);
+        if let Some(resume) = &p.0.resume {
+            // Bounded: a test that never resumes fails, it does not hang.
+            let _ = resume.lock().unwrap().recv_timeout(PROBE_WAIT);
+        }
+    }
+}
+
+pub(super) fn probe_finished(res: &Result<(), ToolError>) {
+    if let Some(p) = Probe::current() {
+        p.emit(Event::Finished(
+            res.as_ref().map(|_| ()).map_err(|e| e.to_string()),
+        ));
+    }
+}
+
+fn next_event(events: &std::sync::mpsc::Receiver<Event>) -> Event {
+    events
+        .recv_timeout(PROBE_WAIT)
+        .expect("probe event in time")
+}
+
+/// Skip events until one that `want` accepts; fails on timeout.
+fn wait_for(events: &std::sync::mpsc::Receiver<Event>, want: impl Fn(&Event) -> bool) -> Event {
+    loop {
+        let ev = next_event(events);
+        if want(&ev) {
+            return ev;
+        }
+    }
+}
+
+/// Poll `fut` exactly once, so the tool spawns its blocking publish.
+async fn poll_once<F: std::future::Future>(fut: &mut std::pin::Pin<Box<F>>) {
+    tokio::select! {
+        biased;
+        _ = fut.as_mut() => panic!("the call finished before the test could cancel it"),
+        () = std::future::ready(()) => {}
+    }
+}
+
+/// Review of PR #3042: cancelling a turn drops the tool future, not the
+/// blocking publish. A call cancelled after it took the lock — past the wait
+/// loop's own check — must still write nothing: it could overwrite a newer
+/// revision. Fails if the check after the lock is removed.
+#[tokio::test]
+async fn a_revision_cancelled_once_it_holds_the_lock_writes_nothing() {
+    let e = env();
+    e.propose(PROPOSED).await.unwrap();
+    let before = e.files();
+    let (probe, events, resume) = Probe::new(true);
+    let _probe = probe.install();
+    let revised = PROPOSED.replace("task: two", "task: three");
+    let mut call = Box::pin(e.propose(&revised));
+    poll_once(&mut call).await;
+    wait_for(&events, |ev| *ev == Event::Locked);
+    drop(call);
+    resume.send(()).unwrap();
+    let done = wait_for(&events, |ev| matches!(ev, Event::Finished(_)));
+    let Event::Finished(Err(err)) = done else {
+        panic!("a cancelled call published: {done:?}");
+    };
+    assert!(err.contains("cancelled"), "{err}");
+    assert_eq!(e.files(), before, "the earlier proposal is untouched");
+}
+
+/// A call cancelled while another holds the lock stops waiting at once — it
+/// finishes while the lock is still held — and never publishes afterwards.
+/// Fails if the wait loop stops checking for cancellation.
+#[tokio::test]
+async fn a_revision_cancelled_while_waiting_gives_up_before_the_lock_frees() {
+    let e = env();
+    e.propose(PROPOSED).await.unwrap();
+    let before = e.files();
+    let dir_path = e.tool.agent_home.join(FLEET_PROPOSAL_DIR);
+    let held = fleet_lock(&PinnedDir::open(&dir_path).unwrap(), "council").unwrap();
+    fs2::FileExt::lock_exclusive(&held).unwrap();
+    let (probe, events, _) = Probe::new(false);
+    let _probe = probe.install();
+    let revised = PROPOSED.replace("task: two", "task: three");
+    let mut call = Box::pin(e.propose(&revised));
+    poll_once(&mut call).await;
+    assert_eq!(next_event(&events), Event::Try, "contending for the lock");
+    drop(call);
+    // `PROBE_WAIT` is shorter than `PROPOSAL_LOCK_WAIT`: only a cancel, not the
+    // timeout, ends the wait in time.
+    let done = wait_for(&events, |ev| matches!(ev, Event::Finished(_)));
+    let Event::Finished(Err(err)) = done else {
+        panic!("a cancelled call published: {done:?}");
+    };
+    assert!(err.contains("cancelled"), "{err}");
+    drop(held);
+    assert_eq!(e.files(), before, "the earlier proposal is untouched");
+}
+
+/// The same guarantee as a failed write, through the tool: a real write
+/// failure (a directory sits where the revision goes) is reported and loses
+/// nothing — the earlier proposal's file and bytes are unchanged.
 #[tokio::test]
 async fn a_revision_the_tool_cannot_write_is_reported() {
     let e = env();
     e.propose(PROPOSED).await.unwrap();
+    let before = e.files();
     let revised = PROPOSED.replace("task: two", "task: three");
     let id = mur_common::fleet_proposal::proposal_id(
         "council",
@@ -385,10 +556,53 @@ async fn a_revision_the_tool_cannot_write_is_reported() {
     std::fs::create_dir(dir.join(format!("{id}.yaml"))).unwrap();
     let err = e.propose(&revised).await.unwrap_err().to_string();
     assert!(err.contains("write proposal"), "{err}");
-    let kept = std::fs::read_dir(&dir)
-        .unwrap()
-        .flatten()
-        .filter(|f| f.path().is_file() && f.path().extension().is_some_and(|x| x == "yaml"))
-        .count();
-    assert_eq!(kept, 1, "the earlier proposal survives");
+    assert_eq!(e.files(), before, "the earlier proposal survives untouched");
+}
+
+/// A clock the test steps by hand; `sleep` advances it.
+struct FakeClock(std::cell::Cell<Instant>);
+
+impl Clock for FakeClock {
+    fn now(&self) -> Instant {
+        self.0.get()
+    }
+    fn sleep(&self, d: Duration) {
+        self.0.set(self.0.get() + d);
+    }
+}
+
+/// Review of PR #3042: `wait` is a hard bound. No attempt starts at or after
+/// the deadline, and the last sleep stops at it rather than overshooting.
+#[test]
+fn no_lock_attempt_starts_at_or_after_the_deadline() {
+    let start = Instant::now();
+    let clock = FakeClock(std::cell::Cell::new(start));
+    let wait = PROPOSAL_LOCK_POLL * 2 + PROPOSAL_LOCK_POLL / 2;
+    let deadline = start + wait;
+    let mut tries = Vec::new();
+    let res = retry_lock("council", wait, &AtomicBool::new(false), &clock, || {
+        tries.push(clock.now());
+        Ok(false)
+    });
+    assert!(res.unwrap_err().to_string().contains("try again"));
+    assert!(
+        tries.iter().all(|t| *t < deadline),
+        "tried at/after the deadline"
+    );
+    assert_eq!(tries.len(), 3, "one try per poll inside the wait");
+    assert_eq!(clock.now(), deadline, "slept past the deadline");
+}
+
+/// A lock that frees only once the wait is over is never taken: the call
+/// reports busy instead of succeeding late.
+#[test]
+fn a_lock_freed_after_the_deadline_is_not_taken() {
+    let start = Instant::now();
+    let clock = FakeClock(std::cell::Cell::new(start));
+    let wait = PROPOSAL_LOCK_POLL * 2 + PROPOSAL_LOCK_POLL / 2;
+    let deadline = start + wait;
+    let res = retry_lock("council", wait, &AtomicBool::new(false), &clock, || {
+        Ok(clock.now() >= deadline)
+    });
+    assert!(res.is_err(), "took the lock after the wait ran out");
 }

@@ -135,15 +135,22 @@ to add or remove a member, ask the user to run `mur fleet add` / `mur fleet remo
             let _on_drop = SetOnDrop(cancelled.clone());
             let fleet = fleet.clone();
             let id = id.clone();
+            #[cfg(test)]
+            let probe = tests::Probe::current();
             tokio::task::spawn_blocking(move || {
-                publish(
+                #[cfg(test)]
+                let _probe = probe.map(tests::Probe::install);
+                let res = publish(
                     &dir,
                     &fleet,
                     &id,
                     body.as_bytes(),
                     PROPOSAL_LOCK_WAIT,
                     &cancelled,
-                )
+                );
+                #[cfg(test)]
+                tests::probe_finished(&res);
+                res
             })
             .await
             .map_err(|e| ToolError::Execution(format!("publish proposal: {e}")))??;
@@ -216,6 +223,8 @@ fn publish(
 ) -> Result<(), ToolError> {
     let lock = fleet_lock(dir, fleet)?;
     lock_within(&lock, fleet, wait, cancelled)?;
+    #[cfg(test)]
+    tests::probe_locked();
     if cancelled.load(Ordering::SeqCst) {
         return Err(cancelled_error());
     }
@@ -240,26 +249,61 @@ fn lock_within(
     wait: Duration,
     cancelled: &AtomicBool,
 ) -> Result<(), ToolError> {
-    let deadline = Instant::now() + wait;
+    retry_lock(fleet, wait, cancelled, &SystemClock, || {
+        #[cfg(test)]
+        tests::probe_try();
+        match fs2::FileExt::try_lock_exclusive(lock) {
+            Ok(()) => Ok(true),
+            // The OS code, not the kind: on Windows a lock violation has no
+            // kind of its own, so comparing kinds also matches other errors.
+            Err(e) if e.raw_os_error() == fs2::lock_contended_error().raw_os_error() => Ok(false),
+            Err(e) => Err(ToolError::Execution(format!(
+                "lock proposals for '{fleet}': {e}"
+            ))),
+        }
+    })
+}
+
+/// Time as [`retry_lock`] sees it; a seam so tests can run the retry loop on
+/// a clock they step by hand.
+trait Clock {
+    fn now(&self) -> Instant;
+    fn sleep(&self, d: Duration);
+}
+
+struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+    fn sleep(&self, d: Duration) {
+        std::thread::sleep(d);
+    }
+}
+
+/// The retry loop behind [`lock_within`]. `try_once` reports `Ok(true)` when
+/// the lock is taken and `Ok(false)` when someone else holds it. No attempt
+/// starts at or after the deadline, and no sleep runs past it.
+fn retry_lock(
+    fleet: &str,
+    wait: Duration,
+    cancelled: &AtomicBool,
+    clock: &impl Clock,
+    mut try_once: impl FnMut() -> Result<bool, ToolError>,
+) -> Result<(), ToolError> {
+    let deadline = clock.now() + wait;
     loop {
         if cancelled.load(Ordering::SeqCst) {
             return Err(cancelled_error());
         }
-        match fs2::FileExt::try_lock_exclusive(lock) {
-            Ok(()) => return Ok(()),
-            // The OS code, not the kind: on Windows a lock violation has no
-            // kind of its own, so comparing kinds also matches other errors.
-            Err(e) if e.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {}
-            Err(e) => {
-                return Err(ToolError::Execution(format!(
-                    "lock proposals for '{fleet}': {e}"
-                )));
-            }
+        if try_once()? {
+            return Ok(());
         }
-        let left = deadline.saturating_duration_since(Instant::now());
-        std::thread::sleep(PROPOSAL_LOCK_POLL.min(left));
+        let left = deadline.saturating_duration_since(clock.now());
+        clock.sleep(PROPOSAL_LOCK_POLL.min(left));
         // Checked before the next try, so `wait` is a hard bound.
-        if Instant::now() >= deadline {
+        if clock.now() >= deadline {
             return Err(ToolError::Execution(format!(
                 "another revision of fleet '{fleet}' is still being written (or something holds \
                  .{fleet}.lock in the proposal directory) — nothing was proposed; try again"
