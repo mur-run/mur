@@ -300,11 +300,16 @@ fn every_end_has_its_own_tail_and_routing() {
         ShellEnd::SpawnFailed("nope".into()).card_tail().unwrap(),
         "[failed to run: nope]"
     );
+    assert_eq!(
+        ShellEnd::Unconfirmed.card_tail().unwrap(),
+        "[exit status unknown; process group killed]"
+    );
     for e in [
         ShellEnd::Exited(0),
         ShellEnd::Exited(1),
         ShellEnd::Signaled(Some(9)),
         ShellEnd::SpawnFailed("nope".into()),
+        ShellEnd::Unconfirmed,
     ] {
         assert!(e.reaches_agent(), "{e:?}");
     }
