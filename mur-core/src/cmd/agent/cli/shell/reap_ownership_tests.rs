@@ -141,6 +141,24 @@ async fn signal_group_spares_the_group_of_a_leader_reaped_elsewhere() {
     drop(waiter);
 }
 
+/// A refused signal also gives up the claim. A cancel sends `SIGTERM` and later
+/// `SIGKILL` through one handle; if the number were recycled in between into
+/// another child of ours, not claimed yet, the kernel would say "ours" and the
+/// old claim would let the `SIGKILL` through.
+#[tokio::test]
+async fn a_signal_refused_for_a_reaped_leader_gives_up_the_claim() {
+    let gate = Gate::new();
+    let (waiter, _lines) = gate.spawn(LEADER_EXITS).await;
+    let claim = waiter.claim();
+    steal_reap(claim.pid()).await;
+    assert!(owned::owns(claim));
+
+    signal_group(claim, SIGTERM_NUM);
+
+    assert!(!owned::owns(claim), "the refused claim is still live");
+    drop(waiter);
+}
+
 /// The give-up kill finds the leader reaped elsewhere: nothing is signalled,
 /// the claim goes, and the card says so instead of claiming a kill.
 #[tokio::test]

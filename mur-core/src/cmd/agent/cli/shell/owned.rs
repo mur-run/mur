@@ -8,7 +8,8 @@
 //!
 //! So every spawn claims its pid and gets back an [`OwnedPid`]: the number
 //! plus a token unique to that spawn. The table maps pid → token, and a
-//! signal is delivered only through [`while_owned`], which compares the token
+//! signal is delivered only through [`while_owned_unless_gone`] (or its plain
+//! form, `while_owned`), which compares the token
 //! and keeps the table locked until the signal is out. That closes both gaps
 //! #2872 records:
 //!
@@ -38,7 +39,8 @@
 //! child's only reaper. Nothing else may `waitpid` it (or `waitpid(-1)`), and
 //! `SIGCHLD` must not be ignored; if one does, the child can be reaped
 //! behind the claim's back. `signal_group` therefore asks the kernel before
-//! each signal and refuses on `ECHILD` (#3021). That is a backstop, not proof
+//! each signal; on `ECHILD` it refuses and gives up the claim under the same
+//! lock, so no later signal can use it (#3021). That is a backstop, not proof
 //! of identity; `leader_reaped_elsewhere` lists what it misses. (A child
 //! refused a slot is released after its reap, but no cancel ever holds its
 //! handle; see `super::refuse`.)
@@ -107,7 +109,7 @@ pub(super) fn release(owned: OwnedPid) {
 /// closure may call back into this module. The claim is removed before the lock is
 /// released when the child is confirmed reaped (`Ok(Some(_))`) or when
 /// `gone(&err)` says the error means the child no longer exists (`ECHILD`):
-/// a cancel through [`while_owned`] therefore sees either a live claim on a
+/// a cancel through [`while_owned_unless_gone`] therefore sees either a live claim on a
 /// child that is not reaped yet, or no claim — never a live claim on a reaped
 /// child. `Ok(None)` (still running) and any other error leave the claim in
 /// place: the child's state is unconfirmed, so it must stay signalable. The
@@ -147,9 +149,29 @@ pub(super) fn owns(owned: OwnedPid) -> bool {
 /// Run `f` on the pid only while `owned` is still a live claim, holding the
 /// table locked until `f` returns so no release can interleave. `None` when
 /// the claim is gone. `f` must not call back into this module.
+#[cfg(any(not(unix), test))]
 pub(super) fn while_owned<R>(owned: OwnedPid, f: impl FnOnce(u32) -> R) -> Option<R> {
-    let t = table();
-    (owned.token != NO_TOKEN && t.get(&owned.pid) == Some(&owned.token)).then(|| f(owned.pid))
+    while_owned_unless_gone(owned, f, |_| false)
+}
+
+/// [`while_owned`], for an `f` that can find out the number is no longer ours.
+/// When `gone(&result)` says so, the claim is removed before the lock is
+/// released, so a later signal through the same handle cannot reach whoever
+/// holds the number by then (#3021). `gone` must not call back in here either.
+pub(super) fn while_owned_unless_gone<R>(
+    owned: OwnedPid,
+    f: impl FnOnce(u32) -> R,
+    gone: impl FnOnce(&R) -> bool,
+) -> Option<R> {
+    let mut t = table();
+    if owned.token == NO_TOKEN || t.get(&owned.pid) != Some(&owned.token) {
+        return None;
+    }
+    let result = f(owned.pid);
+    if gone(&result) {
+        t.remove(&owned.pid);
+    }
+    Some(result)
 }
 
 #[cfg(test)]

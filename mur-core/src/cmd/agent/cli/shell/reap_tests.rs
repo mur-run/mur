@@ -304,9 +304,10 @@ async fn a_refused_kill_is_not_reported_as_killed() {
             kill: GroupKill::Denied
         }
     );
-    let _ = tokio::time::timeout(LIMIT, waiter.wait())
+    tokio::time::timeout(LIMIT, waiter.wait())
         .await
-        .expect("reaped");
+        .expect("reaped in time")
+        .expect("reaped by its own waiter");
     assert!(!owned::owns(claim), "claim kept after the reap");
 }
 
