@@ -14,7 +14,7 @@ use tokio::process::ChildStdout;
 
 use super::super::owned;
 use super::super::run::{
-    SIGKILL_NUM, SIGTERM_NUM, ShellEnd, end_of_wait, signal_group, spawn_argv,
+    SIGKILL_NUM, SIGTERM_NUM, ShellEnd, end_of_wait, signal_group, spawn_argv, try_signal_group,
 };
 use super::*;
 
@@ -157,6 +157,22 @@ async fn a_signal_refused_for_a_reaped_leader_gives_up_the_claim() {
 
     assert!(!owned::owns(claim), "the refused claim is still live");
     drop(waiter);
+}
+
+/// A signal that went out keeps the claim: the child is not reaped yet, and the
+/// `SIGKILL` that follows a `SIGTERM` needs it. `SIGCONT` does nothing to a
+/// running group, so the leader cannot exit under the test.
+#[tokio::test]
+async fn a_delivered_signal_keeps_the_claim() {
+    let mut gate = Gate::new();
+    let (waiter, mut lines) = gate.spawn(LEADER_STAYS).await;
+    let claim = waiter.claim();
+
+    assert_eq!(try_signal_group(claim, libc::SIGCONT), GroupKill::Done);
+
+    assert!(owned::owns(claim), "a delivered signal cost the claim");
+    drop(waiter);
+    assert!(!gate.answers(&mut lines).await, "the group outlived drop");
 }
 
 /// The give-up kill finds the leader reaped elsewhere: nothing is signalled,
