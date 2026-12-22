@@ -19,8 +19,15 @@
 //!   the PTY path itself carries consent), and `--yes` from inside the seal
 //!   grants (so the victims' MUR home is writable to the agent — peer dirs of
 //!   its own home are not, which would make a refusal prove nothing);
+//! - foreign terminals: a pts this unsealed test allocated before the agent
+//!   sealed itself is refused by path for read and for write, though this
+//!   process can open the same path (control);
 //! - no orphan: after SIGKILL to the runtime — no shutdown code runs — the
 //!   broker exits on its own, because its socket peer is gone.
+//!
+//! A second test starts an agent without `processes.pty`, and one with it but
+//! with `/dev/ptmx` under `fs_deny`: neither may have a broker, a broker fd in
+//! its bash environment, or an openable `/dev/ptmx`.
 //!
 //! Skips where there is nothing to test: no Landlock seal, no runtime binary
 //! next to `mur`, or a test process that already counts as sealed (so the
@@ -34,7 +41,7 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
-use tokio::process::Command;
+use tokio::process::{Child, Command};
 
 /// Hang bound only; a cold start answers in well under a second.
 const REPLY_BUDGET: Duration = Duration::from_secs(60);
@@ -63,6 +70,11 @@ const BROKER_SUBCOMMAND: &str = "pty-broker";
 const PTY_REFUSAL: &str = "granting a PTY needs confirmation, but there is no terminal to ask";
 /// What `tty(1)` prints for a broker-allocated slave.
 const PTS_PREFIX: &str = "/dev/pts/";
+const PTMX: &str = "/dev/ptmx";
+/// Printed by the agent's shell when an open that must fail succeeds.
+const OPENED: &str = "mur-opened-it";
+/// `strerror(EACCES)`, which is what Landlock returns.
+const EACCES_TEXT: &str = "Permission denied";
 /// Typed into the consent prompt; `literal_yes` accepts exactly this.
 const TYPED_YES: &str = "yes\n";
 
@@ -86,7 +98,7 @@ entitlements:
   network:
     inbound: { ports: [] }
     outbound: { mode: restricted, allow_hosts: [], protocols: ["tcp"], resolve_dns: { mode: system } }
-  filesystem: { read: [@READ@], write: [@WRITE@], deny: [] }
+  filesystem: { read: [@READ@], write: [@WRITE@], deny: [@DENY@] }
   processes:
     spawn: { mode: any, allowed: [@MUR@] }
     pty: @PTY@
@@ -127,13 +139,14 @@ fn mur_create(mur_home: &Path, bin_dir: &Path, runtime: &Path, name: &str) {
     );
 }
 
-fn profile(name: &str, pty: bool, mur: &Path, read: &[&Path], write: &[&Path]) -> String {
+fn profile(pty: bool, mur: &Path, write: &[&Path], deny: &[&Path]) -> String {
     PROFILE
-        .replace("@NAME@", name)
+        .replace("@NAME@", AGENT)
         .replace("@PTY@", if pty { "true" } else { "false" })
         .replace("@MUR@", &quoted(&[mur]))
-        .replace("@READ@", &quoted(read))
+        .replace("@READ@", "")
         .replace("@WRITE@", &quoted(write))
+        .replace("@DENY@", &quoted(deny))
 }
 
 fn landlock_enforcing() -> bool {
@@ -171,27 +184,121 @@ fn skip(why: &str) {
     eprintln!("skip: {why}");
 }
 
-#[tokio::test]
-async fn sealed_agent_gets_broker_ptys_and_d3_still_refuses() {
+/// The runtime and `mur` binaries, or `None` where there is nothing to test.
+fn binaries() -> Option<(PathBuf, PathBuf)> {
     if !landlock_enforcing() {
-        return skip("Landlock is not enforcing on this kernel");
+        skip("Landlock is not enforcing on this kernel");
+        return None;
     }
     if mur_common::presence::process_sealed() {
-        return skip(
-            "this test process already counts as sealed, so the unsealed control cannot run",
-        );
+        skip("this test process already counts as sealed, so the unsealed control cannot run");
+        return None;
     }
     let Some(bin) = runtime_bin() else {
-        return skip("no mur-agent-runtime next to mur and MUR_AGENT_RUNTIME_BIN is unset");
+        skip("no mur-agent-runtime next to mur and MUR_AGENT_RUNTIME_BIN is unset");
+        return None;
     };
     let mur = PathBuf::from(env!("CARGO_BIN_EXE_mur"))
         .canonicalize()
         .unwrap();
-    let tmp = TempDir::new().unwrap();
-    let root = tmp.path().canonicalize().unwrap();
+    Some((bin, mur))
+}
+
+/// Write the agent's files under `root` and start it over stdio.
+fn start_agent(bin: &Path, mur: &Path, root: &Path, profile: &str) -> (Child, Session) {
     let agent_home = root.join("agents").join(AGENT);
     std::fs::create_dir_all(&agent_home).unwrap();
     std::fs::write(agent_home.join("sys_prompt.md"), "You are a test.").unwrap();
+    std::fs::write(agent_home.join("profile.yaml"), profile).unwrap();
+    let mut child = Command::new(bin)
+        .env("MUR_HOME", root)
+        .env("MUR_BIN", mur)
+        // The refusals below are matched on the shell's English message.
+        .env("LC_ALL", "C")
+        .env_remove(mur_pty::BROKER_FD_ENV)
+        .args(["--profile", AGENT, "start"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let session = Session {
+        stdin: child.stdin.take().unwrap(),
+        lines: tokio::io::BufReader::new(child.stdout.take().unwrap()).lines(),
+        stderr: child.stderr.take().unwrap(),
+    };
+    (child, session)
+}
+
+/// Open `path` in the agent's shell with redirection `op`; it must be refused
+/// for lack of permission, not for some unrelated reason.
+async fn assert_open_refused(s: &mut Session, id: u64, op: &str, path: &str) {
+    let out = s
+        .bash(id, &format!("{{ (exec 3{op}'{path}') && echo {OPENED}; }}"))
+        .await;
+    assert!(
+        !out.contains(OPENED) && out.contains(EACCES_TEXT),
+        "`{op} {path}` was not refused inside the seal. Tool output: {out}"
+    );
+}
+
+/// Unsealed control: this process can open `path`, so a refusal inside the
+/// agent is the seal's doing.
+fn assert_opens_unsealed(path: &str, read: bool, write: bool) {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(read)
+        .write(write)
+        .custom_flags(libc::O_NOCTTY)
+        .open(path)
+        .unwrap_or_else(|e| panic!("unsealed control: cannot open {path}: {e}"));
+}
+
+#[tokio::test]
+async fn without_an_effective_pty_grant_there_is_no_broker_and_no_ptmx() {
+    let Some((bin, mur)) = binaries() else {
+        return;
+    };
+    assert_opens_unsealed(PTMX, true, true);
+    for (pty, deny) in [(false, vec![]), (true, vec![Path::new(PTMX)])] {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let case = format!("pty: {pty}, deny: {deny:?}");
+        let (child, mut s) = start_agent(&bin, &mur, &root, &profile(pty, &mur, &[], &deny));
+
+        let env = mur_pty::BROKER_FD_ENV;
+        let out = s.bash(1, &format!("echo \"fd=[${{{env}-unset}}]\"")).await;
+        assert!(out.contains("fd=[unset]"), "{case}: {out}");
+        assert_open_refused(&mut s, 2, "<>", PTMX).await;
+
+        let sandbox = sandbox_record(&root.join("agents").join(AGENT)).await;
+        assert!(
+            sandbox.enforcing && sandbox.mode.starts_with(LANDLOCK_MODE_PREFIX),
+            "{case}: not sealed by Landlock: {sandbox:?}"
+        );
+        assert_eq!(sandbox.pty_broker, None, "{case}: {sandbox:?}");
+        assert_eq!(
+            sandbox
+                .dropped
+                .iter()
+                .any(|d| d.verb == mur_common::agent::DroppedGrant::PTY_VERB),
+            pty,
+            "{case}: a withheld grant, and only that, must be recorded: {sandbox:?}"
+        );
+        let brokers = brokers_of(child.id().unwrap());
+        assert!(brokers.is_empty(), "{case}: broker running: {brokers:?}");
+    }
+}
+
+#[tokio::test]
+async fn sealed_agent_gets_broker_ptys_and_d3_still_refuses() {
+    let Some((bin, mur)) = binaries() else {
+        return;
+    };
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let agent_home = root.join("agents").join(AGENT);
     // Victims live in a second MUR home, outside the agent's own and fully
     // writable to it, made the way a user makes agents.
     let work = root.join("work");
@@ -215,28 +322,11 @@ async fn sealed_agent_gets_broker_ptys_and_d3_still_refuses() {
          so the sealed refusal below would prove nothing. Transcript: {out}"
     );
 
-    std::fs::write(
-        agent_home.join("profile.yaml"),
-        profile(AGENT, true, &mur, &[], &[&work]),
-    )
-    .unwrap();
-    let mut child = Command::new(&bin)
-        .env("MUR_HOME", &root)
-        .env("MUR_BIN", &mur)
-        .env_remove(mur_pty::BROKER_FD_ENV)
-        .args(["--profile", AGENT, "start"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
+    // A terminal that is not the agent's, open since before its seal and held
+    // to the end of the test.
+    let foreign = mur_pty::open_local(24, 80).expect("allocate a PTY outside the seal");
+    let (mut child, mut s) = start_agent(&bin, &mur, &root, &profile(true, &mur, &[&work], &[]));
     let runtime_pid = child.id().unwrap();
-    let mut s = Session {
-        stdin: child.stdin.take().unwrap(),
-        lines: tokio::io::BufReader::new(child.stdout.take().unwrap()).lines(),
-        stderr: child.stderr.take().unwrap(),
-    };
 
     // Positive control first: it also proves the runtime is up.
     let m = mur.display();
@@ -295,6 +385,11 @@ async fn sealed_agent_gets_broker_ptys_and_d3_still_refuses() {
         !pty_granted(&work, VICTIM),
         "the sealed agent granted a PTY by typing `yes` on a broker PTY"
     );
+
+    assert_opens_unsealed(&foreign.pts, true, false);
+    assert_opens_unsealed(&foreign.pts, false, true);
+    assert_open_refused(&mut s, 4, "<", &foreign.pts).await;
+    assert_open_refused(&mut s, 5, ">", &foreign.pts).await;
 
     // SIGKILL, not SIGTERM: no shutdown code runs, so only the broker's own
     // peer-gone exit can end it.

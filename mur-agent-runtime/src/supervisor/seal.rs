@@ -395,6 +395,14 @@ pub(super) fn prepare_and_seal(
     let granted_spawn_dirs_digest = Some(mur_common::agent::spawn_dirs_digest(
         &profile.inner.entitlements.processes.spawn.allowed_dirs,
     ));
+    // What `apply` will install; the pre-seal steps below judge the same policy.
+    let policy = crate::sandbox::build_policy(
+        &profile.inner.entitlements,
+        agent_home,
+        &extra_ports,
+        &loopback_ports,
+        &extra_write_paths,
+    );
     // ssh-agent proxy classification, strictly BEFORE the seal: the probe
     // child installs the agent's profile on itself, which macOS refuses inside
     // an already-sealed parent. Bounded by PROBE_TIMEOUT; never gates start.
@@ -402,13 +410,7 @@ pub(super) fn prepare_and_seal(
     // once we know whether this process is actually confined.
     let ssh_proxy = super::ssh_proxy_class::classify_before_seal(
         !profile.inner.entitlements.ssh.is_empty(),
-        &crate::sandbox::build_policy(
-            &profile.inner.entitlements,
-            agent_home,
-            &extra_ports,
-            &loopback_ports,
-            &extra_write_paths,
-        ),
+        &policy,
     );
     // The agent's dedicated key lives in `secrets/`, unreadable after the
     // seal. Its runtime-private ssh-agent starts now, reachable afterwards
@@ -437,7 +439,8 @@ pub(super) fn prepare_and_seal(
     crate::sandbox::ppid_oracle::install_before_seal();
     // Spec 2026-12-06 D2L: Linux PTYs come from a broker started now, while
     // `/dev/ptmx` is still openable; the seal never grants it by path.
-    let pty_broker = pty_broker_before_seal(profile.inner.entitlements.processes.pty);
+    // The policy's `pty`, not the profile's: a user `fs_deny` may withhold it.
+    let pty_broker = pty_broker_before_seal(policy.pty);
     let sandbox_record = match crate::sandbox::apply(
         &profile.inner.entitlements,
         agent_home,

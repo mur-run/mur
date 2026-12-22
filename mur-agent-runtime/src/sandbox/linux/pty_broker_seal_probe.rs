@@ -85,7 +85,9 @@ fn sealed_broker_reaches_ptys_and_nothing_else() {
         String::from_utf8_lossy(&out.stderr)
     );
     if code == Some(EXIT_INCONCLUSIVE) {
-        eprintln!("skip: /dev/ptmx is not openable here even unsealed");
+        crate::sandbox::pty_broker::tests::skip_no_pty(
+            "/dev/ptmx is not openable here even unsealed",
+        );
         return;
     }
     assert_ne!(

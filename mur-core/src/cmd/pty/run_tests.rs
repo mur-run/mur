@@ -1,11 +1,19 @@
 use super::*;
 
+const REQUIRE_SANDBOX_ENV: &str = "MUR_TEST_REQUIRE_SANDBOX";
+
 /// A pair, or `None` where this process may not allocate one (an agent
-/// sandbox without the PTY grant). Callers skip rather than fail then.
+/// sandbox without the PTY grant). Callers skip rather than fail then, except
+/// on CI, where [`REQUIRE_SANDBOX_ENV`] makes a missing PTY a failure: nextest
+/// hides skip messages, so a silent pass would look like coverage.
 fn pair() -> Option<mur_pty::PtyPair> {
     match mur_pty::open_local(24, 80) {
         Ok(p) => Some(p),
         Err(e) => {
+            assert!(
+                std::env::var_os(REQUIRE_SANDBOX_ENV).is_none_or(|v| v != "1"),
+                "{REQUIRE_SANDBOX_ENV}=1 but no PTY can be allocated here: {e}"
+            );
             eprintln!("skip: cannot allocate a PTY here: {e}");
             None
         }

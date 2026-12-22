@@ -331,9 +331,15 @@ fn default_env() -> Option<String> {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct DroppedGrant {
     pub path: String,
-    /// `"read"` or `"write"`.
+    /// `"read"`, `"write"`, `"spawn"`, `"deny"` or [`DroppedGrant::PTY_VERB`].
     pub verb: String,
     pub reason: String,
+}
+
+impl DroppedGrant {
+    /// `processes.pty` was withheld because `fs_deny` covers a PTY device;
+    /// `path` is the deny entry.
+    pub const PTY_VERB: &'static str = "pty";
 }
 
 /// Digest of the filesystem half of a profile's entitlements.
@@ -414,7 +420,8 @@ pub struct SandboxRecord {
     #[serde(default)]
     pub dropped: Vec<DroppedGrant>,
     /// Linux PTY broker state (spec 2026-12-06 D2L). `None` = no broker
-    /// applies: no `processes.pty`, a platform that allocates PTYs in the
+    /// applies: no `processes.pty`, a user `fs_deny` on the PTY devices (see
+    /// [`DroppedGrant::PTY_VERB`]), a platform that allocates PTYs in the
     /// sandbox directly, or a lock written before this field existed.
     /// `Some(false)` = the grant is on but the broker failed to start.
     #[serde(default, skip_serializing_if = "Option::is_none")]

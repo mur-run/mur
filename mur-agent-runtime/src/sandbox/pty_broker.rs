@@ -292,4 +292,4 @@ pub fn arm_child(cmd: &mut tokio::process::Command) {
 
 #[cfg(test)]
 #[path = "pty_broker_tests.rs"]
-mod tests;
+pub(in crate::sandbox) mod tests;

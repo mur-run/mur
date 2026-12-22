@@ -14,6 +14,18 @@ const CLIENT_CHILD_ENV: &str = "MUR_PTY_CLIENT_TEST_CHILD";
 const CLIENT_OPENED: i32 = 51;
 const CLIENT_NO_BROKER: i32 = 52;
 const CLIENT_REFUSED: i32 = 53;
+/// The broker answered, but this environment cannot allocate a PTY.
+const CLIENT_NO_PTY: i32 = 54;
+
+/// No PTY to be had: skip, unless CI says this runner must have one.
+pub(in crate::sandbox) fn skip_no_pty(why: &str) {
+    const REQUIRE_SANDBOX_ENV: &str = "MUR_TEST_REQUIRE_SANDBOX";
+    assert!(
+        std::env::var_os(REQUIRE_SANDBOX_ENV).is_none_or(|v| v != "1"),
+        "{REQUIRE_SANDBOX_ENV}=1 but {why}"
+    );
+    eprintln!("skip: {why}");
+}
 
 fn sh(script: &str) -> Command {
     let mut c = Command::new("sh");
@@ -140,7 +152,7 @@ fn real_broker_round_trip() {
         // Local runs inside an agent sandbox without a PTY grant cannot
         // allocate at all; the round trip itself still completed.
         Err(mur_pty::PtyError::Refused(mur_pty::ErrorCode::Io)) => {
-            eprintln!("skip: this environment cannot allocate a PTY");
+            skip_no_pty("this environment cannot allocate a PTY");
         }
         Err(e) => panic!("broker round trip: {e}"),
     }
@@ -151,7 +163,8 @@ fn client_child() -> ! {
     let code = match mur_pty::Client::from_env() {
         Err(_) => CLIENT_NO_BROKER,
         Ok(c) => match c.open(24, 80) {
-            Ok(_) | Err(mur_pty::PtyError::Refused(mur_pty::ErrorCode::Io)) => CLIENT_OPENED,
+            Ok(_) => CLIENT_OPENED,
+            Err(mur_pty::PtyError::Refused(mur_pty::ErrorCode::Io)) => CLIENT_NO_PTY,
             Err(_) => CLIENT_REFUSED,
         },
     };
@@ -182,11 +195,16 @@ fn armed_children_reach_the_broker_and_others_do_not() {
         arm_child(&mut cmd);
         cmd.status().await.unwrap().code()
     });
-    assert_eq!(
-        armed,
-        Some(CLIENT_OPENED),
-        "bash child must reach the broker"
-    );
+    // Either answer came from the broker, which is what this test is about.
+    if armed == Some(CLIENT_NO_PTY) {
+        skip_no_pty("the broker cannot allocate a PTY for the armed child");
+    } else {
+        assert_eq!(
+            armed,
+            Some(CLIENT_OPENED),
+            "bash child must reach the broker"
+        );
+    }
 
     // An unarmed child (an MCP server) told the number still gets nothing:
     // the fd is close-on-exec, so the locator names a closed fd.
