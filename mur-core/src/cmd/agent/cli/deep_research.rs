@@ -179,7 +179,7 @@ pub(super) async fn handle(app: &mut App, args: &[String], tx: &mpsc::Sender<Str
     let home = app.home.clone();
     tokio::spawn(async move {
         let end = shell::run(waiter, gen_id, tx.clone(), cancel_rx, None).await;
-        if is_research && end == shell::ShellEnd::Cancelled {
+        if is_research && end.is_cancelled() {
             let _ = crate::cmd::fleet::control::cmd_fleet_stop(&home, DEFAULT_FLEET_NAME);
             mark_interrupted_stopped(&home, &run_id);
             let _ = tx

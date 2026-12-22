@@ -14,7 +14,7 @@ use tokio::process::ChildStdout;
 
 use super::super::owned;
 use super::super::run::{
-    SIGKILL_NUM, SIGTERM_NUM, ShellEnd, end_of_wait, signal_group, spawn_argv,
+    SIGKILL_NUM, SIGTERM_NUM, ShellEnd, end_of_wait, run, signal_group, spawn_argv,
 };
 use super::*;
 
@@ -257,4 +257,104 @@ async fn a_released_child_is_not_killed_by_tokio_on_drop() {
     waiter.release();
     drop(waiter);
     assert!(gate.answers(&mut lines).await, "tokio killed the child");
+}
+
+/// #3052: `try_wait` keeps failing, the leader is reaped elsewhere meanwhile,
+/// and only then is the waiter dropped. The surviving group is spared.
+#[tokio::test]
+async fn drop_during_failing_reaps_spares_a_group_reaped_elsewhere() {
+    let mut gate = Gate::new();
+    let (mut waiter, mut lines) = gate.spawn(LEADER_EXITS).await;
+    let claim = waiter.claim();
+    // Never runs out of attempts, so only the drop can end it.
+    let backoff = Backoff {
+        attempts: usize::MAX,
+        pace: Pace {
+            initial: Duration::from_millis(1),
+            max: Duration::from_millis(4),
+        },
+    };
+    let (failed_tx, mut failed_rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::select! {
+        r = waiter.reap_unconfirmed(backoff, |_| {
+            let _ = failed_tx.send(());
+            Err(std::io::Error::from_raw_os_error(libc::EIO))
+        }, kill_group) => panic!("the retries ended: {r:?}"),
+        seen = tokio::time::timeout(LIMIT, async {
+            failed_rx.recv().await;
+            steal_reap(claim.pid()).await;
+            // Only a failure after the theft counts.
+            while failed_rx.try_recv().is_ok() {}
+            failed_rx.recv().await
+        }) => assert!(seen.expect("try_wait retried").is_some()),
+    }
+    assert!(owned::owns(claim), "an unconfirmed failure cost the claim");
+
+    drop(waiter);
+
+    assert!(!owned::owns(claim), "drop leaked the claim");
+    assert!(gate.answers(&mut lines).await, "drop signalled the group");
+}
+
+/// Run a waiter whose leader was already reaped elsewhere, cancelled or not.
+async fn run_stolen(cancel: bool) -> ShellEnd {
+    let mut gate = Gate::new();
+    let (waiter, mut lines) = gate.spawn(LEADER_EXITS).await;
+    steal_reap(waiter.claim().pid()).await;
+    let (tx, _rx) = tokio::sync::mpsc::channel(16);
+    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+    // Held when not cancelling: dropping the sender is a cancel too.
+    let _held = if cancel {
+        // Before the first poll, so the cancel is seen before the wait ends.
+        cancel_tx.send(()).expect("receiver alive");
+        None
+    } else {
+        Some(cancel_tx)
+    };
+    let end = tokio::time::timeout(LIMIT, run(waiter, 1, tx, cancel_rx, None))
+        .await
+        .expect("run ends");
+    assert!(gate.answers(&mut lines).await, "the group was signalled");
+    end
+}
+
+/// #3052: nobody saw how it ended, so the card must not name a signal.
+#[tokio::test]
+async fn a_child_reaped_elsewhere_has_an_unknown_status() {
+    let end = run_stolen(false).await;
+    assert_eq!(end, ShellEnd::ReapedElsewhere);
+    assert!(end.reaches_agent());
+    let tail = end.card_tail().expect("a tail");
+    assert!(tail.contains("exit status unknown"), "{tail}");
+    assert!(!tail.contains("signal"), "{tail}");
+}
+
+/// #3052: a cancel that signalled nothing says so.
+#[tokio::test]
+async fn a_cancel_whose_signal_was_withheld_says_so() {
+    let end = run_stolen(true).await;
+    assert_eq!(end, ShellEnd::CancelWithheld);
+    assert!(!end.reaches_agent(), "still a cancel");
+    let tail = end.card_tail().expect("a tail");
+    assert!(tail.starts_with("[cancelled;"), "{tail}");
+    assert!(tail.contains("not signalled"), "{tail}");
+    assert!(tail.contains("may still be running"), "{tail}");
+}
+
+/// A cancel that lands just after a normal exit finds the claim released. No
+/// signal goes out, but nothing was withheld either.
+#[tokio::test]
+async fn a_cancel_after_a_normal_exit_is_a_plain_cancel() {
+    let args = ["-c".into(), "exit 0".into()];
+    let mut waiter = spawn_argv(Path::new("/bin/sh"), &args, &[])
+        .await
+        .expect("spawn");
+    waiter.release();
+    let (tx, _rx) = tokio::sync::mpsc::channel(16);
+    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+    cancel_tx.send(()).expect("receiver alive");
+    let end = tokio::time::timeout(LIMIT, run(waiter, 1, tx, cancel_rx, None))
+        .await
+        .expect("run ends");
+    assert_eq!(end, ShellEnd::Cancelled);
 }

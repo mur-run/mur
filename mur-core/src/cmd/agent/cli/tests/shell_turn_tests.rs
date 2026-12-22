@@ -380,3 +380,41 @@ async fn foreground_shell_done_removes_its_spool() {
         path.display()
     );
 }
+
+/// #3052: the card was closed as `[cancelled]` at the keypress, so a signal
+/// that turned out to be withheld needs its own notice. No turn starts.
+#[tokio::test]
+async fn a_withheld_cancel_is_reported_after_the_card_closed() {
+    for card_only in [false, true] {
+        let (tx, _rx) = mpsc::channel(16);
+        let mut app = App::test_fixture_unpersisted();
+        let (c_tx, _c_rx) = tokio::sync::oneshot::channel();
+        let gen_id = app
+            .shell
+            .begin(shell::OwnedPid::unowned(0), c_tx)
+            .expect("slot");
+        app.begin_shell("sleep 60");
+        handle_ctrl_c(&mut app, &tx);
+        let before = app.messages.len();
+
+        let end = shell::ShellEnd::CancelWithheld;
+        let done = if card_only {
+            StreamMsg::ShellCardDone { gen_id, end }
+        } else {
+            StreamMsg::ShellDone {
+                gen_id,
+                cmd: "sleep 60".into(),
+                end,
+            }
+        };
+        handle_stream(&mut app, done, &tx);
+
+        assert_eq!(app.messages.len(), before + 1);
+        let note = app.messages.last().expect("note");
+        assert_eq!(note.role, Role::System);
+        assert!(note.text.contains("nothing was signalled"), "{}", note.text);
+        assert!(note.text.contains("may still be running"), "{}", note.text);
+        assert_eq!(note.text.contains("sleep 60"), !card_only);
+        assert!(!app.streaming, "no turn was started");
+    }
+}
