@@ -117,12 +117,7 @@ to add or remove a member, ask the user to run `mur fleet add` / `mur fleet remo
         let dir = pin_proposal_dir(&self.agent_home.join(FLEET_PROPOSAL_DIR))?;
         let body = serde_yaml_ng::to_string(&proposal)
             .map_err(|e| ToolError::Execution(format!("serialise proposal: {e}")))?;
-        write_no_follow(&dir, &format!("{id}.yaml"), body.as_bytes())?;
-        // One live proposal per fleet from this agent: a revision replaces the
-        // draft it revises, so the reviewer never accepts a superseded one.
-        // Only after the revision is published — a failed write above must
-        // leave the previous proposal pending, not leave nothing.
-        supersede(&dir, &fleet, &id);
+        publish(&dir, &fleet, &id, body.as_bytes())?;
 
         Ok(format!(
             "Proposed a change to fleet '{fleet}' ({id}). This is a PROPOSAL — nothing changed. \
@@ -151,6 +146,46 @@ fn pin_proposal_dir(dir: &Path) -> Result<PinnedDir, ToolError> {
             "{} is not a real directory (a symlink, or not a directory) — proposals are only \
              written to one: {e}",
             dir.display()
+        ))
+    })
+}
+
+/// Publish `body` as `<id>.yaml` and retire this agent's earlier drafts for
+/// `fleet` — one live proposal per fleet, so the reviewer never accepts a
+/// superseded one. Retiring runs only after the revision is on disk: a failed
+/// write must leave the previous proposal pending, not leave nothing.
+///
+/// The whole publish-then-retire runs under a per-fleet lock: two revisions in
+/// flight at once would otherwise each publish, then retire the other's file
+/// as superseded, and both report success with nothing left pending.
+fn publish(dir: &PinnedDir, fleet: &str, id: &str, body: &[u8]) -> Result<(), ToolError> {
+    let lock = fleet_lock(dir, fleet)?;
+    fs2::FileExt::lock_exclusive(&lock)
+        .map_err(|e| ToolError::Execution(format!("lock proposals for '{fleet}': {e}")))?;
+    write_no_follow(dir, &format!("{id}.yaml"), body)?;
+    #[cfg(test)]
+    tests::pause_before_supersede();
+    supersede(dir, fleet, id);
+    // The lock is released when `lock` is dropped, after the retire.
+    drop(lock);
+    Ok(())
+}
+
+/// `.<fleet>.lock` in the pinned directory, created on first use. Opened
+/// through the handle and only if it is a regular file, so a link the agent
+/// plants there is refused, never followed. The name has no `.yaml` suffix and
+/// no id stem, so neither `supersede` nor `mur fleet proposal list` reads it.
+fn fleet_lock(dir: &PinnedDir, fleet: &str) -> Result<std::fs::File, ToolError> {
+    let name = format!(".{fleet}.lock");
+    let err = |e: std::io::Error| ToolError::Execution(format!("open proposal lock {name}: {e}"));
+    match dir.create_new(&name) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(err(e)),
+    }
+    dir.open_regular(&name).map_err(err)?.ok_or_else(|| {
+        ToolError::Execution(format!(
+            "proposal lock {name} is not a regular file — remove it and propose again"
         ))
     })
 }

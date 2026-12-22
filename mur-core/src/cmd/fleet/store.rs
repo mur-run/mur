@@ -169,17 +169,10 @@ pub fn load_fleet(mur_home: &Path, name: &str) -> Result<Fleet> {
         .with_context(|| format!("fleet '{name}' not found at {}", path.display()))?;
     // One parser for runs and for `fleet_propose` (#2994): what a proposal is
     // checked against is exactly what a run will load.
-    let fleet = mur_common::fleet_proposal::parse_fleet(&raw, name).map_err(anyhow::Error::msg)?;
-    // A copied directory can hold a file that names another fleet. Saving it
-    // would write that other fleet's file without its lock, so it never loads.
-    if fleet.name != name {
-        bail!(
-            "{} names fleet '{}', not '{name}': fix the `name:` line or the directory",
-            path.display(),
-            fleet.name
-        );
-    }
-    Ok(fleet)
+    // `parse_fleet` also refuses a file that names another fleet: a copied
+    // directory saved under it would write that fleet without its lock.
+    mur_common::fleet_proposal::parse_fleet(&raw, name)
+        .map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))
 }
 
 /// List the names of all persisted fleets (sorted).

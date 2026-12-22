@@ -195,3 +195,24 @@ fn a_schedule_is_a_sensitive_change() {
     let tuned = parsed("loop:\n  trigger: \"0 * * * *\"\n  done_when: \"marker:DONE\"\n");
     assert!(sensitive_changes(&new, &tuned).is_empty());
 }
+
+/// Review of PR #3025: `parse_fleet` takes the fleet name, so it must refuse a
+/// file naming another fleet itself — a caller that skips its own check (the
+/// proposal path did) would otherwise admit one.
+#[test]
+fn parse_fleet_refuses_a_file_that_names_another_fleet() {
+    let beta = "name: beta\nchannel_id: fleet-beta\nmembers: [a, b]\n";
+    let e = parse_fleet(beta, "alpha").unwrap_err();
+    assert!(e.contains("names fleet 'beta', not 'alpha'"), "{e}");
+    assert!(parse_fleet(beta, "beta").is_ok());
+}
+
+#[test]
+fn legacy_ids_are_recognised_but_never_current() {
+    assert!(is_legacy_proposal_id("0123456789ab"));
+    assert!(!is_proposal_id("0123456789ab"));
+    assert!(!is_legacy_proposal_id("0123456789AB"));
+    assert!(!is_legacy_proposal_id("../../victim"));
+    let current = proposal_id("council", "base", "yaml");
+    assert!(is_proposal_id(&current) && !is_legacy_proposal_id(&current));
+}

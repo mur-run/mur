@@ -75,10 +75,25 @@ pub fn proposal_id(fleet: &str, base_sha256: &str, fleet_yaml: &str) -> String {
     hex::encode(h.finalize())[..PROPOSAL_ID_LEN].to_string()
 }
 
+/// Hex digits of a proposal id written before ids grew to
+/// [`PROPOSAL_ID_LEN`] (#3025). Such a file cannot be reviewed — its id no
+/// longer matches what accept re-derives — but it is still recognised, so the
+/// user is told to re-propose or discard it instead of it vanishing.
+const LEGACY_PROPOSAL_ID_LEN: usize = 12;
+
+fn is_lower_hex(s: &str) -> bool {
+    s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Whether `s` is a proposal id from before #3025 (12 lowercase hex digits).
+pub fn is_legacy_proposal_id(s: &str) -> bool {
+    s.len() == LEGACY_PROPOSAL_ID_LEN && is_lower_hex(s)
+}
+
 /// Whether `s` has the exact shape [`proposal_id`] produces. Anything else —
 /// a typed argument, a file stem — is refused before it names a path.
 pub fn is_proposal_id(s: &str) -> bool {
-    s.len() == PROPOSAL_ID_LEN && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    s.len() == PROPOSAL_ID_LEN && is_lower_hex(s)
 }
 
 /// `<mur_home>/fleets/<fleet>/fleet.yaml`, after checking the name is a
@@ -121,6 +136,16 @@ pub fn parse_fleet(raw: &str, name: &str) -> Result<Fleet, String> {
     fleet
         .validate_procedure()
         .map_err(|e| format!("fleet '{name}': {e}"))?;
+    // A file that names another fleet never loads: saving it would write that
+    // other fleet's file without its lock, and accepting a proposal for it
+    // would install a definition `load_fleet` refuses. Checked here so every
+    // reader — runs, the tool, review and accept — refuses it alike.
+    if fleet.name != name {
+        return Err(format!(
+            "fleet.yaml names fleet '{}', not '{name}': fix the `name:` line or the directory",
+            fleet.name
+        ));
+    }
     Ok(fleet)
 }
 

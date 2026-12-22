@@ -12,7 +12,8 @@ use anyhow::{Context, Result, bail};
 use mur_common::fleet::Fleet;
 use mur_common::fleet_proposal::{
     FLEET_HISTORY_DIR, FLEET_HISTORY_KEEP, FLEET_PROPOSAL_DIR, FleetProposal, check_identity,
-    content_sha256, fleet_yaml_path, is_proposal_id, parse_fleet, sensitive_changes,
+    content_sha256, fleet_yaml_path, is_legacy_proposal_id, is_proposal_id, parse_fleet,
+    sensitive_changes,
 };
 use mur_common::pinned_dir::PinnedDir;
 
@@ -34,6 +35,13 @@ fn check_agent(agent: &str) -> Result<()> {
 
 /// Refuse anything but a generated id before it is joined onto a path.
 fn check_id(id: &str) -> Result<()> {
+    if is_legacy_proposal_id(id) {
+        bail!(
+            "{id:?} is a proposal from before proposal ids were lengthened; it cannot be \
+             reviewed or accepted. Ask the agent to propose the change again, and discard this \
+             one with `mur fleet proposal decline <agent> {id}`"
+        );
+    }
     if !is_proposal_id(id) {
         bail!("{id:?} is not a proposal id — see `mur fleet proposal list`");
     }
@@ -91,12 +99,28 @@ fn scan(dir: &PinnedDir, agent: &str) -> Vec<Found> {
         .collect()
 }
 
-/// Proposals left by `agent`, or by every agent when `None`, oldest first.
-/// A file that does not parse, is not a regular file, is not named by a
-/// generated id, or names an invalid fleet is skipped: it cannot be reviewed
-/// safely, and `decline` removes it by id.
-pub fn find(mur_home: &Path, agent: Option<&str>) -> Vec<Found> {
-    let agents: Vec<String> = match agent {
+/// Proposals from before ids were lengthened (#3025), per agent: their file
+/// stems, sorted. They cannot be reviewed — accept re-derives a longer id —
+/// so they are listed apart, to re-propose or decline, never dropped silently.
+pub fn find_legacy(mur_home: &Path, agent: Option<&str>) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = agent_names(mur_home, agent)
+        .iter()
+        .filter_map(|a| pin(mur_home, a).map(|dir| (a.clone(), dir)))
+        .flat_map(|(a, dir)| {
+            dir.names()
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|n| n.strip_suffix(".yaml").map(str::to_string))
+                .filter(|id| is_legacy_proposal_id(id))
+                .map(move |id| (a.clone(), id))
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+fn agent_names(mur_home: &Path, agent: Option<&str>) -> Vec<String> {
+    match agent {
         Some(a) => vec![a.to_string()],
         None => std::fs::read_dir(mur_home.join(mur_common::paths::AGENTS))
             .map(|rd| {
@@ -106,7 +130,15 @@ pub fn find(mur_home: &Path, agent: Option<&str>) -> Vec<Found> {
                     .collect()
             })
             .unwrap_or_default(),
-    };
+    }
+}
+
+/// Proposals left by `agent`, or by every agent when `None`, oldest first.
+/// A file that does not parse, is not a regular file, is not named by a
+/// generated id, or names an invalid fleet is skipped: it cannot be reviewed
+/// safely, and `decline` removes it by id.
+pub fn find(mur_home: &Path, agent: Option<&str>) -> Vec<Found> {
+    let agents = agent_names(mur_home, agent);
     let mut out: Vec<Found> = agents
         .iter()
         .filter_map(|a| pin(mur_home, a).map(|dir| scan(&dir, a)))
@@ -186,9 +218,24 @@ pub fn cmd_list(mur_home: &Path, agent: Option<&str>) -> Result<()> {
         check_agent(a)?;
     }
     let found = find(mur_home, agent);
-    if found.is_empty() {
+    let legacy = find_legacy(mur_home, agent);
+    if found.is_empty() && legacy.is_empty() {
         println!("no pending fleet proposals");
         return Ok(());
+    }
+    if !legacy.is_empty() {
+        println!(
+            "{} proposal(s) from before proposal ids were lengthened cannot be reviewed; ask \
+             the agent to propose again, then discard each one:",
+            legacy.len()
+        );
+        for (a, id) in &legacy {
+            println!("    mur fleet proposal decline {a} {id}");
+        }
+        if found.is_empty() {
+            return Ok(());
+        }
+        println!();
     }
     for f in &found {
         let p = &f.proposal;
@@ -224,7 +271,7 @@ pub(crate) fn terminal_safe(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         let invisible = matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'
-            | '\u{2066}'..='\u{2069}' | '\u{FEFF}');
+            | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{061C}' | '\u{FEFF}');
         if (c.is_control() && c != '\n' && c != '\t') || invisible {
             out.extend(c.escape_unicode());
         } else {
@@ -489,7 +536,11 @@ fn prune_history(history: &Path, newest: &Path) {
 
 pub fn cmd_decline(mur_home: &Path, agent: &str, id: &str) -> Result<()> {
     check_agent(agent)?;
-    check_id(id)?;
+    // An old-format id names a file that can only be discarded, so decline —
+    // unlike show and accept — takes it.
+    if !is_legacy_proposal_id(id) {
+        check_id(id)?;
+    }
     let name = format!("{id}.yaml");
     let missing = || anyhow::anyhow!("no fleet proposal {id:?} from agent '{agent}'");
     // Checked and removed through one pinned handle: only a regular file
