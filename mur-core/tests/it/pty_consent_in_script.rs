@@ -92,6 +92,10 @@ fn allow_pty_in_script(mur_home: &Path, name: &str) -> std::io::Result<String> {
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 let _ = child.kill();
+                let note = format!(
+                    "\n[test] script timed out after {RUN_DEADLINE:?}; prompt seen: {typed}\n"
+                );
+                transcript.extend_from_slice(note.as_bytes());
                 break;
             }
         }
