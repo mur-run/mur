@@ -219,3 +219,65 @@ fn linux_drops_a_symlink_grant_whose_target_contains_the_deny() {
         policy.dropped
     );
 }
+
+#[test]
+fn a_deny_on_a_pty_device_withholds_the_grant_and_reports_it() {
+    for deny in ["/dev/ptmx", "/dev/pts", "/dev/pts/3", "/dev"] {
+        let mut out = Vec::new();
+        assert!(
+            !effective_pty(true, &[p("/x"), p(deny)], &mut out),
+            "{deny}"
+        );
+        assert_eq!(out.len(), 1, "{deny}");
+        assert_eq!(out[0].path, deny);
+        assert_eq!(out[0].verb, mur_common::agent::DroppedGrant::PTY_VERB);
+    }
+}
+
+#[test]
+fn unrelated_denies_leave_the_pty_grant_alone() {
+    let mut out = Vec::new();
+    assert!(effective_pty(
+        true,
+        &[p("/dev/ptmx-other"), p("/w")],
+        &mut out
+    ));
+    // Not granted: nothing was withheld, so nothing is reported.
+    assert!(!effective_pty(false, &[p("/dev/ptmx")], &mut out));
+    assert!(out.is_empty());
+}
+
+/// Linux withholds through `from_entitlements`; macOS keeps the grant because
+/// its SBPL deny already wins (`user_fs_deny_on_ptmx_beats_the_pty_allows`).
+#[test]
+fn from_entitlements_withholds_pty_only_where_denies_cannot_be_carved() {
+    let tmp = tempfile::tempdir().unwrap();
+    let agent_home = tmp.path().join("mur").join("agents").join("a");
+    std::fs::create_dir_all(&agent_home).unwrap();
+    let mut ent = mur_common::agent::AgentProfile::default_for_tests().entitlements;
+    ent.processes.pty = true;
+    assert!(SandboxPolicy::from_entitlements(&ent, &agent_home).pty);
+    ent.filesystem.deny = vec!["/dev/ptmx".into()];
+    let policy = SandboxPolicy::from_entitlements(&ent, &agent_home);
+    assert_eq!(policy.pty, super::super::DENY_CARVES_GRANTS);
+}
+
+/// The denied slave need not exist when the agent starts, and the deny may
+/// name it through a link.
+#[cfg(unix)]
+#[test]
+fn a_deny_on_a_missing_slave_behind_an_alias_withholds_pty() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(tmp.path()).unwrap();
+    let alias = root.join("terminals");
+    std::os::unix::fs::symlink("/dev/pts", &alias).unwrap();
+    let missing = alias.join("no-such-slave");
+    assert!(pty_denied_by(&[missing]).is_some());
+    let dotted = root.join("absent/../terminals/no-such-slave");
+    assert!(pty_denied_by(&[dotted]).is_some());
+    // Controls: a missing path elsewhere, and a `..` that does resolve.
+    let elsewhere = root.join("absent/child");
+    let resolvable = root.join("terminals-dir/..");
+    std::fs::create_dir(root.join("terminals-dir")).unwrap();
+    assert!(pty_denied_by(&[elsewhere, resolvable]).is_none());
+}

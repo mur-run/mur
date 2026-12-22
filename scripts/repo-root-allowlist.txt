@@ -43,6 +43,7 @@ mur-mobile-app
 mur-mobile-sdk
 mur-monitor
 mur-open-items
+mur-pty
 mur-ssh-request
 mur-fleet-shared
 mur-browser-request

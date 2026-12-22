@@ -118,8 +118,10 @@ pub fn cmd_perm_show(name: &str, section: Option<&str>) -> Result<()> {
 /// `processes.pty` in the words of spec 2026-12-06 (`pty: on`), with the same
 /// platform caveat `mur agent doctor` prints. `pty: false` is not serialized,
 /// so without this line an off grant would be invisible in `perm show`.
+/// The profile alone says nothing about a running broker, so `broker` is
+/// unknown here; `mur agent doctor` is where "broker down" surfaces.
 fn pty_show_line(granted: bool) -> &'static str {
-    super::doctor::pty_line(granted).unwrap_or("pty: off")
+    super::doctor::pty_line(granted, None, false).unwrap_or("pty: off")
 }
 
 /// The wire names plus the two spellings people type for the fourth mode.

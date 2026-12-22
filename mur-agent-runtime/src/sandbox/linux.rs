@@ -130,6 +130,47 @@ pub fn apply_linux(policy: &SandboxPolicy) -> anyhow::Result<SandboxStatus> {
     })
 }
 
+/// The PTY broker's own seal (spec 2026-12-06 D2L): read+write beneath
+/// `/dev/ptmx` and `/dev/pts` and nothing else, every TCP connect and bind
+/// refused, no exec, plus the same seccomp denylist as an agent. The broker
+/// is unconfined until this runs, so it refuses to serve unless Landlock
+/// reports enforcement.
+#[cfg(target_os = "linux")]
+pub(crate) fn confine_pty_broker() -> anyhow::Result<()> {
+    use landlock::{PathBeneath, PathFd};
+    let abi = ABI::V4;
+    let created = Ruleset::default()
+        .handle_access(AccessFs::from_all(abi))
+        .context("handle AccessFs")?
+        .handle_access(AccessNet::from_all(abi))
+        .context("handle AccessNet")?
+        .create()
+        .context("create broker ruleset")?;
+    let file_rw = AccessFs::from_file(abi) & !AccessFs::Execute;
+    let dir_rw = AccessFs::from_all(abi) & !AccessFs::Execute;
+    let created = created
+        .add_rule(PathBeneath::new(
+            PathFd::new(PTMX).context("open /dev/ptmx")?,
+            file_rw,
+        ))
+        .context("add /dev/ptmx rule")?
+        .add_rule(PathBeneath::new(
+            PathFd::new(PTS_DIR).context("open /dev/pts")?,
+            dir_rw,
+        ))
+        .context("add /dev/pts rule")?;
+    let status = created.restrict_self().context("restrict_self")?;
+    if matches!(status.ruleset, RulesetStatus::NotEnforced) {
+        anyhow::bail!("Landlock not enforced; refusing to serve PTYs unconfined");
+    }
+    apply_seccomp_denylist()
+}
+
+#[cfg(target_os = "linux")]
+const PTMX: &str = "/dev/ptmx";
+#[cfg(target_os = "linux")]
+const PTS_DIR: &str = "/dev/pts";
+
 /// Install one rule source with `access`, except that a grant above a denied
 /// `mur` CLI file gets `access` minus `Execute`, and `Execute` alone goes to
 /// that grant carved around the denied files. See
@@ -321,6 +362,8 @@ pub(crate) fn partition_read_grants(
 mod credential_link_probe;
 #[cfg(all(test, target_os = "linux"))]
 mod literal_exec_probe;
+#[cfg(all(test, target_os = "linux"))]
+mod pty_broker_seal_probe;
 #[cfg(all(test, target_os = "linux"))]
 mod redirected_interp_probe;
 #[cfg(all(test, target_os = "linux"))]

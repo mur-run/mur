@@ -75,6 +75,8 @@ pub(crate) mod murmurd;
 pub mod notes_cmd;
 pub(crate) mod official;
 pub mod project;
+#[cfg(unix)]
+pub mod pty;
 pub(crate) mod reindex;
 pub(crate) mod search;
 pub(crate) mod server_cmd;

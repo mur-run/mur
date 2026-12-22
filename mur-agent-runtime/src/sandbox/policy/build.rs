@@ -691,6 +691,11 @@ impl SandboxPolicy {
         // Export only what the kernel still grants: a later carve may have
         // pulled the path out of `fs_write`.
         let scratch_dir = scratch_dir.filter(|d| fs_write.contains(d));
+        let pty = if DENY_CARVES_GRANTS {
+            ent.processes.pty
+        } else {
+            super::deny_carve::effective_pty(ent.processes.pty, &user_denies, &mut dropped)
+        };
         SandboxPolicy {
             dropped,
             fs_read,
@@ -712,7 +717,7 @@ impl SandboxPolicy {
             dropped_grants,
             dropped_read_grants,
             fleet_conversations_grant: fleet_run_enabled,
-            pty: ent.processes.pty,
+            pty,
         }
     }
 }

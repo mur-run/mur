@@ -229,6 +229,13 @@ pub async fn run(cli: Cli) -> Result<()> {
                 std::process::exit(code);
             }
         }
+        #[cfg(unix)]
+        Commands::Pty { action } => {
+            let code = cmd::pty::run(action)?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+        }
         Commands::Track { action } => cmd::track::run(&crate::paths::mur_root(None), action)?,
         Commands::Shared { action } => cmd::shared::run(&crate::paths::mur_root(None), action)?,
         Commands::Identity { action } => cmd::identity::run(&crate::paths::mur_root(None), action)?,

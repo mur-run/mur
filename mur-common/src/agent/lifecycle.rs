@@ -331,9 +331,15 @@ fn default_env() -> Option<String> {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct DroppedGrant {
     pub path: String,
-    /// `"read"` or `"write"`.
+    /// `"read"`, `"write"`, `"spawn"`, `"deny"` or [`DroppedGrant::PTY_VERB`].
     pub verb: String,
     pub reason: String,
+}
+
+impl DroppedGrant {
+    /// `processes.pty` was withheld because `fs_deny` covers a PTY device;
+    /// `path` is the deny entry.
+    pub const PTY_VERB: &'static str = "pty";
 }
 
 /// Digest of the filesystem half of a profile's entitlements.
@@ -397,7 +403,7 @@ pub struct SandboxRecord {
     /// remain — the agent then has MORE access than its profile grants, which
     /// is the opposite of every other failure here and the one worth shouting.
     pub enforcing: bool,
-    /// `"macos-sbpl"`, `"linux-landlock"`, `"advisory-only"`, …
+    /// `"macos-sbpl"`, `"linux-landlock-v4"`, `"advisory-only"`, …
     pub mode: String,
     /// Digest of `entitlements.filesystem` as sealed. Comparing it against the
     /// profile on disk answers "were grants changed since this agent started"
@@ -413,6 +419,13 @@ pub struct SandboxRecord {
     /// Grants that did not reach the kernel. Empty is the normal case.
     #[serde(default)]
     pub dropped: Vec<DroppedGrant>,
+    /// Linux PTY broker state (spec 2026-12-06 D2L). `None` = no broker
+    /// applies: no `processes.pty`, a user `fs_deny` on the PTY devices (see
+    /// [`DroppedGrant::PTY_VERB`]), a platform that allocates PTYs in the
+    /// sandbox directly, or a lock written before this field existed.
+    /// `Some(false)` = the grant is on but the broker failed to start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pty_broker: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -553,6 +566,7 @@ mod tests {
                 verb: "write".into(),
                 reason: "path does not exist on disk".into(),
             }],
+            pty_broker: Some(false),
         };
         let back: SandboxRecord =
             serde_json::from_str(&serde_json::to_string(&rec).unwrap()).unwrap();

@@ -239,8 +239,8 @@ pub struct SandboxPolicy {
     /// plain `fs_write` entry, indistinguishable from a hand-written one.
     pub fleet_conversations_grant: bool,
     /// `entitlements.processes.pty`: the agent may allocate pseudo-terminals.
-    /// macOS adds the extension-scoped PTY rules; Linux stays inert until the
-    /// broker lands, and never gets a path grant.
+    /// macOS adds the extension-scoped PTY rules; Linux never gets a path
+    /// grant and starts a PTY broker instead (`sandbox::pty_broker`).
     pub pty: bool,
 }
 

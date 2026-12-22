@@ -435,13 +435,19 @@ pub(super) fn prepare_and_seal(
     // oracle is started now so it stays unconfined; see its module doc.
     #[cfg(target_os = "linux")]
     crate::sandbox::ppid_oracle::install_before_seal();
-    let sandbox_record = match crate::sandbox::apply(
+    // Built once: the broker decision below and the installed seal must agree.
+    let policy = crate::sandbox::build_policy(
         &profile.inner.entitlements,
         agent_home,
         &extra_ports,
         &loopback_ports,
         &extra_write_paths,
-    ) {
+    );
+    // Spec 2026-12-06 D2L: Linux PTYs come from a broker started now, while
+    // `/dev/ptmx` is still openable; the seal never grants it by path.
+    // The policy's `pty`, not the profile's: a user `fs_deny` may withhold it.
+    let pty_broker = pty_broker_before_seal(policy.pty);
+    let sandbox_record = match crate::sandbox::apply_built(&policy, agent_home) {
         Ok(status) => {
             if !status.enforcing && fail_closed {
                 anyhow::bail!(
@@ -465,6 +471,7 @@ pub(super) fn prepare_and_seal(
                 granted_digest,
                 granted_spawn_dirs_digest,
                 dropped: status.dropped,
+                pty_broker,
             })
         }
         Err(e) => {
@@ -492,6 +499,7 @@ pub(super) fn prepare_and_seal(
                 granted_digest,
                 granted_spawn_dirs_digest,
                 dropped: Vec::new(),
+                pty_broker,
             })
         }
     };
@@ -636,6 +644,21 @@ fn o2_client(agent_home: &Path) -> Option<crate::tools::ssh_client_env::SshClien
         );
     }
     c
+}
+
+/// Whether this agent's PTY broker is serving: `None` where no broker
+/// applies (no `pty` grant, or macOS, where D2 lets the agent call `openpty`
+/// itself), `Some(false)` when Linux needed one and it did not start.
+fn pty_broker_before_seal(pty: bool) -> Option<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        pty.then(|| crate::sandbox::pty_broker::install_before_seal(true))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pty;
+        None
+    }
 }
 
 /// Whether any MCP server this agent will spawn needs the loopback egress
