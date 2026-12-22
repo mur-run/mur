@@ -75,12 +75,19 @@
 //! closed. That window is accepted, not closed.
 
 use std::process::ExitStatus;
-#[cfg(unix)]
-use std::time::Duration;
 
 use super::owned::{self, OwnedPid};
 #[cfg(unix)]
 use super::unconfirmed::{GroupKill, UnconfirmedExit};
+
+#[cfg(unix)]
+mod observe;
+#[cfg(unix)]
+pub(super) use observe::has_exited;
+#[cfg(unix)]
+use observe::{
+    Backoff, LINGER_PACE, OBSERVE_BACKOFF, Observed, Pace, exited_unreaped, is_echild, observe_exit,
+};
 
 /// A spawned child together with the claim on its pid.
 ///
@@ -481,12 +488,6 @@ fn kill_group(claim: OwnedPid) -> GroupKill {
     super::run::try_signal_group(claim, super::run::SIGKILL_NUM)
 }
 
-/// `ECHILD`: the child is no longer ours to wait for.
-#[cfg(unix)]
-fn is_echild(e: &std::io::Error) -> bool {
-    e.raw_os_error() == Some(libc::ECHILD)
-}
-
 /// The outcome of one [`Waiter::try_reap`].
 #[cfg(unix)]
 enum Reap {
@@ -602,173 +603,6 @@ impl Drop for Waiter {
         drop(std::mem::take(&mut self._before_child_drop));
         // SAFETY: dropped exactly once, here, and never touched again.
         unsafe { std::mem::ManuallyDrop::drop(&mut self.child) };
-    }
-}
-
-/// Doubling pauses between retries, capped.
-#[cfg(unix)]
-#[derive(Debug, Clone, Copy)]
-struct Pace {
-    /// Pause after the first failure.
-    initial: Duration,
-    /// No pause is longer than this.
-    max: Duration,
-}
-
-#[cfg(unix)]
-impl Pace {
-    /// The pause after `pause`.
-    fn grow(self, pause: Duration) -> Duration {
-        (pause * 2).min(self.max)
-    }
-}
-
-/// How hard to retry a failed observation before giving up on it.
-#[cfg(unix)]
-#[derive(Debug, Clone, Copy)]
-struct Backoff {
-    /// Total observation attempts, the first included.
-    attempts: usize,
-    /// Pauses between attempts, and later between `try_wait` retries.
-    pace: Pace,
-}
-
-/// Eight attempts, so seven pauses: 20, 40, 80, 160, 320, 500, 500 ms
-/// (1.62 s in all) — the 500 ms cap is reached.
-#[cfg(unix)]
-const OBSERVE_BACKOFF: Backoff = Backoff {
-    attempts: 8,
-    pace: Pace {
-        initial: Duration::from_millis(20),
-        max: Duration::from_millis(500),
-    },
-};
-
-/// How often [`Waiter::linger`] retries the reap and the kill: 1 s doubling
-/// to 30 s. Unbounded in count; the group may resist for a long time.
-#[cfg(unix)]
-const LINGER_PACE: Pace = Pace {
-    initial: Duration::from_secs(1),
-    max: Duration::from_secs(30),
-};
-
-/// How often to look when `SIGCHLD` cannot be awaited. The count is not
-/// bounded (the child may run for hours), the pause is: 10 ms doubling to
-/// 200 ms.
-#[cfg(unix)]
-const POLL_PACE: Pace = Pace {
-    initial: Duration::from_millis(10),
-    max: Duration::from_millis(200),
-};
-
-/// What the observation concluded about the child.
-#[cfg(unix)]
-enum Observed {
-    /// Terminated and not yet reaped.
-    Exited,
-    /// `ECHILD`: not our child any more; nothing left to protect.
-    NotOurs,
-    /// Every attempt failed; the child's state is unknown.
-    Unknown,
-}
-
-/// Observe `pid`'s exit, retrying failures with doubling pauses.
-#[cfg(unix)]
-async fn observe_exit<F, Fut>(pid: u32, observe: &mut F, backoff: Backoff) -> Observed
-where
-    F: FnMut(u32) -> Fut,
-    Fut: Future<Output = std::io::Result<()>>,
-{
-    let mut pause = backoff.pace.initial;
-    for attempt in 1..=backoff.attempts {
-        match observe(pid).await {
-            Ok(()) => return Observed::Exited,
-            Err(e) if is_echild(&e) => return Observed::NotOurs,
-            Err(e) => {
-                tracing::debug!(pid, attempt, error = %e, "shell: could not observe exit without reaping");
-                if attempt < backoff.attempts {
-                    tokio::time::sleep(pause).await;
-                    pause = backoff.pace.grow(pause);
-                }
-            }
-        }
-    }
-    Observed::Unknown
-}
-
-/// Resolve once `pid` (our own child) has terminated, leaving it a zombie.
-///
-/// Wakes on `SIGCHLD`; if that cannot be subscribed to, or its stream ends,
-/// it polls [`has_exited`] on [`POLL_PACE`] instead. Only a failing `waitid`
-/// is an error.
-#[cfg(unix)]
-async fn exited_unreaped(pid: u32) -> std::io::Result<()> {
-    use tokio::signal::unix::{SignalKind, signal};
-    // Subscribe before the first check: an exit between the check and the
-    // subscription would otherwise never wake us.
-    let sigchld = match signal(SignalKind::child()) {
-        Ok(s) => Some(s),
-        Err(e) => {
-            tracing::debug!(pid, error = %e, "shell: no SIGCHLD listener; polling for the exit");
-            None
-        }
-    };
-    exited_unreaped_via(pid, sigchld, POLL_PACE).await
-}
-
-/// [`exited_unreaped`] with the signal stream injectable (`None`: poll).
-#[cfg(unix)]
-async fn exited_unreaped_via(
-    pid: u32,
-    mut sigchld: Option<tokio::signal::unix::Signal>,
-    poll: Pace,
-) -> std::io::Result<()> {
-    let mut pause = poll.initial;
-    loop {
-        if has_exited(pid)? {
-            return Ok(());
-        }
-        // `SIGCHLD` is coalesced and shared with every other child, so a
-        // wake-up only means "check again".
-        if let Some(s) = sigchld.as_mut() {
-            if s.recv().await.is_some() {
-                continue;
-            }
-            // The stream ended: fall back to polling.
-            sigchld = None;
-        }
-        tokio::time::sleep(pause).await;
-        pause = poll.grow(pause);
-    }
-}
-
-/// Has `pid` terminated? Never reaps it (`WNOWAIT`) and never blocks.
-#[cfg(unix)]
-pub(super) fn has_exited(pid: u32) -> std::io::Result<bool> {
-    loop {
-        // SAFETY: `siginfo_t` is plain data and all-zero is a valid value;
-        // `waitid` only writes into it.
-        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-        // SAFETY: a query on our own child with a valid out-pointer. WNOWAIT
-        // leaves the child waitable, so tokio's later `wait` still reaps it.
-        let rc = unsafe {
-            libc::waitid(
-                libc::P_PID,
-                pid as libc::id_t,
-                &mut info,
-                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-            )
-        };
-        if rc == 0 {
-            // With WNOHANG, "nothing to report" is rc 0 and a zero `si_pid`.
-            // SAFETY: `waitid` filled `info` for a child-state change, or
-            // left it zeroed; `si_pid` is valid for both.
-            return Ok(unsafe { info.si_pid() } != 0);
-        }
-        let e = std::io::Error::last_os_error();
-        if e.kind() != std::io::ErrorKind::Interrupted {
-            return Err(e);
-        }
     }
 }
 

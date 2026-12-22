@@ -13,6 +13,7 @@ use super::super::owned;
 use super::super::run::{
     SIGKILL_NUM, ShellEnd, alive, end_of_wait, signal_group, spawn, spawn_argv,
 };
+use super::observe::exited_unreaped_via;
 use super::*;
 
 /// Bound on every wait here, so a regression fails instead of hanging.
