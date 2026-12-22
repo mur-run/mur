@@ -211,10 +211,13 @@ async fn the_fallback_reaps_a_zombie_and_drops_the_claim() {
         .await
         .expect("exits")
         .expect("observe");
-    let status = tokio::time::timeout(LIMIT, waiter.reap_unconfirmed(FAST, |c| c.try_wait()))
-        .await
-        .expect("reaped")
-        .expect("status");
+    let status = tokio::time::timeout(
+        LIMIT,
+        waiter.reap_unconfirmed(FAST, |c| c.try_wait(), kill_group),
+    )
+    .await
+    .expect("reaped")
+    .expect("status");
     assert_eq!(status.code(), Some(7));
     assert!(!owned::owns(claim));
     assert!(waiter.released, "the waiter forgot the claim was settled");
@@ -244,7 +247,7 @@ async fn a_persistent_try_wait_error_kills_under_the_claim_and_ends() {
         }
         Err(std::io::Error::other("injected try_wait failure"))
     };
-    let err = tokio::time::timeout(LIMIT, waiter.reap_unconfirmed(FAST, broken))
+    let err = tokio::time::timeout(LIMIT, waiter.reap_unconfirmed(FAST, broken, kill_group))
         .await
         .expect("a persistent try_wait error must not hang the wait")
         .expect_err("an unconfirmed reap is not a status");
@@ -264,6 +267,87 @@ async fn a_persistent_try_wait_error_kills_under_the_claim_and_ends() {
         .expect("still our unreaped child");
     assert!(!owned::owns(claim), "claim kept after the group was killed");
     assert!(waiter.released, "the waiter forgot it released the claim");
+}
+
+/// A group kill that is denied (EPERM for every member) must not release
+/// the claim: the group may still be running. The wait still ends with an
+/// error that says so, and `linger` then keeps the claim until a later kill
+/// goes through, every kill attempt running under the live claim.
+#[tokio::test]
+async fn a_denied_kill_keeps_the_claim_until_a_kill_lands() {
+    let mut waiter = spawn("sleep 30", None).await.expect("spawn");
+    let claim = waiter.claim();
+    let broken =
+        |_: &mut tokio::process::Child| Err(std::io::Error::other("injected try_wait failure"));
+    let err = tokio::time::timeout(LIMIT, waiter.reap_unconfirmed(FAST, broken, |_| false))
+        .await
+        .expect("a denied kill must not hang the wait")
+        .expect_err("an unconfirmed reap is not a status");
+    assert!(
+        err.to_string().contains("could not be killed"),
+        "misleading error: {err}"
+    );
+    assert!(
+        owned::owns(claim),
+        "claim released although the kill was denied"
+    );
+    assert!(
+        !waiter.released,
+        "the waiter claims a release that did not happen"
+    );
+
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let a = Arc::clone(&attempts);
+    let kill = move |c: owned::OwnedPid| {
+        assert!(owned::owns(c), "a kill ran without the claim");
+        // Denied once more, then it lands.
+        a.fetch_add(1, Ordering::SeqCst) >= 1 && kill_group(c)
+    };
+    tokio::time::timeout(LIMIT, waiter.linger(FAST.pace, broken, kill))
+        .await
+        .expect("linger never confirmed the kill");
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        2,
+        "linger stopped before a kill landed"
+    );
+    assert!(!owned::owns(claim), "claim kept after the kill landed");
+}
+
+/// Only consecutive `try_wait` failures count toward the kill: an `Ok(None)`
+/// between them (the child confirmed running) resets the count, so a long
+/// job with scattered failures is reaped normally, never killed.
+#[tokio::test]
+async fn scattered_try_wait_failures_do_not_add_up_to_a_kill() {
+    let mut waiter = spawn("exit 3", None).await.expect("spawn");
+    let claim = waiter.claim();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let n = Arc::clone(&calls);
+    // Rounds of (attempts - 1) failures and one "still running", three times
+    // over — far more failures in all than `attempts` — then the real reap.
+    let round = FAST.attempts;
+    let flaky = move |c: &mut tokio::process::Child| {
+        let i = n.fetch_add(1, Ordering::SeqCst);
+        if i >= 3 * round {
+            return c.try_wait();
+        }
+        if i % round == round - 1 {
+            Ok(None)
+        } else {
+            Err(std::io::Error::other("injected try_wait failure"))
+        }
+    };
+    let status = tokio::time::timeout(
+        LIMIT,
+        waiter.reap_unconfirmed(FAST, flaky, |_| {
+            panic!("scattered failures killed the group")
+        }),
+    )
+    .await
+    .expect("reaped")
+    .expect("status");
+    assert_eq!(status.code(), Some(3));
+    assert!(!owned::owns(claim));
 }
 
 /// The fallback boundary: a cancel that races the reap is refused, because

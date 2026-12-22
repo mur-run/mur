@@ -33,6 +33,9 @@
 //!     state is unconfirmed. The retries are bounded too: once they run out
 //!     the group is killed *while the claim is still held*, and only then is
 //!     the claim released and the wait failed, so the job still ends (#3007).
+//!     If that kill is denied, the wait still fails but the claim is kept,
+//!     and a detached [`Waiter::linger`] keeps retrying the reap and the kill
+//!     until one is confirmed; only then is the claim released.
 //!     There is no other reap path in this module.
 //! - **A dropped `Waiter`** (abort, runtime shutdown, a task dropped before
 //!   its first poll) first `SIGKILL`s the child's whole group while the
@@ -202,7 +205,18 @@ impl Waiter {
                 before_reap(self.claim.pid());
                 self.child.wait().await
             }
-            Observed::Unknown => self.reap_unconfirmed(backoff, |c| c.try_wait()).await,
+            Observed::Unknown => {
+                let result = self
+                    .reap_unconfirmed(backoff, |c| c.try_wait(), kill_group)
+                    .await;
+                // Still claimed: the group could not be killed. The job ends
+                // now; the claim stays until the reap or the kill is
+                // confirmed, in the background.
+                if !self.released {
+                    tokio::spawn(self.linger(LINGER_PACE, |c| c.try_wait(), kill_group));
+                }
+                result
+            }
         }
     }
 
@@ -219,12 +233,22 @@ impl Waiter {
     /// leaves the child a zombie nobody reaped, which keeps its number taken
     /// until tokio's orphan reaper collects it after the `Child` drops.
     ///
-    /// `try_wait` is injectable so a test can make it fail persistently.
+    /// The failures counted are consecutive: an `Ok(None)` (confirmed still
+    /// running) resets the count, so scattered failures over a long run never
+    /// add up to a kill.
+    ///
+    /// If the kill itself fails (`killpg` denied for every member), the claim
+    /// is **kept** — the group may still be running — and the error says so.
+    /// `released` stays `false`, and the caller hands the `Waiter` to
+    /// [`Waiter::linger`].
+    ///
+    /// `try_wait` and `kill` are injectable so a test can make them fail.
     #[cfg(unix)]
     async fn reap_unconfirmed(
         &mut self,
         backoff: Backoff,
         mut try_wait: impl FnMut(&mut tokio::process::Child) -> std::io::Result<Option<ExitStatus>>,
+        kill: impl FnOnce(OwnedPid) -> bool,
     ) -> std::io::Result<ExitStatus> {
         let pace = backoff.pace;
         tracing::warn!(
@@ -250,12 +274,13 @@ impl Waiter {
                     self.released = true;
                     return Err(e);
                 }
-                Ok(None) => {}
+                // Confirmed running: only consecutive failures count.
+                Ok(None) => failures = 0,
                 // Unconfirmed: the child may be alive, so the claim stays.
                 Err(e) => {
                     failures += 1;
                     if failures >= backoff.attempts {
-                        return Err(self.give_up_unconfirmed(failures, e));
+                        return Err(self.give_up_unconfirmed(failures, e, kill));
                     }
                     tracing::debug!(pid = claim.pid(), error = %e, "shell: try_wait failed; retrying");
                 }
@@ -266,23 +291,96 @@ impl Waiter {
     }
 
     /// The end of [`Waiter::reap_unconfirmed`]'s retries: kill the group under
-    /// the still-held claim, then release it, and say why the wait failed.
+    /// the still-held claim, release it only if the kill went through, and
+    /// say why the wait failed.
     #[cfg(unix)]
-    fn give_up_unconfirmed(&mut self, failures: usize, last: std::io::Error) -> std::io::Error {
-        let killed = super::run::signal_group(self.claim, super::run::SIGKILL_NUM);
+    fn give_up_unconfirmed(
+        &mut self,
+        failures: usize,
+        last: std::io::Error,
+        kill: impl FnOnce(OwnedPid) -> bool,
+    ) -> std::io::Error {
+        let pid = self.claim.pid();
+        if kill(self.claim) {
+            tracing::warn!(
+                pid,
+                failures,
+                error = %last,
+                "shell: try_wait keeps failing; killed the group under its claim and gave up the wait"
+            );
+            // After the kill, never before: the claim is what kept the number ours.
+            self.release();
+            return std::io::Error::other(format!(
+                "exit not confirmed after {failures} failed reaps; process group killed: {last}"
+            ));
+        }
         tracing::warn!(
-            pid = self.claim.pid(),
+            pid,
             failures,
-            killed,
             error = %last,
-            "shell: try_wait keeps failing; killed the group under its claim and gave up the wait"
+            "shell: try_wait keeps failing and the group could not be killed; keeping the claim"
         );
-        // After the kill, never before: the claim is what kept the number ours.
-        self.release();
         std::io::Error::other(format!(
-            "exit not confirmed after {failures} failed reaps; process group killed: {last}"
+            "exit not confirmed after {failures} failed reaps; process group could not be \
+             killed and may still be running (pid {pid} stays claimed): {last}"
         ))
     }
+
+    /// After [`Waiter::reap_unconfirmed`] gave up without a kill: keep trying,
+    /// on a slow pace, until the reap is confirmed (`Ok(Some)` or `ECHILD`,
+    /// the claim leaving the table under the lock as before) or the group is
+    /// killed under the still-held claim — then release. No path here
+    /// releases the claim on anything less (#3007).
+    ///
+    /// Runs detached; a runtime shutdown that drops it hands over to `Drop`,
+    /// which tries the group kill once more and releases, as for any other
+    /// dropped `Waiter`.
+    #[cfg(unix)]
+    async fn linger(
+        mut self,
+        pace: Pace,
+        mut try_wait: impl FnMut(&mut tokio::process::Child) -> std::io::Result<Option<ExitStatus>>,
+        mut kill: impl FnMut(OwnedPid) -> bool,
+    ) {
+        let claim = self.claim;
+        let mut pause = pace.initial;
+        loop {
+            tokio::time::sleep(pause).await;
+            pause = pace.grow(pause);
+            let reaped = owned::reap_and_release(
+                claim,
+                || try_wait(&mut self.child),
+                |e| e.raw_os_error() == Some(libc::ECHILD),
+            );
+            match reaped {
+                Ok(Some(_)) => {
+                    self.released = true;
+                    return;
+                }
+                Err(e) if e.raw_os_error() == Some(libc::ECHILD) => {
+                    self.released = true;
+                    return;
+                }
+                // Not reaped: the claim is still ours, so a kill is safe.
+                Ok(None) | Err(_) => {
+                    if kill(claim) {
+                        tracing::info!(
+                            pid = claim.pid(),
+                            "shell: lingering group killed; claim released"
+                        );
+                        self.release();
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The real group kill, `SIGKILL` under the claim.
+#[cfg(unix)]
+fn kill_group(claim: OwnedPid) -> bool {
+    super::run::signal_group(claim, super::run::SIGKILL_NUM)
 }
 
 impl Drop for Waiter {
@@ -343,6 +441,14 @@ const OBSERVE_BACKOFF: Backoff = Backoff {
         initial: Duration::from_millis(20),
         max: Duration::from_millis(500),
     },
+};
+
+/// How often [`Waiter::linger`] retries the reap and the kill: 1 s doubling
+/// to 30 s. Unbounded in count; the group may resist for a long time.
+#[cfg(unix)]
+const LINGER_PACE: Pace = Pace {
+    initial: Duration::from_secs(1),
+    max: Duration::from_secs(30),
 };
 
 /// How often to look when `SIGCHLD` cannot be awaited. The count is not
