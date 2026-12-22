@@ -399,8 +399,9 @@
   not confined either way and doctor says `pty: on (no sandbox on this
   platform: nothing is enforced)`. A path you list under `fs_deny` (for example
   `/dev/ptmx`) still wins over the grant: on Linux a deny touching `/dev/ptmx`
-  or `/dev/pts` means the helper is never started, and doctor says `pty: off`. Give tmux a socket under the agent's
-  own `$TMPDIR` (`tmux -S "$TMPDIR/<name>.sock"`), never the shared default.
+  or `/dev/pts` means the helper is never started, and doctor says `pty: off`.
+  Give tmux a socket under the agent's own `$TMPDIR`
+  (`tmux -S "$TMPDIR/<name>.sock"`), never the shared default.
 - **A sealed agent's commits still refresh `mur project search`** — the
   `post-commit` hook re-indexes the repo, but a sealed agent can't write
   `~/.mur/indexes/codebase/`, so its commits used to leave the index stale
