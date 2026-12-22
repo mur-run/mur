@@ -5,7 +5,6 @@
 //! the agent. The patch is consumed by `TaskRunner::apply_post_tool_use` in the
 //! agentic loop (same path as B0 rule 8), so the end-to-end offload is now effective.
 
-use std::ffi::OsStr;
 use std::path::PathBuf;
 
 use tokio_util::sync::CancellationToken;
@@ -68,21 +67,12 @@ impl CompressHook {
         self
     }
 
-    /// Can the model reach the stub's retrieval route from this turn? An MCP
-    /// route always can. The bash route resolves `mur` against bash's cwd
-    /// (relative PATH components) on the PATH bash's child really gets, so it
-    /// is asked for this batch's cwd and PATH; with either unknown it is not
-    /// trusted.
+    /// Can the model reach the stub's retrieval route from this turn? Asked
+    /// of this batch's cwd and PATH ([`RetrieveRoutes::reachable_from`]).
     fn turn_can_retrieve(&self, ctx: &HookCtx) -> bool {
-        let Some(routes) = &self.routes else {
-            return true;
-        };
-        routes.mcp
-            || routes
-                .bash
-                .as_ref()
-                .zip(ctx.cwd.as_deref().zip(ctx.bash_path.as_deref()))
-                .is_some_and(|(bash, (cwd, path))| bash.runs_from(cwd, OsStr::new(path)))
+        self.routes.as_ref().is_none_or(|routes| {
+            routes.reachable_from(ctx.cwd.as_deref(), ctx.bash_path.as_deref())
+        })
     }
 }
 
@@ -242,7 +232,7 @@ mod tests {
         let bash = MurCliRoute::new(&p, home.path(), std::ffi::OsStr::new(".")).unwrap();
         let (_dir, h) = hook();
         let h = h.with_routes(RetrieveRoutes {
-            mcp: false,
+            mcp_tools: Vec::new(),
             bash: Some(bash),
         });
         let mut ctx = HookCtx::for_test_with_home(PathBuf::new(), 0);

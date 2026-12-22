@@ -12,7 +12,7 @@ use super::LlmError;
 /// without the rest: that validator also pins scheme, port and an exact route
 /// path, which is right for a subscription gateway and wrong for an arbitrary
 /// local inference server.
-fn host_is_loopback(url: &reqwest::Url) -> bool {
+pub(crate) fn host_is_loopback(url: &reqwest::Url) -> bool {
     match url.host() {
         Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
         Some(url::Host::Ipv4(ip)) => ip.is_loopback(),

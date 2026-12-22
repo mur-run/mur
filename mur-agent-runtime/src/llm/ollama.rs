@@ -69,6 +69,15 @@ impl OllamaClient {
             http,
         }
     }
+
+    /// POST to `url`. The local gateway is always told `x-mur-retrievable: 0`
+    /// (#2951), whatever the turn answered: this client sends no `tools`, so
+    /// the model cannot open an offload. Pass the turn's answer through once
+    /// tool calling is wired up here.
+    fn tagged_post(&self, url: &str) -> Result<reqwest::RequestBuilder, LlmError> {
+        let rb = self.http.post(url).map_err(LlmError::Http)?;
+        Ok(super::retrievable::tag(rb, &self.base_url, Some(false)))
+    }
 }
 
 /// The value for Ollama's top-level `think` field, or `None` to omit it.
@@ -124,9 +133,7 @@ impl LlmClient for OllamaClient {
             body["options"]["num_predict"] = json!(m);
         }
         let resp = self
-            .http
-            .post(&url)
-            .map_err(LlmError::Http)?
+            .tagged_post(&url)?
             .json(&body)
             .send()
             .await
@@ -186,9 +193,7 @@ impl LlmClient for OllamaClient {
             body["options"]["num_predict"] = json!(m);
         }
         let mut resp = self
-            .http
-            .post(&url)
-            .map_err(LlmError::Http)?
+            .tagged_post(&url)?
             .json(&body)
             .send()
             .await

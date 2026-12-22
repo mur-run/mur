@@ -21,6 +21,7 @@ pub mod loopback;
 mod max_tokens;
 pub mod ollama;
 pub mod openai;
+pub(crate) mod retrievable;
 pub mod stub;
 pub mod switchable;
 
@@ -277,6 +278,11 @@ pub struct LlmRequest {
     /// this is left unset. Narrowed to what the resolved model accepts by
     /// `mur_common::llm::supported_effort` at the client boundary.
     pub effort: Option<mur_common::llm::Effort>,
+    /// Whether THIS turn can open an offloaded output, for the model
+    /// gateway's `x-mur-retrievable` header (#2951). `None` (no turn
+    /// context) is sent as "no". See
+    /// [`retrievable`].
+    pub retrievable: Option<bool>,
 }
 
 #[derive(Debug, Clone)]

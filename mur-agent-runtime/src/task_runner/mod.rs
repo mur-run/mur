@@ -48,6 +48,7 @@ mod track_reclaim;
 mod turn_background;
 pub(crate) mod turn_models;
 pub mod turn_override;
+mod turn_retrieve;
 mod turn_track;
 mod unsettled;
 
@@ -393,6 +394,8 @@ pub struct TaskRunner {
     /// caller-supplied `TaskSpec.cwd` may move it to. `None` for runners built
     /// without tools (stubs, most tests): no cwd line in the prompt.
     session_cwd: Option<(crate::tools::fs_policy::SessionCwd, Vec<String>)>,
+    /// The agent's retrieval routes (`turn_retrieve.rs`); `None` = not asked.
+    retrieve_routes: Option<crate::hooks::builder::RetrieveRoutes>,
     /// Open per-turn tracks keyed by turn id (`turn_track.rs`). Opened before
     /// the prompt is assembled, closed by `settle_turn` — or swept by the
     /// run wrapper when the turn ends any other way.

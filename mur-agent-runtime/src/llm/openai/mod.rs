@@ -420,7 +420,11 @@ impl LlmClient for OpenAiClient {
 
         let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
         let resp = self
-            .apply_auth(self.http.post(&url).map_err(LlmError::Http)?)
+            .apply_auth(super::retrievable::tag(
+                self.http.post(&url).map_err(LlmError::Http)?,
+                &self.base_url,
+                req.retrievable,
+            ))
             .json(&body)
             .send()
             .await
@@ -487,7 +491,11 @@ impl LlmClient for OpenAiClient {
 
         let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
         let mut resp = self
-            .apply_auth(self.http.post(&url).map_err(LlmError::Http)?)
+            .apply_auth(super::retrievable::tag(
+                self.http.post(&url).map_err(LlmError::Http)?,
+                &self.base_url,
+                req.retrievable,
+            ))
             .json(&body)
             .send()
             .await

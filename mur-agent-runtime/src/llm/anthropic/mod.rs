@@ -452,11 +452,13 @@ impl LlmClient for AnthropicClient {
         let url = format!("{}/v1/messages", self.base_url);
         let resp = self
             .apply_auth(
-                self.http
-                    .post(&url)
-                    .map_err(LlmError::Http)?
-                    .header("anthropic-version", &self.version)
-                    .header("content-type", "application/json"),
+                super::retrievable::tag(
+                    self.http.post(&url).map_err(LlmError::Http)?,
+                    &self.base_url,
+                    req.retrievable,
+                )
+                .header("anthropic-version", &self.version)
+                .header("content-type", "application/json"),
             )
             .json(&body)
             .send()
@@ -495,11 +497,13 @@ impl LlmClient for AnthropicClient {
         let url = format!("{}/v1/messages", self.base_url);
         let mut resp = self
             .apply_auth(
-                self.http
-                    .post(&url)
-                    .map_err(LlmError::Http)?
-                    .header("anthropic-version", &self.version)
-                    .header("content-type", "application/json"),
+                super::retrievable::tag(
+                    self.http.post(&url).map_err(LlmError::Http)?,
+                    &self.base_url,
+                    req.retrievable,
+                )
+                .header("anthropic-version", &self.version)
+                .header("content-type", "application/json"),
             )
             .json(&body)
             .send()

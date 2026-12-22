@@ -98,3 +98,14 @@ fn is_agent_store_matches_only_agent_store_dirs() {
     assert!(!is_agent_store(&agent_stores_root(home)));
     assert!(!is_agent_store(&home.join("other").join("bob")));
 }
+
+/// #2951: only an explicit "no route" stops the gateway offloading; a caller
+/// that predates the header (absent) or sends junk keeps today's behaviour.
+#[test]
+fn only_an_explicit_no_refuses_offload() {
+    assert!(!may_offload(Some(RETRIEVABLE_NO)));
+    assert!(!may_offload(Some(" 0 ")));
+    assert!(may_offload(Some(RETRIEVABLE_YES)));
+    assert!(may_offload(None));
+    assert!(may_offload(Some("maybe")));
+}

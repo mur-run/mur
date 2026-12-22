@@ -108,6 +108,7 @@ impl TaskRunner {
             conversations: Mutex::new(ConversationStore::default()),
             channel_conversations: None,
             session_cwd: None,
+            retrieve_routes: None,
             turn_tracks: Mutex::new(HashMap::new()),
             track_roots: Default::default(),
             reviewer_registry: Default::default(),
