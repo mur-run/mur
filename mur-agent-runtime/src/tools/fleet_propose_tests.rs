@@ -54,6 +54,17 @@ impl Env {
             .collect()
     }
 
+    /// Temp files left in the proposal directory; `files` only sees `*.yaml`.
+    fn leftover_temps(&self) -> Vec<String> {
+        let dir = self.tool.agent_home.join(FLEET_PROPOSAL_DIR);
+        std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|f| f.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".tmp"))
+            .collect()
+    }
+
     async fn propose(&self, yaml: &str) -> Result<ToolOutput, ToolError> {
         self.tool
             .execute(serde_json::json!({
@@ -208,6 +219,11 @@ async fn a_failed_revision_keeps_the_previous_proposal() {
     let err = res.unwrap_err().to_string();
     assert!(err.contains("injected write failure"), "{err}");
     assert_eq!(e.files(), before, "the earlier proposal survives untouched");
+    assert_eq!(
+        e.leftover_temps(),
+        Vec::<String>::new(),
+        "temp file cleaned up"
+    );
 }
 
 /// Membership changes go through `mur fleet add/remove`, never a proposal.
@@ -223,65 +239,45 @@ async fn a_roster_change_is_refused_up_front() {
     assert!(e.proposals().is_empty());
 }
 
-thread_local! {
-    /// Set by a test to hold [`publish`] between writing the revision and
-    /// retiring the drafts it supersedes, widening the race window.
-    static PAUSE_BEFORE_SUPERSEDE: std::cell::Cell<Option<std::time::Duration>> =
-        const { std::cell::Cell::new(None) };
-}
-
-pub(super) fn pause_before_supersede() {
-    if let Some(d) = PAUSE_BEFORE_SUPERSEDE.with(std::cell::Cell::get) {
-        std::thread::sleep(d);
-    }
-}
-
 /// Review of PR #3025: two revisions of one fleet in flight at once. Each
 /// used to publish, then retire the other's file as superseded — both
 /// reported success and nothing was left pending. Exactly one complete
-/// proposal must survive.
+/// proposal must survive. Driven by probes, not sleeps: A is held after it
+/// wrote and before it retires, while B is made to contend. Fails if the
+/// per-fleet lock is removed (B then retires A's file, and A retires B's).
 #[test]
 fn overlapping_revisions_leave_one_complete_proposal() {
-    use std::sync::{Arc, Barrier};
     let e = env();
     let dir_path = e.tool.agent_home.join(FLEET_PROPOSAL_DIR);
     std::fs::create_dir_all(&dir_path).unwrap();
-    let barrier = Arc::new(Barrier::new(2));
     let revisions =
         ["two-a", "two-b"].map(|task| PROPOSED.replace("task: two", &format!("task: {task}")));
-    let handles: Vec<_> = revisions
-        .iter()
-        .cloned()
-        .map(|yaml| {
-            let (dir_path, barrier) = (dir_path.clone(), barrier.clone());
-            std::thread::spawn(move || {
-                let p = FleetProposal {
-                    fleet: "council".into(),
-                    base_sha256: content_sha256(CURRENT.as_bytes()),
-                    fleet_yaml: yaml,
-                    reason: None,
-                    reply_to: None,
-                    proposed_at: "2026-01-01T00:00:00Z".into(),
-                };
-                let body = serde_yaml_ng::to_string(&p).unwrap();
-                let dir = PinnedDir::open(&dir_path).unwrap();
-                PAUSE_BEFORE_SUPERSEDE.with(|c| c.set(Some(std::time::Duration::from_millis(200))));
-                barrier.wait();
-                publish(
-                    &dir,
-                    "council",
-                    &p.id(),
-                    body.as_bytes(),
-                    PROPOSAL_LOCK_WAIT,
-                    &AtomicBool::new(false),
-                )
-                .unwrap();
-            })
+    let spawn = |yaml: String, probe: Probe| {
+        let dir_path = dir_path.clone();
+        std::thread::spawn(move || {
+            let _probe = probe.install();
+            let (id, body) = proposal_body(&yaml);
+            let dir = PinnedDir::open(&dir_path).unwrap();
+            publish(
+                &dir,
+                "council",
+                &id,
+                body.as_bytes(),
+                PROPOSAL_LOCK_WAIT,
+                &AtomicBool::new(false),
+            )
         })
-        .collect();
-    for h in handles {
-        h.join().unwrap();
-    }
+    };
+    let (probe_a, events_a, resume_a) = Probe::new(Some(Event::Written));
+    let a = spawn(revisions[0].clone(), probe_a);
+    wait_for(&events_a, |ev| *ev == Event::Written);
+    let (probe_b, events_b, _) = Probe::new(None);
+    let b = spawn(revisions[1].clone(), probe_b);
+    // B has found the lock held, or (lock removed) already finished.
+    until_tries(&events_b, 2);
+    resume_a.send(()).unwrap();
+    a.join().unwrap().unwrap();
+    b.join().unwrap().unwrap();
     let ps = e.proposals();
     assert_eq!(ps.len(), 1, "exactly one revision stays pending: {ps:?}");
     assert!(revisions.contains(&ps[0].fleet_yaml), "{ps:?}");
@@ -323,8 +319,9 @@ fn a_lock_held_by_someone_else_times_out_instead_of_hanging() {
 }
 
 /// The other half of a bounded wait: a lock let go before the wait runs out
-/// is taken, and the revision lands. The lock is released only once the
-/// worker has tried and found it held, so a try-once lock always fails here.
+/// is taken, and the revision lands. `Try` is signalled before each attempt,
+/// so the lock is released only on the second one — proof the first found it
+/// held. A try-once lock never sends a second `Try` and fails here.
 #[test]
 fn a_lock_released_in_time_is_waited_for() {
     let e = env();
@@ -333,7 +330,7 @@ fn a_lock_released_in_time_is_waited_for() {
     let dir = PinnedDir::open(&dir_path).unwrap();
     let held = fleet_lock(&dir, "council").unwrap();
     fs2::FileExt::lock_exclusive(&held).unwrap();
-    let (probe, events, _) = Probe::new(false);
+    let (probe, events, _) = Probe::new(None);
     let (_, body) = proposal_body(PROPOSED);
     let worker = std::thread::spawn(move || {
         let _probe = probe.install();
@@ -346,7 +343,7 @@ fn a_lock_released_in_time_is_waited_for() {
             &AtomicBool::new(false),
         )
     });
-    assert_eq!(next_event(&events), Event::Try);
+    assert_eq!(until_tries(&events, 2), Event::Try);
     drop(held);
     worker.join().unwrap().unwrap();
     assert_eq!(e.proposals().len(), 1);
@@ -372,14 +369,17 @@ pub(super) enum Event {
     Try,
     /// Holds the lock; nothing written yet.
     Locked,
+    /// The revision is on disk; earlier drafts not yet retired.
+    Written,
     /// The blocking publish returned (`Err` carries the message).
     Finished(Result<(), String>),
 }
 
 struct ProbeInner {
     events: std::sync::Mutex<std::sync::mpsc::Sender<Event>>,
-    /// When set, the worker stops right after taking the lock until resumed.
-    resume: Option<std::sync::Mutex<std::sync::mpsc::Receiver<()>>>,
+    /// The event after which the worker stops until resumed, if any.
+    pause_at: Option<Event>,
+    resume: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
 }
 
 /// Per-call test hook: lets a test see exactly where a publish is and hold it
@@ -406,7 +406,7 @@ const PROBE_WAIT: Duration = Duration::from_secs(5);
 
 impl Probe {
     fn new(
-        pause_after_lock: bool,
+        pause_at: Option<Event>,
     ) -> (
         Self,
         std::sync::mpsc::Receiver<Event>,
@@ -416,7 +416,8 @@ impl Probe {
         let (resume_tx, resume_rx) = std::sync::mpsc::channel();
         let inner = ProbeInner {
             events: std::sync::Mutex::new(tx),
-            resume: pause_after_lock.then(|| std::sync::Mutex::new(resume_rx)),
+            pause_at,
+            resume: std::sync::Mutex::new(resume_rx),
         };
         (Self(std::sync::Arc::new(inner)), events, resume_tx)
     }
@@ -430,8 +431,14 @@ impl Probe {
         ProbeGuard
     }
 
+    /// Report `ev`; stop here if it is the pause point.
     fn emit(&self, ev: Event) {
+        let pause = self.0.pause_at.as_ref() == Some(&ev);
         let _ = self.0.events.lock().unwrap().send(ev);
+        if pause {
+            // Bounded: a test that never resumes fails, it does not hang.
+            let _ = self.0.resume.lock().unwrap().recv_timeout(PROBE_WAIT);
+        }
     }
 }
 
@@ -444,10 +451,12 @@ pub(super) fn probe_try() {
 pub(super) fn probe_locked() {
     if let Some(p) = Probe::current() {
         p.emit(Event::Locked);
-        if let Some(resume) = &p.0.resume {
-            // Bounded: a test that never resumes fails, it does not hang.
-            let _ = resume.lock().unwrap().recv_timeout(PROBE_WAIT);
-        }
+    }
+}
+
+pub(super) fn probe_written() {
+    if let Some(p) = Probe::current() {
+        p.emit(Event::Written);
     }
 }
 
@@ -460,19 +469,38 @@ pub(super) fn probe_finished(res: &Result<(), ToolError>) {
 }
 
 fn next_event(events: &std::sync::mpsc::Receiver<Event>) -> Event {
-    events
-        .recv_timeout(PROBE_WAIT)
-        .expect("probe event in time")
+    wait_for(events, |_| true)
 }
 
-/// Skip events until one that `want` accepts; fails on timeout.
-fn wait_for(events: &std::sync::mpsc::Receiver<Event>, want: impl Fn(&Event) -> bool) -> Event {
+/// Skip events until one that `want` accepts. One deadline for the whole
+/// wait, not per event: a worker retrying every poll cannot keep extending it.
+fn wait_for(
+    events: &std::sync::mpsc::Receiver<Event>,
+    mut want: impl FnMut(&Event) -> bool,
+) -> Event {
+    let deadline = Instant::now() + PROBE_WAIT;
     loop {
-        let ev = next_event(events);
+        let left = deadline.saturating_duration_since(Instant::now());
+        let ev = events
+            .recv_timeout(left)
+            .expect("probe event before PROBE_WAIT ran out");
         if want(&ev) {
             return ev;
         }
     }
+}
+
+/// Wait for the `n`th `Try`, or for the call to finish first.
+fn until_tries(events: &std::sync::mpsc::Receiver<Event>, n: usize) -> Event {
+    let mut tries = 0;
+    wait_for(events, |ev| match ev {
+        Event::Try => {
+            tries += 1;
+            tries == n
+        }
+        Event::Finished(_) => true,
+        _ => false,
+    })
 }
 
 /// Poll `fut` exactly once, so the tool spawns its blocking publish.
@@ -493,7 +521,7 @@ async fn a_revision_cancelled_once_it_holds_the_lock_writes_nothing() {
     let e = env();
     e.propose(PROPOSED).await.unwrap();
     let before = e.files();
-    let (probe, events, resume) = Probe::new(true);
+    let (probe, events, resume) = Probe::new(Some(Event::Locked));
     let _probe = probe.install();
     let revised = PROPOSED.replace("task: two", "task: three");
     let mut call = Box::pin(e.propose(&revised));
@@ -507,6 +535,12 @@ async fn a_revision_cancelled_once_it_holds_the_lock_writes_nothing() {
     };
     assert!(err.contains("cancelled"), "{err}");
     assert_eq!(e.files(), before, "the earlier proposal is untouched");
+    // The cancelled call let go of the lock: a retry goes straight through.
+    drop(_probe);
+    e.propose(&revised).await.unwrap();
+    let ps = e.proposals();
+    assert_eq!(ps.len(), 1);
+    assert_eq!(ps[0].fleet_yaml, revised);
 }
 
 /// A call cancelled while another holds the lock stops waiting at once — it
@@ -520,15 +554,15 @@ async fn a_revision_cancelled_while_waiting_gives_up_before_the_lock_frees() {
     let dir_path = e.tool.agent_home.join(FLEET_PROPOSAL_DIR);
     let held = fleet_lock(&PinnedDir::open(&dir_path).unwrap(), "council").unwrap();
     fs2::FileExt::lock_exclusive(&held).unwrap();
-    let (probe, events, _) = Probe::new(false);
+    let (probe, events, _) = Probe::new(None);
     let _probe = probe.install();
     let revised = PROPOSED.replace("task: two", "task: three");
     let mut call = Box::pin(e.propose(&revised));
     poll_once(&mut call).await;
     assert_eq!(next_event(&events), Event::Try, "contending for the lock");
     drop(call);
-    // `PROBE_WAIT` is shorter than `PROPOSAL_LOCK_WAIT`: only a cancel, not the
-    // timeout, ends the wait in time.
+    // One `PROBE_WAIT` for the whole wait, shorter than `PROPOSAL_LOCK_WAIT`:
+    // only a cancel, not the lock timeout, finishes the call in time.
     let done = wait_for(&events, |ev| matches!(ev, Event::Finished(_)));
     let Event::Finished(Err(err)) = done else {
         panic!("a cancelled call published: {done:?}");
@@ -557,6 +591,11 @@ async fn a_revision_the_tool_cannot_write_is_reported() {
     let err = e.propose(&revised).await.unwrap_err().to_string();
     assert!(err.contains("write proposal"), "{err}");
     assert_eq!(e.files(), before, "the earlier proposal survives untouched");
+    assert_eq!(
+        e.leftover_temps(),
+        Vec::<String>::new(),
+        "temp file cleaned up"
+    );
 }
 
 /// A clock the test steps by hand; `sleep` advances it.
@@ -604,5 +643,44 @@ fn a_lock_freed_after_the_deadline_is_not_taken() {
     let res = retry_lock("council", wait, &AtomicBool::new(false), &clock, || {
         Ok(clock.now() >= deadline)
     });
-    assert!(res.is_err(), "took the lock after the wait ran out");
+    let err = res.expect_err("took the lock after the wait ran out");
+    assert!(err.to_string().contains("try again"), "{err}");
+}
+
+/// A zero wait still makes exactly one attempt — at the deadline itself —
+/// and never sleeps.
+#[test]
+fn a_zero_wait_tries_once_at_the_deadline() {
+    let start = Instant::now();
+    let clock = FakeClock(std::cell::Cell::new(start));
+    let mut tries = Vec::new();
+    let res = retry_lock(
+        "council",
+        Duration::ZERO,
+        &AtomicBool::new(false),
+        &clock,
+        || {
+            tries.push(clock.now());
+            Ok(false)
+        },
+    );
+    assert!(res.unwrap_err().to_string().contains("try again"));
+    assert_eq!(tries, vec![start], "one try, at the deadline");
+    assert_eq!(clock.now(), start, "slept with no wait left");
+}
+
+/// Cancelled while the lock is held: the loop stops after the attempt in
+/// flight instead of polling out the wait. Milliseconds, not a 10 s lock wait.
+#[test]
+fn a_cancel_during_the_wait_stops_the_retries() {
+    let clock = FakeClock(std::cell::Cell::new(Instant::now()));
+    let cancelled = AtomicBool::new(false);
+    let mut tries = 0;
+    let res = retry_lock("council", PROPOSAL_LOCK_WAIT, &cancelled, &clock, || {
+        tries += 1;
+        cancelled.store(true, Ordering::SeqCst);
+        Ok(false)
+    });
+    assert!(res.unwrap_err().to_string().contains("cancelled"));
+    assert_eq!(tries, 1, "kept trying after the cancel");
 }

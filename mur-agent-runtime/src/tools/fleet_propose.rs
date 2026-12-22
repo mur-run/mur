@@ -230,7 +230,7 @@ fn publish(
     }
     write_no_follow(dir, &format!("{id}.yaml"), body)?;
     #[cfg(test)]
-    tests::pause_before_supersede();
+    tests::probe_written();
     supersede(dir, fleet, id);
     // The lock is released when `lock` is dropped, after the retire.
     drop(lock);
@@ -283,8 +283,10 @@ impl Clock for SystemClock {
 }
 
 /// The retry loop behind [`lock_within`]. `try_once` reports `Ok(true)` when
-/// the lock is taken and `Ok(false)` when someone else holds it. No attempt
-/// starts at or after the deadline, and no sleep runs past it.
+/// the lock is taken and `Ok(false)` when someone else holds it. The first
+/// attempt always runs, even with a zero `wait` (it then runs at the
+/// deadline); no later attempt starts at or after the deadline, and no sleep
+/// runs past it.
 fn retry_lock(
     fleet: &str,
     wait: Duration,
@@ -338,15 +340,18 @@ fn fleet_lock(dir: &PinnedDir, fleet: &str) -> Result<std::fs::File, ToolError> 
 fn write_no_follow(dir: &PinnedDir, name: &str, body: &[u8]) -> Result<(), ToolError> {
     use std::io::Write;
     let err = |e: std::io::Error| ToolError::Execution(format!("write proposal: {e}"));
-    #[cfg(test)]
-    if tests::FAIL_WRITE.with(std::cell::Cell::get) {
-        return Err(err(std::io::Error::other("injected write failure")));
-    }
     let tmp = format!(".{}.tmp", uuid::Uuid::now_v7().simple());
     let written = dir
         .create_new(&tmp)
         .and_then(|mut f| f.write_all(body).and_then(|()| f.sync_all()))
-        .and_then(|()| dir.rename(&tmp, name));
+        .and_then(|()| {
+            // Injected once the temp file exists, so its cleanup is exercised.
+            #[cfg(test)]
+            if tests::FAIL_WRITE.with(std::cell::Cell::get) {
+                return Err(std::io::Error::other("injected write failure"));
+            }
+            dir.rename(&tmp, name)
+        });
     if let Err(e) = written {
         let _ = dir.unlink(&tmp);
         return Err(err(e));
