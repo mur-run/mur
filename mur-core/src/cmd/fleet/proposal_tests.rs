@@ -659,16 +659,17 @@ fn a_proposal_with_an_old_id_is_reported_and_can_be_declined() {
     let home = tmp.path();
     let old = "0123456789ab";
     let path = proposal_dir(home, "coder").join(format!("{old}.yaml"));
-    std::fs::copy(
-        std::fs::read_dir(proposal_dir(home, "coder"))
-            .unwrap()
-            .flatten()
-            .next()
-            .unwrap()
-            .path(),
-        &path,
-    )
-    .unwrap();
+    let original = std::fs::read_dir(proposal_dir(home, "coder"))
+        .unwrap()
+        .flatten()
+        .next()
+        .unwrap()
+        .path();
+    // The reason is the agent's text: it is shown, and shown inert.
+    let body = std::fs::read_to_string(original).unwrap();
+    let body = body.replace("reason: step s should say two", "reason: \"sneaky \\e[2J\"");
+    assert!(body.contains("sneaky"), "fixture carries a reason: {body}");
+    std::fs::write(&path, body).unwrap();
     let legacy = find_legacy(home, None);
     assert_eq!(legacy.len(), 1, "{legacy:?}");
     assert_eq!(
@@ -679,6 +680,15 @@ fn a_proposal_with_an_old_id_is_reported_and_can_be_declined() {
         legacy[0].fleet.as_deref(),
         Some("council"),
         "shows what it proposed"
+    );
+    assert_eq!(legacy[0].reason.as_deref(), Some("sneaky \u{1b}[2J"));
+    let shown = legacy_entry(&legacy[0]);
+    assert!(!shown.contains('\u{1b}'), "{shown:?}");
+    assert!(shown.contains("sneaky \\u{1b}[2J"), "{shown:?}");
+    assert!(shown.contains("fleet 'council'"), "{shown:?}");
+    assert!(
+        shown.contains(&format!("mur fleet proposal decline coder {old}")),
+        "{shown:?}"
     );
     for err in [
         cmd_show(home, "coder", old).unwrap_err(),
@@ -702,7 +712,11 @@ fn an_old_id_link_or_fifo_is_not_listed() {
     let (tmp, _) = setup(CURRENT, PROPOSED);
     let home = tmp.path();
     let dir = proposal_dir(home, "coder");
-    std::os::unix::fs::symlink(home.join("elsewhere"), dir.join("0123456789ab.yaml")).unwrap();
+    // The link leads to a proposal that would list fine if it were followed.
+    let real = std::fs::read_dir(&dir).unwrap().flatten().next().unwrap();
+    let target = home.join("elsewhere.yaml");
+    std::fs::copy(real.path(), &target).unwrap();
+    std::os::unix::fs::symlink(&target, dir.join("0123456789ab.yaml")).unwrap();
     let fifo = std::process::Command::new("mkfifo")
         .arg(dir.join("0123456789ac.yaml"))
         .status()
@@ -717,7 +731,8 @@ fn an_old_id_link_or_fifo_is_not_listed() {
 
 /// Review of PR #3039: the hand-kept list of invisible characters missed the
 /// tag block (hidden-ASCII smuggling), U+180E, the soft hyphen and the
-/// combining grapheme joiner. The whole format category is escaped now.
+/// combining grapheme joiner. Review of PR #3042: the format category alone
+/// still missed variation selectors (`Mn`) and Hangul fillers (`Lo`).
 #[test]
 fn every_invisible_format_character_is_escaped() {
     for c in [
@@ -726,6 +741,12 @@ fn every_invisible_format_character_is_escaped() {
         '\u{180E}',
         '\u{00AD}',
         '\u{034F}',
+        '\u{FE0F}',
+        '\u{E0100}',
+        '\u{180B}',
+        '\u{115F}',
+        '\u{3164}',
+        '\u{FFA0}',
         '\u{2028}',
         '\u{200B}',
         '\u{202E}',

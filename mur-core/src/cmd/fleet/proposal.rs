@@ -69,8 +69,12 @@ fn pin(mur_home: &Path, agent: &str) -> Option<PinnedDir> {
 /// FIFO or a device — opening one never blocks) that parses and names a
 /// valid fleet.
 fn read_one(dir: &PinnedDir, name: &str) -> Option<FleetProposal> {
+    parse_one(dir.open_regular(name).ok().flatten()?)
+}
+
+/// [`read_one`] for a file already opened.
+fn parse_one(mut f: std::fs::File) -> Option<FleetProposal> {
     use std::io::Read;
-    let mut f = dir.open_regular(name).ok().flatten()?;
     let mut body = String::new();
     f.read_to_string(&mut body).ok()?;
     serde_yaml_ng::from_str::<FleetProposal>(&body)
@@ -126,10 +130,11 @@ pub fn find_legacy(mur_home: &Path, agent: Option<&str>) -> Vec<LegacyProposal> 
                 .into_iter()
                 .filter_map(|n| {
                     let id = n.strip_suffix(".yaml")?;
-                    if !is_legacy_proposal_id(id) || !matches!(dir.open_regular(&n), Ok(Some(_))) {
+                    if !is_legacy_proposal_id(id) {
                         return None;
                     }
-                    let p = read_one(&dir, &n);
+                    // Opened once: what was checked is what is read.
+                    let p = parse_one(dir.open_regular(&n).ok().flatten()?);
                     Some(LegacyProposal {
                         agent: a.clone(),
                         id: id.to_string(),
@@ -238,6 +243,21 @@ pub fn review(mur_home: &Path, found: &Found) -> Result<Review> {
     })
 }
 
+/// One old-id proposal as `cmd_list` prints it. The reason is the agent's
+/// text, so it is made terminal-safe; the rest is validated on read.
+fn legacy_entry(l: &LegacyProposal) -> String {
+    let fleet = l.fleet.as_deref().unwrap_or("(unreadable)");
+    let mut out = format!("    {}  {}  fleet '{fleet}'\n", l.id, l.agent);
+    if let Some(r) = &l.reason {
+        out.push_str(&format!("      {}\n", terminal_safe(r)));
+    }
+    out.push_str(&format!(
+        "      mur fleet proposal decline {} {}\n",
+        l.agent, l.id
+    ));
+    out
+}
+
 pub fn cmd_list(mur_home: &Path, agent: Option<&str>) -> Result<()> {
     if let Some(a) = agent {
         check_agent(a)?;
@@ -255,12 +275,7 @@ pub fn cmd_list(mur_home: &Path, agent: Option<&str>) -> Result<()> {
             legacy.len()
         );
         for l in &legacy {
-            let fleet = l.fleet.as_deref().unwrap_or("(unreadable)");
-            println!("    {}  {}  fleet '{fleet}'", l.id, l.agent);
-            if let Some(r) = &l.reason {
-                println!("      {}", terminal_safe(r));
-            }
-            println!("      mur fleet proposal decline {} {}", l.agent, l.id);
+            print!("{}", legacy_entry(l));
         }
         if found.is_empty() {
             return Ok(());
@@ -295,15 +310,17 @@ pub fn cmd_show(mur_home: &Path, agent: &str, id: &str) -> Result<()> {
 /// show at all: control characters (ESC sequences, `\r` that rewrites a line,
 /// backspace), every format character — Unicode category `Cf`: bidi and
 /// zero-width marks, soft hyphen, the U+E0000 tag block used to smuggle
-/// hidden ASCII — line/paragraph separators, and the combining grapheme
-/// joiner. A whole category, not a hand-kept list, so a newly found invisible
-/// format mark is covered without a code change. Newlines and tabs stay, so
+/// hidden ASCII — line/paragraph separators, and everything Unicode marks
+/// `Default_Ignorable_Code_Point`: variation selectors, Hangul fillers, the
+/// combining grapheme joiner. Whole properties, not a hand-kept list, so a
+/// newly found invisible mark is covered without a code change. Newlines and tabs stay, so
 /// the diff keeps its shape. Everything a proposal carries — reason,
 /// timestamp, the proposed file itself — is the agent's text, shown to the
 /// human who decides on it.
 pub(crate) fn terminal_safe(s: &str) -> String {
     static HIDDEN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"[[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\x{034F}]&&[^\n\t]]").expect("static pattern")
+        regex::Regex::new(r"[[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]&&[^\n\t]]")
+            .expect("static pattern")
     });
     HIDDEN
         .replace_all(s, |c: &regex::Captures| {

@@ -18,6 +18,8 @@ use mur_common::fleet_proposal::{
 };
 use mur_common::pinned_dir::PinnedDir;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 pub const FLEET_PROPOSE: &str = FLEET_PROPOSE_TOOL;
@@ -126,12 +128,22 @@ to add or remove a member, ask the user to run `mur fleet add` / `mur fleet remo
         let body = serde_yaml_ng::to_string(&proposal)
             .map_err(|e| ToolError::Execution(format!("serialise proposal: {e}")))?;
         // Off the async worker: `publish` may wait on the per-fleet lock, and
-        // that lock is a file the agent can hold itself.
+        // that lock is a file the agent can hold itself. A cancelled turn drops
+        // this future but not the blocking task, so the drop is signalled to it.
         {
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let _on_drop = SetOnDrop(cancelled.clone());
             let fleet = fleet.clone();
             let id = id.clone();
             tokio::task::spawn_blocking(move || {
-                publish(&dir, &fleet, &id, body.as_bytes(), PROPOSAL_LOCK_WAIT)
+                publish(
+                    &dir,
+                    &fleet,
+                    &id,
+                    body.as_bytes(),
+                    PROPOSAL_LOCK_WAIT,
+                    &cancelled,
+                )
             })
             .await
             .map_err(|e| ToolError::Execution(format!("publish proposal: {e}")))??;
@@ -145,6 +157,16 @@ to add or remove a member, ask the user to run `mur fleet add` / `mur fleet remo
             agent = self.agent_name
         )
         .into())
+    }
+}
+
+/// Raises its flag when dropped — how the blocking publish learns that the
+/// call waiting for it has been cancelled.
+struct SetOnDrop(Arc<AtomicBool>);
+
+impl Drop for SetOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
     }
 }
 
@@ -179,15 +201,24 @@ fn pin_proposal_dir(dir: &Path) -> Result<PinnedDir, ToolError> {
 ///
 /// The lock is only waited on for `wait`: it lives in the agent's home, so a
 /// holder that never lets go makes this an error, never a hang.
+///
+/// `cancelled` is read while waiting and again once the lock is held, before
+/// anything is written: a call cancelled while waiting must not overwrite
+/// whatever was proposed after it. Past that check the write and the retire
+/// happen under the one lock hold.
 fn publish(
     dir: &PinnedDir,
     fleet: &str,
     id: &str,
     body: &[u8],
     wait: Duration,
+    cancelled: &AtomicBool,
 ) -> Result<(), ToolError> {
     let lock = fleet_lock(dir, fleet)?;
-    lock_within(&lock, fleet, wait)?;
+    lock_within(&lock, fleet, wait, cancelled)?;
+    if cancelled.load(Ordering::SeqCst) {
+        return Err(cancelled_error());
+    }
     write_no_follow(dir, &format!("{id}.yaml"), body)?;
     #[cfg(test)]
     tests::pause_before_supersede();
@@ -197,26 +228,43 @@ fn publish(
     Ok(())
 }
 
-/// Take `lock` exclusively, retrying until `wait` runs out.
-fn lock_within(lock: &std::fs::File, fleet: &str, wait: Duration) -> Result<(), ToolError> {
+fn cancelled_error() -> ToolError {
+    ToolError::Execution("the call was cancelled — nothing was proposed".into())
+}
+
+/// Take `lock` exclusively, retrying until `wait` runs out or the call is
+/// `cancelled`.
+fn lock_within(
+    lock: &std::fs::File,
+    fleet: &str,
+    wait: Duration,
+    cancelled: &AtomicBool,
+) -> Result<(), ToolError> {
     let deadline = Instant::now() + wait;
     loop {
+        if cancelled.load(Ordering::SeqCst) {
+            return Err(cancelled_error());
+        }
         match fs2::FileExt::try_lock_exclusive(lock) {
             Ok(()) => return Ok(()),
-            Err(e) if e.kind() == fs2::lock_contended_error().kind() => {}
+            // The OS code, not the kind: on Windows a lock violation has no
+            // kind of its own, so comparing kinds also matches other errors.
+            Err(e) if e.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {}
             Err(e) => {
                 return Err(ToolError::Execution(format!(
                     "lock proposals for '{fleet}': {e}"
                 )));
             }
         }
+        let left = deadline.saturating_duration_since(Instant::now());
+        std::thread::sleep(PROPOSAL_LOCK_POLL.min(left));
+        // Checked before the next try, so `wait` is a hard bound.
         if Instant::now() >= deadline {
             return Err(ToolError::Execution(format!(
                 "another revision of fleet '{fleet}' is still being written (or something holds \
                  .{fleet}.lock in the proposal directory) — nothing was proposed; try again"
             )));
         }
-        std::thread::sleep(PROPOSAL_LOCK_POLL);
     }
 }
 
