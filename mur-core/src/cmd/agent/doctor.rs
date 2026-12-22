@@ -91,14 +91,21 @@ pub fn missing_authoring_grants(
         .collect()
 }
 
-/// Doctor row for `processes.pty` (spec 2026-12-06 D5). Linux names the
-/// grant inert until the PTY broker ships, so "on" is never misread there.
+/// Doctor row for `processes.pty` (spec 2026-12-06 D5). Only macOS scopes
+/// the grant in the kernel. Linux names it inert until the PTY broker ships,
+/// and platforms with no sandbox at all (FreeBSD) say so, so a bare "on" is
+/// never misread as an enforced boundary.
 pub fn pty_line(granted: bool) -> Option<&'static str> {
-    match (granted, cfg!(target_os = "linux")) {
-        (false, _) => None,
-        (true, false) => Some("pty: on"),
-        (true, true) => Some("pty: on (Linux broker not available yet)"),
+    if !granted {
+        return None;
     }
+    Some(if cfg!(target_os = "macos") {
+        "pty: on"
+    } else if cfg!(target_os = "linux") {
+        "pty: on (Linux broker not available yet)"
+    } else {
+        "pty: on (no sandbox on this platform: nothing is enforced)"
+    })
 }
 
 /// Build a doctor row for a single agent from its parsed lock file.
@@ -639,6 +646,7 @@ mod tests {
         let on = pty_line(true).unwrap();
         assert!(on.starts_with("pty: on"));
         assert_eq!(on.contains("Linux broker"), cfg!(target_os = "linux"));
+        assert_eq!(on == "pty: on", cfg!(target_os = "macos"));
     }
 
     #[test]

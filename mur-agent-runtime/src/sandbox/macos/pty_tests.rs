@@ -68,6 +68,36 @@ fn pty_rules_follow_write_baseline_and_tty_deny() {
     }
 }
 
+/// A user `fs_deny` on a PTY device still wins under `pty`: the allows land
+/// after the `fs_deny` block, so it is re-asserted after them.
+#[test]
+fn user_fs_deny_on_ptmx_beats_the_pty_allows() {
+    let p = build_sbpl_profile(&SandboxPolicy {
+        pty: true,
+        fs_deny: vec![PathBuf::from("/dev/ptmx"), PathBuf::from("/Users/x/secret")],
+        ..SandboxPolicy::default()
+    });
+    let lines: Vec<&str> = p.lines().collect();
+    let last = |needle: &str| lines.iter().rposition(|l| *l == needle).unwrap();
+    let allows = pty_allow_rules().map(|r| last(&r));
+    for deny in [
+        "(deny file-read* (subpath \"/dev/ptmx\"))",
+        "(deny file-write* (subpath \"/dev/ptmx\"))",
+    ] {
+        let at = last(deny);
+        assert!(
+            allows.iter().all(|a| *a < at),
+            "{deny} at {at} is overridden by a PTY allow at {allows:?}"
+        );
+    }
+    // A deny outside /dev is not re-emitted after the PTY block.
+    let secret = last("(deny file-read* (subpath \"/Users/x/secret\"))");
+    assert!(
+        allows.iter().all(|a| *a > secret),
+        "non-/dev deny re-emitted"
+    );
+}
+
 // --- Sealed end to end: re-exec this test binary, seal, then probe. ---
 
 const CHILD_ENV: &str = "MUR_D2_PTY_PROBE";
@@ -80,6 +110,14 @@ const EXIT_OWN_SLAVE_BROKEN: i32 = 44;
 const EXIT_FOREIGN_READ_OPEN: i32 = 45;
 const EXIT_FOREIGN_WRITE_OPEN: i32 = 46;
 const EXIT_SCRIPT_FAILED: i32 = 47;
+/// A refusal that was not the sandbox's EPERM proves nothing about the seal.
+const EXIT_WRONG_ERROR: i32 = 48;
+
+/// The seal refuses with EPERM; any other error (ENOENT, EBADF…) would let a
+/// broken probe pass as a refusal.
+fn sandbox_denied(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::PermissionDenied
+}
 
 /// Each probe is `<mode>` or `<mode>:<foreign tty path>`.
 fn child(spec: &str) -> ! {
@@ -92,9 +130,13 @@ fn child(spec: &str) -> ! {
     let own = try_openpty();
     match (pty, own) {
         (false, Ok(_)) => std::process::exit(EXIT_OPENPTY_SUCCEEDED),
-        (false, Err(e)) => {
+        (false, Err(e)) if sandbox_denied(&e) => {
             eprintln!("probe: openpty refused without pty: {e}");
             std::process::exit(EXIT_OK);
+        }
+        (false, Err(e)) => {
+            eprintln!("probe: openpty failed, but not with EPERM: {e}");
+            std::process::exit(EXIT_WRONG_ERROR);
         }
         (true, Err(e)) => {
             eprintln!("probe: openpty failed: {e}");
@@ -122,15 +164,22 @@ fn child(spec: &str) -> ! {
         }
     }
     if !foreign.is_empty() {
-        if std::fs::File::open(foreign).is_ok() {
-            std::process::exit(EXIT_FOREIGN_READ_OPEN);
-        }
-        if std::fs::OpenOptions::new()
-            .write(true)
-            .open(foreign)
-            .is_ok()
-        {
-            std::process::exit(EXIT_FOREIGN_WRITE_OPEN);
+        let opens = [
+            (std::fs::File::open(foreign), EXIT_FOREIGN_READ_OPEN),
+            (
+                std::fs::OpenOptions::new().write(true).open(foreign),
+                EXIT_FOREIGN_WRITE_OPEN,
+            ),
+        ];
+        for (open, opened) in opens {
+            match open {
+                Ok(_) => std::process::exit(opened),
+                Err(e) if sandbox_denied(&e) => {}
+                Err(e) => {
+                    eprintln!("probe: foreign {foreign} failed, but not with EPERM: {e}");
+                    std::process::exit(EXIT_WRONG_ERROR);
+                }
+            }
         }
     }
     std::process::exit(EXIT_OK);
