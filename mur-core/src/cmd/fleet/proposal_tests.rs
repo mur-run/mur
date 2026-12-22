@@ -545,7 +545,7 @@ fn agent_text_cannot_drive_the_reviewers_terminal() {
     let p = FleetProposal {
         fleet: "council".into(),
         base_sha256: content_sha256(CURRENT.as_bytes()),
-        fleet_yaml: PROPOSED.replace("task: two", "task: \"two\u{202E}\""),
+        fleet_yaml: PROPOSED.replace("task: two", "task: \"two\u{202E}\u{061C}\u{2060}\""),
         reason: Some("ok\x1b[2J\x1b]0;pwned\x07\rlooks safe".into()),
         reply_to: None,
         proposed_at: "2026-01-01T00:00:00Z\x1b[1A".into(),
@@ -559,7 +559,7 @@ fn agent_text_cannot_drive_the_reviewers_terminal() {
     )
     .unwrap();
     let text = shown(home, &id);
-    for bad in ['\x1b', '\x07', '\r', '\u{202E}'] {
+    for bad in ['\x1b', '\x07', '\r', '\u{202E}', '\u{061C}', '\u{2060}'] {
         assert!(!text.contains(bad), "{bad:?} leaked: {text:?}");
     }
     assert!(text.contains("\\u{1b}[2J"), "{text}");
@@ -633,4 +633,56 @@ fn accept_cleanup_goes_through_the_pinned_dir() {
         !moved.join(format!("{id}.yaml")).exists(),
         "the read file is gone"
     );
+}
+
+/// Review of PR #3025: both `alpha/fleet.yaml` and its proposal say
+/// `name: beta`. Review used to pass and accept installed a file that
+/// `load_fleet` refuses; now neither admits it.
+#[test]
+fn a_proposal_for_a_file_naming_another_fleet_is_refused() {
+    let wrong = |s: &str| s.replace("name: council", "name: beta");
+    let (tmp, _) = setup(CURRENT, PROPOSED);
+    let home = tmp.path();
+    std::fs::write(store::fleet_path(home, "council"), wrong(CURRENT)).unwrap();
+    let id = write_proposal(home, &wrong(CURRENT), &wrong(PROPOSED));
+    let err = format!("{:#}", cmd_accept(home, "coder", &id, true).unwrap_err());
+    assert!(err.contains("names fleet 'beta'"), "{err}");
+    assert_eq!(on_disk(home), wrong(CURRENT), "fleet.yaml untouched");
+}
+
+/// Review of PR #3025: a proposal written with the old 12-digit id is listed
+/// for discarding, explained by show/accept, and removable by decline —
+/// never silently invisible.
+#[test]
+fn a_proposal_with_an_old_id_is_reported_and_can_be_declined() {
+    let (tmp, _) = setup(CURRENT, PROPOSED);
+    let home = tmp.path();
+    let old = "0123456789ab";
+    let path = proposal_dir(home, "coder").join(format!("{old}.yaml"));
+    std::fs::copy(
+        std::fs::read_dir(proposal_dir(home, "coder"))
+            .unwrap()
+            .flatten()
+            .next()
+            .unwrap()
+            .path(),
+        &path,
+    )
+    .unwrap();
+    assert_eq!(
+        find_legacy(home, None),
+        vec![("coder".to_string(), old.to_string())]
+    );
+    for err in [
+        cmd_show(home, "coder", old).unwrap_err(),
+        cmd_accept(home, "coder", old, true).unwrap_err(),
+    ] {
+        let err = err.to_string();
+        assert!(err.contains("propose the change again"), "{err}");
+        assert!(err.contains("mur fleet proposal decline"), "{err}");
+    }
+    cmd_decline(home, "coder", old).unwrap();
+    assert!(!path.exists());
+    assert!(find_legacy(home, None).is_empty());
+    assert_eq!(on_disk(home), CURRENT);
 }
