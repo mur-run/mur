@@ -23,7 +23,7 @@ const EXIT_INCONCLUSIVE: i32 = 66;
 
 fn child() -> ! {
     let scratch = std::path::PathBuf::from(std::env::var_os(SCRATCH_ENV).unwrap());
-    if mur_pty::DevPtmx.open_pair().is_err() {
+    if mur_pty::DevPtmx::default().open_pair().is_err() {
         std::process::exit(EXIT_INCONCLUSIVE);
     }
     if let Err(e) = confine_pty_broker() {
@@ -31,7 +31,7 @@ fn child() -> ! {
         std::process::exit(EXIT_SETUP_FAILED);
     }
     // What the broker exists to do still works.
-    if let Err(e) = mur_pty::DevPtmx.open_pair() {
+    if let Err(e) = mur_pty::DevPtmx::default().open_pair() {
         eprintln!("probe: sealed ptmx open failed: {e}");
         std::process::exit(EXIT_NO_PTMX);
     }
