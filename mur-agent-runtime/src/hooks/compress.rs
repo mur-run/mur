@@ -232,7 +232,6 @@ mod tests {
         let bash = MurCliRoute::new(&p, home.path(), std::ffi::OsStr::new(".")).unwrap();
         let (_dir, h) = hook();
         let h = h.with_routes(RetrieveRoutes {
-            mcp: false,
             mcp_tools: Vec::new(),
             bash: Some(bash),
         });

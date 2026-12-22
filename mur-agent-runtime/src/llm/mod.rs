@@ -280,7 +280,7 @@ pub struct LlmRequest {
     pub effort: Option<mur_common::llm::Effort>,
     /// Whether THIS turn can open an offloaded output, for the model
     /// gateway's `x-mur-retrievable` header (#2951). `None` (no turn
-    /// context) keeps the client's build-time default. See
+    /// context) is sent as "no". See
     /// [`retrievable`].
     pub retrievable: Option<bool>,
 }

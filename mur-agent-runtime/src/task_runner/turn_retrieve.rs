@@ -20,7 +20,7 @@ impl TaskRunner {
     }
 
     /// This request's answer, or `None` when the runner was built without
-    /// routes (stubs, tests): the client's build-time default then stands.
+    /// routes (stubs, tests): the client then tells the gateway no.
     ///
     /// A route only counts when `tools` — the tool list THIS request offers
     /// the model — carries it: `bash` for the bash route, the eligible
@@ -35,7 +35,7 @@ impl TaskRunner {
     ) -> Option<bool> {
         let routes = self.retrieve_routes.as_ref()?;
         let offered = routes.offered(tools.iter().map(|t| t.name.as_str()));
-        if !offered.mcp && offered.bash.is_none() {
+        if !offered.has_mcp() && offered.bash.is_none() {
             return Some(false);
         }
         let cwd = self
@@ -57,7 +57,6 @@ mod tests {
     /// An eligible `mur-mcp-server` registered as `mur-tools`, no bash.
     fn routes(mcp: bool) -> RetrieveRoutes {
         RetrieveRoutes {
-            mcp,
             mcp_tools: if mcp { vec![MUR_TOOLS.into()] } else { vec![] },
             bash: None,
         }

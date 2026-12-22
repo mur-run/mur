@@ -72,7 +72,6 @@ fn bash_route(home: &std::path::Path) -> RetrieveRoutes {
     let mut p = mur_common::agent::AgentProfile::default_for_tests();
     p.entitlements.processes.spawn.mode = mur_common::agent::SpawnMode::Any;
     RetrieveRoutes {
-        mcp: false,
         mcp_tools: Vec::new(),
         bash: MurCliRoute::new(&p, home, std::ffi::OsStr::new(".")),
     }

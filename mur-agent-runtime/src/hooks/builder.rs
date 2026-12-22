@@ -32,7 +32,7 @@ const RETRIEVE_TOOL: &str = "mur_retrieve";
 /// neither route (a research worker whose only tool is its gateway) cannot, so
 /// offloading its page fetches strands the content behind a hash it can never
 /// open. Such agents must see their tool output in full.
-fn retrieval_routes<B>(
+fn detect_routes<B>(
     profile: &AgentProfile,
     bash_route: impl FnOnce() -> Option<B>,
 ) -> Option<RetrieveRoutes<B>> {
@@ -49,13 +49,8 @@ fn retrieval_routes<B>(
         .map(|m| wire_name(&sanitize_server(&m.name), RETRIEVE_TOOL))
         .filter(|wire| open(wire))
         .collect();
-    let mcp = !mcp_tools.is_empty();
     let bash = if open("bash") { bash_route() } else { None };
-    (mcp || bash.is_some()).then_some(RetrieveRoutes {
-        mcp,
-        mcp_tools,
-        bash,
-    })
+    (!mcp_tools.is_empty() || bash.is_some()).then_some(RetrieveRoutes { mcp_tools, bash })
 }
 
 /// The agent's retrieval routes, with "no route at all" as an empty value
@@ -63,35 +58,30 @@ fn retrieval_routes<B>(
 /// only for the ones `CompressHook` is wired for. Probes the bash route
 /// ([`MurCliRoute::for_agent`]), so build it once at startup.
 pub(crate) fn retrieve_routes(profile: &AgentProfile, agent_home: &Path) -> RetrieveRoutes {
-    retrieval_routes(profile, || MurCliRoute::for_agent(profile, agent_home)).unwrap_or(
+    detect_routes(profile, || MurCliRoute::for_agent(profile, agent_home)).unwrap_or(
         RetrieveRoutes {
-            mcp: false,
             mcp_tools: Vec::new(),
             bash: None,
         },
     )
 }
 
-/// Whether `profile` can open an offload from any cwd: only the MCP route
-/// qualifies, because the bash route depends on the turn's cwd and PATH. The
-/// model gateway's per-client `x-mur-retrievable` default (#2951) uses this;
-/// the runner overrides it per turn with [`RetrieveRoutes::reachable_from`].
-/// Never probes the sandbox.
-pub(crate) fn retrievable_from_anywhere(profile: &AgentProfile) -> bool {
-    retrieval_routes::<()>(profile, || None).is_some()
-}
-
 /// The ways an agent can open an offloaded output. `bash` still depends on
-/// the turn's cwd ([`MurCliRoute::runs_from`]); `mcp` does not.
+/// the turn's cwd ([`MurCliRoute::runs_from`]); the MCP route does not.
 #[derive(Debug, Clone)]
 pub struct RetrieveRoutes<B = MurCliRoute> {
-    pub mcp: bool,
     /// Wire names (`mcp__<sanitized server>__mur_retrieve`) of the eligible
-    /// servers' retrieval tools. `mcp` is `!mcp_tools.is_empty()`; the names
-    /// let a caller check that THIS server's tool is offered, not merely a
+    /// servers' retrieval tools; empty means no MCP route. The names let a
+    /// caller check that THIS server's tool is offered, not merely a
     /// same-named one from another server.
     pub mcp_tools: Vec<String>,
     pub bash: Option<B>,
+}
+
+impl<B> RetrieveRoutes<B> {
+    pub fn has_mcp(&self) -> bool {
+        !self.mcp_tools.is_empty()
+    }
 }
 
 impl<B: Clone> RetrieveRoutes<B> {
@@ -106,7 +96,6 @@ impl<B: Clone> RetrieveRoutes<B> {
             .cloned()
             .collect();
         Self {
-            mcp: !mcp_tools.is_empty(),
             mcp_tools,
             bash: self
                 .bash
@@ -117,7 +106,7 @@ impl<B: Clone> RetrieveRoutes<B> {
 }
 
 impl RetrieveRoutes {
-    /// `mcp` means the profile declares a `mur-mcp-server` whose
+    /// [`Self::has_mcp`] means the profile declares a `mur-mcp-server` whose
     /// `mur_retrieve` no tool rule denies — not that the server connected or
     /// that this request offers the tool. A caller that knows the request's
     /// tool list must intersect with it (`TaskRunner::turn_retrievable`).
@@ -130,7 +119,7 @@ impl RetrieveRoutes {
     /// gateway path additionally narrows the routes to the tools its request
     /// offers ([`Self::offered`]), so its answer can be a stricter no.
     pub fn reachable_from(&self, cwd: Option<&Path>, bash_path: Option<&str>) -> bool {
-        self.mcp
+        self.has_mcp()
             || self
                 .bash
                 .as_ref()
@@ -183,8 +172,7 @@ pub fn build_chain(profile: &AgentProfile, agent_home: &Path, mur_home: &Path) -
     let ccfg = mur_compress::CompressConfig::load(mur_home);
     if ccfg.auto.enabled
         && ccfg.auto.agent_runtime
-        && let Some(routes) =
-            retrieval_routes(profile, || MurCliRoute::for_agent(profile, agent_home))
+        && let Some(routes) = detect_routes(profile, || MurCliRoute::for_agent(profile, agent_home))
         && let Some(dir) = mur_compress::store_path::store_dir_for_home(agent_home)
     {
         chain.push(Arc::new(
@@ -253,11 +241,11 @@ pub fn build_chain(profile: &AgentProfile, agent_home: &Path, mur_home: &Path) -
 
 #[cfg(test)]
 mod retrieve_tests {
-    use super::retrieval_routes;
+    use super::detect_routes;
     use mur_common::agent::{AgentProfile, McpServerEntry, ToolPolicy, ToolRule};
 
     fn agent_can_retrieve(p: &AgentProfile, bash_runs: impl FnOnce() -> bool) -> bool {
-        retrieval_routes(p, || bash_runs().then_some(())).is_some()
+        detect_routes(p, || bash_runs().then_some(())).is_some()
     }
 
     fn rule(pattern: &str, policy: ToolPolicy) -> ToolRule {
@@ -363,12 +351,12 @@ mod retrieve_tests {
             server("mur/tools", "mur-mcp-server"),
             server("other", "/usr/bin/other-mcp"),
         ];
-        let routes = retrieval_routes::<()>(&p, || None).expect("an MCP route");
+        let routes = detect_routes::<()>(&p, || None).expect("an MCP route");
         assert_eq!(
             routes.mcp_tools,
             vec!["mcp__mur_tools__mur_retrieve".to_owned()]
         );
-        let offered = |names: &[&'static str]| routes.offered(names.iter().copied()).mcp;
+        let offered = |names: &[&'static str]| routes.offered(names.iter().copied()).has_mcp();
         assert!(offered(&["mcp__mur_tools__mur_retrieve"]));
         assert!(!offered(&["mcp__other__mur_retrieve"]));
         assert!(!offered(&[]));

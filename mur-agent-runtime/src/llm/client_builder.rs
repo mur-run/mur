@@ -195,15 +195,12 @@ fn build_bare_client(
     // site had to remember and this one forgot two of them. `llm_client_builder`
     // still owns the non-host policy (the connect clock, no total timeout).
     let guarded_http = crate::sandbox::reqwest_guard::GuardedHttpClient::build(
-        crate::llm::llm_client_builder().default_headers(agent_attribution_headers(
-            entry,
-            &profile.inner.name,
-            || crate::hooks::builder::retrievable_from_anywhere(&profile.inner),
-        )),
+        crate::llm::llm_client_builder(),
         host_guard,
     )
     .context("failed to build guarded HTTP client")
-    .map_err(GuardedHttpBuildError)?;
+    .map_err(GuardedHttpBuildError)?
+    .with_loopback_headers(agent_attribution_headers(&profile.inner.name));
 
     match entry.provider.as_str() {
         "local" => {
@@ -304,43 +301,18 @@ fn build_bare_client(
     }
 }
 
-/// Headers for a request to a loopback endpoint (the model gateway):
-///
-/// * `x-mur-agent: <name>`, so the gateway stores the offloads of this
-///   agent's requests in the agent's own CCR store;
-/// * `x-mur-retrievable: 1|0`, whether this agent can open those offloads
-///   (#2951). This is only the client's default, so `retrievable` must
-///   answer for every cwd (`hooks::builder::retrievable_from_anywhere`): a
-///   wrong `1` strands output behind a hash. The runner replaces it per turn
-///   with an answer for that turn's cwd (`llm::retrievable`).
-///
-/// Empty for any other host: a remote provider has no use for either, and
-/// `retrievable` is not asked.
-fn agent_attribution_headers(
-    entry: &ModelEntry,
-    agent: &str,
-    retrievable: impl FnOnce() -> bool,
-) -> reqwest::header::HeaderMap {
-    use mur_compress::store_path::{AGENT_HEADER, RETRIEVABLE_HEADER};
+/// `x-mur-agent: <name>`, so the model gateway stores the offloads of this
+/// agent's requests in the agent's own CCR store. Attached with
+/// `GuardedHttpClient::with_loopback_headers`, so a remote provider never
+/// learns the name. Its companion `x-mur-retrievable` depends on the request
+/// and is written by `llm::retrievable`.
+fn agent_attribution_headers(agent: &str) -> reqwest::header::HeaderMap {
     let mut h = reqwest::header::HeaderMap::new();
-    let loopback = entry
-        .base_url
-        .as_deref()
-        .is_some_and(crate::llm::loopback::is_loopback_base_url);
-    if !loopback {
-        return h;
-    }
     if mur_common::agent_name::validate_agent_name(agent).is_ok()
         && let Ok(v) = reqwest::header::HeaderValue::from_str(agent)
     {
-        h.insert(AGENT_HEADER, v);
+        h.insert(mur_compress::store_path::AGENT_HEADER, v);
     }
-    h.insert(
-        RETRIEVABLE_HEADER,
-        reqwest::header::HeaderValue::from_static(crate::llm::retrievable::header_value(
-            retrievable(),
-        )),
-    );
     h
 }
 

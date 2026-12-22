@@ -22,6 +22,9 @@ use super::policy::HostGuard;
 pub struct GuardedHttpClient {
     client: reqwest::Client,
     guard: HostGuard,
+    /// Sent only on POSTs whose URL is this machine
+    /// ([`Self::with_loopback_headers`]).
+    loopback_headers: reqwest::header::HeaderMap,
 }
 
 impl GuardedHttpClient {
@@ -48,7 +51,19 @@ impl GuardedHttpClient {
                 }
             }))
             .build()?;
-        Ok(Self { client, guard })
+        Ok(Self {
+            client,
+            guard,
+            loopback_headers: Default::default(),
+        })
+    }
+
+    /// Add `headers` to every POST whose URL is this machine, and to no other.
+    /// Judged on the URL being posted to, not on configuration: a client may
+    /// dial an endpoint its model entry does not name (#2951).
+    pub fn with_loopback_headers(mut self, headers: reqwest::header::HeaderMap) -> Self {
+        self.loopback_headers = headers;
+        self
     }
 
     /// A client with no host allowlist, for the paths that have no profile to
@@ -61,7 +76,14 @@ impl GuardedHttpClient {
     /// Start a POST, or refuse the URL. The check is inside, so a caller cannot
     /// forget it.
     pub fn post(&self, url: &str) -> Result<reqwest::RequestBuilder, String> {
-        self.checked(url).map(|u| self.client.post(u))
+        let url = self.checked(url)?;
+        let local = crate::llm::loopback::host_is_loopback(&url);
+        let rb = self.client.post(url);
+        Ok(if local {
+            rb.headers(self.loopback_headers.clone())
+        } else {
+            rb
+        })
     }
 
     /// Start a GET, or refuse the URL.
