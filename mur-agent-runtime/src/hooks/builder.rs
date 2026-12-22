@@ -44,6 +44,13 @@ fn retrieval_routes<B>(
     (mcp || bash.is_some()).then_some(RetrieveRoutes { mcp, bash })
 }
 
+/// Whether `profile` can open an offloaded output at all — the same decision
+/// that gates [`super::compress::CompressHook`], exported so the model
+/// gateway's `x-mur-retrievable` header (#2951) never disagrees with it.
+pub(crate) fn can_retrieve(profile: &AgentProfile, agent_home: &Path) -> bool {
+    retrieval_routes(profile, || MurCliRoute::for_agent(profile, agent_home)).is_some()
+}
+
 /// The ways an agent can open an offloaded output. `bash` still depends on
 /// the turn's cwd ([`MurCliRoute::runs_from`]); `mcp` does not.
 #[derive(Debug, Clone)]

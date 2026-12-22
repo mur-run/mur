@@ -195,8 +195,11 @@ fn build_bare_client(
     // site had to remember and this one forgot two of them. `llm_client_builder`
     // still owns the non-host policy (the connect clock, no total timeout).
     let guarded_http = crate::sandbox::reqwest_guard::GuardedHttpClient::build(
-        crate::llm::llm_client_builder()
-            .default_headers(agent_attribution_headers(entry, &profile.inner.name)),
+        crate::llm::llm_client_builder().default_headers(agent_attribution_headers(
+            entry,
+            &profile.inner.name,
+            crate::hooks::builder::can_retrieve(&profile.inner, &profile.agent_home),
+        )),
         host_guard,
     )
     .context("failed to build guarded HTTP client")
@@ -301,22 +304,45 @@ fn build_bare_client(
     }
 }
 
-/// `x-mur-agent: <name>` for a request to a loopback endpoint (the model
-/// gateway), so the gateway stores the offloads of this agent's requests in
-/// the agent's own CCR store. Empty for any other host: a remote provider has
-/// no use for the agent's name.
-fn agent_attribution_headers(entry: &ModelEntry, agent: &str) -> reqwest::header::HeaderMap {
+/// Headers for a request to a loopback endpoint (the model gateway):
+///
+/// * `x-mur-agent: <name>`, so the gateway stores the offloads of this
+///   agent's requests in the agent's own CCR store;
+/// * `x-mur-retrievable: 1|0`, whether this agent can open those offloads at
+///   all. An agent with no retrieval route must see its tool output in full
+///   (#2951), the same rule the runtime's own `CompressHook` follows.
+///
+/// Empty for any other host: a remote provider has no use for either.
+fn agent_attribution_headers(
+    entry: &ModelEntry,
+    agent: &str,
+    retrievable: bool,
+) -> reqwest::header::HeaderMap {
+    use mur_compress::store_path::{
+        AGENT_HEADER, RETRIEVABLE_HEADER, RETRIEVABLE_NO, RETRIEVABLE_YES,
+    };
     let mut h = reqwest::header::HeaderMap::new();
     let loopback = entry
         .base_url
         .as_deref()
         .is_some_and(crate::llm::loopback::is_loopback_base_url);
-    if loopback
-        && mur_common::agent_name::validate_agent_name(agent).is_ok()
+    if !loopback {
+        return h;
+    }
+    if mur_common::agent_name::validate_agent_name(agent).is_ok()
         && let Ok(v) = reqwest::header::HeaderValue::from_str(agent)
     {
-        h.insert(mur_compress::store_path::AGENT_HEADER, v);
+        h.insert(AGENT_HEADER, v);
     }
+    let flag = if retrievable {
+        RETRIEVABLE_YES
+    } else {
+        RETRIEVABLE_NO
+    };
+    h.insert(
+        RETRIEVABLE_HEADER,
+        reqwest::header::HeaderValue::from_static(flag),
+    );
     h
 }
 
@@ -628,7 +654,7 @@ mod agent_attribution_tests {
     /// The gateway files this agent's offloads under its name.
     #[test]
     fn loopback_requests_name_the_agent() {
-        let h = agent_attribution_headers(&entry(Some("http://127.0.0.1:8088/v1")), "bob");
+        let h = agent_attribution_headers(&entry(Some("http://127.0.0.1:8088/v1")), "bob", true);
         assert_eq!(
             h.get(mur_compress::store_path::AGENT_HEADER).unwrap(),
             "bob"
@@ -640,7 +666,7 @@ mod agent_attribution_tests {
     fn remote_or_unset_endpoints_get_no_header() {
         for url in [Some("https://api.anthropic.com"), None] {
             assert!(
-                agent_attribution_headers(&entry(url), "bob").is_empty(),
+                agent_attribution_headers(&entry(url), "bob", false).is_empty(),
                 "{url:?}"
             );
         }
@@ -649,6 +675,19 @@ mod agent_attribution_tests {
     #[test]
     fn an_invalid_name_is_not_sent() {
         let e = entry(Some("http://127.0.0.1:8088/v1"));
-        assert!(agent_attribution_headers(&e, "../x").is_empty());
+        let h = agent_attribution_headers(&e, "../x", true);
+        assert!(h.get(mur_compress::store_path::AGENT_HEADER).is_none());
+    }
+
+    /// #2951: the gateway learns whether this agent can open an offload, so
+    /// it never strands tool output behind a hash the agent cannot retrieve.
+    #[test]
+    fn loopback_requests_say_whether_the_agent_can_retrieve() {
+        use mur_compress::store_path::{RETRIEVABLE_HEADER, RETRIEVABLE_NO, RETRIEVABLE_YES};
+        let e = entry(Some("http://127.0.0.1:8088/v1"));
+        for (can, want) in [(true, RETRIEVABLE_YES), (false, RETRIEVABLE_NO)] {
+            let h = agent_attribution_headers(&e, "bob", can);
+            assert_eq!(h.get(RETRIEVABLE_HEADER).unwrap(), want, "can={can}");
+        }
     }
 }

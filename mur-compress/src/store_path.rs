@@ -43,6 +43,28 @@ pub const STORE_DIR_ENV: &str = "MUR_COMPRESS_DIR";
 /// the agent so the gateway stores that request's offloads in its store.
 pub const AGENT_HEADER: &str = "x-mur-agent";
 
+/// Request header the agent runtime sends next to [`AGENT_HEADER`], saying
+/// whether that agent can open an offloaded output (`mur_retrieve` through
+/// `mur-mcp-server`, or a bash that can exec `mur`). A gateway must not
+/// replace a tool result with a hash the reader cannot retrieve (#2951), so
+/// [`RETRIEVABLE_NO`] means "forward tool output in full".
+pub const RETRIEVABLE_HEADER: &str = "x-mur-retrievable";
+
+/// [`RETRIEVABLE_HEADER`] value: the agent has a retrieval route.
+pub const RETRIEVABLE_YES: &str = "1";
+
+/// [`RETRIEVABLE_HEADER`] value: the agent has no retrieval route.
+pub const RETRIEVABLE_NO: &str = "0";
+
+/// Whether a gateway may offload a request's tool output, given the
+/// [`RETRIEVABLE_HEADER`] value it carried. Only an explicit
+/// [`RETRIEVABLE_NO`] refuses: an absent or unknown value keeps today's
+/// behaviour for callers that predate the header (Claude Code's hook, an
+/// older runtime). A wrong answer only costs compression, never exposure.
+pub fn may_offload(retrievable: Option<&str>) -> bool {
+    retrievable.map(str::trim) != Some(RETRIEVABLE_NO)
+}
+
 /// Longest agent name accepted. Mirrors `mur_common::agent_name`.
 const MAX_AGENT_NAME_LEN: usize = 64;
 
