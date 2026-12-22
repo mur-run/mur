@@ -390,7 +390,10 @@
   terminal device: a small confined helper, started before the sandbox is
   sealed, hands it terminals that are already open. Programs that open
   `/dev/ptmx` themselves, such as `script` and `tmux`, therefore still fail
-  there; the agent uses `mur pty run -- <program>` instead. If the helper could
+  there; the agent uses `mur pty run -- <program>` instead, on either OS. It
+  types `--input FILE|-` into the terminal, prints what the program shows, and
+  exits with the program's status (124 if it outlived `--timeout`, 60s by
+  default; 128+N if signal N ended it). If the helper could
   not start, the agent runs without PTYs and `mur agent doctor` shows `pty: on
   (broker down)`. FreeBSD has no agent sandbox at all, so there the agent is
   not confined either way and doctor says `pty: on (no sandbox on this

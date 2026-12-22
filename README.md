@@ -216,6 +216,15 @@ log, so a token typed on a command line lands as `[REDACTED:…]` in both.
 mur agent perm list-paths coach   # every path the sandbox will allow or deny, and the seal state
 ```
 
+An agent that has to test an interactive tool can be given terminals of its own,
+off by default. It still can't open yours, and a MUR consent prompt run inside
+one refuses it.
+
+```bash
+mur agent perm allow-pty coach                  # asks you for a literal yes; restart to apply
+mur pty run --timeout 30s -- ./my-tui --demo    # what the agent then runs: one program, one terminal
+```
+
 → [Security and permissions](docs/guide/security.md)
 
 ### 17:00 · Wherever you are.
