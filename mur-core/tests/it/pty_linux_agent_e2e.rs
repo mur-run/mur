@@ -5,7 +5,7 @@
 //!
 //! The runtime is started over stdio and driven with `tools/call bash`:
 //!
-//! - sealed: the lock records `sandbox.enforcing` in `linux-landlock` mode,
+//! - sealed: the lock records `sandbox.enforcing` in a `linux-landlock*` mode,
 //!   so every check below ran inside the real seal;
 //! - broker up: the lock records `sandbox.pty_broker: true` and exactly one
 //!   `<runtime> pty-broker <fd>` child exists;
@@ -53,8 +53,9 @@ const UNSEALED: &str = "unsealed";
 const WRITABLE: &str = "writable";
 /// Same switch as the runtime's sandbox e2e tests; only the literal `1` counts.
 const REQUIRE_SANDBOX_ENV: &str = "MUR_TEST_REQUIRE_SANDBOX";
-/// `SandboxRecord::mode` for the Landlock seal.
-const LANDLOCK_MODE: &str = "linux-landlock";
+/// Prefix of `SandboxRecord::mode` for the Landlock seal. A prefix, because
+/// the runtime appends the crate ABI it targets (`linux-landlock-v4` today).
+const LANDLOCK_MODE_PREFIX: &str = "linux-landlock";
 /// `pty_broker::SUBCOMMAND`.
 const BROKER_SUBCOMMAND: &str = "pty-broker";
 /// Start of the `Consent::Impossible` text in `cmd/agent/perm/pty.rs` — the
@@ -251,7 +252,7 @@ async fn sealed_agent_gets_broker_ptys_and_d3_still_refuses() {
 
     let sandbox = sandbox_record(&agent_home).await;
     assert!(
-        sandbox.enforcing && sandbox.mode == LANDLOCK_MODE,
+        sandbox.enforcing && sandbox.mode.starts_with(LANDLOCK_MODE_PREFIX),
         "the agent is not sealed by Landlock, so nothing below ran inside a \
          seal: {sandbox:?}"
     );

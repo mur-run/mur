@@ -397,7 +397,7 @@ pub struct SandboxRecord {
     /// remain — the agent then has MORE access than its profile grants, which
     /// is the opposite of every other failure here and the one worth shouting.
     pub enforcing: bool,
-    /// `"macos-sbpl"`, `"linux-landlock"`, `"advisory-only"`, …
+    /// `"macos-sbpl"`, `"linux-landlock-v4"`, `"advisory-only"`, …
     pub mode: String,
     /// Digest of `entitlements.filesystem` as sealed. Comparing it against the
     /// profile on disk answers "were grants changed since this agent started"
