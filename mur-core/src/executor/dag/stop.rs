@@ -42,18 +42,42 @@ pub const CANCELED_REASON: &str =
 /// Why a run was halted from outside. `Stop` is the kill-switch and ends the
 /// run for good; `Pause` halts it the same way but leaves it resumable, so the
 /// executor must close the channel differently (pause/resume design §5.2).
+/// `Pause` is graceful: it starts no further step but lets every member turn
+/// already in flight finish, so nothing is discarded or repeated on resume.
+/// `PauseNow` (#2492, `mur fleet pause --now`) is the same halt that also
+/// cancels those turns with `tasks/cancel`; they re-run from their start.
 /// `Limit` is a run limit (e.g. `cost_usd`) that ended the run as `Stop`
 /// does; it carries the text halted steps report, so a limit is never
 /// mistaken for an operator's `mur fleet stop` (#2130). `Cancel` ends one job
 /// the same way but is not a fleet-wide stop: the run halts as `Stopped` and
 /// its steps carry [`CANCELED_REASON`]. Precedence, highest first: Stop,
-/// Cancel, Limit, Pause.
+/// Cancel, Limit, PauseNow, Pause.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HaltReason {
     Stop,
     Pause,
+    PauseNow,
     Cancel,
     Limit(String),
+}
+
+impl HaltReason {
+    /// Does this halt cancel a member turn already in flight? Every halt does
+    /// except the graceful [`HaltReason::Pause`], which waits the turn out.
+    ///
+    /// This also decides which halts a later `Cancel` must not take over: the
+    /// fleet halt signal settles on the first reason that interrupts a turn,
+    /// and a graceful `Pause` is not one, so a cancel that lands during it
+    /// still takes effect. The precedence order above and that rule in
+    /// `cmd::fleet::control` must change together.
+    pub fn interrupts_turn(&self) -> bool {
+        !matches!(self, HaltReason::Pause)
+    }
+
+    /// Is this halt a pause, of either kind (the run stays resumable)?
+    pub fn is_pause(&self) -> bool {
+        matches!(self, HaltReason::Pause | HaltReason::PauseNow)
+    }
 }
 
 /// "Should this run halt, and why?" Same cost contract as [`StopSignal`]: it
@@ -76,24 +100,37 @@ pub(super) fn stop_requested(opts: &DagExecOptions<'_>) -> bool {
     halt_reason(opts).is_some()
 }
 
+/// True when the halt in force cancels a turn already in flight. Failure
+/// paths ask this, not [`stop_requested`]: a step that failed on its own while
+/// a graceful pause waited it out was not cancelled by anything, so its
+/// failure is real and must not be hidden as a stop (#2492).
+pub(super) fn interrupt_requested(opts: &DagExecOptions<'_>) -> bool {
+    halt_reason(opts).is_some_and(|r| r.interrupts_turn())
+}
+
 /// What a halted step reports, matched to why it halted.
 pub(super) fn halted_reason_text(opts: &DagExecOptions<'_>) -> String {
     match halt_reason(opts) {
-        Some(HaltReason::Pause) => PAUSED_REASON.to_string(),
+        Some(r) if r.is_pause() => PAUSED_REASON.to_string(),
         Some(HaltReason::Cancel) => CANCELED_REASON.to_string(),
         Some(HaltReason::Limit(why)) => why,
         _ => STOPPED_REASON.to_string(),
     }
 }
 
-/// Both signals folded into the one boolean an in-flight delegate polls.
+/// Both signals folded into the one boolean an in-flight delegate polls. A
+/// graceful pause is deliberately not part of it: that halt must not cancel
+/// the turn (#2492) — it only keeps the run from starting the next step.
 pub(super) fn watch_signal(opts: &DagExecOptions<'_>) -> Option<StopSignal> {
     if opts.stop.is_none() && opts.halt.is_none() {
         return None;
     }
     let (stop, halt) = (opts.stop.clone(), opts.halt.clone());
     Some(Arc::new(move || {
-        stop.as_ref().is_some_and(|s| s()) || halt.as_ref().is_some_and(|h| h().is_some())
+        stop.as_ref().is_some_and(|s| s())
+            || halt
+                .as_ref()
+                .is_some_and(|h| h().is_some_and(|r| r.interrupts_turn()))
     }))
 }
 

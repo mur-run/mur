@@ -130,35 +130,37 @@ pub fn cmd_fleet_set_loop(
         done_when.as_deref(),
     )?;
 
-    let mut fleet = store::load_fleet(mur_home, name)?;
+    store::update_fleet(mur_home, name, |fleet| {
+        // Get existing loop config or create a new one with defaults
+        let mut lc = fleet
+            .loop_cfg
+            .take()
+            .unwrap_or_else(FleetLoop::manual_default);
 
-    // Get existing loop config or create a new one with defaults
-    let mut lc = fleet.loop_cfg.unwrap_or_else(FleetLoop::manual_default);
+        // Merge: only update fields that were explicitly passed
+        if let Some(t) = trigger {
+            lc.trigger = t;
+        }
+        if let Some(mi) = max_iterations {
+            lc.max_iterations = mi;
+        }
+        if let Some(d) = deadline {
+            lc.deadline = d;
+        }
+        if let Some(b) = budget_usd {
+            lc.budget_usd = b;
+        }
+        if let Some(dw) = done_when {
+            lc.done_when = dw;
+        }
+        // `0` disables the thin-synthesis check; unset keeps the default.
+        if let Some(chars) = min_synthesis_chars {
+            lc.min_synthesis_chars = Some(chars);
+        }
 
-    // Merge: only update fields that were explicitly passed
-    if let Some(t) = trigger {
-        lc.trigger = t;
-    }
-    if let Some(mi) = max_iterations {
-        lc.max_iterations = mi;
-    }
-    if let Some(d) = deadline {
-        lc.deadline = d;
-    }
-    if let Some(b) = budget_usd {
-        lc.budget_usd = b;
-    }
-    if let Some(dw) = done_when {
-        lc.done_when = dw;
-    }
-    // `0` disables the thin-synthesis check; unset keeps the default.
-    if let Some(chars) = min_synthesis_chars {
-        lc.min_synthesis_chars = Some(chars);
-    }
-
-    fleet.loop_cfg = Some(lc);
-    store::save_fleet(mur_home, &fleet)?;
-    Ok(())
+        fleet.loop_cfg = Some(lc);
+        Ok(())
+    })
 }
 
 #[cfg(test)]

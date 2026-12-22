@@ -168,7 +168,7 @@ pub(super) async fn execute_delegation(
             // the turn end or the member accept the cancel — a refused
             // cancel, an unreachable member — nothing shows it stopped:
             // the dial's error stands, as for a refused kill-switch cancel.
-            if late.unconfirmed && stop_requested(opts) {
+            if late.unconfirmed && interrupt_requested(opts) {
                 cancel_refused = true;
             }
             let usage = match late.spend {

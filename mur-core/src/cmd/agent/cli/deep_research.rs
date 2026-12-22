@@ -14,6 +14,7 @@ pub enum DeepResearchAction {
     Status,
     Stop,
     Pause,
+    PauseNow,
     Resume,
     Setup,
     Ask(String),
@@ -25,6 +26,7 @@ pub fn classify(args: &[String]) -> DeepResearchAction {
         [word] if word == "status" => DeepResearchAction::Status,
         [word] if word == "stop" => DeepResearchAction::Stop,
         [word] if word == "pause" => DeepResearchAction::Pause,
+        [word, flag] if word == "pause" && flag == "--now" => DeepResearchAction::PauseNow,
         [word] if word == "resume" => DeepResearchAction::Resume,
         [word] if word == "setup" => DeepResearchAction::Setup,
         [word] if word == "ask" => DeepResearchAction::Ask(String::new()),
@@ -38,6 +40,7 @@ fn uses_shell_slot(action: &DeepResearchAction) -> bool {
         action,
         DeepResearchAction::Stop
             | DeepResearchAction::Pause
+            | DeepResearchAction::PauseNow
             | DeepResearchAction::Resume
             | DeepResearchAction::Setup
     )
@@ -64,16 +67,26 @@ pub(super) async fn handle(app: &mut App, args: &[String], tx: &mpsc::Sender<Str
         return;
     }
     // Pause writes the same kind of out-of-band sentinel as stop, but then
-    // waits (up to two minutes) for the run to reach a safe point. That wait
-    // runs on a blocking thread so murmur keeps taking input — above all
-    // `/deep-research stop`, the kill-switch — while the pause is pending.
-    if action == DeepResearchAction::Pause {
-        app.push_system(
-            "pausing deep-research — in-flight member turns are cancelled and redone on resume; `/deep-research resume` continues it",
-        );
+    // waits for the run to reach a safe point. That wait runs on a blocking
+    // thread so murmur keeps taking input — above all `/deep-research stop`,
+    // the kill-switch — while the pause is pending.
+    if matches!(
+        action,
+        DeepResearchAction::Pause | DeepResearchAction::PauseNow
+    ) {
+        use crate::cmd::fleet::pause::PauseMode;
+        let mode = PauseMode::from_now(action == DeepResearchAction::PauseNow);
+        app.push_system(match mode {
+            PauseMode::Now => {
+                "pausing deep-research now — in-flight member turns are cancelled and redone on resume (their side effects are not rolled back); `/deep-research resume` continues it"
+            }
+            PauseMode::Graceful => {
+                "pausing deep-research — waiting for in-flight member turns to finish so they are not redone on resume (unless a `--now` pause is already pending, which still cancels them); `/deep-research pause --now` cancels them instead"
+            }
+        });
         let home = app.home.clone();
         spawn_reporting(tx, "could not pause deep-research", move || {
-            crate::cmd::fleet::pause::pause_fleet(&home, DEFAULT_FLEET_NAME, &mut |_| {})
+            crate::cmd::fleet::pause::pause_fleet(&home, DEFAULT_FLEET_NAME, mode, &mut |_| {})
         });
         return;
     }
@@ -112,7 +125,10 @@ pub(super) async fn handle(app: &mut App, args: &[String], tx: &mpsc::Sender<Str
             vec!["deep-research".to_string()],
             "mur deep-research".to_string(),
         ),
-        DeepResearchAction::Stop | DeepResearchAction::Pause | DeepResearchAction::Resume => {
+        DeepResearchAction::Stop
+        | DeepResearchAction::Pause
+        | DeepResearchAction::PauseNow
+        | DeepResearchAction::Resume => {
             unreachable!("handled out of band above")
         }
         DeepResearchAction::Ask(question) if question.is_empty() => {
@@ -243,6 +259,7 @@ mod tests {
         assert_eq!(classify(&s(&["status"])), Status);
         assert_eq!(classify(&s(&["stop"])), Stop);
         assert_eq!(classify(&s(&["pause"])), Pause);
+        assert_eq!(classify(&s(&["pause", "--now"])), PauseNow);
         assert_eq!(classify(&s(&["resume"])), Resume);
         assert_eq!(
             classify(&s(&["pause", "the", "war"])),
@@ -263,6 +280,7 @@ mod tests {
     fn stop_is_out_of_band_but_status_and_ask_use_the_shell_slot() {
         assert!(!uses_shell_slot(&DeepResearchAction::Stop));
         assert!(!uses_shell_slot(&DeepResearchAction::Pause));
+        assert!(!uses_shell_slot(&DeepResearchAction::PauseNow));
         assert!(!uses_shell_slot(&DeepResearchAction::Resume));
         assert!(uses_shell_slot(&DeepResearchAction::Status));
         assert!(uses_shell_slot(&DeepResearchAction::Ask("q".into())));

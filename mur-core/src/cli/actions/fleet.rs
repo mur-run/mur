@@ -257,6 +257,15 @@ pub enum FleetAction {
     Pause {
         /// Fleet name
         name: String,
+        /// Cancel the member turns in flight (`tasks/cancel`) instead of
+        /// waiting for them to finish. The cancelled turns re-run from their
+        /// start on resume: their tokens are lost, and what they already did
+        /// (file edits, commits, pushes, comments) is NOT rolled back and
+        /// may be done again. Without it, `pause` lets every turn finish and
+        /// repeats nothing, but takes effect only when the slowest ends. A
+        /// run started by an older `mur` cancels its turns either way.
+        #[arg(long)]
+        now: bool,
     },
     /// Continue a paused fleet run under its original run id (foreground unless --detach)
     Resume {
@@ -380,6 +389,9 @@ pub enum FleetAction {
         #[arg(long)]
         target: Option<std::path::PathBuf>,
     },
+    /// Review fleet.yaml changes agents proposed with `fleet_propose`
+    #[command(subcommand)]
+    Proposal(FleetProposalAction),
     /// Report on the fleet's declared external program dependencies
     Doctor {
         /// Fleet name
@@ -396,6 +408,40 @@ pub enum FleetAction {
         /// Skip the per-item confirmation prompt
         #[arg(long)]
         yes: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum FleetProposalAction {
+    /// List pending proposals (all agents, or one)
+    List {
+        /// Only this agent's proposals
+        agent: Option<String>,
+    },
+    /// Show a proposal: reason, lint warnings, and the unified diff
+    Show {
+        /// Agent that made the proposal
+        agent: String,
+        /// Proposal id
+        id: String,
+    },
+    /// Apply a proposal; the previous fleet.yaml is kept under history/
+    Accept {
+        /// Agent that made the proposal
+        agent: String,
+        /// Proposal id
+        id: String,
+        /// Also accept changes to members, router, limits, hitl, parallel or
+        /// requires_programs
+        #[arg(long)]
+        allow_sensitive: bool,
+    },
+    /// Discard a proposal; fleet.yaml is not touched
+    Decline {
+        /// Agent that made the proposal
+        agent: String,
+        /// Proposal id
+        id: String,
     },
 }
 

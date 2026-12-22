@@ -26,6 +26,7 @@ pub fn paused_path(mur_home: &Path, name: &str) -> PathBuf {
 }
 
 mod request;
+pub(crate) use request::PAUSE_NOW_MODE;
 pub use request::{PauseRequest, pause_request, paused_run_id};
 
 /// Lock file serializing every change to the pause sentinel, beside `.paused`.
@@ -99,6 +100,23 @@ pub(crate) fn remove_pause_unconditionally(mur_home: &Path, name: &str) -> Resul
 /// run (a stale one) never pauses this one.
 pub fn is_paused(mur_home: &Path, name: &str, run_id: &str) -> bool {
     paused_run_id(mur_home, name).is_some_and(|id| id == run_id)
+}
+
+/// The pause the sentinel asks of `run_id`, from ONE read of it: the run id and
+/// the mode must come from the same snapshot, or a resume or rewrite landing
+/// between two reads yields a reason neither snapshot held.
+fn pause_reason(
+    mur_home: &Path,
+    name: &str,
+    run_id: &str,
+) -> Option<crate::executor::dag::HaltReason> {
+    use crate::executor::dag::HaltReason;
+    let request = pause_request(mur_home, name).filter(|r| r.run_id == run_id)?;
+    Some(if request.now {
+        HaltReason::PauseNow
+    } else {
+        HaltReason::Pause
+    })
 }
 
 /// Does the fleet carry any pause sentinel, whichever run it names? The daemon
@@ -246,9 +264,11 @@ fn remove_if_present(path: &Path) -> Result<bool> {
 /// pending at that same poll): that poll is the one the executor halted on.
 /// Never cleared, so the loop reads one consistent answer after the executor
 /// returns instead of re-reading a file that may be gone by then. A cancel
-/// that lands after a cap or a pause decided never sets it, even once that
-/// halt is lifted: the executor already stopped for the other reason, and the
-/// request is left for the next iteration that claims the job.
+/// that lands after a halt that interrupts the turn decided (a cap, a stop,
+/// `pause --now`) never sets it, even once that halt is lifted: the executor
+/// already stopped for the other reason, and the request is left for the next
+/// iteration that claims the job. A graceful pause does not interrupt the
+/// turn, so it decides nothing and a later cancel still sets it.
 #[derive(Debug, Clone, Default)]
 pub struct CancelLatch(std::sync::Arc<std::sync::atomic::AtomicBool>);
 
@@ -273,13 +293,38 @@ pub struct HaltScope<'a> {
     pub inner: Option<crate::executor::dag::HaltSignal>,
 }
 
+/// Test-only: how many times the halt signals built over a home have been
+/// polled, so a test can order its steps on an observed poll, not a sleep.
+#[cfg(test)]
+pub(crate) mod poll_count {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{LazyLock, Mutex};
+
+    static POLLS: LazyLock<Mutex<HashMap<PathBuf, usize>>> = LazyLock::new(Default::default);
+
+    pub(super) fn bump(home: &Path) {
+        let mut m = POLLS.lock().unwrap_or_else(|e| e.into_inner());
+        *m.entry(home.to_path_buf()).or_default() += 1;
+    }
+
+    pub(crate) fn get(home: &Path) -> usize {
+        let m = POLLS.lock().unwrap_or_else(|e| e.into_inner());
+        m.get(home).copied().unwrap_or(0)
+    }
+}
+
 /// Stop, cancel, a limit and a pause, as one signal a DAG run polls. Precedence,
 /// highest first: Stop, Cancel, the inner signal (a limit), Pause, decided at
 /// the first poll that reports a reason: that is the poll the executor halts
-/// on. After it, Stop still outranks everything, but a Cancel never takes
-/// over a halt a limit or a pause decided. When Cancel decided it, the
-/// latch is set and the signal keeps reporting it even if the sentinel
+/// on. Only a reason that interrupts the turn decides (a graceful pause waits
+/// the turn out, so it does not). After that, Stop still outranks everything,
+/// but a Cancel never takes over a halt a limit or `pause --now` decided.
+/// When Cancel decided it, the latch is set and the signal keeps reporting it even if the sentinel
 /// disappears, so the executor's several polls per outcome cannot disagree.
+/// Once `pause --now` decided it, a later graceful sentinel for the run still
+/// reports `PauseNow`: the turns were already cancelled, and rewriting the
+/// sentinel cannot take that back.
 pub fn halt_signal(
     mur_home: &Path,
     name: &str,
@@ -302,11 +347,22 @@ pub fn halt_signal(
             Some(HaltReason::Cancel)
         } else {
             let other = inner.as_ref().and_then(|i| i()).or_else(|| {
-                (pausable && is_paused(&home, &name, &run_id)).then_some(HaltReason::Pause)
+                let pause = pausable
+                    .then(|| pause_reason(&home, &name, &run_id))
+                    .flatten();
+                // A cancelling pause already decided is never downgraded.
+                match (pause, first.as_ref()) {
+                    (Some(HaltReason::Pause), Some(HaltReason::PauseNow)) => {
+                        Some(HaltReason::PauseNow)
+                    }
+                    (pause, _) => pause,
+                }
             });
             // A cancel outranks a limit or a pause pending at the same poll,
             // but never takes over a halt one of them already decided, even
-            // after it is lifted: the executor halted on that reason.
+            // after it is lifted: the executor halted on that reason. A
+            // graceful pause decides nothing yet (it never cancels the turn
+            // in flight), so a cancel arriving while it waits still lands.
             let may_cancel = first.is_none();
             if may_cancel
                 && job_id
@@ -319,9 +375,11 @@ pub fn halt_signal(
                 other
             }
         };
-        if first.is_none() && fresh.is_some() {
+        if first.is_none() && fresh.as_ref().is_some_and(HaltReason::interrupts_turn) {
             *first = fresh.clone();
         }
+        #[cfg(test)]
+        poll_count::bump(&home);
         fresh
     });
     (signal, latch)

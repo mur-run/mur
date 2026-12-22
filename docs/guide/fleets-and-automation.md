@@ -81,10 +81,25 @@
   cancelled, no further step starts, and the run is recorded `stopped` rather
   than `done`.
 - **Pause a run, resume the same run** — `mur fleet pause <name>` halts a
-  running loop as promptly as `stop`, but keeps it resumable: `mur fleet resume
+  running loop and keeps it resumable: `mur fleet resume
   <name>` continues under the same run id, with the same spend, the same
   consumed deadline and the same claimed job, and work already paid for is not
-  redone. Paused time does not count against the deadline, and a resumed run
+  redone. By default `pause` lets every member turn in flight finish first,
+  so nothing is cancelled or repeated, and it takes effect only when the
+  slowest turn ends, so unlike `stop` it is not immediate. `pause --now`
+  halts as promptly as `stop` by cancelling those turns instead: they re-run
+  from their start on resume, their tokens are lost, and what they already
+  did (file edits, commits, pushes, comments) is not rolled back and may be
+  done again. A `--now` already pending for a run is not softened by a later
+  plain `pause`; the later one becomes `--now` too, until resume or stop. **Mixed versions:** the run reads the pause request, so the
+  graceful guarantee needs the *running* fleet to be on the same `mur` as the
+  `pause` (or later). A run started by an older `mur`, still running after
+  you upgrade the CLI or the Hub, cancels its turns on any pause, exactly as
+  `--now` does; let it finish, or `stop` and re-run it, before relying on a
+  graceful pause. Likewise, two pauses of one run written by a `mur` older
+  than 2.112.0 cannot be told apart, so resume may clear the later one along
+  with the earlier; have every `mur` that pauses the fleet on 2.112.0 or
+  later. Paused time does not count against the deadline, and a resumed run
   never gets wider limits than it had: its original limits come from the
   signed `run_paused` events on the fleet's channel (the tightest of them),
   not from the checkpoint the run itself wrote. With no signed pause to vouch
@@ -196,6 +211,29 @@
   tool-allow …`) instead of after its budget, and any `not authorized:`
   refusal withdraws that tool for the rest of the turn instead of being
   retried.
+- **Proposing a change to a fleet** — `~/.mur/fleets/` is read-only to
+  agents, because `fleet.yaml` holds the roster, limits, schedule and standing
+  HITL approvals (the kill-switch is separate: the `.stopped` sentinel that
+  `mur fleet stop` writes beside it). A member that wants to change its fleet
+  calls `fleet_propose` with the whole proposed file and a reason; the file is
+  parsed with the same loader a run uses, so a broken proposal fails at once
+  instead of sitting in a queue. `mur fleet proposal list` shows what is
+  waiting, `mur fleet proposal show <agent> <id>` prints the reason and a diff,
+  and `accept` / `decline` settle it. Accept refuses a proposal whose base
+  `fleet.yaml` has changed since it was written, one that renames the fleet or
+  moves its channel, one that adds or removes members (use `mur fleet add` /
+  `mur fleet remove`, which keep the signed channel in step), and one that no
+  longer loads. A change to `router`, `limits`, `hitl`, `parallel`,
+  `requires_programs` or the `loop` schedule and caps also needs
+  `--allow-sensitive`. The previous file is kept under
+  `fleets/<name>/history/`, and a run already in progress keeps the definition
+  it started with. Accept holds the fleet lock every `mur fleet` edit takes; a
+  hand edit made outside MUR is caught if it lands before the final re-read,
+  but one landing in the instant between that re-read and the rename can
+  still be overwritten. The proposal directory is opened once and read through
+  that handle on Unix, so an agent cannot swap it for a symlink mid-read. On
+  Windows there is no `openat`: the path is checked and then used, so an agent
+  that can write its own proposal directory has a short window to do that swap.
 
 ---
 

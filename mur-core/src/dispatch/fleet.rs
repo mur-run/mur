@@ -219,7 +219,10 @@ pub(super) async fn run_fleet(action: FleetAction) -> Result<()> {
                 cmd::fleet::cancel::cmd_fleet_cancel(&mur_home, &name, &id, yes)?
             }
             FleetAction::Stop { name } => cmd::fleet::control::cmd_fleet_stop(&mur_home, &name)?,
-            FleetAction::Pause { name } => cmd::fleet::pause::cmd_fleet_pause(&mur_home, &name)?,
+            FleetAction::Pause { name, now } => {
+                let mode = cmd::fleet::pause::PauseMode::from_now(now);
+                cmd::fleet::pause::cmd_fleet_pause(&mur_home, &name, mode)?
+            }
             FleetAction::Resume { name, detach: true } => {
                 cmd::fleet::loop_run::resume_detach::cmd_fleet_resume_detached(&mur_home, &name)?
             }
@@ -321,6 +324,7 @@ pub(super) async fn run_fleet(action: FleetAction) -> Result<()> {
                 promote,
                 target.as_deref(),
             )?,
+            FleetAction::Proposal(action) => run_fleet_proposal(&mur_home, action)?,
             FleetAction::Doctor { name } => {
                 let deps = cmd::deps::aggregate_fleet(&mur_home, &name)?;
                 let lines = cmd::deps::doctor::build_report(&deps, &mur_home);
@@ -338,4 +342,27 @@ pub(super) async fn run_fleet(action: FleetAction) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// `mur fleet proposal …` (#2994). Agent names resolve case-insensitively,
+/// like every other agent argument (CLAUDE.md rule 10).
+fn run_fleet_proposal(
+    mur_home: &std::path::Path,
+    action: crate::cli::FleetProposalAction,
+) -> Result<()> {
+    use crate::cli::FleetProposalAction;
+    use cmd::fleet::proposal as p;
+    let canon = |a: &str| crate::a2a_dial::canonicalize_agent_name(mur_home, a);
+    match action {
+        FleetProposalAction::List { agent } => {
+            p::cmd_list(mur_home, agent.map(|a: String| canon(&a)).as_deref())
+        }
+        FleetProposalAction::Show { agent, id } => p::cmd_show(mur_home, &canon(&agent), &id),
+        FleetProposalAction::Accept {
+            agent,
+            id,
+            allow_sensitive,
+        } => p::cmd_accept(mur_home, &canon(&agent), &id, allow_sensitive),
+        FleetProposalAction::Decline { agent, id } => p::cmd_decline(mur_home, &canon(&agent), &id),
+    }
 }

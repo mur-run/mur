@@ -17,6 +17,7 @@ pub(crate) mod cargo_denial;
 pub(crate) mod cwd_denial;
 pub(crate) mod denial;
 pub mod edit_file;
+pub mod fleet_propose;
 pub mod fleet_run;
 pub(crate) mod fs_policy;
 pub mod git_push;
@@ -258,6 +259,7 @@ fn builtin_tool_names_cover_every_builtin() {
         ssh_request::SSH_REQUEST,
         browser_request::BROWSER_REQUEST,
         fleet_run::FLEET_RUN,
+        fleet_propose::FLEET_PROPOSE,
         parallel_jobs::PARALLEL_JOBS,
         ask::ASK,
         git_push::GIT_PUSH_REQUEST,

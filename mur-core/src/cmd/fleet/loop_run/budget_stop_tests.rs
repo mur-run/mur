@@ -16,8 +16,8 @@ use crate::channel_writer::{CONTROL_PLANE_AGENT, plant_identity_for};
 
 const MARKER: &str = "RESEARCH_DONE";
 const ROUTER: &str = "orchestrator";
-const MEMBER: &str = "member";
-const CHANNEL: &str = "fleet-dev";
+pub(super) const MEMBER: &str = "member";
+pub(super) const CHANNEL: &str = "fleet-dev";
 /// What each fake turn reports, per direction.
 const TURN_TOKENS: u64 = 1000;
 /// `api`'s rates: one fake turn costs `TURN_TOKENS` × (in + out) / 1k.
@@ -33,7 +33,7 @@ fn turn_cost() -> f64 {
 }
 
 /// A one-step, marker-policy fleet whose router synthesises.
-fn home(member_model: &str, router_model: &str) -> tempfile::TempDir {
+pub(super) fn home(member_model: &str, router_model: &str) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path();
     plant_identity_for(home, CONTROL_PLANE_AGENT);
@@ -98,7 +98,7 @@ fn running_lock(home: &Path, name: &str, sock: &Path) {
 /// A fake agent answering every request with a completed task of
 /// `TURN_TOKENS` each way, split onto `share` when given. Returns how many
 /// requests it answered.
-fn serve(
+pub(super) fn serve(
     home: &Path,
     name: &str,
     text: &'static str,
@@ -194,7 +194,7 @@ fn member_posts(home: &Path) -> impl Fn() + Send + 'static {
     }
 }
 
-fn sockets_enabled(test: &str) -> bool {
+pub(super) fn sockets_enabled(test: &str) -> bool {
     let on = std::env::var("MUR_TEST_SOCKETS").as_deref() == Ok("1");
     if !on {
         eprintln!("skipping {test}: set MUR_TEST_SOCKETS=1");

@@ -50,6 +50,14 @@ fn write_pause(home: &Path, run_id: &str) {
     .unwrap();
 }
 
+fn write_pause_now(home: &Path, run_id: &str) {
+    std::fs::write(
+        paused_path(home, "dev"),
+        format!("run_id: {run_id}\nmode: {PAUSE_NOW_MODE}\nrequested_at: t\n"),
+    )
+    .unwrap();
+}
+
 #[test]
 fn is_paused_matches_only_the_run_it_names() {
     let tmp = tempfile::tempdir().unwrap();
@@ -90,6 +98,112 @@ fn halt_signal_fires_on_either_sentinel_and_reports_stop_over_pause() {
     // Negative control: a pause for another run does not fire.
     cmd_fleet_start(home, "dev").unwrap();
     assert_eq!(halt_signal(home, "dev", scope("r2")).0(), None);
+}
+
+#[test]
+fn a_now_request_upgrades_a_graceful_pause_already_seen() {
+    use crate::executor::dag::HaltReason;
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    save_dev(home);
+    let (sig, _) = halt_signal(home, "dev", scope("r1"));
+    write_pause(home, "r1");
+    assert_eq!(sig(), Some(HaltReason::Pause));
+    // `pause --now` rewrites the sentinel; the next poll must see it.
+    std::fs::write(
+        paused_path(home, "dev"),
+        format!("run_id: r1\nmode: {PAUSE_NOW_MODE}\n"),
+    )
+    .unwrap();
+    assert_eq!(sig(), Some(HaltReason::PauseNow));
+}
+
+#[test]
+fn a_graceful_rewrite_does_not_downgrade_a_decided_now_but_resume_still_clears() {
+    use crate::executor::dag::HaltReason;
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    save_dev(home);
+    let (sig, _) = halt_signal(home, "dev", scope("r1"));
+    std::fs::write(
+        paused_path(home, "dev"),
+        format!("run_id: r1\nmode: {PAUSE_NOW_MODE}\n"),
+    )
+    .unwrap();
+    assert_eq!(sig(), Some(HaltReason::PauseNow));
+    write_pause(home, "r1");
+    assert_eq!(
+        sig(),
+        Some(HaltReason::PauseNow),
+        "a decided --now is locked"
+    );
+    // Resume (sentinel gone) still lifts it, and stop still outranks it.
+    std::fs::remove_file(paused_path(home, "dev")).unwrap();
+    assert_eq!(sig(), None);
+    cmd_fleet_stop(home, "dev").unwrap();
+    assert_eq!(sig(), Some(HaltReason::Stop));
+}
+
+#[test]
+fn a_now_sentinel_for_another_run_never_pauses_this_one() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    save_dev(home);
+    std::fs::write(
+        paused_path(home, "dev"),
+        format!("run_id: r2\nmode: {PAUSE_NOW_MODE}\n"),
+    )
+    .unwrap();
+    assert_eq!(halt_signal(home, "dev", scope("r1")).0(), None);
+    assert_eq!(pause_reason(home, "dev", "r1"), None);
+}
+
+#[test]
+fn a_cancel_during_a_graceful_pause_still_lands() {
+    use crate::executor::dag::HaltReason;
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    save_dev(home);
+    let (sig, latch) = halt_signal(home, "dev", cancel_scope("r1", "job-1", true));
+    write_pause(home, "r1");
+    assert_eq!(sig(), Some(HaltReason::Pause));
+    // The graceful pause waits the turn out, so it decided nothing yet.
+    request_cancel(home, "dev", "job-1").unwrap();
+    assert_eq!(sig(), Some(HaltReason::Cancel));
+    assert!(latch.is_set(), "the cancel decided this halt");
+    // The latch keeps it stable across the executor's later polls.
+    std::fs::remove_file(paused_path(home, "dev")).unwrap();
+    assert_eq!(sig(), Some(HaltReason::Cancel));
+}
+
+/// A graceful pause decides nothing, so a limit that trips after it is seen
+/// is the halt the executor stops on. A cancel landing after that must not
+/// take the limit's halt over, exactly as when the limit came first.
+#[test]
+fn a_limit_after_a_graceful_pause_decides_and_a_later_cancel_waits() {
+    use crate::executor::dag::HaltReason;
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    save_dev(home);
+    let tripped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = tripped.clone();
+    let limit: crate::executor::dag::HaltSignal = std::sync::Arc::new(move || {
+        flag.load(std::sync::atomic::Ordering::SeqCst)
+            .then(|| HaltReason::Limit("cap".into()))
+    });
+    let scope = HaltScope {
+        inner: Some(limit),
+        ..cancel_scope("r1", "job-1", true)
+    };
+    let (sig, latch) = halt_signal(home, "dev", scope);
+    write_pause(home, "r1");
+    assert_eq!(sig(), Some(HaltReason::Pause));
+    tripped.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(sig(), Some(HaltReason::Limit("cap".into())));
+    request_cancel(home, "dev", "job-1").unwrap();
+    assert_eq!(sig(), Some(HaltReason::Limit("cap".into())));
+    assert!(!latch.is_set(), "the limit decided this halt");
+    assert!(is_cancel_for(home, "dev", "job-1"), "the request is kept");
 }
 
 #[test]
@@ -287,10 +401,10 @@ fn a_cancel_after_a_limit_or_pause_decided_does_not_take_the_halt_over() {
 
     // A pause decided first: the cancel waits for the resumed iteration.
     let (sig, latch) = halt_signal(home, "dev", cancel_scope("r2", "job-2", true));
-    write_pause(home, "r2");
-    assert_eq!(sig(), Some(HaltReason::Pause));
+    write_pause_now(home, "r2");
+    assert_eq!(sig(), Some(HaltReason::PauseNow));
     request_cancel(home, "dev", "job-2").unwrap();
-    assert_eq!(sig(), Some(HaltReason::Pause));
+    assert_eq!(sig(), Some(HaltReason::PauseNow));
     assert!(!latch.is_set(), "the pause decided this halt");
     // A stop still outranks the decided pause.
     cmd_fleet_stop(home, "dev").unwrap();
@@ -302,8 +416,8 @@ fn a_cancel_after_a_limit_or_pause_decided_does_not_take_the_halt_over() {
     // the pause, so a later cancel still does not take the halt over
     // (PR #2823 second review). The request waits for the next iteration.
     let (sig, latch) = halt_signal(home, "dev", cancel_scope("r3", "job-3", true));
-    write_pause(home, "r3");
-    assert_eq!(sig(), Some(HaltReason::Pause));
+    write_pause_now(home, "r3");
+    assert_eq!(sig(), Some(HaltReason::PauseNow));
     std::fs::remove_file(paused_path(home, "dev")).unwrap();
     request_cancel(home, "dev", "job-3").unwrap();
     assert_eq!(sig(), None, "the decided pause no longer holds");

@@ -24,8 +24,8 @@ pub(super) fn load_fleet_for_run(mur_home: &Path, name: &str) -> anyhow::Result<
     Ok(fleet)
 }
 
-/// Writes the warning to `out` and, when there is one, posts the same text to
-/// the fleet's channel as one note. A refused note is said on `report`, never
+/// Writes the warning to `out` and, when there is one, posts it to the
+/// fleet's channel as one note: the same text, minus the trailing newline. A refused note is said on `report`, never
 /// an error: the run goes on either way.
 fn report_undeclared_step_refs(
     mur_home: &Path,
@@ -58,7 +58,7 @@ pub(super) fn warn_undeclared_step_refs(fleet: &Fleet) {
 /// [`warn_undeclared_step_refs`] into `out`, so tests can read the text.
 /// Only `out` is written: the CLI's tracing subscriber also goes to stderr,
 /// so a `tracing::warn!` here would print every warning twice.
-fn write_undeclared_step_refs(fleet: &Fleet, out: &mut dyn Write) {
+pub(super) fn write_undeclared_step_refs(fleet: &Fleet, out: &mut dyn Write) {
     for r in fleet.undeclared_step_refs() {
         let missing = r.missing.join(", ");
         let pronoun = if r.missing.len() == 1 { "it" } else { "them" };
@@ -173,6 +173,8 @@ mod tests {
         (tmp, serde_yaml::from_str(&yaml).unwrap())
     }
 
+    /// Every text-bearing event in the channel. Each one must be a
+    /// control-plane note: a regression to a plain message fails here.
     fn channel_notes(home: &Path, channel_id: &str) -> Vec<String> {
         mur_channel::ChannelService::open(home)
             .unwrap()
@@ -180,16 +182,16 @@ mod tests {
             .unwrap()
             .iter()
             .filter_map(|e| {
-                e.payload
-                    .get("text")
-                    .and_then(|t| t.as_str())
-                    .map(str::to_owned)
+                let text = e.payload.get("text").and_then(|t| t.as_str())?;
+                assert_eq!(e.kind, mur_common::channel::EventKind::Note, "{text}");
+                assert_eq!(e.actor, mur_common::channel::ChannelActor::System, "{text}");
+                Some(text.to_owned())
             })
             .collect()
     }
 
-    /// #2993: the run-time warning reaches the channel, as one note carrying
-    /// exactly the stderr text.
+    /// #2993: the run-time warning reaches the channel as one note whose text
+    /// is the stderr text with its trailing newline trimmed.
     #[test]
     fn findings_post_one_channel_note_matching_stderr() {
         let _env = mur_common::test_env::EnvGuard::unset(["MUR_CHANNEL_REQUIRE_SIG"]);
@@ -204,7 +206,7 @@ mod tests {
         assert_eq!(
             channel_notes(tmp.path(), &fleet.channel_id),
             vec![out.trim_end().to_owned()],
-            "one note, same text as stderr"
+            "one note, stderr text minus its trailing newline"
         );
     }
 

@@ -72,6 +72,8 @@ tempfile = "3"
 globset = "0.4"
 sha2 = "0.10"
 hex = "0.4"
+# Unified diff of a proposed fleet.yaml for review (#2994).
+similar = "2"
 regex = "1"
 semver = "1"
 supports-color = "3"

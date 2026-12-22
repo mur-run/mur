@@ -30,11 +30,17 @@
 //!     sees a live claim on a child that is not reaped yet, or no claim; the
 //!     lock is never held across an `.await`. A `try_wait` error other than
 //!     `ECHILD` leaves the claim in place and is retried, because the child's
-//!     state is unconfirmed. There is no other reap path in this module.
+//!     state is unconfirmed. The retries are bounded too: after enough
+//!     failures in a row the group is killed *while the claim is still
+//!     held*, and only then is the claim released and the wait failed, so
+//!     the job still ends (#3007).
+//!     There is no other reap path in this module.
 //! - **A dropped `Waiter`** (abort, runtime shutdown, a task dropped before
-//!   its first poll) releases the claim in `Drop`, before the `Child` field
-//!   is dropped and tokio can kill and reap it. A child still not reaped
-//!   keeps its number, so that release is safe even while it lives on.
+//!   its first poll) first `SIGKILL`s the child's whole group while the
+//!   claim still guards it (`kill_on_drop` reaches only the leader, and no
+//!   one else can signal the group once the claim is gone), then releases
+//!   the claim, then drops the `Child`. A child still not reaped keeps its
+//!   number, so the signal cannot reach a stranger.
 //!
 //! The ownership is end to end: [`super::spawn`] and [`super::spawn_argv`]
 //! build the `Waiter` and return it, and `run` (or
@@ -72,6 +78,11 @@ pub struct Waiter {
     /// Test seam: runs after the release, immediately before `child` drops.
     #[cfg(all(test, unix))]
     _before_child_drop: DropHook,
+    /// Test seam: every group signal `Drop` attempts, per waiter (a global
+    /// counter would race other tests). Recorded before `signal_group`'s own
+    /// ownership check, so an unconditional signal is still seen.
+    #[cfg(all(test, unix))]
+    drop_signals: Option<std::sync::Arc<std::sync::Mutex<Vec<i32>>>>,
     // Last on purpose: fields drop in declaration order, after `Drop::drop`.
     child: tokio::process::Child,
 }
@@ -99,6 +110,8 @@ impl Waiter {
             released: false,
             #[cfg(all(test, unix))]
             _before_child_drop: DropHook::default(),
+            #[cfg(all(test, unix))]
+            drop_signals: None,
             child,
         }
     }
@@ -130,6 +143,14 @@ impl Waiter {
     #[cfg(all(test, unix))]
     pub(super) fn on_child_drop(&mut self, f: impl FnOnce() + Send + 'static) {
         self._before_child_drop = DropHook(Some(Box::new(f)));
+    }
+
+    /// Record every group signal `Drop` attempts for this waiter.
+    #[cfg(all(test, unix))]
+    pub(super) fn observe_drop_signals(&mut self) -> std::sync::Arc<std::sync::Mutex<Vec<i32>>> {
+        let seen = std::sync::Arc::default();
+        self.drop_signals = Some(std::sync::Arc::clone(&seen));
+        seen
     }
 
     /// Give up the claim, once.
@@ -182,7 +203,7 @@ impl Waiter {
                 before_reap(self.claim.pid());
                 self.child.wait().await
             }
-            Observed::Unknown => self.reap_unconfirmed(backoff.pace).await,
+            Observed::Unknown => self.reap_unconfirmed(backoff, |c| c.try_wait()).await,
         }
     }
 
@@ -190,25 +211,37 @@ impl Waiter {
     /// reap is confirmed. The reap and the removal of the claim happen in one
     /// critical section; the pause between attempts happens outside it.
     ///
-    /// A `try_wait` error other than `ECHILD` keeps the claim and is retried
-    /// at the capped pace with no end. If it persists this never returns, so
-    /// the claim stays in the table and no `ShellDone` is ever sent for the
-    /// job. That is the safe side (the child may be alive and must stay
-    /// killable); it is why the stall is logged at `warn`, once, when the
-    /// pause reaches its cap, rather than only at `debug`.
+    /// A `try_wait` error other than `ECHILD` keeps the claim and is retried,
+    /// up to `backoff.attempts` failures in a row. An answer of "still
+    /// running" resets the count: the child is observable again, so a
+    /// long-lived job is not killed for errors scattered over its life
+    /// (#3027). If the run of failures reaches the bound, the group is killed
+    /// while the claim is still held — the child may be alive, and a held
+    /// claim means its number cannot have been reused — and
+    /// only after that is the claim released and an error returned, so the
+    /// job gets its `ShellDone` instead of waiting forever (#3007). The kill
+    /// leaves the child a zombie nobody reaped, which keeps its number taken
+    /// until tokio's orphan reaper collects it after the `Child` drops.
+    ///
+    /// `try_wait` is injectable so a test can make it fail persistently.
     #[cfg(unix)]
-    async fn reap_unconfirmed(&mut self, pace: Pace) -> std::io::Result<ExitStatus> {
+    async fn reap_unconfirmed(
+        &mut self,
+        backoff: Backoff,
+        mut try_wait: impl FnMut(&mut tokio::process::Child) -> std::io::Result<Option<ExitStatus>>,
+    ) -> std::io::Result<ExitStatus> {
+        let pace = backoff.pace;
         tracing::warn!(
             pid = self.claim.pid(),
             "shell: exit could not be observed; reaping under the ownership lock"
         );
         let claim = self.claim;
         let mut pause = pace.initial;
-        let mut stall_reported = false;
+        let mut failures = 0usize;
         loop {
             let reaped = owned::reap_and_release(
                 claim,
-                || self.child.try_wait(),
+                || try_wait(&mut self.child),
                 |e| e.raw_os_error() == Some(libc::ECHILD),
             );
             match reaped {
@@ -221,18 +254,17 @@ impl Waiter {
                     self.released = true;
                     return Err(e);
                 }
-                Ok(None) => {}
+                Ok(None) => failures = 0,
                 // Unconfirmed: the child may be alive, so the claim stays.
-                Err(e) if pause >= pace.max && !stall_reported => {
-                    stall_reported = true;
-                    tracing::warn!(
-                        pid = claim.pid(),
-                        error = %e,
-                        retry = ?pace.max,
-                        "shell: try_wait keeps failing; holding the claim and retrying"
-                    );
-                }
                 Err(e) => {
+                    failures += 1;
+                    if failures >= backoff.attempts {
+                        return Err(self.give_up_unconfirmed(
+                            failures,
+                            e,
+                            super::run::signal_group,
+                        ));
+                    }
                     tracing::debug!(pid = claim.pid(), error = %e, "shell: try_wait failed; retrying");
                 }
             }
@@ -240,10 +272,104 @@ impl Waiter {
             pause = pace.grow(pause);
         }
     }
+
+    /// The end of [`Waiter::reap_unconfirmed`]'s retries: kill the group under
+    /// the still-held claim, then release it, and say why the wait failed and
+    /// whether the kill went through.
+    ///
+    /// `kill` is `signal_group`, injectable so a test can refuse the kill.
+    #[cfg(unix)]
+    fn give_up_unconfirmed(
+        &mut self,
+        failures: usize,
+        last: std::io::Error,
+        kill: impl FnOnce(OwnedPid, i32) -> bool,
+    ) -> std::io::Error {
+        let killed = kill(self.claim, super::run::SIGKILL_NUM);
+        tracing::warn!(
+            pid = self.claim.pid(),
+            failures,
+            killed,
+            error = %last,
+            "shell: try_wait keeps failing; signalled the group under its claim and gave up the wait"
+        );
+        // After the kill, never before: the claim is what kept the number ours.
+        self.release();
+        std::io::Error::other(UnconfirmedExit {
+            failures,
+            killed,
+            last,
+        })
+    }
+}
+
+/// Why a wait gave up: the child's exit status was never observed, and its
+/// group was sent `SIGKILL` to end the job. Carried inside the `io::Error` so
+/// the card can tell it from a job that a signal ended (#3027).
+#[cfg(unix)]
+#[derive(Debug)]
+struct UnconfirmedExit {
+    failures: usize,
+    /// `signal_group`'s answer: `false` means a live group may remain.
+    killed: bool,
+    last: std::io::Error,
+}
+
+#[cfg(unix)]
+impl std::fmt::Display for UnconfirmedExit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "exit not confirmed after {} failed reaps in a row; process group {}: {}",
+            self.failures,
+            if self.killed {
+                "killed"
+            } else {
+                "could not be killed"
+            },
+            self.last
+        )
+    }
+}
+
+#[cfg(unix)]
+impl std::error::Error for UnconfirmedExit {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.last)
+    }
+}
+
+/// `Some` if a failed [`Waiter::wait`] is the give-up described by
+/// [`UnconfirmedExit`], holding whether its group was killed.
+#[cfg(unix)]
+pub(super) fn unconfirmed_kill(e: &std::io::Error) -> Option<bool> {
+    e.get_ref()?
+        .downcast_ref::<UnconfirmedExit>()
+        .map(|u| u.killed)
+}
+
+/// Windows waits through tokio alone and never gives up this way.
+#[cfg(not(unix))]
+pub(super) fn unconfirmed_kill(_: &std::io::Error) -> Option<bool> {
+    None
 }
 
 impl Drop for Waiter {
     fn drop(&mut self) {
+        // A child dropped before its exit was handled (abort, shutdown, a
+        // task never polled) is only killed by `kill_on_drop`, and that
+        // reaches the leader alone. Once the claim is gone `ShellState`'s
+        // backstop can no longer reach the group either, so kill it here,
+        // while the claim is still live. `id()` is `None` once tokio reaped
+        // the child, and a reaped number is never signalled.
+        #[cfg(unix)]
+        if !self.released && self.child.id().is_some() {
+            #[cfg(test)]
+            if let Some(Ok(mut seen)) = self.drop_signals.as_ref().map(|s| s.lock()) {
+                seen.push(super::run::SIGKILL_NUM);
+            }
+            super::run::signal_group(self.claim, super::run::SIGKILL_NUM);
+        }
         // Before the `Child` field drops: tokio may kill and reap it then.
         self.release();
     }

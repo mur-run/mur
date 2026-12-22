@@ -373,6 +373,20 @@ pub async fn build_provider_runner(
             );
         }
     }
+    // Built-in fleet_propose (#2994): like remind, it writes a proposal into
+    // the agent home that nothing acts on until `mur fleet proposal accept`.
+    {
+        use crate::tools::fleet_propose::{FLEET_PROPOSE, FleetProposeTool};
+        use mur_common::agent::{ToolPolicy, resolve_tool_policy};
+        if resolve_tool_policy(&tools_policy, FLEET_PROPOSE) != ToolPolicy::Deny {
+            let tool = FleetProposeTool {
+                mur_home: mur_home.clone(),
+                agent_home: agent_home.to_path_buf(),
+                agent_name: profile.inner.name.clone(),
+            };
+            tool_map.insert(FLEET_PROPOSE.to_string(), Arc::new(tool));
+        }
+    }
     // Built-in ssh_request (#2344): the one route to a new SSH host. For every
     // agent, SSH grant or not — an agent that does not know the route exists
     // is the failure it fixes. It writes a request file nothing acts on until

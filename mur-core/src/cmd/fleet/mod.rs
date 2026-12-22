@@ -23,6 +23,7 @@ pub mod pause;
 pub mod plan;
 mod plan_halt;
 pub mod progress;
+pub mod proposal;
 pub mod review;
 pub mod roster;
 pub mod run;

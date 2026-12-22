@@ -207,53 +207,86 @@ mod tests {
     /// sandbox can write), never a hardcoded `/tmp`. When none fits, fail
     /// loudly with every path tried instead of a confusing bind error.
     fn socket_in_temp_dir() -> (tempfile::TempDir, PathBuf) {
-        socket_in_first_fitting(&socket_base_dirs())
+        socket_in_first_fitting(&socket_base_dirs(), MAX_SOCKET_PATH_BYTES)
     }
 
-    fn socket_in_first_fitting(bases: &[PathBuf]) -> (tempfile::TempDir, PathBuf) {
+    /// Bytes the helper appends to a base: `/` + temp dir name + `/` + socket.
+    const fn appended_bytes() -> usize {
+        TEMP_DIR_PREFIX.len() + TEMP_DIR_RAND_BYTES + SOCKET_NAME.len() + 2
+    }
+
+    fn socket_in_first_fitting(
+        bases: &[PathBuf],
+        max_bytes: usize,
+    ) -> (tempfile::TempDir, PathBuf) {
         let mut tried = Vec::new();
         for base in bases {
-            let Ok(dir) = tempfile::Builder::new()
+            let dir = match tempfile::Builder::new()
                 .prefix(TEMP_DIR_PREFIX)
                 .rand_bytes(TEMP_DIR_RAND_BYTES)
                 .tempdir_in(base)
-            else {
-                tried.push(format!("{} (not writable)", base.display()));
-                continue;
+            {
+                Ok(dir) => dir,
+                Err(err) => {
+                    tried.push(format!(
+                        "{} (cannot create temp dir: {err})",
+                        base.display()
+                    ));
+                    continue;
+                }
             };
             let sock = dir.path().join(SOCKET_NAME);
-            if sock.as_os_str().len() <= MAX_SOCKET_PATH_BYTES {
+            if sock.as_os_str().len() <= max_bytes {
                 return (dir, sock);
             }
             tried.push(format!("{} (too long)", sock.display()));
         }
         panic!(
-            "no socket path fits {MAX_SOCKET_PATH_BYTES} bytes; tried: {}. \
+            "no socket path fits {max_bytes} bytes; tried: {}. \
              Set a shorter TMPDIR or {FALLBACK_DIR_ENV}",
             tried.join(", ")
         );
+    }
+
+    /// A byte limit that fits a socket under `root` but not under any
+    /// subdirectory of it, so the selection tests hold whatever `$TMPDIR`'s
+    /// length is (#3010).
+    fn limit_fitting_only(root: &Path) -> usize {
+        root.as_os_str().len() + appended_bytes()
     }
 
     /// An overlong first base is skipped in favour of the next that fits.
     #[test]
     fn socket_falls_back_when_first_base_is_too_long() {
         let root = tempfile::tempdir().unwrap();
-        let long = root.path().join("x".repeat(MAX_SOCKET_PATH_BYTES));
+        let long = root.path().join("x");
         std::fs::create_dir_all(&long).unwrap();
         let short = root.path().to_path_buf();
-        let (dir, sock) = socket_in_first_fitting(&[long.clone(), short.clone()]);
-        assert!(sock.as_os_str().len() <= MAX_SOCKET_PATH_BYTES);
+        let limit = limit_fitting_only(&short);
+        let (dir, sock) = socket_in_first_fitting(&[long.clone(), short.clone()], limit);
+        // Exact, not `<=`: `limit_fitting_only` must account for every byte
+        // appended under `root`, so a drift in the temp dir name fails here.
+        assert_eq!(sock.as_os_str().len(), limit);
         assert!(dir.path().starts_with(&short) && !dir.path().starts_with(&long));
-        UnixListener::bind(&sock).unwrap();
+        // The rejected candidate under `long` was cleaned up.
+        assert_eq!(std::fs::read_dir(&long).unwrap().count(), 0);
     }
 
     #[test]
     #[should_panic(expected = "no socket path fits")]
     fn socket_panics_when_no_base_fits() {
         let root = tempfile::tempdir().unwrap();
-        let long = root.path().join("x".repeat(MAX_SOCKET_PATH_BYTES));
+        let long = root.path().join("x");
         std::fs::create_dir_all(&long).unwrap();
-        socket_in_first_fitting(&[long]);
+        socket_in_first_fitting(&[long], limit_fitting_only(root.path()));
+    }
+
+    /// A base that cannot hold a temp dir reports the real error.
+    #[test]
+    #[should_panic(expected = "cannot create temp dir")]
+    fn socket_reports_create_error() {
+        let root = tempfile::tempdir().unwrap();
+        socket_in_first_fitting(&[root.path().join("missing")], usize::MAX);
     }
 
     #[test]

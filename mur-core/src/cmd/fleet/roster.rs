@@ -69,8 +69,17 @@ pub(crate) fn touch_agents_for_test(home: &Path, names: &[&str]) {
 /// rejected up front, before any membership mutation, so a batch containing
 /// one bad name never partially applies.
 pub fn cmd_fleet_add(mur_home: &Path, name: &str, agents: Vec<String>) -> Result<()> {
-    let mut fleet = store::load_fleet(mur_home, name)?;
+    store::update_fleet(mur_home, name, |fleet| {
+        add_members(mur_home, name, fleet, agents)
+    })
+}
 
+fn add_members(
+    mur_home: &Path,
+    name: &str,
+    fleet: &mut mur_common::fleet::Fleet,
+    agents: Vec<String>,
+) -> Result<()> {
     let canonical: Vec<String> = parse_member_args(&agents)
         .into_iter()
         .map(|raw| crate::a2a_dial::canonicalize_agent_name(mur_home, &raw))
@@ -89,13 +98,22 @@ pub fn cmd_fleet_add(mur_home: &Path, name: &str, agents: Vec<String>) -> Result
         fleet.members.push(agent.clone());
         println!("Added '{agent}' to fleet '{name}'.");
     }
-    store::save_fleet(mur_home, &fleet)?;
     Ok(())
 }
 
 /// Remove one or more agents. Refuses the current router; no-ops on non-members.
 pub fn cmd_fleet_remove(mur_home: &Path, name: &str, agents: Vec<String>) -> Result<()> {
-    let mut fleet = store::load_fleet(mur_home, name)?;
+    store::update_fleet(mur_home, name, |fleet| {
+        remove_members(mur_home, name, fleet, agents)
+    })
+}
+
+fn remove_members(
+    mur_home: &Path,
+    name: &str,
+    fleet: &mut mur_common::fleet::Fleet,
+    agents: Vec<String>,
+) -> Result<()> {
     let router = fleet.router_or_concierge().to_string();
     let agents = parse_member_args(&agents);
 
@@ -120,7 +138,6 @@ pub fn cmd_fleet_remove(mur_home: &Path, name: &str, agents: Vec<String>) -> Res
         fleet.members.retain(|m| m != &agent);
         println!("Removed '{agent}' from fleet '{name}'.");
     }
-    store::save_fleet(mur_home, &fleet)?;
     Ok(())
 }
 
