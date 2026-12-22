@@ -43,6 +43,8 @@ struct Listing {
     legacy: Vec<LegacyProposal>,
     /// Agents with more files than are read, and how many were left.
     unread: Vec<(String, usize)>,
+    /// Agents whose directory could not be listed, and why.
+    failed: Vec<(String, String)>,
 }
 
 /// What reading one proposal file gave.
@@ -104,6 +106,8 @@ fn read_one(dir: &PinnedDir, name: &str) -> ReadOutcome {
 
 /// [`read_one`] for a file already opened.
 fn parse_one(f: impl std::io::Read) -> ReadOutcome {
+    #[cfg(test)]
+    tests::READS.with(|c| c.set(c.get() + 1));
     let body = match read_proposal_text(f) {
         Ok(Some(body)) => body,
         Ok(None) => return ReadOutcome::TooLarge,
@@ -120,8 +124,9 @@ fn parse_one(f: impl std::io::Read) -> ReadOutcome {
 /// for [`cmd_decline`]: a link or FIFO is never offered for a decline that
 /// would refuse it.
 fn scan(dir: &PinnedDir, agent: &str, out: &mut Listing) {
-    let Ok(files) = proposal_files(dir, None) else {
-        return;
+    let files = match proposal_files(dir, None) {
+        Ok(files) => files,
+        Err(e) => return out.failed.push((agent.to_string(), e.to_string())),
     };
     if files.unread > 0 {
         out.unread.push((agent.to_string(), files.unread));
@@ -207,6 +212,7 @@ fn list(mur_home: &Path, agent: Option<&str>) -> Listing {
     out.oversized.sort();
     out.legacy.sort();
     out.unread.sort();
+    out.failed.sort();
     out
 }
 
@@ -323,10 +329,15 @@ fn oversized_section(oversized: &[Oversized]) -> String {
     out
 }
 
-/// The agents with more files than are read, as `cmd_list` prints them; empty
+/// The agents whose files were not all read, as `cmd_list` prints them; empty
 /// when there are none.
-fn unread_section(unread: &[(String, usize)]) -> String {
+fn unread_section(unread: &[(String, usize)], failed: &[(String, String)]) -> String {
     let mut out = String::new();
+    for (agent, e) in failed {
+        out.push_str(&format!(
+            "the proposals of agent '{agent}' could not be listed: {e}\n"
+        ));
+    }
     for (agent, n) in unread {
         out.push_str(&format!(
             "agent '{agent}' has {n} more proposal file(s) that were not read (at most \
@@ -346,14 +357,19 @@ fn write_list(mur_home: &Path, agent: Option<&str>, out: &mut dyn Write) -> Resu
     if let Some(a) = agent {
         check_agent(a)?;
     }
+    write_listing(list(mur_home, agent), out)
+}
+
+fn write_listing(listing: Listing, out: &mut dyn Write) -> Result<()> {
     let Listing {
         found,
         oversized,
         legacy,
         unread,
-    } = list(mur_home, agent);
-    if !unread.is_empty() {
-        write!(out, "{}", unread_section(&unread))?;
+        failed,
+    } = listing;
+    if !unread.is_empty() || !failed.is_empty() {
+        write!(out, "{}", unread_section(&unread, &failed))?;
         if found.is_empty() && legacy.is_empty() && oversized.is_empty() {
             return Ok(());
         }
@@ -721,20 +737,19 @@ pub fn cmd_decline_all(mur_home: &Path, agent: &str) -> Result<()> {
     let dir = pin(mur_home, agent)
         .ok_or_else(|| anyhow::anyhow!("no fleet proposals from agent '{agent}'"))?;
     let mut names = Vec::new();
-    dir.for_each_name(|n| {
-        if proposal_file_id(n).is_some() {
+    dir.for_each_entry(|n, regular| {
+        // Only a regular file is a proposal, as for `cmd_decline`.
+        if regular && proposal_file_id(n).is_some() {
             names.push(n.to_owned());
         }
     })
     .with_context(|| format!("list the proposals of agent '{agent}'"))?;
     let (mut removed, mut failed) = (0usize, Vec::new());
     for name in &names {
-        // Only a regular file is a proposal, as for `cmd_decline`.
-        if !matches!(dir.open_regular(name), Ok(Some(_))) {
-            continue;
-        }
         match dir.unlink(name) {
             Ok(()) => removed += 1,
+            // Already gone, e.g. retired by a revision in the meantime.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => failed.push(format!("{name}: {e}")),
         }
     }

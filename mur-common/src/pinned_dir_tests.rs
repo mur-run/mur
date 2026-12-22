@@ -58,3 +58,16 @@ fn create_new_refuses_a_planted_symlink() {
     assert!(pinned.create_new("x").is_err());
     assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
 }
+
+#[test]
+fn listing_tells_regular_files_from_directories() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("file"), "x").unwrap();
+    std::fs::create_dir(tmp.path().join("sub")).unwrap();
+    let pinned = PinnedDir::open(tmp.path()).unwrap();
+    let mut seen = Vec::new();
+    let see = |name: &str, regular| seen.push((name.to_owned(), regular));
+    pinned.for_each_entry(see).unwrap();
+    seen.sort();
+    assert_eq!(seen, [("file".into(), true), ("sub".into(), false)]);
+}

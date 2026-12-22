@@ -28,13 +28,14 @@ use windows_sys::Win32::Foundation::{
     HANDLE, NTSTATUS, RtlNtStatusToDosError, UNICODE_STRING,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    DELETE, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_FLAG_DELETE,
-    FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
-    FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_ID_BOTH_DIR_INFO,
-    FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, FILE_TRAVERSE, FileDispositionInfo, FileDispositionInfoEx,
-    FileIdBothDirectoryInfo, GetFileInformationByHandleEx, SYNCHRONIZE, SetFileInformationByHandle,
+    DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+    FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
+    FILE_GENERIC_WRITE, FILE_ID_BOTH_DIR_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, FileDispositionInfo,
+    FileDispositionInfoEx, FileIdBothDirectoryInfo, GetFileInformationByHandleEx, SYNCHRONIZE,
+    SetFileInformationByHandle,
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 use windows_sys::Win32::System::Kernel::{OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE};
@@ -75,13 +76,14 @@ impl PinnedDir {
     /// Entry names that are valid Unicode; anything else cannot be an id.
     pub fn names(&self) -> io::Result<Vec<String>> {
         let mut out = Vec::new();
-        self.for_each_name(|name| out.push(name.to_owned()))?;
+        self.for_each_entry(|name, _| out.push(name.to_owned()))?;
         Ok(out)
     }
 
     /// Hand each of [`names`](Self::names) to `f` without collecting them, for
-    /// a directory whose owner decides how many entries it holds.
-    pub fn for_each_name(&self, mut f: impl FnMut(&str)) -> io::Result<()> {
+    /// a directory whose owner decides how many entries it holds. The flag says
+    /// whether the entry was a regular file when it was listed.
+    pub fn for_each_entry(&self, mut f: impl FnMut(&str, bool)) -> io::Result<()> {
         // A handle carries one listing cursor, so list through a fresh handle
         // to the same directory (an empty relative name).
         let dir = self.open_at(&[], DIR_ACCESS, SHARE_ALL, FILE_OPEN, FILE_DIRECTORY_FILE)?;
@@ -111,12 +113,13 @@ impl PinnedDir {
                 // inside `buf`; `NextEntryOffset` walks it and 0 ends it. The
                 // name is read through the raw pointer because it runs past
                 // the declared one-element array.
-                let (next, name) = unsafe {
+                let (next, attributes, name) = unsafe {
                     let entry = base.add(at).cast::<FILE_ID_BOTH_DIR_INFO>();
                     let units = (*entry).FileNameLength as usize / size_of::<u16>();
                     let first = (&raw const (*entry).FileName).cast::<u16>();
                     (
                         (*entry).NextEntryOffset as usize,
+                        (*entry).FileAttributes,
                         std::slice::from_raw_parts(first, units),
                     )
                 };
@@ -124,7 +127,8 @@ impl PinnedDir {
                     && name != "."
                     && name != ".."
                 {
-                    f(&name);
+                    let special = FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT;
+                    f(&name, attributes & special == 0);
                 }
                 if next == 0 {
                     break;

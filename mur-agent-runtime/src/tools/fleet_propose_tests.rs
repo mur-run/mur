@@ -222,9 +222,15 @@ thread_local! {
     /// retiring the drafts it supersedes, widening the race window.
     static PAUSE_BEFORE_SUPERSEDE: std::cell::Cell<Option<std::time::Duration>> =
         const { std::cell::Cell::new(None) };
+    /// Set by a test to act at that same point.
+    static AT_PAUSE: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
 }
 
 pub(super) fn pause_before_supersede() {
+    if let Some(act) = AT_PAUSE.with(std::cell::Cell::take) {
+        act();
+    }
     if let Some(d) = PAUSE_BEFORE_SUPERSEDE.with(std::cell::Cell::get) {
         std::thread::sleep(d);
     }
@@ -558,8 +564,8 @@ async fn a_proposal_that_would_pass_the_file_limit_is_refused() {
 async fn a_directory_over_the_limit_refuses_a_revision_and_keeps_the_drafts() {
     let e = env();
     let dir = fill(&e, FLEET_PROPOSAL_MAX_FILES + 1);
-    // One draft sorts first and is read, one sorts last and is not. Retiring
-    // the first would make room, and leave the second beside the revision.
+    // One draft sorts within the limit, one past it. Settling for the first
+    // would leave the second pending beside the revision.
     let (draft, text) = proposal_of_size(1024);
     for id in ["0".repeat(32), "f".repeat(32)] {
         std::fs::write(dir.join(format!("{id}.yaml")), &text).unwrap();
@@ -579,4 +585,35 @@ async fn files_that_are_not_proposals_do_not_count_towards_the_limit() {
     }
     e.propose(PROPOSED).await.unwrap();
     assert_eq!(for_council(&e), [PROPOSED]);
+}
+
+/// Review of PR #3062: a file is retired for what it holds when it is removed,
+/// not for what it held before the revision was written.
+#[tokio::test]
+async fn a_draft_replaced_during_the_write_is_not_retired() {
+    let e = env();
+    e.propose(PROPOSED).await.unwrap();
+    let path = e.tool.agent_home.join(FLEET_PROPOSAL_DIR);
+    let base = content_sha256(CURRENT.as_bytes());
+    let draft = path.join(format!("{}.yaml", proposal_id("council", &base, PROPOSED)));
+    let (mut other, _) = proposal_of_size(1024);
+    other.fleet = "other".into();
+    let text = serde_yaml_ng::to_string(&other).unwrap();
+    assert!(draft.exists());
+    AT_PAUSE.with(|c| c.set(Some(Box::new(move || std::fs::write(draft, text).unwrap()))));
+
+    let (mut revision, _) = proposal_of_size(1024);
+    revision.fleet_yaml = PROPOSED.replace("task: two", "task: three");
+    publish(
+        &PinnedDir::open(&path).unwrap(),
+        "coder",
+        "council",
+        &revision.id(),
+        encode(&revision).unwrap().as_bytes(),
+        PROPOSAL_LOCK_WAIT,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert_eq!(for_council(&e), [&*revision.fleet_yaml]);
+    assert!(e.proposals().contains(&other), "{:?}", e.proposals());
 }

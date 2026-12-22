@@ -38,18 +38,33 @@ impl PinnedDir {
     /// Entry names that are valid UTF-8; anything else cannot be an id.
     pub fn names(&self) -> io::Result<Vec<String>> {
         let mut out = Vec::new();
-        self.for_each_name(|name| out.push(name.to_owned()))?;
+        self.for_each_entry(|name, _| out.push(name.to_owned()))?;
         Ok(out)
     }
 
     /// Hand each of [`names`](Self::names) to `f` without collecting them, for
-    /// a directory whose owner decides how many entries it holds.
-    pub fn for_each_name(&self, mut f: impl FnMut(&str)) -> io::Result<()> {
+    /// a directory whose owner decides how many entries it holds. The flag says
+    /// whether the entry was a regular file when it was listed.
+    pub fn for_each_entry(&self, mut f: impl FnMut(&str, bool)) -> io::Result<()> {
+        use rustix::fs::{AtFlags, FileType, statat};
         for entry in rustix::fs::Dir::read_from(&self.fd)? {
             let entry = entry?;
-            if let Ok(name) = entry.file_name().to_str() {
-                f(name);
+            let Ok(name) = entry.file_name().to_str() else {
+                continue;
+            };
+            if matches!(name, "." | "..") {
+                continue;
             }
+            let kind = match entry.file_type() {
+                // Some filesystems do not say; ask about the entry itself.
+                FileType::Unknown => match statat(&self.fd, name, AtFlags::SYMLINK_NOFOLLOW) {
+                    Ok(st) => FileType::from_raw_mode(st.st_mode),
+                    Err(rustix::io::Errno::NOENT) => continue,
+                    Err(e) => return Err(e.into()),
+                },
+                known => known,
+            };
+            f(name, kind == FileType::RegularFile);
         }
         Ok(())
     }

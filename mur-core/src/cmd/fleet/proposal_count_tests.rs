@@ -33,11 +33,9 @@ fn an_agent_over_the_file_limit_is_named_and_the_others_still_list() {
     let (tmp, good) = setup(CURRENT, PROPOSED);
     let home = tmp.path();
     fill(home, "hoarder", FLEET_PROPOSAL_MAX_FILES + 6);
-    assert_eq!(
-        find(home, Some("hoarder")).len(),
-        FLEET_PROPOSAL_MAX_FILES,
-        "reads no more than the limit"
-    );
+    READS.with(|c| c.set(0));
+    assert_eq!(find(home, Some("hoarder")).len(), FLEET_PROPOSAL_MAX_FILES);
+    assert_eq!(READS.with(std::cell::Cell::get), FLEET_PROPOSAL_MAX_FILES);
     let shown = listed(home);
     assert!(
         shown.contains("agent 'hoarder' has 6 more proposal file(s) that were not read"),
@@ -97,12 +95,15 @@ fn decline_all_clears_one_agent_and_nothing_else() {
     let dir = fill(home, "hoarder", FLEET_PROPOSAL_MAX_FILES + 6);
     std::fs::write(dir.join("0123456789ab.yaml"), "junk").unwrap();
     std::fs::write(dir.join("notes.yaml"), "keep").unwrap();
+    let sub = format!("{}.yaml", "f".repeat(32));
+    std::fs::create_dir(dir.join(&sub)).unwrap();
     cmd_decline_all(home, "hoarder").unwrap();
-    let left: Vec<_> = std::fs::read_dir(&dir)
+    let mut left: Vec<_> = std::fs::read_dir(&dir)
         .unwrap()
         .map(|e| e.unwrap().file_name())
         .collect();
-    assert_eq!(left, ["notes.yaml"]);
+    left.sort();
+    assert_eq!(left, [&*sub, "notes.yaml"]);
     assert_eq!(find(home, None)[0].id, good);
     assert_eq!(on_disk(home), CURRENT);
 }
@@ -125,4 +126,30 @@ fn decline_takes_an_id_or_all_but_not_both_or_neither() {
     assert!(parses(&["--all"]));
     assert!(!parses(&[]));
     assert!(!parses(&["abc", "--all"]));
+}
+
+/// Clearing up must not depend on being able to read what is cleared.
+#[cfg(unix)]
+#[test]
+fn decline_all_removes_a_file_it_cannot_read() {
+    use std::os::unix::fs::PermissionsExt;
+    let (tmp, _) = setup(CURRENT, PROPOSED);
+    let dir = fill(tmp.path(), "hoarder", 1);
+    let file = dir.join(format!("{:032x}.yaml", 0));
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+    cmd_decline_all(tmp.path(), "hoarder").unwrap();
+    assert!(!file.exists());
+}
+
+#[test]
+fn an_agent_whose_directory_cannot_be_listed_is_named() {
+    let listing = Listing {
+        failed: vec![("hoarder".into(), "disk error".into())],
+        ..Listing::default()
+    };
+    let mut out = Vec::new();
+    write_listing(listing, &mut out).unwrap();
+    let shown = String::from_utf8(out).unwrap();
+    assert!(shown.contains("'hoarder' could not be listed: disk error"));
+    assert!(!shown.contains("no pending"), "{shown}");
 }

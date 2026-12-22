@@ -139,7 +139,8 @@ Every run has three limits (deadline, stuck time, cost in USD), and
 drops one job, queued or already running, and the loop moves on to the next.
 A member that wants to change its own fleet calls `fleet_propose`; nothing
 changes until you review the diff with `mur fleet proposal show` and run
-`mur fleet proposal accept` (or `decline`).
+`mur fleet proposal accept` (or `decline`; `decline <agent> --all` clears
+everything one agent proposed).
 → [Fleets and automation](docs/guide/fleets-and-automation.md)
 
 ### 03:14 · Forgetting, on purpose.

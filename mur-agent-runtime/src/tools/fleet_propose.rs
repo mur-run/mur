@@ -243,9 +243,12 @@ fn publish(
     write_no_follow(dir, &format!("{id}.yaml"), body)?;
     #[cfg(test)]
     tests::pause_before_supersede();
-    // Best-effort: a failure here must not lose the new proposal.
+    // Best-effort: a failure here must not lose the new proposal. Checked again
+    // because the agent may have put another proposal at that name since.
     for name in drafts {
-        let _ = dir.unlink(&name);
+        if is_draft_for(dir, &name, fleet) {
+            let _ = dir.unlink(&name);
+        }
     }
     // The lock is released when `lock` is dropped, after the retire.
     drop(lock);
@@ -341,6 +344,12 @@ fn proposes_for(r: impl std::io::Read, fleet: &str) -> bool {
         if serde_yaml_ng::from_str::<FleetProposal>(&body).is_ok_and(|old| old.fleet == fleet))
 }
 
+/// Whether `name` in `dir` is, right now, a regular file proposing for `fleet`.
+fn is_draft_for(dir: &PinnedDir, name: &str, fleet: &str) -> bool {
+    let file = dir.open_regular(name).ok().flatten();
+    file.is_some_and(|f| proposes_for(f, fleet))
+}
+
 /// File names of this agent's earlier proposals for `fleet`, which the revision
 /// `keep_id` replaces. A file that cannot be read, or is over the size limit, is
 /// left for the user to decline, never deleted on a guess. Only regular files
@@ -374,10 +383,7 @@ fn superseded(
         .ids
         .into_iter()
         .map(|id| format!("{id}.yaml"))
-        .filter(|name| {
-            let file = dir.open_regular(name).ok().flatten();
-            file.is_some_and(|f| proposes_for(f, fleet))
-        })
+        .filter(|name| is_draft_for(dir, name, fleet))
         .collect();
     if others - drafts.len() + 1 > FLEET_PROPOSAL_MAX_FILES {
         return Err(full());

@@ -264,14 +264,28 @@ fn a_directory_at_the_file_limit_is_listed_whole() {
 
 #[test]
 fn past_the_file_limit_the_lowest_ids_are_kept_and_the_rest_counted() {
-    let tmp = dir_with((0..FLEET_PROPOSAL_MAX_FILES + 3).map(|i| format!("{i:032x}.yaml")));
+    let id = |i: usize| format!("{i:032x}");
+    let ids = |r: std::ops::Range<usize>| r.map(id).collect::<Vec<_>>();
+    let tmp = dir_with(ids(0..67).into_iter().map(|i| i + ".yaml"));
+    let dir = crate::pinned_dir::PinnedDir::open(tmp.path()).unwrap();
+    let files = |except: Option<usize>| {
+        let f = proposal_files(&dir, except.map(id).as_deref()).unwrap();
+        (f.ids, f.unread)
+    };
+    assert_eq!(files(None), (ids(0..64), 3));
+    assert_eq!(files(Some(0)), (ids(1..65), 2), "left out of those kept");
+    assert_eq!(files(Some(66)), (ids(0..64), 2), "left out of the rest");
+    assert_eq!(files(Some(99)), (ids(0..64), 3), "not there");
+}
+
+#[test]
+fn an_entry_that_is_not_a_regular_file_does_not_use_up_the_limit() {
+    let tmp = dir_with((1..=FLEET_PROPOSAL_MAX_FILES).map(|i| format!("{i:032x}.yaml")));
+    std::fs::create_dir(tmp.path().join(format!("{:032x}.yaml", 0))).unwrap();
     let dir = crate::pinned_dir::PinnedDir::open(tmp.path()).unwrap();
     let files = proposal_files(&dir, None).unwrap();
-    assert_eq!((files.ids.len(), files.unread), (64, 3));
-    assert_eq!(files.ids[0], format!("{:032x}", 0));
-    assert_eq!(files.ids[63], format!("{:032x}", 63));
-    let files = proposal_files(&dir, Some(&format!("{:032x}", 0))).unwrap();
-    assert_eq!((files.ids.len(), files.unread), (64, 2));
+    assert_eq!((files.ids.len(), files.unread), (64, 0));
+    assert_eq!(files.ids[0], format!("{:032x}", 1));
 }
 
 #[test]

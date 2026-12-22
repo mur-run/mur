@@ -110,7 +110,9 @@ pub fn proposal_file_id(name: &str) -> Option<&str> {
         .filter(|id| is_proposal_id(id) || is_legacy_proposal_id(id))
 }
 
-/// List `dir`'s proposal files, leaving out the id `except`. Past the limit
+/// List `dir`'s proposal files, leaving out the id `except`. Only regular files
+/// count: a link or directory with a proposal's name can be neither read nor
+/// declined, so it must not use up the limit. Past the limit
 /// the lowest ids are kept, so the same directory always gives the same
 /// answer, and the rest are only counted. Every entry is visited, but never
 /// more than the limit is held.
@@ -120,8 +122,8 @@ pub fn proposal_files(
 ) -> std::io::Result<ProposalFiles> {
     let mut ids = std::collections::BTreeSet::new();
     let mut unread = 0;
-    dir.for_each_name(|name| {
-        let Some(id) = proposal_file_id(name).filter(|id| Some(*id) != except) else {
+    dir.for_each_entry(|name, regular| {
+        let Some(id) = proposal_file_id(name).filter(|id| regular && Some(*id) != except) else {
             return;
         };
         ids.insert(id.to_owned());
