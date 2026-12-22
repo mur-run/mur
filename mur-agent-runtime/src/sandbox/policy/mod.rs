@@ -238,6 +238,10 @@ pub struct SandboxPolicy {
     /// every allow and keeps the store closed. Recorded because the grant is a
     /// plain `fs_write` entry, indistinguishable from a hand-written one.
     pub fleet_conversations_grant: bool,
+    /// `entitlements.processes.pty`: the agent may allocate pseudo-terminals.
+    /// macOS adds the extension-scoped PTY rules; Linux stays inert until the
+    /// broker lands, and never gets a path grant.
+    pub pty: bool,
 }
 
 impl Default for SandboxPolicy {
@@ -263,6 +267,7 @@ impl Default for SandboxPolicy {
             dropped_grants: Vec::new(),
             dropped_read_grants: Vec::new(),
             fleet_conversations_grant: false,
+            pty: false,
         }
     }
 }

@@ -712,6 +712,7 @@ impl SandboxPolicy {
             dropped_grants,
             dropped_read_grants,
             fleet_conversations_grant: fleet_run_enabled,
+            pty: ent.processes.pty,
         }
     }
 }

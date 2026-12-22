@@ -585,6 +585,7 @@ pub(crate) async fn scaffold_stub_bridge(name: &str, default_route: &str) -> Res
                     allowed: vec![],
                     allowed_dirs: vec![],
                 },
+                pty: false,
             },
             syscalls: SyscallsEntitlement {
                 mode: "default".into(),

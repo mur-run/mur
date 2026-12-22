@@ -445,6 +445,7 @@ fn default_entitlements_custom() -> Entitlements {
                 allowed: vec![],
                 allowed_dirs: vec![],
             },
+            pty: false,
         },
         syscalls: SyscallsEntitlement {
             mode: "default".into(),

@@ -32,6 +32,7 @@ pub fn restrict_for_trust(base: &Entitlements, trust: TrustLevel) -> Entitlement
                     allowed: vec![],
                     allowed_dirs: vec![],
                 },
+                pty: false,
             };
         }
         TrustLevel::Verified => {
@@ -71,6 +72,7 @@ mod tests {
                     allowed: vec!["sh".into()],
                     allowed_dirs: vec![],
                 },
+                pty: false,
             },
             syscalls: SyscallsEntitlement::default(),
             limits: LimitsEntitlement::default(),

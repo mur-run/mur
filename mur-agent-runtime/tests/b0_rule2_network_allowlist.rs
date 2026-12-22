@@ -36,6 +36,7 @@ fn ent_with_outbound(mode: NetworkOutboundMode, allow: Vec<String>) -> Entitleme
                 allowed: vec![],
                 allowed_dirs: vec![],
             },
+            pty: false,
         },
         syscalls: SyscallsEntitlement::default(),
         limits: LimitsEntitlement::default(),

@@ -64,6 +64,18 @@ pub enum AgentPermAction {
     AllowSpawnDir { name: String, dir: String },
     /// Remove a directory from the build lane
     DenySpawnDir { name: String, dir: String },
+    /// Let the agent allocate pseudo-terminals for programs it starts (tmux,
+    /// script). It still cannot open your terminals, and MUR consent prompts
+    /// still refuse it. Restart required
+    AllowPty {
+        name: String,
+        /// Approve without a prompt. Required when there is no terminal
+        /// (scripts, agents) — the grant is refused otherwise.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Take the PTY grant back. Restart required
+    DenyPty { name: String },
     /// Set a numeric resource limit (memory_mb, file_descriptors, processes)
     SetLimit {
         name: String,

@@ -197,3 +197,32 @@ fn a_pin_with_the_old_single_known_host_still_matches() {
     assert_eq!(profile.ssh.keys[0].allow_hosts[0].known_hosts.len(), 1);
     assert_eq!(check(tmp.path(), "a", &profile).unwrap(), PinCheck::Match);
 }
+
+/// Spec 2026-12-06 D1: a pin written before `processes.pty` existed matches
+/// the same profile with the default, and the default is not serialized.
+#[test]
+fn pin_from_before_pty_still_matches() {
+    let v = serde_json::to_value(ent()).unwrap();
+    assert!(
+        v["processes"].get("pty").is_none(),
+        "pty: false must not appear in pin JSON"
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    write_pin(tmp.path(), "a", &ent()).unwrap();
+    assert_eq!(check(tmp.path(), "a", &ent()).unwrap(), PinCheck::Match);
+}
+
+/// An agent setting `pty: true` in its own profile is refused at next start.
+#[test]
+fn self_granted_pty_is_a_processes_mismatch() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_pin(tmp.path(), "a", &ent()).unwrap();
+    let mut widened = ent();
+    widened.processes.pty = true;
+    assert_eq!(
+        check(tmp.path(), "a", &widened).unwrap(),
+        PinCheck::Mismatch {
+            changed: vec!["processes".to_string()]
+        }
+    );
+}
