@@ -36,7 +36,9 @@
 //! On Unix this closes the gap, under one assumption: the `Waiter` is the
 //! child's only reaper. Nothing else may `waitpid` it (or `waitpid(-1)`), and
 //! `SIGCHLD` must not be ignored; if one does, the child can be reaped
-//! behind the claim's back and `ECHILD` is only noticed afterwards. (A child
+//! behind the claim's back. `signal_group` therefore asks the kernel before
+//! each signal and refuses on `ECHILD` (#3021), which leaves only a foreign
+//! reap landing between that query and the signal. (A child
 //! refused a slot is released after its reap, but no cancel ever holds its
 //! handle; see `super::refuse`.)
 

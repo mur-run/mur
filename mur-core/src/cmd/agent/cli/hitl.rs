@@ -39,9 +39,10 @@ pub(super) fn request_quit(app: &mut App, tx: &mpsc::Sender<StreamMsg>) {
     }
     cancel_in_flight(app, tx);
     // Hard: the event loop is about to stop, so nothing is left to run the
-    // escalation timer, and dropping the task would only `kill_on_drop` the
-    // direct shell and leave its group. Covers a slot still `Cancelling`
-    // from a Ctrl-C moments ago, which is the case that orphaned (§3.5).
+    // escalation timer, and nothing guarantees the task (whose `Waiter` kills
+    // the group on drop) is dropped before the process ends. Covers a slot
+    // still `Cancelling` from a Ctrl-C moments ago, which is the case that
+    // orphaned (§3.5).
     stop_shell(app, true);
     app.should_quit = true;
 }

@@ -144,8 +144,7 @@ impl Slot {
 }
 
 /// Quit, panic, or any other exit that skips `cancel`: kill the whole group.
-/// `kill_on_drop` on the child only reaches the leader, so without this a
-/// `cargo` would outlive murmur with its `rustc` children. Same no-grace
+/// Without this a `cargo` could outlive murmur with its `rustc` children. Same no-grace
 /// TERM + KILL pair as the hard branch of [`cancel`]. It also covers a kill
 /// `cancel` could not confirm: that pid stays in the slot (see
 /// [`ShellState::kill_remaining`]) precisely so this last attempt has

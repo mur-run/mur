@@ -686,8 +686,8 @@ async fn a_cancel_after_the_exit_signals_nothing() {
 /// that owns it is dropped at runtime shutdown, or aborted before it first
 /// ran). `spawn` hands back one `Waiter`, so there is no separate `Child` and
 /// claim to leak: dropping the future drops the `Waiter`, which releases the
-/// claim before the `Child` is dropped (and `kill_on_drop` / tokio's orphan
-/// reaper can take the number). Once the claim is gone `while_owned` refuses
+/// claim before the `Child` is dropped (and tokio's orphan reaper can
+/// take the number). Once the claim is gone `while_owned` refuses
 /// every signal, so a late cancel cannot reach a recycled pid.
 #[cfg(unix)]
 #[tokio::test]

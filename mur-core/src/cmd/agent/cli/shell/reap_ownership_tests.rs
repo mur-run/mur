@@ -1,0 +1,209 @@
+//! #3021: a group is signalled only while the kernel still says its leader is
+//! our unreaped child, whatever the claim or tokio's `Child::id()` believe.
+//!
+//! Life and death are read through pipes, never by remembered pid: a process
+//! that answers is alive, and EOF means every writer is gone.
+
+use std::io::Write;
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
+use std::time::Duration;
+
+use tokio::io::{AsyncBufReadExt, BufReader, Lines};
+use tokio::process::ChildStdout;
+
+use super::super::owned;
+use super::super::run::{SIGKILL_NUM, SIGTERM_NUM, signal_group, spawn_argv};
+use super::*;
+
+/// Bound on every wait here, so a regression fails instead of hanging.
+const LIMIT: Duration = Duration::from_secs(10);
+
+/// Announces itself, then answers once the gate says so. It exits by itself
+/// when the gate closes, so a failing test leaks nothing.
+const GATED: &str = r#"echo ready; read _ && echo alive"#;
+
+/// Holds a FIFO open. Opened read-write, so neither side blocks on `open`.
+struct Gate {
+    fifo: std::fs::File,
+    path: std::path::PathBuf,
+    _dir: tempfile::TempDir,
+}
+
+impl Gate {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("gate");
+        let c = std::ffi::CString::new(path.as_os_str().as_bytes()).expect("path");
+        // SAFETY: `c` is a valid NUL-terminated path for the whole call.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0, "mkfifo");
+        let fifo = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("open fifo");
+        Self {
+            fifo,
+            path,
+            _dir: dir,
+        }
+    }
+
+    /// Spawn `script` through `/bin/sh` with the gate's path as `$1` and
+    /// [`GATED`] as `$2`, and wait until the gated process is running.
+    async fn spawn(&self, script: &str) -> (Waiter, Lines<BufReader<ChildStdout>>) {
+        let args = [
+            "-c".into(),
+            script.into(),
+            "sh".into(),
+            self.path.to_str().expect("utf-8 path").into(),
+            GATED.into(),
+        ];
+        let mut waiter = spawn_argv(Path::new("/bin/sh"), &args, &[])
+            .await
+            .expect("spawn");
+        let mut lines = BufReader::new(waiter.take_stdout().expect("piped")).lines();
+        assert_eq!(next(&mut lines).await.as_deref(), Some("ready"));
+        (waiter, lines)
+    }
+
+    /// Whether the gated process is still there to answer.
+    async fn answers(&mut self, lines: &mut Lines<BufReader<ChildStdout>>) -> bool {
+        self.fifo.write_all(b"go\n").expect("write gate");
+        next(lines).await.as_deref() == Some("alive")
+    }
+}
+
+async fn next(lines: &mut Lines<BufReader<ChildStdout>>) -> Option<String> {
+    tokio::time::timeout(LIMIT, lines.next_line())
+        .await
+        .expect("a line or EOF in time")
+        .expect("read")
+}
+
+/// The leader exits at once and leaves the gated process in its group.
+const LEADER_EXITS: &str = r#"/bin/sh -c "$2" <"$1" &"#;
+/// The leader stays, waiting for the gated process.
+const LEADER_STAYS: &str = r#"/bin/sh -c "$2" <"$1" & wait"#;
+
+/// Reap `pid` the way a stray `waitpid` elsewhere in the process would.
+fn steal_reap(pid: u32) {
+    loop {
+        // SAFETY: waits on our own child; a null status pointer is allowed.
+        let rc = unsafe { libc::waitpid(pid as libc::pid_t, std::ptr::null_mut(), 0) };
+        if rc == pid as libc::pid_t {
+            return;
+        }
+        let e = std::io::Error::last_os_error();
+        assert_eq!(e.kind(), std::io::ErrorKind::Interrupted, "waitpid: {e}");
+    }
+}
+
+/// The leader was reaped behind the waiter's back: the claim is live and
+/// tokio's `id()` is still `Some`, but the number is no longer ours. The group
+/// that still answers to it stands in for a stranger's, and drop must leave it
+/// alone while still releasing the claim.
+#[tokio::test]
+async fn drop_spares_the_group_of_a_leader_reaped_elsewhere() {
+    let mut gate = Gate::new();
+    let (mut waiter, mut lines) = gate.spawn(LEADER_EXITS).await;
+    let claim = waiter.claim();
+    steal_reap(claim.pid());
+    assert!(waiter.child_mut().id().is_some(), "tokio noticed the reap");
+    assert!(owned::owns(claim));
+
+    drop(waiter);
+
+    assert!(!owned::owns(claim), "drop leaked the claim");
+    assert!(gate.answers(&mut lines).await, "drop signalled the group");
+}
+
+/// The same state through the path `/kill`, a cancel and quit share.
+#[tokio::test]
+async fn signal_group_spares_the_group_of_a_leader_reaped_elsewhere() {
+    let mut gate = Gate::new();
+    let (waiter, mut lines) = gate.spawn(LEADER_EXITS).await;
+    let claim = waiter.claim();
+    steal_reap(claim.pid());
+
+    for sig in [SIGTERM_NUM, SIGKILL_NUM] {
+        assert!(signal_group(claim, sig), "a leader not ours reads as gone");
+    }
+
+    assert!(gate.answers(&mut lines).await, "the group was signalled");
+    drop(waiter);
+}
+
+/// A leader that exited but is not reaped still holds the number, so the rest
+/// of its group is ours and must be killed.
+#[tokio::test]
+async fn an_unreaped_leader_still_gets_its_group_killed() {
+    let mut gate = Gate::new();
+    let (waiter, mut lines) = gate.spawn(LEADER_EXITS).await;
+    let pid = waiter.claim().pid();
+    tokio::time::timeout(LIMIT, exited_unreaped(pid))
+        .await
+        .expect("leader exits")
+        .expect("waitid");
+
+    drop(waiter);
+
+    assert!(!gate.answers(&mut lines).await, "the group outlived drop");
+}
+
+/// Dropped between two failing `try_wait`s: the failures say nothing about
+/// whose child it is. The kernel says ours, so the whole group is killed.
+#[tokio::test]
+async fn drop_during_failing_reaps_kills_the_group_that_is_still_ours() {
+    let mut gate = Gate::new();
+    let (mut waiter, mut lines) = gate.spawn(LEADER_STAYS).await;
+    let claim = waiter.claim();
+    let signals = waiter.observe_drop_signals();
+    // Never runs out of attempts, so only the drop can end it.
+    let backoff = Backoff {
+        attempts: usize::MAX,
+        pace: Pace {
+            initial: Duration::from_millis(1),
+            max: Duration::from_millis(4),
+        },
+    };
+    let (failed_tx, mut failed_rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::select! {
+        r = waiter.reap_unconfirmed(backoff, |_| {
+            let _ = failed_tx.send(());
+            Err(std::io::Error::from_raw_os_error(libc::EIO))
+        }) => panic!("the retries ended: {r:?}"),
+        seen = tokio::time::timeout(LIMIT, async {
+            failed_rx.recv().await;
+            failed_rx.recv().await
+        }) => assert!(seen.expect("try_wait retried").is_some()),
+    }
+    assert!(owned::owns(claim), "an unconfirmed failure cost the claim");
+
+    drop(waiter);
+
+    assert_eq!(*signals.lock().unwrap(), vec![SIGKILL_NUM]);
+    assert!(!owned::owns(claim));
+    assert!(!gate.answers(&mut lines).await, "the group outlived drop");
+}
+
+/// A waiter never polled: `Drop` alone ends the leader and its group, with no
+/// help from tokio's `kill_on_drop`.
+#[tokio::test]
+async fn an_unpolled_waiter_kills_leader_and_group_on_drop() {
+    let mut gate = Gate::new();
+    let (waiter, mut lines) = gate.spawn(LEADER_STAYS).await;
+    drop(waiter);
+    assert!(!gate.answers(&mut lines).await, "the group outlived drop");
+}
+
+/// Once the claim is given up nothing may signal the number — tokio's
+/// `kill_on_drop` included, which would `kill(pid)` with no ownership check.
+#[tokio::test]
+async fn a_released_child_is_not_killed_by_tokio_on_drop() {
+    let mut gate = Gate::new();
+    let (mut waiter, mut lines) = gate.spawn(r#"exec /bin/sh -c "$2" <"$1""#).await;
+    waiter.release();
+    drop(waiter);
+    assert!(gate.answers(&mut lines).await, "tokio killed the child");
+}

@@ -432,7 +432,7 @@ async fn an_unpolled_waiter_releases_before_the_child_is_dropped() {
 
 /// The waiter is a spawned task and can be dropped while parked in the
 /// observation (runtime shutdown, abort). The claim must still be given up,
-/// and before the child — owned by the waiter, `kill_on_drop` — is dropped.
+/// and before the child, owned by the waiter, is dropped.
 #[tokio::test]
 async fn an_aborted_waiter_releases_before_the_child_is_dropped() {
     let mut waiter = spawn("sleep 30", None).await.expect("spawn");
@@ -470,7 +470,7 @@ async fn an_aborted_waiter_releases_before_the_child_is_dropped() {
 }
 
 /// A `Waiter` dropped while its child still runs kills the whole group, not
-/// only the leader `kill_on_drop` reaches: once the claim is gone nothing
+/// only the leader: once the claim is gone nothing
 /// else (`ShellState`'s backstop included) may signal that group, so a
 /// grandchild would otherwise outlive it.
 ///

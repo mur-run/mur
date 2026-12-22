@@ -36,10 +36,10 @@
 //!     There is no other reap path in this module.
 //! - **A dropped `Waiter`** (abort, runtime shutdown, a task dropped before
 //!   its first poll) first `SIGKILL`s the child's whole group while the
-//!   claim still guards it (`kill_on_drop` reaches only the leader, and no
-//!   one else can signal the group once the claim is gone), then releases
-//!   the claim, then drops the `Child`. A child still not reaped keeps its
-//!   number, so the signal cannot reach a stranger.
+//!   claim still guards it (no one else can signal the group once the claim
+//!   is gone), then releases the claim, then drops the `Child`. A child still
+//!   not reaped keeps its number, so the signal cannot reach a stranger.
+//!   tokio's `kill_on_drop` is off on Unix, so this is the only kill.
 //!
 //! The ownership is end to end: [`super::spawn`] and [`super::spawn_argv`]
 //! build the `Waiter` and return it, and `run` (or
@@ -48,7 +48,8 @@
 //! dropped before its first poll drops the `Waiter` it captured, and `Drop`
 //! releases the claim. The one assumption is that the `Waiter` is the child's
 //! only reaper (nothing calls `waitpid(-1)` or sets `SIGCHLD` to ignore);
-//! `ECHILD` is the backstop when that does not hold.
+//! `ECHILD` is the backstop when that does not hold, both here and in
+//! `signal_group`, which asks the kernel before every signal (#3021).
 //!
 //! The observation is async: it wakes on `SIGCHLD` rather than parking a
 //! blocking thread on `waitid`, so a dropped waiter leaves nothing behind.
@@ -288,11 +289,17 @@ impl Waiter {
 impl Drop for Waiter {
     fn drop(&mut self) {
         // A child dropped before its exit was handled (abort, shutdown, a
-        // task never polled) is only killed by `kill_on_drop`, and that
-        // reaches the leader alone. Once the claim is gone `ShellState`'s
-        // backstop can no longer reach the group either, so kill it here,
-        // while the claim is still live. `id()` is `None` once tokio reaped
-        // the child, and a reaped number is never signalled.
+        // task never polled) is killed by nothing else: `kill_on_drop` is off
+        // on Unix, and once the claim is gone `ShellState`'s backstop can no
+        // longer reach the group. So kill it here, while the claim is live.
+        //
+        // `id()` is `None` once tokio reaped the child, and a reaped number
+        // is never signalled. `Some` does not prove the number is still ours
+        // (#3021): something else may have reaped it. That is decided in
+        // `signal_group`, which asks the kernel under the ownership lock and
+        // refuses on `ECHILD`. Decided there, not with an "unconfirmed" flag
+        // here, because no flag is set until a failing `try_wait` notices,
+        // and because `/kill`, cancel and quit need the same answer.
         #[cfg(unix)]
         if !self.released && self.child.id().is_some() {
             #[cfg(test)]
@@ -468,3 +475,7 @@ pub(super) fn has_exited(pid: u32) -> std::io::Result<bool> {
 #[cfg(all(test, unix))]
 #[path = "reap_tests.rs"]
 mod tests;
+
+#[cfg(all(test, unix))]
+#[path = "reap_ownership_tests.rs"]
+mod ownership_tests;
