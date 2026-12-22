@@ -245,3 +245,46 @@ fn the_proposal_size_limit_is_inclusive() {
     );
     assert!(read_proposal_text(&[0xff_u8][..]).is_err());
 }
+
+fn dir_with(names: impl IntoIterator<Item = String>) -> tempfile::TempDir {
+    let tmp = tempfile::tempdir().unwrap();
+    for n in names {
+        std::fs::write(tmp.path().join(n), "x").unwrap();
+    }
+    tmp
+}
+
+#[test]
+fn a_directory_at_the_file_limit_is_listed_whole() {
+    let tmp = dir_with((0..FLEET_PROPOSAL_MAX_FILES).map(|i| format!("{i:032x}.yaml")));
+    let dir = crate::pinned_dir::PinnedDir::open(tmp.path()).unwrap();
+    let files = proposal_files(&dir, None).unwrap();
+    assert_eq!((files.ids.len(), files.unread), (64, 0));
+}
+
+#[test]
+fn past_the_file_limit_the_lowest_ids_are_kept_and_the_rest_counted() {
+    let tmp = dir_with((0..FLEET_PROPOSAL_MAX_FILES + 3).map(|i| format!("{i:032x}.yaml")));
+    let dir = crate::pinned_dir::PinnedDir::open(tmp.path()).unwrap();
+    let files = proposal_files(&dir, None).unwrap();
+    assert_eq!((files.ids.len(), files.unread), (64, 3));
+    assert_eq!(files.ids[0], format!("{:032x}", 0));
+    assert_eq!(files.ids[63], format!("{:032x}", 63));
+    let files = proposal_files(&dir, Some(&format!("{:032x}", 0))).unwrap();
+    assert_eq!((files.ids.len(), files.unread), (64, 2));
+}
+
+#[test]
+fn only_names_with_a_proposal_id_are_listed() {
+    let old = "0123456789ab";
+    let new = "0123456789abcdef0123456789abcdef";
+    let names = [old, new, "notes"].map(|s| format!("{s}.yaml"));
+    let tmp = dir_with(
+        names
+            .into_iter()
+            .chain([".council.lock".into(), new.into()]),
+    );
+    let dir = crate::pinned_dir::PinnedDir::open(tmp.path()).unwrap();
+    let files = proposal_files(&dir, None).unwrap();
+    assert_eq!((files.ids, files.unread), (vec![old.into(), new.into()], 0));
+}

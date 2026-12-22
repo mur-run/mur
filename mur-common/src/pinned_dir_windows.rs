@@ -74,10 +74,17 @@ impl PinnedDir {
 
     /// Entry names that are valid Unicode; anything else cannot be an id.
     pub fn names(&self) -> io::Result<Vec<String>> {
+        let mut out = Vec::new();
+        self.for_each_name(|name| out.push(name.to_owned()))?;
+        Ok(out)
+    }
+
+    /// Hand each of [`names`](Self::names) to `f` without collecting them, for
+    /// a directory whose owner decides how many entries it holds.
+    pub fn for_each_name(&self, mut f: impl FnMut(&str)) -> io::Result<()> {
         // A handle carries one listing cursor, so list through a fresh handle
         // to the same directory (an empty relative name).
         let dir = self.open_at(&[], DIR_ACCESS, SHARE_ALL, FILE_OPEN, FILE_DIRECTORY_FILE)?;
-        let mut out = Vec::new();
         let mut buf = vec![0u64; LIST_BUF_U64S];
         let len = buf.len() * size_of::<u64>();
         loop {
@@ -93,7 +100,7 @@ impl PinnedDir {
             if ok == 0 {
                 let e = io::Error::last_os_error();
                 if e.raw_os_error() == Some(ERROR_NO_MORE_FILES as i32) {
-                    return Ok(out);
+                    return Ok(());
                 }
                 return Err(e);
             }
@@ -117,7 +124,7 @@ impl PinnedDir {
                     && name != "."
                     && name != ".."
                 {
-                    out.push(name);
+                    f(&name);
                 }
                 if next == 0 {
                     break;

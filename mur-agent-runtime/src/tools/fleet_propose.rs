@@ -13,8 +13,9 @@
 
 use crate::tools::{ToolDef, ToolError, ToolExecutor, ToolOutput};
 use mur_common::fleet_proposal::{
-    FLEET_PROPOSAL_DIR, FLEET_PROPOSAL_MAX_BYTES, FLEET_PROPOSE_TOOL, FleetProposal,
-    check_identity, content_sha256, fleet_yaml_path, parse_fleet, read_proposal_text,
+    FLEET_PROPOSAL_DIR, FLEET_PROPOSAL_MAX_BYTES, FLEET_PROPOSAL_MAX_FILES, FLEET_PROPOSE_TOOL,
+    FleetProposal, check_identity, content_sha256, fleet_yaml_path, parse_fleet, proposal_files,
+    read_proposal_text,
 };
 use mur_common::pinned_dir::PinnedDir;
 use std::path::Path;
@@ -134,9 +135,11 @@ to add or remove a member, ask the user to run `mur fleet add` / `mur fleet remo
             let _on_drop = SetOnDrop(cancelled.clone());
             let fleet = fleet.clone();
             let id = id.clone();
+            let agent = self.agent_name.clone();
             tokio::task::spawn_blocking(move || {
                 publish(
                     &dir,
+                    &agent,
                     &fleet,
                     &id,
                     body.as_bytes(),
@@ -207,7 +210,9 @@ fn pin_proposal_dir(dir: &Path) -> Result<PinnedDir, ToolError> {
 /// Publish `body` as `<id>.yaml` and retire this agent's earlier drafts for
 /// `fleet` — one live proposal per fleet, so the reviewer never accepts a
 /// superseded one. Retiring runs only after the revision is on disk: a failed
-/// write must leave the previous proposal pending, not leave nothing.
+/// write must leave the previous proposal pending, not leave nothing. Which
+/// drafts to retire is settled before the write, so a directory with too many
+/// files refuses the revision instead of leaving an unread draft beside it.
 ///
 /// The whole publish-then-retire runs under a per-fleet lock: two revisions in
 /// flight at once would otherwise each publish, then retire the other's file
@@ -222,6 +227,7 @@ fn pin_proposal_dir(dir: &Path) -> Result<PinnedDir, ToolError> {
 /// happen under the one lock hold.
 fn publish(
     dir: &PinnedDir,
+    agent: &str,
     fleet: &str,
     id: &str,
     body: &[u8],
@@ -233,10 +239,14 @@ fn publish(
     if cancelled.load(Ordering::SeqCst) {
         return Err(cancelled_error());
     }
+    let drafts = superseded(dir, agent, fleet, id)?;
     write_no_follow(dir, &format!("{id}.yaml"), body)?;
     #[cfg(test)]
     tests::pause_before_supersede();
-    supersede(dir, fleet, id);
+    // Best-effort: a failure here must not lose the new proposal.
+    for name in drafts {
+        let _ = dir.unlink(&name);
+    }
     // The lock is released when `lock` is dropped, after the retire.
     drop(lock);
     Ok(())
@@ -285,7 +295,7 @@ fn lock_within(
 /// `.<fleet>.lock` in the pinned directory, created on first use. Opened
 /// through the handle and only if it is a regular file, so a link the agent
 /// plants there is refused, never followed. The name has no `.yaml` suffix and
-/// no id stem, so neither `supersede` nor `mur fleet proposal list` reads it.
+/// no id stem, so neither `superseded` nor `mur fleet proposal list` reads it.
 fn fleet_lock(dir: &PinnedDir, fleet: &str) -> Result<std::fs::File, ToolError> {
     let name = format!(".{fleet}.lock");
     let err = |e: std::io::Error| ToolError::Execution(format!("open proposal lock {name}: {e}"));
@@ -331,27 +341,48 @@ fn proposes_for(r: impl std::io::Read, fleet: &str) -> bool {
         if serde_yaml_ng::from_str::<FleetProposal>(&body).is_ok_and(|old| old.fleet == fleet))
 }
 
-/// Remove this agent's earlier proposals for `fleet`. Runs only once the
-/// revision `keep_id` is on disk. Best-effort: a file that cannot be read, or
-/// is over the size limit, is left for the user to decline, never deleted on a
-/// guess, and a failure here must not lose the new proposal. Only regular
-/// files are read; a link or FIFO is skipped, never followed or blocked on.
-fn supersede(dir: &PinnedDir, fleet: &str, keep_id: &str) {
-    let Ok(names) = dir.names() else {
-        return;
+/// File names of this agent's earlier proposals for `fleet`, which the revision
+/// `keep_id` replaces. A file that cannot be read, or is over the size limit, is
+/// left for the user to decline, never deleted on a guess. Only regular files
+/// are read; a link or FIFO is skipped, never followed or blocked on.
+///
+/// Fails when the directory holds more files than are read, or would once the
+/// revision is in it: an unread file may be an earlier draft for this fleet.
+/// Revisions of different fleets do not share a lock, so two at once can still
+/// end one file over; the next one is then refused.
+fn superseded(
+    dir: &PinnedDir,
+    agent: &str,
+    fleet: &str,
+    keep_id: &str,
+) -> Result<Vec<String>, ToolError> {
+    let full = || {
+        ToolError::Execution(format!(
+            "too many proposal files are waiting (the limit is {FLEET_PROPOSAL_MAX_FILES}) — \
+             nothing was proposed. Ask the user to review them with `mur fleet proposal list \
+             {agent}` and discard some, or all of them with `mur fleet proposal decline {agent} \
+             --all`"
+        ))
     };
-    let keep = format!("{keep_id}.yaml");
-    for name in names {
-        if !name.ends_with(".yaml") || name == keep {
-            continue;
-        }
-        let Ok(Some(f)) = dir.open_regular(&name) else {
-            continue;
-        };
-        if proposes_for(f, fleet) {
-            let _ = dir.unlink(&name);
-        }
+    let files = proposal_files(dir, Some(keep_id))
+        .map_err(|e| ToolError::Execution(format!("list proposals: {e}")))?;
+    if files.unread > 0 {
+        return Err(full());
     }
+    let others = files.ids.len();
+    let drafts: Vec<String> = files
+        .ids
+        .into_iter()
+        .map(|id| format!("{id}.yaml"))
+        .filter(|name| {
+            let file = dir.open_regular(name).ok().flatten();
+            file.is_some_and(|f| proposes_for(f, fleet))
+        })
+        .collect();
+    if others - drafts.len() + 1 > FLEET_PROPOSAL_MAX_FILES {
+        return Err(full());
+    }
+    Ok(drafts)
 }
 
 #[cfg(test)]

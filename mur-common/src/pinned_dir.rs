@@ -38,13 +38,20 @@ impl PinnedDir {
     /// Entry names that are valid UTF-8; anything else cannot be an id.
     pub fn names(&self) -> io::Result<Vec<String>> {
         let mut out = Vec::new();
+        self.for_each_name(|name| out.push(name.to_owned()))?;
+        Ok(out)
+    }
+
+    /// Hand each of [`names`](Self::names) to `f` without collecting them, for
+    /// a directory whose owner decides how many entries it holds.
+    pub fn for_each_name(&self, mut f: impl FnMut(&str)) -> io::Result<()> {
         for entry in rustix::fs::Dir::read_from(&self.fd)? {
             let entry = entry?;
             if let Ok(name) = entry.file_name().to_str() {
-                out.push(name.to_owned());
+                f(name);
             }
         }
-        Ok(out)
+        Ok(())
     }
 
     /// The entry `name` if it is a regular file; `None` for anything else

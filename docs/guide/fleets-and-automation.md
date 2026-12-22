@@ -219,7 +219,10 @@
   parsed with the same loader a run uses, so a broken proposal fails at once
   instead of sitting in a queue. `mur fleet proposal list` shows what is
   waiting, `mur fleet proposal show <agent> <id>` prints the reason and a diff,
-  and `accept` / `decline` settle it. Accept refuses a proposal whose base
+  and `accept` / `decline` settle it. At most 64 proposal files are read per
+  agent: `list` names an agent that has more and how many were not read,
+  `fleet_propose` refuses to add another, and `mur fleet proposal decline
+  <agent> --all` discards everything that agent left. Accept refuses a proposal whose base
   `fleet.yaml` has changed since it was written, one that renames the fleet or
   moves its channel, one that adds or removes members (use `mur fleet add` /
   `mur fleet remove`, which keep the signed channel in step), and one that no

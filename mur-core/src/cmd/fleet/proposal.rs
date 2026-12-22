@@ -12,8 +12,9 @@ use anyhow::{Context, Result, bail};
 use mur_common::fleet::Fleet;
 use mur_common::fleet_proposal::{
     FLEET_HISTORY_DIR, FLEET_HISTORY_KEEP, FLEET_PROPOSAL_DIR, FLEET_PROPOSAL_MAX_BYTES,
-    FleetProposal, check_identity, content_sha256, fleet_yaml_path, is_legacy_proposal_id,
-    is_proposal_id, parse_fleet, read_proposal_text, sensitive_changes,
+    FLEET_PROPOSAL_MAX_FILES, FleetProposal, check_identity, content_sha256, fleet_yaml_path,
+    is_legacy_proposal_id, is_proposal_id, parse_fleet, proposal_file_id, proposal_files,
+    read_proposal_text, sensitive_changes,
 };
 use mur_common::pinned_dir::PinnedDir;
 
@@ -39,6 +40,9 @@ struct Oversized {
 struct Listing {
     found: Vec<Found>,
     oversized: Vec<Oversized>,
+    legacy: Vec<LegacyProposal>,
+    /// Agents with more files than are read, and how many were left.
+    unread: Vec<(String, usize)>,
 }
 
 /// What reading one proposal file gave.
@@ -111,14 +115,40 @@ fn parse_one(f: impl std::io::Read) -> ReadOutcome {
     }
 }
 
-/// Add the proposals in one pinned directory to `out`.
+/// Add the proposal files in one pinned directory to `out`, reading at most
+/// [`FLEET_PROPOSAL_MAX_FILES`] of them. Only regular files count, exactly as
+/// for [`cmd_decline`]: a link or FIFO is never offered for a decline that
+/// would refuse it.
 fn scan(dir: &PinnedDir, agent: &str, out: &mut Listing) {
-    for name in dir.names().unwrap_or_default() {
-        let Some(id) = name.strip_suffix(".yaml").filter(|id| is_proposal_id(id)) else {
+    let Ok(files) = proposal_files(dir, None) else {
+        return;
+    };
+    if files.unread > 0 {
+        out.unread.push((agent.to_string(), files.unread));
+    }
+    for id in files.ids {
+        // Opened once: what was checked is what is read.
+        let Ok(Some(f)) = dir.open_regular(&format!("{id}.yaml")) else {
             continue;
         };
-        let (agent, id) = (agent.to_string(), id.to_string());
-        match read_one(dir, &name) {
+        let read = parse_one(f);
+        let agent = agent.to_string();
+        if is_legacy_proposal_id(&id) {
+            let too_large = matches!(read, ReadOutcome::TooLarge);
+            let p = match read {
+                ReadOutcome::Proposal(p) => Some(p),
+                _ => None,
+            };
+            out.legacy.push(LegacyProposal {
+                agent,
+                id,
+                fleet: p.as_ref().map(|p| p.fleet.clone()),
+                reason: p.and_then(|p| p.reason),
+                too_large,
+            });
+            continue;
+        }
+        match read {
             ReadOutcome::Proposal(proposal) => out.found.push(Found {
                 agent,
                 id,
@@ -130,7 +160,9 @@ fn scan(dir: &PinnedDir, agent: &str, out: &mut Listing) {
     }
 }
 
-/// A proposal file from before ids were lengthened (#3025).
+/// A proposal file from before ids were lengthened (#3025). It cannot be
+/// reviewed — accept re-derives a longer id — so it is listed apart, to
+/// re-propose or decline, never dropped silently.
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct LegacyProposal {
     pub agent: String,
@@ -141,46 +173,6 @@ pub struct LegacyProposal {
     pub reason: Option<String>,
     /// Over the size limit, so it was not read.
     pub too_large: bool,
-}
-
-/// Proposals from before ids were lengthened (#3025), sorted. They cannot be
-/// reviewed — accept re-derives a longer id — so they are listed apart, to
-/// re-propose or decline, never dropped silently. Only regular files count,
-/// exactly as for [`scan`] and [`cmd_decline`]: a link or FIFO with an old-id
-/// name is not a proposal, so it is never offered for a decline that would
-/// refuse it.
-pub fn find_legacy(mur_home: &Path, agent: Option<&str>) -> Vec<LegacyProposal> {
-    let mut out: Vec<LegacyProposal> = agent_names(mur_home, agent)
-        .iter()
-        .filter_map(|a| pin(mur_home, a).map(|dir| (a.clone(), dir)))
-        .flat_map(|(a, dir)| {
-            dir.names()
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(|n| {
-                    let id = n.strip_suffix(".yaml")?;
-                    if !is_legacy_proposal_id(id) {
-                        return None;
-                    }
-                    // Opened once: what was checked is what is read.
-                    let (p, too_large) = match parse_one(dir.open_regular(&n).ok().flatten()?) {
-                        ReadOutcome::Proposal(p) => (Some(p), false),
-                        ReadOutcome::TooLarge => (None, true),
-                        ReadOutcome::Unusable => (None, false),
-                    };
-                    Some(LegacyProposal {
-                        agent: a.clone(),
-                        id: id.to_string(),
-                        fleet: p.as_ref().map(|p| p.fleet.clone()),
-                        reason: p.and_then(|p| p.reason),
-                        too_large,
-                    })
-                })
-                .collect::<Vec<_>>()
-        })
-        .collect();
-    out.sort();
-    out
 }
 
 fn agent_names(mur_home: &Path, agent: Option<&str>) -> Vec<String> {
@@ -201,7 +193,8 @@ fn agent_names(mur_home: &Path, agent: Option<&str>) -> Vec<String> {
 /// A file that does not parse, is not a regular file, is not named by a
 /// generated id, or names an invalid fleet is skipped: it cannot be reviewed
 /// safely, and `decline` removes it by id. One over the size limit is set
-/// apart, to be reported rather than dropped silently.
+/// apart, to be reported rather than dropped silently, and so is the number of
+/// files past the per-agent limit.
 fn list(mur_home: &Path, agent: Option<&str>) -> Listing {
     let mut out = Listing::default();
     for a in agent_names(mur_home, agent) {
@@ -212,6 +205,8 @@ fn list(mur_home: &Path, agent: Option<&str>) -> Listing {
     out.found
         .sort_by(|a, b| a.proposal.proposed_at.cmp(&b.proposal.proposed_at));
     out.oversized.sort();
+    out.legacy.sort();
+    out.unread.sort();
     out
 }
 
@@ -328,6 +323,20 @@ fn oversized_section(oversized: &[Oversized]) -> String {
     out
 }
 
+/// The agents with more files than are read, as `cmd_list` prints them; empty
+/// when there are none.
+fn unread_section(unread: &[(String, usize)]) -> String {
+    let mut out = String::new();
+    for (agent, n) in unread {
+        out.push_str(&format!(
+            "agent '{agent}' has {n} more proposal file(s) that were not read (at most \
+             {FLEET_PROPOSAL_MAX_FILES} are); discard all of its proposals with:\n    \
+             mur fleet proposal decline {agent} --all\n"
+        ));
+    }
+    out
+}
+
 pub fn cmd_list(mur_home: &Path, agent: Option<&str>) -> Result<()> {
     write_list(mur_home, agent, &mut std::io::stdout())
 }
@@ -337,8 +346,19 @@ fn write_list(mur_home: &Path, agent: Option<&str>, out: &mut dyn Write) -> Resu
     if let Some(a) = agent {
         check_agent(a)?;
     }
-    let Listing { found, oversized } = list(mur_home, agent);
-    let legacy = find_legacy(mur_home, agent);
+    let Listing {
+        found,
+        oversized,
+        legacy,
+        unread,
+    } = list(mur_home, agent);
+    if !unread.is_empty() {
+        write!(out, "{}", unread_section(&unread))?;
+        if found.is_empty() && legacy.is_empty() && oversized.is_empty() {
+            return Ok(());
+        }
+        writeln!(out)?;
+    }
     if found.is_empty() && legacy.is_empty() && oversized.is_empty() {
         writeln!(out, "no pending fleet proposals")?;
         return Ok(());
@@ -690,6 +710,42 @@ pub fn cmd_decline(mur_home: &Path, agent: &str, id: &str) -> Result<()> {
     dir.unlink(&name)
         .with_context(|| format!("remove proposal {id}"))?;
     println!("declined {id}; fleet.yaml untouched");
+    Ok(())
+}
+
+/// Discard every proposal file `agent` left, whatever its format or size. The
+/// names are all collected first: only ids are kept, and removing entries while
+/// listing a directory may skip some.
+pub fn cmd_decline_all(mur_home: &Path, agent: &str) -> Result<()> {
+    check_agent(agent)?;
+    let dir = pin(mur_home, agent)
+        .ok_or_else(|| anyhow::anyhow!("no fleet proposals from agent '{agent}'"))?;
+    let mut names = Vec::new();
+    dir.for_each_name(|n| {
+        if proposal_file_id(n).is_some() {
+            names.push(n.to_owned());
+        }
+    })
+    .with_context(|| format!("list the proposals of agent '{agent}'"))?;
+    let (mut removed, mut failed) = (0usize, Vec::new());
+    for name in &names {
+        // Only a regular file is a proposal, as for `cmd_decline`.
+        if !matches!(dir.open_regular(name), Ok(Some(_))) {
+            continue;
+        }
+        match dir.unlink(name) {
+            Ok(()) => removed += 1,
+            Err(e) => failed.push(format!("{name}: {e}")),
+        }
+    }
+    if let Some(first) = failed.first() {
+        bail!(
+            "declined {removed} proposal(s) from agent '{agent}', but {} could not be removed \
+             (first: {first})",
+            failed.len()
+        );
+    }
+    println!("declined {removed} proposal(s) from agent '{agent}'; no fleet.yaml touched");
     Ok(())
 }
 

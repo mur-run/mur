@@ -189,6 +189,7 @@ async fn a_failed_revision_keeps_the_previous_proposal() {
     FAIL_WRITE.with(|c| c.set(true));
     let res = publish(
         &dir,
+        "coder",
         "council",
         &id,
         revised.as_bytes(),
@@ -262,6 +263,7 @@ fn overlapping_revisions_leave_one_complete_proposal() {
                 barrier.wait();
                 publish(
                     &dir,
+                    "coder",
                     "council",
                     &p.id(),
                     body.as_bytes(),
@@ -299,6 +301,7 @@ fn a_lock_held_by_someone_else_times_out_instead_of_hanging() {
     std::thread::spawn(move || {
         tx.send(publish(
             &dir,
+            "coder",
             "council",
             "x",
             b"body",
@@ -338,6 +341,7 @@ fn a_lock_released_in_time_is_waited_for() {
     let worker = std::thread::spawn(move || {
         tx.send(publish(
             &dir,
+            "coder",
             "council",
             "x",
             body.as_bytes(),
@@ -423,6 +427,7 @@ async fn a_proposal_exactly_at_the_limit_is_written_and_later_retired() {
     let cancelled = AtomicBool::new(false);
     publish(
         &dir,
+        "coder",
         "council",
         &at.id(),
         body.as_bytes(),
@@ -491,4 +496,87 @@ async fn retiring_drafts_skips_an_oversized_file() {
     let ps = e.proposals();
     assert_eq!(ps.len(), 1);
     assert_eq!(ps[0].fleet_yaml, revised);
+}
+
+// ── #3059: so is the number of them. ──
+
+/// Write `n` proposals for a fleet other than `council`.
+fn fill(e: &Env, n: usize) -> std::path::PathBuf {
+    let dir = e.tool.agent_home.join(FLEET_PROPOSAL_DIR);
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = FleetProposal {
+        fleet: "other".into(),
+        base_sha256: "base".into(),
+        fleet_yaml: "name: other".into(),
+        reason: None,
+        reply_to: None,
+        proposed_at: "2026-01-01T00:00:00Z".into(),
+    };
+    let text = serde_yaml_ng::to_string(&p).unwrap();
+    for i in 0..n {
+        std::fs::write(dir.join(format!("{i:032x}.yaml")), &text).unwrap();
+    }
+    dir
+}
+
+fn for_council(e: &Env) -> Vec<String> {
+    let ps = e.proposals().into_iter();
+    ps.filter(|p| p.fleet == "council")
+        .map(|p| p.fleet_yaml)
+        .collect()
+}
+
+#[tokio::test]
+async fn a_directory_filled_exactly_to_the_limit_still_takes_a_revision() {
+    let e = env();
+    fill(&e, FLEET_PROPOSAL_MAX_FILES - 1);
+    e.propose(PROPOSED).await.unwrap();
+    assert_eq!(e.proposals().len(), FLEET_PROPOSAL_MAX_FILES);
+    let revised = PROPOSED.replace("task: two", "task: three");
+    e.propose(&revised).await.unwrap();
+    assert_eq!(for_council(&e), [revised]);
+    assert_eq!(e.proposals().len(), FLEET_PROPOSAL_MAX_FILES);
+}
+
+#[tokio::test]
+async fn a_proposal_that_would_pass_the_file_limit_is_refused() {
+    let e = env();
+    fill(&e, FLEET_PROPOSAL_MAX_FILES);
+    let err = e.propose(PROPOSED).await.unwrap_err().to_string();
+    assert!(err.contains("nothing was proposed"), "{err}");
+    assert!(
+        err.contains("mur fleet proposal decline coder --all"),
+        "{err}"
+    );
+    assert!(for_council(&e).is_empty());
+    assert_eq!(e.proposals().len(), FLEET_PROPOSAL_MAX_FILES);
+}
+
+/// An earlier draft may be among the files that are not read, so a revision
+/// must not land beside it.
+#[tokio::test]
+async fn a_directory_over_the_limit_refuses_a_revision_and_keeps_the_drafts() {
+    let e = env();
+    let dir = fill(&e, FLEET_PROPOSAL_MAX_FILES + 1);
+    // One draft sorts first and is read, one sorts last and is not. Retiring
+    // the first would make room, and leave the second beside the revision.
+    let (draft, text) = proposal_of_size(1024);
+    for id in ["0".repeat(32), "f".repeat(32)] {
+        std::fs::write(dir.join(format!("{id}.yaml")), &text).unwrap();
+    }
+    let revised = PROPOSED.replace("task: two", "task: three");
+    let err = e.propose(&revised).await.unwrap_err().to_string();
+    assert!(err.contains("nothing was proposed"), "{err}");
+    assert_eq!(for_council(&e), [&*draft.fleet_yaml, &*draft.fleet_yaml]);
+}
+
+#[tokio::test]
+async fn files_that_are_not_proposals_do_not_count_towards_the_limit() {
+    let e = env();
+    let dir = fill(&e, FLEET_PROPOSAL_MAX_FILES - 1);
+    for i in 0..5 {
+        std::fs::write(dir.join(format!("note-{i}.txt")), "x").unwrap();
+    }
+    e.propose(PROPOSED).await.unwrap();
+    assert_eq!(for_council(&e), [PROPOSED]);
 }
