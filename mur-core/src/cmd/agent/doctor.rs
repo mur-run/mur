@@ -303,6 +303,12 @@ pub fn cmd_doctor(json: bool, fix: bool) -> Result<()> {
                         }))
                         .collect::<Vec<_>>(),
                     "pty": pty(&r.name).is_some(),
+                    // Granted, but the seal withheld it over an `fs_deny`.
+                    "pty_withheld": brokers
+                        .get(&r.name)
+                        .copied()
+                        .flatten()
+                        .is_some_and(|(_, withheld)| withheld),
                 })
             })
             .collect();

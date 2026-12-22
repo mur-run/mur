@@ -232,13 +232,14 @@ fn start_agent(bin: &Path, mur: &Path, root: &Path, profile: &str) -> (Child, Se
 }
 
 /// Open `path` in the agent's shell with redirection `op`; it must be refused
-/// for lack of permission, not for some unrelated reason.
+/// for lack of permission, and the shell's message must name `path` so an
+/// unrelated failure cannot stand in for it.
 async fn assert_open_refused(s: &mut Session, id: u64, op: &str, path: &str) {
     let out = s
         .bash(id, &format!("{{ (exec 3{op}'{path}') && echo {OPENED}; }}"))
         .await;
     assert!(
-        !out.contains(OPENED) && out.contains(EACCES_TEXT),
+        !out.contains(OPENED) && out.contains(&format!("{path}: {EACCES_TEXT}")),
         "`{op} {path}` was not refused inside the seal. Tool output: {out}"
     );
 }

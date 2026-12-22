@@ -20,8 +20,9 @@
 //! The partition helpers are platform-neutral so they are tested everywhere;
 //! only the call sites are Linux-gated.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
+use super::symlink_walk::resolve_through_ancestor;
 use super::{SELF_PROTECTED_AGENT_FILES, SandboxPolicy};
 
 /// `true` when either path contains the other (component-wise).
@@ -114,10 +115,23 @@ const PTY_DEVICE_PATHS: [&str; 2] = ["/dev/ptmx", "/dev/pts"];
 /// be honoured by withholding the grant whole: same either-direction overlap
 /// rule as [`partition_against_denies`]. macOS denies the path in SBPL.
 pub(crate) fn pty_denied_by(denies: &[PathBuf]) -> Option<&PathBuf> {
-    denies.iter().find(|d| {
+    let hits = |d: &Path| {
         PTY_DEVICE_PATHS
             .iter()
             .any(|dev| overlaps(Path::new(dev), d))
+    };
+    denies.iter().find(|d| {
+        // Slaves come and go, so a deny may name one that does not exist yet,
+        // through an alias `canonicalize` cannot finish resolving.
+        hits(d)
+            || match resolve_through_ancestor(d) {
+                Some(real) => hits(&real),
+                // A `..` that cannot be resolved could end anywhere: withhold.
+                None => {
+                    d.components().any(|c| c == Component::ParentDir)
+                        && std::fs::canonicalize(d).is_err()
+                }
+            }
     })
 }
 

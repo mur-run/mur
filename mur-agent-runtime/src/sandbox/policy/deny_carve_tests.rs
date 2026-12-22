@@ -261,3 +261,23 @@ fn from_entitlements_withholds_pty_only_where_denies_cannot_be_carved() {
     let policy = SandboxPolicy::from_entitlements(&ent, &agent_home);
     assert_eq!(policy.pty, super::super::DENY_CARVES_GRANTS);
 }
+
+/// The denied slave need not exist when the agent starts, and the deny may
+/// name it through a link.
+#[cfg(unix)]
+#[test]
+fn a_deny_on_a_missing_slave_behind_an_alias_withholds_pty() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(tmp.path()).unwrap();
+    let alias = root.join("terminals");
+    std::os::unix::fs::symlink("/dev/pts", &alias).unwrap();
+    let missing = alias.join("no-such-slave");
+    assert!(pty_denied_by(&[missing]).is_some());
+    let dotted = root.join("absent/../terminals/no-such-slave");
+    assert!(pty_denied_by(&[dotted]).is_some());
+    // Controls: a missing path elsewhere, and a `..` that does resolve.
+    let elsewhere = root.join("absent/child");
+    let resolvable = root.join("terminals-dir/..");
+    std::fs::create_dir(root.join("terminals-dir")).unwrap();
+    assert!(pty_denied_by(&[elsewhere, resolvable]).is_none());
+}
