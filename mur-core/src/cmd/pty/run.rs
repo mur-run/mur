@@ -66,7 +66,7 @@ pub fn run(
             // The child leads its own session, so its pid is the group id.
             // SAFETY: plain signal to a group we created.
             unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
-            let _ = child.wait();
+            reap_killed(&mut child, &chunks, out)?;
             break None;
         }
     };
@@ -80,6 +80,26 @@ pub fn run(
         }
         Some(s) => exit_code(s),
     })
+}
+
+/// Reap a killed program while still reading its terminal. On macOS an exiting
+/// session leader waits for its terminal's output to drain, so a plain
+/// `wait()` here, with the reader stuck on a full queue, never returns.
+/// Bounded: past [`DRAIN_AFTER_EXIT`] the caller returns anyway, which closes
+/// the master and lets the program finish exiting.
+fn reap_killed(
+    child: &mut std::process::Child,
+    chunks: &mpsc::Receiver<Vec<u8>>,
+    out: &mut dyn Write,
+) -> Result<()> {
+    let give_up = Instant::now() + DRAIN_AFTER_EXIT;
+    while child.try_wait()?.is_none() && Instant::now() < give_up {
+        let tick = (Instant::now() + POLL).min(give_up);
+        if copy(chunks, out, tick, TICK_BYTES)? == Reader::Gone {
+            std::thread::sleep(tick.saturating_duration_since(Instant::now()));
+        }
+    }
+    Ok(())
 }
 
 fn exit_code(s: ExitStatus) -> i32 {

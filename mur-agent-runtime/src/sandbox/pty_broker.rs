@@ -24,15 +24,20 @@
 //! PTYs are simply unavailable, and the lock file records it for
 //! `mur agent doctor`.
 
-use std::io::{self, BufRead, BufReader};
+use std::io::{self, Read};
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 /// `<runtime> pty-broker <fd>` runs the helper.
 pub const SUBCOMMAND: &str = "pty-broker";
 /// Printed once the helper has confined itself and is about to serve.
 pub const READY: &str = "mur-pty-broker-ready";
+/// How long the helper may take to confine itself and print [`READY`]. The
+/// runtime waits for it before the seal, so without a bound a stuck helper
+/// would keep the agent from starting at all.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct Installed {
     client: OwnedFd,
@@ -58,6 +63,19 @@ pub fn exit_if_broker(argv: &[String]) {
 }
 
 fn serve_from_argv(argv: &[String]) -> io::Result<()> {
+    // The parent reads our stdout until the handshake, so a failure before it
+    // goes there: that is how the reason reaches the agent's log.
+    let sock = prepare(argv).inspect_err(|e| println!("{e}"))?;
+    println!("{READY}");
+    // Nothing else is ever printed; drop the pipe so the parent's reader
+    // sees EOF instead of waiting on us.
+    // SAFETY: closing our own stdout once it is no longer used.
+    unsafe { libc::close(libc::STDOUT_FILENO) };
+    mur_pty::Broker::new(sock, allocator()).run()
+}
+
+/// Everything before the handshake: take the socket named by `argv`, confine.
+fn prepare(argv: &[String]) -> io::Result<OwnedFd> {
     let fd: RawFd = argv
         .get(2)
         .and_then(|s| s.parse().ok())
@@ -74,12 +92,7 @@ fn serve_from_argv(argv: &[String]) -> io::Result<()> {
     // nothing else in this process refers to it.
     let sock = unsafe { OwnedFd::from_raw_fd(fd) };
     confine()?;
-    println!("{READY}");
-    // Nothing else is ever printed; drop the pipe so the parent's reader
-    // sees EOF instead of waiting on us.
-    // SAFETY: closing our own stdout once it is no longer used.
-    unsafe { libc::close(libc::STDOUT_FILENO) };
-    mur_pty::Broker::new(sock, allocator()).run()
+    Ok(sock)
 }
 
 #[cfg(target_os = "linux")]
@@ -121,8 +134,13 @@ fn confine() -> io::Result<()> {
 }
 
 /// Spawn `cmd` as the helper with `broker_end` and wait for its handshake.
-/// Returns the child once it has printed [`READY`].
-pub fn spawn(mut cmd: Command, broker_end: OwnedFd) -> io::Result<Child> {
+/// Returns the child once it has printed [`READY`]; a helper that dies first,
+/// or is not ready within [`HANDSHAKE_TIMEOUT`], is killed and reaped.
+pub fn spawn(cmd: Command, broker_end: OwnedFd) -> io::Result<Child> {
+    spawn_within(cmd, broker_end, HANDSHAKE_TIMEOUT)
+}
+
+fn spawn_within(mut cmd: Command, broker_end: OwnedFd, timeout: Duration) -> io::Result<Child> {
     let raw = broker_end.as_raw_fd();
     cmd.arg(SUBCOMMAND)
         .arg(raw.to_string())
@@ -137,25 +155,76 @@ pub fn spawn(mut cmd: Command, broker_end: OwnedFd) -> io::Result<Child> {
     }
     let mut child = cmd.spawn()?;
     drop(broker_end);
-    let Some(stdout) = child.stdout.take() else {
-        let _ = child.kill();
-        return Err(io::Error::other("pty broker: stdout missing"));
+    let handshake = match child.stdout.take() {
+        Some(stdout) => await_ready(stdout, timeout),
+        None => Err(io::Error::other("pty broker: stdout missing")),
     };
-    let mut reader = BufReader::new(stdout);
-    let mut line = String::new();
-    loop {
-        line.clear();
-        if reader.read_line(&mut line)? == 0 {
+    match handshake {
+        Ok(()) => Ok(child),
+        Err(e) => {
             let _ = child.kill();
             let status = child.wait()?;
+            Err(io::Error::new(e.kind(), format!("{e} ({status})")))
+        }
+    }
+}
+
+/// Read the helper's stdout until a line ends in [`READY`]. Uses `poll`, not
+/// a reader thread: this runs before the seal, which would miss that thread.
+fn await_ready(mut stdout: ChildStdout, timeout: Duration) -> io::Result<()> {
+    let deadline = Instant::now() + timeout;
+    let mut seen = Vec::new();
+    let mut chunk = [0u8; 512];
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
             return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                format!("pty broker exited before its handshake ({status})"),
+                io::ErrorKind::TimedOut,
+                format!("pty broker sent no handshake within {timeout:?}"),
             ));
         }
+        let mut pfd = libc::pollfd {
+            fd: stdout.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // Rounded up, so a sub-millisecond remainder does not spin.
+        let ms = i32::try_from(left.as_millis() + 1).unwrap_or(i32::MAX);
+        // SAFETY: one valid pollfd, borrowed for the duration of the call.
+        match unsafe { libc::poll(&mut pfd, 1, ms) } {
+            0 => continue,
+            n if n < 0 => {
+                let e = io::Error::last_os_error();
+                if e.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(e);
+            }
+            _ => {}
+        }
+        let n = match stdout.read(&mut chunk) {
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        seen.extend_from_slice(&chunk[..n]);
+        let text = String::from_utf8_lossy(&seen);
         // Tail match: a test harness re-exec may print on the same line.
-        if line.trim_end().ends_with(READY) {
-            return Ok(child);
+        if text
+            .split_inclusive('\n')
+            .any(|l| l.ends_with('\n') && l.trim_end().ends_with(READY))
+        {
+            return Ok(());
+        }
+        if n == 0 {
+            let reason = text.lines().rev().find(|l| !l.trim().is_empty());
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!(
+                    "pty broker exited before its handshake: {}",
+                    reason.unwrap_or("no reason given").trim()
+                ),
+            ));
         }
     }
 }
@@ -177,13 +246,21 @@ pub fn install_before_seal(pty: bool) -> bool {
     if !pty {
         return false;
     }
-    match start(std::env::current_exe().map(Command::new)) {
+    match start(std::env::current_exe().map(helper_command)) {
         Ok(installed) => INSTALLED.set(installed).is_ok(),
         Err(e) => {
             tracing::warn!(error = %e, "pty broker failed to start; PTYs unavailable to this agent");
             false
         }
     }
+}
+
+/// The helper needs nothing from the environment, and the runtime's may hold
+/// API keys, so it gets none of it.
+fn helper_command(exe: std::path::PathBuf) -> Command {
+    let mut cmd = Command::new(exe);
+    cmd.env_clear();
+    cmd
 }
 
 fn start(cmd: io::Result<Command>) -> io::Result<Installed> {

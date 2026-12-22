@@ -643,9 +643,6 @@ fn o2_client(agent_home: &Path) -> Option<crate::tools::ssh_client_env::SshClien
     c
 }
 
-/// Whether any MCP server this agent will spawn needs the loopback egress
-/// proxy. Over `enabled_mcp_servers`, so a Hub GUI entry (#2533) never binds
-/// a proxy it would not use.
 /// Whether this agent's PTY broker is serving: `None` where no broker
 /// applies (no `pty` grant, or macOS, where D2 lets the agent call `openpty`
 /// itself), `Some(false)` when Linux needed one and it did not start.
@@ -661,6 +658,9 @@ fn pty_broker_before_seal(pty: bool) -> Option<bool> {
     }
 }
 
+/// Whether any MCP server this agent will spawn needs the loopback egress
+/// proxy. Over `enabled_mcp_servers`, so a Hub GUI entry (#2533) never binds
+/// a proxy it would not use.
 fn needs_egress_proxy(profile: &mur_common::AgentProfile) -> bool {
     mur_common::agent::entries_need_egress(&profile.enabled_mcp_servers())
 }

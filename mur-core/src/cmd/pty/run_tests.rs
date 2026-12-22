@@ -131,7 +131,7 @@ fn continuous_output_into_a_slow_consumer_still_times_out() {
     let took = started.elapsed();
     assert_eq!(code, TIMEOUT_EXIT);
     assert!(
-        took < timeout + DRAIN_AFTER_EXIT + SLACK,
+        took < timeout + 2 * DRAIN_AFTER_EXIT + SLACK,
         "timeout not enforced under sustained output: took {took:?}"
     );
 }
@@ -149,7 +149,7 @@ fn a_slow_consumer_throttles_the_program_instead_of_buffering() {
     let code = run(p, &sh("yes mur-pty-flood"), b"", timeout, &mut out).unwrap();
     assert_eq!(code, TIMEOUT_EXIT);
     let writes_possible =
-        ((timeout + DRAIN_AFTER_EXIT + SLACK).as_millis() / delay.as_millis()) as usize;
+        ((timeout + 2 * DRAIN_AFTER_EXIT + SLACK).as_millis() / delay.as_millis()) as usize;
     let ceiling = (writes_possible + QUEUED_CHUNKS) * CHUNK;
     assert!(
         out.bytes <= ceiling,

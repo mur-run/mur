@@ -49,6 +49,33 @@ fn helper_that_dies_before_its_handshake_is_an_error() {
     let (broker_end, _client) = mur_pty::socket::message_pair().unwrap();
     let err = spawn(sh("echo not-ready; exit 3"), broker_end).unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof, "{err}");
+    // The helper's last line is its reason; the log is useless without it.
+    assert!(err.to_string().contains("not-ready"), "{err}");
+}
+
+#[test]
+fn helper_that_never_answers_is_killed_at_the_deadline() {
+    let (broker_end, _client) = mur_pty::socket::message_pair().unwrap();
+    let begun = Instant::now();
+    let err = spawn_within(
+        sh("echo $$; exec sleep 60"),
+        broker_end,
+        Duration::from_millis(300),
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
+    assert!(begun.elapsed() < Duration::from_secs(30), "{err}");
+    // Reaped with the signal we sent, so no stuck helper is left behind.
+    assert!(err.to_string().contains("signal: 9"), "{err}");
+}
+
+#[test]
+fn helper_inherits_none_of_the_runtime_environment() {
+    // cargo and nextest always export this, so inheriting would show it.
+    assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_some());
+    let out = helper_command("/usr/bin/env".into()).output().unwrap();
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "");
 }
 
 #[test]
