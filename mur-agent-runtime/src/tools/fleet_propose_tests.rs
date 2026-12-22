@@ -258,14 +258,17 @@ fn overlapping_revisions_leave_one_complete_proposal() {
             let _probe = probe.install();
             let (id, body) = proposal_body(&yaml);
             let dir = PinnedDir::open(&dir_path).unwrap();
-            publish(
+            let res = publish(
                 &dir,
                 "council",
                 &id,
                 body.as_bytes(),
                 PROPOSAL_LOCK_WAIT,
                 &AtomicBool::new(false),
-            )
+            );
+            // As the tool does, so a B that never waits ends `until_tries`.
+            probe_finished(&res);
+            res
         })
     };
     let (probe_a, events_a, resume_a) = Probe::new(Some(Event::Written));
@@ -481,9 +484,15 @@ fn wait_for(
     let deadline = Instant::now() + PROBE_WAIT;
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
-        let ev = events
-            .recv_timeout(left)
-            .expect("probe event before PROBE_WAIT ran out");
+        let ev = match events.recv_timeout(left) {
+            Ok(ev) => ev,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                panic!("no expected probe event before PROBE_WAIT ran out")
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                panic!("the worker exited without the expected probe event")
+            }
+        };
         if want(&ev) {
             return ev;
         }
