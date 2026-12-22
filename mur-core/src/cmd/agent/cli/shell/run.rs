@@ -174,8 +174,9 @@ pub fn signal_group(owned: OwnedPid, sig: i32) -> bool {
     // prove every member got it — a member it may not signal (a setuid child,
     // e.g. `!sudo … &`) is skipped silently, and only an all-members denial
     // comes back as EPERM (→ `false`). Nothing here can enumerate a group
-    // cheaply, and nothing on Unix gates on this result: quit never disarms
-    // `Drop` there (only Windows does), so the backstop pass still runs.
+    // cheaply. Callers that gate on this result (`reap`'s give-up kill,
+    // `linger`, and `Waiter`'s `Drop`, which keep the claim on `false`)
+    // therefore only learn "denied for every member", never "all dead".
     match rc {
         None => true,
         Some(rc) => rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH),
@@ -507,7 +508,7 @@ fn end_of(status: std::process::ExitStatus) -> ShellEnd {
 pub(super) fn end_of_wait(waited: std::io::Result<std::process::ExitStatus>) -> ShellEnd {
     match waited {
         Ok(status) => end_of(status),
-        Err(e) => match super::reap::unconfirmed_kill(&e) {
+        Err(e) => match super::unconfirmed::unconfirmed_kill(&e) {
             Some(killed) => ShellEnd::Unconfirmed { killed },
             None => ShellEnd::Signaled(None),
         },
