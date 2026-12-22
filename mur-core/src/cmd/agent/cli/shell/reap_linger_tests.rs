@@ -51,6 +51,11 @@ async fn a_denied_kill_in_wait_lingers_until_a_kill_lands() {
         err.to_string().contains("could not be killed"),
         "misleading error: {err}"
     );
+    // The card must say the group may still be running, not that it was killed.
+    assert_eq!(
+        super::super::super::run::end_of_wait(Err(err)),
+        super::super::super::run::ShellEnd::Unconfirmed { killed: false }
+    );
     assert!(
         owned::owns(claim),
         "claim released although the kill was denied"
@@ -155,7 +160,13 @@ async fn a_dropped_linger_kills_the_group_then_releases() {
     // The killed child is reaped by tokio's orphan reaper now, so only check
     // that it died: a reaped or zombie pid is no longer running.
     tokio::time::timeout(LIMIT, async {
-        while alive(pid) && !matches!(has_exited(pid), Ok(true) | Err(_)) {
+        while alive(pid) {
+            match has_exited(pid) {
+                Ok(true) => break,
+                Err(e) if is_echild(&e) => break,
+                Ok(false) => {}
+                Err(e) => panic!("could not check the child: {e}"),
+            }
             tokio::task::yield_now().await;
         }
     })

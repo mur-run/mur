@@ -86,6 +86,11 @@ pub enum ShellEnd {
     Cancelled,
     /// The shell could not be started at all.
     SpawnFailed(String),
+    /// Its exit could not be observed, so its process group was sent
+    /// `SIGKILL` to end it (#3007). The real status is unknown, and the card
+    /// says so (#3027). `killed: false` means the kill was refused and the
+    /// group may still be running.
+    Unconfirmed { killed: bool },
 }
 
 impl ShellEnd {
@@ -99,6 +104,13 @@ impl ShellEnd {
             ShellEnd::Signaled(None) => Some("[killed by a signal]".to_string()),
             ShellEnd::Cancelled => Some("[cancelled]".to_string()),
             ShellEnd::SpawnFailed(e) => Some(format!("[failed to run: {e}]")),
+            ShellEnd::Unconfirmed { killed: true } => {
+                Some("[exit status unknown; process group killed]".to_string())
+            }
+            ShellEnd::Unconfirmed { killed: false } => Some(
+                "[exit status unknown; process group could not be killed and may still be running]"
+                    .to_string(),
+            ),
         }
     }
 
@@ -490,6 +502,18 @@ fn end_of(status: std::process::ExitStatus) -> ShellEnd {
     }
 }
 
+/// Judge a finished wait. A wait that gave up without seeing the exit says so
+/// instead of passing for a job that a signal ended (#3027).
+pub(super) fn end_of_wait(waited: std::io::Result<std::process::ExitStatus>) -> ShellEnd {
+    match waited {
+        Ok(status) => end_of(status),
+        Err(e) => match super::unconfirmed::unconfirmed_kill(&e) {
+            Some(killed) => ShellEnd::Unconfirmed { killed },
+            None => ShellEnd::Signaled(None),
+        },
+    }
+}
+
 /// Drive a spawned `!command` to its end, streaming output as it arrives.
 ///
 /// Not bounded by any clock (D1): it returns when the command finishes or
@@ -568,8 +592,8 @@ pub async fn run(
             }
             r = &mut done_rx => {
                 end = Some(match r {
-                    Ok(Ok(status)) => end_of(status),
-                    _ => ShellEnd::Signaled(None),
+                    Ok(waited) => end_of_wait(waited),
+                    Err(_) => ShellEnd::Signaled(None),
                 });
                 break;
             }

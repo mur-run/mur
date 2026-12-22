@@ -14,7 +14,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::fleet::Fleet;
+use crate::fleet::{Fleet, FleetLoop};
 
 /// Directory in an agent's home holding its pending fleet proposals,
 /// `<agent_home>/fleet-proposals/<id>.yaml`.
@@ -30,8 +30,11 @@ pub const FLEET_HISTORY_DIR: &str = "history";
 /// How many replaced versions `history/` keeps per fleet; older ones go.
 pub const FLEET_HISTORY_KEEP: usize = 20;
 
-/// Hex digits of the content hash used as a proposal id.
-const PROPOSAL_ID_LEN: usize = 12;
+/// Hex digits of the content hash used as a proposal id: 128 bits. The id is
+/// what the reviewer approves and what accept re-derives from the file, so it
+/// must resist an agent that grinds two different files onto one id (a 48-bit
+/// id falls to a birthday search; 128 bits does not).
+const PROPOSAL_ID_LEN: usize = 32;
 
 /// A proposed replacement for one fleet's `fleet.yaml`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -72,10 +75,25 @@ pub fn proposal_id(fleet: &str, base_sha256: &str, fleet_yaml: &str) -> String {
     hex::encode(h.finalize())[..PROPOSAL_ID_LEN].to_string()
 }
 
+/// Hex digits of a proposal id written before ids grew to
+/// [`PROPOSAL_ID_LEN`] (#3025). Such a file cannot be reviewed — its id no
+/// longer matches what accept re-derives — but it is still recognised, so the
+/// user is told to re-propose or discard it instead of it vanishing.
+const LEGACY_PROPOSAL_ID_LEN: usize = 12;
+
+fn is_lower_hex(s: &str) -> bool {
+    s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Whether `s` is a proposal id from before #3025 (12 lowercase hex digits).
+pub fn is_legacy_proposal_id(s: &str) -> bool {
+    s.len() == LEGACY_PROPOSAL_ID_LEN && is_lower_hex(s)
+}
+
 /// Whether `s` has the exact shape [`proposal_id`] produces. Anything else —
 /// a typed argument, a file stem — is refused before it names a path.
 pub fn is_proposal_id(s: &str) -> bool {
-    s.len() == PROPOSAL_ID_LEN && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    s.len() == PROPOSAL_ID_LEN && is_lower_hex(s)
 }
 
 /// `<mur_home>/fleets/<fleet>/fleet.yaml`, after checking the name is a
@@ -118,13 +136,25 @@ pub fn parse_fleet(raw: &str, name: &str) -> Result<Fleet, String> {
     fleet
         .validate_procedure()
         .map_err(|e| format!("fleet '{name}': {e}"))?;
+    // A file that names another fleet never loads: saving it would write that
+    // other fleet's file without its lock, and accepting a proposal for it
+    // would install a definition `load_fleet` refuses. Checked here so every
+    // reader — runs, the tool, review and accept — refuses it alike.
+    if fleet.name != name {
+        return Err(format!(
+            "fleet.yaml names fleet '{}', not '{name}': fix the `name:` line or the directory",
+            fleet.name
+        ));
+    }
     Ok(fleet)
 }
 
-/// Checks a proposal must pass beyond loading: it may not rename the fleet or
-/// move it to another channel. Both are identities other state is keyed on
-/// (the directory, the signed channel), so they change through `mur fleet`
-/// commands, never through an edit.
+/// Checks a proposal must pass beyond loading: it may not rename the fleet,
+/// move it to another channel, or change who is in it. All three are mirrored
+/// in other state (the directory, the signed channel and its participant
+/// list), so they change through `mur fleet` commands that update both sides,
+/// never through an edit of `fleet.yaml` alone. Reordering members is fine:
+/// the channel holds a set.
 pub fn check_identity(current: &Fleet, proposed: &Fleet) -> Result<(), String> {
     if proposed.name != current.name {
         return Err(format!(
@@ -136,6 +166,39 @@ pub fn check_identity(current: &Fleet, proposed: &Fleet) -> Result<(), String> {
         return Err(format!(
             "a proposal may not move fleet '{}' from channel '{}' to '{}'",
             current.name, current.channel_id, proposed.channel_id
+        ));
+    }
+    let set = |f: &Fleet| {
+        f.members
+            .iter()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let (before, after) = (set(current), set(proposed));
+    if before != after {
+        let added: Vec<&str> = after.difference(&before).map(String::as_str).collect();
+        let removed: Vec<&str> = before.difference(&after).map(String::as_str).collect();
+        let mut cmds = Vec::new();
+        if !added.is_empty() {
+            cmds.push(format!(
+                "mur fleet add {} {}",
+                current.name,
+                added.join(",")
+            ));
+        }
+        if !removed.is_empty() {
+            cmds.push(format!(
+                "mur fleet remove {} {}",
+                current.name,
+                removed.join(",")
+            ));
+        }
+        return Err(format!(
+            "a proposal may not change who is in fleet '{}' — the signed channel's \
+             participants must change with it. Ask the user to run `{}`, then propose the \
+             rest against the updated file",
+            current.name,
+            cmds.join("` and `")
         ));
     }
     Ok(())
@@ -154,17 +217,39 @@ pub fn sensitive_changes(current: &Fleet, proposed: &Fleet) -> Vec<&'static str>
     check("members", current.members != proposed.members);
     check("router", current.router != proposed.router);
     check("limits", current.limits != proposed.limits);
-    // `loop:` carries the legacy budget/deadline that `limits_or_legacy`
-    // falls back to, and its `trigger` decides whether the daemon runs the
-    // fleet unasked.
-    check("loop", current.loop_cfg != proposed.loop_cfg);
     check("hitl", current.hitl != proposed.hitl);
     check("parallel", current.parallel != proposed.parallel);
     check(
         "requires_programs",
         current.requires_programs != proposed.requires_programs,
     );
+    // `loop:` carries the legacy budget/deadline that `limits_or_legacy`
+    // falls back to, and its `trigger` decides whether the daemon runs the
+    // fleet unasked.
+    check(
+        "loop",
+        loop_spend_changed(&current.loop_cfg, &proposed.loop_cfg),
+    );
     out
+}
+
+/// `loop.trigger` decides whether the daemon starts runs on a schedule with
+/// no one asking, and a fleet without `limits:` derives its autorun cap from
+/// `loop:`, so the trigger, iteration cap, budget and deadline are limits in
+/// all but name.
+/// `done_when` and `min_synthesis_chars` only tune convergence, so editing
+/// them alone is not a spend change.
+fn loop_spend_changed(current: &Option<FleetLoop>, proposed: &Option<FleetLoop>) -> bool {
+    match (current, proposed) {
+        (None, None) => false,
+        (Some(a), Some(b)) => {
+            a.trigger != b.trigger
+                || a.max_iterations != b.max_iterations
+                || a.budget_usd != b.budget_usd
+                || a.deadline != b.deadline
+        }
+        _ => true,
+    }
 }
 
 #[cfg(test)]

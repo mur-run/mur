@@ -30,9 +30,10 @@
 //!     sees a live claim on a child that is not reaped yet, or no claim; the
 //!     lock is never held across an `.await`. A `try_wait` error other than
 //!     `ECHILD` leaves the claim in place and is retried, because the child's
-//!     state is unconfirmed. The retries are bounded too: once they run out
-//!     the group is killed *while the claim is still held*, and only then is
-//!     the claim released and the wait failed, so the job still ends (#3007).
+//!     state is unconfirmed. The retries are bounded too: after enough
+//!     failures in a row the group is killed *while the claim is still
+//!     held*, and only then is the claim released and the wait failed, so
+//!     the job still ends (#3007).
 //!     If that kill is denied, the wait still fails but the claim is kept,
 //!     and a detached [`Waiter::linger`] keeps retrying the reap and the kill
 //!     until one is confirmed; only then is the claim released.
@@ -77,6 +78,8 @@ use std::process::ExitStatus;
 use std::time::Duration;
 
 use super::owned::{self, OwnedPid};
+#[cfg(unix)]
+use super::unconfirmed::UnconfirmedExit;
 
 /// A spawned child together with the claim on its pid.
 ///
@@ -289,17 +292,16 @@ impl Waiter {
     /// critical section; the pause between attempts happens outside it.
     ///
     /// A `try_wait` error other than `ECHILD` keeps the claim and is retried,
-    /// up to `backoff.attempts` failures in a row. If it is still failing then,
-    /// the group is killed while the claim is still held — the child may be
-    /// alive, and a held claim means its number cannot have been reused — and
+    /// up to `backoff.attempts` failures in a row. An answer of "still
+    /// running" resets the count: the child is observable again, so a
+    /// long-lived job is not killed for errors scattered over its life
+    /// (#3027). If the run of failures reaches the bound, the group is killed
+    /// while the claim is still held — the child may be alive, and a held
+    /// claim means its number cannot have been reused — and
     /// only after that is the claim released and an error returned, so the
     /// job gets its `ShellDone` instead of waiting forever (#3007). The kill
     /// leaves the child a zombie nobody reaped, which keeps its number taken
     /// until tokio's orphan reaper collects it after the `Child` drops.
-    ///
-    /// The failures counted are consecutive: an `Ok(None)` (confirmed still
-    /// running) resets the count, so scattered failures over a long run never
-    /// add up to a kill.
     ///
     /// If the kill itself fails (`killpg` denied for every member), the claim
     /// is **kept** — the group may still be running — and the error says so.
@@ -366,7 +368,7 @@ impl Waiter {
 
     /// The end of [`Waiter::reap_unconfirmed`]'s retries: kill the group under
     /// the still-held claim, release it only if the kill went through, and
-    /// say why the wait failed.
+    /// say why the wait failed and whether the kill went through.
     #[cfg(unix)]
     fn give_up_unconfirmed(
         &mut self,
@@ -375,7 +377,8 @@ impl Waiter {
         kill: impl FnOnce(OwnedPid) -> bool,
     ) -> std::io::Error {
         let pid = self.claim.pid();
-        if kill(self.claim) {
+        let killed = kill(self.claim);
+        if killed {
             tracing::warn!(
                 pid,
                 failures,
@@ -384,20 +387,19 @@ impl Waiter {
             );
             // After the kill, never before: the claim is what kept the number ours.
             self.release();
-            return std::io::Error::other(format!(
-                "exit not confirmed after {failures} failed reaps; process group killed: {last}"
-            ));
+        } else {
+            tracing::warn!(
+                pid,
+                failures,
+                error = %last,
+                "shell: try_wait keeps failing and the group could not be killed; keeping the claim"
+            );
         }
-        tracing::warn!(
-            pid,
+        std::io::Error::other(UnconfirmedExit {
             failures,
-            error = %last,
-            "shell: try_wait keeps failing and the group could not be killed; keeping the claim"
-        );
-        std::io::Error::other(format!(
-            "exit not confirmed after {failures} failed reaps; process group could not be \
-             killed and may still be running (pid {pid} stays claimed): {last}"
-        ))
+            killed,
+            last,
+        })
     }
 
     /// After [`Waiter::reap_unconfirmed`] gave up without a kill: keep trying,

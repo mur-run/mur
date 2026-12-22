@@ -62,6 +62,7 @@ mod reap;
 mod refuse;
 mod run;
 mod spool;
+mod unconfirmed;
 
 pub use bg::strip_background;
 pub use interactive::{handover_argv, needs_terminal, review_redirect_named};
