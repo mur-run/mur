@@ -163,12 +163,13 @@ async fn a_dropped_linger_kills_the_group_then_releases() {
     .expect("the group outlived the dropped waiter");
 }
 
-/// #3007 on the drop path: if `Drop`'s group kill is denied, the claim is
-/// kept and the child is not dropped (so nothing reaps it and frees the
-/// number). The child is still ours and can be killed through the claim.
+/// #3007 on the drop path, with a runtime: a denied kill keeps the claim,
+/// closes the pipes, and hands the child to `linger`, which reaps it once it
+/// exits and only then releases. `yes` never exits on its own; it ends only
+/// because its stdout was closed, so this also proves the pipes are shut.
 #[tokio::test]
-async fn a_denied_kill_on_drop_keeps_the_claim() {
-    let mut waiter = spawn("sleep 30", None).await.expect("spawn");
+async fn a_denied_kill_on_drop_hands_off_and_reaps_once_it_exits() {
+    let mut waiter = spawn("yes", None).await.expect("spawn");
     let claim = waiter.claim();
     let pid = claim.pid();
     let signals = waiter.observe_drop_signals();
@@ -179,6 +180,69 @@ async fn a_denied_kill_on_drop_keeps_the_claim() {
     });
     waiter.deny_drop_kill();
     drop(waiter);
+    assert_eq!(*signals.lock().unwrap(), vec![SIGKILL_NUM]);
+    assert!(
+        owned::owns(claim),
+        "claim released although the kill was denied"
+    );
+    assert_eq!(
+        child_dropped.load(Ordering::SeqCst),
+        0,
+        "hook ran on hand-off"
+    );
+    tokio::time::timeout(LIMIT, async {
+        while owned::owns(claim) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the handed-off child was never reaped (pipes left open?)");
+    assert!(
+        !alive(pid) || has_exited(pid).is_err(),
+        "released before the reap"
+    );
+}
+
+/// A waiter whose hand-off is already spent (the `linger` task itself was
+/// dropped, e.g. at shutdown) does not hand off again: it keeps the claim
+/// and leaves the child unreaped.
+#[tokio::test]
+async fn a_spent_hand_off_is_not_repeated() {
+    let mut waiter = spawn("sleep 30", None).await.expect("spawn");
+    let claim = waiter.claim();
+    waiter.handed_off = true;
+    waiter.deny_drop_kill();
+    drop(waiter);
+    tokio::time::sleep(LINGER_PACE.initial * 2).await;
+    assert!(owned::owns(claim), "a spent hand-off released the claim");
+    assert_eq!(
+        has_exited(claim.pid()).ok(),
+        Some(false),
+        "child no longer ours"
+    );
+    kill_and_reap_by_hand(claim);
+}
+
+/// #3007 on the drop path with no runtime to reap: the claim is kept and
+/// the child is not dropped (so nothing reaps it and frees the number). The
+/// child is still ours and can be killed through the claim.
+#[test]
+fn a_denied_kill_on_drop_without_a_runtime_keeps_the_claim() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let mut waiter = rt.block_on(spawn("sleep 30", None)).expect("spawn");
+    let claim = waiter.claim();
+    let pid = claim.pid();
+    let signals = waiter.observe_drop_signals();
+    let child_dropped = Arc::new(AtomicUsize::new(0));
+    let d = Arc::clone(&child_dropped);
+    waiter.on_child_drop(move || {
+        d.fetch_add(1, Ordering::SeqCst);
+    });
+    waiter.deny_drop_kill();
+    drop(waiter); // outside `block_on`: no runtime context here
     assert_eq!(
         *signals.lock().unwrap(),
         vec![SIGKILL_NUM],
@@ -194,17 +258,18 @@ async fn a_denied_kill_on_drop_keeps_the_claim() {
         "the child was dropped"
     );
     assert_eq!(has_exited(pid).ok(), Some(false), "child no longer ours");
-    // Clean up through the claim the test just proved is still valid.
+    kill_and_reap_by_hand(claim);
+}
+
+/// Clean up a leaked child through the claim a test just proved valid.
+fn kill_and_reap_by_hand(claim: owned::OwnedPid) {
+    let pid = claim.pid();
     assert!(signal_group(claim, libc::SIGKILL));
-    tokio::time::timeout(LIMIT, exited_unreaped(pid))
-        .await
-        .expect("killed")
-        .expect("observe");
     let reaped = owned::reap_and_release(
         claim,
         || {
             let mut st = 0;
-            // SAFETY: plain waitpid on our own zombie child.
+            // SAFETY: plain blocking waitpid on our own killed child.
             match unsafe { libc::waitpid(pid as i32, &mut st, 0) } {
                 -1 => Err(std::io::Error::last_os_error()),
                 _ => Ok(Some(std::process::ExitStatus::from_raw(st))),

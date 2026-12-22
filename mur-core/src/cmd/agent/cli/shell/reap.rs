@@ -42,12 +42,17 @@
 //!   claim still guards it (`kill_on_drop` reaches only the leader, and no
 //!   one else can signal the group once the claim is gone), then releases
 //!   the claim, then drops the `Child`. A child still not reaped keeps its
-//!   number, so the signal cannot reach a stranger. If that kill is denied,
-//!   the claim is **kept** and the `Child` is leaked instead of dropped:
-//!   nothing then reaps it (tokio's orphan reaper only sees a dropped
-//!   `Child`), so its zombie or live process keeps the number for as long as
-//!   the claim says "ours". One unreaped process and its pipes are the price;
-//!   the alternative is a claim that can outlive its number (#3007).
+//!   number, so the signal cannot reach a stranger. If that kill is denied
+//!   (e.g. a setuid `sudo …` leader in the group) — on abort, a cancelled
+//!   job, or shutdown alike — the claim is **kept**, the child's pipes are
+//!   closed, and the `Child` is handed to a detached [`Waiter::linger`] that
+//!   reaps it once it exits (or kills it once a kill lands) and only then
+//!   releases the claim. Only when no runtime can take that task (no runtime
+//!   on this thread, or a shutdown that drops the task at once — the
+//!   hand-off is made once, never re-handed) is the `Child` leaked instead:
+//!   nothing then reaps it, so its zombie or live process keeps the number
+//!   for as long as the claim says "ours". That process is the price; the
+//!   alternative is a claim that can outlive its number (#3007).
 //!
 //! The ownership is end to end: [`super::spawn`] and [`super::spawn_argv`]
 //! build the `Waiter` and return it, and `run` (or
@@ -82,6 +87,10 @@ use super::owned::{self, OwnedPid};
 pub struct Waiter {
     claim: OwnedPid,
     released: bool,
+    /// Already given to a detached [`Waiter::linger`]. A `Drop` of this
+    /// waiter must not hand it off again: during shutdown the new task would
+    /// be dropped at once and loop back here.
+    handed_off: bool,
     /// Test seam: runs after the release, immediately before `child` drops.
     #[cfg(all(test, unix))]
     _before_child_drop: DropHook,
@@ -119,6 +128,7 @@ impl Waiter {
         Self {
             claim,
             released: false,
+            handed_off: false,
             #[cfg(all(test, unix))]
             _before_child_drop: DropHook::default(),
             #[cfg(all(test, unix))]
@@ -264,6 +274,9 @@ impl Waiter {
                 // now; the claim stays until the reap or the kill is
                 // confirmed, in the background.
                 if !self.released {
+                    // Set before the spawn: a task dropped unpolled still
+                    // reaches `Drop` with the hand-off already spent.
+                    self.handed_off = true;
                     tokio::spawn(self.linger(linger, try_wait, kill));
                 }
                 result
@@ -396,7 +409,11 @@ impl Waiter {
     /// Runs detached; a runtime shutdown that drops it hands over to `Drop`,
     /// which tries the group kill once more and releases only if it lands —
     /// a denied kill there keeps the claim and leaks the `Child` (module
-    /// docs), so this path never releases on less either.
+    /// docs; the hand-off is spent), so this path never releases on less
+    /// either.
+    ///
+    /// Logs the first denied kill at `warn` and the rest at `debug`: a
+    /// long-running `sudo` job would otherwise log every 30 s.
     #[cfg(unix)]
     async fn linger(
         mut self,
@@ -429,12 +446,20 @@ impl Waiter {
                         return;
                     }
                     denied += 1;
-                    tracing::warn!(
-                        pid = claim.pid(),
-                        denied,
-                        next_in = ?pause,
-                        "shell: lingering group still could not be killed; keeping the claim"
-                    );
+                    if denied == 1 {
+                        tracing::warn!(
+                            pid = claim.pid(),
+                            next_in = ?pause,
+                            "shell: lingering group could not be killed; keeping the claim until it exits"
+                        );
+                    } else {
+                        tracing::debug!(
+                            pid = claim.pid(),
+                            denied,
+                            next_in = ?pause,
+                            "shell: lingering group still could not be killed; keeping the claim"
+                        );
+                    }
                 }
             }
         }
@@ -468,7 +493,7 @@ impl Waiter {
     /// `Drop`'s group kill under the still-held claim. `true` when the group
     /// is dead or gone.
     #[cfg(unix)]
-    fn kill_on_drop(&self) -> bool {
+    fn kill_group_on_drop(&self) -> bool {
         #[cfg(test)]
         if let Some(Ok(mut seen)) = self.drop_signals.as_ref().map(|s| s.lock()) {
             seen.push(super::run::SIGKILL_NUM);
@@ -479,29 +504,78 @@ impl Waiter {
         }
         kill_group(self.claim)
     }
+
+    /// `Drop`'s denied kill: give the `Child` and its still-held claim to a
+    /// detached [`Waiter::linger`] on the current runtime, which reaps it
+    /// once it exits (or kills it once a kill lands) and only then releases.
+    /// `false` when there is no runtime here or this waiter was already
+    /// handed off once; the caller then leaks the `Child`.
+    #[cfg(unix)]
+    fn hand_off_to_linger(&mut self) -> bool {
+        if self.handed_off {
+            return false;
+        }
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            return false;
+        };
+        // SAFETY: `child` is taken exactly once, and `Drop::drop` returns
+        // right after this without touching `self.child` again.
+        let child = unsafe { std::mem::ManuallyDrop::take(&mut self.child) };
+        let mut heir = Waiter::new(child, self.claim);
+        // Spent before the spawn: a shutdown that drops the task unpolled
+        // reaches `Drop` again, which must leak rather than re-hand.
+        heir.handed_off = true;
+        #[cfg(test)]
+        let deny = self.deny_drop_kill;
+        #[cfg(test)]
+        {
+            heir.deny_drop_kill = deny;
+        }
+        let kill = move |c: OwnedPid| {
+            #[cfg(test)]
+            if deny {
+                return false;
+            }
+            kill_group(c)
+        };
+        rt.spawn(heir.linger(
+            LINGER_PACE,
+            |c: &mut tokio::process::Child| c.try_wait(),
+            kill,
+        ));
+        true
+    }
 }
 
 impl Drop for Waiter {
     fn drop(&mut self) {
         // A child dropped before its exit was handled (abort, shutdown, a
-        // task never polled, a lingering waiter) is only killed by
+        // task never polled, a lingering waiter) is only killed by tokio's
         // `kill_on_drop`, and that reaches the leader alone. Once the claim
         // is gone `ShellState`'s backstop can no longer reach the group
         // either, so kill it here, while the claim is still live. `id()` is
         // `None` once tokio reaped the child, and a reaped number is never
         // signalled.
         #[cfg(unix)]
-        if !self.released && self.child.id().is_some() && !self.kill_on_drop() {
-            // Denied: the group may live on. Keep the claim, and leak the
-            // `Child` so nothing reaps it and frees the number under a claim
-            // that still says "ours" (#3007).
-            tracing::warn!(
-                pid = self.claim.pid(),
-                "shell: dropped waiter's group could not be killed; keeping the claim and leaving the child unreaped"
-            );
-            // The hook means "the child drops now"; it does not.
+        if !self.released && self.child.id().is_some() && !self.kill_group_on_drop() {
+            // Denied: the group may live on, so the claim stays. Nobody reads
+            // the pipes any more; close them so the child sees EOF / EPIPE
+            // and is not held open by us.
+            drop(self.child.stdin.take());
+            drop(self.child.stdout.take());
+            drop(self.child.stderr.take());
+            // The hook means "the child drops now"; on both paths it does not.
             #[cfg(test)]
             std::mem::forget(std::mem::take(&mut self._before_child_drop));
+            if self.hand_off_to_linger() {
+                return;
+            }
+            // No runtime to reap it: leak the `Child` so nothing frees the
+            // number under a claim that still says "ours" (#3007).
+            tracing::warn!(
+                pid = self.claim.pid(),
+                "shell: dropped waiter's group could not be killed and no runtime can reap it; keeping the claim and leaving the child unreaped"
+            );
             return;
         }
         // Before the `Child` drops: tokio may kill and reap it then.
@@ -591,7 +665,7 @@ where
     for attempt in 1..=backoff.attempts {
         match observe(pid).await {
             Ok(()) => return Observed::Exited,
-            Err(e) if e.raw_os_error() == Some(libc::ECHILD) => return Observed::NotOurs,
+            Err(e) if is_echild(&e) => return Observed::NotOurs,
             Err(e) => {
                 tracing::debug!(pid, attempt, error = %e, "shell: could not observe exit without reaping");
                 if attempt < backoff.attempts {
