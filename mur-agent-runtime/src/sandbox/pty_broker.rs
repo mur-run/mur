@@ -65,6 +65,8 @@ pub fn exit_if_broker(argv: &[String]) {
 }
 
 fn serve_from_argv(argv: &[String]) -> io::Result<()> {
+    // Before the seal: it opens files that the seal denies opening.
+    let allocator = allocator();
     // The parent reads our stdout until the handshake, so a failure before it
     // goes there: that is how the reason reaches the agent's log.
     let sock = prepare(argv).inspect_err(|e| println!("{e}"))?;
@@ -73,7 +75,7 @@ fn serve_from_argv(argv: &[String]) -> io::Result<()> {
     // sees EOF instead of waiting on us.
     // SAFETY: closing our own stdout once it is no longer used.
     unsafe { libc::close(libc::STDOUT_FILENO) };
-    mur_pty::Broker::new(sock, allocator()).run()
+    mur_pty::Broker::new(sock, allocator).run()
 }
 
 /// Everything before the handshake: take the socket named by `argv`, confine.

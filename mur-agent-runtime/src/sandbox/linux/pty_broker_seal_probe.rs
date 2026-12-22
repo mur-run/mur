@@ -20,20 +20,26 @@ const EXIT_READ_OUTSIDE: i32 = 64;
 const EXIT_CONNECTED: i32 = 65;
 /// Unsealed, this host cannot open `/dev/ptmx` at all: nothing to prove.
 const EXIT_INCONCLUSIVE: i32 = 66;
+const EXIT_NO_SPARE_COUNT: i32 = 67;
 
 fn child() -> ! {
     let scratch = std::path::PathBuf::from(std::env::var_os(SCRATCH_ENV).unwrap());
-    if mur_pty::DevPtmx::default().open_pair().is_err() {
+    let mut opened_before_seal = mur_pty::DevPtmx::default();
+    if opened_before_seal.open_pair().is_err() {
         std::process::exit(EXIT_INCONCLUSIVE);
     }
+    let counted = opened_before_seal.spare_ptys().is_some();
     if let Err(e) = confine_pty_broker() {
         eprintln!("probe: confine failed: {e:#}");
         std::process::exit(EXIT_SETUP_FAILED);
     }
     // What the broker exists to do still works.
-    if let Err(e) = mur_pty::DevPtmx::default().open_pair() {
+    if let Err(e) = opened_before_seal.open_pair() {
         eprintln!("probe: sealed ptmx open failed: {e}");
         std::process::exit(EXIT_NO_PTMX);
+    }
+    if counted && opened_before_seal.spare_ptys().is_none() {
+        std::process::exit(EXIT_NO_SPARE_COUNT);
     }
     if std::fs::write(scratch.join("escaped"), b"x").is_ok() {
         std::process::exit(EXIT_WROTE_OUTSIDE);
@@ -97,6 +103,11 @@ fn sealed_broker_reaches_ptys_and_nothing_else() {
     );
     assert_ne!(code, Some(EXIT_SETUP_FAILED), "broker seal failed to apply");
     assert_ne!(code, Some(EXIT_NO_PTMX), "broker seal blocked /dev/ptmx");
+    assert_ne!(
+        code,
+        Some(EXIT_NO_SPARE_COUNT),
+        "broker seal blocked the PTY counters opened before it"
+    );
     assert_ne!(
         code,
         Some(EXIT_WROTE_OUTSIDE),
