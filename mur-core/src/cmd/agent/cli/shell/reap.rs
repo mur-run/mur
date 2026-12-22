@@ -292,7 +292,10 @@ impl Drop for Waiter {
         // reaches the leader alone. Once the claim is gone `ShellState`'s
         // backstop can no longer reach the group either, so kill it here,
         // while the claim is still live. `id()` is `None` once tokio reaped
-        // the child, and a reaped number is never signalled.
+        // the child, and a reaped number is never signalled. `id()` being
+        // `Some` proves the number is still ours only because the `Waiter`
+        // is the child's sole reaper (see the module docs); a reap behind
+        // its back surfaces as `ECHILD`, which releases before this runs.
         #[cfg(unix)]
         if !self.released && self.child.id().is_some() {
             #[cfg(test)]

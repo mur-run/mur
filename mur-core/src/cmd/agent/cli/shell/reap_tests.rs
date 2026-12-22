@@ -614,3 +614,56 @@ async fn a_reaped_but_unreleased_waiter_signals_nothing_on_drop() {
         signals.lock().unwrap()
     );
 }
+
+/// `ECHILD` from the observer releases the claim before the reap is awaited,
+/// so a waiter cancelled inside that reap must not signal on drop: the
+/// number is no longer proven ours. The child sleeps, so the reap is still
+/// pending when the timeout drops the future.
+#[tokio::test]
+async fn an_echild_waiter_signals_nothing_on_drop() {
+    let mut waiter = spawn("sleep 30", None).await.expect("spawn");
+    let claim = waiter.claim();
+    let signals = waiter.observe_drop_signals();
+    let mut released_first = None;
+    let gone = |_: u32| async { Err::<(), _>(std::io::Error::from_raw_os_error(libc::ECHILD)) };
+    let cancelled = tokio::time::timeout(
+        Duration::from_millis(200),
+        waiter.wait_with(gone, FAST, |_| {
+            released_first = Some(!owned::owns(claim));
+        }),
+    )
+    .await;
+    assert!(cancelled.is_err(), "the reap of a sleeping child finished");
+    assert_eq!(
+        released_first,
+        Some(true),
+        "ECHILD did not release before the reap"
+    );
+    assert!(
+        signals.lock().unwrap().is_empty(),
+        "an ECHILD waiter signalled on drop: {:?}",
+        signals.lock().unwrap()
+    );
+}
+
+/// The same for `ECHILD` on the unconfirmed path: the claim leaves the table
+/// with the failed reap, so dropping the waiter afterwards signals nothing.
+#[tokio::test]
+async fn an_unconfirmed_echild_signals_nothing_on_drop() {
+    let mut waiter = spawn("sleep 30", None).await.expect("spawn");
+    let claim = waiter.claim();
+    let signals = waiter.observe_drop_signals();
+    let gone = |_: &mut tokio::process::Child| Err(std::io::Error::from_raw_os_error(libc::ECHILD));
+    let err = tokio::time::timeout(LIMIT, waiter.reap_unconfirmed(FAST, gone))
+        .await
+        .expect("ECHILD ends the wait")
+        .expect_err("ECHILD is not a status");
+    assert!(is_echild(&err), "unexpected error: {err}");
+    assert!(!owned::owns(claim), "ECHILD kept the claim");
+    drop(waiter);
+    assert!(
+        signals.lock().unwrap().is_empty(),
+        "an ECHILD waiter signalled on drop: {:?}",
+        signals.lock().unwrap()
+    );
+}
