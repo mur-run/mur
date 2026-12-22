@@ -91,9 +91,6 @@ pub fn missing_authoring_grants(
         .collect()
 }
 
-/// Build a doctor row for a single agent from its parsed lock file.
-///
-/// Pure function — no I/O — so it is cheap to unit-test.
 /// Doctor row for `processes.pty` (spec 2026-12-06 D5). Linux names the
 /// grant inert until the PTY broker ships, so "on" is never misread there.
 pub fn pty_line(granted: bool) -> Option<&'static str> {
@@ -104,6 +101,9 @@ pub fn pty_line(granted: bool) -> Option<&'static str> {
     }
 }
 
+/// Build a doctor row for a single agent from its parsed lock file.
+///
+/// Pure function — no I/O — so it is cheap to unit-test.
 pub fn build_row(name: &str, lock: &LockFile, disk_sha: &str, profile_drift: bool) -> AgentRow {
     let lock_sha = if lock.build_sha.is_empty() {
         "unknown".to_string()
@@ -279,6 +279,7 @@ pub fn cmd_doctor(json: bool, fix: bool) -> Result<()> {
                             "path": p.display().to_string(),
                         }))
                         .collect::<Vec<_>>(),
+                    "pty": pty(&r.name).is_some(),
                 })
             })
             .collect();
