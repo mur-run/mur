@@ -297,6 +297,10 @@ fn every_end_has_its_own_tail_and_routing() {
     );
     assert_eq!(ShellEnd::Cancelled.card_tail().unwrap(), "[cancelled]");
     assert_eq!(
+        ShellEnd::Unconfirmed.card_tail().unwrap(),
+        "[exit status unknown — process group killed]"
+    );
+    assert_eq!(
         ShellEnd::SpawnFailed("nope".into()).card_tail().unwrap(),
         "[failed to run: nope]"
     );
@@ -304,6 +308,7 @@ fn every_end_has_its_own_tail_and_routing() {
         ShellEnd::Exited(0),
         ShellEnd::Exited(1),
         ShellEnd::Signaled(Some(9)),
+        ShellEnd::Unconfirmed,
         ShellEnd::SpawnFailed("nope".into()),
     ] {
         assert!(e.reaches_agent(), "{e:?}");

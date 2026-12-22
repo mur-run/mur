@@ -23,14 +23,17 @@ const FAST: Backoff = Backoff {
         initial: Duration::from_millis(1),
         max: Duration::from_millis(4),
     },
+    stall: Stall {
+        limit: 3,
+        background: Pace {
+            initial: Duration::from_millis(1),
+            max: Duration::from_millis(4),
+        },
+    },
 };
 
 /// Far above any real pid, so these never collide with a live claim.
 const N: u32 = 4_300_101;
-
-fn is_echild(e: &std::io::Error) -> bool {
-    e.raw_os_error() == Some(libc::ECHILD)
-}
 
 /// A `Waiter` whose child drop records whether the claim was still held.
 fn probed(waiter: &mut Waiter, claim: owned::OwnedPid) -> Arc<Mutex<Option<bool>>> {
@@ -211,10 +214,13 @@ async fn the_fallback_reaps_a_zombie_and_drops_the_claim() {
         .await
         .expect("exits")
         .expect("observe");
-    let status = tokio::time::timeout(LIMIT, waiter.reap_unconfirmed(FAST.pace))
+    let mut try_wait = try_wait_child;
+    let reaped = tokio::time::timeout(LIMIT, waiter.reap_loop(FAST.pace, None, &mut try_wait))
         .await
-        .expect("reaped")
-        .expect("status");
+        .expect("reaped");
+    let Settled::Done(Ok(status)) = reaped else {
+        panic!("the fallback did not reap a zombie");
+    };
     assert_eq!(status.code(), Some(7));
     assert!(!owned::owns(claim));
     assert!(waiter.released, "the waiter forgot the claim was settled");
@@ -448,7 +454,7 @@ async fn a_dropped_waiter_kills_the_whole_group() {
         .await
         .expect("spawn");
     let claim = waiter.claim();
-    let signals = waiter.observe_drop_signals();
+    let signals = waiter.observe_group_signals();
     let mut lines = BufReader::new(waiter.take_stdout().expect("piped")).lines();
     let grandchild: i32 = tokio::time::timeout(LIMIT, lines.next_line())
         .await
@@ -504,7 +510,7 @@ async fn a_dropped_waiter_kills_the_whole_group() {
 async fn a_finished_waiter_signals_nothing_on_drop() {
     let mut waiter = spawn("exit 0", None).await.expect("spawn");
     let claim = waiter.claim();
-    let signals = waiter.observe_drop_signals();
+    let signals = waiter.observe_group_signals();
     let status = tokio::time::timeout(LIMIT, waiter.wait())
         .await
         .expect("exits")
@@ -527,7 +533,7 @@ async fn a_released_waiter_signals_nothing_on_drop() {
     // outlive the test, and the direct child is the only process to clean up.
     let mut waiter = spawn("exec sleep 30", None).await.expect("spawn");
     let claim = waiter.claim();
-    let signals = waiter.observe_drop_signals();
+    let signals = waiter.observe_group_signals();
     waiter.release();
     assert!(!owned::owns(claim));
     // Kill through the Child handle (not by pid, not through the drop path):
@@ -550,7 +556,7 @@ async fn a_released_waiter_signals_nothing_on_drop() {
 async fn a_reaped_but_unreleased_waiter_signals_nothing_on_drop() {
     let mut waiter = spawn("exit 0", None).await.expect("spawn");
     let claim = waiter.claim();
-    let signals = waiter.observe_drop_signals();
+    let signals = waiter.observe_group_signals();
     let status = tokio::time::timeout(LIMIT, waiter.child_mut().wait())
         .await
         .expect("exits")
@@ -566,6 +572,109 @@ async fn a_reaped_but_unreleased_waiter_signals_nothing_on_drop() {
     assert!(
         signals.lock().unwrap().is_empty(),
         "a reaped waiter signalled on drop: {:?}",
+        signals.lock().unwrap()
+    );
+}
+
+/// A `try_wait` that fails with `EIO` while `failing` is set, and otherwise
+/// asks the real child, sending on `reaped` once that confirms an exit.
+fn failing_try_wait(
+    failing: Arc<std::sync::atomic::AtomicBool>,
+    reaped: std::sync::mpsc::Sender<()>,
+) -> impl FnMut(&mut tokio::process::Child) -> std::io::Result<Option<ExitStatus>> + Send + 'static
+{
+    move |child| {
+        if failing.load(Ordering::SeqCst) {
+            return Err(std::io::Error::from_raw_os_error(libc::EIO));
+        }
+        let r = child.try_wait();
+        if matches!(r, Ok(Some(_))) {
+            let _ = reaped.send(());
+        }
+        r
+    }
+}
+
+/// #3007: a `try_wait` that never stops failing no longer hangs the job.
+/// The wait ends `Unconfirmed`, the group was killed *before* that and while
+/// the claim held it, the claim is still held when the wait returns, and it
+/// goes only once the background reap is confirmed.
+#[tokio::test]
+async fn a_stalled_reap_kills_under_the_claim_and_ends_the_job() {
+    let mut waiter = spawn("exec sleep 30", None).await.expect("spawn");
+    let claim = waiter.claim();
+    let pid = claim.pid();
+    let signals = waiter.observe_group_signals();
+    let failing = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let (reaped_tx, reaped_rx) = std::sync::mpsc::channel();
+    let try_wait = failing_try_wait(Arc::clone(&failing), reaped_tx);
+
+    let err = tokio::time::timeout(
+        LIMIT,
+        waiter.reap_unconfirmed(FAST.pace, FAST.stall, try_wait),
+    )
+    .await
+    .expect("a stalled reap must not hang the job")
+    .expect_err("no status was confirmed");
+    assert!(is_unconfirmed(&err), "wrong error: {err}");
+    assert!(owned::owns(claim), "claim released before any reap");
+    assert_eq!(
+        *signals.lock().unwrap(),
+        [SIGKILL_NUM],
+        "the group was not killed before the job ended"
+    );
+    // The kill landed: the child is now an unreaped zombie, still holding
+    // its number, so the claim it is under cannot name a stranger.
+    tokio::time::timeout(LIMIT, exited_unreaped(pid))
+        .await
+        .expect("the kill reached the child")
+        .expect("observe");
+    assert!(owned::owns(claim), "claim released while try_wait fails");
+
+    failing.store(false, Ordering::SeqCst);
+    tokio::task::spawn_blocking(move || reaped_rx.recv_timeout(LIMIT))
+        .await
+        .expect("join")
+        .expect("the background reap never confirmed");
+    // `owns` takes the lock the confirmed reap still holds while it removes
+    // the claim, so this sees the removal, not a moment before it.
+    assert!(!owned::owns(claim), "claim outlived the confirmed reap");
+    assert!(has_exited(pid).is_err(), "child was not actually reaped");
+}
+
+/// Only failures in a row are a stall: a confirmed "still running" between
+/// them resets the count, so an intermittent error never kills the group.
+#[tokio::test]
+async fn intermittent_try_wait_errors_are_not_a_stall() {
+    let mut waiter = spawn("exit 4", None).await.expect("spawn");
+    let claim = waiter.claim();
+    let signals = waiter.observe_group_signals();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&calls);
+    // Two errors, one "still running", four times over: never `limit` (3)
+    // errors in a row. Then the real answer.
+    let rounds = 4 * FAST.stall.limit;
+    let flaky = move |child: &mut tokio::process::Child| {
+        let n = seen.fetch_add(1, Ordering::SeqCst);
+        if n >= rounds {
+            return child.try_wait();
+        }
+        if n % FAST.stall.limit == FAST.stall.limit - 1 {
+            Ok(None)
+        } else {
+            Err(std::io::Error::from_raw_os_error(libc::EIO))
+        }
+    };
+    let status = tokio::time::timeout(LIMIT, waiter.reap_unconfirmed(FAST.pace, FAST.stall, flaky))
+        .await
+        .expect("reaped")
+        .expect("a real status");
+    assert_eq!(status.code(), Some(4));
+    assert!(calls.load(Ordering::SeqCst) > rounds);
+    assert!(!owned::owns(claim));
+    assert!(
+        signals.lock().unwrap().is_empty(),
+        "an intermittent error killed the group: {:?}",
         signals.lock().unwrap()
     );
 }

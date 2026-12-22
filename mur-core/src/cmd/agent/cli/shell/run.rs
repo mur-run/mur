@@ -84,6 +84,10 @@ pub enum ShellEnd {
     Signaled(Option<i32>),
     /// The user stopped it — Ctrl-C, quit, `/clear`, or a channel switch.
     Cancelled,
+    /// Its exit could never be confirmed, so its process group was killed
+    /// and the reap goes on in the background (#3007). How it ended is not
+    /// known, and the card does not pretend otherwise.
+    Unconfirmed,
     /// The shell could not be started at all.
     SpawnFailed(String),
 }
@@ -98,6 +102,9 @@ impl ShellEnd {
             ShellEnd::Signaled(Some(n)) => Some(format!("[killed by signal {n}]")),
             ShellEnd::Signaled(None) => Some("[killed by a signal]".to_string()),
             ShellEnd::Cancelled => Some("[cancelled]".to_string()),
+            ShellEnd::Unconfirmed => {
+                Some("[exit status unknown — process group killed]".to_string())
+            }
             ShellEnd::SpawnFailed(e) => Some(format!("[failed to run: {e}]")),
         }
     }
@@ -545,7 +552,9 @@ pub async fn run(
         // released while the unreaped zombie still holds the number, then the
         // child is reaped (#2877); if the exit cannot be observed, the reap
         // and the release happen together under the ownership lock instead
-        // (`reap::Waiter::reap_unconfirmed`). Windows reaps, then releases.
+        // (`reap::Waiter::reap_unconfirmed`); if even that keeps failing, the
+        // group is killed under the claim and this ends `Unconfirmed` (#3007).
+        // Windows reaps, then releases.
         let status = waiter.wait().await;
         let _ = done_tx.send(status);
     });
@@ -568,6 +577,7 @@ pub async fn run(
             r = &mut done_rx => {
                 end = Some(match r {
                     Ok(Ok(status)) => end_of(status),
+                    Ok(Err(e)) if super::reap::is_unconfirmed(&e) => ShellEnd::Unconfirmed,
                     _ => ShellEnd::Signaled(None),
                 });
                 break;

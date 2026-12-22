@@ -31,6 +31,17 @@
 //!     lock is never held across an `.await`. A `try_wait` error other than
 //!     `ECHILD` leaves the claim in place and is retried, because the child's
 //!     state is unconfirmed. There is no other reap path in this module.
+//!   - if `try_wait` itself keeps failing (#3007, [`Stall`]), the job must
+//!     not hang, yet the claim still may not go. So the whole group is
+//!     `SIGKILL`ed *while the claim guards it*, the wait returns an
+//!     [`Unconfirmed`] error (the job ends, its card says the status is
+//!     unknown), and the `Waiter` — claim and `Child` together — moves into
+//!     a background task that keeps retrying the same locked reap. The claim
+//!     still leaves only with a confirmed reap or `ECHILD`; if that task is
+//!     dropped (runtime shutdown), `Drop` below applies, after a kill that
+//!     was already sent under the claim. The kill is `SIGKILL`, not
+//!     `SIGTERM`: a child that cannot be observed cannot be given a grace
+//!     period either, and a zombie ignores both.
 //! - **A dropped `Waiter`** (abort, runtime shutdown, a task dropped before
 //!   its first poll) first `SIGKILL`s the child's whole group while the
 //!   claim still guards it (`kill_on_drop` reaches only the leader, and no
@@ -62,6 +73,40 @@ use std::time::Duration;
 
 use super::owned::{self, OwnedPid};
 
+/// The wait ended without a confirmed exit status: `try_wait` kept failing,
+/// so the group was `SIGKILL`ed under the claim and the reap goes on in the
+/// background (#3007). Carried inside an `io::Error`; see [`is_unconfirmed`].
+#[derive(Debug)]
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(super) struct Unconfirmed;
+
+impl std::fmt::Display for Unconfirmed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "exit status unconfirmed; process group killed, reap continues in the background",
+        )
+    }
+}
+
+impl std::error::Error for Unconfirmed {}
+
+/// Whether `e` is the [`Unconfirmed`] ending rather than a real wait error.
+pub(super) fn is_unconfirmed(e: &std::io::Error) -> bool {
+    e.get_ref().is_some_and(|inner| inner.is::<Unconfirmed>())
+}
+
+/// `ECHILD`: the child is not ours any more (already reaped elsewhere).
+#[cfg(unix)]
+fn is_echild(e: &std::io::Error) -> bool {
+    e.raw_os_error() == Some(libc::ECHILD)
+}
+
+/// The production `try_wait`; tests inject a failing one.
+#[cfg(unix)]
+fn try_wait_child(child: &mut tokio::process::Child) -> std::io::Result<Option<ExitStatus>> {
+    child.try_wait()
+}
+
 /// A spawned child together with the claim on its pid.
 ///
 /// Built by [`super::spawn`] / [`super::spawn_argv`] and consumed by
@@ -74,11 +119,12 @@ pub struct Waiter {
     /// Test seam: runs after the release, immediately before `child` drops.
     #[cfg(all(test, unix))]
     _before_child_drop: DropHook,
-    /// Test seam: every group signal `Drop` attempts, per waiter (a global
-    /// counter would race other tests). Recorded before `signal_group`'s own
-    /// ownership check, so an unconditional signal is still seen.
+    /// Test seam: every group kill this waiter attempts (from `Drop` or a
+    /// stalled reap), per waiter (a global counter would race other tests).
+    /// Recorded before `signal_group`'s own ownership check, so an
+    /// unconditional signal is still seen.
     #[cfg(all(test, unix))]
-    drop_signals: Option<std::sync::Arc<std::sync::Mutex<Vec<i32>>>>,
+    group_signals: Option<std::sync::Arc<std::sync::Mutex<Vec<i32>>>>,
     // Last on purpose: fields drop in declaration order, after `Drop::drop`.
     child: tokio::process::Child,
 }
@@ -107,7 +153,7 @@ impl Waiter {
             #[cfg(all(test, unix))]
             _before_child_drop: DropHook::default(),
             #[cfg(all(test, unix))]
-            drop_signals: None,
+            group_signals: None,
             child,
         }
     }
@@ -141,12 +187,23 @@ impl Waiter {
         self._before_child_drop = DropHook(Some(Box::new(f)));
     }
 
-    /// Record every group signal `Drop` attempts for this waiter.
+    /// Record every group kill this waiter attempts.
     #[cfg(all(test, unix))]
-    pub(super) fn observe_drop_signals(&mut self) -> std::sync::Arc<std::sync::Mutex<Vec<i32>>> {
+    pub(super) fn observe_group_signals(&mut self) -> std::sync::Arc<std::sync::Mutex<Vec<i32>>> {
         let seen = std::sync::Arc::default();
-        self.drop_signals = Some(std::sync::Arc::clone(&seen));
+        self.group_signals = Some(std::sync::Arc::clone(&seen));
         seen
+    }
+
+    /// `SIGKILL` the child's whole group. `signal_group` sends it only while
+    /// the claim is live, so call this before the claim is given up.
+    #[cfg(unix)]
+    fn kill_group(&self) {
+        #[cfg(test)]
+        if let Some(Ok(mut seen)) = self.group_signals.as_ref().map(|s| s.lock()) {
+            seen.push(super::run::SIGKILL_NUM);
+        }
+        super::run::signal_group(self.claim, super::run::SIGKILL_NUM);
     }
 
     /// Give up the claim, once.
@@ -199,7 +256,10 @@ impl Waiter {
                 before_reap(self.claim.pid());
                 self.child.wait().await
             }
-            Observed::Unknown => self.reap_unconfirmed(backoff.pace).await,
+            Observed::Unknown => {
+                self.reap_unconfirmed(backoff.pace, backoff.stall, try_wait_child)
+                    .await
+            }
         }
     }
 
@@ -207,56 +267,98 @@ impl Waiter {
     /// reap is confirmed. The reap and the removal of the claim happen in one
     /// critical section; the pause between attempts happens outside it.
     ///
-    /// A `try_wait` error other than `ECHILD` keeps the claim and is retried
-    /// at the capped pace with no end. If it persists this never returns, so
-    /// the claim stays in the table and no `ShellDone` is ever sent for the
-    /// job. That is the safe side (the child may be alive and must stay
-    /// killable); it is why the stall is logged at `warn`, once, when the
-    /// pause reaches its cap, rather than only at `debug`.
+    /// A `try_wait` error other than `ECHILD` keeps the claim. Once
+    /// `stall.limit` of them come in a row (#3007), the group is `SIGKILL`ed
+    /// while the claim still guards it, this returns [`Unconfirmed`] so the
+    /// job can end, and `self` moves into a background task that goes on
+    /// reaping at `stall.background` until a reap is confirmed or `ECHILD`.
+    /// No path here releases the claim any other way.
     #[cfg(unix)]
-    async fn reap_unconfirmed(&mut self, pace: Pace) -> std::io::Result<ExitStatus> {
+    async fn reap_unconfirmed<T>(
+        mut self,
+        pace: Pace,
+        stall: Stall,
+        mut try_wait: T,
+    ) -> std::io::Result<ExitStatus>
+    where
+        T: FnMut(&mut tokio::process::Child) -> std::io::Result<Option<ExitStatus>>
+            + Send
+            + 'static,
+    {
         tracing::warn!(
             pid = self.claim.pid(),
             "shell: exit could not be observed; reaping under the ownership lock"
         );
+        if let Settled::Done(result) = self.reap_loop(pace, Some(stall.limit), &mut try_wait).await
+        {
+            return result;
+        }
+        let pid = self.claim.pid();
+        tracing::warn!(
+            pid,
+            failures = stall.limit,
+            "shell: try_wait keeps failing; killing the process group under its claim \
+             and reaping in the background"
+        );
+        // Under the claim: the group is still ours, so the kill lands on it.
+        self.kill_group();
+        tokio::spawn(async move {
+            if let Settled::Done(result) =
+                self.reap_loop(stall.background, None, &mut try_wait).await
+            {
+                tracing::info!(pid, ok = result.is_ok(), "shell: background reap settled");
+            }
+        });
+        Err(std::io::Error::other(Unconfirmed))
+    }
+
+    /// Retry the locked reap until it settles, or until `limit` failures in a
+    /// row (`None`: no limit). `Ok(None)` is a confirmed "still running" and
+    /// resets the count; only consecutive errors are a stall.
+    #[cfg(unix)]
+    async fn reap_loop<T>(&mut self, pace: Pace, limit: Option<usize>, try_wait: &mut T) -> Settled
+    where
+        T: FnMut(&mut tokio::process::Child) -> std::io::Result<Option<ExitStatus>>,
+    {
         let claim = self.claim;
         let mut pause = pace.initial;
-        let mut stall_reported = false;
+        let mut failures = 0usize;
         loop {
-            let reaped = owned::reap_and_release(
-                claim,
-                || self.child.try_wait(),
-                |e| e.raw_os_error() == Some(libc::ECHILD),
-            );
+            let child = &mut self.child;
+            let reaped = owned::reap_and_release(claim, || try_wait(child), is_echild);
             match reaped {
                 // Either way the claim left the table inside the lock.
                 Ok(Some(status)) => {
                     self.released = true;
-                    return Ok(status);
+                    return Settled::Done(Ok(status));
                 }
-                Err(e) if e.raw_os_error() == Some(libc::ECHILD) => {
+                Err(e) if is_echild(&e) => {
                     self.released = true;
-                    return Err(e);
+                    return Settled::Done(Err(e));
                 }
-                Ok(None) => {}
+                Ok(None) => failures = 0,
                 // Unconfirmed: the child may be alive, so the claim stays.
-                Err(e) if pause >= pace.max && !stall_reported => {
-                    stall_reported = true;
-                    tracing::warn!(
-                        pid = claim.pid(),
-                        error = %e,
-                        retry = ?pace.max,
-                        "shell: try_wait keeps failing; holding the claim and retrying"
-                    );
-                }
                 Err(e) => {
-                    tracing::debug!(pid = claim.pid(), error = %e, "shell: try_wait failed; retrying");
+                    failures += 1;
+                    tracing::debug!(pid = claim.pid(), error = %e, failures, "shell: try_wait failed; retrying");
+                    if limit.is_some_and(|l| failures >= l) {
+                        return Settled::Stalled;
+                    }
                 }
             }
             tokio::time::sleep(pause).await;
             pause = pace.grow(pause);
         }
     }
+}
+
+/// How a [`Waiter::reap_loop`] ended.
+#[cfg(unix)]
+enum Settled {
+    /// Reaped (`Ok`) or `ECHILD` (`Err`); the claim is gone either way.
+    Done(std::io::Result<ExitStatus>),
+    /// The failure limit was hit; the claim is still held.
+    Stalled,
 }
 
 impl Drop for Waiter {
@@ -269,11 +371,7 @@ impl Drop for Waiter {
         // the child, and a reaped number is never signalled.
         #[cfg(unix)]
         if !self.released && self.child.id().is_some() {
-            #[cfg(test)]
-            if let Some(Ok(mut seen)) = self.drop_signals.as_ref().map(|s| s.lock()) {
-                seen.push(super::run::SIGKILL_NUM);
-            }
-            super::run::signal_group(self.claim, super::run::SIGKILL_NUM);
+            self.kill_group();
         }
         // Before the `Child` field drops: tokio may kill and reap it then.
         self.release();
@@ -306,6 +404,20 @@ struct Backoff {
     attempts: usize,
     /// Pauses between attempts, and later between `try_wait` retries.
     pace: Pace,
+    /// When the `try_wait` fallback gives up waiting in the foreground.
+    stall: Stall,
+}
+
+/// When a failing `try_wait` stops holding up the job (#3007).
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy)]
+struct Stall {
+    /// `try_wait` errors in a row before the group is killed and the reap
+    /// moves to the background.
+    limit: usize,
+    /// The background reap's pace. Slow on purpose: the error may never
+    /// clear, and each retry takes the ownership lock.
+    background: Pace,
 }
 
 /// Eight attempts, so seven pauses: 20, 40, 80, 160, 320, 500, 500 ms
@@ -316,6 +428,15 @@ const OBSERVE_BACKOFF: Backoff = Backoff {
     pace: Pace {
         initial: Duration::from_millis(20),
         max: Duration::from_millis(500),
+    },
+    // Then eight `try_wait` failures in a row, on the same pace from the
+    // start (another 1.62 s), before the kill and the background reap.
+    stall: Stall {
+        limit: 8,
+        background: Pace {
+            initial: Duration::from_millis(500),
+            max: Duration::from_secs(5),
+        },
     },
 };
 
