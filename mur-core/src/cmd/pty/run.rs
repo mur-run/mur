@@ -15,11 +15,21 @@ use std::time::{Duration, Instant};
 
 /// Exit code when the program outlived `--timeout`, as `timeout(1)` uses.
 pub const TIMEOUT_EXIT: i32 = 124;
-/// How long to keep reading after the program exits: a grandchild that
-/// still holds the slave would otherwise keep the transcript open forever.
+/// How long to keep reading after the program exits, measured from the exit:
+/// a descendant that still holds the slave (and keeps writing) would
+/// otherwise keep the transcript open forever.
 pub const DRAIN_AFTER_EXIT: Duration = Duration::from_millis(500);
-/// How often the parent checks whether the program has exited.
+/// How often the parent checks whether the program has exited or is past
+/// its deadline, however much output is flowing.
 const POLL: Duration = Duration::from_millis(20);
+/// Chunks the reader may queue ahead of `out`. When full, the reader stops
+/// reading, the PTY's kernel buffer fills, and the program blocks on write:
+/// memory stays bounded at this many [`CHUNK`]s.
+const QUEUED_CHUNKS: usize = 16;
+/// Bytes per read from the master.
+const CHUNK: usize = 4096;
+/// Most bytes copied to `out` between two exit/deadline checks.
+const TICK_BYTES: usize = QUEUED_CHUNKS * CHUNK;
 /// Shell convention for a signal death: 128 + signal number.
 const SIGNAL_EXIT_BASE: i32 = 128;
 
@@ -42,22 +52,26 @@ pub fn run(
         writer(&master, input.to_vec())?;
     }
 
-    let started = Instant::now();
+    let deadline = Instant::now() + timeout;
     let status = loop {
-        drain(&chunks, out, Duration::ZERO)?;
+        let tick = (Instant::now() + POLL).min(deadline);
+        if copy(&chunks, out, tick, TICK_BYTES)? == Reader::Gone {
+            // Nothing left to wait on; don't spin until the exit shows up.
+            std::thread::sleep(tick.saturating_duration_since(Instant::now()));
+        }
         if let Some(status) = child.try_wait()? {
             break Some(status);
         }
-        if started.elapsed() >= timeout {
+        if Instant::now() >= deadline {
             // The child leads its own session, so its pid is the group id.
             // SAFETY: plain signal to a group we created.
             unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
             let _ = child.wait();
             break None;
         }
-        std::thread::sleep(POLL);
     };
-    drain(&chunks, out, DRAIN_AFTER_EXIT)?;
+    // Absolute: a chunk arriving does not extend it.
+    copy(&chunks, out, Instant::now() + DRAIN_AFTER_EXIT, usize::MAX)?;
     out.flush()?;
     Ok(match status {
         None => {
@@ -102,11 +116,14 @@ fn spawn_on(slave: &OwnedFd, program: &str, args: &[String]) -> Result<std::proc
 }
 
 /// Copy everything the program prints into a channel until hangup.
+/// The channel is bounded ([`QUEUED_CHUNKS`]), so a slow `out` throttles
+/// the program instead of growing the queue. Once the receiver is dropped
+/// the next send fails and the thread ends.
 fn reader(master: &OwnedFd) -> Result<mpsc::Receiver<Vec<u8>>> {
     let mut file = std::fs::File::from(master.try_clone()?);
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = mpsc::sync_channel(QUEUED_CHUNKS);
     std::thread::spawn(move || {
-        let mut buf = [0u8; 4096];
+        let mut buf = [0u8; CHUNK];
         // Linux reports a closed slave as EIO, macOS as 0 bytes or EIO.
         while let Ok(n) = file.read(&mut buf) {
             if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
@@ -128,20 +145,48 @@ fn writer(master: &OwnedFd, input: Vec<u8>) -> Result<()> {
     Ok(())
 }
 
-/// Move what has arrived to `out`; with a non-zero `wait`, keep going until
-/// the reader hangs up or `wait` passes with nothing new.
-fn drain(rx: &mpsc::Receiver<Vec<u8>>, out: &mut dyn Write, wait: Duration) -> Result<()> {
-    loop {
-        let next = if wait.is_zero() {
-            rx.try_recv().ok()
+#[derive(Debug, PartialEq, Eq)]
+enum Reader {
+    /// May still send.
+    Open,
+    /// Hung up: the slave is closed everywhere, or the read failed.
+    Gone,
+}
+
+/// Copy chunks to `out` until `until` passes, `budget` bytes have been
+/// copied, or the reader hangs up — whichever is first. Both bounds are
+/// absolute, so neither a steady stream nor a slow `out` can hold the
+/// caller past `until` by more than one chunk's write.
+fn copy(
+    rx: &mpsc::Receiver<Vec<u8>>,
+    out: &mut dyn Write,
+    until: Instant,
+    budget: usize,
+) -> Result<Reader> {
+    let mut copied = 0usize;
+    while copied < budget {
+        let left = until.saturating_duration_since(Instant::now());
+        let next = if left.is_zero() {
+            rx.try_recv()
+                .map_err(|e| matches!(e, mpsc::TryRecvError::Disconnected))
         } else {
-            rx.recv_timeout(wait).ok()
+            rx.recv_timeout(left)
+                .map_err(|e| matches!(e, mpsc::RecvTimeoutError::Disconnected))
         };
         match next {
-            Some(chunk) => out.write_all(&chunk)?,
-            None => return Ok(()),
+            Ok(chunk) => {
+                out.write_all(&chunk)?;
+                copied += chunk.len();
+            }
+            Err(true) => return Ok(Reader::Gone),
+            Err(false) => return Ok(Reader::Open),
+        }
+        if left.is_zero() {
+            // Past `until`: take only what was already queued, one chunk.
+            return Ok(Reader::Open);
         }
     }
+    Ok(Reader::Open)
 }
 
 #[cfg(test)]

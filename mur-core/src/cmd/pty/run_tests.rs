@@ -94,3 +94,98 @@ fn a_missing_program_is_an_error_not_a_hang() {
     );
     assert!(err.is_err());
 }
+
+/// An `out` that takes `delay` per write, like a pipe nobody reads quickly.
+struct Slow {
+    delay: Duration,
+    bytes: usize,
+}
+
+impl Write for Slow {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        std::thread::sleep(self.delay);
+        self.bytes += buf.len();
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Generous slack over the configured bound for a loaded CI box; a
+/// regression (no deadline) runs until the outer test harness kills it.
+const SLACK: Duration = Duration::from_secs(5);
+
+#[test]
+fn continuous_output_into_a_slow_consumer_still_times_out() {
+    let Some(p) = pair() else {
+        return;
+    };
+    let timeout = Duration::from_millis(500);
+    let mut out = Slow {
+        delay: Duration::from_millis(5),
+        bytes: 0,
+    };
+    let started = Instant::now();
+    let code = run(p, &sh("yes mur-pty-flood"), b"", timeout, &mut out).unwrap();
+    let took = started.elapsed();
+    assert_eq!(code, TIMEOUT_EXIT);
+    assert!(
+        took < timeout + DRAIN_AFTER_EXIT + SLACK,
+        "timeout not enforced under sustained output: took {took:?}"
+    );
+}
+
+#[test]
+fn a_slow_consumer_throttles_the_program_instead_of_buffering() {
+    let Some(p) = pair() else {
+        return;
+    };
+    // `yes` alone can produce gigabytes in a second; with a bounded queue
+    // the transcript is limited by how fast `out` drains, not by RAM.
+    let delay = Duration::from_millis(10);
+    let timeout = Duration::from_millis(500);
+    let mut out = Slow { delay, bytes: 0 };
+    let code = run(p, &sh("yes mur-pty-flood"), b"", timeout, &mut out).unwrap();
+    assert_eq!(code, TIMEOUT_EXIT);
+    let writes_possible =
+        ((timeout + DRAIN_AFTER_EXIT + SLACK).as_millis() / delay.as_millis()) as usize;
+    let ceiling = (writes_possible + QUEUED_CHUNKS) * CHUNK;
+    assert!(
+        out.bytes <= ceiling,
+        "copied {} bytes, more than a bounded queue allows ({ceiling})",
+        out.bytes
+    );
+}
+
+#[test]
+fn a_surviving_descendant_that_keeps_writing_does_not_hold_the_run() {
+    let Some(p) = pair() else {
+        return;
+    };
+    // The program exits at once; its background child keeps the slave open
+    // and writes forever. Without an absolute drain deadline every chunk
+    // would restart the wait.
+    let dir = tempfile::tempdir().unwrap();
+    let pidfile = dir.path().join("descendant.pid");
+    let script = format!(
+        "(trap '' HUP; while :; do echo still-here; sleep 0.01; done) & echo $! > '{}'; exit 3",
+        pidfile.display()
+    );
+    let mut out = Vec::new();
+    let started = Instant::now();
+    let code = run(p, &sh(&script), b"", LONG, &mut out).unwrap();
+    let took = started.elapsed();
+    if let Some(pid) = std::fs::read_to_string(&pidfile)
+        .ok()
+        .and_then(|s| s.trim().parse::<libc::pid_t>().ok())
+    {
+        // SAFETY: the descendant this test started; don't leak it.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+    }
+    assert_eq!(code, 3);
+    assert!(
+        took < DRAIN_AFTER_EXIT + SLACK,
+        "runner waited {took:?} on a descendant after the program exited"
+    );
+}
