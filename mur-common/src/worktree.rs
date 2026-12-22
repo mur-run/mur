@@ -83,9 +83,9 @@ pub fn main_checkout_of(start: &Path) -> Option<PathBuf> {
             }
         }
         // No `commondir` (very old git): fall back to the documented layout,
-        // `<common>/worktrees/<id>` → up two.
-        // Only a real linked-worktree admin dir qualifies; a submodule's
-        // `.git/modules/<n>` has the same shape but is its own repository.
+        // `<common>/worktrees/<id>` → up two. Only a real linked-worktree
+        // admin dir qualifies; a submodule's `.git/modules/<n>` has the same
+        // shape but is its own repository.
         Err(_) => {
             let worktrees = gitdir.parent()?;
             if worktrees.file_name()? != "worktrees" {
@@ -94,21 +94,39 @@ pub fn main_checkout_of(start: &Path) -> Option<PathBuf> {
             worktrees.parent()?.to_path_buf()
         }
     };
-    // The main checkout's common dir is literally `.git`. A bare repo
-    // (`foo.git`) or a submodule's modules dir has no checkout to name, and
+    // Only a main checkout's common dir is literally `.git`. Anything else
+    // (`foo.git`, a submodule's modules dir) has no checkout to name, and
     // taking its parent would merge unrelated repos under one directory.
     if common.file_name()? != ".git" {
         return None;
     }
-    // `common` is the main repo's `.git`; the checkout is its parent. A bare
-    // repo has no checkout to grant, so this correctly yields `None` only if
-    // there is no parent at all.
+    // A bare repo can itself be called `.git`; the name alone cannot tell it
+    // from a main checkout's admin dir, so ask its config.
+    if is_bare_repo(&common) {
+        return None;
+    }
     let root = common.parent()?.to_path_buf();
     if root.as_os_str().is_empty() {
         None
     } else {
         Some(root)
     }
+}
+
+/// Whether the git dir `common` is configured `core.bare = true`. Reads the
+/// config file directly (no `git` spawn, see [`main_checkout_of`]); a missing
+/// or unreadable config counts as not bare.
+fn is_bare_repo(common: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(common.join("config")) else {
+        return false;
+    };
+    text.lines().any(|line| {
+        let mut parts = line.splitn(2, '=');
+        matches!(
+            (parts.next().map(str::trim), parts.next().map(str::trim)),
+            (Some(k), Some(v)) if k.eq_ignore_ascii_case("bare") && v.eq_ignore_ascii_case("true")
+        )
+    })
 }
 
 /// Git's admin id for the linked worktree rooted at `worktree_root`: the
@@ -399,12 +417,27 @@ mod tests {
         );
     }
 
-    fn git_in(dir: &std::path::Path, args: &[&str]) -> bool {
-        std::process::Command::new("git")
+    /// Run git in `dir`; panics with git's stderr on failure so a broken
+    /// fixture fails the test instead of silently skipping it.
+    fn git_in(dir: &std::path::Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
             .args(["-c", "user.email=t@t", "-c", "user.name=t"])
             .args(["-c", "protocol.file.allow=always"])
             .args(args)
             .current_dir(dir)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// The only legitimate skip: no git binary on this machine.
+    fn git_available() -> bool {
+        std::process::Command::new("git")
+            .arg("--version")
             .output()
             .map(|o| o.status.success())
             .unwrap_or(false)
@@ -414,54 +447,95 @@ mod tests {
     /// superproject.
     #[test]
     fn submodule_is_not_a_linked_worktree() {
+        if !git_available() {
+            eprintln!("skipping: git unavailable");
+            return;
+        }
         let tmp = tempfile::tempdir().unwrap();
         let sub = tmp.path().join("sub");
         let sup = tmp.path().join("sup");
         std::fs::create_dir_all(&sub).unwrap();
         std::fs::create_dir_all(&sup).unwrap();
-        if !(git_in(&sub, &["init", "-q"])
-            && git_in(&sub, &["commit", "-q", "--allow-empty", "-m", "i"])
-            && git_in(&sup, &["init", "-q"])
-            && git_in(&sup, &["commit", "-q", "--allow-empty", "-m", "i"])
-            && git_in(
-                &sup,
-                &["submodule", "add", "-q", sub.to_str().unwrap(), "s"],
-            ))
-        {
-            eprintln!("skipping: git unavailable");
-            return;
-        }
+        git_in(&sub, &["init", "-q"]);
+        git_in(&sub, &["commit", "-q", "--allow-empty", "-m", "i"]);
+        git_in(&sup, &["init", "-q"]);
+        git_in(&sup, &["commit", "-q", "--allow-empty", "-m", "i"]);
+        git_in(
+            &sup,
+            &["submodule", "add", "-q", sub.to_str().unwrap(), "s"],
+        );
         assert_eq!(main_checkout_of(&sup.join("s")), None);
+    }
+
+    /// Build `<bare_name>` as a bare repo seeded with one commit and add a
+    /// linked worktree `wt` on branch `main`; returns the worktree path.
+    fn bare_with_worktree(tmp: &Path, bare_name: &str) -> PathBuf {
+        let bare = tmp.join(bare_name);
+        let seed = tmp.join("seed");
+        let wt = tmp.join("wt");
+        std::fs::create_dir_all(&bare).unwrap();
+        std::fs::create_dir_all(&seed).unwrap();
+        git_in(&bare, &["init", "-q", "--bare"]);
+        git_in(&seed, &["init", "-q"]);
+        git_in(&seed, &["commit", "-q", "--allow-empty", "-m", "i"]);
+        git_in(
+            &seed,
+            &["push", "-q", bare.to_str().unwrap(), "HEAD:refs/heads/main"],
+        );
+        git_in(
+            &bare,
+            &["worktree", "add", "-q", wt.to_str().unwrap(), "main"],
+        );
+        wt
     }
 
     /// Worktrees of a bare repo have no main checkout; the bare repo's parent
     /// directory must not become a shared identity.
     #[test]
     fn bare_repo_worktree_has_no_main_checkout() {
-        let tmp = tempfile::tempdir().unwrap();
-        let bare = tmp.path().join("foo.git");
-        let wt = tmp.path().join("wt");
-        std::fs::create_dir_all(&bare).unwrap();
-        if !(git_in(&bare, &["init", "-q", "--bare"]) || false) {
+        if !git_available() {
             eprintln!("skipping: git unavailable");
             return;
         }
-        let seed = tmp.path().join("seed");
-        std::fs::create_dir_all(&seed).unwrap();
-        if !(git_in(&seed, &["init", "-q"])
-            && git_in(&seed, &["commit", "-q", "--allow-empty", "-m", "i"])
-            && git_in(
-                &seed,
-                &["push", "-q", bare.to_str().unwrap(), "HEAD:refs/heads/main"],
-            )
-            && git_in(
-                &bare,
-                &["worktree", "add", "-q", wt.to_str().unwrap(), "main"],
-            ))
-        {
-            eprintln!("skipping: bare worktree setup failed");
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = bare_with_worktree(tmp.path(), "foo.git");
+        assert_eq!(main_checkout_of(&wt), None);
+    }
+
+    /// Same, but the bare repo is literally named `.git`: the name check
+    /// alone would accept it, `core.bare` must reject it.
+    #[test]
+    fn bare_repo_named_dot_git_has_no_main_checkout() {
+        if !git_available() {
+            eprintln!("skipping: git unavailable");
             return;
         }
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = bare_with_worktree(tmp.path(), ".git");
         assert_eq!(main_checkout_of(&wt), None);
+    }
+
+    /// An ordinary linked worktree still resolves to its main checkout.
+    #[test]
+    fn linked_worktree_resolves_to_main_checkout() {
+        if !git_available() {
+            eprintln!("skipping: git unavailable");
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let main = tmp.path().join("main");
+        std::fs::create_dir_all(&main).unwrap();
+        git_in(&main, &["init", "-q"]);
+        git_in(&main, &["commit", "-q", "--allow-empty", "-m", "i"]);
+        let wt = tmp.path().join("wt");
+        git_in(
+            &main,
+            &["worktree", "add", "-q", wt.to_str().unwrap(), "-b", "w"],
+        );
+        let got = main_checkout_of(&wt).expect("main checkout");
+        assert_eq!(
+            std::fs::canonicalize(got).unwrap(),
+            std::fs::canonicalize(&main).unwrap()
+        );
     }
 }
