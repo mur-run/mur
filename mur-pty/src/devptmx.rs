@@ -16,7 +16,8 @@ const RELEASE_RETRY: Duration = Duration::from_millis(10);
 
 /// Least time between two checks that may open many masters, and between two
 /// checks of the same pairs. The client decides how often it asks, so without
-/// this it could keep the broker checking non-stop.
+/// this it could keep the broker checking non-stop. This spaces out checks
+/// only; each request is still answered.
 const RECHECK_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Most masters a check of *changed* pairs may hold when it comes sooner than
@@ -35,27 +36,80 @@ const FIRST_CHECK_OPENS: usize = 64;
 /// `pty.max` (4096).
 const MAX_CHECK_OPENS: usize = 512;
 
+/// A check may hold at most one in this many of the PTYs the host has left, so
+/// that on a busy host, or one with a small `pty.max`, other programs can still
+/// open terminals meanwhile.
+const FREE_SHARE: usize = 4;
+
 /// `/dev/pts/N` existing proves a pair is live, but its absence does not prove
 /// it closed: devpts removes the node when the *master* closes, while the
 /// number stays allocated until the slave closes too. So a pair whose node is
 /// gone is forgotten only once the kernel hands its number out again (see
 /// `pty::released_numbers`).
 ///
-/// Known limits, all of which over-count and so never exceed the limit:
+/// Known limits, both of which over-count and so never exceed the limit:
 /// - A number reused by another session stays counted until that session ends.
-/// - A number with [`MAX_CHECK_OPENS`] or more free ones below it stays
-///   counted until the host uses enough of those, which may be never.
-/// - On a host short of PTYs a check stops earlier still.
+/// - A number with more free ones below it than a check may open (at most
+///   [`MAX_CHECK_OPENS`], fewer when the host is short of PTYs) stays counted
+///   until the host uses enough of those, which may be never.
 ///
-/// Create it before sandboxing the process: it opens the kernel's PTY
-/// counters, which the broker's sandbox denies.
+/// Create it before confining the process: it opens the kernel's PTY counters,
+/// which a sealed broker can read only through files it already holds.
 #[derive(Debug)]
 pub struct DevPtmx {
-    host: Option<HostPtys>,
     /// When the last check that could open many masters ended, whatever it
     /// found.
     last_full: Option<Instant>,
     fruitless: Option<Fruitless>,
+    counters: Option<HostCounters>,
+}
+
+impl Default for DevPtmx {
+    fn default() -> Self {
+        Self {
+            last_full: None,
+            fruitless: None,
+            counters: HostCounters::open().ok(),
+        }
+    }
+}
+
+/// `/proc/sys/kernel/pty/*`, kept open and re-read for current values.
+#[derive(Debug)]
+struct HostCounters {
+    max: File,
+    reserve: File,
+    nr: File,
+}
+
+impl HostCounters {
+    fn open() -> io::Result<Self> {
+        let open = |name| File::open(Path::new("/proc/sys/kernel/pty").join(name));
+        Ok(Self {
+            max: open("max")?,
+            reserve: open("reserve")?,
+            nr: open("nr")?,
+        })
+    }
+
+    /// PTYs any program can still open. Leaves out `reserve`, which the kernel
+    /// keeps for the host's own devpts mount and denies to containers.
+    fn free(&self) -> Option<usize> {
+        let taken = read_counter(&self.nr)?.saturating_add(read_counter(&self.reserve)?);
+        Some(read_counter(&self.max)?.saturating_sub(taken))
+    }
+}
+
+fn read_counter(file: &File) -> Option<usize> {
+    let mut buf = [0u8; 32];
+    let n = file.read_at(&mut buf, 0).ok()?;
+    std::str::from_utf8(&buf[..n]).ok()?.trim().parse().ok()
+}
+
+/// How many of the `planned` opens a check may make with `free` PTYs left on
+/// the host. With `free` unknown it never grows past the first check.
+fn within_host(planned: usize, free: Option<usize>) -> usize {
+    planned.min(free.map_or(FIRST_CHECK_OPENS, |free| free / FREE_SHARE))
 }
 
 /// A check that released nothing.
@@ -65,20 +119,10 @@ struct Fruitless {
     max_opens: usize,
 }
 
-impl Default for DevPtmx {
-    fn default() -> Self {
-        Self {
-            host: HostPtys::open().ok(),
-            last_full: None,
-            fruitless: None,
-        }
-    }
-}
-
 impl DevPtmx {
-    /// PTYs the host can still allocate, or `None` if it does not say.
-    pub fn spare_ptys(&self) -> Option<usize> {
-        self.host.as_ref()?.spare().ok()
+    /// PTYs the host has left, or `None` if its counters cannot be read.
+    pub fn host_free(&self) -> Option<usize> {
+        self.counters.as_ref()?.free()
     }
 
     /// How to check `doubtful` now: how many times, and holding how many
@@ -113,7 +157,9 @@ impl DevPtmx {
             if attempt > 0 {
                 std::thread::sleep(RELEASE_RETRY);
             }
-            released = probe(&doubtful, max_opens);
+            // Asked every time: other programs open PTYs in between.
+            let opens = within_host(max_opens, self.host_free());
+            released = probe(&doubtful, opens);
             if !released.is_empty() {
                 break;
             }
@@ -143,59 +189,9 @@ impl Allocator for DevPtmx {
         if doubtful.is_empty() {
             return;
         }
-        let spare = self.spare_ptys();
-        let released = self.check(doubtful, |pairs, max_opens| {
-            pty::released_numbers(pairs, within_spare(max_opens, spare))
-        });
+        let released = self.check(doubtful, pty::released_numbers);
         handed_out.retain(|pts| pts_number(pts).is_none_or(|n| !released.contains(&n)));
     }
-}
-
-/// `max_opens`, but at most half of what the host has left, so programs that
-/// open a terminal during the check still can. A host that does not say what
-/// it has left gets no more than a first check.
-fn within_spare(max_opens: usize, spare: Option<usize>) -> usize {
-    max_opens.min(spare.map_or(FIRST_CHECK_OPENS, |n| n.div_ceil(2)))
-}
-
-/// The kernel's PTY counters. Kept open because the broker's sandbox denies
-/// opening them later, while files already open stay readable.
-///
-/// Does not see a `max=` option on the devpts mount.
-#[derive(Debug)]
-struct HostPtys {
-    max: File,
-    reserve: File,
-    in_use: File,
-}
-
-impl HostPtys {
-    fn open() -> io::Result<Self> {
-        let open = |name| File::open(Path::new("/proc/sys/kernel/pty").join(name));
-        Ok(Self {
-            max: open("max")?,
-            reserve: open("reserve")?,
-            in_use: open("nr")?,
-        })
-    }
-
-    /// Leaves out the kernel's reserve, which only the initial devpts mount
-    /// may use: a process cannot tell which kind of mount it is on.
-    fn spare(&self) -> io::Result<usize> {
-        let max = read_count(&self.max)?;
-        Ok(max
-            .saturating_sub(read_count(&self.reserve)?)
-            .saturating_sub(read_count(&self.in_use)?))
-    }
-}
-
-fn read_count(file: &File) -> io::Result<usize> {
-    let mut buf = [0u8; 32];
-    let len = file.read_at(&mut buf, 0)?;
-    std::str::from_utf8(&buf[..len])
-        .ok()
-        .and_then(|s| s.trim().parse().ok())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "not a count"))
 }
 
 fn pts_number(pts: &str) -> Option<u32> {
@@ -206,14 +202,36 @@ fn pts_number(pts: &str) -> Option<u32> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_check_leaves_most_free_ptys_to_the_host() {
+        let plenty = MAX_CHECK_OPENS * FREE_SHARE;
+        assert_eq!(within_host(MAX_CHECK_OPENS, Some(plenty)), MAX_CHECK_OPENS);
+        assert_eq!(within_host(MAX_CHECK_OPENS, Some(40)), 40 / FREE_SHARE);
+        assert_eq!(within_host(FIRST_CHECK_OPENS, Some(0)), 0);
+        assert_eq!(within_host(MAX_CHECK_OPENS, None), FIRST_CHECK_OPENS);
+    }
+
+    #[test]
+    fn host_counters_are_read_afresh() {
+        let counters = HostCounters::open().unwrap();
+        // Retried: other programs open and close PTYs too.
+        let seen = (0..100).any(|_| {
+            let before = read_counter(&counters.nr).unwrap();
+            let _pair = pty::open_ptmx(24, 80).unwrap();
+            read_counter(&counters.nr).unwrap() == before + 1
+        });
+        assert!(seen, "opening a PTY never showed in the count");
+        assert!(counters.free().is_some());
+    }
+
     fn after(last_full: Instant, pairs: &[u32], max_opens: usize) -> DevPtmx {
         DevPtmx {
-            host: None,
             last_full: Some(last_full),
             fruitless: Some(Fruitless {
                 pairs: pairs.to_vec(),
                 max_opens,
             }),
+            counters: None,
         }
     }
 
@@ -252,7 +270,13 @@ mod tests {
     #[test]
     fn releasing_a_pair_does_not_allow_another_full_check() {
         for refused_in_between in [false, true] {
-            let mut alloc = DevPtmx::default();
+            // Without counters a full check always asks for more than a quick
+            // one, however few PTYs this host has left.
+            let mut alloc = DevPtmx {
+                last_full: None,
+                fruitless: None,
+                counters: None,
+            };
             let mut full_checks = 0;
             let started = Instant::now();
             for _ in 0..20 {
@@ -313,23 +337,6 @@ mod tests {
         let mut free = [((), 1), ((), 2)].into_iter();
         let released = pty::released_numbers_from(&[1, 90], FIRST_CHECK_OPENS, || free.next());
         assert_eq!(released, [1]);
-    }
-
-    #[test]
-    fn a_check_leaves_the_host_half_of_its_spare_ptys() {
-        assert_eq!(within_spare(512, Some(3000)), 512);
-        assert_eq!(within_spare(512, Some(100)), 50);
-        assert_eq!(within_spare(8, Some(1)), 1);
-        assert_eq!(within_spare(8, Some(0)), 0);
-        assert_eq!(within_spare(512, None), FIRST_CHECK_OPENS);
-        assert_eq!(within_spare(8, None), 8);
-    }
-
-    #[test]
-    fn the_spare_pty_count_can_be_read_repeatedly() {
-        let alloc = DevPtmx::default();
-        assert!(alloc.spare_ptys().is_some());
-        assert!(alloc.spare_ptys().is_some());
     }
 
     /// The host was busy when the pair was opened and has calmed down since:

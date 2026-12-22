@@ -7207,6 +7207,7 @@ dependencies = [
  "mur-git-broker",
  "mur-mcp-proto",
  "mur-open-items",
+ "mur-pty",
  "mur-ssh-request",
  "mur-track",
  "mur-trash",
@@ -7242,7 +7243,7 @@ dependencies = [
 
 [[package]]
 name = "mur-browser"
-version = "2.112.0"
+version = "2.113.0"
 dependencies = [
  "age",
  "anyhow",
@@ -7266,7 +7267,7 @@ dependencies = [
 
 [[package]]
 name = "mur-browser-request"
-version = "2.112.0"
+version = "2.113.0"
 dependencies = [
  "chrono",
  "hex",
@@ -7281,7 +7282,7 @@ dependencies = [
 
 [[package]]
 name = "mur-channel"
-version = "2.112.0"
+version = "2.113.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -7302,7 +7303,7 @@ dependencies = [
 
 [[package]]
 name = "mur-common"
-version = "2.112.0"
+version = "2.113.0"
 dependencies = [
  "age",
  "anyhow",
@@ -7357,7 +7358,7 @@ dependencies = [
 
 [[package]]
 name = "mur-compress"
-version = "2.112.0"
+version = "2.113.0"
 dependencies = [
  "blake3",
  "chrono",
@@ -7383,7 +7384,7 @@ dependencies = [
 
 [[package]]
 name = "mur-core"
-version = "2.112.0"
+version = "2.113.0"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -7429,6 +7430,7 @@ dependencies = [
  "mur-git-broker",
  "mur-monitor",
  "mur-open-items",
+ "mur-pty",
  "mur-ssh-request",
  "mur-track",
  "mur-trash",
@@ -7456,6 +7458,7 @@ dependencies = [
  "sha2 0.10.9",
  "shell-words",
  "shellexpand",
+ "similar",
  "supports-color",
  "sysinfo",
  "tantivy",
@@ -7482,7 +7485,7 @@ dependencies = [
 
 [[package]]
 name = "mur-git-broker"
-version = "2.112.0"
+version = "2.113.0"
 dependencies = [
  "chrono",
  "hex",
@@ -7502,7 +7505,7 @@ dependencies = [
 
 [[package]]
 name = "mur-gui-core"
-version = "2.112.0"
+version = "2.113.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -7568,7 +7571,7 @@ dependencies = [
 
 [[package]]
 name = "mur-mcp-proto"
-version = "2.112.0"
+version = "2.113.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -7577,7 +7580,7 @@ dependencies = [
 
 [[package]]
 name = "mur-monitor"
-version = "2.112.0"
+version = "2.113.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -7593,7 +7596,7 @@ dependencies = [
 
 [[package]]
 name = "mur-open-items"
-version = "2.112.0"
+version = "2.113.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -7603,8 +7606,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "mur-pty"
+version = "2.113.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
+]
+
+[[package]]
 name = "mur-ssh-request"
-version = "2.112.0"
+version = "2.113.0"
 dependencies = [
  "chrono",
  "hex",
@@ -7618,7 +7631,7 @@ dependencies = [
 
 [[package]]
 name = "mur-track"
-version = "2.112.0"
+version = "2.113.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -7634,7 +7647,7 @@ dependencies = [
 
 [[package]]
 name = "mur-trash"
-version = "2.112.0"
+version = "2.113.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -10862,6 +10875,12 @@ name = "simdutf8"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
+
+[[package]]
+name = "similar"
+version = "2.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bbbb5d9659141646ae647b42fe094daf6c6192d1620870b449d9557f748b2daa"
 
 [[package]]
 name = "siphasher"
