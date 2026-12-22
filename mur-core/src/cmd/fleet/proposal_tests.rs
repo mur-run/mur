@@ -1,5 +1,13 @@
 use super::*;
 
+#[path = "proposal_size_tests.rs"]
+mod size;
+
+/// The reviewable proposals `mur fleet proposal list` would show.
+fn find(home: &Path, agent: Option<&str>) -> Vec<Found> {
+    list(home, agent).found
+}
+
 const CURRENT: &str = "name: council\nchannel_id: fleet-council\nmembers: [a, b]\n\
 procedure:\n  - {id: s, member: a, task: one}\n";
 const PROPOSED: &str = "name: council\nchannel_id: fleet-council\nmembers: [a, b]\n\

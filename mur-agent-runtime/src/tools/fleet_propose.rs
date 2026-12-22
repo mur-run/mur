@@ -13,8 +13,8 @@
 
 use crate::tools::{ToolDef, ToolError, ToolExecutor, ToolOutput};
 use mur_common::fleet_proposal::{
-    FLEET_PROPOSAL_DIR, FLEET_PROPOSE_TOOL, FleetProposal, check_identity, content_sha256,
-    fleet_yaml_path, parse_fleet,
+    FLEET_PROPOSAL_DIR, FLEET_PROPOSAL_MAX_BYTES, FLEET_PROPOSE_TOOL, FleetProposal,
+    check_identity, content_sha256, fleet_yaml_path, parse_fleet, read_proposal_text,
 };
 use mur_common::pinned_dir::PinnedDir;
 use std::path::Path;
@@ -122,11 +122,10 @@ to add or remove a member, ask the user to run `mur fleet add` / `mur fleet remo
             proposed_at: chrono::Utc::now().to_rfc3339(),
         };
         let id = proposal.id();
+        let body = encode(&proposal)?;
         // Opened once; every write, rename and unlink below goes through this
         // handle, so swapping the path for a link afterwards changes nothing.
         let dir = pin_proposal_dir(&self.agent_home.join(FLEET_PROPOSAL_DIR))?;
-        let body = serde_yaml_ng::to_string(&proposal)
-            .map_err(|e| ToolError::Execution(format!("serialise proposal: {e}")))?;
         // Off the async worker: `publish` may wait on the per-fleet lock, and
         // that lock is a file the agent can hold itself. A cancelled turn drops
         // this future but not the blocking task, so the drop is signalled to it.
@@ -158,6 +157,21 @@ to add or remove a member, ask the user to run `mur fleet add` / `mur fleet remo
         )
         .into())
     }
+}
+
+/// The file text of `proposal`, refused when it is over the size the reviewer's
+/// side reads: writing it would report a proposal that can never be accepted.
+fn encode(proposal: &FleetProposal) -> Result<String, ToolError> {
+    let body = serde_yaml_ng::to_string(proposal)
+        .map_err(|e| ToolError::Execution(format!("serialise proposal: {e}")))?;
+    if body.len() > FLEET_PROPOSAL_MAX_BYTES {
+        return Err(ToolError::InvalidInput(format!(
+            "the proposal is too large: {} bytes with its reason, the limit is \
+             {FLEET_PROPOSAL_MAX_BYTES} — nothing was proposed",
+            body.len()
+        )));
+    }
+    Ok(body)
 }
 
 /// Raises its flag when dropped — how the blocking publish learns that the
@@ -310,13 +324,19 @@ fn write_no_follow(dir: &PinnedDir, name: &str, body: &[u8]) -> Result<(), ToolE
     Ok(())
 }
 
+/// Whether the file `r` is a proposal for `fleet`. False when it cannot be
+/// read, does not parse, or is over the size limit.
+fn proposes_for(r: impl std::io::Read, fleet: &str) -> bool {
+    matches!(read_proposal_text(r), Ok(Some(body))
+        if serde_yaml_ng::from_str::<FleetProposal>(&body).is_ok_and(|old| old.fleet == fleet))
+}
+
 /// Remove this agent's earlier proposals for `fleet`. Runs only once the
-/// revision `keep_id` is on disk. Best-effort: a file
-/// that cannot be read is left for the user to decline, never deleted on a
+/// revision `keep_id` is on disk. Best-effort: a file that cannot be read, or
+/// is over the size limit, is left for the user to decline, never deleted on a
 /// guess, and a failure here must not lose the new proposal. Only regular
 /// files are read; a link or FIFO is skipped, never followed or blocked on.
 fn supersede(dir: &PinnedDir, fleet: &str, keep_id: &str) {
-    use std::io::Read;
     let Ok(names) = dir.names() else {
         return;
     };
@@ -325,16 +345,10 @@ fn supersede(dir: &PinnedDir, fleet: &str, keep_id: &str) {
         if !name.ends_with(".yaml") || name == keep {
             continue;
         }
-        let Ok(Some(mut f)) = dir.open_regular(&name) else {
+        let Ok(Some(f)) = dir.open_regular(&name) else {
             continue;
         };
-        let mut body = String::new();
-        if f.read_to_string(&mut body).is_err() {
-            continue;
-        }
-        let same_fleet =
-            serde_yaml_ng::from_str::<FleetProposal>(&body).is_ok_and(|old| old.fleet == fleet);
-        if same_fleet {
+        if proposes_for(f, fleet) {
             let _ = dir.unlink(&name);
         }
     }
