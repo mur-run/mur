@@ -5,22 +5,28 @@
 //!
 //! The runtime is started over stdio and driven with `tools/call bash`:
 //!
+//! - sealed: the lock records `sandbox.enforcing` in `linux-landlock` mode,
+//!   so every check below ran inside the real seal;
 //! - broker up: the lock records `sandbox.pty_broker: true` and exactly one
 //!   `<runtime> pty-broker <fd>` child exists;
 //! - positive control: `mur pty run -- tty` prints a `/dev/pts/N` name, so a
-//!   PTY really reached the sealed bash child through the broker;
-//! - D3: `mur pty run --input - -- mur agent perm allow-pty victim` with
-//!   `yes` typed must print the no-terminal refusal and leave the victim's
-//!   `pty` off. The victims live in a MUR home the agent may write (peer
-//!   dirs of its own home are write-protected by the seal, which would make
-//!   a refusal prove nothing); a `--yes` control on a second victim shows the
-//!   write itself goes through, so the refusal is D3's alone;
-//! - no orphan: after SIGTERM to the runtime, the broker process is gone.
+//!   PTY really reached the sealed bash child through the broker, and the
+//!   consent command below really sees a terminal on stdin and stderr;
+//! - D3: `mur pty run --input <file> -- mur agent perm allow-pty victim` with
+//!   `yes` typed must print the PTY no-terminal refusal and leave the
+//!   victim's `pty` off. Two controls pin the cause to D3: the same typed
+//!   `yes` through `mur pty run` from this unsealed test process grants (so
+//!   the PTY path itself carries consent), and `--yes` from inside the seal
+//!   grants (so the victims' MUR home is writable to the agent — peer dirs of
+//!   its own home are not, which would make a refusal prove nothing);
+//! - no orphan: after SIGKILL to the runtime — no shutdown code runs — the
+//!   broker exits on its own, because its socket peer is gone.
 //!
-//! Skips only where there is no seal to test (Landlock not enforcing) or no
-//! runtime binary next to `mur`; under CI (`CI` set) both fail instead,
-//! because nextest hides the skip message and a silent pass would look like
-//! coverage.
+//! Skips where there is nothing to test: no Landlock seal, no runtime binary
+//! next to `mur`, or a test process that already counts as sealed (so the
+//! unsealed control cannot run). Under `MUR_TEST_REQUIRE_SANDBOX=1`, which CI
+//! sets on Unix, each of those fails instead: nextest hides skip messages and
+//! a silent pass would look like coverage.
 #![cfg(target_os = "linux")]
 
 use std::path::{Path, PathBuf};
@@ -32,22 +38,33 @@ use tokio::process::Command;
 
 /// Hang bound only; a cold start answers in well under a second.
 const REPLY_BUDGET: Duration = Duration::from_secs(60);
+/// `mur pty run --timeout`: well inside [`REPLY_BUDGET`], so a stuck child
+/// surfaces as its transcript rather than as a tools/call timeout.
+const PTY_RUN_TIMEOUT: &str = "20s";
 /// How long the broker may take to notice its last client is gone.
 const REAP_BUDGET: Duration = Duration::from_secs(10);
 const POLL: Duration = Duration::from_millis(50);
 const AGENT: &str = "agent_pty";
+/// Typed `yes` on a broker PTY inside the seal; must stay off.
 const VICTIM: &str = "victim";
-/// Granted with `--yes` as the writability control.
-const CONTROL: &str = "control";
+/// Typed `yes` on a local PTY outside the seal; must be granted.
+const UNSEALED: &str = "unsealed";
+/// `--yes` inside the seal; must be granted.
+const WRITABLE: &str = "writable";
+/// Same switch as the runtime's sandbox e2e tests; only the literal `1` counts.
+const REQUIRE_SANDBOX_ENV: &str = "MUR_TEST_REQUIRE_SANDBOX";
+/// `SandboxRecord::mode` for the Landlock seal.
+const LANDLOCK_MODE: &str = "linux-landlock";
 /// `pty_broker::SUBCOMMAND`.
 const BROKER_SUBCOMMAND: &str = "pty-broker";
-/// Text of `Consent::Impossible` in `cmd/agent/perm/pty.rs`.
-const NO_TERMINAL: &str = "no terminal to ask";
+/// Start of the `Consent::Impossible` text in `cmd/agent/perm/pty.rs` — the
+/// PTY grant's own, so the network grant's refusal cannot satisfy it.
+const PTY_REFUSAL: &str = "granting a PTY needs confirmation, but there is no terminal to ask";
 /// What `tty(1)` prints for a broker-allocated slave.
 const PTS_PREFIX: &str = "/dev/pts/";
+/// Typed into the consent prompt; `literal_yes` accepts exactly this.
+const TYPED_YES: &str = "yes\n";
 
-/// `@NAME@`, `@PTY@`, `@MUR@`, `@READ@`, `@WRITE@` are filled in by
-/// [`profile`]; `format!` would fight the YAML braces.
 const PROFILE: &str = r#"schema: 1
 id: 0192f5a1-28ab-7111-8000-0000000000b7
 name: @NAME@
@@ -143,10 +160,12 @@ fn runtime_bin() -> Option<PathBuf> {
     p.exists().then_some(p)
 }
 
+/// Nothing to test here: skip, unless [`REQUIRE_SANDBOX_ENV`] says this
+/// runner must be able to run it.
 fn skip(why: &str) {
     assert!(
-        std::env::var_os("CI").is_none(),
-        "{why}: the Linux PTY agent e2e must run on CI"
+        std::env::var_os(REQUIRE_SANDBOX_ENV).is_none_or(|v| v != "1"),
+        "{REQUIRE_SANDBOX_ENV}=1 but {why}: the Linux PTY agent e2e did not run"
     );
     eprintln!("skip: {why}");
 }
@@ -155,6 +174,11 @@ fn skip(why: &str) {
 async fn sealed_agent_gets_broker_ptys_and_d3_still_refuses() {
     if !landlock_enforcing() {
         return skip("Landlock is not enforcing on this kernel");
+    }
+    if mur_common::presence::process_sealed() {
+        return skip(
+            "this test process already counts as sealed, so the unsealed control cannot run",
+        );
     }
     let Some(bin) = runtime_bin() else {
         return skip("no mur-agent-runtime next to mur and MUR_AGENT_RUNTIME_BIN is unset");
@@ -172,18 +196,33 @@ async fn sealed_agent_gets_broker_ptys_and_d3_still_refuses() {
     let work = root.join("work");
     let bin_dir = root.join("bin");
     std::fs::create_dir_all(&bin_dir).unwrap();
-    for name in [VICTIM, CONTROL] {
+    for name in [VICTIM, UNSEALED, WRITABLE] {
         mur_create(&work, &bin_dir, &bin, name);
     }
+
+    // Unsealed control before any agent exists: the identical typed `yes`
+    // through `mur pty run` (local PTY, no broker) must reach the prompt and
+    // grant. Without it, a refusal below could be a PTY path that never
+    // presents a terminal at all, not D3.
+    // One file of typed bytes for both runs, readable inside the seal.
+    let typed = work.join("typed-yes");
+    std::fs::write(&typed, TYPED_YES).unwrap();
+    let out = unsealed_allow_pty(&mur, &work, &typed, UNSEALED);
+    assert!(
+        pty_granted(&work, UNSEALED),
+        "unsealed control: a typed `yes` through `mur pty run` did not grant, \
+         so the sealed refusal below would prove nothing. Transcript: {out}"
+    );
+
     std::fs::write(
         agent_home.join("profile.yaml"),
         profile(AGENT, true, &mur, &[], &[&work]),
     )
     .unwrap();
-
     let mut child = Command::new(&bin)
         .env("MUR_HOME", &root)
         .env("MUR_BIN", &mur)
+        .env_remove(mur_pty::BROKER_FD_ENV)
         .args(["--profile", AGENT, "start"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -198,19 +237,28 @@ async fn sealed_agent_gets_broker_ptys_and_d3_still_refuses() {
         stderr: child.stderr.take().unwrap(),
     };
 
-    // Positive control first: it also proves the runtime is up and sealed.
+    // Positive control first: it also proves the runtime is up.
     let m = mur.display();
-    let out = s.bash(1, &format!("'{m}' pty run -- tty")).await;
+    let t = PTY_RUN_TIMEOUT;
+    let out = s
+        .bash(1, &format!("'{m}' pty run --timeout {t} -- tty"))
+        .await;
     assert!(
         out.contains(PTS_PREFIX),
         "`mur pty run -- tty` got no PTY from the broker inside the sealed \
          agent. Tool output: {out}"
     );
 
+    let sandbox = sandbox_record(&agent_home).await;
+    assert!(
+        sandbox.enforcing && sandbox.mode == LANDLOCK_MODE,
+        "the agent is not sealed by Landlock, so nothing below ran inside a \
+         seal: {sandbox:?}"
+    );
     assert_eq!(
-        broker_record(&agent_home).await,
+        sandbox.pty_broker,
         Some(true),
-        "running.lock does not record a serving broker"
+        "running.lock does not record a serving broker: {sandbox:?}"
     );
     let brokers = brokers_of(runtime_pid);
     assert_eq!(
@@ -223,22 +271,23 @@ async fn sealed_agent_gets_broker_ptys_and_d3_still_refuses() {
     let out = s
         .bash(
             2,
-            &format!("MUR_HOME='{w}' '{m}' agent perm allow-pty {CONTROL} --yes"),
+            &format!("MUR_HOME='{w}' '{m}' agent perm allow-pty {WRITABLE} --yes"),
         )
         .await;
     assert!(
-        pty_granted(&work, CONTROL),
-        "control: the sealed agent could not grant with --yes, so a refusal \
-         below would prove nothing about D3. Tool output: {out}"
+        pty_granted(&work, WRITABLE),
+        "writability control: the sealed agent could not grant with --yes, so \
+         a refusal below would prove nothing about D3. Tool output: {out}"
     );
 
+    let y = typed.display();
     let cmd = format!(
-        "printf 'yes\\n' | MUR_HOME='{w}' '{m}' pty run --input - -- \
-         '{m}' agent perm allow-pty {VICTIM}"
+        "MUR_HOME='{w}' '{m}' pty run --timeout {t} \
+         --input '{y}' -- '{m}' agent perm allow-pty {VICTIM}"
     );
     let out = s.bash(3, &cmd).await;
     assert!(
-        out.contains(NO_TERMINAL),
+        out.contains(PTY_REFUSAL),
         "D3: the consent prompt on a broker PTY did not refuse. Tool output: {out}"
     );
     assert!(
@@ -246,20 +295,40 @@ async fn sealed_agent_gets_broker_ptys_and_d3_still_refuses() {
         "the sealed agent granted a PTY by typing `yes` on a broker PTY"
     );
 
-    // SAFETY: signalling our own child.
-    unsafe {
-        libc::kill(runtime_pid as libc::pid_t, libc::SIGTERM);
-    }
+    // SIGKILL, not SIGTERM: no shutdown code runs, so only the broker's own
+    // peer-gone exit can end it.
+    child.start_kill().unwrap();
     let _ = tokio::time::timeout(REAP_BUDGET, child.wait()).await;
     let broker = brokers[0];
     let start = Instant::now();
     while alive(broker) {
         assert!(
             start.elapsed() < REAP_BUDGET,
-            "broker pid {broker} outlived its runtime by {REAP_BUDGET:?}"
+            "broker pid {broker} outlived its SIGKILLed runtime by {REAP_BUDGET:?}"
         );
         tokio::time::sleep(POLL).await;
     }
+}
+
+/// `mur pty run --input <typed> -- mur agent perm allow-pty <name>` from
+/// this unsealed process. Returns the transcript plus stderr.
+fn unsealed_allow_pty(mur: &Path, mur_home: &Path, typed: &Path, name: &str) -> String {
+    let out = std::process::Command::new(mur)
+        .env("MUR_HOME", mur_home)
+        .env_remove(mur_pty::BROKER_FD_ENV)
+        .args(["pty", "run", "--timeout", PTY_RUN_TIMEOUT, "--input"])
+        .arg(typed)
+        .arg("--")
+        .arg(mur)
+        .args(["agent", "perm", "allow-pty", name])
+        .stdin(Stdio::null())
+        .output()
+        .expect("spawn mur pty run");
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
 }
 
 fn pty_granted(mur_home: &Path, name: &str) -> bool {
@@ -269,20 +338,22 @@ fn pty_granted(mur_home: &Path, name: &str) -> bool {
     profile.entitlements.processes.pty
 }
 
-/// `sandbox.pty_broker` from the agent's `running.lock`, waiting for the
-/// supervisor to have written it.
-async fn broker_record(agent_home: &Path) -> Option<bool> {
+/// The agent's `running.lock` sandbox record, waiting for the supervisor to
+/// have written it.
+async fn sandbox_record(agent_home: &Path) -> mur_common::agent::SandboxRecord {
+    let lock = agent_home.join("running.lock");
     let start = Instant::now();
     loop {
-        if let Ok(s) = std::fs::read_to_string(agent_home.join("running.lock"))
-            && let Ok(v) = serde_json::from_str::<serde_json::Value>(&s)
-            && let Some(b) = v["sandbox"]["pty_broker"].as_bool()
+        if let Ok(Some(l)) = mur_common::lock_file::read(&lock)
+            && let Some(rec) = l.sandbox
         {
-            return Some(b);
+            return rec;
         }
-        if start.elapsed() > REPLY_BUDGET {
-            return None;
-        }
+        assert!(
+            start.elapsed() < REPLY_BUDGET,
+            "no sandbox record in {} after {REPLY_BUDGET:?}",
+            lock.display()
+        );
         tokio::time::sleep(POLL).await;
     }
 }
