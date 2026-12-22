@@ -13,6 +13,7 @@ use super::super::owned;
 use super::super::run::{
     SIGKILL_NUM, ShellEnd, alive, end_of_wait, signal_group, spawn, spawn_argv,
 };
+use super::observe::exited_unreaped_via;
 use super::*;
 
 /// Bound on every wait here, so a regression fails instead of hanging.
@@ -303,9 +304,10 @@ async fn a_refused_kill_is_not_reported_as_killed() {
             kill: GroupKill::Denied
         }
     );
-    let _ = tokio::time::timeout(LIMIT, waiter.wait())
+    tokio::time::timeout(LIMIT, waiter.wait())
         .await
-        .expect("reaped");
+        .expect("reaped in time")
+        .expect("reaped by its own waiter");
     assert!(!owned::owns(claim), "claim kept after the reap");
 }
 

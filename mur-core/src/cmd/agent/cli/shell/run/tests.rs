@@ -306,7 +306,7 @@ fn every_end_has_its_own_tail_and_routing() {
         }
         .card_tail()
         .unwrap(),
-        "[exit status unknown; process group killed]"
+        "[exit status unknown; process group signalled or already gone]"
     );
     assert_eq!(
         ShellEnd::Unconfirmed {

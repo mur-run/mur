@@ -216,3 +216,32 @@ fn legacy_ids_are_recognised_but_never_current() {
     let current = proposal_id("council", "base", "yaml");
     assert!(is_proposal_id(&current) && !is_legacy_proposal_id(&current));
 }
+
+#[test]
+fn an_oversized_proposal_is_not_read_to_the_end() {
+    use std::io::Read;
+    let size = 4 * FLEET_PROPOSAL_MAX_BYTES as u64;
+    let mut r = testing::Counting::new(std::io::repeat(b'x').take(size));
+    assert_eq!(read_proposal_text(&mut r).unwrap(), None);
+    assert!(
+        r.read <= FLEET_PROPOSAL_MAX_BYTES + 1,
+        "read {} bytes",
+        r.read
+    );
+}
+
+#[test]
+fn the_proposal_size_limit_is_inclusive() {
+    let at = "x".repeat(FLEET_PROPOSAL_MAX_BYTES);
+    assert_eq!(read_proposal_text(at.as_bytes()).unwrap(), Some(at.clone()));
+    assert_eq!(
+        read_proposal_text(format!("{at}x").as_bytes()).unwrap(),
+        None
+    );
+    // The byte past the limit is the first half of a two-byte character.
+    assert_eq!(
+        read_proposal_text(format!("{at}\u{e9}").as_bytes()).unwrap(),
+        None
+    );
+    assert!(read_proposal_text(&[0xff_u8][..]).is_err());
+}

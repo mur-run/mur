@@ -148,8 +148,9 @@ pub const SIGKILL_NUM: i32 = 0;
 ///
 /// The claim is murmur's own bookkeeping, so the kernel is asked as well
 /// (#3021): if something else reaped the child behind the claim's back, the
-/// number may already name a stranger's group. See [`leader_reaped_elsewhere`]
-/// for what that query does and does not prove.
+/// number may already name a stranger's group. The claim is then given up too,
+/// so no later signal uses it. See [`leader_reaped_elsewhere`] for what that
+/// query does and does not prove.
 #[cfg(unix)]
 pub fn signal_group(owned: OwnedPid, sig: i32) -> bool {
     try_signal_group(owned, sig).settled()
@@ -169,19 +170,17 @@ pub(super) fn try_signal_group(owned: OwnedPid, sig: i32) -> GroupKill {
     // cheaply. Callers that gate on this result (`reap`'s give-up kill,
     // `linger`, and `Waiter`'s `Drop`, which keep the claim on `Denied`)
     // therefore only learn "denied for every member", never "all dead".
-    let mut reaped_elsewhere = false;
-    let outcome = owned::while_owned(owned, |pid| {
+    let signal = |pid: u32| {
         // `killpg(0, …)` does NOT mean "no process" — POSIX defines pgid 0
         // as THE CALLER'S OWN GROUP, so passing it here would signal murmur
         // and the terminal session it runs in. `spawn` refuses to produce a
         // 0, which is the real defence; this is the second lock on that door,
         // and it also lets a state-machine test use 0 for "no real process".
         if pid == 0 {
-            return GroupKill::NotOurs;
+            return (GroupKill::NotOurs, false);
         }
         if leader_reaped_elsewhere(pid) {
-            reaped_elsewhere = true;
-            return GroupKill::NotOurs;
+            return (GroupKill::NotOurs, true);
         }
         // SAFETY: the pid came from `Child::id()` of a child spawned as its
         // own group leader (`setsid` in `spawn`, `process_group(0)` in
@@ -189,12 +188,17 @@ pub(super) fn try_signal_group(owned: OwnedPid, sig: i32) -> GroupKill {
         // has no memory-safety hazard; a group already gone gives ESRCH.
         let rc = unsafe { libc::killpg(pid as libc::pid_t, sig) };
         if rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
-            GroupKill::Done
+            (GroupKill::Done, false)
         } else {
-            GroupKill::Denied
+            (GroupKill::Denied, false)
         }
-    })
-    .unwrap_or(GroupKill::NotOurs);
+    };
+    // A leader reaped elsewhere takes its claim with it, under the same lock:
+    // a cancel sends SIGTERM and later SIGKILL through one handle, and by then
+    // the number may name another child of ours that the query cannot tell.
+    let (outcome, reaped_elsewhere) =
+        owned::while_owned_unless_gone(owned, signal, |(_, reaped_elsewhere)| *reaped_elsewhere)
+            .unwrap_or((GroupKill::NotOurs, false));
     // Logged outside the lock: a slow subscriber must not stall every other
     // claim, release and cancel.
     if reaped_elsewhere {
@@ -388,6 +392,12 @@ impl TermSize {
 /// [`signal_group`] (#3021). `Waiter::drop` kills the whole group there. On
 /// Windows `Waiter::drop` sends nothing, and tokio's kill goes through the
 /// process handle, which cannot name a stranger.
+///
+/// The cost: only the group the child was spawned into is killed. A descendant
+/// that moved to its own group or session survives, as it always did. The
+/// direct child of [`spawn`] cannot move (`setsid` made it a session leader);
+/// one from [`spawn_argv`] could join another group, and tokio's kill by pid
+/// no longer catches that.
 const TOKIO_KILLS_ON_DROP: bool = cfg!(not(unix));
 
 /// Start `cmd` under the user's shell, as its own process group.

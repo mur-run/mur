@@ -18,7 +18,9 @@
 //! - Bash-tool children get the client end (cloexec cleared in their
 //!   `pre_exec` only) and its number in [`mur_pty::BROKER_FD_ENV`]. MCP
 //!   servers and every other child never do.
-//! - The helper exits when the last holder of the client end is gone.
+//! - The helper exits when the last holder of the client end is gone, or when
+//!   any holder shuts it down for writing. It is not restarted: PTYs are then
+//!   unavailable until the agent restarts.
 //!
 //! Start failure never blocks the agent and never falls back to a path grant:
 //! PTYs are simply unavailable, and the lock file records it for
@@ -97,7 +99,7 @@ fn prepare(argv: &[String]) -> io::Result<OwnedFd> {
 
 #[cfg(target_os = "linux")]
 fn allocator() -> mur_pty::DevPtmx {
-    mur_pty::DevPtmx
+    mur_pty::DevPtmx::default()
 }
 
 /// Outside Linux the broker is never installed; this exists so the
@@ -115,8 +117,9 @@ impl mur_pty::Allocator for LocalAlloc {
     fn open(&mut self, rows: u16, cols: u16) -> io::Result<mur_pty::PtyPair> {
         mur_pty::open_local(rows, cols)
     }
-    fn is_live(&self, pts: &str) -> bool {
-        std::path::Path::new(pts).exists()
+    /// Weaker than the trait asks (a held slave may not count); test-only.
+    fn forget_closed(&mut self, handed_out: &mut Vec<String>) {
+        handed_out.retain(|pts| std::path::Path::new(pts).exists());
     }
 }
 

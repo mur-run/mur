@@ -51,8 +51,9 @@ impl Allocator for FakeAlloc {
             pts,
         })
     }
-    fn is_live(&self, pts: &str) -> bool {
-        self.live.lock().unwrap().contains(pts)
+    fn forget_closed(&mut self, handed_out: &mut Vec<String>) {
+        let live = self.live.lock().unwrap();
+        handed_out.retain(|pts| live.contains(pts));
     }
 }
 
