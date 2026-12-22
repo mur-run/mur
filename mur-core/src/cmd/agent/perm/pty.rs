@@ -15,11 +15,12 @@ A PTY lets this agent drive interactive programs it starts (tmux, script).
 It cannot reach your terminals, and MUR prompts still refuse it. Grant only
 to agents that test interactive tools.";
 
-/// Shown with the grant until the Linux PTY broker ships: the flag is pinned
-/// but gives the agent nothing there yet.
-pub(crate) const LINUX_INERT_NOTE: &str = "\
-note: on Linux this grant is recorded but has no effect until the PTY broker
-ships; the agent gets no path access to /dev/ptmx or /dev/pts either way.";
+/// Shown with the grant on Linux, where PTYs come only from the broker
+/// (spec 2026-12-06 D2L): programs that open `/dev/ptmx` themselves still fail.
+pub(crate) const LINUX_BROKER_NOTE: &str = "\
+note: on Linux the agent gets PTYs through `mur pty run`, from a broker the
+runtime starts; tmux, script and expect, which open /dev/ptmx themselves,
+still fail. Takes effect at the agent's next restart.";
 
 pub fn cmd_perm_allow_pty(name: &str, yes: bool) -> Result<()> {
     let stdin = std::io::stdin();
@@ -52,7 +53,7 @@ fn allow_pty(
     }
     writeln!(output, "{PTY_GRANT_WARNING}")?;
     if cfg!(target_os = "linux") {
-        writeln!(output, "{LINUX_INERT_NOTE}")?;
+        writeln!(output, "{LINUX_BROKER_NOTE}")?;
     }
     approve(consent, input, output)?;
     profile.entitlements.processes.pty = true;

@@ -4,6 +4,8 @@ pub mod launch_chain;
 pub mod policy;
 pub mod ppid_oracle;
 pub mod protected;
+#[cfg(unix)]
+pub mod pty_broker;
 pub mod reqwest_guard;
 pub mod sealed_exec;
 pub mod search_dirs;

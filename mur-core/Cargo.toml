@@ -141,6 +141,8 @@ unicode-width = "0.1"
 # fd-relative, no-follow walks for setup writes under agent-writable dirs.
 rustix = { version = "1.1", features = ["fs"] }
 mur-git-broker = { path = "../mur-git-broker" }
+# PTY broker client and in-process openpty for `mur pty`.
+mur-pty = { path = "../mur-pty" }
 
 [features]
 default = ["cli", "server", "sources"]

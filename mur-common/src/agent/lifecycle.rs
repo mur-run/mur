@@ -413,6 +413,12 @@ pub struct SandboxRecord {
     /// Grants that did not reach the kernel. Empty is the normal case.
     #[serde(default)]
     pub dropped: Vec<DroppedGrant>,
+    /// Linux PTY broker state (spec 2026-12-06 D2L). `None` = no broker
+    /// applies: no `processes.pty`, a platform that allocates PTYs in the
+    /// sandbox directly, or a lock written before this field existed.
+    /// `Some(false)` = the grant is on but the broker failed to start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pty_broker: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -553,6 +559,7 @@ mod tests {
                 verb: "write".into(),
                 reason: "path does not exist on disk".into(),
             }],
+            pty_broker: Some(false),
         };
         let back: SandboxRecord =
             serde_json::from_str(&serde_json::to_string(&rec).unwrap()).unwrap();

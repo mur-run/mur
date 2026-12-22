@@ -159,6 +159,12 @@ pub enum Commands {
         #[command(subcommand)]
         action: crate::cmd::git_push::GitPushAction,
     },
+    /// Run programs on a pseudo-terminal from inside an agent: `run`
+    #[cfg(unix)]
+    Pty {
+        #[command(subcommand)]
+        action: crate::cmd::pty::PtyAction,
+    },
     /// Turn tracks (`.worktrees/turn-*`): `prune` reclaims stale ones
     Track {
         #[command(subcommand)]

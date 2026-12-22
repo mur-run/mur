@@ -44,6 +44,7 @@ fn sealed(profile: &mur_common::AgentProfile, dropped: Vec<DroppedGrant>) -> San
             &profile.entitlements.processes.spawn.allowed_dirs,
         )),
         dropped,
+        pty_broker: None,
     }
 }
 
@@ -258,6 +259,7 @@ fn sealed_rec(p: &mur_common::AgentProfile, enforcing: bool) -> SandboxRecord {
             &p.entitlements.processes.spawn.allowed_dirs,
         )),
         dropped: vec![],
+        pty_broker: None,
     }
 }
 

@@ -94,13 +94,15 @@ pub fn missing_authoring_grants(
 /// Build a doctor row for a single agent from its parsed lock file.
 ///
 /// Pure function — no I/O — so it is cheap to unit-test.
-/// Doctor row for `processes.pty` (spec 2026-12-06 D5). Linux names the
-/// grant inert until the PTY broker ships, so "on" is never misread there.
-pub fn pty_line(granted: bool) -> Option<&'static str> {
-    match (granted, cfg!(target_os = "linux")) {
+/// Doctor row for `processes.pty` (spec 2026-12-06 D5, D2L). `broker` is
+/// the running agent's recorded broker state (`SandboxRecord::pty_broker`):
+/// only `Some(false)` is a finding, so a lock from before the field existed
+/// or a platform without a broker reads as plain "on".
+pub fn pty_line(granted: bool, broker: Option<bool>) -> Option<&'static str> {
+    match (granted, broker) {
         (false, _) => None,
-        (true, false) => Some("pty: on"),
-        (true, true) => Some("pty: on (Linux broker not available yet)"),
+        (true, Some(false)) => Some("pty: on (broker down)"),
+        (true, _) => Some("pty: on"),
     }
 }
 
@@ -156,6 +158,9 @@ pub fn cmd_doctor(json: bool, fix: bool) -> Result<()> {
     let mut rows: Vec<AgentRow> = Vec::new();
     // Running PID per agent, for matching `mcp_status.json` to this boot.
     let mut pids: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+    // Recorded PTY broker state per running agent (spec 2026-12-06 D2L).
+    let mut brokers: std::collections::HashMap<String, Option<bool>> =
+        std::collections::HashMap::new();
     let warn_size_mb = mur_common::config::Config::load_or_default(&mur_home.join("config.yaml"))
         .scratch
         .warn_size_mb;
@@ -188,6 +193,10 @@ pub fn cmd_doctor(json: bool, fix: bool) -> Result<()> {
             // resolves to, not the runtime next to `mur`. Memoized in `stale`.
             let disk_sha = stale::on_disk_sha_for(&agent_name);
             pids.insert(agent_name.clone(), lock.pid);
+            brokers.insert(
+                agent_name.clone(),
+                lock.sandbox.as_ref().and_then(|s| s.pty_broker),
+            );
             rows.push(build_row(&agent_name, &lock, &disk_sha, drift));
         }
     }
@@ -204,9 +213,10 @@ pub fn cmd_doctor(json: bool, fix: bool) -> Result<()> {
     };
 
     let pty = |name: &str| -> Option<&'static str> {
+        let broker = brokers.get(name).copied().flatten();
         super::load_profile_for_edit(name)
             .ok()
-            .and_then(|(_p, prof)| pty_line(prof.entitlements.processes.pty))
+            .and_then(|(_p, prof)| pty_line(prof.entitlements.processes.pty, broker))
     };
 
     // Grants the launch chain neutralised: profile says granted, sandbox says
@@ -634,10 +644,11 @@ mod tests {
 
     #[test]
     fn pty_line_only_when_granted() {
-        assert_eq!(pty_line(false), None);
-        let on = pty_line(true).unwrap();
-        assert!(on.starts_with("pty: on"));
-        assert_eq!(on.contains("Linux broker"), cfg!(target_os = "linux"));
+        assert_eq!(pty_line(false, None), None);
+        assert_eq!(pty_line(false, Some(false)), None);
+        assert_eq!(pty_line(true, None), Some("pty: on"));
+        assert_eq!(pty_line(true, Some(true)), Some("pty: on"));
+        assert_eq!(pty_line(true, Some(false)), Some("pty: on (broker down)"));
     }
 
     #[test]
