@@ -81,6 +81,14 @@ async fn await_ready(rx: &mut mpsc::Receiver<StreamMsg>) {
     }
 }
 
+/// How long a `launch_real` job lives if nothing signals it. Far above
+/// `KILL_GRACE`, so a job that ends within the grace was ended by a signal.
+#[cfg(unix)]
+const JOB_LIFETIME_SECS: u32 = 30;
+/// Sleeps per second in a `launch_real` job where `sleep` takes fractions.
+#[cfg(unix)]
+const JOB_TICKS_PER_SEC: u32 = 20;
+
 /// Launch `cmd` as a real background job and wait for its `ready` line, so
 /// any `trap` before it is armed before the test signals the group.
 /// Returns the group pid.
@@ -94,14 +102,19 @@ async fn launch_real(
     // Short foreground sleeps, not `sleep 30 & wait`: with the latter, a TERM
     // sent right after `ready` sometimes left bash 3.2 (macOS) in `wait` with
     // its trap not run, so the job sat out the whole grace (#3044). A trap
-    // that is pending here runs once the current sleep returns.
+    // that is pending here runs once the current sleep returns, which is
+    // normally at once: TERM goes to the whole group, `sleep` included.
     // POSIX only promises whole seconds, so fractional `sleep` is probed first
-    // (before `ready`); otherwise the loop would spin and end early. The loop
-    // is bounded at about 30 s either way.
+    // (before `ready`); otherwise the loop would spin and end early. With the
+    // one-second fallback, a sleep that misses the TERM uses up to half of the
+    // two-second `KILL_GRACE`.
+    let tick = 1.0 / f64::from(JOB_TICKS_PER_SEC);
+    let ticks = JOB_LIFETIME_SECS * JOB_TICKS_PER_SEC;
     jobs_cmd::launch(
         app,
         &format!(
-            "n=0.05; max=600; sleep $n 2>/dev/null || {{ n=1; max=30; }}; {cmd}; echo ready; \
+            "n={tick}; max={ticks}; \
+             sleep $n 2>/dev/null || {{ n=1; max={JOB_LIFETIME_SECS}; }}; {cmd}; echo ready; \
              i=0; while [ $i -lt $max ]; do sleep $n; i=$((i+1)); done"
         ),
         true,
