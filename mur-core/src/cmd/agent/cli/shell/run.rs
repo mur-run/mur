@@ -86,9 +86,11 @@ pub enum ShellEnd {
     Cancelled,
     /// The shell could not be started at all.
     SpawnFailed(String),
-    /// Its exit could not be observed, so its process group was killed to
-    /// end it (#3007). The real status is unknown.
-    Unconfirmed,
+    /// Its exit could not be observed, so its process group was sent
+    /// `SIGKILL` to end it (#3007). The real status is unknown, and the card
+    /// says so (#3027). `killed: false` means the kill was refused and the
+    /// group may still be running.
+    Unconfirmed { killed: bool },
 }
 
 impl ShellEnd {
@@ -102,9 +104,13 @@ impl ShellEnd {
             ShellEnd::Signaled(None) => Some("[killed by a signal]".to_string()),
             ShellEnd::Cancelled => Some("[cancelled]".to_string()),
             ShellEnd::SpawnFailed(e) => Some(format!("[failed to run: {e}]")),
-            ShellEnd::Unconfirmed => {
+            ShellEnd::Unconfirmed { killed: true } => {
                 Some("[exit status unknown; process group killed]".to_string())
             }
+            ShellEnd::Unconfirmed { killed: false } => Some(
+                "[exit status unknown; process group could not be killed and may still be running]"
+                    .to_string(),
+            ),
         }
     }
 
@@ -500,8 +506,10 @@ fn end_of(status: std::process::ExitStatus) -> ShellEnd {
 pub(super) fn end_of_wait(waited: std::io::Result<std::process::ExitStatus>) -> ShellEnd {
     match waited {
         Ok(status) => end_of(status),
-        Err(e) if super::reap::is_unconfirmed(&e) => ShellEnd::Unconfirmed,
-        Err(_) => ShellEnd::Signaled(None),
+        Err(e) => match super::reap::unconfirmed_kill(&e) {
+            Some(killed) => ShellEnd::Unconfirmed { killed },
+            None => ShellEnd::Signaled(None),
+        },
     }
 }
 

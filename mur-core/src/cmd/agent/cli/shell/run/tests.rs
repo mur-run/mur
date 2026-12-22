@@ -301,19 +301,36 @@ fn every_end_has_its_own_tail_and_routing() {
         "[failed to run: nope]"
     );
     assert_eq!(
-        ShellEnd::Unconfirmed.card_tail().unwrap(),
+        ShellEnd::Unconfirmed { killed: true }.card_tail().unwrap(),
         "[exit status unknown; process group killed]"
+    );
+    assert_eq!(
+        ShellEnd::Unconfirmed { killed: false }.card_tail().unwrap(),
+        "[exit status unknown; process group could not be killed and may still be running]"
     );
     for e in [
         ShellEnd::Exited(0),
         ShellEnd::Exited(1),
         ShellEnd::Signaled(Some(9)),
         ShellEnd::SpawnFailed("nope".into()),
-        ShellEnd::Unconfirmed,
+        ShellEnd::Unconfirmed { killed: true },
+        ShellEnd::Unconfirmed { killed: false },
     ] {
         assert!(e.reaches_agent(), "{e:?}");
     }
     assert!(!ShellEnd::Cancelled.reaches_agent());
+}
+
+/// #3027: only the reaper's own give-up reads as unconfirmed. Any other
+/// failed wait keeps its old ending.
+#[test]
+fn an_ordinary_wait_error_is_not_unconfirmed() {
+    for e in [
+        std::io::Error::other("injected wait failure"),
+        std::io::Error::from_raw_os_error(5),
+    ] {
+        assert_eq!(end_of_wait(Err(e)), ShellEnd::Signaled(None));
+    }
 }
 
 /// Test 8 — D6 + §1.4: the cap keeps the TAIL, leads with the marker, and
