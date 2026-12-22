@@ -284,6 +284,7 @@ async fn a_denied_kill_on_drop_hands_off_and_reaps_once_it_exits() {
 async fn a_spent_hand_off_is_not_repeated() {
     let mut waiter = spawn("sleep 30", None).await.expect("spawn");
     let claim = waiter.claim();
+    let leaked = Leaked(claim);
     let hand_offs = Arc::clone(&waiter.hand_offs);
     waiter.handed_off = true;
     waiter.deny_drop_kill();
@@ -295,7 +296,7 @@ async fn a_spent_hand_off_is_not_repeated() {
         Some(false),
         "child no longer ours"
     );
-    kill_and_reap_by_hand(claim);
+    leaked.kill_and_reap();
 }
 
 /// The heir carries the spent flag: a runtime shut down before it ever polled
@@ -306,10 +307,10 @@ fn a_shutdown_before_the_first_poll_does_not_hand_off_again() {
         .enable_all()
         .build()
         .expect("runtime");
-    let (claim, hand_offs) = rt.block_on(async {
+    let (leaked, hand_offs) = rt.block_on(async {
         let mut waiter = spawn("sleep 30", None).await.expect("spawn");
         waiter.deny_drop_kill();
-        let seen = (waiter.claim(), Arc::clone(&waiter.hand_offs));
+        let seen = (Leaked(waiter.claim()), Arc::clone(&waiter.hand_offs));
         drop(waiter);
         seen
     });
@@ -320,8 +321,8 @@ fn a_shutdown_before_the_first_poll_does_not_hand_off_again() {
     drop(rt);
     drop(entered);
     assert_eq!(hand_offs.load(Ordering::SeqCst), 1, "handed off again");
-    assert!(owned::owns(claim), "claim released without a kill");
-    kill_and_reap_by_hand(claim);
+    assert!(owned::owns(leaked.0), "claim released without a kill");
+    leaked.kill_and_reap();
 }
 
 /// The same shutdown, but for the `linger` task that `wait_fallback` spawns:
@@ -335,10 +336,10 @@ fn a_shutdown_before_the_wait_linger_is_polled_does_not_hand_off() {
         .expect("runtime");
     let kills = Arc::new(AtomicUsize::new(0));
     let k = Arc::clone(&kills);
-    let (claim, hand_offs) = rt.block_on(async {
+    let (leaked, hand_offs) = rt.block_on(async {
         let mut waiter = spawn("sleep 30", None).await.expect("spawn");
         waiter.deny_drop_kill();
-        let seen = (waiter.claim(), Arc::clone(&waiter.hand_offs));
+        let seen = (Leaked(waiter.claim()), Arc::clone(&waiter.hand_offs));
         let never =
             |_: u32| async { Err::<(), _>(std::io::Error::other("injected observation failure")) };
         let broken =
@@ -364,8 +365,8 @@ fn a_shutdown_before_the_wait_linger_is_polled_does_not_hand_off() {
     drop(rt);
     drop(entered);
     assert_eq!(hand_offs.load(Ordering::SeqCst), 0, "handed off again");
-    assert!(owned::owns(claim), "claim released without a kill");
-    kill_and_reap_by_hand(claim);
+    assert!(owned::owns(leaked.0), "claim released without a kill");
+    leaked.kill_and_reap();
 }
 
 /// #3007 on the drop path with no runtime to reap: the claim is kept and
@@ -379,6 +380,7 @@ fn a_denied_kill_on_drop_without_a_runtime_keeps_the_claim() {
         .expect("runtime");
     let mut waiter = rt.block_on(spawn("sleep 30", None)).expect("spawn");
     let claim = waiter.claim();
+    let leaked = Leaked(claim);
     let pid = claim.pid();
     let signals = waiter.observe_drop_signals();
     let child_dropped = Arc::new(AtomicUsize::new(0));
@@ -403,25 +405,47 @@ fn a_denied_kill_on_drop_without_a_runtime_keeps_the_claim() {
         "the child was dropped"
     );
     assert_eq!(has_exited(pid).ok(), Some(false), "child no longer ours");
-    kill_and_reap_by_hand(claim);
+    leaked.kill_and_reap();
 }
 
-/// Clean up a leaked child through the claim a test just proved valid.
-fn kill_and_reap_by_hand(claim: owned::OwnedPid) {
-    let pid = claim.pid();
-    assert!(signal_group(claim, libc::SIGKILL));
-    let reaped = owned::reap_and_release(
-        claim,
-        || {
-            let mut st = 0;
-            // SAFETY: plain blocking waitpid on our own killed child.
-            match unsafe { libc::waitpid(pid as i32, &mut st, 0) } {
-                -1 => Err(std::io::Error::last_os_error()),
-                _ => Ok(Some(std::process::ExitStatus::from_raw(st))),
-            }
-        },
-        is_echild,
-    );
-    assert!(reaped.expect("reap").is_some());
-    assert!(!owned::owns(claim));
+/// A child the test expects `Drop` to leak. A failing assertion must not leave
+/// it running, so dropping this ends it too.
+struct Leaked(owned::OwnedPid);
+
+impl Leaked {
+    /// Clean up through the claim the test just proved valid.
+    fn kill_and_reap(self) {
+        let claim = self.0;
+        assert!(signal_group(claim, libc::SIGKILL));
+        let reaped = owned::reap_and_release(claim, || wait_blocking(claim.pid()), is_echild);
+        assert!(reaped.expect("reap").is_some());
+        assert!(!owned::owns(claim));
+        // Reaped: the number is free, so the backstop must not run.
+        std::mem::forget(self);
+    }
+}
+
+impl Drop for Leaked {
+    /// The test failed, so the claim may be gone: go by the kernel's answer,
+    /// and never panic while unwinding.
+    fn drop(&mut self) {
+        let pid = self.0.pid();
+        if has_exited(pid).is_ok() {
+            // SAFETY: `pid` is still our unreaped child, spawned as its own
+            // group leader, so it is also the group id.
+            unsafe { libc::killpg(pid as libc::pid_t, libc::SIGKILL) };
+            let _ = wait_blocking(pid);
+        }
+        owned::release(self.0);
+    }
+}
+
+/// Reap our own, already killed child.
+fn wait_blocking(pid: u32) -> std::io::Result<Option<std::process::ExitStatus>> {
+    let mut st = 0;
+    // SAFETY: plain blocking waitpid on our own child with a valid out-pointer.
+    match unsafe { libc::waitpid(pid as libc::pid_t, &mut st, 0) } {
+        -1 => Err(std::io::Error::last_os_error()),
+        _ => Ok(Some(std::process::ExitStatus::from_raw(st))),
+    }
 }

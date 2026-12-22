@@ -23,7 +23,7 @@ impl GroupKill {
     /// The outcome in words, for the card and the error alike.
     pub(super) fn describe(self) -> &'static str {
         match self {
-            GroupKill::Done => "process group killed",
+            GroupKill::Done => "process group signalled or already gone",
             GroupKill::NotOurs => {
                 "process was reaped elsewhere, so its group was not signalled and may still be running"
             }
