@@ -106,6 +106,42 @@ pub(crate) fn record_deny_drops(
     }
 }
 
+/// What a PTY is made of on Linux: the allocator and the slave directory.
+const PTY_DEVICE_PATHS: [&str; 2] = ["/dev/ptmx", "/dev/pts"];
+
+/// The first deny that touches a PTY device. The broker hands terminals over
+/// as open fds, which no Landlock rule sees, so on Linux such a deny can only
+/// be honoured by withholding the grant whole: same either-direction overlap
+/// rule as [`partition_against_denies`]. macOS denies the path in SBPL.
+pub(crate) fn pty_denied_by(denies: &[PathBuf]) -> Option<&PathBuf> {
+    denies.iter().find(|d| {
+        PTY_DEVICE_PATHS
+            .iter()
+            .any(|dev| overlaps(Path::new(dev), d))
+    })
+}
+
+/// `processes.pty` as this backend can honour it, recording a withheld grant.
+pub(crate) fn effective_pty(
+    granted: bool,
+    denies: &[PathBuf],
+    out: &mut Vec<mur_common::agent::DroppedGrant>,
+) -> bool {
+    let Some(deny) = pty_denied_by(denies).filter(|_| granted) else {
+        return granted;
+    };
+    tracing::warn!(
+        deny = %deny.display(),
+        "fs_deny covers a PTY device, so processes.pty is withheld"
+    );
+    out.push(mur_common::agent::DroppedGrant {
+        path: deny.display().to_string(),
+        verb: mur_common::agent::DroppedGrant::PTY_VERB.into(),
+        reason: "fs_deny covers a PTY device, which overrides processes.pty".into(),
+    });
+    false
+}
+
 impl SandboxPolicy {
     /// User `fs_deny` entries the kernel will not enforce because a grant that
     /// survived the build still overlaps them, paired with that grant. On

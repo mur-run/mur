@@ -121,7 +121,7 @@ pub fn cmd_perm_show(name: &str, section: Option<&str>) -> Result<()> {
 /// The profile alone says nothing about a running broker, so `broker` is
 /// unknown here; `mur agent doctor` is where "broker down" surfaces.
 fn pty_show_line(granted: bool) -> &'static str {
-    super::doctor::pty_line(granted, None).unwrap_or("pty: off")
+    super::doctor::pty_line(granted, None, false).unwrap_or("pty: off")
 }
 
 /// The wire names plus the two spellings people type for the fourth mode.
