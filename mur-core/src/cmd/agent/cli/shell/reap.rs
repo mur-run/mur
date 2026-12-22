@@ -30,9 +30,10 @@
 //!     sees a live claim on a child that is not reaped yet, or no claim; the
 //!     lock is never held across an `.await`. A `try_wait` error other than
 //!     `ECHILD` leaves the claim in place and is retried, because the child's
-//!     state is unconfirmed. The retries are bounded too: once they run out
-//!     the group is killed *while the claim is still held*, and only then is
-//!     the claim released and the wait failed, so the job still ends (#3007).
+//!     state is unconfirmed. The retries are bounded too: after enough
+//!     failures in a row the group is killed *while the claim is still
+//!     held*, and only then is the claim released and the wait failed, so
+//!     the job still ends (#3007).
 //!     There is no other reap path in this module.
 //! - **A dropped `Waiter`** (abort, runtime shutdown, a task dropped before
 //!   its first poll) first `SIGKILL`s the child's whole group while the
@@ -211,9 +212,12 @@ impl Waiter {
     /// critical section; the pause between attempts happens outside it.
     ///
     /// A `try_wait` error other than `ECHILD` keeps the claim and is retried,
-    /// at most `backoff.attempts` times in all. If it is still failing then,
-    /// the group is killed while the claim is still held — the child may be
-    /// alive, and a held claim means its number cannot have been reused — and
+    /// up to `backoff.attempts` failures in a row. An answer of "still
+    /// running" resets the count: the child is observable again, so a
+    /// long-lived job is not killed for errors scattered over its life
+    /// (#3027). If the run of failures reaches the bound, the group is killed
+    /// while the claim is still held — the child may be alive, and a held
+    /// claim means its number cannot have been reused — and
     /// only after that is the claim released and an error returned, so the
     /// job gets its `ShellDone` instead of waiting forever (#3007). The kill
     /// leaves the child a zombie nobody reaped, which keeps its number taken
@@ -250,12 +254,16 @@ impl Waiter {
                     self.released = true;
                     return Err(e);
                 }
-                Ok(None) => {}
+                Ok(None) => failures = 0,
                 // Unconfirmed: the child may be alive, so the claim stays.
                 Err(e) => {
                     failures += 1;
                     if failures >= backoff.attempts {
-                        return Err(self.give_up_unconfirmed(failures, e));
+                        return Err(self.give_up_unconfirmed(
+                            failures,
+                            e,
+                            super::run::signal_group,
+                        ));
                     }
                     tracing::debug!(pid = claim.pid(), error = %e, "shell: try_wait failed; retrying");
                 }
@@ -266,23 +274,84 @@ impl Waiter {
     }
 
     /// The end of [`Waiter::reap_unconfirmed`]'s retries: kill the group under
-    /// the still-held claim, then release it, and say why the wait failed.
+    /// the still-held claim, then release it, and say why the wait failed and
+    /// whether the kill went through.
+    ///
+    /// `kill` is `signal_group`, injectable so a test can refuse the kill.
     #[cfg(unix)]
-    fn give_up_unconfirmed(&mut self, failures: usize, last: std::io::Error) -> std::io::Error {
-        let killed = super::run::signal_group(self.claim, super::run::SIGKILL_NUM);
+    fn give_up_unconfirmed(
+        &mut self,
+        failures: usize,
+        last: std::io::Error,
+        kill: impl FnOnce(OwnedPid, i32) -> bool,
+    ) -> std::io::Error {
+        let killed = kill(self.claim, super::run::SIGKILL_NUM);
         tracing::warn!(
             pid = self.claim.pid(),
             failures,
             killed,
             error = %last,
-            "shell: try_wait keeps failing; killed the group under its claim and gave up the wait"
+            "shell: try_wait keeps failing; signalled the group under its claim and gave up the wait"
         );
         // After the kill, never before: the claim is what kept the number ours.
         self.release();
-        std::io::Error::other(format!(
-            "exit not confirmed after {failures} failed reaps; process group killed: {last}"
-        ))
+        std::io::Error::other(UnconfirmedExit {
+            failures,
+            killed,
+            last,
+        })
     }
+}
+
+/// Why a wait gave up: the child's exit status was never observed, and its
+/// group was sent `SIGKILL` to end the job. Carried inside the `io::Error` so
+/// the card can tell it from a job that a signal ended (#3027).
+#[cfg(unix)]
+#[derive(Debug)]
+struct UnconfirmedExit {
+    failures: usize,
+    /// `signal_group`'s answer: `false` means a live group may remain.
+    killed: bool,
+    last: std::io::Error,
+}
+
+#[cfg(unix)]
+impl std::fmt::Display for UnconfirmedExit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "exit not confirmed after {} failed reaps in a row; process group {}: {}",
+            self.failures,
+            if self.killed {
+                "killed"
+            } else {
+                "could not be killed"
+            },
+            self.last
+        )
+    }
+}
+
+#[cfg(unix)]
+impl std::error::Error for UnconfirmedExit {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.last)
+    }
+}
+
+/// `Some` if a failed [`Waiter::wait`] is the give-up described by
+/// [`UnconfirmedExit`], holding whether its group was killed.
+#[cfg(unix)]
+pub(super) fn unconfirmed_kill(e: &std::io::Error) -> Option<bool> {
+    e.get_ref()?
+        .downcast_ref::<UnconfirmedExit>()
+        .map(|u| u.killed)
+}
+
+/// Windows waits through tokio alone and never gives up this way.
+#[cfg(not(unix))]
+pub(super) fn unconfirmed_kill(_: &std::io::Error) -> Option<bool> {
+    None
 }
 
 impl Drop for Waiter {

@@ -264,6 +264,92 @@ async fn a_persistent_try_wait_error_kills_under_the_claim_and_ends() {
         .expect("still our unreaped child");
     assert!(!owned::owns(claim), "claim kept after the group was killed");
     assert!(waiter.released, "the waiter forgot it released the claim");
+    // #3027: the card must not pass this off as a job a signal ended.
+    assert_eq!(
+        super::super::run::end_of_wait(Err(err)),
+        super::super::run::ShellEnd::Unconfirmed { killed: true }
+    );
+}
+
+/// #3027: a refused kill (`EPERM`) is not reported as a kill. The claim is
+/// still held when the kill is tried and is given up either way.
+#[tokio::test]
+async fn a_refused_kill_is_not_reported_as_killed() {
+    let mut waiter = spawn("exec sleep 30", None).await.expect("spawn");
+    let claim = waiter.claim();
+    let mut tried = None;
+    let err = waiter.give_up_unconfirmed(
+        FAST.attempts,
+        std::io::Error::other("injected try_wait failure"),
+        |c, sig| {
+            tried = Some((c == claim, sig, owned::owns(c)));
+            false
+        },
+    );
+    // Nothing was really signalled: end the child before asserting.
+    waiter.child_mut().start_kill().expect("kill child");
+    assert_eq!(tried, Some((true, SIGKILL_NUM, true)));
+    assert!(!owned::owns(claim), "claim kept after giving up");
+    assert!(err.to_string().contains("could not be killed"), "{err}");
+    assert_eq!(
+        super::super::run::end_of_wait(Err(err)),
+        super::super::run::ShellEnd::Unconfirmed { killed: false }
+    );
+}
+
+/// #3027: only failures in a row count as a stall. Errors alternating with
+/// "still running" add up to far more than the bound, yet the job is neither
+/// killed nor given up, and its own exit code is reported.
+#[tokio::test]
+async fn a_running_answer_resets_the_failure_count() {
+    let mut waiter = spawn("exit 7", None).await.expect("spawn");
+    let claim = waiter.claim();
+    let flaky_calls = 4 * FAST.attempts;
+    let mut calls = 0usize;
+    let flaky = move |child: &mut tokio::process::Child| {
+        calls += 1;
+        if calls > flaky_calls {
+            child.try_wait()
+        } else if calls.is_multiple_of(2) {
+            Ok(None)
+        } else {
+            Err(std::io::Error::from_raw_os_error(libc::EIO))
+        }
+    };
+    let status = tokio::time::timeout(LIMIT, waiter.reap_unconfirmed(FAST, flaky))
+        .await
+        .expect("reaped")
+        .expect("scattered errors must not end the wait");
+    assert_eq!(status.code(), Some(7));
+    assert!(!owned::owns(claim));
+}
+
+/// #3027: the reset restarts the count, it does not switch the bound off. A
+/// run one short of the bound, one "still running", then failures for good:
+/// the wait ends after a full new run of them.
+#[tokio::test]
+async fn a_stall_after_a_reset_still_gives_up() {
+    let mut waiter = spawn("sleep 30", None).await.expect("spawn");
+    let claim = waiter.claim();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&calls);
+    let flaky = move |_: &mut tokio::process::Child| {
+        if seen.fetch_add(1, Ordering::SeqCst) + 1 == FAST.attempts {
+            Ok(None)
+        } else {
+            Err(std::io::Error::from_raw_os_error(libc::EIO))
+        }
+    };
+    let err = tokio::time::timeout(LIMIT, waiter.reap_unconfirmed(FAST, flaky))
+        .await
+        .expect("a stall after a reset must not hang the wait")
+        .expect_err("an unconfirmed reap is not a status");
+    assert_eq!(calls.load(Ordering::SeqCst), 2 * FAST.attempts);
+    assert!(!owned::owns(claim));
+    assert_eq!(
+        super::super::run::end_of_wait(Err(err)),
+        super::super::run::ShellEnd::Unconfirmed { killed: true }
+    );
 }
 
 /// The fallback boundary: a cancel that races the reap is refused, because
