@@ -91,14 +91,19 @@ async fn launch_real(
     tx: &mpsc::Sender<StreamMsg>,
     rx: &mut mpsc::Receiver<StreamMsg>,
 ) -> u32 {
-    // Short foreground sleeps, not `sleep 30 & wait`: a TERM that lands after
-    // `ready` but before `wait` blocks is only noted by bash 3.2 (macOS), which
-    // then sleeps in `wait` with the trap still pending, so the job sat out the
-    // whole grace (#3044). Here a pending trap runs when the current sleep
-    // returns, whenever the signal landed. Bounded, about 30 s.
+    // Short foreground sleeps, not `sleep 30 & wait`: with the latter, a TERM
+    // sent right after `ready` sometimes left bash 3.2 (macOS) in `wait` with
+    // its trap not run, so the job sat out the whole grace (#3044). A trap
+    // that is pending here runs once the current sleep returns.
+    // POSIX only promises whole seconds, so fractional `sleep` is probed first
+    // (before `ready`); otherwise the loop would spin and end early. The loop
+    // is bounded at about 30 s either way.
     jobs_cmd::launch(
         app,
-        &format!("{cmd}; echo ready; i=0; while [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done"),
+        &format!(
+            "n=0.05; max=600; sleep $n 2>/dev/null || {{ n=1; max=30; }}; {cmd}; echo ready; \
+             i=0; while [ $i -lt $max ]; do sleep $n; i=$((i+1)); done"
+        ),
         true,
         tx,
     )
