@@ -48,10 +48,12 @@ fn slave_grant_always_requires_the_extension() {
     }
 }
 
-/// Last-match-wins: the PTY allows must follow the `/` write deny and come
-/// before the D4 read deny.
+/// Last-match-wins: the PTY allows must follow both the `/` write deny and
+/// the D4 read deny. Before the D4 deny, that deny would also refuse the
+/// agent's own slave and `openpty` would fail with EPERM. The extension in
+/// the slave grant is what keeps the user's ttys denied.
 #[test]
-fn pty_rules_sit_between_write_baseline_and_tty_deny() {
+fn pty_rules_follow_write_baseline_and_tty_deny() {
     let p = profile(true);
     let lines: Vec<&str> = p.lines().collect();
     let pos = |needle: &str| lines.iter().position(|l| *l == needle).unwrap();
@@ -60,10 +62,40 @@ fn pty_rules_sit_between_write_baseline_and_tty_deny() {
     for rule in pty_allow_rules() {
         let at = pos(&rule);
         assert!(
-            baseline < at && at < deny,
-            "{rule} at {at}, want {baseline}<_<{deny}"
+            baseline < at && deny < at,
+            "{rule} at {at}, want after {baseline} and {deny}"
         );
     }
+}
+
+/// A user `fs_deny` on a PTY device still wins under `pty`: the allows land
+/// after the `fs_deny` block, so it is re-asserted after them.
+#[test]
+fn user_fs_deny_on_ptmx_beats_the_pty_allows() {
+    let p = build_sbpl_profile(&SandboxPolicy {
+        pty: true,
+        fs_deny: vec![PathBuf::from("/dev/ptmx"), PathBuf::from("/Users/x/secret")],
+        ..SandboxPolicy::default()
+    });
+    let lines: Vec<&str> = p.lines().collect();
+    let last = |needle: &str| lines.iter().rposition(|l| *l == needle).unwrap();
+    let allows = pty_allow_rules().map(|r| last(&r));
+    for deny in [
+        "(deny file-read* (subpath \"/dev/ptmx\"))",
+        "(deny file-write* (subpath \"/dev/ptmx\"))",
+    ] {
+        let at = last(deny);
+        assert!(
+            allows.iter().all(|a| *a < at),
+            "{deny} at {at} is overridden by a PTY allow at {allows:?}"
+        );
+    }
+    // A deny outside /dev is not re-emitted after the PTY block.
+    let secret = last("(deny file-read* (subpath \"/Users/x/secret\"))");
+    assert!(
+        allows.iter().all(|a| *a > secret),
+        "non-/dev deny re-emitted"
+    );
 }
 
 // --- Sealed end to end: re-exec this test binary, seal, then probe. ---
@@ -78,6 +110,14 @@ const EXIT_OWN_SLAVE_BROKEN: i32 = 44;
 const EXIT_FOREIGN_READ_OPEN: i32 = 45;
 const EXIT_FOREIGN_WRITE_OPEN: i32 = 46;
 const EXIT_SCRIPT_FAILED: i32 = 47;
+/// A refusal that was not the sandbox's EPERM proves nothing about the seal.
+const EXIT_WRONG_ERROR: i32 = 48;
+
+/// The seal refuses with EPERM; any other error (ENOENT, EBADF…) would let a
+/// broken probe pass as a refusal.
+fn sandbox_denied(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::PermissionDenied
+}
 
 /// Each probe is `<mode>` or `<mode>:<foreign tty path>`.
 fn child(spec: &str) -> ! {
@@ -90,9 +130,13 @@ fn child(spec: &str) -> ! {
     let own = try_openpty();
     match (pty, own) {
         (false, Ok(_)) => std::process::exit(EXIT_OPENPTY_SUCCEEDED),
-        (false, Err(e)) => {
+        (false, Err(e)) if sandbox_denied(&e) => {
             eprintln!("probe: openpty refused without pty: {e}");
             std::process::exit(EXIT_OK);
+        }
+        (false, Err(e)) => {
+            eprintln!("probe: openpty failed, but not with EPERM: {e}");
+            std::process::exit(EXIT_WRONG_ERROR);
         }
         (true, Err(e)) => {
             eprintln!("probe: openpty failed: {e}");
@@ -120,15 +164,22 @@ fn child(spec: &str) -> ! {
         }
     }
     if !foreign.is_empty() {
-        if std::fs::File::open(foreign).is_ok() {
-            std::process::exit(EXIT_FOREIGN_READ_OPEN);
-        }
-        if std::fs::OpenOptions::new()
-            .write(true)
-            .open(foreign)
-            .is_ok()
-        {
-            std::process::exit(EXIT_FOREIGN_WRITE_OPEN);
+        let opens = [
+            (std::fs::File::open(foreign), EXIT_FOREIGN_READ_OPEN),
+            (
+                std::fs::OpenOptions::new().write(true).open(foreign),
+                EXIT_FOREIGN_WRITE_OPEN,
+            ),
+        ];
+        for (open, opened) in opens {
+            match open {
+                Ok(_) => std::process::exit(opened),
+                Err(e) if sandbox_denied(&e) => {}
+                Err(e) => {
+                    eprintln!("probe: foreign {foreign} failed, but not with EPERM: {e}");
+                    std::process::exit(EXIT_WRONG_ERROR);
+                }
+            }
         }
     }
     std::process::exit(EXIT_OK);
@@ -183,11 +234,25 @@ fn try_openpty() -> std::io::Result<Pty> {
     })
 }
 
+/// `true` = skip: the test process is already sealed and macOS refuses a
+/// nested `sandbox_init` (#1697). Under `CI` that would hide a regression in
+/// the PTY rules behind a green run, so it panics there instead.
+fn sealed_skip() -> bool {
+    if !current_process_sealed() {
+        return false;
+    }
+    assert!(
+        std::env::var_os("CI").is_none(),
+        "test process is already sealed under CI, so the PTY seal tests cannot run (#1697)"
+    );
+    eprintln!("skip: already sealed; macOS refuses a nested sandbox_init (#1697)");
+    true
+}
+
 /// Runs `test` in a sealed child with `spec`; `None` when the test process
 /// is itself sealed (macOS refuses a nested `sandbox_init`, #1697).
 fn run_child(test: &str, spec: &str) -> Option<(Option<i32>, String)> {
-    if current_process_sealed() {
-        eprintln!("skip: already sealed; macOS refuses a nested sandbox_init (#1697)");
+    if sealed_skip() {
         return None;
     }
     let out = Command::new(std::env::current_exe().unwrap())
@@ -239,8 +304,7 @@ fn sealed_with_pty_cannot_open_a_foreign_tty() {
     if let Some(spec) = std::env::var_os(CHILD_ENV) {
         child(&spec.to_string_lossy());
     }
-    if current_process_sealed() {
-        eprintln!("skip: already sealed; macOS refuses a nested sandbox_init (#1697)");
+    if sealed_skip() {
         return;
     }
     let foreign = try_openpty().expect("unsealed openpty");

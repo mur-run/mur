@@ -325,12 +325,6 @@ pub fn build_sbpl_profile(policy: &SandboxPolicy) -> String {
         lines.push(format!("(allow file-write* (subpath \"{p}\"))"));
     }
 
-    // Agent-owned PTYs: after the write allows (the slave grant must beat the
-    // `/` write deny), before every deny (the user-tty read deny must win).
-    if policy.pty {
-        lines.extend(pty_allow_rules());
-    }
-
     // Deny reads (and keep an explicit write-deny) on sensitive paths.
     // Emitted AFTER the write allows: SBPL is last-match-wins, so a denied
     // path nested inside a granted write subtree (e.g. the agent's own
@@ -421,7 +415,9 @@ pub fn build_sbpl_profile(policy: &SandboxPolicy) -> String {
     // sibling keys below there is no enumeration and no after-seal gap.
     // Emitted with the same last-match-wins reasoning: after every allow.
     // Nothing after this block may emit an `allow file-write*`: it would beat
-    // these denies and a user `fs_deny` alike (spec R7-1).
+    // these denies and a user `fs_deny` alike (spec R7-1). The one exception
+    // is the PTY block below, and it re-asserts every user `fs_deny` it could
+    // reach right after itself.
     for p in policy.launch_chain.credential_paths() {
         let p = sbpl_escape(&p.to_string_lossy());
         lines.push(format!("(deny file-read* (subpath \"{p}\"))"));
@@ -432,6 +428,15 @@ pub fn build_sbpl_profile(policy: &SandboxPolicy) -> String {
     }
     lines.extend(compress_store_denies(&policy.launch_chain));
     lines.push(user_tty_read_deny());
+
+    // Agent-owned PTYs: after the user-tty read deny, or last-match-wins
+    // refuses the agent's own slave and `openpty` fails with EPERM. Safe
+    // there because the slave grant requires the PTY extension, which only
+    // a slave this process allocated carries; the user's ttys stay denied.
+    if policy.pty {
+        lines.extend(pty_allow_rules());
+        lines.extend(user_dev_denies(policy));
+    }
 
     // No-delete paths (#2582): writable, but unlink/rmdir is refused whatever
     // spelling the agent uses. Last-match-wins, so this must follow every
@@ -587,6 +592,31 @@ pub(crate) fn pty_allow_rules() -> [String; 3] {
             "(allow file-read* file-write* file-ioctl (require-all (regex #\"{USER_TTY_REGEX}\") (extension \"{PTY_EXTENSION}\")))"
         ),
     ]
+}
+
+/// Device root every PTY allow lives under (`/dev/ptmx`, `/dev/ttysN`).
+const PTY_DEV_ROOT: &str = "/dev";
+
+/// User `fs_deny` paths the PTY allows could override, re-asserted after
+/// them so an explicit deny still wins (last-match-wins). Only paths that
+/// overlap `/dev` — an ancestor of it (`/`) or a path inside it — can be
+/// reached by those allows; re-asserting anything else here would also undo
+/// the own-home re-allow above. `/` itself is skipped: it is never a
+/// meaningful `fs_deny` and denying it would refuse every read.
+fn user_dev_denies(policy: &SandboxPolicy) -> Vec<String> {
+    let dev = Path::new(PTY_DEV_ROOT);
+    policy
+        .fs_deny
+        .iter()
+        .filter(|p| p.parent().is_some() && (p.starts_with(dev) || dev.starts_with(p)))
+        .flat_map(|path| {
+            let p = sbpl_escape(&path.to_string_lossy());
+            [
+                format!("(deny file-read* (subpath \"{p}\"))"),
+                format!("(deny file-write* (subpath \"{p}\"))"),
+            ]
+        })
+        .collect()
 }
 
 /// SBPL's `localhost` host means "any address of THIS machine", not just

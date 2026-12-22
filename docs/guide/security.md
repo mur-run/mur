@@ -388,7 +388,10 @@
   MUR consent prompt run inside one refuses. On macOS the grant is scoped by
   the kernel to PTYs the agent allocated itself. On Linux it is recorded but
   has no effect yet — `mur agent doctor` shows `pty: on (Linux broker not
-  available yet)`. Give tmux a socket under the agent's own `$TMPDIR`
+  available yet)`. FreeBSD has no agent sandbox at all, so there the agent
+  is not confined either way and doctor says `pty: on (no sandbox on this
+  platform: nothing is enforced)`. A path you list under `fs_deny` (for
+  example `/dev/ptmx`) still wins over the grant. Give tmux a socket under the agent's own `$TMPDIR`
   (`tmux -S "$TMPDIR/<name>.sock"`), never the shared default.
 - **A sealed agent's commits still refresh `mur project search`** — the
   `post-commit` hook re-indexes the repo, but a sealed agent can't write

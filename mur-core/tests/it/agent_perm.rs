@@ -417,3 +417,47 @@ fn perm_show_reports_the_intent_check_state() {
     assert!(on.contains("timeout_ms: 1500"), "enabled: {on}");
     assert!(!on.contains("intent_check: off"), "enabled: {on}");
 }
+
+/// Review on #3019: spec 2026-12-06 says `perm` shows `pty: on`. The field is
+/// skipped when false, so the text output must say `pty: off` on its own.
+#[test]
+fn perm_show_reports_the_pty_state() {
+    let mur_home = TempDir::new().unwrap();
+    let bin_dir = TempDir::new().unwrap();
+    mur_create(mur_home.path(), bin_dir.path(), "agent_x");
+
+    let show = |args: &[&str]| {
+        let out = run(mur_home.path(), args);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    let off = show(&["agent", "perm", "show", "agent_x"]);
+    assert!(off.lines().any(|l| l == "pty: off"), "default: {off}");
+
+    let path = mur_home.path().join("agents/agent_x/profile.yaml");
+    let mut p = read_profile(mur_home.path(), "agent_x");
+    p.entitlements.processes.pty = true;
+    std::fs::write(&path, serde_yaml_ng::to_string(&p).unwrap()).unwrap();
+
+    for args in [
+        &["agent", "perm", "show", "agent_x"][..],
+        &["agent", "perm", "show", "agent_x", "processes"][..],
+    ] {
+        let on = show(args);
+        assert!(
+            on.lines().any(|l| l.starts_with("pty: on")),
+            "granted: {on}"
+        );
+        assert!(!on.contains("pty: off"), "granted: {on}");
+    }
+    let net = show(&["agent", "perm", "show", "agent_x", "network"]);
+    assert!(
+        !net.contains("pty:"),
+        "other sections stay unchanged: {net}"
+    );
+}

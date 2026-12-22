@@ -97,13 +97,19 @@ pub fn missing_authoring_grants(
 /// Doctor row for `processes.pty` (spec 2026-12-06 D5, D2L). `broker` is
 /// the running agent's recorded broker state (`SandboxRecord::pty_broker`):
 /// only `Some(false)` is a finding, so a lock from before the field existed
-/// or a platform without a broker reads as plain "on".
+/// reads as plain "on". Platforms with no sandbox at all (FreeBSD) say so,
+/// so a bare "on" is never misread as an enforced boundary.
 pub fn pty_line(granted: bool, broker: Option<bool>) -> Option<&'static str> {
-    match (granted, broker) {
-        (false, _) => None,
-        (true, Some(false)) => Some("pty: on (broker down)"),
-        (true, _) => Some("pty: on"),
+    if !granted {
+        return None;
     }
+    Some(if !cfg!(any(target_os = "macos", target_os = "linux")) {
+        "pty: on (no sandbox on this platform: nothing is enforced)"
+    } else if broker == Some(false) {
+        "pty: on (broker down)"
+    } else {
+        "pty: on"
+    })
 }
 
 pub fn build_row(name: &str, lock: &LockFile, disk_sha: &str, profile_drift: bool) -> AgentRow {
@@ -289,6 +295,7 @@ pub fn cmd_doctor(json: bool, fix: bool) -> Result<()> {
                             "path": p.display().to_string(),
                         }))
                         .collect::<Vec<_>>(),
+                    "pty": pty(&r.name).is_some(),
                 })
             })
             .collect();
@@ -646,9 +653,13 @@ mod tests {
     fn pty_line_only_when_granted() {
         assert_eq!(pty_line(false, None), None);
         assert_eq!(pty_line(false, Some(false)), None);
-        assert_eq!(pty_line(true, None), Some("pty: on"));
-        assert_eq!(pty_line(true, Some(true)), Some("pty: on"));
-        assert_eq!(pty_line(true, Some(false)), Some("pty: on (broker down)"));
+        let sandboxed = cfg!(any(target_os = "macos", target_os = "linux"));
+        assert_eq!(pty_line(true, None) == Some("pty: on"), sandboxed);
+        assert_eq!(pty_line(true, Some(true)) == Some("pty: on"), sandboxed);
+        assert_eq!(
+            pty_line(true, Some(false)) == Some("pty: on (broker down)"),
+            sandboxed
+        );
     }
 
     #[test]
