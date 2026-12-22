@@ -16,9 +16,11 @@
 use mur_agent_runtime::sandbox::SandboxPolicy;
 use mur_common::AgentProfile;
 use mur_common::agent::SpawnMode;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 const CHILD_ENV: &str = "MUR_PR2_PTY_CONSENT_PROBE";
@@ -32,8 +34,18 @@ const EXIT_NOT_ENFORCING: i32 = 62;
 const EXIT_SCRIPT_FAILED: i32 = 63;
 const EXIT_NOT_REFUSED: i32 = 64;
 
-/// Runs `mur agent perm allow-pty <name>` on a fresh PTY via `script`, with
-/// `yes` typed in. Returns the transcript.
+/// Start of the consent prompt in `cmd/consent.rs`.
+const PROMPT: &str = "Type 'yes'";
+/// Upper bound for one `script` run; a hang fails instead of stalling CI.
+const RUN_DEADLINE: Duration = Duration::from_secs(60);
+
+/// Runs `mur agent perm allow-pty <name>` on a fresh PTY via `script` and
+/// types `yes` once the prompt is on screen. Returns the transcript.
+///
+/// `yes` is written only after the prompt shows, and stdin stays open until
+/// `script` exits: on EOF `script` writes VEOF to the PTY, and on the macOS
+/// CI runners that `^D` reached the line discipline ahead of an early `yes`,
+/// so the prompt read an empty line and cancelled.
 fn allow_pty_in_script(mur_home: &Path, name: &str) -> std::io::Result<String> {
     let mut child = Command::new(SCRIPT)
         .args(["-q", "/dev/null", env!("CARGO_BIN_EXE_mur")])
@@ -43,17 +55,51 @@ fn allow_pty_in_script(mur_home: &Path, name: &str) -> std::io::Result<String> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
-    child
-        .stdin
-        .take()
-        .expect("piped stdin")
-        .write_all(b"yes\n")?;
-    let out = child.wait_with_output()?;
-    Ok(format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    ))
+    let mut stdin = child.stdin.take().expect("piped stdin");
+    let (tx, rx) = mpsc::channel::<Vec<u8>>();
+    let pumps: Vec<_> = [
+        Box::new(child.stdout.take().expect("piped stdout")) as Box<dyn Read + Send>,
+        Box::new(child.stderr.take().expect("piped stderr")),
+    ]
+    .into_iter()
+    .map(|mut r| {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while let Ok(n @ 1..) = r.read(&mut buf) {
+                if tx.send(buf[..n].to_vec()).is_err() {
+                    break;
+                }
+            }
+        })
+    })
+    .collect();
+    drop(tx);
+
+    let deadline = Instant::now() + RUN_DEADLINE;
+    let mut transcript = Vec::new();
+    let mut typed = false;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(left) {
+            Ok(chunk) => transcript.extend_from_slice(&chunk),
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let _ = child.kill();
+                break;
+            }
+        }
+        if !typed && String::from_utf8_lossy(&transcript).contains(PROMPT) {
+            stdin.write_all(b"yes\n")?;
+            typed = true;
+        }
+    }
+    child.wait()?;
+    drop(stdin);
+    for p in pumps {
+        let _ = p.join();
+    }
+    Ok(String::from_utf8_lossy(&transcript).into_owned())
 }
 
 fn child(mur_home: &Path, name: &str) -> ! {

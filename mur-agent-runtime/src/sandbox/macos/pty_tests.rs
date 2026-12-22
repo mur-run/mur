@@ -48,10 +48,12 @@ fn slave_grant_always_requires_the_extension() {
     }
 }
 
-/// Last-match-wins: the PTY allows must follow the `/` write deny and come
-/// before the D4 read deny.
+/// Last-match-wins: the PTY allows must follow both the `/` write deny and
+/// the D4 read deny. Before the D4 deny, that deny would also refuse the
+/// agent's own slave and `openpty` would fail with EPERM. The extension in
+/// the slave grant is what keeps the user's ttys denied.
 #[test]
-fn pty_rules_sit_between_write_baseline_and_tty_deny() {
+fn pty_rules_follow_write_baseline_and_tty_deny() {
     let p = profile(true);
     let lines: Vec<&str> = p.lines().collect();
     let pos = |needle: &str| lines.iter().position(|l| *l == needle).unwrap();
@@ -60,8 +62,8 @@ fn pty_rules_sit_between_write_baseline_and_tty_deny() {
     for rule in pty_allow_rules() {
         let at = pos(&rule);
         assert!(
-            baseline < at && at < deny,
-            "{rule} at {at}, want {baseline}<_<{deny}"
+            baseline < at && deny < at,
+            "{rule} at {at}, want after {baseline} and {deny}"
         );
     }
 }

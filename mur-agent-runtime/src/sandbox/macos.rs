@@ -325,12 +325,6 @@ pub fn build_sbpl_profile(policy: &SandboxPolicy) -> String {
         lines.push(format!("(allow file-write* (subpath \"{p}\"))"));
     }
 
-    // Agent-owned PTYs: after the write allows (the slave grant must beat the
-    // `/` write deny), before every deny (the user-tty read deny must win).
-    if policy.pty {
-        lines.extend(pty_allow_rules());
-    }
-
     // Deny reads (and keep an explicit write-deny) on sensitive paths.
     // Emitted AFTER the write allows: SBPL is last-match-wins, so a denied
     // path nested inside a granted write subtree (e.g. the agent's own
@@ -432,6 +426,14 @@ pub fn build_sbpl_profile(policy: &SandboxPolicy) -> String {
     }
     lines.extend(compress_store_denies(&policy.launch_chain));
     lines.push(user_tty_read_deny());
+
+    // Agent-owned PTYs: after the user-tty read deny, or last-match-wins
+    // refuses the agent's own slave and `openpty` fails with EPERM. Safe
+    // there because the slave grant requires the PTY extension, which only
+    // a slave this process allocated carries; the user's ttys stay denied.
+    if policy.pty {
+        lines.extend(pty_allow_rules());
+    }
 
     // No-delete paths (#2582): writable, but unlink/rmdir is refused whatever
     // spelling the agent uses. Last-match-wins, so this must follow every
