@@ -233,6 +233,7 @@ mod tests {
         let (_dir, h) = hook();
         let h = h.with_routes(RetrieveRoutes {
             mcp: false,
+            mcp_tools: Vec::new(),
             bash: Some(bash),
         });
         let mut ctx = HookCtx::for_test_with_home(PathBuf::new(), 0);

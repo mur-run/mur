@@ -5,6 +5,8 @@ use std::time::Duration;
 use mur_common::agent::AgentProfile;
 use mur_common::companion::Formality;
 
+use mur_common::mcp_naming::{sanitize_server, wire_name};
+
 use super::mur_route::MurCliRoute;
 use super::{
     Hook, HookChain, b0::B0SafetyHook, companion_voice::CompanionVoiceHook, ledger::LedgerHook,
@@ -14,7 +16,7 @@ use crate::companion::voice::{VoiceInput, compose_with_overrides};
 use crate::voice::stt::{VadGate, WhisperStt};
 
 /// Tool name `mur-mcp-server` serves the stub's retrieval route under.
-pub(crate) const RETRIEVE_TOOL: &str = "mur_retrieve";
+const RETRIEVE_TOOL: &str = "mur_retrieve";
 
 /// Whether `profile` has any way to read an offloaded output back: the `bash`
 /// builtin running `mur retrieve <hash>`, or a `mur-mcp-server` entry
@@ -37,11 +39,23 @@ fn retrieval_routes<B>(
     use mur_common::agent::{ToolPolicy, resolve_tool_policy_opt};
     let rules = &profile.entitlements.tools;
     let open = |tool: &str| resolve_tool_policy_opt(rules, tool) != Some(ToolPolicy::Deny);
-    let mcp = profile.mcp_servers.iter().any(|m| {
-        is_mcp_server_bin(&m.command) && open(&format!("mcp__{}__{RETRIEVE_TOOL}", m.name))
-    });
+    // The wire name each eligible server's `mur_retrieve` reaches the model
+    // under — the same encoding the tool registry uses, so a request's tool
+    // list can be matched against it exactly (#2951 review).
+    let mcp_tools: Vec<String> = profile
+        .mcp_servers
+        .iter()
+        .filter(|m| is_mcp_server_bin(&m.command))
+        .map(|m| wire_name(&sanitize_server(&m.name), RETRIEVE_TOOL))
+        .filter(|wire| open(wire))
+        .collect();
+    let mcp = !mcp_tools.is_empty();
     let bash = if open("bash") { bash_route() } else { None };
-    (mcp || bash.is_some()).then_some(RetrieveRoutes { mcp, bash })
+    (mcp || bash.is_some()).then_some(RetrieveRoutes {
+        mcp,
+        mcp_tools,
+        bash,
+    })
 }
 
 /// The agent's retrieval routes, with "no route at all" as an empty value
@@ -52,6 +66,7 @@ pub(crate) fn retrieve_routes(profile: &AgentProfile, agent_home: &Path) -> Retr
     retrieval_routes(profile, || MurCliRoute::for_agent(profile, agent_home)).unwrap_or(
         RetrieveRoutes {
             mcp: false,
+            mcp_tools: Vec::new(),
             bash: None,
         },
     )
@@ -71,7 +86,34 @@ pub(crate) fn retrievable_from_anywhere(profile: &AgentProfile) -> bool {
 #[derive(Debug, Clone)]
 pub struct RetrieveRoutes<B = MurCliRoute> {
     pub mcp: bool,
+    /// Wire names (`mcp__<sanitized server>__mur_retrieve`) of the eligible
+    /// servers' retrieval tools. `mcp` is `!mcp_tools.is_empty()`; the names
+    /// let a caller check that THIS server's tool is offered, not merely a
+    /// same-named one from another server.
+    pub mcp_tools: Vec<String>,
     pub bash: Option<B>,
+}
+
+impl<B: Clone> RetrieveRoutes<B> {
+    /// These routes narrowed to the ones `offered` (one request's tool
+    /// names) actually carries: an MCP route only through its own server's
+    /// exact wire name, the bash route only if `bash` is offered.
+    pub fn offered<'a>(&self, offered: impl Iterator<Item = &'a str> + Clone) -> Self {
+        let mcp_tools: Vec<String> = self
+            .mcp_tools
+            .iter()
+            .filter(|w| offered.clone().any(|o| o == w.as_str()))
+            .cloned()
+            .collect();
+        Self {
+            mcp: !mcp_tools.is_empty(),
+            mcp_tools,
+            bash: self
+                .bash
+                .clone()
+                .filter(|_| offered.clone().any(|o| o == crate::tools::bash::BASH)),
+        }
+    }
 }
 
 impl RetrieveRoutes {
@@ -83,9 +125,10 @@ impl RetrieveRoutes {
     /// Can the model open an offload from a turn running in `cwd` with
     /// `bash_path`? An MCP route always can. The bash route resolves `mur`
     /// against that cwd (relative PATH components) on that PATH; with either
-    /// unknown it is not trusted. The one decision behind both
-    /// `CompressHook` and the gateway's `x-mur-retrievable` header, so they
-    /// cannot disagree.
+    /// unknown it is not trusted. `CompressHook` and the gateway's
+    /// `x-mur-retrievable` share this cwd/PATH reachability check; the
+    /// gateway path additionally narrows the routes to the tools its request
+    /// offers ([`Self::offered`]), so its answer can be a stricter no.
     pub fn reachable_from(&self, cwd: Option<&Path>, bash_path: Option<&str>) -> bool {
         self.mcp
             || self
@@ -307,6 +350,28 @@ mod retrieve_tests {
             !agent_can_retrieve(&p, || true),
             "a lookalike script is not the server"
         );
+    }
+
+    /// #2951 review r3: the route remembers each eligible server's own wire
+    /// name, sanitized the way the registry names it, so a request that
+    /// offers only another server's `mur_retrieve` does not count.
+    #[test]
+    fn the_route_is_matched_by_the_eligible_servers_wire_name() {
+        let mut p = AgentProfile::default_for_tests();
+        p.entitlements.tools = vec![rule("bash", ToolPolicy::Deny)];
+        p.mcp_servers = vec![
+            server("mur/tools", "mur-mcp-server"),
+            server("other", "/usr/bin/other-mcp"),
+        ];
+        let routes = retrieval_routes::<()>(&p, || None).expect("an MCP route");
+        assert_eq!(
+            routes.mcp_tools,
+            vec!["mcp__mur_tools__mur_retrieve".to_owned()]
+        );
+        let offered = |names: &[&'static str]| routes.offered(names.iter().copied()).mcp;
+        assert!(offered(&["mcp__mur_tools__mur_retrieve"]));
+        assert!(!offered(&["mcp__other__mur_retrieve"]));
+        assert!(!offered(&[]));
     }
 
     #[test]

@@ -10,6 +10,25 @@ use crate::llm::{LlmClient, LlmError, LlmRequest, LlmResponse, ToolDef};
 #[derive(Default)]
 struct Recording(Mutex<Vec<Option<bool>>>);
 
+/// Records `(offers tools, retrievable)` for every request, so the
+/// graceful-exit summary can be told apart from a work turn.
+#[derive(Default)]
+struct RecordingAll(Mutex<Vec<(bool, Option<bool>)>>);
+
+#[async_trait::async_trait]
+impl LlmClient for RecordingAll {
+    async fn generate(&self, req: LlmRequest) -> Result<LlmResponse, LlmError> {
+        self.0
+            .lock()
+            .unwrap()
+            .push((!req.tools.is_empty(), req.retrievable));
+        Ok(end_turn_response("summary"))
+    }
+    fn model_name(&self) -> &str {
+        "recording-all"
+    }
+}
+
 #[async_trait::async_trait]
 impl LlmClient for Recording {
     async fn generate(&self, req: LlmRequest) -> Result<LlmResponse, LlmError> {
@@ -54,6 +73,7 @@ fn bash_route(home: &std::path::Path) -> RetrieveRoutes {
     p.entitlements.processes.spawn.mode = mur_common::agent::SpawnMode::Any;
     RetrieveRoutes {
         mcp: false,
+        mcp_tools: Vec::new(),
         bash: MurCliRoute::new(&p, home, std::ffi::OsStr::new(".")),
     }
 }
@@ -99,4 +119,51 @@ async fn the_bash_route_is_judged_on_this_turns_path() {
 
     assert_eq!(turn_with_path(with_mur.path()).await, vec![Some(true)]);
     assert_eq!(turn_with_path(without.path()).await, vec![Some(false)]);
+}
+
+/// #2951 review r2 (A), at the real call site: an unattended turn whose
+/// deadline has already passed makes exactly one request — the graceful-exit
+/// summary, which offers no tools — and it must say `0` even for an agent
+/// whose bash route is reachable, because nothing in it can open a hash.
+#[tokio::test]
+async fn the_graceful_exit_summary_says_it_cannot_retrieve() {
+    let home = tempfile::tempdir().unwrap();
+    let with_mur = tempfile::tempdir().unwrap();
+    let f = with_mur.path().join(CLI);
+    std::fs::write(&f, b"").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let llm = Arc::new(RecordingAll::default());
+    let vault = Arc::new(crate::secrets::SecretVault::new());
+    vault
+        .set("PATH", &with_mur.path().to_string_lossy())
+        .unwrap();
+    let cwd = crate::tools::fs_policy::SessionCwd::new(home.path().to_path_buf());
+    let runner = TaskRunner::with_llm(llm.clone())
+        .with_pending_approvals(empty_pending_approvals())
+        .with_tools(vec![Arc::new(BashDef)])
+        .with_tools_policy(vec![mur_common::agent::ToolRule {
+            pattern: crate::tools::bash::BASH.into(),
+            policy: mur_common::agent::ToolPolicy::Allow,
+            risk: None,
+            bypass_builtin_tier_floor: Default::default(),
+        }])
+        .with_secrets(vault)
+        .with_session_cwd(cwd, vec![home.path().to_string_lossy().into_owned()])
+        .with_retrieve_routes(bash_route(home.path()))
+        .with_limits(
+            mur_common::limits::Limits::default(),
+            Some(mur_common::limits::Limits {
+                deadline: Some("0s".into()),
+                stuck: None,
+                cost_usd: None,
+            }),
+        );
+    let mut spec = user_turn("hi", "t-summary", None);
+    spec.attended = false;
+    let _ = runner.run_sync(spec).await;
+    assert_eq!(*llm.0.lock().unwrap(), vec![(false, Some(false))]);
 }
