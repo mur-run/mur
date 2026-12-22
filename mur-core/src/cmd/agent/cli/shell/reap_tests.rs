@@ -28,10 +28,6 @@ const FAST: Backoff = Backoff {
 /// Far above any real pid, so these never collide with a live claim.
 const N: u32 = 4_300_101;
 
-fn is_echild(e: &std::io::Error) -> bool {
-    e.raw_os_error() == Some(libc::ECHILD)
-}
-
 /// A `Waiter` whose child drop records whether the claim was still held.
 fn probed(waiter: &mut Waiter, claim: owned::OwnedPid) -> Arc<Mutex<Option<bool>>> {
     let held_at_drop = Arc::new(Mutex::new(None));
@@ -698,3 +694,6 @@ async fn a_reaped_but_unreleased_waiter_signals_nothing_on_drop() {
         signals.lock().unwrap()
     );
 }
+
+#[path = "reap_linger_tests.rs"]
+mod linger;
