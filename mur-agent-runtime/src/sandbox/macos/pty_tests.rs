@@ -119,19 +119,30 @@ fn sandbox_denied(e: &std::io::Error) -> bool {
     e.kind() == std::io::ErrorKind::PermissionDenied
 }
 
-/// Each probe is `<mode>` or `<mode>:<foreign tty path>`.
+/// Each probe is `<mode>` or `<mode>:<foreign tty path>`. `denyptmx` grants
+/// `pty` but has a user `fs_deny` on `/dev/ptmx`, which must win.
 fn child(spec: &str) -> ! {
     let (mode, foreign) = spec.split_once(':').unwrap_or((spec, ""));
-    let pty = mode != "nopty";
-    if let Err(e) = init_profile(&profile(pty)) {
+    let fs_deny = if mode == "denyptmx" {
+        vec![PathBuf::from("/dev/ptmx")]
+    } else {
+        Vec::new()
+    };
+    let sbpl = build_sbpl_profile(&SandboxPolicy {
+        pty: mode != "nopty",
+        fs_deny,
+        ..SandboxPolicy::default()
+    });
+    if let Err(e) = init_profile(&sbpl) {
         eprintln!("probe: seal failed: {e}");
         std::process::exit(EXIT_SEAL_FAILED);
     }
+    let want_pty = !matches!(mode, "nopty" | "denyptmx");
     let own = try_openpty();
-    match (pty, own) {
+    match (want_pty, own) {
         (false, Ok(_)) => std::process::exit(EXIT_OPENPTY_SUCCEEDED),
         (false, Err(e)) if sandbox_denied(&e) => {
-            eprintln!("probe: openpty refused without pty: {e}");
+            eprintln!("probe: openpty refused in mode {mode}: {e}");
             std::process::exit(EXIT_OK);
         }
         (false, Err(e)) => {
@@ -280,6 +291,23 @@ fn sealed_without_pty_cannot_allocate_one() {
     ));
     if let Some((code, _)) = run_child(name, "nopty") {
         assert_eq!(code, Some(EXIT_OK), "want openpty refused without pty");
+    }
+}
+
+/// The kernel, not just the rule order, honours a user `fs_deny` on
+/// `/dev/ptmx` under `pty`. The control is the `script` test below: the same
+/// policy without the deny allocates a PTY.
+#[test]
+fn sealed_with_pty_honours_a_user_deny_on_ptmx() {
+    if let Some(spec) = std::env::var_os(CHILD_ENV) {
+        child(&spec.to_string_lossy());
+    }
+    let name = test_name(concat!(
+        module_path!(),
+        "::sealed_with_pty_honours_a_user_deny_on_ptmx"
+    ));
+    if let Some((code, _)) = run_child(name, "denyptmx") {
+        assert_eq!(code, Some(EXIT_OK), "fs_deny on /dev/ptmx did not win");
     }
 }
 

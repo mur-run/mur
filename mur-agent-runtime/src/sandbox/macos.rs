@@ -598,17 +598,15 @@ pub(crate) fn pty_allow_rules() -> [String; 3] {
 const PTY_DEV_ROOT: &str = "/dev";
 
 /// User `fs_deny` paths the PTY allows could override, re-asserted after
-/// them so an explicit deny still wins (last-match-wins). Only paths that
-/// overlap `/dev` — an ancestor of it (`/`) or a path inside it — can be
-/// reached by those allows; re-asserting anything else here would also undo
-/// the own-home re-allow above. `/` itself is skipped: it is never a
-/// meaningful `fs_deny` and denying it would refuse every read.
+/// them so an explicit deny still wins (last-match-wins). Only `/dev` and
+/// paths inside it: re-asserting anything else here would also undo the
+/// own-home re-allow above.
 fn user_dev_denies(policy: &SandboxPolicy) -> Vec<String> {
     let dev = Path::new(PTY_DEV_ROOT);
     policy
         .fs_deny
         .iter()
-        .filter(|p| p.parent().is_some() && (p.starts_with(dev) || dev.starts_with(p)))
+        .filter(|p| p.starts_with(dev))
         .flat_map(|path| {
             let p = sbpl_escape(&path.to_string_lossy());
             [
