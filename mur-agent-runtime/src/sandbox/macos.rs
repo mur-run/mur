@@ -427,7 +427,7 @@ pub fn build_sbpl_profile(policy: &SandboxPolicy) -> String {
         lines.push(format!("(deny file-write* (subpath \"{p}\"))"));
     }
     lines.extend(compress_store_denies(&policy.launch_chain));
-    lines.push(user_tty_read_deny());
+    lines.extend(user_tty_read_denies());
 
     // Agent-owned PTYs: after the user-tty read deny, or last-match-wins
     // refuses the agent's own slave and `openpty` fails with EPERM. Safe
@@ -569,12 +569,24 @@ pub fn build_sbpl_profile(policy: &SandboxPolicy) -> String {
 /// Scope, exactly: this refuses opening `/dev/ttysN` by path. It does not
 /// touch a tty fd the agent already holds — its own inherited stdio, or the
 /// controlling terminal of a runtime started in the foreground of a shell —
-/// because SBPL checks path opens, not existing fds. `/dev/tty` and
-/// `/dev/console` are outside the pattern.
+/// because SBPL checks path opens, not existing fds. The aliases that reach a
+/// terminal under another name are in [`USER_TTY_ALIASES`].
 pub(crate) const USER_TTY_REGEX: &str = r"^/dev/ttys[0-9]+$";
 
-fn user_tty_read_deny() -> String {
-    format!("(deny file-read* (regex #\"{USER_TTY_REGEX}\"))")
+/// Paths that reach a terminal without naming its slave (#3037). `/dev/tty` is
+/// the caller's controlling terminal, which for a runtime started in the
+/// foreground is the user's shell; `/dev/console` is the system console.
+///
+/// Denied under `processes.pty` too: the path does not say whose terminal is
+/// behind it. A program on an agent-owned PTY uses its stdio or the slave path.
+pub(crate) const USER_TTY_ALIASES: [&str; 2] = ["/dev/tty", "/dev/console"];
+
+fn user_tty_read_denies() -> Vec<String> {
+    let slaves = format!("(deny file-read* (regex #\"{USER_TTY_REGEX}\"))");
+    let aliases = USER_TTY_ALIASES
+        .iter()
+        .map(|p| format!("(deny file-read* (literal \"{p}\"))"));
+    std::iter::once(slaves).chain(aliases).collect()
 }
 
 /// Sandbox extension the kernel attaches to a slave the process itself
