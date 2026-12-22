@@ -1,14 +1,45 @@
 //! The error a wait ends with when the child's exit was never observed.
 
+/// What became of a signal to a job's process group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(unix), allow(dead_code))]
+pub enum GroupKill {
+    /// Sent, or the group was already gone.
+    Done,
+    /// Not sent: the number is no longer ours to signal (#3021). Members of
+    /// the group may still be running.
+    NotOurs,
+    /// Refused for every member (`EPERM`): a live group of ours may remain.
+    Denied,
+}
+
+impl GroupKill {
+    /// Whether there is nothing left to retry, so the claim can go.
+    #[cfg(unix)]
+    pub(super) fn settled(self) -> bool {
+        self != GroupKill::Denied
+    }
+
+    /// The outcome in words, for the card and the error alike.
+    pub(super) fn describe(self) -> &'static str {
+        match self {
+            GroupKill::Done => "process group killed",
+            GroupKill::NotOurs => {
+                "process was reaped elsewhere, so its group was not signalled and may still be running"
+            }
+            GroupKill::Denied => "process group could not be killed and may still be running",
+        }
+    }
+}
+
 /// Why a wait gave up: the child's exit status was never observed, and a
-/// `SIGKILL` of its group was attempted to end the job. Carried inside the `io::Error` so
-/// the card can tell it from a job that a signal ended (#3027).
+/// `SIGKILL` of its group was attempted to end the job. Carried inside the
+/// `io::Error` so the card can tell it from a job that a signal ended (#3027).
 #[cfg(unix)]
 #[derive(Debug)]
 pub(super) struct UnconfirmedExit {
     pub(super) failures: usize,
-    /// `signal_group`'s answer: `false` means a live group may remain.
-    pub(super) killed: bool,
+    pub(super) kill: GroupKill,
     pub(super) last: std::io::Error,
 }
 
@@ -17,13 +48,9 @@ impl std::fmt::Display for UnconfirmedExit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "exit not confirmed after {} failed reaps in a row; process group {}: {}",
+            "exit not confirmed after {} failed reaps in a row; {}: {}",
             self.failures,
-            if self.killed {
-                "killed"
-            } else {
-                "could not be killed"
-            },
+            self.kill.describe(),
             self.last
         )
     }
@@ -37,16 +64,16 @@ impl std::error::Error for UnconfirmedExit {
 }
 
 /// `Some` if a failed [`super::reap::Waiter::wait`] is the give-up described by
-/// [`UnconfirmedExit`], holding whether its group was killed.
+/// [`UnconfirmedExit`], holding what became of the kill.
 #[cfg(unix)]
-pub(super) fn unconfirmed_kill(e: &std::io::Error) -> Option<bool> {
+pub(super) fn unconfirmed_kill(e: &std::io::Error) -> Option<GroupKill> {
     e.get_ref()?
         .downcast_ref::<UnconfirmedExit>()
-        .map(|u| u.killed)
+        .map(|u| u.kill)
 }
 
 /// Windows waits through tokio alone and never gives up this way.
 #[cfg(not(unix))]
-pub(super) fn unconfirmed_kill(_: &std::io::Error) -> Option<bool> {
+pub(super) fn unconfirmed_kill(_: &std::io::Error) -> Option<GroupKill> {
     None
 }

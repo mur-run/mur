@@ -13,7 +13,9 @@ use tokio::io::{AsyncBufReadExt, BufReader, Lines};
 use tokio::process::ChildStdout;
 
 use super::super::owned;
-use super::super::run::{SIGKILL_NUM, SIGTERM_NUM, signal_group, spawn_argv};
+use super::super::run::{
+    SIGKILL_NUM, SIGTERM_NUM, ShellEnd, end_of_wait, signal_group, spawn_argv,
+};
 use super::*;
 
 /// Bound on every wait here, so a regression fails instead of hanging.
@@ -137,6 +139,32 @@ async fn signal_group_spares_the_group_of_a_leader_reaped_elsewhere() {
 
     assert!(gate.answers(&mut lines).await, "the group was signalled");
     drop(waiter);
+}
+
+/// The give-up kill finds the leader reaped elsewhere: nothing is signalled,
+/// the claim goes, and the card says so instead of claiming a kill.
+#[tokio::test]
+async fn giving_up_on_a_leader_reaped_elsewhere_does_not_report_a_kill() {
+    let mut gate = Gate::new();
+    let (mut waiter, mut lines) = gate.spawn(LEADER_EXITS).await;
+    let claim = waiter.claim();
+    steal_reap(claim.pid()).await;
+
+    let err = waiter.give_up_unconfirmed(
+        1,
+        std::io::Error::other("injected try_wait failure"),
+        kill_group,
+    );
+
+    assert!(err.to_string().contains("not signalled"), "{err}");
+    assert_eq!(
+        end_of_wait(Err(err)),
+        ShellEnd::Unconfirmed {
+            kill: GroupKill::NotOurs
+        }
+    );
+    assert!(!owned::owns(claim), "kept a claim on a number not ours");
+    assert!(gate.answers(&mut lines).await, "the group was signalled");
 }
 
 /// A leader that exited but is not reaped still holds the number, so the rest

@@ -14,6 +14,7 @@ use super::super::stream::StreamMsg;
 use super::owned::{self, OwnedPid};
 use super::reap::Waiter;
 use super::spool::Spool;
+use super::unconfirmed::GroupKill;
 
 /// Cap on the `!command` block forwarded to the agent. Value unchanged from
 /// the buffered implementation; what changed is which end survives (§1.4).
@@ -87,10 +88,9 @@ pub enum ShellEnd {
     /// The shell could not be started at all.
     SpawnFailed(String),
     /// Its exit could not be observed, so a `SIGKILL` of its process group
-    /// was attempted to end it (#3007). The real status is unknown, and the card
-    /// says so (#3027). `killed: false` means the kill was refused and the
-    /// group may still be running.
-    Unconfirmed { killed: bool },
+    /// was attempted to end it (#3007). The real status is unknown, and the
+    /// card says so, along with what became of the kill (#3027, #3021).
+    Unconfirmed { kill: GroupKill },
 }
 
 impl ShellEnd {
@@ -104,13 +104,9 @@ impl ShellEnd {
             ShellEnd::Signaled(None) => Some("[killed by a signal]".to_string()),
             ShellEnd::Cancelled => Some("[cancelled]".to_string()),
             ShellEnd::SpawnFailed(e) => Some(format!("[failed to run: {e}]")),
-            ShellEnd::Unconfirmed { killed: true } => {
-                Some("[exit status unknown; process group killed]".to_string())
+            ShellEnd::Unconfirmed { kill } => {
+                Some(format!("[exit status unknown; {}]", kill.describe()))
             }
-            ShellEnd::Unconfirmed { killed: false } => Some(
-                "[exit status unknown; process group could not be killed and may still be running]"
-                    .to_string(),
-            ),
         }
     }
 
@@ -156,38 +152,49 @@ pub const SIGKILL_NUM: i32 = 0;
 /// for what that query does and does not prove.
 #[cfg(unix)]
 pub fn signal_group(owned: OwnedPid, sig: i32) -> bool {
+    try_signal_group(owned, sig).settled()
+}
+
+/// [`signal_group`], telling a signal that went out from one withheld because
+/// the number is not ours. For callers that report the outcome.
+#[cfg(unix)]
+pub(super) fn try_signal_group(owned: OwnedPid, sig: i32) -> GroupKill {
     // An unowned claim is the outcome the caller wanted, like a group that
     // is already gone.
     //
-    // Limit: `killpg` succeeds when it reaches ANY member, so `true` does not
+    // Limit: `killpg` succeeds when it reaches ANY member, so `Done` does not
     // prove every member got it — a member it may not signal (a setuid child,
     // e.g. `!sudo … &`) is skipped silently, and only an all-members denial
-    // comes back as EPERM (→ `false`). Nothing here can enumerate a group
+    // comes back as EPERM (→ `Denied`). Nothing here can enumerate a group
     // cheaply. Callers that gate on this result (`reap`'s give-up kill,
-    // `linger`, and `Waiter`'s `Drop`, which keep the claim on `false`)
+    // `linger`, and `Waiter`'s `Drop`, which keep the claim on `Denied`)
     // therefore only learn "denied for every member", never "all dead".
     let mut reaped_elsewhere = false;
-    let settled = owned::while_owned(owned, |pid| {
+    let outcome = owned::while_owned(owned, |pid| {
         // `killpg(0, …)` does NOT mean "no process" — POSIX defines pgid 0
         // as THE CALLER'S OWN GROUP, so passing it here would signal murmur
         // and the terminal session it runs in. `spawn` refuses to produce a
         // 0, which is the real defence; this is the second lock on that door,
         // and it also lets a state-machine test use 0 for "no real process".
         if pid == 0 {
-            return true;
+            return GroupKill::NotOurs;
         }
         if leader_reaped_elsewhere(pid) {
             reaped_elsewhere = true;
-            return true;
+            return GroupKill::NotOurs;
         }
         // SAFETY: the pid came from `Child::id()` of a child spawned as its
         // own group leader (`setsid` in `spawn`, `process_group(0)` in
         // `spawn_argv`), so it is also the group id. `killpg` on a raw pgid
         // has no memory-safety hazard; a group already gone gives ESRCH.
         let rc = unsafe { libc::killpg(pid as libc::pid_t, sig) };
-        rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+        if rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+            GroupKill::Done
+        } else {
+            GroupKill::Denied
+        }
     })
-    .unwrap_or(true);
+    .unwrap_or(GroupKill::NotOurs);
     // Logged outside the lock: a slow subscriber must not stall every other
     // claim, release and cancel.
     if reaped_elsewhere {
@@ -196,7 +203,7 @@ pub fn signal_group(owned: OwnedPid, sig: i32) -> bool {
             "shell: child was reaped by something other than its waiter; not signalling its group"
         );
     }
-    settled
+    outcome
 }
 
 /// Whether the kernel says `pid` is no longer our child (`ECHILD`), so its
@@ -393,8 +400,8 @@ const TOKIO_KILLS_ON_DROP: bool = cfg!(not(unix));
 /// the child moves into a task: the quit path signals the group directly and
 /// cannot wait for an async hop (§3.5). The child and its claim come back as
 /// one [`Waiter`], so there is no moment where a caller holds one without the
-/// other: dropping it, polled or not, releases the claim (#2877), unless its group
-/// could not be killed (see [`super::reap`]).
+/// other: dropping it, polled or not, releases the claim (#2877), unless its
+/// group could not be killed (see [`super::reap`]).
 pub async fn spawn(cmd: &str, size: Option<TermSize>) -> std::io::Result<Waiter> {
     use tokio::process::Command;
     #[cfg(unix)]
@@ -553,7 +560,7 @@ pub(super) fn end_of_wait(waited: std::io::Result<std::process::ExitStatus>) -> 
     match waited {
         Ok(status) => end_of(status),
         Err(e) => match super::unconfirmed::unconfirmed_kill(&e) {
-            Some(killed) => ShellEnd::Unconfirmed { killed },
+            Some(kill) => ShellEnd::Unconfirmed { kill },
             None => ShellEnd::Signaled(None),
         },
     }

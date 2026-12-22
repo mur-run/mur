@@ -301,20 +301,40 @@ fn every_end_has_its_own_tail_and_routing() {
         "[failed to run: nope]"
     );
     assert_eq!(
-        ShellEnd::Unconfirmed { killed: true }.card_tail().unwrap(),
+        ShellEnd::Unconfirmed {
+            kill: GroupKill::Done
+        }
+        .card_tail()
+        .unwrap(),
         "[exit status unknown; process group killed]"
     );
     assert_eq!(
-        ShellEnd::Unconfirmed { killed: false }.card_tail().unwrap(),
+        ShellEnd::Unconfirmed {
+            kill: GroupKill::Denied
+        }
+        .card_tail()
+        .unwrap(),
         "[exit status unknown; process group could not be killed and may still be running]"
+    );
+    assert_eq!(
+        ShellEnd::Unconfirmed {
+            kill: GroupKill::NotOurs
+        }
+        .card_tail()
+        .unwrap(),
+        "[exit status unknown; process was reaped elsewhere, so its group was not signalled and may still be running]"
     );
     for e in [
         ShellEnd::Exited(0),
         ShellEnd::Exited(1),
         ShellEnd::Signaled(Some(9)),
         ShellEnd::SpawnFailed("nope".into()),
-        ShellEnd::Unconfirmed { killed: true },
-        ShellEnd::Unconfirmed { killed: false },
+        ShellEnd::Unconfirmed {
+            kill: GroupKill::Done,
+        },
+        ShellEnd::Unconfirmed {
+            kill: GroupKill::Denied,
+        },
     ] {
         assert!(e.reaches_agent(), "{e:?}");
     }

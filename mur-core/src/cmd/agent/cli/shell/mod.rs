@@ -145,8 +145,8 @@ impl Slot {
 }
 
 /// Quit, panic, or any other exit that skips `cancel`: kill the whole group.
-/// Without this a `cargo` could outlive murmur with its `rustc` children. Same no-grace
-/// TERM + KILL pair as the hard branch of [`cancel`]. It also covers a kill
+/// Without this a `cargo` could outlive murmur with its `rustc` children.
+/// Same no-grace TERM + KILL pair as the hard branch of [`cancel`]. It also covers a kill
 /// `cancel` could not confirm: that pid stays in the slot (see
 /// [`ShellState::kill_remaining`]) precisely so this last attempt has
 /// something to retry.
@@ -157,8 +157,8 @@ impl Drop for ShellState {
 }
 
 /// The no-grace pair: TERM gives a fast-handling child its chance, KILL
-/// guarantees the rest. Returns whether the KILL was confirmed — delivered or
-/// the group already gone (`signal_group`'s contract). `false` means a live
+/// guarantees the rest. Returns whether the KILL was confirmed — delivered,
+/// the group already gone, or not ours to signal (`signal_group`'s contract). `false` means a live
 /// group may remain and the caller must keep the pid so it can retry.
 /// `signal` is injected so the retry decision is testable on every platform.
 fn kill_group_with(pid: OwnedPid, signal: &mut impl FnMut(OwnedPid, i32) -> bool) -> bool {

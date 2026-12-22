@@ -33,7 +33,7 @@ async fn a_denied_kill_in_wait_lingers_until_a_kill_lands() {
         assert!(owned::owns(c), "a kill ran without the claim");
         // Denied in the fallback and once in linger, then it lands.
         if k.fetch_add(1, Ordering::SeqCst) < 2 {
-            return false;
+            return GroupKill::Denied;
         }
         let landed = kill_group(c);
         if let Some(tx) = landed_tx.take() {
@@ -54,8 +54,10 @@ async fn a_denied_kill_in_wait_lingers_until_a_kill_lands() {
     );
     // The card must say the group may still be running, not that it was killed.
     assert_eq!(
-        super::super::super::run::end_of_wait(Err(err)),
-        super::super::super::run::ShellEnd::Unconfirmed { killed: false }
+        end_of_wait(Err(err)),
+        ShellEnd::Unconfirmed {
+            kill: GroupKill::Denied
+        }
     );
     assert!(
         owned::owns(claim),
@@ -85,6 +87,57 @@ async fn a_denied_kill_in_wait_lingers_until_a_kill_lands() {
     );
 }
 
+/// A group kill that is denied (EPERM for every member) must not release
+/// the claim: the group may still be running. The wait still ends with an
+/// error that says so, and `linger` then keeps the claim until a later kill
+/// goes through, every kill attempt running under the live claim.
+#[tokio::test]
+async fn a_denied_kill_keeps_the_claim_until_a_kill_lands() {
+    let mut waiter = spawn("sleep 30", None).await.expect("spawn");
+    let claim = waiter.claim();
+    let broken =
+        |_: &mut tokio::process::Child| Err(std::io::Error::other("injected try_wait failure"));
+    let err = tokio::time::timeout(
+        LIMIT,
+        waiter.reap_unconfirmed(FAST, broken, |_| GroupKill::Denied),
+    )
+    .await
+    .expect("a denied kill must not hang the wait")
+    .expect_err("an unconfirmed reap is not a status");
+    assert!(
+        err.to_string().contains("could not be killed"),
+        "misleading error: {err}"
+    );
+    assert!(
+        owned::owns(claim),
+        "claim released although the kill was denied"
+    );
+    assert!(
+        !waiter.released,
+        "the waiter claims a release that did not happen"
+    );
+
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let a = Arc::clone(&attempts);
+    let kill = move |c: owned::OwnedPid| {
+        assert!(owned::owns(c), "a kill ran without the claim");
+        // Denied once more, then it lands.
+        if a.fetch_add(1, Ordering::SeqCst) == 0 {
+            return GroupKill::Denied;
+        }
+        kill_group(c)
+    };
+    tokio::time::timeout(LIMIT, waiter.linger(FAST.pace, broken, kill))
+        .await
+        .expect("linger never confirmed the kill");
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        2,
+        "linger stopped before a kill landed"
+    );
+    assert!(!owned::owns(claim), "claim kept after the kill landed");
+}
+
 /// `linger` also ends on a confirmed reap: once `try_wait` works again the
 /// child is reaped under the lock and the claim goes with it, no kill sent.
 #[tokio::test]
@@ -108,7 +161,7 @@ async fn linger_ends_when_the_reap_is_confirmed() {
     let k = Arc::clone(&kills);
     let denied = move |_: owned::OwnedPid| {
         k.fetch_add(1, Ordering::SeqCst);
-        false
+        GroupKill::Denied
     };
     let signals = waiter.observe_drop_signals();
     tokio::time::timeout(LIMIT, waiter.linger(FAST.pace, flaky, denied))
@@ -141,7 +194,7 @@ async fn a_dropped_linger_kills_the_group_then_releases() {
         if let Some(tx) = denied_tx.take() {
             let _ = tx.send(());
         }
-        false
+        GroupKill::Denied
     };
     let broken =
         |_: &mut tokio::process::Child| Err(std::io::Error::other("injected try_wait failure"));

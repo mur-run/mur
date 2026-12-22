@@ -29,7 +29,8 @@
 //!   inside [`reap_and_release`], so the reap and the claim's removal are one
 //!   critical section — a cancel sees either a live claim on a child not yet
 //!   reaped, or no claim, never a live claim on a reaped child.
-//! - **Unix, waiter dropped**: `Drop` releases before the `Child` is dropped.
+//! - **Unix, waiter dropped**: `Drop` kills the group, releases, then drops
+//!   the `Child`. If the kill is denied it keeps the claim.
 //! - **Windows**: reap, then release; nothing here keeps the number held
 //!   across that release (see `super::reap`). That window is accepted.
 //!
