@@ -10,7 +10,7 @@ use mur_pty::{Allocator, Broker, Client, DevPtmx, ErrorCode, PtyError, set_windo
 
 fn broker_client() -> Client {
     let (broker_end, client_end) = message_pair().unwrap();
-    std::thread::spawn(move || Broker::new(broker_end, DevPtmx).run());
+    std::thread::spawn(move || Broker::new(broker_end, DevPtmx::default()).run());
     Client::from_fd(client_end)
 }
 
@@ -42,15 +42,16 @@ fn broker_pair_is_a_working_terminal() {
 
 #[test]
 fn a_pair_is_forgotten_once_both_ends_close() {
-    let pair = DevPtmx.open(24, 80).unwrap();
+    let mut alloc = DevPtmx::default();
+    let pair = alloc.open(24, 80).unwrap();
     let mut handed_out = vec![pair.pts.clone()];
-    DevPtmx.forget_closed(&mut handed_out);
+    alloc.forget_closed(&mut handed_out);
     assert_eq!(handed_out.len(), 1, "forgot a live pair");
     drop(pair);
     // Retried: a parallel test may briefly own the freed number.
     let gone = (0..100).any(|_| {
         std::thread::sleep(std::time::Duration::from_millis(10));
-        DevPtmx.forget_closed(&mut handed_out);
+        alloc.forget_closed(&mut handed_out);
         handed_out.is_empty()
     });
     assert!(gone, "{handed_out:?} still counted after both ends closed");
@@ -61,7 +62,11 @@ fn a_pair_is_forgotten_once_both_ends_close() {
 #[test]
 fn limit_counts_pairs_whose_master_closed_but_slave_is_held() {
     let (broker_end, client_end) = message_pair().unwrap();
-    std::thread::spawn(move || Broker::new(broker_end, DevPtmx).with_max_open(3).run());
+    std::thread::spawn(move || {
+        Broker::new(broker_end, DevPtmx::default())
+            .with_max_open(3)
+            .run()
+    });
     let client = Client::from_fd(client_end);
     let mut slaves: Vec<_> = (0..3).map(|_| client.open(24, 80).unwrap().slave).collect();
     for _ in 0..3 {
@@ -89,7 +94,7 @@ fn limit_counts_pairs_whose_master_closed_but_slave_is_held() {
 fn broker_exits_when_the_client_end_is_shut_down_for_writing() {
     let (broker_end, client_end) = message_pair().unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || tx.send(Broker::new(broker_end, DevPtmx).run()));
+    std::thread::spawn(move || tx.send(Broker::new(broker_end, DevPtmx::default()).run()));
     // SAFETY: valid socket fd, held open past the assertion below.
     assert_eq!(
         unsafe { libc::shutdown(client_end.as_raw_fd(), libc::SHUT_WR) },

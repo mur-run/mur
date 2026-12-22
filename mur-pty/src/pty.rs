@@ -96,16 +96,20 @@ fn open_master() -> io::Result<OwnedFd> {
 /// Nothing reports this directly, but a new PTY always gets the lowest free
 /// number. So open masters, holding each, until the numbers reach the highest
 /// one asked about: those we were given were free, those skipped are in use.
-/// All masters close on return. If opening fails midway, the numbers not
-/// reached are not reported, which keeps them counted.
+/// All masters close on return. At most `max_opens` are opened; numbers not
+/// reached by then, or because opening failed, are not reported, which keeps
+/// them counted.
 #[cfg(target_os = "linux")]
-pub(crate) fn released_numbers(numbers: &[u32]) -> Vec<u32> {
+pub(crate) fn released_numbers(numbers: &[u32], max_opens: usize) -> Vec<u32> {
     let mut released = Vec::new();
     let Some(&highest) = numbers.iter().max() else {
         return released;
     };
     let mut held = Vec::new();
-    while let Ok(master) = open_master() {
+    for _ in 0..max_opens {
+        let Ok(master) = open_master() else {
+            break;
+        };
         let mut n: libc::c_uint = 0;
         // SAFETY: TIOCGPTN writes one unsigned int.
         if unsafe { libc::ioctl(master.as_raw_fd(), libc::TIOCGPTN, &mut n) } != 0 {

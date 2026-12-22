@@ -11,8 +11,9 @@ fn open_fds() -> usize {
 
 #[test]
 fn checking_for_released_pairs_leaks_no_fds() {
-    let free_below = DevPtmx.open(24, 80).unwrap();
-    let kept = DevPtmx.open(24, 80).unwrap();
+    let mut alloc = DevPtmx::default();
+    let free_below = alloc.open(24, 80).unwrap();
+    let kept = alloc.open(24, 80).unwrap();
     // Free a number below the one in doubt, so the check has to hold a master
     // while it goes on, and keep the slave so every retry runs.
     drop(free_below);
@@ -21,7 +22,8 @@ fn checking_for_released_pairs_leaks_no_fds() {
 
     let before = open_fds();
     for _ in 0..5 {
-        DevPtmx.forget_closed(&mut handed_out);
+        // A fresh allocator each time, so none of the checks is skipped.
+        DevPtmx::default().forget_closed(&mut handed_out);
     }
     assert_eq!(open_fds(), before, "the check left masters open");
     assert_eq!(handed_out, [kept.pts], "forgot a pair whose slave is held");

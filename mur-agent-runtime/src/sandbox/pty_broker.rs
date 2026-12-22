@@ -99,7 +99,7 @@ fn prepare(argv: &[String]) -> io::Result<OwnedFd> {
 
 #[cfg(target_os = "linux")]
 fn allocator() -> mur_pty::DevPtmx {
-    mur_pty::DevPtmx
+    mur_pty::DevPtmx::default()
 }
 
 /// Outside Linux the broker is never installed; this exists so the
@@ -117,6 +117,7 @@ impl mur_pty::Allocator for LocalAlloc {
     fn open(&mut self, rows: u16, cols: u16) -> io::Result<mur_pty::PtyPair> {
         mur_pty::open_local(rows, cols)
     }
+    /// Weaker than the trait asks (a held slave may not count); test-only.
     fn forget_closed(&mut self, handed_out: &mut Vec<String>) {
         handed_out.retain(|pts| std::path::Path::new(pts).exists());
     }

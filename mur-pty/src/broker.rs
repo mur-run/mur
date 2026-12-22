@@ -30,61 +30,6 @@ pub trait Allocator {
     fn forget_closed(&mut self, handed_out: &mut Vec<String>);
 }
 
-/// The production allocator: `/dev/ptmx` plus `TIOCGPTPEER`.
-///
-/// `/dev/pts/N` existing proves a pair is live, but its absence does not prove
-/// it closed: devpts removes the node when the *master* closes, while the
-/// number stays allocated until the slave closes too. So a pair whose node is
-/// gone is forgotten only once the kernel hands its number out again (see
-/// `pty::released_numbers`). A number reused by another session meanwhile only
-/// over-counts, which errs toward `limit`, never past it.
-///
-/// Known limit: proving a number free means holding a master for every free
-/// number below it. If the host has so many that this process runs out of fds
-/// first, that slot stays counted until a later check can reach the number.
-#[cfg(target_os = "linux")]
-#[derive(Debug, Default)]
-pub struct DevPtmx;
-
-#[cfg(target_os = "linux")]
-impl Allocator for DevPtmx {
-    fn open(&mut self, rows: u16, cols: u16) -> io::Result<PtyPair> {
-        crate::pty::open_ptmx(rows, cols)
-    }
-    fn forget_closed(&mut self, handed_out: &mut Vec<String>) {
-        for attempt in 0..RELEASE_ATTEMPTS {
-            if attempt > 0 {
-                std::thread::sleep(RELEASE_RETRY);
-            }
-            let doubtful: Vec<u32> = handed_out
-                .iter()
-                .filter(|pts| !std::path::Path::new(pts).exists())
-                .filter_map(|pts| pts_number(pts))
-                .collect();
-            if doubtful.is_empty() {
-                return;
-            }
-            let released = crate::pty::released_numbers(&doubtful);
-            if !released.is_empty() {
-                handed_out.retain(|pts| pts_number(pts).is_none_or(|n| !released.contains(&n)));
-                return;
-            }
-        }
-    }
-}
-
-/// The kernel may release a number shortly after the last close returns, so a
-/// client that closes a pair and reopens at once gets a moment.
-#[cfg(target_os = "linux")]
-const RELEASE_ATTEMPTS: u32 = 5;
-#[cfg(target_os = "linux")]
-const RELEASE_RETRY: std::time::Duration = std::time::Duration::from_millis(10);
-
-#[cfg(target_os = "linux")]
-fn pts_number(pts: &str) -> Option<u32> {
-    pts.rsplit('/').next()?.parse().ok()
-}
-
 pub struct Broker<A> {
     sock: OwnedFd,
     allocator: A,

@@ -24,6 +24,8 @@ pub mod wire;
 pub mod broker;
 #[cfg(unix)]
 pub mod client;
+#[cfg(target_os = "linux")]
+mod devptmx;
 #[cfg(unix)]
 pub mod fdpass;
 #[cfg(unix)]
@@ -34,12 +36,12 @@ pub mod socket;
 pub use error::PtyError;
 pub use wire::{ErrorCode, PROTOCOL_VERSION, Reply, Request};
 
-#[cfg(target_os = "linux")]
-pub use broker::DevPtmx;
 #[cfg(unix)]
 pub use broker::{Allocator, Broker};
 #[cfg(unix)]
 pub use client::Client;
+#[cfg(target_os = "linux")]
+pub use devptmx::DevPtmx;
 #[cfg(unix)]
 pub use pty::{PtyPair, open_local, set_window_size};
 
