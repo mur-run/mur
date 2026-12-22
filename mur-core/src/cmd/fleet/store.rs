@@ -119,6 +119,15 @@ pub fn update_fleet<T>(
     let _lock = lock_fleet(mur_home, name, LockWait::Block)?;
     let mut fleet = load_fleet(mur_home, name)?;
     let out = change(&mut fleet)?;
+    // The write path comes from `fleet.name`; only the fleet whose lock is
+    // held may be written.
+    if fleet.name != name {
+        bail!(
+            "not saved: the change would write fleet '{}' but holds the lock of \
+             locked fleet '{name}'",
+            fleet.name
+        );
+    }
     write_fleet_locked(mur_home, &fleet)?;
     Ok(out)
 }
@@ -161,6 +170,15 @@ pub fn load_fleet(mur_home: &Path, name: &str) -> Result<Fleet> {
     // One parser for runs and for `fleet_propose` (#2994): what a proposal is
     // checked against is exactly what a run will load.
     let fleet = mur_common::fleet_proposal::parse_fleet(&raw, name).map_err(anyhow::Error::msg)?;
+    // A copied directory can hold a file that names another fleet. Saving it
+    // would write that other fleet's file without its lock, so it never loads.
+    if fleet.name != name {
+        bail!(
+            "{} names fleet '{}', not '{name}': fix the `name:` line or the directory",
+            path.display(),
+            fleet.name
+        );
+    }
     Ok(fleet)
 }
 
@@ -220,6 +238,56 @@ mod tests {
         drop(held);
         t.join().unwrap().unwrap();
         assert_eq!(load_fleet(&home, "dev").unwrap().members, ["a", "b", "c"]);
+    }
+
+    /// Two fleets on disk; `alpha/fleet.yaml` may claim another name.
+    fn two_fleets(home: &Path, alpha_yaml: &str) -> (String, String) {
+        let beta = "name: beta\nchannel_id: fleet-beta\nmembers: [b]\n".to_string();
+        for (n, y) in [("alpha", alpha_yaml), ("beta", beta.as_str())] {
+            std::fs::create_dir_all(fleet_dir(home, n)).unwrap();
+            std::fs::write(fleet_path(home, n), y).unwrap();
+        }
+        (alpha_yaml.to_string(), beta)
+    }
+
+    fn raw(home: &Path, n: &str) -> String {
+        std::fs::read_to_string(fleet_path(home, n)).unwrap()
+    }
+
+    /// A copied directory whose file names another fleet: updating it must
+    /// not write to that other fleet, whose lock it does not hold.
+    #[test]
+    fn update_refuses_a_file_that_names_another_fleet() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let (a, b) = two_fleets(home, "name: beta\nchannel_id: fleet-beta\nmembers: [x]\n");
+        let err = update_fleet(home, "alpha", |f| {
+            f.members.push("y".into());
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("names fleet 'beta'"), "{err:#}");
+        assert_eq!(raw(home, "alpha"), a);
+        assert_eq!(raw(home, "beta"), b);
+    }
+
+    /// The change itself may not move the write to another fleet.
+    #[test]
+    fn update_refuses_a_change_that_renames_the_fleet() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let (a, b) = two_fleets(home, "name: alpha\nchannel_id: fleet-alpha\nmembers: [a]\n");
+        let err = update_fleet(home, "alpha", |f| {
+            f.name = "beta".into();
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("locked fleet 'alpha'"),
+            "{err:#}"
+        );
+        assert_eq!(raw(home, "alpha"), a);
+        assert_eq!(raw(home, "beta"), b);
     }
 
     #[test]

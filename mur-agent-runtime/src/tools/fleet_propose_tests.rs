@@ -163,3 +163,37 @@ async fn a_symlink_planted_at_the_proposal_path_is_never_followed() {
     );
     assert_eq!(e.proposals().len(), 1);
 }
+
+thread_local! {
+    /// Set by a test to make [`write_no_follow`] fail.
+    pub(super) static FAIL_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A revision that fails to publish leaves the earlier proposal pending.
+#[tokio::test]
+async fn a_failed_revision_keeps_the_previous_proposal() {
+    let e = env();
+    e.propose(PROPOSED).await.unwrap();
+    FAIL_WRITE.with(|c| c.set(true));
+    let res = e
+        .propose(&PROPOSED.replace("task: two", "task: three"))
+        .await;
+    FAIL_WRITE.with(|c| c.set(false));
+    assert!(res.is_err());
+    let ps = e.proposals();
+    assert_eq!(ps.len(), 1, "the earlier proposal survives");
+    assert_eq!(ps[0].fleet_yaml, PROPOSED);
+}
+
+/// Membership changes go through `mur fleet add/remove`, never a proposal.
+#[tokio::test]
+async fn a_roster_change_is_refused_up_front() {
+    let e = env();
+    let err = e
+        .propose(&PROPOSED.replace("[a, b]", "[a, b, c]"))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("mur fleet add council c"), "{err}");
+    assert!(e.proposals().is_empty());
+}

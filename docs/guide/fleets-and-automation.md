@@ -212,18 +212,28 @@
   refusal withdraws that tool for the rest of the turn instead of being
   retried.
 - **Proposing a change to a fleet** — `~/.mur/fleets/` is read-only to
-  agents, because `fleet.yaml` holds the roster, limits, standing HITL
-  approvals and the stop switch. A member that wants to change its fleet calls
-  `fleet_propose` with the whole proposed file and a reason; the file is parsed
-  with the same loader a run uses, so a broken proposal fails at once instead of
-  sitting in a queue. `mur fleet proposal list` shows what is waiting,
-  `mur fleet proposal show <agent> <id>` prints the reason and a diff, and
-  `accept` / `decline` settle it. Accept refuses a proposal whose base
-  `fleet.yaml` has changed since it was written, one that renames the fleet, and
-  one that no longer loads. A change to `members`, `router`, `limits`, `hitl`,
-  `parallel` or `requires_programs` also needs `--allow-sensitive`. The previous
-  file is kept under `fleets/<name>/history/`, and a run already in progress
-  keeps the definition it started with.
+  agents, because `fleet.yaml` holds the roster, limits, schedule and standing
+  HITL approvals (the kill-switch is separate: the `.stopped` sentinel that
+  `mur fleet stop` writes beside it). A member that wants to change its fleet
+  calls `fleet_propose` with the whole proposed file and a reason; the file is
+  parsed with the same loader a run uses, so a broken proposal fails at once
+  instead of sitting in a queue. `mur fleet proposal list` shows what is
+  waiting, `mur fleet proposal show <agent> <id>` prints the reason and a diff,
+  and `accept` / `decline` settle it. Accept refuses a proposal whose base
+  `fleet.yaml` has changed since it was written, one that renames the fleet or
+  moves its channel, one that adds or removes members (use `mur fleet add` /
+  `mur fleet remove`, which keep the signed channel in step), and one that no
+  longer loads. A change to `router`, `limits`, `hitl`, `parallel`,
+  `requires_programs` or the `loop` schedule and caps also needs
+  `--allow-sensitive`. The previous file is kept under
+  `fleets/<name>/history/`, and a run already in progress keeps the definition
+  it started with. Accept holds the fleet lock every `mur fleet` edit takes; a
+  hand edit made outside MUR is caught if it lands before the final re-read,
+  but one landing in the instant between that re-read and the rename can
+  still be overwritten. The proposal directory is opened once and read through
+  that handle on Unix, so an agent cannot swap it for a symlink mid-read. On
+  Windows there is no `openat`: the path is checked and then used, so an agent
+  that can write its own proposal directory has a short window to do that swap.
 
 ---
 

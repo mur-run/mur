@@ -14,6 +14,7 @@ use mur_common::fleet_proposal::{
     FLEET_HISTORY_DIR, FLEET_HISTORY_KEEP, FLEET_PROPOSAL_DIR, FleetProposal, check_identity,
     content_sha256, fleet_yaml_path, is_proposal_id, parse_fleet, sensitive_changes,
 };
+use mur_common::pinned_dir::PinnedDir;
 
 use super::store;
 
@@ -39,13 +40,6 @@ fn check_id(id: &str) -> Result<()> {
     Ok(())
 }
 
-/// Whether the entry is a regular file itself, not a symlink to one. The
-/// agent owns its proposal dir, so a link there could point the CLI — which
-/// runs as the owner — at a file the agent may not read.
-fn is_plain_file(e: &std::fs::DirEntry) -> bool {
-    e.file_type().is_ok_and(|t| t.is_file())
-}
-
 fn proposal_dir(mur_home: &Path, agent: &str) -> PathBuf {
     mur_home
         .join(mur_common::paths::AGENTS)
@@ -53,8 +47,52 @@ fn proposal_dir(mur_home: &Path, agent: &str) -> PathBuf {
         .join(FLEET_PROPOSAL_DIR)
 }
 
+/// Pin `agent`'s proposal directory: opened once without following a link
+/// at it, then listed, read and unlinked only through that handle. The agent
+/// owns the directory and can swap it for a symlink at any moment; the CLI
+/// runs as the owner, so a path re-walked after a check could be led to a
+/// file the agent may not read or delete. `None` when there is no real
+/// directory there.
+fn pin(mur_home: &Path, agent: &str) -> Option<PinnedDir> {
+    PinnedDir::open(&proposal_dir(mur_home, agent)).ok()
+}
+
+/// The proposal `name` in `dir`, if it is a regular file (never a link, a
+/// FIFO or a device — opening one never blocks) that parses and names a
+/// valid fleet.
+fn read_one(dir: &PinnedDir, name: &str) -> Option<FleetProposal> {
+    use std::io::Read;
+    let mut f = dir.open_regular(name).ok().flatten()?;
+    let mut body = String::new();
+    f.read_to_string(&mut body).ok()?;
+    serde_yaml_ng::from_str::<FleetProposal>(&body)
+        .ok()
+        .filter(|p| mur_common::fleet::valid_fleet_name(&p.fleet))
+}
+
+/// Proposals in one pinned directory.
+fn scan(dir: &PinnedDir, agent: &str) -> Vec<Found> {
+    let Ok(names) = dir.names() else {
+        return Vec::new();
+    };
+    names
+        .into_iter()
+        .filter_map(|name| {
+            let id = name.strip_suffix(".yaml")?;
+            if !is_proposal_id(id) {
+                return None;
+            }
+            Some(Found {
+                agent: agent.to_string(),
+                id: id.to_string(),
+                proposal: read_one(dir, &name)?,
+            })
+        })
+        .collect()
+}
+
 /// Proposals left by `agent`, or by every agent when `None`, oldest first.
-/// A file that does not parse, is not a plain file, is not named by a
+/// A file that does not parse, is not a regular file, is not named by a
 /// generated id, or names an invalid fleet is skipped: it cannot be reviewed
 /// safely, and `decline` removes it by id.
 pub fn find(mur_home: &Path, agent: Option<&str>) -> Vec<Found> {
@@ -63,57 +101,39 @@ pub fn find(mur_home: &Path, agent: Option<&str>) -> Vec<Found> {
         None => std::fs::read_dir(mur_home.join(mur_common::paths::AGENTS))
             .map(|rd| {
                 rd.flatten()
-                    .filter(|e| e.path().is_dir())
                     .map(|e| e.file_name().to_string_lossy().into_owned())
                     .filter(|a| check_agent(a).is_ok())
                     .collect()
             })
             .unwrap_or_default(),
     };
-    let mut out = Vec::new();
-    for agent in agents {
-        let Ok(rd) = std::fs::read_dir(proposal_dir(mur_home, &agent)) else {
-            continue;
-        };
-        for e in rd.flatten() {
-            let p = e.path();
-            if p.extension().is_none_or(|x| x != "yaml") || !is_plain_file(&e) {
-                continue;
-            }
-            let Some(id) = p.file_stem().map(|s| s.to_string_lossy().into_owned()) else {
-                continue;
-            };
-            if !is_proposal_id(&id) {
-                continue;
-            }
-            let parsed = std::fs::read_to_string(&p)
-                .ok()
-                .and_then(|b| serde_yaml_ng::from_str::<FleetProposal>(&b).ok());
-            let parsed = parsed.filter(|p| mur_common::fleet::valid_fleet_name(&p.fleet));
-            if let Some(proposal) = parsed {
-                out.push(Found {
-                    agent: agent.clone(),
-                    id,
-                    proposal,
-                });
-            }
-        }
-    }
+    let mut out: Vec<Found> = agents
+        .iter()
+        .filter_map(|a| pin(mur_home, a).map(|dir| scan(&dir, a)))
+        .flatten()
+        .collect();
     out.sort_by(|a, b| a.proposal.proposed_at.cmp(&b.proposal.proposed_at));
     out
 }
 
-fn get(mur_home: &Path, agent: &str, id: &str) -> Result<Found> {
+/// One proposal, plus the pinned directory it was read from — accept later
+/// removes it through the same handle, not by walking the path again.
+fn get(mur_home: &Path, agent: &str, id: &str) -> Result<(Found, PinnedDir)> {
     check_agent(agent)?;
     check_id(id)?;
-    find(mur_home, Some(agent))
-        .into_iter()
-        .find(|f| f.id == id)
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "no fleet proposal {id:?} from agent '{agent}' — see `mur fleet proposal list`"
-            )
-        })
+    let missing = || {
+        anyhow::anyhow!(
+            "no fleet proposal {id:?} from agent '{agent}' — see `mur fleet proposal list`"
+        )
+    };
+    let dir = pin(mur_home, agent).ok_or_else(missing)?;
+    let proposal = read_one(&dir, &format!("{id}.yaml")).ok_or_else(missing)?;
+    let found = Found {
+        agent: agent.to_string(),
+        id: id.to_string(),
+        proposal,
+    };
+    Ok((found, dir))
 }
 
 /// Everything a reviewer is told about one proposal, and what accept checks.
@@ -174,10 +194,13 @@ pub fn cmd_list(mur_home: &Path, agent: Option<&str>) -> Result<()> {
         let p = &f.proposal;
         println!(
             "{}  {}  fleet '{}'  {}",
-            f.id, f.agent, p.fleet, p.proposed_at
+            f.id,
+            f.agent,
+            p.fleet,
+            terminal_safe(&p.proposed_at)
         );
         if let Some(r) = &p.reason {
-            println!("      {r}");
+            println!("      {}", terminal_safe(r));
         }
     }
     println!("\nreview one with: mur fleet proposal show <agent> <id>");
@@ -185,15 +208,42 @@ pub fn cmd_list(mur_home: &Path, agent: Option<&str>) -> Result<()> {
 }
 
 pub fn cmd_show(mur_home: &Path, agent: &str, id: &str) -> Result<()> {
-    let found = get(mur_home, agent, id)?;
+    let (found, _dir) = get(mur_home, agent, id)?;
     let r = review(mur_home, &found)?;
     write_review(&found, &r, &mut std::io::stdout())?;
     Ok(())
 }
 
+/// Escape what a terminal would act on instead of print: control characters
+/// (ESC sequences, `\r` that rewrites a line, backspace) and the invisible
+/// bidi / zero-width marks that make text read differently from what it is.
+/// Newlines and tabs stay, so the diff keeps its shape. Everything a
+/// proposal carries — reason, timestamp, the proposed file itself — is the
+/// agent's text, shown to the human who decides on it.
+pub(crate) fn terminal_safe(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        let invisible = matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}' | '\u{FEFF}');
+        if (c.is_control() && c != '\n' && c != '\t') || invisible {
+            out.extend(c.escape_unicode());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// The review text: who, why, what is blocked or sensitive, lint warnings,
 /// then the unified diff. Split out so tests read exactly what is printed.
+/// All of it passes through [`terminal_safe`] on the way out.
 pub fn write_review(found: &Found, r: &Review, out: &mut dyn Write) -> std::io::Result<()> {
+    let mut buf = Vec::new();
+    render_review(found, r, &mut buf)?;
+    out.write_all(terminal_safe(&String::from_utf8_lossy(&buf)).as_bytes())
+}
+
+fn render_review(found: &Found, r: &Review, out: &mut dyn Write) -> std::io::Result<()> {
     let p = &found.proposal;
     writeln!(
         out,
@@ -236,7 +286,7 @@ pub fn write_review(found: &Found, r: &Review, out: &mut dyn Write) -> std::io::
 }
 
 pub fn cmd_accept(mur_home: &Path, agent: &str, id: &str, allow_sensitive: bool) -> Result<()> {
-    let found = get(mur_home, agent, id)?;
+    let (found, dir) = get(mur_home, agent, id)?;
     let fleet = &found.proposal.fleet;
     // Everything from the hash check to the swap happens under the fleet's
     // write lock — the one every `mur fleet` edit takes — so the file judged
@@ -244,7 +294,7 @@ pub fn cmd_accept(mur_home: &Path, agent: &str, id: &str, allow_sensitive: bool)
     let _lock = hold_accept_lock(mur_home, fleet)?;
     let r = review(mur_home, &found)?;
     if let Some(b) = r.blocker {
-        bail!("not accepted: {b}");
+        bail!("not accepted: {}", terminal_safe(&b));
     }
     if !r.sensitive.is_empty() && !allow_sensitive {
         bail!(
@@ -270,12 +320,12 @@ pub fn cmd_accept(mur_home: &Path, agent: &str, id: &str, allow_sensitive: bool)
     );
     // The fleet is already replaced: failing to tidy up must not read as a
     // failed accept, or the user would retry something that happened.
-    let leftover = proposal_dir(mur_home, agent).join(format!("{id}.yaml"));
-    if let Err(e) = remove_accepted(&leftover) {
+    // Through the handle the proposal was read from: the agent may have
+    // swapped the directory path since.
+    if let Err(e) = remove_accepted(&dir, &format!("{id}.yaml")) {
         eprintln!(
-            "warning: could not remove the accepted proposal {} ({e}); decline it with \
-             `mur fleet proposal decline {agent} {id}`",
-            leftover.display()
+            "warning: could not remove the accepted proposal {id} ({e}); decline it with \
+             `mur fleet proposal decline {agent} {id}`"
         );
     }
     if super::loop_run::run_lock::is_held(mur_home, fleet) {
@@ -306,9 +356,18 @@ pub(super) fn hold_accept_lock(mur_home: &Path, fleet: &str) -> Result<store::Fl
 /// Keep `current_raw` under `history/`, then replace `fleet.yaml` with
 /// `new_raw` by temp-file + rename. Both files are created fresh (`O_EXCL`),
 /// so nothing already at those names — a leftover, a link — is written
-/// through. Just before the rename the live file is read again: if it is no
-/// longer `current_raw` — a writer that does not take the fleet lock, such
-/// as a hand edit — nothing is replaced, so no version is lost unbacked.
+/// through.
+///
+/// Order matters: every slow step (temp write, backup write, both syncs) is
+/// done first, and only then is the live file read again and compared with
+/// `current_raw`, immediately before the rename. If it changed — a writer
+/// that does not take the fleet lock, such as a hand edit or the GUI —
+/// nothing is replaced and the fresh backup is removed. Old history is only
+/// pruned after the rename succeeded.
+///
+/// The compare and the rename are two syscalls, not one: a writer outside the
+/// fleet lock that lands between them is still overwritten (its version is
+/// then lost, though `current_raw` is kept). Only the lock rules that out.
 /// Returns where the old version went.
 fn apply(mur_home: &Path, fleet: &str, current_raw: &str, new_raw: &str) -> Result<PathBuf> {
     let path = fleet_yaml_path(mur_home, fleet).map_err(anyhow::Error::msg)?;
@@ -324,36 +383,44 @@ fn apply(mur_home: &Path, fleet: &str, current_raw: &str, new_raw: &str) -> Resu
     tmp.write_all(new_raw.as_bytes())
         .and_then(|()| tmp.as_file().sync_all())
         .context("write the new fleet.yaml")?;
+    let kept = keep_version(&history, current_raw)?;
 
     before_swap_hook(&path);
-    let live = std::fs::read(&path).with_context(|| format!("re-read {}", path.display()))?;
-    if content_sha256(&live) != content_sha256(current_raw.as_bytes()) {
+    let unchanged = std::fs::read(&path)
+        .map(|live| content_sha256(&live) == content_sha256(current_raw.as_bytes()))
+        .with_context(|| format!("re-read {}", path.display()));
+    if !matches!(unchanged, Ok(true)) {
+        // Nothing replaced, so the backup is not a replaced version.
+        let _ = std::fs::remove_file(&kept);
+        unchanged?;
         bail!(
             "not accepted: {} changed while this accept was running; nothing was replaced — \
              review the proposal again",
             path.display()
         );
     }
-    let kept = keep_version(&history, current_raw)?;
-    prune_history(&history);
     tmp.persist(&path)
         .map_err(|e| e.error)
-        .with_context(|| format!("rename to {}", path.display()))?;
+        .with_context(|| format!("rename to {}", path.display()))
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&kept);
+        })?;
+    prune_history(&history, &kept);
     Ok(kept)
 }
 
 /// Remove the accepted proposal file. Tests inject a failure here instead
 /// of relying on permission bits, which root ignores.
-fn remove_accepted(path: &Path) -> std::io::Result<()> {
+fn remove_accepted(dir: &PinnedDir, name: &str) -> std::io::Result<()> {
     #[cfg(test)]
     if tests::FAIL_CLEANUP.with(std::cell::Cell::get) {
         return Err(std::io::Error::other("injected cleanup failure"));
     }
-    std::fs::remove_file(path)
+    dir.unlink(name)
 }
 
-/// Test seam: runs between the last write and the final re-read, so a test
-/// can stage an edit that lands mid-accept. A no-op outside tests.
+/// Test seam: runs after the backup is synced and before the final re-read,
+/// so a test can stage an edit that lands mid-accept. A no-op outside tests.
 #[cfg(not(test))]
 fn before_swap_hook(_path: &Path) {}
 
@@ -394,8 +461,11 @@ fn keep_version(history: &Path, raw: &str) -> Result<PathBuf> {
 }
 
 /// Drop the oldest kept versions beyond [`FLEET_HISTORY_KEEP`]. Names sort by
-/// time. Best-effort: a version that cannot be removed only costs disk.
-fn prune_history(history: &Path) {
+/// time, but `newest` — the backup this accept just made — is never a
+/// candidate: a clock that stepped back would otherwise sort it first and
+/// prune the one version that was just replaced. Best-effort: a version that
+/// cannot be removed only costs disk.
+fn prune_history(history: &Path, newest: &Path) {
     let Ok(rd) = std::fs::read_dir(history) else {
         return;
     };
@@ -407,9 +477,11 @@ fn prune_history(history: &Path) {
                 .and_then(|n| n.to_str())
                 .is_some_and(|n| n.starts_with("fleet.") && n.ends_with(".yaml"))
         })
+        .filter(|p| p != newest)
         .collect();
     kept.sort();
-    let excess = kept.len().saturating_sub(FLEET_HISTORY_KEEP);
+    // `newest` counts towards the bound; it is just never the one removed.
+    let excess = (kept.len() + 1).saturating_sub(FLEET_HISTORY_KEEP);
     for p in kept.into_iter().take(excess) {
         let _ = std::fs::remove_file(p);
     }
@@ -418,13 +490,17 @@ fn prune_history(history: &Path) {
 pub fn cmd_decline(mur_home: &Path, agent: &str, id: &str) -> Result<()> {
     check_agent(agent)?;
     check_id(id)?;
-    let path = proposal_dir(mur_home, agent).join(format!("{id}.yaml"));
-    // `symlink_metadata`: a link at that name is removed as a link, but only
-    // a real proposal file counts as one.
-    if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
-        bail!("no fleet proposal {id:?} from agent '{agent}'");
+    let name = format!("{id}.yaml");
+    let missing = || anyhow::anyhow!("no fleet proposal {id:?} from agent '{agent}'");
+    // Checked and removed through one pinned handle: only a regular file
+    // counts as a proposal, and `unlinkat` removes a name, never what a link
+    // swapped in since points at.
+    let dir = pin(mur_home, agent).ok_or_else(missing)?;
+    if !matches!(dir.open_regular(&name), Ok(Some(_))) {
+        return Err(missing());
     }
-    std::fs::remove_file(&path).with_context(|| format!("remove proposal {id}"))?;
+    dir.unlink(&name)
+        .with_context(|| format!("remove proposal {id}"))?;
     println!("declined {id}; fleet.yaml untouched");
     Ok(())
 }
