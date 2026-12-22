@@ -383,7 +383,7 @@ impl Waiter {
                 pid,
                 failures,
                 error = %last,
-                "shell: try_wait keeps failing; killed the group under its claim and gave up the wait"
+                "shell: try_wait keeps failing; the group was killed or already gone, gave up the wait"
             );
             // After the kill, never before: the claim is what kept the number ours.
             self.release();

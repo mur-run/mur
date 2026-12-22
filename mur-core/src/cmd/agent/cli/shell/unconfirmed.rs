@@ -1,7 +1,7 @@
 //! The error a wait ends with when the child's exit was never observed.
 
-/// Why a wait gave up: the child's exit status was never observed, and its
-/// group was sent `SIGKILL` to end the job. Carried inside the `io::Error` so
+/// Why a wait gave up: the child's exit status was never observed, and MUR
+/// tried to `SIGKILL` its group to end the job. Carried inside the `io::Error` so
 /// the card can tell it from a job that a signal ended (#3027).
 #[cfg(unix)]
 #[derive(Debug)]

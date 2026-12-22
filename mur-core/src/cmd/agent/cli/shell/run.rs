@@ -86,8 +86,8 @@ pub enum ShellEnd {
     Cancelled,
     /// The shell could not be started at all.
     SpawnFailed(String),
-    /// Its exit could not be observed, so its process group was sent
-    /// `SIGKILL` to end it (#3007). The real status is unknown, and the card
+    /// Its exit could not be observed, so MUR tried to `SIGKILL` its process
+    /// group to end it (#3007). The real status is unknown, and the card
     /// says so (#3027). `killed` is [`signal_group`]'s answer: `true` means
     /// killed or already gone, which it does not tell apart (#3041); `false`
     /// means the kill was refused and the group may still be running.
