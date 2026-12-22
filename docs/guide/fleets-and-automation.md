@@ -230,7 +230,10 @@
   it started with. Accept holds the fleet lock every `mur fleet` edit takes; a
   hand edit made outside MUR is caught if it lands before the final re-read,
   but one landing in the instant between that re-read and the rename can
-  still be overwritten.
+  still be overwritten. The proposal directory is opened once and read through
+  that handle on Unix, so an agent cannot swap it for a symlink mid-read. On
+  Windows there is no `openat`: the path is checked and then used, so an agent
+  that can write its own proposal directory has a short window to do that swap.
 
 ---
 
