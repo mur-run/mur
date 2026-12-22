@@ -324,6 +324,50 @@ fn a_shutdown_before_the_first_poll_does_not_hand_off_again() {
     kill_and_reap_by_hand(claim);
 }
 
+/// The same shutdown, but for the `linger` task that `wait_fallback` spawns:
+/// it spends the hand-off itself, so dropping that task unpolled must not
+/// hand off either.
+#[test]
+fn a_shutdown_before_the_wait_linger_is_polled_does_not_hand_off() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let kills = Arc::new(AtomicUsize::new(0));
+    let k = Arc::clone(&kills);
+    let (claim, hand_offs) = rt.block_on(async {
+        let mut waiter = spawn("sleep 30", None).await.expect("spawn");
+        waiter.deny_drop_kill();
+        let seen = (waiter.claim(), Arc::clone(&waiter.hand_offs));
+        let never =
+            |_: u32| async { Err::<(), _>(std::io::Error::other("injected observation failure")) };
+        let broken =
+            |_: &mut tokio::process::Child| Err(std::io::Error::other("injected try_wait failure"));
+        let denied = move |_: owned::OwnedPid| {
+            k.fetch_add(1, Ordering::SeqCst);
+            GroupKill::Denied
+        };
+        tokio::time::timeout(
+            LIMIT,
+            waiter.wait_fallback(never, FAST, |_| (), broken, denied, FAST.pace),
+        )
+        .await
+        .expect("a denied kill must not hang the wait")
+        .expect_err("an unconfirmed reap is not a status");
+        seen
+    });
+    // One kill, from the fallback: `linger` was spawned but never polled.
+    assert_eq!(kills.load(Ordering::SeqCst), 1, "linger already ran");
+    // Entered, so a hand-off from `Drop` would find a runtime to spawn on.
+    let handle = rt.handle().clone();
+    let entered = handle.enter();
+    drop(rt);
+    drop(entered);
+    assert_eq!(hand_offs.load(Ordering::SeqCst), 0, "handed off again");
+    assert!(owned::owns(claim), "claim released without a kill");
+    kill_and_reap_by_hand(claim);
+}
+
 /// #3007 on the drop path with no runtime to reap: the claim is kept and
 /// the child is not dropped (so nothing reaps it and frees the number). The
 /// child is still ours and can be killed through the claim.
