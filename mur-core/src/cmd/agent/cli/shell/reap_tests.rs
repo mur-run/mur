@@ -297,6 +297,35 @@ async fn a_refused_kill_is_not_reported_as_killed() {
     );
 }
 
+/// #3041: a group that ended before the kill reads as success from
+/// `signal_group`, so neither the error nor the card may credit the kill. The
+/// answer is injected: a real `killpg` on a reaped number could hit a stranger.
+#[tokio::test]
+async fn a_group_already_gone_is_not_claimed_as_killed() {
+    let mut waiter = spawn("exit 0", None).await.expect("spawn");
+    let pid = waiter.claim().pid();
+    tokio::time::timeout(LIMIT, exited_unreaped(pid))
+        .await
+        .expect("child exits")
+        .expect("still our unreaped child");
+    let err = waiter.give_up_unconfirmed(
+        FAST.attempts,
+        std::io::Error::other("injected try_wait failure"),
+        |_, _| true,
+    );
+    assert!(
+        err.to_string()
+            .contains("process group killed or already gone:"),
+        "{err}"
+    );
+    assert_eq!(
+        super::super::run::end_of_wait(Err(err))
+            .card_tail()
+            .as_deref(),
+        Some("[exit status unknown; process group killed or already gone]")
+    );
+}
+
 /// #3027: only failures in a row count as a stall. Errors alternating with
 /// "still running" add up to far more than the bound, yet the job is neither
 /// killed nor given up, and its own exit code is reported.

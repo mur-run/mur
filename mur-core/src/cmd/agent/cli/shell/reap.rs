@@ -31,9 +31,12 @@
 //!     lock is never held across an `.await`. A `try_wait` error other than
 //!     `ECHILD` leaves the claim in place and is retried, because the child's
 //!     state is unconfirmed. The retries are bounded too: after enough
-//!     failures in a row the group is killed *while the claim is still
-//!     held*, and only then is the claim released and the wait failed, so
-//!     the job still ends (#3007).
+//!     failures in a row the group is sent `SIGKILL` *while the claim is
+//!     still held*, and only then is the claim released and the wait failed,
+//!     so the job still ends (#3007). The kill can be refused (`EPERM`), and
+//!     the group may then still be running. The claim is released all the
+//!     same, so MUR can no longer signal that group; the card says the kill
+//!     failed (#3041).
 //!     There is no other reap path in this module.
 //! - **A dropped `Waiter`** (abort, runtime shutdown, a task dropped before
 //!   its first poll) first `SIGKILL`s the child's whole group while the
@@ -215,13 +218,18 @@ impl Waiter {
     /// up to `backoff.attempts` failures in a row. An answer of "still
     /// running" resets the count: the child is observable again, so a
     /// long-lived job is not killed for errors scattered over its life
-    /// (#3027). If the run of failures reaches the bound, the group is killed
-    /// while the claim is still held — the child may be alive, and a held
-    /// claim means its number cannot have been reused — and
+    /// (#3027). If the run of failures reaches the bound, the group is sent
+    /// `SIGKILL` while the claim is still held — the child may be alive, and
+    /// a held claim means its number cannot have been reused — and
     /// only after that is the claim released and an error returned, so the
-    /// job gets its `ShellDone` instead of waiting forever (#3007). The kill
-    /// leaves the child a zombie nobody reaped, which keeps its number taken
+    /// job gets its `ShellDone` instead of waiting forever (#3007). A killed
+    /// child is left a zombie nobody reaped, which keeps its number taken
     /// until tokio's orphan reaper collects it after the `Child` drops.
+    ///
+    /// The kill can be refused (`EPERM`). The claim is released then too, or
+    /// the job would never end, so a group that is still running is out of
+    /// MUR's reach from here on. The returned error, and through it the card,
+    /// says the kill failed (#3041).
     ///
     /// `try_wait` is injectable so a test can make it fail persistently.
     #[cfg(unix)]
@@ -273,9 +281,9 @@ impl Waiter {
         }
     }
 
-    /// The end of [`Waiter::reap_unconfirmed`]'s retries: kill the group under
-    /// the still-held claim, then release it, and say why the wait failed and
-    /// whether the kill went through.
+    /// The end of [`Waiter::reap_unconfirmed`]'s retries: try to kill the
+    /// group under the still-held claim, then release the claim whether or not
+    /// the kill was refused, and say why the wait failed and how the kill went.
     ///
     /// `kill` is `signal_group`, injectable so a test can refuse the kill.
     #[cfg(unix)]
@@ -310,7 +318,8 @@ impl Waiter {
 #[derive(Debug)]
 struct UnconfirmedExit {
     failures: usize,
-    /// `signal_group`'s answer: `false` means a live group may remain.
+    /// `signal_group`'s answer: `true` means killed or already gone, `false`
+    /// means a live group may remain.
     killed: bool,
     last: std::io::Error,
 }
@@ -323,7 +332,7 @@ impl std::fmt::Display for UnconfirmedExit {
             "exit not confirmed after {} failed reaps in a row; process group {}: {}",
             self.failures,
             if self.killed {
-                "killed"
+                "killed or already gone"
             } else {
                 "could not be killed"
             },
@@ -340,7 +349,8 @@ impl std::error::Error for UnconfirmedExit {
 }
 
 /// `Some` if a failed [`Waiter::wait`] is the give-up described by
-/// [`UnconfirmedExit`], holding whether its group was killed.
+/// [`UnconfirmedExit`], holding `signal_group`'s answer:
+/// `true` for killed or already gone, `false` for a refused kill.
 #[cfg(unix)]
 pub(super) fn unconfirmed_kill(e: &std::io::Error) -> Option<bool> {
     e.get_ref()?

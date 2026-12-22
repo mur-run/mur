@@ -302,7 +302,7 @@ fn every_end_has_its_own_tail_and_routing() {
     );
     assert_eq!(
         ShellEnd::Unconfirmed { killed: true }.card_tail().unwrap(),
-        "[exit status unknown; process group killed]"
+        "[exit status unknown; process group killed or already gone]"
     );
     assert_eq!(
         ShellEnd::Unconfirmed { killed: false }.card_tail().unwrap(),

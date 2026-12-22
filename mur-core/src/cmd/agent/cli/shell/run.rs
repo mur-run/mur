@@ -88,8 +88,9 @@ pub enum ShellEnd {
     SpawnFailed(String),
     /// Its exit could not be observed, so its process group was sent
     /// `SIGKILL` to end it (#3007). The real status is unknown, and the card
-    /// says so (#3027). `killed: false` means the kill was refused and the
-    /// group may still be running.
+    /// says so (#3027). `killed` is [`signal_group`]'s answer: `true` means
+    /// killed or already gone, which it does not tell apart (#3041); `false`
+    /// means the kill was refused and the group may still be running.
     Unconfirmed { killed: bool },
 }
 
@@ -105,7 +106,7 @@ impl ShellEnd {
             ShellEnd::Cancelled => Some("[cancelled]".to_string()),
             ShellEnd::SpawnFailed(e) => Some(format!("[failed to run: {e}]")),
             ShellEnd::Unconfirmed { killed: true } => {
-                Some("[exit status unknown; process group killed]".to_string())
+                Some("[exit status unknown; process group killed or already gone]".to_string())
             }
             ShellEnd::Unconfirmed { killed: false } => Some(
                 "[exit status unknown; process group could not be killed and may still be running]"
