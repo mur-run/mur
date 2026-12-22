@@ -86,6 +86,11 @@ pub enum ShellEnd {
     Cancelled,
     /// The shell could not be started at all.
     SpawnFailed(String),
+    /// Its exit could not be observed, so a `SIGKILL` of its process group
+    /// was attempted to end it (#3007). The real status is unknown, and the card
+    /// says so (#3027). `killed: false` means the kill was refused and the
+    /// group may still be running.
+    Unconfirmed { killed: bool },
 }
 
 impl ShellEnd {
@@ -99,6 +104,13 @@ impl ShellEnd {
             ShellEnd::Signaled(None) => Some("[killed by a signal]".to_string()),
             ShellEnd::Cancelled => Some("[cancelled]".to_string()),
             ShellEnd::SpawnFailed(e) => Some(format!("[failed to run: {e}]")),
+            ShellEnd::Unconfirmed { killed: true } => {
+                Some("[exit status unknown; process group killed]".to_string())
+            }
+            ShellEnd::Unconfirmed { killed: false } => Some(
+                "[exit status unknown; process group could not be killed and may still be running]"
+                    .to_string(),
+            ),
         }
     }
 
@@ -151,8 +163,9 @@ pub fn signal_group(owned: OwnedPid, sig: i32) -> bool {
     // prove every member got it — a member it may not signal (a setuid child,
     // e.g. `!sudo … &`) is skipped silently, and only an all-members denial
     // comes back as EPERM (→ `false`). Nothing here can enumerate a group
-    // cheaply, and nothing on Unix gates on this result: quit never disarms
-    // `Drop` there (only Windows does), so the backstop pass still runs.
+    // cheaply. Callers that gate on this result (`reap`'s give-up kill,
+    // `linger`, and `Waiter`'s `Drop`, which keep the claim on `false`)
+    // therefore only learn "denied for every member", never "all dead".
     let mut reaped_elsewhere = false;
     let settled = owned::while_owned(owned, |pid| {
         // `killpg(0, …)` does NOT mean "no process" — POSIX defines pgid 0
@@ -380,7 +393,8 @@ const TOKIO_KILLS_ON_DROP: bool = cfg!(not(unix));
 /// the child moves into a task: the quit path signals the group directly and
 /// cannot wait for an async hop (§3.5). The child and its claim come back as
 /// one [`Waiter`], so there is no moment where a caller holds one without the
-/// other: dropping it, polled or not, releases the claim (#2877).
+/// other: dropping it, polled or not, releases the claim (#2877), unless its group
+/// could not be killed (see [`super::reap`]).
 pub async fn spawn(cmd: &str, size: Option<TermSize>) -> std::io::Result<Waiter> {
     use tokio::process::Command;
     #[cfg(unix)]
@@ -533,6 +547,18 @@ fn end_of(status: std::process::ExitStatus) -> ShellEnd {
     }
 }
 
+/// Judge a finished wait. A wait that gave up without seeing the exit says so
+/// instead of passing for a job that a signal ended (#3027).
+pub(super) fn end_of_wait(waited: std::io::Result<std::process::ExitStatus>) -> ShellEnd {
+    match waited {
+        Ok(status) => end_of(status),
+        Err(e) => match super::unconfirmed::unconfirmed_kill(&e) {
+            Some(killed) => ShellEnd::Unconfirmed { killed },
+            None => ShellEnd::Signaled(None),
+        },
+    }
+}
+
 /// Drive a spawned `!command` to its end, streaming output as it arrives.
 ///
 /// Not bounded by any clock (D1): it returns when the command finishes or
@@ -611,8 +637,8 @@ pub async fn run(
             }
             r = &mut done_rx => {
                 end = Some(match r {
-                    Ok(Ok(status)) => end_of(status),
-                    _ => ShellEnd::Signaled(None),
+                    Ok(waited) => end_of_wait(waited),
+                    Err(_) => ShellEnd::Signaled(None),
                 });
                 break;
             }

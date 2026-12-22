@@ -114,36 +114,52 @@ mod tests {
         assert!(project_id(&bare).is_none());
     }
 
-    /// A linked worktree and its main checkout are one project.
+    /// Run git in `dir`, panicking with stderr so a broken fixture fails
+    /// loudly instead of passing vacuously.
+    fn git(dir: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .args(["-c", "user.email=t@t", "-c", "user.name=t"])
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// `<parent>/<name>` as a git repo with one commit.
+    fn init_repo(parent: &Path, name: &str) -> PathBuf {
+        let dir = parent.join(name);
+        fs::create_dir_all(&dir).unwrap();
+        git(&dir, &["init", "-q"]);
+        git(&dir, &["commit", "-q", "--allow-empty", "-m", "i"]);
+        dir
+    }
+
+    fn add_worktree(main: &Path, wt: &Path, branch: &str) {
+        git(
+            main,
+            &["worktree", "add", "-q", wt.to_str().unwrap(), "-b", branch],
+        );
+    }
+
+    fn canon_id(p: &Path) -> String {
+        fs::canonicalize(p).unwrap().to_str().unwrap().to_owned()
+    }
+
+    /// A linked worktree and its main checkout are one project, and the id is
+    /// exactly the main checkout's canonical path.
     #[test]
     fn worktree_shares_project_id_with_main_checkout() {
         let tmp = tempfile::tempdir().unwrap();
-        let main = tmp.path().join("main");
-        fs::create_dir_all(&main).unwrap();
-        let git = |dir: &Path, args: &[&str]| {
-            let ok = std::process::Command::new("git")
-                .args(["-c", "user.email=t@t", "-c", "user.name=t"])
-                .args(args)
-                .current_dir(dir)
-                .status()
-                .unwrap()
-                .success();
-            assert!(ok, "git {args:?} failed");
-        };
-        git(&main, &["init", "-q"]);
-        git(&main, &["commit", "-q", "--allow-empty", "-m", "i"]);
+        let main = init_repo(tmp.path(), "main");
         let wt = tmp.path().join("wt");
-        git(
-            &main,
-            &["worktree", "add", "-q", wt.to_str().unwrap(), "-b", "w"],
-        );
+        add_worktree(&main, &wt, "w");
         assert_eq!(project_id(&wt), project_id(&main));
-        let id = project_id(&wt).unwrap();
-        assert!(
-            id.contains("main"),
-            "id should derive from main checkout: {id}"
-        );
-        assert!(!id.contains("wt"), "id must not derive from worktree: {id}");
+        assert_eq!(project_id(&wt).unwrap(), canon_id(&main));
         // File location stays per-worktree.
         assert_eq!(
             fs::canonicalize(repo_root_of(&wt).unwrap()).unwrap(),
@@ -151,32 +167,39 @@ mod tests {
         );
     }
 
+    /// Every linked worktree of one repo shares the one id.
+    #[test]
+    fn many_worktrees_share_one_project_id() {
+        let tmp = tempfile::tempdir().unwrap();
+        let main = init_repo(tmp.path(), "main");
+        let (a, b) = (tmp.path().join("a"), tmp.path().join("b"));
+        add_worktree(&main, &a, "wa");
+        add_worktree(&main, &b, "wb");
+        let want = canon_id(&main);
+        assert_eq!(project_id(&a).unwrap(), want);
+        assert_eq!(project_id(&b).unwrap(), want);
+    }
+
+    /// Unrelated repos never share an id, worktrees included.
+    #[test]
+    fn different_repos_have_different_project_ids() {
+        let tmp = tempfile::tempdir().unwrap();
+        let one = init_repo(tmp.path(), "one");
+        let two = init_repo(tmp.path(), "two");
+        let wt = tmp.path().join("wt");
+        add_worktree(&one, &wt, "w");
+        assert_ne!(project_id(&one), project_id(&two));
+        assert_ne!(project_id(&wt), project_id(&two));
+    }
+
     /// If the main checkout's `.git` is gone, fall back to the worktree itself.
     #[test]
     fn worktree_falls_back_when_main_checkout_missing() {
         let tmp = tempfile::tempdir().unwrap();
-        let main = tmp.path().join("main");
-        fs::create_dir_all(&main).unwrap();
-        let git = |dir: &Path, args: &[&str]| {
-            assert!(
-                std::process::Command::new("git")
-                    .args(["-c", "user.email=t@t", "-c", "user.name=t"])
-                    .args(args)
-                    .current_dir(dir)
-                    .status()
-                    .unwrap()
-                    .success()
-            );
-        };
-        git(&main, &["init", "-q"]);
-        git(&main, &["commit", "-q", "--allow-empty", "-m", "i"]);
+        let main = init_repo(tmp.path(), "main");
         let wt = tmp.path().join("wt");
-        git(
-            &main,
-            &["worktree", "add", "-q", wt.to_str().unwrap(), "-b", "w"],
-        );
+        add_worktree(&main, &wt, "w");
         fs::remove_dir_all(main.join(".git")).unwrap();
-        let id = project_id(&wt).unwrap();
-        assert!(id.contains("wt"), "should fall back to worktree: {id}");
+        assert_eq!(project_id(&wt).unwrap(), canon_id(&wt));
     }
 }

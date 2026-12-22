@@ -35,6 +35,7 @@ impl Env {
             return Vec::new();
         };
         rd.flatten()
+            .filter(|e| e.path().extension().is_some_and(|x| x == "yaml"))
             .map(|e| serde_yaml_ng::from_str(&std::fs::read_to_string(e.path()).unwrap()).unwrap())
             .collect()
     }
@@ -162,4 +163,94 @@ async fn a_symlink_planted_at_the_proposal_path_is_never_followed() {
             .is_symlink()
     );
     assert_eq!(e.proposals().len(), 1);
+}
+
+thread_local! {
+    /// Set by a test to make [`write_no_follow`] fail.
+    pub(super) static FAIL_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A revision that fails to publish leaves the earlier proposal pending.
+#[tokio::test]
+async fn a_failed_revision_keeps_the_previous_proposal() {
+    let e = env();
+    e.propose(PROPOSED).await.unwrap();
+    FAIL_WRITE.with(|c| c.set(true));
+    let res = e
+        .propose(&PROPOSED.replace("task: two", "task: three"))
+        .await;
+    FAIL_WRITE.with(|c| c.set(false));
+    assert!(res.is_err());
+    let ps = e.proposals();
+    assert_eq!(ps.len(), 1, "the earlier proposal survives");
+    assert_eq!(ps[0].fleet_yaml, PROPOSED);
+}
+
+/// Membership changes go through `mur fleet add/remove`, never a proposal.
+#[tokio::test]
+async fn a_roster_change_is_refused_up_front() {
+    let e = env();
+    let err = e
+        .propose(&PROPOSED.replace("[a, b]", "[a, b, c]"))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("mur fleet add council c"), "{err}");
+    assert!(e.proposals().is_empty());
+}
+
+thread_local! {
+    /// Set by a test to hold [`publish`] between writing the revision and
+    /// retiring the drafts it supersedes, widening the race window.
+    static PAUSE_BEFORE_SUPERSEDE: std::cell::Cell<Option<std::time::Duration>> =
+        const { std::cell::Cell::new(None) };
+}
+
+pub(super) fn pause_before_supersede() {
+    if let Some(d) = PAUSE_BEFORE_SUPERSEDE.with(std::cell::Cell::get) {
+        std::thread::sleep(d);
+    }
+}
+
+/// Review of PR #3025: two revisions of one fleet in flight at once. Each
+/// used to publish, then retire the other's file as superseded — both
+/// reported success and nothing was left pending. Exactly one complete
+/// proposal must survive.
+#[test]
+fn overlapping_revisions_leave_one_complete_proposal() {
+    use std::sync::{Arc, Barrier};
+    let e = env();
+    let dir_path = e.tool.agent_home.join(FLEET_PROPOSAL_DIR);
+    std::fs::create_dir_all(&dir_path).unwrap();
+    let barrier = Arc::new(Barrier::new(2));
+    let revisions =
+        ["two-a", "two-b"].map(|task| PROPOSED.replace("task: two", &format!("task: {task}")));
+    let handles: Vec<_> = revisions
+        .iter()
+        .cloned()
+        .map(|yaml| {
+            let (dir_path, barrier) = (dir_path.clone(), barrier.clone());
+            std::thread::spawn(move || {
+                let p = FleetProposal {
+                    fleet: "council".into(),
+                    base_sha256: content_sha256(CURRENT.as_bytes()),
+                    fleet_yaml: yaml,
+                    reason: None,
+                    reply_to: None,
+                    proposed_at: "2026-01-01T00:00:00Z".into(),
+                };
+                let body = serde_yaml_ng::to_string(&p).unwrap();
+                let dir = PinnedDir::open(&dir_path).unwrap();
+                PAUSE_BEFORE_SUPERSEDE.with(|c| c.set(Some(std::time::Duration::from_millis(200))));
+                barrier.wait();
+                publish(&dir, "council", &p.id(), body.as_bytes()).unwrap();
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().unwrap();
+    }
+    let ps = e.proposals();
+    assert_eq!(ps.len(), 1, "exactly one revision stays pending: {ps:?}");
+    assert!(revisions.contains(&ps[0].fleet_yaml), "{ps:?}");
 }

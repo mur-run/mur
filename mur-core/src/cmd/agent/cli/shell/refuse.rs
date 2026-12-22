@@ -61,7 +61,7 @@ impl Reap for tokio::process::Child {
 
 /// A `Waiter` is reaped through its `Child`. It still owns the claim, so a
 /// refusal task that is dropped (runtime shutdown) releases it before the
-/// `Child` goes; the explicit release in [`dispose`] stays the normal path and
+/// `Child` goes, unless its group could not be killed; the explicit release in [`dispose`] stays the normal path and
 /// a second release is a no-op.
 impl Reap for Waiter {
     fn try_reap(&mut self) -> io::Result<Option<ExitStatus>> {
@@ -97,9 +97,10 @@ impl Reap for Waiter {
 ///   deliberately not used: it cannot tell our child from a stranger that
 ///   reused the number, and a zombie still answers it.
 ///
-/// If `wait` never succeeds, the claim is released only when the background
-/// task itself is dropped (for example at runtime shutdown): dropping the
-/// task drops the `Waiter`, and `Waiter::drop` releases the claim. Until
+/// If `wait` never succeeds, the claim can be released only when the
+/// background task itself is dropped (for example at runtime shutdown):
+/// dropping the task drops the `Waiter`, and `Waiter::drop` kills the group
+/// and releases the claim, or keeps it if that kill is denied. Until
 /// then the claim's table entry, the task and the `Child` it owns live on,
 /// at the cost of one wake-up per [`REFUSE_RETRY_MAX`]; an
 /// error is logged once, when the pause first reaches that ceiling. Holding

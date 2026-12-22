@@ -177,7 +177,7 @@ async fn drop_during_failing_reaps_kills_the_group_that_is_still_ours() {
         r = waiter.reap_unconfirmed(backoff, |_| {
             let _ = failed_tx.send(());
             Err(std::io::Error::from_raw_os_error(libc::EIO))
-        }) => panic!("the retries ended: {r:?}"),
+        }, kill_group) => panic!("the retries ended: {r:?}"),
         seen = tokio::time::timeout(LIMIT, async {
             failed_rx.recv().await;
             failed_rx.recv().await
