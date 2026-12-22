@@ -18,7 +18,9 @@
 //! - Bash-tool children get the client end (cloexec cleared in their
 //!   `pre_exec` only) and its number in [`mur_pty::BROKER_FD_ENV`]. MCP
 //!   servers and every other child never do.
-//! - The helper exits when the last holder of the client end is gone.
+//! - The helper exits when the last holder of the client end is gone, or when
+//!   any holder shuts it down for writing. It is not restarted: PTYs are then
+//!   unavailable until the agent restarts.
 //!
 //! Start failure never blocks the agent and never falls back to a path grant:
 //! PTYs are simply unavailable, and the lock file records it for

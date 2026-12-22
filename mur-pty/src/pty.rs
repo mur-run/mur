@@ -125,7 +125,6 @@ pub(crate) fn released_numbers(numbers: &[u32]) -> Vec<u32> {
 /// Linux: allocate from `/dev/ptmx` and open the slave of that master only.
 #[cfg(target_os = "linux")]
 pub(crate) fn open_ptmx(rows: u16, cols: u16) -> io::Result<PtyPair> {
-    let flags = OPEN_FLAGS;
     let master = open_master()?;
     let m = master.as_raw_fd();
     // SAFETY: valid master fd.
@@ -136,7 +135,7 @@ pub(crate) fn open_ptmx(rows: u16, cols: u16) -> io::Result<PtyPair> {
     // TIOCGPTPEER (4.13+) opens the peer of *this* master without a path
     // lookup; older kernels fall back to the name the master itself reports.
     // SAFETY: plain ioctl on our master.
-    let s = unsafe { libc::ioctl(m, libc::TIOCGPTPEER, flags) };
+    let s = unsafe { libc::ioctl(m, libc::TIOCGPTPEER, OPEN_FLAGS) };
     let slave = if s >= 0 {
         // SAFETY: the ioctl returned a fresh fd.
         unsafe { OwnedFd::from_raw_fd(s) }
@@ -144,7 +143,7 @@ pub(crate) fn open_ptmx(rows: u16, cols: u16) -> io::Result<PtyPair> {
         let path = std::ffi::CString::new(pts.clone())
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         // SAFETY: NUL-terminated path from ptsname_r.
-        let s = unsafe { libc::open(path.as_ptr(), flags) };
+        let s = unsafe { libc::open(path.as_ptr(), OPEN_FLAGS) };
         if s < 0 {
             return Err(io::Error::last_os_error());
         }

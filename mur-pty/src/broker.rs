@@ -38,6 +38,10 @@ pub trait Allocator {
 /// gone is forgotten only once the kernel hands its number out again (see
 /// `pty::released_numbers`). A number reused by another session meanwhile only
 /// over-counts, which errs toward `limit`, never past it.
+///
+/// Known limit: proving a number free means holding a master for every free
+/// number below it. If the host has so many that this process runs out of fds
+/// first, that slot stays counted until a later check can reach the number.
 #[cfg(target_os = "linux")]
 #[derive(Debug, Default)]
 pub struct DevPtmx;
@@ -104,7 +108,9 @@ impl<A: Allocator> Broker<A> {
         self
     }
 
-    /// Serve until every holder of the client end is gone.
+    /// Serve until no request can arrive any more: every holder of the client
+    /// end is gone, or one of them shut it down for writing, which applies to
+    /// all of them.
     pub fn run(mut self) -> io::Result<()> {
         let mut buf = vec![0u8; MAX_MESSAGE_BYTES];
         loop {
