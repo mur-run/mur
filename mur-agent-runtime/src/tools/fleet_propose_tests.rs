@@ -175,12 +175,27 @@ thread_local! {
 async fn a_failed_revision_keeps_the_previous_proposal() {
     let e = env();
     e.propose(PROPOSED).await.unwrap();
+    // Driven through `publish` on this thread: the injected failure is
+    // thread-local and the tool publishes on a blocking-pool thread.
+    let dir = PinnedDir::open(&e.tool.agent_home.join(FLEET_PROPOSAL_DIR)).unwrap();
+    let revised = PROPOSED.replace("task: two", "task: three");
+    let id = mur_common::fleet_proposal::proposal_id(
+        "council",
+        &content_sha256(CURRENT.as_bytes()),
+        &revised,
+    );
     FAIL_WRITE.with(|c| c.set(true));
-    let res = e
-        .propose(&PROPOSED.replace("task: two", "task: three"))
-        .await;
+    let res = publish(
+        &dir,
+        "council",
+        &id,
+        revised.as_bytes(),
+        PROPOSAL_LOCK_WAIT,
+        &AtomicBool::new(false),
+    );
     FAIL_WRITE.with(|c| c.set(false));
-    assert!(res.is_err());
+    let err = res.unwrap_err().to_string();
+    assert!(err.contains("injected write failure"), "{err}");
     let ps = e.proposals();
     assert_eq!(ps.len(), 1, "the earlier proposal survives");
     assert_eq!(ps[0].fleet_yaml, PROPOSED);
@@ -243,7 +258,15 @@ fn overlapping_revisions_leave_one_complete_proposal() {
                 let dir = PinnedDir::open(&dir_path).unwrap();
                 PAUSE_BEFORE_SUPERSEDE.with(|c| c.set(Some(std::time::Duration::from_millis(200))));
                 barrier.wait();
-                publish(&dir, "council", &p.id(), body.as_bytes()).unwrap();
+                publish(
+                    &dir,
+                    "council",
+                    &p.id(),
+                    body.as_bytes(),
+                    PROPOSAL_LOCK_WAIT,
+                    &AtomicBool::new(false),
+                )
+                .unwrap();
             })
         })
         .collect();
@@ -253,4 +276,119 @@ fn overlapping_revisions_leave_one_complete_proposal() {
     let ps = e.proposals();
     assert_eq!(ps.len(), 1, "exactly one revision stays pending: {ps:?}");
     assert!(revisions.contains(&ps[0].fleet_yaml), "{ps:?}");
+}
+
+/// Review of PR #3039: the per-fleet lock is a file the agent owns, so it can
+/// hold it forever. A revision must then fail with a clear error within its
+/// wait, not block the runtime's worker thread indefinitely.
+#[test]
+fn a_lock_held_by_someone_else_times_out_instead_of_hanging() {
+    let e = env();
+    let dir_path = e.tool.agent_home.join(FLEET_PROPOSAL_DIR);
+    std::fs::create_dir_all(&dir_path).unwrap();
+    let dir = PinnedDir::open(&dir_path).unwrap();
+    let held = fleet_lock(&dir, "council").unwrap();
+    fs2::FileExt::lock_exclusive(&held).unwrap();
+    // On its own thread, so an unbounded wait fails here instead of hanging
+    // the test run.
+    let wait = Duration::from_millis(200);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let started = Instant::now();
+    std::thread::spawn(move || {
+        tx.send(publish(
+            &dir,
+            "council",
+            "x",
+            b"body",
+            wait,
+            &AtomicBool::new(false),
+        ))
+    });
+    let res = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("bounded wait");
+    assert!(started.elapsed() >= wait, "gave up without waiting");
+    let err = res.unwrap_err();
+    assert!(err.to_string().contains("try again"), "{err}");
+    assert!(e.proposals().is_empty(), "nothing published while locked");
+}
+
+/// The other half of a bounded wait: a lock let go before the wait runs out
+/// is taken, and the revision lands. Fails against a try-once lock.
+#[test]
+fn a_lock_released_in_time_is_waited_for() {
+    let e = env();
+    let dir_path = e.tool.agent_home.join(FLEET_PROPOSAL_DIR);
+    std::fs::create_dir_all(&dir_path).unwrap();
+    let dir = PinnedDir::open(&dir_path).unwrap();
+    let held = fleet_lock(&dir, "council").unwrap();
+    fs2::FileExt::lock_exclusive(&held).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let p = FleetProposal {
+        fleet: "council".into(),
+        base_sha256: content_sha256(CURRENT.as_bytes()),
+        fleet_yaml: PROPOSED.into(),
+        reason: None,
+        reply_to: None,
+        proposed_at: "2026-01-01T00:00:00Z".into(),
+    };
+    let body = serde_yaml_ng::to_string(&p).unwrap();
+    let worker = std::thread::spawn(move || {
+        tx.send(publish(
+            &dir,
+            "council",
+            "x",
+            body.as_bytes(),
+            Duration::from_secs(5),
+            &AtomicBool::new(false),
+        ))
+    });
+    std::thread::sleep(PROPOSAL_LOCK_POLL * 3);
+    drop(held);
+    rx.recv_timeout(Duration::from_secs(5))
+        .expect("bounded wait")
+        .unwrap();
+    worker.join().unwrap().unwrap();
+    assert_eq!(e.proposals().len(), 1);
+}
+
+/// Review of PR #3042: cancelling a turn drops the tool future, not the
+/// blocking publish. Once the lock frees, the cancelled revision must not land
+/// — it could overwrite a newer one.
+#[tokio::test]
+async fn a_cancelled_revision_is_never_published() {
+    let e = env();
+    let dir_path = e.tool.agent_home.join(FLEET_PROPOSAL_DIR);
+    std::fs::create_dir_all(&dir_path).unwrap();
+    let held = fleet_lock(&PinnedDir::open(&dir_path).unwrap(), "council").unwrap();
+    fs2::FileExt::lock_exclusive(&held).unwrap();
+    let call = tokio::time::timeout(Duration::from_millis(200), e.propose(PROPOSED));
+    assert!(call.await.is_err(), "still waiting on the lock");
+    drop(held);
+    tokio::time::sleep(PROPOSAL_LOCK_POLL * 10).await;
+    assert!(e.proposals().is_empty(), "{:?}", e.proposals());
+}
+
+/// The same guarantee as above, through the tool: a real write failure (a
+/// directory sits where the revision goes) is reported and loses nothing.
+#[tokio::test]
+async fn a_revision_the_tool_cannot_write_is_reported() {
+    let e = env();
+    e.propose(PROPOSED).await.unwrap();
+    let revised = PROPOSED.replace("task: two", "task: three");
+    let id = mur_common::fleet_proposal::proposal_id(
+        "council",
+        &content_sha256(CURRENT.as_bytes()),
+        &revised,
+    );
+    let dir = e.tool.agent_home.join(FLEET_PROPOSAL_DIR);
+    std::fs::create_dir(dir.join(format!("{id}.yaml"))).unwrap();
+    let err = e.propose(&revised).await.unwrap_err().to_string();
+    assert!(err.contains("write proposal"), "{err}");
+    let kept = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .filter(|f| f.path().is_file() && f.path().extension().is_some_and(|x| x == "yaml"))
+        .count();
+    assert_eq!(kept, 1, "the earlier proposal survives");
 }
