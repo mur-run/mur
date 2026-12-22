@@ -81,6 +81,14 @@ security-framework-sys = "2"
 core-foundation-sys = "0.8"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_System_Threading", "Win32_Foundation", "Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.59", features = [
+    "Win32_System_Threading", "Win32_Foundation", "Win32_Storage_FileSystem",
+    # `pinned_dir`: NT opens relative to a directory handle.
+    "Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_System_IO", "Win32_System_Kernel",
+] }
+
+[target.'cfg(windows)'.dev-dependencies]
+# `pinned_dir` tests make junctions with FSCTL_SET_REPARSE_POINT.
+windows-sys = { version = "0.59", features = ["Win32_System_Ioctl"] }
 
 [dev-dependencies]

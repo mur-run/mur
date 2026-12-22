@@ -6,14 +6,18 @@
 //! guards the last component, not its parent. So on Unix the directory is
 //! opened once with `O_DIRECTORY | O_NOFOLLOW` and every listing, open and
 //! unlink after that is relative to the descriptor: a later swap of the path
-//! changes nothing we touch.
+//! changes nothing we touch. Windows does the same with a directory handle and
+//! NT handle-relative opens; see `pinned_dir_windows.rs`.
 //!
 //! Entries are opened `O_NONBLOCK`: opening a FIFO with no writer would
 //! otherwise block before its type could be checked, and a planted FIFO would
 //! hang every client that lists requests.
 
+#[cfg(unix)]
 use std::fs::File;
+#[cfg(unix)]
 use std::io;
+#[cfg(unix)]
 use std::path::Path;
 
 #[cfg(unix)]
@@ -79,55 +83,16 @@ impl PinnedDir {
     }
 }
 
-/// No `openat` family: check the path, then act on it. The window is the
-/// agent's own tree, as `mur_common::paths::open_no_follow` documents.
-#[cfg(not(unix))]
-pub struct PinnedDir {
-    path: std::path::PathBuf,
-}
-
-#[cfg(not(unix))]
-impl PinnedDir {
-    pub fn open(dir: &Path) -> io::Result<Self> {
-        if !std::fs::symlink_metadata(dir)?.is_dir() {
-            return Err(io::Error::other(format!(
-                "{} is not a directory",
-                dir.display()
-            )));
-        }
-        Ok(Self {
-            path: dir.to_path_buf(),
-        })
-    }
-
-    pub fn names(&self) -> io::Result<Vec<String>> {
-        Ok(std::fs::read_dir(&self.path)?
-            .flatten()
-            .filter_map(|e| e.file_name().to_str().map(str::to_owned))
-            .collect())
-    }
-
-    pub fn open_regular(&self, name: &str) -> io::Result<Option<File>> {
-        let f = crate::paths::open_no_follow(&self.path.join(name))?;
-        Ok(f.metadata()?.is_file().then_some(f))
-    }
-
-    pub fn unlink(&self, name: &str) -> io::Result<()> {
-        std::fs::remove_file(self.path.join(name))
-    }
-
-    pub fn create_new(&self, name: &str) -> io::Result<File> {
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(self.path.join(name))
-    }
-
-    pub fn rename(&self, from: &str, to: &str) -> io::Result<()> {
-        std::fs::rename(self.path.join(from), self.path.join(to))
-    }
-}
+#[cfg(windows)]
+#[path = "pinned_dir_windows.rs"]
+mod windows;
+#[cfg(windows)]
+pub use windows::PinnedDir;
 
 #[cfg(test)]
 #[path = "pinned_dir_tests.rs"]
 mod tests;
+
+#[cfg(all(test, windows))]
+#[path = "pinned_dir_windows_tests.rs"]
+mod windows_tests;
