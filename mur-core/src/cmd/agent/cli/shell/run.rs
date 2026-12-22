@@ -129,8 +129,10 @@ pub const SIGKILL_NUM: i32 = 0;
 /// as D9 in the 2026-09-12 bash-yield spec: killing the shell alone leaves
 /// `cargo`'s `rustc` children running.
 ///
-/// Returns whether the signal was delivered or the group was already gone;
-/// `false` means a live group may remain and the caller may retry. A claim
+/// Returns whether there is nothing left to retry: the signal was delivered,
+/// the group was already gone, or the number is no longer safely ours to
+/// signal (so `true` alone does not prove the group is dead). `false` means a
+/// live group of ours may remain and the caller may retry. A claim
 /// murmur no longer holds (see [`super::owned`]: never spawned by us, already
 /// reaped, or the number since recycled into another job) counts as gone and
 /// is never signalled (#2851, #2872). The ownership table stays locked until
@@ -138,7 +140,8 @@ pub const SIGKILL_NUM: i32 = 0;
 ///
 /// The claim is murmur's own bookkeeping, so the kernel is asked as well
 /// (#3021): if something else reaped the child behind the claim's back, the
-/// number may already name a stranger's group. See [`leader_reaped_elsewhere`].
+/// number may already name a stranger's group. See [`leader_reaped_elsewhere`]
+/// for what that query does and does not prove.
 #[cfg(unix)]
 pub fn signal_group(owned: OwnedPid, sig: i32) -> bool {
     // An unowned claim is the outcome the caller wanted, like a group that
@@ -150,13 +153,18 @@ pub fn signal_group(owned: OwnedPid, sig: i32) -> bool {
     // comes back as EPERM (→ `false`). Nothing here can enumerate a group
     // cheaply, and nothing on Unix gates on this result: quit never disarms
     // `Drop` there (only Windows does), so the backstop pass still runs.
-    owned::while_owned(owned, |pid| {
+    let mut reaped_elsewhere = false;
+    let settled = owned::while_owned(owned, |pid| {
         // `killpg(0, …)` does NOT mean "no process" — POSIX defines pgid 0
         // as THE CALLER'S OWN GROUP, so passing it here would signal murmur
         // and the terminal session it runs in. `spawn` refuses to produce a
         // 0, which is the real defence; this is the second lock on that door,
         // and it also lets a state-machine test use 0 for "no real process".
-        if pid == 0 || leader_reaped_elsewhere(pid) {
+        if pid == 0 {
+            return true;
+        }
+        if leader_reaped_elsewhere(pid) {
+            reaped_elsewhere = true;
             return true;
         }
         // SAFETY: the pid came from `Child::id()` of a child spawned as its
@@ -166,7 +174,16 @@ pub fn signal_group(owned: OwnedPid, sig: i32) -> bool {
         let rc = unsafe { libc::killpg(pid as libc::pid_t, sig) };
         rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
     })
-    .unwrap_or(true)
+    .unwrap_or(true);
+    // Logged outside the lock: a slow subscriber must not stall every other
+    // claim, release and cancel.
+    if reaped_elsewhere {
+        tracing::warn!(
+            pid = owned.pid(),
+            "shell: child was reaped by something other than its waiter; not signalling its group"
+        );
+    }
+    settled
 }
 
 /// Whether the kernel says `pid` is no longer our child (`ECHILD`), so its
@@ -178,19 +195,15 @@ pub fn signal_group(owned: OwnedPid, sig: i32) -> bool {
 /// read running forever (#3007). Members left in the group of a leader reaped
 /// elsewhere are spared on purpose: they cannot be told from a stranger's.
 ///
-/// Called with the ownership table locked, so no reap of ours can interleave;
-/// a foreign reap landing between this query and the signal is not covered.
+/// This is a backstop, not proof of identity: `waitid` answers "is this number
+/// a child of ours", not "is it the child we claimed". Called with the
+/// ownership table locked, so no reap of ours can interleave, but two cases
+/// stay open once something else reaps our children: a foreign reap landing
+/// between this query and the signal, and a number recycled into another child
+/// of this same process that has not claimed it.
 #[cfg(unix)]
 fn leader_reaped_elsewhere(pid: u32) -> bool {
-    let gone =
-        matches!(super::reap::has_exited(pid), Err(e) if e.raw_os_error() == Some(libc::ECHILD));
-    if gone {
-        tracing::warn!(
-            pid,
-            "shell: child was reaped by something other than its waiter; not signalling its group"
-        );
-    }
-    gone
+    matches!(super::reap::has_exited(pid), Err(e) if e.raw_os_error() == Some(libc::ECHILD))
 }
 
 /// Windows: a tree kill, which reaches children but — unlike a Job Object —

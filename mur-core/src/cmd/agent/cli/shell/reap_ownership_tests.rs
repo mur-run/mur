@@ -87,7 +87,12 @@ const LEADER_EXITS: &str = r#"/bin/sh -c "$2" <"$1" &"#;
 const LEADER_STAYS: &str = r#"/bin/sh -c "$2" <"$1" & wait"#;
 
 /// Reap `pid` the way a stray `waitpid` elsewhere in the process would.
-fn steal_reap(pid: u32) {
+/// Waits for the exit first, bounded, so the blocking `waitpid` cannot hang.
+async fn steal_reap(pid: u32) {
+    tokio::time::timeout(LIMIT, exited_unreaped(pid))
+        .await
+        .expect("leader exits")
+        .expect("waitid");
     loop {
         // SAFETY: waits on our own child; a null status pointer is allowed.
         let rc = unsafe { libc::waitpid(pid as libc::pid_t, std::ptr::null_mut(), 0) };
@@ -108,7 +113,7 @@ async fn drop_spares_the_group_of_a_leader_reaped_elsewhere() {
     let mut gate = Gate::new();
     let (mut waiter, mut lines) = gate.spawn(LEADER_EXITS).await;
     let claim = waiter.claim();
-    steal_reap(claim.pid());
+    steal_reap(claim.pid()).await;
     assert!(waiter.child_mut().id().is_some(), "tokio noticed the reap");
     assert!(owned::owns(claim));
 
@@ -124,7 +129,7 @@ async fn signal_group_spares_the_group_of_a_leader_reaped_elsewhere() {
     let mut gate = Gate::new();
     let (waiter, mut lines) = gate.spawn(LEADER_EXITS).await;
     let claim = waiter.claim();
-    steal_reap(claim.pid());
+    steal_reap(claim.pid()).await;
 
     for sig in [SIGTERM_NUM, SIGKILL_NUM] {
         assert!(signal_group(claim, sig), "a leader not ours reads as gone");
