@@ -6,8 +6,8 @@
 //! 2. It never runs a program. The client starts whatever goes on the slave,
 //!    inside the sandbox.
 //! 3. Bounded: at most `max_open` live pairs. The broker closes its own copies
-//!    right after sending and counts liveness by whether the device it handed
-//!    out still exists, so a dead client's slave still sees hangup.
+//!    right after sending, so a dead client's slave still sees hangup, and
+//!    frees a slot only once the kernel has released the pair's number.
 //! 4. Malformed input is dropped, not fatal.
 //!
 //! Sandboxing the broker process itself (its own Landlock + seccomp) is the
@@ -25,16 +25,19 @@ use crate::{DEFAULT_MAX_OPEN, MAX_MESSAGE_BYTES};
 /// Where pairs come from and how the broker tells one is still in use.
 pub trait Allocator {
     fn open(&mut self, rows: u16, cols: u16) -> io::Result<PtyPair>;
-    /// True while some process still holds either end of the pair handed out
-    /// as `pts`.
-    fn is_live(&self, pts: &str) -> bool;
+    /// Drop from `handed_out` every pair neither end of which is held any
+    /// more. A pair that cannot be proven closed must stay.
+    fn forget_closed(&mut self, handed_out: &mut Vec<String>);
 }
 
 /// The production allocator: `/dev/ptmx` plus `TIOCGPTPEER`.
 ///
-/// devpts removes `/dev/pts/N` once both ends are closed, so existence is
-/// liveness. A number reused by another session meanwhile only over-counts,
-/// which errs toward `limit`, never past it.
+/// `/dev/pts/N` existing proves a pair is live, but its absence does not prove
+/// it closed: devpts removes the node when the *master* closes, while the
+/// number stays allocated until the slave closes too. So a pair whose node is
+/// gone is forgotten only once the kernel hands its number out again (see
+/// `pty::released_numbers`). A number reused by another session meanwhile only
+/// over-counts, which errs toward `limit`, never past it.
 #[cfg(target_os = "linux")]
 #[derive(Debug, Default)]
 pub struct DevPtmx;
@@ -44,9 +47,38 @@ impl Allocator for DevPtmx {
     fn open(&mut self, rows: u16, cols: u16) -> io::Result<PtyPair> {
         crate::pty::open_ptmx(rows, cols)
     }
-    fn is_live(&self, pts: &str) -> bool {
-        std::path::Path::new(pts).exists()
+    fn forget_closed(&mut self, handed_out: &mut Vec<String>) {
+        for attempt in 0..RELEASE_ATTEMPTS {
+            if attempt > 0 {
+                std::thread::sleep(RELEASE_RETRY);
+            }
+            let doubtful: Vec<u32> = handed_out
+                .iter()
+                .filter(|pts| !std::path::Path::new(pts).exists())
+                .filter_map(|pts| pts_number(pts))
+                .collect();
+            if doubtful.is_empty() {
+                return;
+            }
+            let released = crate::pty::released_numbers(&doubtful);
+            if !released.is_empty() {
+                handed_out.retain(|pts| pts_number(pts).is_none_or(|n| !released.contains(&n)));
+                return;
+            }
+        }
     }
+}
+
+/// The kernel may release a number shortly after the last close returns, so a
+/// client that closes a pair and reopens at once gets a moment.
+#[cfg(target_os = "linux")]
+const RELEASE_ATTEMPTS: u32 = 5;
+#[cfg(target_os = "linux")]
+const RELEASE_RETRY: std::time::Duration = std::time::Duration::from_millis(10);
+
+#[cfg(target_os = "linux")]
+fn pts_number(pts: &str) -> Option<u32> {
+    pts.rsplit('/').next()?.parse().ok()
 }
 
 pub struct Broker<A> {
@@ -109,7 +141,9 @@ impl<A: Allocator> Broker<A> {
             refuse(reply_sock, ErrorCode::BadRequest);
             return;
         };
-        self.handed_out.retain(|pts| self.allocator.is_live(pts));
+        if self.handed_out.len() >= self.max_open {
+            self.allocator.forget_closed(&mut self.handed_out);
+        }
         if self.handed_out.len() >= self.max_open {
             refuse(reply_sock, ErrorCode::Limit);
             return;
@@ -129,13 +163,16 @@ impl<A: Allocator> Broker<A> {
             &reply.to_bytes(),
             &[pair.master.as_fd(), pair.slave.as_fd()],
         );
+        // Getting a number we handed out before proves that pair is closed.
+        self.handed_out.retain(|pts| *pts != pair.pts);
         if sent.is_ok() {
             self.handed_out.push(pair.pts.clone());
         }
         // `pair` drops here: the broker keeps no copy of either end.
     }
 
-    /// Pairs currently counted as live (for tests and diagnostics).
+    /// Pairs counted against the limit. May include closed ones: they are only
+    /// weeded out when the limit is reached.
     pub fn live(&self) -> usize {
         self.handed_out.len()
     }

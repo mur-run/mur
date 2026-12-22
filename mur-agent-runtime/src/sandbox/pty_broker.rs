@@ -115,8 +115,8 @@ impl mur_pty::Allocator for LocalAlloc {
     fn open(&mut self, rows: u16, cols: u16) -> io::Result<mur_pty::PtyPair> {
         mur_pty::open_local(rows, cols)
     }
-    fn is_live(&self, pts: &str) -> bool {
-        std::path::Path::new(pts).exists()
+    fn forget_closed(&mut self, handed_out: &mut Vec<String>) {
+        handed_out.retain(|pts| std::path::Path::new(pts).exists());
     }
 }
 

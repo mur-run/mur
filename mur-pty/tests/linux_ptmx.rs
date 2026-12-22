@@ -6,7 +6,7 @@ use std::io::{Read, Write};
 use std::os::fd::{AsFd, AsRawFd};
 
 use mur_pty::socket::message_pair;
-use mur_pty::{Allocator, Broker, Client, DevPtmx, set_window_size};
+use mur_pty::{Allocator, Broker, Client, DevPtmx, ErrorCode, PtyError, set_window_size};
 
 fn broker_client() -> Client {
     let (broker_end, client_end) = message_pair().unwrap();
@@ -41,15 +41,62 @@ fn broker_pair_is_a_working_terminal() {
 }
 
 #[test]
-fn devpts_entry_disappears_once_both_ends_close() {
+fn a_pair_is_forgotten_once_both_ends_close() {
     let pair = DevPtmx.open(24, 80).unwrap();
-    let pts = pair.pts.clone();
-    assert!(DevPtmx.is_live(&pts));
+    let mut handed_out = vec![pair.pts.clone()];
+    DevPtmx.forget_closed(&mut handed_out);
+    assert_eq!(handed_out.len(), 1, "forgot a live pair");
     drop(pair);
-    // devpts removes the node on last close; give the kernel a moment.
-    let gone = (0..50).any(|_| {
+    // Retried: a parallel test may briefly own the freed number.
+    let gone = (0..100).any(|_| {
         std::thread::sleep(std::time::Duration::from_millis(10));
-        !DevPtmx.is_live(&pts)
+        DevPtmx.forget_closed(&mut handed_out);
+        handed_out.is_empty()
     });
-    assert!(gone, "{pts} still present after both ends closed");
+    assert!(gone, "{handed_out:?} still counted after both ends closed");
+}
+
+/// Closing the master removes `/dev/pts/N` at once, but the kernel keeps the
+/// PTY allocated until the slave closes too. Kept slaves must still count.
+#[test]
+fn limit_counts_pairs_whose_master_closed_but_slave_is_held() {
+    let (broker_end, client_end) = message_pair().unwrap();
+    std::thread::spawn(move || Broker::new(broker_end, DevPtmx).with_max_open(3).run());
+    let client = Client::from_fd(client_end);
+    let mut slaves: Vec<_> = (0..3).map(|_| client.open(24, 80).unwrap().slave).collect();
+    for _ in 0..3 {
+        assert!(
+            matches!(
+                client.open(24, 80),
+                Err(PtyError::Refused(ErrorCode::Limit))
+            ),
+            "closing masters freed slots while their slaves are still open"
+        );
+    }
+    // Really releasing one frees its slot. Retried: a parallel test may
+    // briefly own the freed number, which over-counts by design.
+    slaves.pop();
+    let reopened = (0..100).any(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        client.open(24, 80).is_ok()
+    });
+    assert!(reopened, "closing the slave did not free the slot");
+}
+
+/// A client can half-close the shared socket while others still hold it. No
+/// request can ever arrive again, so the broker must exit, not spin on EOF.
+#[test]
+fn broker_exits_when_the_client_end_is_shut_down_for_writing() {
+    let (broker_end, client_end) = message_pair().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tx.send(Broker::new(broker_end, DevPtmx).run()));
+    // SAFETY: valid socket fd, held open past the assertion below.
+    assert_eq!(
+        unsafe { libc::shutdown(client_end.as_raw_fd(), libc::SHUT_WR) },
+        0
+    );
+    rx.recv_timeout(std::time::Duration::from_secs(5))
+        .expect("broker kept running after SHUT_WR")
+        .unwrap();
+    drop(client_end);
 }

@@ -77,17 +77,57 @@ fn tty_name(fd: BorrowedFd<'_>) -> io::Result<String> {
         .into_owned())
 }
 
-/// Linux: allocate from `/dev/ptmx` and open the slave of that master only.
 #[cfg(target_os = "linux")]
-pub(crate) fn open_ptmx(rows: u16, cols: u16) -> io::Result<PtyPair> {
-    let flags = libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC;
+const OPEN_FLAGS: libc::c_int = libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC;
+
+#[cfg(target_os = "linux")]
+fn open_master() -> io::Result<OwnedFd> {
     // SAFETY: plain syscall wrapper.
-    let m = unsafe { libc::posix_openpt(flags) };
+    let m = unsafe { libc::posix_openpt(OPEN_FLAGS) };
     if m < 0 {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: posix_openpt succeeded; the fd is ours.
-    let master = unsafe { OwnedFd::from_raw_fd(m) };
+    Ok(unsafe { OwnedFd::from_raw_fd(m) })
+}
+
+/// Which of `numbers` the kernel has released, i.e. both ends are closed.
+///
+/// Nothing reports this directly, but a new PTY always gets the lowest free
+/// number. So open masters, holding each, until the numbers reach the highest
+/// one asked about: those we were given were free, those skipped are in use.
+/// All masters close on return. If opening fails midway, the numbers not
+/// reached are not reported, which keeps them counted.
+#[cfg(target_os = "linux")]
+pub(crate) fn released_numbers(numbers: &[u32]) -> Vec<u32> {
+    let mut released = Vec::new();
+    let Some(&highest) = numbers.iter().max() else {
+        return released;
+    };
+    let mut held = Vec::new();
+    while let Ok(master) = open_master() {
+        let mut n: libc::c_uint = 0;
+        // SAFETY: TIOCGPTN writes one unsigned int.
+        if unsafe { libc::ioctl(master.as_raw_fd(), libc::TIOCGPTN, &mut n) } != 0 {
+            break;
+        }
+        if numbers.contains(&n) {
+            released.push(n);
+        }
+        if n >= highest {
+            break;
+        }
+        held.push(master);
+    }
+    released
+}
+
+/// Linux: allocate from `/dev/ptmx` and open the slave of that master only.
+#[cfg(target_os = "linux")]
+pub(crate) fn open_ptmx(rows: u16, cols: u16) -> io::Result<PtyPair> {
+    let flags = OPEN_FLAGS;
+    let master = open_master()?;
+    let m = master.as_raw_fd();
     // SAFETY: valid master fd.
     if unsafe { libc::grantpt(m) } != 0 || unsafe { libc::unlockpt(m) } != 0 {
         return Err(io::Error::last_os_error());
