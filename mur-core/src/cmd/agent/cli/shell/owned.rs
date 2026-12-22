@@ -148,16 +148,21 @@ pub(super) fn owns(owned: OwnedPid) -> bool {
 
 /// Run `f` on the pid only while `owned` is still a live claim, holding the
 /// table locked until `f` returns so no release can interleave. `None` when
-/// the claim is gone. `f` must not call back into this module.
+/// the claim is gone. [`while_owned_unless_gone`] without the `gone` check;
+/// the same rule against calling back into this module applies.
 #[cfg(any(not(unix), test))]
 pub(super) fn while_owned<R>(owned: OwnedPid, f: impl FnOnce(u32) -> R) -> Option<R> {
     while_owned_unless_gone(owned, f, |_| false)
 }
 
-/// [`while_owned`], for an `f` that can find out the number is no longer ours.
-/// When `gone(&result)` says so, the claim is removed before the lock is
-/// released, so a later signal through the same handle cannot reach whoever
-/// holds the number by then (#3021). `gone` must not call back in here either.
+/// Run `f` on the pid only while `owned` is still a live claim, for an `f` that
+/// can find out the number is no longer ours. `None` when the claim is gone;
+/// neither closure runs then. When `gone(&result)` says the number is not ours,
+/// the claim is removed before the lock is released, so a later signal through
+/// the same handle cannot reach whoever holds the number by then (#3021).
+///
+/// Both `f` and `gone` run with the table locked, so neither may call back
+/// into this module: that would deadlock.
 pub(super) fn while_owned_unless_gone<R>(
     owned: OwnedPid,
     f: impl FnOnce(u32) -> R,
@@ -226,6 +231,26 @@ mod tests {
         assert!(!released_mid_signal, "release interleaved with the signal");
         assert!(released.load(Ordering::SeqCst));
         assert!(!owns(held), "the queued release still applied");
+    }
+
+    #[test]
+    fn a_claim_is_removed_only_when_the_result_says_gone() {
+        let held = claim(N + 3);
+        assert_eq!(while_owned_unless_gone(held, |p| p, |_| false), Some(N + 3));
+        assert!(owns(held), "a result that is not `gone` cost the claim");
+
+        let seen = while_owned_unless_gone(held, |p| p, |p| *p == N + 3);
+        assert_eq!(seen, Some(N + 3), "the result is still returned");
+        assert!(!owns(held), "a `gone` result kept the claim");
+    }
+
+    #[test]
+    fn a_stale_handle_cannot_give_up_the_new_claim() {
+        let stale = claim(N + 4);
+        let current = claim(N + 4);
+        assert_eq!(while_owned_unless_gone(stale, |p| p, |_| true), None);
+        assert!(owns(current), "a stale handle dropped another job's claim");
+        release(current);
     }
 
     #[test]

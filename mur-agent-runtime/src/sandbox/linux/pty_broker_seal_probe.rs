@@ -20,21 +20,31 @@ const EXIT_READ_OUTSIDE: i32 = 64;
 const EXIT_CONNECTED: i32 = 65;
 /// Unsealed, this host cannot open `/dev/ptmx` at all: nothing to prove.
 const EXIT_INCONCLUSIVE: i32 = 66;
+const EXIT_NO_COUNTERS: i32 = 67;
+const EXIT_FORGOT_HELD: i32 = 68;
+const EXIT_NEVER_FORGOT: i32 = 69;
 
 fn child() -> ! {
     let scratch = std::path::PathBuf::from(std::env::var_os(SCRATCH_ENV).unwrap());
-    if mur_pty::DevPtmx.open_pair().is_err() {
+    // Created before the seal, as the broker does.
+    let mut alloc = mur_pty::DevPtmx::default();
+    if alloc.open_pair().is_err() {
         std::process::exit(EXIT_INCONCLUSIVE);
     }
+    let counters_readable = alloc.host_free().is_some();
     if let Err(e) = confine_pty_broker() {
         eprintln!("probe: confine failed: {e:#}");
         std::process::exit(EXIT_SETUP_FAILED);
     }
     // What the broker exists to do still works.
-    if let Err(e) = mur_pty::DevPtmx.open_pair() {
+    let pair = alloc.open_pair().unwrap_or_else(|e| {
         eprintln!("probe: sealed ptmx open failed: {e}");
         std::process::exit(EXIT_NO_PTMX);
+    });
+    if counters_readable && alloc.host_free().is_none() {
+        std::process::exit(EXIT_NO_COUNTERS);
     }
+    check_forgetting(&mut alloc, pair);
     if std::fs::write(scratch.join("escaped"), b"x").is_ok() {
         std::process::exit(EXIT_WROTE_OUTSIDE);
     }
@@ -50,6 +60,28 @@ fn child() -> ! {
         Ok(_) => std::process::exit(EXIT_CONNECTED),
     }
     std::process::exit(EXIT_OK);
+}
+
+/// Telling closed pairs from half-closed ones works under the seal too.
+fn check_forgetting(alloc: &mut mur_pty::DevPtmx, pair: mur_pty::PtyPair) {
+    use mur_pty::Allocator;
+    let mut handed_out = vec![pair.pts];
+    drop(pair.master);
+    alloc.forget_closed(&mut handed_out);
+    if handed_out.is_empty() {
+        std::process::exit(EXIT_FORGOT_HELD);
+    }
+    drop(pair.slave);
+    // Retried: rechecks are spaced out, and another process may briefly own
+    // the freed number.
+    let gone = (0..300).any(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        alloc.forget_closed(&mut handed_out);
+        handed_out.is_empty()
+    });
+    if !gone {
+        std::process::exit(EXIT_NEVER_FORGOT);
+    }
 }
 
 /// `Allocator` is a trait; this keeps the call sites above short.
@@ -108,6 +140,21 @@ fn sealed_broker_reaches_ptys_and_nothing_else() {
         "broker read outside /dev/pts"
     );
     assert_ne!(code, Some(EXIT_CONNECTED), "broker made a TCP connection");
+    assert_ne!(
+        code,
+        Some(EXIT_NO_COUNTERS),
+        "broker seal cut off the PTY counters"
+    );
+    assert_ne!(
+        code,
+        Some(EXIT_FORGOT_HELD),
+        "sealed broker forgot a pair whose slave is held"
+    );
+    assert_ne!(
+        code,
+        Some(EXIT_NEVER_FORGOT),
+        "sealed broker still counts a pair with both ends closed"
+    );
     assert_eq!(code, Some(EXIT_OK));
     assert!(!scratch.path().join("escaped").exists());
 }

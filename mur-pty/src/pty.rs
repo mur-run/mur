@@ -77,17 +77,60 @@ fn tty_name(fd: BorrowedFd<'_>) -> io::Result<String> {
         .into_owned())
 }
 
-/// Linux: allocate from `/dev/ptmx` and open the slave of that master only.
 #[cfg(target_os = "linux")]
-pub(crate) fn open_ptmx(rows: u16, cols: u16) -> io::Result<PtyPair> {
-    let flags = libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC;
+const OPEN_FLAGS: libc::c_int = libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC;
+
+#[cfg(target_os = "linux")]
+fn open_master() -> io::Result<OwnedFd> {
     // SAFETY: plain syscall wrapper.
-    let m = unsafe { libc::posix_openpt(flags) };
+    let m = unsafe { libc::posix_openpt(OPEN_FLAGS) };
     if m < 0 {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: posix_openpt succeeded; the fd is ours.
-    let master = unsafe { OwnedFd::from_raw_fd(m) };
+    Ok(unsafe { OwnedFd::from_raw_fd(m) })
+}
+
+/// Which of `numbers` the kernel has released, i.e. both ends are closed.
+///
+/// Nothing reports this directly, but a new PTY always gets the lowest free
+/// number. So open masters, holding each, until the numbers reach the highest
+/// one asked about: those we were given were free, those skipped are in use.
+/// All masters close on return. At most `max_opens` are opened; numbers not
+/// reached by then, or because opening failed, are not reported, which keeps
+/// them counted.
+#[cfg(target_os = "linux")]
+pub(crate) fn released_numbers(numbers: &[u32], max_opens: usize) -> Vec<u32> {
+    let mut released = Vec::new();
+    let Some(&highest) = numbers.iter().max() else {
+        return released;
+    };
+    let mut held = Vec::new();
+    for _ in 0..max_opens {
+        let Ok(master) = open_master() else {
+            break;
+        };
+        let mut n: libc::c_uint = 0;
+        // SAFETY: TIOCGPTN writes one unsigned int.
+        if unsafe { libc::ioctl(master.as_raw_fd(), libc::TIOCGPTN, &mut n) } != 0 {
+            break;
+        }
+        if numbers.contains(&n) {
+            released.push(n);
+        }
+        if n >= highest {
+            break;
+        }
+        held.push(master);
+    }
+    released
+}
+
+/// Linux: allocate from `/dev/ptmx` and open the slave of that master only.
+#[cfg(target_os = "linux")]
+pub(crate) fn open_ptmx(rows: u16, cols: u16) -> io::Result<PtyPair> {
+    let master = open_master()?;
+    let m = master.as_raw_fd();
     // SAFETY: valid master fd.
     if unsafe { libc::grantpt(m) } != 0 || unsafe { libc::unlockpt(m) } != 0 {
         return Err(io::Error::last_os_error());
@@ -96,7 +139,7 @@ pub(crate) fn open_ptmx(rows: u16, cols: u16) -> io::Result<PtyPair> {
     // TIOCGPTPEER (4.13+) opens the peer of *this* master without a path
     // lookup; older kernels fall back to the name the master itself reports.
     // SAFETY: plain ioctl on our master.
-    let s = unsafe { libc::ioctl(m, libc::TIOCGPTPEER, flags) };
+    let s = unsafe { libc::ioctl(m, libc::TIOCGPTPEER, OPEN_FLAGS) };
     let slave = if s >= 0 {
         // SAFETY: the ioctl returned a fresh fd.
         unsafe { OwnedFd::from_raw_fd(s) }
@@ -104,7 +147,7 @@ pub(crate) fn open_ptmx(rows: u16, cols: u16) -> io::Result<PtyPair> {
         let path = std::ffi::CString::new(pts.clone())
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         // SAFETY: NUL-terminated path from ptsname_r.
-        let s = unsafe { libc::open(path.as_ptr(), flags) };
+        let s = unsafe { libc::open(path.as_ptr(), OPEN_FLAGS) };
         if s < 0 {
             return Err(io::Error::last_os_error());
         }

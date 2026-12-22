@@ -6,8 +6,8 @@
 //! 2. It never runs a program. The client starts whatever goes on the slave,
 //!    inside the sandbox.
 //! 3. Bounded: at most `max_open` live pairs. The broker closes its own copies
-//!    right after sending and counts liveness by whether the device it handed
-//!    out still exists, so a dead client's slave still sees hangup.
+//!    right after sending, so a dead client's slave still sees hangup, and
+//!    frees a slot only once the kernel has released the pair's number.
 //! 4. Malformed input is dropped, not fatal.
 //!
 //! Sandboxing the broker process itself (its own Landlock + seccomp) is the
@@ -24,29 +24,12 @@ use crate::{DEFAULT_MAX_OPEN, MAX_MESSAGE_BYTES};
 
 /// Where pairs come from and how the broker tells one is still in use.
 pub trait Allocator {
+    /// A returned `pts` that was handed out before means the earlier pair is
+    /// closed: a name must not be reused while either of its ends is held.
     fn open(&mut self, rows: u16, cols: u16) -> io::Result<PtyPair>;
-    /// True while some process still holds either end of the pair handed out
-    /// as `pts`.
-    fn is_live(&self, pts: &str) -> bool;
-}
-
-/// The production allocator: `/dev/ptmx` plus `TIOCGPTPEER`.
-///
-/// devpts removes `/dev/pts/N` once both ends are closed, so existence is
-/// liveness. A number reused by another session meanwhile only over-counts,
-/// which errs toward `limit`, never past it.
-#[cfg(target_os = "linux")]
-#[derive(Debug, Default)]
-pub struct DevPtmx;
-
-#[cfg(target_os = "linux")]
-impl Allocator for DevPtmx {
-    fn open(&mut self, rows: u16, cols: u16) -> io::Result<PtyPair> {
-        crate::pty::open_ptmx(rows, cols)
-    }
-    fn is_live(&self, pts: &str) -> bool {
-        std::path::Path::new(pts).exists()
-    }
+    /// Drop from `handed_out` every pair neither end of which is held any
+    /// more. A pair that cannot be proven closed must stay.
+    fn forget_closed(&mut self, handed_out: &mut Vec<String>);
 }
 
 pub struct Broker<A> {
@@ -72,7 +55,9 @@ impl<A: Allocator> Broker<A> {
         self
     }
 
-    /// Serve until every holder of the client end is gone.
+    /// Serve until no request can arrive any more: every holder of the client
+    /// end is gone, or one of them shut it down for writing, which applies to
+    /// all of them.
     pub fn run(mut self) -> io::Result<()> {
         let mut buf = vec![0u8; MAX_MESSAGE_BYTES];
         loop {
@@ -109,7 +94,9 @@ impl<A: Allocator> Broker<A> {
             refuse(reply_sock, ErrorCode::BadRequest);
             return;
         };
-        self.handed_out.retain(|pts| self.allocator.is_live(pts));
+        if self.handed_out.len() >= self.max_open {
+            self.allocator.forget_closed(&mut self.handed_out);
+        }
         if self.handed_out.len() >= self.max_open {
             refuse(reply_sock, ErrorCode::Limit);
             return;
@@ -129,13 +116,16 @@ impl<A: Allocator> Broker<A> {
             &reply.to_bytes(),
             &[pair.master.as_fd(), pair.slave.as_fd()],
         );
+        // Getting a number we handed out before proves that pair is closed.
+        self.handed_out.retain(|pts| *pts != pair.pts);
         if sent.is_ok() {
             self.handed_out.push(pair.pts.clone());
         }
         // `pair` drops here: the broker keeps no copy of either end.
     }
 
-    /// Pairs currently counted as live (for tests and diagnostics).
+    /// Pairs counted against the limit. May include closed ones: they are only
+    /// weeded out when the limit is reached.
     pub fn live(&self) -> usize {
         self.handed_out.len()
     }

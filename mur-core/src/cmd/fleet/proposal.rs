@@ -90,7 +90,8 @@ fn proposal_dir(mur_home: &Path, agent: &str) -> PathBuf {
 /// runs as the owner, so a path re-walked after a check could be led to a
 /// file the agent may not read or delete. `None` when there is no directory
 /// there; one that is there but cannot be opened is an error, never "nothing
-/// pending".
+/// pending". A link there is never followed; the OS decides which of the
+/// two it is.
 fn pin(mur_home: &Path, agent: &str) -> std::io::Result<Option<PinnedDir>> {
     use std::io::ErrorKind::{NotADirectory, NotFound};
     match PinnedDir::open(&proposal_dir(mur_home, agent)) {

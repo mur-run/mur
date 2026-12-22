@@ -18,7 +18,9 @@
 //! - Bash-tool children get the client end (cloexec cleared in their
 //!   `pre_exec` only) and its number in [`mur_pty::BROKER_FD_ENV`]. MCP
 //!   servers and every other child never do.
-//! - The helper exits when the last holder of the client end is gone.
+//! - The helper exits when the last holder of the client end is gone, or when
+//!   any holder shuts it down for writing. It is not restarted: PTYs are then
+//!   unavailable until the agent restarts.
 //!
 //! Start failure never blocks the agent and never falls back to a path grant:
 //! PTYs are simply unavailable, and the lock file records it for
@@ -65,17 +67,18 @@ pub fn exit_if_broker(argv: &[String]) {
 fn serve_from_argv(argv: &[String]) -> io::Result<()> {
     // The parent reads our stdout until the handshake, so a failure before it
     // goes there: that is how the reason reaches the agent's log.
-    let sock = prepare(argv).inspect_err(|e| println!("{e}"))?;
+    let (sock, allocator) = prepare(argv).inspect_err(|e| println!("{e}"))?;
     println!("{READY}");
     // Nothing else is ever printed; drop the pipe so the parent's reader
     // sees EOF instead of waiting on us.
     // SAFETY: closing our own stdout once it is no longer used.
     unsafe { libc::close(libc::STDOUT_FILENO) };
-    mur_pty::Broker::new(sock, allocator()).run()
+    mur_pty::Broker::new(sock, allocator).run()
 }
 
-/// Everything before the handshake: take the socket named by `argv`, confine.
-fn prepare(argv: &[String]) -> io::Result<OwnedFd> {
+/// Everything before the handshake: take the socket named by `argv`, create the
+/// allocator (it opens files the seal would refuse), confine.
+fn prepare(argv: &[String]) -> io::Result<(OwnedFd, impl mur_pty::Allocator + use<>)> {
     let fd: RawFd = argv
         .get(2)
         .and_then(|s| s.parse().ok())
@@ -91,13 +94,14 @@ fn prepare(argv: &[String]) -> io::Result<OwnedFd> {
     // SAFETY: the parent passed this fd to us for exactly this purpose and
     // nothing else in this process refers to it.
     let sock = unsafe { OwnedFd::from_raw_fd(fd) };
+    let allocator = allocator();
     confine()?;
-    Ok(sock)
+    Ok((sock, allocator))
 }
 
 #[cfg(target_os = "linux")]
 fn allocator() -> mur_pty::DevPtmx {
-    mur_pty::DevPtmx
+    mur_pty::DevPtmx::default()
 }
 
 /// Outside Linux the broker is never installed; this exists so the
@@ -115,8 +119,9 @@ impl mur_pty::Allocator for LocalAlloc {
     fn open(&mut self, rows: u16, cols: u16) -> io::Result<mur_pty::PtyPair> {
         mur_pty::open_local(rows, cols)
     }
-    fn is_live(&self, pts: &str) -> bool {
-        std::path::Path::new(pts).exists()
+    /// Weaker than the trait asks (a held slave may not count); test-only.
+    fn forget_closed(&mut self, handed_out: &mut Vec<String>) {
+        handed_out.retain(|pts| std::path::Path::new(pts).exists());
     }
 }
 
