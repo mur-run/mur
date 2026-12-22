@@ -14,7 +14,7 @@ use crate::companion::voice::{VoiceInput, compose_with_overrides};
 use crate::voice::stt::{VadGate, WhisperStt};
 
 /// Tool name `mur-mcp-server` serves the stub's retrieval route under.
-const RETRIEVE_TOOL: &str = "mur_retrieve";
+pub(crate) const RETRIEVE_TOOL: &str = "mur_retrieve";
 
 /// Whether `profile` has any way to read an offloaded output back: the `bash`
 /// builtin running `mur retrieve <hash>`, or a `mur-mcp-server` entry
@@ -75,6 +75,11 @@ pub struct RetrieveRoutes<B = MurCliRoute> {
 }
 
 impl RetrieveRoutes {
+    /// `mcp` means the profile declares a `mur-mcp-server` whose
+    /// `mur_retrieve` no tool rule denies — not that the server connected or
+    /// that this request offers the tool. A caller that knows the request's
+    /// tool list must intersect with it (`TaskRunner::turn_retrievable`).
+    ///
     /// Can the model open an offload from a turn running in `cwd` with
     /// `bash_path`? An MCP route always can. The bash route resolves `mur`
     /// against that cwd (relative PATH components) on that PATH; with either

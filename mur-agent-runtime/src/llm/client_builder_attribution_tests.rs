@@ -47,9 +47,16 @@ async fn gateway() -> (String, tokio::sync::oneshot::Receiver<String>) {
         let Ok((mut s, _)) = listener.accept().await else {
             return;
         };
-        let mut buf = vec![0u8; 64 * 1024];
-        let n = s.read(&mut buf).await.unwrap_or(0);
-        let head = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+        // Read until the end of the head, however the bytes arrive.
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            match s.read(&mut chunk).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            }
+        }
+        let head = String::from_utf8_lossy(&buf).to_ascii_lowercase();
         let body = br#"{"content":[],"stop_reason":"end_turn","usage":{"input_tokens":0,"output_tokens":0}}"#;
         let reply = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -120,6 +127,15 @@ async fn a_dataml_shaped_agent_tells_the_gateway_it_cannot_retrieve() {
     let mut p = AgentProfile::default_for_tests();
     p.name = "dataml".into();
     p.mcp_servers = vec![mcp_server("clickhouse", "/opt/mcp/clickhouse-smart-mcp")];
+    p.entitlements.tools = vec![
+        serde_yaml_ng::from_str("pattern: bash\npolicy: allow\n").unwrap(),
+        serde_yaml_ng::from_str("pattern: \"mcp__clickhouse__*\"\npolicy: allow\n").unwrap(),
+    ];
+    assert_ne!(
+        mur_common::agent::resolve_tool_policy_opt(&p.entitlements.tools, "bash"),
+        Some(mur_common::agent::ToolPolicy::Deny),
+        "the fixture must keep bash open, like dataml"
+    );
     let (agent, flag) = header_sent(p, None).await;
     assert_eq!(agent, "dataml");
     assert_eq!(flag.as_deref(), Some(RETRIEVABLE_NO));
