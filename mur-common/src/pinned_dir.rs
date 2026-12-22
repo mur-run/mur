@@ -38,7 +38,10 @@ impl PinnedDir {
     /// Entry names that are valid UTF-8; anything else cannot be an id.
     pub fn names(&self) -> io::Result<Vec<String>> {
         let mut out = Vec::new();
-        self.for_each_entry(|name, _| out.push(name.to_owned()))?;
+        self.walk(|name, _| {
+            out.push(name.to_owned());
+            Ok(())
+        })?;
         Ok(out)
     }
 
@@ -47,24 +50,34 @@ impl PinnedDir {
     /// whether the entry was a regular file when it was listed.
     pub fn for_each_entry(&self, mut f: impl FnMut(&str, bool)) -> io::Result<()> {
         use rustix::fs::{AtFlags, FileType, statat};
-        for entry in rustix::fs::Dir::read_from(&self.fd)? {
-            let entry = entry?;
-            let Ok(name) = entry.file_name().to_str() else {
-                continue;
-            };
-            if matches!(name, "." | "..") {
-                continue;
-            }
-            let kind = match entry.file_type() {
+        self.walk(|name, listed| {
+            let kind = match listed {
                 // Some filesystems do not say; ask about the entry itself.
                 FileType::Unknown => match statat(&self.fd, name, AtFlags::SYMLINK_NOFOLLOW) {
                     Ok(st) => FileType::from_raw_mode(st.st_mode),
-                    Err(rustix::io::Errno::NOENT) => continue,
+                    Err(rustix::io::Errno::NOENT) => return Ok(()),
                     Err(e) => return Err(e.into()),
                 },
                 known => known,
             };
             f(name, kind == FileType::RegularFile);
+            Ok(())
+        })
+    }
+
+    /// The listing itself, with the type it gives for each entry. Asks nothing
+    /// about the entries, so it needs no more than a readable directory.
+    fn walk(
+        &self,
+        mut f: impl FnMut(&str, rustix::fs::FileType) -> io::Result<()>,
+    ) -> io::Result<()> {
+        for entry in rustix::fs::Dir::read_from(&self.fd)? {
+            let entry = entry?;
+            if let Ok(name) = entry.file_name().to_str()
+                && !matches!(name, "." | "..")
+            {
+                f(name, entry.file_type())?;
+            }
         }
         Ok(())
     }

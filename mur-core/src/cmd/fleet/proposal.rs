@@ -88,10 +88,21 @@ fn proposal_dir(mur_home: &Path, agent: &str) -> PathBuf {
 /// at it, then listed, read and unlinked only through that handle. The agent
 /// owns the directory and can swap it for a symlink at any moment; the CLI
 /// runs as the owner, so a path re-walked after a check could be led to a
-/// file the agent may not read or delete. `None` when there is no real
-/// directory there.
-fn pin(mur_home: &Path, agent: &str) -> Option<PinnedDir> {
-    PinnedDir::open(&proposal_dir(mur_home, agent)).ok()
+/// file the agent may not read or delete. `None` when there is no directory
+/// there; one that is there but cannot be opened is an error, never "nothing
+/// pending".
+fn pin(mur_home: &Path, agent: &str) -> std::io::Result<Option<PinnedDir>> {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    match PinnedDir::open(&proposal_dir(mur_home, agent)) {
+        Ok(dir) => Ok(Some(dir)),
+        Err(e) if matches!(e.kind(), NotFound | NotADirectory) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// [`pin`] for a command that names one agent.
+fn pin_named(mur_home: &Path, agent: &str) -> Result<Option<PinnedDir>> {
+    pin(mur_home, agent).with_context(|| format!("open the proposals of agent '{agent}'"))
 }
 
 /// The proposal `name` in `dir`, if it is a regular file (never a link, a
@@ -203,8 +214,10 @@ fn agent_names(mur_home: &Path, agent: Option<&str>) -> Vec<String> {
 fn list(mur_home: &Path, agent: Option<&str>) -> Listing {
     let mut out = Listing::default();
     for a in agent_names(mur_home, agent) {
-        if let Some(dir) = pin(mur_home, &a) {
-            scan(&dir, &a, &mut out);
+        match pin(mur_home, &a) {
+            Ok(Some(dir)) => scan(&dir, &a, &mut out),
+            Ok(None) => {}
+            Err(e) => out.failed.push((a, e.to_string())),
         }
     }
     out.found
@@ -226,7 +239,7 @@ fn get(mur_home: &Path, agent: &str, id: &str) -> Result<(Found, PinnedDir)> {
             "no fleet proposal {id:?} from agent '{agent}' — see `mur fleet proposal list`"
         )
     };
-    let dir = pin(mur_home, agent).ok_or_else(missing)?;
+    let dir = pin_named(mur_home, agent)?.ok_or_else(missing)?;
     let proposal = match read_one(&dir, &format!("{id}.yaml")) {
         ReadOutcome::Proposal(p) => p,
         ReadOutcome::TooLarge => bail!(
@@ -719,7 +732,7 @@ pub fn cmd_decline(mur_home: &Path, agent: &str, id: &str) -> Result<()> {
     // Checked and removed through one pinned handle: only a regular file
     // counts as a proposal, and `unlinkat` removes a name, never what a link
     // swapped in since points at.
-    let dir = pin(mur_home, agent).ok_or_else(missing)?;
+    let dir = pin_named(mur_home, agent)?.ok_or_else(missing)?;
     if !matches!(dir.open_regular(&name), Ok(Some(_))) {
         return Err(missing());
     }
@@ -734,7 +747,7 @@ pub fn cmd_decline(mur_home: &Path, agent: &str, id: &str) -> Result<()> {
 /// listing a directory may skip some.
 pub fn cmd_decline_all(mur_home: &Path, agent: &str) -> Result<()> {
     check_agent(agent)?;
-    let dir = pin(mur_home, agent)
+    let dir = pin_named(mur_home, agent)?
         .ok_or_else(|| anyhow::anyhow!("no fleet proposals from agent '{agent}'"))?;
     let mut names = Vec::new();
     dir.for_each_entry(|n, regular| {

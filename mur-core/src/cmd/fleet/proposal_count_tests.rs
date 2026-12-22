@@ -141,15 +141,43 @@ fn decline_all_removes_a_file_it_cannot_read() {
     assert!(!file.exists());
 }
 
+/// Not being able to look is not the same as finding nothing.
+#[cfg(unix)]
 #[test]
-fn an_agent_whose_directory_cannot_be_listed_is_named() {
-    let listing = Listing {
-        failed: vec![("hoarder".into(), "disk error".into())],
-        ..Listing::default()
-    };
-    let mut out = Vec::new();
-    write_listing(listing, &mut out).unwrap();
-    let shown = String::from_utf8(out).unwrap();
-    assert!(shown.contains("'hoarder' could not be listed: disk error"));
-    assert!(!shown.contains("no pending"), "{shown}");
+fn an_agent_whose_directory_cannot_be_opened_is_named() {
+    use std::os::unix::fs::PermissionsExt;
+    let (tmp, good) = setup(CURRENT, PROPOSED);
+    let home = tmp.path();
+    let dir = fill(home, "hoarder", 1);
+    let mode = |m| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(m)).unwrap();
+    mode(0o000);
+    if std::fs::read_dir(&dir).is_ok() {
+        return; // root ignores permissions
+    }
+    let shown = listed(home);
+    let mut alone = Vec::new();
+    write_list(home, Some("hoarder"), &mut alone).unwrap();
+    let declined = cmd_decline_all(home, "hoarder");
+    // Restored before any assertion, so the temp dir can be removed.
+    mode(0o700);
+    let named = "the proposals of agent 'hoarder' could not be listed";
+    assert!(shown.contains(named), "{shown}");
+    assert!(shown.contains(&good), "the others still list: {shown}");
+    let alone = String::from_utf8(alone).unwrap();
+    assert!(alone.contains(named), "{alone}");
+    assert!(!alone.contains("no pending"), "{alone}");
+    let err = declined.unwrap_err().to_string();
+    assert!(
+        err.contains("open the proposals of agent 'hoarder'"),
+        "{err}"
+    );
+}
+
+/// A stray file under `agents/` is not an agent, and is not reported as one.
+#[test]
+fn a_file_beside_the_agents_is_not_reported() {
+    let (tmp, _) = setup(CURRENT, PROPOSED);
+    std::fs::write(tmp.path().join("agents").join("notes"), "x").unwrap();
+    let shown = listed(tmp.path());
+    assert!(!shown.contains("could not be listed"), "{shown}");
 }
