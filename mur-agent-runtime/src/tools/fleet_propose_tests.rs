@@ -175,10 +175,11 @@ thread_local! {
 async fn a_failed_revision_keeps_the_previous_proposal() {
     let e = env();
     e.propose(PROPOSED).await.unwrap();
+    // Driven through `publish` on this thread: the injected failure is
+    // thread-local and the tool publishes on a blocking-pool thread.
+    let dir = PinnedDir::open(&e.tool.agent_home.join(FLEET_PROPOSAL_DIR)).unwrap();
     FAIL_WRITE.with(|c| c.set(true));
-    let res = e
-        .propose(&PROPOSED.replace("task: two", "task: three"))
-        .await;
+    let res = publish(&dir, "council", "x", b"three", PROPOSAL_LOCK_WAIT);
     FAIL_WRITE.with(|c| c.set(false));
     assert!(res.is_err());
     let ps = e.proposals();
@@ -243,7 +244,14 @@ fn overlapping_revisions_leave_one_complete_proposal() {
                 let dir = PinnedDir::open(&dir_path).unwrap();
                 PAUSE_BEFORE_SUPERSEDE.with(|c| c.set(Some(std::time::Duration::from_millis(200))));
                 barrier.wait();
-                publish(&dir, "council", &p.id(), body.as_bytes()).unwrap();
+                publish(
+                    &dir,
+                    "council",
+                    &p.id(),
+                    body.as_bytes(),
+                    PROPOSAL_LOCK_WAIT,
+                )
+                .unwrap();
             })
         })
         .collect();
@@ -253,4 +261,22 @@ fn overlapping_revisions_leave_one_complete_proposal() {
     let ps = e.proposals();
     assert_eq!(ps.len(), 1, "exactly one revision stays pending: {ps:?}");
     assert!(revisions.contains(&ps[0].fleet_yaml), "{ps:?}");
+}
+
+/// Review of PR #3039: the per-fleet lock is a file the agent owns, so it can
+/// hold it forever. A revision must then fail with a clear error within its
+/// wait, not block the runtime's worker thread indefinitely.
+#[test]
+fn a_lock_held_by_someone_else_times_out_instead_of_hanging() {
+    let e = env();
+    let dir_path = e.tool.agent_home.join(FLEET_PROPOSAL_DIR);
+    std::fs::create_dir_all(&dir_path).unwrap();
+    let dir = PinnedDir::open(&dir_path).unwrap();
+    let held = fleet_lock(&dir, "council").unwrap();
+    fs2::FileExt::lock_exclusive(&held).unwrap();
+    let started = Instant::now();
+    let err = publish(&dir, "council", "x", b"body", Duration::from_millis(200)).unwrap_err();
+    assert!(started.elapsed() < Duration::from_secs(5), "bounded wait");
+    assert!(err.to_string().contains("try again"), "{err}");
+    assert!(e.proposals().is_empty(), "nothing published while locked");
 }

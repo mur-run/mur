@@ -669,9 +669,16 @@ fn a_proposal_with_an_old_id_is_reported_and_can_be_declined() {
         &path,
     )
     .unwrap();
+    let legacy = find_legacy(home, None);
+    assert_eq!(legacy.len(), 1, "{legacy:?}");
     assert_eq!(
-        find_legacy(home, None),
-        vec![("coder".to_string(), old.to_string())]
+        (legacy[0].agent.as_str(), legacy[0].id.as_str()),
+        ("coder", old)
+    );
+    assert_eq!(
+        legacy[0].fleet.as_deref(),
+        Some("council"),
+        "shows what it proposed"
     );
     for err in [
         cmd_show(home, "coder", old).unwrap_err(),
@@ -685,4 +692,55 @@ fn a_proposal_with_an_old_id_is_reported_and_can_be_declined() {
     assert!(!path.exists());
     assert!(find_legacy(home, None).is_empty());
     assert_eq!(on_disk(home), CURRENT);
+}
+
+/// Review of PR #3039: an old-id name that is not a regular file is not a
+/// proposal — decline would refuse it — so list must not offer it either.
+#[cfg(unix)]
+#[test]
+fn an_old_id_link_or_fifo_is_not_listed() {
+    let (tmp, _) = setup(CURRENT, PROPOSED);
+    let home = tmp.path();
+    let dir = proposal_dir(home, "coder");
+    std::os::unix::fs::symlink(home.join("elsewhere"), dir.join("0123456789ab.yaml")).unwrap();
+    let fifo = std::process::Command::new("mkfifo")
+        .arg(dir.join("0123456789ac.yaml"))
+        .status()
+        .unwrap();
+    assert!(fifo.success());
+    assert!(
+        find_legacy(home, None).is_empty(),
+        "{:?}",
+        find_legacy(home, None)
+    );
+}
+
+/// Review of PR #3039: the hand-kept list of invisible characters missed the
+/// tag block (hidden-ASCII smuggling), U+180E, the soft hyphen and the
+/// combining grapheme joiner. The whole format category is escaped now.
+#[test]
+fn every_invisible_format_character_is_escaped() {
+    for c in [
+        '\u{E0041}',
+        '\u{E007F}',
+        '\u{180E}',
+        '\u{00AD}',
+        '\u{034F}',
+        '\u{2028}',
+        '\u{200B}',
+        '\u{202E}',
+        '\u{061C}',
+        '\u{FEFF}',
+        '\u{1B}',
+        '\r',
+    ] {
+        let out = terminal_safe(&format!("a{c}b"));
+        assert!(!out.contains(c), "{:?} passed through: {out:?}", c);
+        assert!(out.contains("\\u{"), "{out:?}");
+    }
+    assert_eq!(
+        terminal_safe("x\n\ty é 中"),
+        "x\n\ty é 中",
+        "plain text is untouched"
+    );
 }

@@ -18,8 +18,16 @@ use mur_common::fleet_proposal::{
 };
 use mur_common::pinned_dir::PinnedDir;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 pub const FLEET_PROPOSE: &str = FLEET_PROPOSE_TOOL;
+
+/// How long a revision waits for another revision of the same fleet to finish
+/// publishing. The lock is a file in the agent's own home, so the agent can
+/// hold it indefinitely; past this the tool reports busy instead of hanging.
+const PROPOSAL_LOCK_WAIT: Duration = Duration::from_secs(10);
+/// Pause between attempts to take the per-fleet lock.
+const PROPOSAL_LOCK_POLL: Duration = Duration::from_millis(50);
 
 pub struct FleetProposeTool {
     pub mur_home: std::path::PathBuf,
@@ -117,7 +125,17 @@ to add or remove a member, ask the user to run `mur fleet add` / `mur fleet remo
         let dir = pin_proposal_dir(&self.agent_home.join(FLEET_PROPOSAL_DIR))?;
         let body = serde_yaml_ng::to_string(&proposal)
             .map_err(|e| ToolError::Execution(format!("serialise proposal: {e}")))?;
-        publish(&dir, &fleet, &id, body.as_bytes())?;
+        // Off the async worker: `publish` may wait on the per-fleet lock, and
+        // that lock is a file the agent can hold itself.
+        {
+            let fleet = fleet.clone();
+            let id = id.clone();
+            tokio::task::spawn_blocking(move || {
+                publish(&dir, &fleet, &id, body.as_bytes(), PROPOSAL_LOCK_WAIT)
+            })
+            .await
+            .map_err(|e| ToolError::Execution(format!("publish proposal: {e}")))??;
+        }
 
         Ok(format!(
             "Proposed a change to fleet '{fleet}' ({id}). This is a PROPOSAL — nothing changed. \
@@ -158,10 +176,18 @@ fn pin_proposal_dir(dir: &Path) -> Result<PinnedDir, ToolError> {
 /// The whole publish-then-retire runs under a per-fleet lock: two revisions in
 /// flight at once would otherwise each publish, then retire the other's file
 /// as superseded, and both report success with nothing left pending.
-fn publish(dir: &PinnedDir, fleet: &str, id: &str, body: &[u8]) -> Result<(), ToolError> {
+///
+/// The lock is only waited on for `wait`: it lives in the agent's home, so a
+/// holder that never lets go makes this an error, never a hang.
+fn publish(
+    dir: &PinnedDir,
+    fleet: &str,
+    id: &str,
+    body: &[u8],
+    wait: Duration,
+) -> Result<(), ToolError> {
     let lock = fleet_lock(dir, fleet)?;
-    fs2::FileExt::lock_exclusive(&lock)
-        .map_err(|e| ToolError::Execution(format!("lock proposals for '{fleet}': {e}")))?;
+    lock_within(&lock, fleet, wait)?;
     write_no_follow(dir, &format!("{id}.yaml"), body)?;
     #[cfg(test)]
     tests::pause_before_supersede();
@@ -169,6 +195,29 @@ fn publish(dir: &PinnedDir, fleet: &str, id: &str, body: &[u8]) -> Result<(), To
     // The lock is released when `lock` is dropped, after the retire.
     drop(lock);
     Ok(())
+}
+
+/// Take `lock` exclusively, retrying until `wait` runs out.
+fn lock_within(lock: &std::fs::File, fleet: &str, wait: Duration) -> Result<(), ToolError> {
+    let deadline = Instant::now() + wait;
+    loop {
+        match fs2::FileExt::try_lock_exclusive(lock) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == fs2::lock_contended_error().kind() => {}
+            Err(e) => {
+                return Err(ToolError::Execution(format!(
+                    "lock proposals for '{fleet}': {e}"
+                )));
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err(ToolError::Execution(format!(
+                "another revision of fleet '{fleet}' is still being written (or something holds \
+                 .{fleet}.lock in the proposal directory) — nothing was proposed; try again"
+            )));
+        }
+        std::thread::sleep(PROPOSAL_LOCK_POLL);
+    }
 }
 
 /// `.<fleet>.lock` in the pinned directory, created on first use. Opened

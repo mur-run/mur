@@ -99,20 +99,45 @@ fn scan(dir: &PinnedDir, agent: &str) -> Vec<Found> {
         .collect()
 }
 
-/// Proposals from before ids were lengthened (#3025), per agent: their file
-/// stems, sorted. They cannot be reviewed — accept re-derives a longer id —
-/// so they are listed apart, to re-propose or decline, never dropped silently.
-pub fn find_legacy(mur_home: &Path, agent: Option<&str>) -> Vec<(String, String)> {
-    let mut out: Vec<(String, String)> = agent_names(mur_home, agent)
+/// A proposal file from before ids were lengthened (#3025).
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct LegacyProposal {
+    pub agent: String,
+    pub id: String,
+    /// What the file says it proposes, when it still parses — enough for the
+    /// user to tell which change to ask the agent for again.
+    pub fleet: Option<String>,
+    pub reason: Option<String>,
+}
+
+/// Proposals from before ids were lengthened (#3025), sorted. They cannot be
+/// reviewed — accept re-derives a longer id — so they are listed apart, to
+/// re-propose or decline, never dropped silently. Only regular files count,
+/// exactly as for [`scan`] and [`cmd_decline`]: a link or FIFO with an old-id
+/// name is not a proposal, so it is never offered for a decline that would
+/// refuse it.
+pub fn find_legacy(mur_home: &Path, agent: Option<&str>) -> Vec<LegacyProposal> {
+    let mut out: Vec<LegacyProposal> = agent_names(mur_home, agent)
         .iter()
         .filter_map(|a| pin(mur_home, a).map(|dir| (a.clone(), dir)))
         .flat_map(|(a, dir)| {
             dir.names()
                 .unwrap_or_default()
                 .into_iter()
-                .filter_map(|n| n.strip_suffix(".yaml").map(str::to_string))
-                .filter(|id| is_legacy_proposal_id(id))
-                .map(move |id| (a.clone(), id))
+                .filter_map(|n| {
+                    let id = n.strip_suffix(".yaml")?;
+                    if !is_legacy_proposal_id(id) || !matches!(dir.open_regular(&n), Ok(Some(_))) {
+                        return None;
+                    }
+                    let p = read_one(&dir, &n);
+                    Some(LegacyProposal {
+                        agent: a.clone(),
+                        id: id.to_string(),
+                        fleet: p.as_ref().map(|p| p.fleet.clone()),
+                        reason: p.and_then(|p| p.reason),
+                    })
+                })
+                .collect::<Vec<_>>()
         })
         .collect();
     out.sort();
@@ -229,8 +254,13 @@ pub fn cmd_list(mur_home: &Path, agent: Option<&str>) -> Result<()> {
              the agent to propose again, then discard each one:",
             legacy.len()
         );
-        for (a, id) in &legacy {
-            println!("    mur fleet proposal decline {a} {id}");
+        for l in &legacy {
+            let fleet = l.fleet.as_deref().unwrap_or("(unreadable)");
+            println!("    {}  {}  fleet '{fleet}'", l.id, l.agent);
+            if let Some(r) = &l.reason {
+                println!("      {}", terminal_safe(r));
+            }
+            println!("      mur fleet proposal decline {} {}", l.agent, l.id);
         }
         if found.is_empty() {
             return Ok(());
@@ -261,24 +291,27 @@ pub fn cmd_show(mur_home: &Path, agent: &str, id: &str) -> Result<()> {
     Ok(())
 }
 
-/// Escape what a terminal would act on instead of print: control characters
-/// (ESC sequences, `\r` that rewrites a line, backspace) and the invisible
-/// bidi / zero-width marks that make text read differently from what it is.
-/// Newlines and tabs stay, so the diff keeps its shape. Everything a
-/// proposal carries — reason, timestamp, the proposed file itself — is the
-/// agent's text, shown to the human who decides on it.
+/// Escape what a terminal would act on instead of print, or what would not
+/// show at all: control characters (ESC sequences, `\r` that rewrites a line,
+/// backspace), every format character — Unicode category `Cf`: bidi and
+/// zero-width marks, soft hyphen, the U+E0000 tag block used to smuggle
+/// hidden ASCII — line/paragraph separators, and the combining grapheme
+/// joiner. A whole category, not a hand-kept list, so a newly found invisible
+/// format mark is covered without a code change. Newlines and tabs stay, so
+/// the diff keeps its shape. Everything a proposal carries — reason,
+/// timestamp, the proposed file itself — is the agent's text, shown to the
+/// human who decides on it.
 pub(crate) fn terminal_safe(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        let invisible = matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{061C}' | '\u{FEFF}');
-        if (c.is_control() && c != '\n' && c != '\t') || invisible {
-            out.extend(c.escape_unicode());
-        } else {
-            out.push(c);
-        }
-    }
-    out
+    static HIDDEN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"[[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\x{034F}]&&[^\n\t]]").expect("static pattern")
+    });
+    HIDDEN
+        .replace_all(s, |c: &regex::Captures| {
+            c[0].chars()
+                .flat_map(char::escape_unicode)
+                .collect::<String>()
+        })
+        .into_owned()
 }
 
 /// The review text: who, why, what is blocked or sensitive, lint warnings,
