@@ -30,6 +30,12 @@ pub const FLEET_HISTORY_DIR: &str = "history";
 /// How many replaced versions `history/` keeps per fleet; older ones go.
 pub const FLEET_HISTORY_KEEP: usize = 20;
 
+/// Largest proposal file, in bytes. The file lives in the agent's own home, so
+/// its size is the agent's choice; readers stop here instead of loading
+/// whatever is there, and `fleet_propose` refuses to write more. Far above any
+/// real `fleet.yaml`, which runs to tens of kilobytes.
+pub const FLEET_PROPOSAL_MAX_BYTES: usize = 1024 * 1024;
+
 /// Hex digits of the content hash used as a proposal id: 128 bits. The id is
 /// what the reviewer approves and what accept re-derives from the file, so it
 /// must resist an agent that grinds two different files onto one id (a 48-bit
@@ -62,6 +68,25 @@ impl FleetProposal {
     pub fn id(&self) -> String {
         proposal_id(&self.fleet, &self.base_sha256, &self.fleet_yaml)
     }
+}
+
+/// Read a proposal file's text, or `None` when it is larger than
+/// [`FLEET_PROPOSAL_MAX_BYTES`]. The bound is on the bytes read, not on the
+/// file's metadata: the agent can grow the file after any check. At most one
+/// byte past the limit is read.
+pub fn read_proposal_text(r: impl std::io::Read) -> std::io::Result<Option<String>> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    r.take(FLEET_PROPOSAL_MAX_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > FLEET_PROPOSAL_MAX_BYTES {
+        return Ok(None);
+    }
+    // Decoded only after the size check: a cut inside a character must read
+    // as too large, not as invalid text.
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
 /// Content-derived proposal id.

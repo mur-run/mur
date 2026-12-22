@@ -1,4 +1,5 @@
 use super::*;
+use mur_common::fleet_proposal::FLEET_PROPOSAL_MAX_BYTES;
 
 const CURRENT: &str = "name: council\nchannel_id: fleet-council\nmembers: [a, b]\n\
 procedure:\n  - {id: s, member: a, task: one}\n";
@@ -391,4 +392,65 @@ async fn a_revision_the_tool_cannot_write_is_reported() {
         .filter(|f| f.path().is_file() && f.path().extension().is_some_and(|x| x == "yaml"))
         .count();
     assert_eq!(kept, 1, "the earlier proposal survives");
+}
+
+// ── #3049: proposal files are bounded. ──
+
+/// A proposal for `council` whose file text is exactly `size` bytes.
+fn proposal_of_size(size: usize) -> FleetProposal {
+    let mut p = FleetProposal {
+        fleet: "council".into(),
+        base_sha256: content_sha256(CURRENT.as_bytes()),
+        fleet_yaml: PROPOSED.into(),
+        reason: Some("x".into()),
+        reply_to: None,
+        proposed_at: "2026-01-01T00:00:00Z".into(),
+    };
+    let pad = size + 1 - serde_yaml_ng::to_string(&p).unwrap().len();
+    p.reason = Some("x".repeat(pad));
+    assert_eq!(serde_yaml_ng::to_string(&p).unwrap().len(), size);
+    p
+}
+
+#[test]
+fn a_proposal_may_be_exactly_the_size_limit() {
+    let at = encode(&proposal_of_size(FLEET_PROPOSAL_MAX_BYTES)).unwrap();
+    assert_eq!(at.len(), FLEET_PROPOSAL_MAX_BYTES);
+    assert!(encode(&proposal_of_size(FLEET_PROPOSAL_MAX_BYTES + 1)).is_err());
+}
+
+#[tokio::test]
+async fn an_oversized_proposal_is_refused_and_the_earlier_one_stays() {
+    let e = env();
+    e.propose(PROPOSED).await.unwrap();
+    let big = format!(
+        "{}# {}\n",
+        PROPOSED.replace("task: two", "task: three"),
+        "x".repeat(FLEET_PROPOSAL_MAX_BYTES)
+    );
+    let err = e.propose(&big).await.unwrap_err().to_string();
+    assert!(err.contains("too large"), "{err}");
+    assert!(err.contains(&FLEET_PROPOSAL_MAX_BYTES.to_string()), "{err}");
+    let ps = e.proposals();
+    assert_eq!(ps.len(), 1);
+    assert_eq!(ps[0].fleet_yaml, PROPOSED);
+}
+
+/// An oversized file is left for the user to decline, and does not stop the
+/// ordinary earlier draft beside it from being retired.
+#[tokio::test]
+async fn retiring_drafts_skips_an_oversized_file() {
+    let e = env();
+    e.propose(PROPOSED).await.unwrap();
+    let dir = e.tool.agent_home.join(FLEET_PROPOSAL_DIR);
+    let big = dir.join(format!("{}.yaml", "0".repeat(32)));
+    let text = serde_yaml_ng::to_string(&proposal_of_size(FLEET_PROPOSAL_MAX_BYTES + 1)).unwrap();
+    std::fs::write(&big, text).unwrap();
+    let revised = PROPOSED.replace("task: two", "task: three");
+    e.propose(&revised).await.unwrap();
+    assert!(big.exists(), "an unread file is never deleted on a guess");
+    std::fs::remove_file(&big).unwrap();
+    let ps = e.proposals();
+    assert_eq!(ps.len(), 1);
+    assert_eq!(ps[0].fleet_yaml, revised);
 }
