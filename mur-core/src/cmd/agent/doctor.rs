@@ -91,6 +91,23 @@ pub fn missing_authoring_grants(
         .collect()
 }
 
+/// Doctor row for `processes.pty` (spec 2026-12-06 D5). Only macOS scopes
+/// the grant in the kernel. Linux names it inert until the PTY broker ships,
+/// and platforms with no sandbox at all (FreeBSD) say so, so a bare "on" is
+/// never misread as an enforced boundary.
+pub fn pty_line(granted: bool) -> Option<&'static str> {
+    if !granted {
+        return None;
+    }
+    Some(if cfg!(target_os = "macos") {
+        "pty: on"
+    } else if cfg!(target_os = "linux") {
+        "pty: on (Linux broker not available yet)"
+    } else {
+        "pty: on (no sandbox on this platform: nothing is enforced)"
+    })
+}
+
 /// Build a doctor row for a single agent from its parsed lock file.
 ///
 /// Pure function — no I/O — so it is cheap to unit-test.
@@ -193,6 +210,12 @@ pub fn cmd_doctor(json: bool, fix: bool) -> Result<()> {
             .unwrap_or_default()
     };
 
+    let pty = |name: &str| -> Option<&'static str> {
+        super::load_profile_for_edit(name)
+            .ok()
+            .and_then(|(_p, prof)| pty_line(prof.entitlements.processes.pty))
+    };
+
     // Grants the launch chain neutralised: profile says granted, sandbox says
     // never. Same best-effort discipline as `dead` above.
     let neutralised = |name: &str| -> Vec<(PathBuf, &'static str)> {
@@ -263,6 +286,7 @@ pub fn cmd_doctor(json: bool, fix: bool) -> Result<()> {
                             "path": p.display().to_string(),
                         }))
                         .collect::<Vec<_>>(),
+                    "pty": pty(&r.name).is_some(),
                 })
             })
             .collect();
@@ -321,6 +345,9 @@ pub fn cmd_doctor(json: bool, fix: bool) -> Result<()> {
             }
             for line in super::doctor_reload::error_lines(reload(&r.name).as_ref()) {
                 println!("{line}");
+            }
+            if let Some(line) = pty(&r.name) {
+                println!("  {line}");
             }
             // A launcher into the keg is why an agent can be "current" and
             // still never upgrade: the keg copy is a path no installer
@@ -611,6 +638,15 @@ mod tests {
         let lock = make_lock("unknown");
         let row = build_row("myagent", &lock, "unknown", false);
         assert!(!row.stale);
+    }
+
+    #[test]
+    fn pty_line_only_when_granted() {
+        assert_eq!(pty_line(false), None);
+        let on = pty_line(true).unwrap();
+        assert!(on.starts_with("pty: on"));
+        assert_eq!(on.contains("Linux broker"), cfg!(target_os = "linux"));
+        assert_eq!(on == "pty: on", cfg!(target_os = "macos"));
     }
 
     #[test]

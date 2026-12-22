@@ -170,6 +170,7 @@ fn test_default_entitlements() -> Entitlements {
                 allowed: vec![],
                 allowed_dirs: vec![],
             },
+            pty: false,
         },
         syscalls: SyscallsEntitlement::default(),
         limits: LimitsEntitlement::default(),

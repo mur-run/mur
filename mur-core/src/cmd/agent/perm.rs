@@ -11,6 +11,7 @@ use super::{load_profile_for_edit, pid_alive, resolve_mur_home, save_profile};
 mod intent;
 mod network;
 mod paths;
+mod pty;
 mod spawn;
 pub(super) mod tools;
 
@@ -25,6 +26,7 @@ pub use paths::{
     cmd_perm_allow_read, cmd_perm_allow_write, cmd_perm_deny_path, cmd_perm_list_paths,
     cmd_perm_no_delete_path, cmd_perm_remove_path, grant_read,
 };
+pub use pty::{cmd_perm_allow_pty, cmd_perm_deny_pty};
 pub use spawn::{
     cmd_perm_allow_spawn, cmd_perm_allow_spawn_dir, cmd_perm_deny_spawn, cmd_perm_deny_spawn_dir,
     grant_spawn, grant_spawn_dir,
@@ -93,6 +95,9 @@ pub fn cmd_perm_show(name: &str, section: Option<&str>) -> Result<()> {
         print!("{v}");
         print!("{intent_block}");
     }
+    if section.is_none_or(|s| s == "processes") {
+        println!("{}", pty_show_line(profile.entitlements.processes.pty));
+    }
     if section.is_none_or(|s| s == "tools") {
         for line in tools::dead_rule_lines(&profile) {
             eprintln!("{line}");
@@ -108,6 +113,13 @@ pub fn cmd_perm_show(name: &str, section: Option<&str>) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// `processes.pty` in the words of spec 2026-12-06 (`pty: on`), with the same
+/// platform caveat `mur agent doctor` prints. `pty: false` is not serialized,
+/// so without this line an off grant would be invisible in `perm show`.
+fn pty_show_line(granted: bool) -> &'static str {
+    super::doctor::pty_line(granted).unwrap_or("pty: off")
 }
 
 /// The wire names plus the two spellings people type for the fourth mode.

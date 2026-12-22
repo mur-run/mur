@@ -415,7 +415,9 @@ pub fn build_sbpl_profile(policy: &SandboxPolicy) -> String {
     // sibling keys below there is no enumeration and no after-seal gap.
     // Emitted with the same last-match-wins reasoning: after every allow.
     // Nothing after this block may emit an `allow file-write*`: it would beat
-    // these denies and a user `fs_deny` alike (spec R7-1).
+    // these denies and a user `fs_deny` alike (spec R7-1). The one exception
+    // is the PTY block below, and it re-asserts every user `fs_deny` it could
+    // reach right after itself.
     for p in policy.launch_chain.credential_paths() {
         let p = sbpl_escape(&p.to_string_lossy());
         lines.push(format!("(deny file-read* (subpath \"{p}\"))"));
@@ -426,6 +428,15 @@ pub fn build_sbpl_profile(policy: &SandboxPolicy) -> String {
     }
     lines.extend(compress_store_denies(&policy.launch_chain));
     lines.push(user_tty_read_deny());
+
+    // Agent-owned PTYs: after the user-tty read deny, or last-match-wins
+    // refuses the agent's own slave and `openpty` fails with EPERM. Safe
+    // there because the slave grant requires the PTY extension, which only
+    // a slave this process allocated carries; the user's ttys stay denied.
+    if policy.pty {
+        lines.extend(pty_allow_rules());
+        lines.extend(user_dev_denies(policy));
+    }
 
     // No-delete paths (#2582): writable, but unlink/rmdir is refused whatever
     // spelling the agent uses. Last-match-wins, so this must follow every
@@ -566,6 +577,46 @@ fn user_tty_read_deny() -> String {
     format!("(deny file-read* (regex #\"{USER_TTY_REGEX}\"))")
 }
 
+/// Sandbox extension the kernel attaches to a slave the process itself
+/// allocated through `/dev/ptmx`. Requiring it is what keeps the slave grant
+/// off terminals this agent did not open (Apple's `application.sb` shape).
+pub(crate) const PTY_EXTENSION: &str = "com.apple.sandbox.pty";
+
+/// Rules for `processes.pty`. No bare `ttys` grant: without the extension
+/// any slave, including the user's terminal, would be writable.
+pub(crate) fn pty_allow_rules() -> [String; 3] {
+    [
+        "(allow pseudo-tty)".to_string(),
+        "(allow file-read* file-write* file-ioctl (literal \"/dev/ptmx\"))".to_string(),
+        format!(
+            "(allow file-read* file-write* file-ioctl (require-all (regex #\"{USER_TTY_REGEX}\") (extension \"{PTY_EXTENSION}\")))"
+        ),
+    ]
+}
+
+/// Device root every PTY allow lives under (`/dev/ptmx`, `/dev/ttysN`).
+const PTY_DEV_ROOT: &str = "/dev";
+
+/// User `fs_deny` paths the PTY allows could override, re-asserted after
+/// them so an explicit deny still wins (last-match-wins). Only `/dev` and
+/// paths inside it: re-asserting anything else here would also undo the
+/// own-home re-allow above.
+fn user_dev_denies(policy: &SandboxPolicy) -> Vec<String> {
+    let dev = Path::new(PTY_DEV_ROOT);
+    policy
+        .fs_deny
+        .iter()
+        .filter(|p| p.starts_with(dev))
+        .flat_map(|path| {
+            let p = sbpl_escape(&path.to_string_lossy());
+            [
+                format!("(deny file-read* (subpath \"{p}\"))"),
+                format!("(deny file-write* (subpath \"{p}\"))"),
+            ]
+        })
+        .collect()
+}
+
 /// SBPL's `localhost` host means "any address of THIS machine", not just
 /// 127.0.0.1. Measured on macOS with `sandbox-exec` (#2541):
 ///
@@ -616,6 +667,8 @@ mod loopback_family_tests;
 mod no_delete_tests;
 #[cfg(test)]
 mod own_home_deny_tests;
+#[cfg(test)]
+mod pty_tests;
 #[cfg(test)]
 mod strict_e2e_tests;
 #[cfg(test)]

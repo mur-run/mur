@@ -473,6 +473,8 @@ pub(super) async fn run_agent(action: AgentAction) -> Result<()> {
             AgentPermAction::DenySpawnDir { name, dir } => {
                 cmd::agent::cmd_perm_deny_spawn_dir(&name, &dir)?
             }
+            AgentPermAction::AllowPty { name, yes } => cmd::agent::cmd_perm_allow_pty(&name, yes)?,
+            AgentPermAction::DenyPty { name } => cmd::agent::cmd_perm_deny_pty(&name)?,
             AgentPermAction::SetLimit { name, key, value } => {
                 cmd::agent::cmd_perm_set_limit(&name, &key, value)?
             }

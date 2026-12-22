@@ -109,6 +109,7 @@ fn strict_entitlements() -> Entitlements {
                 allowed: vec![],
                 allowed_dirs: vec![],
             },
+            pty: false,
         },
         syscalls: Default::default(),
         limits: Default::default(),

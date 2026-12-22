@@ -254,6 +254,12 @@ pub struct FilesystemEntitlement {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ProcessesEntitlement {
     pub spawn: SpawnEntitlement,
+    /// Allow opening pseudo-terminals for processes this agent starts.
+    /// Off by default. A PTY never counts as a person for any MUR consent
+    /// gate (`mur_common::presence`), and the user's own terminals stay
+    /// closed either way. Read the agent-PTY design before widening.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pty: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
