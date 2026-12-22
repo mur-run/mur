@@ -206,8 +206,13 @@ fn consent_prompt_inside_script_refuses_when_sealed() {
         child(Path::new(home), name, mode);
     }
     // A nested seal is refused (macOS, #1697), and a sealed parent would make
-    // the unsealed control meaningless. This is the only skip.
+    // the unsealed control meaningless. This is the only skip, and never
+    // under CI, where it would turn a lost check into a green run.
     if mur_common::presence::process_sealed() {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "test process is already sealed under CI, so the PTY consent test cannot run (#1697)"
+        );
         eprintln!("skip: test process is already sealed");
         return;
     }

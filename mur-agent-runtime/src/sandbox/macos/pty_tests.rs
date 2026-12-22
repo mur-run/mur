@@ -234,11 +234,25 @@ fn try_openpty() -> std::io::Result<Pty> {
     })
 }
 
+/// `true` = skip: the test process is already sealed and macOS refuses a
+/// nested `sandbox_init` (#1697). Under `CI` that would hide a regression in
+/// the PTY rules behind a green run, so it panics there instead.
+fn sealed_skip() -> bool {
+    if !current_process_sealed() {
+        return false;
+    }
+    assert!(
+        std::env::var_os("CI").is_none(),
+        "test process is already sealed under CI, so the PTY seal tests cannot run (#1697)"
+    );
+    eprintln!("skip: already sealed; macOS refuses a nested sandbox_init (#1697)");
+    true
+}
+
 /// Runs `test` in a sealed child with `spec`; `None` when the test process
 /// is itself sealed (macOS refuses a nested `sandbox_init`, #1697).
 fn run_child(test: &str, spec: &str) -> Option<(Option<i32>, String)> {
-    if current_process_sealed() {
-        eprintln!("skip: already sealed; macOS refuses a nested sandbox_init (#1697)");
+    if sealed_skip() {
         return None;
     }
     let out = Command::new(std::env::current_exe().unwrap())
@@ -290,8 +304,7 @@ fn sealed_with_pty_cannot_open_a_foreign_tty() {
     if let Some(spec) = std::env::var_os(CHILD_ENV) {
         child(&spec.to_string_lossy());
     }
-    if current_process_sealed() {
-        eprintln!("skip: already sealed; macOS refuses a nested sandbox_init (#1697)");
+    if sealed_skip() {
         return;
     }
     let foreign = try_openpty().expect("unsealed openpty");
