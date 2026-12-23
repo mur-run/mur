@@ -6,6 +6,12 @@ use mur_common::lock_file::sentinel_path;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
+use std::time::SystemTime;
+
+/// Serialises [`update_own_lock`] with [`LockHandle::release`], so an update
+/// that races shutdown cannot put the file back after it was removed.
+static REWRITE: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, thiserror::Error)]
 pub enum LockError {
@@ -62,6 +68,7 @@ impl LockHandle {
     }
 
     pub fn release(self) {
+        let _rewrite = REWRITE.lock().unwrap_or_else(PoisonError::into_inner);
         // Erase our pid from the sentinel while we still hold its flock, so a
         // later reader can't mistake a reused pid for this runtime. Only when
         // it still names us: without flock support a newer instance may have
@@ -94,11 +101,37 @@ impl LockHandle {
 }
 
 pub fn write_lock(path: &Path, lock: &LockFile) -> Result<(), LockError> {
+    replace_lock(path, lock, None)
+}
+
+/// Change this process's own lock after startup. The file keeps its mtime,
+/// because readers take that as the time the sandbox sealed. Returns `false`,
+/// writing nothing, when the lock is gone (released) or names another pid.
+pub fn update_own_lock(path: &Path, change: impl FnOnce(&mut LockFile)) -> Result<bool, LockError> {
+    let _rewrite = REWRITE.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut lock = match read_lock(path) {
+        Ok(lock) => lock,
+        Err(LockError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    if lock.pid != std::process::id() {
+        return Ok(false);
+    }
+    let sealed_at = fs::metadata(path)?.modified()?;
+    change(&mut lock);
+    replace_lock(path, &lock, Some(sealed_at))?;
+    Ok(true)
+}
+
+fn replace_lock(path: &Path, lock: &LockFile, mtime: Option<SystemTime>) -> Result<(), LockError> {
     let bytes = serde_json::to_vec_pretty(lock)?;
     let tmp = path.with_extension("lock.tmp");
     {
         let mut f = File::create(&tmp)?;
         f.write_all(&bytes)?;
+        if let Some(t) = mtime {
+            f.set_modified(t)?;
+        }
         f.sync_all()?;
     }
     fs::rename(&tmp, path)?;
@@ -203,6 +236,36 @@ mod tests {
             sentinel_path(&path).exists(),
             "the sentinel is never unlinked; only its flock carries ownership"
         );
+    }
+
+    #[test]
+    fn update_changes_the_lock_but_not_its_mtime() {
+        let td = tempfile::tempdir().unwrap();
+        let path = td.path().join("running.lock");
+        write_lock(&path, &lock_json(std::process::id())).unwrap();
+        let sealed_at = SystemTime::now() - std::time::Duration::from_secs(600);
+        let f = OpenOptions::new().write(true).open(&path).unwrap();
+        f.set_modified(sealed_at).unwrap();
+        drop(f);
+        let before = fs::metadata(&path).unwrap().modified().unwrap();
+        assert!(update_own_lock(&path, |l| l.name = "changed".into()).unwrap());
+        assert_eq!(read_lock(&path).unwrap().name, "changed");
+        assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), before);
+    }
+
+    #[test]
+    fn update_neither_recreates_a_released_lock_nor_touches_anothers() {
+        let td = tempfile::tempdir().unwrap();
+        let path = td.path().join("running.lock");
+        let handle = LockHandle::acquire(&path).unwrap();
+        write_lock(&path, &lock_json(std::process::id())).unwrap();
+        handle.release();
+        assert!(!update_own_lock(&path, |l| l.name = "changed".into()).unwrap());
+        assert!(!path.exists());
+
+        write_lock(&path, &lock_json(std::process::id() + 1)).unwrap();
+        assert!(!update_own_lock(&path, |l| l.name = "changed".into()).unwrap());
+        assert_eq!(read_lock(&path).unwrap().name, "t");
     }
 
     #[test]

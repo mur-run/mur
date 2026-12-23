@@ -348,6 +348,9 @@ pub(super) async fn serve(boot: boot::Boot) -> anyhow::Result<()> {
         &agent_home,
     );
     write_lock(&lock_path, &lock)?;
+    // After the lock exists, so a broker that is already dead is recorded too.
+    #[cfg(unix)]
+    record_pty_broker_exit(lock_path.clone());
     info!("agent {} ({}) ready", profile.inner.name, profile.inner.id);
     let signer = start_notice::Signer {
         mur_home: &mur_home,
@@ -496,4 +499,21 @@ pub(super) async fn serve(boot: boot::Boot) -> anyhow::Result<()> {
     writer.flush().await;
     lock_handle.release();
     Ok(())
+}
+
+/// When the PTY broker exits under a running agent, say so in `running.lock`,
+/// where `mur agent doctor` reads it.
+#[cfg(unix)]
+fn record_pty_broker_exit(lock_path: std::path::PathBuf) {
+    crate::sandbox::pty_broker::watch(move |status| {
+        warn!(%status, "pty broker exited; PTYs unavailable until this agent restarts");
+        let recorded = crate::lock_file::update_own_lock(&lock_path, |lock| {
+            if let Some(sandbox) = lock.sandbox.as_mut() {
+                sandbox.pty_broker = Some(false);
+            }
+        });
+        if let Err(e) = recorded {
+            warn!(error = %e, "could not record the pty broker's exit in running.lock");
+        }
+    });
 }
