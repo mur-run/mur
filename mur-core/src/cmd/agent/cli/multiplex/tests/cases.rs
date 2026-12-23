@@ -356,7 +356,7 @@ fn validate_rejects_stopped_agents() {
         .unwrap_err()
         .to_string();
     assert!(
-        err.contains("a2") && err.contains("mur agent install-service"),
+        err.contains("a2") && err.contains("mur agent start a2"),
         "got: {err}"
     );
 }

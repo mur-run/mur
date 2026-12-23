@@ -9,6 +9,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use mur_common::lock_file::{self, AgentStatusKind};
+use mur_common::paths::AGENTS;
+
+use crate::cmd::fleet::review::constants::RUNNING_LOCK;
 
 /// How long to wait, after `mur agent start` returns, for the runtime to write
 /// `running.lock`. `start` already waits a short confirm window; a heavy start
@@ -24,7 +27,7 @@ const READY_POLL: Duration = Duration::from_millis(250);
 /// The file alone proves nothing: a crashed agent leaves its lock behind
 /// (#3071).
 pub(super) fn is_running(home: &Path, agent: &str) -> bool {
-    let lock = home.join("agents").join(agent).join("running.lock");
+    let lock = home.join(AGENTS).join(agent).join(RUNNING_LOCK);
     lock_file::classify(&lock).kind == AgentStatusKind::Running
 }
 
@@ -70,7 +73,7 @@ pub(super) mod test_lock {
 
     /// Write `agents/<agent>/running.lock` under `home`, naming `pid`.
     pub fn write_lock(home: &Path, agent: &str, pid: u32) {
-        let dir = home.join("agents").join(agent);
+        let dir = home.join(super::AGENTS).join(agent);
         std::fs::create_dir_all(&dir).unwrap();
         let lock = LockFile {
             schema: 1,
@@ -94,7 +97,11 @@ pub(super) mod test_lock {
             startup_override: None,
             override_rejected: None,
         };
-        std::fs::write(dir.join("running.lock"), serde_json::to_vec(&lock).unwrap()).unwrap();
+        std::fs::write(
+            dir.join(super::RUNNING_LOCK),
+            serde_json::to_vec(&lock).unwrap(),
+        )
+        .unwrap();
     }
 }
 

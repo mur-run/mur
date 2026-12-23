@@ -5,6 +5,7 @@
 
 use mur_channel::ChannelService;
 use mur_common::channel::{ChannelActor, EventKind};
+use mur_common::{LockFile, agent::LockTransports};
 use mur_core::cmd::agent::cli::mention_target::{TargetError, prepare_send};
 use std::path::Path;
 use tempfile::TempDir;
@@ -45,15 +46,31 @@ fn mark_running(home: &Path, agent: &str) {
 }
 
 fn write_lock(home: &Path, agent: &str, pid: u32) {
-    let lock = serde_json::json!({
-        "schema": 1, "uuid": "u", "name": agent, "pid": pid, "ppid": 1,
-        "started_at": "2026-01-01T00:00:00Z", "binary_version": "x",
-        "transports": {"stdio": false, "unix_socket": null, "tcp": null, "webhook": null},
-        "card_digest": "", "capabilities": [], "proto_version": 1,
-    });
+    let lock = LockFile {
+        schema: 1,
+        uuid: "u".to_string(),
+        name: agent.to_string(),
+        pid,
+        ppid: 1,
+        started_at: "2026-01-01T00:00:00Z".to_string(),
+        binary_version: "x".to_string(),
+        transports: LockTransports {
+            stdio: false,
+            unix_socket: None,
+            tcp: None,
+            webhook: None,
+        },
+        card_digest: String::new(),
+        capabilities: vec![],
+        build_sha: String::new(),
+        proto_version: 1,
+        sandbox: None,
+        startup_override: None,
+        override_rejected: None,
+    };
     std::fs::write(
         home.join("agents").join(agent).join("running.lock"),
-        lock.to_string(),
+        serde_json::to_vec(&lock).unwrap(),
     )
     .unwrap();
 }

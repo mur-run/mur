@@ -80,7 +80,7 @@ fn validate(home: &Path, names: &[String]) -> Result<Vec<String>> {
     }
     if !stopped.is_empty() {
         bail!(
-            "agent(s) not running: {} — start them first, e.g. `mur agent install-service {}`",
+            "agent(s) not running: {} — start them first, e.g. `mur agent start {}`",
             stopped.join(", "),
             stopped[0]
         );
