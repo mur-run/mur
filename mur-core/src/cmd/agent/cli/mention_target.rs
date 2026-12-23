@@ -135,8 +135,9 @@ pub fn conversation_at(svc: &ChannelService, n: u64, agent: &str) -> Result<Chan
 /// agent) and build the dial params naming it.
 ///
 /// Without `#N` the agent's latest conversation is continued, or a new one
-/// created. A stopped agent is refused before the append, so a send that
-/// cannot be delivered leaves no orphan Human event behind.
+/// created. An agent that is not running — stopped, or crashed with its lock
+/// left behind — is refused before the append, so a send that cannot be
+/// delivered leaves no orphan Human event behind.
 pub fn prepare_send(home: &Path, target: &str, text: &str) -> Result<PreparedSend, TargetError> {
     let (agent, ordinal) = resolve_agent(home, target)?;
     let svc = ChannelService::open(home)?;
@@ -144,12 +145,7 @@ pub fn prepare_send(home: &Path, target: &str, text: &str) -> Result<PreparedSen
         Some(n) => Some(conversation_at(&svc, n, &agent)?),
         None => None,
     };
-    if !home
-        .join("agents")
-        .join(&agent)
-        .join("running.lock")
-        .exists()
-    {
+    if !super::autostart::is_running(home, &agent) {
         return Err(TargetError::TargetOffline(agent));
     }
     let channel_id = match existing {

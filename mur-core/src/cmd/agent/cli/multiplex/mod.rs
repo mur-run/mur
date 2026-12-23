@@ -66,7 +66,7 @@ fn validate(home: &Path, names: &[String]) -> Result<Vec<String>> {
             unknown.push(n.clone());
             continue;
         }
-        if !dir.join("running.lock").exists() {
+        if !super::autostart::is_running(home, &c) {
             stopped.push(c.clone());
         } else {
             canon.push(c);
@@ -80,7 +80,7 @@ fn validate(home: &Path, names: &[String]) -> Result<Vec<String>> {
     }
     if !stopped.is_empty() {
         bail!(
-            "agent(s) not running: {} — start them first, e.g. `mur agent install-service {}`",
+            "agent(s) not running: {} — start them first, e.g. `mur agent start {}`",
             stopped.join(", "),
             stopped[0]
         );

@@ -325,6 +325,8 @@ fn kitty_plan_alternates_location() {
 
 use std::fs;
 
+use crate::cmd::agent::cli::autostart::test_lock::{DEAD_PID, write_lock};
+
 fn fake_home(agents: &[(&str, bool)]) -> tempfile::TempDir {
     let tmp = tempfile::tempdir().unwrap();
     for (name, running) in agents {
@@ -332,7 +334,7 @@ fn fake_home(agents: &[(&str, bool)]) -> tempfile::TempDir {
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("profile.yaml"), "name: x\n").unwrap();
         if *running {
-            fs::write(dir.join("running.lock"), "1").unwrap();
+            write_lock(tmp.path(), name, std::process::id());
         }
     }
     tmp
@@ -354,9 +356,19 @@ fn validate_rejects_stopped_agents() {
         .unwrap_err()
         .to_string();
     assert!(
-        err.contains("a2") && err.contains("mur agent install-service"),
+        err.contains("a2") && err.contains("mur agent start a2"),
         "got: {err}"
     );
+}
+
+#[test]
+fn validate_rejects_an_agent_that_left_a_stale_lock() {
+    let home = fake_home(&[("a1", true), ("a2", false)]);
+    write_lock(home.path(), "a2", DEAD_PID);
+    let err = validate(home.path(), &["a1".into(), "a2".into()])
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("not running: a2"), "got: {err}");
 }
 
 #[test]

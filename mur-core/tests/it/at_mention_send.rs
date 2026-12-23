@@ -5,6 +5,7 @@
 
 use mur_channel::ChannelService;
 use mur_common::channel::{ChannelActor, EventKind};
+use mur_common::{LockFile, agent::LockTransports};
 use mur_core::cmd::agent::cli::mention_target::{TargetError, prepare_send};
 use std::path::Path;
 use tempfile::TempDir;
@@ -35,10 +36,43 @@ fn plant_human(home: &std::path::Path) {
     mur_core::identity_enroll::ensure_enrolled(home).unwrap();
 }
 
-/// `prepare_send` refuses an agent with no `running.lock` before it writes;
-/// the content is never read here, only its existence.
+/// Above any pid the supported platforms hand out, so never alive.
+const DEAD_PID: u32 = i32::MAX as u32;
+
+/// `prepare_send` refuses an agent whose `running.lock` is missing or names a
+/// dead process, before it writes anything.
 fn mark_running(home: &Path, agent: &str) {
-    std::fs::write(home.join("agents").join(agent).join("running.lock"), "{}").unwrap();
+    write_lock(home, agent, std::process::id());
+}
+
+fn write_lock(home: &Path, agent: &str, pid: u32) {
+    let lock = LockFile {
+        schema: 1,
+        uuid: "u".to_string(),
+        name: agent.to_string(),
+        pid,
+        ppid: 1,
+        started_at: "2026-01-01T00:00:00Z".to_string(),
+        binary_version: "x".to_string(),
+        transports: LockTransports {
+            stdio: false,
+            unix_socket: None,
+            tcp: None,
+            webhook: None,
+        },
+        card_digest: String::new(),
+        capabilities: vec![],
+        build_sha: String::new(),
+        proto_version: 1,
+        sandbox: None,
+        startup_override: None,
+        override_rejected: None,
+    };
+    std::fs::write(
+        home.join("agents").join(agent).join("running.lock"),
+        serde_json::to_vec(&lock).unwrap(),
+    )
+    .unwrap();
 }
 
 fn ordinal(svc: &ChannelService, id: &str) -> u64 {
@@ -203,6 +237,21 @@ fn send_to_a_stopped_agent_writes_nothing() {
     let tmp = home_with_agents(&["a"]);
     let home = tmp.path();
     let e = prepare_send(home, "@a", "hi").unwrap_err();
+    assert!(matches!(e, TargetError::TargetOffline(_)), "{e}");
+    assert_eq!(
+        channel_dirs(home),
+        0,
+        "no orphan Human event for a dead agent"
+    );
+}
+
+/// A crashed agent leaves its lock behind; it is just as undeliverable (#3071).
+#[test]
+fn send_to_a_crashed_agent_writes_nothing() {
+    let tmp = home_with_agents(&["a"]);
+    let home = tmp.path();
+    write_lock(home, "a", DEAD_PID);
+    let e = prepare_send(home, "@a", "hi").map(|_| ()).unwrap_err();
     assert!(matches!(e, TargetError::TargetOffline(_)), "{e}");
     assert_eq!(
         channel_dirs(home),
