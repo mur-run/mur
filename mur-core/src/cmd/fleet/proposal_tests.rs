@@ -3,9 +3,21 @@ use super::*;
 #[path = "proposal_size_tests.rs"]
 mod size;
 
+#[path = "proposal_count_tests.rs"]
+mod count;
+
 /// The reviewable proposals `mur fleet proposal list` would show.
 fn find(home: &Path, agent: Option<&str>) -> Vec<Found> {
     list(home, agent).found
+}
+
+thread_local! {
+    /// How many proposal files this thread has read.
+    pub(super) static READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn find_legacy(home: &Path, agent: Option<&str>) -> Vec<LegacyProposal> {
+    list(home, agent).legacy
 }
 
 const CURRENT: &str = "name: council\nchannel_id: fleet-council\nmembers: [a, b]\n\

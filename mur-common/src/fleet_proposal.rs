@@ -36,6 +36,11 @@ pub const FLEET_HISTORY_KEEP: usize = 20;
 /// real `fleet.yaml`, which runs to tens of kilobytes.
 pub const FLEET_PROPOSAL_MAX_BYTES: usize = 1024 * 1024;
 
+/// Most proposal files read from one agent's directory, old-format ones
+/// included. The agent can put any number there; `fleet_propose` keeps one per
+/// fleet, so this is also how many fleets one agent can have proposals for.
+pub const FLEET_PROPOSAL_MAX_FILES: usize = 64;
+
 /// Hex digits of the content hash used as a proposal id: 128 bits. The id is
 /// what the reviewer approves and what accept re-derives from the file, so it
 /// must resist an agent that grinds two different files onto one id (a 48-bit
@@ -87,6 +92,50 @@ pub fn read_proposal_text(r: impl std::io::Read) -> std::io::Result<Option<Strin
     String::from_utf8(bytes)
         .map(Some)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
+/// The proposal files in one agent's directory, by name only.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ProposalFiles {
+    /// Ids to read, sorted: at most [`FLEET_PROPOSAL_MAX_FILES`].
+    pub ids: Vec<String>,
+    /// How many more there are.
+    pub unread: usize,
+}
+
+/// The id in a proposal file's name, current or old format; `None` for any
+/// other name.
+pub fn proposal_file_id(name: &str) -> Option<&str> {
+    name.strip_suffix(".yaml")
+        .filter(|id| is_proposal_id(id) || is_legacy_proposal_id(id))
+}
+
+/// List `dir`'s proposal files, leaving out the id `except`. Only regular files
+/// count: a link or directory with a proposal's name can be neither read nor
+/// declined, so it must not use up the limit. Past the limit
+/// the lowest ids are kept, so the same directory always gives the same
+/// answer, and the rest are only counted. Every entry is visited, but never
+/// more than the limit is held.
+pub fn proposal_files(
+    dir: &crate::pinned_dir::PinnedDir,
+    except: Option<&str>,
+) -> std::io::Result<ProposalFiles> {
+    let mut ids = std::collections::BTreeSet::new();
+    let mut unread = 0;
+    dir.for_each_entry(|name, regular| {
+        let Some(id) = proposal_file_id(name).filter(|id| regular && Some(*id) != except) else {
+            return;
+        };
+        ids.insert(id.to_owned());
+        if ids.len() > FLEET_PROPOSAL_MAX_FILES {
+            ids.pop_last();
+            unread += 1;
+        }
+    })?;
+    Ok(ProposalFiles {
+        ids: ids.into_iter().collect(),
+        unread,
+    })
 }
 
 /// Content-derived proposal id.

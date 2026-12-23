@@ -94,6 +94,10 @@ fn swap_is_not_followed(link: Link) {
     assert!(fx.dir.join("only-outside").is_file());
 
     assert_eq!(pinned.names().unwrap(), ["a"]);
+    let mut seen = Vec::new();
+    let see = |name: &str, regular| seen.push((name.to_owned(), regular));
+    pinned.for_each_entry(see).unwrap();
+    assert_eq!(seen, [("a".to_owned(), true)]);
     let mut s = String::new();
     let mut a = pinned.open_regular("a").unwrap().unwrap();
     a.read_to_string(&mut s).unwrap();

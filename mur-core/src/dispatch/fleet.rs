@@ -363,6 +363,10 @@ fn run_fleet_proposal(
             id,
             allow_sensitive,
         } => p::cmd_accept(mur_home, &canon(&agent), &id, allow_sensitive),
-        FleetProposalAction::Decline { agent, id } => p::cmd_decline(mur_home, &canon(&agent), &id),
+        // clap requires exactly one of the id and `--all`.
+        FleetProposalAction::Decline { agent, id, all: _ } => match id {
+            Some(id) => p::cmd_decline(mur_home, &canon(&agent), &id),
+            None => p::cmd_decline_all(mur_home, &canon(&agent)),
+        },
     }
 }

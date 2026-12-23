@@ -1,6 +1,7 @@
 use super::*;
-use mur_common::fleet_proposal::proposal_id;
-use mur_common::fleet_proposal::testing::{Counting, padded_to};
+
+#[path = "fleet_propose_limit_tests.rs"]
+mod limits;
 
 const CURRENT: &str = "name: council\nchannel_id: fleet-council\nmembers: [a, b]\n\
 procedure:\n  - {id: s, member: a, task: one}\n";
@@ -211,6 +212,7 @@ async fn a_failed_revision_keeps_the_previous_proposal() {
     FAIL_WRITE.with(|c| c.set(true));
     let res = publish(
         &dir,
+        "coder",
         "council",
         &id,
         body.as_bytes(),
@@ -262,6 +264,7 @@ fn overlapping_revisions_leave_one_complete_proposal() {
             let dir = PinnedDir::open(&dir_path).unwrap();
             let res = publish(
                 &dir,
+                "coder",
                 "council",
                 &id,
                 body.as_bytes(),
@@ -307,6 +310,7 @@ fn a_lock_held_by_someone_else_times_out_instead_of_hanging() {
     std::thread::spawn(move || {
         tx.send(publish(
             &dir,
+            "coder",
             "council",
             "x",
             b"body",
@@ -341,6 +345,7 @@ fn a_lock_released_in_time_is_waited_for() {
         let _probe = probe.install();
         publish(
             &dir,
+            "coder",
             "council",
             "x",
             body.as_bytes(),
@@ -694,102 +699,4 @@ fn a_cancel_during_the_wait_stops_the_retries() {
     });
     assert!(res.unwrap_err().to_string().contains("cancelled"));
     assert_eq!(tries, 1, "kept trying after the cancel");
-}
-
-// ── #3049: proposal files are bounded. ──
-
-/// A proposal for `council`, and its file text of exactly `size` bytes.
-fn proposal_of_size(size: usize) -> (FleetProposal, String) {
-    let p = FleetProposal {
-        fleet: "council".into(),
-        base_sha256: content_sha256(CURRENT.as_bytes()),
-        fleet_yaml: PROPOSED.into(),
-        reason: None,
-        reply_to: None,
-        proposed_at: "2026-01-01T00:00:00Z".into(),
-    };
-    padded_to(p, size)
-}
-
-/// At the limit a proposal is written, and a later one still retires it: the
-/// tool can read back everything it is willing to write. Driven through
-/// `encode` and `publish` because `execute` stamps the current time, whose
-/// text length varies.
-#[tokio::test]
-async fn a_proposal_exactly_at_the_limit_is_written_and_later_retired() {
-    let e = env();
-    let (at, _) = proposal_of_size(FLEET_PROPOSAL_MAX_BYTES);
-    let body = encode(&at).unwrap();
-    let dir = pin_proposal_dir(&e.tool.agent_home.join(FLEET_PROPOSAL_DIR)).unwrap();
-    let cancelled = AtomicBool::new(false);
-    publish(
-        &dir,
-        "council",
-        &at.id(),
-        body.as_bytes(),
-        PROPOSAL_LOCK_WAIT,
-        &cancelled,
-    )
-    .unwrap();
-    assert_eq!(e.proposals(), [at]);
-
-    let revised = PROPOSED.replace("task: two", "task: three");
-    e.propose(&revised).await.unwrap();
-    let ps = e.proposals();
-    assert_eq!(ps.len(), 1);
-    assert_eq!(ps[0].fleet_yaml, revised);
-
-    let (over, _) = proposal_of_size(FLEET_PROPOSAL_MAX_BYTES + 1);
-    assert!(encode(&over).is_err());
-}
-
-#[test]
-fn retiring_drafts_stops_reading_at_the_limit() {
-    use std::io::Read;
-    let size = 4 * FLEET_PROPOSAL_MAX_BYTES as u64;
-    let mut r = Counting::new(std::io::repeat(b'x').take(size));
-    assert!(!proposes_for(&mut r, "council"));
-    assert!(
-        r.read <= FLEET_PROPOSAL_MAX_BYTES + 1,
-        "read {} bytes",
-        r.read
-    );
-}
-
-#[tokio::test]
-async fn an_oversized_proposal_is_refused_and_the_earlier_one_stays() {
-    let e = env();
-    e.propose(PROPOSED).await.unwrap();
-    let big = format!(
-        "{}# {}\n",
-        PROPOSED.replace("task: two", "task: three"),
-        "x".repeat(FLEET_PROPOSAL_MAX_BYTES)
-    );
-    let err = e.propose(&big).await.unwrap_err().to_string();
-    assert!(err.contains("too large"), "{err}");
-    assert!(err.contains(&FLEET_PROPOSAL_MAX_BYTES.to_string()), "{err}");
-    let ps = e.proposals();
-    assert_eq!(ps.len(), 1);
-    assert_eq!(ps[0].fleet_yaml, PROPOSED);
-}
-
-/// An oversized file is left for the user to decline, and does not stop the
-/// ordinary earlier draft beside it from being retired.
-#[tokio::test]
-async fn retiring_drafts_skips_an_oversized_file() {
-    let e = env();
-    e.propose(PROPOSED).await.unwrap();
-    let dir = e.tool.agent_home.join(FLEET_PROPOSAL_DIR);
-    let (over, text) = proposal_of_size(FLEET_PROPOSAL_MAX_BYTES + 1);
-    // Another base, so its id differs from the draft proposed above.
-    let id = proposal_id(&over.fleet, "another base", &over.fleet_yaml);
-    let big = dir.join(format!("{id}.yaml"));
-    std::fs::write(&big, text).unwrap();
-    let revised = PROPOSED.replace("task: two", "task: three");
-    e.propose(&revised).await.unwrap();
-    assert!(big.exists(), "an unread file is never deleted on a guess");
-    std::fs::remove_file(&big).unwrap();
-    let ps = e.proposals();
-    assert_eq!(ps.len(), 1);
-    assert_eq!(ps[0].fleet_yaml, revised);
 }

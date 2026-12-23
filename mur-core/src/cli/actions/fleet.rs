@@ -436,12 +436,16 @@ pub enum FleetProposalAction {
         #[arg(long)]
         allow_sensitive: bool,
     },
-    /// Discard a proposal; fleet.yaml is not touched
+    /// Discard a proposal, or all of an agent's; fleet.yaml is not touched
     Decline {
         /// Agent that made the proposal
         agent: String,
         /// Proposal id
-        id: String,
+        #[arg(required_unless_present = "all", conflicts_with = "all")]
+        id: Option<String>,
+        /// Discard every proposal this agent left
+        #[arg(long)]
+        all: bool,
     },
 }
 
