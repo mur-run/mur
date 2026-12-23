@@ -437,7 +437,13 @@ async fn a_withheld_cancel_is_reported_after_the_card_closed() {
 /// what stops the command, so it must stop before it changes conversation.
 #[tokio::test]
 async fn a_withheld_cancel_names_its_conversation_after_a_move() {
-    for card_only in [false, true] {
+    use shell::ShellEnd::{CancelWithheld, ReapedElsewhere};
+    for (card_only, end) in [
+        (false, CancelWithheld),
+        (true, CancelWithheld),
+        (false, ReapedElsewhere),
+        (true, ReapedElsewhere),
+    ] {
         for (step, ctrl_c, away) in [
             ("clear", true, true),
             ("clear", false, true),
@@ -478,7 +484,8 @@ async fn a_withheld_cancel_names_its_conversation_after_a_move() {
             }
             let before = app.messages.len();
 
-            let end = shell::ShellEnd::CancelWithheld;
+            let case = format!("{step}, ctrl_c={ctrl_c}, card_only={card_only}, {end:?}");
+            let end = end.clone();
             let done = if card_only {
                 StreamMsg::ShellCardDone { gen_id, end }
             } else {
@@ -490,7 +497,6 @@ async fn a_withheld_cancel_names_its_conversation_after_a_move() {
             };
             handle_stream(&mut app, done, &tx);
 
-            let case = format!("{step}, ctrl_c={ctrl_c}, card_only={card_only}");
             assert_eq!(app.messages.len(), before + 1, "{case}");
             let text = &app.messages.last().expect("note").text;
             assert!(text.contains("`sleep 60`"), "{case}: {text}");
@@ -500,7 +506,11 @@ async fn a_withheld_cancel_names_its_conversation_after_a_move() {
                 away,
                 "{case}: {text}"
             );
-            let tag = slash_cmds::handle_of(source.ordinal, &source.handle);
+            // Written as `/jobs` writes it.
+            let tag = format!(
+                "(#{})",
+                slash_cmds::handle_of(source.ordinal, &source.handle)
+            );
             assert_eq!(text.contains(&tag), away, "{case}: {text}");
             assert!(app.stopped_shells.is_empty(), "{case}: record kept");
         }
@@ -531,4 +541,36 @@ async fn two_stopped_commands_keep_their_own_notices() {
         assert!(text.contains("another conversation"), "{text}");
     }
     assert!(app.stopped_shells.is_empty());
+}
+
+/// #3081: an ordinary cancel reports late too. It says nothing, and its
+/// record goes with it.
+#[tokio::test]
+async fn an_ordinary_late_cancel_is_silent_and_frees_its_record() {
+    for card_only in [false, true] {
+        let (tx, _rx) = mpsc::channel(16);
+        let mut app = App::test_fixture_unpersisted();
+        let (c_tx, _c_rx) = tokio::sync::oneshot::channel();
+        let pid = shell::OwnedPid::unowned(0);
+        let gen_id = app.shell.begin(pid, c_tx).expect("slot");
+        app.begin_shell("sleep 60");
+        handle_ctrl_c(&mut app, &tx);
+        assert!(app.stopped_shells.contains_key(&gen_id));
+        let before = app.messages.len();
+
+        let end = shell::ShellEnd::Cancelled;
+        let done = if card_only {
+            StreamMsg::ShellCardDone { gen_id, end }
+        } else {
+            StreamMsg::ShellDone {
+                gen_id,
+                cmd: "sleep 60".into(),
+                end,
+            }
+        };
+        handle_stream(&mut app, done, &tx);
+
+        assert_eq!(app.messages.len(), before, "card_only={card_only}");
+        assert!(app.stopped_shells.is_empty(), "card_only={card_only}");
+    }
 }

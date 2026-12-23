@@ -110,25 +110,9 @@ pub(super) fn end_of_cancel(waited: Option<&ShellEnd>, signalled: bool) -> Shell
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
-    use super::super::run::{run, spawn};
     use super::*;
-
-    /// #3082: the UI went away mid-run, so nobody saw the ending. That is
-    /// unknown, not a signal.
-    #[tokio::test]
-    async fn a_run_whose_ui_is_gone_ends_unknown() {
-        let (tx, rx) = tokio::sync::mpsc::channel(1);
-        drop(rx);
-        let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
-        // Outlives its output, so the failed send comes before the exit.
-        let waiter = spawn("echo hi; sleep 1", None).await.expect("spawn");
-        let end = run(waiter, 1, tx, cancel_rx, None).await;
-        assert_eq!(end, ShellEnd::Unknown(None));
-        assert_eq!(end.card_tail().as_deref(), Some("[exit status unknown]"));
-        assert!(end.reaches_agent());
-    }
 
     /// An unknown ending does not turn a cancel into a withheld one.
     #[test]

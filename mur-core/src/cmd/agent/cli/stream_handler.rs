@@ -454,7 +454,7 @@ fn warn_if_withheld(app: &mut App, gen_id: u64, cmd: Option<&str>, end: &shell::
             shell::resolve_home(&s.origin, app.session_epoch, cur_channel) != shell::Home::Current
         })
         .map(|s| match s.origin.channel_id {
-            Some(_) => format!(" from another conversation ({})", s.origin.tag),
+            Some(_) => format!(" from another conversation (#{})", s.origin.tag),
             None => " from another conversation".to_string(), // never saved: no tag
         })
         .unwrap_or_default();

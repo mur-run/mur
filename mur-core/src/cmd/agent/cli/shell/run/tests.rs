@@ -341,23 +341,6 @@ fn every_end_has_its_own_tail_and_routing() {
     assert!(!ShellEnd::Cancelled.reaches_agent());
 }
 
-/// #3027: only the reaper's own give-up reads as unconfirmed. Any other
-/// failed wait is unknown, with its error, and never names a signal (#3082).
-#[test]
-fn an_ordinary_wait_error_is_not_unconfirmed() {
-    for e in [
-        std::io::Error::other("injected wait failure"),
-        std::io::Error::from_raw_os_error(5),
-    ] {
-        let why = e.to_string();
-        let end = end_of_wait(Err(e));
-        assert_eq!(end, ShellEnd::Unknown(Some(why.clone())));
-        let tail = end.card_tail().expect("a tail");
-        assert_eq!(tail, format!("[exit status unknown: {why}]"));
-        assert!(end.reaches_agent());
-    }
-}
-
 /// Test 8 — D6 + §1.4: the cap keeps the TAIL, leads with the marker, and
 /// the marker is INSIDE the budget. The old version returned `max` bytes
 /// plus 19, so "the block is <= SHELL_MAX_BYTES" was false by a marker.
