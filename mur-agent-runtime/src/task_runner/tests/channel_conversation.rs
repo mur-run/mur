@@ -111,7 +111,7 @@ fn provisional_with_settlement_card_confirmed_by_pre_settlement_text() {
 }
 
 #[test]
-fn provisional_absent_from_log_is_dropped_with_ledger() {
+fn provisional_absent_from_log_is_hidden_and_waits() {
     let mut store = ChannelConversationStore::default();
     first_turn(&mut store, "hi", "hello");
 
@@ -119,7 +119,8 @@ fn provisional_absent_from_log_is_dropped_with_ledger() {
     let a = ok(vec![pm(0, Role::User, "hi")], 1);
     let h = store.reconcile(CH, &a, 1);
     assert_eq!(shape(&h), vec![s("user", "hi")]);
-    assert!(entries(&store).iter().all(|e| e.seq.is_some()));
+    let waiting = entries(&store).iter().filter(|e| e.seq.is_none()).count();
+    assert_eq!(waiting, 2, "the reply and its ledger wait for the log");
 }
 
 #[test]
