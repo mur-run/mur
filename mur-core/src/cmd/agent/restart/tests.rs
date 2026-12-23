@@ -439,7 +439,7 @@ fn restart_one_with_notes_are_unchanged_by_the_seam() {
 /// must reap it, or a later crash still reads as running (#3063).
 #[cfg(unix)]
 #[test]
-fn an_agent_that_dies_after_respawn_is_reaped_by_a_live_parent() {
+fn a_respawned_agent_leads_its_own_group_and_is_reaped_by_a_live_parent() {
     use std::os::unix::fs::PermissionsExt as _;
     use std::time::{Duration, Instant};
 
@@ -469,6 +469,9 @@ fn an_agent_that_dies_after_respawn_is_reaped_by_a_live_parent() {
 
     let pid = direct_respawn(name, &agent_home, tmp.path()).unwrap();
     assert!(pid_alive(pid), "the runtime is up");
+    // Its own group leader, so Ctrl-C or a closed terminal in the parent's
+    // group does not take the agent down too (#3078).
+    let pgid = unsafe { libc::getpgid(pid as libc::pid_t) };
 
     fs::write(agent_home.join("die"), "").unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -479,4 +482,9 @@ fn an_agent_that_dies_after_respawn_is_reaped_by_a_live_parent() {
         );
         std::thread::sleep(Duration::from_millis(50));
     }
+    // Checked last so a failure still lets the probe exit.
+    assert_eq!(
+        pgid, pid as libc::pid_t,
+        "the respawned agent is still in its parent's process group"
+    );
 }
