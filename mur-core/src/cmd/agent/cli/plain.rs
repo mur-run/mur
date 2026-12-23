@@ -1,11 +1,15 @@
 //! The --plain non-TUI path, moved out of `mod.rs` for CLAUDE.md §4's
-//! 800-line rule. Pure movement: verbatim.
+//! 800-line rule.
 
 use super::*;
 use mur_common::hitl::surface::{AUTO_SURFACE, CLI_SURFACE};
 
 /// Pipe-safe fallback: read a line from stdin, stream the reply as plain text to
 /// stdout, repeat. No ANSI, no TUI. Threads conversation context across turns.
+///
+/// A message that gets no reply is reported on stderr and the lines after it
+/// are still sent. Piped input then ends in an error, so a script sees a
+/// non-zero exit (#3089); a person at the prompt has already read it.
 pub(super) fn run_plain(
     home: &Path,
     agent: &str,
@@ -31,6 +35,9 @@ pub(super) fn run_plain(
     // One denial notice per (server, host) per session, as in the TUI.
     let egress_seen: RefCell<super::egress_denied::EgressChips> = RefCell::new(Default::default());
 
+    let mut messages = 0usize;
+    let mut unanswered = 0usize;
+
     loop {
         // Lock only per-read so a HITL callback (Task 3) can read stdin
         // mid-turn. A `/command` is held back here, never dialled (#2563).
@@ -47,12 +54,13 @@ pub(super) fn run_plain(
         let Some(text) = next else {
             break; // EOF (Ctrl-D / end of pipe) or `/quit`
         };
+        messages += 1;
         // Same Required-budget gate as the TUI (plan §9). The runtime injects
         // Required unconditionally, so a non-TTY send would otherwise be the
         // one path that silently overruns the reservation.
         if let Some(overlay) = memory_cmds::required_budget_block(home, agent) {
-            let _ = writeln!(out2.borrow_mut(), "{overlay}");
-            let _ = out2.borrow_mut().flush();
+            eprintln!("{overlay}");
+            unanswered += 1;
             continue;
         }
         let task_id = uuid::Uuid::now_v7().to_string();
@@ -290,46 +298,43 @@ pub(super) fn run_plain(
                 }
             },
         );
-        match result {
-            Ok(task) => match stream::task_outcome(&task) {
-                Ok((reply, tid)) => {
-                    // Fall back to the final reply if the agent didn't stream deltas.
-                    if !streamed.get() && !reply.trim().is_empty() {
-                        write!(out2.borrow_mut(), "{}", super::scrub::scrub_str(&reply))?;
+        let outcome = result
+            .map_err(|e| format!("{e:#}"))
+            .and_then(|task| stream::task_outcome(&task).map(|reply| (task, reply)));
+        match outcome {
+            Ok((task, (reply, tid))) => {
+                // Fall back to the final reply if the agent didn't stream deltas.
+                if !streamed.get() && !reply.trim().is_empty() {
+                    write!(out2.borrow_mut(), "{}", super::scrub::scrub_str(&reply))?;
+                }
+                writeln!(out2.borrow_mut())?;
+                // Usage footer: total tokens + cost (reuse footer helpers).
+                if let Some(usage) = task.get("usage") {
+                    // Say when the runtime fell back, as the TUI does.
+                    if let Some(n) =
+                        super::turn_price::plain_fallback_notice(&book, usage, &mut answered_key)
+                    {
+                        let _ = writeln!(out2.borrow_mut(), "{n}");
                     }
+                    let line = super::turn_price::plain_footer(&pricing, &book, usage);
+                    let _ = writeln!(out2.borrow_mut(), "{line}");
+                }
+                out2.borrow_mut().flush()?;
+                context = tid;
+            }
+            Err(cause) => {
+                // End a cut-off reply's line so the next one starts clean.
+                if streamed.get() {
                     writeln!(out2.borrow_mut())?;
-                    // Usage footer: total tokens + cost (reuse footer helpers).
-                    if let Some(usage) = task.get("usage") {
-                        // Say when the runtime fell back, as the TUI does.
-                        if let Some(n) = super::turn_price::plain_fallback_notice(
-                            &book,
-                            usage,
-                            &mut answered_key,
-                        ) {
-                            let _ = writeln!(out2.borrow_mut(), "{n}");
-                        }
-                        let line = super::turn_price::plain_footer(&pricing, &book, usage);
-                        let _ = writeln!(out2.borrow_mut(), "{line}");
-                    }
                     out2.borrow_mut().flush()?;
-                    context = tid;
                 }
-                Err(cause) => {
-                    writeln!(
-                        out2.borrow_mut(),
-                        "\nerror: {}",
-                        super::scrub::scrub_str(&cause.to_string())
-                    )?;
-                }
-            },
-            Err(e) => {
-                writeln!(
-                    out2.borrow_mut(),
-                    "\nerror: {}",
-                    super::scrub::scrub_str(&format!("{e:#}"))
-                )?;
+                eprintln!("error: {}", super::scrub::scrub_str(&cause));
+                unanswered += 1;
             }
         }
+    }
+    if unanswered > 0 && !interactive {
+        anyhow::bail!("{unanswered} of {messages} messages got no reply from '{agent}'");
     }
     Ok(())
 }

@@ -407,10 +407,9 @@ pub async fn cmd_cli(
     // Streaming requires a live socket: start the agent if it is down (#1767),
     // and fall back to the manual hint only when that cannot be confirmed.
     if !autostart::ensure_running(&home, &agent)? {
-        eprintln!(
+        anyhow::bail!(
             "Agent '{agent}' is not running. Start it first with:\n    mur agent start {agent}\nthen retry: mur agent cli {agent}"
         );
-        return Ok(());
     }
 
     // Plain line mode: forced by --plain, or automatic when stdout is not a

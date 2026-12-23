@@ -1,15 +1,20 @@
 //! `mur agent cli --plain` with piped stdin, through the real binary (#2563):
 //! slash commands never reach the agent, and `/quit` ends the session even
 //! with more input still waiting in the pipe. Also the per-turn fallback
-//! notice and usage footer, end to end (#2625 review).
+//! notice and usage footer, end to end (#2625 review), and the exit code when
+//! a message got no reply (#3089).
 
 #![cfg(unix)]
 
+use mur_common::skill::lifecycle::{InjectionPolicy, NoteKind, set_injection_policy};
+use mur_common::skill::note::{NoteSpec, note_manifest};
+use mur_common::skill::store::{agent_skill_dir, write_to_dir};
 use mur_common::{LockFile, agent::LockTransports};
+use mur_compress::memory_budget::REQUIRED_BUDGET_TOKENS;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
@@ -83,6 +88,29 @@ fn write_running_lock(mur_home: &Path, sock: &Path) {
     std::fs::write(path, serde_json::to_vec_pretty(&lock).unwrap()).unwrap();
 }
 
+/// Run `murmur --plain` with `input` piped in, closing stdin after it (the EOF
+/// that ends the session), and wait for it to exit.
+fn run_plain(mur_home: &Path, home: &Path, bin_dir: &Path, input: &[u8]) -> Output {
+    let mut child = mur(mur_home, home, bin_dir)
+        .args(["agent", "cli", AGENT, "--plain"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn murmur --plain");
+    child.stdin.take().unwrap().write_all(input).unwrap();
+
+    let deadline = Instant::now() + EXIT_DEADLINE;
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("murmur --plain did not exit");
+        }
+        std::thread::sleep(POLL);
+    }
+    child.wait_with_output().unwrap()
+}
+
 /// An agent socket that records every method it is asked for and answers
 /// nothing useful: the test passes only if nothing is asked at all.
 fn spawn_recorder(sock: PathBuf) -> Arc<Mutex<Vec<String>>> {
@@ -123,30 +151,13 @@ fn piped_slash_commands_and_quit_never_reach_the_agent() {
     write_running_lock(&mur_home, &sock);
     let seen = spawn_recorder(sock);
 
-    let mut child = mur(&mur_home, tmp.path(), bin_dir.path())
-        .args(["agent", "cli", AGENT, "--plain"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn murmur --plain");
     // The line after `/quit` must never be read, let alone sent.
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(b"/channels\n/quit\nhello after quit\n")
-        .unwrap();
-
-    let deadline = Instant::now() + EXIT_DEADLINE;
-    while child.try_wait().unwrap().is_none() {
-        if Instant::now() > deadline {
-            let _ = child.kill();
-            panic!("murmur --plain did not exit after /quit");
-        }
-        std::thread::sleep(POLL);
-    }
-    let out = child.wait_with_output().unwrap();
+    let out = run_plain(
+        &mur_home,
+        tmp.path(),
+        bin_dir.path(),
+        b"/channels\n/quit\nhello after quit\n",
+    );
     let stderr = String::from_utf8_lossy(&out.stderr);
 
     assert!(out.status.success(), "stderr: {stderr}");
@@ -205,15 +216,21 @@ fn usage_of(model: &str) -> serde_json::Value {
 
 /// One scripted turn: the `usage` the finished task carries, and the
 /// `message/delta` chunks streamed before it (none = a non-streaming runtime,
-/// whose reply only arrives in the final task).
+/// whose reply only arrives in the final task). `error` makes the task come
+/// back failed with that cause.
 struct Turn {
     deltas: &'static [&'static str],
     usage: serde_json::Value,
+    error: Option<&'static str>,
 }
 
 impl Turn {
     fn plain(usage: serde_json::Value) -> Self {
-        Turn { deltas: &[], usage }
+        Turn {
+            deltas: &[],
+            usage,
+            error: None,
+        }
     }
 }
 
@@ -243,16 +260,20 @@ fn spawn_scripted(sock: PathBuf, turns: Vec<Turn>) {
                             break;
                         }
                     }
-                    serde_json::json!({
-                        "jsonrpc": "2.0",
-                        "id": req["id"],
-                        "result": {
+                    let result = match turns[turn - 1].error {
+                        Some(cause) => serde_json::json!({
+                            "id": format!("task-{turn}"),
+                            "state": "failed",
+                            "error": { "message": cause },
+                        }),
+                        None => serde_json::json!({
                             "id": format!("task-{turn}"),
                             "state": "completed",
                             "messages": [{ "role": "agent", "parts": [{ "text": format!("reply {turn}") }] }],
                             "usage": turns[turn - 1].usage,
-                        },
-                    })
+                        }),
+                    };
+                    serde_json::json!({ "jsonrpc": "2.0", "id": req["id"], "result": result })
                 } else {
                     serde_json::json!({
                         "jsonrpc": "2.0",
@@ -306,6 +327,7 @@ fn plain_announces_each_fallback_once_and_prices_the_answering_model() {
             Turn {
                 deltas: &["rep", "ly 2"],
                 usage: usage_of("sub-model"),
+                error: None,
             },
             Turn::plain(usage_of("sub-model")),
             Turn::plain(usage_of("mystery-model")),
@@ -323,30 +345,12 @@ fn plain_announces_each_fallback_once_and_prices_the_answering_model() {
         ],
     );
 
-    let mut child = mur(&mur_home, tmp.path(), bin_dir.path())
-        .args(["agent", "cli", AGENT, "--plain"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn murmur --plain");
-    // Dropping stdin after the write is the EOF that ends the session.
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(b"one\ntwo\nthree\nfour\nfive\nsix\nseven\n")
-        .unwrap();
-
-    let deadline = Instant::now() + EXIT_DEADLINE;
-    while child.try_wait().unwrap().is_none() {
-        if Instant::now() > deadline {
-            let _ = child.kill();
-            panic!("murmur --plain did not exit at end of input");
-        }
-        std::thread::sleep(POLL);
-    }
-    let out = child.wait_with_output().unwrap();
+    let out = run_plain(
+        &mur_home,
+        tmp.path(),
+        bin_dir.path(),
+        b"one\ntwo\nthree\nfour\nfive\nsix\nseven\n",
+    );
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "stderr: {stderr}");
@@ -406,4 +410,111 @@ fn plain_announces_each_fallback_once_and_prices_the_answering_model() {
     // The streamed turn's reply came from its deltas alone, not again from
     // the final task.
     assert_eq!(stdout.matches("reply 2").count(), 1, "{stdout}");
+}
+
+/// #3089: a dial that fails must fail the command, with the error on stderr
+/// so a script capturing stdout never mistakes it for the reply.
+#[test]
+fn piped_message_that_cannot_be_delivered_exits_nonzero() {
+    let tmp = TempDir::new().unwrap();
+    let mur_home = tmp.path().join(".mur");
+    let bin_dir = TempDir::new().unwrap();
+    mur_create(&mur_home, tmp.path(), bin_dir.path());
+    // Live pid, but nothing listens on the socket.
+    write_running_lock(&mur_home, &tmp.path().join("nobody.sock"));
+
+    let out = run_plain(&mur_home, tmp.path(), bin_dir.path(), b"one\ntwo\n");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(out.stdout.is_empty(), "stdout: {stdout}");
+    assert!(stderr.contains("nobody.sock"), "stderr: {stderr}");
+    assert!(stderr.contains("2 of 2 messages"), "stderr: {stderr}");
+}
+
+/// #3089: a task that comes back failed counts too, and one failure does not
+/// stop the lines after it from being sent.
+#[test]
+fn piped_failed_task_exits_nonzero_after_sending_the_rest() {
+    let tmp = TempDir::new().unwrap();
+    let mur_home = tmp.path().join(".mur");
+    let bin_dir = TempDir::new().unwrap();
+    mur_create(&mur_home, tmp.path(), bin_dir.path());
+    let sock = tmp.path().join("agent.sock");
+    write_running_lock(&mur_home, &sock);
+    spawn_scripted(
+        sock,
+        vec![
+            Turn {
+                deltas: &["partial"],
+                usage: serde_json::Value::Null,
+                error: Some("model exploded"),
+            },
+            Turn::plain(usage_of("some-model")),
+        ],
+    );
+
+    let out = run_plain(&mur_home, tmp.path(), bin_dir.path(), b"one\ntwo\n");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(stderr.contains("model exploded"), "stderr: {stderr}");
+    assert!(stderr.contains("1 of 2 messages"), "stderr: {stderr}");
+    assert!(!stdout.contains("model exploded"), "stdout: {stdout}");
+    // The cut-off reply keeps its own line; the next one starts clean.
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(&lines[..2], ["partial", "reply 2"], "stdout: {stdout}");
+}
+
+/// #3089: a message held back because the permanent instructions are over
+/// budget was never delivered either.
+#[test]
+fn piped_message_blocked_by_the_instruction_budget_exits_nonzero() {
+    let tmp = TempDir::new().unwrap();
+    let mur_home = tmp.path().join(".mur");
+    let bin_dir = TempDir::new().unwrap();
+    mur_create(&mur_home, tmp.path(), bin_dir.path());
+    let sock = tmp.path().join("agent.sock");
+    write_running_lock(&mur_home, &sock);
+    let seen = spawn_recorder(sock);
+    // One distinct word per budgeted token is over it under any tokenizer.
+    let body: String = (0..REQUIRED_BUDGET_TOKENS)
+        .map(|i| format!("word{i} "))
+        .collect();
+    let mut note = note_manifest(&NoteSpec {
+        name: "too-long",
+        description: "over budget",
+        body: &body,
+        kind: NoteKind::Rule,
+        publisher: "human:local",
+    });
+    set_injection_policy(&mut note, InjectionPolicy::Required);
+    write_to_dir(&agent_skill_dir(&mur_home, AGENT).join("too-long"), &note).unwrap();
+
+    let out = run_plain(&mur_home, tmp.path(), bin_dir.path(), b"one\n");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(out.stdout.is_empty(), "stdout: {stdout}");
+    assert!(stderr.contains("1 of 1 messages"), "stderr: {stderr}");
+    let seen = seen.lock().unwrap();
+    assert!(
+        seen.iter().all(|m| !m.starts_with("message/")),
+        "got {seen:?}"
+    );
 }
