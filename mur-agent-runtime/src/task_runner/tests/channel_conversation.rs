@@ -1155,8 +1155,18 @@ mod turns {
         .await
         .expect("the first turn reached the model");
 
+        let cc = runner.channel_conversations.as_ref().expect("served");
+        let one_waits = || async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while cc.locks.waiting(&fx.ch) == 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+        };
+
         let (id, queued) = start("two");
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        one_waits().await.expect("the second turn queues");
         runner
             .cancel(&id)
             .await
@@ -1171,9 +1181,12 @@ mod turns {
             Some(mur_common::a2a::TaskState::Cancelled)
         );
 
+        assert_eq!(cc.locks.waiting(&fx.ch), 0, "its place is free again");
+
         let (_, next) = start("three");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(!next.is_finished(), "the freed place is taken, not refused");
+        one_waits()
+            .await
+            .expect("the freed place is taken, not refused");
 
         gate.add_permits(16);
         reply_of(holder.await.expect("join"));
