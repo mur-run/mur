@@ -96,6 +96,7 @@ async fn a_backgrounded_turn_writes_its_reply_to_the_channel() {
         BackgroundEnd::from_payload(&ev.payload),
         Some(BackgroundEnd::Done)
     );
+    assert_eq!(mur_common::channel::reply_to_seq(&ev.payload), Some(fx.seq));
     assert!(ev.sig.is_some(), "signed as the agent");
 }
 
@@ -136,6 +137,10 @@ async fn a_backgrounded_turn_that_fails_says_so_in_the_channel() {
     );
     let text = lines[0].payload["text"].as_str().unwrap();
     assert!(text.starts_with("turn ended:"), "{text}");
+    assert_eq!(
+        mur_common::channel::reply_to_seq(&lines[0].payload),
+        Some(fx.seq)
+    );
 }
 
 #[test]
@@ -264,6 +269,7 @@ fn a_refused_channel_write_spools_the_reply_and_a_replay_saves_it() {
         channel_id: &fx.channel,
         end: BackgroundEnd::Done,
         text: "all done",
+        reply_to_seq: fx.seq,
     });
     let spooled = list(fx.tmp.path(), AGENT);
     assert_eq!(spooled.len(), 1);
@@ -289,6 +295,10 @@ fn a_refused_channel_write_spools_the_reply_and_a_replay_saves_it() {
     let lines = agent_lines(&fx);
     assert_eq!(lines.len(), 1);
     assert_eq!(lines[0].payload["text"], "all done");
+    assert_eq!(
+        mur_common::channel::reply_to_seq(&lines[0].payload),
+        Some(fx.seq)
+    );
     assert_eq!(
         lines[0].idempotency_key.as_deref(),
         Some(mur_common::channel::background_reply_idempotency_key("t9").as_str())
@@ -422,6 +432,7 @@ async fn a_queued_backgrounded_turn_cancelled_says_so_once() {
     assert_eq!(lines.len(), 1, "{lines:?}");
     let ev = &lines[0];
     assert_eq!(ev.payload["task_id"], "t-queued");
+    assert_eq!(mur_common::channel::reply_to_seq(&ev.payload), Some(fx.seq));
     assert_eq!(
         BackgroundEnd::from_payload(&ev.payload),
         Some(BackgroundEnd::Stopped)

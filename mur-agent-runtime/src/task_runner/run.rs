@@ -745,6 +745,7 @@ impl TaskRunner {
             return;
         };
         let (task_id, channel_id, text) = (id.to_string(), ch.channel_id.clone(), text.to_string());
+        let reply_to_seq = ch.channel_seq;
         // Awaited, so the reply is in the channel before the turn's outcome
         // is: a client that reads the channel on `completed` finds it.
         let write = tokio::task::spawn_blocking(move || {
@@ -753,6 +754,7 @@ impl TaskRunner {
                 channel_id: &channel_id,
                 end,
                 text: &text,
+                reply_to_seq,
             });
         });
         if let Err(e) = write.await {
