@@ -101,20 +101,31 @@ fn open_master() -> io::Result<OwnedFd> {
 /// them counted.
 #[cfg(target_os = "linux")]
 pub(crate) fn released_numbers(numbers: &[u32], max_opens: usize) -> Vec<u32> {
+    released_numbers_from(numbers, max_opens, || {
+        let master = open_master().ok()?;
+        let mut n: libc::c_uint = 0;
+        // SAFETY: TIOCGPTN writes one unsigned int.
+        let rc = unsafe { libc::ioctl(master.as_raw_fd(), libc::TIOCGPTN, &mut n) };
+        (rc == 0).then_some((master, n))
+    })
+}
+
+/// [`released_numbers`] over any source of numbered masters.
+#[cfg(target_os = "linux")]
+pub(crate) fn released_numbers_from<M>(
+    numbers: &[u32],
+    max_opens: usize,
+    mut open: impl FnMut() -> Option<(M, u32)>,
+) -> Vec<u32> {
     let mut released = Vec::new();
     let Some(&highest) = numbers.iter().max() else {
         return released;
     };
     let mut held = Vec::new();
     for _ in 0..max_opens {
-        let Ok(master) = open_master() else {
+        let Some((master, n)) = open() else {
             break;
         };
-        let mut n: libc::c_uint = 0;
-        // SAFETY: TIOCGPTN writes one unsigned int.
-        if unsafe { libc::ioctl(master.as_raw_fd(), libc::TIOCGPTN, &mut n) } != 0 {
-            break;
-        }
         if numbers.contains(&n) {
             released.push(n);
         }

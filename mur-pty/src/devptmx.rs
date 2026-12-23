@@ -14,11 +14,17 @@ use crate::pty::{self, PtyPair};
 const RELEASE_ATTEMPTS: u32 = 5;
 const RELEASE_RETRY: Duration = Duration::from_millis(10);
 
-/// After a check that released nothing, wait this long before checking the
-/// same pairs again. The client decides how often it asks, so without this it
-/// could keep the broker checking non-stop. This spaces out checks only; each
-/// request is still answered.
+/// Least time between two checks that may open many masters, and between two
+/// checks of the same pairs. The client decides how often it asks, so without
+/// this it could keep the broker checking non-stop. This spaces out checks
+/// only; each request is still answered.
 const RECHECK_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Most masters a check of *changed* pairs may hold when it comes sooner than
+/// [`RECHECK_INTERVAL`]. New PTYs get the lowest free number, so this is
+/// enough for a client that closes a terminal and opens another at once,
+/// while one that does so in a loop cannot make each round expensive.
+const QUICK_CHECK_OPENS: usize = 8;
 
 /// Most masters the first check of a set of pairs may hold at once. PTYs are
 /// shared with the whole host, so a check must not come close to using them up.
@@ -51,6 +57,9 @@ const FREE_SHARE: usize = 4;
 /// which a sealed broker can read only through files it already holds.
 #[derive(Debug)]
 pub struct DevPtmx {
+    /// When the last check that could open many masters ended, whatever it
+    /// found.
+    last_full: Option<Instant>,
     fruitless: Option<Fruitless>,
     counters: Option<HostCounters>,
 }
@@ -58,6 +67,7 @@ pub struct DevPtmx {
 impl Default for DevPtmx {
     fn default() -> Self {
         Self {
+            last_full: None,
             fruitless: None,
             counters: HostCounters::open().ok(),
         }
@@ -106,7 +116,6 @@ fn within_host(planned: usize, free: Option<usize>) -> usize {
 #[derive(Debug, Clone, PartialEq)]
 struct Fruitless {
     pairs: Vec<u32>,
-    finished: Instant,
     max_opens: usize,
 }
 
@@ -120,12 +129,49 @@ impl DevPtmx {
     /// masters. `None` means not yet. A slave closing is invisible here, so
     /// unchanged pairs must still be rechecked, only less often.
     fn plan(&self, doubtful: &[u32], now: Instant) -> Option<(u32, usize)> {
+        let full_is_due = self
+            .last_full
+            .is_none_or(|at| now.saturating_duration_since(at) >= RECHECK_INTERVAL);
         match &self.fruitless {
-            Some(last) if last.pairs == doubtful => (now.saturating_duration_since(last.finished)
-                >= RECHECK_INTERVAL)
-                .then(|| (1, (last.max_opens * 2).min(MAX_CHECK_OPENS))),
-            _ => Some((RELEASE_ATTEMPTS, FIRST_CHECK_OPENS)),
+            Some(last) if last.pairs == doubtful => full_is_due.then(|| {
+                let further = (last.max_opens * 2).clamp(FIRST_CHECK_OPENS, MAX_CHECK_OPENS);
+                (1, further)
+            }),
+            _ if full_is_due => Some((RELEASE_ATTEMPTS, FIRST_CHECK_OPENS)),
+            _ => Some((RELEASE_ATTEMPTS, QUICK_CHECK_OPENS)),
         }
+    }
+
+    /// The released ones among `doubtful`, if it is time to look. `probe`
+    /// takes the pairs and how many masters it may hold.
+    fn check(
+        &mut self,
+        doubtful: Vec<u32>,
+        mut probe: impl FnMut(&[u32], usize) -> Vec<u32>,
+    ) -> Vec<u32> {
+        let Some((attempts, max_opens)) = self.plan(&doubtful, Instant::now()) else {
+            return Vec::new();
+        };
+        let mut released = Vec::new();
+        for attempt in 0..attempts {
+            if attempt > 0 {
+                std::thread::sleep(RELEASE_RETRY);
+            }
+            // Asked every time: other programs open PTYs in between.
+            let opens = within_host(max_opens, self.host_free());
+            released = probe(&doubtful, opens);
+            if !released.is_empty() {
+                break;
+            }
+        }
+        if max_opens > QUICK_CHECK_OPENS {
+            self.last_full = Some(Instant::now());
+        }
+        self.fruitless = released.is_empty().then_some(Fruitless {
+            pairs: doubtful,
+            max_opens,
+        });
+        released
     }
 }
 
@@ -143,27 +189,8 @@ impl Allocator for DevPtmx {
         if doubtful.is_empty() {
             return;
         }
-        let Some((attempts, max_opens)) = self.plan(&doubtful, Instant::now()) else {
-            return;
-        };
-        for attempt in 0..attempts {
-            if attempt > 0 {
-                std::thread::sleep(RELEASE_RETRY);
-            }
-            // Asked every time: other programs open PTYs in between.
-            let opens = within_host(max_opens, self.host_free());
-            let released = pty::released_numbers(&doubtful, opens);
-            if !released.is_empty() {
-                handed_out.retain(|pts| pts_number(pts).is_none_or(|n| !released.contains(&n)));
-                self.fruitless = None;
-                return;
-            }
-        }
-        self.fruitless = Some(Fruitless {
-            pairs: doubtful,
-            finished: Instant::now(),
-            max_opens,
-        });
+        let released = self.check(doubtful, pty::released_numbers);
+        handed_out.retain(|pts| pts_number(pts).is_none_or(|n| !released.contains(&n)));
     }
 }
 
@@ -174,9 +201,6 @@ fn pts_number(pts: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// `NR_UNIX98_PTY_MAX`: no PTY number reaches this, whatever `pty.max` is.
-    const KERNEL_MAX_PTYS: u32 = 1 << 20;
 
     #[test]
     fn a_check_leaves_most_free_ptys_to_the_host() {
@@ -200,29 +224,79 @@ mod tests {
         assert!(counters.free().is_some());
     }
 
-    #[test]
-    fn unchanged_pairs_are_rechecked_later_and_further() {
-        let at = Instant::now();
-        let after = |max_opens| DevPtmx {
+    fn after(last_full: Instant, pairs: &[u32], max_opens: usize) -> DevPtmx {
+        DevPtmx {
+            last_full: Some(last_full),
             fruitless: Some(Fruitless {
-                pairs: vec![3, 4],
-                finished: at,
+                pairs: pairs.to_vec(),
                 max_opens,
             }),
             counters: None,
-        };
-        let first = Some((RELEASE_ATTEMPTS, FIRST_CHECK_OPENS));
-        let alloc = after(FIRST_CHECK_OPENS);
+        }
+    }
+
+    #[test]
+    fn unchanged_pairs_are_rechecked_later_and_further() {
+        let at = Instant::now();
+        let due = at + RECHECK_INTERVAL;
+        let alloc = after(at, &[3, 4], FIRST_CHECK_OPENS);
         assert_eq!(alloc.plan(&[3, 4], at), None);
         assert_eq!(alloc.plan(&[3, 4], at + RECHECK_INTERVAL / 2), None);
-        let due = at + RECHECK_INTERVAL;
         assert_eq!(alloc.plan(&[3, 4], due), Some((1, FIRST_CHECK_OPENS * 2)));
         assert_eq!(
-            after(MAX_CHECK_OPENS).plan(&[3, 4], due),
+            after(at, &[3, 4], MAX_CHECK_OPENS).plan(&[3, 4], due),
             Some((1, MAX_CHECK_OPENS))
         );
-        assert_eq!(alloc.plan(&[3, 4, 5], at), first);
-        assert_eq!(DevPtmx::default().plan(&[3], at), first);
+        assert_eq!(
+            after(at, &[3, 4], QUICK_CHECK_OPENS).plan(&[3, 4], due),
+            Some((1, FIRST_CHECK_OPENS))
+        );
+    }
+
+    #[test]
+    fn changed_pairs_are_checked_at_once_but_not_far() {
+        let at = Instant::now();
+        let alloc = after(at, &[3, 4], MAX_CHECK_OPENS);
+        let full = Some((RELEASE_ATTEMPTS, FIRST_CHECK_OPENS));
+        let quick = Some((RELEASE_ATTEMPTS, QUICK_CHECK_OPENS));
+        assert_eq!(alloc.plan(&[3, 4, 5], at), quick);
+        assert_eq!(alloc.plan(&[3, 4, 5], at + RECHECK_INTERVAL), full);
+        assert_eq!(DevPtmx::default().plan(&[3], at), full);
+    }
+
+    /// A client at the limit that keeps closing and replacing one pair, with
+    /// or without a refused request in between, must not get a check that
+    /// opens many masters each time.
+    #[test]
+    fn releasing_a_pair_does_not_allow_another_full_check() {
+        for refused_in_between in [false, true] {
+            // Without counters a full check always asks for more than a quick
+            // one, however few PTYs this host has left.
+            let mut alloc = DevPtmx {
+                last_full: None,
+                fruitless: None,
+                counters: None,
+            };
+            let mut full_checks = 0;
+            let started = Instant::now();
+            for _ in 0..20 {
+                let mut probe = |pairs: &[u32], max_opens: usize| -> Vec<u32> {
+                    full_checks += u32::from(max_opens > QUICK_CHECK_OPENS);
+                    pairs.iter().copied().filter(|n| *n == 1).collect()
+                };
+                if refused_in_between {
+                    assert!(alloc.check(vec![70, 71], &mut probe).is_empty());
+                }
+                assert_eq!(alloc.check(vec![70, 71, 1], &mut probe), [1]);
+            }
+            let intervals = started.elapsed().as_millis() / RECHECK_INTERVAL.as_millis();
+            // A due check may repeat itself; the next is an interval away.
+            let allowed = u128::from(RELEASE_ATTEMPTS) * (1 + intervals);
+            assert!(
+                u128::from(full_checks) <= allowed,
+                "{full_checks} full checks in {intervals} intervals"
+            );
+        }
     }
 
     /// A client holding slaves with their masters closed is refused every
@@ -234,14 +308,11 @@ mod tests {
         drop(master);
         let mut handed_out = vec![pts];
         alloc.forget_closed(&mut handed_out);
-        let first = alloc.fruitless.clone().expect("a held slave was released");
-        while first.finished.elapsed() < RECHECK_INTERVAL / 2 {
+        let first = alloc.last_full.expect("no check was made");
+        while first.elapsed() < RECHECK_INTERVAL / 2 {
             alloc.forget_closed(&mut handed_out);
             // A stalled machine may legitimately pass the interval.
-            assert!(
-                alloc.fruitless.as_ref() == Some(&first)
-                    || first.finished.elapsed() >= RECHECK_INTERVAL
-            );
+            assert!(alloc.last_full == Some(first) || first.elapsed() >= RECHECK_INTERVAL);
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(handed_out.len(), 1, "forgot a pair whose slave is held");
@@ -250,22 +321,35 @@ mod tests {
 
     #[test]
     fn a_check_opens_no_more_than_its_cap() {
-        // Every number a small host hands out is asked about, so each open
-        // reports one: the count is the number of opens.
-        let all: Vec<u32> = (0..KERNEL_MAX_PTYS).collect();
-        assert_eq!(pty::released_numbers(&all, 0).len(), 0);
-        assert_eq!(pty::released_numbers(&all, 3).len(), 3);
+        for cap in [0u32, 3] {
+            let mut opened = 0;
+            let released = pty::released_numbers_from(&[0, 90], cap as usize, || {
+                opened += 1;
+                Some(((), opened - 1))
+            });
+            assert_eq!(opened, cap);
+            assert_eq!(released.len(), usize::from(cap > 0));
+        }
+    }
+
+    #[test]
+    fn a_failed_open_keeps_what_was_found_and_reports_nothing_else() {
+        let mut free = [((), 1), ((), 2)].into_iter();
+        let released = pty::released_numbers_from(&[1, 90], FIRST_CHECK_OPENS, || free.next());
+        assert_eq!(released, [1]);
     }
 
     /// The host was busy when the pair was opened and has calmed down since:
     /// more free numbers lie below it than the first check may open.
     #[test]
     fn a_closed_pair_far_above_the_free_numbers_is_still_forgotten() {
+        // Masters only: enough to hold the numbers, with half the fds.
         let busy: Vec<_> = (0..FIRST_CHECK_OPENS + 32)
             .map(|_| pty::open_ptmx(24, 80).unwrap())
+            .map(|p| (p.master, p.pts))
             .collect();
-        let highest = busy.iter().max_by_key(|p| pts_number(&p.pts)).unwrap();
-        let mut handed_out = vec![highest.pts.clone()];
+        let highest = busy.iter().max_by_key(|(_, pts)| pts_number(pts)).unwrap();
+        let mut handed_out = vec![highest.1.clone()];
         drop(busy);
         let mut alloc = DevPtmx::default();
         // Retried: rechecks are spaced out, and a parallel test may briefly
