@@ -48,6 +48,9 @@ pub enum StreamMsg {
     /// An out-of-band notice not tied to a turn (e.g. a failed HITL/cancel
     /// dial). Always shown regardless of the active turn.
     Note(String),
+    /// The runtime took this window's denial of a prompt other windows show
+    /// too; carries the transcript row. Turn-independent like `Note`.
+    Denied(String),
     /// The in-flight turn no longer exists on the runtime (it restarted and
     /// tasks live in memory only, or it stopped). The UI must drop the dead
     /// task binding; `resend` carries user text (a failed steer) to replay as
@@ -122,6 +125,12 @@ pub enum StreamMsg {
         timeout_ms: u64,
         reason: crate::a2a_dial::ParkReason,
     },
+    /// An approval shown here was answered in another window; `None` = it
+    /// stopped waiting and how is not known.
+    HitlElsewhere {
+        hitl_id: String,
+        allow: Option<bool>,
+    },
     /// The attached `/review` worker asks the UI something (P3b-§4.1).
     ReviewReq(crate::cmd::fleet::review::murmur::bridge::DriverReq),
     /// The attached `/review` worker ended; sent once, last (P3b-§7.2).
@@ -164,8 +173,10 @@ impl StreamMsg {
             | StreamMsg::StepTokens { task_id, .. }
             | StreamMsg::ApprovalExtended { task_id, .. } => Some(task_id),
             StreamMsg::Note(_)
+            | StreamMsg::Denied(_)
             | StreamMsg::EgressDenied(_)
             | StreamMsg::Expired { .. }
+            | StreamMsg::HitlElsewhere { .. }
             | StreamMsg::ShellOutput { .. }
             | StreamMsg::ShellDone { .. }
             | StreamMsg::ShellCardDone { .. }
@@ -416,6 +427,7 @@ pub fn spawn_stream(
                 },
                 |hitl| {
                     for req in HitlRequest::from_params(hitl) {
+                        super::hitl_elsewhere::watch(home.clone(), agent.clone(), &req, tx.clone());
                         let _ = tx.blocking_send(StreamMsg::Hitl {
                             task_id: tid.clone(),
                             req,

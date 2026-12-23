@@ -89,6 +89,7 @@ async fn rig_full(trust: crate::hitl::shim_ticket::ShimTrust, remember: bool) ->
             pending_approvals: approvals.clone(),
             authority: ApprovalAuthority::new(Some(TOKEN.into()), true),
             shim_trust: trust.clone(),
+            parking: Default::default(),
         }),
     );
     d.register(

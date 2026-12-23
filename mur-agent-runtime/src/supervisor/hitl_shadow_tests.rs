@@ -127,6 +127,7 @@ async fn hitl_shadow_allow_never_answers_the_pending_approval() {
         pending_approvals: approvals.clone(),
         authority: ApprovalAuthority::new(Some(TOKEN.into()), true),
         shim_trust: Default::default(),
+        parking: Default::default(),
     };
     respond
         .handle(

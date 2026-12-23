@@ -423,9 +423,154 @@ async fn a_withheld_cancel_is_reported_after_the_card_closed() {
         assert_eq!(note.role, Role::System);
         assert!(note.text.contains("nothing was signalled"), "{}", note.text);
         assert!(note.text.contains("may still be running"), "{}", note.text);
-        assert_eq!(note.text.contains("sleep 60"), !card_only);
+        assert!(note.text.contains("`sleep 60`"), "{}", note.text);
+        assert!(!note.text.contains("another conversation"), "{}", note.text);
         assert!(!app.streaming, "no turn was started");
         app.append_shell_output("two");
         assert_eq!(app.finish_shell(&shell::ShellEnd::Exited(0)), "one two");
+    }
+}
+
+/// #3081: `/clear` or a channel switch can come between the stop and its
+/// report. The notice still shows, names the command, and says where it ran.
+/// Back in the command's own conversation, it does not. The move may also be
+/// what stops the command, so it must stop before it changes conversation.
+#[tokio::test]
+async fn a_withheld_cancel_names_its_conversation_after_a_move() {
+    use shell::ShellEnd::{CancelWithheld, ReapedElsewhere};
+    for (card_only, end) in [
+        (false, CancelWithheld),
+        (true, CancelWithheld),
+        (false, ReapedElsewhere),
+        (true, ReapedElsewhere),
+    ] {
+        for (step, ctrl_c, away) in [
+            ("clear", true, true),
+            ("clear", false, true),
+            ("switch", true, true),
+            ("switch", false, true),
+            ("back", true, false),
+            ("back", false, false),
+        ] {
+            let (tx, _rx) = mpsc::channel(16);
+            let mut app = App::test_fixture();
+            app.begin_user_turn("target");
+            app.finish_agent_turn("ok".into(), None);
+            let target = app.channel.as_ref().expect("channel").id.clone();
+            app.start_new_session(Session::create(&app.home, &app.agent).unwrap());
+            app.begin_user_turn("source");
+            app.finish_agent_turn("ok".into(), None);
+            let source = app.channel.as_ref().expect("channel").clone();
+            let (c_tx, _c_rx) = tokio::sync::oneshot::channel();
+            let gen_id = app
+                .shell
+                .begin(shell::OwnedPid::unowned(0), c_tx)
+                .expect("slot");
+            app.begin_shell("sleep 60");
+            if ctrl_c {
+                handle_ctrl_c(&mut app, &tx);
+            }
+            if step == "clear" {
+                handle_slash(&mut app, SlashCmd::Clear, &tx).await;
+            } else {
+                let prepared = app.prepare_channel(&target).expect("prepare");
+                slash_cmds::channel_switch::switch_prepared(
+                    &mut app, &tx, prepared, &target, "target",
+                )
+                .await;
+            }
+            if step == "back" {
+                app.switch_channel(&source.id).expect("switch back");
+            }
+            let before = app.messages.len();
+
+            let case = format!("{step}, ctrl_c={ctrl_c}, card_only={card_only}, {end:?}");
+            let end = end.clone();
+            let done = if card_only {
+                StreamMsg::ShellCardDone { gen_id, end }
+            } else {
+                StreamMsg::ShellDone {
+                    gen_id,
+                    cmd: "sleep 60".into(),
+                    end,
+                }
+            };
+            handle_stream(&mut app, done, &tx);
+
+            assert_eq!(app.messages.len(), before + 1, "{case}");
+            let text = &app.messages.last().expect("note").text;
+            assert!(text.contains("`sleep 60`"), "{case}: {text}");
+            assert!(text.contains("may still be running"), "{case}: {text}");
+            assert_eq!(
+                text.contains("another conversation"),
+                away,
+                "{case}: {text}"
+            );
+            // Written as `/jobs` writes it.
+            let tag = format!(
+                "(#{})",
+                slash_cmds::handle_of(source.ordinal, &source.handle)
+            );
+            assert_eq!(text.contains(&tag), away, "{case}: {text}");
+            assert!(app.stopped_shells.is_empty(), "{case}: record kept");
+        }
+    }
+}
+
+/// #3081: a second stop frees the slot before the first command reports, so
+/// another can start and be stopped too. Each notice names its own command.
+#[tokio::test]
+async fn two_stopped_commands_keep_their_own_notices() {
+    let (tx, _rx) = mpsc::channel(16);
+    let mut app = App::test_fixture_unpersisted();
+    let mut gens = Vec::new();
+    for cmd in ["first", "second"] {
+        let (c_tx, _c_rx) = tokio::sync::oneshot::channel();
+        let pid = shell::OwnedPid::unowned(0);
+        let gen_id = app.shell.begin(pid, c_tx).expect("slot is free");
+        app.begin_shell_card(cmd);
+        handle_ctrl_c(&mut app, &tx);
+        handle_slash(&mut app, SlashCmd::Clear, &tx).await;
+        gens.push((gen_id, cmd));
+    }
+    for (gen_id, cmd) in gens {
+        let end = shell::ShellEnd::CancelWithheld;
+        handle_stream(&mut app, StreamMsg::ShellCardDone { gen_id, end }, &tx);
+        let text = &app.messages.last().expect("note").text;
+        assert!(text.contains(&format!("`{cmd}`")), "{text}");
+        assert!(text.contains("another conversation"), "{text}");
+    }
+    assert!(app.stopped_shells.is_empty());
+}
+
+/// #3081: an ordinary cancel reports late too. It says nothing, and its
+/// record goes with it.
+#[tokio::test]
+async fn an_ordinary_late_cancel_is_silent_and_frees_its_record() {
+    for card_only in [false, true] {
+        let (tx, _rx) = mpsc::channel(16);
+        let mut app = App::test_fixture_unpersisted();
+        let (c_tx, _c_rx) = tokio::sync::oneshot::channel();
+        let pid = shell::OwnedPid::unowned(0);
+        let gen_id = app.shell.begin(pid, c_tx).expect("slot");
+        app.begin_shell("sleep 60");
+        handle_ctrl_c(&mut app, &tx);
+        assert!(app.stopped_shells.contains_key(&gen_id));
+        let before = app.messages.len();
+
+        let end = shell::ShellEnd::Cancelled;
+        let done = if card_only {
+            StreamMsg::ShellCardDone { gen_id, end }
+        } else {
+            StreamMsg::ShellDone {
+                gen_id,
+                cmd: "sleep 60".into(),
+                end,
+            }
+        };
+        handle_stream(&mut app, done, &tx);
+
+        assert_eq!(app.messages.len(), before, "card_only={card_only}");
+        assert!(app.stopped_shells.is_empty(), "card_only={card_only}");
     }
 }

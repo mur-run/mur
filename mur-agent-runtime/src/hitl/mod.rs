@@ -46,6 +46,11 @@ pub struct HitlDecision {
     pub refusal_code: Option<&'static str>,
 }
 
+/// The word an `ApprovalAnswered` error carries for the earlier decision.
+pub fn verdict_word(allow: bool) -> &'static str {
+    if allow { "approved" } else { "denied" }
+}
+
 /// Shared map from hitl_id → oneshot sender for approval decisions.
 pub type HitlApprovals = std::sync::Arc<
     tokio::sync::Mutex<

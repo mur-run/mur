@@ -117,9 +117,9 @@ pub(super) fn commit_hitl_choice(app: &mut App, tx: &mpsc::Sender<StreamMsg>) {
                     // Saying so is the point: an operator who is told the
                     // grant did not take can pick `/auto` or keep answering,
                     // instead of pressing a row that does nothing forever.
-                    None => app.push_system(
-                        "approved this call — but it can't be remembered, so the next one still asks",
-                    ),
+                    None => {
+                        app.push_system("this call can't be remembered, so the next one still asks")
+                    }
                 }
             }
             decide_hitl(app, tx, true);
@@ -314,6 +314,11 @@ pub(super) fn decide_hitl_with_note(
         // Capture the user's last message before the spawn so an expired
         // approval (#8) can offer a one-key re-run of the stranded request.
         let retry = app.last_sent.clone();
+        // Another window may have settled a shared prompt already, so a denial
+        // of one is only shown once the runtime has taken it.
+        let shared = super::hitl_elsewhere::is_shared(&tool);
+        let denied = (!allow).then(|| denial_line(&req.tool_name, &req.tool_input, app.width));
+        let on_accepted = denied.clone().filter(|_| shared);
         let t = tx.clone();
         // A keypress is the only branch a human actually answered; `auto` covers
         // /auto, the read lane and session grants, which the audit trail must not
@@ -324,30 +329,50 @@ pub(super) fn decide_hitl_with_note(
             mur_common::hitl::surface::CLI_SURFACE
         };
         tokio::spawn(async move {
-            if let Err(e) = respond_hitl(h, a, id, allow, surface).await {
-                let msg = format!("{e:#}");
-                let out = match recover::classify_hitl_failure(&msg) {
-                    // "approval expired" (new runtimes) / "task not found"
-                    // (older runtimes) on this method both mean the same
-                    // thing: the gate timed out and auto-denied before the
-                    // decision landed. The turn itself is still alive.
-                    recover::HitlFailure::Expired => StreamMsg::Expired {
-                        tool: tool.clone(),
-                        retry: retry.clone(),
-                    },
-                    // The runtime is gone: the whole in-memory task died with
-                    // it, so the stale binding must be dropped too or every
-                    // subsequent input steers a dead task (#713).
-                    recover::HitlFailure::AgentGone if task_id.is_some() => StreamMsg::TurnLost {
-                        task_id: task_id.unwrap_or_default(),
-                        note: format!(
-                            "failed to deliver decision for `{tool}`: {msg} — \
+            let out = match respond_hitl(h, a, id, allow, surface).await {
+                Ok(()) => on_accepted.map(StreamMsg::Denied),
+                Err(e) => {
+                    let msg = format!("{e:#}");
+                    Some(match recover::classify_hitl_failure(&msg) {
+                        // Another window was faster; what it said stands.
+                        recover::HitlFailure::Answered(first) => {
+                            StreamMsg::Note(super::hitl_elsewhere::note(&tool, first))
+                        }
+                        // A shared prompt is never auto-denied, so "expired" from
+                        // a runtime that keeps no answers cannot mean a timeout.
+                        recover::HitlFailure::Expired
+                            if super::hitl_elsewhere::is_shared(&tool) =>
+                        {
+                            StreamMsg::Note(super::hitl_elsewhere::note(&tool, None))
+                        }
+                        // "approval expired" (new runtimes) / "task not found"
+                        // (older runtimes) on this method both mean the same
+                        // thing: the gate timed out and auto-denied before the
+                        // decision landed. The turn itself is still alive.
+                        recover::HitlFailure::Expired => StreamMsg::Expired {
+                            tool: tool.clone(),
+                            retry: retry.clone(),
+                        },
+                        // The runtime is gone: the whole in-memory task died with
+                        // it, so the stale binding must be dropped too or every
+                        // subsequent input steers a dead task (#713).
+                        recover::HitlFailure::AgentGone if task_id.is_some() => {
+                            StreamMsg::TurnLost {
+                                task_id: task_id.unwrap_or_default(),
+                                note: format!(
+                                    "failed to deliver decision for `{tool}`: {msg} — \
                                  your next message will start a fresh turn"
-                        ),
-                        resend: None,
-                    },
-                    _ => StreamMsg::Note(format!("failed to deliver decision for `{tool}`: {msg}")),
-                };
+                                ),
+                                resend: None,
+                            }
+                        }
+                        _ => StreamMsg::Note(format!(
+                            "failed to deliver decision for `{tool}`: {msg}"
+                        )),
+                    })
+                }
+            };
+            if let Some(out) = out {
                 let _ = t.send(out).await;
             }
         });
@@ -371,7 +396,11 @@ pub(super) fn decide_hitl_with_note(
             // A denial keeps its own row, because nothing else records it.
             // It names the COMMAND, not the tool category — a bare `denied
             // \`bash\`` could not tell two denials apart after the fact.
-            (false, _) => app.push_denied(denial_line(&req.tool_name, &req.tool_input, app.width)),
+            (false, _) => {
+                if let Some(line) = denied.filter(|_| !shared) {
+                    app.push_denied(line);
+                }
+            }
         }
     }
 }
