@@ -62,6 +62,7 @@ impl SyncClient {
     pub fn new(base_url: impl Into<String>, token: impl Into<String>) -> Result<Self> {
         let http = Client::builder()
             .gzip(true)
+            .redirect(mur_agent_runtime::sandbox::reqwest_guard::same_origin_redirect_policy())
             .build()
             .context("build reqwest client")?;
         Ok(Self {

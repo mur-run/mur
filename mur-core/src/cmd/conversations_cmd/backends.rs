@@ -209,7 +209,10 @@ async fn probe_and_print_anthropic(b: &BackendConfig) {
     let url = format!("{}/v1/models/{}", endpoint.trim_end_matches('/'), b.model);
     let probe = tokio::time::timeout(
         CLOUD_PROBE_TIMEOUT,
-        reqwest::Client::new()
+        reqwest::Client::builder()
+            .redirect(mur_agent_runtime::sandbox::reqwest_guard::same_origin_redirect_policy())
+            .build()
+            .expect("reqwest client build")
             .get(&url)
             .header("x-api-key", &key)
             .header("anthropic-version", "2023-06-01")

@@ -146,7 +146,7 @@ impl JoplinAdapter {
                 .ok()
                 .map(|dt| dt.timestamp_millis())
         });
-        let client = reqwest::Client::new();
+        let client = token_client()?;
         let mut docs: Vec<DocRef> = Vec::new();
         let mut max_ms: i64 = threshold_ms.unwrap_or(0);
         let mut page = 1;
@@ -233,7 +233,7 @@ impl JoplinAdapter {
             doc_id,
             token
         );
-        let client = reqwest::Client::new();
+        let client = token_client()?;
         let resp = client.get(&req_url).send().await?;
         if !resp.status().is_success() {
             bail!(
@@ -248,6 +248,14 @@ impl JoplinAdapter {
             .unwrap_or("")
             .to_string())
     }
+}
+
+/// The token is in the URL, so a followed redirect would hand it over as
+/// `Referer`.
+fn token_client() -> reqwest::Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .redirect(mur_agent_runtime::sandbox::reqwest_guard::same_origin_redirect_policy())
+        .build()
 }
 
 #[async_trait]

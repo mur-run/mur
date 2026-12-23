@@ -37,8 +37,10 @@ impl AnthropicBackend {
     }
 
     fn with_key(endpoint: &str, api_key: Option<String>, timeout: Duration) -> Self {
+        // A followed redirect would carry the API key with it.
         let http = reqwest::Client::builder()
             .timeout(timeout)
+            .redirect(mur_agent_runtime::sandbox::reqwest_guard::same_origin_redirect_policy())
             .build()
             .expect("reqwest client build");
         Self {

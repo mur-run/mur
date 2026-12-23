@@ -8,6 +8,6 @@
 mod client;
 mod policy;
 
-pub use client::GuardedHttpClient;
+pub use client::{GuardedHttpClient, may_follow, same_origin_redirect_policy};
 pub(crate) use policy::screened_socket_addrs;
 pub use policy::{HostGuard, check_request_url, host_allowed, host_matches_pattern};
