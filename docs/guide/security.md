@@ -385,9 +385,11 @@
   for a literal `yes` (or `--yes`) and needs a restart, and `mur agent perm
   deny-pty` takes it back. The agent still cannot open your terminals, for
   reading or writing, and a PTY never counts as a person: every MUR consent
-  prompt run inside one refuses. On macOS the grant is scoped by the kernel to
-  PTYs the agent allocated itself. On Linux the agent never gets a path to a
-  terminal device: a small confined helper, started before the sandbox is
+  prompt run inside one refuses. macOS also refuses reads of `/dev/tty` and
+  `/dev/console`, with or without the grant, so a program that insists on
+  opening `/dev/tty` fails even on the agent's own PTY. On macOS the grant is
+  scoped by the kernel to PTYs the agent allocated itself. On Linux the agent
+  never gets a path to a terminal device: a small confined helper, started before the sandbox is
   sealed, hands it terminals that are already open. Programs that open
   `/dev/ptmx` themselves, such as `script` and `tmux`, therefore still fail
   there; the agent uses `mur pty run -- <program>` instead, which works the same
