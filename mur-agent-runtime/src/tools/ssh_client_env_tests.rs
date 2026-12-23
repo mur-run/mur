@@ -4,7 +4,11 @@
 //! instead when `MUR_TEST_REQUIRE_SSH=1`, so a CI runner without ssh cannot
 //! pass these without running them.
 
-use super::ssh_client_env::{SSH_BIN, SshClientEnv, resolve_real_ssh};
+use super::bash_env::SshChild;
+use super::ssh_client_env::{
+    GIT_SSH_COMMAND_ENV, PINNED_SSH_FALLBACK, SSH_BIN, SshClientEnv, resolve_real_ssh,
+};
+use crate::protocol::mcp_client::StdioMcpClient;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -144,4 +148,69 @@ fn git_ssh_command_resolves_pinned_settings_via_sh() {
         let g = f.run(&format!("sh -c \"$GIT_SSH_COMMAND {extra}-G {HOST}\""));
         assert_pinned(&g, &f.home);
     }
+}
+
+/// The command the prompt gives for other shells must pass the remote command
+/// to ssh as one untouched word. `printf` stands in for ssh and shows each word.
+#[test]
+fn fallback_sends_the_remote_command_untouched() {
+    const REMOTE: &str = "echo $HOME; echo \"a  b\" | wc -c";
+    let script = PINNED_SSH_FALLBACK
+        .replace("<port>", "22")
+        .replace("<user>@<host>", "u@h")
+        .replace("<command>", REMOTE);
+    let mut ran = 0;
+    for shell in ["/bin/sh", "/bin/bash", "/bin/zsh"] {
+        if !Path::new(shell).is_file() {
+            continue;
+        }
+        let out = Command::new(shell)
+            .args(["-c", &script])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", "/local-home")
+            .env(GIT_SSH_COMMAND_ENV, "printf '[%s]\\n' -o 'K=\"/x y\"'")
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            format!("[-o]\n[K=\"/x y\"]\n[-p]\n[22]\n[u@h]\n[{REMOTE}]\n"),
+            "{shell}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        ran += 1;
+    }
+    assert!(ran > 0, "no shell to test with");
+}
+
+/// End to end: a server started by the real MCP spawn runs bash, and a bare
+/// `ssh` in that bash uses the pinned settings. `env` is the non-shell parent.
+#[tokio::test]
+async fn bash_under_a_spawned_mcp_server_gets_the_pinned_ssh() {
+    let Some(f) = fixture() else { return };
+    let seen = f.home.join("seen");
+    let script = format!(
+        "read -r _; {{ type -t ssh; ssh -G {HOST}; }} >{} 2>&1; \
+         echo '{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"tools\":[]}}}}'; read -r _",
+        q(&seen)
+    );
+    let entry = mur_common::agent::McpServerEntry {
+        name: "runs-bash".into(),
+        command: "/usr/bin/env".into(),
+        args: vec![f.bash.to_string_lossy().into_owned(), "-c".into(), script],
+        ..Default::default()
+    };
+    let ssh = SshChild {
+        sock: f.home.join("ssh-agent.sock"),
+        client: Some(f.env.clone()),
+    };
+    let client = StdioMcpClient::spawn(&entry, &Default::default(), None, Some(&ssh))
+        .await
+        .unwrap();
+    client.list_tools().await.unwrap();
+    client.shutdown().await;
+
+    let g = std::fs::read_to_string(&seen).unwrap();
+    assert_eq!(g.lines().next(), Some("function"), "{g}");
+    assert_pinned(&g, &f.home);
 }

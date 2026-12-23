@@ -22,6 +22,11 @@ pub const GIT_SSH_COMMAND_ENV: &str = "GIT_SSH_COMMAND";
 /// bash (≥ 4.3 and Apple's patched 3.2) imports `BASH_FUNC_<name>%%` as a
 /// function named `<name>`.
 pub const BASH_FUNC_SSH_ENV: &str = "BASH_FUNC_ssh%%";
+/// The pinned ssh for a shell that does not import [`BASH_FUNC_SSH_ENV`] (zsh,
+/// dash), as shown to the agent. The arguments stay outside the `sh -c` string:
+/// inside it, the local shell would expand and run parts of the remote command.
+pub const PINNED_SSH_FALLBACK: &str =
+    r#"sh -c "$GIT_SSH_COMMAND \"\$@\"" ssh -p <port> <user>@<host> '<command>'"#;
 /// The client binary name searched for in the exec dirs.
 pub const SSH_BIN: &str = "ssh";
 

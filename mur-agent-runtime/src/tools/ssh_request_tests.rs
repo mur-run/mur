@@ -176,7 +176,7 @@ fn prompt_section_says_how_to_use_the_pinned_known_hosts() {
     let kh = mur_common::agent::known_hosts_path(std::path::Path::new("/h/agents/a"));
     assert!(s.contains(&kh.display().to_string()), "{s}");
     assert!(s.contains("not in `~/.ssh/known_hosts`"), "{s}");
-    assert!(s.contains("sh -c \"$GIT_SSH_COMMAND "), "{s}");
+    assert!(s.contains(PINNED_SSH_FALLBACK), "{s}");
     assert!(s.contains("Never turn off host key checking"), "{s}");
 
     let s = prompt_section(&facts, None, None);

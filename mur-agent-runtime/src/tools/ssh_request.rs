@@ -17,7 +17,7 @@ use mur_common::agent::{ProcessesEntitlement, SshEntitlement};
 use mur_common::ssh_proxy_status::{self, SshProxyStatus};
 use mur_ssh_request::{RequestHost, SshRequest};
 
-use crate::tools::ssh_client_env::SshClientEnv;
+use crate::tools::ssh_client_env::{PINNED_SSH_FALLBACK, SshClientEnv};
 use crate::tools::{ToolDef, ToolError, ToolExecutor, ToolOutput};
 
 pub const SSH_REQUEST: &str = "ssh_request";
@@ -129,8 +129,8 @@ fn client_line(client: &SshClientEnv) -> String {
         "Host keys are pinned in `{}`, not in `~/.ssh/known_hosts`. Plain `ssh` uses that file in \
          the bash tool and in any tool that runs commands with bash. If another tool (for example \
          an MCP server using zsh) fails with `Host key verification failed`, run \
-         `sh -c \"$GIT_SSH_COMMAND -p <port> <user>@<host> <command>\"` there. Never turn off host \
-         key checking.",
+         `{PINNED_SSH_FALLBACK}` there, with the remote command in single quotes so that it runs \
+         on the host and not here. Never turn off host key checking.",
         client.known_hosts().display()
     )
 }
