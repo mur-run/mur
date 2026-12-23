@@ -150,7 +150,7 @@ async fn no_allowlist_offers_every_tool() {
 #[tokio::test]
 async fn cli_backend_refuses_a_confined_turn() {
     let runner = TaskRunner::with_cli_spawn(&mur_common::cli_backend::CLAUDE);
-    let TaskOutcome::Failed(task) = runner.run_sync(confined("consult")).await else {
+    let TaskOutcome::Refused(task) = runner.run_sync(confined("consult")).await else {
         panic!("a confined turn must not run on a CLI backend");
     };
     let err = task.error.expect("error");
@@ -168,7 +168,7 @@ async fn stub_backend_refuses_a_confined_turn() {
     let runner = TaskRunner::with_backend(RunnerBackend::StubEcho);
     assert!(matches!(
         runner.run_sync(confined("consult")).await,
-        TaskOutcome::Failed(_)
+        TaskOutcome::Refused(_)
     ));
     // Unconfined, the same backend still answers.
     assert!(matches!(

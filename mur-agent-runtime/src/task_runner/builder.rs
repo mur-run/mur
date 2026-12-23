@@ -122,7 +122,7 @@ impl TaskRunner {
     }
 
     /// Signal this runner to stop accepting new turns. Any turn that arrives
-    /// after `begin_drain()` returns a transient `TaskOutcome::Failed` so the
+    /// after `begin_drain()` returns a transient `TaskOutcome::Refused` so the
     /// caller can retry after the runtime restarts. In-flight turns are NOT
     /// aborted; they complete normally.
     pub fn begin_drain(&self) {

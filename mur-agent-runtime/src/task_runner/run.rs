@@ -35,7 +35,7 @@ impl TaskRunner {
         // Any other backend runs tools MUR never sees, so a confined turn is
         // refused there before anything is registered or spawned.
         if let Some(backend) = self.backend.confinement_refusal(&spec) {
-            return TaskOutcome::Failed(failed_task_before_start(
+            return TaskOutcome::Refused(failed_task_before_start(
                 spec.task_id,
                 spec.input,
                 BACKEND_CANNOT_CONFINE,
@@ -50,7 +50,7 @@ impl TaskRunner {
         // comes back up. We do NOT register the task in the registry, so
         // `await_idle` will not be blocked by this rejection.
         if self.draining.load(Ordering::SeqCst) {
-            return TaskOutcome::Failed(draining_task(spec.task_id, spec.input));
+            return TaskOutcome::Refused(draining_task(spec.task_id, spec.input));
         }
         // Record real inbound activity so idle triggers measure genuine
         // quiescence. Previously only `start_async` (a non-production path)
@@ -64,6 +64,7 @@ impl TaskRunner {
             .task_id
             .clone()
             .unwrap_or_else(|| format!("task-{}", Uuid::now_v7()));
+        self.record_input(&id, &spec.input);
         self.registry
             .begin(&id, spec.context_task_id.as_deref(), TaskState::Working);
 

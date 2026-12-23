@@ -434,6 +434,71 @@ async fn a_refused_request_reusing_a_held_task_id_ends_in_its_own_context_and_st
     );
 }
 
+/// A runner that finished one turn as `t-stream`, then began to drain: the
+/// next request under that id is refused before it is registered.
+async fn drained_after_a_turn() -> Arc<TaskRunner> {
+    let runner = Arc::new(TaskRunner::with_llm(Arc::new(Chunky)));
+    let (tx, _rx) = mpsc::channel(64);
+    SendStreamingMessageHandler::new(MessageSendHandler::new(runner.clone()))
+        .handle(Some(params()), &v1_ctx(Some(tx)))
+        .await
+        .expect("the earlier turn runs");
+    assert!(runner.get_usage("t-stream").is_some(), "earlier spend held");
+    runner.begin_drain();
+    runner
+}
+
+#[tokio::test]
+async fn a_drained_stream_reusing_a_held_task_id_ends_in_its_own_state() {
+    let runner = drained_after_a_turn().await;
+    let (tx, _rx) = mpsc::channel(64);
+    let last = SendStreamingMessageHandler::new(MessageSendHandler::new(runner))
+        .handle(Some(params()), &v1_ctx(Some(tx)))
+        .await
+        .expect("a terminal event, not an RPC error");
+    let status = &last["statusUpdate"];
+    assert_eq!(status["status"]["state"], "TASK_STATE_FAILED", "{last}");
+    assert!(
+        status.get("metadata").is_none(),
+        "no spend from the earlier turn: {last}"
+    );
+}
+
+#[tokio::test]
+async fn a_drained_send_reusing_a_held_task_id_returns_its_own_state() {
+    let runner = drained_after_a_turn().await;
+    let mut p = params();
+    p["context"] = json!({ "task_id": "ctx-new" });
+    let out = MessageSendHandler::new(runner)
+        .handle(Some(p), &v1_ctx(None))
+        .await
+        .expect("a failed task, not an RPC error");
+    let task = &out["task"];
+    assert_eq!(task["status"]["state"], "TASK_STATE_FAILED", "{out}");
+    assert_eq!(task["contextId"], "ctx-new", "{out}");
+    assert!(
+        task["metadata"].get("usage").is_none(),
+        "no spend from the earlier turn: {out}"
+    );
+}
+
+/// The refused request never became the task, so `GetTask` must keep
+/// answering with what the earlier turn said.
+#[tokio::test]
+async fn a_drained_request_leaves_the_held_tasks_contents_alone() {
+    let runner = drained_after_a_turn().await;
+    let before = runner.get_contents("t-stream").expect("earlier contents");
+    MessageSendHandler::new(runner.clone())
+        .handle(Some(params()), &v1_ctx(None))
+        .await
+        .expect("a failed task, not an RPC error");
+    let after = runner.get_contents("t-stream").expect("still held");
+    assert_eq!(
+        serde_json::to_value(&after).unwrap(),
+        serde_json::to_value(&before).unwrap()
+    );
+}
+
 /// Parks inside the model call until released, so a test can act mid-turn.
 struct Gated {
     entered: Arc<tokio::sync::Notify>,

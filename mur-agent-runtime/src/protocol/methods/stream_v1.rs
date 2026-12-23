@@ -20,12 +20,12 @@
 
 use crate::llm::StreamDelta;
 use crate::protocol::a2a_server::{HandlerError, MethodHandler, RequestContext};
-use crate::protocol::methods::message_send::{CANNOT_START, MessageSendHandler};
+use crate::protocol::methods::message_send::MessageSendHandler;
 use crate::protocol::v1_task::v1_state_name;
+use crate::task_runner::TaskOutcome;
 use async_trait::async_trait;
 use chrono::{SecondsFormat, Utc};
 use mur_common::WireVersion;
-use mur_common::a2a::Task;
 use serde_json::{Value, json};
 
 /// The v1 method name.
@@ -186,12 +186,12 @@ impl SendStreamingMessageHandler {
     /// stream's — a refused request can reuse an id the registry still holds,
     /// and a long turn's record can be evicted and recreated under its own id.
     ///
-    /// For the same reason a task the preflight refused ends in its own
-    /// state and usage: the runner's record and spend under that id belong
-    /// to an earlier turn. Only a turn that ran reads them.
-    fn terminal(&self, task: &Task, context_id: &str) -> Value {
+    /// For the same reason a turn refused before it was registered ends in
+    /// its own state and usage: the runner's record and spend under that id
+    /// belong to an earlier turn. Only a registered turn reads them.
+    fn terminal(&self, outcome: &TaskOutcome, context_id: &str) -> Value {
         let runner = self.inner.runner();
-        let ran = !refused_before_start(task);
+        let (task, ran) = (outcome.task(), outcome.was_registered());
         let state = match runner.get_record(&task.id).filter(|_| ran) {
             Some(r) => v1_state_name(&r.state),
             None => v1_state_name(&task.state),
@@ -210,12 +210,6 @@ impl SendStreamingMessageHandler {
         }
         json!({ "statusUpdate": update })
     }
-}
-
-/// Whether the dispatch preflight refused `task` before it started — it
-/// then never entered the registry, so any record under its id is another's.
-fn refused_before_start(task: &Task) -> bool {
-    task.error.as_ref().is_some_and(|e| e.code == CANNOT_START)
 }
 
 #[async_trait]
@@ -247,9 +241,9 @@ impl MethodHandler for SendStreamingMessageHandler {
             .pointer("/context/task_id")
             .and_then(Value::as_str)
             .map(str::to_string);
-        let task = self.inner.run_turn(p, ctx, Some(request_id)).await?;
-        let context_id = context_id.unwrap_or_else(|| task.id.clone());
-        Ok(self.terminal(&task, &context_id))
+        let outcome = self.inner.run_turn(p, ctx, Some(request_id)).await?;
+        let context_id = context_id.unwrap_or_else(|| outcome.task().id.clone());
+        Ok(self.terminal(&outcome, &context_id))
     }
 }
 

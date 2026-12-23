@@ -36,7 +36,7 @@ impl TaskRunner {
             let task = draining_task(None, spec.input);
             let id = task.id.clone();
             let (tx_done, rx_done) = oneshot::channel::<TaskOutcome>();
-            let _ = tx_done.send(TaskOutcome::Failed(task));
+            let _ = tx_done.send(TaskOutcome::Refused(task));
             return AsyncTaskHandle { id, done: rx_done };
         }
         self.last_activity_at

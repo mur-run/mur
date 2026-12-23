@@ -266,7 +266,7 @@ async fn cli_backend_refuses_a_scoped_turn() {
         channel: None,
         ..loop_spec("consult")
     };
-    let TaskOutcome::Failed(task) = runner.run_sync(spec).await else {
+    let TaskOutcome::Refused(task) = runner.run_sync(spec).await else {
         panic!("a scoped turn must not run on a CLI backend");
     };
     assert_eq!(task.error.expect("error").code, "backend_cannot_confine");

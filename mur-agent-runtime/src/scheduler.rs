@@ -453,7 +453,7 @@ async fn run_entry(
 
         match &outcome {
             // M2: surface LLM failures in supervisor logs
-            TaskOutcome::Failed(t) => warn!(
+            TaskOutcome::Failed(t) | TaskOutcome::Refused(t) => warn!(
                 cron = %entry.cron,
                 task_id = %t.id,
                 "cron-triggered task failed"
