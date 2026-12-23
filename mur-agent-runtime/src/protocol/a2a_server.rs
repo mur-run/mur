@@ -135,6 +135,11 @@ pub enum HandlerError {
     CommunicationDenied(String),
     #[error("approval expired: {0}")]
     ApprovalExpired(String),
+    /// Someone else answered first; carries what they said
+    /// ([`crate::hitl::verdict_word`]). Not `ApprovalExpired`: the call was
+    /// decided, not dropped, so there is nothing to re-run.
+    #[error("approval already answered: {0}")]
+    ApprovalAnswered(&'static str),
     /// An `allow` that could not be shown to come from a human surface. Its
     /// own code so a sender can tell "you may not approve this" apart from
     /// "this approval window closed".
@@ -206,6 +211,7 @@ impl HandlerError {
             (Self::CommunicationDenied(_), _) => -32011,
             (Self::ApprovalExpired(_), _) => -32012,
             (Self::ApprovalRefused(_), _) => -32013,
+            (Self::ApprovalAnswered(_), _) => -32014,
             (Self::UnknownConversation(_), _) => -32020,
             (Self::ChannelTooNew(_), _) => -32021,
             (Self::ChannelNotConversation(_), _) => -32022,
@@ -232,6 +238,7 @@ impl HandlerError {
             Self::CommunicationDenied(_) => ("COMMUNICATION_DENIED", MUR_ERROR_DOMAIN),
             Self::ApprovalExpired(_) => ("APPROVAL_EXPIRED", MUR_ERROR_DOMAIN),
             Self::ApprovalRefused(_) => ("APPROVAL_REFUSED", MUR_ERROR_DOMAIN),
+            Self::ApprovalAnswered(_) => ("APPROVAL_ANSWERED", MUR_ERROR_DOMAIN),
             Self::UnknownConversation(_) => ("UNKNOWN_CONVERSATION", MUR_ERROR_DOMAIN),
             Self::ChannelTooNew(_) => ("CHANNEL_TOO_NEW", MUR_ERROR_DOMAIN),
             Self::ChannelNotConversation(_) => ("CHANNEL_NOT_CONVERSATION", MUR_ERROR_DOMAIN),

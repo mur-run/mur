@@ -22,6 +22,7 @@ async fn hitl_respond_resolves_pending() {
         pending_approvals: pending.clone(),
         authority: test_authority(),
         shim_trust: Default::default(),
+        parking: Default::default(),
     };
     let result = handler
         .handle(
@@ -47,6 +48,7 @@ async fn hitl_respond_after_timeout_reports_approval_expired() {
         pending_approvals: pending.clone(),
         authority: test_authority(),
         shim_trust: Default::default(),
+        parking: Default::default(),
     };
     let err = handler
         .handle(
@@ -72,6 +74,7 @@ async fn hitl_respond_no_reason() {
         pending_approvals: pending.clone(),
         authority: test_authority(),
         shim_trust: Default::default(),
+        parking: Default::default(),
     };
     let result = handler
         .handle(
@@ -94,6 +97,7 @@ async fn hitl_respond_unknown_id_returns_error() {
         pending_approvals: pending.clone(),
         authority: test_authority(),
         shim_trust: Default::default(),
+        parking: Default::default(),
     };
     let result = handler
         .handle(
@@ -135,4 +139,46 @@ fn stale_caps_warn_once_and_name_the_replacement() {
         "{}",
         w[1]
     );
+}
+
+/// Two windows show one prompt. The second answer is told what the first one
+/// decided, never "auto-denied at timeout", and `hitl/pending` carries it.
+#[tokio::test]
+async fn a_second_answer_is_told_the_first_decision() {
+    for allow in [true, false] {
+        let pending: crate::hitl::HitlApprovals = Default::default();
+        let (tx, rx) = oneshot::channel::<HitlDecision>();
+        pending.lock().await.insert("h1".to_string(), tx);
+        let parking = crate::hitl::parked::Parking::default();
+        let handler = HitlRespondHandler {
+            pending_approvals: pending,
+            authority: test_authority(),
+            shim_trust: Default::default(),
+            parking: parking.clone(),
+        };
+        let ctx = crate::protocol::a2a_server::RequestContext::none();
+        let say = |allow: bool| {
+            Some(json!({"hitl_id": "h1", "allow": allow, "approval_token": TEST_TOKEN}))
+        };
+        handler.handle(say(allow), &ctx).await.unwrap();
+        assert_eq!(rx.await.unwrap().allow, allow);
+
+        let err = handler.handle(say(!allow), &ctx).await.unwrap_err();
+        assert_eq!(err.code(mur_common::WireVersion::Legacy), -32014);
+        let word = crate::hitl::verdict_word(allow);
+        assert_eq!(
+            err.to_string(),
+            format!("approval already answered: {word}")
+        );
+
+        let listed = crate::protocol::methods::hitl_pending::HitlPendingHandler::new(parking)
+            .handle(None, &ctx)
+            .await
+            .unwrap();
+        assert_eq!(
+            listed["answered"],
+            json!([{ "hitl_id": "h1", "allow": allow }]),
+            "the first decision stands"
+        );
+    }
 }

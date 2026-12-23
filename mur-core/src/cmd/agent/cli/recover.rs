@@ -27,6 +27,8 @@ pub enum HitlFailure {
     /// runtimes, "task not found" on older ones). The turn itself may still
     /// be alive on the runtime, so only the approval is stale.
     Expired,
+    /// Someone else answered first; what they said, when it is known.
+    Answered(Option<bool>),
     /// The runtime is gone (restarted or stopped): the in-flight task no
     /// longer exists anywhere, so the TUI must also drop its task binding or
     /// every subsequent input steers a corpse.
@@ -75,6 +77,10 @@ pub fn classify_hitl_failure(err: &str) -> HitlFailure {
     let msg = jsonrpc_error_message(err)
         .unwrap_or_else(|| err.to_string())
         .to_ascii_lowercase();
+    if let Some((_, first)) = msg.split_once("approval already answered: ") {
+        let is = |allow| first.starts_with(mur_agent_runtime::hitl::verdict_word(allow));
+        return HitlFailure::Answered([true, false].into_iter().find(|a| is(*a)));
+    }
     if msg.contains("approval expired") || msg.contains("task not found") {
         HitlFailure::Expired
     } else {
@@ -191,6 +197,20 @@ mod tests {
             classify_hitl_failure("task not found: 0191"),
             HitlFailure::Expired
         );
+    }
+
+    /// Built from the runtime's own error, so a reworded message fails here.
+    #[test]
+    fn hitl_answered_elsewhere_keeps_the_verdict() {
+        use mur_agent_runtime::protocol::a2a_server::HandlerError;
+        for allow in [true, false] {
+            let e = HandlerError::ApprovalAnswered(mur_agent_runtime::hitl::verdict_word(allow));
+            let wire = serde_json::json!({ "code": -32014, "message": e.to_string() });
+            assert_eq!(
+                classify_hitl_failure(&format!("agent 'mur' returned error: {wire}")),
+                HitlFailure::Answered(Some(allow))
+            );
+        }
     }
 
     #[test]

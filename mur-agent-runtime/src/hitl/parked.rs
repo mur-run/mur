@@ -8,7 +8,7 @@
 //! `hitl/pending` lists. Nothing here decides anything: an expired window, a
 //! closed one, or a restarted runtime all end in the call not running.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -26,6 +26,18 @@ pub const BACKGROUND_PARK_MAX: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// Nobody chose to leave it waiting, so it gets a day to be answered from
 /// `mur agent hitl approve` or the inbox, not a week.
 pub const DISCONNECTED_PARK_MAX: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// How many answers [`Parking::note_answer`] keeps. Only a prompt still on
+/// some screen needs one, so the oldest are dropped.
+const ANSWERS_KEPT: usize = 256;
+
+/// How an approval was answered, for a client that showed the same prompt but
+/// was not the one that answered it.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct Answered {
+    pub hitl_id: String,
+    pub allow: bool,
+}
 
 /// One call waiting on a human. Carries the redacted label only — never the
 /// tool input, same rule as the decision log (#1806).
@@ -50,6 +62,8 @@ struct Inner {
     windows: HashMap<String, Instant>,
     /// `hitl_id` → the call waiting on it.
     calls: HashMap<String, ParkedCall>,
+    /// The latest delivered answers, oldest first.
+    answered: VecDeque<Answered>,
     /// #2712: attended turns the user moved to the background. Nobody is
     /// watching them, so an undecided call parks instead of timing out.
     background: HashSet<String>,
@@ -111,6 +125,32 @@ impl Parking {
         // A poisoned map is still a valid map; refusing to list or close a
         // window because another thread panicked would only strand a turn.
         self.0.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Remember that a decision reached the gate waiting on `hitl_id`.
+    pub fn note_answer(&self, hitl_id: &str, allow: bool) {
+        let mut g = self.lock();
+        if g.answered.len() >= ANSWERS_KEPT {
+            g.answered.pop_front();
+        }
+        g.answered.push_back(Answered {
+            hitl_id: hitl_id.to_string(),
+            allow,
+        });
+    }
+
+    /// The answers still remembered, oldest first.
+    pub fn answers(&self) -> Vec<Answered> {
+        self.lock().answered.iter().cloned().collect()
+    }
+
+    /// Whether `hitl_id` was allowed; `None` = no remembered answer.
+    pub fn answer_of(&self, hitl_id: &str) -> Option<bool> {
+        let g = self.lock();
+        g.answered
+            .iter()
+            .find(|a| a.hitl_id == hitl_id)
+            .map(|a| a.allow)
     }
 
     /// Let this turn's undecided calls wait up to `wait` from now.

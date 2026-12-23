@@ -89,6 +89,8 @@ mod hitl_shadow_tests;
 #[cfg(test)]
 mod hitl_tests;
 #[cfg(test)]
+mod ssh_answer_tests;
+#[cfg(test)]
 mod startup_override_tests;
 
 /// The runtime's `main`. Synchronous on purpose: everything up to the B1

@@ -132,6 +132,8 @@ pub(super) struct BgTurn {
     /// The stream ended before `turn/background` answered; settled when it
     /// does. `true` = the stream was lost rather than ended.
     pub ended: Option<(End, bool)>,
+    /// The event the turn answers, for a reply murmur has to write.
+    pub reply_to_seq: Option<u64>,
 }
 
 /// This session's backgrounded turns. A view, not state: the runtime owns
@@ -275,12 +277,14 @@ pub(super) fn detach_turn(app: &mut App, tx: &mpsc::Sender<StreamMsg>) -> Result
     if app.bg_turns.len() >= MAX_BG_TURNS {
         return Err(full_note());
     }
+    let reply_to_seq = app.answered_seq();
     app.bg_turns.insert(BgTurn {
         task_id: task_id.clone(),
         channel_id: channel,
         started: app.turn_started.unwrap_or_else(Instant::now),
         owner: Owner::Pending,
         ended: None,
+        reply_to_seq,
     });
     // An approval this turn already raised moves with it: it parks in the
     // runtime and is answered with `/approve` or `mur agent hitl`.
@@ -424,6 +428,9 @@ fn settle(app: &mut App, task_id: &str, end: End, lost: bool) {
             task_id: Some(task_id),
             idem: Some(idem),
             background: Some(stamp),
+            // A lost stream is not the turn's end: its real reply may still
+            // come, and must find the ledger.
+            reply_to_seq: if lost { None } else { t.reply_to_seq },
             ..Default::default()
         };
         let written = super::persist::Session::open_existing(&app.home, &app.agent, &t.channel_id)

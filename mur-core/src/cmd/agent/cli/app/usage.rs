@@ -64,6 +64,17 @@ impl App {
             .find(|m| m.role == Role::Agent && m.streaming)
     }
 
+    /// `seq` of the event the turn in front answers, from the request that was
+    /// sent. Not `pending_channel`: a `!cmd` ending mid-turn re-points that.
+    pub fn answered_seq(&self) -> Option<u64> {
+        let ctx = self.inflight_params.as_ref()?.get("context")?;
+        let here = self.channel.as_ref()?.id.as_str();
+        if ctx.get("channel_id")?.as_str()? != here {
+            return None;
+        }
+        ctx.get("channel_seq")?.as_u64()
+    }
+
     /// Append a turn to the session log, surfacing a write failure once.
     /// `suggested` carries the quick-reply options offered this turn (agent
     /// turns only) so they persist with the reply (#716).
@@ -81,7 +92,18 @@ impl App {
         if self.persist_off {
             return Some(0);
         }
-        match self.session.append(role, text, task_id, suggested) {
+        let reply_to_seq = if role == "agent" {
+            self.answered_seq()
+        } else {
+            None
+        };
+        let extras = super::super::persist::AppendExtras {
+            task_id,
+            suggested,
+            reply_to_seq,
+            ..Default::default()
+        };
+        match self.session.append_keyed(role, text, extras) {
             Ok(seq) => {
                 self.channel = self.session.current();
                 Some(seq)

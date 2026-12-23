@@ -289,6 +289,7 @@ fn status_note_counts_background_turns() {
         started: Instant::now(),
         owner: Owner::Runtime,
         ended: None,
+        reply_to_seq: None,
     });
     assert!(status_note(&app).unwrap().starts_with("1 bg turn · "));
 }
@@ -302,6 +303,7 @@ fn seed(app: &mut App, n: usize) {
             started: Instant::now(),
             owner: Owner::Runtime,
             ended: None,
+            reply_to_seq: None,
         });
     }
 }

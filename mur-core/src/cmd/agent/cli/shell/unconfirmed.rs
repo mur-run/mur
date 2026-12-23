@@ -109,3 +109,17 @@ pub(super) fn end_of_cancel(waited: Option<&ShellEnd>, signalled: bool) -> Shell
         _ => ShellEnd::Cancelled,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An unknown ending does not turn a cancel into a withheld one.
+    #[test]
+    fn a_cancel_with_an_unknown_ending_is_a_plain_cancel() {
+        for why in [None, Some("injected".to_string())] {
+            let waited = ShellEnd::Unknown(why);
+            assert_eq!(end_of_cancel(Some(&waited), false), ShellEnd::Cancelled);
+        }
+    }
+}

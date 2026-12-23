@@ -223,3 +223,92 @@ async fn a_generated_turn_has_no_trusted_messages_and_new_clears_all() {
         "/new and /clear reset it"
     );
 }
+
+/// `reply_to_seq` of every agent line in channel `id`, oldest first.
+fn reply_keys(app: &App, id: &str) -> Vec<Option<u64>> {
+    mur_channel::ChannelService::open(&app.home)
+        .unwrap()
+        .load_events(id)
+        .unwrap()
+        .iter()
+        .filter(|e| matches!(e.actor, ChannelActor::Agent { .. }))
+        .map(|e| mur_common::channel::reply_to_seq(&e.payload))
+        .collect()
+}
+
+fn completed(task_id: &str) -> StreamMsg {
+    StreamMsg::Done {
+        task_id: task_id.into(),
+        task: Box::new(serde_json::json!({
+            "id": task_id,
+            "state": "completed",
+            "messages": [{"role": "agent", "parts": [{"kind": "text", "text": "hi"}]}],
+        })),
+    }
+}
+
+#[tokio::test]
+async fn a_reply_names_the_message_its_turn_sent() {
+    let home = tempfile::tempdir().unwrap();
+    let mut app = app_in(&home);
+    let (tx, _rx) = mpsc::channel(16);
+    start_turn(&mut app, "hello".into(), TurnOrigin::Keystroke, &tx);
+    let (id, seq) = app.pending_channel.clone().unwrap();
+    // A `!cmd` that ends mid-turn re-points this at its own Note.
+    app.pending_channel = Some((id.clone(), seq + 7));
+    let task = app.current_task_id.clone().unwrap();
+    handle_stream(&mut app, completed(&task), &tx);
+    assert_eq!(reply_keys(&app, &id), vec![Some(seq)]);
+}
+
+#[tokio::test]
+async fn a_failed_turns_marker_names_the_message_too() {
+    let home = tempfile::tempdir().unwrap();
+    let mut app = app_in(&home);
+    let (tx, _rx) = mpsc::channel(16);
+    start_turn(&mut app, "hello".into(), TurnOrigin::Keystroke, &tx);
+    let (id, seq) = app.pending_channel.clone().unwrap();
+    let task = app.current_task_id.clone().unwrap();
+    let failed = StreamMsg::Done {
+        task_id: task.clone(),
+        task: Box::new(serde_json::json!({
+            "id": task,
+            "state": "failed",
+            "error": { "message": "boom" },
+            "usage": { "remembered": true },
+        })),
+    };
+    handle_stream(&mut app, failed, &tx);
+    assert_eq!(reply_keys(&app, &id), vec![Some(seq)]);
+}
+
+/// The runtime refused the background move, so murmur writes the reply. A
+/// lost stream is not the turn's end: its note must not claim the ledger.
+#[tokio::test]
+async fn a_background_reply_murmur_writes_is_keyed_only_when_the_turn_ended() {
+    for lost in [false, true] {
+        let home = tempfile::tempdir().unwrap();
+        let mut app = app_in(&home);
+        let (tx, _rx) = mpsc::channel(16);
+        start_turn(&mut app, "hello".into(), TurnOrigin::Keystroke, &tx);
+        let (id, seq) = app.pending_channel.clone().unwrap();
+        let task = bg_turn::detach_turn(&mut app, &tx).unwrap();
+        let refused = StreamMsg::BgResult {
+            task_id: task.clone(),
+            result: Err("refused".into()),
+        };
+        handle_stream(&mut app, refused, &tx);
+        let end = if lost {
+            StreamMsg::TurnLost {
+                task_id: task.clone(),
+                note: "stream dropped".into(),
+                resend: None,
+            }
+        } else {
+            completed(&task)
+        };
+        handle_stream(&mut app, end, &tx);
+        let want = (!lost).then_some(seq);
+        assert_eq!(reply_keys(&app, &id), vec![want], "lost: {lost}");
+    }
+}
