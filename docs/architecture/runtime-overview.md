@@ -657,7 +657,7 @@ Every error refuses the signature; there is no passthrough. The ssh client
 only sees `SSH_AGENT_FAILURE`, so the reason goes to the agent's channel and
 under `ssh_proxy refusals` in `mur agent status`. Bash children and stdio MCP
 children both receive the proxy socket as `SSH_AUTH_SOCK` (plus
-`GIT_SSH_COMMAND`); neither ever sees the runtime's inherited agent. The
+`GIT_SSH_COMMAND` and the bash `ssh` function); neither ever sees the runtime's inherited agent. The
 boundary is the proxy's per-request key→host policy and HITL, not the
 environment variable.
 
@@ -707,10 +707,10 @@ Known limitations (v1):
   refused with `sign_data_not_userauth`.
 - Agent forwarding (`ssh -A`) is refused with `forwarding_not_supported`.
 - ProxyJump works, but every hop's host key must be allowed for that key.
-- Only `ssh` run from bash and git (via `GIT_SSH_COMMAND`) get the pinned
-  `known_hosts`. An absolute-path `ssh` or a tool with its own SSH client
-  fails host key checking unless it disables it; the proxy's bind check still
-  decides.
+- Only `ssh` run from bash (the bash tool or an MCP server's bash) and git
+  (via `GIT_SSH_COMMAND`) get the pinned `known_hosts`. An `ssh` run from zsh,
+  an absolute-path `ssh`, or a tool with its own SSH client fails host key
+  checking unless it disables it; the proxy's bind check still decides.
 - A rotated server host key breaks connections until you run
   `mur agent ssh allow --host` again.
 

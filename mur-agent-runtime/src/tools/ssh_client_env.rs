@@ -1,6 +1,7 @@
-//! Pinned ssh client settings for the bash child (plan O2), passed as env.
+//! Pinned ssh client settings for bash and stdio MCP children (plan O2),
+//! passed as env.
 //!
-//! When the ssh-agent proxy runs, bash children get two extra keys:
+//! When the ssh-agent proxy runs, these children get two extra keys:
 //! - `BASH_FUNC_ssh%%` — an exported bash function, so bare `ssh` in the
 //!   child's shell runs the real ssh with the flags below first;
 //! - `GIT_SSH_COMMAND` — the same command line, for git.
@@ -21,6 +22,11 @@ pub const GIT_SSH_COMMAND_ENV: &str = "GIT_SSH_COMMAND";
 /// bash (≥ 4.3 and Apple's patched 3.2) imports `BASH_FUNC_<name>%%` as a
 /// function named `<name>`.
 pub const BASH_FUNC_SSH_ENV: &str = "BASH_FUNC_ssh%%";
+/// The pinned ssh for a shell that does not import [`BASH_FUNC_SSH_ENV`] (zsh,
+/// dash), as shown to the agent. The arguments stay outside the `sh -c` string:
+/// inside it, the local shell would expand and run parts of the remote command.
+pub const PINNED_SSH_FALLBACK: &str =
+    r#"sh -c "$GIT_SSH_COMMAND \"\$@\"" ssh -p <port> <user>@<host> '<command>'"#;
 /// The client binary name searched for in the exec dirs.
 pub const SSH_BIN: &str = "ssh";
 
@@ -90,17 +96,17 @@ impl SshClientEnv {
             .join(" ")
     }
 
-    /// `GIT_SSH_COMMAND` for any child that runs git — bash and MCP alike.
-    pub fn git_env_pair(&self) -> (String, String) {
-        (GIT_SSH_COMMAND_ENV.to_string(), self.command_line())
+    /// The agent's pinned `known_hosts`.
+    pub fn known_hosts(&self) -> &Path {
+        &self.known_hosts
     }
 
-    /// The two env keys for the bash child. The function does not `exec`:
+    /// The two env keys for a child. The function does not `exec`:
     /// inside a function that would replace the caller's whole shell.
     pub fn env_pairs(&self) -> [(String, String); 2] {
-        let (git_k, cmd) = self.git_env_pair();
+        let cmd = self.command_line();
         [
-            (git_k, cmd.clone()),
+            (GIT_SSH_COMMAND_ENV.to_string(), cmd.clone()),
             (
                 BASH_FUNC_SSH_ENV.to_string(),
                 format!("() {{ {cmd} \"$@\"; }}"),
