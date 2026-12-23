@@ -142,6 +142,9 @@ pub struct ProjectedMessage {
     /// verifying signature, a key off the local human chain, or a keyless
     /// line past the cut. History, not damage — shown as untrusted data.
     pub untrusted: bool,
+    /// The `seq` this agent reply answers; `None` when the line does not say,
+    /// and always `None` for a user turn.
+    pub reply_to_seq: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

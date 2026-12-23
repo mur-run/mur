@@ -157,6 +157,7 @@ fn msg(seq: u64, role: Role, text: &str) -> ProjectedMessage {
         role,
         text: text.into(),
         untrusted: false,
+        reply_to_seq: None,
     }
 }
 
@@ -632,4 +633,51 @@ fn turn_on_a_retracted_seq_is_watermark() {
             detail: format!("seq {seq} was retracted")
         }
     );
+}
+
+#[test]
+fn an_agent_reply_projects_the_message_it_answers() {
+    let fx = Fx::new("mur");
+    let q = fx.human("a");
+    let keyed = |actor: ChannelActor| {
+        fx.svc
+            .append_signed(
+                &fx.ch,
+                &fx.me,
+                1,
+                actor,
+                EventKind::Message,
+                serde_json::json!({
+                    "text": "b",
+                    mur_common::channel::REPLY_TO_SEQ_PAYLOAD_KEY: q,
+                }),
+                None,
+            )
+            .unwrap();
+    };
+    keyed(ChannelActor::Agent { id: "mur".into() });
+    // The key means something on an agent reply only.
+    keyed(ChannelActor::local_human());
+    let next = fx.human("c");
+    let a = ok(fx.assess(None, next, "c"));
+    let keys: Vec<_> = a.projected.iter().map(|p| p.reply_to_seq).collect();
+    assert_eq!(keys, vec![None, Some(q), None]);
+}
+
+#[test]
+fn a_reply_key_that_is_not_a_seq_is_no_key() {
+    for bad in [
+        serde_json::json!("5"),
+        serde_json::json!(-1),
+        serde_json::Value::Null,
+    ] {
+        let payload = serde_json::json!({
+            mur_common::channel::REPLY_TO_SEQ_PAYLOAD_KEY: bad,
+        });
+        assert_eq!(
+            mur_common::channel::reply_to_seq(&payload),
+            None,
+            "{payload}"
+        );
+    }
 }

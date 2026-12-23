@@ -16,6 +16,7 @@ fn pm(seq: u64, role: Role, text: &str) -> ProjectedMessage {
         role,
         text: text.into(),
         untrusted: false,
+        reply_to_seq: None,
     }
 }
 
