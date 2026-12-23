@@ -147,7 +147,7 @@ async fn bad_input_is_refused(home: &std::path::Path, ssh: SshEntitlement) {
 #[test]
 fn prompt_section_names_the_route_and_never_a_cli_command_to_run() {
     let none = SshFacts::new(&SshEntitlement::default(), &processes(SpawnMode::None));
-    let s = prompt_section(&none, None);
+    let s = prompt_section(&none, None, None);
     assert!(s.contains("Allowed hosts: none."));
     assert!(s.contains("can be exec'd: no"));
     assert!(s.contains("call `ssh_request`"));
@@ -158,11 +158,29 @@ fn prompt_section_names_the_route_and_never_a_cli_command_to_run() {
     );
 
     let some = SshFacts::new(&granted_ssh("[h.example]:2222"), &processes(SpawnMode::Any));
-    let s = prompt_section(&some, None);
+    let s = prompt_section(&some, None, None);
     assert!(s.contains("- [h.example]:2222 (key deploy)"), "{s}");
     assert_no_fingerprint(&s);
     assert!(s.contains("ssh-agent proxy: not recorded"));
     assert!(s.contains("can be exec'd: yes"));
+}
+
+/// An MCP tool's shell may not have the `ssh` function, so the prompt says
+/// where host keys are pinned and which command uses them. Without a pinned
+/// client `$GIT_SSH_COMMAND` is unset, so naming it would be wrong.
+#[test]
+fn prompt_section_says_how_to_use_the_pinned_known_hosts() {
+    let facts = SshFacts::new(&granted_ssh("h.example"), &processes(SpawnMode::Any));
+    let client = SshClientEnv::for_test("/h/agents/a");
+    let s = prompt_section(&facts, None, Some(&client));
+    let kh = mur_common::agent::known_hosts_path(std::path::Path::new("/h/agents/a"));
+    assert!(s.contains(&kh.display().to_string()), "{s}");
+    assert!(s.contains("not in `~/.ssh/known_hosts`"), "{s}");
+    assert!(s.contains("sh -c \"$GIT_SSH_COMMAND "), "{s}");
+    assert!(s.contains("Never turn off host key checking"), "{s}");
+
+    let s = prompt_section(&facts, None, None);
+    assert!(!s.contains("GIT_SSH_COMMAND"), "{s}");
 }
 
 #[test]
@@ -201,7 +219,7 @@ fn an_unlabeled_key_and_an_unnamed_host_are_never_shown_by_fingerprint() {
         known_hosts: vec![],
     });
     let facts = SshFacts::new(&ssh, &processes(SpawnMode::Any));
-    let s = prompt_section(&facts, None);
+    let s = prompt_section(&facts, None, None);
     assert!(s.contains("- h.example (key (unlabeled))"), "{s}");
     assert!(
         s.contains("1 more host rule(s) recorded without a host name"),

@@ -17,6 +17,7 @@ use mur_common::agent::{ProcessesEntitlement, SshEntitlement};
 use mur_common::ssh_proxy_status::{self, SshProxyStatus};
 use mur_ssh_request::{RequestHost, SshRequest};
 
+use crate::tools::ssh_client_env::SshClientEnv;
 use crate::tools::{ToolDef, ToolError, ToolExecutor, ToolOutput};
 
 pub const SSH_REQUEST: &str = "ssh_request";
@@ -120,8 +121,27 @@ request to the user, who approves it there; you are then restarted with access a
 request back. Do not ask the user to run commands (`mur agent ssh ...`, `ssh-keygen`, editing \
 `~/.ssh`), and do not try to read or change SSH keys or `known_hosts` yourself.";
 
-/// The SSH section of the system prompt, built once at boot.
-pub fn prompt_section(facts: &SshFacts, proxy: Option<&SshProxyStatus>) -> String {
+/// Where host keys are pinned and how to use them from any tool. bash gets an
+/// `ssh` function; a tool whose shell is not bash does not, and its bare `ssh`
+/// reads `~/.ssh/known_hosts`, which the seal denies.
+fn client_line(client: &SshClientEnv) -> String {
+    format!(
+        "Host keys are pinned in `{}`, not in `~/.ssh/known_hosts`. Plain `ssh` uses that file in \
+         the bash tool and in any tool that runs commands with bash. If another tool (for example \
+         an MCP server using zsh) fails with `Host key verification failed`, run \
+         `sh -c \"$GIT_SSH_COMMAND -p <port> <user>@<host> <command>\"` there. Never turn off host \
+         key checking.",
+        client.known_hosts().display()
+    )
+}
+
+/// The SSH section of the system prompt, built once at boot. `client` is set
+/// only when children really get the pinned ssh settings.
+pub fn prompt_section(
+    facts: &SshFacts,
+    proxy: Option<&SshProxyStatus>,
+    client: Option<&SshClientEnv>,
+) -> String {
     let hosts = facts.allowed_hosts();
     let mut s = String::from("\n\n## SSH\n");
     if hosts.is_empty() {
@@ -134,6 +154,9 @@ pub fn prompt_section(facts: &SshFacts, proxy: Option<&SshProxyStatus>) -> Strin
         s.push_str(&format!("{}\n", proxy_line(proxy)));
     }
     s.push_str(&format!("{}\n", exec_line(facts.spawnable)));
+    if let Some(c) = client {
+        s.push_str(&format!("{}\n", client_line(c)));
+    }
     s.push_str(ROUTE);
     s
 }
