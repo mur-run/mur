@@ -1,5 +1,11 @@
+use super::task_control::draining_task;
 use super::*;
+use crate::protocol::methods::message_send::{ChannelContext, failed_task_before_start};
 use mur_common::channel::BackgroundEnd;
+
+/// The error code of a turn that must run confined on a backend whose tools
+/// MUR never sees.
+const BACKEND_CANNOT_CONFINE: &str = "backend_cannot_confine";
 
 impl TaskRunner {
     pub async fn run_sync(&self, spec: TaskSpec) -> TaskOutcome {
@@ -24,58 +30,27 @@ impl TaskRunner {
         sink: Option<tokio::sync::mpsc::Sender<crate::llm::StreamDelta>>,
         steer_rx: Option<tokio::sync::mpsc::Receiver<String>>,
     ) -> TaskOutcome {
-        // Reject new turns immediately when the runtime is draining for restart.
-        // This is a transient failure — callers should retry after the agent
-        // comes back up. We do NOT register the task in the registry, so
-        // `await_idle` will not be blocked by this rejection.
         // R9 (channel consult): a tool allowlist or consult scope binds only
         // the built-in loop.
         // Any other backend runs tools MUR never sees, so a confined turn is
         // refused there before anything is registered or spawned.
         if let Some(backend) = self.backend.confinement_refusal(&spec) {
-            let id = spec
-                .task_id
-                .clone()
-                .unwrap_or_else(|| format!("task-{}", Uuid::now_v7()));
-            let now = chrono::Utc::now().to_rfc3339();
-            return TaskOutcome::Failed(Task {
-                id,
-                state: TaskState::Failed,
-                messages: vec![spec.input],
-                created_at: now.clone(),
-                completed_at: Some(now),
-                error: Some(task_error(
-                    "backend_cannot_confine",
-                    format!(
-                        "this turn restricts its tools or read scope, which only the built-in loop can enforce; \
-                         the `{backend}` backend runs tools MUR cannot confine"
-                    ),
-                    false,
-                )),
-                usage: None,
-                artifacts: None,
-            });
+            return TaskOutcome::Failed(failed_task_before_start(
+                spec.task_id,
+                spec.input,
+                BACKEND_CANNOT_CONFINE,
+                &format!(
+                    "this turn restricts its tools or read scope, which only the built-in loop can enforce; \
+                     the `{backend}` backend runs tools MUR cannot confine"
+                ),
+            ));
         }
+        // Reject new turns immediately when the runtime is draining for restart.
+        // This is a transient failure — callers should retry after the agent
+        // comes back up. We do NOT register the task in the registry, so
+        // `await_idle` will not be blocked by this rejection.
         if self.draining.load(Ordering::SeqCst) {
-            let id = spec
-                .task_id
-                .clone()
-                .unwrap_or_else(|| format!("task-{}", Uuid::now_v7()));
-            let now = chrono::Utc::now().to_rfc3339();
-            return TaskOutcome::Failed(Task {
-                id,
-                state: TaskState::Failed,
-                messages: vec![spec.input],
-                created_at: now.clone(),
-                completed_at: Some(now),
-                error: Some(task_error(
-                    "draining",
-                    "agent is draining for restart; retry shortly".into(),
-                    true,
-                )),
-                usage: None,
-                artifacts: None,
-            });
+            return TaskOutcome::Failed(draining_task(spec.task_id, spec.input));
         }
         // Record real inbound activity so idle triggers measure genuine
         // quiescence. Previously only `start_async` (a non-production path)
@@ -122,20 +97,15 @@ impl TaskRunner {
                 Some(Ok(Some(t))) => (Some(t), Some(ctx.clone())),
                 Some(Ok(None)) => (None, None),
                 Some(Err(e)) => {
-                    self.cancel_signals
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(&id);
-                    self.settle_unstarted(&id, Some(ctx), &e.to_string()).await;
-                    self.set_state(&id, TaskState::Failed);
-                    return TaskOutcome::Failed(
-                        crate::protocol::methods::message_send::failed_task_before_start(
-                            Some(id),
+                    return self
+                        .refuse_unstarted(
+                            id,
+                            Some(ctx),
                             spec.input,
                             channel_gate::wire_code(&e),
                             &e.to_string(),
-                        ),
-                    );
+                        )
+                        .await;
                 }
             },
             None => (None, None),
@@ -149,24 +119,19 @@ impl TaskRunner {
             .is_some_and(|t| channel_gate::demote(&t.originator))
         {
             if let Some(backend) = self.backend.non_confining_name() {
-                self.cancel_signals
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&id);
                 let msg = format!(
                     "this turn's channel event is not signed by the human, so it runs \
                      read-only; the `{backend}` backend runs tools MUR cannot confine"
                 );
-                self.settle_unstarted(&id, channel.as_ref(), &msg).await;
-                self.set_state(&id, TaskState::Failed);
-                return TaskOutcome::Failed(
-                    crate::protocol::methods::message_send::failed_task_before_start(
-                        Some(id),
+                return self
+                    .refuse_unstarted(
+                        id,
+                        channel.as_ref(),
                         spec.input,
-                        "backend_cannot_confine",
+                        BACKEND_CANNOT_CONFINE,
                         &msg,
-                    ),
-                );
+                    )
+                    .await;
             }
             spec.tool_allowlist = Some(channel_gate::confined_tools());
             spec.attended = false;
@@ -333,10 +298,7 @@ impl TaskRunner {
 
         // Always remove the cancel entry (success, failure, or cancel) to avoid
         // leaking senders in `cancel_signals`.
-        self.cancel_signals
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&id);
+        self.take_cancel_signal(&id);
 
         // Real token usage for THIS turn, from its own ledger. Reported on
         // EVERY outcome — a turn that burned tokens then failed or was
@@ -568,29 +530,35 @@ pub(super) fn append_note(mut reply: Message, note: &str) -> Message {
 }
 
 impl TaskRunner {
+    /// End a registered turn that is refused before it ran (its channel gate,
+    /// or a backend that cannot confine it): nothing is remembered.
+    /// #2748 review: it still settles, or one the user backgrounded while it
+    /// waited for its channel's lock would leave no line at all: murmur
+    /// handed the write over and the runtime never wrote.
+    async fn refuse_unstarted(
+        &self,
+        id: String,
+        channel: Option<&ChannelContext>,
+        input: Message,
+        code: &str,
+        error: &str,
+    ) -> TaskOutcome {
+        use mur_common::channel::{TURN_STOP_FAILED, turn_ended_marker};
+        self.take_cancel_signal(&id);
+        let marker = turn_ended_marker(TURN_STOP_FAILED, Some(error));
+        self.settle_background_reply(&id, channel, BackgroundEnd::Failed, &marker)
+            .await;
+        self.set_state(&id, TaskState::Failed);
+        TaskOutcome::Failed(failed_task_before_start(Some(id), input, code, error))
+    }
+
     /// #2712: a channel turn moved to the background has no client left to
     /// persist its reply, so the runtime writes it. A no-op for every other
     /// turn. Runs before the turn's window closes, which clears the flags.
-    /// #2748 review: a channel turn refused before it ran (its channel gate,
-    /// or a backend that cannot confine it) still settles, or one the user
-    /// backgrounded while it waited for its channel's lock would leave no
-    /// line at all: murmur handed the write over and the runtime never wrote.
-    async fn settle_unstarted(
-        &self,
-        id: &str,
-        channel: Option<&crate::protocol::methods::message_send::ChannelContext>,
-        error: &str,
-    ) {
-        use mur_common::channel::{TURN_STOP_FAILED, turn_ended_marker};
-        let marker = turn_ended_marker(TURN_STOP_FAILED, Some(error));
-        self.settle_background_reply(id, channel, BackgroundEnd::Failed, &marker)
-            .await;
-    }
-
     pub(super) async fn settle_background_reply(
         &self,
         id: &str,
-        channel: Option<&crate::protocol::methods::message_send::ChannelContext>,
+        channel: Option<&ChannelContext>,
         end: BackgroundEnd,
         text: &str,
     ) {

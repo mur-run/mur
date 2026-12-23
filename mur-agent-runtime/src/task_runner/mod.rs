@@ -492,8 +492,6 @@ struct LoopExit {
     iterations: u32,
 }
 
-impl TaskRunner {}
-
 pub struct AsyncTaskHandle {
     id: String,
     done: oneshot::Receiver<TaskOutcome>,

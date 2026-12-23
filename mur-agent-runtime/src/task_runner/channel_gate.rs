@@ -238,10 +238,7 @@ impl TaskRunner {
         ctx: &ChannelContext,
         input: Message,
     ) -> TaskOutcome {
-        self.cancel_signals
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&id);
+        self.take_cancel_signal(&id);
         // The shared text: murmur writes the same line under the same key.
         self.settle_background_reply(
             &id,
