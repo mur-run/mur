@@ -107,6 +107,17 @@ pub fn try_exclusive(dir: &Path, channel_id: &str) -> Result<Option<DeleteLease>
     }
 }
 
+/// Whether a turn is running in `channel_id` right now. Never waits and never
+/// creates a lease file: no file means no turn ever ran there. The probe holds
+/// the exclusive lock for an instant, so a turn starting in that moment waits
+/// for it, and a delete may refuse once and can be run again.
+pub fn turn_running(dir: &Path, channel_id: &str) -> Result<bool> {
+    if !lease_path(dir, channel_id)?.exists() {
+        return Ok(false);
+    }
+    Ok(try_exclusive(dir, channel_id)?.is_none())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -169,6 +180,17 @@ mod tests {
         drop(del);
         rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
         t.join().unwrap();
+    }
+
+    #[test]
+    fn turn_running_follows_the_lease_and_leaves_no_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(!turn_running(tmp.path(), ID).unwrap());
+        assert!(!lease_path(tmp.path(), ID).unwrap().exists());
+        let turn = begin_turn(tmp.path(), ID).unwrap();
+        assert!(turn_running(tmp.path(), ID).unwrap());
+        drop(turn);
+        assert!(!turn_running(tmp.path(), ID).unwrap());
     }
 
     #[test]

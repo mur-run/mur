@@ -1,6 +1,7 @@
 //! `/channels <target>` once the target resolved: move the running turn
 //! away and put the target in front.
 
+use super::super::open_notice;
 use super::*;
 
 /// Switch the pane to `id`. #2712: the running turn keeps going in the
@@ -54,8 +55,8 @@ pub(in crate::cmd::agent::cli) async fn switch_prepared(
             .filter(|m| matches!(m.role, Role::User | Role::Agent))
             .count()
     ));
-    let parked = parked_now(app).await;
-    bg_turn::announce_parked(app, &parked, id);
+    let state = open_notice::state_now(app, id).await;
+    open_notice::announce(app, &state, id);
     // Read up to what is on screen — not to the log's end: a reply appended
     // after the load was never shown, so it stays unread (#2712).
     if let Some(seq) = shown_upto {

@@ -372,6 +372,9 @@ fn dispatch_stream(app: &mut App, msg: StreamMsg, tx: &mpsc::Sender<StreamMsg>) 
         StreamMsg::BusyParked { channel_id, parked } => {
             super::bg_approve::on_busy_parked(app, &parked, &channel_id);
         }
+        StreamMsg::OpenState { channel_id, state } => {
+            super::open_notice::on_state(app, &state, &channel_id);
+        }
     }
 }
 
