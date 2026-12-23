@@ -51,6 +51,9 @@ async fn dispatch_event(app: &mut App, ev: Event, tx: &mpsc::Sender<StreamMsg>) 
                 }
                 return;
             }
+            if super::hitl_elsewhere::swallows(app, &key) {
+                return;
+            }
             if app.hitl.is_some() {
                 handle_hitl_key(app, key, ctrl, tx);
                 return;

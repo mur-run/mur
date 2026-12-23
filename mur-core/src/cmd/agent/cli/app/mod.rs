@@ -124,6 +124,9 @@ pub struct App {
     /// operator presses `y`, that keystroke would otherwise land in the
     /// composer as text.
     pub hitl_resolved_at: Option<std::time::Instant>,
+    /// When a card closed because another window answered it; see
+    /// `hitl_elsewhere::swallows`.
+    pub hitl_swapped_at: Option<std::time::Instant>,
     /// #2770: the last request `expire_stale_hitl` retired unanswered. If the
     /// runtime's `tool/approval_extended` for it arrives after all, the
     /// request is still live there, so `extend_hitl` puts it back on screen
@@ -477,6 +480,7 @@ impl App {
             hitl: None,
             hitl_queue: std::collections::VecDeque::new(),
             hitl_resolved_at: None,
+            hitl_swapped_at: None,
             hitl_lapsed: None,
             hitl_selected: 0,
             hitl_origin: crate::cmd::fleet::review::murmur::bridge::HitlOrigin::Own,

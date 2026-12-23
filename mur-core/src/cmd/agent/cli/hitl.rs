@@ -327,6 +327,15 @@ pub(super) fn decide_hitl_with_note(
             if let Err(e) = respond_hitl(h, a, id, allow, surface).await {
                 let msg = format!("{e:#}");
                 let out = match recover::classify_hitl_failure(&msg) {
+                    // Another window was faster; what it said stands.
+                    recover::HitlFailure::Answered(first) => {
+                        StreamMsg::Note(super::hitl_elsewhere::note(&tool, first))
+                    }
+                    // A shared prompt is never auto-denied, so "expired" from
+                    // a runtime that keeps no answers cannot mean a timeout.
+                    recover::HitlFailure::Expired if super::hitl_elsewhere::is_shared(&tool) => {
+                        StreamMsg::Note(super::hitl_elsewhere::note(&tool, None))
+                    }
                     // "approval expired" (new runtimes) / "task not found"
                     // (older runtimes) on this method both mean the same
                     // thing: the gate timed out and auto-denied before the

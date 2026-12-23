@@ -156,6 +156,7 @@ pub(super) fn failure_note(call: &ParkedCall, err: &str) -> String {
             "`{}` is no longer waiting — it was answered elsewhere, timed out, or its turn ended",
             what(call)
         ),
+        HitlFailure::Answered(first) => super::hitl_elsewhere::note(what(call), first),
         HitlFailure::AgentGone => format!(
             "could not answer `{}`: the agent is not running, so its turn and the call died with it",
             what(call)
