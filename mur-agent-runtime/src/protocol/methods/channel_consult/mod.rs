@@ -209,7 +209,9 @@ impl MethodHandler for ChannelConsultHandler {
 
         let task = match outcome {
             TaskOutcome::Completed(task) => task,
-            TaskOutcome::Failed(task) | TaskOutcome::Cancelled(task) => {
+            TaskOutcome::Failed(task)
+            | TaskOutcome::Cancelled(task)
+            | TaskOutcome::Refused(task) => {
                 let why = task
                     .error
                     .as_ref()

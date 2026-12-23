@@ -247,11 +247,7 @@ impl MethodHandler for ChannelDelegateHandler {
         // specialist's reply. Skip the channel write for those — the RPC still
         // returns the Task so the caller sees the failure/cancellation.
         let completed = matches!(outcome, TaskOutcome::Completed(_));
-        let task = match outcome {
-            TaskOutcome::Completed(task)
-            | TaskOutcome::Failed(task)
-            | TaskOutcome::Cancelled(task) => task,
-        };
+        let task = outcome.into_task();
 
         // Append the specialist's own signed reply to the channel. Best-effort:
         // a completed turn must still be returned even if the channel write

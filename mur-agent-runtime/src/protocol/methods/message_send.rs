@@ -8,7 +8,7 @@ use crate::task_runner::task_subscribers::TaskEvent;
 use crate::task_runner::{TaskOutcome, TaskRunner, TaskSpec};
 use crate::telemetry_writer::Event;
 use async_trait::async_trait;
-use mur_common::a2a::{Message, Task};
+use mur_common::a2a::Message;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -176,7 +176,7 @@ pub(crate) fn declared_needs(p: &Value) -> Vec<String> {
 }
 
 /// The error code of a task the dispatch preflight refused before it started.
-pub(crate) const CANNOT_START: &str = "cannot_start";
+const CANNOT_START: &str = "cannot_start";
 
 /// A task that never started (spec §3.8): the input, a terminal Failed
 /// state, and the reason as a non-recoverable error — no model call, no
@@ -224,8 +224,8 @@ impl MethodHandler for MessageSendHandler {
         if ctx.wire == mur_common::WireVersion::V1 {
             return self.send_v1(p, ctx).await;
         }
-        let task = self.run_turn(p, ctx, None).await?;
-        serde_json::to_value(&task).map_err(|e| HandlerError::Internal(e.to_string()))
+        let outcome = self.run_turn(p, ctx, None).await?;
+        serde_json::to_value(outcome.task()).map_err(|e| HandlerError::Internal(e.to_string()))
     }
 }
 
@@ -240,17 +240,17 @@ impl MessageSendHandler {
             .pointer("/context/task_id")
             .and_then(Value::as_str)
             .map(str::to_string);
-        let task = self.run_turn(p, ctx, None).await?;
-        Ok(json!({ "task": v1_task_of(&self.runner, &task, context_id) }))
+        let outcome = self.run_turn(p, ctx, None).await?;
+        Ok(json!({ "task": v1_task_of(&self.runner, &outcome, context_id) }))
     }
 }
 
 /// The full v1 `Task` of a turn that just returned. A turn that ran reads its
-/// record; one refused before it started never entered the registry (any
-/// record under its id is another turn's), so it is built from `task` alone.
-pub(crate) fn v1_task_of(runner: &TaskRunner, task: &Task, context_id: Option<String>) -> Value {
+/// record; one refused before it was registered has none (any record under
+/// its id is another turn's), so it is built from its own task alone.
+fn v1_task_of(runner: &TaskRunner, outcome: &TaskOutcome, context_id: Option<String>) -> Value {
     use crate::protocol::v1_task::{V1TaskView, to_v1_task_full};
-    let ran = task.error.as_ref().is_none_or(|e| e.code != CANNOT_START);
+    let (task, ran) = (outcome.task(), outcome.was_registered());
     let record = runner
         .get_record(&task.id)
         .filter(|_| ran)
@@ -276,7 +276,7 @@ impl MessageSendHandler {
         p: Value,
         ctx: &RequestContext,
         v1_request_id: Option<Value>,
-    ) -> Result<Task, HandlerError> {
+    ) -> Result<TaskOutcome, HandlerError> {
         let message: Message = serde_json::from_value(p["message"].clone())
             .map_err(|e| HandlerError::InvalidParams(format!("message: {e}")))?;
         // Whether a human is reading this connection and can answer an approval
@@ -374,12 +374,12 @@ impl MessageSendHandler {
                     .send(v.opening_as(&mur_common::a2a::TaskState::Failed))
                     .await;
             }
-            return Ok(failed_task_before_start(
+            return Ok(TaskOutcome::Refused(failed_task_before_start(
                 spec.task_id.clone(),
                 spec.input,
                 CANNOT_START,
                 &msg,
-            ));
+            )));
         }
 
         self.emit_progress("pending", "llm_reasoning", None).await;
@@ -553,14 +553,9 @@ impl MessageSendHandler {
             }
             None => self.runner.run_sync(spec).await,
         };
-        match outcome {
-            TaskOutcome::Completed(task)
-            | TaskOutcome::Failed(task)
-            | TaskOutcome::Cancelled(task) => {
-                self.emit_progress(&task.id, "synthesis", Some(100)).await;
-                Ok(task)
-            }
-        }
+        self.emit_progress(&outcome.task().id, "synthesis", Some(100))
+            .await;
+        Ok(outcome)
     }
 }
 
