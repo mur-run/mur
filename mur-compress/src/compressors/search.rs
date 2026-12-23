@@ -107,7 +107,7 @@ pub fn compress(
         body.push_str(&verdict::clip(candidates[i]));
         body.push('\n');
     }
-    if let Some(note) = verdict.omitted_note() {
+    if let Some(note) = verdict.omitted_note(|i| verdict.keep.contains(&i)) {
         body.push_str(&note);
         body.push('\n');
     }

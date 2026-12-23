@@ -56,14 +56,16 @@ pub fn compress(
     let lines: Vec<&str> = densified.lines().filter(|l| !l.trim().is_empty()).collect();
     let n = lines.len();
     let verdict = verdict::find(&lines);
+    let is_shown = |i: usize| {
+        i < ctx.config.protect_head_lines
+            || i >= n.saturating_sub(ctx.config.protect_tail_lines)
+            || verdict.keep.contains(&i)
+    };
     let mut out = String::new();
     let mut shown = 0;
     let mut next = 0;
     for (i, line) in lines.iter().enumerate() {
-        let keep = i < ctx.config.protect_head_lines
-            || i >= n.saturating_sub(ctx.config.protect_tail_lines)
-            || verdict.keep.contains(&i);
-        if !keep {
+        if !is_shown(i) {
             continue;
         }
         if i > next {
@@ -78,7 +80,7 @@ pub fn compress(
         shown += 1;
         next = i + 1;
     }
-    if let Some(note) = verdict.omitted_note() {
+    if let Some(note) = verdict.omitted_note(is_shown) {
         out.push_str(&note);
         out.push('\n');
     }

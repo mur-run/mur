@@ -5,6 +5,7 @@
 //! on the output, not the command: a list of test commands would miss scripts,
 //! aliases and pipelines.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::sync::LazyLock;
 
@@ -19,16 +20,23 @@ const REASON_LINES: usize = 4;
 /// Longest line shown whole.
 const MAX_LINE_CHARS: usize = 500;
 
-/// Upper-case words are matched case-sensitively and counts must be non-zero,
-/// so `0 failed` in a passing summary is not a failure.
+/// Terminal colour and style codes, which sit right against the words matched.
+static ANSI: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\x1b\[[0-9;?]*[ -/]*[@-~]").unwrap());
+
+/// Matched case-sensitively; see [`is_path_segment`] for what is excluded.
+static FAILURE_WORD: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\b(FAILED|FAIL|FAILURE|ERROR|FATAL|PANIC)\b").unwrap());
+
+/// Counts must be non-zero, so `0 failed` in a passing summary is not a
+/// failure.
 static FAILURE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
-        r"\b(FAILED|FAIL|FAILURE|ERROR|FATAL|PANIC)\b",
-        r"|\bpanicked at\b",
-        r"|^\s*(error|fatal)(\[\w+\])?:",
+        r"\bpanicked at\b",
         r"|:\d+:\d+: (fatal )?error\b",
-        r"|\berror TS\d+",
-        r"|^\s*[\w.]*(Error|Exception):",
+        r"|\berror (TS|CS|C|LNK|MSB)\d+",
+        r"|\bfatal error( [A-Z]+\d+)?:",
+        r"|^[\w./+-]+: error: ",
+        r"|\bundefined reference to\b|^Undefined symbols for\b",
         r"|^\s*Traceback \(",
         r"|\bnpm ERR!",
         r"|\*\*\* .*\bError \d+",
@@ -38,9 +46,15 @@ static FAILURE: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
+/// `error: message`. The colon needs a space after it, so `Error::X` is not
+/// one; a struct field (`error: String,`) is excluded by how the line ends.
+static FAILURE_LABEL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^\s*((error|fatal)(\[\w+\])?|panic|[\w.]*(Error|Exception)):(\s|$)").unwrap()
+});
+
 /// Failures whose reason is on the following lines.
 static REASON_FOLLOWS: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\bpanicked at\b|^\s*error(\[\w+\])?:").unwrap());
+    LazyLock::new(|| Regex::new(r"\bpanicked at\b|^\s*(error(\[\w+\])?|panic):").unwrap());
 
 static SUMMARY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^\s*test result: |^\s*Summary \[|\b\d+ (tests? )?passed\b").unwrap()
@@ -54,19 +68,43 @@ pub(crate) fn is_compiler_error(line: &str) -> bool {
     COMPILER_ERROR.is_match(line)
 }
 
+fn strip_ansi(line: &str) -> Cow<'_, str> {
+    ANSI.replace_all(line, "")
+}
+
+/// True when the word at `start..end` is part of a code path, such as
+/// `Level::ERROR`, `logging.ERROR` or `FAILED::from`.
+fn is_path_segment(line: &str, start: usize, end: usize) -> bool {
+    let before = &line[..start];
+    let member = before
+        .strip_suffix('.')
+        .is_some_and(|b| b.ends_with(|c: char| c.is_alphanumeric() || c == '_'));
+    member || before.ends_with("::") || line[end..].starts_with("::")
+}
+
+/// Expects a line without colour codes.
+fn is_failure(line: &str) -> bool {
+    FAILURE.is_match(line)
+        || FAILURE_WORD
+            .find_iter(line)
+            .any(|m| !is_path_segment(line, m.start(), m.end()))
+        || (FAILURE_LABEL.is_match(line) && !line.trim_end().ends_with([',', ';', '{', '(']))
+}
+
 /// Lines to rescue from an output.
 pub(crate) struct Verdict {
     /// Indices to keep, ascending.
     pub keep: BTreeSet<usize>,
-    /// Failure lines left out because there were too many.
-    pub failures_omitted: usize,
+    /// Every failure line, rescued or not.
+    failures: BTreeSet<usize>,
 }
 
 impl Verdict {
     /// Marker telling the reader the shown failures are not all of them.
-    pub fn omitted_note(&self) -> Option<String> {
-        (self.failures_omitted > 0)
-            .then(|| format!("[{} more failure lines not shown]", self.failures_omitted))
+    /// `shown` says which lines the caller put in its output, for any reason.
+    pub fn omitted_note(&self, shown: impl Fn(usize) -> bool) -> Option<String> {
+        let omitted = self.failures.iter().filter(|&&i| !shown(i)).count();
+        (omitted > 0).then(|| format!("[{omitted} more failure lines not shown]"))
     }
 }
 
@@ -77,8 +115,8 @@ pub(crate) fn find<S: AsRef<str>>(lines: &[S]) -> Verdict {
     let mut wanted = BTreeSet::new();
     let mut summaries = Vec::new();
     for (i, line) in lines.iter().enumerate() {
-        let line = line.as_ref();
-        if FAILURE.is_match(line) {
+        let line = &*strip_ansi(line.as_ref());
+        if is_failure(line) {
             failures.insert(i);
             wanted.insert(i);
             if REASON_FOLLOWS.is_match(line) {
@@ -97,12 +135,8 @@ pub(crate) fn find<S: AsRef<str>>(lines: &[S]) -> Verdict {
     } else {
         wanted
     };
-    let failures_omitted = failures.difference(&keep).count();
     keep.extend(summaries.iter().rev().take(MAX_SUMMARY_LINES));
-    Verdict {
-        keep,
-        failures_omitted,
-    }
+    Verdict { keep, failures }
 }
 
 /// Shorten an over-long line from the middle, so both ends stay readable.
@@ -130,7 +164,7 @@ mod tests {
             "    let error = parse(input)?;",
             "this can fail when the disk is full",
         ] {
-            assert!(!FAILURE.is_match(line), "{line}");
+            assert!(!is_failure(line), "{line}");
         }
     }
 

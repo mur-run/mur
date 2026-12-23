@@ -124,7 +124,7 @@ fn elide_string(s: &str, max_tokens: usize) -> String {
         out.push('\n');
         out.push_str(&verdict::clip(lines[i]));
     }
-    if let Some(note) = verdict.omitted_note() {
+    if let Some(note) = verdict.omitted_note(|i| verdict.keep.contains(&i)) {
         out.push('\n');
         out.push_str(&note);
     }

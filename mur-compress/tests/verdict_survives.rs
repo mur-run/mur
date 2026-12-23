@@ -191,5 +191,95 @@ fn search_output_keeps_compiler_errors_but_not_source_mentions() {
 fn long_lines_are_clipped() {
     let input = vec!["word ".repeat(1000); 15].join("\n");
     let out = compress(&input, ContentType::Generic);
-    assert!(out.len() < input.len() / 5, "{} bytes", out.len());
+    assert!(out.len() < input.len() / 8, "{} bytes", out.len());
+}
+
+/// nextest indents its verdict lines, so they look like diff context.
+#[test]
+fn diff_output_keeps_indented_verdicts_after_the_hunk() {
+    let fail = "        FAIL [   0.012s] mur-core agent::start::reaps";
+    let summary = "     Summary [   9.1s] 200 tests run: 199 passed, 1 failed, 0 skipped";
+    let mut o = vec![
+        "diff --git a/x b/x".to_string(),
+        "@@ -1,2 +1,2 @@".into(),
+        " same".into(),
+        "-old".into(),
+        "+new".into(),
+    ];
+    o.extend((0..200).map(|i| format!("        PASS [   0.010s] mur-core case_{i}")));
+    o.insert(100, fail.into());
+    o.push(summary.into());
+    o.extend((0..20).map(|i| format!("    trailing {i}")));
+    let out = compress(&o.join("\n"), ContentType::GitDiff);
+    assert!(out.contains(fail), "{out}");
+    assert!(out.contains(summary), "{out}");
+}
+
+/// Source text inside a hunk is not an outcome, whatever it says.
+#[test]
+fn diff_context_that_mentions_a_failure_is_still_trimmed() {
+    let mut o = vec!["diff --git a/x b/x".to_string(), "@@ -1,40 +1,41 @@".into()];
+    o.extend((0..40).map(|i| format!(" context {i}")));
+    o[20] = " assert FAILED here".into();
+    o.push("+new".into());
+    let out = compress(&o.join("\n"), ContentType::GitDiff);
+    assert!(!out.contains("assert FAILED here"), "{out}");
+}
+
+#[test]
+fn coloured_linker_and_go_failures_survive() {
+    for verdict in [
+        "test a::b ... \u{1b}[31mFAILED\u{1b}[0m",
+        "\u{1b}[1m\u{1b}[31merror[E0308]\u{1b}[0m\u{1b}[1m: mismatched types\u{1b}[0m",
+        "clang: error: linker command failed with exit code 1",
+        "collect2: error: ld returned 1 exit status",
+        "a.o: in function `main': undefined reference to `foo'",
+        "LINK : fatal error LNK1120: 1 unresolved externals",
+        "panic: runtime error: index out of range [3] with length 3",
+        "fatal error: all goroutines are asleep - deadlock!",
+        "test_login...FAILED",
+        "app:ERROR:cannot bind port",
+    ] {
+        let mut o: Vec<String> = (0..300).map(|i| format!("plain output {i}")).collect();
+        o[150] = verdict.into();
+        let out = compress(&o.join("\n"), ContentType::Generic);
+        assert!(out.contains(verdict), "lost {verdict:?} in:\n{out}");
+    }
+}
+
+/// Reading a source file must not report failures that never happened.
+#[test]
+fn source_code_is_not_a_failure() {
+    for code in [
+        "        Error::NotFound => None,",
+        "    tracing::event!(Level::ERROR, \"x\");",
+        "    logging.ERROR,",
+        "    error: Option<String>,",
+        "    FAILED::from(x)",
+    ] {
+        let mut o: Vec<String> = (0..300).map(|i| format!("    let v{i} = {i};")).collect();
+        o.splice(100..200, std::iter::repeat_n(code.to_string(), 100));
+        let out = compress(&o.join("\n"), ContentType::Generic);
+        assert!(!out.contains("not shown"), "{code:?} in:\n{out}");
+        assert!(!out.contains(code), "{code:?} in:\n{out}");
+    }
+}
+
+/// The "not shown" count is about what the reader sees, not the rescue cap.
+#[test]
+fn omitted_count_ignores_lines_that_are_shown() {
+    // The log compressor shows every ERROR line, past the rescue cap.
+    let mut o: Vec<String> = (0..100).map(|i| format!("ERROR boom {i}")).collect();
+    o.extend((0..2000).map(|i| format!("INFO step {i}")));
+    let out = compress(&o.join("\n"), ContentType::BuildLog);
+    assert!(out.contains("ERROR boom 50"), "{out}");
+    assert!(!out.contains("not shown"), "a shown line was counted");
+
+    // Plain text does leave some out, and says exactly how many.
+    let mut o: Vec<String> = (0..100).map(|i| format!("case_{i} ... FAILED")).collect();
+    o.extend((0..2000).map(|i| format!("plain output {i}")));
+    let out = compress(&o.join("\n"), ContentType::Generic);
+    let shown = out.lines().filter(|l| l.ends_with("FAILED")).count();
+    let note = format!("[{} more failure lines not shown]", 100 - shown);
+    assert!(out.contains(&note), "want {note:?} in:\n{out}");
 }

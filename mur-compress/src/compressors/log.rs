@@ -68,7 +68,7 @@ pub fn compress(
 
     let kept: Vec<String> = keep_idx.iter().map(|&i| items[i].clone()).collect();
     let mut body = collapse_repeats(&kept);
-    if let Some(note) = verdict.omitted_note() {
+    if let Some(note) = verdict.omitted_note(|i| keep_idx.binary_search(&i).is_ok()) {
         body.push_str(&note);
         body.push('\n');
     }
