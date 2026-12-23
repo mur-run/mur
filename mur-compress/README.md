@@ -13,6 +13,13 @@ A two-stage pipeline (reformat → offload) with content-type routing
 (search / log / diff / json / generic). A result is only kept if it actually pays
 off (the worth-it gate), so compression never inflates output.
 
+The lines that say how a command ended — failures, panics, compiler errors, test
+summaries, `[exit code: N]` — stay in the compressed text (bounded; a note says
+when some were left out). They are matched in the output, never by command name,
+so this is a best-effort match on common formats. It does not cover rows dropped
+when a large JSON array is collapsed: those are sampled, not searched for
+failures. Plain text also keeps `protect_head_lines` / `protect_tail_lines`.
+
 ## Manual use (MCP tools)
 
 - `mur_compress(content, query?)` → `{ compressed, hash, … }`

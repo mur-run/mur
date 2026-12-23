@@ -1,18 +1,21 @@
 //! Generic fallback: densify (trim trailing ws, collapse blank runs), offload
-//! the original to the CCR store, and return a short preview so the model can
+//! the original to the CCR store, and return a preview — head, tail, and the
+//! lines that say how the command ended ([`crate::verdict`]) — so the model can
 //! retrieve the full content when it needs it. Falls back to densify-only on
 //! store failure.
 
 use crate::ccr::CcrStore;
 use crate::tokenizer::TokenCounter;
 use crate::types::{CompressCtx, CompressError, CompressOutput, ContentType};
+use crate::verdict;
 
-/// Lines to preview before the offload marker.
-const PREVIEW_LINES: usize = 3;
+/// Outputs this short are shown whole; clipping their lines would hide most of
+/// the content.
+const MAX_WHOLE_LINES: usize = 3;
 
 pub fn compress(
     content: &str,
-    _ctx: &CompressCtx,
+    ctx: &CompressCtx,
     store: &CcrStore,
     tok: &dyn TokenCounter,
 ) -> Result<CompressOutput, CompressError> {
@@ -50,19 +53,42 @@ pub fn compress(
         }
     };
 
-    // Build preview: first N non-empty lines of densified text.
-    let preview_lines: Vec<&str> = densified
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .take(PREVIEW_LINES)
-        .collect();
-    let total_lines = densified.lines().count();
+    let lines: Vec<&str> = densified.lines().filter(|l| !l.trim().is_empty()).collect();
+    let n = lines.len();
+    let verdict = verdict::find(&lines);
+    let is_shown = |i: usize| {
+        i < ctx.config.protect_head_lines
+            || i >= n.saturating_sub(ctx.config.protect_tail_lines)
+            || verdict.keep.contains(&i)
+    };
+    let mut out = String::new();
+    let mut shown = 0;
+    let mut next = 0;
+    for (i, line) in lines.iter().enumerate() {
+        if !is_shown(i) {
+            continue;
+        }
+        if i > next {
+            out.push_str(&format!("[... {} lines ...]\n", i - next));
+        }
+        if n <= MAX_WHOLE_LINES {
+            out.push_str(line);
+        } else {
+            out.push_str(&verdict::clip(line));
+        }
+        out.push('\n');
+        shown += 1;
+        next = i + 1;
+    }
+    if let Some(note) = verdict.omitted_note(is_shown) {
+        out.push_str(&note);
+        out.push('\n');
+    }
     let token_count = tok.count(&densified);
-    let skipped = total_lines.saturating_sub(preview_lines.len());
+    let skipped = densified.lines().count().saturating_sub(shown);
 
-    let mut out = preview_lines.join("\n");
     out.push_str(&format!(
-        "\n[... {} lines, ~{} tokens archived. Retrieve: hash={}]",
+        "[... {} lines, ~{} tokens archived. Retrieve: hash={}]",
         skipped, token_count, hash
     ));
 
@@ -90,7 +116,7 @@ mod tests {
         };
         let input = "line one   \n\n\n\nline two\n\n\n\nline three\nline four\n";
         let out = compress(input, &ctx, &store, &HeuristicCounter).unwrap();
-        // Preview: first 3 non-empty densified lines
+        // Short enough that every line is in the head window.
         assert!(out.compressed.contains("line one"));
         assert!(out.compressed.contains("line two"));
         assert!(out.compressed.contains("line three"));
