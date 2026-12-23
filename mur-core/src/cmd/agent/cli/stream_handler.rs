@@ -191,6 +191,7 @@ fn dispatch_stream(app: &mut App, msg: StreamMsg, tx: &mpsc::Sender<StreamMsg>) 
             }
         }
         StreamMsg::Note(text) => app.push_system(text),
+        StreamMsg::Denied(text) => app.push_denied(text),
         StreamMsg::Expired { tool, retry } => {
             // The gate auto-denied `tool` at timeout before this approval
             // landed (#8). Stash the user's last message so [Ctrl+R] can

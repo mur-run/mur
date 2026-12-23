@@ -107,29 +107,25 @@ fn settled_reads_pending_then_answered() {
     assert_eq!(settled(&json!({}), "h1"), None, "not a listing");
 }
 
-/// The whole path over a real socket: the card waits while the agent still
-/// lists the call, and the answer given elsewhere arrives as one message.
+/// A running agent that answers one dial per entry: the method it must be
+/// asked for, and the `result` or `error` it sends back.
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
-async fn the_watcher_reports_an_answer_given_elsewhere() {
+fn agent_answering(replies: Vec<(&'static str, Value)>) -> tempfile::TempDir {
     use std::io::{BufRead, BufReader, Write};
     let tmp = tempfile::TempDir::new().unwrap();
     let sock = tmp.path().join("a.sock");
     let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
     std::thread::spawn(move || {
-        let answers = [
-            json!({ "pending": [{ "hitl_id": "h1" }], "answered": [] }),
-            json!({ "pending": [], "answered": [{ "hitl_id": "h1", "allow": true }] }),
-        ];
-        for result in answers {
+        for (method, mut reply) in replies {
             let (mut conn, _) = listener.accept().unwrap();
             let mut line = String::new();
             BufReader::new(conn.try_clone().unwrap())
                 .read_line(&mut line)
                 .unwrap();
             let asked: Value = serde_json::from_str(&line).unwrap();
-            assert_eq!(asked["method"], "hitl/pending");
-            let reply = json!({ "jsonrpc": "2.0", "id": asked["id"], "result": result });
+            assert_eq!(asked["method"], method);
+            reply["jsonrpc"] = json!("2.0");
+            reply["id"] = asked["id"].clone();
             writeln!(conn, "{reply}").unwrap();
         }
     });
@@ -142,6 +138,24 @@ async fn the_watcher_reports_an_answer_given_elsewhere() {
         "card_digest": "d", "capabilities": [],
     });
     std::fs::write(dir.join("running.lock"), lock.to_string()).unwrap();
+    tmp
+}
+
+/// The whole path over a real socket: the card waits while the agent still
+/// lists the call, and the answer given elsewhere arrives as one message.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_watcher_reports_an_answer_given_elsewhere() {
+    let tmp = agent_answering(vec![
+        (
+            "hitl/pending",
+            json!({ "result": { "pending": [{ "hitl_id": "h1" }], "answered": [] } }),
+        ),
+        (
+            "hitl/pending",
+            json!({ "result": { "pending": [], "answered": [{ "hitl_id": "h1", "allow": true }] } }),
+        ),
+    ]);
 
     let (tx, mut rx) = mpsc::channel(8);
     let start = Instant::now();
@@ -159,4 +173,76 @@ async fn the_watcher_reports_an_answer_given_elsewhere() {
         start.elapsed() >= CHECK_EVERY * 2,
         "reported while it waited"
     );
+}
+
+/// Press `n` on a shared card, let the agent answer the denial with `reply`,
+/// and return what the transcript gained: before the reply, and in all.
+#[cfg(unix)]
+async fn deny_shared_card(reply: Value) -> (Vec<String>, Vec<String>) {
+    let tmp = agent_answering(vec![("tool/hitl_respond", reply)]);
+    let (tx, mut rx) = mpsc::channel(8);
+    let mut app = App::test_fixture_unpersisted();
+    app.home = tmp.path().into();
+    app.agent = "coder".into();
+    app.current_task_id = None;
+    app.hitl = Some(req("h1"));
+    let from = app.messages.len();
+    let said = |app: &App| -> Vec<String> {
+        app.messages[from..]
+            .iter()
+            .map(|m| m.text.clone())
+            .collect()
+    };
+    handle_event(&mut app, press(KeyCode::Char('n')), &tx).await;
+    assert!(app.hitl.is_none(), "the card closes at once");
+    let before = said(&app);
+    let msg = tokio::time::timeout(Duration::from_secs(20), rx.recv())
+        .await
+        .expect("the outcome was never reported")
+        .unwrap();
+    handle_stream(&mut app, msg, &tx);
+    (before, said(&app))
+}
+
+/// Another window approved first and this one had not closed its card yet:
+/// the `n` pressed here lost, so the transcript must never say "denied".
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_denial_that_lost_to_another_window_is_never_shown_as_denied() {
+    let (before, all) = deny_shared_card(json!({
+        "error": { "code": -32014, "message": "approval already answered: approved" }
+    }))
+    .await;
+    assert!(
+        before.is_empty(),
+        "claimed an outcome too early: {before:?}"
+    );
+    assert_eq!(all, [note(SSH_SIGN_TOOL, Some(true))]);
+}
+
+/// A denial the agent accepted still leaves its row, and only one.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_denial_the_agent_accepted_is_shown_once() {
+    let (before, all) = deny_shared_card(json!({ "result": {} })).await;
+    assert!(
+        before.is_empty(),
+        "claimed an outcome too early: {before:?}"
+    );
+    assert_eq!(all.len(), 1, "{all:?}");
+    assert!(all[0].ends_with("— denied"), "{all:?}");
+}
+
+/// The "don't ask again" row on a card that cannot be remembered must not say
+/// it approved anything: another window may already have denied the call.
+#[tokio::test]
+async fn an_unrememberable_grant_does_not_claim_the_call_was_approved() {
+    let (tx, _rx) = mpsc::channel(8);
+    let mut app = App::test_fixture_unpersisted();
+    app.hitl = Some(req("h1"));
+    handle_event(&mut app, press(KeyCode::Char('2')), &tx).await;
+    assert!(app.hitl.is_none());
+    let line = last(&app);
+    assert!(line.contains("can't be remembered"), "{line}");
+    assert!(!line.contains("approved"), "{line}");
 }
