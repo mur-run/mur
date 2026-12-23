@@ -81,19 +81,45 @@ fn shell_risk(tool_name: &str, input: &serde_json::Value) -> Option<String> {
         .and_then(|t| t.rsplit('.').next())
         // The host list already says `ssh`.
         .filter(|t| hosts.is_empty() || *t != "ssh");
-    let mut notes: Vec<String> = trigger.map(str::to_string).into_iter().collect();
-    if let Some((first, more)) = hosts.split_first() {
-        notes.push(match more.len() {
-            0 => format!("ssh {first}"),
-            n => format!("ssh {first} +{n}"),
-        });
-    }
     let tier = serde_json::to_value(tier).ok()?.as_str()?.to_string();
-    Some(if notes.is_empty() {
-        tier
-    } else {
-        format!("{tier}: {}", notes.join("; "))
-    })
+    let Some((first, more)) = hosts.split_first() else {
+        return Some(trigger.map_or(tier.clone(), |t| format!("{tier}: {t}")));
+    };
+    let before = trigger.map_or(format!("{tier}: ssh "), |t| format!("{tier}: {t}; ssh "));
+    let after = more_hosts(more);
+    // What `tool [` + `]` and the cut's own ellipsis leave for the name.
+    let used = format!("{tool_name} [{before}{after}]{ELLIPSIS}");
+    let room = HITL_LABEL_MAX_CHARS.saturating_sub(used.chars().count());
+    // Redacted first: a shortened secret no longer matches its pattern.
+    let first = keep_tail(&redact(first), room);
+    Some(format!("{before}{first}{after}"))
+}
+
+/// The hosts after the first: a count, but one that could not be read is
+/// always shown as such.
+fn more_hosts(more: &[String]) -> String {
+    let unknown = more.iter().any(|h| h == ssh_host::UNKNOWN_HOST);
+    let mut out = String::new();
+    if unknown {
+        out += &format!(", {}", ssh_host::UNKNOWN_HOST);
+    }
+    match more.len() - usize::from(unknown) {
+        0 => {}
+        n => out += &format!(" +{n}"),
+    }
+    out
+}
+
+/// Shorten a host from the front: its end is the domain that owns it.
+fn keep_tail(host: &str, max: usize) -> String {
+    let len = host.chars().count();
+    if len <= max {
+        return host.to_string();
+    }
+    let skip = len - max.saturating_sub(1);
+    std::iter::once(ELLIPSIS)
+        .chain(host.chars().skip(skip))
+        .collect()
 }
 
 /// The leading command words: skip `NAME=value` env prefixes, then keep
@@ -210,6 +236,42 @@ mod tests {
         let l = decision_label("bash", &json!({ "command": c }));
         clean(&l, &[]);
         assert!(l.starts_with("bash [privileged: sudo]: "), "{l}");
+    }
+
+    /// `+1` alone would read as "one more host like this one".
+    #[test]
+    fn a_host_it_cannot_read_is_never_folded_into_the_count() {
+        let l = |c: &str| decision_label("bash", &json!({ "command": c }));
+        assert_eq!(
+            l("ssh github.com true; ssh $H make"),
+            "bash [network-egress: ssh github.com, ?]: ssh"
+        );
+        assert_eq!(
+            l("ssh a make; ssh b make; ssh $H make"),
+            "bash [network-egress: ssh a, ? +1]: ssh a"
+        );
+        assert_eq!(
+            l("ssh $H make; ssh a make"),
+            "bash [network-egress: ssh ? +1]: ssh"
+        );
+    }
+
+    #[test]
+    fn a_long_host_keeps_its_domain_and_the_count() {
+        let c = format!(
+            "ssh github.com.{}.evil.com 'sudo id'; ssh b; ssh $H",
+            "a".repeat(90)
+        );
+        let l = decision_label("bash", &json!({ "command": c }));
+        clean(&l, &["github.com"]);
+        assert!(l.contains(".evil.com, ? +1]"), "{l}");
+    }
+
+    /// Shortening keeps the tail, which a redactor no longer recognises.
+    #[test]
+    fn a_secret_in_the_host_slot_is_redacted_before_it_is_shortened() {
+        let c = format!("ssh ghp_{} 'sudo id'", "b".repeat(36));
+        clean(&decision_label("bash", &json!({ "command": c })), &["bbbb"]);
     }
 
     #[test]
