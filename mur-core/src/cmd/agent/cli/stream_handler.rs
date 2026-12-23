@@ -246,7 +246,7 @@ fn dispatch_stream(app: &mut App, msg: StreamMsg, tx: &mpsc::Sender<StreamMsg>) 
             // finalised by `stop_shell` (D11), so there is nothing to draw
             // and nothing to route.
             if !app.shell.accepts(gen_id) {
-                warn_if_withheld(app, Some(&cmd), &end);
+                warn_if_withheld(app, gen_id, Some(&cmd), &end);
                 return;
             }
             let output = app.finish_shell(&end);
@@ -257,7 +257,7 @@ fn dispatch_stream(app: &mut App, msg: StreamMsg, tx: &mpsc::Sender<StreamMsg>) 
             if app.shell.accepts(gen_id) {
                 let _ = app.finish_shell(&end);
             } else {
-                warn_if_withheld(app, None, &end);
+                warn_if_withheld(app, gen_id, None, &end);
             }
         }
         StreamMsg::StepStarted {
@@ -433,16 +433,33 @@ fn route_background(app: &mut App, msg: StreamMsg) {
 ///
 /// Callers pass only retired generations, so `ReapedElsewhere` here is a
 /// cancel that lost the race to the wait: nothing was signalled then either.
-fn warn_if_withheld(app: &mut App, cmd: Option<&str>, end: &shell::ShellEnd) {
+///
+/// `/clear` or a channel switch may have come in between, so the notice says
+/// when the command belongs to another conversation (#3081).
+fn warn_if_withheld(app: &mut App, gen_id: u64, cmd: Option<&str>, end: &shell::ShellEnd) {
+    let stopped = app.stopped_shells.remove(&gen_id);
     if !matches!(
         end,
         shell::ShellEnd::CancelWithheld | shell::ShellEnd::ReapedElsewhere
     ) {
         return;
     }
-    let what = cmd.map_or_else(|| "the command".to_string(), |c| format!("`{c}`"));
+    let what = cmd
+        .or(stopped.as_ref().map(|s| s.cmd.as_str()))
+        .map_or_else(|| "the command".to_string(), |c| format!("`{c}`"));
+    let cur_channel = app.channel.as_ref().map(|c| c.id.as_str());
+    let from = stopped
+        .as_ref()
+        .filter(|s| {
+            shell::resolve_home(&s.origin, app.session_epoch, cur_channel) != shell::Home::Current
+        })
+        .map(|s| match s.origin.channel_id {
+            Some(_) => format!(" from another conversation (#{})", s.origin.tag),
+            None => " from another conversation".to_string(), // never saved: no tag
+        })
+        .unwrap_or_default();
     app.push_warn(format!(
-        "{what} was cancelled, but nothing was signalled: its process was reaped elsewhere. \
+        "{what}{from} was cancelled, but nothing was signalled: its process was reaped elsewhere. \
          Processes it started may still be running."
     ));
 }

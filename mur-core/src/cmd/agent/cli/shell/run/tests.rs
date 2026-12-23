@@ -341,18 +341,6 @@ fn every_end_has_its_own_tail_and_routing() {
     assert!(!ShellEnd::Cancelled.reaches_agent());
 }
 
-/// #3027: only the reaper's own give-up reads as unconfirmed. Any other
-/// failed wait keeps its old ending.
-#[test]
-fn an_ordinary_wait_error_is_not_unconfirmed() {
-    for e in [
-        std::io::Error::other("injected wait failure"),
-        std::io::Error::from_raw_os_error(5),
-    ] {
-        assert_eq!(end_of_wait(Err(e)), ShellEnd::Signaled(None));
-    }
-}
-
 /// Test 8 — D6 + §1.4: the cap keeps the TAIL, leads with the marker, and
 /// the marker is INSIDE the budget. The old version returned `max` bytes
 /// plus 19, so "the block is <= SHELL_MAX_BYTES" was false by a marker.

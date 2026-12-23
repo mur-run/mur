@@ -73,6 +73,12 @@ pub struct HandoverRequest {
     pub _lock: Option<crate::cmd::agent::cli::login::LoginLock>,
 }
 
+/// A foreground command the user stopped, and where it was running.
+pub struct StoppedShell {
+    pub cmd: String,
+    pub origin: super::shell::JobOrigin,
+}
+
 /// The foreground `!cmd`, drawn in a live region under the transcript while
 /// it runs. It becomes one settled Shell card in `messages` when it ends.
 pub struct LiveShell {
@@ -246,6 +252,11 @@ pub struct App {
     pub shell: super::shell::ShellState,
     /// The foreground `!cmd`'s live output; `None` when nothing runs in front.
     pub live_shell: Option<LiveShell>,
+    /// Commands `stop_shell` ended, by generation, so a late notice can name
+    /// one and the conversation it ran in (#3081). Several can be waiting: a
+    /// second stop frees the slot before the first has reported. Each entry
+    /// goes when its own task reports.
+    pub stopped_shells: std::collections::HashMap<u64, StoppedShell>,
     /// Background `!cmd &` jobs (cap, routing, per-channel queue).
     pub jobs: super::shell::Jobs,
     /// #2712: agent turns this session moved to the background. A view for
@@ -518,6 +529,7 @@ impl App {
             ctrl_c_hint: false,
             shell: Default::default(),
             live_shell: None,
+            stopped_shells: Default::default(),
             jobs: Default::default(),
             bg_turns: Default::default(),
             session_epoch: 0,
