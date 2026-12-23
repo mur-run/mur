@@ -1,5 +1,5 @@
 //! The --plain non-TUI path, moved out of `mod.rs` for CLAUDE.md §4's
-//! 800-line rule. Pure movement: verbatim.
+//! 800-line rule.
 
 use super::*;
 use mur_common::hitl::surface::{AUTO_SURFACE, CLI_SURFACE};
