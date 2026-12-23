@@ -224,6 +224,11 @@ one refuses it.
 ```bash
 mur agent perm allow-pty coach                  # asks you for a literal yes; restart to apply
 mur pty run --timeout 30s -- ./my-tui --demo    # what the agent then runs: one program, one terminal
+mur pty start demo -- ./my-tui                  # or a terminal that stays open between commands
+mur pty send demo Down Enter                    # press keys in it
+mur pty wait demo --for 'Saved'                 # until the screen shows this
+mur pty capture demo                            # what the screen shows now
+mur pty stop demo
 ```
 
 → [Security and permissions](docs/guide/security.md)

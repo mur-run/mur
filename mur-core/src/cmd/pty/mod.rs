@@ -8,7 +8,9 @@
 //! sandbox this process is in. Neither this command nor the broker ever
 //! runs a program unconfined.
 
+mod keys;
 mod run;
+mod session;
 
 use anyhow::Result;
 use clap::Subcommand;
@@ -19,6 +21,9 @@ pub const DEFAULT_ROWS: u16 = 24;
 pub const DEFAULT_COLS: u16 = 80;
 /// How long `run` lets the program go before killing it.
 pub const DEFAULT_RUN_TIMEOUT: &str = "60s";
+
+/// How long `wait` waits for its regex.
+pub const DEFAULT_WAIT_TIMEOUT: &str = "30s";
 
 #[derive(Debug, Subcommand)]
 pub enum PtyAction {
@@ -40,6 +45,60 @@ pub enum PtyAction {
         #[arg(last = true, required = true, num_args = 1..)]
         cmd: Vec<String>,
     },
+    /// Start a program on a PTY that stays open between commands. It ends
+    /// with `stop`, or when the agent that started it stops.
+    Start {
+        /// Session name: letters, digits, `-` and `_`.
+        name: String,
+        #[arg(long, default_value_t = DEFAULT_ROWS)]
+        rows: u16,
+        #[arg(long, default_value_t = DEFAULT_COLS)]
+        cols: u16,
+        /// The program and its arguments.
+        #[arg(last = true, required = true, num_args = 1..)]
+        cmd: Vec<String>,
+    },
+    /// Type into a session. Arguments are tmux-style key names (`Enter`,
+    /// `C-c`, `Up`, `Escape`, `M-x`, `F1`); anything else is typed as is.
+    Send {
+        name: String,
+        /// Type every argument as is, even one that names a key.
+        #[arg(long)]
+        literal: bool,
+        #[arg(required = true, num_args = 1.., trailing_var_arg = true, allow_hyphen_values = true)]
+        keys: Vec<String>,
+    },
+    /// Print what the session's screen shows now.
+    Capture {
+        name: String,
+        /// The program's recent output bytes, escape sequences included.
+        #[arg(long)]
+        raw: bool,
+    },
+    /// Wait until the screen matches a regex. Exits 124 on timeout, 1 when
+    /// the program exits first. Text you typed is on the screen too.
+    Wait {
+        name: String,
+        #[arg(long = "for", value_name = "REGEX")]
+        pattern: String,
+        #[arg(long, default_value = DEFAULT_WAIT_TIMEOUT)]
+        timeout: String,
+    },
+    /// List open sessions.
+    List,
+    /// End a session and the program in it.
+    Stop { name: String },
+    /// The background process behind `start`.
+    #[command(hide = true)]
+    Hold {
+        name: String,
+        #[arg(long)]
+        rows: u16,
+        #[arg(long)]
+        cols: u16,
+        #[arg(last = true, required = true, num_args = 1..)]
+        cmd: Vec<String>,
+    },
 }
 
 /// Returns the exit code `mur` should exit with.
@@ -52,8 +111,7 @@ pub fn run(action: PtyAction) -> Result<i32> {
             timeout,
             cmd,
         } => {
-            let timeout = mur_common::limits::parse_duration(&timeout)
-                .ok_or_else(|| anyhow::anyhow!("--timeout {timeout:?}: not a duration"))?;
+            let timeout = parse_timeout(&timeout)?;
             let input = match input {
                 None => Vec::new(),
                 Some(p) if p.as_os_str() == "-" => {
@@ -67,7 +125,37 @@ pub fn run(action: PtyAction) -> Result<i32> {
             let pair = open_pair(rows, cols)?;
             run::run(pair, &cmd, &input, timeout, &mut std::io::stdout().lock())
         }
+        PtyAction::Start {
+            name,
+            rows,
+            cols,
+            cmd,
+        } => session::start(&name, rows, cols, &cmd),
+        PtyAction::Send {
+            name,
+            literal,
+            keys,
+        } => session::send(&name, keys, literal),
+        PtyAction::Capture { name, raw } => session::capture(&name, raw),
+        PtyAction::Wait {
+            name,
+            pattern,
+            timeout,
+        } => session::wait(&name, &pattern, parse_timeout(&timeout)?),
+        PtyAction::List => session::list(),
+        PtyAction::Stop { name } => session::stop(&name),
+        PtyAction::Hold {
+            name,
+            rows,
+            cols,
+            cmd,
+        } => session::holder::main(&name, rows, cols, &cmd),
     }
+}
+
+fn parse_timeout(s: &str) -> Result<std::time::Duration> {
+    mur_common::limits::parse_duration(s)
+        .ok_or_else(|| anyhow::anyhow!("--timeout {s:?}: not a duration"))
 }
 
 /// A PTY pair from wherever this platform gets one. A broker in the

@@ -159,7 +159,7 @@ pub enum Commands {
         #[command(subcommand)]
         action: crate::cmd::git_push::GitPushAction,
     },
-    /// Run programs on a pseudo-terminal from inside an agent: `run`
+    /// Run programs on a pseudo-terminal from inside an agent: `run` once, or `start` a session
     #[cfg(unix)]
     Pty {
         #[command(subcommand)]

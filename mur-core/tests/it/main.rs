@@ -96,6 +96,8 @@ mod profile_legacy_load;
 mod propagate_pull_only;
 mod pty_consent_in_script;
 mod pty_linux_agent_e2e;
+#[cfg(unix)]
+mod pty_session;
 mod qdrant_smoke;
 mod release_packaging;
 mod retrieve_unified;

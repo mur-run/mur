@@ -51,6 +51,18 @@ pub use pty::{PtyPair, open_local, set_window_size};
 /// it, and [`Client::from_env`] checks the number refers to a socket.
 pub const BROKER_FD_ENV: &str = "MUR_PTY_BROKER_FD";
 
+/// Environment variable carrying the read end of the runtime's lifeline pipe.
+///
+/// Only the runtime holds the write end and nothing is ever written, so the
+/// pipe becoming readable means the runtime is gone. `mur pty start` sessions
+/// outlive the bash call that made them and watch this to end with the agent.
+pub const LIFELINE_FD_ENV: &str = "MUR_PTY_LIFELINE_FD";
+
+/// Directory under an agent's scratch dir (`$TMPDIR`) that holds its
+/// `mur pty` sessions: sockets and auth tokens. The runtime's sandbox keeps
+/// every other agent out of it by this name, so both sides take it from here.
+pub const SESSION_DIR: &str = "mur-pty";
+
 /// Live pairs one broker hands out at once (spec Open Question 4).
 pub const DEFAULT_MAX_OPEN: usize = 8;
 

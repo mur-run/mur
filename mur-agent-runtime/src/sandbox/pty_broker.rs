@@ -236,7 +236,7 @@ fn await_ready(mut stdout: ChildStdout, timeout: Duration) -> io::Result<()> {
     }
 }
 
-fn clear_cloexec(fd: RawFd) -> io::Result<()> {
+pub(super) fn clear_cloexec(fd: RawFd) -> io::Result<()> {
     // SAFETY: plain fcntl on an fd the caller names.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
     if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) } < 0 {
