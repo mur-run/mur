@@ -304,51 +304,6 @@ fn compress_store_denies(chain: &crate::sandbox::launch_chain::LaunchChain) -> V
         .collect()
 }
 
-/// Read and write denies on every other agent's `mur pty` session dir
-/// (`<mur_home>/tmp/<agent>/mur-pty`). Reads are allowed by default and all
-/// agents share one uid, so mode 0600 alone does not protect the token that
-/// guards a session. Same `require-not` carve-out, and the same reason for
-/// it, as [`compress_store_denies`].
-fn pty_session_denies(chain: &crate::sandbox::launch_chain::LaunchChain) -> Vec<String> {
-    let aliases = |p: PathBuf| crate::sandbox::policy::with_resolved_aliases(vec![p]);
-    let own: String = chain
-        .own_scratch_dir()
-        .into_iter()
-        .flat_map(aliases)
-        .map(|o| {
-            format!(
-                " (require-not (subpath \"{}\"))",
-                sbpl_escape(&o.to_string_lossy())
-            )
-        })
-        .collect();
-    let dir = mur_pty::SESSION_DIR;
-    aliases(chain.scratch_root())
-        .iter()
-        .flat_map(|root| {
-            let root = root.to_string_lossy();
-            // The regex only pins the depth; `subpath` pins the tree. So a
-            // character that could mean something to the regex (or close the
-            // literal) may safely become a wildcard.
-            let pattern: String = root
-                .chars()
-                .map(|c| match c {
-                    '/' | '-' | '_' => c.to_string(),
-                    c if c.is_ascii_alphanumeric() => c.to_string(),
-                    c if c.is_ascii() => ".".to_string(),
-                    _ => ".+".to_string(),
-                })
-                .collect();
-            let root = sbpl_escape(&root);
-            ["file-read*", "file-write*"].map(|op| {
-                format!(
-                    "(deny {op} (require-all (subpath \"{root}\") (regex #\"^{pattern}/[^/]+/{dir}(/|$)\"){own}))"
-                )
-            })
-        })
-        .collect()
-}
-
 pub fn build_sbpl_profile(policy: &SandboxPolicy) -> String {
     let mut lines = vec![
         "(version 1)".to_string(),
@@ -472,7 +427,8 @@ pub fn build_sbpl_profile(policy: &SandboxPolicy) -> String {
         lines.push(format!("(deny file-write* (subpath \"{p}\"))"));
     }
     lines.extend(compress_store_denies(&policy.launch_chain));
-    lines.extend(pty_session_denies(&policy.launch_chain));
+    lines.extend(scratch::scratch_denies(policy));
+    lines.extend(scratch::pty_session_denies(&policy.launch_chain));
     lines.extend(user_tty_read_denies());
 
     // Agent-owned PTYs: after the user-tty read deny, or last-match-wins
@@ -729,6 +685,7 @@ mod own_home_deny_tests;
 mod pty_session_tests;
 #[cfg(test)]
 mod pty_tests;
+mod scratch;
 #[cfg(test)]
 mod strict_e2e_tests;
 #[cfg(test)]

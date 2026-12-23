@@ -402,8 +402,10 @@
   the agent stops, however it stops. Only the agent that started it can use it:
   each session is guarded by a token file in the agent's scratch directory
   (`~/.mur/tmp/<agent>/mur-pty/`), which the sandbox keeps every other agent from
-  reading or writing. Other files in a scratch directory do not have that
-  protection on macOS, where other agents can read them. If the helper could
+  reading or writing. The rest of a scratch directory is closed to other agents
+  too, except for a path inside it that you granted or a git worktree there of a
+  repository you granted. An agent sees a worktree created after it started only
+  once it restarts; use `~/.mur/shared/` to hand files over. If the helper could
   not start, the agent runs without PTYs and `mur agent runtime-doctor` shows `pty: on
   (broker down)`. FreeBSD has no agent sandbox at all, so there the agent is
   not confined either way and doctor says `pty: on (no sandbox on this
