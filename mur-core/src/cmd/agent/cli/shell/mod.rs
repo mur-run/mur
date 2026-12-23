@@ -200,6 +200,11 @@ impl ShellState {
         gen_id != NO_GEN && gen_id == self.fg_gen
     }
 
+    /// The generation the slot holds, retired or not.
+    pub fn slot_gen(&self) -> Option<u64> {
+        self.slot.gen_id()
+    }
+
     /// A fresh generation, for a command that never holds the foreground
     /// slot (a `!cmd &` job).
     pub fn alloc_gen(&mut self) -> u64 {

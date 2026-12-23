@@ -96,6 +96,9 @@ pub enum ShellEnd {
     /// was attempted to end it (#3007). The real status is unknown, and the
     /// card says so, along with what became of the kill (#3027, #3021).
     Unconfirmed { kill: GroupKill },
+    /// It ended or was lost track of, and nobody here saw how (#3082). Holds
+    /// the wait's error when there was one.
+    Unknown(Option<String>),
 }
 
 impl ShellEnd {
@@ -118,6 +121,8 @@ impl ShellEnd {
             ShellEnd::Unconfirmed { kill } => {
                 Some(format!("[exit status unknown; {}]", kill.describe()))
             }
+            ShellEnd::Unknown(Some(e)) => Some(format!("[exit status unknown: {e}]")),
+            ShellEnd::Unknown(None) => Some("[exit status unknown]".to_string()),
         }
     }
 
@@ -589,16 +594,15 @@ fn end_of(status: std::process::ExitStatus) -> ShellEnd {
     }
 }
 
-/// Judge a finished wait. A wait that gave up without seeing the exit, or
-/// found the child reaped elsewhere, says so instead of passing for a job that
-/// a signal ended (#3027, #3052).
+/// Judge a finished wait. A failed one never saw the exit, so it says so
+/// instead of passing for a job that a signal ended (#3027, #3052, #3082).
 pub(super) fn end_of_wait(waited: std::io::Result<std::process::ExitStatus>) -> ShellEnd {
     match waited {
         Ok(status) => end_of(status),
         Err(e) => match super::unconfirmed::unconfirmed_kill(&e) {
             Some(kill) => ShellEnd::Unconfirmed { kill },
             None if super::unconfirmed::reaped_elsewhere(&e) => ShellEnd::ReapedElsewhere,
-            None => ShellEnd::Signaled(None),
+            None => ShellEnd::Unknown(Some(e.to_string())),
         },
     }
 }
@@ -681,10 +685,8 @@ pub async fn run(
                 }
             }
             r = &mut done_rx => {
-                end = Some(match r {
-                    Ok(waited) => end_of_wait(waited),
-                    Err(_) => ShellEnd::Signaled(None),
-                });
+                // Err: the waiter task went away without a result.
+                end = Some(r.map_or(ShellEnd::Unknown(None), end_of_wait));
                 break;
             }
             _ = &mut cancel, if !cancelled => {
@@ -722,7 +724,7 @@ pub async fn run(
     if cancelled {
         super::unconfirmed::end_of_cancel(end.as_ref(), signalled)
     } else {
-        end.unwrap_or(ShellEnd::Signaled(None))
+        end.unwrap_or(ShellEnd::Unknown(None))
     }
 }
 

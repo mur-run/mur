@@ -281,6 +281,11 @@ pub(super) fn start_turn(
 /// left to run a grace timer. Nothing is routed to the agent either way: the
 /// user stopped this on purpose (D4).
 pub(super) fn stop_shell(app: &mut App, hard: bool) {
+    // Read first: `cancel` can empty the slot, `finish_shell` the live card.
+    let stopped = app
+        .shell
+        .slot_gen()
+        .zip(app.running_shell_command().map(str::to_string));
     if !shell::cancel(&mut app.shell, hard) {
         return; // nothing was running
     }
@@ -288,6 +293,15 @@ pub(super) fn stop_shell(app: &mut App, hard: bool) {
     // rendering as live), and persist. The late `ShellDone` will be dropped
     // by the generation check, so this is the only chance to do it.
     let _ = app.finish_shell(&shell::ShellEnd::Cancelled);
+    // `None` for a command already stopped once: keep what that stop noted.
+    // Taken after the card, whose write can give the conversation its channel.
+    if let Some((gen_id, cmd)) = stopped {
+        app.stopped_shell = Some(super::app::StoppedShell {
+            gen_id,
+            cmd,
+            origin: jobs_cmd::origin_now(app),
+        });
+    }
 }
 
 /// Route a finished `!cmd`'s output: start a turn, steer the live one, or

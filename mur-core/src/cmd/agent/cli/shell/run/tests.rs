@@ -342,14 +342,19 @@ fn every_end_has_its_own_tail_and_routing() {
 }
 
 /// #3027: only the reaper's own give-up reads as unconfirmed. Any other
-/// failed wait keeps its old ending.
+/// failed wait is unknown, with its error, and never names a signal (#3082).
 #[test]
 fn an_ordinary_wait_error_is_not_unconfirmed() {
     for e in [
         std::io::Error::other("injected wait failure"),
         std::io::Error::from_raw_os_error(5),
     ] {
-        assert_eq!(end_of_wait(Err(e)), ShellEnd::Signaled(None));
+        let why = e.to_string();
+        let end = end_of_wait(Err(e));
+        assert_eq!(end, ShellEnd::Unknown(Some(why.clone())));
+        let tail = end.card_tail().expect("a tail");
+        assert_eq!(tail, format!("[exit status unknown: {why}]"));
+        assert!(end.reaches_agent());
     }
 }
 

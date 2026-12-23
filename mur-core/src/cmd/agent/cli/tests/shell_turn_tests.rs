@@ -423,9 +423,74 @@ async fn a_withheld_cancel_is_reported_after_the_card_closed() {
         assert_eq!(note.role, Role::System);
         assert!(note.text.contains("nothing was signalled"), "{}", note.text);
         assert!(note.text.contains("may still be running"), "{}", note.text);
-        assert_eq!(note.text.contains("sleep 60"), !card_only);
+        assert!(note.text.contains("`sleep 60`"), "{}", note.text);
+        assert!(!note.text.contains("another conversation"), "{}", note.text);
         assert!(!app.streaming, "no turn was started");
         app.append_shell_output("two");
         assert_eq!(app.finish_shell(&shell::ShellEnd::Exited(0)), "one two");
+    }
+}
+
+/// #3081: `/clear` or a channel switch can come between the stop and its
+/// report. The notice still shows, names the command, and says where it ran.
+/// Back in the command's own conversation, it does not.
+#[tokio::test]
+async fn a_withheld_cancel_names_its_conversation_after_a_move() {
+    for card_only in [false, true] {
+        for (step, away) in [("clear", true), ("switch", true), ("back", false)] {
+            let (tx, _rx) = mpsc::channel(16);
+            let mut app = App::test_fixture();
+            app.begin_user_turn("target");
+            app.finish_agent_turn("ok".into(), None);
+            let target = app.channel.as_ref().expect("channel").id.clone();
+            app.start_new_session(Session::create(&app.home, &app.agent).unwrap());
+            app.begin_user_turn("source");
+            app.finish_agent_turn("ok".into(), None);
+            let source = app.channel.as_ref().expect("channel").clone();
+            let (c_tx, _c_rx) = tokio::sync::oneshot::channel();
+            let gen_id = app
+                .shell
+                .begin(shell::OwnedPid::unowned(0), c_tx)
+                .expect("slot");
+            app.begin_shell("sleep 60");
+            handle_ctrl_c(&mut app, &tx);
+            if step == "clear" {
+                handle_slash(&mut app, SlashCmd::Clear, &tx).await;
+            } else {
+                // What every switch path does: stop (a no-op by now), move.
+                stop_shell(&mut app, false);
+                app.switch_channel(&target).expect("switch");
+            }
+            if step == "back" {
+                app.switch_channel(&source.id).expect("switch back");
+            }
+            let before = app.messages.len();
+
+            let end = shell::ShellEnd::CancelWithheld;
+            let done = if card_only {
+                StreamMsg::ShellCardDone { gen_id, end }
+            } else {
+                StreamMsg::ShellDone {
+                    gen_id,
+                    cmd: "sleep 60".into(),
+                    end,
+                }
+            };
+            handle_stream(&mut app, done, &tx);
+
+            let case = format!("{step}, card_only={card_only}");
+            assert_eq!(app.messages.len(), before + 1, "{case}");
+            let text = &app.messages.last().expect("note").text;
+            assert!(text.contains("`sleep 60`"), "{case}: {text}");
+            assert!(text.contains("may still be running"), "{case}: {text}");
+            assert_eq!(
+                text.contains("another conversation"),
+                away,
+                "{case}: {text}"
+            );
+            let tag = slash_cmds::handle_of(source.ordinal, &source.handle);
+            assert_eq!(text.contains(&tag), away, "{case}: {text}");
+            assert!(app.stopped_shell.is_none(), "{case}: note kept");
+        }
     }
 }
