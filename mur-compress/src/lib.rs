@@ -7,6 +7,7 @@ pub mod ccr;
 pub mod compressors;
 pub mod config;
 pub mod detect;
+mod hunk;
 pub mod memory_block;
 pub mod memory_budget;
 pub mod memory_ux;

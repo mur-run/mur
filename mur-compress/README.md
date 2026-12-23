@@ -20,6 +20,10 @@ so this is a best-effort match on common formats. It does not cover rows dropped
 when a large JSON array is collapsed: those are sampled, not searched for
 failures. Plain text also keeps `protect_head_lines` / `protect_tail_lines`.
 
+In a diff, every changed line is kept, including both sides of a merge
+conflict. A gap marked `unchanged lines` holds only context counted from the hunk
+headers; anything else left out is marked `lines omitted`.
+
 ## Manual use (MCP tools)
 
 - `mur_compress(content, query?)` → `{ compressed, hash, … }`

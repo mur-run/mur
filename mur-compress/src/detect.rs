@@ -5,6 +5,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 use crate::config::CompressConfig;
+use crate::hunk::{self, Kind};
 use crate::types::ContentType;
 
 static SEARCH_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[^\s:]+:\d+:").unwrap());
@@ -29,13 +30,9 @@ pub fn detect_content_type(content: &str, cfg: &CompressConfig) -> ContentType {
         return ContentType::Json;
     }
 
-    // Git diff: structural markers.
-    if content.contains("diff --git")
-        || content
-            .lines()
-            .any(|l| l.starts_with("@@ ") || l.starts_with("@@-"))
-        || (content.contains("\n--- ") && content.contains("\n+++ "))
-    {
+    // Git diff: a hunk that parses, not text that mentions one.
+    let all: Vec<&str> = content.lines().collect();
+    if hunk::classify(&all).contains(&Kind::Change) {
         return ContentType::GitDiff;
     }
 
