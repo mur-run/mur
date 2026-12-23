@@ -1,0 +1,111 @@
+//! tmux-style key names for `mur pty send`.
+
+/// The bytes a terminal sends for `args`. An argument that is not a key name
+/// is typed as is; `literal` types all of them as is. `app_cursor` is the
+/// terminal's application-cursor mode, which changes the arrow keys.
+pub fn encode(args: &[String], literal: bool, app_cursor: bool) -> Vec<u8> {
+    args.iter()
+        .flat_map(|a| {
+            (!literal)
+                .then(|| key(a, app_cursor))
+                .flatten()
+                .unwrap_or_else(|| a.as_bytes().to_vec())
+        })
+        .collect()
+}
+
+fn key(name: &str, app_cursor: bool) -> Option<Vec<u8>> {
+    if let Some(c) = name.strip_prefix("C-") {
+        return control(c).map(|b| vec![b]);
+    }
+    if let Some(rest) = name.strip_prefix("M-") {
+        let inner = key(rest, app_cursor).or_else(|| {
+            let one = rest.chars().count() == 1;
+            one.then(|| rest.as_bytes().to_vec())
+        })?;
+        return Some([b"\x1b".to_vec(), inner].concat());
+    }
+    let cursor = |c: char| {
+        let intro = if app_cursor { "\x1bO" } else { "\x1b[" };
+        format!("{intro}{c}").into_bytes()
+    };
+    Some(match name {
+        "Enter" => b"\r".to_vec(),
+        "Tab" => b"\t".to_vec(),
+        "BTab" => b"\x1b[Z".to_vec(),
+        "Escape" => b"\x1b".to_vec(),
+        "Space" => b" ".to_vec(),
+        "BSpace" => b"\x7f".to_vec(),
+        "Up" => cursor('A'),
+        "Down" => cursor('B'),
+        "Right" => cursor('C'),
+        "Left" => cursor('D'),
+        "Home" => cursor('H'),
+        "End" => cursor('F'),
+        "IC" | "Insert" => b"\x1b[2~".to_vec(),
+        "DC" | "Delete" => b"\x1b[3~".to_vec(),
+        "PPage" | "PageUp" | "PgUp" => b"\x1b[5~".to_vec(),
+        "NPage" | "PageDown" | "PgDn" => b"\x1b[6~".to_vec(),
+        "F1" => b"\x1bOP".to_vec(),
+        "F2" => b"\x1bOQ".to_vec(),
+        "F3" => b"\x1bOR".to_vec(),
+        "F4" => b"\x1bOS".to_vec(),
+        "F5" => b"\x1b[15~".to_vec(),
+        "F6" => b"\x1b[17~".to_vec(),
+        "F7" => b"\x1b[18~".to_vec(),
+        "F8" => b"\x1b[19~".to_vec(),
+        "F9" => b"\x1b[20~".to_vec(),
+        "F10" => b"\x1b[21~".to_vec(),
+        "F11" => b"\x1b[23~".to_vec(),
+        "F12" => b"\x1b[24~".to_vec(),
+        _ => return None,
+    })
+}
+
+/// The control character for the key after `C-`.
+fn control(key: &str) -> Option<u8> {
+    if key == "Space" {
+        return Some(0);
+    }
+    let [b] = key.as_bytes() else {
+        return None;
+    };
+    match b.to_ascii_uppercase() {
+        b'?' => Some(0x7f),
+        c @ b'@'..=b'_' => Some(c & 0x1f),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn enc(args: &[&str], literal: bool, app: bool) -> Vec<u8> {
+        let args: Vec<String> = args.iter().map(ToString::to_string).collect();
+        encode(&args, literal, app)
+    }
+
+    #[test]
+    fn names_become_keys_and_the_rest_is_typed() {
+        assert_eq!(enc(&["echo hi", "Enter"], false, false), b"echo hi\r");
+        assert_eq!(enc(&["C-c", "C-[", "C-Space"], false, false), b"\x03\x1b\0");
+        assert_eq!(enc(&["M-x", "M-Enter"], false, false), b"\x1bx\x1b\r");
+        // Not key names after all.
+        assert_eq!(
+            enc(&["C-foo", "M-foo", "C-"], false, false),
+            b"C-fooM-fooC-"
+        );
+    }
+
+    #[test]
+    fn literal_never_translates() {
+        assert_eq!(enc(&["Enter", "C-c"], true, false), b"EnterC-c");
+    }
+
+    #[test]
+    fn arrows_follow_application_cursor_mode() {
+        assert_eq!(enc(&["Up"], false, false), b"\x1b[A");
+        assert_eq!(enc(&["Up"], false, true), b"\x1bOA");
+    }
+}

@@ -6,6 +6,8 @@ pub mod ppid_oracle;
 pub mod protected;
 #[cfg(unix)]
 pub mod pty_broker;
+#[cfg(unix)]
+pub mod pty_lifeline;
 pub mod reqwest_guard;
 pub mod sealed_exec;
 pub mod search_dirs;

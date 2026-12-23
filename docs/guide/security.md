@@ -395,8 +395,16 @@
   there; the agent uses `mur pty run -- <program>` instead, which works the same
   on macOS. The command types `--input FILE|-` into the terminal, prints what
   the program shows, and exits with the program's status (124 if it outlived
-  `--timeout`, 60s by default; 128+N if signal N ended it). If the helper could
-  not start, the agent runs without PTYs and `mur agent doctor` shows `pty: on
+  `--timeout`, 60s by default; 128+N if signal N ended it). For a program the
+  agent has to work with step by step, `mur pty start <name> -- <program>` keeps
+  the terminal open between commands, and `send`, `capture`, `wait`, `list` and
+  `stop` drive it. Such a session runs inside the agent's sandbox and ends when
+  the agent stops, however it stops. Only the agent that started it can use it:
+  each session is guarded by a token file in the agent's scratch directory
+  (`~/.mur/tmp/<agent>/mur-pty/`), which the sandbox keeps every other agent from
+  reading or writing. Other files in a scratch directory do not have that
+  protection on macOS, where other agents can read them. If the helper could
+  not start, the agent runs without PTYs and `mur agent runtime-doctor` shows `pty: on
   (broker down)`. FreeBSD has no agent sandbox at all, so there the agent is
   not confined either way and doctor says `pty: on (no sandbox on this
   platform: nothing is enforced)`. A path you list under `fs_deny` (for example

@@ -375,7 +375,10 @@ async fn child_env_is_exactly_the_spec_env() {
 #[tokio::test]
 async fn a_full_lane_reclaims_an_idle_job_but_not_an_attended_one() {
     let dir = tempfile::tempdir().unwrap();
-    let t = JobTable::with_idle_after(Duration::from_millis(300));
+    // Long enough that a loaded runner still fills the lane before the first
+    // job counts as idle.
+    let idle_after = Duration::from_secs(3);
+    let t = JobTable::with_idle_after(idle_after);
     let ids: Vec<String> = (0..MAX_JOBS)
         .map(|_| t.spawn(spec("sleep 60", dir.path(), None)).unwrap())
         .collect();
@@ -384,7 +387,7 @@ async fn a_full_lane_reclaims_an_idle_job_but_not_an_attended_one() {
         t.spawn(spec("sleep 60", dir.path(), None)),
         Err(JobError::TooMany(_))
     ));
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    tokio::time::sleep(idle_after + Duration::from_millis(100)).await;
     // Keep all but the first attended.
     for id in &ids[1..] {
         t.poll(id, Duration::ZERO).await.unwrap();

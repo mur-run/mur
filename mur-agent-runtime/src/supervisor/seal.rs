@@ -447,6 +447,10 @@ pub(super) fn prepare_and_seal(
     // `/dev/ptmx` is still openable; the seal never grants it by path.
     // The policy's `pty`, not the profile's: a user `fs_deny` may withhold it.
     let pty_broker = pty_broker_before_seal(policy.pty);
+    #[cfg(unix)]
+    if policy.pty {
+        crate::sandbox::pty_lifeline::install();
+    }
     let sandbox_record = match crate::sandbox::apply_built(&policy, agent_home) {
         Ok(status) => {
             if !status.enforcing && fail_closed {

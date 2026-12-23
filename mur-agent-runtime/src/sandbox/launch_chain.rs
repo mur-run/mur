@@ -162,6 +162,9 @@ impl LaunchChain {
         if let Some(reason) = self.protects_compress_store(path) {
             return Some(reason);
         }
+        if let Some(reason) = self.protects_pty_session(path) {
+            return Some(reason);
+        }
         None
     }
 
@@ -216,6 +219,9 @@ impl LaunchChain {
         if let Some(reason) = self.protects_compress_store(path) {
             return Some(reason);
         }
+        if let Some(reason) = self.protects_pty_session(path) {
+            return Some(reason);
+        }
         None
     }
 
@@ -253,6 +259,53 @@ impl LaunchChain {
     /// This agent's own CCR store, `<mur_home>/compress-agents/<name>`.
     pub fn own_compress_store(&self) -> Option<PathBuf> {
         mur_compress::store_path::store_dir_for_home(&self.agent_home)
+    }
+
+    /// `<mur_home>/tmp`, the parent of every agent's scratch dir.
+    pub fn scratch_root(&self) -> PathBuf {
+        self.mur_home.join(crate::agent_paths::SCRATCH_ROOT)
+    }
+
+    /// This agent's own scratch dir, whose PTY sessions it may use.
+    pub fn own_scratch_dir(&self) -> Option<PathBuf> {
+        crate::agent_paths::agent_scratch_dir(&self.agent_home).ok()
+    }
+
+    /// Another agent's `mur pty` sessions (`<mur_home>/tmp/<agent>/mur-pty`).
+    /// The token in there is the only thing a session checks, so reading it
+    /// is enough to type into a program running with that agent's sandbox.
+    ///
+    /// Exactly that depth: a checkout elsewhere in a scratch dir may hold an
+    /// unrelated directory of the same name.
+    fn protects_pty_session(&self, path: &Path) -> Option<&'static str> {
+        let rest = path.strip_prefix(self.scratch_root()).ok()?;
+        let mut parts = rest.components().map(|c| c.as_os_str());
+        let agent = parts.next()?;
+        (Some(agent) != self.agent_home.file_name()
+            && parts.next().is_some_and(|d| d == mur_pty::SESSION_DIR))
+        .then_some(
+            "another agent's PTY sessions — the token there lets its holder \
+             drive a terminal that runs with that agent's permissions",
+        )
+    }
+
+    /// Would a grant of `path` take in another agent's PTY sessions? True for
+    /// the scratch root or anything above it, a sibling's scratch dir, and
+    /// the session dir itself. By shape, not by listing the disk, so a
+    /// sibling created after the seal is covered.
+    fn grant_reaches_pty_session(&self, path: &Path) -> bool {
+        // Grants arrive resolved too, so the root is compared in both forms.
+        spellings(&self.scratch_root()).iter().any(|root| {
+            if root.starts_with(path) {
+                return true;
+            }
+            let Ok(rest) = path.strip_prefix(root) else {
+                return false;
+            };
+            let mut parts = rest.components().map(|c| c.as_os_str());
+            parts.next() != self.agent_home.file_name()
+                && parts.next().is_none_or(|d| d == mur_pty::SESSION_DIR)
+        })
     }
 
     /// The user's credentials, which no agent has a reason to read.
@@ -584,9 +637,10 @@ impl LaunchChain {
                 return true;
             }
             !forms.iter().any(|f| {
-                protected
-                    .iter()
-                    .any(|p| p.starts_with(f) || f.starts_with(p))
+                self.grant_reaches_pty_session(f)
+                    || protected
+                        .iter()
+                        .any(|p| p.starts_with(f) || f.starts_with(p))
             })
         })
     }
@@ -716,6 +770,8 @@ pub fn is_overbroad_grant_root(path: &Path, home: &Path) -> bool {
 
 #[cfg(test)]
 mod compress_store_tests;
+#[cfg(all(test, unix))]
+mod pty_session_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

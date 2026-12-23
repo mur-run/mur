@@ -463,6 +463,53 @@ async fn a_broker_that_dies_under_a_running_agent_is_reaped_and_reported() {
     assert!(out.contains("still-42"), "agent stopped working: {out}");
 }
 
+/// A `mur pty start` session survives the bash call that made it, and ends
+/// with the agent even when the runtime is SIGKILLed.
+#[tokio::test]
+async fn a_session_outlives_its_bash_call_but_not_the_agent() {
+    let Some((bin, mur)) = binaries() else {
+        return;
+    };
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let (mut child, mut s) = start_agent(&bin, &mur, &root, &profile(true, &mur, &[], &[]));
+    let m = mur.display();
+    let out = s
+        .bash(
+            1,
+            &format!("'{m}' pty start s -- sh -c 'echo pid=$$.; read x; echo got=$x.; read y'"),
+        )
+        .await;
+    assert!(out.contains("started s"), "{out}");
+    let out = s
+        .bash(
+            2,
+            &format!(
+                "'{m}' pty send s hello Enter && '{m}' pty wait s --for '^got=hello' \\
+                 && '{m}' pty capture s"
+            ),
+        )
+        .await;
+    assert!(out.contains("got=hello."), "{out}");
+    let pid: u32 = out
+        .split_once("pid=")
+        .and_then(|(_, r)| r.split_once('.'))
+        .and_then(|(p, _)| p.parse().ok())
+        .unwrap_or_else(|| panic!("no pid in {out}"));
+    assert!(alive(pid), "control: the program must be running");
+
+    child.start_kill().unwrap();
+    let _ = tokio::time::timeout(REAP_BUDGET, child.wait()).await;
+    let start = Instant::now();
+    while alive(pid) {
+        assert!(
+            start.elapsed() < REAP_BUDGET,
+            "session program {pid} outlived its SIGKILLed runtime by {REAP_BUDGET:?}"
+        );
+        tokio::time::sleep(POLL).await;
+    }
+}
+
 /// `mur agent runtime-doctor` over the MUR home `root`, both streams.
 fn doctor(mur: &Path, root: &Path) -> String {
     let out = std::process::Command::new(mur)

@@ -145,6 +145,11 @@ rustix = { version = "1.1", features = ["fs"] }
 mur-git-broker = { path = "../mur-git-broker" }
 # PTY broker client and in-process openpty for `mur pty`.
 mur-pty = { path = "../mur-pty" }
+# Terminal emulator behind `mur pty capture`.
+# 0.16 needs unicode-width >= 0.2.1, which ratatui 0.29 pins below.
+vt100 = "0.15"
+# The parser vt100 is built on; answers the queries vt100 0.15 drops.
+vte = "0.11"
 
 [features]
 default = ["cli", "server", "sources"]

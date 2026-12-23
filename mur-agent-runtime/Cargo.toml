@@ -34,6 +34,9 @@ doc = false
 path = "src/lib.rs"
 
 [dependencies]
+# Every platform: the file-tool gate names its session dir. The PTY code
+# itself is unix-only inside the crate.
+mur-pty = { path = "../mur-pty" }
 mur-common = { path = "../mur-common" }
 mur-mcp-proto = { path = "../mur-mcp-proto" }
 mur-compress = { path = "../mur-compress" }
@@ -132,7 +135,6 @@ birdcage = "0.8"
 libc = "0.2"
 # Unix-only like the crate itself (it is an empty lib on Windows).
 mur-git-broker = { path = "../mur-git-broker" }
-mur-pty = { path = "../mur-pty" }
 
 # ───── B1 sandbox ─────
 [target.'cfg(target_os = "linux")'.dependencies]

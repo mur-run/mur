@@ -102,16 +102,23 @@ fn reap_killed(
     Ok(())
 }
 
-fn exit_code(s: ExitStatus) -> i32 {
+pub(super) fn exit_code(s: ExitStatus) -> i32 {
     s.code()
         .or_else(|| s.signal().map(|n| SIGNAL_EXIT_BASE + n))
         .unwrap_or(1)
 }
 
 fn spawn_on(slave: &OwnedFd, program: &str, args: &[String]) -> Result<std::process::Child> {
-    let fd = slave.as_raw_fd();
     let mut cmd = Command::new(program);
     cmd.args(args);
+    spawn_command_on(slave, cmd)
+}
+
+/// Start `cmd` as the leader of a new session with `slave` as its
+/// controlling terminal and stdio.
+pub(super) fn spawn_command_on(slave: &OwnedFd, mut cmd: Command) -> Result<std::process::Child> {
+    let fd = slave.as_raw_fd();
+    let program = cmd.get_program().to_string_lossy().into_owned();
     // SAFETY: only async-signal-safe calls between fork and exec.
     unsafe {
         cmd.pre_exec(move || {

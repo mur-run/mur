@@ -299,6 +299,8 @@ impl JobTable {
         // Spec 2026-12-06 D2L: only bash children may reach the PTY broker.
         #[cfg(unix)]
         crate::sandbox::pty_broker::arm_child(&mut cmd);
+        #[cfg(unix)]
+        crate::sandbox::pty_lifeline::arm_child(&mut cmd);
         let mut child = cmd.spawn().map_err(JobError::Spawn)?;
         let pid = child.id().unwrap_or(0);
         let id = format!("j-{}", uuid::Uuid::now_v7());
