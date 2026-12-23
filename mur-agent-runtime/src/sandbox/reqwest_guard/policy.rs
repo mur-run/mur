@@ -173,7 +173,7 @@ fn bare_host(host: &str) -> &str {
 /// Is this URL's host this machine? Mirrors `llm::loopback::host_is_loopback`,
 /// duplicated rather than imported so `sandbox` does not depend on `llm`; the
 /// two are checked against each other by `the_two_loopback_predicates_agree`.
-fn host_is_loopback(url: &reqwest::Url) -> bool {
+pub(super) fn host_is_loopback(url: &reqwest::Url) -> bool {
     match url.host() {
         Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
         Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
