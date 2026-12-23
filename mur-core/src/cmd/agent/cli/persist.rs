@@ -171,6 +171,7 @@ impl Session {
             suggested,
             idem,
             background,
+            reply_to_seq,
         } = x;
         let (actor, kind) = match role {
             "agent" => (
@@ -215,6 +216,9 @@ impl Session {
         }
         if let Some(end) = background {
             payload[mur_common::channel::BACKGROUND_REPLY_PAYLOAD_KEY] = end.as_str().into();
+        }
+        if let Some(seq) = reply_to_seq {
+            payload[mur_common::channel::REPLY_TO_SEQ_PAYLOAD_KEY] = seq.into();
         }
         // C2: a typed turn is signed with the human key (router-sealed,
         // enrolling the owner on first write); the reply and the `!cmd`
@@ -279,6 +283,9 @@ pub struct AppendExtras<'a> {
     pub idem: Option<String>,
     /// #2712: a backgrounded turn's reply, stamped as the runtime stamps it.
     pub background: Option<mur_common::channel::BackgroundEnd>,
+    /// The event this agent reply answers. `None` when it is not known, or
+    /// the line is not the turn's real end.
+    pub reply_to_seq: Option<u64>,
 }
 
 /// Serialize offered quick-reply options for the channel payload: a bare
