@@ -57,7 +57,9 @@ fn sandbox_build_lane_subprocess_main() {
     use mur_agent_runtime::sandbox;
     use mur_common::agent::AgentProfile;
 
-    let agent_home = std::path::PathBuf::from("/tmp/b1_test_lane_home");
+    // The real `<mur_home>/agents/<name>` layout: with the home directly in
+    // `/tmp`, `/tmp` itself would be the scratch root, closed to the agent.
+    let agent_home = std::path::PathBuf::from("/tmp/b1_test_lane_home/agents/lane");
     std::fs::create_dir_all(&agent_home).unwrap();
 
     // Stand-in for `target/debug/build/<crate>-<hash>/build-script-build`:

@@ -462,7 +462,7 @@ mcp_requirements:
 
 ### Per-Agent Scratch Dir
 
-Each agent gets its own scratch directory, `<mur_home>/tmp/<agent>` (`agent_paths::agent_scratch_dir`). The supervisor creates it before sealing, grants it in both layers (the file-tool gate `tools::fs_policy` and the B1 kernel sandbox), exports it to child processes as `TMPDIR`/`TMP`/`TEMP`, and names it in the system prompt. A sibling agent's scratch dir is not writable (`mur-agent-runtime/tests/scratch_seal.rs`).
+Each agent gets its own scratch directory, `<mur_home>/tmp/<agent>` (`agent_paths::agent_scratch_dir`). The supervisor creates it before sealing, grants it in both layers (the file-tool gate `tools::fs_policy` and the B1 kernel sandbox), exports it to child processes as `TMPDIR`/`TMP`/`TEMP`, and names it in the system prompt. A sibling agent's scratch dir is neither readable nor writable (`mur-agent-runtime/tests/scratch_seal.rs`; `sandbox::macos::scratch_denies`, #3095). The exception is a grant strictly inside it: a path the user named, or a git worktree of a granted checkout. Grants are fixed at the seal, so a worktree created later needs an agent restart.
 
 - **Cleanup:** at start, before `sandbox::apply`, top-level entries older than `scratch.retention_days` (default 7) are pruned; entries whose age cannot be read are kept. `mur agent doctor` warns when a running agent's dir exceeds `scratch.warn_size_mb` (default 2048). `mur agent uninstall --purge` removes the dir.
 - **`TMPDIR` sets the default, not isolation.** On macOS the kernel baseline still lets every agent write `/private/tmp` and `/private/var/folders`; on Linux `/tmp` is denied. Tightening the macOS exemptions is a follow-up change.

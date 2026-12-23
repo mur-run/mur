@@ -1,5 +1,6 @@
-//! Another agent's `mur pty` token must be unreadable. Reads are allowed by
-//! default and every agent has the same uid, so 0600 does not cover it.
+//! Another agent's scratch dir, and its `mur pty` token above all, must be
+//! unreadable. Reads are allowed by default and every agent has the same uid,
+//! so file modes do not cover it.
 
 use super::*;
 use std::process::Command;
@@ -14,7 +15,7 @@ fn policy(mur: &Path) -> SandboxPolicy {
     let own = mur.join("tmp/alice");
     SandboxPolicy {
         // `tmp` too: the deny must beat a grant that covers the sibling.
-        fs_write: vec![mur.join("tmp"), own.clone()],
+        fs_write: vec![mur.join("tmp"), own.clone(), mur.join("tmp/bob/wt")],
         scratch_dir: Some(own),
         launch_chain: crate::sandbox::launch_chain::LaunchChain::for_test(
             &mur.join("agents/alice"),
@@ -42,10 +43,14 @@ fn the_deny_follows_every_write_grant() {
 }
 
 /// `(path under tmp, may the sealed agent read and write it)`.
-const CASES: [(&str, bool); 4] = [
+const CASES: [(&str, bool); 7] = [
     ("bob/mur-pty/s.token", false),
-    ("bob/notes.txt", true),
-    ("bob/checkout/mur-pty/lib.rs", true),
+    ("bob/notes.txt", false),
+    ("bob/checkout/lib.rs", false),
+    // Granted by name: a worktree handed over for review.
+    ("bob/wt/lib.rs", true),
+    ("bob/wt/mur-pty/lib.rs", true),
+    ("alice/notes.txt", true),
     ("alice/mur-pty/s.token", true),
 ];
 
@@ -71,6 +76,16 @@ fn child(mur: &Path) -> ! {
                 std::process::exit(EXIT_WRONG_ACCESS);
             }
         }
+    }
+    // `realpath` stats every parent of the granted worktree, so those must
+    // answer, but only the worktree itself may be listed.
+    let tmp = mur.join("tmp");
+    let resolves = std::fs::canonicalize(tmp.join("bob/wt/lib.rs"));
+    let lists = std::fs::read_dir(tmp.join("bob/wt"));
+    let sibling = std::fs::read_dir(tmp.join("bob"));
+    if resolves.is_err() || lists.is_err() || sibling.is_ok() {
+        eprintln!("probe: {resolves:?} {lists:?} {sibling:?}");
+        std::process::exit(EXIT_WRONG_ACCESS);
     }
     std::process::exit(EXIT_OK);
 }
