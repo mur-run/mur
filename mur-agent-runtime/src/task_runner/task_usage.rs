@@ -46,6 +46,15 @@ impl TaskUsageStore {
         }
     }
 
+    /// Drop what an earlier turn under `id` spent: a new turn has taken the id
+    /// and has spent nothing yet.
+    pub(crate) fn remove(&self, id: &str) {
+        let mut s = self.lock();
+        if s.by_id.remove(id).is_some() {
+            s.order.retain(|o| o != id);
+        }
+    }
+
     pub(crate) fn get(&self, id: &str) -> Option<Value> {
         self.lock().by_id.get(id).cloned()
     }
@@ -71,5 +80,17 @@ mod tests {
         assert!(s.get("t0").is_none(), "oldest evicted past the cap");
         assert!(s.get(&format!("t{MAX_ENTRIES}")).is_some());
         assert_eq!(s.lock().order.len(), MAX_ENTRIES);
+    }
+
+    #[test]
+    fn a_removed_id_is_forgotten_and_queues_afresh_when_it_returns() {
+        let s = TaskUsageStore::default();
+        s.insert("t0", serde_json::json!({}));
+        s.insert("t1", serde_json::json!({}));
+        s.remove("t0");
+        s.remove("never-held");
+        assert!(s.get("t0").is_none());
+        s.insert("t0", serde_json::json!({}));
+        assert_eq!(s.lock().order, ["t1", "t0"], "no stale eviction slot");
     }
 }
