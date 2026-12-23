@@ -192,6 +192,23 @@ mod tests {
         );
     }
 
+    /// bash reports a non-zero exit as `ok: true` with a marker in the text, so
+    /// the failed-result guard does not cover it; the marker itself must survive.
+    #[tokio::test]
+    async fn offloaded_bash_output_keeps_the_exit_code() {
+        let (_d, h) = hook();
+        let ctx = HookCtx::for_test_with_home(PathBuf::new(), 0);
+        let mut r = result();
+        let body = r.output["content"].as_str().unwrap().to_owned();
+        r.output = json!(format!("{body}\n[exit code: 3]"));
+        let patch = h
+            .post_tool_use(&ctx, &call("bash"), &r, &CancellationToken::new())
+            .await
+            .unwrap();
+        let out = patch.replace_output.expect("must offload").to_string();
+        assert!(out.contains("[exit code: 3]"), "{out}");
+    }
+
     #[tokio::test]
     async fn retrieve_output_is_never_offloaded() {
         let (_d, h) = hook();

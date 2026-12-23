@@ -11,6 +11,11 @@ static SEARCH_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[^\s:]+:\d+:"
 static LOG_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\b(ERROR|WARN|WARNING|INFO|DEBUG|TRACE|FATAL)\b").unwrap());
 
+/// True for a grep-style `path:line:` hit.
+pub(crate) fn is_search_hit(line: &str) -> bool {
+    SEARCH_RE.is_match(line)
+}
+
 pub fn detect_content_type(content: &str, cfg: &CompressConfig) -> ContentType {
     let trimmed = content.trim();
     if trimmed.is_empty() {
@@ -40,7 +45,7 @@ pub fn detect_content_type(content: &str, cfg: &CompressConfig) -> ContentType {
     }
     let n = lines.len() as f32;
 
-    let search_hits = lines.iter().filter(|l| SEARCH_RE.is_match(l)).count() as f32;
+    let search_hits = lines.iter().filter(|l| is_search_hit(l)).count() as f32;
     if search_hits / n >= cfg.detect.search_min_ratio {
         return ContentType::SearchResults;
     }

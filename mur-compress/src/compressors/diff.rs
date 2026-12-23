@@ -1,9 +1,11 @@
 //! Diff compressor. Reformat+Offload: keep headers and changed (+/-) lines;
 //! collapse long unchanged-context runs (>3 lines) to a marker; stash full diff.
+//! Output printed around the diff keeps the lines that say how it ended.
 
 use crate::ccr::CcrStore;
 use crate::tokenizer::TokenCounter;
 use crate::types::{CompressCtx, CompressError, CompressOutput, ContentType};
+use crate::verdict;
 
 const CONTEXT_KEEP: usize = 3;
 
@@ -27,10 +29,15 @@ pub fn compress(
     let mut context_run = 0usize;
     let mut dropped = 0usize;
 
-    for l in &lines {
+    // Context lines inside a diff start with a space, so a line that does not
+    // is ordinary output and may carry the command's verdict.
+    let verdict = verdict::find(&lines);
+    let is_verdict = |i: usize| verdict.keep.contains(&i) && !lines[i].starts_with(' ');
+
+    for (i, l) in lines.iter().enumerate() {
         let change = l.starts_with('+') || l.starts_with('-');
         let header = is_header(l);
-        let context = !change && !header;
+        let context = !change && !header && !is_verdict(i);
         if context {
             context_run += 1;
             if context_run <= CONTEXT_KEEP {

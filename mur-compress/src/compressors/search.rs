@@ -1,10 +1,13 @@
 //! Search-result compressor. Reformat: group hits by file. Offload: with a
-//! query keep top-K by BM25, else keep the head window; stash the rest.
+//! query keep top-K by BM25, else keep the head window; stash the rest. Lines
+//! that say how the command ended are kept either way.
 
 use crate::bm25::bm25_rank;
 use crate::ccr::CcrStore;
+use crate::detect::is_search_hit;
 use crate::tokenizer::TokenCounter;
 use crate::types::{CompressCtx, CompressError, CompressOutput, ContentType};
+use crate::verdict;
 
 fn file_of(line: &str) -> &str {
     // grep emits "path:line:content". The path itself may contain a colon
@@ -92,11 +95,27 @@ pub fn compress(
 
     let kept: Vec<String> = keep_idx.iter().map(|&i| items[i].clone()).collect();
     let mut body = group_by_file(&kept);
+    // A hit whose *source text* mentions a failure is not an outcome; only
+    // lines around the hits, and compiler diagnostics shaped like one, are.
+    let candidates: Vec<&String> = (0..items.len())
+        .filter(|i| keep_idx.binary_search(i).is_err())
+        .map(|i| &items[i])
+        .filter(|l| !is_search_hit(l) || verdict::is_compiler_error(l))
+        .collect();
+    let verdict = verdict::find(&candidates);
+    for &i in &verdict.keep {
+        body.push_str(&verdict::clip(candidates[i]));
+        body.push('\n');
+    }
+    if let Some(note) = verdict.omitted_note() {
+        body.push_str(&note);
+        body.push('\n');
+    }
     body.push_str(&format!(
         "[{} of {} hits shown; {} offloaded. Retrieve all with hash={}]\n",
         kept.len(),
         items.len(),
-        items.len() - kept.len(),
+        items.len() - kept.len() - verdict.keep.len(),
         hash
     ));
     Ok(CompressOutput {

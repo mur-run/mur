@@ -15,6 +15,7 @@ pub mod stats;
 pub mod store_path;
 pub mod tokenizer;
 pub mod types;
+mod verdict;
 
 pub use auto::{
     AutoCfg, AutoOutcome, auto_compress, auto_compress_value, auto_compress_value_guarded,

@@ -1,5 +1,6 @@
 //! Log compressor. Reformat: collapse consecutive duplicate lines into
-//! "<line>  (xN)". Offload: keep ERROR/WARN/FATAL + head/tail; stash full log.
+//! "<line>  (xN)". Offload: keep ERROR/WARN/FATAL, the lines that say how the
+//! command ended, and head/tail; stash full log.
 
 use std::sync::LazyLock;
 
@@ -8,6 +9,7 @@ use regex::Regex;
 use crate::ccr::CcrStore;
 use crate::tokenizer::TokenCounter;
 use crate::types::{CompressCtx, CompressError, CompressOutput, ContentType};
+use crate::verdict;
 
 static IMPORTANT: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\b(ERROR|WARN|WARNING|FATAL|PANIC|FAIL)\b").unwrap());
@@ -41,11 +43,13 @@ pub fn compress(
     let mut transforms = vec!["log.collapse_repeats".to_string()];
     let n = items.len();
 
+    let verdict = verdict::find(&items);
     let keep_idx: Vec<usize> = (0..n)
         .filter(|&i| {
             i < cfg.protect_head_lines
                 || i >= n.saturating_sub(cfg.protect_tail_lines)
                 || IMPORTANT.is_match(&items[i])
+                || verdict.keep.contains(&i)
         })
         .collect();
 
@@ -64,6 +68,10 @@ pub fn compress(
 
     let kept: Vec<String> = keep_idx.iter().map(|&i| items[i].clone()).collect();
     let mut body = collapse_repeats(&kept);
+    if let Some(note) = verdict.omitted_note() {
+        body.push_str(&note);
+        body.push('\n');
+    }
     body.push_str(&format!(
         "[{} of {} log lines shown; {} offloaded. Full log: hash={}]\n",
         kept.len(),
