@@ -61,6 +61,7 @@ pub mod open_items;
 pub mod parallel;
 pub mod paths;
 pub mod recommend;
+mod redirect_note;
 pub mod retrieve;
 pub mod route;
 pub mod run_status;
