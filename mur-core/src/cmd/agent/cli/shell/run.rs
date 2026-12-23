@@ -85,6 +85,11 @@ pub enum ShellEnd {
     Signaled(Option<i32>),
     /// The user stopped it — Ctrl-C, quit, `/clear`, or a channel switch.
     Cancelled,
+    /// The user stopped it, but no signal went out: the child had been reaped
+    /// by something else, so its group number was not ours to signal (#3052).
+    CancelWithheld,
+    /// It ended, but something else reaped it first, so nobody here saw how.
+    ReapedElsewhere,
     /// The shell could not be started at all.
     SpawnFailed(String),
     /// Its exit could not be observed, so a `SIGKILL` of its process group
@@ -103,6 +108,12 @@ impl ShellEnd {
             ShellEnd::Signaled(Some(n)) => Some(format!("[killed by signal {n}]")),
             ShellEnd::Signaled(None) => Some("[killed by a signal]".to_string()),
             ShellEnd::Cancelled => Some("[cancelled]".to_string()),
+            ShellEnd::CancelWithheld => {
+                Some(format!("[cancelled; {}]", GroupKill::NotOurs.describe()))
+            }
+            ShellEnd::ReapedElsewhere => {
+                Some("[exit status unknown; process was reaped elsewhere]".to_string())
+            }
             ShellEnd::SpawnFailed(e) => Some(format!("[failed to run: {e}]")),
             ShellEnd::Unconfirmed { kill } => {
                 Some(format!("[exit status unknown; {}]", kill.describe()))
@@ -114,7 +125,12 @@ impl ShellEnd {
     /// A spawn failure does reach it — "command not found" is exactly the
     /// kind of thing the agent should hear about.
     pub fn reaches_agent(&self) -> bool {
-        !matches!(self, ShellEnd::Cancelled)
+        !self.is_cancelled()
+    }
+
+    /// The user called it off, whether or not a signal could be sent.
+    pub fn is_cancelled(&self) -> bool {
+        matches!(self, ShellEnd::Cancelled | ShellEnd::CancelWithheld)
     }
 }
 
@@ -255,6 +271,15 @@ pub fn signal_group(owned: OwnedPid, _sig: i32) -> bool {
         taskkill_outcome(exit, || pid_listed(pid))
     })
     .unwrap_or(true)
+}
+
+/// [`signal_group`], but on Unix `true` only if the signal went out (or found
+/// the group already gone), not if it was withheld.
+fn signal_sent(owned: OwnedPid, sig: i32) -> bool {
+    #[cfg(unix)]
+    return try_signal_group(owned, sig) == GroupKill::Done;
+    #[cfg(not(unix))]
+    signal_group(owned, sig)
 }
 
 /// Judge one `taskkill /F /T` run. Exit 0 is the only code taken at its
@@ -564,13 +589,15 @@ fn end_of(status: std::process::ExitStatus) -> ShellEnd {
     }
 }
 
-/// Judge a finished wait. A wait that gave up without seeing the exit says so
-/// instead of passing for a job that a signal ended (#3027).
+/// Judge a finished wait. A wait that gave up without seeing the exit, or
+/// found the child reaped elsewhere, says so instead of passing for a job that
+/// a signal ended (#3027, #3052).
 pub(super) fn end_of_wait(waited: std::io::Result<std::process::ExitStatus>) -> ShellEnd {
     match waited {
         Ok(status) => end_of(status),
         Err(e) => match super::unconfirmed::unconfirmed_kill(&e) {
             Some(kill) => ShellEnd::Unconfirmed { kill },
+            None if super::unconfirmed::reaped_elsewhere(&e) => ShellEnd::ReapedElsewhere,
             None => ShellEnd::Signaled(None),
         },
     }
@@ -639,6 +666,7 @@ pub async fn run(
 
     let mut cancel = cancel;
     let mut cancelled = false;
+    let mut signalled = false;
     let mut end: Option<ShellEnd> = None;
     // `Some` only between SIGTERM and its SIGKILL; dropped when the loop ends.
     let mut escalate: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
@@ -661,7 +689,7 @@ pub async fn run(
             }
             _ = &mut cancel, if !cancelled => {
                 cancelled = true;
-                signal_group(owned, SIGTERM_NUM);
+                signalled |= signal_sent(owned, SIGTERM_NUM);
                 // D5: the escalation is OWNED BY THIS LOOP, not detached. A
                 // child that exits inside the grace breaks below and drops
                 // this timer, so no delayed `killpg` is ever left in flight —
@@ -672,7 +700,7 @@ pub async fn run(
             () = async { escalate.as_mut().expect("guarded by the condition").await },
                  if escalate.is_some() =>
             {
-                signal_group(owned, SIGKILL_NUM);
+                signalled |= signal_sent(owned, SIGKILL_NUM);
                 escalate = None; // fires once
             }
         }
@@ -692,7 +720,7 @@ pub async fn run(
     }
 
     if cancelled {
-        ShellEnd::Cancelled
+        super::unconfirmed::end_of_cancel(end.as_ref(), signalled)
     } else {
         end.unwrap_or(ShellEnd::Signaled(None))
     }

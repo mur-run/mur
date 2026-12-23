@@ -1,5 +1,7 @@
 //! The error a wait ends with when the child's exit was never observed.
 
+use super::run::ShellEnd;
+
 /// What became of a signal to a job's process group.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(not(unix), allow(dead_code))]
@@ -76,4 +78,34 @@ pub(super) fn unconfirmed_kill(e: &std::io::Error) -> Option<GroupKill> {
 #[cfg(not(unix))]
 pub(super) fn unconfirmed_kill(_: &std::io::Error) -> Option<GroupKill> {
     None
+}
+
+/// Whether a failed wait means something else reaped the child (`ECHILD`).
+#[cfg(unix)]
+pub(super) fn reaped_elsewhere(e: &std::io::Error) -> bool {
+    e.raw_os_error() == Some(libc::ECHILD)
+}
+
+/// Windows has no reaping: the process handle keeps the exit status.
+#[cfg(not(unix))]
+pub(super) fn reaped_elsewhere(_: &std::io::Error) -> bool {
+    false
+}
+
+/// The ending of a run the user cancelled, given how its wait ended and
+/// whether any signal went out.
+///
+/// An unsent signal alone proves nothing: a child that exited normally just
+/// before the cancel has its claim released too. Only a wait that found the
+/// child reaped elsewhere makes it a withheld one.
+pub(super) fn end_of_cancel(waited: Option<&ShellEnd>, signalled: bool) -> ShellEnd {
+    match waited {
+        Some(
+            ShellEnd::ReapedElsewhere
+            | ShellEnd::Unconfirmed {
+                kill: GroupKill::NotOurs,
+            },
+        ) if !signalled => ShellEnd::CancelWithheld,
+        _ => ShellEnd::Cancelled,
+    }
 }

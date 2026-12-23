@@ -244,6 +244,7 @@ fn dispatch_stream(app: &mut App, msg: StreamMsg, tx: &mpsc::Sender<StreamMsg>) 
             // finalised by `stop_shell` (D11), so there is nothing to draw
             // and nothing to route.
             if !app.shell.accepts(gen_id) {
+                warn_if_withheld(app, Some(&cmd), &end);
                 return;
             }
             let output = app.finish_shell(&end);
@@ -253,6 +254,8 @@ fn dispatch_stream(app: &mut App, msg: StreamMsg, tx: &mpsc::Sender<StreamMsg>) 
             app.shell.done(gen_id);
             if app.shell.accepts(gen_id) {
                 let _ = app.finish_shell(&end);
+            } else {
+                warn_if_withheld(app, None, &end);
             }
         }
         StreamMsg::StepStarted {
@@ -417,6 +420,26 @@ fn route_background(app: &mut App, msg: StreamMsg) {
         }
         _ => {}
     }
+}
+
+/// Ctrl-C closed the card as `[cancelled]` before anyone knew whether the
+/// signal could be sent. If it was withheld, processes may still be running,
+/// so say it now. A notice only: never persisted, never sent to the agent.
+///
+/// Callers pass only retired generations, so `ReapedElsewhere` here is a
+/// cancel that lost the race to the wait: nothing was signalled then either.
+fn warn_if_withheld(app: &mut App, cmd: Option<&str>, end: &shell::ShellEnd) {
+    if !matches!(
+        end,
+        shell::ShellEnd::CancelWithheld | shell::ShellEnd::ReapedElsewhere
+    ) {
+        return;
+    }
+    let what = cmd.map_or_else(|| "the command".to_string(), |c| format!("`{c}`"));
+    app.push_warn(format!(
+        "{what} was cancelled, but nothing was signalled: its process was reaped elsewhere. \
+         Processes it started may still be running."
+    ));
 }
 
 #[cfg(test)]
