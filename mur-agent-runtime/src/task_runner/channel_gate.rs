@@ -226,9 +226,12 @@ impl TaskRunner {
         }
     }
 
-    /// End a turn cancelled before it was admitted. It ran nothing, and the
-    /// conversation's lock is another turn's, so nothing is remembered here:
-    /// the channel log already holds the message, and its retraction if any.
+    /// End a turn cancelled before it was admitted. It ran nothing, so it
+    /// remembers nothing: the channel log already holds the message, and its
+    /// retraction if any. Usually another turn holds the conversation's lock.
+    /// A cancel that lands just after this turn took it may find the cache
+    /// already reconciled, or a retract refusal recorded; both hold whether
+    /// or not this turn runs, so they are left in place.
     pub(super) async fn cancelled_before_admission(
         &self,
         id: String,
