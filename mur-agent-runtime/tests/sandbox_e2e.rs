@@ -195,8 +195,8 @@ fn sandbox_write_deny_subprocess_main() {
     }
 }
 
-/// Inverse of the deny test: a directory passed via `extra_write_paths` (the
-/// `~/.mur/runtime` grant for co-watching) must actually permit the temp-file
+/// Inverse of the deny test: a directory passed via `extra_write_paths` (here
+/// `<mur_home>/inbox`, which the supervisor always grants) must actually permit the temp-file
 /// create + rename that `save_watch` does AND the unlink that snapshot-pruning
 /// does. Under Landlock a per-file grant cannot do this (creating/renaming needs
 /// directory-level MAKE_REG/REFER on the parent); only a directory grant can — so
@@ -216,7 +216,7 @@ fn sandbox_allows_granted_extra_write_dir() {
     assert_eq!(
         status.code(),
         Some(0),
-        "granted runtime dir must allow temp+rename+unlink under the sandbox"
+        "granted dir must allow temp+rename+unlink under the sandbox"
     );
 }
 
@@ -238,17 +238,18 @@ fn sandbox_write_allow_subprocess_main() {
     let agent_home = mur_home.join("agents").join("a");
     std::fs::create_dir_all(&agent_home).unwrap();
 
-    // Granted directory standing in for `~/.mur/runtime`. Created before sealing so
+    // Not `runtime/`: it holds the protected `vlc.json`, and Landlock cannot carve
+    // a file out of a grant, so that grant is dropped whole. Created before sealing so
     // the Landlock path-beneath rule sticks; passed via `extra_write_paths`.
-    let runtime_dir = mur_home.join("runtime");
-    std::fs::create_dir_all(&runtime_dir).unwrap();
+    let granted_dir = mur_home.join("inbox");
+    std::fs::create_dir_all(&granted_dir).unwrap();
 
     match sandbox::apply(
         &profile.entitlements,
         &agent_home,
         &[],
         &[],
-        std::slice::from_ref(&runtime_dir),
+        std::slice::from_ref(&granted_dir),
     ) {
         Ok(s) if s.enforcing => {}
         other => skip_or_fail_unenforced(&other),
@@ -256,9 +257,9 @@ fn sandbox_write_allow_subprocess_main() {
 
     // Mimic save_watch (temp write + rename) and snapshot prune (unlink) inside the
     // granted dir — exactly the operations a per-file grant breaks under Landlock.
-    let target = runtime_dir.join("watch.json");
-    let tmp = runtime_dir.join("watch.json.tmp");
-    let snap = runtime_dir.join("snap.png");
+    let target = granted_dir.join("watch.json");
+    let tmp = granted_dir.join("watch.json.tmp");
+    let snap = granted_dir.join("snap.png");
     let ok = std::fs::write(&tmp, b"{}").is_ok()
         && std::fs::rename(&tmp, &target).is_ok()
         && std::fs::write(&snap, b"x").is_ok()
@@ -268,7 +269,7 @@ fn sandbox_write_allow_subprocess_main() {
     if ok {
         std::process::exit(0);
     } else {
-        eprintln!("ERROR: granted runtime dir did NOT allow temp+rename+unlink");
+        eprintln!("ERROR: granted dir did NOT allow temp+rename+unlink");
         std::process::exit(1);
     }
 }
