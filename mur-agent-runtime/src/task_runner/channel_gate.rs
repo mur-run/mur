@@ -18,10 +18,11 @@ use mur_channel::conversation::{
     Assessment, CacheState, ConversationDamage, Keys, Verdict, assess_locked,
 };
 use mur_channel::store::ManifestError;
-use mur_common::channel::{ChannelActor, ChannelPurpose};
+use mur_common::a2a::{Message, Task, TaskState};
+use mur_common::channel::{BackgroundEnd, ChannelActor, ChannelPurpose, cancelled_turn_marker};
 
-use super::TaskRunner;
 use super::channel_conversation::{AUDIT, Busy, record_refusals};
+use super::{TaskOutcome, TaskRunner};
 use crate::llm::RichMessage;
 use crate::protocol::a2a_server::HandlerError;
 use crate::protocol::methods::message_send::ChannelContext;
@@ -206,6 +207,58 @@ impl TaskRunner {
             prior,
             originator,
         }))
+    }
+
+    /// [`Self::begin_channel_turn`], given up as soon as the turn is
+    /// cancelled (`None`). Dropping the wait frees its place in the
+    /// conversation's queue; a cancelled turn that kept waiting would hold it
+    /// until the running turn ends and refuse new ones as busy.
+    pub(super) async fn admit_channel_turn(
+        &self,
+        ctx: &ChannelContext,
+        input: &str,
+        cancelled: &mut tokio::sync::oneshot::Receiver<()>,
+    ) -> Option<Result<Option<ChannelTurn>, HandlerError>> {
+        tokio::select! {
+            biased;
+            _ = cancelled => None,
+            r = self.begin_channel_turn(ctx, input) => Some(r),
+        }
+    }
+
+    /// End a turn cancelled before it was admitted. It ran nothing, and the
+    /// conversation's lock is another turn's, so nothing is remembered here:
+    /// the channel log already holds the message, and its retraction if any.
+    pub(super) async fn cancelled_before_admission(
+        &self,
+        id: String,
+        ctx: &ChannelContext,
+        input: Message,
+    ) -> TaskOutcome {
+        self.cancel_signals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id);
+        // The shared text: murmur writes the same line under the same key.
+        self.settle_background_reply(
+            &id,
+            Some(ctx),
+            BackgroundEnd::Stopped,
+            &cancelled_turn_marker(),
+        )
+        .await;
+        self.set_state(&id, TaskState::Cancelled);
+        let now = chrono::Utc::now().to_rfc3339();
+        TaskOutcome::Cancelled(Task {
+            id,
+            state: TaskState::Cancelled,
+            messages: vec![input],
+            created_at: now.clone(),
+            completed_at: Some(now),
+            error: None,
+            artifacts: None,
+            usage: None,
+        })
     }
 
     /// The history a channel turn sends: the log assessed under one shared
