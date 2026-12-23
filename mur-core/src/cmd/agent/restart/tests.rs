@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(unix)]
+use crate::cmd::agent::pid_alive;
 use mur_common::{LockFile, agent::LockTransports};
 use std::fs;
 
@@ -431,4 +433,50 @@ fn restart_one_with_notes_are_unchanged_by_the_seam() {
             ),
         ]
     );
+}
+
+/// The restart path spawns its own child. A parent that outlives it (murmur)
+/// must reap it, or a later crash still reads as running (#3063).
+#[cfg(unix)]
+#[test]
+fn an_agent_that_dies_after_respawn_is_reaped_by_a_live_parent() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::time::{Duration, Instant};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let name = "respawn-probe-3063";
+    let agent_home = tmp.path().join("agents").join(name);
+    fs::create_dir_all(&agent_home).unwrap();
+    // Beside the test binary, not in $TMPDIR: a sandboxed shell may only
+    // execute files from the build dir.
+    let exe = std::env::current_exe().unwrap();
+    let bin = tempfile::tempdir_in(exe.parent().unwrap()).unwrap();
+    let mut envg = mur_common::test_env::EnvGuard::hold();
+    envg.set_var(mur_common::agent_bin::BIN_DIR_ENV, bin.path());
+
+    // Exits once told to (or after ~30s, so a failed test leaves nothing).
+    let runtime = bin.path().join(mur_common::agent_bin::link_name(name));
+    fs::write(
+        &runtime,
+        format!(
+            "#!/bin/sh\ncd '{}' || exit 1\n\
+             i=0\nwhile [ ! -e die ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done\n",
+            agent_home.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&runtime, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let pid = direct_respawn(name, &agent_home, tmp.path()).unwrap();
+    assert!(pid_alive(pid), "the runtime is up");
+
+    fs::write(agent_home.join("die"), "").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while pid_alive(pid) {
+        assert!(
+            Instant::now() < deadline,
+            "pid {pid} exited but still counts as alive: nobody reaped it"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }

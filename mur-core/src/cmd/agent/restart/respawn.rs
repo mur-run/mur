@@ -8,6 +8,7 @@ use std::process::{Command, Stdio};
 use anyhow::{Context, Result};
 
 use super::super::attest::verify_runtime_at;
+use super::super::start::reap_on_exit;
 use super::super::{pid_alive, resolve_bin_dir, stale};
 use super::read_lock;
 use mur_common::LockFile;
@@ -55,7 +56,9 @@ pub(in crate::cmd::agent) fn direct_respawn(
                 target.display()
             )
         })?;
-    Ok(child.id())
+    let pid = child.id();
+    reap_on_exit(child);
+    Ok(pid)
 }
 
 /// Wait up to `secs` for a fresh `lock_path`: one naming a pid other than

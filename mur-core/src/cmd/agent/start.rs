@@ -156,12 +156,12 @@ pub fn cmd_start(name: &str) -> Result<()> {
 
 /// Wait for `child` in the background so its exit leaves no zombie.
 ///
-/// `cmd_start` also runs inside murmur, which outlives the agents it starts.
-/// Unreaped, a crashed agent still answers `kill(pid, 0)`, so its stale
+/// `cmd_start` and `direct_respawn` also run inside murmur, which outlives the
+/// agents it starts. Unreaped, a crashed agent still answers `kill(pid, 0)`, so its stale
 /// `running.lock` reads as live and `mur agent start` declines to replace it
 /// (#3063). In the one-shot CLI the thread just ends with the process, and
 /// init adopts the agent.
-fn reap_on_exit(mut child: std::process::Child) {
+pub(super) fn reap_on_exit(mut child: std::process::Child) {
     let pid = child.id();
     let reaper = std::thread::Builder::new()
         .name("agent-reaper".into())
