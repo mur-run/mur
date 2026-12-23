@@ -81,8 +81,8 @@ pub(super) fn classify_write_denial(
             grant: grant.clone(),
         });
     }
-    // `running.lock` is written once, at startup, and never updated (one
-    // production writer — supervisor's `write_lock`), so its mtime is when the
+    // `running.lock` is written at startup, and the one later change
+    // (`lock_file::update_own_lock`) keeps its mtime, so that is when the
     // sandbox sealed. A newer profile means the grants moved since.
     let sealed = std::fs::metadata(agent_dir.join("running.lock"))
         .and_then(|m| m.modified())
