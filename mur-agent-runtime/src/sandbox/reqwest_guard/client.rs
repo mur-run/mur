@@ -1,4 +1,4 @@
-use super::policy::HostGuard;
+use super::policy::{HostGuard, host_is_loopback};
 
 /// An HTTP client that cannot be used unguarded.
 ///
@@ -39,19 +39,18 @@ impl GuardedHttpClient {
             // Off would also close the hole, and is the smaller change, but it
             // would silently turn a provider that legitimately redirects into a
             // 3xx the caller cannot follow — a behavioural gamble inside a
-            // security fix. Re-checking cannot break a redirect the allowlist
-            // permits and cannot follow one it does not.
+            // security fix. Re-checking cannot follow a redirect the allowlist
+            // does not permit, and breaks only one kind that it does:
             //
-            // The one permitted host still refused is a remote one reached from
-            // this machine: reqwest copies the first request's headers to every
-            // hop, so the loopback-only ones (and, on a 307/308, the prompt)
-            // would leave with it (#3057). The model gateway never redirects.
+            // A redirect from this machine to a remote host is refused even
+            // when that host is permitted. reqwest copies the first request's
+            // headers to every hop, so the loopback-only ones (and, on a
+            // 307/308, the prompt) would leave the machine (#3057). This holds
+            // for every loopback endpoint, not just the model gateway: what
+            // was sent to a local server was not addressed to a remote one.
             .redirect(reqwest::redirect::Policy::custom(move |attempt| {
-                let from_loopback = attempt
-                    .previous()
-                    .last()
-                    .is_some_and(crate::llm::loopback::host_is_loopback);
-                if from_loopback && !crate::llm::loopback::host_is_loopback(attempt.url()) {
+                let from_loopback = attempt.previous().last().is_some_and(host_is_loopback);
+                if from_loopback && !host_is_loopback(attempt.url()) {
                     return attempt.stop();
                 }
                 match policy_guard.check_url(attempt.url()) {
@@ -90,7 +89,7 @@ impl GuardedHttpClient {
     /// forget it.
     pub fn post(&self, url: &str) -> Result<reqwest::RequestBuilder, String> {
         let url = self.checked(url)?;
-        let local = crate::llm::loopback::host_is_loopback(&url);
+        let local = host_is_loopback(&url);
         let rb = self.client.post(url);
         Ok(if local {
             rb.headers(self.loopback_headers.clone())
@@ -420,11 +419,24 @@ mod guarded_client_tests {
     /// followed the redirect off the machine, along with the prompt body.
     #[tokio::test]
     async fn a_redirect_from_loopback_to_a_permitted_remote_host_is_not_followed() {
+        assert_never_leaves_loopback(1).await;
+    }
+
+    /// The hop being left is what decides, not the URL first posted to.
+    #[tokio::test]
+    async fn a_later_redirect_off_loopback_is_not_followed_either() {
+        assert_never_leaves_loopback(2).await;
+    }
+
+    /// POST through `loopback_hops` local endpoints, the last of which
+    /// redirects to a permitted remote host.
+    async fn assert_never_leaves_loopback(loopback_hops: usize) {
         let (dest, dest_rx) = head_listener().await;
-        let origin =
+        let mut first =
             redirecting_listener(format!("http://remote.example:{}/v1", dest.port())).await;
-        // Two loopback hops first: the last hop is what decides.
-        let first = redirecting_listener(format!("http://{origin}/v1")).await;
+        for _ in 1..loopback_hops {
+            first = redirecting_listener(format!("http://{first}/v1")).await;
+        }
         let resp = post_as_gateway_client(
             reqwest::Client::builder().resolve("remote.example", dest),
             HostGuard::restricted(vec!["remote.example".into()]),
