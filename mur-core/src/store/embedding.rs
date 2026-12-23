@@ -183,6 +183,24 @@ pub async fn embed_batch(texts: &[String], config: &EmbeddingConfig) -> Result<V
     }
 }
 
+/// The request body is the user's notes, and a 307/308 re-sends it, so a
+/// redirect to another origin is not followed.
+fn embed_client() -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .redirect(mur_agent_runtime::sandbox::reqwest_guard::same_origin_redirect_policy())
+        .build()
+        .context("building the embedding HTTP client")
+}
+
+fn ensure_not_redirected(resp: &reqwest::Response) -> Result<()> {
+    if let Some(refused) = mur_agent_runtime::sandbox::reqwest_guard::refused_redirect(resp) {
+        anyhow::bail!(
+            "Embed API: {refused}; if the server has moved, update the embedding endpoint in the MUR config"
+        );
+    }
+    Ok(())
+}
+
 // ─── Ollama ──────────────────────────────────────────────────────
 
 /// How long Ollama should keep the embedding model resident after a request.
@@ -204,7 +222,7 @@ struct OllamaEmbedResponse {
 }
 
 async fn embed_ollama(text: &str, base_url: &str, model: &str) -> Result<Vec<f32>> {
-    let client = reqwest::Client::new();
+    let client = embed_client()?;
     let resp = client
         .post(format!("{}/api/embed", base_url))
         .json(&OllamaEmbedRequest {
@@ -216,6 +234,7 @@ async fn embed_ollama(text: &str, base_url: &str, model: &str) -> Result<Vec<f32
         .await
         .context("calling Ollama embed API")?;
 
+    ensure_not_redirected(&resp)?;
     if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
@@ -234,7 +253,7 @@ async fn embed_ollama_batch(
     base_url: &str,
     model: &str,
 ) -> Result<Vec<Vec<f32>>> {
-    let client = reqwest::Client::new();
+    let client = embed_client()?;
     let resp = client
         .post(format!("{}/api/embed", base_url))
         .json(&serde_json::json!({
@@ -246,6 +265,7 @@ async fn embed_ollama_batch(
         .await
         .context("calling Ollama batch embed API")?;
 
+    ensure_not_redirected(&resp)?;
     if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
@@ -305,7 +325,7 @@ async fn embed_openai(
     key_hint: Option<&str>,
     model: &str,
 ) -> Result<Vec<f32>> {
-    let client = reqwest::Client::new();
+    let client = embed_client()?;
     let url = format!("{}/embeddings", base_url.trim_end_matches('/'));
     let resp = with_auth(client.post(&url), api_key)
         .json(&OpenAIEmbedRequest {
@@ -316,6 +336,7 @@ async fn embed_openai(
         .await
         .with_context(|| format!("calling embed API at {}", url))?;
 
+    ensure_not_redirected(&resp)?;
     if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
@@ -340,7 +361,7 @@ async fn embed_openai_batch(
     if texts.is_empty() {
         return Ok(Vec::new());
     }
-    let client = reqwest::Client::new();
+    let client = embed_client()?;
     let url = format!("{}/embeddings", base_url.trim_end_matches('/'));
     let resp = with_auth(client.post(&url), api_key)
         .json(&OpenAIEmbedRequest {
@@ -351,6 +372,7 @@ async fn embed_openai_batch(
         .await
         .with_context(|| format!("calling embed API at {}", url))?;
 
+    ensure_not_redirected(&resp)?;
     if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
@@ -510,5 +532,48 @@ mod tests {
             .build()
             .unwrap();
         assert_eq!(built.headers()["Authorization"], "Bearer k");
+    }
+
+    /// A 307 re-sends the body, so following one would hand the user's notes
+    /// to whatever host the server names.
+    #[tokio::test]
+    async fn notes_do_not_follow_a_redirect_to_another_origin() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::any};
+        let dest = MockServer::start().await;
+        let origin = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(
+                ResponseTemplate::new(307)
+                    .insert_header("location", format!("{}/moved", dest.uri()).as_str()),
+            )
+            .mount(&origin)
+            .await;
+
+        let ollama = EmbeddingProvider::Ollama {
+            base_url: origin.uri(),
+        };
+        let openai = EmbeddingProvider::OpenAI {
+            api_key: "k".into(),
+            base_url: origin.uri(),
+            key_hint: None,
+        };
+        let mut errors = Vec::new();
+        for provider in [ollama, openai] {
+            let config = EmbeddingConfig {
+                provider,
+                ..Default::default()
+            };
+            errors.push(embed("note", &config).await.unwrap_err());
+            errors.push(embed_batch(&["note".into()], &config).await.unwrap_err());
+        }
+
+        let sent = origin.received_requests().await.unwrap();
+        assert_eq!(sent.len(), errors.len(), "each call must reach the origin");
+        let leaked = dest.received_requests().await.unwrap();
+        assert!(leaked.is_empty(), "the second origin saw {leaked:?}");
+        for e in errors {
+            let msg = format!("{e:#}");
+            assert!(msg.contains(&dest.uri()), "does not name the target: {msg}");
+        }
     }
 }

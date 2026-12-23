@@ -64,13 +64,12 @@ pub async fn discover(http: &reqwest::Client, server_url: &str) -> anyhow::Resul
 
     // Step 2 — fetch AS metadata from the resolved issuer.
     let as_url = pkce::as_metadata_url(&issuer);
-    let body = http
+    let resp = http
         .get(&as_url)
         .send()
         .await
-        .context("AS metadata request failed")?
-        .error_for_status()
-        .context("AS metadata endpoint returned an error status")?
+        .context("AS metadata request failed")?;
+    let body = ensure_success(resp, "AS metadata endpoint returned an error status")?
         .text()
         .await
         .context("AS metadata response unreadable")?;
@@ -127,6 +126,18 @@ pub struct Tokens {
     /// Seconds until the access token expires (0 = server didn't say).
     #[serde(default)]
     pub expires_in: u64,
+}
+
+/// The response if it is an answer. A redirect that was not followed is an
+/// error too, which `error_for_status` alone would let through.
+fn ensure_success(
+    resp: reqwest::Response,
+    context: &'static str,
+) -> anyhow::Result<reqwest::Response> {
+    if let Some(refused) = crate::sandbox::reqwest_guard::refused_redirect(&resp) {
+        anyhow::bail!("{context}: {refused}");
+    }
+    resp.error_for_status().context(context)
 }
 
 /// Parse a token-endpoint JSON response (pure, no I/O).
@@ -381,7 +392,7 @@ async fn exchange_code(
     redirect_uri: &str,
     resource: &str,
 ) -> anyhow::Result<Tokens> {
-    let body = http
+    let resp = http
         .post(token_endpoint)
         .form(&[
             ("grant_type", "authorization_code"),
@@ -393,9 +404,8 @@ async fn exchange_code(
         ])
         .send()
         .await
-        .context("token exchange request failed")?
-        .error_for_status()
-        .context("token endpoint returned an error status")?
+        .context("token exchange request failed")?;
+    let body = ensure_success(resp, "token endpoint returned an error status")?
         .text()
         .await
         .context("token exchange response unreadable")?;
@@ -415,7 +425,7 @@ pub async fn refresh(
     client_id: &str,
     refresh_token: &str,
 ) -> anyhow::Result<Tokens> {
-    let body = http
+    let resp = http
         .post(token_endpoint)
         .map_err(anyhow::Error::msg)?
         .form(&[
@@ -425,9 +435,8 @@ pub async fn refresh(
         ])
         .send()
         .await
-        .context("token refresh request failed")?
-        .error_for_status()
-        .context("token endpoint returned an error status on refresh")?
+        .context("token refresh request failed")?;
+    let body = ensure_success(resp, "token endpoint returned an error status on refresh")?
         .text()
         .await
         .context("token refresh response unreadable")?;

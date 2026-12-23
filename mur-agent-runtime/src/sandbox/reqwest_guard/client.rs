@@ -68,8 +68,9 @@ impl GuardedHttpClient {
         let policy_guard = guard.clone();
         let client = base
             .dns_resolver(std::sync::Arc::new(guard.clone()))
-            // A redirect is followed only within the origin first dialled
-            // (see `may_follow`), then re-checked against the allowlist.
+            // Each hop is judged against the one before it: same origin, or an
+            // `http` to `https` upgrade on one host (see `may_follow`). It is
+            // then re-checked against the allowlist.
             //
             // A 307/308 re-sends the body, and on a host change reqwest drops
             // only `Authorization`, `Cookie` and a few others. So anything
@@ -374,7 +375,7 @@ mod guarded_client_tests {
             .expect("first hop allowed")
             .send()
             .await
-            .expect("the followed redirect answers");
+            .expect("the 3xx itself is returned, not an error");
         assert_eq!(resp.status(), 302, "the redirect must be surfaced");
         let reached = tokio::time::timeout(std::time::Duration::from_millis(400), dest_rx).await;
         assert!(reached.is_err(), "the second host saw {reached:?}");
@@ -626,11 +627,11 @@ mod guarded_client_tests {
     /// POST a message with an API key through an Anthropic client that may reach
     /// `first.example` and `second.example`. The reply is not a valid message,
     /// so only what the listeners saw matters.
-    async fn send_with_api_key(base: reqwest::ClientBuilder, url: String) {
+    async fn send_with_api_key(base: reqwest::ClientBuilder, url: String) -> Result<(), String> {
         use crate::llm::{LlmClient, LlmRequest, RichMessage, anthropic::AnthropicClient};
         let guard = HostGuard::restricted(vec!["first.example".into(), "second.example".into()]);
         let http = GuardedHttpClient::build(base, guard).unwrap();
-        let _ = AnthropicClient::new_with_http_client(url, "sk-secret".into(), "m".into(), http)
+        AnthropicClient::new_with_http_client(url, "sk-secret".into(), "m".into(), http)
             .generate(LlmRequest {
                 messages: vec![RichMessage::Text {
                     role: "user".into(),
@@ -638,7 +639,9 @@ mod guarded_client_tests {
                 }],
                 ..Default::default()
             })
-            .await;
+            .await
+            .map(|_| ())
+            .map_err(|e| format!("{e:#}"))
     }
 
     /// #3087: reqwest drops `Authorization` on a cross-host redirect but not
@@ -648,13 +651,16 @@ mod guarded_client_tests {
         let (dest, dest_rx) = head_listener().await;
         let origin =
             redirecting_listener(format!("http://second.example:{}/v1", dest.port())).await;
-        send_with_api_key(
+        let err = send_with_api_key(
             reqwest::Client::builder()
                 .resolve("first.example", origin)
                 .resolve("second.example", dest),
             format!("http://first.example:{}", origin.port()),
         )
-        .await;
+        .await
+        .expect_err("a refused redirect is not an answer");
+        // Only the first host answers 307, so it did get the request.
+        assert!(err.contains("307"), "got: {err}");
         let reached = tokio::time::timeout(std::time::Duration::from_millis(400), dest_rx).await;
         assert!(reached.is_err(), "the second host saw {reached:?}");
     }
@@ -676,7 +682,7 @@ mod guarded_client_tests {
                 then.status(200);
             })
             .await;
-        send_with_api_key(reqwest::Client::builder(), server.base_url()).await;
+        let _ = send_with_api_key(reqwest::Client::builder(), server.base_url()).await;
         moved.assert_async().await;
     }
 
@@ -738,8 +744,10 @@ mod guarded_client_tests {
             .expect_err("a refused redirect carries no tokens");
         let reached = tokio::time::timeout(std::time::Duration::from_millis(400), dest_rx).await;
         assert!(reached.is_err(), "the second host saw {reached:?}");
-        // The empty 307 body was read, so the first host did get the request.
+        // Only the first host answers 307, so it did get the request.
         let msg = format!("{err:#}");
-        assert!(msg.contains("invalid token-endpoint JSON"), "got: {msg}");
+        assert!(msg.contains("307"), "got: {msg}");
+        assert!(msg.contains("http://second.example"), "got: {msg}");
+        assert!(!msg.contains("rt-secret"), "got: {msg}");
     }
 }
