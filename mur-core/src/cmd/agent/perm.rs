@@ -14,6 +14,7 @@ mod paths;
 mod pty;
 mod spawn;
 pub(super) mod tools;
+mod vlc;
 
 pub use intent::cmd_perm_set_intent_check;
 pub(crate) use network::{add_port, grant_port, is_base_port};
@@ -32,6 +33,7 @@ pub use spawn::{
     grant_spawn, grant_spawn_dir,
 };
 pub use tools::{cmd_perm_clear_tool, cmd_perm_list_tools, cmd_perm_set_tool};
+pub use vlc::{cmd_perm_allow_vlc, cmd_perm_deny_vlc};
 
 /// Emit a stderr warning when changing perms on a running agent. Wraps
 /// the lock-file probe so callers don't need to know the file layout.
@@ -97,6 +99,7 @@ pub fn cmd_perm_show(name: &str, section: Option<&str>) -> Result<()> {
     }
     if section.is_none_or(|s| s == "processes") {
         println!("{}", pty_show_line(profile.entitlements.processes.pty));
+        println!("{}", vlc::show_line(profile.entitlements.processes.vlc));
     }
     if section.is_none_or(|s| s == "tools") {
         for line in tools::dead_rule_lines(&profile) {
