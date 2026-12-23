@@ -479,6 +479,16 @@ impl ConversationLocks {
         // refusing the turn is the safe answer.
         sem.acquire_owned().await.map_err(|_| Busy)
     }
+
+    /// How many turns wait on this conversation right now.
+    #[cfg(test)]
+    pub(crate) fn waiting(&self, channel_id: &str) -> usize {
+        self.slots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(channel_id)
+            .map_or(0, |s| s.waiting.load(Ordering::Acquire))
+    }
 }
 
 /// What a runner needs to serve channel conversations: where channels live

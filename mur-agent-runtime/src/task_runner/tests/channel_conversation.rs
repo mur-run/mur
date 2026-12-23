@@ -1129,6 +1129,75 @@ mod turns {
         );
     }
 
+    /// A turn cancelled while it waits for its conversation ends at once and
+    /// gives its place back: the next message queues instead of being busy.
+    #[tokio::test]
+    async fn cancelling_a_queued_turn_frees_its_place() {
+        let fx = Fx::new();
+        let gate = Arc::new(Semaphore::new(0));
+        let llm = Arc::new(Recorder {
+            gate: Some(Arc::clone(&gate)),
+            ..Default::default()
+        });
+        let runner = fx.runner(Arc::clone(&llm), None, 1);
+        let start = |text: &str| {
+            let (r, s) = (Arc::clone(&runner), fx.spec(text, fx.human(text)));
+            let id = s.task_id.clone().unwrap();
+            (id, tokio::spawn(async move { r.run_sync(s).await }))
+        };
+
+        let (_, holder) = start("one");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while llm.entered.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the first turn reached the model");
+
+        let cc = runner.channel_conversations.as_ref().expect("served");
+        let one_waits = || async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while cc.locks.waiting(&fx.ch) == 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+        };
+
+        let (id, queued) = start("two");
+        one_waits().await.expect("the second turn queues");
+        runner
+            .cancel(&id)
+            .await
+            .expect("a queued turn is cancellable");
+        let ended = tokio::time::timeout(Duration::from_secs(5), queued)
+            .await
+            .expect("a cancelled turn stops waiting for the running one")
+            .expect("join");
+        assert!(matches!(ended, TaskOutcome::Cancelled(_)), "{ended:?}");
+        assert_eq!(
+            runner.get_state(&id),
+            Some(mur_common::a2a::TaskState::Cancelled)
+        );
+
+        assert_eq!(cc.locks.waiting(&fx.ch), 0, "its place is free again");
+
+        let (_, next) = start("three");
+        one_waits()
+            .await
+            .expect("the freed place is taken, not refused");
+
+        gate.add_permits(16);
+        reply_of(holder.await.expect("join"));
+        reply_of(next.await.expect("join"));
+        assert_eq!(
+            llm.entered.load(Ordering::SeqCst),
+            2,
+            "the cancelled turn never reached the model"
+        );
+    }
+
     #[tokio::test]
     async fn legacy_task_id_only_unchanged() {
         let fx = Fx::new();

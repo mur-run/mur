@@ -319,3 +319,115 @@ async fn a_backgrounded_turn_refused_before_it_ran_says_so_in_the_channel() {
     let text = lines[0].payload["text"].as_str().unwrap();
     assert!(text.starts_with("turn ended: failed"), "{text}");
 }
+
+/// Parks every call until `release` gets a permit; `entered` gains one per
+/// call that reached the model.
+struct Gated {
+    entered: tokio::sync::Semaphore,
+    release: tokio::sync::Semaphore,
+}
+
+#[async_trait::async_trait]
+impl crate::llm::LlmClient for Gated {
+    async fn generate(
+        &self,
+        _: crate::llm::LlmRequest,
+    ) -> Result<crate::llm::LlmResponse, crate::llm::LlmError> {
+        self.entered.add_permits(1);
+        self.release.acquire().await.expect("release").forget();
+        Ok(end_turn_response("done"))
+    }
+    fn model_name(&self) -> &str {
+        "gated"
+    }
+}
+
+/// A turn moved to the background while it waited for its conversation, then
+/// cancelled there: it never ran, but murmur has handed the write over, so
+/// the runtime leaves exactly one line, in the shared cancelled text.
+#[tokio::test]
+async fn a_queued_backgrounded_turn_cancelled_says_so_once() {
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+    let mut fx = fixture();
+    let llm = Arc::new(Gated {
+        entered: tokio::sync::Semaphore::new(0),
+        release: tokio::sync::Semaphore::new(0),
+    });
+    let runner = Arc::new(
+        TaskRunner::with_llm(llm.clone())
+            .with_agent_name(AGENT)
+            .with_channel_conversations(fx.tmp.path().to_path_buf(), None, 4)
+            .with_retract_signer(fx.identity.clone(), 0),
+    );
+    let start = |fx: &Fixture, text: &str, task: &str| {
+        let spec = TaskSpec {
+            channel: Some(ChannelContext {
+                channel_id: fx.channel.clone(),
+                channel_seq: fx.seq,
+            }),
+            ..user_turn(text, task, None)
+        };
+        let r = Arc::clone(&runner);
+        tokio::spawn(async move { r.run_sync(spec).await })
+    };
+
+    let holder = start(&fx, "long job", "t-holder");
+    tokio::time::timeout(WAIT, llm.entered.acquire())
+        .await
+        .expect("the first turn reached the model")
+        .unwrap()
+        .forget();
+
+    fx.seq = ChannelService::open(fx.tmp.path())
+        .unwrap()
+        .append_message(
+            &fx.channel,
+            ChannelActor::local_human(),
+            EventKind::Message,
+            "second job",
+            None,
+        )
+        .unwrap()
+        .seq;
+    let (ntx, _nrx) = tokio::sync::mpsc::channel(16);
+    runner.parking().note_channel("t-queued");
+    runner.register_client_notifier("t-queued", ntx, true).await;
+    let queued = start(&fx, "second job", "t-queued");
+    let locks = &runner.channel_conversations.as_ref().unwrap().locks;
+    tokio::time::timeout(WAIT, async {
+        while locks.waiting(&fx.channel) == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the second turn waits for its conversation");
+
+    assert!(
+        runner.set_turn_background("t-queued", true).await.unwrap(),
+        "the runtime takes over the reply"
+    );
+    runner.cancel("t-queued").await.expect("cancellable");
+    let ended = tokio::time::timeout(WAIT, queued)
+        .await
+        .expect("it stops waiting for the running turn")
+        .expect("join");
+    assert!(matches!(ended, TaskOutcome::Cancelled(_)), "{ended:?}");
+    runner.unregister_client_notifier("t-queued").await;
+
+    llm.release.add_permits(1);
+    let held = holder.await.expect("join");
+    assert!(matches!(held, TaskOutcome::Completed(_)), "{held:?}");
+
+    let lines = agent_lines(&fx);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    let ev = &lines[0];
+    assert_eq!(ev.payload["task_id"], "t-queued");
+    assert_eq!(
+        BackgroundEnd::from_payload(&ev.payload),
+        Some(BackgroundEnd::Stopped)
+    );
+    assert_eq!(
+        ev.payload["text"],
+        mur_common::channel::cancelled_turn_marker()
+    );
+}

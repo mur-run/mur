@@ -114,10 +114,14 @@ impl TaskRunner {
         // holds its conversation's lock until the turn ends. A refusal is a
         // failed task carrying the §7 code; nothing is remembered.
         let (channel_turn, channel) = match &spec.channel {
-            Some(ctx) => match self.begin_channel_turn(ctx, &text_of(&spec.input)).await {
-                Ok(Some(t)) => (Some(t), Some(ctx.clone())),
-                Ok(None) => (None, None),
-                Err(e) => {
+            Some(ctx) => match self
+                .admit_channel_turn(ctx, &text_of(&spec.input), &mut rx_cancel)
+                .await
+            {
+                None => return self.cancelled_before_admission(id, ctx, spec.input).await,
+                Some(Ok(Some(t))) => (Some(t), Some(ctx.clone())),
+                Some(Ok(None)) => (None, None),
+                Some(Err(e)) => {
                     self.cancel_signals
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -723,7 +727,7 @@ impl TaskRunner {
             .await;
     }
 
-    async fn settle_background_reply(
+    pub(super) async fn settle_background_reply(
         &self,
         id: &str,
         channel: Option<&crate::protocol::methods::message_send::ChannelContext>,
