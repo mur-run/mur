@@ -22,6 +22,9 @@ pub(crate) enum Kind {
     Change,
     /// Inside a hunk and the same on every side.
     Context,
+    /// Looks like context, but the hunk's count does not add up, so it may be
+    /// other output.
+    Unsure,
     /// Not part of a hunk.
     Text,
 }
@@ -131,10 +134,14 @@ pub(crate) fn classify(lines: &[&str]) -> Vec<Kind> {
                 kinds[i] = Kind::Header;
             } else if let Some(kind) = shape(line, parents) {
                 begun |= !line.is_empty();
-                if !left.take(line) {
+                if left.take(line) {
+                    kinds[i] = kind;
+                } else if line.is_empty() && (begun || i - start <= MAX_LINES_BEFORE_HUNK) {
+                    // Not this hunk's, and no sign that the hunk is over.
+                    exact = false;
+                } else {
                     break;
                 }
-                kinds[i] = kind;
             } else if Remaining::from_header(line).is_some()
                 || is_file_header(line)
                 || (!begun && i - start > MAX_LINES_BEFORE_HUNK)
@@ -151,19 +158,26 @@ pub(crate) fn classify(lines: &[&str]) -> Vec<Kind> {
         // More lines of the same shape mean that the header counts too few, or
         // that indented output used up the count. Either way the hunk's own
         // lines may still follow, even after lines that cannot be part of it.
-        while begun && i < lines.len() && !is_next_file(&lines[i..]) {
+        // Blank lines alone can use up a short count before the hunk begins.
+        while i < lines.len()
+            && (begun || i - start <= MAX_LINES_BEFORE_HUNK)
+            && !is_next_file(&lines[i..])
+        {
             if lines[i].starts_with("\\ ") {
                 kinds[i] = Kind::Header;
             } else if let Some(kind) = shape(&lines[i], parents) {
-                exact &= lines[i].is_empty();
-                if kind == Kind::Change {
+                if !lines[i].is_empty() {
+                    begun = true;
+                    exact = false;
                     kinds[i] = kind;
                 }
-            } else if exact
+            } else if (begun && exact)
                 || Remaining::from_header(&lines[i]).is_some()
                 || is_file_header(&lines[i])
             {
                 break;
+            } else {
+                exact = false;
             }
             i += 1;
         }
@@ -175,7 +189,7 @@ pub(crate) fn classify(lines: &[&str]) -> Vec<Kind> {
         }
         if !exact {
             for kind in body.iter_mut().filter(|k| **k == Kind::Context) {
-                *kind = Kind::Text;
+                *kind = Kind::Unsure;
             }
         }
         kinds[start] = Kind::Header;
