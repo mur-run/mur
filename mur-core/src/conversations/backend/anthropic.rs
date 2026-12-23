@@ -10,6 +10,8 @@ use async_trait::async_trait;
 use serde::Deserialize;
 
 use super::{BackendError, ChatBackend, ChatChunk, ChatRequest, ChatResponse, ChatStream, Usage};
+use crate::model_discovery::ANTHROPIC_VERSION;
+use crate::redirect_note::refused_redirect;
 
 const DEFAULT_MAX_TOKENS: u32 = 4096;
 
@@ -136,7 +138,7 @@ impl AnthropicBackend {
             Some(key) => rb.header("x-api-key", key),
             None => rb,
         };
-        rb.header("anthropic-version", "2023-06-01")
+        rb.header("anthropic-version", ANTHROPIC_VERSION)
     }
 }
 
@@ -163,6 +165,14 @@ impl ChatBackend for AnthropicBackend {
             })?;
 
         let status = resp.status();
+        if let Some(detail) = refused_redirect(status, resp.url(), resp.headers()) {
+            return Err(BackendError::Redirected {
+                provider: "anthropic",
+                status: status.as_u16(),
+                detail,
+            }
+            .into());
+        }
         if !status.is_success() {
             let raw_body = resp.text().await.unwrap_or_default();
             return Err(map_error(status, &raw_body, req.model));
@@ -213,6 +223,14 @@ impl ChatBackend for AnthropicBackend {
             })?;
 
         let status = resp.status();
+        if let Some(detail) = refused_redirect(status, resp.url(), resp.headers()) {
+            return Err(BackendError::Redirected {
+                provider: "anthropic",
+                status: status.as_u16(),
+                detail,
+            }
+            .into());
+        }
         if !status.is_success() {
             let raw_body = resp.text().await.unwrap_or_default();
             return Err(map_error(status, &raw_body, req.model));

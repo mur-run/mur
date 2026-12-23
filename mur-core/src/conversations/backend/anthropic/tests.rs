@@ -677,9 +677,18 @@ async fn a_redirect_does_not_send_the_key_or_prompt_to_another_host() {
         .mount(&origin)
         .await;
     let b = AnthropicBackend::new(&origin.uri(), "test-key", Duration::from_secs(5));
-    let r = b.generate(req("claude-haiku-4-5", "hi")).await;
-    assert!(r.is_err(), "the redirect must surface as an error");
-    assert_eq!(origin.received_requests().await.unwrap().len(), 1);
+    let once = b.generate(req("claude-haiku-4-5", "hi")).await.err();
+    let streamed = b.generate_stream(req("claude-haiku-4-5", "hi")).await.err();
+    for err in [once, streamed] {
+        let msg = err
+            .expect("the redirect must surface as an error")
+            .to_string();
+        assert!(
+            msg.contains("307") && msg.contains(&format!("{}/v1/messages", dest.uri())),
+            "the error must name the redirect: {msg}"
+        );
+    }
+    assert_eq!(origin.received_requests().await.unwrap().len(), 2);
     let leaked = dest.received_requests().await.unwrap();
     assert!(leaked.is_empty(), "the second host saw {leaked:?}");
 }

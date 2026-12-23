@@ -141,6 +141,14 @@ pub enum BackendError {
         source: reqwest::Error,
     },
 
+    /// A redirect the client refused to follow; `detail` names the target.
+    #[error("provider {provider} returned {status}: {detail}")]
+    Redirected {
+        provider: &'static str,
+        status: u16,
+        detail: String,
+    },
+
     #[error("malformed response from {provider}: {message}")]
     BadResponse {
         provider: &'static str,

@@ -216,11 +216,7 @@ async fn probe_and_print_anthropic(b: &BackendConfig) {
             println!("  ✓ anthropic model {} reachable at {endpoint}", b.model);
         }
         Ok(Ok(r)) => {
-            println!(
-                "  ✗ anthropic model {} returned {} at {endpoint}",
-                b.model,
-                r.status()
-            );
+            println!("{}", anthropic_failure_line(&b.model, &endpoint, &r));
         }
         Ok(Err(e)) => {
             println!("  ✗ anthropic probe for {} failed: {e}", b.model);
@@ -232,6 +228,15 @@ async fn probe_and_print_anthropic(b: &BackendConfig) {
                 CLOUD_PROBE_TIMEOUT.as_secs()
             );
         }
+    }
+}
+
+fn anthropic_failure_line(model: &str, endpoint: &str, resp: &reqwest::Response) -> String {
+    let status = resp.status();
+    let line = format!("  ✗ anthropic model {model} returned {status} at {endpoint}");
+    match crate::redirect_note::refused_redirect(status, resp.url(), resp.headers()) {
+        Some(note) => format!("{line}: {note}"),
+        None => line,
     }
 }
 
@@ -248,7 +253,10 @@ async fn get_anthropic_model(
         .build()?
         .get(&url)
         .header("x-api-key", key)
-        .header("anthropic-version", "2023-06-01")
+        .header(
+            "anthropic-version",
+            crate::model_discovery::ANTHROPIC_VERSION,
+        )
         .send()
         .await
 }
@@ -491,6 +499,11 @@ mod tests {
         let leaked = dest.received_requests().await.unwrap();
         assert!(leaked.is_empty(), "the second host saw {leaked:?}");
         assert_eq!(resp.status(), 302, "the redirect must be reported");
+        let line = anthropic_failure_line("claude-a", &origin.uri(), &resp);
+        assert!(
+            line.contains(&format!("{}/elsewhere", dest.uri())),
+            "the line must name the target: {line}"
+        );
     }
 
     #[tokio::test]

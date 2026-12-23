@@ -87,7 +87,7 @@ impl RetryingBackend {
                     None
                 }
             }
-            // Non-retryable: Unauthorized, ModelNotFound, BadResponse,
+            // Non-retryable: Unauthorized, ModelNotFound, Redirected, BadResponse,
             // Network{ !is_timeout && !is_connect } (e.g. TLS / decode errors)
             _ => None,
         }
@@ -283,6 +283,19 @@ mod tests {
         let backend = RetryingBackend::new(inner, fast_policy());
         let _ = backend.generate(req()).await.unwrap();
         assert_eq!(attempts.load(Ordering::SeqCst), 2); // 1 + 1 retry
+    }
+
+    #[tokio::test]
+    async fn does_not_retry_on_a_refused_redirect() {
+        let inner = Arc::new(FailNTimes::new(99, || BackendError::Redirected {
+            provider: "test",
+            status: 307,
+            detail: "redirects elsewhere".into(),
+        }));
+        let attempts = inner.attempts.clone();
+        let backend = RetryingBackend::new(inner, fast_policy());
+        assert!(backend.generate(req()).await.is_err());
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
