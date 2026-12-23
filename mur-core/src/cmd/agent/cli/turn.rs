@@ -296,11 +296,9 @@ pub(super) fn stop_shell(app: &mut App, hard: bool) {
     // `None` for a command already stopped once: keep what that stop noted.
     // Taken after the card, whose write can give the conversation its channel.
     if let Some((gen_id, cmd)) = stopped {
-        app.stopped_shell = Some(super::app::StoppedShell {
-            gen_id,
-            cmd,
-            origin: jobs_cmd::origin_now(app),
-        });
+        let origin = jobs_cmd::origin_now(app);
+        app.stopped_shells
+            .insert(gen_id, super::app::StoppedShell { cmd, origin });
     }
 }
 

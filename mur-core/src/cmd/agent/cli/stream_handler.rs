@@ -437,7 +437,7 @@ fn route_background(app: &mut App, msg: StreamMsg) {
 /// `/clear` or a channel switch may have come in between, so the notice says
 /// when the command belongs to another conversation (#3081).
 fn warn_if_withheld(app: &mut App, gen_id: u64, cmd: Option<&str>, end: &shell::ShellEnd) {
-    let stopped = app.stopped_shell.take_if(|s| s.gen_id == gen_id);
+    let stopped = app.stopped_shells.remove(&gen_id);
     if !matches!(
         end,
         shell::ShellEnd::CancelWithheld | shell::ShellEnd::ReapedElsewhere

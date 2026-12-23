@@ -433,11 +433,19 @@ async fn a_withheld_cancel_is_reported_after_the_card_closed() {
 
 /// #3081: `/clear` or a channel switch can come between the stop and its
 /// report. The notice still shows, names the command, and says where it ran.
-/// Back in the command's own conversation, it does not.
+/// Back in the command's own conversation, it does not. The move may also be
+/// what stops the command, so it must stop before it changes conversation.
 #[tokio::test]
 async fn a_withheld_cancel_names_its_conversation_after_a_move() {
     for card_only in [false, true] {
-        for (step, away) in [("clear", true), ("switch", true), ("back", false)] {
+        for (step, ctrl_c, away) in [
+            ("clear", true, true),
+            ("clear", false, true),
+            ("switch", true, true),
+            ("switch", false, true),
+            ("back", true, false),
+            ("back", false, false),
+        ] {
             let (tx, _rx) = mpsc::channel(16);
             let mut app = App::test_fixture();
             app.begin_user_turn("target");
@@ -453,13 +461,17 @@ async fn a_withheld_cancel_names_its_conversation_after_a_move() {
                 .begin(shell::OwnedPid::unowned(0), c_tx)
                 .expect("slot");
             app.begin_shell("sleep 60");
-            handle_ctrl_c(&mut app, &tx);
+            if ctrl_c {
+                handle_ctrl_c(&mut app, &tx);
+            }
             if step == "clear" {
                 handle_slash(&mut app, SlashCmd::Clear, &tx).await;
             } else {
-                // What every switch path does: stop (a no-op by now), move.
-                stop_shell(&mut app, false);
-                app.switch_channel(&target).expect("switch");
+                let prepared = app.prepare_channel(&target).expect("prepare");
+                slash_cmds::channel_switch::switch_prepared(
+                    &mut app, &tx, prepared, &target, "target",
+                )
+                .await;
             }
             if step == "back" {
                 app.switch_channel(&source.id).expect("switch back");
@@ -478,7 +490,7 @@ async fn a_withheld_cancel_names_its_conversation_after_a_move() {
             };
             handle_stream(&mut app, done, &tx);
 
-            let case = format!("{step}, card_only={card_only}");
+            let case = format!("{step}, ctrl_c={ctrl_c}, card_only={card_only}");
             assert_eq!(app.messages.len(), before + 1, "{case}");
             let text = &app.messages.last().expect("note").text;
             assert!(text.contains("`sleep 60`"), "{case}: {text}");
@@ -490,7 +502,33 @@ async fn a_withheld_cancel_names_its_conversation_after_a_move() {
             );
             let tag = slash_cmds::handle_of(source.ordinal, &source.handle);
             assert_eq!(text.contains(&tag), away, "{case}: {text}");
-            assert!(app.stopped_shell.is_none(), "{case}: note kept");
+            assert!(app.stopped_shells.is_empty(), "{case}: record kept");
         }
     }
+}
+
+/// #3081: a second stop frees the slot before the first command reports, so
+/// another can start and be stopped too. Each notice names its own command.
+#[tokio::test]
+async fn two_stopped_commands_keep_their_own_notices() {
+    let (tx, _rx) = mpsc::channel(16);
+    let mut app = App::test_fixture_unpersisted();
+    let mut gens = Vec::new();
+    for cmd in ["first", "second"] {
+        let (c_tx, _c_rx) = tokio::sync::oneshot::channel();
+        let pid = shell::OwnedPid::unowned(0);
+        let gen_id = app.shell.begin(pid, c_tx).expect("slot is free");
+        app.begin_shell_card(cmd);
+        handle_ctrl_c(&mut app, &tx);
+        handle_slash(&mut app, SlashCmd::Clear, &tx).await;
+        gens.push((gen_id, cmd));
+    }
+    for (gen_id, cmd) in gens {
+        let end = shell::ShellEnd::CancelWithheld;
+        handle_stream(&mut app, StreamMsg::ShellCardDone { gen_id, end }, &tx);
+        let text = &app.messages.last().expect("note").text;
+        assert!(text.contains(&format!("`{cmd}`")), "{text}");
+        assert!(text.contains("another conversation"), "{text}");
+    }
+    assert!(app.stopped_shells.is_empty());
 }

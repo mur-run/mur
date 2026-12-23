@@ -75,7 +75,6 @@ pub struct HandoverRequest {
 
 /// A foreground command the user stopped, and where it was running.
 pub struct StoppedShell {
-    pub gen_id: u64,
     pub cmd: String,
     pub origin: super::shell::JobOrigin,
 }
@@ -253,9 +252,11 @@ pub struct App {
     pub shell: super::shell::ShellState,
     /// The foreground `!cmd`'s live output; `None` when nothing runs in front.
     pub live_shell: Option<LiveShell>,
-    /// The last command `stop_shell` ended, so a late notice about it can
-    /// name it and the conversation it ran in (#3081).
-    pub stopped_shell: Option<StoppedShell>,
+    /// Commands `stop_shell` ended, by generation, so a late notice can name
+    /// one and the conversation it ran in (#3081). Several can be waiting: a
+    /// second stop frees the slot before the first has reported. Each entry
+    /// goes when its own task reports.
+    pub stopped_shells: std::collections::HashMap<u64, StoppedShell>,
     /// Background `!cmd &` jobs (cap, routing, per-channel queue).
     pub jobs: super::shell::Jobs,
     /// #2712: agent turns this session moved to the background. A view for
@@ -528,7 +529,7 @@ impl App {
             ctrl_c_hint: false,
             shell: Default::default(),
             live_shell: None,
-            stopped_shell: None,
+            stopped_shells: Default::default(),
             jobs: Default::default(),
             bg_turns: Default::default(),
             session_epoch: 0,
