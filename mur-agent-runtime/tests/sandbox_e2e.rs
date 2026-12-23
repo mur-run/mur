@@ -231,12 +231,16 @@ fn sandbox_write_allow_subprocess_main() {
     use mur_common::agent::AgentProfile;
 
     let profile = AgentProfile::default_for_tests();
-    let agent_home = std::path::PathBuf::from("/tmp/b1_test_allow_home");
+    // The real `<mur_home>/agents/<name>` layout: with the home directly in
+    // `/tmp`, `<mur_home>/tmp` is `/tmp` itself and the granted dir below reads
+    // as another agent's scratch dir, which no grant may reach.
+    let mur_home = std::path::PathBuf::from("/tmp/b1_test_allow_mur");
+    let agent_home = mur_home.join("agents").join("a");
     std::fs::create_dir_all(&agent_home).unwrap();
 
     // Granted directory standing in for `~/.mur/runtime`. Created before sealing so
     // the Landlock path-beneath rule sticks; passed via `extra_write_paths`.
-    let runtime_dir = std::path::PathBuf::from("/tmp/b1_test_allow_runtime");
+    let runtime_dir = mur_home.join("runtime");
     std::fs::create_dir_all(&runtime_dir).unwrap();
 
     match sandbox::apply(
