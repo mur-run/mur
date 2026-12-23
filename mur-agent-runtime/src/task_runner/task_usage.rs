@@ -46,6 +46,15 @@ impl TaskUsageStore {
         }
     }
 
+    /// Record that `id`'s turn ended before any model call. Said outright: an
+    /// ended turn without usage reads as an unknown spend (#2090).
+    pub(crate) fn insert_unspent(&self, id: &str) {
+        self.insert(
+            id,
+            serde_json::json!({ "input_tokens": 0, "output_tokens": 0 }),
+        );
+    }
+
     /// Drop what an earlier turn under `id` spent: a new turn has taken the id
     /// and has spent nothing yet.
     pub(crate) fn remove(&self, id: &str) {

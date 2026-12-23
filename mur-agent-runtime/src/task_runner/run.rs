@@ -552,6 +552,8 @@ impl TaskRunner {
         let marker = turn_ended_marker(TURN_STOP_FAILED, Some(error));
         self.settle_background_reply(&id, channel, BackgroundEnd::Failed, &marker)
             .await;
+        // Before the terminal state, as with every ended turn's usage.
+        self.task_usage.insert_unspent(&id);
         self.set_state(&id, TaskState::Failed);
         TaskOutcome::Failed(failed_task_before_start(Some(id), input, code, error))
     }

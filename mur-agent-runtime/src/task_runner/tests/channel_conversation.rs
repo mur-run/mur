@@ -1167,8 +1167,20 @@ mod turns {
             .await
         };
 
-        let (id, queued) = start("two");
+        // Its id is one an earlier turn used and was billed under.
+        let two = fx.spec("two", fx.human("two"));
+        let id = two.task_id.clone().unwrap();
+        runner
+            .task_usage
+            .insert(&id, serde_json::json!({"input_tokens": 7}));
+        let r = Arc::clone(&runner);
+        let queued = tokio::spawn(async move { r.run_sync(two).await });
         one_waits().await.expect("the second turn queues");
+        assert_eq!(
+            runner.get_usage(&id),
+            None,
+            "a running turn does not answer with an earlier turn's spend"
+        );
         runner
             .cancel(&id)
             .await
@@ -1181,6 +1193,11 @@ mod turns {
         assert_eq!(
             runner.get_state(&id),
             Some(mur_common::a2a::TaskState::Cancelled)
+        );
+        assert_eq!(
+            runner.get_usage(&id),
+            Some(serde_json::json!({"input_tokens": 0, "output_tokens": 0})),
+            "a turn that never ran is known to have spent nothing"
         );
 
         assert_eq!(cc.locks.waiting(&fx.ch), 0, "its place is free again");
