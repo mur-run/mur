@@ -41,7 +41,19 @@ impl GuardedHttpClient {
             // 3xx the caller cannot follow — a behavioural gamble inside a
             // security fix. Re-checking cannot break a redirect the allowlist
             // permits and cannot follow one it does not.
+            //
+            // The one permitted host still refused is a remote one reached from
+            // this machine: reqwest copies the first request's headers to every
+            // hop, so the loopback-only ones (and, on a 307/308, the prompt)
+            // would leave with it (#3057). The model gateway never redirects.
             .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+                let from_loopback = attempt
+                    .previous()
+                    .last()
+                    .is_some_and(crate::llm::loopback::host_is_loopback);
+                if from_loopback && !crate::llm::loopback::host_is_loopback(attempt.url()) {
+                    return attempt.stop();
+                }
                 match policy_guard.check_url(attempt.url()) {
                     Ok(()) => attempt.follow(),
                     // `stop` rather than `error`: the caller then sees the 3xx
@@ -60,7 +72,8 @@ impl GuardedHttpClient {
 
     /// Add `headers` to every POST whose URL is this machine, and to no other.
     /// Judged on the URL being posted to, not on configuration: a client may
-    /// dial an endpoint its model entry does not name (#2951).
+    /// dial an endpoint its model entry does not name (#2951). The redirect
+    /// policy in [`Self::build`] keeps them from following a redirect off it.
     pub fn with_loopback_headers(mut self, headers: reqwest::header::HeaderMap) -> Self {
         self.loopback_headers = headers;
         self
@@ -333,5 +346,114 @@ mod guarded_client_tests {
             .expect("the target was contacted")
             .expect("and reported its request line");
         assert!(saw.contains("/moved"), "got {saw:?}");
+    }
+
+    /// Answers one request with a method-preserving redirect to `location`.
+    async fn redirecting_listener(location: String) -> std::net::SocketAddr {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = l.accept().await {
+                let mut b = [0u8; 2048];
+                let _ = s.read(&mut b).await;
+                let r = format!(
+                    "HTTP/1.1 307 Temporary Redirect\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = s.write_all(r.as_bytes()).await;
+                let _ = s.flush().await;
+                let _ = s.shutdown().await;
+            }
+        });
+        addr
+    }
+
+    /// Answers 200 and reports the whole request head it saw, lowercased.
+    async fn head_listener() -> (std::net::SocketAddr, tokio::sync::oneshot::Receiver<String>) {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = l.accept().await {
+                let mut head = Vec::new();
+                let mut b = [0u8; 2048];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match s.read(&mut b).await {
+                        Ok(n) if n > 0 => head.extend_from_slice(&b[..n]),
+                        _ => break,
+                    }
+                }
+                let _ = s
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await;
+                let _ = s.flush().await;
+                let _ = s.shutdown().await;
+                let _ = tx.send(String::from_utf8_lossy(&head).to_lowercase());
+            }
+        });
+        (addr, rx)
+    }
+
+    /// POST to `url` the way an LLM client posts to the local gateway: the
+    /// agent header from the client, the retrievable header per request.
+    async fn post_as_gateway_client(
+        base: reqwest::ClientBuilder,
+        guard: HostGuard,
+        url: &str,
+    ) -> reqwest::Response {
+        use mur_compress::store_path::{AGENT_HEADER, RETRIEVABLE_HEADER, RETRIEVABLE_YES};
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(AGENT_HEADER, "scout".parse().unwrap());
+        GuardedHttpClient::build(base, guard)
+            .unwrap()
+            .with_loopback_headers(headers)
+            .post(url)
+            .expect("the first hop is allowed")
+            .header(RETRIEVABLE_HEADER, RETRIEVABLE_YES)
+            .send()
+            .await
+            .expect("a refused redirect is the 3xx itself, not an error")
+    }
+
+    /// #3057: the loopback-only headers were chosen for the first URL and then
+    /// followed the redirect off the machine, along with the prompt body.
+    #[tokio::test]
+    async fn a_redirect_from_loopback_to_a_permitted_remote_host_is_not_followed() {
+        let (dest, dest_rx) = head_listener().await;
+        let origin =
+            redirecting_listener(format!("http://remote.example:{}/v1", dest.port())).await;
+        // Two loopback hops first: the last hop is what decides.
+        let first = redirecting_listener(format!("http://{origin}/v1")).await;
+        let resp = post_as_gateway_client(
+            reqwest::Client::builder().resolve("remote.example", dest),
+            HostGuard::restricted(vec!["remote.example".into()]),
+            &format!("http://{first}/v1"),
+        )
+        .await;
+        let leaked = tokio::time::timeout(std::time::Duration::from_millis(400), dest_rx).await;
+        assert!(
+            leaked.is_err(),
+            "the remote host must never be contacted, it saw: {leaked:?}"
+        );
+        assert_eq!(resp.status(), 307, "the redirect must be surfaced");
+    }
+
+    /// A redirect that stays on this machine is followed, headers included.
+    #[tokio::test]
+    async fn a_redirect_between_loopback_urls_is_followed_with_its_headers() {
+        let (dest, dest_rx) = head_listener().await;
+        let origin = redirecting_listener(format!("http://localhost:{}/moved", dest.port())).await;
+        let resp = post_as_gateway_client(
+            reqwest::Client::builder().resolve("localhost", dest),
+            HostGuard::restricted(vec![]),
+            &format!("http://{origin}/v1"),
+        )
+        .await;
+        assert_eq!(resp.status(), 200);
+        let head = dest_rx.await.unwrap();
+        assert!(head.starts_with("post /moved "), "{head}");
+        assert!(head.contains("x-mur-agent: scout"), "{head}");
+        assert!(head.contains("x-mur-retrievable: "), "{head}");
     }
 }
