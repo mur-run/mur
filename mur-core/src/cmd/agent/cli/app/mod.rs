@@ -269,6 +269,12 @@ pub struct App {
     /// Bumped by `/new` and a channel switch, so a job knows which
     /// conversation it started in.
     pub session_epoch: u64,
+    /// Turns this pane has started, so a late answer can tell that one was
+    /// sent since it was asked for, even when that turn is already over.
+    pub turns_begun: u64,
+    /// A turn was running here when the transcript was read, so its reply may
+    /// be missing from it.
+    pub loaded_mid_turn: bool,
     /// Armed-at for the quit confirmation while background jobs run.
     pub jobs_quit_armed_at: Option<std::time::Instant>,
     /// Title for the full-screen overlay; `None` shows "transcript".
@@ -537,6 +543,8 @@ impl App {
             jobs: Default::default(),
             bg_turns: Default::default(),
             session_epoch: 0,
+            turns_begun: 0,
+            loaded_mid_turn: false,
             jobs_quit_armed_at: None,
             overlay_title: None,
             last_sent: None,

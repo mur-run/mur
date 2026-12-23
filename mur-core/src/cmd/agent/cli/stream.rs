@@ -160,6 +160,7 @@ pub enum StreamMsg {
     /// What the runtime was doing in the conversation this session resumed.
     OpenState {
         channel_id: String,
+        asked: super::open_notice::Asked,
         state: super::open_notice::OpenState,
     },
 }

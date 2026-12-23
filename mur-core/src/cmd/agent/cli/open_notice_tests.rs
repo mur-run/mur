@@ -1,5 +1,5 @@
 use super::super::persist::Session;
-use super::super::slash_cmds::channel_switch::switch;
+use super::super::slash_cmds::channel_switch::{switch, switch_prepared};
 use super::super::stream_handler::handle_stream;
 use super::*;
 use mur_channel::turn_lease::{TurnLease, agent_history_dir, begin_turn};
@@ -7,6 +7,7 @@ use serde_json::json;
 
 const RUNNING: &str = "still running";
 const WAITING: &str = "waiting on you";
+const JUST_ENDED: &str = "just ended";
 
 fn said(app: &App, needle: &str) -> bool {
     app.messages.iter().any(|m| m.text.contains(needle))
@@ -68,25 +69,82 @@ fn a_waiting_approval_is_named_instead_of_the_running_turn() {
         parked: parked_in(&id),
         running: true,
     };
-    on_state(&mut app, &state, &id);
+    announce(&mut app, &state, &id);
     assert!(said(&app, WAITING) && said(&app, "/approve"));
     assert!(!said(&app, RUNNING));
 }
 
-#[test]
-fn a_late_answer_is_dropped() {
+/// A resumed conversation whose turn runs, and the lookup's answer for it,
+/// not handled yet.
+async fn resumed_mid_turn() -> (App, String, TurnLease, StreamMsg, mpsc::Sender<StreamMsg>) {
+    let (tx, mut rx) = mpsc::channel(16);
     let mut app = App::test_fixture();
     let id = other_channel(&app);
-    let state = OpenState {
-        parked: Parked::default(),
-        running: true,
-    };
-    // Another conversation is in front.
-    on_state(&mut app, &state, &id);
-    assert!(!said(&app, RUNNING));
-    // The user already sent a message here: the turn may be that one.
     app.switch_channel(&id).unwrap();
-    app.streaming = true;
-    on_state(&mut app, &state, &id);
+    let turn = run_turn(&app, &id);
+    check_resumed(&app, &tx);
+    let msg = rx.recv().await.expect("answered");
+    (app, id, turn, msg, tx)
+}
+
+#[tokio::test]
+async fn a_late_answer_is_dropped_once_a_message_was_sent() {
+    let (mut app, _id, _turn, msg, tx) = resumed_mid_turn().await;
+    // Sent and already over: nothing streams any more.
+    app.begin_user_turn("hi").expect("persisted");
+    app.streaming = false;
+    handle_stream(&mut app, msg, &tx);
     assert!(!said(&app, RUNNING));
+}
+
+#[tokio::test]
+async fn a_late_answer_is_dropped_in_another_conversation() {
+    let (mut app, _id, _turn, msg, tx) = resumed_mid_turn().await;
+    let other = other_channel(&app);
+    app.switch_channel(&other).unwrap();
+    handle_stream(&mut app, msg, &tx);
+    assert!(!said(&app, RUNNING));
+}
+
+#[tokio::test]
+async fn a_late_answer_is_dropped_after_leaving_and_coming_back() {
+    let (mut app, id, _turn, msg, tx) = resumed_mid_turn().await;
+    let other = other_channel(&app);
+    app.switch_channel(&other).unwrap();
+    app.switch_channel(&id).unwrap();
+    handle_stream(&mut app, msg, &tx);
+    assert!(!said(&app, RUNNING));
+}
+
+/// The reply can land after the transcript was read: neither shown nor, with
+/// the lease gone, announced.
+#[tokio::test]
+async fn a_turn_that_ends_while_switching_is_said() {
+    let (tx, _rx) = mpsc::channel(16);
+    let mut app = App::test_fixture();
+    let id = other_channel(&app);
+    let turn = run_turn(&app, &id);
+    let prepared = app.prepare_channel(&id).unwrap();
+    drop(turn);
+    switch_prepared(&mut app, &tx, prepared, &id, "#2").await;
+    assert!(said(&app, JUST_ENDED) && !said(&app, RUNNING));
+
+    // Opened again, it is up to date.
+    switch(&mut app, &tx, &id, "#2").await;
+    assert!(!said(&app, JUST_ENDED));
+}
+
+#[tokio::test]
+async fn a_turn_that_ends_while_resuming_is_said() {
+    let (tx, mut rx) = mpsc::channel(16);
+    let app = App::test_fixture();
+    let id = other_channel(&app);
+    let turn = run_turn(&app, &id);
+    let ansi = &super::super::theme::ANSI;
+    let mut resumed = super::super::term::build_app(&app.home, &app.agent, true, ansi).unwrap();
+    drop(turn);
+    check_resumed(&resumed, &tx);
+    let msg = rx.recv().await.expect("answered");
+    handle_stream(&mut resumed, msg, &tx);
+    assert!(said(&resumed, JUST_ENDED) && !said(&resumed, RUNNING));
 }

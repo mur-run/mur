@@ -20,6 +20,22 @@ pub(crate) struct OpenState {
     pub running: bool,
 }
 
+/// The pane at the moment a lookup started. Any later switch or send changes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Asked {
+    epoch: u64,
+    turns_begun: u64,
+}
+
+impl Asked {
+    fn now(app: &App) -> Self {
+        Self {
+            epoch: app.session_epoch,
+            turns_begun: app.turns_begun,
+        }
+    }
+}
+
 /// Dials the agent and touches the disk: call off the UI thread.
 fn read(home: &Path, agent: &str, channel_id: &str) -> OpenState {
     OpenState {
@@ -30,7 +46,7 @@ fn read(home: &Path, agent: &str, channel_id: &str) -> OpenState {
 
 /// From the turn lease, so it also sees a turn another window started. An
 /// unreadable lease says nothing rather than claim a turn.
-fn is_running(home: &Path, agent: &str, channel_id: &str) -> bool {
+pub(super) fn is_running(home: &Path, agent: &str, channel_id: &str) -> bool {
     let agent_home: PathBuf = home.join(mur_common::paths::AGENTS).join(agent);
     turn_lease::turn_running(&turn_lease::agent_history_dir(&agent_home), channel_id)
         .unwrap_or_else(|e| {
@@ -53,25 +69,33 @@ pub(super) fn check_resumed(app: &App, tx: &mpsc::Sender<StreamMsg>) {
     let Some(channel_id) = app.channel.as_ref().map(|c| c.id.clone()) else {
         return;
     };
+    let asked = Asked::now(app);
     let (home, agent, tx) = (app.home.clone(), app.agent.clone(), tx.clone());
     // Detached, like `spawn_stream`: a slow dial must not hold up quitting.
     std::thread::spawn(move || {
         let state = read(&home, &agent, &channel_id);
-        let _ = tx.blocking_send(StreamMsg::OpenState { channel_id, state });
+        let _ = tx.blocking_send(StreamMsg::OpenState {
+            channel_id,
+            asked,
+            state,
+        });
     });
 }
 
-/// The answer to [`check_resumed`]. Dropped when the user has moved to another
-/// conversation, or has sent a message: the running turn may then be that one.
-pub(super) fn on_state(app: &mut App, state: &OpenState, channel_id: &str) {
-    if app.streaming || app.channel.as_ref().is_none_or(|c| c.id != channel_id) {
+/// The answer to [`check_resumed`]. Dropped when the user has since switched
+/// conversation (even back again: that switch looked for itself) or sent a
+/// message, whether or not its turn is over: the running turn may be that one.
+pub(super) fn on_state(app: &mut App, state: &OpenState, asked: Asked, channel_id: &str) {
+    if asked != Asked::now(app) {
         return;
     }
     announce(app, state, channel_id);
 }
 
 /// Say what `channel_id`, now in front, is still doing. An approval is named
-/// instead of the running turn that waits for it.
+/// instead of the running turn that waits for it. A turn that ended since the
+/// transcript was read gets a word too. Reloading here instead would not be
+/// enough: a murmur in another window writes the reply after the lease is gone.
 pub(super) fn announce(app: &mut App, state: &OpenState, channel_id: &str) {
     if state.parked.in_channel(channel_id).next().is_some() {
         announce_parked(app, &state.parked, channel_id);
@@ -80,6 +104,12 @@ pub(super) fn announce(app: &mut App, state: &OpenState, channel_id: &str) {
         app.push_system(format!(
             "the last turn here is still running, so its reply is not shown yet — a new \
              message waits for it; /channels {handle} checks again"
+        ));
+    } else if app.loaded_mid_turn {
+        let handle = super::persist::handle_for(&app.home, channel_id);
+        app.push_system(format!(
+            "the last turn here just ended — if its reply is not shown, /channels {handle} \
+             loads it"
         ));
     }
 }

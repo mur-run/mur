@@ -99,7 +99,10 @@ impl Drop for DeleteLease {
 /// The exclusive lease, or `None` when a turn holds it right now. Never
 /// waits.
 pub fn try_exclusive(dir: &Path, channel_id: &str) -> Result<Option<DeleteLease>> {
-    let f = open(dir, channel_id)?;
+    lock_exclusive_now(open(dir, channel_id)?)
+}
+
+fn lock_exclusive_now(f: File) -> Result<Option<DeleteLease>> {
     match FileExt::try_lock_exclusive(&f) {
         Ok(()) => Ok(Some(DeleteLease { lock: f })),
         Err(e) if e.kind() == fs2::lock_contended_error().kind() => Ok(None),
@@ -110,12 +113,18 @@ pub fn try_exclusive(dir: &Path, channel_id: &str) -> Result<Option<DeleteLease>
 /// Whether a turn is running in `channel_id` right now. Never waits and never
 /// creates a lease file: no file means no turn ever ran there. The probe holds
 /// the exclusive lock for an instant, so a turn starting in that moment waits
-/// for it, and a delete may refuse once and can be run again.
+/// for it, and a delete may refuse once and can be run again. For the same
+/// reason `true` can be wrong for an instant: another probe or a delete holds
+/// the lock just like a turn does. Good enough for a notice, not for a decision.
 pub fn turn_running(dir: &Path, channel_id: &str) -> Result<bool> {
-    if !lease_path(dir, channel_id)?.exists() {
-        return Ok(false);
+    let path = lease_path(dir, channel_id)?;
+    // Not `open`: a delete can remove the file at any moment, and creating it
+    // again would leave a stray one behind.
+    match OpenOptions::new().write(true).open(&path) {
+        Ok(f) => Ok(lock_exclusive_now(f)?.is_none()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(anyhow::Error::new(e).context(format!("open turn lease {}", path.display()))),
     }
-    Ok(try_exclusive(dir, channel_id)?.is_none())
 }
 
 #[cfg(test)]
@@ -191,6 +200,21 @@ mod tests {
         assert!(turn_running(tmp.path(), ID).unwrap());
         drop(turn);
         assert!(!turn_running(tmp.path(), ID).unwrap());
+    }
+
+    /// The file can go (a channel delete) at any point of the probe.
+    #[test]
+    fn turn_running_never_recreates_a_deleted_lease_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = lease_path(tmp.path(), ID).unwrap();
+        for _ in 0..500 {
+            std::fs::write(&path, "").unwrap();
+            std::thread::scope(|s| {
+                s.spawn(|| turn_running(tmp.path(), ID).unwrap());
+                std::fs::remove_file(&path).unwrap();
+            });
+            assert!(!path.exists());
+        }
     }
 
     #[test]
