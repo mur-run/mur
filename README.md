@@ -231,6 +231,13 @@ mur pty capture demo                            # what the screen shows now
 mur pty stop demo
 ```
 
+Controlling VLC (opening videos, playback, explaining the frame on screen) is
+also off by default. The agent never gets VLC's password, only those actions:
+
+```bash
+mur agent perm allow-vlc coach                  # asks you for a literal yes; restart to apply
+```
+
 → [Security and permissions](docs/guide/security.md)
 
 ### 17:00 · Wherever you are.

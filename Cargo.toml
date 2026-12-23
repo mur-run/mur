@@ -25,6 +25,7 @@ members = [
     "mur-test-log",
     "mur-fleet-shared",
     "mur-pty",
+    "mur-vlc",
     # "mur-commander",  # separate crate — v0.2.0 released
 ]
 exclude = [

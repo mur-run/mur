@@ -12,6 +12,7 @@ use crate::sandbox::launch_chain::LaunchChain;
 /// The agent's grants, captured before the seal and sent to the broker once.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Grants {
+    pub mur_home: PathBuf,
     pub agent_home: PathBuf,
     pub filesystem: FilesystemEntitlement,
     pub outbound: OutboundNetwork,
@@ -40,7 +41,7 @@ pub fn authorize(grants: &Grants, source: &str) -> Result<String, String> {
     }
 }
 
-fn authorize_url(net: &OutboundNetwork, url: &Url) -> Result<(), String> {
+pub(super) fn authorize_url(net: &OutboundNetwork, url: &Url) -> Result<(), String> {
     let host = url.host_str().ok_or("the URL names no host")?;
     let allowed = match net.mode {
         NetworkOutboundMode::Off => false,
@@ -75,7 +76,8 @@ fn authorize_file(grants: &Grants, path: &Path) -> Result<String, String> {
     if !media {
         return Err("only audio and video files can be opened (no playlists)".into());
     }
-    // The resolved path, so a symlink swapped later is not what VLC opens.
+    // The resolved path, so re-pointing a symlink later does not change what
+    // VLC opens. Replacing the file itself in that moment still would.
     Url::from_file_path(&real)
         .map(String::from)
         .map_err(|()| refused())
@@ -106,6 +108,7 @@ mod tests {
             std::fs::write(root.join(f), "x").unwrap();
         }
         let grants = Grants {
+            mur_home: root.join("mur"),
             agent_home: root.join("mur/agents/a"),
             filesystem: FilesystemEntitlement {
                 read: vec![root.join("open").display().to_string()],

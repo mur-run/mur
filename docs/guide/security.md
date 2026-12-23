@@ -414,6 +414,18 @@
   or `/dev/pts` means the helper is never started, and doctor says `pty: off`.
   Give tmux a socket under the agent's own `$TMPDIR`
   (`tmux -S "$TMPDIR/<name>.sock"`), never the shared default.
+- **VLC control (opt-in)** — VLC runs outside every agent's sandbox, and its
+  HTTP password also lists folders and runs stream-output commands. So no agent
+  gets the password. `mur agent perm allow-vlc <agent>` (asks for a literal
+  `yes`, needs a restart; `deny-vlc` takes it back) starts a small helper before
+  the sandbox is sealed, and the agent can only ask it to open media, control
+  playback, read the status, or capture the current frame. It opens audio and
+  video files the agent may already read, never playlists, and http(s) URLs the
+  agent's network policy allows. The helper follows a URL's redirects itself and
+  checks every hop. It cannot check addresses inside the media (a stream's
+  segments), or a server that answers VLC differently than it answered the
+  helper. All agents you allow share one VLC window, so each can see and control
+  what another one, or you, opened in it.
 - **A sealed agent's commits still refresh `mur project search`** — the
   `post-commit` hook re-indexes the repo, but a sealed agent can't write
   `~/.mur/indexes/codebase/`, so its commits used to leave the index stale
