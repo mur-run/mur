@@ -26,7 +26,10 @@ impl HitlPendingHandler {
 #[async_trait]
 impl MethodHandler for HitlPendingHandler {
     async fn handle(&self, _p: Option<Value>, _c: &RequestContext) -> Result<Value, HandlerError> {
-        Ok(json!({ "pending": self.parking.list() }))
+        // `pending` is read first: an answer is noted before its call leaves
+        // that list, so a call missing here has its answer below.
+        let pending = self.parking.list();
+        Ok(json!({ "pending": pending, "answered": self.parking.answers() }))
     }
 }
 

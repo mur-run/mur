@@ -17,6 +17,8 @@ pub(super) struct HitlRespondHandler {
         Arc<Mutex<HashMap<String, oneshot::Sender<crate::hitl::HitlDecision>>>>,
     pub(super) authority: crate::hitl::authority::ApprovalAuthority,
     pub(super) shim_trust: crate::hitl::shim_ticket::ShimTrust,
+    /// Where a delivered answer is noted, and a late one looked up.
+    pub(super) parking: crate::hitl::parked::Parking,
 }
 
 #[async_trait::async_trait]
@@ -74,23 +76,31 @@ impl crate::protocol::a2a_server::MethodHandler for HitlRespondHandler {
                 .to_string(),
             );
         }
-        let tx = self
-            .pending_approvals
-            .lock()
-            .await
-            .remove(&hitl_id)
-            .ok_or_else(|| {
-                // Not-found here means the approval window already closed: the
-                // gate timed out (and auto-denied) before the decision arrived,
-                // or a decision was already delivered. A generic TaskNotFound
-                // read as a cryptic JSON-RPC blob in murmur; say what actually
-                // happened and what to do about it.
-                crate::protocol::a2a_server::HandlerError::ApprovalExpired(
-                    "this approval window already closed — the tool call was auto-denied \
-                     at timeout (or the decision was already delivered); re-run the request"
-                        .to_string(),
-                )
-            })?;
+        let mut approvals = self.pending_approvals.lock().await;
+        let Some(tx) = approvals.remove(&hitl_id) else {
+            // Another surface showing the same prompt answered it first.
+            if let Some(allowed) = self.parking.answer_of(&hitl_id) {
+                return Err(crate::protocol::a2a_server::HandlerError::ApprovalAnswered(
+                    crate::hitl::verdict_word(allowed),
+                ));
+            }
+            // Otherwise the approval window already closed: the gate timed out
+            // (and auto-denied) before the decision arrived. A generic
+            // TaskNotFound read as a cryptic JSON-RPC blob in murmur; say what
+            // actually happened and what to do about it.
+            return Err(crate::protocol::a2a_server::HandlerError::ApprovalExpired(
+                "this approval window already closed — the tool call was auto-denied \
+                 at timeout (or the decision was already delivered); re-run the request"
+                    .to_string(),
+            ));
+        };
+        // Noted before it is sent: the gate stops listing the call as soon as
+        // it is woken, and a client must then find the answer. Under the lock,
+        // so a second answer sees either the entry or this note. A gate that
+        // stopped waiting was not answered.
+        if !tx.is_closed() {
+            self.parking.note_answer(&hitl_id, allow);
+        }
         let _ = tx.send(crate::hitl::HitlDecision {
             allow,
             reason,
@@ -98,6 +108,7 @@ impl crate::protocol::a2a_server::MethodHandler for HitlRespondHandler {
             awaiting_human: false,
             refusal_code: None,
         });
+        drop(approvals);
         Ok(serde_json::json!({}))
     }
 }
@@ -271,6 +282,7 @@ pub(super) fn build_dispatcher(
             pending_approvals: pending_approvals.clone(),
             authority: approval_authority.clone(),
             shim_trust: runner.shim_trust(),
+            parking: runner.parking(),
         }),
     );
     d.register(

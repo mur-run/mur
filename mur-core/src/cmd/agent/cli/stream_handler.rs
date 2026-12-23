@@ -193,6 +193,7 @@ fn dispatch_stream(app: &mut App, msg: StreamMsg, tx: &mpsc::Sender<StreamMsg>) 
             }
         }
         StreamMsg::Note(text) => app.push_system(text),
+        StreamMsg::Denied(text) => app.push_denied(text),
         StreamMsg::Expired { tool, retry } => {
             // The gate auto-denied `tool` at timeout before this approval
             // landed (#8). Stash the user's last message so [Ctrl+R] can
@@ -353,6 +354,9 @@ fn dispatch_stream(app: &mut App, msg: StreamMsg, tx: &mpsc::Sender<StreamMsg>) 
             reason,
             ..
         } => super::hitl::extend_hitl(app, &hitl_ids, timeout_ms, reason),
+        StreamMsg::HitlElsewhere { hitl_id, allow } => {
+            super::hitl_elsewhere::close(app, &hitl_id, allow)
+        }
         StreamMsg::ReviewReq(req) => review::on_request(app, req),
         StreamMsg::ReviewFinished(outcome) => review::on_finished(app, outcome),
         StreamMsg::ReviewCancelFailed(e) => review::keys::on_cancel_failed(app, &e),
