@@ -385,7 +385,7 @@ pub fn segments(tokens: Vec<Token>) -> Vec<Vec<Word>> {
 
 /// `ssh` flags that consume the NEXT argument, so the target host is not
 /// mistaken for an option's value.
-const SSH_FLAGS_WITH_VALUE: &[&str] = &[
+pub(super) const SSH_FLAGS_WITH_VALUE: &[&str] = &[
     "-o", "-p", "-i", "-l", "-F", "-c", "-m", "-b", "-D", "-L", "-R", "-W", "-J", "-Q", "-E", "-S",
 ];
 

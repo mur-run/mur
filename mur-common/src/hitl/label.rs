@@ -4,14 +4,20 @@
 //! later, so it is safe by construction rather than by best effort:
 //!
 //! 1. **Structure, not payload.** Only an allowlisted field per tool is read —
-//!    a file tool's path, a shell tool's leading command words. Any other tool
-//!    is labelled with its name alone. The input is never serialised whole.
+//!    a file tool's path, a shell tool's leading command words plus its risk
+//!    note (tier, the deny-list rule that set it, `ssh` host names). Any other
+//!    tool is labelled with its name alone. The input is never serialised
+//!    whole.
 //! 2. **Redact with the shared chokepoint**, plus the credential-field pass a
 //!    short password needs (`crate::redact`).
 //! 3. **Redact, then truncate.** Cutting first can split a secret so its
 //!    pattern no longer matches and leave its prefix in the log.
 
+use super::RiskTier;
+use super::tool_tier::classify_with_trigger;
 use crate::redact::{redact_credentials, redact_home_path, redact_secrets};
+
+mod ssh_host;
 
 /// Longest label, in `char`s. Long enough to tell two paths apart, short
 /// enough that a label is never a payload.
@@ -30,12 +36,17 @@ const SHELL_COMMAND_KEY: &str = "command";
 
 const ELLIPSIS: char = '…';
 
-/// `tool` or `tool: summary`, redacted and at most [`HITL_LABEL_MAX_CHARS`].
+/// `tool`, `tool: summary` or `tool [risk]: summary`, redacted and at most
+/// [`HITL_LABEL_MAX_CHARS`]. The risk note comes first so the cut never
+/// removes it.
 pub fn decision_label(tool_name: &str, input: &serde_json::Value) -> String {
-    let raw = match summary(tool_name, input) {
-        Some(s) if !s.is_empty() => format!("{tool_name}: {s}"),
-        _ => tool_name.to_string(),
-    };
+    let mut raw = tool_name.to_string();
+    if let Some(risk) = shell_risk(tool_name, input) {
+        raw += &format!(" [{risk}]");
+    }
+    if let Some(s) = summary(tool_name, input).filter(|s| !s.is_empty()) {
+        raw += &format!(": {s}");
+    }
     truncate_chars(&redact(&raw), HITL_LABEL_MAX_CHARS)
 }
 
@@ -48,6 +59,41 @@ fn summary(tool_name: &str, input: &serde_json::Value) -> Option<String> {
         return field(SHELL_COMMAND_KEY).map(shell_head);
     }
     None
+}
+
+/// Why a shell command deserves a closer look, e.g. `privileged: sudo; ssh
+/// web.example.com`. The leading words alone hide it: `sed … ; ssh h 'sudo …'`
+/// reads as `sed`. `None` up to `Write`, where the words are enough.
+fn shell_risk(tool_name: &str, input: &serde_json::Value) -> Option<String> {
+    if !SHELL_TOOLS.contains(&tool_name) {
+        return None;
+    }
+    let command = input.get(SHELL_COMMAND_KEY)?.as_str()?;
+    let (tier, trigger) = classify_with_trigger(tool_name, Some(input));
+    if tier <= RiskTier::Write {
+        return None;
+    }
+    let hosts = ssh_host::ssh_hosts(command);
+    // A dotted trigger (`os.x.chmod`) can carry the command's own text in the
+    // middle; its last part is the deny-listed name.
+    let trigger = trigger
+        .as_deref()
+        .and_then(|t| t.rsplit('.').next())
+        // The host list already says `ssh`.
+        .filter(|t| hosts.is_empty() || *t != "ssh");
+    let mut notes: Vec<String> = trigger.map(str::to_string).into_iter().collect();
+    if let Some((first, more)) = hosts.split_first() {
+        notes.push(match more.len() {
+            0 => format!("ssh {first}"),
+            n => format!("ssh {first} +{n}"),
+        });
+    }
+    let tier = serde_json::to_value(tier).ok()?.as_str()?.to_string();
+    Some(if notes.is_empty() {
+        tier
+    } else {
+        format!("{tier}: {}", notes.join("; "))
+    })
 }
 
 /// The leading command words: skip `NAME=value` env prefixes, then keep
@@ -126,11 +172,44 @@ mod tests {
     #[test]
     fn shell_keeps_leading_words_only() {
         let l = decision_label("bash", &json!({"command": "git push origin main --force"}));
-        assert_eq!(l, "bash: git push origin");
+        assert_eq!(l, "bash [destructive: --force]: git push origin");
         let l = decision_label("bash", &json!({"command": "cargo test -p mur-core"}));
         assert_eq!(l, "bash: cargo test");
         let l = decision_label("bash", &json!({"command": "\"$(cat x)\" go"}));
-        assert_eq!(l, "bash");
+        assert_eq!(l, "bash [destructive: opaque_shell]");
+    }
+
+    /// The harmless first word must not hide a root command on another host.
+    #[test]
+    fn a_remote_root_command_is_named_whatever_comes_first() {
+        let cmd = "sed -n '/x/p' $TMPDIR/a.txt | cut -c1-200\n\
+                   ssh -o BatchMode=yes -p 22 bob@web.example.com 'sudo -n sh -s' > o 2>&1 <<'E'\n\
+                   id\nE\n";
+        assert_eq!(
+            decision_label("bash", &json!({ "command": cmd })),
+            "bash [privileged: sudo; ssh web.example.com]: sed"
+        );
+    }
+
+    #[test]
+    fn risk_note_names_tier_rule_and_hosts() {
+        let l = |c: &str| decision_label("bash", &json!({ "command": c }));
+        assert_eq!(l("rm -rf build"), "bash [destructive: rm]: rm");
+        assert_eq!(
+            l("ssh a make; ssh b make"),
+            "bash [network-egress: ssh a +1]: ssh a"
+        );
+        assert_eq!(l("cargo build"), "bash: cargo build");
+        assert_eq!(l("ls"), "bash: ls");
+        clean(&l("python3 -c 'os.hunter2.chmod(1)'"), &["hunter2"]);
+    }
+
+    #[test]
+    fn the_length_cut_keeps_the_risk_note() {
+        let c = format!("./{} && sudo id", "d".repeat(200));
+        let l = decision_label("bash", &json!({ "command": c }));
+        clean(&l, &[]);
+        assert!(l.starts_with("bash [privileged: sudo]: "), "{l}");
     }
 
     #[test]
@@ -174,7 +253,7 @@ mod tests {
             (
                 "bash",
                 "echo Hunter2x | sudo -S ls".into(),
-                vec!["Hunter2x", "sudo"],
+                vec!["Hunter2x"],
             ),
             ("bash", "sshpass -p s3cret ssh h".into(), vec!["s3cret"]),
             (
