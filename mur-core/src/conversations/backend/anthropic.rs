@@ -11,7 +11,6 @@ use serde::Deserialize;
 
 use super::{BackendError, ChatBackend, ChatChunk, ChatRequest, ChatResponse, ChatStream, Usage};
 use crate::model_discovery::ANTHROPIC_VERSION;
-use crate::redirect_note::refused_redirect;
 
 const DEFAULT_MAX_TOKENS: u32 = 4096;
 
@@ -165,13 +164,8 @@ impl ChatBackend for AnthropicBackend {
             })?;
 
         let status = resp.status();
-        if let Some(detail) = refused_redirect(status, resp.url(), resp.headers()) {
-            return Err(BackendError::Redirected {
-                provider: "anthropic",
-                status: status.as_u16(),
-                detail,
-            }
-            .into());
+        if let Some(e) = BackendError::refused_redirect("anthropic", &resp) {
+            return Err(e.into());
         }
         if !status.is_success() {
             let raw_body = resp.text().await.unwrap_or_default();
@@ -223,13 +217,8 @@ impl ChatBackend for AnthropicBackend {
             })?;
 
         let status = resp.status();
-        if let Some(detail) = refused_redirect(status, resp.url(), resp.headers()) {
-            return Err(BackendError::Redirected {
-                provider: "anthropic",
-                status: status.as_u16(),
-                detail,
-            }
-            .into());
+        if let Some(e) = BackendError::refused_redirect("anthropic", &resp) {
+            return Err(e.into());
         }
         if !status.is_success() {
             let raw_body = resp.text().await.unwrap_or_default();

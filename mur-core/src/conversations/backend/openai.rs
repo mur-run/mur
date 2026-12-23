@@ -178,6 +178,9 @@ impl ChatBackend for OpenAIBackend {
             })?;
 
         let status = resp.status();
+        if let Some(e) = BackendError::refused_redirect("openai", &resp) {
+            return Err(e.into());
+        }
         if !status.is_success() {
             let raw_body = resp.text().await.unwrap_or_default();
             return Err(map_error(status, &raw_body, req.model));
@@ -395,8 +398,15 @@ mod tests {
             .mount(&local)
             .await;
         let b = OpenAIBackend::authless(&local.uri(), Duration::from_secs(5));
-        assert!(b.generate(req("qwen3-8b", "secret")).await.is_err());
+        let err = b.generate(req("qwen3-8b", "secret")).await.unwrap_err();
+        assert_eq!(local.received_requests().await.unwrap().len(), 1);
         assert!(remote.received_requests().await.unwrap().is_empty());
+        let shown = format!("{err:#}");
+        let target = format!("{}/v1/chat/completions", remote.uri());
+        assert!(
+            shown.contains("307") && shown.contains(&target),
+            "the error must name the target: {shown}"
+        );
     }
 
     #[tokio::test]

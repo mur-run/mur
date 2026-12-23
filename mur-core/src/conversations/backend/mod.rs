@@ -156,6 +156,20 @@ pub enum BackendError {
     },
 }
 
+impl BackendError {
+    /// The error for a redirect the client refused to follow, or `None` when
+    /// `resp` is not one.
+    fn refused_redirect(provider: &'static str, resp: &reqwest::Response) -> Option<Self> {
+        let status = resp.status();
+        let detail = crate::redirect_note::refused_redirect(status, resp.url(), resp.headers())?;
+        Some(Self::Redirected {
+            provider,
+            status: status.as_u16(),
+            detail,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

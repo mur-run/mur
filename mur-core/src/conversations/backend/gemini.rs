@@ -117,6 +117,9 @@ impl ChatBackend for GeminiBackend {
             })?;
 
         let status = resp.status();
+        if let Some(e) = BackendError::refused_redirect("gemini", &resp) {
+            return Err(e.into());
+        }
         if !status.is_success() {
             let raw_body = resp.text().await.unwrap_or_default();
             return Err(map_error(status, &raw_body, req.model));
@@ -327,7 +330,13 @@ mod tests {
         assert_eq!(origin.received_requests().await.unwrap().len(), 1);
         let seen = dest.received_requests().await.unwrap();
         assert!(seen.is_empty(), "the second origin saw {seen:?}");
-        assert!(format!("{err:#}").contains("307"), "got: {err:#}");
+        let shown = format!("{err:#}");
+        let target = format!("{}/moved", dest.uri());
+        assert!(
+            shown.contains("307") && shown.contains(&target),
+            "the error must name the target: {shown}"
+        );
+        assert!(!shown.contains("synthetic-key"), "key leaked: {shown}");
     }
 
     #[tokio::test]
