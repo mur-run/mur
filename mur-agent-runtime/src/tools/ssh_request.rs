@@ -118,8 +118,14 @@ fn exec_line(spawnable: bool) -> &'static str {
 const ROUTE: &str = "To reach a host that is not listed, call `ssh_request` with the host, \
 port, login user and a one-line reason, then stop and tell the user you asked. MUR shows the \
 request to the user, who approves it there; you are then restarted with access and handed the \
-request back. Do not ask the user to run commands (`mur agent ssh ...`, `ssh-keygen`, editing \
-`~/.ssh`), and do not try to read or change SSH keys or `known_hosts` yourself.";
+request back.";
+
+/// Said instead of [`ROUTE`] when `ssh_request` is denied.
+const NO_ROUTE: &str = "You cannot request other hosts. If one is needed, tell the user it is not allowed for this agent.";
+
+/// Holds with or without the route, so it always follows one of the two.
+const GUARD: &str = "Do not ask the user to run commands (`mur agent ssh ...`, `ssh-keygen`, \
+editing `~/.ssh`), and do not try to read or change SSH keys or `known_hosts` yourself.";
 
 /// Where host keys are pinned and how to use them from any tool. bash gets an
 /// `ssh` function; a tool whose shell is not bash does not, and its bare `ssh`
@@ -165,9 +171,8 @@ pub fn prompt_section(
     if let Some(c) = client {
         s.push_str(&format!("{}\n", client_line(c)));
     }
-    if route {
-        s.push_str(ROUTE);
-    }
+    let route = if route { ROUTE } else { NO_ROUTE };
+    s.push_str(&format!("{route} {GUARD}"));
     Some(s)
 }
 
@@ -177,7 +182,7 @@ pub fn spawn_denied_hint(bin: &str) -> Option<String> {
     (name == mur_ssh_request::SSH_BINARY).then(|| {
         format!(
             "\n\n[sandbox] `ssh` is not in this agent's spawn allowlist. Do not ask for it to be \
-             granted by hand. {ROUTE}"
+             granted by hand. {ROUTE} {GUARD}"
         )
     })
 }
@@ -188,7 +193,7 @@ pub fn proxy_refused_hint(stderr: &str) -> Option<String> {
     stderr.contains("agent refused operation").then(|| {
         format!(
             "\n\n[ssh] MUR's ssh-agent proxy refused this login: the key or host is not allowed \
-             for this agent. {ROUTE}"
+             for this agent. {ROUTE} {GUARD}"
         )
     })
 }

@@ -210,6 +210,10 @@ fn prompt_section_without_the_route_still_explains_granted_hosts() {
     assert!(s.contains("Host keys are pinned"), "{s}");
     assert!(s.contains(PINNED_SSH_FALLBACK), "{s}");
     assert!(!s.contains("ssh_request"), "{s}");
+    assert!(s.contains("tell the user it is not allowed"), "{s}");
+    assert!(s.contains("Do not ask the user to run commands"), "{s}");
+    assert!(s.contains("do not try to read or change SSH keys"), "{s}");
+    assert_no_fingerprint(&s);
 }
 
 /// With neither the route nor a usable ssh there is nothing to say.

@@ -713,7 +713,8 @@ Known limitations (v1):
   checking unless it disables it; the proxy's bind check still decides.
 - The prompt's `## SSH` section explains the pinned `known_hosts` only to an
   agent that can exec `ssh`. Denying `ssh_request` removes the route to new
-  hosts from it, not the granted hosts.
+  hosts from it; the granted hosts stay while `ssh` is usable, and otherwise
+  the section is left out.
 - A rotated server host key breaks connections until you run
   `mur agent ssh allow --host` again.
 
