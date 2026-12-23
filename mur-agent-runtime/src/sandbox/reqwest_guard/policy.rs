@@ -182,6 +182,25 @@ pub(super) fn host_is_loopback(url: &reqwest::Url) -> bool {
     }
 }
 
+/// [`host_is_loopback`], plus the other spellings that reach this machine:
+/// `localhost.`, `*.localhost` (RFC 6761) and IPv4-mapped IPv6. For refusing a
+/// destination only; the narrower predicate decides who gets loopback headers.
+///
+/// A name whose DNS record points at loopback is not recognised: the URL does
+/// not show it.
+pub(super) fn host_is_loopback_alias(url: &reqwest::Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(d)) => {
+            let d = d.trim_end_matches('.').to_ascii_lowercase();
+            d == "localhost" || d.ends_with(".localhost")
+        }
+        Some(url::Host::Ipv6(ip)) => {
+            ip.is_loopback() || ip.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+        _ => host_is_loopback(url),
+    }
+}
+
 /// The same question asked of a bare host string, which is all the DNS resolver
 /// gets. An IPv6 literal arrives here without its brackets.
 fn host_str_is_loopback(host: &str) -> bool {
