@@ -6,10 +6,19 @@ use mur_common::startup_override::IssuedBy;
 
 const NAME: &str = "ovr-prepare-test";
 
+/// The name contains "CLI" on purpose: a random temp name can too, so checks
+/// on a message's wording must not look at the paths in it.
 fn home() -> tempfile::TempDir {
-    let t = tempfile::tempdir().unwrap();
+    let t = tempfile::Builder::new().prefix("CLI").tempdir().unwrap();
     std::fs::create_dir_all(t.path().join("agents").join(NAME)).unwrap();
     t
+}
+
+/// `message` with each of `paths` removed, leaving only our own wording.
+fn wording(message: &str, paths: &[&Path]) -> String {
+    paths.iter().fold(message.to_string(), |m, p| {
+        m.replace(&p.display().to_string(), "")
+    })
 }
 
 fn req(home: &Path, mode: Mode) -> OverrideRequest<'_> {
@@ -129,7 +138,10 @@ fn check_home_compares_the_units_baked_home() {
     // The same refusal from the Hub names the Hub, and never says "use the CLI".
     let hub = why(IssuedBy::Hub);
     assert!(hub.contains("this Hub"), "{hub}");
-    assert!(!hub.contains("CLI"), "{hub}");
+    assert!(
+        !wording(&hub, &[h.path(), other.path()]).contains("CLI"),
+        "{hub}"
+    );
 }
 
 #[test]
@@ -150,7 +162,7 @@ fn check_home_refuses_when_the_services_home_cannot_be_told() {
     assert!(cli.contains(NOTHING_CHANGED), "{cli}");
     let hub = why(&binary, IssuedBy::Hub);
     assert!(hub.contains("this Hub"), "{hub}");
-    assert!(!hub.contains("CLI"), "{hub}");
+    assert!(!wording(&hub, &[h.path()]).contains("CLI"), "{hub}");
     // An unreadable descriptor is refused the same way, naming the file.
     let missing = h.path().join("gone.plist");
     let gone = why(&missing, IssuedBy::Cli);
