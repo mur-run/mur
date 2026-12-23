@@ -357,7 +357,14 @@ fn a_header_that_counts_too_few_lines_does_not_hide_changes() {
     let f = Fixture::new();
     let diff = two_changes(&f, &["diff", "-U400"]);
     let header = diff.lines().find(|l| l.starts_with("@@ ")).unwrap();
-    for stale in ["@@ -1,3 +1,3 @@", "@@ -1,403 +1,3 @@", "@@ -1,3 +1,403 @@"] {
+    for stale in [
+        "@@ -1,3 +1,3 @@",
+        "@@ -1,403 +1,3 @@",
+        "@@ -1,3 +1,403 @@",
+        "@@ -0,0 +0,0 @@",
+        "@@ -0,0 +1,403 @@",
+        "@@ -1,403 +0,0 @@",
+    ] {
         let out = f.check(&diff.replace(header, stale));
         assert_eq!(out.kind, ContentType::GitDiff, "{stale}");
         assert!(out.shortened);
@@ -465,5 +472,76 @@ fn whole_hunks_still_call_their_context_unchanged() {
         let hunks = input.matches("\n@@ ").count();
         let out = f.check(&input);
         assert_eq!(out.text.matches("unchanged lines)").count(), 2 * hunks);
+    }
+}
+
+/// The interruption may itself be indented, and so use up the hunk's count
+/// before the hunk's own lines are through.
+#[test]
+fn indented_output_inside_a_hunk_does_not_hide_later_changes() {
+    let f = Fixture::new();
+    let diff = two_changes(&f, &["diff", "-U400"]);
+    let at = diff.find("-CHANGED late").unwrap();
+    let (a, b) = diff.split_at(at);
+    let trace = repeat("  File \"TEXT.py\", in f", 110);
+    let out = f.check(&format!(
+        "{a}Traceback (most recent call last):\n{trace}ValueError: TEXT\n{b}"
+    ));
+    assert_eq!(out.kind, ContentType::GitDiff);
+    assert!(out.shortened);
+    assert_shows(&out, &LATE);
+}
+
+/// A stale header and an interruption at once.
+#[test]
+fn output_after_a_stale_count_does_not_hide_later_changes() {
+    let f = Fixture::new();
+    let diff = two_changes(&f, &["diff", "-U400"]);
+    let header = diff.lines().find(|l| l.starts_with("@@ ")).unwrap();
+    let stale = diff.replace(header, "@@ -1,3 +1,3 @@");
+    let at = stale.find(" same mid line 50\n").unwrap();
+    let (a, b) = stale.split_at(at);
+    let out = f.check(&format!("{a}TEXT warning\n{b}"));
+    assert_eq!(out.kind, ContentType::GitDiff);
+    assert!(out.shortened);
+    assert_shows(&out, &LATE);
+}
+
+/// A lone hunk header does not turn bullets far below it into changes.
+#[test]
+fn a_stray_hunk_header_does_not_make_a_log_a_diff() {
+    let f = Fixture::new();
+    let log = repeat("INFO TEXT", 500);
+    let bullets = repeat("- TEXT item", 40);
+    let out = f.check(&format!("@@ -1,2 +1,2 @@\n{log}{bullets}"));
+    assert_eq!(out.kind, ContentType::BuildLog);
+}
+
+/// Tools that trim trailing spaces leave `- ` in a merge as a bare `-`.
+#[test]
+fn trimmed_markers_in_a_merge_are_still_changes() {
+    let f = Fixture::new();
+    let context = repeat("  same", 60);
+    let diff = format!(
+        "@@@ -1,161 -1,160 +1,160 @@@\n{context}-\n{context}{}",
+        repeat("  same", 40)
+    );
+    let out = f.check(&diff);
+    assert_eq!(out.kind, ContentType::GitDiff);
+    assert!(out.shortened);
+    assert!(out.text.lines().any(|l| l == "-"), "{}", out.text);
+}
+
+/// Not every tool colours with the same escapes git uses.
+#[test]
+fn other_terminal_escapes_do_not_hide_changes() {
+    let f = Fixture::new();
+    let diff = two_changes(&f, &["diff", "-U400"]);
+    for escape in ["\x1b(B\x1b[m", "\x1b]8;;file:///a\x1b\\", "\x1b]8;;\x07"] {
+        let styled: String = diff.lines().map(|l| format!("{escape}{l}\n")).collect();
+        let out = f.check(&styled);
+        assert_eq!(out.kind, ContentType::GitDiff, "{escape:?}");
+        assert!(out.shortened);
+        assert_shows(&out, &LATE);
     }
 }

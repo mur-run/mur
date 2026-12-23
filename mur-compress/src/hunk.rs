@@ -10,6 +10,10 @@ use std::borrow::Cow;
 
 use crate::verdict::strip_ansi;
 
+/// Most lines of other output between a hunk header and the hunk's first line.
+/// With more, the header is a stray line, not the start of a hunk.
+const MAX_LINES_BEFORE_HUNK: usize = 20;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
     /// Hunk header, or the `\ No newline at end of file` note.
@@ -68,12 +72,10 @@ impl Remaining {
 }
 
 /// What the markers of `line` say it would be in a hunk with this many parents,
-/// or `None` if it cannot be part of one.
+/// or `None` if it cannot be part of one. Trailing spaces may have been trimmed,
+/// so a line can be shorter than its markers.
 fn shape(line: &str, parents: usize) -> Option<Kind> {
-    if line.is_empty() {
-        return Some(Kind::Context);
-    }
-    let markers = line.as_bytes().get(..parents)?;
+    let markers = &line.as_bytes()[..parents.min(line.len())];
     if !markers.iter().all(|m| matches!(m, b' ' | b'+' | b'-')) {
         return None;
     }
@@ -82,6 +84,13 @@ fn shape(line: &str, parents: usize) -> Option<Kind> {
     } else {
         Kind::Change
     })
+}
+
+/// Starts a file's section in git's output. Expects a line without colour codes.
+pub(crate) fn is_file_header(line: &str) -> bool {
+    ["diff --git ", "diff --cc ", "diff --combined "]
+        .iter()
+        .any(|p| line.starts_with(p))
 }
 
 /// True where the next file of a plain `diff -u` starts.
@@ -113,16 +122,23 @@ pub(crate) fn classify(lines: &[&str]) -> Vec<Kind> {
         i += 1;
         // False once anything shows the lines are not just this hunk's.
         let mut exact = true;
+        // True once a line with markers shows that the header starts a hunk.
+        // A header that promises nothing is stale, and judged by what follows.
+        let mut begun = left.is_done();
         while i < lines.len() && !left.is_done() {
             let line = &*lines[i];
             if line.starts_with("\\ ") {
                 kinds[i] = Kind::Header;
             } else if let Some(kind) = shape(line, parents) {
+                begun |= !line.is_empty();
                 if !left.take(line) {
                     break;
                 }
                 kinds[i] = kind;
-            } else if Remaining::from_header(line).is_some() {
+            } else if Remaining::from_header(line).is_some()
+                || is_file_header(line)
+                || (!begun && i - start > MAX_LINES_BEFORE_HUNK)
+            {
                 break;
             } else {
                 // Other output, such as stderr, landed inside the hunk.
@@ -133,8 +149,9 @@ pub(crate) fn classify(lines: &[&str]) -> Vec<Kind> {
         exact &= left.is_done();
 
         // More lines of the same shape mean that the header counts too few, or
-        // that indented output took the place of lines cut from the hunk.
-        while i < lines.len() && !is_next_file(&lines[i..]) {
+        // that indented output used up the count. Either way the hunk's own
+        // lines may still follow, even after lines that cannot be part of it.
+        while begun && i < lines.len() && !is_next_file(&lines[i..]) {
             if lines[i].starts_with("\\ ") {
                 kinds[i] = Kind::Header;
             } else if let Some(kind) = shape(&lines[i], parents) {
@@ -142,7 +159,10 @@ pub(crate) fn classify(lines: &[&str]) -> Vec<Kind> {
                 if kind == Kind::Change {
                     kinds[i] = kind;
                 }
-            } else {
+            } else if exact
+                || Remaining::from_header(&lines[i]).is_some()
+                || is_file_header(&lines[i])
+            {
                 break;
             }
             i += 1;
