@@ -106,6 +106,12 @@ fn assert_honest(input: &str, out: &str) {
     let lines: Vec<&str> = input.lines().collect();
     let mut shown: Vec<&str> = out.lines().collect();
     let footer = shown.pop().unwrap();
+    if shown
+        .last()
+        .is_some_and(|l| l.ends_with(" more failure lines not shown]"))
+    {
+        shown.pop();
+    }
     let (mut pos, mut removed) = (0, 0);
     for line in shown {
         if let Some((n, unchanged)) = marker(line) {
@@ -544,4 +550,93 @@ fn other_terminal_escapes_do_not_hide_changes() {
         assert!(out.shortened);
         assert_shows(&out, &LATE);
     }
+}
+
+/// Colours may separate their parameters with colons (`38:5:1`).
+#[test]
+fn colon_separated_colours_do_not_hide_anything() {
+    let f = Fixture::new();
+    let diff = two_changes(&f, &["diff", "-U400"]);
+    let styled: String = diff
+        .lines()
+        .map(|l| format!("\x1b[38:5:1m{l}\x1b[0m\n"))
+        .collect();
+    let out = f.check(&styled);
+    assert_eq!(out.kind, ContentType::GitDiff);
+    assert!(out.shortened);
+    assert_shows(&out, &LATE);
+
+    let text = repeat("TEXT", 100);
+    let out = f.check(&format!(
+        "{text}\x1b[38:2::255:0:0mFAIL\x1b[0m broken\n{text}"
+    ));
+    assert!(out.shortened);
+    assert_shows(&out, &["broken"]);
+}
+
+/// A blank line right after the header fits no side of a one-sided hunk, and
+/// uses up the count of a one-line hunk. Neither may hide what follows.
+#[test]
+fn a_blank_line_after_the_header_does_not_hide_changes() {
+    let f = Fixture::new();
+    let text = repeat("TEXT", 80);
+    for (header, body) in [
+        ("@@ -1,2 +0,0 @@", "-CHANGED a\n-CHANGED b\n"),
+        ("@@ -0,0 +1,2 @@", "+CHANGED a\n+CHANGED b\n"),
+        ("@@ -1 +1 @@", "-CHANGED a\n+CHANGED b\n"),
+    ] {
+        for gap in ["\n", "\n\n", "TEXT warning\n\n", "\nTEXT warning\n"] {
+            // Text on both sides, so that no line is kept for its position.
+            let out = f.check(&format!("{text}{header}\n{gap}{body}{text}"));
+            assert_eq!(out.kind, ContentType::GitDiff, "{header} {gap:?}");
+            assert!(out.shortened);
+            assert_shows(&out, &["CHANGED a", "CHANGED b"]);
+        }
+    }
+}
+
+/// Blank lines must not make a stray header reach bullets far below it.
+#[test]
+fn a_stray_header_and_blank_lines_do_not_make_a_log_a_diff() {
+    let f = Fixture::new();
+    let log = repeat("INFO TEXT\n\nINFO TEXT", 200);
+    let bullets = repeat("- TEXT item", 40);
+    for header in ["@@ -1,2 +1,2 @@", "@@ -1,2 +0,0 @@", "@@ -1 +1 @@"] {
+        let out = f.check(&format!("{header}\n{log}{bullets}"));
+        assert_ne!(out.kind, ContentType::GitDiff, "{header}");
+    }
+}
+
+/// Code in a cut hunk that mentions errors must not use up the room for the
+/// failures printed after it.
+#[test]
+fn code_in_a_cut_hunk_does_not_crowd_out_failures() {
+    let f = Fixture::new();
+    let body = |w: &str| format!("CHANGED {w}\n{}", repeat("same ERROR", 300));
+    f.commit("a.rs", &body("old"), "base");
+    std::fs::write(f.repo().join("a.rs"), body("new")).unwrap();
+    let diff = f.git(&["diff", "-U400"]);
+    let cut: Vec<&str> = diff.lines().take(150).collect();
+    let out = f.check(&format!(
+        "{}\n{}",
+        cut.join("\n"),
+        repeat("FAILED TEXT", 50)
+    ));
+    assert_eq!(out.kind, ContentType::GitDiff);
+    assert!(out.shortened);
+    assert_eq!(out.text.matches("FAILED TEXT").count(), 50, "{}", out.text);
+    assert!(out.text.contains("more failure lines not shown]"));
+}
+
+/// An indented reason belongs to the error above it, even inside a hunk.
+#[test]
+fn an_error_inside_a_hunk_keeps_its_indented_reason() {
+    let f = Fixture::new();
+    let diff = two_changes(&f, &["diff", "-U400"]);
+    let at = diff.find(" same mid line 150\n").unwrap();
+    let (a, b) = diff.split_at(at);
+    let out = f.check(&format!("{a}error: TEXT broke\n   --> TEXT why\n{b}"));
+    assert!(out.shortened);
+    assert_shows(&out, &["error: TEXT broke", "TEXT why"]);
+    assert_shows(&out, &LATE);
 }
