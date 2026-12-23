@@ -229,6 +229,7 @@ mod bash_ceiling;
 mod basics;
 mod cancel_parked;
 mod channel_conversation;
+mod channel_reply_key;
 mod channel_retract;
 mod consult_scope;
 mod continuation;

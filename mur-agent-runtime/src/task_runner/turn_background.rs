@@ -92,6 +92,8 @@ pub(super) struct BackgroundReply<'a> {
     /// holds, so the next turn's reconcile confirms it — or the
     /// `turn ended: …` marker for a turn that did not complete.
     pub text: &'a str,
+    /// The channel event the turn answers (`context.channel_seq`).
+    pub reply_to_seq: u64,
 }
 
 impl TaskRunner {
@@ -133,7 +135,7 @@ impl ReplyWriter {
     /// blocking thread, never on an async worker.
     pub(super) fn write(&self, r: BackgroundReply<'_>) {
         use super::channel_conversation::AUDIT;
-        use mur_common::channel::BACKGROUND_REPLY_PAYLOAD_KEY;
+        use mur_common::channel::{BACKGROUND_REPLY_PAYLOAD_KEY, REPLY_TO_SEQ_PAYLOAD_KEY};
         if self.signer.is_none() {
             tracing::warn!(
                 target: AUDIT,
@@ -148,6 +150,7 @@ impl ReplyWriter {
             "text": r.text,
             "task_id": r.task_id,
             BACKGROUND_REPLY_PAYLOAD_KEY: r.end,
+            REPLY_TO_SEQ_PAYLOAD_KEY: r.reply_to_seq,
         });
         let mut last_err = None;
         let mut delay = BACKGROUND_REPLY_RETRY_DELAY;

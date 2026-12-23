@@ -29,6 +29,9 @@ pub fn project(events: &[ChannelEvent], agent: &str, before: u64) -> Vec<Project
             };
             Some(ProjectedMessage {
                 seq: e.seq,
+                reply_to_seq: (role == Role::Agent)
+                    .then(|| mur_common::channel::reply_to_seq(&e.payload))
+                    .flatten(),
                 role,
                 text,
                 untrusted: false,

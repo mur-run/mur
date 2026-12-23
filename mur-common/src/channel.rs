@@ -354,6 +354,16 @@ pub fn cancelled_turn_marker() -> String {
 /// not know it see an ordinary agent message.
 pub const BACKGROUND_REPLY_PAYLOAD_KEY: &str = "background";
 
+/// Key inside an `Agent` `Message` payload: the `seq` of the event the reply
+/// answers (the turn's `context.channel_seq`). Additive: absent on lines from
+/// older writers, and on a note that is not a turn's real end.
+pub const REPLY_TO_SEQ_PAYLOAD_KEY: &str = "reply_to_seq";
+
+/// The event an agent reply says it answers, if it says so.
+pub fn reply_to_seq(payload: &serde_json::Value) -> Option<u64> {
+    payload.get(REPLY_TO_SEQ_PAYLOAD_KEY)?.as_u64()
+}
+
 /// How a backgrounded turn ended (`mur_job_status` vocabulary).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]

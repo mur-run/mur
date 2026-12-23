@@ -4,9 +4,9 @@
 //! that names `context.channel_id` keys its history by the channel, and the
 //! channel log — not this cache — is the source of truth. The cache keeps
 //! what the log cannot: the turn ledger (never persisted to the channel) and
-//! the reply this runtime produced before murmur persisted it (the
-//! *provisional tail*). Every entry carries the `seq` of the event it came
-//! from; `seq == None` is provisional.
+//! the reply this runtime produced before it was logged. Every entry carries
+//! the `seq` of the event it came from; `seq == None` is provisional: it is
+//! kept but never sent to the model until the log holds its turn's reply.
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use mur_channel::conversation::{Assessment, CacheState, Role};
 use serde::{Deserialize, Serialize};
 
-use super::conversation::{conversation_file_stem, drop_oldest_turn, estimated_tokens, turn_count};
+use super::conversation::{conversation_file_stem, estimated_tokens, opens_turn, turn_count};
 use super::{DEFAULT_CONV_BUDGET_TOKENS, MAX_CHANNEL_CONVERSATIONS, MAX_CONV_MESSAGES};
 use crate::llm::RichMessage;
 
@@ -29,8 +29,8 @@ const CHANNELS_SUBDIR: &str = mur_channel::turn_lease::AGENT_CHANNEL_HISTORY_DIR
 pub(crate) const AUDIT: &str = "mur_agent_runtime::audit";
 
 /// One stored message of a channel conversation. `seq == None` is a
-/// provisional entry (the reply the runtime produced and murmur has not yet
-/// persisted), together with its ledger.
+/// provisional entry: a reply the runtime produced, or its ledger, waiting
+/// hidden until the log holds the reply to `turn_seq`.
 ///
 /// Not `PartialEq`: [`RichMessage`] does not implement it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -41,6 +41,11 @@ pub(crate) struct Entry {
     /// Reply text BEFORE the settlement card was appended (revision 6).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pre_settlement: Option<String>,
+    /// `seq` of the user message this reply or ledger belongs to. `None` on
+    /// user entries, and in files written before it existed (see
+    /// [`adopt_unkeyed`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_seq: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -141,11 +146,11 @@ impl ChannelConversationStore {
         for seq in &a.ignored_retracts {
             tracing::info!(target: AUDIT, channel_id, seq, "retract ignored: withdraws nothing");
         }
+        adopt_unkeyed(&mut h.entries);
         self.refused = apply_retracts(channel_id, &mut h.entries, &a.retracted);
 
-        let (mut entries, provisional): (Vec<Entry>, Vec<Entry>) =
+        let (mut entries, mut waiting): (Vec<Entry>, Vec<Entry>) =
             h.entries.into_iter().partition(|e| e.seq.is_some());
-        let mut provisional = VecDeque::from(provisional);
         let known: HashSet<u64> = entries.iter().filter_map(|e| e.seq).collect();
 
         for p in a
@@ -158,50 +163,50 @@ impl ChannelConversationStore {
                     seq: Some(p.seq),
                     message: text("user", &p.text),
                     pre_settlement: None,
+                    turn_seq: None,
                 }),
                 Role::Agent => {
-                    // One persisted agent reply per turn: it confirms or
-                    // replaces the oldest provisional reply.
-                    let reply = pop_provisional_reply(&mut provisional);
-                    match reply {
-                        Some((mut reply, ledger))
-                            if reply.pre_settlement.as_deref() == Some(p.text.as_str()) =>
-                        {
-                            reply.seq = Some(p.seq);
-                            entries.push(reply);
-                            if let Some(mut l) = ledger {
-                                l.seq = Some(p.seq);
-                                entries.push(l);
-                            }
-                        }
-                        other => {
-                            if other.is_some() {
-                                tracing::info!(
-                                    target: AUDIT,
-                                    channel_id,
-                                    seq = p.seq,
-                                    "provisional reply dropped: differs from the log"
-                                );
-                            }
-                            entries.push(Entry {
-                                seq: Some(p.seq),
-                                message: text("agent", &p.text),
-                                pre_settlement: None,
-                            });
-                        }
+                    let found = take_provisional(&mut waiting, p);
+                    let turn_seq = found
+                        .as_ref()
+                        .map_or(p.reply_to_seq, |(reply, _)| reply.turn_seq);
+                    let (pre_settlement, ledger) = match found {
+                        Some((reply, ledger)) => (reply.pre_settlement, ledger),
+                        None => (None, None),
+                    };
+                    if pre_settlement.as_deref().is_some_and(|t| t != p.text) {
+                        tracing::info!(
+                            target: AUDIT,
+                            channel_id,
+                            seq = p.seq,
+                            "provisional reply text differs from the log; the log's is used"
+                        );
+                    }
+                    // The log's text always wins; the ledger is the turn's.
+                    entries.push(Entry {
+                        seq: Some(p.seq),
+                        message: text("agent", &p.text),
+                        pre_settlement: pre_settlement.filter(|t| *t == p.text),
+                        turn_seq,
+                    });
+                    if let Some(mut l) = ledger {
+                        l.seq = Some(p.seq);
+                        entries.push(l);
                     }
                 }
             }
         }
-        if !provisional.is_empty() {
-            tracing::info!(
+        if !waiting.is_empty() {
+            tracing::debug!(
                 target: AUDIT,
                 channel_id,
-                "provisional reply dropped: not confirmed by the log"
+                "a turn's reply is not in the log yet; its entries wait"
             );
         }
-        // Stable: a ledger keeps its place right after the reply sharing its seq.
-        entries.sort_by_key(|e| e.seq);
+        // Kept, not sent: `out` below takes entries with a `seq` only.
+        entries.append(&mut waiting);
+        // Stable: a ledger keeps its place right after its reply.
+        entries.sort_by_key(place);
 
         // Everything below `channel_seq` is now folded (the projection holds
         // all of it). Events in `channel_seq..=log_last_seq` are not in the
@@ -230,38 +235,67 @@ impl ChannelConversationStore {
     ) {
         let mut h = self.take(channel_id);
         // A retry of the same seq replaces that turn instead of repeating it.
-        h.entries.retain(|e| e.seq != Some(channel_seq));
+        h.entries.retain(|e| place(e) != Some(channel_seq));
         h.entries.push(Entry {
             seq: Some(channel_seq),
             message: text("user", user),
             pre_settlement: None,
+            turn_seq: None,
         });
         h.entries.push(Entry {
             seq: None,
             message: text("agent", reply_pre_settlement),
             pre_settlement: Some(reply_pre_settlement.to_string()),
+            turn_seq: Some(channel_seq),
         });
         h.entries.push(Entry {
             seq: None,
             message: ledger,
             pre_settlement: None,
+            turn_seq: Some(channel_seq),
         });
         h.watermark = h.watermark.max(Some(channel_seq));
-        self.trim(&mut h.entries);
+        // An older turn can end after a newer one: store it at its own place.
+        h.entries.sort_by_key(place);
+        self.trim(&mut h.entries, channel_seq);
         self.put(channel_id, h);
     }
 
     /// Same rules as `ConversationStore::remember`: drop whole turns from the
     /// front until the token budget and message ceiling hold; the newest turn
-    /// is always kept.
-    fn trim(&self, entries: &mut Vec<Entry>) {
-        let mut msgs: Vec<RichMessage> = entries.iter().map(|e| e.message.clone()).collect();
-        while turn_count(&msgs) > 1
-            && (estimated_tokens(&msgs) > self.budget_tokens || msgs.len() > MAX_CONV_MESSAGES)
-        {
-            let before = msgs.len();
-            drop_oldest_turn(&mut msgs);
-            entries.drain(0..before - msgs.len());
+    /// is always kept, and a dropped turn takes its hidden entries with it.
+    ///
+    /// Hidden entries count only for the turn that just `ended`: its reply is
+    /// about to be logged. Older ones may never be, so they get the same
+    /// budget again, apart from the visible history, and lose the oldest first.
+    fn trim(&self, entries: &mut Vec<Entry>, ended: u64) {
+        let older_hidden = |e: &Entry| e.seq.is_none() && e.turn_seq != Some(ended);
+        let messages = |entries: &[Entry], hidden: bool| -> Vec<RichMessage> {
+            entries
+                .iter()
+                .filter(|e| older_hidden(e) == hidden)
+                .map(|e| e.message.clone())
+                .collect()
+        };
+        loop {
+            let msgs = messages(entries, false);
+            let fits =
+                estimated_tokens(&msgs) <= self.budget_tokens && msgs.len() <= MAX_CONV_MESSAGES;
+            if fits || turn_count(&msgs) <= 1 {
+                break;
+            }
+            let end = entries
+                .iter()
+                .skip(1)
+                .position(|e| opens_turn(&e.message))
+                .map_or(entries.len(), |i| i + 1);
+            entries.drain(..end);
+        }
+        while estimated_tokens(&messages(entries, true)) > self.budget_tokens {
+            let Some(oldest) = entries.iter().find(|e| older_hidden(e)).map(|e| e.turn_seq) else {
+                break;
+            };
+            entries.retain(|e| e.seq.is_some() || e.turn_seq != oldest);
         }
     }
 
@@ -372,7 +406,7 @@ fn apply_retracts(channel_id: &str, entries: &mut Vec<Entry>, retracted: &[u64])
         };
         let end = entries[i + 1..]
             .iter()
-            .position(|e| e.seq.is_some_and(|s| s != t))
+            .position(|e| place(e) != Some(t))
             .map_or(entries.len(), |k| i + 1 + k);
         let ran_tools = entries[i + 1..end].iter().any(|e| {
             matches!(&e.message, RichMessage::TurnLedger { memory, .. } if !memory.tools.is_empty())
@@ -400,20 +434,53 @@ fn is_user_text(m: &RichMessage) -> bool {
     matches!(m, RichMessage::Text { role, .. } if role == "user")
 }
 
-/// Pop the oldest provisional agent reply and, when it directly follows, its
-/// ledger. Provisional entries before it (none are written today) are dropped.
-fn pop_provisional_reply(p: &mut VecDeque<Entry>) -> Option<(Entry, Option<Entry>)> {
-    while let Some(e) = p.pop_front() {
-        if is_agent_text(&e.message) {
-            let ledger = p
-                .front()
-                .is_some_and(|l| matches!(l.message, RichMessage::TurnLedger { .. }))
-                .then(|| p.pop_front())
-                .flatten();
-            return Some((e, ledger));
+/// Where an entry sorts: its own event, or its turn's until it has one.
+fn place(e: &Entry) -> Option<u64> {
+    e.seq.or(e.turn_seq)
+}
+
+/// Entries from a file written before `turn_seq` belong to the user message
+/// they follow. One that follows none cannot be placed and is dropped.
+fn adopt_unkeyed(entries: &mut Vec<Entry>) {
+    let mut turn = None;
+    entries.retain_mut(|e| {
+        if is_user_text(&e.message) && e.seq.is_some() {
+            turn = e.seq;
         }
-    }
-    None
+        if e.seq.is_none() && e.turn_seq.is_none() {
+            e.turn_seq = turn;
+        }
+        place(e).is_some()
+    });
+}
+
+/// Take the provisional reply `p` settles, with its ledger. A reply that names
+/// its turn takes that turn's. One that does not is compared with the newest
+/// turn before it only: a guess must not attach a ledger to the wrong turn.
+fn take_provisional(
+    waiting: &mut Vec<Entry>,
+    p: &mur_channel::conversation::ProjectedMessage,
+) -> Option<(Entry, Option<Entry>)> {
+    let i = match p.reply_to_seq {
+        Some(t) => waiting
+            .iter()
+            .position(|e| is_agent_text(&e.message) && e.turn_seq == Some(t))?,
+        None => {
+            let i = waiting.iter().rposition(|e| {
+                is_agent_text(&e.message) && e.turn_seq.is_some_and(|t| t < p.seq)
+            })?;
+            if waiting[i].pre_settlement.as_deref() != Some(p.text.as_str()) {
+                return None;
+            }
+            i
+        }
+    };
+    let reply = waiting.remove(i);
+    let has_ledger = waiting.get(i).is_some_and(|l| {
+        matches!(l.message, RichMessage::TurnLedger { .. }) && l.turn_seq == reply.turn_seq
+    });
+    let ledger = has_ledger.then(|| waiting.remove(i));
+    Some((reply, ledger))
 }
 
 /// A turn was refused because too many turns already wait on its
