@@ -136,7 +136,7 @@ pub(crate) fn classify(lines: &[&str]) -> Vec<Kind> {
                 begun |= !line.is_empty();
                 if left.take(line) {
                     kinds[i] = kind;
-                } else if line.is_empty() {
+                } else if line.is_empty() && (begun || i - start <= MAX_LINES_BEFORE_HUNK) {
                     // Not this hunk's, and no sign that the hunk is over.
                     exact = false;
                 } else {

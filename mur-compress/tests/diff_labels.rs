@@ -602,8 +602,10 @@ fn a_stray_header_and_blank_lines_do_not_make_a_log_a_diff() {
     let log = repeat("INFO TEXT\n\nINFO TEXT", 200);
     let bullets = repeat("- TEXT item", 40);
     for header in ["@@ -1,2 +1,2 @@", "@@ -1,2 +0,0 @@", "@@ -1 +1 @@"] {
-        let out = f.check(&format!("{header}\n{log}{bullets}"));
-        assert_ne!(out.kind, ContentType::GitDiff, "{header}");
+        for gap in [log.as_str(), &"\n".repeat(25)] {
+            let out = f.check(&format!("{header}\n{gap}{bullets}"));
+            assert_ne!(out.kind, ContentType::GitDiff, "{header} {gap:?}");
+        }
     }
 }
 

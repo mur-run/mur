@@ -22,7 +22,8 @@ const REASON_LINES: usize = 4;
 const MAX_LINE_CHARS: usize = 500;
 
 /// Terminal codes, which sit right against the words matched: colours and
-/// styles (any parameters ECMA-48 allows, so `38:5:1` too), hyperlinks and titles, and character sets (`tput sgr0` sends one).
+/// styles (any parameters ECMA-48 allows, so `38:5:1` too), hyperlinks and
+/// titles, and character sets (`tput sgr0` sends one).
 static ANSI: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"\x1b\[[0-?]*[ -/]*[@-~]",
