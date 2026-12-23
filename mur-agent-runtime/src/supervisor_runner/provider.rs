@@ -517,17 +517,18 @@ pub async fn build_provider_runner(
     };
 
     // #2344: the SSH section, read after the seal recorded the proxy state.
-    let system_prompt_with_memory = if ssh_route {
-        let proxy = mur_common::ssh_proxy_status::read(agent_home);
-        let mut p = system_prompt_with_memory.unwrap_or_default();
-        p.push_str(&crate::tools::ssh_request::prompt_section(
-            &ssh_facts,
-            proxy.as_ref(),
-            ssh.as_ref().and_then(|s| s.client.as_ref()),
-        ));
-        Some(p)
-    } else {
-        system_prompt_with_memory
+    let system_prompt_with_memory = match crate::tools::ssh_request::prompt_section(
+        &ssh_facts,
+        ssh_route,
+        mur_common::ssh_proxy_status::read(agent_home).as_ref(),
+        ssh.as_ref().and_then(|s| s.client.as_ref()),
+    ) {
+        Some(section) => {
+            let mut p = system_prompt_with_memory.unwrap_or_default();
+            p.push_str(&section);
+            Some(p)
+        }
+        None => system_prompt_with_memory,
     };
 
     // #2360: the browser route, only when the tool is registered (D4).
