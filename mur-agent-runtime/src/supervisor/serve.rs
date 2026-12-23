@@ -451,8 +451,10 @@ pub(super) async fn serve(boot: boot::Boot) -> anyhow::Result<()> {
     //    even while stdin is idle.
     if profile.inner.transport.stdio {
         let d = dispatcher.clone();
+        // Not `tokio::io::stdin()`: see `stdin_thread`.
+        let stdin = crate::transport::stdin_thread::stdin()?;
         transport_tasks.push(tokio::spawn(async move {
-            let _ = serve_stdio(d, tokio::io::stdin(), tokio::io::stdout(), stdio_notif_rx).await;
+            let _ = serve_stdio(d, stdin, tokio::io::stdout(), stdio_notif_rx).await;
         }));
     }
 

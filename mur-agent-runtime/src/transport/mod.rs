@@ -1,4 +1,5 @@
 //! Transport layer.
+pub mod stdin_thread;
 pub mod stdio;
 
 #[cfg(unix)]

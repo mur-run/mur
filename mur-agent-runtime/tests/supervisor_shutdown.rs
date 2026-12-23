@@ -142,3 +142,104 @@ async fn sigterm_removes_running_lock_and_flushes_telemetry() {
         "telemetry must contain shutdown event, got: {body}"
     );
 }
+
+/// Kills the child on drop, so a failed assertion never orphans a runtime.
+#[cfg(unix)]
+struct Reaped(std::process::Child);
+#[cfg(unix)]
+impl Drop for Reaped {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// A parent that keeps the stdin pipe open must not keep the runtime alive.
+///
+/// `tokio::io::stdin()` reads on a blocking thread that cannot be cancelled,
+/// and dropping a tokio runtime waits for its blocking threads. The process
+/// used to release `running.lock` and then hang until the parent closed the
+/// pipe. The test above closes stdin before the signal, so it cannot see this.
+#[cfg(unix)]
+#[test]
+fn sigterm_exits_while_the_parent_still_holds_stdin_open() {
+    use std::io::{BufRead, Write};
+    use std::time::{Duration, Instant};
+
+    /// Bounds a hang only: nextest runs the workspace in parallel.
+    const BOOT_BUDGET: Duration = Duration::from_secs(60);
+    /// Above the runtime's own 19 s stop budget, so only a hang reaches it.
+    const EXIT_BUDGET: Duration = Duration::from_secs(25);
+    const POLL: Duration = Duration::from_millis(50);
+
+    let tmp = TempDir::new().unwrap();
+    let agent_home = tmp.path().join("agents").join("agent_t");
+    std::fs::create_dir_all(&agent_home).unwrap();
+    // The seal is not under test. Letting it fail open keeps this running from
+    // an already-sandboxed shell, where the runtime cannot apply its own.
+    let profile = include_str!("fixtures/profile_stdio.yaml").replace(
+        "  syscalls: { mode: default }",
+        "  syscalls: { mode: default }\n  fail_closed_on_sandbox_error: false",
+    );
+    assert!(profile.contains("fail_closed_on_sandbox_error: false"));
+    std::fs::write(agent_home.join("profile.yaml"), profile).unwrap();
+    std::fs::write(agent_home.join("sys_prompt.md"), "You are a test.").unwrap();
+
+    let stderr_path = tmp.path().join("stderr.log");
+    let mut child = Reaped(
+        std::process::Command::new(env!("CARGO_BIN_EXE_mur-agent-runtime"))
+            .env("MUR_HOME", tmp.path())
+            .env("MUR_AGENT_FORCE_ECHO", "1")
+            .args(["--profile", "agent_t", "start"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(std::fs::File::create(&stderr_path).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    let stderr = || std::fs::read_to_string(&stderr_path).unwrap_or_default();
+
+    // The card response proves the stdio transport is up, so its next stdin
+    // read is the one left blocking when the signal lands.
+    let mut stdin = child.0.stdin.take().unwrap();
+    let stdout = child.0.stdout.take().unwrap();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(stdout).lines() {
+            let Ok(line) = line else { break };
+            if line.contains("\"result\"") {
+                let _ = ready_tx.send(());
+            }
+        }
+    });
+    stdin
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"agent/card\"}\n")
+        .unwrap();
+    if ready_rx.recv_timeout(BOOT_BUDGET).is_err() {
+        panic!("no agent/card response\nstderr: {}", stderr());
+    }
+
+    // SAFETY: `child` is unreaped, so the pid is still ours.
+    unsafe {
+        libc::kill(child.0.id() as libc::pid_t, libc::SIGTERM);
+    }
+    let signalled = Instant::now();
+    let status = loop {
+        if let Some(status) = child.0.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            signalled.elapsed() < EXIT_BUDGET,
+            "runtime still alive {EXIT_BUDGET:?} after SIGTERM with stdin open \
+             (running.lock present: {})\nstderr: {}",
+            agent_home.join("running.lock").exists(),
+            stderr()
+        );
+        std::thread::sleep(POLL);
+    };
+    // Held open until the process is gone; dropping it earlier hides the bug.
+    drop(stdin);
+
+    assert!(status.success(), "exit {status:?}\nstderr: {}", stderr());
+    assert!(!agent_home.join("running.lock").exists());
+}
