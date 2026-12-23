@@ -20,8 +20,16 @@ const REASON_LINES: usize = 4;
 /// Longest line shown whole.
 const MAX_LINE_CHARS: usize = 500;
 
-/// Terminal colour and style codes, which sit right against the words matched.
-static ANSI: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\x1b\[[0-9;?]*[ -/]*[@-~]").unwrap());
+/// Terminal codes, which sit right against the words matched: colours and
+/// styles, hyperlinks and titles, and character sets (`tput sgr0` sends one).
+static ANSI: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"\x1b\[[0-9;?]*[ -/]*[@-~]",
+        r"|\x1b\][^\x07\x1b]*(\x07|\x1b\\)",
+        r"|\x1b[()][0-9A-Za-z]",
+    ))
+    .unwrap()
+});
 
 /// Matched case-sensitively; see [`is_path_segment`] for what is excluded.
 static FAILURE_WORD: LazyLock<Regex> =
@@ -68,7 +76,7 @@ pub(crate) fn is_compiler_error(line: &str) -> bool {
     COMPILER_ERROR.is_match(line)
 }
 
-fn strip_ansi(line: &str) -> Cow<'_, str> {
+pub(crate) fn strip_ansi(line: &str) -> Cow<'_, str> {
     ANSI.replace_all(line, "")
 }
 

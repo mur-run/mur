@@ -13,13 +13,6 @@ use crate::verdict;
 
 const CONTEXT_KEEP: usize = 3;
 
-/// Starts a file's section, and is all that names a binary or renamed file.
-fn is_file_header(l: &str) -> bool {
-    ["diff --git ", "diff --cc ", "diff --combined "]
-        .iter()
-        .any(|p| l.starts_with(p))
-}
-
 pub fn compress(
     content: &str,
     ctx: &CompressCtx,
@@ -58,7 +51,8 @@ pub fn compress(
                     i < start + ctx.config.protect_head_lines
                         || i + ctx.config.protect_tail_lines >= end
                         || rescued.contains(&i)
-                        || is_file_header(line)
+                        // All that names a binary or renamed file.
+                        || hunk::is_file_header(&verdict::strip_ansi(line))
                 }
             };
             if !keep {
