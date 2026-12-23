@@ -19,7 +19,7 @@ use mur_channel::conversation::{
 };
 use mur_channel::store::ManifestError;
 use mur_common::a2a::{Message, Task, TaskState};
-use mur_common::channel::{BackgroundEnd, ChannelActor, ChannelPurpose, turn_ended_marker};
+use mur_common::channel::{BackgroundEnd, ChannelActor, ChannelPurpose, cancelled_turn_marker};
 
 use super::channel_conversation::{AUDIT, Busy, record_refusals};
 use super::{TaskOutcome, TaskRunner};
@@ -239,9 +239,14 @@ impl TaskRunner {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&id);
-        let marker = turn_ended_marker(crate::turn_ledger::StopKind::Cancelled.as_str(), None);
-        self.settle_background_reply(&id, Some(ctx), BackgroundEnd::Stopped, &marker)
-            .await;
+        // The shared text: murmur writes the same line under the same key.
+        self.settle_background_reply(
+            &id,
+            Some(ctx),
+            BackgroundEnd::Stopped,
+            &cancelled_turn_marker(),
+        )
+        .await;
         self.set_state(&id, TaskState::Cancelled);
         let now = chrono::Utc::now().to_rfc3339();
         TaskOutcome::Cancelled(Task {
