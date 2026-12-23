@@ -26,11 +26,20 @@ pub(super) fn scratch_denies(policy: &SandboxPolicy) -> Vec<String> {
         .into_iter()
         .flat_map(aliases)
         .collect();
+    // Seatbelt matches resolved paths, and a derived worktree grant arrives
+    // only as git recorded it.
+    let grants: Vec<PathBuf> = policy
+        .fs_read
+        .iter()
+        .chain(&policy.fs_write)
+        .cloned()
+        .flat_map(aliases)
+        .collect();
     let mut out = Vec::new();
     for root in aliases(chain.scratch_root()) {
         let mut kept: Vec<&Path> = own.iter().map(PathBuf::as_path).collect();
         let mut above: Vec<&Path> = vec![&root];
-        for grant in policy.fs_read.iter().chain(&policy.fs_write) {
+        for grant in &grants {
             let inside_sibling = !own.iter().any(|o| grant.starts_with(o))
                 && grant
                     .strip_prefix(&root)
