@@ -97,6 +97,10 @@ the same turn would hit the same refusal. A damaged conversation is fixed with
 `mur channel repair <channel>`. After the repair, the agent continues from the
 fresh chain.
 
+When a conversation is busy because one of its turns is parked waiting for your
+approval, murmur also lists each waiting call with the `/approve <id>` and
+`/deny <id>` that answer it. Answer it, then send your message again.
+
 ## Configuration
 
 ```yaml

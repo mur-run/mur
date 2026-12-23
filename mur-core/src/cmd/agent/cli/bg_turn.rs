@@ -543,12 +543,12 @@ pub(super) fn on_hitl(app: &mut App, task_id: &str, tool: &str) -> bool {
 
 /// The calls the runtime is holding for a human, by channel id.
 #[derive(Debug, Default, Clone)]
-pub(super) struct Parked {
+pub(crate) struct Parked {
     pub calls: Vec<ParkedCall>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub(super) struct ParkedCall {
+pub(crate) struct ParkedCall {
     pub hitl_id: String,
     pub tool_name: String,
     pub label: String,

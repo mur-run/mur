@@ -142,6 +142,12 @@ pub enum StreamMsg {
         task_id: String,
         result: Result<bool, String>,
     },
+    /// What was waiting for approval when `channel_id` refused a turn as
+    /// busy. Turn-independent: the refused turn is already over.
+    BusyParked {
+        channel_id: String,
+        parked: super::bg_turn::Parked,
+    },
 }
 
 impl StreamMsg {
@@ -169,7 +175,8 @@ impl StreamMsg {
             | StreamMsg::ManageDone(_)
             | StreamMsg::SshCard(_)
             | StreamMsg::BrowserCard(_)
-            | StreamMsg::BgResult { .. } => None,
+            | StreamMsg::BgResult { .. }
+            | StreamMsg::BusyParked { .. } => None,
         }
     }
 }
