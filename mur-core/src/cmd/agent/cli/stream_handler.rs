@@ -425,8 +425,14 @@ fn route_background(app: &mut App, msg: StreamMsg) {
 /// Ctrl-C closed the card as `[cancelled]` before anyone knew whether the
 /// signal could be sent. If it was withheld, processes may still be running,
 /// so say it now. A notice only: never persisted, never sent to the agent.
+///
+/// Callers pass only retired generations, so `ReapedElsewhere` here is a
+/// cancel that lost the race to the wait: nothing was signalled then either.
 fn warn_if_withheld(app: &mut App, cmd: Option<&str>, end: &shell::ShellEnd) {
-    if *end != shell::ShellEnd::CancelWithheld {
+    if !matches!(
+        end,
+        shell::ShellEnd::CancelWithheld | shell::ShellEnd::ReapedElsewhere
+    ) {
         return;
     }
     let what = cmd.map_or_else(|| "the command".to_string(), |c| format!("`{c}`"));

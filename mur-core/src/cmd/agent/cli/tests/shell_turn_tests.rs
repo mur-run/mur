@@ -383,9 +383,16 @@ async fn foreground_shell_done_removes_its_spool() {
 
 /// #3052: the card was closed as `[cancelled]` at the keypress, so a signal
 /// that turned out to be withheld needs its own notice. No turn starts.
+/// `ReapedElsewhere` is the same cancel, losing the race to the wait.
 #[tokio::test]
 async fn a_withheld_cancel_is_reported_after_the_card_closed() {
-    for card_only in [false, true] {
+    use shell::ShellEnd::{CancelWithheld, ReapedElsewhere};
+    for (card_only, end) in [
+        (false, CancelWithheld),
+        (true, CancelWithheld),
+        (false, ReapedElsewhere),
+        (true, ReapedElsewhere),
+    ] {
         let (tx, _rx) = mpsc::channel(16);
         let mut app = App::test_fixture_unpersisted();
         let (c_tx, _c_rx) = tokio::sync::oneshot::channel();
@@ -395,9 +402,11 @@ async fn a_withheld_cancel_is_reported_after_the_card_closed() {
             .expect("slot");
         app.begin_shell("sleep 60");
         handle_ctrl_c(&mut app, &tx);
+        // A newer command's live card must come through the notice intact.
+        app.begin_shell("newer");
+        app.append_shell_output("one ");
         let before = app.messages.len();
 
-        let end = shell::ShellEnd::CancelWithheld;
         let done = if card_only {
             StreamMsg::ShellCardDone { gen_id, end }
         } else {
@@ -416,5 +425,7 @@ async fn a_withheld_cancel_is_reported_after_the_card_closed() {
         assert!(note.text.contains("may still be running"), "{}", note.text);
         assert_eq!(note.text.contains("sleep 60"), !card_only);
         assert!(!app.streaming, "no turn was started");
+        app.append_shell_output("two");
+        assert_eq!(app.finish_shell(&shell::ShellEnd::Exited(0)), "one two");
     }
 }
