@@ -16,6 +16,7 @@ Dockerfile
 LICENSE
 Makefile
 README.md
+SECURITY.md
 assets
 build.sh
 docker
