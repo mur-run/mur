@@ -601,13 +601,13 @@ pub(crate) fn scratch_env_for(policy: &SandboxPolicy) -> Vec<(String, String)> {
 const INHERITED_SSH_AGENT_ENV: &str = "SSH_AUTH_SOCK";
 
 /// Same rule as bash (`bash_env.rs`): drop the runtime's inherited ssh-agent
-/// socket, then hand the child the proxy socket (and `GIT_SSH_COMMAND`) when
-/// the proxy runs. With no proxy the key stays removed — an MCP server that
+/// socket, then hand the child the proxy socket and the pinned ssh client
+/// settings when the proxy runs. With no proxy the key stays removed — an MCP server that
 /// runs commands must never sign with the user's real agent, around the
 /// ssh-agent proxy.
 fn apply_ssh_env(cmd: &mut std::process::Command, ssh: Option<&crate::tools::bash_env::SshChild>) {
     cmd.env_remove(INHERITED_SSH_AGENT_ENV);
-    cmd.envs(crate::tools::bash_env::ssh_mcp_env(ssh));
+    cmd.envs(crate::tools::bash_env::ssh_child_env(ssh));
 }
 
 #[cfg(test)]
@@ -657,6 +657,31 @@ mod tests {
             got,
             vec![(std::ffi::OsStr::new(INHERITED_SSH_AGENT_ENV), None)]
         );
+    }
+
+    /// A command-running MCP server (Desktop Commander) starts bash, where a
+    /// bare `ssh` must use the agent's pinned `known_hosts`, as in the bash
+    /// tool: the seal denies `~/.ssh/known_hosts`.
+    #[test]
+    fn mcp_child_gets_the_same_pinned_ssh_as_bash() {
+        use crate::tools::bash_env::{SshChild, ssh_child_env};
+        let ssh = SshChild {
+            sock: "/h/agents/a/ssh-agent.sock".into(),
+            client: Some(crate::tools::ssh_client_env::SshClientEnv::for_test(
+                "/h/agents/a",
+            )),
+        };
+        let mut cmd = std::process::Command::new("true");
+        apply_ssh_env(&mut cmd, Some(&ssh));
+        for key in ["GIT_SSH_COMMAND", "BASH_FUNC_ssh%%"] {
+            let want = ssh_child_env(Some(&ssh))
+                .into_iter()
+                .find(|(k, _)| k == key)
+                .unwrap()
+                .1;
+            let got = cmd.get_envs().find(|(k, _)| *k == key).and_then(|(_, v)| v);
+            assert_eq!(got, Some(std::ffi::OsStr::new(&want)), "{key}");
+        }
     }
 
     #[test]

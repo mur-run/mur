@@ -209,13 +209,7 @@ impl AnthropicClient {
             crate::llm::llm_client_builder(),
         )
         .expect("failed to build guarded reqwest client");
-        Self {
-            base_url,
-            auth: AnthropicAuth::ApiKey(api_key),
-            version: DEFAULT_VERSION.to_string(),
-            model,
-            http,
-        }
+        Self::new_with_http_client(base_url, api_key, model, http)
     }
 
     /// Construct with a pre-built reqwest client (e.g. carrying a HostGuard DNS resolver).
@@ -230,7 +224,9 @@ impl AnthropicClient {
             auth: AnthropicAuth::ApiKey(api_key),
             version: DEFAULT_VERSION.to_string(),
             model,
-            http,
+            // The key travels as `x-api-key`, which a redirect to another host
+            // would carry along.
+            http: http.with_same_origin_redirects(),
         }
     }
 

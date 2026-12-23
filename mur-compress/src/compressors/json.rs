@@ -8,6 +8,7 @@ use crate::bm25::bm25_rank;
 use crate::ccr::CcrStore;
 use crate::tokenizer::TokenCounter;
 use crate::types::{CompressCtx, CompressError, CompressOutput, ContentType};
+use crate::verdict;
 
 const MIN_ARRAY_FOR_COLLAPSE: usize = 4;
 const MAX_DEPTH: usize = 64;
@@ -48,12 +49,7 @@ impl Walk<'_> {
                 let max = self.ctx.config.json.max_string_tokens;
                 if self.tok.count(s) >= max {
                     self.items.push(s.clone());
-                    // ~2 chars/token: conservative head slice, char-boundary safe.
-                    let head: String = s.chars().take(max * 2).collect();
-                    let elided = s.chars().count().saturating_sub(head.chars().count());
-                    *v = serde_json::Value::String(format!(
-                        "{head}...[{elided} chars elided, hash={HASH_SENTINEL}]"
-                    ));
+                    *v = serde_json::Value::String(elide_string(s, max));
                     self.elided_string = true;
                 }
             }
@@ -105,6 +101,38 @@ impl Walk<'_> {
             "_note": format!("{} rows collapsed; full array hash={HASH_SENTINEL}", arr.len() - sample.len()),
         })
     }
+}
+
+/// Shorten a long string leaf: head, the lines that say how a command ended,
+/// and tail. MCP tools wrap whole command outputs in one such string.
+fn elide_string(s: &str, max_tokens: usize) -> String {
+    // ~2 chars/token: conservative slices, char-boundary safe.
+    let chars: Vec<char> = s.chars().collect();
+    let head_len = (max_tokens * 2).min(chars.len());
+    let tail_start = chars.len().saturating_sub(max_tokens).max(head_len);
+    let head: String = chars[..head_len].iter().collect();
+    let middle: String = chars[head_len..tail_start].iter().collect();
+    let tail: String = chars[tail_start..].iter().collect();
+
+    let lines: Vec<&str> = middle.lines().collect();
+    let verdict = verdict::find(&lines);
+    let mut out = format!(
+        "{head}...[{} chars elided, hash={HASH_SENTINEL}]",
+        tail_start - head_len
+    );
+    for &i in &verdict.keep {
+        out.push('\n');
+        out.push_str(&verdict::clip(lines[i]));
+    }
+    if let Some(note) = verdict.omitted_note(|i| verdict.keep.contains(&i)) {
+        out.push('\n');
+        out.push_str(&note);
+    }
+    if !tail.is_empty() {
+        out.push_str("\n...");
+        out.push_str(&tail);
+    }
+    out
 }
 
 pub fn compress(

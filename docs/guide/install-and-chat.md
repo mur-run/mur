@@ -162,6 +162,12 @@ In `--plain` mode a line starting with `/` is never sent to the agent:
 one-line hint on stderr (slash commands need the TUI). Start a line with `//`
 to send text that begins with `/`; a path such as `/etc/hosts` is sent as is.
 
+If a message gets no reply, the reason goes to stderr. Stdout carries the replies
+along with progress lines, such as `→` when a tool starts and `✔` or `✗` when it
+ends; a `✗` means that tool call failed, not that the message did. With piped
+input, the command exits with code 1 if any message got no reply; the remaining
+lines are still sent first.
+
 ## Models & providers
 
 Agents draw from a local provider/model registry at `~/.mur/models.yaml`:

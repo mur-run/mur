@@ -1,59 +1,83 @@
-//! Diff compressor. Reformat+Offload: keep headers and changed (+/-) lines;
-//! collapse long unchanged-context runs (>3 lines) to a marker; stash full diff.
+//! Diff compressor. Reformat+Offload: keep every changed line; collapse long
+//! runs of unchanged context to a marker; shorten output printed around the
+//! diff the way the generic fallback does; stash the original. Only lines that
+//! [`crate::hunk`] places inside a hunk are ever called unchanged.
+
+use std::collections::BTreeSet;
 
 use crate::ccr::CcrStore;
+use crate::hunk::{self, Kind};
 use crate::tokenizer::TokenCounter;
 use crate::types::{CompressCtx, CompressError, CompressOutput, ContentType};
+use crate::verdict;
 
 const CONTEXT_KEEP: usize = 3;
 
-fn is_header(l: &str) -> bool {
-    l.starts_with("diff ")
-        || l.starts_with("@@")
-        || l.starts_with("--- ")
-        || l.starts_with("+++ ")
-        || l.starts_with("index ")
+/// Starts a file's section, and is all that names a binary or renamed file.
+fn is_file_header(l: &str) -> bool {
+    ["diff --git ", "diff --cc ", "diff --combined "]
+        .iter()
+        .any(|p| l.starts_with(p))
 }
 
 pub fn compress(
     content: &str,
-    _ctx: &CompressCtx,
+    ctx: &CompressCtx,
     store: &CcrStore,
     tok: &dyn TokenCounter,
 ) -> Result<CompressOutput, CompressError> {
     let lines: Vec<&str> = content.lines().collect();
     let mut transforms = vec!["diff.trim_context".to_string()];
-    let mut kept: Vec<String> = Vec::new();
-    let mut context_run = 0usize;
-    let mut dropped = 0usize;
+    let kinds = hunk::classify(&lines);
 
-    for l in &lines {
-        let change = l.starts_with('+') || l.starts_with('-');
-        let header = is_header(l);
-        let context = !change && !header;
-        if context {
-            context_run += 1;
-            if context_run <= CONTEXT_KEEP {
-                kept.push((*l).to_string());
-            } else {
-                dropped += 1;
+    // Only text can say how the command ended; a changed line that mentions a
+    // failure is kept anyway and must not use up the rescue budget.
+    let text: Vec<usize> = (0..lines.len())
+        .filter(|i| kinds[*i] == Kind::Text)
+        .collect();
+    let text_lines: Vec<&str> = text.iter().map(|i| lines[*i]).collect();
+    let verdict = verdict::find(&text_lines);
+    let rescued: BTreeSet<usize> = verdict.keep.iter().map(|i| text[*i]).collect();
+
+    let mut kept: Vec<String> = Vec::new();
+    let mut shown = vec![false; lines.len()];
+    let mut dropped = 0usize;
+    let mut start = 0;
+    for run in kinds.chunk_by(|a, b| a == b) {
+        let end = start + run.len();
+        let label = match run[0] {
+            Kind::Context => "unchanged lines",
+            _ => "lines omitted",
+        };
+        let mut hidden = 0;
+        for (i, line) in lines.iter().enumerate().take(end).skip(start) {
+            let keep = match run[0] {
+                Kind::Header | Kind::Change => true,
+                Kind::Context => i < start + CONTEXT_KEEP,
+                Kind::Text => {
+                    i < start + ctx.config.protect_head_lines
+                        || i + ctx.config.protect_tail_lines >= end
+                        || rescued.contains(&i)
+                        || is_file_header(line)
+                }
+            };
+            if !keep {
+                hidden += 1;
+                continue;
             }
-        } else {
-            if context_run > CONTEXT_KEEP {
-                kept.push(format!(
-                    "... ({} unchanged lines)",
-                    context_run - CONTEXT_KEEP
-                ));
+            if hidden > 0 {
+                kept.push(format!("... ({hidden} {label})"));
+                dropped += hidden;
+                hidden = 0;
             }
-            context_run = 0;
-            kept.push((*l).to_string());
+            kept.push(line.to_string());
+            shown[i] = true;
         }
-    }
-    if context_run > CONTEXT_KEEP {
-        kept.push(format!(
-            "... ({} unchanged lines)",
-            context_run - CONTEXT_KEEP
-        ));
+        if hidden > 0 {
+            kept.push(format!("... ({hidden} {label})"));
+            dropped += hidden;
+        }
+        start = end;
     }
 
     if dropped == 0 {
@@ -63,6 +87,7 @@ pub fn compress(
             transforms,
         });
     }
+    kept.extend(verdict.omitted_note(|i| shown[text[i]]));
 
     let items: Vec<String> = lines.iter().map(|s| s.to_string()).collect();
     let hash = store
@@ -72,7 +97,7 @@ pub fn compress(
 
     let mut body = kept.join("\n");
     body.push_str(&format!(
-        "\n[diff context trimmed; {dropped} lines offloaded. Full diff: hash={hash}]"
+        "\n[diff shortened; {dropped} lines offloaded. Full output: hash={hash}]"
     ));
     Ok(CompressOutput {
         compressed: body,
@@ -96,7 +121,7 @@ mod tests {
             query: None,
             config: &cfg,
         };
-        let mut s = String::from("diff --git a/x b/x\n@@ -1,20 +1,20 @@\n");
+        let mut s = String::from("diff --git a/x b/x\n@@ -1,20 +1,21 @@\n");
         for _ in 0..20 {
             s.push_str(" unchanged\n");
         }

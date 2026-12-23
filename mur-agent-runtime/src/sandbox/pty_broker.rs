@@ -20,16 +20,17 @@
 //!   servers and every other child never do.
 //! - The helper exits when the last holder of the client end is gone, or when
 //!   any holder shuts it down for writing. It is not restarted: PTYs are then
-//!   unavailable until the agent restarts.
+//!   unavailable until the agent restarts. [`watch`] reaps it and lets the
+//!   supervisor record that in the lock file.
 //!
 //! Start failure never blocks the agent and never falls back to a path grant:
 //! PTYs are simply unavailable, and the lock file records it for
-//! `mur agent doctor`.
+//! `mur agent runtime-doctor`.
 
 use std::io::{self, Read};
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
-use std::process::{Child, ChildStdout, Command, Stdio};
-use std::sync::OnceLock;
+use std::process::{Child, ChildStdout, Command, ExitStatus, Stdio};
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 /// `<runtime> pty-broker <fd>` runs the helper.
@@ -43,7 +44,8 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct Installed {
     client: OwnedFd,
-    _child: Child,
+    /// Taken by [`watch`].
+    child: Mutex<Option<Child>>,
 }
 
 static INSTALLED: OnceLock<Installed> = OnceLock::new();
@@ -273,8 +275,39 @@ fn start(cmd: io::Result<Command>) -> io::Result<Installed> {
     let child = spawn(cmd?, broker_end)?;
     Ok(Installed {
         client,
-        _child: child,
+        child: Mutex::new(Some(child)),
     })
+}
+
+/// Reap the broker when it exits, then call `on_exit`. A no-op without a
+/// broker, or when it is already watched. Call after the seal, so the thread
+/// is confined like the rest of the runtime.
+pub fn watch(on_exit: impl FnOnce(ExitStatus) + Send + 'static) {
+    let child = INSTALLED.get().and_then(|i| {
+        i.child
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    });
+    if let Some(child) = child
+        && let Err(e) = reap(child, on_exit)
+    {
+        tracing::warn!(error = %e, "cannot watch the pty broker; its exit will go unreported");
+    }
+}
+
+/// A plain thread, not a tokio task: a blocking task would hold up runtime
+/// shutdown, since the broker outlives everything but the process itself.
+fn reap(
+    mut child: Child,
+    on_exit: impl FnOnce(ExitStatus) + Send + 'static,
+) -> io::Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("pty-broker-reap".into())
+        .spawn(move || match child.wait() {
+            Ok(status) => on_exit(status),
+            Err(e) => tracing::warn!(error = %e, "waiting for the pty broker failed"),
+        })
 }
 
 /// The client end bash-tool children inherit, when a broker is serving.

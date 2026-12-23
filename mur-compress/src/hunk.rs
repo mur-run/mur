@@ -1,0 +1,167 @@
+//! Which lines of an output belong to a diff hunk.
+//!
+//! A line is only called changed or unchanged when a hunk header says how many
+//! lines the hunk has and the line fits. Everything else is text, however much
+//! it looks like a diff: source code that mentions one, a commit message, or
+//! whatever a command printed afterwards.
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kind {
+    /// Hunk header, or the `\ No newline at end of file` note.
+    Header,
+    /// Added or removed on at least one side.
+    Change,
+    /// Inside a hunk and the same on every side.
+    Context,
+    /// Not part of a hunk.
+    Text,
+}
+
+/// Lines a hunk still has to deliver, per side.
+struct Remaining {
+    /// One entry per parent: a merge has several, and as many marker columns.
+    old: Vec<usize>,
+    new: usize,
+}
+
+impl Remaining {
+    /// Parse `@@ -1,2 +1,2 @@`, or `@@@ -1,2 -1,2 +1,3 @@@` for a merge.
+    fn from_header(line: &str) -> Option<Self> {
+        let ats = line.bytes().take_while(|b| *b == b'@').count();
+        let parents = ats.checked_sub(1).filter(|p| *p > 0)?;
+        let mut words = line[ats..].strip_prefix(' ')?.split(' ');
+        let old = (0..parents)
+            .map(|_| range_len(words.next()?.strip_prefix('-')?))
+            .collect::<Option<Vec<_>>>()?;
+        let new = range_len(words.next()?.strip_prefix('+')?)?;
+        (words.next()? == &line[..ats]).then_some(Self { old, new })
+    }
+
+    fn is_done(&self) -> bool {
+        self.new == 0 && self.old.iter().all(|n| *n == 0)
+    }
+
+    /// Account for `line`, or return `None` if it cannot be in this hunk.
+    fn take(&mut self, line: &str) -> Option<Kind> {
+        // With `diff.suppressBlankEmpty`, a blank context line has no markers.
+        let blank = vec![b' '; self.old.len()];
+        let markers = if line.is_empty() {
+            &blank[..]
+        } else {
+            line.as_bytes().get(..self.old.len())?
+        };
+        if !markers.iter().all(|m| matches!(m, b' ' | b'+' | b'-')) {
+            return None;
+        }
+        // A removed line is on the sides marked `-`. Any other line is in the
+        // result, and on the sides not marked `+`.
+        let removed = markers.contains(&b'-');
+        let on_side = if removed { b'-' } else { b' ' };
+        if !removed {
+            self.new = self.new.checked_sub(1)?;
+        }
+        for (left, marker) in self.old.iter_mut().zip(markers) {
+            if *marker == on_side {
+                *left = left.checked_sub(1)?;
+            }
+        }
+        Some(if markers.iter().all(|m| *m == b' ') {
+            Kind::Context
+        } else {
+            Kind::Change
+        })
+    }
+}
+
+/// Length in a `start,length` range; a bare `start` means one line.
+fn range_len(range: &str) -> Option<usize> {
+    let (start, len) = range.split_once(',').unwrap_or((range, "1"));
+    start.parse::<usize>().ok()?;
+    len.parse().ok()
+}
+
+/// Classify every line. The input holds a diff iff some line is a `Change`.
+pub(crate) fn classify(lines: &[&str]) -> Vec<Kind> {
+    let mut kinds = vec![Kind::Text; lines.len()];
+    let mut i = 0;
+    while i < lines.len() {
+        let Some(mut left) = Remaining::from_header(lines[i]) else {
+            i += 1;
+            continue;
+        };
+        let start = i;
+        i += 1;
+        let mut broken = false;
+        while i < lines.len() {
+            if lines[i].starts_with("\\ ") {
+                kinds[i] = Kind::Header;
+            } else if left.is_done() {
+                break;
+            } else if let Some(kind) = left.take(lines[i]) {
+                kinds[i] = kind;
+            } else {
+                broken = true;
+                break;
+            }
+            i += 1;
+        }
+
+        let body = &mut kinds[start + 1..i];
+        if !body.contains(&Kind::Change) {
+            body.fill(Kind::Text);
+            continue;
+        }
+        // Cut short by other output: indented lines of that output may have
+        // passed for context, so nothing here is known to be unchanged.
+        if broken {
+            for kind in body.iter_mut().filter(|k| **k == Kind::Context) {
+                *kind = Kind::Text;
+            }
+        }
+        kinds[start] = Kind::Header;
+    }
+    kinds
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn header_shapes() {
+        let len = |l| Remaining::from_header(l).map(|r| (r.old, r.new));
+        assert_eq!(len("@@ -1,2 +3,4 @@"), Some((vec![2], 4)));
+        assert_eq!(len("@@ -1 +1 @@ fn main() {"), Some((vec![1], 1)));
+        assert_eq!(len("@@@ -1,2 -3 +0,0 @@@"), Some((vec![2, 1], 0)));
+        for bad in [
+            "",
+            "@",
+            "@@",
+            "@ -1 +1 @",
+            "@@ -1,2 @@",
+            "@@ -1,2 +1,x @@",
+            "@@ -1,2 +1,2",
+            "@@@ -1,2 +1,2 @@@",
+            "@@ -1,2 +1,2 @@@",
+            " @@ -1,2 +1,2 @@",
+        ] {
+            assert_eq!(len(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_change_on_either_side_of_a_merge_is_a_change() {
+        let lines = ["@@@ -1,3 -1,3 +1,3 @@@", "  a", " +b", "+ c", "- d", " -e"];
+        let mut want = vec![Kind::Change; lines.len()];
+        want[0] = Kind::Header;
+        want[1] = Kind::Context;
+        assert_eq!(classify(&lines), want);
+    }
+
+    /// The marker columns may end inside a multi-byte character.
+    #[test]
+    fn non_ascii_text_after_a_hunk_header() {
+        let lines = ["@@@ -1,2 -1,2 +1,2 @@@", "字", "é"];
+        assert_eq!(classify(&lines), vec![Kind::Text; 3]);
+    }
+}

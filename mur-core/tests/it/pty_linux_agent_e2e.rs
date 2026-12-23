@@ -68,6 +68,8 @@ const BROKER_SUBCOMMAND: &str = "pty-broker";
 /// Start of the `Consent::Impossible` text in `cmd/agent/perm/pty.rs` — the
 /// PTY grant's own, so the network grant's refusal cannot satisfy it.
 const PTY_REFUSAL: &str = "granting a PTY needs confirmation, but there is no terminal to ask";
+/// `pty_line`'s finding in `cmd/agent/doctor.rs`.
+const BROKER_DOWN: &str = "broker down";
 /// What `tty(1)` prints for a broker-allocated slave.
 const PTS_PREFIX: &str = "/dev/pts/";
 const PTMX: &str = "/dev/ptmx";
@@ -405,6 +407,75 @@ async fn sealed_agent_gets_broker_ptys_and_d3_still_refuses() {
         );
         tokio::time::sleep(POLL).await;
     }
+}
+
+/// A broker that dies while its agent runs is reaped and reported: no zombie,
+/// `mur agent runtime-doctor` says so, and the lock keeps its mtime, which readers
+/// take as the time the sandbox sealed.
+#[tokio::test]
+async fn a_broker_that_dies_under_a_running_agent_is_reaped_and_reported() {
+    let Some((bin, mur)) = binaries() else {
+        return;
+    };
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let (child, mut s) = start_agent(&bin, &mur, &root, &profile(true, &mur, &[], &[]));
+    let agent_home = root.join("agents").join(AGENT);
+    let lock = agent_home.join("running.lock");
+    assert_eq!(sandbox_record(&agent_home).await.pty_broker, Some(true));
+    let before = doctor(&mur, &root);
+    assert!(
+        before.contains("pty: on") && !before.contains(BROKER_DOWN),
+        "control: doctor must report a healthy broker first: {before}"
+    );
+    let sealed_at = std::fs::metadata(&lock).unwrap().modified().unwrap();
+    let brokers = brokers_of(child.id().unwrap());
+    assert_eq!(brokers.len(), 1, "{brokers:?}");
+
+    let pid = libc::pid_t::try_from(brokers[0]).unwrap();
+    // SAFETY: plain kill(2) on the broker found above.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+
+    let start = Instant::now();
+    loop {
+        let state = status_field(brokers[0], "State:");
+        let recorded = sandbox_record(&agent_home).await.pty_broker;
+        if state.is_none() && recorded == Some(false) {
+            break;
+        }
+        assert!(
+            start.elapsed() < REAP_BUDGET,
+            "{REAP_BUDGET:?} after the broker was killed: its process state is \
+             {state:?} (want none), the lock records {recorded:?} (want \
+             Some(false)), doctor says: {}",
+            doctor(&mur, &root)
+        );
+        tokio::time::sleep(POLL).await;
+    }
+    let after = doctor(&mur, &root);
+    assert!(after.contains(BROKER_DOWN), "{after}");
+    assert_eq!(
+        std::fs::metadata(&lock).unwrap().modified().unwrap(),
+        sealed_at,
+        "recording the broker's death moved the lock's mtime"
+    );
+    let out = s.bash(1, "echo still-$((40+2))").await;
+    assert!(out.contains("still-42"), "agent stopped working: {out}");
+}
+
+/// `mur agent runtime-doctor` over the MUR home `root`, both streams.
+fn doctor(mur: &Path, root: &Path) -> String {
+    let out = std::process::Command::new(mur)
+        .env("MUR_HOME", root)
+        .args(["agent", "runtime-doctor"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("spawn mur agent runtime-doctor");
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
 }
 
 /// `mur pty run --input <typed> -- mur agent perm allow-pty <name>` from

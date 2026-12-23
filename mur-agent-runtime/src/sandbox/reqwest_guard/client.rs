@@ -1,4 +1,10 @@
-use super::policy::{HostGuard, host_is_loopback};
+use super::policy::{HostGuard, host_is_loopback, host_is_loopback_alias};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Redirects followed for one request before the 3xx is handed back. A custom
+/// policy replaces reqwest's default, so its limit (also 10) is restated here.
+const MAX_REDIRECTS: usize = 10;
 
 /// An HTTP client that cannot be used unguarded.
 ///
@@ -25,6 +31,8 @@ pub struct GuardedHttpClient {
     /// Sent only on POSTs whose URL is this machine
     /// ([`Self::with_loopback_headers`]).
     loopback_headers: reqwest::header::HeaderMap,
+    /// Read by the redirect policy; set by [`Self::with_same_origin_redirects`].
+    same_origin_redirects: Arc<AtomicBool>,
 }
 
 impl GuardedHttpClient {
@@ -33,6 +41,8 @@ impl GuardedHttpClient {
     /// those; what is added here is everything host enforcement needs.
     pub fn build(base: reqwest::ClientBuilder, guard: HostGuard) -> reqwest::Result<Self> {
         let policy_guard = guard.clone();
+        let same_origin_redirects = Arc::new(AtomicBool::new(false));
+        let same_origin_only = same_origin_redirects.clone();
         let client = base
             .dns_resolver(std::sync::Arc::new(guard.clone()))
             // Every hop is re-checked rather than redirects being switched off.
@@ -40,7 +50,7 @@ impl GuardedHttpClient {
             // would silently turn a provider that legitimately redirects into a
             // 3xx the caller cannot follow — a behavioural gamble inside a
             // security fix. Re-checking cannot follow a redirect the allowlist
-            // does not permit, and breaks only one kind that it does:
+            // does not permit, and refuses three kinds that it does:
             //
             // A redirect from this machine to a remote host is refused even
             // when that host is permitted. reqwest copies the first request's
@@ -48,9 +58,36 @@ impl GuardedHttpClient {
             // 307/308, the prompt) would leave the machine (#3057). This holds
             // for every loopback endpoint, not just the model gateway: what
             // was sent to a local server was not addressed to a remote one.
+            //
+            // The opposite direction is refused too, whatever the allowlist
+            // says: local services trust loopback callers, and a remote server
+            // must not get to pick which one this process calls (#3086).
+            //
+            // And a chain ends after MAX_REDIRECTS, so two permitted hosts
+            // cannot bounce a request between them forever (#3070).
             .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+                // `previous` includes the URL first requested.
+                if attempt.previous().len() > MAX_REDIRECTS {
+                    return attempt.stop();
+                }
+                // A credential in a header reqwest does not strip (#3087).
+                if same_origin_only.load(Ordering::Relaxed)
+                    && attempt
+                        .previous()
+                        .last()
+                        .is_none_or(|from| from.origin() != attempt.url().origin())
+                {
+                    return attempt.stop();
+                }
                 let from_loopback = attempt.previous().last().is_some_and(host_is_loopback);
                 if from_loopback && !host_is_loopback(attempt.url()) {
+                    return attempt.stop();
+                }
+                let from_remote = !attempt
+                    .previous()
+                    .last()
+                    .is_some_and(host_is_loopback_alias);
+                if from_remote && host_is_loopback_alias(attempt.url()) {
                     return attempt.stop();
                 }
                 match policy_guard.check_url(attempt.url()) {
@@ -66,7 +103,20 @@ impl GuardedHttpClient {
             client,
             guard,
             loopback_headers: Default::default(),
+            same_origin_redirects,
         })
+    }
+
+    /// Follow only redirects that keep scheme, host and port. For a client that
+    /// sends a credential in a header of its own, such as `x-api-key`: on a
+    /// host change reqwest drops `Authorization` and `Cookie` but forwards any
+    /// other header, and a redirect policy cannot edit headers (#3087).
+    ///
+    /// Also applies to existing clones, which share the connection pool and
+    /// its policy.
+    pub fn with_same_origin_redirects(self) -> Self {
+        self.same_origin_redirects.store(true, Ordering::Relaxed);
+        self
     }
 
     /// Add `headers` to every POST whose URL is this machine, and to no other.
@@ -467,5 +517,154 @@ mod guarded_client_tests {
         assert!(head.starts_with("post /moved "), "{head}");
         assert!(head.contains("x-mur-agent: scout"), "{head}");
         assert!(head.contains("x-mur-retrievable: "), "{head}");
+    }
+
+    /// #3086: the loopback exemption is for URLs the agent was configured with,
+    /// not for a `Location` a remote server chose.
+    #[tokio::test]
+    async fn a_redirect_from_a_remote_host_to_loopback_is_not_followed() {
+        let listed = vec!["remote.example".into(), "127.0.0.1".into()];
+        for (guard, host) in [
+            (
+                HostGuard::restricted(vec!["remote.example".into()]),
+                "127.0.0.1",
+            ),
+            // Listing loopback permits dialling it, not being sent there.
+            (HostGuard::restricted(listed.clone()), "127.0.0.1"),
+            (HostGuard::exact(listed), "127.0.0.1"),
+            (HostGuard::unrestricted(), "127.0.0.1"),
+            // Other spellings of this machine, which no allowlist screens here.
+            (HostGuard::unrestricted(), "[::ffff:127.0.0.1]"),
+            (HostGuard::unrestricted(), "localhost."),
+            (HostGuard::unrestricted(), "app.localhost"),
+        ] {
+            let case = format!("{guard:?} -> {host}");
+            let (dest, dest_rx) = head_listener().await;
+            let origin = redirecting_listener(format!("http://{host}:{}/", dest.port())).await;
+            let resp = GuardedHttpClient::build(
+                reqwest::Client::builder()
+                    .resolve("remote.example", origin)
+                    .resolve("localhost.", dest)
+                    .resolve("app.localhost", dest),
+                guard,
+            )
+            .unwrap()
+            .post(&format!("http://remote.example:{}/v1", origin.port()))
+            .expect("the first hop is allowed")
+            .send()
+            .await;
+            let reached =
+                tokio::time::timeout(std::time::Duration::from_millis(400), dest_rx).await;
+            assert!(reached.is_err(), "{case}: loopback saw {reached:?}");
+            let status = resp.expect("the 3xx itself is returned").status();
+            assert_eq!(status, 307, "{case}: the redirect must be surfaced");
+        }
+    }
+
+    /// Redirects every request to itself until `redirects` have been sent, then
+    /// answers 200. Counts the requests it received.
+    async fn self_redirecting_listener(
+        redirects: usize,
+    ) -> (
+        std::net::SocketAddr,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        use std::sync::atomic::Ordering;
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = seen.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                let mut b = [0u8; 2048];
+                let _ = s.read(&mut b).await;
+                let head = if count.fetch_add(1, Ordering::SeqCst) < redirects {
+                    format!("307 Temporary Redirect\r\nLocation: http://{addr}/")
+                } else {
+                    "200 OK".to_string()
+                };
+                let r =
+                    format!("HTTP/1.1 {head}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                let _ = s.write_all(r.as_bytes()).await;
+                let _ = s.shutdown().await;
+            }
+        });
+        (addr, seen)
+    }
+
+    /// #3070: a custom policy replaces reqwest's own hop limit, so a loop was
+    /// followed until a timeout, if there was one.
+    #[tokio::test]
+    async fn redirects_are_followed_up_to_the_limit_and_no_further() {
+        for (redirects, status) in [(MAX_REDIRECTS, 200), (MAX_REDIRECTS + 20, 307)] {
+            let (addr, seen) = self_redirecting_listener(redirects).await;
+            let resp = guarded(HostGuard::restricted(vec![]))
+                .get(&format!("http://{addr}/"))
+                .unwrap()
+                .send()
+                .await
+                .expect("a refused redirect is the 3xx itself, not an error");
+            assert_eq!(resp.status(), status, "{redirects} redirects");
+            // The first request, plus one per redirect followed.
+            let got = seen.load(std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(got, MAX_REDIRECTS + 1, "{redirects} redirects");
+        }
+    }
+
+    /// POST a message with an API key through an Anthropic client that may reach
+    /// `first.example` and `second.example`. The reply is not a valid message,
+    /// so only what the listeners saw matters.
+    async fn send_with_api_key(base: reqwest::ClientBuilder, url: String) {
+        use crate::llm::{LlmClient, LlmRequest, RichMessage, anthropic::AnthropicClient};
+        let guard = HostGuard::restricted(vec!["first.example".into(), "second.example".into()]);
+        let http = GuardedHttpClient::build(base, guard).unwrap();
+        let _ = AnthropicClient::new_with_http_client(url, "sk-secret".into(), "m".into(), http)
+            .generate(LlmRequest {
+                messages: vec![RichMessage::Text {
+                    role: "user".into(),
+                    content: "hi".into(),
+                }],
+                ..Default::default()
+            })
+            .await;
+    }
+
+    /// #3087: reqwest drops `Authorization` on a cross-host redirect but not
+    /// `x-api-key`, so a permitted host could pass the key to another one.
+    #[tokio::test]
+    async fn an_api_key_does_not_follow_a_redirect_to_another_host() {
+        let (dest, dest_rx) = head_listener().await;
+        let origin =
+            redirecting_listener(format!("http://second.example:{}/v1", dest.port())).await;
+        send_with_api_key(
+            reqwest::Client::builder()
+                .resolve("first.example", origin)
+                .resolve("second.example", dest),
+            format!("http://first.example:{}", origin.port()),
+        )
+        .await;
+        let reached = tokio::time::timeout(std::time::Duration::from_millis(400), dest_rx).await;
+        assert!(reached.is_err(), "the second host saw {reached:?}");
+    }
+
+    /// Within one origin the redirect is followed and the key goes with it.
+    #[tokio::test]
+    async fn an_api_key_follows_a_redirect_within_its_origin() {
+        let _serial = crate::llm::MOCK_SERVER_LOCK.lock().await;
+        let server = httpmock::MockServer::start_async().await;
+        server
+            .mock_async(|when, then| {
+                when.path("/v1/messages");
+                then.status(307).header("location", "/moved");
+            })
+            .await;
+        let moved = server
+            .mock_async(|when, then| {
+                when.path("/moved").header("x-api-key", "sk-secret");
+                then.status(200);
+            })
+            .await;
+        send_with_api_key(reqwest::Client::builder(), server.base_url()).await;
+        moved.assert_async().await;
     }
 }

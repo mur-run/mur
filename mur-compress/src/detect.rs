@@ -5,11 +5,17 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 use crate::config::CompressConfig;
+use crate::hunk::{self, Kind};
 use crate::types::ContentType;
 
 static SEARCH_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[^\s:]+:\d+:").unwrap());
 static LOG_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\b(ERROR|WARN|WARNING|INFO|DEBUG|TRACE|FATAL)\b").unwrap());
+
+/// True for a grep-style `path:line:` hit.
+pub(crate) fn is_search_hit(line: &str) -> bool {
+    SEARCH_RE.is_match(line)
+}
 
 pub fn detect_content_type(content: &str, cfg: &CompressConfig) -> ContentType {
     let trimmed = content.trim();
@@ -24,13 +30,9 @@ pub fn detect_content_type(content: &str, cfg: &CompressConfig) -> ContentType {
         return ContentType::Json;
     }
 
-    // Git diff: structural markers.
-    if content.contains("diff --git")
-        || content
-            .lines()
-            .any(|l| l.starts_with("@@ ") || l.starts_with("@@-"))
-        || (content.contains("\n--- ") && content.contains("\n+++ "))
-    {
+    // Git diff: a hunk that parses, not text that mentions one.
+    let all: Vec<&str> = content.lines().collect();
+    if hunk::classify(&all).contains(&Kind::Change) {
         return ContentType::GitDiff;
     }
 
@@ -40,7 +42,7 @@ pub fn detect_content_type(content: &str, cfg: &CompressConfig) -> ContentType {
     }
     let n = lines.len() as f32;
 
-    let search_hits = lines.iter().filter(|l| SEARCH_RE.is_match(l)).count() as f32;
+    let search_hits = lines.iter().filter(|l| is_search_hit(l)).count() as f32;
     if search_hits / n >= cfg.detect.search_min_ratio {
         return ContentType::SearchResults;
     }

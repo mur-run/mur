@@ -423,7 +423,8 @@ pub struct SandboxRecord {
     /// applies: no `processes.pty`, a user `fs_deny` on the PTY devices (see
     /// [`DroppedGrant::PTY_VERB`]), a platform that allocates PTYs in the
     /// sandbox directly, or a lock written before this field existed.
-    /// `Some(false)` = the grant is on but the broker failed to start.
+    /// `Some(false)` = the grant is on but the broker failed to start, or has
+    /// exited since.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pty_broker: Option<bool>,
 }

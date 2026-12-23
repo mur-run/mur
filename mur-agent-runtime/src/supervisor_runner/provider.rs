@@ -152,7 +152,7 @@ pub async fn build_provider_runner(
             )
             .with_secrets(secrets.clone())
             .with_jobs(bash_jobs.clone())
-            .with_ssh(ssh)
+            .with_ssh(ssh.clone())
             .with_ssh_request(ssh_route)
             // The seal confines bash children too; they are told so (#2516).
             .with_sealed(sandbox_enforcing)
@@ -523,6 +523,7 @@ pub async fn build_provider_runner(
         p.push_str(&crate::tools::ssh_request::prompt_section(
             &ssh_facts,
             proxy.as_ref(),
+            ssh.as_ref().and_then(|s| s.client.as_ref()),
         ));
         Some(p)
     } else {

@@ -57,6 +57,21 @@ fn handshake_after_noise_returns_the_child() {
 }
 
 #[test]
+fn a_broker_that_exits_is_reaped_and_its_status_reported() {
+    let (broker_end, _client) = mur_pty::socket::message_pair().unwrap();
+    let child = spawn(sh(&format!("echo {READY}; exit 7")), broker_end).unwrap();
+    let pid = libc::pid_t::try_from(child.id()).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let thread = reap(child, move |status| tx.send(status).unwrap()).unwrap();
+    let status = rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    assert_eq!(status.code(), Some(7));
+    thread.join().unwrap();
+    // SAFETY: waitpid on a pid that was our child; ECHILD = already reaped.
+    let ret = unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) };
+    assert_eq!(ret, -1, "the broker was left unreaped");
+}
+
+#[test]
 fn helper_that_dies_before_its_handshake_is_an_error() {
     let (broker_end, _client) = mur_pty::socket::message_pair().unwrap();
     let err = spawn(sh("echo not-ready; exit 3"), broker_end).unwrap_err();

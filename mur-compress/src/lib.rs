@@ -7,6 +7,7 @@ pub mod ccr;
 pub mod compressors;
 pub mod config;
 pub mod detect;
+mod hunk;
 pub mod memory_block;
 pub mod memory_budget;
 pub mod memory_ux;
@@ -15,6 +16,7 @@ pub mod stats;
 pub mod store_path;
 pub mod tokenizer;
 pub mod types;
+mod verdict;
 
 pub use auto::{
     AutoCfg, AutoOutcome, auto_compress, auto_compress_value, auto_compress_value_guarded,
