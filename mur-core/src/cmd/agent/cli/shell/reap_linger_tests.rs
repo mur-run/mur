@@ -418,16 +418,20 @@ impl Leaked {
         let claim = self.0;
         assert!(signal_group(claim, libc::SIGKILL));
         let reaped = owned::reap_and_release(claim, || wait_blocking(claim.pid()), is_echild);
+        // Reaped or gone: the number is free, so disarm the backstop before
+        // any assertion can fail and run it on whoever holds the number next.
+        if reaped.as_ref().map_or_else(is_echild, |_| true) {
+            std::mem::forget(self);
+        }
         assert!(reaped.expect("reap").is_some());
         assert!(!owned::owns(claim));
-        // Reaped: the number is free, so the backstop must not run.
-        std::mem::forget(self);
     }
 }
 
 impl Drop for Leaked {
     /// The test failed, so the claim may be gone: go by the kernel's answer,
-    /// and never panic while unwinding.
+    /// and never panic while unwinding. Best effort: the query and the kill
+    /// are separate calls, so a reap landing between them is not caught.
     fn drop(&mut self) {
         let pid = self.0.pid();
         if has_exited(pid).is_ok() {

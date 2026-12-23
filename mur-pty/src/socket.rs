@@ -117,16 +117,22 @@ pub fn set_recv_timeout(fd: BorrowedFd<'_>, timeout: Duration) -> io::Result<()>
     Ok(())
 }
 
-/// True when every peer of `fd` has closed: nothing left to read and hung up.
+/// True when no peer of `fd` can send any more: all closed, or one of them
+/// shut the socket down for writing, which applies to every holder.
 ///
 /// A zero-length message and EOF both read as 0 bytes; this tells them apart.
+/// A write shutdown raises only `POLLRDHUP`, never `POLLHUP`.
 pub(crate) fn peer_gone(fd: BorrowedFd<'_>) -> bool {
+    #[cfg(target_os = "linux")]
+    const READ_HANGUP: libc::c_short = libc::POLLRDHUP;
+    #[cfg(not(target_os = "linux"))]
+    const READ_HANGUP: libc::c_short = 0;
     let mut p = libc::pollfd {
         fd: fd.as_raw_fd(),
-        events: libc::POLLIN,
+        events: libc::POLLIN | READ_HANGUP,
         revents: 0,
     };
     // SAFETY: one valid pollfd, zero timeout.
     let n = unsafe { libc::poll(&mut p, 1, 0) };
-    n > 0 && p.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
+    n > 0 && p.revents & (READ_HANGUP | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
 }

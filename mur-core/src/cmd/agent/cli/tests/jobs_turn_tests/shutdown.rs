@@ -14,6 +14,11 @@ async fn shutdown_terms_then_kills_and_removes_the_spool_dir() {
     assert!(jobs_cmd::spool_dir(&app).exists());
     let t0 = std::time::Instant::now();
     jobs_cmd::shutdown(&mut app).await;
+    // Otherwise the job ended by itself and KILL was never needed.
+    assert!(
+        t0.elapsed() >= shell::KILL_GRACE,
+        "job ended before the grace ran out"
+    );
     let deadline = t0 + shell::KILL_GRACE + std::time::Duration::from_secs(1);
     while std::time::Instant::now() < deadline && shell::pid_alive(pid) {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
