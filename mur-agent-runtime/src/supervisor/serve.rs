@@ -502,7 +502,7 @@ pub(super) async fn serve(boot: boot::Boot) -> anyhow::Result<()> {
 }
 
 /// When the PTY broker exits under a running agent, say so in `running.lock`,
-/// where `mur agent doctor` reads it.
+/// where `mur agent runtime-doctor` reads it.
 #[cfg(unix)]
 fn record_pty_broker_exit(lock_path: std::path::PathBuf) {
     crate::sandbox::pty_broker::watch(move |status| {

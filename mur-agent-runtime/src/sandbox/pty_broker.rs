@@ -25,7 +25,7 @@
 //!
 //! Start failure never blocks the agent and never falls back to a path grant:
 //! PTYs are simply unavailable, and the lock file records it for
-//! `mur agent doctor`.
+//! `mur agent runtime-doctor`.
 
 use std::io::{self, Read};
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};

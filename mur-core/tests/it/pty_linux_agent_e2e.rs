@@ -410,7 +410,7 @@ async fn sealed_agent_gets_broker_ptys_and_d3_still_refuses() {
 }
 
 /// A broker that dies while its agent runs is reaped and reported: no zombie,
-/// `mur agent doctor` says so, and the lock keeps its mtime, which readers
+/// `mur agent runtime-doctor` says so, and the lock keeps its mtime, which readers
 /// take as the time the sandbox sealed.
 #[tokio::test]
 async fn a_broker_that_dies_under_a_running_agent_is_reaped_and_reported() {
@@ -463,14 +463,14 @@ async fn a_broker_that_dies_under_a_running_agent_is_reaped_and_reported() {
     assert!(out.contains("still-42"), "agent stopped working: {out}");
 }
 
-/// `mur agent doctor` over the MUR home `root`, both streams.
+/// `mur agent runtime-doctor` over the MUR home `root`, both streams.
 fn doctor(mur: &Path, root: &Path) -> String {
     let out = std::process::Command::new(mur)
         .env("MUR_HOME", root)
-        .args(["agent", "doctor"])
+        .args(["agent", "runtime-doctor"])
         .stdin(Stdio::null())
         .output()
-        .expect("spawn mur agent doctor");
+        .expect("spawn mur agent runtime-doctor");
     format!(
         "{}{}",
         String::from_utf8_lossy(&out.stdout),
