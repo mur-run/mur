@@ -169,8 +169,10 @@ pub fn discover_models_for(
     // runtime handle). Run it on a dedicated OS thread that has no ambient
     // runtime so the caller's context never matters.
     let body = std::thread::spawn(move || -> Result<String> {
+        // No redirects: reqwest forwards `x-api-key` to another host (#3096).
         let client = reqwest::blocking::Client::builder()
             .timeout(Duration::from_secs(timeout_secs))
+            .redirect(reqwest::redirect::Policy::none())
             .build()?;
         let mut rb = client.get(url);
         for (name, value) in headers {
@@ -480,6 +482,26 @@ mod tests {
             .to_string();
         assert!(err.contains("401"), "status must reach the caller: {err}");
         assert!(err.contains("bad key"), "body must reach the caller: {err}");
+    }
+
+    /// reqwest forwards `x-api-key` across hosts, so discovery must not
+    /// follow a redirect (#3096).
+    #[test]
+    fn a_redirect_does_not_send_the_key_to_another_host() {
+        let home = tempfile::TempDir::new().unwrap();
+        seed_catalog(home.path(), r#"{ "anthropic": { "models": {} } }"#);
+        let dest = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        dest.set_nonblocking(true).unwrap();
+        let status = format!(
+            "302 Found\r\nLocation: http://{}/v1/models",
+            dest.local_addr().unwrap()
+        );
+        let base = one_shot_server(status.leak(), "");
+        let err = discover_models_for(ANTHROPIC_PROVIDER, home.path(), &base, Some("k"), 1)
+            .expect_err("a redirect is not a model list")
+            .to_string();
+        assert!(dest.accept().is_err(), "the second host was contacted");
+        assert!(err.contains("302"), "status must reach the caller: {err}");
     }
 
     #[test]

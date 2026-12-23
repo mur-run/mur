@@ -206,14 +206,9 @@ async fn probe_and_print_anthropic(b: &BackendConfig) {
     // Reachability + model-existence probe (non-fatal; doctor never exits
     // non-zero on a failed probe here — only preflight gates on `ok`).
     let endpoint = resolved_endpoint(b);
-    let url = format!("{}/v1/models/{}", endpoint.trim_end_matches('/'), b.model);
     let probe = tokio::time::timeout(
         CLOUD_PROBE_TIMEOUT,
-        reqwest::Client::new()
-            .get(&url)
-            .header("x-api-key", &key)
-            .header("anthropic-version", "2023-06-01")
-            .send(),
+        get_anthropic_model(&endpoint, &b.model, &key),
     )
     .await;
     match probe {
@@ -238,6 +233,24 @@ async fn probe_and_print_anthropic(b: &BackendConfig) {
             );
         }
     }
+}
+
+/// GETs Anthropic's metadata for `model`.
+async fn get_anthropic_model(
+    endpoint: &str,
+    model: &str,
+    key: &str,
+) -> reqwest::Result<reqwest::Response> {
+    let url = format!("{}/v1/models/{model}", endpoint.trim_end_matches('/'));
+    // No redirects: reqwest forwards `x-api-key` to another host (#3096).
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?
+        .get(&url)
+        .header("x-api-key", key)
+        .header("anthropic-version", "2023-06-01")
+        .send()
+        .await
 }
 
 /// Key-resolution check only — deliberately no live network call. Gemini's
@@ -456,6 +469,28 @@ mod tests {
         let cloud = cloud_backends(&backends);
         assert!(cloud.iter().any(|b| b.provider == "openai"));
         assert!(cloud.iter().any(|b| b.provider == "openrouter"));
+    }
+
+    /// reqwest forwards `x-api-key` across hosts, so the probe must not
+    /// follow a redirect (#3096).
+    #[tokio::test]
+    async fn anthropic_probe_does_not_send_the_key_to_a_redirect_target() {
+        let dest = MockServer::start().await;
+        let origin = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models/claude-a"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("location", format!("{}/elsewhere", dest.uri())),
+            )
+            .mount(&origin)
+            .await;
+        let resp = get_anthropic_model(&origin.uri(), "claude-a", "test-key")
+            .await
+            .unwrap();
+        let leaked = dest.received_requests().await.unwrap();
+        assert!(leaked.is_empty(), "the second host saw {leaked:?}");
+        assert_eq!(resp.status(), 302, "the redirect must be reported");
     }
 
     #[tokio::test]
