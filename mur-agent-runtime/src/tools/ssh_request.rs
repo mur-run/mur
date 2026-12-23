@@ -120,8 +120,10 @@ port, login user and a one-line reason, then stop and tell the user you asked. M
 request to the user, who approves it there; you are then restarted with access and handed the \
 request back.";
 
-/// Said instead of [`ROUTE`] when `ssh_request` is denied.
-const NO_ROUTE: &str = "You cannot request other hosts. If one is needed, tell the user it is not allowed for this agent.";
+/// Said instead of [`ROUTE`] when `ssh_request` is denied. Only the agent's own
+/// way to ask is closed; the user can still grant a host.
+const NO_ROUTE: &str = "You cannot request access to other hosts yourself. If one is needed, \
+tell the user which host and why; only they can grant it.";
 
 /// Holds with or without the route, so it always follows one of the two.
 const GUARD: &str = "Do not ask the user to run commands (`mur agent ssh ...`, `ssh-keygen`, \
@@ -145,7 +147,7 @@ fn client_line(client: &SshClientEnv) -> String {
 /// `ssh_request` is registered; `client` is set only when children really get
 /// the pinned ssh settings. Denying the tool closes the way to new hosts, not
 /// the hosts already granted, so those are still explained while `ssh` works.
-/// `None` when there is neither a route nor a usable ssh to describe.
+/// `None` when there is neither a route nor a usable ssh with a host to reach.
 pub fn prompt_section(
     facts: &SshFacts,
     route: bool,
@@ -153,10 +155,10 @@ pub fn prompt_section(
     client: Option<&SshClientEnv>,
 ) -> Option<String> {
     let client = client.filter(|_| facts.spawnable);
-    if !route && client.is_none() {
+    let hosts = facts.allowed_hosts();
+    if !route && (client.is_none() || hosts.is_empty()) {
         return None;
     }
-    let hosts = facts.allowed_hosts();
     let mut s = String::from("\n\n## SSH\n");
     if hosts.is_empty() {
         s.push_str("Allowed hosts: none.\n");

@@ -210,21 +210,28 @@ fn prompt_section_without_the_route_still_explains_granted_hosts() {
     assert!(s.contains("Host keys are pinned"), "{s}");
     assert!(s.contains(PINNED_SSH_FALLBACK), "{s}");
     assert!(!s.contains("ssh_request"), "{s}");
-    assert!(s.contains("tell the user it is not allowed"), "{s}");
+    assert!(s.contains("only they can grant it"), "{s}");
+    assert!(
+        !s.contains("not allowed"),
+        "the user can still grant it: {s}"
+    );
     assert!(s.contains("Do not ask the user to run commands"), "{s}");
     assert!(s.contains("do not try to read or change SSH keys"), "{s}");
     assert_no_fingerprint(&s);
 }
 
-/// With neither the route nor a usable ssh there is nothing to say.
+/// Without the route, there is nothing to say unless a usable ssh has a host
+/// to reach.
 #[test]
-fn prompt_section_is_absent_without_the_route_or_a_usable_ssh() {
+fn prompt_section_is_absent_without_the_route_or_a_reachable_host() {
     let client = SshClientEnv::for_test("/h/agents/a");
     let ssh = granted_ssh("h.example");
     let no_exec = SshFacts::new(&ssh, &processes(SpawnMode::None));
     assert_eq!(prompt_section(&no_exec, false, None, Some(&client)), None);
     let no_client = SshFacts::new(&ssh, &processes(SpawnMode::Any));
     assert_eq!(prompt_section(&no_client, false, None, None), None);
+    let no_hosts = SshFacts::new(&SshEntitlement::default(), &processes(SpawnMode::Any));
+    assert_eq!(prompt_section(&no_hosts, false, None, Some(&client)), None);
 }
 
 #[test]
@@ -243,6 +250,25 @@ fn hints_fire_only_for_ssh() {
             .contains("ssh_request")
     );
     assert!(proxy_refused_hint("Permission denied (publickey).").is_none());
+}
+
+/// The hints are read at the moment ssh fails, which is when an agent is most
+/// tempted to hand the user a command or to touch the keys itself.
+#[test]
+fn both_hints_carry_the_guardrail() {
+    for hint in [
+        spawn_denied_hint("ssh").unwrap(),
+        proxy_refused_hint("agent refused operation").unwrap(),
+    ] {
+        assert!(
+            hint.contains("Do not ask the user to run commands"),
+            "{hint}"
+        );
+        assert!(
+            hint.contains("do not try to read or change SSH keys"),
+            "{hint}"
+        );
+    }
 }
 
 /// Neither fixture fingerprint reaches the agent (plan: S:Goal 5).
