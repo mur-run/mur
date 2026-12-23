@@ -147,7 +147,7 @@ async fn bad_input_is_refused(home: &std::path::Path, ssh: SshEntitlement) {
 #[test]
 fn prompt_section_names_the_route_and_never_a_cli_command_to_run() {
     let none = SshFacts::new(&SshEntitlement::default(), &processes(SpawnMode::None));
-    let s = prompt_section(&none, None, None);
+    let s = prompt_section(&none, true, None, None).unwrap();
     assert!(s.contains("Allowed hosts: none."));
     assert!(s.contains("can be exec'd: no"));
     assert!(s.contains("call `ssh_request`"));
@@ -158,7 +158,7 @@ fn prompt_section_names_the_route_and_never_a_cli_command_to_run() {
     );
 
     let some = SshFacts::new(&granted_ssh("[h.example]:2222"), &processes(SpawnMode::Any));
-    let s = prompt_section(&some, None, None);
+    let s = prompt_section(&some, true, None, None).unwrap();
     assert!(s.contains("- [h.example]:2222 (key deploy)"), "{s}");
     assert_no_fingerprint(&s);
     assert!(s.contains("ssh-agent proxy: not recorded"));
@@ -172,15 +172,55 @@ fn prompt_section_names_the_route_and_never_a_cli_command_to_run() {
 fn prompt_section_says_how_to_use_the_pinned_known_hosts() {
     let facts = SshFacts::new(&granted_ssh("h.example"), &processes(SpawnMode::Any));
     let client = SshClientEnv::for_test("/h/agents/a");
-    let s = prompt_section(&facts, None, Some(&client));
+    let s = prompt_section(&facts, true, None, Some(&client)).unwrap();
     let kh = mur_common::agent::known_hosts_path(std::path::Path::new("/h/agents/a"));
     assert!(s.contains(&kh.display().to_string()), "{s}");
     assert!(s.contains("not in `~/.ssh/known_hosts`"), "{s}");
     assert!(s.contains(PINNED_SSH_FALLBACK), "{s}");
     assert!(s.contains("Never turn off host key checking"), "{s}");
 
-    let s = prompt_section(&facts, None, None);
+    let s = prompt_section(&facts, true, None, None).unwrap();
     assert!(!s.contains("GIT_SSH_COMMAND"), "{s}");
+}
+
+/// "Plain `ssh` uses that file" is false for an agent that cannot exec `ssh`,
+/// and would contradict the "can be exec'd: no" line above it.
+#[test]
+fn prompt_section_does_not_explain_ssh_to_an_agent_that_cannot_exec_it() {
+    let client = SshClientEnv::for_test("/h/agents/a");
+    for mode in [SpawnMode::None, SpawnMode::Allowlist, SpawnMode::Strict] {
+        let facts = SshFacts::new(&granted_ssh("h.example"), &processes(mode));
+        let s = prompt_section(&facts, true, None, Some(&client)).unwrap();
+        assert!(s.contains("can be exec'd: no"), "{s}");
+        assert!(!s.contains("Host keys are pinned"), "{s}");
+        assert!(!s.contains("GIT_SSH_COMMAND"), "{s}");
+        assert!(s.contains("call `ssh_request`"), "{s}");
+    }
+}
+
+/// Denying `ssh_request` closes the route to new hosts, not the hosts already
+/// granted: the agent still needs them and their pinned host keys, and must
+/// not be sent to a tool it does not have.
+#[test]
+fn prompt_section_without_the_route_still_explains_granted_hosts() {
+    let client = SshClientEnv::for_test("/h/agents/a");
+    let facts = SshFacts::new(&granted_ssh("h.example"), &processes(SpawnMode::Any));
+    let s = prompt_section(&facts, false, None, Some(&client)).expect("granted hosts are usable");
+    assert!(s.contains("- h.example (key deploy)"), "{s}");
+    assert!(s.contains("Host keys are pinned"), "{s}");
+    assert!(s.contains(PINNED_SSH_FALLBACK), "{s}");
+    assert!(!s.contains("ssh_request"), "{s}");
+}
+
+/// With neither the route nor a usable ssh there is nothing to say.
+#[test]
+fn prompt_section_is_absent_without_the_route_or_a_usable_ssh() {
+    let client = SshClientEnv::for_test("/h/agents/a");
+    let ssh = granted_ssh("h.example");
+    let no_exec = SshFacts::new(&ssh, &processes(SpawnMode::None));
+    assert_eq!(prompt_section(&no_exec, false, None, Some(&client)), None);
+    let no_client = SshFacts::new(&ssh, &processes(SpawnMode::Any));
+    assert_eq!(prompt_section(&no_client, false, None, None), None);
 }
 
 #[test]
@@ -219,7 +259,7 @@ fn an_unlabeled_key_and_an_unnamed_host_are_never_shown_by_fingerprint() {
         known_hosts: vec![],
     });
     let facts = SshFacts::new(&ssh, &processes(SpawnMode::Any));
-    let s = prompt_section(&facts, None, None);
+    let s = prompt_section(&facts, true, None, None).unwrap();
     assert!(s.contains("- h.example (key (unlabeled))"), "{s}");
     assert!(
         s.contains("1 more host rule(s) recorded without a host name"),

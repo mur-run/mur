@@ -711,6 +711,9 @@ Known limitations (v1):
   (via `GIT_SSH_COMMAND`) get the pinned `known_hosts`. An `ssh` run from zsh,
   an absolute-path `ssh`, or a tool with its own SSH client fails host key
   checking unless it disables it; the proxy's bind check still decides.
+- The prompt's `## SSH` section explains the pinned `known_hosts` only to an
+  agent that can exec `ssh`. Denying `ssh_request` removes the route to new
+  hosts from it, not the granted hosts.
 - A rotated server host key breaks connections until you run
   `mur agent ssh allow --host` again.
 

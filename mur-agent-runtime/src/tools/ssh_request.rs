@@ -135,13 +135,21 @@ fn client_line(client: &SshClientEnv) -> String {
     )
 }
 
-/// The SSH section of the system prompt, built once at boot. `client` is set
-/// only when children really get the pinned ssh settings.
+/// The SSH section of the system prompt, built once at boot. `route` is whether
+/// `ssh_request` is registered; `client` is set only when children really get
+/// the pinned ssh settings. Denying the tool closes the way to new hosts, not
+/// the hosts already granted, so those are still explained while `ssh` works.
+/// `None` when there is neither a route nor a usable ssh to describe.
 pub fn prompt_section(
     facts: &SshFacts,
+    route: bool,
     proxy: Option<&SshProxyStatus>,
     client: Option<&SshClientEnv>,
-) -> String {
+) -> Option<String> {
+    let client = client.filter(|_| facts.spawnable);
+    if !route && client.is_none() {
+        return None;
+    }
     let hosts = facts.allowed_hosts();
     let mut s = String::from("\n\n## SSH\n");
     if hosts.is_empty() {
@@ -157,8 +165,10 @@ pub fn prompt_section(
     if let Some(c) = client {
         s.push_str(&format!("{}\n", client_line(c)));
     }
-    s.push_str(ROUTE);
-    s
+    if route {
+        s.push_str(ROUTE);
+    }
+    Some(s)
 }
 
 /// The hint for a denied exec of `ssh`. `None` for any other binary.
