@@ -115,3 +115,86 @@ fn a_failed_answer_is_never_reported_as_landed() {
         );
     }
 }
+
+fn app_in_channel(id: &str) -> App {
+    let mut app = App::test_fixture_unpersisted();
+    app.channel = Some(crate::cmd::agent::cli::persist::ChannelMeta {
+        id: id.into(),
+        ordinal: 1,
+        handle: id.into(),
+    });
+    app
+}
+
+#[test]
+fn a_busy_conversation_names_only_its_own_waiting_calls() {
+    let mut app = app_in_channel("c1");
+    let p = parked(vec![
+        call("aaa-1", Some("c1"), "bash: ls"),
+        call("bbb-2", Some("c2"), "bash: rm"),
+        call("ccc-3", None, "ssh: host"),
+    ]);
+    on_busy_parked(&mut app, &p, "c1");
+    let text = &app.messages.last().expect("a notice").text;
+    assert!(text.contains("waiting for your approval"), "{text}");
+    assert!(text.contains("/approve aaa-1"), "{text}");
+    assert!(text.contains("/deny aaa-1"), "{text}");
+    assert!(!text.contains("bbb-2") && !text.contains("ccc-3"), "{text}");
+}
+
+#[test]
+fn a_busy_conversation_with_nothing_waiting_claims_nothing() {
+    let mut app = app_in_channel("c1");
+    let before = app.messages.len();
+    on_busy_parked(&mut app, &Parked::default(), "c1");
+    let elsewhere = parked(vec![call("bbb-2", Some("c2"), "bash: rm")]);
+    on_busy_parked(&mut app, &elsewhere, "c1");
+    // Switched away before the answer came back.
+    on_busy_parked(&mut app, &elsewhere, "c2");
+    assert_eq!(app.messages.len(), before);
+}
+
+/// Both ways a refusal reaches murmur (a failed task, a dial error) look the
+/// approvals up, and only for busy.
+#[tokio::test]
+async fn only_a_busy_refusal_looks_up_what_is_waiting() {
+    use crate::cmd::agent::cli::stream_handler::handle_stream;
+    let send = |refusal: &str, as_task: bool| {
+        let mut app = app_in_channel("c1");
+        // An empty home: no agent runs there, so the lookup finds nothing.
+        let home = tempfile::tempdir().unwrap();
+        app.home = home.path().to_path_buf();
+        app.current_task_id = Some("t1".into());
+        app.streaming = true;
+        let (tx, rx) = mpsc::channel(4);
+        let msg = if as_task {
+            StreamMsg::Done {
+                task_id: "t1".into(),
+                task: Box::new(serde_json::json!({
+                    "id": "t1",
+                    "state": "failed",
+                    "error": {"code": "X", "message": refusal},
+                })),
+            }
+        } else {
+            StreamMsg::Err {
+                task_id: "t1".into(),
+                error: format!(
+                    r#"agent 'a' returned error: {{"code":-32026,"message":"{refusal}"}}"#
+                ),
+            }
+        };
+        handle_stream(&mut app, msg, &tx);
+        drop(tx);
+        (home, rx)
+    };
+    for as_task in [true, false] {
+        let (_home, mut rx) = send("conversation busy: c1", as_task);
+        assert!(
+            matches!(rx.recv().await, Some(StreamMsg::BusyParked { channel_id, .. }) if channel_id == "c1"),
+            "as_task={as_task}"
+        );
+        let (_home, mut rx) = send("conversation repairing: c1", as_task);
+        assert!(rx.recv().await.is_none(), "as_task={as_task}");
+    }
+}

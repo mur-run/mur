@@ -137,6 +137,10 @@ refusal instead of retrying it. Checks run in this order; the first failure wins
 | -32025 | `conversation damaged:` | `data.reason` is one of `manifest`, `unparseable`, `signature`, `chain`, `anchor`, `log-regressed`, `watermark` |
 | -32026 | `conversation busy:` | more than `mention.conversation_max_waiting` turns (default 4, `~/.mur/config.yaml`) already wait |
 
+When a conversation is busy because one of its turns is parked waiting for your
+approval, murmur also lists each waiting call with the `/approve <id>` and
+`/deny <id>` that answer it. Answer it, then send your message again.
+
 A damaged conversation is fixed with `mur channel repair <channel>`. The full
 reference is in [docs/cookbook/at-mention-conversations.md](../../docs/cookbook/at-mention-conversations.md).
 

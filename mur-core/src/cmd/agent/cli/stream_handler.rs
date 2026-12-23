@@ -146,6 +146,7 @@ fn dispatch_stream(app: &mut App, msg: StreamMsg, tx: &mpsc::Sender<StreamMsg>) 
                     // B3 refuses a channel turn as a failed task; nothing was
                     // remembered, so there is nothing to thread onto.
                     app.fail_turn_denied(&cause);
+                    super::bg_approve::explain_busy(app, &cause, tx);
                 }
                 Err(cause) => {
                     // #2071: the runtime remembered this failed turn, so the
@@ -166,6 +167,7 @@ fn dispatch_stream(app: &mut App, msg: StreamMsg, tx: &mpsc::Sender<StreamMsg>) 
             // denied, never replayed (the replay would be refused again).
             if recover::is_conversation_refusal(&error) {
                 app.fail_turn_denied(&error);
+                super::bg_approve::explain_busy(app, &error, tx);
                 return;
             }
             // A dial that died before the runtime produced anything for this
@@ -362,6 +364,9 @@ fn dispatch_stream(app: &mut App, msg: StreamMsg, tx: &mpsc::Sender<StreamMsg>) 
         StreamMsg::BrowserCard(m) => super::browser_card::on_msg(app, m, tx),
         StreamMsg::BgResult { task_id, result } => {
             super::bg_turn::on_bg_result(app, &task_id, result);
+        }
+        StreamMsg::BusyParked { channel_id, parked } => {
+            super::bg_approve::on_busy_parked(app, &parked, &channel_id);
         }
     }
 }

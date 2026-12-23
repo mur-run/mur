@@ -13,10 +13,12 @@
 
 use std::path::PathBuf;
 
+use tokio::sync::mpsc;
+
 use super::app::App;
 use super::bg_turn::{Parked, ParkedCall, WAITING_MARKER, fetch_parked};
-use super::recover::{HitlFailure, classify_hitl_failure};
-use super::stream::hitl_respond_params;
+use super::recover::{HitlFailure, classify_hitl_failure, is_conversation_busy};
+use super::stream::{StreamMsg, hitl_respond_params};
 use crate::a2a_dial::{DialMode, dial_method};
 use crate::cmd::agent::hitl_pending::unique_prefix_len;
 
@@ -103,6 +105,40 @@ pub(super) fn answer_lines<'a>(
             )
         })
         .collect()
+}
+
+/// A turn was refused as busy: ask, off the UI thread, whether the
+/// conversation is held up by an approval. The runtime's refusal does not say,
+/// on purpose: any caller can read it, while `hitl/pending` is the owner's.
+pub(super) fn explain_busy(app: &App, refusal: &str, tx: &mpsc::Sender<StreamMsg>) {
+    if !is_conversation_busy(refusal) {
+        return;
+    }
+    let Some(channel_id) = app.channel.as_ref().map(|c| c.id.clone()) else {
+        return;
+    };
+    let (home, agent, tx) = (app.home.clone(), app.agent.clone(), tx.clone());
+    // Detached, like `spawn_stream`: a slow dial must not hold up quitting.
+    std::thread::spawn(move || {
+        let parked = fetch_parked(&home, &agent);
+        let _ = tx.blocking_send(StreamMsg::BusyParked { channel_id, parked });
+    });
+}
+
+/// Name the approvals holding up `channel_id`, if it is still in front.
+/// Nothing parked there says nothing: the refusal is already on screen.
+pub(super) fn on_busy_parked(app: &mut App, parked: &Parked, channel_id: &str) {
+    if app.channel.as_ref().is_none_or(|c| c.id != channel_id) {
+        return;
+    }
+    let lines = answer_lines(parked.in_channel(channel_id), short_ids(parked));
+    if lines.is_empty() {
+        return;
+    }
+    app.push_system(format!(
+        "this conversation is waiting for your approval — answer it, then send again:\n{}",
+        lines.join("\n")
+    ));
 }
 
 /// `/approve [id]` (`allow`) or `/deny [id]`.

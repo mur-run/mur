@@ -92,6 +92,9 @@ pub fn should_retry_send(turn_produced_output: bool, already_retried: bool) -> b
     !turn_produced_output && !already_retried
 }
 
+/// The refusal for a conversation whose queue is full.
+const CONVERSATION_BUSY: &str = "conversation busy:";
+
 /// The message prefixes of the runtime's channel-conversation refusals
 /// (`HandlerError` Display in `mur-agent-runtime`, at-mention §7). A refused
 /// channel turn is final: replaying the dial would hit the same refusal.
@@ -102,7 +105,7 @@ const CONVERSATION_REFUSALS: &[&str] = &[
     "channel too new:",
     "channel is not a conversation:",
     "conversation repairing:",
-    "conversation busy:",
+    CONVERSATION_BUSY,
 ];
 
 /// True when `err` (a dial error display string or a task error message) is
@@ -111,6 +114,12 @@ const CONVERSATION_REFUSALS: &[&str] = &[
 pub fn is_conversation_refusal(err: &str) -> bool {
     let msg = jsonrpc_error_message(err).unwrap_or_else(|| err.to_string());
     CONVERSATION_REFUSALS.iter().any(|p| msg.starts_with(p))
+}
+
+/// True when `err` is the refusal for a conversation whose queue is full.
+pub fn is_conversation_busy(err: &str) -> bool {
+    let msg = jsonrpc_error_message(err).unwrap_or_else(|| err.to_string());
+    msg.starts_with(CONVERSATION_BUSY)
 }
 
 #[cfg(test)]
