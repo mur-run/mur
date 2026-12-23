@@ -661,3 +661,25 @@ async fn live_anthropic_haiku_responds() {
     assert!(r.usage.output_tokens > 0);
     assert_eq!(r.usage.provider, "anthropic");
 }
+
+/// reqwest forwards `x-api-key` across hosts, and a 307 re-sends the body, so
+/// following a redirect would hand both to whatever host it names (#3096).
+#[tokio::test]
+async fn a_redirect_does_not_send_the_key_or_prompt_to_another_host() {
+    let dest = MockServer::start().await;
+    let origin = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(
+            ResponseTemplate::new(307)
+                .insert_header("location", format!("{}/v1/messages", dest.uri())),
+        )
+        .mount(&origin)
+        .await;
+    let b = AnthropicBackend::new(&origin.uri(), "test-key", Duration::from_secs(5));
+    let r = b.generate(req("claude-haiku-4-5", "hi")).await;
+    assert!(r.is_err(), "the redirect must surface as an error");
+    assert_eq!(origin.received_requests().await.unwrap().len(), 1);
+    let leaked = dest.received_requests().await.unwrap();
+    assert!(leaked.is_empty(), "the second host saw {leaked:?}");
+}
