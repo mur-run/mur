@@ -42,20 +42,26 @@ pub(in crate::cmd::agent) fn direct_respawn(
         .append(true)
         .open(&stderr_log)
         .map_err(|e| anyhow::anyhow!("open {} for respawn stderr: {e}", stderr_log.display()))?;
-    let child = Command::new(&target)
-        .arg("--profile")
+    let mut cmd = Command::new(&target);
+    cmd.arg("--profile")
         .arg(name)
         .env("MUR_HOME", mur_home)
         .stdin(Stdio::null())
         .stdout(stdout_file)
-        .stderr(stderr_file)
-        .spawn()
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "failed to respawn runtime for '{name}' at {}: {e}",
-                target.display()
-            )
-        })?;
+        .stderr(stderr_file);
+    // As in `cmd_start`: out of our process group, so Ctrl-C or a closed
+    // terminal here does not take the agent down (#3078).
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let child = cmd.spawn().map_err(|e| {
+        anyhow::anyhow!(
+            "failed to respawn runtime for '{name}' at {}: {e}",
+            target.display()
+        )
+    })?;
     let pid = child.id();
     reap_on_exit(child);
     Ok(pid)
