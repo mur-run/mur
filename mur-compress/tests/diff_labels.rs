@@ -307,3 +307,163 @@ fn text_around_an_embedded_diff_is_not_called_unchanged() {
     assert!(out.shortened);
     assert!(out.text.contains("+CHANGED new"), "{}", out.text);
 }
+
+/// A real diff with changes near both ends and 300 lines of context between.
+fn two_changes(f: &Fixture, args: &[&str]) -> String {
+    let body = |w: &str| {
+        format!(
+            "same first\nCHANGED early {w}\n{}CHANGED late {w}\n{}",
+            repeat("same mid", 300),
+            repeat("same end", 100)
+        )
+    };
+    f.commit("a.rs", &body("old"), "base");
+    std::fs::write(f.repo().join("a.rs"), body("new")).unwrap();
+    f.git(args)
+}
+
+const LATE: [&str; 2] = ["CHANGED late old", "CHANGED late new"];
+
+fn assert_shows(out: &Checked, wanted: &[&str]) {
+    for want in wanted {
+        assert!(out.text.contains(want), "lost {want:?} in:\n{}", out.text);
+    }
+}
+
+/// stderr printed into the middle of a hunk does not end it.
+#[test]
+fn output_inside_a_hunk_does_not_hide_later_changes() {
+    let f = Fixture::new();
+    let diff = two_changes(&f, &["diff", "-U400"]);
+    let lines: Vec<&str> = diff.lines().collect();
+    let header = lines.iter().position(|l| l.starts_with("@@ ")).unwrap();
+    // Right after the header, before the first change, after it, and far in.
+    for at in [header + 1, header + 2, header + 4, header + 100] {
+        let (a, b) = lines.split_at(at);
+        let out = f.check(&format!(
+            "{}\nTEXT warning\n{}\n",
+            a.join("\n"),
+            b.join("\n")
+        ));
+        assert_eq!(out.kind, ContentType::GitDiff, "at {at}");
+        assert!(out.shortened);
+        assert_shows(&out, &LATE);
+    }
+}
+
+/// Hand-edited patches often carry stale counts.
+#[test]
+fn a_header_that_counts_too_few_lines_does_not_hide_changes() {
+    let f = Fixture::new();
+    let diff = two_changes(&f, &["diff", "-U400"]);
+    let header = diff.lines().find(|l| l.starts_with("@@ ")).unwrap();
+    for stale in ["@@ -1,3 +1,3 @@", "@@ -1,403 +1,3 @@", "@@ -1,3 +1,403 @@"] {
+        let out = f.check(&diff.replace(header, stale));
+        assert_eq!(out.kind, ContentType::GitDiff, "{stale}");
+        assert!(out.shortened);
+        assert_shows(&out, &LATE);
+    }
+}
+
+/// `git diff | head; cargo nextest run`: the indented results fit the missing
+/// context exactly, so none of them may be called unchanged.
+#[test]
+fn test_results_after_a_cut_diff_are_not_called_unchanged() {
+    let f = Fixture::new();
+    let diff = two_changes(&f, &["diff", "-U400"]);
+    let cut: Vec<&str> = diff.lines().take(9).collect();
+    let pass = repeat("        PASS [   0.010s] TEXT", 60);
+    let fail = "        FAIL [   0.010s] TEXT broken\n";
+    let summary = "     Summary [   9.1s] 121 tests run: 120 passed, 1 failed\n";
+    let out = f.check(&format!(
+        "{}\n{pass}{fail}{pass}{summary}{pass}",
+        cut.join("\n")
+    ));
+    assert_eq!(out.kind, ContentType::GitDiff);
+    assert!(out.shortened);
+    assert_shows(&out, &[fail.trim(), summary.trim()]);
+}
+
+#[test]
+fn coloured_diff_is_a_diff() {
+    let f = Fixture::new();
+    let diff = two_changes(&f, &["diff", "--color=always", "-U400"]);
+    assert!(diff.contains("\x1b["), "{diff}");
+    let out = f.check(&diff);
+    assert_eq!(out.kind, ContentType::GitDiff);
+    assert!(out.shortened);
+    assert_shows(&out, &LATE);
+    assert_shows(&out, &["\x1b[", "unchanged lines)"]);
+}
+
+#[test]
+fn crlf_diff_keeps_every_change() {
+    let f = Fixture::new();
+    let diff = two_changes(&f, &["diff", "-U400"]).replace('\n', "\r\n");
+    let out = f.check(&diff);
+    assert_eq!(out.kind, ContentType::GitDiff);
+    assert!(out.shortened);
+    assert_shows(&out, &LATE);
+}
+
+/// A hunk that promises far more lines than follow must not overflow.
+#[test]
+fn absurd_line_counts_are_harmless() {
+    let f = Fixture::new();
+    let diff = two_changes(&f, &["diff", "-U400"]);
+    let header = diff.lines().find(|l| l.starts_with("@@ ")).unwrap();
+    let max = usize::MAX;
+    let out = f.check(&diff.replace(header, &format!("@@ -1,{max} +1,{max} @@")));
+    assert_eq!(out.kind, ContentType::GitDiff);
+    assert_shows(&out, &LATE);
+    // Too big to be a number at all: not a hunk, and not a panic.
+    f.check(&diff.replace(header, &format!("@@ -1,{max}0 +1,{max}0 @@")));
+}
+
+/// Output after a finished diff is still shortened, bullets and all.
+#[test]
+fn a_finished_diff_does_not_keep_all_later_dashes() {
+    let f = Fixture::new();
+    let diff = two_changes(&f, &["diff"]);
+    let out = f.check(&format!(
+        "{diff}TEXT total\n{}",
+        repeat("-rw-r--r-- TEXT", 300)
+    ));
+    assert_eq!(out.kind, ContentType::GitDiff);
+    assert!(out.shortened);
+}
+
+/// Results that outnumber the missing lines use up the hunk's count, so it looks
+/// complete. The surplus gives it away.
+#[test]
+fn test_results_that_fill_a_cut_hunk_are_not_called_unchanged() {
+    let f = Fixture::new();
+    let diff = two_changes(&f, &["diff", "-U30"]);
+    let cut: Vec<&str> = diff.lines().take(9).collect();
+    let fail = "        FAIL [   0.010s] TEXT broken\n";
+    let pass = repeat("        PASS [   0.010s] TEXT", 200);
+    for before in [5, 15, 30, 100] {
+        let head = repeat("        PASS [   0.010s] TEXT", before);
+        let out = f.check(&format!("{}\n{head}{fail}{pass}", cut.join("\n")));
+        assert!(out.shortened);
+        assert_shows(&out, &[fail.trim()]);
+    }
+}
+
+/// Being careful must not cost whole diffs their "unchanged" labels.
+#[test]
+fn whole_hunks_still_call_their_context_unchanged() {
+    let f = Fixture::new();
+    let diff = two_changes(&f, &["diff", "-U400"]);
+    let plain = &diff[diff.find("--- ").unwrap()..];
+    for input in [
+        diff.clone(),
+        format!("{diff}\ncommit TEXT\n"),
+        format!("{diff}{diff}"),
+        format!("{plain}{plain}"),
+    ] {
+        let hunks = input.matches("\n@@ ").count();
+        let out = f.check(&input);
+        assert_eq!(out.text.matches("unchanged lines)").count(), 2 * hunks);
+    }
+}

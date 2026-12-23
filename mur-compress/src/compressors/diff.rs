@@ -15,6 +15,7 @@ const CONTEXT_KEEP: usize = 3;
 
 /// Starts a file's section, and is all that names a binary or renamed file.
 fn is_file_header(l: &str) -> bool {
+    let l = verdict::strip_ansi(l);
     ["diff --git ", "diff --cc ", "diff --combined "]
         .iter()
         .any(|p| l.starts_with(p))

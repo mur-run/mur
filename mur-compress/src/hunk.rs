@@ -1,9 +1,14 @@
 //! Which lines of an output belong to a diff hunk.
 //!
-//! A line is only called changed or unchanged when a hunk header says how many
-//! lines the hunk has and the line fits. Everything else is text, however much
-//! it looks like a diff: source code that mentions one, a commit message, or
-//! whatever a command printed afterwards.
+//! A changed line must never be hidden, and only real context may be called
+//! unchanged. So markers are enough to call a line changed near a hunk, but
+//! context counts only in a hunk whose lines add up to what its header says.
+//! Everything else is text, however much it looks like a diff: source code that
+//! mentions one, a commit message, or whatever a command printed afterwards.
+
+use std::borrow::Cow;
+
+use crate::verdict::strip_ansi;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
@@ -41,36 +46,49 @@ impl Remaining {
         self.new == 0 && self.old.iter().all(|n| *n == 0)
     }
 
-    /// Account for `line`, or return `None` if it cannot be in this hunk.
-    fn take(&mut self, line: &str) -> Option<Kind> {
+    /// Account for `line`, or return false if the hunk has no room for it.
+    /// Expects a line that has a [`shape`].
+    fn take(&mut self, line: &str) -> bool {
         // With `diff.suppressBlankEmpty`, a blank context line has no markers.
-        let blank = vec![b' '; self.old.len()];
-        let markers = if line.is_empty() {
-            &blank[..]
-        } else {
-            line.as_bytes().get(..self.old.len())?
-        };
-        if !markers.iter().all(|m| matches!(m, b' ' | b'+' | b'-')) {
-            return None;
-        }
+        let marker = |side: usize| line.as_bytes().get(side).copied().unwrap_or(b' ');
         // A removed line is on the sides marked `-`. Any other line is in the
         // result, and on the sides not marked `+`.
-        let removed = markers.contains(&b'-');
+        let removed = (0..self.old.len()).any(|side| marker(side) == b'-');
         let on_side = if removed { b'-' } else { b' ' };
-        if !removed {
-            self.new = self.new.checked_sub(1)?;
-        }
-        for (left, marker) in self.old.iter_mut().zip(markers) {
-            if *marker == on_side {
-                *left = left.checked_sub(1)?;
+        let fits = (removed || self.new > 0)
+            && (0..self.old.len()).all(|side| marker(side) != on_side || self.old[side] > 0);
+        if fits {
+            self.new -= usize::from(!removed);
+            for (side, left) in self.old.iter_mut().enumerate() {
+                *left -= usize::from(marker(side) == on_side);
             }
         }
-        Some(if markers.iter().all(|m| *m == b' ') {
-            Kind::Context
-        } else {
-            Kind::Change
-        })
+        fits
     }
+}
+
+/// What the markers of `line` say it would be in a hunk with this many parents,
+/// or `None` if it cannot be part of one.
+fn shape(line: &str, parents: usize) -> Option<Kind> {
+    if line.is_empty() {
+        return Some(Kind::Context);
+    }
+    let markers = line.as_bytes().get(..parents)?;
+    if !markers.iter().all(|m| matches!(m, b' ' | b'+' | b'-')) {
+        return None;
+    }
+    Some(if markers.iter().all(|m| *m == b' ') {
+        Kind::Context
+    } else {
+        Kind::Change
+    })
+}
+
+/// True where the next file of a plain `diff -u` starts.
+fn is_next_file(lines: &[Cow<str>]) -> bool {
+    matches!(lines, [old, new, hunk, ..] if old.starts_with("--- ")
+        && new.starts_with("+++ ")
+        && Remaining::from_header(hunk).is_some())
 }
 
 /// Length in a `start,length` range; a bare `start` means one line.
@@ -82,25 +100,49 @@ fn range_len(range: &str) -> Option<usize> {
 
 /// Classify every line. The input holds a diff iff some line is a `Change`.
 pub(crate) fn classify(lines: &[&str]) -> Vec<Kind> {
+    let lines: Vec<Cow<str>> = lines.iter().map(|l| strip_ansi(l)).collect();
     let mut kinds = vec![Kind::Text; lines.len()];
     let mut i = 0;
     while i < lines.len() {
-        let Some(mut left) = Remaining::from_header(lines[i]) else {
+        let Some(mut left) = Remaining::from_header(&lines[i]) else {
             i += 1;
             continue;
         };
+        let parents = left.old.len();
         let start = i;
         i += 1;
-        let mut broken = false;
-        while i < lines.len() {
+        // False once anything shows the lines are not just this hunk's.
+        let mut exact = true;
+        while i < lines.len() && !left.is_done() {
+            let line = &*lines[i];
+            if line.starts_with("\\ ") {
+                kinds[i] = Kind::Header;
+            } else if let Some(kind) = shape(line, parents) {
+                if !left.take(line) {
+                    break;
+                }
+                kinds[i] = kind;
+            } else if Remaining::from_header(line).is_some() {
+                break;
+            } else {
+                // Other output, such as stderr, landed inside the hunk.
+                exact = false;
+            }
+            i += 1;
+        }
+        exact &= left.is_done();
+
+        // More lines of the same shape mean that the header counts too few, or
+        // that indented output took the place of lines cut from the hunk.
+        while i < lines.len() && !is_next_file(&lines[i..]) {
             if lines[i].starts_with("\\ ") {
                 kinds[i] = Kind::Header;
-            } else if left.is_done() {
-                break;
-            } else if let Some(kind) = left.take(lines[i]) {
-                kinds[i] = kind;
+            } else if let Some(kind) = shape(&lines[i], parents) {
+                exact &= lines[i].is_empty();
+                if kind == Kind::Change {
+                    kinds[i] = kind;
+                }
             } else {
-                broken = true;
                 break;
             }
             i += 1;
@@ -111,9 +153,7 @@ pub(crate) fn classify(lines: &[&str]) -> Vec<Kind> {
             body.fill(Kind::Text);
             continue;
         }
-        // Cut short by other output: indented lines of that output may have
-        // passed for context, so nothing here is known to be unchanged.
-        if broken {
+        if !exact {
             for kind in body.iter_mut().filter(|k| **k == Kind::Context) {
                 *kind = Kind::Text;
             }

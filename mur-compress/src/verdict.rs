@@ -68,7 +68,7 @@ pub(crate) fn is_compiler_error(line: &str) -> bool {
     COMPILER_ERROR.is_match(line)
 }
 
-fn strip_ansi(line: &str) -> Cow<'_, str> {
+pub(crate) fn strip_ansi(line: &str) -> Cow<'_, str> {
     ANSI.replace_all(line, "")
 }
 
