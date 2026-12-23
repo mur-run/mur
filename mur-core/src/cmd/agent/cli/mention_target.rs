@@ -144,12 +144,7 @@ pub fn prepare_send(home: &Path, target: &str, text: &str) -> Result<PreparedSen
         Some(n) => Some(conversation_at(&svc, n, &agent)?),
         None => None,
     };
-    if !home
-        .join("agents")
-        .join(&agent)
-        .join("running.lock")
-        .exists()
-    {
+    if !super::autostart::is_running(home, &agent) {
         return Err(TargetError::TargetOffline(agent));
     }
     let channel_id = match existing {

@@ -35,10 +35,27 @@ fn plant_human(home: &std::path::Path) {
     mur_core::identity_enroll::ensure_enrolled(home).unwrap();
 }
 
-/// `prepare_send` refuses an agent with no `running.lock` before it writes;
-/// the content is never read here, only its existence.
+/// Above any pid the supported platforms hand out, so never alive.
+const DEAD_PID: u32 = i32::MAX as u32;
+
+/// `prepare_send` refuses an agent whose `running.lock` is missing or names a
+/// dead process, before it writes anything.
 fn mark_running(home: &Path, agent: &str) {
-    std::fs::write(home.join("agents").join(agent).join("running.lock"), "{}").unwrap();
+    write_lock(home, agent, std::process::id());
+}
+
+fn write_lock(home: &Path, agent: &str, pid: u32) {
+    let lock = serde_json::json!({
+        "schema": 1, "uuid": "u", "name": agent, "pid": pid, "ppid": 1,
+        "started_at": "2026-01-01T00:00:00Z", "binary_version": "x",
+        "transports": {"stdio": false, "unix_socket": null, "tcp": null, "webhook": null},
+        "card_digest": "", "capabilities": [], "proto_version": 1,
+    });
+    std::fs::write(
+        home.join("agents").join(agent).join("running.lock"),
+        lock.to_string(),
+    )
+    .unwrap();
 }
 
 fn ordinal(svc: &ChannelService, id: &str) -> u64 {
@@ -203,6 +220,21 @@ fn send_to_a_stopped_agent_writes_nothing() {
     let tmp = home_with_agents(&["a"]);
     let home = tmp.path();
     let e = prepare_send(home, "@a", "hi").unwrap_err();
+    assert!(matches!(e, TargetError::TargetOffline(_)), "{e}");
+    assert_eq!(
+        channel_dirs(home),
+        0,
+        "no orphan Human event for a dead agent"
+    );
+}
+
+/// A crashed agent leaves its lock behind; it is just as undeliverable (#3071).
+#[test]
+fn send_to_a_crashed_agent_writes_nothing() {
+    let tmp = home_with_agents(&["a"]);
+    let home = tmp.path();
+    write_lock(home, "a", DEAD_PID);
+    let e = prepare_send(home, "@a", "hi").map(|_| ()).unwrap_err();
     assert!(matches!(e, TargetError::TargetOffline(_)), "{e}");
     assert_eq!(
         channel_dirs(home),
