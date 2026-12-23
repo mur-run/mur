@@ -21,7 +21,11 @@ impl GeminiImageGenProvider {
         Self {
             api_key: api_key.into(),
             model: model.into(),
-            client: reqwest::Client::new(),
+            // The key is in the URL: a followed redirect would leak it.
+            client: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .expect("reqwest client build"),
         }
     }
 

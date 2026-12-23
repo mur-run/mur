@@ -19,8 +19,10 @@ pub struct GeminiBackend {
 
 impl GeminiBackend {
     pub fn new(endpoint: &str, api_key: &str, timeout: Duration) -> Self {
+        // A followed redirect would carry the API key with it.
         let http = reqwest::Client::builder()
             .timeout(timeout)
+            .redirect(mur_agent_runtime::sandbox::reqwest_guard::same_origin_redirect_policy())
             .build()
             .expect("reqwest client build");
         Self {
@@ -305,6 +307,27 @@ mod tests {
             r.is_ok(),
             "request should succeed when key matches the query_param matcher"
         );
+    }
+
+    /// The key is in the URL, so a followed redirect hands it over as
+    /// `Referer`, along with the body on a 307.
+    #[tokio::test]
+    async fn a_redirect_to_another_origin_is_not_followed() {
+        let dest = MockServer::start().await;
+        let origin = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(307)
+                    .insert_header("location", format!("{}/moved", dest.uri()).as_str()),
+            )
+            .mount(&origin)
+            .await;
+        let b = GeminiBackend::new(&origin.uri(), "synthetic-key", Duration::from_secs(5));
+        let err = b.generate(req("gemini-test", "hi")).await.unwrap_err();
+        assert_eq!(origin.received_requests().await.unwrap().len(), 1);
+        let seen = dest.received_requests().await.unwrap();
+        assert!(seen.is_empty(), "the second origin saw {seen:?}");
+        assert!(format!("{err:#}").contains("307"), "got: {err:#}");
     }
 
     #[tokio::test]

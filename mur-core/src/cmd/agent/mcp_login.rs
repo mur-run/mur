@@ -47,7 +47,10 @@ pub async fn cmd_mcp_login(agent: &str, name: &str) -> Result<()> {
             .ok_or_else(|| anyhow::anyhow!("'{name}' is not a remote (url) MCP server"))?
     };
 
-    let http = reqwest::Client::new();
+    // A 307 would re-send the request body to whatever host it names.
+    let http = reqwest::Client::builder()
+        .redirect(mur_agent_runtime::sandbox::reqwest_guard::same_origin_redirect_policy())
+        .build()?;
     let meta = mur_agent_runtime::oauth::discover(&http, &url)
         .await
         .context("discover authorization server")?;

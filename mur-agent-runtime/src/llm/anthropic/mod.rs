@@ -224,9 +224,7 @@ impl AnthropicClient {
             auth: AnthropicAuth::ApiKey(api_key),
             version: DEFAULT_VERSION.to_string(),
             model,
-            // The key travels as `x-api-key`, which a redirect to another host
-            // would carry along.
-            http: http.with_same_origin_redirects(),
+            http,
         }
     }
 
