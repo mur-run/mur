@@ -3,9 +3,9 @@
 //! Used by `mur push` (sends outbox contents via `push_batch`) and by
 //! `mur fetch` (calls `fetch_pending` → writes to Inbox → `ack`).
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use mur_common::Signal;
-use reqwest::Client;
+use reqwest::{Client, Response};
 use serde::{Deserialize, Serialize};
 
 /// HTTP client for the mur-server sync API. Carries a bearer token.
@@ -58,6 +58,26 @@ pub struct PendingSkillDraftsResponse {
     pub next_cursor: Option<String>,
 }
 
+/// `error_for_status` lets a 3xx through, and the client's redirect policy
+/// refuses to follow one to another origin. The server has not acted on that
+/// request, so it must not be reported as done.
+fn ensure_success(resp: Response, context: &'static str) -> Result<Response> {
+    let status = resp.status();
+    if status.is_redirection() {
+        let target = resp
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("an unnamed location");
+        bail!(
+            "{context}: {} answered {status}, redirecting to {target}, which was not followed; \
+             if the server has moved, set `server.url` to its new address",
+            resp.url()
+        );
+    }
+    resp.error_for_status().context(context)
+}
+
 impl SyncClient {
     pub fn new(base_url: impl Into<String>, token: impl Into<String>) -> Result<Self> {
         let http = Client::builder()
@@ -81,9 +101,8 @@ impl SyncClient {
             .json(&BatchRequest { signals })
             .send()
             .await
-            .with_context(|| format!("POST {url}"))?
-            .error_for_status()
-            .with_context(|| "push_batch non-2xx")?;
+            .with_context(|| format!("POST {url}"))?;
+        let resp = ensure_success(resp, "push_batch non-2xx")?;
         resp.json::<BatchResponse>()
             .await
             .context("decode BatchResponse")
@@ -104,9 +123,8 @@ impl SyncClient {
             .bearer_auth(&self.token)
             .send()
             .await
-            .with_context(|| format!("GET {url}"))?
-            .error_for_status()
-            .with_context(|| "fetch_pending non-2xx")?;
+            .with_context(|| format!("GET {url}"))?;
+        let resp = ensure_success(resp, "fetch_pending non-2xx")?;
         resp.json::<PendingResponse>()
             .await
             .context("decode PendingResponse")
@@ -117,15 +135,15 @@ impl SyncClient {
             return Ok(());
         }
         let url = format!("{}/api/v1/core/signals/ack", self.base_url);
-        self.http
+        let resp = self
+            .http
             .post(&url)
             .bearer_auth(&self.token)
             .json(&AckRequest { ids: signal_ids })
             .send()
             .await
-            .with_context(|| format!("POST {url}"))?
-            .error_for_status()
-            .with_context(|| "ack non-2xx")?;
+            .with_context(|| format!("POST {url}"))?;
+        ensure_success(resp, "ack non-2xx")?;
         Ok(())
     }
 
@@ -138,13 +156,8 @@ impl SyncClient {
             Some(c) => format!("{}/api/v1/core/skills/pending?since={}", self.base_url, c),
             None => format!("{}/api/v1/core/skills/pending", self.base_url),
         };
-        self.http
-            .get(&url)
-            .bearer_auth(&self.token)
-            .send()
-            .await?
-            .error_for_status()
-            .with_context(|| "fetch_pending_skill_drafts non-2xx")?
+        let resp = self.http.get(&url).bearer_auth(&self.token).send().await?;
+        ensure_success(resp, "fetch_pending_skill_drafts non-2xx")?
             .json()
             .await
             .map_err(anyhow::Error::from)
@@ -153,27 +166,22 @@ impl SyncClient {
     /// Acknowledge (accept) a pending skill draft by id.
     pub async fn ack_skill_draft(&self, id: &str) -> Result<()> {
         let url = format!("{}/api/v1/core/skills/{}/ack", self.base_url, id);
-        self.http
-            .post(&url)
-            .bearer_auth(&self.token)
-            .send()
-            .await?
-            .error_for_status()
-            .with_context(|| "ack_skill_draft non-2xx")?;
+        let resp = self.http.post(&url).bearer_auth(&self.token).send().await?;
+        ensure_success(resp, "ack_skill_draft non-2xx")?;
         Ok(())
     }
 
     /// Reject a pending skill draft by id.
     pub async fn reject_skill_draft(&self, id: &str, reason: &str) -> Result<()> {
         let url = format!("{}/api/v1/core/skills/{}/reject", self.base_url, id);
-        self.http
+        let resp = self
+            .http
             .post(&url)
             .bearer_auth(&self.token)
             .json(&serde_json::json!({ "reason": reason }))
             .send()
-            .await?
-            .error_for_status()
-            .with_context(|| "reject_skill_draft non-2xx")?;
+            .await?;
+        ensure_success(resp, "reject_skill_draft non-2xx")?;
         Ok(())
     }
 }
@@ -397,5 +405,80 @@ mod tests {
 
         let c = SyncClient::new(mock.uri(), "tok").unwrap();
         c.ack_skill_draft("d1").await.unwrap();
+    }
+
+    // ─── Redirects ───────────────────────────────────────────────
+
+    /// A server that answers every request with a 307 to `location`.
+    async fn redirecting_to(location: String) -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(ResponseTemplate::new(307).insert_header("location", location.as_str()))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    /// The hop is refused, so the server never recorded the call: reporting
+    /// success would lose it.
+    #[tokio::test]
+    async fn a_refused_redirect_is_an_error_for_every_call() {
+        let dest = MockServer::start().await;
+        let moved = format!("{}/moved", dest.uri());
+        let origin = redirecting_to(moved.clone()).await;
+        let c = SyncClient::new(origin.uri(), "tok").unwrap();
+
+        let outcomes = [
+            ("push_batch", c.push_batch(&[sample_signal()]).await.err()),
+            ("fetch_pending", c.fetch_pending(None).await.err()),
+            ("ack", c.ack(&["id-1".into()]).await.err()),
+            (
+                "fetch_pending_skill_drafts",
+                c.fetch_pending_skill_drafts(None).await.err(),
+            ),
+            ("ack_skill_draft", c.ack_skill_draft("d1").await.err()),
+            (
+                "reject_skill_draft",
+                c.reject_skill_draft("d1", "no").await.err(),
+            ),
+        ];
+
+        let sent = origin.received_requests().await.unwrap();
+        assert_eq!(
+            sent.len(),
+            outcomes.len(),
+            "each call must reach the origin"
+        );
+        let leaked = dest.received_requests().await.unwrap();
+        assert!(leaked.is_empty(), "the second origin saw {leaked:?}");
+        let wrong: Vec<String> = outcomes
+            .into_iter()
+            .filter_map(|(call, err)| match err.map(|e| format!("{e:#}")) {
+                None => Some(format!("{call} reported success")),
+                Some(msg) if msg.contains("307") && msg.contains(&moved) => None,
+                Some(msg) => Some(format!("{call} does not name the redirect: {msg}")),
+            })
+            .collect();
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[tokio::test]
+    async fn a_same_origin_redirect_is_followed() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/v1/core/signals/ack"))
+            .respond_with(ResponseTemplate::new(307).insert_header("location", "/moved"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/moved"))
+            .and(header("authorization", "Bearer tok"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let c = SyncClient::new(server.uri(), "tok").unwrap();
+        c.ack(&["id-1".into()]).await.unwrap();
     }
 }

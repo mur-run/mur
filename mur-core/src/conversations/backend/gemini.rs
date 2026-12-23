@@ -323,9 +323,11 @@ mod tests {
             .mount(&origin)
             .await;
         let b = GeminiBackend::new(&origin.uri(), "synthetic-key", Duration::from_secs(5));
-        let _ = b.generate(req("gemini-test", "hi")).await;
+        let err = b.generate(req("gemini-test", "hi")).await.unwrap_err();
+        assert_eq!(origin.received_requests().await.unwrap().len(), 1);
         let seen = dest.received_requests().await.unwrap();
         assert!(seen.is_empty(), "the second origin saw {seen:?}");
+        assert!(format!("{err:#}").contains("307"), "got: {err:#}");
     }
 
     #[tokio::test]

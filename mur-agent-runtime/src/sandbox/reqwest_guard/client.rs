@@ -4,24 +4,6 @@ use super::policy::{HostGuard, host_is_loopback};
 /// policy replaces reqwest's default, so its limit (also 10) is restated here.
 const MAX_REDIRECTS: usize = 10;
 
-/// An HTTP client that cannot be used unguarded.
-///
-/// Four things have to hold together for `entitlements.network.outbound` to
-/// mean anything, and #1297 happened because they were four separate things a
-/// call site had to remember:
-///
-/// 1. the [`HostGuard`] DNS resolver, which screens hostnames;
-/// 2. `.no_proxy()`, because a proxied request resolves the PROXY's host and so
-///    never has the allowlist applied to its real destination;
-/// 3. a redirect policy that re-checks every hop, because an allowed hostname
-///    answering `302 Location: http://127.0.0.1:PORT/` lands on an IP literal
-///    that the resolver never sees (confirmed by probe: the body came back);
-/// 4. [`HostGuard::check_url`] before each send, which is the only layer that
-///    sees the real destination, including IP literals.
-///
-/// This type owns all four. There is no accessor for the inner
-/// `reqwest::Client`, so a holder cannot send a request that skipped the check
-/// — the capability is indivisible rather than a convention.
 /// May a request for `from` be redirected to `to`? Only within one origin, or
 /// from `http` to `https` on the same host with default ports, which exposes
 /// nothing the first request had not already sent in the clear.
@@ -51,6 +33,24 @@ pub fn same_origin_redirect_policy() -> reqwest::redirect::Policy {
     })
 }
 
+/// An HTTP client that cannot be used unguarded.
+///
+/// Four things have to hold together for `entitlements.network.outbound` to
+/// mean anything, and #1297 happened because they were four separate things a
+/// call site had to remember:
+///
+/// 1. the [`HostGuard`] DNS resolver, which screens hostnames;
+/// 2. `.no_proxy()`, because a proxied request resolves the PROXY's host and so
+///    never has the allowlist applied to its real destination;
+/// 3. a redirect policy that re-checks every hop, because an allowed hostname
+///    answering `302 Location: http://127.0.0.1:PORT/` lands on an IP literal
+///    that the resolver never sees (confirmed by probe: the body came back);
+/// 4. [`HostGuard::check_url`] before each send, which is the only layer that
+///    sees the real destination, including IP literals.
+///
+/// This type owns all four. There is no accessor for the inner
+/// `reqwest::Client`, so a holder cannot send a request that skipped the check
+/// — the capability is indivisible rather than a convention.
 #[derive(Clone, Debug)]
 pub struct GuardedHttpClient {
     client: reqwest::Client,
@@ -733,8 +733,13 @@ mod guarded_client_tests {
         )
         .unwrap();
         let url = format!("http://first.example:{}/t", origin.port());
-        let _ = crate::oauth::refresh(&http, &url, "cid", "rt-secret").await;
+        let err = crate::oauth::refresh(&http, &url, "cid", "rt-secret")
+            .await
+            .expect_err("a refused redirect carries no tokens");
         let reached = tokio::time::timeout(std::time::Duration::from_millis(400), dest_rx).await;
         assert!(reached.is_err(), "the second host saw {reached:?}");
+        // The empty 307 body was read, so the first host did get the request.
+        let msg = format!("{err:#}");
+        assert!(msg.contains("invalid token-endpoint JSON"), "got: {msg}");
     }
 }
