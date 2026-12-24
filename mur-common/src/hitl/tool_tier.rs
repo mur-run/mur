@@ -303,7 +303,7 @@ fn classify_bash_trigger(cmd: &str) -> (RiskTier, Option<String>) {
     // as the values it is bound to (#2942); see `var_heads`.
     let scanned = dest::unproven_text(cmd)
         .unwrap_or_else(|| var_heads::with_values(&super::heredoc_data::scan_text(cmd)));
-    let lower = scanned.to_ascii_lowercase();
+    let lower = every_spelling(&scanned);
 
     // Most-restrictive-wins: each check may only raise the tier, and the
     // trigger kept is the first one found at the final tier. Every check runs
@@ -356,13 +356,27 @@ fn classify_bash_trigger(cmd: &str) -> (RiskTier, Option<String>) {
     );
     // #2362: a mode change on the agent's own files is not a privilege
     // change; those segments are left out of THIS scan only.
-    let privileged_text = self_chmod::without_self_scoped(cmd, &scanned).to_ascii_lowercase();
+    let privileged_text = every_spelling(&self_chmod::without_self_scoped(cmd, &scanned));
     raise(
         RiskTier::Privileged,
         first_word_in(&privileged_text, PRIVILEGED_HEADS)
             .or_else(|| dotted::privileged_call(&privileged_text).map(str::to_string)),
     );
     (tier, trigger)
+}
+
+/// `text` lowercased, followed by the same text with its quoting removed: the
+/// deny-lists scan both, so `\sudo` and `s"u"do` match `sudo`. The text as
+/// written stays first, which keeps its match as the recorded trigger. The
+/// `:` between them stops `git` at the end of one from pairing with a word at
+/// the start of the other.
+fn every_spelling(text: &str) -> String {
+    let mut out = text.to_ascii_lowercase();
+    if let Some(stripped) = super::quoting::stripped(&out) {
+        out.push_str(" ; : ; ");
+        out.push_str(&stripped);
+    }
+    out
 }
 
 /// Trigger name recorded when `opaque_shell` set the tier.
@@ -414,6 +428,9 @@ mod readonly_regressions;
 
 #[cfg(test)]
 mod pr0_raises;
+
+#[cfg(test)]
+mod spelling_tests;
 
 #[cfg(test)]
 mod tests;
