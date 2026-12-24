@@ -153,8 +153,11 @@ impl HttpMcpClient {
                             retried = true;
                             continue; // retry the loop with the new token
                         }
-                        Err(_) => {
-                            // Refresh failed — return Unauthorized.
+                        Err(e) => {
+                            // The caller only learns "unauthorized", so say why
+                            // here. Outermost message only: a parse error
+                            // further down could quote the response.
+                            tracing::warn!("MCP token refresh failed: {e}");
                             return Err(McpError::Unauthorized);
                         }
                     }
@@ -168,6 +171,11 @@ impl HttpMcpClient {
                 .and_then(|v| v.to_str().ok())
             {
                 *self.session_id.lock().unwrap() = Some(sid.to_string());
+            }
+            if let Some(refused) = crate::sandbox::reqwest_guard::refused_redirect(&resp) {
+                return Err(McpError::Transport(format!(
+                    "{refused}; if the server has moved, update its URL"
+                )));
             }
             if !resp.status().is_success() {
                 return Err(McpError::Transport(format!("HTTP {}", resp.status())));
