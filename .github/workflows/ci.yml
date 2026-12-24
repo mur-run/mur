@@ -366,6 +366,31 @@ jobs:
         env:
           RUST_MIN_STACK: "16777216"
           MUR_CHANNEL_REQUIRE_SIG: "1"
+      - name: Install Chromium for the research-gateway browser tests (Linux)
+        # The same package and version `mur browser setup` installs from, read
+        # from the source so the two cannot drift.
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          pkg=$(sed -n 's/^pub const PLAYWRIGHT_MCP_PKG: &str = "\(.*\)";$/\1/p' mur-browser/src/lib.rs)
+          test -n "$pkg" || { echo "::error::PLAYWRIGHT_MCP_PKG not found"; exit 1; }
+          npx -y "$pkg" install-browser chromium --only-shell
+      - name: Research-gateway tests against a real Chromium (Linux)
+        # These hold a hostile page to the hosts it was allowed. They are
+        # `#[ignore]`d because a developer machine may have no Chromium, so
+        # without this step nothing would notice the guard breaking. nextest
+        # fails when the filter matches no test. `--workspace` + filterset for
+        # the same feature-unification reason as the socket step.
+        # MUR_SEALED=1 is what a sandboxed worker sets: Chromium's own sandbox
+        # is off, which this runner's AppArmor rules would refuse anyway.
+        if: runner.os == 'Linux'
+        run: >-
+          cargo nextest run --workspace --locked --profile ci
+          --run-ignored only
+          -E 'package(mur-research-gateway) & test(/^browser::chromium::tests::/)'
+        env:
+          RUST_MIN_STACK: "16777216"
+          MUR_SEALED: "1"
 
   clippy:
     name: Clippy
