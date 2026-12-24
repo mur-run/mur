@@ -12,6 +12,8 @@ use mur_channel::ChannelService;
 use mur_common::channel::{ChannelActor, ChannelEvent, EventKind};
 use serde::{Deserialize, Serialize};
 
+use super::live::{LiveBatch, LiveTail};
+
 /// In-memory shape consumed by `App::load_history`. (No longer a JSONL line.)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TurnRecord {
@@ -74,6 +76,8 @@ pub struct Session {
     agent: String,
     /// `~/.mur` root — needed to resolve the agent's signing identity (v3d).
     home: PathBuf,
+    /// What others write into this channel while it is on screen.
+    live: LiveTail,
 }
 
 impl Session {
@@ -85,6 +89,7 @@ impl Session {
             channel_id: None,
             agent: agent.to_string(),
             home: home.to_path_buf(),
+            live: LiveTail::fresh(),
         })
     }
 
@@ -110,6 +115,7 @@ impl Session {
             channel_id: Some(channel_id.to_string()),
             agent: agent.to_string(),
             home: home.to_path_buf(),
+            live: LiveTail::idle(),
         })
     }
 
@@ -249,7 +255,42 @@ impl Session {
                 &self.svc, &self.home, &id, author, kind, payload, idem,
             )?,
         };
+        self.live.wrote(ev.seq);
         Ok(ev.seq)
+    }
+
+    /// The transcript shows this channel up to `seq` ([`load_upto`]): tail it
+    /// from there.
+    pub fn tail_from(&mut self, seq: Option<u64>) {
+        self.live.shown_upto(seq);
+    }
+
+    /// When the live tail wants its next poll. `None` = nothing to tail: no
+    /// channel yet, or one whose position on screen is not known.
+    pub fn next_live_poll(&self) -> Option<std::time::Instant> {
+        self.channel_id.as_ref()?;
+        self.live.next_poll()
+    }
+
+    /// Messages other writers appended since the last poll. An error stops the
+    /// tail, so an unreadable log is reported once and not every poll.
+    pub fn poll_live(&mut self, now: std::time::Instant) -> Result<LiveBatch> {
+        let Some(id) = &self.channel_id else {
+            return Ok(LiveBatch::default());
+        };
+        let batch = self.live.drain(&self.home, id, &self.agent, now);
+        if batch.is_err() {
+            self.live.stop();
+        }
+        batch
+    }
+
+    /// Record that this channel was read up to `seq`. Best effort; the index
+    /// is a view.
+    pub fn mark_read(&self, seq: u64) {
+        if let Some(id) = &self.channel_id {
+            let _ = self.svc.mark_read(id, seq);
+        }
     }
 
     /// Withdraw the user event at `target_seq` from the history the model
@@ -303,7 +344,7 @@ fn suggestions_to_json(suggested: &[super::suggest::Suggestion]) -> serde_json::
     )
 }
 
-fn event_to_turn(ev: &ChannelEvent) -> TurnRecord {
+pub(super) fn event_to_turn(ev: &ChannelEvent) -> TurnRecord {
     let text = ev
         .payload
         .get("text")

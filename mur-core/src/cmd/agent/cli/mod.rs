@@ -46,6 +46,7 @@ mod hitl_elsewhere;
 mod input;
 mod jobs_cmd;
 mod key_dispatch;
+mod live;
 mod login;
 mod manage;
 mod markdown;

@@ -94,6 +94,7 @@ impl App {
             mid_turn,
         } = prepared;
         self.session = session;
+        self.session.tail_from(read_upto);
         self.session_epoch += 1;
         self.loaded_mid_turn = mid_turn;
         self.channel = None;
@@ -150,6 +151,51 @@ impl App {
                 self.follow = Some(f);
             }
             Err(e) => self.push_system(format!("follow {} stopped: {e:#}", f.tag())),
+        }
+    }
+
+    /// When to look at this pane's own channel next, or `None` while there is
+    /// nothing to tail or a turn owns the transcript.
+    pub fn next_live_poll(&self) -> Option<std::time::Instant> {
+        if self.streaming {
+            return None;
+        }
+        self.session.next_live_poll()
+    }
+
+    /// Show what others wrote into the conversation in front: a reminder
+    /// delivered here, or a turn from the Hub or another murmur.
+    ///
+    /// Held while a turn runs. Cancelling one takes back every agent message
+    /// after its bubble (`withdraw_cancelled_turn`), which would include these.
+    pub fn poll_live(&mut self, now: std::time::Instant) {
+        if self.streaming {
+            return;
+        }
+        let batch = match self.session.poll_live(now) {
+            Ok(b) => b,
+            Err(e) => {
+                self.push_system(format!(
+                    "live updates for this conversation stopped: {e:#} — reopen it with /channels"
+                ));
+                return;
+            }
+        };
+        let width = self.body_cols();
+        // No `scroll_back` reset: the user did not cause this, so it must not
+        // pull them off what they scrolled up to read.
+        for t in batch.turns {
+            self.messages.push(if t.role == "agent" {
+                ChatMsg::agent_rendered(t.text, width, self.theme)
+            } else {
+                ChatMsg::new(Role::User, t.text)
+            });
+        }
+        // Only a focused pane has been read (`ChannelService::mark_read`).
+        if self.focused
+            && let Some(seq) = batch.upto
+        {
+            self.session.mark_read(seq);
         }
     }
 
