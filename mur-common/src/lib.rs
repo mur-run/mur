@@ -75,6 +75,7 @@ pub mod presence;
 pub mod profile_write;
 pub mod project;
 pub mod proposal;
+pub mod pty_session;
 pub mod redact;
 pub mod reindex_request;
 pub mod removable_volume;

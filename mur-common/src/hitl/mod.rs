@@ -12,7 +12,7 @@ pub mod intent;
 pub mod label;
 mod opaque_shell;
 pub mod pin;
-mod quoting;
+pub(crate) mod quoting;
 pub mod reviewer;
 pub mod signed_time;
 pub mod startup_waiver;

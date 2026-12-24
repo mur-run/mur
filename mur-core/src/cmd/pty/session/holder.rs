@@ -3,9 +3,10 @@
 
 use super::screen::Screen;
 use super::{IO_TIMEOUT, MAX_REQUEST_BYTES, Op, Paths, READY, Reply, Request};
-use crate::cmd::pty::{keys, open_pair, run};
+use crate::cmd::pty::{open_pair, run};
 use anyhow::{Context, Result, bail, ensure};
 use fs2::FileExt;
+use mur_common::pty_session::keys;
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::os::unix::fs::OpenOptionsExt;
