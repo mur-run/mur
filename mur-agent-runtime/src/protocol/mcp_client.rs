@@ -347,6 +347,8 @@ impl StdioMcpClient {
             std_cmd.env_remove(k);
         }
         std_cmd.envs(serena.env).args(serena.args);
+        #[cfg(unix)]
+        crate::sandbox::vlc_broker::arm_child(&mut std_cmd);
         // Spawn, handing a live browser its profile key (#2369).
         let mut child = state_key::spawn(std_cmd, entry, policy)?;
 

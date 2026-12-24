@@ -147,15 +147,9 @@ pub(super) fn prepare_and_seal(
     // post-seal `/model` switch or autopick still reaches its endpoint) go
     // through the loopback carve-out, never the general `*:port` list.
     let llm_ports = crate::supervisor_runner::local_llm_ports(&profile.inner, mur_home);
-    let mut extra_ports: Vec<u16> = Vec::new();
-    // Also allow the persisted VLC HTTP port + the shared runtime-state directory
-    // so the proactive co-watching WatchScheduler can operate under the enforced
-    // sandbox. Gated on co-watching being set up (vlc.json present): a non-media
-    // agent keeps its narrower sandbox rather than being widened to a shared,
-    // cross-agent state file it never uses. The VLC port (port-based allowlist on
-    // both SBPL and Landlock NetPort) is random-but-sticky in vlc.json, so if VLC
-    // has never been set up vlc.json is absent at seal time and a restart picks it
-    // up once it exists.
+    // Co-watching state is shared across agents, so an agent gets it only once
+    // co-watching has been set up (vlc.json present). Never VLC's port: agents
+    // reach VLC through its broker (#3103).
     //
     // We grant the WHOLE `~/.mur/runtime` directory (a sibling of agent_home), not
     // the individual files. The scheduler reads vlc.json, prunes snapshots, and
@@ -172,20 +166,12 @@ pub(super) fn prepare_and_seal(
     // reason: exist before the seal so the inbox rule covers it on Landlock.
     let _ =
         std::fs::create_dir_all(mur_home.join(mur_common::reindex_request::REINDEX_REQUEST_DIR));
-    let vlc = mur_common::media::load_runtime(mur_home);
-    if let Some(vlc) = &vlc {
+    if mur_common::media::load_runtime(mur_home).is_some() {
         let _ = std::fs::create_dir_all(mur_common::media::runtime_dir(mur_home));
-        tracing::info!(
-            vlc_port = vlc.port,
-            "B1 sandbox: allowing VLC HTTP port + runtime dir for co-watching"
-        );
     }
     ensure_read_grant_dirs(mur_home);
     ensure_write_grant_dirs(mur_home);
     let extra_write_paths = extra_write_paths(mur_home);
-    if let Some(vlc) = &vlc {
-        extra_ports.push(vlc.port);
-    }
     // G1: the loopback egress proxy must exist BEFORE the sandbox seals so
     // its listener port can be carved into the kernel profile. Started
     // post-seal (the old order), the ephemeral port is unreachable to
@@ -405,7 +391,7 @@ pub(super) fn prepare_and_seal(
         &crate::sandbox::build_policy(
             &profile.inner.entitlements,
             agent_home,
-            &extra_ports,
+            &[],
             &loopback_ports,
             &extra_write_paths,
         ),
@@ -439,7 +425,7 @@ pub(super) fn prepare_and_seal(
     let policy = crate::sandbox::build_policy(
         &profile.inner.entitlements,
         agent_home,
-        &extra_ports,
+        &[],
         &loopback_ports,
         &extra_write_paths,
     );
@@ -447,6 +433,17 @@ pub(super) fn prepare_and_seal(
     // `/dev/ptmx` is still openable; the seal never grants it by path.
     // The policy's `pty`, not the profile's: a user `fs_deny` may withhold it.
     let pty_broker = pty_broker_before_seal(policy.pty);
+    #[cfg(unix)]
+    if profile.inner.entitlements.processes.vlc {
+        crate::sandbox::vlc_broker::install_before_seal(
+            &crate::sandbox::vlc_broker::authorize::Grants {
+                mur_home: mur_home.to_path_buf(),
+                agent_home: agent_home.to_path_buf(),
+                filesystem: profile.inner.entitlements.filesystem.clone(),
+                outbound: profile.inner.entitlements.network.outbound.clone(),
+            },
+        );
+    }
     #[cfg(unix)]
     if policy.pty {
         crate::sandbox::pty_lifeline::install();

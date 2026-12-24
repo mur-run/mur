@@ -37,6 +37,7 @@ path = "src/lib.rs"
 # Every platform: the file-tool gate names its session dir. The PTY code
 # itself is unix-only inside the crate.
 mur-pty = { path = "../mur-pty" }
+mur-vlc = { path = "../mur-vlc" }
 mur-common = { path = "../mur-common" }
 mur-mcp-proto = { path = "../mur-mcp-proto" }
 mur-compress = { path = "../mur-compress" }
