@@ -48,6 +48,7 @@ fn req(id: &str, cmd: &str) -> HitlRequest {
         reviewer_eligible: false,
         reviewer_ineligible: None,
         track_root: None,
+        turn_cwd: None,
     }
 }
 

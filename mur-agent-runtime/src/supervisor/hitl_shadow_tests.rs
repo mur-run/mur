@@ -49,6 +49,7 @@ pub(super) fn rig() -> Rig {
             paths: vec![PathBuf::from("/track/build/out")],
             bytes: Some(42),
             track_root: PathBuf::from("/track"),
+            cwd: "/t".into(),
         }),
     );
     let handler = HitlShadowHandler::new(

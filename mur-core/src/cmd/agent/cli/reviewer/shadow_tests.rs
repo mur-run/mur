@@ -72,6 +72,7 @@ fn req(hitl_id: &str, tool: &str, input: Value, eligible: bool) -> HitlRequest {
         reviewer_eligible: eligible,
         reviewer_ineligible: None,
         track_root: eligible.then(|| TRACK_ROOT.into()),
+        turn_cwd: eligible.then(|| TRACK_ROOT.into()),
     }
 }
 
@@ -275,7 +276,7 @@ fn shadow_plan_names_every_skip_and_ignores_what_is_not_its_business() {
         plan(&|a, _| a.reviewer.config.as_mut().unwrap().model = None),
         skip(SkipReason::NoModel)
     );
-    assert_eq!(plan(&|a, _| a.cwd = None), skip(SkipReason::NoCwd));
+    assert_eq!(plan(&|_, r| r.turn_cwd = None), skip(SkipReason::NoCwd));
     // PR-2 Task 2: no usable root narrows; it never falls back to the cwd.
     assert_eq!(
         plan(&|_, r| r.track_root = None),
@@ -474,6 +475,11 @@ async fn the_prompt_states_the_wire_track_root_not_the_cwd() {
     assert!(
         !prompts[0].contains(&format!("Turn track root: {}", cwd.display())),
         "the cwd is not passed off as the root"
+    );
+    assert!(
+        prompts[0].contains(&format!("Working directory: {TRACK_ROOT}\n")),
+        "the turn's cwd, not the CLI's: {}",
+        prompts[0]
     );
     assert_eq!(recorded(&rec).len(), 1, "one verdict");
 }

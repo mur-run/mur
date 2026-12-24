@@ -16,6 +16,7 @@ fn gate(app: &mut App) {
         reviewer_eligible: false,
         reviewer_ineligible: None,
         track_root: None,
+        turn_cwd: None,
     });
 }
 
@@ -103,6 +104,7 @@ fn gate_via_stream(app: &mut App, tx: &mpsc::Sender<StreamMsg>) {
         reviewer_eligible: false,
         reviewer_ineligible: None,
         track_root: None,
+        turn_cwd: None,
     };
     handle_stream(app, StreamMsg::Hitl { req, task_id }, tx);
     assert!(app.hitl.is_some(), "the gate opened");

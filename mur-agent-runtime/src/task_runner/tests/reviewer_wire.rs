@@ -5,7 +5,9 @@
 //! auto-allowing reviewer to the same cases.
 
 use super::*;
-use crate::hitl::batch::{REVIEWER_ELIGIBLE_FIELD, REVIEWER_INELIGIBLE_FIELD, TRACK_ROOT_FIELD};
+use crate::hitl::batch::{
+    REVIEWER_ELIGIBLE_FIELD, REVIEWER_INELIGIBLE_FIELD, TRACK_ROOT_FIELD, TURN_CWD_FIELD,
+};
 use crate::hooks::{Decision, HookChain, HookCtx, HookError};
 use mur_common::agent::{ToolPolicy, ToolRule};
 use mur_common::hitl::surface::CLI_SURFACE;
@@ -386,6 +388,9 @@ async fn an_eligible_call_carries_the_track_root_and_nothing_else_does() {
         "canonical"
     );
     assert!(calls[1].get(TRACK_ROOT_FIELD).is_none(), "{:?}", calls[1]);
+    // The turn runs in the track, so that is the cwd the operands resolve in.
+    assert_eq!(calls[0][TURN_CWD_FIELD], serde_json::json!(root));
+    assert!(calls[1].get(TURN_CWD_FIELD).is_none(), "{:?}", calls[1]);
     let id = calls[0]["hitl_id"].as_str().unwrap();
     let (_, call) = registry.take_eligible(id).unwrap();
     assert_eq!(call.track_root, root);

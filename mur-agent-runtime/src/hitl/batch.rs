@@ -66,6 +66,10 @@ pub struct EligibleCall {
     /// (`TrackRoots`). Sent on the wire so the reviewer's prompt states the
     /// real root, not the CLI's cwd.
     pub track_root: std::path::PathBuf,
+    /// The directory relative operands were resolved in: the call's own `cwd`,
+    /// else the turn's. Sent for the same reason as `track_root`; the CLI only
+    /// knows the project directory, which is not where the turn runs.
+    pub cwd: std::path::PathBuf,
 }
 
 pub struct BatchGate<'a> {
@@ -106,6 +110,8 @@ pub const REVIEWER_INELIGIBLE_FIELD: &str = "reviewer_ineligible";
 /// The wire key an eligible call carries next to [`REVIEWER_ELIGIBLE_FIELD`]:
 /// the canonical turn-track root. Never sent on any other call.
 pub const TRACK_ROOT_FIELD: &str = "track_root";
+/// The wire key for [`EligibleCall::cwd`], next to [`TRACK_ROOT_FIELD`].
+pub const TURN_CWD_FIELD: &str = "turn_cwd";
 
 pub(crate) const TIMED_OUT: &str = "timed out";
 
@@ -220,6 +226,7 @@ impl BatchGate<'_> {
                         ReviewerTriage::Eligible(e) => {
                             obj.insert(REVIEWER_ELIGIBLE_FIELD.into(), serde_json::json!(true));
                             obj.insert(TRACK_ROOT_FIELD.into(), serde_json::json!(e.track_root));
+                            obj.insert(TURN_CWD_FIELD.into(), serde_json::json!(e.cwd));
                         }
                         ReviewerTriage::NotEligible(r, _) => {
                             obj.insert(REVIEWER_INELIGIBLE_FIELD.into(), serde_json::json!(r));

@@ -207,7 +207,7 @@ impl StreamMsg {
 /// Imported, never copied: a rename on one side must not silently turn
 /// every call ineligible on the other.
 pub use mur_agent_runtime::hitl::batch::{
-    REVIEWER_ELIGIBLE_FIELD, REVIEWER_INELIGIBLE_FIELD, TRACK_ROOT_FIELD,
+    REVIEWER_ELIGIBLE_FIELD, REVIEWER_INELIGIBLE_FIELD, TRACK_ROOT_FIELD, TURN_CWD_FIELD,
 };
 
 /// A human-in-the-loop tool-approval request, parsed from a
@@ -245,6 +245,9 @@ pub struct HitlRequest {
     /// it fails [`checked_track_root`]; the reviewer then narrows (skips),
     /// never falling back to the cwd.
     pub track_root: Option<std::path::PathBuf>,
+    /// The directory the runtime resolved the call's relative operands in.
+    /// Same source, checks and narrowing as `track_root`.
+    pub turn_cwd: Option<std::path::PathBuf>,
 }
 
 impl HitlRequest {
@@ -281,10 +284,14 @@ impl HitlRequest {
             .to_string();
         let reviewer_eligible =
             v.get(REVIEWER_ELIGIBLE_FIELD).and_then(Value::as_bool) == Some(true);
-        let track_root = reviewer_eligible
-            .then(|| v.get(TRACK_ROOT_FIELD).and_then(Value::as_str))
-            .flatten()
-            .and_then(checked_track_root);
+        let dir_field = |key: &str| {
+            reviewer_eligible
+                .then(|| v.get(key).and_then(Value::as_str))
+                .flatten()
+                .and_then(checked_track_root)
+        };
+        let track_root = dir_field(TRACK_ROOT_FIELD);
+        let turn_cwd = dir_field(TURN_CWD_FIELD);
         Self {
             hitl_id: v
                 .get("hitl_id")
@@ -300,6 +307,7 @@ impl HitlRequest {
                 .and_then(|r| serde_json::from_value(r.clone()).ok()),
             reviewer_eligible,
             track_root,
+            turn_cwd,
             reviewer_ineligible: v
                 .get(REVIEWER_INELIGIBLE_FIELD)
                 .and_then(Value::as_str)

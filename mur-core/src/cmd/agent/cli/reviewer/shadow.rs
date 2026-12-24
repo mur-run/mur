@@ -126,7 +126,7 @@ pub(crate) fn shadow_plan(app: &App, task_id: &str, req: &HitlRequest) -> Shadow
     if r.config.as_ref().and_then(|c| c.model.as_ref()).is_none() {
         return skip(SkipReason::NoModel);
     }
-    if app.cwd.is_none() {
+    if req.turn_cwd.is_none() {
         return skip(SkipReason::NoCwd);
     }
     if req.track_root.is_none() {
@@ -188,7 +188,7 @@ fn spawn_skip(app: &mut App, hitl_id: &str, reason: Option<SkipReason>) {
 fn spawn_shadow(app: &mut App, task_id: &str, req: &HitlRequest, msgs: Vec<String>) {
     let (Some(cfg), Some(cwd), Some(track_root)) = (
         app.reviewer.config.clone(),
-        app.cwd.clone(),
+        req.turn_cwd.clone(),
         req.track_root.clone(),
     ) else {
         return;

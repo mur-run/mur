@@ -157,6 +157,15 @@ pub fn unparsed_detail(input: &Value) -> Option<String> {
     rm_operands(cmd).err().map(|f| f.code())
 }
 
+/// Where a relative operand of this call resolves: its own `cwd`, else the
+/// turn's. One function, so the reviewer is told the directory the check used.
+pub fn operand_cwd(input: &Value, turn_cwd: &Path) -> PathBuf {
+    match input.get("cwd").and_then(Value::as_str) {
+        Some(c) => PathBuf::from(c),
+        None => turn_cwd.to_path_buf(),
+    }
+}
+
 fn paths_or_reason(
     input: &Value,
     static_tier: RiskTier,
@@ -180,10 +189,7 @@ fn paths_or_reason(
     }
     // Rule 3: complete parse.
     let operands = rm_operands(cmd).map_err(|_| R::UnparsedCommand)?;
-    let cwd = match input.get("cwd").and_then(Value::as_str) {
-        Some(c) => PathBuf::from(c),
-        None => track.cwd.to_path_buf(),
-    };
+    let cwd = operand_cwd(input, track.cwd);
     // Compare like with like: `std::fs::canonicalize` on Windows returns a
     // `\\?\` verbatim path, while the runtime hands over a root with that
     // prefix stripped (`mur_track::turn::canonicalize`). Canonicalizing the
