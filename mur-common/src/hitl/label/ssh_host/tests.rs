@@ -113,6 +113,17 @@ fn a_host_it_cannot_read_is_unknown() {
         "S=\"ssh -o BatchMode=yes\"; $S h ls",
         "export S=/usr/bin/ssh; $S h ls",
         "GIT_SSH_COMMAND='ssh -i k' git push",
+        // Behind a wrapper, or looked up.
+        "S='sshpass -e ssh'; $S h ls",
+        "S='sudo /usr/bin/ssh' && $S h ls",
+        "export S='timeout 5 ssh -v'; $S h ls",
+        "S=\"bash -c 'ssh h'\"; eval \"$S\"",
+        "S=${SSH:-ssh}; $S h ls",
+        "S=$(command -v ssh); $S h ls",
+        "$(which ssh) h ls",
+        "sudo `which ssh` h ls",
+        "${SSH:-ssh} h ls",
+        "{ssh,h,ls}",
     ] {
         hosts(cmd, &[UNKNOWN_HOST]);
     }
@@ -138,6 +149,42 @@ fn a_word_that_may_be_an_option_adds_unknown() {
     }
 }
 
+/// The host that was read must not stand for a command that may be another
+/// `ssh`, whichever comes first.
+#[test]
+fn a_command_named_by_an_expansion_adds_unknown_to_a_host() {
+    hosts("ssh h true; $X evil.com ls", &["h", UNKNOWN_HOST]);
+    hosts("sudo \"$X\" evil.com ls; ssh h", &["h", UNKNOWN_HOST]);
+    hosts("ssh h true; ${s}h evil.com ls", &["h", UNKNOWN_HOST]);
+    hosts(
+        "ssh -o ProxyCommand='ssh j; $X evil.com' h",
+        &["h", "j", UNKNOWN_HOST],
+    );
+    // No host is claimed, so there is nothing to correct.
+    hosts("$BIN --version; rm -rf x", &[]);
+    // Neither a test nor a pattern is an expansion that names a command.
+    hosts("[ -f x ] && ssh h ls", &["h"]);
+    hosts("case x in a) ssh h;; b*) ls;; *) ls;; esac", &["h"]);
+    hosts("ssh h ls; \"$DIR/tool\" x", &["h"]);
+    hosts("OUT=$(ssh h uptime); echo \"$OUT\"", &["h"]);
+}
+
+#[test]
+fn only_the_whole_proxied_host_is_already_known() {
+    for target in ["%h", "%h:%p", "[%h]:%p", "%h:22", "[%h]:22"] {
+        hosts(
+            &format!("ssh -o 'ProxyCommand ssh -W {target} j' h"),
+            &["h", "j"],
+        );
+    }
+    for target in ["%h.evil.com:22", "%hx", "[%h].evil.com:22", "%h:%p.x"] {
+        hosts(
+            &format!("ssh -o 'ProxyCommand ssh -W {target} j' h"),
+            &["h", "j", UNKNOWN_HOST],
+        );
+    }
+}
+
 #[test]
 fn reads_ipv6_addresses() {
     hosts("ssh 2001:DB8::1 ls", &["2001:db8::1"]);
@@ -158,6 +205,8 @@ fn ignores_ssh_that_is_not_run() {
         "cat > f <<'E'\nssh h\nE",
         "echo '你好\u{3000}ssh h'",
         "for h in ssh h; do echo $h; done",
+        "URL=ssh://git@h/x; git clone $URL",
+        "K=~/.ssh/id; O=--ssh; cat $K",
     ] {
         hosts(cmd, &[]);
     }

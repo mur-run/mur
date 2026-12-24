@@ -7,11 +7,15 @@
 //! whose host could be something else adds [`UNKNOWN_HOST`].
 //!
 //! An `ssh` stored in a variable (`S="ssh -v"; $S h`) is unknown too: where
-//! the variable is used is not followed.
+//! the variable is used is not followed. A command whose name is an expansion
+//! (`$X h`) could be an `ssh`, so it adds [`UNKNOWN_HOST`] once some host is
+//! named; with no host to mistake it for, it adds nothing.
 //!
-//! Not seen: an `ssh` behind a brace list or a script file, text piped into a
-//! shell, one that another program starts by itself (`scp`, `git`). Not told apart: what `~/.ssh/config` or a control socket
-//! makes of a name.
+//! Not seen, even next to a host that was read: an `ssh` in a script file, in
+//! text piped into a shell, in a quoted string that a program other than a
+//! shell runs (`tmux new 'ssh h'`, `trap`, `flock -c`, `fish -c`), or one that
+//! a program starts by itself (`scp`, `git`). Not told apart: what
+//! `~/.ssh/config` or a control socket makes of a name.
 
 use std::net::Ipv6Addr;
 
@@ -85,7 +89,8 @@ const NEUTRAL_OPTIONS: &[&str] = &[
 const NO_PROXY: &str = "none";
 
 /// In a `ProxyCommand`, the host already read from the outer `ssh`.
-const PROXIED_HOST: &str = "%h";
+const PROXIED_HOSTS: &[&str] = &["[%h]", "%h"];
+const PROXIED_PORT: &str = "%p";
 
 /// Shell words after which a new command starts.
 const KEYWORDS: &[&str] = &[
@@ -112,6 +117,11 @@ const XARGS: &str = "xargs";
 /// `command -v ssh` looks a command up instead of running it.
 const COMMAND: &str = "command";
 const LOOKUP_FLAGS: &[&str] = &["-v", "-V"];
+/// Programs that print where a command is.
+const LOOKUPS: &[&str] = &["which", "type", "whence", "where"];
+
+/// Heads that hold a glob character but are read exactly.
+const TESTS: &[&str] = &["[", "[["];
 
 /// A program that runs the command named in its arguments.
 struct Wrapper {
@@ -171,11 +181,18 @@ const MAX_HOSTS: usize = 256;
 pub(super) fn ssh_hosts(command: &str) -> Vec<String> {
     let mut hosts = Hosts::default();
     hosts.script(command, Vec::new(), 0);
-    hosts.0
+    if hosts.unread_command && !hosts.found.is_empty() {
+        hosts.add_unknown();
+    }
+    hosts.found
 }
 
 #[derive(Default)]
-struct Hosts(Vec<String>);
+struct Hosts {
+    found: Vec<String>,
+    /// Some command is named by an expansion, so it may be an `ssh`.
+    unread_command: bool,
+}
 
 /// What is known about how a command is run.
 #[derive(Default)]
@@ -191,13 +208,13 @@ struct Context<'w> {
 
 impl Hosts {
     fn add(&mut self, host: String) {
-        if self.0.contains(&host) {
+        if self.found.contains(&host) {
             return;
         }
-        if self.0.len() < MAX_HOSTS {
-            self.0.push(host);
-        } else if !self.0.iter().any(|h| h == UNKNOWN_HOST) {
-            self.0.push(UNKNOWN_HOST.to_string());
+        if self.found.len() < MAX_HOSTS {
+            self.found.push(host);
+        } else if !self.found.iter().any(|h| h == UNKNOWN_HOST) {
+            self.found.push(UNKNOWN_HOST.to_string());
         }
     }
 
@@ -228,6 +245,7 @@ impl Hosts {
         for body in &command.substitutions {
             self.script(body, Vec::new(), depth + 1);
         }
+        let substitutions = command.substitutions.as_slice();
         let mut words = command.words.as_slice();
         let mut context = Context::default();
         let mut wrapped = false;
@@ -236,12 +254,20 @@ impl Hosts {
             // As arguments of `env`, assignments are split like any word.
             let assignments = &words[..words.len() - command.len()];
             context.unsure |= wrapped && assignments.iter().any(|w| w.splits);
-            if assignments.iter().any(stores_ssh) {
+            if assignments.iter().any(stores_ssh)
+                || (assignments.iter().any(|w| w.unknown) && looks_up_ssh(substitutions))
+            {
                 self.add_unknown();
             }
             let Some((head, rest)) = command.split_first() else {
                 return;
             };
+            if is_unread_name(head, rest) {
+                self.unread_command = true;
+                if mentions_ssh(&head.text) || looks_up_ssh(substitutions) {
+                    self.add_unknown();
+                }
+            }
             let name = program(head);
             if KEYWORDS.contains(&head.text.as_str()) {
                 words = rest;
@@ -262,7 +288,9 @@ impl Hosts {
         } else if SHELLS.contains(&name.as_str()) {
             self.shell(name == SU, words, &command.stdin, depth);
         } else if DECLARATIONS.contains(&name.as_str()) {
-            if words.iter().any(stores_ssh) {
+            if words.iter().any(stores_ssh)
+                || (words.iter().any(|w| w.unknown) && looks_up_ssh(substitutions))
+            {
                 self.add_unknown();
             }
         } else if has_spaced_ssh(&name) {
@@ -338,17 +366,18 @@ impl Hosts {
             self.add_unknown();
         }
         for hop in ssh.jumps.iter().flat_map(|j| j.split(',')) {
-            if !hop.starts_with(PROXIED_HOST) {
+            if !is_proxied_host(hop) {
                 self.add(host_and_port(hop));
             }
         }
         for proxy in &ssh.proxies {
             let mut through = Hosts::default();
             through.script(proxy, Vec::new(), depth + 1);
-            if through.0.is_empty() {
+            if through.found.is_empty() {
                 through.add_unknown();
             }
-            through.0.into_iter().for_each(|h| self.add(h));
+            self.unread_command |= through.unread_command;
+            through.found.into_iter().for_each(|h| self.add(h));
         }
         // What it runs over there may go further.
         let remote = joined(ssh.command);
@@ -435,7 +464,8 @@ impl<'w> Invocation<'w> {
             let Some((value, after)) = after.split_first() else {
                 return after;
             };
-            self.unsure |= value.splits;
+            // The brackets of `[%h]:%p` are an address, not a glob.
+            self.unsure |= value.splits && !(flag == 'W' && is_proxied_host(&value.text));
             self.value(flag, &value.text, value.unknown);
             return after;
         }
@@ -491,13 +521,65 @@ fn has_spaced_ssh(text: &str) -> bool {
     text.contains(SSH) && text.contains(char::is_whitespace)
 }
 
-/// Is this `NAME=value` with an `ssh` command as its value?
+/// Is this `NAME=value` with an `ssh` command somewhere in its value? Any
+/// word counts: `sshpass -e ssh`, `sudo ssh`, `${SSH:-ssh}`.
 fn stores_ssh(word: &Word) -> bool {
-    let Some((_, value)) = word.text.split_once('=') else {
+    word.text
+        .split_once('=')
+        .is_some_and(|(_, value)| mentions_ssh(value))
+}
+
+/// Is one of the words in `text`, read as a script, a program named `ssh`?
+fn mentions_ssh(text: &str) -> bool {
+    text.split(|c: char| c.is_whitespace() || "'\"`;|&(){}<>,".contains(c))
+        // The default in `${SSH:-ssh}`.
+        .map(|w| w.rsplit_once(":-").map_or(w, |(_, default)| default))
+        .filter_map(|w| w.rsplit('/').next())
+        .any(|name| name.eq_ignore_ascii_case(SSH))
+}
+
+/// Could the command `head` names be something else than it reads? In
+/// `"$DIR/tool"` the expansion only says where the program is.
+fn is_unread_name(head: &Word, args: &[Word]) -> bool {
+    let text = head.text.as_str();
+    // An unclosed quote leaves a word that is unknown and empty.
+    if !head.unknown || text.is_empty() || TESTS.contains(&text) {
         return false;
-    };
-    let program = value.split_whitespace().next().unwrap_or_default();
-    program.rsplit('/').next() == Some(SSH)
+    }
+    // A `case` pattern (`a*)`) reads as a command without arguments.
+    if args.is_empty() && !text.contains(['$', '{']) {
+        return false;
+    }
+    let name = text.rsplit('/').next().unwrap_or_default();
+    let is_plain = !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | '+'));
+    head.splits || !is_plain
+}
+
+/// Does one of these scripts print the path of `ssh`, as `$(which ssh)` does?
+fn looks_up_ssh(scripts: &[&str]) -> bool {
+    scripts.iter().flat_map(|s| parse(s)).any(|c| {
+        let Some((head, args)) = c.words.split_first() else {
+            return false;
+        };
+        let name = program(head);
+        let is_lookup =
+            LOOKUPS.contains(&name.as_str()) || (name == COMMAND && has_lookup_flag(args));
+        is_lookup && args.iter().any(|w| program(w) == SSH)
+    })
+}
+
+/// Is `target` the host of the outer `ssh`, with or without a port, and
+/// nothing more? `%h.evil.com` is another host.
+fn is_proxied_host(target: &str) -> bool {
+    let is_port =
+        |p: &str| p == PROXIED_PORT || (!p.is_empty() && p.chars().all(|c| c.is_ascii_digit()));
+    PROXIED_HOSTS
+        .iter()
+        .find_map(|h| target.strip_prefix(h))
+        .is_some_and(|rest| rest.is_empty() || rest.strip_prefix(':').is_some_and(is_port))
 }
 
 fn has_lookup_flag(args: &[Word]) -> bool {

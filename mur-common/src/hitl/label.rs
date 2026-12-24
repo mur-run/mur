@@ -263,6 +263,22 @@ mod tests {
         );
     }
 
+    /// A harmless host must not stand in for the one that runs `sudo`.
+    #[test]
+    fn a_hidden_ssh_shows_next_to_a_harmless_host() {
+        let l = |c: &str| decision_label("bash", &json!({ "command": c }));
+        for c in [
+            "ssh good.com true; SSH=\"sshpass -e ssh\"; $SSH evil.com 'sudo id'",
+            "ssh good.com true; $(which ssh) evil.com 'sudo id'",
+        ] {
+            assert_eq!(
+                l(c),
+                "bash [privileged: sudo; ssh good.com, ?]: ssh",
+                "{c:?}"
+            );
+        }
+    }
+
     #[test]
     fn a_long_host_keeps_its_domain_and_the_count() {
         let c = format!(
