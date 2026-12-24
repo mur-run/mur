@@ -76,9 +76,11 @@ use super::bash_class;
 
 mod heredoc;
 mod shell_flow;
+mod ssh_args;
 mod subst;
 
-use heredoc::{Heredoc, heredoc_for, strip_heredocs};
+use heredoc::strip_heredocs;
+use ssh_args::ssh_target_and_payload;
 
 /// Where a command's effects land.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -383,12 +385,6 @@ pub fn segments(tokens: Vec<Token>) -> Vec<Vec<Word>> {
     out
 }
 
-/// `ssh` flags that consume the NEXT argument, so the target host is not
-/// mistaken for an option's value.
-const SSH_FLAGS_WITH_VALUE: &[&str] = &[
-    "-o", "-p", "-i", "-l", "-F", "-c", "-m", "-b", "-D", "-L", "-R", "-W", "-J", "-Q", "-E", "-S",
-];
-
 /// Conversion characters a `printf` format may use and still only print.
 /// An allowlist, not a denylist: `%n` assigns a variable, and any conversion
 /// not listed here (including `%(...)T` and ones a future shell adds) asks.
@@ -615,53 +611,6 @@ fn classify_inner(
     dest.map(|dest| Scope { dest })
 }
 
-/// Pull the `[user@]host` and the remote payload out of one `ssh` segment.
-///
-/// The payload is whatever follows the target: either arguments (`ssh h tail
-/// -n 5 f`), a single quoted script (`ssh h 'a && b'`), or a heredoc fed to a
-/// stdin shell (`ssh h sh -s <<'EOF'`). The three produce the same thing — a
-/// string to be classified by the same rules as any other command line.
-fn ssh_target_and_payload(seg: &[Word], docs: &[Heredoc]) -> Option<(String, String)> {
-    let mut i = 1usize;
-    while i < seg.len() {
-        let t = seg[i].text.as_str();
-        if SSH_FLAGS_WITH_VALUE.contains(&t) {
-            i += 2;
-            continue;
-        }
-        if t.starts_with('-') {
-            i += 1;
-            continue;
-        }
-        break;
-    }
-    let target = seg.get(i)?.text.to_ascii_lowercase();
-    // A bare `-` or an option value that slipped through is not a host.
-    if target.is_empty() || target.starts_with('-') {
-        return None;
-    }
-    let rest = &seg[i + 1..];
-
-    // Any heredoc placeholder in the remaining words IS the payload: the
-    // command words are then just the stdin shell that consumes it.
-    for w in rest {
-        if let Some(body) = heredoc_for(&w.text, docs) {
-            return Some((target, body?));
-        }
-    }
-    if rest.is_empty() {
-        // `ssh host` with no command is an interactive login, not a read.
-        return None;
-    }
-    Some((
-        target,
-        rest.iter()
-            .map(|w| w.text.as_str())
-            .collect::<Vec<_>>()
-            .join(" "),
-    ))
-}
-
 #[cfg(test)]
 mod bash_gate;
 #[cfg(test)]
@@ -670,6 +619,8 @@ mod builtin_shadow_tests;
 mod ifs_binding_tests;
 #[cfg(test)]
 mod printf_tests;
+#[cfg(test)]
+mod ssh_args_tests;
 #[cfg(test)]
 mod test_shape_tests;
 #[cfg(test)]
