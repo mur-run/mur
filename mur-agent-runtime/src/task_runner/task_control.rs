@@ -1,7 +1,28 @@
-//! Task handles outside the turn itself: starting an async task, cancelling
-//! one, and reading back its state, usage and registry record.
+//! What a task is driven and read by, apart from the turn's own code:
+//! starting an async task, cancelling one, moving its registry state, and
+//! reading back its state, usage and record.
 
 use super::*;
+
+/// A task refused because the runtime is draining for restart. Recoverable:
+/// the caller should retry once the agent is back up.
+pub(super) fn draining_task(task_id: Option<String>, input: Message) -> Task {
+    let now = chrono::Utc::now().to_rfc3339();
+    Task {
+        id: task_id.unwrap_or_else(|| format!("task-{}", Uuid::now_v7())),
+        state: TaskState::Failed,
+        messages: vec![input],
+        created_at: now.clone(),
+        completed_at: Some(now),
+        error: Some(task_error(
+            "draining",
+            "agent is draining for restart; retry shortly".into(),
+            true,
+        )),
+        usage: None,
+        artifacts: None,
+    }
+}
 
 impl TaskRunner {
     pub fn start_async(&self, spec: TaskSpec) -> AsyncTaskHandle {
@@ -12,23 +33,10 @@ impl TaskRunner {
             tracing::debug!(
                 "start_async called while draining — returning transient failure without registering a Working entry"
             );
-            let id = format!("task-{}", Uuid::now_v7());
-            let now = chrono::Utc::now().to_rfc3339();
+            let task = draining_task(None, spec.input);
+            let id = task.id.clone();
             let (tx_done, rx_done) = oneshot::channel::<TaskOutcome>();
-            let _ = tx_done.send(TaskOutcome::Failed(Task {
-                id: id.clone(),
-                state: TaskState::Failed,
-                messages: vec![spec.input],
-                created_at: now.clone(),
-                completed_at: Some(now),
-                error: Some(task_error(
-                    "draining",
-                    "agent is draining for restart; retry shortly".into(),
-                    true,
-                )),
-                usage: None,
-                artifacts: None,
-            }));
+            let _ = tx_done.send(TaskOutcome::Refused(task));
             return AsyncTaskHandle { id, done: rx_done };
         }
         self.last_activity_at
@@ -53,7 +61,7 @@ impl TaskRunner {
                         id: id_clone.clone(),
                         state: TaskState::Completed,
                         messages: vec![spec.input, reply],
-                artifacts: None,
+                        artifacts: None,
                         created_at: chrono::Utc::now().to_rfc3339(),
                         completed_at: Some(chrono::Utc::now().to_rfc3339()),
                         error: None,
@@ -65,7 +73,7 @@ impl TaskRunner {
                     let _ = tx_done.send(TaskOutcome::Cancelled(Task {
                         id: id_clone.clone(),
                         state: TaskState::Cancelled,
-                artifacts: None,
+                        artifacts: None,
                         messages: vec![spec.input],
                         created_at: chrono::Utc::now().to_rfc3339(),
                         completed_at: Some(chrono::Utc::now().to_rfc3339()),
@@ -79,11 +87,7 @@ impl TaskRunner {
     }
 
     pub async fn cancel(&self, task_id: &str) -> Result<(), String> {
-        let tx = self
-            .cancel_signals
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(task_id);
+        let tx = self.take_cancel_signal(task_id);
         // Whether or not the generation is still cancellable, the task's
         // jobs are (D3): a cancel means "stop everything this task started".
         self.kill_jobs_of(task_id).await;
@@ -94,6 +98,15 @@ impl TaskRunner {
             }
             None => Err(format!("task {task_id} not cancellable")),
         }
+    }
+
+    /// Take the task's cancel signal out of the map: from here on
+    /// `tasks/cancel` answers "not cancellable".
+    pub(super) fn take_cancel_signal(&self, id: &str) -> Option<oneshot::Sender<()>> {
+        self.cancel_signals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id)
     }
 
     pub(super) fn set_state(&self, id: &str, state: TaskState) {

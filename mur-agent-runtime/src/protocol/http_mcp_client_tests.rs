@@ -160,6 +160,7 @@ async fn redirect_outside_the_entry_set_delivers_nothing() {
     .await;
     let err = c.list_tools().await.unwrap_err();
     assert!(err.to_string().contains("307"), "{err}");
+    assert!(err.to_string().contains("which was not followed"), "{err}");
     assert_eq!(origin.seen().len(), 1);
     assert!(
         elsewhere.seen().is_empty(),

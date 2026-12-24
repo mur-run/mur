@@ -57,10 +57,10 @@ async fn drain_idle_runner_returns_true_immediately() {
 async fn drain_rejects_new_turns_after_begin_drain() {
     let runner = TaskRunner::new_stub_echo();
     runner.begin_drain();
-    // New turns must be rejected with a transient Failed outcome.
+    // New turns must be rejected with a transient Refused outcome.
     let outcome = runner.run_sync(ping_spec()).await;
     match outcome {
-        TaskOutcome::Failed(task) => {
+        TaskOutcome::Refused(task) => {
             let err = task.error.expect("drained turn must have an error");
             assert!(
                 err.recoverable,
@@ -72,7 +72,7 @@ async fn drain_rejects_new_turns_after_begin_drain() {
                 err.message
             );
         }
-        other => panic!("expected Failed after drain, got {other:?}"),
+        other => panic!("expected Refused after drain, got {other:?}"),
     }
 }
 
@@ -98,10 +98,10 @@ async fn drain_start_async_does_not_register_working_entry() {
     let runner = TaskRunner::new_stub_echo();
     runner.begin_drain();
     let handle = runner.start_async(ping_spec());
-    // The handle resolves to Failed (transient rejection).
+    // The handle resolves to Refused (transient rejection).
     let outcome = handle.await_completion().await;
     match outcome {
-        TaskOutcome::Failed(task) => {
+        TaskOutcome::Refused(task) => {
             let err = task.error.expect("drained async turn must have an error");
             assert!(err.recoverable, "async drain rejection must be recoverable");
             assert!(
@@ -110,7 +110,7 @@ async fn drain_start_async_does_not_register_working_entry() {
                 err.message
             );
         }
-        other => panic!("expected Failed from start_async after drain, got {other:?}"),
+        other => panic!("expected Refused from start_async after drain, got {other:?}"),
     }
     // await_idle must not hang — no Working entry was registered.
     let ok = runner

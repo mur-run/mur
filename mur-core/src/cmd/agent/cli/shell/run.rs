@@ -37,6 +37,14 @@ pub const TERM_IS_GRACEFUL: bool = cfg!(unix);
 const DRAIN_GRACE: Duration = Duration::from_millis(250);
 /// Pump turns past [`DRAIN_GRACE`]; a count, so starvation cannot eat it.
 const DRAIN_SETTLE_YIELDS: u32 = 32;
+/// Chunks the pumps can queue ahead of `run` and `drain`.
+const OUT_QUEUE: usize = 64;
+/// Largest pipe Linux lets an unprivileged program ask for by default.
+const MAX_PIPE: usize = 1024 * 1024;
+/// The most an exited command can leave behind; more past [`DRAIN_GRACE`] means
+/// something still writes (#3045). A full queue and, per pipe, its content, one
+/// chunk its pump is waiting to queue, and a split character flushed at EOF.
+const DRAIN_LATE_CHUNKS: usize = OUT_QUEUE + 2 * (MAX_PIPE / READ_BUF + 2);
 /// What the card says when that bound is what ended the drain. Silence here
 /// would be a truncation the user cannot see (D9).
 pub const DRAIN_INCOMPLETE_NOTE: &str =
@@ -637,7 +645,7 @@ pub async fn run(
     // One channel, two readers. Both clones must be moved into the tasks so
     // that EOF on both pipes closes the channel — a stray clone here would
     // make the drain below wait out its whole grace period every time.
-    let (out_tx, mut out_rx) = mpsc::channel::<String>(64);
+    let (out_tx, mut out_rx) = mpsc::channel::<String>(OUT_QUEUE);
     match (stdout, stderr) {
         (Some(o), Some(e)) => {
             tokio::spawn(pump(o, out_tx.clone()));
@@ -728,10 +736,10 @@ pub async fn run(
     }
 }
 
-/// Forward `out_rx` until EOF (`true`) or `deadline` (`false`). A starved
-/// process can pass the deadline before the pumps ever ran (#2427), so they
-/// get [`DRAIN_SETTLE_YIELDS`] more turns — turns, not time, so a grandchild
-/// holding the pipes still cannot keep this open.
+/// Forward `out_rx` until EOF or a closed UI (`true`), or until output is cut
+/// off (`false`). A starved process can pass `deadline` before the pumps ever
+/// ran (#2427), so past it they get [`DRAIN_SETTLE_YIELDS`] idle turns and
+/// [`DRAIN_LATE_CHUNKS`] chunks: counts, so a grandchild cannot hold this open.
 async fn drain(
     out_rx: &mut mpsc::Receiver<String>,
     tx: &mpsc::Sender<StreamMsg>,
@@ -740,6 +748,7 @@ async fn drain(
     mut spool: Option<&mut Spool>,
 ) -> bool {
     let mut idle_turns = 0;
+    let mut late_chunks = 0;
     loop {
         let next = match tokio::time::timeout_at(deadline, out_rx.recv()).await {
             Ok(next) => next,
@@ -756,6 +765,8 @@ async fn drain(
         };
         let Some(chunk) = next else { return true };
         idle_turns = 0;
+        // `timeout_at` hands over a ready chunk even past the deadline.
+        late_chunks += usize::from(tokio::time::Instant::now() >= deadline);
         if let Some(s) = spool.as_deref_mut() {
             s.write(&chunk);
         }
@@ -765,6 +776,9 @@ async fn drain(
             .is_err()
         {
             return true; // UI gone; nobody left to tell
+        }
+        if late_chunks > DRAIN_LATE_CHUNKS {
+            return false;
         }
     }
 }
@@ -777,6 +791,8 @@ pub(super) fn alive(pid: u32) -> bool {
     unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
 }
 
+#[cfg(test)]
+mod drain_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

@@ -1093,6 +1093,7 @@ mod turns {
             .iter()
             .map(|t| fx.spec(t, fx.human(t)))
             .collect();
+        let busy_id = specs[2].task_id.clone().unwrap();
         let mut specs = specs.into_iter();
 
         let holder = tokio::spawn({
@@ -1120,6 +1121,11 @@ mod turns {
         .expect("past max_waiting the turn is refused at once, not queued");
         let why = failure_of(third);
         assert!(why.contains("conversation busy"), "{why}");
+        assert_eq!(
+            runner.get_usage(&busy_id),
+            Some(serde_json::json!({"input_tokens": 0, "output_tokens": 0})),
+            "a turn refused as busy is known to have spent nothing"
+        );
 
         gate.add_permits(16);
         reply_of(holder.await.expect("join"));
@@ -1167,8 +1173,20 @@ mod turns {
             .await
         };
 
-        let (id, queued) = start("two");
+        // Its id is one an earlier turn used and was billed under.
+        let two = fx.spec("two", fx.human("two"));
+        let id = two.task_id.clone().unwrap();
+        runner
+            .task_usage
+            .insert(&id, serde_json::json!({"input_tokens": 7}));
+        let r = Arc::clone(&runner);
+        let queued = tokio::spawn(async move { r.run_sync(two).await });
         one_waits().await.expect("the second turn queues");
+        assert_eq!(
+            runner.get_usage(&id),
+            None,
+            "a running turn does not answer with an earlier turn's spend"
+        );
         runner
             .cancel(&id)
             .await
@@ -1181,6 +1199,11 @@ mod turns {
         assert_eq!(
             runner.get_state(&id),
             Some(mur_common::a2a::TaskState::Cancelled)
+        );
+        assert_eq!(
+            runner.get_usage(&id),
+            Some(serde_json::json!({"input_tokens": 0, "output_tokens": 0})),
+            "a turn that never ran is known to have spent nothing"
         );
 
         assert_eq!(cc.locks.waiting(&fx.ch), 0, "its place is free again");
@@ -1198,6 +1221,39 @@ mod turns {
             2,
             "the cancelled turn never reached the model"
         );
+    }
+
+    /// A queued turn can share its id with one still running. If that one ends
+    /// and records its spend first, the queued turn's own end, which spent
+    /// nothing, must not replace it with zero.
+    #[tokio::test]
+    async fn a_cancelled_queued_turn_keeps_the_spend_an_overlapping_turn_recorded() {
+        let fx = Fx::new();
+        let runner = fx.runner(Arc::new(Recorder::default()), None, 1);
+        let cc = runner.channel_conversations.as_ref().expect("served");
+        let held = cc.locks.acquire(&fx.ch).await.expect("free");
+
+        let spec = fx.spec("two", fx.human("two"));
+        let id = spec.task_id.clone().unwrap();
+        let r = Arc::clone(&runner);
+        let queued = tokio::spawn(async move { r.run_sync(spec).await });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while cc.locks.waiting(&fx.ch) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the turn queues");
+
+        // What the overlapping turn under the same id does when it ends.
+        let spent = serde_json::json!({"input_tokens": 7, "output_tokens": 3});
+        runner.task_usage.insert(&id, spent.clone());
+
+        runner.cancel(&id).await.expect("cancellable");
+        let ended = queued.await.expect("join");
+        assert!(matches!(ended, TaskOutcome::Cancelled(_)), "{ended:?}");
+        assert_eq!(runner.get_usage(&id), Some(spent));
+        drop(held);
     }
 
     #[tokio::test]

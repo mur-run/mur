@@ -216,11 +216,7 @@ async fn probe_and_print_anthropic(b: &BackendConfig) {
             println!("  ✓ anthropic model {} reachable at {endpoint}", b.model);
         }
         Ok(Ok(r)) => {
-            println!(
-                "  ✗ anthropic model {} returned {} at {endpoint}",
-                b.model,
-                r.status()
-            );
+            println!("{}", anthropic_failure_line(&b.model, &endpoint, &r));
         }
         Ok(Err(e)) => {
             println!("  ✗ anthropic probe for {} failed: {e}", b.model);
@@ -232,6 +228,15 @@ async fn probe_and_print_anthropic(b: &BackendConfig) {
                 CLOUD_PROBE_TIMEOUT.as_secs()
             );
         }
+    }
+}
+
+fn anthropic_failure_line(model: &str, endpoint: &str, resp: &reqwest::Response) -> String {
+    let status = resp.status();
+    let line = format!("  ✗ anthropic model {model} returned {status} at {endpoint}");
+    match crate::redirect_note::refused_redirect(status, resp.url(), resp.headers()) {
+        Some(note) => format!("{line}: {note}"),
+        None => line,
     }
 }
 
@@ -248,7 +253,10 @@ async fn get_anthropic_model(
         .build()?
         .get(&url)
         .header("x-api-key", key)
-        .header("anthropic-version", "2023-06-01")
+        .header(
+            "anthropic-version",
+            crate::model_discovery::ANTHROPIC_VERSION,
+        )
         .send()
         .await
 }
@@ -290,6 +298,12 @@ async fn probe_and_print_openai_compatible(b: &BackendConfig) {
         OpenAiCompatProbe::BadStatus(status) => {
             println!("  ✗ {} {endpoint}/models returned {status}", b.provider);
         }
+        OpenAiCompatProbe::Redirected { status, detail } => {
+            println!(
+                "  ✗ {} {endpoint}/models returned {status}: {detail}",
+                b.provider
+            );
+        }
         OpenAiCompatProbe::NetworkError(e) => {
             println!("  ✗ {} probe for {} failed: {e}", b.provider, b.model);
         }
@@ -314,6 +328,11 @@ enum OpenAiCompatProbe {
     },
     /// Endpoint reachable but returned a non-2xx status.
     BadStatus(reqwest::StatusCode),
+    /// Endpoint answered with a redirect; `detail` names the target.
+    Redirected {
+        status: reqwest::StatusCode,
+        detail: String,
+    },
     /// Connection/request-level failure (refused, DNS, TLS, ...).
     NetworkError(String),
     /// No response within the probe budget.
@@ -333,7 +352,16 @@ async fn probe_openai_compatible(
     timeout: Duration,
 ) -> OpenAiCompatProbe {
     let url = format!("{}/models", endpoint.trim_end_matches('/'));
-    let mut req = reqwest::Client::new().get(&url);
+    // No redirects, like `OpenAIBackend`: following one here would report an
+    // endpoint healthy that every real call then fails on.
+    let client = match reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => return OpenAiCompatProbe::NetworkError(e.to_string()),
+    };
+    let mut req = client.get(&url);
     if let Some(k) = api_key {
         req = req.header("Authorization", format!("Bearer {k}"));
     }
@@ -347,7 +375,13 @@ async fn probe_openai_compatible(
                 total_models: models.len(),
             }
         }
-        Ok(Ok(resp)) => OpenAiCompatProbe::BadStatus(resp.status()),
+        Ok(Ok(resp)) => {
+            let status = resp.status();
+            match crate::redirect_note::refused_redirect(status, resp.url(), resp.headers()) {
+                Some(detail) => OpenAiCompatProbe::Redirected { status, detail },
+                None => OpenAiCompatProbe::BadStatus(status),
+            }
+        }
         Ok(Err(e)) => OpenAiCompatProbe::NetworkError(e.to_string()),
         Err(_) => OpenAiCompatProbe::TimedOut,
     }
@@ -491,6 +525,87 @@ mod tests {
         let leaked = dest.received_requests().await.unwrap();
         assert!(leaked.is_empty(), "the second host saw {leaked:?}");
         assert_eq!(resp.status(), 302, "the redirect must be reported");
+        let line = anthropic_failure_line("claude-a", &origin.uri(), &resp);
+        assert!(
+            line.contains(&format!("{}/elsewhere", dest.uri())),
+            "the line must name the target: {line}"
+        );
+    }
+
+    /// `OpenAIBackend` follows no redirects, so a probe that did would report
+    /// an endpoint healthy that every real call then fails on.
+    #[tokio::test]
+    async fn openai_probe_reports_a_redirect_instead_of_following_it() {
+        let dest = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"data":[{"id":"m"}]}"#))
+            .mount(&dest)
+            .await;
+        let origin = MockServer::start().await;
+        let target = format!("{}/v1/models", dest.uri());
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(307).insert_header("location", target.as_str()))
+            .mount(&origin)
+            .await;
+
+        let endpoint = format!("{}/v1", origin.uri());
+        let outcome =
+            probe_openai_compatible(&endpoint, "m", Some("test-key"), Duration::from_secs(2)).await;
+
+        let OpenAiCompatProbe::Redirected { status, detail } = outcome else {
+            panic!("expected Redirected, got {outcome:?}");
+        };
+        assert_eq!(status, reqwest::StatusCode::TEMPORARY_REDIRECT);
+        assert!(detail.contains(&target), "must name the target: {detail}");
+        assert!(dest.received_requests().await.unwrap().is_empty());
+    }
+
+    /// `OpenAIBackend` refuses same-origin redirects too.
+    #[tokio::test]
+    async fn openai_probe_reports_a_same_origin_redirect() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(308).insert_header("location", "/v2/models"))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v2/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"data":[{"id":"m"}]}"#))
+            .mount(&server)
+            .await;
+
+        let endpoint = format!("{}/v1", server.uri());
+        let outcome = probe_openai_compatible(&endpoint, "m", None, Duration::from_secs(2)).await;
+
+        let OpenAiCompatProbe::Redirected { status, detail } = outcome else {
+            panic!("expected Redirected, got {outcome:?}");
+        };
+        assert_eq!(status, reqwest::StatusCode::PERMANENT_REDIRECT);
+        let target = format!("{}/v2/models", server.uri());
+        assert!(detail.contains(&target), "must name the target: {detail}");
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn openai_probe_reports_a_redirect_without_a_target_as_bad_status() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(307))
+            .mount(&server)
+            .await;
+
+        let outcome =
+            probe_openai_compatible(&server.uri(), "m", None, Duration::from_secs(2)).await;
+
+        assert!(
+            matches!(
+                outcome,
+                OpenAiCompatProbe::BadStatus(reqwest::StatusCode::TEMPORARY_REDIRECT)
+            ),
+            "got: {outcome:?}"
+        );
     }
 
     #[tokio::test]

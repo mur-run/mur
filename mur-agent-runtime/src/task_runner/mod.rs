@@ -135,6 +135,9 @@ pub enum TaskOutcome {
     Completed(Task),
     Failed(Task),
     Cancelled(Task),
+    /// Refused before it was registered: whatever the runner holds under
+    /// this id (state, usage, contents) belongs to another turn.
+    Refused(Task),
 }
 
 #[derive(Clone)]
@@ -491,8 +494,6 @@ struct LoopExit {
     reason: LoopStop,
     iterations: u32,
 }
-
-impl TaskRunner {}
 
 pub struct AsyncTaskHandle {
     id: String,

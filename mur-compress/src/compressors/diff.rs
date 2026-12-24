@@ -13,13 +13,6 @@ use crate::verdict;
 
 const CONTEXT_KEEP: usize = 3;
 
-/// Starts a file's section, and is all that names a binary or renamed file.
-fn is_file_header(l: &str) -> bool {
-    ["diff --git ", "diff --cc ", "diff --combined "]
-        .iter()
-        .any(|p| l.starts_with(p))
-}
-
 pub fn compress(
     content: &str,
     ctx: &CompressCtx,
@@ -33,17 +26,21 @@ pub fn compress(
     // Only text can say how the command ended; a changed line that mentions a
     // failure is kept anyway and must not use up the rescue budget.
     let text: Vec<usize> = (0..lines.len())
-        .filter(|i| kinds[*i] == Kind::Text)
+        .filter(|i| matches!(kinds[*i], Kind::Text | Kind::Unsure))
         .collect();
     let text_lines: Vec<&str> = text.iter().map(|i| lines[*i]).collect();
-    let verdict = verdict::find(&text_lines);
+    let verdict = verdict::find_in_parts(&text_lines, |i| kinds[text[i]] == Kind::Unsure);
     let rescued: BTreeSet<usize> = verdict.keep.iter().map(|i| text[*i]).collect();
 
     let mut kept: Vec<String> = Vec::new();
     let mut shown = vec![false; lines.len()];
     let mut dropped = 0usize;
     let mut start = 0;
-    for run in kinds.chunk_by(|a, b| a == b) {
+    let shown_as = |kind: &Kind| match kind {
+        Kind::Unsure => Kind::Text,
+        other => *other,
+    };
+    for run in kinds.chunk_by(|a, b| shown_as(a) == shown_as(b)) {
         let end = start + run.len();
         let label = match run[0] {
             Kind::Context => "unchanged lines",
@@ -54,11 +51,12 @@ pub fn compress(
             let keep = match run[0] {
                 Kind::Header | Kind::Change => true,
                 Kind::Context => i < start + CONTEXT_KEEP,
-                Kind::Text => {
+                Kind::Unsure | Kind::Text => {
                     i < start + ctx.config.protect_head_lines
                         || i + ctx.config.protect_tail_lines >= end
                         || rescued.contains(&i)
-                        || is_file_header(line)
+                        // All that names a binary or renamed file.
+                        || hunk::is_file_header(&verdict::strip_ansi(line))
                 }
             };
             if !keep {

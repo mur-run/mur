@@ -197,7 +197,10 @@ fn with_session(rb: reqwest::RequestBuilder, session: &Option<String>) -> reqwes
 /// `text/event-stream` framing.
 pub async fn probe_remote(url: &str, bearer: Option<&str>) -> Result<ProbeOutcome> {
     let url = validate_remote_url(url)?;
-    let http = reqwest::Client::new();
+    // A 307 would re-send the request body to whatever host it names.
+    let http = reqwest::Client::builder()
+        .redirect(mur_agent_runtime::sandbox::reqwest_guard::same_origin_redirect_policy())
+        .build()?;
 
     let mut req = http
         .post(&url)

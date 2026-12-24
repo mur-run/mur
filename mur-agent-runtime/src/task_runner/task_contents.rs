@@ -9,7 +9,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 
-use mur_common::a2a::{Task, TaskState};
+use mur_common::a2a::{Message, Task, TaskState};
 
 use super::{TaskOutcome, TaskRunner, TaskSpec};
 
@@ -55,40 +55,57 @@ impl TaskOutcome {
     /// The task this outcome carries, whatever the ending.
     pub fn task(&self) -> &Task {
         match self {
-            Self::Completed(t) | Self::Failed(t) | Self::Cancelled(t) => t,
+            Self::Completed(t) | Self::Failed(t) | Self::Cancelled(t) | Self::Refused(t) => t,
         }
+    }
+
+    /// [`Self::task`], by value.
+    pub fn into_task(self) -> Task {
+        match self {
+            Self::Completed(t) | Self::Failed(t) | Self::Cancelled(t) | Self::Refused(t) => t,
+        }
+    }
+
+    /// Whether the turn was registered, so the runner's state record under its
+    /// id is its own.
+    pub(crate) fn was_registered(&self) -> bool {
+        !matches!(self, Self::Refused(_))
     }
 }
 
 impl TaskRunner {
-    /// One synchronous turn with its contents recorded: the input as soon as
-    /// the turn starts (so a v1 `Task` of a running turn has its history),
-    /// the result once it ends. The id is minted here when the caller sent
-    /// none, in the same shape `run_sync_inner` would use.
+    /// One synchronous turn with its result recorded once it ends. A refused
+    /// turn records nothing: its id may be one an earlier turn still holds.
+    /// The id is minted here when the caller sent none, in the same shape
+    /// `run_sync_inner` would use.
     pub(super) async fn run_recorded(
         &self,
         mut spec: TaskSpec,
         sink: Option<tokio::sync::mpsc::Sender<crate::llm::StreamDelta>>,
         steer_rx: Option<tokio::sync::mpsc::Receiver<String>>,
     ) -> TaskOutcome {
-        let id = spec
-            .task_id
-            .get_or_insert_with(|| format!("task-{}", uuid::Uuid::now_v7()))
-            .clone();
-        let now = chrono::Utc::now().to_rfc3339();
+        spec.task_id
+            .get_or_insert_with(|| format!("task-{}", uuid::Uuid::now_v7()));
+        let outcome = self.run_sync_inner(spec, sink, steer_rx).await;
+        if outcome.was_registered() {
+            self.task_contents.put(outcome.task().clone());
+        }
+        outcome
+    }
+
+    /// Record the input of a turn that is starting, so a v1 `Task` of a
+    /// running turn has its history.
+    pub(super) fn record_input(&self, id: &str, input: &Message) {
         self.task_contents.put(Task {
-            id,
+            id: id.to_string(),
             state: TaskState::Working,
-            messages: vec![spec.input.clone()],
-            created_at: now,
+            messages: vec![input.clone()],
+            created_at: chrono::Utc::now().to_rfc3339(),
             completed_at: None,
             error: None,
             usage: None,
             artifacts: None,
         });
-        let outcome = self.run_sync_inner(spec, sink, steer_rx).await;
-        self.task_contents.put(outcome.task().clone());
-        outcome
     }
 
     /// The recorded contents of a recent task, for the v1 `Task` shape.

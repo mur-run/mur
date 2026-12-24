@@ -64,13 +64,12 @@ pub async fn discover(http: &reqwest::Client, server_url: &str) -> anyhow::Resul
 
     // Step 2 — fetch AS metadata from the resolved issuer.
     let as_url = pkce::as_metadata_url(&issuer);
-    let body = http
+    let resp = http
         .get(&as_url)
         .send()
         .await
-        .context("AS metadata request failed")?
-        .error_for_status()
-        .context("AS metadata endpoint returned an error status")?
+        .context("AS metadata request failed")?;
+    let body = ensure_success(resp, "AS metadata endpoint returned an error status")?
         .text()
         .await
         .context("AS metadata response unreadable")?;
@@ -97,7 +96,7 @@ pub async fn register_client(
         client_id: String,
     }
 
-    let reg: Reg = http
+    let resp = http
         .post(registration_endpoint)
         .json(&serde_json::json!({
             "client_name": "MUR",
@@ -108,7 +107,8 @@ pub async fn register_client(
         }))
         .send()
         .await
-        .context("dynamic registration request failed")?
+        .context("dynamic registration request failed")?;
+    let reg: Reg = ensure_success(resp, "registration endpoint returned an error status")?
         .json()
         .await
         .context("dynamic registration response missing client_id")?;
@@ -127,6 +127,23 @@ pub struct Tokens {
     /// Seconds until the access token expires (0 = server didn't say).
     #[serde(default)]
     pub expires_in: u64,
+}
+
+/// The response if it is an answer. A redirect that was not followed is an
+/// error too, which `error_for_status` alone would let through.
+///
+/// The status goes in the outermost message, which is all some callers log;
+/// reqwest's own message, one level down, also has the full URL.
+fn ensure_success(
+    resp: reqwest::Response,
+    context: &'static str,
+) -> anyhow::Result<reqwest::Response> {
+    if let Some(refused) = crate::sandbox::reqwest_guard::refused_redirect(&resp) {
+        anyhow::bail!("{context}: {refused}");
+    }
+    let status = resp.status();
+    resp.error_for_status()
+        .with_context(|| format!("{context}: HTTP {status}"))
 }
 
 /// Parse a token-endpoint JSON response (pure, no I/O).
@@ -381,7 +398,7 @@ async fn exchange_code(
     redirect_uri: &str,
     resource: &str,
 ) -> anyhow::Result<Tokens> {
-    let body = http
+    let resp = http
         .post(token_endpoint)
         .form(&[
             ("grant_type", "authorization_code"),
@@ -393,9 +410,8 @@ async fn exchange_code(
         ])
         .send()
         .await
-        .context("token exchange request failed")?
-        .error_for_status()
-        .context("token endpoint returned an error status")?
+        .context("token exchange request failed")?;
+    let body = ensure_success(resp, "token endpoint returned an error status")?
         .text()
         .await
         .context("token exchange response unreadable")?;
@@ -415,7 +431,7 @@ pub async fn refresh(
     client_id: &str,
     refresh_token: &str,
 ) -> anyhow::Result<Tokens> {
-    let body = http
+    let resp = http
         .post(token_endpoint)
         .map_err(anyhow::Error::msg)?
         .form(&[
@@ -425,9 +441,13 @@ pub async fn refresh(
         ])
         .send()
         .await
-        .context("token refresh request failed")?
-        .error_for_status()
-        .context("token endpoint returned an error status on refresh")?
+        // One message, because the caller logs only the outermost. No URL: its
+        // query can hold a secret.
+        .map_err(|e| {
+            let cause = anyhow::Error::from(e.without_url());
+            anyhow::anyhow!("token refresh request failed: {cause:#}")
+        })?;
+    let body = ensure_success(resp, "token endpoint returned an error status on refresh")?
         .text()
         .await
         .context("token refresh response unreadable")?;
@@ -455,6 +475,61 @@ mod tests {
         let m = parse_as_metadata(j).unwrap();
         assert_eq!(m.token_endpoint, "https://a/t");
         assert!(m.registration_endpoint.is_none());
+    }
+
+    /// A refused registration says so, not that `client_id` is missing.
+    #[tokio::test]
+    async fn a_refused_registration_names_the_status() {
+        let srv = httpmock::MockServer::start_async().await;
+        srv.mock_async(|_, then| {
+            then.status(403).body(r#"{"error":"access_denied"}"#);
+        })
+        .await;
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let err = register_client(&http, &srv.url("/register"), "http://127.0.0.1/cb")
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("403"), "{err:#}");
+    }
+
+    /// What `HttpMcpClient` logs for a failed refresh: the outermost message.
+    async fn refresh_failure(token_endpoint: &str) -> String {
+        let http = crate::sandbox::reqwest_guard::GuardedHttpClient::unrestricted(
+            reqwest::Client::builder().no_proxy(),
+        )
+        .unwrap();
+        refresh(&http, token_endpoint, "cid", "rt-secret")
+            .await
+            .unwrap_err()
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn a_failed_refresh_names_the_status_in_its_outermost_message() {
+        let _serial = crate::llm::MOCK_SERVER_LOCK.lock().await;
+        for status in [400, 401, 503] {
+            let srv = httpmock::MockServer::start_async().await;
+            srv.mock_async(|_, then| {
+                then.status(status).body("body-secret");
+            })
+            .await;
+            let msg = refresh_failure(&srv.url("/token?key=url-secret")).await;
+            assert!(msg.contains(&status.to_string()), "{status}: {msg}");
+            assert!(!msg.contains("secret"), "{status}: {msg}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_token_endpoint_says_why_in_its_outermost_message() {
+        // Bound and dropped, so nothing listens on the port.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| l.local_addr())
+            .unwrap()
+            .port();
+        let msg = refresh_failure(&format!("http://127.0.0.1:{port}/token?key=url-secret")).await;
+        // The OS words the refusal itself differently on each platform.
+        assert!(msg.contains("onnect"), "{msg}");
+        assert!(!msg.contains("secret"), "{msg}");
     }
 
     #[test]

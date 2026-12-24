@@ -11,7 +11,8 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-/// Most failure lines (with their context) rescued from one output.
+/// Most failure lines (with their context) rescued from one output, or from
+/// each part of it in [`find_in_parts`].
 const MAX_FAILURE_LINES: usize = 60;
 /// Most passing-summary lines rescued; the last ones win.
 const MAX_SUMMARY_LINES: usize = 10;
@@ -20,8 +21,17 @@ const REASON_LINES: usize = 4;
 /// Longest line shown whole.
 const MAX_LINE_CHARS: usize = 500;
 
-/// Terminal colour and style codes, which sit right against the words matched.
-static ANSI: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\x1b\[[0-9;?]*[ -/]*[@-~]").unwrap());
+/// Terminal codes, which sit right against the words matched: colours and
+/// styles (any parameters ECMA-48 allows, so `38:5:1` too), hyperlinks and
+/// titles, and character sets (`tput sgr0` sends one).
+static ANSI: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"\x1b\[[0-?]*[ -/]*[@-~]",
+        r"|\x1b\][^\x07\x1b]*(\x07|\x1b\\)",
+        r"|\x1b[()][0-9A-Za-z]",
+    ))
+    .unwrap()
+});
 
 /// Matched case-sensitively; see [`is_path_segment`] for what is excluded.
 static FAILURE_WORD: LazyLock<Regex> =
@@ -68,7 +78,7 @@ pub(crate) fn is_compiler_error(line: &str) -> bool {
     COMPILER_ERROR.is_match(line)
 }
 
-fn strip_ansi(line: &str) -> Cow<'_, str> {
+pub(crate) fn strip_ansi(line: &str) -> Cow<'_, str> {
     ANSI.replace_all(line, "")
 }
 
@@ -111,13 +121,20 @@ impl Verdict {
 /// Pick the lines that carry the outcome. Bounded whatever the input: with too
 /// many failures, the first and last ones are kept.
 pub(crate) fn find<S: AsRef<str>>(lines: &[S]) -> Verdict {
+    find_in_parts(lines, |_| false)
+}
+
+/// Like [`find`], but failures on lines that are `unsure` to be output of the
+/// command have a limit of their own, so they cannot crowd out the others.
+pub(crate) fn find_in_parts<S: AsRef<str>>(lines: &[S], unsure: impl Fn(usize) -> bool) -> Verdict {
     let mut failures = BTreeSet::new();
-    let mut wanted = BTreeSet::new();
+    let mut parts = [BTreeSet::new(), BTreeSet::new()];
     let mut summaries = Vec::new();
     for (i, line) in lines.iter().enumerate() {
         let line = &*strip_ansi(line.as_ref());
         if is_failure(line) {
             failures.insert(i);
+            let wanted = &mut parts[usize::from(unsure(i))];
             wanted.insert(i);
             if REASON_FOLLOWS.is_match(line) {
                 wanted.extend(i + 1..(i + 1 + REASON_LINES).min(lines.len()));
@@ -127,14 +144,12 @@ pub(crate) fn find<S: AsRef<str>>(lines: &[S]) -> Verdict {
         }
     }
 
-    let mut keep: BTreeSet<usize> = if wanted.len() > MAX_FAILURE_LINES {
+    let mut keep = BTreeSet::new();
+    for wanted in &parts {
         let half = MAX_FAILURE_LINES / 2;
-        let first = wanted.iter().take(half);
-        let last = wanted.iter().rev().take(MAX_FAILURE_LINES - half);
-        first.chain(last).copied().collect()
-    } else {
-        wanted
-    };
+        keep.extend(wanted.iter().take(half));
+        keep.extend(wanted.iter().rev().take(MAX_FAILURE_LINES - half));
+    }
     keep.extend(summaries.iter().rev().take(MAX_SUMMARY_LINES));
     Verdict { keep, failures }
 }

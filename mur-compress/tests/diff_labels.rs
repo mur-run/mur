@@ -106,6 +106,12 @@ fn assert_honest(input: &str, out: &str) {
     let lines: Vec<&str> = input.lines().collect();
     let mut shown: Vec<&str> = out.lines().collect();
     let footer = shown.pop().unwrap();
+    if shown
+        .last()
+        .is_some_and(|l| l.ends_with(" more failure lines not shown]"))
+    {
+        shown.pop();
+    }
     let (mut pos, mut removed) = (0, 0);
     for line in shown {
         if let Some((n, unchanged)) = marker(line) {
@@ -306,4 +312,333 @@ fn text_around_an_embedded_diff_is_not_called_unchanged() {
     let out = f.check(&format!("{text}{diff}{text}"));
     assert!(out.shortened);
     assert!(out.text.contains("+CHANGED new"), "{}", out.text);
+}
+
+/// A real diff with changes near both ends and 300 lines of context between.
+fn two_changes(f: &Fixture, args: &[&str]) -> String {
+    let body = |w: &str| {
+        format!(
+            "same first\nCHANGED early {w}\n{}CHANGED late {w}\n{}",
+            repeat("same mid", 300),
+            repeat("same end", 100)
+        )
+    };
+    f.commit("a.rs", &body("old"), "base");
+    std::fs::write(f.repo().join("a.rs"), body("new")).unwrap();
+    f.git(args)
+}
+
+const LATE: [&str; 2] = ["CHANGED late old", "CHANGED late new"];
+
+fn assert_shows(out: &Checked, wanted: &[&str]) {
+    for want in wanted {
+        assert!(out.text.contains(want), "lost {want:?} in:\n{}", out.text);
+    }
+}
+
+/// stderr printed into the middle of a hunk does not end it.
+#[test]
+fn output_inside_a_hunk_does_not_hide_later_changes() {
+    let f = Fixture::new();
+    let diff = two_changes(&f, &["diff", "-U400"]);
+    let lines: Vec<&str> = diff.lines().collect();
+    let header = lines.iter().position(|l| l.starts_with("@@ ")).unwrap();
+    // Right after the header, before the first change, after it, and far in.
+    for at in [header + 1, header + 2, header + 4, header + 100] {
+        let (a, b) = lines.split_at(at);
+        let out = f.check(&format!(
+            "{}\nTEXT warning\n{}\n",
+            a.join("\n"),
+            b.join("\n")
+        ));
+        assert_eq!(out.kind, ContentType::GitDiff, "at {at}");
+        assert!(out.shortened);
+        assert_shows(&out, &LATE);
+    }
+}
+
+/// Hand-edited patches often carry stale counts.
+#[test]
+fn a_header_that_counts_too_few_lines_does_not_hide_changes() {
+    let f = Fixture::new();
+    let diff = two_changes(&f, &["diff", "-U400"]);
+    let header = diff.lines().find(|l| l.starts_with("@@ ")).unwrap();
+    for stale in [
+        "@@ -1,3 +1,3 @@",
+        "@@ -1,403 +1,3 @@",
+        "@@ -1,3 +1,403 @@",
+        "@@ -0,0 +0,0 @@",
+        "@@ -0,0 +1,403 @@",
+        "@@ -1,403 +0,0 @@",
+    ] {
+        let out = f.check(&diff.replace(header, stale));
+        assert_eq!(out.kind, ContentType::GitDiff, "{stale}");
+        assert!(out.shortened);
+        assert_shows(&out, &LATE);
+    }
+}
+
+/// `git diff | head; cargo nextest run`: the indented results fit the missing
+/// context exactly, so none of them may be called unchanged.
+#[test]
+fn test_results_after_a_cut_diff_are_not_called_unchanged() {
+    let f = Fixture::new();
+    let diff = two_changes(&f, &["diff", "-U400"]);
+    let cut: Vec<&str> = diff.lines().take(9).collect();
+    let pass = repeat("        PASS [   0.010s] TEXT", 60);
+    let fail = "        FAIL [   0.010s] TEXT broken\n";
+    let summary = "     Summary [   9.1s] 121 tests run: 120 passed, 1 failed\n";
+    let out = f.check(&format!(
+        "{}\n{pass}{fail}{pass}{summary}{pass}",
+        cut.join("\n")
+    ));
+    assert_eq!(out.kind, ContentType::GitDiff);
+    assert!(out.shortened);
+    assert_shows(&out, &[fail.trim(), summary.trim()]);
+}
+
+#[test]
+fn coloured_diff_is_a_diff() {
+    let f = Fixture::new();
+    let diff = two_changes(&f, &["diff", "--color=always", "-U400"]);
+    assert!(diff.contains("\x1b["), "{diff}");
+    let out = f.check(&diff);
+    assert_eq!(out.kind, ContentType::GitDiff);
+    assert!(out.shortened);
+    assert_shows(&out, &LATE);
+    assert_shows(&out, &["\x1b[", "unchanged lines)"]);
+}
+
+#[test]
+fn crlf_diff_keeps_every_change() {
+    let f = Fixture::new();
+    let diff = two_changes(&f, &["diff", "-U400"]).replace('\n', "\r\n");
+    let out = f.check(&diff);
+    assert_eq!(out.kind, ContentType::GitDiff);
+    assert!(out.shortened);
+    assert_shows(&out, &LATE);
+}
+
+/// A hunk that promises far more lines than follow must not overflow.
+#[test]
+fn absurd_line_counts_are_harmless() {
+    let f = Fixture::new();
+    let diff = two_changes(&f, &["diff", "-U400"]);
+    let header = diff.lines().find(|l| l.starts_with("@@ ")).unwrap();
+    let max = usize::MAX;
+    let out = f.check(&diff.replace(header, &format!("@@ -1,{max} +1,{max} @@")));
+    assert_eq!(out.kind, ContentType::GitDiff);
+    assert_shows(&out, &LATE);
+    // Too big to be a number at all: not a hunk, and not a panic.
+    f.check(&diff.replace(header, &format!("@@ -1,{max}0 +1,{max}0 @@")));
+}
+
+/// Output after a finished diff is still shortened, bullets and all.
+#[test]
+fn a_finished_diff_does_not_keep_all_later_dashes() {
+    let f = Fixture::new();
+    let diff = two_changes(&f, &["diff"]);
+    let out = f.check(&format!(
+        "{diff}TEXT total\n{}",
+        repeat("-rw-r--r-- TEXT", 300)
+    ));
+    assert_eq!(out.kind, ContentType::GitDiff);
+    assert!(out.shortened);
+}
+
+/// Results that outnumber the missing lines use up the hunk's count, so it looks
+/// complete. The surplus gives it away.
+#[test]
+fn test_results_that_fill_a_cut_hunk_are_not_called_unchanged() {
+    let f = Fixture::new();
+    let diff = two_changes(&f, &["diff", "-U30"]);
+    let cut: Vec<&str> = diff.lines().take(9).collect();
+    let fail = "        FAIL [   0.010s] TEXT broken\n";
+    let pass = repeat("        PASS [   0.010s] TEXT", 200);
+    for before in [5, 15, 30, 100] {
+        let head = repeat("        PASS [   0.010s] TEXT", before);
+        let out = f.check(&format!("{}\n{head}{fail}{pass}", cut.join("\n")));
+        assert!(out.shortened);
+        assert_shows(&out, &[fail.trim()]);
+    }
+}
+
+/// Being careful must not cost whole diffs their "unchanged" labels.
+#[test]
+fn whole_hunks_still_call_their_context_unchanged() {
+    let f = Fixture::new();
+    let diff = two_changes(&f, &["diff", "-U400"]);
+    let plain = &diff[diff.find("--- ").unwrap()..];
+    for input in [
+        diff.clone(),
+        format!("{diff}\ncommit TEXT\n"),
+        format!("{diff}{diff}"),
+        format!("{plain}{plain}"),
+    ] {
+        let hunks = input.matches("\n@@ ").count();
+        let out = f.check(&input);
+        assert_eq!(out.text.matches("unchanged lines)").count(), 2 * hunks);
+    }
+}
+
+/// The interruption may itself be indented, and so use up the hunk's count
+/// before the hunk's own lines are through.
+#[test]
+fn indented_output_inside_a_hunk_does_not_hide_later_changes() {
+    let f = Fixture::new();
+    let diff = two_changes(&f, &["diff", "-U400"]);
+    let at = diff.find("-CHANGED late").unwrap();
+    let (a, b) = diff.split_at(at);
+    let trace = repeat("  File \"TEXT.py\", in f", 110);
+    let out = f.check(&format!(
+        "{a}Traceback (most recent call last):\n{trace}ValueError: TEXT\n{b}"
+    ));
+    assert_eq!(out.kind, ContentType::GitDiff);
+    assert!(out.shortened);
+    assert_shows(&out, &LATE);
+}
+
+/// A stale header and an interruption at once.
+#[test]
+fn output_after_a_stale_count_does_not_hide_later_changes() {
+    let f = Fixture::new();
+    let diff = two_changes(&f, &["diff", "-U400"]);
+    let header = diff.lines().find(|l| l.starts_with("@@ ")).unwrap();
+    let stale = diff.replace(header, "@@ -1,3 +1,3 @@");
+    let at = stale.find(" same mid line 50\n").unwrap();
+    let (a, b) = stale.split_at(at);
+    let out = f.check(&format!("{a}TEXT warning\n{b}"));
+    assert_eq!(out.kind, ContentType::GitDiff);
+    assert!(out.shortened);
+    assert_shows(&out, &LATE);
+}
+
+/// A lone hunk header does not turn bullets far below it into changes.
+#[test]
+fn a_stray_hunk_header_does_not_make_a_log_a_diff() {
+    let f = Fixture::new();
+    let log = repeat("INFO TEXT", 500);
+    let bullets = repeat("- TEXT item", 40);
+    let out = f.check(&format!("@@ -1,2 +1,2 @@\n{log}{bullets}"));
+    assert_eq!(out.kind, ContentType::BuildLog);
+}
+
+/// Tools that trim trailing spaces leave `- ` in a merge as a bare `-`.
+#[test]
+fn trimmed_markers_in_a_merge_are_still_changes() {
+    let f = Fixture::new();
+    let context = repeat("  same", 60);
+    let diff = format!(
+        "@@@ -1,161 -1,160 +1,160 @@@\n{context}-\n{context}{}",
+        repeat("  same", 40)
+    );
+    let out = f.check(&diff);
+    assert_eq!(out.kind, ContentType::GitDiff);
+    assert!(out.shortened);
+    assert!(out.text.lines().any(|l| l == "-"), "{}", out.text);
+}
+
+/// Not every tool colours with the same escapes git uses.
+#[test]
+fn other_terminal_escapes_do_not_hide_changes() {
+    let f = Fixture::new();
+    let diff = two_changes(&f, &["diff", "-U400"]);
+    for escape in ["\x1b(B\x1b[m", "\x1b]8;;file:///a\x1b\\", "\x1b]8;;\x07"] {
+        let styled: String = diff.lines().map(|l| format!("{escape}{l}\n")).collect();
+        let out = f.check(&styled);
+        assert_eq!(out.kind, ContentType::GitDiff, "{escape:?}");
+        assert!(out.shortened);
+        assert_shows(&out, &LATE);
+    }
+}
+
+/// Colours may separate their parameters with colons (`38:5:1`).
+#[test]
+fn colon_separated_colours_do_not_hide_anything() {
+    let f = Fixture::new();
+    let diff = two_changes(&f, &["diff", "-U400"]);
+    let styled: String = diff
+        .lines()
+        .map(|l| format!("\x1b[38:5:1m{l}\x1b[0m\n"))
+        .collect();
+    let out = f.check(&styled);
+    assert_eq!(out.kind, ContentType::GitDiff);
+    assert!(out.shortened);
+    assert_shows(&out, &LATE);
+
+    let text = repeat("TEXT", 100);
+    let out = f.check(&format!(
+        "{text}\x1b[38:2::255:0:0mFAIL\x1b[0m broken\n{text}"
+    ));
+    assert!(out.shortened);
+    assert_shows(&out, &["broken"]);
+}
+
+/// A blank line right after the header fits no side of a one-sided hunk, and
+/// uses up the count of a one-line hunk. Neither may hide what follows.
+#[test]
+fn a_blank_line_after_the_header_does_not_hide_changes() {
+    let f = Fixture::new();
+    let text = repeat("TEXT", 80);
+    for (header, body) in [
+        ("@@ -1,2 +0,0 @@", "-CHANGED a\n-CHANGED b\n"),
+        ("@@ -0,0 +1,2 @@", "+CHANGED a\n+CHANGED b\n"),
+        ("@@ -1 +1 @@", "-CHANGED a\n+CHANGED b\n"),
+    ] {
+        for gap in ["\n", "\n\n", "TEXT warning\n\n", "\nTEXT warning\n"] {
+            // Text on both sides, so that no line is kept for its position.
+            let out = f.check(&format!("{text}{header}\n{gap}{body}{text}"));
+            assert_eq!(out.kind, ContentType::GitDiff, "{header} {gap:?}");
+            assert!(out.shortened);
+            assert_shows(&out, &["CHANGED a", "CHANGED b"]);
+        }
+    }
+}
+
+/// Blank lines must not make a stray header reach bullets far below it.
+#[test]
+fn a_stray_header_and_blank_lines_do_not_make_a_log_a_diff() {
+    let f = Fixture::new();
+    let log = repeat("INFO TEXT\n\nINFO TEXT", 200);
+    let bullets = repeat("- TEXT item", 40);
+    for header in ["@@ -1,2 +1,2 @@", "@@ -1,2 +0,0 @@", "@@ -1 +1 @@"] {
+        for gap in [log.as_str(), &"\n".repeat(25)] {
+            let out = f.check(&format!("{header}\n{gap}{bullets}"));
+            assert_ne!(out.kind, ContentType::GitDiff, "{header} {gap:?}");
+        }
+    }
+}
+
+/// Code in a cut hunk that mentions errors must not use up the room for the
+/// failures printed after it.
+#[test]
+fn code_in_a_cut_hunk_does_not_crowd_out_failures() {
+    let f = Fixture::new();
+    let body = |w: &str| format!("CHANGED {w}\n{}", repeat("same ERROR", 300));
+    f.commit("a.rs", &body("old"), "base");
+    std::fs::write(f.repo().join("a.rs"), body("new")).unwrap();
+    let diff = f.git(&["diff", "-U400"]);
+    let cut: Vec<&str> = diff.lines().take(150).collect();
+    let out = f.check(&format!(
+        "{}\n{}",
+        cut.join("\n"),
+        repeat("FAILED TEXT", 50)
+    ));
+    assert_eq!(out.kind, ContentType::GitDiff);
+    assert!(out.shortened);
+    assert_eq!(out.text.matches("FAILED TEXT").count(), 50, "{}", out.text);
+    assert!(out.text.contains("more failure lines not shown]"));
+}
+
+/// An indented reason belongs to the error above it, even inside a hunk.
+#[test]
+fn an_error_inside_a_hunk_keeps_its_indented_reason() {
+    let f = Fixture::new();
+    let diff = two_changes(&f, &["diff", "-U400"]);
+    let at = diff.find(" same mid line 150\n").unwrap();
+    let (a, b) = diff.split_at(at);
+    let out = f.check(&format!("{a}error: TEXT broke\n   --> TEXT why\n{b}"));
+    assert!(out.shortened);
+    assert_shows(&out, &["error: TEXT broke", "TEXT why"]);
+    assert_shows(&out, &LATE);
 }

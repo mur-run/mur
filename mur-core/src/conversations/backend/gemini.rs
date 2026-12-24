@@ -19,8 +19,10 @@ pub struct GeminiBackend {
 
 impl GeminiBackend {
     pub fn new(endpoint: &str, api_key: &str, timeout: Duration) -> Self {
+        // A followed redirect would carry the API key with it.
         let http = reqwest::Client::builder()
             .timeout(timeout)
+            .redirect(mur_agent_runtime::sandbox::reqwest_guard::same_origin_redirect_policy())
             .build()
             .expect("reqwest client build");
         Self {
@@ -115,6 +117,9 @@ impl ChatBackend for GeminiBackend {
             })?;
 
         let status = resp.status();
+        if let Some(e) = BackendError::refused_redirect("gemini", &resp) {
+            return Err(e.into());
+        }
         if !status.is_success() {
             let raw_body = resp.text().await.unwrap_or_default();
             return Err(map_error(status, &raw_body, req.model));
@@ -305,6 +310,48 @@ mod tests {
             r.is_ok(),
             "request should succeed when key matches the query_param matcher"
         );
+    }
+
+    /// The key is in the URL, so a followed redirect hands it over as
+    /// `Referer`, along with the body on a 307.
+    #[tokio::test]
+    async fn a_redirect_to_another_origin_is_not_followed() {
+        let dest = MockServer::start().await;
+        let origin = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                // The server echoes the key back, as one that rewrites only the
+                // host would.
+                ResponseTemplate::new(307).insert_header(
+                    "location",
+                    format!("{}/moved?key=synthetic-key", dest.uri()).as_str(),
+                ),
+            )
+            .mount(&origin)
+            .await;
+        let b = GeminiBackend::new(&origin.uri(), "synthetic-key", Duration::from_secs(5));
+        let err = b.generate(req("gemini-test", "hi")).await.unwrap_err();
+        assert_eq!(origin.received_requests().await.unwrap().len(), 1);
+        let seen = dest.received_requests().await.unwrap();
+        assert!(seen.is_empty(), "the second origin saw {seen:?}");
+        let shown = format!("{err:#}");
+        let target = format!("{}/moved", dest.uri());
+        assert!(
+            matches!(
+                err.downcast_ref::<BackendError>(),
+                Some(BackendError::Redirected {
+                    provider: "gemini",
+                    status: 307,
+                    ..
+                })
+            ),
+            "got: {err:?}"
+        );
+        assert!(
+            shown.contains(&target),
+            "the error must name the target: {shown}"
+        );
+        assert!(!shown.contains("synthetic-key"), "key leaked: {shown}");
     }
 
     #[tokio::test]

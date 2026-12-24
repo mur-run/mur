@@ -95,7 +95,7 @@ pub fn wire_protocol_for(vendor: &str) -> &'static str {
 /// Anthropic requires a dated API version on every request. Pinned, not
 /// configurable: it selects a wire contract, so it moves with the code that
 /// parses the response, never with user config.
-const ANTHROPIC_VERSION: &str = "2023-06-01";
+pub(crate) const ANTHROPIC_VERSION: &str = "2023-06-01";
 
 /// Auth headers for `provider`. Anthropic rejects `Authorization: Bearer` — it
 /// takes `x-api-key` plus `anthropic-version`. Everything else we talk to is
@@ -183,6 +183,11 @@ pub fn discover_models_for(
         // failed". Fail loudly instead.
         let resp = rb.send()?;
         let status = resp.status();
+        if let Some(note) =
+            crate::redirect_note::refused_redirect(status, resp.url(), resp.headers())
+        {
+            anyhow::bail!("{status} from {url_for_err}: {note}");
+        }
         if !status.is_success() {
             let body = resp.text().unwrap_or_default();
             anyhow::bail!(
@@ -502,6 +507,8 @@ mod tests {
             .to_string();
         assert!(dest.accept().is_err(), "the second host was contacted");
         assert!(err.contains("302"), "status must reach the caller: {err}");
+        let target = format!("http://{}/v1/models", dest.local_addr().unwrap());
+        assert!(err.contains(&target), "the target must be named: {err}");
     }
 
     #[test]
