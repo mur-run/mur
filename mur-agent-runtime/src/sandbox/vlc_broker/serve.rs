@@ -53,8 +53,31 @@ fn prepare(argv: &[String]) -> io::Result<(OwnedFd, Grants, Vlc)> {
     let mut raw = Vec::new();
     io::stdin().read_to_end(&mut raw)?;
     let grants: Grants = serde_json::from_slice(&raw)?;
-    let vlc = Vlc::new(&grants.mur_home).map_err(io::Error::other)?;
+    let vlc = agent_vlc(&grants)?;
     Ok((sock, grants, vlc))
+}
+
+/// This agent's own VLC, in a sandbox no wider than the agent's.
+#[cfg(target_os = "macos")]
+fn agent_vlc(grants: &Grants) -> io::Result<Vlc> {
+    let agent = grants
+        .agent_home
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| io::Error::other("the agent home has no name"))?;
+    let owned = grants.clone();
+    let readable = super::confine::readable(grants);
+    let confine =
+        move |launch: &mur_vlc::Launch| super::confine::profile(&owned, &readable, launch);
+    Vlc::confined(&grants.mur_home, agent, Box::new(confine)).map_err(io::Error::other)
+}
+
+/// No verified way to confine VLC here yet, so agents get none.
+#[cfg(not(target_os = "macos"))]
+fn agent_vlc(_: &Grants) -> io::Result<Vlc> {
+    Err(io::Error::other(
+        "agents can control VLC only on macOS for now",
+    ))
 }
 
 /// How often an idle broker checks that a client is left. macOS does not wake

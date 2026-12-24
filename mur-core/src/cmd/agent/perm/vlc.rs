@@ -10,10 +10,10 @@ use crate::cmd::consent::{Consent, literal_yes};
 
 /// Shown before every `allow-vlc`, on the prompt path and the `--yes` path.
 pub(crate) const VLC_GRANT_WARNING: &str = "\
-This lets the agent control VLC, which runs outside the agent's sandbox: open
-media the agent may already read or reach, control playback, and see the
-current frame of whatever is playing. It never gets VLC's password, and
-cannot browse folders or run VLC's stream-output commands.";
+This lets the agent open videos in a VLC of its own, control playback, and see
+the current frame. That VLC is separate from yours and can read only what the
+agent may read. Web addresses inside a video or playlist are limited by port,
+not by site name. The agent never gets VLC's password. macOS only for now.";
 
 pub fn cmd_perm_allow_vlc(name: &str, yes: bool) -> Result<()> {
     let (path, mut profile) = load_profile_for_edit(name)?;

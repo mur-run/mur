@@ -6,11 +6,15 @@
 //! only ask it for the fixed operations in [`mur_vlc::Request`].
 //!
 //! The helper is this binary re-exec'd as `vlc-broker <fd>`. It is not
-//! sandboxed, because VLC must not be. It reads the agent's grants from stdin
+//! sandboxed: a sealed process could not start VLC in a sandbox of its own.
+//! Each agent gets its own VLC, limited to what that agent may reach; see
+//! [`confine`]. The helper reads the agent's grants from stdin
 //! once, so a later profile edit needs a restart, like every other grant.
 //! Only MUR's own MCP server is handed the client end.
 
 pub mod authorize;
+#[cfg(target_os = "macos")]
+mod confine;
 #[cfg(unix)]
 mod serve;
 mod web;

@@ -16,7 +16,7 @@ pub mod wire;
 #[cfg(unix)]
 mod client;
 
-pub use control::Vlc;
+pub use control::{Confine, Launch, Vlc};
 pub use mur_common::media::VlcStatus;
 pub use wire::{Action, Reply, Request};
 
@@ -45,7 +45,7 @@ pub enum VlcError {
         "this agent may not control VLC; the user can allow it with `mur agent perm allow-vlc`"
     )]
     NotGranted,
-    #[error("the VLC broker is not running; restart this agent")]
+    #[error("the VLC broker is not running; restart this agent (agents can use VLC only on macOS)")]
     BrokerDown,
     #[error("the VLC broker did not answer in time")]
     BrokerTimeout,

@@ -1,8 +1,10 @@
 //! Start VLC and drive its HTTP interface. Unsandboxed processes only.
 //!
 //! Everything lives in `<mur_home>/secrets/vlc/`, which every agent's sandbox
-//! denies. The password reaches VLC through a private config file: argv is
-//! readable by any process on the machine.
+//! denies: `user/` for the user's own VLC, `agents/<name>/` for an agent's.
+//! Only `home/` inside it is visible to a confined VLC. The password reaches
+//! VLC through a private config file: argv is readable by any process on the
+//! machine.
 
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, Write};
@@ -32,6 +34,7 @@ const POLL: Duration = Duration::from_millis(100);
 /// `in_play` starts playback asynchronously; nudging sooner races it.
 const AUTOPLAY_GRACE: Duration = Duration::from_millis(600);
 const FRAME_TIMEOUT: Duration = Duration::from_secs(3);
+const CONFIG_PREFIX: &str = "vlcrc-";
 /// A finished PNG ends with this chunk.
 const PNG_END: &[u8] = b"IEND\xaeB`\x82";
 
@@ -40,18 +43,46 @@ const PNG_END: &[u8] = b"IEND\xaeB`\x82";
 struct Endpoint {
     port: u16,
     password: String,
+    /// The sandbox profile it was started with; `None` when unconfined.
+    #[serde(default)]
+    profile: Option<String>,
 }
+
+/// What a sandbox profile has to account for.
+pub struct Launch<'a> {
+    pub program: &'a Path,
+    /// VLC's private, writable directory.
+    pub home: &'a Path,
+    /// Its control interface on loopback.
+    pub port: u16,
+}
+
+/// Builds the sandbox profile for one launch, or refuses it.
+pub type Confine = Box<dyn Fn(&Launch) -> Result<String, String> + Send + Sync>;
 
 pub struct Vlc {
     dir: PathBuf,
+    confine: Option<Confine>,
     http: reqwest::blocking::Client,
 }
 
 impl Vlc {
-    /// Blocking: do not call from an async task.
+    /// The user's own VLC, unconfined. Blocking: do not call from an async task.
     pub fn new(mur_home: &Path) -> Result<Self, VlcError> {
+        Self::at(root(mur_home).join("user"), None)
+    }
+
+    /// The VLC of one agent. It only ever runs under the profile `confine`
+    /// returns for the current grants.
+    #[cfg(target_os = "macos")]
+    pub fn confined(mur_home: &Path, agent: &str, confine: Confine) -> Result<Self, VlcError> {
+        Self::at(root(mur_home).join("agents").join(agent), Some(confine))
+    }
+
+    fn at(dir: PathBuf, confine: Option<Confine>) -> Result<Self, VlcError> {
         Ok(Self {
-            dir: mur_home.join("secrets").join("vlc"),
+            dir,
+            confine,
             // An inherited HTTP_PROXY must never see the password.
             http: reqwest::blocking::Client::builder()
                 .no_proxy()
@@ -120,14 +151,33 @@ impl Vlc {
     }
 
     fn snapshot_dir(&self) -> PathBuf {
-        self.dir.join("snapshots")
+        self.home_dir().join("snapshots")
+    }
+
+    fn home_dir(&self) -> PathBuf {
+        self.dir.join("home")
+    }
+
+    /// The profile for a VLC on `port`. Paths are resolved: the kernel
+    /// compares them that way.
+    fn profile(&self, program: &Path, port: u16) -> Result<Option<String>, VlcError> {
+        let Some(confine) = &self.confine else {
+            return Ok(None);
+        };
+        create_private_dir(&self.home_dir())?;
+        let launch = Launch {
+            program,
+            home: &self.home_dir().canonicalize()?,
+            port,
+        };
+        confine(&launch).map(Some).map_err(VlcError::Refused)
     }
 
     fn endpoint_path(&self) -> PathBuf {
         self.dir.join("endpoint.json")
     }
 
-    /// One VLC for every MUR process: starting it and taking a frame are
+    /// One VLC per directory: starting it and taking a frame are
     /// serialized.
     fn lock(&self) -> Result<File, VlcError> {
         create_private_dir(&self.dir)?;
@@ -143,26 +193,49 @@ impl Vlc {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(VlcError::NotRunning),
             Err(e) => return Err(e.into()),
         };
-        let end = serde_json::from_slice(&raw).map_err(|_| VlcError::NotRunning)?;
+        let end: Endpoint = serde_json::from_slice(&raw).map_err(|_| VlcError::NotRunning)?;
         match self.status_at(&end) {
-            Ok(_) => Ok(end),
+            Ok(_) if self.is_current(&end)? => Ok(end),
+            Ok(_) => {
+                // VLC outlives its agent; one started under other grants must
+                // not be driven again.
+                let _ = self.command(&end, "in_play", &[("input", "vlc://quit")]);
+                Err(VlcError::NotRunning)
+            }
             Err(VlcError::Http(_)) => Err(VlcError::NotRunning),
             Err(e) => Err(e),
         }
+    }
+
+    fn is_current(&self, end: &Endpoint) -> Result<bool, VlcError> {
+        if self.confine.is_none() {
+            return Ok(end.profile.is_none());
+        }
+        let program = find_vlc().ok_or(VlcError::NotInstalled)?;
+        Ok(end.profile.is_some() && end.profile == self.profile(&program, end.port)?)
     }
 
     /// Fresh port and password every time: whoever took the old port since
     /// may have been sent the old password.
     fn start(&self) -> Result<Endpoint, VlcError> {
         let program = find_vlc().ok_or(VlcError::NotInstalled)?;
+        let port = TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
         let end = Endpoint {
-            port: TcpListener::bind("127.0.0.1:0")?.local_addr()?.port(),
+            port,
             password: new_password(),
+            profile: self.profile(&program, port)?,
         };
         create_private_dir(&self.snapshot_dir())?;
-        let config = self.dir.join("vlcrc");
-        write_private(&config, config_text(&end.password).as_bytes())?;
-        let mut child = launch(&program, &config, end.port, &self.snapshot_dir())?;
+        let config = self.write_config(&end)?;
+        let cmd = match &end.profile {
+            Some(profile) => {
+                let path = self.dir.join("vlc.sb");
+                write_private(&path, profile.as_bytes())?;
+                sandboxed(&program, &path, &self.home_dir())
+            }
+            None => Command::new(&program),
+        };
+        let mut child = launch(cmd, &config, port, &self.snapshot_dir())?;
         let deadline = Instant::now() + START_TIMEOUT;
         while self.status_at(&end).is_err() {
             if Instant::now() >= deadline || child.try_wait()?.is_some() {
@@ -176,6 +249,26 @@ impl Vlc {
         // Reap it when the user quits VLC; it may also outlive us.
         std::thread::spawn(move || child.wait());
         Ok(end)
+    }
+
+    /// One file per launch: VLC rewrites its config as it quits, and the one
+    /// being replaced would put its own password back into a shared file.
+    fn write_config(&self, end: &Endpoint) -> io::Result<PathBuf> {
+        let home = self.home_dir();
+        create_private_dir(&home)?;
+        for entry in fs::read_dir(&home)? {
+            let entry = entry?;
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(CONFIG_PREFIX)
+            {
+                fs::remove_file(entry.path())?;
+            }
+        }
+        let path = home.join(format!("{CONFIG_PREFIX}{}", end.port));
+        write_private(&path, config_text(&end.password).as_bytes())?;
+        Ok(path)
     }
 
     fn status_at(&self, end: &Endpoint) -> Result<VlcStatus, VlcError> {
@@ -256,8 +349,23 @@ fn config_text(password: &str) -> String {
     format!("[lua]\nhttp-password={password}\n\n[qt]\nqt-privacy-ask=0\n")
 }
 
-fn launch(program: &Path, config: &Path, port: u16, snapshots: &Path) -> io::Result<Child> {
-    let mut cmd = Command::new(program);
+fn root(mur_home: &Path) -> PathBuf {
+    mur_home.join("secrets").join("vlc")
+}
+
+/// `program` under the profile at `profile`. If the profile cannot be applied
+/// `sandbox-exec` exits and VLC never runs.
+fn sandboxed(program: &Path, profile: &Path, home: &Path) -> Command {
+    let mut cmd = Command::new("/usr/bin/sandbox-exec");
+    cmd.arg("-f")
+        .arg(profile)
+        .arg(program)
+        .env("HOME", home)
+        .env("CFFIXED_USER_HOME", home);
+    cmd
+}
+
+fn launch(mut cmd: Command, config: &Path, port: u16, snapshots: &Path) -> io::Result<Child> {
     cmd.arg("--config")
         .arg(config)
         .args(["--extraintf=http", "--http-host=127.0.0.1"])

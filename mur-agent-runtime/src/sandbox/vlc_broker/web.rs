@@ -4,8 +4,9 @@
 //! would let any allowed host send VLC anywhere. The broker walks the chain
 //! first, checks every hop, and hands VLC the final URL.
 //!
-//! Not covered: a server that answers VLC differently than it answered us, and
-//! addresses inside the media itself (a stream's segments, a web playlist).
+//! Not covered by host name: a server that answers VLC differently than it
+//! answered us, and addresses inside the media itself. Those are limited only
+//! by VLC's sandbox, which knows ports but not names.
 
 use std::net::{IpAddr, ToSocketAddrs};
 use std::time::{Duration, Instant};
@@ -121,6 +122,13 @@ mod tests {
         Url::parse(&url).unwrap()
     }
 
+    /// `127.0.0.1` on the ports of `urls`.
+    fn local(urls: &[&Url]) -> OutboundNetwork {
+        let mut net = net(&["127.0.0.1"]);
+        net.allow_ports = urls.iter().filter_map(|u| u.port()).collect();
+        net
+    }
+
     fn redirect_to(target: &str) -> Url {
         serve(format!("HTTP/1.1 302 Found\r\nLocation: {target}\r\n"))
     }
@@ -129,23 +137,21 @@ mod tests {
     fn an_allowed_redirect_ends_at_its_target() {
         let end = serve("HTTP/1.1 200 OK\r\n".into());
         let start = redirect_to(end.as_str());
-        assert_eq!(
-            settle_with(&net(&["127.0.0.1"]), start, |_| Ok(())).unwrap(),
-            end
-        );
+        let net = local(&[&start, &end]);
+        assert_eq!(settle_with(&net, start, |_| Ok(())).unwrap(), end);
     }
 
     #[test]
     fn a_redirect_off_the_allowlist_is_refused() {
         let start = redirect_to("http://elsewhere.example/v");
-        let err = settle_with(&net(&["127.0.0.1"]), start, |_| Ok(())).unwrap_err();
+        let err = settle_with(&local(&[&start]), start, |_| Ok(())).unwrap_err();
         assert!(err.contains("elsewhere.example"), "{err}");
     }
 
     #[test]
     fn a_redirect_to_another_scheme_is_refused() {
         let start = redirect_to("file:///etc/passwd");
-        let err = settle_with(&net(&["127.0.0.1"]), start, |_| Ok(())).unwrap_err();
+        let err = settle_with(&local(&[&start]), start, |_| Ok(())).unwrap_err();
         assert!(err.contains("file"), "{err}");
     }
 

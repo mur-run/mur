@@ -36,6 +36,7 @@ fn vlc_at(home: &Path, port: u16) -> Vlc {
     let end = Endpoint {
         port,
         password: "pw".into(),
+        profile: None,
     };
     write_private(&vlc.endpoint_path(), &serde_json::to_vec(&end).unwrap()).unwrap();
     vlc
@@ -86,6 +87,24 @@ fn a_half_written_frame_is_not_returned() {
     assert!(got.starts_with(b"\x89PNG"));
 }
 
+/// VLC rewrites its config as it quits, which can be after its replacement's
+/// was written.
+#[test]
+fn a_quitting_vlc_cannot_replace_the_next_ones_password() {
+    let home = tempfile::tempdir().unwrap();
+    let vlc = Vlc::new(home.path()).unwrap();
+    let end = |port, password: &str| Endpoint {
+        port,
+        password: password.into(),
+        profile: None,
+    };
+    let old = vlc.write_config(&end(1001, "old")).unwrap();
+    let new = vlc.write_config(&end(1002, "new")).unwrap();
+    assert!(!old.exists(), "a dead password was left behind");
+    fs::write(&old, config_text("old")).unwrap();
+    assert_eq!(fs::read_to_string(new).unwrap(), config_text("new"));
+}
+
 #[cfg(unix)]
 #[test]
 fn the_password_is_private_on_disk_and_absent_from_argv() {
@@ -105,7 +124,7 @@ fn the_password_is_private_on_disk_and_absent_from_argv() {
     )
     .unwrap();
     fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
-    launch(&program, &config, 1234, dir.path())
+    launch(Command::new(&program), &config, 1234, dir.path())
         .unwrap()
         .wait()
         .unwrap();

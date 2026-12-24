@@ -1,5 +1,5 @@
-//! What the broker lets VLC open. VLC is outside every sandbox, so opening
-//! something for an agent must never reach further than the agent itself can.
+//! What the broker lets an agent ask VLC to open. This gives clear refusals;
+//! what VLC then reads or connects to is limited by [`super::confine`].
 
 use std::path::{Path, PathBuf};
 
@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::sandbox::launch_chain::LaunchChain;
+use crate::sandbox::policy::RESTRICTED_GENERAL_PORTS;
 
 /// The agent's grants, captured before the seal and sent to the broker once.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -18,8 +19,8 @@ pub struct Grants {
     pub outbound: OutboundNetwork,
 }
 
-/// Containers and codecs only. Playlist formats (m3u, xspf, pls, ...) are
-/// left out on purpose: a playlist names further files and VLC options.
+/// Containers and codecs only. This is a hint, not a boundary: VLC detects a
+/// playlist by content whatever its name.
 const MEDIA_EXTENSIONS: &[&str] = &[
     "aac", "aiff", "avi", "flac", "flv", "m2ts", "m4a", "m4v", "mkv", "mov", "mp3", "mp4", "mpeg",
     "mpg", "mts", "oga", "ogg", "ogv", "opus", "ts", "wav", "webm", "wma", "wmv",
@@ -43,18 +44,31 @@ pub fn authorize(grants: &Grants, source: &str) -> Result<String, String> {
 
 pub(super) fn authorize_url(net: &OutboundNetwork, url: &Url) -> Result<(), String> {
     let host = url.host_str().ok_or("the URL names no host")?;
+    let port = url.port_or_known_default().ok_or("the URL names no port")?;
     let allowed = match net.mode {
-        NetworkOutboundMode::Off => false,
+        // VLC cannot be made to use the agent's proxy for https.
+        NetworkOutboundMode::Off | NetworkOutboundMode::ProxyOnly => false,
         NetworkOutboundMode::Unrestricted => true,
-        NetworkOutboundMode::Restricted | NetworkOutboundMode::ProxyOnly => {
-            mur_common::net::host_allowed(host, &net.allow_hosts)
+        NetworkOutboundMode::Restricted => {
+            mur_common::net::host_allowed(host, &net.allow_hosts) && web_ports(net).contains(&port)
         }
     };
     if allowed {
         Ok(())
     } else {
-        Err(format!("this agent's network policy does not allow {host}"))
+        Err(format!(
+            "this agent's network policy does not allow {host}:{port}"
+        ))
     }
+}
+
+/// The ports a restricted agent may reach; the same set as its own sandbox.
+pub(super) fn web_ports(net: &OutboundNetwork) -> Vec<u16> {
+    let mut ports = RESTRICTED_GENERAL_PORTS.to_vec();
+    ports.extend(&net.allow_ports);
+    ports.sort_unstable();
+    ports.dedup();
+    ports
 }
 
 fn authorize_file(grants: &Grants, path: &Path) -> Result<String, String> {
@@ -76,8 +90,6 @@ fn authorize_file(grants: &Grants, path: &Path) -> Result<String, String> {
     if !media {
         return Err("only audio and video files can be opened (no playlists)".into());
     }
-    // The resolved path, so re-pointing a symlink later does not change what
-    // VLC opens. Replacing the file itself in that moment still would.
     Url::from_file_path(&real)
         .map(String::from)
         .map_err(|()| refused())
@@ -187,6 +199,16 @@ mod tests {
         assert!(!check(NetworkOutboundMode::Off, &["*.youtube.com"]));
         assert!(!check(NetworkOutboundMode::Restricted, &["example.com"]));
         assert!(check(NetworkOutboundMode::Restricted, &["*.youtube.com"]));
-        assert!(!check(NetworkOutboundMode::ProxyOnly, &[]));
+        assert!(!check(NetworkOutboundMode::ProxyOnly, &["*.youtube.com"]));
+    }
+
+    #[test]
+    fn a_restricted_agent_reaches_only_its_ports() {
+        let mut f = fixture(NetworkOutboundMode::Restricted, &["example.com"]);
+        f.grants.outbound.allow_ports = vec![9000];
+        let ok = |u| authorize(&f.grants, u).is_ok();
+        assert!(ok("https://example.com/v"));
+        assert!(ok("http://example.com:9000/v"));
+        assert!(!ok("http://example.com:22/v"));
     }
 }

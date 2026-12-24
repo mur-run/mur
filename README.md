@@ -232,7 +232,8 @@ mur pty stop demo
 ```
 
 Controlling VLC (opening videos, playback, explaining the frame on screen) is
-also off by default. The agent never gets VLC's password, only those actions:
+also off by default, and macOS only for now. The agent gets a VLC of its own that
+can read only the files the agent may read:
 
 ```bash
 mur agent perm allow-vlc coach                  # asks you for a literal yes; restart to apply
