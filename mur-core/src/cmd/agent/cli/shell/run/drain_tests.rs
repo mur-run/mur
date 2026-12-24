@@ -28,14 +28,17 @@ async fn drain_ends_while_output_keeps_arriving() {
         .expect("the drain never ended");
     drop(tx);
     assert!(!complete, "output was still arriving");
-    assert_eq!(seen.await.expect("counter"), DRAIN_LATE_CHUNKS);
+    // The chunk that breaks the bound was already read, so it is shown too.
+    assert_eq!(seen.await.expect("counter"), DRAIN_LATE_CHUNKS + 1);
 }
 
-/// The bound must not cost a starved command output it had already written:
-/// a full queue, plus what the pumps still hold, arrives whole.
+/// The bound must not cost a starved command output it had already written.
+/// The worst case: a full queue, and two pipes enlarged to the maximum whose
+/// pumps each hold one chunk and flush a split character at EOF.
 #[tokio::test]
 async fn a_full_backlog_past_the_deadline_is_all_delivered() {
-    const BACKLOG: usize = OUT_QUEUE + OUT_QUEUE / 2;
+    const PER_PIPE: usize = 1 + MAX_PIPE / READ_BUF + 1;
+    const BACKLOG: usize = OUT_QUEUE + 2 * PER_PIPE;
     let (out_tx, mut out_rx) = mpsc::channel::<String>(OUT_QUEUE);
     tokio::spawn(async move {
         for _ in 0..BACKLOG {
