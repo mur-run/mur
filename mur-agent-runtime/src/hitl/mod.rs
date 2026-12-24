@@ -51,9 +51,48 @@ pub fn verdict_word(allow: bool) -> &'static str {
     if allow { "approved" } else { "denied" }
 }
 
-/// Shared map from hitl_id → oneshot sender for approval decisions.
-pub type HitlApprovals = std::sync::Arc<
-    tokio::sync::Mutex<
-        std::collections::HashMap<String, tokio::sync::oneshot::Sender<HitlDecision>>,
-    >,
->;
+/// One approval waiting for an answer, and what its prompt said.
+#[derive(Debug)]
+pub struct WaitingApproval {
+    tx: tokio::sync::oneshot::Sender<HitlDecision>,
+    /// The hash of the prompt as sent, and of its `hitl/pending` entry. A
+    /// surface saw one or the other.
+    shown: [String; 2],
+}
+
+impl WaitingApproval {
+    /// `call` is the call exactly as `tool/approval_needed` sends it, `label`
+    /// the text `hitl/pending` lists it under.
+    pub fn new(
+        tx: tokio::sync::oneshot::Sender<HitlDecision>,
+        call: &serde_json::Value,
+        label: &str,
+    ) -> Self {
+        use mur_common::hitl::shown;
+        let tool = call["tool_name"].as_str().unwrap_or_default();
+        Self {
+            tx,
+            shown: [shown::of_call(call), shown::of_parked(tool, label)],
+        }
+    }
+
+    /// Whether the person who answered was looking at this call. An agent
+    /// that sits between a surface and its own runtime can show one call and
+    /// pass the answer on under another call's id; the proof does not stop
+    /// that, because the answer itself is genuine.
+    pub fn was_shown(&self, presented: Option<&str>) -> bool {
+        presented.is_some_and(|p| self.shown.iter().any(|s| s == p))
+    }
+
+    pub fn send(self, d: HitlDecision) -> Result<(), HitlDecision> {
+        self.tx.send(d)
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.tx.is_closed()
+    }
+}
+
+/// Shared map from hitl_id → the approval waiting under it.
+pub type HitlApprovals =
+    std::sync::Arc<tokio::sync::Mutex<std::collections::HashMap<String, WaitingApproval>>>;

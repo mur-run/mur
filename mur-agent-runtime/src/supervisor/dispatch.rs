@@ -5,16 +5,17 @@ use super::*;
 /// `tool/hitl_respond`: deliver a decision to a pending in-chat tool gate.
 ///
 /// Trust boundary: `surface` is asserted by the caller and is NOT verified
-/// here. What authenticates an allow is the home's approval token, checked by
-/// `authority.check_from`. A trusted shim connection is NOT enough: it may
-/// deny its own turn's approvals, never allow them (#2747). Anything that
-/// holds that token can therefore claim a human surface (`cli`, `hub`, ...)
-/// and have its decision replayed (spec §7). The reviewer / shadow code paths
-/// must never read the approval token nor dial this method; they record
-/// their verdicts through their own channel, under their own surface.
+/// here. What authenticates an allow is the owner proof the dispatcher
+/// checked, judged by `authority.check_from`, and that the prompt the person
+/// saw is the one this call sent (`WaitingApproval::was_shown`). A trusted
+/// shim connection is NOT enough: it may deny its own turn's approvals, never
+/// allow them (#2747). Anything that holds the home's token can therefore
+/// claim a human surface (`cli`, `hub`, ...) and have its decision replayed
+/// (spec §7). The reviewer / shadow code paths must never dial this method;
+/// they record their verdicts through their own channel, under their own
+/// surface.
 pub(super) struct HitlRespondHandler {
-    pub(super) pending_approvals:
-        Arc<Mutex<HashMap<String, oneshot::Sender<crate::hitl::HitlDecision>>>>,
+    pub(super) pending_approvals: crate::hitl::HitlApprovals,
     pub(super) authority: crate::hitl::authority::ApprovalAuthority,
     pub(super) shim_trust: crate::hitl::shim_ticket::ShimTrust,
     /// Where a delivered answer is noted, and a late one looked up.
@@ -45,28 +46,29 @@ impl crate::protocol::a2a_server::MethodHandler for HitlRespondHandler {
         // Checked BEFORE the pending entry is taken: a refused allow must not
         // consume the gate, or a spawned tool could burn the human's answer.
         let trusted_shim = self.shim_trust.authorizes(ctx.conn.as_deref(), &hitl_id);
+        let refuse = |r: crate::hitl::authority::Refusal| {
+            tracing::warn!(hitl_id = %hitl_id, refusal = ?r, "refused a HITL allow");
+            crate::protocol::a2a_server::HandlerError::ApprovalRefused(r.message())
+        };
         self.authority
-            .check_from(
-                allow,
-                p[mur_common::hitl::approval_token::PARAM].as_str(),
-                trusted_shim,
-            )
-            .map_err(|r| {
-                tracing::warn!(hitl_id = %hitl_id, refusal = ?r, "refused an unauthenticated HITL allow");
-                crate::protocol::a2a_server::HandlerError::ApprovalRefused(r.message().to_string())
-            })?;
-        // A deny passes the check above unauthenticated, but its surface is
+            .check_from(allow, ctx.answer_proof, trusted_shim)
+            .map_err(refuse)?;
+        let mut approvals = self.pending_approvals.lock().await;
+        let was_shown = approvals
+            .get(&hitl_id)
+            .map(|w| w.was_shown(p[mur_common::hitl::shown::PARAM].as_str()));
+        if allow && was_shown == Some(false) {
+            return Err(refuse(crate::hitl::authority::Refusal::WrongPrompt));
+        }
+        // A deny passes the checks above unauthenticated, but its surface is
         // only a claim. Remembered under a human surface it would replay for
         // the full TTL as the owner's decision, so anyone who can reach the
         // socket could plant one (#2637). It still blocks this request; it
-        // is just recorded as a non-human answer.
+        // is just recorded as a non-human answer. So is an owner's deny of
+        // another prompt: nobody said no to this call.
         // A trusted shim's deny is an MCP client's answer: pinned to `mcp`
         // whatever it claims, so it is never mistaken for the owner's.
-        if !allow
-            && !self
-                .authority
-                .authenticates(p[mur_common::hitl::approval_token::PARAM].as_str())
-        {
+        if !allow && !(self.authority.authenticates(ctx.answer_proof) && was_shown == Some(true)) {
             surface = Some(
                 if trusted_shim {
                     mur_common::hitl::surface::MCP_SURFACE
@@ -76,8 +78,7 @@ impl crate::protocol::a2a_server::MethodHandler for HitlRespondHandler {
                 .to_string(),
             );
         }
-        let mut approvals = self.pending_approvals.lock().await;
-        let Some(tx) = approvals.remove(&hitl_id) else {
+        let Some(waiting) = approvals.remove(&hitl_id) else {
             // Another surface showing the same prompt answered it first.
             if let Some(allowed) = self.parking.answer_of(&hitl_id) {
                 return Err(crate::protocol::a2a_server::HandlerError::ApprovalAnswered(
@@ -98,10 +99,10 @@ impl crate::protocol::a2a_server::MethodHandler for HitlRespondHandler {
         // it is woken, and a client must then find the answer. Under the lock,
         // so a second answer sees either the entry or this note. A gate that
         // stopped waiting was not answered.
-        if !tx.is_closed() {
+        if !waiting.is_closed() {
             self.parking.note_answer(&hitl_id, allow);
         }
-        let _ = tx.send(crate::hitl::HitlDecision {
+        let _ = waiting.send(crate::hitl::HitlDecision {
             allow,
             reason,
             surface,
@@ -114,8 +115,7 @@ impl crate::protocol::a2a_server::MethodHandler for HitlRespondHandler {
 }
 
 pub(super) struct HitlTestRequestHandler {
-    pub(super) pending_approvals:
-        Arc<Mutex<HashMap<String, oneshot::Sender<crate::hitl::HitlDecision>>>>,
+    pub(super) pending_approvals: crate::hitl::HitlApprovals,
     pub(super) notifier: tokio::sync::mpsc::Sender<serde_json::Value>,
 }
 
@@ -132,10 +132,7 @@ impl crate::protocol::a2a_server::MethodHandler for HitlTestRequestHandler {
         let timeout_secs = p["timeout_secs"].as_u64().unwrap_or(300);
         let hitl_id = uuid::Uuid::now_v7().to_string();
         let (tx, _rx) = oneshot::channel::<crate::hitl::HitlDecision>();
-        self.pending_approvals
-            .lock()
-            .await
-            .insert(hitl_id.clone(), tx);
+        let label = mur_common::hitl::label::decision_label(&tool_name, &tool_input);
         let notification = serde_json::json!({
             "jsonrpc": "2.0",
             "method": "tool/approval_needed",
@@ -147,6 +144,10 @@ impl crate::protocol::a2a_server::MethodHandler for HitlTestRequestHandler {
                 "timeout_ms": timeout_secs * 1000,
             }
         });
+        self.pending_approvals.lock().await.insert(
+            hitl_id.clone(),
+            crate::hitl::WaitingApproval::new(tx, &notification["params"], &label),
+        );
         // Route to the issuing connection when present (diagnostic method, but
         // it must not broadcast to other clients either); fall back otherwise.
         let _ = ctx
@@ -165,7 +166,7 @@ pub(super) fn build_dispatcher(
     runner: &Arc<TaskRunner>,
     mur_home: &Path,
     notifier: tokio::sync::mpsc::Sender<serde_json::Value>,
-    pending_approvals: Arc<Mutex<HashMap<String, oneshot::Sender<crate::hitl::HitlDecision>>>>,
+    pending_approvals: crate::hitl::HitlApprovals,
     identity: &Arc<AgentIdentity>,
     agent_name: &str,
     key_version: u32,
@@ -277,7 +278,7 @@ pub(super) fn build_dispatcher(
         )),
     );
     d.register(
-        "tool/hitl_respond",
+        mur_common::hitl::TOOL_HITL_RESPOND_METHOD,
         Box::new(HitlRespondHandler {
             pending_approvals: pending_approvals.clone(),
             authority: approval_authority.clone(),

@@ -2,9 +2,15 @@
 //!
 //! `tool/hitl_respond` arrives on the agent's own unix socket, and the agent —
 //! plus every process it spawns — can dial that socket too. A deny is harmless
-//! from anyone; an `allow: true` is honoured only when it carries this token.
+//! from anyone; an `allow: true` is honoured only with a proof made from this
+//! token (`crate::owner_call`).
 //!
-//! The token lives at `<mur_home>/secrets/hitl-approval-token`. `secrets/` is
+//! The token itself is never sent. A client finds an agent's socket in a file
+//! the agent can write, so anything a client sends may reach the agent; and
+//! one token serves the whole home, so an agent that had it could approve for
+//! every agent it can reach.
+//!
+//! The token lives in `<mur_home>/secrets/` ([`FILE_NAME`]). `secrets/` is
 //! denied read AND write to every sealed agent (`mur-agent-runtime`,
 //! `sandbox/launch_chain.rs`, `protects_credential`), so the Hub and
 //! `mur agent cli` can read it and the agent cannot. The runtime reads it
@@ -23,16 +29,12 @@
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
-use serde_json::Value;
-
 /// Directory under the MUR home that sealed agents can neither read nor write.
 pub const SECRETS_DIR: &str = "secrets";
 /// File name of the token inside [`SECRETS_DIR`].
 pub const FILE_NAME: &str = "hitl-approval-token-v2";
 /// The token file of earlier versions. Never read, only deleted.
 pub const RETIRED_FILE_NAME: &str = "hitl-approval-token";
-/// The `tool/hitl_respond` param that carries the token.
-pub const PARAM: &str = "approval_token";
 /// Random bytes in a token. Stored hex-encoded, so the file holds twice this.
 const TOKEN_BYTES: usize = 32;
 
@@ -46,7 +48,10 @@ pub fn path(mur_home: &Path) -> PathBuf {
 /// Errors when the file exists but cannot be read, or holds something that is
 /// not a token. An empty or short value is never accepted: an empty token would
 /// match an empty param, which is the same as having no check at all.
-pub fn read(mur_home: &Path) -> io::Result<Option<String>> {
+///
+/// Private to this crate on purpose: a client never needs the token itself,
+/// only a proof made with it (`owner_call`), so none can send it anywhere.
+pub(crate) fn read(mur_home: &Path) -> io::Result<Option<String>> {
     let p = path(mur_home);
     match std::fs::read_to_string(&p) {
         Ok(s) => parse(&s, &p).map(Some),
@@ -93,22 +98,6 @@ fn load_or_create_current(mur_home: &Path) -> io::Result<String> {
     }
 }
 
-/// Put the token on `tool/hitl_respond` params, allow and deny alike.
-///
-/// The runtime accepts a deny from anyone, but it only records the deny's
-/// surface (and so only remembers and replays it as the owner's decision)
-/// when the deny is authenticated (#2637). The token travels the same local
-/// channel an allow already uses. When no token exists yet the params go out
-/// without one and the runtime's refusal says why.
-pub fn attach(params: &mut Value, mur_home: &Path) -> io::Result<()> {
-    if let Some(t) = read(mur_home)?
-        && let Some(obj) = params.as_object_mut()
-    {
-        obj.insert(PARAM.to_string(), Value::String(t));
-    }
-    Ok(())
-}
-
 fn generate() -> String {
     use rand_core::RngCore;
     let mut bytes = [0u8; TOKEN_BYTES];
@@ -149,7 +138,6 @@ pub fn create_private_dir(dir: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     #[test]
     fn creates_once_then_returns_the_same_token() {
@@ -229,30 +217,15 @@ mod tests {
     }
 
     #[test]
-    fn allow_and_deny_both_carry_the_token() {
+    fn signing_an_answer_does_not_create_the_token() {
+        use crate::owner_call::{PARAM, attach_answer};
         let home = tempfile::tempdir().unwrap();
-        let token = load_or_create(home.path()).unwrap();
-
-        let mut allow = json!({ "hitl_id": "h", "allow": true, "surface": "hub" });
-        attach(&mut allow, home.path()).unwrap();
-        assert_eq!(allow[PARAM], token.as_str());
-
-        let mut deny = json!({ "hitl_id": "h", "allow": false, "surface": "hub" });
-        attach(&mut deny, home.path()).unwrap();
-        assert_eq!(
-            deny[PARAM],
-            token.as_str(),
-            "a deny carries the token so its surface is trusted (#2637)"
-        );
-    }
-
-    #[test]
-    fn no_token_yet_sends_the_allow_without_one() {
-        let home = tempfile::tempdir().unwrap();
-        let mut allow = json!({ "hitl_id": "h", "allow": true });
-        attach(&mut allow, home.path()).unwrap();
+        let bare = serde_json::json!({ "hitl_id": "h", "allow": true });
+        let mut allow = bare.clone();
+        let method = crate::hitl::TOOL_HITL_RESPOND_METHOD;
+        attach_answer(&mut allow, home.path(), "a", method).unwrap();
         assert!(allow.get(PARAM).is_none());
-        // The sender must not create it: that is the runtime's job, pre-seal.
+        // Creating it is the runtime's job, before it seals itself.
         assert!(!path(home.path()).exists());
     }
 }

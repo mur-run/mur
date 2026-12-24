@@ -13,25 +13,23 @@ pub const PARAM: &str = "shown_hash";
 /// The fields of one `tool/approval_needed` call that a surface shows or
 /// decides on. `risk` is here because a surface may allow a low tier unasked.
 const CALL_FIELDS: [&str; 4] = ["tool_name", "tool_input", "risk", "prompt"];
-/// The fields of one `hitl/pending` entry that a surface shows.
-const PARKED_FIELDS: [&str; 2] = ["tool_name", "label"];
-
-/// For one call of a `tool/approval_needed` prompt.
+/// For one call of a `tool/approval_needed` prompt. A missing field and `null`
+/// hash alike.
 pub fn of_call(call: &Value) -> String {
-    hash("call", &CALL_FIELDS, call)
+    let shown: serde_json::Map<String, Value> = CALL_FIELDS
+        .iter()
+        .map(|f| (f.to_string(), call.get(*f).cloned().unwrap_or(Value::Null)))
+        .collect();
+    hash("call", shown.into())
 }
 
 /// For one entry of the `hitl/pending` listing, which has no tool input.
-pub fn of_parked(entry: &Value) -> String {
-    hash("parked", &PARKED_FIELDS, entry)
+pub fn of_parked(tool_name: &str, label: &str) -> String {
+    hash("parked", json!({ "tool_name": tool_name, "label": label }))
 }
 
-/// `kind` keeps the two forms apart. A missing field and `null` hash alike.
-fn hash(kind: &str, fields: &[&str], v: &Value) -> String {
-    let shown: serde_json::Map<String, Value> = fields
-        .iter()
-        .map(|f| (f.to_string(), v.get(*f).cloned().unwrap_or(Value::Null)))
-        .collect();
+/// `kind` keeps the two forms apart.
+fn hash(kind: &str, shown: Value) -> String {
     let canon = crate::canonical::canonical_json(&json!({ "kind": kind, "shown": shown }));
     hex::encode(Sha256::digest(&canon))
 }
@@ -80,9 +78,8 @@ mod tests {
     #[test]
     fn a_listing_hash_never_stands_in_for_a_prompt_hash() {
         let entry = json!({ "tool_name": "bash", "label": "bash: ls" });
-        assert_ne!(of_parked(&entry), of_call(&entry));
-        let mut other = entry.clone();
-        other["label"] = json!("bash: rm");
-        assert_ne!(of_parked(&other), of_parked(&entry));
+        assert_ne!(of_parked("bash", "bash: ls"), of_call(&entry));
+        assert_ne!(of_parked("bash", "bash: ls"), of_parked("bash", "bash: rm"));
+        assert_ne!(of_parked("bash", "bash: ls"), of_parked("sh", "bash: ls"));
     }
 }
