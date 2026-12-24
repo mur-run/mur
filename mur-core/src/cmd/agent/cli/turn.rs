@@ -140,12 +140,17 @@ pub(super) async fn submit(app: &mut App, tx: &mpsc::Sender<StreamMsg>) {
     // at-mention C3 (S2): `@<pane agent>[#N] text`. Before the streaming
     // branch, so a `#N` switch is refused rather than steered. A refused
     // mention leaves the composer as typed, to fix the target.
+    let epoch = app.session_epoch;
     let Some(text) = mention_submit::route(app, &trimmed) else {
         return;
     };
     if text.is_empty() && app.pending_image.is_none() {
         // A bare `@a#N`: the switch was the whole request.
         app.clear_input();
+        // Unless that conversation was already in front.
+        if app.session_epoch != epoch {
+            super::open_notice::check_opened(app, tx);
+        }
         return;
     }
     trimmed = text;

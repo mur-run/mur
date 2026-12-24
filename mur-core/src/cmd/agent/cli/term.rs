@@ -216,6 +216,8 @@ pub(super) fn build_app(
 ) -> Result<App> {
     if resume {
         if let Some(info) = persist::latest(home, agent)? {
+            // Before the load: a turn that ends in between is then still noticed.
+            let mid_turn = open_notice::is_running(home, agent, &info.id);
             let turns = persist::load(home, &info.id, agent)?;
             let mut app = App::new(
                 home.to_path_buf(),
@@ -223,6 +225,7 @@ pub(super) fn build_app(
                 Session::open_existing(home, agent, &info.id)?,
                 theme,
             );
+            app.loaded_mid_turn = mid_turn;
             app.load_history(turns);
             app.refresh_channel();
             app.push_system(format!(

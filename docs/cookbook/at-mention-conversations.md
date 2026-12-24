@@ -38,7 +38,8 @@ A murmur pane belongs to one agent, and its channel events are signed with
 that agent's key. So `@` inside murmur only addresses the pane's own agent:
 
 - `@coach#3 text` switches the pane to conversation `#3` and sends `text`.
-  A bare `@coach#3` only switches.
+  A bare `@coach#3` only switches, and says so if the last turn there is still
+  running or waits for your approval.
 - `@coach text` sends `text` in the current conversation.
 - `@other …` sends nothing and shows
   `use: mur agent send '@other' … — this pane is bound to coach`.
