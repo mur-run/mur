@@ -11,7 +11,13 @@ struct Fixture {
 fn fixture(mode: NetworkOutboundMode) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
-    for d in ["open/denied", "closed", "mur/agents/a", "home", "V.app"] {
+    for d in [
+        "open/denied",
+        "closed",
+        "mur/agents/a",
+        "home/snapshots",
+        "V.app",
+    ] {
         std::fs::create_dir_all(root.join(d)).unwrap();
     }
     for f in ["open/a", "open/denied/b", "closed/c", "home/d"] {
@@ -46,21 +52,63 @@ fn profile_of(f: &Fixture) -> String {
     let launch = Launch {
         program: &f.root.join("V.app/player"),
         home: &f.root.join("home"),
+        snapshots: &f.root.join("home/snapshots"),
         port: 4242,
     };
     profile(&f.grants, &readable(&f.grants), &launch).unwrap()
 }
 
-const READ_ENV: &str = "MUR_TEST_CONFINED_READ";
+const PATH_ENV: &str = "MUR_TEST_CONFINED_PATH";
+const OP_ENV: &str = "MUR_TEST_CONFINED_OP";
 
 /// Not a check of its own: the program the next test runs in place of VLC.
 #[test]
-fn confined_reader() {
-    if let Some(path) = std::env::var_os(READ_ENV) {
-        match std::fs::read(path) {
-            Ok(_) => println!("read: ok"),
-            Err(e) => println!("read: {:?}", e.kind()),
-        }
+fn confined_player() {
+    use std::os::unix::ffi::OsStrExt;
+    let Some(path) = std::env::var_os(PATH_ENV).map(PathBuf::from) else {
+        return;
+    };
+    let to = PathBuf::from(std::env::var_os("HOME").unwrap()).join("copy");
+    let cstr = |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes()).unwrap();
+    let got = match std::env::var(OP_ENV).unwrap().as_str() {
+        // Opening is what the kernel decides; reading a terminal would block.
+        "read" => std::fs::File::open(path).map(drop),
+        "write" => std::fs::OpenOptions::new().write(true).open(path).map(drop),
+        "create" => std::fs::write(path, "x"),
+        "link" => std::fs::hard_link(path, to),
+        // SAFETY: both arguments are valid C strings for the call.
+        "clone" => match unsafe { libc::clonefile(cstr(&path).as_ptr(), cstr(&to).as_ptr(), 0) } {
+            0 => Ok(()),
+            _ => Err(std::io::Error::last_os_error()),
+        },
+        "rename" => std::fs::rename(path, to),
+        op => panic!("unknown op {op}"),
+    };
+    match got {
+        Ok(()) => println!("result: ok"),
+        Err(e) => println!("result: {:?}", e.kind()),
+    }
+}
+
+/// A terminal of our own, as the user's shell would have: its path and the
+/// descriptors keeping it open.
+fn terminal() -> (PathBuf, [std::os::fd::OwnedFd; 2]) {
+    use std::os::fd::FromRawFd;
+    let (mut master, mut slave) = (0, 0);
+    use std::ptr::null_mut;
+    // SAFETY: the two out-pointers are valid and the rest may be null; on
+    // success both descriptors are ours, and ttyname's buffer is copied.
+    unsafe {
+        let rc = libc::openpty(&mut master, &mut slave, null_mut(), null_mut(), null_mut());
+        assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
+        let name = std::ffi::CStr::from_ptr(libc::ttyname(slave));
+        (
+            PathBuf::from(name.to_str().unwrap()),
+            [
+                std::os::fd::OwnedFd::from_raw_fd(master),
+                std::os::fd::OwnedFd::from_raw_fd(slave),
+            ],
+        )
     }
 }
 
@@ -78,30 +126,81 @@ fn the_kernel_applies_the_agents_file_grants() {
     let player = f.root.join("V.app/player");
     std::fs::copy(std::env::current_exe().unwrap(), &player).unwrap();
     let profile = profile_of(&f);
-    let read = |p: &str| {
+    let run = |op: &str, p: &Path| {
         let out = Command::new("/usr/bin/sandbox-exec")
             .args(["-p", &profile])
             .arg(&player)
-            .args(["confined_reader", "--nocapture", "--test-threads=1"])
-            .env(READ_ENV, f.root.join(p))
+            .args(["confined_player", "--nocapture", "--test-threads=1"])
+            .env(PATH_ENV, p)
+            .env(OP_ENV, op)
+            .env("HOME", f.root.join("home"))
             .current_dir("/")
             .output()
             .unwrap();
         let text = String::from_utf8_lossy(&out.stdout).into_owned();
-        // A player that never ran must not pass for a blocked read.
+        // A player that never ran must not pass for a refusal.
         assert!(
-            text.contains("read: "),
-            "{p}: the player did not run: {out:?}"
+            text.contains("result: "),
+            "{op} {p:?}: the player did not run: {out:?}"
         );
         text
     };
-    for p in ["open/a", "home/d"] {
-        let got = read(p);
-        assert!(got.contains("read: ok"), "{p}: {got}");
+    let (tty, _open) = terminal();
+    for (op, p) in [
+        ("read", f.root.join("open/a")),
+        ("read", f.root.join("home/d")),
+        ("read", "/dev/urandom".into()),
+        ("write", "/dev/null".into()),
+        ("create", f.root.join("home/snapshots/new")),
+    ] {
+        let got = run(op, &p);
+        assert!(got.contains("result: ok"), "{op} {p:?}: {got}");
     }
-    for p in ["closed/c", "open/link", "open/denied/b"] {
-        let got = read(p);
-        assert!(got.contains("read: PermissionDenied"), "{p}: {got}");
+    for (op, p) in [
+        ("read", f.root.join("closed/c")),
+        ("read", f.root.join("open/link")),
+        ("read", f.root.join("open/denied/b")),
+        ("read", "/Library/Preferences".into()),
+        ("read", tty.clone()),
+        ("write", tty),
+        // Another name for a private file, inside the folder VLC may use.
+        ("link", f.root.join("closed/c")),
+        ("clone", f.root.join("closed/c")),
+        // The folders the unconfined broker works in must stay where they are.
+        ("rename", f.root.join("home/snapshots")),
+    ] {
+        let got = run(op, &p);
+        assert!(
+            got.contains("result: PermissionDenied"),
+            "{op} {p:?}: {got}"
+        );
+    }
+}
+
+/// The kernel test cannot run inside a sandbox, so CI and agents also check
+/// the rules themselves.
+#[test]
+fn terminals_stay_closed_whatever_the_agent_may_read() {
+    let mut f = fixture(NetworkOutboundMode::Off);
+    f.grants.filesystem.read.push("/dev".into());
+    let rules = profile_of(&f);
+    let last_dev_allow = rules
+        .rfind("(allow file-read-data (subpath \"/dev\"))")
+        .unwrap();
+    for deny in ["(regex #\"^/dev/ttys[0-9]+$\")", "(literal \"/dev/tty\")"] {
+        let at = rules.find(&format!("(deny file-read* {deny})"));
+        assert!(at.is_some_and(|at| at > last_dev_allow), "{deny}\n{rules}");
+    }
+    for line in rules.lines().filter(|l| l.starts_with("(allow file-write")) {
+        assert!(!line.contains("(subpath \"/dev\")"), "{line}");
+    }
+}
+
+#[test]
+fn system_reads_leave_out_machine_wide_data() {
+    let rules = profile_of(&fixture(NetworkOutboundMode::Off));
+    for p in ["/dev", "/usr", "/Library", "/private/var/db"] {
+        assert!(!rules.contains(&format!("(subpath \"{p}\")")), "{p}");
     }
 }
 

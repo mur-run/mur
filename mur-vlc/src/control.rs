@@ -14,7 +14,8 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use fs2::FileExt;
-use mur_common::media::{VlcStatus, newest_file, parse_status_xml};
+use mur_common::media::{VlcStatus, parse_status_xml};
+use mur_common::pinned_dir::PinnedDir;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 
@@ -34,6 +35,7 @@ const POLL: Duration = Duration::from_millis(100);
 /// `in_play` starts playback asynchronously; nudging sooner races it.
 const AUTOPLAY_GRACE: Duration = Duration::from_millis(600);
 const FRAME_TIMEOUT: Duration = Duration::from_secs(3);
+const SNAPSHOTS: &str = "snapshots";
 const CONFIG_PREFIX: &str = "vlcrc-";
 /// A finished PNG ends with this chunk.
 const PNG_END: &[u8] = b"IEND\xaeB`\x82";
@@ -53,6 +55,8 @@ pub struct Launch<'a> {
     pub program: &'a Path,
     /// VLC's private, writable directory.
     pub home: &'a Path,
+    /// Where in `home` it leaves frames.
+    pub snapshots: &'a Path,
     /// Its control interface on loopback.
     pub port: u16,
 }
@@ -129,19 +133,22 @@ impl Vlc {
     pub fn snapshot(&self) -> Result<File, VlcError> {
         let _lock = self.lock()?;
         let end = self.running()?;
-        let dir = self.snapshot_dir();
+        // VLC can write here and we are not confined: never follow a link.
+        let dir = PinnedDir::open(&self.snapshot_dir())?;
         // With the lock held, whatever appears after this is our frame.
-        while let Some(old) = newest_file(&dir) {
-            fs::remove_file(old)?;
+        for old in regular_files(&dir)? {
+            dir.unlink(&old)?;
         }
         self.command(&end, "snapshot", &[])?;
         let deadline = Instant::now() + FRAME_TIMEOUT;
         loop {
-            if let Some(path) = newest_file(&dir)
-                && let Some(file) = finished_png(&path)?
-            {
-                fs::remove_file(&path)?;
-                return Ok(file);
+            for name in regular_files(&dir)? {
+                if let Some(file) = dir.open_regular(&name)?
+                    && let Some(file) = finished_png(file)?
+                {
+                    dir.unlink(&name)?;
+                    return Ok(file);
+                }
             }
             if Instant::now() >= deadline {
                 return Err(VlcError::NoFrame);
@@ -151,7 +158,7 @@ impl Vlc {
     }
 
     fn snapshot_dir(&self) -> PathBuf {
-        self.home_dir().join("snapshots")
+        self.home_dir().join(SNAPSHOTS)
     }
 
     fn home_dir(&self) -> PathBuf {
@@ -165,9 +172,11 @@ impl Vlc {
             return Ok(None);
         };
         create_private_dir(&self.home_dir())?;
+        let home = self.home_dir().canonicalize()?;
         let launch = Launch {
             program,
-            home: &self.home_dir().canonicalize()?,
+            home: &home,
+            snapshots: &home.join(SNAPSHOTS),
             port,
         };
         confine(&launch).map(Some).map_err(VlcError::Refused)
@@ -324,9 +333,18 @@ fn percent_encode(s: &str) -> String {
         .collect()
 }
 
+fn regular_files(dir: &PinnedDir) -> io::Result<Vec<String>> {
+    let mut out = Vec::new();
+    dir.for_each_entry(|name, regular| {
+        if regular {
+            out.push(name.to_owned());
+        }
+    })?;
+    Ok(out)
+}
+
 /// The file, rewound, once VLC has written all of it.
-fn finished_png(path: &Path) -> io::Result<Option<File>> {
-    let mut file = File::open(path)?;
+fn finished_png(mut file: File) -> io::Result<Option<File>> {
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
     file.rewind()?;
@@ -383,6 +401,13 @@ fn launch(mut cmd: Command, config: &Path, port: u16, snapshots: &Path) -> io::R
 
 fn create_private_dir(dir: &Path) -> io::Result<()> {
     fs::create_dir_all(dir)?;
+    // `create_dir_all` accepts a link, and the chmod below would follow it.
+    if !fs::symlink_metadata(dir)?.is_dir() {
+        return Err(io::Error::other(format!(
+            "{} is not a folder",
+            dir.display()
+        )));
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

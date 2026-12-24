@@ -79,12 +79,63 @@ fn a_half_written_frame_is_not_returned() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("a.png");
     fs::write(&path, b"\x89PNG").unwrap();
-    assert!(finished_png(&path).unwrap().is_none());
+    assert!(finished_png(File::open(&path).unwrap()).unwrap().is_none());
     fs::write(&path, [b"\x89PNG".as_slice(), PNG_END].concat()).unwrap();
     let mut got = Vec::new();
-    let mut file = finished_png(&path).unwrap().unwrap();
+    let mut file = finished_png(File::open(&path).unwrap()).unwrap().unwrap();
     file.read_to_end(&mut got).unwrap();
     assert!(got.starts_with(b"\x89PNG"));
+}
+
+/// A confined VLC writes this folder; the process reading it is not confined.
+#[cfg(unix)]
+#[test]
+fn taking_a_frame_never_follows_a_link_vlc_planted() {
+    use std::os::unix::fs::symlink;
+    let png = [b"\x89PNG".as_slice(), PNG_END].concat();
+    let setup = || {
+        let home = tempfile::tempdir().unwrap();
+        let private = home.path().join("private");
+        fs::create_dir(&private).unwrap();
+        fs::write(private.join("a.png"), &png).unwrap();
+        let (port, _heads) = fake_vlc("<root/>");
+        let vlc = vlc_at(home.path(), port);
+        create_private_dir(&vlc.home_dir()).unwrap();
+        (home, private, vlc, _heads)
+    };
+
+    // The whole folder swapped for a link.
+    let (_home, private, vlc, _heads) = setup();
+    symlink(&private, vlc.snapshot_dir()).unwrap();
+    assert!(vlc.snapshot().is_err());
+    assert!(private.join("a.png").exists(), "deleted through the link");
+
+    // One frame that is a link, planted while we wait for it.
+    let (_home, private, vlc, _heads) = setup();
+    create_private_dir(&vlc.snapshot_dir()).unwrap();
+    let link = vlc.snapshot_dir().join("b.png");
+    let target = private.join("a.png");
+    let planter = std::thread::spawn(move || {
+        std::thread::sleep(POLL * 3);
+        symlink(target, link).unwrap();
+    });
+    let got = vlc.snapshot();
+    planter.join().unwrap();
+    assert!(matches!(got, Err(VlcError::NoFrame)), "{got:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_private_folder_swapped_for_a_link_is_refused() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let dir = tempfile::tempdir().unwrap();
+    let victim = dir.path().join("victim");
+    fs::create_dir(&victim).unwrap();
+    fs::set_permissions(&victim, fs::Permissions::from_mode(0o755)).unwrap();
+    symlink(&victim, dir.path().join("home")).unwrap();
+    assert!(create_private_dir(&dir.path().join("home")).is_err());
+    let mode = fs::metadata(&victim).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o755, "changed through the link");
 }
 
 /// VLC rewrites its config as it quits, which can be after its replacement's

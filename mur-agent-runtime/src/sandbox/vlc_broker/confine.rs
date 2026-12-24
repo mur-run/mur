@@ -11,17 +11,39 @@ use mur_vlc::Launch;
 
 use super::authorize::{Grants, web_ports};
 use crate::sandbox::launch_chain::LaunchChain;
+use crate::sandbox::macos::user_tty_read_denies;
 use crate::sandbox::policy::expand_entitlement_path;
 
-/// What VLC itself needs to run. Verified with VLC 3.0 on macOS.
+/// What VLC and the system frameworks it loads need to run. Not all of
+/// `/Library` or `/private/var/db`: those also hold other programs' data.
 const SYSTEM_READS: &[&str] = &[
     "/System",
-    "/usr",
-    "/Library",
-    "/dev",
+    "/usr/lib",
+    "/usr/share",
     "/private/etc",
-    "/private/var/db",
+    // Fonts, colour profiles, audio and GPU drivers.
+    "/Library/Apple",
+    "/Library/Audio",
+    "/Library/ColorSync",
+    "/Library/Fonts",
+    "/Library/GPUBundles",
+    // Certificates an administrator added, for https.
+    "/Library/Keychains/System.keychain",
+    "/Library/Security/Trust Settings",
+    "/private/var/db/mds",
+    // Compiled shaders, time zones, Rosetta.
+    "/private/var/db/CVMS",
+    "/private/var/db/oah",
+    "/private/var/db/timezone",
+    "/dev/autofs_nowait",
+    "/dev/dtracehelper",
+    "/dev/null",
+    "/dev/random",
+    "/dev/urandom",
+    "/dev/zero",
 ];
+
+const DEVICE_WRITES: &[&str] = &["/dev/dtracehelper", "/dev/null", "/dev/zero"];
 
 /// VLC modules that record the screen, camera or microphone. A playlist can
 /// name them (`screen://`), and a snapshot would hand the result to the agent.
@@ -76,6 +98,7 @@ pub fn profile(grants: &Grants, readable: &[PathBuf], launch: &Launch) -> Result
         out.push(format!("(deny file-read-data (subpath {}))", quote(&p)?));
     }
     out.push(r#"(deny file-read-data (regex #"/identity\.key$"))"#.into());
+    out.extend(user_tty_read_denies());
     out.push(format!(
         "(deny file-read-data file-map-executable (regex #\"{CAPTURE_MODULES}\"))"
     ));
@@ -84,9 +107,18 @@ pub fn profile(grants: &Grants, readable: &[PathBuf], launch: &Launch) -> Result
 
     out.push(format!("(allow file-read-data (subpath {home}))"));
     out.push("(deny file-write*)".into());
+    out.push(format!("(allow file-write* (subpath {home}))"));
+    for p in DEVICE_WRITES {
+        out.push(format!("(allow file-write* (literal \"{p}\"))"));
+    }
+    // The unconfined broker works in these folders: neither may be replaced
+    // by a link to somewhere else.
     out.push(format!(
-        "(allow file-write* (subpath {home}) (subpath \"/dev\"))"
+        "(deny file-write-unlink (literal {home}) (literal {}))",
+        quote(launch.snapshots)?
     ));
+    // Rules go by path, so a second name for a private file would open it.
+    out.push("(deny file-link file-clone)".into());
     out.push("(deny process-exec*)".into());
     out.push(format!(
         "(allow process-exec* (literal {}))",
