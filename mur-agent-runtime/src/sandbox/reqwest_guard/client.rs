@@ -462,15 +462,36 @@ mod guarded_client_tests {
         assert_never_leaves_loopback(2).await;
     }
 
-    /// POST through `loopback_hops` local endpoints, the last of which
-    /// redirects to a permitted remote host.
+    /// POST to a local endpoint that redirects to itself until it has answered
+    /// `loopback_hops` requests, the last time to a permitted remote host. One
+    /// origin throughout, so every hop before the last is followed.
     async fn assert_never_leaves_loopback(loopback_hops: usize) {
         let (dest, dest_rx) = head_listener().await;
-        let mut first =
-            redirecting_listener(format!("http://remote.example:{}/v1", dest.port())).await;
-        for _ in 1..loopback_hops {
-            first = redirecting_listener(format!("http://{first}/v1")).await;
-        }
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let first = l.local_addr().unwrap();
+        let answered = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = answered.clone();
+        tokio::spawn(async move {
+            for hop in 1..=loopback_hops {
+                let Ok((mut s, _)) = l.accept().await else {
+                    return;
+                };
+                let location = if hop < loopback_hops {
+                    format!("/hop{hop}")
+                } else {
+                    format!("http://remote.example:{}/v1", dest.port())
+                };
+                let mut b = [0u8; 2048];
+                let _ = s.read(&mut b).await;
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let r = format!(
+                    "HTTP/1.1 307 Temporary Redirect\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = s.write_all(r.as_bytes()).await;
+                let _ = s.flush().await;
+                let _ = s.shutdown().await;
+            }
+        });
         let resp = post_as_gateway_client(
             reqwest::Client::builder().resolve("remote.example", dest),
             HostGuard::restricted(vec!["remote.example".into()]),
@@ -483,6 +504,11 @@ mod guarded_client_tests {
             "the remote host must never be contacted, it saw: {leaked:?}"
         );
         assert_eq!(resp.status(), 307, "the redirect must be surfaced");
+        assert_eq!(
+            answered.load(std::sync::atomic::Ordering::SeqCst),
+            loopback_hops,
+            "the redirect off this machine must be the one refused"
+        );
     }
 
     #[test]
