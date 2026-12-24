@@ -520,46 +520,83 @@ async fn rotated_tokens_are_saved_to_the_keychain() {
     assert_eq!(get("s.access").as_deref(), Some("AT1"));
 }
 
-/// An unanswered keychain prompt must not stop later refreshes, and the
-/// write it held up must not land on top of a newer token.
-#[tokio::test]
-async fn a_stuck_keychain_write_does_not_block_later_refreshes() {
-    let _env = mur_common::test_env::EnvGuard::set([(mur_common::secret::ENV_KEYCHAIN_ALLOW, "1")]);
-    let saved = Saved::default();
-    let (release, stalled) = std::sync::mpsc::channel();
-    let stall = Arc::new(Mutex::new(Some(stalled)));
-    keyring::set_default_credential_builder(Box::new(FakeKeychain(saved.clone(), stall)));
-    let item = |account: &str| mur_common::secret::SecretRef::Keychain {
-        service: "mur-mcp-test".into(),
-        account: account.into(),
-    };
+/// A client of a rotating issuer whose first keychain write hangs until
+/// `release` is used or dropped.
+struct StuckKeychain {
+    client: HttpMcpClient,
+    saved: Saved,
+    release: std::sync::mpsc::Sender<()>,
+    _srv: Recorder,
+    _env: mur_common::test_env::EnvGuard,
+}
 
-    let srv = rotating_issuer().await;
-    let base = format!("http://127.0.0.1:{}", srv.addr.port());
-    let token = format!("{base}/token");
-    let ctx = RefreshCtx {
-        refresh_token_ref: item("s.refresh"),
-        access_token_ref: item("s.access"),
-        ..refresh_ctx(token.clone())
-    };
-    let c = client_for(&format!("{base}/mcp"), Some(&token), Some(ctx)).await;
-    let patience = std::time::Duration::from_secs(15);
-    for call in ["first", "second"] {
-        tokio::time::timeout(patience, c.list_tools())
-            .await
-            .unwrap_or_else(|_| panic!("{call} call waited on the keychain"))
-            .unwrap();
+impl StuckKeychain {
+    /// `wait` is how long a refresh waits for its keychain write.
+    async fn start(wait: std::time::Duration) -> Self {
+        let env =
+            mur_common::test_env::EnvGuard::set([(mur_common::secret::ENV_KEYCHAIN_ALLOW, "1")]);
+        let saved = Saved::default();
+        let (release, stalled) = std::sync::mpsc::channel();
+        let stall = Arc::new(Mutex::new(Some(stalled)));
+        keyring::set_default_credential_builder(Box::new(FakeKeychain(saved.clone(), stall)));
+        let item = |account: &str| mur_common::secret::SecretRef::Keychain {
+            service: "mur-mcp-test".into(),
+            account: account.into(),
+        };
+        let srv = rotating_issuer().await;
+        let base = format!("http://127.0.0.1:{}", srv.addr.port());
+        let token = format!("{base}/token");
+        let ctx = RefreshCtx {
+            refresh_token_ref: item("s.refresh"),
+            access_token_ref: item("s.access"),
+            saves: Saves {
+                wait,
+                ..Default::default()
+            },
+            ..refresh_ctx(token.clone())
+        };
+        let client = client_for(&format!("{base}/mcp"), Some(&token), Some(ctx)).await;
+        Self {
+            client,
+            saved,
+            release,
+            _srv: srv,
+            _env: env,
+        }
     }
 
-    release.send(()).unwrap();
-    let get = |account: &str| {
-        let saved = saved.lock().unwrap();
+    fn get(&self, account: &str) -> Option<String> {
+        let saved = self.saved.lock().unwrap();
         saved
             .get(&("mur-mcp-test".to_string(), account.to_string()))
             .map(|v| String::from_utf8_lossy(v).to_string())
-    };
-    tokio::time::timeout(patience, async {
-        while get("s.access").as_deref() != Some("AT2") {
+    }
+}
+
+/// Shorter than the fake keychain's own 30s limit, so a call that waits on
+/// the keychain fails here first.
+const PATIENCE: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// An unanswered keychain prompt must not stop later refreshes or pile up
+/// writers, and the write it held up must not land on top of a newer token.
+#[tokio::test]
+async fn a_stuck_keychain_write_does_not_block_later_refreshes() {
+    const CALLS: usize = 5;
+    let k = StuckKeychain::start(std::time::Duration::from_millis(100)).await;
+    for call in 1..=CALLS {
+        tokio::time::timeout(PATIENCE, k.client.list_tools())
+            .await
+            .unwrap_or_else(|_| panic!("call {call} waited on the keychain"))
+            .unwrap();
+    }
+    // The client, the stuck writer, and one queued behind it.
+    let holders = Arc::strong_count(k.client.refresh.as_ref().unwrap());
+    assert_eq!(holders, 3, "one writer per refresh piled up");
+
+    let _ = k.release.send(());
+    let newest = format!("AT{CALLS}");
+    tokio::time::timeout(PATIENCE, async {
+        while k.get("s.access").as_ref() != Some(&newest) {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     })
@@ -567,8 +604,27 @@ async fn a_stuck_keychain_write_does_not_block_later_refreshes() {
     .expect("the newest access token is saved");
     // Long enough for a late, out-of-order write to show.
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-    assert_eq!(get("s.refresh").as_deref(), Some("RT2"));
-    assert_eq!(get("s.access").as_deref(), Some("AT2"));
+    assert_eq!(k.get("s.refresh"), Some(format!("RT{CALLS}")));
+    assert_eq!(k.get("s.access"), Some(newest));
+}
+
+/// Only the call that refreshed waits for the keychain; others may use the
+/// new token, and refresh again, in the meantime.
+#[tokio::test]
+async fn a_keychain_wait_does_not_hold_up_other_calls() {
+    let k = StuckKeychain::start(HANG * 2).await;
+    let others = async {
+        while k.client.bearer.lock().unwrap().as_deref() != Some("AT1") {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        // Uses up `AT1`, so the next call has to refresh.
+        k.client.list_tools().await.expect("the new token works");
+        k.client.list_tools().await.expect("a second refresh");
+    };
+    tokio::select! {
+        r = k.client.list_tools() => panic!("did not wait for the keychain: {r:?}"),
+        r = tokio::time::timeout(PATIENCE, others) => r.expect("waited on the keychain"),
+    }
 }
 
 /// Entry B's refresh token cannot reach entry A's issuer: B's guard holds
