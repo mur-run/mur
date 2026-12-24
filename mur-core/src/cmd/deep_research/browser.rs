@@ -96,10 +96,10 @@ pub fn lightpanda_render_argv(bin: &str, url: &str) -> Vec<String> {
 }
 
 /// L2 argv for agent-browser + Chrome. Mirrors the chrome branch of the
-/// gateway's `build_fetch_argv` (`mur-research-gateway/src/browser.rs:63`)
-/// minus the stealth `--args`: a loopback page does not need them. The session
-/// is named per process so a leftover smoke session never collides with a
-/// gateway `rg-…` session.
+/// gateway's `build_fetch_argv` (`mur-research-gateway/src/browser.rs`)
+/// minus `--json`, the status check and the stealth `--args`: a loopback page
+/// needs none of them. The session is named per process so a leftover smoke
+/// session never collides with a gateway `rg-…` session.
 pub fn chrome_render_argv(bin: &str, url: &str) -> Vec<String> {
     vec![
         bin.to_string(),
@@ -107,9 +107,13 @@ pub fn chrome_render_argv(bin: &str, url: &str) -> Vec<String> {
         "chrome".to_string(),
         "--session".to_string(),
         smoke_session(),
-        "open".to_string(),
-        url.to_string(),
-        "snapshot".to_string(),
+        // One `batch`, not `open <url> snapshot`: agent-browser ignores the
+        // trailing word there and prints only the title and URL. No quoting:
+        // the URL is our own loopback server's.
+        "batch".to_string(),
+        "--bail".to_string(),
+        format!("open {url}"),
+        "get text body".to_string(),
     ]
 }
 

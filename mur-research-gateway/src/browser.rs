@@ -86,10 +86,33 @@ pub fn build_fetch_argv(url: &str, cfg: &BrowserCfg, want_chrome: bool) -> Vec<S
     }
     a.push("--session".into());
     a.push(session_id(url)); // per-fetch isolation: no shared cookie jars
-    a.push("open".into());
-    a.push(url.to_string());
-    a.push("snapshot".into());
+    a.push("--json".into());
+    // `batch` is what makes this two commands. `open <url> snapshot` is one
+    // `open` whose trailing word is ignored: it exits 0 having printed only
+    // the title and URL.
+    a.push("batch".into());
+    a.push("--bail".into());
+    a.push(format!("open {}", batch_quote(url)));
+    a.push("get text body".into());
+    a.push(format!("eval {}", batch_quote(HTTP_STATUS_JS)));
     a
+}
+
+/// `agent-browser` does not report the HTTP status, so ask the page. Written
+/// not to throw: 0 means "unknown" (older Chrome, or a non-HTTP document).
+const HTTP_STATUS_JS: &str = "performance.getEntriesByType('navigation')[0]?.responseStatus||0";
+
+/// Escape one word for `batch`, which splits each command string the way a
+/// shell would. A normalized URL can still carry a quote or a backslash.
+fn batch_quote(word: &str) -> String {
+    let mut out = String::with_capacity(word.len());
+    for c in word.chars() {
+        if matches!(c, '\\' | '\'' | '"' | ' ') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// Build the `obscura fetch` argv. `--dump markdown` yields cleaner text than
@@ -113,6 +136,12 @@ fn build_obscura_argv(url: &str, proxy: Option<&str>, timeout: Duration) -> Vec<
     a
 }
 
+/// Makes Lightpanda exit [`LIGHTPANDA_HTTP_ERROR_EXIT`] on an HTTP status of
+/// 400 or above. Without it a 403 block page exits 0 and reads as page text.
+/// Added in 0.4.0; see [`rejects_fail_flag`] for older builds.
+const LIGHTPANDA_FAIL_FLAG: &str = "--fail-on-http-error";
+const LIGHTPANDA_HTTP_ERROR_EXIT: i32 = 22;
+
 /// Build the native `lightpanda fetch` argv (drives lightpanda directly, NOT
 /// via agent-browser). `--dump markdown` for clean text; `--http-proxy`
 /// carries the gateway's HTTP_PROXY credential (`http://<token>:x@host:port`)
@@ -127,6 +156,7 @@ fn build_lightpanda_argv(url: &str, proxy: Option<&str>, timeout: Duration) -> V
         "markdown".to_string(),
         "--http-timeout".to_string(),
         timeout.as_millis().to_string(),
+        LIGHTPANDA_FAIL_FLAG.to_string(),
     ];
     if let Some(p) = proxy {
         a.push("--http-proxy".to_string());
@@ -252,7 +282,9 @@ pub fn preflight_from_versions(
     // to Full. Silently proceeding as Full on an unknown version is forbidden
     // (brief: "never silently proceed as Full").
     match ab_version {
-        Some(v) if !version_ge(v, 0, 28) => return Preflight::AgentBrowserTooOld(v.into()),
+        Some(v) if !version_ge(v, MIN_AGENT_BROWSER.0, MIN_AGENT_BROWSER.1) => {
+            return Preflight::AgentBrowserTooOld(v.into());
+        }
         Some(_) => {}
         None => return Preflight::AgentBrowserTooOld("unknown".into()),
     }
@@ -261,6 +293,10 @@ pub fn preflight_from_versions(
     }
     Preflight::Full
 }
+
+/// Oldest `agent-browser` (major, minor) the argv in [`build_fetch_argv`]
+/// is accepted by.
+const MIN_AGENT_BROWSER: (u32, u32) = (0, 28);
 
 fn version_ge(v: &str, maj: u32, min: u32) -> bool {
     let mut it = v.trim_start_matches('v').split('.');
@@ -288,29 +324,141 @@ fn spawn_error_message(bin: &str, e: &std::io::Error) -> String {
     format!("spawn {bin}: {e}")
 }
 
-/// Spawn agent-browser with `argv`, bounded by `timeout` (same source tier-1
-/// uses), and return its stdout. Enforces the tier-1 body cap on stdout so a
-/// runaway render can't buffer unbounded. Shared by `fetch_rendered`/`search`.
-async fn run_agent_browser(
+/// How long an `agent-browser` daemon may sit idle before it exits on its own.
+/// Backstop for the explicit `close`: some versions otherwise never exit, so a
+/// missed close would leave a browser running for good.
+const AGENT_BROWSER_IDLE_MS: &str = "60000";
+
+/// Budget for `agent-browser --version` and for closing a session.
+const AGENT_BROWSER_HOUSEKEEPING: Duration = Duration::from_secs(10);
+
+/// Spawn `bin` with `argv` and collect its output, bounded by `timeout`. The
+/// child never inherits stdin: that is the gateway's own JSON-RPC stream.
+async fn run_browser(
     bin: &str,
     argv: &[String],
     timeout: Duration,
-) -> Result<String, FetchError> {
-    let fut = tokio::process::Command::new(bin).args(argv).output();
+) -> Result<std::process::Output, FetchError> {
+    let fut = tokio::process::Command::new(bin)
+        .args(argv)
+        .env("AGENT_BROWSER_IDLE_TIMEOUT_MS", AGENT_BROWSER_IDLE_MS)
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output();
     let out = tokio::time::timeout(timeout, fut)
         .await
-        .map_err(|_| FetchError::Http("agent-browser timed out".into()))?
+        .map_err(|_| FetchError::Http(format!("{bin} timed out")))?
         .map_err(|e| FetchError::Http(spawn_error_message(bin, &e)))?;
-    if !out.status.success() {
-        return Err(FetchError::Http(
-            String::from_utf8_lossy(&out.stderr).into(),
-        ));
-    }
     // TODO(Phase 3): stream stdout to cap before full buffering.
     if out.stdout.len() > fetcher::MAX_BODY_BYTES {
         return Err(FetchError::TooLarge);
     }
-    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+    Ok(out)
+}
+
+/// Run a native engine (`lightpanda` / `obscura`), whose stdout is the page.
+async fn run_native(bin: &str, argv: &[String], timeout: Duration) -> Result<String, FetchError> {
+    let mut out = run_browser(bin, argv, timeout).await?;
+    if rejects_fail_flag(argv, &out) {
+        let argv: Vec<String> = argv
+            .iter()
+            .filter(|a| *a != LIGHTPANDA_FAIL_FLAG)
+            .cloned()
+            .collect();
+        out = run_browser(bin, &argv, timeout).await?;
+    }
+    if out.status.success() {
+        return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
+    }
+    if argv.iter().any(|a| a == LIGHTPANDA_FAIL_FLAG)
+        && out.status.code() == Some(LIGHTPANDA_HTTP_ERROR_EXIT)
+    {
+        return Err(FetchError::Http(
+            "the site answered with an HTTP error status (400 or above)".into(),
+        ));
+    }
+    Err(FetchError::Http(
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    ))
+}
+
+/// Did this Lightpanda refuse to start because it predates
+/// [`LIGHTPANDA_FAIL_FLAG`]? It exits during argument parsing, before any
+/// request, so running it again without the flag is safe.
+fn rejects_fail_flag(argv: &[String], out: &std::process::Output) -> bool {
+    if out.status.success() || !argv.iter().any(|a| a == LIGHTPANDA_FAIL_FLAG) {
+        return false;
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    stderr.contains("unknown argument") || stderr.contains("UnknownOption")
+}
+
+/// Drive one page through `agent-browser` and return its title and text.
+async fn run_agent_browser(
+    bin: &str,
+    argv: &[String],
+    timeout: Duration,
+) -> Result<(Option<String>, String), FetchError> {
+    let version = run_browser(bin, &["--version".into()], AGENT_BROWSER_HOUSEKEEPING).await?;
+    let version = parse_version(&String::from_utf8_lossy(&version.stdout));
+    if let Some(msg) = too_old_message(version.as_deref()) {
+        return Err(FetchError::Http(msg));
+    }
+    let result = run_browser(bin, argv, timeout).await;
+    // Every fetch opens its own session, and the browser behind it outlives
+    // this command. Close it whatever happened, without making the caller wait.
+    if let Some(session) = argv.windows(2).find(|w| w[0] == "--session") {
+        let (bin, mut close) = (bin.to_string(), session.to_vec());
+        close.push("close".into());
+        tokio::spawn(async move { run_browser(&bin, &close, AGENT_BROWSER_HOUSEKEEPING).await });
+    }
+    let out = result?;
+    parse_batch_output(
+        &String::from_utf8_lossy(&out.stdout),
+        &String::from_utf8_lossy(&out.stderr),
+    )
+    .map_err(FetchError::Http)
+}
+
+/// Why this `agent-browser` cannot be used, or `None` when it can. An
+/// unreadable version counts as too old, matching `preflight_from_versions`.
+fn too_old_message(version: Option<&str>) -> Option<String> {
+    let (major, minor) = MIN_AGENT_BROWSER;
+    if version.is_some_and(|v| version_ge(v, major, minor)) {
+        return None;
+    }
+    Some(format!(
+        "agent-browser {} is too old for the Chrome fallback (needs {major}.{minor} or newer). \
+         Upgrade it with `npm i -g agent-browser@latest`, then `agent-browser install`.",
+        version.unwrap_or("(unknown version)")
+    ))
+}
+
+/// Read `batch --json` output: an array with one record per command, or a
+/// single error object when the browser failed to launch. Under `--json`
+/// errors are reported on stdout, so the exit code alone says too little.
+fn parse_batch_output(stdout: &str, stderr: &str) -> Result<(Option<String>, String), String> {
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(stdout.trim()) else {
+        let detail = [stderr, stdout].into_iter().find(|s| !s.trim().is_empty());
+        return Err(match detail {
+            Some(d) => format!("agent-browser: {}", d.trim()),
+            None => "agent-browser printed nothing".to_string(),
+        });
+    };
+    let single = std::slice::from_ref(&json);
+    let records = json.as_array().map_or(single, Vec::as_slice);
+    if let Some(failed) = records.iter().find(|r| r["success"] != true) {
+        let why = failed["error"].as_str().unwrap_or("unknown error");
+        return Err(format!("agent-browser: {why}"));
+    }
+    let field = |name: &str| records.iter().find_map(|r| r["result"][name].as_str());
+    let status = records.iter().find_map(|r| r["result"]["result"].as_u64());
+    if let Some(status) = status.filter(|s| *s >= 400) {
+        return Err(format!("the site answered Chrome with HTTP {status}"));
+    }
+    let text = field("text").ok_or("agent-browser returned no page text")?;
+    let title = field("title").filter(|t| !t.is_empty());
+    Ok((title.map(str::to_string), text.to_string()))
 }
 
 /// Is the `agent-browser` wrapper resolvable as an executable?
@@ -408,11 +556,16 @@ pub async fn fetch_rendered(
         proxy.as_deref(),
         timeout,
     );
-    let text = run_agent_browser(&bin, &argv, timeout).await?;
+    // Only the agent-browser wrapper is ever asked for a `--session`.
+    let (title, text) = if argv.iter().any(|a| a == "--session") {
+        run_agent_browser(&bin, &argv, timeout).await?
+    } else {
+        (None, run_native(&bin, &argv, timeout).await?)
+    };
     Ok(FetchResult {
         url: screened.to_string(),
         status: 200,
-        title: None,
+        title,
         text,
         tier,
     })

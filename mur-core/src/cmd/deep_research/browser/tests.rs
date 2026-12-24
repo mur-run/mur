@@ -388,7 +388,7 @@ fn lightpanda_render_argv_fetches_markdown_without_proxy_or_private_block() {
 }
 
 #[test]
-fn chrome_render_argv_opens_and_snapshots_without_stealth_or_executable_path() {
+fn chrome_render_argv_opens_and_reads_the_page_without_stealth_or_executable_path() {
     let argv = chrome_render_argv("/usr/local/bin/agent-browser", "http://127.0.0.1:9/");
     assert_eq!(argv[0], "/usr/local/bin/agent-browser");
     assert!(
@@ -402,9 +402,12 @@ fn chrome_render_argv_opens_and_snapshots_without_stealth_or_executable_path() {
         argv.windows(2)
             .any(|w| w[0] == "--session" && w[1] == format!("mur-smoke-{}", std::process::id()))
     );
-    let open = argv.iter().position(|a| a == "open").expect("open");
-    assert_eq!(argv[open + 1], "http://127.0.0.1:9/");
-    assert_eq!(argv.last().map(String::as_str), Some("snapshot"));
+    // Two commands of one `batch`; `open <url> snapshot` never read the page.
+    let batch = argv.iter().position(|a| a == "batch").expect("batch");
+    assert_eq!(
+        argv[batch + 1..],
+        ["--bail", "open http://127.0.0.1:9/", "get text body"]
+    );
 }
 
 #[test]
@@ -421,8 +424,10 @@ fn render_passed_accepts_output_with_the_js_computed_marker() {
     assert!(render_passed("MUR\\-RENDER\\-42\n"));
     // Unescaped (`--dump html`, other versions).
     assert!(render_passed("MUR-RENDER-42\n"));
-    // agent-browser `snapshot` shape.
-    assert!(render_passed("- document:\n  - generic: MUR-RENDER-42\n"));
+    // agent-browser `batch` shape: the `open` result, then the page text.
+    assert!(render_passed(
+        "✓ \n  http://127.0.0.1:9/\n\nMUR-RENDER-42\n"
+    ));
 }
 
 #[test]
@@ -538,8 +543,9 @@ type Calls = Vec<(Vec<String>, Duration)>;
 
 fn loopback_url_in(argv: &[String]) -> String {
     argv.iter()
+        .map(|a| a.strip_prefix("open ").unwrap_or(a))
         .find(|a| a.starts_with("http://127.0.0.1:"))
-        .cloned()
+        .map(str::to_string)
         .expect("the render argv carries the loopback url")
 }
 

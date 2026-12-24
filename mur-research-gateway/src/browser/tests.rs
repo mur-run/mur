@@ -373,3 +373,130 @@ fn agent_browser_available_checks_path_and_disk() {
     };
     assert!(!agent_browser_available(&empty));
 }
+
+#[test]
+fn agent_browser_argv_opens_then_reads_the_page_in_one_batch() {
+    let cfg = BrowserCfg {
+        agent_browser_bin: "agent-browser".into(),
+        lightpanda_path: None,
+        chrome_stealth_args: String::new(),
+        render_engine: RenderEngine::AgentBrowser,
+        obscura_path: None,
+    };
+    let argv = build_fetch_argv("https://example.com/?q=it's\\x", &cfg, true);
+    assert!(argv.iter().any(|a| a == "--json"));
+    let batch = argv.iter().position(|a| a == "batch").expect("batch");
+    assert_eq!(
+        argv[batch + 1..],
+        [
+            "--bail",
+            r"open https://example.com/?q=it\'s\\x",
+            "get text body",
+            r"eval performance.getEntriesByType(\'navigation\')[0]?.responseStatus||0"
+        ]
+    );
+}
+
+#[test]
+fn a_chrome_error_page_is_a_failure_but_an_unknown_status_is_not() {
+    let out = |status: u32| {
+        format!(
+            r#"[{{"success":true,"result":{{"url":"u","title":"T"}}}},
+            {{"success":true,"result":{{"text":"body"}}}},
+            {{"success":true,"result":{{"result":{status},"origin":"u"}}}}]"#
+        )
+    };
+    assert_eq!(
+        parse_batch_output(&out(403), ""),
+        Err("the site answered Chrome with HTTP 403".into())
+    );
+    assert!(parse_batch_output(&out(200), "").is_ok());
+    assert!(parse_batch_output(&out(0), "").is_ok());
+}
+
+#[test]
+fn batch_output_yields_title_and_text() {
+    let out = r#"[{"command":["open","u"],"success":true,"result":{"url":"u","title":"T"},"error":null},
+        {"command":["get","text","body"],"success":true,"result":{"text":"Hello","origin":"u"},"error":null}]"#;
+    assert_eq!(
+        parse_batch_output(out, ""),
+        Ok((Some("T".into()), "Hello".into()))
+    );
+}
+
+#[test]
+fn batch_output_failures_are_errors_not_page_text() {
+    let nav =
+        r#"[{"command":["open","u"],"success":false,"result":null,"error":"net::ERR_FAILED"}]"#;
+    assert_eq!(
+        parse_batch_output(nav, ""),
+        Err("agent-browser: net::ERR_FAILED".into())
+    );
+    // The browser never launched: one object, not an array.
+    let launch = r#"{"success":false,"error":"Chrome not found"}"#;
+    assert_eq!(
+        parse_batch_output(launch, ""),
+        Err("agent-browser: Chrome not found".into())
+    );
+    // Opened, but nothing read the page: the bug this replaced.
+    let open_only = r#"[{"success":true,"result":{"url":"u","title":"T"}}]"#;
+    assert!(parse_batch_output(open_only, "").is_err());
+    assert_eq!(
+        parse_batch_output("", "boom\n"),
+        Err("agent-browser: boom".into())
+    );
+}
+
+#[test]
+fn an_old_or_unreadable_agent_browser_is_refused_with_the_upgrade_command() {
+    let msg = too_old_message(Some("0.13.0")).expect("0.13.0 is too old");
+    assert!(msg.contains("0.13.0") && msg.contains("npm i -g agent-browser@latest"));
+    assert!(too_old_message(None).is_some());
+    assert_eq!(too_old_message(Some("0.28.0")), None);
+    assert_eq!(too_old_message(Some("0.45.1")), None);
+}
+
+/// Stand-in browsers, so the spawn path runs without a real one.
+#[cfg(unix)]
+mod spawned {
+    use super::*;
+
+    const TIMEOUT: Duration = Duration::from_secs(20);
+
+    /// `sh -c <script> <argv…>`: the script sees the engine argv as `$0 $1…`.
+    fn sh(script: &str, argv: Vec<String>) -> Vec<String> {
+        [vec!["-c".to_string(), script.to_string()], argv].concat()
+    }
+
+    fn lightpanda_argv() -> Vec<String> {
+        build_lightpanda_argv("https://example.com/", None, TIMEOUT)
+    }
+
+    #[tokio::test]
+    async fn a_lightpanda_error_page_is_a_failure() {
+        let argv = sh("echo '# Error 403 Forbidden'; exit 22", lightpanda_argv());
+        match run_native("sh", &argv, TIMEOUT).await {
+            Err(FetchError::Http(m)) => assert!(m.contains("HTTP error status"), "{m}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lightpanda_without_the_flag_is_run_again_without_it() {
+        let script = r#"case "$*" in *--fail-on-http-error*)
+            echo 'msg="unknown argument"' >&2; exit 1;; esac; echo page"#;
+        let text = run_native("sh", &sh(script, lightpanda_argv()), TIMEOUT)
+            .await
+            .unwrap();
+        assert_eq!(text, "page\n");
+    }
+
+    #[tokio::test]
+    async fn any_other_lightpanda_failure_is_not_retried() {
+        let argv = sh("echo CouldntResolveHost >&2; exit 1", lightpanda_argv());
+        match run_native("sh", &argv, TIMEOUT).await {
+            Err(FetchError::Http(m)) => assert_eq!(m.trim(), "CouldntResolveHost"),
+            other => panic!("{other:?}"),
+        }
+    }
+}

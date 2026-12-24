@@ -29,6 +29,20 @@ fn should_escalate_to_chrome(result: &Result<fetcher::FetchResult, FetchError>) 
     }
 }
 
+/// When both tiers failed, report both: why Chrome could not help does not
+/// replace why the page needed Chrome in the first place.
+fn keep_first_failure(
+    first: Result<fetcher::FetchResult, FetchError>,
+    chrome: Result<fetcher::FetchResult, FetchError>,
+) -> Result<fetcher::FetchResult, FetchError> {
+    match (first, chrome) {
+        (Err(FetchError::Http(first)), Err(FetchError::Http(chrome))) => Err(FetchError::Http(
+            format!("{}; Chrome fallback: {}", first.trim(), chrome.trim()),
+        )),
+        (_, chrome) => chrome,
+    }
+}
+
 /// Can this config escalate a failed tier-2 render to Chrome (tier 3)?
 ///
 /// - `AgentBrowser`: yes, that wrapper owns the lightpanda(2)→chrome(3) split.
@@ -177,7 +191,8 @@ impl McpServer {
                 && should_escalate_to_chrome(&result)
             {
                 // lightpanda failed or rendered nothing → retry under chrome.
-                result = browser::fetch_rendered(&url, deny, cfg, true, browser_timeout).await;
+                let chrome = browser::fetch_rendered(&url, deny, cfg, true, browser_timeout).await;
+                result = keep_first_failure(result, chrome);
                 tier_label = "fetch (tier 3)";
             }
             return match result {
@@ -295,6 +310,19 @@ mod tests {
         assert!(!should_escalate_to_chrome(&Err(FetchError::Guard(
             crate::net_guard::GuardReject::BadScheme
         ))));
+    }
+
+    #[test]
+    fn a_failed_chrome_fallback_keeps_the_first_reason() {
+        let http = |m: &str| Err(FetchError::Http(m.into()));
+        match keep_first_failure(http("HTTP error status\n"), http("too old")) {
+            Err(FetchError::Http(m)) => {
+                assert_eq!(m, "HTTP error status; Chrome fallback: too old")
+            }
+            other => panic!("{other:?}"),
+        }
+        let ok = keep_first_failure(http("blocked"), rendered("page", 3)).unwrap();
+        assert_eq!((ok.text.as_str(), ok.tier), ("page", 3));
     }
 
     fn browser_cfg(render_engine: crate::browser::RenderEngine) -> crate::browser::BrowserCfg {
