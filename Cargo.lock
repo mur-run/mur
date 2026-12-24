@@ -6747,6 +6747,7 @@ dependencies = [
  "mur-test-log",
  "mur-track",
  "mur-trash",
+ "mur-vlc",
  "ndarray 0.17.2",
  "ort",
  "rand 0.8.6",
@@ -6985,6 +6986,7 @@ dependencies = [
  "mur-test-log",
  "mur-track",
  "mur-trash",
+ "mur-vlc",
  "notify",
  "oauth2",
  "open",
@@ -7289,6 +7291,21 @@ dependencies = [
  "tempfile",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "mur-vlc"
+version = "2.113.0"
+dependencies = [
+ "fs2",
+ "mur-common",
+ "mur-pty",
+ "rand 0.8.6",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.18",
 ]
 
 [[package]]

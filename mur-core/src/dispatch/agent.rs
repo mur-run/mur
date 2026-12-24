@@ -475,6 +475,8 @@ pub(super) async fn run_agent(action: AgentAction) -> Result<()> {
             }
             AgentPermAction::AllowPty { name, yes } => cmd::agent::cmd_perm_allow_pty(&name, yes)?,
             AgentPermAction::DenyPty { name } => cmd::agent::cmd_perm_deny_pty(&name)?,
+            AgentPermAction::AllowVlc { name, yes } => cmd::agent::cmd_perm_allow_vlc(&name, yes)?,
+            AgentPermAction::DenyVlc { name } => cmd::agent::cmd_perm_deny_vlc(&name)?,
             AgentPermAction::SetLimit { name, key, value } => {
                 cmd::agent::cmd_perm_set_limit(&name, &key, value)?
             }

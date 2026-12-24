@@ -171,6 +171,7 @@ fn test_default_entitlements() -> Entitlements {
                 allowed_dirs: vec![],
             },
             pty: false,
+            vlc: false,
         },
         syscalls: SyscallsEntitlement::default(),
         limits: LimitsEntitlement::default(),

@@ -161,12 +161,15 @@ async fn build_refresh_ctx(auth: &Option<McpAuth>) -> Option<super::http_mcp_cli
     let McpAuth::Oauth(o) = auth.as_ref()? else {
         return None;
     };
-    let refresh_token = o.refresh_token.as_ref()?.resolve_to_string().await?;
+    let refresh_token_ref = o.refresh_token.clone()?;
+    let refresh_token = refresh_token_ref.resolve_to_string().await?;
     Some(super::http_mcp_client::RefreshCtx {
         token_endpoint: o.token_endpoint.clone(),
         client_id: o.client_id.clone(),
-        refresh_token,
+        refresh_token: tokio::sync::Mutex::new(refresh_token),
+        refresh_token_ref,
         access_token_ref: o.access_token.clone(),
+        saves: Default::default(),
     })
 }
 
@@ -344,6 +347,8 @@ impl StdioMcpClient {
             std_cmd.env_remove(k);
         }
         std_cmd.envs(serena.env).args(serena.args);
+        #[cfg(unix)]
+        crate::sandbox::vlc_broker::arm_child(&mut std_cmd);
         // Spawn, handing a live browser its profile key (#2369).
         let mut child = state_key::spawn(std_cmd, entry, policy)?;
 

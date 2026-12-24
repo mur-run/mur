@@ -97,6 +97,7 @@ pub(super) async fn event_loop(
     mut panel_rx: mpsc::Receiver<mur_common::panel::HubFrame>,
 ) -> Result<()> {
     let (tx, mut rx) = mpsc::channel::<StreamMsg>(stream::STREAM_CHANNEL_CAP);
+    super::open_notice::check_opened(app, &tx);
     let mut events = EventStream::new();
     let mut spinner = tokio::time::interval(Duration::from_millis(SPINNER_MS));
     let mut last_size = terminal.backend().size()?;

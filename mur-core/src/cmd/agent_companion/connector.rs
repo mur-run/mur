@@ -586,6 +586,7 @@ pub(crate) async fn scaffold_stub_bridge(name: &str, default_route: &str) -> Res
                     allowed_dirs: vec![],
                 },
                 pty: false,
+                vlc: false,
             },
             syscalls: SyscallsEntitlement {
                 mode: "default".into(),

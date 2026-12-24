@@ -10,6 +10,7 @@ fn processes(mode: SpawnMode) -> ProcessesEntitlement {
             allowed_dirs: vec![],
         },
         pty: false,
+        vlc: false,
     }
 }
 

@@ -40,7 +40,7 @@ pub fn load_runtime(mur_home: &Path) -> Option<VlcRuntime> {
 // ── VLC status parsing (shared by mur-core's tools and the runtime scheduler) ──
 
 /// Parsed subset of VLC's `requests/status.xml`.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VlcStatus {
     pub state: String, // "playing" | "paused" | "stopped"
     pub time: i64,     // seconds elapsed
@@ -127,25 +127,6 @@ pub fn newest_file(dir: &Path) -> Option<PathBuf> {
     best.map(|(_, p)| p)
 }
 
-/// Like [`newest_file`], but returns `None` when the newest file equals `exclude`
-/// — the snapshot that already existed before a capture was requested. This
-/// requires a *freshly captured* frame rather than silently falling back to a
-/// stale snapshot from a previous session.
-///
-/// VLC names each snapshot uniquely (`vlcsnap-<timestamp>.png`), so "the newest
-/// file is a different path than the pre-capture one" is a reliable freshness
-/// signal that is independent of filesystem mtime granularity. (Comparing a file
-/// mtime against a wall-clock `SystemTime::now()` would spuriously reject genuinely
-/// fresh frames on coarse-mtime volumes — HFS+/exFAT/FAT/network mounts floor mtime
-/// to whole seconds, below a sub-second `now()`.)
-pub fn newest_file_excluding(dir: &Path, exclude: Option<&Path>) -> Option<PathBuf> {
-    let newest = newest_file(dir)?;
-    match exclude {
-        Some(prev) if newest == prev => None,
-        _ => Some(newest),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -228,23 +209,6 @@ mod tests {
         assert_eq!(
             newest_file(dir.path()).unwrap().file_name().unwrap(),
             "b.png"
-        );
-    }
-
-    #[test]
-    fn newest_file_excluding_rejects_stale_and_accepts_fresh() {
-        let dir = TempDir::new().unwrap();
-        std::fs::write(dir.path().join("stale.png"), b"old").unwrap();
-        let baseline = newest_file(dir.path());
-        assert!(newest_file_excluding(dir.path(), baseline.as_deref()).is_none());
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        std::fs::write(dir.path().join("fresh.png"), b"new").unwrap();
-        assert_eq!(
-            newest_file_excluding(dir.path(), baseline.as_deref())
-                .unwrap()
-                .file_name()
-                .unwrap(),
-            "fresh.png"
         );
     }
 }

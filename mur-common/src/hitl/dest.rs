@@ -317,10 +317,12 @@ pub fn tokenize(line: &str) -> Option<Vec<Token>> {
                 out.push(Token::Sep(SepKind::Binary));
                 i += if b.get(i + 1) == Some(&'|') { 2 } else { 1 };
             }
-            c if c.is_whitespace() => {
+            c if is_blank(c) => {
                 flush!();
                 i += 1;
             }
+            // Looks like a gap, but to bash it is part of the word.
+            c if c.is_whitespace() => return None,
             c => {
                 cur.push(c);
                 cur_raw.push(c);
@@ -333,6 +335,12 @@ pub fn tokenize(line: &str) -> Option<Vec<Token>> {
     }
     flush!();
     Some(out)
+}
+
+/// The only characters besides a newline that separate words in bash. A `\r`
+/// or a no-break space does not: `<<ls\r` has the tag `ls\r`, not `ls`.
+fn is_blank(c: char) -> bool {
+    matches!(c, ' ' | '\t')
 }
 
 /// Length of a stream-discard/join redirect at the start of `rest`, or `None`.
