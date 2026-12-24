@@ -1,5 +1,5 @@
 //! Google Generative Language API backend (Gemini). Non-streaming only.
-//! Differs from OpenAI in: API key in URL query string (not header),
+//! Differs from OpenAI in: API key in the `x-goog-api-key` header,
 //! system_instruction + contents wire shape, usageMetadata for tokens.
 //! See P4 plan task 3.
 
@@ -91,8 +91,8 @@ struct ApiUsage {
 impl ChatBackend for GeminiBackend {
     async fn generate(&self, req: ChatRequest<'_>) -> Result<ChatResponse> {
         let url = format!(
-            "{}/v1beta/models/{}:generateContent?key={}",
-            self.endpoint, req.model, self.api_key
+            "{}/v1beta/models/{}:generateContent",
+            self.endpoint, req.model
         );
 
         let body = ApiRequest {
@@ -107,6 +107,8 @@ impl ChatBackend for GeminiBackend {
         let resp = self
             .http
             .post(&url)
+            // Not `?key=`: reqwest prints the URL in its errors.
+            .header("x-goog-api-key", &self.api_key)
             .header("content-type", "application/json")
             .json(&body)
             .send()
@@ -204,7 +206,7 @@ fn map_error(status: reqwest::StatusCode, raw_body: &str, model: &str) -> anyhow
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wiremock::matchers::{method, path, query_param};
+    use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     fn req<'a>(model: &'a str, user: &'a str) -> ChatRequest<'a> {
@@ -288,11 +290,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn generate_request_puts_api_key_in_query_string() {
+    async fn generate_request_sends_the_api_key_only_as_a_header() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/v1beta/models/gemini-pro-3:generateContent"))
-            .and(query_param("key", "synthetic-key"))
+            .and(header("x-goog-api-key", "synthetic-key"))
             .respond_with(
                 ResponseTemplate::new(200)
                     .insert_header("content-type", "application/json")
@@ -305,12 +307,38 @@ mod tests {
         let r = b.generate(req("gemini-pro-3", "hi")).await;
         assert!(
             r.is_ok(),
-            "request should succeed when key matches the query_param matcher"
+            "request should succeed when the key matches the header matcher"
         );
+        let seen = server.received_requests().await.unwrap();
+        assert_eq!(seen[0].url.query(), None);
     }
 
-    /// The key is in the URL, so a followed redirect hands it over as
-    /// `Referer`, along with the body on a 307.
+    /// reqwest names the URL in its errors, and the retry layer logs them.
+    #[tokio::test]
+    async fn a_connection_failure_does_not_show_the_key() {
+        // Bound, then dropped: nothing listens on this port any more.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let endpoint = format!("http://127.0.0.1:{port}");
+        let b = GeminiBackend::new(&endpoint, "synthetic-key", Duration::from_secs(5));
+        let err = b.generate(req("gemini-test", "hi")).await.unwrap_err();
+        assert!(
+            matches!(
+                err.downcast_ref::<BackendError>(),
+                Some(BackendError::Network { .. })
+            ),
+            "got: {err:?}"
+        );
+        for shown in [format!("{err:#}"), format!("{err:?}")] {
+            assert!(!shown.contains("synthetic-key"), "key leaked: {shown}");
+        }
+    }
+
+    /// A followed redirect would hand over the key header, along with the
+    /// body on a 307.
     #[tokio::test]
     async fn a_redirect_to_another_origin_is_not_followed() {
         let dest = MockServer::start().await;
