@@ -131,6 +131,9 @@ pub struct Tokens {
 
 /// The response if it is an answer. A redirect that was not followed is an
 /// error too, which `error_for_status` alone would let through.
+///
+/// The status goes in the outermost message, which is all some callers log;
+/// reqwest's own message, one level down, also has the full URL.
 fn ensure_success(
     resp: reqwest::Response,
     context: &'static str,
@@ -138,7 +141,9 @@ fn ensure_success(
     if let Some(refused) = crate::sandbox::reqwest_guard::refused_redirect(&resp) {
         anyhow::bail!("{context}: {refused}");
     }
-    resp.error_for_status().context(context)
+    let status = resp.status();
+    resp.error_for_status()
+        .with_context(|| format!("{context}: HTTP {status}"))
 }
 
 /// Parse a token-endpoint JSON response (pure, no I/O).
@@ -436,7 +441,12 @@ pub async fn refresh(
         ])
         .send()
         .await
-        .context("token refresh request failed")?;
+        // One message, because the caller logs only the outermost. No URL: its
+        // query can hold a secret.
+        .map_err(|e| {
+            let cause = anyhow::Error::from(e.without_url());
+            anyhow::anyhow!("token refresh request failed: {cause:#}")
+        })?;
     let body = ensure_success(resp, "token endpoint returned an error status on refresh")?
         .text()
         .await
@@ -480,6 +490,46 @@ mod tests {
             .await
             .unwrap_err();
         assert!(format!("{err:#}").contains("403"), "{err:#}");
+    }
+
+    /// What `HttpMcpClient` logs for a failed refresh: the outermost message.
+    async fn refresh_failure(token_endpoint: &str) -> String {
+        let http = crate::sandbox::reqwest_guard::GuardedHttpClient::unrestricted(
+            reqwest::Client::builder().no_proxy(),
+        )
+        .unwrap();
+        refresh(&http, token_endpoint, "cid", "rt-secret")
+            .await
+            .unwrap_err()
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn a_failed_refresh_names_the_status_in_its_outermost_message() {
+        let _serial = crate::llm::MOCK_SERVER_LOCK.lock().await;
+        for status in [400, 401, 503] {
+            let srv = httpmock::MockServer::start_async().await;
+            srv.mock_async(|_, then| {
+                then.status(status).body("body-secret");
+            })
+            .await;
+            let msg = refresh_failure(&srv.url("/token?key=url-secret")).await;
+            assert!(msg.contains(&status.to_string()), "{status}: {msg}");
+            assert!(!msg.contains("secret"), "{status}: {msg}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_token_endpoint_says_why_in_its_outermost_message() {
+        // Bound and dropped, so nothing listens on the port.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| l.local_addr())
+            .unwrap()
+            .port();
+        let msg = refresh_failure(&format!("http://127.0.0.1:{port}/token?key=url-secret")).await;
+        // The OS words the refusal itself differently on each platform.
+        assert!(msg.contains("onnect"), "{msg}");
+        assert!(!msg.contains("secret"), "{msg}");
     }
 
     #[test]
