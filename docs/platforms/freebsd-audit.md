@@ -27,5 +27,6 @@ The inventory is split by crate, one file per top-level directory, under `docs/p
 - [`mur-gui-core`](freebsd-audit/mur-gui-core.md)
 - [`mur-hub-gui`](freebsd-audit/mur-hub-gui.md)
 - [`mur-pty`](freebsd-audit/mur-pty.md)
+- [`mur-research-gateway`](freebsd-audit/mur-research-gateway.md)
 - [`mur-track`](freebsd-audit/mur-track.md)
 - [`mur-trash`](freebsd-audit/mur-trash.md)

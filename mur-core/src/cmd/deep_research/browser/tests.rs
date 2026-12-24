@@ -978,7 +978,7 @@ fn a_doctor_render_warning_is_not_a_doctor_error() {
 #[test]
 fn doctor_reports_the_chrome_fallback_without_requiring_it() {
     let (home, _g) = home_with_lightpanda();
-    let mut report = |calls: &mut Vec<String>| {
+    let report = |calls: &mut Vec<String>| {
         let mut run = |a: &[&str]| {
             calls.push(a.join(" "));
             Ok(true)
