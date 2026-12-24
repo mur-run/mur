@@ -12,6 +12,8 @@ pub struct PreparedChannel {
     /// Seq of the last event `turns` was loaded from; see
     /// [`super::super::persist::load_upto`].
     read_upto: Option<u64>,
+    /// See [`App::loaded_mid_turn`].
+    mid_turn: bool,
 }
 
 impl App {
@@ -28,6 +30,7 @@ impl App {
     pub fn start_new_session(&mut self, session: Session) {
         self.session = session;
         self.session_epoch += 1;
+        self.loaded_mid_turn = false;
         self.channel = None;
         self.pending_channel = None;
         self.turn_bubble = None;
@@ -67,12 +70,15 @@ impl App {
     /// does it only after this succeeded, so a failed switch changes nothing.
     pub fn prepare_channel(&self, channel_id: &str) -> anyhow::Result<PreparedChannel> {
         let session = Session::open_existing(&self.home, &self.agent, channel_id)?;
+        // Before the load: a turn that ends in between is then still noticed.
+        let mid_turn = super::super::open_notice::is_running(&self.home, &self.agent, channel_id);
         let (turns, read_upto) =
             super::super::persist::load_upto(&self.home, channel_id, &self.agent)?;
         Ok(PreparedChannel {
             session,
             turns,
             read_upto,
+            mid_turn,
         })
     }
 
@@ -85,9 +91,11 @@ impl App {
             session,
             turns,
             read_upto,
+            mid_turn,
         } = prepared;
         self.session = session;
         self.session_epoch += 1;
+        self.loaded_mid_turn = mid_turn;
         self.channel = None;
         self.pending_channel = None;
         self.turn_bubble = None;

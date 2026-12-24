@@ -124,6 +124,8 @@ pub fn entrypoint() -> anyhow::Result<()> {
     crate::sandbox::ppid_oracle::exit_if_oracle(&argv);
     #[cfg(unix)]
     crate::sandbox::pty_broker::exit_if_broker(&argv);
+    #[cfg(unix)]
+    crate::sandbox::vlc_broker::exit_if_broker(&argv);
     if boot::print_meta_flag(&argv) {
         return Ok(());
     }

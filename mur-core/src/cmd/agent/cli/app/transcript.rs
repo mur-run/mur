@@ -59,6 +59,7 @@ impl App {
         // A fresh client-side task id per turn (used for cancellation).
         let task_id = uuid::Uuid::now_v7().to_string();
         self.current_task_id = Some(task_id.clone());
+        self.turns_begun += 1;
         self.inflight_params = None;
         self.send_retried = false;
         self.turn_produced_output = false;

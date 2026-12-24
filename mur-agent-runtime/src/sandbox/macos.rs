@@ -583,7 +583,7 @@ pub(crate) const USER_TTY_REGEX: &str = r"^/dev/ttys[0-9]+$";
 /// behind it. A program on an agent-owned PTY uses its stdio or the slave path.
 pub(crate) const USER_TTY_ALIASES: [&str; 2] = ["/dev/tty", "/dev/console"];
 
-fn user_tty_read_denies() -> Vec<String> {
+pub(crate) fn user_tty_read_denies() -> Vec<String> {
     let slaves = format!("(deny file-read* (regex #\"{USER_TTY_REGEX}\"))");
     let aliases = USER_TTY_ALIASES
         .iter()

@@ -351,6 +351,8 @@ pub(super) async fn serve(boot: boot::Boot) -> anyhow::Result<()> {
     // After the lock exists, so a broker that is already dead is recorded too.
     #[cfg(unix)]
     record_pty_broker_exit(lock_path.clone());
+    #[cfg(unix)]
+    crate::sandbox::vlc_broker::watch();
     info!("agent {} ({}) ready", profile.inner.name, profile.inner.id);
     let signer = start_notice::Signer {
         mur_home: &mur_home,

@@ -12,6 +12,7 @@ pub mod reqwest_guard;
 pub mod sealed_exec;
 pub mod search_dirs;
 pub mod ssh_bypass;
+pub mod vlc_broker;
 
 // Unconditional: `partition_write_grants` is shared with sandbox::policy on every
 // platform; only the apply path inside is linux-gated.

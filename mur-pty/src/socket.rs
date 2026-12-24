@@ -59,7 +59,7 @@ fn prepare(fd: RawFd) -> io::Result<()> {
     Ok(())
 }
 
-pub(crate) fn set_cloexec(fd: RawFd) -> io::Result<()> {
+pub fn set_cloexec(fd: RawFd) -> io::Result<()> {
     // SAFETY: plain fcntl on an fd the caller owns.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
     if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
@@ -122,7 +122,7 @@ pub fn set_recv_timeout(fd: BorrowedFd<'_>, timeout: Duration) -> io::Result<()>
 ///
 /// A zero-length message and EOF both read as 0 bytes; this tells them apart.
 /// A write shutdown raises only `POLLRDHUP`, never `POLLHUP`.
-pub(crate) fn peer_gone(fd: BorrowedFd<'_>) -> bool {
+pub fn peer_gone(fd: BorrowedFd<'_>) -> bool {
     #[cfg(target_os = "linux")]
     const READ_HANGUP: libc::c_short = libc::POLLRDHUP;
     #[cfg(not(target_os = "linux"))]
