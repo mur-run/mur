@@ -9,11 +9,11 @@
 mod access;
 mod app;
 mod autostart;
-mod bg_approve;
+pub(crate) mod bg_approve;
 mod bg_turn;
 mod choice_clear;
 use mur_common::hitl::bash_class;
-mod browser_allow_cmd;
+pub(crate) mod browser_allow_cmd;
 mod browser_cmd;
 pub(crate) mod browser_live_cmd;
 use crate::cmd::browser::live_effect as browser_live_effect;

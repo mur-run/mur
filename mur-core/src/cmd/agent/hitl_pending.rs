@@ -1,8 +1,7 @@
 //! `mur agent hitl <agent> pending|approve|deny` — answer an approval a
 //! headless `mur agent send --wait-approval` turn is waiting on (#2085).
 //!
-//! Approving goes through the same `tool/hitl_respond` murmur uses, with the
-//! home's approval token attached, so the runtime's approval authority is the
+//! Approving goes through the same signed `tool/hitl_respond` murmur uses, so the runtime's approval authority is the
 //! only thing deciding whether an allow is a human's. The answer is recorded
 //! in the decision log exactly as an in-chat answer would be.
 
@@ -10,7 +9,7 @@ use anyhow::{Result, bail};
 use mur_common::hitl::HITL_PENDING_METHOD;
 use serde::Deserialize;
 
-use crate::a2a_dial::{DialMode, canonicalize_agent_name, dial_method};
+use crate::a2a_dial::{DialMode, canonicalize_agent_name, dial_answer, dial_method};
 use crate::cmd::agent::cli::stream::hitl_respond_params;
 
 use super::resolve_mur_home;
@@ -31,6 +30,7 @@ struct PendingList {
 #[derive(Debug, Clone, Deserialize)]
 struct Pending {
     hitl_id: String,
+    tool_name: String,
     label: String,
     parked_at: chrono::DateTime<chrono::Utc>,
     expires_at: chrono::DateTime<chrono::Utc>,
@@ -70,13 +70,12 @@ pub fn cmd_hitl_pending(agent: &str, json: bool) -> Result<()> {
 pub fn cmd_hitl_answer(agent: &str, id: &str, allow: bool) -> Result<()> {
     let p = resolve(&fetch(agent)?, id)?;
     let home = resolve_mur_home()?;
-    let name = canonicalize_agent_name(&home, agent);
-    dial_method(
+    let shown = mur_common::hitl::shown::of_parked(&p.tool_name, &p.label);
+    dial_answer(
         &home,
-        &name,
-        "tool/hitl_respond",
-        hitl_respond_params(&home, &p.hitl_id, allow, SURFACE),
-        DialMode::RequireRunning,
+        agent,
+        mur_common::hitl::TOOL_HITL_RESPOND_METHOD,
+        hitl_respond_params(&p.hitl_id, allow, SURFACE, &shown),
     )?;
     println!(
         "{} {} — {}",
@@ -197,6 +196,7 @@ mod tests {
         let now = chrono::Utc::now();
         Pending {
             hitl_id: id.into(),
+            tool_name: "bash".into(),
             label: "bash: ls".into(),
             parked_at: now,
             expires_at: now + chrono::Duration::minutes(5),

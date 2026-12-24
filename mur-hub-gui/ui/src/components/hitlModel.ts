@@ -17,6 +17,9 @@ export function expandBatch(p: HitlBatchPayload): HitlRequest[] {
       tool_name: c.tool_name,
       tool_input: c.tool_input,
       action_hash: c.action_hash,
+      shown_hash: c.shown_hash,
+      // A call's own prompt is the one its hash covers.
+      prompt: c.prompt ?? p.prompt,
       session_grant: c.session_grant,
     }));
   }
@@ -27,6 +30,7 @@ export function expandBatch(p: HitlBatchPayload): HitlRequest[] {
       tool_name: p.tool_name,
       tool_input: p.tool_input,
       action_hash: p.action_hash,
+      shown_hash: p.shown_hash,
       session_grant: p.session_grant,
     },
   ];

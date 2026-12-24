@@ -1,8 +1,8 @@
 //! #2712 follow-up: answer a background turn's parked approval from murmur.
 //!
 //! `/approve [id]` and `/deny [id]` answer a call the runtime is holding for a
-//! human (`hitl/pending`). They go through the same `tool/hitl_respond`, with
-//! the home's approval token, that the modal and `mur agent hitl approve` use,
+//! human (`hitl/pending`). They go through the same signed
+//! `tool/hitl_respond` that the modal and `mur agent hitl approve` use,
 //! so the runtime's approval authority is still the only thing deciding
 //! whether an allow is a human's.
 //!
@@ -19,7 +19,7 @@ use super::app::App;
 use super::bg_turn::{Parked, ParkedCall, WAITING_MARKER, fetch_parked};
 use super::recover::{HitlFailure, classify_hitl_failure, is_conversation_busy};
 use super::stream::{StreamMsg, hitl_respond_params};
-use crate::a2a_dial::{DialMode, dial_method};
+use crate::a2a_dial::dial_answer;
 use crate::cmd::agent::hitl_pending::unique_prefix_len;
 
 /// Recorded as the answering surface: a person typed the command.
@@ -160,8 +160,8 @@ pub(super) async fn dispatch(app: &mut App, id: Option<String>, allow: bool) {
             ));
         }
     };
-    let (h, a, hid) = (app.home.clone(), app.agent.clone(), call.hitl_id.clone());
-    let sent = tokio::task::spawn_blocking(move || respond(h, a, hid, allow)).await;
+    let (h, a, c) = (app.home.clone(), app.agent.clone(), call.clone());
+    let sent = tokio::task::spawn_blocking(move || respond(h, a, c, allow)).await;
     let result = match sent {
         Ok(r) => r,
         Err(e) => Err(e.to_string()),
@@ -173,16 +173,34 @@ pub(super) async fn dispatch(app: &mut App, id: Option<String>, allow: bool) {
     }
 }
 
-fn respond(home: PathBuf, agent: String, hitl_id: String, allow: bool) -> Result<(), String> {
-    dial_method(
+fn respond(home: PathBuf, agent: String, call: ParkedCall, allow: bool) -> Result<(), String> {
+    let shown = mur_common::hitl::shown::of_parked(&call.tool_name, &call.label);
+    dial_answer(
         &home,
         &agent,
-        "tool/hitl_respond",
-        hitl_respond_params(&home, &hitl_id, allow, SURFACE),
-        DialMode::RequireRunning,
+        mur_common::hitl::TOOL_HITL_RESPOND_METHOD,
+        hitl_respond_params(&call.hitl_id, allow, SURFACE, &shown),
     )
     .map(|_| ())
     .map_err(|e| format!("{e:#}"))
+}
+
+/// [`respond`] for the dialer's test of what every surface sends.
+#[cfg(test)]
+pub(crate) fn respond_for_test(
+    home: &std::path::Path,
+    agent: &str,
+    hitl_id: &str,
+    (tool_name, label): (&str, &str),
+    allow: bool,
+) {
+    let call = ParkedCall {
+        hitl_id: hitl_id.into(),
+        tool_name: tool_name.into(),
+        label: label.into(),
+        channel_id: None,
+    };
+    respond(home.to_path_buf(), agent.into(), call, allow).unwrap();
 }
 
 /// A failed answer is never reported as a decision that landed.

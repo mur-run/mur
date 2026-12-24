@@ -23,6 +23,22 @@ describe("expandBatch", () => {
     ]);
     expect(reqs[1].action_hash).toBe("y".repeat(64));
   });
+  it("each call keeps its own shown_hash and shows the prompt that hash covers", () => {
+    const reqs = expandBatch({
+      ...base,
+      prompt: "first",
+      calls: [
+        { hitl_id: "h1", tool_name: "bash", tool_input: {}, shown_hash: "a", prompt: "first" },
+        { hitl_id: "h2", tool_name: "bash", tool_input: {}, shown_hash: "b", prompt: "second" },
+        { hitl_id: "h3", tool_name: "bash", tool_input: {}, shown_hash: "c" },
+      ],
+    });
+    expect(reqs.map((r) => [r.shown_hash, r.prompt])).toEqual([
+      ["a", "first"],
+      ["b", "second"],
+      ["c", "first"],
+    ]);
+  });
 });
 
 describe("alwaysRuleFor", () => {
