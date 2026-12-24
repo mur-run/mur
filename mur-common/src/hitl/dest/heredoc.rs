@@ -113,20 +113,20 @@ fn split_at_tag(s: &str, tag: &str) -> Option<(String, String)> {
     None
 }
 
-/// Resolve a placeholder word to its body. The outer `Option` is "was this a
-/// placeholder at all"; the inner one is "is the body usable" — an unquoted
-/// tag whose body would be expanded locally is not.
-pub(super) fn heredoc_for(word: &str, docs: &[Heredoc]) -> Option<Option<String>> {
-    if !word.contains('\u{1}') {
-        return None;
-    }
-    for (i, d) in docs.iter().enumerate() {
-        if word.contains(&heredoc_marker(i)) {
-            if !d.tag_quoted && (d.body.contains('$') || d.body.contains('`')) {
-                return Some(None);
-            }
-            return Some(Some(d.body.clone()));
-        }
-    }
-    Some(None)
+/// Does `word` hold a placeholder, alone or glued to other text?
+pub(super) fn has_marker(word: &str) -> bool {
+    word.contains('\u{1}')
+}
+
+/// Resolve a placeholder word, as written, to its body. The outer `Option` is
+/// "is this word exactly one placeholder"; the inner one is "is the body
+/// usable" — an unquoted tag whose body would be expanded locally is not.
+///
+/// Exactly: in `touch<<E` the placeholder is glued to `touch`, which is still
+/// a command word. Callers find that case with [`has_marker`].
+pub(super) fn heredoc_for(raw: &str, docs: &[Heredoc]) -> Option<Option<String>> {
+    let i = (0..docs.len()).find(|&i| raw == heredoc_marker(i))?;
+    let d = &docs[i];
+    let expanded = !d.tag_quoted && (d.body.contains('$') || d.body.contains('`'));
+    Some((!expanded).then(|| d.body.clone()))
 }

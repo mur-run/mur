@@ -79,7 +79,7 @@ mod shell_flow;
 mod ssh_args;
 mod subst;
 
-use heredoc::strip_heredocs;
+use heredoc::{has_marker, strip_heredocs};
 use ssh_args::ssh_target_and_payload;
 
 /// Where a command's effects land.
@@ -87,8 +87,8 @@ use ssh_args::ssh_target_and_payload;
 pub enum Destination {
     /// This machine.
     Local,
-    /// One `ssh` hop, stored as the operator wrote it (`[user@]host`),
-    /// lowercased so `Host` and `host` cannot buy two separate grants.
+    /// One `ssh` hop (`[user@]host`). The host is lowercased so `Host` and
+    /// `host` cannot buy two separate grants; the login keeps its case.
     Remote(String),
 }
 
@@ -593,7 +593,7 @@ fn classify_inner(
             }
             // A placeholder surviving on a non-ssh segment means a heredoc fed
             // some other command — content this pass did not classify.
-            if seg.iter().any(|w| w.text.contains('\u{1}')) {
+            if seg.iter().any(|w| has_marker(&w.text)) {
                 return None;
             }
             Destination::Local

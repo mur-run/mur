@@ -97,19 +97,94 @@ fn an_unreadable_host_asks() {
 fn harmless_options_keep_the_grant() {
     assert_reads_on_h(&[
         "ssh h ls",
-        "ssh -p 2222 h ls",
-        "ssh -p2222 h ls",
-        "ssh -tp 2222 h ls",
+        "ssh -ti ~/.ssh/id_ed25519 h ls",
+        "ssh -tt h ls",
         "ssh -Tnq h ls",
         "ssh -4 -C -v h ls",
         "ssh -i ~/.ssh/id_ed25519 h ls",
         "ssh -o BatchMode=yes -o ConnectTimeout=5 h ls",
         "ssh -oBatchMode=yes h ls",
         "ssh -o batchmode=yes h ls",
-        "ssh -o StrictHostKeyChecking=accept-new h ls",
+        "ssh -o StrictHostKeyChecking=yes h ls",
+        "ssh h 'ls *.log'",
+        "ssh h 'ls ~/logs'",
         "ssh h sh -s <<'E'\nls\nE\n",
         "ssh h 'bash -s' <<'E'\nls\nE\n",
         "ssh h bash <<'E'\nls\nE\n",
         "ssh h <<'E'\nls\nE\n",
     ]);
+}
+
+/// Without a space, bash still ends the word at `<<`, so the text before the
+/// placeholder is a command word and not part of the redirection.
+#[test]
+fn a_heredoc_glued_to_a_word_does_not_hide_it() {
+    assert_asks(&[
+        "ssh h touch<<E\nls\nE\n",
+        "ssh h 'touch /tmp/x'<<'E'\nls\nE\n",
+        "ssh h rm -rf /srv/x<<'E'\nls\nE\n",
+        "ssh h sh -s <<'E'x\nls\nE\n",
+        "ssh h \"\"<<'E'\nls\nE\n",
+        "ssh h<<'E'\nls\nE\n",
+    ]);
+}
+
+/// With a forced terminal the body arrives as keystrokes, so control
+/// characters edit the line that was checked.
+#[test]
+fn a_heredoc_typed_into_a_terminal_asks() {
+    assert_asks(&[
+        "ssh -tt h <<'E'\nls\nE\n",
+        "ssh -t -t h sh <<'E'\nls\nE\n",
+        "ssh -o RequestTTY=yes -vt h sh <<'E'\nls\nE\n",
+        "ssh -t h -t sh <<'E'\nls\nE\n",
+        "ssh -o RequestTTY=force h sh <<'E'\nls\nE\n",
+        "ssh h -o requesttty=force sh <<'E'\nls\nE\n",
+    ]);
+}
+
+/// The local shell rewrites these before `ssh` sees them, so the far end does
+/// not run the text that was checked.
+#[test]
+fn a_locally_expanded_command_asks() {
+    assert_asks(&[
+        "ssh h ls *",
+        "ssh h ls /tmp/?",
+        "ssh h ls {a,b}",
+        "ssh h ls ~",
+        "ssh h cat ~/x",
+        "ssh h cat $FOO",
+        "ssh h cat \"$FOO\"",
+        "ssh h \"cat $FOO\"",
+        "ssh h \"cat '$FOO'\"",
+        "ssh h \"echo $HOME\"",
+    ]);
+}
+
+/// Another port can be another machine, and the key does not name the port.
+/// Port 22 too: `~/.ssh/config` may give the host a different default.
+#[test]
+fn a_named_port_asks() {
+    assert_asks(&[
+        "ssh -p 22 h ls",
+        "ssh -p 2222 h ls",
+        "ssh -p2222 h ls",
+        "ssh -tp 2222 h ls",
+        "ssh h -p 2222 ls",
+        "ssh -o Port=2222 h ls",
+        "ssh -o 'port 2222' h ls",
+    ]);
+}
+
+/// `accept-new` writes the key to the local `known_hosts`.
+#[test]
+fn accepting_a_new_host_key_asks() {
+    assert_asks(&["ssh -o StrictHostKeyChecking=accept-new h ls"]);
+}
+
+/// Host names ignore case; login names do not.
+#[test]
+fn the_key_keeps_the_case_of_the_login() {
+    assert_eq!(scope("ssh Bob@H ls").as_deref(), Some("ssh:Bob@h:ro"));
+    assert_eq!(scope("ssh bob@h ls").as_deref(), Some("ssh:bob@h:ro"));
 }
