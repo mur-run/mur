@@ -253,6 +253,21 @@ impl From<std::io::Error> for Stop {
     }
 }
 
+/// Whether Chrome will follow this response instead of showing it. Any other
+/// 3xx, including one whose `Location` is empty, is a page whose scripts run.
+fn is_redirect(paused: &Value) -> bool {
+    let follows = matches!(
+        paused["responseStatusCode"].as_u64(),
+        Some(301 | 302 | 303 | 307 | 308)
+    );
+    let mut headers = paused["responseHeaders"].as_array().into_iter().flatten();
+    follows
+        && headers.any(|h| {
+            let is = |field: &str| h[field].as_str().unwrap_or_default().trim();
+            is("name").eq_ignore_ascii_case("location") && !is("value").is_empty()
+        })
+}
+
 /// The reply that gives a paused document back with [`PAGE_POLICY`] added. The
 /// site's own policy headers stay: a browser enforces all of them.
 fn guarded_response(paused: &Value) -> Value {
@@ -267,9 +282,16 @@ fn guarded_response(paused: &Value) -> Value {
         !stale.iter().any(|s| name.eq_ignore_ascii_case(s))
     });
     headers.push(json!({"name": "Content-Security-Policy", "value": PAGE_POLICY}));
+    // Chrome fills in the phrase of a standard status and refuses any other
+    // status without one, which would leave the page waiting for good.
+    let phrase = paused["responseStatusText"]
+        .as_str()
+        .filter(|t| !t.is_empty())
+        .unwrap_or("Unknown");
     json!({
         "requestId": paused["requestId"],
         "responseCode": paused["responseStatusCode"],
+        "responsePhrase": phrase,
         "responseHeaders": headers,
     })
 }
@@ -389,8 +411,7 @@ impl<F: AsyncFn(&str) -> bool> Session<F> {
             // fetch the body and hand the whole document back.
             "Fetch.requestPaused" if p["responseStatusCode"].is_u64() => {
                 let id = p["requestId"].clone();
-                let status = p["responseStatusCode"].as_u64().unwrap_or_default();
-                if (300..400).contains(&status) {
+                if is_redirect(p) {
                     // A redirect has no body; its target pauses again.
                     self.send("Fetch.continueRequest", json!({"requestId": id}))
                         .await?;

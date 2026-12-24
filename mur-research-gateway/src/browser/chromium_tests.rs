@@ -107,7 +107,8 @@ async fn a_bad_proxy_address_never_means_a_direct_connection() {
 }
 
 /// An HTTP proxy that wants credentials and answers every request itself.
-/// Returns its address and the request lines it accepted.
+/// Returns its address and the request lines it accepted. An answer's status may
+/// carry header lines of its own after a line break.
 type Answer = Box<dyn Fn(&str) -> (&'static str, String) + Send + Sync>;
 
 fn proxy_site(answer: Answer) -> (String, Arc<Mutex<Vec<String>>>) {
@@ -263,6 +264,99 @@ async fn a_page_cannot_reach_a_local_service() {
         page.text
     );
 }
+
+/// A 3xx answer that sends the browser nowhere is shown as a page, scripts and
+/// all, so it needs the policy as much as a 200 does. Statuses without a
+/// standard name are here because Chrome will not take one back unnamed.
+#[tokio::test]
+#[ignore = "needs the Chromium `mur browser setup` installs"]
+async fn a_3xx_page_that_goes_nowhere_is_guarded_too() {
+    for status in [
+        "300 Multiple Choices",
+        "302 Found",
+        "302 Found\r\nLocation: ",
+        "302 Found\r\nLocation:  \t",
+        "302 Found\r\nLocation: \r\nLocation: ",
+        "300 Multiple Choices\r\nLocation: /elsewhere",
+        "399 Odd",
+        "399 ",
+    ] {
+        let (proxy, seen) = proxy_site(Box::new(move |_| (status, SOCKET_PAGE.into())));
+        let got = render(
+            &installed(),
+            "http://site.test/",
+            Some(&proxy),
+            DEFAULT_CHROME_STEALTH_ARGS,
+            TIMEOUT,
+            async |_: &str| true,
+        )
+        .await;
+        let page = got.unwrap_or_else(|e| panic!("{status:?}: {e:?}"));
+        assert!(page.text.contains("done"), "{status:?}: {}", page.text);
+        let seen = seen.lock().unwrap().join("\n");
+        assert!(!seen.contains("lan.test"), "{status:?}: {seen}");
+    }
+}
+
+/// Some sites refuse with a status of their own. That is an answer, not a hang.
+#[tokio::test]
+#[ignore = "needs the Chromium `mur browser setup` installs"]
+async fn a_made_up_error_status_is_reported_not_waited_out() {
+    let (proxy, seen) = proxy_site(Box::new(|_| ("999 Request denied", SOCKET_PAGE.into())));
+    let got = render(
+        &installed(),
+        "http://site.test/",
+        Some(&proxy),
+        DEFAULT_CHROME_STEALTH_ARGS,
+        TIMEOUT,
+        async |_: &str| true,
+    )
+    .await;
+    let m = message(got);
+    assert!(m.contains("HTTP 999"), "{m}");
+    assert!(!seen.lock().unwrap().join("\n").contains("lan.test"));
+}
+
+#[tokio::test]
+#[ignore = "needs the Chromium `mur browser setup` installs"]
+async fn a_real_redirect_is_followed_and_its_target_screened() {
+    for (status, reached) in [
+        ("302 Found\r\nLocation: /page", true),
+        ("308 Permanent Redirect\r\nLocation: /page", true),
+        ("302 Found\r\nLocation: \r\nLocation: /page", false),
+        ("302 Found\r\nLocation: http://refused.test/", false),
+        ("302 Found\r\nLocation: http://[", false),
+        ("302 Found\r\nLocation: data:text/html,arrived", false),
+    ] {
+        let (proxy, seen) = proxy_site(Box::new(move |line| {
+            if line.contains("/start") {
+                (status, SOCKET_PAGE.into())
+            } else {
+                ("200 OK", "<p>arrived</p>".into())
+            }
+        }));
+        let got = render(
+            &installed(),
+            "http://site.test/start",
+            Some(&proxy),
+            DEFAULT_CHROME_STEALTH_ARGS,
+            TIMEOUT,
+            async |u: &str| u.starts_with("http://site.test/"),
+        )
+        .await;
+        let arrived = matches!(&got, Ok(page) if page.text.contains("arrived"));
+        assert_eq!(arrived, reached, "{status:?}: {got:?}");
+        let seen = seen.lock().unwrap().join("\n");
+        assert!(!seen.contains("refused.test"), "{status:?}: {seen}");
+        assert!(!seen.contains("lan.test"), "{status:?}: {seen}");
+    }
+}
+
+const SOCKET_PAGE: &str = "<p id=o></p><script>\
+    try{new WebSocket('ws://lan.test/ws')}catch(e){}\
+    setTimeout(()=>{o.textContent='done'},1000);\
+    const busy=setInterval(()=>fetch('/busy?'+Math.random()).catch(()=>{}),100);\
+    setTimeout(()=>clearInterval(busy),1200)</script>";
 
 const PROBE_PAGE: &str = r#"<p id=o></p><iframe srcdoc="<script>
 try{new WebSocket('ws://lan.test/srcdoc')}catch(e){}</script>"></iframe><script>

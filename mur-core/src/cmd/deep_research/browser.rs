@@ -26,6 +26,7 @@ use super::provision::{LIGHTPANDA_RELATIVE, chrome_fallback_binary, render_binar
 
 mod engine;
 pub use engine::*;
+mod worker_grant;
 
 /// Download + verify + place one curated recipe under `mur_home`. Injected so
 /// tests never touch the network.
@@ -694,7 +695,12 @@ pub fn doctor(
             "  (version check only — add --render for a real render of a local page)"
         )?,
     }
-    report_chrome_fallback(output, run)
+    report_chrome_fallback(output, run)?;
+    // Not in the shared report: setup prints that one before it grants.
+    match chrome_fallback_binary() {
+        Some(bin) => worker_grant::report(output, mur_home, Path::new(&bin)),
+        None => Ok(()),
+    }
 }
 
 #[cfg(test)]

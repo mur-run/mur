@@ -8,7 +8,7 @@ use crate::fetcher::{FetchError, FetchResult};
 
 /// Fewest letters and digits a rendered page must have to count as content.
 /// Measured 2026-12: bot-check and block pages had under 150 characters in
-/// total, the shortest real page (example.com) over 900.
+/// total, the shortest real page (example.com) over 700.
 const MIN_CONTENT_CHARS: usize = 200;
 
 /// Longest excerpt of a rejected page quoted in the error.
