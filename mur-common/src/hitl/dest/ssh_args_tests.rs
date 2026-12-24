@@ -188,3 +188,65 @@ fn the_key_keeps_the_case_of_the_login() {
     assert_eq!(scope("ssh Bob@H ls").as_deref(), Some("ssh:Bob@h:ro"));
     assert_eq!(scope("ssh bob@h ls").as_deref(), Some("ssh:bob@h:ro"));
 }
+
+/// Bash gives an assignment's heredoc to nobody, so the name stays empty. The
+/// placeholder must not travel through the name and pose as a script, and a
+/// body bash expands must not go unchecked.
+#[test]
+fn a_heredoc_on_an_assignment_asks() {
+    assert_asks(&[
+        "x=<<'E'\nls\nE\necho 'rm -rf /srv/x' | ssh h sh -s \"$x\"",
+        "x=<<'E'\nls\nE\nssh h sh -s \"$x\"",
+        "x=<<'E'\nls\nE\nssh h \"$x\"",
+        "x=<<E\n$(touch /tmp/x)\nE\necho hi",
+        "x=1 <<E\n$(touch /tmp/x)\nE\necho hi",
+        "for x in <<E\n$(touch /tmp/x)\nE\ndo echo hi; done",
+        "for x in a<<E; do echo hi; done\n$(touch /tmp/x)\nE\n",
+        "if true <<E; then echo hi; fi\n$(touch /tmp/x)\nE\n",
+        "for x in a; do echo hi; done <<E\n$(touch /tmp/x)\nE\n",
+    ]);
+}
+
+/// The placeholder is this parser's own; one typed into the command is not a
+/// heredoc.
+#[test]
+fn a_typed_placeholder_asks() {
+    assert_asks(&[
+        "ssh h sh -s \u{1}HEREDOC0\u{1} <<'E'\nls\nE\n",
+        "x='\u{1}HEREDOC0\u{1}'; ssh h sh -s \"$x\"; ssh h sh <<'E'\nls\nE\n",
+        "echo \u{1}",
+    ]);
+}
+
+#[test]
+fn a_loop_value_is_sent_only_when_quoted() {
+    assert_reads_on_h(&["for f in a b; do ssh h cat \"$f\"; done"]);
+    assert_asks(&["for f in a b; do ssh h cat $f; done"]);
+}
+
+#[test]
+fn reviewed_edge_shapes() {
+    // `-it` is `-i t`: a key named `t`, not a terminal.
+    assert_reads_on_h(&["ssh -it h sh <<'E'\nls\nE\n"]);
+    assert_asks(&[
+        "ssh -i t -t h sh <<'E'\nls\nE\n",
+        "ssh -o RequestTTY=no h sh <<'E'\nls\nE\n",
+        "ssh -o StrictHostKeyChecking=off h ls",
+        "ssh ssh://h:2222 ls",
+        "ssh h ls [ab]",
+    ]);
+    assert_eq!(scope("ssh a@B@H ls").as_deref(), Some("ssh:a@B@h:ro"));
+}
+
+/// Bash expands the body on this machine whichever command it feeds.
+#[test]
+fn a_body_bash_expands_asks_wherever_it_is_attached() {
+    assert_asks(&[
+        "ssh h sh <<E\nls $HOME\nE\n",
+        "ssh h sh <<E\nls `id`\nE\n",
+        "true <<E\n$(touch /tmp/x)\nE\nls",
+        "ls; x=<<E\n`touch /tmp/x`\nE\n",
+    ]);
+    // Quoted, the body reaches the far end as written.
+    assert_reads_on_h(&["ssh h sh <<'E'\nfor f in a b; do cat \"$f\"; done\nE\n"]);
+}

@@ -49,6 +49,7 @@ mod arith;
 #[cfg(test)]
 mod depth_tests;
 
+use super::heredoc::has_marker;
 use super::subst::{MARK, is_marker};
 use super::{SepKind, Token, Word};
 pub(super) use arith::expansion_may_assign;
@@ -125,8 +126,11 @@ fn is_name(s: &str, lowercase_only: bool) -> bool {
 /// A leading `[` may open a glob bracket class (`[ab]c`), but a lone `[` has
 /// no closing bracket and stays one literal word under every glob option
 /// (`nullglob`, `failglob` included); it is the `[` builtin's own name.
+///
+/// A heredoc placeholder is never part of a value: after `x=<<E` bash leaves
+/// `x` empty, and `"$x"` must not then pass for a heredoc on another command.
 fn visible_value(v: &str) -> bool {
-    !v.contains('$') && (v == "[" || !v.starts_with(['-', '*', '?', '[']))
+    !v.contains('$') && !has_marker(v) && (v == "[" || !v.starts_with(['-', '*', '?', '[']))
 }
 
 /// `$NAME` or `${NAME}` → `NAME`.

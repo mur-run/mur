@@ -85,7 +85,7 @@ pub(super) fn ssh_target_and_payload(seg: &[Word], docs: &[Heredoc]) -> Option<(
         _ if options.iter().any(|w| may_request_terminal(&w.text)) => return None,
         // The heredoc is the script only if a shell reads it. Under any other
         // command it is just data, and the command is what must be proved.
-        [doc] if reads_script_from_stdin(&command) => heredoc_for(&doc.raw, docs)??,
+        [doc] if reads_script_from_stdin(&command) => heredoc_for(&doc.raw, docs)?.to_string(),
         _ => return None,
     };
     Some((grant_name(&host.text), payload))
