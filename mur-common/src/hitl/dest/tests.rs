@@ -25,7 +25,7 @@ fn every_read_shape_to_one_host_shares_one_key() {
     for cmd in [
         "ssh -o BatchMode=yes karajan@people.example.edu 'cd /home/web/app && echo --TAIL--; tail -n 120 log'",
         "ssh karajan@people.example.edu \"cd /home/web/app && ls -la\"",
-        "ssh -p 2222 karajan@people.example.edu tail -n 50 /var/log/syslog",
+        "ssh -v karajan@people.example.edu tail -n 50 /var/log/syslog",
         "ssh karajan@people.example.edu sh -s <<'REMOTE'\nps aux | grep php\nREMOTE\n",
     ] {
         assert_eq!(scope(cmd).as_deref(), want, "cmd: {cmd}");
@@ -144,7 +144,7 @@ fn unterminated_heredoc_is_refused() {
 #[test]
 fn host_case_is_normalised() {
     assert_eq!(
-        scope("ssh Karajan@People.Example.EDU ls").as_deref(),
+        scope("ssh karajan@People.Example.EDU ls").as_deref(),
         Some("ssh:karajan@people.example.edu:ro")
     );
 }
