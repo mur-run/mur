@@ -117,6 +117,9 @@ impl ChatBackend for GeminiBackend {
             })?;
 
         let status = resp.status();
+        if let Some(e) = BackendError::refused_redirect("gemini", &resp) {
+            return Err(e.into());
+        }
         if !status.is_success() {
             let raw_body = resp.text().await.unwrap_or_default();
             return Err(map_error(status, &raw_body, req.model));
@@ -317,8 +320,12 @@ mod tests {
         let origin = MockServer::start().await;
         Mock::given(method("POST"))
             .respond_with(
-                ResponseTemplate::new(307)
-                    .insert_header("location", format!("{}/moved", dest.uri()).as_str()),
+                // The server echoes the key back, as one that rewrites only the
+                // host would.
+                ResponseTemplate::new(307).insert_header(
+                    "location",
+                    format!("{}/moved?key=synthetic-key", dest.uri()).as_str(),
+                ),
             )
             .mount(&origin)
             .await;
@@ -327,7 +334,24 @@ mod tests {
         assert_eq!(origin.received_requests().await.unwrap().len(), 1);
         let seen = dest.received_requests().await.unwrap();
         assert!(seen.is_empty(), "the second origin saw {seen:?}");
-        assert!(format!("{err:#}").contains("307"), "got: {err:#}");
+        let shown = format!("{err:#}");
+        let target = format!("{}/moved", dest.uri());
+        assert!(
+            matches!(
+                err.downcast_ref::<BackendError>(),
+                Some(BackendError::Redirected {
+                    provider: "gemini",
+                    status: 307,
+                    ..
+                })
+            ),
+            "got: {err:?}"
+        );
+        assert!(
+            shown.contains(&target),
+            "the error must name the target: {shown}"
+        );
+        assert!(!shown.contains("synthetic-key"), "key leaked: {shown}");
     }
 
     #[tokio::test]
