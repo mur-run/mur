@@ -18,7 +18,7 @@ use crate::hitl::batch::{EligibleCall, ReviewerTriage};
 /// Stop sizing here; the note records `None` ("at least this much").
 pub const SIZE_CEILING_BYTES: u64 = 1 << 30;
 /// And after this many entries, so sizing never stalls the gate.
-pub const SIZE_CEILING_ENTRIES: u64 = 200_000;
+pub const SIZE_CEILING_ENTRIES: u64 = mur_track::turn::checkpoint::MAX_CHECKPOINT_ENTRIES;
 
 /// What only the runtime knows about this call's conversation.
 pub(crate) struct ConversationFacts {

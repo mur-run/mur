@@ -7,7 +7,8 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 /// How the project working tree is cloned into the track.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum TreeClone {
     /// Plain recursive copy. Always available; cost is linear in bytes.
     Copy,
@@ -32,13 +33,17 @@ impl TreeClone {
 /// Clone `src`'s working tree into `dst` (which already holds the `.git`
 /// pointer), skipping [`SKIP_DIRS`] at every depth.
 pub(super) fn clone_tree(src: &Path, dst: &Path, method: TreeClone) -> Result<()> {
-    let leaf: &dyn Fn(&Path, &Path) -> Result<()> = match method {
-        TreeClone::Copy => &copy_entry,
-        #[cfg(target_os = "macos")]
-        TreeClone::ApfsClone => &apfs::clone_entry,
-    };
     let tracked = tracked_dirs(src)?;
-    walk_tree(src, Path::new(""), dst, leaf, &tracked)
+    walk_tree(src, Path::new(""), dst, &leaf_fn(method), &tracked)
+}
+
+/// How `method` copies one non-directory entry.
+pub(super) fn leaf_fn(method: TreeClone) -> fn(&Path, &Path) -> Result<()> {
+    match method {
+        TreeClone::Copy => copy_entry,
+        #[cfg(target_os = "macos")]
+        TreeClone::ApfsClone => apfs::clone_entry,
+    }
 }
 
 /// Recreate `src`'s directory structure under `dst`, calling `leaf` for every
