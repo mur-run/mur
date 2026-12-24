@@ -24,6 +24,14 @@ struct Seen {
 
 type Reply = Arc<dyn Fn(&Seen, usize) -> String + Send + Sync>;
 
+/// Holds token replies after the server has acted on the request: `asked`
+/// reports each one, and closing `release` lets them all go.
+#[derive(Clone)]
+struct Hold {
+    asked: tokio::sync::mpsc::UnboundedSender<()>,
+    release: Arc<tokio::sync::Semaphore>,
+}
+
 /// A loopback HTTP server that records every request and answers with
 /// `reply(request, index)`. Zero recorded requests is the proof of zero
 /// delivery.
@@ -34,55 +42,68 @@ struct Recorder {
 
 impl Recorder {
     async fn start(reply: Reply) -> Self {
+        Self::start_holding(reply, None).await
+    }
+
+    async fn start_holding(reply: Reply, hold: Option<Hold>) -> Self {
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
         let seen = Arc::new(Mutex::new(Vec::new()));
         let log = seen.clone();
         tokio::spawn(async move {
             while let Ok((mut s, _)) = l.accept().await {
-                let mut buf = Vec::new();
-                let mut b = [0u8; 4096];
-                // Headers, then a Content-Length body if any.
-                loop {
-                    let n = s.read(&mut b).await.unwrap_or(0);
-                    if n == 0 {
-                        break;
-                    }
-                    buf.extend_from_slice(&b[..n]);
-                    let text = String::from_utf8_lossy(&buf).to_string();
-                    if let Some(end) = text.find("\r\n\r\n") {
-                        let len = text[..end]
-                            .lines()
-                            .find_map(|l| {
-                                l.to_ascii_lowercase()
-                                    .strip_prefix("content-length:")
-                                    .map(|v| v.trim().parse::<usize>().unwrap_or(0))
-                            })
-                            .unwrap_or(0);
-                        if buf.len() >= end + 4 + len {
+                let (log, reply, hold) = (log.clone(), reply.clone(), hold.clone());
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut b = [0u8; 4096];
+                    // Headers, then a Content-Length body if any.
+                    loop {
+                        let n = s.read(&mut b).await.unwrap_or(0);
+                        if n == 0 {
                             break;
                         }
+                        buf.extend_from_slice(&b[..n]);
+                        let text = String::from_utf8_lossy(&buf).to_string();
+                        if let Some(end) = text.find("\r\n\r\n") {
+                            let len = text[..end]
+                                .lines()
+                                .find_map(|l| {
+                                    l.to_ascii_lowercase()
+                                        .strip_prefix("content-length:")
+                                        .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                                })
+                                .unwrap_or(0);
+                            if buf.len() >= end + 4 + len {
+                                break;
+                            }
+                        }
                     }
-                }
-                let text = String::from_utf8_lossy(&buf).to_string();
-                let req = Seen {
-                    line: text.lines().next().unwrap_or("").to_string(),
-                    auth: text.lines().find_map(|l| {
-                        let (k, v) = l.split_once(':')?;
-                        k.eq_ignore_ascii_case("authorization")
-                            .then(|| v.trim().to_string())
-                    }),
-                    body: text
-                        .split_once("\r\n\r\n")
-                        .map_or_else(String::new, |(_, b)| b.to_string()),
-                };
-                let idx = {
-                    let mut g = log.lock().unwrap();
-                    g.push(req.clone());
-                    g.len() - 1
-                };
-                let _ = s.write_all(reply(&req, idx).as_bytes()).await;
-                let _ = s.shutdown().await;
+                    let text = String::from_utf8_lossy(&buf).to_string();
+                    let req = Seen {
+                        line: text.lines().next().unwrap_or("").to_string(),
+                        auth: text.lines().find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("authorization")
+                                .then(|| v.trim().to_string())
+                        }),
+                        body: text
+                            .split_once("\r\n\r\n")
+                            .map_or_else(String::new, |(_, b)| b.to_string()),
+                    };
+                    let idx = {
+                        let mut g = log.lock().unwrap();
+                        g.push(req.clone());
+                        g.len() - 1
+                    };
+                    let answer = reply(&req, idx);
+                    if let Some(h) = hold.filter(|_| req.line.starts_with("POST /token")) {
+                        let _ = h.asked.send(());
+                        // Errors once `release` is closed, which is the signal.
+                        let _ = h.release.acquire().await;
+                    }
+                    let _ = s.write_all(answer.as_bytes()).await;
+                    let _ = s.shutdown().await;
+                });
             }
         });
         Self { addr, seen }
@@ -118,9 +139,10 @@ fn refresh_ctx(token_endpoint: String) -> RefreshCtx {
     RefreshCtx {
         token_endpoint,
         client_id: "cid".into(),
-        refresh_token: Mutex::new("RT".into()),
+        refresh_token: tokio::sync::Mutex::new("RT".into()),
         refresh_token_ref: mur_common::secret::SecretRef::Env("MUR_TEST_UNUSED".into()),
         access_token_ref: mur_common::secret::SecretRef::Env("MUR_TEST_UNUSED".into()),
+        unsaved_warned: Default::default(),
     }
 }
 
@@ -236,8 +258,12 @@ async fn refresh_to_own_token_endpoint_is_delivered() {
 /// the next (`RT` -> `RT1` -> `RT2`). Every access token is good for one MCP
 /// call, so each call after the first needs a refresh of its own.
 async fn rotating_issuer() -> Recorder {
+    rotating_issuer_holding(None).await
+}
+
+async fn rotating_issuer_holding(hold: Option<Hold>) -> Recorder {
     let live = Mutex::new((0usize, false));
-    Recorder::start(Arc::new(move |req: &Seen, _| {
+    let reply: Reply = Arc::new(move |req: &Seen, _| {
         let mut g = live.lock().unwrap();
         let (n, unused) = *g;
         let name = |prefix: &str, n: usize| match n {
@@ -262,8 +288,8 @@ async fn rotating_issuer() -> Recorder {
         } else {
             http("401 Unauthorized", "", "")
         }
-    }))
-    .await
+    });
+    Recorder::start_holding(reply, hold).await
 }
 
 /// A server that rotates refresh tokens revokes the old one, so the second
@@ -281,6 +307,75 @@ async fn a_second_refresh_sends_the_rotated_refresh_token() {
     .await;
     c.list_tools().await.expect("first refresh");
     c.list_tools().await.expect("second refresh");
+}
+
+/// A tool-call timeout drops the caller mid-refresh, when the server may
+/// already have rotated the token. The refresh must still finish, and the next
+/// call must wait for it instead of sending the same token again.
+#[tokio::test]
+async fn a_cancelled_call_does_not_lose_the_rotated_refresh_token() {
+    let (asked_tx, mut asked) = tokio::sync::mpsc::unbounded_channel();
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    let srv = rotating_issuer_holding(Some(Hold {
+        asked: asked_tx,
+        release: release.clone(),
+    }))
+    .await;
+    let base = format!("http://127.0.0.1:{}", srv.addr.port());
+    let token = format!("{base}/token");
+    let c = client_for(
+        &format!("{base}/mcp"),
+        Some(&token),
+        Some(refresh_ctx(token.clone())),
+    )
+    .await;
+    tokio::select! {
+        r = c.list_tools() => panic!("finished while the token reply was held: {r:?}"),
+        _ = asked.recv() => {}
+    }
+
+    let next = c.list_tools();
+    tokio::pin!(next);
+    let early = tokio::time::timeout(std::time::Duration::from_millis(300), &mut next).await;
+    assert!(early.is_err(), "did not wait for the refresh: {early:?}");
+    release.close();
+    next.await.expect("the rotated token survived");
+
+    let refreshes = srv
+        .seen()
+        .iter()
+        .filter(|s| s.line.starts_with("POST /token"))
+        .count();
+    assert_eq!(refreshes, 1);
+}
+
+/// The refresh cannot be cancelled by its caller, so it gives up by itself;
+/// otherwise a silent token endpoint would block every later refresh.
+#[tokio::test]
+async fn a_silent_token_endpoint_is_given_up_on() {
+    let (asked_tx, mut asked) = tokio::sync::mpsc::unbounded_channel();
+    let srv = rotating_issuer_holding(Some(Hold {
+        asked: asked_tx,
+        release: Arc::new(tokio::sync::Semaphore::new(0)),
+    }))
+    .await;
+    let base = format!("http://127.0.0.1:{}", srv.addr.port());
+    let token = format!("{base}/token");
+    let c = client_for(
+        &format!("{base}/mcp"),
+        Some(&token),
+        Some(refresh_ctx(token.clone())),
+    )
+    .await;
+    let call = c.list_tools();
+    tokio::pin!(call);
+    tokio::select! {
+        r = &mut call => panic!("finished while the token reply was held: {r:?}"),
+        _ = asked.recv() => {}
+    }
+    // An idle runtime with a paused clock jumps straight to the deadline.
+    tokio::time::pause();
+    assert!(matches!(call.await, Err(McpError::Unauthorized)));
 }
 
 /// A refresh response may omit the refresh token, or send it empty; the
