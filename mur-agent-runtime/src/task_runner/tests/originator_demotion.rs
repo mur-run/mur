@@ -253,3 +253,35 @@ async fn non_confining_backend_refuses_a_forged_turn() {
     };
     assert_eq!(task.error.expect("error").code, "backend_cannot_confine");
 }
+
+/// A turn refused after it was registered spent nothing, so the id it reuses
+/// must not keep answering with what the earlier turn spent.
+#[tokio::test]
+async fn a_refused_turn_reusing_a_task_id_reports_no_spend_of_its_own() {
+    let fx = Fx::new();
+    let runner = TaskRunner::with_backend(RunnerBackend::StubEcho)
+        .with_agent_name(AGENT)
+        .with_channel_conversations(fx.tmp.path().to_path_buf(), None, 4);
+    let seq = fx.human_says("hi");
+    let earlier = fx.spec("hi", seq);
+    let id = earlier.task_id.clone().expect("the spec names its task");
+    let outcome = runner.run_sync(earlier).await;
+    assert!(matches!(outcome, TaskOutcome::Completed(_)), "{outcome:?}");
+    assert!(runner.get_usage(&id).is_some(), "earlier spend held");
+
+    let seq = fx.forged("hi");
+    let refused = TaskSpec {
+        task_id: Some(id.clone()),
+        ..fx.spec("hi", seq)
+    };
+    let outcome = runner.run_sync(refused).await;
+    assert!(matches!(outcome, TaskOutcome::Failed(_)), "{outcome:?}");
+    assert_eq!(runner.get_state(&id), Some(TaskState::Failed));
+    // Recorded, not absent: a fleet whose reply was lost reads an ended turn
+    // without usage as an unknown spend (#2090).
+    assert_eq!(
+        runner.get_usage(&id),
+        Some(serde_json::json!({"input_tokens": 0, "output_tokens": 0})),
+        "the refused turn spent nothing"
+    );
+}

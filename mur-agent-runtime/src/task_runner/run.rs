@@ -67,6 +67,9 @@ impl TaskRunner {
         self.record_input(&id, &spec.input);
         self.registry
             .begin(&id, spec.context_task_id.as_deref(), TaskState::Working);
+        // The id may be one an earlier turn used; its spend is not this turn's.
+        // After `begin`, so the earlier turn never looks ended but usage-less.
+        self.task_usage.remove(&id);
 
         // Register a cancel signal so `tasks/cancel{id}` can abort this in-flight
         // generation. Mirrors `start_async`, but for the inline return-value path.
@@ -549,6 +552,8 @@ impl TaskRunner {
         let marker = turn_ended_marker(TURN_STOP_FAILED, Some(error));
         self.settle_background_reply(&id, channel, BackgroundEnd::Failed, &marker)
             .await;
+        // Before the terminal state, as with every ended turn's usage.
+        self.task_usage.insert_unspent(&id);
         self.set_state(&id, TaskState::Failed);
         TaskOutcome::Failed(failed_task_before_start(Some(id), input, code, error))
     }
