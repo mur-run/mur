@@ -118,6 +118,11 @@ created_at: "2026-12-22T00:00:00+00:00"
 updated_at: "2026-12-22T00:00:00+00:00"
 "#;
 
+/// The `bash` rule in [`PROFILE`], and the same with network commands waived.
+const BASH_ALLOW: &str = "  - pattern: bash\n    policy: allow\n";
+const BASH_ALLOW_EGRESS: &str =
+    "  - pattern: bash\n    policy: allow\n    bypass_builtin_tier_floor: network-egress\n";
+
 fn quoted(paths: &[&Path]) -> String {
     paths
         .iter()
@@ -472,7 +477,10 @@ async fn a_session_outlives_its_bash_call_but_not_the_agent() {
     };
     let tmp = TempDir::new().unwrap();
     let root = tmp.path().canonicalize().unwrap();
-    let (mut child, mut s) = start_agent(&bin, &mur, &root, &profile(true, &mur, &[], &[]));
+    // Nobody can answer here, so the owner's standing waiver stands in for a
+    // person. The next test shows what happens without it.
+    let waived = profile(true, &mur, &[], &[]).replace(BASH_ALLOW, BASH_ALLOW_EGRESS);
+    let (mut child, mut s) = start_agent(&bin, &mur, &root, &waived);
     let m = mur.display();
     let out = s
         .bash(
@@ -516,6 +524,30 @@ async fn a_session_outlives_its_bash_call_but_not_the_agent() {
         );
         tokio::time::sleep(POLL).await;
     }
+}
+
+/// With only `bash: allow`, opening a terminal on this machine is not asked
+/// about, but typing into one is: with nobody to ask, nothing is typed.
+#[tokio::test]
+async fn typing_into_a_session_needs_an_answer() {
+    let Some((bin, mur)) = binaries() else {
+        return;
+    };
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let (_child, mut s) = start_agent(&bin, &mur, &root, &profile(true, &mur, &[], &[]));
+    let m = mur.display();
+    let out = s
+        .bash(1, &format!("'{m}' pty start s -- sh -c 'read x'"))
+        .await;
+    assert!(out.contains("started s-l"), "{out}");
+    let out = s
+        .bash(2, &format!("'{m}' pty send s-l9f31c2ab hello Enter"))
+        .await;
+    assert!(
+        out.contains("needs approval") && out.contains("--wait-approval"),
+        "{out}"
+    );
 }
 
 /// `mur agent runtime-doctor` over the MUR home `root`, both streams.
