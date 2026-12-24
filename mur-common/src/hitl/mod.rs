@@ -14,6 +14,7 @@ mod opaque_shell;
 pub mod pin;
 mod quoting;
 pub mod reviewer;
+pub mod shown;
 pub mod signed_time;
 pub mod startup_waiver;
 pub mod surface;
@@ -287,6 +288,10 @@ pub const HITL_SHADOW_VERDICT_METHOD: &str = "hitl/shadow_verdict";
 /// verdict, and why. Same credential and audit-only contract as
 /// `HITL_SHADOW_VERDICT_METHOD`; shares its one-record-per-gate key.
 pub const HITL_SHADOW_SKIP_METHOD: &str = "hitl/shadow_skip";
+
+/// Answers one waiting in-chat tool gate. Not the phone's
+/// `mobile::HITL_RESPOND_METHOD`, which answers a channel gate.
+pub const TOOL_HITL_RESPOND_METHOD: &str = "tool/hitl_respond";
 
 /// #2085: `message/send` param. With `can_approve: false`, an `Ask` call
 /// nobody has decided is parked for at most this many seconds (clamped to the

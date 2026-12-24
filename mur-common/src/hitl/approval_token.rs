@@ -14,6 +14,11 @@
 //! automatically: a sealed agent cannot learn it, and an agent whose sandbox is
 //! not enforcing has every allow refused anyway, token or not. To rotate it,
 //! delete the file and restart the agents.
+//!
+//! [`FILE_NAME`] changed once, which replaced every home's token: a runtime
+//! that starts makes a new one and deletes [`RETIRED_FILE_NAME`]. One still
+//! running from before holds the retired token, so the dialer sends it nothing
+//! that needs the new one (`build::APPROVAL_TOKEN_V2_MIN_PROTO`).
 
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
@@ -23,7 +28,9 @@ use serde_json::Value;
 /// Directory under the MUR home that sealed agents can neither read nor write.
 pub const SECRETS_DIR: &str = "secrets";
 /// File name of the token inside [`SECRETS_DIR`].
-pub const FILE_NAME: &str = "hitl-approval-token";
+pub const FILE_NAME: &str = "hitl-approval-token-v2";
+/// The token file of earlier versions. Never read, only deleted.
+pub const RETIRED_FILE_NAME: &str = "hitl-approval-token";
 /// The `tool/hitl_respond` param that carries the token.
 pub const PARAM: &str = "approval_token";
 /// Random bytes in a token. Stored hex-encoded, so the file holds twice this.
@@ -54,6 +61,19 @@ pub fn read(mur_home: &Path) -> io::Result<Option<String>> {
 /// without overwriting, so a reader never sees a half-written token and two
 /// processes racing to create it both end up holding the winner's value.
 pub fn load_or_create(mur_home: &Path) -> io::Result<String> {
+    let token = load_or_create_current(mur_home)?;
+    // Best effort: nothing accepts the retired token, so a file that cannot
+    // be deleted must not stop the agent from taking approvals.
+    let retired = mur_home.join(SECRETS_DIR).join(RETIRED_FILE_NAME);
+    if let Err(e) = std::fs::remove_file(&retired)
+        && e.kind() != io::ErrorKind::NotFound
+    {
+        tracing::warn!(error = %e, "could not delete the retired approval token");
+    }
+    Ok(token)
+}
+
+fn load_or_create_current(mur_home: &Path) -> io::Result<String> {
     if let Some(t) = read(mur_home)? {
         return Ok(t);
     }
@@ -139,6 +159,20 @@ mod tests {
         assert_eq!(a.len(), TOKEN_BYTES * 2);
         assert_eq!(load_or_create(home.path()).unwrap(), a);
         assert_eq!(read(home.path()).unwrap().as_deref(), Some(a.as_str()));
+    }
+
+    #[test]
+    fn a_retired_token_is_replaced_and_deleted() {
+        let home = tempfile::tempdir().unwrap();
+        let old = "ab".repeat(TOKEN_BYTES);
+        let retired = home.path().join(SECRETS_DIR).join(RETIRED_FILE_NAME);
+        std::fs::create_dir_all(retired.parent().unwrap()).unwrap();
+        std::fs::write(&retired, &old).unwrap();
+        assert!(read(home.path()).unwrap().is_none(), "never read");
+        let new = load_or_create(home.path()).unwrap();
+        assert_ne!(new, old);
+        assert!(!retired.exists());
+        assert_eq!(load_or_create(home.path()).unwrap(), new, "replaced once");
     }
 
     #[test]

@@ -220,6 +220,14 @@ fn match_agent_name_missing() {
 /// answers it. Returns the captured request.
 #[cfg(unix)]
 fn capture_one(home: &std::path::Path, name: &str, method: &str) -> Value {
+    capture(home, name, || {
+        dial_method(home, name, method, Value::Null, DialMode::RequireRunning).unwrap();
+    })
+}
+
+/// [`capture_one`] for any client: `act` is what sends the request.
+#[cfg(unix)]
+fn capture(home: &std::path::Path, name: &str, act: impl FnOnce()) -> Value {
     use std::io::{BufRead, BufReader, Write};
     let adir = home.join("agents").join(name);
     std::fs::create_dir_all(&adir).unwrap();
@@ -250,7 +258,7 @@ fn capture_one(home: &std::path::Path, name: &str, method: &str) -> Value {
         (&s).write_all(format!("{resp}\n").as_bytes()).unwrap();
         req
     });
-    dial_method(home, name, method, Value::Null, DialMode::RequireRunning).unwrap();
+    act();
     let req = srv.join().unwrap();
     drop(sdir);
     req
@@ -329,5 +337,29 @@ fn dial_gates_owner_methods_on_a_pre_v2_proof_runtime() {
             "{method}: {msg}"
         );
         assert!(!msg.contains("connect"), "{method}: dialed anyway: {msg}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_never_carries_the_token() {
+    let home = tempdir().unwrap();
+    let token = mur_common::hitl::approval_token::load_or_create(home.path()).unwrap();
+    for allow in [true, false] {
+        let h = home.path().to_path_buf();
+        let req = tokio::task::block_in_place(|| {
+            capture(home.path(), "alice", || {
+                tokio::runtime::Handle::current()
+                    .block_on(crate::cmd::agent::cli::stream::respond_hitl(
+                        h,
+                        "alice".into(),
+                        "h1".into(),
+                        allow,
+                        "cli",
+                    ))
+                    .unwrap();
+            })
+        });
+        assert!(!req.to_string().contains(&token), "token must not travel");
     }
 }

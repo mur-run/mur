@@ -48,8 +48,8 @@ pub const PARAM: &str = "owner_proof";
 ///
 /// Not here, on purpose: peer-facing methods `accepts_from` already governs
 /// (`message/send`, `agent/card`, `skills/get`, `channel/delegate`,
-/// `channel/consult`); methods with their own credential (`tool/hitl_respond`,
-/// `egress/grant`, `hitl/shadow_verdict`, `hitl/shadow_skip`: the approval token; `shim/hello`: the shim ticket); and
+/// `channel/consult`); [`ANSWER_METHODS`], whose handlers check the proof
+/// themselves; `shim/hello`, which has the shim ticket; and
 /// `tools/*`, which is self-only — not even the owner runs an agent's tools
 /// over its socket.
 pub const OWNER_METHODS: &[&str] = &[
@@ -74,6 +74,24 @@ pub fn is_owner_method(method: &str) -> bool {
     OWNER_METHODS.contains(&method)
 }
 
+/// Methods that release or record an approval. They take the same proof, but
+/// the runtime does not turn away a call without one: anyone may deny.
+///
+/// Signed only by [`attach_answer`], never by [`attach`]. The dialer runs
+/// `attach` on every call, including the ones the daemon forwards from a
+/// paired phone with whatever method the phone named. Signing these there
+/// would turn any forwarded call into the owner's approval.
+pub const ANSWER_METHODS: &[&str] = &[
+    crate::hitl::TOOL_HITL_RESPOND_METHOD,
+    crate::egress_event::GRANT_METHOD,
+    crate::hitl::HITL_SHADOW_VERDICT_METHOD,
+    crate::hitl::HITL_SHADOW_SKIP_METHOD,
+];
+
+pub fn is_answer_method(method: &str) -> bool {
+    ANSWER_METHODS.contains(&method)
+}
+
 /// Put the owner proof on `params` when `method` is an owner method.
 ///
 /// The proof covers `params` as they are at this call, so attach it last,
@@ -85,6 +103,28 @@ pub fn attach(params: &mut Value, mur_home: &Path, agent: &str, method: &str) ->
     if !is_owner_method(method) {
         return Ok(());
     }
+    sign(params, mur_home, agent, method)
+}
+
+/// Put the owner proof on the params of an answer the caller itself is giving
+/// (see [`ANSWER_METHODS`]). Same rules as [`attach`]: call it last, with
+/// `agent` spelled as on disk. Any other method is the caller's mistake.
+pub fn attach_answer(
+    params: &mut Value,
+    mur_home: &Path,
+    agent: &str,
+    method: &str,
+) -> io::Result<()> {
+    if !is_answer_method(method) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{method} is not an approval answer"),
+        ));
+    }
+    sign(params, mur_home, agent, method)
+}
+
+fn sign(params: &mut Value, mur_home: &Path, agent: &str, method: &str) -> io::Result<()> {
     let Some(token) = crate::hitl::approval_token::read(mur_home)? else {
         return Ok(());
     };
