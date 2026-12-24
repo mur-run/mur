@@ -624,11 +624,13 @@ async fn fetch_with_chromium(
 
 /// Applies the SSRF guard to every request a page makes. One page asks the
 /// same few hosts over and over, so each verdict is remembered.
+#[cfg_attr(not(unix), allow(dead_code))]
 struct RequestScreen<'a> {
     deny: &'a [String],
     seen: Mutex<HashMap<String, bool>>,
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 impl<'a> RequestScreen<'a> {
     fn new(deny: &'a [String]) -> Self {
         Self {

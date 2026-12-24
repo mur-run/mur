@@ -16,6 +16,8 @@ fn bare_home() -> (tempfile::TempDir, mur_common::test_env::EnvGuard) {
     let home = tempfile::tempdir().unwrap();
     let mut envg = mur_common::test_env::EnvGuard::hold();
     envg.set_var("PATH", "");
+    // Never the Chromium this machine happens to have.
+    envg.set_var("PLAYWRIGHT_BROWSERS_PATH", home.path());
     (home, envg)
 }
 
@@ -968,4 +970,34 @@ fn a_doctor_render_warning_is_not_a_doctor_error() {
         .is_ok()
     );
     assert!(String::from_utf8(out).unwrap().contains("sandbox"));
+}
+
+/// Lightpanda alone still passes; the report just says what is missing, and an
+/// installed Chromium gets a version check.
+#[cfg(unix)]
+#[test]
+fn doctor_reports_the_chrome_fallback_without_requiring_it() {
+    let (home, _g) = home_with_lightpanda();
+    let mut report = |calls: &mut Vec<String>| {
+        let mut run = |a: &[&str]| {
+            calls.push(a.join(" "));
+            Ok(true)
+        };
+        let mut out = Vec::new();
+        doctor(home.path(), &lightpanda_plan(), &mut out, &mut run, None).unwrap();
+        String::from_utf8(out).unwrap()
+    };
+    let mut calls = Vec::new();
+    let out = report(&mut calls);
+    assert!(out.contains("mur browser setup"), "{out}");
+    assert_eq!(calls.len(), 1, "{calls:?}");
+
+    let build = home.path().join("chromium_headless_shell-1246");
+    std::fs::create_dir_all(build.join("chrome-linux")).unwrap();
+    std::fs::write(build.join("chrome-linux/headless_shell"), b"x").unwrap();
+    std::fs::write(build.join("INSTALLATION_COMPLETE"), "").unwrap();
+    let mut calls = Vec::new();
+    let out = report(&mut calls);
+    assert!(!out.contains("not installed"), "{out}");
+    assert!(calls[1].ends_with("headless_shell --version"), "{calls:?}");
 }

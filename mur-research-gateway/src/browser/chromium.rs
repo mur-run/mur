@@ -119,7 +119,8 @@ fn launch_args(
     let extra = configured.split(',').map(str::trim);
     args.extend(
         extra
-            .filter(|a| !a.is_empty() && !(is_default && *a == NO_SANDBOX))
+            .filter(|a| !a.is_empty())
+            .filter(|a| !is_default || *a != NO_SANDBOX)
             .map(String::from),
     );
     if sealed && !args.iter().any(|a| a == NO_SANDBOX) {
