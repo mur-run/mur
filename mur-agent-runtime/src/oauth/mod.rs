@@ -134,8 +134,9 @@ pub struct Tokens {
 /// The response if it is an answer. A redirect that was not followed is an
 /// error too, which `error_for_status` alone would let through.
 ///
-/// The status goes in the outermost message, which is all some callers log;
-/// reqwest's own message, one level down, also has the full URL.
+/// The status goes in the outermost message, which is all some callers log.
+/// The URL is dropped from reqwest's own message, one level down: its query can
+/// hold a key, and other callers print the whole chain.
 async fn ensure_success(
     resp: reqwest::Response,
     context: &'static str,
@@ -153,7 +154,7 @@ async fn ensure_success(
         .flatten()
         .map(|code| format!(" ({code})"))
         .unwrap_or_default();
-    Err(anyhow::Error::from(err).context(format!("{context}: HTTP {status}{code}")))
+    Err(anyhow::Error::from(err.without_url()).context(format!("{context}: HTTP {status}{code}")))
 }
 
 /// An OAuth error body is a few short fields; anything larger is not one.
@@ -543,7 +544,8 @@ mod tests {
         assert!(m.registration_endpoint.is_none());
     }
 
-    /// A refused registration says so, not that `client_id` is missing.
+    /// A refused registration says so, not that `client_id` is missing, and no
+    /// level of the error repeats the URL.
     #[tokio::test]
     async fn a_refused_registration_names_the_status() {
         let srv = httpmock::MockServer::start_async().await;
@@ -552,10 +554,19 @@ mod tests {
         })
         .await;
         let http = reqwest::Client::builder().no_proxy().build().unwrap();
-        let err = register_client(&http, &srv.url("/register"), "http://127.0.0.1/cb")
-            .await
-            .unwrap_err();
-        assert!(format!("{err:#}").contains("403"), "{err:#}");
+        let err = register_client(
+            &http,
+            &srv.url("/register?key=url-secret"),
+            "http://127.0.0.1/cb",
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .ends_with("HTTP 403 Forbidden (access_denied)"),
+            "{err}"
+        );
+        assert!(!format!("{err:#}").contains("secret"), "{err:#}");
     }
 
     /// What `HttpMcpClient` logs for a failed refresh: the outermost message.
@@ -604,6 +615,7 @@ mod tests {
                 msg.ends_with(&format!("HTTP 400 Bad Request ({code})")),
                 "{msg}"
             );
+            assert!(!msg.contains("secret"), "{msg}");
         }
     }
 
