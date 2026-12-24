@@ -1,16 +1,19 @@
 //! The process behind one `mur pty start` session: owns the PTY, keeps the
 //! screen, answers requests, and ends with the agent that started it.
 
+use super::files::{self, Endpoint};
+use super::program;
 use super::screen::Screen;
-use super::{IO_TIMEOUT, MAX_REQUEST_BYTES, Op, Paths, READY, Reply, Request};
+use super::{IO_TIMEOUT, MAX_REQUEST_BYTES, Op, READY, Reply, Request};
 use crate::cmd::pty::{open_pair, run};
 use anyhow::{Context, Result, bail, ensure};
-use fs2::FileExt;
+use mur_common::pinned_ssh::GIT_SSH_COMMAND_ENV;
+use mur_common::pty_session::input::{self, Reason};
 use mur_common::pty_session::keys;
+use mur_common::pty_session::name::Marks;
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd, RawFd};
-use std::os::unix::fs::OpenOptionsExt;
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::net::UnixStream;
 use std::process::{Child, Command};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::{Duration, Instant};
@@ -26,20 +29,22 @@ const QUEUED_SENDS: usize = 16;
 const CHUNK: usize = 4096;
 /// Between SIGHUP and SIGKILL on `stop`.
 const STOP_GRACE: Duration = Duration::from_millis(500);
-const TOKEN_BYTES: usize = 32;
+/// What `C-c` types. It answers nothing, so it is never refused.
+const INTERRUPT: &[u8] = &[3];
 /// `$TERM` when the caller has none worth passing on.
 const TERM: &str = "xterm-256color";
 
-/// `mur pty hold`. Reports on stdout, once: [`READY`], or what went wrong.
-pub fn main(name: &str, rows: u16, cols: u16, cmd: &[String]) -> Result<i32> {
-    let holder = match Holder::open(name, rows, cols, cmd) {
+/// `mur pty hold`. Reports on stdout, once: [`READY`] and the full name, or
+/// what went wrong.
+pub fn main(stem: &str, rows: u16, cols: u16, cmd: &[String]) -> Result<i32> {
+    let holder = match Holder::open(stem, rows, cols, cmd) {
         Ok(h) => h,
         Err(e) => {
             println!("{e:#}");
             return Ok(1);
         }
     };
-    println!("{READY}");
+    println!("{READY}{}", holder.endpoint.name);
     detach_stdout()?;
     holder.serve();
     Ok(0)
@@ -55,9 +60,7 @@ fn detach_stdout() -> Result<()> {
 }
 
 struct Holder {
-    paths: Paths,
-    token: String,
-    listener: UnixListener,
+    endpoint: Endpoint,
     lifeline: Option<OwnedFd>,
     master: OwnedFd,
     input: mpsc::SyncSender<Vec<u8>>,
@@ -65,26 +68,15 @@ struct Holder {
     child: Child,
     command: String,
     exited: Option<i32>,
-    /// Held for our whole life, so a taken lock means a live session.
-    _lock: std::fs::File,
 }
 
 impl Holder {
-    fn open(name: &str, rows: u16, cols: u16, cmd: &[String]) -> Result<Self> {
-        let paths = super::paths(name)?;
-        super::ensure_dir()?;
+    fn open(stem: &str, rows: u16, cols: u16, cmd: &[String]) -> Result<Self> {
+        super::check_stem(stem)?;
         let lifeline = lifeline()?;
-        let lock = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .mode(0o600)
-            .open(&paths.lock)?;
-        if lock.try_lock_exclusive().is_err() {
-            bail!("a session named {name} is already open (`mur pty stop {name}` ends it)");
-        }
-        // Ours now, so whatever is left belongs to a holder that was killed.
-        remove_files(&paths);
+        let pinned = std::env::var(GIT_SSH_COMMAND_ENV).ok();
+        let argv = program::argv(cmd, lifeline.is_some(), pinned.as_deref())?;
+        files::ensure_dir()?;
 
         let pair = open_pair(rows, cols)?;
         // Out of the bash call's process group, which is killed when that
@@ -94,28 +86,15 @@ impl Holder {
         if unsafe { libc::setsid() } < 0 {
             return Err(std::io::Error::last_os_error()).context("setsid");
         }
-        let (program, args) = cmd.split_first().context("no program to run")?;
+        let (program, args) = argv.split_first().context("no program to run")?;
         let mut command = Command::new(program);
         command.args(args);
         if std::env::var_os("TERM").is_none_or(|t| t.is_empty() || t == "dumb") {
             command.env("TERM", TERM);
         }
 
-        let token = new_token()?;
-        let ready = (|| {
-            std::fs::OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .mode(0o600)
-                .open(&paths.token)?
-                .write_all(token.as_bytes())?;
-            let listener = UnixListener::bind(&paths.sock)
-                .with_context(|| format!("listen on {}", paths.sock.display()))?;
-            listener.set_nonblocking(true)?;
-            let child = run::spawn_command_on(&pair.slave, command)?;
-            Ok::<_, anyhow::Error>((listener, child))
-        })();
-        let (listener, child) = ready.inspect_err(|_| remove_files(&paths))?;
+        let endpoint = Endpoint::open(stem, input::marks_at_start(cmd))?;
+        let child = run::spawn_command_on(&pair.slave, command)?;
 
         let mur_pty::PtyPair { master, slave, .. } = pair;
         // Only the program holds it now, so its end shows as a hangup.
@@ -133,9 +112,7 @@ impl Holder {
         let output = std::fs::File::from(master.try_clone()?);
         read_into(output, screen.clone(), input.clone());
         Ok(Self {
-            paths,
-            token,
-            listener,
+            endpoint,
             lifeline,
             master,
             input,
@@ -143,7 +120,6 @@ impl Holder {
             child,
             command: cmd.join(" "),
             exited: None,
-            _lock: lock,
         })
     }
 
@@ -154,13 +130,10 @@ impl Holder {
             if self.agent_gone_after_waiting() {
                 break;
             }
-            if self.exited.is_none()
-                && let Ok(Some(status)) = self.child.try_wait()
-            {
-                self.exited = Some(run::exit_code(status));
+            if self.exited.is_none() && self.has_exited() {
                 last_used = Instant::now();
             }
-            match self.listener.accept() {
+            match self.endpoint.listener.accept() {
                 Ok((sock, _)) => {
                     last_used = Instant::now();
                     if self.answer(sock) {
@@ -185,7 +158,7 @@ impl Holder {
         };
         // poll(2) skips a negative fd.
         let line = self.lifeline.as_ref().map_or(-1, AsRawFd::as_raw_fd);
-        let mut fds = [watch(self.listener.as_raw_fd()), watch(line)];
+        let mut fds = [watch(self.endpoint.listener.as_raw_fd()), watch(line)];
         // SAFETY: `fds` is a live array of the length given.
         let n = unsafe {
             libc::poll(
@@ -215,7 +188,10 @@ impl Holder {
         }
         let mut stopped = false;
         let reply = match serde_json::from_slice::<Request>(&body) {
-            Ok(r) if same(r.token.as_bytes(), self.token.as_bytes()) => {
+            Ok(r)
+                if same(r.token.as_bytes(), self.endpoint.token.as_bytes())
+                    && r.name == self.endpoint.name.to_string() =>
+            {
                 stopped = matches!(r.op, Op::Stop);
                 self.perform(r.op)
             }
@@ -237,13 +213,7 @@ impl Holder {
             ..Reply::default()
         };
         match op {
-            Op::Send { keys, literal } => {
-                ensure!(self.exited.is_none(), "the program has exited");
-                let app_cursor = lock(&self.screen).application_cursor();
-                self.input
-                    .try_send(keys::encode(&keys, literal, app_cursor))
-                    .map_err(|_| anyhow::anyhow!("the program is not reading its input"))?;
-            }
+            Op::Send { keys, literal } => reply.renamed = self.send(&keys, literal)?,
             Op::Screen => reply.text = lock(&self.screen).text(),
             Op::Raw => {
                 use base64::Engine;
@@ -258,7 +228,66 @@ impl Holder {
         Ok(reply)
     }
 
-    /// End the program and remove the session's files.
+    /// Has the program ended? Remembers its status once it has.
+    fn has_exited(&mut self) -> bool {
+        if self.exited.is_none()
+            && let Ok(Some(status)) = self.child.try_wait()
+        {
+            self.exited = Some(run::exit_code(status));
+        }
+        self.exited.is_some()
+    }
+
+    /// Type `keys`. Returns the new name and the reason when this input ends
+    /// what was approved for the old one.
+    fn send(&mut self, keys: &[String], literal: bool) -> Result<Option<(String, String)>> {
+        if self.has_exited() {
+            bail!(
+                "the program has exited with status {}. `mur pty capture` still shows its \
+                 last screen",
+                self.exited.unwrap_or_default()
+            );
+        }
+        let (question, app_cursor) = {
+            let screen = lock(&self.screen);
+            (screen.question(), screen.application_cursor())
+        };
+        let bytes = keys::encode(keys, literal, app_cursor);
+        ensure!(!bytes.is_empty(), "nothing to type");
+        let interrupt = bytes == INTERRUPT;
+        if let Some(question) = question.filter(|_| !interrupt) {
+            bail!("{}", question.refusal());
+        }
+
+        let marks = self.endpoint.name.marks();
+        let ends = input::judge(keys, literal, marks)
+            .into_iter()
+            .find(Reason::ends_approval);
+        // Made before anything is typed: with nowhere to move to, the input
+        // must not go in under the old name.
+        let moved = ends
+            .map(|reason| {
+                let marks = Marks {
+                    moved: true,
+                    ..marks
+                };
+                Endpoint::open(self.endpoint.name.stem(), marks).map(|e| (e, reason.why()))
+            })
+            .transpose()?;
+        self.input
+            .try_send(bytes)
+            .map_err(|_| anyhow::anyhow!("the program is not reading its input"))?;
+        if interrupt {
+            lock(&self.screen).interrupted();
+        }
+        Ok(moved.map(|(endpoint, why)| {
+            // Dropping the old one removes its socket and token.
+            self.endpoint = endpoint;
+            (self.endpoint.name.to_string(), why.to_owned())
+        }))
+    }
+
+    /// End the program and remove the session's socket and token.
     fn end(&mut self) {
         // Asked before the hangup: once the shell is gone the kernel forgets
         // the foreground job, and one that ignores SIGHUP would be missed.
@@ -272,7 +301,8 @@ impl Holder {
             }
         }
         self.signal(foreground, libc::SIGKILL);
-        remove_files(&self.paths);
+        // Before `stop` is answered, so the name is closed once it returns.
+        self.endpoint.close();
         // Closing the master as we exit hangs up on whatever is left.
     }
 
@@ -320,18 +350,6 @@ fn read_into(
 
 fn lock(screen: &Mutex<Screen>) -> MutexGuard<'_, Screen> {
     screen.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-fn remove_files(paths: &Paths) {
-    // The lock file stays: removing it would let two holders lock one name.
-    let _ = std::fs::remove_file(&paths.sock);
-    let _ = std::fs::remove_file(&paths.token);
-}
-
-fn new_token() -> Result<String> {
-    let mut bytes = [0u8; TOKEN_BYTES];
-    getrandom::getrandom(&mut bytes).map_err(|e| anyhow::anyhow!("no random bytes: {e}"))?;
-    Ok(hex::encode(bytes))
 }
 
 /// Equality that takes as long for a near miss as for a wild guess.

@@ -3,36 +3,49 @@
 //!
 //! `start` leaves a holder process behind ([`holder`]) that owns the PTY and
 //! answers one JSON request per connection on `$TMPDIR/mur-pty/<name>.sock`.
+//! The holder picks the full name ([`mur_common::pty_session::name`]) and
+//! changes it when the terminal may have a new user or host, so an approval
+//! given for a name never covers more than the person saw.
+//!
 //! Any process of this uid may be able to connect, so every request carries
 //! the token from `<name>.token`; the runtime's sandbox keeps other agents
 //! from reading it (`LaunchChain::protects_pty_session`).
 
+mod files;
 pub mod holder;
+mod program;
+mod prompt;
 mod screen;
 
 use super::run::TIMEOUT_EXIT;
 use anyhow::{Context, Result, bail, ensure};
+use files::Paths;
+use mur_common::pty_session::name::{MAX_STEM, SessionName, valid_stem};
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// Longest session name; socket paths have a small OS limit.
-const MAX_NAME: usize = 32;
+/// The smallest terminal. OpenSSH's longest question about a host has to fit
+/// in the rows searched for it.
+const MIN_COLS: u16 = 40;
+const MIN_ROWS: u16 = 5;
 /// Largest request a holder reads.
 const MAX_REQUEST_BYTES: u64 = 1024 * 1024;
 /// How long either side waits on the socket. Longer than a `stop` takes.
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 /// How often `wait` looks at the screen.
 const WAIT_POLL: Duration = Duration::from_millis(50);
-/// What a holder prints on stdout once the session is usable.
-const READY: &str = "ready";
+/// What a holder prints on stdout, before the full name, once the session is
+/// usable.
+const READY: &str = "ready ";
 
 #[derive(Debug, Serialize, Deserialize)]
 struct Request {
+    /// The session meant. A socket and token moved to another session's name
+    /// would otherwise take its input.
+    name: String,
     token: String,
     #[serde(flatten)]
     op: Op,
@@ -55,6 +68,9 @@ struct Reply {
     /// The program's exit code, once it has exited.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     exited: Option<i32>,
+    /// The session's new name, and why it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    renamed: Option<(String, String)>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     text: String,
     /// Base64, for `raw`.
@@ -65,58 +81,21 @@ struct Reply {
     truncated: bool,
 }
 
-/// The files of one session.
-struct Paths {
-    sock: PathBuf,
-    token: PathBuf,
-    /// Locked by the holder for as long as it lives.
-    lock: PathBuf,
-}
-
-fn dir() -> PathBuf {
-    std::env::temp_dir().join(mur_pty::SESSION_DIR)
-}
-
-fn paths(name: &str) -> Result<Paths> {
+fn check_stem(stem: &str) -> Result<()> {
     ensure!(
-        (1..=MAX_NAME).contains(&name.len())
-            && name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
-        "session name {name:?}: use 1 to {MAX_NAME} letters, digits, `-` or `_`"
-    );
-    let file = |ext: &str| dir().join(format!("{name}.{ext}"));
-    Ok(Paths {
-        sock: file("sock"),
-        token: file("token"),
-        lock: file("lock"),
-    })
-}
-
-/// Create the session dir, or check the one there is ours alone. `$TMPDIR`
-/// can be the shared `/tmp`, where someone else could have made it first.
-fn ensure_dir() -> Result<()> {
-    let dir = dir();
-    match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
-        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
-            return Err(e).with_context(|| format!("create {}", dir.display()));
-        }
-        _ => {}
-    }
-    let meta = std::fs::symlink_metadata(&dir)?;
-    // SAFETY: geteuid has no preconditions.
-    let me = unsafe { libc::geteuid() };
-    ensure!(
-        meta.is_dir() && meta.uid() == me && meta.permissions().mode() & 0o077 == 0,
-        "{} must be a directory only you can use (mode 0700)",
-        dir.display()
+        valid_stem(stem),
+        "session name {stem:?}: use 1 to {MAX_STEM} letters, digits, `-` or `_`"
     );
     Ok(())
 }
 
 pub fn start(name: &str, rows: u16, cols: u16, cmd: &[String]) -> Result<i32> {
-    paths(name)?;
-    ensure_dir()?;
+    check_stem(name)?;
+    ensure!(
+        cols >= MIN_COLS && rows >= MIN_ROWS,
+        "a terminal needs at least {MIN_COLS} columns and {MIN_ROWS} rows"
+    );
+    files::ensure_dir()?;
     let mut holder = Command::new(std::env::current_exe()?)
         .args(["pty", "hold", name])
         .args(["--rows", &rows.to_string(), "--cols", &cols.to_string()])
@@ -132,18 +111,23 @@ pub fn start(name: &str, rows: u16, cols: u16, cmd: &[String]) -> Result<i32> {
     if let Some(mut out) = holder.stdout.take() {
         out.read_to_string(&mut said)?;
     }
-    match said.trim() {
-        READY => {
-            println!("started {name}");
-            Ok(0)
-        }
-        "" => bail!("the session holder died before {name} was ready"),
-        why => bail!("{why}"),
+    let said = said.trim();
+    if let Some(full) = said.strip_prefix(READY) {
+        println!("started {full}");
+        return Ok(0);
     }
+    ensure!(
+        !said.is_empty(),
+        "the session holder died before {name} was ready"
+    );
+    bail!("{said}")
 }
 
 pub fn send(name: &str, keys: Vec<String>, literal: bool) -> Result<i32> {
-    ask(name, Op::Send { keys, literal })?;
+    let reply = ask(name, Op::Send { keys, literal })?;
+    if let Some((new, why)) = reply.renamed {
+        println!("{name} is now {new} ({why})");
+    }
     Ok(0)
 }
 
@@ -191,26 +175,37 @@ pub fn wait(name: &str, pattern: &str, timeout: Duration) -> Result<i32> {
 }
 
 pub fn list() -> Result<i32> {
-    let mut names: Vec<String> = match std::fs::read_dir(dir()) {
+    for (name, reply) in open_sessions()? {
+        let state = match reply.exited {
+            None => "running".to_owned(),
+            Some(code) => format!("exited {code}"),
+        };
+        println!("{name}\t{state}\t{}", reply.text);
+    }
+    Ok(0)
+}
+
+/// Every session that answers, with its status, by name. A holder that was
+/// killed leaves its files behind; those do not answer.
+fn open_sessions() -> Result<Vec<(SessionName, Reply)>> {
+    let dir = files::dir();
+    let mut names: Vec<String> = match std::fs::read_dir(&dir) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-        Err(e) => return Err(e).with_context(|| format!("read {}", dir().display())),
+        Err(e) => return Err(e).with_context(|| format!("read {}", dir.display())),
         Ok(entries) => entries
             .flatten()
             .filter_map(|e| Some(e.file_name().to_str()?.strip_suffix(".sock")?.to_owned()))
             .collect(),
     };
     names.sort();
-    for name in names {
-        // A holder that was killed leaves its files; `start` replaces them.
-        if let Ok(reply) = ask(&name, Op::Status) {
-            let state = match reply.exited {
-                None => "running".to_owned(),
-                Some(code) => format!("exited {code}"),
-            };
-            println!("{name}\t{state}\t{}", reply.text);
-        }
-    }
-    Ok(0)
+    Ok(names
+        .iter()
+        .filter_map(|n| {
+            let name = SessionName::parse(n)?;
+            let reply = request(&name, Op::Status).ok()?;
+            Some((name, reply))
+        })
+        .collect())
 }
 
 pub fn stop(name: &str) -> Result<i32> {
@@ -220,13 +215,44 @@ pub fn stop(name: &str) -> Result<i32> {
 }
 
 fn ask(name: &str, op: Op) -> Result<Reply> {
-    let paths = paths(name)?;
-    let none = || format!("no session named {name} (see `mur pty list`)");
+    let known = SessionName::parse(name);
+    if let Some(full) = known.as_ref().filter(|n| Paths::of(n).sock.exists()) {
+        return request(full, op);
+    }
+    let why = match &known {
+        Some(_) => format!(
+            "{name} is not open. It was stopped, its user or host may have changed, or the \
+             agent restarted."
+        ),
+        None => {
+            check_stem(name)?;
+            format!("{name} is not a full session name.")
+        }
+    };
+    let stem = known.as_ref().map_or(name, SessionName::stem);
+    let same_stem: Vec<String> = open_sessions()?
+        .into_iter()
+        .filter(|(n, _)| n.stem() == stem)
+        .map(|(n, _)| n.to_string())
+        .collect();
+    if same_stem.is_empty() {
+        bail!("{why} Start a new one.");
+    }
+    bail!("{why} Open now: {}", same_stem.join(", "))
+}
+
+fn request(name: &SessionName, op: Op) -> Result<Reply> {
+    let paths = Paths::of(name);
+    let none = || format!("{name} does not answer (see `mur pty list`)");
     let token = std::fs::read_to_string(&paths.token).with_context(none)?;
     let mut sock = UnixStream::connect(&paths.sock).with_context(none)?;
     sock.set_read_timeout(Some(IO_TIMEOUT))?;
     sock.set_write_timeout(Some(IO_TIMEOUT))?;
-    let body = serde_json::to_vec(&Request { token, op })?;
+    let body = serde_json::to_vec(&Request {
+        name: name.to_string(),
+        token,
+        op,
+    })?;
     ensure!(
         body.len() as u64 <= MAX_REQUEST_BYTES,
         "too much to send at once"

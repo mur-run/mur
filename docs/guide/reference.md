@@ -53,7 +53,7 @@ mur
 ├── capability   install · list · show · remove   (MCP + skills + programs bundled → an agent)
 ├── fleet        create · list · show · status · run [--run-id] · review · review-setup · review-resume · prune-reviews · set-loop · limits · send · jobs [--since] · stop · start · pause · resume [--detach]   (squads of agents over a shared channel)
 ├── limits       <fleet|agent> [--json] · --global · --deadline · --stuck · --cost-usd · --unset   (every execution bound in force, with its source; global scope: ~/.mur/limits/global.yaml)
-├── pty          run · start · send · capture · wait · list · stop   (terminals for an agent with `perm allow-pty`; `start` keeps one open between commands)
+├── pty          run · start · send · capture · wait · list · stop   (terminals for an agent with `perm allow-pty`; `start` keeps one open between commands and prints the full name the others take)
 ├── job          list · status · stop   (inspect and stop job / fleet / workflow runs)
 ├── track        prune   (reclaim stale `.worktrees/turn-*` tracks)
 ├── shared       prune [--older-than] [--dry-run] [--agent] [--json]   (sweep old runs out of the Agent Shared Area, ~/.mur/shared/)

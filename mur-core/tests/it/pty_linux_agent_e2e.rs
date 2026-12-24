@@ -480,13 +480,21 @@ async fn a_session_outlives_its_bash_call_but_not_the_agent() {
             &format!("'{m}' pty start s -- sh -c 'echo pid=$$.; read x; echo got=$x.; read y'"),
         )
         .await;
-    assert!(out.contains("started s"), "{out}");
+    let name = out
+        .split_once("started ")
+        .and_then(|(_, r)| {
+            r.split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+                .next()
+        })
+        .filter(|n| n.starts_with("s-l"))
+        .unwrap_or_else(|| panic!("no session name in {out}"))
+        .to_owned();
     let out = s
         .bash(
             2,
             &format!(
-                "'{m}' pty send s hello Enter && '{m}' pty wait s --for '^got=hello' \\
-                 && '{m}' pty capture s"
+                "'{m}' pty send {name} hello Enter && '{m}' pty wait {name} --for '^got=hello' \\
+                 && '{m}' pty capture {name}"
             ),
         )
         .await;

@@ -130,6 +130,18 @@ impl Reason {
     pub fn ends_approval(&self) -> bool {
         !matches!(self, Reason::HostTrust(_) | Reason::NotAscii)
     }
+
+    /// Said after `… is now …`, and wherever a client explains a question.
+    pub fn why(&self) -> &'static str {
+        match self {
+            Reason::Key(_) => "a special key was sent",
+            Reason::Unfinished => "this input does not finish its line",
+            Reason::History(_) => "this input can run an earlier command again",
+            Reason::Moves(_) | Reason::Returns(_) => "this input can change its user or host",
+            Reason::HostTrust(_) => "this input is about which hosts are trusted",
+            Reason::NotAscii => "this input is not plain ASCII",
+        }
+    }
 }
 
 /// Everything about this input that an approval does not cover. Empty for
