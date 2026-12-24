@@ -21,6 +21,9 @@ async fn main() {
 
     tracing::info!("mur-research-gateway starting");
 
+    // First: closes the inherited key fd before any browser can be spawned.
+    config::prime_handed_keys();
+
     // Config (env + ~/.mur/config.yaml's research_gateway: block) is loaded
     // ONCE here, inside McpServer::new — see config.rs. Preflight below reads
     // it back via `browser_cfg()` rather than loading its own copy, so

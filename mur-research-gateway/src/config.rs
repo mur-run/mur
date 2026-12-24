@@ -19,6 +19,7 @@
 
 use crate::browser::BrowserCfg;
 use mur_common::agent::ENV_MCP_DENY_HOSTS as ENV_DENY_HOSTS;
+use mur_common::research_keys::{FD_ENV, HandedKeys, read_handed_fd};
 use mur_common::research_provider::{PROVIDER_PREFERENCE, SearchProvider};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
@@ -196,6 +197,40 @@ fn resolve_provider_key(
         .or_else(|| field(&provider.config_key_plain()))
 }
 
+/// Keys the agent runtime read before its sandbox sealed and passed down a
+/// pipe (`mur_common::research_keys`), read once. `None` when run standalone.
+fn handed_keys() -> Option<&'static HandedKeys> {
+    static KEYS: std::sync::OnceLock<Option<HandedKeys>> = std::sync::OnceLock::new();
+    KEYS.get_or_init(|| {
+        let raw = std::env::var(FD_ENV).ok()?;
+        read_handed_fd(&raw)
+            .inspect_err(
+                |error| tracing::warn!(%error, "ignoring {FD_ENV}; resolving search keys directly"),
+            )
+            .ok()
+    })
+    .as_ref()
+}
+
+/// Take the handed keys now, closing their fd. Call before this process
+/// spawns anything: the fd is inheritable, so a browser started while it is
+/// still open would inherit the keys.
+pub fn prime_handed_keys() {
+    let _ = handed_keys();
+}
+
+/// A handed key wins; only without one for this exact ref is `resolve` asked,
+/// which a sandboxed gateway usually cannot do.
+fn handed_or(
+    handed: Option<&HandedKeys>,
+    sref: &mur_common::secret::SecretRef,
+    resolve: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    handed
+        .and_then(|keys| keys.get(&sref.to_string()).cloned())
+        .or_else(resolve)
+}
+
 /// Resolve `research_gateway.<slug>_api_key_ref` — a mur-common `SecretRef`
 /// string (`keychain:mur/brave`, `env:BRAVE_KEY`, `file:...`, `cmd:...`) —
 /// to the actual key, so the secret never has to sit in config.yaml as
@@ -206,7 +241,8 @@ fn resolve_key_ref(provider: SearchProvider, raw_ref: Option<&str>) -> Option<St
     let raw_ref = raw_ref.filter(|s| !s.trim().is_empty())?;
     match raw_ref.parse::<mur_common::secret::SecretRef>() {
         Ok(sref) => {
-            let resolved = sref.resolve_to_string_blocking().filter(|s| !s.is_empty());
+            let resolved = handed_or(handed_keys(), &sref, || sref.resolve_to_string_blocking())
+                .filter(|s| !s.is_empty());
             if resolved.is_none() {
                 tracing::warn!(
                     provider = provider.slug(),
