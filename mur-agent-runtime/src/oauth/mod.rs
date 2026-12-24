@@ -68,6 +68,7 @@ pub async fn discover(http: &reqwest::Client, server_url: &str) -> anyhow::Resul
         .get(&as_url)
         .send()
         .await
+        .map_err(reqwest::Error::without_url)
         .context("AS metadata request failed")?;
     let body = ensure_success(resp, "AS metadata endpoint returned an error status")
         .await?
@@ -108,6 +109,7 @@ pub async fn register_client(
         }))
         .send()
         .await
+        .map_err(reqwest::Error::without_url)
         .context("dynamic registration request failed")?;
     let reg: Reg = ensure_success(resp, "registration endpoint returned an error status")
         .await?
@@ -475,6 +477,7 @@ async fn exchange_code(
         ])
         .send()
         .await
+        .map_err(reqwest::Error::without_url)
         .context("token exchange request failed")?;
     let body = ensure_success(resp, "token endpoint returned an error status")
         .await?
@@ -675,6 +678,29 @@ mod tests {
         // The OS words the refusal itself differently on each platform.
         assert!(msg.contains("onnect"), "{msg}");
         assert!(!msg.contains("secret"), "{msg}");
+    }
+
+    /// No level of the error repeats the URL. Refresh has its own test above.
+    #[tokio::test]
+    async fn an_unreachable_endpoint_is_reported_without_its_url() {
+        // Bound and dropped, so nothing listens on the port.
+        let addr = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| l.local_addr())
+            .unwrap();
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let url = format!("http://{addr}/x?key=url-secret");
+        let cb = "http://127.0.0.1/cb";
+        for err in [
+            discover(&http, &url).await.unwrap_err(),
+            register_client(&http, &url, cb).await.unwrap_err(),
+            exchange_code(&http, &url, "cid", "code", "verifier", cb, "res")
+                .await
+                .unwrap_err(),
+        ] {
+            let chain = format!("{err:#}");
+            assert!(chain.contains("onnect"), "{chain}");
+            assert!(!chain.contains("http://"), "{chain}");
+        }
     }
 
     #[test]
