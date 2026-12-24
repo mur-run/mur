@@ -18,6 +18,7 @@ export function expandBatch(p: HitlBatchPayload): HitlRequest[] {
       tool_input: c.tool_input,
       action_hash: c.action_hash,
       session_grant: c.session_grant,
+      terminal_lines: c.terminal_lines,
     }));
   }
   return [

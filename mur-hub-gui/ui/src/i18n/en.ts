@@ -1,9 +1,11 @@
 import { browserEn } from "./browser";
+import { hitlEn } from "./hitl";
 import { sshEn } from "./ssh";
 
 export const en = {
   ...sshEn,
   ...browserEn,
+  ...hitlEn,
   "app.newAgent": "New Agent",
   "app.importAgent": "Import Agent",
   "app.importAgentTooltip": "Install an agent from a signed .muragent package",

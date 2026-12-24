@@ -2,6 +2,7 @@
 //! Tests skip where no PTY can be allocated (an agent sandbox without the
 //! grant), except on CI, where `MUR_TEST_REQUIRE_SANDBOX=1` makes that fail.
 
+use mur_common::hitl::tool_tier::pty::SEND_SEEN_ENV;
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
@@ -56,6 +57,7 @@ impl Env {
             .env("MUR_HOME", self.tmp.path().join("mur"))
             .env_remove(mur_pty::BROKER_FD_ENV)
             .env_remove(mur_pty::LIFELINE_FD_ENV)
+            .env_remove(SEND_SEEN_ENV)
             .stdin(Stdio::null());
         c
     }
@@ -464,6 +466,36 @@ fn ssh_in_an_agent_runs_only_with_the_pins_the_runtime_gave() {
     assert!(screen.contains("[u@h]\n[echo  a b]\n[leak=]"), "{screen}");
     drop(write);
     until("the session to end", || e.files(".sock").is_empty());
+}
+
+/// A `send` the runtime did not recognise fails instead of running unasked.
+#[test]
+fn a_send_in_an_agent_needs_the_gate_to_have_seen_it() {
+    let Some(e) = Env::new() else { return };
+    let mut start = e.cmd(&[
+        "start",
+        "s",
+        "--",
+        "sh",
+        "-c",
+        "echo seen=[$MUR_PTY_SEND_SEEN]; cat",
+    ]);
+    let (o, _w) = in_agent(start.env(SEND_SEEN_ENV, "1"));
+    assert!(o.status.success(), "{o:?}");
+    let s = started(&String::from_utf8(o.stdout).unwrap());
+    // Not passed on to the program, which could otherwise send by itself.
+    e.ok(&["wait", &s, "--for", r"seen=\[\]"]);
+
+    let (o, _w2) = in_agent(&mut e.cmd(&["send", &s, "hidden", "Enter"]));
+    assert!(!o.status.success());
+    let why = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert!(why.contains("Nothing was typed"), "{why}");
+
+    let mut send = e.cmd(&["send", &s, "plain", "Enter"]);
+    let (o, _w3) = in_agent(send.env(SEND_SEEN_ENV, "1"));
+    assert!(o.status.success(), "{o:?}");
+    e.ok(&["wait", &s, "--for", "plain"]);
+    assert!(!e.ok(&["capture", &s]).contains("hidden"));
 }
 
 #[test]

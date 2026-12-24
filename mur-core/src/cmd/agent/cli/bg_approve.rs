@@ -20,7 +20,7 @@ use super::bg_turn::{Parked, ParkedCall, WAITING_MARKER, fetch_parked};
 use super::recover::{HitlFailure, classify_hitl_failure, is_conversation_busy};
 use super::stream::{StreamMsg, hitl_respond_params};
 use crate::a2a_dial::{DialMode, dial_method};
-use crate::cmd::agent::hitl_pending::unique_prefix_len;
+use crate::cmd::agent::hitl_pending::{indented, may_allow, shown, unique_prefix_len};
 
 /// Recorded as the answering surface: a person typed the command.
 const SURFACE: &str = mur_common::hitl::surface::CLI_SURFACE;
@@ -99,10 +99,14 @@ pub(super) fn answer_lines<'a>(
     calls
         .map(|c| {
             let id = short(&c.hitl_id, width);
-            format!(
+            let line = format!(
                 "  {WAITING_MARKER} {} — /approve {id}   (or /deny {id})",
                 what(c)
-            )
+            );
+            match shown(&c.label, c.detail.as_deref()) {
+                Some(d) => format!("{line}\n{}", indented(&d)),
+                None => line,
+            }
         })
         .collect()
 }
@@ -160,6 +164,23 @@ pub(super) async fn dispatch(app: &mut App, id: Option<String>, allow: bool) {
             ));
         }
     };
+    let detail = shown(&call.label, call.detail.as_deref());
+    if let (true, Some(d)) = (allow, &detail) {
+        if let Err(why) = may_allow(d) {
+            return app.push_system(format!("not approved — {why}\n{}", indented(d)));
+        }
+        // Without an id, the person may not have seen which call this is.
+        if id.as_deref().is_none_or(|i| i.trim().is_empty()) {
+            let width = short_ids(&parked);
+            return app.push_system(format!(
+                "read this first, then answer with its id:\n{}",
+                answer_lines(std::iter::once(&call), width).join("\n")
+            ));
+        }
+    }
+    let said = detail
+        .map(|d| format!("\n{}", indented(&d)))
+        .unwrap_or_default();
     let (h, a, hid) = (app.home.clone(), app.agent.clone(), call.hitl_id.clone());
     let sent = tokio::task::spawn_blocking(move || respond(h, a, hid, allow)).await;
     let result = match sent {
@@ -167,8 +188,8 @@ pub(super) async fn dispatch(app: &mut App, id: Option<String>, allow: bool) {
         Err(e) => Err(e.to_string()),
     };
     match result {
-        Ok(()) if allow => app.push_system(format!("approved — {}", what(&call))),
-        Ok(()) => app.push_denied(format!("denied — {}", what(&call))),
+        Ok(()) if allow => app.push_system(format!("approved — {}{said}", what(&call))),
+        Ok(()) => app.push_denied(format!("denied — {}{said}", what(&call))),
         Err(e) => app.push_system(failure_note(&call, &e)),
     }
 }

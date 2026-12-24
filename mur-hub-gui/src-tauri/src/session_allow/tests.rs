@@ -99,8 +99,68 @@ fn the_event_carries_the_grant_and_the_auto_flag() {
     let Plan::Ask(calls) = plan(&s, "a", Some("c1"), &p) else {
         panic!()
     };
-    let ev = event_payload("a", Some("c1"), &p, &calls, false);
+    let ev = event_payload("a", Some("c1"), &p, &calls, &Terminals::default(), false);
     assert_eq!(ev["auto_allowed"], json!(false));
     assert_eq!(ev["channel_id"], json!("c1"));
     assert_eq!(ev["calls"][0]["session_grant"]["key"], json!("write_file"));
+}
+
+const PROD: &str = "prod-9f31c2ab";
+
+fn send(name: &str, args: &str) -> Value {
+    let cmd = format!("mur pty send {name} {args}");
+    json!({ "hitl_id": "h1", "tool_name": "bash", "tool_input": { "command": cmd } })
+}
+
+#[test]
+fn a_terminal_grant_covers_that_terminal_in_its_channel_only() {
+    let s = SessionAllow::default();
+    s.grant("a", "c1", "pty-session:prod-9f31c2ab");
+    let asks = |channel, call| {
+        matches!(
+            plan(&s, "a", Some(channel), &batch(vec![call])),
+            Plan::Ask(_)
+        )
+    };
+    assert!(!asks("c1", send(PROD, "ls Enter")));
+    assert!(asks("c2", send(PROD, "ls Enter")));
+    assert!(asks("c1", send("prod-4be07d15", "ls Enter")));
+    assert!(asks("c1", send("prod-x4be07d15", "ls Enter")));
+    assert!(asks("c1", send(PROD, "Up Enter")));
+}
+
+#[test]
+fn the_card_gets_the_decoded_input_and_the_program() {
+    let seen = TerminalsState::default();
+    let step = |completed, v: Value| mur_core::a2a_dial::parse_step(&v, completed);
+    let start = json!({ "command": "mur pty start prod -- ssh u@h" });
+    seen.on_step(
+        "a",
+        &step(
+            false,
+            json!({ "step_id": "s", "name": "bash", "args": start }),
+        ),
+    );
+    let out = format!("started {PROD}\n");
+    seen.on_step(
+        "a",
+        &step(true, json!({ "step_id": "s", "ok": true, "output": out })),
+    );
+
+    let p = batch(vec![send(PROD, "l s Enter")]);
+    let Plan::Ask(calls) = plan(&SessionAllow::default(), "a", Some("c1"), &p) else {
+        panic!()
+    };
+    let lines = |agent| {
+        event_payload(agent, Some("c1"), &p, &calls, &seen.seen(agent), false)["calls"][0]
+            ["terminal_lines"]
+            .clone()
+    };
+    assert_eq!(
+        lines("a"),
+        json!(["prod-9f31c2ab ▸ ls ⏎", "opened with: ssh u@h"])
+    );
+    assert!(lines("other")[1].as_str().unwrap().contains("unknown"));
+    let ev = event_payload("a", Some("c1"), &p, &calls, &seen.seen("a"), false);
+    assert_eq!(ev["calls"][0]["session_grant"]["terminal"], json!(true));
 }

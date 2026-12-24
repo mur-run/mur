@@ -135,14 +135,14 @@ export function HitlCard({ request, perms, isRunning }: Props) {
   if (responded === "timeout") {
     return (
       <div className="hitl-card hitl-card--resolved hitl-card--timeout">
-        <span className="hitl-card__label">⏱ Timed out — request auto-denied</span>
+        <span className="hitl-card__label">{t("hitl.card.timedOut")}</span>
       </div>
     );
   }
   if (responded === "allowed") {
     return (
       <div className="hitl-card hitl-card--resolved hitl-card--allowed">
-        <span className="hitl-card__label">✓ Allowed</span>
+        <span className="hitl-card__label">{t("hitl.card.allowed")}</span>
         {restartHint}
         {error && <div className="hitl-card__error">{error}</div>}
       </div>
@@ -151,7 +151,7 @@ export function HitlCard({ request, perms, isRunning }: Props) {
   if (responded === "denied") {
     return (
       <div className="hitl-card hitl-card--resolved hitl-card--denied">
-        <span className="hitl-card__label">✕ Denied</span>
+        <span className="hitl-card__label">{t("hitl.card.denied")}</span>
       </div>
     );
   }
@@ -164,11 +164,19 @@ export function HitlCard({ request, perms, isRunning }: Props) {
     <div className="hitl-card">
       <div className="hitl-card__header">
         <span className="hitl-card__icon">⏸</span>
-        <span className="hitl-card__title">Approval needed</span>
+        <span className="hitl-card__title">{t("hitl.gate")}</span>
         <span className="hitl-card__timer">{countdown}</span>
       </div>
       <div className="hitl-card__tool">{toolLabel(request.tool_name)}</div>
       <div className="hitl-card__prompt">{request.prompt}</div>
+      {request.terminal_lines && (
+        <pre className="hitl-args">{request.terminal_lines.join("\n")}</pre>
+      )}
+      {request.session_grant?.terminal && (
+        <div className="hitl-card__prompt">
+          {t("hitl.terminal.scope", { button: t("hitl.terminal.session"), label: request.session_grant.label })}
+        </div>
+      )}
       {hasArgs && (
         <pre className="hitl-args">{JSON.stringify(request.tool_input, null, 2)}</pre>
       )}
@@ -196,7 +204,7 @@ export function HitlCard({ request, perms, isRunning }: Props) {
               onClick={() => { setShowReasonInput(false); setReason(""); }}
               disabled={busy}
             >
-              Cancel
+              {t("hitl.card.cancel")}
             </button>
           </div>
         </div>
@@ -216,7 +224,7 @@ export function HitlCard({ request, perms, isRunning }: Props) {
               onClick={() => respondSession()}
               disabled={busy}
             >
-              {t("hitl.session")}
+              {t(request.session_grant.terminal ? "hitl.terminal.session" : "hitl.session")}
             </button>
           )}
           {always && (

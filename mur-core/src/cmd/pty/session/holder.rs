@@ -7,6 +7,7 @@ use super::screen::Screen;
 use super::{IO_TIMEOUT, MAX_REQUEST_BYTES, Op, READY, Reply, Request};
 use crate::cmd::pty::{open_pair, run};
 use anyhow::{Context, Result, bail, ensure};
+use mur_common::hitl::tool_tier::pty::SEND_SEEN_ENV;
 use mur_common::pinned_ssh::GIT_SSH_COMMAND_ENV;
 use mur_common::pty_session::input::{self, Reason};
 use mur_common::pty_session::keys;
@@ -89,6 +90,8 @@ impl Holder {
         let (program, args) = argv.split_first().context("no program to run")?;
         let mut command = Command::new(program);
         command.args(args);
+        // About the call that started us, not about the program.
+        command.env_remove(SEND_SEEN_ENV);
         if std::env::var_os("TERM").is_none_or(|t| t.is_empty() || t == "dumb") {
             command.env("TERM", TERM);
         }

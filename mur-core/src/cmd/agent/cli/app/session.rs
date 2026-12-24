@@ -3,6 +3,7 @@
 //! now also forgets which egress denials were already noticed.
 
 use super::*;
+use mur_common::hitl::pty_grant::PtyScope;
 
 /// A channel opened and loaded but not yet in front; see
 /// [`App::prepare_channel`].
@@ -25,6 +26,13 @@ impl App {
         }
     }
 
+    /// Forget what was allowed for open terminals. Another conversation may be
+    /// reading something untrusted, and must not inherit a production shell.
+    fn drop_terminal_grants(&mut self) {
+        self.session_tool_allow
+            .retain(|k| !k.starts_with(PtyScope::KEY_PREFIX));
+    }
+
     /// Reset to a brand-new conversation (drops server-side context). Any
     /// in-flight turn must already have been cancelled by the caller.
     pub fn start_new_session(&mut self, session: Session) {
@@ -44,6 +52,7 @@ impl App {
         self.current_task_id = None;
         self.streaming = false;
         self.clear_own_hitl();
+        self.drop_terminal_grants();
         self.hitl_queue.clear();
         self.last_sent = None;
         self.reviewer.reset_conversation();
@@ -108,6 +117,7 @@ impl App {
         self.current_task_id = None;
         self.streaming = false;
         self.clear_own_hitl();
+        self.drop_terminal_grants();
         self.hitl_queue.clear();
         self.wants_screen_wipe = true;
         self.egress_chips.forget_notices();

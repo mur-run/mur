@@ -157,6 +157,17 @@ pub fn redact_credentials(input: &str) -> std::borrow::Cow<'_, str> {
                     .unwrap(),
                 "$1$2[REDACTED]",
             ),
+            // `mysql -phunter2`: the password has no space before it
+            (
+                Regex::new(r"(?i)(\b(?:mysql|mariadb|mysqldump|mysqladmin)\b[^|;&\n]*?\s-p)[^\s'\x22|;&]+")
+                    .unwrap(),
+                "${1}[REDACTED]",
+            ),
+            // `sshpass -p hunter2`
+            (
+                Regex::new(r"(\bsshpass\s+-p\s*)\S+").unwrap(),
+                "${1}[REDACTED]",
+            ),
             // `password=hunter2`, `"token": "abc"`, `API_KEY: abc`
             (
                 Regex::new(&format!(
@@ -204,6 +215,9 @@ mod credential_tests {
         masked("Authorization: Basic dXNlcjpwYXNz", "dXNlcjpwYXNz");
         masked("mysql --password hunter2 db", "hunter2");
         masked("tool -api-key=zz9", "zz9");
+        masked("mysql -u root -phunter2 db", "hunter2");
+        masked("mysqldump -phunter2 db > f", "hunter2");
+        masked("sshpass -p x9 ssh h", "x9");
     }
 
     #[test]

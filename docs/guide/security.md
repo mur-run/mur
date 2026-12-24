@@ -408,7 +408,21 @@
   password or code. It recognises them by their words, so an unusual password
   prompt can be missed. `C-c` always goes through. In an agent, `mur pty start
   <name> -- ssh …` always uses the pinned `known_hosts`, and `ssh` started through
-  another program (`env ssh`, `bash -c 'ssh …'`) is refused. Such a session runs
+  another program (`env ssh`, `bash -c 'ssh …'`) is refused.
+  Typing into a terminal asks you first, and `/auto` does not answer it. The card
+  shows the decoded text and what the terminal was opened with. You can allow one
+  input, or further plain input to that one terminal until its name changes.
+  These still ask every time: destructive or privileged commands MUR recognises,
+  special keys, unfinished lines, history repeats, text that is not ASCII, words
+  about which hosts are trusted and, in a terminal not started with `ssh`,
+  commands MUR recognises as using the network. Every new `ssh` connection asks
+  too. None of these answers is remembered after the window closes, and `/clear`
+  or another conversation drops them. Allowing further input means trusting the
+  agent on that host as that user: MUR does not recognise `DROP TABLE`, a script
+  that deletes files, or a command split over several inputs. Use a remote account
+  with few rights for production. `mur agent hitl <agent> pending` shows the same
+  text with secrets masked, and refuses to approve a command whose masked part may
+  run something. Such a session runs
   inside the agent's sandbox and ends when
   the agent stops, however it stops. Only the agent that started it can use it:
   each session is guarded by a token file in the agent's scratch directory

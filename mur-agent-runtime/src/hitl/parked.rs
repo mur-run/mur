@@ -39,14 +39,21 @@ pub struct Answered {
     pub allow: bool,
 }
 
-/// One call waiting on a human. Carries the redacted label only — never the
-/// tool input, same rule as the decision log (#1806).
+/// One call waiting on a human. The redacted label, never the tool input, same
+/// rule as the decision log (#1806). The one exception is `detail`.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct ParkedCall {
     pub hitl_id: String,
     pub task_id: String,
     pub tool_name: String,
     pub label: String,
+    /// For a call that types into or opens a terminal: its text, masked, and
+    /// where it goes (`mur_common::pty_session::card::detail`). The label is
+    /// the same for all of them, so without this a person could approve an
+    /// `rm` believing it is an `ls`. Only here and in the owner's live
+    /// `hitl/pending` reply; never in the decision log or the inbox.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
     pub parked_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
     /// #2712: the conversation channel of the turn that asked, so a client
@@ -371,6 +378,7 @@ mod tests {
     fn call(id: &str, task: &str) -> ParkedCall {
         let now = Utc::now();
         ParkedCall {
+            detail: None,
             hitl_id: id.into(),
             task_id: task.into(),
             tool_name: "bash".into(),

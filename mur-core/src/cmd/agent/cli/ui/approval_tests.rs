@@ -401,3 +401,31 @@ fn countdown_warning_differs_from_the_border_on_every_skin() {
         assert_ne!(late, countdown_style(t, Duration::from_secs(60)));
     }
 }
+
+/// The option row is cut to one line, so the panel itself has to say what the
+/// session answer covers, next to the decoded text and where it goes.
+#[test]
+fn input_to_a_terminal_shows_the_text_the_target_and_the_scope() {
+    let input = serde_json::json!({
+        "command": "mur pty send prod-9f31c2ab 'tail -f' Space app.log Enter"
+    });
+    let mut app = gated(req("bash", input));
+    app.terminals.note(
+        "mur pty start prod -- ssh deploy@prod",
+        "started prod-9f31c2ab\n",
+    );
+    let r = app.hitl.as_ref().unwrap();
+    let text: Vec<String> = super::body_lines(r, &app.terminals, &ANSI, 70)
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(text[0], "prod-9f31c2ab ▸ tail -f app.log ⏎");
+    assert_eq!(text[1], "opened with: ssh deploy@prod");
+    let all = text.join(" ").replace("  ", " ");
+    assert!(
+        all.contains("2 = Yes, and allow further plain input"),
+        "{all}"
+    );
+    assert!(all.contains("not ASCII"), "{all}");
+    assert!(all.contains("mur pty send"), "{all}");
+}

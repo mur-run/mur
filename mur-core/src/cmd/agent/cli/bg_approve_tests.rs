@@ -8,6 +8,7 @@ fn call(id: &str, channel: Option<&str>, label: &str) -> ParkedCall {
         hitl_id: id.into(),
         tool_name: "bash".into(),
         label: label.into(),
+        detail: None,
         channel_id: channel.map(str::to_string),
     }
 }

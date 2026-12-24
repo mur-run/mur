@@ -12,7 +12,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::Mutex;
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 
 /// Maps an agent name to the task id of its current in-flight chat turn, so a
 /// Stop action can cancel by an id the Hub already holds. Single source of
@@ -187,6 +187,8 @@ pub async fn agent_chat_send(
             },
             |hitl_params| on_hitl(&app2, &name, hitl_channel.as_deref(), &hitl_params),
             |step| {
+                app3.state::<crate::session_allow::TerminalsState>()
+                    .on_step(&name, &step);
                 if let Some(chip) = crate::proposal_chip::chip_from_step(&agent, &step) {
                     let _ = app3.emit(crate::proposal_chip::PROPOSAL_EVENT, chip);
                 }
@@ -292,14 +294,14 @@ pub async fn agent_chat_send(
 /// to the chat. Either way the chat gets the event, so an auto-allow is shown,
 /// never silent.
 fn on_hitl(app: &AppHandle, agent: &str, channel: Option<&str>, params: &Value) {
-    use crate::session_allow::{Plan, SessionAllowState, event_payload, plan};
-    use tauri::Manager;
+    use crate::session_allow::{Plan, SessionAllowState, TerminalsState, event_payload, plan};
     let store = app.state::<SessionAllowState>();
+    let terminals = app.state::<TerminalsState>().seen(agent);
     match plan(&store.0, agent, channel, params) {
         Plan::AutoAllow(calls) => {
             let _ = app.emit(
                 "hitl-approval-needed",
-                event_payload(agent, channel, params, &calls, true),
+                event_payload(agent, channel, params, &calls, &terminals, true),
             );
             for c in calls {
                 let key = c.grant.map(|(k, _)| k).unwrap_or_default();
@@ -329,7 +331,7 @@ fn on_hitl(app: &AppHandle, agent: &str, channel: Option<&str>, params: &Value) 
         Plan::Ask(calls) => {
             let _ = app.emit(
                 "hitl-approval-needed",
-                event_payload(agent, channel, params, &calls, false),
+                event_payload(agent, channel, params, &calls, &terminals, false),
             );
         }
     }

@@ -32,6 +32,13 @@ use crate::task_runner::{
     deny_message, effective_call_policy, step_notification, task_error,
 };
 use mur_common::a2a::TaskError;
+use mur_common::pty_session::terminals::Terminals;
+
+pub(crate) type SharedTerminals = Arc<std::sync::Mutex<Terminals>>;
+
+pub(crate) fn lock_terminals(t: &SharedTerminals) -> std::sync::MutexGuard<'_, Terminals> {
+    t.lock().unwrap_or_else(|p| p.into_inner())
+}
 
 /// Everything the guarded sequence reads. Cloned from `TaskRunner` rather
 /// than borrowed: the MCP server needs one that outlives any single turn's
@@ -51,6 +58,8 @@ pub struct GuardedToolCall {
     pub(crate) delegated_turns: crate::task_runner::DelegatedTurns,
     /// #2581: see [`crate::task_runner::denial_ledger::DenialLedger`].
     pub(crate) denial_ledger: crate::task_runner::denial_ledger::DenialLedger,
+    /// The `mur pty` terminals this runtime saw being opened.
+    pub(crate) terminals: SharedTerminals,
     pub(crate) agent_name: String,
     pub(crate) decision_store: Option<Arc<dyn crate::hitl::store::DecisionStore>>,
     pub(crate) hitl_timeout_secs: u32,
@@ -155,6 +164,23 @@ impl GuardedToolCall {
             .await
     }
 
+    /// [`Self::execute_scoped`], and remember a terminal the call opened.
+    async fn execute_call(
+        &self,
+        tool: &dyn crate::tools::ToolExecutor,
+        task_id: &str,
+        call: &crate::llm::ToolCallResult,
+    ) -> Result<crate::tools::ToolOutput, crate::tools::ToolError> {
+        let out = Self::execute_scoped(tool, task_id, call.input.clone()).await;
+        if let (Ok(out), Some(cmd)) = (
+            &out,
+            mur_common::hitl::intent::command(&call.tool_name, Some(&call.input)),
+        ) {
+            lock_terminals(&self.terminals).note(cmd, &out.text);
+        }
+        out
+    }
+
     /// The `tool error:` text both execute sites persist with the turn,
     /// masked whole — one builder so the two sites cannot drift (#2917).
     fn masked_tool_error(&self, e: impl std::fmt::Display) -> String {
@@ -183,9 +209,10 @@ impl GuardedToolCall {
         HashMap<String, crate::hitl::HitlDecision>,
         HashMap<String, String>,
     ) {
-        let raised = self.raises(task_id, calls).await;
+        let intent = self.intent_raises(task_id, calls).await;
+        let raised = self.lift_after_denial(task_id, calls, intent.clone()).await;
         let (out, step_ids) = self.gate_response_inner(task_id, calls, &raised).await;
-        self.arm_denial_escalation(task_id, calls, &raised, &out);
+        self.arm_denial_escalation(task_id, calls, &intent, &raised, &out);
         self.arm_reviewer_hold(task_id, &out);
         (out, step_ids)
     }
@@ -257,9 +284,17 @@ impl GuardedToolCall {
                     hook_asks,
                 ),
             );
-            p.one_shot = one_shot;
+            // Either can say so; neither may take it back.
+            p.one_shot |= one_shot;
             p.static_risk =
                 mur_common::hitl::tool_tier::classify(&call.tool_name, Some(&call.input));
+            p.detail = mur_common::pty_session::card::detail(
+                &call.tool_name,
+                &call.input,
+                &lock_terminals(&self.terminals),
+                p.risk.max(Some(p.static_risk)),
+                |s| self.masked(s.to_owned()),
+            );
             let final_risk = p.risk.map_or(p.static_risk, |r| r.max(p.static_risk));
             let facts = reviewer_eligibility::ConversationFacts {
                 hook_asked: hook_asks,
@@ -449,12 +484,9 @@ impl GuardedToolCall {
                             .await;
                     }
                     let t0 = std::time::Instant::now();
-                    let (output, status, is_error, images) = match Self::execute_scoped(
-                        tool.as_ref(),
-                        task_id,
-                        call.input.clone(),
-                    )
-                    .await
+                    let (output, status, is_error, images) = match self
+                        .execute_call(tool.as_ref(), task_id, call)
+                        .await
                     {
                         Ok(out) => (self.masked(out.text), out.status, false, out.images),
                         // Same refusal handling as the Ask path below —
@@ -567,7 +599,13 @@ impl GuardedToolCall {
                         }
                         return Err(task_error(
                             HITL_APPROVAL_REQUIRED,
-                            approval_required_message(decision.reason.as_deref()),
+                            approval_required_message(
+                                decision.reason.as_deref(),
+                                mur_common::hitl::tool_tier::pty::asks_every_time(
+                                    &call.tool_name,
+                                    Some(&call.input),
+                                ),
+                            ),
                             true,
                         ));
                     }
@@ -602,12 +640,9 @@ impl GuardedToolCall {
                 .await;
         }
         let t0_ask = std::time::Instant::now();
-        let (output, status, is_error, images) = match Self::execute_scoped(
-            tool.as_ref(),
-            task_id,
-            call.input.clone(),
-        )
-        .await
+        let (output, status, is_error, images) = match self
+            .execute_call(tool.as_ref(), task_id, call)
+            .await
         {
             Ok(out) => (self.masked(out.text), out.status, false, out.images),
             // A refusal is terminal for the tool this turn (spec §3.8): say

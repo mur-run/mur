@@ -6,7 +6,7 @@
 //! A conversation is the chain of turns linked by `context.task_id` (each
 //! turn names the one it continues; a failed turn is threaded too, #2071).
 //!
-//! Each turn holds the `action_hash`es of the `Destructive` calls refused in
+//! Each turn holds the keys of the `Destructive` calls refused in
 //! it or inherited from its parent. A turn with no parent — a new
 //! conversation, or a one-shot `mur agent send` — starts empty, so another
 //! conversation never inherits. A record is dropped once the decision store
@@ -23,10 +23,20 @@ use std::sync::{Arc, Mutex, MutexGuard};
 /// conversation can still reach.
 pub(crate) const MAX_TURNS: usize = 1024;
 
+/// One refused call nobody has approved since.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Refusal {
+    /// What approving the call is matched on.
+    pub key: String,
+    /// Also lifts other calls. False for a refused `mur pty send` that was
+    /// not `Destructive` itself: it only keeps asking about the same input.
+    pub lifts_others: bool,
+}
+
 #[derive(Default)]
 struct Inner {
-    /// turn task id → refused `action_hash`es still open in that turn.
-    open: HashMap<String, Vec<String>>,
+    /// turn task id → refusals still open in that turn.
+    open: HashMap<String, Vec<Refusal>>,
     /// Insertion order of `open`'s keys, for eviction.
     order: VecDeque<String>,
     /// Turns whose conversation has a human deny nobody has since answered
@@ -62,14 +72,15 @@ impl DenialLedger {
         }
     }
 
-    /// Record a refused `Destructive` call in `turn`.
-    pub(crate) fn record(&self, turn: &str, action_hash: String) {
+    /// Record a refused call in `turn`.
+    pub(crate) fn record(&self, turn: &str, refusal: Refusal) {
         let mut g = self.lock();
-        let mut hashes = g.open.get(turn).cloned().unwrap_or_default();
-        if !hashes.contains(&action_hash) {
-            hashes.push(action_hash);
+        let mut open = g.open.get(turn).cloned().unwrap_or_default();
+        match open.iter_mut().find(|r| r.key == refusal.key) {
+            Some(r) => r.lifts_others |= refusal.lifts_others,
+            None => open.push(refusal),
         }
-        put(&mut g, turn, hashes);
+        put(&mut g, turn, open);
     }
 
     /// A human denied a call in `turn`: its conversation is off the reviewer's
@@ -89,7 +100,7 @@ impl DenialLedger {
     }
 
     /// The records open in `turn`.
-    pub(crate) fn open(&self, turn: &str) -> Vec<String> {
+    pub(crate) fn open(&self, turn: &str) -> Vec<Refusal> {
         self.lock().open.get(turn).cloned().unwrap_or_default()
     }
 
@@ -98,7 +109,7 @@ impl DenialLedger {
     pub(crate) fn clear(&self, turn: &str, cleared: &[String]) {
         let mut g = self.lock();
         if let Some(hashes) = g.open.get_mut(turn) {
-            hashes.retain(|h| !cleared.contains(h));
+            hashes.retain(|r| !cleared.contains(&r.key));
         }
     }
 }
@@ -112,7 +123,7 @@ fn hold(g: &mut Inner, turn: &str) {
     }
 }
 
-fn put(g: &mut Inner, turn: &str, hashes: Vec<String>) {
+fn put(g: &mut Inner, turn: &str, hashes: Vec<Refusal>) {
     if g.open.insert(turn.to_string(), hashes).is_none() {
         g.order.push_back(turn.to_string());
     }
@@ -127,14 +138,21 @@ fn put(g: &mut Inner, turn: &str, hashes: Vec<String>) {
 mod tests {
     use super::*;
 
+    fn refusal(key: String) -> Refusal {
+        Refusal {
+            key,
+            lifts_others: true,
+        }
+    }
+
     #[test]
     fn a_child_inherits_and_a_stranger_does_not() {
         let l = DenialLedger::default();
-        l.record("t1", "h".into());
+        l.record("t1", refusal("h".into()));
         l.begin_turn("t2", Some("t1"));
         l.begin_turn("x1", None);
         l.begin_turn("y1", Some("unknown"));
-        assert_eq!(l.open("t2"), vec!["h".to_string()]);
+        assert_eq!(l.open("t2"), vec![refusal("h".into())]);
         assert!(l.open("x1").is_empty());
         assert!(l.open("y1").is_empty());
     }
@@ -142,7 +160,7 @@ mod tests {
     #[test]
     fn a_cleared_record_is_not_inherited() {
         let l = DenialLedger::default();
-        l.record("t1", "h".into());
+        l.record("t1", refusal("h".into()));
         l.begin_turn("t2", Some("t1"));
         l.clear("t2", &["h".into()]);
         l.begin_turn("t3", Some("t2"));
@@ -181,7 +199,7 @@ mod tests {
     fn the_ledger_is_bounded() {
         let l = DenialLedger::default();
         for i in 0..=MAX_TURNS {
-            l.record(&format!("t{i}"), "h".into());
+            l.record(&format!("t{i}"), refusal("h".into()));
         }
         assert!(l.open("t0").is_empty(), "oldest turn evicted");
         assert_eq!(l.open(&format!("t{MAX_TURNS}")).len(), 1);

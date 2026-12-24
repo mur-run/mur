@@ -231,6 +231,9 @@ mur pty capture demo-l9f31c2ab                  # what the screen shows now
 mur pty stop demo-l9f31c2ab
 ```
 
+Typing into an open terminal asks you first. One answer can cover further plain
+input to that terminal, but risky commands MUR recognises still ask every time.
+
 Controlling VLC (opening videos, playback, explaining the frame on screen) is
 also off by default, and macOS only for now. The agent gets a VLC of its own that
 can read only the files the agent may read:

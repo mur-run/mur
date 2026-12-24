@@ -154,14 +154,7 @@ pub fn judge(args: &[String], literal: bool, marks: Marks) -> Vec<Reason> {
     {
         return Vec::new();
     }
-    let text: String = typed
-        .iter()
-        .map(|t| match t {
-            Typed::Char(c) => *c,
-            // So `C-u rm` still shows the word `rm`.
-            Typed::Key { .. } => ' ',
-        })
-        .collect();
+    let text = text_of(&typed);
     let key = typed.iter().find_map(|t| match t {
         Typed::Key { name, .. } => Some(Reason::Key(name.clone())),
         Typed::Char(_) => None,
@@ -188,6 +181,18 @@ pub fn judge(args: &[String], literal: bool, marks: Marks) -> Vec<Reason> {
     .into_iter()
     .flatten()
     .collect()
+}
+
+/// The text of `typed`. Any other key is a space, so `C-u rm` still shows the
+/// word `rm`.
+pub(crate) fn text_of(typed: &[Typed]) -> String {
+    typed
+        .iter()
+        .map(|t| match t {
+            Typed::Char(c) => *c,
+            Typed::Key { .. } => ' ',
+        })
+        .collect()
 }
 
 /// Is `program` OpenSSH's client, by name or by path?
@@ -222,7 +227,7 @@ pub fn mentions_ssh(cmd: &[String]) -> bool {
 
 /// `text` as each shell on the way may read it: as typed and with continued
 /// lines joined, each also with its quoting removed.
-fn readings(text: &str) -> Vec<String> {
+pub(crate) fn readings(text: &str) -> Vec<String> {
     let joined = text.replace("\\\n", "");
     let mut out = vec![text.to_owned()];
     if joined != text {

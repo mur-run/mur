@@ -129,6 +129,7 @@ impl SshSignGate {
         let label = label(ask);
         let now = chrono::Utc::now();
         self.parking.park(ParkedCall {
+            detail: None,
             hitl_id: hitl_id.clone(),
             task_id: NO_TASK.into(),
             tool_name: SSH_SIGN_TOOL.into(),

@@ -9,6 +9,9 @@
 //! holds by construction — including the status-only form, where the status
 //! bar names the tool and the keys.
 
+use crate::cmd::agent::cli::dest::{Grant, grant_for};
+use mur_common::pty_session::card::Card;
+use mur_common::pty_session::terminals::{Terminals, visible};
 use std::time::{Duration, Instant};
 
 use ratatui::Frame;
@@ -116,7 +119,7 @@ pub(super) fn approval_form(app: &App, total_h: u16, avail: u16) -> Option<Panel
     let req = app.hitl.as_ref()?;
     let width = app.width.max(1);
     let options = hitl_choices(app.hitl_origin).len() as u16;
-    let body = body_lines(req, app.theme, inner_cols(width));
+    let body = body_lines(req, &app.terminals, app.theme, inner_cols(width));
     Some(panel_form(body.len() as u16, options, avail, total_h))
 }
 
@@ -228,9 +231,13 @@ fn target_of(input: &Value) -> Option<String> {
 ///   value cut to one row with `…`.
 pub(super) fn body_lines(
     req: &HitlRequest,
+    terminals: &Terminals,
     theme: &'static Theme,
     cols: usize,
 ) -> Vec<Line<'static>> {
+    if let Some(card) = Card::of(&req.tool_name, &req.tool_input, terminals) {
+        return terminal_lines(req, &card, theme, cols);
+    }
     if let Some(diff) =
         crate::cmd::agent::cli::diff::edit_diff_lines(&req.tool_name, &req.tool_input, theme)
     {
@@ -264,6 +271,34 @@ pub(super) fn body_lines(
             theme.text,
         )],
     }
+}
+
+/// Input to a terminal: what is typed, where, and what the session answer
+/// would cover. An option row is cut to one line, and this one's limits are
+/// too long for that, so they are spelled out here. The raw command is last.
+fn terminal_lines(
+    req: &HitlRequest,
+    card: &Card,
+    theme: &'static Theme,
+    cols: usize,
+) -> Vec<Line<'static>> {
+    let mut out = hanging_wrap(&card.typed, cols, theme.text);
+    out.extend(hanging_wrap(&card.opened_with, cols, theme.muted));
+    if let Some(warning) = card.warning {
+        out.extend(hanging_wrap(warning, cols, theme.warn));
+    }
+    let grant = grant_for(&req.tool_name, Some(&req.tool_input), req.tier());
+    if let Grant::PtySession(scope) = &grant {
+        out.extend(hanging_wrap(
+            &format!("2 = {}", scope.label()),
+            cols,
+            theme.muted,
+        ));
+    }
+    if let Some(cmd) = req.tool_input.get("command").and_then(Value::as_str) {
+        out.extend(hanging_wrap(&visible(cmd), cols, theme.muted));
+    }
+    out
 }
 
 /// Indent continuation rows of a wrapped command by this many columns.
@@ -360,11 +395,7 @@ fn option_label(
         HitlChoice::Deny => deny_label(origin, composer, selected),
         HitlChoice::Once => "Yes".to_string(),
         HitlChoice::Tool | HitlChoice::All => {
-            let grant = crate::cmd::agent::cli::dest::grant_for(
-                &req.tool_name,
-                Some(&req.tool_input),
-                req.tier(),
-            );
+            let grant = grant_for(&req.tool_name, Some(&req.tool_input), req.tier());
             choice.label(&grant)
         }
     }
@@ -480,7 +511,7 @@ pub(super) fn render_approval(f: &mut Frame, app: &App, area: Rect, form: PanelF
     let cols = inner_cols(area.width);
     let mut lines: Vec<Line<'static>> = Vec::new();
     if let PanelForm::Full { body } = form {
-        let all = body_lines(req, theme, cols);
+        let all = body_lines(req, &app.terminals, theme, cols);
         lines.extend(fold(all, usize::from(body), theme));
         lines.push(Line::default());
     } else {

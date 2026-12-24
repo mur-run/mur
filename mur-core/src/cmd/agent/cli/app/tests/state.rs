@@ -284,7 +284,13 @@ fn epoch_bumps_on_clear_and_switch() {
     a.start_new_session(s);
     assert_eq!(a.session_epoch, e0 + 1, "/new bumps the epoch");
 
+    a.session_tool_allow
+        .insert("pty-session:prod-9f31c2ab".into());
     a.switch_channel(&first_id).unwrap();
+    assert!(
+        a.session_tool_allow.is_empty(),
+        "no terminal grant follows a switch"
+    );
     assert_eq!(a.session_epoch, e0 + 2, "a channel switch bumps it too");
 }
 

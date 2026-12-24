@@ -20,6 +20,7 @@ mod screen;
 use super::run::TIMEOUT_EXIT;
 use anyhow::{Context, Result, bail, ensure};
 use files::Paths;
+use mur_common::hitl::tool_tier::pty::SEND_SEEN_ENV;
 use mur_common::pty_session::name::{MAX_STEM, SessionName, valid_stem};
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
@@ -124,6 +125,13 @@ pub fn start(name: &str, rows: u16, cols: u16, cmd: &[String]) -> Result<i32> {
 }
 
 pub fn send(name: &str, keys: Vec<String>, literal: bool) -> Result<i32> {
+    ensure!(
+        std::env::var_os(mur_pty::LIFELINE_FD_ENV).is_none()
+            || std::env::var_os(SEND_SEEN_ENV).is_some(),
+        "MUR did not recognise this as input to a terminal, so nobody was asked. Nothing was \
+         typed. Write it as a plain \"mur pty send <name> …\" command, not in a script or a \
+         variable."
+    );
     let reply = ask(name, Op::Send { keys, literal })?;
     if let Some((new, why)) = reply.renamed {
         println!("{name} is now {new} ({why})");

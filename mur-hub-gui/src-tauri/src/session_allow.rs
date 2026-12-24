@@ -16,6 +16,10 @@
 //! `auto_allowed: true` (the chat shows an info card) and logged.
 
 use mur_common::hitl::RiskTier;
+use mur_common::hitl::pty_grant::PtyScope;
+use mur_common::pty_session::card::Card;
+use mur_common::pty_session::terminals::Terminals;
+use mur_core::a2a_dial::StepEvent;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
@@ -53,6 +57,63 @@ impl SessionAllow {
 /// Tauri-managed wrapper around [`SessionAllow`].
 #[derive(Default)]
 pub struct SessionAllowState(pub SessionAllow);
+
+/// The `mur pty` terminals each agent opened while this Hub watched.
+#[derive(Default)]
+pub struct TerminalsState(Mutex<HashMap<String, AgentTerminals>>);
+
+#[derive(Default)]
+struct AgentTerminals {
+    seen: Terminals,
+    /// `bash` calls still running, by step id.
+    running: HashMap<String, String>,
+}
+
+impl TerminalsState {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, AgentTerminals>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn on_step(&self, agent: &str, step: &StepEvent) {
+        match step {
+            StepEvent::Started {
+                step_id,
+                name,
+                args,
+                ..
+            } => {
+                if let Some(cmd) = mur_common::hitl::intent::command(name, Some(args)) {
+                    self.lock()
+                        .entry(agent.to_owned())
+                        .or_default()
+                        .running
+                        .insert(step_id.clone(), cmd.to_owned());
+                }
+            }
+            StepEvent::Completed {
+                step_id,
+                ok,
+                output,
+                ..
+            } => {
+                if let Some(a) = self.lock().get_mut(agent)
+                    && let Some(cmd) = a.running.remove(step_id)
+                    && *ok
+                {
+                    a.seen.note(&cmd, output);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn seen(&self, agent: &str) -> Terminals {
+        self.lock()
+            .get(agent)
+            .map(|a| a.seen.clone())
+            .unwrap_or_default()
+    }
+}
 
 /// One call of a batch, decorated with what a session answer would cover.
 #[derive(Debug, Clone, PartialEq)]
@@ -138,6 +199,7 @@ pub fn event_payload(
     channel: Option<&str>,
     params: &Value,
     calls: &[DecoratedCall],
+    terminals: &Terminals,
     auto_allowed: bool,
 ) -> Value {
     let wire: Vec<Value> = calls
@@ -147,8 +209,19 @@ pub fn event_payload(
             if let (Some(obj), Some((key, label))) = (w.as_object_mut(), &c.grant) {
                 obj.insert(
                     "session_grant".into(),
-                    json!({ "key": key, "label": label }),
+                    json!({
+                        "key": key,
+                        "label": label,
+                        "terminal": key.starts_with(PtyScope::KEY_PREFIX),
+                    }),
                 );
+            }
+            let tool = c.wire.get("tool_name").and_then(Value::as_str);
+            if let (Some(obj), Some(tool), Some(input)) =
+                (w.as_object_mut(), tool, c.wire.get("tool_input"))
+                && let Some(card) = Card::of(tool, input, terminals)
+            {
+                obj.insert("terminal_lines".into(), json!(card.lines()));
             }
             w
         })

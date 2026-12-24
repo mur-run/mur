@@ -7,6 +7,10 @@
 //! `Destructive` too — in that turn and every later turn of the same
 //! conversation ([`DenialLedger`]), until the human approves the refused call.
 //!
+//! `mur pty send` is lifted like an interpreter, and every refused `send` is
+//! recorded, whatever its tier: an answer for the terminal must not later run
+//! the one input a person said no to.
+//!
 //! - Adds no prompt in a conversation where nothing was refused.
 //! - Any refusal counts — a human's deny, a remembered deny, and the
 //!   fail-closed "approval required" a headless caller gets (the incident).
@@ -19,34 +23,51 @@
 use std::collections::HashMap;
 
 use mur_common::hitl::RiskTier;
-use mur_common::hitl::tool_tier::{classify, escalates_after_denial};
+use mur_common::hitl::intent::command;
+use mur_common::hitl::pty_grant::sends_only;
+use mur_common::hitl::surface::is_human_surface;
+use mur_common::hitl::tool_tier::{classify, escalates_after_denial, pty};
+use mur_common::pty_session::name::SessionName;
 
 use super::GuardedToolCall;
 use crate::hitl::HitlDecision;
 use crate::hitl::store::{Settled, chat_action_hash};
 use crate::llm::ToolCallResult;
 use crate::task_runner::approval_risk;
+use crate::task_runner::denial_ledger::Refusal;
+use crate::tools::guarded::lock_terminals;
 
 /// The tier at and above which a refusal is recorded, and the tier an
 /// interpreter call is lifted to while a record is open.
 const ARMING_TIER: RiskTier = RiskTier::Destructive;
 
 impl GuardedToolCall {
-    /// Every call lift for this response: the intent check's raises, plus
-    /// [`ARMING_TIER`] for interpreter calls while a refusal is open.
-    /// Most-restrictive-wins where both apply.
-    pub(super) async fn raises(
+    /// `raised` plus [`ARMING_TIER`] for the calls an open refusal lifts:
+    /// every interpreter call and `mur pty send`, or only the refused `send`
+    /// itself. Most-restrictive-wins where both apply.
+    pub(super) async fn lift_after_denial(
         &self,
         task_id: &str,
         calls: &[ToolCallResult],
+        mut raised: HashMap<String, RiskTier>,
     ) -> HashMap<String, RiskTier> {
-        let mut raised = self.intent_raises(task_id, calls).await;
-        if !self.refusal_is_open(task_id).await {
+        let open = self.open_refusals(task_id).await;
+        if open.is_empty() {
             return raised;
         }
+        let lifts_others = open.iter().any(|r| r.lifts_others);
         for c in calls {
-            if escalates_after_denial(&c.tool_name, Some(&c.input))
-                && classify(&c.tool_name, Some(&c.input)) < ARMING_TIER
+            // Marked even when the tier is there already: the `--no-hitl`
+            // waiver settles a `Destructive` call, never a raised one, and
+            // must not run what a person refused.
+            let refused_send = is_send(c) && {
+                let key = self.refusal_key(c);
+                open.iter().any(|r| r.key == key)
+            };
+            if refused_send
+                || (lifts_others
+                    && escalates_after_denial(&c.tool_name, Some(&c.input))
+                    && classify(&c.tool_name, Some(&c.input)) < ARMING_TIER)
             {
                 let lift = raised.entry(c.call_id.clone()).or_insert(ARMING_TIER);
                 *lift = (*lift).max(ARMING_TIER);
@@ -56,53 +77,100 @@ impl GuardedToolCall {
     }
 
     /// Record every call `out` refuses whose gated tier is at least
-    /// [`ARMING_TIER`], under this turn, by the hash the decision store keys
-    /// its answers on — so an approval of exactly that call clears it.
+    /// [`ARMING_TIER`], and every refused `mur pty send`; close the record of
+    /// each call a person allowed. `intent` is the tiers without the lift
+    /// above, so refusing `send ls` while one is open starts nothing new.
     pub(super) fn arm_denial_escalation(
         &self,
         task_id: &str,
         calls: &[ToolCallResult],
+        intent: &HashMap<String, RiskTier>,
         raised: &HashMap<String, RiskTier>,
         out: &HashMap<String, HitlDecision>,
     ) {
         for c in calls {
-            let refused = out.get(&c.call_id).is_some_and(|d| !d.allow);
-            if !refused || self.gated_tier(c, raised).is_none_or(|t| t < ARMING_TIER) {
+            let Some(d) = out.get(&c.call_id) else {
+                continue;
+            };
+            if d.allow {
+                // A one-shot answer is in no store, so it is seen only here.
+                // A waiver and a remembered answer carry no surface.
+                if d.surface.as_deref().is_some_and(is_human_surface) {
+                    self.denial_ledger.clear(task_id, &[self.refusal_key(c)]);
+                }
+                continue;
+            }
+            let send = is_send(c);
+            let tiers = if send { intent } else { raised };
+            let arms = self.gated_tier(c, tiers).is_some_and(|t| t >= ARMING_TIER);
+            if !arms && !send {
                 continue;
             }
             tracing::info!(
                 agent = %self.agent_name,
                 task_id,
                 tool = %c.tool_name,
-                "destructive call refused; interpreter calls escalate until it is approved"
+                lifts_others = arms,
+                "call refused; it keeps asking until it is approved"
             );
             self.denial_ledger.record(
                 task_id,
-                chat_action_hash(&c.tool_name, &c.input, &self.agent_name),
+                Refusal {
+                    key: self.refusal_key(c),
+                    lifts_others: arms,
+                },
             );
         }
     }
 
-    /// Is a refusal still open for this turn? Records the human has since
+    /// The refusals still open for this turn. Records the human has since
     /// approved (an allow for that hash in the decision store) are closed
     /// here first, so the rest of the conversation inherits only what is left.
-    async fn refusal_is_open(&self, task_id: &str) -> bool {
-        let open = self.denial_ledger.open(task_id);
-        if open.is_empty() {
-            return false;
-        }
+    async fn open_refusals(&self, task_id: &str) -> Vec<Refusal> {
+        let mut open = self.denial_ledger.open(task_id);
+        let Some(store) = &self.decision_store else {
+            return open;
+        };
         let mut approved = Vec::new();
-        if let Some(store) = &self.decision_store {
-            for h in &open {
-                if store.lookup(h).await == Some(Settled::Allow) {
-                    approved.push(h.clone());
-                }
+        for r in &open {
+            if store.lookup(&r.key).await == Some(Settled::Allow) {
+                approved.push(r.key.clone());
             }
         }
         if !approved.is_empty() {
             self.denial_ledger.clear(task_id, &approved);
+            open.retain(|r| !approved.contains(&r.key));
         }
-        approved.len() < open.len()
+        open
+    }
+
+    /// What a refusal and its approval are matched on. For a command that
+    /// only types into terminals and looks at them, that is the input and
+    /// which terminal: its name may have changed since. For anything else,
+    /// the hash the decision store keys its answers on.
+    fn refusal_key(&self, c: &ToolCallResult) -> String {
+        let sends = command(&c.tool_name, Some(&c.input)).and_then(sends_only);
+        let Some(sends) = sends else {
+            return chat_action_hash(&c.tool_name, &c.input, &self.agent_name);
+        };
+        let terminals = lock_terminals(&self.terminals);
+        let parts: Vec<_> = sends
+            .iter()
+            .map(|s| {
+                let terminal = SessionName::parse(&s.name)
+                    .zip(terminals.started_with(&s.name))
+                    .map_or_else(
+                        || (s.name.clone(), None),
+                        |(n, cmd)| (n.stem().to_owned(), Some(cmd.to_owned())),
+                    );
+                (terminal, s.literal, &s.keys)
+            })
+            .collect();
+        chat_action_hash(
+            &c.tool_name,
+            &serde_json::json!({ "pty_send": parts }),
+            &self.agent_name,
+        )
     }
 
     /// The tier the gate asked about for `c` — the same `approval_risk ∨
@@ -115,4 +183,8 @@ impl GuardedToolCall {
         approval_risk(&self.tools_policy, &c.tool_name, Some(&c.input))
             .max(raised.get(&c.call_id).copied())
     }
+}
+
+fn is_send(c: &ToolCallResult) -> bool {
+    command(&c.tool_name, Some(&c.input)).is_some_and(pty::sends)
 }

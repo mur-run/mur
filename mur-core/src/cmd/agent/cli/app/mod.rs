@@ -178,6 +178,8 @@ pub struct App {
     /// Tools the user marked "always allow" for THIS session via the HITL
     /// modal's `[a]` key. Same lifetime rules as `auto_approve`.
     pub session_tool_allow: HashSet<String>,
+    /// The `mur pty` terminals this window saw being opened.
+    pub terminals: mur_common::pty_session::terminals::Terminals,
     /// Set once we've warned the user that session writes are failing, so the
     /// warning isn't repeated every turn.
     persist_warned: bool,
@@ -513,6 +515,7 @@ impl App {
             should_quit: false,
             auto_approve: true,
             session_tool_allow: HashSet::new(),
+            terminals: Default::default(),
             persist_warned: false,
             #[cfg(test)]
             _test_home: None,

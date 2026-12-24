@@ -3,6 +3,9 @@
 //! terminal. A key or word only one of them knew would be judged as one thing
 //! and typed as another.
 
+pub mod card;
+pub mod command;
 pub mod input;
 pub mod keys;
 pub mod name;
+pub mod terminals;

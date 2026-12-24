@@ -8,6 +8,8 @@
 
 use anyhow::{Result, bail};
 use mur_common::hitl::HITL_PENDING_METHOD;
+use mur_common::hitl::tool_tier::pty::asks_every_time;
+use mur_common::pty_session::card::HIDDEN_CODE;
 use serde::Deserialize;
 
 use crate::a2a_dial::{DialMode, canonicalize_agent_name, dial_method};
@@ -22,6 +24,9 @@ const SURFACE: &str = mur_common::hitl::surface::CLI_SURFACE;
 /// when needed: UUIDv7's first 12 hex digits are the millisecond, so calls
 /// from one batch routinely share them.
 const SHORT_ID: usize = 13;
+/// How a terminal call's label reads.
+const TERMINAL_LABELS: &[&str] = &["pty send", "pty start"];
+const INPUT_NOT_SHOWN: &str = "input not shown by this runtime";
 
 #[derive(Debug, Deserialize)]
 struct PendingList {
@@ -32,6 +37,8 @@ struct PendingList {
 struct Pending {
     hitl_id: String,
     label: String,
+    #[serde(default)]
+    detail: Option<String>,
     parked_at: chrono::DateTime<chrono::Utc>,
     expires_at: chrono::DateTime<chrono::Utc>,
 }
@@ -69,6 +76,10 @@ pub fn cmd_hitl_pending(agent: &str, json: bool) -> Result<()> {
 
 pub fn cmd_hitl_answer(agent: &str, id: &str, allow: bool) -> Result<()> {
     let p = resolve(&fetch(agent)?, id)?;
+    let detail = shown(&p.label, p.detail.as_deref());
+    if let (true, Some(d)) = (allow, &detail) {
+        may_allow(d).map_err(|why| anyhow::anyhow!("{why}\n{}", indented(d)))?;
+    }
     let home = resolve_mur_home()?;
     let name = canonicalize_agent_name(&home, agent);
     dial_method(
@@ -84,7 +95,40 @@ pub fn cmd_hitl_answer(agent: &str, id: &str, allow: bool) -> Result<()> {
         p.hitl_id,
         p.label
     );
+    if let Some(d) = detail {
+        println!("{}", indented(&d));
+    }
     Ok(())
+}
+
+/// What to show under a waiting call. A runtime from before `detail` sends the
+/// bare label for a terminal call, which must not read as the whole story.
+pub(crate) fn shown(label: &str, detail: Option<&str>) -> Option<String> {
+    detail.map(str::to_owned).or_else(|| {
+        TERMINAL_LABELS
+            .iter()
+            .any(|l| label.contains(l))
+            .then(|| INPUT_NOT_SHOWN.to_owned())
+    })
+}
+
+/// May a call shown as `detail` be allowed from here? Not when masking hid
+/// something that would run: nobody can approve what they cannot read.
+pub(crate) fn may_allow(detail: &str) -> std::result::Result<(), &'static str> {
+    if detail.lines().any(|l| l == HIDDEN_CODE) {
+        return Err(
+            "part of this command is hidden and may run something. Deny it, or approve it on \
+             the card of the window the agent is talking to",
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn indented(text: &str) -> String {
+    text.lines()
+        .map(|l| format!("      {l}"))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Exactly one waiting call whose id starts with `id`.
@@ -149,6 +193,9 @@ fn render(agent: &str, pending: &[Pending], now: chrono::DateTime<chrono::Utc>) 
             human(p.expires_at - now),
             p.label,
         );
+        if let Some(d) = shown(&p.label, p.detail.as_deref()) {
+            out += &format!("{}\n", indented(&d));
+        }
     }
     let first = prefix(&pending[0].hitl_id, width);
     out += &format!("\nanswer with: mur agent hitl {agent} approve {first}   (or: deny {first})\n");
@@ -181,6 +228,13 @@ pub(crate) fn approve_hint(agent: &str, hitl: &serde_json::Value) -> Vec<String>
             let tool = c.get("tool_name").and_then(|t| t.as_str()).unwrap_or("tool");
             let input = c.get("tool_input").cloned().unwrap_or_default();
             let label = mur_common::hitl::label::decision_label(tool, &input);
+            // This goes to stderr, which scripts and calling agents may log.
+            if asks_every_time(tool, Some(&input)) {
+                return Some(format!(
+                    "waiting for approval: {label}\n  see what it would do, then answer: \
+                     mur agent hitl {agent} pending"
+                ));
+            }
             Some(format!(
                 "waiting for approval: {label}\n  approve: mur agent hitl {agent} approve {}\n  deny:    mur agent hitl {agent} deny {}",
                 id, id
@@ -198,6 +252,7 @@ mod tests {
         Pending {
             hitl_id: id.into(),
             label: "bash: ls".into(),
+            detail: None,
             parked_at: now,
             expires_at: now + chrono::Duration::minutes(5),
         }
@@ -269,6 +324,42 @@ mod tests {
             "{}",
             lines[1]
         );
+    }
+
+    #[test]
+    fn a_terminal_call_shows_its_text_or_says_that_it_cannot() {
+        let mut call = p("0199aaaa-1");
+        call.label = "bash: mur pty send".into();
+        let out = render("mur", &[call.clone()], chrono::Utc::now());
+        assert!(out.contains(INPUT_NOT_SHOWN), "{out}");
+        call.detail = Some("prod-9f31c2ab ▸ rm -rf /x ⏎\nopened with: ssh h".into());
+        let out = render("mur", &[call], chrono::Utc::now());
+        assert!(out.contains("rm -rf /x") && out.contains("ssh h"), "{out}");
+        assert!(!out.contains(INPUT_NOT_SHOWN), "{out}");
+    }
+
+    #[test]
+    fn hidden_code_cannot_be_allowed() {
+        assert!(may_allow("d ▸ ls ⏎\nsecrets are masked").is_ok());
+        assert!(may_allow(&format!("d ▸ token=[REDACTED] ⏎\n{HIDDEN_CODE}")).is_err());
+        // Typed text that says the same words is not the notice.
+        assert!(may_allow(&format!("d ▸ echo {HIDDEN_CODE} ⏎")).is_ok());
+    }
+
+    #[test]
+    fn the_hint_for_a_terminal_call_carries_no_text() {
+        for cmd in [
+            "mur pty send d-9f31c2ab 'rm x' Enter",
+            "mur pty start d -- ssh u@h",
+        ] {
+            let n = serde_json::json!({
+                "hitl_id": SAME_MS_A, "tool_name": "bash", "tool_input": {"command": cmd}
+            });
+            let lines = approve_hint("mur", &n).join("\n");
+            assert!(lines.contains("mur agent hitl mur pending"), "{lines}");
+            assert!(!lines.contains("rm x") && !lines.contains("u@h"), "{lines}");
+            assert!(!lines.contains(&format!("approve {SAME_MS_A}")), "{lines}");
+        }
     }
 
     #[test]

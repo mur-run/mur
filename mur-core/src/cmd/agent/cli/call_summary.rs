@@ -7,6 +7,7 @@
 //! command the same way or the operator sees two different strings for one
 //! call.
 
+use mur_common::pty_session::card::summary_of;
 use serde_json::Value;
 
 use super::step::StepCard;
@@ -188,6 +189,9 @@ pub(super) fn arg_hint(card: &StepCard, budget: usize) -> String {
         return String::new();
     };
     if card.name.eq_ignore_ascii_case("bash") {
+        if let Some(typed) = summary_of(raw) {
+            return elide_middle_cols(&typed, budget);
+        }
         elide_tail_at_word(strip_cd_prefix(raw), budget)
     } else {
         elide_middle(raw, budget)
@@ -338,7 +342,15 @@ pub(super) fn approval_summary(
     let Some(raw) = hint_field_of(tool, input) else {
         return format!("{tool} · {NO_ARGS_PLACEHOLDER}");
     };
-    let raw = if tool.eq_ignore_ascii_case("bash") {
+    // Input to a terminal shows what is typed, not the key names it is
+    // written in.
+    let typed = tool
+        .eq_ignore_ascii_case("bash")
+        .then(|| summary_of(raw))
+        .flatten();
+    let raw = if let Some(typed) = &typed {
+        typed
+    } else if tool.eq_ignore_ascii_case("bash") {
         strip_cd_prefix(raw)
     } else {
         raw
@@ -401,6 +413,17 @@ mod tests {
         assert!(hint_budget(200) > hint_budget(TEST_WIDTH));
         assert_eq!(hint_budget(40), ARG_HINT_MIN);
         assert_eq!(hint_budget(0), ARG_HINT_MIN);
+    }
+
+    #[test]
+    fn terminal_input_is_summarised_as_what_is_typed() {
+        let input = serde_json::json!({
+            "command": "mur pty send prod-9f31c2ab r m Space -rf Space /x Enter"
+        });
+        let s = approval_summary("bash", &input, TEST_WIDTH, ApprovalFrame::Transcript);
+        assert_eq!(s, "bash · prod-9f31c2ab ▸ rm -rf /x ⏎");
+        let card = StepCard::new("s".into(), "bash".into(), input);
+        assert_eq!(arg_hint(&card, 80), "prod-9f31c2ab ▸ rm -rf /x ⏎");
     }
 
     #[test]

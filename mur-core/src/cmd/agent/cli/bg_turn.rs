@@ -559,6 +559,8 @@ pub(crate) struct ParkedCall {
     pub hitl_id: String,
     pub tool_name: String,
     pub label: String,
+    /// What the call types into a terminal, or opens (`card::detail`).
+    pub detail: Option<String>,
     pub channel_id: Option<String>,
 }
 
@@ -578,6 +580,7 @@ impl Parked {
                                 .and_then(Value::as_str)
                                 .unwrap_or("")
                                 .to_string(),
+                            detail: c.get("detail").and_then(Value::as_str).map(str::to_string),
                             channel_id: c
                                 .get("channel_id")
                                 .and_then(Value::as_str)

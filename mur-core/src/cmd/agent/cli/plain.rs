@@ -3,6 +3,8 @@
 
 use super::*;
 use mur_common::hitl::surface::{AUTO_SURFACE, CLI_SURFACE};
+use mur_common::pty_session::card::{Card, summary_of};
+use mur_common::pty_session::terminals::Terminals;
 
 /// Pipe-safe fallback: read a line from stdin, stream the reply as plain text to
 /// stdout, repeat. No ANSI, no TUI. Threads conversation context across turns.
@@ -30,6 +32,7 @@ pub(super) fn run_plain(
     // Tools the operator granted with `[a]` this session. Plain mode had no
     // such set, so `[a]lways` approved exactly one call — the prompt said one
     // thing and the code did another.
+    let terminals: RefCell<Terminals> = RefCell::default();
     let session_allow: RefCell<std::collections::HashSet<String>> =
         RefCell::new(Default::default());
     // One denial notice per (server, host) per session, as in the TUI.
@@ -76,6 +79,7 @@ pub(super) fn run_plain(
         let streamed = Cell::new(false);
         // Track step_id → name from Started events so Completed can print the name.
         let step_names: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
+        let bash_calls: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
 
         let result = crate::a2a_dial::dial_message_streaming(
             home,
@@ -172,6 +176,15 @@ pub(super) fn run_plain(
                         super::call_summary::ApprovalFrame::Transcript,
                     );
                     let _ = writeln!(o, "  tool approval: {}", super::scrub::scrub_str(&summary));
+                    let input = hitl.get("tool_input").unwrap_or(&serde_json::Value::Null);
+                    if let Some(card) = Card::of(tool, input, &terminals.borrow()) {
+                        // In full: the summary above is cut to one row.
+                        for line in card.lines() {
+                            let _ = writeln!(o, "  {}", super::scrub::scrub_str(&line));
+                        }
+                        let grant = dest::grant_for(tool, Some(input), tier);
+                        let _ = writeln!(o, "  [a] = {}", grant.label());
+                    }
                     let _ = write!(o, "  [y]es / [a]lways / [n]o? ");
                     let _ = o.flush();
                     let mut ans = String::new();
@@ -240,6 +253,12 @@ pub(super) fn run_plain(
                             .and_then(serde_json::Value::as_str)
                             .map(str::to_string)
                             .unwrap_or_else(|| args.to_string());
+                        if let Some(cmd) = mur_common::hitl::intent::command(&name, Some(&args)) {
+                            bash_calls
+                                .borrow_mut()
+                                .insert(step_id.clone(), cmd.to_owned());
+                        }
+                        let hint_raw = summary_of(&hint_raw).unwrap_or(hint_raw);
                         let hint: String = hint_raw.chars().take(PLAIN_STEP_HINT_MAX).collect();
                         step_names
                             .borrow_mut()
@@ -256,8 +275,12 @@ pub(super) fn run_plain(
                         step_id,
                         ok,
                         duration_ms,
+                        output,
                         ..
                     } => {
+                        if let (true, Some(cmd)) = (ok, bash_calls.borrow_mut().remove(&step_id)) {
+                            terminals.borrow_mut().note(&cmd, &output);
+                        }
                         let glyph = if ok { '✔' } else { '✗' };
                         let name = step_names
                             .borrow()
