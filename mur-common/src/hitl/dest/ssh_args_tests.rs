@@ -271,3 +271,32 @@ fn a_tag_bash_reads_differently_asks() {
         "ssh h sh <<-'E'\n\tls\n\tE\n",
     ]);
 }
+
+/// Only a line that is exactly the tag ends a body. Bash sends any other line
+/// to the far end, where a tag such as `reboot` is a command.
+#[test]
+fn a_line_that_only_resembles_the_tag_does_not_end_the_body() {
+    assert_asks(&[
+        "ssh h sh <<'reboot'\nuptime\nreboot \n",
+        "ssh h sh <<'reboot'\nuptime\n reboot\n",
+        "ssh h sh <<'reboot'\nuptime\n\treboot\n",
+        "ssh h sh <<-'reboot'\nuptime\n  reboot\n",
+        "ssh h sh <<-'reboot'\nuptime\n\t reboot\n",
+        "ssh h sh <<'reboot'\nuptime\nreboot\r\n",
+        "ssh h sh <<'reboot'\nuptime\nreboot \nreboot\n",
+        "ssh h sh <<''\nls\n \n\n",
+    ]);
+    assert_reads_on_h(&["ssh h sh <<'E'\nls\nE", "ssh h sh <<-'E'\n\tls\n\t\tE\n"]);
+}
+
+/// Bash starts the body after the whole command line, so a quote or `$(` left
+/// open on that line moves the body further down.
+#[test]
+fn a_line_left_open_after_the_tag_asks() {
+    assert_asks(&[
+        "ssh h sh <<'ls'; echo '\nls\nls\n'\ncat f\nls\n",
+        "ssh h sh <<'ls'; echo \"\nls\nls\n\"\ncat f\nls\n",
+        "ssh h sh <<'ls'; x=$(\nls\nls\nls)\ncat f\nls\n",
+    ]);
+    assert_reads_on_h(&["ssh h sh <<'E' | grep 'a b'\nls\nE\n"]);
+}

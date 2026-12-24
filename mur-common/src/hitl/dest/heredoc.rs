@@ -43,14 +43,20 @@ pub(super) fn strip_heredocs(cmd: &str) -> Option<(String, Vec<Heredoc>)> {
         line.push_str(&rest[..pos]);
         // Past the `<<`, and past a `-` (tab-stripping form).
         let after = &rest[pos + 2..];
-        let after = after.strip_prefix('-').unwrap_or(after);
+        let (after, strip_tabs) = match after.strip_prefix('-') {
+            Some(after) => (after, true),
+            None => (after, false),
+        };
         let after = after.trim_start_matches(' ');
         let (tag, tag_quoted, consumed) = read_heredoc_tag(after)?;
         let body_start = &after[consumed..];
         // The body begins on the NEXT line.
         let nl = body_start.find('\n')?;
         let (head_tail, body_and_rest) = body_start.split_at(nl + 1);
-        let (body, remainder) = split_at_tag(body_and_rest, &tag)?;
+        if stays_open(head_tail) {
+            return None;
+        }
+        let (body, remainder) = split_at_tag(body_and_rest, &tag, strip_tabs)?;
         if !tag_quoted && body.contains(['$', '`', '\\']) {
             return None;
         }
@@ -94,13 +100,13 @@ fn find_heredoc_op(s: &str) -> Option<usize> {
 /// Read the heredoc tag at the start of `s`. Returns the tag, whether it was
 /// quoted, and how many bytes it occupied.
 ///
-/// `None` unless the tag is plain text. Bash strips quotes and backslashes
+/// `None` unless the tag is non-empty plain text. Bash strips quotes and backslashes
 /// from it and ends it at `<` or `>`; reading `<<l's'` as anything but `ls`
 /// would misplace the end of the body, and what follows runs on this machine.
 fn read_heredoc_tag(s: &str) -> Option<(String, bool, usize)> {
     let (tag, quoted, len) = split_heredoc_tag(s)?;
     let plain = |c: char| c.is_ascii_alphanumeric() || TAG_PUNCTUATION.contains(&c);
-    tag.chars().all(plain).then_some((tag, quoted, len))
+    (!tag.is_empty() && tag.chars().all(plain)).then_some((tag, quoted, len))
 }
 
 /// Allowed in a tag besides letters and digits.
@@ -122,12 +128,37 @@ fn split_heredoc_tag(s: &str) -> Option<(String, bool, usize)> {
     Some((s[..end].to_string(), false, end))
 }
 
-/// Split a heredoc body at its terminator line. The terminator is a line that
-/// is exactly the tag (after trimming, which covers the `<<-` form).
-fn split_at_tag(s: &str, tag: &str) -> Option<(String, String)> {
+/// Does the rest of the `<<TAG` line leave a quote or a parenthesis open? The
+/// command then continues, and bash starts the body after a later line.
+fn stays_open(line: &str) -> bool {
+    let mut quote = None;
+    let mut parens = 0i32;
+    for c in line.chars() {
+        match (quote, c) {
+            (Some(q), _) if q == c => quote = None,
+            (Some(_), _) => {}
+            (None, '\'' | '"') => quote = Some(c),
+            (None, '(') => parens += 1,
+            (None, ')') => parens -= 1,
+            _ => {}
+        }
+    }
+    quote.is_some() || parens > 0
+}
+
+/// Split a heredoc body at its terminator: a line that is exactly the tag,
+/// after leading tabs for `<<-`. As in bash, a space or `\r` beside the tag
+/// makes it one more line of the body.
+fn split_at_tag(s: &str, tag: &str, strip_tabs: bool) -> Option<(String, String)> {
     let mut offset = 0usize;
     for line in s.split_inclusive('\n') {
-        if line.trim() == tag {
+        let text = line.strip_suffix('\n').unwrap_or(line);
+        let text = if strip_tabs {
+            text.trim_start_matches('\t')
+        } else {
+            text
+        };
+        if text == tag {
             let body = s[..offset].to_string();
             let rest = s[offset + line.len()..].to_string();
             return Some((body, rest));
