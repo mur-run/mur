@@ -26,10 +26,41 @@ pub struct RefreshCtx {
     pub client_id: String,
     /// The resolved refresh token value (not a `SecretRef` — already resolved
     /// at connect time so no async I/O is needed in the hot request path).
-    pub refresh_token: String,
+    /// Mutable because a refresh may return a replacement, and a server that
+    /// rotates refuses the old one from then on (RFC 6749 §6).
+    pub refresh_token: Mutex<String>,
+    /// Where `refresh_token` came from; a replacement is persisted here.
+    pub refresh_token_ref: mur_common::secret::SecretRef,
     /// The `SecretRef` for the access token; used to persist the refreshed
     /// token back to the keychain so subsequent process restarts pick it up.
     pub access_token_ref: mur_common::secret::SecretRef,
+}
+
+impl RefreshCtx {
+    /// Adopt the tokens a refresh returned: use a replacement refresh token
+    /// from now on, and persist what changed so a restart reads live tokens.
+    async fn adopt(&self, tokens: &crate::oauth::Tokens) {
+        // A response without a refresh token means the current one stays valid.
+        if let Some(new) = tokens.refresh_token.as_ref().filter(|t| !t.is_empty()) {
+            *self.refresh_token.lock().unwrap() = new.clone();
+            // First, because it is the one a restart cannot do without.
+            persist(&self.refresh_token_ref, new, "refresh").await;
+        }
+        persist(&self.access_token_ref, &tokens.access_token, "access").await;
+    }
+}
+
+/// Best-effort write back to the keychain (it may be locked or sandboxed off):
+/// this process already holds the token, so a failure only shows after a
+/// restart. Say so now. Never logs the token value.
+async fn persist(to: &mur_common::secret::SecretRef, value: &str, which: &str) {
+    if let mur_common::secret::SecretRef::Keychain { service, account } = to
+        && let Err(e) = mur_common::secret::keychain_set(service, account, value).await
+    {
+        tracing::warn!(
+            "refreshed MCP {which} token was not saved, so a restart may need a new login: {e}"
+        );
+    }
 }
 
 pub struct HttpMcpClient {
@@ -125,31 +156,19 @@ impl HttpMcpClient {
                 // Attempt one refresh if we have refresh material and haven't
                 // already retried. Avoids an infinite refresh loop.
                 if !retried && let Some(ctx) = &self.refresh {
+                    let refresh_token = ctx.refresh_token.lock().unwrap().clone();
                     match crate::oauth::refresh(
                         &self.http,
                         &ctx.token_endpoint,
                         &ctx.client_id,
-                        &ctx.refresh_token,
+                        &refresh_token,
                     )
                     .await
                     {
                         Ok(tokens) => {
                             // Swap in the new access token.
                             *self.bearer.lock().unwrap() = Some(tokens.access_token.clone());
-                            // Best-effort: persist back to the keychain so
-                            // subsequent restarts don't immediately expire.
-                            // Never log the token value.
-                            if let mur_common::secret::SecretRef::Keychain { service, account } =
-                                &ctx.access_token_ref
-                            {
-                                // Ignore write errors (locked, sandbox, etc.)
-                                let _ = mur_common::secret::keychain_set(
-                                    service,
-                                    account,
-                                    &tokens.access_token,
-                                )
-                                .await;
-                            }
+                            ctx.adopt(&tokens).await;
                             retried = true;
                             continue; // retry the loop with the new token
                         }

@@ -14,11 +14,12 @@ fn builds_jsonrpc_request() {
     assert_eq!(r["method"], "tools/list");
 }
 
-/// One request a [`Recorder`] saw: its request line and `Authorization`.
+/// One request a [`Recorder`] saw: its request line, `Authorization` and body.
 #[derive(Clone, Debug)]
 struct Seen {
     line: String,
     auth: Option<String>,
+    body: String,
 }
 
 type Reply = Arc<dyn Fn(&Seen, usize) -> String + Send + Sync>;
@@ -71,6 +72,9 @@ impl Recorder {
                         k.eq_ignore_ascii_case("authorization")
                             .then(|| v.trim().to_string())
                     }),
+                    body: text
+                        .split_once("\r\n\r\n")
+                        .map_or_else(String::new, |(_, b)| b.to_string()),
                 };
                 let idx = {
                     let mut g = log.lock().unwrap();
@@ -114,7 +118,8 @@ fn refresh_ctx(token_endpoint: String) -> RefreshCtx {
     RefreshCtx {
         token_endpoint,
         client_id: "cid".into(),
-        refresh_token: "RT".into(),
+        refresh_token: Mutex::new("RT".into()),
+        refresh_token_ref: mur_common::secret::SecretRef::Env("MUR_TEST_UNUSED".into()),
         access_token_ref: mur_common::secret::SecretRef::Env("MUR_TEST_UNUSED".into()),
     }
 }
@@ -225,6 +230,173 @@ async fn refresh_to_own_token_endpoint_is_delivered() {
         srv.seen().last().unwrap().auth.as_deref(),
         Some("Bearer NEW")
     );
+}
+
+/// An issuer that rotates: each refresh token works once and is replaced by
+/// the next (`RT` -> `RT1` -> `RT2`). Every access token is good for one MCP
+/// call, so each call after the first needs a refresh of its own.
+async fn rotating_issuer() -> Recorder {
+    let live = Mutex::new((0usize, false));
+    Recorder::start(Arc::new(move |req: &Seen, _| {
+        let mut g = live.lock().unwrap();
+        let (n, unused) = *g;
+        let name = |prefix: &str, n: usize| match n {
+            0 => prefix.to_string(),
+            n => format!("{prefix}{n}"),
+        };
+        if req.line.starts_with("POST /token") {
+            let want = format!("refresh_token={}", name("RT", n));
+            if !req.body.split('&').any(|kv| kv == want) {
+                return http("400 Bad Request", "", r#"{"error":"invalid_grant"}"#);
+            }
+            *g = (n + 1, true);
+            let body = format!(
+                r#"{{"access_token":"{}","refresh_token":"{}","token_type":"Bearer"}}"#,
+                name("AT", n + 1),
+                name("RT", n + 1)
+            );
+            http("200 OK", "", &body)
+        } else if unused && req.auth == Some(format!("Bearer {}", name("AT", n))) {
+            *g = (n, false);
+            http("200 OK", "", TOOLS_OK)
+        } else {
+            http("401 Unauthorized", "", "")
+        }
+    }))
+    .await
+}
+
+/// A server that rotates refresh tokens revokes the old one, so the second
+/// refresh must send the token the first one returned.
+#[tokio::test]
+async fn a_second_refresh_sends_the_rotated_refresh_token() {
+    let srv = rotating_issuer().await;
+    let base = format!("http://127.0.0.1:{}", srv.addr.port());
+    let token = format!("{base}/token");
+    let c = client_for(
+        &format!("{base}/mcp"),
+        Some(&token),
+        Some(refresh_ctx(token.clone())),
+    )
+    .await;
+    c.list_tools().await.expect("first refresh");
+    c.list_tools().await.expect("second refresh");
+}
+
+/// A refresh response may omit the refresh token, or send it empty; the
+/// current one then stays in use.
+#[tokio::test]
+async fn a_refresh_without_a_new_refresh_token_keeps_the_current_one() {
+    for body in [
+        r#"{"access_token":"NEW"}"#,
+        r#"{"access_token":"NEW","refresh_token":""}"#,
+    ] {
+        let srv = Recorder::start(Arc::new(move |req: &Seen, _| {
+            if req.line.starts_with("POST /token") {
+                http("200 OK", "", body)
+            } else {
+                http("401 Unauthorized", "", "")
+            }
+        }))
+        .await;
+        let base = format!("http://127.0.0.1:{}", srv.addr.port());
+        let token = format!("{base}/token");
+        let c = client_for(
+            &format!("{base}/mcp"),
+            Some(&token),
+            Some(refresh_ctx(token.clone())),
+        )
+        .await;
+        for _ in 0..2 {
+            assert!(c.list_tools().await.is_err());
+        }
+        let refreshes: Vec<_> = srv
+            .seen()
+            .into_iter()
+            .filter(|s| s.line.starts_with("POST /token"))
+            .collect();
+        assert_eq!(refreshes.len(), 2);
+        for r in refreshes {
+            assert!(
+                r.body.split('&').any(|kv| kv == "refresh_token=RT"),
+                "{r:?}"
+            );
+        }
+    }
+}
+
+type Saved = Arc<Mutex<std::collections::HashMap<(String, String), Vec<u8>>>>;
+
+/// An in-memory keychain, so the write-back can be read without the real one.
+struct FakeKeychain(Saved);
+struct FakeItem(Saved, (String, String));
+
+impl keyring::credential::CredentialBuilderApi for FakeKeychain {
+    fn build(
+        &self,
+        _target: Option<&str>,
+        service: &str,
+        user: &str,
+    ) -> keyring::Result<Box<keyring::credential::Credential>> {
+        Ok(Box::new(FakeItem(
+            self.0.clone(),
+            (service.to_string(), user.to_string()),
+        )))
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+impl keyring::credential::CredentialApi for FakeItem {
+    fn set_secret(&self, v: &[u8]) -> keyring::Result<()> {
+        self.0.lock().unwrap().insert(self.1.clone(), v.to_vec());
+        Ok(())
+    }
+    fn get_secret(&self) -> keyring::Result<Vec<u8>> {
+        let saved = self.0.lock().unwrap();
+        saved.get(&self.1).cloned().ok_or(keyring::Error::NoEntry)
+    }
+    fn delete_credential(&self) -> keyring::Result<()> {
+        self.0.lock().unwrap().remove(&self.1);
+        Ok(())
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+/// Both tokens are written back where login stored them; otherwise a restart
+/// would read the refresh token the server has already revoked.
+#[tokio::test]
+async fn rotated_tokens_are_saved_to_the_keychain() {
+    let _env = mur_common::test_env::EnvGuard::set([(mur_common::secret::ENV_KEYCHAIN_ALLOW, "1")]);
+    let saved = Saved::default();
+    keyring::set_default_credential_builder(Box::new(FakeKeychain(saved.clone())));
+    let item = |account: &str| mur_common::secret::SecretRef::Keychain {
+        service: "mur-mcp-test".into(),
+        account: account.into(),
+    };
+
+    let srv = rotating_issuer().await;
+    let base = format!("http://127.0.0.1:{}", srv.addr.port());
+    let token = format!("{base}/token");
+    let ctx = RefreshCtx {
+        refresh_token_ref: item("s.refresh"),
+        access_token_ref: item("s.access"),
+        ..refresh_ctx(token.clone())
+    };
+    let c = client_for(&format!("{base}/mcp"), Some(&token), Some(ctx)).await;
+    c.list_tools().await.unwrap();
+
+    let get = |account: &str| {
+        let saved = saved.lock().unwrap();
+        saved
+            .get(&("mur-mcp-test".to_string(), account.to_string()))
+            .map(|v| String::from_utf8_lossy(v).to_string())
+    };
+    assert_eq!(get("s.refresh").as_deref(), Some("RT1"));
+    assert_eq!(get("s.access").as_deref(), Some("AT1"));
 }
 
 /// Entry B's refresh token cannot reach entry A's issuer: B's guard holds
