@@ -205,6 +205,31 @@ pub enum SepKind {
     Binary,
 }
 
+/// Could bash end this double-quoted string later than its first `"`?
+///
+/// Inside `${…}` and `$[…]` quotes nest: `"${x:-"'"}"` is one string, so
+/// pairing its quotes left to right puts the commands after it inside a
+/// string that bash never opened. True when `inner` leaves such an expansion
+/// open, or has a `'` in one: whether that quotes depends on the operator.
+fn may_nest_quotes(inner: &str) -> bool {
+    let mut closers: Vec<char> = Vec::new();
+    let mut chars = inner.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '$' if chars.next_if_eq(&'{').is_some() => closers.push('}'),
+            '$' if chars.next_if_eq(&'[').is_some() => closers.push(']'),
+            // Bash counts plain brackets in `$[…]`, but not braces in `${…}`.
+            '[' if closers.last() == Some(&']') => closers.push(']'),
+            '\'' if !closers.is_empty() => return true,
+            c if closers.last() == Some(&c) => {
+                closers.pop();
+            }
+            _ => {}
+        }
+    }
+    !closers.is_empty()
+}
+
 /// Tokenize one heredoc-free command line.
 ///
 /// Returns `None` the moment it sees something whose behaviour it cannot
@@ -261,6 +286,9 @@ pub fn tokenize(line: &str) -> Option<Vec<Token>> {
                 // A backslash can escape the closing `"`, so the end found
                 // above may not be where bash ends the string.
                 if inner.contains('`') || inner.contains("$(") || inner.contains('\\') {
+                    return None;
+                }
+                if may_nest_quotes(&inner) {
                     return None;
                 }
                 cur.push_str(&inner);
@@ -617,6 +645,8 @@ mod bash_gate;
 mod builtin_shadow_tests;
 #[cfg(test)]
 mod ifs_binding_tests;
+#[cfg(test)]
+mod nested_quote_tests;
 #[cfg(test)]
 mod printf_tests;
 #[cfg(test)]
