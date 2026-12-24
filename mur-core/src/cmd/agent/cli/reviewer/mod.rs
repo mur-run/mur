@@ -11,8 +11,7 @@
 mod client;
 mod shadow;
 
-#[cfg(test)]
-pub(crate) use client::ReviewerModel;
+pub(crate) use client::{ReviewerModel, model_from_registry};
 #[cfg(test)]
 pub(crate) use shadow::ShadowPlan;
 #[cfg(test)]
@@ -42,7 +41,7 @@ pub struct ReviewerSession {
     /// Set only by the interactive TUI entry ([`ReviewerSession::for_tui`]).
     /// Plain, piped and every other caller leave it `false` (spec §5.1a).
     pub enabled: bool,
-    /// The mode that actually runs, after [`config::effective_mode`].
+    /// The mode that actually runs, after [`config::mode_in_force`].
     pub mode: ReviewerMode,
     pub config: Option<ReviewerConfig>,
     /// task_id -> who wrote that turn's opening text.
@@ -81,7 +80,7 @@ impl ReviewerSession {
         home: &Path,
         agent: &str,
         global: &mur_common::config::Config,
-    ) -> (Self, Option<&'static str>) {
+    ) -> (Self, Option<String>) {
         let mut s = Self {
             enabled: true,
             ..Self::default()
@@ -90,7 +89,7 @@ impl ReviewerSession {
             return (s, None);
         };
         let cfg = config::resolved(&profile.hitl, global);
-        let (mode, why) = config::effective_mode(cfg.as_ref());
+        let (mode, why) = config::mode_in_force(cfg.as_ref(), home);
         s.mode = mode;
         s.config = cfg;
         (s, why)

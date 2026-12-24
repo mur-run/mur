@@ -1,6 +1,12 @@
 //! `hitl.reviewer` in `profile.yaml`, with a global default in `config.yaml`.
 
+use std::path::Path;
+
 use serde::{Deserialize, Serialize};
+
+use super::ResolvedModel;
+use super::eval_record::{self, RecordCheck};
+use crate::model::ModelRegistry;
 
 pub const DEFAULT_TIMEOUT_MS: u64 = 5_000;
 pub const DEFAULT_BREAKER_FAILURES: u32 = 3;
@@ -53,20 +59,46 @@ pub fn resolved(
 }
 
 pub const WHY_NO_MODEL: &str = "hitl.reviewer.model is not set; reviewer is off";
-pub const WHY_ON_REFUSED: &str = "hitl.reviewer.mode=on needs a passing offline-eval record, which this build cannot verify; reviewer is off";
+pub const WHY_NO_TRACKS: &str =
+    "hitl.reviewer.mode=on needs turn tracks, which MUR_TURN_TRACK turns off; reviewer is off";
 
 /// The mode that actually runs, plus why it differs from the configured one.
-/// PR-1: `on` is always refused (spec §9; no eval record exists yet).
-pub fn effective_mode(cfg: Option<&ReviewerConfig>) -> (ReviewerMode, Option<&'static str>) {
+/// `on` runs only when `home` holds a passing eval record for `resolved`, what
+/// `cfg.model` means now, and turn tracks are on.
+pub fn effective_mode(
+    cfg: Option<&ReviewerConfig>,
+    home: &Path,
+    resolved: anyhow::Result<ResolvedModel>,
+) -> (ReviewerMode, Option<String>) {
+    let off = |why: String| (ReviewerMode::Off, Some(why));
     let Some(cfg) = cfg else {
         return (ReviewerMode::Off, None);
     };
     match cfg.mode {
         ReviewerMode::Off => (ReviewerMode::Off, None),
-        _ if cfg.model.is_none() => (ReviewerMode::Off, Some(WHY_NO_MODEL)),
+        _ if cfg.model.is_none() => off(WHY_NO_MODEL.into()),
         ReviewerMode::Shadow => (ReviewerMode::Shadow, None),
-        ReviewerMode::On => (ReviewerMode::Off, Some(WHY_ON_REFUSED)),
+        ReviewerMode::On if !crate::track_env::turn_tracks_enabled() => off(WHY_NO_TRACKS.into()),
+        ReviewerMode::On => match resolved {
+            Err(e) => off(format!("hitl.reviewer.mode=on: {e:#}; reviewer is off")),
+            Ok(m) => match eval_record::check(home, &m) {
+                RecordCheck::Pass => (ReviewerMode::On, None),
+                bad => off(format!(
+                    "hitl.reviewer.mode=on: {bad} (model `{}`); reviewer is off",
+                    m.id
+                )),
+            },
+        },
     }
+}
+
+/// [`effective_mode`] with the model resolved from `<home>/models.yaml`. The
+/// CLI and the runtime both call this, so they cannot disagree.
+pub fn mode_in_force(cfg: Option<&ReviewerConfig>, home: &Path) -> (ReviewerMode, Option<String>) {
+    let model = cfg.and_then(|c| c.model.as_deref()).unwrap_or_default();
+    let resolved = ModelRegistry::load_from(&home.join("models.yaml"))
+        .and_then(|reg| super::resolve(&reg, model));
+    effective_mode(cfg, home, resolved)
 }
 
 #[cfg(test)]
@@ -82,20 +114,21 @@ mod tests {
     }
 
     #[test]
-    fn on_is_refused_in_pr1_and_no_model_means_off() {
-        assert_eq!(effective_mode(None), (ReviewerMode::Off, None));
+    fn without_a_record_only_shadow_runs() {
+        let home = tempfile::tempdir().unwrap();
+        let mode = |c: Option<&ReviewerConfig>| mode_in_force(c, home.path());
+        assert_eq!(mode(None), (ReviewerMode::Off, None));
         assert_eq!(
-            effective_mode(Some(&cfg(ReviewerMode::Shadow, None))),
-            (ReviewerMode::Off, Some(WHY_NO_MODEL))
+            mode(Some(&cfg(ReviewerMode::Shadow, None))),
+            (ReviewerMode::Off, Some(WHY_NO_MODEL.into()))
         );
         assert_eq!(
-            effective_mode(Some(&cfg(ReviewerMode::Shadow, Some("m")))),
+            mode(Some(&cfg(ReviewerMode::Shadow, Some("m")))),
             (ReviewerMode::Shadow, None)
         );
-        assert_eq!(
-            effective_mode(Some(&cfg(ReviewerMode::On, Some("m")))),
-            (ReviewerMode::Off, Some(WHY_ON_REFUSED))
-        );
+        let (on, why) = mode(Some(&cfg(ReviewerMode::On, Some("m"))));
+        assert_eq!(on, ReviewerMode::Off);
+        assert!(why.unwrap().contains("`m` is not in models.yaml"));
     }
 
     #[test]

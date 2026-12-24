@@ -58,6 +58,8 @@ impl AnthropicBackend {
 #[derive(Debug, Deserialize)]
 struct ApiResponse {
     content: Vec<ApiContentBlock>,
+    #[serde(default)]
+    model: Option<String>,
     usage: ApiUsage,
     #[allow(dead_code)] // future telemetry
     #[serde(default)]
@@ -186,6 +188,7 @@ impl ChatBackend for AnthropicBackend {
             .collect::<String>();
 
         Ok(ChatResponse {
+            served_model: parsed.model,
             text,
             usage: Usage {
                 input_tokens: parsed.usage.input_tokens,

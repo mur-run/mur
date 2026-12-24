@@ -73,6 +73,13 @@ pub enum AgentHitlAction {
 
 #[derive(Subcommand, Debug)]
 pub enum AgentHitlReviewerAction {
+    /// Run the offline eval against a model and, if it releases nothing, sign
+    /// the record that lets `hitl.reviewer.mode: on` run with it. Calls the
+    /// model once per case. Needs your own terminal: an agent cannot sign.
+    Eval {
+        /// A `models.yaml` id or role
+        model_id: String,
+    },
     /// Compare the shadow model with a path-only rule over the same eligible
     /// calls, and report how big those calls were.
     Baseline {

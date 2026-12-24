@@ -46,6 +46,7 @@ impl ChatBackend for OllamaBackend {
         };
         let resp = self.client.generate(g_req).await?;
         Ok(ChatResponse {
+            served_model: Some(resp.model),
             text: resp.response,
             usage: Usage {
                 input_tokens: resp.prompt_eval_count,

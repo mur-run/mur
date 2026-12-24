@@ -41,6 +41,8 @@ pub struct ChatRequest<'a> {
 pub struct ChatResponse {
     pub text: String,
     pub usage: Usage,
+    /// The model the provider says answered; `None` when it does not say.
+    pub served_model: Option<String>,
 }
 
 /// Per-call token accounting. Both Anthropic-specific cache fields are

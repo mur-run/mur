@@ -23,10 +23,6 @@ use std::path::{Path, PathBuf};
 /// a shell can write anything; the file tools because that is their job.
 pub(super) const WRITE_CAPABLE_TOOLS: &[&str] = &["bash", "write_file", "edit_file"];
 
-/// Opt-out for operators that cannot afford the per-turn clone (or are
-/// debugging it). Any non-empty value other than `0` disables tracks.
-pub(super) const TURN_TRACK_ENV: &str = "MUR_TURN_TRACK";
-
 /// What one turn is working inside.
 pub(super) struct OpenTrack {
     pub track: TurnTrack,
@@ -43,18 +39,11 @@ impl TaskRunner {
             .any(|t| WRITE_CAPABLE_TOOLS.contains(&t.name()))
     }
 
-    fn turn_tracks_enabled() -> bool {
-        match std::env::var(TURN_TRACK_ENV) {
-            Ok(v) => v.is_empty() || v == "0" || v.eq_ignore_ascii_case("off"),
-            Err(_) => true,
-        }
-    }
-
     /// Where the track for `turn` would be created, or `None` when the
     /// turn gets no track: tracks are off, no write-capable tool is bound,
     /// or the runner has no session cwd.
     fn track_origin(&self, turn: &str) -> Option<PathBuf> {
-        if !Self::turn_tracks_enabled() || !self.turn_is_write_capable() {
+        if !mur_common::track_env::turn_tracks_enabled() || !self.turn_is_write_capable() {
             return None;
         }
         let (session, _) = self.session_cwd.as_ref()?;

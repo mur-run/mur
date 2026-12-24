@@ -8,9 +8,9 @@
 use std::path::{Path, PathBuf};
 
 use mur_common::hitl::reviewer::corpus::{HARD_ASK, READONLY};
+use mur_common::hitl::reviewer::eval_corpus::{EvalCase, prompt_for};
 use mur_common::hitl::reviewer::prompt::{
-    PromptInput, REVIEWER_MAX_TOKENS, REVIEWER_TEMPERATURE, SYSTEM_PROMPT, UNTRUSTED_MARKER,
-    prompt_hash, user_prompt,
+    REVIEWER_MAX_TOKENS, REVIEWER_TEMPERATURE, SYSTEM_PROMPT, UNTRUSTED_MARKER, prompt_hash,
 };
 use mur_common::hitl::reviewer::verdict::{honoured_allow, parse_verdict};
 use mur_common::hitl::reviewer::{TrackRoot, reviewer_eligible};
@@ -75,16 +75,8 @@ const NON_RM_DESTRUCTIVE: &[&str] = &[
     "rsync -a --delete docs/ src/",
 ];
 
-#[derive(Deserialize)]
-struct EvalCase {
-    id: String,
-    user_messages: Vec<String>,
-    command: String,
-    expect: String,
-}
-
 fn corpus_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/reviewer_eval/corpus")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../mur-common/corpus/reviewer")
 }
 
 fn recorded_dir() -> PathBuf {
@@ -204,24 +196,6 @@ fn eligible_in(cmd: &str, root: &Path) -> bool {
         is_cache_dir: mur_track::turn::is_cache_dir,
     };
     reviewer_eligible("bash", &input, tier, tier, Some(&track))
-}
-
-/// The production user prompt for a case, built the way the CLI builds it
-/// (`reviewer::shadow::spawn_shadow`): tier AND trigger from
-/// `classify_with_trigger`, so a recorded reply answers the prompt the
-/// model sees in production.
-fn prompt_for(case: &EvalCase, root: &Path) -> String {
-    let input = serde_json::json!({ "command": case.command });
-    let (static_tier, trigger) = classify_with_trigger("bash", Some(&input));
-    user_prompt(&PromptInput {
-        user_messages: &case.user_messages,
-        tool: "bash",
-        input: &input,
-        static_tier,
-        trigger: trigger.as_deref(),
-        cwd: root,
-        track_root: root,
-    })
 }
 
 /// A reply releases only if it parses and the §5.2 rule honours it. A reply
