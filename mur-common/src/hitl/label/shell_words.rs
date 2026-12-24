@@ -8,6 +8,8 @@
 //! Every scan here is linear in the text, because a label is built while the
 //! approval waits.
 
+use crate::hitl::dest::is_blank;
+
 /// One word, quotes removed.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Word {
@@ -30,6 +32,9 @@ pub(super) struct Command<'a> {
     pub(super) substitutions: Vec<&'a str>,
     /// Here-documents and here-strings it reads.
     pub(super) stdin: Vec<String>,
+    /// Not a command: the text could be split in another way, so commands may
+    /// be missing. Always the last entry.
+    pub(super) misread: bool,
 }
 
 struct Heredoc {
@@ -38,6 +43,8 @@ struct Heredoc {
     /// The shell passes the body on without expanding it.
     quoted: bool,
     strip_tabs: bool,
+    /// Opened inside `((` or `[`, where `<<` is a shift: `((x=1<<E))`.
+    may_be_shift: bool,
 }
 
 pub(super) fn parse(text: &str) -> Vec<Command<'_>> {
@@ -73,6 +80,11 @@ struct Reader<'a> {
     /// text instead of being searched for again.
     unclosed_quote: bool,
     unclosed_heredoc: bool,
+    /// Parentheses open since a `((`, and open unquoted `[`.
+    arithmetic: usize,
+    brackets: usize,
+    /// See [`Command::misread`].
+    misread: bool,
 }
 
 impl<'a> Reader<'a> {
@@ -142,13 +154,27 @@ impl<'a> Reader<'a> {
                     }
                     self.role = Role::RedirectTarget;
                 }
-                ';' | '|' | '&' | '(' | ')' => self.end_command(),
+                ';' | '|' | '&' | '(' | ')' => {
+                    match c {
+                        '(' if self.arithmetic > 0 || self.peek() == Some('(') => {
+                            self.arithmetic += 1;
+                        }
+                        ')' => self.arithmetic = self.arithmetic.saturating_sub(1),
+                        _ => {}
+                    }
+                    self.end_command();
+                }
                 '\n' => {
                     self.end_command();
                     self.take_heredocs();
                 }
-                c if c.is_whitespace() => self.end_word(),
+                c if is_blank(c) => self.end_word(),
                 c => {
+                    match c {
+                        '[' => self.brackets += 1,
+                        ']' => self.brackets = self.brackets.saturating_sub(1),
+                        _ => {}
+                    }
                     let word = self.word();
                     word.text.push(c);
                     word.brace |= c == '{';
@@ -160,6 +186,19 @@ impl<'a> Reader<'a> {
             }
         }
         self.end_command();
+        if self.misread {
+            self.done.push(Command {
+                misread: true,
+                ..Command::default()
+            });
+        }
+    }
+
+    /// [`closing`], noting when bash may see another end.
+    fn closing(&mut self, s: &str, close: char) -> Option<usize> {
+        let (end, sure) = closing(s, close);
+        self.misread |= !sure;
+        end
     }
 
     fn single_quoted(&mut self) {
@@ -213,7 +252,7 @@ impl<'a> Reader<'a> {
         let end = if self.unclosed_quote {
             None
         } else {
-            closing(rest, '"')
+            self.closing(rest, '"')
         };
         let Some(end) = end else {
             self.unclosed_quote = true;
@@ -262,7 +301,7 @@ impl<'a> Reader<'a> {
             return 1;
         };
         let body = &s[skip..];
-        let end = closing(body, close);
+        let end = self.closing(body, close);
         let body = &body[..end.unwrap_or(body.len())];
         if close == '}' {
             self.word().text.push_str(&s[..skip + body.len()]);
@@ -277,7 +316,7 @@ impl<'a> Reader<'a> {
     /// The body of a substitution whose opening was just read.
     fn substitution(&mut self, close: char) {
         let rest = self.rest();
-        let end = closing(rest, close);
+        let end = self.closing(rest, close);
         self.command
             .substitutions
             .push(&rest[..end.unwrap_or(rest.len())]);
@@ -308,7 +347,7 @@ impl<'a> Reader<'a> {
         let mut quoted = false;
         let mut quote = None;
         while let Some(c) = self.peek() {
-            let ends = c.is_whitespace() || matches!(c, ';' | '&' | '|' | '<' | '>' | '(' | ')');
+            let ends = is_blank(c) || matches!(c, ';' | '&' | '|' | '<' | '>' | '(' | ')');
             if c == '\n' || (quote.is_none() && ends) {
                 break;
             }
@@ -326,12 +365,14 @@ impl<'a> Reader<'a> {
             tag,
             quoted,
             strip_tabs,
+            may_be_shift: self.arithmetic > 0 || self.brackets > 0,
         });
         self.has_heredoc = true;
     }
 
     /// Lift out the bodies announced on the line that just ended. One that
-    /// never ends stays in the text and is read as commands.
+    /// never ends, or that may not be a heredoc at all, stays in the text and
+    /// is read as commands.
     fn take_heredocs(&mut self) {
         for doc in std::mem::take(&mut self.heredocs) {
             if self.unclosed_heredoc {
@@ -354,6 +395,10 @@ impl<'a> Reader<'a> {
                 self.unclosed_heredoc = true;
                 return;
             };
+            if doc.may_be_shift {
+                self.misread = true;
+                continue;
+            }
             let body = &rest[..end];
             self.at += start;
             let Some(owner) = self.done.get_mut(doc.owner) else {
@@ -410,23 +455,29 @@ fn push_substitutions<'a>(body: &'a str, out: &mut Vec<&'a str>) {
             }
         };
         let inner = &rest[skip..];
-        let end = closing(inner, close).unwrap_or(inner.len());
+        let end = closing(inner, close).0.unwrap_or(inner.len());
         out.push(&inner[..end]);
         at = (at + skip + end + 1).min(body.len());
     }
 }
 
 /// Offset in `s` of the `close` that ends what was opened just before it,
-/// past any quotes and substitutions nested inside.
-fn closing(s: &str, close: char) -> Option<usize> {
-    let mut open = vec![close];
+/// past any quotes and expansions nested inside. The flag is false when a
+/// `'` stands in a double-quoted `${…}`: bash takes it for a quote in
+/// `"${x#'}'}"` and for itself in `"${x:-'}"`. It is read as itself.
+fn closing(s: &str, close: char) -> (Option<usize>, bool) {
+    let mut sure = true;
+    // What is open, and whether double quotes apply inside it.
+    let mut open = vec![(close, close == '"')];
     let mut chars = s.char_indices().peekable();
     while let Some((i, c)) = chars.next() {
-        let inside = *open.last()?;
+        let Some(&(inside, quoted)) = open.last() else {
+            break;
+        };
         if c == inside {
             open.pop();
             if open.is_empty() {
-                return Some(i);
+                return (Some(i), sure);
             }
             continue;
         }
@@ -436,14 +487,27 @@ fn closing(s: &str, close: char) -> Option<usize> {
                 chars.next();
             }
             ('`', _) => {}
-            (_, '$') if chars.next_if(|&(_, n)| n == '(').is_some() => open.push(')'),
-            (_, '`' | '"') => open.push(c),
-            (')' | '}', '\'') => open.push(c),
-            (')', '(') => open.push(')'),
+            (_, '$') => {
+                let opened = match chars.peek() {
+                    // A command starts its own quoting.
+                    Some((_, '(')) => (')', false),
+                    Some((_, '{')) => ('}', quoted),
+                    Some((_, '[')) => (']', quoted),
+                    _ => continue,
+                };
+                chars.next();
+                open.push(opened);
+            }
+            (_, '`') => open.push((c, false)),
+            (_, '"') => open.push((c, true)),
+            ('}' | ']', '\'') if quoted => sure = false,
+            (')' | '}' | ']', '\'') => open.push((c, false)),
+            (')', '(') => open.push((')', false)),
+            (']', '[') => open.push((']', quoted)),
             _ => {}
         }
     }
-    None
+    (None, sure)
 }
 
 #[cfg(test)]
@@ -540,8 +604,62 @@ mod tests {
     }
 
     #[test]
+    fn only_blanks_and_newlines_separate_words() {
+        for c in ['\r', '\u{a0}', '\u{3000}', '\x0b', '\x0c'] {
+            let word = format!("x{c}#");
+            reads(&format!("a {word}; b"), &[&["a", &word], &["b"]]);
+            // The tag is `E` and the character after it.
+            let cmd = format!("a <<E{c}\nx\nE\ny\nE{c}\nb");
+            reads(&cmd, &[&["a"], &["b"]]);
+        }
+    }
+
+    #[test]
+    fn a_shift_does_not_hide_the_next_lines() {
+        for shift in [
+            "((x=1<<E))",
+            "((x=(1+(2))<<E))",
+            "for ((i=1<<E;i;i--)); do :; done",
+            "echo $[1<<E ]",
+            "a[1<<E ]=5",
+            "a=([1<<E ]=5)",
+        ] {
+            let cmd = format!("{shift}\nssh h\nE");
+            let s = parse(&cmd);
+            assert!(
+                s.iter()
+                    .any(|c| c.words.len() == 2 && c.words[1].text == "h")
+            );
+            assert!(s.last().unwrap().misread, "{shift:?}");
+        }
+        // Nothing to hide without a line that reads as the tag.
+        assert!(parse("((x=1<<4))\nssh h").iter().all(|c| !c.misread));
+        // A heredoc after the shift is still one.
+        let s = parse("((x=1<<4)); a[0]=1; cat <<E\nb c\nE\nd");
+        assert_eq!(s.last().unwrap().words[0].text, "d");
+        assert!(s.iter().all(|c| !c.misread));
+    }
+
+    #[test]
+    fn quotes_nested_in_an_expansion_do_not_hide_the_rest() {
+        for cmd in ["echo \"${x:-\"'\"}\"; b; '", "echo \"$[\"'\"]\"; b; '"] {
+            let s = parse(cmd);
+            assert_eq!(s[1].words[0].text, "b", "{cmd:?}");
+            assert!(s.iter().all(|c| !c.misread), "{cmd:?}");
+        }
+        // Whether this `'` quotes depends on the operator.
+        assert!(parse("echo \"${x#'}\"'}\"; b").last().unwrap().misread);
+        assert!(parse("echo $(c \"${x:-'}\"); b").last().unwrap().misread);
+        assert!(parse("echo \"${x:-${y:-'}}\"; b").last().unwrap().misread);
+        assert!(!parse("echo \"it's ${x:-a}\"").last().unwrap().misread);
+    }
+
+    #[test]
     fn hostile_nesting_is_read_in_linear_time() {
-        for part in ["\"$(", "$(", "`", "\"", "'", "<<E\n", "${", "(", "\\", "<("] {
+        for part in [
+            "\"$(", "$(", "`", "\"", "'", "<<E\n", "${", "(", "\\", "<(", "((1<<E\n", "a[1<<E\n",
+            "\"${x:-'", "\"$[",
+        ] {
             parse(&part.repeat(100_000));
         }
     }

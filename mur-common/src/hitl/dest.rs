@@ -339,7 +339,7 @@ pub fn tokenize(line: &str) -> Option<Vec<Token>> {
 
 /// The only characters besides a newline that separate words in bash. A `\r`
 /// or a no-break space does not: `<<ls\r` has the tag `ls\r`, not `ls`.
-fn is_blank(c: char) -> bool {
+pub(super) fn is_blank(c: char) -> bool {
     matches!(c, ' ' | '\t')
 }
 

@@ -9,7 +9,8 @@
 //! An `ssh` stored in a variable (`S="ssh -v"; $S h`) is unknown too: where
 //! the variable is used is not followed. A command whose name is an expansion
 //! (`$X h`) could be an `ssh`, so it adds [`UNKNOWN_HOST`] once some host is
-//! named; with no host to mistake it for, it adds nothing.
+//! named; with no host to mistake it for, it adds nothing. The same goes for
+//! text that bash may split in another way (`((x=1<<E))`, `"${x#'}"`).
 //!
 //! Not seen, even next to a host that was read: an `ssh` in a script file, in
 //! text piped into a shell, in a quoted string that a program other than a
@@ -22,6 +23,7 @@ use std::net::Ipv6Addr;
 use super::redact;
 use super::shell_words::{Command, Word, parse};
 use crate::hitl::bash_class::is_readonly_head;
+use crate::hitl::dest::is_blank;
 
 /// Shown for an `ssh` whose host could not be read.
 pub(super) const UNKNOWN_HOST: &str = "?";
@@ -190,7 +192,8 @@ pub(super) fn ssh_hosts(command: &str) -> Vec<String> {
 #[derive(Default)]
 struct Hosts {
     found: Vec<String>,
-    /// Some command is named by an expansion, so it may be an `ssh`.
+    /// Some command is named by an expansion, or was not seen at all, so it
+    /// may be an `ssh`.
     unread_command: bool,
 }
 
@@ -242,6 +245,7 @@ impl Hosts {
     }
 
     fn command(&mut self, command: &Command, depth: usize) {
+        self.unread_command |= command.misread;
         for body in &command.substitutions {
             self.script(body, Vec::new(), depth + 1);
         }
@@ -518,7 +522,7 @@ fn program(word: &Word) -> String {
 
 /// Is `text` a whole command line with an `ssh` in it, rather than a name?
 fn has_spaced_ssh(text: &str) -> bool {
-    text.contains(SSH) && text.contains(char::is_whitespace)
+    text.contains(SSH) && text.contains(|c| is_blank(c) || c == '\n')
 }
 
 /// Is this `NAME=value` with an `ssh` command somewhere in its value? Any

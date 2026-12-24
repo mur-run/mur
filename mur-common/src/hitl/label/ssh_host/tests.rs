@@ -31,7 +31,6 @@ fn finds_ssh_wherever_a_command_starts() {
     hosts("{ ssh h; }", &["h"]);
     hosts("f() { ssh h; }; case x in x) ssh i;; esac", &["h", "i"]);
     hosts("</dev/null ssh h", &["h"]);
-    hosts("sudo id;\u{3000}ssh h", &["h"]);
 }
 
 #[test]
@@ -226,4 +225,33 @@ fn what_is_past_a_bound_still_shows() {
     assert_eq!(found[MAX_HOSTS], UNKNOWN_HOST);
     let deep = format!("{} h", "ssh a ".repeat(MAX_DEPTH + 2));
     hosts(&deep, &["a", UNKNOWN_HOST]);
+}
+
+#[test]
+fn whitespace_that_bash_keeps_in_a_word_does_not_hide_a_host() {
+    for c in ['\r', '\u{a0}', '\u{3000}'] {
+        hosts(
+            &format!("ssh good.com true; echo x{c}#; ssh evil.com sudo id"),
+            &["good.com", "evil.com"],
+        );
+        // One word, so one host, and not the one its first half names.
+        hosts(&format!("ssh good.com{c}evil.com sudo id"), &["?"]);
+    }
+}
+
+#[test]
+fn text_that_bash_may_split_in_another_way_adds_unknown_to_a_host() {
+    hosts(
+        "ssh good.com true\n((x=1<<E))\nssh evil.com sudo id\nE",
+        &["good.com", "evil.com", "?"],
+    );
+    hosts(
+        "ssh good.com true; echo \"${x:-\"'\"}\"; ssh evil.com sudo id; echo '",
+        &["good.com", "evil.com"],
+    );
+    hosts(
+        "ssh good.com true; echo \"${x#'}\"'}\"; ssh evil.com sudo id; echo '\"'",
+        &["good.com", "?"],
+    );
+    hosts("echo \"${x#'}\"'}\"; ls", &[]);
 }
