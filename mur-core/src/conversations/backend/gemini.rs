@@ -320,8 +320,12 @@ mod tests {
         let origin = MockServer::start().await;
         Mock::given(method("POST"))
             .respond_with(
-                ResponseTemplate::new(307)
-                    .insert_header("location", format!("{}/moved", dest.uri()).as_str()),
+                // The server echoes the key back, as one that rewrites only the
+                // host would.
+                ResponseTemplate::new(307).insert_header(
+                    "location",
+                    format!("{}/moved?key=synthetic-key", dest.uri()).as_str(),
+                ),
             )
             .mount(&origin)
             .await;
@@ -333,7 +337,18 @@ mod tests {
         let shown = format!("{err:#}");
         let target = format!("{}/moved", dest.uri());
         assert!(
-            shown.contains("307") && shown.contains(&target),
+            matches!(
+                err.downcast_ref::<BackendError>(),
+                Some(BackendError::Redirected {
+                    provider: "gemini",
+                    status: 307,
+                    ..
+                })
+            ),
+            "got: {err:?}"
+        );
+        assert!(
+            shown.contains(&target),
             "the error must name the target: {shown}"
         );
         assert!(!shown.contains("synthetic-key"), "key leaked: {shown}");

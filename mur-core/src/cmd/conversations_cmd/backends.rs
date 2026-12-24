@@ -553,12 +553,59 @@ mod tests {
         let outcome =
             probe_openai_compatible(&endpoint, "m", Some("test-key"), Duration::from_secs(2)).await;
 
-        let shown = format!("{outcome:?}");
-        assert!(
-            shown.contains("307") && shown.contains(&target),
-            "the outcome must name the target: {shown}"
-        );
+        let OpenAiCompatProbe::Redirected { status, detail } = outcome else {
+            panic!("expected Redirected, got {outcome:?}");
+        };
+        assert_eq!(status, reqwest::StatusCode::TEMPORARY_REDIRECT);
+        assert!(detail.contains(&target), "must name the target: {detail}");
         assert!(dest.received_requests().await.unwrap().is_empty());
+    }
+
+    /// `OpenAIBackend` refuses same-origin redirects too.
+    #[tokio::test]
+    async fn openai_probe_reports_a_same_origin_redirect() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(308).insert_header("location", "/v2/models"))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v2/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"data":[{"id":"m"}]}"#))
+            .mount(&server)
+            .await;
+
+        let endpoint = format!("{}/v1", server.uri());
+        let outcome = probe_openai_compatible(&endpoint, "m", None, Duration::from_secs(2)).await;
+
+        let OpenAiCompatProbe::Redirected { status, detail } = outcome else {
+            panic!("expected Redirected, got {outcome:?}");
+        };
+        assert_eq!(status, reqwest::StatusCode::PERMANENT_REDIRECT);
+        let target = format!("{}/v2/models", server.uri());
+        assert!(detail.contains(&target), "must name the target: {detail}");
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn openai_probe_reports_a_redirect_without_a_target_as_bad_status() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(307))
+            .mount(&server)
+            .await;
+
+        let outcome =
+            probe_openai_compatible(&server.uri(), "m", None, Duration::from_secs(2)).await;
+
+        assert!(
+            matches!(
+                outcome,
+                OpenAiCompatProbe::BadStatus(reqwest::StatusCode::TEMPORARY_REDIRECT)
+            ),
+            "got: {outcome:?}"
+        );
     }
 
     #[tokio::test]

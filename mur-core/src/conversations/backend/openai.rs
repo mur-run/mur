@@ -404,7 +404,18 @@ mod tests {
         let shown = format!("{err:#}");
         let target = format!("{}/v1/chat/completions", remote.uri());
         assert!(
-            shown.contains("307") && shown.contains(&target),
+            matches!(
+                err.downcast_ref::<BackendError>(),
+                Some(BackendError::Redirected {
+                    provider: "openai",
+                    status: 307,
+                    ..
+                })
+            ),
+            "got: {err:?}"
+        );
+        assert!(
+            shown.contains(&target),
             "the error must name the target: {shown}"
         );
     }
