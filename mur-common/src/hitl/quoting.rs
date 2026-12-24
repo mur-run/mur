@@ -9,7 +9,9 @@
 //! What this does not cover: a word built by an expansion (`{sudo,id}`,
 //! `$'\x73udo'`, `/usr/bin/sud?`). Quote removal does not produce those.
 
-use super::heredoc_data::{delimiter, terminator};
+mod prose;
+
+use prose::{Heredocs, without_prose};
 
 /// Characters that end a word outside quotes.
 const WORD_END: &[char] = &[';', '&', '|', '(', ')', '<', '>'];
@@ -41,66 +43,12 @@ pub(super) fn stripped(text: &str) -> Option<String> {
 /// its words' needless quoting removed, without its prose, and both. For a
 /// scan that must tell a quoted argument from a command.
 pub(super) fn readings(cmd: &str) -> Vec<String> {
-    let bare = without_prose(cmd);
-    let plain = plain_words(cmd);
-    let bare_plain = bare.as_deref().and_then(plain_words);
-    [plain, bare, bare_plain].into_iter().flatten().collect()
-}
-
-/// `cmd` without its comments and heredocs (operator, body and terminator),
-/// or `None` when it has none. Bash reads neither as commands, so the
-/// apostrophe of a `# don't` opens no quote there; to a scan that tracks
-/// quotes it would hide every command after it.
-fn without_prose(cmd: &str) -> Option<String> {
-    let mut out = String::with_capacity(cmd.len());
-    let mut rest = cmd;
-    let mut quote: Option<char> = None;
-    let mut pending: Vec<(String, bool)> = Vec::new();
-    while let Some(c) = rest.chars().next() {
-        // A `$(…)` inside double quotes may hold a heredoc of its own.
-        if quote != Some('\'') && rest.starts_with("<<") {
-            if let Some(word) = rest.strip_prefix("<<<") {
-                out.push_str("<<<");
-                rest = word;
-                continue;
-            }
-            let after = &rest[2..];
-            let dash = after.starts_with('-');
-            let word = after[usize::from(dash)..].trim_start_matches([' ', '\t']);
-            if let Some((delim, _, len)) = delimiter(word) {
-                pending.push((delim, dash));
-                rest = &word[len..];
-                continue;
-            }
-        }
-        if quote.is_none() && c == '#' && out.chars().next_back().is_none_or(ends_word) {
-            rest = &rest[rest.find('\n').unwrap_or(rest.len())..];
-            continue;
-        }
-        out.push(c);
-        rest = &rest[c.len_utf8()..];
-        match (quote, c) {
-            (Some(q), c) if c == q => quote = None,
-            (None, '"' | '\'') => quote = Some(c),
-            (None | Some('"'), '\\') => {
-                if let Some(next) = rest.chars().next() {
-                    out.push(next);
-                    rest = &rest[next.len_utf8()..];
-                }
-            }
-            (None | Some('"'), '\n') => {
-                for (delim, dash) in pending.drain(..) {
-                    // No terminator: not a heredoc (`$((1<<n))`), or not one
-                    // whose end is known. What follows stays.
-                    if let Some((_, end)) = terminator(rest, &delim, dash) {
-                        rest = &rest[end..];
-                    }
-                }
-            }
-            _ => {}
-        }
+    let mut texts = vec![cmd.to_string()];
+    for bare in [Heredocs::Any, Heredocs::Proven].map(|h| without_prose(cmd, h)) {
+        texts.extend(bare.filter(|b| !texts.contains(b)));
     }
-    (out != cmd).then_some(out)
+    let plain: Vec<String> = texts.iter().filter_map(|t| plain_words(t)).collect();
+    texts.drain(1..).chain(plain).collect()
 }
 
 /// Does `c`, outside quotes, end the word before it?
@@ -193,7 +141,7 @@ fn is_plain(c: char) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{plain_words, stripped, without_prose};
+    use super::{plain_words, stripped};
 
     #[test]
     fn stripped_joins_the_pieces_of_a_word() {
@@ -222,26 +170,6 @@ mod tests {
             ("''$X", "$X"),
         ] {
             assert_eq!(plain_words(cmd).as_deref(), Some(want), "{cmd:?}");
-        }
-    }
-
-    #[test]
-    fn without_prose_drops_comments_and_heredocs() {
-        for (cmd, want) in [
-            ("# don't\nls", "\nls"),
-            ("ls # don't", "ls "),
-            ("cat > f <<'E F'\ndon't\nE F\nls", "cat > f \nls"),
-            ("cat <<A <<-B\nit's\nA\n\tB\nls", "cat  \nls"),
-            ("echo \"$(cat <<'E'\nsay \"\nE\n)\"", "echo \"$(cat \n)\""),
-        ] {
-            assert_eq!(without_prose(cmd).as_deref(), Some(want), "{cmd:?}");
-        }
-        for cmd in [
-            "echo 'a # b' \"c # d\" e#f $# ${#x} \\# g",
-            "cat <<< \"don't\"",
-            "echo '<<E'\nls\nE",
-        ] {
-            assert_eq!(without_prose(cmd), None, "{cmd:?}");
         }
     }
 

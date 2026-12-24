@@ -128,6 +128,20 @@ fn a_quote_in_prose_never_lowers_the_tier() {
     assert!(lowered.is_empty(), "{}", lowered.join("\n"));
 }
 
+/// Text that only looks like a heredoc or a comment: bash runs what follows.
+#[test]
+fn false_prose_does_not_hide_a_command() {
+    for cmd in [
+        "echo $((1<<n))\neval $X",
+        "# don't\necho $((1<<n))\neval $X\nn",
+        "# don't\necho \"<<E \"\neval $X\nE",
+        "# don't\necho a\\ #; eval $X",
+        "# don't\necho a\u{a0}#; eval $X",
+    ] {
+        assert_eq!(tier(cmd), tier("eval $X"), "{cmd:?}");
+    }
+}
+
 /// Reading past prose must not turn an ordinary command into a prompt.
 #[test]
 fn prose_around_an_ordinary_command_keeps_its_tier() {

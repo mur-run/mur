@@ -327,7 +327,7 @@ pub(super) fn delimiter(rest: &str) -> Option<(String, bool, usize)> {
 /// `(body end, terminator line end)` in `rest`: the first line that IS the
 /// delimiter — exactly, or after leading tabs for `<<-`. Never trimmed
 /// otherwise: bash treats `  EOF` as body.
-pub(super) fn terminator(rest: &str, delim: &str, dash: bool) -> Option<(usize, usize)> {
+fn terminator(rest: &str, delim: &str, dash: bool) -> Option<(usize, usize)> {
     let mut pos = 0;
     while pos < rest.len() {
         let line_end = rest[pos..].find('\n').map_or(rest.len(), |i| pos + i);
