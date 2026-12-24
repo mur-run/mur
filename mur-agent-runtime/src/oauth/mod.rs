@@ -96,7 +96,7 @@ pub async fn register_client(
         client_id: String,
     }
 
-    let reg: Reg = http
+    let resp = http
         .post(registration_endpoint)
         .json(&serde_json::json!({
             "client_name": "MUR",
@@ -107,7 +107,8 @@ pub async fn register_client(
         }))
         .send()
         .await
-        .context("dynamic registration request failed")?
+        .context("dynamic registration request failed")?;
+    let reg: Reg = ensure_success(resp, "registration endpoint returned an error status")?
         .json()
         .await
         .context("dynamic registration response missing client_id")?;
@@ -464,6 +465,21 @@ mod tests {
         let m = parse_as_metadata(j).unwrap();
         assert_eq!(m.token_endpoint, "https://a/t");
         assert!(m.registration_endpoint.is_none());
+    }
+
+    /// A refused registration says so, not that `client_id` is missing.
+    #[tokio::test]
+    async fn a_refused_registration_names_the_status() {
+        let srv = httpmock::MockServer::start_async().await;
+        srv.mock_async(|_, then| {
+            then.status(403).body(r#"{"error":"access_denied"}"#);
+        })
+        .await;
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let err = register_client(&http, &srv.url("/register"), "http://127.0.0.1/cb")
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("403"), "{err:#}");
     }
 
     #[test]
