@@ -6,9 +6,11 @@
 //! one rule: a name is shown only when it was read exactly, and an `ssh`
 //! whose host could be something else adds [`UNKNOWN_HOST`].
 //!
-//! Not seen: an `ssh` behind a variable (`$S h`), a brace list or a script
-//! file, text piped into a shell, one that another program starts by itself
-//! (`scp`, `git`). Not told apart: what `~/.ssh/config` or a control socket
+//! An `ssh` stored in a variable (`S="ssh -v"; $S h`) is unknown too: where
+//! the variable is used is not followed.
+//!
+//! Not seen: an `ssh` behind a brace list or a script file, text piped into a
+//! shell, one that another program starts by itself (`scp`, `git`). Not told apart: what `~/.ssh/config` or a control socket
 //! makes of a name.
 
 use std::net::Ipv6Addr;
@@ -101,6 +103,9 @@ const SU: &str = "su";
 
 /// Long shell flags that take the next word.
 const SHELL_VALUE_FLAGS: &[&str] = &["--rcfile", "--init-file"];
+
+/// Shell words whose arguments are assignments.
+const DECLARATIONS: &[&str] = &["export", "declare", "typeset", "local", "readonly"];
 
 const EVAL: &str = "eval";
 const XARGS: &str = "xargs";
@@ -231,6 +236,9 @@ impl Hosts {
             // As arguments of `env`, assignments are split like any word.
             let assignments = &words[..words.len() - command.len()];
             context.unsure |= wrapped && assignments.iter().any(|w| w.splits);
+            if assignments.iter().any(stores_ssh) {
+                self.add_unknown();
+            }
             let Some((head, rest)) = command.split_first() else {
                 return;
             };
@@ -253,6 +261,10 @@ impl Hosts {
             self.script(&joined(words), Vec::new(), depth + 1);
         } else if SHELLS.contains(&name.as_str()) {
             self.shell(name == SU, words, &command.stdin, depth);
+        } else if DECLARATIONS.contains(&name.as_str()) {
+            if words.iter().any(stores_ssh) {
+                self.add_unknown();
+            }
         } else if has_spaced_ssh(&name) {
             // `watch 'ssh h'` runs its one quoted argument as a script.
             self.script(&name, Vec::new(), depth + 1);
@@ -477,6 +489,15 @@ fn program(word: &Word) -> String {
 /// Is `text` a whole command line with an `ssh` in it, rather than a name?
 fn has_spaced_ssh(text: &str) -> bool {
     text.contains(SSH) && text.contains(char::is_whitespace)
+}
+
+/// Is this `NAME=value` with an `ssh` command as its value?
+fn stores_ssh(word: &Word) -> bool {
+    let Some((_, value)) = word.text.split_once('=') else {
+        return false;
+    };
+    let program = value.split_whitespace().next().unwrap_or_default();
+    program.rsplit('/').next() == Some(SSH)
 }
 
 fn has_lookup_flag(args: &[Word]) -> bool {

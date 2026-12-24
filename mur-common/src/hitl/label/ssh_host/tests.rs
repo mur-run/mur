@@ -109,6 +109,10 @@ fn a_host_it_cannot_read_is_unknown() {
         "find . -exec ssh a {} \\;",
         "find . -exec sh -c 'ssh a' \\;",
         "bash -c '\"$@\"' _ ssh h ls",
+        // An `ssh` kept in a variable.
+        "S=\"ssh -o BatchMode=yes\"; $S h ls",
+        "export S=/usr/bin/ssh; $S h ls",
+        "GIT_SSH_COMMAND='ssh -i k' git push",
     ] {
         hosts(cmd, &[UNKNOWN_HOST]);
     }
