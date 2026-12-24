@@ -255,3 +255,73 @@ fn text_that_bash_may_split_in_another_way_adds_unknown_to_a_host() {
     );
     hosts("echo \"${x#'}\"'}\"; ls", &[]);
 }
+
+#[test]
+fn a_shell_that_sudo_starts_runs_its_heredoc() {
+    for sudo in [
+        "sudo -s",
+        "sudo -i",
+        "sudo -u bob -i",
+        "sudo --login",
+        "doas -s",
+        "ssh good.com sudo -i",
+        "ssh good.com 'cd x; sudo -i'",
+        "bash -c 'sudo -s'",
+        "bash -c bash",
+        "eval bash",
+    ] {
+        let cmd = format!("ssh good.com true; {sudo} <<'E'\nssh evil.com id\nE");
+        hosts(&cmd, &["good.com", "evil.com"]);
+    }
+}
+
+#[test]
+fn a_heredoc_whose_reader_may_be_a_shell_adds_unknown_to_a_host() {
+    for reader in [
+        "docker exec -i c bash",
+        "kubectl exec -i p -- sh",
+        "chroot /mnt bash",
+        "ssh good.com docker exec -i c sh",
+        "{ bash; }",
+        "( bash )",
+        "source /dev/stdin",
+        ". /dev/stdin",
+        "bash /dev/stdin a",
+        "python3 -",
+        // Not told apart from `git commit -F -`, whose heredoc is only text.
+        "git -c alias.x='!bash' x",
+    ] {
+        let body = "<<'E'\nssh evil.com id\nE";
+        hosts(
+            &format!("ssh good.com true; {reader} {body}"),
+            &["good.com", "?"],
+        );
+        if !reader.contains("good.com") {
+            hosts(&format!("{reader} {body}"), &[]);
+        }
+    }
+    // Data, or text without an `ssh` that has arguments.
+    for cmd in [
+        "cat > f <<'E'\nssh evil.com id\nE",
+        "ssh good.com 'cat > f' <<'E'\nssh evil.com id\nE",
+        "git commit -F - <<'E'\nfix: start ssh-agent\n\nKeys are in ~/.ssh now.\nE",
+    ] {
+        hosts(&format!("ssh good.com true; {cmd}"), &["good.com"]);
+    }
+}
+
+#[test]
+fn an_ssh_in_an_option_or_an_alias_is_unknown() {
+    hosts("env -S'ssh evil.com id'", &["?"]);
+    hosts("env -iS'ssh evil.com id'", &["?"]);
+    hosts("env --split-string='ssh evil.com id'", &["?"]);
+    hosts("alias s=ssh\ns evil.com id", &["?"]);
+}
+
+/// Takes minutes, not milliseconds, if each keyword parses them again.
+#[test]
+fn hostile_prefixes_are_read_in_linear_time() {
+    for prefix in ["A=$(a) ! ", "$(a) ", "sudo A=$(a) ", "{ A=`a` "] {
+        hosts(&format!("{}ls", prefix.repeat(100_000)), &[]);
+    }
+}

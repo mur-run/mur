@@ -10,14 +10,17 @@
 //! the variable is used is not followed. A command whose name is an expansion
 //! (`$X h`) could be an `ssh`, so it adds [`UNKNOWN_HOST`] once some host is
 //! named; with no host to mistake it for, it adds nothing. The same goes for
-//! text that bash may split in another way (`((x=1<<E))`, `"${x#'}"`).
+//! text that bash may split in another way (`((x=1<<E))`, `"${x#'}"`), and for
+//! a heredoc with an `ssh` command in it whose reader may be a shell
+//! (`{ bash; } <<E`, `source /dev/stdin <<E`).
 //!
 //! Not seen, even next to a host that was read: an `ssh` in a script file, in
-//! text piped into a shell, in a quoted string that a program other than a
-//! shell runs (`tmux new 'ssh h'`, `trap`, `flock -c`, `fish -c`), or one that
-//! a program starts by itself (`scp`, `git`). Not told apart: what
-//! `~/.ssh/config` or a control socket makes of a name.
+//! text piped into a shell (`cat <<E | bash`), in a quoted string that a
+//! program other than a shell runs (`tmux new 'ssh h'`, `trap`, `flock -c`,
+//! `fish -c`), or one that a program starts by itself (`scp`, `git`). Not told
+//! apart: what `~/.ssh/config` or a control socket makes of a name.
 
+use std::cell::OnceCell;
 use std::net::Ipv6Addr;
 
 use super::redact;
@@ -112,7 +115,12 @@ const SU: &str = "su";
 const SHELL_VALUE_FLAGS: &[&str] = &["--rcfile", "--init-file"];
 
 /// Shell words whose arguments are assignments.
-const DECLARATIONS: &[&str] = &["export", "declare", "typeset", "local", "readonly"];
+const DECLARATIONS: &[&str] = &["alias", "export", "declare", "typeset", "local", "readonly"];
+
+/// Wrappers that start a shell when given one of these flags and no command.
+const SHELL_WRAPPERS: &[&str] = &["sudo", "doas"];
+const SHELL_WRAPPER_FLAGS: &[char] = &['s', 'i'];
+const SHELL_WRAPPER_LONG_FLAGS: &[&str] = &["--shell", "--login"];
 
 const EVAL: &str = "eval";
 const XARGS: &str = "xargs";
@@ -203,6 +211,10 @@ struct Context<'w> {
     /// An option of a wrapper was not recognised, so the words after it may
     /// be read wrongly.
     unsure: bool,
+    /// Without a command, a wrapper starts a shell (`sudo -s`).
+    shell: bool,
+    /// An option that was not recognised holds an `ssh` (`env -S'ssh h'`).
+    ssh_in_option: bool,
     /// Run by `xargs`, which adds words that are not on the line.
     xargs: bool,
     /// The text `xargs` puts something else in place of.
@@ -232,15 +244,28 @@ impl Hosts {
             return;
         }
         let mut commands = parse(text);
-        let runs_stdin = |c: &Command| {
-            let mut names = c.words.iter().map(program);
-            names.any(|n| n == SSH || SHELLS.contains(&n.as_str()))
-        };
-        if let Some(reader) = commands.iter().position(runs_stdin) {
-            commands[reader].stdin.extend(stdin);
+        if !stdin.is_empty() {
+            let runs_it = |c: &Command| !only_reads(c) && may_run_stdin(&c.words);
+            let reader = commands
+                .iter()
+                .position(runs_it)
+                .or_else(|| commands.iter().position(|c| !only_reads(c)));
+            if let Some(reader) = reader {
+                commands[reader].stdin.extend(stdin);
+            }
         }
         for command in commands {
             self.command(&command, depth);
+        }
+    }
+
+    /// `stdin` goes to a program that may be a shell, or run one.
+    fn unread_stdin(&mut self, stdin: &[String], depth: usize) {
+        for text in stdin {
+            let mut inside = Hosts::default();
+            inside.script(text, Vec::new(), depth + 1);
+            self.unread_command |=
+                !inside.found.is_empty() || (inside.unread_command && mentions_ssh(text));
         }
     }
 
@@ -249,7 +274,10 @@ impl Hosts {
         for body in &command.substitutions {
             self.script(body, Vec::new(), depth + 1);
         }
-        let substitutions = command.substitutions.as_slice();
+        // Asked again after every keyword and wrapper, but parsed only once.
+        let looked_up = OnceCell::new();
+        let looks_up = || *looked_up.get_or_init(|| looks_up_ssh(&command.substitutions));
+        let stdin = command.stdin.as_slice();
         let mut words = command.words.as_slice();
         let mut context = Context::default();
         let mut wrapped = false;
@@ -259,16 +287,24 @@ impl Hosts {
             let assignments = &words[..words.len() - command.len()];
             context.unsure |= wrapped && assignments.iter().any(|w| w.splits);
             if assignments.iter().any(stores_ssh)
-                || (assignments.iter().any(|w| w.unknown) && looks_up_ssh(substitutions))
+                || (assignments.iter().any(|w| w.unknown) && looks_up())
             {
                 self.add_unknown();
             }
             let Some((head, rest)) = command.split_first() else {
+                if context.shell {
+                    for text in stdin {
+                        self.script(text, Vec::new(), depth + 1);
+                    }
+                } else {
+                    // The redirection of a group: `( bash ) <<E`.
+                    self.unread_stdin(stdin, depth);
+                }
                 return;
             };
             if is_unread_name(head, rest) {
                 self.unread_command = true;
-                if mentions_ssh(&head.text) || looks_up_ssh(substitutions) {
+                if mentions_ssh(&head.text) || looks_up() {
                     self.add_unknown();
                 }
             }
@@ -280,32 +316,34 @@ impl Hosts {
             } else if let Some(w) = WRAPPERS.iter().find(|w| w.name == name) {
                 words = unwrap(w, rest, &mut context);
                 wrapped = true;
+                if std::mem::take(&mut context.ssh_in_option) {
+                    self.add_unknown();
+                }
             } else {
                 words = rest;
                 break name;
             }
         };
         if name == SSH {
-            self.ssh(words, &command.stdin, &context, depth);
+            self.ssh(words, stdin, &context, depth);
         } else if name == EVAL {
-            self.script(&joined(words), Vec::new(), depth + 1);
+            self.script(&joined(words), stdin.to_vec(), depth + 1);
         } else if SHELLS.contains(&name.as_str()) {
-            self.shell(name == SU, words, &command.stdin, depth);
+            self.shell(name == SU, words, stdin, depth);
         } else if DECLARATIONS.contains(&name.as_str()) {
-            if words.iter().any(stores_ssh)
-                || (words.iter().any(|w| w.unknown) && looks_up_ssh(substitutions))
-            {
+            if words.iter().any(stores_ssh) || (words.iter().any(|w| w.unknown) && looks_up()) {
                 self.add_unknown();
             }
         } else if has_spaced_ssh(&name) {
             // `watch 'ssh h'` runs its one quoted argument as a script.
-            self.script(&name, Vec::new(), depth + 1);
+            self.script(&name, stdin.to_vec(), depth + 1);
         } else if context.unsure || !(is_readonly_head(&name) || LISTS.contains(&name.as_str())) {
             // Some other program may run an `ssh` among its arguments, or
             // may not: `find -exec ssh h`, `apt install ssh curl`.
             if names_ssh(words) || gives_a_shell_ssh(words) {
                 self.add_unknown();
             }
+            self.unread_stdin(stdin, depth);
         }
     }
 
@@ -324,8 +362,11 @@ impl Hosts {
                     }
                 }
                 // A script file is not read, only a `-c` script.
-                if takes_script {
-                    self.script(&word.text, Vec::new(), depth + 1);
+                if !takes_script {
+                    // The file may be `/dev/stdin`.
+                    self.unread_stdin(stdin, depth);
+                } else {
+                    self.script(&word.text, stdin.to_vec(), depth + 1);
                     // `bash -c '"$@"' _ ssh h` runs its later arguments.
                     if word.text.contains('$') && names_ssh(args.as_slice()) {
                         self.add_unknown();
@@ -597,6 +638,31 @@ fn names_ssh(words: &[Word]) -> bool {
     words[..but_last].iter().any(|w| program(w) == SSH)
 }
 
+/// Is this a command that takes its input as data: `cat > f <<E`?
+fn only_reads(command: &Command) -> bool {
+    without_assignments(&command.words)
+        .first()
+        .is_some_and(|head| !head.unknown && is_readonly_head(&program(head)))
+}
+
+/// Do `words` name a program that runs what it reads: `ssh`, a shell, or
+/// `sudo -s`?
+fn may_run_stdin(words: &[Word]) -> bool {
+    let names = |list: &[&str]| words.iter().any(|w| list.contains(&program(w).as_str()));
+    names(&[SSH])
+        || names(SHELLS)
+        || (names(SHELL_WRAPPERS) && words.iter().any(|w| is_shell_flag(&w.text)))
+}
+
+/// Does this option of a [`SHELL_WRAPPERS`] program ask for a shell?
+fn is_shell_flag(option: &str) -> bool {
+    match option.strip_prefix('-') {
+        Some(long) if long.starts_with('-') => SHELL_WRAPPER_LONG_FLAGS.contains(&option),
+        Some(cluster) => cluster.contains(SHELL_WRAPPER_FLAGS),
+        None => false,
+    }
+}
+
 /// `find -exec sh -c 'ssh h'`: a shell among `words`, and a script for it.
 fn gives_a_shell_ssh(words: &[Word]) -> bool {
     words.iter().any(|w| SHELLS.contains(&program(w).as_str()))
@@ -621,6 +687,7 @@ fn unwrap<'w>(wrapper: &Wrapper, args: &'w [Word], context: &mut Context<'w>) ->
             break;
         }
         context.unsure |= word.splits;
+        context.shell |= SHELL_WRAPPERS.contains(&wrapper.name) && is_shell_flag(&word.text);
         for (i, flag) in cluster.char_indices() {
             if wrapper.flags.contains(flag) {
                 continue;
@@ -628,6 +695,7 @@ fn unwrap<'w>(wrapper: &Wrapper, args: &'w [Word], context: &mut Context<'w>) ->
             if !wrapper.value_flags.contains(flag) {
                 // `--user=x` is one word; anything else may take the next.
                 context.unsure |= !(cluster.starts_with('-') && cluster.contains('='));
+                context.ssh_in_option |= has_spaced_ssh(cluster);
                 break;
             }
             let attached = &cluster[i + flag.len_utf8()..];
