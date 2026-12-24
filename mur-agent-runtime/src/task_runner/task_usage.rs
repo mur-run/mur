@@ -28,6 +28,19 @@ struct Store {
     order: VecDeque<String>,
 }
 
+impl Store {
+    fn insert(&mut self, id: &str, usage: Value) {
+        if self.by_id.insert(id.to_string(), usage).is_none() {
+            self.order.push_back(id.to_string());
+            while self.order.len() > MAX_ENTRIES {
+                if let Some(oldest) = self.order.pop_front() {
+                    self.by_id.remove(&oldest);
+                }
+            }
+        }
+    }
+}
+
 impl TaskUsageStore {
     fn lock(&self) -> std::sync::MutexGuard<'_, Store> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
@@ -35,24 +48,23 @@ impl TaskUsageStore {
 
     /// Record (or replace) the final usage of `id`'s turn.
     pub(crate) fn insert(&self, id: &str, usage: Value) {
-        let mut s = self.lock();
-        if s.by_id.insert(id.to_string(), usage).is_none() {
-            s.order.push_back(id.to_string());
-            while s.order.len() > MAX_ENTRIES {
-                if let Some(oldest) = s.order.pop_front() {
-                    s.by_id.remove(&oldest);
-                }
-            }
-        }
+        self.lock().insert(id, usage);
     }
 
     /// Record that `id`'s turn ended before any model call. Said outright: an
     /// ended turn without usage reads as an unknown spend (#2090).
+    ///
+    /// Usage already held stays: this turn dropped any earlier turn's when it
+    /// began, so it was recorded since, by a turn overlapping this one under
+    /// the same id, and that spend is real.
     pub(crate) fn insert_unspent(&self, id: &str) {
-        self.insert(
-            id,
-            serde_json::json!({ "input_tokens": 0, "output_tokens": 0 }),
-        );
+        let mut s = self.lock();
+        if !s.by_id.contains_key(id) {
+            s.insert(
+                id,
+                serde_json::json!({ "input_tokens": 0, "output_tokens": 0 }),
+            );
+        }
     }
 
     /// Drop what an earlier turn under `id` spent: a new turn has taken the id
