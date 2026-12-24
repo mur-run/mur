@@ -68,7 +68,9 @@ impl crate::protocol::a2a_server::MethodHandler for HitlRespondHandler {
         // another prompt: nobody said no to this call.
         // A trusted shim's deny is an MCP client's answer: pinned to `mcp`
         // whatever it claims, so it is never mistaken for the owner's.
-        if !allow && !(self.authority.authenticates(ctx.answer_proof) && was_shown == Some(true)) {
+        let owner_answered =
+            self.authority.authenticates(ctx.answer_proof) && was_shown == Some(true);
+        if !allow && !owner_answered {
             surface = Some(
                 if trusted_shim {
                     mur_common::hitl::surface::MCP_SURFACE
