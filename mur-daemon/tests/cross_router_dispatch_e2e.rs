@@ -89,45 +89,6 @@ fn find_profile_bin(test_exe: &Path, name: &str) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-#[cfg(test)]
-mod find_profile_bin_tests {
-    use super::*;
-
-    fn layout(test_rel: &str) -> (tempfile::TempDir, PathBuf, PathBuf) {
-        let root = tempfile::tempdir().unwrap();
-        let profile = root.path().join("target").join("debug");
-        let bin = profile.join(format!("{MUR_BIN_NAME}{}", std::env::consts::EXE_SUFFIX));
-        std::fs::create_dir_all(&profile).unwrap();
-        std::fs::write(&bin, b"").unwrap();
-        let exe = profile.join(test_rel);
-        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
-        std::fs::write(&exe, b"").unwrap();
-        (root, exe, bin)
-    }
-
-    #[test]
-    fn finds_mur_from_the_pre_1_100_deps_layout() {
-        let (_root, exe, bin) = layout("deps/cross_router_dispatch_e2e-0123456789abcdef");
-        assert_eq!(find_profile_bin(&exe, MUR_BIN_NAME), Some(bin));
-    }
-
-    #[test]
-    fn finds_mur_from_the_1_100_build_dir_layout() {
-        let (_root, exe, bin) =
-            layout("build/mur-daemon/0123456789abcdef/deps/cross_router_dispatch_e2e-0123");
-        assert_eq!(find_profile_bin(&exe, MUR_BIN_NAME), Some(bin));
-    }
-
-    #[test]
-    fn a_build_dir_named_like_the_binary_is_not_the_binary() {
-        let root = tempfile::tempdir().unwrap();
-        let exe = root.path().join("build/mur/0123456789abcdef/deps/t");
-        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
-        std::fs::write(&exe, b"").unwrap();
-        assert_eq!(find_profile_bin(&exe, MUR_BIN_NAME), None);
-    }
-}
-
 fn require_sandbox() -> bool {
     std::env::var_os(REQUIRE_SANDBOX_ENV).is_some_and(|v| v == "1")
 }
@@ -431,5 +392,44 @@ fn cross_router_e2e_subprocess_main() {
         Some("submit") => submit(&home, &work),
         Some("sweep") => sweep(&home),
         _ => fail("unknown case"),
+    }
+}
+
+#[cfg(test)]
+mod find_profile_bin_tests {
+    use super::*;
+
+    fn layout(test_rel: &str) -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().join("target").join("debug");
+        let bin = profile.join(format!("{MUR_BIN_NAME}{}", std::env::consts::EXE_SUFFIX));
+        std::fs::create_dir_all(&profile).unwrap();
+        std::fs::write(&bin, b"").unwrap();
+        let exe = profile.join(test_rel);
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, b"").unwrap();
+        (root, exe, bin)
+    }
+
+    #[test]
+    fn finds_mur_from_the_pre_1_100_deps_layout() {
+        let (_root, exe, bin) = layout("deps/cross_router_dispatch_e2e-0123456789abcdef");
+        assert_eq!(find_profile_bin(&exe, MUR_BIN_NAME), Some(bin));
+    }
+
+    #[test]
+    fn finds_mur_from_the_1_100_build_dir_layout() {
+        let (_root, exe, bin) =
+            layout("build/mur-daemon/0123456789abcdef/deps/cross_router_dispatch_e2e-0123");
+        assert_eq!(find_profile_bin(&exe, MUR_BIN_NAME), Some(bin));
+    }
+
+    #[test]
+    fn a_build_dir_named_like_the_binary_is_not_the_binary() {
+        let root = tempfile::tempdir().unwrap();
+        let exe = root.path().join("build/mur/0123456789abcdef/deps/t");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, b"").unwrap();
+        assert_eq!(find_profile_bin(&exe, MUR_BIN_NAME), None);
     }
 }
