@@ -55,6 +55,9 @@ pub fn pinned_args(known_hosts: &Path) -> Option<Vec<String>> {
 /// absolute path to `ssh` and exactly [`pinned_args`]. `None` for anything
 /// before, between or after them: for `-o` the first value wins, so finding
 /// the pins somewhere in the line would prove nothing.
+///
+/// Unix only, like `mur pty`, its one caller.
+#[cfg(unix)]
 pub fn verify(command: &str) -> Option<Vec<String>> {
     let argv = shell_words::split(command).ok()?;
     let (program, args) = argv.split_first()?;
@@ -85,6 +88,7 @@ fn ssh_quote(p: &Path) -> Option<String> {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     fn line(program: &str, args: &[String]) -> String {
         let words: Vec<&str> = std::iter::once(program)
             .chain(args.iter().map(String::as_str))
@@ -135,6 +139,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn our_own_line_is_accepted_whatever_the_paths() {
         for program in ["/usr/bin/ssh", "/opt/my tools/ssh"] {
@@ -143,6 +148,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn anything_but_exactly_our_line_is_refused() {
         let with = |f: &dyn Fn(&mut Vec<String>)| {
