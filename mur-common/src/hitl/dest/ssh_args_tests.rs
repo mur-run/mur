@@ -294,9 +294,48 @@ fn a_line_that_only_resembles_the_tag_does_not_end_the_body() {
 #[test]
 fn a_line_left_open_after_the_tag_asks() {
     assert_asks(&[
-        "ssh h sh <<'ls'; echo '\nls\nls\n'\ncat f\nls\n",
-        "ssh h sh <<'ls'; echo \"\nls\nls\n\"\ncat f\nls\n",
-        "ssh h sh <<'ls'; x=$(\nls\nls\nls)\ncat f\nls\n",
+        "ssh h sh <<'ls'; echo '\nuptime\nls\n'\ncat f\nls\n",
+        "ssh h sh <<'ls'; echo \"\nuptime\nls\n\"\ncat f\nls\n",
+        "ssh h sh <<'ls'; x=$(\nuptime\nls\nls)\ncat f\nls\n",
+        "ssh h sh <<'ls'; echo ${x:-\nuptime\nls\necho }\ncat f\nls\n",
+        "ssh h sh <<'ls'; echo $[\nuptime\nls\necho ]\ncat f\nls\n",
     ]);
     assert_reads_on_h(&["ssh h sh <<'E' | grep 'a b'\nls\nE\n"]);
+}
+
+#[test]
+fn an_unfinished_expansion_moves_the_body() {
+    use crate::hitl::dest::heredoc::strip_heredocs;
+    for cmd in [
+        "sh <<'E'; echo ${x:-\nls\nE\n}\n",
+        "echo ${x:-<<'E'}\nls\nE\n",
+        "sh <<'E'; echo $[\nls\nE\n1]\n",
+        "sh <<'E'; echo '\nls\nE\n'\n",
+        "sh <<'E'; echo \"\nls\nE\n\"\n",
+        "sh <<'E'; x=$(\nls\nE\n)\n",
+    ] {
+        assert!(strip_heredocs(cmd).is_none(), "cmd: {cmd:?}");
+    }
+    assert!(strip_heredocs("sh <<'E' | grep ${x}\nls\nE\n").is_some());
+}
+
+/// Bash separates words at a space, a tab or a newline only. Any other
+/// whitespace after a tag belongs to the tag, so the body ends further down,
+/// and an unquoted one expands `$(…)` on this machine, single quotes or not.
+#[test]
+fn whitespace_bash_keeps_in_a_word_asks() {
+    for ws in ['\r', '\u{b}', '\u{c}', '\u{85}', '\u{a0}', '\u{3000}'] {
+        assert_asks(&[
+            &format!("ssh h sh <<ls{ws}\nuptime\nls\necho '$(touch /tmp/x)'\nls{ws}\n"),
+            &format!("ssh h sh <<'ls'{ws}\nuptime\nls\necho hi\nls{ws}\n"),
+            &format!("ssh h ls{ws}f"),
+            &format!("cat{ws}f"),
+        ]);
+        // Inside quotes it is text to bash and to the parser alike.
+        assert_eq!(
+            scope(&format!("grep 'a{ws}b' f")).as_deref(),
+            Some("local:ro")
+        );
+    }
+    assert_reads_on_h(&["ssh\th  sh <<ls\t\nuptime\nls\n"]);
 }
