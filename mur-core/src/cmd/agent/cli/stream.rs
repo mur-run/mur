@@ -125,6 +125,9 @@ pub enum StreamMsg {
         timeout_ms: u64,
         reason: crate::a2a_dial::ParkReason,
     },
+    /// The turn waits for an earlier one in its conversation, or stopped
+    /// waiting.
+    Queued { task_id: String, queued: bool },
     /// An approval shown here was answered in another window; `None` = it
     /// stopped waiting and how is not known.
     HitlElsewhere {
@@ -171,7 +174,8 @@ impl StreamMsg {
             | StreamMsg::StepStarted { task_id, .. }
             | StreamMsg::StepCompleted { task_id, .. }
             | StreamMsg::StepTokens { task_id, .. }
-            | StreamMsg::ApprovalExtended { task_id, .. } => Some(task_id),
+            | StreamMsg::ApprovalExtended { task_id, .. }
+            | StreamMsg::Queued { task_id, .. } => Some(task_id),
             StreamMsg::Note(_)
             | StreamMsg::Denied(_)
             | StreamMsg::EgressDenied(_)
@@ -479,6 +483,9 @@ pub fn spawn_stream(
                             step_id,
                             tokens,
                         },
+                        crate::a2a_dial::StepEvent::Queued { task_id, queued } => {
+                            StreamMsg::Queued { task_id, queued }
+                        }
                         crate::a2a_dial::StepEvent::EgressDenied(ev) => StreamMsg::EgressDenied(ev),
                         crate::a2a_dial::StepEvent::ApprovalExtended {
                             task_id,

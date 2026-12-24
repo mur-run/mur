@@ -518,9 +518,20 @@ impl ConversationLocks {
         }
     }
 
+    #[cfg(test)]
     pub(crate) async fn acquire(
         &self,
         channel_id: &str,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit, Busy> {
+        self.acquire_or_wait(channel_id, async {}).await
+    }
+
+    /// The conversation's lock. `on_wait` runs only when the caller has to
+    /// queue for it, and has finished before this returns.
+    pub(crate) async fn acquire_or_wait(
+        &self,
+        channel_id: &str,
+        on_wait: impl Future<Output = ()>,
     ) -> Result<tokio::sync::OwnedSemaphorePermit, Busy> {
         let (sem, waiting) = {
             let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
@@ -544,7 +555,10 @@ impl ConversationLocks {
         let _guard = WaitGuard(waiting);
         // The semaphore is never closed; a closed one would be a bug, and
         // refusing the turn is the safe answer.
-        sem.acquire_owned().await.map_err(|_| Busy)
+        // Joined, not awaited first: the place in line is not lost to a later
+        // turn while `on_wait` runs.
+        let ((), permit) = tokio::join!(on_wait, sem.acquire_owned());
+        permit.map_err(|_| Busy)
     }
 
     /// How many turns wait on this conversation right now.

@@ -41,6 +41,8 @@ fn dispatch_stream(app: &mut App, msg: StreamMsg, tx: &mpsc::Sender<StreamMsg>) 
             | StreamMsg::StepCompleted { .. }
     ) {
         app.turn_produced_output = true;
+        // It runs, so it no longer waits, even if that notice was lost.
+        app.turn_queued = false;
     }
     match msg {
         StreamMsg::Delta { text, thinking, .. } => app.append_delta(&text, thinking),
@@ -354,6 +356,7 @@ fn dispatch_stream(app: &mut App, msg: StreamMsg, tx: &mpsc::Sender<StreamMsg>) 
             reason,
             ..
         } => super::hitl::extend_hitl(app, &hitl_ids, timeout_ms, reason),
+        StreamMsg::Queued { queued, .. } => app.turn_queued = queued,
         StreamMsg::HitlElsewhere { hitl_id, allow } => {
             super::hitl_elsewhere::close(app, &hitl_id, allow)
         }
