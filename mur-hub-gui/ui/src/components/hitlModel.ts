@@ -18,8 +18,9 @@ export function expandBatch(p: HitlBatchPayload): HitlRequest[] {
       tool_input: c.tool_input,
       action_hash: c.action_hash,
       shown_hash: c.shown_hash,
-      // A call's own prompt is the one its hash covers.
-      prompt: c.prompt ?? p.prompt,
+      // Only the call's own prompt: `shown_hash` does not cover the batch's,
+      // so showing that one would let a relay put any text on the card.
+      prompt: c.prompt ?? "",
       session_grant: c.session_grant,
     }));
   }

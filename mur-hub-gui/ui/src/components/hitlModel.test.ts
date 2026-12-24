@@ -23,7 +23,7 @@ describe("expandBatch", () => {
     ]);
     expect(reqs[1].action_hash).toBe("y".repeat(64));
   });
-  it("each call keeps its own shown_hash and shows the prompt that hash covers", () => {
+  it("each call keeps its own shown_hash and never shows a prompt that hash does not cover", () => {
     const reqs = expandBatch({
       ...base,
       prompt: "first",
@@ -36,7 +36,7 @@ describe("expandBatch", () => {
     expect(reqs.map((r) => [r.shown_hash, r.prompt])).toEqual([
       ["a", "first"],
       ["b", "second"],
-      ["c", "first"],
+      ["c", ""],
     ]);
   });
 });

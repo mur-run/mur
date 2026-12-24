@@ -175,7 +175,7 @@ export function HitlCard({ request, perms, isRunning }: Props) {
         <span className="hitl-card__timer">{countdown}</span>
       </div>
       <div className="hitl-card__tool">{toolLabel(request.tool_name)}</div>
-      <div className="hitl-card__prompt">{request.prompt}</div>
+      {request.prompt && <div className="hitl-card__prompt">{request.prompt}</div>}
       {hasArgs && (
         <pre className="hitl-args">{JSON.stringify(request.tool_input, null, 2)}</pre>
       )}
