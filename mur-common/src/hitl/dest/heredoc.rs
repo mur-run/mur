@@ -24,9 +24,10 @@ pub(super) struct Heredoc {
 /// later pass. Returns `None` if a heredoc is opened and never terminated —
 /// an unterminated body is content this parser never sees.
 ///
-/// Also `None` if bash would expand a body (unquoted tag with a `$` or a
-/// backtick). That runs on this machine whatever the heredoc is attached to,
-/// even a bare assignment, so it is refused here and not where it is used.
+/// Also `None` if bash would expand a body (unquoted tag with a `$`, a
+/// backtick or a backslash). That runs on this machine whatever the heredoc
+/// is attached to, even a bare assignment, so it is refused here and not
+/// where it is used.
 pub(super) fn strip_heredocs(cmd: &str) -> Option<(String, Vec<Heredoc>)> {
     if has_marker(cmd) {
         return None;
@@ -50,7 +51,7 @@ pub(super) fn strip_heredocs(cmd: &str) -> Option<(String, Vec<Heredoc>)> {
         let nl = body_start.find('\n')?;
         let (head_tail, body_and_rest) = body_start.split_at(nl + 1);
         let (body, remainder) = split_at_tag(body_and_rest, &tag)?;
-        if !tag_quoted && body.contains(['$', '`']) {
+        if !tag_quoted && body.contains(['$', '`', '\\']) {
             return None;
         }
         line.push_str(&heredoc_marker(docs.len()));
@@ -92,7 +93,20 @@ fn find_heredoc_op(s: &str) -> Option<usize> {
 
 /// Read the heredoc tag at the start of `s`. Returns the tag, whether it was
 /// quoted, and how many bytes it occupied.
+///
+/// `None` unless the tag is plain text. Bash strips quotes and backslashes
+/// from it and ends it at `<` or `>`; reading `<<l's'` as anything but `ls`
+/// would misplace the end of the body, and what follows runs on this machine.
 fn read_heredoc_tag(s: &str) -> Option<(String, bool, usize)> {
+    let (tag, quoted, len) = split_heredoc_tag(s)?;
+    let plain = |c: char| c.is_ascii_alphanumeric() || TAG_PUNCTUATION.contains(&c);
+    tag.chars().all(plain).then_some((tag, quoted, len))
+}
+
+/// Allowed in a tag besides letters and digits.
+const TAG_PUNCTUATION: &[char] = &['_', '-', '.'];
+
+fn split_heredoc_tag(s: &str) -> Option<(String, bool, usize)> {
     let b = s.as_bytes();
     let first = *b.first()?;
     if first == b'\'' || first == b'"' {

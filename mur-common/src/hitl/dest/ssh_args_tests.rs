@@ -250,3 +250,24 @@ fn a_body_bash_expands_asks_wherever_it_is_attached() {
     // Quoted, the body reaches the far end as written.
     assert_reads_on_h(&["ssh h sh <<'E'\nfor f in a b; do cat \"$f\"; done\nE\n"]);
 }
+
+/// Bash removes quotes from the tag and ends it at an operator, so its body
+/// can end sooner than the written text suggests; the lines after that run on
+/// this machine.
+#[test]
+fn a_tag_bash_reads_differently_asks() {
+    assert_asks(&[
+        "ssh h sh <<l's'\nls\ncat f\nl's'\n",
+        "ssh h sh <<l\"s\"\nls\ncat f\nl\"s\"\n",
+        "ssh h sh <<\\ls\nls\ncat f\n\\ls\n",
+        "ssh h sh <<ls>/dev/null\nls\ncat f\nls>/dev/null\n",
+        "ssh h sh <<ls<f\nls\ncat f\nls<f\n",
+        "ssh h sh <<\"l\\s\"\nls\ncat f\nl\\s\n",
+        "ssh h sh <<'l''s'\nls\ncat f\nl\n",
+    ]);
+    assert_reads_on_h(&[
+        "ssh h sh <<END_OF-1.x\nls\nEND_OF-1.x\n",
+        "ssh h sh <<\"E\"\nls\nE\n",
+        "ssh h sh <<-'E'\n\tls\n\tE\n",
+    ]);
+}
