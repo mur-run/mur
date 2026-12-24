@@ -6,8 +6,9 @@
 //!
 // ponytail: reuse stdio client's existing JSON→type code — don't write second parser.
 
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
@@ -17,6 +18,16 @@ use crate::sandbox::reqwest_guard::{GuardedHttpClient, HostGuard};
 
 const PROTOCOL_VERSION: &str = "2025-06-18";
 
+/// How long a token endpoint has to answer a refresh. The refresh outlives a
+/// cancelled caller, so nothing else would ever give up on it. It bounds only
+/// that request (keychain writes have [`SAVE_WAIT`]), and a server that rotated
+/// the token but never answered has still cost us the replacement.
+const REFRESH_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long a refresh waits for the keychain. A write can sit behind an
+/// authorization prompt nobody answers; it then finishes, or not, on its own.
+const SAVE_WAIT: Duration = Duration::from_secs(10);
+
 /// Material needed to refresh an expired OAuth access token (RFC 6749 §6).
 ///
 /// Carried by `HttpMcpClient` so that a 401 response can trigger one refresh
@@ -24,12 +35,134 @@ const PROTOCOL_VERSION: &str = "2025-06-18";
 pub struct RefreshCtx {
     pub token_endpoint: String,
     pub client_id: String,
-    /// The resolved refresh token value (not a `SecretRef` — already resolved
-    /// at connect time so no async I/O is needed in the hot request path).
-    pub refresh_token: String,
+    /// The resolved refresh token value (not a `SecretRef`: it is resolved at
+    /// connect time). A refresh may return a replacement, and a server that
+    /// rotates refuses the old one from then on (RFC 6749 §6), so this stays
+    /// locked for a whole refresh: only one is ever in flight.
+    pub refresh_token: tokio::sync::Mutex<String>,
+    /// Where `refresh_token` came from; a replacement is persisted here.
+    pub refresh_token_ref: mur_common::secret::SecretRef,
     /// The `SecretRef` for the access token; used to persist the refreshed
     /// token back to the keychain so subsequent process restarts pick it up.
     pub access_token_ref: mur_common::secret::SecretRef,
+    /// State of the write-back to the keychain.
+    pub saves: Saves,
+}
+
+/// What a [`RefreshCtx`] still has to write back. One write runs at a time and
+/// takes the newest values, so a slow one cannot undo a later one.
+#[derive(Default)]
+pub struct Saves {
+    /// The `(refresh, access)` tokens not yet handed to the keychain.
+    pending: Mutex<(Option<String>, Option<String>)>,
+    writing: tokio::sync::Mutex<()>,
+    /// Set once the "replacement cannot be saved" warning has been logged.
+    unsaved_warned: AtomicBool,
+}
+
+impl RefreshCtx {
+    /// Adopt the tokens a refresh returned: use a replacement refresh token
+    /// from now on, and persist what changed so a restart reads live tokens.
+    async fn adopt(self: &Arc<Self>, current: &mut String, tokens: &crate::oauth::Tokens) {
+        // A response without a refresh token means the current one stays valid.
+        if let Some(new) = tokens.refresh_token.as_ref().filter(|t| !t.is_empty()) {
+            // Only the keychain can be written back to.
+            if new != current
+                && !matches!(
+                    self.refresh_token_ref,
+                    mur_common::secret::SecretRef::Keychain { .. }
+                )
+                && !self.saves.unsaved_warned.swap(true, Ordering::Relaxed)
+            {
+                tracing::warn!(
+                    "MCP server replaced the refresh token, but only a keychain: source can be updated; after a reconnect you may need a new login"
+                );
+            }
+            current.clone_from(new);
+            self.saves.pending.lock().unwrap().0 = Some(new.clone());
+        }
+        self.saves.pending.lock().unwrap().1 = Some(tokens.access_token.clone());
+        self.save().await;
+    }
+
+    /// Write what is pending, waiting at most [`SAVE_WAIT`] for it.
+    async fn save(self: &Arc<Self>) {
+        // Held already: an earlier write outlived its wait, so do not wait too.
+        let stuck = self.saves.writing.try_lock().is_err();
+        let ctx = self.clone();
+        // Its own task: giving up on the wait must not let a second write start.
+        let write = tokio::spawn(async move {
+            let _one_at_a_time = ctx.saves.writing.lock().await;
+            let (refresh, access) = std::mem::take(&mut *ctx.saves.pending.lock().unwrap());
+            // Refresh first: it is the one a reconnect cannot do without.
+            if let Some(t) = refresh {
+                persist(&ctx.refresh_token_ref, &t, "refresh").await;
+            }
+            if let Some(t) = access {
+                persist(&ctx.access_token_ref, &t, "access").await;
+            }
+        });
+        if !stuck && tokio::time::timeout(SAVE_WAIT, write).await.is_err() {
+            tracing::warn!(
+                "the keychain has not saved the refreshed MCP tokens after {}s; if it never does, a reconnect may need a new login",
+                SAVE_WAIT.as_secs()
+            );
+        }
+    }
+}
+
+/// Best-effort write back to the keychain (it may be locked or sandboxed off):
+/// this connection already holds the token, so a failure only shows on the
+/// next one (a restart or a config reload). Say so now. Never logs the value.
+async fn persist(to: &mur_common::secret::SecretRef, value: &str, which: &str) {
+    if let mur_common::secret::SecretRef::Keychain { service, account } = to
+        && let Err(e) = mur_common::secret::keychain_set(service, account, value).await
+    {
+        tracing::warn!(
+            "refreshed MCP {which} token was not saved, so a reconnect may need a new login: {e}"
+        );
+    }
+}
+
+/// Replace the access token after `rejected` drew a 401; `false` if it could
+/// not be. Must run in its own task: once the server has rotated the refresh
+/// token, dropping this before [`RefreshCtx::adopt`] loses the replacement.
+async fn renew_bearer(
+    http: GuardedHttpClient,
+    ctx: Arc<RefreshCtx>,
+    bearer: Arc<Mutex<Option<String>>>,
+    rejected: Option<String>,
+) -> bool {
+    let mut refresh_token = ctx.refresh_token.lock().await;
+    // Another call refreshed while this one waited.
+    if *bearer.lock().unwrap() != rejected {
+        return true;
+    }
+    let answer = tokio::time::timeout(
+        REFRESH_TIMEOUT,
+        crate::oauth::refresh(&http, &ctx.token_endpoint, &ctx.client_id, &refresh_token),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        Err(anyhow::anyhow!(
+            "no answer from the token endpoint within {}s",
+            REFRESH_TIMEOUT.as_secs()
+        ))
+    });
+    match answer {
+        Ok(tokens) => {
+            *bearer.lock().unwrap() = Some(tokens.access_token.clone());
+            ctx.adopt(&mut refresh_token, &tokens).await;
+            true
+        }
+        Err(e) => {
+            // The caller only learns "unauthorized", so say why here.
+            // Outermost message only: a parse error further down could quote
+            // the response.
+            tracing::warn!("MCP token refresh failed: {e}");
+            false
+        }
+    }
 }
 
 pub struct HttpMcpClient {
@@ -39,11 +172,11 @@ pub struct HttpMcpClient {
     http: GuardedHttpClient,
     url: String,
     /// Mutable under `&self` so the refresh-on-401 path can swap in a new token.
-    bearer: Mutex<Option<String>>,
+    bearer: Arc<Mutex<Option<String>>>,
     session_id: Mutex<Option<String>>,
     next_id: AtomicI64,
     /// Refresh context; `None` when no OAuth refresh token is available.
-    refresh: Option<RefreshCtx>,
+    refresh: Option<Arc<RefreshCtx>>,
 }
 
 /// The hosts one remote entry may reach: its `url` host, plus its OAuth
@@ -92,10 +225,10 @@ impl HttpMcpClient {
         Ok(Self {
             http,
             url: url.to_string(),
-            bearer: Mutex::new(bearer),
+            bearer: Arc::new(Mutex::new(bearer)),
             session_id: Mutex::new(None),
             next_id: AtomicI64::new(1),
-            refresh,
+            refresh: refresh.map(Arc::new),
         })
     }
 
@@ -111,7 +244,8 @@ impl HttpMcpClient {
                 .header("Accept", "application/json, text/event-stream")
                 .header("MCP-Protocol-Version", PROTOCOL_VERSION)
                 .json(&jsonrpc_request(id, method, params.clone()));
-            if let Some(tok) = self.bearer.lock().unwrap().clone() {
+            let sent = self.bearer.lock().unwrap().clone();
+            if let Some(tok) = &sent {
                 req = req.bearer_auth(tok);
             }
             if let Some(sid) = self.session_id.lock().unwrap().clone() {
@@ -125,41 +259,18 @@ impl HttpMcpClient {
                 // Attempt one refresh if we have refresh material and haven't
                 // already retried. Avoids an infinite refresh loop.
                 if !retried && let Some(ctx) = &self.refresh {
-                    match crate::oauth::refresh(
-                        &self.http,
-                        &ctx.token_endpoint,
-                        &ctx.client_id,
-                        &ctx.refresh_token,
-                    )
+                    // Spawned so that a tool-call timeout cannot cancel it.
+                    let renewed = tokio::spawn(renew_bearer(
+                        self.http.clone(),
+                        ctx.clone(),
+                        self.bearer.clone(),
+                        sent,
+                    ))
                     .await
-                    {
-                        Ok(tokens) => {
-                            // Swap in the new access token.
-                            *self.bearer.lock().unwrap() = Some(tokens.access_token.clone());
-                            // Best-effort: persist back to the keychain so
-                            // subsequent restarts don't immediately expire.
-                            // Never log the token value.
-                            if let mur_common::secret::SecretRef::Keychain { service, account } =
-                                &ctx.access_token_ref
-                            {
-                                // Ignore write errors (locked, sandbox, etc.)
-                                let _ = mur_common::secret::keychain_set(
-                                    service,
-                                    account,
-                                    &tokens.access_token,
-                                )
-                                .await;
-                            }
-                            retried = true;
-                            continue; // retry the loop with the new token
-                        }
-                        Err(e) => {
-                            // The caller only learns "unauthorized", so say why
-                            // here. Outermost message only: a parse error
-                            // further down could quote the response.
-                            tracing::warn!("MCP token refresh failed: {e}");
-                            return Err(McpError::Unauthorized);
-                        }
+                    .map_err(|e| McpError::Transport(e.to_string()))?;
+                    if renewed {
+                        retried = true;
+                        continue; // retry the loop with the new token
                     }
                 }
                 return Err(McpError::Unauthorized);
@@ -237,7 +348,8 @@ impl HttpMcpClient {
             let mut req = req
                 .header("Mcp-Session-Id", sid)
                 .header("MCP-Protocol-Version", PROTOCOL_VERSION);
-            if let Some(tok) = self.bearer.into_inner().unwrap() {
+            let bearer = self.bearer.lock().unwrap().clone();
+            if let Some(tok) = bearer {
                 req = req.bearer_auth(tok);
             }
             let _ = req.send().await;
