@@ -70,6 +70,7 @@ pub mod parameterize;
 pub mod paths;
 pub mod permissions;
 pub mod pinned_dir;
+pub mod pinned_ssh;
 pub mod pipeline;
 pub mod presence;
 pub mod profile_write;
