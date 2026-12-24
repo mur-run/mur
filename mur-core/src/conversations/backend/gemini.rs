@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use async_trait::async_trait;
+use reqwest::header::HeaderValue;
 use serde::{Deserialize, Serialize};
 
 use super::{BackendError, ChatBackend, ChatRequest, ChatResponse, ChatStream, Usage};
@@ -27,9 +28,16 @@ impl GeminiBackend {
             .expect("reqwest client build");
         Self {
             endpoint: endpoint.trim_end_matches('/').into(),
-            api_key: api_key.into(),
+            api_key: api_key.trim().into(),
             http,
         }
+    }
+
+    fn key_header(&self) -> Result<HeaderValue, BackendError> {
+        let mut key = HeaderValue::from_str(&self.api_key)
+            .map_err(|_| BackendError::MalformedApiKey { provider: "gemini" })?;
+        key.set_sensitive(true);
+        Ok(key)
     }
 }
 
@@ -108,7 +116,7 @@ impl ChatBackend for GeminiBackend {
             .http
             .post(&url)
             // Not `?key=`: reqwest prints the URL in its errors.
-            .header("x-goog-api-key", &self.api_key)
+            .header("x-goog-api-key", self.key_header()?)
             .header("content-type", "application/json")
             .json(&body)
             .send()
@@ -318,26 +326,64 @@ mod tests {
 
     /// reqwest names the URL in its errors, and the retry layer logs them.
     #[tokio::test]
-    async fn a_connection_failure_does_not_show_the_key() {
-        // Bound, then dropped: nothing listens on this port any more.
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let endpoint = format!("http://127.0.0.1:{port}");
-        let b = GeminiBackend::new(&endpoint, "synthetic-key", Duration::from_secs(5));
+    async fn a_network_failure_does_not_show_the_key() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(30)))
+            .mount(&server)
+            .await;
+        let b = GeminiBackend::new(&server.uri(), "synthetic-key", Duration::from_millis(200));
         let err = b.generate(req("gemini-test", "hi")).await.unwrap_err();
         assert!(
             matches!(
                 err.downcast_ref::<BackendError>(),
-                Some(BackendError::Network { .. })
+                Some(BackendError::Network { source, .. }) if source.is_timeout()
             ),
             "got: {err:?}"
         );
+        // Debug also covers the source's own fields.
         for shown in [format!("{err:#}"), format!("{err:?}")] {
             assert!(!shown.contains("synthetic-key"), "key leaked: {shown}");
         }
+    }
+
+    /// Env vars and the Keychain can hand over a key with a trailing newline,
+    /// which a header value cannot carry.
+    #[tokio::test]
+    async fn whitespace_around_the_key_is_dropped() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(header("x-goog-api-key", "synthetic-key"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                r#"{"candidates":[{"content":{"parts":[{"text":"ok"}]}}],"usageMetadata":{}}"#,
+            ))
+            .mount(&server)
+            .await;
+        let b = GeminiBackend::new(&server.uri(), " synthetic-key\r\n", Duration::from_secs(5));
+        let r = b.generate(req("gemini-test", "hi")).await.unwrap();
+        assert_eq!(r.text, "ok");
+    }
+
+    #[tokio::test]
+    async fn a_key_no_header_can_carry_is_reported_as_a_bad_key() {
+        let server = MockServer::start().await;
+        let b = GeminiBackend::new(&server.uri(), "synthetic\nkey", Duration::from_secs(5));
+        let err = b.generate(req("gemini-test", "hi")).await.unwrap_err();
+        assert!(
+            matches!(
+                err.downcast_ref::<BackendError>(),
+                Some(BackendError::MalformedApiKey { provider: "gemini" })
+            ),
+            "got: {err:?}"
+        );
+        assert!(!format!("{err:?}").contains("synthetic"), "got: {err:?}");
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_key_header_is_marked_sensitive() {
+        let b = GeminiBackend::new("http://unused", "synthetic-key", Duration::from_secs(5));
+        assert!(b.key_header().unwrap().is_sensitive());
     }
 
     /// A followed redirect would hand over the key header, along with the
