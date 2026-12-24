@@ -69,7 +69,8 @@ pub async fn discover(http: &reqwest::Client, server_url: &str) -> anyhow::Resul
         .send()
         .await
         .context("AS metadata request failed")?;
-    let body = ensure_success(resp, "AS metadata endpoint returned an error status")?
+    let body = ensure_success(resp, "AS metadata endpoint returned an error status")
+        .await?
         .text()
         .await
         .context("AS metadata response unreadable")?;
@@ -108,7 +109,8 @@ pub async fn register_client(
         .send()
         .await
         .context("dynamic registration request failed")?;
-    let reg: Reg = ensure_success(resp, "registration endpoint returned an error status")?
+    let reg: Reg = ensure_success(resp, "registration endpoint returned an error status")
+        .await?
         .json()
         .await
         .context("dynamic registration response missing client_id")?;
@@ -134,16 +136,78 @@ pub struct Tokens {
 ///
 /// The status goes in the outermost message, which is all some callers log;
 /// reqwest's own message, one level down, also has the full URL.
-fn ensure_success(
+async fn ensure_success(
     resp: reqwest::Response,
     context: &'static str,
 ) -> anyhow::Result<reqwest::Response> {
     if let Some(refused) = crate::sandbox::reqwest_guard::refused_redirect(&resp) {
         anyhow::bail!("{context}: {refused}");
     }
+    let Err(err) = resp.error_for_status_ref() else {
+        return Ok(resp);
+    };
     let status = resp.status();
-    resp.error_for_status()
-        .with_context(|| format!("{context}: HTTP {status}"))
+    let code = tokio::time::timeout(ERROR_BODY_TIMEOUT, oauth_error_code(resp))
+        .await
+        .ok()
+        .flatten()
+        .map(|code| format!(" ({code})"))
+        .unwrap_or_default();
+    Err(anyhow::Error::from(err).context(format!("{context}: HTTP {status}{code}")))
+}
+
+/// An OAuth error body is a few short fields; anything larger is not one.
+const ERROR_BODY_MAX_BYTES: usize = 16 * 1024;
+
+/// How long to wait for the error body once the status is already known.
+const ERROR_BODY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The `error` codes the OAuth specs define.
+const OAUTH_ERROR_CODES: &[&str] = &[
+    // RFC 6749 §5.2 (token endpoint)
+    "invalid_request",
+    "invalid_client",
+    "invalid_grant",
+    "unauthorized_client",
+    "unsupported_grant_type",
+    "invalid_scope",
+    // RFC 6749 §4.1.2.1 (authorization endpoint, but servers reuse them)
+    "access_denied",
+    "unsupported_response_type",
+    "server_error",
+    "temporarily_unavailable",
+    // RFC 8707 §2 (`resource` parameter)
+    "invalid_target",
+    // RFC 7591 §3.2.2 (dynamic client registration)
+    "invalid_redirect_uri",
+    "invalid_client_metadata",
+    "invalid_software_statement",
+    "unapproved_software_statement",
+];
+
+/// The `error` code in an OAuth error response, or `None` if there is none to
+/// read. Only a code from the specs is quoted: the rest of the body is the
+/// server's free text, which must not reach a log.
+async fn oauth_error_code(mut resp: reqwest::Response) -> Option<&'static str> {
+    #[derive(Deserialize)]
+    struct ErrorBody {
+        error: String,
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await.ok()? {
+        if body.len() + chunk.len() > ERROR_BODY_MAX_BYTES {
+            return None;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let ErrorBody { error } = serde_json::from_slice(&body).ok()?;
+    Some(
+        OAUTH_ERROR_CODES
+            .iter()
+            .copied()
+            .find(|code| *code == error)
+            .unwrap_or("unrecognized error code"),
+    )
 }
 
 /// Parse a token-endpoint JSON response (pure, no I/O).
@@ -411,7 +475,8 @@ async fn exchange_code(
         .send()
         .await
         .context("token exchange request failed")?;
-    let body = ensure_success(resp, "token endpoint returned an error status")?
+    let body = ensure_success(resp, "token endpoint returned an error status")
+        .await?
         .text()
         .await
         .context("token exchange response unreadable")?;
@@ -447,7 +512,8 @@ pub async fn refresh(
             let cause = anyhow::Error::from(e.without_url());
             anyhow::anyhow!("token refresh request failed: {cause:#}")
         })?;
-    let body = ensure_success(resp, "token endpoint returned an error status on refresh")?
+    let body = ensure_success(resp, "token endpoint returned an error status on refresh")
+        .await?
         .text()
         .await
         .context("token refresh response unreadable")?;
@@ -517,6 +583,73 @@ mod tests {
             assert!(msg.contains(&status.to_string()), "{status}: {msg}");
             assert!(!msg.contains("secret"), "{status}: {msg}");
         }
+    }
+
+    async fn refresh_failure_for_body(body: &str) -> String {
+        let srv = httpmock::MockServer::start_async().await;
+        srv.mock_async(|_, then| {
+            then.status(400).body(body);
+        })
+        .await;
+        refresh_failure(&srv.url("/token")).await
+    }
+
+    #[tokio::test]
+    async fn a_failed_refresh_names_the_oauth_error_code_only() {
+        let _serial = crate::llm::MOCK_SERVER_LOCK.lock().await;
+        for code in ["invalid_grant", "invalid_client"] {
+            let body = format!(r#"{{"error":"{code}","error_description":"body-secret"}}"#);
+            let msg = refresh_failure_for_body(&body).await;
+            assert!(
+                msg.ends_with(&format!("HTTP 400 Bad Request ({code})")),
+                "{msg}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_undefined_oauth_error_code_is_not_quoted() {
+        let _serial = crate::llm::MOCK_SERVER_LOCK.lock().await;
+        let msg = refresh_failure_for_body(r#"{"error":"body-secret"}"#).await;
+        assert!(msg.ends_with("(unrecognized error code)"), "{msg}");
+        assert!(!msg.contains("secret"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn an_error_body_without_a_readable_code_leaves_the_status_alone() {
+        let _serial = crate::llm::MOCK_SERVER_LOCK.lock().await;
+        let too_big = format!(
+            r#"{{"error":"invalid_grant","pad":"{}"}}"#,
+            "x".repeat(64 * 1024)
+        );
+        for body in ["", "<html>", "[]", r#"{"error":7}"#, r#"{"a":1}"#, &too_big] {
+            let msg = refresh_failure_for_body(body).await;
+            assert!(msg.ends_with("HTTP 400 Bad Request"), "{msg}");
+        }
+    }
+
+    /// Headers arrive, the promised body never does.
+    #[tokio::test]
+    async fn a_stalled_error_body_does_not_hold_up_the_status() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = sock.read(&mut [0u8; 4096]).await;
+            sock.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 50\r\n\r\n{")
+                .await
+                .unwrap();
+            std::future::pending::<()>().await;
+        });
+        let msg = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            refresh_failure(&format!("http://{addr}/token")),
+        )
+        .await
+        .expect("the error body must not be waited for indefinitely");
+        assert!(msg.ends_with("HTTP 400 Bad Request"), "{msg}");
+        server.abort();
     }
 
     #[tokio::test]
