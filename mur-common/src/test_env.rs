@@ -161,115 +161,6 @@ impl Drop for EnvGuard {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    const K: &str = "MUR_TEST_ENV_GUARD";
-
-    #[test]
-    fn a_variable_absent_before_is_absent_after() {
-        {
-            let _g = EnvGuard::set([(K, "x")]);
-            assert_eq!(std::env::var(K).as_deref(), Ok("x"));
-        }
-        assert!(
-            std::env::var_os(K).is_none(),
-            "absent must restore to absent"
-        );
-    }
-
-    #[test]
-    fn setting_twice_restores_to_the_original_not_the_middle() {
-        let k = "MUR_TEST_ENV_GUARD_TWICE";
-        {
-            let mut g = EnvGuard::set([(k, "first")]);
-            g.set_var(k, "second");
-            assert_eq!(std::env::var(k).as_deref(), Ok("second"));
-        }
-        assert!(std::env::var_os(k).is_none());
-    }
-
-    #[test]
-    fn a_panic_still_restores() {
-        // The defect this type exists for. The pattern it replaces restored
-        // AFTER the assertions, so a failing one skipped the restore and left
-        // the variable pointing at a TempDir that was about to be deleted.
-        let k = "MUR_TEST_ENV_GUARD_PANIC";
-        // `r.is_err()` alone is not enough: if the guard itself panicked on
-        // acquisition the variable was never set, and the assertion below
-        // would pass without Drop doing anything. This flag says we reached
-        // the panic with the variable actually set — the first draft of this
-        // test passed under exactly the break it exists to catch.
-        static REACHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        let r = std::panic::catch_unwind(|| {
-            let _g = EnvGuard::set([(k, "leaked?")]);
-            assert_eq!(std::env::var(k).as_deref(), Ok("leaked?"));
-            REACHED.store(true, std::sync::atomic::Ordering::SeqCst);
-            panic!("a failing assertion");
-        });
-        assert!(r.is_err(), "the panic must actually have happened");
-        assert!(
-            REACHED.load(std::sync::atomic::Ordering::SeqCst),
-            "the variable must have been set before the panic, or this proves nothing"
-        );
-        assert!(
-            std::env::var_os(k).is_none(),
-            "Drop runs on unwind; a save/restore pair does not"
-        );
-    }
-
-    #[test]
-    fn a_nested_guard_does_not_deadlock_and_unwinds_inside_out() {
-        // A test holding a guard and calling a helper that takes its own is
-        // the natural shape (`with_test_home`). Against a plain `Mutex` the
-        // inner acquisition hangs the thread — four `mcp_add` tests did
-        // exactly that until CI's timeout killed them, which reads as a
-        // mysteriously slow test rather than a lock bug.
-        let k = "MUR_TEST_ENV_GUARD_NEST";
-        let mut outer = EnvGuard::set([(k, "outer")]);
-        {
-            // Reaching this line at all is most of the assertion.
-            let mut inner = EnvGuard::set([(k, "inner")]);
-            assert_eq!(std::env::var(k).as_deref(), Ok("inner"));
-            inner.set_var(k, "inner-again");
-        }
-        // The inner guard restored what IT found, so the outer value is back
-        // and the outer guard is still in charge.
-        assert_eq!(std::env::var(k).as_deref(), Ok("outer"));
-        outer.set_var(k, "outer-again");
-        drop(outer);
-        assert!(std::env::var_os(k).is_none());
-    }
-
-    #[test]
-    fn a_poisoned_lock_does_not_cascade() {
-        // `.lock().unwrap()` on a Mutex poisoned by any earlier panicking test
-        // fails every test after it, naming the lock instead of the bug.
-        let k = "MUR_TEST_ENV_GUARD_POISON";
-        let _ = std::panic::catch_unwind(|| {
-            let _g = EnvGuard::hold();
-            panic!("poison the lock");
-        });
-        let _g = EnvGuard::set([(k, "still works")]);
-        assert_eq!(std::env::var(k).as_deref(), Ok("still works"));
-    }
-
-    #[test]
-    fn unset_restores_a_value_that_was_there() {
-        let k = "MUR_TEST_ENV_GUARD_UNSET";
-        // SAFETY: single-threaded setup for this test's own fixture, and the
-        // guard below takes the lock before anything else touches it.
-        unsafe { std::env::set_var(k, "original") };
-        {
-            let _g = EnvGuard::unset([k]);
-            assert!(std::env::var_os(k).is_none());
-        }
-        assert_eq!(std::env::var(k).as_deref(), Ok("original"));
-        unsafe { std::env::remove_var(k) };
-    }
-}
-
 /// Every environment mutation in the converted crates goes through [`EnvGuard`].
 ///
 /// A ratchet. Every crate in `GUARDED` is converted and cannot regress; a
@@ -396,4 +287,113 @@ fn converted_crates_never_mutate_the_environment_directly() {
         "use mur_common::test_env::EnvGuard — it serializes the mutation and \
          restores it on unwind, which a set/restore pair does not: {offenders:?}"
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const K: &str = "MUR_TEST_ENV_GUARD";
+
+    #[test]
+    fn a_variable_absent_before_is_absent_after() {
+        {
+            let _g = EnvGuard::set([(K, "x")]);
+            assert_eq!(std::env::var(K).as_deref(), Ok("x"));
+        }
+        assert!(
+            std::env::var_os(K).is_none(),
+            "absent must restore to absent"
+        );
+    }
+
+    #[test]
+    fn setting_twice_restores_to_the_original_not_the_middle() {
+        let k = "MUR_TEST_ENV_GUARD_TWICE";
+        {
+            let mut g = EnvGuard::set([(k, "first")]);
+            g.set_var(k, "second");
+            assert_eq!(std::env::var(k).as_deref(), Ok("second"));
+        }
+        assert!(std::env::var_os(k).is_none());
+    }
+
+    #[test]
+    fn a_panic_still_restores() {
+        // The defect this type exists for. The pattern it replaces restored
+        // AFTER the assertions, so a failing one skipped the restore and left
+        // the variable pointing at a TempDir that was about to be deleted.
+        let k = "MUR_TEST_ENV_GUARD_PANIC";
+        // `r.is_err()` alone is not enough: if the guard itself panicked on
+        // acquisition the variable was never set, and the assertion below
+        // would pass without Drop doing anything. This flag says we reached
+        // the panic with the variable actually set — the first draft of this
+        // test passed under exactly the break it exists to catch.
+        static REACHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let r = std::panic::catch_unwind(|| {
+            let _g = EnvGuard::set([(k, "leaked?")]);
+            assert_eq!(std::env::var(k).as_deref(), Ok("leaked?"));
+            REACHED.store(true, std::sync::atomic::Ordering::SeqCst);
+            panic!("a failing assertion");
+        });
+        assert!(r.is_err(), "the panic must actually have happened");
+        assert!(
+            REACHED.load(std::sync::atomic::Ordering::SeqCst),
+            "the variable must have been set before the panic, or this proves nothing"
+        );
+        assert!(
+            std::env::var_os(k).is_none(),
+            "Drop runs on unwind; a save/restore pair does not"
+        );
+    }
+
+    #[test]
+    fn a_nested_guard_does_not_deadlock_and_unwinds_inside_out() {
+        // A test holding a guard and calling a helper that takes its own is
+        // the natural shape (`with_test_home`). Against a plain `Mutex` the
+        // inner acquisition hangs the thread — four `mcp_add` tests did
+        // exactly that until CI's timeout killed them, which reads as a
+        // mysteriously slow test rather than a lock bug.
+        let k = "MUR_TEST_ENV_GUARD_NEST";
+        let mut outer = EnvGuard::set([(k, "outer")]);
+        {
+            // Reaching this line at all is most of the assertion.
+            let mut inner = EnvGuard::set([(k, "inner")]);
+            assert_eq!(std::env::var(k).as_deref(), Ok("inner"));
+            inner.set_var(k, "inner-again");
+        }
+        // The inner guard restored what IT found, so the outer value is back
+        // and the outer guard is still in charge.
+        assert_eq!(std::env::var(k).as_deref(), Ok("outer"));
+        outer.set_var(k, "outer-again");
+        drop(outer);
+        assert!(std::env::var_os(k).is_none());
+    }
+
+    #[test]
+    fn a_poisoned_lock_does_not_cascade() {
+        // `.lock().unwrap()` on a Mutex poisoned by any earlier panicking test
+        // fails every test after it, naming the lock instead of the bug.
+        let k = "MUR_TEST_ENV_GUARD_POISON";
+        let _ = std::panic::catch_unwind(|| {
+            let _g = EnvGuard::hold();
+            panic!("poison the lock");
+        });
+        let _g = EnvGuard::set([(k, "still works")]);
+        assert_eq!(std::env::var(k).as_deref(), Ok("still works"));
+    }
+
+    #[test]
+    fn unset_restores_a_value_that_was_there() {
+        let k = "MUR_TEST_ENV_GUARD_UNSET";
+        // SAFETY: single-threaded setup for this test's own fixture, and the
+        // guard below takes the lock before anything else touches it.
+        unsafe { std::env::set_var(k, "original") };
+        {
+            let _g = EnvGuard::unset([k]);
+            assert!(std::env::var_os(k).is_none());
+        }
+        assert_eq!(std::env::var(k).as_deref(), Ok("original"));
+        unsafe { std::env::remove_var(k) };
+    }
 }
