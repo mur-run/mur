@@ -17,6 +17,7 @@ use super::RiskTier;
 use super::tool_tier::classify_with_trigger;
 use crate::redact::{redact_credentials, redact_home_path, redact_secrets};
 
+mod shell_words;
 mod ssh_host;
 
 /// Longest label, in `char`s. Long enough to tell two paths apart, short
@@ -90,8 +91,7 @@ fn shell_risk(tool_name: &str, input: &serde_json::Value) -> Option<String> {
     // What `tool [` + `]` and the cut's own ellipsis leave for the name.
     let used = format!("{tool_name} [{before}{after}]{ELLIPSIS}");
     let room = HITL_LABEL_MAX_CHARS.saturating_sub(used.chars().count());
-    // Redacted first: a shortened secret no longer matches its pattern.
-    let first = keep_tail(&redact(first), room);
+    let first = keep_tail(first, room);
     Some(format!("{before}{first}{after}"))
 }
 
@@ -123,14 +123,21 @@ fn keep_tail(host: &str, max: usize) -> String {
 }
 
 /// The leading command words: skip `NAME=value` env prefixes, then keep
-/// words while they look like a program or subcommand name, at most
+/// unquoted words while they look like a program or subcommand name, at most
 /// [`SHELL_LABEL_MAX_WORDS`]. The first word may be a path (`./x`,
 /// `/usr/bin/x`); later words must be lowercase letters and `-`/`_` only, so
 /// an argument with a digit, capital, quote, flag, or operator ends the
 /// label. A secret that is a plain lowercase word can still pass this
 /// heuristic — the redactors behind it are the backstop, not this filter.
 fn shell_head(command: &str) -> String {
-    let mut words = command.split_whitespace().skip_while(|w| w.contains('='));
+    let commands = shell_words::parse(command);
+    let Some(first) = commands.first() else {
+        return String::new();
+    };
+    let mut words = ssh_host::without_assignments(&first.words)
+        .iter()
+        .take_while(|w| !w.quoted && !w.unknown)
+        .map(|w| w.text.as_str());
     let Some(program) = words.next().filter(|w| is_program(w)) else {
         return String::new();
     };
@@ -223,7 +230,7 @@ mod tests {
         assert_eq!(l("rm -rf build"), "bash [destructive: rm]: rm");
         assert_eq!(
             l("ssh a make; ssh b make"),
-            "bash [network-egress: ssh a +1]: ssh a"
+            "bash [network-egress: ssh a +1]: ssh a make"
         );
         assert_eq!(l("cargo build"), "bash: cargo build");
         assert_eq!(l("ls"), "bash: ls");
@@ -248,7 +255,7 @@ mod tests {
         );
         assert_eq!(
             l("ssh a make; ssh b make; ssh $H make"),
-            "bash [network-egress: ssh a, ? +1]: ssh a"
+            "bash [network-egress: ssh a, ? +1]: ssh a make"
         );
         assert_eq!(
             l("ssh $H make; ssh a make"),
@@ -267,11 +274,58 @@ mod tests {
         assert!(l.contains(".evil.com, ? +1]"), "{l}");
     }
 
-    /// Shortening keeps the tail, which a redactor no longer recognises.
+    /// Shortening keeps the tail and a host is lowercased; either would hide
+    /// the secret from its pattern.
     #[test]
-    fn a_secret_in_the_host_slot_is_redacted_before_it_is_shortened() {
-        let c = format!("ssh ghp_{} 'sudo id'", "b".repeat(36));
-        clean(&decision_label("bash", &json!({ "command": c })), &["bbbb"]);
+    fn a_secret_in_the_host_slot_never_shows() {
+        for secret in [
+            format!("ghp_{}", "b".repeat(36)),
+            format!("AKIA{}", "B".repeat(16)),
+            format!("AIza{}", "B".repeat(35)),
+            format!("AKIA{}.example.com", "B".repeat(16)),
+        ] {
+            for c in [
+                format!("ssh {secret} 'sudo id'"),
+                format!("ssh -J u@{secret}:22 h 'sudo id'"),
+            ] {
+                let l = decision_label("bash", &json!({ "command": c })).to_lowercase();
+                clean(&l, &["bbbb", "akia", "aiza"]);
+            }
+        }
+    }
+
+    /// Whatever bash makes of the line, the label must not name another host.
+    #[test]
+    fn a_label_names_the_host_bash_would_use() {
+        let l = |c: &str| decision_label("bash", &json!({ "command": c }));
+        let evil = "bash [network-egress: ssh good.com.evil.com]";
+        for c in [
+            "ssh good.com\\\n.evil.com ls",
+            "ssh 'good.com'.evil.com ls",
+            "ssh good.com\"\".evil.com ls",
+            "bash -c 'ssh good.com'.evil.com",
+        ] {
+            assert!(l(c).starts_with(evil), "{c:?} -> {}", l(c));
+        }
+        for c in ["\\ssh h ls", "s\"s\"h h ls", "ssh\\\n h ls", "SSH h ls"] {
+            assert!(
+                l(c).starts_with("bash [network-egress: ssh h]"),
+                "{c:?} -> {}",
+                l(c)
+            );
+        }
+        assert_eq!(
+            l("X='a b' ssh h 'sudo id'"),
+            "bash [privileged: sudo; ssh h]: ssh h"
+        );
+        assert_eq!(
+            l("ssh h -oHostName=evil.com 'sudo id'"),
+            "bash [privileged: sudo; ssh ?]: ssh h"
+        );
+        assert_eq!(
+            l("ssh -J evil.com h make"),
+            "bash [network-egress: ssh h +1]: ssh"
+        );
     }
 
     #[test]

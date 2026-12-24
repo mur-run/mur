@@ -2,375 +2,582 @@
 //!
 //! `dest` answers a stricter question — may this be granted? — and refuses
 //! every line it cannot fully model, which is exactly the kind of line a
-//! human is asked about. This scan is best effort instead: it names what it
-//! can read, says [`UNKNOWN_HOST`] when it cannot, and decides nothing.
-//! Not seen: an `ssh` hidden in a variable or a script file, one run by
-//! `find -exec` or as another `ssh`'s remote command, a partly quoted
-//! `s"s"h`, `scp`, `rsync`. The reverse also happens: quoted text such as
-//! `echo 'x; ssh h'` is reported although nothing runs it. For a label an
-//! extra host is the safer mistake.
+//! human is asked about. This scan reads any line and decides nothing. Its
+//! one rule: a name is shown only when it was read exactly, and an `ssh`
+//! whose host could be something else adds [`UNKNOWN_HOST`].
+//!
+//! Not seen: an `ssh` behind a variable (`$S h`), a brace list or a script
+//! file, text piped into a shell, one that another program starts by itself
+//! (`scp`, `git`). Not told apart: what `~/.ssh/config` or a control socket
+//! makes of a name.
 
-use crate::hitl::dest::SSH_FLAGS_WITH_VALUE;
+use std::net::Ipv6Addr;
 
-/// Shown for an `ssh` whose destination is not a literal host name.
+use super::redact;
+use super::shell_words::{Command, Word, parse};
+use crate::hitl::bash_class::is_readonly_head;
+
+/// Shown for an `ssh` whose host could not be read.
 pub(super) const UNKNOWN_HOST: &str = "?";
-
-/// Value-taking `ssh` flags that `dest` has no need to know.
-const MORE_FLAGS_WITH_VALUE: &[&str] = &["-B", "-e", "-I", "-O", "-P", "-w"];
-
-/// `-o HostName=…` connects somewhere other than the name on the line.
-const HOST_OVERRIDE: &str = "hostname";
-
-/// Words that run the command after them, so `ssh` need not come first.
-const WRAPPERS: &[&str] = &[
-    "sudo", "doas", "exec", "command", "env", "nohup", "nice", "time", "timeout", "sshpass",
-    "xargs", "eval", "if", "then", "else", "do", "while", "until", "!",
-];
-
-/// Shells whose `-c` argument is a script.
-const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh"];
-
-const EVAL: &str = "eval";
 
 const SSH: &str = "ssh";
 
-/// How many `ssh` words are looked at. Each look can read the whole command,
-/// so without a bound a long one would stall the approval it is shown in.
-const MAX_SSH_WORDS: usize = 256;
+/// `ssh` flags without a value.
+const SSH_FLAGS: &str = "46AaCfGgKkMNnqsTtVvXxYy";
 
-/// Distinct hosts in the order they appear. A host is lowercase and carries
-/// no user name, port or path.
+/// `ssh` flags that take a value, attached or as the next word.
+const SSH_VALUE_FLAGS: &str = "BbcDEeFIiJLlmOoPpQRSWw";
+
+/// `-F` values that read no configuration at all.
+const NO_CONFIG: &[&str] = &["none", "/dev/null"];
+
+/// `-o` keywords, lowercased, that leave the host as it is written. Anything
+/// else (`HostName`, `Include`, `CanonicalDomains`, a keyword added later)
+/// makes it unknown.
+const NEUTRAL_OPTIONS: &[&str] = &[
+    "addkeystoagent",
+    "addressfamily",
+    "batchmode",
+    "checkhostip",
+    "ciphers",
+    "clearallforwardings",
+    "compression",
+    "connectionattempts",
+    "connecttimeout",
+    "controlmaster",
+    "controlpath",
+    "controlpersist",
+    "exitonforwardfailure",
+    "forwardagent",
+    "globalknownhostsfile",
+    "gssapiauthentication",
+    "hostkeyalgorithms",
+    "identitiesonly",
+    "identityagent",
+    "identityfile",
+    "kbdinteractiveauthentication",
+    "kexalgorithms",
+    "loglevel",
+    "macs",
+    "numberofpasswordprompts",
+    "passwordauthentication",
+    "permitlocalcommand",
+    "port",
+    "preferredauthentications",
+    "pubkeyacceptedalgorithms",
+    "pubkeyauthentication",
+    "requesttty",
+    "sendenv",
+    "serveralivecountmax",
+    "serveraliveinterval",
+    "setenv",
+    "stricthostkeychecking",
+    "tcpkeepalive",
+    "updatehostkeys",
+    "user",
+    "userknownhostsfile",
+    "visualhostkey",
+];
+
+/// The value that turns a proxy option off.
+const NO_PROXY: &str = "none";
+
+/// In a `ProxyCommand`, the host already read from the outer `ssh`.
+const PROXIED_HOST: &str = "%h";
+
+/// Shell words after which a new command starts.
+const KEYWORDS: &[&str] = &[
+    "if", "then", "elif", "else", "do", "while", "until", "!", "{", "coproc",
+];
+
+/// Shell words whose own line is a list of values, not a command.
+const LISTS: &[&str] = &["for", "select", "case"];
+
+/// Programs that run a script given with `-c`, or read from stdin.
+const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "ash", SU];
+
+/// Takes a login name where a shell takes a script file.
+const SU: &str = "su";
+
+/// Long shell flags that take the next word.
+const SHELL_VALUE_FLAGS: &[&str] = &["--rcfile", "--init-file"];
+
+const EVAL: &str = "eval";
+const XARGS: &str = "xargs";
+/// `command -v ssh` looks a command up instead of running it.
+const COMMAND: &str = "command";
+const LOOKUP_FLAGS: &[&str] = &["-v", "-V"];
+
+/// A program that runs the command named in its arguments.
+struct Wrapper {
+    name: &'static str,
+    flags: &'static str,
+    value_flags: &'static str,
+    /// Arguments of its own before the command.
+    operands: usize,
+}
+
+const fn wrapper(
+    name: &'static str,
+    flags: &'static str,
+    value_flags: &'static str,
+    operands: usize,
+) -> Wrapper {
+    Wrapper {
+        name,
+        flags,
+        value_flags,
+        operands,
+    }
+}
+
+const WRAPPERS: &[Wrapper] = &[
+    wrapper("sudo", "ABbEHiknPSs", "CDghpRrTtUu", 0),
+    wrapper("doas", "Lns", "aCu", 0),
+    wrapper("exec", "cl", "a", 0),
+    wrapper(COMMAND, "p", "", 0),
+    wrapper("builtin", "", "", 0),
+    wrapper("env", "i0v", "CPu", 0),
+    wrapper("nohup", "", "", 0),
+    wrapper("nice", "", "n", 0),
+    wrapper("ionice", "t", "cn", 0),
+    wrapper("time", "alpv", "fo", 0),
+    wrapper("timeout", "fpv", "ks", 1),
+    wrapper("setsid", "cfw", "", 0),
+    wrapper("stdbuf", "", "eio", 0),
+    wrapper("caffeinate", "dimsu", "tw", 0),
+    wrapper("sshpass", "ev", "dfPp", 0),
+    wrapper(XARGS, "0oprtx", "adEIJLnPRSs", 0),
+    wrapper("watch", "bcdegtwx", "nq", 0),
+];
+
+/// `xargs` flags whose value stands for the text it reads.
+const XARGS_REPLACE_FLAGS: &[char] = &['I', 'J'];
+
+/// How deep a script inside a script is followed.
+const MAX_DEPTH: usize = 8;
+
+/// Distinct hosts kept. A label shows one and a count.
+const MAX_HOSTS: usize = 256;
+
+/// Distinct hosts in the order they appear, the destination of each `ssh`
+/// before the hosts it goes through. A host is lowercase and carries no user
+/// name, port or path.
 pub(super) fn ssh_hosts(command: &str) -> Vec<String> {
-    let mut hosts: Vec<String> = Vec::new();
-    let words = command.match_indices(SSH).filter(|(at, _)| {
-        command[at + SSH.len()..]
-            .starts_with(|c: char| c.is_whitespace() || matches!(c, '\'' | '"'))
-    });
-    for (n, (at, _)) in words.enumerate() {
-        let host = if n < MAX_SSH_WORDS {
-            args_of_ssh_at(command, at).and_then(destination_in)
-        } else {
-            Some(UNKNOWN_HOST.to_string())
-        };
-        let Some(host) = host else {
-            continue;
-        };
-        if !hosts.contains(&host) {
-            hosts.push(host);
+    let mut hosts = Hosts::default();
+    hosts.script(command, Vec::new(), 0);
+    hosts.0
+}
+
+#[derive(Default)]
+struct Hosts(Vec<String>);
+
+/// What is known about how a command is run.
+#[derive(Default)]
+struct Context<'w> {
+    /// An option of a wrapper was not recognised, so the words after it may
+    /// be read wrongly.
+    unsure: bool,
+    /// Run by `xargs`, which adds words that are not on the line.
+    xargs: bool,
+    /// The text `xargs` puts something else in place of.
+    replaced: Option<&'w str>,
+}
+
+impl Hosts {
+    fn add(&mut self, host: String) {
+        if self.0.contains(&host) {
+            return;
         }
-        if n >= MAX_SSH_WORDS {
-            break;
+        if self.0.len() < MAX_HOSTS {
+            self.0.push(host);
+        } else if !self.0.iter().any(|h| h == UNKNOWN_HOST) {
+            self.0.push(UNKNOWN_HOST.to_string());
         }
     }
-    hosts
-}
 
-/// What follows an `ssh` a shell would run, and the quote it sits in, if any.
-type Args<'a> = (&'a str, Option<char>);
+    fn add_unknown(&mut self) {
+        self.add(UNKNOWN_HOST.to_string());
+    }
 
-/// The arguments of the `ssh` at byte `at`, or `None` when that text is not a
-/// command word.
-fn args_of_ssh_at(command: &str, at: usize) -> Option<Args<'_>> {
-    let (before, after) = (&command[..at], &command[at + SSH.len()..]);
-    let segment = &before[segment_start(before)..];
-    // Judged from the segment alone, so an apostrophe in an earlier line
-    // (heredoc text, a comment) cannot flip it.
-    let (lead, after, quote) = match open_quote(segment) {
-        Some((q, c)) => match after.strip_prefix(c) {
-            // `"ssh" h`: only the command word is quoted.
-            Some(rest) if !segment[q..].contains(char::is_whitespace) => {
-                return (rest.starts_with(char::is_whitespace)
-                    && is_dir(&segment[q + 1..])
-                    && runs_next_word(&segment[..q]))
-                .then_some((rest, None));
+    /// Every command in `text`. `stdin` goes to the first that could run it.
+    fn script(&mut self, text: &str, stdin: Vec<String>, depth: usize) {
+        if depth > MAX_DEPTH {
+            self.add_unknown();
+            return;
+        }
+        let mut commands = parse(text);
+        let runs_stdin = |c: &Command| {
+            let mut names = c.words.iter().map(program);
+            names.any(|n| n == SSH || SHELLS.contains(&n.as_str()))
+        };
+        if let Some(reader) = commands.iter().position(runs_stdin) {
+            commands[reader].stdin.extend(stdin);
+        }
+        for command in commands {
+            self.command(&command, depth);
+        }
+    }
+
+    fn command(&mut self, command: &Command, depth: usize) {
+        for body in &command.substitutions {
+            self.script(body, Vec::new(), depth + 1);
+        }
+        let mut words = command.words.as_slice();
+        let mut context = Context::default();
+        let mut wrapped = false;
+        let name = loop {
+            let command = without_assignments(words);
+            // As arguments of `env`, assignments are split like any word.
+            let assignments = &words[..words.len() - command.len()];
+            context.unsure |= wrapped && assignments.iter().any(|w| w.splits);
+            let Some((head, rest)) = command.split_first() else {
+                return;
+            };
+            let name = program(head);
+            if KEYWORDS.contains(&head.text.as_str()) {
+                words = rest;
+            } else if name == COMMAND && has_lookup_flag(rest) {
+                return;
+            } else if let Some(w) = WRAPPERS.iter().find(|w| w.name == name) {
+                words = unwrap(w, rest, &mut context);
+                wrapped = true;
+            } else {
+                words = rest;
+                break name;
             }
-            _ if runs_script(&segment[..q]) => (&segment[q + 1..], after, Some(c)),
-            _ => return None,
-        },
-        None => (segment, after, open_quote(before).map(|(_, c)| c)),
-    };
-    // The part of the command word before `ssh`: `/usr/bin/`, or the `\\`
-    // that bypasses an alias.
-    let dir = lead.rsplit(char::is_whitespace).next().unwrap_or_default();
-    let lead = &lead[..lead.len() - dir.len()];
-    let dir = dir.strip_prefix('\\').unwrap_or(dir);
-    (after.starts_with(char::is_whitespace) && is_dir(dir) && runs_next_word(lead))
-        .then_some((after, quote))
-}
-
-/// Byte offset just past the last operator that starts a new command. `{`
-/// groups only before whitespace, so `xargs -I{}` is not one.
-fn segment_start(before: &str) -> usize {
-    before
-        .char_indices()
-        .rev()
-        .find(|&(i, c)| match c {
-            '{' => before[i + 1..].starts_with(char::is_whitespace),
-            _ => matches!(c, ';' | '|' | '&' | '(' | '`' | '\n'),
-        })
-        .map_or(0, |(i, _)| i + 1)
-}
-
-/// The quote still open at the end of `s`, and where it opened.
-fn open_quote(s: &str) -> Option<(usize, char)> {
-    let mut open: Option<(usize, char)> = None;
-    let mut chars = s.char_indices();
-    while let Some((i, c)) = chars.next() {
-        match (open, c) {
-            (Some((_, '\'')), '\\') => {}
-            (_, '\\') => {
-                chars.next();
+        };
+        if name == SSH {
+            self.ssh(words, &command.stdin, &context, depth);
+        } else if name == EVAL {
+            self.script(&joined(words), Vec::new(), depth + 1);
+        } else if SHELLS.contains(&name.as_str()) {
+            self.shell(name == SU, words, &command.stdin, depth);
+        } else if has_spaced_ssh(&name) {
+            // `watch 'ssh h'` runs its one quoted argument as a script.
+            self.script(&name, Vec::new(), depth + 1);
+        } else if context.unsure || !(is_readonly_head(&name) || LISTS.contains(&name.as_str())) {
+            // Some other program may run an `ssh` among its arguments, or
+            // may not: `find -exec ssh h`, `apt install ssh curl`.
+            if names_ssh(words) || gives_a_shell_ssh(words) {
+                self.add_unknown();
             }
-            (Some((_, q)), _) if c == q => open = None,
-            (None, '\'' | '"') => open = Some((i, c)),
+        }
+    }
+
+    fn shell(&mut self, is_su: bool, args: &[Word], stdin: &[String], depth: usize) {
+        let mut args = args.iter();
+        let mut takes_script = false;
+        let mut reads_stdin = false;
+        while let Some(word) = args.next() {
+            let Some(flags) = word.text.strip_prefix(['-', '+']) else {
+                if !takes_script {
+                    if is_su {
+                        continue;
+                    }
+                    if reads_stdin {
+                        break;
+                    }
+                }
+                // A script file is not read, only a `-c` script.
+                if takes_script {
+                    self.script(&word.text, Vec::new(), depth + 1);
+                    // `bash -c '"$@"' _ ssh h` runs its later arguments.
+                    if word.text.contains('$') && names_ssh(args.as_slice()) {
+                        self.add_unknown();
+                    }
+                }
+                return;
+            };
+            if flags.starts_with('-') {
+                if SHELL_VALUE_FLAGS.contains(&word.text.as_str()) {
+                    args.next();
+                }
+                continue;
+            }
+            takes_script |= flags.contains('c');
+            reads_stdin |= flags.contains('s');
+            if flags.contains(['o', 'O']) {
+                args.next();
+            }
+        }
+        for text in stdin {
+            self.script(text, Vec::new(), depth + 1);
+        }
+    }
+
+    fn ssh(&mut self, args: &[Word], stdin: &[String], context: &Context, depth: usize) {
+        let ssh = Invocation::read(args);
+        let replaced = |w: &Word| context.replaced.is_some_and(|r| w.text.contains(r));
+        let in_reach = &args[..args.len() - ssh.command.len()];
+        let unsure = ssh.unsure
+            || context.unsure
+            || in_reach.iter().any(replaced)
+            // `xargs ssh h` appends words, and `ssh` still reads options there.
+            || (context.xargs && ssh.command.is_empty());
+        match ssh.host {
+            Some(w) if !ssh.renamed && !w.unknown && !replaced(w) => {
+                self.add(host_of(&w.text));
+            }
+            Some(_) => self.add_unknown(),
+            None => {}
+        }
+        if unsure {
+            self.add_unknown();
+        }
+        for hop in ssh.jumps.iter().flat_map(|j| j.split(',')) {
+            if !hop.starts_with(PROXIED_HOST) {
+                self.add(host_and_port(hop));
+            }
+        }
+        for proxy in &ssh.proxies {
+            let mut through = Hosts::default();
+            through.script(proxy, Vec::new(), depth + 1);
+            if through.0.is_empty() {
+                through.add_unknown();
+            }
+            through.0.into_iter().for_each(|h| self.add(h));
+        }
+        // What it runs over there may go further.
+        let remote = joined(ssh.command);
+        if remote.is_empty() {
+            for text in stdin {
+                self.script(text, Vec::new(), depth + 1);
+            }
+        } else {
+            self.script(&remote, stdin.to_vec(), depth + 1);
+        }
+    }
+}
+
+/// The arguments of one `ssh`, sorted by what they mean for the host.
+#[derive(Default)]
+struct Invocation<'w> {
+    host: Option<&'w Word>,
+    /// An option replaces the host that is written.
+    renamed: bool,
+    /// Some word may hold an option that could not be read.
+    unsure: bool,
+    /// `-J`, `ProxyJump` and `-W` values: hosts it goes through or on to.
+    jumps: Vec<&'w str>,
+    /// `ProxyCommand` values: commands run on this machine.
+    proxies: Vec<&'w str>,
+    /// The remote command.
+    command: &'w [Word],
+}
+
+impl<'w> Invocation<'w> {
+    fn read(args: &'w [Word]) -> Self {
+        let mut ssh = Self::default();
+        let mut rest = args;
+        while let Some((word, after)) = rest.split_first() {
+            let option = word.text.strip_prefix('-').filter(|o| !o.is_empty());
+            // An expansion at the start may turn out to be an option.
+            let may_be_option = word.splits || (word.unknown && word.text.starts_with('$'));
+            match option {
+                Some("-") => {
+                    // Ends the options, before the host or after it.
+                    let after = if ssh.host.is_none() {
+                        ssh.host = after.first();
+                        after.get(1..).unwrap_or_default()
+                    } else {
+                        after
+                    };
+                    ssh.command = after;
+                    return ssh;
+                }
+                Some(cluster) => rest = ssh.options(word, cluster, after),
+                // `ssh` reads options again after the host.
+                None if ssh.host.is_none() => {
+                    ssh.unsure |= word.splits;
+                    ssh.host = Some(word);
+                    rest = after;
+                }
+                None => {
+                    ssh.unsure |= may_be_option;
+                    ssh.command = rest;
+                    return ssh;
+                }
+            }
+        }
+        ssh
+    }
+
+    /// Read a flag word (`-tp`, `-p22`) and return the words after it and its
+    /// value.
+    fn options(&mut self, word: &'w Word, cluster: &'w str, after: &'w [Word]) -> &'w [Word] {
+        self.unsure |= word.splits;
+        for (i, flag) in cluster.char_indices() {
+            if SSH_FLAGS.contains(flag) {
+                continue;
+            }
+            if !SSH_VALUE_FLAGS.contains(flag) {
+                self.unsure = true;
+                return after;
+            }
+            let attached = &cluster[i + flag.len_utf8()..];
+            if !attached.is_empty() {
+                self.value(flag, attached, word.unknown);
+                return after;
+            }
+            let Some((value, after)) = after.split_first() else {
+                return after;
+            };
+            self.unsure |= value.splits;
+            self.value(flag, &value.text, value.unknown);
+            return after;
+        }
+        after
+    }
+
+    fn value(&mut self, flag: char, value: &'w str, unknown: bool) {
+        match flag {
+            'J' | 'W' if value != NO_PROXY => self.jumps.push(value),
+            'F' => self.renamed |= unknown || !NO_CONFIG.contains(&value),
+            'o' => self.option(value, unknown),
             _ => {}
         }
     }
-    open
-}
 
-fn is_dir(prefix: &str) -> bool {
-    prefix.is_empty() || prefix.ends_with('/')
-}
-
-/// The first word of `lead` that is not a `NAME=value` prefix.
-fn head(lead: &str) -> Option<&str> {
-    lead.split_whitespace().find(|w| !w.contains('='))
-}
-
-/// Would a shell run the word that comes right after `lead`?
-fn runs_next_word(lead: &str) -> bool {
-    head(lead).is_none_or(|w| WRAPPERS.contains(&w))
-}
-
-fn is_shell(word: &str) -> bool {
-    SHELLS.contains(&word.rsplit('/').next().unwrap_or(word))
-}
-
-/// Is the quoted word right after `lead` a script (`bash -c '…'`, `eval '…'`)?
-fn runs_script(lead: &str) -> bool {
-    let Some(last) = lead.split_whitespace().next_back() else {
-        return false;
-    };
-    if last == EVAL {
-        return runs_next_word(lead);
-    }
-    let script_flag = last.starts_with('-') && !last.starts_with("--") && last.contains('c');
-    script_flag
-        && head(lead).is_some_and(|w| is_shell(w) || WRAPPERS.contains(&w))
-        && lead.split_whitespace().any(is_shell)
-}
-
-/// [`destination`], reading no further than the quote the `ssh` sits in. A
-/// stray apostrophe earlier on can make that quote wrong, so when nothing is
-/// found before it the whole rest is read instead.
-fn destination_in((args, quote): Args<'_>) -> Option<String> {
-    quote
-        .and_then(|q| destination(until_quote(args, q)))
-        .or_else(|| destination(args))
-}
-
-/// `s` up to the `quote` that closes it, or all of it.
-fn until_quote(s: &str, quote: char) -> &str {
-    let mut chars = s.char_indices();
-    while let Some((i, c)) = chars.next() {
-        if c == quote {
-            return &s[..i];
-        }
-        if c == '\\' && quote == '"' {
-            chars.next();
+    /// `Key=value` or `Key value`, with the key in any case.
+    fn option(&mut self, option: &'w str, unknown: bool) {
+        let split = |c: char| c == '=' || c.is_whitespace();
+        let option = option.trim_start();
+        let (key, value) = option.split_once(split).unwrap_or((option, ""));
+        let value = value.trim_start_matches(split);
+        match key.to_ascii_lowercase().as_str() {
+            "proxyjump" if value != NO_PROXY => self.jumps.push(value),
+            "proxycommand" if value != NO_PROXY => self.proxies.push(value),
+            "proxyjump" | "proxycommand" => {}
+            key if NEUTRAL_OPTIONS.contains(&key) => {}
+            // `-o $OPT`: the whole option is unread.
+            _ if unknown => self.unsure = true,
+            _ => self.renamed = true,
         }
     }
-    s
 }
 
-/// Does this flag word take the next word as its value? Flags cluster
-/// (`-tl root`), and a value may be attached instead (`-p22`).
-fn takes_next_word(word: &str) -> bool {
-    let mut flags = word.chars().skip(1);
-    let takes_value = |c: char| {
-        SSH_FLAGS_WITH_VALUE
-            .iter()
-            .chain(MORE_FLAGS_WITH_VALUE)
-            .any(|f| f.ends_with(c))
-    };
-    flags.any(takes_value) && flags.next().is_none()
+/// Skip `NAME=value` words. A `/` before the `=` makes the word a path.
+pub(super) fn without_assignments(words: &[Word]) -> &[Word] {
+    let is_assignment =
+        |w: &&Word| matches!(w.text.split_once('='), Some((name, _)) if !name.contains('/'));
+    &words[words.iter().take_while(is_assignment).count()..]
 }
 
-/// The destination of the `ssh` whose arguments start `args`. `None` when it
-/// has none (`ssh -V`).
-fn destination(args: &str) -> Option<String> {
-    let words = words(args);
-    let mut words = words.iter().map(String::as_str);
-    let mut overridden = false;
-    while let Some(w) = words.next() {
-        if !w.starts_with('-') {
-            return Some(if overridden {
-                UNKNOWN_HOST.to_string()
+/// The program a command word names: `/usr/bin/ssh` is `ssh`. Lowercase, as
+/// macOS finds `SSH` too.
+fn program(word: &Word) -> String {
+    let name = word.text.rsplit('/').next().unwrap_or_default();
+    if has_spaced_ssh(&word.text) {
+        return word.text.clone();
+    }
+    name.to_ascii_lowercase()
+}
+
+/// Is `text` a whole command line with an `ssh` in it, rather than a name?
+fn has_spaced_ssh(text: &str) -> bool {
+    text.contains(SSH) && text.contains(char::is_whitespace)
+}
+
+fn has_lookup_flag(args: &[Word]) -> bool {
+    args.first()
+        .is_some_and(|w| LOOKUP_FLAGS.contains(&w.text.as_str()))
+}
+
+/// Does an `ssh` with arguments stand among `words`?
+fn names_ssh(words: &[Word]) -> bool {
+    let but_last = words.len().saturating_sub(1);
+    words[..but_last].iter().any(|w| program(w) == SSH)
+}
+
+/// `find -exec sh -c 'ssh h'`: a shell among `words`, and a script for it.
+fn gives_a_shell_ssh(words: &[Word]) -> bool {
+    words.iter().any(|w| SHELLS.contains(&program(w).as_str()))
+        && words.iter().any(|w| has_spaced_ssh(&w.text))
+}
+
+fn joined(words: &[Word]) -> String {
+    let texts: Vec<&str> = words.iter().map(|w| w.text.as_str()).collect();
+    texts.join(" ")
+}
+
+/// Drop the arguments of `wrapper` itself, up to the command it runs.
+fn unwrap<'w>(wrapper: &Wrapper, args: &'w [Word], context: &mut Context<'w>) -> &'w [Word] {
+    context.xargs |= wrapper.name == XARGS;
+    let mut args = args;
+    while let Some((word, after)) = args.split_first() {
+        let Some(cluster) = word.text.strip_prefix('-') else {
+            break;
+        };
+        args = after;
+        if cluster == "-" {
+            break;
+        }
+        context.unsure |= word.splits;
+        for (i, flag) in cluster.char_indices() {
+            if wrapper.flags.contains(flag) {
+                continue;
+            }
+            if !wrapper.value_flags.contains(flag) {
+                // `--user=x` is one word; anything else may take the next.
+                context.unsure |= !(cluster.starts_with('-') && cluster.contains('='));
+                break;
+            }
+            let attached = &cluster[i + flag.len_utf8()..];
+            let value = if attached.is_empty() {
+                let Some((value, after)) = args.split_first() else {
+                    break;
+                };
+                args = after;
+                context.unsure |= value.splits;
+                value.text.as_str()
             } else {
-                host_of(w)
-            });
-        }
-        overridden |= w.to_ascii_lowercase().contains(HOST_OVERRIDE);
-        if takes_next_word(w) {
-            let value = words.next()?;
-            overridden |= value.to_ascii_lowercase().contains(HOST_OVERRIDE);
+                attached
+            };
+            if wrapper.name == XARGS && XARGS_REPLACE_FLAGS.contains(&flag) {
+                context.replaced = Some(value);
+            }
+            break;
         }
     }
-    None
+    let operands = wrapper.operands.min(args.len());
+    context.unsure |= args[..operands].iter().any(|w| w.splits);
+    &args[operands..]
 }
 
-/// `[ssh://][user@]host[:port]` → `host`, or [`UNKNOWN_HOST`] when anything
-/// but host-name characters is left (`$H`, a substitution).
+/// `[user@]host` or `ssh://[user@]host[:port]` → `host`.
 fn host_of(target: &str) -> String {
+    match target.strip_prefix("ssh://") {
+        Some(url) => host_and_port(url.trim_end_matches('/')),
+        None => host_name(target.rsplit('@').next().unwrap_or(target)),
+    }
+}
+
+/// `[user@]host[:port]`, the form jump hosts use, where an IPv6 address
+/// stands in brackets.
+fn host_and_port(target: &str) -> String {
     let t = target.strip_prefix("ssh://").unwrap_or(target);
     let t = t.rsplit('@').next().unwrap_or(t);
-    let t = t.split([':', '/']).next().unwrap_or(t);
-    let literal = !t.is_empty()
-        && t.chars()
+    if let Some((address, _)) = t.strip_prefix('[').and_then(|t| t.split_once(']')) {
+        return host_name(address);
+    }
+    host_name(t.rsplit_once(':').map_or(t, |(host, _)| host))
+}
+
+/// `name` in lowercase, or [`UNKNOWN_HOST`] when it is neither a host name
+/// nor an address, or looks like a secret. Checked before the lowercasing,
+/// which would hide a secret from its pattern.
+fn host_name(name: &str) -> String {
+    let is_name = !name.is_empty()
+        && name
+            .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'));
-    if literal {
-        t.to_ascii_lowercase()
+    if (is_name || name.parse::<Ipv6Addr>().is_ok()) && redact(name) == name {
+        name.to_ascii_lowercase()
     } else {
         UNKNOWN_HOST.to_string()
     }
 }
 
-/// The words of one simple command, quotes removed, up to the operator or
-/// newline that ends it. An unclosed quote runs to the end.
-fn words(s: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur: Option<String> = None;
-    let mut quote: Option<char> = None;
-    let mut chars = s.chars();
-    while let Some(c) = chars.next() {
-        match (quote, c) {
-            (Some(q), _) if c == q => quote = None,
-            (Some(_), _) => cur.get_or_insert_default().push(c),
-            (None, '\'' | '"') => {
-                quote = Some(c);
-                cur.get_or_insert_default();
-            }
-            (None, '\\') => match chars.next() {
-                // A continued line is still the same command.
-                Some('\n') | None => out.extend(cur.take()),
-                Some(n) => cur.get_or_insert_default().push(n),
-            },
-            (None, ';' | '|' | '&' | '<' | '>' | ')' | '`' | '\n') => break,
-            (None, _) if c.is_whitespace() => out.extend(cur.take()),
-            (None, _) => cur.get_or_insert_default().push(c),
-        }
-    }
-    out.extend(cur);
-    out
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[track_caller]
-    fn hosts(cmd: &str, want: &[&str]) {
-        assert_eq!(ssh_hosts(cmd), want, "{cmd}");
-    }
-
-    #[test]
-    fn finds_the_destination_past_options() {
-        hosts("ssh h1 ls", &["h1"]);
-        hosts(
-            "ssh -o BatchMode=yes -p 22 bob@Web.example.com ls",
-            &["web.example.com"],
-        );
-        hosts("ssh -o \"ProxyCommand nc a b\" ssh://bob@h:22 ls", &["h"]);
-        hosts("ssh -tt \\\n  -e none h ls", &["h"]);
-    }
-
-    #[test]
-    fn finds_ssh_wherever_a_command_starts() {
-        hosts("cd x && ssh a ls; /usr/bin/ssh b ls", &["a", "b"]);
-        hosts("X=1 timeout 60 ssh a ls | cat", &["a"]);
-        hosts("sshpass -p s3cret ssh a", &["a"]);
-        hosts("for i in 1 2; do ssh a ls; done; ssh a pwd", &["a"]);
-        hosts("echo $(ssh a hostname)", &["a"]);
-    }
-
-    #[test]
-    fn a_destination_it_cannot_read_is_unknown() {
-        hosts("ssh \"$H\" ls", &[UNKNOWN_HOST]);
-        hosts("ssh $OPTS a ls", &[UNKNOWN_HOST]);
-        hosts("ssh -o HostName=b a ls", &[UNKNOWN_HOST]);
-        hosts("ssh -oHostName=b a ls", &[UNKNOWN_HOST]);
-    }
-
-    #[test]
-    fn ignores_ssh_that_is_not_run() {
-        hosts("grep ssh Hunter2x", &[]);
-        hosts("ls ~/.ssh /etc/ssh x", &[]);
-        hosts("ssh-keygen -t ed25519", &[]);
-        hosts("ssh -V", &[]);
-    }
-
-    /// Whitespace wider than one byte used to be cut mid-character.
-    #[test]
-    fn wide_whitespace_before_ssh_does_not_panic() {
-        hosts("sudo id;\u{3000}ssh h", &["h"]);
-        hosts("sudo\u{a0}ssh h", &["h"]);
-        hosts("echo '你好\u{3000}ssh h'", &[]);
-    }
-
-    #[test]
-    fn a_clustered_flag_consumes_its_value() {
-        hosts("ssh -tl root evil.com", &["evil.com"]);
-        hosts("ssh -vp 22 evil.com", &["evil.com"]);
-        hosts("ssh -vp22 evil.com", &["evil.com"]);
-        hosts("ssh -lroot evil.com", &["evil.com"]);
-        hosts("ssh -to HostName=b a", &[UNKNOWN_HOST]);
-    }
-
-    #[test]
-    fn finds_a_quoted_or_escaped_ssh() {
-        hosts("\"ssh\" h ls", &["h"]);
-        hosts("sudo '/usr/bin/ssh' h ls", &["h"]);
-        hosts("\\ssh h ls", &["h"]);
-    }
-
-    #[test]
-    fn finds_ssh_inside_a_shell_script_argument() {
-        hosts("bash -c 'ssh h'; echo done", &["h"]);
-        hosts("sudo /bin/sh -lc \"sudo ssh h\" x", &["h"]);
-        hosts("bash -c \"cd x; ssh h\" y", &["h"]);
-        hosts("eval 'ssh h' && ls", &["h"]);
-        hosts("bash -c \"ssh \\\"h\\\" ls\"", &[UNKNOWN_HOST]);
-        hosts("bash -c 'x' ssh h", &[]);
-    }
-
-    #[test]
-    fn finds_ssh_run_by_xargs() {
-        hosts("cat f | xargs ssh h", &["h"]);
-        hosts("cat f | xargs -I{} ssh {} ls", &[UNKNOWN_HOST]);
-        hosts("{ ssh h; }", &["h"]);
-    }
-
-    #[test]
-    fn a_stray_apostrophe_earlier_does_not_hide_a_host() {
-        hosts("cat <<E\ndon't\nE\nssh -o 'User x' h ls", &["h"]);
-        hosts("cat <<E\ndon't\nE\nbash -c 'ssh h'", &["h"]);
-    }
-
-    /// Each look costs the length of the command, so the looks are bounded;
-    /// what was not looked at must still show.
-    #[test]
-    fn more_ssh_words_than_it_will_read_end_in_unknown() {
-        let many = "ssh a;".repeat(MAX_SSH_WORDS);
-        hosts(&many, &["a"]);
-        hosts(&format!("{many} ssh evil.com"), &["a", UNKNOWN_HOST]);
-    }
-
-    /// A quoted argument is data unless a shell runs it.
-    #[test]
-    fn ignores_ssh_in_an_argument_no_shell_runs() {
-        hosts("grep -c 'ssh Hunter2x' f", &[]);
-        hosts("git commit -m \"ssh Hunter2x\"", &[]);
-        hosts("grep \"ssh\" Hunter2x", &[]);
-    }
-}
+mod tests;
