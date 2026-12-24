@@ -44,6 +44,15 @@ pub enum Situation {
     ApprovalWaiting,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Signal {
+    Positive,
+    Negative,
+    Dismiss,
+    Sent,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -57,13 +66,4 @@ mod tests {
         let back: Situation = serde_json::from_str("\"workflow_nudge\"").unwrap();
         assert_eq!(back, Situation::WorkflowNudge);
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Signal {
-    Positive,
-    Negative,
-    Dismiss,
-    Sent,
 }
