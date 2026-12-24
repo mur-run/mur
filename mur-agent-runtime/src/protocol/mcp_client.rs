@@ -169,7 +169,7 @@ async fn build_refresh_ctx(auth: &Option<McpAuth>) -> Option<super::http_mcp_cli
         refresh_token: tokio::sync::Mutex::new(refresh_token),
         refresh_token_ref,
         access_token_ref: o.access_token.clone(),
-        unsaved_warned: Default::default(),
+        saves: Default::default(),
     })
 }
 

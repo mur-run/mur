@@ -19,8 +19,14 @@ use crate::sandbox::reqwest_guard::{GuardedHttpClient, HostGuard};
 const PROTOCOL_VERSION: &str = "2025-06-18";
 
 /// How long a token endpoint has to answer a refresh. The refresh outlives a
-/// cancelled caller, so nothing else would ever give up on it.
+/// cancelled caller, so nothing else would ever give up on it. It bounds only
+/// that request (keychain writes have [`SAVE_WAIT`]), and a server that rotated
+/// the token but never answered has still cost us the replacement.
 const REFRESH_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long a refresh waits for the keychain. A write can sit behind an
+/// authorization prompt nobody answers; it then finishes, or not, on its own.
+const SAVE_WAIT: Duration = Duration::from_secs(10);
 
 /// Material needed to refresh an expired OAuth access token (RFC 6749 §6).
 ///
@@ -39,14 +45,25 @@ pub struct RefreshCtx {
     /// The `SecretRef` for the access token; used to persist the refreshed
     /// token back to the keychain so subsequent process restarts pick it up.
     pub access_token_ref: mur_common::secret::SecretRef,
+    /// State of the write-back to the keychain.
+    pub saves: Saves,
+}
+
+/// What a [`RefreshCtx`] still has to write back. One write runs at a time and
+/// takes the newest values, so a slow one cannot undo a later one.
+#[derive(Default)]
+pub struct Saves {
+    /// The `(refresh, access)` tokens not yet handed to the keychain.
+    pending: Mutex<(Option<String>, Option<String>)>,
+    writing: tokio::sync::Mutex<()>,
     /// Set once the "replacement cannot be saved" warning has been logged.
-    pub unsaved_warned: AtomicBool,
+    unsaved_warned: AtomicBool,
 }
 
 impl RefreshCtx {
     /// Adopt the tokens a refresh returned: use a replacement refresh token
     /// from now on, and persist what changed so a restart reads live tokens.
-    async fn adopt(&self, current: &mut String, tokens: &crate::oauth::Tokens) {
+    async fn adopt(self: &Arc<Self>, current: &mut String, tokens: &crate::oauth::Tokens) {
         // A response without a refresh token means the current one stays valid.
         if let Some(new) = tokens.refresh_token.as_ref().filter(|t| !t.is_empty()) {
             // Only the keychain can be written back to.
@@ -55,17 +72,42 @@ impl RefreshCtx {
                     self.refresh_token_ref,
                     mur_common::secret::SecretRef::Keychain { .. }
                 )
-                && !self.unsaved_warned.swap(true, Ordering::Relaxed)
+                && !self.saves.unsaved_warned.swap(true, Ordering::Relaxed)
             {
                 tracing::warn!(
                     "MCP server replaced the refresh token, but only a keychain: source can be updated; after a reconnect you may need a new login"
                 );
             }
             current.clone_from(new);
-            // First, because it is the one a reconnect cannot do without.
-            persist(&self.refresh_token_ref, new, "refresh").await;
+            self.saves.pending.lock().unwrap().0 = Some(new.clone());
         }
-        persist(&self.access_token_ref, &tokens.access_token, "access").await;
+        self.saves.pending.lock().unwrap().1 = Some(tokens.access_token.clone());
+        self.save().await;
+    }
+
+    /// Write what is pending, waiting at most [`SAVE_WAIT`] for it.
+    async fn save(self: &Arc<Self>) {
+        // Held already: an earlier write outlived its wait, so do not wait too.
+        let stuck = self.saves.writing.try_lock().is_err();
+        let ctx = self.clone();
+        // Its own task: giving up on the wait must not let a second write start.
+        let write = tokio::spawn(async move {
+            let _one_at_a_time = ctx.saves.writing.lock().await;
+            let (refresh, access) = std::mem::take(&mut *ctx.saves.pending.lock().unwrap());
+            // Refresh first: it is the one a reconnect cannot do without.
+            if let Some(t) = refresh {
+                persist(&ctx.refresh_token_ref, &t, "refresh").await;
+            }
+            if let Some(t) = access {
+                persist(&ctx.access_token_ref, &t, "access").await;
+            }
+        });
+        if !stuck && tokio::time::timeout(SAVE_WAIT, write).await.is_err() {
+            tracing::warn!(
+                "the keychain has not saved the refreshed MCP tokens after {}s; if it never does, a reconnect may need a new login",
+                SAVE_WAIT.as_secs()
+            );
+        }
     }
 }
 

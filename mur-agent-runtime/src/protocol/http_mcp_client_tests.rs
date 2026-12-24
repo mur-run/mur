@@ -142,7 +142,7 @@ fn refresh_ctx(token_endpoint: String) -> RefreshCtx {
         refresh_token: tokio::sync::Mutex::new("RT".into()),
         refresh_token_ref: mur_common::secret::SecretRef::Env("MUR_TEST_UNUSED".into()),
         access_token_ref: mur_common::secret::SecretRef::Env("MUR_TEST_UNUSED".into()),
-        unsaved_warned: Default::default(),
+        saves: Default::default(),
     }
 }
 
@@ -309,6 +309,9 @@ async fn a_second_refresh_sends_the_rotated_refresh_token() {
     c.list_tools().await.expect("second refresh");
 }
 
+/// Bound on a step that must not hang the test run.
+const HANG: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// A tool-call timeout drops the caller mid-refresh, when the server may
 /// already have rotated the token. The refresh must still finish, and the next
 /// call must wait for it instead of sending the same token again.
@@ -331,7 +334,7 @@ async fn a_cancelled_call_does_not_lose_the_rotated_refresh_token() {
     .await;
     tokio::select! {
         r = c.list_tools() => panic!("finished while the token reply was held: {r:?}"),
-        _ = asked.recv() => {}
+        r = tokio::time::timeout(HANG, asked.recv()) => { r.expect("no refresh sent"); }
     }
 
     let next = c.list_tools();
@@ -339,14 +342,22 @@ async fn a_cancelled_call_does_not_lose_the_rotated_refresh_token() {
     let early = tokio::time::timeout(std::time::Duration::from_millis(300), &mut next).await;
     assert!(early.is_err(), "did not wait for the refresh: {early:?}");
     release.close();
-    next.await.expect("the rotated token survived");
+    tokio::time::timeout(HANG, next)
+        .await
+        .expect("hung after the reply")
+        .expect("the rotated access token survived");
+    // That access token is now used up, so this refresh has to send `RT1`.
+    tokio::time::timeout(HANG, c.list_tools())
+        .await
+        .expect("second refresh hung")
+        .expect("the rotated refresh token survived");
 
     let refreshes = srv
         .seen()
         .iter()
         .filter(|s| s.line.starts_with("POST /token"))
         .count();
-    assert_eq!(refreshes, 1);
+    assert_eq!(refreshes, 2);
 }
 
 /// The refresh cannot be cancelled by its caller, so it gives up by itself;
@@ -371,11 +382,14 @@ async fn a_silent_token_endpoint_is_given_up_on() {
     tokio::pin!(call);
     tokio::select! {
         r = &mut call => panic!("finished while the token reply was held: {r:?}"),
-        _ = asked.recv() => {}
+        r = tokio::time::timeout(HANG, asked.recv()) => { r.expect("no refresh sent"); }
     }
     // An idle runtime with a paused clock jumps straight to the deadline.
     tokio::time::pause();
-    assert!(matches!(call.await, Err(McpError::Unauthorized)));
+    let answer = tokio::time::timeout(REFRESH_TIMEOUT * 2, call)
+        .await
+        .expect("never gave up on the token endpoint");
+    assert!(matches!(answer, Err(McpError::Unauthorized)));
 }
 
 /// A refresh response may omit the refresh token, or send it empty; the
@@ -423,8 +437,12 @@ async fn a_refresh_without_a_new_refresh_token_keeps_the_current_one() {
 type Saved = Arc<Mutex<std::collections::HashMap<(String, String), Vec<u8>>>>;
 
 /// An in-memory keychain, so the write-back can be read without the real one.
-struct FakeKeychain(Saved);
-struct FakeItem(Saved, (String, String));
+struct FakeKeychain(Saved, Stall);
+struct FakeItem(Saved, (String, String), Stall);
+
+/// When set, the next write blocks until the sender is used or dropped, like
+/// an unanswered keychain prompt. It gives up by itself so a test cannot hang.
+type Stall = Arc<Mutex<Option<std::sync::mpsc::Receiver<()>>>>;
 
 impl keyring::credential::CredentialBuilderApi for FakeKeychain {
     fn build(
@@ -436,6 +454,7 @@ impl keyring::credential::CredentialBuilderApi for FakeKeychain {
         Ok(Box::new(FakeItem(
             self.0.clone(),
             (service.to_string(), user.to_string()),
+            self.1.clone(),
         )))
     }
     fn as_any(&self) -> &dyn std::any::Any {
@@ -445,6 +464,10 @@ impl keyring::credential::CredentialBuilderApi for FakeKeychain {
 
 impl keyring::credential::CredentialApi for FakeItem {
     fn set_secret(&self, v: &[u8]) -> keyring::Result<()> {
+        let stall = self.2.lock().unwrap().take();
+        if let Some(release) = stall {
+            let _ = release.recv_timeout(std::time::Duration::from_secs(30));
+        }
         self.0.lock().unwrap().insert(self.1.clone(), v.to_vec());
         Ok(())
     }
@@ -467,7 +490,10 @@ impl keyring::credential::CredentialApi for FakeItem {
 async fn rotated_tokens_are_saved_to_the_keychain() {
     let _env = mur_common::test_env::EnvGuard::set([(mur_common::secret::ENV_KEYCHAIN_ALLOW, "1")]);
     let saved = Saved::default();
-    keyring::set_default_credential_builder(Box::new(FakeKeychain(saved.clone())));
+    keyring::set_default_credential_builder(Box::new(FakeKeychain(
+        saved.clone(),
+        Stall::default(),
+    )));
     let item = |account: &str| mur_common::secret::SecretRef::Keychain {
         service: "mur-mcp-test".into(),
         account: account.into(),
@@ -492,6 +518,57 @@ async fn rotated_tokens_are_saved_to_the_keychain() {
     };
     assert_eq!(get("s.refresh").as_deref(), Some("RT1"));
     assert_eq!(get("s.access").as_deref(), Some("AT1"));
+}
+
+/// An unanswered keychain prompt must not stop later refreshes, and the
+/// write it held up must not land on top of a newer token.
+#[tokio::test]
+async fn a_stuck_keychain_write_does_not_block_later_refreshes() {
+    let _env = mur_common::test_env::EnvGuard::set([(mur_common::secret::ENV_KEYCHAIN_ALLOW, "1")]);
+    let saved = Saved::default();
+    let (release, stalled) = std::sync::mpsc::channel();
+    let stall = Arc::new(Mutex::new(Some(stalled)));
+    keyring::set_default_credential_builder(Box::new(FakeKeychain(saved.clone(), stall)));
+    let item = |account: &str| mur_common::secret::SecretRef::Keychain {
+        service: "mur-mcp-test".into(),
+        account: account.into(),
+    };
+
+    let srv = rotating_issuer().await;
+    let base = format!("http://127.0.0.1:{}", srv.addr.port());
+    let token = format!("{base}/token");
+    let ctx = RefreshCtx {
+        refresh_token_ref: item("s.refresh"),
+        access_token_ref: item("s.access"),
+        ..refresh_ctx(token.clone())
+    };
+    let c = client_for(&format!("{base}/mcp"), Some(&token), Some(ctx)).await;
+    let patience = std::time::Duration::from_secs(15);
+    for call in ["first", "second"] {
+        tokio::time::timeout(patience, c.list_tools())
+            .await
+            .unwrap_or_else(|_| panic!("{call} call waited on the keychain"))
+            .unwrap();
+    }
+
+    release.send(()).unwrap();
+    let get = |account: &str| {
+        let saved = saved.lock().unwrap();
+        saved
+            .get(&("mur-mcp-test".to_string(), account.to_string()))
+            .map(|v| String::from_utf8_lossy(v).to_string())
+    };
+    tokio::time::timeout(patience, async {
+        while get("s.access").as_deref() != Some("AT2") {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the newest access token is saved");
+    // Long enough for a late, out-of-order write to show.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(get("s.refresh").as_deref(), Some("RT2"));
+    assert_eq!(get("s.access").as_deref(), Some("AT2"));
 }
 
 /// Entry B's refresh token cannot reach entry A's issuer: B's guard holds
