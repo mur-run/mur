@@ -63,9 +63,9 @@ pub(super) async fn state_now(app: &App, channel_id: &str) -> OpenState {
         .unwrap_or_default()
 }
 
-/// A resumed session: look, without holding up the first paint. A session that
-/// starts empty has no conversation yet and nothing to look up.
-pub(super) fn check_resumed(app: &App, tx: &mpsc::Sender<StreamMsg>) {
+/// A resumed session or a bare `@agent#N`: look, without holding up the paint.
+/// A session that starts empty has no conversation yet and nothing to look up.
+pub(super) fn check_opened(app: &App, tx: &mpsc::Sender<StreamMsg>) {
     let Some(channel_id) = app.channel.as_ref().map(|c| c.id.clone()) else {
         return;
     };
@@ -82,7 +82,7 @@ pub(super) fn check_resumed(app: &App, tx: &mpsc::Sender<StreamMsg>) {
     });
 }
 
-/// The answer to [`check_resumed`]. Dropped when the user has since switched
+/// The answer to [`check_opened`]. Dropped when the user has since switched
 /// conversation (even back again: that switch looked for itself) or sent a
 /// message, whether or not its turn is over: the running turn may be that one.
 pub(super) fn on_state(app: &mut App, state: &OpenState, asked: Asked, channel_id: &str) {
@@ -100,10 +100,17 @@ pub(super) fn announce(app: &mut App, state: &OpenState, channel_id: &str) {
     if state.parked.in_channel(channel_id).next().is_some() {
         announce_parked(app, &state.parked, channel_id);
     } else if state.running {
-        let handle = super::persist::handle_for(&app.home, channel_id);
+        // This murmur's own background turn reloads the pane when it ends.
+        let next = if app.bg_turns.in_channel(channel_id) {
+            "it shows here when the turn ends".to_string()
+        } else {
+            let handle = super::persist::handle_for(&app.home, channel_id);
+            format!("/channels {handle} checks again")
+        };
+        // "normally": the runtime refuses a message once its queue is full.
         app.push_system(format!(
             "the last turn here is still running, so its reply is not shown yet — a new \
-             message waits for it; /channels {handle} checks again"
+             message normally waits for it; {next}"
         ));
     } else if app.loaded_mid_turn {
         let handle = super::persist::handle_for(&app.home, channel_id);
