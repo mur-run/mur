@@ -2,18 +2,18 @@
 //! by placeholder words so each stays attached to the segment that
 //! redirected it. See the parent module docs, "Heredocs, recursively".
 
-/// Placeholder left in the line where a heredoc body was lifted out. Uses
-/// control characters so no real command can collide with it.
+/// Delimits a placeholder. A control character no real command contains; a
+/// command that already carries one is refused, so none can be forged.
+const MARK: char = '\u{1}';
+
+/// Placeholder left in the line where a heredoc body was lifted out.
 fn heredoc_marker(i: usize) -> String {
-    format!("\u{1}HEREDOC{i}\u{1}")
+    format!("{MARK}HEREDOC{i}{MARK}")
 }
 
-/// A heredoc body lifted out of a command line.
+/// A heredoc body lifted out of a command line, exactly as bash passes it on.
 pub(super) struct Heredoc {
     pub(super) body: String,
-    /// `<<'TAG'` / `<<"TAG"` — the body is sent literally. An unquoted tag is
-    /// expanded locally first, which is a different (and more dangerous) thing.
-    pub(super) tag_quoted: bool,
 }
 
 /// Lift every heredoc body out of `cmd`, leaving a placeholder word where the
@@ -23,7 +23,15 @@ pub(super) struct Heredoc {
 /// redirected it, so `a <<X` and `b <<Y` cannot have their bodies swapped by a
 /// later pass. Returns `None` if a heredoc is opened and never terminated —
 /// an unterminated body is content this parser never sees.
+///
+/// Also `None` if bash would expand a body (unquoted tag with a `$`, a
+/// backtick or a backslash). That runs on this machine whatever the heredoc
+/// is attached to, even a bare assignment, so it is refused here and not
+/// where it is used.
 pub(super) fn strip_heredocs(cmd: &str) -> Option<(String, Vec<Heredoc>)> {
+    if has_marker(cmd) {
+        return None;
+    }
     let mut line = String::new();
     let mut docs: Vec<Heredoc> = Vec::new();
     let mut rest = cmd.to_string();
@@ -35,17 +43,26 @@ pub(super) fn strip_heredocs(cmd: &str) -> Option<(String, Vec<Heredoc>)> {
         line.push_str(&rest[..pos]);
         // Past the `<<`, and past a `-` (tab-stripping form).
         let after = &rest[pos + 2..];
-        let after = after.strip_prefix('-').unwrap_or(after);
+        let (after, strip_tabs) = match after.strip_prefix('-') {
+            Some(after) => (after, true),
+            None => (after, false),
+        };
         let after = after.trim_start_matches(' ');
         let (tag, tag_quoted, consumed) = read_heredoc_tag(after)?;
         let body_start = &after[consumed..];
         // The body begins on the NEXT line.
         let nl = body_start.find('\n')?;
         let (head_tail, body_and_rest) = body_start.split_at(nl + 1);
-        let (body, remainder) = split_at_tag(body_and_rest, &tag)?;
+        if stays_open(head_tail) {
+            return None;
+        }
+        let (body, remainder) = split_at_tag(body_and_rest, &tag, strip_tabs)?;
+        if !tag_quoted && body.contains(['$', '`', '\\']) {
+            return None;
+        }
         line.push_str(&heredoc_marker(docs.len()));
         line.push_str(head_tail);
-        docs.push(Heredoc { body, tag_quoted });
+        docs.push(Heredoc { body });
         rest = remainder;
     }
 }
@@ -82,7 +99,20 @@ fn find_heredoc_op(s: &str) -> Option<usize> {
 
 /// Read the heredoc tag at the start of `s`. Returns the tag, whether it was
 /// quoted, and how many bytes it occupied.
+///
+/// `None` unless the tag is non-empty plain text. Bash strips quotes and backslashes
+/// from it and ends it at `<` or `>`; reading `<<l's'` as anything but `ls`
+/// would misplace the end of the body, and what follows runs on this machine.
 fn read_heredoc_tag(s: &str) -> Option<(String, bool, usize)> {
+    let (tag, quoted, len) = split_heredoc_tag(s)?;
+    let plain = |c: char| c.is_ascii_alphanumeric() || TAG_PUNCTUATION.contains(&c);
+    (!tag.is_empty() && tag.chars().all(plain)).then_some((tag, quoted, len))
+}
+
+/// Allowed in a tag besides letters and digits.
+const TAG_PUNCTUATION: &[char] = &['_', '-', '.'];
+
+fn split_heredoc_tag(s: &str) -> Option<(String, bool, usize)> {
     let b = s.as_bytes();
     let first = *b.first()?;
     if first == b'\'' || first == b'"' {
@@ -98,12 +128,37 @@ fn read_heredoc_tag(s: &str) -> Option<(String, bool, usize)> {
     Some((s[..end].to_string(), false, end))
 }
 
-/// Split a heredoc body at its terminator line. The terminator is a line that
-/// is exactly the tag (after trimming, which covers the `<<-` form).
-fn split_at_tag(s: &str, tag: &str) -> Option<(String, String)> {
+/// Does the rest of the `<<TAG` line leave a quote or a parenthesis open? The
+/// command then continues, and bash starts the body after a later line.
+fn stays_open(line: &str) -> bool {
+    let mut quote = None;
+    let mut parens = 0i32;
+    for c in line.chars() {
+        match (quote, c) {
+            (Some(q), _) if q == c => quote = None,
+            (Some(_), _) => {}
+            (None, '\'' | '"') => quote = Some(c),
+            (None, '(') => parens += 1,
+            (None, ')') => parens -= 1,
+            _ => {}
+        }
+    }
+    quote.is_some() || parens > 0
+}
+
+/// Split a heredoc body at its terminator: a line that is exactly the tag,
+/// after leading tabs for `<<-`. As in bash, a space or `\r` beside the tag
+/// makes it one more line of the body.
+fn split_at_tag(s: &str, tag: &str, strip_tabs: bool) -> Option<(String, String)> {
     let mut offset = 0usize;
     for line in s.split_inclusive('\n') {
-        if line.trim() == tag {
+        let text = line.strip_suffix('\n').unwrap_or(line);
+        let text = if strip_tabs {
+            text.trim_start_matches('\t')
+        } else {
+            text
+        };
+        if text == tag {
             let body = s[..offset].to_string();
             let rest = s[offset + line.len()..].to_string();
             return Some((body, rest));
@@ -113,20 +168,16 @@ fn split_at_tag(s: &str, tag: &str) -> Option<(String, String)> {
     None
 }
 
-/// Resolve a placeholder word to its body. The outer `Option` is "was this a
-/// placeholder at all"; the inner one is "is the body usable" — an unquoted
-/// tag whose body would be expanded locally is not.
-pub(super) fn heredoc_for(word: &str, docs: &[Heredoc]) -> Option<Option<String>> {
-    if !word.contains('\u{1}') {
-        return None;
-    }
-    for (i, d) in docs.iter().enumerate() {
-        if word.contains(&heredoc_marker(i)) {
-            if !d.tag_quoted && (d.body.contains('$') || d.body.contains('`')) {
-                return Some(None);
-            }
-            return Some(Some(d.body.clone()));
-        }
-    }
-    Some(None)
+/// Does `word` hold a placeholder, alone or glued to other text?
+pub(super) fn has_marker(word: &str) -> bool {
+    word.contains(MARK)
+}
+
+/// The body behind a placeholder word, as written; `None` for any other word.
+///
+/// The match is exact: in `touch<<E` the placeholder is glued to `touch`,
+/// which is still a command word. [`has_marker`] finds that case.
+pub(super) fn heredoc_for<'a>(raw: &str, docs: &'a [Heredoc]) -> Option<&'a str> {
+    let i = (0..docs.len()).find(|&i| raw == heredoc_marker(i))?;
+    Some(&docs[i].body)
 }

@@ -1,5 +1,5 @@
 //! Google Generative Language API backend (Gemini). Non-streaming only.
-//! Differs from OpenAI in: API key in URL query string (not header),
+//! Differs from OpenAI in: API key in the `x-goog-api-key` header,
 //! system_instruction + contents wire shape, usageMetadata for tokens.
 //! See P4 plan task 3.
 
@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use async_trait::async_trait;
+use reqwest::header::HeaderValue;
 use serde::{Deserialize, Serialize};
 
 use super::{BackendError, ChatBackend, ChatRequest, ChatResponse, ChatStream, Usage};
@@ -27,9 +28,16 @@ impl GeminiBackend {
             .expect("reqwest client build");
         Self {
             endpoint: endpoint.trim_end_matches('/').into(),
-            api_key: api_key.into(),
+            api_key: api_key.trim().into(),
             http,
         }
+    }
+
+    fn key_header(&self) -> Result<HeaderValue, BackendError> {
+        let mut key = HeaderValue::from_str(&self.api_key)
+            .map_err(|_| BackendError::MalformedApiKey { provider: "gemini" })?;
+        key.set_sensitive(true);
+        Ok(key)
     }
 }
 
@@ -91,8 +99,8 @@ struct ApiUsage {
 impl ChatBackend for GeminiBackend {
     async fn generate(&self, req: ChatRequest<'_>) -> Result<ChatResponse> {
         let url = format!(
-            "{}/v1beta/models/{}:generateContent?key={}",
-            self.endpoint, req.model, self.api_key
+            "{}/v1beta/models/{}:generateContent",
+            self.endpoint, req.model
         );
 
         let body = ApiRequest {
@@ -107,6 +115,8 @@ impl ChatBackend for GeminiBackend {
         let resp = self
             .http
             .post(&url)
+            // Not `?key=`: reqwest prints the URL in its errors.
+            .header("x-goog-api-key", self.key_header()?)
             .header("content-type", "application/json")
             .json(&body)
             .send()
@@ -207,7 +217,7 @@ fn map_error(status: reqwest::StatusCode, raw_body: &str, model: &str) -> anyhow
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wiremock::matchers::{method, path, query_param};
+    use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     fn req<'a>(model: &'a str, user: &'a str) -> ChatRequest<'a> {
@@ -291,11 +301,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn generate_request_puts_api_key_in_query_string() {
+    async fn generate_request_sends_the_api_key_only_as_a_header() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/v1beta/models/gemini-pro-3:generateContent"))
-            .and(query_param("key", "synthetic-key"))
+            .and(header("x-goog-api-key", "synthetic-key"))
             .respond_with(
                 ResponseTemplate::new(200)
                     .insert_header("content-type", "application/json")
@@ -308,12 +318,76 @@ mod tests {
         let r = b.generate(req("gemini-pro-3", "hi")).await;
         assert!(
             r.is_ok(),
-            "request should succeed when key matches the query_param matcher"
+            "request should succeed when the key matches the header matcher"
         );
+        let seen = server.received_requests().await.unwrap();
+        assert_eq!(seen[0].url.query(), None);
     }
 
-    /// The key is in the URL, so a followed redirect hands it over as
-    /// `Referer`, along with the body on a 307.
+    /// reqwest names the URL in its errors, and the retry layer logs them.
+    #[tokio::test]
+    async fn a_network_failure_does_not_show_the_key() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(30)))
+            .mount(&server)
+            .await;
+        let b = GeminiBackend::new(&server.uri(), "synthetic-key", Duration::from_millis(200));
+        let err = b.generate(req("gemini-test", "hi")).await.unwrap_err();
+        assert!(
+            matches!(
+                err.downcast_ref::<BackendError>(),
+                Some(BackendError::Network { source, .. }) if source.is_timeout()
+            ),
+            "got: {err:?}"
+        );
+        // Debug also covers the source's own fields.
+        for shown in [format!("{err:#}"), format!("{err:?}")] {
+            assert!(!shown.contains("synthetic-key"), "key leaked: {shown}");
+        }
+    }
+
+    /// Env vars and the Keychain can hand over a key with a trailing newline,
+    /// which a header value cannot carry.
+    #[tokio::test]
+    async fn whitespace_around_the_key_is_dropped() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(header("x-goog-api-key", "synthetic-key"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                r#"{"candidates":[{"content":{"parts":[{"text":"ok"}]}}],"usageMetadata":{}}"#,
+            ))
+            .mount(&server)
+            .await;
+        let b = GeminiBackend::new(&server.uri(), " synthetic-key\r\n", Duration::from_secs(5));
+        let r = b.generate(req("gemini-test", "hi")).await.unwrap();
+        assert_eq!(r.text, "ok");
+    }
+
+    #[tokio::test]
+    async fn a_key_no_header_can_carry_is_reported_as_a_bad_key() {
+        let server = MockServer::start().await;
+        let b = GeminiBackend::new(&server.uri(), "synthetic\nkey", Duration::from_secs(5));
+        let err = b.generate(req("gemini-test", "hi")).await.unwrap_err();
+        assert!(
+            matches!(
+                err.downcast_ref::<BackendError>(),
+                Some(BackendError::MalformedApiKey { provider: "gemini" })
+            ),
+            "got: {err:?}"
+        );
+        assert!(!format!("{err:?}").contains("synthetic"), "got: {err:?}");
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_key_header_is_marked_sensitive() {
+        let b = GeminiBackend::new("http://unused", "synthetic-key", Duration::from_secs(5));
+        assert!(b.key_header().unwrap().is_sensitive());
+    }
+
+    /// A followed redirect would hand over the key header, along with the
+    /// body on a 307.
     #[tokio::test]
     async fn a_redirect_to_another_origin_is_not_followed() {
         let dest = MockServer::start().await;

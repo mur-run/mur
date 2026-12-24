@@ -111,6 +111,12 @@ pub enum BackendError {
     #[error("provider {provider} returned 401: invalid or missing API key")]
     Unauthorized { provider: &'static str },
 
+    /// The key cannot be sent as a header, so no request was made.
+    #[error(
+        "the API key for {provider} contains a line break or another character that cannot be sent; check the stored key"
+    )]
+    MalformedApiKey { provider: &'static str },
+
     #[error("provider {provider} returned 429: rate limited (retry-after: {retry_after_secs:?}s)")]
     RateLimited {
         provider: &'static str,
