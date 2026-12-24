@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, bail};
 use mur_common::deps::registry::CuratedRecipe;
 
-use super::provision::{LIGHTPANDA_RELATIVE, render_binaries};
+use super::provision::{LIGHTPANDA_RELATIVE, chrome_fallback_binary, render_binaries};
 
 mod engine;
 pub use engine::*;
@@ -504,7 +504,7 @@ fn report_l2(output: &mut dyn Write, engine: RenderEngine, outcome: &L2Outcome) 
             if engine == RenderEngine::Lightpanda {
                 writeln!(
                     output,
-                    "    the gateway will still pick lightpanda and will not fall back to Chrome."
+                    "    the gateway will still try lightpanda first on every page."
                 )?;
             }
         }
@@ -576,6 +576,28 @@ fn run_install_plan(
     }
 }
 
+/// Say whether pages Lightpanda cannot read have a Chrome to fall back to. The
+/// version check only starts the binary; it opens no page.
+fn report_chrome_fallback(output: &mut dyn Write, run: Runner<'_>) -> Result<()> {
+    if !cfg!(unix) {
+        return Ok(());
+    }
+    writeln!(
+        output,
+        "Chrome fallback (for pages Lightpanda cannot read):"
+    )?;
+    match chrome_fallback_binary() {
+        Some(bin) => {
+            smoke(output, &[bin], run)?;
+        }
+        None => writeln!(
+            output,
+            "  – not installed. `mur browser setup` installs it; then rerun `mur deep-research setup`."
+        )?,
+    }
+    Ok(())
+}
+
 /// Wizard hook, called only after the user said `yes` to the browser grant.
 ///
 /// Found → L1 + L2. Missing → print the `plan` (Lightpanda, or npm only where
@@ -624,7 +646,7 @@ pub fn ensure_render_browser(
     writeln!(output, "Render browser smoke test:")?;
     let passed = smoke(output, &bins, run)?;
     render_check(output, mur_home, &passed, exec)?;
-    Ok(())
+    report_chrome_fallback(output, run)
 }
 
 /// `mur deep-research doctor`: read-only. Reports, runs L1, and prints the
@@ -672,7 +694,7 @@ pub fn doctor(
             "  (version check only — add --render for a real render of a local page)"
         )?,
     }
-    Ok(())
+    report_chrome_fallback(output, run)
 }
 
 #[cfg(test)]

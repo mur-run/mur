@@ -47,6 +47,7 @@ fn lightpanda_command_forces_empty_args() {
         chrome_stealth_args: "--no-sandbox".into(),
         render_engine: crate::browser::RenderEngine::AgentBrowser,
         obscura_path: None,
+        chromium_path: None,
     };
     let argv = build_fetch_argv("https://example.com", &cfg, false);
     // lightpanda tier MUST pass --args "" and --executable-path, and MUST NOT carry stealth args
@@ -69,6 +70,7 @@ fn chrome_tier_carries_stealth_args() {
         chrome_stealth_args: "--no-sandbox,--disable-blink-features=AutomationControlled".into(),
         render_engine: crate::browser::RenderEngine::AgentBrowser,
         obscura_path: None,
+        chromium_path: None,
     };
     let argv = build_fetch_argv("https://example.com", &cfg, true);
     assert!(
@@ -89,6 +91,7 @@ fn preflight_degrades_when_lightpanda_missing() {
         chrome_stealth_args: String::new(),
         render_engine: crate::browser::RenderEngine::AgentBrowser,
         obscura_path: None,
+        chromium_path: None,
     };
     // With no lightpanda path, preflight must not claim Full.
     assert!(!matches!(
@@ -104,6 +107,7 @@ fn preflight_full_when_all_present() {
         chrome_stealth_args: String::new(),
         render_engine: crate::browser::RenderEngine::AgentBrowser,
         obscura_path: None,
+        chromium_path: None,
     };
     assert!(matches!(
         preflight_from_versions(true, Some("0.31.1"), &cfg),
@@ -118,6 +122,7 @@ fn preflight_reports_too_old_version() {
         chrome_stealth_args: String::new(),
         render_engine: crate::browser::RenderEngine::AgentBrowser,
         obscura_path: None,
+        chromium_path: None,
     };
     assert!(matches!(
         preflight_from_versions(true, Some("0.27.0"), &cfg),
@@ -132,6 +137,7 @@ fn preflight_flags_missing_obscura() {
         chrome_stealth_args: String::new(),
         render_engine: RenderEngine::Obscura,
         obscura_path: Some("/nonexistent/obscura".into()),
+        chromium_path: None,
     };
     assert_eq!(preflight(&cfg), Preflight::ObscuraMissing);
 }
@@ -143,6 +149,7 @@ fn preflight_flags_missing_lightpanda_native() {
         chrome_stealth_args: String::new(),
         render_engine: RenderEngine::Lightpanda,
         obscura_path: None,
+        chromium_path: None,
     };
     assert_eq!(preflight(&none_path), Preflight::LightpandaMissing);
 
@@ -160,6 +167,7 @@ fn preflight_missing_when_absent() {
         chrome_stealth_args: String::new(),
         render_engine: crate::browser::RenderEngine::AgentBrowser,
         obscura_path: None,
+        chromium_path: None,
     };
     assert!(matches!(
         preflight_from_versions(false, None, &cfg),
@@ -177,6 +185,7 @@ fn preflight_unparseable_version_is_not_full() {
         chrome_stealth_args: String::new(),
         render_engine: crate::browser::RenderEngine::AgentBrowser,
         obscura_path: None,
+        chromium_path: None,
     };
     let pf = preflight_from_versions(true, None, &cfg);
     assert!(!matches!(pf, Preflight::Full));
@@ -266,6 +275,7 @@ fn plan_render_dispatches_on_engine() {
         chrome_stealth_args: "--no-sandbox".into(),
         render_engine: RenderEngine::AgentBrowser,
         obscura_path: None,
+        chromium_path: None,
     };
     let (bin, _argv, tier) = plan_render(
         "https://example.com",
@@ -307,6 +317,7 @@ fn plan_render_dispatches_lightpanda() {
         chrome_stealth_args: String::new(),
         render_engine: RenderEngine::Lightpanda,
         obscura_path: None,
+        chromium_path: None,
     };
     let (bin, argv, tier) = plan_render(
         "https://example.com",
@@ -331,6 +342,7 @@ fn lightpanda_escalation_switches_to_agent_browser_chrome() {
         chrome_stealth_args: "--no-sandbox".into(),
         render_engine: RenderEngine::Lightpanda,
         obscura_path: None,
+        chromium_path: None,
     };
     let (bin, argv, tier) = plan_render(
         "https://example.com",
@@ -357,6 +369,7 @@ fn agent_browser_available_checks_path_and_disk() {
         chrome_stealth_args: String::new(),
         render_engine: RenderEngine::Lightpanda,
         obscura_path: None,
+        chromium_path: None,
     };
     // bare name resolvable on PATH
     assert!(agent_browser_available(&base));
@@ -382,6 +395,7 @@ fn agent_browser_argv_opens_then_reads_the_page_in_one_batch() {
         chrome_stealth_args: String::new(),
         render_engine: RenderEngine::AgentBrowser,
         obscura_path: None,
+        chromium_path: None,
     };
     let argv = build_fetch_argv("https://example.com/?q=it's\\x", &cfg, true);
     assert!(argv.iter().any(|a| a == "--json"));
@@ -454,6 +468,42 @@ fn an_old_or_unreadable_agent_browser_is_refused_with_the_upgrade_command() {
     assert!(too_old_message(None).is_some());
     assert_eq!(too_old_message(Some("0.28.0")), None);
     assert_eq!(too_old_message(Some("0.45.1")), None);
+}
+
+#[tokio::test]
+async fn every_page_request_is_screened_not_just_the_first() {
+    let deny = ["blocked.example".to_string()];
+    let screen = RequestScreen::new(&deny);
+    for refused in [
+        "http://127.0.0.1:8080/",
+        "http://169.254.169.254/latest/meta-data/",
+        "https://blocked.example/x.js",
+        "file:///etc/passwd",
+        "not a url",
+    ] {
+        assert!(!screen.allows(refused).await, "{refused}");
+    }
+    assert!(screen.allows("http://1.1.1.1/").await);
+    assert!(screen.allows("data:text/css,a{}").await);
+    // Asked again: the remembered verdict is the same one.
+    assert!(!screen.allows("http://127.0.0.1:8080/other").await);
+}
+
+#[tokio::test]
+async fn asking_for_chrome_without_one_says_how_to_install_it() {
+    let cfg = BrowserCfg {
+        agent_browser_bin: "/nonexistent/agent-browser".into(),
+        lightpanda_path: Some("/x/lightpanda".into()),
+        chrome_stealth_args: String::new(),
+        render_engine: RenderEngine::Lightpanda,
+        obscura_path: None,
+        chromium_path: None,
+    };
+    let got = fetch_rendered("http://1.1.1.1/", &[], &cfg, true, Duration::from_secs(5)).await;
+    match got {
+        Err(FetchError::Http(m)) => assert!(m.contains("mur browser setup"), "{m}"),
+        other => panic!("{other:?}"),
+    }
 }
 
 /// Stand-in browsers, so the spawn path runs without a real one.

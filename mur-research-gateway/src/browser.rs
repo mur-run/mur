@@ -1,19 +1,25 @@
 // mur-research-gateway/src/browser.rs
 //
-// Escalation tiers 2 (agent-browser --engine lightpanda) and 3 (--engine
-// chrome), plus `preflight`. Drives `agent-browser` as a subprocess — see
-// docs/superpowers/specs/2026-07-09-mur-native-deep-research-design.md §5.
+// Escalation tiers 2 (Lightpanda or Obscura) and 3 (Chrome), plus `preflight`.
+// Chrome is the Chromium `mur browser` installs, driven directly (see
+// `chromium`); the `agent-browser` wrapper is used only when it is configured
+// or when that Chromium is not installed.
 // `search` now rides the tier-1 HTTP path (see `fetcher::search_tier1`) — no
 // browser subprocess involved.
 //
-// LOAD-BEARING: the egress proxy only sees tier-1 (reqwest) connections; the
-// browser subprocess opens its own connections the proxy cannot observe.
-// Therefore `deny_hosts` + the SSRF guard MUST be enforced here, in gateway
+// LOAD-BEARING: an `agent-browser` subprocess opens its own connections, which
+// the egress proxy cannot observe. Therefore `deny_hosts` + the SSRF guard MUST be enforced here, in gateway
 // code, BEFORE spawning agent-browser — never delegate that to the proxy.
 
 use crate::fetcher::{self, FetchError, FetchResult};
+use crate::net_guard::GuardReject;
+use std::collections::HashMap;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+
+#[cfg(unix)]
+mod chromium;
 
 /// Which subprocess renders JS pages for tier-2/3 `fetch`.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -40,6 +46,9 @@ pub struct BrowserCfg {
     /// Path to the `obscura` binary; the sibling `obscura-worker` must live
     /// beside it. Only consulted when `render_engine == Obscura`.
     pub obscura_path: Option<String>,
+    /// The headless Chromium `mur browser` installed, if any: the Chrome tier
+    /// behind native Lightpanda.
+    pub chromium_path: Option<String>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -484,8 +493,9 @@ pub fn agent_browser_available(cfg: &BrowserCfg) -> bool {
 /// (proxy passed in) → unit-testable without spawning. obscura is a single
 /// engine, so `want_chrome` is ignored and its tier is always 2. Native
 /// lightpanda is tier 2 normally, but under `want_chrome` it escalates by
-/// handing the retry to the agent-browser wrapper's chrome tier (#1473) — it
-/// has no Chrome of its own. The agent-browser path keeps the
+/// handing the retry to the agent-browser wrapper's chrome tier (#1473). That
+/// arm is reached only without an installed Chromium: `fetch_rendered` drives
+/// that one itself. The agent-browser path keeps the
 /// lightpanda(2)/chrome(3) split.
 fn plan_render(
     url: &str,
@@ -549,6 +559,19 @@ pub async fn fetch_rendered(
         .await
         .map_err(FetchError::Guard)?;
     let proxy = render_proxy_flag();
+    if want_chrome && cfg.render_engine == RenderEngine::Lightpanda {
+        #[cfg(unix)]
+        if let Some(exe) = &cfg.chromium_path {
+            return fetch_with_chromium(exe, &screened, deny, cfg, proxy.as_deref(), timeout).await;
+        }
+        if !agent_browser_available(cfg) {
+            return Err(FetchError::Http(
+                "Chrome is not installed. `mur browser setup` installs it; then run \
+                 `mur deep-research setup` to let the workers use it."
+                    .into(),
+            ));
+        }
+    }
     let (bin, argv, tier) = plan_render(
         screened.as_str(),
         cfg,
@@ -569,6 +592,74 @@ pub async fn fetch_rendered(
         text,
         tier,
     })
+}
+
+#[cfg(unix)]
+async fn fetch_with_chromium(
+    exe: &str,
+    url: &url::Url,
+    deny: &[String],
+    cfg: &BrowserCfg,
+    proxy: Option<&str>,
+    timeout: Duration,
+) -> Result<FetchResult, FetchError> {
+    let screen = RequestScreen::new(deny);
+    let page = chromium::render(
+        exe,
+        url.as_str(),
+        proxy,
+        &cfg.chrome_stealth_args,
+        timeout,
+        async |requested: &str| screen.allows(requested).await,
+    )
+    .await?;
+    Ok(FetchResult {
+        url: url.to_string(),
+        status: 200,
+        title: page.title,
+        text: page.text,
+        tier: 3,
+    })
+}
+
+/// Applies the SSRF guard to every request a page makes. One page asks the
+/// same few hosts over and over, so each verdict is remembered.
+struct RequestScreen<'a> {
+    deny: &'a [String],
+    seen: Mutex<HashMap<String, bool>>,
+}
+
+impl<'a> RequestScreen<'a> {
+    fn new(deny: &'a [String]) -> Self {
+        Self {
+            deny,
+            seen: Mutex::default(),
+        }
+    }
+
+    async fn allows(&self, raw: &str) -> bool {
+        let Ok(url) = url::Url::parse(raw) else {
+            return false;
+        };
+        // Built by the page itself; nothing leaves the browser.
+        if matches!(url.scheme(), "data" | "blob") {
+            return true;
+        }
+        let origin = url.origin().ascii_serialization();
+        let known = self.seen.lock().ok().and_then(|s| s.get(&origin).copied());
+        if let Some(verdict) = known {
+            return verdict;
+        }
+        let verdict = fetcher::screen_url_blocking(raw, self.deny).await;
+        let allowed = verdict.is_ok();
+        // A failed lookup may be momentary; the other verdicts are not.
+        if verdict.as_ref().err() != Some(&GuardReject::Unresolvable)
+            && let Ok(mut seen) = self.seen.lock()
+        {
+            seen.insert(origin, allowed);
+        }
+        allowed
+    }
 }
 
 #[cfg(test)]

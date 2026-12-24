@@ -9,6 +9,7 @@ publish = false
 description = "MCP stdio proxy + recorder between a MUR agent and @playwright/mcp (mur browser …)"
 
 [dependencies]
+mur-common = { path = "../mur-common" }
 tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

@@ -916,7 +916,7 @@ fn a_failed_lightpanda_render_warns_but_never_fails_setup() {
     assert!(r.is_ok(), "spec D5: a failed smoke test never fails setup");
     let out = String::from_utf8(out).unwrap();
     assert!(out.contains("did not run its script"), "{out}");
-    assert!(out.contains("will not fall back to Chrome"), "{out}");
+    assert!(out.contains("will still try lightpanda first"), "{out}");
 }
 
 #[test]

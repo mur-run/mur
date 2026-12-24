@@ -42,17 +42,18 @@ fn keep_first_failure(
 /// Can this config escalate a failed tier-2 render to Chrome (tier 3)?
 ///
 /// - `AgentBrowser`: yes, that wrapper owns the lightpanda(2)→chrome(3) split.
-/// - `Lightpanda` (native): yes, but only when the `agent-browser` wrapper is
-///   actually installed — native lightpanda cannot reach Chrome itself, so
-///   `plan_render` hands the retry to the wrapper's chrome tier (#1473). With
-///   no wrapper on disk there is nothing to escalate TO, so stay on tier 2
-///   rather than spawn a binary that isn't there.
+/// - `Lightpanda` (native): yes, when there is a Chrome to escalate to: the
+///   Chromium `mur browser` installs, or else the `agent-browser` wrapper
+///   (#1473). With neither on disk, stay on tier 2 rather than spawn a binary
+///   that isn't there.
 /// - `Obscura`: no. It is a single embedded engine, so re-rendering with
 ///   `want_chrome: true` would just run obscura again (a wasted spawn).
 pub(crate) fn render_can_escalate(cfg: &BrowserCfg) -> bool {
     match cfg.render_engine {
         browser::RenderEngine::AgentBrowser => true,
-        browser::RenderEngine::Lightpanda => browser::agent_browser_available(cfg),
+        browser::RenderEngine::Lightpanda => {
+            (cfg!(unix) && cfg.chromium_path.is_some()) || browser::agent_browser_available(cfg)
+        }
         browser::RenderEngine::Obscura => false,
     }
 }
@@ -332,6 +333,7 @@ mod tests {
             chrome_stealth_args: String::new(),
             render_engine,
             obscura_path: None,
+            chromium_path: None,
         }
     }
 
@@ -355,8 +357,17 @@ mod tests {
         assert!(render_can_escalate(&lp));
     }
 
+    #[cfg(unix)]
     #[test]
-    fn native_lightpanda_does_not_escalate_without_agent_browser() {
+    fn native_lightpanda_escalates_to_an_installed_chromium_without_agent_browser() {
+        let mut lp = browser_cfg(crate::browser::RenderEngine::Lightpanda);
+        lp.agent_browser_bin = "/nonexistent/agent-browser".into();
+        lp.chromium_path = Some("/x/chrome-headless-shell".into());
+        assert!(render_can_escalate(&lp));
+    }
+
+    #[test]
+    fn native_lightpanda_does_not_escalate_without_any_chrome() {
         // Nothing to escalate INTO — must stay on tier 2 rather than spawn a
         // binary that isn't installed.
         let mut lp = browser_cfg(crate::browser::RenderEngine::Lightpanda);
