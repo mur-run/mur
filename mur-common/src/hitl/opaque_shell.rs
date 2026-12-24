@@ -33,10 +33,18 @@ const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "ash"];
 
 /// Is any command in `cmd` an opaque shell invocation?
 pub(super) fn is_opaque_shell(cmd: &str) -> bool {
-    let visible = visible_vars(cmd);
-    segments(cmd)
-        .iter()
-        .any(|(seg, piped)| segment_is_opaque(seg, *piped, &visible))
+    in_any_spelling(cmd, |cmd| {
+        let visible = visible_vars(cmd);
+        segments(cmd)
+            .iter()
+            .any(|(seg, piped)| segment_is_opaque(seg, *piped, &visible))
+    })
+}
+
+/// Does `test` hold for `cmd` as written, or with its words' needless quoting
+/// removed (`"eval" $X`, `\bash -c "$X"`)? Either one is enough.
+fn in_any_spelling(cmd: &str, test: impl Fn(&str) -> bool) -> bool {
+    test(cmd) || super::quoting::plain_words(cmd).is_some_and(|plain| test(&plain))
 }
 
 /// Variables whose value is literal text in `cmd` itself (`M=/bin/mur`,
@@ -328,6 +336,10 @@ fn strip_launchers<'a>(mut words: &'a [&'a str]) -> Option<(&'a [&'a str], Optio
 /// way to reach the refused effect in another spelling. Launchers
 /// (`env`, `nohup`, …) are seen through, as in [`is_opaque_shell`].
 pub(super) fn runs_interpreter(cmd: &str) -> bool {
+    in_any_spelling(cmd, any_segment_runs_interpreter)
+}
+
+fn any_segment_runs_interpreter(cmd: &str) -> bool {
     segments(cmd).iter().any(|(seg, _)| {
         let words: Vec<&str> = seg
             .split_whitespace()
