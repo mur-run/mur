@@ -179,6 +179,7 @@ mod tests {
                     allowed_dirs: vec![],
                 },
                 pty: false,
+                vlc: false,
             },
             syscalls: Default::default(),
             ssh: Default::default(),

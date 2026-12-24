@@ -51,19 +51,37 @@ pub struct RefreshCtx {
 
 /// What a [`RefreshCtx`] still has to write back. One write runs at a time and
 /// takes the newest values, so a slow one cannot undo a later one.
-#[derive(Default)]
 pub struct Saves {
-    /// The `(refresh, access)` tokens not yet handed to the keychain.
+    /// The `(refresh, access)` tokens not yet handed to the keychain. Holding
+    /// an access token means a writer that will take both is already queued.
     pending: Mutex<(Option<String>, Option<String>)>,
     writing: tokio::sync::Mutex<()>,
+    /// How long a refresh waits for its write; [`SAVE_WAIT`] outside tests.
+    wait: Duration,
     /// Set once the "replacement cannot be saved" warning has been logged.
     unsaved_warned: AtomicBool,
 }
 
+impl Default for Saves {
+    fn default() -> Self {
+        Self {
+            pending: Default::default(),
+            writing: Default::default(),
+            wait: SAVE_WAIT,
+            unsaved_warned: Default::default(),
+        }
+    }
+}
+
 impl RefreshCtx {
     /// Adopt the tokens a refresh returned: use a replacement refresh token
-    /// from now on, and persist what changed so a restart reads live tokens.
-    async fn adopt(self: &Arc<Self>, current: &mut String, tokens: &crate::oauth::Tokens) {
+    /// from now on, and start persisting what changed so a restart reads live
+    /// tokens. Returns the write if it is worth waiting for (see [`Self::save`]).
+    fn adopt(
+        self: &Arc<Self>,
+        current: &mut String,
+        tokens: &crate::oauth::Tokens,
+    ) -> Option<tokio::task::JoinHandle<()>> {
         // A response without a refresh token means the current one stays valid.
         if let Some(new) = tokens.refresh_token.as_ref().filter(|t| !t.is_empty()) {
             // Only the keychain can be written back to.
@@ -81,14 +99,17 @@ impl RefreshCtx {
             current.clone_from(new);
             self.saves.pending.lock().unwrap().0 = Some(new.clone());
         }
-        self.saves.pending.lock().unwrap().1 = Some(tokens.access_token.clone());
-        self.save().await;
+        let access = Some(tokens.access_token.clone());
+        let queued = std::mem::replace(&mut self.saves.pending.lock().unwrap().1, access);
+        // A queued writer takes these values too. Starting another each time
+        // would pile up tasks for as long as the keychain hangs.
+        if queued.is_some() { None } else { self.save() }
     }
 
-    /// Write what is pending, waiting at most [`SAVE_WAIT`] for it.
-    async fn save(self: &Arc<Self>) {
-        // Held already: an earlier write outlived its wait, so do not wait too.
-        let stuck = self.saves.writing.try_lock().is_err();
+    /// Start writing what is pending. `None` if an earlier write is still
+    /// running: it may be stuck, so do not wait behind it.
+    fn save(self: &Arc<Self>) -> Option<tokio::task::JoinHandle<()>> {
+        let busy = self.saves.writing.try_lock().is_err();
         let ctx = self.clone();
         // Its own task: giving up on the wait must not let a second write start.
         let write = tokio::spawn(async move {
@@ -102,10 +123,15 @@ impl RefreshCtx {
                 persist(&ctx.access_token_ref, &t, "access").await;
             }
         });
-        if !stuck && tokio::time::timeout(SAVE_WAIT, write).await.is_err() {
+        (!busy).then_some(write)
+    }
+
+    /// Give `write` [`Saves::wait`] to finish, then leave it to itself.
+    async fn wait_for(&self, write: tokio::task::JoinHandle<()>) {
+        let wait = self.saves.wait;
+        if tokio::time::timeout(wait, write).await.is_err() {
             tracing::warn!(
-                "the keychain has not saved the refreshed MCP tokens after {}s; if it never does, a reconnect may need a new login",
-                SAVE_WAIT.as_secs()
+                "the keychain has not saved the refreshed MCP tokens after {wait:?}; if it never does, a reconnect may need a new login"
             );
         }
     }
@@ -113,7 +139,8 @@ impl RefreshCtx {
 
 /// Best-effort write back to the keychain (it may be locked or sandboxed off):
 /// this connection already holds the token, so a failure only shows on the
-/// next one (a restart or a config reload). Say so now. Never logs the value.
+/// next one (a restart or a config reload). Say so now. A failed write is not
+/// retried; only a later refresh writes again. Never logs the value.
 async fn persist(to: &mur_common::secret::SecretRef, value: &str, which: &str) {
     if let mur_common::secret::SecretRef::Keychain { service, account } = to
         && let Err(e) = mur_common::secret::keychain_set(service, account, value).await
@@ -152,7 +179,12 @@ async fn renew_bearer(
     match answer {
         Ok(tokens) => {
             *bearer.lock().unwrap() = Some(tokens.access_token.clone());
-            ctx.adopt(&mut refresh_token, &tokens).await;
+            let write = ctx.adopt(&mut refresh_token, &tokens);
+            // Other calls need only the new token, not the keychain.
+            drop(refresh_token);
+            if let Some(write) = write {
+                ctx.wait_for(write).await;
+            }
             true
         }
         Err(e) => {

@@ -231,6 +231,14 @@ mur pty capture demo-l9f31c2ab                  # what the screen shows now
 mur pty stop demo-l9f31c2ab
 ```
 
+Controlling VLC (opening videos, playback, explaining the frame on screen) is
+also off by default, and macOS only for now. The agent gets a VLC of its own that
+can read only the files the agent may read:
+
+```bash
+mur agent perm allow-vlc coach                  # asks you for a literal yes; restart to apply
+```
+
 → [Security and permissions](docs/guide/security.md)
 
 ### 17:00 · Wherever you are.

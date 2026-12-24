@@ -157,6 +157,12 @@ pub enum StreamMsg {
         channel_id: String,
         parked: super::bg_turn::Parked,
     },
+    /// What the runtime was doing in the conversation this session resumed.
+    OpenState {
+        channel_id: String,
+        asked: super::open_notice::Asked,
+        state: super::open_notice::OpenState,
+    },
 }
 
 impl StreamMsg {
@@ -187,7 +193,8 @@ impl StreamMsg {
             | StreamMsg::SshCard(_)
             | StreamMsg::BrowserCard(_)
             | StreamMsg::BgResult { .. }
-            | StreamMsg::BusyParked { .. } => None,
+            | StreamMsg::BusyParked { .. }
+            | StreamMsg::OpenState { .. } => None,
         }
     }
 }

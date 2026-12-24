@@ -38,6 +38,9 @@ pub(super) fn strip_heredocs(cmd: &str) -> Option<(String, Vec<Heredoc>)> {
     loop {
         let Some(pos) = find_heredoc_op(&rest) else {
             line.push_str(&rest);
+            if !docs.is_empty() && has_complex_expansion(&line) {
+                return None;
+            }
             return Some((line, docs));
         };
         line.push_str(&rest[..pos]);
@@ -120,7 +123,7 @@ fn split_heredoc_tag(s: &str) -> Option<(String, bool, usize)> {
         return Some((s[1..end].to_string(), true, end + 1));
     }
     let end = s
-        .find(|c: char| c.is_whitespace() || c == ';' || c == '&' || c == '|')
+        .find(|c: char| super::is_blank(c) || matches!(c, '\n' | ';' | '&' | '|'))
         .unwrap_or(s.len());
     if end == 0 {
         return None;
@@ -144,6 +147,18 @@ fn stays_open(line: &str) -> bool {
         }
     }
     quote.is_some() || parens > 0
+}
+
+/// Does `line` hold a `${…}` other than plain `${name}`, or a `$[…]`? Bash
+/// reads these across lines and takes a `<<` inside one as text, so either
+/// can move a body or make one that is not there.
+fn has_complex_expansion(line: &str) -> bool {
+    let plain_name = |after: &str| {
+        after.split_once('}').is_some_and(|(name, _)| {
+            !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        })
+    };
+    line.contains("$[") || line.split("${").skip(1).any(|after| !plain_name(after))
 }
 
 /// Split a heredoc body at its terminator: a line that is exactly the tag,

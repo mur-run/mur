@@ -446,6 +446,7 @@ fn default_entitlements_custom() -> Entitlements {
                 allowed_dirs: vec![],
             },
             pty: false,
+            vlc: false,
         },
         syscalls: SyscallsEntitlement {
             mode: "default".into(),
