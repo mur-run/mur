@@ -220,7 +220,7 @@ impl Scanner {
     /// dropped; any other body is copied through so the tier scan sees it.
     fn take_bodies<'a>(&mut self, mut rest: &'a str) -> Option<&'a str> {
         for p in std::mem::take(&mut self.pending) {
-            let (body_end, term_end) = terminator(rest, &p)?;
+            let (body_end, term_end) = terminator(rest, &p.delim, p.dash)?;
             if !p.quoted && EXPANSIONS.iter().any(|e| rest[..body_end].contains(e)) {
                 return None;
             }
@@ -272,7 +272,7 @@ fn is_head(head: &str, names: &[&str]) -> bool {
 /// The delimiter word at the start of `rest`, quote-removed the way bash does
 /// it: `(word, was any part quoted, bytes spanned)`. Only blanks, newline and
 /// operators end it — a carriage return is part of the word, as in bash.
-fn delimiter(rest: &str) -> Option<(String, bool, usize)> {
+pub(super) fn delimiter(rest: &str) -> Option<(String, bool, usize)> {
     let mut delim = String::new();
     let mut quoted = false;
     let mut chars = rest.char_indices();
@@ -327,18 +327,18 @@ fn delimiter(rest: &str) -> Option<(String, bool, usize)> {
 /// `(body end, terminator line end)` in `rest`: the first line that IS the
 /// delimiter — exactly, or after leading tabs for `<<-`. Never trimmed
 /// otherwise: bash treats `  EOF` as body.
-fn terminator(rest: &str, p: &Pending) -> Option<(usize, usize)> {
+pub(super) fn terminator(rest: &str, delim: &str, dash: bool) -> Option<(usize, usize)> {
     let mut pos = 0;
     while pos < rest.len() {
         let line_end = rest[pos..].find('\n').map_or(rest.len(), |i| pos + i);
         let line = &rest[pos..line_end];
-        let line = if p.dash {
+        let line = if dash {
             line.trim_start_matches('\t')
         } else {
             line
         };
         let next = (line_end + 1).min(rest.len());
-        if line == p.delim {
+        if line == delim {
             return Some((pos, next));
         }
         pos = next;
