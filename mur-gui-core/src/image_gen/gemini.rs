@@ -19,9 +19,9 @@ pub struct GeminiImageGenProvider {
 impl GeminiImageGenProvider {
     pub fn new(api_key: impl Into<String>, model: impl Into<String>) -> Self {
         Self {
-            api_key: api_key.into(),
+            api_key: api_key.into().trim().to_string(),
             model: model.into(),
-            // The key is in the URL: a followed redirect would leak it.
+            // A followed redirect would carry the API key with it.
             client: reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
@@ -34,6 +34,21 @@ impl GeminiImageGenProvider {
             "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent",
             self.model
         )
+    }
+
+    fn request(
+        &self,
+        body: &GenerateRequest<'_>,
+    ) -> Result<reqwest::RequestBuilder, ImageGenError> {
+        let mut key = reqwest::header::HeaderValue::from_str(&self.api_key)
+            .map_err(|_| ImageGenError::MalformedApiKey)?;
+        key.set_sensitive(true);
+        Ok(self
+            .client
+            .post(self.endpoint())
+            // Not `?key=`: reqwest prints the URL in its errors.
+            .header("x-goog-api-key", key)
+            .json(body))
     }
 }
 
@@ -127,15 +142,7 @@ impl ImageGenProvider for GeminiImageGenProvider {
             },
         };
 
-        let resp: GenerateResponse = self
-            .client
-            .post(self.endpoint())
-            .query(&[("key", &self.api_key)])
-            .json(&body)
-            .send()
-            .await?
-            .json()
-            .await?;
+        let resp: GenerateResponse = self.request(&body)?.send().await?.json().await?;
 
         if cancel.is_cancelled() {
             return Err(ImageGenError::Cancelled);
@@ -171,5 +178,40 @@ impl ImageGenProvider for GeminiImageGenProvider {
     fn estimated_cost_per_image_usd(&self) -> f64 {
         // Gemini 2.5 Flash image generation: approximately $0.003 per image.
         0.003
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build(key: &str) -> Result<reqwest::Request, ImageGenError> {
+        let body = GenerateRequest {
+            contents: vec![],
+            generation_config: GenConfig {
+                response_modalities: vec![],
+            },
+        };
+        let provider = GeminiImageGenProvider::new(key, "gemini-test");
+        Ok(provider.request(&body)?.build()?)
+    }
+
+    /// reqwest names the URL in its errors, so the key must not be in it.
+    #[test]
+    fn the_key_is_sent_only_as_a_sensitive_header() {
+        let req = build(" synthetic-key\n").unwrap();
+        assert_eq!(req.url().query(), None);
+        let sent = req.headers().get("x-goog-api-key").expect("key header");
+        assert_eq!(sent, "synthetic-key");
+        assert!(sent.is_sensitive());
+    }
+
+    #[test]
+    fn a_key_no_header_can_carry_is_reported_as_a_bad_key() {
+        let err = build("synthetic\nkey").unwrap_err();
+        assert!(
+            matches!(err, ImageGenError::MalformedApiKey),
+            "got: {err:?}"
+        );
     }
 }

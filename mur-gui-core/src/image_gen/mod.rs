@@ -50,6 +50,11 @@ impl CancelToken {
 pub enum ImageGenError {
     #[error("cancelled")]
     Cancelled,
+    /// The key cannot be sent as a header, so no request was made.
+    #[error(
+        "the API key contains a line break or another character that cannot be sent; check the stored key"
+    )]
+    MalformedApiKey,
     #[error("API error: {0}")]
     ApiError(String),
     #[error("network error: {0}")]
