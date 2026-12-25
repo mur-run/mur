@@ -1137,6 +1137,66 @@ mod turns {
         );
     }
 
+    /// A turn that waits for its conversation says so to the client watching
+    /// it, and says when the wait is over. One that never waits says nothing.
+    #[tokio::test]
+    async fn a_queued_turn_tells_its_client_when_it_waits_and_when_it_starts() {
+        let fx = Fx::new();
+        let gate = Arc::new(Semaphore::new(0));
+        let llm = Arc::new(Recorder {
+            gate: Some(Arc::clone(&gate)),
+            ..Default::default()
+        });
+        let runner = fx.runner(Arc::clone(&llm), None, 1);
+        let (one, two) = (
+            fx.spec("one", fx.human("one")),
+            fx.spec("two", fx.human("two")),
+        );
+        let two_id = two.task_id.clone().unwrap();
+        let (tx1, mut rx1) = tokio::sync::mpsc::channel(16);
+        let (tx2, mut rx2) = tokio::sync::mpsc::channel(16);
+        runner
+            .register_client_notifier(one.task_id.as_deref().unwrap(), tx1, true)
+            .await;
+        runner.register_client_notifier(&two_id, tx2, true).await;
+
+        let r = Arc::clone(&runner);
+        let holder = tokio::spawn(async move { r.run_sync(one).await });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while llm.entered.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the first turn reached the model");
+        let r = Arc::clone(&runner);
+        let waiter = tokio::spawn(async move { r.run_sync(two).await });
+
+        let queued = |on: bool| {
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "turn/queued",
+                "params": { "task_id": two_id, "queued": on },
+            })
+        };
+        let said = tokio::time::timeout(Duration::from_secs(5), rx2.recv())
+            .await
+            .expect("a queued turn says it waits");
+        assert_eq!(said, Some(queued(true)));
+        assert!(
+            rx2.try_recv().is_err(),
+            "still waiting: nothing more to say"
+        );
+
+        gate.add_permits(16);
+        reply_of(holder.await.expect("join"));
+        reply_of(waiter.await.expect("join"));
+        assert_eq!(rx2.try_recv().ok(), Some(queued(false)));
+        while let Ok(f) = rx1.try_recv() {
+            assert_ne!(f["method"], "turn/queued", "the first turn never waited");
+        }
+    }
+
     /// A turn cancelled while it waits for its conversation ends at once and
     /// gives its place back: the next message queues instead of being busy.
     #[tokio::test]
