@@ -33,7 +33,8 @@ pub fn validate_loopback_base_url(
     raw: &str,
     required_path: &str,
 ) -> Result<reqwest::Url, LlmError> {
-    let bad = |why: &str| LlmError::Http(format!("base_url {raw:?} rejected: {why}"));
+    let shown = crate::sandbox::reqwest_guard::url_origin(raw);
+    let bad = |why: &str| LlmError::Http(format!("base_url {shown} rejected: {why}"));
     let url = reqwest::Url::parse(raw).map_err(|e| bad(&e.to_string()))?;
     if url.scheme() != "http" {
         return Err(bad("scheme must be http (loopback only)"));
@@ -105,5 +106,23 @@ mod tests {
         assert!(validate_loopback_base_url("http://127.0.0.1:8088/codex/v1", "/v1").is_err());
         assert!(validate_loopback_base_url("http://127.0.0.1:8088/v1", "/codex/v1").is_err());
         assert!(validate_loopback_base_url("http://127.0.0.1:8088/v1/messages", "/v1").is_err());
+    }
+
+    /// The refusal is logged, and what it refuses may be a URL with a password.
+    #[test]
+    fn a_refusal_never_repeats_what_the_url_held() {
+        for bad in [
+            "http://user:s3cret@127.0.0.1:8088/v1",
+            "http://127.0.0.1:8088/v1?key=s3cret",
+            "http://127.0.0.1:8088/s3cret",
+            "https://user:s3cret@127.0.0.1:8088/v1",
+            "user:s3cret@127.0.0.1:8088/v1",
+            "http://user:s3cret@127.0.0.1:port/v1",
+        ] {
+            let e = validate_loopback_base_url(bad, "/v1")
+                .unwrap_err()
+                .to_string();
+            assert!(!e.contains("s3cret"), "{bad}: {e}");
+        }
     }
 }
