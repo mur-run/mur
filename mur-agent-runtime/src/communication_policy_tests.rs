@@ -440,6 +440,12 @@ fn an_unreadable_process_name_is_unknown_not_the_user() {
     );
 }
 
+/// How long a spawned process gets to show its own name to the kernel probe.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+const EXEC_NAME_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+const EXEC_NAME_POLL: std::time::Duration = std::time::Duration::from_millis(10);
+
 /// #2689 end to end, on the real kernel: a live process running under a
 /// runtime's name, with no lock anywhere naming it, is refused by a
 /// restricted list. Nothing is faked — `check` uses the production lineage
@@ -460,7 +466,15 @@ fn a_live_runtime_with_no_lock_is_refused_by_a_restricted_list() {
         .spawn()
         .expect("spawn the runtime-named process");
     let pid = child.id();
-    let probed = crate::hitl::shim_ticket::is_agent_runtime(pid);
+    // On Linux `spawn` can return before the kernel has published the new
+    // image's `comm`, so the child may still carry this test thread's name.
+    // Wait for the exec to land; a probe that never sees it still fails below.
+    let deadline = std::time::Instant::now() + EXEC_NAME_TIMEOUT;
+    let mut probed = crate::hitl::shim_ticket::is_agent_runtime(pid);
+    while probed != Some(true) && std::time::Instant::now() < deadline {
+        std::thread::sleep(EXEC_NAME_POLL);
+        probed = crate::hitl::shim_ticket::is_agent_runtime(pid);
+    }
     let policy = AcceptPolicy {
         accepts_from: list(&["notify_*"]),
         agents_dir: tmp.path().join("agents"),
