@@ -124,6 +124,15 @@ fn poll_while_runnable(
     }
 }
 
+/// A runnable process that may still write `name`'s lock: the service
+/// manager's, or `direct_pid` when the caller spawned one. Never `old_pid`.
+pub(super) fn fresh_pid(name: &str, direct_pid: Option<u32>, old_pid: Option<u32>) -> Option<u32> {
+    [managed_pid(name), direct_pid]
+        .into_iter()
+        .flatten()
+        .find(|pid| Some(*pid) != old_pid && pid_runnable(*pid))
+}
+
 /// The pid the service manager currently tracks for `name`, if any.
 #[cfg(target_os = "macos")]
 pub(super) fn managed_pid(name: &str) -> Option<u32> {
@@ -173,7 +182,14 @@ pub(super) fn managed_pid(_name: &str) -> Option<u32> {
 /// eventually write a lock. Fail open on a probe hiccup — never kick a healthy
 /// cold-starting agent because `ps` misbehaved; the slow-start window is
 /// bounded, so a wrongly-"runnable" zombie still gets kicked at the end.
+///
+/// A pid the kernel does not know is settled first, without `ps`: `ps -p` on a
+/// missing pid exits non-zero, which the fail-open arm would read as alive, and
+/// an agent sandbox may not be allowed to run `ps` at all.
 pub(super) fn pid_runnable(pid: u32) -> bool {
+    if pid_gone(pid) {
+        return false;
+    }
     match Command::new("ps")
         .args(["-o", "state=", "-p", &pid.to_string()])
         .output()
@@ -181,6 +197,19 @@ pub(super) fn pid_runnable(pid: u32) -> bool {
         Ok(o) if o.status.success() => ps_state_runnable(&String::from_utf8_lossy(&o.stdout)),
         _ => true,
     }
+}
+
+/// No such process. Any other `kill(pid, 0)` error (`EPERM`) is not proof.
+#[cfg(unix)]
+fn pid_gone(pid: u32) -> bool {
+    // SAFETY: signal 0 delivers nothing; it only checks the pid.
+    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
+#[cfg(not(unix))]
+fn pid_gone(_pid: u32) -> bool {
+    false
 }
 
 /// Parse `ps -o state=` output: a state other than `Z` (zombie) on a live
@@ -204,6 +233,17 @@ mod tests {
         assert!(ps_state_runnable("S"));
         assert!(ps_state_runnable("R+"));
         assert!(ps_state_runnable("U"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_reaped_process_is_not_runnable() {
+        let mut child = Command::new("sleep").arg("60").spawn().unwrap();
+        let pid = child.id();
+        assert!(pid_runnable(pid));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(!pid_runnable(pid));
     }
 
     #[test]
