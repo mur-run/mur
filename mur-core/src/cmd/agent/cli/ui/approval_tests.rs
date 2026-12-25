@@ -429,3 +429,23 @@ fn input_to_a_terminal_shows_the_text_the_target_and_the_scope() {
     assert!(all.contains("not ASCII"), "{all}");
     assert!(all.contains("mur pty send"), "{all}");
 }
+
+/// Opening a terminal is decided on this text alone, so nothing in it may
+/// reorder the row, and a variable set beside it is pointed out.
+#[test]
+fn opening_a_terminal_shows_hidden_characters_and_warns_about_extras() {
+    let text = |cmd: &str| -> String {
+        let app = gated(req("bash", serde_json::json!({ "command": cmd })));
+        super::body_lines(app.hitl.as_ref().unwrap(), &app.terminals, &ANSI, 200)
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let plain = text("mur pty start p -- ssh u@h 'x\u{202e}y'");
+    assert!(plain.contains(r"x\u{202e}y"), "{plain}");
+    assert!(!plain.contains("read the whole command"), "{plain}");
+    let extra = text("MUR_HOME=/tmp/m mur pty start p -- ssh u@h");
+    assert!(extra.contains("read the whole command"), "{extra}");
+    assert_eq!(text("ls\npwd").lines().count(), 2);
+}
