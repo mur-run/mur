@@ -106,12 +106,12 @@ fn agreed(shown: &str, seen: Option<&str>, ask: impl FnOnce() -> Result<bool>) -
 
 /// `seen` is the hash an earlier `approve` printed next to the full call.
 pub fn cmd_hitl_approve(agent: &str, id: &str, seen: Option<&str>) -> Result<()> {
-    use std::io::{IsTerminal, Write};
+    use std::io::Write;
     let p = resolve(&fetch(agent)?, id)?;
     let call = fetch_call(&resolve_mur_home()?, agent, &p.hitl_id)?;
     let shown = mur_common::hitl::shown::of_call(&call);
     print!("{}", mur_common::hitl::shown::render(&call));
-    let tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    let tty = mur_common::presence::human_terminal_stdout();
     if seen.is_none() && !tty {
         println!(
             "\nnot approved yet. To approve exactly this call:\n  \
