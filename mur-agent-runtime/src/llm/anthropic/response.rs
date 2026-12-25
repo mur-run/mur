@@ -79,6 +79,8 @@ pub(super) struct StreamDiag {
     /// `stop_reason` exactly as sent; values without a `StopReason` of their
     /// own collapse to `EndTurn` in `StreamAccum::stop_reason`.
     pub(super) raw_stop_reason: Option<String>,
+    /// `stop_details` as sent: why the model declined. Null when absent.
+    pub(super) stop_details: serde_json::Value,
     /// The terminal `message_stop` event arrived.
     pub(super) message_stop: bool,
     /// `content_block_start` events seen, of any type.
@@ -202,6 +204,10 @@ pub(super) fn apply_sse_event(acc: &mut StreamAccum, v: &serde_json::Value) -> O
                     _ => StopReason::EndTurn,
                 };
             }
+            let details = &v["delta"]["stop_details"];
+            if !details.is_null() {
+                acc.diag.stop_details = details.clone();
+            }
             acc.usage.merge(&v["usage"]);
             None
         }
@@ -251,10 +257,25 @@ pub(super) fn empty_stream_error(acc: &StreamAccum) -> String {
     msg
 }
 
-/// The error for a reply that is a refusal and nothing else.
-fn refusal_error() -> LlmError {
-    LlmError::SafetyPolicyRejected(format!(
-        "the model declined to answer (stop_reason={STOP_REASON_REFUSAL})"
+/// Log a reply that is a refusal and nothing else, and build its error.
+/// `details` is the wire `stop_details`; any part of it may be missing.
+fn refusal_error(
+    details: &serde_json::Value,
+    model: &str,
+    output_tokens: u64,
+    blocks: usize,
+) -> LlmError {
+    let category = details["category"].as_str();
+    tracing::warn!(
+        model,
+        output_tokens,
+        blocks,
+        category = ?category,
+        "anthropic model refused to answer"
+    );
+    LlmError::SafetyPolicyRejected(mur_common::channel::refusal_reason(
+        category,
+        details["explanation"].as_str(),
     ))
 }
 
@@ -282,13 +303,12 @@ pub(super) fn finish_stream(
         // The model answered, and the answer was no. Not a blip: the same
         // request gets the same refusal, so it must not look retryable.
         if acc.diag.raw_stop_reason.as_deref() == Some(STOP_REASON_REFUSAL) {
-            tracing::warn!(
-                model = %model,
-                output_tokens = acc.usage.output_tokens,
-                blocks = acc.diag.blocks,
-                "anthropic model refused to answer"
-            );
-            return Err(refusal_error());
+            return Err(refusal_error(
+                &acc.diag.stop_details,
+                &model,
+                acc.usage.output_tokens,
+                acc.diag.blocks,
+            ));
         }
         // An interruption with nothing assembled is a timeout, not a malformed
         // response: `classify` makes `Timeout` RetryThenAdvance and
@@ -360,7 +380,12 @@ pub(super) fn parse_response_body(
         && tool_calls.is_empty()
         && v["stop_reason"].as_str() == Some(STOP_REASON_REFUSAL)
     {
-        return Err(refusal_error());
+        return Err(refusal_error(
+            &v["stop_details"],
+            v["model"].as_str().unwrap_or("unknown"),
+            v["usage"]["output_tokens"].as_u64().unwrap_or_default(),
+            content.len(),
+        ));
     }
 
     let stop_reason = match v["stop_reason"].as_str() {
