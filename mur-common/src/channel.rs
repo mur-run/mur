@@ -320,14 +320,27 @@ pub const TURN_ENDED_CONTINUE: &str =
 /// `LlmError::SafetyPolicyRejected` renders with it; ledgers and markers carry
 /// errors as text, so this prefix is how a reader recognises a refusal.
 pub const MODEL_REFUSED_PREFIX: &str = "safety policy rejected";
-/// What to do about a refusal. Never "continue": the same context goes back to
-/// the same model, which refuses again.
-pub const MODEL_REFUSED_REMEDY: &str = "the model declined this conversation, so continuing here will likely be declined again; \
-     start a new conversation, reword the request, or switch models";
+/// What to do about a refusal; it follows the error, which already says the
+/// model declined. Never "continue", and never "reword" on its own: the
+/// declined request stays in the history the next turn sends, and the same
+/// model declines that too.
+pub const MODEL_REFUSED_REMEDY: &str = "the declined request stays in this conversation, so this model is likely to decline whatever is sent here next; \
+     start a new conversation and reword the request there, or switch models";
 
 /// Is this error text a safety refusal by the model or its provider?
 pub fn is_model_refusal(error: &str) -> bool {
     error.starts_with(MODEL_REFUSED_PREFIX)
+}
+
+/// A failed turn's error as its reader should see it. A refusal carries its
+/// remedy, because the obvious next move, sending again, is the one that
+/// cannot work; any other error is left as it is.
+pub fn failure_with_advice(error: &str) -> std::borrow::Cow<'_, str> {
+    if is_model_refusal(error) {
+        format!("{error} — {MODEL_REFUSED_REMEDY}").into()
+    } else {
+        error.into()
+    }
 }
 
 /// #2712: `turn ended: <stop> — <remedy>`, the reply slot of a turn that did
@@ -496,6 +509,27 @@ mod tests {
         assert!(!refused.contains(TURN_ENDED_CONTINUE), "{refused}");
         // Any other failure keeps the usual advice.
         assert!(failed_turn_remedy("timeout").contains(TURN_ENDED_CONTINUE));
+    }
+
+    #[test]
+    fn only_a_refusal_gains_advice_where_the_bare_error_is_shown() {
+        let refusal = format!("{MODEL_REFUSED_PREFIX}: declined");
+        assert_eq!(
+            failure_with_advice(&refusal),
+            format!("{refusal} — {MODEL_REFUSED_REMEDY}")
+        );
+        assert_eq!(failure_with_advice("timeout"), "timeout");
+    }
+
+    /// The declined request is still in the history a reworded one is sent
+    /// with, so rewording is only advised for a new conversation.
+    #[test]
+    fn the_refusal_remedy_does_not_advise_rewording_in_place() {
+        let (first, rest) = MODEL_REFUSED_REMEDY
+            .split_once("; ")
+            .expect("a reason, then what to do");
+        assert!(first.contains("stays in this conversation"), "{first}");
+        assert!(rest.starts_with("start a new conversation"), "{rest}");
     }
 
     #[test]

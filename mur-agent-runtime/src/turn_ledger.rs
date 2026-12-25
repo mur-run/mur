@@ -220,7 +220,7 @@ impl StopKind {
             StopKind::LlmFailedAfterOutput { error }
                 if mur_common::channel::is_model_refusal(error) =>
             {
-                format!("{error} — {}", mur_common::channel::MODEL_REFUSED_REMEDY)
+                mur_common::channel::failure_with_advice(error).into_owned()
             }
             StopKind::LlmFailedAfterOutput { error } => format!(
                 "the model call failed after the text above was shown ({error}) — ask it to continue"
