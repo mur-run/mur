@@ -46,6 +46,19 @@ pub enum SecretError {
     Parse(String),
 }
 
+impl SecretError {
+    /// The failure reason, safe to log. `Display` for a `cmd:` failure (and
+    /// for a `cmd:` spec that does not parse) carries the full command line,
+    /// which is where an inline credential lives; those lose the text here.
+    pub fn log_reason(&self) -> String {
+        match self {
+            SecretError::Cmd { status, .. } => format!("cmd failed with status {status}"),
+            SecretError::Parse(_) => "invalid SecretRef syntax".into(),
+            other => other.to_string(),
+        }
+    }
+}
+
 /// Values resolved BEFORE a sandbox seals, for reading after it has.
 ///
 /// The problem this exists for: an agent's provider secret is resolved when the
@@ -303,9 +316,14 @@ impl SecretRef {
     /// Blocking analogue of `resolve_to_string` — same materialization
     /// caveats apply.
     pub fn resolve_to_string_blocking(&self) -> Option<String> {
+        self.try_resolve_to_string_blocking().ok()
+    }
+
+    /// `resolve_to_string_blocking` that keeps the failure, for callers that
+    /// report it. Log [`SecretError::log_reason`], not the error itself.
+    pub fn try_resolve_to_string_blocking(&self) -> Result<String, SecretError> {
         use secrecy::ExposeSecret;
         self.resolve_blocking()
-            .ok()
             .map(|s| s.expose_secret().to_string())
     }
 }
@@ -644,3 +662,30 @@ mod keychain_helpers_tests;
 
 #[cfg(test)]
 mod resolve_blocking_tests;
+
+#[cfg(test)]
+mod log_reason_tests {
+    use super::*;
+
+    #[test]
+    fn cmd_failures_never_carry_the_command_line() {
+        let failed = SecretError::Cmd {
+            cmd: "vault read --token=hunter2".into(),
+            status: 7,
+        };
+        assert_eq!(failed.log_reason(), "cmd failed with status 7");
+        let unparsed = SecretError::Parse("split cmd \"vault --token=hunter2\"".into());
+        assert!(!unparsed.log_reason().contains("hunter2"));
+    }
+
+    #[test]
+    fn keychain_failures_stay_distinguishable() {
+        let missing = SecretError::KeychainNotFound {
+            service: "mur".into(),
+            account: "brave".into(),
+        };
+        let refused = SecretError::KeychainBackend("user canceled".into());
+        assert!(missing.log_reason().contains("not found"));
+        assert!(refused.log_reason().contains("user canceled"));
+    }
+}

@@ -206,18 +206,21 @@ fn resolve_key_ref(provider: SearchProvider, raw_ref: Option<&str>) -> Option<St
     let raw_ref = raw_ref.filter(|s| !s.trim().is_empty())?;
     match raw_ref.parse::<mur_common::secret::SecretRef>() {
         Ok(sref) => {
-            let resolved = sref.resolve_to_string_blocking().filter(|s| !s.is_empty());
-            if resolved.is_none() {
-                tracing::warn!(
-                    provider = provider.slug(),
-                    r#ref = raw_ref,
-                    "{}_api_key_ref did not resolve to a secret; \
-                     falling back to plaintext {}_api_key (if any)",
-                    provider.slug(),
-                    provider.slug()
-                );
-            }
-            resolved
+            let reason = match sref.try_resolve_to_string_blocking() {
+                Ok(key) if !key.is_empty() => return Some(key),
+                Ok(_) => "resolved to an empty value".to_string(),
+                Err(e) => e.log_reason(),
+            };
+            tracing::warn!(
+                provider = provider.slug(),
+                r#ref = %sref.label(),
+                reason = %reason,
+                "{}_api_key_ref did not resolve to a secret; \
+                 falling back to plaintext {}_api_key (if any)",
+                provider.slug(),
+                provider.slug()
+            );
+            None
         }
         Err(e) => {
             tracing::warn!(
