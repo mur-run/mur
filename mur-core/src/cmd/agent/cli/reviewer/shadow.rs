@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 
 use super::client::{ReviewerModel, model_from_registry, review};
 use crate::cmd::agent::cli::app::App;
-use crate::cmd::agent::cli::stream::{HitlRequest, with_approval_token};
+use crate::cmd::agent::cli::stream::HitlRequest;
 
 /// Where a finished verdict goes. The real sink dials the attached agent;
 /// tests record instead.
@@ -39,13 +39,7 @@ impl DialSink {
         let (home, agent) = (self.home.clone(), self.agent.clone());
         Box::pin(async move {
             tokio::task::spawn_blocking(move || {
-                crate::a2a_dial::dial_method(
-                    &home,
-                    &agent,
-                    method,
-                    params,
-                    crate::a2a_dial::DialMode::RequireRunning,
-                )
+                crate::a2a_dial::dial_answer(&home, &agent, method, params)
             })
             .await??;
             Ok(())
@@ -160,12 +154,11 @@ fn sink(app: &App) -> Arc<dyn ShadowSink> {
     })
 }
 
-fn skip_params(home: &std::path::Path, hitl_id: &str, reason: Option<SkipReason>) -> Value {
+fn skip_params(hitl_id: &str, reason: Option<SkipReason>) -> Value {
     let mut params = json!({ "hitl_id": hitl_id });
     if let Some(r) = reason {
         params["reason"] = json!(r);
     }
-    with_approval_token(home, &mut params);
     params
 }
 
@@ -178,7 +171,7 @@ async fn send_skip(sink: &dyn ShadowSink, params: Value) {
 fn spawn_skip(app: &mut App, hitl_id: &str, reason: Option<SkipReason>) {
     app.reviewer.shadow.done.insert(hitl_id.to_string());
     let sink = sink(app);
-    let params = skip_params(&app.home, hitl_id, reason);
+    let params = skip_params(hitl_id, reason);
     tracing::debug!(%hitl_id, ?reason, "shadow-skipping gate");
     tokio::spawn(async move { send_skip(sink.as_ref(), params).await });
 }
@@ -209,12 +202,11 @@ fn spawn_shadow(app: &mut App, task_id: &str, req: &HitlRequest, msgs: Vec<Strin
     });
     let model = app.reviewer.shadow.seams.model.clone();
     let sink = sink(app);
-    let home = app.home.clone();
     let hitl_id = req.hitl_id.clone();
     let timeout = cfg.timeout();
     tracing::debug!(%task_id, %hitl_id, "shadow-reviewing gate");
     tokio::spawn(async move {
-        let skip = |why| skip_params(&home, &hitl_id, Some(why));
+        let skip = |why| skip_params(&hitl_id, Some(why));
         let model = match model
             .map(Ok)
             .unwrap_or_else(|| model_from_registry(&model_id))
@@ -229,7 +221,7 @@ fn spawn_shadow(app: &mut App, task_id: &str, req: &HitlRequest, msgs: Vec<Strin
             Ok(r) => r,
             Err(f) => return send_skip(sink.as_ref(), skip(f.skip_reason())).await,
         };
-        let mut params = json!({
+        let params = json!({
             "hitl_id": hitl_id,
             "model_id": v.model_id,
             "decision": v.decision,
@@ -238,7 +230,6 @@ fn spawn_shadow(app: &mut App, task_id: &str, req: &HitlRequest, msgs: Vec<Strin
             "reason": v.reason,
             "latency_ms": v.latency_ms,
         });
-        with_approval_token(&home, &mut params);
         if let Err(e) = sink.send_verdict(params).await {
             tracing::debug!(error = %e, "shadow verdict not recorded");
         }

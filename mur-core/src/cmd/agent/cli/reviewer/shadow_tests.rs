@@ -72,6 +72,7 @@ fn req(hitl_id: &str, tool: &str, input: Value, eligible: bool) -> HitlRequest {
         reviewer_eligible: eligible,
         reviewer_ineligible: None,
         track_root: eligible.then(|| TRACK_ROOT.into()),
+        shown: String::new(),
     }
 }
 
@@ -167,29 +168,6 @@ async fn shadow_records_one_verdict_and_leaves_the_gate_to_the_human() {
         "the deny went out through tool/hitl_respond: {note:?}"
     );
     assert_eq!(recorded(&rec).len(), 1, "no second verdict");
-}
-
-#[test]
-fn the_deny_carries_the_cli_surface_and_the_token() {
-    // A deny carries the token too, or the runtime records it under surface
-    // `unknown` and never replays it (#2637).
-    let home = tempfile::tempdir().unwrap();
-    let token = mur_common::hitl::approval_token::load_or_create(home.path()).unwrap();
-    let p = crate::cmd::agent::cli::stream::hitl_respond_params(home.path(), "h1", false, "cli");
-    assert_eq!(p["allow"], false);
-    assert_eq!(p["surface"], "cli");
-    assert_eq!(p[mur_common::hitl::approval_token::PARAM], token);
-}
-
-#[tokio::test]
-async fn a_verdict_carries_the_approval_token() {
-    let (mut app, rec) = shadow_app();
-    let token = mur_common::hitl::approval_token::load_or_create(&app.home).unwrap();
-    let (tx, _rx) = mpsc::channel(16);
-    gate(&mut app, rm_build("h1"), &tx);
-    tokio::time::sleep(SETTLE).await;
-    let sent = recorded(&rec);
-    assert_eq!(sent[0][mur_common::hitl::approval_token::PARAM], token);
 }
 
 #[tokio::test]
@@ -298,7 +276,6 @@ async fn a_generated_turn_sends_one_untrusted_origin_skip() {
     let (mut app, rec) = shadow_app();
     app.reviewer
         .note_turn(TASK, "rm abc.txt", TurnOrigin::Generated);
-    let token = mur_common::hitl::approval_token::load_or_create(&app.home).unwrap();
     let (tx, mut rx) = mpsc::channel(16);
     gate(&mut app, rm_build("h1"), &tx);
     app.hitl = None;
@@ -309,7 +286,6 @@ async fn a_generated_turn_sends_one_untrusted_origin_skip() {
     assert_eq!(s.len(), 1, "one record per gate: {s:?}");
     assert_eq!(s[0]["hitl_id"], "h1");
     assert_eq!(s[0]["reason"], "untrusted_origin");
-    assert_eq!(s[0][mur_common::hitl::approval_token::PARAM], token);
     assert!(app.hitl.is_some());
     assert!(rx.try_recv().is_err(), "a skip is not surfaced");
 }

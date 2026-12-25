@@ -15,10 +15,7 @@ use crate::transport::webhook;
 use crate::watch_scheduler::WatchScheduler;
 use anyhow::Context;
 use mur_common::agent::LockTransports;
-use std::collections::HashMap;
 use std::sync::Arc;
-use tokio::sync::Mutex;
-use tokio::sync::oneshot;
 use tracing::{info, warn};
 
 /// Everything after the seal, inside the runtime.
@@ -106,8 +103,7 @@ pub(super) async fn serve(boot: boot::Boot) -> anyhow::Result<()> {
         .map_err(|e| anyhow::anyhow!("supervisor refusing LLM construction: {e}"))?;
     // `llm_for_companion` carries the real LLM client (None when echo/stub) so
     // the companion subsystem can share the same provider without a second dial.
-    let pending_approvals: Arc<Mutex<HashMap<String, oneshot::Sender<crate::hitl::HitlDecision>>>> =
-        Arc::new(Mutex::new(HashMap::new()));
+    let pending_approvals: crate::hitl::HitlApprovals = Default::default();
     let hitl_timeout_secs = profile.inner.hitl.timeout_secs;
     for line in stale_cap_warnings(&profile.inner.hitl).into_iter().chain(
         mur_common::hitl::floor_waiver::waiver_warnings(&profile.inner.entitlements.tools),

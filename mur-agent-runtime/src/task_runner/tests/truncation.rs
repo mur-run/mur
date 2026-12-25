@@ -678,11 +678,7 @@ async fn loop_ends_on_end_turn_no_tools() {
     use crate::llm::stub::SequenceLlm;
     let llm = SequenceLlm::new(vec![end_turn_response("Completed.")]);
     let (notif_tx, _rx) = tokio::sync::mpsc::channel(16);
-    let pa: Arc<
-        tokio::sync::Mutex<
-            HashMap<String, tokio::sync::oneshot::Sender<crate::hitl::HitlDecision>>,
-        >,
-    > = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    let pa = empty_pending_approvals();
     let runner = Arc::new(
         TaskRunner::with_llm(Arc::new(llm))
             .with_pending_approvals(pa)

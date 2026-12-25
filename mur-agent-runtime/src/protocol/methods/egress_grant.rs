@@ -3,9 +3,9 @@
 //!
 //! A grant widens what a sandboxed MCP server may reach, and the agent socket
 //! is reachable by the agent and everything it spawns. So a grant is held to
-//! the same bar as a HITL `allow`: an enforcing seal plus this MUR home's
-//! approval token ([`ApprovalAuthority`]). Without that, the agent could ask
-//! its own proxy for any host.
+//! the same bar as a HITL `allow`: an enforcing seal plus the owner's proof
+//! ([`ApprovalAuthority`]). Without that, the agent could ask its own proxy
+//! for any host.
 //!
 //! `session: true` is in-memory only and gone at restart. `session: false` is
 //! the live half of a permanent grant the CLI has already written to the
@@ -35,17 +35,14 @@ impl MethodHandler for EgressGrantHandler {
     async fn handle(
         &self,
         params: Option<Value>,
-        _ctx: &RequestContext,
+        ctx: &RequestContext,
     ) -> Result<Value, HandlerError> {
         let p = params.ok_or_else(|| HandlerError::InvalidParams("missing params".into()))?;
-        let token = p[mur_common::hitl::approval_token::PARAM]
-            .as_str()
-            .map(str::to_owned);
         let g: EgressGrant = serde_json::from_value(p)
             .map_err(|e| HandlerError::InvalidParams(format!("egress/grant: {e}")))?;
-        self.authority.check(true, token.as_deref()).map_err(|r| {
+        self.authority.check(true, ctx.answer_proof).map_err(|r| {
             tracing::warn!(server = %g.server, host = %g.host, refusal = ?r, "refused an unauthenticated egress grant");
-            HandlerError::ApprovalRefused(r.message().to_string())
+            HandlerError::ApprovalRefused(r.message())
         })?;
         let host = self
             .proxy
@@ -67,7 +64,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn grant_without_the_approval_token_is_refused() {
+    async fn grant_without_the_owners_proof_is_refused() {
         let (h, proxy) = handler(ApprovalAuthority::new(Some("tok".into()), true));
         let err = h
             .handle(
@@ -81,7 +78,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn grant_with_token_applies_and_returns_the_normalized_host() {
+    async fn grant_with_proof_applies_and_returns_the_normalized_host() {
         let (h, _) = handler(ApprovalAuthority::new(Some("tok".into()), true));
         let v = h
             .handle(
@@ -89,9 +86,8 @@ mod tests {
                     "server": "browser",
                     "host": "IMG.Example.com",
                     "session": true,
-                    mur_common::hitl::approval_token::PARAM: "tok",
                 })),
-                &RequestContext::default(),
+                &RequestContext::proven(),
             )
             .await
             .unwrap();
@@ -100,16 +96,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn advisory_seal_refuses_even_with_token() {
+    async fn advisory_seal_refuses_even_with_proof() {
         let (h, _) = handler(ApprovalAuthority::new(Some("tok".into()), false));
         let err = h
             .handle(
                 Some(json!({
                     "server": "browser",
                     "host": "a.example.com",
-                    mur_common::hitl::approval_token::PARAM: "tok",
                 })),
-                &RequestContext::default(),
+                &RequestContext::proven(),
             )
             .await
             .unwrap_err();

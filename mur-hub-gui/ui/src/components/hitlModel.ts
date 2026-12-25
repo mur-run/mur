@@ -17,6 +17,10 @@ export function expandBatch(p: HitlBatchPayload): HitlRequest[] {
       tool_name: c.tool_name,
       tool_input: c.tool_input,
       action_hash: c.action_hash,
+      shown_hash: c.shown_hash,
+      // Only the call's own prompt: `shown_hash` does not cover the batch's,
+      // so showing that one would let a relay put any text on the card.
+      prompt: c.prompt ?? "",
       session_grant: c.session_grant,
     }));
   }
@@ -27,6 +31,7 @@ export function expandBatch(p: HitlBatchPayload): HitlRequest[] {
       tool_name: p.tool_name,
       tool_input: p.tool_input,
       action_hash: p.action_hash,
+      shown_hash: p.shown_hash,
       session_grant: p.session_grant,
     },
   ];

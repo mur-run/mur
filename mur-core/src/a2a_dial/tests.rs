@@ -220,6 +220,14 @@ fn match_agent_name_missing() {
 /// answers it. Returns the captured request.
 #[cfg(unix)]
 fn capture_one(home: &std::path::Path, name: &str, method: &str) -> Value {
+    capture(home, name, || {
+        dial_method(home, name, method, Value::Null, DialMode::RequireRunning).unwrap();
+    })
+}
+
+/// [`capture_one`] for any client: `act` is what sends the request.
+#[cfg(unix)]
+fn capture(home: &std::path::Path, name: &str, act: impl FnOnce()) -> Value {
     use std::io::{BufRead, BufReader, Write};
     let adir = home.join("agents").join(name);
     std::fs::create_dir_all(&adir).unwrap();
@@ -250,7 +258,7 @@ fn capture_one(home: &std::path::Path, name: &str, method: &str) -> Value {
         (&s).write_all(format!("{resp}\n").as_bytes()).unwrap();
         req
     });
-    dial_method(home, name, method, Value::Null, DialMode::RequireRunning).unwrap();
+    act();
     let req = srv.join().unwrap();
     drop(sdir);
     req
@@ -329,5 +337,143 @@ fn dial_gates_owner_methods_on_a_pre_v2_proof_runtime() {
             "{method}: {msg}"
         );
         assert!(!msg.contains("connect"), "{method}: dialed anyway: {msg}");
+    }
+}
+
+/// What `alice` got from one surface: the method, the params without the
+/// proof, and that the proof holds and the token is nowhere in the request.
+#[cfg(unix)]
+fn answered(home: &std::path::Path, token: &str, act: impl FnOnce()) -> (String, Value) {
+    let req = capture(home, "alice", act);
+    assert!(!req.to_string().contains(token), "token must not travel");
+    let method = req["method"].as_str().unwrap().to_string();
+    let mut params = req["params"].clone();
+    let proof = params
+        .as_object_mut()
+        .unwrap()
+        .remove(mur_common::owner_call::PARAM)
+        .unwrap_or_else(|| panic!("{method}: unsigned"));
+    mur_common::owner_call::verify(
+        token,
+        "alice",
+        &method,
+        &params,
+        proof.as_str().unwrap(),
+        mur_common::owner_call::now_secs(),
+    )
+    .unwrap_or_else(|e| panic!("{method}: {e}"));
+    (method, params)
+}
+
+/// Every way this crate answers an approval: signed, carrying what was shown,
+/// never the token. The agent picks the socket these go to.
+#[cfg(unix)]
+#[test]
+fn no_surface_sends_the_token_with_its_answer() {
+    use crate::cmd::agent::cli::{bg_approve, browser_allow_cmd, stream};
+    use mur_common::hitl::shown::{PARAM as SHOWN, of_call};
+    let home = tempdir().unwrap();
+    let home = home.path();
+    let token = mur_common::hitl::approval_token::load_or_create(home).unwrap();
+    let call = serde_json::json!({
+        "hitl_id": "h1", "tool_name": "bash", "tool_input": {"command": "ls"},
+    });
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    for allow in [true, false] {
+        // The murmur modal and the auto lanes.
+        let (m, p) = answered(home, &token, || {
+            let req = stream::HitlRequest::from_params(call.clone()).remove(0);
+            rt.block_on(stream::respond_hitl(
+                home.to_path_buf(),
+                // Typed in another case: signed for the name on disk.
+                "Alice".into(),
+                req.hitl_id,
+                allow,
+                "cli",
+                req.shown,
+            ))
+            .unwrap();
+        });
+        assert_eq!(m, "tool/hitl_respond");
+        assert_eq!((&p["allow"], &p["surface"]), (&allow.into(), &"cli".into()));
+        assert_eq!(p[SHOWN], of_call(&call));
+
+        // `mur fleet review`, both transports.
+        let (m, p) = answered(home, &token, || {
+            crate::cmd::fleet::review::driver::deliver_answer(home, "alice", &call, allow);
+        });
+        assert_eq!(
+            (m.as_str(), &p[SHOWN]),
+            ("tool/hitl_respond", &of_call(&call).into())
+        );
+
+        // `/approve` and `/deny`.
+        let (m, p) = answered(home, &token, || {
+            bg_approve::respond_for_test(home, "alice", "h1", allow, &of_call(&call));
+        });
+        assert_eq!(m, "tool/hitl_respond");
+        assert_eq!(p[SHOWN], of_call(&call));
+    }
+    // `/browser allow`.
+    let (m, p) = answered(home, &token, || {
+        browser_allow_cmd::grant_live_for_test(home, "alice", "a.example.com");
+    });
+    assert_eq!(m, mur_common::egress_event::GRANT_METHOD);
+    assert_eq!(p["host"], "a.example.com");
+    // The shadow reviewer's records.
+    for method in [
+        mur_common::hitl::HITL_SHADOW_VERDICT_METHOD,
+        mur_common::hitl::HITL_SHADOW_SKIP_METHOD,
+    ] {
+        let (m, _) = answered(home, &token, || {
+            dial_answer(home, "alice", method, serde_json::json!({"hitl_id": "h1"})).unwrap();
+        });
+        assert_eq!(m, method);
+    }
+}
+
+/// The daemon forwards whatever method a paired phone names through
+/// `dial_method`. That must not come out as the owner's own approval.
+#[cfg(unix)]
+#[test]
+fn a_forwarded_answer_stays_unsigned() {
+    let home = tempdir().unwrap();
+    let token = mur_common::hitl::approval_token::load_or_create(home.path()).unwrap();
+    for method in mur_common::owner_call::ANSWER_METHODS {
+        let req = capture_one(home.path(), "alice", method);
+        assert!(
+            req["params"].get(mur_common::owner_call::PARAM).is_none(),
+            "{req}"
+        );
+        assert!(!req.to_string().contains(&token));
+    }
+}
+
+#[test]
+fn only_an_answer_goes_through_the_answer_door() {
+    let home = tempdir().unwrap();
+    let e = dial_answer(home.path(), "alice", "secret/set", Value::Null).unwrap_err();
+    assert!(e.to_string().contains("not an approval answer"), "{e}");
+}
+
+/// An agent still running from before the token was replaced cannot check a
+/// proof made with the new one, and would read an answer it does not
+/// understand. The dial says "restart" instead of sending it.
+#[test]
+fn an_answer_to_an_agent_from_before_the_replaced_token_says_restart() {
+    let tmp = tempdir().unwrap();
+    let adir = tmp.path().join("agents").join("rustsmith");
+    std::fs::create_dir_all(&adir).unwrap();
+    let lock = serde_json::json!({
+        "schema": 1, "uuid": "u", "name": "rustsmith", "pid": 1, "ppid": 1,
+        "started_at": "t", "binary_version": "old",
+        "proto_version": mur_common::build::APPROVAL_TOKEN_V2_MIN_PROTO - 1,
+        "transports": {"stdio": true, "unix_socket": "/nonexistent.sock"},
+        "card_digest": "d", "capabilities": [],
+    });
+    std::fs::write(adir.join("running.lock"), lock.to_string()).unwrap();
+    for method in mur_common::owner_call::ANSWER_METHODS {
+        let e = dial_answer(tmp.path(), "rustsmith", method, serde_json::json!({})).unwrap_err();
+        assert!(e.to_string().contains("mur agent restart rustsmith"), "{e}");
     }
 }
