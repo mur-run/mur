@@ -1,4 +1,4 @@
-//! `mur agent hitl <agent> undo` and `… reviewer status` (reviewer spec §6, §8).
+//! `mur agent hitl <agent> undo` and `… reviewer-status` (reviewer spec §6, §8).
 
 use std::path::Path;
 
@@ -11,17 +11,6 @@ use super::cli::stream::with_approval_token;
 use super::hitl_releases::{read_log, signed};
 use super::{load_profile_at, resolve_mur_home};
 use crate::a2a_dial::{DialMode, canonicalize_agent_name, dial_method};
-use crate::cli::AgentHitlReviewerAction;
-
-pub async fn dispatch_reviewer(agent: &str, action: AgentHitlReviewerAction) -> Result<()> {
-    match action {
-        AgentHitlReviewerAction::Status => cmd_reviewer_status(agent),
-        AgentHitlReviewerAction::Eval { model_id } => super::cmd_hitl_eval(&model_id).await,
-        AgentHitlReviewerAction::Baseline { disposable, json } => {
-            super::cmd_hitl_baseline(agent, disposable.as_deref(), json)
-        }
-    }
-}
 
 pub fn cmd_hitl_undo(agent: &str, hitl_id: &str) -> Result<()> {
     let home = resolve_mur_home()?;
@@ -39,7 +28,7 @@ pub fn cmd_hitl_undo(agent: &str, hitl_id: &str) -> Result<()> {
     Ok(())
 }
 
-fn cmd_reviewer_status(agent: &str) -> Result<()> {
+pub fn cmd_reviewer_status(agent: &str) -> Result<()> {
     let home = resolve_mur_home()?;
     let name = canonicalize_agent_name(&home, agent);
     print!("{}", status(&home, &name)?);

@@ -230,6 +230,15 @@ fn may_nest_quotes(inner: &str) -> bool {
     !closers.is_empty()
 }
 
+/// What follows `${` when bash 5.3 runs the braces as a command:
+/// `${ cmd; }` and `${| cmd; }`. Older versions call these a bad substitution.
+const FUNSUB_OPENERS: &[char] = &[' ', '\t', '\n', '|'];
+
+/// Does `rest` start with a bash 5.3 `${ cmd; }` substitution?
+fn starts_funsub(rest: &[char]) -> bool {
+    matches!(rest, ['$', '{', c, ..] if FUNSUB_OPENERS.contains(c))
+}
+
 /// Tokenize one heredoc-free command line.
 ///
 /// Returns `None` the moment it sees something whose behaviour it cannot
@@ -291,6 +300,9 @@ pub fn tokenize(line: &str) -> Option<Vec<Token>> {
                 if may_nest_quotes(&inner) {
                     return None;
                 }
+                if (i + 1..end).any(|at| starts_funsub(&b[at..])) {
+                    return None;
+                }
                 cur.push_str(&inner);
                 cur_raw.extend(&b[i..=end]);
                 cur_quoted = true;
@@ -299,7 +311,7 @@ pub fn tokenize(line: &str) -> Option<Vec<Token>> {
             }
             // Substitution: the output is a command we cannot see.
             '`' => return None,
-            '$' if b.get(i + 1) == Some(&'(') => return None,
+            '$' if b.get(i + 1) == Some(&'(') || starts_funsub(&b[i..]) => return None,
             // Bash reads these quotes differently from the two arms above:
             // `#` at the start of a word comments out the rest of the line
             // (so a quote after it opens nothing), `\` makes the next byte
@@ -651,6 +663,8 @@ fn classify_inner(
 mod bash_gate;
 #[cfg(test)]
 mod builtin_shadow_tests;
+#[cfg(test)]
+mod funsub_tests;
 #[cfg(test)]
 mod ifs_binding_tests;
 #[cfg(test)]

@@ -1,4 +1,4 @@
-//! `mur agent hitl <agent> reviewer eval <model>` (reviewer spec §10.1): the
+//! `mur agent hitl <agent> reviewer-eval <model>` (reviewer spec §10.1): the
 //! owner's run of the offline corpora, and the signed record it earns.
 
 use std::collections::BTreeMap;
