@@ -408,8 +408,9 @@
   password or code. It recognises them by their words, so an unusual password
   prompt can be missed. `C-c` always goes through. In an agent, `mur pty start
   <name> -- ssh …` always uses the pinned `known_hosts`, and `ssh` started through
-  another program (`env ssh`, `bash -c 'ssh …'`) is refused. Such a session runs
-  inside the agent's sandbox and ends when
+  another program (`env ssh`, `bash -c 'ssh …'`) is refused. Release builds
+  refuse `start` for now, because `send` does not ask for your approval yet.
+  Such a session runs inside the agent's sandbox and ends when
   the agent stops, however it stops. Only the agent that started it can use it:
   each session is guarded by a token file in the agent's scratch directory
   (`~/.mur/tmp/<agent>/mur-pty/`), which the sandbox keeps every other agent from
@@ -425,6 +426,19 @@
   or `/dev/pts` means the helper is never started, and doctor says `pty: off`.
   Give tmux a socket under the agent's own `$TMPDIR`
   (`tmux -S "$TMPDIR/<name>.sock"`), never the shared default.
+- **VLC control (opt-in, macOS only for now)** — `mur agent perm allow-vlc
+  <agent>` (asks for a literal `yes`, needs a restart; `deny-vlc` takes it back)
+  gives the agent a VLC of its own, separate from yours and from other agents'.
+  That VLC runs in its own sandbox: it can read only the files the agent may
+  read, whatever a playlist or video refers to, and cannot record the screen,
+  camera or microphone. VLC's HTTP password also lists folders and runs
+  stream-output commands, so the agent never gets it. A small helper, started
+  before the agent's sandbox is sealed, only opens media, controls playback,
+  reads the status and captures the current frame. For an http(s) URL the helper
+  checks the host and port of every redirect against the agent's network policy.
+  Addresses inside the media (a stream's segments, a web playlist) are limited
+  by port, not by host name. With network mode `off` or `proxy_only`, VLC gets
+  no network. On Linux an agent with this grant gets no VLC.
 - **A sealed agent's commits still refresh `mur project search`** — the
   `post-commit` hook re-indexes the repo, but a sealed agent can't write
   `~/.mur/indexes/codebase/`, so its commits used to leave the index stale

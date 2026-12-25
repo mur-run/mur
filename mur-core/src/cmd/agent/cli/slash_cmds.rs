@@ -687,6 +687,8 @@ pub(super) fn retry_send(app: &mut App, mut params: Value, tx: &mpsc::Sender<Str
     }
     params["task_id"] = Value::String(task_id.clone());
     app.current_task_id = Some(task_id.clone());
+    // The old dial's wait is not the new one's.
+    app.turn_queued = false;
     let sync = app.choice.prepare(&app.home, &app.agent, &mut params);
     app.inflight_params = Some(params.clone());
     spawn_stream(

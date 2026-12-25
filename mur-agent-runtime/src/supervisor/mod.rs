@@ -42,6 +42,7 @@ mod listener_boot;
 mod pin;
 #[cfg(unix)]
 mod private_agent;
+pub(crate) mod research_keys;
 mod seal;
 mod serve;
 #[cfg(unix)]
@@ -124,6 +125,8 @@ pub fn entrypoint() -> anyhow::Result<()> {
     crate::sandbox::ppid_oracle::exit_if_oracle(&argv);
     #[cfg(unix)]
     crate::sandbox::pty_broker::exit_if_broker(&argv);
+    #[cfg(unix)]
+    crate::sandbox::vlc_broker::exit_if_broker(&argv);
     if boot::print_meta_flag(&argv) {
         return Ok(());
     }

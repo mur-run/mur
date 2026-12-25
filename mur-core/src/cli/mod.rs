@@ -568,3 +568,7 @@ mod agent_ssh_tests;
 #[cfg(test)]
 #[path = "index_worker_flags_tests.rs"]
 mod index_worker_flags_tests;
+
+#[cfg(test)]
+#[path = "agent_hitl_tests.rs"]
+mod agent_hitl_tests;

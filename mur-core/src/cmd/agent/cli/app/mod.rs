@@ -269,6 +269,12 @@ pub struct App {
     /// Bumped by `/new` and a channel switch, so a job knows which
     /// conversation it started in.
     pub session_epoch: u64,
+    /// Turns this pane has started, so a late answer can tell that one was
+    /// sent since it was asked for, even when that turn is already over.
+    pub turns_begun: u64,
+    /// A turn was running here when the transcript was read, so its reply may
+    /// be missing from it.
+    pub loaded_mid_turn: bool,
     /// Armed-at for the quit confirmation while background jobs run.
     pub jobs_quit_armed_at: Option<std::time::Instant>,
     /// Title for the full-screen overlay; `None` shows "transcript".
@@ -298,6 +304,9 @@ pub struct App {
     /// Wall-clock instant when the current agent turn began (set in
     /// `begin_user_turn`, cleared in `finish_agent_turn` / `fail_turn`).
     pub turn_started: Option<std::time::Instant>,
+    /// The current turn has not started: it waits for an earlier turn in this
+    /// conversation. Only meaningful while `streaming`.
+    pub turn_queued: bool,
     /// Fingerprint of the open-item set the user was last told about, so the
     /// end-of-turn notice fires on change rather than on every turn.
     pub open_items_fp: Option<u64>,
@@ -537,6 +546,8 @@ impl App {
             jobs: Default::default(),
             bg_turns: Default::default(),
             session_epoch: 0,
+            turns_begun: 0,
+            loaded_mid_turn: false,
             jobs_quit_armed_at: None,
             overlay_title: None,
             last_sent: None,
@@ -550,6 +561,7 @@ impl App {
             // notifications, which is the safe default.)
             focused: true,
             turn_started: None,
+            turn_queued: false,
             open_items_fp: None,
             session_in: 0,
             session_out: 0,

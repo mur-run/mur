@@ -410,7 +410,9 @@ pub enum LlmError {
     ContextExceeded(String),
     #[error("permission denied ({0}): {1}")]
     PermissionDenied(u16, String),
-    #[error("safety policy rejected: {0}")]
+    /// The model or its provider declined on safety grounds: an HTTP error
+    /// code, or a successful reply whose stop reason is `refusal`.
+    #[error("{prefix}: {0}", prefix = mur_common::channel::MODEL_REFUSED_PREFIX)]
     SafetyPolicyRejected(String),
     /// The endpoint does not serve this model id (HTTP 404). Distinct from
     /// `Http` because the two need opposite handling: a 404 is permanent for

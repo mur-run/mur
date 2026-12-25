@@ -224,11 +224,14 @@ one refuses it.
 ```bash
 mur agent perm allow-pty coach                  # asks you for a literal yes; restart to apply
 mur pty run --timeout 30s -- ./my-tui --demo    # what the agent then runs: one program, one terminal
-mur pty start demo -- ./my-tui                  # or one that stays open; prints its name, e.g. demo-l9f31c2ab
-mur pty send demo-l9f31c2ab 'save' Enter        # type into it
-mur pty wait demo-l9f31c2ab --for 'Saved'       # until the screen shows this
-mur pty capture demo-l9f31c2ab                  # what the screen shows now
-mur pty stop demo-l9f31c2ab
+```
+
+Controlling VLC (opening videos, playback, explaining the frame on screen) is
+also off by default, and macOS only for now. The agent gets a VLC of its own that
+can read only the files the agent may read:
+
+```bash
+mur agent perm allow-vlc coach                  # asks you for a literal yes; restart to apply
 ```
 
 → [Security and permissions](docs/guide/security.md)

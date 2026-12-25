@@ -24,7 +24,8 @@ use mur_common::agent::McpServerEntry;
 use std::process::{Child, Command};
 
 /// `spawn_sandboxed`, plus the key handover when `entry` is a live browser
-/// bound to a profile. Off unix there is no seatbelt to work around.
+/// bound to a profile, or the research gateway (`super::research_keys`). Off
+/// unix there is no seatbelt to work around.
 pub(super) fn spawn(
     mut cmd: Command,
     entry: &McpServerEntry,
@@ -35,12 +36,14 @@ pub(super) fn spawn(
         // Held across the spawn so the fd number named in the env stays ours;
         // dropped (closing the parent's read end) once the child has it.
         let _armed = unix::arm(&mut cmd, entry);
+        let _research = super::research_keys::arm(&mut cmd, entry);
         crate::sandbox::child::spawn_sandboxed(cmd, policy)
     }
     #[cfg(not(unix))]
     {
         let _ = entry;
         cmd.env_remove(mur_common::browser_state_key::FD_ENV);
+        cmd.env_remove(mur_common::research_keys::FD_ENV);
         crate::sandbox::child::spawn_sandboxed(cmd, policy)
     }
 }
@@ -97,8 +100,6 @@ mod unix {
         value: Option<secrecy::SecretString>,
     ) -> Option<ArmedKey> {
         use secrecy::ExposeSecret;
-        use std::io::Write;
-        use std::os::fd::{AsRawFd, OwnedFd};
         let Some(value) = value else {
             tracing::warn!(
                 server = %entry.name,
@@ -107,39 +108,15 @@ mod unix {
             );
             return None;
         };
-        let (read, write): (OwnedFd, OwnedFd) = match std::io::pipe() {
-            Ok((r, w)) => (r.into(), w.into()),
+        // Newline-terminated so the reader stops without waiting for EOF.
+        let payload = secrecy::SecretString::from(format!("{}\n", value.expose_secret()));
+        match super::super::fd_handoff::arm(cmd, FD_ENV, &payload) {
+            Ok(read) => Some(ArmedKey { read }),
             Err(e) => {
-                tracing::warn!(server = %entry.name, error = %e, "could not create the state-key pipe");
-                return None;
+                tracing::warn!(server = %entry.name, error = %e, "could not hand over the browser state key");
+                None
             }
-        };
-        // Write and close before the spawn (see the module doc). Newline-
-        // terminated so the reader stops without waiting for EOF.
-        let mut w = std::fs::File::from(write);
-        let wrote = w
-            .write_all(value.expose_secret().as_bytes())
-            .and_then(|()| w.write_all(b"\n"));
-        drop(w);
-        if let Err(e) = wrote {
-            tracing::warn!(server = %entry.name, error = %e, "could not load the state-key pipe");
-            return None;
         }
-        let fd = read.as_raw_fd();
-        cmd.env(FD_ENV, fd.to_string());
-        // SAFETY: async-signal-safe libc calls only, on an fd this process owns
-        // and keeps open across the fork (`read` lives in the returned value).
-        unsafe {
-            use std::os::unix::process::CommandExt;
-            cmd.pre_exec(move || {
-                let flags = libc::fcntl(fd, libc::F_GETFD);
-                if flags < 0 || libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-        Some(ArmedKey { read })
     }
 
     #[cfg(test)]

@@ -17,6 +17,10 @@ use tokio::sync::Mutex;
 const STDERR_TAIL_BYTES: u64 = 8 * 1024;
 const STDERR_TAIL_LINES: usize = 5;
 
+#[cfg(unix)]
+mod fd_handoff;
+#[cfg(unix)]
+mod research_keys;
 mod state_key;
 mod stop;
 pub use stop::{StopOutcome, TERM_GRACE};
@@ -347,7 +351,10 @@ impl StdioMcpClient {
             std_cmd.env_remove(k);
         }
         std_cmd.envs(serena.env).args(serena.args);
-        // Spawn, handing a live browser its profile key (#2369).
+        #[cfg(unix)]
+        crate::sandbox::vlc_broker::arm_child(&mut std_cmd);
+        // Spawn, handing a live browser its profile key (#2369) and the
+        // research gateway its search keys.
         let mut child = state_key::spawn(std_cmd, entry, policy)?;
 
         let raw_stdin = child.stdin.take().ok_or(McpError::StreamClosed)?;

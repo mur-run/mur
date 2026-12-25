@@ -274,6 +274,15 @@ pub(super) fn run_plain(
                     // Plain mode has already printed the row by the time the
                     // count arrives; it cannot be edited in place.
                     StepEvent::Tokens { .. } => {}
+                    StepEvent::Queued { queued, .. } => {
+                        if queued {
+                            let _ = writeln!(
+                                out2.borrow_mut(),
+                                "⏳ queued — an earlier turn in this conversation is still running"
+                            );
+                            let _ = out2.borrow_mut().flush();
+                        }
+                    }
                     StepEvent::ApprovalExtended { .. } => {
                         let _ = writeln!(
                             out2.borrow_mut(),
@@ -328,6 +337,7 @@ pub(super) fn run_plain(
                     writeln!(out2.borrow_mut())?;
                     out2.borrow_mut().flush()?;
                 }
+                let cause = mur_common::channel::failure_with_advice(&cause);
                 eprintln!("error: {}", super::scrub::scrub_str(&cause));
                 unanswered += 1;
             }

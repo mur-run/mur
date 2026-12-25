@@ -274,42 +274,6 @@ fn recorded_profile(profiles: &[String], mode: Mode) -> Result<Option<&str>> {
     }
 }
 
-#[cfg(test)]
-mod recorded_profile_tests {
-    use super::*;
-
-    fn p(names: &[&str]) -> Vec<String> {
-        names.iter().map(|s| s.to_string()).collect()
-    }
-
-    #[test]
-    fn none_and_one_pass_through_in_every_mode() {
-        for mode in [Mode::Test, Mode::Automation, Mode::Live] {
-            assert_eq!(recorded_profile(&[], mode).unwrap(), None);
-            assert_eq!(recorded_profile(&p(&["a"]), mode).unwrap(), Some("a"));
-        }
-    }
-
-    #[test]
-    fn live_files_a_multi_profile_session_under_the_first() {
-        assert_eq!(
-            recorded_profile(&p(&["a", "b"]), Mode::Live).unwrap(),
-            Some("a")
-        );
-    }
-
-    #[test]
-    fn replayable_modes_refuse_several_profiles_and_name_them() {
-        for mode in [Mode::Test, Mode::Automation] {
-            let err = recorded_profile(&p(&["a", "b"]), mode)
-                .unwrap_err()
-                .to_string();
-            assert!(err.contains("a, b"), "{err}");
-            assert!(err.contains("live mode"), "{err}");
-        }
-    }
-}
-
 #[cfg(not(unix))]
 pub async fn record(
     _run: &str,
@@ -796,4 +760,40 @@ fn prune_older_than_only_deletes_beyond_the_day_cutoff() {
     let mut remaining = directory_names(runs_dir().unwrap()).unwrap();
     remaining.sort();
     assert_eq!(remaining, vec!["run-recent"]);
+}
+
+#[cfg(test)]
+mod recorded_profile_tests {
+    use super::*;
+
+    fn p(names: &[&str]) -> Vec<String> {
+        names.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn none_and_one_pass_through_in_every_mode() {
+        for mode in [Mode::Test, Mode::Automation, Mode::Live] {
+            assert_eq!(recorded_profile(&[], mode).unwrap(), None);
+            assert_eq!(recorded_profile(&p(&["a"]), mode).unwrap(), Some("a"));
+        }
+    }
+
+    #[test]
+    fn live_files_a_multi_profile_session_under_the_first() {
+        assert_eq!(
+            recorded_profile(&p(&["a", "b"]), Mode::Live).unwrap(),
+            Some("a")
+        );
+    }
+
+    #[test]
+    fn replayable_modes_refuse_several_profiles_and_name_them() {
+        for mode in [Mode::Test, Mode::Automation] {
+            let err = recorded_profile(&p(&["a", "b"]), mode)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("a, b"), "{err}");
+            assert!(err.contains("live mode"), "{err}");
+        }
+    }
 }

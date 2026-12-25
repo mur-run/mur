@@ -60,6 +60,7 @@ mod model_cmd;
 mod monitor;
 mod multiplex;
 mod notify;
+mod open_notice;
 mod panel;
 mod paste;
 pub mod persist;

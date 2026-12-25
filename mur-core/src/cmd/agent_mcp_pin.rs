@@ -55,11 +55,16 @@ pub fn hub_gui_hint(agent: &str, server_id: &str) -> String {
     )
 }
 
-/// Add `command` to `spawn.allowed`, plus the absolute launch target when the
-/// runtime will exec a different file than `command` names (the bundled
-/// `mur-mcp-server`). The seal resolves a bare name across fixed directories
-/// that never include `~/.mur/mcp-servers`, so the bare name alone grants
-/// nothing the runtime actually runs.
+/// Add `command` to `spawn.allowed`, plus the bundled `mur-mcp-server` when the
+/// runtime will exec that file instead of the one `command` names. The seal
+/// resolves a bare name across fixed directories that never include
+/// `~/.mur/mcp-servers`, so the bare name alone grants nothing the runtime
+/// actually runs.
+///
+/// The file name decides, as it does in
+/// [`mur_common::exec::resolve_mcp_launch_with`]: the bundled copy may not exist
+/// yet, and the runtime creates it before the seal (#3124). `launch` still
+/// covers a command that reaches the copy under another name (a symlink).
 pub fn grant_mcp_spawn(allowed: &mut Vec<String>, command: &str, launch: Option<&Path>) {
     let mut push = |s: String| {
         if !allowed.contains(&s) {
@@ -67,10 +72,9 @@ pub fn grant_mcp_spawn(allowed: &mut Vec<String>, command: &str, launch: Option<
         }
     };
     push(command.to_string());
-    if let Some(l) = launch
-        && l == mur_common::exec::bundled_mcp_server_path()
-    {
-        push(l.to_string_lossy().into_owned());
+    let bundled = mur_common::exec::bundled_mcp_server_path();
+    if Path::new(command).file_name() == bundled.file_name() || launch == Some(bundled.as_path()) {
+        push(bundled.to_string_lossy().into_owned());
     }
 }
 

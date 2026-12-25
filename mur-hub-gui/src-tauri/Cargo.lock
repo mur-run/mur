@@ -7211,6 +7211,7 @@ dependencies = [
  "mur-ssh-request",
  "mur-track",
  "mur-trash",
+ "mur-vlc",
  "rand 0.8.6",
  "regex",
  "reqwest 0.12.28",
@@ -7243,7 +7244,7 @@ dependencies = [
 
 [[package]]
 name = "mur-browser"
-version = "2.113.0"
+version = "2.114.0"
 dependencies = [
  "age",
  "anyhow",
@@ -7267,7 +7268,7 @@ dependencies = [
 
 [[package]]
 name = "mur-browser-request"
-version = "2.113.0"
+version = "2.114.0"
 dependencies = [
  "chrono",
  "hex",
@@ -7282,7 +7283,7 @@ dependencies = [
 
 [[package]]
 name = "mur-channel"
-version = "2.113.0"
+version = "2.114.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -7303,7 +7304,7 @@ dependencies = [
 
 [[package]]
 name = "mur-common"
-version = "2.113.0"
+version = "2.114.0"
 dependencies = [
  "age",
  "anyhow",
@@ -7358,7 +7359,7 @@ dependencies = [
 
 [[package]]
 name = "mur-compress"
-version = "2.113.0"
+version = "2.114.0"
 dependencies = [
  "blake3",
  "chrono",
@@ -7384,7 +7385,7 @@ dependencies = [
 
 [[package]]
 name = "mur-core"
-version = "2.113.0"
+version = "2.114.0"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -7434,6 +7435,7 @@ dependencies = [
  "mur-ssh-request",
  "mur-track",
  "mur-trash",
+ "mur-vlc",
  "notify",
  "oauth2",
  "open",
@@ -7479,13 +7481,15 @@ dependencies = [
  "url",
  "urlencoding",
  "uuid",
+ "vt100",
+ "vte",
  "walkdir",
  "zip 2.4.2",
 ]
 
 [[package]]
 name = "mur-git-broker"
-version = "2.113.0"
+version = "2.114.0"
 dependencies = [
  "chrono",
  "hex",
@@ -7505,7 +7509,7 @@ dependencies = [
 
 [[package]]
 name = "mur-gui-core"
-version = "2.113.0"
+version = "2.114.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -7571,7 +7575,7 @@ dependencies = [
 
 [[package]]
 name = "mur-mcp-proto"
-version = "2.113.0"
+version = "2.114.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -7580,7 +7584,7 @@ dependencies = [
 
 [[package]]
 name = "mur-monitor"
-version = "2.113.0"
+version = "2.114.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -7596,7 +7600,7 @@ dependencies = [
 
 [[package]]
 name = "mur-open-items"
-version = "2.113.0"
+version = "2.114.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -7607,7 +7611,7 @@ dependencies = [
 
 [[package]]
 name = "mur-pty"
-version = "2.113.0"
+version = "2.114.0"
 dependencies = [
  "libc",
  "serde",
@@ -7617,7 +7621,7 @@ dependencies = [
 
 [[package]]
 name = "mur-ssh-request"
-version = "2.113.0"
+version = "2.114.0"
 dependencies = [
  "chrono",
  "hex",
@@ -7631,7 +7635,7 @@ dependencies = [
 
 [[package]]
 name = "mur-track"
-version = "2.113.0"
+version = "2.114.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -7647,7 +7651,7 @@ dependencies = [
 
 [[package]]
 name = "mur-trash"
-version = "2.113.0"
+version = "2.114.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -7656,6 +7660,20 @@ dependencies = [
  "shell-words",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "mur-vlc"
+version = "2.114.0"
+dependencies = [
+ "fs2",
+ "mur-common",
+ "mur-pty",
+ "rand 0.8.6",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
 ]
 
 [[package]]
@@ -13098,6 +13116,39 @@ checksum = "fb067e4cbd1ff067d1df46c9194b5de0e98efd2810bbc95c5d5e5f25a3231150"
 dependencies = [
  "cc",
  "libc",
+]
+
+[[package]]
+name = "vt100"
+version = "0.15.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "84cd863bf0db7e392ba3bd04994be3473491b31e66340672af5d11943c6274de"
+dependencies = [
+ "itoa",
+ "log",
+ "unicode-width 0.1.14",
+ "vte",
+]
+
+[[package]]
+name = "vte"
+version = "0.11.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f5022b5fbf9407086c180e9557be968742d839e68346af7792b8592489732197"
+dependencies = [
+ "arrayvec",
+ "utf8parse",
+ "vte_generate_state_changes",
+]
+
+[[package]]
+name = "vte_generate_state_changes"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2e369bee1b05d510a7b4ed645f5faa90619e05437111783ea5848f28d97d3c2e"
+dependencies = [
+ "proc-macro2",
+ "quote",
 ]
 
 [[package]]
