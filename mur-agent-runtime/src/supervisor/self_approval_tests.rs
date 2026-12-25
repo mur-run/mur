@@ -97,6 +97,13 @@ async fn rig_full(trust: crate::hitl::shim_ticket::ShimTrust, remember: bool) ->
         }),
     );
     d.register(
+        mur_common::hitl::HITL_PARKED_CALL_METHOD,
+        Box::new(crate::protocol::methods::hitl_pending::ParkedCallHandler {
+            approvals: approvals.clone(),
+            authority: ApprovalAuthority::new(Some(TOKEN.into()), true),
+        }),
+    );
+    d.register(
         "shim/hello",
         Box::new(crate::protocol::methods::shim::ShimHelloHandler {
             trust: trust.clone(),
@@ -280,9 +287,6 @@ async fn an_allow_given_for_another_prompt_does_not_release_the_call() {
     };
     let answers = [
         of(json!(mur_common::hitl::shown::of_call(&harmless))),
-        of(json!(mur_common::hitl::shown::of_parked(
-            "bash", "bash: ls"
-        ))),
         // A client that does not say what it showed.
         of(Value::Null),
     ];
@@ -301,16 +305,40 @@ async fn an_allow_given_for_another_prompt_does_not_release_the_call() {
     assert!(r.gate.await.unwrap()["c1"].allow);
 }
 
-/// `mur agent hitl approve` and `/approve` show the listing, not the prompt.
+/// `mur agent hitl approve` and `/approve` read the call in full first. Only
+/// the owner can, and only the call they read is released.
 #[tokio::test]
-async fn an_allow_from_the_pending_listing_releases_the_call() {
+async fn an_allow_after_reading_the_parked_call_releases_it() {
     let mut r = rig().await;
-    let label = mur_common::hitl::label::decision_label("bash", &r.call["tool_input"]);
-    let answer = signed(json!({
-        "hitl_id": r.hitl_id, "allow": true, "surface": "cli",
-        mur_common::hitl::shown::PARAM: mur_common::hitl::shown::of_parked("bash", &label),
-    }));
-    let resp = r.respond(1, answer).await;
+    let method = mur_common::hitl::HITL_PARKED_CALL_METHOD;
+    let mut read = json!({ "hitl_id": r.hitl_id });
+    let resp = r.call(1, method, read.clone()).await;
+    assert_eq!(resp["error"]["code"], -32013, "{resp}");
+    assert!(!resp.to_string().contains("important"), "{resp}");
+
+    let proof = mur_common::owner_call::mint(TOKEN, AGENT, method, &read);
+    read[mur_common::owner_call::PARAM] = json!(proof);
+    let resp = r.call(2, method, read).await;
+    let call = resp["result"].clone();
+    assert_eq!(
+        call["tool_input"]["command"], "rm -rf ~/important",
+        "{resp}"
+    );
+
+    // Same label, another command: the old check let this through.
+    let mut other = call.clone();
+    other["tool_input"]["command"] = json!("rm -rf ~/important /tmp/x");
+    let answer = |r: &Rig, c: &Value| {
+        signed(json!({
+            "hitl_id": r.hitl_id, "allow": true, "surface": "cli",
+            mur_common::hitl::shown::PARAM: mur_common::hitl::shown::of_call(c),
+        }))
+    };
+    let wrong = answer(&r, &other);
+    let resp = r.respond(3, wrong).await;
+    assert_eq!(resp["error"]["code"], -32013, "{resp}");
+    let right = answer(&r, &call);
+    let resp = r.respond(4, right).await;
     assert!(resp["error"].is_null(), "{resp}");
     assert!(r.gate.await.unwrap()["c1"].allow);
 }

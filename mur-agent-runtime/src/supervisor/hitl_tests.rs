@@ -15,7 +15,7 @@ fn test_authority() -> crate::hitl::authority::ApprovalAuthority {
 fn waiting(tx: oneshot::Sender<HitlDecision>) -> (crate::hitl::WaitingApproval, String) {
     let call = json!({"tool_name": "bash", "tool_input": {"command": "ls"}});
     (
-        crate::hitl::WaitingApproval::new(tx, &call, "bash: ls"),
+        crate::hitl::WaitingApproval::new(tx, &call),
         mur_common::hitl::shown::of_call(&call),
     )
 }

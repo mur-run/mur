@@ -279,6 +279,11 @@ pub const HITL_FORGET_METHOD: &str = "hitl/forget";
 /// human can answer one from another terminal (`mur agent hitl pending`).
 pub const HITL_PENDING_METHOD: &str = "hitl/pending";
 
+/// One waiting call in full (`{hitl_id}` in, [`shown::fields`] out), so the
+/// person answering from the listing sees what they approve. Unredacted, so
+/// it is signed like an answer: never for a call forwarded from a phone.
+pub const HITL_PARKED_CALL_METHOD: &str = "hitl/parked_call";
+
 /// Reviewer spec §9: the TUI's shadow reviewer records its verdict on a call
 /// the runtime marked `reviewer_eligible`. Audit-only: it writes a `Note`,
 /// never a `HitlResponse`, and never answers the pending approval.

@@ -229,12 +229,8 @@ impl BatchGate<'_> {
                         reg.insert(&hitl_id, &c.action_hash, &c.reviewer);
                     }
                 }
-                let label = mur_common::hitl::label::decision_label(&c.tool_name, &c.tool_input);
                 let sent = wire.last().expect("pushed above");
-                pa.insert(
-                    hitl_id.clone(),
-                    super::WaitingApproval::new(tx, sent, &label),
-                );
+                pa.insert(hitl_id.clone(), super::WaitingApproval::new(tx, sent));
                 all.push((hitl_id, c));
                 rxs.push(rx);
             }

@@ -13,25 +13,72 @@ pub const PARAM: &str = "shown_hash";
 /// The fields of one `tool/approval_needed` call that a surface shows or
 /// decides on. `risk` is here because a surface may allow a low tier unasked.
 const CALL_FIELDS: [&str; 4] = ["tool_name", "tool_input", "risk", "prompt"];
-/// For one call of a `tool/approval_needed` prompt. A missing field and `null`
-/// hash alike.
-pub fn of_call(call: &Value) -> String {
-    let shown: serde_json::Map<String, Value> = CALL_FIELDS
+
+/// The part of `call` the hash covers: all a surface may show as its content.
+/// A missing field becomes `null`.
+pub fn fields(call: &Value) -> Value {
+    CALL_FIELDS
         .iter()
         .map(|f| (f.to_string(), call.get(*f).cloned().unwrap_or(Value::Null)))
-        .collect();
-    hash("call", shown.into())
+        .collect::<serde_json::Map<_, _>>()
+        .into()
 }
 
-/// For one entry of the `hitl/pending` listing, which has no tool input.
-pub fn of_parked(tool_name: &str, label: &str) -> String {
-    hash("parked", json!({ "tool_name": tool_name, "label": label }))
-}
-
-/// `kind` keeps the two forms apart.
-fn hash(kind: &str, shown: Value) -> String {
-    let canon = crate::canonical::canonical_json(&json!({ "kind": kind, "shown": shown }));
+/// For one call of a `tool/approval_needed` prompt, or its [`fields`].
+pub fn of_call(call: &Value) -> String {
+    let canon = crate::canonical::canonical_json(&json!({ "kind": "call", "shown": fields(call) }));
     hex::encode(Sha256::digest(&canon))
+}
+
+/// Everything [`of_call`] covers, as text for a terminal. Nothing is cut or
+/// redacted: a person who approves this text approves exactly this call.
+/// Characters that would not show, or would move other text, are escaped.
+pub fn render(call: &Value) -> String {
+    let mut out = String::new();
+    for field in CALL_FIELDS {
+        match call.get(field) {
+            None | Some(Value::Null) => {}
+            Some(Value::Object(input)) if field == "tool_input" => {
+                for (k, v) in input {
+                    push_field(&mut out, &format!("{field}.{k}"), v);
+                }
+            }
+            Some(v) => push_field(&mut out, field, v),
+        }
+    }
+    out
+}
+
+/// Continuation lines are indented, so a value cannot pass for a field.
+fn push_field(out: &mut String, name: &str, v: &Value) {
+    let text = match v {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    };
+    let text = escape(&text).replace('\n', "\n    ");
+    out.push_str(&format!("{}: {text}\n", escape(name).replace('\n', "\\n")));
+}
+
+fn escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if c != '\n' && (c.is_control() || (c.is_whitespace() && c != ' ') || is_invisible(c)) {
+            out.extend(c.escape_unicode());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Unicode's default-ignorable code points and the bidi controls.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{AD}' | '\u{34F}' | '\u{61C}' | '\u{115F}'..='\u{1160}' | '\u{17B4}'..='\u{17B5}'
+        | '\u{180B}'..='\u{180F}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'
+        | '\u{2060}'..='\u{206F}' | '\u{3164}' | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}'
+        | '\u{FFA0}' | '\u{FFF0}'..='\u{FFFB}' | '\u{1BCA0}'..='\u{1BCA3}'
+        | '\u{1D173}'..='\u{1D17A}' | '\u{E0000}'..='\u{E0FFF}')
 }
 
 #[cfg(test)]
@@ -76,10 +123,46 @@ mod tests {
     }
 
     #[test]
-    fn a_listing_hash_never_stands_in_for_a_prompt_hash() {
-        let entry = json!({ "tool_name": "bash", "label": "bash: ls" });
-        assert_ne!(of_parked("bash", "bash: ls"), of_call(&entry));
-        assert_ne!(of_parked("bash", "bash: ls"), of_parked("bash", "bash: rm"));
-        assert_ne!(of_parked("bash", "bash: ls"), of_parked("sh", "bash: ls"));
+    fn the_covered_part_hashes_like_the_whole_call() {
+        assert_eq!(of_call(&fields(&call())), of_call(&call()));
+        assert!(fields(&call()).get("hitl_id").is_none());
+    }
+
+    #[test]
+    fn render_leaves_nothing_out() {
+        let long = format!("git push origin main {}", "x".repeat(5000));
+        let text = render(&json!({
+            "tool_name": "bash", "risk": "write", "prompt": "why",
+            "tool_input": { "command": long, "timeout": 7 },
+        }));
+        for part in [
+            long.as_str(),
+            "tool_name: bash",
+            "risk: write",
+            "prompt: why",
+            "timeout: 7",
+        ] {
+            assert!(text.contains(part), "{part}");
+        }
+        // An input that is not an object is shown too.
+        assert!(render(&json!({"tool_input": ["a", 1]})).contains("[\"a\",1]"));
+    }
+
+    #[test]
+    fn render_cannot_be_disguised() {
+        let text = render(&json!({
+            "tool_name": "bash",
+            "tool_input": { "command": "ls\nrisk: read\r\u{1b}[2K\u{202e}\u{200b}\u{a0}", "a\nb": 1 },
+        }));
+        assert!(
+            !text
+                .lines()
+                .any(|l| l.starts_with("risk:") || l.starts_with('b')),
+            "{text}"
+        );
+        for c in ['\r', '\u{1b}', '\u{202e}', '\u{200b}', '\u{a0}'] {
+            assert!(!text.contains(c), "{c:?}");
+        }
+        assert!(text.contains("\\u{202e}"), "{text}");
     }
 }

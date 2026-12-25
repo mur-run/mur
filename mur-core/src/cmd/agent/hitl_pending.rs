@@ -30,7 +30,6 @@ struct PendingList {
 #[derive(Debug, Clone, Deserialize)]
 struct Pending {
     hitl_id: String,
-    tool_name: String,
     label: String,
     parked_at: chrono::DateTime<chrono::Utc>,
     expires_at: chrono::DateTime<chrono::Utc>,
@@ -67,15 +66,78 @@ pub fn cmd_hitl_pending(agent: &str, json: bool) -> Result<()> {
     Ok(())
 }
 
-pub fn cmd_hitl_answer(agent: &str, id: &str, allow: bool) -> Result<()> {
+/// The call waiting under `hitl_id`, in full, as its runtime would run it.
+pub(crate) fn fetch_call(
+    home: &std::path::Path,
+    agent: &str,
+    hitl_id: &str,
+) -> Result<serde_json::Value> {
+    dial_answer(
+        home,
+        agent,
+        mur_common::hitl::HITL_PARKED_CALL_METHOD,
+        serde_json::json!({ "hitl_id": hitl_id }),
+    )
+}
+
+/// Whether the person agreed to the call whose hash is `shown`: by naming it
+/// (`--seen`), or by saying yes at the terminal.
+fn agreed(shown: &str, seen: Option<&str>, ask: impl FnOnce() -> Result<bool>) -> Result<bool> {
+    match seen {
+        Some(s) if s == shown => Ok(true),
+        Some(_) => bail!(
+            "this is not the call you were shown (above is what waits now), so nothing was approved"
+        ),
+        None => ask(),
+    }
+}
+
+/// `seen` is the hash an earlier `approve` printed next to the full call.
+pub fn cmd_hitl_approve(agent: &str, id: &str, seen: Option<&str>) -> Result<()> {
+    use std::io::{IsTerminal, Write};
     let p = resolve(&fetch(agent)?, id)?;
+    let call = fetch_call(&resolve_mur_home()?, agent, &p.hitl_id)?;
+    let shown = mur_common::hitl::shown::of_call(&call);
+    print!("{}", mur_common::hitl::shown::render(&call));
+    let tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    if seen.is_none() && !tty {
+        println!(
+            "\nnot approved yet. To approve exactly this call:\n  \
+             mur agent hitl {agent} approve {} --seen {shown}",
+            p.hitl_id
+        );
+        bail!("approval needs a second step: read the call above, then run the command below it");
+    }
+    let yes = agreed(&shown, seen, || {
+        print!("\napprove this call? [y/N] ");
+        std::io::stdout().flush()?;
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line)?;
+        Ok(matches!(line.trim(), "y" | "Y" | "yes"))
+    })?;
+    if !yes {
+        bail!("not approved; the call is still waiting");
+    }
+    answer(agent, &p, true, &shown)
+}
+
+pub fn cmd_hitl_deny(agent: &str, id: &str) -> Result<()> {
+    let p = resolve(&fetch(agent)?, id)?;
+    // The hash only makes the no the owner's in the log. Without it the call
+    // is refused all the same.
+    let shown = fetch_call(&resolve_mur_home()?, agent, &p.hitl_id)
+        .map(|c| mur_common::hitl::shown::of_call(&c))
+        .unwrap_or_default();
+    answer(agent, &p, false, &shown)
+}
+
+fn answer(agent: &str, p: &Pending, allow: bool, shown: &str) -> Result<()> {
     let home = resolve_mur_home()?;
-    let shown = mur_common::hitl::shown::of_parked(&p.tool_name, &p.label);
     dial_answer(
         &home,
         agent,
         mur_common::hitl::TOOL_HITL_RESPOND_METHOD,
-        hitl_respond_params(&p.hitl_id, allow, SURFACE, &shown),
+        hitl_respond_params(&p.hitl_id, allow, SURFACE, shown),
     )?;
     println!(
         "{} {} — {}",
@@ -196,11 +258,21 @@ mod tests {
         let now = chrono::Utc::now();
         Pending {
             hitl_id: id.into(),
-            tool_name: "bash".into(),
             label: "bash: ls".into(),
             parked_at: now,
             expires_at: now + chrono::Duration::minutes(5),
         }
+    }
+
+    #[test]
+    fn only_the_call_that_was_seen_is_agreed_to() {
+        let never = || -> Result<bool> { panic!("must not ask") };
+        assert!(agreed("abc", Some("abc"), never).unwrap());
+        // A prefix is not enough: whoever picks the call could match one.
+        for other in ["ab", "", "abd"] {
+            assert!(agreed("abc", Some(other), never).is_err(), "{other}");
+        }
+        assert!(!agreed("abc", None, || Ok(false)).unwrap());
     }
 
     #[test]

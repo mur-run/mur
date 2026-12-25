@@ -134,7 +134,6 @@ impl crate::protocol::a2a_server::MethodHandler for HitlTestRequestHandler {
         let timeout_secs = p["timeout_secs"].as_u64().unwrap_or(300);
         let hitl_id = uuid::Uuid::now_v7().to_string();
         let (tx, _rx) = oneshot::channel::<crate::hitl::HitlDecision>();
-        let label = mur_common::hitl::label::decision_label(&tool_name, &tool_input);
         let notification = serde_json::json!({
             "jsonrpc": "2.0",
             "method": "tool/approval_needed",
@@ -148,7 +147,7 @@ impl crate::protocol::a2a_server::MethodHandler for HitlTestRequestHandler {
         });
         self.pending_approvals.lock().await.insert(
             hitl_id.clone(),
-            crate::hitl::WaitingApproval::new(tx, &notification["params"], &label),
+            crate::hitl::WaitingApproval::new(tx, &notification["params"]),
         );
         // Route to the issuing connection when present (diagnostic method, but
         // it must not broadcast to other clients either); fall back otherwise.
@@ -181,6 +180,7 @@ pub(super) fn build_dispatcher(
     // Owner methods need a proof keyed by the home token and bound to this
     // agent's name (#2488); see `mur_common::owner_call`.
     let mut d = Dispatcher::new().with_owner_gate(agent_name, approval_authority.clone());
+    let approvals_for_reading = pending_approvals.clone();
     d.register("agent/card", Box::new(CardHandler::new(profile.clone())));
     // One table for the life of the runtime: `/model` and `/effort` from a
     // murmur window land here keyed by its session id, and that window's
@@ -380,6 +380,13 @@ pub(super) fn build_dispatcher(
     d.register(
         mur_common::hitl::HITL_PENDING_METHOD,
         Box::new(crate::protocol::methods::hitl_pending::HitlPendingHandler::new(runner.parking())),
+    );
+    d.register(
+        mur_common::hitl::HITL_PARKED_CALL_METHOD,
+        Box::new(crate::protocol::methods::hitl_pending::ParkedCallHandler {
+            approvals: approvals_for_reading,
+            authority: approval_authority.clone(),
+        }),
     );
     // Reviewer spec §9: audit-only shadow verdicts. Same store (channel, key,
     // key version) as the gate, so the note verifies; same registry the gate

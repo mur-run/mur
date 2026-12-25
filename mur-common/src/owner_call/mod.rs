@@ -74,7 +74,8 @@ pub fn is_owner_method(method: &str) -> bool {
     OWNER_METHODS.contains(&method)
 }
 
-/// Methods that release or record an approval. They take the same proof, but
+/// Methods that release or record an approval, and the one that reads the
+/// full call an approval is about. They take the same proof, but
 /// the runtime does not turn away a call without one: anyone may deny.
 ///
 /// Signed only by [`attach_answer`], never by [`attach`]. The dialer runs
@@ -83,6 +84,7 @@ pub fn is_owner_method(method: &str) -> bool {
 /// would turn any forwarded call into the owner's approval.
 pub const ANSWER_METHODS: &[&str] = &[
     crate::hitl::TOOL_HITL_RESPOND_METHOD,
+    crate::hitl::HITL_PARKED_CALL_METHOD,
     crate::egress_event::GRANT_METHOD,
     crate::hitl::HITL_SHADOW_VERDICT_METHOD,
     crate::hitl::HITL_SHADOW_SKIP_METHOD,

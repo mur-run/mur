@@ -129,7 +129,7 @@ impl SshSignGate {
         let notification = self.notification(&hitl_id, hash, ask);
         self.approvals.lock().await.insert(
             hitl_id.clone(),
-            super::WaitingApproval::new(tx, &notification["params"], &label),
+            super::WaitingApproval::new(tx, &notification["params"]),
         );
         let now = chrono::Utc::now();
         self.parking.park(ParkedCall {

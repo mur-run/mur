@@ -371,7 +371,7 @@ fn answered(home: &std::path::Path, token: &str, act: impl FnOnce()) -> (String,
 #[test]
 fn no_surface_sends_the_token_with_its_answer() {
     use crate::cmd::agent::cli::{bg_approve, browser_allow_cmd, stream};
-    use mur_common::hitl::shown::{PARAM as SHOWN, of_call, of_parked};
+    use mur_common::hitl::shown::{PARAM as SHOWN, of_call};
     let home = tempdir().unwrap();
     let home = home.path();
     let token = mur_common::hitl::approval_token::load_or_create(home).unwrap();
@@ -409,10 +409,10 @@ fn no_surface_sends_the_token_with_its_answer() {
 
         // `/approve` and `/deny`.
         let (m, p) = answered(home, &token, || {
-            bg_approve::respond_for_test(home, "alice", "h1", ("bash", "bash: ls"), allow);
+            bg_approve::respond_for_test(home, "alice", "h1", allow, &of_call(&call));
         });
         assert_eq!(m, "tool/hitl_respond");
-        assert_eq!(p[SHOWN], of_parked("bash", "bash: ls"));
+        assert_eq!(p[SHOWN], of_call(&call));
     }
     // `/browser allow`.
     let (m, p) = answered(home, &token, || {

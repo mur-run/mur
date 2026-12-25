@@ -107,7 +107,7 @@ async fn hitl_shadow_allow_never_answers_the_pending_approval() {
     let waiting_on = json!({ "tool_name": "bash", "tool_input": { "command": "rm -rf out" } });
     approvals.lock().await.insert(
         "h1".into(),
-        crate::hitl::WaitingApproval::new(tx, &waiting_on, "bash: rm -rf out"),
+        crate::hitl::WaitingApproval::new(tx, &waiting_on),
     );
 
     let v = call(&r, params("h1")).await.unwrap();

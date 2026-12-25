@@ -55,25 +55,22 @@ pub fn verdict_word(allow: bool) -> &'static str {
 #[derive(Debug)]
 pub struct WaitingApproval {
     tx: tokio::sync::oneshot::Sender<HitlDecision>,
-    /// The hash of the prompt as sent, and of its `hitl/pending` entry. A
-    /// surface saw one or the other.
-    shown: [String; 2],
+    /// What the prompt showed, unredacted. Kept in memory only.
+    call: serde_json::Value,
 }
 
 impl WaitingApproval {
-    /// `call` is the call exactly as `tool/approval_needed` sends it, `label`
-    /// the text `hitl/pending` lists it under.
-    pub fn new(
-        tx: tokio::sync::oneshot::Sender<HitlDecision>,
-        call: &serde_json::Value,
-        label: &str,
-    ) -> Self {
-        use mur_common::hitl::shown;
-        let tool = call["tool_name"].as_str().unwrap_or_default();
+    /// `call` is the call exactly as `tool/approval_needed` sends it.
+    pub fn new(tx: tokio::sync::oneshot::Sender<HitlDecision>, call: &serde_json::Value) -> Self {
         Self {
             tx,
-            shown: [shown::of_call(call), shown::of_parked(tool, label)],
+            call: mur_common::hitl::shown::fields(call),
         }
+    }
+
+    /// The call, for `hitl/parked_call`.
+    pub fn call(&self) -> &serde_json::Value {
+        &self.call
     }
 
     /// Whether the person who answered was looking at this call. An agent
@@ -81,7 +78,7 @@ impl WaitingApproval {
     /// pass the answer on under another call's id; the proof does not stop
     /// that, because the answer itself is genuine.
     pub fn was_shown(&self, presented: Option<&str>) -> bool {
-        presented.is_some_and(|p| self.shown.iter().any(|s| s == p))
+        presented == Some(mur_common::hitl::shown::of_call(&self.call).as_str())
     }
 
     pub fn send(self, d: HitlDecision) -> Result<(), HitlDecision> {
