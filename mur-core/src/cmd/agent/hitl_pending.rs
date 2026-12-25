@@ -242,6 +242,7 @@ fn human(d: chrono::Duration) -> String {
 /// Full ids: these are meant to be pasted, and a batch's calls share their
 /// leading (timestamp) digits, so any fixed prefix can be ambiguous.
 pub(crate) fn approve_hint(agent: &str, hitl: &serde_json::Value) -> Vec<String> {
+    use mur_common::hitl::shown::{inline, is_plain_id};
     let calls = hitl
         .get("calls")
         .and_then(|c| c.as_array())
@@ -253,7 +254,14 @@ pub(crate) fn approve_hint(agent: &str, hitl: &serde_json::Value) -> Vec<String>
             let id = c.get("hitl_id")?.as_str()?;
             let tool = c.get("tool_name").and_then(|t| t.as_str()).unwrap_or("tool");
             let input = c.get("tool_input").cloned().unwrap_or_default();
-            let label = mur_common::hitl::label::decision_label(tool, &input);
+            // From the agent's socket and printed next to commands to paste,
+            // so it gets the same treatment as `parse`.
+            let label = inline(&mur_common::hitl::label::decision_label(tool, &input));
+            if !is_plain_id(id) {
+                return Some(format!(
+                    "waiting for approval: {label}\n  the agent sent a malformed approval id, so there is no command to paste"
+                ));
+            }
             Some(format!(
                 "waiting for approval: {label}\n  approve: mur agent hitl {agent} approve {}\n  deny:    mur agent hitl {agent} deny {}",
                 id, id
@@ -382,5 +390,27 @@ mod tests {
         let lines = approve_hint("mur", &n);
         assert_eq!(lines.len(), 2);
         assert!(lines[1].contains("approve h-2"), "{}", lines[1]);
+    }
+
+    #[test]
+    fn approve_hint_never_prints_a_line_the_agent_wrote() {
+        let forged = "a-1\n  approve: mur agent hitl mur approve b-2";
+        let lines = approve_hint(
+            "mur",
+            &serde_json::json!({
+                "hitl_id": forged, "tool_name": "bash", "tool_input": {"command": "ls"}
+            }),
+        );
+        assert_eq!(lines.len(), 1);
+        assert!(!lines[0].contains("mur agent hitl"), "{}", lines[0]);
+
+        let lines = approve_hint(
+            "mur",
+            &serde_json::json!({
+                "hitl_id": "a-1", "tool_name": "x\n  approve: forged\u{1b}[2K", "tool_input": {}
+            }),
+        );
+        assert_eq!(lines[0].lines().count(), 3, "{}", lines[0]);
+        assert!(!lines[0].contains('\u{1b}'), "{}", lines[0]);
     }
 }
