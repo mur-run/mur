@@ -11,12 +11,21 @@ fn test_authority() -> crate::hitl::authority::ApprovalAuthority {
     crate::hitl::authority::ApprovalAuthority::new(Some(TEST_TOKEN.into()), true)
 }
 
+/// A waiting `bash` call, and the hash a surface that showed it sends back.
+fn waiting(tx: oneshot::Sender<HitlDecision>) -> (crate::hitl::WaitingApproval, String) {
+    let call = json!({"tool_name": "bash", "tool_input": {"command": "ls"}});
+    (
+        crate::hitl::WaitingApproval::new(tx, &call),
+        mur_common::hitl::shown::of_call(&call),
+    )
+}
+
 #[tokio::test]
 async fn hitl_respond_resolves_pending() {
-    let pending: Arc<Mutex<HashMap<String, oneshot::Sender<HitlDecision>>>> =
-        Arc::new(Mutex::new(HashMap::new()));
+    let pending: crate::hitl::HitlApprovals = Default::default();
     let (tx, rx) = oneshot::channel::<HitlDecision>();
-    pending.lock().await.insert("test-id".to_string(), tx);
+    let (w, shown) = waiting(tx);
+    pending.lock().await.insert("test-id".to_string(), w);
 
     let handler = HitlRespondHandler {
         reviewer: None,
@@ -27,8 +36,8 @@ async fn hitl_respond_resolves_pending() {
     };
     let result = handler
         .handle(
-            Some(json!({"hitl_id": "test-id", "allow": true, "reason": "looks good", "approval_token": TEST_TOKEN})),
-            &crate::protocol::a2a_server::RequestContext::none(),
+            Some(json!({"hitl_id": "test-id", "allow": true, "reason": "looks good", "shown_hash": shown})),
+            &crate::protocol::a2a_server::RequestContext::proven(),
         )
         .await;
     assert!(result.is_ok());
@@ -43,8 +52,7 @@ async fn hitl_respond_after_timeout_reports_approval_expired() {
     // A decision arriving after the gate timed out (entry removed) must
     // surface as a clear "approval expired" error with its own code —
     // NOT the cryptic generic TaskNotFound (-32000) it used to be.
-    let pending: Arc<Mutex<HashMap<String, oneshot::Sender<HitlDecision>>>> =
-        Arc::new(Mutex::new(HashMap::new()));
+    let pending: crate::hitl::HitlApprovals = Default::default();
     let handler = HitlRespondHandler {
         reviewer: None,
         pending_approvals: pending.clone(),
@@ -54,8 +62,8 @@ async fn hitl_respond_after_timeout_reports_approval_expired() {
     };
     let err = handler
         .handle(
-            Some(json!({"hitl_id": "long-gone", "allow": true, "approval_token": TEST_TOKEN})),
-            &crate::protocol::a2a_server::RequestContext::none(),
+            Some(json!({"hitl_id": "long-gone", "allow": true})),
+            &crate::protocol::a2a_server::RequestContext::proven(),
         )
         .await
         .unwrap_err();
@@ -67,10 +75,10 @@ async fn hitl_respond_after_timeout_reports_approval_expired() {
 
 #[tokio::test]
 async fn hitl_respond_no_reason() {
-    let pending: Arc<Mutex<HashMap<String, oneshot::Sender<HitlDecision>>>> =
-        Arc::new(Mutex::new(HashMap::new()));
+    let pending: crate::hitl::HitlApprovals = Default::default();
     let (tx, rx) = oneshot::channel::<HitlDecision>();
-    pending.lock().await.insert("test-id".to_string(), tx);
+    let (w, _) = waiting(tx);
+    pending.lock().await.insert("test-id".to_string(), w);
 
     let handler = HitlRespondHandler {
         reviewer: None,
@@ -94,8 +102,7 @@ async fn hitl_respond_no_reason() {
 
 #[tokio::test]
 async fn hitl_respond_unknown_id_returns_error() {
-    let pending: Arc<Mutex<HashMap<String, oneshot::Sender<HitlDecision>>>> =
-        Arc::new(Mutex::new(HashMap::new()));
+    let pending: crate::hitl::HitlApprovals = Default::default();
     let handler = HitlRespondHandler {
         reviewer: None,
         pending_approvals: pending.clone(),
@@ -114,10 +121,12 @@ async fn hitl_respond_unknown_id_returns_error() {
 
 #[tokio::test]
 async fn hitl_timeout_auto_denies() {
-    let pending: Arc<Mutex<HashMap<String, oneshot::Sender<HitlDecision>>>> =
-        Arc::new(Mutex::new(HashMap::new()));
+    let pending: crate::hitl::HitlApprovals = Default::default();
     let (tx, rx) = oneshot::channel::<HitlDecision>();
-    pending.lock().await.insert("timeout-id".to_string(), tx);
+    pending
+        .lock()
+        .await
+        .insert("timeout-id".to_string(), waiting(tx).0);
 
     let decision = tokio::time::timeout(Duration::from_millis(100), rx).await;
     assert!(decision.is_err(), "should have timed out");
@@ -152,7 +161,8 @@ async fn a_second_answer_is_told_the_first_decision() {
     for allow in [true, false] {
         let pending: crate::hitl::HitlApprovals = Default::default();
         let (tx, rx) = oneshot::channel::<HitlDecision>();
-        pending.lock().await.insert("h1".to_string(), tx);
+        let (w, shown) = waiting(tx);
+        pending.lock().await.insert("h1".to_string(), w);
         let parking = crate::hitl::parked::Parking::default();
         let handler = HitlRespondHandler {
             reviewer: None,
@@ -161,10 +171,8 @@ async fn a_second_answer_is_told_the_first_decision() {
             shim_trust: Default::default(),
             parking: parking.clone(),
         };
-        let ctx = crate::protocol::a2a_server::RequestContext::none();
-        let say = |allow: bool| {
-            Some(json!({"hitl_id": "h1", "allow": allow, "approval_token": TEST_TOKEN}))
-        };
+        let ctx = crate::protocol::a2a_server::RequestContext::proven();
+        let say = |allow: bool| Some(json!({"hitl_id": "h1", "allow": allow, "shown_hash": shown}));
         handler.handle(say(allow), &ctx).await.unwrap();
         assert_eq!(rx.await.unwrap().allow, allow);
 

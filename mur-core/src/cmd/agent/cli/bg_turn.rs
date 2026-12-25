@@ -570,14 +570,13 @@ impl Parked {
             .map(|a| {
                 a.iter()
                     .filter_map(|c| {
+                        // Shown next to commands to type: see `hitl_pending::parse`.
+                        use mur_common::hitl::shown::{inline, is_plain_id};
+                        let id = c.get("hitl_id")?.as_str()?;
                         Some(ParkedCall {
-                            hitl_id: c.get("hitl_id")?.as_str()?.to_string(),
-                            tool_name: c.get("tool_name")?.as_str()?.to_string(),
-                            label: c
-                                .get("label")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .to_string(),
+                            hitl_id: is_plain_id(id).then(|| id.to_string())?,
+                            tool_name: inline(c.get("tool_name")?.as_str()?),
+                            label: inline(c.get("label").and_then(Value::as_str).unwrap_or("")),
                             channel_id: c
                                 .get("channel_id")
                                 .and_then(Value::as_str)

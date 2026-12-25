@@ -29,27 +29,23 @@ fn skip_rig() -> (Rig, HitlShadowSkipHandler) {
     (r, h)
 }
 
-fn skip_params(id: &str, reason: Option<&str>, token: Option<&str>) -> Value {
+fn skip_params(id: &str, reason: Option<&str>) -> Value {
     let mut p = json!({ "hitl_id": id });
     if let Some(r) = reason {
         p["reason"] = json!(r);
-    }
-    if let Some(t) = token {
-        p[mur_common::hitl::approval_token::PARAM] = json!(t);
     }
     p
 }
 
 async fn skip(h: &HitlShadowSkipHandler, p: Value) -> Result<Value, HandlerError> {
-    h.handle(Some(p), &RequestContext::none()).await
+    h.handle(Some(p), &RequestContext::proven()).await
 }
 
 #[tokio::test]
-async fn shadow_skip_needs_the_approval_token() {
+async fn shadow_skip_needs_the_owners_proof() {
     let (r, h) = skip_rig();
-    let e = skip(&h, skip_params("n1", None, None)).await.unwrap_err();
-    assert!(matches!(e, HandlerError::ApprovalRefused(_)), "{e:?}");
-    let e = skip(&h, skip_params("n1", None, Some(&"0".repeat(64))))
+    let e = h
+        .handle(Some(skip_params("n1", None)), &RequestContext::none())
         .await
         .unwrap_err();
     assert!(matches!(e, HandlerError::ApprovalRefused(_)), "{e:?}");
@@ -59,7 +55,7 @@ async fn shadow_skip_needs_the_approval_token() {
 #[tokio::test]
 async fn not_eligible_records_the_gates_reason_and_ignores_params() {
     let (r, h) = skip_rig();
-    let mut p = skip_params("n1", Some("model_timeout"), Some(TOKEN));
+    let mut p = skip_params("n1", Some("model_timeout"));
     p["action_hash"] = json!("forged-by-caller");
     assert_eq!(skip(&h, p).await.unwrap(), json!({ "recorded": true }));
     let (_, ev) = events(&r);
@@ -90,12 +86,8 @@ async fn the_gates_detail_reaches_the_stored_note() {
             Some("segment_head:cd".into()),
         ),
     );
-    skip(&h, skip_params("n2", None, Some(TOKEN)))
-        .await
-        .unwrap();
-    skip(&h, skip_params("n1", None, Some(TOKEN)))
-        .await
-        .unwrap();
+    skip(&h, skip_params("n2", None)).await.unwrap();
+    skip(&h, skip_params("n1", None)).await.unwrap();
     let (_, ev) = events(&r);
     assert_eq!(ev.len(), 2);
     let with = &ev[0].payload[SHADOW_SKIP_PAYLOAD_KEY];
@@ -108,16 +100,14 @@ async fn the_gates_detail_reaches_the_stored_note() {
 #[tokio::test]
 async fn eligible_needs_a_reason_and_a_missing_one_spends_nothing() {
     let (r, h) = skip_rig();
-    let e = skip(&h, skip_params("h1", None, Some(TOKEN)))
-        .await
-        .unwrap_err();
+    let e = skip(&h, skip_params("h1", None)).await.unwrap_err();
     assert!(matches!(e, HandlerError::InvalidParams(_)), "{e:?}");
-    let e = skip(&h, skip_params("h1", Some("not_a_code"), Some(TOKEN)))
+    let e = skip(&h, skip_params("h1", Some("not_a_code")))
         .await
         .unwrap_err();
     assert!(matches!(e, HandlerError::InvalidParams(_)), "{e:?}");
     assert!(events(&r).1.is_empty());
-    skip(&h, skip_params("h1", Some("untrusted_origin"), Some(TOKEN)))
+    skip(&h, skip_params("h1", Some("untrusted_origin")))
         .await
         .unwrap();
     let (_, ev) = events(&r);
@@ -130,17 +120,17 @@ async fn eligible_needs_a_reason_and_a_missing_one_spends_nothing() {
 #[tokio::test]
 async fn one_record_per_gate_across_both_methods() {
     let (r, h) = skip_rig();
-    skip(&h, skip_params("h1", Some("model_error"), Some(TOKEN)))
+    skip(&h, skip_params("h1", Some("model_error")))
         .await
         .unwrap();
     assert_eq!(
-        skip(&h, skip_params("h1", Some("model_error"), Some(TOKEN)))
+        skip(&h, skip_params("h1", Some("model_error")))
             .await
             .unwrap(),
         json!({ "recorded": false })
     );
     assert_eq!(
-        verdict(&r, params("h1", Some(TOKEN))).await.unwrap(),
+        verdict(&r, params("h1")).await.unwrap(),
         json!({ "recorded": false }),
         "a verdict after a skip is not recorded"
     );
@@ -150,12 +140,10 @@ async fn one_record_per_gate_across_both_methods() {
 #[tokio::test]
 async fn a_verdict_is_refused_for_an_excluded_call_and_keeps_it() {
     let (r, h) = skip_rig();
-    let e = verdict(&r, params("n1", Some(TOKEN))).await.unwrap_err();
+    let e = verdict(&r, params("n1")).await.unwrap_err();
     assert!(matches!(e, HandlerError::InvalidParams(_)), "{e:?}");
     assert_eq!(
-        skip(&h, skip_params("n1", None, Some(TOKEN)))
-            .await
-            .unwrap(),
+        skip(&h, skip_params("n1", None)).await.unwrap(),
         json!({ "recorded": true }),
         "the refused verdict did not spend the gate's record"
     );
@@ -164,7 +152,7 @@ async fn a_verdict_is_refused_for_an_excluded_call_and_keeps_it() {
 #[tokio::test]
 async fn an_unknown_id_is_refused() {
     let (r, h) = skip_rig();
-    let e = skip(&h, skip_params("zz", Some("no_model"), Some(TOKEN)))
+    let e = skip(&h, skip_params("zz", Some("no_model")))
         .await
         .unwrap_err();
     assert!(matches!(e, HandlerError::InvalidParams(_)), "{e:?}");

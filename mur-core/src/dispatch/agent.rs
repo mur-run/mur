@@ -618,12 +618,10 @@ pub(super) async fn run_agent(action: AgentAction) -> Result<()> {
             crate::cli::AgentHitlAction::Pending { json } => {
                 cmd::agent::cmd_hitl_pending(&agent, json)?
             }
-            crate::cli::AgentHitlAction::Approve { id } => {
-                cmd::agent::cmd_hitl_answer(&agent, &id, true)?
+            crate::cli::AgentHitlAction::Approve { id, seen } => {
+                cmd::agent::cmd_hitl_approve(&agent, &id, seen.as_deref())?
             }
-            crate::cli::AgentHitlAction::Deny { id } => {
-                cmd::agent::cmd_hitl_answer(&agent, &id, false)?
-            }
+            crate::cli::AgentHitlAction::Deny { id } => cmd::agent::cmd_hitl_deny(&agent, &id)?,
         },
         AgentAction::Secret { agent, action } => match action {
             AgentSecretAction::Set { key, value } => {

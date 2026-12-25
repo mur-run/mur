@@ -217,12 +217,12 @@ pub(super) fn run_plain(
                     );
                     (false, AUTO_SURFACE)
                 };
-                let _ = dial_method(
+                let shown = mur_common::hitl::shown::of_call(&hitl);
+                let _ = crate::a2a_dial::dial_answer(
                     home,
                     agent,
-                    "tool/hitl_respond",
-                    stream::hitl_respond_params(home, &id, allow, surface),
-                    DialMode::RequireRunning,
+                    mur_common::hitl::TOOL_HITL_RESPOND_METHOD,
+                    stream::hitl_respond_params(&id, allow, surface, &shown),
                 );
             },
             |step| {
@@ -337,6 +337,7 @@ pub(super) fn run_plain(
                     writeln!(out2.borrow_mut())?;
                     out2.borrow_mut().flush()?;
                 }
+                let cause = mur_common::channel::failure_with_advice(&cause);
                 eprintln!("error: {}", super::scrub::scrub_str(&cause));
                 unanswered += 1;
             }

@@ -26,6 +26,7 @@ fn req(tool: &str, input: serde_json::Value) -> HitlRequest {
         reviewer_ineligible: None,
         track_root: None,
         turn_cwd: None,
+        shown: String::new(),
     }
 }
 

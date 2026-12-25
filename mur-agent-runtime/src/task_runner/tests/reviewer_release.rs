@@ -217,7 +217,7 @@ async fn a_closed_track_voids_the_release() {
 /// trips the breaker, and points at the turn undo once the track is gone.
 #[tokio::test]
 async fn undo_restores_trips_and_then_names_the_turn_undo() {
-    use crate::hitl::authority::ApprovalAuthority;
+    use crate::hitl::authority::{AnswerProof, ApprovalAuthority};
     use crate::protocol::a2a_server::{MethodHandler, RequestContext};
     use crate::protocol::methods::hitl_undo::HitlUndoHandler;
     let mut r = rig(CAP).await;
@@ -230,21 +230,25 @@ async fn undo_restores_trips_and_then_names_the_turn_undo() {
         releases: r.w.runner.releases(),
         authority: ApprovalAuthority::new(Some("tok".into()), true),
     };
-    let undo = |id: &str, token: &str| {
-        let mut p = serde_json::json!({ "hitl_id": id });
-        p[mur_common::hitl::approval_token::PARAM] = serde_json::json!(token);
+    let undo = |id: &str, answer_proof: AnswerProof| {
+        let p = serde_json::json!({ "hitl_id": id });
+        let ctx = RequestContext {
+            answer_proof,
+            ..RequestContext::none()
+        };
         let h = &h;
-        async move { h.handle(Some(p), &RequestContext::none()).await }
+        async move { h.handle(Some(p), &ctx).await }
     };
-    assert!(undo(&id, "wrong").await.is_err(), "needs the owner's token");
-    assert!(undo("nope", "tok").await.is_err(), "unknown id is an error");
+    let (missing, valid) = (AnswerProof::Missing, AnswerProof::Valid);
+    assert!(undo(&id, missing).await.is_err(), "needs the owner's proof");
+    assert!(undo("nope", valid).await.is_err(), "unknown id is an error");
     assert!(!r.store.reviewer_tripped("m").unwrap());
-    undo(&id, "tok").await.expect("restored");
+    undo(&id, valid).await.expect("restored");
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "obj");
     assert!(r.store.reviewer_tripped("m").unwrap());
 
     r.w.runner.releases().drop_turn("t1");
-    let e = format!("{:?}", undo(&id, "tok").await.unwrap_err());
+    let e = format!("{:?}", undo(&id, valid).await.unwrap_err());
     assert!(e.contains("mur agent turn undo qa t1"), "{e}");
 
     // Tripped: the next release is void and asked again.

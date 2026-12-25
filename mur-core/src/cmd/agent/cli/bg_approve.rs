@@ -1,8 +1,8 @@
 //! #2712 follow-up: answer a background turn's parked approval from murmur.
 //!
 //! `/approve [id]` and `/deny [id]` answer a call the runtime is holding for a
-//! human (`hitl/pending`). They go through the same `tool/hitl_respond`, with
-//! the home's approval token, that the modal and `mur agent hitl approve` use,
+//! human (`hitl/pending`). They go through the same signed
+//! `tool/hitl_respond` that the modal and `mur agent hitl approve` use,
 //! so the runtime's approval authority is still the only thing deciding
 //! whether an allow is a human's.
 //!
@@ -10,6 +10,10 @@
 //! agent. Without one, the call waiting in the channel in front is answered —
 //! but only when it is the only one there. Two or more are listed, never
 //! guessed between: an approval is not something to answer by elimination.
+//!
+//! The list shows a short redacted label, and two different commands can
+//! share one. So the first `/approve` shows the whole call and the second
+//! approves it, by the hash of what was shown.
 
 use std::path::PathBuf;
 
@@ -19,8 +23,8 @@ use super::app::App;
 use super::bg_turn::{Parked, ParkedCall, WAITING_MARKER, fetch_parked};
 use super::recover::{HitlFailure, classify_hitl_failure, is_conversation_busy};
 use super::stream::{StreamMsg, hitl_respond_params};
-use crate::a2a_dial::{DialMode, dial_method};
-use crate::cmd::agent::hitl_pending::unique_prefix_len;
+use crate::a2a_dial::dial_answer;
+use crate::cmd::agent::hitl_pending::{fetch_call, unique_prefix_len};
 
 /// Recorded as the answering surface: a person typed the command.
 const SURFACE: &str = mur_common::hitl::surface::CLI_SURFACE;
@@ -160,8 +164,14 @@ pub(super) async fn dispatch(app: &mut App, id: Option<String>, allow: bool) {
             ));
         }
     };
-    let (h, a, hid) = (app.home.clone(), app.agent.clone(), call.hitl_id.clone());
-    let sent = tokio::task::spawn_blocking(move || respond(h, a, hid, allow)).await;
+    let seen = seen_hash(app, &call.hitl_id);
+    let shown = match (allow, seen) {
+        (true, None) => return show_call(app, &call).await,
+        (_, seen) => seen,
+    };
+    app.approve_shown = None;
+    let (h, a, c) = (app.home.clone(), app.agent.clone(), call.clone());
+    let sent = tokio::task::spawn_blocking(move || respond(h, a, c, allow, shown)).await;
     let result = match sent {
         Ok(r) => r,
         Err(e) => Err(e.to_string()),
@@ -173,16 +183,76 @@ pub(super) async fn dispatch(app: &mut App, id: Option<String>, allow: bool) {
     }
 }
 
-fn respond(home: PathBuf, agent: String, hitl_id: String, allow: bool) -> Result<(), String> {
-    dial_method(
+/// The hash of `hitl_id`'s call, if it is the one last shown in full.
+fn seen_hash(app: &App, hitl_id: &str) -> Option<String> {
+    let (id, hash) = app.approve_shown.as_ref()?;
+    (id == hitl_id).then(|| hash.clone())
+}
+
+/// The first `/approve`: put the whole call on screen, approve nothing.
+async fn show_call(app: &mut App, parked: &ParkedCall) {
+    let (h, a, id) = (app.home.clone(), app.agent.clone(), parked.hitl_id.clone());
+    let got = tokio::task::spawn_blocking(move || fetch_call(&h, &a, &id)).await;
+    match got {
+        Ok(Ok(call)) => note_shown(app, &parked.hitl_id, &call),
+        Ok(Err(e)) => app.push_system(failure_note(parked, &format!("{e:#}"))),
+        Err(e) => app.push_system(failure_note(parked, &e.to_string())),
+    }
+}
+
+fn note_shown(app: &mut App, hitl_id: &str, call: &serde_json::Value) {
+    use mur_common::hitl::shown;
+    app.push_system(format!(
+        "not approved yet — this is the whole call:\n{}\n/approve {hitl_id}   (or /deny {hitl_id})",
+        shown::render(call)
+    ));
+    app.approve_shown = Some((hitl_id.to_string(), shown::of_call(call)));
+}
+
+/// `shown` = the hash of the call on screen. A deny may come without one: it
+/// is looked up so the log records the no as the owner's, and the call is
+/// refused either way.
+fn respond(
+    home: PathBuf,
+    agent: String,
+    call: ParkedCall,
+    allow: bool,
+    shown: Option<String>,
+) -> Result<(), String> {
+    let shown = match shown {
+        Some(s) => s,
+        None if allow => return Err("the call was not shown in full first".into()),
+        None => fetch_call(&home, &agent, &call.hitl_id)
+            .map(|c| mur_common::hitl::shown::of_call(&c))
+            .unwrap_or_default(),
+    };
+    dial_answer(
         &home,
         &agent,
-        "tool/hitl_respond",
-        hitl_respond_params(&home, &hitl_id, allow, SURFACE),
-        DialMode::RequireRunning,
+        mur_common::hitl::TOOL_HITL_RESPOND_METHOD,
+        hitl_respond_params(&call.hitl_id, allow, SURFACE, &shown),
     )
     .map(|_| ())
     .map_err(|e| format!("{e:#}"))
+}
+
+/// [`respond`] for the dialer's test of what every surface sends.
+#[cfg(test)]
+pub(crate) fn respond_for_test(
+    home: &std::path::Path,
+    agent: &str,
+    hitl_id: &str,
+    allow: bool,
+    shown: &str,
+) {
+    let call = ParkedCall {
+        hitl_id: hitl_id.into(),
+        tool_name: "bash".into(),
+        label: "bash: ls".into(),
+        channel_id: None,
+    };
+    let shown = Some(shown.to_string());
+    respond(home.to_path_buf(), agent.into(), call, allow, shown).unwrap();
 }
 
 /// A failed answer is never reported as a decision that landed.

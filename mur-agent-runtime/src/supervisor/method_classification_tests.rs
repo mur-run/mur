@@ -12,16 +12,8 @@ const PEER: &[&str] = &[
     "channel/delegate",
     mur_common::build::CHANNEL_CONSULT_METHOD,
 ];
-/// Methods carrying their own credential (approval token / shim ticket).
-const OWN_CREDENTIAL: &[&str] = &[
-    "tool/hitl_respond",
-    "shim/hello",
-    mur_common::egress_event::GRANT_METHOD,
-    mur_common::hitl::HITL_SHADOW_VERDICT_METHOD,
-    mur_common::hitl::HITL_SHADOW_SKIP_METHOD,
-    mur_common::hitl::HITL_UNDO_METHOD,
-    mur_common::hitl::HITL_REVIEWER_TRIP_METHOD,
-];
+/// Methods carrying their own credential (the shim ticket).
+const OWN_CREDENTIAL: &[&str] = &["shim/hello"];
 /// Served only to the agent's own lineage.
 const SELF_ONLY: &[&str] = &["tools/list", "tools/call"];
 
@@ -40,9 +32,11 @@ fn registered() -> Vec<String> {
                 "SEND_STREAMING_MESSAGE" => mur_common::build::SEND_STREAMING_MESSAGE_METHOD,
                 "SUBSCRIBE_TO_TASK" => mur_common::build::SUBSCRIBE_TO_TASK_METHOD,
                 "GRANT_METHOD" => mur_common::egress_event::GRANT_METHOD,
+                "TOOL_HITL_RESPOND_METHOD" => mur_common::hitl::TOOL_HITL_RESPOND_METHOD,
                 "HITL_LIST_METHOD" => mur_common::hitl::HITL_LIST_METHOD,
                 "HITL_FORGET_METHOD" => mur_common::hitl::HITL_FORGET_METHOD,
                 "HITL_PENDING_METHOD" => mur_common::hitl::HITL_PENDING_METHOD,
+                "HITL_PARKED_CALL_METHOD" => mur_common::hitl::HITL_PARKED_CALL_METHOD,
                 "HITL_SHADOW_VERDICT_METHOD" => mur_common::hitl::HITL_SHADOW_VERDICT_METHOD,
                 "HITL_SHADOW_SKIP_METHOD" => mur_common::hitl::HITL_SHADOW_SKIP_METHOD,
                 "HITL_UNDO_METHOD" => mur_common::hitl::HITL_UNDO_METHOD,
@@ -66,15 +60,17 @@ fn every_registered_method_has_exactly_one_access_class() {
             OWN_CREDENTIAL.contains(&m.as_str()),
             SELF_ONLY.contains(&m.as_str()),
             mur_common::owner_call::is_owner_method(m),
+            mur_common::owner_call::is_answer_method(m),
         ];
         assert_eq!(
             classes.iter().filter(|c| **c).count(),
             1,
             "{m}: classify it as peer, own-credential, self-only, or \
-             mur_common::owner_call::OWNER_METHODS"
+             mur_common::owner_call::{{OWNER_METHODS, ANSWER_METHODS}}"
         );
     }
-    for m in mur_common::owner_call::OWNER_METHODS {
+    use mur_common::owner_call::{ANSWER_METHODS, OWNER_METHODS};
+    for m in OWNER_METHODS.iter().chain(ANSWER_METHODS) {
         assert!(
             methods.iter().any(|r| r == m),
             "{m} is listed but not registered"

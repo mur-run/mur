@@ -26,6 +26,12 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+mod refusal;
+pub use refusal::{
+    MODEL_REFUSED_PREFIX, MODEL_REFUSED_REMEDY, REASONING_EXTRACTION_REMEDY, failure_with_advice,
+    is_model_refusal, refusal_reason, refusal_remedy,
+};
+
 /// Schema version for the manifest + event log; breaking changes bump this.
 /// v2: `HitlResponse` events carry approval authority — a reader that silently
 /// skips one could re-apply a gated effect (v3c).
@@ -329,7 +335,8 @@ pub fn turn_ended_marker(stop: &str, remedy: Option<&str>) -> String {
 
 /// The remedy of a failed turn; `error` is the task error's message.
 pub fn failed_turn_remedy(error: &str) -> String {
-    format!("{error} — {TURN_ENDED_CONTINUE}")
+    let next = refusal_remedy(error).unwrap_or(TURN_ENDED_CONTINUE);
+    format!("{error} — {next}")
 }
 
 /// The remedy of a cancelled turn.
@@ -469,6 +476,15 @@ impl ChannelEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refused_turn_is_not_told_to_continue() {
+        let refused = failed_turn_remedy(&format!("{MODEL_REFUSED_PREFIX}: declined"));
+        assert!(refused.contains(MODEL_REFUSED_REMEDY), "{refused}");
+        assert!(!refused.contains(TURN_ENDED_CONTINUE), "{refused}");
+        // Any other failure keeps the usual advice.
+        assert!(failed_turn_remedy("timeout").contains(TURN_ENDED_CONTINUE));
+    }
 
     #[test]
     fn human_without_key_serializes_without_key_field() {

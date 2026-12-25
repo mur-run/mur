@@ -7,23 +7,15 @@ use mur_common::hitl::reviewer::breaker::HitlReviewerBreakerTripped;
 use mur_common::hitl::reviewer::config;
 use serde_json::json;
 
-use super::cli::stream::with_approval_token;
 use super::hitl_releases::{read_log, signed};
 use super::{load_profile_at, resolve_mur_home};
-use crate::a2a_dial::{DialMode, canonicalize_agent_name, dial_method};
+use crate::a2a_dial::{canonicalize_agent_name, dial_answer};
 
 pub fn cmd_hitl_undo(agent: &str, hitl_id: &str) -> Result<()> {
     let home = resolve_mur_home()?;
     let name = canonicalize_agent_name(&home, agent);
-    let mut p = json!({ "hitl_id": hitl_id });
-    with_approval_token(&home, &mut p);
-    dial_method(
-        &home,
-        &name,
-        mur_common::hitl::HITL_UNDO_METHOD,
-        p,
-        DialMode::RequireRunning,
-    )?;
+    let p = json!({ "hitl_id": hitl_id });
+    dial_answer(&home, &name, mur_common::hitl::HITL_UNDO_METHOD, p)?;
     println!("restored; the reviewer is now off for '{name}'");
     Ok(())
 }

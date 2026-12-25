@@ -1,5 +1,5 @@
 //! `hitl/undo` and `hitl/reviewer_trip` (reviewer spec §6, §8). Both need the
-//! home's approval token, so nothing the agent spawns can call them.
+//! owner's proof, so nothing the agent spawns can call them.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -9,7 +9,7 @@ use mur_common::hitl::reviewer::breaker::BreakerTrigger;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::hitl_shadow::check_token;
+use super::hitl_shadow::check_proof;
 use crate::hitl::authority::ApprovalAuthority;
 use crate::hitl::release_map::ReleaseMap;
 use crate::hitl::store::ChannelDecisionStore;
@@ -28,8 +28,8 @@ struct UndoParams {
 
 #[async_trait]
 impl MethodHandler for HitlUndoHandler {
-    async fn handle(&self, p: Option<Value>, _c: &RequestContext) -> Result<Value, HandlerError> {
-        let q: UndoParams = parse(check_token(&self.authority, p)?)?;
+    async fn handle(&self, p: Option<Value>, c: &RequestContext) -> Result<Value, HandlerError> {
+        let q: UndoParams = parse(check_proof(&self.authority, p, c)?)?;
         let (store, open) = (self.store.clone(), self.releases.get(&q.hitl_id));
         blocking(move || {
             let release = store
@@ -82,8 +82,8 @@ struct TripParams {
 
 #[async_trait]
 impl MethodHandler for HitlReviewerTripHandler {
-    async fn handle(&self, p: Option<Value>, _c: &RequestContext) -> Result<Value, HandlerError> {
-        let q: TripParams = parse(check_token(&self.authority, p)?)?;
+    async fn handle(&self, p: Option<Value>, c: &RequestContext) -> Result<Value, HandlerError> {
+        let q: TripParams = parse(check_proof(&self.authority, p, c)?)?;
         let store = self.store.clone();
         blocking(move || {
             store.trip_reviewer(&q.model_id, &q.session_id, q.trigger, q.hitl_id.as_deref())?;

@@ -27,6 +27,7 @@ fn req(tool: &str, input: serde_json::Value) -> stream::HitlRequest {
         reviewer_ineligible: None,
         track_root: None,
         turn_cwd: None,
+        shown: String::new(),
     }
 }
 

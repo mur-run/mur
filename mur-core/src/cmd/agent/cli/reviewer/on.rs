@@ -2,6 +2,7 @@
 //! human. Its `allow` is offered to the runtime, which decides on its own
 //! state whether it may release the call; everything else opens the panel.
 
+use mur_common::hitl::TOOL_HITL_RESPOND_METHOD;
 use mur_common::hitl::reviewer::breaker::{BreakerTrigger, HitlReviewerBreakerTripped};
 use mur_common::hitl::reviewer::{BlastRadius, Decision, ReviewerMode, honoured_allow};
 use mur_common::hitl::surface::REVIEWER_SURFACE;
@@ -10,11 +11,9 @@ use tokio::sync::mpsc;
 
 use super::client::{model_from_registry, review};
 use super::shadow::{prompt_of, trusted_review, with_seam};
-use crate::a2a_dial::{DialMode, dial_method};
+use crate::a2a_dial::dial_answer;
 use crate::cmd::agent::cli::app::App;
-use crate::cmd::agent::cli::stream::{
-    HitlRequest, StreamMsg, hitl_respond_params, with_approval_token,
-};
+use crate::cmd::agent::cli::stream::{HitlRequest, StreamMsg, hitl_respond_params};
 
 /// How a review ended, back on the UI loop.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,16 +65,11 @@ pub(crate) fn start(
                     mismatch: !reply.matches_user_request,
                 },
                 Ok((reply, v)) => {
-                    let mut p = hitl_respond_params(&home, &req.hitl_id, true, REVIEWER_SURFACE);
+                    let mut p =
+                        hitl_respond_params(&req.hitl_id, true, REVIEWER_SURFACE, &req.shown);
                     p["reviewer_verdict"] = verdict_param(&model_id, v.latency_ms, &reply.reason);
                     let sent = tokio::task::spawn_blocking(move || {
-                        dial_method(
-                            &home,
-                            &agent,
-                            "tool/hitl_respond",
-                            p,
-                            DialMode::RequireRunning,
-                        )
+                        dial_answer(&home, &agent, TOOL_HITL_RESPOND_METHOD, p)
                     })
                     .await;
                     match sent {
@@ -146,17 +140,15 @@ pub(crate) fn trip(app: &mut App, trigger: BreakerTrigger, hitl_id: Option<&str>
         return;
     };
     app.reviewer.on.tripped = true;
-    let mut p = json!({ "model_id": model, "trigger": trigger, "hitl_id": hitl_id });
-    with_approval_token(&app.home, &mut p);
+    let p = json!({ "model_id": model, "trigger": trigger, "hitl_id": hitl_id });
     let (home, agent) = (app.home.clone(), app.agent.clone());
     app.push_system("reviewer switched off for this agent; every risky call asks you again");
     tokio::task::spawn_blocking(move || {
-        let r = dial_method(
+        let r = dial_answer(
             &home,
             &agent,
             mur_common::hitl::HITL_REVIEWER_TRIP_METHOD,
             p,
-            DialMode::RequireRunning,
         );
         if let Err(e) = r {
             tracing::warn!(error = %e, "reviewer trip not recorded");

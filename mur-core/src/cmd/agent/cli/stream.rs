@@ -11,10 +11,11 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
+use mur_common::hitl::TOOL_HITL_RESPOND_METHOD;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
-use crate::a2a_dial::{DialMode, dial_message_streaming, dial_method};
+use crate::a2a_dial::{DialMode, dial_answer, dial_message_streaming, dial_method};
 
 /// Bounded capacity of the worker→UI event channel. Deltas are tiny and the UI
 /// drains them every frame; this only bounds a runaway burst.
@@ -255,6 +256,10 @@ pub struct HitlRequest {
     /// The directory the runtime resolved the call's relative operands in.
     /// Same source, checks and narrowing as `track_root`.
     pub turn_cwd: Option<std::path::PathBuf>,
+    /// The hash of the prompt this was parsed from
+    /// (`mur_common::hitl::shown`). Sent back with the answer, so the runtime
+    /// can tell the answer was given to this call.
+    pub shown: String,
 }
 
 impl HitlRequest {
@@ -300,6 +305,7 @@ impl HitlRequest {
         let track_root = dir_field(TRACK_ROOT_FIELD);
         let turn_cwd = dir_field(TURN_CWD_FIELD);
         Self {
+            shown: mur_common::hitl::shown::of_call(&v),
             hitl_id: v
                 .get("hitl_id")
                 .and_then(Value::as_str)
@@ -557,39 +563,23 @@ pub fn spawn_stream(
 /// recording who. Build the params here rather than inline so both CLI senders
 /// stay in step.
 ///
-/// An allow also carries the home's approval token
-/// (`mur_common::hitl::approval_token`); the runtime refuses an allow without
-/// it. A token that cannot be read is not fatal here — the allow goes out bare
-/// and the runtime's refusal names the cause.
+/// `shown` is the hash of what the person, or the lane that answered for
+/// them, was looking at (`mur_common::hitl::shown`). The runtime refuses an
+/// allow whose hash is not the waiting call's.
+///
+/// Send these with [`crate::a2a_dial::dial_answer`], which signs them.
 pub(crate) fn hitl_respond_params(
-    home: &Path,
     hitl_id: &str,
     allow: bool,
     surface: &str,
+    shown: &str,
 ) -> serde_json::Value {
-    let mut p = json!({ "hitl_id": hitl_id, "allow": allow, "surface": surface });
-    // Allow and deny alike: the runtime records a deny's surface (and so
-    // remembers it as the owner's decision) only when it is authenticated (#2637).
-    with_approval_token(home, &mut p);
-    p
-}
-
-/// Add the home's approval token to `params`, if one exists. Shared by
-/// `tool/hitl_respond` (allow and deny, #2637) and `hitl/shadow_verdict` (always: the
-/// runtime refuses evidence without it, though it approves nothing).
-pub(crate) fn with_approval_token(home: &Path, params: &mut Value) {
-    use mur_common::hitl::approval_token;
-    match approval_token::read(home) {
-        Ok(Some(t)) => {
-            if let Some(obj) = params.as_object_mut() {
-                obj.insert(approval_token::PARAM.to_string(), Value::String(t));
-            }
-        }
-        Ok(None) => {}
-        Err(e) => {
-            tracing::warn!(error = %e, "could not read the HITL approval token; sending without it")
-        }
-    }
+    json!({
+        "hitl_id": hitl_id,
+        "allow": allow,
+        "surface": surface,
+        mur_common::hitl::shown::PARAM: shown,
+    })
 }
 
 /// What a tool-approval prompt outside the TUI needs to show: the effective
@@ -631,14 +621,14 @@ pub async fn respond_hitl(
     hitl_id: String,
     allow: bool,
     surface: &'static str,
+    shown: String,
 ) -> Result<()> {
     tokio::task::spawn_blocking(move || {
-        dial_method(
+        dial_answer(
             &home,
             &agent,
-            "tool/hitl_respond",
-            hitl_respond_params(&home, &hitl_id, allow, surface),
-            DialMode::RequireRunning,
+            TOOL_HITL_RESPOND_METHOD,
+            hitl_respond_params(&hitl_id, allow, surface, &shown),
         )
     })
     .await??;
