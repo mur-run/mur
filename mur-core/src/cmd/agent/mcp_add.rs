@@ -520,6 +520,71 @@ mod tests {
         );
     }
 
+    /// Add a server by absolute path (a file called `file_name`) to a fresh MUR
+    /// home that has no bundled MCP server copy. Returns the resulting
+    /// `spawn.allowed` entries that the add introduced, the command, and the
+    /// bundled path.
+    fn grants_for_absolute_add(file_name: &str) -> (Vec<String>, String, String) {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mur_home = tmp.path().join("mur-home");
+        let agent_home = mur_home.join("agents").join("carol");
+        std::fs::create_dir_all(&agent_home).unwrap();
+        let p = mur_common::agent::AgentProfile::default_for_tests();
+        let before = p.entitlements.processes.spawn.allowed.clone();
+        std::fs::write(
+            agent_home.join("profile.yaml"),
+            serde_yaml_ng::to_string(&p).unwrap(),
+        )
+        .unwrap();
+        let server = tmp.path().join(file_name);
+        std::fs::write(&server, b"not the bundled copy").unwrap();
+        let command = server.display().to_string();
+
+        let mut envg = mur_common::test_env::EnvGuard::hold();
+        envg.set_var("MUR_HOME", &mur_home);
+        let bundled = mur_common::exec::bundled_mcp_server_path();
+        assert!(!bundled.exists(), "the bundled copy must be absent");
+
+        cmd_mcp_add(
+            "carol",
+            "srv",
+            &command,
+            &[],
+            &[],
+            McpAddPin {
+                force: true,
+                no_probe: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let (_p, profile) = load_profile_for_edit("carol").unwrap();
+        let added = profile
+            .entitlements
+            .processes
+            .spawn
+            .allowed
+            .into_iter()
+            .filter(|a| !before.contains(a))
+            .collect();
+        (added, command, bundled.display().to_string())
+    }
+
+    /// #3124: the runtime creates the bundled copy at start and launches it for
+    /// any command with that file name, so the grant cannot wait for the file.
+    #[test]
+    fn add_by_absolute_path_grants_the_bundled_server_before_its_copy_exists() {
+        let (added, command, bundled) = grants_for_absolute_add(mur_common::exec::MCP_SERVER_BIN);
+        assert_eq!(added, vec![command, bundled]);
+    }
+
+    #[test]
+    fn add_by_absolute_path_grants_nothing_extra_for_another_server() {
+        let (added, command, _bundled) = grants_for_absolute_add("not-mur-mcp-server");
+        assert_eq!(added, vec![command]);
+    }
+
     #[test]
     fn add_remote_writes_url_and_bearer() {
         let tmp = tempfile::TempDir::new().unwrap();
