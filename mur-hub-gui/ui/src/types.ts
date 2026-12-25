@@ -307,6 +307,9 @@ export interface HitlRequest {
   timeout_ms: number;
   /** P3: canonical hash of (tool, input, agent); what a remembered decision is keyed on. */
   action_hash?: string;
+  /** Hash of the call as the Hub received it; sent back unchanged with the
+   *  answer, so the agent can tell which call the person was looking at. */
+  shown_hash?: string;
   /** P3: shared by every call of one LLM response. */
   batch_id?: string;
   /** Channel the turn runs in; a session answer is scoped to it. */
@@ -322,8 +325,12 @@ export interface HitlRequest {
 /** `hitl-approval-needed` payload: legacy single-call fields plus, from a P3 runtime, `calls`. */
 export interface HitlBatchPayload extends HitlRequest {
   calls?: Array<
-    Pick<HitlRequest, "hitl_id" | "tool_name" | "tool_input" | "action_hash" | "session_grant" | "terminal_lines"> & {
+    Pick<
+      HitlRequest,
+      "hitl_id" | "tool_name" | "tool_input" | "action_hash" | "shown_hash" | "session_grant" | "terminal_lines"
+    > & {
       step_id?: string;
+      prompt?: string;
     }
   >;
 }

@@ -199,7 +199,6 @@ impl BatchGate<'_> {
             for c in ask {
                 let hitl_id = uuid::Uuid::now_v7().to_string();
                 let (tx, rx) = tokio::sync::oneshot::channel::<HitlDecision>();
-                pa.insert(hitl_id.clone(), tx);
                 if let Some(t) = self.shim_trust {
                     t.record_owner(&hitl_id, self.task_id);
                 }
@@ -233,6 +232,8 @@ impl BatchGate<'_> {
                         reg.insert(&hitl_id, &c.action_hash, &c.reviewer);
                     }
                 }
+                let sent = wire.last().expect("pushed above");
+                pa.insert(hitl_id.clone(), super::WaitingApproval::new(tx, sent));
                 all.push((hitl_id, c));
                 rxs.push(rx);
             }

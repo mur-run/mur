@@ -248,10 +248,9 @@ fn ruling_returns_line_verbatim_and_empty_on_abort() {
 fn hitl_reply_bool_then_worker_responds() {
     let answers = Arc::new(Mutex::new(Vec::new()));
     let got = answers.clone();
-    let respond: RespondFn = Arc::new(move |m, id, allow| {
-        got.lock()
-            .unwrap()
-            .push((m.to_string(), id.to_string(), allow));
+    let respond: RespondFn = Arc::new(move |m, call, allow| {
+        let id = call["hitl_id"].as_str().unwrap().to_string();
+        got.lock().unwrap().push((m.to_string(), id, allow));
     });
     let dial: DialFn = Arc::new(|_, _, _, _, on_hitl, _| {
         on_hitl(json!({"calls": [
@@ -286,8 +285,9 @@ fn hitl_reply_bool_then_worker_responds() {
 fn hitl_denies_when_the_ui_is_gone() {
     let answers = Arc::new(Mutex::new(Vec::new()));
     let got = answers.clone();
-    let respond: RespondFn = Arc::new(move |_, id, allow| {
-        got.lock().unwrap().push((id.to_string(), allow));
+    let respond: RespondFn = Arc::new(move |_, call, allow| {
+        let id = call["hitl_id"].as_str().unwrap().to_string();
+        got.lock().unwrap().push((id, allow));
     });
     let dial: DialFn = Arc::new(|_, _, _, _, on_hitl, _| {
         on_hitl(json!({"hitl_id": "H-9", "tool_name": "bash", "tool_input": {}}));

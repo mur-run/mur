@@ -49,7 +49,7 @@ export function HitlCard({ request, perms, isRunning }: Props) {
   async function respondSession() {
     const sg = request.session_grant;
     if (!sg || !request.channel_id || responded || busy) return;
-    await respond(true);
+    if (!(await respond(true))) return;
     try {
       await invoke("hitl_session_allow", { name: request.agent, channelId: request.channel_id, key: sg.key });
     } catch (e) {
@@ -57,20 +57,27 @@ export function HitlCard({ request, perms, isRunning }: Props) {
     }
   }
 
-  async function respond(allow: boolean, denyReason?: string) {
-    if (responded || busy) return;
+  /** Whether the agent took the answer. A refused answer leaves the card open
+   *  with the reason: showing it as settled would claim a decision that did
+   *  not land, and hide that the call is still waiting. */
+  async function respond(allow: boolean, denyReason?: string): Promise<boolean> {
+    if (responded || busy) return false;
     setBusy(true);
-    clearInterval(intervalRef.current!);
+    setError(null);
     try {
       await invoke("agent_hitl_respond", {
         name: request.agent,
         hitlId: request.hitl_id,
         allow,
         reason: denyReason ?? null,
+        shownHash: request.shown_hash ?? null,
       });
+      clearInterval(intervalRef.current!);
       setResponded(allow ? "allowed" : "denied");
-    } catch {
-      setResponded(allow ? "allowed" : "denied");
+      return true;
+    } catch (e) {
+      setError(String(e));
+      return false;
     } finally {
       setBusy(false);
     }
@@ -81,7 +88,7 @@ export function HitlCard({ request, perms, isRunning }: Props) {
   // cannot release a gate that is open now.
   async function respondAlways() {
     if (!always || responded || busy) return;
-    await respond(true);
+    if (!(await respond(true))) return;
     try {
       await invoke("agent_perm_set_tool", {
         name: request.agent,
@@ -168,7 +175,7 @@ export function HitlCard({ request, perms, isRunning }: Props) {
         <span className="hitl-card__timer">{countdown}</span>
       </div>
       <div className="hitl-card__tool">{toolLabel(request.tool_name)}</div>
-      <div className="hitl-card__prompt">{request.prompt}</div>
+      {request.prompt && <div className="hitl-card__prompt">{request.prompt}</div>}
       {request.terminal_lines && (
         <pre className="hitl-args">{request.terminal_lines.join("\n")}</pre>
       )}

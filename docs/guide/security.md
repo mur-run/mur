@@ -234,7 +234,12 @@
   call needs a human; add `--wait-approval[=30m]` and it parks the call
   instead, printing the approve/deny lines on stderr. `mur agent hitl <agent>
   pending` lists what is waiting, and `approve <id>` / `deny <id>` (a unique
-  id prefix is enough) answer it. The wait is capped by the flag (default 30m)
+  id prefix is enough) answer it. The list shows a short redacted label; `approve`
+  prints the whole call, secrets included, and asks before it releases it.
+  Without a terminal it prints a second command (`--seen <hash>`) that approves
+  only that exact call; a script can run it too, so it proves the call did not
+  change, not that a person read it. In murmur, the first `/approve` shows the whole call and
+  the second approves it. The wait is capped by the flag (default 30m)
   and by the agent's deadline; nobody answering is the same recoverable
   `hitl_approval_required`, never recorded as a decision.
   *Always* writes the narrowest exact tool rule; where a call reaches outside

@@ -58,20 +58,29 @@ pub fn is_installed_gateway(program: &Path, install_dir: &Path) -> bool {
 /// The provider refs in `config.yaml` text that a sealed gateway cannot
 /// resolve itself: Keychain items and files. `env:` and `cmd:` refs are left
 /// to the gateway, exactly as before.
-pub fn sealed_off_refs(config_yaml: &str) -> Vec<(SearchProvider, SecretRef)> {
-    let Ok(root) = serde_yaml::from_str::<serde_yaml::Value>(config_yaml) else {
-        return Vec::new();
-    };
+///
+/// Errors when the text is not valid YAML. The error gives only the position:
+/// the parser's own message can quote the file, which may hold a plaintext key.
+pub fn sealed_off_refs(config_yaml: &str) -> anyhow::Result<Vec<(SearchProvider, SecretRef)>> {
+    let root: serde_yaml::Value =
+        serde_yaml::from_str(config_yaml).map_err(|e| match e.location() {
+            Some(at) => anyhow::anyhow!(
+                "not valid YAML at line {} column {}",
+                at.line(),
+                at.column()
+            ),
+            None => anyhow::anyhow!("not valid YAML"),
+        })?;
     let Some(block) = root.get("research_gateway") else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
-    SearchProvider::all()
+    Ok(SearchProvider::all()
         .into_iter()
         .filter_map(|p| {
             let r: SecretRef = block.get(p.config_key_ref())?.as_str()?.parse().ok()?;
             matches!(r, SecretRef::Keychain { .. } | SecretRef::File(_)).then_some((p, r))
         })
-        .collect()
+        .collect())
 }
 
 /// Serialize `keys` to the newline-terminated line the gateway reads. Errors
@@ -143,6 +152,7 @@ mod tests {
                     tavily_api_key_ref: env:TAVILY\n  serpapi_api_key_ref: file:/k/serp\n  \
                     firecrawl_api_key_ref: \"cmd:pass show fc\"\n";
         let got: Vec<_> = sealed_off_refs(yaml)
+            .unwrap()
             .into_iter()
             .map(|(p, r)| (p, r.to_string()))
             .collect();
@@ -153,13 +163,21 @@ mod tests {
                 (SearchProvider::SerpApi, "file:/k/serp".to_string()),
             ]
         );
-        for none in [
-            "",
-            "llm: {}\n",
-            "research_gateway:\n  brave_api_key: x\n",
+        for none in ["", "llm: {}\n", "research_gateway:\n  brave_api_key: x\n"] {
+            assert!(sealed_off_refs(none).unwrap().is_empty(), "{none:?}");
+        }
+    }
+
+    #[test]
+    fn broken_yaml_is_an_error_that_never_quotes_the_file() {
+        for broken in [
             "a: [b",
+            "research_gateway:\n  brave_api_key: \"bsa-secret\n",
+            "bsa-secret: 1\nbsa-secret: 2\n",
         ] {
-            assert!(sealed_off_refs(none).is_empty(), "{none:?}");
+            let e = format!("{:#}", sealed_off_refs(broken).unwrap_err());
+            assert!(e.contains("not valid YAML"), "{e}");
+            assert!(!e.contains("bsa-secret"), "{e}");
         }
     }
 

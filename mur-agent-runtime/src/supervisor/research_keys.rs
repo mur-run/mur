@@ -24,12 +24,26 @@ fn pending_name(p: SearchProvider) -> String {
 }
 
 /// The keys to read: none unless this agent will spawn the gateway.
-fn wanted(entries: &[McpServerEntry], config_yaml: &str) -> Vec<(SearchProvider, SecretRef)> {
-    if entries.iter().any(|e| is_gateway_command(&e.command)) {
-        sealed_off_refs(config_yaml)
-    } else {
-        Vec::new()
+/// A config that cannot be read or parsed also gives none, with a warning. A
+/// missing one is normal and stays silent.
+fn wanted(entries: &[McpServerEntry], config: &Path) -> Vec<(SearchProvider, SecretRef)> {
+    if !entries.iter().any(|e| is_gateway_command(&e.command)) {
+        return Vec::new();
     }
+    let refs = match std::fs::read_to_string(config) {
+        Ok(yaml) => sealed_off_refs(&yaml),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(e) => Err(e.into()),
+    };
+    refs.unwrap_or_else(|e| {
+        warn!(
+            config = %config.display(),
+            error = %e,
+            "could not read the search keys configured here; web search will do \
+             without them. Fix the file, then restart this agent"
+        );
+        Vec::new()
+    })
 }
 
 /// Cache the configured keys. Never fails startup: a miss leaves the gateway
@@ -41,20 +55,24 @@ pub(super) fn cache_before_seal(
     agent: &str,
     timeout: Duration,
 ) {
-    let yaml = std::fs::read_to_string(mur_home.join("config.yaml")).unwrap_or_default();
-    let wanted = wanted(entries, &yaml);
+    let wanted = wanted(entries, &mur_home.join("config.yaml"));
     for (provider, r) in &wanted {
-        cache_one(*provider, r, agent_home, agent, timeout);
+        let probe = r.clone();
+        cache_one(*provider, agent_home, agent, timeout, move || {
+            mur_common::secret::cache_before_seal(&probe)
+        });
     }
     let _ = SEALED_REFS.set(wanted.into_iter().map(|(_, r)| r).collect());
 }
 
-fn cache_one(
+/// Run `read` for one key, bounded by `timeout`, unless an earlier prompt for
+/// it is still unanswered.
+fn cache_one<E: std::fmt::Display + Send + 'static>(
     provider: SearchProvider,
-    r: &SecretRef,
     agent_home: &Path,
     agent: &str,
     timeout: Duration,
+    read: impl FnOnce() -> Result<(), E> + Send + 'static,
 ) {
     let name = pending_name(provider);
     if keychain_pending::is_pending(agent_home, &name) {
@@ -68,10 +86,9 @@ fn cache_one(
         return;
     }
     let (tx, rx) = std::sync::mpsc::channel();
-    let probe = r.clone();
     // pre-seal leaf thread: must never spawn a child or a thread (not under Landlock; see supervisor::seal).
     std::thread::spawn(move || {
-        let _ = tx.send(mur_common::secret::cache_before_seal(&probe));
+        let _ = tx.send(read());
     });
     match rx.recv_timeout(timeout) {
         Ok(Ok(())) => info!(%provider, "search key resolved before sandbox seal"),
@@ -129,9 +146,62 @@ mod tests {
 
     #[test]
     fn only_an_agent_with_the_gateway_reads_the_keys() {
-        assert_eq!(wanted(&[entry("mur-research-gateway")], YAML).len(), 1);
-        assert!(wanted(&[entry("mur-mcp-server")], YAML).is_empty());
-        assert!(wanted(&[], YAML).is_empty());
+        let home = tempfile::tempdir().unwrap();
+        let config = home.path().join("config.yaml");
+        let gateway = [entry("mur-research-gateway")];
+        assert!(wanted(&gateway, &config).is_empty(), "no config yet");
+        std::fs::write(&config, YAML).unwrap();
+        assert_eq!(wanted(&gateway, &config).len(), 1);
+        assert!(wanted(&[entry("mur-mcp-server")], &config).is_empty());
+        assert!(wanted(&[], &config).is_empty());
+        std::fs::write(&config, "a: [b").unwrap();
+        assert!(wanted(&gateway, &config).is_empty(), "broken config");
+    }
+
+    /// One unanswered prompt per key: the start that times out records it, and
+    /// the next start does not read (so does not prompt) again until cleared.
+    #[test]
+    fn a_timed_out_key_is_marked_and_skipped_until_cleared() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, mpsc};
+        let home = tempfile::tempdir().unwrap();
+        let p = SearchProvider::Brave;
+        let name = pending_name(p);
+
+        // Unanswered: blocks until `answer` is dropped at the end of the test.
+        let (answer, prompt) = mpsc::channel::<()>();
+        cache_one(p, home.path(), "a", Duration::from_millis(20), move || {
+            let _ = prompt.recv();
+            Ok::<_, String>(())
+        });
+        assert!(keychain_pending::is_pending(home.path(), &name));
+
+        let reads = Arc::new(AtomicUsize::new(0));
+        let start = || {
+            let reads = reads.clone();
+            cache_one(p, home.path(), "a", Duration::from_secs(10), move || {
+                reads.fetch_add(1, Ordering::SeqCst);
+                Ok::<_, String>(())
+            });
+        };
+        start();
+        assert_eq!(reads.load(Ordering::SeqCst), 0, "must not prompt again");
+        assert!(keychain_pending::clear(home.path(), &name));
+        start();
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+        assert!(!keychain_pending::is_pending(home.path(), &name));
+        drop(answer);
+    }
+
+    /// Only an unanswered prompt is remembered; a plain failure is retried.
+    #[test]
+    fn a_failed_read_leaves_no_marker() {
+        let home = tempfile::tempdir().unwrap();
+        let p = SearchProvider::Brave;
+        cache_one(p, home.path(), "a", Duration::from_secs(10), || {
+            Err("no such item")
+        });
+        assert!(!keychain_pending::is_pending(home.path(), &pending_name(p)));
     }
 
     /// `keychain_pending` refuses names it considers unsafe; a refused marker

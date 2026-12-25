@@ -62,11 +62,16 @@ pub enum AgentHitlAction {
         #[arg(long)]
         json: bool,
     },
-    /// Approve a waiting tool call so its turn continues. The answer is
-    /// remembered for that exact call, like an approval given in chat.
+    /// Approve a waiting tool call so its turn continues. Prints the full
+    /// call, secrets included, and asks first. The answer is remembered for
+    /// that exact call, like an approval given in chat.
     Approve {
         /// Id (or unique prefix) from `mur agent hitl <agent> pending`
         id: String,
+        /// Approve without asking, if the call is still the one with this
+        /// hash. Without a terminal, `approve` prints the hash to pass
+        #[arg(long, value_name = "HASH")]
+        seen: Option<String>,
     },
     /// Deny a waiting tool call. Its turn ends with `hitl_denied`.
     Deny {

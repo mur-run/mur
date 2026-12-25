@@ -322,6 +322,7 @@ fn on_hitl(app: &AppHandle, agent: &str, channel: Option<&str>, params: &Value) 
                         true,
                         None,
                         mur_common::hitl::surface::AUTO_SURFACE,
+                        &c.shown,
                     ) {
                         tracing::warn!(error = %e, hitl_id = %c.hitl_id, "session auto-allow failed");
                     }

@@ -493,12 +493,13 @@ impl LlmError {
     /// URL/body) stay `Http`: that is our own bug, and no other candidate will
     /// like the request any better.
     pub fn from_reqwest(e: &reqwest::Error) -> LlmError {
+        use crate::sandbox::reqwest_guard::error_with_origin;
         if e.is_timeout() {
             LlmError::Timeout
         } else if e.is_builder() {
-            LlmError::Http(e.to_string())
+            LlmError::Http(error_with_origin(e))
         } else {
-            LlmError::Connect(e.to_string())
+            LlmError::Connect(error_with_origin(e))
         }
     }
 }

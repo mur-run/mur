@@ -453,3 +453,41 @@ async fn handlers_see_the_declared_wire_version() {
         assert_eq!(r.result, Some(json!(v1)), "declared {declared:?}");
     }
 }
+
+/// Reports what the dispatcher made of an answer's proof.
+struct ProofProbe;
+
+#[async_trait]
+impl MethodHandler for ProofProbe {
+    async fn handle(&self, p: Option<Value>, c: &RequestContext) -> Result<Value, HandlerError> {
+        assert!(p.unwrap().get(PARAM).is_none(), "the proof is stripped");
+        Ok(json!(format!("{:?}", c.answer_proof)))
+    }
+}
+
+/// An approval answer always reaches its handler, which is told what its
+/// proof was worth. No transport can vouch for one: not stdio, not a context
+/// that already says `Valid`.
+#[tokio::test]
+async fn an_answer_reaches_its_handler_with_its_proof_judged() {
+    for m in mur_common::owner_call::ANSWER_METHODS {
+        let mut d = dispatcher(sealed());
+        d.register(m, Box::new(ProofProbe));
+        let good = signed(TOKEN, AGENT, m, json!({"hitl_id": "h"}));
+        let ctx = RequestContext::none();
+        for (params, want) in [
+            (good.clone(), "Valid"),
+            (good, "Refused(Replayed)"),
+            (signed(TOKEN, "bob", m, json!({})), "Refused(Mismatch)"),
+            (signed("ff", AGENT, m, json!({})), "Refused(Mismatch)"),
+            (json!({"approval_token": TOKEN}), "Missing"),
+        ] {
+            let r = call(&d, m, params, &ctx).await;
+            assert_eq!(r.result, Some(json!(want)), "{m}");
+        }
+        for ctx in [RequestContext::owner(), RequestContext::proven()] {
+            let r = call(&d, m, json!({}), &ctx).await;
+            assert_eq!(r.result, Some(json!("Missing")), "{m}");
+        }
+    }
+}

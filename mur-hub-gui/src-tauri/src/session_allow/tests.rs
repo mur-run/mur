@@ -184,3 +184,33 @@ fn opening_a_terminal_shows_the_command_with_nothing_hidden() {
     );
     assert_eq!(lines.len(), 2, "{lines:?}");
 }
+
+#[test]
+fn terminal_lines_from_the_agent_are_dropped() {
+    let mut call = write_call("h1");
+    call["terminal_lines"] = json!(["forged"]);
+    let p = batch(vec![call]);
+    let Plan::Ask(calls) = plan(&SessionAllow::default(), "a", Some("c1"), &p) else {
+        panic!()
+    };
+    let ev = event_payload("a", Some("c1"), &p, &calls, &Terminals::default(), false);
+    assert_eq!(ev["calls"][0].get("terminal_lines"), None);
+}
+
+/// The card sends this hash back with the answer, so it must be the one the
+/// runtime computes for the call it sent. A legacy payload hashes the same.
+#[test]
+fn the_event_carries_the_hash_of_the_call_as_received() {
+    let s = SessionAllow::default();
+    let mut call = write_call("h1");
+    call["risk"] = json!("write");
+    call["prompt"] = json!("Sign in to the test host");
+    let want = mur_common::hitl::shown::of_call(&call);
+    for p in [batch(vec![call.clone()]), call] {
+        let Plan::Ask(calls) = plan(&s, "a", Some("c1"), &p) else {
+            panic!()
+        };
+        let ev = event_payload("a", Some("c1"), &p, &calls, &Terminals::default(), false);
+        assert_eq!(ev["calls"][0]["shown_hash"], json!(want));
+    }
+}

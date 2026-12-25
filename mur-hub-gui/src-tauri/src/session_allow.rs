@@ -120,6 +120,9 @@ impl TerminalsState {
 pub struct DecoratedCall {
     pub wire: Value,
     pub hitl_id: String,
+    /// The hash of the call as received, sent back with the answer
+    /// (`mur_common::hitl::shown`).
+    pub shown: String,
     /// `(key, label)`; `None` = this call must keep asking.
     pub grant: Option<(String, String)>,
 }
@@ -144,6 +147,7 @@ fn calls_of(params: &Value) -> Vec<Value> {
             "tool_input": params.get("tool_input"),
             "action_hash": params.get("action_hash"),
             "risk": params.get("risk"),
+            "prompt": params.get("prompt"),
         })],
     }
 }
@@ -164,6 +168,7 @@ fn decorate(call: Value, scoped: bool) -> DecoratedCall {
         .unwrap_or("")
         .to_string();
     DecoratedCall {
+        shown: mur_common::hitl::shown::of_call(&call),
         wire: call,
         hitl_id,
         grant,
@@ -206,15 +211,21 @@ pub fn event_payload(
         .iter()
         .map(|c| {
             let mut w = c.wire.clone();
-            if let (Some(obj), Some((key, label))) = (w.as_object_mut(), &c.grant) {
-                obj.insert(
-                    "session_grant".into(),
-                    json!({
-                        "key": key,
-                        "label": label,
-                        "terminal": key.starts_with(PtyScope::KEY_PREFIX),
-                    }),
-                );
+            if let Some(obj) = w.as_object_mut() {
+                obj.insert(mur_common::hitl::shown::PARAM.into(), json!(c.shown));
+                // Ours to offer: never ones the agent put there.
+                obj.remove("session_grant");
+                obj.remove("terminal_lines");
+                if let Some((key, label)) = &c.grant {
+                    obj.insert(
+                        "session_grant".into(),
+                        json!({
+                            "key": key,
+                            "label": label,
+                            "terminal": key.starts_with(PtyScope::KEY_PREFIX),
+                        }),
+                    );
+                }
             }
             let tool = c.wire.get("tool_name").and_then(Value::as_str);
             if let (Some(obj), Some(tool), Some(input)) =

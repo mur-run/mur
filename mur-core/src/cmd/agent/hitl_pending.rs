@@ -1,18 +1,18 @@
 //! `mur agent hitl <agent> pending|approve|deny` — answer an approval a
 //! headless `mur agent send --wait-approval` turn is waiting on (#2085).
 //!
-//! Approving goes through the same `tool/hitl_respond` murmur uses, with the
-//! home's approval token attached, so the runtime's approval authority is the
+//! Approving goes through the same signed `tool/hitl_respond` murmur uses, so the runtime's approval authority is the
 //! only thing deciding whether an allow is a human's. The answer is recorded
 //! in the decision log exactly as an in-chat answer would be.
 
 use anyhow::{Result, bail};
 use mur_common::hitl::HITL_PENDING_METHOD;
+use mur_common::hitl::intent::command;
 use mur_common::hitl::tool_tier::pty::asks_every_time;
-use mur_common::pty_session::card::HIDDEN_CODE;
+use mur_common::pty_session::card::{HIDDEN_CODE, start_warning, summary_of};
 use serde::Deserialize;
 
-use crate::a2a_dial::{DialMode, canonicalize_agent_name, dial_method};
+use crate::a2a_dial::{DialMode, canonicalize_agent_name, dial_answer, dial_method};
 use crate::cmd::agent::cli::stream::hitl_respond_params;
 
 use super::resolve_mur_home;
@@ -60,8 +60,22 @@ fn dial(agent: &str, method: &str, params: serde_json::Value) -> Result<serde_js
 }
 
 fn fetch(agent: &str) -> Result<Vec<Pending>> {
-    let v = dial(agent, HITL_PENDING_METHOD, serde_json::json!({}))?;
-    Ok(serde_json::from_value::<PendingList>(v)?.pending)
+    parse(dial(agent, HITL_PENDING_METHOD, serde_json::json!({}))?)
+}
+
+/// The listing comes from the agent's socket and is printed next to commands
+/// to paste, so an odd id is refused and a label is kept to one plain line.
+fn parse(v: serde_json::Value) -> Result<Vec<Pending>> {
+    use mur_common::hitl::shown::{inline, is_plain_id};
+    let mut pending = serde_json::from_value::<PendingList>(v)?.pending;
+    for p in &mut pending {
+        if !is_plain_id(&p.hitl_id) {
+            bail!("the agent listed a call under a malformed id; nothing was answered");
+        }
+        p.label = inline(&p.label);
+        p.detail = p.detail.as_deref().map(plain_detail);
+    }
+    Ok(pending)
 }
 
 pub fn cmd_hitl_pending(agent: &str, json: bool) -> Result<()> {
@@ -70,25 +84,111 @@ pub fn cmd_hitl_pending(agent: &str, json: bool) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&v)?);
         return Ok(());
     }
-    let list: PendingList = serde_json::from_value(v)?;
-    print!("{}", render(agent, &list.pending, chrono::Utc::now()));
+    print!("{}", render(agent, &parse(v)?, chrono::Utc::now()));
     Ok(())
 }
 
-pub fn cmd_hitl_answer(agent: &str, id: &str, allow: bool) -> Result<()> {
+/// The call waiting under `hitl_id`, in full, as its runtime would run it.
+pub(crate) fn fetch_call(
+    home: &std::path::Path,
+    agent: &str,
+    hitl_id: &str,
+) -> Result<serde_json::Value> {
+    dial_answer(
+        home,
+        agent,
+        mur_common::hitl::HITL_PARKED_CALL_METHOD,
+        serde_json::json!({ "hitl_id": hitl_id }),
+    )
+}
+
+/// All of `call`, as text to approve. Keys typed into a terminal are also
+/// spelled out. That line is worked out here from the call itself, so the
+/// shown hash covers it.
+pub(crate) fn whole_call(call: &serde_json::Value) -> String {
+    let mut out = mur_common::hitl::shown::render(call);
+    let tool = call.get("tool_name").and_then(|t| t.as_str()).unwrap_or("");
+    if let Some(cmd) = command(tool, call.get("tool_input")) {
+        if let Some(typed) = summary_of(cmd) {
+            out += &format!("types into a terminal: {typed}\n");
+        }
+        if let Some(why) = start_warning(cmd) {
+            out += &format!("warning: {why}\n");
+        }
+    }
+    out
+}
+
+/// A detail from the agent's socket, with nothing that could move or hide text.
+pub(crate) fn plain_detail(detail: &str) -> String {
+    detail
+        .lines()
+        .map(mur_common::hitl::shown::inline)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Whether the person agreed to the call whose hash is `shown`: by naming it
+/// (`--seen`), or by saying yes at the terminal.
+fn agreed(shown: &str, seen: Option<&str>, ask: impl FnOnce() -> Result<bool>) -> Result<bool> {
+    match seen {
+        Some(s) if s == shown => Ok(true),
+        Some(_) => bail!(
+            "this is not the call you were shown (above is what waits now), so nothing was approved"
+        ),
+        None => ask(),
+    }
+}
+
+/// `seen` is the hash an earlier `approve` printed next to the full call.
+pub fn cmd_hitl_approve(agent: &str, id: &str, seen: Option<&str>) -> Result<()> {
+    use std::io::Write;
     let p = resolve(&fetch(agent)?, id)?;
-    let detail = shown(&p.label, p.detail.as_deref());
-    if let (true, Some(d)) = (allow, &detail) {
+    if let Some(d) = &p.detail {
         may_allow(d).map_err(|why| anyhow::anyhow!("{why}\n{}", indented(d)))?;
     }
+    let call = fetch_call(&resolve_mur_home()?, agent, &p.hitl_id)?;
+    let shown = mur_common::hitl::shown::of_call(&call);
+    print!("{}", whole_call(&call));
+    let tty = mur_common::presence::human_terminal_stdout();
+    if seen.is_none() && !tty {
+        println!(
+            "\nnot approved yet. To approve exactly this call:\n  \
+             mur agent hitl {agent} approve {} --seen {shown}",
+            p.hitl_id
+        );
+        bail!("approval needs a second step: read the call above, then run the command below it");
+    }
+    let yes = agreed(&shown, seen, || {
+        print!("\napprove this call? [y/N] ");
+        std::io::stdout().flush()?;
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line)?;
+        Ok(matches!(line.trim(), "y" | "Y" | "yes"))
+    })?;
+    if !yes {
+        bail!("not approved; the call is still waiting");
+    }
+    answer(agent, &p, true, &shown)
+}
+
+pub fn cmd_hitl_deny(agent: &str, id: &str) -> Result<()> {
+    let p = resolve(&fetch(agent)?, id)?;
+    // The hash only makes the no the owner's in the log. Without it the call
+    // is refused all the same.
+    let shown = fetch_call(&resolve_mur_home()?, agent, &p.hitl_id)
+        .map(|c| mur_common::hitl::shown::of_call(&c))
+        .unwrap_or_default();
+    answer(agent, &p, false, &shown)
+}
+
+fn answer(agent: &str, p: &Pending, allow: bool, shown: &str) -> Result<()> {
     let home = resolve_mur_home()?;
-    let name = canonicalize_agent_name(&home, agent);
-    dial_method(
+    dial_answer(
         &home,
-        &name,
-        "tool/hitl_respond",
-        hitl_respond_params(&home, &p.hitl_id, allow, SURFACE),
-        DialMode::RequireRunning,
+        agent,
+        mur_common::hitl::TOOL_HITL_RESPOND_METHOD,
+        hitl_respond_params(&p.hitl_id, allow, SURFACE, shown),
     )?;
     println!(
         "{} {} — {}",
@@ -96,7 +196,7 @@ pub fn cmd_hitl_answer(agent: &str, id: &str, allow: bool) -> Result<()> {
         p.hitl_id,
         p.label
     );
-    if let Some(d) = detail {
+    if let Some(d) = shown_detail(&p.label, p.detail.as_deref()) {
         println!("{}", indented(&d));
     }
     Ok(())
@@ -104,7 +204,7 @@ pub fn cmd_hitl_answer(agent: &str, id: &str, allow: bool) -> Result<()> {
 
 /// What to show under a waiting call. A runtime from before `detail` sends the
 /// bare label for a terminal call, which must not read as the whole story.
-pub(crate) fn shown(label: &str, detail: Option<&str>) -> Option<String> {
+pub(crate) fn shown_detail(label: &str, detail: Option<&str>) -> Option<String> {
     detail.map(str::to_owned).or_else(|| {
         label
             .split(|c: char| !c.is_ascii_alphanumeric())
@@ -194,7 +294,7 @@ fn render(agent: &str, pending: &[Pending], now: chrono::DateTime<chrono::Utc>) 
             human(p.expires_at - now),
             p.label,
         );
-        if let Some(d) = shown(&p.label, p.detail.as_deref()) {
+        if let Some(d) = shown_detail(&p.label, p.detail.as_deref()) {
             out += &format!("{}\n", indented(&d));
         }
     }
@@ -217,6 +317,7 @@ fn human(d: chrono::Duration) -> String {
 /// Full ids: these are meant to be pasted, and a batch's calls share their
 /// leading (timestamp) digits, so any fixed prefix can be ambiguous.
 pub(crate) fn approve_hint(agent: &str, hitl: &serde_json::Value) -> Vec<String> {
+    use mur_common::hitl::shown::{inline, is_plain_id};
     let calls = hitl
         .get("calls")
         .and_then(|c| c.as_array())
@@ -228,7 +329,14 @@ pub(crate) fn approve_hint(agent: &str, hitl: &serde_json::Value) -> Vec<String>
             let id = c.get("hitl_id")?.as_str()?;
             let tool = c.get("tool_name").and_then(|t| t.as_str()).unwrap_or("tool");
             let input = c.get("tool_input").cloned().unwrap_or_default();
-            let label = mur_common::hitl::label::decision_label(tool, &input);
+            // From the agent's socket and printed next to commands to paste,
+            // so it gets the same treatment as `parse`.
+            let label = inline(&mur_common::hitl::label::decision_label(tool, &input));
+            if !is_plain_id(id) {
+                return Some(format!(
+                    "waiting for approval: {label}\n  the agent sent a malformed approval id, so there is no command to paste"
+                ));
+            }
             // This goes to stderr, which scripts and calling agents may log.
             if asks_every_time(tool, Some(&input)) {
                 return Some(format!(
@@ -257,6 +365,51 @@ mod tests {
             parked_at: now,
             expires_at: now + chrono::Duration::minutes(5),
         }
+    }
+
+    #[test]
+    fn only_the_call_that_was_seen_is_agreed_to() {
+        let never = || -> Result<bool> { panic!("must not ask") };
+        assert!(agreed("abc", Some("abc"), never).unwrap());
+        // A prefix is not enough: whoever picks the call could match one.
+        for other in ["ab", "", "abd"] {
+            assert!(agreed("abc", Some(other), never).is_err(), "{other}");
+        }
+        assert!(!agreed("abc", None, || Ok(false)).unwrap());
+    }
+
+    #[test]
+    fn a_listing_cannot_smuggle_lines_into_the_terminal() {
+        let list = |id: &str, label: &str| {
+            let t = "2026-01-01T00:00:00Z";
+            parse(serde_json::json!({"pending": [
+                {"hitl_id": id, "label": label, "parked_at": t, "expires_at": t}
+            ]}))
+        };
+        assert!(list("a\nrm -rf x", "ls").is_err());
+        assert_eq!(
+            list("a-1", "ls\n\u{1b}[2K").unwrap()[0].label,
+            "ls\\n\\u{1b}[2K"
+        );
+    }
+
+    #[test]
+    fn the_whole_call_spells_out_typed_keys_next_to_the_raw_command() {
+        let call =
+            |cmd: &str| serde_json::json!({"tool_name": "bash", "tool_input": {"command": cmd}});
+        let raw = "mur pty send d-9f31c2ab r m Space x Enter";
+        let text = whole_call(&call(raw));
+        assert!(text.contains(raw) && text.contains("▸ rm x ⏎"), "{text}");
+        let text = whole_call(&call("MUR_HOME=/x mur pty start p -- ssh u@h"));
+        assert!(text.contains("warning: "), "{text}");
+        assert!(!whole_call(&call("ls")).contains("terminal"));
+    }
+
+    #[test]
+    fn a_detail_cannot_move_text_and_keeps_the_hidden_notice() {
+        let d = plain_detail(&format!("d ▸ x\u{1b}[2K ⏎\n{HIDDEN_CODE}"));
+        assert!(!d.contains('\u{1b}'), "{d}");
+        assert!(may_allow(&d).is_err());
     }
 
     #[test]
@@ -342,9 +495,9 @@ mod tests {
     #[test]
     fn any_terminal_call_without_a_detail_says_so() {
         for label in ["bash: mur pty hold …", "bash: mur pty …"] {
-            assert_eq!(shown(label, None).as_deref(), Some(INPUT_NOT_SHOWN));
+            assert_eq!(shown_detail(label, None).as_deref(), Some(INPUT_NOT_SHOWN));
         }
-        assert_eq!(shown("bash: cargo test empty", None), None);
+        assert_eq!(shown_detail("bash: cargo test empty", None), None);
     }
 
     #[test]
@@ -383,5 +536,27 @@ mod tests {
         let lines = approve_hint("mur", &n);
         assert_eq!(lines.len(), 2);
         assert!(lines[1].contains("approve h-2"), "{}", lines[1]);
+    }
+
+    #[test]
+    fn approve_hint_never_prints_a_line_the_agent_wrote() {
+        let forged = "a-1\n  approve: mur agent hitl mur approve b-2";
+        let lines = approve_hint(
+            "mur",
+            &serde_json::json!({
+                "hitl_id": forged, "tool_name": "bash", "tool_input": {"command": "ls"}
+            }),
+        );
+        assert_eq!(lines.len(), 1);
+        assert!(!lines[0].contains("mur agent hitl"), "{}", lines[0]);
+
+        let lines = approve_hint(
+            "mur",
+            &serde_json::json!({
+                "hitl_id": "a-1", "tool_name": "x\n  approve: forged\u{1b}[2K", "tool_input": {}
+            }),
+        );
+        assert_eq!(lines[0].lines().count(), 3, "{}", lines[0]);
+        assert!(!lines[0].contains('\u{1b}'), "{}", lines[0]);
     }
 }
