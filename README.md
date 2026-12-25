@@ -239,6 +239,10 @@ can read only the files the agent may read:
 mur agent perm allow-vlc coach                  # asks you for a literal yes; restart to apply
 ```
 
+Then ask it to watch along ("watch this with me"). When the scene changes, a
+short comment from the local model appears in the chat, at most one every two
+and a half minutes unless you ask for another pace. Say 「噓」 to mute it.
+
 → [Security and permissions](docs/guide/security.md)
 
 ### 17:00 · Wherever you are.

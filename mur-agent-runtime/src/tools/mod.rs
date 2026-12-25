@@ -38,6 +38,7 @@ pub mod ssh_client_env;
 mod ssh_client_env_tests;
 pub mod ssh_request;
 pub(crate) mod suggest;
+pub mod watch;
 pub mod write_file;
 
 use crate::llm::ToolDef;
@@ -265,6 +266,10 @@ fn builtin_tool_names_cover_every_builtin() {
         git_push::GIT_PUSH_REQUEST,
         git_push::GIT_PUSH_STATUS,
         git_push::GIT_PUSH_CANCEL,
+        watch::WATCH_START,
+        watch::WATCH_STOP,
+        watch::WATCH_MUTE,
+        watch::WATCH_STATUS,
     ];
     let mut a: Vec<&str> = ours.to_vec();
     let mut b: Vec<&str> = mur_common::agent::BUILTIN_TOOL_NAMES.to_vec();
