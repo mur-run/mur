@@ -204,17 +204,17 @@ impl SessionCwd {
 /// Judged on the canonical path, so `..` or a symlink that leads back into the
 /// project is still redirected. A nested checkout the track does hold (a
 /// submodule's directory) is redirected too, as is a `dir` that cannot be
-/// resolved.
-fn in_sibling_checkout(project: &Path, track: &Path, dir: &Path) -> bool {
-    let (Ok(project), Ok(dir)) = (std::fs::canonicalize(project), std::fs::canonicalize(dir))
-    else {
+/// resolved. The track itself is not a sibling.
+pub(crate) fn in_sibling_checkout(project: &Path, track: &Path, dir: &Path) -> bool {
+    let canon = |p: &Path| std::fs::canonicalize(p);
+    let (Ok(project), Ok(own), Ok(dir)) = (canon(project), canon(track), canon(dir)) else {
         return false;
     };
     let Some(checkout) = mur_common::repo_walk::git_root_of(&dir) else {
         return false;
     };
     match checkout.strip_prefix(&project) {
-        Ok(rel) => !rel.as_os_str().is_empty() && !track.join(rel).exists(),
+        Ok(rel) => checkout != own && !rel.as_os_str().is_empty() && !track.join(rel).exists(),
         Err(_) => false,
     }
 }
