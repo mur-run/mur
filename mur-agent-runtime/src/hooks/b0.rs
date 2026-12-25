@@ -508,11 +508,16 @@ impl Hook for B0SafetyHook {
                         // failure (e.g. corrupt YAML) shouldn't crash
                         // execution — fall through to AskUser so the user
                         // can re-grant.
-                        if self.ensure_store(ctx.agent_home()).is_err() {
-                            tracing::warn!(
-                                "B0SafetyHook: GrantStore load failed; falling back to AskUser"
-                            );
-                        }
+                        let grants_readable = match self.ensure_store(ctx.agent_home()) {
+                            Ok(()) => true,
+                            Err(error) => {
+                                tracing::warn!(
+                                    %error,
+                                    "B0SafetyHook: GrantStore load failed; falling back to AskUser"
+                                );
+                                false
+                            }
+                        };
                         let scope_key = ScopeKey {
                             agent_id: ctx.agent_uuid.clone(),
                             tool_name: format!("network_outbound::{host}"),
@@ -531,12 +536,14 @@ impl Hook for B0SafetyHook {
                                 });
                             }
                             // The operator already consented to this
-                            // server's egress. Below a stored Deny on purpose.
-                            None if consented_egress::covers(
-                                &ctx.consented_egress,
-                                call.name(),
-                                &host,
-                            ) => {}
+                            // server's egress. Below a stored Deny on purpose,
+                            // so an unreadable store (which may hold one) asks.
+                            None if grants_readable
+                                && consented_egress::covers(
+                                    &ctx.consented_egress,
+                                    call.name(),
+                                    &host,
+                                ) => {}
                             None => {
                                 return Ok(Decision::AskUser {
                                     scope_key,

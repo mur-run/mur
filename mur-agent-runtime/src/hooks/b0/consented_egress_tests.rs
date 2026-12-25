@@ -154,3 +154,22 @@ async fn a_stored_deny_and_mode_off_beat_the_consent() {
     let d = decide(&ctx, FETCH, "https://example.org/").await;
     assert!(matches!(d, Decision::Deny { .. }), "{d:?}");
 }
+
+/// A store that cannot be read may hold a Deny, so the consent must not apply.
+#[tokio::test]
+async fn an_unreadable_grant_store_asks_despite_the_consent() {
+    let page = "https://brave.com/";
+
+    let corrupt = TempDir::new().unwrap();
+    let dir = corrupt.path().join("permissions");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("grants.yaml"), "grants: [not, a, grant\n").unwrap();
+    let d = decide(&consented_ctx(corrupt.path()), FETCH, page).await;
+    assert!(matches!(d, Decision::AskUser { .. }), "{d:?}");
+
+    // Present but not readable as a file.
+    let unreadable = TempDir::new().unwrap();
+    std::fs::create_dir_all(unreadable.path().join("permissions/grants.yaml")).unwrap();
+    let d = decide(&consented_ctx(unreadable.path()), FETCH, page).await;
+    assert!(matches!(d, Decision::AskUser { .. }), "{d:?}");
+}
