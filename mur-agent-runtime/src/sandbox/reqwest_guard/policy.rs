@@ -125,7 +125,8 @@ impl HostGuard {
                 }
             };
             return Err(format!(
-                "request to '{url}' blocked: host '{host}' is not in {scope}"
+                "request to '{}' blocked: host '{host}' is not in {scope}",
+                shown(url)
             ));
         }
         Ok(())
@@ -161,6 +162,16 @@ impl HostGuard {
                 list.iter().any(|h| h.eq_ignore_ascii_case(host))
             }
         }
+    }
+}
+
+/// What a refusal shows of `url`: scheme, host and port. Callers log these
+/// messages, and the userinfo, path or query can hold a secret.
+fn shown(url: &reqwest::Url) -> String {
+    let host = url.host_str().unwrap_or_default();
+    match url.port() {
+        Some(port) => format!("{}://{host}:{port}", url.scheme()),
+        None => format!("{}://{host}", url.scheme()),
     }
 }
 
@@ -218,8 +229,9 @@ pub fn check_request_url(url: &reqwest::Url) -> Result<(), String> {
         && is_link_local_or_unspecified(ip)
     {
         return Err(format!(
-            "request to IP-literal URL '{url}' blocked: address {ip} is \
-             link-local or unspecified (SSRF guard)"
+            "request to IP-literal URL '{}' blocked: address {ip} is \
+             link-local or unspecified (SSRF guard)",
+            shown(url)
         ));
     }
     Ok(())
@@ -524,6 +536,32 @@ mod loopback_regression_tests {
                 expected,
                 "llm predicate disagrees: {raw}"
             );
+        }
+    }
+
+    /// Callers log these messages, and a URL's userinfo, path or query can
+    /// hold a secret.
+    #[test]
+    fn a_refusal_names_the_host_but_not_the_rest_of_the_url() {
+        let guarded = |guard| {
+            super::super::GuardedHttpClient::build(reqwest::Client::builder(), guard).unwrap()
+        };
+        let cases = [
+            (HostGuard::restricted(vec![]), "b.example:8443"),
+            (HostGuard::exact(vec![]), "b.example:8443"),
+            (HostGuard::unrestricted(), "169.254.169.254"),
+            (HostGuard::unrestricted(), "[fe80::1]:8443"),
+        ];
+        for (guard, host) in cases {
+            let url = format!("https://user:s3cret@{host}/s3cret?key=s3cret#s3cret");
+            let err = guarded(guard).get(&url).unwrap_err();
+            assert!(err.contains(&format!("'https://{host}'")), "{err}");
+            assert!(!err.contains("s3cret") && !err.contains("user"), "{err}");
+        }
+        for url in ["https://b.example:s3cret/", "/s3cret?key=s3cret"] {
+            let err = guarded(HostGuard::unrestricted()).get(url).unwrap_err();
+            assert!(err.starts_with("invalid URL: "), "{err}");
+            assert!(!err.contains("s3cret"), "{err}");
         }
     }
 }
