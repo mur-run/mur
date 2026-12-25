@@ -31,6 +31,10 @@ pub enum AgentHitlAction {
     },
     /// Reports on the approval reviewer's shadow run (spec §10). Reads files
     /// only; the agent need not be running.
+    // Not `reviewer`: clap matches a subcommand name before the AGENT
+    // positional, which hid every agent of that name (#3043). An alias
+    // would bring the collision back.
+    #[command(name = "shadow-report")]
     Reviewer {
         #[command(subcommand)]
         action: AgentHitlReviewerAction,
