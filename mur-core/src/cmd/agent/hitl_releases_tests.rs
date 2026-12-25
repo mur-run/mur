@@ -385,6 +385,7 @@ fn releases_json_shape_is_pinned() {
         turn: Some("t1".into()),
         undo: Some("mur agent hitl qa undo h9".into()),
         undo_note: None,
+        turn_undo_only: false,
         verdict: None,
         not_restorable: vec!["dist/.key: redacted".into()],
     }];

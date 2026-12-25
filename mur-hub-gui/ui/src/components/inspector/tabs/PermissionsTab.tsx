@@ -8,6 +8,7 @@ import {
   SpawnSelect,
   usePermWrite, type PermWrite,
 } from "./PermissionEditors";
+import { ReviewerBlock } from "../../reviewer/ReviewerBlock";
 import { SshBlock } from "../../ssh/SshBlock";
 
 /** Spec 2026-09-07 §1.3 + §P2: enforcement first, runtime traffic and MCP
@@ -109,6 +110,10 @@ export function PermissionsTab({
       <Block title={t("perm.intent")} cmd={cmd.intent}>
         <p className="field-muted perm__muted">{t("perm.intent.note")}</p>
         <IntentCheckSelect value={v.intent_check?.model_ref ?? ""} write={write} />
+      </Block>
+
+      <Block title={t("reviewer.title")}>
+        <ReviewerBlock agent={detail.agent_name} />
       </Block>
 
       <Block title={t("perm.limits")}>

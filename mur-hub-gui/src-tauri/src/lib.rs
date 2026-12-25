@@ -48,6 +48,7 @@ pub mod preset;
 pub mod proposal_chip;
 #[cfg(target_os = "macos")]
 mod reopen;
+mod reviewer_admin;
 pub mod seed_mur;
 pub mod session_allow;
 pub mod skills_installed;
@@ -671,6 +672,9 @@ pub fn run() {
             perm_admin::agent_perm_set_tool,
             perm_admin::agent_perm_clear_tool,
             perm_admin::agent_perm_set_intent_check,
+            reviewer_admin::agent_reviewer_overview,
+            reviewer_admin::agent_reviewer_set_mode,
+            reviewer_admin::agent_reviewer_undo,
             ssh_admin::agent_ssh_overview,
             ssh_admin::agent_ssh_plan,
             ssh_admin::agent_ssh_refresh_keys,

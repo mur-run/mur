@@ -75,6 +75,8 @@ pub struct ReviewerRelease {
     pub undo: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub undo_note: Option<String>,
+    /// `undo` restores the whole turn, not this release alone.
+    pub turn_undo_only: bool,
     /// What `name_undo` decides from.
     #[serde(skip)]
     pub verdict: Option<ReviewerVerdict>,
@@ -186,6 +188,7 @@ pub fn reviewer_releases(
             reason: r.reviewer_verdict.as_ref().map(|v| v.reason.clone()),
             undo: None,
             undo_note: None,
+            turn_undo_only: false,
             verdict: r.reviewer_verdict,
             not_restorable: Vec::new(),
         })
@@ -217,6 +220,13 @@ pub(super) fn released_in_turn(
     Ok(found.into_iter().collect())
 }
 
+/// The releases on `log`, each with the undo that applies.
+pub(super) fn named_releases(log: &Log, mur_home: &Path, agent: &str) -> Vec<ReviewerRelease> {
+    let mut rows = reviewer_releases(&log.channel_id, &log.events, &log.pubkey);
+    name_undo(&mut rows, agent, &mur_home.join("agents").join(agent));
+    rows
+}
+
 /// Say which undo works for each row, or why none does.
 fn name_undo(rows: &mut [ReviewerRelease], agent: &str, agent_home: &Path) {
     let store = mur_track::UndoStore::new(agent_home);
@@ -227,6 +237,7 @@ fn name_undo(rows: &mut [ReviewerRelease], agent: &str, agent_home: &Path) {
         };
         r.undo = route.command(agent, &r.hitl_id);
         r.undo_note = route.note();
+        r.turn_undo_only = matches!(route, UndoRoute::Turn(_));
         let UndoRoute::Turn(turn) = &route else {
             continue;
         };

@@ -118,20 +118,97 @@ fn a_log_someone_else_owns_is_not_written_directly() {
 fn status_reads_a_lost_log_as_tripped() {
     let home = home_with(&[("h1", REVIEWER_SURFACE, "t1", "a")]);
     let dir = home.path().join("agents").join(AGENT);
-    let mut p = mur_common::agent::AgentProfile::default_for_tests();
-    p.hitl.reviewer = Some(mur_common::hitl::reviewer::ReviewerConfig {
-        model: Some("a".into()),
-        ..Default::default()
-    });
-    std::fs::write(
-        dir.join("profile.yaml"),
-        serde_yaml_ng::to_string(&p).unwrap(),
-    )
-    .unwrap();
+    configure(&home, Some(with_model(ReviewerMode::Off, "a")));
     let said = status(home.path(), AGENT).unwrap();
     assert!(said.contains("breaker: not tripped"), "{said}");
     std::fs::remove_file(dir.join(mur_common::agent::HITL_CHANNEL_FILE)).unwrap();
     let said = status(home.path(), AGENT).unwrap();
     assert!(said.contains("breaker: counts as TRIPPED"), "{said}");
     assert!(said.contains("is missing"), "{said}");
+}
+
+fn configure(home: &TempDir, reviewer: Option<ReviewerConfig>) {
+    let dir = home.path().join("agents").join(AGENT);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut p = mur_common::agent::AgentProfile::default_for_tests();
+    p.hitl.reviewer = reviewer;
+    let yaml = serde_yaml_ng::to_string(&p).unwrap();
+    std::fs::write(dir.join("profile.yaml"), yaml).unwrap();
+}
+
+fn with_model(mode: ReviewerMode, model: &str) -> ReviewerConfig {
+    ReviewerConfig {
+        mode,
+        model: Some(model.into()),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn a_mode_that_would_not_run_is_refused_and_nothing_is_written() {
+    let home = TempDir::new().unwrap();
+    configure(&home, None);
+    for mode in [ReviewerMode::Shadow, ReviewerMode::On] {
+        assert!(set_reviewer_mode(home.path(), AGENT, mode).is_err());
+    }
+    assert!(configured(home.path(), AGENT).unwrap().is_none());
+
+    configure(&home, Some(with_model(ReviewerMode::Shadow, "m")));
+    assert!(set_reviewer_mode(home.path(), AGENT, ReviewerMode::On).is_err());
+    let o = reviewer_overview(home.path(), AGENT).unwrap();
+    assert_eq!(o.configured, ReviewerMode::Shadow);
+    assert_eq!(o.in_force, ReviewerMode::Shadow);
+    assert!(o.shadow_blocked.is_none());
+    assert!(o.on_blocked.is_some(), "no eval record yet");
+    assert!(o.trip.is_none() && o.log_error.is_none() && o.releases.is_empty());
+}
+
+#[test]
+fn switching_keeps_an_inherited_global_block() {
+    let home = TempDir::new().unwrap();
+    configure(&home, None);
+    std::fs::write(
+        home.path().join("config.yaml"),
+        "hitl:\n  reviewer:\n    mode: off\n    model: g\n    breaker_failures: 7\n",
+    )
+    .unwrap();
+    set_reviewer_mode(home.path(), AGENT, ReviewerMode::Shadow).unwrap();
+    let (_, p) = load_profile_at(home.path(), AGENT).unwrap();
+    let cfg = p.hitl.reviewer.unwrap();
+    assert_eq!(cfg.mode, ReviewerMode::Shadow);
+    assert_eq!(cfg.model.as_deref(), Some("g"));
+    assert_eq!(cfg.breaker_failures, Some(7));
+    set_reviewer_mode(home.path(), AGENT, ReviewerMode::Off).unwrap();
+    let o = reviewer_overview(home.path(), AGENT).unwrap();
+    assert_eq!(o.in_force, ReviewerMode::Off);
+}
+
+#[test]
+fn the_overview_shows_releases_and_the_trip() {
+    let home = home_with(&[("h1", REVIEWER_SURFACE, "t1", "a")]);
+    configure(&home, Some(with_model(ReviewerMode::Shadow, "a")));
+    let o = reviewer_overview(home.path(), AGENT).unwrap();
+    assert!(o.trip.is_none());
+    assert_eq!(o.releases.len(), 1);
+    assert_eq!(
+        o.releases[0].undo.as_deref(),
+        Some("mur agent hitl qa undo h1")
+    );
+    assert!(!o.releases[0].turn_undo_only);
+    trip_for_undone_turn(home.path(), AGENT, "t1");
+    let o = reviewer_overview(home.path(), AGENT).unwrap();
+    assert_eq!(o.trip.unwrap().trigger, BreakerTrigger::UserUndo);
+}
+
+/// The Hub must still be able to switch the mode, and must not read the lost
+/// log as "nothing released".
+#[test]
+fn the_overview_reports_a_lost_log_instead_of_failing() {
+    let home = home_with(&[("h1", REVIEWER_SURFACE, "t1", "a")]);
+    configure(&home, Some(with_model(ReviewerMode::Shadow, "a")));
+    let dir = home.path().join("agents").join(AGENT);
+    std::fs::remove_file(dir.join(mur_common::agent::HITL_CHANNEL_FILE)).unwrap();
+    let o = reviewer_overview(home.path(), AGENT).unwrap();
+    assert_eq!(o.configured, ReviewerMode::Shadow);
+    assert!(o.log_error.unwrap().contains("is missing"));
 }
