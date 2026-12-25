@@ -49,6 +49,7 @@ use mur_common::AgentProfile;
 use mur_common::multimodal::ProvenanceLedger;
 use mur_common::permissions::{GrantDecision, GrantStore, ScopeKey};
 
+pub mod consented_egress;
 pub mod entry;
 mod tool_map;
 
@@ -470,6 +471,8 @@ impl Hook for B0SafetyHook {
         //   - Restricted + host NOT on allow_hosts:
         //       * GrantStore Allow → fall through silently
         //       * GrantStore Deny  → bail with revoke instructions
+        //       * no grant, consented gateway `fetch` → fall through
+        //         (`consented_egress`)
         //       * no grant         → AskUser (default Deny)
         //
         // The target comes from `tool_map::outbound_url`: MCP browser /
@@ -527,6 +530,13 @@ impl Hook for B0SafetyHook {
                                     ),
                                 });
                             }
+                            // The operator already consented to this
+                            // server's egress. Below a stored Deny on purpose.
+                            None if consented_egress::covers(
+                                &ctx.consented_egress,
+                                call.name(),
+                                &host,
+                            ) => {}
                             None => {
                                 return Ok(Decision::AskUser {
                                     scope_key,
