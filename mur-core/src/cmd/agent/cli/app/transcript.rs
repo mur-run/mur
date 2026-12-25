@@ -63,6 +63,7 @@ impl App {
         self.inflight_params = None;
         self.send_retried = false;
         self.turn_produced_output = false;
+        self.turn_queued = false;
         self.turn_bubble = None;
         self.streaming = true;
         self.turn_started = Some(std::time::Instant::now());

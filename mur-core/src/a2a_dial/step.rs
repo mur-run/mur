@@ -51,6 +51,17 @@ pub enum StepEvent {
         timeout_ms: u64,
         reason: ParkReason,
     },
+    /// The turn waits for an earlier one in its conversation (`queued`), or
+    /// that wait just ended. A runtime predating the notice never sends it.
+    Queued { task_id: String, queued: bool },
+}
+
+/// Parse the `params` of a `turn/queued` notification.
+pub fn parse_turn_queued(p: &Value) -> Option<StepEvent> {
+    Some(StepEvent::Queued {
+        task_id: p.get("task_id")?.as_str()?.to_string(),
+        queued: p.get("queued")?.as_bool()?,
+    })
 }
 
 /// Parse the `params` of a `tool/approval_extended` notification.
