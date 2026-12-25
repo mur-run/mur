@@ -357,13 +357,13 @@ pub(super) fn ask_hitl(
     hitl: &serde_json::Value,
     deadline: Option<std::time::Instant>,
 ) -> bool {
-    use crate::cmd::agent::cli::stream::tool_tier_and_summary;
-    let (tier, within_ceiling, summary) = tool_tier_and_summary(hitl);
+    use crate::cmd::agent::cli::stream::tool_tier_and_call;
+    let (tier, within_ceiling, call) = tool_tier_and_call(hitl);
     println!("\n--- {member} asks to run a tool ---");
     if !within_ceiling {
         println!("  [{tier:?} — above the auto ceiling]");
     }
-    println!("  {summary}");
+    println!("{call}");
     // #1762: the runtime denies at its timeout and rejects a late answer, so
     // the prompt shows what is left — recomputed on every re-ask.
     let mut lead = "";

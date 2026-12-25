@@ -569,9 +569,9 @@ pub(crate) fn hitl_respond_params(
 
 /// What a tool-approval prompt outside the TUI needs to show: the effective
 /// tier (#1600: the declared `risk:` only raises it), whether that tier is
-/// within the auto ceiling, and the same one-line summary plain mode prints.
+/// within the auto ceiling, and the same full call text plain mode prints.
 /// One place, so `mur fleet review`'s prompt cannot drift from `murmur`'s.
-pub(crate) fn tool_tier_and_summary(
+pub(crate) fn tool_tier_and_call(
     hitl: &serde_json::Value,
 ) -> (mur_common::hitl::RiskTier, bool, String) {
     let tool = hitl
@@ -582,20 +582,21 @@ pub(crate) fn tool_tier_and_summary(
         .get("risk")
         .and_then(|r| serde_json::from_value(r.clone()).ok());
     let tier = super::tool_tier::effective_tier(tool, hitl.get("tool_input"), declared);
-    let width = crossterm::terminal::size()
-        .map(|(w, _)| w)
-        .unwrap_or(super::call_summary::ASSUMED_WIDTH);
-    let summary = super::call_summary::approval_summary(
-        tool,
-        hitl.get("tool_input").unwrap_or(&serde_json::Value::Null),
-        width,
-        super::call_summary::ApprovalFrame::Transcript,
-    );
     (
         tier,
         mur_common::hitl::tier_may_be_granted(tier),
-        super::scrub::scrub_str(&summary).into_owned(),
+        call_text(hitl),
     )
+}
+
+/// The call as a line prompt shows it: all that the answer's hash covers, with
+/// nothing cut. A summary here would let a person approve what they never saw.
+pub(super) fn call_text(hitl: &serde_json::Value) -> String {
+    mur_common::hitl::shown::render(hitl)
+        .lines()
+        .map(|l| format!("  {l}"))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Answer a pending HITL request on a fresh connection. Does not block the

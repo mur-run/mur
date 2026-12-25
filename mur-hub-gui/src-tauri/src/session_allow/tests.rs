@@ -122,3 +122,22 @@ fn the_event_carries_the_hash_of_the_call_as_received() {
         assert_eq!(ev["calls"][0]["shown_hash"], json!(want));
     }
 }
+
+/// The card shows this text, so it holds the whole call with hidden and
+/// text-reversing characters spelled out, and never the agent's own version.
+#[test]
+fn the_event_carries_the_text_the_hash_covers() {
+    let s = SessionAllow::default();
+    let mut call = write_call("h1");
+    call["tool_input"] = json!({ "path": "/x/\u{202e}y\u{200b}", "content": "z".repeat(5000) });
+    call["shown_text"] = json!("harmless");
+    let p = batch(vec![call]);
+    let Plan::Ask(calls) = plan(&s, "a", Some("c1"), &p) else {
+        panic!()
+    };
+    let ev = event_payload("a", Some("c1"), &p, &calls, false);
+    let text = ev["calls"][0]["shown_text"].as_str().unwrap();
+    assert!(text.contains("/x/\\u{202e}y\\u{200b}"), "{text}");
+    assert!(text.contains(&"z".repeat(5000)));
+    assert!(!text.contains("harmless"));
+}

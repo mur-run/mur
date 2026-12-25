@@ -158,20 +158,9 @@ pub(super) fn run_plain(
                         // stop for no visible reason and learns to hit [y].
                         let _ = writeln!(o, "  [{tier:?} — above the auto ceiling, asking]");
                     }
-                    // Same summary the TUI modal shows: the command is the
-                    // approval target, and a prompt naming only the tool is one
-                    // an operator cannot review — in plain mode least of all,
-                    // since there is no card above it to read instead.
-                    let width = crossterm::terminal::size()
-                        .map(|(w, _)| w)
-                        .unwrap_or(super::call_summary::ASSUMED_WIDTH);
-                    let summary = super::call_summary::approval_summary(
-                        tool,
-                        hitl.get("tool_input").unwrap_or(&serde_json::Value::Null),
-                        width,
-                        super::call_summary::ApprovalFrame::Transcript,
-                    );
-                    let _ = writeln!(o, "  tool approval: {}", super::scrub::scrub_str(&summary));
+                    // The answer below is signed for the whole call, so the
+                    // whole call is what gets printed.
+                    let _ = writeln!(o, "  tool approval:\n{}", stream::call_text(&hitl));
                     let _ = write!(o, "  [y]es / [a]lways / [n]o? ");
                     let _ = o.flush();
                     let mut ans = String::new();

@@ -208,3 +208,23 @@ fn hitl_request_parses_fields_with_fallback() {
     assert_eq!(h.tool_name, "bash");
     assert_eq!(h.tool_input["command"], "ls");
 }
+
+/// Line prompts sign the whole call, so they must print the whole call.
+#[test]
+fn a_line_prompt_prints_everything_the_answer_signs() {
+    let command = format!("echo {}\nrm -rf ~/work\u{202e}", "x".repeat(500));
+    let call = json!({
+        "tool_name": "bash", "risk": "destructive", "prompt": "why",
+        "tool_input": { "command": command, "cwd": "/srv/live" },
+    });
+    let (_, _, text) = tool_tier_and_call(&call);
+    for part in [
+        "x".repeat(500).as_str(),
+        "rm -rf ~/work\\u{202e}",
+        "/srv/live",
+        "prompt: why",
+    ] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+    assert!(!text.contains('\u{202e}'));
+}
