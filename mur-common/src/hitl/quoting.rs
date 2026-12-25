@@ -1,13 +1,17 @@
 //! Reading a command's words the way bash does after quote removal.
 //!
 //! Bash runs `sudo` for `\sudo`, `s"u"do` and `su\⏎do` alike. The deny-lists
-//! compare words as text, so each one also reads the command through one of
-//! the two functions here. Both are a SECOND reading, always taken together
-//! with the text as written, so they can only raise a tier: a wrong guess
-//! about where a quote ends costs a prompt, never hides a word.
+//! compare words as text, so each one also reads the command through
+//! [`stripped`] or [`readings`]. Those are EXTRA readings, always taken
+//! together with the text as written, so they can only raise a tier: a wrong
+//! guess about where a quote ends costs a prompt, never hides a word.
 //!
 //! What this does not cover: a word built by an expansion (`{sudo,id}`,
 //! `$'\x73udo'`, `/usr/bin/sud?`). Quote removal does not produce those.
+
+mod prose;
+
+use prose::{Heredocs, without_prose};
 
 /// Characters that end a word outside quotes.
 const WORD_END: &[char] = &[';', '&', '|', '(', ')', '<', '>'];
@@ -35,15 +39,31 @@ pub(super) fn stripped(text: &str) -> Option<String> {
     Some(out)
 }
 
+/// Every other way to read `cmd` that differs from the text as written: with
+/// its words' needless quoting removed, without its prose, and both. For a
+/// scan that must tell a quoted argument from a command.
+pub(super) fn readings(cmd: &str) -> Vec<String> {
+    let mut texts = vec![cmd.to_string()];
+    for bare in [Heredocs::Any, Heredocs::Proven].map(|h| without_prose(cmd, h)) {
+        texts.extend(bare.filter(|b| !texts.contains(b)));
+    }
+    let plain: Vec<String> = texts.iter().filter_map(|t| plain_words(t)).collect();
+    texts.drain(1..).chain(plain).collect()
+}
+
+/// Does `c`, outside quotes, end the word before it?
+fn ends_word(c: char) -> bool {
+    c.is_whitespace() || WORD_END.contains(&c)
+}
+
 /// `cmd` with each word that is plain once its quotes are removed written
 /// that way (`"eval"` → `eval`), and every other word left as it is, so
-/// `grep "| sh" f` keeps its quotes. `None` when nothing changes. For a scan
-/// that must tell a quoted argument from a command.
-pub(super) fn plain_words(cmd: &str) -> Option<String> {
+/// `grep "| sh" f` keeps its quotes. `None` when nothing changes.
+fn plain_words(cmd: &str) -> Option<String> {
     let mut out = String::with_capacity(cmd.len());
     let mut chars = cmd.chars().peekable();
     while let Some(&c) = chars.peek() {
-        if c.is_whitespace() || WORD_END.contains(&c) {
+        if ends_word(c) {
             out.push(c);
             chars.next();
         } else {
@@ -63,7 +83,7 @@ fn next_word(chars: &mut std::iter::Peekable<std::str::Chars>) -> String {
     let mut quoted = false;
     let mut quote: Option<char> = None;
     while let Some(&c) = chars.peek() {
-        if quote.is_none() && (c.is_whitespace() || WORD_END.contains(&c)) {
+        if quote.is_none() && ends_word(c) {
             break;
         }
         chars.next();

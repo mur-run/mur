@@ -151,6 +151,13 @@ impl TaskRunner {
             .map(|(tx, _)| tx.clone())
     }
 
+    /// Stop every approval sink from being added or removed until the result
+    /// is dropped, which stops a request in its cleanup.
+    #[cfg(test)]
+    pub(crate) async fn hold_approval_sinks_for_tests(&self) -> impl Sized + use<> {
+        self.approval_sinks.clone().lock_owned().await
+    }
+
     /// Unix timestamp of the last inbound task (`run_sync`/`start_async`).
     /// Returns 0 if no task has been handled yet.
     pub fn last_activity_at(&self) -> i64 {

@@ -5,7 +5,7 @@ use crate::protocol::a2a_server::{HandlerError, MethodHandler, RequestContext};
 use crate::protocol::methods::stream_v1::V1Stream;
 use crate::protocol::methods::stream_v1_sink::V1Sink;
 use crate::task_runner::task_subscribers::TaskEvent;
-use crate::task_runner::{TaskOutcome, TaskRunner, TaskSpec};
+use crate::task_runner::{EndedTurn, TaskOutcome, TaskRunner, TaskSpec};
 use crate::telemetry_writer::Event;
 use async_trait::async_trait;
 use mur_common::a2a::Message;
@@ -224,8 +224,8 @@ impl MethodHandler for MessageSendHandler {
         if ctx.wire == mur_common::WireVersion::V1 {
             return self.send_v1(p, ctx).await;
         }
-        let outcome = self.run_turn(p, ctx, None).await?;
-        serde_json::to_value(outcome.task()).map_err(|e| HandlerError::Internal(e.to_string()))
+        let turn = self.run_turn(p, ctx, None).await?;
+        serde_json::to_value(turn.outcome.task()).map_err(|e| HandlerError::Internal(e.to_string()))
     }
 }
 
@@ -240,17 +240,17 @@ impl MessageSendHandler {
             .pointer("/context/task_id")
             .and_then(Value::as_str)
             .map(str::to_string);
-        let outcome = self.run_turn(p, ctx, None).await?;
-        Ok(json!({ "task": v1_task_of(&self.runner, &outcome, context_id) }))
+        let turn = self.run_turn(p, ctx, None).await?;
+        Ok(json!({ "task": v1_task_of(&self.runner, &turn, context_id) }))
     }
 }
 
 /// The full v1 `Task` of a turn that just returned. A turn that ran reads its
 /// record; one refused before it was registered has none (any record under
 /// its id is another turn's), so it is built from its own task alone.
-fn v1_task_of(runner: &TaskRunner, outcome: &TaskOutcome, context_id: Option<String>) -> Value {
+fn v1_task_of(runner: &TaskRunner, turn: &EndedTurn<'_>, context_id: Option<String>) -> Value {
     use crate::protocol::v1_task::{V1TaskView, to_v1_task_full};
-    let (task, ran) = (outcome.task(), outcome.was_registered());
+    let (task, ran) = (turn.outcome.task(), turn.outcome.was_registered());
     let record = runner
         .get_record(&task.id)
         .filter(|_| ran)
@@ -276,7 +276,7 @@ impl MessageSendHandler {
         p: Value,
         ctx: &RequestContext,
         v1_request_id: Option<Value>,
-    ) -> Result<TaskOutcome, HandlerError> {
+    ) -> Result<EndedTurn<'_>, HandlerError> {
         let message: Message = serde_json::from_value(p["message"].clone())
             .map_err(|e| HandlerError::InvalidParams(format!("message: {e}")))?;
         // Whether a human is reading this connection and can answer an approval
@@ -318,7 +318,7 @@ impl MessageSendHandler {
             .map(|s| s.to_string())
             .unwrap_or_else(|| format!("task-{}", uuid::Uuid::now_v7()));
         // Before anything keyed by the id is registered, until it is all gone.
-        let _live = self.runner.claim_task_id(&turn_task_id)?;
+        let live = self.runner.claim_task_id(&turn_task_id)?;
         let task_id = Some(turn_task_id.clone());
         let turn_context_id = context_task_id.clone();
         let v1 =
@@ -376,12 +376,12 @@ impl MessageSendHandler {
                     .send(v.opening_as(&mur_common::a2a::TaskState::Failed))
                     .await;
             }
-            return Ok(TaskOutcome::Refused(failed_task_before_start(
+            return Ok(live.ended(TaskOutcome::Refused(failed_task_before_start(
                 spec.task_id.clone(),
                 spec.input,
                 CANNOT_START,
                 &msg,
-            )));
+            ))));
         }
 
         self.emit_progress("pending", "llm_reasoning", None).await;
@@ -557,7 +557,7 @@ impl MessageSendHandler {
         };
         self.emit_progress(&outcome.task().id, "synthesis", Some(100))
             .await;
-        Ok(outcome)
+        Ok(live.ended(outcome))
     }
 }
 

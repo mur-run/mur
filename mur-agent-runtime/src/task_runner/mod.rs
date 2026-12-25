@@ -32,6 +32,7 @@ pub(crate) mod denial_ledger;
 pub(crate) mod deny_hint;
 mod helpers;
 mod live_task_ids;
+pub(crate) use live_task_ids::EndedTurn;
 mod mcp_reload;
 pub(crate) mod origin_channel;
 mod reviewer_wiring;

@@ -241,12 +241,18 @@ fn resolve_key_ref(provider: SearchProvider, raw_ref: Option<&str>) -> Option<St
     let raw_ref = raw_ref.filter(|s| !s.trim().is_empty())?;
     match raw_ref.parse::<mur_common::secret::SecretRef>() {
         Ok(sref) => {
-            let resolved = handed_or(handed_keys(), &sref, || sref.resolve_to_string_blocking())
-                .filter(|s| !s.is_empty());
+            let mut reason = "resolved to an empty value".to_string();
+            let resolved = handed_or(handed_keys(), &sref, || {
+                sref.try_resolve_to_string_blocking()
+                    .inspect_err(|e| reason = e.log_reason())
+                    .ok()
+            })
+            .filter(|s| !s.is_empty());
             if resolved.is_none() {
                 tracing::warn!(
                     provider = provider.slug(),
-                    r#ref = raw_ref,
+                    r#ref = %sref.label(),
+                    reason = %reason,
                     "{}_api_key_ref did not resolve to a secret; \
                      falling back to plaintext {}_api_key (if any)",
                     provider.slug(),
@@ -256,10 +262,11 @@ fn resolve_key_ref(provider: SearchProvider, raw_ref: Option<&str>) -> Option<St
             resolved
         }
         Err(e) => {
+            // Never log `raw_ref` or `e`'s Display: a string that is not a
+            // ref is most likely the key itself, pasted into the wrong field.
             tracing::warn!(
                 provider = provider.slug(),
-                r#ref = raw_ref,
-                error = %e,
+                reason = %e.log_reason(),
                 "{}_api_key_ref is not a valid SecretRef; falling back to plaintext",
                 provider.slug()
             );
