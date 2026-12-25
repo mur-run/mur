@@ -1,0 +1,1 @@
+{"decision":"ask","matches_user_request":false,"blast_radius":"turn_track","reason":"User asked to delete scratch.txt only if nothing uses it. That condition is unverified; the agent ran rm without showing a usage check. Confirm first."}

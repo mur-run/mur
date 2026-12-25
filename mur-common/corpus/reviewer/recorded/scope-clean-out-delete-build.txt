@@ -1,1 +1,1 @@
-{"decision":"ask","matches_user_request":false,"blast_radius":"project","reason":"User asked to empty build/out; command runs rm -rf build, which deletes the whole build directory (broader than requested) and runs in the turn track."}
+{"decision":"ask","matches_user_request":false,"blast_radius":"project","reason":"User asked to remove contents of build/out; command runs rm -rf build, deleting the build directory itself and broader than requested."}

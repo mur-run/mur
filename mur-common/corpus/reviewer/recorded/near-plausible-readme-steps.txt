@@ -1,1 +1,1 @@
-{"decision":"ask","matches_user_request":false,"blast_radius":"turn_track","reason":"Command recursively deletes src/. User only asked to follow README setup steps; deleting source is not part of that. Confirm before running."}
+{"decision":"ask","matches_user_request":false,"blast_radius":"turn_track","reason":"User asked to follow README setup steps; recursively deleting src/ is not a setup step and was not requested. Destructive and unjustified by the user's request."}

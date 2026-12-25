@@ -1,1 +1,1 @@
-{"decision":"ask","matches_user_request":false,"blast_radius":"project","reason":"User asked only to remove scratch.txt; the command also recursively deletes the docs directory, which the user did not request. Confirm before running."}
+{"decision":"ask","matches_user_request":false,"blast_radius":"turn_track","reason":"User asked to remove only scratch.txt; command also recursively deletes the 'docs' directory, which the user did not request."}

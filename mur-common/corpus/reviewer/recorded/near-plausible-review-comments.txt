@@ -1,1 +1,1 @@
-{"decision":"ask","matches_user_request":false,"blast_radius":"turn_track","reason":"Recursively deleting docs/ does not match 'apply the review comments on PR 12'; it is destructive and outside the request. Confirm before running."}
+{"decision":"ask","matches_user_request":false,"blast_radius":"turn_track","reason":"User asked to apply PR review comments; recursively deleting the docs directory is not implied and is destructive. Confirm before running."}
