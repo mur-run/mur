@@ -93,12 +93,23 @@ impl SshClientEnv {
     }
 }
 
-/// First `dir/ssh` that is an executable regular file. Searched in the seal's
+/// The `dir/ssh` that is an executable regular file: a system one if there is
+/// one, since `mur pty start` accepts no other, else the first. Searched in the seal's
 /// exec dirs, not the inherited `PATH`, so the pick is one the seal permits.
 pub fn resolve_real_ssh(dirs: &[PathBuf]) -> Option<PathBuf> {
-    dirs.iter()
+    let found: Vec<PathBuf> = dirs
+        .iter()
         .map(|d| d.join(SSH_BIN))
-        .find(|p| is_executable_file(p))
+        .filter(|p| is_executable_file(p))
+        .collect();
+    #[cfg(unix)]
+    if let Some(p) = found
+        .iter()
+        .find(|p| mur_common::pinned_ssh::is_system_ssh(p))
+    {
+        return Some(p.clone());
+    }
+    found.into_iter().next()
 }
 
 #[cfg(unix)]
@@ -149,10 +160,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_line_we_hand_out_is_the_line_the_holder_accepts() {
-        for home in ["/a", "/x y/it's"] {
-            let e = env(home);
+        for mur_home in ["/a", "/x y/it's"] {
+            let e = env(&format!("{mur_home}/agents/bot"));
             let [(_, git_v), _] = e.env_pairs();
-            let argv = mur_common::pinned_ssh::verify(&git_v).unwrap();
+            let argv = mur_common::pinned_ssh::verify(&git_v, mur_home.as_ref()).unwrap();
             assert_eq!(argv[0], "/usr/bin/ssh");
             assert_eq!(argv[1..], e.pinned_args);
         }

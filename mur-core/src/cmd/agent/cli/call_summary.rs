@@ -8,6 +8,7 @@
 //! call.
 
 use mur_common::pty_session::card::summary_of;
+use mur_common::pty_session::terminals::visible_block;
 use serde_json::Value;
 
 use super::step::StepCard;
@@ -192,7 +193,7 @@ pub(super) fn arg_hint(card: &StepCard, budget: usize) -> String {
         if let Some(typed) = summary_of(raw) {
             return elide_middle_cols(&typed, budget);
         }
-        elide_tail_at_word(strip_cd_prefix(raw), budget)
+        elide_tail_at_word(&visible_block(strip_cd_prefix(raw)), budget)
     } else {
         elide_middle(raw, budget)
     }

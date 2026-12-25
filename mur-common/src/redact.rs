@@ -153,19 +153,19 @@ pub fn redact_credentials(input: &str) -> std::borrow::Cow<'_, str> {
             ),
             // `--password hunter2`, `-token=abc`
             (
-                Regex::new(&format!(r"(?i)(--?[A-Za-z0-9_-]*{STEMS}[A-Za-z0-9_-]*)(\s+|=)[^\s-]\S*"))
+                Regex::new(&format!(r"(?i)(--?[A-Za-z0-9_-]*{STEMS}[A-Za-z0-9_-]*)(\s+|=)(?:'[^']*'|\x22[^\x22]*\x22|[^\s-]\S*)"))
                     .unwrap(),
                 "$1$2[REDACTED]",
             ),
             // `mysql -phunter2`: the password has no space before it
             (
-                Regex::new(r"(?i)(\b(?:mysql|mariadb|mysqldump|mysqladmin)\b[^|;&\n]*?\s-p)[^\s'\x22|;&]+")
+                Regex::new(r"(?i)(\b(?:mysql|mariadb|mysqldump|mysqladmin)\b[^|;&\n]*?\s-p)(?:'[^']*'|\x22[^\x22]*\x22|[^\s|;&])+")
                     .unwrap(),
                 "${1}[REDACTED]",
             ),
             // `sshpass -p hunter2`
             (
-                Regex::new(r"(\bsshpass\s+-p\s*)\S+").unwrap(),
+                Regex::new(r"(\bsshpass\s+-p\s*)(?:'[^']*'|\x22[^\x22]*\x22|\S)+").unwrap(),
                 "${1}[REDACTED]",
             ),
             // `password=hunter2`, `"token": "abc"`, `API_KEY: abc`
@@ -218,6 +218,12 @@ mod credential_tests {
         masked("mysql -u root -phunter2 db", "hunter2");
         masked("mysqldump -phunter2 db > f", "hunter2");
         masked("sshpass -p x9 ssh h", "x9");
+        masked("mysql -p'hunter2' db", "hunter2");
+        masked("mysql -u r -p\"a hunter2\" db", "hunter2");
+        masked("mysql -pab'c hunter2' db", "hunter2");
+        masked("mysql -p'hunter2", "hunter2");
+        masked("sshpass -p'a hunter2' ssh h", "hunter2");
+        masked("tool --password 'a hunter2'", "hunter2");
     }
 
     #[test]

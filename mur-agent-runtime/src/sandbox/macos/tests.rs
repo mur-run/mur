@@ -181,7 +181,7 @@ fn sbpl_write_denies_own_public_key_material_but_keeps_it_readable() {
         .collect();
     let sbpl = build_sbpl_profile(&policy);
 
-    for f in ["identity.pub", "rotations.jsonl"] {
+    for f in ["identity.pub", "rotations.jsonl", "ssh"] {
         let p = agent_home.join(f);
         let rule = |verb: &str| format!("(deny {verb} (subpath \"{}\"))", p.display());
         // Last match wins, so the deny must come after the own-home allow.

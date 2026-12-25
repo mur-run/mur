@@ -83,6 +83,10 @@ const RETURNS: &[&str] = &["exit", "logout", "suspend", "fg"];
 /// ssh's own way to drop the connection, at the start of a line.
 const SSH_DISCONNECT: &str = "~.";
 
+/// Opens a heredoc: the lines after it are data for a file or program, so an
+/// approval that covers each line would cover a script nobody saw whole.
+const HEREDOC: &str = "<<";
+
 /// Text that decides which hosts are trusted, or who answers ssh's question
 /// about one. Found anywhere, in any case.
 const HOST_TRUST: &[&str] = &[
@@ -112,7 +116,7 @@ const PLAIN_SSH_FLAGS: &[&str] = &["-p", "-l", "-t", "-tt", "-T", "-4", "-6", "-
 pub enum Reason {
     /// A special key or control character.
     Key(String),
-    /// Does not end its line, or leaves a quote open.
+    /// Does not end its line, or leaves a quote or heredoc open.
     Unfinished,
     /// May run an earlier command again.
     History(String),
@@ -164,7 +168,8 @@ pub fn judge(args: &[String], literal: bool, marks: Marks) -> Vec<Reason> {
         || find_word(&readings, RETURNS).or_else(|| find_line_start(&readings, SSH_DISCONNECT));
     [
         key,
-        (!finishes_its_line(&text)).then_some(Reason::Unfinished),
+        (!finishes_its_line(&text) || readings.iter().any(|r| r.contains(HEREDOC)))
+            .then_some(Reason::Unfinished),
         repeats(&readings).map(Reason::History),
         moves(&readings).map(Reason::Moves),
         marks.moved.then(returns).flatten().map(Reason::Returns),

@@ -17,7 +17,7 @@
 
 use mur_common::hitl::RiskTier;
 use mur_common::hitl::pty_grant::PtyScope;
-use mur_common::pty_session::card::Card;
+use mur_common::pty_session::card::terminal_lines;
 use mur_common::pty_session::terminals::Terminals;
 use mur_core::a2a_dial::StepEvent;
 use serde_json::{Value, json};
@@ -219,9 +219,9 @@ pub fn event_payload(
             let tool = c.wire.get("tool_name").and_then(Value::as_str);
             if let (Some(obj), Some(tool), Some(input)) =
                 (w.as_object_mut(), tool, c.wire.get("tool_input"))
-                && let Some(card) = Card::of(tool, input, terminals)
+                && let Some(lines) = terminal_lines(tool, input, terminals)
             {
-                obj.insert("terminal_lines".into(), json!(card.lines()));
+                obj.insert("terminal_lines".into(), json!(lines));
             }
             w
         })

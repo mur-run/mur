@@ -24,8 +24,9 @@ const SURFACE: &str = mur_common::hitl::surface::CLI_SURFACE;
 /// when needed: UUIDv7's first 12 hex digits are the millisecond, so calls
 /// from one batch routinely share them.
 const SHORT_ID: usize = 13;
-/// How a terminal call's label reads.
-const TERMINAL_LABELS: &[&str] = &["pty send", "pty start"];
+/// In the label of every terminal call. A label is cut short, so the
+/// subcommand may be missing or one we do not know.
+const TERMINAL_WORD: &str = "pty";
 const INPUT_NOT_SHOWN: &str = "input not shown by this runtime";
 
 #[derive(Debug, Deserialize)]
@@ -105,9 +106,9 @@ pub fn cmd_hitl_answer(agent: &str, id: &str, allow: bool) -> Result<()> {
 /// bare label for a terminal call, which must not read as the whole story.
 pub(crate) fn shown(label: &str, detail: Option<&str>) -> Option<String> {
     detail.map(str::to_owned).or_else(|| {
-        TERMINAL_LABELS
-            .iter()
-            .any(|l| label.contains(l))
+        label
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|w| w == TERMINAL_WORD)
             .then(|| INPUT_NOT_SHOWN.to_owned())
     })
 }
@@ -336,6 +337,14 @@ mod tests {
         let out = render("mur", &[call], chrono::Utc::now());
         assert!(out.contains("rm -rf /x") && out.contains("ssh h"), "{out}");
         assert!(!out.contains(INPUT_NOT_SHOWN), "{out}");
+    }
+
+    #[test]
+    fn any_terminal_call_without_a_detail_says_so() {
+        for label in ["bash: mur pty hold …", "bash: mur pty …"] {
+            assert_eq!(shown(label, None).as_deref(), Some(INPUT_NOT_SHOWN));
+        }
+        assert_eq!(shown("bash: cargo test empty", None), None);
     }
 
     #[test]

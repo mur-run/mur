@@ -428,44 +428,51 @@ fn bad_names_and_sizes_never_reach_the_filesystem() {
 #[test]
 fn ssh_in_an_agent_runs_only_with_the_pins_the_runtime_gave() {
     let Some(e) = Env::new() else { return };
-    let ssh = e.script("ssh", r#"printf '[%s]\n' "$@" "leak=$LEAK"; read x"#);
-    let pins = mur_common::pinned_ssh::pinned_args("/a b/known_hosts".as_ref()).unwrap();
-    let words: Vec<&str> = std::iter::once(ssh.as_str())
-        .chain(pins.iter().map(String::as_str))
-        .collect();
-    let line = shell_words::join(words);
     let home = e.tmp.path().join("mur");
+    let line = |ssh: &str, known_hosts: PathBuf| {
+        let pins = mur_common::pinned_ssh::pinned_args(&known_hosts).unwrap();
+        shell_words::join(std::iter::once(ssh).chain(pins.iter().map(String::as_str)))
+    };
+    let known_hosts = mur_common::agent::known_hosts_path(&home.join("agents/bot"));
+    let ours = line("/usr/bin/ssh", known_hosts.clone());
     std::fs::create_dir(&home).unwrap();
     std::fs::write(
         home.join(".env"),
-        format!("GIT_SSH_COMMAND=\"{ssh}\"\nLEAK=1\n"),
+        format!("GIT_SSH_COMMAND=\"{ours}\"\nLEAK=1\n"),
     )
     .unwrap();
 
-    let start = [
-        "start",
-        "s",
-        "--rows",
-        "50",
-        "--",
-        "ssh",
-        "u@h",
-        "echo  a b",
-    ];
-    let (o, _w) = in_agent(e.cmd(&start).env_remove("GIT_SSH_COMMAND"));
-    assert!(!o.status.success());
-    let why = String::from_utf8_lossy(&o.stderr).into_owned();
+    // `-G` prints the settings ssh would use, and connects to nothing.
+    let start = ["start", "s", "--rows", "200", "--", "ssh", "-G", "u@h"];
+    let refused = |cmd: &mut Command| {
+        let (o, _w) = in_agent(cmd);
+        assert!(!o.status.success(), "{o:?}");
+        String::from_utf8_lossy(&o.stderr).into_owned()
+    };
+    let why = refused(e.cmd(&start).env_remove("GIT_SSH_COMMAND"));
     assert!(why.contains("no approved ssh setup"), "{why}");
+    let own_ssh = e.script("ssh", "echo mine");
+    for bad in [
+        line(&own_ssh, known_hosts),
+        line("/usr/bin/ssh", e.tmp.path().join("known_hosts")),
+    ] {
+        let why = refused(e.cmd(&start).env("GIT_SSH_COMMAND", &bad));
+        assert!(why.contains("not the ssh setup MUR gave"), "{why}");
+    }
 
-    let (o, write) = in_agent(e.cmd(&start).env("GIT_SSH_COMMAND", &line));
+    if std::path::Path::new("/usr/bin/ssh").exists() {
+        let (o, _w) = in_agent(e.cmd(&start).env("GIT_SSH_COMMAND", &ours));
+        assert!(o.status.success(), "{o:?}");
+        let s = started(&String::from_utf8(o.stdout).unwrap());
+        e.ok(&["wait", &s, "--for", "userknownhostsfile .*agents/bot/ssh"]);
+        let screen = e.ok(&["capture", &s]);
+        assert!(screen.contains("user u"), "{screen}");
+    }
+
+    let (o, _w) = in_agent(&mut e.cmd(&["start", "s", "--", "sh", "-c", "echo leak=[$LEAK]; cat"]));
     assert!(o.status.success(), "{o:?}");
     let s = started(&String::from_utf8(o.stdout).unwrap());
-    e.ok(&["wait", &s, "--for", "leak="]);
-    let screen = e.ok(&["capture", &s]);
-    assert!(screen.contains("[StrictHostKeyChecking=yes]"), "{screen}");
-    assert!(screen.contains("[u@h]\n[echo  a b]\n[leak=]"), "{screen}");
-    drop(write);
-    until("the session to end", || e.files(".sock").is_empty());
+    e.ok(&["wait", &s, "--for", r"leak=\[\]"]);
 }
 
 /// A `send` the runtime did not recognise fails instead of running unasked.

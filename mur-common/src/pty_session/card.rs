@@ -8,13 +8,15 @@ use super::command::Send;
 use super::terminals::{Terminals, typed_line, visible};
 use crate::hitl::RiskTier;
 use crate::hitl::intent::command;
-use crate::hitl::pty_grant::only_send;
+use crate::hitl::pty_grant::{only_send, only_start};
 use crate::hitl::tool_tier::pty;
 use crate::redact::{redact_credentials, redact_secrets};
 use serde_json::Value;
 
 const UNKNOWN_START: &str = "unknown (started before this window)";
-const MULTIPLEXERS: &[&str] = &["tmux", "screen", "zellij", "byobu", "dtach", "abduco"];
+const MULTIPLEXERS: &[&str] = &[
+    "tmux", "tmate", "screen", "zellij", "byobu", "dtach", "abduco",
+];
 const RESUMED: &str = "may have resumed an earlier shell, possibly as another user";
 /// In a detail whose masked part may be code. An approval that sees it refuses.
 pub const HIDDEN_CODE: &str = "part of this command is hidden and may run something";
@@ -22,6 +24,34 @@ const MASKED: &str = "secrets are masked";
 /// What can start a command inside a value that was masked as a credential.
 /// `⏎` is how a card writes a newline.
 const RUNS_SOMETHING: &[&str] = &["$(", "`", ";", "|", "&", "\n", "⏎"];
+
+/// A variable set on the same line can point the host-key check elsewhere, and
+/// nothing in the agent's own process could tell.
+const START_NOT_PLAIN: &str = "this does more than open a terminal, and may change how the host \
+     is checked: read the whole command";
+
+/// What to add to a command that opens a terminal but is not just that.
+pub fn start_warning(cmd: &str) -> Option<&'static str> {
+    (pty::starts(cmd) && only_start(cmd).is_none()).then_some(START_NOT_PLAIN)
+}
+
+/// The lines a client shows above the raw input of a call that types into or
+/// opens a terminal. `None` for any other call.
+pub fn terminal_lines(
+    tool_name: &str,
+    input: &Value,
+    terminals: &Terminals,
+) -> Option<Vec<String>> {
+    if let Some(card) = Card::of(tool_name, input, terminals) {
+        return Some(card.lines());
+    }
+    let cmd = command(tool_name, Some(input))?;
+    pty::asks_every_time(tool_name, Some(input)).then(|| {
+        std::iter::once(visible(cmd))
+            .chain(start_warning(cmd).map(str::to_owned))
+            .collect()
+    })
+}
 
 /// One `mur pty send`, as a person should read it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -104,6 +134,7 @@ pub fn detail(
         hides_code |= lost_code(&named, &clean);
         out.push(visible(&clean));
     }
+    out.extend(start_warning(cmd).map(str::to_owned));
     if let Some(tier) = tier {
         out.push(format!("risk: {tier:?}"));
     }
@@ -183,11 +214,27 @@ mod tests {
     }
 
     #[test]
+    fn a_start_that_does_more_is_called_out() {
+        assert_eq!(start_warning("mur pty start p -- ssh u@h 'ls -la'"), None);
+        assert_eq!(start_warning("ls"), None);
+        for cmd in [
+            "MUR_HOME=/tmp/m mur pty start p -- ssh u@h",
+            "GIT_SSH_COMMAND='/usr/bin/ssh -v' mur pty start p -- ssh u@h",
+            "env -u X mur pty start p -- ssh u@h",
+            "export X=1; mur pty start p -- ssh u@h",
+        ] {
+            assert!(start_warning(cmd).is_some(), "{cmd}");
+            assert!(detail_of(cmd).unwrap().contains(START_NOT_PLAIN), "{cmd}");
+        }
+    }
+
+    #[test]
     fn secrets_are_masked_and_hidden_code_is_called_out() {
         for (typed, secret) in [
             ("echo vaultvalue", "vaultvalue"),
             ("mysql -u r -phunter2 db", "hunter2"),
             ("sshpass -p hunter2 ssh h", "hunter2"),
+            ("mysql -p\"hunter2 x\" db", "hunter2"),
         ] {
             let d = detail_of(&format!("mur pty send prod-9f31c2ab '{typed}' Enter")).unwrap();
             assert!(!d.contains(secret) && d.contains(MASKED), "{d}");

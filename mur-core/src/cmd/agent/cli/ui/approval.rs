@@ -10,8 +10,8 @@
 //! bar names the tool and the keys.
 
 use crate::cmd::agent::cli::dest::{Grant, grant_for};
-use mur_common::pty_session::card::Card;
-use mur_common::pty_session::terminals::{Terminals, visible};
+use mur_common::pty_session::card::{Card, start_warning};
+use mur_common::pty_session::terminals::{Terminals, visible, visible_block};
 use std::time::{Duration, Instant};
 
 use ratatui::Frame;
@@ -247,7 +247,11 @@ pub(super) fn body_lines(
     if req.tool_name.eq_ignore_ascii_case("bash")
         && let Some(cmd) = req.tool_input.get("command").and_then(Value::as_str)
     {
-        return hanging_wrap(cmd, cols, theme.text);
+        let mut lines = hanging_wrap(&visible_block(cmd), cols, theme.text);
+        if let Some(w) = start_warning(cmd) {
+            lines.extend(hanging_wrap(w, cols, theme.text));
+        }
+        return lines;
     }
     match &req.tool_input {
         Value::Object(map) => map

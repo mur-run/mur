@@ -9,6 +9,11 @@ use std::path::Path;
 /// git runs this through `sh -c` in place of `ssh`.
 pub const GIT_SSH_COMMAND_ENV: &str = "GIT_SSH_COMMAND";
 
+/// Where an `ssh` may live to be run for an agent: directories an agent has no
+/// business writing to. A home directory is not one.
+#[cfg(unix)]
+const SSH_DIRS: &[&str] = &["/usr/bin", "/bin", "/usr/local/bin", "/opt/homebrew/bin"];
+
 const KNOWN_HOSTS_OPTION: &str = "UserKnownHostsFile=";
 
 /// An ssh that does not know an option refuses to start, so the two newest
@@ -51,28 +56,46 @@ pub fn pinned_args(known_hosts: &Path) -> Option<Vec<String>> {
     Some(args)
 }
 
-/// The argv in `command` (a [`GIT_SSH_COMMAND_ENV`] value) when it is an
-/// absolute path to `ssh` and exactly [`pinned_args`]. `None` for anything
+/// Is `program` an `ssh` in one of the system's own directories?
+#[cfg(unix)]
+pub fn is_system_ssh(program: &Path) -> bool {
+    SSH_DIRS.iter().any(|d| program == Path::new(d).join("ssh"))
+}
+
+/// The argv in `command` (a [`GIT_SSH_COMMAND_ENV`] value) when it is a
+/// [system ssh](is_system_ssh) and exactly [`pinned_args`] for a `known_hosts`
+/// of an agent under `mur_home`. `None` for anything
 /// before, between or after them: for `-o` the first value wins, so finding
 /// the pins somewhere in the line would prove nothing.
 ///
 /// Unix only, like `mur pty`, its one caller.
 #[cfg(unix)]
-pub fn verify(command: &str) -> Option<Vec<String>> {
+pub fn verify(command: &str, mur_home: &Path) -> Option<Vec<String>> {
     let argv = shell_words::split(command).ok()?;
     let (program, args) = argv.split_first()?;
-    let program = Path::new(program);
     let known_hosts = args
         .iter()
         .find_map(|a| a.strip_prefix(KNOWN_HOSTS_OPTION))?
         .strip_prefix('"')?
         .strip_suffix('"')?;
     let known_hosts = Path::new(known_hosts);
-    let ours = program.is_absolute()
-        && program.file_name().is_some_and(|n| n == "ssh")
-        && known_hosts.is_absolute()
+    let ours = is_system_ssh(Path::new(program))
+        && is_an_agents(known_hosts, mur_home)
         && pinned_args(known_hosts).is_some_and(|pins| pins == args);
     ours.then_some(argv)
+}
+
+/// Is `path` the pinned `known_hosts` of some agent under `mur_home`?
+#[cfg(unix)]
+fn is_an_agents(path: &Path, mur_home: &Path) -> bool {
+    let agents = mur_home.join(crate::paths::AGENTS);
+    path.strip_prefix(&agents)
+        .ok()
+        .and_then(|rest| rest.components().next())
+        .is_some_and(|c| {
+            matches!(c, std::path::Component::Normal(name)
+                if path == crate::agent::known_hosts_path(&agents.join(name)))
+        })
 }
 
 /// A path as one ssh `-o` value. ssh splits `-o` values itself and lists of
@@ -96,8 +119,11 @@ mod tests {
         shell_words::join(words)
     }
 
+    #[cfg(unix)]
+    const HOME: &str = "/a b/it's";
+
     fn pins() -> Vec<String> {
-        pinned_args(Path::new("/a b/it's/known_hosts")).unwrap()
+        pinned_args(Path::new("/a b/it's/agents/x/ssh/known_hosts")).unwrap()
     }
 
     #[test]
@@ -108,7 +134,7 @@ mod tests {
                 "-o",
                 "IgnoreUnknown=KnownHostsCommand,NoHostAuthenticationForProxyCommand",
                 "-o",
-                "UserKnownHostsFile=\"/a b/it's/known_hosts\"",
+                "UserKnownHostsFile=\"/a b/it's/agents/x/ssh/known_hosts\"",
                 "-o",
                 "GlobalKnownHostsFile=none",
                 "-o",
@@ -142,8 +168,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn our_own_line_is_accepted_whatever_the_paths() {
-        for program in ["/usr/bin/ssh", "/opt/my tools/ssh"] {
-            let argv = verify(&line(program, &pins())).unwrap();
+        for program in ["/usr/bin/ssh", "/opt/homebrew/bin/ssh"] {
+            let argv = verify(&line(program, &pins()), HOME.as_ref()).unwrap();
             assert_eq!((argv[0].as_str(), &argv[1..]), (program, &pins()[..]));
         }
     }
@@ -164,6 +190,12 @@ mod tests {
             line("ssh", &pins()),
             line("./ssh", &pins()),
             line("/usr/bin/sshx", &pins()),
+            line("/tmp/x/ssh", &pins()),
+            line("/usr/bin/../../tmp/ssh", &pins()),
+            with(&|a| a[3] = "UserKnownHostsFile=\"/tmp/kh\"".into()),
+            with(&|a| a[3] = "UserKnownHostsFile=\"/tmp/agents/x/ssh/known_hosts\"".into()),
+            with(&|a| a[3] = "UserKnownHostsFile=\"/a b/it's/agents/../ssh/known_hosts\"".into()),
+            with(&|a| a[3] = "UserKnownHostsFile=\"/a b/it's/agents/x/y/ssh/known_hosts\"".into()),
             format!("env {}", line("/usr/bin/ssh", &pins())),
             with(&|a| drop(a.splice(0..0, loose()))),
             with(&|a| drop(a.splice(4..4, loose()))),
@@ -174,7 +206,7 @@ mod tests {
             with(&|a| a[3] = "UserKnownHostsFile=/unquoted".into()),
             "/usr/bin/ssh 'unclosed".to_owned(),
         ] {
-            assert_eq!(verify(&bad), None, "{bad}");
+            assert_eq!(verify(&bad, HOME.as_ref()), None, "{bad}");
         }
     }
 

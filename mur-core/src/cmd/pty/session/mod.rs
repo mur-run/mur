@@ -127,7 +127,7 @@ pub fn start(name: &str, rows: u16, cols: u16, cmd: &[String]) -> Result<i32> {
 pub fn send(name: &str, keys: Vec<String>, literal: bool) -> Result<i32> {
     ensure!(
         std::env::var_os(mur_pty::LIFELINE_FD_ENV).is_none()
-            || std::env::var_os(SEND_SEEN_ENV).is_some(),
+            || std::env::var_os(SEND_SEEN_ENV).is_some_and(|v| v == "1"),
         "MUR did not recognise this as input to a terminal, so nobody was asked. Nothing was \
          typed. Write it as a plain \"mur pty send <name> …\" command, not in a script or a \
          variable."

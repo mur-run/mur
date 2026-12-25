@@ -74,6 +74,16 @@ pub fn typed_line(send: &Send) -> String {
     visible(out.trim_end())
 }
 
+/// [`visible`] for text drawn over several lines: keeps newlines and tabs.
+pub fn visible_block(text: &str) -> String {
+    text.split_inclusive(['\n', '\t'])
+        .map(|part| {
+            let body = part.trim_end_matches(['\n', '\t']);
+            format!("{}{}", visible(body), &part[body.len()..])
+        })
+        .collect()
+}
+
 /// `text` with every character that could hide or reorder it written out.
 pub fn visible(text: &str) -> String {
     text.chars()

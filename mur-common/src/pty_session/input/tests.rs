@@ -117,6 +117,8 @@ fn an_unfinished_line_ends_the_approval() {
         &["echo 'a", "Enter"],
         &["echo `a", "Enter"],
         &["echo \"`a\"", "Enter"],
+        &["cat > s.sh <<EOF", "Enter"],
+        &["cat <<-'E'", "Enter"],
         // A comment for bash, not for an interactive zsh: both must agree.
         &["ls # it's", "Enter"],
         &["ls # it's", "Enter", "echo 'a", "Enter"],

@@ -164,3 +164,20 @@ fn the_card_gets_the_decoded_input_and_the_program() {
     let ev = event_payload("a", Some("c1"), &p, &calls, &seen.seen("a"), false);
     assert_eq!(ev["calls"][0]["session_grant"]["terminal"], json!(true));
 }
+
+/// The raw input below the card is JSON, which does not escape U+202E.
+#[test]
+fn opening_a_terminal_shows_the_command_with_nothing_hidden() {
+    let cmd = "MUR_HOME=/tmp/m mur pty start p -- ssh u@h 'x\u{202e}y'";
+    let call = json!({
+        "call_id": "1", "tool_name": "bash", "tool_input": { "command": cmd },
+    });
+    let p = batch(vec![call]);
+    let Plan::Ask(calls) = plan(&SessionAllow::default(), "a", Some("c1"), &p) else {
+        panic!()
+    };
+    let out = event_payload("a", Some("c1"), &p, &calls, &Terminals::default(), false);
+    let lines = out["calls"][0]["terminal_lines"].as_array().unwrap();
+    assert!(lines[0].as_str().unwrap().contains(r"x\u{202e}y"), "{lines:?}");
+    assert_eq!(lines.len(), 2, "{lines:?}");
+}
