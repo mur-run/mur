@@ -9,6 +9,7 @@ pub mod integrity;
 pub mod intent;
 pub mod park_alert;
 pub mod parked;
+pub mod release_map;
 pub mod remembered;
 pub mod reviewer_registry;
 pub mod shim_ticket;
