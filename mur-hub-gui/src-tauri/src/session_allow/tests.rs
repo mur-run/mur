@@ -178,6 +178,9 @@ fn opening_a_terminal_shows_the_command_with_nothing_hidden() {
     };
     let out = event_payload("a", Some("c1"), &p, &calls, &Terminals::default(), false);
     let lines = out["calls"][0]["terminal_lines"].as_array().unwrap();
-    assert!(lines[0].as_str().unwrap().contains(r"x\u{202e}y"), "{lines:?}");
+    assert!(
+        lines[0].as_str().unwrap().contains(r"x\u{202e}y"),
+        "{lines:?}"
+    );
     assert_eq!(lines.len(), 2, "{lines:?}");
 }
