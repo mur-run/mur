@@ -52,11 +52,19 @@ pub fn verdict_word(allow: bool) -> &'static str {
 }
 
 /// One approval waiting for an answer, and what its prompt said.
-#[derive(Debug)]
 pub struct WaitingApproval {
     tx: tokio::sync::oneshot::Sender<HitlDecision>,
     /// What the prompt showed, unredacted. Kept in memory only.
     call: serde_json::Value,
+}
+
+/// Written by hand: the call may hold secrets, and must not reach a log.
+impl std::fmt::Debug for WaitingApproval {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WaitingApproval")
+            .field("call", &"<redacted>")
+            .finish_non_exhaustive()
+    }
 }
 
 impl WaitingApproval {

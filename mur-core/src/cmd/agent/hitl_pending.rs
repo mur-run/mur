@@ -51,8 +51,21 @@ fn dial(agent: &str, method: &str, params: serde_json::Value) -> Result<serde_js
 }
 
 fn fetch(agent: &str) -> Result<Vec<Pending>> {
-    let v = dial(agent, HITL_PENDING_METHOD, serde_json::json!({}))?;
-    Ok(serde_json::from_value::<PendingList>(v)?.pending)
+    parse(dial(agent, HITL_PENDING_METHOD, serde_json::json!({}))?)
+}
+
+/// The listing comes from the agent's socket and is printed next to commands
+/// to paste, so an odd id is refused and a label is kept to one plain line.
+fn parse(v: serde_json::Value) -> Result<Vec<Pending>> {
+    use mur_common::hitl::shown::{inline, is_plain_id};
+    let mut pending = serde_json::from_value::<PendingList>(v)?.pending;
+    for p in &mut pending {
+        if !is_plain_id(&p.hitl_id) {
+            bail!("the agent listed a call under a malformed id; nothing was answered");
+        }
+        p.label = inline(&p.label);
+    }
+    Ok(pending)
 }
 
 pub fn cmd_hitl_pending(agent: &str, json: bool) -> Result<()> {
@@ -61,8 +74,7 @@ pub fn cmd_hitl_pending(agent: &str, json: bool) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&v)?);
         return Ok(());
     }
-    let list: PendingList = serde_json::from_value(v)?;
-    print!("{}", render(agent, &list.pending, chrono::Utc::now()));
+    print!("{}", render(agent, &parse(v)?, chrono::Utc::now()));
     Ok(())
 }
 
@@ -273,6 +285,21 @@ mod tests {
             assert!(agreed("abc", Some(other), never).is_err(), "{other}");
         }
         assert!(!agreed("abc", None, || Ok(false)).unwrap());
+    }
+
+    #[test]
+    fn a_listing_cannot_smuggle_lines_into_the_terminal() {
+        let list = |id: &str, label: &str| {
+            let t = "2026-01-01T00:00:00Z";
+            parse(serde_json::json!({"pending": [
+                {"hitl_id": id, "label": label, "parked_at": t, "expires_at": t}
+            ]}))
+        };
+        assert!(list("a\nrm -rf x", "ls").is_err());
+        assert_eq!(
+            list("a-1", "ls\n\u{1b}[2K").unwrap()[0].label,
+            "ls\\n\\u{1b}[2K"
+        );
     }
 
     #[test]

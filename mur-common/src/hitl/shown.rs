@@ -56,8 +56,22 @@ fn push_field(out: &mut String, name: &str, v: &Value) {
         other => other.to_string(),
     };
     let text = escape(&text).replace('\n', "\n    ");
-    out.push_str(&format!("{}: {text}\n", escape(name).replace('\n', "\\n")));
+    out.push_str(&format!("{}: {text}\n", inline(name)));
 }
+
+/// `s` on one line, with everything [`render`] escapes escaped.
+pub fn inline(s: &str) -> String {
+    escape(s).replace('\n', "\\n")
+}
+
+/// Whether `id` is safe to put in a command a person is told to run. Ids come
+/// from the agent's socket; a real one is a UUID.
+pub fn is_plain_id(id: &str) -> bool {
+    (1..=ID_MAX_LEN).contains(&id.len())
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+const ID_MAX_LEN: usize = 64;
 
 fn escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -71,9 +85,12 @@ fn escape(s: &str) -> String {
     out
 }
 
-/// Unicode's default-ignorable code points and the bidi controls.
+/// Unicode's default-ignorable code points, the bidi controls, the blank
+/// braille cell, and marks that draw over the character before them.
 fn is_invisible(c: char) -> bool {
-    matches!(c,
+    unicode_normalization::char::is_combining_mark(c)
+        || c == '\u{2800}'
+        || matches!(c,
         '\u{AD}' | '\u{34F}' | '\u{61C}' | '\u{115F}'..='\u{1160}' | '\u{17B4}'..='\u{17B5}'
         | '\u{180B}'..='\u{180F}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'
         | '\u{2060}'..='\u{206F}' | '\u{3164}' | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}'
@@ -146,6 +163,17 @@ mod tests {
         }
         // An input that is not an object is shown too.
         assert!(render(&json!({"tool_input": ["a", 1]})).contains("[\"a\",1]"));
+    }
+
+    #[test]
+    fn an_id_or_label_cannot_carry_a_second_line() {
+        assert!(is_plain_id("0199aaaa-bbbb-7001-8000-000000000001"));
+        for bad in ["", "a\nb", "a;b", "a b", "\u{1b}[2K", &"a".repeat(65)] {
+            assert!(!is_plain_id(bad), "{bad:?}");
+        }
+        assert_eq!(inline("ls\nrm"), "ls\\nrm");
+        assert_eq!(inline("部署 é"), "部署 é");
+        assert_eq!(inline("a\u{301}\u{2800}"), "a\\u{301}\\u{2800}");
     }
 
     #[test]
