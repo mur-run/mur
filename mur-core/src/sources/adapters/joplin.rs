@@ -161,6 +161,7 @@ impl JoplinAdapter {
                 .get(&req_url)
                 .send()
                 .await
+                .map_err(reqwest::Error::without_url)
                 .context("joplin server list")?;
             if !resp.status().is_success() {
                 bail!(
@@ -169,7 +170,7 @@ impl JoplinAdapter {
                     resp.text().await.unwrap_or_default()
                 );
             }
-            let v: serde_json::Value = resp.json().await?;
+            let v: serde_json::Value = resp.json().await.map_err(reqwest::Error::without_url)?;
             let items = v
                 .get("items")
                 .and_then(|i| i.as_array())
@@ -234,7 +235,12 @@ impl JoplinAdapter {
             token
         );
         let client = token_client()?;
-        let resp = client.get(&req_url).send().await?;
+        let resp = client
+            .get(&req_url)
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url)
+            .context("joplin server fetch")?;
         if !resp.status().is_success() {
             bail!(
                 "joplin fetch failed {}: {}",
@@ -242,7 +248,7 @@ impl JoplinAdapter {
                 resp.text().await.unwrap_or_default()
             );
         }
-        let v: serde_json::Value = resp.json().await?;
+        let v: serde_json::Value = resp.json().await.map_err(reqwest::Error::without_url)?;
         Ok(v.get("body")
             .and_then(|x| x.as_str())
             .unwrap_or("")
@@ -251,7 +257,8 @@ impl JoplinAdapter {
 }
 
 /// The token is in the URL, so a followed redirect would hand it over as
-/// `Referer`.
+/// `Referer`. For the same reason every error from this client needs
+/// `without_url`: sync stores the text in the source's YAML.
 fn token_client() -> reqwest::Result<reqwest::Client> {
     reqwest::Client::builder()
         .redirect(mur_agent_runtime::sandbox::reqwest_guard::same_origin_redirect_policy())
@@ -413,5 +420,42 @@ mod tests {
             DocumentBody::Markdown(s) => assert!(s.contains("# h1")),
             _ => panic!("expected markdown"),
         }
+    }
+
+    const TOKEN: &str = "tok-must-not-leak";
+
+    fn server_adapter(addr: std::net::SocketAddr) -> JoplinAdapter {
+        JoplinAdapter {
+            id: "joplin:test".into(),
+            mode: JoplinMode::Server {
+                url: format!("http://{addr}"),
+                token: TOKEN.into(),
+            },
+            weight: 1.0,
+        }
+    }
+
+    fn doc_ref() -> DocRef {
+        DocRef {
+            external_id: "n1".into(),
+            title: None,
+            updated_at: Utc::now(),
+        }
+    }
+
+    /// Every rendering a caller may log or store.
+    fn assert_no_token(err: &anyhow::Error) {
+        for text in [format!("{err}"), format!("{err:#}"), format!("{err:?}")] {
+            assert!(!text.contains(TOKEN), "{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_connection_does_not_show_the_token() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let adapter = server_adapter(l.local_addr().unwrap());
+        drop(l);
+        assert_no_token(&adapter.list_documents(None).await.unwrap_err());
+        assert_no_token(&adapter.fetch(&doc_ref()).await.unwrap_err());
     }
 }
