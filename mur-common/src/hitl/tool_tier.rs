@@ -315,10 +315,15 @@ fn classify_bash_trigger(cmd: &str) -> (RiskTier, Option<String>) {
 /// scanned, except the bodies of heredocs written to a file: those are
 /// data (`heredoc_data`). `opaque_shell` always sees the whole command.
 /// On that whole-text path a variable head (`c=sudo; $c ls`) is also read
-/// as the values it is bound to (#2942); see `var_heads`.
+/// as the values it is bound to (#2942); see `var_heads`. The parser does
+/// the same for `$c` and `"$c"`; a `$` left in its text is a reference it
+/// took for quoted data, which `$c""` is not.
 fn scan_text(cmd: &str) -> String {
-    dest::unproven_text(cmd)
-        .unwrap_or_else(|| var_heads::with_values(&super::heredoc_data::scan_text(cmd)))
+    match dest::unproven_text(cmd) {
+        Some(text) if text.contains('$') => var_heads::append_values(&text, cmd),
+        Some(text) => text,
+        None => var_heads::with_values(&super::heredoc_data::scan_text(cmd)),
+    }
 }
 
 /// The highest tier any deny-list gives, with the first match at that tier.

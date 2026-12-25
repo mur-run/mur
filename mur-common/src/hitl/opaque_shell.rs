@@ -41,10 +41,10 @@ pub(super) fn is_opaque_shell(cmd: &str) -> bool {
     })
 }
 
-/// Does `test` hold for `cmd` as written, or with its words' needless quoting
-/// removed (`"eval" $X`, `\bash -c "$X"`)? Either one is enough.
+/// Does `test` hold for `cmd` as written, or for another reading of it
+/// (`"eval" $X`, `# don't⏎eval $X`)? Any one is enough.
 fn in_any_spelling(cmd: &str, test: impl Fn(&str) -> bool) -> bool {
-    test(cmd) || super::quoting::plain_words(cmd).is_some_and(|plain| test(&plain))
+    test(cmd) || super::quoting::readings(cmd).iter().any(|r| test(r))
 }
 
 /// Variables whose value is literal text in `cmd` itself (`M=/bin/mur`,

@@ -42,8 +42,27 @@ pub enum SecretError {
     AgeDecrypt(String),
     #[error("cmd {cmd} exited with {status}")]
     Cmd { cmd: String, status: i32 },
+    /// The command produced no usable exit code or output: it never started,
+    /// was killed by a signal, or printed non-UTF-8. `reason` must never
+    /// quote the command line or its output, because it is logged.
+    #[error("cmd {cmd} failed: {reason}")]
+    CmdFailed { cmd: String, reason: String },
     #[error("invalid SecretRef syntax: {0}")]
     Parse(String),
+}
+
+impl SecretError {
+    /// The failure reason, safe to log. `Display` for a `cmd:` failure (and
+    /// for a `cmd:` spec that does not parse) carries the full command line,
+    /// which is where an inline credential lives; those lose the text here.
+    pub fn log_reason(&self) -> String {
+        match self {
+            SecretError::Cmd { status, .. } => format!("cmd failed with status {status}"),
+            SecretError::CmdFailed { reason, .. } => format!("cmd failed: {reason}"),
+            SecretError::Parse(_) => "invalid SecretRef syntax".into(),
+            other => other.to_string(),
+        }
+    }
 }
 
 /// Values resolved BEFORE a sandbox seals, for reading after it has.
@@ -303,9 +322,14 @@ impl SecretRef {
     /// Blocking analogue of `resolve_to_string` — same materialization
     /// caveats apply.
     pub fn resolve_to_string_blocking(&self) -> Option<String> {
+        self.try_resolve_to_string_blocking().ok()
+    }
+
+    /// `resolve_to_string_blocking` that keeps the failure, for callers that
+    /// report it. Log [`SecretError::log_reason`], not the error itself.
+    pub fn try_resolve_to_string_blocking(&self) -> Result<String, SecretError> {
         use secrecy::ExposeSecret;
         self.resolve_blocking()
-            .ok()
             .map(|s| s.expose_secret().to_string())
     }
 }
@@ -446,19 +470,24 @@ async fn resolve_cmd(spec: &str) -> Result<SecretString, SecretError> {
         .args(&parts)
         .output()
         .await
-        .map_err(|e| SecretError::Cmd {
-            cmd: format!("{spec} ({e})"),
-            status: -1,
+        .map_err(|e| SecretError::CmdFailed {
+            cmd: spec.to_string(),
+            reason: format!("could not start: {e}"),
         })?;
     if !output.status.success() {
-        return Err(SecretError::Cmd {
-            cmd: spec.to_string(),
-            status: output.status.code().unwrap_or(-1),
+        let cmd = spec.to_string();
+        return Err(match output.status.code() {
+            Some(status) => SecretError::Cmd { cmd, status },
+            // No exit code: killed by a signal, which `ExitStatus` names.
+            None => SecretError::CmdFailed {
+                cmd,
+                reason: output.status.to_string(),
+            },
         });
     }
-    let s = String::from_utf8(output.stdout).map_err(|e| SecretError::Cmd {
-        cmd: format!("{spec} (non-utf8 stdout: {e})"),
-        status: -2,
+    let s = String::from_utf8(output.stdout).map_err(|e| SecretError::CmdFailed {
+        cmd: spec.to_string(),
+        reason: format!("non-utf8 stdout: {e}"),
     })?;
     Ok(SecretString::from(
         s.trim_end_matches(['\n', '\r']).to_string(),
@@ -644,3 +673,52 @@ mod keychain_helpers_tests;
 
 #[cfg(test)]
 mod resolve_blocking_tests;
+
+#[cfg(test)]
+mod log_reason_tests {
+    use super::*;
+
+    #[test]
+    fn cmd_failures_never_carry_the_command_line() {
+        let failed = SecretError::Cmd {
+            cmd: "vault read --token=hunter2".into(),
+            status: 7,
+        };
+        assert_eq!(failed.log_reason(), "cmd failed with status 7");
+        let unparsed = SecretError::Parse("split cmd \"vault --token=hunter2\"".into());
+        assert!(!unparsed.log_reason().contains("hunter2"));
+    }
+
+    #[tokio::test]
+    async fn cmd_that_cannot_start_reports_the_os_error_only() {
+        let err = resolve_cmd("/nonexistent/mur-test-bin --token=hunter2")
+            .await
+            .unwrap_err();
+        let reason = err.log_reason();
+        assert!(
+            reason.starts_with("cmd failed: could not start: "),
+            "{reason}"
+        );
+        assert!(!reason.contains("hunter2"), "{reason}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cmd_killed_by_a_signal_names_the_signal() {
+        let err = resolve_cmd("sh -c 'kill -9 $$' hunter2").await.unwrap_err();
+        let reason = err.log_reason();
+        assert!(reason.contains("signal: 9"), "{reason}");
+        assert!(!reason.contains("hunter2"), "{reason}");
+    }
+
+    #[test]
+    fn keychain_failures_stay_distinguishable() {
+        let missing = SecretError::KeychainNotFound {
+            service: "mur".into(),
+            account: "brave".into(),
+        };
+        let refused = SecretError::KeychainBackend("user canceled".into());
+        assert!(missing.log_reason().contains("not found"));
+        assert!(refused.log_reason().contains("user canceled"));
+    }
+}
