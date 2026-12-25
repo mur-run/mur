@@ -455,3 +455,22 @@ fn a_failing_cmd_ref_logs_the_reason_without_the_command() {
     assert!(log.contains("could not start"), "{log}");
     assert!(!log.contains("hunter2"), "{log}");
 }
+
+/// A handed key is used only for the ref it was read from; a ref changed since
+/// the agent started must not pick up the old key.
+#[test]
+fn a_handed_key_wins_only_for_its_own_ref() {
+    let handed = HandedKeys::from([("keychain:mur/brave".to_string(), "handed".to_string())]);
+    let brave = "keychain:mur/brave".parse().unwrap();
+    let other = "keychain:mur/other".parse().unwrap();
+    let direct = || Some("direct".to_string());
+    assert_eq!(
+        handed_or(Some(&handed), &brave, || panic!("must not resolve")).as_deref(),
+        Some("handed")
+    );
+    assert_eq!(
+        handed_or(Some(&handed), &other, direct).as_deref(),
+        Some("direct")
+    );
+    assert_eq!(handed_or(None, &brave, direct).as_deref(), Some("direct"));
+}

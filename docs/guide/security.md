@@ -396,9 +396,10 @@
   on macOS. The command types `--input FILE|-` into the terminal, prints what
   the program shows, and exits with the program's status (124 if it outlived
   `--timeout`, 60s by default; 128+N if signal N ended it). For a program the
-  agent has to work with step by step, `mur pty start <name> -- <program>` keeps
-  the terminal open between commands, and `send`, `capture`, `wait`, `list` and
-  `stop` drive it. Such a session runs inside the agent's sandbox and ends when
+  agent has to work with step by step, `mur pty start <name> -- <program>` will
+  keep the terminal open between commands, and `send`, `capture`, `wait`, `list`
+  and `stop` will drive it. Release builds refuse `start` for now, because
+  `send` does not ask for your approval yet. Such a session runs inside the agent's sandbox and ends when
   the agent stops, however it stops. Only the agent that started it can use it:
   each session is guarded by a token file in the agent's scratch directory
   (`~/.mur/tmp/<agent>/mur-pty/`), which the sandbox keeps every other agent from

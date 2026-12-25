@@ -560,4 +560,6 @@ impl LlmClient for AnthropicClient {
 }
 
 #[cfg(test)]
+mod refusal_tests;
+#[cfg(test)]
 mod tests;
