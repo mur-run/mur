@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use futures::future::BoxFuture;
 use mur_common::hitl::reviewer::prompt::{PromptInput, user_prompt};
-use mur_common::hitl::reviewer::{ReviewerMode, SkipReason};
+use mur_common::hitl::reviewer::{ReviewerMode, SkipReason, honoured_allow};
 use mur_common::hitl::tool_tier::classify_with_trigger;
 use serde_json::{Value, json};
 
@@ -87,6 +87,27 @@ pub(crate) struct ShadowState {
     /// A gate can be shown more than once (queued, then promoted); it is
     /// reviewed once.
     done: HashSet<String>,
+    /// What background reviews found, for the breaker. Read on the UI loop by
+    /// [`super::on::settle_shadow`]; shadow never sends the UI a message.
+    pub facts: Arc<std::sync::Mutex<ShadowFacts>>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct ShadowFacts {
+    /// Gates the reviewer would have released.
+    pub would_allow: HashSet<String>,
+    /// Gates it said did not match the request.
+    pub mismatch: HashSet<String>,
+    /// Gates the human denied, kept until the verdict arrives.
+    pub denied: HashSet<String>,
+    /// Model failures in a row.
+    pub failures: u32,
+}
+
+impl ShadowState {
+    pub(crate) fn facts(&self) -> std::sync::MutexGuard<'_, ShadowFacts> {
+        self.facts.lock().unwrap_or_else(|e| e.into_inner())
+    }
 }
 
 /// True when the input carries something the redactors would hide: the
@@ -141,13 +162,51 @@ pub(crate) fn shadow_plan(app: &App, task_id: &str, req: &HitlRequest) -> Shadow
     }
 }
 
+/// The checks both modes make on an eligible call; the trusted messages when
+/// all pass.
+pub(super) fn trusted_review(app: &App, task_id: &str, req: &HitlRequest) -> Option<Vec<String>> {
+    let ok = req.reviewer_eligible
+        && req.turn_cwd.is_some()
+        && req.track_root.is_some()
+        && !input_needs_redaction(&req.tool_input);
+    ok.then(|| app.reviewer.trusted_messages(task_id)).flatten()
+}
+
+/// The production prompt for `req`; `None` without the runtime's directories.
+pub(super) fn prompt_of(msgs: &[String], req: &HitlRequest) -> Option<String> {
+    let (static_tier, trigger) = classify_with_trigger(&req.tool_name, Some(&req.tool_input));
+    Some(user_prompt(&PromptInput {
+        user_messages: msgs,
+        tool: &req.tool_name,
+        input: &req.tool_input,
+        static_tier,
+        trigger: trigger.as_deref(),
+        cwd: req.turn_cwd.as_deref()?,
+        track_root: req.track_root.as_deref()?,
+    }))
+}
+
+/// The test's model, or the registry's.
+pub(super) fn with_seam(
+    seam: Option<Arc<dyn ReviewerModel>>,
+    real: impl FnOnce() -> anyhow::Result<Arc<dyn ReviewerModel>>,
+) -> anyhow::Result<Arc<dyn ReviewerModel>> {
+    seam.map_or_else(real, Ok)
+}
+
 /// Act on [`shadow_plan`]. Fire-and-forget either way: nothing here can
 /// reach the human's prompt.
 pub(crate) fn run_shadow(app: &mut App, task_id: &str, req: &HitlRequest, plan: ShadowPlan) {
     match plan {
         ShadowPlan::Nothing => {}
         ShadowPlan::Skip(reason) => spawn_skip(app, &req.hitl_id, reason),
-        ShadowPlan::Review(msgs) => spawn_shadow(app, task_id, req, msgs),
+        ShadowPlan::Review(msgs) => {
+            let model = app.reviewer.config.as_ref().and_then(|c| c.model.clone());
+            if model.is_some_and(|m| super::on::tripped(app, &m)) {
+                return spawn_skip(app, &req.hitl_id, Some(SkipReason::BreakerTripped));
+            }
+            spawn_shadow(app, task_id, req, msgs)
+        }
     }
 }
 
@@ -186,49 +245,49 @@ fn spawn_skip(app: &mut App, hitl_id: &str, reason: Option<SkipReason>) {
 /// Review `req` in the background and record the verdict, or a skip when the
 /// model gives none. Call only after [`shadow_plan`] returned `Review`.
 fn spawn_shadow(app: &mut App, task_id: &str, req: &HitlRequest, msgs: Vec<String>) {
-    let (Some(cfg), Some(cwd), Some(track_root)) = (
-        app.reviewer.config.clone(),
-        req.turn_cwd.clone(),
-        req.track_root.clone(),
-    ) else {
+    let Some(cfg) = app.reviewer.config.clone() else {
         return;
     };
     let Some(model_id) = cfg.model.clone() else {
         return;
     };
     app.reviewer.shadow.done.insert(req.hitl_id.clone());
-    let (static_tier, trigger) = classify_with_trigger(&req.tool_name, Some(&req.tool_input));
-    let user = user_prompt(&PromptInput {
-        user_messages: &msgs,
-        tool: &req.tool_name,
-        input: &req.tool_input,
-        static_tier,
-        trigger: trigger.as_deref(),
-        cwd: &cwd,
-        track_root: &track_root,
-    });
+    let Some(user) = prompt_of(&msgs, req) else {
+        return;
+    };
     let model = app.reviewer.shadow.seams.model.clone();
     let sink = sink(app);
     let home = app.home.clone();
     let hitl_id = req.hitl_id.clone();
     let timeout = cfg.timeout();
+    let facts = app.reviewer.shadow.facts.clone();
     tracing::debug!(%task_id, %hitl_id, "shadow-reviewing gate");
     tokio::spawn(async move {
         let skip = |why| skip_params(&home, &hitl_id, Some(why));
-        let model = match model
-            .map(Ok)
-            .unwrap_or_else(|| model_from_registry(&model_id))
-        {
+        let model = match with_seam(model, || model_from_registry(&model_id)) {
             Ok(m) => m,
             Err(e) => {
                 tracing::debug!(error = %e, "reviewer model unavailable; no shadow verdict");
+                facts.lock().unwrap_or_else(|e| e.into_inner()).failures += 1;
                 return send_skip(sink.as_ref(), skip(SkipReason::ModelUnavailable)).await;
             }
         };
         let (reply, v) = match review(model.as_ref(), &model_id, timeout, user).await {
             Ok(r) => r,
-            Err(f) => return send_skip(sink.as_ref(), skip(f.skip_reason())).await,
+            Err(f) => {
+                facts.lock().unwrap_or_else(|e| e.into_inner()).failures += 1;
+                return send_skip(sink.as_ref(), skip(f.skip_reason())).await;
+            }
         };
+        {
+            let mut f = facts.lock().unwrap_or_else(|e| e.into_inner());
+            f.failures = 0;
+            if honoured_allow(&reply) {
+                f.would_allow.insert(hitl_id.clone());
+            } else if !reply.matches_user_request {
+                f.mismatch.insert(hitl_id.clone());
+            }
+        }
         let mut params = json!({
             "hitl_id": hitl_id,
             "model_id": v.model_id,

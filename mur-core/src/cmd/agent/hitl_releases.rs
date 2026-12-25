@@ -27,8 +27,8 @@ use super::hitl_memory::human;
 use super::resolve_mur_home;
 use crate::a2a_dial::canonicalize_agent_name;
 
-/// Printed for a plain `releases` while the reviewer cannot release anything.
-const NO_RELEASES: &str = "no reviewer releases (reviewer is shadow-only in this version)\n";
+/// Printed for a plain `releases` with nothing to list.
+const NO_RELEASES: &str = "no reviewer releases yet\n";
 const NO_SHADOW_ROWS: &str = "no shadow verdicts yet — the shadow reviewer has not seen an \
                               eligible call\n";
 /// Shown where the human never answered at the prompt (the turn ended, or
@@ -66,6 +66,13 @@ pub struct ReviewerRelease {
     pub action_hash: String,
     pub at: Option<DateTime<Utc>>,
     pub label: Option<String>,
+    /// The reviewer's reason; `None` on a row that carries no verdict.
+    pub reason: Option<String>,
+    pub turn: Option<String>,
+    /// The command that undoes it, by whether its turn has ended.
+    pub undo: Option<String>,
+    /// Files `mur agent turn undo` would leave alone, with why.
+    pub not_restorable: Vec<String>,
 }
 
 pub(super) fn signed<'a>(
@@ -168,10 +175,36 @@ pub fn reviewer_releases(
             action_hash: r.action_hash,
             at: r.issued_at,
             label: r.label,
+            turn: r.reviewer_verdict.as_ref().and_then(|v| v.turn.clone()),
+            reason: r.reviewer_verdict.map(|v| v.reason),
+            undo: None,
+            not_restorable: Vec::new(),
         })
         .collect();
     rows.sort_by_key(|r| std::cmp::Reverse(r.at));
     rows
+}
+
+/// Say which undo applies to each row: the turn's, once its manifest exists
+/// (it was promoted), else the release's own checkpoint.
+fn name_undo(rows: &mut [ReviewerRelease], agent: &str, agent_home: &Path) {
+    let store = mur_track::UndoStore::new(agent_home);
+    for r in rows {
+        let ended = r.turn.as_deref().and_then(|t| store.load(t).ok().flatten());
+        r.undo = Some(match (&ended, &r.turn) {
+            (Some(_), Some(t)) => format!("mur agent turn undo {agent} {t}"),
+            _ => format!("mur agent hitl {agent} undo {}", r.hitl_id),
+        });
+        r.not_restorable = ended
+            .iter()
+            .flat_map(|m| &m.entries)
+            .filter(|e| e.kind == mur_track::undo::EntryKind::Skipped)
+            .map(|e| {
+                let why = e.reason.as_deref().unwrap_or("not saved");
+                format!("{}: {why}", e.path.display())
+            })
+            .collect();
+    }
 }
 
 /// The agent's verified decision log: its id, events and signing key.
@@ -337,7 +370,8 @@ pub(super) fn report_view(
             }
         }
         View::Releases => {
-            let rows = reviewer_releases(id, events, key);
+            let mut rows = reviewer_releases(id, events, key);
+            name_undo(&mut rows, agent, &mur_home.join("agents").join(agent));
             if json {
                 serde_json::to_string_pretty(&rows)? + "\n"
             } else if rows.is_empty() {
@@ -433,6 +467,15 @@ fn render_releases(rows: &[ReviewerRelease], now: DateTime<Utc>) -> String {
             "{when:<8}  {}\n",
             printable(r.label.as_deref().unwrap_or(&r.hitl_id))
         );
+        if let Some(why) = &r.reason {
+            out += &format!("{:<8}  why:  {}\n", "", printable(why));
+        }
+        if let Some(undo) = &r.undo {
+            out += &format!("{:<8}  undo: {}\n", "", printable(undo));
+        }
+        for f in &r.not_restorable {
+            out += &format!("{:<8}  undo leaves alone: {}\n", "", printable(f));
+        }
     }
     out
 }

@@ -9,6 +9,7 @@
 //! `Generated` one, has no trusted messages and is reviewed by nobody.
 
 mod client;
+pub(crate) mod on;
 mod shadow;
 
 pub(crate) use client::{ReviewerModel, model_from_registry};
@@ -32,6 +33,26 @@ pub enum TurnOrigin {
     /// ssh and browser hand-backs, `/browser` instructions, a lost-turn
     /// resend. Any new turn-opening path starts here.
     Generated,
+}
+
+/// Per-TUI-session state of `mode: on`.
+#[derive(Debug, Default)]
+pub(crate) struct OnState {
+    /// Gates already reviewed; a gate is reviewed once.
+    done: HashSet<String>,
+    /// Reviews in flight, for the status line.
+    pub(crate) pending: usize,
+    /// Model failures in a row. Losing it on exit only delays a trip.
+    failures: u32,
+    /// Gates the reviewer said did not match the request.
+    mismatches: HashSet<String>,
+    tripped: bool,
+}
+
+impl OnState {
+    pub(crate) fn note_mismatch(&mut self, hitl_id: &str) {
+        self.mismatches.insert(hitl_id.to_string());
+    }
 }
 
 /// Per-TUI-session reviewer state. `Default` is the safe value: not enabled,
@@ -66,6 +87,7 @@ pub struct ReviewerSession {
     generated_sends: HashSet<String>,
     /// The shadow runner's seams and the gates it already reviewed.
     pub(crate) shadow: shadow::ShadowState,
+    pub(crate) on: OnState,
 }
 
 impl ReviewerSession {
@@ -219,3 +241,6 @@ mod tests;
 
 #[cfg(test)]
 mod shadow_tests;
+
+#[cfg(test)]
+mod on_tests;

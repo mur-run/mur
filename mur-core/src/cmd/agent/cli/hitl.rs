@@ -304,6 +304,9 @@ pub(super) fn decide_hitl_with_note(
         return review::hitl::decide(app, allow);
     }
     if let Some(req) = app.hitl.take() {
+        if !allow {
+            super::reviewer::on::note_human_deny(app, &req.hitl_id);
+        }
         app.hitl_resolved_at = Some(std::time::Instant::now());
         if let Some(sid) = &req.step_id {
             app.clear_card_awaiting(sid);

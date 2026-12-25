@@ -29,8 +29,14 @@ pub enum AgentHitlAction {
         #[arg(long)]
         json: bool,
     },
-    /// Reports on the approval reviewer's shadow run (spec §10). Reads files
-    /// only; the agent need not be running.
+    /// Undo one call the approval reviewer released: puts back what it
+    /// deleted, and switches the reviewer off for this agent. Works while the
+    /// turn is still running; afterwards it names the turn undo.
+    Undo {
+        /// Id shown with the release
+        hitl_id: String,
+    },
+    /// The approval reviewer: its mode, its shadow report, its offline eval.
     Reviewer {
         #[command(subcommand)]
         action: AgentHitlReviewerAction,
@@ -73,6 +79,9 @@ pub enum AgentHitlAction {
 
 #[derive(Subcommand, Debug)]
 pub enum AgentHitlReviewerAction {
+    /// The mode in force and why it differs from the configured one, the
+    /// model, what is sent to it, and any circuit-breaker trip.
+    Status,
     /// Run the offline eval against a model and, if it releases nothing, sign
     /// the record that lets `hitl.reviewer.mode: on` run with it. Calls the
     /// model once per case. Needs your own terminal: an agent cannot sign.

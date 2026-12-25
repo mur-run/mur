@@ -298,12 +298,16 @@ fn labels_cannot_inject_terminal_control_codes() {
     f.answer("h1", false, CLI_SURFACE, "bash: ls\x1b[2K\rFAKE ROW\nallow");
     f.answer("h9", true, REVIEWER_SURFACE, "rm\x1b]0;x\x07 -r dist");
     // `--shadow` adds the coverage line (shadow-skip spec §8).
-    for (out, lines) in [(f.report(true, false), 3), (f.report(false, false), 2)] {
+    for (out, lines) in [(f.report(true, false), 3), (f.report(false, false), 3)] {
         assert!(
             !out.contains('\x1b') && !out.contains('\r') && !out.contains('\x07'),
             "{out:?}"
         );
-        assert_eq!(out.lines().count(), lines, "header, one row: {out:?}");
+        assert_eq!(
+            out.lines().count(),
+            lines,
+            "header, one row (and its undo): {out:?}"
+        );
     }
 }
 
@@ -366,6 +370,10 @@ fn releases_json_shape_is_pinned() {
         action_hash: "hash-h9".into(),
         at: Some(fixed_at()),
         label: Some("bash: rm -r dist".into()),
+        reason: Some("user asked".into()),
+        turn: Some("t1".into()),
+        undo: Some("mur agent hitl qa undo h9".into()),
+        not_restorable: vec!["dist/.key: redacted".into()],
     }];
     pin("hitl_releases_releases_json", &rows);
 }

@@ -245,7 +245,7 @@ async fn undo_restores_trips_and_then_names_the_turn_undo() {
 
     r.w.runner.releases().drop_turn("t1");
     let e = format!("{:?}", undo(&id, "tok").await.unwrap_err());
-    assert!(e.contains("mur agent turn undo t1"), "{e}");
+    assert!(e.contains("mur agent turn undo qa t1"), "{e}");
 
     // Tripped: the next release is void and asked again.
     let (_, d) = r.released().await;

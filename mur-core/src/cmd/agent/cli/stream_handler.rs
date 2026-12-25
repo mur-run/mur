@@ -115,7 +115,12 @@ fn dispatch_stream(app: &mut App, msg: StreamMsg, tx: &mpsc::Sender<StreamMsg>) 
             }
             // Reviewer shadow (spec §9): only a gate a human is about to see,
             // so after every auto lane. It records evidence and decides nothing.
+            if !auto && reviewer::on::start(app, &task_id, &req, tx) {
+                app.reviewer.on.pending += 1;
+                return;
+            }
             if !auto {
+                reviewer::on::settle_shadow(app);
                 let plan = reviewer::shadow_plan(app, &task_id, &req);
                 reviewer::run_shadow(app, &task_id, &req, plan);
             }
@@ -125,6 +130,40 @@ fn dispatch_stream(app: &mut App, msg: StreamMsg, tx: &mpsc::Sender<StreamMsg>) 
             app.hitl_selected = 0;
             if auto {
                 decide_hitl_with_note(app, tx, true, true);
+            }
+        }
+        StreamMsg::Reviewed {
+            task_id,
+            req,
+            outcome,
+        } => {
+            use reviewer::on::ReviewOutcome;
+            app.reviewer.on.pending = app.reviewer.on.pending.saturating_sub(1);
+            reviewer::on::note_result(app, outcome == ReviewOutcome::Failed);
+            match outcome {
+                ReviewOutcome::Released => {
+                    if let Some(sid) = &req.step_id {
+                        app.clear_card_awaiting(sid);
+                    }
+                    let label =
+                        mur_common::hitl::label::decision_label(&req.tool_name, &req.tool_input);
+                    app.push_system(format!(
+                        "reviewer allowed `{label}` — undo: mur agent hitl {} undo {}",
+                        app.agent, req.hitl_id
+                    ));
+                }
+                ReviewOutcome::Human { why, mismatch } => {
+                    if mismatch {
+                        app.reviewer.on.note_mismatch(&req.hitl_id);
+                    }
+                    if let Some(why) = why {
+                        app.push_system(format!("reviewer asks you: {}", scrub::scrub_str(&why)));
+                    }
+                    handle_stream(app, StreamMsg::Hitl { task_id, req: *req }, tx);
+                }
+                ReviewOutcome::Failed => {
+                    handle_stream(app, StreamMsg::Hitl { task_id, req: *req }, tx);
+                }
             }
         }
         StreamMsg::Done { task, .. } => {

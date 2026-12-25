@@ -22,6 +22,10 @@ impl ChannelDecisionStore {
         self.record_keyed(resp, format!("{REVIEW_KEY_PREFIX}{}", resp.hitl_id))
     }
 
+    pub fn agent(&self) -> &str {
+        &self.agent
+    }
+
     /// The verdict of the release `hitl_id`, from its signed row.
     pub fn release(&self, hitl_id: &str) -> Result<Option<ReviewerVerdict>> {
         let svc = ChannelService::open(&self.mur_home)?;

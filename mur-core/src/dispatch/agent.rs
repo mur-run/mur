@@ -600,7 +600,13 @@ pub(super) async fn run_agent(action: AgentAction) -> Result<()> {
                 skipped,
                 json,
             } => cmd::agent::cmd_hitl_releases(&agent, shadow, skipped, json)?,
+            crate::cli::AgentHitlAction::Undo { hitl_id } => {
+                cmd::agent::cmd_hitl_undo(&agent, &hitl_id)?
+            }
             crate::cli::AgentHitlAction::Reviewer { action } => match action {
+                crate::cli::AgentHitlReviewerAction::Status => {
+                    cmd::agent::cmd_reviewer_status(&agent)?
+                }
                 crate::cli::AgentHitlReviewerAction::Eval { model_id } => {
                     cmd::agent::cmd_hitl_eval(&model_id).await?
                 }

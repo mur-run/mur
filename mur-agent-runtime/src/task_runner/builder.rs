@@ -381,31 +381,6 @@ impl TaskRunner {
         self
     }
 
-    /// What `hitl/shadow_verdict` reads (spec §9). Shared with the gate.
-    pub fn reviewer_registry(&self) -> Arc<crate::hitl::reviewer_registry::ReviewerRegistry> {
-        self.reviewer_registry.clone()
-    }
-
-    /// The reviewer releases of the open turns (`hitl/undo`).
-    pub fn releases(&self) -> Arc<crate::hitl::release_map::ReleaseMap> {
-        self.releases.clone()
-    }
-
-    /// Where reviewer releases are signed; set once by the supervisor. Unset,
-    /// every release goes to the human.
-    pub fn set_release_store(&self, store: Arc<crate::hitl::store::ChannelDecisionStore>) {
-        let _ = self.release_store.set(store);
-    }
-
-    /// Swap in a registry the caller also holds (tests).
-    pub fn with_reviewer_registry(
-        mut self,
-        r: Arc<crate::hitl::reviewer_registry::ReviewerRegistry>,
-    ) -> Self {
-        self.reviewer_registry = r;
-        self
-    }
-
     /// Persist multi-turn memory under `dir` so conversations survive a restart
     /// (issue #1199), and size stored history against `context_window` rather
     /// than a turn count (issue #1200). `None` window keeps the default budget.

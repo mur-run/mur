@@ -34,6 +34,7 @@ mod helpers;
 mod live_task_ids;
 mod mcp_reload;
 pub(crate) mod origin_channel;
+mod reviewer_wiring;
 mod run;
 mod step;
 mod system_prompt;

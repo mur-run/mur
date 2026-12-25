@@ -41,6 +41,12 @@ pub enum StreamMsg {
     },
     /// The agent paused to ask the user to approve a tool call.
     Hitl { task_id: String, req: HitlRequest },
+    /// The reviewer is done with a gate it was shown before the human.
+    Reviewed {
+        task_id: String,
+        req: Box<HitlRequest>,
+        outcome: super::reviewer::on::ReviewOutcome,
+    },
     /// The task finished; carries the final A2A Task value.
     Done { task_id: String, task: Box<Value> },
     /// The dial failed (or the agent errored). Carries a display string.
@@ -174,6 +180,7 @@ impl StreamMsg {
         match self {
             StreamMsg::Delta { task_id, .. }
             | StreamMsg::Hitl { task_id, .. }
+            | StreamMsg::Reviewed { task_id, .. }
             | StreamMsg::Done { task_id, .. }
             | StreamMsg::Err { task_id, .. }
             | StreamMsg::TurnLost { task_id, .. }

@@ -26,6 +26,8 @@ pub enum SkipReason {
     ModelTimeout,
     ModelError,
     OffSchema,
+    /// The circuit breaker is tripped, so the model was not called (§8).
+    BreakerTripped,
 }
 
 impl SkipReason {
@@ -40,6 +42,7 @@ impl SkipReason {
             Self::ModelTimeout => "model_timeout",
             Self::ModelError => "model_error",
             Self::OffSchema => "off_schema",
+            Self::BreakerTripped => "breaker_tripped",
         }
     }
 }
@@ -192,6 +195,7 @@ mod tests {
         for r in [
             SkipReason::UntrustedOrigin,
             SkipReason::OffSchema,
+            SkipReason::BreakerTripped,
             SkipReason::NoCwd,
             SkipReason::NoTrackRoot,
         ] {

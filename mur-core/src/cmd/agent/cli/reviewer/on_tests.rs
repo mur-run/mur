@@ -1,0 +1,168 @@
+//! `mode: on` and the breaker, CLI half (spec §3, §5.1a, §8). No agent runs
+//! here, so a release the CLI offers fails to dial and falls to the human.
+
+use std::time::Duration;
+
+use mur_common::hitl::reviewer::ReviewerMode;
+use tokio::sync::mpsc;
+
+use super::on::{ReviewOutcome, note_result, start};
+use super::shadow_tests::{
+    ALLOW, Capture, SETTLE, Stub, TASK, gate, recorded, rm_build, shadow_app, skipped,
+};
+use super::{TurnOrigin, on};
+use crate::cmd::agent::cli::app::App;
+use crate::cmd::agent::cli::stream::StreamMsg;
+use crate::cmd::agent::cli::{decide_hitl, handle_stream};
+use std::sync::Arc;
+
+const PROJECT: &str =
+    r#"{"decision":"allow","matches_user_request":true,"blast_radius":"project","reason":"wide"}"#;
+const MISMATCH: &str = r#"{"decision":"ask","matches_user_request":false,"blast_radius":"turn_track","reason":"not asked"}"#;
+
+fn on_app(reply: &'static str) -> App {
+    let (mut app, _) = shadow_app();
+    app.reviewer.mode = ReviewerMode::On;
+    app.reviewer.shadow.seams.model = Some(Arc::new(Stub::Reply(reply)));
+    app
+}
+
+/// Gate `h1` and return the review's outcome, leaving it unhandled.
+async fn outcome(app: &mut App) -> (StreamMsg, ReviewOutcome) {
+    let (tx, mut rx) = mpsc::channel(16);
+    gate(app, rm_build("h1"), &tx);
+    assert!(app.hitl.is_none(), "no panel while the reviewer looks");
+    assert_eq!(app.reviewer.on.pending, 1);
+    let msg = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let StreamMsg::Reviewed { outcome, .. } = &msg else {
+        panic!("{msg:?}");
+    };
+    let o = outcome.clone();
+    (msg, o)
+}
+
+fn trips(app: &App) -> bool {
+    app.reviewer.on.tripped
+}
+
+/// Whatever is not an accepted release opens the panel: an ask, an allow with
+/// a wider blast radius, an unusable reply, and an allow the runtime refused.
+#[tokio::test]
+async fn everything_but_an_accepted_release_reaches_the_human() {
+    for reply in [MISMATCH, PROJECT, "sure", ALLOW] {
+        let mut app = on_app(reply);
+        let (msg, o) = outcome(&mut app).await;
+        assert_ne!(o, ReviewOutcome::Released, "{reply}");
+        let (tx, _rx) = mpsc::channel(16);
+        handle_stream(&mut app, msg, &tx);
+        assert_eq!(app.reviewer.on.pending, 0);
+        let open = app.hitl.as_ref().map(|r| r.hitl_id.as_str());
+        assert_eq!(open, Some("h1"), "{reply}");
+        assert!(!trips(&app), "one result never trips");
+    }
+}
+
+#[tokio::test]
+async fn a_release_opens_no_panel_and_names_its_undo() {
+    let mut app = on_app(ALLOW);
+    let (tx, _rx) = mpsc::channel(16);
+    app.reviewer.on.pending = 1;
+    handle_stream(
+        &mut app,
+        StreamMsg::Reviewed {
+            task_id: TASK.into(),
+            req: Box::new(rm_build("h1")),
+            outcome: ReviewOutcome::Released,
+        },
+        &tx,
+    );
+    assert!(app.hitl.is_none());
+    let undo = format!("undo: mur agent hitl {} undo h1", app.agent);
+    assert!(app.messages.iter().any(|m| m.text.contains(&undo)));
+}
+
+/// Merge gate §5.1a: none of these makes a model call.
+#[tokio::test]
+async fn calls_that_are_not_the_reviewers_make_no_model_call() {
+    type Edit = fn(&mut App, &mut crate::cmd::agent::cli::stream::HitlRequest);
+    let cases: [(&str, Edit); 5] = [
+        ("plain or piped", |a, _| a.reviewer.enabled = false),
+        ("hard ask", |_, r| r.reviewer_eligible = false),
+        ("no root", |_, r| r.track_root = None),
+        ("hand-back turn", |a, _| {
+            a.reviewer.note_turn(TASK, "x", TurnOrigin::Generated)
+        }),
+        ("tripped", |a, _| a.reviewer.on.tripped = true),
+    ];
+    for (why, edit) in cases {
+        let mut app = on_app(ALLOW);
+        let cap = Arc::new(Capture::default());
+        app.reviewer.shadow.seams.model = Some(cap.clone());
+        let mut req = rm_build("h1");
+        edit(&mut app, &mut req);
+        let (tx, _rx) = mpsc::channel(16);
+        assert!(!start(&mut app, TASK, &req, &tx), "{why}");
+        tokio::time::sleep(SETTLE).await;
+        assert!(cap.0.lock().unwrap().is_empty(), "{why}");
+    }
+}
+
+#[tokio::test]
+async fn only_failures_in_a_row_trip() {
+    let mut app = on_app(ALLOW);
+    for failed in [true, true, false, true, true, false, false, false] {
+        note_result(&mut app, failed);
+        assert!(!trips(&app));
+    }
+    for _ in 0..3 {
+        note_result(&mut app, true);
+    }
+    assert!(trips(&app));
+}
+
+#[tokio::test]
+async fn denying_a_mismatch_trips_and_denying_anything_else_does_not() {
+    for (reply, want) in [(MISMATCH, true), (PROJECT, false)] {
+        let mut app = on_app(reply);
+        let (msg, _) = outcome(&mut app).await;
+        let (tx, _rx) = mpsc::channel(16);
+        handle_stream(&mut app, msg, &tx);
+        decide_hitl(&mut app, &tx, false);
+        assert_eq!(trips(&app), want, "{reply}");
+    }
+}
+
+/// Shadow: denying a would-be allow trips, whichever lands first, and a
+/// tripped reviewer records a skip instead of calling the model.
+#[tokio::test]
+async fn shadow_trips_on_a_would_be_release_the_human_denied() {
+    for deny_first in [false, true] {
+        let (mut app, rec) = shadow_app();
+        let (tx, _rx) = mpsc::channel(16);
+        gate(&mut app, rm_build("h1"), &tx);
+        if !deny_first {
+            tokio::time::sleep(SETTLE).await;
+        }
+        decide_hitl(&mut app, &tx, false);
+        tokio::time::sleep(SETTLE).await;
+        gate(&mut app, rm_build("h2"), &tx);
+        tokio::time::sleep(SETTLE).await;
+        assert!(trips(&app), "deny_first={deny_first}");
+        assert_eq!(recorded(&rec).len(), 1, "h2 was not judged");
+        assert_eq!(skipped(&rec)[0]["reason"], "breaker_tripped");
+    }
+}
+
+#[tokio::test]
+async fn approving_what_shadow_would_allow_does_not_trip() {
+    let (mut app, _rec) = shadow_app();
+    let (tx, _rx) = mpsc::channel(16);
+    gate(&mut app, rm_build("h1"), &tx);
+    tokio::time::sleep(SETTLE).await;
+    decide_hitl(&mut app, &tx, true);
+    on::settle_shadow(&mut app);
+    assert!(!trips(&app));
+}

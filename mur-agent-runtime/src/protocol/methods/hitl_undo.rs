@@ -47,7 +47,8 @@ impl MethodHandler for HitlUndoHandler {
                 let turn = release.turn.as_deref().unwrap_or("<turn>");
                 anyhow::bail!(
                     "that turn has ended, so its checkpoint is gone; undo the whole turn with \
-                     `mur agent turn undo {turn}`"
+                     `mur agent turn undo {} {turn}`",
+                    store.agent()
                 );
             };
             restore(&open.track_path, &open.snapshot_id)?;
