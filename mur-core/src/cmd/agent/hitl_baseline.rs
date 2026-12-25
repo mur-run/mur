@@ -1,4 +1,4 @@
-//! `mur agent hitl <agent> reviewer baseline [--disposable a,b] [--json]` —
+//! `mur agent hitl <agent> shadow-report baseline [--disposable a,b] [--json]` —
 //! the two PR-1 outputs (spec §10.3 and §6): how a path-only rule compares
 //! with the shadow model over the same eligible calls, and how big those
 //! calls were. Reads files only, like `releases --shadow`.
