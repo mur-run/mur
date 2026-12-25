@@ -360,6 +360,7 @@ pub(super) fn run_plain(
                     writeln!(out2.borrow_mut())?;
                     out2.borrow_mut().flush()?;
                 }
+                let cause = mur_common::channel::failure_with_advice(&cause);
                 eprintln!("error: {}", super::scrub::scrub_str(&cause));
                 unanswered += 1;
             }

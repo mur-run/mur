@@ -432,9 +432,12 @@ impl App {
         }
     }
 
+    /// End the turn in front as failed and say why. A model refusal is shown
+    /// with its remedy: it is the one failure sending again cannot get past.
     pub fn fail_turn(&mut self, err: &str) {
         self.end_failed_turn(err);
-        self.push_system(format!("error: {err}"));
+        let shown = mur_common::channel::failure_with_advice(err);
+        self.push_system(format!("error: {shown}"));
     }
 
     /// [`Self::fail_turn`] for a refused channel-conversation turn (at-mention
@@ -466,6 +469,9 @@ impl App {
     /// had no record of the request it had been working on.
     pub fn thread_ended_turn(&mut self, cause: &str, task_id: &str) {
         self.context_task_id = Some(task_id.to_string());
+        // The marker is what a reload shows for this turn, so it carries a
+        // refusal's remedy as the live error line does.
+        let cause = mur_common::channel::failure_with_advice(cause);
         self.persist_turn("agent", &format!("turn ended: {cause}"), Some(task_id), &[]);
     }
 

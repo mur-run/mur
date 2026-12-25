@@ -248,6 +248,7 @@ mod originator_demotion;
 mod persisted_masking;
 mod pre_tool_use_gate;
 mod pty_gate;
+mod refusal;
 mod reviewer_wire;
 mod session_override;
 mod startup_waiver;

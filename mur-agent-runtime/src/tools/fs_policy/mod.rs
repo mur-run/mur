@@ -154,7 +154,8 @@ impl SessionCwd {
 
     /// `dir` re-rooted from the turn's project onto its track, when the
     /// turn is in one and `dir` is under the project (and not already
-    /// under the track — the track lives inside the project).
+    /// under the track — the track lives inside the project). A sibling
+    /// checkout is left alone: see [`in_sibling_checkout`].
     fn rerooted_onto_track(&self, id: &str, dir: PathBuf) -> PathBuf {
         let Some((project, track)) = self.read().tracks.get(id).cloned() else {
             return dir;
@@ -163,6 +164,7 @@ impl SessionCwd {
             return dir;
         }
         match dir.strip_prefix(&project) {
+            Ok(_) if in_sibling_checkout(&project, &track, &dir) => dir,
             Ok(rest) => track.join(rest),
             Err(_) => dir,
         }
@@ -191,6 +193,29 @@ impl SessionCwd {
 
     fn write(&self) -> std::sync::RwLockWriteGuard<'_, TurnCwds> {
         self.turns.write().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// Whether `dir` is inside another checkout nested in `project` that `track`
+/// has no copy of, such as `<project>/.worktrees/fix-1`. Its files are not the
+/// project's, so they can never be in the track's diff, and re-rooting it names
+/// a directory that does not exist: every spawn there failed with ENOENT.
+///
+/// Judged on the canonical path, so `..` or a symlink that leads back into the
+/// project is still redirected. A nested checkout the track does hold (a
+/// submodule's directory) is redirected too, as is a `dir` that cannot be
+/// resolved. The track itself is not a sibling.
+pub(crate) fn in_sibling_checkout(project: &Path, track: &Path, dir: &Path) -> bool {
+    let canon = |p: &Path| std::fs::canonicalize(p);
+    let (Ok(project), Ok(own), Ok(dir)) = (canon(project), canon(track), canon(dir)) else {
+        return false;
+    };
+    let Some(checkout) = mur_common::repo_walk::git_root_of(&dir) else {
+        return false;
+    };
+    match checkout.strip_prefix(&project) {
+        Ok(rel) => checkout != own && !rel.as_os_str().is_empty() && !track.join(rel).exists(),
+        Err(_) => false,
     }
 }
 
@@ -757,3 +782,5 @@ mod shared_area_tests;
 mod skills_root_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod track_sibling_tests;

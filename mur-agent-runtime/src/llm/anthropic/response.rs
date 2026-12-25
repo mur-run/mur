@@ -3,6 +3,9 @@
 
 use crate::llm::{LlmError, LlmResponse, StopReason, StreamDelta, ToolCallResult};
 
+/// The wire `stop_reason` of a reply the model declined to give.
+const STOP_REASON_REFUSAL: &str = "refusal";
+
 /// The `usage` object of a response. Every field is optional on the wire:
 /// a non-streaming body carries them all, `message_start` carries the
 /// prompt side, `message_delta` carries `output_tokens` and on newer API
@@ -73,8 +76,8 @@ pub(super) struct StreamAccum {
 /// What the stream looked like, kept only to explain an empty result.
 #[derive(Default)]
 pub(super) struct StreamDiag {
-    /// `stop_reason` exactly as sent; `refusal` and friends collapse to
-    /// `EndTurn` in `StreamAccum::stop_reason`.
+    /// `stop_reason` exactly as sent; values without a `StopReason` of their
+    /// own collapse to `EndTurn` in `StreamAccum::stop_reason`.
     pub(super) raw_stop_reason: Option<String>,
     /// The terminal `message_stop` event arrived.
     pub(super) message_stop: bool,
@@ -220,7 +223,8 @@ pub(super) fn apply_sse_event(acc: &mut StreamAccum, v: &serde_json::Value) -> O
 }
 
 /// `empty streamed response (…)` with the evidence of why. The prefix is
-/// load-bearing: task_runner matches on it to decide retries.
+/// load-bearing: task_runner matches on it to decide retries. A refusal is
+/// reported as `SafetyPolicyRejected` instead, so it is never retried.
 pub(super) fn empty_stream_error(acc: &StreamAccum) -> String {
     let d = &acc.diag;
     let mut msg = format!(
@@ -247,6 +251,13 @@ pub(super) fn empty_stream_error(acc: &StreamAccum) -> String {
     msg
 }
 
+/// The error for a reply that is a refusal and nothing else.
+fn refusal_error() -> LlmError {
+    LlmError::SafetyPolicyRejected(format!(
+        "the model declined to answer (stop_reason={STOP_REASON_REFUSAL})"
+    ))
+}
+
 /// Turn a fully-drained `StreamAccum` into the final result. A tool-only
 /// response legitimately has empty text — only error when BOTH answer text
 /// and tool calls are empty. A response that hit the max_tokens ceiling while
@@ -268,6 +279,17 @@ pub(super) fn finish_stream(
 ) -> Result<LlmResponse, LlmError> {
     if acc.text.is_empty() && acc.tool_calls.is_empty() && acc.stop_reason != StopReason::MaxTokens
     {
+        // The model answered, and the answer was no. Not a blip: the same
+        // request gets the same refusal, so it must not look retryable.
+        if acc.diag.raw_stop_reason.as_deref() == Some(STOP_REASON_REFUSAL) {
+            tracing::warn!(
+                model = %model,
+                output_tokens = acc.usage.output_tokens,
+                blocks = acc.diag.blocks,
+                "anthropic model refused to answer"
+            );
+            return Err(refusal_error());
+        }
         // An interruption with nothing assembled is a timeout, not a malformed
         // response: `classify` makes `Timeout` RetryThenAdvance and
         // `InvalidResponse` Stop, and nothing reached the sink to duplicate.
@@ -333,6 +355,13 @@ pub(super) fn parse_response_body(
             input: b["input"].clone(),
         })
         .collect();
+
+    if text.is_empty()
+        && tool_calls.is_empty()
+        && v["stop_reason"].as_str() == Some(STOP_REASON_REFUSAL)
+    {
+        return Err(refusal_error());
+    }
 
     let stop_reason = match v["stop_reason"].as_str() {
         Some("tool_use") => StopReason::ToolUse,
