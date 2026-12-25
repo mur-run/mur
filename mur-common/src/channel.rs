@@ -316,6 +316,20 @@ pub const TURN_STOP_CANCELLED: &str = "cancelled";
 pub const TURN_ENDED_CONTINUE: &str =
     "the work above is kept; say `continue` to pick it up from here";
 
+/// How the error text of a model/provider safety refusal starts. The runtime's
+/// `LlmError::SafetyPolicyRejected` renders with it; ledgers and markers carry
+/// errors as text, so this prefix is how a reader recognises a refusal.
+pub const MODEL_REFUSED_PREFIX: &str = "safety policy rejected";
+/// What to do about a refusal. Never "continue": the same context goes back to
+/// the same model, which refuses again.
+pub const MODEL_REFUSED_REMEDY: &str = "the model declined this conversation, so continuing here will likely be declined again; \
+     start a new conversation, reword the request, or switch models";
+
+/// Is this error text a safety refusal by the model or its provider?
+pub fn is_model_refusal(error: &str) -> bool {
+    error.starts_with(MODEL_REFUSED_PREFIX)
+}
+
 /// #2712: `turn ended: <stop> — <remedy>`, the reply slot of a turn that did
 /// not complete. One builder for the runtime and murmur: a backgrounded
 /// turn's reply may be written by either under the same idempotency key, and
@@ -329,7 +343,12 @@ pub fn turn_ended_marker(stop: &str, remedy: Option<&str>) -> String {
 
 /// The remedy of a failed turn; `error` is the task error's message.
 pub fn failed_turn_remedy(error: &str) -> String {
-    format!("{error} — {TURN_ENDED_CONTINUE}")
+    let next = if is_model_refusal(error) {
+        MODEL_REFUSED_REMEDY
+    } else {
+        TURN_ENDED_CONTINUE
+    };
+    format!("{error} — {next}")
 }
 
 /// The remedy of a cancelled turn.
@@ -469,6 +488,15 @@ impl ChannelEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refused_turn_is_not_told_to_continue() {
+        let refused = failed_turn_remedy(&format!("{MODEL_REFUSED_PREFIX}: declined"));
+        assert!(refused.contains(MODEL_REFUSED_REMEDY), "{refused}");
+        assert!(!refused.contains(TURN_ENDED_CONTINUE), "{refused}");
+        // Any other failure keeps the usual advice.
+        assert!(failed_turn_remedy("timeout").contains(TURN_ENDED_CONTINUE));
+    }
 
     #[test]
     fn human_without_key_serializes_without_key_field() {

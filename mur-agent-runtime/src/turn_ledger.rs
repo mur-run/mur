@@ -217,6 +217,11 @@ impl StopKind {
                  local model, raise MUR_LLM_IDLE_TIMEOUT_SECS for that agent"
                     .to_string()
             }
+            StopKind::LlmFailedAfterOutput { error }
+                if mur_common::channel::is_model_refusal(error) =>
+            {
+                format!("{error} — {}", mur_common::channel::MODEL_REFUSED_REMEDY)
+            }
             StopKind::LlmFailedAfterOutput { error } => format!(
                 "the model call failed after the text above was shown ({error}) — ask it to continue"
             ),
