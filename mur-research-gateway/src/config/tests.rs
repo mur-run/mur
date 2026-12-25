@@ -410,3 +410,22 @@ fn render_engine_env_override_wins_even_when_obscura_installed() {
 
     let _ = std::fs::remove_dir_all(&mur_home);
 }
+
+/// A handed key is used only for the ref it was read from; a ref changed since
+/// the agent started must not pick up the old key.
+#[test]
+fn a_handed_key_wins_only_for_its_own_ref() {
+    let handed = HandedKeys::from([("keychain:mur/brave".to_string(), "handed".to_string())]);
+    let brave = "keychain:mur/brave".parse().unwrap();
+    let other = "keychain:mur/other".parse().unwrap();
+    let direct = || Some("direct".to_string());
+    assert_eq!(
+        handed_or(Some(&handed), &brave, || panic!("must not resolve")).as_deref(),
+        Some("handed")
+    );
+    assert_eq!(
+        handed_or(Some(&handed), &other, direct).as_deref(),
+        Some("direct")
+    );
+    assert_eq!(handed_or(None, &brave, direct).as_deref(), Some("direct"));
+}

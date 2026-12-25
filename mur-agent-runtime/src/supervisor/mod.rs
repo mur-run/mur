@@ -42,6 +42,7 @@ mod listener_boot;
 mod pin;
 #[cfg(unix)]
 mod private_agent;
+pub(crate) mod research_keys;
 mod seal;
 mod serve;
 #[cfg(unix)]
