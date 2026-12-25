@@ -136,6 +136,12 @@ pub enum HandlerError {
     TaskNotFound(String),
     #[error("task already completed: {0}")]
     TaskAlreadyCompleted(String),
+    /// The caller named the task id of a turn that has not finished yet: it
+    /// is running, or its last frames are still going out. Its own code so a
+    /// caller that resent a request learns the first one was received, and
+    /// can read it with `tasks/get`, instead of being handed a failed task.
+    #[error("task id in use: {0}")]
+    TaskIdInUse(String),
     /// A2A v1 `TaskNotCancelableError`: the task exists but cannot be
     /// cancelled (it has ended, or has no live generation to stop). Only
     /// produced for v1 callers; legacy `tasks/cancel` keeps `TaskNotFound`.
@@ -236,6 +242,7 @@ impl HandlerError {
             (Self::ConversationDamaged(_), _) => -32025,
             (Self::ConversationBusy(_), _) => -32026,
             (Self::ServerBusy(_), _) => -32030,
+            (Self::TaskIdInUse(_), _) => -32031,
         }
     }
 
@@ -244,6 +251,7 @@ impl HandlerError {
         match self {
             Self::TaskNotFound(_) => ("TASK_NOT_FOUND", A2A_ERROR_DOMAIN),
             Self::TaskAlreadyCompleted(_) => ("TASK_ALREADY_SETTLED", MUR_ERROR_DOMAIN),
+            Self::TaskIdInUse(_) => ("TASK_ID_IN_USE", MUR_ERROR_DOMAIN),
             Self::TaskNotCancelable(_) => ("TASK_NOT_CANCELABLE", A2A_ERROR_DOMAIN),
             Self::ParseError(_) => ("PARSE_ERROR", MUR_ERROR_DOMAIN),
             Self::InvalidRequest(_) => ("INVALID_REQUEST", MUR_ERROR_DOMAIN),
