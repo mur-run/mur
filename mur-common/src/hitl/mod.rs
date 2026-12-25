@@ -268,6 +268,9 @@ pub struct HitlResponse {
     /// input. `None` = an older writer, or a surface that has no tool call.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    /// Set only on a reviewer release (`surface: "reviewer"`, reviewer spec §7).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewer_verdict: Option<reviewer::ReviewerVerdict>,
 }
 
 /// `message/send`-style A2A methods for gate B's remembered decisions (#1806).

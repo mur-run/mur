@@ -542,6 +542,7 @@ mod tests {
     fn hitl_response_line_only_claims_a_decision_the_gate_honours() {
         let line_by = |actor: ChannelActor, surface: &str, allow: bool| {
             let resp = HitlResponse {
+                reviewer_verdict: None,
                 hitl_id: "h7".into(),
                 action_hash: "abc".into(),
                 allow,

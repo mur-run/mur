@@ -312,6 +312,7 @@ impl BatchGate<'_> {
             let answered = decision.reason.as_deref() != Some(TIMED_OUT);
             if let (Some(s), true) = (self.store, answered && self.remember && !c.one_shot) {
                 s.record(mur_common::hitl::HitlResponse {
+                    reviewer_verdict: None,
                     hitl_id: hitl_id.clone(),
                     action_hash: c.action_hash.clone(),
                     allow: decision.allow,

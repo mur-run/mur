@@ -77,6 +77,7 @@ pub(super) fn answer_signed(
         .find(|r| r.hitl_id == hitl_id)
         .expect("request exists");
     let resp = HitlResponse {
+        reviewer_verdict: None,
         hitl_id: req.hitl_id,
         action_hash: req.action_hash,
         allow,

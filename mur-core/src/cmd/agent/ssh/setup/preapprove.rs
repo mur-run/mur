@@ -147,6 +147,7 @@ pub fn record(
     let mut reset_channel = None;
     for p in &pairs {
         let resp = HitlResponse {
+            reviewer_verdict: None,
             hitl_id: format!("{PREAPPROVAL_SURFACE}-{}", uuid::Uuid::now_v7()),
             action_hash: ssh_action_hash(agent, &p.key_fp, &p.host_key_fp),
             allow: true,

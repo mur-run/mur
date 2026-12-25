@@ -38,6 +38,7 @@ impl Fixture {
     fn answer(&self, hitl_id: &str, allow: bool, surface: &str, label: &str) {
         self.store()
             .record_checked(&HitlResponse {
+                reviewer_verdict: None,
                 hitl_id: hitl_id.into(),
                 action_hash: format!("hash-{hitl_id}"),
                 allow,

@@ -150,6 +150,7 @@ async fn store_matches_on_action_hash_not_hitl_id() {
     let dir = tempfile::tempdir().unwrap();
     let s = store(dir.path());
     s.record(HitlResponse {
+        reviewer_verdict: None,
         hitl_id: "same-id".into(),
         action_hash: "hash-x".into(),
         allow: true,
