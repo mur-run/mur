@@ -440,12 +440,6 @@ fn an_unreadable_process_name_is_unknown_not_the_user() {
     );
 }
 
-/// How long a spawned process gets to show its own name to the kernel probe.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-const EXEC_NAME_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-const EXEC_NAME_POLL: std::time::Duration = std::time::Duration::from_millis(10);
-
 /// #2689 end to end, on the real kernel: a live process running under a
 /// runtime's name, with no lock anywhere naming it, is refused by a
 /// restricted list. Nothing is faked — `check` uses the production lineage
@@ -454,6 +448,10 @@ const EXEC_NAME_POLL: std::time::Duration = std::time::Duration::from_millis(10)
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn a_live_runtime_with_no_lock_is_refused_by_a_restricted_list() {
+    // How long to wait for the spawned process to take its new name.
+    const EXEC_NAME_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+    const EXEC_NAME_POLL: std::time::Duration = std::time::Duration::from_millis(10);
+
     let tmp = tempfile::TempDir::new().unwrap();
     let sleep = ["/bin/sleep", "/usr/bin/sleep"]
         .into_iter()
