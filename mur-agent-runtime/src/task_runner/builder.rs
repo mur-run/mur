@@ -67,6 +67,7 @@ impl TaskRunner {
             cumulative_input_tokens: AtomicU64::new(0),
             cumulative_output_tokens: AtomicU64::new(0),
             task_usage: Default::default(),
+            live_task_ids: Default::default(),
             task_contents: Default::default(),
             last_input_tokens: AtomicU64::new(0),
             last_turn_truncated: AtomicBool::new(false),

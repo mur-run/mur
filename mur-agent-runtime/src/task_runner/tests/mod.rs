@@ -243,6 +243,7 @@ mod headless_approval;
 mod intent_gate;
 mod limits;
 mod live_reload;
+mod live_task_ids;
 mod originator_demotion;
 mod persisted_masking;
 mod pre_tool_use_gate;

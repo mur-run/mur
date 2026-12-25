@@ -8,6 +8,8 @@ pub mod hitl_memory;
 pub mod hitl_pending;
 pub mod hitl_shadow;
 pub mod hitl_shadow_skip;
+#[cfg(test)]
+mod live_task_id_tests;
 pub mod memory_reload;
 pub mod message_send;
 pub mod model_set;
