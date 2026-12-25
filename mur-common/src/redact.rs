@@ -135,7 +135,7 @@ pub fn redact_credentials(input: &str) -> std::borrow::Cow<'_, str> {
 
     /// Key-name stems that mark a credential field. A stem matches inside a
     /// longer key (`x_api_key`, `GITHUB_TOKEN`), which over-redacts on purpose.
-    const STEMS: &str = r"(?:api[_-]?key|token|secret|password|passwd|pwd|authorization|private[_-]?key|credentials?|cookie)";
+    const STEMS: &str = r"(?:api[_-]?key|token|secret|password|passwd|pwd|sshpass|authorization|private[_-]?key|credentials?|cookie)";
 
     static PATTERNS: OnceLock<Vec<(Regex, &'static str)>> = OnceLock::new();
     let patterns = PATTERNS.get_or_init(|| {
@@ -153,19 +153,19 @@ pub fn redact_credentials(input: &str) -> std::borrow::Cow<'_, str> {
             ),
             // `--password hunter2`, `-token=abc`
             (
-                Regex::new(&format!(r"(?i)(--?[A-Za-z0-9_-]*{STEMS}[A-Za-z0-9_-]*)(\s+|=)(?:'[^']*'|\x22[^\x22]*\x22|[^\s-]\S*)"))
+                Regex::new(&format!(r"(?i)(--?[A-Za-z0-9_-]*{STEMS}[A-Za-z0-9_-]*)(\s+|=)(?:'[^']*'|\x22(?:[^\x22\\]|\\.)*\x22|\\.|[^\s-])(?:'[^']*'|\x22(?:[^\x22\\]|\\.)*\x22|\\.|\S)*"))
                     .unwrap(),
                 "$1$2[REDACTED]",
             ),
             // `mysql -phunter2`: the password has no space before it
             (
-                Regex::new(r"(?i)(\b(?:mysql|mariadb|mysqldump|mysqladmin)\b[^|;&\n]*?\s-p)(?:'[^']*'|\x22[^\x22]*\x22|[^\s|;&])+")
+                Regex::new(r"(?i)(\b(?:mysql|mariadb|mysqldump|mysqladmin)\b[^|;&\n]*?\s-p)(?:'[^']*'|\x22(?:[^\x22\\]|\\.)*\x22|\\.|[^\s|;&])+")
                     .unwrap(),
                 "${1}[REDACTED]",
             ),
             // `sshpass -p hunter2`
             (
-                Regex::new(r"(\bsshpass\s+-p\s*)(?:'[^']*'|\x22[^\x22]*\x22|\S)+").unwrap(),
+                Regex::new(r"(\bsshpass\s+-p\s*)(?:'[^']*'|\x22(?:[^\x22\\]|\\.)*\x22|\\.|\S)+").unwrap(),
                 "${1}[REDACTED]",
             ),
             // `password=hunter2`, `"token": "abc"`, `API_KEY: abc`
@@ -224,6 +224,9 @@ mod credential_tests {
         masked("mysql -p'hunter2", "hunter2");
         masked("sshpass -p'a hunter2' ssh h", "hunter2");
         masked("tool --password 'a hunter2'", "hunter2");
+        masked(r"mysql -p'a'\''b hunter2' db", "hunter2");
+        masked(r#"mysql -p"a\"b hunter2" db"#, "hunter2");
+        masked("SSHPASS=hunter2 sshpass -e ssh h", "hunter2");
     }
 
     #[test]

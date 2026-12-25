@@ -9,10 +9,9 @@ use std::path::Path;
 /// git runs this through `sh -c` in place of `ssh`.
 pub const GIT_SSH_COMMAND_ENV: &str = "GIT_SSH_COMMAND";
 
-/// Where an `ssh` may live to be run for an agent: directories an agent has no
-/// business writing to. A home directory is not one.
+/// Where an `ssh` may live to be run for an agent.
 #[cfg(unix)]
-const SSH_DIRS: &[&str] = &["/usr/bin", "/bin", "/usr/local/bin", "/opt/homebrew/bin"];
+const SSH_DIRS: &[&str] = &["/usr/bin", "/bin", "/usr/local/bin"];
 
 const KNOWN_HOSTS_OPTION: &str = "UserKnownHostsFile=";
 
@@ -56,10 +55,22 @@ pub fn pinned_args(known_hosts: &Path) -> Option<Vec<String>> {
     Some(args)
 }
 
-/// Is `program` an `ssh` in one of the system's own directories?
+/// Is `program` an `ssh` in one of the system's own directories, which only
+/// root can replace? Homebrew's directories belong to the user, so an agent
+/// with a grant there could put its own `ssh` in one.
 #[cfg(unix)]
 pub fn is_system_ssh(program: &Path) -> bool {
-    SSH_DIRS.iter().any(|d| program == Path::new(d).join("ssh"))
+    SSH_DIRS
+        .iter()
+        .map(Path::new)
+        .any(|d| program == d.join("ssh") && only_root_writes(d) && only_root_writes(program))
+}
+
+#[cfg(unix)]
+fn only_root_writes(p: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    const GROUP_OR_OTHER_WRITE: u32 = 0o022;
+    std::fs::metadata(p).is_ok_and(|m| m.uid() == 0 && m.mode() & GROUP_OR_OTHER_WRITE == 0)
 }
 
 /// The argv in `command` (a [`GIT_SSH_COMMAND_ENV`] value) when it is a
@@ -85,17 +96,24 @@ pub fn verify(command: &str, mur_home: &Path) -> Option<Vec<String>> {
     ours.then_some(argv)
 }
 
-/// Is `path` the pinned `known_hosts` of some agent under `mur_home`?
+/// Is `path` the pinned `known_hosts` of some agent under `mur_home`? Which
+/// agent is not checked, because the holder does not know its own: every such
+/// file holds only keys the user confirmed.
+///
+/// The home is compared resolved: the runtime and this process may spell it
+/// differently (`/var` is `/private/var` on macOS).
 #[cfg(unix)]
 fn is_an_agents(path: &Path, mur_home: &Path) -> bool {
-    let agents = mur_home.join(crate::paths::AGENTS);
-    path.strip_prefix(&agents)
-        .ok()
-        .and_then(|rest| rest.components().next())
-        .is_some_and(|c| {
-            matches!(c, std::path::Component::Normal(name)
-                if path == crate::agent::known_hosts_path(&agents.join(name)))
-        })
+    let named = || {
+        let agent_home = path.parent()?.parent()?;
+        let agents = agent_home.parent()?;
+        agent_home.file_name()?;
+        (path == crate::agent::known_hosts_path(agent_home)
+            && agents.file_name()? == crate::paths::AGENTS)
+            .then(|| agents.parent())?
+    };
+    let resolved = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    path.is_absolute() && named().is_some_and(|home| resolved(home) == resolved(mur_home))
 }
 
 /// A path as one ssh `-o` value. ssh splits `-o` values itself and lists of
@@ -167,11 +185,10 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn our_own_line_is_accepted_whatever_the_paths() {
-        for program in ["/usr/bin/ssh", "/opt/homebrew/bin/ssh"] {
-            let argv = verify(&line(program, &pins()), HOME.as_ref()).unwrap();
-            assert_eq!((argv[0].as_str(), &argv[1..]), (program, &pins()[..]));
-        }
+    fn our_own_line_is_accepted() {
+        let program = "/usr/bin/ssh";
+        let argv = verify(&line(program, &pins()), HOME.as_ref()).unwrap();
+        assert_eq!((argv[0].as_str(), &argv[1..]), (program, &pins()[..]));
     }
 
     #[cfg(unix)]
@@ -208,6 +225,30 @@ mod tests {
         ] {
             assert_eq!(verify(&bad, HOME.as_ref()), None, "{bad}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_home_spelled_another_way_is_the_same_home() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (real, link) = (tmp.path().join("real"), tmp.path().join("link"));
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let known_hosts = crate::agent::known_hosts_path(&link.join("agents/x"));
+        assert!(is_an_agents(&known_hosts, &real));
+        assert!(!is_an_agents(&known_hosts, tmp.path()));
+        assert!(!is_an_agents(
+            "agents/x/ssh/known_hosts".as_ref(),
+            "".as_ref()
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_ssh_the_user_could_replace_is_not_a_system_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(!only_root_writes(tmp.path()));
+        assert!(!is_system_ssh("/opt/homebrew/bin/ssh".as_ref()));
     }
 
     #[test]

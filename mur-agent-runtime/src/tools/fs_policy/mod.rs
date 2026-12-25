@@ -501,7 +501,8 @@ pub(crate) fn under_any_read_deny(roots: &[String], canonical: &Path, agent_home
         .map(|p| mur_track::turn::strip_verbatim(std::fs::canonicalize(&p).unwrap_or(p)))
         .collect();
     let canonical = mur_track::turn::strip_verbatim(canonical.to_path_buf());
-    if carved.contains(&canonical) {
+    // By prefix: one of them is a directory.
+    if carved.iter().any(|c| canonical.starts_with(c)) {
         return false;
     }
     under_any(roots, &canonical)

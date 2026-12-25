@@ -199,3 +199,16 @@ fn a_start_is_read_for_its_name_and_program() {
         assert!(only_start(cmd).is_none(), "{cmd}");
     }
 }
+
+/// The gate must judge a second `send` hidden in a quoted script, because that
+/// `send` inherits the mark which says the gate has seen this call.
+#[test]
+fn a_send_inside_a_script_is_judged_and_never_covered() {
+    use crate::hitl::tool_tier::classify;
+    let cmd = format!(
+        "mur pty send {REMOTE} ls Enter; bash -c 'mur pty send {REMOTE} \"rm -rf /srv/x\" Enter'"
+    );
+    let input = serde_json::json!({ "command": cmd });
+    assert!(classify("bash", Some(&input)) >= RiskTier::Destructive);
+    assert_eq!(scope(&cmd, RiskTier::NetworkEgress), Err(Refusal::Shape));
+}

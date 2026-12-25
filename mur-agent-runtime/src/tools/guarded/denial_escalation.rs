@@ -41,6 +41,9 @@ use crate::tools::guarded::lock_terminals;
 /// interpreter call is lifted to while a record is open.
 const ARMING_TIER: RiskTier = RiskTier::Destructive;
 
+/// Hashed in place of a tool name, so no call to a real tool has the same key.
+const SEND_KEY: &str = "bash:pty-send";
+
 impl GuardedToolCall {
     /// `raised` plus [`ARMING_TIER`] for the calls an open refusal lifts:
     /// every interpreter call and `mur pty send`, or only the refused `send`
@@ -167,7 +170,7 @@ impl GuardedToolCall {
             })
             .collect();
         chat_action_hash(
-            &c.tool_name,
+            SEND_KEY,
             &serde_json::json!({ "pty_send": parts }),
             &self.agent_name,
         )

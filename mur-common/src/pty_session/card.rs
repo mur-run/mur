@@ -28,11 +28,12 @@ const RUNS_SOMETHING: &[&str] = &["$(", "`", ";", "|", "&", "\n", "⏎"];
 /// A variable set on the same line can point the host-key check elsewhere, and
 /// nothing in the agent's own process could tell.
 const START_NOT_PLAIN: &str = "this does more than open a terminal, and may change how the host \
-     is checked: read the whole command";
+     is checked (MUR_HOME, GIT_SSH_COMMAND): read the whole command";
 
 /// What to add to a command that opens a terminal but is not just that.
 pub fn start_warning(cmd: &str) -> Option<&'static str> {
-    (pty::starts(cmd) && only_start(cmd).is_none()).then_some(START_NOT_PLAIN)
+    (pty::starts(cmd) && only_start(cmd).is_none() && only_send(cmd).is_none())
+        .then_some(START_NOT_PLAIN)
 }
 
 /// The lines a client shows above the raw input of a call that types into or
@@ -217,6 +218,10 @@ mod tests {
     fn a_start_that_does_more_is_called_out() {
         assert_eq!(start_warning("mur pty start p -- ssh u@h 'ls -la'"), None);
         assert_eq!(start_warning("ls"), None);
+        assert_eq!(
+            start_warning("mur pty send p-9f31c2ab 'mur pty start x' Enter"),
+            None
+        );
         for cmd in [
             "MUR_HOME=/tmp/m mur pty start p -- ssh u@h",
             "GIT_SSH_COMMAND='/usr/bin/ssh -v' mur pty start p -- ssh u@h",
