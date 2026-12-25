@@ -205,6 +205,40 @@ pub enum SepKind {
     Binary,
 }
 
+/// Could bash end this double-quoted string later than its first `"`?
+///
+/// Inside `${…}` and `$[…]` quotes nest: `"${x:-"'"}"` is one string, so
+/// pairing its quotes left to right puts the commands after it inside a
+/// string that bash never opened. True when `inner` leaves such an expansion
+/// open, or has a `'` in one: whether that quotes depends on the operator.
+fn may_nest_quotes(inner: &str) -> bool {
+    let mut closers: Vec<char> = Vec::new();
+    let mut chars = inner.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '$' if chars.next_if_eq(&'{').is_some() => closers.push('}'),
+            '$' if chars.next_if_eq(&'[').is_some() => closers.push(']'),
+            // Bash counts plain brackets in `$[…]`, but not braces in `${…}`.
+            '[' if closers.last() == Some(&']') => closers.push(']'),
+            '\'' if !closers.is_empty() => return true,
+            c if closers.last() == Some(&c) => {
+                closers.pop();
+            }
+            _ => {}
+        }
+    }
+    !closers.is_empty()
+}
+
+/// What follows `${` when bash 5.3 runs the braces as a command:
+/// `${ cmd; }` and `${| cmd; }`. Older versions call these a bad substitution.
+const FUNSUB_OPENERS: &[char] = &[' ', '\t', '\n', '|'];
+
+/// Does `rest` start with a bash 5.3 `${ cmd; }` substitution?
+fn starts_funsub(rest: &[char]) -> bool {
+    matches!(rest, ['$', '{', c, ..] if FUNSUB_OPENERS.contains(c))
+}
+
 /// Tokenize one heredoc-free command line.
 ///
 /// Returns `None` the moment it sees something whose behaviour it cannot
@@ -263,6 +297,12 @@ pub fn tokenize(line: &str) -> Option<Vec<Token>> {
                 if inner.contains('`') || inner.contains("$(") || inner.contains('\\') {
                     return None;
                 }
+                if may_nest_quotes(&inner) {
+                    return None;
+                }
+                if (i + 1..end).any(|at| starts_funsub(&b[at..])) {
+                    return None;
+                }
                 cur.push_str(&inner);
                 cur_raw.extend(&b[i..=end]);
                 cur_quoted = true;
@@ -271,7 +311,7 @@ pub fn tokenize(line: &str) -> Option<Vec<Token>> {
             }
             // Substitution: the output is a command we cannot see.
             '`' => return None,
-            '$' if b.get(i + 1) == Some(&'(') => return None,
+            '$' if b.get(i + 1) == Some(&'(') || starts_funsub(&b[i..]) => return None,
             // Bash reads these quotes differently from the two arms above:
             // `#` at the start of a word comments out the rest of the line
             // (so a quote after it opens nothing), `\` makes the next byte
@@ -339,7 +379,7 @@ pub fn tokenize(line: &str) -> Option<Vec<Token>> {
 
 /// The only characters besides a newline that separate words in bash. A `\r`
 /// or a no-break space does not: `<<ls\r` has the tag `ls\r`, not `ls`.
-fn is_blank(c: char) -> bool {
+pub(super) fn is_blank(c: char) -> bool {
     matches!(c, ' ' | '\t')
 }
 
@@ -624,7 +664,11 @@ mod bash_gate;
 #[cfg(test)]
 mod builtin_shadow_tests;
 #[cfg(test)]
+mod funsub_tests;
+#[cfg(test)]
 mod ifs_binding_tests;
+#[cfg(test)]
+mod nested_quote_tests;
 #[cfg(test)]
 mod printf_tests;
 #[cfg(test)]

@@ -94,7 +94,7 @@ impl TaskRunner {
         // failed task carrying the §7 code; nothing is remembered.
         let (channel_turn, channel) = match &spec.channel {
             Some(ctx) => match self
-                .admit_channel_turn(ctx, &text_of(&spec.input), &mut rx_cancel)
+                .admit_channel_turn(&id, ctx, &text_of(&spec.input), &mut rx_cancel)
                 .await
             {
                 None => return self.cancelled_before_admission(id, ctx, spec.input).await,

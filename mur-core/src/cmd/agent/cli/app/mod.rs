@@ -304,6 +304,9 @@ pub struct App {
     /// Wall-clock instant when the current agent turn began (set in
     /// `begin_user_turn`, cleared in `finish_agent_turn` / `fail_turn`).
     pub turn_started: Option<std::time::Instant>,
+    /// The current turn has not started: it waits for an earlier turn in this
+    /// conversation. Only meaningful while `streaming`.
+    pub turn_queued: bool,
     /// Fingerprint of the open-item set the user was last told about, so the
     /// end-of-turn notice fires on change rather than on every turn.
     pub open_items_fp: Option<u64>,
@@ -558,6 +561,7 @@ impl App {
             // notifications, which is the safe default.)
             focused: true,
             turn_started: None,
+            turn_queued: false,
             open_items_fp: None,
             session_in: 0,
             session_out: 0,
