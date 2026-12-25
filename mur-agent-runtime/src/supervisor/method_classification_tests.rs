@@ -19,6 +19,8 @@ const OWN_CREDENTIAL: &[&str] = &[
     mur_common::egress_event::GRANT_METHOD,
     mur_common::hitl::HITL_SHADOW_VERDICT_METHOD,
     mur_common::hitl::HITL_SHADOW_SKIP_METHOD,
+    mur_common::hitl::HITL_UNDO_METHOD,
+    mur_common::hitl::HITL_REVIEWER_TRIP_METHOD,
 ];
 /// Served only to the agent's own lineage.
 const SELF_ONLY: &[&str] = &["tools/list", "tools/call"];
@@ -43,6 +45,8 @@ fn registered() -> Vec<String> {
                 "HITL_PENDING_METHOD" => mur_common::hitl::HITL_PENDING_METHOD,
                 "HITL_SHADOW_VERDICT_METHOD" => mur_common::hitl::HITL_SHADOW_VERDICT_METHOD,
                 "HITL_SHADOW_SKIP_METHOD" => mur_common::hitl::HITL_SHADOW_SKIP_METHOD,
+                "HITL_UNDO_METHOD" => mur_common::hitl::HITL_UNDO_METHOD,
+                "HITL_REVIEWER_TRIP_METHOD" => mur_common::hitl::HITL_REVIEWER_TRIP_METHOD,
                 other => panic!("unknown method constant {other}: add it here and classify it"),
             }
             .to_string()

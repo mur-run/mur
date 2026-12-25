@@ -9,7 +9,7 @@ pub const SHORT_SHA: &str = env!("MUR_GIT_SHA");
 /// method (added method, changed params/result contract). Carried in
 /// `running.lock` AgentCard; dial refuses a method whose
 /// `method_min_proto` exceeds the peer's advertised proto.
-pub const A2A_PROTO_VERSION: u32 = 9;
+pub const A2A_PROTO_VERSION: u32 = 10;
 
 /// The first proto whose runtimes emit `turn/heartbeat` (spec 2026-09-12
 /// execution-limits §3.6). The dial gives such a peer a 90 s idle timeout.
@@ -45,6 +45,12 @@ pub const HITL_SHADOW_SKIP_MIN_PROTO: u32 = 8;
 /// spec, decision A1).
 pub const V1_STREAMING_MIN_PROTO: u32 = 9;
 
+/// The first proto serving `hitl/undo` and `hitl/reviewer_trip`, and taking a
+/// `reviewer_verdict` on `tool/hitl_respond` (reviewer spec §6–§8). An older
+/// runtime records a reviewer answer as an ordinary one, so the CLI never
+/// offers it a release.
+pub const HITL_RELEASE_MIN_PROTO: u32 = 10;
+
 /// Name of the A2A v1 streaming send method, shared by its handler and its
 /// dialers.
 pub const SEND_STREAMING_MESSAGE_METHOD: &str = "SendStreamingMessage";
@@ -63,6 +69,9 @@ pub fn method_min_proto(method: &str) -> u32 {
         CHANNEL_CONSULT_METHOD => CONSULT_MIN_PROTO,
         crate::hitl::HITL_SHADOW_VERDICT_METHOD => HITL_SHADOW_MIN_PROTO,
         crate::hitl::HITL_SHADOW_SKIP_METHOD => HITL_SHADOW_SKIP_MIN_PROTO,
+        crate::hitl::HITL_UNDO_METHOD | crate::hitl::HITL_REVIEWER_TRIP_METHOD => {
+            HITL_RELEASE_MIN_PROTO
+        }
         SEND_STREAMING_MESSAGE_METHOD | SUBSCRIBE_TO_TASK_METHOD => V1_STREAMING_MIN_PROTO,
         _ => 0,
     };
@@ -112,6 +121,11 @@ mod tests {
             V1_STREAMING_MIN_PROTO
         );
         const { assert!(A2A_PROTO_VERSION >= V1_STREAMING_MIN_PROTO) };
+        assert_eq!(
+            method_min_proto(crate::hitl::HITL_UNDO_METHOD),
+            HITL_RELEASE_MIN_PROTO
+        );
+        const { assert!(A2A_PROTO_VERSION >= HITL_RELEASE_MIN_PROTO) };
         // The current proto is at least the highest gated method.
         const { assert!(A2A_PROTO_VERSION >= 1) };
     }

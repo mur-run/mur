@@ -46,7 +46,7 @@ pub(crate) fn start(
     else {
         return false;
     };
-    if tripped(app, &model_id) {
+    if tripped(app, &model_id) || !runtime_checks_releases(&app.home, &app.agent) {
         return false;
     }
     let Some(user) = prompt_of(&msgs, req) else {
@@ -97,6 +97,16 @@ pub(crate) fn start(
             .await;
     });
     true
+}
+
+/// Whether the running agent rechecks and checkpoints a release. An older
+/// runtime serves `tool/hitl_respond` too, but would run the call on the
+/// reviewer's word alone, so it is never offered one.
+fn runtime_checks_releases(home: &std::path::Path, agent: &str) -> bool {
+    std::fs::read(home.join("agents").join(agent).join("running.lock"))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<mur_common::agent::LockFile>(&b).ok())
+        .is_some_and(|l| l.proto_version >= mur_common::build::HITL_RELEASE_MIN_PROTO)
 }
 
 /// Only an honoured allow is ever sent, so three of the fields are fixed.

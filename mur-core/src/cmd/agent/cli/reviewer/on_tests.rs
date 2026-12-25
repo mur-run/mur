@@ -23,8 +23,22 @@ const MISMATCH: &str = r#"{"decision":"ask","matches_user_request":false,"blast_
 fn on_app(reply: &'static str) -> App {
     let (mut app, _) = shadow_app();
     app.reviewer.mode = ReviewerMode::On;
+    lock(&app, mur_common::build::HITL_RELEASE_MIN_PROTO);
     app.reviewer.shadow.seams.model = Some(Arc::new(Stub::Reply(reply)));
     app
+}
+
+/// A lock file for the attached agent at `proto`, naming a socket nobody serves.
+fn lock(app: &App, proto: u32) {
+    let dir = app.home.join("agents").join(&app.agent);
+    std::fs::create_dir_all(&dir).unwrap();
+    let v = serde_json::json!({
+        "schema": 1, "uuid": "u", "name": app.agent, "pid": 1, "ppid": 1,
+        "started_at": "t", "binary_version": "test", "proto_version": proto,
+        "transports": { "stdio": false, "unix_socket": dir.join("none.sock") },
+        "card_digest": "d", "capabilities": [],
+    });
+    std::fs::write(dir.join("running.lock"), v.to_string()).unwrap();
 }
 
 /// Gate `h1` and return the review's outcome, leaving it unhandled.
@@ -88,25 +102,31 @@ async fn a_release_opens_no_panel_and_names_its_undo() {
 #[tokio::test]
 async fn calls_that_are_not_the_reviewers_make_no_model_call() {
     type Edit = fn(&mut App, &mut crate::cmd::agent::cli::stream::HitlRequest);
-    let cases: [(&str, Edit); 5] = [
-        ("plain or piped", |a, _| a.reviewer.enabled = false),
-        ("hard ask", |_, r| r.reviewer_eligible = false),
-        ("no root", |_, r| r.track_root = None),
-        ("hand-back turn", |a, _| {
+    let cases: [(&str, bool, Edit); 7] = [
+        // The control: unedited, the model IS asked, so a `false` below is
+        // the edit's doing and not a broken fixture.
+        ("control", true, |_, _| {}),
+        ("plain or piped", false, |a, _| a.reviewer.enabled = false),
+        ("hard ask", false, |_, r| r.reviewer_eligible = false),
+        ("no root", false, |_, r| r.track_root = None),
+        ("hand-back turn", false, |a, _| {
             a.reviewer.note_turn(TASK, "x", TurnOrigin::Generated)
         }),
-        ("tripped", |a, _| a.reviewer.on.tripped = true),
+        ("tripped", false, |a, _| a.reviewer.on.tripped = true),
+        ("old runtime", false, |a, _| {
+            lock(a, mur_common::build::HITL_RELEASE_MIN_PROTO - 1)
+        }),
     ];
-    for (why, edit) in cases {
+    for (why, asked, edit) in cases {
         let mut app = on_app(ALLOW);
         let cap = Arc::new(Capture::default());
         app.reviewer.shadow.seams.model = Some(cap.clone());
         let mut req = rm_build("h1");
         edit(&mut app, &mut req);
         let (tx, _rx) = mpsc::channel(16);
-        assert!(!start(&mut app, TASK, &req, &tx), "{why}");
+        assert_eq!(start(&mut app, TASK, &req, &tx), asked, "{why}");
         tokio::time::sleep(SETTLE).await;
-        assert!(cap.0.lock().unwrap().is_empty(), "{why}");
+        assert_eq!(cap.0.lock().unwrap().len(), usize::from(asked), "{why}");
     }
 }
 
