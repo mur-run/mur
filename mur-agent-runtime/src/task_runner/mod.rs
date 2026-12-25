@@ -410,6 +410,8 @@ pub struct TaskRunner {
     track_roots: TrackRoots,
     /// Reviewer-eligible calls by `hitl_id`, shared with `hitl/shadow_verdict`.
     reviewer_registry: Arc<crate::hitl::reviewer_registry::ReviewerRegistry>,
+    releases: Arc<crate::hitl::release_map::ReleaseMap>,
+    release_store: std::sync::OnceLock<Arc<crate::hitl::store::ChannelDecisionStore>>,
     /// Turns whose caller-supplied cwd was refused, with why. Read by the
     /// system prompt (so the model knows it is NOT in the user's project) and
     /// by the reply footer (so the user sees the command that fixes it).

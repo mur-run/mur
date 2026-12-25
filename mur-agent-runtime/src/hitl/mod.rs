@@ -12,6 +12,7 @@ pub mod parked;
 pub mod release_map;
 pub mod remembered;
 pub mod reviewer_registry;
+pub mod reviewer_respond;
 pub mod shim_ticket;
 pub mod ssh;
 pub mod ssh_gate;
@@ -45,6 +46,20 @@ pub struct HitlDecision {
     /// (`hook_deny`, `hook_rewrite_unsupported`, `hook_error`) so a log reader
     /// can tell "a rule said no" from "a human said no" from "the rule broke".
     pub refusal_code: Option<&'static str>,
+    /// Set only when the reviewer released the call (reviewer spec §4.3). It
+    /// is a claim, not yet a release: the call runs only after the recheck and
+    /// the checkpoint made right before execution.
+    pub release: Option<Box<ReviewerRelease>>,
+}
+
+/// What a reviewer release carries from `tool/hitl_respond` to execution.
+#[derive(Debug, Clone)]
+pub struct ReviewerRelease {
+    pub hitl_id: String,
+    pub action_hash: String,
+    pub call: batch::EligibleCall,
+    pub verdict: mur_common::hitl::reviewer::ReviewerVerdict,
+    pub cap_bytes: u64,
 }
 
 /// The word an `ApprovalAnswered` error carries for the earlier decision.

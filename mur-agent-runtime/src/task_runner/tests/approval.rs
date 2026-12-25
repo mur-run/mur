@@ -138,6 +138,7 @@ async fn ask_tool_executes_after_approval() {
             };
             if let Some(tx) = sender {
                 let _ = tx.send(crate::hitl::HitlDecision {
+                    release: None,
                     allow: true,
                     reason: None,
                     surface: None,
@@ -201,6 +202,7 @@ async fn two_ask_calls_in_one_response_emit_one_notification() {
             };
             for tx in senders {
                 let _ = tx.send(crate::hitl::HitlDecision {
+                    release: None,
                     allow: true,
                     reason: None,
                     surface: None,

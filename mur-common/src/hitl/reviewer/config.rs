@@ -33,6 +33,10 @@ pub struct ReviewerConfig {
     pub timeout_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub breaker_failures: Option<u32>,
+    /// Largest checkpoint a release may take. Unset = nothing is released:
+    /// the default waits for real shadow sizes (spec §6), not a guess.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_cap_bytes: Option<u64>,
 }
 
 impl ReviewerConfig {

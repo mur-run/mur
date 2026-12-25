@@ -1,0 +1,213 @@
+//! Reviewer spec §4.3 / §6 / §7 at the execution point: a release runs only
+//! after the recheck and the checkpoint, and a void one is asked again.
+
+use super::reviewer_wire::{INSIDE, Wire, bash, wire};
+use super::*;
+use crate::hitl::reviewer_registry::ReviewerRegistry;
+use crate::hitl::store::{ChannelDecisionStore, DecisionStore};
+use crate::hitl::{HitlDecision, ReviewerRelease};
+use mur_common::agent::ToolPolicy;
+use mur_common::channel::{ChannelEvent, EventKind};
+use mur_common::hitl::reviewer::{BlastRadius, Decision, ReviewerVerdict};
+use mur_common::hitl::surface::{CLI_SURFACE, REVIEWER_SURFACE};
+
+const CAP: u64 = 1 << 20;
+
+struct Rig {
+    w: Wire,
+    home: tempfile::TempDir,
+    store: Arc<ChannelDecisionStore>,
+    registry: Arc<ReviewerRegistry>,
+    cap: u64,
+}
+
+async fn rig(cap: u64) -> Rig {
+    let home = tempfile::tempdir().unwrap();
+    let store = Arc::new(ChannelDecisionStore::new(
+        home.path().to_path_buf(),
+        "qa".into(),
+        Arc::new(mur_common::identity::AgentIdentity::generate()),
+        0,
+    ));
+    let registry = Arc::new(ReviewerRegistry::default());
+    let w = wire(ToolPolicy::Allow, |r| {
+        r.with_reviewer_registry(registry.clone())
+            .with_decision_store(store.clone())
+    });
+    w.runner.set_release_store(store.clone());
+    w.begin("t1", None, true).await;
+    Rig {
+        w,
+        home,
+        store,
+        registry,
+        cap,
+    }
+}
+
+impl Rig {
+    fn track(&self) -> std::path::PathBuf {
+        self.w.runner.track_roots.lock().unwrap()["t1"].clone()
+    }
+
+    /// Gate `INSIDE`, the reviewer answering; returns the undecided release.
+    async fn released(&mut self) -> (String, HitlDecision) {
+        let (pa, registry, cap_bytes) = (self.w.pa.clone(), self.registry.clone(), self.cap);
+        let reviewer = tokio::spawn(async move {
+            loop {
+                let id = pa.lock().await.keys().next().cloned();
+                if let Some(id) = id
+                    && let Some((action_hash, call)) = registry.take_eligible(&id)
+                {
+                    let tx = pa.lock().await.remove(&id).unwrap();
+                    let _ = tx.send(HitlDecision {
+                        allow: true,
+                        reason: None,
+                        surface: Some(REVIEWER_SURFACE.into()),
+                        awaiting_human: false,
+                        refusal_code: None,
+                        release: Some(Box::new(ReviewerRelease {
+                            hitl_id: id.clone(),
+                            action_hash,
+                            call,
+                            cap_bytes,
+                            verdict: ReviewerVerdict {
+                                model_id: "m".into(),
+                                decision: Decision::Allow,
+                                reason: "asked".into(),
+                                blast_radius: BlastRadius::TurnTrack,
+                                snapshot_id: None,
+                                latency_ms: 1,
+                            },
+                        })),
+                    });
+                    return id;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        });
+        let (mut out, _) = self
+            .w
+            .runner
+            .gate_response("t1", &[bash("c1", INSIDE)])
+            .await;
+        let id = reviewer.await.unwrap();
+        self.w.rx.try_recv().expect("the first prompt");
+        (id, out.remove("c1").unwrap())
+    }
+
+    /// Run the call; a human denies anything asked again.
+    async fn run(&self, d: HitlDecision) -> Result<crate::llm::ToolResultEntry, TaskError> {
+        let pa = self.w.pa.clone();
+        let human = tokio::spawn(async move {
+            loop {
+                let mut g = pa.lock().await;
+                let ids: Vec<String> = g.keys().cloned().collect();
+                for tx in ids.iter().filter_map(|k| g.remove(k)) {
+                    let _ = tx.send(HitlDecision {
+                        allow: false,
+                        reason: None,
+                        surface: Some(CLI_SURFACE.into()),
+                        awaiting_human: false,
+                        refusal_code: None,
+                        release: None,
+                    });
+                }
+                drop(g);
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        });
+        let r = self
+            .w
+            .runner
+            .handle_tool_call("t1", &bash("c1", INSIDE), Some(d), None)
+            .await;
+        human.abort();
+        r
+    }
+
+    fn rows(&self) -> Vec<ChannelEvent> {
+        let marker = self
+            .home
+            .path()
+            .join("agents/qa")
+            .join(mur_common::agent::HITL_CHANNEL_FILE);
+        let Ok(id) = std::fs::read_to_string(marker) else {
+            return Vec::new();
+        };
+        let svc = mur_channel::ChannelService::open(self.home.path()).unwrap();
+        svc.load_events(id.trim())
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == EventKind::HitlResponse)
+            .collect()
+    }
+}
+
+#[tokio::test]
+async fn a_release_checkpoints_then_runs_and_writes_one_row() {
+    let mut r = rig(CAP).await;
+    let (id, d) = r.released().await;
+    assert!(r.rows().is_empty(), "nothing is written before execution");
+    let hash = d.release.as_ref().unwrap().action_hash.clone();
+    r.run(d).await.expect("the released call runs");
+
+    let rows = r.rows();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].idempotency_key, Some(format!("hitl-review:{id}")));
+    assert_eq!(rows[0].payload["reviewer_verdict"]["snapshot_id"], id);
+    assert_eq!(r.store.lookup(&hash).await, None, "never remembered");
+
+    let entry = r.w.runner.releases().get(&id).expect("undo can find it");
+    let file = r.track().join("build/out/a.o");
+    std::fs::remove_file(&file).unwrap();
+    let project = r.track().parent().unwrap().parent().unwrap().to_path_buf();
+    let name = r.track().file_name().unwrap().to_str().unwrap().to_string();
+    mur_track::TurnTrack::open(&project, &name)
+        .unwrap()
+        .restore(&entry.snapshot_id)
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "obj");
+}
+
+/// An earlier call of the batch swaps the target for a symlink.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_path_that_became_a_symlink_goes_to_the_human() {
+    let mut r = rig(CAP).await;
+    let (id, d) = r.released().await;
+    let out = r.track().join("build/out");
+    std::fs::rename(&out, r.track().join("moved")).unwrap();
+    std::os::unix::fs::symlink(r.track().join("moved"), &out).unwrap();
+    r.run(d).await.expect_err("the human denied it");
+    let again = r.w.rx.try_recv().expect("asked again");
+    assert_ne!(
+        again["params"]["calls"][0]["hitl_id"],
+        serde_json::json!(id)
+    );
+    assert!(
+        again["params"]["calls"][0]
+            .get("reviewer_eligible")
+            .is_none()
+    );
+    assert!(r.w.runner.releases().get(&id).is_none());
+    assert!(r.rows().iter().all(|e| e.payload["surface"] == CLI_SURFACE));
+}
+
+#[tokio::test]
+async fn over_the_cap_goes_to_the_human() {
+    let mut r = rig(1).await;
+    let (id, d) = r.released().await;
+    r.run(d).await.expect_err("the human denied it");
+    assert!(r.w.rx.try_recv().is_ok(), "asked again");
+    assert!(r.w.runner.releases().get(&id).is_none());
+}
+
+#[tokio::test]
+async fn a_closed_track_voids_the_release() {
+    let mut r = rig(CAP).await;
+    let (_, d) = r.released().await;
+    r.w.runner.track_roots.lock().unwrap().clear();
+    r.run(d).await.expect_err("the human denied it");
+    assert!(r.w.rx.try_recv().is_ok(), "asked again");
+}

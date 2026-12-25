@@ -13,7 +13,7 @@ use mur_common::agent::{ToolPolicy, ToolRule};
 use mur_common::hitl::surface::CLI_SURFACE;
 use std::time::Duration;
 
-const INSIDE: &str = "rm -rf build/out";
+pub(super) const INSIDE: &str = "rm -rf build/out";
 const OUTSIDE: &str = "rm -rf ../x";
 
 fn git_repo() -> (tempfile::TempDir, std::path::PathBuf) {
@@ -36,11 +36,11 @@ fn git_repo() -> (tempfile::TempDir, std::path::PathBuf) {
     (td, root)
 }
 
-struct Wire {
+pub(super) struct Wire {
     _td: tempfile::TempDir,
-    runner: TaskRunner,
-    pa: HitlApprovals,
-    rx: tokio::sync::mpsc::Receiver<serde_json::Value>,
+    pub(super) runner: TaskRunner,
+    pub(super) pa: HitlApprovals,
+    pub(super) rx: tokio::sync::mpsc::Receiver<serde_json::Value>,
 }
 
 fn rule(policy: ToolPolicy) -> ToolRule {
@@ -54,7 +54,7 @@ fn rule(policy: ToolPolicy) -> ToolRule {
 
 /// `bash: allow`: `rm -rf` asks only through the builtin `Destructive`
 /// floor, so no user rule asked for a human.
-fn wire(policy: ToolPolicy, edit: impl FnOnce(TaskRunner) -> TaskRunner) -> Wire {
+pub(super) fn wire(policy: ToolPolicy, edit: impl FnOnce(TaskRunner) -> TaskRunner) -> Wire {
     let (td, project) = git_repo();
     let pa = empty_pending_approvals();
     let (tx, rx) = tokio::sync::mpsc::channel(16);
@@ -77,7 +77,7 @@ fn wire(policy: ToolPolicy, edit: impl FnOnce(TaskRunner) -> TaskRunner) -> Wire
     }
 }
 
-fn bash(id: &str, cmd: &str) -> crate::llm::ToolCallResult {
+pub(super) fn bash(id: &str, cmd: &str) -> crate::llm::ToolCallResult {
     crate::llm::ToolCallResult {
         call_id: id.into(),
         tool_name: "bash".into(),
@@ -87,7 +87,7 @@ fn bash(id: &str, cmd: &str) -> crate::llm::ToolCallResult {
 
 impl Wire {
     /// Start turn `id` the way `run_sync` does: inherit the ledger, open the track.
-    async fn begin(&self, id: &str, parent: Option<&str>, track: bool) {
+    pub(super) async fn begin(&self, id: &str, parent: Option<&str>, track: bool) {
         self.runner.denial_ledger.begin_turn(id, parent);
         if track {
             self.runner.begin_turn_track(id).await;
@@ -117,6 +117,7 @@ impl Wire {
                 if !senders.is_empty() {
                     for tx in senders {
                         let _ = tx.send(crate::hitl::HitlDecision {
+                            release: None,
                             allow,
                             reason: None,
                             surface: Some(CLI_SURFACE.into()),

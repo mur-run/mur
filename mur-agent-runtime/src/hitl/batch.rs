@@ -299,6 +299,7 @@ impl BatchGate<'_> {
                 _ => {
                     self.approvals.lock().await.remove(hitl_id);
                     HitlDecision {
+                        release: None,
                         allow: false,
                         reason: Some(TIMED_OUT.into()),
                         surface: None,
@@ -307,10 +308,14 @@ impl BatchGate<'_> {
                     }
                 }
             };
+            // Nor is a reviewer release, which has its own row (spec §7).
             // A timeout is not a human decision: recording it would deny the
             // next identical call without asking anyone. Only answers settle.
             let answered = decision.reason.as_deref() != Some(TIMED_OUT);
-            if let (Some(s), true) = (self.store, answered && self.remember && !c.one_shot) {
+            if let (Some(s), true) = (
+                self.store,
+                answered && decision.release.is_none() && self.remember && !c.one_shot,
+            ) {
                 s.record(mur_common::hitl::HitlResponse {
                     reviewer_verdict: None,
                     hitl_id: hitl_id.clone(),
@@ -513,6 +518,7 @@ struct Wait<'a> {
 
 fn remembered(allow: bool) -> HitlDecision {
     HitlDecision {
+        release: None,
         allow,
         reason: Some(if allow {
             "approved earlier".into()
@@ -556,6 +562,7 @@ mod tests {
     #[test]
     fn a_tier_named_timeout_is_still_a_timeout() {
         let d = HitlDecision {
+            release: None,
             allow: false,
             reason: Some("timed out: this call is Privileged-tier, …".into()),
             surface: None,
@@ -613,6 +620,7 @@ mod tests {
                         let want_allow = c["tool_input"]["command"] == "yes";
                         if let Some(sender) = approvals.lock().await.remove(&hitl_id) {
                             let _ = sender.send(HitlDecision {
+                                release: None,
                                 allow: want_allow,
                                 reason: None,
                                 surface: Some("test".into()),
@@ -737,6 +745,7 @@ mod tests {
                 let id = n["params"]["hitl_id"].as_str().unwrap().to_string();
                 let tx = answerer.lock().await.remove(&id).unwrap();
                 let _ = tx.send(HitlDecision {
+                    release: None,
                     allow: true,
                     reason: None,
                     surface: Some("cli".into()),

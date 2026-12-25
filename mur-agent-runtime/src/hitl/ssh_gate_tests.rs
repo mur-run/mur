@@ -124,6 +124,7 @@ async fn answer(approvals: &HitlApprovals, hitl_id: &str, allow: bool) {
         .remove(hitl_id)
         .expect("a pending approval for this hitl_id");
     tx.send(HitlDecision {
+        release: None,
         allow,
         reason: None,
         surface: Some("test".into()),

@@ -221,9 +221,10 @@ impl TaskRunner {
         let id = turn.to_string();
         let undo = self.undo_store();
         let marker = self.marker_of(&open.track);
+        let had_release = self.releases.turn_had_release(turn);
         let closed = tokio::task::spawn_blocking(move || {
             let mut l = crate::turn_ledger::TurnLedger::default();
-            close_track(&id, open.track, undo.as_ref(), &mut l);
+            close_track(&id, open.track, undo.as_ref(), had_release, &mut l);
             l
         })
         .await;
@@ -235,6 +236,7 @@ impl TaskRunner {
             }
             Err(e) => tracing::error!(turn, error = %e, "turn track close panicked"),
         }
+        self.releases.drop_turn(turn);
         if let Some((home, name)) = marker {
             super::unsettled::mark_closed(&home, &name);
         }
@@ -268,7 +270,14 @@ impl TaskRunner {
             session.leave_track(turn, open.original_cwd.clone());
         }
         let marker = self.marker_of(&open.track);
-        let outcome = close_track(turn, open.track, self.undo_store().as_ref(), ledger);
+        let outcome = close_track(
+            turn,
+            open.track,
+            self.undo_store().as_ref(),
+            self.releases.turn_had_release(turn),
+            ledger,
+        );
+        self.releases.drop_turn(turn);
         if let Some((home, name)) = marker {
             super::unsettled::mark_closed(&home, &name);
         }
@@ -479,12 +488,10 @@ mod tests {
         assert_eq!(std::fs::read_to_string(project.join("a.txt")).unwrap(), "a");
     }
 
-    /// The undo is the safety net, the edits are the deliverable: when the
-    /// snapshot cannot be written (here a plain file squats on the store's
-    /// `edits/` dir), the promote still lands and the track is still
-    /// destroyed — only the undo manifest is missing.
-    #[test]
-    fn failed_snapshot_does_not_block_promote() {
+    /// A turn "t1" that edited `a.txt`, in an agent home whose undo store
+    /// cannot be written.
+    fn edited_turn_without_undo() -> (tempfile::TempDir, std::path::PathBuf, TaskRunner, OpenTrack)
+    {
         let td = tempfile::tempdir().unwrap();
         let project = mur_track::turn::canonicalize(td.path()).unwrap();
         let git = |args: &[&str]| {
@@ -517,6 +524,41 @@ mod tests {
         let open = runner.open_turn_track("t1").expect("track at a repo root");
         let track_dir = open.track.path().to_path_buf();
         std::fs::write(track_dir.join("a.txt"), "edited").unwrap();
+        (td, project, runner, open)
+    }
+
+    /// Reviewer spec §6: nobody approved the released call, so without an undo
+    /// its turn never reaches the project.
+    #[test]
+    fn failed_snapshot_with_a_release_keeps_the_track() {
+        let (_td, project, runner, open) = edited_turn_without_undo();
+        let track_dir = open.track.path().to_path_buf();
+        runner.releases().record(
+            "h1",
+            crate::hitl::release_map::ReleaseEntry {
+                turn: "t1".into(),
+                track_path: track_dir.clone(),
+                snapshot_id: "h1".into(),
+            },
+        );
+        let mut ledger = crate::turn_ledger::TurnLedger::default();
+        let outcome = runner.close_turn_track("t1", open, &mut ledger);
+        assert_eq!(outcome, TrackClose::KeptUndoUnavailable);
+        assert_eq!(std::fs::read_to_string(project.join("a.txt")).unwrap(), "a");
+        let kept = std::fs::read_to_string(track_dir.join("a.txt")).unwrap();
+        assert_eq!(kept, "edited", "the edits are still in the track");
+        assert!(ledger.track_kept.is_some());
+        assert!(!runner.releases().turn_had_release("t1"), "dropped");
+    }
+
+    /// The undo is the safety net, the edits are the deliverable: when the
+    /// snapshot cannot be written (here a plain file squats on the store's
+    /// `edits/` dir), the promote still lands and the track is still
+    /// destroyed — only the undo manifest is missing.
+    #[test]
+    fn failed_snapshot_without_release_does_not_block_promote() {
+        let (_td, project, runner, open) = edited_turn_without_undo();
+        let track_dir = open.track.path().to_path_buf();
         let mut ledger = crate::turn_ledger::TurnLedger::default();
         let outcome = runner.close_turn_track("t1", open, &mut ledger);
         assert_eq!(outcome, TrackClose::Promoted);

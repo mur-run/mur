@@ -113,6 +113,8 @@ impl TaskRunner {
             turn_tracks: Mutex::new(HashMap::new()),
             track_roots: Default::default(),
             reviewer_registry: Default::default(),
+            releases: Default::default(),
+            release_store: Default::default(),
             refused_cwd: Mutex::new(HashMap::new()),
             mcp_notices: Mutex::new(HashMap::new()),
             partial_ledgers: Mutex::new(HashMap::new()),
@@ -382,6 +384,17 @@ impl TaskRunner {
     /// What `hitl/shadow_verdict` reads (spec §9). Shared with the gate.
     pub fn reviewer_registry(&self) -> Arc<crate::hitl::reviewer_registry::ReviewerRegistry> {
         self.reviewer_registry.clone()
+    }
+
+    /// The reviewer releases of the open turns (`hitl/undo`).
+    pub fn releases(&self) -> Arc<crate::hitl::release_map::ReleaseMap> {
+        self.releases.clone()
+    }
+
+    /// Where reviewer releases are signed; set once by the supervisor. Unset,
+    /// every release goes to the human.
+    pub fn set_release_store(&self, store: Arc<crate::hitl::store::ChannelDecisionStore>) {
+        let _ = self.release_store.set(store);
     }
 
     /// Swap in a registry the caller also holds (tests).

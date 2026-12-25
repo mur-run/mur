@@ -195,6 +195,7 @@ async fn an_approved_ask_tool_result_is_masked_too() {
                 && let Some(sender) = approver.lock().await.remove(id)
             {
                 let _ = sender.send(crate::hitl::HitlDecision {
+                    release: None,
                     allow: true,
                     reason: None,
                     // The test stands in for a surface that did not name

@@ -19,6 +19,8 @@ pub(super) struct HitlRespondHandler {
     pub(super) shim_trust: crate::hitl::shim_ticket::ShimTrust,
     /// Where a delivered answer is noted, and a late one looked up.
     pub(super) parking: crate::hitl::parked::Parking,
+    /// Turns a reviewer verdict into a release. `None` = none is accepted.
+    pub(super) reviewer: Option<crate::hitl::reviewer_respond::ReviewerResponder>,
 }
 
 #[async_trait::async_trait]
@@ -76,6 +78,22 @@ impl crate::protocol::a2a_server::MethodHandler for HitlRespondHandler {
                 .to_string(),
             );
         }
+        // A reviewer allow is decided here, never as an ordinary answer. A
+        // refusal leaves the call pending for the human.
+        let mut release = None;
+        if allow && surface.as_deref() == Some(mur_common::hitl::surface::REVIEWER_SURFACE) {
+            let refused = crate::protocol::a2a_server::HandlerError::ApprovalRefused;
+            if !self.pending_approvals.lock().await.contains_key(&hitl_id) {
+                return Err(refused("the call is no longer waiting".into()));
+            }
+            let r = self
+                .reviewer
+                .as_ref()
+                .ok_or_else(|| "this runtime accepts no reviewer release".to_string())
+                .and_then(|r| r.release(&hitl_id, &p))
+                .map_err(refused)?;
+            release = Some(Box::new(r));
+        }
         let mut approvals = self.pending_approvals.lock().await;
         let Some(tx) = approvals.remove(&hitl_id) else {
             // Another surface showing the same prompt answered it first.
@@ -102,6 +120,7 @@ impl crate::protocol::a2a_server::MethodHandler for HitlRespondHandler {
             self.parking.note_answer(&hitl_id, allow);
         }
         let _ = tx.send(crate::hitl::HitlDecision {
+            release,
             allow,
             reason,
             surface,
@@ -283,6 +302,11 @@ pub(super) fn build_dispatcher(
             authority: approval_authority.clone(),
             shim_trust: runner.shim_trust(),
             parking: runner.parking(),
+            reviewer: Some(crate::hitl::reviewer_respond::ReviewerResponder {
+                mur_home: mur_home.to_path_buf(),
+                agent: agent_name.to_string(),
+                registry: runner.reviewer_registry(),
+            }),
         }),
     );
     d.register(
@@ -364,6 +388,7 @@ pub(super) fn build_dispatcher(
         identity.clone(),
         key_version,
     ));
+    runner.set_release_store(decisions.clone());
     d.register(
         mur_common::hitl::HITL_LIST_METHOD,
         Box::new(crate::protocol::methods::hitl_memory::HitlListHandler::new(
