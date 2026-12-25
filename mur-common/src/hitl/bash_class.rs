@@ -40,6 +40,12 @@ const READONLY_HEADS: &[&str] = &[
     "sleep", "seq", "jq",
 ];
 
+/// Does `head` only ever read, whatever its arguments? They are data then:
+/// `grep ssh f` runs no `ssh`.
+pub(super) fn is_readonly_head(head: &str) -> bool {
+    READONLY_HEADS.contains(&head)
+}
+
 /// `date` flags that only FORMAT. `-s`/`--set` sets the system clock, so the
 /// head cannot be allowed outright — but `date +%s` is in every poll loop.
 const DATE_READONLY_FLAGS: &[&str] = &[
