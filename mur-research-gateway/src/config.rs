@@ -223,10 +223,11 @@ fn resolve_key_ref(provider: SearchProvider, raw_ref: Option<&str>) -> Option<St
             None
         }
         Err(e) => {
+            // Never log `raw_ref` or `e`'s Display: a string that is not a
+            // ref is most likely the key itself, pasted into the wrong field.
             tracing::warn!(
                 provider = provider.slug(),
-                r#ref = raw_ref,
-                error = %e,
+                reason = %e.log_reason(),
                 "{}_api_key_ref is not a valid SecretRef; falling back to plaintext",
                 provider.slug()
             );
