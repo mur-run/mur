@@ -123,7 +123,7 @@ pub use hitl_eval::cmd_hitl_eval;
 pub use hitl_memory::{cmd_hitl_forget, cmd_hitl_list};
 pub use hitl_pending::{cmd_hitl_answer, cmd_hitl_pending};
 pub use hitl_releases::cmd_hitl_releases;
-pub use hitl_reviewer::{cmd_hitl_undo, cmd_reviewer_status};
+pub use hitl_reviewer::{cmd_hitl_undo, dispatch_reviewer};
 #[allow(unused_imports)]
 pub use hub::cmd_migrate_to_hub;
 #[allow(unused_imports)]
