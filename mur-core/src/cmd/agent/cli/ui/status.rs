@@ -56,7 +56,14 @@ pub(super) fn render_status(f: &mut Frame, app: &App, area: Rect) {
         let spin = SPINNER[app.spinner % SPINNER.len()];
         // The steering hint is the first thing to drop when the row is tight:
         // it is advice, and everything to its right is state.
-        let msg = if area.width >= STATUS_FULL_MIN_WIDTH {
+        let wide = area.width >= STATUS_FULL_MIN_WIDTH;
+        // A turn that waits for an earlier one has produced nothing yet, and
+        // `generating…` there reads as a hang.
+        let msg = if app.turn_queued && wide {
+            format!("{spin} queued — waiting for an earlier turn here · Ctrl+C to cancel")
+        } else if app.turn_queued {
+            format!("{spin} queued…")
+        } else if wide {
             format!("{spin} generating… · type to steer · Ctrl+C to cancel")
         } else {
             format!("{spin} generating…")
@@ -581,6 +588,10 @@ mod monitor_badge_tests {
         assert!(dump.contains("1 issue"), "expected issue suffix: {dump}");
     }
 }
+
+#[cfg(test)]
+#[path = "status_queued_tests.rs"]
+mod status_queued_tests;
 
 #[cfg(test)]
 #[path = "status_cost_table_tests.rs"]

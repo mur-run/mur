@@ -173,6 +173,8 @@ impl MethodHandler for ChannelDelegateHandler {
             .and_then(|v| v.as_str())
             .map(|s| s.to_string())
             .unwrap_or_else(|| uuid::Uuid::now_v7().to_string());
+        // Before anything keyed by the id is marked, until it is all gone.
+        let _live = self.runner.claim_task_id(&task_id)?;
         let spec = TaskSpec {
             // The fleet's target repo, same `context.cwd` as message/send.
             // Without it the turn ran in the agent's session dir and opened no

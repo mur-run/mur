@@ -317,6 +317,8 @@ impl MessageSendHandler {
             .and_then(|v| v.as_str())
             .map(|s| s.to_string())
             .unwrap_or_else(|| format!("task-{}", uuid::Uuid::now_v7()));
+        // Before anything keyed by the id is registered, until it is all gone.
+        let _live = self.runner.claim_task_id(&turn_task_id)?;
         let task_id = Some(turn_task_id.clone());
         let turn_context_id = context_task_id.clone();
         let v1 =

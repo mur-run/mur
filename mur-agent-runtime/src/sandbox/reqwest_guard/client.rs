@@ -148,7 +148,8 @@ impl GuardedHttpClient {
     }
 
     fn checked(&self, url: &str) -> Result<reqwest::Url, String> {
-        let parsed = reqwest::Url::parse(url).map_err(|e| format!("invalid URL '{url}': {e}"))?;
+        // The URL is left out: unparsed, it has no part known to be safe to show.
+        let parsed = reqwest::Url::parse(url).map_err(|e| format!("invalid URL: {e}"))?;
         self.guard.check_url(&parsed)?;
         Ok(parsed)
     }
