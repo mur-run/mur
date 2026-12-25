@@ -416,6 +416,23 @@ pub(super) fn build_dispatcher(
             ),
         ),
     );
+    d.register(
+        mur_common::hitl::HITL_UNDO_METHOD,
+        Box::new(crate::protocol::methods::hitl_undo::HitlUndoHandler {
+            store: decisions.clone(),
+            releases: runner.releases(),
+            authority: approval_authority.clone(),
+        }),
+    );
+    d.register(
+        mur_common::hitl::HITL_REVIEWER_TRIP_METHOD,
+        Box::new(
+            crate::protocol::methods::hitl_undo::HitlReviewerTripHandler {
+                store: decisions.clone(),
+                authority: approval_authority.clone(),
+            },
+        ),
+    );
     // Shadow-skip spec §6.3: the in-scope gates that got no verdict, under
     // the verdict's own key, so each gate has one record.
     d.register(

@@ -23,6 +23,7 @@ fn verdict(decision: Decision, radius: BlastRadius) -> ReviewerVerdict {
         reason: "r".into(),
         blast_radius: radius,
         snapshot_id: None,
+        turn: None,
         latency_ms: 1,
     }
 }

@@ -3,6 +3,7 @@
 //! `shadow` logs verdicts and acts on none; `on` needs a signed eval record.
 
 pub mod baseline;
+pub mod breaker;
 pub mod config;
 pub mod corpus;
 pub mod eligible;

@@ -100,6 +100,7 @@ fn verdict(hitl_id: &str, decision: Decision, bytes: Option<u64>) -> HitlShadowV
             reason: "user asked to clean the build".into(),
             blast_radius: BlastRadius::TurnTrack,
             snapshot_id: None,
+            turn: None,
             latency_ms: 40,
         },
     }

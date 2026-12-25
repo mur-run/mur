@@ -1,8 +1,13 @@
 //! Reviewer spec §7: the signed row of a reviewer release. A child of `store`
 //! for the same reason as `shadow_store`.
 
+use crate::hitl::integrity;
 use anyhow::Result;
+use mur_channel::ChannelService;
+use mur_common::channel::EventKind;
 use mur_common::hitl::HitlResponse;
+use mur_common::hitl::reviewer::ReviewerVerdict;
+use mur_common::hitl::surface::REVIEWER_SURFACE;
 
 use super::{ChannelDecisionStore, RecordOutcome};
 
@@ -15,6 +20,23 @@ impl ChannelDecisionStore {
     /// same `hitl_id`.
     pub fn record_review_checked(&self, resp: &HitlResponse) -> Result<RecordOutcome> {
         self.record_keyed(resp, format!("{REVIEW_KEY_PREFIX}{}", resp.hitl_id))
+    }
+
+    /// The verdict of the release `hitl_id`, from its signed row.
+    pub fn release(&self, hitl_id: &str) -> Result<Option<ReviewerVerdict>> {
+        let svc = ChannelService::open(&self.mur_home)?;
+        let channel_id = self.channel_id(&svc)?;
+        let pubkey = self.identity.verifying_key_bytes();
+        let _guard = integrity::read_lock(&self.mur_home, &channel_id);
+        integrity::verify(&self.mur_home, &self.agent, &channel_id, &pubkey)?;
+        Ok(svc
+            .load_events(&channel_id)?
+            .iter()
+            .filter(|e| e.kind == EventKind::HitlResponse)
+            .filter(|e| mur_channel::sign::verify_one(&channel_id, e, &pubkey, true))
+            .filter_map(|e| serde_json::from_value::<HitlResponse>(e.payload.clone()).ok())
+            .find(|r| r.hitl_id == hitl_id && r.surface == REVIEWER_SURFACE)
+            .and_then(|r| r.reviewer_verdict))
     }
 }
 

@@ -77,6 +77,7 @@ impl ReviewerResponder {
                     .collect(),
                 blast_radius: p.blast_radius,
                 snapshot_id: None,
+                turn: None,
                 latency_ms: p.latency_ms,
             },
         })

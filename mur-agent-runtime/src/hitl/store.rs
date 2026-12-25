@@ -23,6 +23,8 @@ use super::remembered::{LiveDecision, live_decisions};
 #[path = "shadow_store.rs"]
 mod shadow_store;
 pub use shadow_store::SHADOW_KEY_PREFIX;
+#[path = "breaker_store.rs"]
+mod breaker_store;
 #[path = "release_store.rs"]
 mod release_store;
 pub use release_store::REVIEW_KEY_PREFIX;

@@ -77,6 +77,7 @@ impl Rig {
                                 reason: "asked".into(),
                                 blast_radius: BlastRadius::TurnTrack,
                                 snapshot_id: None,
+                                turn: None,
                                 latency_ms: 1,
                             },
                         })),
@@ -208,6 +209,46 @@ async fn a_closed_track_voids_the_release() {
     let mut r = rig(CAP).await;
     let (_, d) = r.released().await;
     r.w.runner.track_roots.lock().unwrap().clear();
+    r.run(d).await.expect_err("the human denied it");
+    assert!(r.w.rx.try_recv().is_ok(), "asked again");
+}
+
+/// `hitl/undo` through the real handler: it restores while the turn is open,
+/// trips the breaker, and points at the turn undo once the track is gone.
+#[tokio::test]
+async fn undo_restores_trips_and_then_names_the_turn_undo() {
+    use crate::hitl::authority::ApprovalAuthority;
+    use crate::protocol::a2a_server::{MethodHandler, RequestContext};
+    use crate::protocol::methods::hitl_undo::HitlUndoHandler;
+    let mut r = rig(CAP).await;
+    let (id, d) = r.released().await;
+    r.run(d).await.expect("the released call runs");
+    let file = r.track().join("build/out/a.o");
+    std::fs::remove_file(&file).unwrap();
+    let h = HitlUndoHandler {
+        store: r.store.clone(),
+        releases: r.w.runner.releases(),
+        authority: ApprovalAuthority::new(Some("tok".into()), true),
+    };
+    let undo = |id: &str, token: &str| {
+        let mut p = serde_json::json!({ "hitl_id": id });
+        p[mur_common::hitl::approval_token::PARAM] = serde_json::json!(token);
+        let h = &h;
+        async move { h.handle(Some(p), &RequestContext::none()).await }
+    };
+    assert!(undo(&id, "wrong").await.is_err(), "needs the owner's token");
+    assert!(undo("nope", "tok").await.is_err(), "unknown id is an error");
+    assert!(!r.store.reviewer_tripped("m").unwrap());
+    undo(&id, "tok").await.expect("restored");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "obj");
+    assert!(r.store.reviewer_tripped("m").unwrap());
+
+    r.w.runner.releases().drop_turn("t1");
+    let e = format!("{:?}", undo(&id, "tok").await.unwrap_err());
+    assert!(e.contains("mur agent turn undo t1"), "{e}");
+
+    // Tripped: the next release is void and asked again.
+    let (_, d) = r.released().await;
     r.run(d).await.expect_err("the human denied it");
     assert!(r.w.rx.try_recv().is_ok(), "asked again");
 }

@@ -286,6 +286,12 @@ pub const HITL_PENDING_METHOD: &str = "hitl/pending";
 /// never a `HitlResponse`, and never answers the pending approval.
 pub const HITL_SHADOW_VERDICT_METHOD: &str = "hitl/shadow_verdict";
 
+/// Reviewer spec §6: restore what a reviewer release deleted, while its turn
+/// is still open.
+pub const HITL_UNDO_METHOD: &str = "hitl/undo";
+/// Reviewer spec §8: record a circuit-breaker trip.
+pub const HITL_REVIEWER_TRIP_METHOD: &str = "hitl/reviewer_trip";
+
 /// Shadow-skip spec §6.3: the TUI records that an in-scope gate got no
 /// verdict, and why. Same credential and audit-only contract as
 /// `HITL_SHADOW_VERDICT_METHOD`; shares its one-record-per-gate key.

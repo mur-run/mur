@@ -65,15 +65,20 @@ impl GuardedToolCall {
         let store = self.release_store.clone().ok_or("no release log")?;
         let (call, turn) = (call.clone(), task_id.to_string());
         let (hitl_id, entry) = tokio::task::spawn_blocking(move || {
+            // Unverifiable reads as tripped: a trip must not be lost with the log.
+            if store.reviewer_tripped(&r.verdict.model_id).unwrap_or(true) {
+                return Err("the reviewer's circuit breaker has tripped".to_string());
+            }
             let paths = recheck(&call, &root, &turn_cwd)?;
             if paths != r.call.paths {
                 return Err("the paths resolve differently now".to_string());
             }
-            let snapshot_id = open(&root)?
+            let snapshot_id = open_track(&root)?
                 .checkpoint(&r.hitl_id, &paths, r.cap_bytes)
                 .map_err(|e| e.to_string())?;
             let mut verdict = r.verdict;
             verdict.snapshot_id = Some(snapshot_id.clone());
+            verdict.turn = Some(turn.clone());
             store
                 .record_review_checked(&HitlResponse {
                     hitl_id: r.hitl_id.clone(),
@@ -179,7 +184,7 @@ fn recheck(
 }
 
 /// The track at `<project>/.worktrees/<name>`.
-fn open(root: &Path) -> Result<TurnTrack, String> {
+pub(crate) fn open_track(root: &Path) -> Result<TurnTrack, String> {
     let name = root.file_name().and_then(|n| n.to_str());
     let project = root.parent().and_then(Path::parent);
     let (Some(name), Some(project)) = (name, project) else {
