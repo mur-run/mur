@@ -272,31 +272,10 @@ impl TaskRunner {
                             tokio::time::sleep(delay).await;
                             continue;
                         }
-                        // Text already on the user's screen settles the turn
-                        // as a truncation instead of a failure. A failed turn
-                        // is not remembered and does not thread the next one,
-                        // so the user would be answering a reply the agent
-                        // has no record of (turn 243, "照 A 修").
-                        Err(e) if !shown.is_empty() => {
-                            self.last_turn_truncated.store(true, Ordering::Relaxed);
-                            tracing::warn!(
-                                task_id,
-                                error = %e,
-                                kept_chars = shown.iter().map(String::len).sum::<usize>(),
-                                "llm call failed after text was shown; kept it as the reply"
-                            );
-                            ledger.iterations = iteration;
-                            ledger.stop = crate::turn_ledger::StopKind::LlmFailedAfterOutput {
-                                error: e.to_string(),
-                            };
-                            let mut text = shown.join(SEGMENT_SEP);
-                            text.push_str(crate::llm::LLM_FAILED_TRUNCATION_MARKER);
-                            return Ok((self.settle_turn(task_id, text, &ledger).await, None));
-                        }
                         Err(e) => {
-                            ledger.iterations = iteration;
-                            self.park_partial_ledger(task_id, &ledger);
-                            return Err(task_error("llm_error", format!("{e}"), true));
+                            return self
+                                .end_on_llm_error(task_id, &e, &shown, &mut ledger, iteration)
+                                .await;
                         }
                     }
                 }
@@ -314,6 +293,15 @@ impl TaskRunner {
             self.cumulative_output_tokens
                 .fetch_add(resp.output_tokens, std::sync::atomic::Ordering::Relaxed);
             super::turn_models::record(&resp);
+
+            // Before anything can run a tool or, under `autonomy: continue`,
+            // send the declined request again.
+            if let StopReason::Refused(reason) = resp.stop_reason {
+                let e = LlmError::SafetyPolicyRejected(reason);
+                return self
+                    .end_on_llm_error(task_id, &e, &shown, &mut ledger, iteration)
+                    .await;
+            }
 
             // Truncation guard: a turn that hit the output-token ceiling AND
             // carries tool_calls was cut off MID-tool_use — the tool_use

@@ -148,6 +148,22 @@ impl TaskRunner {
                         let _ = tx.send(ev).await;
                     }
                 }
+                if let crate::llm::StopReason::Refused(reason) = resp.stop_reason {
+                    let e = crate::llm::LlmError::SafetyPolicyRejected(reason);
+                    let shown = if sink.is_some() {
+                        vec![resp.text]
+                    } else {
+                        Vec::new()
+                    };
+                    let mut ledger = crate::turn_ledger::TurnLedger {
+                        agent: self.agent_name.clone(),
+                        ..Default::default()
+                    };
+                    return self
+                        .end_on_llm_error(task_id, &e, &shown, &mut ledger, 0)
+                        .await
+                        .map(|(message, _)| message);
+                }
                 Ok(Message {
                     role: "agent".into(),
                     parts: vec![MessagePart::Text { text: resp.text }],
@@ -155,6 +171,40 @@ impl TaskRunner {
             }
             Err(e) => Err(task_error("llm_error", format!("{e}"), true)),
         }
+    }
+
+    /// End the turn on a model call that failed or was refused.
+    ///
+    /// Text already on the user's screen (`shown`) settles the turn as a
+    /// truncation instead of a failure. A failed turn is not remembered and
+    /// does not thread the next one, so the user would be answering a reply
+    /// the agent has no record of (turn 243, "照 A 修").
+    pub(super) async fn end_on_llm_error(
+        &self,
+        task_id: &str,
+        error: &crate::llm::LlmError,
+        shown: &[String],
+        ledger: &mut crate::turn_ledger::TurnLedger,
+        iteration: u32,
+    ) -> Result<(Message, Option<LoopExit>), TaskError> {
+        ledger.iterations = iteration;
+        if shown.is_empty() {
+            self.park_partial_ledger(task_id, ledger);
+            return Err(task_error("llm_error", format!("{error}"), true));
+        }
+        self.last_turn_truncated.store(true, Ordering::Relaxed);
+        tracing::warn!(
+            task_id,
+            error = %error,
+            kept_chars = shown.iter().map(String::len).sum::<usize>(),
+            "llm call failed after text was shown; kept it as the reply"
+        );
+        ledger.stop = crate::turn_ledger::StopKind::LlmFailedAfterOutput {
+            error: error.to_string(),
+        };
+        let mut text = shown.join(SEGMENT_SEP);
+        text.push_str(crate::llm::LLM_FAILED_TRUNCATION_MARKER);
+        Ok((self.settle_turn(task_id, text, ledger).await, None))
     }
 
     pub(super) fn tools_for_loop(&self) -> Arc<Vec<Arc<dyn crate::tools::ToolExecutor>>> {
