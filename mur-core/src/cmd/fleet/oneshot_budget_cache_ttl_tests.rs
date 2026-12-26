@@ -59,3 +59,25 @@ fn the_fallback_ceiling_uses_the_1h_write_rate() {
     assert_eq!(ceiling(None), Some(0.005));
     assert_eq!(ceiling(Some(CacheTtl::OneHour)), Some(0.008));
 }
+
+/// An unpriced 1h entry is priced at the fallback, whose dearest entry may well
+/// be a 5m one. Its writes still bill at twice the input rate it is guessed at.
+#[test]
+fn an_unpriced_1h_entry_is_not_guessed_below_a_priced_one() {
+    let ceiling = |billing, cache_ttl| {
+        let mut models = registry(None);
+        let unpriced = ModelEntry {
+            model: "claude-opus-5-6-guide".into(),
+            billing: Some(billing),
+            cache_ttl,
+            ..Default::default()
+        };
+        models.insert("unpriced".into(), unpriced);
+        dearest_rates(&models).unwrap().cache_write_cost_per_1k
+    };
+    let hour = Some(CacheTtl::OneHour);
+    assert_eq!(ceiling(BillingMode::UsageBilled, None), Some(0.005));
+    assert_eq!(ceiling(BillingMode::UsageBilled, hour), Some(0.008));
+    // A subscription entry bills nobody, so its TTL raises no ceiling.
+    assert_eq!(ceiling(BillingMode::Subscription, hour), Some(0.005));
+}
