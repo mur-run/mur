@@ -27,6 +27,10 @@ const ERROR_BODY_MAX: usize = 500;
 /// masking works on whole keys, yet a huge reply costs little.
 pub(super) const ERROR_BODY_SCAN_MAX: usize = 64 * 1024;
 
+/// How close to the end of a scan that stopped early, in bytes, an escape may
+/// have been cut in half. Fits a four-byte character escaped more than once.
+const SCAN_CUT_MARGIN: usize = 64;
+
 /// How much of a secret must appear before it is masked. A proxy may cut a
 /// long URL short, so a leading part counts; anything shorter than this would
 /// also match ordinary words.
@@ -47,128 +51,190 @@ const MASK: &str = "[redacted]";
 /// other way round, the cut could leave part of a key that no longer matches.
 pub fn error_body(body: &str, base_url: &str, secrets: &[&str]) -> String {
     let scanned = &body[..body.floor_char_boundary(ERROR_BODY_SCAN_MAX)];
-    let masked = mask(scanned, &secret_texts(base_url, secrets));
-    match masked.char_indices().nth(ERROR_BODY_MAX) {
-        Some((end, _)) => format!("{}…", &masked[..end]),
-        None if scanned.len() < body.len() => format!("{masked}…"),
-        None => masked,
+    let cut = scanned.len() < body.len();
+    let masked = mask(scanned, cut, &secret_forms(base_url, secrets));
+    if masked.chars().count() + usize::from(cut) > ERROR_BODY_MAX {
+        let start: String = masked.chars().take(ERROR_BODY_MAX - 1).collect();
+        format!("{start}…")
+    } else if cut {
+        format!("{masked}…")
+    } else {
+        masked
     }
 }
 
-/// What to look for, unescaped.
-fn secret_texts(base_url: &str, secrets: &[&str]) -> Vec<Vec<char>> {
-    let plain = |s: &str| unescape(s).iter().map(|u| u.c).collect::<Vec<char>>();
-    let mut texts: Vec<Vec<char>> = secrets.iter().map(|s| plain(s)).collect();
-    if let Ok(url) = reqwest::Url::parse(base_url) {
+/// What to look for: each secret as written, and with each layer of escapes
+/// undone.
+fn secret_forms(base_url: &str, secrets: &[&str]) -> Vec<Vec<char>> {
+    let mut texts: Vec<&str> = secrets.to_vec();
+    let url = reqwest::Url::parse(base_url).ok();
+    if let Some(url) = &url {
         // A password is always a secret. The other parts may be ordinary
         // words such as `v1`, so short ones are left readable.
-        texts.extend(url.password().map(plain));
+        texts.extend(url.password());
         let query = url.query().unwrap_or_default().split('&');
         let values = query.map(|pair| pair.split_once('=').map_or(pair, |(_, value)| value));
         texts.extend(
             std::iter::once(url.username())
                 .chain(url.path().split('/'))
                 .chain(values)
-                .map(plain)
-                .filter(|p| p.len() >= MIN_SECRET_PART),
+                .filter(|part| url_decoded_len(part) >= MIN_SECRET_PART),
         );
     }
-    texts.retain(|t| !t.is_empty());
-    texts
-}
-
-/// One character of unescaped text, and the bytes it was written as.
-#[derive(Clone, Copy)]
-struct Unit {
-    c: char,
-    start: usize,
-    end: usize,
-}
-
-/// `text` with its URL, JSON and HTML escapes undone. A server may repeat a
-/// key in any of these, or in one inside another, so both sides are compared
-/// in this form instead of listing every spelling.
-fn unescape(text: &str) -> Vec<Unit> {
-    let mut units: Vec<Unit> = text
-        .char_indices()
-        .map(|(start, c)| Unit {
-            c,
-            start,
-            end: start + c.len_utf8(),
-        })
+    let mut forms: Vec<Vec<char>> = texts
+        .into_iter()
+        .flat_map(|text| layers(&text.chars().collect::<Vec<_>>()))
+        .map(|layer| read(&layer, 0).map(|step| step.c).collect())
+        .filter(|form: &Vec<char>| !form.is_empty())
         .collect();
+    forms.sort_unstable();
+    forms.dedup();
+    forms
+}
+
+/// Length of a URL part's real value. Undoing more than the URL's own escapes
+/// could make a long key look like a short word.
+fn url_decoded_len(part: &str) -> usize {
+    let layer = literal(&part.chars().collect::<Vec<_>>());
+    let (mut i, mut len) = (0, 0);
+    while let Some(step) = layer.get(i) {
+        i = percent_at(&layer, i).unwrap_or(*step).next;
+        len += 1;
+    }
+    len
+}
+
+/// What reading from one position gives: a character, and where to read on.
+#[derive(Clone, Copy, PartialEq)]
+struct Step {
+    c: char,
+    next: usize,
+}
+
+/// One [`Step`] for every position in a text, including those inside an
+/// escape: in `%ABCD` a key may start at the `A`.
+type Layer = Vec<Step>;
+
+fn literal(text: &[char]) -> Layer {
+    let step = |(i, &c)| Step { c, next: i + 1 };
+    text.iter().enumerate().map(step).collect()
+}
+
+/// `text` as written, then with its URL, JSON and HTML escapes undone once,
+/// twice and so on. A server may repeat a key in any of these, or in one
+/// inside another, so every layer is compared instead of listing every
+/// spelling.
+fn layers(text: &[char]) -> Vec<Layer> {
+    let mut layers = vec![literal(text)];
     for _ in 0..MAX_ESCAPE_LAYERS {
-        let mut out = Vec::with_capacity(units.len());
-        let mut changed = false;
-        let mut i = 0;
-        while i < units.len() {
-            let (c, len) = match escape_at(&units[i..]) {
-                Some(found) => {
-                    changed = true;
-                    found
-                }
-                None => (units[i].c, 1),
-            };
-            out.push(Unit {
-                c,
-                start: units[i].start,
-                end: units[i + len - 1].end,
-            });
-            i += len;
-        }
-        units = out;
-        if !changed {
+        let last = &layers[layers.len() - 1];
+        let next: Layer = (0..last.len())
+            .map(|i| escape_at(last, i).unwrap_or(last[i]))
+            .collect();
+        if next == *last {
             break;
         }
+        layers.push(next);
     }
-    units
+    layers
 }
 
-/// The character that an escape at the start of `units` stands for, and how
-/// many units the escape takes.
-fn escape_at(units: &[Unit]) -> Option<(char, usize)> {
-    match units.first()?.c {
+fn read(layer: &[Step], from: usize) -> impl Iterator<Item = Step> + '_ {
+    let first = layer.get(from).copied();
+    std::iter::successors(first, move |step| layer.get(step.next).copied())
+}
+
+/// The character that an escape at `i` stands for.
+fn escape_at(layer: &[Step], i: usize) -> Option<Step> {
+    match layer[i].c {
         // A space in a query.
-        '+' => Some((' ', 1)),
-        '%' => percent_at(units),
-        '\\' => match units.get(1)?.c {
-            c @ ('/' | '"' | '\\') => Some((c, 2)),
-            'u' => Some((char::from_u32(hex(units, 2, 4)?)?, 6)),
-            _ => None,
-        },
-        '&' => entity_at(units),
+        '+' => Some(Step { c: ' ', ..layer[i] }),
+        '%' => percent_at(layer, i),
+        '\\' => json_at(layer, i),
+        '&' => entity_at(layer, i),
         _ => None,
     }
 }
 
 /// `%XX`, or as many of them as one UTF-8 character takes.
-fn percent_at(units: &[Unit]) -> Option<(char, usize)> {
-    let byte = |n: usize| {
-        let percent = units.get(n * 3).is_some_and(|u| u.c == '%');
-        percent
-            .then(|| hex(units, n * 3 + 1, 2))
-            .flatten()
-            .map(|b| b as u8)
+fn percent_at(layer: &[Step], i: usize) -> Option<Step> {
+    let byte = |i: usize| {
+        let percent = layer.get(i).filter(|step| step.c == '%')?;
+        let (value, next) = hex(layer, percent.next, 2)?;
+        Some((value as u8, next))
     };
-    let first = byte(0)?;
+    let (first, after_first) = byte(i)?;
     let width = match first {
         0xC0..=0xDF => 2,
         0xE0..=0xEF => 3,
         0xF0..=0xF7 => 4,
         _ => 1,
     };
-    let bytes: Option<Vec<u8>> = (0..width).map(byte).collect();
-    let decoded = bytes.and_then(|b| std::str::from_utf8(&b).ok()?.chars().next());
+    let whole = || {
+        let (mut bytes, mut next) = (vec![first], after_first);
+        while bytes.len() < width {
+            let (more, after) = byte(next)?;
+            bytes.push(more);
+            next = after;
+        }
+        let c = std::str::from_utf8(&bytes).ok()?.chars().next()?;
+        Some(Step { c, next })
+    };
     // A byte that is not UTF-8 still needs one form for `%ff` and `%FF`.
-    Some(decoded.map_or((char::from(first), 3), |c| (c, width * 3)))
+    Some(whole().unwrap_or(Step {
+        c: char::from(first),
+        next: after_first,
+    }))
 }
 
-fn entity_at(units: &[Unit]) -> Option<(char, usize)> {
-    let end = units.iter().take(MAX_ENTITY_LEN).position(|u| u.c == ';')?;
-    let name: String = units[1..end].iter().map(|u| u.c).collect();
+fn json_at(layer: &[Step], i: usize) -> Option<Step> {
+    let kind = *layer.get(layer[i].next)?;
+    let c = match kind.c {
+        '/' | '"' | '\\' => kind.c,
+        'n' => '\n',
+        'r' => '\r',
+        't' => '\t',
+        'b' => '\u{8}',
+        'f' => '\u{c}',
+        'u' => return json_unicode_at(layer, i),
+        _ => return None,
+    };
+    Some(Step { c, ..kind })
+}
+
+/// `\uXXXX`, or two of them for a character that UTF-16 writes as a pair.
+fn json_unicode_at(layer: &[Step], i: usize) -> Option<Step> {
+    let unit = |i: usize| {
+        let mut start = read(layer, i);
+        let slash = start.next()?.c == '\\';
+        let u = start.next().filter(|step| slash && step.c == 'u')?;
+        hex(layer, u.next, 4)
+    };
+    let (first, next) = unit(i)?;
+    if let Some(c) = char::from_u32(first) {
+        return Some(Step { c, next });
+    }
+    let (second, next) = unit(next)?;
+    let c = char::decode_utf16([first as u16, second as u16]).next()?;
+    Some(Step { c: c.ok()?, next })
+}
+
+fn entity_at(layer: &[Step], i: usize) -> Option<Step> {
+    let mut name = String::new();
+    let mut steps = read(layer, i).take(MAX_ENTITY_LEN).skip(1);
+    let next = loop {
+        let step = steps.next()?;
+        if step.c == ';' {
+            break step.next;
+        }
+        name.push(step.c);
+    };
     let c = match name.as_str() {
         "amp" => '&',
         "quot" => '"',
+        "apos" => '\'',
+        "lt" => '<',
+        "gt" => '>',
         _ => {
             let number = name.strip_prefix('#')?;
             let code = match number.strip_prefix(['x', 'X']) {
@@ -178,48 +244,77 @@ fn entity_at(units: &[Unit]) -> Option<(char, usize)> {
             char::from_u32(code.ok()?)?
         }
     };
-    Some((c, end + 1))
+    Some(Step { c, next })
 }
 
-fn hex(units: &[Unit], at: usize, digits: usize) -> Option<u32> {
-    let digits = units.get(at..at + digits)?;
-    digits
-        .iter()
-        .try_fold(0, |n, u| Some(n * 16 + u.c.to_digit(16)?))
+/// The number that `digits` hex digits from `i` on make, and where they end.
+fn hex(layer: &[Step], i: usize, digits: usize) -> Option<(u32, usize)> {
+    let mut steps = read(layer, i);
+    (0..digits).try_fold((0, i), |(n, _), _| {
+        let step = steps.next()?;
+        Some((n * 16 + step.c.to_digit(16)?, step.next))
+    })
 }
 
-fn mask(body: &str, secrets: &[Vec<char>]) -> String {
-    let units = unescape(body);
-    let match_at = |i: usize| {
-        let found = secrets.iter().filter_map(|s| matched_len(&units[i..], s));
-        found.max().map(|len| i + len)
+/// `body` with every secret masked. `cut` says that more text followed: a
+/// secret that may go on past the end is then masked however little of it is
+/// here, because it was not the server that shortened it.
+fn mask(body: &str, cut: bool, secrets: &[Vec<char>]) -> String {
+    let (offsets, chars): (Vec<usize>, Vec<char>) = body.char_indices().unzip();
+    let layers = layers(&chars);
+    let unsure = if cut {
+        let margin = body.len().saturating_sub(SCAN_CUT_MARGIN);
+        offsets.partition_point(|&at| at < margin)
+    } else {
+        usize::MAX
     };
+    // Where the text to mask from `start` on ends, if there is any.
+    let masked_to = |start: usize| {
+        if start >= unsure {
+            return Some(chars.len());
+        }
+        let all = layers
+            .iter()
+            .flat_map(|layer| secrets.iter().map(move |secret| (layer, secret)));
+        let ends = all.filter_map(|(layer, secret)| {
+            let (len, end) = matched(layer, start, secret);
+            if len == secret.len() || len >= MIN_SECRET_PART {
+                Some(end)
+            } else {
+                (end >= unsure).then_some(chars.len())
+            }
+        });
+        ends.max()
+    };
+    let offset = |i: usize| offsets.get(i).copied().unwrap_or(body.len());
     let mut out = String::with_capacity(body.len());
     let (mut copied, mut i) = (0, 0);
-    while i < units.len() {
-        let Some(mut end) = match_at(i) else {
+    while i < chars.len() {
+        let Some(mut end) = masked_to(i) else {
             i += 1;
             continue;
         };
-        out.push_str(&body[copied..units[i].start]);
+        out.push_str(&body[offset(copied)..offset(i)]);
         out.push_str(MASK);
         // A longer match may start inside this one: a key that begins with a
         // repeated character also matches a little before its real start.
         while i < end {
-            end = match_at(i).map_or(end, |e| e.max(end));
+            end = end.max(masked_to(i).unwrap_or(end));
             i += 1;
         }
-        copied = units[end - 1].end;
+        copied = end;
     }
-    out.push_str(&body[copied..]);
+    out.push_str(&body[offset(copied)..]);
     out
 }
 
-/// How many units at the start are `secret`, or enough of its beginning.
-fn matched_len(units: &[Unit], secret: &[char]) -> Option<usize> {
-    let same = units.iter().zip(secret).take_while(|(u, c)| u.c == **c);
-    let len = same.count();
-    (len == secret.len() || len >= MIN_SECRET_PART).then_some(len)
+/// How many characters from `start` on are the same as in `secret`, and where
+/// they end.
+fn matched(layer: &[Step], start: usize, secret: &[char]) -> (usize, usize) {
+    read(layer, start)
+        .zip(secret)
+        .take_while(|(step, c)| step.c == **c)
+        .fold((0, start), |(len, _), (step, _)| (len + 1, step.next))
 }
 
 #[cfg(test)]
@@ -267,11 +362,11 @@ mod tests {
 
     #[test]
     fn a_key_across_the_length_limit_is_masked_before_the_cut() {
-        for lead in ERROR_BODY_MAX - KEY.len()..=ERROR_BODY_MAX {
+        for lead in ERROR_BODY_MAX - KEY.len() - 1..=ERROR_BODY_MAX {
             let body = format!("{}{KEY}{}", "é".repeat(lead), "x".repeat(50));
             let shown = error_body(&body, "http://gw.test", &[KEY]);
             assert!(!shown.contains("k-"), "{lead}: {shown}");
-            assert_eq!(shown.chars().count(), ERROR_BODY_MAX + 1);
+            assert_eq!(shown.chars().count(), ERROR_BODY_MAX);
         }
     }
 
@@ -344,6 +439,75 @@ mod tests {
         let body = "k".repeat(ERROR_BODY_SCAN_MAX * 2);
         let shown = error_body(&body, "http://gw.test", &["kkkkkkkk"]);
         assert_eq!(shown, "[redacted]…");
+    }
+
+    #[test]
+    fn a_key_that_itself_looks_escaped_is_still_long_enough_to_mask() {
+        let base = "http://gw.test/v1?key=abc%252Fdef";
+        for seen in ["abc%2Fdef", "abc%252Fdef", r"ab\u0063%2Fdef"] {
+            let shown = error_body(&format!("bad key: {seen}"), base, &[]);
+            assert_eq!(shown, "bad key: [redacted]", "{seen}");
+        }
+    }
+
+    #[test]
+    fn text_before_a_key_cannot_swallow_its_start() {
+        for (body, key, want) in [
+            ("bad: %ABCDsecret123", "ABCDsecret123", "bad: %[redacted]"),
+            ("bad: %ABCD%2Fsecret", "ABCD/secret", "bad: %[redacted]"),
+            (r"bad: \nsecret123", "nsecret123", r"bad: \[redacted]"),
+            (r"bad: \u00e9secret12", "e9secret12", r"bad: \u00[redacted]"),
+        ] {
+            assert_eq!(error_body(body, "http://gw.test", &[key]), want);
+        }
+    }
+
+    #[test]
+    fn masks_every_json_escape_and_common_html_entity() {
+        for (seen, key) in [
+            (r"abc\uD83D\uDE00SECRET", "abc😀SECRET"),
+            (r"abc\\ud83d\\ude00SECRET", "abc😀SECRET"),
+            (r"a\nb\rc\td\be\fSECRET", "a\nb\rc\td\u{8}e\u{c}SECRET"),
+            ("a&lt;b&gt;c&apos;SECRET", "a<b>c'SECRET"),
+            ("a&amp;lt;b&quot;SECRET", "a<b\"SECRET"),
+        ] {
+            assert_eq!(error_body(seen, "http://gw.test", &[key]), MASK, "{seen}");
+        }
+    }
+
+    /// The long run collapses into one mask, which brings the end of the scan
+    /// into the part that is shown.
+    #[test]
+    fn a_key_across_the_scan_limit_does_not_show_its_start() {
+        for key in ["ABCDEFGH/SECRET", "PQ/RS"] {
+            for spelling in [key.to_string(), key.replace('/', "%252F")] {
+                for inside in 0..=spelling.len() + 1 {
+                    let lead = "a".repeat(ERROR_BODY_SCAN_MAX - inside);
+                    let body = format!("{lead}{spelling} and more");
+                    let shown = error_body(&body, "http://gw.test", &["aaaaaaaa", key]);
+                    assert_eq!(shown, "[redacted]…", "{spelling} {inside}");
+                }
+            }
+        }
+    }
+
+    /// Few characters of the key fit, but they take more than the margin.
+    #[test]
+    fn a_widely_escaped_key_across_the_scan_limit_is_masked_from_its_start() {
+        let key = "😀".repeat(10);
+        let spelling = "%25F0%259F%2598%2580".repeat(10);
+        let lead = "a".repeat(ERROR_BODY_SCAN_MAX - 100);
+        let body = format!("{lead} why {spelling}");
+        let shown = error_body(&body, "http://gw.test", &["aaaaaaaa", &key]);
+        assert_eq!(shown, "[redacted] why [redacted]…");
+    }
+
+    #[test]
+    fn the_length_limit_includes_the_ellipsis() {
+        let whole = "é".repeat(ERROR_BODY_MAX);
+        assert_eq!(error_body(&whole, "http://gw.test", &[]), whole);
+        let shown = error_body(&format!("{whole}é"), "http://gw.test", &[]);
+        assert_eq!(shown, "é".repeat(ERROR_BODY_MAX - 1) + "…");
     }
 
     #[test]

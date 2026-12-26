@@ -651,7 +651,41 @@ mod tests {
                     assert!(!names_host || text.contains(&addr.to_string()), "{text}");
                     let refused = addr == *refusing.address();
                     assert!(!refused || text.contains("bad gateway"), "{text}");
+                    let mistyped = addr == *wrong_type.address();
+                    assert!(!mistyped || text.contains("expected a sequence"), "{text}");
                 }
+            }
+        }
+    }
+
+    /// The API key is not in the URL, so it has to be masked in its own right.
+    #[tokio::test]
+    async fn a_server_that_repeats_the_api_key_does_not_get_it_logged() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::any};
+        const API_KEY: &str = "sk-only-in-the-header";
+        for (status, reason) in [(401, "401"), (200, "expected a sequence")] {
+            let server = MockServer::start().await;
+            let reply = serde_json::json!({ "data": format!("bad key {API_KEY}") });
+            Mock::given(any())
+                .respond_with(ResponseTemplate::new(status).set_body_json(reply))
+                .mount(&server)
+                .await;
+            let config = EmbeddingConfig {
+                provider: EmbeddingProvider::OpenAI {
+                    api_key: API_KEY.into(),
+                    base_url: server.uri(),
+                    key_hint: None,
+                },
+                ..Default::default()
+            };
+            for e in [
+                embed("note", &config).await.unwrap_err(),
+                embed_batch(&["note".into()], &config).await.unwrap_err(),
+            ] {
+                let text = format!("{e:#}\n{e:?}");
+                assert!(!text.contains(API_KEY), "{text}");
+                assert!(text.contains("bad key [redacted]"), "{text}");
+                assert!(text.contains(reason), "{text}");
             }
         }
     }

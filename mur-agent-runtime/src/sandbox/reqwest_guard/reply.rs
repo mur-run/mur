@@ -2,17 +2,36 @@
 
 use super::redact::{ERROR_BODY_SCAN_MAX, error_body};
 
+/// Shown when the connection failed before the whole reply arrived.
+const INCOMPLETE: &str = "[reply incomplete]";
+
 /// The body of a failed `resp`, safe to log; see [`error_body`]. Reading stops
 /// once there is enough to show, however much the server sends.
-pub async fn error_reply(mut resp: reqwest::Response, base_url: &str, secrets: &[&str]) -> String {
-    let mut body = Vec::new();
-    // One byte over, so that `error_body` can tell that something was left out.
-    while body.len() <= ERROR_BODY_SCAN_MAX
-        && let Ok(Some(chunk)) = resp.chunk().await
-    {
-        body.extend_from_slice(&chunk);
+pub async fn error_reply(resp: reqwest::Response, base_url: &str, secrets: &[&str]) -> String {
+    let (body, failed) = read_start(resp).await;
+    let shown = error_body(&String::from_utf8_lossy(&body), base_url, secrets);
+    match (failed, shown.is_empty()) {
+        (false, _) => shown,
+        (true, true) => INCOMPLETE.into(),
+        (true, false) => format!("{shown} {INCOMPLETE}"),
     }
-    error_body(&String::from_utf8_lossy(&body), base_url, secrets)
+}
+
+/// The part of the body that [`error_body`] looks at, and whether reading it
+/// failed. One byte over, so that it can tell that something was left out.
+async fn read_start(mut resp: reqwest::Response) -> (Vec<u8>, bool) {
+    let mut body = Vec::new();
+    while body.len() <= ERROR_BODY_SCAN_MAX {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                let room = ERROR_BODY_SCAN_MAX + 1 - body.len();
+                body.extend_from_slice(&chunk[..chunk.len().min(room)]);
+            }
+            Ok(None) => return (body, false),
+            Err(_) => return (body, true),
+        }
+    }
+    (body, false)
 }
 
 /// `resp` parsed as JSON. The parser's message quotes a value of the wrong
@@ -32,23 +51,41 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    /// The server never finishes its reply, so this only ends if reading does.
-    #[tokio::test]
-    async fn an_endless_error_reply_is_not_read_to_its_end() {
+    /// The reply of a server that sends `head`, then `body`: over and over if
+    /// `endless`, or else once before it closes the connection.
+    async fn reply(head: &'static str, body: &'static [u8], endless: bool) -> reqwest::Response {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/", listener.local_addr().unwrap());
         tokio::spawn(async move {
             let (mut conn, _) = listener.accept().await.unwrap();
             let _ = conn.read(&mut [0; 1024]).await;
-            let _ = conn.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await;
-            while conn.write_all(&[b'x'; 4096]).await.is_ok() {}
+            let _ = conn.write_all(head.as_bytes()).await;
+            while conn.write_all(body).await.is_ok() && endless {}
         });
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
-        let resp = client.get(&url).send().await.unwrap();
+        client.get(&url).send().await.unwrap()
+    }
+
+    /// The server never finishes its reply, so this only ends if reading does.
+    #[tokio::test]
+    async fn only_the_start_of_an_endless_error_reply_is_read() {
+        let resp = reply("HTTP/1.1 502 Bad Gateway\r\n\r\n", &[b'x'; 4099], true).await;
         let limit = std::time::Duration::from_secs(20);
-        let shown = tokio::time::timeout(limit, error_reply(resp, &url, &[]))
+        let (body, failed) = tokio::time::timeout(limit, read_start(resp))
             .await
             .expect("kept reading");
-        assert!(shown.starts_with("xxx") && shown.ends_with('…'), "{shown}");
+        assert_eq!((body.len(), failed), (ERROR_BODY_SCAN_MAX + 1, false));
+    }
+
+    #[tokio::test]
+    async fn a_reply_that_breaks_off_says_so() {
+        const HEAD: &str = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 99\r\n\r\n";
+        for (body, want) in [
+            (&b"no model"[..], "no model [reply incomplete]"),
+            (&b""[..], "[reply incomplete]"),
+        ] {
+            let resp = reply(HEAD, body, false).await;
+            assert_eq!(error_reply(resp, "http://gw.test", &[]).await, want);
+        }
     }
 }
