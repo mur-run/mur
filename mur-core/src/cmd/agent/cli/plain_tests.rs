@@ -4,18 +4,39 @@ use super::*;
 use serde_json::json;
 
 #[test]
-fn the_approval_prompt_shows_the_whole_call() {
+fn a_plain_prompt_shows_the_whole_call() {
     let command = format!(
         "echo {}; rm -rf ./x; echo {}",
         "a".repeat(400),
         "b".repeat(400)
     );
-    let text = approval_prompt(&json!({
+    let text = stream::call_text(&json!({
         "tool_name": "bash",
         "tool_input": { "command": command, "cwd": "/srv" },
     }));
     assert!(text.contains(&command), "{text}");
     assert!(text.contains("tool_input.cwd: /srv"), "{text}");
+}
+
+/// Only the first of several calls used to be asked about; the rest hung
+/// until the runtime's timeout denied them.
+#[test]
+fn every_call_of_a_batch_is_answered_on_its_own_id() {
+    let ids = |v: &serde_json::Value| -> Vec<String> {
+        stream::gated_calls(v)
+            .iter()
+            .map(|c| c["hitl_id"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let batch = json!({
+        "hitl_id": "h1",
+        "tool_name": "bash",
+        "calls": [{ "hitl_id": "h1" }, { "hitl_id": "h2" }, { "hitl_id": "h3" }],
+    });
+    assert_eq!(ids(&batch), ["h1", "h2", "h3"]);
+    // A runtime that predates `calls`, and one that sends it empty.
+    assert_eq!(ids(&json!({ "hitl_id": "h1" })), ["h1"]);
+    assert_eq!(ids(&json!({ "hitl_id": "h1", "calls": [] })), ["h1"]);
 }
 
 #[test]

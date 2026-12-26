@@ -67,10 +67,10 @@ impl App {
 
     /// Switch live conversation to a channel by id: reopen its session, clear
     /// the transcript, rehydrate its turns, and refresh the status bar.
-    /// `Ok` carries the seq the pane now shows up to ([`Self::apply_channel`]).
-    pub fn switch_channel(&mut self, channel_id: &str) -> anyhow::Result<Option<u64>> {
+    pub fn switch_channel(&mut self, channel_id: &str) -> anyhow::Result<()> {
         let prepared = self.prepare_channel(channel_id)?;
-        Ok(self.apply_channel(prepared))
+        self.apply_channel(prepared);
+        Ok(())
     }
 
     /// The fallible half of [`Self::switch_channel`]: open the target's
@@ -92,10 +92,9 @@ impl App {
     }
 
     /// The infallible half of [`Self::switch_channel`]: put a prepared
-    /// channel in front. Returns the seq of the last event now on screen —
-    /// the most a caller may mark read (#2712: an event appended after the
-    /// load was never shown).
-    pub fn apply_channel(&mut self, prepared: PreparedChannel) -> Option<u64> {
+    /// channel in front, read up to what it loaded and no further (#2712: an
+    /// event appended after the load was never shown).
+    pub fn apply_channel(&mut self, prepared: PreparedChannel) {
         let PreparedChannel {
             session,
             turns,
@@ -103,6 +102,14 @@ impl App {
             mid_turn,
         } = prepared;
         self.session = session;
+        self.session.tail_from(read_upto);
+        // The pane shows this channel itself now; following it as well would
+        // print every message twice (`start_follow` refuses the same pair).
+        if let Some(f) = &self.follow
+            && self.session.channel_id() == Some(f.channel_id.as_str())
+        {
+            self.follow = None;
+        }
         self.session_epoch += 1;
         self.loaded_mid_turn = mid_turn;
         self.channel = None;
@@ -125,7 +132,9 @@ impl App {
         self.reviewer.reset_conversation();
         self.load_history(turns);
         self.refresh_channel();
-        read_upto
+        if let Some(seq) = read_upto {
+            self.session.shown(seq, self.in_view());
+        }
     }
 
     /// Begin live-tailing `channel_id` (`/channels N --follow`). Refuses this
@@ -160,6 +169,69 @@ impl App {
                 self.follow = Some(f);
             }
             Err(e) => self.push_system(format!("follow {} stopped: {e:#}", f.tag())),
+        }
+    }
+
+    /// What others write waits while a turn owns the transcript, while the
+    /// full-screen view covers it, and while the reader is scrolled up:
+    /// `scroll_back` counts from the bottom, so a line added there would move
+    /// the ones being read.
+    fn live_held(&self) -> bool {
+        self.streaming || self.overlay_open || self.scroll_back > 0
+    }
+
+    /// Whether the user can see the conversation: the terminal has focus and
+    /// the full-screen view (a snapshot) is not over it.
+    fn in_view(&self) -> bool {
+        self.focused && !self.overlay_open
+    }
+
+    /// The conversation may have come back into view: what was put on screen
+    /// meanwhile is read now.
+    pub fn read_if_in_view(&mut self) {
+        if self.in_view() {
+            self.session.read_shown();
+        }
+    }
+
+    /// When to look at this pane's own channel next, or `None` while there is
+    /// nothing to tail or it is held ([`Self::live_held`]).
+    pub fn next_live_poll(&self) -> Option<std::time::Instant> {
+        if self.live_held() {
+            return None;
+        }
+        self.session.next_live_poll()
+    }
+
+    /// Show what others wrote into the conversation in front: a reminder
+    /// delivered here, or a turn from the Hub or another murmur.
+    ///
+    /// Held while a turn runs ([`Self::live_held`]). Cancelling one takes back
+    /// every agent message after its bubble (`withdraw_cancelled_turn`), which
+    /// would include these.
+    pub fn poll_live(&mut self, now: std::time::Instant) {
+        if self.live_held() {
+            return;
+        }
+        let batch = match self.session.poll_live(now) {
+            Ok(b) => b,
+            Err(e) => {
+                self.push_system(format!(
+                    "live updates for this conversation stopped: {e:#} — reopen it with /channels"
+                ));
+                return;
+            }
+        };
+        let width = self.body_cols();
+        for t in batch.turns {
+            self.messages.push(if t.role == "agent" {
+                ChatMsg::agent_rendered(t.text, width, self.theme)
+            } else {
+                ChatMsg::new(Role::User, t.text)
+            });
+        }
+        if let Some(seq) = batch.upto {
+            self.session.shown(seq, self.in_view());
         }
     }
 
