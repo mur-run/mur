@@ -145,6 +145,10 @@ pub(crate) async fn prepare_runtime(
         turn_flags: Vec::new(),
         entitlements: profile.inner.entitlements.clone(),
         mcp_server_binaries,
+        consented_egress: crate::hooks::b0::consented_egress::consented_egress(
+            &profile.inner.enabled_mcp_servers(),
+            mur_common::mcp_first_party::current_install_dir().as_deref(),
+        ),
         cwd: None,
         bash_path: None,
     };

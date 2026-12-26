@@ -6,7 +6,7 @@
 //! steering. So an id is claimed before any of that is touched, and a request
 //! naming one that is held is refused.
 
-use super::TaskRunner;
+use super::{TaskOutcome, TaskRunner};
 use crate::protocol::a2a_server::HandlerError;
 use std::collections::HashSet;
 use std::sync::Mutex;
@@ -23,6 +23,25 @@ pub(super) struct LiveTaskIds {
 pub(crate) struct LiveTaskId<'a> {
     ids: &'a LiveTaskIds,
     id: String,
+}
+
+/// A turn that ended, still holding its id. What the runner keeps under the
+/// id (state, usage) is this turn's only until the id is released, so a reply
+/// built from it borrows this.
+#[derive(Debug)]
+pub(crate) struct EndedTurn<'a> {
+    pub(crate) outcome: TaskOutcome,
+    _live: LiveTaskId<'a>,
+}
+
+impl<'a> LiveTaskId<'a> {
+    /// The turn this id was held for ended in `outcome`.
+    pub(crate) fn ended(self, outcome: TaskOutcome) -> EndedTurn<'a> {
+        EndedTurn {
+            outcome,
+            _live: self,
+        }
+    }
 }
 
 impl LiveTaskIds {

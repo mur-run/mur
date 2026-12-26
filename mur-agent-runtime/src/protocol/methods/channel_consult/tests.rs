@@ -444,3 +444,67 @@ async fn model_calls_bash_during_consult() {
 fn the_reply_key_never_collides_with_the_ask_key() {
     assert_ne!(reply_key("n1"), "n1");
 }
+
+/// Says when its one call starts, then waits to be let go.
+#[derive(Default)]
+struct Gated {
+    started: tokio::sync::Notify,
+    go: tokio::sync::Notify,
+}
+
+#[async_trait]
+impl crate::llm::LlmClient for Gated {
+    async fn generate(
+        &self,
+        _req: crate::llm::LlmRequest,
+    ) -> Result<crate::llm::LlmResponse, crate::llm::LlmError> {
+        self.started.notify_one();
+        self.go.notified().await;
+        Ok(end_turn("done"))
+    }
+    fn model_name(&self) -> &str {
+        "gated"
+    }
+}
+
+/// #3116: `tasks/list` shows a consult's id. Were it released when the turn
+/// ends, a request reusing it could have its approval marks removed by the
+/// consult's cleanup.
+#[tokio::test]
+async fn a_consult_holds_its_id_until_its_approval_marks_are_gone() {
+    use std::time::Duration;
+    const PATIENCE: Duration = Duration::from_secs(5);
+
+    let w = World::new();
+    w.ask("tech-writer", "n1", FAR_FUTURE);
+    let llm = Arc::new(Gated::default());
+    let h = w.handler(TaskRunner::with_llm(llm.clone()));
+    let runner = h.runner.clone();
+    let params = w.params("n1");
+    let turn = tokio::spawn(async move { consult(&h, params).await });
+    tokio::time::timeout(PATIENCE, llm.started.notified())
+        .await
+        .expect("the consult turn starts");
+    let (id, _) = runner.list_records().first().cloned().expect("its record");
+
+    let sinks = runner.hold_approval_sinks_for_tests().await;
+    llm.go.notify_one();
+    tokio::time::timeout(PATIENCE, async {
+        while runner.get_state(&id) != Some(mur_common::a2a::TaskState::Completed) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the turn ends");
+    // Long enough for the turn to return to the handler, now in its cleanup.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!turn.is_finished(), "stopped in its cleanup");
+    assert!(runner.claim_task_id(&id).is_err(), "still held");
+
+    drop(sinks);
+    turn.await.unwrap().expect("answered");
+    assert!(
+        runner.claim_task_id(&id).is_ok(),
+        "released once it returned"
+    );
+}

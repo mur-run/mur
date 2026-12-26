@@ -41,11 +41,16 @@ MUR auto-compresses large outputs on two LLM-facing surfaces — MCP tool result
 ```yaml
 auto:
   enabled: true        # master switch
-  min_tokens: 800      # outputs smaller than this are never auto-compressed (floor: 500)
+  min_tokens: 10000    # outputs smaller than this are left whole (floor: 500)
   mcp: true            # MCP tool outputs
   agent_runtime: true  # agent post_tool_use outputs
   claude_hook: true    # Claude Code PostToolUse hook stdout replacement
 ```
+
+For agent-runtime outputs the gate drops to 10% of the model's context window when
+that is smaller than `min_tokens`. The window comes from `context_window` in
+`~/.mur/models.yaml`; a local model without one is assumed to have 32k. It is read
+when the agent starts.
 
 When fired, the bulky part of the result becomes `{ compressed:true, content, hash, note }`;
 the `note` tells the reader how to `mur_retrieve` the original. The compressor only

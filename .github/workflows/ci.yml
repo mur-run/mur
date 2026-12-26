@@ -441,6 +441,8 @@ jobs:
         # Stray top-level files are how agent scratch output leaked into
         # merged PRs (#1602). Same script the pre-commit hook runs.
         run: sh scripts/check-repo-root.sh
+      - name: CI edit-run mirror step (#2952)
+        run: bash scripts/test-ci-mirror.sh
       - run: cargo fmt --all -- --check
       - name: fmt mur-agent-gui (workspace-excluded)
         run: cargo fmt --manifest-path mur-agent-gui/src-tauri/Cargo.toml -- --check
@@ -727,6 +729,7 @@ jobs:
     permissions:
       actions: read
       contents: read
+      pull-requests: read
     needs: [changes, test, clippy, fmt, gui, hub_gui, e2e_quick, test-pause, freebsd-platform-audit, required-reason-apis]
     runs-on: ubuntu-latest
     steps:
@@ -745,12 +748,14 @@ jobs:
       # queued or even failing. So an edit run reports the real run's result
       # instead — pending while it runs, red if it fails. This mirrors one
       # snapshot; ci-edit-rerun.yml re-runs it when a later attempt succeeds.
+      # scripts/test-ci-mirror.sh runs this step against a fake `gh`.
       - name: Mirror the PR's real CI run
         if: ${{ github.event.action == 'edited' && !github.event.changes.base }}
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
           CURRENT_RUN_ID: ${{ github.run_id }}
           EDIT_RUN_NAME: 'CI (title/body edit)'
           # The real run may not exist yet when an edit lands right after a push.
@@ -776,6 +781,17 @@ jobs:
               echo "real run $id: $status $conclusion"
               if [ "$status" = completed ]; then
                 [ "$conclusion" = success ] && exit 0
+                # A newer push cancels the real run (`cancel-in-progress`). The
+                # new head has its own run and required check, so a superseded
+                # SHA is not a failure (#2952). Any doubt about the current
+                # head, including a failed lookup, stays fail-closed.
+                if [ "$conclusion" = cancelled ]; then
+                  current=$(gh api "repos/$REPO/pulls/$PR_NUMBER" | jq -r '.head.sha // empty') || current=''
+                  if [ -n "$current" ] && [ "$current" != "$HEAD_SHA" ]; then
+                    echo "Real CI run $id was superseded: PR head is now $current, not $HEAD_SHA."
+                    exit 0
+                  fi
+                fi
                 echo "Real CI run $id finished as '$conclusion'."
                 exit 1
               fi

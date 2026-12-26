@@ -22,7 +22,7 @@ use crate::llm::StreamDelta;
 use crate::protocol::a2a_server::{HandlerError, MethodHandler, RequestContext};
 use crate::protocol::methods::message_send::MessageSendHandler;
 use crate::protocol::v1_task::v1_state_name;
-use crate::task_runner::TaskOutcome;
+use crate::task_runner::EndedTurn;
 use async_trait::async_trait;
 use chrono::{SecondsFormat, Utc};
 use mur_common::WireVersion;
@@ -189,9 +189,9 @@ impl SendStreamingMessageHandler {
     /// For the same reason a turn refused before it was registered ends in
     /// its own state and usage: the runner's record and spend under that id
     /// belong to an earlier turn. Only a registered turn reads them.
-    fn terminal(&self, outcome: &TaskOutcome, context_id: &str) -> Value {
+    fn terminal(&self, turn: &EndedTurn<'_>, context_id: &str) -> Value {
         let runner = self.inner.runner();
-        let (task, ran) = (outcome.task(), outcome.was_registered());
+        let (task, ran) = (turn.outcome.task(), turn.outcome.was_registered());
         let state = match runner.get_record(&task.id).filter(|_| ran) {
             Some(r) => v1_state_name(&r.state),
             None => v1_state_name(&task.state),
@@ -241,9 +241,9 @@ impl MethodHandler for SendStreamingMessageHandler {
             .pointer("/context/task_id")
             .and_then(Value::as_str)
             .map(str::to_string);
-        let outcome = self.inner.run_turn(p, ctx, Some(request_id)).await?;
-        let context_id = context_id.unwrap_or_else(|| outcome.task().id.clone());
-        Ok(self.terminal(&outcome, &context_id))
+        let turn = self.inner.run_turn(p, ctx, Some(request_id)).await?;
+        let context_id = context_id.unwrap_or_else(|| turn.outcome.task().id.clone());
+        Ok(self.terminal(&turn, &context_id))
     }
 }
 

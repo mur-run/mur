@@ -15,5 +15,5 @@ mod refused;
 pub use client::{GuardedHttpClient, may_follow, same_origin_redirect_policy};
 pub(crate) use policy::screened_socket_addrs;
 pub use policy::{HostGuard, check_request_url, host_allowed, host_matches_pattern};
-pub use redact::error_with_origin;
+pub use redact::{error_with_origin, url_origin};
 pub use refused::refused_redirect;

@@ -40,6 +40,10 @@ The order of operations on a single tool call:
       (`mcp__<server>__browser_navigate`, reading `url`) and the legacy
       `network.*` names + Restricted mode + host not in allow_hosts → AskUser
       (after GrantStore lookup)
+      Exception: `fetch` on MUR's own `mur-research-gateway`, when its entry
+      carries a recorded `broad_audited` authorization (`--grant-egress`), runs
+      without a per-host prompt. Its `deny_hosts`, a stored Deny and `mode: off`
+      still apply.
 2. `post_tool_use` runs Rule 8 if the call's name starts with `memory.`.
 3. `on_message_send` runs Rule 7 over `body`.
 4. `on_prompt_submit` runs Rule 3 (wrap prior tool messages) and the

@@ -67,6 +67,13 @@ impl CompressHook {
         self
     }
 
+    /// Lower the size gate for a model whose context window is small enough
+    /// that one full-size output would crowd it. `None` = unknown, no change.
+    pub fn with_context_window(mut self, context_window: Option<u64>) -> Self {
+        self.cfg.auto.min_tokens = self.cfg.auto.min_tokens_for(context_window);
+        self
+    }
+
     /// Can the model reach the stub's retrieval route from this turn? Asked
     /// of this batch's cwd and PATH ([`RetrieveRoutes::reachable_from`]).
     fn turn_can_retrieve(&self, ctx: &HookCtx) -> bool {
