@@ -21,6 +21,27 @@ pub fn fetch_registry(mur_home: &Path, registry_url: &str) -> Result<PathBuf> {
     Ok(cache_dir)
 }
 
+/// `url` split into the part that is safe to show, its userinfo and its query.
+/// The last two can hold a token. Anything without a scheme (a local path,
+/// `git@host:owner/repo`) is returned whole.
+pub(crate) fn split_clone_url(url: &str) -> (String, &str, &str) {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return (url.to_string(), "", "");
+    };
+    let authority_end = rest.find('/').unwrap_or(rest.len());
+    let (userinfo, rest) = match rest[..authority_end].rfind('@') {
+        Some(at) => (&rest[..at], &rest[at + 1..]),
+        None => ("", rest),
+    };
+    let (location, query) = rest.split_at(rest.find(['?', '#']).unwrap_or(rest.len()));
+    (format!("{scheme}://{location}"), userinfo, query)
+}
+
+/// `url` as messages print it: without credentials or query.
+pub(crate) fn shown_clone_url(url: &str) -> String {
+    split_clone_url(url).0
+}
+
 /// Shallow-clone `url` into `dest`, or `git pull --ff-only` if it already
 /// exists. Shared by the skill registry and the addon network installer
 /// (`mur agent addon import <agent> owner/repo`). A failed refresh of an
@@ -53,7 +74,7 @@ pub fn git_clone_or_pull(url: &str, dest: &Path) -> Result<()> {
             .status()
             .map_err(|e| anyhow::anyhow!("git clone: {e}"))?;
         if !status.success() {
-            anyhow::bail!("failed to clone {url}");
+            anyhow::bail!("failed to clone {}", shown_clone_url(url));
         }
     }
     Ok(())
@@ -75,7 +96,7 @@ pub fn git_clone_ref(url: &str, git_ref: &str, dest: &Path) -> Result<()> {
         .status()
         .map_err(|e| anyhow::anyhow!("git clone: {e}"))?;
     if !status.success() {
-        anyhow::bail!("git clone {url} (ref {git_ref}) failed");
+        anyhow::bail!("git clone {} (ref {git_ref}) failed", shown_clone_url(url));
     }
     Ok(())
 }
@@ -202,6 +223,22 @@ mod tests {
         let url = format!("file://{}", src.path().display());
         super::git_clone_ref(&url, "main", &target).unwrap();
         assert!(target.join("f.txt").is_file());
+    }
+
+    #[test]
+    fn a_failed_clone_does_not_repeat_the_credentials() {
+        let d = tempdir().unwrap();
+        // Nothing exists at this path, so git fails without any network.
+        let url = format!("file://bob:s3cret@{}/none?token=s3cret", d.path().display());
+        let dest = d.path().join("dest");
+        for err in [
+            git_clone_or_pull(&url, &dest).unwrap_err(),
+            git_clone_ref(&url, "main", &dest).unwrap_err(),
+        ] {
+            let shown = format!("{err:#}");
+            assert!(!shown.contains("s3cret"), "{shown}");
+            assert!(shown.contains("/none"), "{shown}");
+        }
     }
 
     #[test]
