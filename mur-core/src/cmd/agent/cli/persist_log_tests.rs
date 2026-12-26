@@ -35,7 +35,9 @@ fn conversation_then_log(home: &Path, marker: &str) -> (String, SessionInfo) {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join(marker), &log).unwrap();
     // Followable, and newest: the row `--resume` would otherwise take.
-    let newest = list_followable(home, AGENT, 1).unwrap().remove(0);
+    let newest = find(home, AGENT, 1, mur_channel::purpose::has_agent, |_, _| true)
+        .unwrap()
+        .remove(0);
     assert_eq!(newest.id, log, "fixture: the log is newest");
     (conversation, newest)
 }
