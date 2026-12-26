@@ -18,7 +18,7 @@ use anyhow::{Context, Result};
 use crate::head::Head;
 
 /// Extension of a head file.
-const HEAD_EXT: &str = "head";
+pub(crate) const HEAD_EXT: &str = "head";
 /// Suffix appended to the head file name for the in-flight temp file.
 const TMP_SUFFIX: &str = "tmp";
 
