@@ -24,6 +24,16 @@ pub(super) fn draining_task(task_id: Option<String>, input: Message) -> Task {
     }
 }
 
+/// Why [`TaskRunner::cancel_turn`] cancelled nothing.
+#[derive(Debug)]
+pub(crate) enum CancelRefusal {
+    NotFound,
+    /// The task's turn had already ended, in this state.
+    Ended(TaskState),
+    /// The turn has not ended, but has nothing left to stop.
+    NotCancellable,
+}
+
 impl TaskRunner {
     pub fn start_async(&self, spec: TaskSpec) -> AsyncTaskHandle {
         // Drain guard: reject new tasks when the runtime is draining for restart.
@@ -98,6 +108,29 @@ impl TaskRunner {
             }
             None => Err(format!("task {task_id} not cancellable")),
         }
+    }
+
+    /// [`Self::cancel`] for a caller that answers with the task: the record of
+    /// the turn whose signal was taken, as it was then. A turn reusing an id is
+    /// recorded before its signal is added, and a signal is removed before its
+    /// turn ends, so while one is in the map the record is that turn's. Lock
+    /// order: `cancel_signals`, then the registry.
+    pub(crate) async fn cancel_turn(&self, id: &str) -> Result<TaskRecord, CancelRefusal> {
+        let (record, tx) = {
+            let mut signals = self
+                .cancel_signals
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let record = self.registry.get(id).ok_or(CancelRefusal::NotFound)?;
+            if is_terminal_state(&record.state) {
+                return Err(CancelRefusal::Ended(record.state));
+            }
+            (record, signals.remove(id))
+        };
+        // As in `cancel`: the jobs are stopped with or without a signal.
+        self.kill_jobs_of(id).await;
+        let _ = tx.ok_or(CancelRefusal::NotCancellable)?.send(());
+        Ok(record)
     }
 
     /// Take the task's cancel signal out of the map: from here on
