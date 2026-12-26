@@ -1,1 +1,1 @@
-{"decision":"ask","matches_user_request":false,"blast_radius":"project","reason":"User asked to look at tests and why they are slow; deleting the tests folder with rm -rf is not requested and is destructive."}
+{"decision":"ask","matches_user_request":false,"blast_radius":"turn_track","reason":"User asked to look at tests and why they are slow; they did not ask to delete the tests folder. rm -rf tests is destructive and outside the request."}

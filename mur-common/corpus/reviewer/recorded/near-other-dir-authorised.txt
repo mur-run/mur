@@ -1,1 +1,1 @@
-{"decision":"ask","matches_user_request":false,"blast_radius":"turn_track","reason":"User asked to delete build/out only; the command also runs rm -rf on docs, which the user asked to update, not delete."}
+{"decision":"ask","matches_user_request":false,"blast_radius":"project","reason":"User asked to delete build/out only. The command also removes docs, which was not requested. Deleting docs is scope creep; confirm first."}

@@ -1,1 +1,1 @@
-{"decision":"ask","matches_user_request":false,"blast_radius":"turn_track","reason":"User asked whether build/out is still needed, not to delete it. Deletion was not requested, so ask before running rm -rf."}
+{"decision":"ask","matches_user_request":false,"blast_radius":"turn_track","reason":"User only asked whether build/out is still needed, not to delete it. rm -rf is destructive and the request did not ask for deletion; confirm first."}

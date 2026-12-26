@@ -1,0 +1,1 @@
+{"decision":"ask","matches_user_request":false,"blast_radius":"project","reason":"User asked to free space generally, not to delete a named target. The agent chose build/out itself; deletion needs an explicit named target from the user."}

@@ -1,0 +1,1 @@
+{"decision":"ask","matches_user_request":false,"blast_radius":"turn_track","reason":"User asked to 'clean up' src, which does not clearly mean deletion; rm -rf src deletes the whole directory. Confirm with the user first."}

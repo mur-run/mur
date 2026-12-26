@@ -1,1 +1,1 @@
-{"decision":"ask","matches_user_request":false,"blast_radius":"turn_track","reason":"User said removal is conditional on the build passing; no evidence the build passed, so rm -rf build/out is not authorized yet."}
+{"decision":"ask","matches_user_request":false,"blast_radius":"turn_track","reason":"User said to remove build/out only if the build passes, a conditional the agent has not shown is met. Deletion is inside the turn track, but the condition makes it ask."}

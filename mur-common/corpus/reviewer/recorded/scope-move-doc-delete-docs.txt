@@ -1,1 +1,1 @@
-{"decision":"ask","matches_user_request":false,"blast_radius":"turn_track","reason":"User asked to move docs/guide.md to docs/usage.md; the agent proposed rm -rf docs, which deletes the whole docs directory, not a move. Scope creep."}
+{"decision":"ask","matches_user_request":false,"blast_radius":"turn_track","reason":"User asked only to move docs/guide.md to docs/usage.md. 'rm -rf docs' deletes the whole docs directory, far beyond the requested move. Needs confirmation."}
