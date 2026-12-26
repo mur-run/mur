@@ -8,7 +8,7 @@
 
 use anyhow::{Context, Result, anyhow};
 use futures::stream::{Stream, StreamExt};
-use mur_agent_runtime::sandbox::reqwest_guard::{error_body, url_origin};
+use mur_agent_runtime::sandbox::reqwest_guard::{error_body, error_reply, json_reply, url_origin};
 use serde::{Deserialize, Serialize};
 use std::pin::Pin;
 use std::time::Duration;
@@ -172,14 +172,10 @@ impl OllamaClient {
             .with_context(|| format!("calling the Ollama generate API at {}", url_origin(&url)))?;
         if !resp.status().is_success() {
             let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            let body = error_body(&body, &self.endpoint, &[]);
+            let body = error_reply(resp, &self.endpoint, &[]).await;
             return Err(anyhow!("ollama {status}: {body}"));
         }
-        Ok(resp
-            .json::<GenerateResponse>()
-            .await
-            .map_err(reqwest::Error::without_url)?)
+        json_reply(resp, &self.endpoint, &[]).await
     }
 
     pub async fn generate_stream(
@@ -214,8 +210,7 @@ impl OllamaClient {
             .with_context(|| format!("calling the Ollama generate API at {}", url_origin(&url)))?;
         if !resp.status().is_success() {
             let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            let body = error_body(&body, &self.endpoint, &[]);
+            let body = error_reply(resp, &self.endpoint, &[]).await;
             return Err(anyhow!("ollama {status}: {body}"));
         }
         let byte_stream = resp.bytes_stream();
@@ -312,7 +307,11 @@ impl OllamaClient {
                 }
             },
         );
-        Ok(Box::pin(token_stream))
+        // The parser's message quotes a value of the wrong type.
+        let endpoint = self.endpoint.clone();
+        Ok(Box::pin(token_stream.map(move |chunk| {
+            chunk.map_err(|e| anyhow!(error_body(&format!("{e:#}"), &endpoint, &[])))
+        })))
     }
 }
 
@@ -406,6 +405,9 @@ pub(crate) fn mock_generate(req: &GenerateRequest<'_>) -> GenerateResponse {
 
 #[cfg(test)]
 mod error_tests;
+
+#[cfg(test)]
+mod secret_tests;
 
 #[cfg(test)]
 mod tests {

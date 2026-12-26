@@ -11,7 +11,7 @@
 //! contract is to degrade to `Proceed` with that string recorded — a triage
 //! model that can panic or hang is a new way to take the fleet down.
 
-use mur_agent_runtime::sandbox::reqwest_guard::{error_body, url_origin};
+use mur_agent_runtime::sandbox::reqwest_guard::{error_body, error_reply, url_origin};
 use std::time::Duration;
 
 use super::triage::TRIAGE_SYSTEM;
@@ -96,17 +96,16 @@ impl LocalTriageModel {
             })?;
 
         let status = resp.status();
+        if !status.is_success() {
+            // The status goes in the message because the caller records this
+            // string verbatim as the reason triage degraded.
+            let body = error_reply(resp, &self.base_url, &[]).await;
+            return Err(format!("triage endpoint returned {status}: {body}"));
+        }
         let body = resp
             .text()
             .await
             .map_err(|e| format!("triage response body ({status}): {}", e.without_url()))?;
-
-        if !status.is_success() {
-            // The status goes in the message because the caller records this
-            // string verbatim as the reason triage degraded.
-            let body = error_body(&body, &self.base_url, &[]);
-            return Err(format!("triage endpoint returned {status}: {body}"));
-        }
 
         let json: serde_json::Value = serde_json::from_str(&body)
             .map_err(|e| format!("triage response was not JSON: {e}"))?;
