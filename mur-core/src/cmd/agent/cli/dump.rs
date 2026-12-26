@@ -53,8 +53,14 @@ pub fn transcript_to_text(messages: &[ChatMsg]) -> String {
 /// both point here. The gate commonly opens before its step card exists, so
 /// the card in the transcript above cannot be relied on to carry it — this
 /// section always does. It prints everything the answer is signed for; an
-/// edit also gets its diff first, which is easier to read.
-pub fn pending_request_text(req: &super::stream::HitlRequest) -> String {
+/// edit also gets its diff first, which is easier to read. What the panel says
+/// about a terminal comes last, under a heading the call's own lines, which
+/// are indented, cannot imitate.
+pub(super) fn pending_request_text(
+    req: &super::stream::HitlRequest,
+    terminals: &mur_common::pty_session::terminals::Terminals,
+    origin: crate::cmd::fleet::review::murmur::bridge::HitlOrigin,
+) -> String {
     use mur_common::hitl::shown;
     let mut s = format!(
         "\n⏳ awaiting approval: {}\n",
@@ -68,6 +74,13 @@ pub fn pending_request_text(req: &super::stream::HitlRequest) -> String {
     }
     for l in shown::render(&req.call).lines() {
         s.push_str(&format!("  {l}\n"));
+    }
+    let notes = super::ui::Notes::of(req, terminals, origin);
+    for (i, l) in notes.lines().enumerate() {
+        if i == 0 {
+            s.push_str("about this terminal:\n");
+        }
+        s.push_str(&format!("  {}\n", shown::inline(l)));
     }
     s
 }

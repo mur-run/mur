@@ -9,7 +9,7 @@ use anyhow::{Result, bail};
 use mur_common::hitl::HITL_PENDING_METHOD;
 use mur_common::hitl::intent::command;
 use mur_common::hitl::tool_tier::pty::{asks_every_time, sends};
-use mur_common::pty_session::card::{HIDDEN_CODE, origin_lines, start_warning, summary_of};
+use mur_common::pty_session::card::{HIDDEN_CODE, origin_claims, start_warning, summary_of};
 use serde::Deserialize;
 
 use crate::a2a_dial::{DialMode, canonicalize_agent_name, dial_answer, dial_method};
@@ -126,14 +126,14 @@ pub(crate) fn whole_call(call: &serde_json::Value) -> String {
 /// before allowing the call. `detail` is the runtime's own account.
 pub(crate) fn call_to_approve(call: &serde_json::Value, detail: Option<&str>) -> String {
     let mut out = whole_call(call);
-    let mut origin = detail.map(origin_lines).unwrap_or_default();
+    let mut origin = detail.map(origin_claims).unwrap_or_default();
     if origin.is_empty() {
         let tool = call.get("tool_name").and_then(|t| t.as_str()).unwrap_or("");
         let types = command(tool, call.get("tool_input")).is_some_and(sends);
         if !types {
             return out;
         }
-        origin.push(ORIGIN_NOT_REPORTED);
+        origin.push(ORIGIN_NOT_REPORTED.to_owned());
     }
     out += &format!("{ORIGIN_HEADER}\n{}\n", indented(&origin.join("\n")));
     out
@@ -434,7 +434,8 @@ mod tests {
         let text = call_to_approve(&send, Some(detail));
         assert!(text.starts_with(&whole_call(&send)), "{text}");
         assert!(
-            text.contains(ORIGIN_HEADER) && text.contains("opened with: ssh deploy@prod"),
+            text.contains(ORIGIN_HEADER)
+                && text.contains("the agent says it was opened with: ssh deploy@prod"),
             "{text}"
         );
         // Not reported (an older runtime), or not a single `send`: say so.

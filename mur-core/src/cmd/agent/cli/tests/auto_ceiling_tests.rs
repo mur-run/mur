@@ -364,6 +364,29 @@ fn pty_send(name: &str, args: &str) -> serde_json::Value {
     bash(&format!("mur pty send {name} {args}"))
 }
 
+/// The session answer covers later input, so it counts only when the last frame
+/// showed its limits; until then the gate stays open.
+#[tokio::test]
+async fn a_terminal_answer_needs_its_limits_on_screen() {
+    let mut app = App::test_fixture_unpersisted();
+    let (tx, _rx) = tokio::sync::mpsc::channel(8);
+    assert!(open_gate(
+        &mut app,
+        "bash",
+        pty_send("prod-9f31c2ab", "ls Enter")
+    ));
+    app.hitl_selected = 1;
+    for stale in [None, Some("another-gate".to_owned())] {
+        app.hitl_scope_shown = stale;
+        commit_hitl_choice(&mut app, &tx);
+        assert!(app.hitl.is_some() && app.session_tool_allow.is_empty());
+    }
+    app.hitl_scope_shown = app.hitl.as_ref().map(|r| r.hitl_id.clone());
+    commit_hitl_choice(&mut app, &tx);
+    assert!(app.hitl.is_none());
+    assert!(app.session_tool_allow.contains("pty-session:prod-9f31c2ab"));
+}
+
 /// One answer covers plain input to one terminal, and nothing else: not
 /// another terminal of the same stem, not the name it gets when its user may
 /// have changed, not a key, and not a command MUR recognises as risky.

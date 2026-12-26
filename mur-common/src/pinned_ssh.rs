@@ -101,7 +101,8 @@ pub fn verify(command: &str, mur_home: &Path) -> Option<Vec<String>> {
 /// file holds only keys the user confirmed.
 ///
 /// The home is compared resolved: the runtime and this process may spell it
-/// differently (`/var` is `/private/var` on macOS).
+/// differently (`/var` is `/private/var` on macOS). Below it, where the agent
+/// may write, a link is refused: ssh would follow it to keys nobody confirmed.
 #[cfg(unix)]
 fn is_an_agents(path: &Path, mur_home: &Path) -> bool {
     let named = || {
@@ -113,7 +114,12 @@ fn is_an_agents(path: &Path, mur_home: &Path) -> bool {
             .then(|| agents.parent())?
     };
     let resolved = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
-    path.is_absolute() && named().is_some_and(|home| resolved(home) == resolved(mur_home))
+    // `known_hosts`, `ssh` and the agent's own directory.
+    const AGENT_LEVELS: usize = 3;
+    let linked = || path.ancestors().take(AGENT_LEVELS).any(Path::is_symlink);
+    path.is_absolute()
+        && named().is_some_and(|home| resolved(home) == resolved(mur_home))
+        && !linked()
 }
 
 /// A path as one ssh `-o` value. ssh splits `-o` values itself and lists of
@@ -241,6 +247,42 @@ mod tests {
             "agents/x/ssh/known_hosts".as_ref(),
             "".as_ref()
         ));
+    }
+
+    /// ssh opens the path it is given and follows links, so a link anywhere the
+    /// agent can write would swap the confirmed keys for its own.
+    #[cfg(unix)]
+    #[test]
+    fn a_known_hosts_reached_through_a_link_is_refused() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let theirs = home.join("theirs/ssh");
+        std::fs::create_dir_all(&theirs).unwrap();
+        std::fs::write(theirs.join("known_hosts"), "").unwrap();
+        let agent = |name: &str| home.join("agents").join(name);
+        for name in ["real", "dir", "file"] {
+            std::fs::create_dir_all(agent(name)).unwrap();
+        }
+        for name in ["real", "file"] {
+            std::fs::create_dir(agent(name).join("ssh")).unwrap();
+        }
+        std::fs::write(agent("real").join("ssh/known_hosts"), "").unwrap();
+        symlink(&theirs, agent("dir").join("ssh")).unwrap();
+        symlink(
+            theirs.join("known_hosts"),
+            agent("file").join("ssh/known_hosts"),
+        )
+        .unwrap();
+        symlink(home.join("theirs"), agent("whole")).unwrap();
+        let accepted = |name: &str| {
+            let pins = pinned_args(&crate::agent::known_hosts_path(&agent(name))).unwrap();
+            verify(&line("/usr/bin/ssh", &pins), home).is_some()
+        };
+        assert!(accepted("real"));
+        for name in ["dir", "file", "whole"] {
+            assert!(!accepted(name), "{name}");
+        }
     }
 
     #[cfg(unix)]

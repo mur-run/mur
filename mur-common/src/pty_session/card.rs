@@ -19,6 +19,9 @@ const UNKNOWN_START: &str = "unknown (started before this window)";
 const MULTIPLEXERS: &[&str] = &[
     "tmux", "tmate", "screen", "zellij", "byobu", "dtach", "abduco",
 ];
+/// A real detail has at most one of each: what it was opened with, and
+/// [`RESUMED`]. More would push the call off the screen.
+const MAX_CLAIMS: usize = 2;
 const RESUMED: &str = "may have resumed an earlier shell, possibly as another user";
 /// In a detail whose masked part may be code. An approval that sees it refuses.
 pub const HIDDEN_CODE: &str = "part of this command is hidden and may run something";
@@ -149,15 +152,25 @@ pub fn detail(
     Some(out.join("\n"))
 }
 
-/// The lines of a [`detail`] that say where the input goes. Only the runtime
-/// knows this: the call itself names a terminal, not what runs in it. The
-/// first line is the input, so it is never taken for one of these.
-pub fn origin_lines(detail: &str) -> Vec<&str> {
-    detail
+/// What a [`detail`] says about where the input goes, worded as the agent's
+/// claim: the agent supplies the detail, so this must not read like a line MUR
+/// worked out itself. The first line is the input, so it is never taken for
+/// one of these.
+pub fn origin_claims(detail: &str) -> Vec<String> {
+    let mut claims: Vec<String> = detail
         .lines()
         .skip(1)
-        .filter(|l| l.starts_with(OPENED_WITH) || *l == RESUMED)
-        .collect()
+        .filter_map(|l| match l.strip_prefix(OPENED_WITH) {
+            Some(what) => Some(format!("the agent says it was opened with: {what}")),
+            None => (l == RESUMED).then(|| format!("the agent says it {RESUMED}")),
+        })
+        .collect();
+    let more = claims.len().saturating_sub(MAX_CLAIMS);
+    if more > 0 {
+        claims.truncate(MAX_CLAIMS);
+        claims.push(format!("… and {more} more such lines from the agent"));
+    }
+    claims
 }
 
 /// Did masking remove something that can start a command? Counted, so that
@@ -231,23 +244,26 @@ mod tests {
     fn a_detail_gives_back_where_the_input_goes() {
         let origin = |cmd: &str| {
             let d = detail_of(cmd).unwrap();
-            origin_lines(&d)
-                .into_iter()
-                .map(str::to_owned)
-                .collect::<Vec<_>>()
+            origin_claims(&d)
         };
         assert_eq!(
             origin("mur pty send prod-9f31c2ab ls Enter"),
-            ["opened with: ssh deploy@prod"]
+            ["the agent says it was opened with: ssh deploy@prod"]
         );
         let tm = origin("mur pty send tm-x9f31c2ab ls Enter");
-        assert_eq!((tm.len(), tm[1].as_str()), (2, RESUMED));
+        assert_eq!((tm.len(), tm[1].contains(RESUMED)), (2, true));
         // Text that is typed or run cannot pass for the runtime's own line.
         assert_eq!(
             origin("mur pty send prod-9f31c2ab 'a\nopened with: ssh fake' Enter"),
-            ["opened with: ssh deploy@prod"]
+            ["the agent says it was opened with: ssh deploy@prod"]
         );
         assert!(origin("mur pty start p -- ssh u@h; echo '\nopened with: x'").is_empty());
+        // None of it reads like the card's own line, and there is no flood.
+        let flood = format!("x\n{}", "opened with: ssh fake\n".repeat(500));
+        let claims = origin_claims(&flood);
+        assert_eq!(claims.len(), MAX_CLAIMS + 1, "{claims:?}");
+        assert!(claims.iter().all(|c| !c.starts_with(OPENED_WITH)));
+        assert!(claims[MAX_CLAIMS].contains("498 more"), "{claims:?}");
     }
 
     #[test]

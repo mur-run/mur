@@ -41,9 +41,11 @@ pub(super) fn render_status(f: &mut Frame, app: &App, area: Rect) {
         protect = true;
         if super::approval::status_only(app, f.area().height) {
             let left = req.remaining(std::time::Instant::now());
+            let notes = super::Notes::of(req, &app.terminals, app.hitl_origin);
+            let mark = if notes.warning.is_some() { "⚠ " } else { "" };
             (
                 format!(
-                    "approve {} — 1-4 · Ctrl+O · {}",
+                    "{mark}approve {} — 1-4 · Ctrl+O · {}",
                     mur_common::hitl::shown::inline(&req.tool_name),
                     super::approval::countdown(left)
                 ),

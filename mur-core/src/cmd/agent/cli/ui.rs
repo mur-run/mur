@@ -23,6 +23,7 @@ mod theme_paint_tests;
 pub use band::{flush_finished, flush_settled};
 pub(super) use hitl::{HitlChoice, hitl_choices};
 
+pub(super) use approval::terminal::{Notes, needs_scope};
 use approval::{PanelForm, docked_rows, render_approval};
 use band::render_transcript;
 use chooser::render_chooser_band;
@@ -138,8 +139,11 @@ fn render_frame(f: &mut Frame, app: &mut App) {
     } else if !gated && app.ssh.card.is_none() && app.browser.card.is_none() {
         render_completion(f, app, chunks[7]);
     }
+    app.hitl_scope_shown = None;
     if let Some(form) = form {
-        render_approval(f, app, chunks[3], form, now);
+        if render_approval(f, app, chunks[3], form, now) {
+            app.hitl_scope_shown = app.hitl.as_ref().map(|r| r.hitl_id.clone());
+        }
     } else if let Some(card) = app.ssh.card.as_deref() {
         super::ssh_card::render::draw(f, card, app.theme, chunks[3]);
     } else if let Some(card) = app.browser.card.as_deref() {

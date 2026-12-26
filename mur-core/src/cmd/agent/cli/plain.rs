@@ -6,6 +6,10 @@ use mur_common::hitl::surface::{AUTO_SURFACE, CLI_SURFACE};
 use mur_common::pty_session::card::{Card, summary_of, terminal_lines};
 use mur_common::pty_session::terminals::Terminals;
 
+/// Starts MUR's own lines under a call. The call's continuation lines are
+/// indented further, so text in the call cannot pass for one of these.
+const NOTE_LEAD: &str = "  MUR: ";
+
 /// Pipe-safe fallback: read a line from stdin, stream the reply as plain text to
 /// stdout, repeat. No ANSI, no TUI. Threads conversation context across turns.
 ///
@@ -164,7 +168,7 @@ pub(super) fn run_plain(
                         let _ = write!(o, "  tool approval:\n{}", stream::call_text(hitl));
                         let input = hitl.get("tool_input").unwrap_or(&serde_json::Value::Null);
                         for line in terminal_notes(tool, input, &terminals.borrow(), tier) {
-                            let _ = writeln!(o, "    {}", super::scrub::scrub_str(&line));
+                            let _ = writeln!(o, "{NOTE_LEAD}{}", super::scrub::scrub_str(&line));
                         }
                         let _ = write!(o, "  [y]es / [a]lways / [n]o? ");
                         let _ = o.flush();

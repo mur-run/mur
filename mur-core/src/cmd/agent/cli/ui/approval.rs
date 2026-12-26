@@ -9,9 +9,7 @@
 //! holds by construction — including the status-only form, where the status
 //! bar names the tool and the keys.
 
-use crate::cmd::agent::cli::dest::{Grant, grant_for};
-use mur_common::pty_session::card::{Card, start_warning};
-use mur_common::pty_session::terminals::Terminals;
+use crate::cmd::agent::cli::dest::grant_for;
 use std::time::{Duration, Instant};
 
 use mur_common::hitl::shown;
@@ -28,6 +26,10 @@ use crate::cmd::agent::cli::call_summary::{elide_tail_cols, width_of};
 use crate::cmd::agent::cli::stream::HitlRequest;
 use crate::cmd::agent::cli::theme::Theme;
 use crate::cmd::fleet::review::murmur::bridge::HitlOrigin;
+
+#[path = "approval_terminal.rs"]
+pub(crate) mod terminal;
+use terminal::{Body, Notes};
 
 /// At or under this much time left, the countdown turns `error`.
 pub(crate) const COUNTDOWN_WARN: Duration = Duration::from_secs(30);
@@ -94,9 +96,17 @@ impl PanelForm {
 ///   the decision outranks the history;
 /// - status only.
 pub(super) fn panel_form(body_rows: u16, options: u16, avail: u16, total_h: u16) -> PanelForm {
-    let cap = avail
-        .saturating_sub(1)
-        .min(total_h.saturating_mul(PANEL_MAX_PCT) / 100);
+    form_within(
+        body_rows,
+        options,
+        avail,
+        total_h.saturating_mul(PANEL_MAX_PCT) / 100,
+    )
+}
+
+/// [`panel_form`] with the panel's own limit given in rows.
+fn form_within(body_rows: u16, options: u16, avail: u16, limit: u16) -> PanelForm {
+    let cap = avail.saturating_sub(1).min(limit);
     if avail >= BORDERED_MIN_ROWS {
         let chrome = chrome_rows(options);
         let room = cap.saturating_sub(chrome);
@@ -116,12 +126,27 @@ pub(super) fn panel_form(body_rows: u16, options: u16, avail: u16, total_h: u16)
 }
 
 /// The rows the panel's form is chosen from. `None` when no gate is open.
+///
+/// A call about a terminal may go past the 60 % limit, as far as its notes
+/// need: on an ordinary 24-row window they would not fit under it.
 pub(super) fn approval_form(app: &App, total_h: u16, avail: u16) -> Option<PanelForm> {
     let req = app.hitl.as_ref()?;
     let width = app.width.max(1);
     let options = hitl_choices(app.hitl_origin).len() as u16;
-    let body = body_lines(req, &app.terminals, app.theme, inner_cols(width));
-    Some(panel_form(body.len() as u16, options, avail, total_h))
+    let body = panel_body(app, req, inner_cols(width));
+    let rows = |n: usize| u16::try_from(n).unwrap_or(u16::MAX);
+    let wanted = match body.wants() {
+        0 => 0,
+        n => chrome_rows(options).saturating_add(rows(n)),
+    };
+    let limit = (total_h.saturating_mul(PANEL_MAX_PCT) / 100).max(wanted);
+    let form = form_within(rows(body.rows()), options, avail, limit);
+    if let PanelForm::Full { body: room } = form
+        && body.draw(usize::from(room), app.theme).is_none()
+    {
+        return Some(PanelForm::NoBody);
+    }
+    Some(form)
 }
 
 /// Rows the docked bands take above a composer `input_h` rows tall, in a
@@ -231,16 +256,15 @@ fn target_of(input: &Value) -> Option<String> {
 /// - `bash`: the command, then its other arguments;
 /// - anything else: one `key: value` entry per argument.
 ///
-/// The runtime's own `prompt` and `risk`, when it sent them, come last. A call
-/// about a terminal starts with [`terminal_notes`].
+/// The runtime's own `prompt` and `risk`, when it sent them, come last. What a
+/// call about a terminal needs besides is in [`Notes`].
 pub(super) fn body_lines(
     req: &HitlRequest,
-    terminals: &Terminals,
     theme: &'static Theme,
     cols: usize,
 ) -> Vec<Line<'static>> {
     let input = &req.tool_input;
-    let mut out = terminal_notes(req, terminals, theme, cols);
+    let mut out = Vec::new();
     if let Some(diff) = crate::cmd::agent::cli::diff::edit_diff_lines(&req.tool_name, input, theme)
     {
         out.extend(diff.into_iter().flat_map(|l| wrap_diff_row(l, cols)));
@@ -279,33 +303,9 @@ pub(super) fn body_lines(
     out
 }
 
-/// What the call itself does not say about a terminal, drawn above it so that
-/// folding a long call cannot hide it: the decoded input, where it goes, the
-/// warnings, and what the session answer would cover (an option row is cut to
-/// one line, too short for its limits). Empty for any other call.
-fn terminal_notes(
-    req: &HitlRequest,
-    terminals: &Terminals,
-    theme: &'static Theme,
-    cols: usize,
-) -> Vec<Line<'static>> {
-    let row = |s: &str, style| hanging_wrap(&shown::escape(s), cols, style);
-    let Some(card) = Card::of(&req.tool_name, &req.tool_input, terminals) else {
-        return mur_common::hitl::intent::command(&req.tool_name, Some(&req.tool_input))
-            .and_then(start_warning)
-            .map(|w| row(w, theme.warn))
-            .unwrap_or_default();
-    };
-    let mut out = row(&card.typed, theme.text);
-    out.extend(row(&card.opened_with, theme.muted));
-    if let Some(warning) = card.warning {
-        out.extend(row(warning, theme.warn));
-    }
-    let grant = grant_for(&req.tool_name, Some(&req.tool_input), req.tier());
-    if let Grant::PtySession(scope) = &grant {
-        out.extend(row(&format!("2 = {}", scope.label()), theme.muted));
-    }
-    out
+fn panel_body(app: &App, req: &HitlRequest, cols: usize) -> Body {
+    let notes = Notes::of(req, &app.terminals, app.hitl_origin);
+    Body::new(&notes, body_lines(req, app.theme, cols), app.theme, cols)
 }
 
 /// `key: value`, wrapped. Rows after the first are indented, so a value cannot
@@ -453,8 +453,10 @@ fn option_label(
     origin: HitlOrigin,
     composer: &str,
     selected: bool,
+    scope_hidden: bool,
 ) -> String {
     match choice {
+        HitlChoice::Tool if scope_hidden => terminal::SCOPE_HIDDEN.to_string(),
         HitlChoice::Deny => deny_label(origin, composer, selected),
         HitlChoice::Once => "Yes".to_string(),
         HitlChoice::Tool | HitlChoice::All => {
@@ -509,6 +511,7 @@ fn compact_options(
     req: &HitlRequest,
     choices: &[HitlChoice],
     selected: usize,
+    scope_hidden: bool,
     theme: &'static Theme,
 ) -> Line<'static> {
     let mut spans = vec![Span::raw(" ")];
@@ -518,6 +521,7 @@ fn compact_options(
         }
         let word = match c {
             HitlChoice::Once => "Yes".to_string(),
+            HitlChoice::Tool if scope_hidden => terminal::SCOPE_HIDDEN_WORD.to_string(),
             HitlChoice::Tool => shown::inline(&req.tool_name),
             HitlChoice::All => ALL_WORD.to_string(),
             HitlChoice::Deny => "No".to_string(),
@@ -535,11 +539,20 @@ fn compact_options(
     Line::from(spans)
 }
 
-/// Draw the panel in `area`, in the form `form`.
-pub(super) fn render_approval(f: &mut Frame, app: &App, area: Rect, form: PanelForm, now: Instant) {
-    let Some(req) = app.hitl.as_ref() else { return };
+/// Draw the panel in `area`, in the form `form`. True when it shows, whole,
+/// what the session answer would allow for a terminal.
+pub(super) fn render_approval(
+    f: &mut Frame,
+    app: &App,
+    area: Rect,
+    form: PanelForm,
+    now: Instant,
+) -> bool {
+    let Some(req) = app.hitl.as_ref() else {
+        return false;
+    };
     if area.height == 0 || form == PanelForm::StatusOnly {
-        return;
+        return false;
     }
     let theme = app.theme;
     let origin = app.hitl_origin;
@@ -553,9 +566,13 @@ pub(super) fn render_approval(f: &mut Frame, app: &App, area: Rect, form: PanelF
         None => title_text(req),
     };
 
+    let needs_scope = terminal::needs_scope(req, origin);
+    let warned = Notes::of(req, &app.terminals, origin).warning.is_some();
+
     if form == PanelForm::Compact {
         // The call is not drawn here, so say where it can be read.
-        let clock = format!("Ctrl+O · {clock}");
+        let mark = if warned { "⚠ " } else { "" };
+        let clock = format!("{mark}Ctrl+O · {clock}");
         let cols = usize::from(area.width);
         let room = cols.saturating_sub(width_of(&clock) + 3);
         let head = Line::from(vec![
@@ -568,23 +585,33 @@ pub(super) fn render_approval(f: &mut Frame, app: &App, area: Rect, form: PanelF
             ),
             Span::styled(clock, clock_style),
         ]);
-        let rows = vec![head, compact_options(req, choices, selected, theme)];
+        let rows = vec![
+            head,
+            compact_options(req, choices, selected, needs_scope, theme),
+        ];
         f.render_widget(Paragraph::new(rows), area);
-        return;
+        return false;
     }
 
     let cols = inner_cols(area.width);
     let mut lines: Vec<Line<'static>> = Vec::new();
-    if let PanelForm::Full { body } = form {
-        let all = body_lines(req, &app.terminals, theme, cols);
-        lines.extend(fold(all, usize::from(body), theme));
-        lines.push(Line::default());
-    } else {
-        lines.push(Line::styled(NO_BODY_HINT, theme.muted));
+    let drawn = match form {
+        PanelForm::Full { body } => panel_body(app, req, cols).draw(usize::from(body), theme),
+        _ => None,
+    };
+    let scope_shown = drawn.as_ref().is_some_and(|d| d.scope);
+    match drawn {
+        Some(d) => {
+            lines.extend(d.rows);
+            lines.push(Line::default());
+        }
+        None if warned => lines.push(Line::styled(terminal::WARNING_HINT, theme.warn)),
+        None => lines.push(Line::styled(NO_BODY_HINT, theme.muted)),
     }
+    let scope_hidden = needs_scope && !scope_shown;
     let composer = app.input_text();
     for (i, c) in choices.iter().enumerate() {
-        let label = option_label(*c, req, origin, &composer, i == selected);
+        let label = option_label(*c, req, origin, &composer, i == selected, scope_hidden);
         lines.push(option_line(i, label, *c, i == selected, cols, theme));
     }
 
@@ -600,6 +627,7 @@ pub(super) fn render_approval(f: &mut Frame, app: &App, area: Rect, form: PanelF
         .title(Line::from(Span::styled(format!(" {clock} "), clock_style)).right_aligned())
         .padding(ratatui::widgets::Padding::horizontal(1));
     f.render_widget(Paragraph::new(lines).block(block), area);
+    scope_shown
 }
 
 #[cfg(test)]

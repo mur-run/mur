@@ -1,0 +1,133 @@
+//! The rows about a terminal are whole or the answer that needs them is off.
+
+use super::super::tests::{frame, gated, req, rows};
+use super::*;
+use crate::cmd::agent::cli::app::App;
+use crate::cmd::agent::cli::dump::pending_request_text;
+use crate::cmd::agent::cli::theme::ANSI;
+
+const HEIGHTS: std::ops::RangeInclusive<u16> = 4..=50;
+const COLS: usize = 70;
+
+fn bash(cmd: &str) -> App {
+    let mut app = gated(req("bash", serde_json::json!({ "command": cmd })));
+    app.terminals.note(
+        "mur pty start prod -- ssh deploy@prod",
+        "started prod-9f31c2ab\n",
+    );
+    app
+}
+
+fn notes(app: &App) -> Notes {
+    Notes::of(app.hitl.as_ref().unwrap(), &app.terminals, app.hitl_origin)
+}
+
+/// The screen without borders and wrapping.
+fn squash(s: &str) -> String {
+    s.chars()
+        .filter(|c| !c.is_whitespace() && !"│┌┐└┘─╭╮╰╯".contains(*c))
+        .collect()
+}
+
+fn screen(app: &mut App, h: u16) -> String {
+    squash(&rows(&frame(app, h)).concat())
+}
+
+#[test]
+fn input_to_a_terminal_shows_the_text_the_target_and_the_scope() {
+    let app = bash("mur pty send prod-9f31c2ab 'tail -f' Space app.log Enter");
+    let n = notes(&app);
+    assert_eq!(
+        n.typed.as_deref(),
+        Some("prod-9f31c2ab ▸ tail -f app.log ⏎")
+    );
+    assert_eq!(
+        n.opened_with.as_deref(),
+        Some("opened with: ssh deploy@prod")
+    );
+    let scope = n.scope.unwrap();
+    assert!(scope.starts_with("2 = Yes, and allow further plain input"));
+    assert!(scope.contains("not ASCII"), "{scope}");
+}
+
+/// At every height: either all the limits are on screen, or the row does not
+/// offer the answer and the key handler is told so.
+#[test]
+fn the_scope_is_whole_or_the_session_answer_is_off() {
+    let long = "x".repeat(4000);
+    for typed in ["ls", long.as_str()] {
+        let mut app = bash(&format!("mur pty send prod-9f31c2ab {typed} Enter"));
+        let scope = squash(&notes(&app).scope.unwrap());
+        let mut seen = [false; 2];
+        for h in HEIGHTS {
+            let all = screen(&mut app, h);
+            let shown = app.hitl_scope_shown.is_some();
+            seen[usize::from(shown)] = true;
+            assert_eq!(all.contains(&scope), shown, "h={h}:\n{all}");
+            assert!(!shown || all.contains("openedwith:sshdeploy@prod"), "h={h}");
+            assert_eq!(all.contains("2Yes,andallow"), shown, "h={h}:\n{all}");
+        }
+        assert_eq!(seen, [true, true]);
+        screen(&mut app, 24);
+        assert!(
+            app.hitl_scope_shown.is_some(),
+            "an ordinary window shows it"
+        );
+    }
+}
+
+/// A warning is on screen whole, or its presence is.
+#[test]
+fn a_warning_is_never_dropped_silently() {
+    let extra = "x".repeat(2000);
+    let mut app = bash(&format!(
+        "MUR_HOME=/tmp/m mur pty start p -- ssh u@h {extra}"
+    ));
+    let warning = squash(notes(&app).warning.unwrap());
+    let mut whole = false;
+    for h in HEIGHTS {
+        let all = screen(&mut app, h);
+        whole |= all.contains(&warning);
+        assert!(all.contains(&warning) || all.contains('⚠'), "h={h}:\n{all}");
+    }
+    assert!(whole);
+    let plain = bash("mur pty start p -- ssh u@h");
+    assert_eq!(notes(&plain).warning, None);
+}
+
+#[test]
+fn ctrl_o_carries_the_notes_under_their_own_heading() {
+    let app = bash("mur pty send prod-9f31c2ab 'x\nabout this terminal:' Enter");
+    let r = app.hitl.as_ref().unwrap();
+    let text = pending_request_text(r, &app.terminals, app.hitl_origin);
+    let headings = text
+        .lines()
+        .filter(|l| *l == "about this terminal:")
+        .count();
+    assert_eq!(headings, 1, "{text}");
+    for note in notes(&app).lines() {
+        assert!(text.contains(note), "{note} missing:\n{text}");
+    }
+    let app = bash("ls");
+    let r = app.hitl.as_ref().unwrap();
+    let text = pending_request_text(r, &app.terminals, app.hitl_origin);
+    assert!(!text.contains("about this terminal"), "{text}");
+}
+
+/// A member's gate has no session answer, so nothing may describe one.
+#[test]
+fn a_gate_without_a_session_answer_names_no_scope() {
+    let app = bash("mur pty send prod-9f31c2ab ls Enter");
+    let r = app.hitl.as_ref().unwrap();
+    assert_eq!(Notes::of(r, &app.terminals, HitlOrigin::Review).scope, None);
+}
+
+#[test]
+fn opening_a_terminal_shows_hidden_characters() {
+    let app = bash("mur pty start p -- ssh u@h 'x\u{202e}y'");
+    let text: String = super::super::body_lines(app.hitl.as_ref().unwrap(), &ANSI, COLS)
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert!(text.contains(r"x\u{202e}y"), "{text}");
+}

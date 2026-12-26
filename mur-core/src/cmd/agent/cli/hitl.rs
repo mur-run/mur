@@ -102,6 +102,19 @@ pub(super) fn commit_hitl_choice(app: &mut App, tx: &mpsc::Sender<StreamMsg>) {
     match choice {
         super::ui::HitlChoice::Once => decide_hitl(app, tx, true),
         super::ui::HitlChoice::Tool => {
+            // An answer for a terminal covers later input, so it counts only
+            // while the panel shows its limits.
+            if let Some(req) = &app.hitl
+                && super::ui::needs_scope(req, app.hitl_origin)
+                && app.hitl_scope_shown.as_deref() != Some(req.hitl_id.as_str())
+            {
+                app.push_system_sev(
+                    "not answered: this window is too small to show what that would allow. \
+                     Make it taller, or press 1 to allow this one call",
+                    app::Severity::Warn,
+                );
+                return;
+            }
             // The grant is computed by the same function that WORDED the row,
             // so what gets stored is exactly what the operator was shown. It
             // used to be `req.tool_name` unconditionally, which is how a

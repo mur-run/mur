@@ -2,7 +2,6 @@
 
 use std::time::{Duration, Instant};
 
-use mur_common::pty_session::terminals::Terminals;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
@@ -15,7 +14,7 @@ use crate::cmd::agent::cli::theme::{ANSI, MUR};
 
 const W: u16 = 80;
 
-fn req(tool: &str, input: serde_json::Value) -> HitlRequest {
+pub(super) fn req(tool: &str, input: serde_json::Value) -> HitlRequest {
     HitlRequest {
         hitl_id: "h1".into(),
         step_id: None,
@@ -42,7 +41,7 @@ fn edit_req() -> HitlRequest {
 }
 
 /// An app with a little history and `r` open in the slot.
-fn gated(r: HitlRequest) -> App {
+pub(super) fn gated(r: HitlRequest) -> App {
     let mut app = App::test_fixture_unpersisted();
     app.width = W;
     for i in 1..=6 {
@@ -53,7 +52,7 @@ fn gated(r: HitlRequest) -> App {
     app
 }
 
-fn frame(app: &mut App, h: u16) -> Buffer {
+pub(super) fn frame(app: &mut App, h: u16) -> Buffer {
     let mut term = Terminal::new(TestBackend::new(W, h)).unwrap();
     term.draw(|f| super::super::render(f, app)).unwrap();
     term.backend().buffer().clone()
@@ -65,7 +64,7 @@ fn row(buf: &Buffer, y: u16) -> String {
         .collect()
 }
 
-fn rows(buf: &Buffer) -> Vec<String> {
+pub(super) fn rows(buf: &Buffer) -> Vec<String> {
     (0..buf.area.height).map(|y| row(buf, y)).collect()
 }
 
@@ -404,54 +403,6 @@ fn countdown_warning_differs_from_the_border_on_every_skin() {
     }
 }
 
-/// The option row is cut to one line, so the panel itself has to say what the
-/// session answer covers, next to the decoded text and where it goes.
-#[test]
-fn input_to_a_terminal_shows_the_text_the_target_and_the_scope() {
-    let input = serde_json::json!({
-        "command": "mur pty send prod-9f31c2ab 'tail -f' Space app.log Enter"
-    });
-    let mut app = gated(req("bash", input));
-    app.terminals.note(
-        "mur pty start prod -- ssh deploy@prod",
-        "started prod-9f31c2ab\n",
-    );
-    let r = app.hitl.as_ref().unwrap();
-    let text: Vec<String> = super::body_lines(r, &app.terminals, &ANSI, 70)
-        .iter()
-        .map(ToString::to_string)
-        .collect();
-    assert_eq!(text[0], "prod-9f31c2ab ▸ tail -f app.log ⏎");
-    assert_eq!(text[1], "opened with: ssh deploy@prod");
-    let all = text.join(" ").replace("  ", " ");
-    assert!(
-        all.contains("2 = Yes, and allow further plain input"),
-        "{all}"
-    );
-    assert!(all.contains("not ASCII"), "{all}");
-    assert!(all.contains("mur pty send"), "{all}");
-}
-
-/// Opening a terminal is decided on this text alone, so nothing in it may
-/// reorder the row, and a variable set beside it is pointed out.
-#[test]
-fn opening_a_terminal_shows_hidden_characters_and_warns_about_extras() {
-    let text = |cmd: &str| -> String {
-        let app = gated(req("bash", serde_json::json!({ "command": cmd })));
-        super::body_lines(app.hitl.as_ref().unwrap(), &app.terminals, &ANSI, 200)
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
-    let plain = text("mur pty start p -- ssh u@h 'x\u{202e}y'");
-    assert!(plain.contains(r"x\u{202e}y"), "{plain}");
-    assert!(!plain.contains("read the whole command"), "{plain}");
-    let extra = text("MUR_HOME=/tmp/m mur pty start p -- ssh u@h");
-    assert!(extra.contains("read the whole command"), "{extra}");
-    assert_eq!(text("ls\npwd").lines().count(), 2);
-}
-
 /// A call as it arrives from the runtime, so `call` is filled in.
 fn wire(tool: &str, input: serde_json::Value) -> HitlRequest {
     HitlRequest::from_params(serde_json::json!({
@@ -464,7 +415,7 @@ fn wire(tool: &str, input: serde_json::Value) -> HitlRequest {
 /// The body with wrapping undone, and a check that no row is too wide.
 fn body(r: &HitlRequest) -> String {
     const COLS: usize = 40;
-    super::body_lines(r, &Terminals::default(), &MUR, COLS)
+    super::body_lines(r, &MUR, COLS)
         .iter()
         .map(|l| {
             assert!(l.width() <= COLS, "row too wide: {l:?}");
@@ -567,7 +518,11 @@ fn ctrl_o_shows_the_whole_call() {
         serde_json::json!({"path": "a", "old_string": "a", "new_string": long, "replace_all": true}),
     );
     let mut app = gated(r.clone());
-    app.overlay_text = Some(crate::cmd::agent::cli::dump::pending_request_text(&r));
+    app.overlay_text = Some(crate::cmd::agent::cli::dump::pending_request_text(
+        &r,
+        &app.terminals,
+        app.hitl_origin,
+    ));
     app.overlay_open = true;
     let all = rows(&frame(&mut app, 40)).join("");
     let text: String = squash(&all).replace('│', "");
