@@ -270,6 +270,21 @@ pub fn audit(
         ));
     }
 
+    // 0d. A cache TTL on a provider whose client never sends one. The entry
+    //     works, but it does not do what its author expects.
+    for (key, e) in &reg.models {
+        if e.cache_ttl.is_some() && !matches!(e.provider.as_str(), "claude" | "anthropic") {
+            out.push(Finding::warn(
+                key.clone(),
+                format!(
+                    "`cache_ttl` is never sent with `provider: {}` — only `claude` and \
+                     `anthropic` send it. Delete the line.",
+                    e.provider
+                ),
+            ));
+        }
+    }
+
     // 1. Registry entries whose model id the catalog has never carried under
     //    any vendor we can name for them. See the module doc for what this does
     //    and does not prove.
