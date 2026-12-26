@@ -198,7 +198,7 @@ pub(super) fn auto_answer(app: &App, req: &HitlRequest, tx: &mpsc::Sender<Stream
         channel_id: None,
     };
     let (home, agent, tx) = (app.home.clone(), app.agent.clone(), tx.clone());
-    let shown = req.shown.clone();
+    let shown = req.shown();
     tokio::spawn(async move {
         let id = call.hitl_id.clone();
         if let Err(e) = respond_hitl(home, agent, id, true, AUTO_SURFACE, shown).await {

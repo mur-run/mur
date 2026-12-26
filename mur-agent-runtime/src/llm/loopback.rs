@@ -124,5 +124,11 @@ mod tests {
                 .to_string();
             assert!(!e.contains("s3cret"), "{bad}: {e}");
         }
+        // A mistyped port is still an http URL, so the message must not deny it.
+        let e = validate_loopback_base_url("http://127.0.0.1:port/v1", "/v1")
+            .unwrap_err()
+            .to_string();
+        assert!(!e.contains("not an http URL"), "{e}");
+        assert!(e.contains("invalid port"), "{e}");
     }
 }

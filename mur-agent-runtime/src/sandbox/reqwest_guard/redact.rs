@@ -15,6 +15,6 @@ pub fn error_with_origin(e: &reqwest::Error) -> String {
 pub fn url_origin(raw: &str) -> String {
     match reqwest::Url::parse(raw).map(|u| u.origin()) {
         Ok(origin) if origin.is_tuple() => origin.ascii_serialization(),
-        _ => "(not an http URL)".into(),
+        _ => "(not a valid http URL)".into(),
     }
 }

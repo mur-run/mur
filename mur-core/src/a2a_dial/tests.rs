@@ -387,10 +387,10 @@ fn no_surface_sends_the_token_with_its_answer() {
                 home.to_path_buf(),
                 // Typed in another case: signed for the name on disk.
                 "Alice".into(),
-                req.hitl_id,
+                req.hitl_id.clone(),
                 allow,
                 "cli",
-                req.shown,
+                req.shown(),
             ))
             .unwrap();
         });

@@ -280,6 +280,13 @@
   color: var(--text-primary, #e0e0e0);
   margin-bottom: 4px;
 }
+/* Wrapped and never clipped: the person approves all of this text. */
+.hitl-args {
+  margin: 0 0 8px;
+  font-size: 11px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 .hitl-card__input {
   font-size: 11px;
   font-family: monospace;

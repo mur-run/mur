@@ -333,6 +333,12 @@ pub(super) async fn event_loop(
             .as_ref()
             .map(|f| TokioInstant::from_std(f.next_poll))
             .unwrap_or_else(|| TokioInstant::from_std(StdInstant::now()));
+        // This pane's own channel, on its own deadline for the same reason.
+        let live_wake = app.next_live_poll();
+        let live_armed = live_wake.is_some();
+        let live_at = live_wake
+            .map(TokioInstant::from_std)
+            .unwrap_or_else(|| TokioInstant::from_std(StdInstant::now()));
         // Fleet rail: cheap when nothing moved (two metadata calls), and only
         // forces a redraw when the folded view actually changed.
         if let Some(rail) = app.fleet.as_mut()
@@ -400,6 +406,9 @@ pub(super) async fn event_loop(
             _ = tokio::time::sleep(Duration::from_millis(SPINNER_MS)), if review::keys::cancel_pending(app) => {}
             _ = tokio::time::sleep_until(follow_at), if follow_armed => {
                 app.poll_follow(StdInstant::now());
+            }
+            _ = tokio::time::sleep_until(live_at), if live_armed => {
+                app.poll_live(StdInstant::now());
             }
             // Wake at the rail's next-poll deadline; the poll itself already
             // ran at the top of THIS iteration and gates on the same
