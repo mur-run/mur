@@ -305,7 +305,8 @@ pub struct LlmResponse {
     /// smaller. Backends without a cache report the two splits as zero.
     pub input_tokens: u64,
     pub output_tokens: u64,
-    /// Prompt tokens written to the provider cache this call (billed ~1.25x).
+    /// Prompt tokens written to the provider cache this call (billed ~1.25x input,
+    /// 2x under `cache_ttl: 1h`).
     pub cache_creation_input_tokens: u64,
     /// Prompt tokens served from the provider cache this call (billed ~0.1x).
     /// Zero on every call of a turn means caching is silently off — the API
