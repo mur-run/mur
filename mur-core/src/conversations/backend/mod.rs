@@ -40,6 +40,8 @@ pub struct ChatRequest<'a> {
 #[derive(Debug, Clone)]
 pub struct ChatResponse {
     pub text: String,
+    /// The provider stopped at the output token limit, so `text` is cut off.
+    pub truncated: bool,
     pub usage: Usage,
 }
 

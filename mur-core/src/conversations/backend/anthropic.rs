@@ -55,11 +55,13 @@ impl AnthropicBackend {
 
 // ── Wire types ──────────────────────────────────────────────────────────────
 
+/// `stop_reason` of a reply cut off at `max_tokens`.
+const STOP_MAX_TOKENS: &str = "max_tokens";
+
 #[derive(Debug, Deserialize)]
 struct ApiResponse {
     content: Vec<ApiContentBlock>,
     usage: ApiUsage,
-    #[allow(dead_code)] // future telemetry
     #[serde(default)]
     stop_reason: Option<String>,
 }
@@ -187,6 +189,7 @@ impl ChatBackend for AnthropicBackend {
 
         Ok(ChatResponse {
             text,
+            truncated: parsed.stop_reason.as_deref() == Some(STOP_MAX_TOKENS),
             usage: Usage {
                 input_tokens: parsed.usage.input_tokens,
                 output_tokens: parsed.usage.output_tokens,

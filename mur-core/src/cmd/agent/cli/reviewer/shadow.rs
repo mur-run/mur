@@ -18,7 +18,7 @@ use mur_common::hitl::reviewer::{ReviewerMode, SkipReason};
 use mur_common::hitl::tool_tier::classify_with_trigger;
 use serde_json::{Value, json};
 
-use super::client::{ReviewerModel, model_from_registry, review};
+use super::client::{ReviewFailure, ReviewerModel, model_from_registry, review};
 use crate::cmd::agent::cli::app::App;
 use crate::cmd::agent::cli::stream::HitlRequest;
 
@@ -219,6 +219,15 @@ fn spawn_shadow(app: &mut App, task_id: &str, req: &HitlRequest, msgs: Vec<Strin
         };
         let (reply, v) = match review(model.as_ref(), &model_id, timeout, user).await {
             Ok(r) => r,
+            Err(ReviewFailure::Truncated) => {
+                // A runtime older than this code rejects it before using up
+                // the gate's one record; the code it does know still counts.
+                if let Err(e) = sink.send_skip(skip(SkipReason::ReplyTruncated)).await {
+                    tracing::debug!(error = %e, "retrying the skip as off_schema");
+                    send_skip(sink.as_ref(), skip(SkipReason::OffSchema)).await;
+                }
+                return;
+            }
             Err(f) => return send_skip(sink.as_ref(), skip(f.skip_reason())).await,
         };
         let params = json!({

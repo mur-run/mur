@@ -218,6 +218,7 @@ mod tests {
             }
             Ok(ChatResponse {
                 text: "ok".into(),
+                truncated: false,
                 usage: Usage {
                     input_tokens: 0,
                     output_tokens: 0,
@@ -448,6 +449,7 @@ mod tests {
             // Final attempt succeeds.
             Ok(ChatResponse {
                 text: "ok".into(),
+                truncated: false,
                 usage: Usage {
                     input_tokens: 0,
                     output_tokens: 0,

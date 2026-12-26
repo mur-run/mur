@@ -11,10 +11,11 @@ use crate::hitl::RiskTier;
 /// rewording cannot silently drop the warning.
 pub const UNTRUSTED_MARKER: &str = "UNTRUSTED";
 
-/// The verdict is one short JSON object; anything longer is a parse error.
-/// Shared by the production call and the offline eval so both send the
-/// same request.
-pub const REVIEWER_MAX_TOKENS: u32 = 256;
+/// Output budget for one verdict. The JSON itself is short, but a model that
+/// thinks spends the same budget on it first: at 256 some verdicts were cut
+/// off mid-object. Shared by the production call and the offline eval so both
+/// send the same request.
+pub const REVIEWER_MAX_TOKENS: u32 = 1024;
 /// Requested sampling temperature for the verdict, shared the same way.
 /// Not a determinism guarantee: models that reject sampling params get no
 /// temperature at all (the backend drops it), so their verdicts are sampled
