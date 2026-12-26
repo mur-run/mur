@@ -351,6 +351,12 @@ impl App {
                 (true, _, _) => super::super::step::CallOutcome::Ok,
                 (false, _, _) => super::super::step::CallOutcome::Failed,
             };
+            if let (true, Some(cmd)) = (
+                ok,
+                mur_common::hitl::intent::command(&card.name, Some(&card.args)),
+            ) {
+                self.terminals.note(cmd, &output);
+            }
             card.complete(outcome, output, truncated, full_len, error, duration_ms);
         }
     }

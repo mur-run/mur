@@ -118,6 +118,11 @@ created_at: "2026-12-22T00:00:00+00:00"
 updated_at: "2026-12-22T00:00:00+00:00"
 "#;
 
+/// The `bash` rule in [`PROFILE`], and the same with network commands waived.
+const BASH_ALLOW: &str = "  - pattern: bash\n    policy: allow\n";
+const BASH_ALLOW_EGRESS: &str =
+    "  - pattern: bash\n    policy: allow\n    bypass_builtin_tier_floor: network-egress\n";
+
 fn quoted(paths: &[&Path]) -> String {
     paths
         .iter()
@@ -464,9 +469,7 @@ async fn a_broker_that_dies_under_a_running_agent_is_reaped_and_reported() {
 }
 
 /// A `mur pty start` session survives the bash call that made it, and ends
-/// with the agent even when the runtime is SIGKILLed. Release builds refuse
-/// `start` (`ensure_sessions_available`).
-#[cfg_attr(not(debug_assertions), ignore = "release builds have no sessions")]
+/// with the agent even when the runtime is SIGKILLed.
 #[tokio::test]
 async fn a_session_outlives_its_bash_call_but_not_the_agent() {
     let Some((bin, mur)) = binaries() else {
@@ -474,7 +477,10 @@ async fn a_session_outlives_its_bash_call_but_not_the_agent() {
     };
     let tmp = TempDir::new().unwrap();
     let root = tmp.path().canonicalize().unwrap();
-    let (mut child, mut s) = start_agent(&bin, &mur, &root, &profile(true, &mur, &[], &[]));
+    // Nobody can answer here, so the owner's standing waiver stands in for a
+    // person. The next test shows what happens without it.
+    let waived = profile(true, &mur, &[], &[]).replace(BASH_ALLOW, BASH_ALLOW_EGRESS);
+    let (mut child, mut s) = start_agent(&bin, &mur, &root, &waived);
     let m = mur.display();
     let out = s
         .bash(
@@ -482,13 +488,21 @@ async fn a_session_outlives_its_bash_call_but_not_the_agent() {
             &format!("'{m}' pty start s -- sh -c 'echo pid=$$.; read x; echo got=$x.; read y'"),
         )
         .await;
-    assert!(out.contains("started s"), "{out}");
+    let name = out
+        .split_once("started ")
+        .and_then(|(_, r)| {
+            r.split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+                .next()
+        })
+        .filter(|n| n.starts_with("s-l"))
+        .unwrap_or_else(|| panic!("no session name in {out}"))
+        .to_owned();
     let out = s
         .bash(
             2,
             &format!(
-                "'{m}' pty send s hello Enter && '{m}' pty wait s --for '^got=hello' \\
-                 && '{m}' pty capture s"
+                "'{m}' pty send {name} hello Enter && '{m}' pty wait {name} --for '^got=hello' \\
+                 && '{m}' pty capture {name}"
             ),
         )
         .await;
@@ -510,6 +524,30 @@ async fn a_session_outlives_its_bash_call_but_not_the_agent() {
         );
         tokio::time::sleep(POLL).await;
     }
+}
+
+/// With only `bash: allow`, opening a terminal on this machine is not asked
+/// about, but typing into one is: with nobody to ask, nothing is typed.
+#[tokio::test]
+async fn typing_into_a_session_needs_an_answer() {
+    let Some((bin, mur)) = binaries() else {
+        return;
+    };
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let (_child, mut s) = start_agent(&bin, &mur, &root, &profile(true, &mur, &[], &[]));
+    let m = mur.display();
+    let out = s
+        .bash(1, &format!("'{m}' pty start s -- sh -c 'read x'"))
+        .await;
+    assert!(out.contains("started s-l"), "{out}");
+    let out = s
+        .bash(2, &format!("'{m}' pty send s-l9f31c2ab hello Enter"))
+        .await;
+    assert!(
+        out.contains("needs approval") && out.contains("--wait-approval"),
+        "{out}"
+    );
 }
 
 /// `mur agent runtime-doctor` over the MUR home `root`, both streams.

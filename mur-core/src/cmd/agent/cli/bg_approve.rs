@@ -24,7 +24,9 @@ use super::bg_turn::{Parked, ParkedCall, WAITING_MARKER, fetch_parked};
 use super::recover::{HitlFailure, classify_hitl_failure, is_conversation_busy};
 use super::stream::{StreamMsg, hitl_respond_params};
 use crate::a2a_dial::dial_answer;
-use crate::cmd::agent::hitl_pending::{fetch_call, unique_prefix_len};
+use crate::cmd::agent::hitl_pending::{
+    call_to_approve, fetch_call, indented, may_allow, shown_detail, unique_prefix_len,
+};
 
 /// Recorded as the answering surface: a person typed the command.
 const SURFACE: &str = mur_common::hitl::surface::CLI_SURFACE;
@@ -103,10 +105,14 @@ pub(super) fn answer_lines<'a>(
     calls
         .map(|c| {
             let id = short(&c.hitl_id, width);
-            format!(
+            let line = format!(
                 "  {WAITING_MARKER} {} — /approve {id}   (or /deny {id})",
                 what(c)
-            )
+            );
+            match shown_detail(&c.label, c.detail.as_deref()) {
+                Some(d) => format!("{line}\n{}", indented(&d)),
+                None => line,
+            }
         })
         .collect()
 }
@@ -164,6 +170,15 @@ pub(super) async fn dispatch(app: &mut App, id: Option<String>, allow: bool) {
             ));
         }
     };
+    let detail = shown_detail(&call.label, call.detail.as_deref());
+    if let (true, Some(d)) = (allow, &detail)
+        && let Err(why) = may_allow(d)
+    {
+        return app.push_system(format!("not approved — {why}\n{}", indented(d)));
+    }
+    let said = detail
+        .map(|d| format!("\n{}", indented(&d)))
+        .unwrap_or_default();
     let seen = seen_hash(app, &call.hitl_id);
     let shown = match (allow, seen) {
         (true, None) => return show_call(app, &call).await,
@@ -177,8 +192,8 @@ pub(super) async fn dispatch(app: &mut App, id: Option<String>, allow: bool) {
         Err(e) => Err(e.to_string()),
     };
     match result {
-        Ok(()) if allow => app.push_system(format!("approved — {}", what(&call))),
-        Ok(()) => app.push_denied(format!("denied — {}", what(&call))),
+        Ok(()) if allow => app.push_system(format!("approved — {}{said}", what(&call))),
+        Ok(()) => app.push_denied(format!("denied — {}{said}", what(&call))),
         Err(e) => app.push_system(failure_note(&call, &e)),
     }
 }
@@ -194,17 +209,18 @@ async fn show_call(app: &mut App, parked: &ParkedCall) {
     let (h, a, id) = (app.home.clone(), app.agent.clone(), parked.hitl_id.clone());
     let got = tokio::task::spawn_blocking(move || fetch_call(&h, &a, &id)).await;
     match got {
-        Ok(Ok(call)) => note_shown(app, &parked.hitl_id, &call),
+        Ok(Ok(call)) => note_shown(app, parked, &call),
         Ok(Err(e)) => app.push_system(failure_note(parked, &format!("{e:#}"))),
         Err(e) => app.push_system(failure_note(parked, &e.to_string())),
     }
 }
 
-fn note_shown(app: &mut App, hitl_id: &str, call: &serde_json::Value) {
+fn note_shown(app: &mut App, parked: &ParkedCall, call: &serde_json::Value) {
     use mur_common::hitl::shown;
+    let hitl_id = &parked.hitl_id;
     app.push_system(format!(
         "not approved yet — this is the whole call:\n{}\n/approve {hitl_id}   (or /deny {hitl_id})",
-        shown::render(call)
+        call_to_approve(call, parked.detail.as_deref())
     ));
     app.approve_shown = Some((hitl_id.to_string(), shown::of_call(call)));
 }
@@ -249,6 +265,7 @@ pub(crate) fn respond_for_test(
         hitl_id: hitl_id.into(),
         tool_name: "bash".into(),
         label: "bash: ls".into(),
+        detail: None,
         channel_id: None,
     };
     let shown = Some(shown.to_string());

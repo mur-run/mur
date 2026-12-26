@@ -447,7 +447,6 @@ Part of the [FreeBSD platform compatibility audit](../freebsd-audit.md). Every r
 | `mur-core/src/cmd/project/worker.rs` | `// Try notify-send on Linux` | `mur` CLI path | `portable` | No source change identified; native workspace tests verify the existing fallback. | Task 6 |
 | `mur-core/src/cmd/project/worker.rs` | `#[cfg(target_os = "linux")]` | `mur` CLI path | `portable` | No source change identified; native workspace tests verify the existing fallback. | Task 6 |
 | `mur-core/src/cmd/project/worker.rs` | `let _ = std::process::Command::new("notify-send")` | `mur` CLI path | `portable` | No source change identified; native workspace tests verify the existing fallback. | Task 6 |
-| `mur-core/src/cmd/pty/mod.rs` | `cfg!(debug_assertions),` | `mur` CLI path | `portable` | Build-profile check, not a platform check: release builds refuse terminal sessions on every target. No FreeBSD change needed. | Task 6 |
 | `mur-core/src/cmd/session.rs` | `let cmd = if cfg!(target_os = "macos") {` | `mur` CLI path | `portable` | No source change identified; native workspace tests verify the existing fallback. | Task 6 |
 | `mur-core/src/cmd/session.rs` | `} else if cfg!(target_os = "windows") {` | `mur` CLI path | `portable` | No source change identified; native workspace tests verify the existing fallback. | Task 6 |
 | `mur-core/src/cmd/session.rs` | `if cfg!(target_os = "windows") {` | `mur` CLI path | `portable` | No source change identified; native workspace tests verify the existing fallback. | Task 6 |

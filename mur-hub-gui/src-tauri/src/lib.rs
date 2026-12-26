@@ -170,6 +170,7 @@ pub fn run() {
         .manage(AgentState(Mutex::new(Vec::new())))
         .manage(chat::ChatRegistryState::default())
         .manage(session_allow::SessionAllowState::default())
+        .manage(session_allow::TerminalsState::default())
         .manage(SupervisorState(supervisor))
         .manage(override_restart::jobs::OverrideJobs::default())
         .manage(onboarding::spec::WizardSpecState::default())

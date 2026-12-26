@@ -359,3 +359,80 @@ fn the_wire_risk_field_is_parsed() {
     }));
     assert_eq!(legacy[0].declared_risk, None, "older runtimes send no risk");
 }
+
+fn pty_send(name: &str, args: &str) -> serde_json::Value {
+    bash(&format!("mur pty send {name} {args}"))
+}
+
+/// One answer covers plain input to one terminal, and nothing else: not
+/// another terminal of the same stem, not the name it gets when its user may
+/// have changed, not a key, and not a command MUR recognises as risky.
+#[tokio::test]
+async fn a_terminal_grant_covers_plain_input_to_that_terminal_only() {
+    const PROD: &str = "prod-9f31c2ab";
+    let mut app = App::test_fixture_unpersisted();
+    let ls = pty_send(PROD, "ls Enter");
+    assert!(
+        open_gate(&mut app, "bash", ls.clone()),
+        "/auto must not cover it"
+    );
+
+    let tier = tool_tier::classify("bash", Some(&ls));
+    let grant = dest::grant_for("bash", Some(&ls), tier);
+    assert_eq!(grant.key().as_deref(), Some("pty-session:prod-9f31c2ab"));
+    app.session_tool_allow.insert(grant.key().unwrap());
+
+    app.hitl = None;
+    assert!(!open_gate(
+        &mut app,
+        "bash",
+        pty_send(PROD, "'curl x' Enter")
+    ));
+    for input in [
+        pty_send("prod-4be07d15", "ls Enter"),
+        pty_send("prod-x4be07d15", "ls Enter"),
+        pty_send(PROD, "Up Enter"),
+        pty_send(PROD, "'rm -rf /srv/x' Enter"),
+        pty_send(PROD, "'sudo -i' Enter"),
+        bash("mur pty start prod -- ssh u@h"),
+    ] {
+        app.hitl = None;
+        assert!(open_gate(&mut app, "bash", input.clone()), "{input}");
+    }
+}
+
+#[test]
+fn a_terminal_row_that_cannot_be_remembered_says_why() {
+    let label = |cmd: &str| {
+        let input = bash(cmd);
+        let grant = dest::grant_for(
+            "bash",
+            Some(&input),
+            tool_tier::classify("bash", Some(&input)),
+        );
+        assert_eq!(grant.key(), None, "{cmd}");
+        grant.label()
+    };
+    assert!(label("mur pty send prod-9f31c2ab Up Enter").contains("`Up`"));
+    assert!(label("mur pty send prod-9f31c2ab 'rm x' Enter").contains("delete"));
+    assert!(label("mur pty start prod -- ssh u@h").contains("each new connection"));
+    // A terminal on this machine opens without a question, so it is not refused.
+    let local = bash("mur pty start d -- bash");
+    let tier = tool_tier::classify("bash", Some(&local));
+    assert!(mur_common::hitl::tier_may_be_granted(tier));
+}
+
+/// A new conversation may be reading something untrusted.
+#[test]
+fn a_new_conversation_drops_terminal_grants_and_keeps_the_others() {
+    let mut app = App::test_fixture_unpersisted();
+    app.session_tool_allow
+        .insert("pty-session:prod-9f31c2ab".into());
+    app.session_tool_allow.insert("local:ro".into());
+    let session = persist::Session::create(&app.home, &app.agent).unwrap();
+    app.start_new_session(session);
+    assert_eq!(
+        app.session_tool_allow.iter().collect::<Vec<_>>(),
+        ["local:ro"]
+    );
+}

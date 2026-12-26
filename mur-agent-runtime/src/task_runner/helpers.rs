@@ -376,10 +376,17 @@ pub(crate) const NO_WORKAROUND: &str = "do not get the same effect through anoth
 
 /// Message for [`HITL_APPROVAL_REQUIRED`]. The remembered decision written
 /// by that approval is what lets the resend through — no permission changes.
-pub(crate) fn approval_required_message(reason: Option<&str>) -> String {
+/// `asks_every_time` = no answer is remembered, so resending cannot help.
+pub(crate) fn approval_required_message(reason: Option<&str>, asks_every_time: bool) -> String {
     let why = reason.map(str::trim).filter(|r| !r.is_empty());
-    let resend = "approve it once there (the answer is remembered for this exact call), \
-                  then resend the same request";
+    let resend = if asks_every_time {
+        "terminal input and new terminals are asked about every time, so no earlier answer \
+         counts; use `mur agent send --wait-approval` or a murmur window, where the user can \
+         answer while it waits"
+    } else {
+        "approve it once there (the answer is remembered for this exact call), \
+         then resend the same request"
+    };
     match why {
         Some(r) => format!("tool call needs approval: {r}; {resend}. {NO_WORKAROUND}"),
         None => format!("tool call needs approval; {resend}. {NO_WORKAROUND}"),

@@ -9,6 +9,9 @@
 //! holds by construction — including the status-only form, where the status
 //! bar names the tool and the keys.
 
+use crate::cmd::agent::cli::dest::{Grant, grant_for};
+use mur_common::pty_session::card::{Card, start_warning};
+use mur_common::pty_session::terminals::Terminals;
 use std::time::{Duration, Instant};
 
 use mur_common::hitl::shown;
@@ -117,7 +120,7 @@ pub(super) fn approval_form(app: &App, total_h: u16, avail: u16) -> Option<Panel
     let req = app.hitl.as_ref()?;
     let width = app.width.max(1);
     let options = hitl_choices(app.hitl_origin).len() as u16;
-    let body = body_lines(req, app.theme, inner_cols(width));
+    let body = body_lines(req, &app.terminals, app.theme, inner_cols(width));
     Some(panel_form(body.len() as u16, options, avail, total_h))
 }
 
@@ -228,14 +231,16 @@ fn target_of(input: &Value) -> Option<String> {
 /// - `bash`: the command, then its other arguments;
 /// - anything else: one `key: value` entry per argument.
 ///
-/// The runtime's own `prompt` and `risk`, when it sent them, come last.
+/// The runtime's own `prompt` and `risk`, when it sent them, come last. A call
+/// about a terminal starts with [`terminal_notes`].
 pub(super) fn body_lines(
     req: &HitlRequest,
+    terminals: &Terminals,
     theme: &'static Theme,
     cols: usize,
 ) -> Vec<Line<'static>> {
     let input = &req.tool_input;
-    let mut out = Vec::new();
+    let mut out = terminal_notes(req, terminals, theme, cols);
     if let Some(diff) = crate::cmd::agent::cli::diff::edit_diff_lines(&req.tool_name, input, theme)
     {
         out.extend(diff.into_iter().flat_map(|l| wrap_diff_row(l, cols)));
@@ -270,6 +275,35 @@ pub(super) fn body_lines(
         if let Some(v) = req.call.get(k).filter(|v| !v.is_null()) {
             out.extend(field_lines(k, v, cols, theme));
         }
+    }
+    out
+}
+
+/// What the call itself does not say about a terminal, drawn above it so that
+/// folding a long call cannot hide it: the decoded input, where it goes, the
+/// warnings, and what the session answer would cover (an option row is cut to
+/// one line, too short for its limits). Empty for any other call.
+fn terminal_notes(
+    req: &HitlRequest,
+    terminals: &Terminals,
+    theme: &'static Theme,
+    cols: usize,
+) -> Vec<Line<'static>> {
+    let row = |s: &str, style| hanging_wrap(&shown::escape(s), cols, style);
+    let Some(card) = Card::of(&req.tool_name, &req.tool_input, terminals) else {
+        return mur_common::hitl::intent::command(&req.tool_name, Some(&req.tool_input))
+            .and_then(start_warning)
+            .map(|w| row(w, theme.warn))
+            .unwrap_or_default();
+    };
+    let mut out = row(&card.typed, theme.text);
+    out.extend(row(&card.opened_with, theme.muted));
+    if let Some(warning) = card.warning {
+        out.extend(row(warning, theme.warn));
+    }
+    let grant = grant_for(&req.tool_name, Some(&req.tool_input), req.tier());
+    if let Grant::PtySession(scope) = &grant {
+        out.extend(row(&format!("2 = {}", scope.label()), theme.muted));
     }
     out
 }
@@ -424,11 +458,7 @@ fn option_label(
         HitlChoice::Deny => deny_label(origin, composer, selected),
         HitlChoice::Once => "Yes".to_string(),
         HitlChoice::Tool | HitlChoice::All => {
-            let grant = crate::cmd::agent::cli::dest::grant_for(
-                &req.tool_name,
-                Some(&req.tool_input),
-                req.tier(),
-            );
+            let grant = grant_for(&req.tool_name, Some(&req.tool_input), req.tier());
             shown::inline(&choice.label(&grant))
         }
     }
@@ -546,7 +576,7 @@ pub(super) fn render_approval(f: &mut Frame, app: &App, area: Rect, form: PanelF
     let cols = inner_cols(area.width);
     let mut lines: Vec<Line<'static>> = Vec::new();
     if let PanelForm::Full { body } = form {
-        let all = body_lines(req, theme, cols);
+        let all = body_lines(req, &app.terminals, theme, cols);
         lines.extend(fold(all, usize::from(body), theme));
         lines.push(Line::default());
     } else {

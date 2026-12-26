@@ -330,6 +330,7 @@ pub struct TaskRunner {
     /// #2581: refused `Destructive` calls per turn, inherited along the
     /// conversation. Outlives the turn on purpose.
     denial_ledger: denial_ledger::DenialLedger,
+    terminals: crate::tools::guarded::SharedTerminals,
     /// #2175: see [`PendingWrappers`].
     pending_wrappers: PendingWrappers,
     /// Per-turn steering channels keyed by task id. A running agentic loop

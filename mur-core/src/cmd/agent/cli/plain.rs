@@ -3,6 +3,8 @@
 
 use super::*;
 use mur_common::hitl::surface::{AUTO_SURFACE, CLI_SURFACE};
+use mur_common::pty_session::card::{Card, summary_of, terminal_lines};
+use mur_common::pty_session::terminals::Terminals;
 
 /// Pipe-safe fallback: read a line from stdin, stream the reply as plain text to
 /// stdout, repeat. No ANSI, no TUI. Threads conversation context across turns.
@@ -30,6 +32,7 @@ pub(super) fn run_plain(
     // Tools the operator granted with `[a]` this session. Plain mode had no
     // such set, so `[a]lways` approved exactly one call — the prompt said one
     // thing and the code did another.
+    let terminals: RefCell<Terminals> = RefCell::default();
     let session_allow: RefCell<std::collections::HashSet<String>> =
         RefCell::new(Default::default());
     // One denial notice per (server, host) per session, as in the TUI.
@@ -76,6 +79,7 @@ pub(super) fn run_plain(
         let streamed = Cell::new(false);
         // Track step_id → name from Started events so Completed can print the name.
         let step_names: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
+        let bash_calls: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
 
         let result = crate::a2a_dial::dial_message_streaming(
             home,
@@ -158,6 +162,10 @@ pub(super) fn run_plain(
                             let _ = writeln!(o, "  [{tier:?} — above the auto ceiling, asking]");
                         }
                         let _ = write!(o, "  tool approval:\n{}", stream::call_text(hitl));
+                        let input = hitl.get("tool_input").unwrap_or(&serde_json::Value::Null);
+                        for line in terminal_notes(tool, input, &terminals.borrow(), tier) {
+                            let _ = writeln!(o, "    {}", super::scrub::scrub_str(&line));
+                        }
                         let _ = write!(o, "  [y]es / [a]lways / [n]o? ");
                         let _ = o.flush();
                         let mut ans = String::new();
@@ -231,6 +239,12 @@ pub(super) fn run_plain(
                             .and_then(serde_json::Value::as_str)
                             .map(str::to_string)
                             .unwrap_or_else(|| args.to_string());
+                        if let Some(cmd) = mur_common::hitl::intent::command(&name, Some(&args)) {
+                            bash_calls
+                                .borrow_mut()
+                                .insert(step_id.clone(), cmd.to_owned());
+                        }
+                        let hint_raw = summary_of(&hint_raw).unwrap_or(hint_raw);
                         let hint: String = hint_raw.chars().take(PLAIN_STEP_HINT_MAX).collect();
                         step_names
                             .borrow_mut()
@@ -247,8 +261,12 @@ pub(super) fn run_plain(
                         step_id,
                         ok,
                         duration_ms,
+                        output,
                         ..
                     } => {
+                        if let (true, Some(cmd)) = (ok, bash_calls.borrow_mut().remove(&step_id)) {
+                            terminals.borrow_mut().note(&cmd, &output);
+                        }
                         let glyph = if ok { '✔' } else { '✗' };
                         let name = step_names
                             .borrow()
@@ -349,61 +367,27 @@ fn undelivered_note(tool: &str, err: &str) -> String {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn a_plain_prompt_shows_the_whole_call() {
-        let command = format!(
-            "echo {}; rm -rf ./x; echo {}",
-            "a".repeat(400),
-            "b".repeat(400)
-        );
-        let text = stream::call_text(&json!({
-            "tool_name": "bash",
-            "tool_input": { "command": command, "cwd": "/srv" },
-        }));
-        assert!(text.contains(&command), "{text}");
-        assert!(text.contains("tool_input.cwd: /srv"), "{text}");
+/// What the whole call does not say about a terminal: the decoded input and
+/// where it goes, the host-check warning, and what `[a]` would cover. Empty
+/// for a call that neither types into nor opens one.
+fn terminal_notes(
+    tool: &str,
+    input: &serde_json::Value,
+    terminals: &Terminals,
+    tier: mur_common::hitl::RiskTier,
+) -> Vec<String> {
+    let Some(mut lines) = terminal_lines(tool, input, terminals) else {
+        return Vec::new();
+    };
+    if Card::of(tool, input, terminals).is_none() {
+        // The raw command, which the call above already shows in full.
+        lines.remove(0);
     }
-
-    /// Only the first of several calls used to be asked about; the rest hung
-    /// until the runtime's timeout denied them.
-    #[test]
-    fn every_call_of_a_batch_is_answered_on_its_own_id() {
-        let ids = |v: &serde_json::Value| -> Vec<String> {
-            stream::gated_calls(v)
-                .iter()
-                .map(|c| c["hitl_id"].as_str().unwrap().to_string())
-                .collect()
-        };
-        let batch = json!({
-            "hitl_id": "h1",
-            "tool_name": "bash",
-            "calls": [{ "hitl_id": "h1" }, { "hitl_id": "h2" }, { "hitl_id": "h3" }],
-        });
-        assert_eq!(ids(&batch), ["h1", "h2", "h3"]);
-        // A runtime that predates `calls`, and one that sends it empty.
-        assert_eq!(ids(&json!({ "hitl_id": "h1" })), ["h1"]);
-        assert_eq!(ids(&json!({ "hitl_id": "h1", "calls": [] })), ["h1"]);
-    }
-
-    #[test]
-    fn a_stale_runtime_is_reported_with_its_fix() {
-        let err = "agent 'qa' is running a stale runtime (proto 9, build x); \
-                   Run 'mur agent restart qa' to apply the installed runtime.";
-        let note = undelivered_note("bash", err);
-        assert!(note.contains("failed to deliver"), "{note}");
-        assert!(note.contains("mur agent restart qa"), "{note}");
-    }
-
-    #[test]
-    fn an_answer_given_elsewhere_is_not_called_a_failure() {
-        let err = r#"agent 'qa' returned error: {"code":-32014,"message":"approval already answered: approved"}"#;
-        let note = undelivered_note("bash", err);
-        assert!(note.contains("approved in another session"), "{note}");
-        assert!(!note.contains("failed"), "{note}");
-    }
+    let grant = dest::grant_for(tool, Some(input), tier);
+    lines.push(format!("[a] = {}", grant.label()));
+    lines
 }
+
+#[cfg(test)]
+#[path = "plain_tests.rs"]
+mod tests;

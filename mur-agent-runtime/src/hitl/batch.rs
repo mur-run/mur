@@ -37,6 +37,8 @@ pub struct PendingCall {
     /// profile `risk:` or intent raise. The reviewer's eligibility compares it
     /// with the final tier (spec §4 rule 1).
     pub static_risk: mur_common::hitl::RiskTier,
+    /// What a person answering elsewhere is shown; see `ParkedCall::detail`.
+    pub detail: Option<String>,
     /// Where the gate put this call for the reviewer (spec §4, shadow-skip
     /// §6.1). Shadow mode reports it on the wire; nothing here acts on it.
     pub reviewer: ReviewerTriage,
@@ -171,6 +173,7 @@ impl BatchGate<'_> {
             task_id: self.task_id.to_string(),
             tool_name: c.tool_name.clone(),
             label: mur_common::hitl::label::decision_label(&c.tool_name, &c.tool_input),
+            detail: c.detail.clone(),
             parked_at: now,
             expires_at: now + chrono::Duration::from_std(wait).unwrap_or(chrono::Duration::MAX),
             // Asked from inside the turn's generation, where the channel
@@ -535,8 +538,12 @@ pub fn pending(
         action_hash: chat_action_hash(&call.tool_name, &call.input, agent),
         tool_name: call.tool_name.clone(),
         tool_input: call.input.clone(),
-        one_shot: false,
+        one_shot: mur_common::hitl::tool_tier::pty::asks_every_time(
+            &call.tool_name,
+            Some(&call.input),
+        ),
         static_risk: mur_common::hitl::tool_tier::classify(&call.tool_name, Some(&call.input)),
+        detail: None,
         reviewer: ReviewerTriage::OutOfScope,
     }
 }
@@ -561,6 +568,7 @@ mod tests {
 
     fn call(id: &str) -> PendingCall {
         PendingCall {
+            detail: None,
             call_id: id.into(),
             step_id: format!("step-{id}"),
             tool_name: "bash".into(),

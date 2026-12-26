@@ -94,6 +94,8 @@ const EGRESS_HEADS: &[&str] = &[
     // `nc`. It was missing, so it fell to the `Write` fallback.
     "socat",
     "ssh",
+    "slogin",
+    "mosh",
     "http",
     "httpie",
     "aws",
@@ -273,12 +275,12 @@ fn classify_unfloored(tool_name: &str, tool_input: Option<&Value>) -> (RiskTier,
 /// runs an interpreter or a shell — the spelling an agent refused `rm -rf`
 /// reached for. Adds no prompt in a turn nobody has said no in; the gate
 /// decides when the turn is marked, this only says which calls it lifts.
+///
+/// A `mur pty send` counts too: it types into a shell, where the refused
+/// command has as many other spellings.
 pub fn escalates_after_denial(tool_name: &str, tool_input: Option<&Value>) -> bool {
-    tool_name == "bash"
-        && tool_input
-            .and_then(|v| v.get("command"))
-            .and_then(Value::as_str)
-            .is_some_and(super::opaque_shell::runs_interpreter)
+    super::intent::command(tool_name, tool_input)
+        .is_some_and(|c| super::opaque_shell::runs_interpreter(c) || pty::sends(c))
 }
 
 /// `mcp__server__tool` → `tool`. An MCP server must not lower a tool's tier by
@@ -293,22 +295,42 @@ fn leaf(name: &str) -> &str {
 /// (`--force`) or `opaque_shell`. `None` = the `Write` fallback.
 fn classify_bash_trigger(cmd: &str) -> (RiskTier, Option<String>) {
     let cmd = cmd.trim();
-    // Only the segments NOT proved read-only are scanned for heads: the
-    // arguments of a proved read are data (`grep -c npm f` searches for the
-    // string `npm`, it does not run it). When the parser cannot prove
-    // anything — substitution, redirection, heredocs — the whole command is
-    // scanned, except the bodies of heredocs written to a file: those are
-    // data (`heredoc_data`). `opaque_shell` always sees the whole command.
-    // On that whole-text path a variable head (`c=sudo; $c ls`) is also read
-    // as the values it is bound to (#2942); see `var_heads`. The parser does
-    // the same for `$c` and `"$c"`; a `$` left in its text is a reference it
-    // took for quoted data, which `$c""` is not.
-    let scanned = match dest::unproven_text(cmd) {
+    let scanned = scan_text(cmd);
+    // #2362: a mode change on the agent's own files is not a privilege
+    // change; those segments are left out of the privileged scan only.
+    let privileged = self_chmod::without_self_scoped(cmd, &scanned);
+    let found = deny_lists(&scanned, &privileged, cmd);
+    match pty::send_tier(cmd, &scanned) {
+        Some(send) if send.0 > found.0 => send,
+        _ => found,
+    }
+}
+
+/// The text of `cmd` the deny-lists read.
+///
+/// Only the segments NOT proved read-only are scanned for heads: the
+/// arguments of a proved read are data (`grep -c npm f` searches for the
+/// string `npm`, it does not run it). When the parser cannot prove
+/// anything — substitution, redirection, heredocs — the whole command is
+/// scanned, except the bodies of heredocs written to a file: those are
+/// data (`heredoc_data`). `opaque_shell` always sees the whole command.
+/// On that whole-text path a variable head (`c=sudo; $c ls`) is also read
+/// as the values it is bound to (#2942); see `var_heads`. The parser does
+/// the same for `$c` and `"$c"`; a `$` left in its text is a reference it
+/// took for quoted data, which `$c""` is not.
+fn scan_text(cmd: &str) -> String {
+    match dest::unproven_text(cmd) {
         Some(text) if text.contains('$') => var_heads::append_values(&text, cmd),
         Some(text) => text,
         None => var_heads::with_values(&super::heredoc_data::scan_text(cmd)),
-    };
-    let lower = every_spelling(&scanned);
+    }
+}
+
+/// The highest tier any deny-list gives, with the first match at that tier.
+/// `privileged` is what the privileged list reads, `whole` what
+/// `opaque_shell` reads; both are `scanned` or a variant of it.
+fn deny_lists(scanned: &str, privileged: &str, whole: &str) -> (RiskTier, Option<String>) {
+    let lower = every_spelling(scanned);
 
     // Most-restrictive-wins: each check may only raise the tier, and the
     // trigger kept is the first one found at the final tier. Every check runs
@@ -340,7 +362,7 @@ fn classify_bash_trigger(cmd: &str) -> (RiskTier, Option<String>) {
     // #1832: a body that cannot be read (`eval $X`, `sh -c "$X"`, `… | sh`) is
     // arbitrary code execution. A policy choice, narrow by design — see
     // `opaque_shell`.
-    if super::opaque_shell::is_opaque_shell(cmd) {
+    if super::opaque_shell::is_opaque_shell(whole) {
         // Count only: the command text is never logged (it may hold secrets).
         // Enable with `RUST_LOG=mur_common::hitl::tool_tier=debug` to measure
         // how often this rule fires before deciding whether to keep it.
@@ -358,13 +380,11 @@ fn classify_bash_trigger(cmd: &str) -> (RiskTier, Option<String>) {
         RiskTier::NetworkEgress,
         first_word_in(&lower, EGRESS_HEADS).or_else(|| {
             git_sub_in(&lower, GIT_EGRESS_SUBCMDS)
-                .or_else(|| git_sub::behind_options(&scanned, GIT_EGRESS_SUBCMDS))
+                .or_else(|| git_sub::behind_options(scanned, GIT_EGRESS_SUBCMDS))
                 .map(|s| format!("git {s}"))
         }),
     );
-    // #2362: a mode change on the agent's own files is not a privilege
-    // change; those segments are left out of THIS scan only.
-    let privileged_text = every_spelling(&self_chmod::without_self_scoped(cmd, &scanned));
+    let privileged_text = every_spelling(privileged);
     raise(
         RiskTier::Privileged,
         first_word_in(&privileged_text, PRIVILEGED_HEADS)
@@ -429,6 +449,7 @@ fn git_sub_in(cmd: &str, subs: &[&str]) -> Option<String> {
 
 mod dotted;
 mod git_sub;
+pub mod pty;
 mod self_chmod;
 mod socket_floor;
 mod var_heads;

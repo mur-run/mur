@@ -8,7 +8,6 @@
 //! sandbox this process is in. Neither this command nor the broker ever
 //! runs a program unconfined.
 
-mod keys;
 mod run;
 mod session;
 
@@ -46,8 +45,7 @@ pub enum PtyAction {
         cmd: Vec<String>,
     },
     /// Start a program on a PTY that stays open between commands. It ends
-    /// with `stop`, or when the agent that started it stops. Not available in
-    /// release builds yet.
+    /// with `stop`, or when the agent that started it stops.
     Start {
         /// Session name: letters, digits, `-` and `_`.
         name: String,
@@ -131,10 +129,7 @@ pub fn run(action: PtyAction) -> Result<i32> {
             rows,
             cols,
             cmd,
-        } => {
-            ensure_sessions_available()?;
-            session::start(&name, rows, cols, &cmd)
-        }
+        } => session::start(&name, rows, cols, &cmd),
         PtyAction::Send {
             name,
             literal,
@@ -153,25 +148,8 @@ pub fn run(action: PtyAction) -> Result<i32> {
             rows,
             cols,
             cmd,
-        } => {
-            // `hold` opens a session by itself, so `start` alone is no gate.
-            ensure_sessions_available()?;
-            session::holder::main(&name, rows, cols, &cmd)
-        }
+        } => session::holder::main(&name, rows, cols, &cmd),
     }
-}
-
-/// Release builds refuse to open a session until `mur pty send` asks for
-/// approval (#3140): the terminal may be logged in to another host, and
-/// typing into it runs unasked today. Debug builds keep sessions so their
-/// tests still run. No environment variable: an agent could set it.
-fn ensure_sessions_available() -> Result<()> {
-    anyhow::ensure!(
-        cfg!(debug_assertions),
-        "terminal sessions are not available in this release yet; use \
-         `mur pty run -- <program>` to run one program on a terminal"
-    );
-    Ok(())
 }
 
 fn parse_timeout(s: &str) -> Result<std::time::Duration> {

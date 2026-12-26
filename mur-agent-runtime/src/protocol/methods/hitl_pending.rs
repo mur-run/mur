@@ -70,6 +70,7 @@ mod tests {
         let parking = Parking::default();
         let now = chrono::Utc::now();
         parking.park(ParkedCall {
+            detail: None,
             hitl_id: "h-1".into(),
             task_id: "t-1".into(),
             tool_name: "bash".into(),

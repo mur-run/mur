@@ -19,7 +19,7 @@ const WORD_END: &[char] = &[';', '&', '|', '(', ')', '<', '>'];
 /// `text` with every quote, backslash and line continuation deleted, or
 /// `None` when it has none. For a scan that already ignores where quotes
 /// begin and end, so the body of `bash -c '\sudo id'` is read too.
-pub(super) fn stripped(text: &str) -> Option<String> {
+pub(crate) fn stripped(text: &str) -> Option<String> {
     if !text.contains(['\\', '"', '\'']) {
         return None;
     }

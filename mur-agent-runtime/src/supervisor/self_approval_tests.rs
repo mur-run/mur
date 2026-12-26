@@ -145,6 +145,7 @@ async fn rig_full(trust: crate::hitl::shim_ticket::ShimTrust, remember: bool) ->
             reviewer_registry: None,
         };
         gate.resolve(vec![PendingCall {
+            detail: None,
             call_id: "c1".into(),
             step_id: "s1".into(),
             tool_name: "bash".into(),

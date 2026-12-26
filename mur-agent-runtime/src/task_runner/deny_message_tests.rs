@@ -35,11 +35,24 @@ fn refusals_forbid_routing_around_the_gate() {
          wait for the approval, or report back that it is needed"
     );
     for msg in [
-        approval_required_message(Some("tier `destructive`")),
-        approval_required_message(None),
+        approval_required_message(Some("tier `destructive`"), false),
+        approval_required_message(None, false),
+        approval_required_message(None, true),
         deny_message(None),
         deny_message(Some("timed out")),
     ] {
         assert!(msg.ends_with(NO_WORKAROUND), "{msg}");
     }
+}
+
+/// `mur pty send` and `start` are never remembered, so "approve once, then
+/// resend" would send the caller round in circles.
+#[test]
+fn a_call_that_always_asks_is_not_promised_a_remembered_answer() {
+    let m = approval_required_message(None, true);
+    assert!(
+        !m.contains("remembered") && m.contains("--wait-approval"),
+        "{m}"
+    );
+    assert!(approval_required_message(None, false).contains("remembered"));
 }
