@@ -1,7 +1,7 @@
 //! Embedding generation via Ollama or OpenAI API.
 
 use anyhow::{Context, Result};
-use mur_agent_runtime::sandbox::reqwest_guard::url_origin;
+use mur_agent_runtime::sandbox::reqwest_guard::{error_body, url_origin};
 use serde::{Deserialize, Serialize};
 
 /// Embedding provider configuration.
@@ -240,6 +240,7 @@ async fn embed_ollama(text: &str, base_url: &str, model: &str) -> Result<Vec<f32
     if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
+        let body = error_body(&body, base_url, &[]);
         anyhow::bail!("Ollama API error {}: {}", status, body);
     }
 
@@ -276,6 +277,7 @@ async fn embed_ollama_batch(
     if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
+        let body = error_body(&body, base_url, &[]);
         anyhow::bail!("Ollama API error {}: {}", status, body);
     }
 
@@ -319,11 +321,13 @@ fn with_auth(req: reqwest::RequestBuilder, api_key: &str) -> reqwest::RequestBui
 
 fn embed_error(
     status: reqwest::StatusCode,
-    url: &str,
+    base_url: &str,
+    api_key: &str,
     body: &str,
     key_hint: Option<&str>,
 ) -> anyhow::Error {
-    let url = url_origin(url);
+    let url = url_origin(base_url);
+    let body = error_body(body, base_url, &[api_key]);
     match key_hint {
         Some(h) => anyhow::anyhow!("Embed API error {status} at {url}: {body} — {h}"),
         None => anyhow::anyhow!("Embed API error {status} at {url}: {body}"),
@@ -353,7 +357,7 @@ async fn embed_openai(
     if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
-        return Err(embed_error(status, &url, &body, key_hint));
+        return Err(embed_error(status, base_url, api_key, &body, key_hint));
     }
 
     let data: OpenAIEmbedResponse = resp
@@ -394,7 +398,7 @@ async fn embed_openai_batch(
     if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
-        return Err(embed_error(status, &url, &body, key_hint));
+        return Err(embed_error(status, base_url, api_key, &body, key_hint));
     }
 
     let data: OpenAIEmbedResponse = resp
@@ -606,7 +610,10 @@ mod tests {
         const KEY: &str = "k-must-not-leak";
         let refusing = MockServer::start().await;
         Mock::given(any())
-            .respond_with(ResponseTemplate::new(500))
+            .respond_with(|r: &wiremock::Request| {
+                // An error page often repeats the URL it was asked for.
+                ResponseTemplate::new(500).set_body_string(format!("bad gateway: {}", r.url))
+            })
             .mount(&refusing)
             .await;
         let not_json = MockServer::start().await;
@@ -640,6 +647,8 @@ mod tests {
                     let text = format!("{e:#}\n{e:?}");
                     assert!(!text.contains(KEY), "{text}");
                     assert!(!names_host || text.contains(&addr.to_string()), "{text}");
+                    let refused = addr == *refusing.address();
+                    assert!(!refused || text.contains("bad gateway"), "{text}");
                 }
             }
         }

@@ -9,6 +9,7 @@
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use mur_agent_runtime::sandbox::reqwest_guard::error_body;
 use rusqlite::{Connection, OpenFlags, params_from_iter};
 use std::path::PathBuf;
 
@@ -167,7 +168,7 @@ impl JoplinAdapter {
                 bail!(
                     "joplin server returned {}: {}",
                     resp.status(),
-                    error_body(resp, token).await
+                    error_body(&resp.text().await.unwrap_or_default(), url, &[token])
                 );
             }
             let v: serde_json::Value = resp.json().await.map_err(reqwest::Error::without_url)?;
@@ -245,7 +246,7 @@ impl JoplinAdapter {
             bail!(
                 "joplin fetch failed {}: {}",
                 resp.status(),
-                error_body(resp, token).await
+                error_body(&resp.text().await.unwrap_or_default(), url, &[token])
             );
         }
         let v: serde_json::Value = resp.json().await.map_err(reqwest::Error::without_url)?;
@@ -254,16 +255,6 @@ impl JoplinAdapter {
             .unwrap_or("")
             .to_string())
     }
-}
-
-/// The body of an error reply. A proxy's error page often repeats the URL it
-/// was asked for, and the token is in it.
-async fn error_body(resp: reqwest::Response, token: &str) -> String {
-    let body = resp.text().await.unwrap_or_default();
-    if token.is_empty() {
-        return body;
-    }
-    body.replace(token, "[redacted]")
 }
 
 /// The token is in the URL, so a followed redirect would hand it over as
