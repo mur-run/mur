@@ -143,6 +143,27 @@ async fn a_backgrounded_turn_that_fails_says_so_in_the_channel() {
     );
 }
 
+/// #3196: a refused background turn still settles, but its `turn ended` line
+/// must not go into the very log the refusal protects.
+#[tokio::test]
+async fn a_backgrounded_turn_naming_an_agent_log_writes_nothing() {
+    use mur_common::agent::{HITL_CHANNEL_FILE, START_CHANNEL_FILE};
+    for marker in [HITL_CHANNEL_FILE, START_CHANNEL_FILE] {
+        let fx = fixture();
+        std::fs::write(
+            fx.tmp.path().join("agents").join(AGENT).join(marker),
+            &fx.channel,
+        )
+        .unwrap();
+        let llm = Arc::new(crate::llm::stub::SequenceLlm::new(vec![end_turn_response(
+            "never sent",
+        )]));
+        run(&fx, "t-log", true, llm).await;
+        let lines = agent_lines(&fx);
+        assert!(lines.is_empty(), "{marker}: {lines:?}");
+    }
+}
+
 #[test]
 fn the_reply_key_makes_a_retry_a_no_op() {
     let fx = fixture();

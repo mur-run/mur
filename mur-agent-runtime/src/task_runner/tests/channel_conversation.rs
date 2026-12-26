@@ -544,6 +544,63 @@ mod gate {
         ));
     }
 
+    /// #3196: plant `id` as one of `agent`'s own logs, as `file` in its home.
+    fn plant_log(h: &Home, agent: &str, file: &str, body: &str) {
+        let path = h.tmp.path().join("agents").join(agent).join(file);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        std::fs::write(path, body).expect("plant");
+    }
+
+    /// #3196: a log's manifest says `conversation`, so only the agent's home
+    /// tells the gate what it is: the two markers, and for a replaced
+    /// approval log the signed head it left behind.
+    #[test]
+    fn an_agents_own_log_is_not_a_conversation() {
+        use mur_common::agent::{HITL_CHANNEL_FILE, HITL_HEAD_DIR, START_CHANNEL_FILE};
+        let h = home();
+        let own = || {
+            h.svc
+                .create_for_agent(AGENT, mur_channel::service::ChannelOwner::Legacy)
+                .expect("ch")
+                .id
+        };
+        let (approvals, replaced, notices, chat) = (own(), own(), own(), own());
+        plant_log(&h, AGENT, HITL_CHANNEL_FILE, &format!("{approvals}\n"));
+        plant_log(&h, AGENT, START_CHANNEL_FILE, &notices);
+        plant_log(&h, AGENT, &format!("{HITL_HEAD_DIR}/{replaced}.head"), "{}");
+        for id in [&approvals, &replaced, &notices] {
+            assert!(
+                matches!(
+                    check(&h, &ctx(id, 0)),
+                    Err(HandlerError::ChannelNotConversation(_))
+                ),
+                "{id}"
+            );
+        }
+        check(&h, &ctx(&chat, 0)).expect("an ordinary chat is unaffected");
+    }
+
+    /// The §7 order stands: an outsider is told it is one, not what the
+    /// channel is.
+    #[test]
+    fn a_non_member_of_a_log_is_still_not_a_participant() {
+        let h = home();
+        let ch = h
+            .svc
+            .create_for_agent("someone-else", mur_channel::service::ChannelOwner::Legacy)
+            .expect("ch");
+        plant_log(
+            &h,
+            "someone-else",
+            mur_common::agent::HITL_CHANNEL_FILE,
+            &ch.id,
+        );
+        assert!(matches!(
+            check(&h, &ctx(&ch.id, 0)),
+            Err(HandlerError::NotAParticipant(_))
+        ));
+    }
+
     #[test]
     fn non_member_damaged_channel_is_not_a_participant_and_log_untouched() {
         let h = home();

@@ -49,6 +49,9 @@ pub struct ChannelSummary {
     /// (`Handles::typeable`): the shortest id prefix no other local channel
     /// shares (#2538), or for a run its whole id behind `#`.
     pub handle: String,
+    /// An agent's own approval or start-notice log: shown as activity, never
+    /// offered as a chat (#3196).
+    pub agent_log: bool,
 }
 
 /// Serialize a `ChannelState`/role/actor enum to its kebab/lowercase string.
@@ -79,6 +82,7 @@ pub fn summary_of(
     events: &[ChannelEvent],
     ordinal: i64,
     handles: &mur_channel::handle::Handles,
+    logs: &mur_channel::agent_log::AgentLogs,
 ) -> ChannelSummary {
     let participants: Vec<WorkParticipant> = ch
         .participants
@@ -111,6 +115,7 @@ pub fn summary_of(
         preview,
         ordinal,
         handle: handles.typeable(&ch.id),
+        agent_log: logs.get(&ch.id).is_some(),
     }
 }
 
@@ -124,6 +129,7 @@ const WORK_LIST_LIMIT: usize = 200;
 pub fn list_channels(home: &Path) -> anyhow::Result<Vec<ChannelSummary>> {
     let svc = ChannelService::open(home)?;
     let handles = svc.index().handles()?;
+    let logs = svc.agent_logs();
     let mut out = Vec::new();
     for row in svc.list(WORK_LIST_LIMIT)? {
         let events = svc.load_events(&row.id).unwrap_or_default();
@@ -133,7 +139,7 @@ pub fn list_channels(home: &Path) -> anyhow::Result<Vec<ChannelSummary>> {
         let Ok(manifest) = svc.store().load_manifest(&row.id) else {
             continue;
         };
-        out.push(summary_of(&manifest, &events, row.ordinal, &handles));
+        out.push(summary_of(&manifest, &events, row.ordinal, &handles, &logs));
     }
     Ok(out)
 }
@@ -184,7 +190,13 @@ mod tests {
         let manifest = svc.store().load_manifest(&ch.id).unwrap();
         let events = svc.load_events(&ch.id).unwrap();
 
-        let s = summary_of(&manifest, &events, 7, &Default::default());
+        let s = summary_of(
+            &manifest,
+            &events,
+            7,
+            &Default::default(),
+            &Default::default(),
+        );
         assert_eq!(s.id, ch.id);
         assert_eq!(s.ordinal, 7, "ordinal is passed through, not recomputed");
         assert_eq!(s.agents, vec!["qa".to_string()]);
@@ -224,7 +236,14 @@ mod tests {
             ),
         ];
         assert_eq!(
-            summary_of(&manifest, &events, 1, &Default::default()).preview,
+            summary_of(
+                &manifest,
+                &events,
+                1,
+                &Default::default(),
+                &Default::default()
+            )
+            .preview,
             "find the bug"
         );
     }
@@ -252,6 +271,7 @@ mod tests {
 
         let rows = list_channels(tmp.path()).unwrap();
         assert_eq!(rows.len(), 1, "empty channels are hidden from the rail");
+        assert!(!rows[0].agent_log);
         assert_eq!(rows[0].id, a.id);
         assert_eq!(rows[0].agents, vec!["qa".to_string()]);
         assert_eq!(rows[0].ordinal, 1, "the first channel created is #1");
@@ -261,6 +281,12 @@ mod tests {
         assert_eq!(evs.len(), 1);
         let m = manifest_for(tmp.path(), &a.id).unwrap();
         assert_eq!(m.id, a.id);
+
+        // Once its agent names it as a log, the row says so.
+        let dir = tmp.path().join("agents").join("qa");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(mur_common::agent::START_CHANNEL_FILE), &a.id).unwrap();
+        assert!(list_channels(tmp.path()).unwrap()[0].agent_log);
     }
 
     /// The rail prints `handle` as what reaches the channel at murmur's
