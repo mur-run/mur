@@ -146,7 +146,7 @@ mod tests {
 /// End to end through the real builder and the real provider clients: what
 /// matters is the JSON on the wire, not what the wrapper hands its inner.
 #[cfg(test)]
-mod wire_tests {
+pub(super) mod wire_tests {
     use crate::llm::client_builder::build_client_from_entry;
     use crate::llm::{LlmRequest, RichMessage};
     use crate::profile::Profile;
@@ -160,11 +160,12 @@ mod wire_tests {
     /// and then to the server task, so a fully stuck test can take up to
     /// twice this long before failing. A healthy run finishes in
     /// milliseconds; each bound only has to outlast a loaded CI box.
-    const WIRE_TEST_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+    pub(in crate::llm) const WIRE_TEST_DEADLINE: std::time::Duration =
+        std::time::Duration::from_secs(30);
 
     /// Serve one request, return its JSON body, answer 400 so the client
     /// gives up at once instead of parsing a reply this test does not build.
-    async fn capture_body(listener: TcpListener) -> serde_json::Value {
+    pub(in crate::llm) async fn capture_body(listener: TcpListener) -> serde_json::Value {
         let (mut s, _) = listener.accept().await.unwrap();
         let mut buf = Vec::new();
         let mut chunk = [0u8; 8192];

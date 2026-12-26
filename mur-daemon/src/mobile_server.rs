@@ -547,6 +547,7 @@ async fn handle_agent_turn(
     })
     .await;
 
+    let declined = matches!(&dialed, Ok(Ok(task)) if mur_core::mobile::task_declined(task));
     let reply_text = match dialed {
         Ok(Ok(value)) => extract_reply_text(&value),
         Ok(Err(e)) => format!("[error] {e}"),
@@ -566,6 +567,7 @@ async fn handle_agent_turn(
             channel_id.as_deref(),
             user_text,
             &reply_text,
+            declined,
         );
     }
     if send_frame(

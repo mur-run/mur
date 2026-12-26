@@ -119,8 +119,16 @@ impl Stop {
     }
 }
 
-/// How a turn's stream ended: the reply text, or why it did not complete.
-pub(super) type End = Result<String, Stop>;
+/// A completed turn's reply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Reply {
+    pub text: String,
+    /// The model declined the turn after part of this text was shown.
+    pub declined: bool,
+}
+
+/// How a turn's stream ended: its reply, or why it did not complete.
+pub(super) type End = Result<Reply, Stop>;
 
 /// One turn this murmur moved to the background.
 #[derive(Debug, Clone)]
@@ -293,7 +301,15 @@ pub(super) fn detach_turn(app: &mut App, tx: &mpsc::Sender<StreamMsg>) -> Result
     }) {
         app.hitl = None;
     }
-    app.hitl_queue.retain(|(t, _)| t != &task_id);
+    // The calls queued behind that one were never looked at: auto-approval
+    // takes the ones it covers now, or nobody would (their event is spent).
+    let (moved, kept) = std::mem::take(&mut app.hitl_queue)
+        .into_iter()
+        .partition(|(t, _)| t == &task_id);
+    app.hitl_queue = kept;
+    for (_, req) in &moved {
+        super::bg_approve::auto_answer(app, req, tx);
+    }
     // The transcript is replaced by whatever opens in front next; only the
     // in-flight bookkeeping must let go, so the next input starts a new turn
     // instead of steering this one.
@@ -431,6 +447,7 @@ fn settle(app: &mut App, task_id: &str, end: End, lost: bool) {
             // A lost stream is not the turn's end: its real reply may still
             // come, and must find the ledger.
             reply_to_seq: if lost { None } else { t.reply_to_seq },
+            declined: !lost && end.as_ref().is_ok_and(|r| r.declined),
             ..Default::default()
         };
         let written = super::persist::Session::open_existing(&app.home, &app.agent, &t.channel_id)
@@ -508,7 +525,7 @@ fn murmur_write(
         );
     }
     let (text, stamp) = match end {
-        Ok(reply) => (super::settlement::split(reply).0, BackgroundEnd::Done),
+        Ok(reply) => (super::settlement::split(&reply.text).0, BackgroundEnd::Done),
         Err(stop) if stop.cancelled => (stop.marker(), BackgroundEnd::Stopped),
         Err(stop) => (stop.marker(), BackgroundEnd::Failed),
     };
@@ -530,13 +547,23 @@ pub(super) fn after_front_turn(app: &mut App) {
     }
 }
 
-/// The approval a backgrounded turn raised. Never shown as a modal over the
-/// conversation in front — it belongs to another one — but said once, with
-/// where to answer it. `true` = handled.
-pub(super) fn on_hitl(app: &mut App, task_id: &str, tool: &str) -> bool {
+/// The approval a backgrounded turn raised. What the session auto-approves in
+/// front it auto-approves here too. Anything else is never shown as a modal
+/// over the conversation in front — it belongs to another one — but said once,
+/// with where to answer it. `true` = handled.
+pub(super) fn on_hitl(
+    app: &mut App,
+    task_id: &str,
+    req: &super::stream::HitlRequest,
+    tx: &mpsc::Sender<StreamMsg>,
+) -> bool {
     let Some(t) = app.bg_turns.iter().find(|t| t.task_id == task_id).cloned() else {
         return false;
     };
+    if super::bg_approve::auto_answer(app, req, tx) {
+        return true;
+    }
+    let tool = &req.tool_name;
     let handle = super::persist::handle_for(&app.home, &t.channel_id);
     app.push_system(format!(
         "{WAITING_MARKER} background turn in {handle} wants approval for `{tool}` — \

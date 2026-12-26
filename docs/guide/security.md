@@ -213,7 +213,10 @@
   stop and ask. Browser MCP tools that act on your logged-in web session
   (navigate, click, fill a form, run page JavaScript) count as network egress,
   so they ask too; observers such as snapshots and screenshots are reads, and
-  exporting or replacing the session's cookies is privileged. An open gate is
+  exporting or replacing the session's cookies is privileged. The same answer
+  applies to a turn you moved to the background or left by switching
+  conversation, for as long as that murmur stays open and `/auto` stays on;
+  after you quit murmur, every call that needs approval waits for you. An open gate is
   decided in one place: an approval panel docked above the input (the
   transcript shrinks to make room, so the agent's reasons stay readable),
   counting down to the runtime's own deadline. `y`/`n` or `1`–`4` pick a row
@@ -435,6 +438,11 @@
   Addresses inside the media (a stream's segments, a web playlist) are limited
   by port, not by host name. With network mode `off` or `proxy_only`, VLC gets
   no network. On Linux an agent with this grant gets no VLC.
+- **Watching together** — a video's subtitles can carry instructions, so a
+  co-watching comment is never an agent turn: it is one question to the local
+  model, with no tools, cut to one short line. Frames go only to a model on this
+  machine. The comments stay in the conversation, so the agent's own model,
+  which may be a cloud one, reads them in later turns.
 - **A sealed agent's commits still refresh `mur project search`** — the
   `post-commit` hook re-indexes the repo, but a sealed agent can't write
   `~/.mur/indexes/codebase/`, so its commits used to leave the index stale

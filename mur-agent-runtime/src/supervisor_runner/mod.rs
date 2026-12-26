@@ -174,12 +174,22 @@ pub(crate) fn local_llm_ports(
     let registry = mur_common::model::ModelRegistry::default_path()
         .ok()
         .and_then(|p| mur_common::model::ModelRegistry::load_from(&p).ok());
-    llm_loopback_ports(
+    let mut ports = llm_loopback_ports(
         current.as_ref(),
         registry.as_ref(),
         &|k| std::env::var(k).ok(),
         mur_home,
-    )
+    );
+    // Co-watching asks the Hub's local model whatever model the agent uses.
+    if profile.entitlements.processes.vlc
+        && let Some(hub) = mur_common::local_llm::read_base_url(mur_home)
+            .as_deref()
+            .and_then(loopback_port)
+        && !ports.iter().any(|g| g.port == hub.port)
+    {
+        ports.push(hub);
+    }
+    ports
 }
 
 /// The loopback port of the agent's CURRENT model only (no registry sweep).

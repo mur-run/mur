@@ -199,6 +199,9 @@ pub(crate) fn resolve_rates(
         // not "free" — fall through rather than report a confident $0.
         if let (Some(i), Some(o)) = (input, output) {
             let per_1m = |r: Option<f64>| r.unwrap_or(i) * 1000.0;
+            // The recorded 5m write rate, not `effective_cache_write_cost()`:
+            // these records come from mur-core's own Anthropic backend, which
+            // never sends `cache_ttl`.
             let (cw, cr) = (
                 per_1m(entry.cache_write_cost_per_1k),
                 per_1m(entry.cache_read_cost_per_1k),
@@ -592,6 +595,23 @@ mod tests {
         );
         let ((i, ..), src) = resolve_rates("claude-opus-5", Some(&over)).unwrap();
         assert_eq!((i, src), (9.0, RateSource::Registry));
+    }
+
+    #[test]
+    fn cache_ttl_does_not_change_the_report_rate() {
+        let reg = reg_with(
+            "opus",
+            "vendor-x",
+            mur_common::model::ModelEntry {
+                input_cost_per_1k: Some(0.004),
+                output_cost_per_1k: Some(0.02),
+                cache_write_cost_per_1k: Some(0.005),
+                cache_ttl: Some(mur_common::model::CacheTtl::OneHour),
+                ..Default::default()
+            },
+        );
+        let ((_, _, cache_w, _), _) = resolve_rates("vendor-x", Some(&reg)).unwrap();
+        assert_eq!(cache_w, 5.0);
     }
 
     /// An entry with no rates means "we don't know", not "it is free" — a

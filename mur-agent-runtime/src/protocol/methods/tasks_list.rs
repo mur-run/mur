@@ -12,7 +12,7 @@
 use crate::protocol::a2a_server::{HandlerError, MethodHandler, RequestContext};
 use crate::protocol::methods::tasks::v1_task_json;
 use crate::protocol::v1_task::{V1TaskView, v1_state_name};
-use crate::task_runner::{TaskRecord, TaskRunner};
+use crate::task_runner::{ListedTask, TaskRecord, TaskRunner};
 use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -72,15 +72,15 @@ impl MethodHandler for TasksListHandler {
         // The cursor is found in the unfiltered list, so a task that has
         // since changed state (and left a `status` filter) still anchors it.
         let all = self.runner.list_records();
-        let total_size = all.iter().filter(|(_, r)| matches(&p, r)).count();
+        let total_size = all.iter().filter(|t| matches(&p, &t.record)).count();
         let start = match p.page_token.as_deref().filter(|t| !t.is_empty()) {
             None => 0,
             Some(tok) => resume_after(&all, tok)?,
         };
-        let mut rest = all[start..].iter().filter(|(_, r)| matches(&p, r));
-        let page: Vec<&(String, TaskRecord)> = rest.by_ref().take(page_size).collect();
+        let mut rest = all[start..].iter().filter(|t| matches(&p, &t.record));
+        let page: Vec<&ListedTask> = rest.by_ref().take(page_size).collect();
         let next_page_token = match page.last() {
-            Some((id, _)) if rest.next().is_some() => encode_token(id),
+            Some(t) if rest.next().is_some() => encode_token(&t.id),
             _ => String::new(),
         };
         let view = V1TaskView {
@@ -89,7 +89,7 @@ impl MethodHandler for TasksListHandler {
         };
         let tasks: Vec<Value> = page
             .iter()
-            .map(|(id, r)| v1_task_json(&self.runner, id, r, view))
+            .map(|t| v1_task_json(&self.runner, &t.id, &t.record, t.usage.clone(), view))
             .collect();
         Ok(json!({
             "tasks": tasks,
@@ -124,7 +124,7 @@ fn encode_token(id: &str) -> String {
     URL_SAFE_NO_PAD.encode(id.as_bytes())
 }
 
-fn resume_after(list: &[(String, TaskRecord)], token: &str) -> Result<usize, HandlerError> {
+fn resume_after(list: &[ListedTask], token: &str) -> Result<usize, HandlerError> {
     let bad = || HandlerError::InvalidParams("invalid or expired pageToken".into());
     let id = URL_SAFE_NO_PAD
         .decode(token)
@@ -132,7 +132,7 @@ fn resume_after(list: &[(String, TaskRecord)], token: &str) -> Result<usize, Han
         .and_then(|b| String::from_utf8(b).ok())
         .ok_or_else(bad)?;
     list.iter()
-        .position(|(i, _)| *i == id)
+        .position(|t| t.id == id)
         .map(|pos| pos + 1)
         .ok_or_else(bad)
 }

@@ -212,42 +212,6 @@ pub(super) fn base_tools() -> Vec<Tool> {
                 required: None,
             },
         },
-        Tool {
-            name: "watch_start".into(),
-            description: "Begin a proactive co-watching session: MUR may briefly comment on big scene changes (runtime-only; consent-gated; say \"噓\" to mute).".into(),
-            input_schema: ToolInputSchema {
-                schema_type: "object".into(),
-                properties: None,
-                required: None,
-            },
-        },
-        Tool {
-            name: "watch_stop".into(),
-            description: "End the proactive co-watching session.".into(),
-            input_schema: ToolInputSchema {
-                schema_type: "object".into(),
-                properties: None,
-                required: None,
-            },
-        },
-        Tool {
-            name: "watch_mute".into(),
-            description: "Silence proactive interjections without ending the session (\"噓\").".into(),
-            input_schema: ToolInputSchema {
-                schema_type: "object".into(),
-                properties: None,
-                required: None,
-            },
-        },
-        Tool {
-            name: "watch_status".into(),
-            description: "Report the current co-watching session state (active/muted/consent).".into(),
-            input_schema: ToolInputSchema {
-                schema_type: "object".into(),
-                properties: None,
-                required: None,
-            },
-        },
         // ── compress tools ──
         Tool {
             name: "mur_compress".into(),

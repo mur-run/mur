@@ -94,6 +94,8 @@ pub(super) struct BackgroundReply<'a> {
     pub text: &'a str,
     /// The channel event the turn answers (`context.channel_seq`).
     pub reply_to_seq: u64,
+    /// Marked with `mur_common::channel::DECLINED_KEY`.
+    pub declined: bool,
 }
 
 impl TaskRunner {
@@ -146,12 +148,15 @@ impl ReplyWriter {
             return;
         }
         self.replay_spooled();
-        let payload = serde_json::json!({
+        let mut payload = serde_json::json!({
             "text": r.text,
             "task_id": r.task_id,
             BACKGROUND_REPLY_PAYLOAD_KEY: r.end,
             REPLY_TO_SEQ_PAYLOAD_KEY: r.reply_to_seq,
         });
+        if r.declined {
+            payload[mur_common::channel::DECLINED_KEY] = true.into();
+        }
         let mut last_err = None;
         let mut delay = BACKGROUND_REPLY_RETRY_DELAY;
         for attempt in 0..BACKGROUND_REPLY_WRITE_ATTEMPTS {
