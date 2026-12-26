@@ -266,7 +266,8 @@ fn a_program_that_stops_reading_keeps_its_name() {
         e.fails(&["send", s, "sudo -i", "Enter"])
             .contains("not reading")
     );
-    assert!(e.ok(&["list"]).starts_with(s.as_str()));
+    let listed = e.run(&["list"]);
+    assert!(listed.stdout.starts_with(s.as_bytes()), "{listed:?}");
     assert_eq!(e.files(".sock"), [format!("{s}.sock")]);
     assert_eq!(e.files(".token"), [format!("{s}.token")]);
 }

@@ -194,7 +194,8 @@ pub fn list() -> Result<i32> {
 }
 
 /// Every session that answers, with its status, by name. A holder that was
-/// killed leaves its files behind; those do not answer.
+/// killed leaves its files behind; those are skipped. One that is there but
+/// gives no answer is named on stderr, so it does not look stopped.
 fn open_sessions() -> Result<Vec<(SessionName, Reply)>> {
     let dir = files::dir();
     let mut names: Vec<String> = match std::fs::read_dir(&dir) {
@@ -210,10 +211,25 @@ fn open_sessions() -> Result<Vec<(SessionName, Reply)>> {
         .iter()
         .filter_map(|n| {
             let name = SessionName::parse(n)?;
-            let reply = request(&name, Op::Status).ok()?;
-            Some((name, reply))
+            match request(&name, Op::Status) {
+                Ok(reply) => Some((name, reply)),
+                Err(e) => {
+                    if !nobody_there(&e) {
+                        eprintln!("mur pty: {name} is not listed: {e:#}");
+                    }
+                    None
+                }
+            }
         })
         .collect())
+}
+
+/// Did the request fail because no holder has this name any more?
+fn nobody_there(e: &anyhow::Error) -> bool {
+    use std::io::ErrorKind::{ConnectionRefused, NotFound};
+    e.chain()
+        .filter_map(|c| c.downcast_ref::<std::io::Error>())
+        .any(|io| matches!(io.kind(), ConnectionRefused | NotFound))
 }
 
 pub fn stop(name: &str) -> Result<i32> {
