@@ -113,26 +113,18 @@ fn resolved_endpoint(b: &BackendConfig) -> String {
     })
 }
 
-/// A path segment this long may be a key. Shorter ones, such as `v1`, stay
-/// visible because a missing one is a common misconfiguration.
-const MIN_HIDDEN_SEGMENT_CHARS: usize = 8;
-
 /// `endpoint` as doctor and preflight print it: without the username,
 /// password, query and long path segments, any of which can hold a key.
 pub(super) fn shown_endpoint(endpoint: &str) -> String {
-    let mut shown = url_origin(endpoint);
-    let Ok(url) = reqwest::Url::parse(endpoint) else {
-        return shown;
-    };
-    for segment in url.path().split('/').filter(|s| !s.is_empty()) {
-        shown.push('/');
-        if segment.chars().count() < MIN_HIDDEN_SEGMENT_CHARS {
-            shown.push_str(segment);
-        } else {
-            shown.push('…');
+    let origin = url_origin(endpoint);
+    match reqwest::Url::parse(endpoint) {
+        Ok(url) if url.origin().is_tuple() => {
+            format!("{origin}{}", crate::redirect_note::shown_path(&url))
         }
+        // Without a host, the "path" can be the rest of a mistyped URL,
+        // password included: `u:pw@h/v1` parses with the scheme `u`.
+        _ => origin,
     }
-    shown
 }
 
 /// [`shown_endpoint`] for a backend, keeping the note that stands in for an
@@ -524,6 +516,10 @@ mod tests {
         );
         let mistyped = shown_endpoint("http://user:pw-s3cret@gw.example:80800/v1");
         assert!(!mistyped.contains("s3cret"), "{mistyped}");
+        for no_scheme in ["u:pw@h/v1", "localhost:11434"] {
+            assert_eq!(shown_endpoint(no_scheme), url_origin(no_scheme));
+        }
+        assert!(!shown_endpoint("u:pw@h/v1").contains("pw"));
     }
 
     #[test]
@@ -623,7 +619,7 @@ mod tests {
             .and(path("/v1/models/claude-a"))
             .respond_with(
                 ResponseTemplate::new(302)
-                    .insert_header("location", format!("{}/elsewhere", dest.uri())),
+                    .insert_header("location", format!("{}/moved", dest.uri())),
             )
             .mount(&origin)
             .await;
@@ -635,7 +631,7 @@ mod tests {
         assert_eq!(resp.status(), 302, "the redirect must be reported");
         let line = anthropic_failure_line("claude-a", &origin.uri(), &resp);
         assert!(
-            line.contains(&format!("{}/elsewhere", dest.uri())),
+            line.contains(&format!("{}/moved", dest.uri())),
             "the line must name the target: {line}"
         );
     }
