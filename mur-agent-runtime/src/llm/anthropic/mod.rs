@@ -17,11 +17,12 @@ use super::{LlmClient, LlmError, LlmRequest, LlmResponse};
 use async_trait::async_trait;
 use mur_common::llm::anthropic_base_url;
 use mur_common::llm::supported_effort;
+use mur_common::model::CacheTtl;
 use serde_json::json;
 
 mod convert;
 mod response;
-use convert::{mark_cache_breakpoint, rich_messages_to_anthropic};
+use convert::{cache_marker, mark_cache_breakpoint, rich_messages_to_anthropic};
 use response::{StreamAccum, Usage, apply_sse_event, finish_stream, parse_response_body};
 
 const DEFAULT_VERSION: &str = "2023-06-01";
@@ -201,6 +202,7 @@ pub struct AnthropicClient {
     version: String,
     model: String,
     http: crate::sandbox::reqwest_guard::GuardedHttpClient,
+    cache_ttl: CacheTtl,
 }
 
 impl AnthropicClient {
@@ -225,6 +227,7 @@ impl AnthropicClient {
             version: DEFAULT_VERSION.to_string(),
             model,
             http,
+            cache_ttl: CacheTtl::default(),
         }
     }
 
@@ -243,7 +246,14 @@ impl AnthropicClient {
             version: DEFAULT_VERSION.to_string(),
             model,
             http,
+            cache_ttl: CacheTtl::default(),
         }
+    }
+
+    /// Ask for this lifetime on every prompt-cache breakpoint.
+    pub(crate) fn with_cache_ttl(mut self, ttl: CacheTtl) -> Self {
+        self.cache_ttl = ttl;
+        self
     }
 
     /// Absent, never empty: the gateway keys its mode on header presence.
@@ -385,7 +395,7 @@ impl AnthropicClient {
     /// cross-turn misses show up in `cache_creation_input_tokens`.
     fn request_body(&self, req: &LlmRequest, stream: bool) -> serde_json::Value {
         let (system, mut convo, _) = rich_messages_to_anthropic(&req.messages);
-        mark_cache_breakpoint(&mut convo);
+        mark_cache_breakpoint(&mut convo, self.cache_ttl);
         let mut body = json!({
             "model": self.model,
             "max_tokens": req.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
@@ -396,7 +406,7 @@ impl AnthropicClient {
         }
         if let Some(s) = system.filter(|s| !s.is_empty()) {
             body["system"] = json!([
-                {"type": "text", "text": s, "cache_control": {"type": "ephemeral"}}
+                {"type": "text", "text": s, "cache_control": cache_marker(self.cache_ttl)}
             ]);
         }
         if let Some(t) = req.temperature {
@@ -422,7 +432,7 @@ impl AnthropicClient {
             // The cache prefix runs tools → system → messages, so a marker
             // on the last tool closes an entry that holds only the tools.
             if let Some(last) = tools.last_mut() {
-                last["cache_control"] = json!({"type": "ephemeral"});
+                last["cache_control"] = cache_marker(self.cache_ttl);
             }
             body["tools"] = json!(tools);
         }
@@ -559,6 +569,8 @@ impl LlmClient for AnthropicClient {
     }
 }
 
+#[cfg(test)]
+mod cache_ttl_tests;
 #[cfg(test)]
 mod refusal_tests;
 #[cfg(test)]
