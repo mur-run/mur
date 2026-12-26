@@ -4,11 +4,11 @@
 //! Egress/grants are never touched here (explicit consent lives in setup).
 
 use std::path::Path;
-use std::time::Duration;
 
 use anyhow::{Result, bail};
 
-use super::status::{DEFAULT_FLEET_NAME, DeepResearchStatus, collect_status, is_agent_running};
+use super::status::{DEFAULT_FLEET_NAME, DeepResearchStatus, collect_status};
+use super::worker_wait;
 
 #[derive(Debug)]
 pub enum PreflightAction {
@@ -187,13 +187,12 @@ async fn ask_inner(mur_home: &Path, question: &str, run_id: &str) -> Result<()> 
             anyhow::anyhow!("deep research is not set up yet — run `mur deep-research setup` first")
         })?;
     let status = scope_to_members(collect_status(mur_home, DEFAULT_FLEET_NAME), &fleet.members);
-    let mut started: Vec<String> = Vec::new();
+    let mut started = Vec::new();
     for action in plan_preflight(&status)? {
         match action {
             PreflightAction::StartWorker(name) => {
                 println!("starting worker {name} …");
-                crate::cmd::agent::start::cmd_start(&name)?;
-                started.push(name);
+                started.push(worker_wait::start_worker(&name)?);
             }
             PreflightAction::RepinGateway(name) => {
                 crate::cmd::agent_mcp_pin::cmd_mcp_pin(
@@ -209,20 +208,8 @@ async fn ask_inner(mur_home: &Path, question: &str, run_id: &str) -> Result<()> 
         }
     }
 
-    // Give freshly-started workers a beat to bind their unix socket before
-    // the run loop tries to dial them.
-    for name in &started {
-        let mut waited = Duration::ZERO;
-        let step = Duration::from_millis(250);
-        let timeout = Duration::from_secs(10);
-        while !is_agent_running(mur_home, name) {
-            if waited >= timeout {
-                bail!("worker {name} did not come up within {timeout:?} after start");
-            }
-            std::thread::sleep(step);
-            waited += step;
-        }
-    }
+    // The run loop dials each worker's socket, so they must be bound first.
+    worker_wait::wait_until_up(mur_home, &started)?;
 
     // The question is THIS run's goal, handed to the loop — never written
     // back to fleet.yaml. A run that rewrites its own fleet definition cannot
