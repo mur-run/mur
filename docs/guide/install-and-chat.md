@@ -191,8 +191,9 @@ mur model show gpt5                           # provider, model, effective in/ou
 mur model prices refresh                      # refresh the cached models.dev price catalog
 mur model doctor                              # offline check: dangling model_refs, ids the catalog
                                               #   never carried, profiles disagreeing with their ref,
-                                              #   secrets sitting in plaintext on disk, and non-zero
-                                              #   per-token rates on subscription or local entries
+                                              #   secrets sitting in plaintext on disk, non-zero
+                                              #   per-token rates on subscription or local entries,
+                                              #   and `cache_ttl` on a provider that never sends it
 mur model import ~/from-laptop/models.yaml    # merge another machine's registry (never deletes;
                                               #   reports which secret refs need a key here)
 ```
@@ -208,6 +209,22 @@ claude_sonnet:
   cache_read_cost_per_1k: 0.0003     # cache hits
   cache_write_cost_per_1k: 0.00375   # cache writes
 ```
+
+**Prompt-cache lifetime.** Anthropic keeps a cached prompt for 5 minutes. An entry can ask for one hour instead:
+
+```yaml
+claude_opus:
+  provider: anthropic
+  model: claude-opus-5-6
+  cache_ttl: 1h     # 5m (default) or 1h
+```
+
+A 1h write costs 2× the input rate instead of 1.25×, so this is not a free win. It pays when more than about 40% of the tokens written to the cache would otherwise be written again after a pause of 5 to 60 minutes (38.5% on Opus 5.6, where a cache read costs 5% of the input rate). Long conversations that wait for builds or approvals usually pass that line; short one-off tasks do not. A fleet's `cost_usd` cap counts 1h writes at the 1h rate.
+
+- Only `provider: claude` and `provider: anthropic` send it. `mur model doctor` warns when it is set anywhere else.
+- With a fallback chain, routing or smart, an agent uses the new value from its next request. Without them, restart the agent.
+- Any other value makes the whole `models.yaml` fail to load.
+- Upgrade the CLI, the Hub and running agents first. An older version ignores the field, and drops it when it rewrites the file. Running `mur model add` again on the same key drops it too.
 
 Setting up a second machine is copying `models.yaml` and running `mur model import`: the file holds
 secret *references*, never key material, so it is safe to move around — and the import tells you

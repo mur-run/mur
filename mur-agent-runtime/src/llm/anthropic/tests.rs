@@ -869,13 +869,13 @@ fn request_body_marks_only_the_last_tool_as_a_breakpoint() {
 #[test]
 fn mark_cache_breakpoint_lifts_string_content_to_a_block() {
     let mut convo = vec![json!({"role": "user", "content": "hello"})];
-    mark_cache_breakpoint(&mut convo);
+    mark_cache_breakpoint(&mut convo, CacheTtl::default());
     assert_eq!(
         convo[0]["content"],
         json!([{"type": "text", "text": "hello", "cache_control": {"type": "ephemeral"}}])
     );
     let mut empty: Vec<serde_json::Value> = vec![];
-    mark_cache_breakpoint(&mut empty); // no messages: nothing to mark, no panic
+    mark_cache_breakpoint(&mut empty, CacheTtl::default()); // no messages: nothing to mark, no panic
 }
 
 #[test]

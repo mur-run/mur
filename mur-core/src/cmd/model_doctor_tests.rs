@@ -475,3 +475,29 @@ fn the_warning_names_direct_readers_and_never_the_fleet_guards() {
         assert!(d.contains("set them to 0"), "{d}");
     }
 }
+
+#[test]
+fn cache_ttl_on_a_provider_that_never_sends_it_is_flagged() {
+    let gateway = Some("http://127.0.0.1:8088/v1");
+    let mut reg = reg_with(&[
+        ("api", "anthropic", "claude-opus-5-6", None),
+        ("gpt", "openai", "gpt-5.2", None),
+        ("local", "ollama", "qwen3", None),
+        ("sub", "claude", "claude-opus-5-6", gateway),
+    ]);
+    let flagged = |reg: &ModelRegistry| -> Vec<String> {
+        audit(reg, &[], None)
+            .into_iter()
+            .filter(|f| f.detail.contains("cache_ttl"))
+            .map(|f| {
+                assert_eq!(f.level, Level::Warn);
+                f.subject
+            })
+            .collect()
+    };
+    assert!(flagged(&reg).is_empty(), "no entry sets it yet");
+    for e in reg.models.values_mut() {
+        e.cache_ttl = Some(mur_common::model::CacheTtl::OneHour);
+    }
+    assert_eq!(flagged(&reg), ["gpt", "local"]);
+}

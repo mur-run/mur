@@ -463,3 +463,64 @@ models:
         assert_eq!(m, mode);
     }
 }
+
+#[test]
+fn cache_ttl_round_trips_and_an_unknown_value_is_refused() {
+    let yaml = |line: &str| {
+        format!(
+            "schema_version: 1\nmodels:\n  opus:\n    provider: claude\n    \
+             model: claude-opus-5-6\n{line}"
+        )
+    };
+    for (text, want) in [("5m", CacheTtl::FiveMinutes), ("1h", CacheTtl::OneHour)] {
+        let reg: ModelRegistry =
+            serde_yaml_ng::from_str(&yaml(&format!("    cache_ttl: {text}\n"))).unwrap();
+        assert_eq!(reg.models["opus"].cache_ttl, Some(want), "{text}");
+        let out = serde_yaml_ng::to_string(&reg).unwrap();
+        let again: ModelRegistry = serde_yaml_ng::from_str(&out).unwrap();
+        assert_eq!(again, reg, "{out}");
+    }
+
+    let absent: ModelRegistry = serde_yaml_ng::from_str(&yaml("")).unwrap();
+    assert_eq!(absent.models["opus"].cache_ttl, None);
+    let out = serde_yaml_ng::to_string(&absent).unwrap();
+    assert!(!out.contains("cache_ttl"), "{out}");
+
+    let unknown = serde_yaml_ng::from_str::<ModelRegistry>(&yaml("    cache_ttl: 2h\n"));
+    assert!(unknown.is_err(), "2h is not a TTL the API has");
+}
+
+#[test]
+fn cache_ttl_1h_prices_writes_at_twice_the_input_rate() {
+    let five = ModelEntry {
+        input_cost_per_1k: Some(0.004),
+        output_cost_per_1k: Some(0.02),
+        cache_read_cost_per_1k: Some(0.0002),
+        cache_write_cost_per_1k: Some(0.005),
+        ..Default::default()
+    };
+    let with = |ttl| ModelEntry {
+        cache_ttl: Some(ttl),
+        ..five.clone()
+    };
+    assert_eq!(five.effective_cache_write_cost(), Some(0.005));
+    assert_eq!(
+        with(CacheTtl::FiveMinutes).effective_cache_write_cost(),
+        Some(0.005)
+    );
+    let hour = with(CacheTtl::OneHour);
+    assert_eq!(hour.effective_cache_write_cost(), Some(0.008));
+
+    // 10k prompt = 2k uncached + 6k read + 2k written; 1k out.
+    let cost = |e: &ModelEntry| e.cost_with_cache(10_000, 6_000, 2_000, 1_000).unwrap();
+    assert!((cost(&five) - (0.008 + 0.0012 + 0.010 + 0.02)).abs() < 1e-12);
+    assert!((cost(&hour) - (0.008 + 0.0012 + 0.016 + 0.02)).abs() < 1e-12);
+
+    // The 1h rate comes from the input rate, so it needs no recorded write rate.
+    let unrecorded = ModelEntry {
+        cache_write_cost_per_1k: None,
+        ..hour
+    };
+    assert_eq!(unrecorded.effective_cache_write_cost(), Some(0.008));
+    assert_eq!(ModelEntry::default().effective_cache_write_cost(), None);
+}
