@@ -106,6 +106,7 @@ impl App {
         match self.session.append_keyed(role, text, extras) {
             Ok(seq) => {
                 self.channel = self.session.current();
+                self.warn_unsealed();
                 Some(seq)
             }
             Err(e) => {
@@ -115,6 +116,15 @@ impl App {
                 }
                 None
             }
+        }
+    }
+
+    /// Say, once per session, that a write landed but could not be sealed.
+    pub fn warn_unsealed(&mut self) {
+        if let Some(why) = self.session.take_unsealed() {
+            self.push_warn(format!(
+                "messages are saved, but this conversation could not be sealed: {why}"
+            ));
         }
     }
 

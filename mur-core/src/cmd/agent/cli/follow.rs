@@ -163,7 +163,7 @@ impl Follow {
     }
 }
 
-fn log_len(store: &ChannelStore, id: &str) -> u64 {
+pub(super) fn log_len(store: &ChannelStore, id: &str) -> u64 {
     store
         .events_path(id)
         .ok()
