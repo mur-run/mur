@@ -310,7 +310,7 @@ pub(super) fn decide_hitl_with_note(
         }
         let (h, a) = (app.home.clone(), app.agent.clone());
         let (id, tool) = (req.hitl_id.clone(), req.tool_name.clone());
-        let shown = req.shown.clone();
+        let shown = req.shown();
         let task_id = app.current_task_id.clone();
         // Capture the user's last message before the spawn so an expired
         // approval (#8) can offer a one-key re-run of the stranded request.

@@ -98,6 +98,14 @@ pub(super) fn resolve<'a>(
                 )),
             }
         }
+        // Digits too short to be an id prefix are simply an unknown number.
+        ChannelRef::OrdinalOrId(n) => resolve(recent, &ChannelRef::Ordinal(*n)).or_else(|e| {
+            let p = n.to_string();
+            if p.len() < MIN_ID_PREFIX {
+                return Err(e);
+            }
+            resolve(recent, &ChannelRef::IdPrefix(p))
+        }),
         // Never matches anything; exists so the user is told the word was
         // unusable instead of being shown the plain listing, which reads as
         // if the command had worked.
@@ -108,7 +116,7 @@ pub(super) fn resolve<'a>(
 /// One-line rendering of a failed lookup, for the system pane.
 pub(super) fn resolve_msg(target: &ChannelRef, err: &ResolveErr) -> String {
     let what = match target {
-        ChannelRef::Ordinal(n) => format!("channel {n}"),
+        ChannelRef::Ordinal(n) | ChannelRef::OrdinalOrId(n) => format!("channel {n}"),
         ChannelRef::IdPrefix(p) => format!("channel id starting {p}"),
         ChannelRef::Malformed(w) => {
             return format!("`{w}` is not a channel number or id — /channels to list");
@@ -210,14 +218,8 @@ pub(super) async fn handle_slash(app: &mut App, cmd: SlashCmd, tx: &mpsc::Sender
                         return;
                     }
                     Some(t) => {
-                        // Lookup window, not the listing window: a number stays
-                        // typeable after it has scrolled off the listing. Any
-                        // purpose: tailing only reads, so a run is fair game.
-                        let recent = match persist::list_followable(
-                            &app.home,
-                            &app.agent,
-                            CHANNEL_LOOKUP_LIMIT,
-                        ) {
+                        // Any purpose: tailing only reads, so a run is fair game.
+                        let recent = match channel_listing::followable(app, &t) {
                             Ok(r) => r,
                             Err(e) => {
                                 app.push_system(format!("could not list channels: {e}"));
@@ -242,15 +244,13 @@ pub(super) async fn handle_slash(app: &mut App, cmd: SlashCmd, tx: &mpsc::Sender
             }
             match target {
                 Some(t) => {
-                    // Lookup window, not the listing window; see the constant.
-                    let recent =
-                        match persist::list_recent(&app.home, &app.agent, CHANNEL_LOOKUP_LIMIT) {
-                            Ok(r) => r,
-                            Err(e) => {
-                                app.push_system(format!("could not list channels: {e}"));
-                                return;
-                            }
-                        };
+                    let recent = match channel_listing::switchable(app, &t) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            app.push_system(format!("could not list channels: {e}"));
+                            return;
+                        }
+                    };
                     match resolve(&recent, &t) {
                         Ok(s) => {
                             let (id, handle) = (s.id.clone(), s.handle.clone());
@@ -759,6 +759,9 @@ pub(in crate::cmd::agent::cli) mod channel_switch;
 
 #[cfg(test)]
 mod resolve_tests;
+
+#[cfg(test)]
+mod typed_ref_tests;
 
 #[cfg(test)]
 mod run_listing_tests;

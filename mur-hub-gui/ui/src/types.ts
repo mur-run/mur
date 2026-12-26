@@ -310,6 +310,9 @@ export interface HitlRequest {
   /** Hash of the call as the Hub received it; sent back unchanged with the
    *  answer, so the agent can tell which call the person was looking at. */
   shown_hash?: string;
+  /** All that `shown_hash` covers, with hidden and text-reversing characters
+   *  spelled out. The card shows this, never the raw call. */
+  shown_text?: string;
   /** P3: shared by every call of one LLM response. */
   batch_id?: string;
   /** Channel the turn runs in; a session answer is scoped to it. */
@@ -327,7 +330,7 @@ export interface HitlBatchPayload extends HitlRequest {
   calls?: Array<
     Pick<
       HitlRequest,
-      "hitl_id" | "tool_name" | "tool_input" | "action_hash" | "shown_hash" | "session_grant" | "terminal_lines"
+      "hitl_id" | "tool_name" | "tool_input" | "action_hash" | "shown_hash" | "shown_text" | "session_grant" | "terminal_lines"
     > & {
       step_id?: string;
       prompt?: string;
