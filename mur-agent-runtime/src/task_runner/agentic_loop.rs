@@ -274,7 +274,14 @@ impl TaskRunner {
                         }
                         Err(e) => {
                             return self
-                                .end_on_llm_error(task_id, &e, &shown, &mut ledger, iteration)
+                                .end_on_llm_error(
+                                    task_id,
+                                    &e,
+                                    &shown,
+                                    sink.as_ref(),
+                                    &mut ledger,
+                                    iteration,
+                                )
                                 .await;
                         }
                     }
@@ -299,7 +306,7 @@ impl TaskRunner {
             if let StopReason::Refused(reason) = resp.stop_reason {
                 let e = LlmError::SafetyPolicyRejected(reason);
                 return self
-                    .end_on_llm_error(task_id, &e, &shown, &mut ledger, iteration)
+                    .end_on_llm_error(task_id, &e, &shown, sink.as_ref(), &mut ledger, iteration)
                     .await;
             }
 

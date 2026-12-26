@@ -160,7 +160,7 @@ impl TaskRunner {
                         ..Default::default()
                     };
                     return self
-                        .end_on_llm_error(task_id, &e, &shown, &mut ledger, 0)
+                        .end_on_llm_error(task_id, &e, &shown, sink.as_ref(), &mut ledger, 0)
                         .await
                         .map(|(message, _)| message);
                 }
@@ -179,11 +179,17 @@ impl TaskRunner {
     /// truncation instead of a failure. A failed turn is not remembered and
     /// does not thread the next one, so the user would be answering a reply
     /// the agent has no record of (turn 243, "照 A 修").
+    ///
+    /// The marker and the remedy also go to `sink`: a client that prints only
+    /// the stream (`--plain`) never sees the reply or its settlement card.
+    // The args are the loop's own state; a struct would only rename them.
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn end_on_llm_error(
         &self,
         task_id: &str,
         error: &crate::llm::LlmError,
         shown: &[String],
+        sink: Option<&tokio::sync::mpsc::Sender<crate::llm::StreamDelta>>,
         ledger: &mut crate::turn_ledger::TurnLedger,
         iteration: u32,
     ) -> Result<(Message, Option<LoopExit>), TaskError> {
@@ -202,8 +208,18 @@ impl TaskRunner {
         ledger.stop = crate::turn_ledger::StopKind::LlmFailedAfterOutput {
             error: error.to_string(),
         };
+        let marker = crate::llm::LLM_FAILED_TRUNCATION_MARKER;
+        if let Some(s) = sink {
+            let remedy = ledger.stop.remedy(&ledger.agent).unwrap_or_default();
+            let _ = s
+                .send(crate::llm::StreamDelta {
+                    text: format!("{marker}\n{remedy}"),
+                    thinking: false,
+                })
+                .await;
+        }
         let mut text = shown.join(SEGMENT_SEP);
-        text.push_str(crate::llm::LLM_FAILED_TRUNCATION_MARKER);
+        text.push_str(marker);
         Ok((self.settle_turn(task_id, text, ledger).await, None))
     }
 

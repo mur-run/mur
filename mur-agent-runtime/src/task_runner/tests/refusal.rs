@@ -120,6 +120,8 @@ fn sse(blocks: &[&str], stop_reason: &str) -> String {
 
 struct Ran {
     outcome: TaskOutcome,
+    /// Everything sent to the live stream; all that `--plain` prints.
+    streamed: String,
     model_calls: usize,
     tool_runs: u64,
 }
@@ -161,25 +163,41 @@ async fn run_against(reply: String, streaming: bool, tools: bool, autonomy: Auto
             .with_autonomy(autonomy)
             .with_iteration_ceiling(4);
     }
+    let mut streamed = String::new();
     let outcome = if streaming {
-        let (sink, _seen) = tokio::sync::mpsc::channel(64);
-        runner
+        let (sink, mut seen) = tokio::sync::mpsc::channel(64);
+        let outcome = runner
             .run_sync_streaming(user_turn("go", "t-partial", None), sink, None)
-            .await
+            .await;
+        while let Ok(delta) = seen.try_recv() {
+            streamed.push_str(&delta.text);
+        }
+        outcome
     } else {
         Arc::new(runner).run_sync(loop_spec("go")).await
     };
     Ran {
         outcome,
+        streamed,
         model_calls: mock.hits_async().await,
         tool_runs: runs.load(Ordering::Relaxed),
     }
 }
 
 /// The turn kept the shown text, marked it cut short, and says it was refused.
-fn assert_settled_as_refused(outcome: TaskOutcome) {
-    let TaskOutcome::Completed(task) = outcome else {
-        panic!("shown text must settle the turn, got {outcome:?}");
+/// The live stream says so too: a client that prints only the stream would
+/// otherwise show half an answer as a whole one.
+fn assert_settled_as_refused(ran: Ran) {
+    let streamed = &ran.streamed;
+    assert!(streamed.starts_with(PARTIAL), "{streamed}");
+    for expected in [
+        crate::llm::LLM_FAILED_TRUNCATION_MARKER,
+        MODEL_REFUSED_REMEDY,
+    ] {
+        assert_eq!(streamed.matches(expected).count(), 1, "{streamed}");
+    }
+    let TaskOutcome::Completed(task) = ran.outcome else {
+        panic!("shown text must settle the turn, got {:?}", ran.outcome);
     };
     let reply = task.messages.last().expect("reply");
     let text = text_of(reply);
@@ -209,7 +227,7 @@ fn assert_failed_as_refused(outcome: TaskOutcome) {
 async fn streamed_text_then_a_refusal_settles_as_refused() {
     let ran = run_against(sse(&[TEXT_BLOCK], "refusal"), true, true, Autonomy::Ask).await;
     assert_eq!(ran.model_calls, 1);
-    assert_settled_as_refused(ran.outcome);
+    assert_settled_as_refused(ran);
 }
 
 /// Without tools the turn takes the single-call path, not the loop.
@@ -217,7 +235,7 @@ async fn streamed_text_then_a_refusal_settles_as_refused() {
 async fn streamed_text_then_a_refusal_settles_as_refused_without_tools() {
     let ran = run_against(sse(&[TEXT_BLOCK], "refusal"), true, false, Autonomy::Ask).await;
     assert_eq!(ran.model_calls, 1);
-    assert_settled_as_refused(ran.outcome);
+    assert_settled_as_refused(ran);
 }
 
 #[tokio::test]
@@ -241,7 +259,7 @@ async fn a_tool_call_in_a_refused_reply_does_not_run() {
     let reply = sse(&[TEXT_BLOCK, TOOL_BLOCK], "refusal");
     let ran = run_against(reply, true, true, Autonomy::Ask).await;
     assert_eq!(ran.tool_runs, 0);
-    assert_settled_as_refused(ran.outcome);
+    assert_settled_as_refused(ran);
 }
 
 /// `autonomy: continue` nudges a model that ended its turn. A refusal is not
@@ -251,7 +269,7 @@ async fn continue_autonomy_does_not_nudge_a_refusal() {
     let reply = sse(&[TEXT_BLOCK], "refusal");
     let ran = run_against(reply, true, true, Autonomy::Continue).await;
     assert_eq!(ran.model_calls, 1);
-    assert_settled_as_refused(ran.outcome);
+    assert_settled_as_refused(ran);
 }
 
 /// Controls: the same replies with a normal stop reason.
@@ -264,6 +282,7 @@ async fn the_same_replies_with_a_normal_stop_are_unchanged() {
     let reply = task.messages.last().expect("reply");
     assert!(ledger_of(reply).expect("ledger").stop.is_clean());
     assert!(!text_of(reply).contains("output truncated"));
+    assert_eq!(ran.streamed, PARTIAL);
 
     let ran = run_against(sse(&[TOOL_BLOCK], "tool_use"), true, true, Autonomy::Ask).await;
     assert!(ran.tool_runs > 0, "a normal tool call runs");
