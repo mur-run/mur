@@ -1,6 +1,6 @@
 //! Reading a reply whose content may repeat the secrets in the request's URL.
 
-use super::redact::{ERROR_BODY_SCAN_MAX, error_body};
+use super::redact::{ERROR_BODY_MAX, ERROR_BODY_SCAN_MAX, error_body, error_body_within};
 
 /// Shown when the connection failed before the whole reply arrived.
 const INCOMPLETE: &str = "[reply incomplete]";
@@ -9,12 +9,13 @@ const INCOMPLETE: &str = "[reply incomplete]";
 /// once there is enough to show, however much the server sends.
 pub async fn error_reply(resp: reqwest::Response, base_url: &str, secrets: &[&str]) -> String {
     let (body, failed) = read_start(resp).await;
-    let shown = error_body(&String::from_utf8_lossy(&body), base_url, secrets);
-    match (failed, shown.is_empty()) {
-        (false, _) => shown,
-        (true, true) => INCOMPLETE.into(),
-        (true, false) => format!("{shown} {INCOMPLETE}"),
+    let body = String::from_utf8_lossy(&body);
+    if !failed {
+        return error_body(&body, base_url, secrets);
     }
+    let room = ERROR_BODY_MAX - INCOMPLETE.len() - 1;
+    let shown = error_body_within(room, &body, base_url, secrets);
+    format!("{shown} {INCOMPLETE}").trim_start().into()
 }
 
 /// The part of the body that [`error_body`] looks at, and whether reading it
@@ -87,5 +88,10 @@ mod tests {
             let resp = reply(HEAD, body, false).await;
             assert_eq!(error_reply(resp, "http://gw.test", &[]).await, want);
         }
+        const LONG: &str = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 9999\r\n\r\n";
+        let resp = reply(LONG, &[b'x'; ERROR_BODY_MAX], false).await;
+        let shown = error_reply(resp, "http://gw.test", &[]).await;
+        assert!(shown.ends_with("x… [reply incomplete]"), "{shown}");
+        assert_eq!(shown.chars().count(), ERROR_BODY_MAX);
     }
 }
