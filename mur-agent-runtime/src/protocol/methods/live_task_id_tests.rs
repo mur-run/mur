@@ -3,6 +3,7 @@
 
 use super::channel_delegate::ChannelDelegateHandler;
 use super::message_send::MessageSendHandler;
+use super::stream_v1::SendStreamingMessageHandler;
 use crate::protocol::a2a_server::{HandlerError, MethodHandler, RequestContext};
 use crate::task_runner::{TaskRunner, TaskSpec};
 use mur_common::WireVersion;
@@ -60,8 +61,11 @@ async fn running(runner: &Arc<TaskRunner>) -> JoinHandle<Result<Value, HandlerEr
 }
 
 async fn refused(h: &dyn MethodHandler) {
-    let ctx = RequestContext::none();
-    let err = tokio::time::timeout(PATIENCE, h.handle(Some(params()), &ctx))
+    refused_over(h, &RequestContext::none()).await;
+}
+
+async fn refused_over(h: &dyn MethodHandler, ctx: &RequestContext) {
+    let err = tokio::time::timeout(PATIENCE, h.handle(Some(params()), ctx))
         .await
         .expect("a duplicate is refused, not run")
         .expect_err("a duplicate is refused, not answered with a task");
@@ -116,6 +120,39 @@ async fn channel_delegate_refuses_a_running_turns_id_and_leaves_that_turn_alone(
     refused(&delegate_handler(&runner, home.path())).await;
     untouched(&runner).await;
     cancelled(&runner, turn).await;
+}
+
+/// The duplicate's stream is not opened either: a v1 client that got a `task`
+/// frame would take the running turn's id for its own.
+#[tokio::test]
+async fn a_v1_stream_refuses_a_running_turns_id_and_leaves_that_turn_alone() {
+    let runner = Arc::new(TaskRunner::new_stub_slow());
+    let turn = running(&runner).await;
+    let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+    let ctx = RequestContext {
+        notifier: Some(tx),
+        wire: WireVersion::V1,
+        request_id: Some(json!(7)),
+        ..RequestContext::none()
+    };
+    let stream = SendStreamingMessageHandler::new(MessageSendHandler::new(runner.clone()));
+    refused_over(&stream, &ctx).await;
+    assert!(rx.try_recv().is_err(), "no frame was sent");
+    untouched(&runner).await;
+    cancelled(&runner, turn).await;
+}
+
+/// A v1 reply reads the ended turn's state and spend by its id, so the id must
+/// outlast the turn until that reply is built.
+#[tokio::test]
+async fn an_ended_turn_holds_its_id_until_its_reply_is_built() {
+    let runner = Arc::new(TaskRunner::new_stub_echo());
+    let h = send_handler(&runner);
+    let ctx = RequestContext::none();
+    let turn = h.run_turn(params(), &ctx, None).await.expect("runs");
+    assert!(runner.claim_task_id(ID).is_err(), "still held");
+    drop(turn);
+    assert!(runner.claim_task_id(ID).is_ok(), "released with the turn");
 }
 
 /// Draining is when a running turn is being waited for, and the drain refusal

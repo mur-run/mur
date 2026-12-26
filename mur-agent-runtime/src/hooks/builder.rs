@@ -147,6 +147,20 @@ fn is_mcp_server_bin(command: &str) -> bool {
         .is_some_and(|name| bare(name) == bare(bin))
 }
 
+/// Context window assumed for a local model whose registry entry names none:
+/// the smallest still in common use, the same assumption the conversation
+/// budget makes (`DEFAULT_CONV_BUDGET_TOKENS`).
+const UNKNOWN_LOCAL_WINDOW_TOKENS: u64 = 32_000;
+
+/// The context window the compression gate is sized for. A hosted model with
+/// no recorded window stays unknown (the configured gate applies as is); a
+/// local one is assumed small, because one full-size output could fill it.
+fn gate_window(entry: &mur_common::model::ModelEntry) -> Option<u64> {
+    entry.context_window.or_else(|| {
+        mur_common::model::provider_is_local(&entry.provider).then_some(UNKNOWN_LOCAL_WINDOW_TOKENS)
+    })
+}
+
 /// Build the `HookChain` for `profile`.
 ///
 /// Mandatory tier (always present, fixed order):
@@ -175,8 +189,13 @@ pub fn build_chain(profile: &AgentProfile, agent_home: &Path, mur_home: &Path) -
         && let Some(routes) = detect_routes(profile, || MurCliRoute::for_agent(profile, agent_home))
         && let Some(dir) = mur_compress::store_path::store_dir_for_home(agent_home)
     {
+        let window = crate::supervisor::resolve_model_entry(profile)
+            .ok()
+            .and_then(|e| gate_window(&e));
         chain.push(Arc::new(
-            super::compress::CompressHook::new(dir, ccfg.for_agent_store()).with_routes(routes),
+            super::compress::CompressHook::new(dir, ccfg.for_agent_store())
+                .with_routes(routes)
+                .with_context_window(window),
         ));
     }
 
@@ -237,6 +256,27 @@ pub fn build_chain(profile: &AgentProfile, agent_home: &Path, mur_home: &Path) -
     }
 
     HookChain::new(chain)
+}
+
+#[cfg(test)]
+mod gate_window_tests {
+    use super::{UNKNOWN_LOCAL_WINDOW_TOKENS, gate_window};
+    use mur_common::model::ModelEntry;
+
+    #[test]
+    fn an_unrecorded_window_is_small_only_for_a_local_model() {
+        let entry = |provider: &str, context_window| ModelEntry {
+            provider: provider.into(),
+            context_window,
+            ..Default::default()
+        };
+        assert_eq!(
+            gate_window(&entry("ollama", None)),
+            Some(UNKNOWN_LOCAL_WINDOW_TOKENS)
+        );
+        assert_eq!(gate_window(&entry("ollama", Some(8_192))), Some(8_192));
+        assert_eq!(gate_window(&entry("anthropic", None)), None);
+    }
 }
 
 #[cfg(test)]
