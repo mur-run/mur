@@ -4,6 +4,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { LanguageProvider } from "../i18n";
 import { en } from "../i18n/en";
+import type { HitlRequest } from "../types";
 
 const invoke = vi.fn<(cmd: string) => Promise<unknown>>();
 vi.mock("@tauri-apps/api/core", () => ({ invoke: (cmd: string) => invoke(cmd) }));
@@ -18,13 +19,15 @@ Object.defineProperty(globalThis, "localStorage", {
 });
 
 const TIMEOUT_MS = 3000;
-const request = {
+const request: HitlRequest = {
   agent: "qa",
   hitl_id: "h1",
   tool_name: "bash",
   tool_input: { command: "ls" },
   prompt: "",
   timeout_ms: TIMEOUT_MS,
+  shown_text: "tool_name: bash\ntool_input.command: ls\n",
+  shown_hash: "hash",
 };
 const rpcError = (code: number, message: string) =>
   `agent 'qa' returned error: ${JSON.stringify({ code, message })}`;
@@ -32,19 +35,22 @@ const rpcError = (code: number, message: string) =>
 let host: HTMLElement;
 let root: Root;
 
+const show = (over: Partial<HitlRequest> = {}) =>
+  act(async () =>
+    root.render(
+      <LanguageProvider>
+        <HitlCard request={{ ...request, ...over }} perms={null} isRunning={true} />
+      </LanguageProvider>,
+    ),
+  );
+
 beforeEach(async () => {
   vi.useFakeTimers();
   invoke.mockReset();
   host = document.createElement("div");
   document.body.append(host);
   root = createRoot(host);
-  await act(async () =>
-    root.render(
-      <LanguageProvider>
-        <HitlCard request={request} perms={null} isRunning={true} />
-      </LanguageProvider>,
-    ),
-  );
+  await show();
 });
 
 afterEach(async () => {
@@ -87,5 +93,33 @@ describe("HitlCard", () => {
   it("does not claim a denial when the countdown ends", async () => {
     await runOut();
     expect(host.textContent).toBe(en["hitl.timedOut"]);
+  });
+
+  it("shows the escaped text, never the raw call", async () => {
+    await show({
+      tool_input: { command: "ls \u202egnp" },
+      prompt: "raw\u200b",
+      shown_text: "tool_name: bash\ntool_input.command: ls \\u{202e}gnp\n",
+    });
+    expect(host.querySelector(".hitl-args")!.textContent).toContain("ls \\u{202e}gnp");
+    expect(host.textContent).not.toMatch(/[\u202e\u200b]/);
+  });
+
+  it("offers no lasting rule for a tool name that had to be escaped", async () => {
+    expect(host.querySelectorAll(".hitl-card__btn--always")).toHaveLength(1);
+    await show({ tool_name: "ba\u200bsh", shown_text: "tool_name: ba\\u{200b}sh\n" });
+    expect(host.querySelectorAll(".hitl-card__btn--always")).toHaveLength(0);
+  });
+
+  it("stays open with the reason when the agent refuses the answer", async () => {
+    invoke.mockRejectedValue("not the call shown");
+    await click(".hitl-card__btn--allow");
+    expect(host.querySelector(".hitl-card__error")!.textContent).toContain("not the call shown");
+    expect(host.querySelector(".hitl-card__btn--allow")).not.toBeNull();
+  });
+
+  it("cannot be allowed when there is no text to approve", async () => {
+    await show({ shown_text: undefined });
+    expect(host.querySelector<HTMLButtonElement>(".hitl-card__btn--allow")!.disabled).toBe(true);
   });
 });

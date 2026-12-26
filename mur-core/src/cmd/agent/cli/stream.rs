@@ -246,10 +246,9 @@ pub struct HitlRequest {
     /// it fails [`checked_track_root`]; the reviewer then narrows (skips),
     /// never falling back to the cwd.
     pub track_root: Option<std::path::PathBuf>,
-    /// The hash of the prompt this was parsed from
-    /// (`mur_common::hitl::shown`). Sent back with the answer, so the runtime
-    /// can tell the answer was given to this call.
-    pub shown: String,
+    /// The part of the prompt the answer is signed for
+    /// (`mur_common::hitl::shown::fields`), as the runtime sent it.
+    pub call: Value,
 }
 
 impl HitlRequest {
@@ -262,6 +261,12 @@ impl HitlRequest {
             Some(&self.tool_input),
             self.declared_risk,
         )
+    }
+
+    /// The hash sent back with the answer, so the runtime can tell the answer
+    /// was given to this call.
+    pub fn shown(&self) -> String {
+        mur_common::hitl::shown::of_call(&self.call)
     }
 
     /// Time left before the runtime denies this request on its own.
@@ -291,7 +296,7 @@ impl HitlRequest {
             .flatten()
             .and_then(checked_track_root);
         Self {
-            shown: mur_common::hitl::shown::of_call(&v),
+            call: mur_common::hitl::shown::fields(&v),
             hitl_id: v
                 .get("hitl_id")
                 .and_then(Value::as_str)
