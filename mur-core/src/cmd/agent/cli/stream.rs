@@ -596,7 +596,7 @@ pub(crate) fn tool_tier_and_call(
 
 /// The call as a line prompt shows it: all that the answer's hash covers, with
 /// nothing cut. A summary here would let a person approve what they never saw.
-pub(super) fn call_text(hitl: &serde_json::Value) -> String {
+fn call_text(hitl: &serde_json::Value) -> String {
     mur_common::hitl::shown::render(hitl)
         .lines()
         .map(|l| format!("  {l}"))

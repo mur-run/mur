@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type { HitlRequest, PermissionsView } from "../types";
 import { useT } from "../i18n";
-import { alwaysRuleFor, grantHintFor } from "./hitlModel";
+import { alwaysRuleFor, grantHintFor, settledElsewhere, type SettledElsewhere } from "./hitlModel";
 
 interface Props {
   request: HitlRequest;
@@ -26,7 +26,7 @@ export function HitlCard({ request, perms, isRunning }: Props) {
   const [error, setError] = useState<string | null>(null);
   const timeoutSecs = Math.floor(request.timeout_ms / 1000);
   const [remaining, setRemaining] = useState(timeoutSecs);
-  const [responded, setResponded] = useState<"allowed" | "denied" | "timeout" | null>(null);
+  const [responded, setResponded] = useState<"allowed" | "denied" | "timeout" | SettledElsewhere | null>(null);
   const [busy, setBusy] = useState(false);
   const [showReasonInput, setShowReasonInput] = useState(false);
   const [reason, setReason] = useState("");
@@ -64,7 +64,8 @@ export function HitlCard({ request, perms, isRunning }: Props) {
 
   /** Whether the agent took the answer. A refused answer leaves the card open
    *  with the reason: showing it as settled would claim a decision that did
-   *  not land, and hide that the call is still waiting. */
+   *  not land, and hide that the call is still waiting. The exception is a
+   *  call that no longer waits: the card then closes with how it ended. */
   async function respond(allow: boolean, denyReason?: string): Promise<boolean> {
     if (responded || busy) return false;
     setBusy(true);
@@ -81,7 +82,13 @@ export function HitlCard({ request, perms, isRunning }: Props) {
       setResponded(allow ? "allowed" : "denied");
       return true;
     } catch (e) {
-      setError(String(e));
+      const settled = settledElsewhere(String(e));
+      if (settled) {
+        clearInterval(intervalRef.current!);
+        setResponded(settled);
+      } else {
+        setError(String(e));
+      }
       return false;
     } finally {
       setBusy(false);
@@ -145,7 +152,7 @@ export function HitlCard({ request, perms, isRunning }: Props) {
   if (responded === "timeout") {
     return (
       <div className="hitl-card hitl-card--resolved hitl-card--timeout">
-        <span className="hitl-card__label">⏱ Timed out — request auto-denied</span>
+        <span className="hitl-card__label">{t("hitl.timedOut")}</span>
       </div>
     );
   }
@@ -162,6 +169,15 @@ export function HitlCard({ request, perms, isRunning }: Props) {
     return (
       <div className="hitl-card hitl-card--resolved hitl-card--denied">
         <span className="hitl-card__label">✕ Denied</span>
+      </div>
+    );
+  }
+
+  if (responded) {
+    const tone = { allowedElsewhere: "allowed", deniedElsewhere: "denied", closed: "timeout" }[responded];
+    return (
+      <div className={`hitl-card hitl-card--resolved hitl-card--${tone}`}>
+        <span className="hitl-card__label">{t(`hitl.${responded}`)}</span>
       </div>
     );
   }

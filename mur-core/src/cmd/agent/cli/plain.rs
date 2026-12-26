@@ -158,9 +158,10 @@ pub(super) fn run_plain(
                         // stop for no visible reason and learns to hit [y].
                         let _ = writeln!(o, "  [{tier:?} — above the auto ceiling, asking]");
                     }
-                    // The answer below is signed for the whole call, so the
-                    // whole call is what gets printed.
-                    let _ = writeln!(o, "  tool approval:\n{}", stream::call_text(&hitl));
+                    // The whole call, not a one-line summary: there is no card
+                    // above this prompt to read the rest of a long command on,
+                    // and the answer carries the hash of all of it.
+                    let _ = write!(o, "{}", approval_prompt(&hitl));
                     let _ = write!(o, "  [y]es / [a]lways / [n]o? ");
                     let _ = o.flush();
                     let mut ans = String::new();
@@ -207,12 +208,16 @@ pub(super) fn run_plain(
                     (false, AUTO_SURFACE)
                 };
                 let shown = mur_common::hitl::shown::of_call(&hitl);
-                let _ = crate::a2a_dial::dial_answer(
+                if let Err(e) = crate::a2a_dial::dial_answer(
                     home,
                     agent,
                     mur_common::hitl::TOOL_HITL_RESPOND_METHOD,
                     stream::hitl_respond_params(&id, allow, surface, &shown),
-                );
+                ) {
+                    // Unsaid, the turn just hangs until the approval times out.
+                    let note = undelivered_note(tool, &format!("{e:#}"));
+                    eprintln!("  [{}]", super::scrub::scrub_str(&note));
+                }
             },
             |step| {
                 use crate::a2a_dial::StepEvent;
@@ -336,4 +341,61 @@ pub(super) fn run_plain(
         anyhow::bail!("{unanswered} of {messages} messages got no reply from '{agent}'");
     }
     Ok(())
+}
+
+/// The call a person is asked to approve, in full. `shown::render` escapes
+/// everything that could disguise it, so it needs no scrubbing.
+fn approval_prompt(call: &serde_json::Value) -> String {
+    let mut out = String::from("  tool approval:\n");
+    for line in mur_common::hitl::shown::render(call).lines() {
+        out.push_str(&format!("    {line}\n"));
+    }
+    out
+}
+
+/// What to say when an answer did not reach the agent.
+fn undelivered_note(tool: &str, err: &str) -> String {
+    match super::recover::classify_hitl_failure(err) {
+        // Another window was faster; what it said stands.
+        super::recover::HitlFailure::Answered(first) => super::hitl_elsewhere::note(tool, first),
+        _ => format!("failed to deliver decision for `{tool}`: {err}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn the_approval_prompt_shows_the_whole_call() {
+        let command = format!(
+            "echo {}; rm -rf ./x; echo {}",
+            "a".repeat(400),
+            "b".repeat(400)
+        );
+        let text = approval_prompt(&json!({
+            "tool_name": "bash",
+            "tool_input": { "command": command, "cwd": "/srv" },
+        }));
+        assert!(text.contains(&command), "{text}");
+        assert!(text.contains("tool_input.cwd: /srv"), "{text}");
+    }
+
+    #[test]
+    fn a_stale_runtime_is_reported_with_its_fix() {
+        let err = "agent 'qa' is running a stale runtime (proto 9, build x); \
+                   Run 'mur agent restart qa' to apply the installed runtime.";
+        let note = undelivered_note("bash", err);
+        assert!(note.contains("failed to deliver"), "{note}");
+        assert!(note.contains("mur agent restart qa"), "{note}");
+    }
+
+    #[test]
+    fn an_answer_given_elsewhere_is_not_called_a_failure() {
+        let err = r#"agent 'qa' returned error: {"code":-32014,"message":"approval already answered: approved"}"#;
+        let note = undelivered_note("bash", err);
+        assert!(note.contains("approved in another session"), "{note}");
+        assert!(!note.contains("failed"), "{note}");
+    }
 }

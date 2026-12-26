@@ -14,11 +14,18 @@ use crate::CompressEngine;
 /// overhead, so no configured value can push the gate below this.
 pub const MIN_TOKENS_FLOOR: usize = 500;
 
-/// Default `auto.min_tokens` when `compress.yaml` doesn't set one. Lowered
-/// from the original 1500 so mid-size (multi-KB) tool outputs — which used
-/// to slip through uncompressed in high-output sessions — now qualify,
-/// while staying above [`MIN_TOKENS_FLOOR`].
-pub const DEFAULT_MIN_TOKENS: usize = 800;
+/// Default `auto.min_tokens` when `compress.yaml` doesn't set one.
+///
+/// An offload only pays when the model does not need the original back: a
+/// retrieval costs an extra model call plus the full text anyway. The previous
+/// default (800) caught ordinary command output, which was then retrieved so
+/// often that offloading it cost more than showing it. Small-window models are
+/// covered by [`AutoCfg::min_tokens_for`], not by a low gate for everyone.
+pub const DEFAULT_MIN_TOKENS: usize = 10_000;
+
+/// One tool output may take at most `1 / WINDOW_SHARE_DIVISOR` of the model's
+/// context window before it qualifies for auto-compression.
+pub const WINDOW_SHARE_DIVISOR: u64 = 10;
 
 /// `auto:` section of `compress.yaml`. Controls *automatic* compression at
 /// LLM-facing call sites. The manual `mur_compress`/`mur_retrieve` tools are
@@ -27,10 +34,12 @@ pub const DEFAULT_MIN_TOKENS: usize = 800;
 pub struct AutoCfg {
     /// Master switch for all automatic compression.
     pub enabled: bool,
-    /// Outputs counting fewer than this many tokens are never auto-compressed.
-    /// Defaults to [`DEFAULT_MIN_TOKENS`]; whatever value is configured here
-    /// is still clamped up to [`MIN_TOKENS_FLOOR`] at compression time, so
-    /// tiny outputs can never be auto-compressed even via misconfiguration.
+    /// Outputs counting fewer than this many tokens are not auto-compressed,
+    /// unless the model's window is small enough to lower the gate (see
+    /// [`AutoCfg::min_tokens_for`]). Defaults to [`DEFAULT_MIN_TOKENS`];
+    /// whatever value is configured here is still clamped up to
+    /// [`MIN_TOKENS_FLOOR`] at compression time, so tiny outputs can never be
+    /// auto-compressed even via misconfiguration.
     pub min_tokens: usize,
     /// Surface 1: compress MCP tool outputs.
     pub mcp: bool,
@@ -48,6 +57,20 @@ impl Default for AutoCfg {
             mcp: true,
             agent_runtime: true,
             claude_hook: true,
+        }
+    }
+}
+
+impl AutoCfg {
+    /// The gate for a model with this context window: `min_tokens`, or
+    /// `1 / WINDOW_SHARE_DIVISOR` of the window when that is smaller. An
+    /// unknown (or zero) window leaves `min_tokens` as it is.
+    pub fn min_tokens_for(&self, context_window: Option<u64>) -> usize {
+        match context_window.filter(|w| *w > 0) {
+            Some(w) => usize::try_from(w / WINDOW_SHARE_DIVISOR)
+                .unwrap_or(usize::MAX)
+                .min(self.min_tokens),
+            None => self.min_tokens,
         }
     }
 }
@@ -498,10 +521,9 @@ mod tests {
     // Compile-time invariants on the constants themselves (clippy flags a
     // plain `assert!` on constant operands, so this is a const block instead).
     const _: () = assert!(DEFAULT_MIN_TOKENS > MIN_TOKENS_FLOOR);
-    const _: () = assert!(DEFAULT_MIN_TOKENS < 1500);
 
     #[test]
-    fn default_min_tokens_is_lowered_but_above_floor() {
+    fn default_min_tokens_is_the_constant() {
         assert_eq!(AutoCfg::default().min_tokens, DEFAULT_MIN_TOKENS);
     }
 

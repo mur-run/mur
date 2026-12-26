@@ -1,6 +1,7 @@
 //! Embedding generation via Ollama or OpenAI API.
 
 use anyhow::{Context, Result};
+use mur_agent_runtime::sandbox::reqwest_guard::url_origin;
 use serde::{Deserialize, Serialize};
 
 /// Embedding provider configuration.
@@ -232,6 +233,7 @@ async fn embed_ollama(text: &str, base_url: &str, model: &str) -> Result<Vec<f32
         })
         .send()
         .await
+        .map_err(reqwest::Error::without_url)
         .context("calling Ollama embed API")?;
 
     ensure_not_redirected(&resp)?;
@@ -241,7 +243,11 @@ async fn embed_ollama(text: &str, base_url: &str, model: &str) -> Result<Vec<f32
         anyhow::bail!("Ollama API error {}: {}", status, body);
     }
 
-    let data: OllamaEmbedResponse = resp.json().await.context("parsing Ollama response")?;
+    let data: OllamaEmbedResponse = resp
+        .json()
+        .await
+        .map_err(reqwest::Error::without_url)
+        .context("parsing Ollama response")?;
     data.embeddings
         .into_iter()
         .next()
@@ -263,6 +269,7 @@ async fn embed_ollama_batch(
         }))
         .send()
         .await
+        .map_err(reqwest::Error::without_url)
         .context("calling Ollama batch embed API")?;
 
     ensure_not_redirected(&resp)?;
@@ -272,7 +279,11 @@ async fn embed_ollama_batch(
         anyhow::bail!("Ollama API error {}: {}", status, body);
     }
 
-    let data: OllamaEmbedResponse = resp.json().await.context("parsing Ollama batch response")?;
+    let data: OllamaEmbedResponse = resp
+        .json()
+        .await
+        .map_err(reqwest::Error::without_url)
+        .context("parsing Ollama batch response")?;
     Ok(data.embeddings)
 }
 
@@ -312,6 +323,7 @@ fn embed_error(
     body: &str,
     key_hint: Option<&str>,
 ) -> anyhow::Error {
+    let url = url_origin(url);
     match key_hint {
         Some(h) => anyhow::anyhow!("Embed API error {status} at {url}: {body} — {h}"),
         None => anyhow::anyhow!("Embed API error {status} at {url}: {body}"),
@@ -334,7 +346,8 @@ async fn embed_openai(
         })
         .send()
         .await
-        .with_context(|| format!("calling embed API at {}", url))?;
+        .map_err(reqwest::Error::without_url)
+        .with_context(|| format!("calling embed API at {}", url_origin(&url)))?;
 
     ensure_not_redirected(&resp)?;
     if !resp.status().is_success() {
@@ -343,7 +356,11 @@ async fn embed_openai(
         return Err(embed_error(status, &url, &body, key_hint));
     }
 
-    let data: OpenAIEmbedResponse = resp.json().await.context("parsing embed response")?;
+    let data: OpenAIEmbedResponse = resp
+        .json()
+        .await
+        .map_err(reqwest::Error::without_url)
+        .context("parsing embed response")?;
     data.data
         .into_iter()
         .next()
@@ -370,7 +387,8 @@ async fn embed_openai_batch(
         })
         .send()
         .await
-        .with_context(|| format!("calling embed API at {}", url))?;
+        .map_err(reqwest::Error::without_url)
+        .with_context(|| format!("calling embed API at {}", url_origin(&url)))?;
 
     ensure_not_redirected(&resp)?;
     if !resp.status().is_success() {
@@ -379,7 +397,11 @@ async fn embed_openai_batch(
         return Err(embed_error(status, &url, &body, key_hint));
     }
 
-    let data: OpenAIEmbedResponse = resp.json().await.context("parsing embed response")?;
+    let data: OpenAIEmbedResponse = resp
+        .json()
+        .await
+        .map_err(reqwest::Error::without_url)
+        .context("parsing embed response")?;
     let embeddings: Vec<Vec<f32>> = data.data.into_iter().map(|d| d.embedding).collect();
     if embeddings.len() != texts.len() {
         anyhow::bail!(
@@ -574,6 +596,52 @@ mod tests {
         for e in errors {
             let msg = format!("{e:#}");
             assert!(msg.contains(&dest.uri()), "does not name the target: {msg}");
+        }
+    }
+
+    /// These errors are logged, and a custom endpoint's URL may carry its key.
+    #[tokio::test]
+    async fn a_failed_call_names_the_host_but_not_the_key() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::any};
+        const KEY: &str = "k-must-not-leak";
+        let refusing = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&refusing)
+            .await;
+        let not_json = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(200).set_body_string("not json"))
+            .mount(&not_json)
+            .await;
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead = l.local_addr().unwrap();
+        drop(l);
+
+        for addr in [dead, *refusing.address(), *not_json.address()] {
+            let base_url = format!("http://user:{KEY}@{addr}/{KEY}");
+            let ollama = EmbeddingProvider::Ollama {
+                base_url: base_url.clone(),
+            };
+            let openai = EmbeddingProvider::OpenAI {
+                api_key: String::new(),
+                base_url,
+                key_hint: None,
+            };
+            for (provider, names_host) in [(ollama, false), (openai, addr != *not_json.address())] {
+                let config = EmbeddingConfig {
+                    provider,
+                    ..Default::default()
+                };
+                for e in [
+                    embed("note", &config).await.unwrap_err(),
+                    embed_batch(&["note".into()], &config).await.unwrap_err(),
+                ] {
+                    let text = format!("{e:#}\n{e:?}");
+                    assert!(!text.contains(KEY), "{text}");
+                    assert!(!names_host || text.contains(&addr.to_string()), "{text}");
+                }
+            }
         }
     }
 }

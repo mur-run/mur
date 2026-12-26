@@ -39,6 +39,18 @@ export function expandBatch(p: HitlBatchPayload): HitlRequest[] {
   ];
 }
 
+/** How a card ended when this window's answer was not the one that counted. */
+export type SettledElsewhere = "allowedElsewhere" | "deniedElsewhere" | "closed";
+
+/** Read a refused answer. `null` = the call may still be waiting, so the card
+ *  must stay open. The texts are the runtime's `HandlerError` messages. */
+export function settledElsewhere(err: string): SettledElsewhere | null {
+  const answered = err.match(/approval already answered: (approved|denied)/);
+  if (answered) return answered[1] === "approved" ? "allowedElsewhere" : "deniedElsewhere";
+  // The window closed, but this error does not say how.
+  return err.includes("approval expired: ") ? "closed" : null;
+}
+
 /** `mcp__srv__tool` → `tool`; anything else unchanged. */
 export function leafToolName(name: string): string {
   const m = name.match(/^mcp__[^_]+(?:_[^_]+)*__(.+)$/);

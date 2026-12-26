@@ -527,3 +527,29 @@ fn ctrl_o_shows_the_whole_call() {
     assert!(text.contains("replace_all:true"), "{text}");
     assert!(text.contains("risk:write"), "{text}");
 }
+
+/// Line endings are part of what an edit changes, so a CRLF -> LF edit must
+/// not read as "no change", and a CRLF file must not read as an LF one.
+#[test]
+fn a_line_ending_change_shows_in_the_panel() {
+    for (old, new, del, add) in [
+        ("a\r\nb", "a\nb", "- a\\u{d}", "+ a"),
+        ("a\nb", "a\r\nb", "- a", "+ a\\u{d}"),
+    ] {
+        let text = body(&wire(
+            "edit_file",
+            serde_json::json!({ "path": "f", "old_string": old, "new_string": new }),
+        ));
+        for want in [del, add] {
+            assert!(
+                text.lines().any(|l| l.trim_end().ends_with(want)),
+                "{want:?} missing:\n{text}"
+            );
+        }
+    }
+    let text = body(&wire(
+        "write_file",
+        serde_json::json!({ "path": "f", "content": "a\r\nb\r\n" }),
+    ));
+    assert_eq!(text.matches("\\u{d}").count(), 2, "{text}");
+}

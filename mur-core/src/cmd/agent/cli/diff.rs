@@ -139,22 +139,40 @@ fn drawn_hunk_keys<'a>(args: &serde_json::Value, new_keys: &[&'a str]) -> Vec<&'
     old.into_iter().chain([new]).collect()
 }
 
+/// Split on `\n` alone. `str::lines` and `diff::lines` also drop a `\r` before
+/// it, which made a CRLF <-> LF edit read as no change at all.
+fn split_rows(s: &str) -> Vec<&str> {
+    if s.is_empty() {
+        return Vec::new();
+    }
+    s.split('\n').collect()
+}
+
+/// A row's text with any `\r` spelled out: raw, it would be invisible.
+fn row_text(s: &str) -> String {
+    s.replace('\r', &'\r'.escape_unicode().to_string())
+}
+
 fn push_hunks(parts: &mut Vec<DiffPart>, old: Option<&str>, new: &str) {
     match old {
         Some(old_str) => {
             // Full diff: context lines (both), removed (Left), added (Right).
-            for hunk in diff::lines(old_str, new) {
+            for hunk in diff::slice(&split_rows(old_str), &split_rows(new)) {
                 parts.push(match hunk {
-                    diff::Result::Left(l) => DiffPart::Del(l.to_string()),
-                    diff::Result::Right(r) => DiffPart::Add(r.to_string()),
-                    diff::Result::Both(l, _) => DiffPart::Ctx(l.to_string()),
+                    diff::Result::Left(l) => DiffPart::Del(row_text(l)),
+                    diff::Result::Right(r) => DiffPart::Add(row_text(r)),
+                    diff::Result::Both(l, _) => DiffPart::Ctx(row_text(l)),
                 });
             }
         }
         None => {
-            // No old string: just show the new content as additions.
-            for line in new.lines() {
-                parts.push(DiffPart::Add(line.to_string()));
+            // No old string: just show the new content as additions. A final
+            // newline ends the last row rather than starting an empty one.
+            if new.is_empty() {
+                return;
+            }
+            for line in new.strip_suffix('\n').unwrap_or(new).split('\n') {
+                parts.push(DiffPart::Add(row_text(line)));
             }
         }
     }
