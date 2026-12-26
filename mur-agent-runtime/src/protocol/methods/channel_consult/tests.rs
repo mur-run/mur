@@ -487,17 +487,19 @@ async fn a_consult_holds_its_id_until_its_approval_marks_are_gone() {
         .expect("the consult turn starts");
     let (id, _) = runner.list_records().first().cloned().expect("its record");
 
+    // The cleanup drops the client route first, then stops at the held sinks:
+    // a route going missing says the turn is over and the handler is there.
+    let (route, _unread) = tokio::sync::mpsc::channel(1);
+    runner.register_client_notifier(&id, route, false).await;
     let sinks = runner.hold_approval_sinks_for_tests().await;
     llm.go.notify_one();
     tokio::time::timeout(PATIENCE, async {
-        while runner.get_state(&id) != Some(mur_common::a2a::TaskState::Completed) {
+        while runner.client_notifier_for_tests(&id).await.is_some() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
     .await
-    .expect("the turn ends");
-    // Long enough for the turn to return to the handler, now in its cleanup.
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    .expect("the cleanup starts");
     assert!(!turn.is_finished(), "stopped in its cleanup");
     assert!(runner.claim_task_id(&id).is_err(), "still held");
 
