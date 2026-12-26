@@ -231,20 +231,24 @@ fn build_bare_client(
             )))
         }
         "anthropic" => {
+            let cache_ttl = entry.cache_ttl.unwrap_or_default();
             if let Some(key) = secret_value.as_ref() {
-                Ok(Arc::new(AnthropicClient::from_secret_string_with_http(
-                    key,
-                    entry.model.clone(),
-                    entry.base_url.clone(),
-                    guarded_http,
-                )))
+                Ok(Arc::new(
+                    AnthropicClient::from_secret_string_with_http(
+                        key,
+                        entry.model.clone(),
+                        entry.base_url.clone(),
+                        guarded_http,
+                    )
+                    .with_cache_ttl(cache_ttl),
+                ))
             } else {
                 block_on(AnthropicClient::from_agent_credentials_with_http(
                     &profile.inner.name,
                     entry.model.clone(),
                     guarded_http,
                 ))
-                .map(|c| Arc::new(c) as Arc<dyn LlmClient>)
+                .map(|c| Arc::new(c.with_cache_ttl(cache_ttl)) as Arc<dyn LlmClient>)
                 .map_err(anyhow::Error::from)
             }
         }
@@ -611,3 +615,7 @@ mod ambient_proxy_tests {
 #[cfg(test)]
 #[path = "client_builder_attribution_tests.rs"]
 mod agent_attribution_tests;
+
+#[cfg(test)]
+#[path = "client_builder_cache_ttl_tests.rs"]
+mod cache_ttl_tests;
