@@ -11,6 +11,7 @@ mod esc_retract_tests;
 mod esc_shell_turn_tests;
 mod fallback_visibility_tests;
 mod help_coverage_tests;
+mod hitl_draft_enter_tests;
 mod hitl_key_tests;
 mod jobs_turn_tests;
 mod manage_bg_tests;

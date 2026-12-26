@@ -147,6 +147,10 @@ pub struct App {
     /// confirm with Enter. Reset to 0 (`Yes`, this call only) on every new
     /// gate, so the row under a reflex Enter is always the narrowest one.
     pub hitl_selected: usize,
+    /// The card and draft a row was last chosen for; see `hitl::HitlPick`.
+    pub hitl_pick: Option<super::hitl::HitlPick>,
+    /// The card whose "Enter did nothing" hint was already shown.
+    pub hitl_enter_hinted: Option<String>,
     /// Who answers the gate in `hitl` (P3b-§10): the attached agent's own
     /// turn, or a review member's, whose decision goes to `review_gate`.
     pub hitl_origin: crate::cmd::fleet::review::murmur::bridge::HitlOrigin,
@@ -507,6 +511,8 @@ impl App {
             approve_shown: None,
             hitl_lapsed: None,
             hitl_selected: 0,
+            hitl_pick: None,
+            hitl_enter_hinted: None,
             hitl_origin: crate::cmd::fleet::review::murmur::bridge::HitlOrigin::Own,
             review_gate: Default::default(),
             session,

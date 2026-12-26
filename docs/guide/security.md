@@ -221,9 +221,11 @@
   transcript shrinks to make room, so the agent's reasons stay readable),
   counting down to the runtime's own deadline. `y`/`n` or `1`–`4` pick a row
   only while you aren't mid-message, so typing an ordinary sentence can't hand
-  a tool blanket approval; `Tab` moves to the *No* row without deciding, so a
-  reason can be typed there and goes to the agent with the denial; `Ctrl+O`
-  shows the full call. An open gate always renders somewhere, `/auto off` revokes
+  a tool blanket approval. `Enter` follows the same rule: with a message in the
+  input it approves nothing until you move to a row with `↑`/`↓`, so a panel
+  that opens while you type can't take the `Enter` meant to send. `Tab` moves to
+  the *No* row without deciding, so a reason can be typed there and goes to the
+  agent with the denial; `Ctrl+O` shows the full call. An open gate always renders somewhere, `/auto off` revokes
   the per-tool grants it claims to revoke, and a gate that times out stops
   asking. Tool calls from one model response arrive as a single card rather
   than one prompt each — every call is still decided on its own, and there is
