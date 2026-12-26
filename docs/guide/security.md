@@ -238,7 +238,9 @@
   prints the whole call, secrets included, and asks before it releases it.
   Without a terminal it prints a second command (`--seen <hash>`) that approves
   only that exact call; a script can run it too, so it proves the call did not
-  change, not that a person read it. In murmur, the first `/approve` shows the whole call and
+  change, not that a person read it. After upgrading from 2.114.0 or earlier,
+  run `mur agent restart --stale`: an agent still on the old runtime cannot
+  take an approve or a deny, and the error names the restart. In murmur, the first `/approve` shows the whole call and
   the second approves it. The wait is capped by the flag (default 30m)
   and by the agent's deadline; nobody answering is the same recoverable
   `hitl_approval_required`, never recorded as a decision.
