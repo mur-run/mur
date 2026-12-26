@@ -467,7 +467,8 @@ impl App {
         // The marker is what a reload shows for this turn, so it carries a
         // refusal's remedy as the live error line does.
         let cause = mur_common::channel::failure_with_advice(cause);
-        self.persist_turn("agent", &format!("turn ended: {cause}"), Some(task_id), &[]);
+        let marker = format!("{}{cause}", mur_common::channel::TURN_ENDED_PREFIX);
+        self.persist_turn("agent", &marker, Some(task_id), &[]);
     }
 
     /// Drop the binding to a turn that no longer exists on the runtime (it

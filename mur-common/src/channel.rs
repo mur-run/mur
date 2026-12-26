@@ -28,8 +28,9 @@ use serde::{Deserialize, Serialize};
 
 mod refusal;
 pub use refusal::{
-    MODEL_REFUSED_PREFIX, MODEL_REFUSED_REMEDY, REASONING_EXTRACTION_REMEDY, failure_with_advice,
-    is_model_refusal, refusal_reason, refusal_remedy,
+    DECLINED_REPLY_PLACEHOLDER, DECLINED_REQUEST_PLACEHOLDER, MODEL_REFUSED_PREFIX,
+    MODEL_REFUSED_REMEDY, MODEL_REFUSED_TRUNCATION_MARKER, REASONING_EXTRACTION_REMEDY,
+    failure_with_advice, is_declined_reply, is_model_refusal, refusal_reason, refusal_remedy,
 };
 
 /// Schema version for the manifest + event log; breaking changes bump this.
@@ -314,6 +315,10 @@ pub fn retract_refused_idempotency_key(target_seq: u64) -> String {
     format!("retract-refused:{target_seq}")
 }
 
+/// How the marker of a turn that did not complete starts.
+pub const TURN_ENDED_PREFIX: &str = "turn ended: ";
+/// Between the stop word and the remedy in that marker.
+const TURN_REMEDY_SEP: &str = " — ";
 /// The stop word of a turn that failed, in its `turn ended:` marker.
 pub const TURN_STOP_FAILED: &str = "failed";
 /// The stop word of a turn that was cancelled, in its `turn ended:` marker.
@@ -328,8 +333,8 @@ pub const TURN_ENDED_CONTINUE: &str =
 /// the next turn only confirms it when the text matches the runtime's own.
 pub fn turn_ended_marker(stop: &str, remedy: Option<&str>) -> String {
     match remedy {
-        Some(r) => format!("turn ended: {stop} — {r}"),
-        None => format!("turn ended: {stop}"),
+        Some(r) => format!("{TURN_ENDED_PREFIX}{stop}{TURN_REMEDY_SEP}{r}"),
+        None => format!("{TURN_ENDED_PREFIX}{stop}"),
     }
 }
 

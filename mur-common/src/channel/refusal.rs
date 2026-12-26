@@ -5,11 +5,24 @@
 /// errors as text, so this prefix is how a reader recognises a refusal.
 pub const MODEL_REFUSED_PREFIX: &str = "safety policy rejected";
 /// What to do about a refusal; it follows the error, which already says the
-/// model declined. Never "continue", and never "reword" on its own: the
-/// declined request stays in the history the next turn sends, and the same
-/// model declines that too.
-pub const MODEL_REFUSED_REMEDY: &str = "the declined request stays in this conversation, so this model is likely to decline whatever is sent here next; \
-     start a new conversation and reword the request there, or switch models";
+/// model declined. Never "continue": the declined request is not in what the
+/// next turn sends (#3157). A second refusal means something earlier in the
+/// conversation, or a tool result, is the cause, so it names the way out.
+pub const MODEL_REFUSED_REMEDY: &str = "the declined request is left out of what the model sees from here on, so reword it or move on; \
+     if the model declines again, start a new conversation or switch models";
+
+/// Ends a reply the model declined to finish after part of it was shown. Its
+/// own line, and not the marker of other failures: [`is_declined_reply`]
+/// recognises the turn by it in a channel log.
+pub const MODEL_REFUSED_TRUNCATION_MARKER: &str =
+    "\n\n[output truncated: the model declined to continue]";
+
+/// Stands in for a declined request in the history sent to the model. The
+/// provider keeps declining while the request itself is there (#3157).
+pub const DECLINED_REQUEST_PLACEHOLDER: &str =
+    "[a request was here; the model declined it, so it is left out]";
+/// Stands in for the reply to a declined request, partial text included.
+pub const DECLINED_REPLY_PLACEHOLDER: &str = "[no answer was given]";
 
 /// What to do about a [`CATEGORY_REASONING_EXTRACTION`] refusal. The wording
 /// that trips it may be in a system prompt or a skill rather than in what the
@@ -87,6 +100,20 @@ pub fn is_model_refusal(error: &str) -> bool {
     error.starts_with(MODEL_REFUSED_PREFIX)
 }
 
+/// Is this agent line, as a channel log holds it, the end of a declined turn?
+/// Either a `turn ended:` marker carrying a refusal, or a partial reply with
+/// [`MODEL_REFUSED_TRUNCATION_MARKER`] (notes may follow the marker).
+pub fn is_declined_reply(text: &str) -> bool {
+    if let Some(cause) = text.strip_prefix(super::TURN_ENDED_PREFIX) {
+        let failed = cause
+            .strip_prefix(super::TURN_STOP_FAILED)
+            .and_then(|c| c.strip_prefix(super::TURN_REMEDY_SEP));
+        return is_model_refusal(failed.unwrap_or(cause));
+    }
+    let marker = MODEL_REFUSED_TRUNCATION_MARKER.trim_start();
+    text.lines().any(|l| l == marker)
+}
+
 /// What to do about `error` if it is a refusal, by its category.
 pub fn refusal_remedy(error: &str) -> Option<&'static str> {
     if !is_model_refusal(error) {
@@ -122,15 +149,34 @@ mod tests {
         assert_eq!(failure_with_advice("timeout"), "timeout");
     }
 
-    /// The declined request is still in the history a reworded one is sent
-    /// with, so rewording is only advised for a new conversation.
+    /// The advice must match what is sent: rewording in place works now, and
+    /// a second refusal still needs a way out.
     #[test]
-    fn the_refusal_remedy_does_not_advise_rewording_in_place() {
-        let (first, rest) = MODEL_REFUSED_REMEDY
-            .split_once("; ")
-            .expect("a reason, then what to do");
-        assert!(first.contains("stays in this conversation"), "{first}");
-        assert!(rest.starts_with("start a new conversation"), "{rest}");
+    fn the_refusal_remedy_covers_a_second_refusal() {
+        let (first, again) = MODEL_REFUSED_REMEDY.split_once("; ").expect("two steps");
+        assert!(first.contains("left out"), "{first}");
+        assert!(again.contains("declines again"), "{again}");
+        assert!(again.contains("start a new conversation"), "{again}");
+    }
+
+    #[test]
+    fn a_declined_reply_is_told_from_other_replies() {
+        let refusal = error(Some("cyber"), None);
+        for declined in [
+            super::super::failed_turn_marker(&refusal),
+            format!("turn ended: {}", failure_with_advice(&refusal)),
+            format!("half{MODEL_REFUSED_TRUNCATION_MARKER}\n\na note"),
+        ] {
+            assert!(is_declined_reply(&declined), "{declined}");
+        }
+        for other in [
+            super::super::failed_turn_marker("timeout"),
+            super::super::cancelled_turn_marker(),
+            refusal,
+            "the marker is [output truncated: the model declined to continue]".into(),
+        ] {
+            assert!(!is_declined_reply(&other), "{other}");
+        }
     }
 
     fn error(category: Option<&str>, explanation: Option<&str>) -> String {

@@ -1,5 +1,8 @@
 //! Events → the history a channel conversation replays (§3.4).
-use mur_common::channel::{ChannelActor, ChannelEvent, EventKind};
+use mur_common::channel::{
+    ChannelActor, ChannelEvent, DECLINED_REPLY_PLACEHOLDER, DECLINED_REQUEST_PLACEHOLDER,
+    EventKind, is_declined_reply,
+};
 
 use super::{ProjectedMessage, Role};
 
@@ -10,9 +13,12 @@ use super::{ProjectedMessage, Role};
 /// it is skipped. Every other kind/actor is skipped, and so is a message a
 /// valid `Retract` below `before` withdrew (see [`super::retract`]). Only
 /// `seq < before`.
+///
+/// A turn the model declined is projected as placeholders (#3157): the log
+/// keeps the words for the user, the model must not be sent them again.
 pub fn project(events: &[ChannelEvent], agent: &str, before: u64) -> Vec<ProjectedMessage> {
     let withdrawn = super::retract::scan(events, agent, before).targets;
-    events
+    let mut out: Vec<ProjectedMessage> = events
         .iter()
         .filter(|e| e.seq < before && !withdrawn.contains(&e.seq))
         .filter_map(|e| {
@@ -37,5 +43,26 @@ pub fn project(events: &[ChannelEvent], agent: &str, before: u64) -> Vec<Project
                 untrusted: false,
             })
         })
-        .collect()
+        .collect();
+    leave_out_declined(&mut out);
+    out
+}
+
+/// Replace each declined turn's request and reply. The reply names its
+/// request; one from an older writer answers the message right before it.
+fn leave_out_declined(messages: &mut [ProjectedMessage]) {
+    for i in 0..messages.len() {
+        let reply = &messages[i];
+        if reply.role != Role::Agent || !is_declined_reply(&reply.text) {
+            continue;
+        }
+        let request = match reply.reply_to_seq {
+            Some(seq) => messages.iter().position(|m| m.seq == seq),
+            None => i.checked_sub(1),
+        };
+        messages[i].text = DECLINED_REPLY_PLACEHOLDER.into();
+        if let Some(r) = request.filter(|&r| messages[r].role == Role::User) {
+            messages[r].text = DECLINED_REQUEST_PLACEHOLDER.into();
+        }
+    }
 }

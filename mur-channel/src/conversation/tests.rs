@@ -681,3 +681,81 @@ fn a_reply_key_that_is_not_a_seq_is_no_key() {
         );
     }
 }
+
+/// #3157: the log keeps a declined turn's words; the projection does not.
+#[test]
+fn a_declined_turn_is_projected_as_placeholders() {
+    use mur_common::channel::{
+        DECLINED_REPLY_PLACEHOLDER, DECLINED_REQUEST_PLACEHOLDER, MODEL_REFUSED_PREFIX,
+        failed_turn_marker,
+    };
+    let refused = failed_turn_marker(&format!("{MODEL_REFUSED_PREFIX}: declined"));
+    let fx = Fx::new("smith");
+    fx.human("hi");
+    fx.reply("hello");
+    fx.human("declined words");
+    fx.reply(&refused);
+    fx.human("other");
+    fx.reply(&failed_turn_marker("timeout"));
+    let next = fx.human("next");
+    let texts: Vec<String> = ok(fx.assess(None, next, "next"))
+        .projected
+        .into_iter()
+        .map(|p| p.text)
+        .collect();
+    let timeout = failed_turn_marker("timeout");
+    assert_eq!(
+        texts,
+        [
+            "hi",
+            "hello",
+            DECLINED_REQUEST_PLACEHOLDER,
+            DECLINED_REPLY_PLACEHOLDER,
+            "other",
+            timeout.as_str(),
+        ]
+    );
+}
+
+/// Turns can end out of order: the reply says which request was declined.
+#[test]
+fn a_declined_reply_leaves_out_the_request_it_names() {
+    let ev = |seq, actor, payload| mur_common::channel::ChannelEvent {
+        seq,
+        ts: chrono::Utc::now(),
+        actor,
+        kind: EventKind::Message,
+        payload,
+        idempotency_key: None,
+        sig: None,
+        key_version: None,
+        prev_hash: None,
+    };
+    let refused = format!(
+        "turn ended: {}: no",
+        mur_common::channel::MODEL_REFUSED_PREFIX
+    );
+    let events = [
+        ev(
+            0,
+            ChannelActor::local_human(),
+            serde_json::json!({"text": "declined words"}),
+        ),
+        ev(
+            1,
+            ChannelActor::local_human(),
+            serde_json::json!({"text": "kept"}),
+        ),
+        ev(
+            2,
+            ChannelActor::Agent { id: "smith".into() },
+            serde_json::json!({"text": refused, "reply_to_seq": 0}),
+        ),
+    ];
+    let out = super::project::project(&events, "smith", 3);
+    assert_eq!(
+        out[0].text,
+        mur_common::channel::DECLINED_REQUEST_PLACEHOLDER
+    );
+    assert_eq!(out[1].text, "kept");
+}
