@@ -320,14 +320,10 @@ impl HitlRequest {
         // One deadline for the whole batch: the runtime sends `timeout_ms`
         // once, at the top level, and waits on every call against it.
         let deadline = deadline_from(&v, std::time::Instant::now());
-        match v.get("calls").and_then(Value::as_array) {
-            Some(calls) if !calls.is_empty() => calls
-                .iter()
-                .cloned()
-                .map(|c| Self::from_value(c, deadline))
-                .collect(),
-            _ => vec![Self::from_value(v, deadline)],
-        }
+        gated_calls(&v)
+            .into_iter()
+            .map(|c| Self::from_value(c.clone(), deadline))
+            .collect()
     }
 }
 
@@ -567,35 +563,41 @@ pub(crate) fn hitl_respond_params(
     })
 }
 
-/// What a tool-approval prompt outside the TUI needs to show: the effective
-/// tier (#1600: the declared `risk:` only raises it), whether that tier is
-/// within the auto ceiling, and the same one-line summary plain mode prints.
-/// One place, so `mur fleet review`'s prompt cannot drift from `murmur`'s.
-pub(crate) fn tool_tier_and_summary(
-    hitl: &serde_json::Value,
-) -> (mur_common::hitl::RiskTier, bool, String) {
-    let tool = hitl
+/// The gated calls of one `tool/approval_needed` notification, each with its
+/// own `hitl_id`. The top-level fields only mirror `calls[0]`, for runtimes
+/// and clients that predate `calls`: answering just those leaves every other
+/// call to the runtime's timeout.
+pub(crate) fn gated_calls(params: &Value) -> Vec<&Value> {
+    match params.get("calls").and_then(Value::as_array) {
+        Some(calls) if !calls.is_empty() => calls.iter().collect(),
+        _ => vec![params],
+    }
+}
+
+/// The effective tier of a gated call (#1600: the declared `risk:` only raises
+/// it), and whether that tier is within the auto ceiling. One place, so the
+/// `mur fleet review` prompt cannot drift from `murmur --plain`.
+pub(crate) fn call_tier(call: &Value) -> (mur_common::hitl::RiskTier, bool) {
+    let tool = call
         .get("tool_name")
-        .and_then(serde_json::Value::as_str)
+        .and_then(Value::as_str)
         .unwrap_or("tool");
-    let declared = hitl
+    let declared = call
         .get("risk")
         .and_then(|r| serde_json::from_value(r.clone()).ok());
-    let tier = super::tool_tier::effective_tier(tool, hitl.get("tool_input"), declared);
-    let width = crossterm::terminal::size()
-        .map(|(w, _)| w)
-        .unwrap_or(super::call_summary::ASSUMED_WIDTH);
-    let summary = super::call_summary::approval_summary(
-        tool,
-        hitl.get("tool_input").unwrap_or(&serde_json::Value::Null),
-        width,
-        super::call_summary::ApprovalFrame::Transcript,
-    );
-    (
-        tier,
-        mur_common::hitl::tier_may_be_granted(tier),
-        super::scrub::scrub_str(&summary).into_owned(),
-    )
+    let tier = super::tool_tier::effective_tier(tool, call.get("tool_input"), declared);
+    (tier, mur_common::hitl::tier_may_be_granted(tier))
+}
+
+/// The call a person is asked to approve at a plain prompt, in full: there is
+/// no card to read the rest of a long command on, and the answer carries the
+/// hash of all of it. `shown::render` escapes everything that could disguise
+/// the call, so this needs no scrubbing.
+pub(crate) fn call_text(call: &Value) -> String {
+    mur_common::hitl::shown::render(call)
+        .lines()
+        .map(|line| format!("    {line}\n"))
+        .collect()
 }
 
 /// Answer a pending HITL request on a fresh connection. Does not block the

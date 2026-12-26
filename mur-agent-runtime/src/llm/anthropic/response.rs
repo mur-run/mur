@@ -257,7 +257,7 @@ pub(super) fn empty_stream_error(acc: &StreamAccum) -> String {
     msg
 }
 
-/// Log a reply that is a refusal and nothing else, and build its error.
+/// Log a refusal and build its error.
 /// `details` is the wire `stop_details`; any part of it may be missing.
 fn refusal_error(
     details: &serde_json::Value,
@@ -298,18 +298,26 @@ pub(super) fn finish_stream(
     model: String,
     interrupted: bool,
 ) -> Result<LlmResponse, LlmError> {
+    // The model answered, and the answer was no. Not a blip: the same
+    // request gets the same refusal, so it must not look retryable. Checked
+    // first: output before the refusal does not make the reply a normal one,
+    // and its tool calls belong to an answer the model withdrew.
+    if acc.diag.raw_stop_reason.as_deref() == Some(STOP_REASON_REFUSAL) {
+        let error = refusal_error(
+            &acc.diag.stop_details,
+            &model,
+            acc.usage.output_tokens,
+            acc.diag.blocks,
+        );
+        return match error {
+            LlmError::SafetyPolicyRejected(reason) if !acc.text.is_empty() => Ok(acc
+                .usage
+                .into_response(acc.text, model, Vec::new(), StopReason::Refused(reason))),
+            error => Err(error),
+        };
+    }
     if acc.text.is_empty() && acc.tool_calls.is_empty() && acc.stop_reason != StopReason::MaxTokens
     {
-        // The model answered, and the answer was no. Not a blip: the same
-        // request gets the same refusal, so it must not look retryable.
-        if acc.diag.raw_stop_reason.as_deref() == Some(STOP_REASON_REFUSAL) {
-            return Err(refusal_error(
-                &acc.diag.stop_details,
-                &model,
-                acc.usage.output_tokens,
-                acc.diag.blocks,
-            ));
-        }
         // An interruption with nothing assembled is a timeout, not a malformed
         // response: `classify` makes `Timeout` RetryThenAdvance and
         // `InvalidResponse` Stop, and nothing reached the sink to duplicate.
@@ -376,10 +384,9 @@ pub(super) fn parse_response_body(
         })
         .collect();
 
-    if text.is_empty()
-        && tool_calls.is_empty()
-        && v["stop_reason"].as_str() == Some(STOP_REASON_REFUSAL)
-    {
+    // Whatever came before it: nobody has seen this text yet, and a caller
+    // that reads only `text` would take the part for the whole.
+    if v["stop_reason"].as_str() == Some(STOP_REASON_REFUSAL) {
         return Err(refusal_error(
             &v["stop_details"],
             v["model"].as_str().unwrap_or("unknown"),

@@ -417,6 +417,12 @@ async fn streamed_text_survives_a_later_llm_failure_in_the_same_turn() {
         streamed.push_str(&d.text);
     }
     assert!(streamed.contains(TABLE), "table must have reached the user");
+    // So must the news that it was cut short, and why.
+    assert!(
+        streamed.contains(crate::llm::LLM_FAILED_TRUNCATION_MARKER)
+            && streamed.contains("empty streamed response"),
+        "{streamed}"
+    );
 
     // The turn settles on what the user saw, marked as cut short.
     let TaskOutcome::Completed(task) = outcome else {
