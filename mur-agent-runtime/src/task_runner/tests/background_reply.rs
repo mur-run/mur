@@ -270,6 +270,7 @@ fn a_refused_channel_write_spools_the_reply_and_a_replay_saves_it() {
         end: BackgroundEnd::Done,
         text: "all done",
         reply_to_seq: fx.seq,
+        declined: false,
     });
     let spooled = list(fx.tmp.path(), AGENT);
     assert_eq!(spooled.len(), 1);
@@ -441,4 +442,31 @@ async fn a_queued_backgrounded_turn_cancelled_says_so_once() {
         ev.payload["text"],
         mur_common::channel::cancelled_turn_marker()
     );
+}
+
+/// #3157: the runtime writes this reply, so it marks a declined one itself.
+#[test]
+fn a_declined_background_reply_is_marked() {
+    use crate::task_runner::turn_background::BackgroundReply;
+    for declined in [true, false] {
+        let fx = fixture();
+        TaskRunner::new_stub_echo()
+            .with_agent_name(AGENT)
+            .with_channel_conversations(fx.tmp.path().to_path_buf(), None, 4)
+            .with_retract_signer(fx.identity.clone(), 0)
+            .write_background_reply(BackgroundReply {
+                task_id: "t1",
+                channel_id: &fx.channel,
+                end: BackgroundEnd::Done,
+                text: "half",
+                reply_to_seq: fx.seq,
+                declined,
+            });
+        let lines = agent_lines(&fx);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(
+            mur_common::channel::is_declined_reply(&lines[0].payload),
+            declined
+        );
+    }
 }

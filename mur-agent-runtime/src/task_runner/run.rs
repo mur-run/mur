@@ -362,7 +362,7 @@ impl TaskRunner {
                     &spec.input,
                     crate::turn_ledger::StopKind::Cancelled,
                 );
-                self.settle_background_reply(&id, channel, BackgroundEnd::Stopped, &marker)
+                self.settle_background_reply(&id, channel, BackgroundEnd::Stopped, &marker, false)
                     .await;
                 self.set_state(&id, TaskState::Cancelled);
                 return TaskOutcome::Cancelled(Task {
@@ -384,6 +384,8 @@ impl TaskRunner {
                 // the next send (context.task_id == id) recalls it. The parked
                 // checkpoint is stale once the reply carries the real ledger.
                 self.take_partial_ledger(&id);
+                // Before the artifact rewrite below, which drops the ledger.
+                let declined = ledger_of(&reply).is_some_and(|l| l.stop.is_refusal());
                 let pre_settlement = pre_settlement.unwrap_or_else(|| text_of(&reply));
                 self.remember_turn(
                     &id,
@@ -395,8 +397,14 @@ impl TaskRunner {
                 );
                 // The text the provisional tail holds, so the next turn's
                 // reconcile confirms it instead of dropping it.
-                self.settle_background_reply(&id, channel, BackgroundEnd::Done, &pre_settlement)
-                    .await;
+                self.settle_background_reply(
+                    &id,
+                    channel,
+                    BackgroundEnd::Done,
+                    &pre_settlement,
+                    declined,
+                )
+                .await;
                 // Artifact detection (#715 Part B): when the caller set an
                 // output_artifact_path and the agent wrote to it, replace the
                 // reply with a short path reference and populate Task.artifacts
@@ -440,6 +448,9 @@ impl TaskRunner {
                 if let Some(exit) = stop {
                     usage_obj["stop_reason"] = exit.reason.as_str().into();
                     usage_obj["iterations"] = exit.iterations.into();
+                }
+                if declined {
+                    usage_obj[mur_common::channel::DECLINED_KEY] = true.into();
                 }
                 let mut usage = Some(usage_obj);
                 // Attach artifacts to the task result so callers find them in
@@ -496,7 +507,7 @@ impl TaskRunner {
                         error: err.message.clone(),
                     },
                 );
-                self.settle_background_reply(&id, channel, BackgroundEnd::Failed, &marker)
+                self.settle_background_reply(&id, channel, BackgroundEnd::Failed, &marker, false)
                     .await;
                 self.set_state(&id, end_state_for(&err));
                 TaskOutcome::Failed(Task {
@@ -550,7 +561,7 @@ impl TaskRunner {
         use mur_common::channel::{TURN_STOP_FAILED, turn_ended_marker};
         self.take_cancel_signal(&id);
         let marker = turn_ended_marker(TURN_STOP_FAILED, Some(error));
-        self.settle_background_reply(&id, channel, BackgroundEnd::Failed, &marker)
+        self.settle_background_reply(&id, channel, BackgroundEnd::Failed, &marker, false)
             .await;
         // Before the terminal state, as with every ended turn's usage.
         self.registry.usage.insert_unspent(&id);
@@ -561,12 +572,15 @@ impl TaskRunner {
     /// #2712: a channel turn moved to the background has no client left to
     /// persist its reply, so the runtime writes it. A no-op for every other
     /// turn. Runs before the turn's window closes, which clears the flags.
+    /// `declined`: the model refused after part of the reply was shown. A
+    /// `turn ended:` marker says so itself.
     pub(super) async fn settle_background_reply(
         &self,
         id: &str,
         channel: Option<&ChannelContext>,
         end: BackgroundEnd,
         text: &str,
+        declined: bool,
     ) {
         // Settled on every channel turn, owned or not: from here a move to
         // the background is refused, so the reply cannot fall between us
@@ -589,6 +603,7 @@ impl TaskRunner {
                 end,
                 text: &text,
                 reply_to_seq,
+                declined,
             });
         });
         if let Err(e) = write.await {
