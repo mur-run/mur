@@ -1,37 +1,70 @@
-//! What plain mode prints before it asks about a terminal.
+//! What plain mode prints before it asks, and when an answer is lost.
 
 use super::*;
+use serde_json::json;
 
-fn prompt(cmd: &str) -> Vec<String> {
-    let input = serde_json::json!({ "command": cmd });
-    let tier = tool_tier::effective_tier("bash", Some(&input), None);
-    terminal_prompt("bash", &input, &Terminals::default(), tier)
+#[test]
+fn the_approval_prompt_shows_the_whole_call() {
+    let command = format!(
+        "echo {}; rm -rf ./x; echo {}",
+        "a".repeat(400),
+        "b".repeat(400)
+    );
+    let text = approval_prompt(&json!({
+        "tool_name": "bash",
+        "tool_input": { "command": command, "cwd": "/srv" },
+    }));
+    assert!(text.contains(&command), "{text}");
+    assert!(text.contains("tool_input.cwd: /srv"), "{text}");
 }
 
 #[test]
-fn a_long_start_or_chain_is_printed_in_full() {
-    let long = "x".repeat(600);
+fn a_stale_runtime_is_reported_with_its_fix() {
+    let err = "agent 'qa' is running a stale runtime (proto 9, build x); \
+               Run 'mur agent restart qa' to apply the installed runtime.";
+    let note = undelivered_note("bash", err);
+    assert!(note.contains("failed to deliver"), "{note}");
+    assert!(note.contains("mur agent restart qa"), "{note}");
+}
+
+#[test]
+fn an_answer_given_elsewhere_is_not_called_a_failure() {
+    let err = r#"agent 'qa' returned error: {"code":-32014,"message":"approval already answered: approved"}"#;
+    let note = undelivered_note("bash", err);
+    assert!(note.contains("approved in another session"), "{note}");
+    assert!(!note.contains("failed"), "{note}");
+}
+
+fn notes(cmd: &str) -> Vec<String> {
+    let input = json!({ "command": cmd });
+    let tier = tool_tier::effective_tier("bash", Some(&input), None);
+    terminal_notes("bash", &input, &Terminals::default(), tier)
+}
+
+#[test]
+fn a_start_or_chain_says_what_always_covers_without_repeating_the_command() {
     for cmd in [
-        format!("mur pty start p -- ssh u@h 'echo {long}; rm -rf /srv/a'"),
-        format!("mur pty send p-9f31c2ab '{long}' Enter && mur pty wait p-9f31c2ab"),
+        "mur pty start p -- ssh u@h 'ls -la'",
+        "mur pty send p-9f31c2ab ls Enter && mur pty wait p-9f31c2ab",
     ] {
-        let lines = prompt(&cmd);
-        assert_eq!(lines[0], cmd);
-        assert!(lines.last().unwrap().starts_with("[a] = "), "{lines:?}");
+        let lines = notes(cmd);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].starts_with("[a] = "), "{lines:?}");
     }
 }
 
 #[test]
 fn a_start_that_may_change_the_host_check_is_called_out() {
-    let warned = |cmd: &str| prompt(cmd).iter().any(|l| l.contains("GIT_SSH_COMMAND"));
+    let warned = |cmd: &str| notes(cmd).iter().any(|l| l.contains("GIT_SSH_COMMAND"));
     assert!(warned("MUR_HOME=/tmp/m mur pty start p -- ssh u@h"));
     assert!(!warned("mur pty start p -- ssh u@h"));
 }
 
 #[test]
 fn a_single_send_keeps_its_card_and_other_calls_add_nothing() {
-    let lines = prompt("mur pty send p-9f31c2ab ls Enter");
+    let lines = notes("mur pty send p-9f31c2ab ls Enter");
     assert_eq!(lines[0], "p-9f31c2ab ▸ ls ⏎");
     assert!(lines[1].starts_with("opened with: "), "{lines:?}");
-    assert!(prompt("cargo test").is_empty());
+    assert!(lines.last().unwrap().starts_with("[a] = "), "{lines:?}");
+    assert!(notes("cargo test").is_empty());
 }
