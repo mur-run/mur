@@ -30,6 +30,7 @@
 
 use std::time::Duration;
 
+use mur_agent_runtime::sandbox::reqwest_guard::{error_with_origin, url_origin};
 use mur_common::config::{BackendConfig, Config};
 
 use crate::conversations::backend::factory::{default_endpoint, resolve_api_key};
@@ -112,13 +113,48 @@ fn resolved_endpoint(b: &BackendConfig) -> String {
     })
 }
 
+/// A path segment this long may be a key. Shorter ones, such as `v1`, stay
+/// visible because a missing one is a common misconfiguration.
+const MIN_HIDDEN_SEGMENT_CHARS: usize = 8;
+
+/// `endpoint` as doctor and preflight print it: without the username,
+/// password, query and long path segments, any of which can hold a key.
+pub(super) fn shown_endpoint(endpoint: &str) -> String {
+    let mut shown = url_origin(endpoint);
+    let Ok(url) = reqwest::Url::parse(endpoint) else {
+        return shown;
+    };
+    for segment in url.path().split('/').filter(|s| !s.is_empty()) {
+        shown.push('/');
+        if segment.chars().count() < MIN_HIDDEN_SEGMENT_CHARS {
+            shown.push_str(segment);
+        } else {
+            shown.push('…');
+        }
+    }
+    shown
+}
+
+/// [`shown_endpoint`] for a backend, keeping the note that stands in for an
+/// endpoint when its provider has none.
+fn shown_backend_endpoint(b: &BackendConfig) -> String {
+    let endpoint = resolved_endpoint(b);
+    if b.endpoint.is_none() && default_endpoint(&b.provider).is_none() {
+        return endpoint;
+    }
+    shown_endpoint(&endpoint)
+}
+
 /// Renders the `conversations backends` table: header line + one line per
 /// row, column widths sized to the widest value actually present so
 /// arbitrary provider/model/endpoint strings never get truncated or
 /// misaligned. Each returned line (including the last) ends in `\n`, so
 /// callers should `print!` rather than `println!` the result.
 pub(super) fn render_stage_backends_table(rows: &[StageBackendRow]) -> String {
-    let endpoints: Vec<String> = rows.iter().map(|r| resolved_endpoint(&r.backend)).collect();
+    let endpoints: Vec<String> = rows
+        .iter()
+        .map(|r| shown_backend_endpoint(&r.backend))
+        .collect();
 
     let stage_w = rows.iter().map(|r| r.stage.len()).max().unwrap_or(0) + 2;
     let provider_w = rows
@@ -133,7 +169,12 @@ pub(super) fn render_stage_backends_table(rows: &[StageBackendRow]) -> String {
         .max()
         .unwrap_or(0)
         + 2;
-    let endpoint_w = endpoints.iter().map(|e| e.len()).max().unwrap_or(0) + 2;
+    let endpoint_w = endpoints
+        .iter()
+        .map(|e| e.chars().count())
+        .max()
+        .unwrap_or(0)
+        + 2;
 
     let mut out = String::from("conversations backends\n");
     for (row, endpoint) in rows.iter().zip(endpoints.iter()) {
@@ -206,6 +247,7 @@ async fn probe_and_print_anthropic(b: &BackendConfig) {
     // Reachability + model-existence probe (non-fatal; doctor never exits
     // non-zero on a failed probe here — only preflight gates on `ok`).
     let endpoint = resolved_endpoint(b);
+    let shown = shown_endpoint(&endpoint);
     let probe = tokio::time::timeout(
         CLOUD_PROBE_TIMEOUT,
         get_anthropic_model(&endpoint, &b.model, &key),
@@ -213,17 +255,21 @@ async fn probe_and_print_anthropic(b: &BackendConfig) {
     .await;
     match probe {
         Ok(Ok(r)) if r.status().is_success() => {
-            println!("  ✓ anthropic model {} reachable at {endpoint}", b.model);
+            println!("  ✓ anthropic model {} reachable at {shown}", b.model);
         }
         Ok(Ok(r)) => {
-            println!("{}", anthropic_failure_line(&b.model, &endpoint, &r));
+            println!("{}", anthropic_failure_line(&b.model, &shown, &r));
         }
         Ok(Err(e)) => {
-            println!("  ✗ anthropic probe for {} failed: {e}", b.model);
+            println!(
+                "  ✗ anthropic probe for {} failed: {}",
+                b.model,
+                error_with_origin(&e)
+            );
         }
         Err(_) => {
             println!(
-                "  · anthropic probe for {} timed out at {endpoint} ({}s)",
+                "  · anthropic probe for {} timed out at {shown} ({}s)",
                 b.model,
                 CLOUD_PROBE_TIMEOUT.as_secs()
             );
@@ -279,28 +325,29 @@ fn probe_and_print_gemini(b: &BackendConfig) {
 /// rather than failing closed.
 async fn probe_and_print_openai_compatible(b: &BackendConfig) {
     let endpoint = resolved_endpoint(b);
+    let shown = shown_endpoint(&endpoint);
     let key = resolve_api_key(b).ok();
     match probe_openai_compatible(&endpoint, &b.model, key.as_deref(), CLOUD_PROBE_TIMEOUT).await {
         OpenAiCompatProbe::Listed {
             model_found: true, ..
         } => {
-            println!("  ✓ {} model {} listed at {endpoint}", b.provider, b.model);
+            println!("  ✓ {} model {} listed at {shown}", b.provider, b.model);
         }
         OpenAiCompatProbe::Listed {
             model_found: false,
             total_models,
         } => {
             println!(
-                "  ✗ {} model {} NOT found among {total_models} models listed at {endpoint}",
+                "  ✗ {} model {} NOT found among {total_models} models listed at {shown}",
                 b.provider, b.model
             );
         }
         OpenAiCompatProbe::BadStatus(status) => {
-            println!("  ✗ {} {endpoint}/models returned {status}", b.provider);
+            println!("  ✗ {} {shown}/models returned {status}", b.provider);
         }
         OpenAiCompatProbe::Redirected { status, detail } => {
             println!(
-                "  ✗ {} {endpoint}/models returned {status}: {detail}",
+                "  ✗ {} {shown}/models returned {status}: {detail}",
                 b.provider
             );
         }
@@ -309,7 +356,7 @@ async fn probe_and_print_openai_compatible(b: &BackendConfig) {
         }
         OpenAiCompatProbe::TimedOut => {
             println!(
-                "  · {} probe for {} timed out at {endpoint} ({}s)",
+                "  · {} probe for {} timed out at {shown} ({}s)",
                 b.provider,
                 b.model,
                 CLOUD_PROBE_TIMEOUT.as_secs()
@@ -382,7 +429,7 @@ async fn probe_openai_compatible(
                 None => OpenAiCompatProbe::BadStatus(status),
             }
         }
-        Ok(Err(e)) => OpenAiCompatProbe::NetworkError(e.to_string()),
+        Ok(Err(e)) => OpenAiCompatProbe::NetworkError(error_with_origin(&e)),
         Err(_) => OpenAiCompatProbe::TimedOut,
     }
 }
@@ -463,6 +510,67 @@ mod tests {
         let ask_rewriter_line = table.lines().find(|l| l.contains("ask.rewriter")).unwrap();
         assert!(ask_rewriter_line.contains("[follows smart]"));
         assert!(ask_rewriter_line.contains("openai"));
+    }
+
+    const SECRET_ENDPOINT_TAIL: &str = "/path-s3cret/v1?key=query-s3cret";
+
+    #[test]
+    fn shown_endpoint_keeps_the_route_but_no_secret() {
+        let raw = format!("https://user:pw-s3cret@gw.example:8443{SECRET_ENDPOINT_TAIL}");
+        assert_eq!(shown_endpoint(&raw), "https://gw.example:8443/…/v1");
+        assert_eq!(
+            shown_endpoint("http://127.0.0.1:8000/v1/"),
+            "http://127.0.0.1:8000/v1"
+        );
+        let mistyped = shown_endpoint("http://user:pw-s3cret@gw.example:80800/v1");
+        assert!(!mistyped.contains("s3cret"), "{mistyped}");
+    }
+
+    #[test]
+    fn backends_table_hides_endpoint_secrets() {
+        let row = |provider: &str, endpoint: Option<String>| StageBackendRow {
+            stage: "ask.generate",
+            backend: BackendConfig {
+                provider: provider.to_string(),
+                model: "m".to_string(),
+                endpoint,
+                api_key_env: None,
+                api_key_ref: None,
+                timeout_secs: None,
+            },
+            pinned: true,
+        };
+        let secret = format!("https://u:pw-s3cret@gw.example{SECRET_ENDPOINT_TAIL}");
+        let table =
+            render_stage_backends_table(&[row("openai", Some(secret)), row("nonesuch", None)]);
+        assert!(table.contains("https://gw.example/…/v1"), "{table}");
+        assert!(!table.contains("s3cret"), "{table}");
+        assert!(
+            table.contains("(no default endpoint for nonesuch)"),
+            "{table}"
+        );
+    }
+
+    /// Nothing listens on port 1, so each probe fails to connect.
+    #[tokio::test]
+    async fn failed_probes_name_the_host_but_no_secret() {
+        let endpoint = format!("http://127.0.0.1:1{SECRET_ENDPOINT_TAIL}");
+        let timeout = Duration::from_secs(10);
+        let OpenAiCompatProbe::NetworkError(openai) =
+            probe_openai_compatible(&endpoint, "m", None, timeout).await
+        else {
+            panic!("expected NetworkError");
+        };
+        let super::super::OllamaProbeOutcome::Unreachable(ollama) =
+            super::super::probe_ollama_tags(&endpoint, timeout).await
+        else {
+            panic!("expected Unreachable");
+        };
+        let leaks: Vec<_> = [openai, ollama]
+            .into_iter()
+            .filter(|m| m.contains("s3cret") || !m.contains("http://127.0.0.1:1"))
+            .collect();
+        assert!(leaks.is_empty(), "{leaks:#?}");
     }
 
     /// Mirrors the pre-existing Ollama-endpoint guarantee (fix round 1,
