@@ -103,13 +103,11 @@ pub async fn cmd_conversations_doctor() -> Result<()> {
                 probe_ollama_tags(&g.endpoint, std::time::Duration::from_secs(1)).await,
                 OllamaProbeOutcome::Reachable(_)
             );
+            let shown = super::backends::shown_endpoint(&g.endpoint);
             if reachable {
-                println!("  ✓ Ollama reachable at {}", g.endpoint);
+                println!("  ✓ Ollama reachable at {shown}");
             } else {
-                println!(
-                    "  · Ollama not reachable at {} (compact + ask will degrade)",
-                    g.endpoint
-                );
+                println!("  · Ollama not reachable at {shown} (compact + ask will degrade)");
             }
         }
     }

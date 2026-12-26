@@ -313,7 +313,10 @@ async fn probe_ollama_tags(endpoint: &str, timeout: std::time::Duration) -> Olla
             OllamaProbeOutcome::Reachable(installed)
         }
         Ok(Ok(resp)) => OllamaProbeOutcome::Unreachable(format!("returned {}", resp.status())),
-        Ok(Err(e)) => OllamaProbeOutcome::Unreachable(format!("unreachable: {e}")),
+        Ok(Err(e)) => OllamaProbeOutcome::Unreachable(format!(
+            "unreachable: {}",
+            mur_agent_runtime::sandbox::reqwest_guard::error_with_origin(&e)
+        )),
         Err(_) => OllamaProbeOutcome::Unreachable(format!("timed out ({}s)", timeout.as_secs())),
     }
 }
