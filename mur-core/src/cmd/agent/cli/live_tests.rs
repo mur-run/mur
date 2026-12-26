@@ -452,13 +452,50 @@ fn paint_once(app: &mut App, mut force_rebuild: bool) {
     super::super::events::paint_gated(&mut term, app, VIEWPORT, &mut force_rebuild).unwrap();
 }
 
-#[test]
-fn a_resumed_conversation_is_read_by_its_first_frame() {
+/// The real startup order: the first frame is painted before any event is
+/// read, so nothing has said yet whether the terminal has focus.
+#[tokio::test]
+async fn a_resumed_conversation_is_unread_until_the_user_shows_up() {
+    for sign in [
+        key(KeyCode::Char('h')),
+        Event::Paste("hi".into()),
+        Event::FocusGained,
+    ] {
+        let (_home, mut app, channel) = resumed_with_one_unread();
+        let (tx, _rx) = tokio::sync::mpsc::channel(4);
+        paint_once(&mut app, false);
+        assert_eq!(unread(&app, &channel), 1, "focus is only assumed");
+        handle_event(&mut app, sign.clone(), &tx).await;
+        paint_once(&mut app, false);
+        assert_eq!(unread(&app, &channel), 0, "{sign:?}");
+    }
+}
+
+/// A key typed while the first paint is still owed reads nothing yet.
+#[tokio::test]
+async fn a_key_before_the_first_frame_waits_for_that_frame() {
     let (_home, mut app, channel) = resumed_with_one_unread();
+    let (tx, _rx) = tokio::sync::mpsc::channel(4);
+    handle_event(&mut app, key(KeyCode::Char('h')), &tx).await;
     assert_eq!(unread(&app, &channel), 1, "nothing is on screen yet");
     paint_once(&mut app, true);
     assert_eq!(unread(&app, &channel), 1, "that paint was skipped");
     paint_once(&mut app, false);
+    assert_eq!(unread(&app, &channel), 0);
+}
+
+/// Started in the background: a message that arrives there is unread too.
+#[tokio::test]
+async fn a_live_message_in_an_unattended_resume_stays_unread() {
+    let (_home, mut app, channel) = resumed_with_one_unread();
+    let (tx, _rx) = tokio::sync::mpsc::channel(4);
+    paint_once(&mut app, false);
+    other_writer(&app, &channel, "agent", "it is eleven");
+    app.poll_live(Instant::now());
+    assert_eq!(count(&app, Role::Agent, "it is eleven"), 1);
+    paint_once(&mut app, false);
+    assert_eq!(unread(&app, &channel), 2);
+    handle_event(&mut app, Event::FocusGained, &tx).await;
     assert_eq!(unread(&app, &channel), 0);
 }
 
@@ -473,11 +510,15 @@ async fn a_conversation_resumed_unfocused_is_read_once_focus_returns() {
     assert_eq!(unread(&app, &channel), 0);
 }
 
-/// The first frame reads what the resume loaded, not what arrived since.
-#[test]
-fn a_message_landing_after_the_resume_loaded_stays_unread() {
+/// Showing up reads what the resume loaded, not what arrived since.
+#[tokio::test]
+async fn a_message_landing_after_the_resume_loaded_stays_unread() {
     let (_home, mut app, channel) = resumed_with_one_unread();
+    let (tx, _rx) = tokio::sync::mpsc::channel(4);
     other_writer(&app, &channel, "agent", "it is eleven");
+    paint_once(&mut app, false);
+    assert_eq!(unread(&app, &channel), 2);
+    handle_event(&mut app, Event::FocusGained, &tx).await;
     paint_once(&mut app, false);
     assert_eq!(unread(&app, &channel), 1);
 }

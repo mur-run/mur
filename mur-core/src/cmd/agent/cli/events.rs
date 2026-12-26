@@ -57,7 +57,8 @@ pub(super) fn paint_gated<B: Backend>(
         return Ok(());
     }
     if paint(terminal, app, viewport_h)? {
-        // A resumed conversation is on screen from here. Free once read.
+        // A resumed conversation is on screen from here, and read once the
+        // user is there too (`App::attended`). Free once read.
         app.read_if_in_view();
     } else {
         *force_rebuild = true;
