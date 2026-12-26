@@ -544,6 +544,54 @@ mod gate {
         ));
     }
 
+    /// #3196: an agent's own logs are stored as conversations it takes part
+    /// in, so only its home tells them apart.
+    #[test]
+    fn an_agents_own_log_is_not_conversation() {
+        use mur_common::agent::{HITL_CHANNEL_FILE, HITL_HEAD_DIR, START_CHANNEL_FILE};
+        let h = home();
+        let agent_home = h.tmp.path().join("agents").join(AGENT);
+        std::fs::create_dir_all(agent_home.join(HITL_HEAD_DIR)).expect("agent home");
+        let channel = |agent: &str| {
+            h.svc
+                .create_for_agent(agent, mur_channel::service::ChannelOwner::Legacy)
+                .expect("ch")
+                .id
+        };
+        let (chat, approvals, replaced, notices) = (
+            channel(AGENT),
+            channel(AGENT),
+            channel(AGENT),
+            channel(AGENT),
+        );
+        std::fs::write(agent_home.join(HITL_CHANNEL_FILE), &approvals).expect("marker");
+        std::fs::write(agent_home.join(START_CHANNEL_FILE), &notices).expect("marker");
+        // A replaced approval log is known only by the head it left behind.
+        let head = agent_home
+            .join(HITL_HEAD_DIR)
+            .join(format!("{replaced}.head"));
+        std::fs::write(head, "{}").expect("head");
+
+        for log in [&approvals, &replaced, &notices] {
+            let r = check(&h, &ctx(log, 0));
+            assert!(
+                matches!(&r, Err(HandlerError::ChannelNotConversation(id)) if id == log),
+                "{r:?}"
+            );
+        }
+        check(&h, &ctx(&chat, 0)).expect("an ordinary chat is admitted");
+
+        // Someone else's log still answers as any channel it is not in.
+        let foreign = channel("someone-else");
+        let other = h.tmp.path().join("agents").join("someone-else");
+        std::fs::create_dir_all(&other).expect("other home");
+        std::fs::write(other.join(HITL_CHANNEL_FILE), &foreign).expect("marker");
+        assert!(matches!(
+            check(&h, &ctx(&foreign, 0)),
+            Err(HandlerError::NotAParticipant(_))
+        ));
+    }
+
     #[test]
     fn non_member_damaged_channel_is_not_a_participant_and_log_untouched() {
         let h = home();
