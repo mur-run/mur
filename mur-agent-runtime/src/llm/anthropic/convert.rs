@@ -1,5 +1,6 @@
 //! `RichMessage` → Anthropic `/v1/messages` wire shape.
 
+use mur_common::model::CacheTtl;
 use serde_json::json;
 
 use crate::llm::RichMessage;
@@ -157,18 +158,29 @@ pub(super) fn rich_messages_to_anthropic(
     (system, convo, None)
 }
 
+/// The `cache_control` value of every breakpoint in a request. One helper, so
+/// the breakpoints cannot disagree: the API rejects a longer TTL after a
+/// shorter one. 5m is the API's default and is left unsaid, which keeps the
+/// body of an entry without `cache_ttl` unchanged.
+pub(super) fn cache_marker(ttl: CacheTtl) -> serde_json::Value {
+    match ttl {
+        CacheTtl::FiveMinutes => json!({"type": "ephemeral"}),
+        CacheTtl::OneHour => json!({"type": "ephemeral", "ttl": "1h"}),
+    }
+}
+
 /// Put a prompt-cache breakpoint on the last content block of the last
 /// message. The API walks back from a breakpoint to the longest cached
 /// prefix, so one trailing marker per request is enough for every earlier
 /// call of the same turn to come back as a cache read; a string body becomes
 /// a one-block array because `cache_control` lives on blocks, not messages.
-pub(super) fn mark_cache_breakpoint(convo: &mut [serde_json::Value]) {
+pub(super) fn mark_cache_breakpoint(convo: &mut [serde_json::Value], ttl: CacheTtl) {
     let Some(last) = convo.last_mut() else { return };
     let content = &mut last["content"];
     if let Some(s) = content.as_str().map(str::to_owned) {
         *content = json!([{"type": "text", "text": s}]);
     }
     if let Some(block) = content.as_array_mut().and_then(|a| a.last_mut()) {
-        block["cache_control"] = json!({"type": "ephemeral"});
+        block["cache_control"] = cache_marker(ttl);
     }
 }

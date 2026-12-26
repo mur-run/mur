@@ -264,6 +264,7 @@ impl TaskRunner {
             Some(ctx),
             BackgroundEnd::Stopped,
             &cancelled_turn_marker(),
+            false,
         )
         .await;
         // Before the terminal state, as with every ended turn's usage.

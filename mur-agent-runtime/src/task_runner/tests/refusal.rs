@@ -2,7 +2,9 @@
 //! not ask the same question again, nor tell the user to "continue".
 
 use super::*;
-use mur_common::channel::{MODEL_REFUSED_REMEDY, is_model_refusal};
+use mur_common::channel::{
+    MODEL_REFUSED_REMEDY, MODEL_REFUSED_TRUNCATION_MARKER, is_model_refusal,
+};
 use mur_common::hitl::Autonomy;
 
 /// Optionally shows text and calls a tool first, then refuses every call.
@@ -190,10 +192,7 @@ async fn run_against(reply: String, streaming: bool, tools: bool, autonomy: Auto
 fn assert_settled_as_refused(ran: Ran) {
     let streamed = &ran.streamed;
     assert!(streamed.starts_with(PARTIAL), "{streamed}");
-    for expected in [
-        crate::llm::LLM_FAILED_TRUNCATION_MARKER,
-        MODEL_REFUSED_REMEDY,
-    ] {
+    for expected in [MODEL_REFUSED_TRUNCATION_MARKER, MODEL_REFUSED_REMEDY] {
         assert_eq!(streamed.matches(expected).count(), 1, "{streamed}");
     }
     let TaskOutcome::Completed(task) = ran.outcome else {
@@ -202,10 +201,7 @@ fn assert_settled_as_refused(ran: Ran) {
     let reply = task.messages.last().expect("reply");
     let text = text_of(reply);
     assert!(text.contains(PARTIAL), "{text}");
-    assert!(
-        text.contains(crate::llm::LLM_FAILED_TRUNCATION_MARKER),
-        "{text}"
-    );
+    assert!(text.contains(MODEL_REFUSED_TRUNCATION_MARKER), "{text}");
     let ledger = ledger_of(reply).expect("ledger part");
     assert!(!ledger.stop.is_clean(), "{:?}", ledger.stop);
     let remedy = ledger.stop.remedy("a1").expect("remedy");

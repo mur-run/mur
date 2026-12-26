@@ -249,6 +249,7 @@ mod persisted_masking;
 mod pre_tool_use_gate;
 mod pty_gate;
 mod refusal;
+mod refusal_memory;
 mod reviewer_wire;
 mod session_override;
 mod startup_waiver;
@@ -260,6 +261,7 @@ mod turn_retrievable;
 mod turn_track;
 mod turn_track_target;
 mod unknown_tool_hint;
+mod usage_snapshot;
 
 /// Lives in `task_runner/tests/` so this file stops growing.
 mod sandbox_gate;

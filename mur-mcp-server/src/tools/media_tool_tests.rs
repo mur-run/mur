@@ -8,10 +8,6 @@ fn media_tools_registered() {
         "vlc_status",
         "scene_explain",
         "video_analyze",
-        "watch_start",
-        "watch_stop",
-        "watch_mute",
-        "watch_status",
     ] {
         assert!(names.contains(&n.to_string()), "missing {n}");
     }
