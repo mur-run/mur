@@ -489,17 +489,9 @@ pub fn list_recent(home: &Path, agent: &str, limit: usize) -> Result<Vec<Session
     )
 }
 
-/// Newest channels of any purpose that involve `agent`, newest-first. For
-/// `/channels N --follow` only: tailing reads, so a run stays watchable.
-/// Never hand a row from here to anything that writes.
-pub fn list_followable(home: &Path, agent: &str, limit: usize) -> Result<Vec<SessionInfo>> {
-    list_where(home, agent, limit, mur_channel::purpose::has_agent)
-}
-
 /// Newest fleet and workflow runs `agent` takes part in, newest-first: the
-/// follow-only rows of the `/channels` listing. Every row here also resolves
-/// through [`list_followable`]; none is in [`list_recent`]. Never hand a row
-/// from here to anything that writes.
+/// follow-only rows of the `/channels` listing. None is in [`list_recent`].
+/// Never hand a row from here to anything that writes.
 pub fn list_runs(home: &Path, agent: &str, limit: usize) -> Result<Vec<SessionInfo>> {
     list_where(home, agent, limit, mur_channel::purpose::is_run_with)
 }
