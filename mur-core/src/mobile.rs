@@ -573,6 +573,12 @@ fn agent_display_name(home: &std::path::Path, agent: &str) -> String {
         .unwrap_or_else(|| agent.to_string())
 }
 
+/// Did the model decline this finished task after part of its reply was shown?
+pub fn task_declined(task: &serde_json::Value) -> bool {
+    task.get("usage")
+        .is_some_and(mur_common::channel::is_marked_declined)
+}
+
 /// Persist one mobile user→agent exchange into the agent's channel (resolved
 /// once), so phone conversations are durable and shared with the Hub/CLI.
 /// Best-effort: failures are logged, never surfaced to the phone. Mirrors the
@@ -583,7 +589,7 @@ pub fn persist_mobile_exchange(
     user_text: &str,
     agent_text: &str,
 ) {
-    persist_mobile_exchange_into(home, agent, None, user_text, agent_text)
+    persist_mobile_exchange_into(home, agent, None, user_text, agent_text, false)
 }
 
 /// Like [`persist_mobile_exchange`] but lands the turn in an EXPLICIT
@@ -591,12 +597,15 @@ pub fn persist_mobile_exchange(
 /// Hub/CLI-originated one, or a non-latest one), else the agent's latest/new
 /// channel. Chat turns stay unsigned `append_message` (mobile chat is not a
 /// gate-authority path; the signed path is HITL respond, see `respond_hitl`).
+/// `declined`: the model refused after part of the reply was shown
+/// ([`task_declined`]), so later turns leave the request out.
 pub fn persist_mobile_exchange_into(
     home: &std::path::Path,
     agent: &str,
     channel_id: Option<&str>,
     user_text: &str,
     agent_text: &str,
+    declined: bool,
 ) {
     let res = (|| -> anyhow::Result<()> {
         let svc = ChannelService::open(home)?;
@@ -617,13 +626,17 @@ pub fn persist_mobile_exchange_into(
             user_text,
             None,
         )?;
-        svc.append_message(
+        let mut payload = serde_json::json!({ "text": agent_text });
+        if declined {
+            payload[mur_common::channel::DECLINED_KEY] = true.into();
+        }
+        svc.append(
             &id,
             ChannelActor::Agent {
                 id: agent.to_string(),
             },
             EventKind::Message,
-            agent_text,
+            payload,
             None,
         )?;
         Ok(())

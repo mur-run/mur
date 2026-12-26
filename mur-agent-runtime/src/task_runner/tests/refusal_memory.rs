@@ -211,7 +211,8 @@ async fn a_refusal_after_shown_text_is_left_out_too() {
     };
     let reply = text_of(task.messages.last().expect("reply"));
     assert!(reply.contains(PARTIAL), "the user keeps it: {reply}");
-    assert!(mur_common::channel::is_declined_reply(&reply), "{reply}");
+    let usage = task.usage.as_ref().expect("usage");
+    assert!(mur_common::channel::is_marked_declined(usage), "{usage}");
     let next = stream(user_turn("next question", "t3", Some("t2"))).await;
     assert_recovered(&llm, &next, true);
 }

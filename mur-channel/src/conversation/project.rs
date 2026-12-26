@@ -1,4 +1,6 @@
 //! Events → the history a channel conversation replays (§3.4).
+use std::collections::HashSet;
+
 use mur_common::channel::{
     ChannelActor, ChannelEvent, DECLINED_REPLY_PLACEHOLDER, DECLINED_REQUEST_PLACEHOLDER,
     EventKind, is_declined_reply,
@@ -44,16 +46,21 @@ pub fn project(events: &[ChannelEvent], agent: &str, before: u64) -> Vec<Project
             })
         })
         .collect();
-    leave_out_declined(&mut out);
+    let declined: HashSet<u64> = events
+        .iter()
+        .filter(|e| is_declined_reply(&e.payload))
+        .map(|e| e.seq)
+        .collect();
+    leave_out_declined(&mut out, &declined);
     out
 }
 
 /// Replace each declined turn's request and reply. The reply names its
 /// request; one from an older writer answers the message right before it.
-fn leave_out_declined(messages: &mut [ProjectedMessage]) {
+fn leave_out_declined(messages: &mut [ProjectedMessage], declined: &HashSet<u64>) {
     for i in 0..messages.len() {
         let reply = &messages[i];
-        if reply.role != Role::Agent || !is_declined_reply(&reply.text) {
+        if reply.role != Role::Agent || !declined.contains(&reply.seq) {
             continue;
         }
         let request = match reply.reply_to_seq {

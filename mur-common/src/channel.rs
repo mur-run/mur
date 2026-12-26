@@ -28,9 +28,10 @@ use serde::{Deserialize, Serialize};
 
 mod refusal;
 pub use refusal::{
-    DECLINED_REPLY_PLACEHOLDER, DECLINED_REQUEST_PLACEHOLDER, MODEL_REFUSED_PREFIX,
+    DECLINED_KEY, DECLINED_REPLY_PLACEHOLDER, DECLINED_REQUEST_PLACEHOLDER, MODEL_REFUSED_PREFIX,
     MODEL_REFUSED_REMEDY, MODEL_REFUSED_TRUNCATION_MARKER, REASONING_EXTRACTION_REMEDY,
-    failure_with_advice, is_declined_reply, is_model_refusal, refusal_reason, refusal_remedy,
+    failure_with_advice, is_declined_reply, is_marked_declined, is_model_refusal, refusal_reason,
+    refusal_remedy,
 };
 
 /// Schema version for the manifest + event log; breaking changes bump this.

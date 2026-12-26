@@ -759,3 +759,23 @@ fn a_declined_reply_leaves_out_the_request_it_names() {
     );
     assert_eq!(out[1].text, "kept");
 }
+
+/// A reply that only quotes the refusal's truncation marker, as one about a
+/// pasted log does, is an ordinary turn and stays whole.
+#[test]
+fn a_reply_quoting_the_refusal_marker_is_kept() {
+    let quoting = format!(
+        "It looks like this:\n\n```{}\n```",
+        mur_common::channel::MODEL_REFUSED_TRUNCATION_MARKER
+    );
+    let fx = Fx::new("smith");
+    fx.human("what does the marker look like?");
+    fx.reply(&quoting);
+    let next = fx.human("next");
+    let texts: Vec<String> = ok(fx.assess(None, next, "next"))
+        .projected
+        .into_iter()
+        .map(|p| p.text)
+        .collect();
+    assert_eq!(texts, ["what does the marker look like?", quoting.as_str()]);
+}

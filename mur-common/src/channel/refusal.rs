@@ -11,11 +11,15 @@ pub const MODEL_REFUSED_PREFIX: &str = "safety policy rejected";
 pub const MODEL_REFUSED_REMEDY: &str = "the declined request is left out of what the model sees from here on, so reword it or move on; \
      if the model declines again, start a new conversation or switch models";
 
-/// Ends a reply the model declined to finish after part of it was shown. Its
-/// own line, and not the marker of other failures: [`is_declined_reply`]
-/// recognises the turn by it in a channel log.
+/// Ends a reply the model declined to finish after part of it was shown. For
+/// the reader only: a reply may quote it, so code goes by [`DECLINED_KEY`].
 pub const MODEL_REFUSED_TRUNCATION_MARKER: &str =
     "\n\n[output truncated: the model declined to continue]";
+
+/// `true` under this key says the model declined the turn although it has a
+/// reply. The runtime sets it in `Task.usage`; whoever writes the reply to a
+/// channel copies it into the event payload. Additive: absent otherwise.
+pub const DECLINED_KEY: &str = "declined";
 
 /// Stands in for a declined request in the history sent to the model. The
 /// provider keeps declining while the request itself is there (#3157).
@@ -28,6 +32,7 @@ pub const DECLINED_REPLY_PLACEHOLDER: &str = "[no answer was given]";
 /// that trips it may be in a system prompt or a skill rather than in what the
 /// user typed, and the provider does not recommend another model for it.
 pub const REASONING_EXTRACTION_REMEDY: &str = "something sent with the request reads as asking for the model's own reasoning; \
+     the declined request is left out of what the model sees from here on, but \
      check the agent's system prompt, skills and tool descriptions for such wording, \
      then start a new conversation and reword the request there";
 
@@ -100,18 +105,26 @@ pub fn is_model_refusal(error: &str) -> bool {
     error.starts_with(MODEL_REFUSED_PREFIX)
 }
 
-/// Is this agent line, as a channel log holds it, the end of a declined turn?
-/// Either a `turn ended:` marker carrying a refusal, or a partial reply with
-/// [`MODEL_REFUSED_TRUNCATION_MARKER`] (notes may follow the marker).
-pub fn is_declined_reply(text: &str) -> bool {
-    if let Some(cause) = text.strip_prefix(super::TURN_ENDED_PREFIX) {
-        let failed = cause
-            .strip_prefix(super::TURN_STOP_FAILED)
-            .and_then(|c| c.strip_prefix(super::TURN_REMEDY_SEP));
-        return is_model_refusal(failed.unwrap_or(cause));
+/// Does this `Task.usage` or channel payload carry [`DECLINED_KEY`]?
+pub fn is_marked_declined(value: &serde_json::Value) -> bool {
+    value.get(DECLINED_KEY).and_then(|v| v.as_bool()) == Some(true)
+}
+
+/// Is this agent `Message` payload the end of a declined turn? Either it is
+/// marked so, or its whole text is a `turn ended:` marker carrying a refusal,
+/// which is all an older writer left.
+pub fn is_declined_reply(payload: &serde_json::Value) -> bool {
+    if is_marked_declined(payload) {
+        return true;
     }
-    let marker = MODEL_REFUSED_TRUNCATION_MARKER.trim_start();
-    text.lines().any(|l| l == marker)
+    let text = payload.get("text").and_then(|t| t.as_str());
+    let Some(cause) = text.and_then(|t| t.strip_prefix(super::TURN_ENDED_PREFIX)) else {
+        return false;
+    };
+    let failed = cause
+        .strip_prefix(super::TURN_STOP_FAILED)
+        .and_then(|c| c.strip_prefix(super::TURN_REMEDY_SEP));
+    is_model_refusal(failed.unwrap_or(cause))
 }
 
 /// What to do about `error` if it is a refusal, by its category.
@@ -165,17 +178,20 @@ mod tests {
         for declined in [
             super::super::failed_turn_marker(&refusal),
             format!("turn ended: {}", failure_with_advice(&refusal)),
-            format!("half{MODEL_REFUSED_TRUNCATION_MARKER}\n\na note"),
         ] {
-            assert!(is_declined_reply(&declined), "{declined}");
+            let payload = serde_json::json!({ "text": declined });
+            assert!(is_declined_reply(&payload), "{payload}");
         }
+        let marked = serde_json::json!({ "text": "half", DECLINED_KEY: true });
+        assert!(is_declined_reply(&marked));
         for other in [
             super::super::failed_turn_marker("timeout"),
             super::super::cancelled_turn_marker(),
             refusal,
-            "the marker is [output truncated: the model declined to continue]".into(),
+            format!("it ends like this:{MODEL_REFUSED_TRUNCATION_MARKER}"),
         ] {
-            assert!(!is_declined_reply(&other), "{other}");
+            let payload = serde_json::json!({ "text": other });
+            assert!(!is_declined_reply(&payload), "{payload}");
         }
     }
 

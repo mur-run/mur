@@ -137,7 +137,7 @@ fn dispatch_stream(app: &mut App, msg: StreamMsg, tx: &mpsc::Sender<StreamMsg>) 
             app.maybe_step_hint();
             match stream::task_outcome(&task) {
                 Ok((reply, task_id)) => {
-                    app.finish_agent_turn(reply, task_id);
+                    app.finish_reply(reply, task_id, crate::mobile::task_declined(&task));
                     // A chip the runtime attached (e.g. an MCP edit only a
                     // restart applies); `vet`ted like a `propose` call.
                     if let Some(p) = stream::attached_proposal(&task) {
@@ -420,7 +420,10 @@ fn route_background(app: &mut App, msg: StreamMsg) {
             use super::bg_turn::Stop;
             let end = match Stop::of_task(&task) {
                 Some(stop) => Err(stop),
-                None => Ok(stream::extract_reply(&task).0),
+                None => Ok(super::bg_turn::Reply {
+                    text: stream::extract_reply(&task).0,
+                    declined: crate::mobile::task_declined(&task),
+                }),
             };
             super::bg_turn::on_stream_end(app, &task_id, end, false);
         }

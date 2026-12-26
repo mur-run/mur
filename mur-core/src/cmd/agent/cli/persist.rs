@@ -190,6 +190,7 @@ impl Session {
             idem,
             background,
             reply_to_seq,
+            declined,
         } = x;
         let (actor, kind) = match role {
             "agent" => (
@@ -237,6 +238,9 @@ impl Session {
         }
         if let Some(seq) = reply_to_seq {
             payload[mur_common::channel::REPLY_TO_SEQ_PAYLOAD_KEY] = seq.into();
+        }
+        if declined {
+            payload[mur_common::channel::DECLINED_KEY] = true.into();
         }
         // C2: a typed turn is signed with the human key (router-sealed,
         // enrolling the owner on first write); the reply and the `!cmd`
@@ -378,6 +382,8 @@ pub struct AppendExtras<'a> {
     /// The event this agent reply answers. `None` when it is not known, or
     /// the line is not the turn's real end.
     pub reply_to_seq: Option<u64>,
+    /// The model declined the turn after part of this reply was shown.
+    pub declined: bool,
 }
 
 /// Serialize offered quick-reply options for the channel payload: a bare

@@ -119,8 +119,16 @@ impl Stop {
     }
 }
 
-/// How a turn's stream ended: the reply text, or why it did not complete.
-pub(super) type End = Result<String, Stop>;
+/// A completed turn's reply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Reply {
+    pub text: String,
+    /// The model declined the turn after part of this text was shown.
+    pub declined: bool,
+}
+
+/// How a turn's stream ended: its reply, or why it did not complete.
+pub(super) type End = Result<Reply, Stop>;
 
 /// One turn this murmur moved to the background.
 #[derive(Debug, Clone)]
@@ -431,6 +439,7 @@ fn settle(app: &mut App, task_id: &str, end: End, lost: bool) {
             // A lost stream is not the turn's end: its real reply may still
             // come, and must find the ledger.
             reply_to_seq: if lost { None } else { t.reply_to_seq },
+            declined: !lost && end.as_ref().is_ok_and(|r| r.declined),
             ..Default::default()
         };
         let written = super::persist::Session::open_existing(&app.home, &app.agent, &t.channel_id)
@@ -508,7 +517,7 @@ fn murmur_write(
         );
     }
     let (text, stamp) = match end {
-        Ok(reply) => (super::settlement::split(reply).0, BackgroundEnd::Done),
+        Ok(reply) => (super::settlement::split(&reply.text).0, BackgroundEnd::Done),
         Err(stop) if stop.cancelled => (stop.marker(), BackgroundEnd::Stopped),
         Err(stop) => (stop.marker(), BackgroundEnd::Failed),
     };
