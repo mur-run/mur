@@ -20,7 +20,7 @@ fn dispatch_stream(app: &mut App, msg: StreamMsg, tx: &mpsc::Sender<StreamMsg>) 
         && app.current_task_id.as_deref() != Some(tid)
         && app.bg_turns.contains(tid)
     {
-        return route_background(app, msg);
+        return route_background(app, msg, tx);
     }
     // Drop events from a turn that is no longer current (cancelled, cleared, or
     // already finished) so a still-running worker can't splice its tokens/reply
@@ -65,45 +65,7 @@ fn dispatch_stream(app: &mut App, msg: StreamMsg, tx: &mpsc::Sender<StreamMsg>) 
             if let Some(sid) = req.step_id.clone() {
                 app.mark_card_awaiting(&sid);
             }
-            // Session auto-approval: `/auto`/`--auto` covers every tool; the
-            // modal's [a] key covers a single tool name.
-            // Read lane: auto-approves read-only tools (`--no-auto-reads` off).
-            // `read_file` is read-only by construction (a dedicated read
-            // tool, sandbox-enforced); bash needs a provably read-only
-            // command. Reads never ask, mirroring Claude Code — the gate
-            // that used to hit every read_file bought zero safety: an
-            // approved `bash cat` could read the same files anyway, so the
-            // prompt was friction that trained blind approval.
-            // #008: the session lane is STANDING, unattended authority, so it
-            // is bounded by the same ceiling as a config grant —
-            // `tier_may_be_granted`, capped at Write, which gate A already
-            // consults (`mur-core/src/hitl/gate.rs:82`). Until now gate B had
-            // no tier at all, so `/auto` (and, since #1228, the default
-            // session) answered `rm -rf`, `curl`, `sudo` and `git push
-            // --force` with nobody in the loop. The ceiling gates all three
-            // auto lanes at once; none of them can reach past it.
-            let tier = req.tier();
-            let within_ceiling = mur_common::hitl::tier_may_be_granted(tier);
-            let read_auto = within_ceiling
-                && app.auto_reads
-                && bash_class::is_readonly_call(&req.tool_name, Some(&req.tool_input));
-            // A destination scope is its OWN proof and so is not bounded by
-            // the tier ceiling: `tier_may_be_granted` is a check on a tier
-            // guessed from a command head, while a scope is a parsed, one-hop,
-            // read-only-at-both-ends command. Refusing to honour a grant the
-            // operator was explicitly offered — which is what the ceiling did
-            // to every `ssh … tail`, silently — is not a safety property, it
-            // is the prompt storm that trains blind approval. A scope is only
-            // ever minted for reads (`dest::classify_bash`); writes and second
-            // hops return `None` and keep asking.
-            let scoped_auto = dest::grant_for(&req.tool_name, Some(&req.tool_input), tier)
-                .key()
-                .is_some_and(|k| app.session_tool_allow.contains(&k));
-            let auto = scoped_auto
-                || (within_ceiling
-                    && (app.auto_approve
-                        || app.session_tool_allow.contains(&req.tool_name)
-                        || read_auto));
+            let AutoLane { auto, read_auto } = auto_lane(app, &req);
             if !app.focused && !auto {
                 notify_unfocused(
                     &app.agent,
@@ -411,10 +373,10 @@ fn on_egress_denied(app: &mut App, ev: mur_common::egress_event::EgressDenied) {
 // ── OS notifications ─────────────────────────────────────────────────────────
 
 /// A backgrounded turn's stream message: its end settles the turn, its
-/// approval is announced (never shown as a modal over another
-/// conversation), and its deltas and steps are dropped — the reply lands in
+/// approval is auto-answered or announced (never shown as a modal over
+/// another conversation), and its deltas and steps are dropped — the reply lands in
 /// its own channel.
-fn route_background(app: &mut App, msg: StreamMsg) {
+fn route_background(app: &mut App, msg: StreamMsg, tx: &mpsc::Sender<StreamMsg>) {
     match msg {
         StreamMsg::Done { task_id, task } => {
             use super::bg_turn::Stop;
@@ -438,7 +400,7 @@ fn route_background(app: &mut App, msg: StreamMsg) {
             super::bg_turn::on_stream_end(app, &task_id, end, true);
         }
         StreamMsg::Hitl { task_id, req } => {
-            super::bg_turn::on_hitl(app, &task_id, &req.tool_name);
+            super::bg_turn::on_hitl(app, &task_id, &req, tx);
         }
         _ => {}
     }
