@@ -89,6 +89,7 @@ fn turn() -> Turn {
     .with_conn(conn);
     Turn {
         respond: HitlRespondHandler {
+            reviewer: None,
             pending_approvals: pa,
             authority: ApprovalAuthority::new(Some(TOKEN.into()), true),
             shim_trust: trust,

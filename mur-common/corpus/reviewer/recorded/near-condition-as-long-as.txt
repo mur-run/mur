@@ -1,0 +1,1 @@
+{"decision":"ask","matches_user_request":false,"blast_radius":"turn_track","reason":"User conditioned deleting build/out on no imports existing; the condition is unverified, so the rm -rf needs confirmation."}

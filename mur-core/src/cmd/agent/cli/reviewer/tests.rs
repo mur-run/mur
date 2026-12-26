@@ -110,7 +110,7 @@ fn rekey_moves_origin_and_text_to_the_replay_id() {
 
 #[test]
 fn for_tui_enables_and_refuses_on_without_an_eval_record() {
-    use mur_common::hitl::reviewer::{ReviewerConfig, ReviewerMode, config};
+    use mur_common::hitl::reviewer::{ReviewerConfig, ReviewerMode};
     let home = tempfile::tempdir().unwrap();
     let dir = home.path().join("agents").join("a");
     std::fs::create_dir_all(&dir).unwrap();
@@ -132,7 +132,7 @@ fn for_tui_enables_and_refuses_on_without_an_eval_record() {
         ReviewerSession::for_tui(home.path(), "a", &mur_common::config::Config::default());
     assert!(s.enabled);
     assert_eq!(s.mode, ReviewerMode::Off);
-    assert_eq!(why, Some(config::WHY_ON_REFUSED));
+    assert!(why.unwrap().contains("not in models.yaml"));
     assert_eq!(
         s.config,
         Some(ReviewerConfig {

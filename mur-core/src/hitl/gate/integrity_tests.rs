@@ -44,6 +44,7 @@ fn decide_at(
     at: chrono::DateTime<chrono::Utc>,
 ) {
     let r = HitlResponse {
+        reviewer_verdict: None,
         hitl_id: id.into(),
         action_hash: hash.into(),
         allow,

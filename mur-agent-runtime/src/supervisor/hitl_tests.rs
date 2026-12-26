@@ -28,6 +28,7 @@ async fn hitl_respond_resolves_pending() {
     pending.lock().await.insert("test-id".to_string(), w);
 
     let handler = HitlRespondHandler {
+        reviewer: None,
         pending_approvals: pending.clone(),
         authority: test_authority(),
         shim_trust: Default::default(),
@@ -53,6 +54,7 @@ async fn hitl_respond_after_timeout_reports_approval_expired() {
     // NOT the cryptic generic TaskNotFound (-32000) it used to be.
     let pending: crate::hitl::HitlApprovals = Default::default();
     let handler = HitlRespondHandler {
+        reviewer: None,
         pending_approvals: pending.clone(),
         authority: test_authority(),
         shim_trust: Default::default(),
@@ -79,6 +81,7 @@ async fn hitl_respond_no_reason() {
     pending.lock().await.insert("test-id".to_string(), w);
 
     let handler = HitlRespondHandler {
+        reviewer: None,
         pending_approvals: pending.clone(),
         authority: test_authority(),
         shim_trust: Default::default(),
@@ -101,6 +104,7 @@ async fn hitl_respond_no_reason() {
 async fn hitl_respond_unknown_id_returns_error() {
     let pending: crate::hitl::HitlApprovals = Default::default();
     let handler = HitlRespondHandler {
+        reviewer: None,
         pending_approvals: pending.clone(),
         authority: test_authority(),
         shim_trust: Default::default(),
@@ -161,6 +165,7 @@ async fn a_second_answer_is_told_the_first_decision() {
         pending.lock().await.insert("h1".to_string(), w);
         let parking = crate::hitl::parked::Parking::default();
         let handler = HitlRespondHandler {
+            reviewer: None,
             pending_approvals: pending,
             authority: test_authority(),
             shim_trust: Default::default(),

@@ -178,6 +178,7 @@ async fn run_parked_recording(
                 && let Some(tx) = pa.lock().await.remove(&c.hitl_id)
             {
                 let _ = tx.send(crate::hitl::HitlDecision {
+                    release: None,
                     allow,
                     reason: None,
                     surface: Some("cli".into()),

@@ -9,10 +9,10 @@
 //! `Generated` one, has no trusted messages and is reviewed by nobody.
 
 mod client;
+pub(crate) mod on;
 mod shadow;
 
-#[cfg(test)]
-pub(crate) use client::ReviewerModel;
+pub(crate) use client::{ReviewerModel, model_from_registry};
 #[cfg(test)]
 pub(crate) use shadow::ShadowPlan;
 #[cfg(test)]
@@ -35,6 +35,26 @@ pub enum TurnOrigin {
     Generated,
 }
 
+/// Per-TUI-session state of `mode: on`.
+#[derive(Debug, Default)]
+pub(crate) struct OnState {
+    /// Gates already reviewed; a gate is reviewed once.
+    done: HashSet<String>,
+    /// Reviews in flight, for the status line.
+    pub(crate) pending: usize,
+    /// Model failures in a row. Losing it on exit only delays a trip.
+    failures: u32,
+    /// Gates the reviewer said did not match the request.
+    mismatches: HashSet<String>,
+    tripped: bool,
+}
+
+impl OnState {
+    pub(crate) fn note_mismatch(&mut self, hitl_id: &str) {
+        self.mismatches.insert(hitl_id.to_string());
+    }
+}
+
 /// Per-TUI-session reviewer state. `Default` is the safe value: not enabled,
 /// mode `off`, no origins recorded.
 #[derive(Debug, Default)]
@@ -42,7 +62,7 @@ pub struct ReviewerSession {
     /// Set only by the interactive TUI entry ([`ReviewerSession::for_tui`]).
     /// Plain, piped and every other caller leave it `false` (spec §5.1a).
     pub enabled: bool,
-    /// The mode that actually runs, after [`config::effective_mode`].
+    /// The mode that actually runs, after [`config::mode_in_force`].
     pub mode: ReviewerMode,
     pub config: Option<ReviewerConfig>,
     /// task_id -> who wrote that turn's opening text.
@@ -67,6 +87,7 @@ pub struct ReviewerSession {
     generated_sends: HashSet<String>,
     /// The shadow runner's seams and the gates it already reviewed.
     pub(crate) shadow: shadow::ShadowState,
+    pub(crate) on: OnState,
 }
 
 impl ReviewerSession {
@@ -81,7 +102,7 @@ impl ReviewerSession {
         home: &Path,
         agent: &str,
         global: &mur_common::config::Config,
-    ) -> (Self, Option<&'static str>) {
+    ) -> (Self, Option<String>) {
         let mut s = Self {
             enabled: true,
             ..Self::default()
@@ -90,7 +111,7 @@ impl ReviewerSession {
             return (s, None);
         };
         let cfg = config::resolved(&profile.hitl, global);
-        let (mode, why) = config::effective_mode(cfg.as_ref());
+        let (mode, why) = config::mode_in_force(cfg.as_ref(), home);
         s.mode = mode;
         s.config = cfg;
         (s, why)
@@ -220,3 +241,6 @@ mod tests;
 
 #[cfg(test)]
 mod shadow_tests;
+
+#[cfg(test)]
+mod on_tests;

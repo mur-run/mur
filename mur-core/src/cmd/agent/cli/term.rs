@@ -109,7 +109,7 @@ pub(super) async fn run_tui(
     let (reviewer, why) = super::reviewer::ReviewerSession::for_tui(&home, &agent, &cfg);
     app.reviewer = reviewer;
     if let Some(why) = why {
-        app.push_system(why.to_string());
+        app.push_system(why);
     }
     app.skills = complete::load_agent_skills(&agent);
     app.menu_ctx = complete::MenuContext::load(&home, &agent, app.choice.model_ref.as_deref());

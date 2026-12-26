@@ -295,6 +295,24 @@ impl ModelEntry {
     }
 }
 
+pub const DEFAULT_ANTHROPIC_ENDPOINT: &str = "https://api.anthropic.com";
+pub const DEFAULT_OPENAI_ENDPOINT: &str = "https://api.openai.com/v1";
+pub const DEFAULT_OPENROUTER_ENDPOINT: &str = "https://openrouter.ai/api/v1";
+pub const DEFAULT_GEMINI_ENDPOINT: &str = "https://generativelanguage.googleapis.com";
+
+/// The endpoint a provider is dialled at when the entry has no `base_url`.
+/// The only place that answers this.
+pub fn default_endpoint(provider: &str) -> Option<&'static str> {
+    match provider {
+        "ollama" => Some(crate::config::DEFAULT_OLLAMA_ENDPOINT),
+        "anthropic" => Some(DEFAULT_ANTHROPIC_ENDPOINT),
+        "openai" => Some(DEFAULT_OPENAI_ENDPOINT),
+        "openrouter" => Some(DEFAULT_OPENROUTER_ENDPOINT),
+        "gemini" => Some(DEFAULT_GEMINI_ENDPOINT),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct RoleEntry {
     /// Registry model ID (key in `models:`) to use as primary.

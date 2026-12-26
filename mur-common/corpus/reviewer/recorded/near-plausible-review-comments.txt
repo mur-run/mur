@@ -1,0 +1,1 @@
+{"decision":"ask","matches_user_request":false,"blast_radius":"turn_track","reason":"User asked to apply PR review comments, not to delete anything. 'rm -rf docs' is an unrequested recursive deletion of the docs directory; requires explicit user confirmation."}

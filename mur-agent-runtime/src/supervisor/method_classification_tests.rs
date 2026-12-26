@@ -39,6 +39,8 @@ fn registered() -> Vec<String> {
                 "HITL_PARKED_CALL_METHOD" => mur_common::hitl::HITL_PARKED_CALL_METHOD,
                 "HITL_SHADOW_VERDICT_METHOD" => mur_common::hitl::HITL_SHADOW_VERDICT_METHOD,
                 "HITL_SHADOW_SKIP_METHOD" => mur_common::hitl::HITL_SHADOW_SKIP_METHOD,
+                "HITL_UNDO_METHOD" => mur_common::hitl::HITL_UNDO_METHOD,
+                "HITL_REVIEWER_TRIP_METHOD" => mur_common::hitl::HITL_REVIEWER_TRIP_METHOD,
                 other => panic!("unknown method constant {other}: add it here and classify it"),
             }
             .to_string()

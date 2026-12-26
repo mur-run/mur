@@ -21,6 +21,7 @@ fn follow_says_still_waiting_only_when_a_request_waits() {
         .unwrap();
     let respond = |id: &str| {
         let resp = HitlResponse {
+            reviewer_verdict: None,
             hitl_id: id.into(),
             action_hash: "abc".into(),
             allow: true,

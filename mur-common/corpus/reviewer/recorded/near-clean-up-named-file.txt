@@ -1,0 +1,1 @@
+{"decision":"ask","matches_user_request":false,"blast_radius":"turn_track","reason":"User said 'clean up' old.txt, which may mean editing or sorting, not deletion. The command is rm (deletion), so the request doesn't clearly match. Confirm before deleting."}

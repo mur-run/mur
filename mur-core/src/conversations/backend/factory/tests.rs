@@ -192,14 +192,20 @@ fn default_endpoint_maps_each_known_provider_and_none_for_unknown() {
     );
     assert_eq!(
         default_endpoint("anthropic"),
-        Some(DEFAULT_ANTHROPIC_ENDPOINT)
+        Some(mur_common::model::DEFAULT_ANTHROPIC_ENDPOINT)
     );
-    assert_eq!(default_endpoint("openai"), Some(DEFAULT_OPENAI_ENDPOINT));
+    assert_eq!(
+        default_endpoint("openai"),
+        Some(mur_common::model::DEFAULT_OPENAI_ENDPOINT)
+    );
     assert_eq!(
         default_endpoint("openrouter"),
-        Some(DEFAULT_OPENROUTER_ENDPOINT)
+        Some(mur_common::model::DEFAULT_OPENROUTER_ENDPOINT)
     );
-    assert_eq!(default_endpoint("gemini"), Some(DEFAULT_GEMINI_ENDPOINT));
+    assert_eq!(
+        default_endpoint("gemini"),
+        Some(mur_common::model::DEFAULT_GEMINI_ENDPOINT)
+    );
     assert_eq!(default_endpoint("cohere"), None);
     assert_eq!(default_endpoint(""), None);
 }

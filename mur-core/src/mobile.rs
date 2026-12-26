@@ -655,6 +655,7 @@ pub fn respond_hitl(
         let request =
             crate::hitl::authority::request_to_answer(home, channel_id, &events, hitl_id)?;
         let resp = mur_common::hitl::HitlResponse {
+            reviewer_verdict: None,
             hitl_id: request.hitl_id,
             action_hash: request.action_hash,
             allow,

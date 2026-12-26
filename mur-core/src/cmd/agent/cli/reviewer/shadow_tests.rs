@@ -16,15 +16,15 @@ use crate::cmd::agent::cli::stream::{HitlRequest, StreamMsg};
 use crate::cmd::agent::cli::{decide_hitl, handle_stream};
 use mur_common::hitl::reviewer::SkipReason;
 
-const TASK: &str = "t1";
+pub(super) const TASK: &str = "t1";
 /// The root the runtime sends; distinct from `shadow_app`'s cwd so a prompt
 /// that states the cwd as the root is caught.
 const TRACK_ROOT: &str = "/wire/track/root";
-const ALLOW: &str = r#"{"decision":"allow","matches_user_request":true,"blast_radius":"turn_track","reason":"user asked to clean build"}"#;
+pub(super) const ALLOW: &str = r#"{"decision":"allow","matches_user_request":true,"blast_radius":"turn_track","reason":"user asked to clean build"}"#;
 /// Long enough for a spawned task to finish on a loaded CI runner.
-const SETTLE: Duration = Duration::from_millis(500);
+pub(super) const SETTLE: Duration = Duration::from_millis(500);
 
-enum Stub {
+pub(super) enum Stub {
     Reply(&'static str),
     Fail,
     Sleep(Duration),
@@ -47,7 +47,7 @@ impl ReviewerModel for Stub {
 
 /// Verdicts in `.0`, skips in `.1`.
 #[derive(Default)]
-struct Recorder(Mutex<Vec<Value>>, Mutex<Vec<Value>>);
+pub(super) struct Recorder(Mutex<Vec<Value>>, Mutex<Vec<Value>>);
 
 impl ShadowSink for Recorder {
     fn send_verdict(&self, params: Value) -> BoxFuture<'_, anyhow::Result<()>> {
@@ -72,11 +72,12 @@ fn req(hitl_id: &str, tool: &str, input: Value, eligible: bool) -> HitlRequest {
         reviewer_eligible: eligible,
         reviewer_ineligible: None,
         track_root: eligible.then(|| TRACK_ROOT.into()),
+        turn_cwd: eligible.then(|| TRACK_ROOT.into()),
         call: serde_json::Value::Null,
     }
 }
 
-fn rm_build(hitl_id: &str) -> HitlRequest {
+pub(super) fn rm_build(hitl_id: &str) -> HitlRequest {
     req(
         hitl_id,
         "bash",
@@ -86,7 +87,7 @@ fn rm_build(hitl_id: &str) -> HitlRequest {
 }
 
 /// A TUI session in shadow mode, a typed turn `TASK`, and the recorder.
-fn shadow_app() -> (App, Arc<Recorder>) {
+pub(super) fn shadow_app() -> (App, Arc<Recorder>) {
     let mut app = App::test_fixture_unpersisted();
     app.cwd = Some(app.home.join("proj"));
     app.current_task_id = Some(TASK.into());
@@ -105,7 +106,7 @@ fn shadow_app() -> (App, Arc<Recorder>) {
     (app, rec)
 }
 
-fn gate(app: &mut App, r: HitlRequest, tx: &mpsc::Sender<StreamMsg>) {
+pub(super) fn gate(app: &mut App, r: HitlRequest, tx: &mpsc::Sender<StreamMsg>) {
     handle_stream(
         app,
         StreamMsg::Hitl {
@@ -116,11 +117,11 @@ fn gate(app: &mut App, r: HitlRequest, tx: &mpsc::Sender<StreamMsg>) {
     );
 }
 
-fn recorded(rec: &Recorder) -> Vec<Value> {
+pub(super) fn recorded(rec: &Recorder) -> Vec<Value> {
     rec.0.lock().unwrap().clone()
 }
 
-fn skipped(rec: &Recorder) -> Vec<Value> {
+pub(super) fn skipped(rec: &Recorder) -> Vec<Value> {
     rec.1.lock().unwrap().clone()
 }
 
@@ -253,7 +254,7 @@ fn shadow_plan_names_every_skip_and_ignores_what_is_not_its_business() {
         plan(&|a, _| a.reviewer.config.as_mut().unwrap().model = None),
         skip(SkipReason::NoModel)
     );
-    assert_eq!(plan(&|a, _| a.cwd = None), skip(SkipReason::NoCwd));
+    assert_eq!(plan(&|_, r| r.turn_cwd = None), skip(SkipReason::NoCwd));
     // PR-2 Task 2: no usable root narrows; it never falls back to the cwd.
     assert_eq!(
         plan(&|_, r| r.track_root = None),
@@ -418,7 +419,7 @@ async fn a_timed_out_model_records_model_timeout() {
 
 /// Records the user prompt it was handed.
 #[derive(Default)]
-struct Capture(Mutex<Vec<String>>);
+pub(super) struct Capture(pub(super) Mutex<Vec<String>>);
 
 impl ReviewerModel for Capture {
     fn ask<'a>(&'a self, _s: &'a str, u: &'a str) -> BoxFuture<'a, anyhow::Result<String>> {
@@ -450,6 +451,11 @@ async fn the_prompt_states_the_wire_track_root_not_the_cwd() {
     assert!(
         !prompts[0].contains(&format!("Turn track root: {}", cwd.display())),
         "the cwd is not passed off as the root"
+    );
+    assert!(
+        prompts[0].contains(&format!("Working directory: {TRACK_ROOT}\n")),
+        "the turn's cwd, not the CLI's: {}",
+        prompts[0]
     );
     assert_eq!(recorded(&rec).len(), 1, "one verdict");
 }

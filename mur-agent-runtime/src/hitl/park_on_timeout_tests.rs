@@ -46,6 +46,7 @@ pub(super) fn gate<'a>(
 
 fn answer(allow: bool) -> HitlDecision {
     HitlDecision {
+        release: None,
         allow,
         reason: (!allow).then(|| "no".into()),
         surface: Some("test".into()),

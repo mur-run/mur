@@ -23,6 +23,11 @@ use super::remembered::{LiveDecision, live_decisions};
 #[path = "shadow_store.rs"]
 mod shadow_store;
 pub use shadow_store::SHADOW_KEY_PREFIX;
+#[path = "breaker_store.rs"]
+mod breaker_store;
+#[path = "release_store.rs"]
+mod release_store;
+pub use release_store::REVIEW_KEY_PREFIX;
 
 /// The `step_or_call_id` slot of every chat-gate hash. A per-call id would
 /// make every hash unique and the memory useless; a constant makes "the same
@@ -312,6 +317,10 @@ impl ChannelDecisionStore {
     /// (`mur_common::lock_file::probe_sentinel` returning `Free`) across this
     /// call, or two first writes can each create a channel and one is lost.
     pub fn record_checked(&self, resp: &HitlResponse) -> Result<RecordOutcome> {
+        self.record_keyed(resp, format!("chat-hitl:{}", resp.hitl_id))
+    }
+
+    fn record_keyed(&self, resp: &HitlResponse, key: String) -> Result<RecordOutcome> {
         let svc = self.sealing_service()?;
         let (channel_id, damaged) = self.writable_channel(&svc)?;
         svc.append_signed(
@@ -323,7 +332,7 @@ impl ChannelDecisionStore {
             },
             EventKind::HitlResponse,
             serde_json::to_value(resp)?,
-            Some(format!("chat-hitl:{}", resp.hitl_id)),
+            Some(key),
         )?;
         Ok(match damaged {
             None => RecordOutcome::Recorded,
@@ -392,6 +401,7 @@ mod tests {
 
     fn resp(hash: &str, allow: bool, id: &str) -> HitlResponse {
         HitlResponse {
+            reviewer_verdict: None,
             hitl_id: id.into(),
             action_hash: hash.into(),
             allow,
@@ -615,6 +625,7 @@ mod tests {
 
     fn at(r: HitlResponse, secs_ago: i64) -> HitlResponse {
         HitlResponse {
+            reviewer_verdict: None,
             issued_at: Some(chrono::Utc::now() - chrono::Duration::seconds(secs_ago)),
             ..r
         }

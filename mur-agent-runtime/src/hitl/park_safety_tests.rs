@@ -29,6 +29,7 @@ fn store(home: &std::path::Path) -> Arc<dyn DecisionStore> {
 /// A human answer from the terminal — a surface the store lets settle.
 fn human(allow: bool) -> HitlDecision {
     HitlDecision {
+        release: None,
         allow,
         reason: (!allow).then(|| "no".into()),
         surface: Some(mur_common::hitl::surface::CLI_SURFACE.into()),
@@ -150,6 +151,7 @@ async fn store_matches_on_action_hash_not_hitl_id() {
     let dir = tempfile::tempdir().unwrap();
     let s = store(dir.path());
     s.record(HitlResponse {
+        reviewer_verdict: None,
         hitl_id: "same-id".into(),
         action_hash: "hash-x".into(),
         allow: true,

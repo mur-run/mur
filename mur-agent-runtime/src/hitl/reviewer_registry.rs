@@ -119,6 +119,7 @@ mod tests {
             paths: vec![format!("/t/{n}").into()],
             bytes: Some(n),
             track_root: "/t".into(),
+            cwd: "/t".into(),
         })
     }
 

@@ -49,6 +49,7 @@ pub(super) fn rig() -> Rig {
             paths: vec![PathBuf::from("/track/build/out")],
             bytes: Some(42),
             track_root: PathBuf::from("/track"),
+            cwd: "/t".into(),
         }),
     );
     let handler = HitlShadowHandler::new(
@@ -125,6 +126,7 @@ async fn hitl_shadow_allow_never_answers_the_pending_approval() {
 
     // The human still decides, through the unchanged handler.
     let respond = HitlRespondHandler {
+        reviewer: None,
         pending_approvals: approvals.clone(),
         authority: ApprovalAuthority::new(Some(TOKEN.into()), true),
         shim_trust: Default::default(),

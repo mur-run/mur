@@ -48,6 +48,7 @@ fn human_decides_at(
     issued_at: Option<chrono::DateTime<chrono::Utc>>,
 ) {
     let resp = HitlResponse {
+        reviewer_verdict: None,
         hitl_id: hitl_id.into(),
         action_hash: hash.into(),
         allow,

@@ -66,6 +66,10 @@ pub struct EligibleCall {
     /// (`TrackRoots`). Sent on the wire so the reviewer's prompt states the
     /// real root, not the CLI's cwd.
     pub track_root: std::path::PathBuf,
+    /// The directory relative operands were resolved in: the call's own `cwd`,
+    /// else the turn's. Sent for the same reason as `track_root`; the CLI only
+    /// knows the project directory, which is not where the turn runs.
+    pub cwd: std::path::PathBuf,
 }
 
 pub struct BatchGate<'a> {
@@ -106,6 +110,8 @@ pub const REVIEWER_INELIGIBLE_FIELD: &str = "reviewer_ineligible";
 /// The wire key an eligible call carries next to [`REVIEWER_ELIGIBLE_FIELD`]:
 /// the canonical turn-track root. Never sent on any other call.
 pub const TRACK_ROOT_FIELD: &str = "track_root";
+/// The wire key for [`EligibleCall::cwd`], next to [`TRACK_ROOT_FIELD`].
+pub const TURN_CWD_FIELD: &str = "turn_cwd";
 
 pub(crate) const TIMED_OUT: &str = "timed out";
 
@@ -219,6 +225,7 @@ impl BatchGate<'_> {
                         ReviewerTriage::Eligible(e) => {
                             obj.insert(REVIEWER_ELIGIBLE_FIELD.into(), serde_json::json!(true));
                             obj.insert(TRACK_ROOT_FIELD.into(), serde_json::json!(e.track_root));
+                            obj.insert(TURN_CWD_FIELD.into(), serde_json::json!(e.cwd));
                         }
                         ReviewerTriage::NotEligible(r, _) => {
                             obj.insert(REVIEWER_INELIGIBLE_FIELD.into(), serde_json::json!(r));
@@ -293,6 +300,7 @@ impl BatchGate<'_> {
                 _ => {
                     self.approvals.lock().await.remove(hitl_id);
                     HitlDecision {
+                        release: None,
                         allow: false,
                         reason: Some(TIMED_OUT.into()),
                         surface: None,
@@ -301,11 +309,16 @@ impl BatchGate<'_> {
                     }
                 }
             };
+            // Nor is a reviewer release, which has its own row (spec §7).
             // A timeout is not a human decision: recording it would deny the
             // next identical call without asking anyone. Only answers settle.
             let answered = decision.reason.as_deref() != Some(TIMED_OUT);
-            if let (Some(s), true) = (self.store, answered && self.remember && !c.one_shot) {
+            if let (Some(s), true) = (
+                self.store,
+                answered && decision.release.is_none() && self.remember && !c.one_shot,
+            ) {
                 s.record(mur_common::hitl::HitlResponse {
+                    reviewer_verdict: None,
                     hitl_id: hitl_id.clone(),
                     action_hash: c.action_hash.clone(),
                     allow: decision.allow,
@@ -506,6 +519,7 @@ struct Wait<'a> {
 
 fn remembered(allow: bool) -> HitlDecision {
     HitlDecision {
+        release: None,
         allow,
         reason: Some(if allow {
             "approved earlier".into()
@@ -549,6 +563,7 @@ mod tests {
     #[test]
     fn a_tier_named_timeout_is_still_a_timeout() {
         let d = HitlDecision {
+            release: None,
             allow: false,
             reason: Some("timed out: this call is Privileged-tier, …".into()),
             surface: None,
@@ -606,6 +621,7 @@ mod tests {
                         let want_allow = c["tool_input"]["command"] == "yes";
                         if let Some(sender) = approvals.lock().await.remove(&hitl_id) {
                             let _ = sender.send(HitlDecision {
+                                release: None,
                                 allow: want_allow,
                                 reason: None,
                                 surface: Some("test".into()),
@@ -730,6 +746,7 @@ mod tests {
                 let id = n["params"]["hitl_id"].as_str().unwrap().to_string();
                 let tx = answerer.lock().await.remove(&id).unwrap();
                 let _ = tx.send(HitlDecision {
+                    release: None,
                     allow: true,
                     reason: None,
                     surface: Some("cli".into()),

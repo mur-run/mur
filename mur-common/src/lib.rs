@@ -100,6 +100,7 @@ pub mod telemetry;
 pub mod test_env;
 pub mod test_fs;
 pub mod test_pause;
+pub mod track_env;
 pub mod trust;
 pub mod variable;
 pub mod workflow;

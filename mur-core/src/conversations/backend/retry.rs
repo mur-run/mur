@@ -217,6 +217,7 @@ mod tests {
                 return Err((self.err_factory)().into());
             }
             Ok(ChatResponse {
+                served_model: None,
                 text: "ok".into(),
                 usage: Usage {
                     input_tokens: 0,
@@ -447,6 +448,7 @@ mod tests {
             }
             // Final attempt succeeds.
             Ok(ChatResponse {
+                served_model: None,
                 text: "ok".into(),
                 usage: Usage {
                     input_tokens: 0,

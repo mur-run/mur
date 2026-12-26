@@ -17,6 +17,8 @@ mod headless;
 pub(crate) mod hook_gate;
 mod intent_raise;
 mod parked_state;
+mod release;
+pub(crate) use release::open_track;
 mod reviewer_eligibility;
 mod startup_waiver;
 
@@ -80,6 +82,10 @@ pub struct GuardedToolCall {
     pub(crate) session_cwd: Option<crate::tools::fs_policy::SessionCwd>,
     /// Where eligible calls are remembered for the shadow reviewer.
     pub(crate) reviewer_registry: Option<Arc<crate::hitl::reviewer_registry::ReviewerRegistry>>,
+    /// Reviewer releases of the open turns; undo and the track close read it.
+    pub(crate) releases: Arc<crate::hitl::release_map::ReleaseMap>,
+    /// Where a release is signed. `None` = nothing may be released.
+    pub(crate) release_store: Option<Arc<crate::hitl::store::ChannelDecisionStore>>,
     /// Where the turn's task state lives, so a wait on a human shows as
     /// `InputRequired`. `None` = no registry (the MCP server).
     pub(crate) task_registry: Option<Arc<crate::task_runner::TaskRegistry>>,
@@ -130,6 +136,7 @@ fn refuse_unsandboxed(agent_name: &str, tool_name: &str) -> crate::hitl::HitlDec
         agent_name
     };
     crate::hitl::HitlDecision {
+        release: None,
         allow: false,
         reason: Some(format!(
             "`{tool_name}` needs approval, and approvals are off because this agent's \
@@ -291,6 +298,7 @@ impl GuardedToolCall {
                 out.insert(
                     c.call_id,
                     crate::hitl::HitlDecision {
+                        release: None,
                         allow: false,
                         reason: Some("no approval channel available".into()),
                         surface: None,
@@ -519,12 +527,14 @@ impl GuardedToolCall {
                     // call of this response ran. Absent = the gate never saw
                     // this call; deny, never execute.
                     let decision = decision.unwrap_or(crate::hitl::HitlDecision {
+                        release: None,
                         allow: false,
                         reason: Some("no approval decision for this call".into()),
                         surface: None,
                         awaiting_human: false,
                         refusal_code: None,
                     });
+                    let decision = self.settle_release(task_id, call, decision).await;
                     if decision.awaiting_human {
                         // #2150: inside a fleet step nobody can answer, and
                         // ending the turn here discards the deliverable the

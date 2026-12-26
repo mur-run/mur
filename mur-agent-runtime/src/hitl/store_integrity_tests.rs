@@ -25,6 +25,7 @@ fn store(home: &Path) -> ChannelDecisionStore {
 
 fn resp(hash: &str, allow: bool, id: &str, age_secs: i64) -> HitlResponse {
     HitlResponse {
+        reviewer_verdict: None,
         hitl_id: id.into(),
         action_hash: hash.into(),
         allow,

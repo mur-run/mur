@@ -348,6 +348,8 @@ impl TaskRunner {
             track_roots: self.track_roots.clone(),
             session_cwd: self.session_cwd.as_ref().map(|(c, _)| c.clone()),
             reviewer_registry: Some(self.reviewer_registry.clone()),
+            releases: self.releases.clone(),
+            release_store: self.release_store.get().cloned(),
             task_registry: Some(self.registry.clone()),
         }
     }

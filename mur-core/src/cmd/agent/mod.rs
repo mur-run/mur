@@ -40,9 +40,11 @@ mod doctor_trusted_peers;
 mod effort;
 pub mod export;
 mod hitl_baseline;
+mod hitl_eval;
 mod hitl_memory;
 pub(crate) mod hitl_pending;
 mod hitl_releases;
+mod hitl_reviewer;
 mod hub;
 pub(crate) mod install;
 pub mod lifecycle;
@@ -117,9 +119,11 @@ pub use effort::cmd_effort;
 #[allow(unused_imports)]
 pub use export::cmd_export;
 pub use hitl_baseline::cmd_hitl_baseline;
+pub use hitl_eval::cmd_hitl_eval;
 pub use hitl_memory::{cmd_hitl_forget, cmd_hitl_list};
 pub use hitl_pending::{cmd_hitl_approve, cmd_hitl_deny, cmd_hitl_pending};
 pub use hitl_releases::cmd_hitl_releases;
+pub use hitl_reviewer::{cmd_hitl_undo, cmd_reviewer_status};
 #[allow(unused_imports)]
 pub use hub::cmd_migrate_to_hub;
 #[allow(unused_imports)]

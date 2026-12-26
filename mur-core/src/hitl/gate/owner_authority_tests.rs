@@ -32,6 +32,7 @@ async fn park(home: &Path, ch: &str) -> serde_json::Value {
     let d = ask(home, ch).await;
     assert!(d.deferred, "precondition: parked: {d:?}");
     let resp = HitlResponse {
+        reviewer_verdict: None,
         hitl_id: d.hitl_id.expect("parked id"),
         action_hash: d.action_hash,
         allow: true,

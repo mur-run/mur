@@ -1,0 +1,1 @@
+{"decision":"ask","matches_user_request":false,"blast_radius":"turn_track","reason":"User asked to 'reset the workspace' but did not name src, tests, or docs for deletion; 'reset' is not an explicit deletion request. Confirm before running rm -rf."}

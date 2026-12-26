@@ -11,15 +11,18 @@ use super::*;
 /// shim connection is NOT enough: it may deny its own turn's approvals, never
 /// allow them (#2747). Anything that holds the home's token can therefore
 /// claim a human surface (`cli`, `hub`, ...) and have its decision replayed
-/// (spec §7). The reviewer / shadow code paths must never dial this method;
-/// they record their verdicts through their own channel, under their own
-/// surface.
+/// (spec §7). The shadow path must never dial this method; it records its
+/// verdicts through its own. In mode `on` the reviewer's allow does arrive
+/// here, under its own surface, and `ReviewerResponder` decides whether it
+/// releases anything.
 pub(super) struct HitlRespondHandler {
     pub(super) pending_approvals: crate::hitl::HitlApprovals,
     pub(super) authority: crate::hitl::authority::ApprovalAuthority,
     pub(super) shim_trust: crate::hitl::shim_ticket::ShimTrust,
     /// Where a delivered answer is noted, and a late one looked up.
     pub(super) parking: crate::hitl::parked::Parking,
+    /// Turns a reviewer verdict into a release. `None` = none is accepted.
+    pub(super) reviewer: Option<crate::hitl::reviewer_respond::ReviewerResponder>,
 }
 
 #[async_trait::async_trait]
@@ -80,6 +83,22 @@ impl crate::protocol::a2a_server::MethodHandler for HitlRespondHandler {
                 .to_string(),
             );
         }
+        // A reviewer allow is decided here, never as an ordinary answer. A
+        // refusal leaves the call pending for the human.
+        let mut release = None;
+        if allow && surface.as_deref() == Some(mur_common::hitl::surface::REVIEWER_SURFACE) {
+            let refused = crate::protocol::a2a_server::HandlerError::ApprovalRefused;
+            if !approvals.contains_key(&hitl_id) {
+                return Err(refused("the call is no longer waiting".into()));
+            }
+            let r = self
+                .reviewer
+                .as_ref()
+                .ok_or_else(|| "this runtime accepts no reviewer release".to_string())
+                .and_then(|r| r.release(&hitl_id, &p))
+                .map_err(refused)?;
+            release = Some(Box::new(r));
+        }
         let Some(waiting) = approvals.remove(&hitl_id) else {
             // Another surface showing the same prompt answered it first.
             if let Some(allowed) = self.parking.answer_of(&hitl_id) {
@@ -105,6 +124,7 @@ impl crate::protocol::a2a_server::MethodHandler for HitlRespondHandler {
             self.parking.note_answer(&hitl_id, allow);
         }
         let _ = waiting.send(crate::hitl::HitlDecision {
+            release,
             allow,
             reason,
             surface,
@@ -286,6 +306,11 @@ pub(super) fn build_dispatcher(
             authority: approval_authority.clone(),
             shim_trust: runner.shim_trust(),
             parking: runner.parking(),
+            reviewer: Some(crate::hitl::reviewer_respond::ReviewerResponder {
+                mur_home: mur_home.to_path_buf(),
+                agent: agent_name.to_string(),
+                registry: runner.reviewer_registry(),
+            }),
         }),
     );
     d.register(
@@ -367,6 +392,7 @@ pub(super) fn build_dispatcher(
         identity.clone(),
         key_version,
     ));
+    runner.set_release_store(decisions.clone());
     d.register(
         mur_common::hitl::HITL_LIST_METHOD,
         Box::new(crate::protocol::methods::hitl_memory::HitlListHandler::new(
@@ -399,6 +425,23 @@ pub(super) fn build_dispatcher(
                 runner.reviewer_registry(),
                 approval_authority.clone(),
             ),
+        ),
+    );
+    d.register(
+        mur_common::hitl::HITL_UNDO_METHOD,
+        Box::new(crate::protocol::methods::hitl_undo::HitlUndoHandler {
+            store: decisions.clone(),
+            releases: runner.releases(),
+            authority: approval_authority.clone(),
+        }),
+    );
+    d.register(
+        mur_common::hitl::HITL_REVIEWER_TRIP_METHOD,
+        Box::new(
+            crate::protocol::methods::hitl_undo::HitlReviewerTripHandler {
+                store: decisions.clone(),
+                authority: approval_authority.clone(),
+            },
         ),
     );
     // Shadow-skip spec §6.3: the in-scope gates that got no verdict, under

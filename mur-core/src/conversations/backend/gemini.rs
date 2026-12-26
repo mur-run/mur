@@ -64,6 +64,8 @@ struct ApiResponse {
     candidates: Vec<ApiCandidate>,
     #[serde(default, rename = "usageMetadata")]
     usage_metadata: ApiUsage,
+    #[serde(default, rename = "modelVersion")]
+    model_version: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -149,6 +151,7 @@ impl ChatBackend for GeminiBackend {
 
         let cached = parsed.usage_metadata.cached_content_token_count;
         Ok(ChatResponse {
+            served_model: parsed.model_version,
             text,
             usage: Usage {
                 // Downstream cost math (and the Anthropic backend it shares a

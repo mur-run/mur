@@ -322,6 +322,7 @@ pub(crate) fn decide_without_asking(
         return None;
     }
     Some(crate::hitl::HitlDecision {
+        release: None,
         allow: false,
         reason: Some(super::deny_hint::cannot_approve_reason(
             agent, tool_name, cause,

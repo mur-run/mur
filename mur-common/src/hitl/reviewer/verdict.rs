@@ -78,6 +78,9 @@ pub struct ReviewerVerdict {
     /// Checkpoint id; what `hitl undo` restores (PR-2). Always `None` in shadow.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot_id: Option<String>,
+    /// The turn a release ran in, for `mur agent turn undo`. `None` in shadow.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<String>,
     pub latency_ms: u32,
 }
 
@@ -165,6 +168,7 @@ mod tests {
                 reason: "r".into(),
                 blast_radius: BlastRadius::TurnTrack,
                 snapshot_id: None,
+                turn: None,
                 latency_ms: 1,
             },
         };

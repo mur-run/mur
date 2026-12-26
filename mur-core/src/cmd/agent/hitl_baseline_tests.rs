@@ -23,6 +23,7 @@ fn verdict(decision: Decision, radius: BlastRadius) -> ReviewerVerdict {
         reason: "r".into(),
         blast_radius: radius,
         snapshot_id: None,
+        turn: None,
         latency_ms: 1,
     }
 }
@@ -142,6 +143,7 @@ fn hitl_baseline_reads_signed_log_end_to_end() {
         .unwrap();
     store
         .record_checked(&HitlResponse {
+            reviewer_verdict: None,
             hitl_id: "h1".into(),
             action_hash: "hash-h1".into(),
             allow: false,
