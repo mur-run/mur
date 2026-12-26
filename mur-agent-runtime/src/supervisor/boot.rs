@@ -43,9 +43,16 @@ pub(super) fn print_meta_flag(argv: &[String]) -> bool {
     false
 }
 
+/// Stack for each runtime worker. A debug build's turn future needs a little
+/// more than the 2 MiB default, so an agent started directly (without cargo's
+/// `RUST_MIN_STACK`) aborted on its first message. Same size as `mur`'s own
+/// main thread. The pages are reserved, not committed, until they are used.
+const WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
+
 /// The multi-thread runtime the supervisor runs on. Built after the seal.
 pub(super) fn build_runtime() -> anyhow::Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_multi_thread()
+        .thread_stack_size(WORKER_STACK_BYTES)
         .enable_all()
         .build()
         .context("build tokio runtime")
@@ -69,3 +76,7 @@ pub(super) struct Boot {
     /// The TCP and webhook listeners, bound before the seal (#2890).
     pub(super) pre_listeners: super::listener_boot::PreBoundListeners,
 }
+
+#[cfg(test)]
+#[path = "boot_tests.rs"]
+mod tests;
