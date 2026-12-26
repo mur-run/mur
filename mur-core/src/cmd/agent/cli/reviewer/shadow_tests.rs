@@ -72,7 +72,7 @@ fn req(hitl_id: &str, tool: &str, input: Value, eligible: bool) -> HitlRequest {
         reviewer_eligible: eligible,
         reviewer_ineligible: None,
         track_root: eligible.then(|| TRACK_ROOT.into()),
-        shown: String::new(),
+        call: serde_json::Value::Null,
     }
 }
 

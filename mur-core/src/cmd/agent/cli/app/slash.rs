@@ -13,23 +13,30 @@ pub enum ChannelRef {
     /// "no channel zzz" instead of a silent fall back to the plain listing,
     /// which reads as if the command worked.
     Malformed(String),
+    /// `#N`: the channel numbered `N`, or failing that the id starting `N`.
+    OrdinalOrId(u64),
 }
 
 /// Read one `/channels` argument as an ordinal or an id prefix. Bare digits
 /// are an ordinal — ordinals are short and typed constantly, so they win the
-/// ambiguity; `#` escapes to the id for the rare all-numeric prefix.
+/// ambiguity. `#N` is how the status bar prints an ordinal, so it is one too,
+/// and falls back to an id prefix when no channel has that number (#3167). An
+/// ordinal is never printed with a leading zero, so `#0…` is always an id.
 pub fn parse_channel_ref(arg: &str) -> ChannelRef {
     if let Some(id) = arg.strip_prefix('#') {
-        return if id.is_empty() {
-            ChannelRef::Malformed(arg.to_string())
-        } else {
-            ChannelRef::IdPrefix(id.to_ascii_lowercase())
+        if id.is_empty() {
+            return ChannelRef::Malformed(arg.to_string());
+        }
+        return match id.parse::<u64>() {
+            Ok(n) if n != 0 && n.to_string() == id => ChannelRef::OrdinalOrId(n),
+            _ => ChannelRef::IdPrefix(id.to_ascii_lowercase()),
         };
     }
     if let Ok(n) = arg.parse::<u64>() {
         return ChannelRef::Ordinal(n);
     }
-    if arg.chars().all(|c| c.is_ascii_hexdigit()) && !arg.is_empty() {
+    // Hex, with or without the dashes of a whole id.
+    if !arg.starts_with('-') && mur_channel::handle::handle_key(arg).is_some() {
         return ChannelRef::IdPrefix(arg.to_ascii_lowercase());
     }
     ChannelRef::Malformed(arg.to_string())
@@ -48,8 +55,8 @@ pub enum SlashCmd {
     ///
     /// Two ways to name a channel: the stable ordinal shown in the listing
     /// (`/channels 2`) or a channel-id prefix (`/channels 01a0d420`). Bare
-    /// digits are always read as an ordinal; a `#` prefix forces id matching
-    /// for the rare all-numeric id (`/channels #12345678`).
+    /// digits are always read as an ordinal; `#N` is an ordinal first and an id
+    /// prefix when no channel has that number.
     Channels {
         target: Option<ChannelRef>,
         follow: bool,

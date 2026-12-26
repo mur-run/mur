@@ -234,13 +234,16 @@ async fn embed_ollama(text: &str, base_url: &str, model: &str) -> Result<Vec<f32
         .send()
         .await
         .map_err(reqwest::Error::without_url)
-        .context("calling Ollama embed API")?;
+        .with_context(|| format!("calling Ollama embed API at {}", url_origin(base_url)))?;
 
     ensure_not_redirected(&resp)?;
     if !resp.status().is_success() {
         let status = resp.status();
         let body = error_reply(resp, base_url, &[]).await;
-        anyhow::bail!("Ollama API error {}: {}", status, body);
+        anyhow::bail!(
+            "Ollama API error {status} at {}: {body}",
+            url_origin(base_url)
+        );
     }
 
     let data: OllamaEmbedResponse = json_reply(resp, base_url, &[])
@@ -268,13 +271,16 @@ async fn embed_ollama_batch(
         .send()
         .await
         .map_err(reqwest::Error::without_url)
-        .context("calling Ollama batch embed API")?;
+        .with_context(|| format!("calling Ollama batch embed API at {}", url_origin(base_url)))?;
 
     ensure_not_redirected(&resp)?;
     if !resp.status().is_success() {
         let status = resp.status();
         let body = error_reply(resp, base_url, &[]).await;
-        anyhow::bail!("Ollama API error {}: {}", status, body);
+        anyhow::bail!(
+            "Ollama API error {status} at {}: {body}",
+            url_origin(base_url)
+        );
     }
 
     let data: OllamaEmbedResponse = json_reply(resp, base_url, &[])
@@ -630,7 +636,8 @@ mod tests {
                 base_url,
                 key_hint: None,
             };
-            for (provider, names_host) in [(ollama, false), (openai, !unreadable.contains(&addr))] {
+            let names_host = !unreadable.contains(&addr);
+            for provider in [ollama, openai] {
                 let config = EmbeddingConfig {
                     provider,
                     ..Default::default()

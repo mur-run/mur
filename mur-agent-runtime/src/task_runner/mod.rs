@@ -275,8 +275,6 @@ pub struct TaskRunner {
     cumulative_input_tokens: AtomicU64,
     /// Runner-lifetime output twin of the above; `Task.usage` reads per-turn ledgers.
     cumulative_output_tokens: AtomicU64,
-    /// Final `Task.usage` per recent task id, for `tasks/get` (see `task_usage`).
-    task_usage: task_usage::TaskUsageStore,
     live_task_ids: live_task_ids::LiveTaskIds,
     /// History and artifacts per recent task id, for the v1 `Task` shape.
     task_contents: task_contents::TaskContentsStore,

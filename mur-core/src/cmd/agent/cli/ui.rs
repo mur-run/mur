@@ -46,7 +46,7 @@ pub(super) fn render_status_for_test(f: &mut Frame, app: &App, area: Rect) {
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
-use ratatui::text::{Line, Span, Text};
+use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Padding, Paragraph};
 
 use super::app::App;
@@ -182,18 +182,29 @@ fn render_overlay(f: &mut Frame, app: &mut App) {
         .split(area);
 
     let text = app.overlay_text.as_deref().unwrap_or("");
-    let total_lines = u16::try_from(text.lines().count()).unwrap_or(u16::MAX);
+    // Wrapped, not clipped: the approval panel sends people here to read the
+    // whole call, and a clipped row does not say that it was cut.
+    let cols = usize::from(chunks[0].width.saturating_sub(2)).max(1);
+    let rows: Vec<String> = text.lines().flat_map(|l| hitl::wrap_row(l, cols)).collect();
     // The bordered block eats a row top and bottom; measuring the outer
     // height hid the last two transcript lines under the border.
     let visible = chunks[0].height.saturating_sub(2);
-    let max_scroll = total_lines.saturating_sub(visible);
-    let scroll = app.overlay_scroll.min(max_scroll);
+    let max_scroll = rows.len().saturating_sub(usize::from(visible));
+    let scroll = app
+        .overlay_scroll
+        .min(u16::try_from(max_scroll).unwrap_or(u16::MAX));
     // Write the clamp back so PgDn after overshooting the top moves at once.
     app.overlay_scroll = scroll;
     app.overlay_page = visible;
-    // scroll_back counts lines up from the bottom; ratatui's Paragraph scroll
-    // counts down from the top, so invert it.
-    let top_offset = max_scroll.saturating_sub(scroll);
+    // `scroll` counts rows up from the bottom. Slicing here instead of using
+    // `Paragraph::scroll` keeps the end reachable past `u16::MAX` rows.
+    let top = max_scroll.saturating_sub(usize::from(scroll));
+    let shown: Vec<Line> = rows
+        .into_iter()
+        .skip(top)
+        .take(usize::from(visible))
+        .map(Line::raw)
+        .collect();
 
     f.render_widget(Clear, area);
     let label = app.overlay_title.as_deref().unwrap_or("transcript");
@@ -203,12 +214,7 @@ fn render_overlay(f: &mut Frame, app: &mut App) {
         format!(" {label} ")
     };
     let block = Block::default().borders(Borders::ALL).title(title);
-    f.render_widget(
-        Paragraph::new(Text::raw(text))
-            .block(block)
-            .scroll((top_offset, 0)),
-        chunks[0],
-    );
+    f.render_widget(Paragraph::new(shown).block(block), chunks[0]);
 
     f.render_widget(
         Paragraph::new(Line::from(Span::styled(

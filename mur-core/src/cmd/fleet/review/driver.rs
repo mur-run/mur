@@ -206,22 +206,17 @@ pub struct A2aTransport<'a> {
 /// each with its own `hitl_id`; the top-level single-call fields mirror only
 /// `calls[0]` for older clients. Answering just the top-level id leaves the
 /// rest to the runtime's approval timeout, which denies them and fails the
-/// member's task. Same split as murmur's `HitlRequest::from_params`.
+/// member's task.
 pub(super) fn answer_hitl(
     member: &str,
     hitl: &serde_json::Value,
     decide: HitlDecider<'_>,
     mut respond: impl FnMut(&serde_json::Value, bool),
 ) {
-    let calls: Vec<&serde_json::Value> =
-        match hitl.get("calls").and_then(serde_json::Value::as_array) {
-            Some(calls) if !calls.is_empty() => calls.iter().collect(),
-            _ => vec![hitl],
-        };
     // One deadline per notification: the runtime awaits a whole batch against
     // a single timeout, so later calls in it have less time than the first.
     let deadline = super::approval_window::deadline_from(hitl, std::time::Instant::now());
-    for call in calls {
+    for call in crate::cmd::agent::cli::stream::gated_calls(hitl) {
         respond(call, decide(member, call, deadline));
     }
 }

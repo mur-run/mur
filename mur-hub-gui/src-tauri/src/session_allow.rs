@@ -151,12 +151,17 @@ pub fn event_payload(
             let mut w = c.wire.clone();
             if let Some(obj) = w.as_object_mut() {
                 obj.insert(mur_common::hitl::shown::PARAM.into(), json!(c.shown));
+                // What the card displays: exactly what that hash covers.
+                obj.insert(
+                    "shown_text".into(),
+                    json!(mur_common::hitl::shown::render(&c.wire)),
+                );
                 // Ours to offer: never one the agent put there.
                 obj.remove("session_grant");
                 if let Some((key, label)) = &c.grant {
                     obj.insert(
                         "session_grant".into(),
-                        json!({ "key": key, "label": label }),
+                        json!({ "key": key, "label": mur_common::hitl::shown::inline(label) }),
                     );
                 }
             }

@@ -282,10 +282,11 @@ impl App {
         let Some((id, seq)) = self.pending_channel.take() else {
             return;
         };
-        if let Err(e) = self.session.retract(&id, seq) {
-            self.push_system(format!(
+        match self.session.retract(&id, seq) {
+            Ok(_) => self.warn_unsealed(),
+            Err(e) => self.push_system(format!(
                 "warning: the agent may still see the cancelled message: {e}"
-            ));
+            )),
         }
     }
 
