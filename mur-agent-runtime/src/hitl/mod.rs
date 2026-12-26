@@ -97,7 +97,8 @@ impl WaitingApproval {
         &self.call
     }
 
-    /// Whether the person who answered was looking at this call. An agent
+    /// Whether the answer was given for this call, as the surface received
+    /// it. Showing all of it to the person is the surface's job. An agent
     /// that sits between a surface and its own runtime can show one call and
     /// pass the answer on under another call's id; the proof does not stop
     /// that, because the answer itself is genuine.

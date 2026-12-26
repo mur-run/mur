@@ -89,13 +89,16 @@ impl LocalTriageModel {
             .json(&self.request_body(&prompt))
             .send()
             .await
-            .map_err(|e| format!("triage request to {url} failed: {e}"))?;
+            .map_err(|e| {
+                let host = mur_agent_runtime::sandbox::reqwest_guard::url_origin(&url);
+                format!("triage request to {host} failed: {}", e.without_url())
+            })?;
 
         let status = resp.status();
         let body = resp
             .text()
             .await
-            .map_err(|e| format!("triage response body ({status}): {e}"))?;
+            .map_err(|e| format!("triage response body ({status}): {}", e.without_url()))?;
 
         if !status.is_success() {
             // The status goes in the message because the caller records this
@@ -376,5 +379,14 @@ mod tests {
         let e = LocalTriageModel::from_home(tmp.path())
             .expect_err("a missing endpoint must not silently become localhost");
         assert!(e.contains("Hub"), "{e}");
+    }
+
+    /// The caller records this string as the reason triage degraded.
+    #[tokio::test]
+    async fn a_dead_endpoint_is_named_without_its_key() {
+        let m = LocalTriageModel::new("http://user:s3cret@127.0.0.1:1/s3cret", "some-model");
+        let e = m.ask("t".into(), Duration::from_secs(2)).await.unwrap_err();
+        assert!(!e.contains("s3cret"), "{e}");
+        assert!(e.contains("127.0.0.1:1"), "{e}");
     }
 }

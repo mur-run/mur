@@ -360,8 +360,11 @@ fn classify_bash_trigger(cmd: &str) -> (RiskTier, Option<String>) {
     }
     raise(
         RiskTier::NetworkEgress,
-        first_word_in(&lower, EGRESS_HEADS)
-            .or_else(|| git_sub_in(&lower, GIT_EGRESS_SUBCMDS).map(|s| format!("git {s}"))),
+        first_word_in(&lower, EGRESS_HEADS).or_else(|| {
+            git_sub_in(&lower, GIT_EGRESS_SUBCMDS)
+                .or_else(|| git_sub::behind_options(&scanned, GIT_EGRESS_SUBCMDS))
+                .map(|s| format!("git {s}"))
+        }),
     );
     // #2362: a mode change on the agent's own files is not a privilege
     // change; those segments are left out of THIS scan only.
@@ -420,6 +423,7 @@ fn tokens(cmd: &str) -> impl Iterator<Item = &str> {
     .filter(|t| !t.is_empty())
 }
 
+/// One of `subs` right after `git`. [`git_sub`] finds the ones behind options.
 fn git_sub_in(cmd: &str, subs: &[&str]) -> Option<String> {
     let toks: Vec<&str> = tokens(cmd).collect();
     toks.windows(2)
@@ -428,6 +432,7 @@ fn git_sub_in(cmd: &str, subs: &[&str]) -> Option<String> {
 }
 
 mod dotted;
+mod git_sub;
 mod self_chmod;
 mod socket_floor;
 mod var_heads;

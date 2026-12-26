@@ -66,7 +66,7 @@ pub(crate) fn start(
                 },
                 Ok((reply, v)) => {
                     let mut p =
-                        hitl_respond_params(&req.hitl_id, true, REVIEWER_SURFACE, &req.shown);
+                        hitl_respond_params(&req.hitl_id, true, REVIEWER_SURFACE, &req.shown());
                     p["reviewer_verdict"] = verdict_param(&model_id, v.latency_ms, &reply.reason);
                     let sent = tokio::task::spawn_blocking(move || {
                         dial_answer(&home, &agent, TOOL_HITL_RESPOND_METHOD, p)

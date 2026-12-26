@@ -267,7 +267,7 @@ impl TaskRunner {
         )
         .await;
         // Before the terminal state, as with every ended turn's usage.
-        self.task_usage.insert_unspent(&id);
+        self.registry.usage.insert_unspent(&id);
         self.set_state(&id, TaskState::Cancelled);
         let now = chrono::Utc::now().to_rfc3339();
         TaskOutcome::Cancelled(Task {

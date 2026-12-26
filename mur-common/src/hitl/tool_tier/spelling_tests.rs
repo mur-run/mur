@@ -156,3 +156,116 @@ fn prose_around_an_ordinary_command_keeps_its_tier() {
         assert!(tier_may_be_granted(tier(cmd)), "{cmd:?}: {:?}", tier(cmd));
     }
 }
+
+/// `git` takes options before its subcommand, and they do not change what the
+/// subcommand does.
+#[test]
+fn git_global_options_never_lower_the_tier() {
+    let mut lowered = Vec::new();
+    for sub in [
+        "push origin main",
+        "clone u d",
+        "remote add o u",
+        "submodule update",
+    ] {
+        for opts in [
+            "-C d",
+            "-C 'a b'",
+            "-C \"$D\"",
+            "-C \"$(pwd)\"",
+            "-C $(git rev-parse --show-toplevel)",
+            r"-C a\ b",
+            "-C \\\n d",
+            "-c k=v",
+            "-c 'k=a b'",
+            "--git-dir=/x/.git",
+            "--git-dir /x/.git",
+            "--work-tree /x",
+            "--namespace n",
+            "--config-env=k=V",
+            "--no-pager",
+            "-P",
+            "--bare",
+            "$OPTS",
+            "-C d -c k=v --no-pager",
+        ] {
+            for cmd in [
+                format!("git {opts} {sub}"),
+                format!("cd /x && git {opts} {sub}"),
+                format!("/usr/bin/git {opts} {sub}"),
+                format!("\\git {opts} {sub}"),
+                format!("\"git\" {opts} {sub}"),
+                format!("g\"i\"t {opts} {sub}"),
+            ] {
+                let got = tier(&cmd);
+                if got < RiskTier::NetworkEgress {
+                    lowered.push(format!("{cmd:?}: {got:?}"));
+                }
+            }
+        }
+    }
+    for cmd in [
+        "bash -c 'git -C d push'",
+        "bash -c \"git -C 'a b' push\" \"x\"",
+        "bash -c \"git -C \\\"a b\\\" push\"",
+        "git -C d p\"u\"sh",
+        "git -c alias.x=push x",
+        "git -C \"a'b\" push",
+        r"bash -c 'git -C '\''a b'\'' push'",
+        r"cat <<E; bash -c 'git -C '\''a b'\'' push'",
+        "D=1; g\"it\" --git-dir \"a'b\" --git-dir='/a b' submodule",
+        r#"bash -c "git --work-tree a\\ b 'clone' x""#,
+        r#"bash -c "g\"it\" --git-dir='/a b' -C \$(echo q) push""#,
+        r#"bash -c "bash -c \"git -C \\\"a b\\\" push\"""#,
+        "git --config-env=alias.x=V x",
+        "git --config-env alias.x=V x",
+    ] {
+        let got = tier(cmd);
+        if got < RiskTier::NetworkEgress {
+            lowered.push(format!("{cmd:?}: {got:?}"));
+        }
+    }
+    assert!(lowered.is_empty(), "{}", lowered.join("\n"));
+}
+
+/// A word that is not the subcommand is data, even when it spells one.
+#[test]
+fn git_arguments_are_not_subcommands() {
+    for cmd in [
+        "git -C d commit -m push",
+        "git -C d commit -m 'push the fix'",
+        "git -C \"$D\" commit -m \"push the fix\"",
+        "git -C push commit -m x",
+        "git -C 'x push' commit -m x",
+        "git --git-dir=/x/push/.git add f",
+        "git --no-pager stash push",
+        "git -C d status > f; echo push",
+    ] {
+        assert_eq!(tier(cmd), RiskTier::Write, "{cmd:?}");
+    }
+}
+
+/// The gate waits for the tier, so a long command must not stall it, and
+/// padding must not hide the subcommand.
+#[test]
+fn long_git_commands_are_read_quickly() {
+    let start = std::time::Instant::now();
+    for unit in [
+        "git -c '",
+        "git -c \"$(",
+        "git -c a ",
+        "git ",
+        "git -c \\\n",
+    ] {
+        tier(&unit.repeat(200_000 / unit.len()));
+    }
+    assert!(start.elapsed() < std::time::Duration::from_secs(20));
+    for pad in [
+        "-c k=v ".repeat(1000),
+        format!("-c 'k={}' ", "a b ".repeat(5000)),
+        format!("-c \"{}\" ", "$(echo x)".repeat(1000)),
+    ] {
+        let got = tier(&format!("git {pad}push"));
+        assert_eq!(got, RiskTier::NetworkEgress, "{} bytes", pad.len());
+    }
+}

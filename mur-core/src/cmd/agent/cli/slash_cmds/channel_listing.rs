@@ -2,9 +2,49 @@
 //! it can only follow, and the refusal when a run is named without `--follow`.
 
 use super::{
-    CHANNEL_LOOKUP_LIMIT, ChannelRef, FIRST_ORDINAL, NO_ORDINAL, channel_line, persist, resolve,
+    App, CHANNEL_LOOKUP_LIMIT, ChannelRef, FIRST_ORDINAL, NO_ORDINAL, channel_line, id_starts_with,
+    persist, resolve,
 };
 use std::path::Path;
+
+/// Whether `target` could name the channel `id` numbered `ordinal`. Narrows
+/// the index before any channel is read; [`resolve`] still picks the winner.
+pub(super) fn may_name(target: &ChannelRef, id: &str, ordinal: u64) -> bool {
+    match target {
+        ChannelRef::Ordinal(n) => ordinal == *n,
+        ChannelRef::IdPrefix(p) => id_starts_with(id, p),
+        ChannelRef::OrdinalOrId(n) => ordinal == *n || id_starts_with(id, &n.to_string()),
+        ChannelRef::Malformed(_) => false,
+    }
+}
+
+/// The conversations `target` could name, however old they are.
+pub(super) fn switchable(
+    app: &App,
+    target: &ChannelRef,
+) -> anyhow::Result<Vec<persist::SessionInfo>> {
+    persist::find(
+        &app.home,
+        &app.agent,
+        CHANNEL_LOOKUP_LIMIT,
+        mur_channel::purpose::is_conversation_with,
+        |id, n| may_name(target, id, n),
+    )
+}
+
+/// [`switchable`] for `--follow`: channels of any purpose.
+pub(super) fn followable(
+    app: &App,
+    target: &ChannelRef,
+) -> anyhow::Result<Vec<persist::SessionInfo>> {
+    persist::find(
+        &app.home,
+        &app.agent,
+        CHANNEL_LOOKUP_LIMIT,
+        mur_channel::purpose::has_agent,
+        |id, n| may_name(target, id, n),
+    )
+}
 
 /// One row of the run section of the `/channels` listing. Counts events, not
 /// turns: nobody takes turns in a run.
@@ -54,6 +94,7 @@ pub(in crate::cmd::agent::cli) fn listing(
 fn typed(target: &ChannelRef) -> String {
     match target {
         ChannelRef::Ordinal(n) => n.to_string(),
+        ChannelRef::OrdinalOrId(n) => format!("#{n}"),
         ChannelRef::IdPrefix(p) => format!("#{p}"),
         ChannelRef::Malformed(w) => w.clone(),
     }
@@ -70,7 +111,14 @@ pub(in crate::cmd::agent::cli) fn follow_only_msg(
     agent: &str,
     target: &ChannelRef,
 ) -> Option<String> {
-    let runs = persist::list_runs(home, agent, CHANNEL_LOOKUP_LIMIT).ok()?;
+    let runs = persist::find(
+        home,
+        agent,
+        CHANNEL_LOOKUP_LIMIT,
+        mur_channel::purpose::is_run_with,
+        |id, n| may_name(target, id, n),
+    )
+    .ok()?;
     resolve(&runs, target).ok()?;
     let t = typed(target);
     Some(format!(

@@ -54,7 +54,10 @@ fn without_a_relay_the_registry_publishes_park_resume_and_the_end() {
     ));
     assert!(matches!(
         next(&mut rx),
-        Some(TaskEvent::End(TaskState::Failed))
+        Some(TaskEvent::End {
+            state: TaskState::Failed,
+            ..
+        })
     ));
     assert!(next(&mut rx).is_none(), "nothing after the end");
 }
@@ -80,7 +83,10 @@ fn a_relayed_task_is_ended_by_the_relay_not_overtaken_by_the_registry() {
     drop(relay);
     assert!(matches!(
         next(&mut rx),
-        Some(TaskEvent::End(TaskState::Completed))
+        Some(TaskEvent::End {
+            state: TaskState::Completed,
+            ..
+        })
     ));
 }
 
@@ -98,7 +104,10 @@ fn a_relay_dropped_mid_turn_hands_the_end_back_to_the_registry() {
     r.transition("t1", TaskState::Cancelled);
     assert!(matches!(
         next(&mut rx),
-        Some(TaskEvent::End(TaskState::Cancelled))
+        Some(TaskEvent::End {
+            state: TaskState::Cancelled,
+            ..
+        })
     ));
 }
 
@@ -117,7 +126,7 @@ fn a_subscriber_that_falls_behind_is_dropped_without_an_end() {
         match slow.try_recv() {
             Ok(ev) => {
                 assert!(
-                    !matches!(ev, TaskEvent::End(_)),
+                    !matches!(ev, TaskEvent::End { .. }),
                     "a dropped subscriber gets no end"
                 );
                 got += 1;
@@ -131,4 +140,26 @@ fn a_subscriber_that_falls_behind_is_dropped_without_an_end() {
         mpsc::error::TryRecvError::Disconnected,
         "its queue is closed so the caller can resubscribe"
     );
+}
+
+/// The next turn under the id drops what the last one spent, possibly before
+/// a subscriber reads its end event.
+#[test]
+fn the_end_carries_the_spend_even_once_the_id_is_reused() {
+    let spent = serde_json::json!({ "input_tokens": 7 });
+    for relayed in [false, true] {
+        let r = live("t1");
+        let (_, mut rx) = r.subscribe("t1").unwrap();
+        let relay = relayed.then(|| relay(&r, "t1"));
+        r.usage.insert("t1", spent.clone());
+        r.transition("t1", TaskState::Completed);
+        drop(relay);
+        r.begin("t1", None, TaskState::Working);
+        r.usage.remove("t1");
+        let Some(TaskEvent::End { state, usage }) = next(&mut rx) else {
+            panic!("no end event (relayed: {relayed})");
+        };
+        assert_eq!(state, TaskState::Completed);
+        assert_eq!(usage.as_ref(), Some(&spent), "relayed: {relayed}");
+    }
 }

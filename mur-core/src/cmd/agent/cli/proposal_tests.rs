@@ -151,7 +151,7 @@ async fn hitl_esc_denies_and_leaves_the_chip() {
         reviewer_ineligible: None,
         track_root: None,
         turn_cwd: None,
-        shown: String::new(),
+        call: serde_json::Value::Null,
     });
     handle_event(&mut a, Event::Key(press(KeyCode::Esc)), &tx).await;
     assert!(a.hitl.is_none(), "approval decided");

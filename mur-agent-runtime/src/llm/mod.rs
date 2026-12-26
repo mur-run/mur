@@ -166,6 +166,14 @@ pub enum StopReason {
     /// truncated for. See `StreamActivity` and spec
     /// docs/superpowers/specs/2026-09-13-llm-idle-not-total-design.md D6.
     Interrupted,
+    /// The model declined after part of its answer had been streamed. Holds
+    /// the reason, as [`LlmError::SafetyPolicyRejected`] carries it.
+    ///
+    /// Only `generate_stream` returns this, and only with text: the text may
+    /// already be on screen and its tokens are billed, so neither can be
+    /// dropped with an `Err`. Every other refusal is that error. The reply's
+    /// tool calls are never included.
+    Refused(String),
 }
 
 /// Visible marker appended to assistant text when the provider cut the

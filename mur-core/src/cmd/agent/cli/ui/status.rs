@@ -44,13 +44,19 @@ pub(super) fn render_status(f: &mut Frame, app: &App, area: Rect) {
             (
                 format!(
                     "approve {} — 1-4 · Ctrl+O · {}",
-                    req.tool_name,
+                    mur_common::hitl::shown::inline(&req.tool_name),
                     super::approval::countdown(left)
                 ),
                 super::approval::countdown_style(theme, left),
             )
         } else {
-            (format!("approve {}", req.tool_name), theme.warn)
+            (
+                format!(
+                    "approve {}",
+                    mur_common::hitl::shown::inline(&req.tool_name)
+                ),
+                theme.warn,
+            )
         }
     } else if app.streaming {
         let spin = SPINNER[app.spinner % SPINNER.len()];

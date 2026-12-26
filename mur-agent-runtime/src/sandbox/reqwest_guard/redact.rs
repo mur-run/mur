@@ -9,3 +9,12 @@ pub fn error_with_origin(e: &reqwest::Error) -> String {
         None => text,
     }
 }
+
+/// The origin of a configured URL, for a message that must say which server
+/// it means. Userinfo, path and query are left out: any of them can hold a key.
+pub fn url_origin(raw: &str) -> String {
+    match reqwest::Url::parse(raw).map(|u| u.origin()) {
+        Ok(origin) if origin.is_tuple() => origin.ascii_serialization(),
+        _ => "(not a valid http URL)".into(),
+    }
+}

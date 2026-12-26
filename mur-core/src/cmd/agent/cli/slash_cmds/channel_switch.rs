@@ -46,7 +46,7 @@ pub(in crate::cmd::agent::cli) async fn switch_prepared(
         }
     }
     stop_shell(app, false);
-    let shown_upto = app.apply_channel(prepared);
+    app.apply_channel(prepared);
     app.push_system(format!(
         "switched to channel {} ({} turns)",
         handle,
@@ -57,10 +57,5 @@ pub(in crate::cmd::agent::cli) async fn switch_prepared(
     ));
     let state = open_notice::state_now(app, id).await;
     open_notice::announce(app, &state, id);
-    // Read up to what is on screen — not to the log's end: a reply appended
-    // after the load was never shown, so it stays unread (#2712).
-    if let Some(seq) = shown_upto {
-        mark_channel_read(app, id, seq);
-    }
     app.bg_turns.forget_ended(id);
 }
