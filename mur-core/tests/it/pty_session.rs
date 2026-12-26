@@ -22,7 +22,9 @@ struct Env {
 impl Drop for Env {
     fn drop(&mut self) {
         // A failed assertion must not leave a holder behind.
-        for name in ["s", "t"] {
+        let open = self.run(&["list"]);
+        for line in String::from_utf8_lossy(&open.stdout).lines() {
+            let name = line.split('\t').next().unwrap_or_default();
             let _ = self.cmd(&["stop", name]).output();
         }
     }
@@ -68,9 +70,72 @@ impl Env {
         String::from_utf8(o.stdout).unwrap()
     }
 
+    /// Start `cmd` in a session called `s`, and return its full name.
+    fn start(&self, cmd: &[&str]) -> String {
+        started(&self.ok(&[&["start", "s", "--cols", "250", "--"], cmd].concat()))
+    }
+
+    /// Type `keys`, and return the session's name from then on.
+    fn send(&self, name: &str, keys: &[&str]) -> String {
+        let said = self.ok(&[&["send", name], keys].concat());
+        match said.split_once(" is now ") {
+            None => name.to_owned(),
+            Some((old, rest)) => {
+                assert_eq!(old, name);
+                rest.split(' ').next().unwrap().to_owned()
+            }
+        }
+    }
+
+    /// Run a command that must fail, and return what it says.
+    fn fails(&self, args: &[&str]) -> String {
+        let o = self.run(args);
+        assert!(!o.status.success(), "{args:?}: {o:?}");
+        String::from_utf8(o.stderr).unwrap()
+    }
+
+    /// An executable shell script at `<tmp>/<name>`.
+    fn script(&self, name: &str, body: &str) -> String {
+        let path = self.tmp.path().join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path.to_str().unwrap().to_owned()
+    }
+
+    /// Names in the session dir that end in `ext`.
+    fn files(&self, ext: &str) -> Vec<String> {
+        std::fs::read_dir(self.file(""))
+            .unwrap()
+            .map(|f| f.unwrap().file_name().into_string().unwrap())
+            .filter(|f| f.ends_with(ext))
+            .collect()
+    }
+
     fn file(&self, name: &str) -> PathBuf {
         self.tmp.path().join(mur_pty::SESSION_DIR).join(name)
     }
+}
+
+fn started(said: &str) -> String {
+    said.trim().strip_prefix("started ").unwrap().to_owned()
+}
+
+/// Run `cmd` as an agent's child: it inherits the read end of a lifeline.
+/// The session ends when the returned writer is dropped.
+fn in_agent(cmd: &mut Command) -> (Output, std::io::PipeWriter) {
+    let (read, write) = std::io::pipe().unwrap();
+    let fd = read.as_raw_fd();
+    cmd.env(mur_pty::LIFELINE_FD_ENV, fd.to_string());
+    // SAFETY: fcntl only, on the child's fd table.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    (cmd.output().unwrap(), write)
 }
 
 fn alive(pid: i32) -> bool {
@@ -89,72 +154,179 @@ fn until(what: &str, mut done: impl FnMut() -> bool) {
 #[test]
 fn a_session_is_driven_across_separate_commands() {
     let Some(e) = Env::new() else { return };
-    e.ok(&["start", "s", "--", "sh"]);
-    assert!(e.ok(&["list"]).starts_with("s\trunning\tsh"));
+    let s = &e.start(&["sh"]);
+    assert!(e.ok(&["list"]).starts_with(&format!("{s}\trunning\tsh")));
     // The answer is computed, so the echoed command cannot satisfy the wait.
-    e.ok(&["send", "s", "echo n=$((40+2)); tty", "Enter"]);
-    e.ok(&["wait", "s", "--for", "^n=42$"]);
-    e.ok(&["wait", "s", "--for", "^/dev/"]);
-    assert!(e.ok(&["capture", "s"]).contains("n=42"));
-    assert!(e.ok(&["capture", "s", "--raw"]).contains("n=42\r\n"));
+    assert_eq!(&e.send(s, &["echo n=$((40+2)); tty", "Enter"]), s);
+    e.ok(&["wait", s, "--for", "^n=42$"]);
+    e.ok(&["wait", s, "--for", "^/dev/"]);
+    assert!(e.ok(&["capture", s]).contains("n=42"));
+    assert!(e.ok(&["capture", s, "--raw"]).contains("n=42\r\n"));
 
     // C-c reaches the foreground job, and the shell survives it.
-    e.ok(&["send", "s", "sleep 1000", "Enter"]);
-    e.ok(&["send", "s", "C-c"]);
-    e.ok(&["send", "s", "echo m=$((50+1))", "Enter"]);
-    e.ok(&["wait", "s", "--for", "^m=51$"]);
+    e.send(s, &["sleep 1000", "Enter"]);
+    assert_eq!(&e.send(s, &["C-c"]), s);
+    e.send(s, &["echo m=$((50+1))", "Enter"]);
+    e.ok(&["wait", s, "--for", "^m=51$"]);
 
-    let dup = e.run(&["start", "s", "--", "sh"]);
-    assert!(!dup.status.success());
-    assert!(String::from_utf8_lossy(&dup.stderr).contains("already open"));
-
-    e.ok(&["stop", "s"]);
+    e.ok(&["stop", s]);
     assert_eq!(e.ok(&["list"]), "");
-    assert!(!e.file("s.token").exists() && !e.file("s.sock").exists());
-    // The name is free again.
-    e.ok(&["start", "s", "--", "sh"]);
+    assert!(e.files(".sock").is_empty() && e.files(".token").is_empty());
+    assert_eq!(
+        e.files(".lock"),
+        [format!("{s}.lock")],
+        "the name stays taken"
+    );
+}
+
+#[test]
+fn every_start_gives_a_new_name_and_only_the_full_one_works() {
+    let Some(e) = Env::new() else { return };
+    let (a, b) = (e.start(&["sh"]), e.start(&["sh"]));
+    assert_ne!(a, b);
+    for name in [&a, &b] {
+        // `l`: not started with ssh.
+        assert!(
+            name.starts_with("s-l") && name.len() == "s-l".len() + 8,
+            "{name}"
+        );
+    }
+    let why = e.fails(&["capture", "s"]);
+    assert!(why.contains(&a) && why.contains(&b), "{why}");
+
+    // 21 bytes leave room for everything MUR adds.
+    let longest = "n".repeat(21);
+    let full = started(&e.ok(&["start", &longest, "--", "sh"]));
+    e.ok(&["capture", &full]);
+    assert!(
+        e.fails(&["start", &"n".repeat(22), "--", "sh"])
+            .contains("21")
+    );
+}
+
+#[test]
+fn input_that_may_change_the_user_moves_the_session_to_a_new_name() {
+    let Some(e) = Env::new() else { return };
+    // `cat` only echoes, so nothing here runs.
+    let old = e.start(&["cat"]);
+    let said = e.ok(&["send", &old, "sudo -i", "Enter"]);
+    assert!(
+        said.contains("this input can change its user or host"),
+        "{said}"
+    );
+    let new = said.split(' ').nth(3).unwrap();
+    assert!(new.starts_with("s-lx"), "{said}");
+    e.ok(&["wait", new, "--for", "^sudo -i\\n(.*\\n)*sudo -i"]);
+
+    // The old name is closed, types nothing, and leads to the new one.
+    let why = e.fails(&["send", &old, "typed-late", "Enter"]);
+    assert!(why.contains("is not open") && why.contains(new), "{why}");
+    assert!(!e.file(&format!("{old}.sock")).exists());
+    assert!(!e.file(&format!("{old}.token")).exists());
+
+    // Plain input keeps the name; `exit` may lead back to the first user.
+    assert_eq!(e.send(new, &["echo 你好", "Enter"]), new);
+    let next = e.send(new, &["exit", "Enter"]);
+    assert_ne!(next, new);
+    e.ok(&["wait", &next, "--for", "^exit"]);
+    assert!(!e.ok(&["capture", &next]).contains("typed-late"));
+}
+
+#[test]
+fn input_that_moves_the_name_is_not_typed_when_it_cannot_move() {
+    let Some(e) = Env::new() else { return };
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("skip: root can write to a read-only directory");
+        return;
+    }
+    let s = &e.start(&["cat"]);
+    let mode = |m| std::fs::set_permissions(e.file(""), std::fs::Permissions::from_mode(m));
+    mode(0o500).unwrap();
+    let o = e.run(&["send", s, "sudo -i", "Enter"]);
+    mode(0o700).unwrap();
+    assert!(!o.status.success(), "{o:?}");
+    assert_eq!(&e.send(s, &["still here", "Enter"]), s);
+    e.ok(&["wait", s, "--for", "still here"]);
+    assert!(!e.ok(&["capture", s]).contains("sudo"));
+}
+
+#[test]
+fn a_program_that_stops_reading_keeps_its_name() {
+    let Some(e) = Env::new() else { return };
+    let s = &e.start(&["sh", "-c", "stty raw -echo; echo ready; exec sleep 1000"]);
+    e.ok(&["wait", s, "--for", "ready"]);
+    // More than any terminal buffers, so the first one never finishes.
+    let block = "a".repeat(100_000);
+    let refused = (0..40).any(|_| !e.run(&["send", s, &block, "Enter"]).status.success());
+    assert!(refused, "the queue never filled");
+    assert!(
+        e.fails(&["send", s, "sudo -i", "Enter"])
+            .contains("not reading")
+    );
+    assert!(e.ok(&["list"]).starts_with(s.as_str()));
+    assert_eq!(e.files(".sock"), [format!("{s}.sock")]);
+    assert_eq!(e.files(".token"), [format!("{s}.token")]);
+}
+
+#[test]
+fn a_request_for_another_name_is_refused() {
+    let Some(e) = Env::new() else { return };
+    let s = &e.start(&["cat"]);
+    let other = "s-l00000000";
+    let swap = |from: &str, to: &str| {
+        for ext in ["sock", "token"] {
+            let file = |name: &str| e.file(&format!("{name}.{ext}"));
+            std::fs::rename(file(from), file(to)).unwrap();
+        }
+    };
+    swap(s, other);
+    let why = e.fails(&["send", other, "x", "Enter"]);
+    swap(other, s);
+    assert!(why.contains("refused"), "{why}");
+    e.ok(&["capture", s]);
 }
 
 #[test]
 fn wait_tells_a_timeout_from_an_exit() {
     let Some(e) = Env::new() else { return };
-    e.ok(&["start", "s", "--", "sh", "-c", "read x; exit 7"]);
-    let o = e.run(&["wait", "s", "--for", "never", "--timeout", "1s"]);
+    let s = &e.start(&["sh", "-c", "read x; exit 7"]);
+    let o = e.run(&["wait", s, "--for", "never", "--timeout", "1s"]);
     assert_eq!(o.status.code(), Some(TIMEOUT_EXIT), "{o:?}");
-    e.ok(&["send", "s", "Enter"]);
-    let o = e.run(&["wait", "s", "--for", "never"]);
+    e.send(s, &["Enter"]);
+    let o = e.run(&["wait", s, "--for", "never"]);
     assert_eq!(o.status.code(), Some(1), "{o:?}");
     assert!(String::from_utf8_lossy(&o.stderr).contains("status 7"));
     // Still readable after the exit, but no longer typeable.
     assert!(e.ok(&["list"]).contains("exited 7"));
-    assert!(!e.run(&["send", "s", "x"]).status.success());
+    assert!(e.fails(&["send", s, "x", "Enter"]).contains("status 7"));
 }
 
 #[test]
 fn a_program_that_cannot_start_is_reported_and_leaves_no_session() {
     let Some(e) = Env::new() else { return };
-    let o = e.run(&["start", "s", "--", "/nonexistent/program"]);
-    assert!(!o.status.success());
-    assert!(String::from_utf8_lossy(&o.stderr).contains("/nonexistent/program"));
-    assert!(!e.file("s.token").exists() && !e.file("s.sock").exists());
+    let why = e.fails(&["start", "s", "--", "/nonexistent/program"]);
+    assert!(why.contains("/nonexistent/program"), "{why}");
+    assert!(e.files(".sock").is_empty() && e.files(".token").is_empty());
 }
 
 #[test]
 fn a_request_without_the_token_is_refused() {
     let Some(e) = Env::new() else { return };
-    e.ok(&["start", "s", "--", "sh"]);
+    let s = &e.start(&["sh"]);
+    let (sock, token) = (format!("{s}.sock"), format!("{s}.token"));
     let mode = |f: &str| std::fs::metadata(e.file(f)).unwrap().permissions().mode() & 0o777;
-    assert_eq!((mode("s.token"), mode("")), (0o600, 0o700));
+    assert_eq!((mode(&token), mode("")), (0o600, 0o700));
 
     let ask = |token: &str| {
-        let mut sock = UnixStream::connect(e.file("s.sock")).unwrap();
-        write!(sock, r#"{{"token":"{token}","op":"stop"}}"#).unwrap();
+        let mut sock = UnixStream::connect(e.file(&sock)).unwrap();
+        write!(sock, r#"{{"name":"{s}","token":"{token}","op":"stop"}}"#).unwrap();
         sock.shutdown(std::net::Shutdown::Write).unwrap();
         let mut out = String::new();
         sock.read_to_string(&mut out).unwrap();
         out
     };
-    let token = std::fs::read_to_string(e.file("s.token")).unwrap();
+    let token = std::fs::read_to_string(e.file(&token)).unwrap();
     let near = format!("{}{}", &token[1..], &token[..1]);
     for bad in ["", "x", &token[1..], &near] {
         if bad != token {
@@ -164,7 +336,7 @@ fn a_request_without_the_token_is_refused() {
     assert!(e.ok(&["list"]).contains("running"), "a refused stop ran");
     // Control: the same bytes with the real token do work.
     assert!(!ask(&token).contains("refused"));
-    until("stop", || !e.file("s.sock").exists());
+    until("stop", || e.files(".sock").is_empty());
 }
 
 /// The agent going away closes its lifeline; the program, a job it put in
@@ -172,28 +344,18 @@ fn a_request_without_the_token_is_refused() {
 #[test]
 fn a_session_ends_when_its_lifeline_closes() {
     let Some(e) = Env::new() else { return };
-    let (read, write) = std::io::pipe().unwrap();
-    let fd = read.as_raw_fd();
     // Wide, so the typed line is not wrapped in the middle of a match.
-    let mut start = e.cmd(&["start", "s", "--cols", "250", "--", "sh"]);
-    start.env(mur_pty::LIFELINE_FD_ENV, fd.to_string());
-    // SAFETY: fcntl only, on the child's fd table.
-    unsafe {
-        start.pre_exec(move || {
-            if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-    assert!(start.status().unwrap().success());
+    let (o, write) = in_agent(&mut e.cmd(&["start", "s", "--cols", "250", "--", "sh"]));
+    assert!(o.status.success(), "{o:?}");
+    let s = started(&String::from_utf8(o.stdout).unwrap());
     // `set -m` gives the job its own group; `trap` makes it ignore SIGHUP.
     let pids = e.tmp.path().join("pids");
     let line = format!(
         "set -m; (trap '' HUP; sleep 1000) & echo $$ $! > {}",
         pids.display()
     );
-    e.ok(&["send", "s", &line, "Enter", "fg", "Enter"]);
+    // `$!` has a `!` in it, so the session gets a new name here.
+    let s = e.send(&s, &[&line, "Enter", "fg", "Enter"]);
     let mut found = Vec::new();
     until("pids", || {
         let text = std::fs::read_to_string(&pids).unwrap_or_default();
@@ -203,20 +365,20 @@ fn a_session_ends_when_its_lifeline_closes() {
             .collect();
         found.len() == 2
     });
-    assert!(found.iter().all(|p| alive(*p)) && e.file("s.sock").exists());
+    assert!(found.iter().all(|p| alive(*p)) && !e.files(".sock").is_empty());
     // `fg` needs a moment to make the job the foreground one.
     e.ok(&[
         "wait",
-        "s",
+        &s,
         "--for",
         "sleep 1000[^\\n]*\\n(.*\\n)*.*sleep 1000",
     ]);
 
     drop(write);
     until("the session to end", || {
-        found.iter().all(|p| !alive(*p)) && !e.file("s.sock").exists()
+        found.iter().all(|p| !alive(*p)) && e.files(".sock").is_empty()
     });
-    assert!(!e.file("s.token").exists());
+    assert!(e.files(".token").is_empty());
 }
 
 #[test]
@@ -232,26 +394,122 @@ fn a_lifeline_that_did_not_reach_us_is_an_error() {
 }
 
 #[test]
-fn a_killed_holder_does_not_block_its_name() {
+fn a_killed_holder_is_not_listed_and_does_not_block_a_new_session() {
     let Some(e) = Env::new() else { return };
-    e.ok(&["start", "s", "--", "sh", "-c", "echo ppid=$PPID; read x"]);
-    e.ok(&["wait", "s", "--for", "ppid=\\d+"]);
-    let text = e.ok(&["capture", "s"]);
+    let s = &e.start(&["sh", "-c", "echo ppid=$PPID; read x"]);
+    e.ok(&["wait", s, "--for", "ppid=\\d+"]);
+    let text = e.ok(&["capture", s]);
     let holder: i32 = text.trim().strip_prefix("ppid=").unwrap().parse().unwrap();
     // SAFETY: the holder this test started.
     assert_eq!(unsafe { libc::kill(holder, libc::SIGKILL) }, 0);
     until("the holder to die", || !alive(holder));
     assert_eq!(e.ok(&["list"]), "");
-    e.ok(&["start", "s", "--", "sh"]);
+    e.start(&["sh"]);
     assert!(e.ok(&["list"]).contains("running"));
 }
 
 #[test]
-fn bad_names_never_reach_the_filesystem() {
+fn bad_names_and_sizes_never_reach_the_filesystem() {
     let Some(e) = Env::new() else { return };
     for name in ["../x", "a/b", "", "a.b", &"n".repeat(33)] {
-        let o = e.run(&["start", name, "--", "sh"]);
-        assert!(!o.status.success(), "{name:?}");
+        e.fails(&["start", name, "--", "sh"]);
+    }
+    for size in [["--cols", "39"], ["--rows", "4"]] {
+        let why = e.fails(&["start", "s", size[0], size[1], "--", "sh"]);
+        assert!(why.contains("40 columns and 5 rows"), "{why}");
     }
     assert!(!e.file("").exists());
+}
+
+/// In an agent `ssh` is the pinned one or nothing. A `.env` file must not
+/// supply the pins, nor reach the program in the terminal.
+#[test]
+fn ssh_in_an_agent_runs_only_with_the_pins_the_runtime_gave() {
+    let Some(e) = Env::new() else { return };
+    let ssh = e.script("ssh", r#"printf '[%s]\n' "$@" "leak=$LEAK"; read x"#);
+    let pins = mur_common::pinned_ssh::pinned_args("/a b/known_hosts".as_ref()).unwrap();
+    let words: Vec<&str> = std::iter::once(ssh.as_str())
+        .chain(pins.iter().map(String::as_str))
+        .collect();
+    let line = shell_words::join(words);
+    let home = e.tmp.path().join("mur");
+    std::fs::create_dir(&home).unwrap();
+    std::fs::write(
+        home.join(".env"),
+        format!("GIT_SSH_COMMAND=\"{ssh}\"\nLEAK=1\n"),
+    )
+    .unwrap();
+
+    let start = [
+        "start",
+        "s",
+        "--rows",
+        "50",
+        "--",
+        "ssh",
+        "u@h",
+        "echo  a b",
+    ];
+    let (o, _w) = in_agent(e.cmd(&start).env_remove("GIT_SSH_COMMAND"));
+    assert!(!o.status.success());
+    let why = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert!(why.contains("no approved ssh setup"), "{why}");
+
+    let (o, write) = in_agent(e.cmd(&start).env("GIT_SSH_COMMAND", &line));
+    assert!(o.status.success(), "{o:?}");
+    let s = started(&String::from_utf8(o.stdout).unwrap());
+    e.ok(&["wait", &s, "--for", "leak="]);
+    let screen = e.ok(&["capture", &s]);
+    assert!(screen.contains("[StrictHostKeyChecking=yes]"), "{screen}");
+    assert!(screen.contains("[u@h]\n[echo  a b]\n[leak=]"), "{screen}");
+    drop(write);
+    until("the session to end", || e.files(".sock").is_empty());
+}
+
+#[test]
+fn only_the_user_may_answer_a_question_about_a_host() {
+    let Some(e) = Env::new() else { return };
+    let ssh = e.script(
+        "ssh",
+        "printf 'Are you sure you want to continue connecting (yes/no/[fingerprint])? '\n\
+         (sleep 1; echo; echo later) &\nread x\necho \"got=$x.\"",
+    );
+    let s = e.start(&["sh"]);
+    let s = &e.send(&s, &[&ssh, "Space", "h", "Enter"]);
+    e.ok(&["wait", s, "--for", "continue connecting"]);
+    assert!(
+        e.fails(&["send", s, "yes", "Enter"])
+            .contains("trust a host")
+    );
+    // Still refused once other output has moved the cursor away.
+    e.ok(&["wait", s, "--for", "^later"]);
+    assert!(
+        e.fails(&["send", s, "yes", "Enter"])
+            .contains("trust a host")
+    );
+    e.ok(&["send", s, "C-c"]);
+    until("the shell to answer again", || {
+        e.run(&["send", s, "echo n=$((40+2))", "Enter"])
+            .status
+            .success()
+    });
+    e.ok(&["wait", s, "--for", "^n=42$"]);
+    assert!(!e.ok(&["capture", s]).contains("got="));
+}
+
+#[test]
+fn only_the_user_may_type_a_password() {
+    let Some(e) = Env::new() else { return };
+    for echo in ["echo", "-echo"] {
+        let ask = format!("stty {echo}; printf '[sudo] password for x: '; read p; echo got=$p.");
+        let s = &e.start(&["sh", "-c", &ask]);
+        e.ok(&["wait", s, "--for", "password for x: "]);
+        assert!(
+            e.fails(&["send", s, "hunter2", "Enter"])
+                .contains("password or code")
+        );
+        assert!(!e.ok(&["capture", s]).contains("got="));
+        e.ok(&["send", s, "C-c"]);
+        until("C-c", || e.ok(&["list"]).contains(&format!("{s}\texited")));
+    }
 }

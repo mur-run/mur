@@ -14,6 +14,50 @@ pub fn encode(args: &[String], literal: bool, app_cursor: bool) -> Vec<u8> {
         .collect()
 }
 
+/// One thing a `send` types, for judging what it means.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Typed {
+    /// A character. `Enter`, `C-m` and `C-j` are `\n`, `Space` is a space.
+    Char(char),
+    /// Anything else: a named key or a raw control character.
+    Key { name: String, bytes: Vec<u8> },
+}
+
+/// What [`encode`] types for the same arguments. A key is whatever its table
+/// says is one, so a name added there is never mistaken for text here.
+pub fn typed(args: &[String], literal: bool) -> Vec<Typed> {
+    let mut out = Vec::new();
+    for a in args {
+        match (!literal).then(|| key(a, false)).flatten() {
+            Some(bytes) => out.push(match bytes.as_slice() {
+                b"\r" | b"\n" => Typed::Char('\n'),
+                b" " => Typed::Char(' '),
+                _ => Typed::Key {
+                    name: a.clone(),
+                    bytes,
+                },
+            }),
+            None => out.extend(a.chars().map(|c| match c {
+                '\r' | '\n' => Typed::Char('\n'),
+                c if c.is_control() => Typed::Key {
+                    name: c.escape_unicode().to_string(),
+                    bytes: c.to_string().into_bytes(),
+                },
+                c => Typed::Char(c),
+            })),
+        }
+    }
+    out
+}
+
+/// Every unmodified name [`key`] knows.
+#[cfg(test)]
+pub(super) const NAMES: &[&str] = &[
+    "Enter", "Tab", "BTab", "Escape", "Space", "BSpace", "Up", "Down", "Right", "Left", "Home",
+    "End", "IC", "Insert", "DC", "Delete", "PPage", "PageUp", "PgUp", "NPage", "PageDown", "PgDn",
+    "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12",
+];
+
 fn key(name: &str, app_cursor: bool) -> Option<Vec<u8>> {
     if let Some(c) = name.strip_prefix("C-") {
         return control(c).map(|b| vec![b]);

@@ -8,7 +8,6 @@
 //! sandbox this process is in. Neither this command nor the broker ever
 //! runs a program unconfined.
 
-mod keys;
 mod run;
 mod session;
 

@@ -406,10 +406,21 @@
   on macOS. The command types `--input FILE|-` into the terminal, prints what
   the program shows, and exits with the program's status (124 if it outlived
   `--timeout`, 60s by default; 128+N if signal N ended it). For a program the
-  agent has to work with step by step, `mur pty start <name> -- <program>` will
-  keep the terminal open between commands, and `send`, `capture`, `wait`, `list`
-  and `stop` will drive it. Release builds refuse `start` for now, because
-  `send` does not ask for your approval yet. Such a session runs inside the agent's sandbox and ends when
+  agent has to work with step by step, `mur pty start <name> -- <program>` keeps
+  the terminal open between commands, and `send`, `capture`, `wait`, `list` and
+  `stop` drive it. `start` prints the terminal's full name, such as
+  `prod-9f31c2ab`, and the other commands take only that one. The name changes
+  when the input may change who or where the terminal is, or cannot be read as
+  plain text: `sudo`, `ssh`, `docker exec`, a special key such as `Up`, `!!`, or a
+  line without `Enter`. `send` then prints `… is now …`, and the old name stops
+  working. Some questions are only yours to answer, so `send` refuses while the
+  terminal shows one: OpenSSH asking whether to trust a host, or a prompt for a
+  password or code. It recognises them by their words, so an unusual password
+  prompt can be missed. `C-c` always goes through. In an agent, `mur pty start
+  <name> -- ssh …` always uses the pinned `known_hosts`, and `ssh` started through
+  another program (`env ssh`, `bash -c 'ssh …'`) is refused. Release builds
+  refuse `start` for now, because `send` does not ask for your approval yet.
+  Such a session runs inside the agent's sandbox and ends when
   the agent stops, however it stops. Only the agent that started it can use it:
   each session is guarded by a token file in the agent's scratch directory
   (`~/.mur/tmp/<agent>/mur-pty/`), which the sandbox keeps every other agent from

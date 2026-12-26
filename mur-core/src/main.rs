@@ -43,8 +43,17 @@ fn main() -> Result<()> {
         .expect("mur-main thread panicked")
 }
 
+/// `mur pty` checks for a variable the runtime sets, and passes its own
+/// environment on to the program in the terminal. A `.env` file must neither
+/// stand in for the one nor leak into the other.
+fn wants_dotenv(mut args: impl Iterator<Item = std::ffi::OsString>) -> bool {
+    args.nth(1).is_none_or(|command| command != "pty")
+}
+
 async fn async_main() -> Result<()> {
-    load_dotenv();
+    if wants_dotenv(std::env::args_os()) {
+        load_dotenv();
+    }
     // Before anything else can touch stdin: a parent runtime may have handed
     // us the signing capability there, because a process sealed inside an
     // agent's sandbox cannot read the key from disk. No-op when no handoff was
@@ -150,6 +159,14 @@ mod tests {
             parallel_exec_enabled(false),
             "an absent variable is filled in"
         );
+    }
+
+    #[test]
+    fn only_mur_pty_starts_without_a_dotenv_file() {
+        let wants = |argv: &[&str]| wants_dotenv(argv.iter().map(Into::into));
+        assert!(!wants(&["mur", "pty", "start", "s", "--", "ssh", "h"]));
+        assert!(wants(&["mur", "agent", "list"]));
+        assert!(wants(&["mur"]));
     }
 
     #[test]
