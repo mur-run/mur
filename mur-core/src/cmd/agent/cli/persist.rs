@@ -467,6 +467,8 @@ pub const REFUSAL_ROLE: &str = "system";
 
 /// How many of the newest index rows a listing scans for the agent's own.
 const CHANNEL_SCAN_LIMIT: usize = 1000;
+/// No depth limit; the index binds it as an `i64`.
+const WHOLE_INDEX: usize = i64::MAX as usize;
 
 /// Characters of a listing row's preview.
 const PREVIEW_CHARS: usize = 60;
@@ -487,17 +489,9 @@ pub fn list_recent(home: &Path, agent: &str, limit: usize) -> Result<Vec<Session
     )
 }
 
-/// Newest channels of any purpose that involve `agent`, newest-first. For
-/// `/channels N --follow` only: tailing reads, so a run stays watchable.
-/// Never hand a row from here to anything that writes.
-pub fn list_followable(home: &Path, agent: &str, limit: usize) -> Result<Vec<SessionInfo>> {
-    list_where(home, agent, limit, mur_channel::purpose::has_agent)
-}
-
 /// Newest fleet and workflow runs `agent` takes part in, newest-first: the
-/// follow-only rows of the `/channels` listing. Every row here also resolves
-/// through [`list_followable`]; none is in [`list_recent`]. Never hand a row
-/// from here to anything that writes.
+/// follow-only rows of the `/channels` listing. None is in [`list_recent`].
+/// Never hand a row from here to anything that writes.
 pub fn list_runs(home: &Path, agent: &str, limit: usize) -> Result<Vec<SessionInfo>> {
     list_where(home, agent, limit, mur_channel::purpose::is_run_with)
 }
@@ -508,10 +502,37 @@ fn list_where(
     limit: usize,
     keep: fn(&mur_common::channel::Channel, &str) -> bool,
 ) -> Result<Vec<SessionInfo>> {
+    scan(home, agent, limit, CHANNEL_SCAN_LIMIT, keep, |_, _| true)
+}
+
+/// Channels whose `(id, ordinal)` passes `matches`, newest-first and however
+/// old (#3167). `matches` runs on index rows, so only the channels it accepts
+/// are read from disk; `limit` caps those.
+pub fn find(
+    home: &Path,
+    agent: &str,
+    limit: usize,
+    keep: fn(&mur_common::channel::Channel, &str) -> bool,
+    matches: impl Fn(&str, u64) -> bool,
+) -> Result<Vec<SessionInfo>> {
+    scan(home, agent, limit, WHOLE_INDEX, keep, matches)
+}
+
+fn scan(
+    home: &Path,
+    agent: &str,
+    limit: usize,
+    depth: usize,
+    keep: fn(&mur_common::channel::Channel, &str) -> bool,
+    matches: impl Fn(&str, u64) -> bool,
+) -> Result<Vec<SessionInfo>> {
     let svc = ChannelService::open(home)?;
     let handles = svc.index().handles()?;
     let mut out = Vec::new();
-    for row in svc.list(CHANNEL_SCAN_LIMIT)? {
+    for row in svc.list(depth)? {
+        if !matches(&row.id, row.ordinal as u64) {
+            continue;
+        }
         let Some(ch) = svc
             .store()
             .load_manifest(&row.id)
