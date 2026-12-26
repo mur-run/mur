@@ -6,7 +6,8 @@
 //!    before the log is opened: `UNKNOWN_CONVERSATION` → `CHANNEL_TOO_NEW` →
 //!    `CONVERSATION_DAMAGED{manifest}` → `CHANNEL_NOT_CONVERSATION` →
 //!    `NOT_A_PARTICIPANT`. A non-member therefore learns nothing about the
-//!    log, damaged or not.
+//!    log, damaged or not. An agent's own log says `conversation` in its
+//!    manifest; it is `CHANNEL_NOT_CONVERSATION` too, but only to a member.
 //! 2. [`assess`] — ONE shared lock over the log
 //!    ([`mur_channel::conversation::assess_locked`]), its [`Verdict`] mapped
 //!    to the wire errors.
@@ -71,6 +72,10 @@ pub(crate) fn pre_lock_checks(svc: &ChannelService, g: &GateInput<'_>) -> Result
             "{} is not in {id}",
             g.agent
         )));
+    }
+    // #3196: from the agent's home, since the manifest cannot tell.
+    if svc.agent_logs().get(id).is_some() {
+        return Err(HandlerError::ChannelNotConversation(id.clone()));
     }
     Ok(())
 }
