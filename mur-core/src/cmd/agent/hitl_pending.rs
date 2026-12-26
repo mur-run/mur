@@ -8,8 +8,8 @@
 use anyhow::{Result, bail};
 use mur_common::hitl::HITL_PENDING_METHOD;
 use mur_common::hitl::intent::command;
-use mur_common::hitl::tool_tier::pty::asks_every_time;
-use mur_common::pty_session::card::{HIDDEN_CODE, start_warning, summary_of};
+use mur_common::hitl::tool_tier::pty::{asks_every_time, sends};
+use mur_common::pty_session::card::{HIDDEN_CODE, origin_lines, start_warning, summary_of};
 use serde::Deserialize;
 
 use crate::a2a_dial::{DialMode, canonicalize_agent_name, dial_answer, dial_method};
@@ -28,6 +28,9 @@ const SHORT_ID: usize = 13;
 /// subcommand may be missing or one we do not know.
 const TERMINAL_WORD: &str = "pty";
 const INPUT_NOT_SHOWN: &str = "input not shown by this runtime";
+/// Above what a person reads before saying yes but the shown hash leaves out.
+const ORIGIN_HEADER: &str = "reported by the agent, not part of the call:";
+const ORIGIN_NOT_REPORTED: &str = "what this terminal was opened with is not known";
 
 #[derive(Debug, Deserialize)]
 struct PendingList {
@@ -119,6 +122,23 @@ pub(crate) fn whole_call(call: &serde_json::Value) -> String {
     out
 }
 
+/// [`whole_call`], and for typed input where it goes: what a person reads
+/// before allowing the call. `detail` is the runtime's own account.
+pub(crate) fn call_to_approve(call: &serde_json::Value, detail: Option<&str>) -> String {
+    let mut out = whole_call(call);
+    let mut origin = detail.map(origin_lines).unwrap_or_default();
+    if origin.is_empty() {
+        let tool = call.get("tool_name").and_then(|t| t.as_str()).unwrap_or("");
+        let types = command(tool, call.get("tool_input")).is_some_and(sends);
+        if !types {
+            return out;
+        }
+        origin.push(ORIGIN_NOT_REPORTED);
+    }
+    out += &format!("{ORIGIN_HEADER}\n{}\n", indented(&origin.join("\n")));
+    out
+}
+
 /// A detail from the agent's socket, with nothing that could move or hide text.
 pub(crate) fn plain_detail(detail: &str) -> String {
     detail
@@ -149,7 +169,7 @@ pub fn cmd_hitl_approve(agent: &str, id: &str, seen: Option<&str>) -> Result<()>
     }
     let call = fetch_call(&resolve_mur_home()?, agent, &p.hitl_id)?;
     let shown = mur_common::hitl::shown::of_call(&call);
-    print!("{}", whole_call(&call));
+    print!("{}", call_to_approve(&call, p.detail.as_deref()));
     let tty = mur_common::presence::human_terminal_stdout();
     if seen.is_none() && !tty {
         println!(
@@ -403,6 +423,31 @@ mod tests {
         let text = whole_call(&call("MUR_HOME=/x mur pty start p -- ssh u@h"));
         assert!(text.contains("warning: "), "{text}");
         assert!(!whole_call(&call("ls")).contains("terminal"));
+    }
+
+    #[test]
+    fn typed_input_says_where_it_goes_before_the_yes() {
+        let call =
+            |cmd: &str| serde_json::json!({"tool_name": "bash", "tool_input": {"command": cmd}});
+        let send = call("mur pty send d-9f31c2ab ls Enter");
+        let detail = "d-9f31c2ab ▸ ls ⏎\nopened with: ssh deploy@prod\nrisk: Destructive";
+        let text = call_to_approve(&send, Some(detail));
+        assert!(text.starts_with(&whole_call(&send)), "{text}");
+        assert!(
+            text.contains(ORIGIN_HEADER) && text.contains("opened with: ssh deploy@prod"),
+            "{text}"
+        );
+        // Not reported (an older runtime), or not a single `send`: say so.
+        for cmd in [
+            "mur pty send d-9f31c2ab ls Enter",
+            "mur pty send d-9f31c2ab ls Enter && ls",
+        ] {
+            let text = call_to_approve(&call(cmd), None);
+            assert!(text.contains(ORIGIN_NOT_REPORTED), "{text}");
+        }
+        for cmd in ["ls", "mur pty start d -- ssh u@h"] {
+            assert_eq!(call_to_approve(&call(cmd), None), whole_call(&call(cmd)));
+        }
     }
 
     #[test]

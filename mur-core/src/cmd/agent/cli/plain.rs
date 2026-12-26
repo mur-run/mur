@@ -3,7 +3,7 @@
 
 use super::*;
 use mur_common::hitl::surface::{AUTO_SURFACE, CLI_SURFACE};
-use mur_common::pty_session::card::{Card, summary_of};
+use mur_common::pty_session::card::{summary_of, terminal_lines};
 use mur_common::pty_session::terminals::Terminals;
 
 /// Pipe-safe fallback: read a line from stdin, stream the reply as plain text to
@@ -177,13 +177,8 @@ pub(super) fn run_plain(
                     );
                     let _ = writeln!(o, "  tool approval: {}", super::scrub::scrub_str(&summary));
                     let input = hitl.get("tool_input").unwrap_or(&serde_json::Value::Null);
-                    if let Some(card) = Card::of(tool, input, &terminals.borrow()) {
-                        // In full: the summary above is cut to one row.
-                        for line in card.lines() {
-                            let _ = writeln!(o, "  {}", super::scrub::scrub_str(&line));
-                        }
-                        let grant = dest::grant_for(tool, Some(input), tier);
-                        let _ = writeln!(o, "  [a] = {}", grant.label());
+                    for line in terminal_prompt(tool, input, &terminals.borrow(), tier) {
+                        let _ = writeln!(o, "  {}", super::scrub::scrub_str(&line));
                     }
                     let _ = write!(o, "  [y]es / [a]lways / [n]o? ");
                     let _ = o.flush();
@@ -371,3 +366,24 @@ pub(super) fn run_plain(
     }
     Ok(())
 }
+
+/// What to print between the summary and the question for a call that types
+/// into or opens a terminal: all of it, since the summary is cut to one row,
+/// and what `[a]` would cover. Empty for any other call.
+fn terminal_prompt(
+    tool: &str,
+    input: &serde_json::Value,
+    terminals: &Terminals,
+    tier: mur_common::hitl::RiskTier,
+) -> Vec<String> {
+    let Some(mut lines) = terminal_lines(tool, input, terminals) else {
+        return Vec::new();
+    };
+    let grant = dest::grant_for(tool, Some(input), tier);
+    lines.push(format!("[a] = {}", grant.label()));
+    lines
+}
+
+#[cfg(test)]
+#[path = "plain_tests.rs"]
+mod tests;

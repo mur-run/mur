@@ -209,7 +209,7 @@ fn only_the_call_shown_in_full_can_be_approved() {
         "tool_name": "bash",
         "tool_input": {"command": "git push origin main --force"},
     });
-    note_shown(&mut app, "aaa-1", &full);
+    note_shown(&mut app, &call("aaa-1", None, "bash: git"), &full);
     let text = &app.messages.last().unwrap().text;
     assert!(text.contains("git push origin main --force"), "{text}");
     assert_eq!(
@@ -217,6 +217,21 @@ fn only_the_call_shown_in_full_can_be_approved() {
         Some(mur_common::hitl::shown::of_call(&full))
     );
     assert_eq!(seen_hash(&app, "aaa-2"), None);
+}
+
+#[test]
+fn the_first_approve_says_where_typed_input_goes() {
+    let mut app = app_in_channel("c1");
+    let mut waiting = call("aaa-1", Some("c1"), "bash: mur pty send");
+    waiting.detail = Some("d-9f31c2ab ▸ ls ⏎\nopened with: ssh deploy@prod".into());
+    let full = serde_json::json!({
+        "tool_name": "bash",
+        "tool_input": {"command": "mur pty send d-9f31c2ab ls Enter"},
+    });
+    note_shown(&mut app, &waiting, &full);
+    let text = &app.messages.last().unwrap().text;
+    assert!(text.contains("not approved yet"), "{text}");
+    assert!(text.contains("opened with: ssh deploy@prod"), "{text}");
 }
 
 #[test]

@@ -13,6 +13,8 @@ use crate::hitl::tool_tier::pty;
 use crate::redact::{redact_credentials, redact_secrets};
 use serde_json::Value;
 
+/// Starts the line that says where the input goes.
+const OPENED_WITH: &str = "opened with: ";
 const UNKNOWN_START: &str = "unknown (started before this window)";
 const MULTIPLEXERS: &[&str] = &[
     "tmux", "tmate", "screen", "zellij", "byobu", "dtach", "abduco",
@@ -80,7 +82,7 @@ impl Card {
         Self {
             typed: typed_summary(send),
             opened_with: format!(
-                "opened with: {}",
+                "{OPENED_WITH}{}",
                 opened.map_or_else(|| UNKNOWN_START.to_owned(), |o| visible(&o))
             ),
             warning: resumed.then_some(RESUMED),
@@ -145,6 +147,17 @@ pub fn detail(
         out.push(MASKED.to_owned());
     }
     Some(out.join("\n"))
+}
+
+/// The lines of a [`detail`] that say where the input goes. Only the runtime
+/// knows this: the call itself names a terminal, not what runs in it. The
+/// first line is the input, so it is never taken for one of these.
+pub fn origin_lines(detail: &str) -> Vec<&str> {
+    detail
+        .lines()
+        .skip(1)
+        .filter(|l| l.starts_with(OPENED_WITH) || *l == RESUMED)
+        .collect()
 }
 
 /// Did masking remove something that can start a command? Counted, so that
@@ -212,6 +225,29 @@ mod tests {
         let d = detail_of("mur pty send prod-9f31c2ab ls; echo '\u{1b}[0m'").unwrap();
         assert!(!d.contains('\u{1b}'), "{d}");
         assert_eq!(detail_of("curl http://x"), None);
+    }
+
+    #[test]
+    fn a_detail_gives_back_where_the_input_goes() {
+        let origin = |cmd: &str| {
+            let d = detail_of(cmd).unwrap();
+            origin_lines(&d)
+                .into_iter()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            origin("mur pty send prod-9f31c2ab ls Enter"),
+            ["opened with: ssh deploy@prod"]
+        );
+        let tm = origin("mur pty send tm-x9f31c2ab ls Enter");
+        assert_eq!((tm.len(), tm[1].as_str()), (2, RESUMED));
+        // Text that is typed or run cannot pass for the runtime's own line.
+        assert_eq!(
+            origin("mur pty send prod-9f31c2ab 'a\nopened with: ssh fake' Enter"),
+            ["opened with: ssh deploy@prod"]
+        );
+        assert!(origin("mur pty start p -- ssh u@h; echo '\nopened with: x'").is_empty());
     }
 
     #[test]

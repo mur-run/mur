@@ -25,7 +25,7 @@ use super::recover::{HitlFailure, classify_hitl_failure, is_conversation_busy};
 use super::stream::{StreamMsg, hitl_respond_params};
 use crate::a2a_dial::dial_answer;
 use crate::cmd::agent::hitl_pending::{
-    fetch_call, indented, may_allow, shown_detail, unique_prefix_len, whole_call,
+    call_to_approve, fetch_call, indented, may_allow, shown_detail, unique_prefix_len,
 };
 
 /// Recorded as the answering surface: a person typed the command.
@@ -209,17 +209,18 @@ async fn show_call(app: &mut App, parked: &ParkedCall) {
     let (h, a, id) = (app.home.clone(), app.agent.clone(), parked.hitl_id.clone());
     let got = tokio::task::spawn_blocking(move || fetch_call(&h, &a, &id)).await;
     match got {
-        Ok(Ok(call)) => note_shown(app, &parked.hitl_id, &call),
+        Ok(Ok(call)) => note_shown(app, parked, &call),
         Ok(Err(e)) => app.push_system(failure_note(parked, &format!("{e:#}"))),
         Err(e) => app.push_system(failure_note(parked, &e.to_string())),
     }
 }
 
-fn note_shown(app: &mut App, hitl_id: &str, call: &serde_json::Value) {
+fn note_shown(app: &mut App, parked: &ParkedCall, call: &serde_json::Value) {
     use mur_common::hitl::shown;
+    let hitl_id = &parked.hitl_id;
     app.push_system(format!(
         "not approved yet — this is the whole call:\n{}\n/approve {hitl_id}   (or /deny {hitl_id})",
-        whole_call(call)
+        call_to_approve(call, parked.detail.as_deref())
     ));
     app.approve_shown = Some((hitl_id.to_string(), shown::of_call(call)));
 }
