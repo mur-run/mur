@@ -259,6 +259,7 @@ mod turn_retrievable;
 mod turn_track;
 mod turn_track_target;
 mod unknown_tool_hint;
+mod usage_snapshot;
 
 /// Lives in `task_runner/tests/` so this file stops growing.
 mod sandbox_gate;

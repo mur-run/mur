@@ -67,9 +67,6 @@ impl TaskRunner {
         self.record_input(&id, &spec.input);
         self.registry
             .begin(&id, spec.context_task_id.as_deref(), TaskState::Working);
-        // The id may be one an earlier turn used; its spend is not this turn's.
-        // After `begin`, so the earlier turn never looks ended but usage-less.
-        self.registry.usage.remove(&id);
 
         // Register a cancel signal so `tasks/cancel{id}` can abort this in-flight
         // generation. Mirrors `start_async`, but for the inline return-value path.

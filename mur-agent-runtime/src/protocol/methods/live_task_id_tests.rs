@@ -192,7 +192,7 @@ async fn the_id_of_a_turn_the_runtime_started_is_refused_too() {
     let turn = tokio::spawn(async move { r.run_sync(spec).await });
     let id = tokio::time::timeout(PATIENCE, async {
         loop {
-            if let Some((id, _)) = runner.list_records().first() {
+            if let Some(crate::task_runner::ListedTask { id, .. }) = runner.list_records().first() {
                 break id.clone();
             }
             tokio::time::sleep(Duration::from_millis(5)).await;

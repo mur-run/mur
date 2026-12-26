@@ -485,7 +485,8 @@ async fn a_consult_holds_its_id_until_its_approval_marks_are_gone() {
     tokio::time::timeout(PATIENCE, llm.started.notified())
         .await
         .expect("the consult turn starts");
-    let (id, _) = runner.list_records().first().cloned().expect("its record");
+    let crate::task_runner::ListedTask { id, .. } =
+        runner.list_records().first().cloned().expect("its record");
 
     // The cleanup drops the client route first, then stops at the held sinks:
     // a route going missing says the turn is over and the handler is there.
