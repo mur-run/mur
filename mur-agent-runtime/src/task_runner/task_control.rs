@@ -113,7 +113,9 @@ impl TaskRunner {
         self.registry.transition(id, state);
     }
 
-    /// The final `Task.usage` of a recent turn, for `tasks/get` (#2083).
+    /// The final `Task.usage` of a recent turn (#2083). With the id not held,
+    /// a new turn may take it between this and a read of the state: use
+    /// [`Self::get_record_with_usage`] for the two together.
     pub fn get_usage(&self, id: &str) -> Option<serde_json::Value> {
         self.registry.usage.get(id)
     }
@@ -128,8 +130,17 @@ impl TaskRunner {
         self.registry.get(id)
     }
 
-    /// Every recent task with its record, newest first, for `ListTasks`.
-    pub fn list_records(&self) -> Vec<(String, TaskRecord)> {
+    /// [`Self::get_record`] and that same turn's usage, once it has one.
+    pub fn get_record_with_usage(
+        &self,
+        id: &str,
+    ) -> Option<(TaskRecord, Option<serde_json::Value>)> {
+        self.registry.get_with_usage(id)
+    }
+
+    /// Every recent task with its record and usage, newest first, for
+    /// `ListTasks`.
+    pub fn list_records(&self) -> Vec<ListedTask> {
         self.registry.snapshot()
     }
 
