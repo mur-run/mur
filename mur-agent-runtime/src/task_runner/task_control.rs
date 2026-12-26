@@ -115,7 +115,7 @@ impl TaskRunner {
 
     /// The final `Task.usage` of a recent turn, for `tasks/get` (#2083).
     pub fn get_usage(&self, id: &str) -> Option<serde_json::Value> {
-        self.task_usage.get(id)
+        self.registry.usage.get(id)
     }
 
     pub fn get_state(&self, id: &str) -> Option<TaskState> {

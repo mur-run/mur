@@ -15,6 +15,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use super::MAX_REGISTRY_ENTRIES;
 use super::task_subscribers::{SubscribeRefusal, TaskEvent, TaskSubscribers, is_terminal};
+use super::task_usage::TaskUsageStore;
 
 /// One task as the registry knows it.
 #[derive(Debug, Clone, PartialEq)]
@@ -36,6 +37,10 @@ pub(crate) struct TaskRegistry {
     watchers: Mutex<HashMap<String, StateWatch>>,
     /// `SubscribeToTask` listeners. Lock order: `inner`, then `subs`.
     pub(super) subs: TaskSubscribers,
+    /// Final `Task.usage` per recent task id, for `tasks/get` and the end
+    /// event. Written before the end state, so whoever sees one can read the
+    /// other. Lock order: after `inner`, never held with `subs`.
+    pub(super) usage: TaskUsageStore,
 }
 
 /// One park/resume event: the task's new state, and the ack to fire once
@@ -78,7 +83,7 @@ impl TaskRegistry {
         // Under `inner`, so a subscribe either sees the end state or is
         // already listed and hears it.
         if is_terminal(&state) {
-            self.subs.end_unless_relayed(id, &state);
+            self.subs.end_unless_relayed(id, &state, self.usage.get(id));
         }
         if let Some(rec) = e.by_id.get_mut(id) {
             rec.state = state;
@@ -195,7 +200,8 @@ impl TaskRegistry {
     /// A forwarder stopped relaying `id`; see [`TaskSubscribers::release`].
     pub(super) fn release_relay(&self, id: &str) {
         let e = self.lock();
-        self.subs.release(id, e.by_id.get(id).map(|r| &r.state));
+        self.subs
+            .release(id, e.by_id.get(id).map(|r| &r.state), self.usage.get(id));
     }
 
     pub(crate) fn unwatch(&self, id: &str) {
