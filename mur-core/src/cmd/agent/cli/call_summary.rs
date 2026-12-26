@@ -194,10 +194,6 @@ pub(super) fn arg_hint(card: &StepCard, budget: usize) -> String {
     }
 }
 
-/// Width assumed when no terminal reports one (pipes, plain mode under a
-/// non-tty). Matches the TUI's own fallback.
-pub(super) const ASSUMED_WIDTH: u16 = 80;
-
 /// Columns the tool badge and its ` · ` separator occupy in front of the
 /// command, for a badge of typical length (`bash`, `read_file`).
 const TOOL_BADGE_COLS: usize = 14;
