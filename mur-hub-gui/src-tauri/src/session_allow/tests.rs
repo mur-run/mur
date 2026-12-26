@@ -227,7 +227,7 @@ fn the_event_carries_the_text_the_hash_covers() {
     let Plan::Ask(calls) = plan(&s, "a", Some("c1"), &p) else {
         panic!()
     };
-    let ev = event_payload("a", Some("c1"), &p, &calls, false);
+    let ev = event_payload("a", Some("c1"), &p, &calls, &Terminals::default(), false);
     let text = ev["calls"][0]["shown_text"].as_str().unwrap();
     assert!(text.contains("/x/\\u{202e}y\\u{200b}"), "{text}");
     assert!(text.contains(&"z".repeat(5000)));

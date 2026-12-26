@@ -115,3 +115,13 @@ fn a_continued_line_does_not_hide_a_command() {
     assert_eq!(tier("git \\\n push"), RiskTier::NetworkEgress);
     assert_eq!(tier("git \\\n status"), RiskTier::Write);
 }
+
+/// Typed text goes through the same git reading as a command that is run.
+#[test]
+fn typed_git_options_do_not_hide_the_subcommand() {
+    for text in ["git push", "git -C /srv/app push", "git -c a.b=c push"] {
+        let (tier, why) = typed_tier(text);
+        assert!(tier >= RiskTier::NetworkEgress, "{text}: {tier:?}");
+        assert_eq!(why.as_deref(), Some("git push"), "{text}");
+    }
+}
