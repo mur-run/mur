@@ -170,10 +170,10 @@ impl App {
         self.streaming || self.overlay_open || self.scroll_back > 0
     }
 
-    /// Whether the user can see the conversation: the terminal has focus and
-    /// the full-screen view (a snapshot) is not over it.
+    /// Whether the user can see the conversation: someone is at the terminal,
+    /// it has focus, and the full-screen view (a snapshot) is not over it.
     fn in_view(&self) -> bool {
-        self.focused && !self.overlay_open
+        self.attended && self.focused && !self.overlay_open
     }
 
     /// The conversation may have come back into view: what was put on screen
