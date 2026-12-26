@@ -47,6 +47,22 @@ impl BillingMode {
     }
 }
 
+/// How long Anthropic keeps the prompt-cache entries written for a model.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum CacheTtl {
+    /// The API's default lifetime.
+    #[default]
+    #[serde(rename = "5m")]
+    FiveMinutes,
+    /// Dearer to write; worth it for conversations that pause for longer than
+    /// five minutes.
+    #[serde(rename = "1h")]
+    OneHour,
+}
+
+/// Anthropic's price for a 1h cache write, as a multiple of the input rate.
+const CACHE_WRITE_1H_INPUT_MULTIPLE: f64 = 2.0;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct ModelEntry {
     #[serde(default)]
@@ -96,10 +112,16 @@ pub struct ModelEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_read_cost_per_1k: Option<f64>,
     /// Estimated USD cost per 1000 prompt tokens written to the provider's
-    /// prompt cache (Anthropic bills these above the input rate). `None` =
-    /// unknown: priced at the input rate.
+    /// prompt cache (Anthropic bills these above the input rate). This is the
+    /// 5-minute rate; read it through
+    /// [`ModelEntry::effective_cache_write_cost`]. `None` = unknown: priced at
+    /// the input rate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_write_cost_per_1k: Option<f64>,
+    /// Lifetime of the prompt-cache entries this model writes. `None` = 5m.
+    /// Only `provider: claude` and `provider: anthropic` send it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_ttl: Option<CacheTtl>,
     /// Model context window size in tokens.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window: Option<u64>,
@@ -216,6 +238,22 @@ impl ModelEntry {
         self.cost_with_cache(input_tokens, 0, 0, output_tokens)
     }
 
+    /// USD per 1000 prompt tokens written to the cache at this entry's TTL.
+    ///
+    /// The recorded rate is the 5-minute one, so a 1h entry is priced from its
+    /// input rate instead. An entry without the rate it needs falls back to the
+    /// other one; `None` when it has neither.
+    pub fn effective_cache_write_cost(&self) -> Option<f64> {
+        let (input, output) = self.effective_costs();
+        let input = input.or(output);
+        match self.cache_ttl.unwrap_or_default() {
+            CacheTtl::FiveMinutes => self.cache_write_cost_per_1k.or(input),
+            CacheTtl::OneHour => input
+                .map(|rate| rate * CACHE_WRITE_1H_INPUT_MULTIPLE)
+                .or(self.cache_write_cost_per_1k),
+        }
+    }
+
     /// USD cost of real usage whose prompt is split by cache use.
     ///
     /// `input_tokens` is the whole prompt, cached or not — what
@@ -242,7 +280,7 @@ impl ModelEntry {
         Some(
             per_1k(uncached, input)
                 + per_1k(read, self.cache_read_cost_per_1k.unwrap_or(input))
-                + per_1k(write, self.cache_write_cost_per_1k.unwrap_or(input))
+                + per_1k(write, self.effective_cache_write_cost().unwrap_or(input))
                 + per_1k(output_tokens, output),
         )
     }

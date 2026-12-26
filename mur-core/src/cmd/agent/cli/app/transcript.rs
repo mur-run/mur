@@ -134,6 +134,12 @@ impl App {
     /// matched, so a late event that no longer has a live turn can't write a
     /// phantom line or thread a stale context id.
     pub fn finish_agent_turn(&mut self, reply: String, task_id: Option<String>) {
+        self.finish_reply(reply, task_id, false);
+    }
+
+    /// [`Self::finish_agent_turn`]; `declined` when the model refused after
+    /// part of the reply was shown, so later turns leave the request out.
+    pub fn finish_reply(&mut self, reply: String, task_id: Option<String>, declined: bool) {
         let width = self.body_cols();
         let theme = self.theme;
         let mut body = None;
@@ -168,7 +174,7 @@ impl App {
             // (#716). Read (not taken) here: `reveal_suggestions` still runs
             // after this to surface them in the composer.
             let offered = self.pending_suggestions.clone();
-            self.persist_turn("agent", &b, task_id.as_deref(), &offered);
+            self.persist_reply("agent", &b, task_id.as_deref(), &offered, declined);
         }
         self.streaming = false;
         self.current_task_id = None;
@@ -467,7 +473,8 @@ impl App {
         // The marker is what a reload shows for this turn, so it carries a
         // refusal's remedy as the live error line does.
         let cause = mur_common::channel::failure_with_advice(cause);
-        self.persist_turn("agent", &format!("turn ended: {cause}"), Some(task_id), &[]);
+        let marker = format!("{}{cause}", mur_common::channel::TURN_ENDED_PREFIX);
+        self.persist_turn("agent", &marker, Some(task_id), &[]);
     }
 
     /// Drop the binding to a turn that no longer exists on the runtime (it

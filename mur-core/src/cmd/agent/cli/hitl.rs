@@ -281,6 +281,56 @@ pub(super) fn extend_hitl(
     app.needs_full_redraw = true;
 }
 
+/// Whether this session answers a gate itself, and by which lane.
+pub(super) struct AutoLane {
+    pub auto: bool,
+    /// The read lane applied: its card is tagged even when another lane did too.
+    pub read_auto: bool,
+}
+
+/// Decide [`AutoLane`] for `req`. The one place the ceiling is applied, for the
+/// turn in front and for a backgrounded one alike.
+pub(super) fn auto_lane(app: &App, req: &stream::HitlRequest) -> AutoLane {
+    // Session auto-approval: `/auto`/`--auto` covers every tool; the
+    // modal's [a] key covers a single tool name.
+    // Read lane: auto-approves read-only tools (`--no-auto-reads` off).
+    // `read_file` is read-only by construction (a dedicated read
+    // tool, sandbox-enforced); bash needs a provably read-only
+    // command. Reads never ask, mirroring Claude Code — the gate
+    // that used to hit every read_file bought zero safety: an
+    // approved `bash cat` could read the same files anyway, so the
+    // prompt was friction that trained blind approval.
+    // #008: the session lane is STANDING, unattended authority, so it
+    // is bounded by the same ceiling as a config grant —
+    // `tier_may_be_granted`, capped at Write, which gate A already
+    // consults (`mur-core/src/hitl/gate.rs:82`). Until now gate B had
+    // no tier at all, so `/auto` (and, since #1228, the default
+    // session) answered `rm -rf`, `curl`, `sudo` and `git push
+    // --force` with nobody in the loop. The ceiling gates all three
+    // auto lanes at once; none of them can reach past it.
+    let tier = req.tier();
+    let within_ceiling = mur_common::hitl::tier_may_be_granted(tier);
+    let read_auto = within_ceiling
+        && app.auto_reads
+        && bash_class::is_readonly_call(&req.tool_name, Some(&req.tool_input));
+    // A destination scope is its OWN proof and so is not bounded by
+    // the tier ceiling: `tier_may_be_granted` is a check on a tier
+    // guessed from a command head, while a scope is a parsed, one-hop,
+    // read-only-at-both-ends command. Refusing to honour a grant the
+    // operator was explicitly offered — which is what the ceiling did
+    // to every `ssh … tail`, silently — is not a safety property, it
+    // is the prompt storm that trains blind approval. A scope is only
+    // ever minted for reads (`dest::classify_bash`); writes and second
+    // hops return `None` and keep asking.
+    let scoped_auto = dest::grant_for(&req.tool_name, Some(&req.tool_input), tier)
+        .key()
+        .is_some_and(|k| app.session_tool_allow.contains(&k));
+    let auto = scoped_auto
+        || (within_ceiling
+            && (app.auto_approve || app.session_tool_allow.contains(&req.tool_name) || read_auto));
+    AutoLane { auto, read_auto }
+}
+
 /// The slot emptied (decision, timeout, or auto-approval): show the next
 /// queued gate, if any. Runs after every event or stream message, so a gate
 /// answered by keypress promotes its successor on the same tick.

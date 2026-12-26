@@ -497,7 +497,7 @@ fn dearest_rates(models: &BTreeMap<String, ModelEntry>) -> Option<ModelEntry> {
         input_cost_per_1k: input,
         output_cost_per_1k: output,
         cache_read_cost_per_1k: dearest(|m| m.cache_read_cost_per_1k.or_else(|| own_input(m))),
-        cache_write_cost_per_1k: dearest(|m| m.cache_write_cost_per_1k.or_else(|| own_input(m))),
+        cache_write_cost_per_1k: dearest(ModelEntry::effective_cache_write_cost),
         ..Default::default()
     })
 }
@@ -505,3 +505,7 @@ fn dearest_rates(models: &BTreeMap<String, ModelEntry>) -> Option<ModelEntry> {
 #[cfg(test)]
 #[path = "oneshot_budget_tests.rs"]
 pub(super) mod tests;
+
+#[cfg(test)]
+#[path = "oneshot_budget_cache_ttl_tests.rs"]
+mod cache_ttl_tests;

@@ -71,3 +71,62 @@ async fn any_other_failure_is_shown_and_written_as_before() {
     assert_eq!(error_line(&app), "error: rate limited");
     assert_eq!(agent_lines(&app), vec!["turn ended: rate limited"]);
 }
+
+/// Which agent lines of the pane's channel later turns leave out.
+fn declined_lines(app: &App, channel: &str) -> Vec<bool> {
+    mur_channel::ChannelService::open(&app.home)
+        .unwrap()
+        .load_events(channel)
+        .unwrap()
+        .iter()
+        .filter(|e| matches!(e.actor, mur_common::channel::ChannelActor::Agent { .. }))
+        .map(|e| mur_common::channel::is_declined_reply(&e.payload))
+        .collect()
+}
+
+/// #3157: a refusal after shown text completes the turn, so only the mark in
+/// its usage says so. Murmur carries it into the log in front and when it
+/// writes a backgrounded turn's reply; a reply that quotes the marker is not
+/// one.
+#[tokio::test]
+async fn a_reply_the_model_declined_to_finish_is_marked_in_the_log() {
+    let text = format!(
+        "half{}",
+        mur_common::channel::MODEL_REFUSED_TRUNCATION_MARKER
+    );
+    for background in [false, true] {
+        for declined in [true, false] {
+            let (tx, _rx) = mpsc::channel(16);
+            let mut app = App::test_fixture();
+            let task_id = app.begin_user_turn("do the thing").expect("persisted");
+            let channel = app.channel.as_ref().expect("channel").id.clone();
+            let mut usage = json!({"input_tokens": 1});
+            if declined {
+                usage[mur_common::channel::DECLINED_KEY] = true.into();
+            }
+            let done = StreamMsg::Done {
+                task_id: task_id.clone(),
+                task: Box::new(json!({
+                    "id": task_id,
+                    "state": "completed",
+                    "messages": [{"role": "agent", "parts": [{"kind": "text", "text": text}]}],
+                    "usage": usage,
+                })),
+            };
+            if background {
+                bg_turn::detach_turn(&mut app, &tx).unwrap();
+                let refused = StreamMsg::BgResult {
+                    task_id,
+                    result: Err("refused".into()),
+                };
+                handle_stream(&mut app, refused, &tx);
+            }
+            handle_stream(&mut app, done, &tx);
+            assert_eq!(
+                declined_lines(&app, &channel),
+                [declined],
+                "background={background}"
+            );
+        }
+    }
+}

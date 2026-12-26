@@ -190,6 +190,7 @@ impl Session {
             idem,
             background,
             reply_to_seq,
+            declined,
         } = x;
         let (actor, kind) = match role {
             "agent" => (
@@ -237,6 +238,9 @@ impl Session {
         }
         if let Some(seq) = reply_to_seq {
             payload[mur_common::channel::REPLY_TO_SEQ_PAYLOAD_KEY] = seq.into();
+        }
+        if declined {
+            payload[mur_common::channel::DECLINED_KEY] = true.into();
         }
         // C2: a typed turn is signed with the human key (router-sealed,
         // enrolling the owner on first write); the reply and the `!cmd`
@@ -378,6 +382,8 @@ pub struct AppendExtras<'a> {
     /// The event this agent reply answers. `None` when it is not known, or
     /// the line is not the turn's real end.
     pub reply_to_seq: Option<u64>,
+    /// The model declined the turn after part of this reply was shown.
+    pub declined: bool,
 }
 
 /// Serialize offered quick-reply options for the channel payload: a bare
@@ -481,12 +487,14 @@ const PREVIEW_CHARS: usize = 60;
 /// typed line into the run's thread (#2515). Runs are listed by
 /// [`list_runs`], under their own heading.
 pub fn list_recent(home: &Path, agent: &str, limit: usize) -> Result<Vec<SessionInfo>> {
-    list_where(
-        home,
-        agent,
-        limit,
-        mur_channel::purpose::is_conversation_with,
-    )
+    list_where(home, agent, limit, switchable(home))
+}
+
+/// The test for a channel this pane may attach to, for [`find`]. Conversations
+/// only: never a run, never an agent's own log (#3168).
+pub fn switchable(home: &Path) -> impl Fn(&mur_common::channel::Channel, &str) -> bool {
+    let logs = mur_channel::agent_log::AgentLogs::read(home);
+    move |ch, agent| mur_channel::purpose::is_conversation_with(ch, agent, &logs)
 }
 
 /// Newest fleet and workflow runs `agent` takes part in, newest-first: the
@@ -500,7 +508,7 @@ fn list_where(
     home: &Path,
     agent: &str,
     limit: usize,
-    keep: fn(&mur_common::channel::Channel, &str) -> bool,
+    keep: impl Fn(&mur_common::channel::Channel, &str) -> bool,
 ) -> Result<Vec<SessionInfo>> {
     scan(home, agent, limit, CHANNEL_SCAN_LIMIT, keep, |_, _| true)
 }
@@ -512,7 +520,7 @@ pub fn find(
     home: &Path,
     agent: &str,
     limit: usize,
-    keep: fn(&mur_common::channel::Channel, &str) -> bool,
+    keep: impl Fn(&mur_common::channel::Channel, &str) -> bool,
     matches: impl Fn(&str, u64) -> bool,
 ) -> Result<Vec<SessionInfo>> {
     scan(home, agent, limit, WHOLE_INDEX, keep, matches)
@@ -523,7 +531,7 @@ fn scan(
     agent: &str,
     limit: usize,
     depth: usize,
-    keep: fn(&mur_common::channel::Channel, &str) -> bool,
+    keep: impl Fn(&mur_common::channel::Channel, &str) -> bool,
     matches: impl Fn(&str, u64) -> bool,
 ) -> Result<Vec<SessionInfo>> {
     let svc = ChannelService::open(home)?;
@@ -731,6 +739,10 @@ mod tests {
 #[cfg(test)]
 #[path = "persist_owner_tests.rs"]
 mod owner_tests;
+
+#[cfg(test)]
+#[path = "persist_log_tests.rs"]
+mod log_tests;
 
 #[cfg(test)]
 #[path = "persist_purpose_tests.rs"]

@@ -354,6 +354,12 @@ impl ChannelService {
         self.store.load_manifest(channel_id).is_ok()
     }
 
+    /// The channels that are an agent's own log, read fresh on every call: an
+    /// agent creates its log on first use and may replace a damaged one.
+    pub fn agent_logs(&self) -> crate::agent_log::AgentLogs {
+        crate::agent_log::AgentLogs::read(&self.mur_home)
+    }
+
     pub fn list(&self, limit: usize) -> Result<Vec<ChannelRow>> {
         self.index.list(limit)
     }
@@ -368,10 +374,11 @@ impl ChannelService {
     /// `list_conversations`), because a caller that just created one must
     /// find it again before the first exchange is written.
     pub fn latest_for_agent(&self, agent: &str) -> Result<Option<String>> {
+        let logs = self.agent_logs();
         // list() is newest-first; load each manifest and match the participant.
         for row in self.index.list(SUMMARY_SCAN_LIMIT)? {
             if let Ok(ch) = self.store.load_manifest(&row.id)
-                && crate::purpose::is_conversation_with(&ch, agent)
+                && crate::purpose::is_conversation_with(&ch, agent, &logs)
             {
                 return Ok(Some(ch.id));
             }
@@ -392,7 +399,7 @@ impl ChannelService {
         let Ok(ch) = self.store.load_manifest(&id) else {
             return Ok(None);
         };
-        Ok(crate::purpose::is_conversation_with(&ch, agent).then_some(ch))
+        Ok(crate::purpose::is_conversation_with(&ch, agent, &self.agent_logs()).then_some(ch))
     }
 
     /// Add an agent as a participant (idempotent on agent id). Re-indexes.
@@ -492,8 +499,9 @@ impl ChannelService {
     ) -> Result<Vec<crate::summary::ConversationSummary>> {
         let mut out: Vec<crate::summary::ConversationSummary> = Vec::new();
         let mut seen_agents: Vec<String> = Vec::new();
+        let logs = self.agent_logs();
         for row in self.index.list(SUMMARY_SCAN_LIMIT)? {
-            if row.purpose != "conversation" || row.msg_count == 0 {
+            if row.purpose != "conversation" || row.msg_count == 0 || logs.get(&row.id).is_some() {
                 continue;
             }
             let agents: Vec<String> = serde_json::from_str(&row.agents).unwrap_or_default();
@@ -674,6 +682,8 @@ mod transition;
 mod by_ordinal_tests;
 #[cfg(test)]
 mod hitl_tests;
+#[cfg(test)]
+mod log_channel_tests;
 #[cfg(test)]
 mod resume_tests;
 #[cfg(test)]

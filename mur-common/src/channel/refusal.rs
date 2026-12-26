@@ -5,16 +5,34 @@
 /// errors as text, so this prefix is how a reader recognises a refusal.
 pub const MODEL_REFUSED_PREFIX: &str = "safety policy rejected";
 /// What to do about a refusal; it follows the error, which already says the
-/// model declined. Never "continue", and never "reword" on its own: the
-/// declined request stays in the history the next turn sends, and the same
-/// model declines that too.
-pub const MODEL_REFUSED_REMEDY: &str = "the declined request stays in this conversation, so this model is likely to decline whatever is sent here next; \
-     start a new conversation and reword the request there, or switch models";
+/// model declined. Never "continue": the declined request is not in what the
+/// next turn sends (#3157). A second refusal means something earlier in the
+/// conversation, or a tool result, is the cause, so it names the way out.
+pub const MODEL_REFUSED_REMEDY: &str = "the declined request is left out of what the model sees from here on, so reword it or move on; \
+     if the model declines again, start a new conversation or switch models";
+
+/// Ends a reply the model declined to finish after part of it was shown. For
+/// the reader only: a reply may quote it, so code goes by [`DECLINED_KEY`].
+pub const MODEL_REFUSED_TRUNCATION_MARKER: &str =
+    "\n\n[output truncated: the model declined to continue]";
+
+/// `true` under this key says the model declined the turn although it has a
+/// reply. The runtime sets it in `Task.usage`; whoever writes the reply to a
+/// channel copies it into the event payload. Additive: absent otherwise.
+pub const DECLINED_KEY: &str = "declined";
+
+/// Stands in for a declined request in the history sent to the model. The
+/// provider keeps declining while the request itself is there (#3157).
+pub const DECLINED_REQUEST_PLACEHOLDER: &str =
+    "[a request was here; the model declined it, so it is left out]";
+/// Stands in for the reply to a declined request, partial text included.
+pub const DECLINED_REPLY_PLACEHOLDER: &str = "[no answer was given]";
 
 /// What to do about a [`CATEGORY_REASONING_EXTRACTION`] refusal. The wording
 /// that trips it may be in a system prompt or a skill rather than in what the
 /// user typed, and the provider does not recommend another model for it.
 pub const REASONING_EXTRACTION_REMEDY: &str = "something sent with the request reads as asking for the model's own reasoning; \
+     the declined request is left out of what the model sees from here on, but \
      check the agent's system prompt, skills and tool descriptions for such wording, \
      then start a new conversation and reword the request there";
 
@@ -87,6 +105,28 @@ pub fn is_model_refusal(error: &str) -> bool {
     error.starts_with(MODEL_REFUSED_PREFIX)
 }
 
+/// Does this `Task.usage` or channel payload carry [`DECLINED_KEY`]?
+pub fn is_marked_declined(value: &serde_json::Value) -> bool {
+    value.get(DECLINED_KEY).and_then(|v| v.as_bool()) == Some(true)
+}
+
+/// Is this agent `Message` payload the end of a declined turn? Either it is
+/// marked so, or its whole text is a `turn ended:` marker carrying a refusal,
+/// which is all an older writer left.
+pub fn is_declined_reply(payload: &serde_json::Value) -> bool {
+    if is_marked_declined(payload) {
+        return true;
+    }
+    let text = payload.get("text").and_then(|t| t.as_str());
+    let Some(cause) = text.and_then(|t| t.strip_prefix(super::TURN_ENDED_PREFIX)) else {
+        return false;
+    };
+    let failed = cause
+        .strip_prefix(super::TURN_STOP_FAILED)
+        .and_then(|c| c.strip_prefix(super::TURN_REMEDY_SEP));
+    is_model_refusal(failed.unwrap_or(cause))
+}
+
 /// What to do about `error` if it is a refusal, by its category.
 pub fn refusal_remedy(error: &str) -> Option<&'static str> {
     if !is_model_refusal(error) {
@@ -122,15 +162,37 @@ mod tests {
         assert_eq!(failure_with_advice("timeout"), "timeout");
     }
 
-    /// The declined request is still in the history a reworded one is sent
-    /// with, so rewording is only advised for a new conversation.
+    /// The advice must match what is sent: rewording in place works now, and
+    /// a second refusal still needs a way out.
     #[test]
-    fn the_refusal_remedy_does_not_advise_rewording_in_place() {
-        let (first, rest) = MODEL_REFUSED_REMEDY
-            .split_once("; ")
-            .expect("a reason, then what to do");
-        assert!(first.contains("stays in this conversation"), "{first}");
-        assert!(rest.starts_with("start a new conversation"), "{rest}");
+    fn the_refusal_remedy_covers_a_second_refusal() {
+        let (first, again) = MODEL_REFUSED_REMEDY.split_once("; ").expect("two steps");
+        assert!(first.contains("left out"), "{first}");
+        assert!(again.contains("declines again"), "{again}");
+        assert!(again.contains("start a new conversation"), "{again}");
+    }
+
+    #[test]
+    fn a_declined_reply_is_told_from_other_replies() {
+        let refusal = error(Some("cyber"), None);
+        for declined in [
+            super::super::failed_turn_marker(&refusal),
+            format!("turn ended: {}", failure_with_advice(&refusal)),
+        ] {
+            let payload = serde_json::json!({ "text": declined });
+            assert!(is_declined_reply(&payload), "{payload}");
+        }
+        let marked = serde_json::json!({ "text": "half", DECLINED_KEY: true });
+        assert!(is_declined_reply(&marked));
+        for other in [
+            super::super::failed_turn_marker("timeout"),
+            super::super::cancelled_turn_marker(),
+            refusal,
+            format!("it ends like this:{MODEL_REFUSED_TRUNCATION_MARKER}"),
+        ] {
+            let payload = serde_json::json!({ "text": other });
+            assert!(!is_declined_reply(&payload), "{payload}");
+        }
     }
 
     fn error(category: Option<&str>, explanation: Option<&str>) -> String {

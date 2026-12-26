@@ -470,6 +470,11 @@ fn persist_exchange(
             agent_payload["task_id"] = serde_json::Value::String(t.to_string());
         }
         if let Some(u) = agent_usage {
+            // At the payload's top level too: that is where every reader of
+            // the log looks for a declined turn.
+            if mur_common::channel::is_marked_declined(&u) {
+                agent_payload[mur_common::channel::DECLINED_KEY] = true.into();
+            }
             agent_payload["usage"] = u;
         }
         svc.append(
@@ -622,6 +627,24 @@ mod channel_tests {
         persist_exchange(tmp.path(), "qa", None, "q2", None, "a2", None, None);
         assert_eq!(svc.list(10).unwrap().len(), 1);
         assert_eq!(svc.load_events(&id).unwrap().len(), 4);
+    }
+
+    #[test]
+    fn a_declined_exchange_is_marked_in_the_channel() {
+        let tmp = TempDir::new().unwrap();
+        let declined = Some(serde_json::json!({ mur_common::channel::DECLINED_KEY: true }));
+        let plain = Some(serde_json::json!({ "model_ref": "haiku" }));
+        persist_exchange(tmp.path(), "qa", None, "q", None, "half", None, declined);
+        persist_exchange(tmp.path(), "qa", None, "q2", None, "a2", None, plain);
+        let svc = ChannelService::open(tmp.path()).unwrap();
+        let id = svc.latest_for_agent("qa").unwrap().expect("channel");
+        let marked: Vec<bool> = svc
+            .load_events(&id)
+            .unwrap()
+            .iter()
+            .map(|e| mur_common::channel::is_declined_reply(&e.payload))
+            .collect();
+        assert_eq!(marked, [false, true, false, false]);
     }
 
     #[test]

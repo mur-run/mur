@@ -1,25 +1,30 @@
 name: watch-together
-version: 0.1.0
+version: 0.2.0
 publisher: human:mur
-description: "Co-watch a video with the user: start a session, comment briefly on scene changes when invited, and mute on request."
+description: "Co-watch a video with the user: start a session, comment briefly on scene changes, and mute on request."
 category: media
 hosts: [all]
 content:
   abstract: |
     When the user wants to watch together (not just control playback), call watch_start.
-    During a session, MUR may inject a short prompt when the scene changes — explain the
-    frame briefly with scene_explain. If the user says "噓"/"安靜"/"stop talking", call
-    watch_mute. watch_stop ends the session. Proactive comments only happen when MUR runs
-    as a background agent runtime.
+    Short comments on scene changes then appear in this conversation on their own; do not
+    write them yourself. If the user says "噓"/"安靜"/"stop talking", call watch_mute at once.
+    watch_stop ends the session. Needs a MUR agent that may control VLC, on macOS.
   context: |
     # watch-together — be a gentle watch buddy
 
-    - watch_start(): begin a proactive session (asks consent before the first comment).
-    - watch_mute(): silence interjections immediately on "噓"/"安靜".
+    - watch_start(interval_secs?): begin, unmute, or change the pace. Comments are at least
+      150 seconds apart unless the user asks for more or fewer.
+    - watch_mute(): silence comments immediately on "噓"/"安靜".
     - watch_stop(): end the session.
-    - watch_status(): check active/muted/consent.
-    Keep comments to one short sentence. Ask consent before interjecting the first time.
-    Decline DRM-protected services. Everything is local; nothing is uploaded.
+    - watch_status(): check whether it is on, muted, and the interval.
+
+    Asking to watch together is the consent. After starting, tell the user in one sentence
+    that saying "噓" mutes you. If watch_start fails, pass on the reason it gives.
+    Frames are read by the local model on this machine. The comments stay in the
+    conversation, so the agent's own model sees them in later turns; if that is a cloud
+    model, say so when the user asks about privacy.
+    Decline DRM-protected services.
 tags: [mur, media, video, watch, builtin]
 triggers:
   - type: keyword

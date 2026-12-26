@@ -53,7 +53,7 @@ fn a_number_resolves_however_many_newer_channels_there_are() {
         tmp.path(),
         "qa",
         1,
-        mur_channel::purpose::is_conversation_with,
+        persist::switchable(tmp.path()),
         |id, n| super::channel_listing::may_name(&target, id, n),
     )
     .unwrap();

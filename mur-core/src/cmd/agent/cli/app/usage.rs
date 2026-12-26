@@ -88,6 +88,18 @@ impl App {
         task_id: Option<&str>,
         suggested: &[super::super::suggest::Suggestion],
     ) -> Option<u64> {
+        self.persist_reply(role, text, task_id, suggested, false)
+    }
+
+    /// [`Self::persist_turn`], saying whether the model declined the turn.
+    pub(super) fn persist_reply(
+        &mut self,
+        role: &str,
+        text: &str,
+        task_id: Option<&str>,
+        suggested: &[super::super::suggest::Suggestion],
+        declined: bool,
+    ) -> Option<u64> {
         #[cfg(test)]
         if self.persist_off {
             return Some(0);
@@ -101,6 +113,7 @@ impl App {
             task_id,
             suggested,
             reply_to_seq,
+            declined,
             ..Default::default()
         };
         match self.session.append_keyed(role, text, extras) {

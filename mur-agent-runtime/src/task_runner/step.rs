@@ -208,7 +208,11 @@ impl TaskRunner {
         ledger.stop = crate::turn_ledger::StopKind::LlmFailedAfterOutput {
             error: error.to_string(),
         };
-        let marker = crate::llm::LLM_FAILED_TRUNCATION_MARKER;
+        let marker = if ledger.stop.is_refusal() {
+            mur_common::channel::MODEL_REFUSED_TRUNCATION_MARKER
+        } else {
+            crate::llm::LLM_FAILED_TRUNCATION_MARKER
+        };
         if let Some(s) = sink {
             let remedy = ledger.stop.remedy(&ledger.agent).unwrap_or_default();
             let _ = s

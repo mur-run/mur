@@ -58,7 +58,7 @@ fn persist_into_explicit_channel_targets_it() {
         .create_for_agent("mur", mur_channel::service::ChannelOwner::Legacy)
         .unwrap(); // newer = latest_for_agent
     // An explicit channel_id lands the turn in `a`, NOT the newer `_b`.
-    persist_mobile_exchange_into(tmp.path(), "mur", Some(&a.id), "q", "ans");
+    persist_mobile_exchange_into(tmp.path(), "mur", Some(&a.id), "q", "ans", false);
     assert_eq!(
         svc.load_events(&a.id).unwrap().len(),
         2,
@@ -71,7 +71,7 @@ fn persist_into_explicit_channel_targets_it() {
     );
     // `None` reuses an existing channel (the latest by updated_at — now `a`
     // after the append above), not a 3rd. Don't assert WHICH (timing-fragile).
-    persist_mobile_exchange_into(tmp.path(), "mur", None, "q2", "ans2");
+    persist_mobile_exchange_into(tmp.path(), "mur", None, "q2", "ans2", false);
     assert_eq!(
         svc.list(10).unwrap().len(),
         2,
@@ -539,4 +539,25 @@ fn agent_display_name_reads_profile_and_falls_back_to_id() {
     )
     .unwrap();
     assert_eq!(agent_display_name(tmp.path(), "mur"), "mur");
+}
+
+#[test]
+fn a_declined_mobile_reply_is_marked_in_the_channel() {
+    let tmp = tempfile::tempdir().unwrap();
+    for usage in [
+        serde_json::json!({ mur_common::channel::DECLINED_KEY: true }),
+        serde_json::json!({}),
+    ] {
+        let declined = task_declined(&serde_json::json!({ "usage": usage }));
+        persist_mobile_exchange_into(tmp.path(), "mur", None, "q", "half", declined);
+    }
+    let svc = ChannelService::open(tmp.path()).unwrap();
+    let id = svc.latest_for_agent("mur").unwrap().expect("channel");
+    let marked: Vec<bool> = svc
+        .load_events(&id)
+        .unwrap()
+        .iter()
+        .map(|e| mur_common::channel::is_declined_reply(&e.payload))
+        .collect();
+    assert_eq!(marked, [false, true, false, false]);
 }

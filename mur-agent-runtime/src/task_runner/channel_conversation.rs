@@ -152,6 +152,7 @@ impl ChannelConversationStore {
         let (mut entries, mut waiting): (Vec<Entry>, Vec<Entry>) =
             h.entries.into_iter().partition(|e| e.seq.is_some());
         let known: HashSet<u64> = entries.iter().filter_map(|e| e.seq).collect();
+        leave_out_declined(&mut entries, &a.projected);
 
         for p in a
             .projected
@@ -428,6 +429,26 @@ fn apply_retracts(channel_id: &str, entries: &mut Vec<Entry>, retracted: &[u64])
         entries.splice(i + 1..i + 1, tail);
     }
     refused
+}
+
+/// #3157: a declined turn folded with its words, before the log said it was
+/// declined or by an older runtime, takes the projection's placeholders.
+fn leave_out_declined(
+    entries: &mut [Entry],
+    projected: &[mur_channel::conversation::ProjectedMessage],
+) {
+    use mur_common::channel::{DECLINED_REPLY_PLACEHOLDER, DECLINED_REQUEST_PLACEHOLDER};
+    for p in projected
+        .iter()
+        .filter(|p| p.text == DECLINED_REQUEST_PLACEHOLDER || p.text == DECLINED_REPLY_PLACEHOLDER)
+    {
+        for e in entries.iter_mut().filter(|e| e.seq == Some(p.seq)) {
+            if let RichMessage::Text { content, .. } = &mut e.message {
+                content.clone_from(&p.text);
+                e.pre_settlement = None;
+            }
+        }
+    }
 }
 
 fn is_user_text(m: &RichMessage) -> bool {
