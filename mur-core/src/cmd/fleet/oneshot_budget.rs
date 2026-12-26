@@ -48,7 +48,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use mur_common::fleet::Fleet;
-use mur_common::model::ModelEntry;
+use mur_common::model::{CacheTtl, ModelEntry};
 
 use crate::executor::dag::{
     HaltReason, HaltSignal, ModelShare, StepEvent, StepEventKind, TokenUsage,
@@ -489,6 +489,20 @@ fn dearest_rates(models: &BTreeMap<String, ModelEntry>) -> Option<ModelEntry> {
         (None, None) => return None,
         (i, o) => (i.or(o), o.or(i)),
     };
+    // An unpriced 1h entry has no write rate of its own to maximise, yet its
+    // writes bill at a multiple of whatever input rate it is guessed at.
+    let bills_1h_unpriced = models.values().any(|m| {
+        m.cache_ttl == Some(CacheTtl::OneHour)
+            && own_pair(m).is_none()
+            && super::billing::agent_bills(Some(m.billing_or_inferred()))
+    });
+    let guessed_1h_write = bills_1h_unpriced
+        .then(|| ModelEntry {
+            input_cost_per_1k: input,
+            cache_ttl: Some(CacheTtl::OneHour),
+            ..Default::default()
+        })
+        .and_then(|m| m.effective_cache_write_cost());
     // A model with no cache rate bills cached tokens at its own input rate,
     // so that effective rate feeds the cache ceiling too — otherwise one
     // discounted-cache entry drags the fallback for every unpriced model
@@ -497,7 +511,10 @@ fn dearest_rates(models: &BTreeMap<String, ModelEntry>) -> Option<ModelEntry> {
         input_cost_per_1k: input,
         output_cost_per_1k: output,
         cache_read_cost_per_1k: dearest(|m| m.cache_read_cost_per_1k.or_else(|| own_input(m))),
-        cache_write_cost_per_1k: dearest(ModelEntry::effective_cache_write_cost),
+        cache_write_cost_per_1k: dearest(ModelEntry::effective_cache_write_cost)
+            .into_iter()
+            .chain(guessed_1h_write)
+            .reduce(f64::max),
         ..Default::default()
     })
 }
