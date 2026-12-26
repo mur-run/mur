@@ -210,6 +210,7 @@ pub(super) fn auto_answer(app: &App, req: &HitlRequest, tx: &mpsc::Sender<Stream
         hitl_id: req.hitl_id.clone(),
         tool_name: req.tool_name.clone(),
         label: String::new(),
+        detail: None,
         channel_id: None,
     };
     let (home, agent, tx) = (app.home.clone(), app.agent.clone(), tx.clone());
