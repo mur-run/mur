@@ -38,7 +38,7 @@ impl std::ops::DerefMut for ChildGuard {
 
 /// Size of the base catalog (`src/tools/catalog.rs`). `ast_grep_search` is
 /// registered on top of it only when the pinned binary is installed.
-const BASE_TOOL_COUNT: usize = 20;
+const BASE_TOOL_COUNT: usize = 16;
 
 /// Spawn the server against `mur_home`, run initialize, return `tools/list`.
 fn list_tools(mur_home: &std::path::Path) -> Vec<serde_json::Value> {
@@ -150,10 +150,6 @@ fn test_initialize_and_list_tools() {
     assert!(names.contains(&"vlc_status"));
     assert!(names.contains(&"scene_explain"));
     assert!(names.contains(&"video_analyze"));
-    assert!(names.contains(&"watch_start"));
-    assert!(names.contains(&"watch_stop"));
-    assert!(names.contains(&"watch_mute"));
-    assert!(names.contains(&"watch_status"));
     assert!(names.contains(&"mur_compress"));
     assert!(names.contains(&"mur_retrieve"));
     assert!(names.contains(&"mur_compress_stats"));

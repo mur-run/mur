@@ -104,9 +104,8 @@ impl SandboxPolicy {
     }
 
     /// Grant write access to additional paths the runtime owns but that live
-    /// outside `agent_home` — e.g. the shared `~/.mur/runtime` media state
-    /// (`watch.json`, VLC snapshot dir) that the co-watching scheduler must
-    /// persist to and clean up. Idempotent.
+    /// outside `agent_home` — see `supervisor::seal::extra_write_paths`.
+    /// Idempotent.
     pub fn allow_extra_write_paths(&mut self, paths: &[PathBuf]) {
         for p in paths {
             if !self.fs_write.contains(p) {

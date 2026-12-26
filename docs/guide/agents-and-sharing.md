@@ -72,7 +72,10 @@ cut is named rather than silently dropped.
 - **Watch together** — agents open videos in VLC, explain the current scene,
   analyze whole videos with timestamps, and (opt-in) comment on scene changes —
   on a local multimodal model. An agent needs `mur agent perm allow-vlc <agent>`
-  before it can control VLC (macOS only for now).
+  before it can control VLC (macOS only for now). Comments appear in the
+  conversation where you asked, at least 150 seconds apart by default, and need
+  MUR Hub's local model running. Say 「噓」 to mute. The session ends when the
+  agent restarts or after an hour with nothing playing.
 - **Bridges** — Slack, Telegram, Jira (`@mur implement PROJ-123`), and webhooks.
 
 ## 🎁 Be given away

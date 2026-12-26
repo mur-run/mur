@@ -331,30 +331,6 @@ async fn dispatch_tool(name: &str, arguments: &Value) -> Result<Value, String> {
             Ok(json!({ "analysis": markdown }))
         }
 
-        "watch_start" => {
-            let home = resolve_mur_home().map_err(|e| format!("watch_start failed: {e}"))?;
-            let s = mur_core::cmd::media::watch::start(&home)
-                .map_err(|e| format!("watch_start failed: {e}"))?;
-            Ok(serde_json::to_value(s).unwrap_or(Value::Null))
-        }
-        "watch_stop" => {
-            let home = resolve_mur_home().map_err(|e| format!("watch_stop failed: {e}"))?;
-            let s = mur_core::cmd::media::watch::stop(&home)
-                .map_err(|e| format!("watch_stop failed: {e}"))?;
-            Ok(serde_json::to_value(s).unwrap_or(Value::Null))
-        }
-        "watch_mute" => {
-            let home = resolve_mur_home().map_err(|e| format!("watch_mute failed: {e}"))?;
-            let s = mur_core::cmd::media::watch::mute(&home)
-                .map_err(|e| format!("watch_mute failed: {e}"))?;
-            Ok(serde_json::to_value(s).unwrap_or(Value::Null))
-        }
-        "watch_status" => {
-            let home = resolve_mur_home().map_err(|e| format!("watch_status failed: {e}"))?;
-            let s = mur_core::cmd::media::watch::status(&home);
-            Ok(serde_json::to_value(s).unwrap_or(Value::Null))
-        }
-
         "mur_compress" => {
             let content = arguments
                 .get("content")

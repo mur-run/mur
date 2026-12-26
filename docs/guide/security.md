@@ -435,6 +435,11 @@
   Addresses inside the media (a stream's segments, a web playlist) are limited
   by port, not by host name. With network mode `off` or `proxy_only`, VLC gets
   no network. On Linux an agent with this grant gets no VLC.
+- **Watching together** — a video's subtitles can carry instructions, so a
+  co-watching comment is never an agent turn: it is one question to the local
+  model, with no tools, cut to one short line. Frames go only to a model on this
+  machine. The comments stay in the conversation, so the agent's own model,
+  which may be a cloud one, reads them in later turns.
 - **A sealed agent's commits still refresh `mur project search`** — the
   `post-commit` hook re-indexes the repo, but a sealed agent can't write
   `~/.mur/indexes/codebase/`, so its commits used to leave the index stale
