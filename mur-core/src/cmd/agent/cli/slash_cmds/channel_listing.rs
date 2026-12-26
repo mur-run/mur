@@ -27,7 +27,7 @@ pub(super) fn switchable(
         &app.home,
         &app.agent,
         CHANNEL_LOOKUP_LIMIT,
-        mur_channel::purpose::is_conversation_with,
+        persist::switchable(&app.home),
         |id, n| may_name(target, id, n),
     )
 }
@@ -100,9 +100,9 @@ fn typed(target: &ChannelRef) -> String {
     }
 }
 
-/// The refusal for `/channels <target>` when `target` names a run: say what
-/// it is and give the command that works. `None` when it names no run, so the
-/// caller's ordinary "no channel" message stands.
+/// The refusal for `/channels <target>` when `target` names a run or an
+/// agent's log: say what it is and give the command that works. `None` when it
+/// names neither, so the caller's ordinary "no channel" message stands.
 ///
 /// Without this a number read off the run section answers "no channel N —
 /// /channels to list", and the listing it points at shows channel N.
@@ -111,17 +111,25 @@ pub(in crate::cmd::agent::cli) fn follow_only_msg(
     agent: &str,
     target: &ChannelRef,
 ) -> Option<String> {
-    let runs = persist::find(
+    let logs = mur_channel::agent_log::AgentLogs::read(home);
+    let found = persist::find(
         home,
         agent,
         CHANNEL_LOOKUP_LIMIT,
-        mur_channel::purpose::is_run_with,
+        |ch, agent| {
+            mur_channel::purpose::is_run_with(ch, agent)
+                || (logs.get(&ch.id).is_some() && mur_channel::purpose::has_agent(ch, agent))
+        },
         |id, n| may_name(target, id, n),
     )
     .ok()?;
-    resolve(&runs, target).ok()?;
+    let hit = resolve(&found, target).ok()?;
+    let what = match logs.get(&hit.id) {
+        Some(log) => format!("an agent's {}", log.label()),
+        None => "a fleet or workflow run".to_string(),
+    };
     let t = typed(target);
     Some(format!(
-        "{t} is a fleet or workflow run — follow it, a pane cannot switch to one: /channels {t} --follow"
+        "{t} is {what} — follow it, a pane cannot switch to one: /channels {t} --follow"
     ))
 }
