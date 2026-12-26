@@ -272,10 +272,9 @@ pub(crate) fn pricing_book_from(
 
 /// How many recent conversations `/sessions` and the `/channels` listing show.
 const RECENT_LIMIT: usize = 10;
-/// How deep a `/channels <n|prefix>` lookup searches. Wider than the listing on
-/// purpose: an ordinal is promised to stay typeable for the life of the
-/// channel, so it must keep resolving after newer conversations have pushed it
-/// off the ten-row listing. Bounded rather than unlimited because each row
+/// How many channels matching a `/channels <n|prefix>` target are read. The
+/// whole index is searched, because an ordinal is promised to stay typeable
+/// for the life of the channel; only the matches are bounded, because each one
 /// costs a manifest read plus an event load.
 const CHANNEL_LOOKUP_LIMIT: usize = 200;
 /// Mouse wheel scrolls one line per event (trackpads fire 10-20 events/sec, so
