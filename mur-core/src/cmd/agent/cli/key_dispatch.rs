@@ -30,17 +30,9 @@ async fn dispatch_event(app: &mut App, ev: Event, tx: &mpsc::Sender<StreamMsg>) 
             // composer once it closes.
             if app.overlay_open {
                 match overlay_key_action(key.code, key.modifiers) {
-                    OverlayKeyAction::Close => {
-                        app.overlay_open = false;
-                        app.overlay_text = None;
-                        app.overlay_title = None;
-                        leave_fullscreen(app);
-                    }
+                    OverlayKeyAction::Close => close_overlay(app),
                     OverlayKeyAction::CloseAndQuit => {
-                        app.overlay_open = false;
-                        app.overlay_text = None;
-                        app.overlay_title = None;
-                        leave_fullscreen(app);
+                        close_overlay(app);
                         request_quit(app, tx);
                     }
                     OverlayKeyAction::Scroll(step) => {
@@ -400,7 +392,7 @@ async fn dispatch_event(app: &mut App, ev: Event, tx: &mpsc::Sender<StreamMsg>) 
         },
         Event::FocusGained => {
             app.focused = true;
-            app.session.read_shown();
+            app.read_if_in_view();
         }
         Event::FocusLost => app.focused = false,
         _ => {}

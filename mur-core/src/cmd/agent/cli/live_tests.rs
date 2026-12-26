@@ -3,7 +3,7 @@
 
 use std::time::Instant;
 
-use crossterm::event::Event;
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use ratatui::backend::TestBackend;
 use ratatui::{Terminal, TerminalOptions, Viewport};
 
@@ -32,6 +32,10 @@ fn other_writer(app: &App, channel: &str, role: &str, text: &str) -> u64 {
         .unwrap()
         .append(role, text, None, &[])
         .unwrap()
+}
+
+fn key(code: KeyCode) -> Event {
+    Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
 }
 
 fn count(app: &App, role: Role, text: &str) -> usize {
@@ -334,4 +338,88 @@ fn opening_another_conversation_keeps_the_follow() {
     app.start_follow(&followed, "#x", Instant::now()).unwrap();
     app.switch_channel(&other).unwrap();
     assert!(app.follow.is_some());
+}
+
+/// Ctrl+O paints a snapshot over the conversation: what arrives behind it is
+/// neither on screen nor read until the view closes.
+#[tokio::test]
+async fn a_message_behind_the_full_screen_view_waits_and_stays_unread() {
+    let (mut app, channel) = after_one_turn();
+    let (tx, _rx) = tokio::sync::mpsc::channel(4);
+    app.poll_live(Instant::now());
+    super::super::open_overlay(&mut app, "snapshot".into(), None);
+    other_writer(&app, &channel, "agent", "it is ten");
+    app.poll_live(Instant::now());
+    assert_eq!(count(&app, Role::Agent, "it is ten"), 0);
+    assert_eq!(unread(&app, &channel), 1);
+    assert!(app.next_live_poll().is_none(), "no idle wake while held");
+
+    handle_event(&mut app, key(KeyCode::Esc), &tx).await;
+    app.poll_live(Instant::now());
+    assert_eq!(count(&app, Role::Agent, "it is ten"), 1);
+    assert_eq!(unread(&app, &channel), 0);
+}
+
+/// A background turn that ends reloads the conversation even under the
+/// full-screen view. Focus moving away and back does not uncover it.
+#[tokio::test]
+async fn a_reload_behind_the_full_screen_view_is_read_when_it_closes() {
+    let (mut app, channel) = after_one_turn();
+    let (tx, _rx) = tokio::sync::mpsc::channel(4);
+    app.poll_live(Instant::now());
+    super::super::open_overlay(&mut app, "snapshot".into(), None);
+    other_writer(&app, &channel, "agent", "it is ten");
+    app.switch_channel(&channel).unwrap();
+    assert_eq!(unread(&app, &channel), 1);
+    handle_event(&mut app, Event::FocusLost, &tx).await;
+    handle_event(&mut app, Event::FocusGained, &tx).await;
+    assert_eq!(unread(&app, &channel), 1, "still covered");
+    handle_event(&mut app, key(KeyCode::Esc), &tx).await;
+    assert_eq!(unread(&app, &channel), 0);
+}
+
+#[tokio::test]
+async fn a_reload_while_unfocused_is_read_once_focus_returns() {
+    let (mut app, channel) = after_one_turn();
+    let (tx, _rx) = tokio::sync::mpsc::channel(4);
+    app.poll_live(Instant::now());
+    handle_event(&mut app, Event::FocusLost, &tx).await;
+    other_writer(&app, &channel, "agent", "it is ten");
+    app.poll_live(Instant::now());
+    app.switch_channel(&channel).unwrap();
+    assert_eq!(count(&app, Role::Agent, "it is ten"), 1);
+    assert_eq!(unread(&app, &channel), 1, "nobody was looking");
+    handle_event(&mut app, Event::FocusGained, &tx).await;
+    assert_eq!(unread(&app, &channel), 0);
+}
+
+#[test]
+fn a_reload_in_front_of_the_user_is_read() {
+    let (mut app, channel) = after_one_turn();
+    app.poll_live(Instant::now());
+    other_writer(&app, &channel, "agent", "it is ten");
+    app.switch_channel(&channel).unwrap();
+    assert_eq!(unread(&app, &channel), 0);
+}
+
+/// The retract line is in the log and history readers honour it, so the user
+/// must not be told that the agent may still see the message.
+#[test]
+fn a_cancel_written_but_not_sealed_is_not_called_a_failure() {
+    let (mut app, channel) = after_one_turn();
+    app.begin_user_turn("never mind").expect("persisted");
+    jam_head(&app, &channel);
+    app.finish_partial();
+    assert!(app.withdraw_cancelled_turn());
+    app.retract_cancelled_turn();
+    let said = |needle: &str| {
+        app.messages
+            .iter()
+            .filter(|m| m.role == Role::System && m.text.contains(needle))
+            .count()
+    };
+    assert_eq!(said("may still see"), 0);
+    assert_eq!(said("could not be sealed"), 1);
+    let history = super::super::persist::load(&app.home, &channel, &app.agent).unwrap();
+    assert!(history.iter().all(|t| t.text != "never mind"));
 }

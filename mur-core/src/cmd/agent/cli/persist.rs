@@ -78,7 +78,7 @@ pub struct Session {
     home: PathBuf,
     /// What others write into this channel while it is on screen.
     live: LiveTail,
-    /// Shown while the pane was not focused, so not read yet.
+    /// Shown while the pane was not in view, so not read yet.
     shown_unread: Option<u64>,
     /// Why a written event could not be sealed, until the pane says so.
     unsealed: Option<String>,
@@ -267,22 +267,31 @@ impl Session {
                 &self.svc, &self.home, &id, author, kind, payload, idem,
             ),
         };
-        let seq = match written {
-            Ok(ev) => ev.seq,
-            // The line is in the log and only the signed head lags, so this
-            // is a write, not a failure (`AnchorLagError`). `kind` tells it
-            // from the owner record a first typed line enrolls before itself:
-            // when that one lags, the message was never written.
+        let seq = self.landed(written, kind)?;
+        self.live.wrote(seq);
+        Ok(seq)
+    }
+
+    /// The seq a write of `kind` got. When the line is in the log and only the
+    /// signed head lags, that is a write, not a failure (`AnchorLagError`);
+    /// why is kept for [`Self::take_unsealed`]. `kind` tells it from the owner
+    /// record a first typed line enrolls before itself: when that one lags,
+    /// the event itself was never written.
+    fn landed(
+        &mut self,
+        written: Result<mur_common::channel::ChannelEvent>,
+        kind: EventKind,
+    ) -> Result<u64> {
+        match written {
+            Ok(ev) => Ok(ev.seq),
             Err(e) => match e.downcast_ref::<mur_channel::anchor::AnchorLagError>() {
                 Some(lag) if lag.event.kind == kind => {
                     self.unsealed = Some(format!("{:#}", lag.source));
-                    lag.event.seq
+                    Ok(lag.event.seq)
                 }
-                _ => return Err(e),
+                _ => Err(e),
             },
-        };
-        self.live.wrote(seq);
-        Ok(seq)
+        }
     }
 
     /// Why the last write could not be sealed. `Some` once per session.
@@ -317,12 +326,12 @@ impl Session {
         batch
     }
 
-    /// The pane now shows this channel up to `seq`. Only a focused pane has
+    /// The pane now shows this channel up to `seq`. Only a pane in view has
     /// been read (`ChannelService::mark_read`); otherwise it counts as read
-    /// when focus returns ([`Self::read_shown`]).
-    pub fn shown(&mut self, seq: u64, focused: bool) {
+    /// when it comes back into view ([`Self::read_shown`]).
+    pub fn shown(&mut self, seq: u64, in_view: bool) {
         self.shown_unread = Some(seq);
-        if focused {
+        if in_view {
             self.read_shown();
         }
     }
@@ -338,22 +347,22 @@ impl Session {
     /// Withdraw the user event at `target_seq` from the history the model
     /// reads (retract spec §4.4): one signed `Retract`, keyed so a retried
     /// append is a no-op. The original line stays on disk.
-    pub fn retract(&self, channel_id: &str, target_seq: u64) -> Result<u64> {
+    pub fn retract(&mut self, channel_id: &str, target_seq: u64) -> Result<u64> {
         let payload = mur_common::channel::RetractPayload {
             target_seq,
             reason: mur_common::channel::RetractReason::Cancelled,
         };
         // Signed by the same human key as the turn it withdraws: a retract
         // is honoured only when its actor equals the target's.
-        let ev = crate::human_writer::append_as_human(
+        let written = crate::human_writer::append_as_human(
             &self.svc,
             &self.home,
             channel_id,
             EventKind::Retract,
             serde_json::to_value(payload)?,
             Some(mur_common::channel::retract_idempotency_key(target_seq)),
-        )?;
-        Ok(ev.seq)
+        );
+        self.landed(written, EventKind::Retract)
     }
 }
 

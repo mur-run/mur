@@ -545,6 +545,15 @@ fn open_overlay(app: &mut App, text: String, title: Option<String>) {
     app.needs_full_redraw = true;
 }
 
+/// Close what [`open_overlay`] opened; the conversation is in view again.
+fn close_overlay(app: &mut App) {
+    app.overlay_open = false;
+    app.overlay_text = None;
+    app.overlay_title = None;
+    leave_fullscreen(app);
+    app.read_if_in_view();
+}
+
 /// Write `cli.skin = name` to `~/.mur/config.yaml` atomically.
 fn persist_skin(home: &std::path::Path, name: &str) -> anyhow::Result<()> {
     use mur_common::config::Config;

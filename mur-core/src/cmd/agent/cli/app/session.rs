@@ -58,10 +58,10 @@ impl App {
 
     /// Switch live conversation to a channel by id: reopen its session, clear
     /// the transcript, rehydrate its turns, and refresh the status bar.
-    /// `Ok` carries the seq the pane now shows up to ([`Self::apply_channel`]).
-    pub fn switch_channel(&mut self, channel_id: &str) -> anyhow::Result<Option<u64>> {
+    pub fn switch_channel(&mut self, channel_id: &str) -> anyhow::Result<()> {
         let prepared = self.prepare_channel(channel_id)?;
-        Ok(self.apply_channel(prepared))
+        self.apply_channel(prepared);
+        Ok(())
     }
 
     /// The fallible half of [`Self::switch_channel`]: open the target's
@@ -83,10 +83,9 @@ impl App {
     }
 
     /// The infallible half of [`Self::switch_channel`]: put a prepared
-    /// channel in front. Returns the seq of the last event now on screen —
-    /// the most a caller may mark read (#2712: an event appended after the
-    /// load was never shown).
-    pub fn apply_channel(&mut self, prepared: PreparedChannel) -> Option<u64> {
+    /// channel in front, read up to what it loaded and no further (#2712: an
+    /// event appended after the load was never shown).
+    pub fn apply_channel(&mut self, prepared: PreparedChannel) {
         let PreparedChannel {
             session,
             turns,
@@ -123,7 +122,9 @@ impl App {
         self.reviewer.reset_conversation();
         self.load_history(turns);
         self.refresh_channel();
-        read_upto
+        if let Some(seq) = read_upto {
+            self.session.shown(seq, self.in_view());
+        }
     }
 
     /// Begin live-tailing `channel_id` (`/channels N --follow`). Refuses this
@@ -161,11 +162,26 @@ impl App {
         }
     }
 
-    /// What others write waits while a turn owns the transcript, and while the
-    /// reader is scrolled up: `scroll_back` counts from the bottom, so a line
-    /// added there would move the ones being read.
+    /// What others write waits while a turn owns the transcript, while the
+    /// full-screen view covers it, and while the reader is scrolled up:
+    /// `scroll_back` counts from the bottom, so a line added there would move
+    /// the ones being read.
     fn live_held(&self) -> bool {
-        self.streaming || self.scroll_back > 0
+        self.streaming || self.overlay_open || self.scroll_back > 0
+    }
+
+    /// Whether the user can see the conversation: the terminal has focus and
+    /// the full-screen view (a snapshot) is not over it.
+    fn in_view(&self) -> bool {
+        self.focused && !self.overlay_open
+    }
+
+    /// The conversation may have come back into view: what was put on screen
+    /// meanwhile is read now.
+    pub fn read_if_in_view(&mut self) {
+        if self.in_view() {
+            self.session.read_shown();
+        }
     }
 
     /// When to look at this pane's own channel next, or `None` while there is
@@ -205,7 +221,7 @@ impl App {
             });
         }
         if let Some(seq) = batch.upto {
-            self.session.shown(seq, self.focused);
+            self.session.shown(seq, self.in_view());
         }
     }
 
