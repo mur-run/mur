@@ -1237,7 +1237,8 @@ mod turns {
         let two = fx.spec("two", fx.human("two"));
         let id = two.task_id.clone().unwrap();
         runner
-            .task_usage
+            .registry
+            .usage
             .insert(&id, serde_json::json!({"input_tokens": 7}));
         let r = Arc::clone(&runner);
         let queued = tokio::spawn(async move { r.run_sync(two).await });
@@ -1307,7 +1308,7 @@ mod turns {
 
         // What the overlapping turn under the same id does when it ends.
         let spent = serde_json::json!({"input_tokens": 7, "output_tokens": 3});
-        runner.task_usage.insert(&id, spent.clone());
+        runner.registry.usage.insert(&id, spent.clone());
 
         runner.cancel(&id).await.expect("cancellable");
         let ended = queued.await.expect("join");

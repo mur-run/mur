@@ -378,8 +378,11 @@ fn deny_lists(scanned: &str, privileged: &str, whole: &str) -> (RiskTier, Option
     }
     raise(
         RiskTier::NetworkEgress,
-        first_word_in(&lower, EGRESS_HEADS)
-            .or_else(|| git_sub_in(&lower, GIT_EGRESS_SUBCMDS).map(|s| format!("git {s}"))),
+        first_word_in(&lower, EGRESS_HEADS).or_else(|| {
+            git_sub_in(&lower, GIT_EGRESS_SUBCMDS)
+                .or_else(|| git_sub::behind_options(scanned, GIT_EGRESS_SUBCMDS))
+                .map(|s| format!("git {s}"))
+        }),
     );
     let privileged_text = every_spelling(privileged);
     raise(
@@ -436,6 +439,7 @@ fn tokens(cmd: &str) -> impl Iterator<Item = &str> {
     .filter(|t| !t.is_empty())
 }
 
+/// One of `subs` right after `git`. [`git_sub`] finds the ones behind options.
 fn git_sub_in(cmd: &str, subs: &[&str]) -> Option<String> {
     let toks: Vec<&str> = tokens(cmd).collect();
     toks.windows(2)
@@ -444,6 +448,7 @@ fn git_sub_in(cmd: &str, subs: &[&str]) -> Option<String> {
 }
 
 mod dotted;
+mod git_sub;
 pub mod pty;
 mod self_chmod;
 mod socket_floor;
