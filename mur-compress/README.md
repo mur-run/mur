@@ -49,8 +49,8 @@ auto:
 
 For agent-runtime outputs the gate drops to 10% of the model's context window when
 that is smaller than `min_tokens`. The window comes from `context_window` in
-`~/.mur/models.yaml`; a local model without one is assumed to have 32k. It is read
-when the agent starts.
+`~/.mur/models.yaml`; a local model without one (a local `provider` or `vendor`, or
+`billing: local`) is assumed to have 32k. It is read when the agent starts.
 
 When fired, the bulky part of the result becomes `{ compressed:true, content, hash, note }`;
 the `note` tells the reader how to `mur_retrieve` the original. The compressor only

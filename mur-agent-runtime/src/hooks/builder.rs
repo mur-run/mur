@@ -156,9 +156,19 @@ const UNKNOWN_LOCAL_WINDOW_TOKENS: u64 = 32_000;
 /// no recorded window stays unknown (the configured gate applies as is); a
 /// local one is assumed small, because one full-size output could fill it.
 fn gate_window(entry: &mur_common::model::ModelEntry) -> Option<u64> {
-    entry.context_window.or_else(|| {
-        mur_common::model::provider_is_local(&entry.provider).then_some(UNKNOWN_LOCAL_WINDOW_TOKENS)
-    })
+    entry
+        .context_window
+        .or_else(|| runs_on_this_machine(entry).then_some(UNKNOWN_LOCAL_WINDOW_TOKENS))
+}
+
+/// `provider` alone cannot answer this: it is the wire protocol, so an MLX or
+/// LM Studio server is recorded as `provider: openai` and only `billing` or
+/// `vendor` says it is local. `tier` is not consulted — it is a routing choice,
+/// and a small hosted model may be routed as `local`.
+fn runs_on_this_machine(entry: &mur_common::model::ModelEntry) -> bool {
+    use mur_common::model::{BillingMode, provider_is_local};
+    entry.billing_or_inferred() == BillingMode::Local
+        || entry.vendor.as_deref().is_some_and(provider_is_local)
 }
 
 /// Build the `HookChain` for `profile`.
@@ -276,6 +286,32 @@ mod gate_window_tests {
         );
         assert_eq!(gate_window(&entry("ollama", Some(8_192))), Some(8_192));
         assert_eq!(gate_window(&entry("anthropic", None)), None);
+    }
+
+    #[test]
+    fn a_local_server_behind_the_openai_protocol_is_still_local() {
+        use mur_common::{model::BillingMode, route::RouteTier};
+        let openai = || ModelEntry {
+            provider: "openai".into(),
+            ..Default::default()
+        };
+        let by_billing = ModelEntry {
+            billing: Some(BillingMode::Local),
+            ..openai()
+        };
+        let by_vendor = ModelEntry {
+            vendor: Some("mlx".into()),
+            ..openai()
+        };
+        for e in [&by_billing, &by_vendor] {
+            assert_eq!(gate_window(e), Some(UNKNOWN_LOCAL_WINDOW_TOKENS));
+        }
+        let hosted_but_routed_local = ModelEntry {
+            tier: Some(RouteTier::Local),
+            vendor: Some("deepseek".into()),
+            ..openai()
+        };
+        assert_eq!(gate_window(&hosted_but_routed_local), None);
     }
 }
 
