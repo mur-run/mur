@@ -95,6 +95,13 @@ impl App {
         } = prepared;
         self.session = session;
         self.session.tail_from(read_upto);
+        // The pane shows this channel itself now; following it as well would
+        // print every message twice (`start_follow` refuses the same pair).
+        if let Some(f) = &self.follow
+            && self.session.channel_id() == Some(f.channel_id.as_str())
+        {
+            self.follow = None;
+        }
         self.session_epoch += 1;
         self.loaded_mid_turn = mid_turn;
         self.channel = None;
@@ -154,10 +161,17 @@ impl App {
         }
     }
 
+    /// What others write waits while a turn owns the transcript, and while the
+    /// reader is scrolled up: `scroll_back` counts from the bottom, so a line
+    /// added there would move the ones being read.
+    fn live_held(&self) -> bool {
+        self.streaming || self.scroll_back > 0
+    }
+
     /// When to look at this pane's own channel next, or `None` while there is
-    /// nothing to tail or a turn owns the transcript.
+    /// nothing to tail or it is held ([`Self::live_held`]).
     pub fn next_live_poll(&self) -> Option<std::time::Instant> {
-        if self.streaming {
+        if self.live_held() {
             return None;
         }
         self.session.next_live_poll()
@@ -166,10 +180,11 @@ impl App {
     /// Show what others wrote into the conversation in front: a reminder
     /// delivered here, or a turn from the Hub or another murmur.
     ///
-    /// Held while a turn runs. Cancelling one takes back every agent message
-    /// after its bubble (`withdraw_cancelled_turn`), which would include these.
+    /// Held while a turn runs ([`Self::live_held`]). Cancelling one takes back
+    /// every agent message after its bubble (`withdraw_cancelled_turn`), which
+    /// would include these.
     pub fn poll_live(&mut self, now: std::time::Instant) {
-        if self.streaming {
+        if self.live_held() {
             return;
         }
         let batch = match self.session.poll_live(now) {
@@ -182,8 +197,6 @@ impl App {
             }
         };
         let width = self.body_cols();
-        // No `scroll_back` reset: the user did not cause this, so it must not
-        // pull them off what they scrolled up to read.
         for t in batch.turns {
             self.messages.push(if t.role == "agent" {
                 ChatMsg::agent_rendered(t.text, width, self.theme)
@@ -191,11 +204,8 @@ impl App {
                 ChatMsg::new(Role::User, t.text)
             });
         }
-        // Only a focused pane has been read (`ChannelService::mark_read`).
-        if self.focused
-            && let Some(seq) = batch.upto
-        {
-            self.session.mark_read(seq);
+        if let Some(seq) = batch.upto {
+            self.session.shown(seq, self.focused);
         }
     }
 

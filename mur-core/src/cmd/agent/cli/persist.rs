@@ -78,6 +78,12 @@ pub struct Session {
     home: PathBuf,
     /// What others write into this channel while it is on screen.
     live: LiveTail,
+    /// Shown while the pane was not focused, so not read yet.
+    shown_unread: Option<u64>,
+    /// Why a written event could not be sealed, until the pane says so.
+    unsealed: Option<String>,
+    /// The pane was told once; the next failures have the same cause.
+    unsealed_said: bool,
 }
 
 impl Session {
@@ -90,6 +96,9 @@ impl Session {
             agent: agent.to_string(),
             home: home.to_path_buf(),
             live: LiveTail::fresh(),
+            shown_unread: None,
+            unsealed: None,
+            unsealed_said: false,
         })
     }
 
@@ -116,6 +125,9 @@ impl Session {
             agent: agent.to_string(),
             home: home.to_path_buf(),
             live: LiveTail::idle(),
+            shown_unread: None,
+            unsealed: None,
+            unsealed_said: false,
         })
     }
 
@@ -247,16 +259,36 @@ impl Session {
                 ChannelActor::System,
             )),
         };
-        let ev = match author {
+        let written = match author {
             None => crate::human_writer::append_as_human(
                 &self.svc, &self.home, &id, kind, payload, idem,
-            )?,
+            ),
             Some(author) => crate::channel_writer::append_as_writer(
                 &self.svc, &self.home, &id, author, kind, payload, idem,
-            )?,
+            ),
         };
-        self.live.wrote(ev.seq);
-        Ok(ev.seq)
+        let seq = match written {
+            Ok(ev) => ev.seq,
+            // The line is in the log and only the signed head lags, so this
+            // is a write, not a failure (`AnchorLagError`). `kind` tells it
+            // from the owner record a first typed line enrolls before itself:
+            // when that one lags, the message was never written.
+            Err(e) => match e.downcast_ref::<mur_channel::anchor::AnchorLagError>() {
+                Some(lag) if lag.event.kind == kind => {
+                    self.unsealed = Some(format!("{:#}", lag.source));
+                    lag.event.seq
+                }
+                _ => return Err(e),
+            },
+        };
+        self.live.wrote(seq);
+        Ok(seq)
+    }
+
+    /// Why the last write could not be sealed. `Some` once per session.
+    pub fn take_unsealed(&mut self) -> Option<String> {
+        let why = self.unsealed.take()?;
+        (!std::mem::replace(&mut self.unsealed_said, true)).then_some(why)
     }
 
     /// The transcript shows this channel up to `seq` ([`load_upto`]): tail it
@@ -285,10 +317,20 @@ impl Session {
         batch
     }
 
-    /// Record that this channel was read up to `seq`. Best effort; the index
-    /// is a view.
-    pub fn mark_read(&self, seq: u64) {
-        if let Some(id) = &self.channel_id {
+    /// The pane now shows this channel up to `seq`. Only a focused pane has
+    /// been read (`ChannelService::mark_read`); otherwise it counts as read
+    /// when focus returns ([`Self::read_shown`]).
+    pub fn shown(&mut self, seq: u64, focused: bool) {
+        self.shown_unread = Some(seq);
+        if focused {
+            self.read_shown();
+        }
+    }
+
+    /// Record as read what was shown since the last call. Best effort; the
+    /// index is a view.
+    pub fn read_shown(&mut self) {
+        if let (Some(id), Some(seq)) = (&self.channel_id, self.shown_unread.take()) {
             let _ = self.svc.mark_read(id, seq);
         }
     }

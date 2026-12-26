@@ -398,7 +398,10 @@ async fn dispatch_event(app: &mut App, ev: Event, tx: &mpsc::Sender<StreamMsg>) 
             }
             _ => {}
         },
-        Event::FocusGained => app.focused = true,
+        Event::FocusGained => {
+            app.focused = true;
+            app.session.read_shown();
+        }
         Event::FocusLost => app.focused = false,
         _ => {}
     }

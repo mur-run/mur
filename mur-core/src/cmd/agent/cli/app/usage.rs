@@ -106,6 +106,11 @@ impl App {
         match self.session.append_keyed(role, text, extras) {
             Ok(seq) => {
                 self.channel = self.session.current();
+                if let Some(why) = self.session.take_unsealed() {
+                    self.push_warn(format!(
+                        "messages are saved, but this conversation could not be sealed: {why}"
+                    ));
+                }
                 Some(seq)
             }
             Err(e) => {

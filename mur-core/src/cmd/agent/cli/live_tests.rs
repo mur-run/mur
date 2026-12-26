@@ -3,8 +3,18 @@
 
 use std::time::Instant;
 
-use super::super::app::{App, Role};
-use super::super::persist::Session;
+use crossterm::event::Event;
+use ratatui::backend::TestBackend;
+use ratatui::{Terminal, TerminalOptions, Viewport};
+
+use super::super::app::{App, RenderMode, Role};
+use super::super::key_dispatch::handle_event;
+use super::super::persist::{Session, TurnRecord};
+use super::super::ui::{flush_finished, render};
+
+const COLS: u16 = 80;
+const ROWS: u16 = 40;
+const VIEWPORT: u16 = 20;
 
 /// A pane whose first turn is over, and its channel.
 fn after_one_turn() -> (App, String) {
@@ -139,13 +149,189 @@ fn a_new_conversation_leaves_the_old_channel_behind() {
     assert_eq!(count(&app, Role::Agent, "it is ten"), 0);
 }
 
-/// Reading back what someone wrote must not pull a reader off the lines they
-/// scrolled up to.
+/// The rows above the composer, as a real frame paints them.
+fn transcript_rows(app: &mut App, term: &mut Terminal<TestBackend>) -> Vec<String> {
+    flush_finished(term, app, VIEWPORT).unwrap();
+    term.draw(|f| render(f, app)).unwrap();
+    let buf = term.backend().buffer();
+    let rows: Vec<String> = (0..buf.area.height)
+        .map(|y| {
+            (0..buf.area.width)
+                .map(|x| buf[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect();
+    let composer = rows
+        .iter()
+        .position(|r| r.contains("draft 0"))
+        .unwrap_or_else(|| panic!("no composer:\n{}", rows.join("\n")));
+    rows[..composer].to_vec()
+}
+
+/// What someone else writes must not move the lines a reader scrolled up to.
+/// Checked on the painted rows: `scroll_back` counts from the bottom, so the
+/// same number over a longer transcript is a different view.
 #[test]
 fn a_live_message_does_not_move_a_scrolled_view() {
     let (mut app, channel) = after_one_turn();
-    app.scroll_back = 5;
+    app.render_mode = RenderMode::Inline;
+    app.width = COLS;
+    let mut term = Terminal::with_options(
+        TestBackend::new(COLS, ROWS),
+        TerminalOptions {
+            viewport: Viewport::Inline(VIEWPORT),
+        },
+    )
+    .unwrap();
+    app.load_history(
+        (0..12)
+            .map(|i| TurnRecord {
+                ts: String::new(),
+                role: "user".into(),
+                text: format!("line {i}"),
+                task_id: None,
+            })
+            .collect(),
+    );
+    // A multi-line draft takes rows from the band without flushing them, which
+    // is what leaves a settled transcript something to scroll.
+    let draft: Vec<String> = (0..7).map(|i| format!("draft {i}")).collect();
+    app.set_input(&draft.join("\n"));
+    transcript_rows(&mut app, &mut term);
+    app.scroll_back = 3;
+    let before = transcript_rows(&mut app, &mut term);
+    assert_eq!(app.scroll_back, 3, "the view really is scrolled");
+
     other_writer(&app, &channel, "agent", "it is ten");
     app.poll_live(Instant::now());
-    assert_eq!(app.scroll_back, 5);
+    assert_eq!(transcript_rows(&mut app, &mut term), before);
+    assert!(app.next_live_poll().is_none(), "no idle wake while held");
+
+    app.scroll_back = 0;
+    assert!(app.next_live_poll().is_some());
+    app.poll_live(Instant::now());
+    let after = transcript_rows(&mut app, &mut term).join("\n");
+    assert!(after.contains("it is ten"), "{after}");
+    assert_eq!(count(&app, Role::Agent, "it is ten"), 1);
+}
+
+fn unread(app: &App, channel: &str) -> usize {
+    mur_channel::ChannelService::open(&app.home)
+        .unwrap()
+        .list_conversations(mur_channel::ConversationQuery::default())
+        .unwrap()
+        .into_iter()
+        .find(|c| c.id == channel)
+        .expect("listed")
+        .unread
+}
+
+#[tokio::test]
+async fn a_message_shown_unfocused_is_read_once_focus_returns() {
+    let (mut app, channel) = after_one_turn();
+    let (tx, _rx) = tokio::sync::mpsc::channel(4);
+    app.poll_live(Instant::now());
+    handle_event(&mut app, Event::FocusLost, &tx).await;
+    other_writer(&app, &channel, "agent", "it is ten");
+    app.poll_live(Instant::now());
+    assert_eq!(count(&app, Role::Agent, "it is ten"), 1);
+    assert_eq!(unread(&app, &channel), 1, "nobody was looking");
+    handle_event(&mut app, Event::FocusGained, &tx).await;
+    assert_eq!(unread(&app, &channel), 0);
+}
+
+/// Focus returning reads what is on screen, not what arrived since.
+#[tokio::test]
+async fn focus_does_not_mark_a_message_that_is_not_shown_yet() {
+    let (mut app, channel) = after_one_turn();
+    let (tx, _rx) = tokio::sync::mpsc::channel(4);
+    app.poll_live(Instant::now());
+    handle_event(&mut app, Event::FocusLost, &tx).await;
+    other_writer(&app, &channel, "agent", "it is ten");
+    handle_event(&mut app, Event::FocusGained, &tx).await;
+    assert_eq!(unread(&app, &channel), 1);
+}
+
+/// Block the head's temp file: the old head still reads, the event line lands,
+/// and sealing it fails. (An unreadable head refuses a human line up front.)
+fn jam_head(app: &App, channel: &str) {
+    let heads = mur_channel::anchor::heads_dir(&app.home);
+    let head = mur_channel::head_io::head_path(&heads, channel).unwrap();
+    let mut tmp = head.into_os_string();
+    tmp.push(".tmp");
+    std::fs::create_dir_all(tmp).unwrap();
+}
+
+#[test]
+fn a_turn_written_but_not_sealed_is_sent_and_not_shown_twice() {
+    let (mut app, channel) = after_one_turn();
+    jam_head(&app, &channel);
+    let task = app
+        .begin_user_turn("next")
+        .expect("the message is in the log, so the turn goes on");
+    app.finish_agent_turn("done".into(), Some(task));
+    app.poll_live(Instant::now());
+    assert_eq!(count(&app, Role::User, "next"), 1);
+    assert_eq!(count(&app, Role::Agent, "done"), 1);
+    let warned = app
+        .messages
+        .iter()
+        .filter(|m| m.role == Role::System && m.text.contains("could not be sealed"))
+        .count();
+    assert_eq!(warned, 1, "said once, not every turn");
+}
+
+/// The first typed line enrolls the owner before it. When sealing THAT record
+/// fails, the message itself was never written and must not count as sent.
+#[test]
+fn a_failed_owner_enrollment_is_not_mistaken_for_the_message() {
+    let mut app = App::test_fixture();
+    let id = uuid::Uuid::now_v7().to_string();
+    app.session = Session::create_with_id(&app.home, &app.agent, &id).unwrap();
+    jam_head(&app, &id);
+    assert!(app.begin_user_turn("hello").is_none());
+    let kinds: Vec<_> = mur_channel::ChannelStore::new(&app.home)
+        .load_events(&id)
+        .unwrap()
+        .into_iter()
+        .map(|e| e.kind)
+        .collect();
+    assert_eq!(
+        kinds,
+        [mur_common::channel::EventKind::OwnerKeyEnrolled],
+        "the owner record landed, the message did not"
+    );
+    assert_eq!(count(&app, Role::User, "hello"), 0);
+}
+
+#[test]
+fn opening_the_followed_conversation_stops_following_it() {
+    let (mut app, channel) = after_one_turn();
+    let fresh = Session::create(&app.home, &app.agent).unwrap();
+    app.start_new_session(fresh);
+    app.start_follow(&channel, "#x", Instant::now()).unwrap();
+    app.switch_channel(&channel).unwrap();
+    assert!(app.follow.is_none());
+    other_writer(&app, &channel, "agent", "it is ten");
+    app.poll_follow(Instant::now());
+    app.poll_live(Instant::now());
+    let shown = app
+        .messages
+        .iter()
+        .filter(|m| m.text.contains("it is ten"))
+        .count();
+    assert_eq!(shown, 1);
+}
+
+#[test]
+fn opening_another_conversation_keeps_the_follow() {
+    let (mut app, followed) = after_one_turn();
+    let fresh = Session::create(&app.home, &app.agent).unwrap();
+    app.start_new_session(fresh);
+    let task = app.begin_user_turn("elsewhere").expect("persisted");
+    app.finish_agent_turn("ok".into(), Some(task));
+    let other = app.channel.as_ref().unwrap().id.clone();
+    app.start_follow(&followed, "#x", Instant::now()).unwrap();
+    app.switch_channel(&other).unwrap();
+    assert!(app.follow.is_some());
 }
