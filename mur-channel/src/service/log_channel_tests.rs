@@ -71,3 +71,39 @@ fn a_replaced_approval_log_is_still_not_a_conversation() {
     std::fs::write(heads.join(format!("{log}.head")), "{}").unwrap();
     assert_only_chat(&svc, &first, &log);
 }
+
+/// #3196: a caller holding a log's id cannot put a chat line in it. The Hub
+/// and the phone write here without passing the runtime's gate, and murmur
+/// writes the typed line before the gate runs.
+#[test]
+fn a_typed_message_is_refused_by_an_agents_log() {
+    use super::test_home::{Home, open_gate, say};
+    for marker in [HITL_CHANNEL_FILE, START_CHANNEL_FILE] {
+        let h = Home::new();
+        let svc = h.svc();
+        let log = h.legacy_channel(0);
+        let chat = h.legacy_channel(0);
+        let dir = h.path().join("agents").join("qa");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(marker), &log).unwrap();
+        let unsigned = |id: &str, actor, kind| svc.append_message(id, actor, kind, "x", None);
+
+        let human = ChannelActor::local_human;
+        assert!(
+            unsigned(&log, human(), EventKind::Message).is_err(),
+            "{marker}"
+        );
+        assert!(say(&h, &log, &open_gate(), "x").is_err(), "{marker}");
+        // Refused before the owner record too, not just before the line.
+        assert_eq!(h.log(&log), "", "{marker}: nothing was written");
+
+        // The log's own writes, and an answer to an approval, still land.
+        let agent = ChannelActor::Agent { id: "qa".into() };
+        unsigned(&log, agent, EventKind::Note).unwrap();
+        unsigned(&log, ChannelActor::System, EventKind::HitlRequest).unwrap();
+        unsigned(&log, human(), EventKind::HitlResponse).unwrap();
+        // And an ordinary chat takes both.
+        unsigned(&chat, human(), EventKind::Message).unwrap();
+        say(&h, &chat, &open_gate(), "x").unwrap();
+    }
+}
