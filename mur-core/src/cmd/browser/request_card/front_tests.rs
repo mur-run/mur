@@ -23,6 +23,7 @@ fn saved(home: &Path, name: &str, last_refresh: Option<chrono::DateTime<Utc>>) {
             last_auth: chrono::DateTime::from_timestamp(0, 0).unwrap(),
             earliest_cookie_expires: None,
             allow_domains: Vec::new(),
+            state_hosts: Vec::new(),
             last_refresh,
             writeback_abandoned: None,
         },

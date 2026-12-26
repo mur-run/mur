@@ -217,6 +217,7 @@ fn write_back(
             "the session no longer holds the saved login (logged out?)".into(),
         ));
     }
+    meta.state_hosts = crate::merge::state_hosts(state)?;
     crate::state::write_state(&state_path, state, store)?;
     meta.earliest_cookie_expires = session::session_cookie_expiry(state, &meta.allow_domains, now)?;
     meta.last_refresh = Some(now);

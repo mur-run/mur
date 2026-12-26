@@ -1,7 +1,7 @@
 //! `mur browser` command handlers. Heavy implementation lives in `mur-browser`.
 
 mod auth;
-mod bind;
+pub(crate) mod bind;
 pub(crate) mod bind_plan;
 mod bindings;
 pub mod doctor;
@@ -554,6 +554,20 @@ fn profile_statuses_marks_incomplete_profiles_without_reading_state() {
     );
 }
 
+/// A profile logged in at a fixed time, with no allowlist.
+#[cfg(test)]
+fn test_meta(url: &str, expires: Option<chrono::DateTime<chrono::Utc>>) -> ProfileMeta {
+    ProfileMeta {
+        url: url.into(),
+        last_auth: chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
+        earliest_cookie_expires: expires,
+        allow_domains: Vec::new(),
+        state_hosts: Vec::new(),
+        last_refresh: None,
+        writeback_abandoned: None,
+    }
+}
+
 #[test]
 fn profile_statuses_reports_cookie_expiry_from_metadata() {
     let temp = tempfile::tempdir().unwrap();
@@ -562,14 +576,10 @@ fn profile_statuses_reports_cookie_expiry_from_metadata() {
     fs::write(paths::profile_state(temp.path(), "example"), b"encrypted").unwrap();
     write_meta(
         &paths::profile_meta(temp.path(), "example"),
-        &ProfileMeta {
-            url: "https://example.test/login".into(),
-            last_auth: chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
-            earliest_cookie_expires: chrono::DateTime::from_timestamp(1_700_100_000, 0),
-            allow_domains: Vec::new(),
-            last_refresh: None,
-            writeback_abandoned: None,
-        },
+        &test_meta(
+            "https://example.test/login",
+            chrono::DateTime::from_timestamp(1_700_100_000, 0),
+        ),
     )
     .unwrap();
     assert_eq!(
@@ -588,14 +598,7 @@ fn one_unreadable_profile_labels_its_row_and_keeps_the_others() {
     fs::write(paths::profile_meta(temp.path(), "bad"), "url: [unclosed").unwrap();
     write_meta(
         &paths::profile_meta(temp.path(), "good"),
-        &ProfileMeta {
-            url: "https://good.test/".into(),
-            last_auth: chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
-            earliest_cookie_expires: None,
-            allow_domains: Vec::new(),
-            last_refresh: None,
-            writeback_abandoned: None,
-        },
+        &test_meta("https://good.test/", None),
     )
     .unwrap();
     let mut rows = profile_statuses(temp.path()).unwrap();
@@ -611,13 +614,10 @@ fn one_unreadable_profile_labels_its_row_and_keeps_the_others() {
 fn legacy_rotating_cookie_expiry_is_not_shown_as_the_session_end() {
     // Shape of a profile saved before the session-cookie filter: the expiry
     // is a `__cf_bm` 29 minutes after login, while the login still works.
+    let expires = chrono::DateTime::from_timestamp(1_700_001_740, 0);
     let meta = ProfileMeta {
-        url: "https://chat.example.test/sign_in".into(),
-        last_auth: chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
-        earliest_cookie_expires: chrono::DateTime::from_timestamp(1_700_001_740, 0),
         allow_domains: vec!["example.test".into()],
-        last_refresh: None,
-        writeback_abandoned: None,
+        ..test_meta("https://chat.example.test/sign_in", expires)
     };
     assert_eq!(
         profile_label("ex", &meta),

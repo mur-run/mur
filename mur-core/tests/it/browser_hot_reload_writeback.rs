@@ -159,6 +159,7 @@ fn seed_profile(mur_home: &Path, site: &Site) {
         last_auth: chrono::Utc::now() - chrono::Duration::days(1),
         earliest_cookie_expires: None,
         allow_domains: vec![HOST.into()],
+        state_hosts: Vec::new(),
         last_refresh: None,
         writeback_abandoned: None,
     };
