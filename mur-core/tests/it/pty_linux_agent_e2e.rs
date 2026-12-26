@@ -464,7 +464,9 @@ async fn a_broker_that_dies_under_a_running_agent_is_reaped_and_reported() {
 }
 
 /// A `mur pty start` session survives the bash call that made it, and ends
-/// with the agent even when the runtime is SIGKILLed.
+/// with the agent even when the runtime is SIGKILLed. Release builds refuse
+/// `start` (`ensure_sessions_available`).
+#[cfg_attr(not(debug_assertions), ignore = "release builds have no sessions")]
 #[tokio::test]
 async fn a_session_outlives_its_bash_call_but_not_the_agent() {
     let Some((bin, mur)) = binaries() else {

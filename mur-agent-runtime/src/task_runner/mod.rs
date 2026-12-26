@@ -32,6 +32,7 @@ pub(crate) mod denial_ledger;
 pub(crate) mod deny_hint;
 mod helpers;
 mod live_task_ids;
+pub(crate) use live_task_ids::EndedTurn;
 mod mcp_reload;
 pub(crate) mod origin_channel;
 mod run;
@@ -274,8 +275,6 @@ pub struct TaskRunner {
     cumulative_input_tokens: AtomicU64,
     /// Runner-lifetime output twin of the above; `Task.usage` reads per-turn ledgers.
     cumulative_output_tokens: AtomicU64,
-    /// Final `Task.usage` per recent task id, for `tasks/get` (see `task_usage`).
-    task_usage: task_usage::TaskUsageStore,
     live_task_ids: live_task_ids::LiveTaskIds,
     /// History and artifacts per recent task id, for the v1 `Task` shape.
     task_contents: task_contents::TaskContentsStore,

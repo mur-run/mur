@@ -187,26 +187,20 @@ async fn a_bare_mention_switch_says_the_turn_still_runs() {
     assert!(msg.is_none());
 }
 
-/// This murmur reloads the pane when its own background turn ends, so there
-/// is nothing for the user to run.
+/// The live tail shows the reply when it is saved, so neither notice may send
+/// the user off to reload the conversation by hand.
 #[test]
-fn a_background_turn_of_this_murmur_needs_no_recheck() {
-    use super::super::bg_turn::{BgTurn, Owner};
+fn an_unfinished_turn_is_never_a_reason_to_reopen_the_conversation() {
     let mut app = App::test_fixture();
     let id = other_channel(&app);
     app.switch_channel(&id).unwrap();
-    app.bg_turns.insert(BgTurn {
-        task_id: "t".into(),
-        channel_id: id.clone(),
-        started: std::time::Instant::now(),
-        owner: Owner::Runtime,
-        ended: None,
-        reply_to_seq: None,
-    });
-    let state = OpenState {
+    let running = OpenState {
         running: true,
         ..Default::default()
     };
-    announce(&mut app, &state, &id);
-    assert!(said(&app, RUNNING) && !said(&app, "checks again"));
+    announce(&mut app, &running, &id);
+    assert!(said(&app, RUNNING) && !said(&app, "/channels"));
+    app.loaded_mid_turn = true;
+    announce(&mut app, &OpenState::default(), &id);
+    assert!(said(&app, JUST_ENDED) && !said(&app, "/channels"));
 }

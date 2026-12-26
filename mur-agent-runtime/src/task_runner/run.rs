@@ -69,7 +69,7 @@ impl TaskRunner {
             .begin(&id, spec.context_task_id.as_deref(), TaskState::Working);
         // The id may be one an earlier turn used; its spend is not this turn's.
         // After `begin`, so the earlier turn never looks ended but usage-less.
-        self.task_usage.remove(&id);
+        self.registry.usage.remove(&id);
 
         // Register a cancel signal so `tasks/cancel{id}` can abort this in-flight
         // generation. Mirrors `start_async`, but for the inline return-value path.
@@ -94,7 +94,7 @@ impl TaskRunner {
         // failed task carrying the §7 code; nothing is remembered.
         let (channel_turn, channel) = match &spec.channel {
             Some(ctx) => match self
-                .admit_channel_turn(ctx, &text_of(&spec.input), &mut rx_cancel)
+                .admit_channel_turn(&id, ctx, &text_of(&spec.input), &mut rx_cancel)
                 .await
             {
                 None => return self.cancelled_before_admission(id, ctx, spec.input).await,
@@ -352,7 +352,7 @@ impl TaskRunner {
                 // apart, and an ended turn must never look usage-less (#2090).
                 let mut usage = token_usage();
                 usage[REMEMBERED_KEY] = true.into();
-                self.task_usage.insert(&id, usage.clone());
+                self.registry.usage.insert(&id, usage.clone());
                 // #2071: what ran before the cancel is still the next turn's
                 // context. Before `Cancelled` is set, as with usage.
                 let marker = self.remember_ended_turn(
@@ -450,7 +450,7 @@ impl TaskRunner {
                     u["artifacts"] = serde_json::to_value(arts).unwrap_or_default();
                 }
                 if let Some(u) = &usage {
-                    self.task_usage.insert(&id, u.clone());
+                    self.registry.usage.insert(&id, u.clone());
                 }
                 // Only now: an ended turn's usage is already readable (#2090).
                 self.set_state(&id, TaskState::Completed);
@@ -481,7 +481,7 @@ impl TaskRunner {
                 // Threading onto a key the runtime never stored would blank
                 // the conversation, so a client must see this flag first.
                 usage[REMEMBERED_KEY] = true.into();
-                self.task_usage.insert(&id, usage.clone());
+                self.registry.usage.insert(&id, usage.clone());
                 // #2071: a turn that ended in a denied or timed-out approval
                 // (or a provider error) used to vanish from history, so the
                 // next turn had no record of the request or of the work done
@@ -553,7 +553,7 @@ impl TaskRunner {
         self.settle_background_reply(&id, channel, BackgroundEnd::Failed, &marker)
             .await;
         // Before the terminal state, as with every ended turn's usage.
-        self.task_usage.insert_unspent(&id);
+        self.registry.usage.insert_unspent(&id);
         self.set_state(&id, TaskState::Failed);
         TaskOutcome::Failed(failed_task_before_start(Some(id), input, code, error))
     }

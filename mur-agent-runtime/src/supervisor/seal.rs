@@ -336,6 +336,15 @@ pub(super) fn prepare_and_seal(
         keychain_timeout,
     );
 
+    // The research gateway's search-provider keys, for the same reason.
+    super::research_keys::cache_before_seal(
+        &profile.inner.enabled_mcp_servers(),
+        mur_home,
+        agent_home,
+        &profile.inner.name,
+        keychain_timeout,
+    );
+
     // The webhook's HMAC secret, for the same reason (#2930). Unlike the
     // best-effort reads above, a miss fails the start: the webhook cannot
     // serve without it, and this is the error the post-seal read gave.

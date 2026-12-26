@@ -133,6 +133,9 @@ pub struct App {
     /// When a card closed because another window answered it; see
     /// `hitl_elsewhere::swallows`.
     pub hitl_swapped_at: Option<std::time::Instant>,
+    /// The parked call `/approve` last showed in full, and its hash. Only
+    /// this one can be approved.
+    pub approve_shown: Option<(String, String)>,
     /// #2770: the last request `expire_stale_hitl` retired unanswered. If the
     /// runtime's `tool/approval_extended` for it arrives after all, the
     /// request is still live there, so `extend_hitl` puts it back on screen
@@ -304,6 +307,9 @@ pub struct App {
     /// Wall-clock instant when the current agent turn began (set in
     /// `begin_user_turn`, cleared in `finish_agent_turn` / `fail_turn`).
     pub turn_started: Option<std::time::Instant>,
+    /// The current turn has not started: it waits for an earlier turn in this
+    /// conversation. Only meaningful while `streaming`.
+    pub turn_queued: bool,
     /// Fingerprint of the open-item set the user was last told about, so the
     /// end-of-turn notice fires on change rather than on every turn.
     pub open_items_fp: Option<u64>,
@@ -498,6 +504,7 @@ impl App {
             hitl_queue: std::collections::VecDeque::new(),
             hitl_resolved_at: None,
             hitl_swapped_at: None,
+            approve_shown: None,
             hitl_lapsed: None,
             hitl_selected: 0,
             hitl_origin: crate::cmd::fleet::review::murmur::bridge::HitlOrigin::Own,
@@ -558,6 +565,7 @@ impl App {
             // notifications, which is the safe default.)
             focused: true,
             turn_started: None,
+            turn_queued: false,
             open_items_fp: None,
             session_in: 0,
             session_out: 0,

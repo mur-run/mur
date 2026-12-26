@@ -247,6 +247,7 @@ mod live_task_ids;
 mod originator_demotion;
 mod persisted_masking;
 mod pre_tool_use_gate;
+mod refusal;
 mod reviewer_wire;
 mod session_override;
 mod startup_waiver;

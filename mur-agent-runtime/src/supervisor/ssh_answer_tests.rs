@@ -26,11 +26,17 @@ async fn call(d: &Dispatcher, method: &str, params: Value) -> Value {
     serde_json::to_value(resp).unwrap()
 }
 
-async fn respond(d: &Dispatcher, hitl_id: &str, allow: bool) -> Value {
-    let params = json!({
-        "hitl_id": hitl_id, "allow": allow, "surface": "cli", "approval_token": TOKEN,
+/// The owner's answer to the call in `prompt`, signed for `agent`.
+async fn respond(d: &Dispatcher, agent: &str, prompt: &Value, allow: bool) -> Value {
+    let method = mur_common::hitl::TOOL_HITL_RESPOND_METHOD;
+    let shown = &prompt["params"]["calls"][0];
+    let mut params = json!({
+        "hitl_id": shown["hitl_id"], "allow": allow, "surface": "cli",
+        mur_common::hitl::shown::PARAM: mur_common::hitl::shown::of_call(shown),
     });
-    call(d, "tool/hitl_respond", params).await
+    let proof = mur_common::owner_call::mint(TOKEN, agent, method, &params);
+    params[mur_common::owner_call::PARAM] = json!(proof);
+    call(d, method, params).await
 }
 
 /// `hitl/pending`: whether `hitl_id` still waits, and the answer kept for it.
@@ -114,10 +120,10 @@ async fn the_first_answer_to_an_ssh_ask_settles_it_for_every_window() {
         let id = prompt["params"]["hitl_id"].as_str().unwrap().to_string();
         assert_eq!(listed(&d, &id).await, (true, None), "every window waits");
 
-        let ok = respond(&d, &id, first).await;
+        let ok = respond(&d, &inner.name, &prompt, first).await;
         assert!(ok["error"].is_null(), "{ok}");
         // The slower window says the opposite: told who won, changes nothing.
-        let late = respond(&d, &id, !first).await;
+        let late = respond(&d, &inner.name, &prompt, !first).await;
         assert_eq!(late["error"]["code"], -32014, "{late}");
         let said = late["error"]["message"].as_str().unwrap();
         assert!(said.ends_with(crate::hitl::verdict_word(first)), "{said}");

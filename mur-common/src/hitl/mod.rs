@@ -14,6 +14,7 @@ mod opaque_shell;
 pub mod pin;
 mod quoting;
 pub mod reviewer;
+pub mod shown;
 pub mod signed_time;
 pub mod startup_waiver;
 pub mod surface;
@@ -278,6 +279,11 @@ pub const HITL_FORGET_METHOD: &str = "hitl/forget";
 /// human can answer one from another terminal (`mur agent hitl pending`).
 pub const HITL_PENDING_METHOD: &str = "hitl/pending";
 
+/// One waiting call in full (`{hitl_id}` in, [`shown::fields`] out), so the
+/// person answering from the listing sees what they approve. Unredacted, so
+/// it is signed like an answer: never for a call forwarded from a phone.
+pub const HITL_PARKED_CALL_METHOD: &str = "hitl/parked_call";
+
 /// Reviewer spec §9: the TUI's shadow reviewer records its verdict on a call
 /// the runtime marked `reviewer_eligible`. Audit-only: it writes a `Note`,
 /// never a `HitlResponse`, and never answers the pending approval.
@@ -287,6 +293,10 @@ pub const HITL_SHADOW_VERDICT_METHOD: &str = "hitl/shadow_verdict";
 /// verdict, and why. Same credential and audit-only contract as
 /// `HITL_SHADOW_VERDICT_METHOD`; shares its one-record-per-gate key.
 pub const HITL_SHADOW_SKIP_METHOD: &str = "hitl/shadow_skip";
+
+/// Answers one waiting in-chat tool gate. Not the phone's
+/// `mobile::HITL_RESPOND_METHOD`, which answers a channel gate.
+pub const TOOL_HITL_RESPOND_METHOD: &str = "tool/hitl_respond";
 
 /// #2085: `message/send` param. With `can_approve: false`, an `Ask` call
 /// nobody has decided is parked for at most this many seconds (clamped to the

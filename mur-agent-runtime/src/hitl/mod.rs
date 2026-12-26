@@ -51,9 +51,54 @@ pub fn verdict_word(allow: bool) -> &'static str {
     if allow { "approved" } else { "denied" }
 }
 
-/// Shared map from hitl_id → oneshot sender for approval decisions.
-pub type HitlApprovals = std::sync::Arc<
-    tokio::sync::Mutex<
-        std::collections::HashMap<String, tokio::sync::oneshot::Sender<HitlDecision>>,
-    >,
->;
+/// One approval waiting for an answer, and what its prompt said.
+pub struct WaitingApproval {
+    tx: tokio::sync::oneshot::Sender<HitlDecision>,
+    /// What the prompt showed, unredacted. Kept in memory only.
+    call: serde_json::Value,
+}
+
+/// Written by hand: the call may hold secrets, and must not reach a log.
+impl std::fmt::Debug for WaitingApproval {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WaitingApproval")
+            .field("call", &"<redacted>")
+            .finish_non_exhaustive()
+    }
+}
+
+impl WaitingApproval {
+    /// `call` is the call exactly as `tool/approval_needed` sends it.
+    pub fn new(tx: tokio::sync::oneshot::Sender<HitlDecision>, call: &serde_json::Value) -> Self {
+        Self {
+            tx,
+            call: mur_common::hitl::shown::fields(call),
+        }
+    }
+
+    /// The call, for `hitl/parked_call`.
+    pub fn call(&self) -> &serde_json::Value {
+        &self.call
+    }
+
+    /// Whether the answer was given for this call, as the surface received
+    /// it. Showing all of it to the person is the surface's job. An agent
+    /// that sits between a surface and its own runtime can show one call and
+    /// pass the answer on under another call's id; the proof does not stop
+    /// that, because the answer itself is genuine.
+    pub fn was_shown(&self, presented: Option<&str>) -> bool {
+        presented == Some(mur_common::hitl::shown::of_call(&self.call).as_str())
+    }
+
+    pub fn send(self, d: HitlDecision) -> Result<(), HitlDecision> {
+        self.tx.send(d)
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.tx.is_closed()
+    }
+}
+
+/// Shared map from hitl_id → the approval waiting under it.
+pub type HitlApprovals =
+    std::sync::Arc<tokio::sync::Mutex<std::collections::HashMap<String, WaitingApproval>>>;

@@ -115,7 +115,7 @@ impl TaskRunner {
 
     /// The final `Task.usage` of a recent turn, for `tasks/get` (#2083).
     pub fn get_usage(&self, id: &str) -> Option<serde_json::Value> {
-        self.task_usage.get(id)
+        self.registry.usage.get(id)
     }
 
     pub fn get_state(&self, id: &str) -> Option<TaskState> {
@@ -149,6 +149,13 @@ impl TaskRunner {
             .await
             .get(id)
             .map(|(tx, _)| tx.clone())
+    }
+
+    /// Stop every approval sink from being added or removed until the result
+    /// is dropped, which stops a request in its cleanup.
+    #[cfg(test)]
+    pub(crate) async fn hold_approval_sinks_for_tests(&self) -> impl Sized + use<> {
+        self.approval_sinks.clone().lock_owned().await
     }
 
     /// Unix timestamp of the last inbound task (`run_sync`/`start_async`).

@@ -234,7 +234,14 @@
   call needs a human; add `--wait-approval[=30m]` and it parks the call
   instead, printing the approve/deny lines on stderr. `mur agent hitl <agent>
   pending` lists what is waiting, and `approve <id>` / `deny <id>` (a unique
-  id prefix is enough) answer it. The wait is capped by the flag (default 30m)
+  id prefix is enough) answer it. The list shows a short redacted label; `approve`
+  prints the whole call, secrets included, and asks before it releases it.
+  Without a terminal it prints a second command (`--seen <hash>`) that approves
+  only that exact call; a script can run it too, so it proves the call did not
+  change, not that a person read it. After upgrading from 2.114.0 or earlier,
+  run `mur agent restart --stale`: an agent still on the old runtime cannot
+  take an approve or a deny, and the error names the restart. In murmur, the first `/approve` shows the whole call and
+  the second approves it. The wait is capped by the flag (default 30m)
   and by the agent's deadline; nobody answering is the same recoverable
   `hitl_approval_required`, never recorded as a decision.
   *Always* writes the narrowest exact tool rule; where a call reaches outside
@@ -396,9 +403,10 @@
   on macOS. The command types `--input FILE|-` into the terminal, prints what
   the program shows, and exits with the program's status (124 if it outlived
   `--timeout`, 60s by default; 128+N if signal N ended it). For a program the
-  agent has to work with step by step, `mur pty start <name> -- <program>` keeps
-  the terminal open between commands, and `send`, `capture`, `wait`, `list` and
-  `stop` drive it. Such a session runs inside the agent's sandbox and ends when
+  agent has to work with step by step, `mur pty start <name> -- <program>` will
+  keep the terminal open between commands, and `send`, `capture`, `wait`, `list`
+  and `stop` will drive it. Release builds refuse `start` for now, because
+  `send` does not ask for your approval yet. Such a session runs inside the agent's sandbox and ends when
   the agent stops, however it stops. Only the agent that started it can use it:
   each session is guarded by a token file in the agent's scratch directory
   (`~/.mur/tmp/<agent>/mur-pty/`), which the sandbox keeps every other agent from

@@ -300,9 +300,14 @@ fn classify_bash_trigger(cmd: &str) -> (RiskTier, Option<String>) {
     // scanned, except the bodies of heredocs written to a file: those are
     // data (`heredoc_data`). `opaque_shell` always sees the whole command.
     // On that whole-text path a variable head (`c=sudo; $c ls`) is also read
-    // as the values it is bound to (#2942); see `var_heads`.
-    let scanned = dest::unproven_text(cmd)
-        .unwrap_or_else(|| var_heads::with_values(&super::heredoc_data::scan_text(cmd)));
+    // as the values it is bound to (#2942); see `var_heads`. The parser does
+    // the same for `$c` and `"$c"`; a `$` left in its text is a reference it
+    // took for quoted data, which `$c""` is not.
+    let scanned = match dest::unproven_text(cmd) {
+        Some(text) if text.contains('$') => var_heads::append_values(&text, cmd),
+        Some(text) => text,
+        None => var_heads::with_values(&super::heredoc_data::scan_text(cmd)),
+    };
     let lower = every_spelling(&scanned);
 
     // Most-restrictive-wins: each check may only raise the tier, and the
@@ -351,8 +356,11 @@ fn classify_bash_trigger(cmd: &str) -> (RiskTier, Option<String>) {
     }
     raise(
         RiskTier::NetworkEgress,
-        first_word_in(&lower, EGRESS_HEADS)
-            .or_else(|| git_sub_in(&lower, GIT_EGRESS_SUBCMDS).map(|s| format!("git {s}"))),
+        first_word_in(&lower, EGRESS_HEADS).or_else(|| {
+            git_sub_in(&lower, GIT_EGRESS_SUBCMDS)
+                .or_else(|| git_sub::behind_options(&scanned, GIT_EGRESS_SUBCMDS))
+                .map(|s| format!("git {s}"))
+        }),
     );
     // #2362: a mode change on the agent's own files is not a privilege
     // change; those segments are left out of THIS scan only.
@@ -411,6 +419,7 @@ fn tokens(cmd: &str) -> impl Iterator<Item = &str> {
     .filter(|t| !t.is_empty())
 }
 
+/// One of `subs` right after `git`. [`git_sub`] finds the ones behind options.
 fn git_sub_in(cmd: &str, subs: &[&str]) -> Option<String> {
     let toks: Vec<&str> = tokens(cmd).collect();
     toks.windows(2)
@@ -419,6 +428,7 @@ fn git_sub_in(cmd: &str, subs: &[&str]) -> Option<String> {
 }
 
 mod dotted;
+mod git_sub;
 mod self_chmod;
 mod socket_floor;
 mod var_heads;

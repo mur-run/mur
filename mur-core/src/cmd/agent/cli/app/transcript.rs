@@ -63,6 +63,7 @@ impl App {
         self.inflight_params = None;
         self.send_retried = false;
         self.turn_produced_output = false;
+        self.turn_queued = false;
         self.turn_bubble = None;
         self.streaming = true;
         self.turn_started = Some(std::time::Instant::now());
@@ -281,10 +282,11 @@ impl App {
         let Some((id, seq)) = self.pending_channel.take() else {
             return;
         };
-        if let Err(e) = self.session.retract(&id, seq) {
-            self.push_system(format!(
+        match self.session.retract(&id, seq) {
+            Ok(_) => self.warn_unsealed(),
+            Err(e) => self.push_system(format!(
                 "warning: the agent may still see the cancelled message: {e}"
-            ));
+            )),
         }
     }
 
@@ -425,9 +427,12 @@ impl App {
         }
     }
 
+    /// End the turn in front as failed and say why. A model refusal is shown
+    /// with its remedy: it is the one failure sending again cannot get past.
     pub fn fail_turn(&mut self, err: &str) {
         self.end_failed_turn(err);
-        self.push_system(format!("error: {err}"));
+        let shown = mur_common::channel::failure_with_advice(err);
+        self.push_system(format!("error: {shown}"));
     }
 
     /// [`Self::fail_turn`] for a refused channel-conversation turn (at-mention
@@ -459,6 +464,9 @@ impl App {
     /// had no record of the request it had been working on.
     pub fn thread_ended_turn(&mut self, cause: &str, task_id: &str) {
         self.context_task_id = Some(task_id.to_string());
+        // The marker is what a reload shows for this turn, so it carries a
+        // refusal's remedy as the live error line does.
+        let cause = mur_common::channel::failure_with_advice(cause);
         self.persist_turn("agent", &format!("turn ended: {cause}"), Some(task_id), &[]);
     }
 

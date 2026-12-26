@@ -360,7 +360,10 @@ impl FallbackLlmClient {
                         }
                         Disposition::Stop => {
                             // Structural failure is escalatable ONLY under
-                            // Background+Smart, within the per-call cap.
+                            // Background+Smart, within the per-call cap. A
+                            // refusal is not structural: the model answered,
+                            // and its answer was no. It surfaces as it is
+                            // rather than being put to a stronger model.
                             let structural = matches!(e, LlmError::InvalidResponse(_));
                             if structural && escalations < max_esc {
                                 escalations += 1;
@@ -683,6 +686,9 @@ pub fn estimate_input_tokens(req: &LlmRequest) -> u32 {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod refusal_tests;
 
 #[cfg(test)]
 mod registry_key_tests;

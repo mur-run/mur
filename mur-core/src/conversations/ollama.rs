@@ -8,6 +8,7 @@
 
 use anyhow::{Context, Result, anyhow};
 use futures::stream::{Stream, StreamExt};
+use mur_agent_runtime::sandbox::reqwest_guard::url_origin;
 use serde::{Deserialize, Serialize};
 use std::pin::Pin;
 use std::time::Duration;
@@ -167,13 +168,17 @@ impl OllamaClient {
             .json(&req)
             .send()
             .await
-            .with_context(|| format!("POST {url}"))?;
+            .map_err(reqwest::Error::without_url)
+            .with_context(|| format!("POST {}/api/generate", url_origin(&url)))?;
         if !resp.status().is_success() {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
             return Err(anyhow!("ollama {status}: {body}"));
         }
-        Ok(resp.json::<GenerateResponse>().await?)
+        Ok(resp
+            .json::<GenerateResponse>()
+            .await
+            .map_err(reqwest::Error::without_url)?)
     }
 
     pub async fn generate_stream(
@@ -204,7 +209,8 @@ impl OllamaClient {
             .json(&req)
             .send()
             .await
-            .with_context(|| format!("POST {url}"))?;
+            .map_err(reqwest::Error::without_url)
+            .with_context(|| format!("POST {}/api/generate", url_origin(&url)))?;
         if !resp.status().is_success() {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
@@ -268,7 +274,7 @@ impl OllamaClient {
                             }
                         },
                         Some(Err(e)) => {
-                            return Some((Err(e.into()), (inner, buf, true)));
+                            return Some((Err(e.without_url().into()), (inner, buf, true)));
                         }
                         None => {
                             // EOF: if anything remains, flush it as a final record.
@@ -759,5 +765,31 @@ mod tests {
             "mock should echo the raw 'Latest question:' as the standalone form"
         );
         envg.unset_var("MUR_OLLAMA_MOCK");
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_dead_endpoint_is_named_without_its_key() {
+        let mut envg = mur_common::test_env::EnvGuard::hold();
+        envg.unset_var("MUR_OLLAMA_MOCK");
+        let client = OllamaClient::new(
+            "http://user:s3cret@127.0.0.1:1/s3cret",
+            Duration::from_secs(2),
+        );
+        let req = || GenerateRequest {
+            model: "m",
+            prompt: "p",
+            system: None,
+            stream: false,
+            options: GenerateOptions::default(),
+        };
+        for e in [
+            client.generate(req()).await.unwrap_err(),
+            client.generate_stream(req()).await.err().unwrap(),
+        ] {
+            let text = format!("{e:#}\n{e:?}");
+            assert!(!text.contains("s3cret"), "{text}");
+            assert!(text.contains("127.0.0.1:1"), "{text}");
+        }
     }
 }

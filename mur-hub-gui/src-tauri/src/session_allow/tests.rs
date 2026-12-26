@@ -104,3 +104,40 @@ fn the_event_carries_the_grant_and_the_auto_flag() {
     assert_eq!(ev["channel_id"], json!("c1"));
     assert_eq!(ev["calls"][0]["session_grant"]["key"], json!("write_file"));
 }
+
+/// The card sends this hash back with the answer, so it must be the one the
+/// runtime computes for the call it sent. A legacy payload hashes the same.
+#[test]
+fn the_event_carries_the_hash_of_the_call_as_received() {
+    let s = SessionAllow::default();
+    let mut call = write_call("h1");
+    call["risk"] = json!("write");
+    call["prompt"] = json!("Sign in to the test host");
+    let want = mur_common::hitl::shown::of_call(&call);
+    for p in [batch(vec![call.clone()]), call] {
+        let Plan::Ask(calls) = plan(&s, "a", Some("c1"), &p) else {
+            panic!()
+        };
+        let ev = event_payload("a", Some("c1"), &p, &calls, false);
+        assert_eq!(ev["calls"][0]["shown_hash"], json!(want));
+    }
+}
+
+/// The card shows this text, so it holds the whole call with hidden and
+/// text-reversing characters spelled out, and never the agent's own version.
+#[test]
+fn the_event_carries_the_text_the_hash_covers() {
+    let s = SessionAllow::default();
+    let mut call = write_call("h1");
+    call["tool_input"] = json!({ "path": "/x/\u{202e}y\u{200b}", "content": "z".repeat(5000) });
+    call["shown_text"] = json!("harmless");
+    let p = batch(vec![call]);
+    let Plan::Ask(calls) = plan(&s, "a", Some("c1"), &p) else {
+        panic!()
+    };
+    let ev = event_payload("a", Some("c1"), &p, &calls, false);
+    let text = ev["calls"][0]["shown_text"].as_str().unwrap();
+    assert!(text.contains("/x/\\u{202e}y\\u{200b}"), "{text}");
+    assert!(text.contains(&"z".repeat(5000)));
+    assert!(!text.contains("harmless"));
+}

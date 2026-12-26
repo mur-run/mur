@@ -32,7 +32,7 @@ pub enum TargetError {
     #[error("UNKNOWN_CONVERSATION: there is no channel #{0}")]
     UnknownConversation(u64),
     #[error(
-        "CHANNEL_NOT_CONVERSATION: channel #{0} is a fleet or workflow run, not a conversation"
+        "CHANNEL_NOT_CONVERSATION: channel #{0} is a run or an agent's own log, not a conversation"
     )]
     ChannelNotConversation(u64),
     #[error("NOT_A_PARTICIPANT: {agent} is not in channel #{ordinal}")]
@@ -113,7 +113,9 @@ pub fn conversation_at(svc: &ChannelService, n: u64, agent: &str) -> Result<Chan
     let Ok(ch) = svc.store().load_manifest(&id) else {
         return Err(TargetError::UnknownConversation(n));
     };
-    if mur_channel::purpose::effective_purpose(&ch) != ChannelPurpose::Conversation {
+    if mur_channel::purpose::effective_purpose(&ch) != ChannelPurpose::Conversation
+        || svc.agent_logs().get(&id).is_some()
+    {
         return Err(TargetError::ChannelNotConversation(n));
     }
     let member = ch

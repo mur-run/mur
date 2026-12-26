@@ -14,6 +14,7 @@ mod help_coverage_tests;
 mod hitl_key_tests;
 mod jobs_turn_tests;
 mod manage_bg_tests;
+mod model_refusal_tests;
 mod monitor_shortcut_tests;
 mod notify_tests;
 mod paste_newline_tests;

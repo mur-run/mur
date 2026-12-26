@@ -1,8 +1,8 @@
 //! A2A method `hitl/shadow_skip` (shadow-skip spec §6.3): the TUI records
 //! that an in-scope gate got no shadow verdict, and why.
 //!
-//! Same contract as `hitl/shadow_verdict`: audit-only `Note`, approval-token
-//! holder only, and everything about the call comes from the registry. For a
+//! Same contract as `hitl/shadow_verdict`: audit-only `Note`, owner's proof
+//! required, and everything about the call comes from the registry. For a
 //! call the gate excluded, the reason is the gate's; a `reason` in params is
 //! ignored. For an eligible call, the CLI names why it did not judge it.
 
@@ -13,7 +13,7 @@ use mur_common::hitl::reviewer::{HitlShadowSkip, ShadowOutcome, SkipReason};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::hitl_shadow::check_token;
+use super::hitl_shadow::check_proof;
 use crate::hitl::authority::ApprovalAuthority;
 use crate::hitl::reviewer_registry::{Peek, Registered, ReviewerRegistry};
 use crate::hitl::store::ChannelDecisionStore;
@@ -48,8 +48,8 @@ impl HitlShadowSkipHandler {
 
 #[async_trait]
 impl MethodHandler for HitlShadowSkipHandler {
-    async fn handle(&self, p: Option<Value>, _c: &RequestContext) -> Result<Value, HandlerError> {
-        let p = check_token(&self.authority, p)?;
+    async fn handle(&self, p: Option<Value>, c: &RequestContext) -> Result<Value, HandlerError> {
+        let p = check_proof(&self.authority, p, c)?;
         let q: Params =
             serde_json::from_value(p).map_err(|e| HandlerError::InvalidParams(e.to_string()))?;
         // Read the kind before taking: a request that is wrong for this kind

@@ -417,6 +417,12 @@ async fn streamed_text_survives_a_later_llm_failure_in_the_same_turn() {
         streamed.push_str(&d.text);
     }
     assert!(streamed.contains(TABLE), "table must have reached the user");
+    // So must the news that it was cut short, and why.
+    assert!(
+        streamed.contains(crate::llm::LLM_FAILED_TRUNCATION_MARKER)
+            && streamed.contains("empty streamed response"),
+        "{streamed}"
+    );
 
     // The turn settles on what the user saw, marked as cut short.
     let TaskOutcome::Completed(task) = outcome else {
@@ -678,11 +684,7 @@ async fn loop_ends_on_end_turn_no_tools() {
     use crate::llm::stub::SequenceLlm;
     let llm = SequenceLlm::new(vec![end_turn_response("Completed.")]);
     let (notif_tx, _rx) = tokio::sync::mpsc::channel(16);
-    let pa: Arc<
-        tokio::sync::Mutex<
-            HashMap<String, tokio::sync::oneshot::Sender<crate::hitl::HitlDecision>>,
-        >,
-    > = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    let pa = empty_pending_approvals();
     let runner = Arc::new(
         TaskRunner::with_llm(Arc::new(llm))
             .with_pending_approvals(pa)

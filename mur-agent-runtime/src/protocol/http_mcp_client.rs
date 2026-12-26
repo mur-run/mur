@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 use super::mcp_client::{InitializeInfo, McpError, ToolInfo};
 use super::mcp_sse::{jsonrpc_result_for, parse_sse_events};
-use crate::sandbox::reqwest_guard::{GuardedHttpClient, HostGuard};
+use crate::sandbox::reqwest_guard::{GuardedHttpClient, HostGuard, error_with_origin};
 
 const PROTOCOL_VERSION: &str = "2025-06-18";
 
@@ -286,7 +286,7 @@ impl HttpMcpClient {
             let resp = req
                 .send()
                 .await
-                .map_err(|e| McpError::Transport(e.to_string()))?;
+                .map_err(|e| McpError::Transport(error_with_origin(&e)))?;
             if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
                 // Attempt one refresh if we have refresh material and haven't
                 // already retried. Avoids an infinite refresh loop.
@@ -326,7 +326,7 @@ impl HttpMcpClient {
             let body = resp
                 .text()
                 .await
-                .map_err(|e| McpError::Transport(e.to_string()))?;
+                .map_err(|e| McpError::Transport(error_with_origin(&e)))?;
             let events = parse_sse_events(&body);
             // Check for a JSON-RPC error in the matched event.
             if let Some(ev) = events

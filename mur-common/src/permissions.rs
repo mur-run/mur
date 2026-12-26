@@ -186,10 +186,13 @@ impl GrantStore {
     }
 
     pub fn load(&mut self) -> std::io::Result<()> {
-        if !self.grants_path.exists() {
-            return Ok(());
-        }
-        let bytes = std::fs::read(&self.grants_path)?;
+        // Only a missing file means "no grants"; any other failure may be
+        // hiding a stored Deny, so it is reported.
+        let bytes = match std::fs::read(&self.grants_path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
         let file: GrantsFile = serde_yaml_ng::from_slice(&bytes)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         self.cache.clear();

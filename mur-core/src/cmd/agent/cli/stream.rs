@@ -11,10 +11,11 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
+use mur_common::hitl::TOOL_HITL_RESPOND_METHOD;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
-use crate::a2a_dial::{DialMode, dial_message_streaming, dial_method};
+use crate::a2a_dial::{DialMode, dial_answer, dial_message_streaming, dial_method};
 
 /// Bounded capacity of the worker→UI event channel. Deltas are tiny and the UI
 /// drains them every frame; this only bounds a runaway burst.
@@ -125,6 +126,9 @@ pub enum StreamMsg {
         timeout_ms: u64,
         reason: crate::a2a_dial::ParkReason,
     },
+    /// The turn waits for an earlier one in its conversation, or stopped
+    /// waiting.
+    Queued { task_id: String, queued: bool },
     /// An approval shown here was answered in another window; `None` = it
     /// stopped waiting and how is not known.
     HitlElsewhere {
@@ -177,7 +181,8 @@ impl StreamMsg {
             | StreamMsg::StepStarted { task_id, .. }
             | StreamMsg::StepCompleted { task_id, .. }
             | StreamMsg::StepTokens { task_id, .. }
-            | StreamMsg::ApprovalExtended { task_id, .. } => Some(task_id),
+            | StreamMsg::ApprovalExtended { task_id, .. }
+            | StreamMsg::Queued { task_id, .. } => Some(task_id),
             StreamMsg::Note(_)
             | StreamMsg::Denied(_)
             | StreamMsg::EgressDenied(_)
@@ -241,6 +246,9 @@ pub struct HitlRequest {
     /// it fails [`checked_track_root`]; the reviewer then narrows (skips),
     /// never falling back to the cwd.
     pub track_root: Option<std::path::PathBuf>,
+    /// The part of the prompt the answer is signed for
+    /// (`mur_common::hitl::shown::fields`), as the runtime sent it.
+    pub call: Value,
 }
 
 impl HitlRequest {
@@ -253,6 +261,12 @@ impl HitlRequest {
             Some(&self.tool_input),
             self.declared_risk,
         )
+    }
+
+    /// The hash sent back with the answer, so the runtime can tell the answer
+    /// was given to this call.
+    pub fn shown(&self) -> String {
+        mur_common::hitl::shown::of_call(&self.call)
     }
 
     /// Time left before the runtime denies this request on its own.
@@ -282,6 +296,7 @@ impl HitlRequest {
             .flatten()
             .and_then(checked_track_root);
         Self {
+            call: mur_common::hitl::shown::fields(&v),
             hitl_id: v
                 .get("hitl_id")
                 .and_then(Value::as_str)
@@ -310,14 +325,10 @@ impl HitlRequest {
         // One deadline for the whole batch: the runtime sends `timeout_ms`
         // once, at the top level, and waits on every call against it.
         let deadline = deadline_from(&v, std::time::Instant::now());
-        match v.get("calls").and_then(Value::as_array) {
-            Some(calls) if !calls.is_empty() => calls
-                .iter()
-                .cloned()
-                .map(|c| Self::from_value(c, deadline))
-                .collect(),
-            _ => vec![Self::from_value(v, deadline)],
-        }
+        gated_calls(&v)
+            .into_iter()
+            .map(|c| Self::from_value(c.clone(), deadline))
+            .collect()
     }
 }
 
@@ -486,6 +497,9 @@ pub fn spawn_stream(
                             step_id,
                             tokens,
                         },
+                        crate::a2a_dial::StepEvent::Queued { task_id, queued } => {
+                            StreamMsg::Queued { task_id, queued }
+                        }
                         crate::a2a_dial::StepEvent::EgressDenied(ev) => StreamMsg::EgressDenied(ev),
                         crate::a2a_dial::StepEvent::ApprovalExtended {
                             task_id,
@@ -535,70 +549,60 @@ pub fn spawn_stream(
 /// recording who. Build the params here rather than inline so both CLI senders
 /// stay in step.
 ///
-/// An allow also carries the home's approval token
-/// (`mur_common::hitl::approval_token`); the runtime refuses an allow without
-/// it. A token that cannot be read is not fatal here — the allow goes out bare
-/// and the runtime's refusal names the cause.
+/// `shown` is the hash of what the person, or the lane that answered for
+/// them, was looking at (`mur_common::hitl::shown`). The runtime refuses an
+/// allow whose hash is not the waiting call's.
+///
+/// Send these with [`crate::a2a_dial::dial_answer`], which signs them.
 pub(crate) fn hitl_respond_params(
-    home: &Path,
     hitl_id: &str,
     allow: bool,
     surface: &str,
+    shown: &str,
 ) -> serde_json::Value {
-    let mut p = json!({ "hitl_id": hitl_id, "allow": allow, "surface": surface });
-    // Allow and deny alike: the runtime records a deny's surface (and so
-    // remembers it as the owner's decision) only when it is authenticated (#2637).
-    with_approval_token(home, &mut p);
-    p
+    json!({
+        "hitl_id": hitl_id,
+        "allow": allow,
+        "surface": surface,
+        mur_common::hitl::shown::PARAM: shown,
+    })
 }
 
-/// Add the home's approval token to `params`, if one exists. Shared by
-/// `tool/hitl_respond` (allow and deny, #2637) and `hitl/shadow_verdict` (always: the
-/// runtime refuses evidence without it, though it approves nothing).
-pub(crate) fn with_approval_token(home: &Path, params: &mut Value) {
-    use mur_common::hitl::approval_token;
-    match approval_token::read(home) {
-        Ok(Some(t)) => {
-            if let Some(obj) = params.as_object_mut() {
-                obj.insert(approval_token::PARAM.to_string(), Value::String(t));
-            }
-        }
-        Ok(None) => {}
-        Err(e) => {
-            tracing::warn!(error = %e, "could not read the HITL approval token; sending without it")
-        }
+/// The gated calls of one `tool/approval_needed` notification, each with its
+/// own `hitl_id`. The top-level fields only mirror `calls[0]`, for runtimes
+/// and clients that predate `calls`: answering just those leaves every other
+/// call to the runtime's timeout.
+pub(crate) fn gated_calls(params: &Value) -> Vec<&Value> {
+    match params.get("calls").and_then(Value::as_array) {
+        Some(calls) if !calls.is_empty() => calls.iter().collect(),
+        _ => vec![params],
     }
 }
 
-/// What a tool-approval prompt outside the TUI needs to show: the effective
-/// tier (#1600: the declared `risk:` only raises it), whether that tier is
-/// within the auto ceiling, and the same one-line summary plain mode prints.
-/// One place, so `mur fleet review`'s prompt cannot drift from `murmur`'s.
-pub(crate) fn tool_tier_and_summary(
-    hitl: &serde_json::Value,
-) -> (mur_common::hitl::RiskTier, bool, String) {
-    let tool = hitl
+/// The effective tier of a gated call (#1600: the declared `risk:` only raises
+/// it), and whether that tier is within the auto ceiling. One place, so the
+/// `mur fleet review` prompt cannot drift from `murmur --plain`.
+pub(crate) fn call_tier(call: &Value) -> (mur_common::hitl::RiskTier, bool) {
+    let tool = call
         .get("tool_name")
-        .and_then(serde_json::Value::as_str)
+        .and_then(Value::as_str)
         .unwrap_or("tool");
-    let declared = hitl
+    let declared = call
         .get("risk")
         .and_then(|r| serde_json::from_value(r.clone()).ok());
-    let tier = super::tool_tier::effective_tier(tool, hitl.get("tool_input"), declared);
-    let width = crossterm::terminal::size()
-        .map(|(w, _)| w)
-        .unwrap_or(super::call_summary::ASSUMED_WIDTH);
-    let summary = super::call_summary::approval_summary(
-        tool,
-        hitl.get("tool_input").unwrap_or(&serde_json::Value::Null),
-        width,
-        super::call_summary::ApprovalFrame::Transcript,
-    );
-    (
-        tier,
-        mur_common::hitl::tier_may_be_granted(tier),
-        super::scrub::scrub_str(&summary).into_owned(),
-    )
+    let tier = super::tool_tier::effective_tier(tool, call.get("tool_input"), declared);
+    (tier, mur_common::hitl::tier_may_be_granted(tier))
+}
+
+/// The call a person is asked to approve at a plain prompt, in full: there is
+/// no card to read the rest of a long command on, and the answer carries the
+/// hash of all of it. `shown::render` escapes everything that could disguise
+/// the call, so this needs no scrubbing.
+pub(crate) fn call_text(call: &Value) -> String {
+    mur_common::hitl::shown::render(call)
+        .lines()
+        .map(|line| format!("    {line}\n"))
+        .collect()
 }
 
 /// Answer a pending HITL request on a fresh connection. Does not block the
@@ -609,14 +613,14 @@ pub async fn respond_hitl(
     hitl_id: String,
     allow: bool,
     surface: &'static str,
+    shown: String,
 ) -> Result<()> {
     tokio::task::spawn_blocking(move || {
-        dial_method(
+        dial_answer(
             &home,
             &agent,
-            "tool/hitl_respond",
-            hitl_respond_params(&home, &hitl_id, allow, surface),
-            DialMode::RequireRunning,
+            TOOL_HITL_RESPOND_METHOD,
+            hitl_respond_params(&hitl_id, allow, surface, &shown),
         )
     })
     .await??;

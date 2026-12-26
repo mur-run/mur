@@ -17,6 +17,11 @@ export function expandBatch(p: HitlBatchPayload): HitlRequest[] {
       tool_name: c.tool_name,
       tool_input: c.tool_input,
       action_hash: c.action_hash,
+      shown_hash: c.shown_hash,
+      shown_text: c.shown_text,
+      // Only the call's own prompt: `shown_hash` does not cover the batch's,
+      // so showing that one would let a relay put any text on the card.
+      prompt: c.prompt ?? "",
       session_grant: c.session_grant,
     }));
   }
@@ -27,9 +32,23 @@ export function expandBatch(p: HitlBatchPayload): HitlRequest[] {
       tool_name: p.tool_name,
       tool_input: p.tool_input,
       action_hash: p.action_hash,
+      shown_hash: p.shown_hash,
+      shown_text: p.shown_text,
       session_grant: p.session_grant,
     },
   ];
+}
+
+/** How a card ended when this window's answer was not the one that counted. */
+export type SettledElsewhere = "allowedElsewhere" | "deniedElsewhere" | "closed";
+
+/** Read a refused answer. `null` = the call may still be waiting, so the card
+ *  must stay open. The texts are the runtime's `HandlerError` messages. */
+export function settledElsewhere(err: string): SettledElsewhere | null {
+  const answered = err.match(/approval already answered: (approved|denied)/);
+  if (answered) return answered[1] === "approved" ? "allowedElsewhere" : "deniedElsewhere";
+  // The window closed, but this error does not say how.
+  return err.includes("approval expired: ") ? "closed" : null;
 }
 
 /** `mcp__srv__tool` → `tool`; anything else unchanged. */
