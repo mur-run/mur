@@ -304,6 +304,10 @@ pub struct App {
     /// True while the terminal is focused. Driven by crossterm focus events;
     /// used to suppress notifications while the user is watching.
     pub focused: bool,
+    /// False from a `--resume` until the user does something here or the
+    /// terminal reports focus: `focused` is only assumed at startup, and a
+    /// pane opened in the background must not count as read.
+    pub attended: bool,
     /// Wall-clock instant when the current agent turn began (set in
     /// `begin_user_turn`, cleared in `finish_agent_turn` / `fail_turn`).
     pub turn_started: Option<std::time::Instant>,
@@ -564,6 +568,7 @@ impl App {
             // FocusLost. (Terminals that don't report focus stay `true` → no
             // notifications, which is the safe default.)
             focused: true,
+            attended: true,
             turn_started: None,
             turn_queued: false,
             open_items_fp: None,
