@@ -217,7 +217,7 @@ fn a_line_prompt_prints_everything_the_answer_signs() {
         "tool_name": "bash", "risk": "destructive", "prompt": "why",
         "tool_input": { "command": command, "cwd": "/srv/live" },
     });
-    let (_, _, text) = tool_tier_and_call(&call);
+    let text = call_text(&call);
     for part in [
         "x".repeat(500).as_str(),
         "rm -rf ~/work\\u{202e}",

@@ -46,6 +46,7 @@ mod hitl_elsewhere;
 mod input;
 mod jobs_cmd;
 mod key_dispatch;
+mod live;
 mod login;
 mod manage;
 mod markdown;
@@ -542,6 +543,15 @@ fn open_overlay(app: &mut App, text: String, title: Option<String>) {
     // actual EnterAlternateScreen before the next draw.
     app.render_mode = RenderMode::Fullscreen;
     app.needs_full_redraw = true;
+}
+
+/// Close what [`open_overlay`] opened; the conversation is in view again.
+fn close_overlay(app: &mut App) {
+    app.overlay_open = false;
+    app.overlay_text = None;
+    app.overlay_title = None;
+    leave_fullscreen(app);
+    app.read_if_in_view();
 }
 
 /// Write `cli.skin = name` to `~/.mur/config.yaml` atomically.

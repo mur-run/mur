@@ -12,6 +12,8 @@ use mur_channel::ChannelService;
 use mur_common::channel::{ChannelActor, ChannelEvent, EventKind};
 use serde::{Deserialize, Serialize};
 
+use super::live::{LiveBatch, LiveTail};
+
 /// In-memory shape consumed by `App::load_history`. (No longer a JSONL line.)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TurnRecord {
@@ -74,6 +76,14 @@ pub struct Session {
     agent: String,
     /// `~/.mur` root — needed to resolve the agent's signing identity (v3d).
     home: PathBuf,
+    /// What others write into this channel while it is on screen.
+    live: LiveTail,
+    /// Shown while the pane was not in view, so not read yet.
+    shown_unread: Option<u64>,
+    /// Why a written event could not be sealed, until the pane says so.
+    unsealed: Option<String>,
+    /// The pane was told once; the next failures have the same cause.
+    unsealed_said: bool,
 }
 
 impl Session {
@@ -85,6 +95,10 @@ impl Session {
             channel_id: None,
             agent: agent.to_string(),
             home: home.to_path_buf(),
+            live: LiveTail::fresh(),
+            shown_unread: None,
+            unsealed: None,
+            unsealed_said: false,
         })
     }
 
@@ -110,6 +124,10 @@ impl Session {
             channel_id: Some(channel_id.to_string()),
             agent: agent.to_string(),
             home: home.to_path_buf(),
+            live: LiveTail::idle(),
+            shown_unread: None,
+            unsealed: None,
+            unsealed_said: false,
         })
     }
 
@@ -241,36 +259,110 @@ impl Session {
                 ChannelActor::System,
             )),
         };
-        let ev = match author {
+        let written = match author {
             None => crate::human_writer::append_as_human(
                 &self.svc, &self.home, &id, kind, payload, idem,
-            )?,
+            ),
             Some(author) => crate::channel_writer::append_as_writer(
                 &self.svc, &self.home, &id, author, kind, payload, idem,
-            )?,
+            ),
         };
-        Ok(ev.seq)
+        let seq = self.landed(written, kind)?;
+        self.live.wrote(seq);
+        Ok(seq)
+    }
+
+    /// The seq a write of `kind` got. When the line is in the log and only the
+    /// signed head lags, that is a write, not a failure (`AnchorLagError`);
+    /// why is kept for [`Self::take_unsealed`]. `kind` tells it from the owner
+    /// record a first typed line enrolls before itself: when that one lags,
+    /// the event itself was never written.
+    fn landed(
+        &mut self,
+        written: Result<mur_common::channel::ChannelEvent>,
+        kind: EventKind,
+    ) -> Result<u64> {
+        match written {
+            Ok(ev) => Ok(ev.seq),
+            Err(e) => match e.downcast_ref::<mur_channel::anchor::AnchorLagError>() {
+                Some(lag) if lag.event.kind == kind => {
+                    self.unsealed = Some(format!("{:#}", lag.source));
+                    Ok(lag.event.seq)
+                }
+                _ => Err(e),
+            },
+        }
+    }
+
+    /// Why the last write could not be sealed. `Some` once per session.
+    pub fn take_unsealed(&mut self) -> Option<String> {
+        let why = self.unsealed.take()?;
+        (!std::mem::replace(&mut self.unsealed_said, true)).then_some(why)
+    }
+
+    /// The transcript shows this channel up to `seq` ([`load_upto`]): tail it
+    /// from there.
+    pub fn tail_from(&mut self, seq: Option<u64>) {
+        self.live.shown_upto(seq);
+    }
+
+    /// When the live tail wants its next poll. `None` = nothing to tail: no
+    /// channel yet, or one whose position on screen is not known.
+    pub fn next_live_poll(&self) -> Option<std::time::Instant> {
+        self.channel_id.as_ref()?;
+        self.live.next_poll()
+    }
+
+    /// Messages other writers appended since the last poll. An error stops the
+    /// tail, so an unreadable log is reported once and not every poll.
+    pub fn poll_live(&mut self, now: std::time::Instant) -> Result<LiveBatch> {
+        let Some(id) = &self.channel_id else {
+            return Ok(LiveBatch::default());
+        };
+        let batch = self.live.drain(&self.home, id, &self.agent, now);
+        if batch.is_err() {
+            self.live.stop();
+        }
+        batch
+    }
+
+    /// The pane now shows this channel up to `seq`. Only a pane in view has
+    /// been read (`ChannelService::mark_read`); otherwise it counts as read
+    /// when it comes back into view ([`Self::read_shown`]).
+    pub fn shown(&mut self, seq: u64, in_view: bool) {
+        self.shown_unread = Some(seq);
+        if in_view {
+            self.read_shown();
+        }
+    }
+
+    /// Record as read what was shown since the last call. Best effort; the
+    /// index is a view.
+    pub fn read_shown(&mut self) {
+        if let (Some(id), Some(seq)) = (&self.channel_id, self.shown_unread.take()) {
+            let _ = self.svc.mark_read(id, seq);
+        }
     }
 
     /// Withdraw the user event at `target_seq` from the history the model
     /// reads (retract spec §4.4): one signed `Retract`, keyed so a retried
     /// append is a no-op. The original line stays on disk.
-    pub fn retract(&self, channel_id: &str, target_seq: u64) -> Result<u64> {
+    pub fn retract(&mut self, channel_id: &str, target_seq: u64) -> Result<u64> {
         let payload = mur_common::channel::RetractPayload {
             target_seq,
             reason: mur_common::channel::RetractReason::Cancelled,
         };
         // Signed by the same human key as the turn it withdraws: a retract
         // is honoured only when its actor equals the target's.
-        let ev = crate::human_writer::append_as_human(
+        let written = crate::human_writer::append_as_human(
             &self.svc,
             &self.home,
             channel_id,
             EventKind::Retract,
             serde_json::to_value(payload)?,
             Some(mur_common::channel::retract_idempotency_key(target_seq)),
-        )?;
-        Ok(ev.seq)
+        );
+        self.landed(written, EventKind::Retract)
     }
 }
 
@@ -303,7 +395,7 @@ fn suggestions_to_json(suggested: &[super::suggest::Suggestion]) -> serde_json::
     )
 }
 
-fn event_to_turn(ev: &ChannelEvent) -> TurnRecord {
+pub(super) fn event_to_turn(ev: &ChannelEvent) -> TurnRecord {
     let text = ev
         .payload
         .get("text")
