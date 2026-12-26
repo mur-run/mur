@@ -15,6 +15,512 @@ pub fn error_with_origin(e: &reqwest::Error) -> String {
 pub fn url_origin(raw: &str) -> String {
     match reqwest::Url::parse(raw).map(|u| u.origin()) {
         Ok(origin) if origin.is_tuple() => origin.ascii_serialization(),
-        _ => "(not a valid http URL)".into(),
+        Ok(_) => "(URL with an unsupported scheme)".into(),
+        Err(_) => "(invalid URL)".into(),
+    }
+}
+
+/// Longest error reply worth repeating in a message, in characters.
+const ERROR_BODY_MAX: usize = 500;
+
+/// How much of a reply is looked at, in bytes. Far more than is shown, so that
+/// masking works on whole keys, yet a huge reply costs little.
+pub(super) const ERROR_BODY_SCAN_MAX: usize = 64 * 1024;
+
+/// How close to the end of a scan that stopped early, in bytes, an escape may
+/// have been cut in half. Fits a four-byte character escaped more than once.
+const SCAN_CUT_MARGIN: usize = 64;
+
+/// How much of a secret must appear before it is masked. A proxy may cut a
+/// long URL short, so a leading part counts; anything shorter than this would
+/// also match ordinary words.
+const MIN_SECRET_PART: usize = 8;
+
+/// How many times text may be escaped, one escape inside another, and still
+/// be recognised.
+const MAX_ESCAPE_LAYERS: usize = 8;
+
+/// Longest HTML entity looked for, such as `&#x10ffff;`.
+const MAX_ENTITY_LEN: usize = 10;
+
+const MASK: &str = "[redacted]";
+
+/// The body of an error reply, safe to log. An error page often repeats the
+/// URL it was asked for, so whatever `base_url` holds beyond its origin is
+/// masked, and so is each of `secrets`. Masking comes before shortening: the
+/// other way round, the cut could leave part of a key that no longer matches.
+pub fn error_body(body: &str, base_url: &str, secrets: &[&str]) -> String {
+    let scanned = &body[..body.floor_char_boundary(ERROR_BODY_SCAN_MAX)];
+    let cut = scanned.len() < body.len();
+    let masked = mask(scanned, cut, &secret_forms(base_url, secrets));
+    if masked.chars().count() + usize::from(cut) > ERROR_BODY_MAX {
+        let start: String = masked.chars().take(ERROR_BODY_MAX - 1).collect();
+        format!("{start}…")
+    } else if cut {
+        format!("{masked}…")
+    } else {
+        masked
+    }
+}
+
+/// What to look for: each secret as written, and with each layer of escapes
+/// undone.
+fn secret_forms(base_url: &str, secrets: &[&str]) -> Vec<Vec<char>> {
+    let mut texts: Vec<&str> = secrets.to_vec();
+    let url = reqwest::Url::parse(base_url).ok();
+    if let Some(url) = &url {
+        // A password is always a secret. The other parts may be ordinary
+        // words such as `v1`, so short ones are left readable.
+        texts.extend(url.password());
+        let query = url.query().unwrap_or_default().split('&');
+        let values = query.map(|pair| pair.split_once('=').map_or(pair, |(_, value)| value));
+        texts.extend(
+            std::iter::once(url.username())
+                .chain(url.path().split('/'))
+                .chain(values)
+                .filter(|part| url_decoded_len(part) >= MIN_SECRET_PART),
+        );
+    }
+    let mut forms: Vec<Vec<char>> = texts
+        .into_iter()
+        .flat_map(|text| layers(&text.chars().collect::<Vec<_>>()))
+        .map(|layer| read(&layer, 0).map(|step| step.c).collect())
+        .filter(|form: &Vec<char>| !form.is_empty())
+        .collect();
+    forms.sort_unstable();
+    forms.dedup();
+    forms
+}
+
+/// Length of a URL part's real value. Undoing more than the URL's own escapes
+/// could make a long key look like a short word.
+fn url_decoded_len(part: &str) -> usize {
+    let layer = literal(&part.chars().collect::<Vec<_>>());
+    let (mut i, mut len) = (0, 0);
+    while let Some(step) = layer.get(i) {
+        i = percent_at(&layer, i).unwrap_or(*step).next;
+        len += 1;
+    }
+    len
+}
+
+/// What reading from one position gives: a character, and where to read on.
+#[derive(Clone, Copy, PartialEq)]
+struct Step {
+    c: char,
+    next: usize,
+}
+
+/// One [`Step`] for every position in a text, including those inside an
+/// escape: in `%ABCD` a key may start at the `A`.
+type Layer = Vec<Step>;
+
+fn literal(text: &[char]) -> Layer {
+    let step = |(i, &c)| Step { c, next: i + 1 };
+    text.iter().enumerate().map(step).collect()
+}
+
+/// `text` as written, then with its URL, JSON and HTML escapes undone once,
+/// twice and so on. A server may repeat a key in any of these, or in one
+/// inside another, so every layer is compared instead of listing every
+/// spelling.
+fn layers(text: &[char]) -> Vec<Layer> {
+    let mut layers = vec![literal(text)];
+    for _ in 0..MAX_ESCAPE_LAYERS {
+        let last = &layers[layers.len() - 1];
+        let next: Layer = (0..last.len())
+            .map(|i| escape_at(last, i).unwrap_or(last[i]))
+            .collect();
+        if next == *last {
+            break;
+        }
+        layers.push(next);
+    }
+    layers
+}
+
+fn read(layer: &[Step], from: usize) -> impl Iterator<Item = Step> + '_ {
+    let first = layer.get(from).copied();
+    std::iter::successors(first, move |step| layer.get(step.next).copied())
+}
+
+/// The character that an escape at `i` stands for.
+fn escape_at(layer: &[Step], i: usize) -> Option<Step> {
+    match layer[i].c {
+        // A space in a query.
+        '+' => Some(Step { c: ' ', ..layer[i] }),
+        '%' => percent_at(layer, i),
+        '\\' => json_at(layer, i),
+        '&' => entity_at(layer, i),
+        _ => None,
+    }
+}
+
+/// `%XX`, or as many of them as one UTF-8 character takes.
+fn percent_at(layer: &[Step], i: usize) -> Option<Step> {
+    let byte = |i: usize| {
+        let percent = layer.get(i).filter(|step| step.c == '%')?;
+        let (value, next) = hex(layer, percent.next, 2)?;
+        Some((value as u8, next))
+    };
+    let (first, after_first) = byte(i)?;
+    let width = match first {
+        0xC0..=0xDF => 2,
+        0xE0..=0xEF => 3,
+        0xF0..=0xF7 => 4,
+        _ => 1,
+    };
+    let whole = || {
+        let (mut bytes, mut next) = (vec![first], after_first);
+        while bytes.len() < width {
+            let (more, after) = byte(next)?;
+            bytes.push(more);
+            next = after;
+        }
+        let c = std::str::from_utf8(&bytes).ok()?.chars().next()?;
+        Some(Step { c, next })
+    };
+    // A byte that is not UTF-8 still needs one form for `%ff` and `%FF`.
+    Some(whole().unwrap_or(Step {
+        c: char::from(first),
+        next: after_first,
+    }))
+}
+
+fn json_at(layer: &[Step], i: usize) -> Option<Step> {
+    let kind = *layer.get(layer[i].next)?;
+    let c = match kind.c {
+        '/' | '"' | '\\' => kind.c,
+        'n' => '\n',
+        'r' => '\r',
+        't' => '\t',
+        'b' => '\u{8}',
+        'f' => '\u{c}',
+        'u' => return json_unicode_at(layer, i),
+        _ => return None,
+    };
+    Some(Step { c, ..kind })
+}
+
+/// `\uXXXX`, or two of them for a character that UTF-16 writes as a pair.
+fn json_unicode_at(layer: &[Step], i: usize) -> Option<Step> {
+    let unit = |i: usize| {
+        let mut start = read(layer, i);
+        let slash = start.next()?.c == '\\';
+        let u = start.next().filter(|step| slash && step.c == 'u')?;
+        hex(layer, u.next, 4)
+    };
+    let (first, next) = unit(i)?;
+    if let Some(c) = char::from_u32(first) {
+        return Some(Step { c, next });
+    }
+    let (second, next) = unit(next)?;
+    let c = char::decode_utf16([first as u16, second as u16]).next()?;
+    Some(Step { c: c.ok()?, next })
+}
+
+fn entity_at(layer: &[Step], i: usize) -> Option<Step> {
+    let mut name = String::new();
+    let mut steps = read(layer, i).take(MAX_ENTITY_LEN).skip(1);
+    let next = loop {
+        let step = steps.next()?;
+        if step.c == ';' {
+            break step.next;
+        }
+        name.push(step.c);
+    };
+    let c = match name.as_str() {
+        "amp" => '&',
+        "quot" => '"',
+        "apos" => '\'',
+        "lt" => '<',
+        "gt" => '>',
+        _ => {
+            let number = name.strip_prefix('#')?;
+            let code = match number.strip_prefix(['x', 'X']) {
+                Some(digits) => u32::from_str_radix(digits, 16),
+                None => number.parse(),
+            };
+            char::from_u32(code.ok()?)?
+        }
+    };
+    Some(Step { c, next })
+}
+
+/// The number that `digits` hex digits from `i` on make, and where they end.
+fn hex(layer: &[Step], i: usize, digits: usize) -> Option<(u32, usize)> {
+    let mut steps = read(layer, i);
+    (0..digits).try_fold((0, i), |(n, _), _| {
+        let step = steps.next()?;
+        Some((n * 16 + step.c.to_digit(16)?, step.next))
+    })
+}
+
+/// `body` with every secret masked. `cut` says that more text followed: a
+/// secret that may go on past the end is then masked however little of it is
+/// here, because it was not the server that shortened it.
+fn mask(body: &str, cut: bool, secrets: &[Vec<char>]) -> String {
+    let (offsets, chars): (Vec<usize>, Vec<char>) = body.char_indices().unzip();
+    let layers = layers(&chars);
+    let unsure = if cut {
+        let margin = body.len().saturating_sub(SCAN_CUT_MARGIN);
+        offsets.partition_point(|&at| at < margin)
+    } else {
+        usize::MAX
+    };
+    // Where the text to mask from `start` on ends, if there is any.
+    let masked_to = |start: usize| {
+        if start >= unsure {
+            return Some(chars.len());
+        }
+        let all = layers
+            .iter()
+            .flat_map(|layer| secrets.iter().map(move |secret| (layer, secret)));
+        let ends = all.filter_map(|(layer, secret)| {
+            let (len, end) = matched(layer, start, secret);
+            if len == secret.len() || len >= MIN_SECRET_PART {
+                Some(end)
+            } else {
+                (end >= unsure).then_some(chars.len())
+            }
+        });
+        ends.max()
+    };
+    let offset = |i: usize| offsets.get(i).copied().unwrap_or(body.len());
+    let mut out = String::with_capacity(body.len());
+    let (mut copied, mut i) = (0, 0);
+    while i < chars.len() {
+        let Some(mut end) = masked_to(i) else {
+            i += 1;
+            continue;
+        };
+        out.push_str(&body[offset(copied)..offset(i)]);
+        out.push_str(MASK);
+        // A longer match may start inside this one: a key that begins with a
+        // repeated character also matches a little before its real start.
+        while i < end {
+            end = end.max(masked_to(i).unwrap_or(end));
+            i += 1;
+        }
+        copied = end;
+    }
+    out.push_str(&body[offset(copied)..]);
+    out
+}
+
+/// How many characters from `start` on are the same as in `secret`, and where
+/// they end.
+fn matched(layer: &[Step], start: usize, secret: &[char]) -> (usize, usize) {
+    read(layer, start)
+        .zip(secret)
+        .take_while(|(step, c)| step.c == **c)
+        .fold((0, start), |(len, _), (step, _)| (len + 1, step.next))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const KEY: &str = "k-must-not-leak";
+
+    #[test]
+    fn masks_each_part_of_the_url_that_can_hold_a_key() {
+        for base in [
+            format!("http://user:{KEY}@gw.test/v1"),
+            format!("http://{KEY}@gw.test/v1"),
+            format!("http://gw.test/{KEY}/v1"),
+            format!("http://gw.test/v1?key={KEY}"),
+            format!("http://gw.test/v1?{KEY}"),
+        ] {
+            let shown = error_body(&format!("bad gateway: {base}/embeddings"), &base, &[]);
+            assert!(!shown.contains(KEY), "{base}: {shown}");
+            assert!(shown.contains("bad gateway"), "{base}: {shown}");
+            assert!(shown.contains("gw.test"), "{base}: {shown}");
+        }
+    }
+
+    #[test]
+    fn a_short_password_is_masked_but_ordinary_path_words_are_not() {
+        let shown = error_body("v1: no model; pw abc", "http://u:abc@gw.test/v1", &[]);
+        assert_eq!(shown, "v1: no model; pw [redacted]");
+    }
+
+    #[test]
+    fn masks_a_key_that_the_server_cut_short() {
+        let shown = error_body("GET /?token=k-must-no... failed", "http://gw.test", &[KEY]);
+        assert_eq!(shown, "GET /?token=[redacted]... failed");
+    }
+
+    #[test]
+    fn masks_both_the_encoded_and_the_decoded_spelling() {
+        let body = "p%40ss+w0rd and p@ss+w0rd";
+        let shown = error_body(body, "http://u:p%40ss+w0rd@gw.test", &[]);
+        assert_eq!(shown, "[redacted] and [redacted]");
+        let shown = error_body("a%20b and a b", "http://gw.test", &["a b"]);
+        assert_eq!(shown, "[redacted] and [redacted]");
+    }
+
+    #[test]
+    fn a_key_across_the_length_limit_is_masked_before_the_cut() {
+        for lead in ERROR_BODY_MAX - KEY.len() - 1..=ERROR_BODY_MAX {
+            let body = format!("{}{KEY}{}", "é".repeat(lead), "x".repeat(50));
+            let shown = error_body(&body, "http://gw.test", &[KEY]);
+            assert!(!shown.contains("k-"), "{lead}: {shown}");
+            assert_eq!(shown.chars().count(), ERROR_BODY_MAX);
+        }
+    }
+
+    #[test]
+    fn masks_a_key_whatever_escaping_the_server_used() {
+        let base = "http://gw.test/v1?key=abc%2Fdefghijkl";
+        for seen in [
+            "abc/defghijkl",
+            r"abc\/defghijkl",
+            r"abc\\\/defghijkl",
+            r"abc\u002fdefghijkl",
+            "abc%2Fdefghijkl",
+            "abc%2fdefghijkl",
+            "abc%252Fdefghijkl",
+            "%61bc%2Fdefghijkl",
+            "abc&#x2F;defghijkl",
+            "abc&#47;defghijkl",
+        ] {
+            let shown = error_body(&format!("bad key {seen}!"), base, &[]);
+            assert_eq!(shown, "bad key [redacted]!", "{seen}");
+        }
+    }
+
+    #[test]
+    fn a_plus_and_a_space_are_the_same_in_a_key() {
+        for seen in [
+            "one two three",
+            "one+two+three",
+            "one%20two%20three",
+            "one%2Btwo%2bthree",
+        ] {
+            for base in [
+                "http://gw.test/?k=one+two+three",
+                "http://gw.test/?k=one%20two%20three",
+            ] {
+                assert_eq!(error_body(seen, base, &[]), "[redacted]", "{seen} {base}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_repeated_character_before_a_key_does_not_shift_the_mask() {
+        let key = "aaaaaaaaaSECRET";
+        let shown = error_body(&format!("x aaa{key} y"), "http://gw.test", &[key]);
+        assert_eq!(shown, "x [redacted] y");
+    }
+
+    #[test]
+    fn a_short_word_stays_readable_even_if_the_url_encodes_it() {
+        let shown = error_body("err: no model", "http://gw.test/%65%72%72", &[]);
+        assert_eq!(shown, "err: no model");
+    }
+
+    #[test]
+    fn masks_a_key_that_is_not_ascii_without_splitting_a_character() {
+        let base = "http://gw.test/v1?key=%E9%91%B0%E5%8C%99-long-enough";
+        let shown = error_body("é鑰匙-long-enoughé 鑰匙-long-enoé", base, &[]);
+        assert_eq!(shown, "é[redacted]é [redacted]é");
+    }
+
+    #[test]
+    fn text_that_only_looks_escaped_is_shown_as_it_was() {
+        let body = r"50% of a+b & c; \d %zz %e9 \u12 &#xZZ; &nope; 100%";
+        assert_eq!(error_body(body, "http://gw.test", &[KEY]), body);
+    }
+
+    #[test]
+    fn only_the_start_of_a_huge_body_is_looked_at() {
+        // One run of the key, so masking leaves less than the display limit.
+        let body = "k".repeat(ERROR_BODY_SCAN_MAX * 2);
+        let shown = error_body(&body, "http://gw.test", &["kkkkkkkk"]);
+        assert_eq!(shown, "[redacted]…");
+    }
+
+    #[test]
+    fn a_key_that_itself_looks_escaped_is_still_long_enough_to_mask() {
+        let base = "http://gw.test/v1?key=abc%252Fdef";
+        for seen in ["abc%2Fdef", "abc%252Fdef", r"ab\u0063%2Fdef"] {
+            let shown = error_body(&format!("bad key: {seen}"), base, &[]);
+            assert_eq!(shown, "bad key: [redacted]", "{seen}");
+        }
+    }
+
+    #[test]
+    fn text_before_a_key_cannot_swallow_its_start() {
+        for (body, key, want) in [
+            ("bad: %ABCDsecret123", "ABCDsecret123", "bad: %[redacted]"),
+            ("bad: %ABCD%2Fsecret", "ABCD/secret", "bad: %[redacted]"),
+            (r"bad: \nsecret123", "nsecret123", r"bad: \[redacted]"),
+            (r"bad: \u00e9secret12", "e9secret12", r"bad: \u00[redacted]"),
+        ] {
+            assert_eq!(error_body(body, "http://gw.test", &[key]), want);
+        }
+    }
+
+    #[test]
+    fn masks_every_json_escape_and_common_html_entity() {
+        for (seen, key) in [
+            (r"abc\uD83D\uDE00SECRET", "abc😀SECRET"),
+            (r"abc\\ud83d\\ude00SECRET", "abc😀SECRET"),
+            (r"a\nb\rc\td\be\fSECRET", "a\nb\rc\td\u{8}e\u{c}SECRET"),
+            ("a&lt;b&gt;c&apos;SECRET", "a<b>c'SECRET"),
+            ("a&amp;lt;b&quot;SECRET", "a<b\"SECRET"),
+        ] {
+            assert_eq!(error_body(seen, "http://gw.test", &[key]), MASK, "{seen}");
+        }
+    }
+
+    /// The long run collapses into one mask, which brings the end of the scan
+    /// into the part that is shown.
+    #[test]
+    fn a_key_across_the_scan_limit_does_not_show_its_start() {
+        for key in ["ABCDEFGH/SECRET", "PQ/RS"] {
+            for spelling in [key.to_string(), key.replace('/', "%252F")] {
+                for inside in 0..=spelling.len() + 1 {
+                    let lead = "a".repeat(ERROR_BODY_SCAN_MAX - inside);
+                    let body = format!("{lead}{spelling} and more");
+                    let shown = error_body(&body, "http://gw.test", &["aaaaaaaa", key]);
+                    assert_eq!(shown, "[redacted]…", "{spelling} {inside}");
+                }
+            }
+        }
+    }
+
+    /// Few characters of the key fit, but they take more than the margin.
+    #[test]
+    fn a_widely_escaped_key_across_the_scan_limit_is_masked_from_its_start() {
+        let key = "😀".repeat(10);
+        let spelling = "%25F0%259F%2598%2580".repeat(10);
+        let lead = "a".repeat(ERROR_BODY_SCAN_MAX - 100);
+        let body = format!("{lead} why {spelling}");
+        let shown = error_body(&body, "http://gw.test", &["aaaaaaaa", &key]);
+        assert_eq!(shown, "[redacted] why [redacted]…");
+    }
+
+    #[test]
+    fn the_length_limit_includes_the_ellipsis() {
+        let whole = "é".repeat(ERROR_BODY_MAX);
+        assert_eq!(error_body(&whole, "http://gw.test", &[]), whole);
+        let shown = error_body(&format!("{whole}é"), "http://gw.test", &[]);
+        assert_eq!(shown, "é".repeat(ERROR_BODY_MAX - 1) + "…");
+    }
+
+    #[test]
+    fn an_empty_secret_or_a_bad_url_changes_nothing() {
+        assert_eq!(error_body("no model", "not a url", &[""]), "no model");
+    }
+
+    #[test]
+    fn a_url_without_an_origin_says_why_without_repeating_it() {
+        assert_eq!(url_origin("http://h:port/s3cret"), "(invalid URL)");
+        assert_eq!(
+            url_origin("user:s3cret@h/v1"),
+            "(URL with an unsupported scheme)"
+        );
     }
 }
