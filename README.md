@@ -245,6 +245,10 @@ signed [webhook](docs/cookbook/c5-webhook.md) (its HMAC secret in the keychain,
 an env var or a file), or let the starling sit on your screen as a desktop pet.
 The Hub UI speaks English, 繁體中文 and 简体中文.
 
+Leave a chat open in the terminal and it keeps up: a reminder delivered to that
+conversation, or a message you send in it from the Hub or another window, shows
+up by itself.
+
 → [Be everywhere you are](docs/guide/agents-and-sharing.md#-be-everywhere-you-are)
 
 ### 18:47 · The flock comes home.
