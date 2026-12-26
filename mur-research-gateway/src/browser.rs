@@ -1,19 +1,25 @@
 // mur-research-gateway/src/browser.rs
 //
-// Escalation tiers 2 (agent-browser --engine lightpanda) and 3 (--engine
-// chrome), plus `preflight`. Drives `agent-browser` as a subprocess — see
-// docs/superpowers/specs/2026-07-09-mur-native-deep-research-design.md §5.
+// Escalation tiers 2 (Lightpanda or Obscura) and 3 (Chrome), plus `preflight`.
+// Chrome is the Chromium `mur browser` installs, driven directly (see
+// `chromium`); the `agent-browser` wrapper is used only when it is configured
+// or when that Chromium is not installed.
 // `search` now rides the tier-1 HTTP path (see `fetcher::search_tier1`) — no
 // browser subprocess involved.
 //
-// LOAD-BEARING: the egress proxy only sees tier-1 (reqwest) connections; the
-// browser subprocess opens its own connections the proxy cannot observe.
-// Therefore `deny_hosts` + the SSRF guard MUST be enforced here, in gateway
+// LOAD-BEARING: an `agent-browser` subprocess opens its own connections, which
+// the egress proxy cannot observe. Therefore `deny_hosts` + the SSRF guard MUST be enforced here, in gateway
 // code, BEFORE spawning agent-browser — never delegate that to the proxy.
 
 use crate::fetcher::{self, FetchError, FetchResult};
+use crate::net_guard::GuardReject;
+use std::collections::HashMap;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+
+#[cfg(unix)]
+mod chromium;
 
 /// Which subprocess renders JS pages for tier-2/3 `fetch`.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -40,6 +46,9 @@ pub struct BrowserCfg {
     /// Path to the `obscura` binary; the sibling `obscura-worker` must live
     /// beside it. Only consulted when `render_engine == Obscura`.
     pub obscura_path: Option<String>,
+    /// The headless Chromium `mur browser` installed, if any: the Chrome tier
+    /// behind native Lightpanda.
+    pub chromium_path: Option<String>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -86,10 +95,33 @@ pub fn build_fetch_argv(url: &str, cfg: &BrowserCfg, want_chrome: bool) -> Vec<S
     }
     a.push("--session".into());
     a.push(session_id(url)); // per-fetch isolation: no shared cookie jars
-    a.push("open".into());
-    a.push(url.to_string());
-    a.push("snapshot".into());
+    a.push("--json".into());
+    // `batch` is what makes this two commands. `open <url> snapshot` is one
+    // `open` whose trailing word is ignored: it exits 0 having printed only
+    // the title and URL.
+    a.push("batch".into());
+    a.push("--bail".into());
+    a.push(format!("open {}", batch_quote(url)));
+    a.push("get text body".into());
+    a.push(format!("eval {}", batch_quote(HTTP_STATUS_JS)));
     a
+}
+
+/// `agent-browser` does not report the HTTP status, so ask the page. Written
+/// not to throw: 0 means "unknown" (older Chrome, or a non-HTTP document).
+const HTTP_STATUS_JS: &str = "performance.getEntriesByType('navigation')[0]?.responseStatus||0";
+
+/// Escape one word for `batch`, which splits each command string the way a
+/// shell would. A normalized URL can still carry a quote or a backslash.
+fn batch_quote(word: &str) -> String {
+    let mut out = String::with_capacity(word.len());
+    for c in word.chars() {
+        if matches!(c, '\\' | '\'' | '"' | ' ') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// Build the `obscura fetch` argv. `--dump markdown` yields cleaner text than
@@ -113,6 +145,12 @@ fn build_obscura_argv(url: &str, proxy: Option<&str>, timeout: Duration) -> Vec<
     a
 }
 
+/// Makes Lightpanda exit [`LIGHTPANDA_HTTP_ERROR_EXIT`] on an HTTP status of
+/// 400 or above. Without it a 403 block page exits 0 and reads as page text.
+/// Added in 0.4.0; see [`rejects_fail_flag`] for older builds.
+const LIGHTPANDA_FAIL_FLAG: &str = "--fail-on-http-error";
+const LIGHTPANDA_HTTP_ERROR_EXIT: i32 = 22;
+
 /// Build the native `lightpanda fetch` argv (drives lightpanda directly, NOT
 /// via agent-browser). `--dump markdown` for clean text; `--http-proxy`
 /// carries the gateway's HTTP_PROXY credential (`http://<token>:x@host:port`)
@@ -127,6 +165,7 @@ fn build_lightpanda_argv(url: &str, proxy: Option<&str>, timeout: Duration) -> V
         "markdown".to_string(),
         "--http-timeout".to_string(),
         timeout.as_millis().to_string(),
+        LIGHTPANDA_FAIL_FLAG.to_string(),
     ];
     if let Some(p) = proxy {
         a.push("--http-proxy".to_string());
@@ -252,7 +291,9 @@ pub fn preflight_from_versions(
     // to Full. Silently proceeding as Full on an unknown version is forbidden
     // (brief: "never silently proceed as Full").
     match ab_version {
-        Some(v) if !version_ge(v, 0, 28) => return Preflight::AgentBrowserTooOld(v.into()),
+        Some(v) if !version_ge(v, MIN_AGENT_BROWSER.0, MIN_AGENT_BROWSER.1) => {
+            return Preflight::AgentBrowserTooOld(v.into());
+        }
         Some(_) => {}
         None => return Preflight::AgentBrowserTooOld("unknown".into()),
     }
@@ -261,6 +302,10 @@ pub fn preflight_from_versions(
     }
     Preflight::Full
 }
+
+/// Oldest `agent-browser` (major, minor) the argv in [`build_fetch_argv`]
+/// is accepted by.
+const MIN_AGENT_BROWSER: (u32, u32) = (0, 28);
 
 fn version_ge(v: &str, maj: u32, min: u32) -> bool {
     let mut it = v.trim_start_matches('v').split('.');
@@ -288,29 +333,141 @@ fn spawn_error_message(bin: &str, e: &std::io::Error) -> String {
     format!("spawn {bin}: {e}")
 }
 
-/// Spawn agent-browser with `argv`, bounded by `timeout` (same source tier-1
-/// uses), and return its stdout. Enforces the tier-1 body cap on stdout so a
-/// runaway render can't buffer unbounded. Shared by `fetch_rendered`/`search`.
-async fn run_agent_browser(
+/// How long an `agent-browser` daemon may sit idle before it exits on its own.
+/// Backstop for the explicit `close`: some versions otherwise never exit, so a
+/// missed close would leave a browser running for good.
+const AGENT_BROWSER_IDLE_MS: &str = "60000";
+
+/// Budget for `agent-browser --version` and for closing a session.
+const AGENT_BROWSER_HOUSEKEEPING: Duration = Duration::from_secs(10);
+
+/// Spawn `bin` with `argv` and collect its output, bounded by `timeout`. The
+/// child never inherits stdin: that is the gateway's own JSON-RPC stream.
+async fn run_browser(
     bin: &str,
     argv: &[String],
     timeout: Duration,
-) -> Result<String, FetchError> {
-    let fut = tokio::process::Command::new(bin).args(argv).output();
+) -> Result<std::process::Output, FetchError> {
+    let fut = tokio::process::Command::new(bin)
+        .args(argv)
+        .env("AGENT_BROWSER_IDLE_TIMEOUT_MS", AGENT_BROWSER_IDLE_MS)
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output();
     let out = tokio::time::timeout(timeout, fut)
         .await
-        .map_err(|_| FetchError::Http("agent-browser timed out".into()))?
+        .map_err(|_| FetchError::Http(format!("{bin} timed out")))?
         .map_err(|e| FetchError::Http(spawn_error_message(bin, &e)))?;
-    if !out.status.success() {
-        return Err(FetchError::Http(
-            String::from_utf8_lossy(&out.stderr).into(),
-        ));
-    }
     // TODO(Phase 3): stream stdout to cap before full buffering.
     if out.stdout.len() > fetcher::MAX_BODY_BYTES {
         return Err(FetchError::TooLarge);
     }
-    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+    Ok(out)
+}
+
+/// Run a native engine (`lightpanda` / `obscura`), whose stdout is the page.
+async fn run_native(bin: &str, argv: &[String], timeout: Duration) -> Result<String, FetchError> {
+    let mut out = run_browser(bin, argv, timeout).await?;
+    if rejects_fail_flag(argv, &out) {
+        let argv: Vec<String> = argv
+            .iter()
+            .filter(|a| *a != LIGHTPANDA_FAIL_FLAG)
+            .cloned()
+            .collect();
+        out = run_browser(bin, &argv, timeout).await?;
+    }
+    if out.status.success() {
+        return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
+    }
+    if argv.iter().any(|a| a == LIGHTPANDA_FAIL_FLAG)
+        && out.status.code() == Some(LIGHTPANDA_HTTP_ERROR_EXIT)
+    {
+        return Err(FetchError::Http(
+            "the site answered with an HTTP error status (400 or above)".into(),
+        ));
+    }
+    Err(FetchError::Http(
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    ))
+}
+
+/// Did this Lightpanda refuse to start because it predates
+/// [`LIGHTPANDA_FAIL_FLAG`]? It exits during argument parsing, before any
+/// request, so running it again without the flag is safe.
+fn rejects_fail_flag(argv: &[String], out: &std::process::Output) -> bool {
+    if out.status.success() || !argv.iter().any(|a| a == LIGHTPANDA_FAIL_FLAG) {
+        return false;
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    stderr.contains("unknown argument") || stderr.contains("UnknownOption")
+}
+
+/// Drive one page through `agent-browser` and return its title and text.
+async fn run_agent_browser(
+    bin: &str,
+    argv: &[String],
+    timeout: Duration,
+) -> Result<(Option<String>, String), FetchError> {
+    let version = run_browser(bin, &["--version".into()], AGENT_BROWSER_HOUSEKEEPING).await?;
+    let version = parse_version(&String::from_utf8_lossy(&version.stdout));
+    if let Some(msg) = too_old_message(version.as_deref()) {
+        return Err(FetchError::Http(msg));
+    }
+    let result = run_browser(bin, argv, timeout).await;
+    // Every fetch opens its own session, and the browser behind it outlives
+    // this command. Close it whatever happened, without making the caller wait.
+    if let Some(session) = argv.windows(2).find(|w| w[0] == "--session") {
+        let (bin, mut close) = (bin.to_string(), session.to_vec());
+        close.push("close".into());
+        tokio::spawn(async move { run_browser(&bin, &close, AGENT_BROWSER_HOUSEKEEPING).await });
+    }
+    let out = result?;
+    parse_batch_output(
+        &String::from_utf8_lossy(&out.stdout),
+        &String::from_utf8_lossy(&out.stderr),
+    )
+    .map_err(FetchError::Http)
+}
+
+/// Why this `agent-browser` cannot be used, or `None` when it can. An
+/// unreadable version counts as too old, matching `preflight_from_versions`.
+fn too_old_message(version: Option<&str>) -> Option<String> {
+    let (major, minor) = MIN_AGENT_BROWSER;
+    if version.is_some_and(|v| version_ge(v, major, minor)) {
+        return None;
+    }
+    Some(format!(
+        "agent-browser {} is too old for the Chrome fallback (needs {major}.{minor} or newer). \
+         Upgrade it with `npm i -g agent-browser@latest`, then `agent-browser install`.",
+        version.unwrap_or("(unknown version)")
+    ))
+}
+
+/// Read `batch --json` output: an array with one record per command, or a
+/// single error object when the browser failed to launch. Under `--json`
+/// errors are reported on stdout, so the exit code alone says too little.
+fn parse_batch_output(stdout: &str, stderr: &str) -> Result<(Option<String>, String), String> {
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(stdout.trim()) else {
+        let detail = [stderr, stdout].into_iter().find(|s| !s.trim().is_empty());
+        return Err(match detail {
+            Some(d) => format!("agent-browser: {}", d.trim()),
+            None => "agent-browser printed nothing".to_string(),
+        });
+    };
+    let single = std::slice::from_ref(&json);
+    let records = json.as_array().map_or(single, Vec::as_slice);
+    if let Some(failed) = records.iter().find(|r| r["success"] != true) {
+        let why = failed["error"].as_str().unwrap_or("unknown error");
+        return Err(format!("agent-browser: {why}"));
+    }
+    let field = |name: &str| records.iter().find_map(|r| r["result"][name].as_str());
+    let status = records.iter().find_map(|r| r["result"]["result"].as_u64());
+    if let Some(status) = status.filter(|s| *s >= 400) {
+        return Err(format!("the site answered Chrome with HTTP {status}"));
+    }
+    let text = field("text").ok_or("agent-browser returned no page text")?;
+    let title = field("title").filter(|t| !t.is_empty());
+    Ok((title.map(str::to_string), text.to_string()))
 }
 
 /// Is the `agent-browser` wrapper resolvable as an executable?
@@ -336,8 +493,9 @@ pub fn agent_browser_available(cfg: &BrowserCfg) -> bool {
 /// (proxy passed in) → unit-testable without spawning. obscura is a single
 /// engine, so `want_chrome` is ignored and its tier is always 2. Native
 /// lightpanda is tier 2 normally, but under `want_chrome` it escalates by
-/// handing the retry to the agent-browser wrapper's chrome tier (#1473) — it
-/// has no Chrome of its own. The agent-browser path keeps the
+/// handing the retry to the agent-browser wrapper's chrome tier (#1473). That
+/// arm is reached only without an installed Chromium: `fetch_rendered` drives
+/// that one itself. The agent-browser path keeps the
 /// lightpanda(2)/chrome(3) split.
 fn plan_render(
     url: &str,
@@ -401,6 +559,19 @@ pub async fn fetch_rendered(
         .await
         .map_err(FetchError::Guard)?;
     let proxy = render_proxy_flag();
+    if want_chrome && cfg.render_engine == RenderEngine::Lightpanda {
+        #[cfg(unix)]
+        if let Some(exe) = &cfg.chromium_path {
+            return fetch_with_chromium(exe, &screened, deny, cfg, proxy.as_deref(), timeout).await;
+        }
+        if !agent_browser_available(cfg) {
+            return Err(FetchError::Http(
+                "Chrome is not installed. `mur browser setup` installs it; then run \
+                 `mur deep-research setup` to let the workers use it."
+                    .into(),
+            ));
+        }
+    }
     let (bin, argv, tier) = plan_render(
         screened.as_str(),
         cfg,
@@ -408,393 +579,90 @@ pub async fn fetch_rendered(
         proxy.as_deref(),
         timeout,
     );
-    let text = run_agent_browser(&bin, &argv, timeout).await?;
+    // Only the agent-browser wrapper is ever asked for a `--session`.
+    let (title, text) = if argv.iter().any(|a| a == "--session") {
+        run_agent_browser(&bin, &argv, timeout).await?
+    } else {
+        (None, run_native(&bin, &argv, timeout).await?)
+    };
     Ok(FetchResult {
         url: screened.to_string(),
         status: 200,
-        title: None,
+        title,
         text,
         tier,
     })
 }
 
-#[cfg(test)]
-mod tests {
+#[cfg(unix)]
+async fn fetch_with_chromium(
+    exe: &str,
+    url: &url::Url,
+    deny: &[String],
+    cfg: &BrowserCfg,
+    proxy: Option<&str>,
+    timeout: Duration,
+) -> Result<FetchResult, FetchError> {
+    let screen = RequestScreen::new(deny);
+    let page = chromium::render(
+        exe,
+        url.as_str(),
+        proxy,
+        &cfg.chrome_stealth_args,
+        timeout,
+        async |requested: &str| screen.allows(requested).await,
+    )
+    .await?;
+    Ok(FetchResult {
+        url: url.to_string(),
+        status: 200,
+        title: page.title,
+        text: page.text,
+        tier: 3,
+    })
+}
 
-    /// The message that cost an investigation an hour. `PermissionDenied` from
-    /// a spawn is the kernel sandbox refusing an exec, not a broken install —
-    /// the raw OS text reads like the latter.
-    #[test]
-    fn a_denied_spawn_names_the_sandbox_and_the_grant() {
-        let e = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
-        let msg = super::spawn_error_message("agent-browser", &e);
-        assert!(msg.contains("sandbox"), "{msg}");
-        assert!(msg.contains("deep-research setup"), "{msg}");
-        // and it must not leave the reader thinking plain fetch is gone too
-        assert!(msg.contains("`fetch` still works"), "{msg}");
-    }
+/// Applies the SSRF guard to every request a page makes. One page asks the
+/// same few hosts over and over, so each verdict is remembered.
+#[cfg_attr(not(unix), allow(dead_code))]
+struct RequestScreen<'a> {
+    deny: &'a [String],
+    seen: Mutex<HashMap<String, bool>>,
+}
 
-    /// Any other spawn failure keeps the OS text — inventing a sandbox story
-    /// for a missing binary would be the same mistake pointing the other way.
-    #[test]
-    fn other_spawn_failures_keep_their_own_error() {
-        let e = std::io::Error::from(std::io::ErrorKind::NotFound);
-        let msg = super::spawn_error_message("agent-browser", &e);
-        assert!(!msg.contains("sandbox"), "{msg}");
-        assert!(msg.starts_with("spawn agent-browser:"), "{msg}");
-    }
-
-    use super::*;
-
-    #[test]
-    fn render_proxy_flag_reads_http_proxy_env() {
-        let mut envg = mur_common::test_env::EnvGuard::hold();
-        // SAFETY: guarded by RENDER_ENV_LOCK.
-        envg.unset_var("HTTP_PROXY");
-        envg.unset_var("HTTPS_PROXY");
-        assert_eq!(render_proxy_flag(), None);
-        envg.set_var("HTTP_PROXY", "http://tok:@127.0.0.1:5555");
-        assert_eq!(
-            render_proxy_flag().as_deref(),
-            Some("http://tok:@127.0.0.1:5555")
-        );
-        envg.unset_var("HTTP_PROXY");
-    }
-
-    #[test]
-    #[allow(clippy::comparison_to_empty)] // brief's exact assertion form is the contract
-    fn lightpanda_command_forces_empty_args() {
-        let cfg = BrowserCfg {
-            agent_browser_bin: "agent-browser".into(),
-            lightpanda_path: Some("/x/lightpanda".into()),
-            chrome_stealth_args: "--no-sandbox".into(),
-            render_engine: crate::browser::RenderEngine::AgentBrowser,
-            obscura_path: None,
-        };
-        let argv = build_fetch_argv("https://example.com", &cfg, false);
-        // lightpanda tier MUST pass --args "" and --executable-path, and MUST NOT carry stealth args
-        assert!(argv.windows(2).any(|w| w[0] == "--args" && w[1] == ""));
-        assert!(
-            argv.windows(2)
-                .any(|w| w[0] == "--executable-path" && w[1] == "/x/lightpanda")
-        );
-        assert!(
-            argv.windows(2)
-                .any(|w| w[0] == "--engine" && w[1] == "lightpanda")
-        );
-        assert!(!argv.iter().any(|a| a.contains("no-sandbox")));
-    }
-    #[test]
-    fn chrome_tier_carries_stealth_args() {
-        let cfg = BrowserCfg {
-            agent_browser_bin: "agent-browser".into(),
-            lightpanda_path: Some("/x/lightpanda".into()),
-            chrome_stealth_args: "--no-sandbox,--disable-blink-features=AutomationControlled"
-                .into(),
-            render_engine: crate::browser::RenderEngine::AgentBrowser,
-            obscura_path: None,
-        };
-        let argv = build_fetch_argv("https://example.com", &cfg, true);
-        assert!(
-            argv.windows(2)
-                .any(|w| w[0] == "--engine" && w[1] == "chrome")
-        );
-        // Stealth flags travel as ONE `--args` value (agent-browser parses a
-        // bare `--no-sandbox` as a subcommand and errors), never as bare argv.
-        assert!(argv.windows(2).any(|w| w[0] == "--args"
-            && w[1] == "--no-sandbox,--disable-blink-features=AutomationControlled"));
-        assert!(!argv.iter().any(|a| a == "--no-sandbox"));
-    }
-    #[test]
-    fn preflight_degrades_when_lightpanda_missing() {
-        let cfg = BrowserCfg {
-            agent_browser_bin: "agent-browser".into(),
-            lightpanda_path: None,
-            chrome_stealth_args: String::new(),
-            render_engine: crate::browser::RenderEngine::AgentBrowser,
-            obscura_path: None,
-        };
-        // With no lightpanda path, preflight must not claim Full.
-        assert!(!matches!(
-            preflight_from_versions(true, Some("0.31.1"), &cfg),
-            Preflight::Full
-        ));
-    }
-    #[test]
-    fn preflight_full_when_all_present() {
-        let cfg = BrowserCfg {
-            agent_browser_bin: "agent-browser".into(),
-            lightpanda_path: Some("/x/lightpanda".into()),
-            chrome_stealth_args: String::new(),
-            render_engine: crate::browser::RenderEngine::AgentBrowser,
-            obscura_path: None,
-        };
-        assert!(matches!(
-            preflight_from_versions(true, Some("0.31.1"), &cfg),
-            Preflight::Full
-        ));
-    }
-    #[test]
-    fn preflight_reports_too_old_version() {
-        let cfg = BrowserCfg {
-            agent_browser_bin: "agent-browser".into(),
-            lightpanda_path: Some("/x/lightpanda".into()),
-            chrome_stealth_args: String::new(),
-            render_engine: crate::browser::RenderEngine::AgentBrowser,
-            obscura_path: None,
-        };
-        assert!(matches!(
-            preflight_from_versions(true, Some("0.27.0"), &cfg),
-            Preflight::AgentBrowserTooOld(v) if v == "0.27.0"
-        ));
-    }
-    #[test]
-    fn preflight_flags_missing_obscura() {
-        let cfg = BrowserCfg {
-            agent_browser_bin: "agent-browser".into(),
-            lightpanda_path: None,
-            chrome_stealth_args: String::new(),
-            render_engine: RenderEngine::Obscura,
-            obscura_path: Some("/nonexistent/obscura".into()),
-        };
-        assert_eq!(preflight(&cfg), Preflight::ObscuraMissing);
-    }
-    #[test]
-    fn preflight_flags_missing_lightpanda_native() {
-        let none_path = BrowserCfg {
-            agent_browser_bin: "agent-browser".into(),
-            lightpanda_path: None,
-            chrome_stealth_args: String::new(),
-            render_engine: RenderEngine::Lightpanda,
-            obscura_path: None,
-        };
-        assert_eq!(preflight(&none_path), Preflight::LightpandaMissing);
-
-        let nonexistent = BrowserCfg {
-            lightpanda_path: Some("/nonexistent/lightpanda".into()),
-            ..none_path
-        };
-        assert_eq!(preflight(&nonexistent), Preflight::LightpandaMissing);
-    }
-    #[test]
-    fn preflight_missing_when_absent() {
-        let cfg = BrowserCfg {
-            agent_browser_bin: "agent-browser".into(),
-            lightpanda_path: Some("/x/lightpanda".into()),
-            chrome_stealth_args: String::new(),
-            render_engine: crate::browser::RenderEngine::AgentBrowser,
-            obscura_path: None,
-        };
-        assert!(matches!(
-            preflight_from_versions(false, None, &cfg),
-            Preflight::AgentBrowserMissing
-        ));
-    }
-    #[test]
-    fn preflight_unparseable_version_is_not_full() {
-        // agent-browser ran (present) but its version output couldn't be
-        // parsed → must NOT silently proceed as Full even with lightpanda
-        // present; degrade to AgentBrowserTooOld("unknown").
-        let cfg = BrowserCfg {
-            agent_browser_bin: "agent-browser".into(),
-            lightpanda_path: Some("/x/lightpanda".into()),
-            chrome_stealth_args: String::new(),
-            render_engine: crate::browser::RenderEngine::AgentBrowser,
-            obscura_path: None,
-        };
-        let pf = preflight_from_versions(true, None, &cfg);
-        assert!(!matches!(pf, Preflight::Full));
-        assert!(matches!(pf, Preflight::AgentBrowserTooOld(v) if v == "unknown"));
-    }
-    #[test]
-    fn version_ge_handles_v_prefix_and_bounds() {
-        assert!(version_ge("v0.28.0", 0, 28));
-        assert!(version_ge("0.31.1", 0, 28));
-        assert!(version_ge("1.0.0", 0, 28));
-        assert!(!version_ge("0.27.9", 0, 28));
-    }
-    #[test]
-    fn session_id_is_unique_per_fetch() {
-        // Per-FETCH uniqueness: even two calls with the SAME url must differ
-        // (distinct cookie jars for concurrent same-url fetches).
-        assert_ne!(
-            session_id("https://a.example"),
-            session_id("https://a.example")
-        );
-        assert_ne!(
-            session_id("https://a.example"),
-            session_id("https://b.example")
-        );
-        assert!(session_id("https://a.example").starts_with("rg-"));
-    }
-    #[test]
-    fn obscura_argv_dumps_markdown_and_threads_proxy() {
-        let base = build_obscura_argv("https://example.com", None, Duration::from_secs(20));
-        assert_eq!(base[0], "fetch");
-        assert_eq!(base[1], "https://example.com");
-        assert!(
-            base.windows(2)
-                .any(|w| w[0] == "--dump" && w[1] == "markdown")
-        );
-        assert!(base.windows(2).any(|w| w[0] == "--timeout" && w[1] == "20"));
-        assert!(!base.iter().any(|a| a == "--proxy"));
-
-        let proxied = build_obscura_argv(
-            "https://example.com",
-            Some("http://t:@127.0.0.1:9"),
-            Duration::from_secs(20),
-        );
-        assert!(
-            proxied
-                .windows(2)
-                .any(|w| w[0] == "--proxy" && w[1] == "http://t:@127.0.0.1:9")
-        );
+#[cfg_attr(not(unix), allow(dead_code))]
+impl<'a> RequestScreen<'a> {
+    fn new(deny: &'a [String]) -> Self {
+        Self {
+            deny,
+            seen: Mutex::default(),
+        }
     }
 
-    #[test]
-    fn lightpanda_argv_dumps_markdown_and_threads_proxy() {
-        let base = build_lightpanda_argv("https://example.com", None, Duration::from_secs(20));
-        assert_eq!(base[0], "fetch");
-        assert_eq!(base[1], "https://example.com");
-        assert!(
-            base.windows(2)
-                .any(|w| w[0] == "--dump" && w[1] == "markdown")
-        );
-        assert!(
-            base.windows(2)
-                .any(|w| w[0] == "--http-timeout" && w[1] == "20000")
-        );
-        assert!(!base.iter().any(|a| a == "--http-proxy"));
-        assert!(!base.iter().any(|a| a == "--block-private-networks"));
-        assert!(!base.iter().any(|a| a == "--proxy-bearer-token"));
-
-        let proxied = build_lightpanda_argv(
-            "https://example.com",
-            Some("http://t:x@127.0.0.1:9"),
-            Duration::from_secs(20),
-        );
-        assert!(
-            proxied
-                .windows(2)
-                .any(|w| w[0] == "--http-proxy" && w[1] == "http://t:x@127.0.0.1:9")
-        );
-        assert!(!proxied.iter().any(|a| a == "--block-private-networks"));
-        assert!(!proxied.iter().any(|a| a == "--proxy-bearer-token"));
-    }
-
-    #[test]
-    fn plan_render_dispatches_on_engine() {
-        let ab = BrowserCfg {
-            agent_browser_bin: "agent-browser".into(),
-            lightpanda_path: Some("/x/lightpanda".into()),
-            chrome_stealth_args: "--no-sandbox".into(),
-            render_engine: RenderEngine::AgentBrowser,
-            obscura_path: None,
+    async fn allows(&self, raw: &str) -> bool {
+        let Ok(url) = url::Url::parse(raw) else {
+            return false;
         };
-        let (bin, _argv, tier) = plan_render(
-            "https://example.com",
-            &ab,
-            false,
-            None,
-            Duration::from_secs(20),
-        );
-        assert_eq!(bin, "agent-browser");
-        assert_eq!(tier, 2); // lightpanda present, not chrome
-
-        let ob = BrowserCfg {
-            render_engine: RenderEngine::Obscura,
-            obscura_path: Some("/opt/obscura".into()),
-            ..ab
-        };
-        let (bin, argv, tier) = plan_render(
-            "https://example.com",
-            &ob,
-            true, /*ignored*/
-            Some("http://t:@127.0.0.1:9"),
-            Duration::from_secs(20),
-        );
-        assert_eq!(bin, "/opt/obscura");
-        assert_eq!(tier, 2); // obscura is one engine; want_chrome ignored
-        assert_eq!(argv[0], "fetch");
-        assert!(
-            argv.windows(2)
-                .any(|w| w[0] == "--proxy" && w[1] == "http://t:@127.0.0.1:9")
-        );
-        assert!(argv.windows(2).any(|w| w[0] == "--timeout" && w[1] == "20"));
-    }
-
-    #[test]
-    fn plan_render_dispatches_lightpanda() {
-        let cfg = BrowserCfg {
-            agent_browser_bin: "agent-browser".into(),
-            lightpanda_path: Some("/x/lightpanda".into()),
-            chrome_stealth_args: String::new(),
-            render_engine: RenderEngine::Lightpanda,
-            obscura_path: None,
-        };
-        let (bin, argv, tier) = plan_render(
-            "https://example.com",
-            &cfg,
-            false,
-            Some("http://t:x@127.0.0.1:9"),
-            Duration::from_secs(20),
-        );
-        assert_eq!(bin, "/x/lightpanda");
-        assert_eq!(tier, 2);
-        assert_eq!(argv[0], "fetch");
-    }
-
-    /// #1473: escalating native lightpanda must NOT re-run lightpanda — that is
-    /// the engine that just failed. The retry goes to the agent-browser wrapper
-    /// on its chrome tier, carrying the stealth args chrome needs.
-    #[test]
-    fn lightpanda_escalation_switches_to_agent_browser_chrome() {
-        let cfg = BrowserCfg {
-            agent_browser_bin: "agent-browser".into(),
-            lightpanda_path: Some("/x/lightpanda".into()),
-            chrome_stealth_args: "--no-sandbox".into(),
-            render_engine: RenderEngine::Lightpanda,
-            obscura_path: None,
-        };
-        let (bin, argv, tier) = plan_render(
-            "https://example.com",
-            &cfg,
-            true,
-            Some("http://t:x@127.0.0.1:9"),
-            Duration::from_secs(20),
-        );
-        assert_eq!(bin, "agent-browser", "must not re-spawn lightpanda");
-        assert_eq!(tier, 3);
-        assert!(
-            argv.windows(2)
-                .any(|w| w[0] == "--engine" && w[1] == "chrome"),
-            "{argv:?}"
-        );
-        assert!(argv.iter().any(|a| a.contains("no-sandbox")), "{argv:?}");
-    }
-
-    #[test]
-    fn agent_browser_available_checks_path_and_disk() {
-        let base = BrowserCfg {
-            agent_browser_bin: "sh".into(),
-            lightpanda_path: None,
-            chrome_stealth_args: String::new(),
-            render_engine: RenderEngine::Lightpanda,
-            obscura_path: None,
-        };
-        // bare name resolvable on PATH
-        assert!(agent_browser_available(&base));
-        // absolute path that does not exist
-        let missing = BrowserCfg {
-            agent_browser_bin: "/nonexistent/agent-browser".into(),
-            ..base
-        };
-        assert!(!agent_browser_available(&missing));
-        // empty is never "present"
-        let empty = BrowserCfg {
-            agent_browser_bin: String::new(),
-            ..missing
-        };
-        assert!(!agent_browser_available(&empty));
+        // Built by the page itself; nothing leaves the browser.
+        if matches!(url.scheme(), "data" | "blob") {
+            return true;
+        }
+        let origin = url.origin().ascii_serialization();
+        let known = self.seen.lock().ok().and_then(|s| s.get(&origin).copied());
+        if let Some(verdict) = known {
+            return verdict;
+        }
+        let verdict = fetcher::screen_url_blocking(raw, self.deny).await;
+        let allowed = verdict.is_ok();
+        // A failed lookup may be momentary; the other verdicts are not.
+        if verdict.as_ref().err() != Some(&GuardReject::Unresolvable)
+            && let Ok(mut seen) = self.seen.lock()
+        {
+            seen.insert(origin, allowed);
+        }
+        allowed
     }
 }
+
+#[cfg(test)]
+mod tests;

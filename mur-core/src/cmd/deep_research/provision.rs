@@ -294,7 +294,8 @@ pub fn grant_render_browser(mur_home: &Path, worker: &str) -> Result<()> {
     unsafe {
         std::env::set_var("MUR_HOME", mur_home);
     }
-    let bins = render_binaries(mur_home);
+    let mut bins = render_binaries(mur_home);
+    bins.extend(chrome_fallback_binary());
     if bins.is_empty() {
         // Nothing installed is not a provisioning failure: the worker simply
         // has no rendered fetch, and `browser.rs` says so when a page needs it.
@@ -354,6 +355,19 @@ pub(super) fn render_binaries(mur_home: &Path) -> Vec<String> {
         }
     }
     out
+}
+
+/// The Chromium `mur browser setup` installs, absolute: what the gateway opens
+/// pages in when Lightpanda cannot read them. Kept out of [`render_binaries`]
+/// because it is a second tier: having it must not stop setup from offering
+/// Lightpanda. Its path carries a revision, so rerun setup after an upgrade.
+pub(super) fn chrome_fallback_binary() -> Option<String> {
+    // The gateway drives it over inherited pipes, which it does only on Unix.
+    if !cfg!(unix) {
+        return None;
+    }
+    let dir = mur_common::chromium::system_browsers_dir()?;
+    mur_common::chromium::headless_shell_exe(&dir).map(|exe| canonical_string(&exe))
 }
 
 /// Resolve symlinks so the granted path is the one the kernel checks: npm

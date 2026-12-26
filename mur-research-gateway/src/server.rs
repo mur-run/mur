@@ -4,6 +4,7 @@ use crate::browser::{self, BrowserCfg};
 use crate::config::{self, GatewayConfig};
 use crate::fetcher::{self, FetchError};
 use crate::jsonrpc::{Request, Response};
+use crate::thin::reject_thin;
 use crate::tools;
 
 /// `denied` for the SSRF guard rejection, `error` for every other `FetchError`
@@ -16,33 +17,43 @@ fn fetch_outcome(err: &FetchError) -> &'static str {
 }
 
 /// Escalate a rendered fetch from lightpanda (tier 2) to chrome (tier 3)?
-/// Yes when lightpanda "doesn't work": an `Http` failure (spawn/timeout/
-/// non-zero exit all map here), OR a success that rendered no text (the
-/// engine ran but produced nothing — the exit-0-empty case a plain Http-error
-/// check misses). `Guard`/`TooLarge` are tier-independent — chrome can't fix a
-/// blocked host or an oversized body — so never escalate on those.
+/// Yes on an `Http` failure: spawn, timeout and non-zero exit all map here, and
+/// so does a page with almost no text (see [`reject_thin`]).
+/// `Guard`/`TooLarge` are tier-independent — chrome can't fix a blocked host or
+/// an oversized body — so never escalate on those.
 fn should_escalate_to_chrome(result: &Result<fetcher::FetchResult, FetchError>) -> bool {
-    match result {
-        Err(FetchError::Http(_)) => true,
-        Ok(res) => res.text.trim().is_empty(),
-        Err(FetchError::Guard(_)) | Err(FetchError::TooLarge) => false,
+    matches!(result, Err(FetchError::Http(_)))
+}
+
+/// When both tiers failed, report both: why Chrome could not help does not
+/// replace why the page needed Chrome in the first place.
+fn keep_first_failure(
+    first: Result<fetcher::FetchResult, FetchError>,
+    chrome: Result<fetcher::FetchResult, FetchError>,
+) -> Result<fetcher::FetchResult, FetchError> {
+    match (first, chrome) {
+        (Err(FetchError::Http(first)), Err(FetchError::Http(chrome))) => Err(FetchError::Http(
+            format!("{}; Chrome fallback: {}", first.trim(), chrome.trim()),
+        )),
+        (_, chrome) => chrome,
     }
 }
 
 /// Can this config escalate a failed tier-2 render to Chrome (tier 3)?
 ///
 /// - `AgentBrowser`: yes, that wrapper owns the lightpanda(2)→chrome(3) split.
-/// - `Lightpanda` (native): yes, but only when the `agent-browser` wrapper is
-///   actually installed — native lightpanda cannot reach Chrome itself, so
-///   `plan_render` hands the retry to the wrapper's chrome tier (#1473). With
-///   no wrapper on disk there is nothing to escalate TO, so stay on tier 2
-///   rather than spawn a binary that isn't there.
+/// - `Lightpanda` (native): yes, when there is a Chrome to escalate to: the
+///   Chromium `mur browser` installs, or else the `agent-browser` wrapper
+///   (#1473). With neither on disk, stay on tier 2 rather than spawn a binary
+///   that isn't there.
 /// - `Obscura`: no. It is a single embedded engine, so re-rendering with
 ///   `want_chrome: true` would just run obscura again (a wasted spawn).
 pub(crate) fn render_can_escalate(cfg: &BrowserCfg) -> bool {
     match cfg.render_engine {
         browser::RenderEngine::AgentBrowser => true,
-        browser::RenderEngine::Lightpanda => browser::agent_browser_available(cfg),
+        browser::RenderEngine::Lightpanda => {
+            (cfg!(unix) && cfg.chromium_path.is_some()) || browser::agent_browser_available(cfg)
+        }
         browser::RenderEngine::Obscura => false,
     }
 }
@@ -165,8 +176,9 @@ impl McpServer {
                 .unwrap_or(false);
             let cfg = &self.config.browser;
             let browser_timeout = self.config.browser_timeout;
-            let mut result =
-                browser::fetch_rendered(&url, deny, cfg, want_chrome, browser_timeout).await;
+            let mut result = reject_thin(
+                browser::fetch_rendered(&url, deny, cfg, want_chrome, browser_timeout).await,
+            );
             let mut tier_label = "fetch (rendered)";
             // Escalate only when tier 2 actually ran lightpanda: with no
             // lightpanda configured the first attempt was already chrome
@@ -176,8 +188,11 @@ impl McpServer {
                 && render_can_escalate(cfg)
                 && should_escalate_to_chrome(&result)
             {
-                // lightpanda failed or rendered nothing → retry under chrome.
-                result = browser::fetch_rendered(&url, deny, cfg, true, browser_timeout).await;
+                // lightpanda failed or rendered almost nothing → retry under chrome.
+                let chrome = reject_thin(
+                    browser::fetch_rendered(&url, deny, cfg, true, browser_timeout).await,
+                );
+                result = keep_first_failure(result, chrome);
                 tier_label = "fetch (tier 3)";
             }
             return match result {
@@ -277,24 +292,38 @@ mod tests {
     }
 
     #[test]
-    fn escalates_to_chrome_on_http_error_or_empty_render() {
+    fn escalates_to_chrome_on_http_error_or_thin_render() {
         // Http failure (spawn/timeout/non-zero exit) → escalate.
         assert!(should_escalate_to_chrome(&Err(FetchError::Http(
             "spawn agent-browser: fail".into()
         ))));
-        // lightpanda ran but rendered nothing (exit-0-empty) → escalate.
-        assert!(should_escalate_to_chrome(&rendered("", 2)));
-        assert!(should_escalate_to_chrome(&rendered("   \n  ", 2)));
+        // lightpanda ran but rendered (almost) nothing → escalate.
+        for thin in ["", "   \n  ", "Example Domain\nhttps://example.com/"] {
+            assert!(should_escalate_to_chrome(&reject_thin(rendered(thin, 2))));
+        }
         // lightpanda rendered real content → keep tier 2, do NOT escalate.
-        assert!(!should_escalate_to_chrome(&rendered(
-            "Example Domain\nhttps://example.com/",
+        assert!(!should_escalate_to_chrome(&reject_thin(rendered(
+            &"real page text ".repeat(50),
             2
-        )));
+        ))));
         // Tier-independent rejections → never escalate (chrome can't help).
         assert!(!should_escalate_to_chrome(&Err(FetchError::TooLarge)));
         assert!(!should_escalate_to_chrome(&Err(FetchError::Guard(
             crate::net_guard::GuardReject::BadScheme
         ))));
+    }
+
+    #[test]
+    fn a_failed_chrome_fallback_keeps_the_first_reason() {
+        let http = |m: &str| Err(FetchError::Http(m.into()));
+        match keep_first_failure(http("HTTP error status\n"), http("too old")) {
+            Err(FetchError::Http(m)) => {
+                assert_eq!(m, "HTTP error status; Chrome fallback: too old")
+            }
+            other => panic!("{other:?}"),
+        }
+        let ok = keep_first_failure(http("blocked"), rendered("page", 3)).unwrap();
+        assert_eq!((ok.text.as_str(), ok.tier), ("page", 3));
     }
 
     fn browser_cfg(render_engine: crate::browser::RenderEngine) -> crate::browser::BrowserCfg {
@@ -304,6 +333,7 @@ mod tests {
             chrome_stealth_args: String::new(),
             render_engine,
             obscura_path: None,
+            chromium_path: None,
         }
     }
 
@@ -327,8 +357,17 @@ mod tests {
         assert!(render_can_escalate(&lp));
     }
 
+    #[cfg(unix)]
     #[test]
-    fn native_lightpanda_does_not_escalate_without_agent_browser() {
+    fn native_lightpanda_escalates_to_an_installed_chromium_without_agent_browser() {
+        let mut lp = browser_cfg(crate::browser::RenderEngine::Lightpanda);
+        lp.agent_browser_bin = "/nonexistent/agent-browser".into();
+        lp.chromium_path = Some("/x/chrome-headless-shell".into());
+        assert!(render_can_escalate(&lp));
+    }
+
+    #[test]
+    fn native_lightpanda_does_not_escalate_without_any_chrome() {
         // Nothing to escalate INTO — must stay on tier 2 rather than spawn a
         // binary that isn't installed.
         let mut lp = browser_cfg(crate::browser::RenderEngine::Lightpanda);

@@ -15,6 +15,7 @@ pub mod bundle;
 pub mod canonical;
 pub mod capability;
 pub mod channel;
+pub mod chromium;
 pub mod cli_backend;
 pub mod commander;
 pub mod companion;

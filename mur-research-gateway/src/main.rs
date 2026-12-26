@@ -8,6 +8,7 @@ mod fetcher;
 mod jsonrpc;
 mod net_guard;
 mod server;
+mod thin;
 mod tools;
 
 #[tokio::main]

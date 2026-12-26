@@ -379,6 +379,9 @@ pub fn load_from_yaml(yaml: &str, mur_home: &Path) -> GatewayConfig {
             chrome_stealth_args,
             render_engine,
             obscura_path,
+            chromium_path: mur_common::chromium::system_browsers_dir()
+                .and_then(|dir| mur_common::chromium::headless_shell_exe(&dir))
+                .map(|exe| exe.to_string_lossy().into_owned()),
         },
         search_limit,
         max_fetch_chars,

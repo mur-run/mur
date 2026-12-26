@@ -462,3 +462,25 @@ fn provision_default_engine_grants_nothing_extra() {
     assert!(!p.entitlements.processes.spawn.allowed.contains(&engine));
     assert!(!p.entitlements.processes.spawn.allowed.contains(&worker_bin));
 }
+
+/// The Chrome fallback is granted by its real path, but does not count as the
+/// render browser: setup must still offer Lightpanda when only it is present.
+#[cfg(unix)]
+#[test]
+fn an_installed_chromium_is_the_fallback_not_the_render_browser() {
+    let home = tempfile::tempdir().unwrap();
+    let mut envg = mur_common::test_env::EnvGuard::hold();
+    envg.set_var("PLAYWRIGHT_BROWSERS_PATH", home.path());
+    envg.set_var("PATH", "");
+    assert_eq!(super::chrome_fallback_binary(), None);
+
+    let build = home.path().join("chromium_headless_shell-1246");
+    let exe = build.join("chrome-headless-shell-linux64/chrome-headless-shell");
+    std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+    std::fs::write(&exe, b"x").unwrap();
+    std::fs::write(build.join("INSTALLATION_COMPLETE"), "").unwrap();
+
+    let want = exe.canonicalize().unwrap().to_string_lossy().into_owned();
+    assert_eq!(super::chrome_fallback_binary(), Some(want));
+    assert!(super::render_binaries(home.path()).is_empty());
+}

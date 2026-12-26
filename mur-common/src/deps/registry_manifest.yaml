@@ -1,14 +1,15 @@
 # MUR-curated program registry. URLs + pinned SHA-256 are MUR-owned.
 # Checksums fetched + verified by the controller 2026-07-11 (curl -sL <url> | shasum -a 256).
-# lightpanda 0.3.4 (stable) — verified it has `fetch --dump markdown --http-proxy`.
+# lightpanda 1.0.10 (checksums 2026-12-24) — `fetch --dump markdown --http-proxy --fail-on-http-error`.
+# Needs macOS 15.7.4+ (Intel: 15.8.3+) or, on x86_64 Linux, glibc 2.35+. aarch64-linux stays on 0.3.4.
 # obscura v0.1.9 — tar.gz shipping two binaries (obscura + obscura-worker).
 lightpanda:
   description: "Lightpanda native headless browser (render tier)"
   platforms:
-    aarch64-macos:  { url: "https://github.com/lightpanda-io/browser/releases/download/0.3.4/lightpanda-aarch64-macos",  sha256: "8f275307d377c82c14c827886ec166f9a340b49c6d1732439e6a9f3baab5f22d", install_to: "aura/lightpanda", executable: true }
-    x86_64-macos:   { url: "https://github.com/lightpanda-io/browser/releases/download/0.3.4/lightpanda-x86_64-macos",   sha256: "00ea1495aa0631d88f30556c2970d623961e3704d7dcfa76221970e2af048d20", install_to: "aura/lightpanda", executable: true }
+    aarch64-macos:  { url: "https://github.com/lightpanda-io/browser/releases/download/1.0.10/lightpanda-aarch64-macos",  sha256: "b9d5c9ed8473f46e76e86fabe8fcb5d8b4e16311cfc300b455e39d20849ddb2e", install_to: "aura/lightpanda", executable: true }
+    x86_64-macos:   { url: "https://github.com/lightpanda-io/browser/releases/download/1.0.10/lightpanda-x86_64-macos",   sha256: "2eab5090e160c489a6bf32348935011f2b3191c6d6bfede66388496b9446f034", install_to: "aura/lightpanda", executable: true }
     aarch64-linux:  { url: "https://github.com/lightpanda-io/browser/releases/download/0.3.4/lightpanda-aarch64-linux",  sha256: "0349e0f95b8c13b98c0ed3ace176bbcecaecec4674a9a2cfaedd53794f426094", install_to: "aura/lightpanda", executable: true }
-    x86_64-linux:   { url: "https://github.com/lightpanda-io/browser/releases/download/0.3.4/lightpanda-x86_64-linux",   sha256: "bbcf15b651de46c78d1b3f564895e72beb8d9d81c5a7f9b0bd00049c2b311f6e", install_to: "aura/lightpanda", executable: true }
+    x86_64-linux:   { url: "https://github.com/lightpanda-io/browser/releases/download/1.0.10/lightpanda-x86_64-linux",   sha256: "72b2d02b9deddbd168e9aef5ee57636fd016585413d26f6d5846d48944343e82", install_to: "aura/lightpanda", executable: true }
 obscura:
   description: "Obscura embedded-V8 browser (render tier); ships two binaries"
   platforms:

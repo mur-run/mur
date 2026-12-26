@@ -26,3 +26,5 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 # Not in [workspace.dependencies]; pinned to match mur-agent-runtime's `url = "2"`.
 url = "2"
+tempfile = "3"
+base64 = "0.22.1"
