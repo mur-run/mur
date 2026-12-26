@@ -22,9 +22,10 @@ use tokio::sync::mpsc;
 use super::app::App;
 use super::bg_turn::{Parked, ParkedCall, WAITING_MARKER, fetch_parked};
 use super::recover::{HitlFailure, classify_hitl_failure, is_conversation_busy};
-use super::stream::{StreamMsg, hitl_respond_params};
+use super::stream::{HitlRequest, StreamMsg, hitl_respond_params, respond_hitl};
 use crate::a2a_dial::dial_answer;
 use crate::cmd::agent::hitl_pending::{fetch_call, unique_prefix_len};
+use mur_common::hitl::surface::AUTO_SURFACE;
 
 /// Recorded as the answering surface: a person typed the command.
 const SURFACE: &str = mur_common::hitl::surface::CLI_SURFACE;
@@ -183,6 +184,31 @@ pub(super) async fn dispatch(app: &mut App, id: Option<String>, allow: bool) {
     }
 }
 
+/// Allow a background turn's call if the session's auto-approval covers it.
+/// `false` = it does not, and the call is left for the user. A failed answer
+/// is reported: the call may still be parked, waiting for `/approve`.
+pub(super) fn auto_answer(app: &App, req: &HitlRequest, tx: &mpsc::Sender<StreamMsg>) -> bool {
+    if !super::hitl::auto_lane(app, req).auto {
+        return false;
+    }
+    let call = ParkedCall {
+        hitl_id: req.hitl_id.clone(),
+        tool_name: req.tool_name.clone(),
+        label: String::new(),
+        channel_id: None,
+    };
+    let (home, agent, tx) = (app.home.clone(), app.agent.clone(), tx.clone());
+    let shown = req.shown.clone();
+    tokio::spawn(async move {
+        let id = call.hitl_id.clone();
+        if let Err(e) = respond_hitl(home, agent, id, true, AUTO_SURFACE, shown).await {
+            let note = failure_note(&call, &format!("{e:#}"));
+            let _ = tx.send(StreamMsg::Note(note)).await;
+        }
+    });
+    true
+}
+
 /// The hash of `hitl_id`'s call, if it is the one last shown in full.
 fn seen_hash(app: &App, hitl_id: &str) -> Option<String> {
     let (id, hash) = app.approve_shown.as_ref()?;
@@ -274,3 +300,7 @@ pub(super) fn failure_note(call: &ParkedCall, err: &str) -> String {
 #[cfg(test)]
 #[path = "bg_approve_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "bg_auto_tests.rs"]
+mod auto_tests;

@@ -213,7 +213,10 @@
   stop and ask. Browser MCP tools that act on your logged-in web session
   (navigate, click, fill a form, run page JavaScript) count as network egress,
   so they ask too; observers such as snapshots and screenshots are reads, and
-  exporting or replacing the session's cookies is privileged. An open gate is
+  exporting or replacing the session's cookies is privileged. The same answer
+  applies to a turn you moved to the background or left by switching
+  conversation, for as long as that murmur stays open and `/auto` stays on;
+  after you quit murmur, every call that needs approval waits for you. An open gate is
   decided in one place: an approval panel docked above the input (the
   transcript shrinks to make room, so the agent's reasons stay readable),
   counting down to the runtime's own deadline. `y`/`n` or `1`–`4` pick a row

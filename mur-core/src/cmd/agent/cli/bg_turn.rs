@@ -293,7 +293,15 @@ pub(super) fn detach_turn(app: &mut App, tx: &mpsc::Sender<StreamMsg>) -> Result
     }) {
         app.hitl = None;
     }
-    app.hitl_queue.retain(|(t, _)| t != &task_id);
+    // The calls queued behind that one were never looked at: auto-approval
+    // takes the ones it covers now, or nobody would (their event is spent).
+    let (moved, kept) = std::mem::take(&mut app.hitl_queue)
+        .into_iter()
+        .partition(|(t, _)| t == &task_id);
+    app.hitl_queue = kept;
+    for (_, req) in &moved {
+        super::bg_approve::auto_answer(app, req, tx);
+    }
     // The transcript is replaced by whatever opens in front next; only the
     // in-flight bookkeeping must let go, so the next input starts a new turn
     // instead of steering this one.
@@ -530,13 +538,23 @@ pub(super) fn after_front_turn(app: &mut App) {
     }
 }
 
-/// The approval a backgrounded turn raised. Never shown as a modal over the
-/// conversation in front — it belongs to another one — but said once, with
-/// where to answer it. `true` = handled.
-pub(super) fn on_hitl(app: &mut App, task_id: &str, tool: &str) -> bool {
+/// The approval a backgrounded turn raised. What the session auto-approves in
+/// front it auto-approves here too. Anything else is never shown as a modal
+/// over the conversation in front — it belongs to another one — but said once,
+/// with where to answer it. `true` = handled.
+pub(super) fn on_hitl(
+    app: &mut App,
+    task_id: &str,
+    req: &super::stream::HitlRequest,
+    tx: &mpsc::Sender<StreamMsg>,
+) -> bool {
     let Some(t) = app.bg_turns.iter().find(|t| t.task_id == task_id).cloned() else {
         return false;
     };
+    if super::bg_approve::auto_answer(app, req, tx) {
+        return true;
+    }
+    let tool = &req.tool_name;
     let handle = super::persist::handle_for(&app.home, &t.channel_id);
     app.push_system(format!(
         "{WAITING_MARKER} background turn in {handle} wants approval for `{tool}` — \
