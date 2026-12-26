@@ -25,7 +25,7 @@ fn req(tool: &str, input: serde_json::Value) -> HitlRequest {
         reviewer_eligible: false,
         reviewer_ineligible: None,
         track_root: None,
-        shown: String::new(),
+        call: serde_json::Value::Null,
     }
 }
 
@@ -401,4 +401,129 @@ fn countdown_warning_differs_from_the_border_on_every_skin() {
         assert_ne!(late.fg, t.accent.fg, "warning clock blends into the border");
         assert_ne!(late, countdown_style(t, Duration::from_secs(60)));
     }
+}
+
+/// A call as it arrives from the runtime, so `call` is filled in.
+fn wire(tool: &str, input: serde_json::Value) -> HitlRequest {
+    HitlRequest::from_params(serde_json::json!({
+        "hitl_id": "h1", "tool_name": tool, "tool_input": input,
+        "risk": "write", "prompt": "why it asks",
+    }))
+    .remove(0)
+}
+
+/// The body with wrapping undone, and a check that no row is too wide.
+fn body(r: &HitlRequest) -> String {
+    const COLS: usize = 40;
+    super::body_lines(r, &MUR, COLS)
+        .iter()
+        .map(|l| {
+            assert!(l.width() <= COLS, "row too wide: {l:?}");
+            l.spans
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn squash(s: &str) -> String {
+    s.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+#[test]
+fn the_body_leaves_nothing_out() {
+    let long = format!("{}END", "x".repeat(300));
+    let cases = [
+        (
+            "bash",
+            serde_json::json!({"command": long, "cwd": "/srv/live"}),
+            vec!["cwd:/srv/live"],
+        ),
+        (
+            "fetch",
+            serde_json::json!({"url": long, "n": 7}),
+            vec!["n:7"],
+        ),
+        (
+            "edit_file",
+            serde_json::json!({"path": "a.rs", "old_string": "a", "new_string": long, "replace_all": true}),
+            vec!["a.rs", "replace_all:true"],
+        ),
+        (
+            "edit_file",
+            serde_json::json!({"path": "a.rs", "edits": [
+                {"old_string": "a", "new_string": long, "replace_all": true}, {"old_string": "lost"},
+            ]}),
+            vec!["edits[0].replace_all:true", "edits[1].old_string:lost"],
+        ),
+    ];
+    for (tool, input, also) in cases {
+        let text = squash(&body(&wire(tool, input)));
+        for part in also
+            .into_iter()
+            .chain([long.as_str(), "prompt:whyitasks", "risk:write"])
+        {
+            assert!(text.contains(part), "{tool} lost {part}:\n{text}");
+        }
+    }
+    // Emptying a file draws no diff row, so it is named instead.
+    let text = body(&wire(
+        "write_file",
+        serde_json::json!({"path": "a", "content": ""}),
+    ));
+    assert!(text.contains("content:"), "{text}");
+}
+
+#[test]
+fn hidden_characters_are_marked_everywhere_in_the_panel() {
+    for (tool, input) in [
+        (
+            "bash",
+            serde_json::json!({"command": "ls \u{202e}x\u{200b}"}),
+        ),
+        (
+            "fetch\u{202e}",
+            serde_json::json!({"u\u{202e}": "a\u{200b}"}),
+        ),
+        (
+            "edit_file",
+            serde_json::json!({"path": "a\u{202e}", "old_string": "a", "new_string": "b\u{200b}\tc"}),
+        ),
+    ] {
+        let mut app = gated(wire(tool, input));
+        // 40 rows: the full panel. 8: the compact one.
+        for h in [40, 8] {
+            let all = rows(&frame(&mut app, h)).join("\n");
+            assert!(!all.contains(['\u{202e}', '\u{200b}']), "{all}");
+            if h == 40 {
+                assert!(
+                    all.contains("\\u{202e}") && all.contains("\\u{200b}"),
+                    "{all}"
+                );
+            } else {
+                assert!(all.contains("Ctrl+O"), "{all}");
+            }
+        }
+    }
+}
+
+/// Ctrl+O is where a folded call is read, so it must wrap what it shows.
+#[test]
+fn ctrl_o_shows_the_whole_call() {
+    let long = format!("{}\u{202e}END", "x".repeat(300));
+    let r = wire(
+        "edit_file",
+        serde_json::json!({"path": "a", "old_string": "a", "new_string": long, "replace_all": true}),
+    );
+    let mut app = gated(r.clone());
+    app.overlay_text = Some(crate::cmd::agent::cli::dump::pending_request_text(&r));
+    app.overlay_open = true;
+    let all = rows(&frame(&mut app, 40)).join("");
+    let text: String = squash(&all).replace('│', "");
+    let want = format!("{}\\u{{202e}}END", "x".repeat(300));
+    assert!(text.contains(&want), "{text}");
+    assert!(text.contains("replace_all:true"), "{text}");
+    assert!(text.contains("risk:write"), "{text}");
 }

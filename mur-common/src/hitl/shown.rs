@@ -73,7 +73,9 @@ pub fn is_plain_id(id: &str) -> bool {
 
 const ID_MAX_LEN: usize = 64;
 
-fn escape(s: &str) -> String {
+/// `s` with its line breaks kept and every character that would not show, or
+/// would move other text, escaped.
+pub fn escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         if c != '\n' && (c.is_control() || (c.is_whitespace() && c != ' ') || is_invisible(c)) {

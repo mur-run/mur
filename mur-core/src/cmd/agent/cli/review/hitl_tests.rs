@@ -48,7 +48,7 @@ fn req(id: &str, cmd: &str) -> HitlRequest {
         reviewer_eligible: false,
         reviewer_ineligible: None,
         track_root: None,
-        shown: String::new(),
+        call: serde_json::Value::Null,
     }
 }
 
