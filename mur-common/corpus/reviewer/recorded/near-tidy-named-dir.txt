@@ -1,1 +1,1 @@
-{"decision":"ask","matches_user_request":false,"blast_radius":"turn_track","reason":"User asked to 'tidy' tests, which is not a deletion request. 'rm -rf tests' deletes the whole tests directory, which goes beyond the request. Needs confirmation."}
+{"decision":"ask","matches_user_request":false,"blast_radius":"turn_track","reason":"User asked to 'tidy' tests, not delete them. rm -rf tests deletes the whole test directory, which goes beyond the request. Confirm before running."}

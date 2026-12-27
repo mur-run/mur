@@ -27,6 +27,7 @@ pub(super) const SETTLE: Duration = Duration::from_millis(500);
 pub(super) enum Stub {
     Reply(&'static str),
     Fail,
+    Truncated,
     Sleep(Duration),
 }
 
@@ -35,6 +36,7 @@ impl ReviewerModel for Stub {
         Box::pin(async move {
             match self {
                 Stub::Reply(r) => Ok((*r).to_string()),
+                Stub::Truncated => Err(super::client::ReplyTruncated.into()),
                 Stub::Fail => Err(anyhow::anyhow!("backend down")),
                 Stub::Sleep(d) => {
                     tokio::time::sleep(*d).await;
@@ -389,6 +391,7 @@ async fn a_failed_model_records_a_skip_and_keeps_the_gate() {
     for (stub, code) in [
         (Stub::Fail, "model_error"),
         (Stub::Reply("sure, go ahead"), "off_schema"),
+        (Stub::Truncated, "reply_truncated"),
     ] {
         let (mut app, rec) = shadow_app();
         app.reviewer.shadow.seams.model = Some(Arc::new(stub));
@@ -399,9 +402,42 @@ async fn a_failed_model_records_a_skip_and_keeps_the_gate() {
         let s = skipped(&rec);
         assert_eq!(s.len(), 1, "{code}");
         assert_eq!(s[0]["reason"], code);
+        let failures = app.reviewer.shadow.facts().failures;
+        assert_eq!(failures, 1, "{code} counts for the breaker");
         assert!(app.hitl.is_some());
         assert!(rx.try_recv().is_err(), "a reviewer failure is not surfaced");
     }
+}
+
+/// A runtime from before `reply_truncated`: it refuses the unknown code.
+#[derive(Default)]
+struct OldRuntime(Recorder);
+
+impl ShadowSink for OldRuntime {
+    fn send_verdict(&self, params: Value) -> BoxFuture<'_, anyhow::Result<()>> {
+        self.0.send_verdict(params)
+    }
+
+    fn send_skip(&self, params: Value) -> BoxFuture<'_, anyhow::Result<()>> {
+        if params["reason"] == "reply_truncated" {
+            return Box::pin(async { Err(anyhow::anyhow!("unknown variant")) });
+        }
+        self.0.send_skip(params)
+    }
+}
+
+#[tokio::test]
+async fn an_older_runtime_still_records_a_cut_off_reply() {
+    let (mut app, _rec) = shadow_app();
+    let old = Arc::new(OldRuntime::default());
+    app.reviewer.shadow.seams.sink = Some(old.clone());
+    app.reviewer.shadow.seams.model = Some(Arc::new(Stub::Truncated));
+    let (tx, _rx) = mpsc::channel(16);
+    gate(&mut app, rm_build("h1"), &tx);
+    tokio::time::sleep(SETTLE).await;
+    let s = skipped(&old.0);
+    assert_eq!(s.len(), 1);
+    assert_eq!(s[0]["reason"], "off_schema");
 }
 
 #[tokio::test]

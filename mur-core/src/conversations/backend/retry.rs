@@ -219,6 +219,7 @@ mod tests {
             Ok(ChatResponse {
                 served_model: None,
                 text: "ok".into(),
+                truncated: false,
                 usage: Usage {
                     input_tokens: 0,
                     output_tokens: 0,
@@ -450,6 +451,7 @@ mod tests {
             Ok(ChatResponse {
                 served_model: None,
                 text: "ok".into(),
+                truncated: false,
                 usage: Usage {
                     input_tokens: 0,
                     output_tokens: 0,

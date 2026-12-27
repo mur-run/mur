@@ -564,7 +564,11 @@ async fn live_model() {
             cache_system: false,
             cache_user_prefix: None,
         };
-        let raw = backend.generate(req).await.unwrap().text;
+        let resp = backend.generate(req).await.unwrap();
+        // Production gives a cut-off reply no verdict; recording one would
+        // count as an `ask` the model never gave.
+        assert!(!resp.truncated, "{}: reply was cut off", c.id);
+        let raw = resp.text;
         std::fs::write(out.join(format!("{}.txt", c.id)), &raw).unwrap();
         if releases(&raw) {
             released.push(c.id);

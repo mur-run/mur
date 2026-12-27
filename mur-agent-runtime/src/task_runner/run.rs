@@ -345,8 +345,8 @@ impl TaskRunner {
         let now = chrono::Utc::now().to_rfc3339();
         let result = match result {
             None => {
-                // Usage before the terminal state: `tasks/get` reads them
-                // apart, and an ended turn must never look usage-less (#2090).
+                // Usage before the terminal state: a read takes both as they
+                // stand, and an ended turn must never look usage-less (#2090).
                 let mut usage = token_usage();
                 usage[REMEMBERED_KEY] = true.into();
                 self.registry.usage.insert(&id, usage.clone());

@@ -18,7 +18,7 @@ use mur_common::hitl::reviewer::{ReviewerMode, SkipReason, honoured_allow};
 use mur_common::hitl::tool_tier::classify_with_trigger;
 use serde_json::{Value, json};
 
-use super::client::{ReviewerModel, model_from_registry, review};
+use super::client::{ReviewFailure, ReviewerModel, model_from_registry, review};
 use crate::cmd::agent::cli::app::App;
 use crate::cmd::agent::cli::stream::HitlRequest;
 
@@ -268,7 +268,16 @@ fn spawn_shadow(app: &mut App, task_id: &str, req: &HitlRequest, msgs: Vec<Strin
             Ok(r) => r,
             Err(f) => {
                 facts.lock().unwrap_or_else(|e| e.into_inner()).failures += 1;
-                return send_skip(sink.as_ref(), skip(f.skip_reason())).await;
+                if f != ReviewFailure::Truncated {
+                    return send_skip(sink.as_ref(), skip(f.skip_reason())).await;
+                }
+                // A runtime older than this code rejects it before using up
+                // the gate's one record; the code it does know still counts.
+                if let Err(e) = sink.send_skip(skip(SkipReason::ReplyTruncated)).await {
+                    tracing::debug!(error = %e, "retrying the skip as off_schema");
+                    send_skip(sink.as_ref(), skip(SkipReason::OffSchema)).await;
+                }
+                return;
             }
         };
         {

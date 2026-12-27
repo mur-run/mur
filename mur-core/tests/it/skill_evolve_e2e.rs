@@ -25,6 +25,7 @@ impl ChatBackend for ScriptedChatBackend {
         Ok(ChatResponse {
             served_model: None,
             text,
+            truncated: false,
             usage: Usage {
                 input_tokens: 100,
                 output_tokens: 200,

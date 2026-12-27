@@ -150,14 +150,17 @@ impl ChannelService {
         payload: serde_json::Value,
         idempotency_key: Option<String>,
     ) -> Result<ChannelEvent> {
-        self.enroll_owner_key_if_absent(channel_id, signer, router, gate)?;
         let key = encode_pubkey_bytes(&signer.pubkey());
+        let actor = ChannelActor::local_human_with_key(key);
+        // Before the enrollment, which would itself write to the log.
+        self.refuse_chat_in_agent_log(channel_id, &actor, kind)?;
+        self.enroll_owner_key_if_absent(channel_id, signer, router, gate)?;
         let ev = self.with_hooks(Some(router_head(router, true, None)), |hooks| {
             self.store.append_signed_by_with(
                 channel_id,
                 signer.key_version(),
                 &|m| signer.sign(m),
-                ChannelActor::local_human_with_key(key),
+                actor,
                 kind,
                 payload,
                 idempotency_key,

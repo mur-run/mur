@@ -60,6 +60,7 @@ impl ChatBackend for MockBackend {
         Ok(ChatResponse {
             served_model: None,
             text: g_resp.response,
+            truncated: false,
             usage: Usage {
                 input_tokens: g_resp.prompt_eval_count,
                 output_tokens: g_resp.eval_count,

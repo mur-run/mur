@@ -25,6 +25,12 @@ pub(crate) trait ReviewerModel: Send + Sync {
     fn ask<'a>(&'a self, system: &'a str, user: &'a str) -> BoxFuture<'a, anyhow::Result<String>>;
 }
 
+/// The reply stopped at the output token limit. An error of its own, so
+/// [`review`] can tell it from a failed call and from bad JSON.
+#[derive(Debug, thiserror::Error)]
+#[error("the reply was cut off at the output token limit")]
+pub(crate) struct ReplyTruncated;
+
 struct BackendModel {
     backend: Arc<dyn ChatBackend>,
     model: String,
@@ -51,6 +57,9 @@ impl ReviewerModel for BackendModel {
             {
                 anyhow::bail!("`{served}` answered instead of `{}`", self.model);
             }
+            if resp.truncated {
+                return Err(ReplyTruncated.into());
+            }
             Ok(resp.text)
         })
     }
@@ -76,6 +85,7 @@ pub(crate) enum ReviewFailure {
     Timeout,
     Error,
     OffSchema,
+    Truncated,
 }
 
 impl ReviewFailure {
@@ -84,12 +94,13 @@ impl ReviewFailure {
             Self::Timeout => SkipReason::ModelTimeout,
             Self::Error => SkipReason::ModelError,
             Self::OffSchema => SkipReason::OffSchema,
+            Self::Truncated => SkipReason::ReplyTruncated,
         }
     }
 }
 
-/// Ask once. A timeout, a model error and a reply off the schema each
-/// fail with their own [`ReviewFailure`].
+/// Ask once. A timeout, a model error, a cut-off reply and a reply off the
+/// schema each fail with their own [`ReviewFailure`].
 pub(crate) async fn review(
     model: &dyn ReviewerModel,
     model_id: &str,
@@ -100,6 +111,13 @@ pub(crate) async fn review(
     let started = Instant::now();
     let raw = match tokio::time::timeout(timeout, model.ask(system, &user)).await {
         Ok(Ok(raw)) => raw,
+        Ok(Err(e)) if e.is::<ReplyTruncated>() => {
+            tracing::debug!(
+                max_tokens = REVIEWER_MAX_TOKENS,
+                "reviewer reply was cut off"
+            );
+            return Err(ReviewFailure::Truncated);
+        }
         Ok(Err(e)) => {
             tracing::debug!(error = %e, "reviewer model call failed");
             return Err(ReviewFailure::Error);
@@ -134,14 +152,22 @@ mod tests {
     use super::*;
     use crate::conversations::backend::{ChatResponse, ChatStream, Usage};
 
-    struct Serves(Option<&'static str>);
+    /// A complete, valid verdict: only the flag can void it.
+    const ALLOW: &str = r#"{"decision":"allow","matches_user_request":true,"blast_radius":"turn_track","reason":"ok"}"#;
+
+    #[derive(Default)]
+    struct Replies {
+        served: Option<&'static str>,
+        truncated: bool,
+    }
 
     #[async_trait::async_trait]
-    impl ChatBackend for Serves {
+    impl ChatBackend for Replies {
         async fn generate(&self, req: ChatRequest<'_>) -> anyhow::Result<ChatResponse> {
             Ok(ChatResponse {
-                text: "x".into(),
-                served_model: self.0.map(Into::into),
+                text: ALLOW.into(),
+                served_model: self.served.map(Into::into),
+                truncated: self.truncated,
                 usage: Usage {
                     input_tokens: 0,
                     output_tokens: 0,
@@ -161,10 +187,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_cut_off_reply_is_no_verdict() {
+        for (truncated, want) in [(false, None), (true, Some(ReviewFailure::Truncated))] {
+            let m = BackendModel {
+                backend: Arc::new(Replies {
+                    truncated,
+                    ..Default::default()
+                }),
+                model: "m".into(),
+            };
+            let got = review(&m, "m", Duration::from_secs(5), "u".into()).await;
+            assert_eq!(got.err(), want);
+        }
+    }
+
+    #[tokio::test]
     async fn a_reply_from_another_model_is_void() {
         for (served, ok) in [(None, true), (Some("m-1"), true), (Some("m-2"), false)] {
             let m = BackendModel {
-                backend: Arc::new(Serves(served)),
+                backend: Arc::new(Replies {
+                    served,
+                    ..Default::default()
+                }),
                 model: "m-1".into(),
             };
             assert_eq!(m.ask("s", "u").await.is_ok(), ok, "{served:?}");

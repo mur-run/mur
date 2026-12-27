@@ -147,6 +147,10 @@ pub struct App {
     /// confirm with Enter. Reset to 0 (`Yes`, this call only) on every new
     /// gate, so the row under a reflex Enter is always the narrowest one.
     pub hitl_selected: usize,
+    /// The card and draft a row was last chosen for; see `hitl::HitlPick`.
+    pub hitl_pick: Option<super::hitl::HitlPick>,
+    /// The card whose "Enter did nothing" hint was already shown.
+    pub hitl_enter_hinted: Option<String>,
     /// Who answers the gate in `hitl` (P3b-§10): the attached agent's own
     /// turn, or a review member's, whose decision goes to `review_gate`.
     pub hitl_origin: crate::cmd::fleet::review::murmur::bridge::HitlOrigin,
@@ -304,6 +308,10 @@ pub struct App {
     /// True while the terminal is focused. Driven by crossterm focus events;
     /// used to suppress notifications while the user is watching.
     pub focused: bool,
+    /// False from a `--resume` until the user does something here or the
+    /// terminal reports focus: `focused` is only assumed at startup, and a
+    /// pane opened in the background must not count as read.
+    pub attended: bool,
     /// Wall-clock instant when the current agent turn began (set in
     /// `begin_user_turn`, cleared in `finish_agent_turn` / `fail_turn`).
     pub turn_started: Option<std::time::Instant>,
@@ -507,6 +515,8 @@ impl App {
             approve_shown: None,
             hitl_lapsed: None,
             hitl_selected: 0,
+            hitl_pick: None,
+            hitl_enter_hinted: None,
             hitl_origin: crate::cmd::fleet::review::murmur::bridge::HitlOrigin::Own,
             review_gate: Default::default(),
             session,
@@ -564,6 +574,7 @@ impl App {
             // FocusLost. (Terminals that don't report focus stay `true` → no
             // notifications, which is the safe default.)
             focused: true,
+            attended: true,
             turn_started: None,
             turn_queued: false,
             open_items_fp: None,

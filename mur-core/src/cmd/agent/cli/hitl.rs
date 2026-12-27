@@ -149,6 +149,44 @@ pub(super) fn commit_hitl_choice(app: &mut App, tx: &mpsc::Sender<StreamMsg>) {
     }
 }
 
+/// What was on screen when the operator moved the menu cursor. Enter may
+/// answer over a draft only while this still matches, so a new card, more
+/// typing or a paste each make the choice stale without having to reset it.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct HitlPick {
+    hitl_id: String,
+    draft: String,
+    image: bool,
+}
+
+fn current_pick(app: &App) -> Option<HitlPick> {
+    app.hitl.as_ref().map(|r| HitlPick {
+        hitl_id: r.hitl_id.clone(),
+        draft: app.input_text(),
+        image: app.pending_image.is_some(),
+    })
+}
+
+/// Enter on an open card. The card opens with the cursor on `Yes`, so with a
+/// message in the composer an Enter meant to send it would approve the call.
+/// It answers only when the composer is empty, a row was chosen for this card
+/// and draft, or the cursor is on "No" (where the draft is the reason).
+fn enter_on_card(app: &mut App, tx: &mpsc::Sender<StreamMsg>) {
+    let has_draft = !app.input_text().is_empty() || app.pending_image.is_some();
+    let on_no = Some(app.hitl_selected) == deny_row(app);
+    if !has_draft || on_no || (app.hitl_pick.is_some() && app.hitl_pick == current_pick(app)) {
+        return commit_hitl_choice(app, tx);
+    }
+    let id = app.hitl.as_ref().map(|r| r.hitl_id.clone());
+    if app.hitl_enter_hinted != id {
+        app.hitl_enter_hinted = id;
+        app.push_warn(
+            "not sent, and nothing approved — an approval is waiting: \
+             ↑/↓ then Enter answers it, Esc denies it",
+        );
+    }
+}
+
 /// The "No" row promises `send "…" as the reason`, so keep the promise: what
 /// the composer holds goes to the still-running turn as a steer, right behind
 /// the denial. It used to stay in the composer, unsent, until a second Enter.
@@ -525,16 +563,19 @@ pub(super) fn handle_hitl_key(
         KeyCode::Char('o') if ctrl => scrollback_dump(app),
         KeyCode::Char('y') | KeyCode::Char('Y') if shortcuts => decide_hitl(app, tx, true),
         // The menu replaces the old two-press `a`/`A` dance. Arrows
-        // and Enter cannot collide with typed text, so they stay
-        // live even while the composer holds a message — a denial
-        // can carry that message along. Only the digit shortcuts
+        // cannot collide with typed text, so they stay live even while
+        // the composer holds a message — a denial can carry that message
+        // along. Enter CAN collide (it also sends), so over a draft it
+        // needs an arrow first: see `enter_on_card`. The digit shortcuts
         // step aside and type when the composer is non-empty.
         KeyCode::Up => {
             app.hitl_selected = app.hitl_selected.saturating_sub(1);
+            app.hitl_pick = current_pick(app);
         }
         KeyCode::Down => {
             app.hitl_selected =
                 (app.hitl_selected + 1).min(ui::hitl_choices(app.hitl_origin).len() - 1);
+            app.hitl_pick = current_pick(app);
         }
         // Tab, and the "No" row's own digit, move the cursor there WITHOUT
         // deciding, so the reason can be typed next. Enter then denies with
@@ -553,7 +594,7 @@ pub(super) fn handle_hitl_key(
                 commit_hitl_choice(app, tx);
             }
         }
-        KeyCode::Enter => commit_hitl_choice(app, tx),
+        KeyCode::Enter => enter_on_card(app, tx),
         KeyCode::Char('n') | KeyCode::Char('N') if shortcuts => decide_hitl(app, tx, false),
         KeyCode::Esc => decide_hitl(app, tx, false),
         _ => {

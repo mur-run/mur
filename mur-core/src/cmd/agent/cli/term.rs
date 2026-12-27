@@ -229,6 +229,13 @@ pub(super) fn build_app(
             app.session.tail_from(shown_upto);
             app.load_history(turns);
             app.refresh_channel();
+            // Nothing is painted yet and nobody is known to be looking: the
+            // first frame after a sign of the user reads it
+            // (`events::paint_gated`).
+            app.attended = false;
+            if let Some(seq) = shown_upto {
+                app.session.shown(seq, false);
+            }
             app.push_system(format!(
                 "resumed conversation ({} turns) · type /help for commands",
                 app.messages.len()

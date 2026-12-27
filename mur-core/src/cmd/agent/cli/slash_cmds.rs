@@ -2,6 +2,7 @@
 //! 800-line rule. Pure movement: verbatim.
 
 use super::*;
+use crate::cmd::fleet::review::murmur::bridge::HitlOrigin;
 
 /// Why a `/channels <target>` lookup found nothing usable.
 #[derive(Debug, PartialEq, Eq)]
@@ -308,10 +309,13 @@ pub(super) async fn handle_slash(app: &mut App, cmd: SlashCmd, tx: &mpsc::Sender
             app.auto_approve = set.unwrap_or(!app.auto_approve);
             if app.auto_approve {
                 app.push_system(
-                    "auto-approve ON — every tool call is allowed without asking (this session only; /auto off to disable)",
+                    "auto-approve ON for this session — risky calls (network, destructive, privileged) still ask; /auto off to disable",
                 );
-                // A prompt may already be waiting — resolve it under the new mode.
-                if app.hitl.is_some() {
+                // A prompt may already be waiting — resolve it under the new
+                // mode, which never covers a risky call or a review member's.
+                if app.hitl_origin == HitlOrigin::Own
+                    && app.hitl.as_ref().is_some_and(|r| auto_lane(app, r).auto)
+                {
                     decide_hitl_with_note(app, tx, true, true);
                 }
             } else {

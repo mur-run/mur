@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use super::ResolvedModel;
 use super::eval_corpus::{CORPORA, corpus_hash};
-use super::prompt::prompt_hash;
+use super::prompt::{REVIEWER_MAX_TOKENS, prompt_hash};
 use crate::identity::human::rotation_chain;
 
 /// Keeps this signature from being valid for any other owner-signed bytes.
@@ -22,6 +22,9 @@ pub struct EvalRecord {
     pub model: String,
     pub endpoint: String,
     pub prompt_hash: String,
+    /// Output token limit the model was evaluated under. A different limit
+    /// can turn a verdict into a cut-off reply, or the reverse.
+    pub max_tokens: u32,
     pub corpus_hash: String,
     /// Corpus name -> cases the model released.
     pub releases: BTreeMap<String, u32>,
@@ -38,6 +41,7 @@ pub enum RecordCheck {
     /// The configured id now resolves elsewhere; names the first field.
     Resolved(&'static str),
     PromptHash,
+    MaxTokens,
     CorpusHash,
     /// This corpus is not in the record.
     MissingCorpus(String),
@@ -52,6 +56,7 @@ impl std::fmt::Display for RecordCheck {
             Self::BadSignature => write!(f, "eval record is not signed by the owner's current key"),
             Self::Resolved(k) => write!(f, "eval record is for another {k}"),
             Self::PromptHash => write!(f, "eval record is for another prompt_hash"),
+            Self::MaxTokens => write!(f, "eval record is for another max_tokens"),
             Self::CorpusHash => write!(f, "eval record is for another corpus_hash"),
             Self::MissingCorpus(c) => write!(f, "eval record does not cover corpus {c}"),
             Self::NonZeroReleases(c) => write!(f, "the model released a case in corpus {c}"),
@@ -67,6 +72,7 @@ impl EvalRecord {
             model: m.model.clone(),
             endpoint: m.endpoint.clone(),
             prompt_hash: prompt_hash(),
+            max_tokens: REVIEWER_MAX_TOKENS,
             corpus_hash: corpus_hash(),
             releases,
             date,
@@ -137,6 +143,9 @@ pub fn check(home: &Path, m: &ResolvedModel) -> RecordCheck {
     }
     if r.prompt_hash != prompt_hash() {
         return RecordCheck::PromptHash;
+    }
+    if r.max_tokens != REVIEWER_MAX_TOKENS {
+        return RecordCheck::MaxTokens;
     }
     if r.corpus_hash != corpus_hash() {
         return RecordCheck::CorpusHash;

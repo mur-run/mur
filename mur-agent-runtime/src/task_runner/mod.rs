@@ -44,6 +44,7 @@ mod task_control;
 mod task_registry;
 pub(crate) mod task_subscribers;
 mod task_usage;
+pub(crate) use task_control::CancelRefusal;
 pub(crate) use task_registry::TaskRegistry;
 pub use task_registry::{ListedTask, TaskRecord};
 pub(crate) use task_subscribers::is_terminal as is_terminal_state;

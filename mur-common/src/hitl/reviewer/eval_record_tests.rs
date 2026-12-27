@@ -87,6 +87,7 @@ fn each_bad_record_is_refused_by_name() {
             &(|r: &mut EvalRecord| r.prompt_hash = "x".into()) as &dyn Fn(&mut EvalRecord),
             "prompt_hash",
         ),
+        (&|r| r.max_tokens += 1, "max_tokens"),
         (&|r| r.corpus_hash = "x".into(), "corpus_hash"),
         (&|r| r.endpoint = "http://other".into(), "endpoint"),
         (
