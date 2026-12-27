@@ -495,6 +495,39 @@ impl LlmError {
         }
     }
 
+    /// The same error with the server's words made safe to show: a reply may
+    /// repeat the key or the URL it was called with. Call this after the reply
+    /// has been classified, because masking also shortens it.
+    ///
+    /// `InvalidResponse` is left alone. Its text is MUR's own, and the task
+    /// runner matches on it.
+    pub(crate) fn masked(self, base_url: &str, secrets: &[&str]) -> LlmError {
+        let mask =
+            |text: String| crate::sandbox::reqwest_guard::error_body(&text, base_url, secrets);
+        match self {
+            LlmError::Http(text) => LlmError::Http(mask(text)),
+            LlmError::Connect(text) => LlmError::Connect(mask(text)),
+            LlmError::ContextExceeded(text) => LlmError::ContextExceeded(mask(text)),
+            LlmError::PermissionDenied(status, text) => {
+                LlmError::PermissionDenied(status, mask(text))
+            }
+            LlmError::SafetyPolicyRejected(text) => LlmError::SafetyPolicyRejected(mask(text)),
+            LlmError::ModelNotFound(text) => LlmError::ModelNotFound(mask(text)),
+            LlmError::Auth(status, text) => LlmError::Auth(status, mask(text)),
+            LlmError::Rejected(status, text) => LlmError::Rejected(status, mask(text)),
+            LlmError::AllCandidatesFailed { source, summary } => LlmError::AllCandidatesFailed {
+                source: Box::new(source.masked(base_url, secrets)),
+                summary: mask(summary),
+            },
+            LlmError::RateLimit(_)
+            | LlmError::Timeout
+            | LlmError::InvalidResponse(_)
+            | LlmError::MissingSecret(_)
+            | LlmError::ServerError(_)
+            | LlmError::InsufficientCredit => self,
+        }
+    }
+
     /// Map a reqwest transport error into a typed error. Central rule: an
     /// error without an HTTP status is a transport failure (`Connect`,
     /// retry-then-advance) — the server never rendered a verdict, so it can't
@@ -650,6 +683,9 @@ pub async fn generate_unattended(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod error_secrets_tests;
 
 #[cfg(test)]
 mod stream_idle_tests;

@@ -263,11 +263,20 @@ struct Fake {
     research_events: usize,
     /// Profiles with no saved state on disk (#2551); every other one is saved.
     unsaved: Vec<String>,
+    /// Recorded metadata hosts per profile (#3186); others are unreadable.
+    hosts: Vec<(&'static str, crate::cmd::browser::bind_plan::ProfileHosts)>,
 }
 
 impl LiveOps for Fake {
     fn profile_saved(&mut self, site: &str) -> Option<bool> {
         Some(!self.unsaved.iter().any(|u| u == site))
+    }
+    fn profile_hosts(
+        &mut self,
+        site: &str,
+    ) -> Option<crate::cmd::browser::bind_plan::ProfileHosts> {
+        let found = self.hosts.iter().find(|(name, _)| *name == site);
+        found.map(|(_, h)| h.clone())
     }
     fn servers(&mut self) -> anyhow::Result<Vec<McpServerEntry>> {
         Ok(self.servers.clone())
@@ -550,3 +559,31 @@ mod merge;
 
 #[path = "browser_live_unbind_tests.rs"]
 mod unbind;
+
+// #3186: a `--profile` set the launch merge would refuse is never previewed
+// or written.
+#[test]
+fn profiles_sharing_a_saved_host_are_refused_before_any_write() {
+    let hosts = |declared: &str, saved: &[&str]| crate::cmd::browser::bind_plan::ProfileHosts {
+        declared: s(&[declared]),
+        saved: s(saved),
+    };
+    for yes in [&[][..], &["--yes"][..]] {
+        let mut f = Fake {
+            hosts: vec![
+                ("app", hosts("app.example.com", &["app.example.com"])),
+                (
+                    "auth",
+                    hosts("auth.example.com", &["auth.example.com", "example.com"]),
+                ),
+            ],
+            ..Default::default()
+        };
+        let mut args = s(&["app.example.com", "--profile", "app", "--profile", "auth"]);
+        args.extend(s(yes));
+        let err = run("bob", &args, true, &mut f).unwrap_err().to_string();
+        assert!(err.contains("`app`") && err.contains("`auth`"), "{err}");
+        assert!(err.contains("example.com"), "{err}");
+        assert!(f.adds.is_empty() && f.saves == 0);
+    }
+}

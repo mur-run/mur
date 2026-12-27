@@ -66,6 +66,7 @@ fn saved_profile(home: &Path, token: &str, store: &MemoryStore) {
         last_auth: chrono::Utc::now() - chrono::Duration::days(1),
         earliest_cookie_expires: None,
         allow_domains: vec![HOST.into()],
+        state_hosts: Vec::new(),
         last_refresh: None,
         writeback_abandoned: None,
     };

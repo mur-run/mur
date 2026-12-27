@@ -32,6 +32,7 @@ fn setup(home: &Path, store: &MemoryStore) {
         last_auth: DateTime::from_timestamp(1_600_000_000, 0).unwrap(),
         earliest_cookie_expires: DateTime::from_timestamp(1_600_001_800, 0),
         allow_domains: vec!["example.com".into()],
+        state_hosts: Vec::new(),
         last_refresh: None,
         writeback_abandoned: None,
     };
@@ -188,6 +189,7 @@ fn an_overlap_drop_is_reported_on_each_profile_even_when_the_rest_is_saved() {
                 last_auth: DateTime::from_timestamp(1_600_000_000, 0).unwrap(),
                 earliest_cookie_expires: None,
                 allow_domains: vec![host.into(), "idp.example".into()],
+                state_hosts: Vec::new(),
                 last_refresh: None,
                 writeback_abandoned: None,
             },
@@ -344,6 +346,7 @@ fn a_busy_first_profile_does_not_spend_the_next_profiles_time() {
                 last_auth: DateTime::from_timestamp(1_600_000_000, 0).unwrap(),
                 earliest_cookie_expires: None,
                 allow_domains: vec![format!("{site}.example.com")],
+                state_hosts: Vec::new(),
                 last_refresh: None,
                 writeback_abandoned: None,
             },
@@ -507,4 +510,27 @@ async fn a_slow_export_and_a_contended_lock_still_save_within_the_stop_window() 
     let took = t0.elapsed();
     assert!(took <= EXPORT_TIMEOUT + WRITEBACK_BUDGET, "{took:?}");
     assert!(crate::abandon::take_notices(home.path(), &["ex".into()]).is_empty());
+}
+
+/// #3186: the hosts the launch merge will claim are recorded on write-back,
+/// host names only.
+#[test]
+fn write_back_records_the_saved_state_hosts() {
+    let home = tempfile::tempdir().unwrap();
+    let store = MemoryStore::default();
+    setup(home.path(), &store);
+    let dir = scratch_dir(home.path()).unwrap();
+    let export = export_path(dir.path());
+    let new = br#"{"cookies":[{"name":"sid","value":"s3cret","domain":".Example.com","path":"/"}],"origins":[{"origin":"https://chat.example.com","localStorage":[{"name":"userToken","value":"new"}]}]}"#;
+    std::fs::write(&export, new).unwrap();
+    let now = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+
+    refresh_profile(home.path(), "ex", None, &export, now, &store, soon()).unwrap();
+
+    let yaml = std::fs::read_to_string(paths::profile_meta(home.path(), "ex")).unwrap();
+    assert!(
+        yaml.contains("state_hosts:\n- chat.example.com\n- example.com\n"),
+        "{yaml}"
+    );
+    assert!(!yaml.contains("s3cret") && !yaml.contains("sid"), "{yaml}");
 }

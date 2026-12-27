@@ -3,6 +3,7 @@ use mur_common::agent::{McpNetMode, McpServerEntry, McpServerNetwork, NetworkOut
 
 use super::*;
 use crate::cmd::browser::bind_plan::BoundDomains;
+use crate::cmd::browser::bind_plan::ProfileHosts;
 
 fn entry(
     mode: Option<McpNetMode>,
@@ -43,8 +44,8 @@ fn site(s: &str) -> Site {
     Site::parse(s).unwrap()
 }
 
-fn disjoint(_: &str) -> Option<Vec<String>> {
-    Some(Vec::new())
+fn disjoint(_: &str) -> Option<ProfileHosts> {
+    Some(ProfileHosts::default())
 }
 
 fn nobody(_: &str) -> Vec<String> {
@@ -196,8 +197,8 @@ fn a_subdomain_request_under_restricted_adds_the_host() {
 fn overlap_is_replace_only_and_names_only_what_it_drops() {
     let e = restricted(&["gitea.example"], &["old", "other"]);
     let bound = |n: &str| match n {
-        "old" => Some(hosts(&["gitea.example"])),
-        _ => Some(hosts(&["elsewhere.invalid"])),
+        "old" => Some(ProfileHosts::from(hosts(&["gitea.example"]))),
+        _ => Some(ProfileHosts::from(hosts(&["elsewhere.invalid"]))),
     };
     let e2 = restricted(&["gitea.example", "elsewhere.invalid"], &["old", "other"]);
     for e in [&e, &e2] {
@@ -230,8 +231,8 @@ fn overlap_is_replace_only_and_names_only_what_it_drops() {
 fn the_login_offer_is_planned_like_a_row() {
     let e = restricted(&["github.com"], &["vercel"]);
     let bound = |n: &str| match n {
-        "vercel" => Some(hosts(&["vercel.com", "github.com"])),
-        _ => Some(Vec::new()),
+        "vercel" => Some(ProfileHosts::from(hosts(&["vercel.com", "github.com"]))),
+        _ => Some(ProfileHosts::default()),
     };
     let build_with = |login_domains| {
         build(

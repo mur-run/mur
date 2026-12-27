@@ -237,7 +237,7 @@ fn sanitize_profile_for_export(profile: &mut AgentProfile) -> Vec<String> {
         removed.push("appearance.last_rendered_at".to_string());
     }
     // An add-on imported from a URL with a token keeps that URL for reimport.
-    removed.extend(mur_common::clone_url::strip_fetch_ref_secrets(profile));
+    removed.extend(mur_common::clone_url::sanitize_fetch_refs(profile));
 
     removed
 }
@@ -399,6 +399,7 @@ mod sanitize_tests {
             ),
             addon("ssh", "ssh://git@git.example.com/o/tools.git"),
             addon("short", "owner/repo"),
+            addon("local", "/Users/alice/work/tools"),
         ];
         let on_disk = serde_yaml_ng::to_string(&p).unwrap();
         std::fs::write(home.join("profile.yaml"), &on_disk).unwrap();
@@ -413,16 +414,19 @@ mod sanitize_tests {
         let refs: Vec<_> = exported
             .addons
             .iter()
-            .map(|a| a.fetch_ref.as_deref().unwrap())
+            .map(|a| a.fetch_ref.as_deref())
             .collect();
         assert_eq!(
             refs,
             [
-                "https://git.example.com/o/tools.git",
+                Some("https://git.example.com/o/tools.git"),
                 // `git` is the login every ssh remote shares; without it the
                 // recipient could not re-fetch.
-                "ssh://git@git.example.com/o/tools.git",
-                "owner/repo",
+                Some("ssh://git@git.example.com/o/tools.git"),
+                Some("owner/repo"),
+                // A path on the exporter's disk names their home dir and
+                // fetches nothing on the recipient's.
+                None,
             ]
         );
         let manifest: mur_common::muragent::manifest::MuragentManifest =

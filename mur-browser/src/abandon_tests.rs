@@ -7,6 +7,7 @@ fn setup(home: &Path, site: &str) {
         last_auth: DateTime::from_timestamp(1_600_000_000, 0).unwrap(),
         earliest_cookie_expires: None,
         allow_domains: vec![],
+        state_hosts: Vec::new(),
         last_refresh: None,
         writeback_abandoned: None,
     };

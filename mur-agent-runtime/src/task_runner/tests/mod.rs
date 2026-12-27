@@ -227,8 +227,12 @@ mod background_turn;
 mod background_reply;
 mod bash_ceiling;
 mod basics;
+#[cfg(unix)]
+mod cancel_late_jobs;
 mod cancel_parked;
 mod cancel_reused_id;
+#[cfg(unix)]
+mod cancel_reused_id_jobs;
 mod channel_conversation;
 mod channel_reply_key;
 mod channel_retract;
