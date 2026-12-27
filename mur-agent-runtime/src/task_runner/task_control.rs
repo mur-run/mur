@@ -97,10 +97,16 @@ impl TaskRunner {
     }
 
     pub async fn cancel(&self, task_id: &str) -> Result<(), String> {
-        let tx = self.take_cancel_signal(task_id);
+        let (tx, jobs) = {
+            let mut signals = self
+                .cancel_signals
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            (signals.remove(task_id), self.running_jobs_of(task_id))
+        };
         // Whether or not the generation is still cancellable, the task's
         // jobs are (D3): a cancel means "stop everything this task started".
-        self.kill_jobs_of(task_id).await;
+        self.kill_jobs(task_id, jobs).await;
         match tx {
             Some(tx) => {
                 let _ = tx.send(());
@@ -114,9 +120,9 @@ impl TaskRunner {
     /// the turn whose signal was taken, as it was then. A turn reusing an id is
     /// recorded before its signal is added, and a signal is removed before its
     /// turn ends, so while one is in the map the record is that turn's. Lock
-    /// order: `cancel_signals`, then the registry.
+    /// order: `cancel_signals`, then the registry or the job table.
     pub(crate) async fn cancel_turn(&self, id: &str) -> Result<TaskRecord, CancelRefusal> {
-        let (record, tx) = {
+        let (record, tx, jobs) = {
             let mut signals = self
                 .cancel_signals
                 .lock()
@@ -125,12 +131,35 @@ impl TaskRunner {
             if is_terminal_state(&record.state) {
                 return Err(CancelRefusal::Ended(record.state));
             }
-            (record, signals.remove(id))
+            (record, signals.remove(id), self.running_jobs_of(id))
         };
         // As in `cancel`: the jobs are stopped with or without a signal.
-        self.kill_jobs_of(id).await;
+        self.kill_jobs(id, jobs).await;
         let _ = tx.ok_or(CancelRefusal::NotCancellable)?.send(());
         Ok(record)
+    }
+
+    /// The bash jobs `task_id` has running now. A cancel lists them while it
+    /// holds `cancel_signals`: a turn adds its signal before it can start a
+    /// job, so a later turn reusing the id has none in the list.
+    fn running_jobs_of(&self, task_id: &str) -> Vec<String> {
+        self.bash_jobs
+            .as_ref()
+            .map(|t| t.running_owned_by(task_id))
+            .unwrap_or_default()
+    }
+
+    async fn kill_jobs(&self, task_id: &str, jobs: Vec<String>) {
+        if let Some(t) = &self.bash_jobs {
+            let n = t.kill_listed(jobs).await;
+            if n > 0 {
+                tracing::info!(task_id, jobs = n, "ended the task's running bash jobs");
+            }
+        }
+    }
+
+    pub(super) async fn kill_jobs_of(&self, task_id: &str) {
+        self.kill_jobs(task_id, self.running_jobs_of(task_id)).await;
     }
 
     /// Take the task's cancel signal out of the map: from here on
