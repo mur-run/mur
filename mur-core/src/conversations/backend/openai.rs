@@ -191,7 +191,7 @@ impl ChatBackend for OpenAIBackend {
 
         let status = resp.status();
         if let Some(e) = BackendError::refused_redirect("openai", &resp) {
-            return Err(e.into());
+            return Err(self.mask(e).into());
         }
         if !status.is_success() {
             let raw_body = resp.text().await.unwrap_or_default();

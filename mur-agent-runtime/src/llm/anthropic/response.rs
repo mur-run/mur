@@ -4,7 +4,7 @@
 use crate::llm::{LlmError, LlmResponse, StopReason, StreamDelta, ToolCallResult};
 
 /// The wire `stop_reason` of a reply the model declined to give.
-const STOP_REASON_REFUSAL: &str = "refusal";
+pub(super) const STOP_REASON_REFUSAL: &str = "refusal";
 
 /// The `usage` object of a response. Every field is optional on the wire:
 /// a non-streaming body carries them all, `message_start` carries the

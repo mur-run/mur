@@ -116,3 +116,85 @@ async fn an_error_inside_a_stream_does_not_carry_the_key() {
         "{shown}"
     );
 }
+
+/// What `AnthropicClient` returns and logs, streamed or not, when the server
+/// answers 200 with `body`.
+async fn anthropic_on_200(body: &str, stream: bool) -> String {
+    let _serial = super::MOCK_SERVER_LOCK.lock().await;
+    let server = httpmock::MockServer::start_async().await;
+    server
+        .mock_async(|when, then| {
+            when.method(httpmock::Method::POST);
+            then.status(200).body(body);
+        })
+        .await;
+    let base = format!("{}/{PATH_SECRET}", server.base_url());
+    let client = AnthropicClient::new(base, KEY.into(), "m".into());
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(std::sync::Arc::new(log.reopen().unwrap()))
+        .finish();
+    let result = {
+        let _guard = tracing::subscriber::set_default(subscriber);
+        if stream {
+            let (tx, _rx) = tokio::sync::mpsc::channel(8);
+            client.generate_stream(LlmRequest::default(), tx).await
+        } else {
+            client.generate(LlmRequest::default()).await
+        }
+    };
+    let logged = std::fs::read_to_string(log.path()).unwrap();
+    let logged: Vec<_> = logged.lines().filter(|l| l.contains("anthropic")).collect();
+    assert!(!logged.is_empty(), "nothing was logged");
+    format!("{result:?}\n{}", logged.join("\n"))
+}
+
+fn assert_masked(shown: &str) {
+    for secret in [KEY, PATH_SECRET] {
+        assert!(!shown.contains(secret), "{shown}");
+    }
+    assert!(shown.contains("[redacted]"), "{shown}");
+}
+
+/// An empty stream is explained with the server's own field values.
+#[tokio::test]
+async fn an_empty_stream_does_not_carry_the_key() {
+    for event in [
+        json!({"type": "message_delta", "delta": {"stop_reason": KEY}}),
+        json!({"type": "content_block_start", "content_block": {"type": KEY}}),
+        json!({"type": "content_block_delta", "delta": {"type": KEY}}),
+    ] {
+        let shown = anthropic_on_200(&format!("data: {event}\n\n"), true).await;
+        assert_masked(&shown);
+        assert!(
+            shown.starts_with("Err(InvalidResponse(\"empty streamed response"),
+            "{shown}"
+        );
+    }
+}
+
+/// A refusal is logged, and one that follows some text is not an error at all.
+#[tokio::test]
+async fn a_refusal_does_not_carry_the_key() {
+    let details = json!({"category": PATH_SECRET, "explanation": format!("no: {KEY}")});
+    let body = json!({
+        "content": [], "model": KEY, "stop_reason": "refusal", "stop_details": details,
+    });
+    let shown = anthropic_on_200(&body.to_string(), false).await;
+    assert_masked(&shown);
+    assert!(shown.contains("SafetyPolicyRejected"), "{shown}");
+
+    let text =
+        json!({"type": "content_block_delta", "delta": {"type": "text_delta", "text": "Hm"}});
+    let refusal = json!({"type": "message_delta",
+        "delta": {"stop_reason": "refusal", "stop_details": details}});
+    for (body, want) in [
+        (format!("data: {refusal}\n\n"), "SafetyPolicyRejected"),
+        (format!("data: {text}\n\ndata: {refusal}\n\n"), "Refused"),
+    ] {
+        let shown = anthropic_on_200(&body, true).await;
+        assert_masked(&shown);
+        assert!(shown.contains(want), "{shown}");
+    }
+}

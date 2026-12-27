@@ -116,3 +116,22 @@ async fn a_network_error_names_only_the_origin() {
         );
     }
 }
+
+/// A redirect that is not followed names its target, which the server chose.
+#[tokio::test]
+async fn a_refused_redirect_is_masked() {
+    let server = MockServer::start().await;
+    let target = format!("https://{KEY}.example.org/login");
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(307).insert_header("location", target))
+        .mount(&server)
+        .await;
+    for b in backends(&server.uri()) {
+        let e = b.generate(req()).await.unwrap_err();
+        let shown = shown(b.provider_name(), &e);
+        assert!(shown.contains(".example.org/login"), "{shown}");
+    }
+    let [anthropic, ..] = backends(&server.uri());
+    let e = anthropic.generate_stream(req()).await.err().unwrap();
+    shown("anthropic stream", &e);
+}

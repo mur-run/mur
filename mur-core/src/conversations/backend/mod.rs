@@ -182,6 +182,15 @@ impl BackendError {
                 provider,
                 message: error_body(&message, endpoint, api_key.as_slice()),
             },
+            Self::Redirected {
+                provider,
+                status,
+                detail,
+            } => Self::Redirected {
+                provider,
+                status,
+                detail: error_body(&detail, endpoint, api_key.as_slice()),
+            },
             other => other,
         }
     }

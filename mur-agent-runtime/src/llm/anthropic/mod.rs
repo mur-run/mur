@@ -23,7 +23,10 @@ use serde_json::json;
 mod convert;
 mod response;
 use convert::{cache_marker, mark_cache_breakpoint, rich_messages_to_anthropic};
-use response::{StreamAccum, Usage, apply_sse_event, finish_stream, parse_response_body};
+use response::{
+    STOP_REASON_REFUSAL, StreamAccum, StreamDiag, Usage, apply_sse_event, finish_stream,
+    parse_response_body,
+};
 
 const DEFAULT_VERSION: &str = "2023-06-01";
 /// Output-token ceiling when a request leaves `max_tokens` unset. This is a
@@ -282,6 +285,38 @@ impl AnthropicClient {
         crate::sandbox::reqwest_guard::error_body(text, &self.base_url, &self.secrets())
     }
 
+    fn mask_field(&self, object: &mut serde_json::Value, field: &str) {
+        if let Some(serde_json::Value::String(text)) = object.get_mut(field) {
+            *text = self.mask_text(text);
+        }
+    }
+
+    /// Mask the parts of `stop_details` that a refusal shows.
+    fn mask_details(&self, details: &mut serde_json::Value) {
+        self.mask_field(details, "category");
+        self.mask_field(details, "explanation");
+    }
+
+    /// Mask every value the server chose, before `finish_stream` logs it or
+    /// puts it inside a message of MUR's own.
+    fn mask_diag(&self, diag: &mut StreamDiag) {
+        // The one stop reason that is read again to classify the reply.
+        if let Some(reason) = &mut diag.raw_stop_reason
+            && reason != STOP_REASON_REFUSAL
+        {
+            *reason = self.mask_text(reason);
+        }
+        self.mask_details(&mut diag.stop_details);
+        for text in diag
+            .block_types
+            .iter_mut()
+            .chain(&mut diag.other_deltas)
+            .chain(&mut diag.error)
+        {
+            *text = self.mask_text(text);
+        }
+    }
+
     /// Convenience constructor reading API key from `ANTHROPIC_API_KEY`.
     pub fn from_env(model: String) -> Result<Self, LlmError> {
         let api_key = std::env::var("ANTHROPIC_API_KEY")
@@ -498,8 +533,13 @@ impl LlmClient for AnthropicClient {
             tracing::warn!(status = %status, body = %self.mask_text(&body_text), "anthropic non-2xx");
             return Err(error);
         }
-        let v: serde_json::Value = serde_json::from_str(&body_text)
+        let mut v: serde_json::Value = serde_json::from_str(&body_text)
             .map_err(|e| LlmError::Http(format!("parse response: {e}")))?;
+        // A refusal is logged with these.
+        self.mask_field(&mut v, "model");
+        if let Some(details) = v.get_mut("stop_details") {
+            self.mask_details(details);
+        }
 
         let (text, tool_calls, stop_reason) = parse_response_body(&v).map_err(|e| self.mask(e))?;
         let mut usage = Usage::default();
@@ -584,8 +624,7 @@ impl LlmClient for AnthropicClient {
                 }
             }
         }
-        // Masked here: `finish_stream` puts it inside a message of MUR's own.
-        acc.diag.error = acc.diag.error.map(|e| self.mask_text(&e));
+        self.mask_diag(&mut acc.diag);
         finish_stream(acc, self.model.clone(), interrupted).map_err(|e| self.mask(e))
     }
 }
