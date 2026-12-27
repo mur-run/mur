@@ -9,6 +9,7 @@
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use mur_agent_runtime::sandbox::reqwest_guard::error_reply;
 use rusqlite::{Connection, OpenFlags, params_from_iter};
 use std::path::PathBuf;
 
@@ -167,7 +168,7 @@ impl JoplinAdapter {
                 bail!(
                     "joplin server returned {}: {}",
                     resp.status(),
-                    error_body(resp, token).await
+                    error_reply(resp, url, &[token]).await
                 );
             }
             let v: serde_json::Value = resp.json().await.map_err(reqwest::Error::without_url)?;
@@ -245,7 +246,7 @@ impl JoplinAdapter {
             bail!(
                 "joplin fetch failed {}: {}",
                 resp.status(),
-                error_body(resp, token).await
+                error_reply(resp, url, &[token]).await
             );
         }
         let v: serde_json::Value = resp.json().await.map_err(reqwest::Error::without_url)?;
@@ -254,16 +255,6 @@ impl JoplinAdapter {
             .unwrap_or("")
             .to_string())
     }
-}
-
-/// The body of an error reply. A proxy's error page often repeats the URL it
-/// was asked for, and the token is in it.
-async fn error_body(resp: reqwest::Response, token: &str) -> String {
-    let body = resp.text().await.unwrap_or_default();
-    if token.is_empty() {
-        return body;
-    }
-    body.replace(token, "[redacted]")
 }
 
 /// The token is in the URL, so a followed redirect would hand it over as
@@ -487,6 +478,30 @@ mod tests {
         ] {
             assert_no_token(&err);
             let text = err.to_string();
+            assert!(text.contains("bad gateway"), "lost the reason: {text}");
+        }
+    }
+
+    /// A proxy that shortens the URL shows only the first part of the token.
+    #[tokio::test]
+    async fn an_error_page_that_cuts_the_url_short_does_not_show_part_of_the_token() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::any};
+        let part = &TOKEN[..TOKEN.len() - 3];
+        let server = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(
+                ResponseTemplate::new(502)
+                    .set_body_string(format!("bad gateway: ?token={part}...")),
+            )
+            .mount(&server)
+            .await;
+        let adapter = server_adapter(*server.address());
+        for err in [
+            adapter.list_documents(None).await.unwrap_err(),
+            adapter.fetch(&doc_ref()).await.unwrap_err(),
+        ] {
+            let text = format!("{err:?}");
+            assert!(!text.contains(part), "{text}");
             assert!(text.contains("bad gateway"), "lost the reason: {text}");
         }
     }
