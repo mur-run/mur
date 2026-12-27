@@ -89,6 +89,10 @@ const MOVES_WITH: &[(&[&str], &[&str])] = &[
     (&["aws"], &["start-session", "execute-command"]),
     (&["distrobox", "toolbox"], &["enter"]),
     (&["virsh"], &["console"]),
+    (&["pct"], &["enter", "exec", "console"]),
+    (&["qm"], &["terminal"]),
+    (&["multipass"], &["shell", "exec"]),
+    (&["limactl"], &["shell"]),
 ];
 
 /// Words that go back to an earlier user or host, where there is one.

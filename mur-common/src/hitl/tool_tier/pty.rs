@@ -16,6 +16,10 @@ pub const SEND_TRIGGER: &str = "mur pty send";
 /// Set by the runtime on a `bash` call whose `send` the classifier saw.
 /// Inside an agent, `mur pty send` types nothing without it: a spelling the
 /// scan missed then fails instead of running unasked.
+///
+/// It guards against a missed spelling, not against the agent: a script the
+/// agent runs can set it, and MUR does not read inside scripts. Closing that
+/// needs the runtime to authorise each `send`.
 pub const SEND_SEEN_ENV: &str = "MUR_PTY_SEND_SEEN";
 
 const MUR: &str = "mur";

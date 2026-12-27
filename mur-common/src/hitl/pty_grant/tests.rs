@@ -77,6 +77,10 @@ fn recognised_risky_input_is_never_covered() {
     for args in [
         "'rm -rf x' Enter",
         "'systemctl stop x' Enter",
+        "'service nginx stop' Enter",
+        "'/usr/sbin/service nginx restart' Enter",
+        "'rc-service nginx stop' Enter",
+        "poweroff Enter",
         "'terraform apply' Enter",
     ] {
         assert_eq!(send(REMOTE, args), Err(Refusal::Tier), "{args}");

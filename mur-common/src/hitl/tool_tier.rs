@@ -127,8 +127,13 @@ const EGRESS_HEADS: &[&str] = &[
 /// Heads that destroy or overwrite without a recovery path.
 const DESTRUCTIVE_HEADS: &[&str] = &[
     "rm", "rmdir", "shred", "srm", "dd", "mkfs", "fdisk", "truncate", "killall", "pkill", "reboot",
-    "shutdown", "halt",
+    "shutdown", "halt", "poweroff",
 ];
+
+/// `service <name> <verb>` is `systemctl <verb> <name>` by an older name.
+/// Matched as a shape because `service` alone is an ordinary word.
+const SERVICE_HEADS: &[&str] = &["service", "rc-service"];
+const SERVICE_VERBS: &[&str] = &["start", "stop", "restart", "reload", "force-reload"];
 
 /// Heads that spend money or dispatch paid work.
 const SPEND_HEADS: &[&str] = &["mur-fleet", "terraform", "pulumi"];
@@ -390,9 +395,22 @@ fn deny_lists(scanned: &str, privileged: &str, whole: &str) -> (RiskTier, Option
     raise(
         RiskTier::Privileged,
         first_word_in(&privileged_text, PRIVILEGED_HEADS)
-            .or_else(|| dotted::privileged_call(&privileged_text).map(str::to_string)),
+            .or_else(|| dotted::privileged_call(&privileged_text).map(str::to_string))
+            .or_else(|| service_call(&privileged_text)),
     );
     (tier, trigger)
+}
+
+/// `service <name> <verb>` within one command of `text`, which is already
+/// lowercase.
+fn service_call(text: &str) -> Option<String> {
+    text.split(CHAINING).find_map(|command| {
+        let words: Vec<&str> = tokens(command).collect();
+        words
+            .windows(3)
+            .find(|w| SERVICE_HEADS.contains(&w[0]) && SERVICE_VERBS.contains(&w[2]))
+            .map(|w| format!("{} {}", w[0], w[2]))
+    })
 }
 
 /// `text` lowercased, followed by the same text with its quoting removed: the

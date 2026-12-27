@@ -190,14 +190,14 @@ async fn only_a_person_clears_a_refusal() {
 #[tokio::test]
 async fn a_refused_plain_send_keeps_asking_for_itself_only() {
     let mut g = Gate::new(false, None);
-    let restart = send(PROD, "'service nginx restart' Enter");
-    g.call(&restart, false).await;
+    let deploy = send(PROD, "'make deploy' Enter");
+    g.call(&deploy, false).await;
     let ls = send(PROD, "ls Enter");
     assert_eq!(g.call(&ls, true).await.as_deref(), Some("network-egress"));
     assert_eq!(g.call("python3 x.py", true).await, None);
-    assert_eq!(g.call(&restart, true).await.as_deref(), Some("destructive"));
+    assert_eq!(g.call(&deploy, true).await.as_deref(), Some("destructive"));
     assert_eq!(
-        g.call(&restart, true).await.as_deref(),
+        g.call(&deploy, true).await.as_deref(),
         Some("network-egress")
     );
 

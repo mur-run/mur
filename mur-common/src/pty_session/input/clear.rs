@@ -101,6 +101,30 @@ const SHELLS: &[&str] = &[
     "ash", "bash", "csh", "dash", "fish", "ksh", "mksh", "pwsh", "sh", "tcsh", "zsh",
 ];
 
+/// Programs that run what they read on stdin, so after a `|` they are like
+/// [`SHELLS`]. Named without a version: `python3.12` is `python`.
+const RUNS_STDIN: &[&str] = &[
+    "at",
+    "batch",
+    "bun",
+    "crontab",
+    "deno",
+    "ipython",
+    "irb",
+    "lua",
+    "luajit",
+    "node",
+    "nodejs",
+    "osascript",
+    "perl",
+    "php",
+    "pypy",
+    "python",
+    "rscript",
+    "ruby",
+    "tclsh",
+];
+
 /// Variables that decide what later commands run, or that a shell runs by
 /// itself. Setting one asks, however it is set: `PATH=/x`, `export PATH=/x`,
 /// `setenv PATH /x`. Reading one, as in `echo $PATH`, does not.
@@ -155,8 +179,23 @@ impl Command {
             || names(BUILDS_COMMANDS)
             || names(CHANGES_TYPING)
             || self.words.iter().any(|w| sets_later(w))
-            || (self.piped_into && names(SHELLS));
+            || (self.piped_into && (names(SHELLS) || self.runs_stdin()));
         !asks
+    }
+
+    /// Names one of `RUNS_STDIN`, also behind `env` or `timeout 5`. In
+    /// `ps | grep node` it is only text to look for.
+    fn runs_stdin(&self) -> bool {
+        let unversioned = |w: &str| {
+            let name = w.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
+            RUNS_STDIN.contains(&name)
+        };
+        !self.only_reads()
+            && self
+                .words
+                .iter()
+                .flat_map(|w| words(w))
+                .any(|w| unversioned(&w))
     }
 
     fn only_reads(&self) -> bool {

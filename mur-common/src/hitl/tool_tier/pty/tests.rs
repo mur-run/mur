@@ -13,7 +13,7 @@ fn one_shot(cmd: &str) -> bool {
 #[test]
 fn every_spelling_of_a_send_asks_and_is_one_shot() {
     for cmd in [
-        "mur pty send dbg 'service nginx restart' Enter",
+        "mur pty send dbg 'service nginx status' Enter",
         "mur pty send dbg 'DROP TABLE users;' Enter",
         "mur pty send dbg y Enter",
         "mur pty send",
@@ -123,5 +123,20 @@ fn typed_git_options_do_not_hide_the_subcommand() {
         let (tier, why) = typed_tier(text);
         assert!(tier >= RiskTier::NetworkEgress, "{text}: {tier:?}");
         assert_eq!(why.as_deref(), Some("git push"), "{text}");
+    }
+}
+
+#[test]
+fn service_is_privileged_only_when_it_acts() {
+    for text in ["service nginx stop", "sh -c 'service nginx restart'"] {
+        assert_eq!(typed_tier(text).0, RiskTier::Privileged, "{text}");
+    }
+    for text in [
+        "service --status-all",
+        "service nginx status",
+        "ls service",
+        "cd service && ls stop",
+    ] {
+        assert_eq!(typed_tier(text).0, RiskTier::Write, "{text}");
     }
 }

@@ -421,7 +421,10 @@
   prompt can be missed. `C-c` always goes through. In an agent, `mur pty start
   <name> -- ssh …` always uses the pinned `known_hosts`, and `ssh` started through
   another program (`env ssh`, `bash -c 'ssh …'`) is refused.
-  Typing into a terminal asks you first, and `/auto` does not answer it. The card
+  Typing into a terminal asks you first, and `/auto` does not answer it. This
+  covers a `mur pty send` MUR can see in the command. MUR does not read inside
+  scripts, so a script the agent writes and runs can type into a terminal the
+  agent already opened without this question. The card
   shows the decoded text and what the terminal was opened with. You can allow one
   input, or further plain input to that one terminal until its name changes.
   These still ask every time: destructive or privileged commands MUR recognises,
@@ -429,7 +432,8 @@
   in full (loops, redirections, `$(…)`, and variables or wildcards for any program
   that does more than read, such as `rsync *.log`, all ask), words that change what
   later typing means (`alias`, `bindkey`, `stty`, `set`), setting a variable that
-  decides what later commands run (`PATH`, `LD_PRELOAD`, `PROMPT_COMMAND`), text that
+  decides what later commands run (`PATH`, `LD_PRELOAD`, `PROMPT_COMMAND`), text
+  piped into a shell or an interpreter (`cat x | python3`), text that
   is not ASCII, words
   about which hosts are trusted and, in a terminal not started with `ssh`,
   commands MUR recognises as using the network. Every new `ssh` connection asks

@@ -496,3 +496,52 @@ fn other_names_for_sudo_and_ssh_end_the_approval() {
         assert_eq!(ends(&[t, "Enter"]), Some(true), "{t}");
     }
 }
+
+#[test]
+fn text_piped_into_an_interpreter_asks() {
+    for t in [
+        "cat x | python3",
+        "cat x | python3.12 -",
+        "cat x | /usr/bin/perl",
+        "cat x | ruby",
+        "cat x | node",
+        "cat x | php",
+        "cat x | env python3",
+        "cat x | timeout 5 python3",
+        "cat x | crontab -",
+        "echo ls | at now",
+    ] {
+        assert!(reasons(&[t, "Enter"]).contains(&Reason::Unclear), "{t}");
+    }
+    for t in [
+        "ps aux | grep node",
+        "ls | grep python3",
+        "cat x | sort",
+        "python3 --version",
+        "node app.js | tail -5",
+    ] {
+        assert_eq!(reasons(&[t, "Enter"]), [], "{t}");
+    }
+}
+
+#[test]
+fn entering_a_container_or_vm_ends_the_approval() {
+    for t in [
+        "pct enter 101",
+        "pct exec 101 ls",
+        "qm terminal 100",
+        "multipass shell web",
+        "multipass exec web ls",
+        "limactl shell default",
+    ] {
+        let r = reasons(&[t, "Enter"]);
+        assert!(
+            r.iter().any(|r| matches!(r, Reason::Moves(_))),
+            "{t}: {r:?}"
+        );
+        assert_eq!(ends(&[t, "Enter"]), Some(true), "{t}");
+    }
+    for t in ["pct list", "qm list", "multipass list", "limactl list"] {
+        assert_eq!(reasons(&[t, "Enter"]), [], "{t}");
+    }
+}
