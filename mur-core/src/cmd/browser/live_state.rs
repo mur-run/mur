@@ -19,9 +19,13 @@
 use anyhow::{Context, Result};
 use mur_browser::left_out::{LeftOutHook, notice};
 use mur_browser::merge::{Conflict, LeftOut};
+use mur_browser::recorder::Mode;
 use mur_browser::{abandon, paths, pending, state::StateKeyStore};
 use std::path::Path;
 use std::time::Instant;
+
+use super::bind_plan::profile_hosts;
+use super::read_profile_meta;
 
 /// A decrypted storage-state file, removed on drop, and what the session
 /// loaded from each profile (its write-back watermark and pending marker,
@@ -32,6 +36,10 @@ pub struct InjectedState {
     loaded: Vec<pending::Loaded>,
     conflicts: Vec<Conflict>,
     left_out: Vec<LeftOut>,
+    /// Hosts the left-out profiles are declared for, and those the loaded
+    /// ones are for. Empty without a conflict.
+    left_out_sites: Vec<String>,
+    loaded_sites: Vec<String>,
 }
 
 impl InjectedState {
@@ -51,6 +59,13 @@ impl InjectedState {
     }
 }
 
+/// `sites` with repeats dropped: `--profile a --profile a` is one profile, not
+/// two that conflict with each other.
+pub(super) fn unique(sites: &[String]) -> Vec<&String> {
+    let mut seen = std::collections::HashSet::new();
+    sites.iter().filter(|s| seen.insert(*s)).collect()
+}
+
 /// Decrypt the saved state of every profile in `sites` for a live launch and
 /// merge them into one file. `None` for no profile — a live session without
 /// one is legitimate (public pages), so this is not an error. An unreadable
@@ -67,9 +82,10 @@ pub fn prepare(
     if sites.is_empty() {
         return Ok(None);
     }
+    let sites = unique(sites);
     let mut states: Vec<Vec<u8>> = Vec::with_capacity(sites.len());
     let mut loaded = Vec::with_capacity(sites.len());
-    for site in sites {
+    for site in &sites {
         let path = paths::profile_state(mur_home, site);
         // Check for the file before touching the Keychain: a profile that was
         // never saved is the common case, and decrypting first would make it
@@ -108,6 +124,20 @@ pub fn prepare(
     // nothing is pending on a profile this session does not use.
     loaded.retain(|l| merged.left_out.iter().all(|o| o.site != l.site));
     report_left_out(mur_home, &merged.conflicts, &merged.left_out);
+    let (mut left_out_sites, mut loaded_sites) = (Vec::new(), Vec::new());
+    if !merged.conflicts.is_empty() {
+        for site in sites {
+            let hosts = read_profile_meta(&paths::profile_meta(mur_home, site))
+                .ok()
+                .and_then(|m| profile_hosts(&m))
+                .unwrap_or_default();
+            if merged.left_out.iter().any(|l| l.site == *site) {
+                left_out_sites.extend(hosts.declared);
+            } else {
+                loaded_sites.extend(hosts.declared.into_iter().chain(hosts.saved));
+            }
+        }
+    }
     // 0600 by construction, unlinked on drop.
     let mut file = tempfile::Builder::new()
         .prefix("mur-browser-live-state-")
@@ -119,6 +149,8 @@ pub fn prepare(
         loaded,
         conflicts: merged.conflicts,
         left_out: merged.left_out,
+        left_out_sites,
+        loaded_sites,
     }))
 }
 
@@ -144,8 +176,29 @@ fn report_left_out(mur_home: &Path, conflicts: &[Conflict], left_out: &[LeftOut]
 /// `hook`, also telling the agent which profiles `state` left out.
 pub fn explain_left_out<H>(state: Option<&InjectedState>, hook: H) -> LeftOutHook<H> {
     match state {
-        Some(s) => LeftOutHook::new(hook, &s.conflicts, &s.left_out),
+        Some(s) => LeftOutHook::new(hook, &s.conflicts, &s.left_out)
+            .with_sites(s.left_out_sites.clone(), s.loaded_sites.clone()),
         None => LeftOutHook::new(hook, &[], &[]),
+    }
+}
+
+/// The token-bearing Playwright config for a live session, or `None` for the
+/// recording modes. `proxy_env` is the runtime's `HTTPS_PROXY` value; live
+/// mode fails closed without it (D1) rather than launching unproxied.
+pub(super) fn live_config_for(
+    mode: Mode,
+    proxy_env: Option<&str>,
+) -> Result<Option<mur_browser::live_proxy::ConfigFile>> {
+    match mode {
+        Mode::Live => {
+            let creds = mur_browser::live_proxy::parse_proxy_url(proxy_env)
+                .context("live mode needs the runtime's egress proxy")?;
+            Ok(Some(mur_browser::live_proxy::ConfigFile::write(
+                &std::env::temp_dir(),
+                &creds,
+            )?))
+        }
+        Mode::Test | Mode::Automation => Ok(None),
     }
 }
 
@@ -229,6 +282,8 @@ mod tests {
                 loaded: Vec::new(),
                 conflicts: Vec::new(),
                 left_out: Vec::new(),
+                left_out_sites: Vec::new(),
+                loaded_sites: Vec::new(),
             },
         )
     }

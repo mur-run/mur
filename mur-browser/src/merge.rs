@@ -9,10 +9,10 @@
 //! that at bind time ([`BindPlan::Overlaps`]) from the profiles' declared
 //! domains and the `state_hosts` recorded at each save (#3186); this merge
 //! re-checks the same rule on the *saved* state — every cookie domain and
-//! every `origins` host, parent and subdomain alike — so a
-//! session that grew a shared domain after binding (a login through one
-//! identity provider, say) still fails loudly instead of launching half
-//! logged-in. Cookie names and paths are irrelevant to that: a `.idp.example`
+//! every `origins` host, parent and subdomain alike — so
+//! profiles that grew a shared domain after binding (a login through one
+//! identity provider, say) are all left out and reported, and the rest still
+//! launch (#3208). Cookie names and paths are irrelevant to that: a `.idp.example`
 //! cookie from either profile reaches the same server.
 //!
 //! [`BindPlan::Overlaps`]: ../../mur_core/cmd/browser/bind_plan/enum.BindPlan.html

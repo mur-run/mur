@@ -29,7 +29,7 @@ use std::{fs, path::PathBuf};
 #[cfg(unix)]
 use std::{os::unix::fs::FileTypeExt, sync::Arc, time::Duration};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 #[cfg(test)]
 use mur_browser::auth::write_meta;
 #[cfg(unix)]
@@ -76,7 +76,7 @@ pub async fn record(
     // `@playwright/mcp` reads the file once at process start
     // (`resolveCLIConfigForMCP` → `loadConfig`), so it is removed when the
     // child exits; there is no earlier point worth a hook.
-    let live_config = live_config_for(
+    let live_config = live_state::live_config_for(
         mode,
         std::env::var(mur_browser::live_proxy::PROXY_ENV)
             .ok()
@@ -205,7 +205,6 @@ pub async fn record(
                     .map(mur_browser::live_proxy::ConfigFile::output_dir),
             ),
         ));
-    let hook = live_state::explain_left_out(injected.as_ref(), hook);
     tracing::info!(
         run,
         mode = ?mode,
@@ -216,11 +215,15 @@ pub async fn record(
     // The session hands its rotated state back on exit: whole for one
     // profile, split per profile by host for several (#2360). Any login
     // dropped on the way is reported on the profile's next use.
-    let result =
-        writeback::around_session(&mur_home, profiles, injected.as_mut(), &store, |export| {
-            run_stdio_exporting(server, hook, export)
-        })
-        .await;
+    let result = writeback::around_session(
+        &mur_home,
+        profiles,
+        injected.as_mut(),
+        &store,
+        hook,
+        |h, e| run_stdio_exporting(server, h, e),
+    )
+    .await;
     // Removes the token-bearing config directory (no-op for test/automation)
     // and the decrypted session file.
     drop(live_config);
@@ -232,26 +235,6 @@ pub async fn record(
     let _ = broker_task.await;
     let _ = std::fs::remove_file(&socket);
     result
-}
-
-/// The token-bearing Playwright config for a live session, or `None` for the
-/// recording modes. `proxy_env` is the runtime's `HTTPS_PROXY` value; live
-/// mode fails closed without it (D1) rather than launching unproxied.
-fn live_config_for(
-    mode: Mode,
-    proxy_env: Option<&str>,
-) -> Result<Option<mur_browser::live_proxy::ConfigFile>> {
-    match mode {
-        Mode::Live => {
-            let creds = mur_browser::live_proxy::parse_proxy_url(proxy_env)
-                .context("live mode needs the runtime's egress proxy")?;
-            Ok(Some(mur_browser::live_proxy::ConfigFile::write(
-                &std::env::temp_dir(),
-                &creds,
-            )?))
-        }
-        Mode::Test | Mode::Automation => Ok(None),
-    }
 }
 
 /// The profile a recording is filed under. A run's `profile` field names one
@@ -639,17 +622,24 @@ fn legacy_rotating_cookie_expiry_is_not_shown_as_the_session_end() {
 #[test]
 fn live_mode_fails_closed_without_the_proxy_and_never_touches_record_modes() {
     // Recording modes ignore the proxy env entirely (Chromium never read it).
-    assert!(live_config_for(Mode::Test, None).unwrap().is_none());
     assert!(
-        live_config_for(Mode::Automation, Some("http://tok:x@127.0.0.1:1"))
+        live_state::live_config_for(Mode::Test, None)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        live_state::live_config_for(Mode::Automation, Some("http://tok:x@127.0.0.1:1"))
             .unwrap()
             .is_none()
     );
     // Live with no proxy: refuse rather than launch an unproxied browser (D1).
-    let err = format!("{:#}", live_config_for(Mode::Live, None).unwrap_err());
+    let err = format!(
+        "{:#}",
+        live_state::live_config_for(Mode::Live, None).unwrap_err()
+    );
     assert!(err.contains("HTTPS_PROXY"), "{err}");
     // Live with the runtime's URL: a --config file carrying the token.
-    let cfg = live_config_for(Mode::Live, Some("http://tok:x@127.0.0.1:1"))
+    let cfg = live_state::live_config_for(Mode::Live, Some("http://tok:x@127.0.0.1:1"))
         .unwrap()
         .unwrap();
     let body = std::fs::read_to_string(cfg.path()).unwrap();
