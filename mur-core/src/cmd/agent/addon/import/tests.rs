@@ -35,6 +35,35 @@ fn resolve_addon_source_classifies_git_and_local() {
     assert_eq!(resolve_addon_source("a/b/c"), AddonSource::Local);
 }
 
+#[test]
+fn cache_key_leaves_out_credentials() {
+    let plain = cache_key_for("https://git.test/o/r.git");
+    assert_eq!(plain, "git.test-o-r");
+    assert_eq!(cache_key_for("ssh://git@git.test/o/r.git"), plain);
+    let old = cache_key_for("https://bob:s3cret-old@git.test/o/r.git");
+    let new = cache_key_for("https://bob:s3cret-new@git.test/o/r.git");
+    for key in [
+        &old,
+        &new,
+        &cache_key_for("https://s3cret@git.test/o/r.git"),
+    ] {
+        assert!(key.starts_with("git.test-o-r-"), "{key}");
+        assert!(!key.contains("s3cret") && !key.contains("bob"), "{key}");
+    }
+    // A new token must not reuse the clone that holds the old one.
+    assert_ne!(old, new);
+    // An npm scope is not a username.
+    assert_eq!(cache_key_for("@org/plug"), "@org-plug");
+}
+
+#[test]
+fn cache_key_hides_the_query_but_still_tells_repos_apart() {
+    let a = cache_key_for("https://git.test/get?repo=a&token=s3cret");
+    let b = cache_key_for("https://git.test/get?repo=b&token=s3cret");
+    assert!(!a.contains("s3cret"), "{a}");
+    assert_ne!(a, b);
+}
+
 // Delegate to the shared lock defined at the addon module level so that
 // tests in import.rs and mod.rs are serialized against each other.
 
