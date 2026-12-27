@@ -160,3 +160,17 @@ async fn an_empty_usage_does_not_end_the_answer() {
     assert!(usage.is_none());
     assert_failed(error, "closed before the answer was complete");
 }
+
+/// The event name wins over data that says otherwise.
+#[tokio::test]
+async fn an_error_event_with_the_data_of_another_event_is_an_error() {
+    for data in [TEXT, END, STOP] {
+        for end in ["\n\n", ""] {
+            let body = format!("{}event: error\ndata: {data}{end}", sse(&[TEXT]));
+            let (text, usage, error) = run(body).await;
+            assert_eq!(text, "half");
+            assert!(usage.is_none());
+            assert_failed(error, "unknown error");
+        }
+    }
+}

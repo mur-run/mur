@@ -494,6 +494,16 @@ fn parse_sse_block(block: &str, model: &str) -> SseEvent {
         }
     };
     match v.get("type").and_then(|t| t.as_str()) {
+        kind if is_error || kind == Some("error") => {
+            let error = serde_json::from_value::<ApiError>(v)
+                .unwrap_or_default()
+                .error;
+            SseEvent::Failed(if error.kind.is_empty() && error.message.is_empty() {
+                UNKNOWN_ERROR.into()
+            } else {
+                format!("{}: {}", error.kind, error.message)
+            })
+        }
         Some("content_block_delta") => {
             let text = v
                 .get("delta")
@@ -533,16 +543,6 @@ fn parse_sse_block(block: &str, model: &str) -> SseEvent {
             }
         }
         Some("message_stop") => SseEvent::Stop,
-        kind if is_error || kind == Some("error") => {
-            let error = serde_json::from_value::<ApiError>(v)
-                .unwrap_or_default()
-                .error;
-            SseEvent::Failed(if error.kind.is_empty() && error.message.is_empty() {
-                UNKNOWN_ERROR.into()
-            } else {
-                format!("{}: {}", error.kind, error.message)
-            })
-        }
         _ => SseEvent::Ignore,
     }
 }
