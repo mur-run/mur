@@ -167,14 +167,19 @@ fn current_pick(app: &App) -> Option<HitlPick> {
     })
 }
 
+/// Whether the operator is mid-message. A staged image counts: the next key is
+/// its caption, not an answer to the card.
+fn has_draft(app: &App) -> bool {
+    !app.input_text().is_empty() || app.pending_image.is_some()
+}
+
 /// Enter on an open card. The card opens with the cursor on `Yes`, so with a
 /// message in the composer an Enter meant to send it would approve the call.
 /// It answers only when the composer is empty, a row was chosen for this card
 /// and draft, or the cursor is on "No" (where the draft is the reason).
 fn enter_on_card(app: &mut App, tx: &mpsc::Sender<StreamMsg>) {
-    let has_draft = !app.input_text().is_empty() || app.pending_image.is_some();
     let on_no = Some(app.hitl_selected) == deny_row(app);
-    if !has_draft || on_no || (app.hitl_pick.is_some() && app.hitl_pick == current_pick(app)) {
+    if !has_draft(app) || on_no || (app.hitl_pick.is_some() && app.hitl_pick == current_pick(app)) {
         return commit_hitl_choice(app, tx);
     }
     let id = app.hitl.as_ref().map(|r| r.hitl_id.clone());
@@ -518,7 +523,7 @@ pub(super) fn denial_line(tool: &str, input: &serde_json::Value, width: u16) -> 
 /// silently swallowed while the modal is up.
 ///
 /// Decision LETTERS only count while the composer is empty. Once the
-/// operator has typed anything they are writing a message, not
+/// operator has typed anything or pasted an image they are writing a message, not
 /// answering the gate, and `y`/`a`/`n` are ordinary characters —
 /// before this guard, sending "modal" while a gate was open ate the
 /// `a`, approved the call, AND added the tool to
@@ -539,7 +544,7 @@ pub(super) fn handle_hitl_key(
     // answer and its digit still denies at once.
     let deny_row = deny_row(app).filter(|_| app.hitl_origin != HitlOrigin::Review);
     let on_deny = Some(app.hitl_selected) == deny_row;
-    let shortcuts = app.input_text().is_empty() && !on_deny;
+    let shortcuts = !has_draft(app) && !on_deny;
     match key.code {
         KeyCode::Char('d') if ctrl => request_quit(app, tx),
         KeyCode::Char('c') if ctrl => decide_hitl(app, tx, false),

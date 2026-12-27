@@ -79,6 +79,49 @@ fn persist_into_explicit_channel_targets_it() {
     );
 }
 
+/// A chat, and a channel `marker` names as the agent's own log.
+fn chat_and_log(home: &std::path::Path, marker: &str) -> (String, String) {
+    let svc = mur_channel::ChannelService::open(home).unwrap();
+    let mut ids = ["chat", "notice"].map(|text| {
+        let id = svc
+            .create_for_agent("mur", mur_channel::service::ChannelOwner::Legacy)
+            .unwrap()
+            .id;
+        let actor = ChannelActor::Agent { id: "mur".into() };
+        svc.append_message(&id, actor, EventKind::Note, text, None)
+            .unwrap();
+        id
+    });
+    let dir = home.join("agents").join("mur");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(marker), &ids[1]).unwrap();
+    (std::mem::take(&mut ids[0]), std::mem::take(&mut ids[1]))
+}
+
+/// #3196: the phone writes its exchange itself, past the runtime's gate.
+#[test]
+fn an_agent_log_is_neither_listed_nor_written_to() {
+    use mur_common::agent::{HITL_CHANNEL_FILE, START_CHANNEL_FILE};
+    for marker in [HITL_CHANNEL_FILE, START_CHANNEL_FILE] {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (chat, log) = chat_and_log(tmp.path(), marker);
+        let list = channel_query(tmp.path(), "list", None, None).unwrap();
+        let ids: Vec<&str> = list
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, [chat.as_str()], "{marker}");
+
+        let svc = mur_channel::ChannelService::open(tmp.path()).unwrap();
+        persist_mobile_exchange_into(tmp.path(), "mur", Some(&log), "q", "a", false);
+        assert_eq!(svc.load_events(&log).unwrap().len(), 1, "{marker}");
+        persist_mobile_exchange_into(tmp.path(), "mur", Some(&chat), "q", "a", false);
+        assert_eq!(svc.load_events(&chat).unwrap().len(), 3, "{marker}");
+    }
+}
+
 #[test]
 fn respond_hitl_writes_a_hitl_response_echoing_the_request() {
     let tmp = tempfile::TempDir::new().unwrap();

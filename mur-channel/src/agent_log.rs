@@ -70,4 +70,17 @@ impl AgentLogs {
     pub fn get(&self, channel_id: &str) -> Option<AgentLog> {
         self.0.get(channel_id).copied()
     }
+
+    /// Refuse `channel_id` as the target of a chat turn when it is an agent's
+    /// log (#3196). For every caller that is handed an id rather than picking
+    /// one from a listing, and writes to it without asking the runtime.
+    pub fn refuse_chat(&self, channel_id: &str) -> anyhow::Result<()> {
+        match self.get(channel_id) {
+            Some(log) => anyhow::bail!(
+                "channel {channel_id} is an agent's {}, not a conversation",
+                log.label()
+            ),
+            None => Ok(()),
+        }
+    }
 }

@@ -16,6 +16,7 @@ pub mod canonical;
 pub mod capability;
 pub mod channel;
 pub mod cli_backend;
+pub mod clone_url;
 pub mod commander;
 pub mod companion;
 pub mod config;

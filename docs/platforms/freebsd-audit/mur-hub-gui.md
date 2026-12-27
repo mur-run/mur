@@ -21,6 +21,7 @@ Part of the [FreeBSD platform compatibility audit](../freebsd-audit.md). Every r
 | `mur-hub-gui/src-tauri/src/import_muragent.rs` | `#[cfg(target_os = "windows")]` | not reachable (GUI-only crate) | `unsupported` | No release-binary change; FreeBSD GUI is outside this support scope. | Task 9 |
 | `mur-hub-gui/src-tauri/src/import_muragent.rs` | `#[cfg(not(target_os = "windows"))]` | not reachable (GUI-only crate) | `unsupported` | No release-binary change; FreeBSD GUI is outside this support scope. | Task 9 |
 | `mur-hub-gui/src-tauri/src/lib.rs` | `#[cfg(target_os = "macos")]` | not reachable (GUI-only crate) | `unsupported` | No release-binary change; FreeBSD GUI is outside this support scope. | Task 9 |
+| `mur-hub-gui/src-tauri/src/lib.rs` | `#[cfg(target_os = "macos")]` | not reachable (GUI-only crate) | `unsupported` | No release-binary change; FreeBSD GUI is outside this support scope. | Task 9 |
 | `mur-hub-gui/src-tauri/src/commands.rs` | `#[cfg(not(target_os = "macos"))]` | not reachable (GUI-only crate) | `unsupported` | No release-binary change; FreeBSD GUI is outside this support scope. | Task 9 |
 | `mur-hub-gui/src-tauri/src/lib.rs` | `#[cfg(target_os = "windows")]` | not reachable (GUI-only crate) | `unsupported` | No release-binary change; FreeBSD GUI is outside this support scope. | Task 9 |
 | `mur-hub-gui/src-tauri/src/commands.rs` | `#[cfg(target_os = "macos")]` | not reachable (GUI-only crate) | `unsupported` | No release-binary change; FreeBSD GUI is outside this support scope. | Task 9 |

@@ -143,7 +143,10 @@ pub fn cmd_fleet_export(
     Ok(())
 }
 
-/// Bundle each member's `profile.yaml` (never the private `identity.key`).
+/// Bundle each member's `profile.yaml` (never the private `identity.key`),
+/// without the secrets its add-on `fetch_ref`s may carry. A profile that does
+/// not parse cannot be checked for them, so it fails the export; import would
+/// refuse it anyway.
 pub(crate) fn add_member_exports(
     mur_home: &Path,
     fleet: &mur_common::fleet::Fleet,
@@ -156,8 +159,15 @@ pub(crate) fn add_member_exports(
             // Member not present locally — skip silently (import will report missing).
             continue;
         }
-        let body = std::fs::read(&profile)
+        let mut body = std::fs::read(&profile)
             .with_context(|| format!("read profile {}", profile.display()))?;
+        let mut parsed: mur_common::AgentProfile = serde_yaml::from_slice(&body)
+            .with_context(|| format!("parse profile {}", profile.display()))?;
+        if mur_common::clone_url::strip_fetch_ref_secrets(&mut parsed).is_some() {
+            body = serde_yaml::to_string(&parsed)
+                .with_context(|| format!("serialize profile for '{canon}'"))?
+                .into_bytes();
+        }
         files.push((format!("members/{canon}/profile.yaml"), body));
     }
     Ok(())
@@ -218,7 +228,13 @@ mod tests {
         // member agent "pm" with a profile + a private key
         let pm = home.join("agents").join("pm");
         std::fs::create_dir_all(&pm).unwrap();
-        std::fs::write(pm.join("profile.yaml"), "name: pm\nentitlements: {}\n").unwrap();
+        let mut profile = mur_common::AgentProfile::default_for_tests();
+        profile.name = "pm".into();
+        std::fs::write(
+            pm.join("profile.yaml"),
+            serde_yaml::to_string(&profile).unwrap(),
+        )
+        .unwrap();
         AgentIdentity::generate().save(&pm).unwrap(); // writes identity.key
         let fleet = Fleet {
             name: "dev".into(),
@@ -248,6 +264,58 @@ mod tests {
         assert!(files.contains_key("members/pm/profile.yaml"));
         // NO private key travels
         assert!(!files.keys().any(|k| k.contains("identity.key")));
+    }
+
+    #[test]
+    fn member_export_drops_credentials_from_addon_fetch_ref() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let pm = home.join("agents").join("pm");
+        std::fs::create_dir_all(&pm).unwrap();
+        let mut profile = mur_common::AgentProfile::default_for_tests();
+        profile.name = "pm".into();
+        profile.addons = vec![mur_common::agent::AddonRef {
+            id: "tools".into(),
+            source: "claude-local:tools@1.0.0".into(),
+            fetch_ref: Some("https://bob:s3cret@git.example.com/o/tools.git?token=t0ken".into()),
+            ..Default::default()
+        }];
+        let on_disk = serde_yaml::to_string(&profile).unwrap();
+        std::fs::write(pm.join("profile.yaml"), &on_disk).unwrap();
+        let fleet: Fleet =
+            serde_yaml::from_str("name: dev\ngoal: g\nmembers: [pm]\nchannel_id: fleet-dev\n")
+                .unwrap();
+
+        let mut files = Vec::new();
+        add_member_exports(home, &fleet, &mut files).unwrap();
+
+        let exported: mur_common::AgentProfile = serde_yaml::from_slice(&files[0].1).unwrap();
+        assert_eq!(
+            exported.addons[0].fetch_ref.as_deref(),
+            Some("https://git.example.com/o/tools.git")
+        );
+        assert_eq!(
+            std::fs::read_to_string(pm.join("profile.yaml")).unwrap(),
+            on_disk
+        );
+    }
+
+    #[test]
+    fn member_export_refuses_a_profile_it_cannot_check() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let pm = home.join("agents").join("pm");
+        std::fs::create_dir_all(&pm).unwrap();
+        std::fs::write(pm.join("profile.yaml"), "totally: not_a_profile\n").unwrap();
+        let fleet: Fleet =
+            serde_yaml::from_str("name: dev\ngoal: g\nmembers: [pm]\nchannel_id: fleet-dev\n")
+                .unwrap();
+
+        let mut files = Vec::new();
+        let err = add_member_exports(home, &fleet, &mut files).unwrap_err();
+
+        assert!(format!("{err:#}").contains("parse profile"), "{err:#}");
+        assert!(files.is_empty());
     }
 
     #[test]

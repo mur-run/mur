@@ -18,13 +18,16 @@ interface Props {
   width?: number;
 }
 
-function agentChannels(channels: ChannelSummary[], agentName: string): ChannelSummary[] {
+/** The channels the rail offers. Never an agent's own log: picking a row makes
+ *  it the target of the next message (#3196). */
+export function agentChannels(channels: ChannelSummary[], agentName: string): ChannelSummary[] {
   return channels.filter(
     (c) =>
-      c.agents.includes(agentName) ||
-      c.id === agentName ||
-      c.id.startsWith(`${agentName}-`) ||
-      c.id.startsWith(`fleet-`),
+      !c.agent_log &&
+      (c.agents.includes(agentName) ||
+        c.id === agentName ||
+        c.id.startsWith(`${agentName}-`) ||
+        c.id.startsWith(`fleet-`)),
   );
 }
 

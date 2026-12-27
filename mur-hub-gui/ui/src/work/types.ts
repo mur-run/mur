@@ -29,6 +29,8 @@ export interface ChannelSummary {
    *  prefix no other local channel shares (#2538), or for a run its whole id
    *  behind `#`. Computed by the backend; never derive one from `id` here. */
   handle: string;
+  /** An agent's own approval or start-notice log: activity, never a chat. */
+  agent_log: boolean;
 }
 
 export interface ChannelEvent {
