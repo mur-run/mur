@@ -151,6 +151,7 @@ impl TaskRunner {
         // Eager, before the prompt names the working directory: the model
         // must be handed the track path, never the project (spec §4.1).
         self.begin_turn_track(&id).await;
+        let shim_calls = crate::hitl::shim_ticket::TurnCalls::default();
         let generation = async {
             // Inside the cancellable future: re-listing a server that never
             // answers must not outlive a `tasks/cancel` (the re-list is also
@@ -181,7 +182,7 @@ impl TaskRunner {
                         .unwrap_or_else(|_| "mur-agent-runtime".to_string());
                     // Revoked when `ticket` drops at the end of this arm —
                     // success, error and cancellation alike.
-                    let ticket = self.shim_trust.issue(&id);
+                    let ticket = self.shim_trust.issue_for(&id, shim_calls.clone());
                     let reply = crate::cli_spawn::run_turn(crate::cli_spawn::SpawnRequest {
                         backend,
                         ticket: Some(&ticket),
@@ -289,9 +290,11 @@ impl TaskRunner {
 
         // A cancel stops the jobs it finds before it signals, so the turn may
         // have started more since. The generation is dropped by now and starts
-        // no others. Before the sweep: a job may be writing in the track. A
-        // drain ends jobs itself, on a budget this wait would overrun.
+        // no others; a CLI's tool calls run outside it, so they are stopped
+        // first. Before the sweep: a job may be writing in the track. A drain
+        // ends jobs itself, on a budget this wait would overrun.
         if result.is_none() && !self.draining.load(Ordering::SeqCst) {
+            shim_calls.stop().await;
             self.kill_jobs_of(&id).await;
         }
 
