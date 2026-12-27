@@ -97,10 +97,9 @@ impl crate::protocol::a2a_server::MethodHandler for HitlRespondHandler {
                     .to_string(),
             ));
         };
-        // Noted before it is sent: the gate stops listing the call as soon as
-        // it is woken, and a client must then find the answer. Under the lock,
-        // so a second answer sees either the entry or this note. A gate that
-        // stopped waiting was not answered.
+        // Noted before it is sent: this unlists the call, and a client must
+        // then find the answer. Under the lock, so a second answer sees either
+        // the entry or this note. A gate that stopped waiting was not answered.
         if !waiting.is_closed() {
             self.parking.note_answer(&hitl_id, allow);
         }
