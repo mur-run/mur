@@ -101,6 +101,29 @@ const SHELLS: &[&str] = &[
     "ash", "bash", "csh", "dash", "fish", "ksh", "mksh", "pwsh", "sh", "tcsh", "zsh",
 ];
 
+/// Variables that decide what later commands run, or that a shell runs by
+/// itself. Setting one asks, however it is set: `PATH=/x`, `export PATH=/x`,
+/// `setenv PATH /x`. Reading one, as in `echo $PATH`, does not.
+const SETS_LATER: &[&str] = &[
+    "BASH_ENV",
+    "DYLD_INSERT_LIBRARIES",
+    "ENV",
+    "IFS",
+    "LD_LIBRARY_PATH",
+    "LD_PRELOAD",
+    "PATH",
+    "PROMPT",
+    "PROMPT_COMMAND",
+    "PS0",
+    "PS1",
+    "PS2",
+    "PS4",
+    "SHELLOPTS",
+    "ZDOTDIR",
+    // How zsh and csh also spell PATH.
+    "path",
+];
+
 /// Besides letters and digits, what means itself to every shell.
 const PLAIN: &str = "_-./:,@+=~";
 
@@ -127,11 +150,13 @@ impl Command {
         // At the start of a line `~C` and the like are for ssh itself. `~.` has
         // its own check.
         let ssh_escape = first.starts_with('~') && !first.starts_with("~/") && first != "~.";
-        !ssh_escape
-            && !KEYWORDS.contains(&first.as_str())
-            && !names(BUILDS_COMMANDS)
-            && !names(CHANGES_TYPING)
-            && !(self.piped_into && names(SHELLS))
+        let asks = ssh_escape
+            || KEYWORDS.contains(&first.as_str())
+            || names(BUILDS_COMMANDS)
+            || names(CHANGES_TYPING)
+            || self.words.iter().any(|w| sets_later(w))
+            || (self.piped_into && names(SHELLS));
+        !asks
     }
 
     fn only_reads(&self) -> bool {
@@ -139,6 +164,12 @@ impl Command {
             .first()
             .is_some_and(|w| ONLY_READS.contains(&w.as_str()))
     }
+}
+
+/// Is `word` one of `SETS_LATER`, alone or before a `=` or `+=`?
+fn sets_later(word: &str) -> bool {
+    let name = word.split_once('=').map_or(word, |(name, _)| name);
+    SETS_LATER.contains(&name.strip_suffix('+').unwrap_or(name))
 }
 
 /// Why MUR cannot tell what `text` runs, `None` when it can.

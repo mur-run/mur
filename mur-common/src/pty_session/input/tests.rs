@@ -454,3 +454,45 @@ fn an_ssh_client_is_found_wherever_it_is_named() {
         assert!(!mentions_ssh(&args(cmd)), "{cmd:?}");
     }
 }
+
+#[test]
+fn setting_what_later_commands_run_asks() {
+    for t in [
+        "PROMPT_COMMAND='sh x.sh'",
+        "ENV=x.sh",
+        "PATH=/tmp",
+        "PATH+=:/tmp",
+        "path=/tmp",
+        "LD_PRELOAD=/tmp/a.so ls",
+        "export BASH_ENV=/tmp/x",
+        "'export' 'PATH=/tmp'",
+        "env PATH=/tmp ls",
+        "setenv PATH /tmp",
+        "set -x PATH /tmp",
+        "ls; PATH=/tmp",
+    ] {
+        assert!(reasons(&[t, "Enter"]).contains(&Reason::Unclear), "{t}");
+    }
+    for t in ["echo $PATH", "A=1 make", "ls /srv/path", "export LANG=C"] {
+        assert_eq!(reasons(&[t, "Enter"]), [], "{t}");
+    }
+}
+
+#[test]
+fn other_names_for_sudo_and_ssh_end_the_approval() {
+    for t in [
+        "sudoedit /etc/hosts",
+        "autossh h",
+        "pssh -H h ls",
+        "ssh-copy-id h",
+        "flatpak-spawn --host ls",
+        "srun --pty sh",
+    ] {
+        let r = reasons(&[t, "Enter"]);
+        assert!(
+            r.iter().any(|r| matches!(r, Reason::Moves(_))),
+            "{t}: {r:?}"
+        );
+        assert_eq!(ends(&[t, "Enter"]), Some(true), "{t}");
+    }
+}
