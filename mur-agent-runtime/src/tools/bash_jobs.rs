@@ -572,7 +572,7 @@ fn read_since(chan: &Chan, cursor: &mut u64) -> (String, u64) {
 }
 
 #[derive(Clone, Copy)]
-enum Signal {
+pub(crate) enum Signal {
     Term,
     Kill,
 }
@@ -587,7 +587,7 @@ const FIRST_SIGNAL: &str = "taskkill";
 const SECOND_SIGNAL: &str = "taskkill";
 
 #[cfg(unix)]
-fn signal_group(pid: u32, sig: Signal) {
+pub(crate) fn signal_group(pid: u32, sig: Signal) {
     let sig = match sig {
         Signal::Term => libc::SIGTERM,
         Signal::Kill => libc::SIGKILL,
@@ -601,7 +601,7 @@ fn signal_group(pid: u32, sig: Signal) {
 }
 
 #[cfg(not(unix))]
-fn signal_group(pid: u32, _sig: Signal) {
+pub(crate) fn signal_group(pid: u32, _sig: Signal) {
     // ponytail: taskkill /T kills the tree on Windows; Job Objects if a
     // Windows user reports an orphan this misses.
     let _ = std::process::Command::new("taskkill")
