@@ -21,25 +21,9 @@ pub fn fetch_registry(mur_home: &Path, registry_url: &str) -> Result<PathBuf> {
     Ok(cache_dir)
 }
 
-/// `url` split into the part that is safe to show, its userinfo and its query.
-/// The last two can hold a token. Anything without a scheme (a local path,
-/// `git@host:owner/repo`) is returned whole.
-pub(crate) fn split_clone_url(url: &str) -> (String, &str, &str) {
-    let Some((scheme, rest)) = url.split_once("://") else {
-        return (url.to_string(), "", "");
-    };
-    let authority_end = rest.find('/').unwrap_or(rest.len());
-    let (userinfo, rest) = match rest[..authority_end].rfind('@') {
-        Some(at) => (&rest[..at], &rest[at + 1..]),
-        None => ("", rest),
-    };
-    let (location, query) = rest.split_at(rest.find(['?', '#']).unwrap_or(rest.len()));
-    (format!("{scheme}://{location}"), userinfo, query)
-}
-
 /// `url` as messages print it: without credentials or query.
 pub(crate) fn shown_clone_url(url: &str) -> String {
-    split_clone_url(url).0
+    mur_common::clone_url::split_clone_url(url).0
 }
 
 /// Shallow-clone `url` into `dest`, or `git pull --ff-only` if it already

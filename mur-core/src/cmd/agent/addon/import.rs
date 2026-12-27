@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 
 use mur_common::agent::{AddonRef, McpServerEntry};
+use mur_common::clone_url::{SHARED_SSH_LOGIN, split_clone_url};
 use mur_common::skill::SkillManifest;
 use mur_common::skill::scan::scan_skill;
 use mur_common::skill::write_to_dir;
@@ -418,7 +419,7 @@ pub enum AddonSource {
 /// kept out of the name, which is printed, but still select their own dir: a
 /// clone made with an old token must not be reused for a new one.
 pub fn cache_key_for(url: &str) -> String {
-    let (location, userinfo, query) = crate::cmd::skill_registry::split_clone_url(url.trim());
+    let (location, userinfo, query) = split_clone_url(url.trim());
     let key = location
         .strip_suffix(".git")
         .unwrap_or(&location)
@@ -431,8 +432,11 @@ pub fn cache_key_for(url: &str) -> String {
         .filter(|seg| !seg.is_empty())
         .collect::<Vec<_>>()
         .join("-");
-    // `git` is the login every ssh remote shares, not a credential.
-    let userinfo = if userinfo == "git" { "" } else { userinfo };
+    let userinfo = if userinfo == SHARED_SSH_LOGIN {
+        ""
+    } else {
+        userinfo
+    };
     if userinfo.is_empty() && query.is_empty() {
         return key;
     }
