@@ -77,6 +77,7 @@ mod discovery_run_all;
 mod doctor_bridges_section;
 mod embedding_key_hint;
 mod embedding_openai_url;
+mod fleet_sync_flow;
 mod fleet_vs_send_throwaway_home;
 mod gate_golden;
 mod gate_golden_set;

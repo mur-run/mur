@@ -131,8 +131,17 @@ pub struct FleetPushResponse {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FleetPullResponse {
+    /// The server sends `null` when nothing is newer than `since`.
+    #[serde(deserialize_with = "null_as_empty")]
     pub entities: Vec<FleetEntity>,
     pub version: i64,
+}
+
+fn null_as_empty<'de, D>(deserializer: D) -> Result<Vec<FleetEntity>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::deserialize(deserializer)?.unwrap_or_default())
 }
 
 /// Combined fleet payload for one skill directory.

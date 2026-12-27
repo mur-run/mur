@@ -12,19 +12,36 @@ use std::collections::BTreeMap;
 
 /// Each add-on that records where it was fetched from, as
 /// `(add-on id, fetch_ref)`.
-fn addon_fetch_refs(profile: &mut Value) -> impl Iterator<Item = (String, &mut String)> {
-    profile
-        .get_mut("addons")
-        .and_then(|a| a.as_sequence_mut())
-        .into_iter()
-        .flatten()
-        .filter_map(|addon| {
-            let id = addon.get("id")?.as_str()?.to_string();
-            match addon.get_mut("fetch_ref")? {
-                Value::String(fetch_ref) => Some((id, fetch_ref)),
-                _ => None,
-            }
-        })
+fn addon_fetch_refs(profile: &mut Value) -> Result<Vec<(String, &mut String)>> {
+    let addons = match profile.get_mut("addons") {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::Sequence(addons)) => addons,
+        Some(_) => bail!("`addons` is not a list"),
+    };
+    let mut refs = Vec::new();
+    for addon in addons {
+        let Value::Mapping(addon) = addon else {
+            bail!("`addons` has an entry that is not a mapping");
+        };
+        let id = addon.get("id").and_then(Value::as_str);
+        let id = id.unwrap_or("(no id)").to_string();
+        match addon.get_mut("fetch_ref") {
+            None | Some(Value::Null) => {}
+            Some(Value::String(fetch_ref)) => refs.push((id, fetch_ref)),
+            Some(_) => bail!("`addons` has a fetch_ref that is not text"),
+        }
+    }
+    Ok(refs)
+}
+
+/// Whether `target` has a setting that `known`, parsed from it, does not.
+/// Parsing drops those, so nothing else would notice a secret in one.
+fn has_unknown_setting(target: &Value, known: &NotificationTarget) -> Result<bool> {
+    let known = serde_yaml_ng::to_value(known)?;
+    let Some(target) = target.as_mapping() else {
+        return Ok(false);
+    };
+    Ok(target.keys().any(|key| known.get(key).is_none()))
 }
 
 /// Remove the notification targets that hold a plaintext secret and return them
@@ -56,6 +73,11 @@ fn take_device_targets(profile: &mut Value) -> Result<Vec<(String, Vec<Value>)>>
             };
             if known.has_plaintext_secret() {
                 device.push(target);
+            } else if has_unknown_setting(&target, &known)? {
+                bail!(
+                    "`notifications.{event}` has a target with a setting this version of MUR \
+                     does not know"
+                );
             } else {
                 targets.push(target);
             }
@@ -75,7 +97,7 @@ pub(super) fn profile_for_upload(body: String) -> Result<(String, Vec<String>)> 
         .into_iter()
         .map(|(event, targets)| format!("{} notifications.{event} target(s)", targets.len()))
         .collect();
-    for (id, fetch_ref) in addon_fetch_refs(&mut profile) {
+    for (id, fetch_ref) in addon_fetch_refs(&mut profile)? {
         if let Some(shareable) = without_secrets(fetch_ref) {
             *fetch_ref = shareable;
             left_out.push(format!("credentials in the fetch_ref of add-on {id}"));
@@ -102,9 +124,11 @@ pub(super) fn profile_for_device(pulled: &str, local: Option<&str>) -> Result<St
     };
 
     let own_refs: BTreeMap<(String, String), String> = addon_fetch_refs(&mut local)
+        .context("local profile")?
+        .into_iter()
         .map(|(id, fetch_ref)| ((id, source(fetch_ref)), fetch_ref.clone()))
         .collect();
-    for (id, fetch_ref) in addon_fetch_refs(&mut profile) {
+    for (id, fetch_ref) in addon_fetch_refs(&mut profile).context("pulled profile")? {
         let shareable = source(fetch_ref);
         *fetch_ref = match own_refs.get(&(id, shareable.clone())) {
             Some(own) => own.clone(),
