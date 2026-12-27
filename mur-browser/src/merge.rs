@@ -86,7 +86,7 @@ pub fn merge_states(parts: &[Part<'_>]) -> Result<Vec<u8>> {
 /// The hosts a saved state would be sent to — every cookie domain and
 /// `origins` host, names only. [`merge_states`] claims exactly these, and
 /// `meta.yaml` records them so the binder can apply the same rule (#3186).
-pub(crate) fn state_hosts(state: &[u8]) -> Result<Vec<String>> {
+pub fn state_hosts(state: &[u8]) -> Result<Vec<String>> {
     let value: Value = serde_json::from_slice(state)
         .map_err(|e| anyhow::anyhow!("browser storage state is not valid JSON: {e}"))?;
     let list = |field| {

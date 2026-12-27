@@ -264,6 +264,16 @@ pub async fn auth(
     // it proves the capture is Playwright state, without claiming a site-
     // specific authenticated signal that this generic CLI cannot know.
     handoff.verified()?;
+    if reauth {
+        let drops = bind
+            .as_ref()
+            .filter(|_| replace)
+            .map(|agent| super::relogin::Drops {
+                agent: agent.clone(),
+                profiles: None,
+            });
+        super::relogin::check(&home, site, &storage_state, drops.as_ref())?;
+    }
     save_profile(
         &mut handoff,
         &state,

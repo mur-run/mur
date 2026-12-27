@@ -12,6 +12,7 @@ pub(crate) mod live_effect;
 pub(crate) mod live_entry;
 pub mod live_state;
 pub mod perms;
+mod relogin;
 mod replay;
 pub mod request_card;
 pub mod request_cmd;

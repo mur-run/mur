@@ -89,7 +89,7 @@ pub(crate) fn profile_hosts(meta: &ProfileMeta) -> Option<ProfileHosts> {
 }
 
 /// Every host the overlap rule compares for one profile.
-fn claims(declared: &[String], saved: &[String]) -> Vec<String> {
+pub(super) fn claims(declared: &[String], saved: &[String]) -> Vec<String> {
     let mut all = declared.to_vec();
     for host in saved {
         if !all.contains(host) {
@@ -289,7 +289,7 @@ fn shares(mine: &[String], theirs: Option<&ProfileHosts>) -> bool {
 /// Domains of `a` that a cookie for some domain of `b` would also be sent to
 /// (either is the other or a subdomain of it): `deepseek.com` and
 /// `chat.deepseek.com` overlap; `deepseek.com` and `gitea.example` do not.
-fn overlap(a: &[String], b: &[String]) -> Vec<String> {
+pub(super) fn overlap(a: &[String], b: &[String]) -> Vec<String> {
     a.iter()
         .filter(|x| b.iter().any(|y| within(x, y) || within(y, x)))
         .cloned()

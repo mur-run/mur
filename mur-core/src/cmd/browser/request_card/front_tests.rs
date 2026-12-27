@@ -436,3 +436,6 @@ async fn open_port_through_the_real_writers_grants_the_port() {
     let p: AgentProfile = serde_yaml_ng::from_str(&yaml).unwrap();
     assert_eq!(p.entitlements.network.outbound.allow_ports, vec![3000]);
 }
+
+#[path = "relogin_tests.rs"]
+mod relogin;
