@@ -10,12 +10,13 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
+use mur_browser::left_out::LeftOutHook;
 use mur_browser::merge::LeftOut;
 use mur_browser::{abandon, paths, pending, refresh, split, state::StateKeyStore};
 use std::time::Instant;
 
 use super::bind_plan::profile_domains;
-use super::live_state::InjectedState;
+use super::live_state::{InjectedState, explain_left_out, unique};
 use super::read_profile_meta;
 
 /// One session's state cycle around `session`: give it the path its browser
@@ -28,15 +29,19 @@ use super::read_profile_meta;
 /// and an in-memory key store (#2562). The export and the write-back share
 /// one stop window: the export is bounded by `EXPORT_TIMEOUT` inside the
 /// proxy, the write-back by `WRITEBACK_BUDGET` from when it starts (#2360).
-pub(super) async fn around_session<F, Fut>(
+///
+/// `hook` reaches `session` wrapped so the agent hears about any profile that
+/// was left out (#3208); wrapping it here means no caller can forget to.
+pub(super) async fn around_session<H, F, Fut>(
     mur_home: &Path,
     profiles: &[String],
     injected: Option<&mut InjectedState>,
     store: &impl StateKeyStore,
+    hook: H,
     session: F,
 ) -> Result<()>
 where
-    F: FnOnce(Option<PathBuf>) -> Fut,
+    F: FnOnce(LeftOutHook<H>, Option<PathBuf>) -> Fut,
     Fut: Future<Output = Result<()>>,
 {
     let left_out = injected.as_deref().map_or(&[][..], InjectedState::left_out);
@@ -46,7 +51,8 @@ where
         true => None,
     };
     let export = scratch.as_ref().map(|dir| refresh::export_path(dir.path()));
-    let result = session(export.clone()).await;
+    let hook = explain_left_out(injected.as_deref(), hook);
+    let result = session(hook, export.clone()).await;
     let loaded = injected.map(InjectedState::take_loaded).unwrap_or_default();
     if let Some(export) = &export {
         let deadline = Instant::now() + refresh::WRITEBACK_BUDGET;
@@ -77,8 +83,10 @@ pub(super) fn targets(mur_home: &Path, profiles: &[String], left_out: &[LeftOut]
             .ok()
             .and_then(|m| profile_domains(&m))
     };
+    let profiles = unique(profiles);
+    let merged = profiles.len() > 1;
     let sites = profiles
-        .iter()
+        .into_iter()
         .filter(|site| left_out.iter().all(|l| l.site != **site))
         .filter_map(|site| {
             let domains = declared(site);
@@ -93,7 +101,7 @@ pub(super) fn targets(mur_home: &Path, profiles: &[String], left_out: &[LeftOut]
         .collect();
     Targets {
         sites,
-        merged: profiles.len() > 1,
+        merged,
         left_out: left_out
             .iter()
             .map(|l| {

@@ -5,10 +5,16 @@
 use super::*;
 use crate::cmd::browser::live_state;
 use mur_browser::auth::{ProfileMeta, write_meta};
+use mur_browser::proxy::{ForwardHook, run_io_exporting};
 use mur_browser::state::{StateKeyStore, read_state, write_state};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 /// Under `c`'s declared domain too, though `c` holds no login there.
 const SHARED: &str = "idp.example.com";
+
+/// Any size above one message works.
+const PIPE_BYTES: usize = 64 * 1024;
 
 #[derive(Default)]
 struct MemoryStore(std::sync::Mutex<std::collections::HashMap<String, String>>);
@@ -125,7 +131,8 @@ async fn a_conflicting_pair_is_left_out_and_never_written_back() {
         &profiles,
         Some(&mut injected),
         &store,
-        |export| async move {
+        ForwardHook,
+        |_, export| async move {
             std::fs::write(export.expect("c is written back"), export_doc)?;
             Ok(())
         },
@@ -166,7 +173,8 @@ async fn every_profile_in_conflict_starts_logged_out_and_saves_nothing() {
         &profiles,
         Some(&mut injected),
         &store,
-        |export| async move {
+        ForwardHook,
+        |_, export| async move {
             assert!(export.is_none(), "nothing to save, so nothing is exported");
             Ok(())
         },
@@ -174,4 +182,148 @@ async fn every_profile_in_conflict_starts_logged_out_and_saves_nothing() {
     .await
     .unwrap();
     assert_eq!((files(home, "a"), files(home, "b")), before);
+}
+
+/// Stand-in for `@playwright/mcp`: every call succeeds with the text `ok`.
+async fn fake_playwright(from: tokio::io::DuplexStream, mut to: tokio::io::DuplexStream) {
+    let mut lines = BufReader::new(from).lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        let req: Value = serde_json::from_str(&line).unwrap();
+        let resp = json!({"jsonrpc": "2.0", "id": req["id"],
+            "result": {"content": [{"type": "text", "text": "ok"}]}});
+        to.write_all(format!("{resp}\n").as_bytes()).await.unwrap();
+    }
+}
+
+/// The text the agent gets back for each of `urls`, navigated in order in one
+/// session of `profiles`: the real load, hook wiring and proxy.
+async fn navigate(
+    home: &Path,
+    profiles: &[&str],
+    store: &MemoryStore,
+    urls: &[&str],
+) -> Vec<String> {
+    let profiles = names(profiles);
+    let mut injected = live_state::prepare(home, &profiles, store).unwrap();
+    let (proxy_in, fake_in) = tokio::io::duplex(PIPE_BYTES);
+    let (fake_out, proxy_out) = tokio::io::duplex(PIPE_BYTES);
+    let fake = tokio::spawn(fake_playwright(fake_in, fake_out));
+    let (mut to_proxy, agent_in) = tokio::io::duplex(PIPE_BYTES);
+    let (agent_out, from_proxy) = tokio::io::duplex(PIPE_BYTES);
+    let agent = async move {
+        let mut replies = BufReader::new(from_proxy).lines();
+        let mut texts = Vec::new();
+        for (id, url) in urls.iter().enumerate() {
+            let call = json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+                "params": {"name": "browser_navigate", "arguments": {"url": url}}});
+            to_proxy
+                .write_all(format!("{call}\n").as_bytes())
+                .await
+                .unwrap();
+            let reply = replies.next_line().await.unwrap().expect("a reply");
+            let reply: Value = serde_json::from_str(&reply).unwrap();
+            texts.push(reply["result"]["content"].to_string());
+        }
+        texts
+    };
+    let session = around_session(
+        home,
+        &profiles,
+        injected.as_mut(),
+        store,
+        ForwardHook,
+        |hook, export| async move {
+            run_io_exporting(
+                agent_in,
+                agent_out,
+                proxy_in,
+                proxy_out,
+                hook,
+                export.as_deref(),
+            )
+            .await
+        },
+    );
+    let (result, texts) = tokio::join!(session, agent);
+    result.unwrap();
+    fake.await.unwrap();
+    texts
+}
+
+fn noted(texts: &[String]) -> Vec<bool> {
+    texts
+        .iter()
+        .map(|t| t.contains("left out of this session"))
+        .collect()
+}
+
+#[tokio::test]
+async fn the_agent_is_told_through_the_running_proxy() {
+    let home = tempfile::tempdir().unwrap();
+    let store = MemoryStore::default();
+    profile(home.path(), "a", "a.example.com", &[SHARED], &store);
+    profile(home.path(), "b", "b.example.com", &[SHARED], &store);
+    let texts = navigate(
+        home.path(),
+        &["a", "b"],
+        &store,
+        &["https://other.example/"],
+    )
+    .await;
+    assert_eq!(noted(&texts), [true]);
+    assert!(texts[0].contains(SHARED), "{texts:?}");
+}
+
+/// `a`'s login is saved under other hosts than the site it is for, so its
+/// site opens logged out without any saved host being visited.
+#[tokio::test]
+async fn a_left_out_profiles_declared_site_is_explained_too() {
+    let home = tempfile::tempdir().unwrap();
+    let store = MemoryStore::default();
+    profile(home.path(), "a", "portal.example.org", &[SHARED], &store);
+    // Declared so broadly that it covers the loaded profile's host as well.
+    profile(home.path(), "b", "example.com", &[SHARED], &store);
+    profile(home.path(), "c", "c.example.com", &[], &store);
+    let urls = [
+        "https://other.example/", // the session's first result
+        "https://portal.example.org/",
+        "https://reports.example.com/",
+        "https://c.example.com/",
+        "https://other.example/",
+    ];
+    let texts = navigate(home.path(), &["a", "b", "c"], &store, &urls).await;
+    assert_eq!(noted(&texts), [true, true, true, false, false], "{texts:?}");
+}
+
+/// `--profile a --profile a` is one profile, not two in conflict.
+#[tokio::test]
+async fn a_profile_named_twice_is_loaded_and_written_back_once() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    let store = MemoryStore::default();
+    profile(home, "a", "a.example.com", &[], &store);
+    let profiles = names(&["a", "a"]);
+    let mut injected = live_state::prepare(home, &profiles, &store)
+        .unwrap()
+        .unwrap();
+    assert!(injected.left_out().is_empty(), "{:?}", injected.left_out());
+    assert!(launched_with(&injected).contains("old-a"));
+
+    let export_doc = document(&[origin("a.example.com", "new-a")]);
+    around_session(
+        home,
+        &profiles,
+        Some(&mut injected),
+        &store,
+        ForwardHook,
+        |_, export| async move {
+            std::fs::write(export.expect("a is written back"), export_doc)?;
+            Ok(())
+        },
+    )
+    .await
+    .unwrap();
+    let a = read_state(&paths::profile_state(home, "a"), &store).unwrap();
+    let a = String::from_utf8(a).unwrap();
+    assert!(a.contains("new-a"), "the refreshed login was dropped: {a}");
 }

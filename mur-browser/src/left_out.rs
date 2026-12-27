@@ -6,7 +6,7 @@
 //! agent would send the user to log in again, and that fixes nothing.
 //!
 //! The note goes on the first tool result of the session, and again on every
-//! navigation that targets or lands on a left-out profile's host: one server
+//! navigation that targets or lands on a left-out profile's site: one server
 //! outlives many conversations, so a note shown once is soon out of sight.
 
 use crate::merge::{Conflict, LeftOut, within};
@@ -38,7 +38,12 @@ pub fn notice(conflicts: &[Conflict]) -> String {
 pub struct LeftOutHook<H> {
     inner: H,
     notice: Option<String>,
+    /// Hosts of the left-out logins. No loaded profile has a login there.
     hosts: Vec<String>,
+    /// Hosts the left-out profiles are declared for, login or not.
+    declared: Vec<String>,
+    /// Hosts the loaded profiles are for.
+    loaded: Vec<String>,
     shown: bool,
 }
 
@@ -48,8 +53,31 @@ impl<H> LeftOutHook<H> {
             inner,
             notice: (!conflicts.is_empty()).then(|| notice(conflicts)),
             hosts: left_out.iter().flat_map(|l| l.hosts.clone()).collect(),
+            declared: Vec::new(),
+            loaded: Vec::new(),
             shown: false,
         }
+    }
+
+    /// Also explain the hosts the left-out profiles are `declared` for: a
+    /// login saved only at an identity provider still leaves its own site
+    /// logged out. A declared domain can be broad enough to cover a profile
+    /// that did load, so a host in `loaded` at least as specific wins.
+    pub fn with_sites(mut self, declared: Vec<String>, loaded: Vec<String>) -> Self {
+        self.declared = declared;
+        self.loaded = loaded;
+        self
+    }
+
+    fn is_left_out(&self, host: &str) -> bool {
+        let closest = |hosts: &[String]| {
+            hosts
+                .iter()
+                .filter(|h| within(host, h))
+                .map(String::len)
+                .max()
+        };
+        closest(&self.hosts).is_some() || closest(&self.declared) > closest(&self.loaded)
     }
 
     fn annotate(&mut self, req: &Request, mut resp: Value) -> Value {
@@ -69,7 +97,7 @@ impl<H> LeftOutHook<H> {
         resp
     }
 
-    /// The navigation asked for, or ended on, a left-out profile's host.
+    /// The navigation asked for, or ended on, a left-out profile's site.
     fn reaches_left_out(&self, req: &Request, resp: &Value) -> bool {
         let target = req
             .tool_args()
@@ -87,8 +115,7 @@ impl<H> LeftOutHook<H> {
             let Ok(url) = url::Url::parse(url.trim()) else {
                 return false;
             };
-            let host = url.host_str().unwrap_or_default();
-            self.hosts.iter().any(|h| within(host, h))
+            self.is_left_out(url.host_str().unwrap_or_default())
         })
     }
 }
