@@ -2,7 +2,11 @@
 //!
 //! Only whole lines of simple commands, each word written as it will be run,
 //! count. Loops, redirections, substitutions and anything else not listed here
-//! ask: a trick nobody thought of is then a question, not a gap.
+//! ask, so a trick nobody thought of is more likely a question than a gap.
+//!
+//! This is a policy, not a proof: shells differ, and a program can run a script
+//! of its own. A longer `ONLY_READS` or `PLAIN` lets more through unasked, so
+//! review a change to either as a security change.
 
 use super::{Reason, words};
 
