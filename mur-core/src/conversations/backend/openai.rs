@@ -8,8 +8,6 @@ use anyhow::Result;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
-use mur_agent_runtime::sandbox::reqwest_guard::error_with_origin;
-
 use super::{BackendError, ChatBackend, ChatRequest, ChatResponse, ChatStream, Usage};
 
 const DEFAULT_MAX_TOKENS: u32 = 4096;
@@ -202,7 +200,7 @@ impl ChatBackend for OpenAIBackend {
 
         let parsed: ApiResponse = resp.json().await.map_err(|e| BackendError::BadResponse {
             provider: "openai",
-            message: format!("json parse: {}", error_with_origin(&e)),
+            message: format!("json parse: {e}"),
         })?;
 
         let text = parsed

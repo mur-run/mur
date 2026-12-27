@@ -10,8 +10,6 @@ use async_trait::async_trait;
 use reqwest::header::HeaderValue;
 use serde::{Deserialize, Serialize};
 
-use mur_agent_runtime::sandbox::reqwest_guard::error_with_origin;
-
 use super::{BackendError, ChatBackend, ChatRequest, ChatResponse, ChatStream, Usage};
 
 pub struct GeminiBackend {
@@ -151,7 +149,7 @@ impl ChatBackend for GeminiBackend {
 
         let parsed: ApiResponse = resp.json().await.map_err(|e| BackendError::BadResponse {
             provider: "gemini",
-            message: format!("json parse: {}", error_with_origin(&e)),
+            message: format!("json parse: {e}"),
         })?;
 
         let text = parsed

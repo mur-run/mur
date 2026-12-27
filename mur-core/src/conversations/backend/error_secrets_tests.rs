@@ -69,7 +69,8 @@ async fn an_error_reply_is_masked() {
     }
 }
 
-/// reqwest adds the URL to the message of a reply that does not parse.
+/// Already the case: reqwest names neither the URL nor the value at fault.
+/// Its cause does quote the value, so it must not be added to the message.
 #[tokio::test]
 async fn an_unexpected_reply_is_masked() {
     let body = serde_json::json!({"content": KEY, "choices": KEY, "candidates": KEY}).to_string();

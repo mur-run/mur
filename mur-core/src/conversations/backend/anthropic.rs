@@ -9,8 +9,6 @@ use anyhow::Result;
 use async_trait::async_trait;
 use serde::Deserialize;
 
-use mur_agent_runtime::sandbox::reqwest_guard::error_with_origin;
-
 use super::{BackendError, ChatBackend, ChatChunk, ChatRequest, ChatResponse, ChatStream, Usage};
 use crate::model_discovery::ANTHROPIC_VERSION;
 
@@ -185,7 +183,7 @@ impl ChatBackend for AnthropicBackend {
 
         let parsed: ApiResponse = resp.json().await.map_err(|e| BackendError::BadResponse {
             provider: "anthropic",
-            message: format!("json parse: {}", error_with_origin(&e)),
+            message: format!("json parse: {e}"),
         })?;
 
         // Concatenate all text blocks; ignore non-text variants.
