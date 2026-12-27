@@ -3,9 +3,31 @@
 use reqwest::header::{HeaderMap, LOCATION};
 use reqwest::{StatusCode, Url};
 
+/// A path segment this long may be a key. Shorter ones, such as `v1`, stay
+/// visible because a missing one is a common misconfiguration.
+const MIN_HIDDEN_SEGMENT_CHARS: usize = 8;
+
+/// Long segments that MUR's own API calls end in, so they are never keys.
+/// Shown so that a reader can tell the API path from the base URL.
+const API_ROUTE_SEGMENTS: [&str; 3] = ["messages", "completions", "embeddings"];
+
+/// The path of `url` with every segment that may be a key replaced by `…`,
+/// and without a trailing slash.
+pub(crate) fn shown_path(url: &Url) -> String {
+    let segments = url.path().split('/').filter(|s| !s.is_empty());
+    segments
+        .map(|s| {
+            let hidden =
+                s.chars().count() >= MIN_HIDDEN_SEGMENT_CHARS && !API_ROUTE_SEGMENTS.contains(&s);
+            format!("/{}", if hidden { "…" } else { s })
+        })
+        .collect()
+}
+
 /// Explains a redirect answered by `url`, or `None` when the response is not
 /// one or names no usable target. The target is shown without credentials,
-/// query or fragment: the server chose it, and those parts can hold secrets.
+/// query, fragment or long path segments: a server often repeats the path it
+/// was asked for, and any of those parts can hold secrets.
 pub(crate) fn refused_redirect(
     status: StatusCode,
     url: &Url,
@@ -14,12 +36,13 @@ pub(crate) fn refused_redirect(
     if !status.is_redirection() {
         return None;
     }
-    let mut target = url.join(headers.get(LOCATION)?.to_str().ok()?).ok()?;
-    // These fail only for URLs that cannot carry credentials at all.
-    let _ = target.set_username("");
-    let _ = target.set_password(None);
-    target.set_query(None);
-    target.set_fragment(None);
+    let target = url.join(headers.get(LOCATION)?.to_str().ok()?).ok()?;
+    let origin = target.origin();
+    let shown = if origin.is_tuple() {
+        format!("{}{}", origin.ascii_serialization(), shown_path(&target))
+    } else {
+        "an address with an unsupported scheme".to_string()
+    };
     // The target includes the API path each caller appends, so it is not itself
     // a value to paste into the config.
     let advice = if url.scheme() == "https" && target.scheme() != "https" {
@@ -29,7 +52,7 @@ pub(crate) fn refused_redirect(
          endpoint, leaving out the API path"
     };
     Some(format!(
-        "redirects to {target}, which MUR did not follow; {advice}"
+        "redirects to {shown}, which MUR did not follow; {advice}"
     ))
 }
 
@@ -56,6 +79,20 @@ mod tests {
         for secret in ["u:", "pw", "s3cret", "frag"] {
             assert!(!n.contains(secret), "{secret} leaked: {n}");
         }
+    }
+
+    #[test]
+    fn hides_a_key_in_the_target_path() {
+        let n = note(308, Some("https://b.example/path-s3cret/v1/models")).unwrap();
+        assert!(n.contains("https://b.example/…/v1/models,"), "{n}");
+        assert!(!n.contains("s3cret"), "{n}");
+    }
+
+    #[test]
+    fn shows_nothing_of_a_target_without_a_host() {
+        let n = note(302, Some("u:pw@h/v1")).unwrap();
+        assert!(n.contains("unsupported scheme"), "{n}");
+        assert!(!n.contains("pw"), "{n}");
     }
 
     #[test]

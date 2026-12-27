@@ -544,59 +544,50 @@ mod gate {
         ));
     }
 
-    /// #3196: plant `id` as one of `agent`'s own logs, as `file` in its home.
-    fn plant_log(h: &Home, agent: &str, file: &str, body: &str) {
-        let path = h.tmp.path().join("agents").join(agent).join(file);
-        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
-        std::fs::write(path, body).expect("plant");
-    }
-
-    /// #3196: a log's manifest says `conversation`, so only the agent's home
-    /// tells the gate what it is: the two markers, and for a replaced
-    /// approval log the signed head it left behind.
+    /// #3196: an agent's own logs are stored as conversations it takes part
+    /// in, so only its home tells them apart.
     #[test]
-    fn an_agents_own_log_is_not_a_conversation() {
+    fn an_agents_own_log_is_not_conversation() {
         use mur_common::agent::{HITL_CHANNEL_FILE, HITL_HEAD_DIR, START_CHANNEL_FILE};
         let h = home();
-        let own = || {
+        let agent_home = h.tmp.path().join("agents").join(AGENT);
+        std::fs::create_dir_all(agent_home.join(HITL_HEAD_DIR)).expect("agent home");
+        let channel = |agent: &str| {
             h.svc
-                .create_for_agent(AGENT, mur_channel::service::ChannelOwner::Legacy)
+                .create_for_agent(agent, mur_channel::service::ChannelOwner::Legacy)
                 .expect("ch")
                 .id
         };
-        let (approvals, replaced, notices, chat) = (own(), own(), own(), own());
-        plant_log(&h, AGENT, HITL_CHANNEL_FILE, &format!("{approvals}\n"));
-        plant_log(&h, AGENT, START_CHANNEL_FILE, &notices);
-        plant_log(&h, AGENT, &format!("{HITL_HEAD_DIR}/{replaced}.head"), "{}");
-        for id in [&approvals, &replaced, &notices] {
+        let (chat, approvals, replaced, notices) = (
+            channel(AGENT),
+            channel(AGENT),
+            channel(AGENT),
+            channel(AGENT),
+        );
+        std::fs::write(agent_home.join(HITL_CHANNEL_FILE), &approvals).expect("marker");
+        std::fs::write(agent_home.join(START_CHANNEL_FILE), &notices).expect("marker");
+        // A replaced approval log is known only by the head it left behind.
+        let head = agent_home
+            .join(HITL_HEAD_DIR)
+            .join(format!("{replaced}.head"));
+        std::fs::write(head, "{}").expect("head");
+
+        for log in [&approvals, &replaced, &notices] {
+            let r = check(&h, &ctx(log, 0));
             assert!(
-                matches!(
-                    check(&h, &ctx(id, 0)),
-                    Err(HandlerError::ChannelNotConversation(_))
-                ),
-                "{id}"
+                matches!(&r, Err(HandlerError::ChannelNotConversation(id)) if id == log),
+                "{r:?}"
             );
         }
-        check(&h, &ctx(&chat, 0)).expect("an ordinary chat is unaffected");
-    }
+        check(&h, &ctx(&chat, 0)).expect("an ordinary chat is admitted");
 
-    /// The §7 order stands: an outsider is told it is one, not what the
-    /// channel is.
-    #[test]
-    fn a_non_member_of_a_log_is_still_not_a_participant() {
-        let h = home();
-        let ch = h
-            .svc
-            .create_for_agent("someone-else", mur_channel::service::ChannelOwner::Legacy)
-            .expect("ch");
-        plant_log(
-            &h,
-            "someone-else",
-            mur_common::agent::HITL_CHANNEL_FILE,
-            &ch.id,
-        );
+        // Someone else's log still answers as any channel it is not in.
+        let foreign = channel("someone-else");
+        let other = h.tmp.path().join("agents").join("someone-else");
+        std::fs::create_dir_all(&other).expect("other home");
+        std::fs::write(other.join(HITL_CHANNEL_FILE), &foreign).expect("marker");
         assert!(matches!(
-            check(&h, &ctx(&ch.id, 0)),
+            check(&h, &ctx(&foreign, 0)),
             Err(HandlerError::NotAParticipant(_))
         ));
     }
