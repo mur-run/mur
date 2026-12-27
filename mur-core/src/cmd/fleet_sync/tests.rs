@@ -695,3 +695,67 @@ fn profile_pull_prefers_the_local_fetch_ref_over_an_uploaded_token() {
         assert_eq!(fetch_ref_of(&fs::read_to_string(path).unwrap()), local);
     }
 }
+
+/// A profile body whose `on_error` holds `targets` (YAML flow items).
+fn profile_with_on_error(targets: &str) -> String {
+    format!(
+        "schema: 2\nid: AID\nname: rev\nfrom_newer_mur: keep-me\n\
+         notifications:\n  on_task_complete: []\n  on_error: [{targets}]\n"
+    )
+}
+
+const WEBHOOK: &str = "{target: webhook, url: 'https://hooks.example.com/s3cret', auth: t0ken}";
+const WEBPUSH: &str = "{target: webpush, url: 'https://push.example.com/s3cret'}";
+/// Names an env var, so it is a reference and may travel.
+const SLACK: &str = "{target: slack, webhook_url_env: SLACK_URL}";
+
+fn on_error_kinds(body: &str) -> Vec<String> {
+    let doc: serde_yaml_ng::Value = serde_yaml_ng::from_str(body).unwrap();
+    doc["notifications"]["on_error"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .map(|t| t["target"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn profile_upload_leaves_out_notification_targets_with_plaintext_secrets() {
+    let body = profile_with_on_error(&format!("{WEBHOOK}, {SLACK}, {WEBPUSH}"));
+    let uploaded = profile_for_upload(body).unwrap();
+    assert!(!uploaded.contains("s3cret") && !uploaded.contains("t0ken"));
+    assert_eq!(on_error_kinds(&uploaded), ["slack"]);
+    assert!(uploaded.contains("from_newer_mur: keep-me"));
+}
+
+#[test]
+fn profile_pull_keeps_this_devices_secret_notification_targets() {
+    let local = profile_with_on_error(WEBHOOK);
+    let pulled = profile_with_on_error(SLACK);
+    let written = restore_local_secrets(&pulled, &local).unwrap();
+    assert_eq!(on_error_kinds(&written), ["slack", "webhook"]);
+    assert!(written.contains("https://hooks.example.com/s3cret"));
+}
+
+/// An older build may have uploaded a webhook this device has since replaced.
+#[test]
+fn profile_pull_prefers_the_local_webhook_over_an_uploaded_one() {
+    let local = profile_with_on_error(&WEBHOOK.replace("s3cret", "r0tated"));
+    let pulled = profile_with_on_error(WEBHOOK);
+    let written = restore_local_secrets(&pulled, &local).unwrap();
+    assert_eq!(on_error_kinds(&written), ["webhook"]);
+    assert!(written.contains("r0tated") && !written.contains("s3cret"));
+}
+
+#[test]
+fn profile_pull_restores_targets_into_a_profile_without_notifications() {
+    let local = profile_with_on_error(WEBHOOK);
+    let written = restore_local_secrets("id: AID\nname: rev\n", &local).unwrap();
+    assert_eq!(on_error_kinds(&written), ["webhook"]);
+}
+
+#[test]
+fn profile_pull_with_malformed_notifications_is_an_error_not_a_panic() {
+    let local = profile_with_on_error(WEBHOOK);
+    assert!(restore_local_secrets("id: AID\nnotifications: oops\n", &local).is_err());
+}
