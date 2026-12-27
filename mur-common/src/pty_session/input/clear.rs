@@ -42,8 +42,21 @@ const KEYWORDS: &[&str] = &[
     "while",
 ];
 
-/// Words that build a command from text, wherever they stand.
-const BUILDS_COMMANDS: &[&str] = &["eval", "iex", "invoke-expression", "parallel", "xargs"];
+/// Words that build a command from text or give a name another meaning, wherever
+/// they stand: after `alias ls=env`, `ls $x` runs `$x`.
+const BUILDS_COMMANDS: &[&str] = &[
+    "abbr",
+    "alias",
+    "doskey",
+    "eval",
+    "hash",
+    "iex",
+    "invoke-expression",
+    "new-alias",
+    "parallel",
+    "set-alias",
+    "xargs",
+];
 
 /// Shells: after a `|` they run text MUR did not read as a command.
 const SHELLS: &[&str] = &[
