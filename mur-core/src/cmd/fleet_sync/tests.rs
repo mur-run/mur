@@ -675,3 +675,23 @@ fn profile_pull_does_not_carry_credentials_to_another_source() {
 
     assert_eq!(fetch_ref_of(&fs::read_to_string(path).unwrap()), moved);
 }
+
+/// An older build on another device may have uploaded a token that has since
+/// been revoked. It must not replace what this device uses for that source.
+#[test]
+fn profile_pull_prefers_the_local_fetch_ref_over_an_uploaded_token() {
+    let rotated = "https://bob:rotated@git.example.com/o/tools.git";
+    for local in [rotated, SHAREABLE_REF] {
+        let mur = tempdir().unwrap();
+        let path = seed_scout(mur.path(), &profile_with_fetch_ref(local));
+
+        apply_fleet_pull(
+            mur.path(),
+            FleetEntityType::AgentProfile,
+            &[pulled_scout(profile_with_fetch_ref(SECRET_REF))],
+        )
+        .unwrap();
+
+        assert_eq!(fetch_ref_of(&fs::read_to_string(path).unwrap()), local);
+    }
+}
