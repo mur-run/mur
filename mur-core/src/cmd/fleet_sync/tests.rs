@@ -554,3 +554,124 @@ fn model_pull_applies_the_same_binding_to_a_readable_registry() {
     let reg = mur_common::model::ModelRegistry::load_from(&reg_path).unwrap();
     assert_eq!(reg.models["gpt5"].model, "gpt-5");
 }
+
+const SECRET_REF: &str = "https://bob:s3cret@git.example.com/o/tools.git?token=t0ken";
+const SHAREABLE_REF: &str = "https://git.example.com/o/tools.git";
+
+/// A profile body with one add-on, plus a field this build does not know.
+fn profile_with_fetch_ref(fetch_ref: &str) -> String {
+    format!(
+        "id: agent-scout\nname: scout\nfrom_a_newer_mur: kept\naddons:\n- id: tools\n  source: claude-local:tools@1.0.0\n  enabled: true\n  fetch_ref: {fetch_ref}\n"
+    )
+}
+
+fn seed_scout(mur: &Path, body: &str) -> PathBuf {
+    let dir = mur.join("agents/scout");
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("profile.yaml");
+    fs::write(&path, body).unwrap();
+    path
+}
+
+fn pulled_scout(body: String) -> FleetEntity {
+    FleetEntity {
+        logical_id: "agent-scout".into(),
+        content_hash: "h".into(),
+        version: 2,
+        deleted: false,
+        payload: Some(body),
+    }
+}
+
+fn fetch_ref_of(body: &str) -> String {
+    let v: serde_yaml_ng::Value = serde_yaml_ng::from_str(body).unwrap();
+    v["addons"][0]["fetch_ref"].as_str().unwrap().to_string()
+}
+
+#[test]
+fn profile_push_drops_credentials_from_addon_fetch_ref() {
+    let mur = tempdir().unwrap();
+    let on_disk = profile_with_fetch_ref(SECRET_REF);
+    let path = seed_scout(mur.path(), &on_disk);
+
+    let changes = build_fleet_profile_changes(mur.path(), &BTreeMap::new()).unwrap();
+
+    let payload = changes[0].payload.as_ref().unwrap();
+    assert_eq!(fetch_ref_of(payload), SHAREABLE_REF);
+    assert!(payload.contains("from_a_newer_mur: kept"));
+    assert_eq!(fs::read_to_string(path).unwrap(), on_disk);
+}
+
+/// The hash recorded by a build that uploaded the token must not make this one
+/// skip the profile, or the server would keep the token.
+#[test]
+fn profile_push_replaces_an_already_uploaded_token_once() {
+    let mur = tempdir().unwrap();
+    let on_disk = profile_with_fetch_ref(SECRET_REF);
+    seed_scout(mur.path(), &on_disk);
+    let entry = |content_hash: String| {
+        BTreeMap::from([(
+            "agent-scout".to_string(),
+            FleetManifestEntry {
+                content_hash,
+                version: 1,
+                events_tail: 0,
+            },
+        )])
+    };
+
+    let changes = build_fleet_profile_changes(mur.path(), &entry(hash(&on_disk))).unwrap();
+    assert_eq!(changes.len(), 1);
+
+    let again =
+        build_fleet_profile_changes(mur.path(), &entry(changes[0].content_hash.clone())).unwrap();
+    assert!(again.is_empty());
+}
+
+#[test]
+fn profile_push_skips_a_profile_it_cannot_check() {
+    let mur = tempdir().unwrap();
+    seed_scout(
+        mur.path(),
+        &format!("id: agent-scout\nname: scout\naddons: [\n  fetch_ref: {SECRET_REF}\n"),
+    );
+
+    let changes = build_fleet_profile_changes(mur.path(), &BTreeMap::new()).unwrap();
+
+    assert!(changes.is_empty());
+}
+
+#[test]
+fn profile_pull_keeps_the_local_credentials_for_the_same_source() {
+    let mur = tempdir().unwrap();
+    let path = seed_scout(mur.path(), &profile_with_fetch_ref(SECRET_REF));
+    let remote = profile_with_fetch_ref(SHAREABLE_REF).replace("enabled: true", "enabled: false");
+
+    apply_fleet_pull(
+        mur.path(),
+        FleetEntityType::AgentProfile,
+        &[pulled_scout(remote)],
+    )
+    .unwrap();
+
+    let written = fs::read_to_string(path).unwrap();
+    assert_eq!(fetch_ref_of(&written), SECRET_REF);
+    assert!(written.contains("enabled: false"), "remote edit applied");
+    assert!(written.contains("from_a_newer_mur: kept"));
+}
+
+#[test]
+fn profile_pull_does_not_carry_credentials_to_another_source() {
+    let mur = tempdir().unwrap();
+    let path = seed_scout(mur.path(), &profile_with_fetch_ref(SECRET_REF));
+    let moved = "https://elsewhere.example.com/o/tools.git";
+
+    apply_fleet_pull(
+        mur.path(),
+        FleetEntityType::AgentProfile,
+        &[pulled_scout(profile_with_fetch_ref(moved))],
+    )
+    .unwrap();
+
+    assert_eq!(fetch_ref_of(&fs::read_to_string(path).unwrap()), moved);
+}
