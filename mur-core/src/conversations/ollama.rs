@@ -96,6 +96,9 @@ pub struct GenerateOptions {
 pub struct GenerateResponse {
     pub response: String,
     pub done: bool,
+    /// Why generation ended (`stop`, `length`, …); absent on old servers.
+    #[serde(default)]
+    pub done_reason: Option<String>,
     pub model: String,
     #[serde(default)]
     pub prompt_eval_count: u64,
@@ -396,6 +399,7 @@ pub(crate) fn mock_generate(req: &GenerateRequest<'_>) -> GenerateResponse {
     GenerateResponse {
         response,
         done: true,
+        done_reason: None,
         model: req.model.to_string(),
         prompt_eval_count: 10,
         eval_count: 20,

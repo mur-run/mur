@@ -278,6 +278,30 @@ async fn happy_path_returns_text_and_usage() {
 }
 
 #[tokio::test]
+async fn a_reply_cut_off_at_the_limit_is_flagged() {
+    for (body, truncated) in [
+        (
+            r#"{"content":[{"type":"text","text":"h"}],"stop_reason":"max_tokens","usage":{"input_tokens":1,"output_tokens":1}}"#,
+            true,
+        ),
+        (
+            r#"{"content":[{"type":"text","text":"h"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}"#,
+            false,
+        ),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(body))
+            .mount(&server)
+            .await;
+        let b = AnthropicBackend::new(&server.uri(), "test-key", Duration::from_secs(5));
+        let r = b.generate(req("claude-haiku-4-5", "hi")).await.unwrap();
+        assert_eq!(r.truncated, truncated, "{body}");
+    }
+}
+
+#[tokio::test]
 async fn unauthorized_401_maps_to_typed_error() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))

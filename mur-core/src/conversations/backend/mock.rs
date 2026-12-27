@@ -59,6 +59,7 @@ impl ChatBackend for MockBackend {
         let g_resp = crate::conversations::ollama::mock_generate(&g_req);
         Ok(ChatResponse {
             text: g_resp.response,
+            truncated: false,
             usage: Usage {
                 input_tokens: g_resp.prompt_eval_count,
                 output_tokens: g_resp.eval_count,
