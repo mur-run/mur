@@ -162,7 +162,7 @@ fn sanitize_profile_for_export(profile: &mut AgentProfile) -> Vec<String> {
     let strip_secretful =
         |targets: &mut Vec<NotificationTarget>, path: &str, out: &mut Vec<String>| {
             let before = targets.len();
-            targets.retain(|t| !is_secretful(t));
+            targets.retain(|t| !t.is_secretful());
             if targets.len() != before {
                 out.push(path.to_string());
             }
@@ -253,16 +253,6 @@ fn model_hint_from_ref(
         .models
         .get(model_ref)
         .map(|e| mur_common::muragent::model_class::classify(&e.provider, &e.model))
-}
-
-fn is_secretful(t: &NotificationTarget) -> bool {
-    matches!(
-        t,
-        NotificationTarget::Webhook { .. }
-            | NotificationTarget::Slack { .. }
-            | NotificationTarget::Webpush { .. }
-            | NotificationTarget::Email { .. }
-    )
 }
 
 #[cfg(test)]

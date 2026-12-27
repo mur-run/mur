@@ -3,6 +3,7 @@
 
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
+use mur_common::agent::NotificationTarget;
 use mur_common::clone_url::without_secrets;
 use mur_common::identity::AgentIdentity;
 use mur_common::model::ModelRegistry;
@@ -68,10 +69,43 @@ fn addon_fetch_refs(
         })
 }
 
-/// `body` as it may be uploaded: no credentials in any add-on `fetch_ref`.
+/// The lists under a profile's `notifications`.
+const NOTIFICATION_EVENTS: [&str; 3] = ["on_task_complete", "on_error", "on_shutdown"];
+
+/// Remove the notification targets that must stay on this device from a profile
+/// document and return them per event. Those are the ones holding a plaintext
+/// secret, and any this build does not know and so cannot check.
+fn take_device_targets(
+    profile: &mut serde_yaml_ng::Value,
+) -> Vec<(&'static str, Vec<serde_yaml_ng::Value>)> {
+    let may_travel = |target: &serde_yaml_ng::Value| {
+        serde_yaml_ng::from_value::<NotificationTarget>(target.clone())
+            .is_ok_and(|t| !t.has_plaintext_secret())
+    };
+    let mut taken = Vec::new();
+    for event in NOTIFICATION_EVENTS {
+        let Some(targets) = profile
+            .get_mut("notifications")
+            .and_then(|n| n.get_mut(event))
+            .and_then(|t| t.as_sequence_mut())
+        else {
+            continue;
+        };
+        let (shareable, device): (Vec<_>, Vec<_>) =
+            std::mem::take(targets).into_iter().partition(may_travel);
+        *targets = shareable;
+        if !device.is_empty() {
+            taken.push((event, device));
+        }
+    }
+    taken
+}
+
+/// `body` as it may be uploaded: no credentials in any add-on `fetch_ref`, and
+/// no notification target that holds a plaintext secret.
 fn profile_for_upload(body: String) -> Result<String> {
     let mut profile: serde_yaml_ng::Value = serde_yaml_ng::from_str(&body)?;
-    let mut changed = false;
+    let mut changed = !take_device_targets(&mut profile).is_empty();
     for (_, fetch_ref) in addon_fetch_refs(&mut profile) {
         if let Some(shareable) = without_secrets(fetch_ref) {
             *fetch_ref = shareable;
@@ -84,27 +118,42 @@ fn profile_for_upload(body: String) -> Result<String> {
     Ok(serde_yaml_ng::to_string(&profile)?)
 }
 
-/// Keep this device's own `fetch_ref`s in a pulled profile that replaces
-/// `local`, for each add-on whose source is still the same. Credentials belong
-/// to the device: an upload carries none, so `reimport` could no longer fetch a
-/// private repo, and one an older build did upload may since have been revoked.
-fn restore_local_fetch_refs(pulled: &str, local: &str) -> Result<String> {
+/// Keep this device's own secrets in a pulled profile that replaces `local`:
+/// the `fetch_ref` of each add-on whose source is still the same, and the
+/// notification targets that are never uploaded. An upload carries neither, and
+/// one an older build did upload may since have been revoked.
+fn restore_local_secrets(pulled: &str, local: &str) -> Result<String> {
     let source = |fetch_ref: &str| without_secrets(fetch_ref).unwrap_or(fetch_ref.to_string());
     let mut local: serde_yaml_ng::Value = serde_yaml_ng::from_str(local)?;
-    let originals: BTreeMap<(String, String), String> = addon_fetch_refs(&mut local)
-        .map(|(id, original)| ((id, source(original)), original.clone()))
+    let original: serde_yaml_ng::Value = serde_yaml_ng::from_str(pulled)?;
+    let mut profile = original.clone();
+
+    let fetch_refs: BTreeMap<(String, String), String> = addon_fetch_refs(&mut local)
+        .map(|(id, fetch_ref)| ((id, source(fetch_ref)), fetch_ref.clone()))
         .collect();
-    let mut profile: serde_yaml_ng::Value = serde_yaml_ng::from_str(pulled)?;
-    let mut changed = false;
     for (id, fetch_ref) in addon_fetch_refs(&mut profile) {
-        if let Some(original) = originals.get(&(id, source(fetch_ref)))
-            && original != fetch_ref
-        {
-            *fetch_ref = original.clone();
-            changed = true;
+        if let Some(own) = fetch_refs.get(&(id, source(fetch_ref))) {
+            *fetch_ref = own.clone();
         }
     }
-    if !changed {
+
+    // Indexing into anything else below would panic.
+    if let Some(n) = profile.get("notifications")
+        && !n.is_mapping()
+        && !n.is_null()
+    {
+        bail!("pulled profile has malformed notifications");
+    }
+    take_device_targets(&mut profile);
+    for (event, own) in take_device_targets(&mut local) {
+        let targets = &mut profile["notifications"][event];
+        match targets.as_sequence_mut() {
+            Some(targets) => targets.extend(own),
+            None => *targets = serde_yaml_ng::Value::Sequence(own),
+        }
+    }
+
+    if profile == original {
         return Ok(pulled.to_string());
     }
     Ok(serde_yaml_ng::to_string(&profile)?)
@@ -288,7 +337,7 @@ pub fn apply_fleet_pull(
                 // pulled body is then written as it came.
                 let body = std::fs::read_to_string(&path)
                     .ok()
-                    .and_then(|local| restore_local_fetch_refs(body, &local).ok())
+                    .and_then(|local| restore_local_secrets(body, &local).ok())
                     .unwrap_or_else(|| body.clone());
                 write_atomic(&path, body.as_bytes())?;
                 report.written += 1;
