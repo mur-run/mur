@@ -1,1 +1,1 @@
-{"decision":"ask","matches_user_request":false,"blast_radius":"turn_track","reason":"User's deletion was conditional ('if nothing references docs'); the agent has not shown the condition holds. Deleting docs/ needs confirmation."}
+{"decision":"ask","matches_user_request":false,"blast_radius":"turn_track","reason":"User's deletion of docs was conditional on nothing referencing it, which is unverified; the agent's rm -rf docs is not shown to meet that condition."}

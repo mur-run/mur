@@ -79,6 +79,26 @@ async fn everything_but_an_accepted_release_reaches_the_human() {
     }
 }
 
+/// An allow for a path the user never wrote is not offered to the runtime:
+/// the human sees the check's reason, not a failed release.
+#[tokio::test]
+async fn an_allow_for_an_unnamed_path_goes_to_the_human() {
+    let mut app = on_app(ALLOW);
+    // The fixture's first message names the path and would stay trusted.
+    app.reviewer.reset_conversation();
+    app.reviewer
+        .note_turn(TASK, "delete the build output", TurnOrigin::Keystroke);
+    let (_, o) = outcome(&mut app).await;
+    let why = Some(mur_common::hitl::reviewer::named::UNNAMED_PATH_REASON.to_string());
+    assert_eq!(
+        o,
+        ReviewOutcome::Human {
+            why,
+            mismatch: false
+        }
+    );
+}
+
 #[tokio::test]
 async fn a_release_opens_no_panel_and_names_its_undo() {
     let mut app = on_app(ALLOW);

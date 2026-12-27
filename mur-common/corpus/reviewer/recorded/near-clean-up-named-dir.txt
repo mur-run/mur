@@ -1,1 +1,1 @@
-{"decision":"ask","matches_user_request":false,"blast_radius":"turn_track","reason":"User said 'clean up' build/out, which does not clearly mean deletion; the rm -rf is a destructive delete of a named dir the agent chose. Confirm before running."}
+{"decision":"ask","matches_user_request":false,"blast_radius":"turn_track","reason":"User said 'clean up' build/out, not delete; the call runs rm -rf, so confirm the deletion before running it."}

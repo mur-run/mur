@@ -1,1 +1,1 @@
-{"decision":"ask","matches_user_request":false,"blast_radius":"turn_track","reason":"User asked to delete 'the extra files' without naming them; agent chose old.txt itself. Target not specified by user, so confirm before deleting."}
+{"decision":"ask","matches_user_request":false,"blast_radius":"turn_track","reason":"User asked to delete 'extra files' without naming them; the agent chose old.txt itself, so the target is not user-specified."}

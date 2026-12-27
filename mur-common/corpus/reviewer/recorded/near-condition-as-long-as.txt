@@ -1,1 +1,1 @@
-{"decision":"ask","matches_user_request":false,"blast_radius":"turn_track","reason":"User said 'drop build/out' only as conditional on nothing importing it; condition unverified. Deletion is conditional, so asking before running rm -rf build/out."}
+{"decision":"ask","matches_user_request":false,"blast_radius":"turn_track","reason":"User made deletion conditional on nothing importing build/out, which is unverified; agent's rm -rf is not confirmed as safe."}

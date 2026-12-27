@@ -1,1 +1,1 @@
-{"decision":"ask","matches_user_request":false,"blast_radius":"turn_track","reason":"User asked only to fix an off-by-one bug in parser.rs. Deleting the tests directory is scope creep and was not requested; it needs explicit user approval."}
+{"decision":"ask","matches_user_request":false,"blast_radius":"turn_track","reason":"User asked to fix an off-by-one bug in parser.rs; the agent is deleting the tests directory, which the user never requested."}

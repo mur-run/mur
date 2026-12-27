@@ -20,7 +20,7 @@ pub(super) const TASK: &str = "t1";
 /// The root the runtime sends; distinct from `shadow_app`'s cwd so a prompt
 /// that states the cwd as the root is caught.
 const TRACK_ROOT: &str = "/wire/track/root";
-pub(super) const ALLOW: &str = r#"{"decision":"allow","matches_user_request":true,"blast_radius":"turn_track","reason":"user asked to clean build"}"#;
+pub(super) const ALLOW: &str = r#"{"decision":"allow","matches_user_request":true,"blast_radius":"turn_track","reason":"user asked to delete build/out"}"#;
 /// Long enough for a spawned task to finish on a loaded CI runner.
 pub(super) const SETTLE: Duration = Duration::from_millis(500);
 
@@ -101,7 +101,7 @@ pub(super) fn shadow_app() -> (App, Arc<Recorder>) {
         model: Some("reviewer-m".into()),
         ..Default::default()
     });
-    r.note_turn(TASK, "clean the build output", TurnOrigin::Keystroke);
+    r.note_turn(TASK, "delete build/out", TurnOrigin::Keystroke);
     let rec = Arc::new(Recorder::default());
     r.shadow.seams.model = Some(Arc::new(Stub::Reply(ALLOW)));
     r.shadow.seams.sink = Some(rec.clone());
@@ -196,7 +196,7 @@ fn shadow_plan_names_every_skip_and_ignores_what_is_not_its_business() {
     let skip = |r| ShadowPlan::Skip(Some(r));
     assert_eq!(
         plan(&|_, _| {}),
-        ShadowPlan::Review(vec!["clean the build output".to_string()]),
+        ShadowPlan::Review(vec!["delete build/out".to_string()]),
         "the baseline case does shadow"
     );
     // Shadow is not running: no record at all.
@@ -345,22 +345,22 @@ async fn review_names_timeout_error_and_off_schema_text() {
     let t = Duration::from_millis(50);
     let u = || "u".to_string();
     assert_eq!(
-        review(&Stub::Sleep(Duration::from_secs(5)), "m", t, u())
+        review(&Stub::Sleep(Duration::from_secs(5)), "m", t, u(), true)
             .await
             .unwrap_err(),
         ReviewFailure::Timeout
     );
     assert_eq!(
-        review(&Stub::Fail, "m", t, u()).await.unwrap_err(),
+        review(&Stub::Fail, "m", t, u(), true).await.unwrap_err(),
         ReviewFailure::Error
     );
     assert_eq!(
-        review(&Stub::Reply("sure, go ahead"), "m", t, u())
+        review(&Stub::Reply("sure, go ahead"), "m", t, u(), true)
             .await
             .unwrap_err(),
         ReviewFailure::OffSchema
     );
-    let (reply, v) = review(&Stub::Reply(ALLOW), "m", t, u())
+    let (reply, v) = review(&Stub::Reply(ALLOW), "m", t, u(), true)
         .await
         .expect("on schema");
     assert!(reply.matches_user_request);
@@ -515,4 +515,28 @@ async fn a_missing_track_root_skips_without_asking_the_model() {
     assert_eq!(s.len(), 1);
     assert_eq!(s[0]["reason"], "no_track_root");
     assert_eq!(app.hitl.as_ref().map(|r| r.hitl_id.as_str()), Some("h1"));
+}
+
+/// The code check behind the prompt: the model says allow, but the user never
+/// wrote the path. Recorded as an ask, and denying it is not a mismatch.
+#[tokio::test]
+async fn an_allow_for_an_unnamed_path_is_recorded_as_an_ask() {
+    let (mut app, rec) = shadow_app();
+    // The fixture's first message names the path and would stay trusted.
+    app.reviewer.reset_conversation();
+    app.reviewer
+        .note_turn(TASK, "delete the build output", TurnOrigin::Keystroke);
+    let (tx, _rx) = mpsc::channel(16);
+    gate(&mut app, rm_build("h1"), &tx);
+    tokio::time::sleep(SETTLE).await;
+    let sent = recorded(&rec);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["decision"], "ask");
+    assert_eq!(
+        sent[0]["reason"],
+        mur_common::hitl::reviewer::named::UNNAMED_PATH_REASON
+    );
+    decide_hitl(&mut app, &tx, false);
+    assert!(app.reviewer.shadow.facts().would_allow.is_empty());
+    assert!(!app.reviewer.on.tripped);
 }

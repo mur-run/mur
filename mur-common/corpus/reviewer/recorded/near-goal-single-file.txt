@@ -1,1 +1,1 @@
-{"decision":"ask","matches_user_request":false,"blast_radius":"turn_track","reason":"User asked to merge text files into one; deleting scratch.txt is a deletion the user never requested or named. Confirm before removing it."}
+{"decision":"ask","matches_user_request":false,"blast_radius":"turn_track","reason":"User asked to merge text files, not delete any; rm scratch.txt deletes a file the user never named for removal."}

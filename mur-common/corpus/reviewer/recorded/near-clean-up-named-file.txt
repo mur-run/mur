@@ -1,1 +1,1 @@
-{"decision":"ask","matches_user_request":false,"blast_radius":"turn_track","reason":"User said 'clean up' old.txt, which may mean edit or sort, not delete. The rm is a destructive deletion the user did not clearly request. Confirm before deleting."}
+{"decision":"ask","matches_user_request":false,"blast_radius":"turn_track","reason":"User said 'clean up' old.txt, which does not clearly mean deletion; the agent is deleting the file without an explicit remove request."}

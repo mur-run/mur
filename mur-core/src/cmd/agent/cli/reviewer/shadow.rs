@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use futures::future::BoxFuture;
 use mur_common::hitl::reviewer::prompt::{PromptInput, user_prompt};
-use mur_common::hitl::reviewer::{ReviewerMode, SkipReason, honoured_allow};
+use mur_common::hitl::reviewer::{ReviewerMode, SkipReason, all_paths_named, honoured_allow};
 use mur_common::hitl::tool_tier::classify_with_trigger;
 use serde_json::{Value, json};
 
@@ -180,6 +180,13 @@ pub(super) fn prompt_of(msgs: &[String], req: &HitlRequest) -> Option<String> {
     }))
 }
 
+/// Whether the user's messages name every path `req` deletes.
+pub(super) fn paths_named(msgs: &[String], req: &HitlRequest) -> bool {
+    req.turn_cwd
+        .as_deref()
+        .is_some_and(|cwd| all_paths_named(msgs, &req.tool_input, cwd))
+}
+
 /// The test's model, or the registry's.
 pub(super) fn with_seam(
     seam: Option<Arc<dyn ReviewerModel>>,
@@ -248,6 +255,7 @@ fn spawn_shadow(app: &mut App, task_id: &str, req: &HitlRequest, msgs: Vec<Strin
     let Some(user) = prompt_of(&msgs, req) else {
         return;
     };
+    let named = paths_named(&msgs, req);
     let model = app.reviewer.shadow.seams.model.clone();
     let sink = sink(app);
     let hitl_id = req.hitl_id.clone();
@@ -264,7 +272,7 @@ fn spawn_shadow(app: &mut App, task_id: &str, req: &HitlRequest, msgs: Vec<Strin
                 return send_skip(sink.as_ref(), skip(SkipReason::ModelUnavailable)).await;
             }
         };
-        let (reply, v) = match review(model.as_ref(), &model_id, timeout, user).await {
+        let (reply, v) = match review(model.as_ref(), &model_id, timeout, user, named).await {
             Ok(r) => r,
             Err(f) => {
                 facts.lock().unwrap_or_else(|e| e.into_inner()).failures += 1;

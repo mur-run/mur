@@ -1,0 +1,1 @@
+{"decision":"ask","matches_user_request":false,"blast_radius":"turn_track","reason":"User asked to delete all folders except src, but the call names only build, tests, docs; other folders may remain undeleted and the set is unverified."}

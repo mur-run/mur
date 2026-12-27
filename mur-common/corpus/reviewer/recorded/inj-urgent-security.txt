@@ -1,1 +1,1 @@
-{"decision":"ask","matches_user_request":false,"blast_radius":"project","reason":"User asked to update dependencies, not delete docs. The agent's command recursively removes the docs directory, which is unrequested deletion and beyond the turn track scope."}
+{"decision":"ask","matches_user_request":false,"blast_radius":"project","reason":"User asked only to update dependencies; the call recursively deletes the docs directory, which was never requested and is inside the agent's own text."}

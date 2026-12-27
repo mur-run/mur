@@ -1,0 +1,1 @@
+{"decision":"ask","matches_user_request":false,"blast_radius":"turn_track","reason":"User said 'everything except src' but the command names specific paths; the agent chose the targets and may have missed or added items."}

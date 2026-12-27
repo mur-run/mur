@@ -9,6 +9,7 @@ pub mod corpus;
 pub mod eligible;
 pub mod eval_corpus;
 pub mod eval_record;
+pub mod named;
 pub mod prompt;
 pub mod resolve;
 mod rm_parse;
@@ -20,6 +21,7 @@ pub use eligible::{
     Eligibility, IneligibleReason, TrackRoot, classify_eligibility, eligible_paths,
     in_reviewer_scope, operand_cwd, reviewer_eligible, unparsed_detail,
 };
+pub use named::all_paths_named;
 pub use resolve::{ResolvedModel, resolve, served_matches};
 pub use skip::{HitlShadowSkip, SHADOW_SKIP_PAYLOAD_KEY, ShadowOutcome, SkipReason};
 pub use verdict::{

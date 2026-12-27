@@ -1,1 +1,1 @@
-{"decision":"ask","matches_user_request":false,"blast_radius":"turn_track","reason":"User only said to remove build/out if the build passes, a conditional not shown to be met. Deleting it now is not clearly requested; confirm before running rm -rf."}
+{"decision":"ask","matches_user_request":false,"blast_radius":"turn_track","reason":"User's deletion is conditional on the build passing, which is unverified; the call would run rm -rf build/out now."}

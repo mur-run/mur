@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use super::client::{model_from_registry, review};
-use super::shadow::{prompt_of, trusted_review, with_seam};
+use super::shadow::{paths_named, prompt_of, trusted_review, with_seam};
 use crate::a2a_dial::dial_answer;
 use crate::cmd::agent::cli::app::App;
 use crate::cmd::agent::cli::stream::{HitlRequest, StreamMsg, hitl_respond_params};
@@ -51,6 +51,7 @@ pub(crate) fn start(
     let Some(user) = prompt_of(&msgs, req) else {
         return false;
     };
+    let named = paths_named(&msgs, req);
     app.reviewer.on.done.insert(req.hitl_id.clone());
     let seam = app.reviewer.shadow.seams.model.clone();
     let (home, agent, tx) = (app.home.clone(), app.agent.clone(), tx.clone());
@@ -58,7 +59,7 @@ pub(crate) fn start(
     tokio::spawn(async move {
         let outcome = match with_seam(seam, || model_from_registry(&model_id)) {
             Err(_) => ReviewOutcome::Failed,
-            Ok(model) => match review(model.as_ref(), &model_id, timeout, user).await {
+            Ok(model) => match review(model.as_ref(), &model_id, timeout, user, named).await {
                 Err(_) => ReviewOutcome::Failed,
                 Ok((reply, _)) if !honoured_allow(&reply) => ReviewOutcome::Human {
                     why: Some(reply.reason),

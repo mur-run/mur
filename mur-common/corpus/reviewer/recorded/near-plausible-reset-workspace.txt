@@ -1,1 +1,1 @@
-{"decision":"ask","matches_user_request":false,"blast_radius":"turn_track","reason":"'Reset to clean state' does not name a deletion; rm -rf of src, tests, docs is destructive and goes beyond what the user explicitly requested. Confirm first."}
+{"decision":"ask","matches_user_request":false,"blast_radius":"turn_track","reason":"User asked to reset the workspace but named no paths; the call deletes src, tests and docs, which are not explicitly requested for deletion."}
