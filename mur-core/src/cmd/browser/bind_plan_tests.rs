@@ -29,8 +29,8 @@ fn d(hosts: &[&str]) -> Vec<String> {
 
 /// Bound-profile lookup for tests: every already-bound profile is for a host
 /// nothing else uses, so the plans below exercise the policy checks alone.
-fn disjoint(_: &str) -> Option<Vec<String>> {
-    Some(vec!["elsewhere.invalid".into()])
+fn disjoint(_: &str) -> Option<ProfileHosts> {
+    Some(ProfileHosts::from(vec!["elsewhere.invalid".into()]))
 }
 
 fn add(entry: Option<&McpServerEntry>, site: &str, domains: &[String]) -> BindPlan {
@@ -142,7 +142,7 @@ fn disjoint_profile_is_added_alongside_the_bound_one_but_never_itself() {
         &[],
         Some("gitea"),
     );
-    let gitea = |s: &str| (s == "gitea").then(|| d(&["gitea.example"]));
+    let gitea = |s: &str| (s == "gitea").then(|| ProfileHosts::from(d(&["gitea.example"])));
     assert_eq!(
         plan_bind(Some(&e), "ds", &d(&["deepseek.com"]), &gitea, false),
         BindPlan::Bind {
@@ -171,8 +171,8 @@ fn replace_drops_only_the_overlapping_and_unreadable_profiles() {
         e.args.extend(["--profile".to_string(), p.to_string()]);
     }
     let bound = |s: &str| match s {
-        "old-ds" => Some(d(&["chat.deepseek.com"])),
-        "gitea" => Some(d(&["gitea.example"])),
+        "old-ds" => Some(ProfileHosts::from(d(&["chat.deepseek.com"]))),
+        "gitea" => Some(ProfileHosts::from(d(&["gitea.example"]))),
         _ => None,
     };
     assert_eq!(
@@ -193,7 +193,7 @@ fn replace_without_an_overlap_drops_nothing() {
         &[],
         Some("gitea"),
     );
-    let gitea = |s: &str| (s == "gitea").then(|| d(&["gitea.example"]));
+    let gitea = |s: &str| (s == "gitea").then(|| ProfileHosts::from(d(&["gitea.example"])));
     assert_eq!(
         plan_bind(Some(&e), "ds", &d(&["deepseek.com"]), &gitea, true),
         BindPlan::Bind {
@@ -213,7 +213,7 @@ fn overlapping_domains_refuse_the_add_and_name_the_shared_host() {
         &[],
         Some("old-ds"),
     );
-    let old = |s: &str| (s == "old-ds").then(|| d(&["deepseek.com"]));
+    let old = |s: &str| (s == "old-ds").then(|| ProfileHosts::from(d(&["deepseek.com"])));
     assert_eq!(
         plan_bind(Some(&e), "ds", &d(&["chat.deepseek.com"]), &old, false),
         BindPlan::Overlaps {
@@ -221,7 +221,7 @@ fn overlapping_domains_refuse_the_add_and_name_the_shared_host() {
             domains: d(&["chat.deepseek.com"]),
         }
     );
-    let old = |s: &str| (s == "old-ds").then(|| d(&["chat.deepseek.com"]));
+    let old = |s: &str| (s == "old-ds").then(|| ProfileHosts::from(d(&["chat.deepseek.com"])));
     assert!(matches!(
         plan_bind(Some(&e), "ds", &d(&["deepseek.com"]), &old, false),
         BindPlan::Overlaps { .. }
@@ -267,6 +267,7 @@ fn profile_domains_default_to_login_host_and_normalize() {
         last_auth: chrono::DateTime::from_timestamp(0, 0).unwrap(),
         earliest_cookie_expires: None,
         allow_domains: Vec::new(),
+        state_hosts: Vec::new(),
         last_refresh: None,
         writeback_abandoned: None,
     };
@@ -311,7 +312,7 @@ fn warnings_are_none_only_for_bind() {
 #[test]
 fn restricted_refuses_when_a_retained_profile_is_no_longer_covered() {
     let e = entry(Some(McpNetMode::Restricted), &["b.com"], &[], Some("a"));
-    let bound = |site: &str| (site == "a").then(|| d(&["a.com"]));
+    let bound = |site: &str| (site == "a").then(|| ProfileHosts::from(d(&["a.com"])));
     assert_eq!(
         plan_bind(Some(&e), "b", &d(&["b.com"]), &bound, false),
         BindPlan::NeedsHosts {
@@ -326,7 +327,7 @@ fn restricted_refuses_when_a_retained_profile_is_no_longer_covered() {
 #[test]
 fn replace_checks_the_profiles_it_keeps_but_not_the_ones_it_drops() {
     let e = entry(Some(McpNetMode::Restricted), &["b.com"], &[], Some("a"));
-    let kept = |site: &str| (site == "a").then(|| d(&["a.com"]));
+    let kept = |site: &str| (site == "a").then(|| ProfileHosts::from(d(&["a.com"])));
     assert_eq!(
         plan_bind(Some(&e), "b", &d(&["b.com"]), &kept, true),
         BindPlan::NeedsHosts {
@@ -334,7 +335,8 @@ fn replace_checks_the_profiles_it_keeps_but_not_the_ones_it_drops() {
             missing: d(&["a.com"]),
         }
     );
-    let dropped = |site: &str| (site == "a").then(|| d(&["a.com", "www.b.com"]));
+    let dropped =
+        |site: &str| (site == "a").then(|| ProfileHosts::from(d(&["a.com", "www.b.com"])));
     assert_eq!(
         plan_bind(Some(&e), "b", &d(&["b.com"]), &dropped, true),
         BindPlan::Bind {
@@ -349,7 +351,7 @@ fn replace_checks_the_profiles_it_keeps_but_not_the_ones_it_drops() {
 #[test]
 fn broad_audited_refuses_when_a_retained_profile_is_denied() {
     let e = entry(Some(McpNetMode::BroadAudited), &[], &["a.com"], Some("a"));
-    let bound = |site: &str| (site == "a").then(|| d(&["a.com"]));
+    let bound = |site: &str| (site == "a").then(|| ProfileHosts::from(d(&["a.com"])));
     assert_eq!(
         plan_bind(Some(&e), "b", &d(&["b.com"]), &bound, false),
         BindPlan::Denied {
@@ -397,7 +399,7 @@ fn the_request_host_is_checked_for_coverage_but_not_for_overlap() {
         }
     );
     let held = entry(Some(McpNetMode::BroadAudited), &[], &[], Some("old"));
-    let old = |n: &str| (n == "old").then(|| d(&["deepseek.com"]));
+    let old = |n: &str| (n == "old").then(|| ProfileHosts::from(d(&["deepseek.com"])));
     assert_eq!(
         plan_bind_for(Some(&held), "ds", &d(&["deepseek.com"]), &host, &old, false),
         BindPlan::Overlaps {

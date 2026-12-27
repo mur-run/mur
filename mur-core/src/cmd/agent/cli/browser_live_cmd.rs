@@ -25,6 +25,7 @@ use super::browser_live_preview::{render_preview, saved_line, session_notes, wil
 #[cfg(test)]
 use super::manage;
 use super::manage::Managed;
+use crate::cmd::browser::bind_plan::conflicting_pair;
 use crate::cmd::browser::live_entry::attached_profiles;
 
 pub(super) use crate::cmd::browser::live_entry::{LIVE_ENTRY, LiveOps};
@@ -599,6 +600,16 @@ pub(super) fn run(
         (parsed.hosts, parsed.notes, after)
     };
     check_setup(ready).map_err(anyhow::Error::msg)?;
+    // #3186: refuse what the launch merge would, before preview or write.
+    if let ProfileArg::Set(sites) = &profile
+        && let Some((a, b, shared)) = conflicting_pair(sites, |s| ops.profile_hosts(s))
+    {
+        anyhow::bail!(
+            "profiles `{a}` and `{b}` both hold a session for {} — one live session cannot \
+             hold two logins for the same host; name only one of them. Nothing was changed",
+            shared.join(", ")
+        );
+    }
     let mut servers = ops.servers()?;
     // #1905 Part 2: show what will be written, and write only on `--yes`.
     let existing = servers.iter().find(|e| e.name == LIVE_ENTRY);

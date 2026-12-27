@@ -15,8 +15,9 @@ use mur_browser_request::Site;
 
 use super::super::bind_plan::profile_domains;
 use super::super::live_entry::{norm, within};
+use super::super::relogin::{self, Drops};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct LoginPlan {
     pub profile: String,
     pub url: String,
@@ -24,6 +25,8 @@ pub(crate) struct LoginPlan {
     pub allow_domains: Vec<String>,
     /// A profile of this name exists and `--reauth` was given (D6).
     pub replace: bool,
+    /// The profiles the user agreed to drop for this login (`--replace`).
+    pub drops: Option<Drops>,
 }
 
 /// The host, plus `-<port>` for a non-default port (D6), with anything a
@@ -83,6 +86,7 @@ pub(crate) fn login_plan(
     }
     Ok(LoginPlan {
         replace: exists,
+        drops: None,
         url: format!("{}/", site.origin()),
         allow_domains,
         profile,
@@ -91,7 +95,8 @@ pub(crate) fn login_plan(
 
 /// Encrypt and publish a captured state. The card's "logged in" is the
 /// human confirmation `Handoff` requires; schema validation in the save is
-/// the verification, as in `mur browser auth`.
+/// the verification, as in `mur browser auth`. A replacement that would stop
+/// an agent's browser from starting is refused with the old login kept.
 pub(crate) fn save_login(
     home: &Path,
     plan: &LoginPlan,
@@ -105,6 +110,9 @@ pub(crate) fn save_login(
     h.handoff()?;
     h.continue_after_login()?;
     h.verified()?;
+    if plan.replace {
+        relogin::check(home, &plan.profile, state, plan.drops.as_ref())?;
+    }
     save_profile_by(
         &mut h,
         &paths::profile_state(home, &plan.profile),
