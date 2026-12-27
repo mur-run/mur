@@ -49,6 +49,15 @@ fn readable_text_on_finished_lines_is_plain() {
         &["curl http://x", "Enter"],
         &["cat summary.txt", "Enter"],
         &["ls # a comment", "Enter"],
+        &["ls *.log | grep -v '('", "Enter"],
+        &["sleep 5 &", "Enter"],
+        &["x=$(date); echo ${x}", "Enter"],
+        &["echo $(date) $x", "Enter"],
+        &["awk '{print $1}' f", "Enter"],
+        &["for f in *.log; do wc -l $f; done", "Enter"],
+        &["if [ -f a ]; then cat a; fi", "Enter"],
+        &["[[ -f a ]] && echo waiting for it", "Enter"],
+        &["env A=1 make", "Enter"],
     ] {
         assert_eq!(reasons(a), [], "{a:?}");
     }
@@ -119,6 +128,19 @@ fn an_unfinished_line_ends_the_approval() {
         &["echo \"`a\"", "Enter"],
         &["cat > s.sh <<EOF", "Enter"],
         &["cat <<-'E'", "Enter"],
+        &["ls |", "Enter"],
+        &["ls &&", "Enter"],
+        &["ls ||", "Enter"],
+        &["echo (", "Enter"],
+        &["echo $((1", "Enter"],
+        &["echo ${a", "Enter"],
+        &["x() {", "Enter"],
+        &["if true", "Enter"],
+        &["ls; while true; do", "Enter"],
+        &["while true; do echo done", "Enter"],
+        &["for i in 1 2", "Enter"],
+        &["case x in", "Enter"],
+        &["[[ a", "Enter"],
         // A comment for bash, not for an interactive zsh: both must agree.
         &["ls # it's", "Enter"],
         &["ls # it's", "Enter", "echo 'a", "Enter"],
@@ -174,6 +196,17 @@ fn what_can_change_user_or_host_ends_the_approval() {
         "toolbox enter",
         "virsh console vm",
         "tmux attach",
+        "su-exec root sh",
+        // Spelled so that only the shell knows the command.
+        "s${x}udo -i",
+        "$'\\163udo' -i",
+        "/usr/bin/sud? -i",
+        "/usr/bin/s[u]do -i",
+        "/usr/bin/sud* -i",
+        "ls; s${x}udo -i",
+        "env -i s${x}udo -i",
+        "A=1 s${x}udo -i",
+        "if s${x}udo -i; then ls; fi",
     ] {
         let r = reasons(&[t, "Enter"]);
         assert!(matches!(r[..], [Reason::Moves(_)]), "{t}: {r:?}");
