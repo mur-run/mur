@@ -10,6 +10,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
+use mur_browser::merge::LeftOut;
 use mur_browser::{abandon, paths, pending, refresh, split, state::StateKeyStore};
 use std::time::Instant;
 
@@ -38,7 +39,8 @@ where
     F: FnOnce(Option<PathBuf>) -> Fut,
     Fut: Future<Output = Result<()>>,
 {
-    let targets = targets(mur_home, profiles);
+    let left_out = injected.as_deref().map_or(&[][..], InjectedState::left_out);
+    let targets = targets(mur_home, profiles, left_out);
     let scratch = match targets.sites.is_empty() {
         false => Some(refresh::scratch_dir(mur_home)?),
         true => None,
@@ -61,17 +63,25 @@ pub(super) struct Targets {
     /// be split even if fewer targets remain: writing it whole into one
     /// profile would save the others' logins there (#2263).
     pub(super) merged: bool,
+    /// Profiles bound but not loaded (#3208), with their declared domains and
+    /// the hosts of their saved login. Split into, so their logins land in no
+    /// other profile, and never written.
+    pub(super) left_out: Vec<(String, Vec<String>)>,
 }
 
 /// A profile whose metadata names no usable domain cannot be split into and
 /// is left out (logged); the bind-time check normally refuses such a profile.
-pub(super) fn targets(mur_home: &Path, profiles: &[String]) -> Targets {
+pub(super) fn targets(mur_home: &Path, profiles: &[String], left_out: &[LeftOut]) -> Targets {
+    let declared = |site: &str| {
+        read_profile_meta(&paths::profile_meta(mur_home, site))
+            .ok()
+            .and_then(|m| profile_domains(&m))
+    };
     let sites = profiles
         .iter()
+        .filter(|site| left_out.iter().all(|l| l.site != **site))
         .filter_map(|site| {
-            let domains = read_profile_meta(&paths::profile_meta(mur_home, site))
-                .ok()
-                .and_then(|m| profile_domains(&m));
+            let domains = declared(site);
             if domains.is_none() {
                 tracing::warn!(
                     site,
@@ -84,6 +94,14 @@ pub(super) fn targets(mur_home: &Path, profiles: &[String]) -> Targets {
     Targets {
         sites,
         merged: profiles.len() > 1,
+        left_out: left_out
+            .iter()
+            .map(|l| {
+                let mut domains = declared(&l.site).unwrap_or_default();
+                domains.extend(l.hosts.iter().cloned());
+                (l.site.clone(), domains)
+            })
+            .collect(),
     }
 }
 
@@ -111,13 +129,22 @@ pub(super) fn write_back(
             )
         }
         many => {
-            let t: Vec<split::Target<'_>> = many
-                .iter()
-                .map(|(site, domains)| split::Target { site, domains })
-                .collect();
-            for (site, result) in
-                refresh::refresh_profiles(mur_home, &t, loaded, export, now, store, deadline)
-            {
+            fn split_targets(sites: &[(String, Vec<String>)]) -> Vec<split::Target<'_>> {
+                sites
+                    .iter()
+                    .map(|(site, domains)| split::Target { site, domains })
+                    .collect()
+            }
+            for (site, result) in refresh::refresh_profiles(
+                mur_home,
+                &split_targets(many),
+                &split_targets(&targets.left_out),
+                loaded,
+                export,
+                now,
+                store,
+                deadline,
+            ) {
                 refresh::report(&site, result);
             }
         }
@@ -147,3 +174,7 @@ mod tests;
 #[cfg(all(test, unix))]
 #[path = "session_cycle_tests.rs"]
 mod session_cycle_tests;
+
+#[cfg(all(test, unix))]
+#[path = "conflict_session_tests.rs"]
+mod conflict_session_tests;

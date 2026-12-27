@@ -239,9 +239,15 @@ fn write_back(
 /// `loaded` holds what the session loaded per profile (see
 /// [`refresh_profile`]); every lock wait ends at `deadline`, so a busy
 /// first profile cannot eat the time of the next.
+///
+/// `left_out` are bound profiles the session did not load ([`crate::merge`]).
+/// They take part in the split only, so that a login made by hand on one of
+/// their hosts is not saved inside a target; they are never written.
+#[allow(clippy::too_many_arguments)]
 pub fn refresh_profiles(
     mur_home: &Path,
     targets: &[split::Target<'_>],
+    left_out: &[split::Target<'_>],
     loaded: Vec<pending::Loaded>,
     export: &Path,
     now: DateTime<Utc>,
@@ -250,8 +256,16 @@ pub fn refresh_profiles(
 ) -> Vec<(String, Result<Outcome>)> {
     let mut loaded: BTreeMap<String, pending::Loaded> =
         loaded.into_iter().map(|l| (l.site.clone(), l)).collect();
-    let result =
-        refresh_profiles_inner(mur_home, targets, &mut loaded, export, now, store, deadline);
+    let result = refresh_profiles_inner(
+        mur_home,
+        targets,
+        left_out,
+        &mut loaded,
+        export,
+        now,
+        store,
+        deadline,
+    );
     let _ = std::fs::remove_file(export);
     match result {
         Ok(each) => each,
@@ -273,6 +287,7 @@ pub fn refresh_profiles(
 fn refresh_profiles_inner(
     mur_home: &Path,
     targets: &[split::Target<'_>],
+    left_out: &[split::Target<'_>],
     loaded: &mut BTreeMap<String, pending::Loaded>,
     export: &Path,
     now: DateTime<Utc>,
@@ -290,7 +305,8 @@ fn refresh_profiles_inner(
     }
     let state = std::fs::read(export)
         .with_context(|| format!("read exported browser state {}", export.display()))?;
-    let split = split::split_state(&state, targets)?;
+    let all: Vec<split::Target<'_>> = targets.iter().chain(left_out).copied().collect();
+    let split = split::split_state(&state, &all)?;
     drop(state);
     for o in &split.overlaps {
         tracing::warn!(
