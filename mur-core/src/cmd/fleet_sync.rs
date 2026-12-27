@@ -3,14 +3,15 @@
 
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
-use mur_common::agent::NotificationTarget;
-use mur_common::clone_url::without_secrets;
 use mur_common::identity::AgentIdentity;
 use mur_common::model::ModelRegistry;
 use mur_common::sync_types::{FleetChange, FleetEntity, FleetEntityType};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+
+mod profile_secrets;
+use profile_secrets::{profile_for_device, profile_for_upload};
 
 /// `{ logical_id: { content_hash, version } }` keyed per entity type.
 pub type FleetManifest = BTreeMap<String, FleetManifestEntry>;
@@ -24,6 +25,10 @@ pub struct FleetManifestEntry {
     /// Old manifest entries default to 0 (backward compatible).
     #[serde(default)]
     pub events_tail: u64,
+    /// The server has a version of this profile that a pull could not apply.
+    /// Until one can, pushing the local copy would overwrite it unseen.
+    #[serde(default)]
+    pub held: bool,
 }
 
 pub(crate) fn load_manifest(path: &Path) -> FleetManifest {
@@ -49,116 +54,6 @@ fn profile_logical_id(body: &str) -> Option<String> {
     None
 }
 
-/// Each add-on of a profile document that records where it was fetched from, as
-/// `(add-on id, fetch_ref)`. Profiles are synced as YAML documents, not as
-/// `AgentProfile`, so that fields from a newer MUR survive.
-fn addon_fetch_refs(
-    profile: &mut serde_yaml_ng::Value,
-) -> impl Iterator<Item = (String, &mut String)> {
-    profile
-        .get_mut("addons")
-        .and_then(|a| a.as_sequence_mut())
-        .into_iter()
-        .flatten()
-        .filter_map(|addon| {
-            let id = addon.get("id")?.as_str()?.to_string();
-            match addon.get_mut("fetch_ref")? {
-                serde_yaml_ng::Value::String(fetch_ref) => Some((id, fetch_ref)),
-                _ => None,
-            }
-        })
-}
-
-/// The lists under a profile's `notifications`.
-const NOTIFICATION_EVENTS: [&str; 3] = ["on_task_complete", "on_error", "on_shutdown"];
-
-/// Remove the notification targets that must stay on this device from a profile
-/// document and return them per event. Those are the ones holding a plaintext
-/// secret, and any this build does not know and so cannot check.
-fn take_device_targets(
-    profile: &mut serde_yaml_ng::Value,
-) -> Vec<(&'static str, Vec<serde_yaml_ng::Value>)> {
-    let may_travel = |target: &serde_yaml_ng::Value| {
-        serde_yaml_ng::from_value::<NotificationTarget>(target.clone())
-            .is_ok_and(|t| !t.has_plaintext_secret())
-    };
-    let mut taken = Vec::new();
-    for event in NOTIFICATION_EVENTS {
-        let Some(targets) = profile
-            .get_mut("notifications")
-            .and_then(|n| n.get_mut(event))
-            .and_then(|t| t.as_sequence_mut())
-        else {
-            continue;
-        };
-        let (shareable, device): (Vec<_>, Vec<_>) =
-            std::mem::take(targets).into_iter().partition(may_travel);
-        *targets = shareable;
-        if !device.is_empty() {
-            taken.push((event, device));
-        }
-    }
-    taken
-}
-
-/// `body` as it may be uploaded: no credentials in any add-on `fetch_ref`, and
-/// no notification target that holds a plaintext secret.
-fn profile_for_upload(body: String) -> Result<String> {
-    let mut profile: serde_yaml_ng::Value = serde_yaml_ng::from_str(&body)?;
-    let mut changed = !take_device_targets(&mut profile).is_empty();
-    for (_, fetch_ref) in addon_fetch_refs(&mut profile) {
-        if let Some(shareable) = without_secrets(fetch_ref) {
-            *fetch_ref = shareable;
-            changed = true;
-        }
-    }
-    if !changed {
-        return Ok(body);
-    }
-    Ok(serde_yaml_ng::to_string(&profile)?)
-}
-
-/// Keep this device's own secrets in a pulled profile that replaces `local`:
-/// the `fetch_ref` of each add-on whose source is still the same, and the
-/// notification targets that are never uploaded. An upload carries neither, and
-/// one an older build did upload may since have been revoked.
-fn restore_local_secrets(pulled: &str, local: &str) -> Result<String> {
-    let source = |fetch_ref: &str| without_secrets(fetch_ref).unwrap_or(fetch_ref.to_string());
-    let mut local: serde_yaml_ng::Value = serde_yaml_ng::from_str(local)?;
-    let original: serde_yaml_ng::Value = serde_yaml_ng::from_str(pulled)?;
-    let mut profile = original.clone();
-
-    let fetch_refs: BTreeMap<(String, String), String> = addon_fetch_refs(&mut local)
-        .map(|(id, fetch_ref)| ((id, source(fetch_ref)), fetch_ref.clone()))
-        .collect();
-    for (id, fetch_ref) in addon_fetch_refs(&mut profile) {
-        if let Some(own) = fetch_refs.get(&(id, source(fetch_ref))) {
-            *fetch_ref = own.clone();
-        }
-    }
-
-    // Indexing into anything else below would panic.
-    if let Some(n) = profile.get("notifications")
-        && !n.is_mapping()
-        && !n.is_null()
-    {
-        bail!("pulled profile has malformed notifications");
-    }
-    take_device_targets(&mut profile);
-    for (event, own) in take_device_targets(&mut local) {
-        let targets = &mut profile["notifications"][event];
-        match targets.as_sequence_mut() {
-            Some(targets) => targets.extend(own),
-            None => *targets = serde_yaml_ng::Value::Sequence(own),
-        }
-    }
-
-    if profile == original {
-        return Ok(pulled.to_string());
-    }
-    Ok(serde_yaml_ng::to_string(&profile)?)
-}
-
 /// Build fleet changes for agent profiles by diffing `~/.mur/agents/*/profile.yaml`
 /// against the manifest. Never reads `identity.key`. The hash is of the
 /// uploaded body, so a token an older build uploaded is replaced on next push.
@@ -181,8 +76,8 @@ pub fn build_fleet_profile_changes(
         let Some(id) = profile_logical_id(&body) else {
             continue;
         };
-        let body = match profile_for_upload(body) {
-            Ok(body) => body,
+        let (body, left_out) = match profile_for_upload(body) {
+            Ok(checked) => checked,
             Err(e) => {
                 eprintln!(
                     "  ⚠ {}: not synced, it cannot be checked for credentials: {e}",
@@ -192,7 +87,18 @@ pub fn build_fleet_profile_changes(
             }
         };
         let ch = hash(&body);
-        if manifest.get(&id).map(|m| m.content_hash.as_str()) != Some(ch.as_str()) {
+        // A held one counts as changed, so that --force-local can settle it.
+        if manifest
+            .get(&id)
+            .is_none_or(|m| m.held || m.content_hash != ch)
+        {
+            if !left_out.is_empty() {
+                eprintln!(
+                    "  ⚠ {}: kept on this device, not uploaded: {}",
+                    profile.display(),
+                    left_out.join(", ")
+                );
+            }
             changes.push(FleetChange {
                 action: "upsert".into(),
                 logical_id: id,
@@ -330,6 +236,8 @@ pub struct ApplyReport {
     pub keys_generated: usize,
     /// logical_ids whose model-binding secret-ref does not resolve locally.
     pub unresolved_secrets: Vec<String>,
+    /// Profiles left as they were on this device, as `(logical_id, reason)`.
+    pub skipped: Vec<(String, String)>,
 }
 
 /// Write pulled entities to disk. For agent profiles, ensure a per-device
@@ -351,14 +259,21 @@ pub fn apply_fleet_pull(
                 };
                 let slug = profile_slug(body);
                 let dir = mur_dir.join("agents").join(&slug);
-                std::fs::create_dir_all(&dir)?;
                 let path = dir.join("profile.yaml");
-                // A side that does not parse has nothing to carry over; the
-                // pulled body is then written as it came.
-                let body = std::fs::read_to_string(&path)
-                    .ok()
-                    .and_then(|local| restore_local_secrets(body, &local).ok())
-                    .unwrap_or_else(|| body.clone());
+                // Never fall back to the pulled body: it would replace the only
+                // copy of this device's secrets.
+                let body = match read_if_exists(&path)
+                    .and_then(|local| profile_for_device(body, local.as_deref()))
+                {
+                    Ok(body) => body,
+                    Err(err) => {
+                        report
+                            .skipped
+                            .push((e.logical_id.clone(), format!("{err:#}")));
+                        continue;
+                    }
+                };
+                std::fs::create_dir_all(&dir)?;
                 write_atomic(&path, body.as_bytes())?;
                 report.written += 1;
                 // The private half moved to `keys/<name>/` (#850 option (c));
@@ -390,6 +305,15 @@ fn profile_slug(body: &str) -> String {
         }
     }
     "unknown".into()
+}
+
+/// The file's content, or `None` only when there is no such file.
+fn read_if_exists(path: &Path) -> Result<Option<String>> {
+    match std::fs::read_to_string(path) {
+        Ok(body) => Ok(Some(body)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
+    }
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -589,20 +513,71 @@ fn update_skill_events_tail(manifest: &mut FleetManifest, mur_dir: &Path, skill_
     }
 }
 
+/// The version to pull from. A held entity is older than the stored version, so
+/// only a full pull returns it again.
+fn pull_since(manifest: &FleetManifest, stored: i64) -> i64 {
+    if manifest.values().any(|m| m.held) {
+        0
+    } else {
+        stored
+    }
+}
+
+/// Drop what a full pull returned only because something else is held.
+/// Applying it again would undo local edits that are not pushed yet.
+fn retain_unapplied(ents: &mut Vec<FleetEntity>, manifest: &FleetManifest, stored: i64) {
+    ents.retain(|e| e.version > stored || manifest.get(&e.logical_id).is_some_and(|m| m.held));
+}
+
+/// Hold the entities a pull skipped and release the ones it applied.
+/// Returns whether the manifest changed.
+fn update_held(
+    manifest: &mut FleetManifest,
+    ents: &[FleetEntity],
+    skipped: &[(String, String)],
+) -> bool {
+    let mut changed = false;
+    for e in ents {
+        let held = skipped.iter().any(|(id, _)| *id == e.logical_id);
+        if held != manifest.get(&e.logical_id).is_some_and(|m| m.held) {
+            manifest.entry(e.logical_id.clone()).or_default().held = held;
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn drop_held(changes: &mut Vec<FleetChange>, manifest: &FleetManifest) {
+    changes.retain(|c| {
+        let held = manifest.get(&c.logical_id).is_some_and(|m| m.held);
+        if held {
+            eprintln!(
+                "  ⚠ {}: not pushed, the server has a version this device could not apply \
+                 (--force-local overwrites it)",
+                c.logical_id
+            );
+        }
+        !held
+    });
+}
+
 pub async fn fleet_pull(
     base: &str,
     token: &str,
     mur_dir: &Path,
     etype: FleetEntityType,
 ) -> Result<ApplyReport> {
-    let since = read_version(mur_dir, etype);
+    let mp = manifest_path(mur_dir, etype);
+    let mut manifest = load_manifest(&mp);
+    let stored = read_version(mur_dir, etype);
+    let since = pull_since(&manifest, stored);
     let url = format!(
         "{}/api/v1/core/fleet/{}?since={}",
         base,
         etype.path_segment(),
         since
     );
-    let resp: mur_common::sync_types::FleetPullResponse = reqwest::Client::new()
+    let mut resp: mur_common::sync_types::FleetPullResponse = reqwest::Client::new()
         .get(url)
         .bearer_auth(token)
         .send()
@@ -610,7 +585,19 @@ pub async fn fleet_pull(
         .error_for_status()?
         .json()
         .await?;
+    if since != stored {
+        retain_unapplied(&mut resp.entities, &manifest, stored);
+    }
     let report = apply_fleet_pull(mur_dir, etype, &resp.entities)?;
+    for (id, reason) in &report.skipped {
+        eprintln!(
+            "  ⚠ {id}: pulled version not applied, this device's files are unchanged: {reason}"
+        );
+    }
+    // Before the version: once that advances, only the hold brings these back.
+    if update_held(&mut manifest, &resp.entities, &report.skipped) {
+        write_atomic(&mp, serde_json::to_string_pretty(&manifest)?.as_bytes())?;
+    }
     std::fs::write(version_path(mur_dir, etype), resp.version.to_string())?;
     Ok(report)
 }
@@ -626,7 +613,7 @@ pub async fn fleet_push(
 
     let mp = manifest_path(mur_dir, etype);
     let manifest = load_manifest(&mp);
-    let changes = match etype {
+    let mut changes = match etype {
         FleetEntityType::AgentProfile => build_fleet_profile_changes(mur_dir, &manifest)?,
         FleetEntityType::ModelBinding => {
             let reg_path = mur_dir.join("models.yaml");
@@ -635,6 +622,9 @@ pub async fn fleet_push(
         }
         FleetEntityType::Skill => build_fleet_skill_changes(mur_dir, &manifest)?,
     };
+    if !force_local {
+        drop_held(&mut changes, &manifest);
+    }
     let client = reqwest::Client::new();
     let url = format!("{}/api/v1/core/fleet/{}", base, etype.path_segment());
     let mut base_version = read_version(mur_dir, etype);
@@ -670,6 +660,7 @@ pub async fn fleet_push(
         }
         if resp.conflict.unwrap_or(false) && attempt == 0 && !force_local {
             fleet_pull(base, token, mur_dir, etype).await?;
+            drop_held(&mut changes, &load_manifest(&mp));
             base_version = read_version(mur_dir, etype);
             continue;
         }

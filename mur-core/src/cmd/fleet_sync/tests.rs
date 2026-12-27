@@ -113,6 +113,7 @@ fn build_fleet_skill_changes_skips_unchanged() {
             content_hash: ch,
             version: 1,
             events_tail: 0,
+            ..Default::default()
         },
     );
     let changes = build_fleet_skill_changes(dir.path(), &manifest).unwrap();
@@ -431,6 +432,7 @@ fn build_fleet_skill_changes_sends_delta_events_when_yaml_unchanged() {
             content_hash: content_hash.clone(),
             version: 1,
             events_tail: 3, // 3 events already pushed
+            ..Default::default()
         },
     );
 
@@ -490,6 +492,7 @@ fn build_fleet_skill_changes_sends_full_events_when_yaml_changed() {
             content_hash: "old-hash-different-from-new".into(),
             version: 1,
             events_tail: 1, // 1 event already pushed
+            ..Default::default()
         },
     );
     // Sanity: new_hash != old stored hash
@@ -553,209 +556,4 @@ fn model_pull_applies_the_same_binding_to_a_readable_registry() {
 
     let reg = mur_common::model::ModelRegistry::load_from(&reg_path).unwrap();
     assert_eq!(reg.models["gpt5"].model, "gpt-5");
-}
-
-const SECRET_REF: &str = "https://bob:s3cret@git.example.com/o/tools.git?token=t0ken";
-const SHAREABLE_REF: &str = "https://git.example.com/o/tools.git";
-
-/// A profile body with one add-on, plus a field this build does not know.
-fn profile_with_fetch_ref(fetch_ref: &str) -> String {
-    format!(
-        "id: agent-scout\nname: scout\nfrom_a_newer_mur: kept\naddons:\n- id: tools\n  source: claude-local:tools@1.0.0\n  enabled: true\n  fetch_ref: {fetch_ref}\n"
-    )
-}
-
-fn seed_scout(mur: &Path, body: &str) -> PathBuf {
-    let dir = mur.join("agents/scout");
-    fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("profile.yaml");
-    fs::write(&path, body).unwrap();
-    path
-}
-
-fn pulled_scout(body: String) -> FleetEntity {
-    FleetEntity {
-        logical_id: "agent-scout".into(),
-        content_hash: "h".into(),
-        version: 2,
-        deleted: false,
-        payload: Some(body),
-    }
-}
-
-fn fetch_ref_of(body: &str) -> String {
-    let v: serde_yaml_ng::Value = serde_yaml_ng::from_str(body).unwrap();
-    v["addons"][0]["fetch_ref"].as_str().unwrap().to_string()
-}
-
-#[test]
-fn profile_push_drops_credentials_from_addon_fetch_ref() {
-    let mur = tempdir().unwrap();
-    let on_disk = profile_with_fetch_ref(SECRET_REF);
-    let path = seed_scout(mur.path(), &on_disk);
-
-    let changes = build_fleet_profile_changes(mur.path(), &BTreeMap::new()).unwrap();
-
-    let payload = changes[0].payload.as_ref().unwrap();
-    assert_eq!(fetch_ref_of(payload), SHAREABLE_REF);
-    assert!(payload.contains("from_a_newer_mur: kept"));
-    assert_eq!(fs::read_to_string(path).unwrap(), on_disk);
-}
-
-/// The hash recorded by a build that uploaded the token must not make this one
-/// skip the profile, or the server would keep the token.
-#[test]
-fn profile_push_replaces_an_already_uploaded_token_once() {
-    let mur = tempdir().unwrap();
-    let on_disk = profile_with_fetch_ref(SECRET_REF);
-    seed_scout(mur.path(), &on_disk);
-    let entry = |content_hash: String| {
-        BTreeMap::from([(
-            "agent-scout".to_string(),
-            FleetManifestEntry {
-                content_hash,
-                version: 1,
-                events_tail: 0,
-            },
-        )])
-    };
-
-    let changes = build_fleet_profile_changes(mur.path(), &entry(hash(&on_disk))).unwrap();
-    assert_eq!(changes.len(), 1);
-
-    let again =
-        build_fleet_profile_changes(mur.path(), &entry(changes[0].content_hash.clone())).unwrap();
-    assert!(again.is_empty());
-}
-
-#[test]
-fn profile_push_skips_a_profile_it_cannot_check() {
-    let mur = tempdir().unwrap();
-    seed_scout(
-        mur.path(),
-        &format!("id: agent-scout\nname: scout\naddons: [\n  fetch_ref: {SECRET_REF}\n"),
-    );
-
-    let changes = build_fleet_profile_changes(mur.path(), &BTreeMap::new()).unwrap();
-
-    assert!(changes.is_empty());
-}
-
-#[test]
-fn profile_pull_keeps_the_local_credentials_for_the_same_source() {
-    let mur = tempdir().unwrap();
-    let path = seed_scout(mur.path(), &profile_with_fetch_ref(SECRET_REF));
-    let remote = profile_with_fetch_ref(SHAREABLE_REF).replace("enabled: true", "enabled: false");
-
-    apply_fleet_pull(
-        mur.path(),
-        FleetEntityType::AgentProfile,
-        &[pulled_scout(remote)],
-    )
-    .unwrap();
-
-    let written = fs::read_to_string(path).unwrap();
-    assert_eq!(fetch_ref_of(&written), SECRET_REF);
-    assert!(written.contains("enabled: false"), "remote edit applied");
-    assert!(written.contains("from_a_newer_mur: kept"));
-}
-
-#[test]
-fn profile_pull_does_not_carry_credentials_to_another_source() {
-    let mur = tempdir().unwrap();
-    let path = seed_scout(mur.path(), &profile_with_fetch_ref(SECRET_REF));
-    let moved = "https://elsewhere.example.com/o/tools.git";
-
-    apply_fleet_pull(
-        mur.path(),
-        FleetEntityType::AgentProfile,
-        &[pulled_scout(profile_with_fetch_ref(moved))],
-    )
-    .unwrap();
-
-    assert_eq!(fetch_ref_of(&fs::read_to_string(path).unwrap()), moved);
-}
-
-/// An older build on another device may have uploaded a token that has since
-/// been revoked. It must not replace what this device uses for that source.
-#[test]
-fn profile_pull_prefers_the_local_fetch_ref_over_an_uploaded_token() {
-    let rotated = "https://bob:rotated@git.example.com/o/tools.git";
-    for local in [rotated, SHAREABLE_REF] {
-        let mur = tempdir().unwrap();
-        let path = seed_scout(mur.path(), &profile_with_fetch_ref(local));
-
-        apply_fleet_pull(
-            mur.path(),
-            FleetEntityType::AgentProfile,
-            &[pulled_scout(profile_with_fetch_ref(SECRET_REF))],
-        )
-        .unwrap();
-
-        assert_eq!(fetch_ref_of(&fs::read_to_string(path).unwrap()), local);
-    }
-}
-
-/// A profile body whose `on_error` holds `targets` (YAML flow items).
-fn profile_with_on_error(targets: &str) -> String {
-    format!(
-        "schema: 2\nid: AID\nname: rev\nfrom_newer_mur: keep-me\n\
-         notifications:\n  on_task_complete: []\n  on_error: [{targets}]\n"
-    )
-}
-
-const WEBHOOK: &str = "{target: webhook, url: 'https://hooks.example.com/s3cret', auth: t0ken}";
-const WEBPUSH: &str = "{target: webpush, url: 'https://push.example.com/s3cret'}";
-/// Names an env var, so it is a reference and may travel.
-const SLACK: &str = "{target: slack, webhook_url_env: SLACK_URL}";
-
-fn on_error_kinds(body: &str) -> Vec<String> {
-    let doc: serde_yaml_ng::Value = serde_yaml_ng::from_str(body).unwrap();
-    doc["notifications"]["on_error"]
-        .as_sequence()
-        .unwrap()
-        .iter()
-        .map(|t| t["target"].as_str().unwrap().to_string())
-        .collect()
-}
-
-#[test]
-fn profile_upload_leaves_out_notification_targets_with_plaintext_secrets() {
-    let body = profile_with_on_error(&format!("{WEBHOOK}, {SLACK}, {WEBPUSH}"));
-    let uploaded = profile_for_upload(body).unwrap();
-    assert!(!uploaded.contains("s3cret") && !uploaded.contains("t0ken"));
-    assert_eq!(on_error_kinds(&uploaded), ["slack"]);
-    assert!(uploaded.contains("from_newer_mur: keep-me"));
-}
-
-#[test]
-fn profile_pull_keeps_this_devices_secret_notification_targets() {
-    let local = profile_with_on_error(WEBHOOK);
-    let pulled = profile_with_on_error(SLACK);
-    let written = restore_local_secrets(&pulled, &local).unwrap();
-    assert_eq!(on_error_kinds(&written), ["slack", "webhook"]);
-    assert!(written.contains("https://hooks.example.com/s3cret"));
-}
-
-/// An older build may have uploaded a webhook this device has since replaced.
-#[test]
-fn profile_pull_prefers_the_local_webhook_over_an_uploaded_one() {
-    let local = profile_with_on_error(&WEBHOOK.replace("s3cret", "r0tated"));
-    let pulled = profile_with_on_error(WEBHOOK);
-    let written = restore_local_secrets(&pulled, &local).unwrap();
-    assert_eq!(on_error_kinds(&written), ["webhook"]);
-    assert!(written.contains("r0tated") && !written.contains("s3cret"));
-}
-
-#[test]
-fn profile_pull_restores_targets_into_a_profile_without_notifications() {
-    let local = profile_with_on_error(WEBHOOK);
-    let written = restore_local_secrets("id: AID\nname: rev\n", &local).unwrap();
-    assert_eq!(on_error_kinds(&written), ["webhook"]);
-}
-
-#[test]
-fn profile_pull_with_malformed_notifications_is_an_error_not_a_panic() {
-    let local = profile_with_on_error(WEBHOOK);
-    assert!(restore_local_secrets("id: AID\nnotifications: oops\n", &local).is_err());
 }
