@@ -77,6 +77,7 @@ impl ChatBackend for MockBackend {
         let final_chunk = ChatChunk {
             delta: resp.text.clone(),
             usage: Some(resp.usage),
+            truncated: resp.truncated,
         };
         Ok(Box::pin(stream::iter(vec![Ok(final_chunk)])))
     }

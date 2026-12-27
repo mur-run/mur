@@ -1415,8 +1415,8 @@ fn mur_conversations_compact_force_unconditionally_archives() {
 // ChatRequest, the SSE parser yields ChatChunk items, and the adapter
 // surfaces them to the caller as text deltas. Closes I5.
 //
-// Note: stream_answer's contract is `Stream<Item = Result<String>>` —
-// it intentionally drops the trailing usage chunk (token accounting is
+// Note: stream_answer intentionally drops a trailing chunk that carries
+// nothing but usage (token accounting is
 // estimated downstream from the forwarded text). Usage propagation
 // through the SSE parser itself is verified at the lower layer by I3
 // (`factory_retries_anthropic_503_then_streams_via_real_sse_parser`).
@@ -1473,7 +1473,7 @@ async fn ask_generate_against_wiremocked_anthropic_sse_streams_text() {
     .unwrap();
     let mut text = String::new();
     while let Some(chunk) = stream.next().await {
-        text.push_str(&chunk.unwrap());
+        text.push_str(&chunk.unwrap().delta);
     }
     assert_eq!(text, "hello world");
     envg.unset_var("MUR_TEST_ANTHROPIC_KEY_I5");

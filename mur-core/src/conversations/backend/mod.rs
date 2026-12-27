@@ -61,11 +61,16 @@ pub struct Usage {
 
 /// Streaming chunk. `delta` is the incremental token payload (may be empty
 /// on the final chunk). `usage` is `Some` ONLY on the final chunk.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ChatChunk {
     pub delta: String,
     pub usage: Option<Usage>,
+    /// Set on the final chunk when the answer stopped at the token limit.
+    pub truncated: bool,
 }
+
+/// Why a stream failed when it ended early and the server gave no reason.
+pub(crate) const CUT_OFF: &str = "the connection closed before the answer was complete";
 
 /// Type alias for the boxed stream of chunks returned by `generate_stream`.
 pub type ChatStream = Pin<Box<dyn Stream<Item = Result<ChatChunk>> + Send>>;

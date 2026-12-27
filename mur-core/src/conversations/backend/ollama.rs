@@ -92,6 +92,7 @@ impl ChatBackend for OllamaBackend {
         let chunks = inner_stream.map(move |item| {
             item.map(|chunk| ChatChunk {
                 delta: chunk.delta,
+                truncated: chunk.done_reason.as_deref() == Some(DONE_LENGTH),
                 usage: chunk.usage.map(|u| Usage {
                     input_tokens: u.prompt_eval_count,
                     output_tokens: u.eval_count,
