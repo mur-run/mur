@@ -185,6 +185,29 @@ pub fn reviewer_releases(
     rows
 }
 
+/// The newest release of each reviewer model in `turn`, as
+/// `(model_id, hitl_id)`. An undo of the turn is evidence against each.
+pub(super) fn released_in_turn(
+    mur_home: &Path,
+    agent: &str,
+    turn: &str,
+) -> Result<Vec<(String, String)>> {
+    let Some(log) = read_log(mur_home, agent)? else {
+        return Ok(Vec::new());
+    };
+    let mut found = std::collections::BTreeMap::new();
+    for r in responses(&log.channel_id, &log.events, &log.pubkey)
+        .filter(|r| r.allow && r.surface == REVIEWER_SURFACE)
+    {
+        if let Some(v) = r.reviewer_verdict
+            && v.turn.as_deref() == Some(turn)
+        {
+            found.insert(v.model_id, r.hitl_id);
+        }
+    }
+    Ok(found.into_iter().collect())
+}
+
 /// Say which undo applies to each row: the turn's, once its manifest exists
 /// (it was promoted), else the release's own checkpoint.
 fn name_undo(rows: &mut [ReviewerRelease], agent: &str, agent_home: &Path) {

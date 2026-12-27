@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use anyhow::Result;
-use mur_common::hitl::reviewer::breaker::HitlReviewerBreakerTripped;
+use mur_common::hitl::reviewer::breaker::{BreakerTrigger, HitlReviewerBreakerTripped};
 use mur_common::hitl::reviewer::config;
 use serde_json::json;
 
@@ -18,6 +18,53 @@ pub fn cmd_hitl_undo(agent: &str, hitl_id: &str) -> Result<()> {
     dial_answer(&home, &name, mur_common::hitl::HITL_UNDO_METHOD, p)?;
     println!("restored; the reviewer is now off for '{name}'");
     Ok(())
+}
+
+/// Undoing a whole turn undoes the reviewer's releases in it, so it trips the
+/// breaker like `hitl undo` does (spec §8). Returns what to tell the user;
+/// nothing when the reviewer released nothing in that turn. Never an error: a
+/// trip that cannot be recorded must not stop the files being restored.
+pub(super) fn trip_for_undone_turn(home: &Path, agent: &str, turn: &str) -> Vec<String> {
+    trip_with(home, agent, turn, |p| {
+        dial_answer(home, agent, mur_common::hitl::HITL_REVIEWER_TRIP_METHOD, p).map(|_| ())
+    })
+}
+
+fn trip_with(
+    home: &Path,
+    agent: &str,
+    turn: &str,
+    record: impl Fn(serde_json::Value) -> Result<()>,
+) -> Vec<String> {
+    let releases = match super::hitl_releases::released_in_turn(home, agent, turn) {
+        Ok(r) => r,
+        Err(e) => {
+            return vec![format!(
+                "warning: cannot tell whether the reviewer released anything in this turn, so it \
+                 was not switched off: {e:#}"
+            )];
+        }
+    };
+    releases
+        .into_iter()
+        .map(|(model, hitl_id)| {
+            let p = json!({
+                "model_id": model,
+                "trigger": BreakerTrigger::UserUndo,
+                "hitl_id": hitl_id,
+            });
+            match record(p) {
+                Ok(()) => format!("the reviewer ({model}) is now off for '{agent}'"),
+                // `hitl undo` records the trip even after its turn has ended.
+                Err(e) => format!(
+                    "warning: the reviewer ({model}) is STILL ON for '{agent}': {e:#}\n\
+                     to switch it off, start the agent and run \
+                     `mur agent hitl {agent} undo {hitl_id}`; it will say the turn has ended, \
+                     and `mur agent hitl {agent} reviewer-status` then shows the breaker tripped"
+                ),
+            }
+        })
+        .collect()
 }
 
 pub fn cmd_reviewer_status(agent: &str) -> Result<()> {
@@ -75,9 +122,13 @@ fn status(home: &Path, agent: &str) -> Result<String> {
     Ok(out)
 }
 
-fn word_of(t: mur_common::hitl::reviewer::breaker::BreakerTrigger) -> String {
+fn word_of(t: BreakerTrigger) -> String {
     serde_json::to_value(t)
         .ok()
         .and_then(|v| v.as_str().map(String::from))
         .unwrap_or_default()
 }
+
+#[cfg(test)]
+#[path = "hitl_reviewer_tests.rs"]
+mod tests;
