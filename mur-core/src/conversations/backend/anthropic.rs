@@ -10,6 +10,7 @@ use async_trait::async_trait;
 use serde::Deserialize;
 
 use super::{BackendError, ChatBackend, ChatChunk, ChatRequest, ChatResponse, ChatStream, Usage};
+use crate::conversations::utf8_chunks::utf8_chunks;
 use crate::model_discovery::ANTHROPIC_VERSION;
 
 const DEFAULT_MAX_TOKENS: u32 = 4096;
@@ -239,9 +240,9 @@ impl ChatBackend for AnthropicBackend {
 
         let model = req.model.to_string();
         // Fused: the loop polls again after the end to read the last block.
-        let byte_stream = resp.bytes_stream().fuse();
+        let text_stream = utf8_chunks(resp.bytes_stream()).fuse();
         let chunk_stream = futures::stream::unfold(
-            (byte_stream, String::new(), None::<Usage>, false, model),
+            (text_stream, String::new(), None::<Usage>, false, model),
             move |(mut inner, mut buf, mut final_usage, done, model)| async move {
                 if done {
                     return None;
@@ -286,8 +287,15 @@ impl ChatBackend for AnthropicBackend {
                         }
                     }
                     match inner.next().await {
-                        Some(Ok(bytes)) => match std::str::from_utf8(&bytes) {
-                            Ok(s) => buf.push_str(&s.replace("\r\n", "\n")),
+                        Some(Ok(text)) => match text {
+                            Ok(s) => {
+                                buf.push_str(&s);
+                                // On the whole buffer: the `\r` may have come in the
+                                // chunk before.
+                                if buf.contains("\r\n") {
+                                    buf = buf.replace("\r\n", "\n");
+                                }
+                            }
                             Err(e) => {
                                 return Some((
                                     Err(BackendError::BadResponse {

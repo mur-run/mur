@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 use std::pin::Pin;
 use std::time::Duration;
 
+use super::utf8_chunks::utf8_chunks;
+
 /// Embedding-side mock mode. `generate()`/`generate_stream()` still branch
 /// on `mock_from_env()` for their canned responses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -216,9 +218,9 @@ impl OllamaClient {
             let body = error_reply(resp, &self.endpoint, &[]).await;
             return Err(anyhow!("ollama {status}: {body}"));
         }
-        let byte_stream = resp.bytes_stream();
+        let text_stream = utf8_chunks(resp.bytes_stream());
         let token_stream = futures::stream::unfold(
-            (byte_stream, String::new(), false),
+            (text_stream, String::new(), false),
             |(mut inner, mut buf, done)| async move {
                 if done {
                     return None;
@@ -267,8 +269,8 @@ impl OllamaClient {
                     }
                     // Need more bytes.
                     match inner.next().await {
-                        Some(Ok(bytes)) => match std::str::from_utf8(&bytes) {
-                            Ok(s) => buf.push_str(s),
+                        Some(Ok(text)) => match text {
+                            Ok(s) => buf.push_str(&s),
                             Err(e) => {
                                 return Some((Err(e.into()), (inner, buf, true)));
                             }
@@ -471,97 +473,6 @@ mod tests {
         };
         let r = client.generate(req).await;
         assert!(r.is_err());
-    }
-
-    #[tokio::test]
-    async fn stream_parser_joins_split_lines() {
-        // Simulate bytes_stream yielding chunks that split a JSON record mid-line.
-        // Chunk A ends with {"response":"hello, chunk B starts with ","done":false...}\n
-        // The key point: a single JSON record {"response":"hello","done":false,"model":"m"}
-        // is split across two chunks. Without buffering, the parser would fail or drop tokens.
-        let chunks: Vec<Result<Vec<u8>, anyhow::Error>> = vec![
-            Ok(br#"{"response":"hel"#.to_vec()),
-            Ok(br#"lo","done":false,"model":"m"}"#.to_vec()),
-            Ok(b"\n".to_vec()),
-            Ok(br#"{"response":"world","done":true,"model":"m"}"#.to_vec()),
-            Ok(b"\n".to_vec()),
-        ];
-        let byte_stream = futures::stream::iter(chunks);
-        // Replicate the unfold logic from generate_stream.
-        let token_stream: Pin<Box<dyn Stream<Item = Result<OllamaStreamChunk>> + Send>> =
-            Box::pin(futures::stream::unfold(
-                (byte_stream, String::new(), false),
-                |(mut inner, mut buf, done)| async move {
-                    if done {
-                        return None;
-                    }
-                    loop {
-                        if let Some(nl) = buf.find('\n') {
-                            let line: String = buf.drain(..=nl).collect();
-                            let trimmed = line.trim();
-                            if trimmed.is_empty() {
-                                continue;
-                            }
-                            match serde_json::from_str::<GenerateResponse>(trimmed) {
-                                Ok(v) => {
-                                    if !v.response.is_empty() {
-                                        return Some((
-                                            Ok(OllamaStreamChunk {
-                                                delta: v.response,
-                                                usage: None,
-                                            }),
-                                            (inner, buf, false),
-                                        ));
-                                    }
-                                    continue;
-                                }
-                                Err(e) => {
-                                    return Some((Err(anyhow::anyhow!(e)), (inner, buf, true)));
-                                }
-                            }
-                        }
-                        match inner.next().await {
-                            Some(Ok(bytes)) => match std::str::from_utf8(&bytes) {
-                                Ok(s) => buf.push_str(s),
-                                Err(e) => {
-                                    return Some((Err(anyhow::anyhow!(e)), (inner, buf, true)));
-                                }
-                            },
-                            Some(Err(e)) => {
-                                return Some((Err(e), (inner, buf, true)));
-                            }
-                            None => {
-                                let trimmed = buf.trim();
-                                if trimmed.is_empty() {
-                                    return None;
-                                }
-                                let result: Result<OllamaStreamChunk> =
-                                    match serde_json::from_str::<GenerateResponse>(trimmed) {
-                                        Ok(v) if !v.response.is_empty() => Ok(OllamaStreamChunk {
-                                            delta: v.response,
-                                            usage: None,
-                                        }),
-                                        Ok(_) => return None,
-                                        Err(e) => Err(anyhow::anyhow!(e)),
-                                    };
-                                return Some((result, (inner, String::new(), true)));
-                            }
-                        }
-                    }
-                },
-            ));
-        // Collect the tokens and verify they match expected order.
-        // The test demonstrates that even though the first JSON record is split
-        // across chunks A and B, both tokens ("hello" and "world") are correctly extracted.
-        let mut tokens = Vec::new();
-        futures::pin_mut!(token_stream);
-        while let Some(result) = token_stream.next().await {
-            match result {
-                Ok(chunk) => tokens.push(chunk.delta),
-                Err(e) => panic!("unexpected error: {}", e),
-            }
-        }
-        assert_eq!(tokens, vec!["hello", "world"]);
     }
 
     #[test]
