@@ -10,6 +10,9 @@
 use super::keys::{self, Typed};
 use super::name::Marks;
 use crate::hitl::quoting;
+use shell::{finishes_its_line, hidden_command};
+
+mod shell;
 
 /// What `C-c` types: the one special key that is plain, sent on its own.
 const INTERRUPT: &[u8] = &[3];
@@ -80,26 +83,6 @@ const MOVES_WITH: &[(&[&str], &[&str])] = &[
     (&["aws"], &["start-session", "execute-command"]),
     (&["distrobox", "toolbox"], &["enter"]),
     (&["virsh"], &["console"]),
-];
-
-/// Words that run the next word as a command.
-const RUNS_NEXT: &[&str] = &[
-    "builtin", "command", "do", "else", "env", "exec", "if", "nohup", "then", "time", "until",
-    "while",
-];
-
-/// What the shell replaces: a command spelled with one is not known until it
-/// runs, as in `s${x}udo`, `$'\163udo'` and `/usr/bin/sud?`.
-const REPLACED: &[char] = &['$', '*', '?', '['];
-
-const TEST_OPEN: &str = "[[";
-const TEST_CLOSE: &str = "]]";
-/// First words of a shell block, and the word that ends it.
-const BLOCKS: &[(&[&str], &str)] = &[
-    (&["if"], "fi"),
-    (&["for", "while", "until"], "done"),
-    (&["case"], "esac"),
-    (&[TEST_OPEN], TEST_CLOSE),
 ];
 
 /// Words that go back to an earlier user or host, where there is one.
@@ -318,99 +301,6 @@ fn moves(readings: &[String]) -> Option<String> {
                 })
             })
         })
-}
-
-/// The simple commands of `text`, as words. Quotes are not read, so a quoted
-/// `;` splits too.
-fn commands(text: &str) -> impl Iterator<Item = Vec<&str>> {
-    text.split([';', '|', '&', '\n', '\r', '(', '`'])
-        .map(|c| c.split_whitespace().collect())
-}
-
-/// A command whose own name the shell works out.
-fn hidden_command(text: &str) -> Option<String> {
-    let is_assignment = |w: &str| {
-        w.split_once('=').is_some_and(|(name, _)| {
-            !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-        })
-    };
-    let comes_before = |w: &str| {
-        RUNS_NEXT.contains(&w) || matches!(w, "{" | "!") || w.starts_with('-') || is_assignment(w)
-    };
-    commands(text).find_map(|words| {
-        words
-            .into_iter()
-            .find(|w| !comes_before(w))
-            .filter(|w| !matches!(*w, "[" | TEST_OPEN) && w.contains(REPLACED))
-            .map(str::to_owned)
-    })
-}
-
-/// Does `text` open a block it does not end, or end in an operator that needs
-/// another command?
-fn expects_more(text: &str) -> bool {
-    let end = text.trim_end();
-    end.ends_with('|')
-        || end.ends_with("&&")
-        || BLOCKS.iter().any(|(starts, ends)| {
-            let opens = |c: &Vec<&str>| {
-                c.iter()
-                    .find(|w| !RUNS_NEXT.contains(w) || starts.contains(w))
-                    .is_some_and(|w| starts.contains(w))
-            };
-            // `done` ends a loop only as a command: `echo done` does not.
-            let closes = |c: &Vec<&str>| {
-                c.first().is_some_and(|w| w.trim_end_matches(')') == *ends)
-                    || (*ends == TEST_CLOSE && c.contains(ends))
-            };
-            commands(text).filter(opens).count() > commands(text).filter(closes).count()
-        })
-}
-
-/// Does `text` leave the shell with nothing pending? Whether `#` starts a
-/// comment depends on the shell, so both answers have to agree.
-fn finishes_its_line(text: &str) -> bool {
-    text.strip_suffix('\n').is_some_and(|t| {
-        !t.ends_with('\\')
-            && !leaves_open(text, true)
-            && !leaves_open(text, false)
-            && !expects_more(text)
-    })
-}
-
-/// Is a quote, backtick or bracket still open after `text`, read as POSIX sh does?
-fn leaves_open(text: &str, comments: bool) -> bool {
-    let mut open: Vec<char> = Vec::new();
-    let mut brackets = 0usize;
-    let mut word_start = true;
-    let mut chars = text.chars();
-    while let Some(c) = chars.next() {
-        let top = open.last().copied();
-        match (top, c) {
-            (Some('\''), '\'') => drop(open.pop()),
-            (Some('\''), _) => {}
-            (_, '\\') => drop(chars.next()),
-            (Some(t), c) if t == c => drop(open.pop()),
-            (Some('"'), '\'') => {}
-            (_, '\'' | '"' | '`') => open.push(c),
-            (None, '(' | '{') => brackets += 1,
-            // `case` closes a pattern with a `)` nothing opened.
-            (None, ')' | '}') => brackets = brackets.saturating_sub(1),
-            (None | Some('`'), '#') if comments && word_start => {
-                // The newline ends the comment, not the line's meaning.
-                for c in chars.by_ref() {
-                    if c == '\n' {
-                        break;
-                    }
-                }
-                word_start = true;
-                continue;
-            }
-            _ => {}
-        }
-        word_start = c.is_whitespace() || ";|&()`".contains(c);
-    }
-    !open.is_empty() || brackets > 0
 }
 
 #[cfg(test)]
