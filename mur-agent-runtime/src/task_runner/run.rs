@@ -287,6 +287,14 @@ impl TaskRunner {
             _ = &mut rx_cancel => None,
         };
 
+        // A cancel stops the jobs it finds before it signals, so the turn may
+        // have started more since. The generation is dropped by now and starts
+        // no others. Before the sweep: a job may be writing in the track. A
+        // drain ends jobs itself, on a budget this wait would overrun.
+        if result.is_none() && !self.draining.load(Ordering::SeqCst) {
+            self.kill_jobs_of(&id).await;
+        }
+
         // Whatever way the turn ended, its track must not outlive it.
         self.sweep_turn_track(&id).await;
         // Taken on every outcome so the table never grows; only a successful
