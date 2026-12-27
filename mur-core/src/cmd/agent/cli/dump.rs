@@ -5,6 +5,20 @@
 
 use super::app::{ChatMsg, Role};
 use super::step::StepCard;
+use std::io::Write as _;
+use std::path::Path;
+
+/// Write a dump that only its owner can read. The name is predictable and the
+/// temp directory may be shared, so the text goes to a new file that then takes
+/// the name: a link or a file already there is replaced, never written through.
+pub(super) fn save_private(path: &Path, text: &str) -> std::io::Result<()> {
+    let dir = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+    // `tempfile` creates it with mode 0600.
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    file.write_all(text.as_bytes())?;
+    file.persist(path)?;
+    Ok(())
+}
 
 /// The whole visible transcript as plain, unstyled text — tool cards expanded
 /// past the TUI's line caps — for the Ctrl+O scrollback dump.
@@ -137,6 +151,24 @@ mod tests {
     use super::transcript_to_text;
     use crate::cmd::agent::cli::app::{ChatMsg, Role};
     use crate::cmd::agent::cli::step::{CallOutcome, StepCard};
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dump_is_private_and_never_follows_a_link() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let (victim, path) = (dir.path().join("victim"), dir.path().join("dump.txt"));
+        std::fs::write(&victim, "keep").unwrap();
+        symlink(&victim, &path).unwrap();
+        for text in ["first", "second"] {
+            super::save_private(&path, text).unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+            let meta = std::fs::symlink_metadata(&path).unwrap();
+            assert!(meta.is_file());
+            assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        }
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
+    }
 
     #[test]
     fn renders_user_and_agent_and_reasoning() {

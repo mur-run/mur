@@ -531,7 +531,7 @@ fn scrollback_dump(app: &mut App) {
         ));
     }
     let path = std::env::temp_dir().join(format!("mur-transcript-{}.txt", app.agent));
-    let _ = std::fs::write(&path, &text);
+    let _ = dump::save_private(&path, &text);
     open_overlay(app, text, None);
 }
 
