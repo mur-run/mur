@@ -81,3 +81,18 @@ fn naming_an_agent_log_says_what_it_is() {
         assert!(msg.contains(&follow), "{msg}");
     }
 }
+
+/// #3196: murmur writes the typed line before the runtime's gate sees the
+/// turn, so a pane must never be opened on a log at all.
+#[test]
+fn a_session_is_never_opened_on_an_agent_log() {
+    for marker in [HITL_CHANNEL_FILE, START_CHANNEL_FILE] {
+        let tmp = TempDir::new().unwrap();
+        let (conversation, log) = conversation_then_log(tmp.path(), marker);
+        assert!(
+            Session::open_existing(tmp.path(), AGENT, &log.id).is_err(),
+            "{marker}"
+        );
+        assert!(Session::open_existing(tmp.path(), AGENT, &conversation).is_ok());
+    }
+}

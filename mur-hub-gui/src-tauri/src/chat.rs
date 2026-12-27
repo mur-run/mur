@@ -8,6 +8,7 @@
 use mur_channel::ChannelService;
 use mur_common::channel::{ChannelActor, ChannelEvent, EventKind};
 use mur_core::a2a_dial::{DialMode, dial_message_streaming, dial_method};
+use mur_core::mobile::check_turn_channel;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -130,6 +131,7 @@ pub async fn agent_chat_send(
     channel_id: Option<String>,
 ) -> Result<ChatReply, String> {
     let home = crate::mur_home_path();
+    check_turn_channel(&home, channel_id.as_deref()).map_err(|e| e.to_string())?;
     // Pin the turn to ONE channel up front: HITL session scope and persistence
     // must agree, and the "latest" fallback would otherwise leave HITL unscoped.
     let channel_id = resolve_turn_channel(&home, &name, channel_id);
@@ -443,6 +445,7 @@ fn persist_exchange(
     agent_usage: Option<Value>,
 ) {
     let res = (|| -> anyhow::Result<()> {
+        check_turn_channel(home, channel_id)?;
         let svc = ChannelService::open(home)?;
         let id = match channel_id {
             Some(id) => id.to_string(),
@@ -690,6 +693,27 @@ mod channel_tests {
         persist_exchange(tmp.path(), "qa", Some(&old), "q2", None, "a2", None, None);
         assert_eq!(svc.load_events(&old).unwrap().len(), 3);
         assert_eq!(svc.load_events(&new).unwrap().len(), 1);
+    }
+
+    /// #3196: the Hub writes the exchange itself, so it must refuse a log.
+    #[test]
+    fn an_agent_log_is_refused_and_never_written_to() {
+        use mur_common::agent::{HITL_CHANNEL_FILE, START_CHANNEL_FILE};
+        for marker in [HITL_CHANNEL_FILE, START_CHANNEL_FILE] {
+            let tmp = TempDir::new().unwrap();
+            let svc = ChannelService::open(tmp.path()).unwrap();
+            let log = svc
+                .create_for_agent("qa", mur_channel::service::ChannelOwner::Legacy)
+                .unwrap()
+                .id;
+            assert!(check_turn_channel(tmp.path(), Some(&log)).is_ok());
+            let dir = tmp.path().join("agents").join("qa");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(marker), &log).unwrap();
+            assert!(check_turn_channel(tmp.path(), Some(&log)).is_err());
+            persist_exchange(tmp.path(), "qa", Some(&log), "q", None, "a", None, None);
+            assert!(svc.load_events(&log).unwrap().is_empty(), "{marker}");
+        }
     }
 
     #[test]

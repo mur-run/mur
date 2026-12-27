@@ -150,6 +150,14 @@ impl MethodHandler for ChannelDelegateHandler {
             .and_then(|v| v.as_str())
             .map(|s| s.to_string())
             .ok_or_else(|| HandlerError::InvalidParams("missing channel_id".into()))?;
+        // A delegate does not pass the conversation gate, and its signed reply
+        // would land in the log (#3196). Refused before the model runs.
+        if mur_channel::agent_log::AgentLogs::read(&self.mur_home)
+            .get(&channel_id)
+            .is_some()
+        {
+            return Err(HandlerError::ChannelNotConversation(channel_id));
+        }
         let idem = p
             .get("idempotency_key")
             .and_then(|v| v.as_str())

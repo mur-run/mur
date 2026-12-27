@@ -177,14 +177,8 @@ impl ChannelService {
         actor: &ChannelActor,
         kind: EventKind,
     ) -> Result<()> {
-        if kind == EventKind::Message
-            && matches!(actor, ChannelActor::Human { .. })
-            && let Some(log) = self.agent_logs().get(channel_id)
-        {
-            anyhow::bail!(
-                "channel {channel_id} is an agent's {}, not a conversation",
-                log.label()
-            );
+        if kind == EventKind::Message && matches!(actor, ChannelActor::Human { .. }) {
+            self.agent_logs().refuse_chat(channel_id)?;
         }
         Ok(())
     }

@@ -116,9 +116,12 @@ impl Session {
         Ok(s)
     }
 
-    /// Re-open an existing channel by id (used by `--resume`).
+    /// Re-open an existing channel by id (used by `--resume`). Refuses an
+    /// agent's own log: a typed line is written before the runtime's gate
+    /// sees the turn, so this is the last check before it lands (#3196).
     pub fn open_existing(home: &Path, agent: &str, channel_id: &str) -> Result<Self> {
         let svc = ChannelService::open(home)?;
+        svc.agent_logs().refuse_chat(channel_id)?;
         Ok(Self {
             svc,
             channel_id: Some(channel_id.to_string()),
