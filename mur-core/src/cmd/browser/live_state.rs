@@ -13,9 +13,12 @@
 //!
 //! Several profiles (#2263) are decrypted one by one and joined by
 //! [`mur_browser::merge::merge_states`] into the single file Playwright
-//! accepts; a cookie collision between them refuses the launch.
+//! accepts. Profiles that hold a session for the same host are left out and
+//! reported; the others still launch (#3208).
 
 use anyhow::{Context, Result};
+use mur_browser::left_out::{LeftOutHook, notice};
+use mur_browser::merge::{Conflict, LeftOut};
 use mur_browser::{abandon, paths, pending, state::StateKeyStore};
 use std::path::Path;
 use std::time::Instant;
@@ -27,9 +30,16 @@ use std::time::Instant;
 pub struct InjectedState {
     file: tempfile::NamedTempFile,
     loaded: Vec<pending::Loaded>,
+    conflicts: Vec<Conflict>,
+    left_out: Vec<LeftOut>,
 }
 
 impl InjectedState {
+    /// Bound profiles this session did not load; it must not write to them.
+    pub fn left_out(&self) -> &[LeftOut] {
+        &self.left_out
+    }
+
     /// `--storage-state=<path>` for the launch.
     pub fn arg(&self) -> String {
         format!("--storage-state={}", self.file.path().display())
@@ -94,14 +104,49 @@ pub fn prepare(
         .context("merge the bound browser profiles into one live session")?;
     drop(parts);
     drop(states);
+    // Dropping what was loaded from them clears their write-back markers:
+    // nothing is pending on a profile this session does not use.
+    loaded.retain(|l| merged.left_out.iter().all(|o| o.site != l.site));
+    report_left_out(mur_home, &merged.conflicts, &merged.left_out);
     // 0600 by construction, unlinked on drop.
     let mut file = tempfile::Builder::new()
         .prefix("mur-browser-live-state-")
         .suffix(".json")
         .tempfile()?;
-    std::io::Write::write_all(&mut file, &merged)?;
-    drop(merged);
-    Ok(Some(InjectedState { file, loaded }))
+    std::io::Write::write_all(&mut file, &merged.state)?;
+    Ok(Some(InjectedState {
+        file,
+        loaded,
+        conflicts: merged.conflicts,
+        left_out: merged.left_out,
+    }))
+}
+
+/// Tell the user which profiles were left out: in the agent log, and in `mur
+/// browser status`, which reads the hosts recorded here for older profiles.
+fn report_left_out(mur_home: &Path, conflicts: &[Conflict], left_out: &[LeftOut]) {
+    if conflicts.is_empty() {
+        return;
+    }
+    for line in notice(conflicts).lines() {
+        tracing::warn!("{line}");
+    }
+    for one in left_out {
+        let deadline = Instant::now() + abandon::LOCK_WAIT;
+        if let Err(error) =
+            mur_browser::auth::backfill_state_hosts(mur_home, &one.site, &one.hosts, deadline)
+        {
+            tracing::warn!(site = %one.site, error = %format!("{error:#}"), "could not record a browser profile's hosts");
+        }
+    }
+}
+
+/// `hook`, also telling the agent which profiles `state` left out.
+pub fn explain_left_out<H>(state: Option<&InjectedState>, hook: H) -> LeftOutHook<H> {
+    match state {
+        Some(s) => LeftOutHook::new(hook, &s.conflicts, &s.left_out),
+        None => LeftOutHook::new(hook, &[], &[]),
+    }
 }
 
 /// Flags that already decide where the profile lives, so MUR must not add
@@ -182,6 +227,8 @@ mod tests {
             InjectedState {
                 file,
                 loaded: Vec::new(),
+                conflicts: Vec::new(),
+                left_out: Vec::new(),
             },
         )
     }

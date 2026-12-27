@@ -130,6 +130,26 @@ pub fn save_profile_by(
     Ok(meta)
 }
 
+/// Record `hosts` as `site`'s `state_hosts` when its metadata has none: a
+/// profile saved before they were recorded (#3186) is otherwise invisible to
+/// the binder and to `mur browser status` until its next save.
+pub fn backfill_state_hosts(
+    mur_home: &Path,
+    site: &str,
+    hosts: &[String],
+    deadline: std::time::Instant,
+) -> Result<()> {
+    let _held = crate::abandon::lock(mur_home, site, deadline)?
+        .ok_or_else(|| anyhow::anyhow!("browser profile {site:?} is busy"))?;
+    let path = crate::paths::profile_meta(mur_home, site);
+    let mut meta: ProfileMeta = serde_yaml::from_str(&std::fs::read_to_string(&path)?)?;
+    if !meta.state_hosts.is_empty() {
+        return Ok(());
+    }
+    meta.state_hosts = hosts.to_vec();
+    write_meta(&path, &meta)
+}
+
 /// Atomically write non-secret profile metadata with owner-only permissions.
 pub fn write_meta(path: &Path, meta: &ProfileMeta) -> Result<()> {
     let parent = path

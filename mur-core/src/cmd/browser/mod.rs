@@ -142,8 +142,7 @@ pub async fn record(
     // inside an outer seal Chromium's own sandbox cannot start, the browser
     // dies on launch and every step fails with "Target page, context or
     // browser has been closed". `--no-sandbox` arrives here when sealed or
-    // via `MUR_BROWSER_CHROMIUM_ARGS`.
-    // Live mode already got them from `live_proxy::launch_args`.
+    // via `MUR_BROWSER_CHROMIUM_ARGS`. Live mode already has them.
     if live_config.is_none() {
         args.extend(mur_browser::chromium::system_extra_args());
         // Replay's assert tools must exist while recording; live is never replayed.
@@ -206,6 +205,7 @@ pub async fn record(
                     .map(mur_browser::live_proxy::ConfigFile::output_dir),
             ),
         ));
+    let hook = live_state::explain_left_out(injected.as_ref(), hook);
     tracing::info!(
         run,
         mode = ?mode,

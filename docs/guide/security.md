@@ -101,6 +101,13 @@
   and offers the exact `/browser live … --profile <site>` command;
   `/browser status` shows which profile the browser launches with (or
   `none`).
+- **Two saved logins for one host are both left out** — one browser session
+  cannot hold two logins for the same host. When two bound profiles turn out
+  to share one (often a common sign-in site), the browser starts with the
+  other profiles and those two sites open logged out. The agent is told which
+  profiles and which host, `mur browser status` flags the binding, and the two
+  saved logins are kept as they were. Logging in again does not help: rerun
+  `/browser live <hosts> --profile <site>` naming only the profiles to keep.
 - **Use a saved login in testing and automation** — `/browser testing` and
   `/browser automation` take `--profile <site>` directly, with no detour
   through `/browser live`. Leave it off and the request names a URL that
