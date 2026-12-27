@@ -305,11 +305,8 @@ fn mask(body: &str, shown: usize, secrets: &[Form]) -> String {
     let shown = offsets.partition_point(|&at| at < shown);
     // Where the secret that starts at `start` ends, if there is one.
     let secret_end = |start: usize| {
-        let all = layers
-            .iter()
-            .flat_map(|layer| secrets.iter().map(move |form| (layer, form)));
-        let ends = all.filter_map(|(layer, form)| {
-            let (len, end) = matched(layer, start, &form.chars);
+        let ends = secrets.iter().filter_map(|form| {
+            let (len, end) = matched(&layers, start, &form.chars);
             let whole = len == form.chars.len() && end - start >= form.min_written;
             (whole || len >= MIN_SECRET_PART).then_some(end)
         });
@@ -339,13 +336,27 @@ fn mask(body: &str, shown: usize, secrets: &[Form]) -> String {
     out
 }
 
-/// How many characters from `start` on are the same as in `secret`, and where
-/// they end.
-fn matched(layer: &[Step], start: usize, secret: &[char]) -> (usize, usize) {
-    read(layer, start)
-        .zip(secret)
-        .take_while(|(step, c)| step.c == **c)
-        .fold((0, start), |(len, _), (step, _)| (len + 1, step.next))
+/// How many characters from `start` on can be read as the start of `secret`,
+/// and where they end. Each may come from any layer: in `a&amp;b%42` the key
+/// `a&b%` has one escape to undo and one that only looks like it.
+fn matched(layers: &[Layer], start: usize, secret: &[char]) -> (usize, usize) {
+    let (mut at, mut next) = (vec![start], Vec::new());
+    for (len, c) in secret.iter().enumerate() {
+        for step in at
+            .iter()
+            .flat_map(|&i| layers.iter().filter_map(move |l| l.get(i)))
+        {
+            if step.c == *c && !next.contains(&step.next) {
+                next.push(step.next);
+            }
+        }
+        if next.is_empty() {
+            return (len, at.into_iter().max().unwrap_or(start));
+        }
+        std::mem::swap(&mut at, &mut next);
+        next.clear();
+    }
+    (secret.len(), at.into_iter().max().unwrap_or(start))
 }
 
 #[cfg(test)]
@@ -567,7 +578,30 @@ mod tests {
         assert_eq!(error_body(body, "http://gw.test", &["%2525252541"]), want);
     }
 
-    /// Keys full of characters that escapes are made of, in random spellings.
+    #[test]
+    fn text_after_a_key_cannot_swallow_its_end() {
+        for seen in ["pa&amp;ss%42", r"pa\u0026ss%42", "pa%26ss%42"] {
+            for (base, secret) in [
+                ("http://gw.test", "pa&ss%"),
+                ("http://u:pa%26ss%25@gw.test", ""),
+            ] {
+                assert_eq!(error_body(seen, base, &[secret]), "[redacted]42", "{seen}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_start_of_a_key_counts_even_if_only_part_of_it_is_escaped() {
+        let shown = error_body(
+            r"bad: \u0041BC%41XY...",
+            "http://gw.test",
+            &["ABC%41XYZmore"],
+        );
+        assert_eq!(shown, "bad: [redacted]...");
+    }
+
+    /// Keys full of characters that escapes are made of, in random spellings,
+    /// between texts that may look like a part of an escape.
     #[test]
     fn masks_random_keys_in_random_spellings() {
         use rand::{Rng, SeedableRng, seq::SliceRandom};
@@ -575,6 +609,7 @@ mod tests {
             "a", "b", "4", "1", "u", "n", "%", "+", "/", "&", "<", "\"", ";", "#", "é", "😀",
         ];
         const BEFORE: [&str; 8] = ["", "x", "%", "%4", "\\", "\\u00", "&", "&#"];
+        const AFTER: [&str; 8] = ["", "!", "42", "2F", "u0041", "n", "amp;", "#65;"];
         let json = |s: &str| {
             let units = s.encode_utf16();
             units.map(|u| format!("\\u{u:04x}")).collect::<String>()
@@ -583,30 +618,36 @@ mod tests {
             let codes = s.chars().map(|c| format!("&#{};", c as u32));
             codes.collect::<String>()
         };
+        let quoted = |s: &str| {
+            let quoted = serde_json::to_string(s).unwrap();
+            quoted[1..quoted.len() - 1].to_string()
+        };
         for seed in 0..3000 {
             let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+            let mut respell = |s: &str| match rng.gen_range(0..5) {
+                0 => percent_encoded(s, 1),
+                1 => json(s),
+                2 => html(s),
+                3 => quoted(s),
+                _ => s.to_string(),
+            };
+            let mut rng = rand::rngs::StdRng::seed_from_u64(!seed);
             let len = rng.gen_range(MIN_SECRET_PART..20);
-            let key: String = (0..len).map(|_| *CHARS.choose(&mut rng).unwrap()).collect();
-            let mut seen = key.clone();
-            for _ in 0..rng.gen_range(0..3) {
-                seen = match rng.gen_range(0..4) {
-                    0 => percent_encoded(&seen, 1),
-                    1 => json(&seen),
-                    2 => html(&seen),
-                    _ => {
-                        let quoted = serde_json::to_string(&seen).unwrap();
-                        quoted[1..quoted.len() - 1].into()
-                    }
-                };
-            }
+            let key: Vec<&str> = (0..len).map(|_| *CHARS.choose(&mut rng).unwrap()).collect();
+            // First each character on its own, then the whole.
+            let each: String = key.iter().map(|c| respell(c)).collect();
+            let seen = respell(&each);
+            let key = key.concat();
             let before = BEFORE.choose(&mut rng).unwrap();
-            let shown = error_body(&format!("bad {before}{seen}"), "http://gw.test", &[&key]);
-            // An escape that starts in `before` may be masked with the key.
-            let left = shown
-                .strip_prefix("bad ")
-                .and_then(|s| s.strip_suffix(MASK));
-            let clean = left.is_some_and(|left| before.starts_with(left));
-            assert!(clean, "{seed}: {key} as {before}{seen}: {shown}");
+            let after = AFTER.choose(&mut rng).unwrap();
+            let body = format!("bad {before}{seen}{after}");
+            let shown = error_body(&body, "http://gw.test", &[&key]);
+            // An escape that starts in `before`, or ends in `after`, may be
+            // masked with the key.
+            let left = shown.replace(&MASK.repeat(2), MASK);
+            let left = left.strip_prefix("bad ").and_then(|s| s.split_once(MASK));
+            let clean = left.is_some_and(|(b, a)| before.starts_with(b) && after.ends_with(a));
+            assert!(clean, "{seed}: {key} in {body}: {shown}");
         }
     }
 
