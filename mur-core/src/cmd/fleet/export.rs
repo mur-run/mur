@@ -144,7 +144,7 @@ pub fn cmd_fleet_export(
 }
 
 /// Bundle each member's `profile.yaml` (never the private `identity.key`),
-/// without the secrets its add-on `fetch_ref`s may carry. A profile that does
+/// without the secrets and local paths its add-on `fetch_ref`s may carry. A profile that does
 /// not parse cannot be checked for them, so it fails the export; import would
 /// refuse it anyway.
 pub(crate) fn add_member_exports(
@@ -163,7 +163,7 @@ pub(crate) fn add_member_exports(
             .with_context(|| format!("read profile {}", profile.display()))?;
         let mut parsed: mur_common::AgentProfile = serde_yaml::from_slice(&body)
             .with_context(|| format!("parse profile {}", profile.display()))?;
-        if mur_common::clone_url::strip_fetch_ref_secrets(&mut parsed).is_some() {
+        if !mur_common::clone_url::sanitize_fetch_refs(&mut parsed).is_empty() {
             body = serde_yaml::to_string(&parsed)
                 .with_context(|| format!("serialize profile for '{canon}'"))?
                 .into_bytes();

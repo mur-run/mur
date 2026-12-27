@@ -101,8 +101,8 @@ impl LiveOps for Fake {
 /// the entry's allowlist (#2263 checks the union), and adding alongside is
 /// the ordinary outcome. `bind_plan_tests` covers a retained profile whose
 /// hosts are no longer allowed.
-fn disjoint(_: &str) -> Option<Vec<String>> {
-    Some(Vec::new())
+fn disjoint(_: &str) -> Option<ProfileHosts> {
+    Some(ProfileHosts::default())
 }
 
 fn run(f: &mut Fake, site: &str, domains: &[&str], answer: Option<&str>) -> (Outcome, String) {
@@ -206,8 +206,8 @@ fn replace_drops_the_overlapping_profile_keeps_the_rest_and_prints_a_working_und
         .args
         .extend(["--profile".to_string(), "x".to_string()]);
     let bound = |s: &str| match s {
-        "old-ds" => Some(d(&["chat.deepseek.com"])),
-        _ => Some(d(&["x.com"])),
+        "old-ds" => Some(ProfileHosts::from(d(&["chat.deepseek.com"]))),
+        _ => Some(ProfileHosts::from(d(&["x.com"]))),
     };
     let (outcome, out) = run_with(&mut f, "deepseek", &["deepseek.com"], &bound, true, None);
     assert_eq!(outcome, Outcome::Bound);
@@ -233,7 +233,7 @@ fn an_overlapping_profile_is_refused_without_replace() {
         )],
         ..Default::default()
     };
-    let old = |s: &str| (s == "old-ds").then(|| d(&["deepseek.com"]));
+    let old = |s: &str| (s == "old-ds").then(|| ProfileHosts::from(d(&["deepseek.com"])));
     let (outcome, out) = run_with(&mut f, "ds", &["chat.deepseek.com"], &old, false, None);
     assert_eq!(outcome, Outcome::Refused);
     assert!(f.saves.is_empty() && f.bound.is_empty());
@@ -512,7 +512,7 @@ fn replacing_an_equals_style_entry_names_the_old_profile_and_keeps_one_flag() {
         ..Default::default()
     };
     // The bound profile has to overlap for `--replace` to drop it (#2493).
-    let old = |_: &str| Some(d(&["chat.deepseek.com"]));
+    let old = |_: &str| Some(ProfileHosts::from(d(&["chat.deepseek.com"])));
     let (outcome, out) = run_with(&mut f, "deepseek", &["deepseek.com"], &old, true, None);
     assert_eq!(outcome, Outcome::Bound);
     let after = &f.saves[0][0];
@@ -703,3 +703,6 @@ fn another_mcp_entry_added_during_confirmation_is_not_lost() {
     assert_eq!(outcome, Outcome::Refused);
     assert_eq!(f.servers, newer);
 }
+
+#[path = "bind_state_hosts_tests.rs"]
+mod state_hosts;

@@ -8,6 +8,7 @@ use mur_common::agent::{FilesystemEntitlement, McpServerEntry, McpServerNetwork}
 use super::browser_live_cmd::*;
 use super::browser_live_effect::Effect;
 use super::manage;
+use crate::cmd::browser::bind_plan::ProfileHosts;
 
 /// Whether `site`'s saved login state exists under `home`. Best-effort: if
 /// the home cannot be resolved the answer is unknown (`None`), not "saved"
@@ -24,6 +25,10 @@ pub(crate) struct ProfileOps<'a>(pub &'a str);
 impl LiveOps for ProfileOps<'_> {
     fn profile_saved(&mut self, site: &str) -> Option<bool> {
         saved_in(crate::cmd::agent::resolve_mur_home(), site)
+    }
+    fn profile_hosts(&mut self, site: &str) -> Option<ProfileHosts> {
+        let home = crate::cmd::agent::resolve_mur_home().ok()?;
+        crate::cmd::browser::bind::bound_domains(&home)(site)
     }
     fn record_research(&mut self, _agent: &str) -> anyhow::Result<()> {
         self.record_research_event()

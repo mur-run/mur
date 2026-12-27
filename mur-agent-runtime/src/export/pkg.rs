@@ -169,7 +169,7 @@ fn sanitize_profile(profile: &mut AgentProfile) -> Vec<String> {
     }
 
     // An add-on imported from a URL with a token keeps that URL for reimport.
-    removed.extend(mur_common::clone_url::strip_fetch_ref_secrets(profile));
+    removed.extend(mur_common::clone_url::sanitize_fetch_refs(profile));
 
     removed
 }

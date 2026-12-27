@@ -142,11 +142,8 @@ impl LlmClient for OllamaClient {
         if !status.is_success() {
             let headers = resp.headers().clone();
             let body_text = resp.text().await.unwrap_or_default();
-            return Err(LlmError::from_status_with_headers(
-                status.as_u16(),
-                body_text,
-                &headers,
-            ));
+            let error = LlmError::from_status_with_headers(status.as_u16(), body_text, &headers);
+            return Err(error.masked(&self.base_url, &[]));
         }
         let v: serde_json::Value = resp.json().await.map_err(|e| LlmError::from_reqwest(&e))?;
         let text = v["message"]["content"]
@@ -202,11 +199,8 @@ impl LlmClient for OllamaClient {
         if !status.is_success() {
             let headers = resp.headers().clone();
             let body_text = resp.text().await.unwrap_or_default();
-            return Err(LlmError::from_status_with_headers(
-                status.as_u16(),
-                body_text,
-                &headers,
-            ));
+            let error = LlmError::from_status_with_headers(status.as_u16(), body_text, &headers);
+            return Err(error.masked(&self.base_url, &[]));
         }
 
         // Ollama streams newline-delimited JSON objects. Read incrementally

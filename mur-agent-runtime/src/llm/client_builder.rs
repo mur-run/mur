@@ -73,10 +73,11 @@ pub(crate) fn build_client_from_entry(
 /// `env:VAR` — never the value, which is why it is safe to print here and why
 /// `mur agent doctor` already prints the same form.
 fn endpoint_context(entry: &ModelEntry) -> String {
-    let endpoint = entry
-        .base_url
-        .as_deref()
-        .unwrap_or("the provider's default endpoint");
+    // The origin only: userinfo, path and query can each hold a secret.
+    let endpoint = entry.base_url.as_deref().map_or_else(
+        || "the provider's default endpoint".to_string(),
+        crate::sandbox::reqwest_guard::url_origin,
+    );
     // `label`, not `to_string`: a `cmd:` reference Displays its whole command
     // line, and this string travels further than `mur agent doctor`'s stdout —
     // it lands in the turn error, the TUI and whatever persists that.
@@ -84,9 +85,8 @@ fn endpoint_context(entry: &ModelEntry) -> String {
         Some(s) => s.label(),
         None => "the agent's own credentials (no secret ref)".to_string(),
     };
-    // A net under the structural fix above: a base URL can carry userinfo and a
-    // provider can echo a key back in a body we later concatenate. Catches only
-    // known key shapes, which is why it is the second line of defence.
+    // A net under the structural fixes above. Catches only known key shapes,
+    // which is why it is the second line of defence.
     let line = format!(
         "[auth] this request went to {endpoint} as {}/{}, carrying {secret}. \
          The endpoint rejected that credential — the model entry, the endpoint and the \
@@ -439,6 +439,18 @@ mod endpoint_named_tests {
         e.base_url = Some("https://proxy/sk-ant-0123456789abcdefghijklmnop".into());
         let c = endpoint_context(&e);
         assert!(!c.contains("sk-ant-0123456789"), "{c}");
+    }
+
+    /// Any part of the URL past its origin can hold a secret of any shape.
+    #[test]
+    fn the_context_shows_only_the_origin_of_the_endpoint() {
+        let mut e = entry();
+        e.base_url = Some("https://me:hunter2@gw.test:8443/tenant-42/v1?token=abc123".into());
+        let c = endpoint_context(&e);
+        assert!(c.contains("https://gw.test:8443 as"), "{c}");
+        for secret in ["hunter2", "tenant-42", "abc123"] {
+            assert!(!c.contains(secret), "{c}");
+        }
     }
 
     #[test]

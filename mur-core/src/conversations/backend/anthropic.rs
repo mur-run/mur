@@ -37,6 +37,11 @@ impl AnthropicBackend {
         Self::with_key(endpoint, None, timeout)
     }
 
+    /// `error` without this backend's key or the secrets in its endpoint.
+    fn mask(&self, error: BackendError) -> BackendError {
+        error.masked(&self.endpoint, self.api_key.as_deref())
+    }
+
     fn with_key(endpoint: &str, api_key: Option<String>, timeout: Duration) -> Self {
         // No redirects: reqwest forwards `x-api-key` to another host, and a
         // 307/308 re-sends the conversation with it (#3096).
@@ -162,18 +167,20 @@ impl ChatBackend for AnthropicBackend {
             .json(&body)
             .send()
             .await
-            .map_err(|source| BackendError::Network {
-                provider: "anthropic",
-                source,
+            .map_err(|source| {
+                self.mask(BackendError::Network {
+                    provider: "anthropic",
+                    source,
+                })
             })?;
 
         let status = resp.status();
         if let Some(e) = BackendError::refused_redirect("anthropic", &resp) {
-            return Err(e.into());
+            return Err(self.mask(e).into());
         }
         if !status.is_success() {
             let raw_body = resp.text().await.unwrap_or_default();
-            return Err(map_error(status, &raw_body, req.model));
+            return Err(self.mask(map_error(status, &raw_body, req.model)).into());
         }
 
         let parsed: ApiResponse = resp.json().await.map_err(|e| BackendError::BadResponse {
@@ -217,18 +224,20 @@ impl ChatBackend for AnthropicBackend {
             .json(&body)
             .send()
             .await
-            .map_err(|source| BackendError::Network {
-                provider: "anthropic",
-                source,
+            .map_err(|source| {
+                self.mask(BackendError::Network {
+                    provider: "anthropic",
+                    source,
+                })
             })?;
 
         let status = resp.status();
         if let Some(e) = BackendError::refused_redirect("anthropic", &resp) {
-            return Err(e.into());
+            return Err(self.mask(e).into());
         }
         if !status.is_success() {
             let raw_body = resp.text().await.unwrap_or_default();
-            return Err(map_error(status, &raw_body, req.model));
+            return Err(self.mask(map_error(status, &raw_body, req.model)).into());
         }
 
         let model = req.model.to_string();
@@ -322,7 +331,13 @@ impl ChatBackend for AnthropicBackend {
                 }
             },
         );
-        Ok(Box::pin(chunk_stream))
+        let (endpoint, api_key) = (self.endpoint.clone(), self.api_key.clone());
+        Ok(Box::pin(chunk_stream.map(move |chunk| {
+            chunk.map_err(|e| match e.downcast::<BackendError>() {
+                Ok(e) => e.masked(&endpoint, api_key.as_deref()).into(),
+                Err(e) => e,
+            })
+        })))
     }
 
     fn provider_name(&self) -> &'static str {
@@ -498,9 +513,9 @@ fn parse_sse_block(block: &str, model: &str) -> SseEvent {
 }
 
 /// Map an HTTP error response to the appropriate BackendError variant.
-fn map_error(status: reqwest::StatusCode, body: &str, model: &str) -> anyhow::Error {
+fn map_error(status: reqwest::StatusCode, body: &str, model: &str) -> BackendError {
     let parsed: Option<ApiError> = serde_json::from_str(body).ok();
-    let typed = match status.as_u16() {
+    match status.as_u16() {
         401 => BackendError::Unauthorized {
             provider: "anthropic",
         },
@@ -522,8 +537,7 @@ fn map_error(status: reqwest::StatusCode, body: &str, model: &str) -> anyhow::Er
                 .map(|p| format!("{}: {}", p.error.kind, p.error.message))
                 .unwrap_or_else(|| format!("status {status}: {body}")),
         },
-    };
-    typed.into()
+    }
 }
 
 #[cfg(test)]

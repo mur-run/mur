@@ -7,8 +7,9 @@
 //! Two profiles for the same host would collide — the browser keeps whichever
 //! cookie it sees last, silently picking one identity. The binder refuses
 //! that at bind time ([`BindPlan::Overlaps`]) from the profiles' declared
-//! domains; this merge re-checks the same rule on the *saved* state — every
-//! cookie domain and every `origins` host, parent and subdomain alike — so a
+//! domains and the `state_hosts` recorded at each save (#3186); this merge
+//! re-checks the same rule on the *saved* state — every cookie domain and
+//! every `origins` host, parent and subdomain alike — so a
 //! session that grew a shared domain after binding (a login through one
 //! identity provider, say) still fails loudly instead of launching half
 //! logged-in. Cookie names and paths are irrelevant to that: a `.idp.example`
@@ -54,16 +55,13 @@ pub fn merge_states(parts: &[Part<'_>]) -> Result<Vec<u8>> {
                 part.site
             )
         })?;
-        let mut mine: BTreeSet<String> = BTreeSet::new();
-        for cookie in array(obj, "cookies", part.site)? {
-            mine.insert(norm_domain(&str_field(cookie, "domain")));
-            cookies.push(cookie.clone());
-        }
-        for origin in array(obj, "origins", part.site)? {
-            mine.insert(origin_host(&str_field(origin, "origin")));
-            origins.push(origin.clone());
-        }
-        mine.remove("");
+        let (my_cookies, my_origins) = (
+            array(obj, "cookies", part.site)?,
+            array(obj, "origins", part.site)?,
+        );
+        let mine = claimed_hosts(my_cookies, my_origins);
+        cookies.extend_from_slice(my_cookies);
+        origins.extend_from_slice(my_origins);
         for (other, theirs) in &claimed {
             if let Some(shared) = mine
                 .iter()
@@ -83,6 +81,33 @@ pub fn merge_states(parts: &[Part<'_>]) -> Result<Vec<u8>> {
         "cookies": cookies,
         "origins": origins,
     }))?)
+}
+
+/// The hosts a saved state would be sent to — every cookie domain and
+/// `origins` host, names only. [`merge_states`] claims exactly these, and
+/// `meta.yaml` records them so the binder can apply the same rule (#3186).
+pub fn state_hosts(state: &[u8]) -> Result<Vec<String>> {
+    let value: Value = serde_json::from_slice(state)
+        .map_err(|e| anyhow::anyhow!("browser storage state is not valid JSON: {e}"))?;
+    let list = |field| {
+        value
+            .get(field)
+            .and_then(Value::as_array)
+            .map_or(&[][..], Vec::as_slice)
+    };
+    Ok(claimed_hosts(list("cookies"), list("origins"))
+        .into_iter()
+        .collect())
+}
+
+fn claimed_hosts(cookies: &[Value], origins: &[Value]) -> BTreeSet<String> {
+    let mut hosts: BTreeSet<String> = cookies
+        .iter()
+        .map(|c| norm_domain(&str_field(c, "domain")))
+        .chain(origins.iter().map(|o| origin_host(&str_field(o, "origin"))))
+        .collect();
+    hosts.remove("");
+    hosts
 }
 
 pub(crate) fn array<'v>(

@@ -3,6 +3,7 @@
 
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
+use mur_common::clone_url::without_secrets;
 use mur_common::identity::AgentIdentity;
 use mur_common::model::ModelRegistry;
 use mur_common::sync_types::{FleetChange, FleetEntity, FleetEntityType};
@@ -47,8 +48,70 @@ fn profile_logical_id(body: &str) -> Option<String> {
     None
 }
 
+/// Each add-on of a profile document that records where it was fetched from, as
+/// `(add-on id, fetch_ref)`. Profiles are synced as YAML documents, not as
+/// `AgentProfile`, so that fields from a newer MUR survive.
+fn addon_fetch_refs(
+    profile: &mut serde_yaml_ng::Value,
+) -> impl Iterator<Item = (String, &mut String)> {
+    profile
+        .get_mut("addons")
+        .and_then(|a| a.as_sequence_mut())
+        .into_iter()
+        .flatten()
+        .filter_map(|addon| {
+            let id = addon.get("id")?.as_str()?.to_string();
+            match addon.get_mut("fetch_ref")? {
+                serde_yaml_ng::Value::String(fetch_ref) => Some((id, fetch_ref)),
+                _ => None,
+            }
+        })
+}
+
+/// `body` as it may be uploaded: no credentials in any add-on `fetch_ref`.
+fn profile_for_upload(body: String) -> Result<String> {
+    let mut profile: serde_yaml_ng::Value = serde_yaml_ng::from_str(&body)?;
+    let mut changed = false;
+    for (_, fetch_ref) in addon_fetch_refs(&mut profile) {
+        if let Some(shareable) = without_secrets(fetch_ref) {
+            *fetch_ref = shareable;
+            changed = true;
+        }
+    }
+    if !changed {
+        return Ok(body);
+    }
+    Ok(serde_yaml_ng::to_string(&profile)?)
+}
+
+/// Undo [`profile_for_upload`] for a pulled profile that replaces `local`: an
+/// add-on whose source is still the same gets this device's credentials back,
+/// or `reimport` could no longer fetch a private repo.
+fn restore_local_fetch_refs(pulled: &str, local: &str) -> Result<String> {
+    let mut local: serde_yaml_ng::Value = serde_yaml_ng::from_str(local)?;
+    let mut originals: BTreeMap<(String, String), String> = addon_fetch_refs(&mut local)
+        .filter_map(|(id, original)| Some(((id, without_secrets(original)?), original.clone())))
+        .collect();
+    if originals.is_empty() {
+        return Ok(pulled.to_string());
+    }
+    let mut profile: serde_yaml_ng::Value = serde_yaml_ng::from_str(pulled)?;
+    let mut changed = false;
+    for (id, fetch_ref) in addon_fetch_refs(&mut profile) {
+        if let Some(original) = originals.remove(&(id, fetch_ref.clone())) {
+            *fetch_ref = original;
+            changed = true;
+        }
+    }
+    if !changed {
+        return Ok(pulled.to_string());
+    }
+    Ok(serde_yaml_ng::to_string(&profile)?)
+}
+
 /// Build fleet changes for agent profiles by diffing `~/.mur/agents/*/profile.yaml`
-/// against the manifest. Never reads `identity.key`.
+/// against the manifest. Never reads `identity.key`. The hash is of the
+/// uploaded body, so a token an older build uploaded is replaced on next push.
 pub fn build_fleet_profile_changes(
     mur_dir: &Path,
     manifest: &FleetManifest,
@@ -67,6 +130,16 @@ pub fn build_fleet_profile_changes(
         let body = std::fs::read_to_string(&profile)?;
         let Some(id) = profile_logical_id(&body) else {
             continue;
+        };
+        let body = match profile_for_upload(body) {
+            Ok(body) => body,
+            Err(e) => {
+                eprintln!(
+                    "  ⚠ {}: not synced, it cannot be checked for credentials: {e}",
+                    profile.display()
+                );
+                continue;
+            }
         };
         let ch = hash(&body);
         if manifest.get(&id).map(|m| m.content_hash.as_str()) != Some(ch.as_str()) {
@@ -209,7 +282,14 @@ pub fn apply_fleet_pull(
                 let slug = profile_slug(body);
                 let dir = mur_dir.join("agents").join(&slug);
                 std::fs::create_dir_all(&dir)?;
-                write_atomic(&dir.join("profile.yaml"), body.as_bytes())?;
+                let path = dir.join("profile.yaml");
+                // A side that does not parse has nothing to carry over; the
+                // pulled body is then written as it came.
+                let body = std::fs::read_to_string(&path)
+                    .ok()
+                    .and_then(|local| restore_local_fetch_refs(body, &local).ok())
+                    .unwrap_or_else(|| body.clone());
+                write_atomic(&path, body.as_bytes())?;
                 report.written += 1;
                 // The private half moved to `keys/<name>/` (#850 option (c));
                 // checking the old path here would report every migrated agent

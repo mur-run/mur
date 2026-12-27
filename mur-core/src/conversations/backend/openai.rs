@@ -58,6 +58,11 @@ impl OpenAIBackend {
         Self::with_key(endpoint, None, timeout)
     }
 
+    /// `error` without this backend's key or the secrets in its endpoint.
+    fn mask(&self, error: BackendError) -> BackendError {
+        error.masked(&self.endpoint, self.api_key.as_deref())
+    }
+
     fn with_key(endpoint: &str, api_key: Option<String>, timeout: Duration) -> Self {
         // No redirects: a 307/308 re-sends the body, so a loopback server
         // could bounce the whole conversation to a remote host and defeat
@@ -179,18 +184,20 @@ impl ChatBackend for OpenAIBackend {
             .json(&body)
             .send()
             .await
-            .map_err(|source| BackendError::Network {
-                provider: "openai",
-                source,
+            .map_err(|source| {
+                self.mask(BackendError::Network {
+                    provider: "openai",
+                    source,
+                })
             })?;
 
         let status = resp.status();
         if let Some(e) = BackendError::refused_redirect("openai", &resp) {
-            return Err(e.into());
+            return Err(self.mask(e).into());
         }
         if !status.is_success() {
             let raw_body = resp.text().await.unwrap_or_default();
-            return Err(map_error(status, &raw_body, req.model));
+            return Err(self.mask(map_error(status, &raw_body, req.model)).into());
         }
 
         let parsed: ApiResponse = resp.json().await.map_err(|e| BackendError::BadResponse {
@@ -235,30 +242,26 @@ impl ChatBackend for OpenAIBackend {
     }
 }
 
-fn map_error(status: reqwest::StatusCode, raw_body: &str, model: &str) -> anyhow::Error {
+fn map_error(status: reqwest::StatusCode, raw_body: &str, model: &str) -> BackendError {
     use reqwest::StatusCode;
     match status {
-        StatusCode::UNAUTHORIZED => BackendError::Unauthorized { provider: "openai" }.into(),
+        StatusCode::UNAUTHORIZED => BackendError::Unauthorized { provider: "openai" },
         StatusCode::TOO_MANY_REQUESTS => BackendError::RateLimited {
             provider: "openai",
             retry_after_secs: None,
-        }
-        .into(),
+        },
         StatusCode::NOT_FOUND => BackendError::ModelNotFound {
             provider: "openai",
             model: model.into(),
-        }
-        .into(),
+        },
         s if s.is_server_error() => BackendError::ServerError {
             provider: "openai",
             status: s.as_u16(),
-        }
-        .into(),
+        },
         _ => BackendError::BadResponse {
             provider: "openai",
             message: format!("HTTP {status}: {raw_body}"),
-        }
-        .into(),
+        },
     }
 }
 
