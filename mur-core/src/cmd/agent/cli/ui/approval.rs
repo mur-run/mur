@@ -162,7 +162,9 @@ pub(super) fn docked_rows(
     input_h: u16,
 ) -> (u16, u16, u16, Option<PanelForm>) {
     let rail_h = super::rail::fleet_rail_height(app);
-    let avail = total_h.saturating_sub(1 + input_h + rail_h);
+    // A running `!cmd` and the jobs row keep their rows while a gate is open.
+    let shell_h = super::live::live_height(app, total_h) + super::live::jobs_height(app);
+    let avail = total_h.saturating_sub(1 + input_h + rail_h + shell_h);
     let form = approval_form(app, total_h, avail);
     if let Some(form) = form {
         let options = hitl_choices(app.hitl_origin).len() as u16;
@@ -206,9 +208,12 @@ pub(super) fn status_only(app: &App, total_h: u16) -> bool {
     )
 }
 
+/// Columns a bordered panel spends on its sides: border and padding.
+const PANEL_SIDE_COLS: u16 = 4;
+
 /// Columns inside the border.
 fn inner_cols(width: u16) -> usize {
-    usize::from(width.saturating_sub(4))
+    usize::from(width.saturating_sub(PANEL_SIDE_COLS))
 }
 
 /// `m:ss` until `deadline`.
@@ -599,7 +604,9 @@ pub(super) fn render_approval(
         PanelForm::Full { body } => panel_body(app, req, cols).draw(usize::from(body), theme),
         _ => None,
     };
-    let scope_shown = drawn.as_ref().is_some_and(|d| d.scope);
+    // Rows past the area are clipped, so what was drawn there was not shown.
+    let fits = area.width > PANEL_SIDE_COLS && area.height >= form.height(choices.len() as u16);
+    let scope_shown = fits && drawn.as_ref().is_some_and(|d| d.scope);
     match drawn {
         Some(d) => {
             lines.extend(d.rows);

@@ -106,7 +106,7 @@ pub(super) fn commit_hitl_choice(app: &mut App, tx: &mpsc::Sender<StreamMsg>) {
             // while the panel shows its limits.
             if let Some(req) = &app.hitl
                 && super::ui::needs_scope(req, app.hitl_origin)
-                && app.hitl_scope_shown.as_deref() != Some(req.hitl_id.as_str())
+                && app.hitl_scope_shown != Some(super::ui::ScopeShown::of(req))
             {
                 app.push_system_sev(
                     "not answered: this window is too small to show what that would allow. \

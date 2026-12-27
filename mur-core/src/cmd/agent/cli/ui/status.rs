@@ -45,8 +45,9 @@ pub(super) fn render_status(f: &mut Frame, app: &App, area: Rect) {
             let mark = if notes.warning.is_some() { "⚠ " } else { "" };
             (
                 format!(
-                    "{mark}approve {} — 1-4 · Ctrl+O · {}",
+                    "{mark}approve {} — 1-{} · Ctrl+O · {}",
                     mur_common::hitl::shown::inline(&req.tool_name),
+                    super::hitl_choices(app.hitl_origin).len(),
                     super::approval::countdown(left)
                 ),
                 super::approval::countdown_style(theme, left),

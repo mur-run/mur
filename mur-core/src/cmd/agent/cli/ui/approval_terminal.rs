@@ -79,6 +79,17 @@ pub(crate) fn needs_scope(req: &HitlRequest, origin: HitlOrigin) -> bool {
     scope_text(req, origin).is_some()
 }
 
+/// Which call the panel showed the scope of: the id, and the hash of the call,
+/// since a runtime that leaves the id out would make every gate look the same.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ScopeShown(String, String);
+
+impl ScopeShown {
+    pub(crate) fn of(req: &HitlRequest) -> Self {
+        Self(req.hitl_id.clone(), req.shown())
+    }
+}
+
 /// The panel's body: rows that must be whole, and the call, which may fold.
 pub(super) struct Body {
     pub(super) call: Vec<Line<'static>>,

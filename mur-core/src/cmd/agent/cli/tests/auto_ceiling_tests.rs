@@ -376,12 +376,14 @@ async fn a_terminal_answer_needs_its_limits_on_screen() {
         pty_send("prod-9f31c2ab", "ls Enter")
     ));
     app.hitl_selected = 1;
-    for stale in [None, Some("another-gate".to_owned())] {
+    let mut other = app.hitl.clone().unwrap();
+    other.call = serde_json::json!({ "tool_name": "bash", "tool_input": {"command": "x"} });
+    for stale in [None, Some(ui::ScopeShown::of(&other))] {
         app.hitl_scope_shown = stale;
         commit_hitl_choice(&mut app, &tx);
         assert!(app.hitl.is_some() && app.session_tool_allow.is_empty());
     }
-    app.hitl_scope_shown = app.hitl.as_ref().map(|r| r.hitl_id.clone());
+    app.hitl_scope_shown = app.hitl.as_ref().map(ui::ScopeShown::of);
     commit_hitl_choice(&mut app, &tx);
     assert!(app.hitl.is_none());
     assert!(app.session_tool_allow.contains("pty-session:prod-9f31c2ab"));

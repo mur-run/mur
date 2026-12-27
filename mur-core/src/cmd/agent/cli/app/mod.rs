@@ -148,7 +148,7 @@ pub struct App {
     /// gate, so the row under a reflex Enter is always the narrowest one.
     pub hitl_selected: usize,
     /// The gate whose session-answer limits the last frame showed whole.
-    pub hitl_scope_shown: Option<String>,
+    pub(super) hitl_scope_shown: Option<super::ui::ScopeShown>,
     /// Who answers the gate in `hitl` (P3b-§10): the attached agent's own
     /// turn, or a review member's, whose decision goes to `review_gate`.
     pub hitl_origin: crate::cmd::fleet::review::murmur::bridge::HitlOrigin,

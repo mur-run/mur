@@ -22,6 +22,15 @@ fn notes(app: &App) -> Notes {
     Notes::of(app.hitl.as_ref().unwrap(), &app.terminals, app.hitl_origin)
 }
 
+fn live_shell() -> crate::cmd::agent::cli::app::LiveShell {
+    crate::cmd::agent::cli::app::LiveShell {
+        cmd: "sleep 60".into(),
+        text: "a\nb\nc".into(),
+        started: std::time::Instant::now(),
+        detachable: true,
+    }
+}
+
 /// The screen without borders and wrapping.
 fn squash(s: &str) -> String {
     s.chars()
@@ -74,6 +83,41 @@ fn the_scope_is_whole_or_the_session_answer_is_off() {
             "an ordinary window shows it"
         );
     }
+}
+
+/// The same at every width, and with a running `!cmd` taking rows of its own.
+#[test]
+fn the_scope_rule_holds_at_any_width_and_beside_a_running_command() {
+    use ratatui::{Terminal, backend::TestBackend};
+    let mut app = bash("mur pty send prod-9f31c2ab ls Enter");
+    let scope = squash(&notes(&app).scope.unwrap());
+    let mut shown_beside_shell = false;
+    for shell in [false, true] {
+        if shell {
+            app.live_shell = Some(live_shell());
+        }
+        for w in (1..=120).step_by(3) {
+            for h in [12, 18, 20, 22, 24, 26, 30, 60, 200] {
+                app.width = w;
+                let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+                term.draw(|f| crate::cmd::agent::cli::ui::render(f, &mut app))
+                    .unwrap();
+                let all = squash(&rows(term.backend().buffer()).concat());
+                let shown = app.hitl_scope_shown.is_some();
+                assert!(!shown || all.contains(&scope), "{w}x{h}:\n{all}");
+                shown_beside_shell |= shell && shown;
+            }
+        }
+    }
+    assert!(shown_beside_shell);
+    app.overlay_open = true;
+    app.overlay_text = Some("x".into());
+    app.width = 80;
+    screen(&mut app, 40);
+    assert!(
+        app.hitl_scope_shown.is_none(),
+        "the overlay covers the panel"
+    );
 }
 
 /// A warning is on screen whole, or its presence is.
