@@ -17,7 +17,7 @@ use super::super::bind_plan::profile_domains;
 use super::super::live_entry::{norm, within};
 use super::super::relogin::{self, Drops};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct LoginPlan {
     pub profile: String,
     pub url: String,

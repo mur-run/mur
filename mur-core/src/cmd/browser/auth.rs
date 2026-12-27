@@ -268,9 +268,9 @@ pub async fn auth(
         let drops = bind
             .as_ref()
             .filter(|_| replace)
-            .map(|agent| super::relogin::Drops {
+            .map(|agent| super::relogin::Drops::Rebind {
                 agent: agent.clone(),
-                profiles: None,
+                domains: allow_domains.clone(),
             });
         super::relogin::check(&home, site, &storage_state, drops.as_ref())?;
     }

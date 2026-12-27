@@ -184,3 +184,50 @@ async fn replace_saves_over_the_named_conflict_but_not_a_new_one() {
     let got = log_in_again(t.path(), true).await.unwrap();
     assert!(matches!(got.answered, Answered::Done { .. }), "{got:?}");
 }
+
+/// The card's answer writes only against the entries it was read from. If
+/// they change during the login it drops nothing, so the conflict stands.
+#[tokio::test]
+async fn an_entry_edited_during_a_replacing_login_keeps_the_old_one() {
+    let t = tempfile::tempdir().unwrap();
+    bound_pair(t.path());
+    // Overlaps by declared domain, so the card names it.
+    fs::write(
+        paths::profile_meta(t.path(), "other"),
+        "url: https://gitea.example/\nlast_auth: 2026-01-01T00:00:00Z\nstate_hosts: [idp.test]\n",
+    )
+    .unwrap();
+    let meta = fs::read_to_string(paths::profile_meta(t.path(), MINE)).unwrap();
+    let s = show(t.path(), "asker", &site()).unwrap();
+    let got = settle_with(
+        t.path(),
+        &s,
+        Pick::Login {
+            name: None,
+            reauth: true,
+            replace: true,
+        },
+        true,
+        async |plan: &LoginPlan, _: &mut (dyn FnMut(String) + Send)| {
+            // Another terminal edits the entry while the user signs in.
+            bind(t.path(), "asker", &[MINE, "other"]);
+            save_login(
+                t.path(),
+                plan,
+                NEW_STATE,
+                &MemoryStore::default(),
+                Utc::now(),
+                Instant::now() + Duration::from_secs(2),
+            )
+            .map(|_| ())
+        },
+        &mut |_| {},
+        &mut Saves(s.snapshot.clone()),
+        &mut AnyPort,
+    )
+    .await;
+    untouched(t.path(), &meta);
+    let err = got.unwrap_err().to_string();
+    assert!(err.contains("changed"), "{err}");
+    assert_eq!(pending(t.path(), "asker").len(), 1, "request kept");
+}

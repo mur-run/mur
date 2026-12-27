@@ -305,9 +305,10 @@ fn login_choice(
     // Only what the card named: a further conflict in the new state was not
     // agreed to, so it is refused rather than dropped.
     if let super::Offer::ReplaceOnly { drops, .. } = &offer {
-        plan.drops = Some(super::super::relogin::Drops {
+        plan.drops = Some(super::super::relogin::Drops::Card {
             agent: agent.clone(),
-            profiles: Some(drops.clone()),
+            profiles: drops.clone(),
+            snapshot: s.snapshot.clone(),
         });
     }
     Ok((plan, choice))
