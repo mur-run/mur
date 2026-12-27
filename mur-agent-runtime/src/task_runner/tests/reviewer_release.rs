@@ -6,6 +6,7 @@ use super::*;
 use crate::hitl::reviewer_registry::ReviewerRegistry;
 use crate::hitl::store::{ChannelDecisionStore, DecisionStore};
 use crate::hitl::{HitlDecision, ReviewerRelease};
+use crate::tools::guarded::release::REVIEWER_RELEASED_METHOD;
 use mur_common::agent::ToolPolicy;
 use mur_common::channel::{ChannelEvent, EventKind};
 use mur_common::hitl::reviewer::{BlastRadius, Decision, ReviewerVerdict};
@@ -150,8 +151,13 @@ async fn a_release_checkpoints_then_runs_and_writes_one_row() {
     let mut r = rig(CAP).await;
     let (id, d) = r.released().await;
     assert!(r.rows().is_empty(), "nothing is written before execution");
+    assert!(r.w.rx.try_recv().is_err(), "nor announced");
     let hash = d.release.as_ref().unwrap().action_hash.clone();
     r.run(d).await.expect("the released call runs");
+    let note = r.w.rx.try_recv().expect("announced once in force");
+    assert_eq!(note["method"], REVIEWER_RELEASED_METHOD);
+    assert_eq!(note["params"]["hitl_id"], serde_json::json!(id));
+    assert_eq!(note["params"]["task_id"], "t1");
 
     let rows = r.rows();
     assert_eq!(rows.len(), 1, "{rows:?}");
@@ -182,6 +188,10 @@ async fn a_path_that_became_a_symlink_goes_to_the_human() {
     std::os::unix::fs::symlink(r.track().join("moved"), &out).unwrap();
     r.run(d).await.expect_err("the human denied it");
     let again = r.w.rx.try_recv().expect("asked again");
+    assert_eq!(
+        again["method"], "tool/approval_needed",
+        "a void release is never announced"
+    );
     assert_ne!(
         again["params"]["calls"][0]["hitl_id"],
         serde_json::json!(id)

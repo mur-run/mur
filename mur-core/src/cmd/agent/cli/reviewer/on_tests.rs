@@ -95,7 +95,18 @@ async fn a_release_opens_no_panel_and_names_its_undo() {
     );
     assert!(app.hitl.is_none());
     let undo = format!("undo: mur agent hitl {} undo h1", app.agent);
-    assert!(app.messages.iter().any(|m| m.text.contains(&undo)));
+    let shown = |app: &App| app.messages.iter().any(|m| m.text.contains(&undo));
+    assert!(!shown(&app), "accepted is not in force: no undo exists yet");
+    handle_stream(
+        &mut app,
+        StreamMsg::ReviewerReleased {
+            task_id: TASK.into(),
+            hitl_id: "h1".into(),
+            label: "rm -rf build".into(),
+        },
+        &tx,
+    );
+    assert!(shown(&app));
 }
 
 /// Merge gate §5.1a: none of these makes a model call.

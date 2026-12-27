@@ -10,12 +10,18 @@ use mur_common::hitl::reviewer::{Eligibility, TrackRoot, classify_eligibility, o
 use mur_common::hitl::surface::REVIEWER_SURFACE;
 use mur_common::hitl::tool_tier::classify;
 use mur_track::TurnTrack;
+use serde_json::Value;
 
 use super::GuardedToolCall;
 use crate::hitl::batch::{BatchGate, pending};
 use crate::hitl::release_map::ReleaseEntry;
 use crate::hitl::{HitlDecision, ReviewerRelease};
 use crate::llm::ToolCallResult;
+
+/// Sent once a reviewer release is in force: the checkpoint exists and the
+/// signed row is written, so `hitl undo <hitl_id>` works from here on. The
+/// reviewer's answer being accepted is earlier and proves neither.
+pub const REVIEWER_RELEASED_METHOD: &str = "tool/reviewer_released";
 
 impl GuardedToolCall {
     /// `decision` unchanged unless it is a reviewer release. A release that
@@ -29,13 +35,40 @@ impl GuardedToolCall {
         let Some(release) = decision.release.take() else {
             return decision;
         };
+        let hitl_id = release.hitl_id.clone();
         match self.honour(task_id, call, *release).await {
-            Ok(()) => decision,
+            Ok(()) => {
+                self.announce_release(task_id, call, &hitl_id).await;
+                decision
+            }
             Err(why) => {
                 tracing::warn!(task_id, %why, "reviewer release void; asking a human");
                 self.ask_again(task_id, call).await
             }
         }
+    }
+
+    /// Where this turn's approval traffic goes; `None` = nobody to tell.
+    async fn approval_sink(&self, task_id: &str) -> Option<tokio::sync::mpsc::Sender<Value>> {
+        match self.approval_sinks.lock().await.get(task_id) {
+            Some((tx, true)) => Some(tx.clone()),
+            Some((_, false)) => None,
+            None => self.notifier.clone(),
+        }
+    }
+
+    async fn announce_release(&self, task_id: &str, call: &ToolCallResult, hitl_id: &str) {
+        let Some(sink) = self.approval_sink(task_id).await else {
+            return;
+        };
+        let label = mur_common::hitl::label::decision_label(&call.tool_name, &call.input);
+        let _ = sink
+            .send(serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": REVIEWER_RELEASED_METHOD,
+                "params": { "task_id": task_id, "hitl_id": hitl_id, "label": label },
+            }))
+            .await;
     }
 
     async fn honour(
@@ -112,13 +145,8 @@ impl GuardedToolCall {
     /// A new request for one call, off the reviewer's path. Nothing remembered
     /// answers it: the void release was not a decision.
     async fn ask_again(&self, task_id: &str, call: &ToolCallResult) -> HitlDecision {
-        let routed = self.approval_sinks.lock().await.get(task_id).cloned();
-        let sink = match &routed {
-            Some((tx, true)) => Some(tx),
-            Some((_, false)) => None,
-            None => self.notifier.as_ref(),
-        };
-        let (Some(approvals), Some(notifier)) = (&self.pending_approvals, sink) else {
+        let sink = self.approval_sink(task_id).await;
+        let (Some(approvals), Some(notifier)) = (&self.pending_approvals, &sink) else {
             return refused("no approval channel available");
         };
         let p = pending(

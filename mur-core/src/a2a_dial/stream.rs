@@ -247,6 +247,14 @@ pub fn dial_message_streaming_polled(
                 continue;
             }
             if v.get("method").and_then(Value::as_str)
+                == Some(mur_agent_runtime::tools::guarded::release::REVIEWER_RELEASED_METHOD)
+            {
+                if let Some(ev) = v.get("params").and_then(parse_reviewer_released) {
+                    on_step(ev);
+                }
+                continue;
+            }
+            if v.get("method").and_then(Value::as_str)
                 == Some(mur_agent_runtime::protocol::turn_queued::TURN_QUEUED_METHOD)
             {
                 if let Some(ev) = v.get("params").and_then(parse_turn_queued) {

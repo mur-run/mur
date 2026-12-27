@@ -48,6 +48,12 @@ pub enum StreamMsg {
         req: Box<HitlRequest>,
         outcome: super::reviewer::on::ReviewOutcome,
     },
+    /// The runtime checkpointed and recorded a release: its undo works now.
+    ReviewerReleased {
+        task_id: String,
+        hitl_id: String,
+        label: String,
+    },
     /// The task finished; carries the final A2A Task value.
     Done { task_id: String, task: Box<Value> },
     /// The dial failed (or the agent errored). Carries a display string.
@@ -182,6 +188,7 @@ impl StreamMsg {
             StreamMsg::Delta { task_id, .. }
             | StreamMsg::Hitl { task_id, .. }
             | StreamMsg::Reviewed { task_id, .. }
+            | StreamMsg::ReviewerReleased { task_id, .. }
             | StreamMsg::Done { task_id, .. }
             | StreamMsg::Err { task_id, .. }
             | StreamMsg::TurnLost { task_id, .. }
@@ -515,6 +522,15 @@ pub fn spawn_stream(
                         crate::a2a_dial::StepEvent::Queued { task_id, queued } => {
                             StreamMsg::Queued { task_id, queued }
                         }
+                        crate::a2a_dial::StepEvent::ReviewerReleased {
+                            task_id,
+                            hitl_id,
+                            label,
+                        } => StreamMsg::ReviewerReleased {
+                            task_id,
+                            hitl_id,
+                            label,
+                        },
                         crate::a2a_dial::StepEvent::EgressDenied(ev) => StreamMsg::EgressDenied(ev),
                         crate::a2a_dial::StepEvent::ApprovalExtended {
                             task_id,

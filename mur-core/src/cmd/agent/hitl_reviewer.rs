@@ -53,11 +53,10 @@ fn status(home: &Path, agent: &str) -> Result<String> {
     out += &format!("model:  {model}\n");
     out += "sent:   your first message and this turn's, the command, and its directories; \
             secrets are redacted\n";
-    out += &match cfg.checkpoint_cap_bytes {
-        Some(b) => format!("undo:   up to {b} bytes per release\n"),
-        None => "undo:   hitl.reviewer.checkpoint_cap_bytes is not set, so nothing is released\n"
-            .to_string(),
-    };
+    out += &format!(
+        "undo:   up to {} bytes per release\n",
+        cfg.checkpoint_cap_bytes()
+    );
     let trips = match read_log(home, agent)? {
         None => Vec::new(),
         Some(log) => signed(&log.channel_id, &log.events, &log.pubkey)

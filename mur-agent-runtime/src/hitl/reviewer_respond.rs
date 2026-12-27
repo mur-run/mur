@@ -54,9 +54,7 @@ impl ReviewerResponder {
         if cfg.model.as_deref() != Some(p.model_id.as_str()) {
             return Err("the verdict is from another model".into());
         }
-        let cap_bytes = cfg
-            .checkpoint_cap_bytes
-            .ok_or("hitl.reviewer.checkpoint_cap_bytes is not set")?;
+        let cap_bytes = cfg.checkpoint_cap_bytes();
         let (action_hash, call) = self
             .registry
             .take_eligible(hitl_id)

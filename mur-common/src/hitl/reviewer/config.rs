@@ -10,6 +10,9 @@ use crate::model::ModelRegistry;
 
 pub const DEFAULT_TIMEOUT_MS: u64 = 5_000;
 pub const DEFAULT_BREAKER_FAILURES: u32 = 3;
+/// Provisional: the live runs only touched small files, so no measured size
+/// backs it. Revisit with `shadow-report baseline` p99 from real use.
+pub const DEFAULT_CHECKPOINT_CAP_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
@@ -33,8 +36,7 @@ pub struct ReviewerConfig {
     pub timeout_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub breaker_failures: Option<u32>,
-    /// Largest checkpoint a release may take. Unset = nothing is released:
-    /// the default waits for real shadow sizes (spec §6), not a guess.
+    /// Largest checkpoint a release may take; a call over it goes to the human.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkpoint_cap_bytes: Option<u64>,
 }
@@ -46,6 +48,11 @@ impl ReviewerConfig {
 
     pub fn breaker_failures(&self) -> u32 {
         self.breaker_failures.unwrap_or(DEFAULT_BREAKER_FAILURES)
+    }
+
+    pub fn checkpoint_cap_bytes(&self) -> u64 {
+        self.checkpoint_cap_bytes
+            .unwrap_or(DEFAULT_CHECKPOINT_CAP_BYTES)
     }
 
     /// The profile's block wins whole; otherwise the global default.
@@ -133,6 +140,14 @@ mod tests {
         let (on, why) = mode(Some(&cfg(ReviewerMode::On, Some("m"))));
         assert_eq!(on, ReviewerMode::Off);
         assert!(why.unwrap().contains("`m` is not in models.yaml"));
+    }
+
+    #[test]
+    fn an_unset_checkpoint_cap_uses_the_default_and_a_set_one_wins() {
+        let mut c = cfg(ReviewerMode::On, Some("m"));
+        assert_eq!(c.checkpoint_cap_bytes(), DEFAULT_CHECKPOINT_CAP_BYTES);
+        c.checkpoint_cap_bytes = Some(0);
+        assert_eq!(c.checkpoint_cap_bytes(), 0);
     }
 
     #[test]

@@ -265,6 +265,8 @@ pub(super) fn run_plain(
                     // Plain mode has already printed the row by the time the
                     // count arrives; it cannot be edited in place.
                     StepEvent::Tokens { .. } => {}
+                    // The reviewer never runs in plain mode.
+                    StepEvent::ReviewerReleased { .. } => {}
                     StepEvent::Queued { queued, .. } => {
                         if queued {
                             let _ = writeln!(

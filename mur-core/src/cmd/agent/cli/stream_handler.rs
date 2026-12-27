@@ -103,16 +103,13 @@ fn dispatch_stream(app: &mut App, msg: StreamMsg, tx: &mpsc::Sender<StreamMsg>) 
             app.reviewer.on.pending = app.reviewer.on.pending.saturating_sub(1);
             reviewer::on::note_result(app, outcome == ReviewOutcome::Failed);
             match outcome {
+                // Accepted, not in force: the runtime rechecks and checkpoints
+                // it once the rest of the batch is answered, then says so
+                // with `ReviewerReleased`. No undo exists before that.
                 ReviewOutcome::Released => {
                     if let Some(sid) = &req.step_id {
                         app.clear_card_awaiting(sid);
                     }
-                    let label =
-                        mur_common::hitl::label::decision_label(&req.tool_name, &req.tool_input);
-                    app.push_system(format!(
-                        "reviewer allowed `{label}` — undo: mur agent hitl {} undo {}",
-                        app.agent, req.hitl_id
-                    ));
                 }
                 ReviewOutcome::Human { why, mismatch } => {
                     if mismatch {
@@ -128,6 +125,11 @@ fn dispatch_stream(app: &mut App, msg: StreamMsg, tx: &mpsc::Sender<StreamMsg>) 
                 }
             }
         }
+        StreamMsg::ReviewerReleased { hitl_id, label, .. } => app.push_system(format!(
+            "reviewer allowed `{}` — undo: mur agent hitl {} undo {hitl_id}",
+            scrub::scrub_str(&label),
+            app.agent
+        )),
         StreamMsg::Done { task, .. } => {
             if !app.focused {
                 notify_unfocused(&app.agent, "Turn finished");

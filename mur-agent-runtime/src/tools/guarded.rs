@@ -17,7 +17,7 @@ mod headless;
 pub(crate) mod hook_gate;
 mod intent_raise;
 mod parked_state;
-mod release;
+pub mod release;
 pub(crate) use release::open_track;
 mod reviewer_eligibility;
 mod startup_waiver;
