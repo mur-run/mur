@@ -144,9 +144,10 @@ pub fn cmd_fleet_export(
 }
 
 /// Bundle each member's `profile.yaml` (never the private `identity.key`),
-/// without the secrets and local paths its add-on `fetch_ref`s may carry. A profile that does
-/// not parse cannot be checked for them, so it fails the export; import would
-/// refuse it anyway.
+/// without the secrets and local paths its add-on `fetch_ref`s may carry and
+/// without notification targets that hold a secret. A profile that does not
+/// parse cannot be checked for them, so it fails the export; import would refuse
+/// it anyway.
 pub(crate) fn add_member_exports(
     mur_home: &Path,
     fleet: &mur_common::fleet::Fleet,
@@ -163,7 +164,18 @@ pub(crate) fn add_member_exports(
             .with_context(|| format!("read profile {}", profile.display()))?;
         let mut parsed: mur_common::AgentProfile = serde_yaml::from_slice(&body)
             .with_context(|| format!("parse profile {}", profile.display()))?;
-        if !mur_common::clone_url::sanitize_fetch_refs(&mut parsed).is_empty() {
+        let mut changed = !mur_common::clone_url::sanitize_fetch_refs(&mut parsed).is_empty();
+        let notifications = &mut parsed.notifications;
+        for targets in [
+            &mut notifications.on_task_complete,
+            &mut notifications.on_error,
+            &mut notifications.on_shutdown,
+        ] {
+            let before = targets.len();
+            targets.retain(|t| !t.is_secretful());
+            changed |= targets.len() != before;
+        }
+        if changed {
             body = serde_yaml::to_string(&parsed)
                 .with_context(|| format!("serialize profile for '{canon}'"))?
                 .into_bytes();
@@ -264,6 +276,39 @@ mod tests {
         assert!(files.contains_key("members/pm/profile.yaml"));
         // NO private key travels
         assert!(!files.keys().any(|k| k.contains("identity.key")));
+    }
+
+    #[test]
+    fn member_export_drops_notification_targets_with_secrets() {
+        use mur_common::agent::NotificationTarget;
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let pm = home.join("agents").join("pm");
+        std::fs::create_dir_all(&pm).unwrap();
+        let mut profile = mur_common::AgentProfile::default_for_tests();
+        profile.name = "pm".into();
+        profile.notifications.on_error = vec![
+            NotificationTarget::Webhook {
+                url: "https://hooks.example.com/s3cret".into(),
+                method: "POST".into(),
+                auth: Some("t0ken".into()),
+            },
+            NotificationTarget::Commander,
+        ];
+        let on_disk = serde_yaml::to_string(&profile).unwrap();
+        std::fs::write(pm.join("profile.yaml"), on_disk).unwrap();
+        let fleet: Fleet =
+            serde_yaml::from_str("name: dev\ngoal: g\nmembers: [pm]\nchannel_id: fleet-dev\n")
+                .unwrap();
+
+        let mut files = Vec::new();
+        add_member_exports(home, &fleet, &mut files).unwrap();
+
+        let exported: mur_common::AgentProfile = serde_yaml::from_slice(&files[0].1).unwrap();
+        assert_eq!(
+            exported.notifications.on_error,
+            vec![NotificationTarget::Commander]
+        );
     }
 
     #[test]
