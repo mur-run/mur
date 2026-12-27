@@ -213,6 +213,7 @@ async fn a_call_answered_out_of_order_leaves_the_waiting_list_at_once() {
             parked_at: now,
             expires_at: now + chrono::Duration::hours(1),
             channel_id: None,
+            detail: None,
         });
         waits.push(rx);
         shown = s;
