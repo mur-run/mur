@@ -163,6 +163,14 @@ pub enum BackendError {
         provider: &'static str,
         message: String,
     },
+
+    /// The reply started but did not finish, so any text already streamed is
+    /// only part of the answer.
+    #[error("{provider} stopped before finishing its answer: {message}")]
+    StreamFailed {
+        provider: &'static str,
+        message: String,
+    },
 }
 
 impl BackendError {
@@ -179,6 +187,10 @@ impl BackendError {
                 Self::Network { provider, source }
             }
             Self::BadResponse { provider, message } => Self::BadResponse {
+                provider,
+                message: error_body(&message, endpoint, api_key.as_slice()),
+            },
+            Self::StreamFailed { provider, message } => Self::StreamFailed {
                 provider,
                 message: error_body(&message, endpoint, api_key.as_slice()),
             },

@@ -89,7 +89,7 @@ struct ApiUsage {
     cache_read_input_tokens: u64,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 struct ApiError {
     #[serde(default)]
     error: ApiErrorBody,
@@ -238,7 +238,8 @@ impl ChatBackend for AnthropicBackend {
         }
 
         let model = req.model.to_string();
-        let byte_stream = resp.bytes_stream();
+        // Fused: the loop polls again after the end to read the last block.
+        let byte_stream = resp.bytes_stream().fuse();
         let chunk_stream = futures::stream::unfold(
             (byte_stream, String::new(), None::<Usage>, false, model),
             move |(mut inner, mut buf, mut final_usage, done, model)| async move {
@@ -273,6 +274,12 @@ impl ChatBackend for AnthropicBackend {
                                 ));
                             }
                             SseEvent::Ignore => continue,
+                            SseEvent::Failed(message) => {
+                                return Some((
+                                    Err(stream_failed(message)),
+                                    (inner, buf, None, true, model),
+                                ));
+                            }
                             SseEvent::Error(e) => {
                                 return Some((Err(e), (inner, buf, None, true, model)));
                             }
@@ -303,26 +310,28 @@ impl ChatBackend for AnthropicBackend {
                             ));
                         }
                         None => {
-                            // EOF without `message_stop`. Salvage: parse any partial trailing
-                            // block to see if it carries a FinalUsage we'd otherwise lose.
-                            if !buf.trim().is_empty() {
-                                if let SseEvent::FinalUsage(u) = parse_sse_block(&buf, &model) {
-                                    final_usage = Some(u);
-                                }
-                                buf.clear();
+                            // EOF without `message_stop`. The last block may lack only
+                            // its blank line: end it and read it like any other. One
+                            // that was cut off part-way cannot be read, so drop it.
+                            let last = std::mem::take(&mut buf);
+                            if !last.trim().is_empty()
+                                && !matches!(parse_sse_block(&last, &model), SseEvent::Error(_))
+                            {
+                                buf = last + "\n\n";
+                                continue;
                             }
-                            // Emit final usage if we have it (from earlier message_delta or
-                            // the salvage above), else end cleanly.
-                            if let Some(u) = final_usage.take() {
-                                return Some((
-                                    Ok(ChatChunk {
-                                        delta: String::new(),
-                                        usage: Some(u),
-                                    }),
-                                    (inner, buf, None, true, model),
-                                ));
-                            }
-                            return None;
+                            // The usage follows the last of the text, so with it the
+                            // answer is complete and without it the answer is not.
+                            let usage = final_usage.take();
+                            let end = if usage.is_some() {
+                                Ok(ChatChunk {
+                                    delta: String::new(),
+                                    usage,
+                                })
+                            } else {
+                                Err(stream_failed(CUT_OFF.into()))
+                            };
+                            return Some((end, (inner, buf, None, true, model)));
                         }
                     }
                 }
@@ -432,7 +441,22 @@ enum SseEvent {
     FinalUsage(Usage),
     Stop,
     Ignore,
+    /// The server's own `error` event: `<type>: <message>`.
+    Failed(String),
+    /// A block that could not be read.
     Error(anyhow::Error),
+}
+
+/// Why a stream failed when the server gave no reason.
+const CUT_OFF: &str = "the connection closed before the answer was complete";
+const UNKNOWN_ERROR: &str = "unknown error";
+
+fn stream_failed(message: String) -> anyhow::Error {
+    BackendError::StreamFailed {
+        provider: "anthropic",
+        message,
+    }
+    .into()
 }
 
 /// Parse one SSE block (`event: <name>\ndata: <json>\n\n`).
@@ -440,7 +464,11 @@ enum SseEvent {
 /// a single `data:` line per event.
 fn parse_sse_block(block: &str, model: &str) -> SseEvent {
     let mut data = String::new();
+    let mut is_error = false;
     for line in block.lines() {
+        if let Some(name) = line.strip_prefix("event:") {
+            is_error = name.trim() == "error";
+        }
         if let Some(rest) = line.strip_prefix("data:") {
             let payload = rest.strip_prefix(' ').unwrap_or(rest);
             if !data.is_empty() {
@@ -449,11 +477,12 @@ fn parse_sse_block(block: &str, model: &str) -> SseEvent {
             data.push_str(payload);
         }
     }
-    if data.is_empty() {
+    if data.is_empty() && !is_error {
         return SseEvent::Ignore;
     }
     let v: serde_json::Value = match serde_json::from_str(&data) {
         Ok(v) => v,
+        Err(_) if is_error => return SseEvent::Failed(UNKNOWN_ERROR.into()),
         Err(e) => {
             return SseEvent::Error(
                 BackendError::BadResponse {
@@ -465,6 +494,16 @@ fn parse_sse_block(block: &str, model: &str) -> SseEvent {
         }
     };
     match v.get("type").and_then(|t| t.as_str()) {
+        kind if is_error || kind == Some("error") => {
+            let error = serde_json::from_value::<ApiError>(v)
+                .unwrap_or_default()
+                .error;
+            SseEvent::Failed(if error.kind.is_empty() && error.message.is_empty() {
+                UNKNOWN_ERROR.into()
+            } else {
+                format!("{}: {}", error.kind, error.message)
+            })
+        }
         Some("content_block_delta") => {
             let text = v
                 .get("delta")
@@ -484,8 +523,7 @@ fn parse_sse_block(block: &str, model: &str) -> SseEvent {
             }
         }
         Some("message_delta") => {
-            let usage_v = v.get("usage");
-            if let Some(u) = usage_v {
+            if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
                 SseEvent::FinalUsage(Usage {
                     input_tokens: u.get("input_tokens").and_then(|x| x.as_u64()).unwrap_or(0),
                     output_tokens: u.get("output_tokens").and_then(|x| x.as_u64()).unwrap_or(0),
@@ -537,5 +575,7 @@ fn map_error(status: reqwest::StatusCode, body: &str, model: &str) -> BackendErr
     }
 }
 
+#[cfg(test)]
+mod stream_end_tests;
 #[cfg(test)]
 mod tests;
