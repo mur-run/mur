@@ -236,6 +236,8 @@ fn sanitize_profile_for_export(profile: &mut AgentProfile) -> Vec<String> {
     if profile.appearance.last_rendered_at.take().is_some() {
         removed.push("appearance.last_rendered_at".to_string());
     }
+    // An add-on imported from a URL with a token keeps that URL for reimport.
+    removed.extend(mur_common::clone_url::strip_fetch_ref_secrets(profile));
 
     removed
 }
@@ -374,5 +376,70 @@ mod sanitize_tests {
         let out = tmp.path().join("coach.muragent");
         export_muragent("coach", &home, &out).unwrap();
         assert!(out.exists(), ".muragent written");
+    }
+
+    #[test]
+    fn muragent_export_drops_credentials_from_addon_fetch_ref() {
+        use mur_common::muragent::reader::MuragentArchive;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().join("agents").join("coach");
+        std::fs::create_dir_all(&home).unwrap();
+        let addon = |id: &str, fetch_ref: &str| mur_common::agent::AddonRef {
+            id: id.into(),
+            source: format!("claude-local:{id}@1.0.0"),
+            fetch_ref: Some(fetch_ref.into()),
+            ..Default::default()
+        };
+        let mut p = mur_common::AgentProfile::default_for_tests();
+        p.name = "coach".into();
+        p.addons = vec![
+            addon(
+                "secret",
+                "https://bob:s3cret@git.example.com/o/tools.git?token=t0ken",
+            ),
+            addon("ssh", "ssh://git@git.example.com/o/tools.git"),
+            addon("short", "owner/repo"),
+        ];
+        let on_disk = serde_yaml_ng::to_string(&p).unwrap();
+        std::fs::write(home.join("profile.yaml"), &on_disk).unwrap();
+        AgentIdentity::generate().save(&home).unwrap();
+        let out = tmp.path().join("coach.muragent");
+
+        export_muragent("coach", &home, &out).unwrap();
+
+        let archive = MuragentArchive::read(&out).unwrap();
+        let exported: AgentProfile =
+            serde_yaml_ng::from_str(archive.get_str("profile.yaml").unwrap()).unwrap();
+        let refs: Vec<_> = exported
+            .addons
+            .iter()
+            .map(|a| a.fetch_ref.as_deref().unwrap())
+            .collect();
+        assert_eq!(
+            refs,
+            [
+                "https://git.example.com/o/tools.git",
+                // `git` is the login every ssh remote shares; without it the
+                // recipient could not re-fetch.
+                "ssh://git@git.example.com/o/tools.git",
+                "owner/repo",
+            ]
+        );
+        let manifest: mur_common::muragent::manifest::MuragentManifest =
+            serde_yaml_ng::from_str(archive.get_str("manifest.yaml").unwrap()).unwrap();
+        let removed = &manifest.sanitized.removed_fields;
+        assert_eq!(
+            removed
+                .iter()
+                .filter(|f| *f == "addons[].fetch_ref[credentials]")
+                .count(),
+            1,
+            "removed={removed:?}"
+        );
+        // The local profile keeps the original: `reimport` fetches from it.
+        assert_eq!(
+            std::fs::read_to_string(home.join("profile.yaml")).unwrap(),
+            on_disk
+        );
     }
 }
