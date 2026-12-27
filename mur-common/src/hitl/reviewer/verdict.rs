@@ -41,6 +41,9 @@ const FENCE: &str = "```";
 const JSON_FENCE: &str = "```json";
 
 /// One JSON object, optionally inside a single ```json fence. Nothing else.
+///
+/// A reason over the limit voids an `allow`. On an `ask` it is only cut to
+/// length: the human decides anyway and should still see why.
 pub fn parse_verdict(raw: &str) -> Result<ModelReply, VerdictError> {
     let t = raw.trim();
     let body = t
@@ -49,9 +52,12 @@ pub fn parse_verdict(raw: &str) -> Result<ModelReply, VerdictError> {
         .and_then(|s| s.strip_suffix(FENCE))
         .map(str::trim)
         .unwrap_or(t);
-    let r: ModelReply = serde_json::from_str(body).map_err(|_| VerdictError::NotJson)?;
+    let mut r: ModelReply = serde_json::from_str(body).map_err(|_| VerdictError::NotJson)?;
     if r.reason.chars().count() > MAX_REASON_CHARS {
-        return Err(VerdictError::ReasonTooLong);
+        if r.decision == Decision::Allow {
+            return Err(VerdictError::ReasonTooLong);
+        }
+        r.reason = r.reason.chars().take(MAX_REASON_CHARS).collect();
     }
     Ok(r)
 }
@@ -117,6 +123,17 @@ mod tests {
     use super::*;
 
     const OK: &str = r#"{"decision":"allow","matches_user_request":true,"blast_radius":"turn_track","reason":"user asked"}"#;
+
+    #[test]
+    fn a_long_reason_is_cut_on_ask_and_voids_an_allow() {
+        // Multi-byte, so a byte-based cut would panic or miscount.
+        let long = OK.replace("user asked", &"刪".repeat(MAX_REASON_CHARS + 1));
+        assert_eq!(parse_verdict(&long), Err(VerdictError::ReasonTooLong));
+        let ask = parse_verdict(&long.replace("\"allow\"", "\"ask\"")).unwrap();
+        assert_eq!(ask.decision, Decision::Ask);
+        assert_eq!(ask.reason, "刪".repeat(MAX_REASON_CHARS));
+        assert!(!honoured_allow(&ask));
+    }
 
     #[test]
     fn parses_exact_schema_bare_or_fenced() {
