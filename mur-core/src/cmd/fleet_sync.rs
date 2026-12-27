@@ -206,14 +206,28 @@ pub fn build_fleet_profile_changes(
 
 /// Build fleet changes for model bindings by diffing models.yaml entries
 /// against the manifest. Secrets are `SecretRef`s (env/keychain/file/cmd) —
-/// serialized as references, so no plaintext leaves the device.
+/// serialized as references, so no plaintext leaves the device. Credentials in
+/// a `base_url` are left out before hashing, so one an older build uploaded is
+/// replaced on next push.
 pub fn build_fleet_model_changes(
     reg: &ModelRegistry,
     manifest: &FleetManifest,
 ) -> Result<Vec<FleetChange>> {
     let mut changes = Vec::new();
     for (key, entry) in &reg.models {
-        let body = serde_yaml_ng::to_string(entry)?;
+        let mut entry = entry.clone();
+        let mut removed = false;
+        if let Some(base_url) = &mut entry.base_url {
+            let Some(shareable) = model_url::shareable(base_url) else {
+                eprintln!(
+                    "  ⚠ model {key}: not synced, its base_url cannot be checked for credentials"
+                );
+                continue;
+            };
+            removed = *base_url != shareable;
+            *base_url = shareable;
+        }
+        let body = serde_yaml_ng::to_string(&entry)?;
         let ch = hash(&body);
         if manifest.get(key).map(|m| m.content_hash.as_str()) != Some(ch.as_str()) {
             changes.push(FleetChange {
@@ -222,6 +236,12 @@ pub fn build_fleet_model_changes(
                 content_hash: ch,
                 payload: Some(body),
             });
+            if removed {
+                eprintln!(
+                    "  ⚠ model {key}: the login and query in its base_url stay on this device; \
+                     add them on your other devices if the endpoint needs them"
+                );
+            }
         }
     }
     Ok(changes)
@@ -407,7 +427,10 @@ fn apply_model_bindings(
         let Some(body) = &e.payload else {
             continue;
         };
-        let entry: mur_common::model::ModelEntry = serde_yaml_ng::from_str(body)?;
+        let mut entry: mur_common::model::ModelEntry = serde_yaml_ng::from_str(body)?;
+        let local = reg.models.get(&e.logical_id);
+        entry.base_url =
+            model_url::keep_local(entry.base_url, local.and_then(|l| l.base_url.as_deref()));
         // Best-effort check: flag env-var refs that don't resolve locally.
         if let Some(mur_common::secret::SecretRef::Env(var)) = &entry.secret
             && std::env::var(var).is_err()
@@ -704,6 +727,8 @@ pub async fn fleet_sync_cmd(direction: DeviceSyncDirection, force_local: bool) -
 
 /// Re-export for CLI dispatch.
 pub use crate::cmd::sync_cmd::DeviceSyncDirection;
+
+mod model_url;
 
 #[cfg(test)]
 mod tests;
