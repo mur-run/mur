@@ -64,6 +64,7 @@ fn a_fresh_login_saves_the_origin_and_host() {
             url: "http://gitea.example:3000/".into(),
             allow_domains: hosts(&["gitea.example"]),
             replace: false,
+            drops: None,
         }
     );
     let meta = save_login(
@@ -89,6 +90,7 @@ fn log_in_again_needs_reauth_and_keeps_the_old_domains() {
         url: "https://gitea.example/".into(),
         allow_domains: hosts(&["gitea.example", "sso.example"]),
         replace: false,
+        drops: None,
     };
     save_login(t.path(), &first, STATE, &store, chrono::Utc::now(), soon()).unwrap();
 

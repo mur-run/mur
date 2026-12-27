@@ -6,6 +6,7 @@ use mur_browser_request::{BrowserRequest, PendingRequest, Site, read_pending};
 use mur_common::agent::{McpNetMode, McpServerEntry, McpServerNetwork};
 
 use super::*;
+use crate::cmd::browser::bind_plan::ProfileHosts;
 use crate::cmd::browser::live_effect::Effect;
 use crate::cmd::browser::live_entry::attached_profiles;
 use crate::cmd::browser::request_card::Offer;
@@ -97,8 +98,8 @@ fn left(home: &Path) -> usize {
     read_pending(home, Utc::now()).len()
 }
 
-fn disjoint(_: &str) -> Option<Vec<String>> {
-    Some(Vec::new())
+fn disjoint(_: &str) -> Option<ProfileHosts> {
+    Some(ProfileHosts::default())
 }
 
 fn hosts(h: &[&str]) -> Vec<String> {
@@ -259,7 +260,8 @@ fn a_subdomain_request_without_approval_is_stale() {
 fn an_overlap_needs_replace_and_then_names_what_it_dropped() {
     let t = tempfile::tempdir().unwrap();
     let r = request(t.path(), "gitea.example", true);
-    let bound = |n: &str| (n == "old").then(|| vec!["gitea.example".to_string()]);
+    let bound =
+        |n: &str| (n == "old").then(|| ProfileHosts::from(vec!["gitea.example".to_string()]));
     let mut f = Fake {
         servers: vec![live(&["gitea.example"], &["old"], McpNetMode::Restricted)],
         ..Default::default()

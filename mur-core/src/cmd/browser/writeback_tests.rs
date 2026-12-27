@@ -25,6 +25,7 @@ fn profile(home: &Path, site: &str, host: &str, store: &MemoryStore) {
         last_auth: chrono::DateTime::from_timestamp(1_600_000_000, 0).unwrap(),
         earliest_cookie_expires: None,
         allow_domains: vec![host.into()],
+        state_hosts: Vec::new(),
         last_refresh: None,
         writeback_abandoned: None,
     };

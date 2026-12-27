@@ -52,6 +52,7 @@ fn saved(home: &Path, site: &str, url: &str) {
             last_auth: chrono::DateTime::from_timestamp(0, 0).unwrap(),
             earliest_cookie_expires: None,
             allow_domains: Vec::new(),
+            state_hosts: Vec::new(),
             last_refresh: None,
             writeback_abandoned: None,
         },
@@ -192,4 +193,34 @@ fn section_aligns_and_says_none_when_empty() {
             "  x         → gone  ⚠ profile missing",
         ]
     );
+}
+
+/// #3186: the launch merge refuses two profiles whose saved states share a
+/// host even though their declared domains are siblings; status says so.
+#[test]
+fn a_shared_host_in_saved_state_is_flagged() {
+    let t = tempfile::tempdir().unwrap();
+    for (site, extra) in [
+        ("app.example.com", ""),
+        ("auth.example.com", ", example.com"),
+    ] {
+        saved(t.path(), site, &format!("https://{site}/"));
+        let path = paths::profile_meta(t.path(), site);
+        let mut meta = fs::read_to_string(&path).unwrap();
+        meta.push_str(&format!("state_hosts: [{site}{extra}]\n"));
+        fs::write(path, meta).unwrap();
+    }
+    let network = Some(McpServerNetwork {
+        mode: McpNetMode::Restricted,
+        allow_hosts: vec!["app.example.com".into(), "auth.example.com".into()],
+        ..Default::default()
+    });
+    let yaml = live("x", Some("app.example.com"), network).replace(
+        "- --profile\n  - app.example.com\n",
+        "- --profile\n  - app.example.com\n  - --profile\n  - auth.example.com\n",
+    );
+    agent(t.path(), "x", &yaml);
+    let warning = rows(t.path())[0].warning.clone().unwrap_or_default();
+    assert!(warning.contains("auth.example.com"), "{warning}");
+    assert!(warning.contains("shares app.example.com"), "{warning}");
 }

@@ -17,7 +17,7 @@ use anyhow::Result;
 use mur_common::agent::{McpNetMode, McpServerEntry};
 
 use super::bind_plan::BoundDomains;
-use super::bind_plan::{BindPlan, plan_bind, warning};
+use super::bind_plan::{BindPlan, ProfileHosts, plan_bind, profile_hosts, warning};
 use super::live_entry::{LIVE_ENTRY, LiveOps, attached_profiles, set_profiles};
 
 /// One agent offered in the menu.
@@ -386,11 +386,14 @@ fn saved_domains(home: &std::path::Path, site: &str) -> Result<Vec<String>> {
         .ok_or_else(|| anyhow::anyhow!("the profile names no host"))
 }
 
-/// The planner's lookup for profiles already bound to an entry: their saved
-/// domains, or `None` when the metadata is missing or unreadable.
-pub(crate) fn bound_domains(home: &std::path::Path) -> impl Fn(&str) -> Option<Vec<String>> {
+/// The planner's lookup by profile name: declared domains and saved-state
+/// hosts, or `None` when the metadata is missing or unreadable.
+pub(crate) fn bound_domains(home: &std::path::Path) -> impl Fn(&str) -> Option<ProfileHosts> {
     let home = home.to_path_buf();
-    move |site: &str| saved_domains(&home, site).ok()
+    move |site: &str| {
+        let path = mur_browser::paths::profile_meta(&home, site);
+        profile_hosts(&super::read_profile_meta(&path).ok()?)
+    }
 }
 
 fn offer(home: &std::path::Path, site: &str, tty: bool, out: &mut dyn Write) -> Result<()> {
