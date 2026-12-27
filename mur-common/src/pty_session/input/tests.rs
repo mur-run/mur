@@ -44,19 +44,14 @@ fn readable_text_on_finished_lines_is_plain() {
         &["chmod 600 f", "Enter"],
         &["exit", "Enter"],
         &["echo \"don't\"", "Enter"],
-        &["echo 'a\\'", "Enter"],
-        &["echo `date`", "Enter"],
         &["curl http://x", "Enter"],
         &["cat summary.txt", "Enter"],
-        &["ls # a comment", "Enter"],
         &["ls *.log | grep -v '('", "Enter"],
         &["sleep 5 &", "Enter"],
-        &["x=$(date); echo ${x}", "Enter"],
-        &["echo $(date) $x", "Enter"],
-        &["awk '{print $1}' f", "Enter"],
-        &["for f in *.log; do wc -l $f; done", "Enter"],
-        &["if [ -f a ]; then cat a; fi", "Enter"],
-        &["[[ -f a ]] && echo waiting for it", "Enter"],
+        &["echo $HOME \"$x\"", "Enter"],
+        &["ls; make && make test || echo no", "Enter"],
+        &["git commit -m 'fix: a b'", "Enter"],
+        &["cat ~/notes | grep '\\.log$'", "Enter"],
         &["env A=1 make", "Enter"],
     ] {
         assert_eq!(reasons(a), [], "{a:?}");
@@ -121,33 +116,100 @@ fn an_unfinished_line_ends_the_approval() {
         &[""],
         &["cd / ; "],
         &["ls\npwd"],
-        &["ls \\", "Enter"],
         &["echo \"a", "Enter"],
         &["echo 'a", "Enter"],
-        &["echo `a", "Enter"],
-        &["echo \"`a\"", "Enter"],
-        &["cat > s.sh <<EOF", "Enter"],
-        &["cat <<-'E'", "Enter"],
+        &["echo 'a\nb'", "Enter"],
         &["ls |", "Enter"],
         &["ls &&", "Enter"],
         &["ls ||", "Enter"],
-        &["echo (", "Enter"],
-        &["echo $((1", "Enter"],
-        &["echo ${a", "Enter"],
-        &["x() {", "Enter"],
-        &["if true", "Enter"],
-        &["ls; while true; do", "Enter"],
-        &["while true; do echo done", "Enter"],
-        &["for i in 1 2", "Enter"],
-        &["case x in", "Enter"],
-        &["[[ a", "Enter"],
-        // A comment for bash, not for an interactive zsh: both must agree.
-        &["ls # it's", "Enter"],
-        &["ls # it's", "Enter", "echo 'a", "Enter"],
     ] {
         assert!(reasons(a).contains(&Reason::Unfinished), "{a:?}");
         assert_eq!(ends(a), Some(true), "{a:?}");
     }
+}
+
+#[test]
+fn what_mur_cannot_read_in_full_ends_the_approval() {
+    for t in [
+        // A command only the shell knows, bare and behind something.
+        "s${x}udo -i",
+        "$x",
+        "$'\\163udo' -i",
+        "/usr/bin/sud? -i",
+        "/usr/bin/s[u]do -i",
+        "/usr/bin/sud* -i",
+        "ls; s$x -i",
+        "A=1 s$x -i",
+        "PATH=$x ls",
+        "timeout 5 s${x}udo -i",
+        "timeout 5 $x -i",
+        "xargs s$x",
+        ">f s${x}udo -i",
+        "s{ud,}o -i",
+        "sh -c 's$x -i'",
+        "sh -c \"s''udo -i\"",
+        "eval ls",
+        "echo a | xargs -I% su%",
+        "echo $x | sh",
+        "echo c3Vkbw | base64 -d | /bin/sh",
+        "awk 'BEGIN{system(1)}'",
+        "%1",
+        "timeout 5 %x% -i",
+        "iex ls",
+        "~C",
+        // Lines that wait for more, in some shell.
+        "ls |&",
+        "ls && # x",
+        "echo a >",
+        "ls \\",
+        "echo 'a\\'",
+        "echo `a",
+        "echo \"`a\"",
+        "cat > s.sh <<EOF",
+        "cat <<-'E'",
+        "echo (",
+        "echo $((1",
+        "echo ${a",
+        "echo {a",
+        "x() {",
+        "if true",
+        "ls; while true; do",
+        "for i in 1 2",
+        "case x in",
+        "[[ a",
+        "ls # it's",
+        // Whole, but more than simple commands.
+        "for f in a b; do ls; done",
+        "ls > f",
+        "echo $(date)",
+        "SELECT * FROM t;",
+        "ls ;; ls",
+        "; ls",
+    ] {
+        let r = reasons(&[t, "Enter"]);
+        assert!(
+            r.contains(&Reason::Unclear) || r.contains(&Reason::Unfinished),
+            "{t}: {r:?}"
+        );
+        assert_eq!(ends(&[t, "Enter"]), Some(true), "{t}");
+    }
+}
+
+/// Every printable character that is not known to mean itself asks, also
+/// inside a word and as an argument of a program that only reads.
+#[test]
+fn only_these_characters_are_read() {
+    let clear: String = (' '..='~')
+        .filter(|c| reasons(&[&format!("ls a{c}b"), "Enter"]).is_empty())
+        .collect();
+    assert_eq!(
+        clear,
+        " %&*+,-./0123456789:;=?@ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz|~$"
+            .chars()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect::<String>()
+    );
 }
 
 #[test]
@@ -165,7 +227,7 @@ fn what_can_repeat_a_command_ends_the_approval() {
         "f\\c -s",
     ] {
         let r = reasons(&[t, "Enter"]);
-        assert!(matches!(r[..], [Reason::History(_)]), "{t}: {r:?}");
+        assert!(matches!(r[..], [Reason::History(_), ..]), "{t}: {r:?}");
         assert_eq!(ends(&[t, "Enter"]), Some(true), "{t}");
     }
 }
@@ -197,19 +259,9 @@ fn what_can_change_user_or_host_ends_the_approval() {
         "virsh console vm",
         "tmux attach",
         "su-exec root sh",
-        // Spelled so that only the shell knows the command.
-        "s${x}udo -i",
-        "$'\\163udo' -i",
-        "/usr/bin/sud? -i",
-        "/usr/bin/s[u]do -i",
-        "/usr/bin/sud* -i",
-        "ls; s${x}udo -i",
-        "env -i s${x}udo -i",
-        "A=1 s${x}udo -i",
-        "if s${x}udo -i; then ls; fi",
     ] {
         let r = reasons(&[t, "Enter"]);
-        assert!(matches!(r[..], [Reason::Moves(_)]), "{t}: {r:?}");
+        assert!(matches!(r[..], [Reason::Moves(_), ..]), "{t}: {r:?}");
         assert_eq!(ends(&[t, "Enter"]), Some(true), "{t}");
     }
     // Two lines are two commands.
@@ -236,9 +288,9 @@ fn host_trust_and_other_scripts_ask_without_ending_the_approval() {
         "git -c core.SSHCommand=x fetch",
         "echo stricthostkeychecking no",
         "cat ~/.SSH/config",
-        "cat /etc/s\\sh_config",
+        "cat /etc/s'sh'_config",
         "export GIT_SSH=x",
-        "echo a >> known_hosts",
+        "cat known_hosts",
     ] {
         let r = reasons(&[t, "Enter"]);
         assert!(matches!(r[..], [Reason::HostTrust(_)]), "{t}: {r:?}");
@@ -278,6 +330,7 @@ fn a_terminal_that_may_already_have_moved_is_marked() {
         &["ssh", "-tS", "/x", "h"],
         &["/usr/bin/ssh", "-F", "f", "h"],
         &["ssh", "h", "ls -la"],
+        &["ssh", "h", "s${x}udo -i"],
     ] {
         assert_eq!(started(cmd), (false, true), "{cmd:?}");
     }

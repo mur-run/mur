@@ -159,17 +159,17 @@ fn a_session_is_driven_across_separate_commands() {
     let s = &e.start(&["sh"]);
     assert!(e.ok(&["list"]).starts_with(&format!("{s}\trunning\tsh")));
     // The answer is computed, so the echoed command cannot satisfy the wait.
-    assert_eq!(&e.send(s, &["echo n=$((40+2)); tty", "Enter"]), s);
-    e.ok(&["wait", s, "--for", "^n=42$"]);
+    assert_eq!(&e.send(s, &["expr 40 + 2; tty", "Enter"]), s);
+    e.ok(&["wait", s, "--for", "^42$"]);
     e.ok(&["wait", s, "--for", "^/dev/"]);
-    assert!(e.ok(&["capture", s]).contains("n=42"));
-    assert!(e.ok(&["capture", s, "--raw"]).contains("n=42\r\n"));
+    assert!(e.ok(&["capture", s]).contains("\n42\n"));
+    assert!(e.ok(&["capture", s, "--raw"]).contains("\n42\r\n"));
 
     // C-c reaches the foreground job, and the shell survives it.
     e.send(s, &["sleep 1000", "Enter"]);
     assert_eq!(&e.send(s, &["C-c"]), s);
-    e.send(s, &["echo m=$((50+1))", "Enter"]);
-    e.ok(&["wait", s, "--for", "^m=51$"]);
+    e.send(s, &["expr 50 + 1", "Enter"]);
+    e.ok(&["wait", s, "--for", "^51$"]);
 
     e.ok(&["stop", s]);
     assert_eq!(e.ok(&["list"]), "");

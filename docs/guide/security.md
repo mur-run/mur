@@ -413,8 +413,8 @@
   `stop` drive it. `start` prints the terminal's full name, such as
   `prod-9f31c2ab`, and the other commands take only that one. The name changes
   when the input may change who or where the terminal is, or cannot be read as
-  plain text: `sudo`, `ssh`, `docker exec`, a special key such as `Up`, `!!`, or a
-  line without `Enter`. `send` then prints `… is now …`, and the old name stops
+  plain text: `sudo`, `ssh`, `docker exec`, a special key such as `Up`, `!!`, a
+  line without `Enter`, or a line MUR cannot read in full. `send` then prints `… is now …`, and the old name stops
   working. Some questions are only yours to answer, so `send` refuses while the
   terminal shows one: OpenSSH asking whether to trust a host, or a prompt for a
   password or code. It recognises them by their words, so an unusual password
@@ -425,7 +425,9 @@
   shows the decoded text and what the terminal was opened with. You can allow one
   input, or further plain input to that one terminal until its name changes.
   These still ask every time: destructive or privileged commands MUR recognises,
-  special keys, unfinished lines, history repeats, text that is not ASCII, words
+  special keys, history repeats, anything but whole, simple commands MUR can read
+  in full (loops, redirections, `$(…)`, and variables or wildcards for any program
+  that does more than read, such as `rsync *.log`, all ask), text that is not ASCII, words
   about which hosts are trusted and, in a terminal not started with `ssh`,
   commands MUR recognises as using the network. Every new `ssh` connection asks
   too. None of these answers is remembered after the window closes, and `/clear`

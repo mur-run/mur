@@ -39,8 +39,8 @@ impl PtyScope {
     pub fn label(&self) -> String {
         format!(
             "Yes, and allow further plain input to terminal `{}` until it closes, a special \
-             key, an unfinished line or a history repeat such as `!!` is sent, or MUR recognises \
-             a possible change of user or host (still asks for text that is not ASCII, for words \
+             key, a history repeat such as `!!` or anything but whole, simple commands MUR can \
+             read in full is sent, or MUR recognises a possible change of user or host (still asks for text that is not ASCII, for words \
              about which hosts are trusted, and for destructive or privileged commands MUR \
              recognises within one send)",
             self.session

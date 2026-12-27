@@ -1,0 +1,185 @@
+//! Can MUR tell every command a typed text runs?
+//!
+//! Only whole lines of simple commands, each word written as it will be run,
+//! count. Loops, redirections, substitutions and anything else not listed here
+//! ask: a trick nobody thought of is then a question, not a gap.
+
+use super::{Reason, words};
+
+/// Programs that only read or print, so an argument the shell works out cannot
+/// become a command. None may gain an option that runs or writes something.
+const ONLY_READS: &[&str] = &[
+    "cat", "cd", "cut", "df", "du", "echo", "grep", "head", "ls", "ps", "pwd", "stat", "tail", "wc",
+];
+
+/// First words that open or continue a block in sh, bash, zsh, fish or csh.
+const KEYWORDS: &[&str] = &[
+    "and",
+    "begin",
+    "case",
+    "coproc",
+    "do",
+    "done",
+    "elif",
+    "else",
+    "end",
+    "esac",
+    "fi",
+    "for",
+    "foreach",
+    "function",
+    "if",
+    "nocorrect",
+    "noglob",
+    "not",
+    "or",
+    "repeat",
+    "select",
+    "switch",
+    "then",
+    "time",
+    "until",
+    "while",
+];
+
+/// Words that build a command from text, wherever they stand.
+const BUILDS_COMMANDS: &[&str] = &["eval", "iex", "invoke-expression", "parallel", "xargs"];
+
+/// Shells: after a `|` they run text MUR did not read as a command.
+const SHELLS: &[&str] = &[
+    "ash", "bash", "csh", "dash", "fish", "ksh", "mksh", "pwsh", "sh", "tcsh", "zsh",
+];
+
+/// Besides letters and digits, what means itself to every shell.
+const PLAIN: &str = "_-./:,@+=~";
+
+/// One simple command.
+#[derive(Default)]
+struct Command {
+    words: Vec<String>,
+    /// Has a word that is more than its own text.
+    worked_out: bool,
+    piped_into: bool,
+}
+
+impl Command {
+    fn is_clear(&self) -> bool {
+        let Some(first) = self.words.first() else {
+            return false;
+        };
+        let names = |list: &[&str]| {
+            self.words
+                .iter()
+                .flat_map(|w| words(w))
+                .any(|w| list.contains(&w.as_str()))
+        };
+        // At the start of a line `~C` and the like are for ssh itself. `~.` has
+        // its own check.
+        let ssh_escape = first.starts_with('~') && !first.starts_with("~/") && first != "~.";
+        !ssh_escape
+            && !KEYWORDS.contains(&first.as_str())
+            && !names(BUILDS_COMMANDS)
+            && !(self.piped_into && names(SHELLS))
+    }
+
+    fn only_reads(&self) -> bool {
+        self.words
+            .first()
+            .is_some_and(|w| ONLY_READS.contains(&w.as_str()))
+    }
+}
+
+/// Why MUR cannot tell what `text` runs, `None` when it can.
+pub(super) fn unclear(text: &str) -> Option<Reason> {
+    let Some(body) = text.strip_suffix('\n') else {
+        return Some(Reason::Unfinished);
+    };
+    body.split('\n').find_map(|line| match commands(line) {
+        Err(reason) => Some(reason),
+        Ok(commands) => {
+            let clear = commands.iter().all(Command::is_clear)
+                && (commands.iter().all(Command::only_reads)
+                    || !commands.iter().any(|c| c.worked_out));
+            (!clear).then_some(Reason::Unclear)
+        }
+    })
+}
+
+/// The commands of one line, or why it cannot be split into them.
+fn commands(line: &str) -> Result<Vec<Command>, Reason> {
+    let mut done = Vec::new();
+    let mut now = Command::default();
+    let mut word: Option<String> = None;
+    let mut chars = line.chars().peekable();
+    // Does the last operator need a command after it?
+    let mut wants_more = false;
+    while let Some(c) = chars.next() {
+        match c {
+            ' ' => now.words.extend(word.take()),
+            ';' | '&' | '|' => {
+                now.words.extend(word.take());
+                let double = c != ';' && chars.next_if_eq(&c).is_some();
+                let piped_into = c == '|' && !double;
+                wants_more = piped_into || double;
+                let next = Command {
+                    piped_into,
+                    ..Command::default()
+                };
+                // One with no words is not clear, so `|&` and `;;` ask.
+                done.push(std::mem::replace(&mut now, next));
+            }
+            '\'' | '"' => {
+                let word = word.get_or_insert_default();
+                loop {
+                    let q = chars.next().ok_or(Reason::Unfinished)?;
+                    if q == c {
+                        break;
+                    }
+                    match q {
+                        // Escapes the quote in fish, but not in sh.
+                        '\\' if c == '"' || chars.peek() == Some(&c) => {
+                            return Err(Reason::Unclear);
+                        }
+                        '`' if c == '"' => return Err(Reason::Unclear),
+                        '$' if c == '"' => variable(&mut chars)?,
+                        _ => {}
+                    }
+                    // Quoted text may be a script: `sh -c 's$x'`.
+                    now.worked_out |= !(is_plain(q) || q == ' ');
+                    word.push(q);
+                }
+            }
+            // `%` is a job for sh and a variable for Windows' cmd.
+            '$' | '*' | '?' | '%' => {
+                if c == '$' {
+                    variable(&mut chars)?;
+                }
+                now.worked_out = true;
+                word.get_or_insert_default().push(c);
+            }
+            c if is_plain(c) => word.get_or_insert_default().push(c),
+            _ => return Err(Reason::Unclear),
+        }
+    }
+    now.words.extend(word);
+    if !now.words.is_empty() {
+        done.push(now);
+    } else if wants_more {
+        return Err(Reason::Unfinished);
+    }
+    Ok(done)
+}
+
+/// Text that is not ASCII asks for itself, so it does not have to here.
+fn is_plain(c: char) -> bool {
+    c.is_ascii_alphanumeric() || PLAIN.contains(c) || !c.is_ascii()
+}
+
+/// After a `$`: only a plain name, not `$(`, `${` or `$'`.
+fn variable(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Result<(), Reason> {
+    chars
+        .peek()
+        .is_some_and(|c| c.is_ascii_alphabetic() || *c == '_')
+        .then_some(())
+        .ok_or(Reason::Unclear)
+}
