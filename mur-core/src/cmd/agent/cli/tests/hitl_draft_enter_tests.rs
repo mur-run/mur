@@ -114,6 +114,41 @@ async fn enter_with_only_a_staged_image_does_not_approve() {
     assert!(app.pending_image.is_some(), "image still staged");
 }
 
+/// The caption of a pasted image is a message too: its first letter must not
+/// answer the card, nor its first digit widen the session's grants.
+#[tokio::test]
+async fn first_key_of_an_image_caption_types_instead_of_answering() {
+    for c in ['y', 'Y', 'n', 'N', '1', '2', '3', '4'] {
+        let (tx, _rx) = mpsc::channel(16);
+        let mut app = app_with(false);
+        app.pending_image = Some(("image/png".into(), "AAAA".into()));
+        arrive(&mut app, risky("h1"), &tx);
+
+        press(&mut app, KeyCode::Char(c), &tx).await;
+
+        assert!(app.hitl.is_some(), "{c:?} answered the card");
+        assert!(!app.saw_hitl_this_turn && !app.auto_approve, "{c:?}");
+        assert!(app.session_tool_allow.is_empty(), "{c:?} granted a tool");
+        assert_eq!(app.input_text(), c.to_string());
+        assert!(app.pending_image.is_some(), "image still staged");
+    }
+}
+
+/// With an image staged, arrows then Enter is still a way to approve.
+#[tokio::test]
+async fn arrows_then_enter_approve_over_a_staged_image() {
+    let (tx, _rx) = mpsc::channel(16);
+    let mut app = app_with(false);
+    app.pending_image = Some(("image/png".into(), "AAAA".into()));
+    arrive(&mut app, risky("h1"), &tx);
+
+    press(&mut app, KeyCode::Up, &tx).await;
+    press(&mut app, KeyCode::Enter, &tx).await;
+
+    assert!(approved(&app));
+    assert!(app.pending_image.is_some(), "image still staged");
+}
+
 #[tokio::test]
 async fn enter_on_an_empty_composer_still_approves() {
     let (tx, _rx) = mpsc::channel(16);
