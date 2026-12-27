@@ -101,9 +101,14 @@ struct ApiResponse {
     usage: ApiUsage,
 }
 
+/// `finish_reason` of a reply cut off at `max_tokens`.
+const FINISH_LENGTH: &str = "length";
+
 #[derive(Debug, Deserialize)]
 struct ApiChoice {
     message: ApiChoiceMessage,
+    #[serde(default)]
+    finish_reason: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -197,9 +202,15 @@ impl ChatBackend for OpenAIBackend {
             .and_then(|c| c.message.content.clone())
             .unwrap_or_default();
 
+        let truncated = parsed
+            .choices
+            .first()
+            .is_some_and(|c| c.finish_reason.as_deref() == Some(FINISH_LENGTH));
+
         let cached = parsed.usage.prompt_tokens_details.cached_tokens;
         Ok(ChatResponse {
             text,
+            truncated,
             usage: Usage {
                 input_tokens: parsed.usage.prompt_tokens.saturating_sub(cached),
                 output_tokens: parsed.usage.completion_tokens,
@@ -292,6 +303,30 @@ mod tests {
         assert_eq!(r.usage.input_tokens, 4);
         assert_eq!(r.usage.output_tokens, 1);
         assert_eq!(r.usage.provider, "openai");
+    }
+
+    #[tokio::test]
+    async fn a_reply_cut_off_at_the_limit_is_flagged() {
+        for (body, truncated) in [
+            (
+                r#"{"choices":[{"message":{"content":"h"},"finish_reason":"length"}]}"#,
+                true,
+            ),
+            (
+                r#"{"choices":[{"message":{"content":"h"},"finish_reason":"stop"}]}"#,
+                false,
+            ),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/chat/completions"))
+                .respond_with(ResponseTemplate::new(200).set_body_string(body))
+                .mount(&server)
+                .await;
+            let b = OpenAIBackend::new(&server.uri(), "k", Duration::from_secs(5));
+            let r = b.generate(req("gpt-4o-mini", "hi")).await.unwrap();
+            assert_eq!(r.truncated, truncated, "{body}");
+        }
     }
 
     #[tokio::test]

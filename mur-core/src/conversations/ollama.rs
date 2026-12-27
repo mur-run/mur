@@ -8,7 +8,7 @@
 
 use anyhow::{Context, Result, anyhow};
 use futures::stream::{Stream, StreamExt};
-use mur_agent_runtime::sandbox::reqwest_guard::url_origin;
+use mur_agent_runtime::sandbox::reqwest_guard::{error_body, error_reply, json_reply, url_origin};
 use serde::{Deserialize, Serialize};
 use std::pin::Pin;
 use std::time::Duration;
@@ -96,6 +96,9 @@ pub struct GenerateOptions {
 pub struct GenerateResponse {
     pub response: String,
     pub done: bool,
+    /// Why generation ended (`stop`, `length`, …); absent on old servers.
+    #[serde(default)]
+    pub done_reason: Option<String>,
     pub model: String,
     #[serde(default)]
     pub prompt_eval_count: u64,
@@ -169,16 +172,13 @@ impl OllamaClient {
             .send()
             .await
             .map_err(reqwest::Error::without_url)
-            .with_context(|| format!("POST {}/api/generate", url_origin(&url)))?;
+            .with_context(|| format!("calling the Ollama generate API at {}", url_origin(&url)))?;
         if !resp.status().is_success() {
             let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
+            let body = error_reply(resp, &self.endpoint, &[]).await;
             return Err(anyhow!("ollama {status}: {body}"));
         }
-        Ok(resp
-            .json::<GenerateResponse>()
-            .await
-            .map_err(reqwest::Error::without_url)?)
+        json_reply(resp, &self.endpoint, &[]).await
     }
 
     pub async fn generate_stream(
@@ -210,10 +210,10 @@ impl OllamaClient {
             .send()
             .await
             .map_err(reqwest::Error::without_url)
-            .with_context(|| format!("POST {}/api/generate", url_origin(&url)))?;
+            .with_context(|| format!("calling the Ollama generate API at {}", url_origin(&url)))?;
         if !resp.status().is_success() {
             let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
+            let body = error_reply(resp, &self.endpoint, &[]).await;
             return Err(anyhow!("ollama {status}: {body}"));
         }
         let byte_stream = resp.bytes_stream();
@@ -310,7 +310,11 @@ impl OllamaClient {
                 }
             },
         );
-        Ok(Box::pin(token_stream))
+        // The parser's message quotes a value of the wrong type.
+        let endpoint = self.endpoint.clone();
+        Ok(Box::pin(token_stream.map(move |chunk| {
+            chunk.map_err(|e| anyhow!(error_body(&format!("{e:#}"), &endpoint, &[])))
+        })))
     }
 }
 
@@ -396,11 +400,18 @@ pub(crate) fn mock_generate(req: &GenerateRequest<'_>) -> GenerateResponse {
     GenerateResponse {
         response,
         done: true,
+        done_reason: None,
         model: req.model.to_string(),
         prompt_eval_count: 10,
         eval_count: 20,
     }
 }
+
+#[cfg(test)]
+mod error_tests;
+
+#[cfg(test)]
+mod secret_tests;
 
 #[cfg(test)]
 mod tests {
@@ -765,31 +776,5 @@ mod tests {
             "mock should echo the raw 'Latest question:' as the standalone form"
         );
         envg.unset_var("MUR_OLLAMA_MOCK");
-    }
-
-    #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
-    async fn a_dead_endpoint_is_named_without_its_key() {
-        let mut envg = mur_common::test_env::EnvGuard::hold();
-        envg.unset_var("MUR_OLLAMA_MOCK");
-        let client = OllamaClient::new(
-            "http://user:s3cret@127.0.0.1:1/s3cret",
-            Duration::from_secs(2),
-        );
-        let req = || GenerateRequest {
-            model: "m",
-            prompt: "p",
-            system: None,
-            stream: false,
-            options: GenerateOptions::default(),
-        };
-        for e in [
-            client.generate(req()).await.unwrap_err(),
-            client.generate_stream(req()).await.err().unwrap(),
-        ] {
-            let text = format!("{e:#}\n{e:?}");
-            assert!(!text.contains("s3cret"), "{text}");
-            assert!(text.contains("127.0.0.1:1"), "{text}");
-        }
     }
 }

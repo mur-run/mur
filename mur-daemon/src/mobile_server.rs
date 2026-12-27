@@ -542,7 +542,9 @@ async fn handle_agent_turn(
 
     let home = state.mur_home.clone();
     let agent_c = agent.to_string();
+    let target = channel_id.clone();
     let dialed = tokio::task::spawn_blocking(move || {
+        mur_core::mobile::check_turn_channel(&home, target.as_deref())?;
         dial_method(&home, &agent_c, &method, params, DialMode::Auto)
     })
     .await;

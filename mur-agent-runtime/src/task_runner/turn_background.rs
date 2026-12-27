@@ -148,6 +148,20 @@ impl ReplyWriter {
             return;
         }
         self.replay_spooled();
+        // The gate refused a turn naming an agent's own log; its "turn ended"
+        // line must not land there either (#3196). Not spooled: a retry would
+        // be refused for good.
+        if let Err(e) =
+            mur_channel::agent_log::AgentLogs::read(&self.mur_home).refuse_chat(r.channel_id)
+        {
+            tracing::warn!(
+                target: AUDIT,
+                task_id = r.task_id,
+                error = %e,
+                "background reply not written"
+            );
+            return;
+        }
         let mut payload = serde_json::json!({
             "text": r.text,
             "task_id": r.task_id,

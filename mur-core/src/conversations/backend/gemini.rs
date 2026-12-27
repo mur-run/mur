@@ -66,9 +66,14 @@ struct ApiResponse {
     usage_metadata: ApiUsage,
 }
 
+/// `finishReason` of a reply cut off at the output limit.
+const FINISH_MAX_TOKENS: &str = "MAX_TOKENS";
+
 #[derive(Debug, Deserialize)]
 struct ApiCandidate {
     content: ApiCandidateContent,
+    #[serde(default, rename = "finishReason")]
+    finish_reason: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -147,9 +152,15 @@ impl ChatBackend for GeminiBackend {
             .map(|p| p.text.clone())
             .unwrap_or_default();
 
+        let truncated = parsed
+            .candidates
+            .first()
+            .is_some_and(|c| c.finish_reason.as_deref() == Some(FINISH_MAX_TOKENS));
+
         let cached = parsed.usage_metadata.cached_content_token_count;
         Ok(ChatResponse {
             text,
+            truncated,
             usage: Usage {
                 // Downstream cost math (and the Anthropic backend it shares a
                 // shape with) treats input and cache tokens as disjoint, so the
@@ -276,6 +287,30 @@ mod tests {
         assert_eq!(r.usage.input_tokens, 4);
         assert_eq!(r.usage.output_tokens, 1);
         assert_eq!(r.usage.provider, "gemini");
+    }
+
+    #[tokio::test]
+    async fn a_reply_cut_off_at_the_limit_is_flagged() {
+        for (body, truncated) in [
+            (
+                r#"{"candidates":[{"content":{"parts":[{"text":"h"}]},"finishReason":"MAX_TOKENS"}]}"#,
+                true,
+            ),
+            (
+                r#"{"candidates":[{"content":{"parts":[{"text":"h"}]},"finishReason":"STOP"}]}"#,
+                false,
+            ),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/v1beta/models/gemini-pro-3:generateContent"))
+                .respond_with(ResponseTemplate::new(200).set_body_string(body))
+                .mount(&server)
+                .await;
+            let b = GeminiBackend::new(&server.uri(), "synthetic-key", Duration::from_secs(5));
+            let r = b.generate(req("gemini-pro-3", "hi")).await.unwrap();
+            assert_eq!(r.truncated, truncated, "{body}");
+        }
     }
 
     #[tokio::test]

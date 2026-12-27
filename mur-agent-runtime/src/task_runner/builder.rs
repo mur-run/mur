@@ -272,15 +272,6 @@ impl TaskRunner {
         }
     }
 
-    pub(super) async fn kill_jobs_of(&self, task_id: &str) {
-        if let Some(t) = &self.bash_jobs {
-            let n = t.kill_owned_by(task_id).await;
-            if n > 0 {
-                tracing::info!(task_id, jobs = n, "ended the task's running bash jobs");
-            }
-        }
-    }
-
     /// Set the agent's per-turn effort (from its profile) at construction.
     pub fn with_effort(mut self, effort: Option<mur_common::llm::Effort>) -> Self {
         self.effort = std::sync::RwLock::new(effort);

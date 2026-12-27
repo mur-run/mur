@@ -346,6 +346,54 @@ async fn a_delegate_missing_a_declared_need_fails_before_the_model_is_called() {
     );
 }
 
+/// #3196: a delegate naming an agent's own log is refused before the model
+/// runs, and its reply never lands in that log.
+#[tokio::test]
+async fn a_delegate_naming_an_agent_log_is_refused_and_writes_nothing() {
+    use mur_common::agent::{HITL_CHANNEL_FILE, START_CHANNEL_FILE};
+    for marker in [HITL_CHANNEL_FILE, START_CHANNEL_FILE] {
+        let tmp = TempDir::new().unwrap();
+        let svc = ChannelService::open(tmp.path()).unwrap();
+        let ch = svc
+            .create_for_agent("specialist", mur_channel::service::ChannelOwner::Legacy)
+            .unwrap();
+        let agent_home = tmp.path().join("agents").join("specialist");
+        std::fs::create_dir_all(&agent_home).unwrap();
+        std::fs::write(agent_home.join(marker), &ch.id).unwrap();
+        let before = svc.load_events(&ch.id).unwrap().len();
+        let calls = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let handler = ChannelDelegateHandler::new(
+            Arc::new(TaskRunner::with_llm(Arc::new(NeverCalledLlm {
+                calls: calls.clone(),
+            }))),
+            Arc::new(AgentIdentity::generate()),
+            "specialist".into(),
+            1,
+            tmp.path().to_path_buf(),
+        );
+        let params = serde_json::json!({
+            "channel_id": ch.id,
+            "message": {"role": "user", "parts": [{"kind": "text", "text": "go"}]},
+        });
+
+        let out = handler.handle(Some(params), &RequestContext::none()).await;
+        assert!(
+            matches!(out, Err(HandlerError::ChannelNotConversation(_))),
+            "{marker}: {out:?}"
+        );
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "{marker}: no model call"
+        );
+        assert_eq!(
+            svc.load_events(&ch.id).unwrap().len(),
+            before,
+            "{marker}: nothing appended"
+        );
+    }
+}
+
 #[test]
 fn append_self_reply_is_signed_by_the_specialist() {
     let tmp = TempDir::new().unwrap();

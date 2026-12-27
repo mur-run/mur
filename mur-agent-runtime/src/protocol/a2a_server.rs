@@ -174,7 +174,8 @@ pub enum HandlerError {
     /// The manifest was written by a newer build than this runtime.
     #[error("channel too new: {0}")]
     ChannelTooNew(String),
-    /// The channel exists but is a fleet / workflow run, not a conversation.
+    /// The channel exists but is a fleet / workflow run or an agent's own
+    /// log, not a conversation.
     #[error("channel is not a conversation: {0}")]
     ChannelNotConversation(String),
     /// This agent is not a participant of the channel.

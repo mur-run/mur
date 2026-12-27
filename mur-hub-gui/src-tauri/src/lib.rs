@@ -46,6 +46,8 @@ mod perm_admin;
 pub mod pet;
 pub mod preset;
 pub mod proposal_chip;
+#[cfg(target_os = "macos")]
+mod reopen;
 pub mod seed_mur;
 pub mod session_allow;
 pub mod skills_installed;
@@ -771,15 +773,7 @@ pub fn run() {
                 // Finder/Dock double-click on a running instance sends Reopen,
                 // not a second process launch, so the single-instance plugin
                 // never fires. Show the dashboard here or the click does nothing.
-                tauri::RunEvent::Reopen {
-                    has_visible_windows: false,
-                    ..
-                } => {
-                    if let Some(win) = _app.get_webview_window("dashboard") {
-                        let _ = win.show();
-                        let _ = win.set_focus();
-                    }
-                }
+                tauri::RunEvent::Reopen { .. } => reopen::on_reopen(_app),
                 _ => {}
             }
         });

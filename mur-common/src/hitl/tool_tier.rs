@@ -141,12 +141,13 @@ const SPEND_TOOLS: &[&str] = &["fleet_run", "parallel_jobs", "delegate_to"];
 
 /// Substrings that make an otherwise-ordinary command irreversible. Matched
 /// against the whole command because they are argument-level, not head-level.
+/// The text is lowercased first, so an entry must be lowercase; `branch -D`
+/// needs its case and is read by `git_discard`.
 const DESTRUCTIVE_ARGS: &[&str] = &[
     "--force",
     "-f origin",
     "--hard",
     "push --delete",
-    "branch -D",
     "reflog expire",
     "gc --prune",
     "clean -fd",
@@ -357,7 +358,8 @@ fn deny_lists(scanned: &str, privileged: &str, whole: &str) -> (RiskTier, Option
                     .find(|a| lower.contains(*a))
                     .map(|a| (*a).to_string())
             })
-            .or_else(|| dotted::destructive_call(&lower).map(str::to_string)),
+            .or_else(|| dotted::destructive_call(&lower).map(str::to_string))
+            .or_else(|| git_discard::discarding_command(&scanned).map(str::to_string)),
     );
     // #1832: a body that cannot be read (`eval $X`, `sh -c "$X"`, `… | sh`) is
     // arbitrary code execution. A policy choice, narrow by design — see
@@ -448,6 +450,7 @@ fn git_sub_in(cmd: &str, subs: &[&str]) -> Option<String> {
 }
 
 mod dotted;
+mod git_discard;
 mod git_sub;
 pub mod pty;
 mod self_chmod;
@@ -459,6 +462,9 @@ mod readonly_regressions;
 
 #[cfg(test)]
 mod pr0_raises;
+
+#[cfg(test)]
+mod discard_tests;
 
 #[cfg(test)]
 mod spelling_tests;

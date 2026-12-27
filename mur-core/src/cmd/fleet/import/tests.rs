@@ -1027,56 +1027,50 @@ fn import_with_members_advertised_pubkey_matches_fresh_local_key() {
 /// written with a stale exporter key.
 #[test]
 fn import_with_members_refuses_malformed_member_profile() {
-    use mur_common::fleet::Fleet;
-
-    let src = tempfile::tempdir().unwrap();
-    let s = src.path();
-
-    // Set up exporting side: concierge + pm member with a MALFORMED profile.
-    let mur_dir = s.join("agents").join("mur");
-    std::fs::create_dir_all(&mur_dir).unwrap();
-    let concierge_id = mur_common::identity::AgentIdentity::generate();
-    concierge_id.save(&mur_dir).unwrap();
-
-    let pm_dir = s.join("agents").join("pm");
-    std::fs::create_dir_all(&pm_dir).unwrap();
-    let pm_id = mur_common::identity::AgentIdentity::generate();
-    pm_id.save(&pm_dir).unwrap();
-    // Write a profile that is valid YAML but NOT a valid AgentProfile.
-    std::fs::write(
-        pm_dir.join("profile.yaml"),
-        "totally: not_an_agent_profile\n",
-    )
-    .unwrap();
-
-    let fleet = Fleet {
-        name: "dev".into(),
-        display_name: "Dev".into(),
-        goal: "g".into(),
-        router: None,
-        members: vec!["pm".into()],
-        channel_id: "fleet-dev".into(),
-        procedure: vec![],
-        rules: vec![],
-        skills: vec![],
-        loop_cfg: None,
-        team_id: None,
-        parallel: None,
-        hitl: None,
-        requires_programs: vec![],
-        limits: None,
-        needs: vec![],
+    use mur_common::fleet_bundle::{
+        BundleEntry, BundleManifest, FLEET_BUNDLE_FORMAT, content_hash, manifest_sign_input,
+        signer_fingerprint,
     };
-    crate::cmd::fleet::store::save_fleet(s, &fleet).unwrap();
-    let bundle = s.join("dev.fleet");
-    crate::cmd::fleet::export::cmd_fleet_export(
-        s,
-        "dev",
-        true,
-        Some(bundle.clone()),
-        "2026-06-20T00:00:00Z",
-    )
-    .unwrap();
+
+    // Built by hand: `mur fleet export` refuses to bundle such a profile.
+    let src = tempfile::tempdir().unwrap();
+    let id = AgentIdentity::generate();
+    let signer_pubkey = id.public_key_multibase();
+    let files: Vec<(String, Vec<u8>)> = vec![
+        (
+            "fleet.yaml".into(),
+            b"name: dev\ngoal: g\nmembers: [pm]\nchannel_id: fleet-dev\n".to_vec(),
+        ),
+        // Valid YAML but NOT a valid AgentProfile.
+        (
+            "members/pm/profile.yaml".into(),
+            b"totally: not_an_agent_profile\n".to_vec(),
+        ),
+    ];
+    let mut manifest = BundleManifest {
+        format_version: FLEET_BUNDLE_FORMAT,
+        fleet_name: "dev".into(),
+        created_at: "2026-06-20T00:00:00Z".into(),
+        signer_fingerprint: signer_fingerprint(&signer_pubkey),
+        signer_pubkey,
+        includes_members: true,
+        members: vec!["pm".into()],
+        entries: files
+            .iter()
+            .map(|(p, b)| BundleEntry {
+                path: p.clone(),
+                sha256: content_hash(b),
+            })
+            .collect(),
+        sig: None,
+        distribution: None,
+    };
+    manifest.sig = Some(multibase::encode(
+        multibase::Base::Base58Btc,
+        id.sign_bytes(&manifest_sign_input(&manifest)),
+    ));
+    let bundle = src.path().join("dev.fleet");
+    std::fs::write(&bundle, build_evil_bundle(&manifest, &files)).unwrap();
 
     let dst = tempfile::tempdir().unwrap();
     let home = dst.path();
