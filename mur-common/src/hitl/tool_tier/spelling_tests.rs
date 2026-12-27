@@ -268,4 +268,92 @@ fn long_git_commands_are_read_quickly() {
         let got = tier(&format!("git {pad}push"));
         assert_eq!(got, RiskTier::NetworkEgress, "{} bytes", pad.len());
     }
+    for cmd in [
+        format!("git branch {}-D", "x ".repeat(1000)),
+        format!("git branch -d '{}' -f", "x ".repeat(5000)),
+        format!("{}git branch -D x", "git -c '".repeat(1000)),
+    ] {
+        assert_eq!(tier(&cmd), RiskTier::Destructive, "{} bytes", cmd.len());
+    }
+}
+
+/// Every one of these deletes a branch that is not merged (git 2.53).
+#[test]
+fn a_forced_branch_delete_is_destructive() {
+    let mut lowered = Vec::new();
+    for args in [
+        "-D x",
+        "x -D",
+        "-q -D x",
+        "-qD x",
+        "-Dq x",
+        "-d -f x",
+        "-df x",
+        "-fd x",
+        "-f x -d",
+        "--delete --force x",
+        "--del -f x",
+        "--d --forc x",
+        "-D --no-force x",
+        "\"-D\" x",
+        "-\"D\" x",
+        "\\-D x",
+        "-r -D o/x",
+        "\"$B\" -D",
+        "\\\n -D x",
+    ] {
+        for cmd in [
+            format!("git branch {args}"),
+            format!("git -C 'a b' branch {args}"),
+            format!("cd /x && git branch {args} && echo ok"),
+            format!("git fetch -p; /usr/bin/git --no-pager branch {args}"),
+            format!("git branch --merged | xargs git branch {args}"),
+            format!("\\git \"branch\" {args}"),
+            format!("for b in x; do git branch {args}; done"),
+        ] {
+            let got = tier(&cmd);
+            if got != RiskTier::Destructive {
+                lowered.push(format!("{cmd:?}: {got:?}"));
+            }
+        }
+    }
+    for cmd in [
+        "bash -c 'git branch -D x'",
+        "bash -c \"git branch -D\"",
+        "bash -c \"git -C \\\"a b\\\" branch \\\"-D\\\" x\"",
+        r"bash -c 'git -C '\''a b'\'' branch -d '\''x'\'' -f'",
+        "echo $(git branch -D x)",
+    ] {
+        let got = tier(cmd);
+        if got != RiskTier::Destructive {
+            lowered.push(format!("{cmd:?}: {got:?}"));
+        }
+    }
+    assert!(lowered.is_empty(), "{}", lowered.join("\n"));
+}
+
+/// Git refuses `-d` on an unmerged branch, so it stays an ordinary write, as
+/// does every other use of `git branch`.
+#[test]
+fn other_branch_commands_are_not_destructive() {
+    for cmd in [
+        "git branch -d x",
+        "git branch -d Feature/Default",
+        "git branch --delete x",
+        "git branch -d x; ls -f",
+        "git branch -d x && git branch -f y",
+        "git branch -d x > f",
+        "git branch -d -- x -f",
+        "git branch -f x HEAD~1",
+        "git branch -uorigin/Dfd x",
+        "git branch -u origin/D x",
+        "git branch --sort -committerdate --format '%(refname)'",
+        "git branch D",
+        "git -C D branch x",
+        "git checkout -b branch",
+        "git commit -m 'branch -D asks now'",
+        "git switch -d x",
+    ] {
+        assert!(tier(cmd) <= RiskTier::Write, "{cmd:?}: {:?}", tier(cmd));
+    }
 }

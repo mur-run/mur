@@ -510,3 +510,21 @@ fn plain_commands_do_not_escalate_after_a_denial() {
     ));
     assert!(!escalates_after_denial("bash", None));
 }
+
+/// The deny-lists are compared with lowercased text, so an entry with a
+/// capital letter in it can never match.
+#[test]
+fn deny_list_entries_are_lowercase() {
+    for word in [
+        PRIVILEGED_HEADS,
+        EGRESS_HEADS,
+        DESTRUCTIVE_HEADS,
+        SPEND_HEADS,
+        DESTRUCTIVE_ARGS,
+        GIT_EGRESS_SUBCMDS,
+    ]
+    .concat()
+    {
+        assert_eq!(word, word.to_ascii_lowercase());
+    }
+}
