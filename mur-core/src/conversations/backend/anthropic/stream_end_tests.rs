@@ -86,11 +86,23 @@ async fn an_unterminated_error_event_still_gives_its_reason() {
     assert_failed(error, "overloaded_error: Overloaded");
 }
 
-/// An error is final even when the usage arrived first.
+/// An error is final even when the usage arrived first. The usage is dropped:
+/// telemetry records a call that reports usage as a success.
 #[tokio::test]
 async fn an_error_event_after_the_usage_is_an_error() {
-    let (_, _, error) = run(sse(&[TEXT, END, OVERLOADED])).await;
+    let (_, usage, error) = run(sse(&[TEXT, END, OVERLOADED])).await;
+    assert!(usage.is_none());
     assert_failed(error, "overloaded_error: Overloaded");
+}
+
+/// `event: error` is enough to know that the answer failed.
+#[tokio::test]
+async fn an_error_event_cut_off_part_way_is_an_error() {
+    for data in ["", "data: ", &format!("data: {}", &OVERLOADED[..50])] {
+        let body = format!("{}event: error\n{data}", sse(&[TEXT, END]));
+        let (_, _, error) = run(body).await;
+        assert_failed(error, "unknown error");
+    }
 }
 
 #[tokio::test]
@@ -133,4 +145,18 @@ async fn a_stream_cut_off_after_the_answer_ended_is_complete() {
     }
     let (_, _, error) = run(format!("{}data: {STOP}", sse(&[TEXT]))).await;
     assert!(error.is_none(), "{error:?}");
+}
+
+#[tokio::test]
+async fn text_in_an_unterminated_last_event_is_kept() {
+    let (text, _, error) = run(format!("{}data: {TEXT}", sse(&[TEXT]))).await;
+    assert_eq!(text, "halfhalf");
+    assert_failed(error, "closed before the answer was complete");
+}
+
+#[tokio::test]
+async fn an_empty_usage_does_not_end_the_answer() {
+    let (_, usage, error) = run(sse(&[TEXT, r#"{"type":"message_delta","usage":null}"#])).await;
+    assert!(usage.is_none());
+    assert_failed(error, "closed before the answer was complete");
 }
