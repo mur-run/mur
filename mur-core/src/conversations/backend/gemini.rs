@@ -10,6 +10,8 @@ use async_trait::async_trait;
 use reqwest::header::HeaderValue;
 use serde::{Deserialize, Serialize};
 
+use mur_agent_runtime::sandbox::reqwest_guard::error_with_origin;
+
 use super::{BackendError, ChatBackend, ChatRequest, ChatResponse, ChatStream, Usage};
 
 pub struct GeminiBackend {
@@ -31,6 +33,11 @@ impl GeminiBackend {
             api_key: api_key.trim().into(),
             http,
         }
+    }
+
+    /// `error` without this backend's key or the secrets in its endpoint.
+    fn mask(&self, error: BackendError) -> BackendError {
+        error.masked(&self.endpoint, Some(&self.api_key))
     }
 
     fn key_header(&self) -> Result<HeaderValue, BackendError> {
@@ -126,9 +133,11 @@ impl ChatBackend for GeminiBackend {
             .json(&body)
             .send()
             .await
-            .map_err(|source| BackendError::Network {
-                provider: "gemini",
-                source,
+            .map_err(|source| {
+                self.mask(BackendError::Network {
+                    provider: "gemini",
+                    source,
+                })
             })?;
 
         let status = resp.status();
@@ -137,12 +146,12 @@ impl ChatBackend for GeminiBackend {
         }
         if !status.is_success() {
             let raw_body = resp.text().await.unwrap_or_default();
-            return Err(map_error(status, &raw_body, req.model));
+            return Err(self.mask(map_error(status, &raw_body, req.model)).into());
         }
 
         let parsed: ApiResponse = resp.json().await.map_err(|e| BackendError::BadResponse {
             provider: "gemini",
-            message: format!("json parse: {e}"),
+            message: format!("json parse: {}", error_with_origin(&e)),
         })?;
 
         let text = parsed
@@ -195,33 +204,29 @@ impl ChatBackend for GeminiBackend {
     }
 }
 
-fn map_error(status: reqwest::StatusCode, raw_body: &str, model: &str) -> anyhow::Error {
+fn map_error(status: reqwest::StatusCode, raw_body: &str, model: &str) -> BackendError {
     use reqwest::StatusCode;
     match status {
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
             // Gemini returns 403 for bad/missing API key (not 401 like Anthropic/OpenAI)
-            BackendError::Unauthorized { provider: "gemini" }.into()
+            BackendError::Unauthorized { provider: "gemini" }
         }
         StatusCode::TOO_MANY_REQUESTS => BackendError::RateLimited {
             provider: "gemini",
             retry_after_secs: None,
-        }
-        .into(),
+        },
         StatusCode::NOT_FOUND => BackendError::ModelNotFound {
             provider: "gemini",
             model: model.into(),
-        }
-        .into(),
+        },
         s if s.is_server_error() => BackendError::ServerError {
             provider: "gemini",
             status: s.as_u16(),
-        }
-        .into(),
+        },
         _ => BackendError::BadResponse {
             provider: "gemini",
             message: format!("HTTP {status}: {raw_body}"),
-        }
-        .into(),
+        },
     }
 }
 

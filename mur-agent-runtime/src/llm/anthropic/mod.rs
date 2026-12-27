@@ -161,7 +161,7 @@ fn warn_if_oauth_key_misconfigured(api_key: &str, base_url: &str) {
                 return;
             }
             tracing::warn!(
-                base_url = %base_url,
+                base_url = %crate::sandbox::reqwest_guard::url_origin(base_url),
                 "ANTHROPIC_API_KEY looks like an OAuth subscription token (sk-ant-oat*), \
                  but base URL is api.anthropic.com — Anthropic will reject the request. \
                  Point ANTHROPIC_BASE_URL at a local OAuth bridge, which supplies its \
@@ -174,7 +174,7 @@ fn warn_if_oauth_key_misconfigured(api_key: &str, base_url: &str) {
                 return;
             }
             tracing::warn!(
-                base_url = %base_url,
+                base_url = %crate::sandbox::reqwest_guard::url_origin(base_url),
                 "ANTHROPIC_API_KEY is an OAuth subscription token (sk-ant-oat*) pointed at \
                  a loopback bridge. The bridge attaches its own Claude Code credential and \
                  drops this one, so this key is never sent and this model entry is not an \
@@ -262,6 +262,24 @@ impl AnthropicClient {
             AnthropicAuth::ApiKey(key) => request.header("x-api-key", key),
             AnthropicAuth::None => request,
         }
+    }
+
+    /// The key, if this client sends one.
+    fn secrets(&self) -> Vec<&str> {
+        match &self.auth {
+            AnthropicAuth::ApiKey(key) => vec![key],
+            AnthropicAuth::None => vec![],
+        }
+    }
+
+    /// `error` without this client's key or the secrets in its base URL.
+    fn mask(&self, error: LlmError) -> LlmError {
+        error.masked(&self.base_url, &self.secrets())
+    }
+
+    /// The same for text from the server that is not an error yet.
+    fn mask_text(&self, text: &str) -> String {
+        crate::sandbox::reqwest_guard::error_body(text, &self.base_url, &self.secrets())
     }
 
     /// Convenience constructor reading API key from `ANTHROPIC_API_KEY`.
@@ -476,13 +494,14 @@ impl LlmClient for AnthropicClient {
         let headers = resp.headers().clone();
         let body_text = resp.text().await.map_err(|e| LlmError::from_reqwest(&e))?;
         if !status.is_success() {
-            tracing::warn!(status = %status, body = %body_text, "anthropic non-2xx");
-            return Err(map_anthropic_error(status.as_u16(), &body_text, &headers));
+            let error = self.mask(map_anthropic_error(status.as_u16(), &body_text, &headers));
+            tracing::warn!(status = %status, body = %self.mask_text(&body_text), "anthropic non-2xx");
+            return Err(error);
         }
         let v: serde_json::Value = serde_json::from_str(&body_text)
             .map_err(|e| LlmError::Http(format!("parse response: {e}")))?;
 
-        let (text, tool_calls, stop_reason) = parse_response_body(&v)?;
+        let (text, tool_calls, stop_reason) = parse_response_body(&v).map_err(|e| self.mask(e))?;
         let mut usage = Usage::default();
         usage.merge(&v["usage"]);
         Ok(usage.into_response(text, self.model.clone(), tool_calls, stop_reason))
@@ -517,7 +536,7 @@ impl LlmClient for AnthropicClient {
         if !status.is_success() {
             let headers = resp.headers().clone();
             let body_text = resp.text().await.unwrap_or_default();
-            return Err(map_anthropic_error(status.as_u16(), &body_text, &headers));
+            return Err(self.mask(map_anthropic_error(status.as_u16(), &body_text, &headers)));
         }
 
         // Anthropic streams SSE: `event: <type>` + `data: {json}`. Each data
@@ -565,7 +584,9 @@ impl LlmClient for AnthropicClient {
                 }
             }
         }
-        finish_stream(acc, self.model.clone(), interrupted)
+        // Masked here: `finish_stream` puts it inside a message of MUR's own.
+        acc.diag.error = acc.diag.error.map(|e| self.mask_text(&e));
+        finish_stream(acc, self.model.clone(), interrupted).map_err(|e| self.mask(e))
     }
 }
 

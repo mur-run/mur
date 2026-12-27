@@ -13,6 +13,7 @@ pub mod telemetry;
 
 use anyhow::Result;
 use futures::stream::Stream;
+use mur_agent_runtime::sandbox::reqwest_guard::error_body;
 use serde::Serialize;
 use std::pin::Pin;
 
@@ -165,6 +166,26 @@ pub enum BackendError {
 }
 
 impl BackendError {
+    /// The same error without `api_key` or the secrets in `endpoint`. A server
+    /// may repeat either in its reply, and reqwest prints the URL it called.
+    fn masked(self, endpoint: &str, api_key: Option<&str>) -> Self {
+        match self {
+            Self::Network { provider, source } => {
+                let origin = source.url().map(|url| url.origin().ascii_serialization());
+                let source = match origin.and_then(|o| reqwest::Url::parse(&o).ok()) {
+                    Some(origin) => source.with_url(origin),
+                    None => source.without_url(),
+                };
+                Self::Network { provider, source }
+            }
+            Self::BadResponse { provider, message } => Self::BadResponse {
+                provider,
+                message: error_body(&message, endpoint, api_key.as_slice()),
+            },
+            other => other,
+        }
+    }
+
     /// The error for a redirect the client refused to follow, or `None` when
     /// `resp` is not one.
     fn refused_redirect(provider: &'static str, resp: &reqwest::Response) -> Option<Self> {
@@ -177,6 +198,9 @@ impl BackendError {
         })
     }
 }
+
+#[cfg(test)]
+mod error_secrets_tests;
 
 #[cfg(test)]
 mod tests {

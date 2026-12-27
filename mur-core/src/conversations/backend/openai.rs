@@ -8,6 +8,8 @@ use anyhow::Result;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
+use mur_agent_runtime::sandbox::reqwest_guard::error_with_origin;
+
 use super::{BackendError, ChatBackend, ChatRequest, ChatResponse, ChatStream, Usage};
 
 const DEFAULT_MAX_TOKENS: u32 = 4096;
@@ -56,6 +58,11 @@ impl OpenAIBackend {
     /// that `endpoint` is on this machine — see `factory::openai_api_key`.
     pub(super) fn authless(endpoint: &str, timeout: Duration) -> Self {
         Self::with_key(endpoint, None, timeout)
+    }
+
+    /// `error` without this backend's key or the secrets in its endpoint.
+    fn mask(&self, error: BackendError) -> BackendError {
+        error.masked(&self.endpoint, self.api_key.as_deref())
     }
 
     fn with_key(endpoint: &str, api_key: Option<String>, timeout: Duration) -> Self {
@@ -177,9 +184,11 @@ impl ChatBackend for OpenAIBackend {
             .json(&body)
             .send()
             .await
-            .map_err(|source| BackendError::Network {
-                provider: "openai",
-                source,
+            .map_err(|source| {
+                self.mask(BackendError::Network {
+                    provider: "openai",
+                    source,
+                })
             })?;
 
         let status = resp.status();
@@ -188,12 +197,12 @@ impl ChatBackend for OpenAIBackend {
         }
         if !status.is_success() {
             let raw_body = resp.text().await.unwrap_or_default();
-            return Err(map_error(status, &raw_body, req.model));
+            return Err(self.mask(map_error(status, &raw_body, req.model)).into());
         }
 
         let parsed: ApiResponse = resp.json().await.map_err(|e| BackendError::BadResponse {
             provider: "openai",
-            message: format!("json parse: {e}"),
+            message: format!("json parse: {}", error_with_origin(&e)),
         })?;
 
         let text = parsed
@@ -232,30 +241,26 @@ impl ChatBackend for OpenAIBackend {
     }
 }
 
-fn map_error(status: reqwest::StatusCode, raw_body: &str, model: &str) -> anyhow::Error {
+fn map_error(status: reqwest::StatusCode, raw_body: &str, model: &str) -> BackendError {
     use reqwest::StatusCode;
     match status {
-        StatusCode::UNAUTHORIZED => BackendError::Unauthorized { provider: "openai" }.into(),
+        StatusCode::UNAUTHORIZED => BackendError::Unauthorized { provider: "openai" },
         StatusCode::TOO_MANY_REQUESTS => BackendError::RateLimited {
             provider: "openai",
             retry_after_secs: None,
-        }
-        .into(),
+        },
         StatusCode::NOT_FOUND => BackendError::ModelNotFound {
             provider: "openai",
             model: model.into(),
-        }
-        .into(),
+        },
         s if s.is_server_error() => BackendError::ServerError {
             provider: "openai",
             status: s.as_u16(),
-        }
-        .into(),
+        },
         _ => BackendError::BadResponse {
             provider: "openai",
             message: format!("HTTP {status}: {raw_body}"),
-        }
-        .into(),
+        },
     }
 }
 
