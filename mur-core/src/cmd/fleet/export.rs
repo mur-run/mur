@@ -164,18 +164,25 @@ pub(crate) fn add_member_exports(
             .with_context(|| format!("read profile {}", profile.display()))?;
         let mut parsed: mur_common::AgentProfile = serde_yaml::from_slice(&body)
             .with_context(|| format!("parse profile {}", profile.display()))?;
-        let mut changed = !mur_common::clone_url::sanitize_fetch_refs(&mut parsed).is_empty();
+        let mut left_out = mur_common::clone_url::sanitize_fetch_refs(&mut parsed);
         let notifications = &mut parsed.notifications;
-        for targets in [
-            &mut notifications.on_task_complete,
-            &mut notifications.on_error,
-            &mut notifications.on_shutdown,
+        for (event, targets) in [
+            ("on_task_complete", &mut notifications.on_task_complete),
+            ("on_error", &mut notifications.on_error),
+            ("on_shutdown", &mut notifications.on_shutdown),
         ] {
             let before = targets.len();
             targets.retain(|t| !t.is_secretful());
-            changed |= targets.len() != before;
+            let removed = before - targets.len();
+            if removed > 0 {
+                left_out.push(format!("{removed} notifications.{event} target(s)"));
+            }
         }
-        if changed {
+        if !left_out.is_empty() {
+            eprintln!(
+                "  ⚠ {canon}: left out of the export: {}",
+                left_out.join(", ")
+            );
             body = serde_yaml::to_string(&parsed)
                 .with_context(|| format!("serialize profile for '{canon}'"))?
                 .into_bytes();
