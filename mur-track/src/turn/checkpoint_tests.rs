@@ -60,7 +60,7 @@ fn round_trip_brings_back_bytes_dirs_and_modes() {
             .unwrap();
         std::fs::remove_dir_all(t.path().join("d")).unwrap();
         std::fs::remove_file(t.path().join("a.txt")).unwrap();
-        t.restore(&id).unwrap();
+        t.restore(&id, true).unwrap();
         assert_eq!(read(t.path().join("d/x")), "xx");
         assert_eq!(read(t.path().join("d/sub/y")), "yyy");
         assert_eq!(read(t.path().join("a.txt")), "a");
@@ -109,12 +109,12 @@ fn a_missing_path_is_recorded_and_not_created() {
     t.checkpoint("mix", &at(&t, &["a.txt", "nope"]), CAP)
         .unwrap();
     std::fs::remove_file(t.path().join("a.txt")).unwrap();
-    t.restore("mix").unwrap();
+    t.restore("mix", true).unwrap();
     assert_eq!(read(t.path().join("a.txt")), "a");
     assert!(!t.path().join("nope").exists());
     t.checkpoint("none", &at(&t, &["nope", "no/pe"]), CAP)
         .unwrap();
-    t.restore("none").unwrap();
+    t.restore("none", true).unwrap();
     assert!(!t.path().join("no").exists());
 }
 
@@ -142,7 +142,10 @@ fn a_bad_id_or_an_outside_path_is_refused() {
             matches!(r, Err(CheckpointError::InvalidId(_))),
             "{id:?} {r:?}"
         );
-        assert!(matches!(t.restore(id), Err(CheckpointError::InvalidId(_))));
+        assert!(matches!(
+            t.restore(id, true),
+            Err(CheckpointError::InvalidId(_))
+        ));
     }
     for bad in [
         p.join("a.txt"),
@@ -191,7 +194,10 @@ fn restore_refuses_a_parent_that_became_a_symlink() {
     std::fs::create_dir(&elsewhere).unwrap();
     std::fs::remove_dir_all(t.path().join("d")).unwrap();
     std::os::unix::fs::symlink(&elsewhere, t.path().join("d")).unwrap();
-    assert!(matches!(t.restore("h1"), Err(CheckpointError::Symlink(_))));
+    assert!(matches!(
+        t.restore("h1", true),
+        Err(CheckpointError::Symlink(_))
+    ));
     assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
 }
 
@@ -212,4 +218,73 @@ fn the_mode_survives_reopen_and_an_old_sentinel_is_unsupported() {
     assert_eq!(old.clone_mode(), None);
     let r = old.checkpoint("h1", &at(&t, &["d"]), CAP);
     assert!(matches!(r, Err(CheckpointError::Unsupported)), "{r:?}");
+}
+
+/// Content written after the released delete is not the reviewer's to lose.
+#[test]
+fn restore_refuses_to_replace_newer_content_unless_told_to() {
+    let (_td, p) = repo();
+    for mode in modes() {
+        let t = track(&p, mode);
+        t.checkpoint("h1", &at(&t, &["d", "a.txt"]), CAP).unwrap();
+        std::fs::remove_dir_all(t.path().join("d")).unwrap();
+        std::fs::remove_file(t.path().join("a.txt")).unwrap();
+        std::fs::create_dir(t.path().join("d")).unwrap();
+        std::fs::write(t.path().join("d/x"), "new").unwrap();
+        std::fs::write(t.path().join("d/extra"), "more").unwrap();
+        match t.restore("h1", false) {
+            Err(CheckpointError::Changed(c)) => {
+                assert_eq!(c, [PathBuf::from("d/extra"), PathBuf::from("d/x")]);
+            }
+            r => panic!("{r:?}"),
+        }
+        assert_eq!(read(t.path().join("d/x")), "new");
+        assert!(!t.path().join("a.txt").exists(), "nothing half restored");
+
+        t.restore("h1", true).unwrap();
+        assert_eq!(read(t.path().join("d/x")), "xx");
+        assert_eq!(read(t.path().join("a.txt")), "a");
+        assert!(!t.path().join("d/extra").exists());
+        t.destroy().unwrap();
+    }
+}
+
+/// A delete that only got part of the way leaves nothing new to protect.
+#[test]
+fn unchanged_leftovers_do_not_block_a_restore() {
+    let (_td, p) = repo();
+    let t = track(&p, TreeClone::Copy);
+    t.checkpoint("h1", &at(&t, &["d"]), CAP).unwrap();
+    std::fs::remove_file(t.path().join("d/sub/y")).unwrap();
+    t.restore("h1", false).unwrap();
+    assert_eq!(read(t.path().join("d/sub/y")), "yyy");
+}
+
+#[test]
+fn a_restore_that_fails_midway_puts_the_current_content_back() {
+    let (_td, p) = repo();
+    let t = track(&p, TreeClone::Copy);
+    t.checkpoint("h1", &at(&t, &["a.txt", "d"]), CAP).unwrap();
+    std::fs::write(t.path().join("a.txt"), "newer").unwrap();
+    std::fs::write(t.path().join("d/x"), "new").unwrap();
+    let before = t.diff_files().unwrap();
+    // The copy of `d/sub/y` fails after `a.txt` and `d/x` were copied.
+    let saved = git_dir(&t).join(CHECKPOINT_DIR).join("h1/files/d/sub/y");
+    std::fs::remove_file(saved).unwrap();
+    t.restore("h1", true).unwrap_err();
+    assert_eq!(read(t.path().join("a.txt")), "newer");
+    assert_eq!(read(t.path().join("d/x")), "new");
+    assert_eq!(read(t.path().join("d/sub/y")), "yyy");
+    assert_eq!(t.diff_files().unwrap(), before, "nothing left behind");
+}
+
+#[test]
+fn a_track_is_open_until_its_owner_releases_it() {
+    let (_td, p) = repo();
+    let t = track(&p, TreeClone::Copy);
+    assert!(t.is_open());
+    t.release().unwrap();
+    assert!(!t.is_open());
+    set_owner(&t, &format!("{{\"pid\":{DEAD_PID}}}"));
+    assert!(!t.is_open(), "its runtime died");
 }

@@ -78,6 +78,7 @@ impl Rig {
                                 reason: "asked".into(),
                                 blast_radius: BlastRadius::TurnTrack,
                                 snapshot_id: None,
+                                track: None,
                                 turn: None,
                                 latency_ms: 1,
                             },
@@ -163,6 +164,8 @@ async fn a_release_checkpoints_then_runs_and_writes_one_row() {
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0].idempotency_key, Some(format!("hitl-review:{id}")));
     assert_eq!(rows[0].payload["reviewer_verdict"]["snapshot_id"], id);
+    let logged = r.store.release(&id).unwrap().unwrap();
+    assert_eq!(logged.track_path(), Some(r.track()));
     assert_eq!(r.store.lookup(&hash).await, None, "never remembered");
 
     let entry = r.w.runner.releases().get(&id).expect("undo can find it");
@@ -172,7 +175,7 @@ async fn a_release_checkpoints_then_runs_and_writes_one_row() {
     let name = r.track().file_name().unwrap().to_str().unwrap().to_string();
     mur_track::TurnTrack::open(&project, &name)
         .unwrap()
-        .restore(&entry.snapshot_id)
+        .restore(&entry.snapshot_id, false)
         .unwrap();
     assert_eq!(std::fs::read_to_string(file).unwrap(), "obj");
 }
@@ -257,7 +260,30 @@ async fn undo_restores_trips_and_then_names_the_turn_undo() {
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "obj");
     assert!(r.store.reviewer_tripped("m").unwrap());
 
+    // Written since: kept, and named, until the owner says to replace it.
+    std::fs::write(&file, "newer").unwrap();
+    let e = format!("{:?}", undo(&id, valid).await.unwrap_err());
+    assert!(e.contains("a.o") && e.contains("--force"), "{e}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "newer");
+    let forced = serde_json::json!({ "hitl_id": id, "force": true });
+    let ctx = RequestContext {
+        answer_proof: valid,
+        ..RequestContext::none()
+    };
+    h.handle(Some(forced), &ctx).await.expect("forced");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "obj");
+
+    // The turn is over and its undo could not be saved: no undo is named.
     r.w.runner.releases().drop_turn("t1");
+    let track = crate::tools::guarded::open_track(&r.track()).unwrap();
+    track.release().unwrap();
+    let e = format!("{:?}", undo(&id, valid).await.unwrap_err());
+    assert!(e.contains("not applied to the project"), "{e}");
+    assert!(!e.contains("mur agent turn undo"), "{e}");
+
+    mur_track::UndoStore::new(&r.home.path().join("agents/qa"))
+        .snapshot("t1", track.project(), track.path(), &[])
+        .unwrap();
     let e = format!("{:?}", undo(&id, valid).await.unwrap_err());
     assert!(e.contains("mur agent turn undo qa t1"), "{e}");
 

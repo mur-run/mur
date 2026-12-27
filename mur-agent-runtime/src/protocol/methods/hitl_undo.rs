@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use mur_common::hitl::reviewer::breaker::BreakerTrigger;
+use mur_track::turn::checkpoint::CheckpointError;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -13,6 +14,7 @@ use super::hitl_shadow::check_proof;
 use crate::hitl::authority::ApprovalAuthority;
 use crate::hitl::release_map::ReleaseMap;
 use crate::hitl::store::ChannelDecisionStore;
+use crate::hitl::undo_route::{UndoRoute, undo_route};
 use crate::protocol::a2a_server::{HandlerError, MethodHandler, RequestContext};
 
 pub struct HitlUndoHandler {
@@ -24,6 +26,9 @@ pub struct HitlUndoHandler {
 #[derive(Deserialize)]
 struct UndoParams {
     hitl_id: String,
+    /// Replace content written after the release.
+    #[serde(default)]
+    force: bool,
 }
 
 #[async_trait]
@@ -44,24 +49,40 @@ impl MethodHandler for HitlUndoHandler {
                 Some(&q.hitl_id),
             )?;
             let Some(open) = open else {
-                let turn = release.turn.as_deref().unwrap_or("<turn>");
-                anyhow::bail!(
-                    "that turn has ended, so its checkpoint is gone; undo the whole turn with \
-                     `mur agent turn undo {} {turn}`",
-                    store.agent()
-                );
+                match undo_route(&store.agent_home(), &q.hitl_id, &release) {
+                    r @ UndoRoute::Turn(_) => anyhow::bail!(
+                        "that turn has ended; undo the whole turn with `{}`",
+                        r.command(store.agent(), &q.hitl_id).unwrap_or_default()
+                    ),
+                    r => anyhow::bail!(
+                        "that turn has ended and cannot be undone: {}",
+                        r.note()
+                            .unwrap_or_else(|| "this runtime no longer has it open".into())
+                    ),
+                }
             };
-            restore(&open.track_path, &open.snapshot_id)?;
+            restore(&open.track_path, &open.snapshot_id, q.force).map_err(|e| match e
+                .downcast_ref::<CheckpointError>(
+            ) {
+                Some(CheckpointError::Changed(_)) => anyhow::anyhow!(
+                    "nothing was restored, because files were {e}. To replace them with the \
+                         deleted ones, run `mur agent hitl {} undo {} --force`. The reviewer is \
+                         now off either way",
+                    store.agent(),
+                    q.hitl_id
+                ),
+                _ => e,
+            })?;
             Ok(json!({ "restored": true }))
         })
         .await
     }
 }
 
-fn restore(track: &Path, id: &str) -> anyhow::Result<()> {
+fn restore(track: &Path, id: &str, force: bool) -> anyhow::Result<()> {
     crate::tools::guarded::open_track(track)
         .map_err(anyhow::Error::msg)?
-        .restore(id)?;
+        .restore(id, force)?;
     Ok(())
 }
 

@@ -26,6 +26,10 @@ impl ChannelDecisionStore {
         &self.agent
     }
 
+    pub fn agent_home(&self) -> std::path::PathBuf {
+        self.mur_home.join("agents").join(&self.agent)
+    }
+
     /// The verdict of the release `hitl_id`, from its signed row.
     pub fn release(&self, hitl_id: &str) -> Result<Option<ReviewerVerdict>> {
         let svc = ChannelService::open(&self.mur_home)?;

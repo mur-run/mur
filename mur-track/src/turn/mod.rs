@@ -378,6 +378,18 @@ impl TurnTrack {
         )
     }
 
+    /// Whether the turn that owns this track is still running: not released,
+    /// and its runtime is alive.
+    pub fn is_open(&self) -> bool {
+        let Some(name) = self.path.file_name() else {
+            return false;
+        };
+        common_git_dir(&self.project)
+            .ok()
+            .and_then(|d| reclaim::read_owner(&d.join("worktrees").join(name)))
+            .is_some_and(|o| !o.released && mur_common::lock_file::pid_alive(o.pid))
+    }
+
     /// Remove the worktree and its registration. Branches and commits made
     /// in the track survive; a detached-HEAD commit without a branch does not
     /// (its reflog lives in the worktree's git dir).

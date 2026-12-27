@@ -1,20 +1,24 @@
 //! `mur agent hitl <agent> undo` and `… reviewer-status` (reviewer spec §6, §8).
 
 use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::Result;
+use mur_agent_runtime::hitl::store::ChannelDecisionStore;
 use mur_common::hitl::reviewer::breaker::{BreakerTrigger, HitlReviewerBreakerTripped};
 use mur_common::hitl::reviewer::config;
+use mur_common::identity::AgentIdentity;
+use mur_common::lock_file::{SentinelProbe, probe_sentinel};
 use serde_json::json;
 
 use super::hitl_releases::{read_log, signed};
 use super::{load_profile_at, resolve_mur_home};
 use crate::a2a_dial::{canonicalize_agent_name, dial_answer};
 
-pub fn cmd_hitl_undo(agent: &str, hitl_id: &str) -> Result<()> {
+pub fn cmd_hitl_undo(agent: &str, hitl_id: &str, force: bool) -> Result<()> {
     let home = resolve_mur_home()?;
     let name = canonicalize_agent_name(&home, agent);
-    let p = json!({ "hitl_id": hitl_id });
+    let p = json!({ "hitl_id": hitl_id, "force": force });
     dial_answer(&home, &name, mur_common::hitl::HITL_UNDO_METHOD, p)?;
     println!("restored; the reviewer is now off for '{name}'");
     Ok(())
@@ -25,7 +29,26 @@ pub fn cmd_hitl_undo(agent: &str, hitl_id: &str) -> Result<()> {
 /// nothing when the reviewer released nothing in that turn. Never an error: a
 /// trip that cannot be recorded must not stop the files being restored.
 pub(super) fn trip_for_undone_turn(home: &Path, agent: &str, turn: &str) -> Vec<String> {
-    trip_with(home, agent, turn, |p| {
+    trip_with(home, agent, turn, |model, hitl_id| {
+        // A stopped agent's log is ours to write while we hold its sentinel;
+        // otherwise its runtime is the only writer.
+        let dir = home.join("agents").join(agent);
+        if let SentinelProbe::Free(_held) = probe_sentinel(&dir) {
+            let identity = AgentIdentity::load(&dir)?;
+            let version = crate::channel_writer::read_key_version(&dir);
+            return ChannelDecisionStore::new(
+                home.to_path_buf(),
+                agent.into(),
+                Arc::new(identity),
+                version,
+            )
+            .trip_reviewer(model, "", BreakerTrigger::UserUndo, Some(hitl_id));
+        }
+        let p = json!({
+            "model_id": model,
+            "trigger": BreakerTrigger::UserUndo,
+            "hitl_id": hitl_id,
+        });
         dial_answer(home, agent, mur_common::hitl::HITL_REVIEWER_TRIP_METHOD, p).map(|_| ())
     })
 }
@@ -34,7 +57,7 @@ fn trip_with(
     home: &Path,
     agent: &str,
     turn: &str,
-    record: impl Fn(serde_json::Value) -> Result<()>,
+    record: impl Fn(&str, &str) -> Result<()>,
 ) -> Vec<String> {
     let releases = match super::hitl_releases::released_in_turn(home, agent, turn) {
         Ok(r) => r,
@@ -48,12 +71,7 @@ fn trip_with(
     releases
         .into_iter()
         .map(|(model, hitl_id)| {
-            let p = json!({
-                "model_id": model,
-                "trigger": BreakerTrigger::UserUndo,
-                "hitl_id": hitl_id,
-            });
-            match record(p) {
+            match record(&model, &hitl_id) {
                 Ok(()) => format!("the reviewer ({model}) is now off for '{agent}'"),
                 // `hitl undo` records the trip even after its turn has ended.
                 Err(e) => format!(

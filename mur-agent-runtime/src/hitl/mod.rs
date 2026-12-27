@@ -17,6 +17,7 @@ pub mod shim_ticket;
 pub mod ssh;
 pub mod ssh_gate;
 pub mod store;
+pub mod undo_route;
 
 pub use ssh::ssh_action_hash;
 

@@ -31,10 +31,14 @@ pub enum AgentHitlAction {
     },
     /// Undo one call the approval reviewer released: puts back what it
     /// deleted, and switches the reviewer off for this agent. Works while the
-    /// turn is still running; afterwards it names the turn undo.
+    /// turn is still running; afterwards it names the turn undo. Refuses when
+    /// something new was written at a deleted path since.
     Undo {
         /// Id shown with the release
         hitl_id: String,
+        /// Replace what was written at those paths after the release
+        #[arg(long)]
+        force: bool,
     },
     // No subcommand here may be called `reviewer`: clap matches a subcommand
     // name before the AGENT positional, which hid every agent of that name

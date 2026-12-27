@@ -112,6 +112,7 @@ impl GuardedToolCall {
             let mut verdict = r.verdict;
             verdict.snapshot_id = Some(snapshot_id.clone());
             verdict.turn = Some(turn.clone());
+            verdict.set_track(&root);
             store
                 .record_review_checked(&HitlResponse {
                     hitl_id: r.hitl_id.clone(),

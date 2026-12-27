@@ -52,7 +52,7 @@ pub(super) fn write_owner(git_dir: &Path, owner: &Owner) -> Result<()> {
     Ok(())
 }
 
-fn read_owner(git_dir: &Path) -> Option<Owner> {
+pub(super) fn read_owner(git_dir: &Path) -> Option<Owner> {
     serde_json::from_slice(&std::fs::read(git_dir.join(OWNER_FILE)).ok()?).ok()
 }
 

@@ -152,6 +152,7 @@ pub(crate) async fn review(
         reason: reply.reason.chars().take(MAX_REASON_CHARS).collect(),
         blast_radius: reply.blast_radius,
         snapshot_id: None,
+        track: None,
         turn: None,
         latency_ms,
     };

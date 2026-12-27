@@ -13,6 +13,7 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use mur_agent_runtime::hitl::integrity;
+use mur_agent_runtime::hitl::undo_route::{UndoRoute, undo_route};
 use mur_channel::ChannelStore;
 use mur_common::agent::HITL_CHANNEL_FILE;
 use mur_common::channel::{ChannelEvent, EventKind};
@@ -69,8 +70,14 @@ pub struct ReviewerRelease {
     /// The reviewer's reason; `None` on a row that carries no verdict.
     pub reason: Option<String>,
     pub turn: Option<String>,
-    /// The command that undoes it, by whether its turn has ended.
+    /// The command that undoes it, by whether its turn has ended. `None` =
+    /// no command does, and `undo_note` says why.
     pub undo: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub undo_note: Option<String>,
+    /// What `name_undo` decides from.
+    #[serde(skip)]
+    pub verdict: Option<ReviewerVerdict>,
     /// Files `mur agent turn undo` would leave alone, with why.
     pub not_restorable: Vec<String>,
 }
@@ -176,8 +183,10 @@ pub fn reviewer_releases(
             at: r.issued_at,
             label: r.label,
             turn: r.reviewer_verdict.as_ref().and_then(|v| v.turn.clone()),
-            reason: r.reviewer_verdict.map(|v| v.reason),
+            reason: r.reviewer_verdict.as_ref().map(|v| v.reason.clone()),
             undo: None,
+            undo_note: None,
+            verdict: r.reviewer_verdict,
             not_restorable: Vec::new(),
         })
         .collect();
@@ -208,17 +217,23 @@ pub(super) fn released_in_turn(
     Ok(found.into_iter().collect())
 }
 
-/// Say which undo applies to each row: the turn's, once its manifest exists
-/// (it was promoted), else the release's own checkpoint.
+/// Say which undo works for each row, or why none does.
 fn name_undo(rows: &mut [ReviewerRelease], agent: &str, agent_home: &Path) {
     let store = mur_track::UndoStore::new(agent_home);
     for r in rows {
-        let ended = r.turn.as_deref().and_then(|t| store.load(t).ok().flatten());
-        r.undo = Some(match (&ended, &r.turn) {
-            (Some(_), Some(t)) => format!("mur agent turn undo {agent} {t}"),
-            _ => format!("mur agent hitl {agent} undo {}", r.hitl_id),
-        });
-        r.not_restorable = ended
+        let route = match &r.verdict {
+            Some(v) => undo_route(agent_home, &r.hitl_id, v),
+            None => UndoRoute::Release,
+        };
+        r.undo = route.command(agent, &r.hitl_id);
+        r.undo_note = route.note();
+        let UndoRoute::Turn(turn) = &route else {
+            continue;
+        };
+        r.not_restorable = store
+            .load(turn)
+            .ok()
+            .flatten()
             .iter()
             .flat_map(|m| &m.entries)
             .filter(|e| e.kind == mur_track::undo::EntryKind::Skipped)
@@ -495,6 +510,9 @@ fn render_releases(rows: &[ReviewerRelease], now: DateTime<Utc>) -> String {
         }
         if let Some(undo) = &r.undo {
             out += &format!("{:<8}  undo: {}\n", "", printable(undo));
+        }
+        if let Some(note) = &r.undo_note {
+            out += &format!("{:<8}  undo: none; {}\n", "", printable(note));
         }
         for f in &r.not_restorable {
             out += &format!("{:<8}  undo leaves alone: {}\n", "", printable(f));

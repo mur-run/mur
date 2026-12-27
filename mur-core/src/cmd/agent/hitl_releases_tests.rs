@@ -100,6 +100,7 @@ fn verdict(hitl_id: &str, decision: Decision, bytes: Option<u64>) -> HitlShadowV
             reason: "user asked to clean the build".into(),
             blast_radius: BlastRadius::TurnTrack,
             snapshot_id: None,
+            track: None,
             turn: None,
             latency_ms: 40,
         },
@@ -373,6 +374,8 @@ fn releases_json_shape_is_pinned() {
         reason: Some("user asked".into()),
         turn: Some("t1".into()),
         undo: Some("mur agent hitl qa undo h9".into()),
+        undo_note: None,
+        verdict: None,
         not_restorable: vec!["dist/.key: redacted".into()],
     }];
     pin("hitl_releases_releases_json", &rows);
@@ -538,4 +541,82 @@ mod skip_report {
     }
 
     const NO_SKIP_ROWS_FOR_TEST: &str = "no shadow skip records yet\n";
+}
+
+/// One release in turn `t1`, and what the list says about undoing it as the
+/// turn runs, ends without a saved undo, is swept, or ends with one.
+#[test]
+fn the_undo_named_is_one_that_works() {
+    let f = Fixture::new();
+    let project = f.home.join("proj");
+    std::fs::create_dir(&project).unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "i",
+        ],
+    ] {
+        let mut git = std::process::Command::new("git");
+        assert!(
+            git.args(args)
+                .current_dir(&project)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let track =
+        mur_track::TurnTrack::create(&project, "turn-t1", mur_track::TreeClone::Copy).unwrap();
+    std::fs::write(track.path().join("a.o"), "obj").unwrap();
+    track
+        .checkpoint("h1", &[track.path().join("a.o")], 1 << 20)
+        .unwrap();
+    let mut v = verdict("h1", Decision::Allow, None).verdict;
+    v.turn = Some("t1".into());
+    v.set_track(track.path());
+    f.store()
+        .record_review_checked(&HitlResponse {
+            reviewer_verdict: Some(v),
+            hitl_id: "h1".into(),
+            action_hash: "hash-h1".into(),
+            allow: true,
+            reason: String::new(),
+            surface: REVIEWER_SURFACE.into(),
+            issued_at: Some(Utc::now()),
+            label: Some("bash: rm a.o".into()),
+        })
+        .unwrap();
+
+    let out = f.report(false, false);
+    assert!(out.contains("undo: mur agent hitl qa undo h1"), "{out}");
+
+    track.release().unwrap();
+    let out = f.report(false, false);
+    assert!(!out.contains("undo: mur"), "{out}");
+    assert!(out.contains("not applied to the project"), "{out}");
+    assert!(out.contains("turn-t1"), "where the work is: {out}");
+    assert!(
+        out.contains("hitl-checkpoints"),
+        "where the deleted files are: {out}"
+    );
+
+    let (root, path) = (track.project().to_path_buf(), track.path().to_path_buf());
+    track.destroy().unwrap();
+    let out = f.report(false, false);
+    assert!(!out.contains("undo: mur"), "{out}");
+    assert!(out.contains("undo: none"), "{out}");
+
+    mur_track::UndoStore::new(&f.home.join("agents").join(AGENT))
+        .snapshot("t1", &root, &path, &[])
+        .unwrap();
+    let out = f.report(false, false);
+    assert!(out.contains("undo: mur agent turn undo qa t1"), "{out}");
 }
