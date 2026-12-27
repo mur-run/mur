@@ -529,11 +529,9 @@ fn only_the_user_may_answer_a_question_about_a_host() {
     );
     e.ok(&["send", s, "C-c"]);
     until("the shell to answer again", || {
-        e.run(&["send", s, "echo n=$((40+2))", "Enter"])
-            .status
-            .success()
+        e.run(&["send", s, "expr 40 + 2", "Enter"]).status.success()
     });
-    e.ok(&["wait", s, "--for", "^n=42$"]);
+    e.ok(&["wait", s, "--for", "^42$"]);
     assert!(!e.ok(&["capture", s]).contains("got="));
 }
 

@@ -271,7 +271,7 @@ fn what_can_change_user_or_host_ends_the_approval() {
 #[test]
 fn leaving_counts_only_after_the_terminal_moved() {
     for t in [
-        "exit", "logout", "suspend", "fg %1", "ls; exit", "~.", "ls\n~.",
+        "exit", "logout", "suspend", "fg", "ls; exit", "~.", "ls\n~.",
     ] {
         assert_eq!(reasons(&[t, "Enter"]), [], "{t}");
         let r = moved(&[t, "Enter"]);

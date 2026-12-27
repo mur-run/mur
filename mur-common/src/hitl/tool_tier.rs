@@ -359,7 +359,7 @@ fn deny_lists(scanned: &str, privileged: &str, whole: &str) -> (RiskTier, Option
                     .map(|a| (*a).to_string())
             })
             .or_else(|| dotted::destructive_call(&lower).map(str::to_string))
-            .or_else(|| git_discard::discarding_command(&scanned).map(str::to_string)),
+            .or_else(|| git_discard::discarding_command(scanned).map(str::to_string)),
     );
     // #1832: a body that cannot be read (`eval $X`, `sh -c "$X"`, `… | sh`) is
     // arbitrary code execution. A policy choice, narrow by design — see
