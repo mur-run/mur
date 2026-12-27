@@ -224,7 +224,7 @@ A 1h write costs 2× the input rate instead of 1.25×, so this is not a free win
 - Only `provider: claude` and `provider: anthropic` send it. `mur model doctor` warns when it is set anywhere else.
 - With a fallback chain, routing or smart, an agent uses the new value from its next request. Without them, restart the agent.
 - Any other value makes the whole `models.yaml` fail to load.
-- Upgrade the CLI, the Hub and running agents first. An older version ignores the field, and drops it when it rewrites the file. Running `mur model add` again on the same key drops it too.
+- Upgrade the CLI, the Hub and running agents first. An older version ignores the field, and drops it when it rewrites the file. So does anything that replaces the entry: `mur model add` on the same key, `mur model import --force`, or disconnecting and reconnecting a Claude subscription in the Hub. Set it again afterwards.
 
 Setting up a second machine is copying `models.yaml` and running `mur model import`: the file holds
 secret *references*, never key material, so it is safe to move around — and the import tells you
