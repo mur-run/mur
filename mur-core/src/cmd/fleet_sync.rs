@@ -84,22 +84,23 @@ fn profile_for_upload(body: String) -> Result<String> {
     Ok(serde_yaml_ng::to_string(&profile)?)
 }
 
-/// Undo [`profile_for_upload`] for a pulled profile that replaces `local`: an
-/// add-on whose source is still the same gets this device's credentials back,
-/// or `reimport` could no longer fetch a private repo.
+/// Keep this device's own `fetch_ref`s in a pulled profile that replaces
+/// `local`, for each add-on whose source is still the same. Credentials belong
+/// to the device: an upload carries none, so `reimport` could no longer fetch a
+/// private repo, and one an older build did upload may since have been revoked.
 fn restore_local_fetch_refs(pulled: &str, local: &str) -> Result<String> {
+    let source = |fetch_ref: &str| without_secrets(fetch_ref).unwrap_or(fetch_ref.to_string());
     let mut local: serde_yaml_ng::Value = serde_yaml_ng::from_str(local)?;
-    let mut originals: BTreeMap<(String, String), String> = addon_fetch_refs(&mut local)
-        .filter_map(|(id, original)| Some(((id, without_secrets(original)?), original.clone())))
+    let originals: BTreeMap<(String, String), String> = addon_fetch_refs(&mut local)
+        .map(|(id, original)| ((id, source(original)), original.clone()))
         .collect();
-    if originals.is_empty() {
-        return Ok(pulled.to_string());
-    }
     let mut profile: serde_yaml_ng::Value = serde_yaml_ng::from_str(pulled)?;
     let mut changed = false;
     for (id, fetch_ref) in addon_fetch_refs(&mut profile) {
-        if let Some(original) = originals.remove(&(id, fetch_ref.clone())) {
-            *fetch_ref = original;
+        if let Some(original) = originals.get(&(id, source(fetch_ref)))
+            && original != fetch_ref
+        {
+            *fetch_ref = original.clone();
             changed = true;
         }
     }
