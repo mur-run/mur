@@ -27,6 +27,9 @@ pub struct TaskRecord {
     pub context_id: String,
     /// When `state` last changed.
     pub updated_at: DateTime<Utc>,
+    /// Which turn this is. An id can be used again once its turn ends, so two
+    /// reads of one id are of the same turn only when this matches.
+    pub(crate) turn: u64,
 }
 
 /// One task of [`TaskRegistry::snapshot`]. The record and the usage are of the
@@ -69,6 +72,8 @@ struct Entries {
     by_id: HashMap<String, TaskRecord>,
     /// Insertion order, oldest first, for eviction.
     order: VecDeque<String>,
+    /// The last [`TaskRecord::turn`] given out.
+    last_turn: u64,
 }
 
 impl TaskRegistry {
@@ -111,8 +116,11 @@ impl TaskRegistry {
         if let Some(rec) = e.by_id.get_mut(id) {
             rec.state = state;
             rec.updated_at = now;
+            // Only `begin` passes a context: a new turn under this id.
             if let Some(c) = context_id {
                 rec.context_id = c;
+                e.last_turn += 1;
+                rec.turn = e.last_turn;
             }
             return;
         }
@@ -127,12 +135,15 @@ impl TaskRegistry {
         }
         e.order.push_back(id.to_string());
         let context_id = context_id.unwrap_or_else(|| id.to_string());
+        e.last_turn += 1;
+        let turn = e.last_turn;
         e.by_id.insert(
             id.to_string(),
             TaskRecord {
                 state,
                 context_id,
                 updated_at: now,
+                turn,
             },
         );
     }
@@ -301,6 +312,19 @@ mod tests {
         assert_eq!(rec.state, TaskState::Completed);
         assert!(rec.updated_at > t0, "updated_at moves on a transition");
         assert_eq!(rec.context_id, "conv-7", "a transition keeps the context");
+    }
+
+    #[test]
+    fn a_turn_keeps_its_number_until_the_next_one_takes_the_id() {
+        let r = TaskRegistry::default();
+        r.begin("t1", None, TaskState::Working);
+        let first = r.get("t1").unwrap().turn;
+        r.park("t1");
+        r.resume("t1");
+        r.transition("t1", TaskState::Completed);
+        assert_eq!(r.get("t1").unwrap().turn, first);
+        r.begin("t1", None, TaskState::Working);
+        assert_ne!(r.get("t1").unwrap().turn, first);
     }
 
     #[test]
