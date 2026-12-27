@@ -96,7 +96,7 @@ fn the_scope_rule_holds_at_any_width_and_beside_a_running_command() {
         if shell {
             app.live_shell = Some(live_shell());
         }
-        for w in (1..=120).step_by(3) {
+        for w in 1..=120 {
             for h in [12, 18, 20, 22, 24, 26, 30, 60, 200] {
                 app.width = w;
                 let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
@@ -104,7 +104,7 @@ fn the_scope_rule_holds_at_any_width_and_beside_a_running_command() {
                     .unwrap();
                 let all = squash(&rows(term.backend().buffer()).concat());
                 let shown = app.hitl_scope_shown.is_some();
-                assert!(!shown || all.contains(&scope), "{w}x{h}:\n{all}");
+                assert_eq!(shown, all.contains(&scope), "{w}x{h}:\n{all}");
                 shown_beside_shell |= shell && shown;
             }
         }
