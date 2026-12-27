@@ -134,9 +134,9 @@ impl TurnModels {
                     "input_tokens": s.input_tokens,
                     "output_tokens": s.output_tokens,
                     // Cached prompt tokens are billed at their own rates
-                    // (a read is ~0.1x input, a write ~1.25x), so a guard
-                    // pricing the whole prompt at the input rate misstates
-                    // every cache-heavy turn (#2083).
+                    // (a read is ~0.1x input, a write ~1.25x, or 2x at a 1h
+                    // TTL), so a guard pricing the whole prompt at the input
+                    // rate misstates every cache-heavy turn (#2083).
                     "cache_read_input_tokens": s.cache_read_input_tokens,
                     "cache_creation_input_tokens": s.cache_creation_input_tokens,
                 })

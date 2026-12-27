@@ -151,6 +151,7 @@ impl ChannelService {
         new_state: Option<ChannelState>,
         anchor: Option<HeadSigner<'_>>,
     ) -> Result<ChannelEvent> {
+        self.refuse_chat_in_agent_log(channel_id, &actor, kind)?;
         let ev = self.with_hooks(anchor, |hooks| {
             self.store.append_event_with(
                 channel_id,
@@ -165,6 +166,27 @@ impl ChannelService {
         })?;
         self.after_write(channel_id, &ev, new_state);
         Ok(ev)
+    }
+
+    /// Refuse a person's chat line in an agent's own log (#3196). Clients
+    /// write it before the runtime's gate runs, or without passing it at all.
+    /// Everything else a log takes, an answer to an approval included, passes.
+    fn refuse_chat_in_agent_log(
+        &self,
+        channel_id: &str,
+        actor: &ChannelActor,
+        kind: EventKind,
+    ) -> Result<()> {
+        if kind == EventKind::Message
+            && matches!(actor, ChannelActor::Human { .. })
+            && let Some(log) = self.agent_logs().get(channel_id)
+        {
+            anyhow::bail!(
+                "channel {channel_id} is an agent's {}, not a conversation",
+                log.label()
+            );
+        }
+        Ok(())
     }
 
     /// Manifest + read-model bookkeeping after any successful append.

@@ -6,6 +6,14 @@ use super::*;
 /// One terminal event. Afterwards an empty composer clears the reviewer's
 /// agent-text mark: only text entered after that is the user's (spec §5.1).
 pub(super) async fn handle_event(app: &mut App, ev: Event, tx: &mpsc::Sender<StreamMsg>) {
+    // Only noted here: the frame painted after this event does the reading, so
+    // a key typed before the first frame cannot read what is not on screen.
+    if matches!(
+        ev,
+        Event::Key(_) | Event::Paste(_) | Event::Mouse(_) | Event::FocusGained
+    ) {
+        app.attended = true;
+    }
     dispatch_event(app, ev, tx).await;
     if app.input_text().is_empty() {
         app.reviewer.composer_emptied();

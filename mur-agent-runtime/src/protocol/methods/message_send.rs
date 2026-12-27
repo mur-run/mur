@@ -258,6 +258,7 @@ fn v1_task_of(runner: &TaskRunner, turn: &EndedTurn<'_>, context_id: Option<Stri
             state: task.state.clone(),
             context_id: context_id.unwrap_or_else(|| task.id.clone()),
             updated_at: chrono::Utc::now(),
+            turn: 0,
         });
     let usage = ran
         .then(|| runner.get_usage(&task.id))

@@ -82,9 +82,10 @@ pub async fn cmd_conversations_preflight() -> Result<()> {
         println!("  · no conversations stage routes through Ollama (skipping Ollama probe)");
     } else {
         for g in &ollama_groups {
+            let shown = super::backends::shown_endpoint(&g.endpoint);
             match probe_ollama_tags(&g.endpoint, std::time::Duration::from_secs(2)).await {
                 OllamaProbeOutcome::Reachable(installed) => {
-                    println!("  ✓ Ollama reachable at {}", g.endpoint);
+                    println!("  ✓ Ollama reachable at {shown}");
                     for m in &g.models {
                         if installed.iter().any(|n| n == m) {
                             println!("  ✓ model {m} pulled");
@@ -95,7 +96,7 @@ pub async fn cmd_conversations_preflight() -> Result<()> {
                     }
                 }
                 OllamaProbeOutcome::Unreachable(reason) => {
-                    println!("  ✗ Ollama at {} {reason}", g.endpoint);
+                    println!("  ✗ Ollama at {shown} {reason}");
                     ok = false;
                     if !g.models.is_empty() {
                         println!(

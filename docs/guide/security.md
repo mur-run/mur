@@ -221,9 +221,11 @@
   transcript shrinks to make room, so the agent's reasons stay readable),
   counting down to the runtime's own deadline. `y`/`n` or `1`–`4` pick a row
   only while you aren't mid-message, so typing an ordinary sentence can't hand
-  a tool blanket approval; `Tab` moves to the *No* row without deciding, so a
-  reason can be typed there and goes to the agent with the denial; `Ctrl+O`
-  shows the full call. An open gate always renders somewhere, `/auto off` revokes
+  a tool blanket approval. `Enter` follows the same rule: with a message in the
+  input it approves nothing until you move to a row with `↑`/`↓`, so a panel
+  that opens while you type can't take the `Enter` meant to send. `Tab` moves to
+  the *No* row without deciding, so a reason can be typed there and goes to the
+  agent with the denial; `Ctrl+O` shows the full call. An open gate always renders somewhere, `/auto off` revokes
   the per-tool grants it claims to revoke, and a gate that times out stops
   asking. Tool calls from one model response arrive as a single card rather
   than one prompt each — every call is still decided on its own, and there is
@@ -428,8 +430,9 @@
   commands MUR recognises as using the network. Every new `ssh` connection asks
   too. None of these answers is remembered after the window closes, and `/clear`
   or another conversation drops them. Allowing further input means trusting the
-  agent on that host as that user: MUR does not recognise `DROP TABLE`, a script
-  that deletes files, or a command split over several inputs. Use a remote account
+  agent on that host as that user: MUR does not recognise `DROP TABLE`,
+  `find -delete`, a script that deletes files, or a command split over several
+  inputs. Use a remote account
   with few rights for production. `mur agent hitl <agent> pending` shows the same
   text with secrets masked, and refuses to approve a command whose masked part may
   run something. Such a session runs

@@ -134,9 +134,13 @@ impl Parking {
         self.0.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Remember that a decision reached the gate waiting on `hitl_id`.
+    /// Remember that a decision reached the gate waiting on `hitl_id`, and
+    /// stop listing the call. The gate unlists it too, but it settles a batch
+    /// in order, so a later call answered first would stay listed until every
+    /// earlier one is answered. One lock: no reader finds it in neither place.
     pub fn note_answer(&self, hitl_id: &str, allow: bool) {
         let mut g = self.lock();
+        g.calls.remove(hitl_id);
         if g.answered.len() >= ANSWERS_KEPT {
             g.answered.pop_front();
         }

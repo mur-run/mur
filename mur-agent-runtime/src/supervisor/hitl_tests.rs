@@ -190,3 +190,49 @@ async fn a_second_answer_is_told_the_first_decision() {
         );
     }
 }
+
+/// A batch is waited on in order, so the gate reaches a later call only after
+/// the earlier ones settle. A later call answered first must leave the waiting
+/// list at once, or `/approve` counts it as still open.
+#[tokio::test]
+async fn a_call_answered_out_of_order_leaves_the_waiting_list_at_once() {
+    let pending: crate::hitl::HitlApprovals = Default::default();
+    let parking = crate::hitl::parked::Parking::default();
+    let now = chrono::Utc::now();
+    let mut waits = Vec::new();
+    let mut shown = String::new();
+    for id in ["first", "second"] {
+        let (tx, rx) = oneshot::channel::<HitlDecision>();
+        let (w, s) = waiting(tx);
+        pending.lock().await.insert(id.to_string(), w);
+        parking.park(crate::hitl::parked::ParkedCall {
+            hitl_id: id.into(),
+            task_id: "t".into(),
+            tool_name: "bash".into(),
+            label: "bash: ls".into(),
+            parked_at: now,
+            expires_at: now + chrono::Duration::hours(1),
+            channel_id: None,
+        });
+        waits.push(rx);
+        shown = s;
+    }
+    let handler = HitlRespondHandler {
+        pending_approvals: pending,
+        authority: test_authority(),
+        shim_trust: Default::default(),
+        parking: parking.clone(),
+    };
+
+    handler
+        .handle(
+            Some(json!({"hitl_id": "second", "allow": true, "shown_hash": shown})),
+            &crate::protocol::a2a_server::RequestContext::proven(),
+        )
+        .await
+        .expect("answered");
+
+    let listed: Vec<_> = parking.list().into_iter().map(|c| c.hitl_id).collect();
+    assert_eq!(listed, ["first"], "only the unanswered call still waits");
+    assert_eq!(parking.answer_of("second"), Some(true));
+}

@@ -228,6 +228,7 @@ mod background_reply;
 mod bash_ceiling;
 mod basics;
 mod cancel_parked;
+mod cancel_reused_id;
 mod channel_conversation;
 mod channel_reply_key;
 mod channel_retract;
