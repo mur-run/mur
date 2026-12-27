@@ -235,6 +235,53 @@ fn what_mur_cannot_read_in_full_ends_the_approval() {
     }
 }
 
+/// MUR judges the text it sends. These make the shell receive other text later,
+/// or give a name another meaning, so a later plain line could be anything.
+#[test]
+fn what_changes_later_typing_ends_the_approval() {
+    for t in [
+        "bindkey -s x s",
+        "builtin bindkey -s x s",
+        "A=1 bindkey -s x s",
+        "b''indkey -s x s",
+        "ls; bindkey -s x s",
+        "bindkey -s x s\nxudo -i",
+        "bind -f f",
+        "zle -N a b",
+        "stty erase x",
+        "/bin/stty erase x",
+        "tset -e x",
+        "reset -e x",
+        "print -z sud",
+        "vared x",
+        "setopt correct",
+        "unsetopt aliases",
+        "set -o correct",
+        "shopt -s expand_aliases",
+        "emulate ksh",
+        "compdef a b",
+        "compctl -K a b",
+        "complete -F a b",
+        "Set-PSReadLineKeyHandler -Key x",
+        "Set-PSReadLineOption -EditMode Vi",
+        "functions -c a b",
+        "autoload ls",
+        "typeset -fu ls",
+        "zmodload a",
+        "enable -n ls",
+        "disable ls",
+        "sal ls env",
+        "nal ls env",
+    ] {
+        assert_eq!(reasons(&[t, "Enter"]), [Reason::Unclear], "{t}");
+        assert_eq!(ends(&[t, "Enter"]), Some(true), "{t}");
+    }
+    // The names inside longer words are text.
+    for t in ["cat bindings", "ls settings", "make printer"] {
+        assert_eq!(reasons(&[t, "Enter"]), [], "{t}");
+    }
+}
+
 /// Every printable character that is not known to mean itself asks, also
 /// inside a word and as an argument of a program that only reads.
 #[test]

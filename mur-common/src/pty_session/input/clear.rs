@@ -51,15 +51,49 @@ const KEYWORDS: &[&str] = &[
 const BUILDS_COMMANDS: &[&str] = &[
     "abbr",
     "alias",
+    "autoload",
+    "disable",
     "doskey",
+    "enable",
     "eval",
+    "functions",
     "hash",
     "iex",
     "invoke-expression",
+    "nal",
     "new-alias",
     "parallel",
+    "sal",
     "set-alias",
+    "typeset",
     "xargs",
+    "zmodload",
+];
+
+/// Words that change what later typing becomes, wherever they stand. MUR judges
+/// the text it sends, so the shell has to receive that same text: after
+/// `bindkey -s x s`, `xudo` arrives as `sudo`; after `stty erase x`, so does
+/// `lsxxsudo`; after `print -z sud`, so does `o`; after `setopt correct`, zsh
+/// offers to run `sduo` as `sudo`.
+const CHANGES_TYPING: &[&str] = &[
+    "bind",
+    "bindkey",
+    "compctl",
+    "compdef",
+    "complete",
+    "emulate",
+    "print",
+    "reset",
+    "set",
+    "set-psreadlinekeyhandler",
+    "set-psreadlineoption",
+    "setopt",
+    "shopt",
+    "stty",
+    "tset",
+    "unsetopt",
+    "vared",
+    "zle",
 ];
 
 /// Shells: after a `|` they run text MUR did not read as a command.
@@ -96,6 +130,7 @@ impl Command {
         !ssh_escape
             && !KEYWORDS.contains(&first.as_str())
             && !names(BUILDS_COMMANDS)
+            && !names(CHANGES_TYPING)
             && !(self.piped_into && names(SHELLS))
     }
 

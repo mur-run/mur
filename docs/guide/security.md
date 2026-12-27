@@ -427,7 +427,8 @@
   These still ask every time: destructive or privileged commands MUR recognises,
   special keys, history repeats, anything but whole, simple commands MUR can read
   in full (loops, redirections, `$(…)`, and variables or wildcards for any program
-  that does more than read, such as `rsync *.log`, all ask), text that is not ASCII, words
+  that does more than read, such as `rsync *.log`, all ask), words that change what
+  later typing means (`alias`, `bindkey`, `stty`, `set`), text that is not ASCII, words
   about which hosts are trusted and, in a terminal not started with `ssh`,
   commands MUR recognises as using the network. Every new `ssh` connection asks
   too. None of these answers is remembered after the window closes, and `/clear`
