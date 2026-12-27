@@ -145,6 +145,22 @@ fn profile_pull_prefers_the_local_fetch_ref_over_an_uploaded_token() {
     }
 }
 
+/// Upload removes a personal ssh login but keeps the shared `git@`, so the same
+/// repository can arrive with another login than the one that works here.
+#[test]
+fn profile_pull_keeps_the_local_ssh_login_for_the_same_source() {
+    let [shared, personal, bare] =
+        ["git@", "alice@", ""].map(|login| format!("ssh://{login}git.example.com/o/tools.git"));
+    for (local, pulled) in [(&shared, &bare), (&shared, &personal), (&personal, &shared)] {
+        let written = profile_for_device(
+            &profile_with_fetch_ref(pulled),
+            Some(&profile_with_fetch_ref(local)),
+        )
+        .unwrap();
+        assert_eq!(&fetch_ref_of(&written), local, "pulled {pulled}");
+    }
+}
+
 /// A profile body whose `on_error` holds `targets` (YAML flow items).
 fn profile_with_on_error(targets: &str) -> String {
     format!(
