@@ -79,12 +79,38 @@ fn trusted_messages_only_for_keystroke_turns() {
     );
     assert_eq!(
         s.trusted_messages("t3"),
-        Some(vec![
-            "tidy the build dir".to_string(),
-            "now delete target/".to_string()
-        ]),
-        "the conversation's first typed message, then the turn's own"
+        Some(vec!["now delete target/".to_string()]),
+        "a turn came between, so the first message is not used"
     );
+}
+
+/// "Delete old.txt", "don't, keep it", "now run the tests": the reviewer sees
+/// no turn in between, so the third must not be judged against the first.
+#[test]
+fn the_first_message_is_trusted_only_in_the_turn_right_after_it() {
+    let mut s = ReviewerSession::default();
+    let own = |t: &str| Some(vec![t.to_string()]);
+    s.note_turn("t1", "delete old.txt", TurnOrigin::Keystroke);
+    s.note_turn("t2", "don't, keep it", TurnOrigin::Keystroke);
+    assert_eq!(
+        s.trusted_messages("t2"),
+        Some(vec![
+            "delete old.txt".to_string(),
+            "don't, keep it".to_string()
+        ]),
+        "nothing in between: the first message, then the turn's own"
+    );
+    s.note_turn("t3", "now run the tests", TurnOrigin::Keystroke);
+    assert_eq!(s.trusted_messages("t3"), own("now run the tests"));
+    // A generated turn in between counts too.
+    let mut g = ReviewerSession::default();
+    g.note_turn("t1", "delete old.txt", TurnOrigin::Keystroke);
+    g.note_turn("t2", "built by MUR", TurnOrigin::Generated);
+    g.note_turn("t3", "now run the tests", TurnOrigin::Keystroke);
+    assert_eq!(g.trusted_messages("t3"), own("now run the tests"));
+    // No later message takes the first one's place.
+    s.note_turn("t4", "and the linter", TurnOrigin::Keystroke);
+    assert_eq!(s.trusted_messages("t4"), own("and the linter"));
 }
 
 #[test]

@@ -90,9 +90,12 @@ pub struct ReviewerSession {
     pub config: Option<ReviewerConfig>,
     /// task_id -> who wrote that turn's opening text.
     origins: HashMap<String, TurnOrigin>,
-    /// task_id -> the user's typed text, for `Keystroke` turns only.
-    typed: HashMap<String, String>,
-    /// The first message the user typed in this conversation.
+    /// task_id -> the trusted messages of that turn, for `Keystroke` turns
+    /// only: its own typed text, preceded by `first_typed` if that applied.
+    typed: HashMap<String, Vec<String>>,
+    /// The first message the user typed in this conversation, until the next
+    /// turn of any origin takes it. Later turns do not get it: the reviewer is
+    /// not shown the turns in between, and one may have taken the request back.
     first_typed: Option<String>,
     /// Turns something was sent into while they ran.
     steered: SteeredTurns,
@@ -145,17 +148,20 @@ impl ReviewerSession {
     /// Record who opened `task_id`. Only a `Keystroke` turn keeps its text.
     pub fn note_turn(&mut self, task_id: &str, text: &str, origin: TurnOrigin) {
         self.origins.insert(task_id.to_string(), origin);
+        let first = self.first_typed.take();
         if origin == TurnOrigin::Keystroke {
-            self.typed.insert(task_id.to_string(), text.to_string());
-            if self.first_typed.is_none() {
+            if self.typed.is_empty() {
                 self.first_typed = Some(text.to_string());
             }
+            let mut msgs: Vec<String> = first.into_iter().filter(|f| f != text).collect();
+            msgs.push(text.to_string());
+            self.typed.insert(task_id.to_string(), msgs);
         }
     }
 
     /// Something was sent into the running turn `task_id`. The conversation's
     /// first message stops being trusted too: the user may just have taken it
-    /// back, and a later turn would still show it to the reviewer.
+    /// back, and the next turn would still show it to the reviewer.
     pub fn note_steer(&mut self, task_id: &str) {
         self.steered.insert(task_id);
         self.first_typed = None;
@@ -234,23 +240,16 @@ impl ReviewerSession {
         self.origins.get(task_id).copied()
     }
 
-    /// The trusted user messages for a call in `task_id`: the conversation's
-    /// first typed message, then the turn's own. `None` unless the turn is a
+    /// The trusted user messages for a call in `task_id`: the turn's own,
+    /// preceded by the conversation's first typed message when that opened the
+    /// turn right before this one. `None` unless the turn is a
     /// recorded `Keystroke` turn — no origin is the same as `Generated` — and
     /// nothing was sent into it since.
     pub fn trusted_messages(&self, task_id: &str) -> Option<Vec<String>> {
         if self.origin(task_id) != Some(TurnOrigin::Keystroke) || self.steered.contains(task_id) {
             return None;
         }
-        let own = self.typed.get(task_id)?;
-        let mut out = Vec::with_capacity(2);
-        if let Some(first) = &self.first_typed
-            && first != own
-        {
-            out.push(first.clone());
-        }
-        out.push(own.clone());
-        Some(out)
+        self.typed.get(task_id).cloned()
     }
 
     /// The same turn replayed under a new task id (`retry_send`): the text
