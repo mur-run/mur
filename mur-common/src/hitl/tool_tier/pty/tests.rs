@@ -141,6 +141,11 @@ fn service_is_privileged_only_when_it_acts() {
         "service nginx faststop",
         "service nginx quietrestart",
         "service nginx force-reload",
+        "service -R",
+        "env service -R",
+        "service -j jail -R",
+        "/usr/sbin/service -vR",
+        "sh -c 'service -R'",
         "env A=service service nginx stop",
     ] {
         assert_eq!(typed_tier(text).0, RiskTier::Privileged, "{text}");
@@ -154,8 +159,11 @@ fn service_is_privileged_only_when_it_acts() {
         "service -j demo example status",
         "echo service that did not start",
         "ls service",
+        "grep service -R src",
         "cd service && ls stop",
     ] {
         assert_eq!(typed_tier(text).0, RiskTier::Write, "{text}");
     }
+    let kubectl = "kubectl get service -nprod";
+    assert_eq!(typed_tier(kubectl).0, RiskTier::NetworkEgress);
 }

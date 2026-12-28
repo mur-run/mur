@@ -119,11 +119,8 @@ const DECLARES: &[&str] = &["export", "float", "integer", "local", "readonly"];
 /// `setenv PATH /x`. Reading one, as in `echo $PATH`, does not.
 const SETS_LATER: &[&str] = &[
     "BASH_ENV",
-    "DYLD_INSERT_LIBRARIES",
     "ENV",
     "IFS",
-    "LD_LIBRARY_PATH",
-    "LD_PRELOAD",
     "PATH",
     "PROMPT",
     "PROMPT_COMMAND",
@@ -136,6 +133,9 @@ const SETS_LATER: &[&str] = &[
     // How zsh and csh also spell PATH.
     "path",
 ];
+
+/// The loader's variables: they can put code into every program started later.
+const SETS_LATER_PREFIXES: &[&str] = &["LD_", "DYLD_"];
 
 /// Besides letters and digits, what means itself to every shell.
 const PLAIN: &str = "_-./:,@+=~";
@@ -203,10 +203,12 @@ impl Command {
     }
 }
 
-/// Is `word` one of `SETS_LATER`, alone or before a `=` or `+=`?
+/// Does `word` name a variable that sets what later commands run, alone or
+/// before a `=` or `+=`?
 fn sets_later(word: &str) -> bool {
     let name = word.split_once('=').map_or(word, |(name, _)| name);
-    SETS_LATER.contains(&name.strip_suffix('+').unwrap_or(name))
+    let name = name.strip_suffix('+').unwrap_or(name);
+    SETS_LATER.contains(&name) || SETS_LATER_PREFIXES.iter().any(|p| name.starts_with(p))
 }
 
 /// Why MUR cannot tell what `text` runs, `None` when it can.
@@ -225,17 +227,8 @@ pub(super) fn unclear(text: &str) -> Option<Reason> {
     })
 }
 
-/// The text of each command of `line`, `None` when it cannot be split, or when
-/// shells split it differently: in fish `a&b` is one word.
+/// The text of each command of `line`, `None` when it cannot be split.
 pub(super) fn command_texts(line: &str) -> Option<Vec<String>> {
-    let in_word = |c: char| c != '&' && c != ' ';
-    let chars: Vec<char> = line.chars().collect();
-    if chars
-        .windows(3)
-        .any(|w| in_word(w[0]) && w[1] == '&' && in_word(w[2]))
-    {
-        return None;
-    }
     let commands = commands(line).ok()?;
     Some(commands.iter().map(|c| c.words.join(" ")).collect())
 }
@@ -252,8 +245,13 @@ fn commands(line: &str) -> Result<Vec<Command>, Reason> {
         match c {
             ' ' => now.words.extend(word.take()),
             ';' | '&' | '|' => {
+                let in_word = word.is_some();
                 now.words.extend(word.take());
                 let double = c != ';' && chars.next_if_eq(&c).is_some();
+                // `a&b` is two commands for sh and one word for fish.
+                if c == '&' && !double && in_word && chars.peek().is_some_and(|n| *n != ' ') {
+                    return Err(Reason::Unclear);
+                }
                 let piped_into = c == '|' && !double;
                 wants_more = piped_into || double;
                 let next = Command {

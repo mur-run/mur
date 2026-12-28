@@ -292,7 +292,7 @@ fn only_these_characters_are_read() {
         .collect();
     assert_eq!(
         clear,
-        " %&*+,-./0123456789:;=?@ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz|~$"
+        " %*+,-./0123456789:;=?@ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz|~$"
             .chars()
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
@@ -465,6 +465,8 @@ fn setting_what_later_commands_run_asks() {
         "PATH+=:/tmp",
         "path=/tmp",
         "LD_PRELOAD=/tmp/a.so ls",
+        "export LD_AUDIT=/tmp/a.so",
+        "export DYLD_LIBRARY_PATH=/tmp",
         "export BASH_ENV=/tmp/x",
         "'export' 'PATH=/tmp'",
         "env PATH=/tmp ls",
@@ -531,6 +533,9 @@ fn text_piped_into_an_interpreter_asks() {
         "cat x | psql",
         "cat x | mysql",
         "cat x | unheard-of",
+        // One word in fish, so not `grep`.
+        "cat x | grep&demo",
+        "cat x | grep&'demo'",
         "cat x | jq -n -f /dev/stdin",
         "cat x | sort --comp=sh",
         "cat x | ./grep a",
