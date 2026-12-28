@@ -21,7 +21,9 @@ const PIPE: usize = 256 * 1024;
 
 /// Two buttons share role and name, so only their surroundings tell them apart.
 const PAGE: &str = "<!doctype html><meta charset=utf-8><title>shop</title>\
-    <label>Password <input id=pw type=password></label><input id=bare type=password>\
+    <label id=lab>Password <input id=pw type=password></label><input id=bare type=password>\
+    <input id=plain aria-label=Plain>\
+    <iframe srcdoc='<input type=password aria-label=Framed>'></iframe>\
     <div><span>Apple</span> <button onclick=\"buy('apple')\">Buy</button></div>\
     <div><span>Pear</span> <button onclick=\"buy('pear')\">Buy</button></div>\
     <button id=go onclick=\"document.getElementById('out').textContent+='went '\">Checkout</button>\
@@ -261,4 +263,68 @@ async fn a_typed_password_never_reaches_disk() {
     assert!(leaks.is_empty(), "a typed password is on disk in {leaks:?}");
     let run = s.recorded();
     assert_eq!(run.steps.len(), 5, "{run:#?}");
+}
+
+/// Every value the recording holds, in step order.
+fn values(run: &Run) -> Vec<&str> {
+    run.steps
+        .iter()
+        .filter_map(|s| s.value.as_deref())
+        .collect()
+}
+
+/// Playwright types into the control of a label, so the label's own type says
+/// nothing about where the text goes.
+#[tokio::test]
+async fn a_password_typed_through_its_label_is_masked() {
+    if !gated() {
+        return;
+    }
+    let (url, _orders) = serve().await;
+    let mut s = Session::start().await;
+    s.ok("browser_navigate", json!({"url": url})).await;
+    let typed = json!({"element": "Password label", "target": "#lab", "text": "hunter2"});
+    s.ok("browser_type", typed).await;
+    // Typed key by key, the text goes to whatever has the focus instead.
+    s.ok(
+        "browser_click",
+        json!({"element": "PIN", "target": "#bare"}),
+    )
+    .await;
+    let slowly = json!({"element": "Password label", "target": "#lab", "text": "swordfish",
+        "slowly": true});
+    s.ok("browser_type", slowly).await;
+    let plain = json!({"element": "Plain field", "target": "#plain", "text": "hello"});
+    s.ok("browser_type", plain).await;
+
+    let run = s.recorded();
+    let masked = "{{secret:record-safety-e2e/PASSWORD}}";
+    assert_eq!(values(&run)[1..], [masked, masked, "hello"], "{run:#?}");
+}
+
+#[tokio::test]
+async fn keys_pressed_in_a_password_field_are_not_recorded() {
+    if !gated() {
+        return;
+    }
+    let (url, _orders) = serve().await;
+    let mut s = Session::start().await;
+    s.ok("browser_navigate", json!({"url": url})).await;
+    let page = s.ok("browser_snapshot", json!({})).await;
+    let framed = refs(&page, "textbox \"Framed\"").remove(0);
+    for target in ["#bare", framed.as_str()] {
+        let click = json!({"element": "password field", "target": target});
+        s.ok("browser_click", click).await;
+        for key in ["h", "Shift+U", "Digit7"] {
+            let reply = s.ok("browser_press_key", json!({"key": key})).await;
+            assert!(reply.contains("did not record"), "{key}: {reply}");
+        }
+        s.ok("browser_press_key", json!({"key": "Tab"})).await;
+    }
+    let click = json!({"element": "Plain field", "target": "#plain"});
+    s.ok("browser_click", click).await;
+    s.ok("browser_press_key", json!({"key": "x"})).await;
+
+    let run = s.recorded();
+    assert_eq!(values(&run)[1..], ["Tab", "Tab", "x"], "{run:#?}");
 }

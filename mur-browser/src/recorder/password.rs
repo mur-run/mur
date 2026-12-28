@@ -14,31 +14,96 @@ use std::time::Duration;
 /// How long the page may take to answer. An element that is not there yet
 /// would otherwise hold the agent's own action back.
 const ASK_TIMEOUT: Duration = Duration::from_secs(5);
-const IS_PASSWORD: &str =
-    "(e) => e.type === 'password' || /password|one-time-code/.test(e.autocomplete || '')";
+/// Whether the text goes into a password field. Playwright fills the control
+/// of a label, and typed key by key the text goes to the focused element when
+/// the target cannot take the focus, so a target that is not itself a field is
+/// judged by both. A page that hides its focus (a frame of another site)
+/// counts as a password field. Without a target only the focus is judged.
+const IS_PASSWORD: &str = "(e) => {
+  const secret = (f) => !!f && (f.type === 'password' || /password|one-time-code/.test(f.autocomplete || ''));
+  const focusIsSecret = () => {
+    let f = window.top.document.activeElement;
+    while (f) {
+      if (f.tagName === 'IFRAME' || f.tagName === 'FRAME') {
+        if (!f.contentDocument) return true;
+        f = f.contentDocument.activeElement;
+      } else if (f.shadowRoot && f.shadowRoot.activeElement) {
+        f = f.shadowRoot.activeElement;
+      } else {
+        break;
+      }
+    }
+    return secret(f);
+  };
+  if (!e) return focusIsSecret();
+  if (secret(e)) return true;
+  if (e.matches('input, textarea, select') || e.isContentEditable) return false;
+  const label = e.closest('label');
+  return secret(label && label.control) || focusIsSecret();
+}";
+/// Held with another key, these make a shortcut, which types nothing.
+const SHORTCUT_MODIFIERS: [&str; 4] = ["Control", "Meta", "ControlOrMeta", "Alt"];
+const SHIFT: &str = "Shift";
+/// Keys that type no character. Any other key is assumed to type one.
+const SILENT_KEYS: [&str; 15] = [
+    "Enter",
+    "NumpadEnter",
+    "Tab",
+    "Escape",
+    "Backspace",
+    "Delete",
+    "Insert",
+    "Home",
+    "End",
+    "PageUp",
+    "PageDown",
+    "ArrowUp",
+    "ArrowDown",
+    "ArrowLeft",
+    "ArrowRight",
+];
 const RESULT_HEADER: &str = "### Result\n";
 const SECRET_KEY: &str = "PASSWORD";
 
 /// Whether `req` carries text that must not be written down.
 pub(super) async fn is_sensitive(action: Action, req: &Request, down: &Downstream) -> bool {
-    if !matches!(action, Action::Fill | Action::AssertValue) {
-        return false;
-    }
-    let target = req
-        .tool_args()
-        .and_then(|a| a.get("target").or_else(|| a.get("ref")))
-        .and_then(Value::as_str);
-    let Some(target) = target else {
-        return true;
+    let arg = |name: &str| req.tool_args()?.get(name)?.as_str();
+    let question = match action {
+        Action::Fill | Action::AssertValue => {
+            let Some(target) = arg("target").or_else(|| arg("ref")) else {
+                return true;
+            };
+            json!({"element": "field", "target": target, "function": IS_PASSWORD})
+        }
+        Action::Press if arg("key").is_some_and(types_a_character) => {
+            json!({"function": IS_PASSWORD})
+        }
+        _ => return false,
     };
-    let ask = down.call_tool(
-        "browser_evaluate",
-        json!({"element": "field", "target": target, "function": IS_PASSWORD}),
-    );
+    let ask = down.call_tool("browser_evaluate", question);
     match tokio::time::timeout(ASK_TIMEOUT, ask).await {
         Ok(Ok(reply)) => !says_no(&reply),
         _ => true,
     }
+}
+
+/// Whether pressing `key` (Playwright syntax, `Shift+A`) can type a character.
+fn types_a_character(key: &str) -> bool {
+    let (held, last) = key.rsplit_once('+').unwrap_or(("", key));
+    let held: Vec<_> = held.split('+').filter(|k| !k.is_empty()).collect();
+    let is_shortcut_modifier = |k: &str| SHORTCUT_MODIFIERS.contains(&k);
+    // Playwright also types a held key that is not a modifier (`a+b`).
+    if held.iter().any(|k| *k != SHIFT && !is_shortcut_modifier(k)) {
+        return true;
+    }
+    let is_function_key = last
+        .strip_prefix('F')
+        .is_some_and(|n| n.parse::<u8>().is_ok());
+    let silent = SILENT_KEYS.contains(&last)
+        || is_function_key
+        || last == SHIFT
+        || is_shortcut_modifier(last);
+    !silent && !held.iter().any(|k| is_shortcut_modifier(k))
 }
 
 /// Only an explicit `false` from the page clears a field.
@@ -69,6 +134,39 @@ mod tests {
         )));
         for text in ["### Result\ntrue\n", "### Error\nfalse", "ok", ""] {
             assert!(!says_no(&reply(text)), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn keys_that_can_spell_a_password_are_told_apart() {
+        for key in [
+            "a",
+            "7",
+            "+",
+            "Shift++",
+            "Shift+A",
+            "KeyA",
+            "Digit7",
+            "Space",
+            "F",
+            "a+b",
+            "a+Tab",
+            "Control+a+b",
+            "密",
+        ] {
+            assert!(types_a_character(key), "{key}");
+        }
+        for key in [
+            "Enter",
+            "Tab",
+            "Shift+Tab",
+            "ArrowLeft",
+            "F5",
+            "Control+a",
+            "Shift+Meta+z",
+            "Shift",
+        ] {
+            assert!(!types_a_character(key), "{key}");
         }
     }
 

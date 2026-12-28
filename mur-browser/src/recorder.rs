@@ -226,6 +226,8 @@ pub enum Reject {
     NoRoleLocator,
     IntentTooShort,
     RawSecret,
+    /// A character typed into a password field with `browser_press_key`.
+    PasswordKey,
     /// `actions.yaml` could not be written; the I/O error is in the log.
     NotSaved,
 }
@@ -272,6 +274,10 @@ pub fn validate(mut step: Step, in_password_field: bool) -> Result<Step, Reject>
     }
     if step.intent.chars().count() < 4 {
         return Err(Reject::IntentTooShort);
+    }
+    // One character cannot be masked: replay would press the placeholder.
+    if step.action == Action::Press && in_password_field {
+        return Err(Reject::PasswordKey);
     }
     if step.action == Action::Fill
         && in_password_field
@@ -692,6 +698,9 @@ impl std::fmt::Display for Reject {
                 "assert_visible needs the element's role and accessibleName from browser_snapshot"
             }
             Reject::IntentTooShort => "intent too short (need ≥ 4 chars)",
+            Reject::PasswordKey => {
+                "a password is not recorded key by key; type the whole password with browser_type"
+            }
             Reject::RawSecret => {
                 "value looks like a raw secret in a password field; use mur_secret to get a {{secret:…}} placeholder"
             }
