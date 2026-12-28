@@ -41,6 +41,21 @@ fn default_session_is_disabled_and_off() {
     assert!(s.config.is_none());
 }
 
+/// "Delete old.txt", then "wait, keep it" mid-turn: the next turn must not
+/// be judged against the first message.
+#[test]
+fn a_steer_ends_trust_in_the_first_message() {
+    let mut s = ReviewerSession::default();
+    s.note_turn("t1", "delete old.txt", TurnOrigin::Keystroke);
+    s.note_steer("t1");
+    s.note_turn("t2", "now run the tests", TurnOrigin::Keystroke);
+    assert_eq!(s.trusted_messages("t1"), None);
+    assert_eq!(
+        s.trusted_messages("t2"),
+        Some(vec!["now run the tests".to_string()])
+    );
+}
+
 #[test]
 fn trusted_messages_only_for_keystroke_turns() {
     let mut s = ReviewerSession::default();
@@ -64,12 +79,38 @@ fn trusted_messages_only_for_keystroke_turns() {
     );
     assert_eq!(
         s.trusted_messages("t3"),
-        Some(vec![
-            "tidy the build dir".to_string(),
-            "now delete target/".to_string()
-        ]),
-        "the conversation's first typed message, then the turn's own"
+        Some(vec!["now delete target/".to_string()]),
+        "a turn came between, so the first message is not used"
     );
+}
+
+/// "Delete old.txt", "don't, keep it", "now run the tests": the reviewer sees
+/// no turn in between, so the third must not be judged against the first.
+#[test]
+fn the_first_message_is_trusted_only_in_the_turn_right_after_it() {
+    let mut s = ReviewerSession::default();
+    let own = |t: &str| Some(vec![t.to_string()]);
+    s.note_turn("t1", "delete old.txt", TurnOrigin::Keystroke);
+    s.note_turn("t2", "don't, keep it", TurnOrigin::Keystroke);
+    assert_eq!(
+        s.trusted_messages("t2"),
+        Some(vec![
+            "delete old.txt".to_string(),
+            "don't, keep it".to_string()
+        ]),
+        "nothing in between: the first message, then the turn's own"
+    );
+    s.note_turn("t3", "now run the tests", TurnOrigin::Keystroke);
+    assert_eq!(s.trusted_messages("t3"), own("now run the tests"));
+    // A generated turn in between counts too.
+    let mut g = ReviewerSession::default();
+    g.note_turn("t1", "delete old.txt", TurnOrigin::Keystroke);
+    g.note_turn("t2", "built by MUR", TurnOrigin::Generated);
+    g.note_turn("t3", "now run the tests", TurnOrigin::Keystroke);
+    assert_eq!(g.trusted_messages("t3"), own("now run the tests"));
+    // No later message takes the first one's place.
+    s.note_turn("t4", "and the linter", TurnOrigin::Keystroke);
+    assert_eq!(s.trusted_messages("t4"), own("and the linter"));
 }
 
 #[test]
@@ -110,7 +151,7 @@ fn rekey_moves_origin_and_text_to_the_replay_id() {
 
 #[test]
 fn for_tui_enables_and_refuses_on_without_an_eval_record() {
-    use mur_common::hitl::reviewer::{ReviewerConfig, ReviewerMode, config};
+    use mur_common::hitl::reviewer::{ReviewerConfig, ReviewerMode};
     let home = tempfile::tempdir().unwrap();
     let dir = home.path().join("agents").join("a");
     std::fs::create_dir_all(&dir).unwrap();
@@ -132,7 +173,7 @@ fn for_tui_enables_and_refuses_on_without_an_eval_record() {
         ReviewerSession::for_tui(home.path(), "a", &mur_common::config::Config::default());
     assert!(s.enabled);
     assert_eq!(s.mode, ReviewerMode::Off);
-    assert_eq!(why, Some(config::WHY_ON_REFUSED));
+    assert!(why.unwrap().contains("not in models.yaml"));
     assert_eq!(
         s.config,
         Some(ReviewerConfig {

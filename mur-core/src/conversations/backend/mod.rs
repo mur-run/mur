@@ -44,6 +44,8 @@ pub struct ChatResponse {
     /// The provider stopped at the output token limit, so `text` is cut off.
     pub truncated: bool,
     pub usage: Usage,
+    /// The model the provider says answered; `None` when it does not say.
+    pub served_model: Option<String>,
 }
 
 /// Per-call token accounting. Both Anthropic-specific cache fields are

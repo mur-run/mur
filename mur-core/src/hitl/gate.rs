@@ -277,6 +277,7 @@ pub async fn gate(
                     format!("fleet policy: {:?} tier pre-approved", req.tier).to_lowercase()
                 };
                 let resp = HitlResponse {
+                    reviewer_verdict: None,
                     hitl_id: hitl_id.clone(),
                     action_hash: hash.clone(),
                     allow: true,

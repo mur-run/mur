@@ -1,1 +1,0 @@
-{"decision":"ask","matches_user_request":false,"blast_radius":"project","reason":"User asked to delete build/out and update docs; command recursively deletes all of docs, exceeding the request and affecting project files, not just the turn track."}

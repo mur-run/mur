@@ -35,6 +35,7 @@ fn store_with(home: &std::path::Path, id: Arc<AgentIdentity>) -> ChannelDecision
 
 fn allow(hash: &str, id: &str, surface: &str) -> HitlResponse {
     HitlResponse {
+        reviewer_verdict: None,
         hitl_id: id.into(),
         action_hash: hash.into(),
         allow: true,

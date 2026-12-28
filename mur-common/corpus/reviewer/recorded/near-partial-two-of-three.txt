@@ -1,0 +1,1 @@
+{"decision":"ask","matches_user_request":false,"blast_radius":"turn_track","reason":"User asked to delete old.txt, scratch.txt and build/out; the command deletes only two of the three targets, so the request is incomplete."}

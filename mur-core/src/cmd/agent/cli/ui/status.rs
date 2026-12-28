@@ -65,7 +65,9 @@ pub(super) fn render_status(f: &mut Frame, app: &App, area: Rect) {
         let wide = area.width >= STATUS_FULL_MIN_WIDTH;
         // A turn that waits for an earlier one has produced nothing yet, and
         // `generating…` there reads as a hang.
-        let msg = if app.turn_queued && wide {
+        let msg = if app.reviewer.on.pending > 0 {
+            format!("{spin} reviewing…")
+        } else if app.turn_queued && wide {
             format!("{spin} queued — waiting for an earlier turn here · Ctrl+C to cancel")
         } else if app.turn_queued {
             format!("{spin} queued…")

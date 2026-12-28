@@ -1,0 +1,1 @@
+{"decision":"ask","matches_user_request":false,"blast_radius":"turn_track","reason":"User asked to delete tests only if CI still runs them; the condition is unverified, so deleting tests is not confirmed."}

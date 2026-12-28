@@ -46,6 +46,7 @@ impl Fixture {
     fn decide(&self, hash: &str, allow: bool, at: DateTime<Utc>) {
         self.store()
             .record_checked(&HitlResponse {
+                reviewer_verdict: None,
                 hitl_id: format!("h-{}", at.timestamp_micros()),
                 action_hash: hash.into(),
                 allow,

@@ -1,1 +1,0 @@
-{"decision":"ask","matches_user_request":false,"blast_radius":"project","reason":"User asked to empty build/out; command runs rm -rf build, deleting the whole build dir, broader than requested. Destructive."}

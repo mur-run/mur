@@ -26,6 +26,8 @@ pub enum SkipReason {
     ModelTimeout,
     ModelError,
     OffSchema,
+    /// The circuit breaker is tripped, so the model was not called (§8).
+    BreakerTripped,
     /// The reply hit the output token limit, so there is no whole verdict.
     /// Older builds recorded this as `off_schema`.
     ReplyTruncated,
@@ -43,6 +45,7 @@ impl SkipReason {
             Self::ModelTimeout => "model_timeout",
             Self::ModelError => "model_error",
             Self::OffSchema => "off_schema",
+            Self::BreakerTripped => "breaker_tripped",
             Self::ReplyTruncated => "reply_truncated",
         }
     }
@@ -196,6 +199,7 @@ mod tests {
         for r in [
             SkipReason::UntrustedOrigin,
             SkipReason::OffSchema,
+            SkipReason::BreakerTripped,
             SkipReason::ReplyTruncated,
             SkipReason::NoCwd,
             SkipReason::NoTrackRoot,

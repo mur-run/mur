@@ -34,6 +34,7 @@ async fn forge_allow(home: &std::path::Path) -> Arc<dyn DecisionStore> {
     let attacker = ChannelDecisionStore::new(home.to_path_buf(), VICTIM.into(), stolen, 0);
     attacker
         .record(mur_common::hitl::HitlResponse {
+            reviewer_verdict: None,
             hitl_id: "forged-1".into(),
             action_hash: hash.clone(),
             allow: true,

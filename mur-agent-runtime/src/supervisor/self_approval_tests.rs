@@ -90,6 +90,7 @@ async fn rig_full(trust: crate::hitl::shim_ticket::ShimTrust, remember: bool) ->
     d.register(
         "tool/hitl_respond",
         Box::new(HitlRespondHandler {
+            reviewer: None,
             pending_approvals: approvals.clone(),
             authority,
             shim_trust: trust.clone(),

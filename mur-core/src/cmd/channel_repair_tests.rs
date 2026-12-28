@@ -291,6 +291,7 @@ mod gate_b {
 
     fn resp(hash: &str, id: &str) -> HitlResponse {
         HitlResponse {
+            reviewer_verdict: None,
             hitl_id: id.into(),
             action_hash: hash.into(),
             allow: true,

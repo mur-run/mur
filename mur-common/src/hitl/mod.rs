@@ -269,6 +269,9 @@ pub struct HitlResponse {
     /// input. `None` = an older writer, or a surface that has no tool call.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    /// Set only on a reviewer release (`surface: "reviewer"`, reviewer spec §7).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewer_verdict: Option<reviewer::ReviewerVerdict>,
 }
 
 /// `message/send`-style A2A methods for gate B's remembered decisions (#1806).
@@ -288,6 +291,12 @@ pub const HITL_PARKED_CALL_METHOD: &str = "hitl/parked_call";
 /// the runtime marked `reviewer_eligible`. Audit-only: it writes a `Note`,
 /// never a `HitlResponse`, and never answers the pending approval.
 pub const HITL_SHADOW_VERDICT_METHOD: &str = "hitl/shadow_verdict";
+
+/// Reviewer spec §6: restore what a reviewer release deleted, while its turn
+/// is still open.
+pub const HITL_UNDO_METHOD: &str = "hitl/undo";
+/// Reviewer spec §8: record a circuit-breaker trip.
+pub const HITL_REVIEWER_TRIP_METHOD: &str = "hitl/reviewer_trip";
 
 /// Shadow-skip spec §6.3: the TUI records that an in-scope gate got no
 /// verdict, and why. Same credential and audit-only contract as

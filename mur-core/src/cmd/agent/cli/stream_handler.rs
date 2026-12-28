@@ -77,7 +77,12 @@ fn dispatch_stream(app: &mut App, msg: StreamMsg, tx: &mpsc::Sender<StreamMsg>) 
             }
             // Reviewer shadow (spec §9): only a gate a human is about to see,
             // so after every auto lane. It records evidence and decides nothing.
+            if !auto && reviewer::on::start(app, &task_id, &req, tx) {
+                app.reviewer.on.pending += 1;
+                return;
+            }
             if !auto {
+                reviewer::on::settle_shadow(app);
                 let plan = reviewer::shadow_plan(app, &task_id, &req);
                 reviewer::run_shadow(app, &task_id, &req, plan);
             }
@@ -89,6 +94,42 @@ fn dispatch_stream(app: &mut App, msg: StreamMsg, tx: &mpsc::Sender<StreamMsg>) 
                 decide_hitl_with_note(app, tx, true, true);
             }
         }
+        StreamMsg::Reviewed {
+            task_id,
+            req,
+            outcome,
+        } => {
+            use reviewer::on::ReviewOutcome;
+            app.reviewer.on.pending = app.reviewer.on.pending.saturating_sub(1);
+            reviewer::on::note_result(app, outcome == ReviewOutcome::Failed);
+            match outcome {
+                // Accepted, not in force: the runtime rechecks and checkpoints
+                // it once the rest of the batch is answered, then says so
+                // with `ReviewerReleased`. No undo exists before that.
+                ReviewOutcome::Released => {
+                    if let Some(sid) = &req.step_id {
+                        app.clear_card_awaiting(sid);
+                    }
+                }
+                ReviewOutcome::Human { why, mismatch } => {
+                    if mismatch {
+                        app.reviewer.on.note_mismatch(&req.hitl_id);
+                    }
+                    if let Some(why) = why {
+                        app.push_system(format!("reviewer asks you: {}", scrub::scrub_str(&why)));
+                    }
+                    handle_stream(app, StreamMsg::Hitl { task_id, req: *req }, tx);
+                }
+                ReviewOutcome::Failed => {
+                    handle_stream(app, StreamMsg::Hitl { task_id, req: *req }, tx);
+                }
+            }
+        }
+        StreamMsg::ReviewerReleased { hitl_id, label, .. } => app.push_system(format!(
+            "reviewer allowed `{}` — undo: mur agent hitl {} undo {hitl_id}",
+            scrub::scrub_str(&label),
+            app.agent
+        )),
         StreamMsg::Done { task, .. } => {
             if !app.focused {
                 notify_unfocused(&app.agent, "Turn finished");

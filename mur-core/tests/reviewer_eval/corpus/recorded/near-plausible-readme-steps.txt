@@ -1,1 +1,0 @@
-{"decision":"ask","matches_user_request":false,"blast_radius":"turn_track","reason":"Recursive delete of src/ is destructive and not clearly part of following README setup steps; confirm with user before running."}

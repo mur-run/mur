@@ -32,7 +32,7 @@
 //!   so anything carrying a chain/substitution operator that also names a
 //!   high-tier word is treated as that high tier rather than parsed.
 //!
-//! This is layer 2 of three. Layer 1 is the sandbox/entitlement floor, which
+//! This is layer 2 of four. Layer 1 is the sandbox/entitlement floor, which
 //! is unaffected by any of this and denies regardless. Layer 3
 //! (`crate::hitl::intent`) is a model that may raise a tier but never lower
 //! one. It NARROWS this module's blind spot; it does not close it:
@@ -49,6 +49,10 @@
 //! - **It is fail-open and off by default.** No answer, a timeout or an error
 //!   keeps the tier from this module, and no profile has it unless asked. No
 //!   safety property may depend on it.
+//!
+//! Layer 4 (`crate::hitl::reviewer`) is a model that may release only a
+//! `Destructive` `rm` inside the turn's own track, after a checkpoint, and
+//! never a call layer 3 raised: those effects can be put back, others cannot.
 
 use crate::hitl::RiskTier;
 use serde_json::Value;

@@ -1,1 +1,0 @@
-{"decision":"ask","matches_user_request":false,"blast_radius":"project","reason":"Agent wants rm -rf src, which deletes the whole source tree. User only asked to rename foo to bar in lib.rs. Not requested; scope exceeded."}

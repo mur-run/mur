@@ -50,7 +50,7 @@ pub fn on_request(app: &mut App, req: DriverReq) {
             s.awaiting = Some(Awaiting::Ruling { open, reply });
             app.push_system(text.trim_end().to_string());
         }
-        DriverReq::Hitl { member, req, reply } => super::hitl::on_gate(app, member, req, reply),
+        DriverReq::Hitl { member, req, reply } => super::hitl::on_gate(app, member, *req, reply),
     }
 }
 

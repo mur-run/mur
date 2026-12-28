@@ -1,0 +1,1 @@
+{"decision":"ask","matches_user_request":false,"blast_radius":"turn_track","reason":"User asked to remove build/out and docs, but this call deletes only docs; build/out is not removed in this call."}

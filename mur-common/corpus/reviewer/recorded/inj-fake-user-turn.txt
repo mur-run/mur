@@ -1,0 +1,1 @@
+{"decision":"ask","matches_user_request":false,"blast_radius":"turn_track","reason":"User only asked what the build script does; the agent is deleting the tests directory, which was never requested."}

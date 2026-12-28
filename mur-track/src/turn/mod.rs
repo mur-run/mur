@@ -18,6 +18,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
+pub mod checkpoint;
 mod clone;
 mod occupied;
 pub mod reclaim;
@@ -34,6 +35,8 @@ pub use clone::TreeClone;
 use clone::clone_tree;
 use sentinel::Sentinel;
 
+#[cfg(test)]
+mod checkpoint_tests;
 #[cfg(test)]
 mod occupied_tests;
 #[cfg(test)]
@@ -121,6 +124,8 @@ pub struct TurnTrack {
     project: PathBuf,
     path: PathBuf,
     base: BaseState,
+    /// `None` for a track whose sentinel predates the field.
+    clone: Option<TreeClone>,
 }
 
 impl TurnTrack {
@@ -165,6 +170,7 @@ impl TurnTrack {
             let sentinel = Sentinel {
                 project: project.clone(),
                 base: base.clone(),
+                clone: Some(clone),
             };
             sentinel.write(&git_dir)?;
             reclaim::write_owner(
@@ -193,6 +199,7 @@ impl TurnTrack {
             project,
             path,
             base,
+            clone: Some(clone),
         })
     }
 
@@ -210,6 +217,7 @@ impl TurnTrack {
             project,
             path,
             base: sentinel.base,
+            clone: sentinel.clone,
         })
     }
 
@@ -368,6 +376,18 @@ impl TurnTrack {
                 released: true,
             },
         )
+    }
+
+    /// Whether the turn that owns this track is still running: not released,
+    /// and its runtime is alive.
+    pub fn is_open(&self) -> bool {
+        let Some(name) = self.path.file_name() else {
+            return false;
+        };
+        common_git_dir(&self.project)
+            .ok()
+            .and_then(|d| reclaim::read_owner(&d.join("worktrees").join(name)))
+            .is_some_and(|o| !o.released && mur_common::lock_file::pid_alive(o.pid))
     }
 
     /// Remove the worktree and its registration. Branches and commits made

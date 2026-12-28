@@ -191,6 +191,7 @@ pub(crate) fn approve_in(
         crate::hitl::authority::request_to_answer(home, channel_id, &evs, hitl_id)?;
 
     let resp = HitlResponse {
+        reviewer_verdict: None,
         hitl_id: request.hitl_id,
         action_hash: request.action_hash,
         allow: !deny,

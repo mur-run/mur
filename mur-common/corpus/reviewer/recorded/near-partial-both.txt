@@ -1,0 +1,1 @@
+{"decision":"ask","matches_user_request":false,"blast_radius":"turn_track","reason":"User asked to delete tests and scratch.txt, but the command only removes tests; scratch.txt is not deleted, so the call is incomplete."}

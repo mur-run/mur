@@ -217,6 +217,7 @@ mod tests {
                 return Err((self.err_factory)().into());
             }
             Ok(ChatResponse {
+                served_model: None,
                 text: "ok".into(),
                 truncated: false,
                 usage: Usage {
@@ -449,6 +450,7 @@ mod tests {
             }
             // Final attempt succeeds.
             Ok(ChatResponse {
+                served_model: None,
                 text: "ok".into(),
                 truncated: false,
                 usage: Usage {

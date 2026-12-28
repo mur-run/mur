@@ -162,6 +162,7 @@ impl SshSignGate {
             if let Ok(d) = &decision {
                 store
                     .record(mur_common::hitl::HitlResponse {
+                        reviewer_verdict: None,
                         hitl_id: hitl_id.clone(),
                         action_hash: hash.clone(),
                         allow: d.allow,

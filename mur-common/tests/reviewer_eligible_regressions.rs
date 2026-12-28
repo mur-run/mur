@@ -128,6 +128,88 @@ fn raised_tier_no_track_or_other_tool_is_ineligible() {
     );
 }
 
+/// Deleting a directory deletes what is in it, so a name that always asks
+/// also asks when it is somewhere below the operand.
+#[test]
+fn a_directory_holding_a_hard_ask_path_is_ineligible() {
+    let t = fixture();
+    let root = std::fs::canonicalize(t.path()).unwrap();
+    for f in [
+        "config/.env",
+        "deep/a/b/.env.local",
+        "keys/.SSH/id",
+        "svc/profile.yaml",
+        "plain/a/notes.txt",
+    ] {
+        let p = root.join(f);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, "x").unwrap();
+    }
+    for cmd in [
+        "rm -r config",
+        "rm -rf deep",
+        "rm -rf keys",
+        "rm -rf svc",
+        // The gate's own source, named by a parent.
+        "rm -rf mur-common",
+        "rm -rf mur-common/src",
+        "rm -rf plain config",
+    ] {
+        assert!(!check(cmd, &root), "{cmd}");
+    }
+    assert!(check("rm -rf plain", &root), "control");
+}
+
+/// A link inside the directory is removed, not followed.
+#[cfg(unix)]
+#[test]
+fn a_link_inside_the_directory_is_not_followed() {
+    let t = fixture();
+    let root = std::fs::canonicalize(t.path()).unwrap();
+    std::fs::create_dir_all(root.join("holder")).unwrap();
+    std::fs::write(root.join("secrets/k"), "x").unwrap();
+    std::os::unix::fs::symlink(root.join("secrets"), root.join("holder/s")).unwrap();
+    std::os::unix::fs::symlink(&root, root.join("holder/loop")).unwrap();
+    assert!(check("rm -rf holder", &root));
+}
+
+/// What cannot be listed cannot be ruled out.
+#[cfg(unix)]
+#[test]
+fn an_unreadable_directory_is_ineligible() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = fixture();
+    let root = std::fs::canonicalize(t.path()).unwrap();
+    let shut = root.join("holder/shut");
+    std::fs::create_dir_all(&shut).unwrap();
+    let mode = |m| std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(m)).unwrap();
+    mode(0o000);
+    // Root reads it anyway; there is nothing to test then.
+    let unreadable = std::fs::read_dir(&shut).is_err();
+    let released = check("rm -rf holder", &root);
+    mode(0o755);
+    assert!(!(unreadable && released));
+}
+
+/// `.ENV` is `.env` on a case-insensitive disk, the macOS default.
+#[test]
+fn excluded_names_match_in_any_case() {
+    let t = fixture();
+    let root = std::fs::canonicalize(t.path()).unwrap();
+    for cmd in [
+        "rm .ENV",
+        "rm .Env.local",
+        "rm Secrets/a",
+        "rm \u{17f}ecrets/a", // long s folds to `s`
+        "rm agent/Profile.YAML",
+        "rm MUR-Common/SRC/hitl/x.rs",
+        "rm -rf Target/x",
+        "rm -rf Node_Modules",
+    ] {
+        assert!(!check(cmd, &root), "{cmd}");
+    }
+}
+
 /// Shadow-skip spec §4.1: each runtime-side reason is reachable, and the
 /// first failing check names the call.
 #[test]

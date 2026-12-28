@@ -54,6 +54,22 @@ pub enum StepEvent {
     /// The turn waits for an earlier one in its conversation (`queued`), or
     /// that wait just ended. A runtime predating the notice never sends it.
     Queued { task_id: String, queued: bool },
+    /// A reviewer release is in force: its undo works from now on.
+    ReviewerReleased {
+        task_id: String,
+        hitl_id: String,
+        label: String,
+    },
+}
+
+/// Parse the `params` of a `tool/reviewer_released` notification.
+pub fn parse_reviewer_released(p: &Value) -> Option<StepEvent> {
+    let s = |k: &str| p.get(k)?.as_str().map(str::to_string);
+    Some(StepEvent::ReviewerReleased {
+        task_id: s("task_id")?,
+        hitl_id: s("hitl_id")?,
+        label: s("label")?,
+    })
 }
 
 /// Parse the `params` of a `turn/queued` notification.

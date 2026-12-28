@@ -8,26 +8,41 @@ use mur_track::{TurnTrack, UndoStore};
 /// moved (project-relative) in the ledger, destroy the track. A failed
 /// promote keeps the track on disk and says so in the ledger rather than
 /// losing work; a failed destroy after a good promote is only logged — the
-/// edits are already home. A failed snapshot is logged and the promote goes
-/// ahead: the turn's edits are the deliverable, the undo is the safety net,
-/// and a net that blocks the deliverable would get switched off.
+/// edits are already home.
+///
+/// A failed snapshot is logged and the promote goes ahead, because a safety
+/// net that blocks the deliverable would get switched off — unless the turn
+/// had a reviewer release (`had_release`). Nobody approved that call, so its
+/// effect never reaches the project without an undo: the track is kept.
 pub(super) fn close_track(
     turn: &str,
     track: TurnTrack,
     undo: Option<&UndoStore>,
+    had_release: bool,
     ledger: &mut crate::turn_ledger::TurnLedger,
 ) -> TrackClose {
     let name = track_dir_name(&track).unwrap_or_default();
     let path = track.path().display().to_string();
+    let mut undoable = undo.is_some();
     if let Some(store) = undo {
         match track.diff_files() {
             Ok(files) => {
                 if let Err(e) = store.snapshot(turn, track.project(), track.path(), &files) {
-                    tracing::warn!(turn, error = %e, "undo snapshot failed; promoting without it");
+                    tracing::warn!(turn, error = %e, "undo snapshot failed");
+                    undoable = false;
                 }
             }
-            Err(e) => tracing::warn!(turn, error = %e, "undo snapshot skipped: diff failed"),
+            Err(e) => {
+                tracing::warn!(turn, error = %e, "undo snapshot skipped: diff failed");
+                undoable = false;
+            }
         }
+    }
+    if had_release && !undoable {
+        tracing::error!(turn, track = %path, "a reviewer released a call and no undo could be saved; track kept");
+        ledger.track_kept = Some(path.clone());
+        super::track_reclaim::release(turn, &track);
+        return finish(turn, &name, &path, TrackClose::KeptUndoUnavailable, 0);
     }
     let (outcome, files) = match track.promote() {
         Ok(out) => {
@@ -99,6 +114,8 @@ pub(super) enum TrackClose {
     PromotedNotDestroyed,
     /// Promote failed; the worktree is kept for review.
     Kept,
+    /// The turn had a reviewer release and no undo snapshot; not promoted.
+    KeptUndoUnavailable,
 }
 
 impl TrackClose {
@@ -107,6 +124,7 @@ impl TrackClose {
             Self::Promoted => "promoted",
             Self::PromotedNotDestroyed => "promoted_not_destroyed",
             Self::Kept => "kept",
+            Self::KeptUndoUnavailable => "kept_undo_unavailable",
         }
     }
 }

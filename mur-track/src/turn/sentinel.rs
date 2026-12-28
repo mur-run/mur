@@ -1,7 +1,7 @@
 //! The turn base sentinel: `mur-turn-base.json` ([`BASE_FILE`]) in the
 //! track's git dir, written at create and read back at open.
 
-use super::{BASE_FILE, BaseState};
+use super::{BASE_FILE, BaseState, TreeClone};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -10,6 +10,9 @@ use std::path::{Path, PathBuf};
 pub(crate) struct Sentinel {
     pub(super) project: PathBuf,
     pub(super) base: BaseState,
+    /// How the tree was cloned, so a reopened track can still checkpoint.
+    #[serde(default)]
+    pub(super) clone: Option<TreeClone>,
 }
 
 impl Sentinel {
