@@ -22,13 +22,16 @@ const PIPE: usize = 256 * 1024;
 /// Two buttons share role and name, so only their surroundings tell them apart.
 const PAGE: &str = "<!doctype html><meta charset=utf-8><title>shop</title>\
     <label id=lab>Password <input id=pw type=password></label><input id=bare type=password>\
-    <input id=plain aria-label=Plain>\
+    <input id=plain aria-label=Plain><input id=agree type=checkbox checked>\
+    <span id=closed></span>\
     <iframe srcdoc='<input type=password aria-label=Framed>'></iframe>\
     <div><span>Apple</span> <button onclick=\"buy('apple')\">Buy</button></div>\
     <div><span>Pear</span> <button onclick=\"buy('pear')\">Buy</button></div>\
     <button id=go onclick=\"document.getElementById('out').textContent+='went '\">Checkout</button>\
     <p id=out>idle </p>\
-    <script>function buy(x){fetch('/order/'+x,{method:'POST'})}</script>";
+    <script>function buy(x){fetch('/order/'+x,{method:'POST'})}\
+    document.getElementById('closed').attachShadow({mode:'closed'})\
+    .innerHTML='<input type=password>'</script>";
 
 fn gated() -> bool {
     if std::env::var_os(GATE).is_some_and(|v| !v.is_empty() && v != "0") {
@@ -312,7 +315,7 @@ async fn keys_pressed_in_a_password_field_are_not_recorded() {
     s.ok("browser_navigate", json!({"url": url})).await;
     let page = s.ok("browser_snapshot", json!({})).await;
     let framed = refs(&page, "textbox \"Framed\"").remove(0);
-    for target in ["#bare", framed.as_str()] {
+    for target in ["#bare", framed.as_str(), "#closed"] {
         let click = json!({"element": "password field", "target": target});
         s.ok("browser_click", click).await;
         for key in ["h", "Shift+U", "Digit7"] {
@@ -326,5 +329,36 @@ async fn keys_pressed_in_a_password_field_are_not_recorded() {
     s.ok("browser_press_key", json!({"key": "x"})).await;
 
     let run = s.recorded();
-    assert_eq!(values(&run)[1..], ["Tab", "Tab", "x"], "{run:#?}");
+    assert_eq!(values(&run)[1..], ["Tab", "Tab", "Tab", "x"], "{run:#?}");
+}
+
+/// A verified value is echoed as an assertion, not as an action. Neither
+/// description is on the page, so neither can find the element again.
+#[tokio::test]
+async fn a_verified_value_replays_on_the_same_element() {
+    if !gated() {
+        return;
+    }
+    let (url, _orders) = serve().await;
+    let mut s = Session::start().await;
+    s.ok("browser_navigate", json!({"url": url})).await;
+    let typed = json!({"element": "the words to find", "target": "#plain", "text": "pears"});
+    s.ok("browser_type", typed).await;
+    for (kind, element, target, value) in [
+        ("textbox", "the words to find", "#plain", "pears"),
+        ("checkbox", "the consent box", "#agree", "true"),
+    ] {
+        let check = json!({"type": kind, "element": element, "target": target, "value": value});
+        s.ok("browser_verify_value", check).await;
+    }
+
+    let run = s.recorded();
+    let report = replay_live(&run, &[], ReplayOptions::default(), None, None)
+        .await
+        .expect("replay ran");
+    assert_eq!(
+        (report.passed, report.failed),
+        (4, 0),
+        "{run:#?}{report:#?}"
+    );
 }

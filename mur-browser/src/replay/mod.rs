@@ -592,9 +592,13 @@ async fn attempt_step<C: ToolCaller + Send>(
             }
             Err(e) => return Err(e),
         };
-        // The snapshot node behind the ref; `None` for a testid selector.
+        // The snapshot node behind the ref; `None` for a selector.
         let node = nodes.iter().find(|n| n.reference == reference);
-        args = assert_args(step, args, node, reference)?;
+        let selected = match node {
+            None if step.action == Action::AssertValue => node_at(caller, &reference).await?,
+            _ => None,
+        };
+        args = assert_args(step, args, node.or(selected.as_ref()), reference)?;
     }
     // `browser_select_option` takes an array; `call_for` stores the scalar.
     if step.action == Action::Select
@@ -606,6 +610,21 @@ async fn attempt_step<C: ToolCaller + Send>(
     let response = caller.call_tool(&tool, args).await?;
     ensure_ok(&tool, &response).map_err(StepError::Refused)?;
     Ok(hit)
+}
+
+/// The snapshot node of the element a selector names. `browser_verify_value`
+/// reads a checkbox and a text field differently, so it has to be told which
+/// one it gets. `None` when nothing matches yet: the assert then reports that
+/// itself, and is retried.
+async fn node_at<C: ToolCaller + Send>(
+    caller: &mut C,
+    selector: &str,
+) -> Result<Option<locator::SnapshotNode>> {
+    let shown = caller
+        .call_tool("browser_snapshot", json!({"target": selector}))
+        .await?;
+    let found = ensure_ok("browser_snapshot", &shown).ok();
+    Ok(found.and_then(|r| locator::parse_snapshot(&tool_text(r)).into_iter().next()))
 }
 
 /// A resolved step target: the raw locator that hit, the `target` to send,
@@ -705,8 +724,8 @@ fn assert_args(
 }
 
 /// Map a snapshot role onto `browser_verify_value`'s `type` enum
-/// (`textbox|checkbox|radio|combobox|slider`). Anything else — including an
-/// unknown role from a testid selector — is read via `inputValue`, i.e. textbox.
+/// (`textbox|checkbox|radio|combobox|slider`). Anything else — including a
+/// selector that matches nothing yet — is read via `inputValue`, i.e. textbox.
 fn verify_value_type(role: Option<&str>) -> &'static str {
     match role {
         Some("checkbox") => "checkbox",

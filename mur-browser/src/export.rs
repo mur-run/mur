@@ -257,6 +257,22 @@ mod tests {
         assert!(!spec.contains("acme/PASSWORD}}"));
     }
 
+    /// It is already code: quoted, it would name an element that does not exist.
+    #[test]
+    fn playwright_locator_is_exported_as_the_code_it_is() {
+        let expr = "locator('div').filter({ hasText: 'Pear' }).getByRole('button')";
+        let mut click = step(1, Action::Click);
+        click.locators = vec![format!("playwright:{expr}")];
+
+        let run = run_with_steps(Mode::Test, vec![click]);
+        let spec = to_spec_ts(&run).expect("test-mode run exports");
+
+        assert!(
+            spec.contains(&format!("  await page.{expr}.click();\n")),
+            "{spec}"
+        );
+    }
+
     #[test]
     fn secret_placeholder_with_lowercase_site_and_key_roundtrips_env_var() {
         let mut fill = step(1, Action::Fill);

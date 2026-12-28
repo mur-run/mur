@@ -247,9 +247,9 @@ pub fn looks_high_entropy(s: &str) -> bool {
         && s.chars().any(|c| c.is_ascii_digit())
 }
 
-/// Validate one step before it may be written. `in_password_field` comes
-/// from the snapshot cache (slice 2) — `true` when the target element is a
-/// `textbox` with `type=password`.
+/// Validate one step before it may be written. `in_password_field` is the
+/// page's own answer (see `password::is_sensitive`): `true` when the value is,
+/// or may be, a password.
 ///
 /// Unstable locators are **pruned** here (via [`crate::locator::is_stable`]);
 /// the caller gets back the cleaned step or a [`Reject`].

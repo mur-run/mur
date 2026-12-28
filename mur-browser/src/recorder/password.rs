@@ -17,8 +17,12 @@ const ASK_TIMEOUT: Duration = Duration::from_secs(5);
 /// Whether the text goes into a password field. Playwright fills the control
 /// of a label, and typed key by key the text goes to the focused element when
 /// the target cannot take the focus, so a target that is not itself a field is
-/// judged by both. A page that hides its focus (a frame of another site)
-/// counts as a password field. Without a target only the focus is judged.
+/// judged by both. Without a target only the focus is judged.
+///
+/// A page that hides its focus counts as a password field. That is a frame of
+/// another site, or a closed shadow root: it shows as focus on an element that
+/// cannot take any. A closed root on an element with a `tabindex` of its own
+/// looks like any other widget and is not noticed.
 const IS_PASSWORD: &str = "(e) => {
   const secret = (f) => !!f && (f.type === 'password' || /password|one-time-code/.test(f.autocomplete || ''));
   const focusIsSecret = () => {
@@ -33,7 +37,9 @@ const IS_PASSWORD: &str = "(e) => {
         break;
       }
     }
-    return secret(f);
+    const hidden = !!f && f !== f.ownerDocument.body
+      && f.tabIndex < 0 && !f.hasAttribute('tabindex') && !f.isContentEditable;
+    return hidden || secret(f);
   };
   if (!e) return focusIsSecret();
   if (secret(e)) return true;

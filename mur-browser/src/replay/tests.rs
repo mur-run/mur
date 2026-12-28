@@ -591,3 +591,47 @@ async fn ambiguous_press_locator_has_no_warning() {
     );
     assert!(report.steps[0].warning.is_none(), "{report:?}");
 }
+
+/// Replay has no secret broker. It must say so before step 1 acts on a page,
+/// not type the placeholder into a login form.
+#[tokio::test]
+async fn a_run_that_needs_a_password_is_refused_before_anything_runs() {
+    let needs = run(&THREE.replace("value: Welcome", "value: '{{secret:demo/PASSWORD}}'"));
+    let mut fake = Fake::default();
+    let err = replay_with(&needs, &[], ReplayOptions::default(), &mut fake)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("step 3 needs a password"), "{err}");
+    assert!(err.contains("mur browser auth"), "{err}");
+    assert!(fake.calls.is_empty(), "{:?}", fake.calls);
+    assert!(dry_run(&needs, &[]).is_err());
+}
+
+/// A selector is not a ref in the page snapshot, so the role behind it has to
+/// be asked for: read as a text field, a ticked box is `on`, never `true`.
+#[tokio::test]
+async fn a_checkbox_found_by_selector_is_verified_as_a_checkbox() {
+    let yaml = r#"
+name: consent
+mode: test
+recorded_at: 2026-09-23T00:00:00Z
+steps:
+- step: 1
+  intent: 確認已勾選同意
+  action: assert_value
+  value: 'true'
+  locators: ["playwright:locator('#agree')"]
+"#;
+    let mut fake = Fake {
+        snapshot: Some("- checkbox [checked] [ref=e1]"),
+        ..Fake::default()
+    };
+    replay_with(&run(yaml), &[], ReplayOptions::default(), &mut fake)
+        .await
+        .unwrap();
+    let (tool, args) = fake.calls.last().unwrap();
+    assert_eq!(tool, "browser_verify_value");
+    assert_eq!(args["type"], "checkbox", "{args}");
+    assert_eq!(args["target"], "locator('#agree')", "{args}");
+}
