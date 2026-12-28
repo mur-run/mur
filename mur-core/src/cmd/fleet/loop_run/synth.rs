@@ -1,8 +1,9 @@
 use super::*;
+use crate::executor::dag::TokenUsage;
 
 pub(super) fn build_synthesis_prompt(goal: &str, marker: &str, evidence: &str) -> String {
     format!(
-        "You are the final synthesizer. Goal: {goal}\n\nWorker evidence:\n{evidence}\n\nWrite the final cited answer now. Do not delegate or propose more work. If the evidence is insufficient, state the limitations explicitly but still finish with the convergence marker as the last non-blank line, alone exactly as:\n{marker}\n"
+        "You are the final synthesizer. Goal: {goal}\n\nWorker evidence:\n{evidence}\n\nWrite the final cited answer now. If you number your citations, end with a source list giving the URL for every number. Do not delegate or propose more work. If the evidence is insufficient, state the limitations explicitly but still finish with the convergence marker as the last non-blank line, alone exactly as:\n{marker}\n"
     )
 }
 
@@ -85,24 +86,110 @@ fn synthesis_params(prompt: &str) -> serde_json::Value {
     })
 }
 
-/// Run the router's synthesis turn and record its reply on the fleet channel.
-///
-/// Returns the turn's usage, by answering model. `Err` means the turn itself did not run
-/// to a reply; a reply that could not be recorded is logged and still counted.
-pub(super) fn synthesize_via_router(
-    mur_home: &Path,
-    fleet: &mur_common::fleet::Fleet,
+/// The second and last ask: the same report, with the sources it left out.
+fn build_sources_prompt(
     goal: &str,
     marker: &str,
     evidence: &str,
-) -> Result<crate::executor::dag::TokenUsage> {
-    let prompt = build_synthesis_prompt(goal, marker, evidence);
-    let params = synthesis_params(&prompt);
+    report: &str,
+    missing: &[u32],
+) -> String {
+    let missing = crate::cmd::fleet::citations::format_numbers(missing);
+    format!(
+        "You are the final synthesizer. Goal: {goal}\n\nYour report cites {missing} but never says what they point to, so it cannot be checked.\n\nYour report:\n{report}\n\nWorker evidence:\n{evidence}\n\nReturn the whole report again with a source list at the end, one line per number, as `[n] title, URL`. Take every URL from the worker evidence and never invent one; if a citation has no URL there, remove the number and say the claim is unsourced. Do not delegate or propose more work. End with the convergence marker as the last non-blank line, alone exactly as:\n{marker}\n"
+    )
+}
+
+/// Two turns' usage as one, each model's share kept apart for pricing.
+fn add_usage(a: TokenUsage, b: TokenUsage) -> TokenUsage {
+    if a.is_zero() {
+        return b;
+    }
+    if b.is_zero() {
+        return a;
+    }
+    TokenUsage {
+        input: a.input.saturating_add(b.input),
+        output: a.output.saturating_add(b.output),
+        by_model: [a.shares(), b.shares()].concat(),
+        model_ref: b.model_ref.or(a.model_ref),
+    }
+}
+
+/// Ask for the report through `ask` and decide whether it may end the run.
+/// Returns the text to record and what the turns used.
+///
+/// The marker is what ends the loop, so a reply that is not a report must not
+/// carry it: one too thin to be an answer, or a research report whose numbered
+/// citations point nowhere. The latter is sent back once, when `may_repair`
+/// still allows a paid turn; after that the run goes on to another iteration.
+///
+/// `bill` gets each turn's usage as soon as it returns, so a first turn that
+/// reaches the cost cap is seen by `may_repair`.
+pub(super) fn compose_report(
+    ask: &mut dyn FnMut(&str) -> Result<(String, TokenUsage)>,
+    goal: &str,
+    marker: &str,
+    evidence: &str,
+    min_chars: usize,
+    may_repair: &dyn Fn() -> bool,
+    bill: &dyn Fn(&TokenUsage),
+) -> Result<(String, TokenUsage)> {
+    let mut ask = |prompt: &str| {
+        let turn = ask(prompt)?;
+        bill(&turn.1);
+        anyhow::Ok(turn)
+    };
+    let (mut raw, mut usage) = ask(&build_synthesis_prompt(goal, marker, evidence))?;
+    if !is_substantive(&raw, marker, min_chars) {
+        tracing::warn!(
+            chars = raw.chars().count(),
+            min = min_chars,
+            "fleet loop: the synthesis is too thin to be a report; not converging"
+        );
+        return Ok((strip_marker_lines(&raw, marker), usage));
+    }
+    let mut missing = unsourced_citations(&raw, marker);
+    if !missing.is_empty() && may_repair() {
+        let report = strip_marker_lines(&raw, marker);
+        match ask(&build_sources_prompt(
+            goal, marker, evidence, &report, &missing,
+        )) {
+            Ok((repaired, repair_usage)) => {
+                usage = add_usage(usage, repair_usage);
+                if is_substantive(&repaired, marker, min_chars) {
+                    // A repair that lost sources is worse than the first report.
+                    let still_missing = unsourced_citations(&repaired, marker);
+                    if still_missing.len() < missing.len() {
+                        missing = still_missing;
+                        raw = repaired;
+                    }
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, "fleet loop: the turn asking for sources failed")
+            }
+        }
+    }
+    let reply = if missing.is_empty() {
+        finalize_synthesis(&raw, marker)
+    } else {
+        tracing::warn!(
+            ?missing,
+            "fleet loop: the synthesis cites sources it never lists; not converging"
+        );
+        strip_marker_lines(&raw, marker)
+    };
+    Ok((reply, usage))
+}
+
+/// One router turn: its reply text and what it used.
+fn ask_router(mur_home: &Path, fleet: &Fleet, prompt: &str) -> Result<(String, TokenUsage)> {
     let mut streamed = String::new();
     let task = crate::a2a_dial::dial_message_streaming(
         mur_home,
         fleet.router_or_concierge(),
-        params,
+        synthesis_params(prompt),
         |delta, thinking, _id| {
             if !thinking {
                 streamed.push_str(delta);
@@ -111,32 +198,39 @@ pub(super) fn synthesize_via_router(
         |_hitl| {},
         |_step| {},
     )?;
-    let raw = {
-        let final_reply = extract_task_reply(&task);
-        if final_reply.trim().is_empty() {
-            streamed
-        } else {
-            final_reply
-        }
-    };
-    // A reply too thin to be a report must not carry the marker: the marker is
-    // what ends the loop, so stamping it here would converge on nothing. Drop
-    // any marker the router wrote itself; the run goes on to another iteration.
-    let min_chars = min_synthesis_chars(fleet);
-    let reply = if is_substantive(&raw, marker, min_chars) {
-        finalize_synthesis(&raw, marker)
+    let final_reply = extract_task_reply(&task);
+    let text = if final_reply.trim().is_empty() {
+        streamed
     } else {
-        tracing::warn!(
-            fleet = %fleet.name,
-            chars = raw.chars().count(),
-            min = min_chars,
-            "fleet loop: the synthesis is too thin to be a report; not converging"
-        );
-        strip_marker_lines(&raw, marker)
+        final_reply
     };
-    // The turn is paid for once it returns: a synthesis that cannot be
+    Ok((text, crate::executor::dag::extract_usage(&task)))
+}
+
+/// Run the router's synthesis turn and record its reply on the fleet channel.
+///
+/// Returns the turns' usage, by answering model, already passed to `bill`. `Err` means the turn itself did not run
+/// to a reply; a reply that could not be recorded is logged and still counted.
+pub(super) fn synthesize_via_router(
+    mur_home: &Path,
+    fleet: &mur_common::fleet::Fleet,
+    goal: &str,
+    marker: &str,
+    evidence: &str,
+    may_repair: &dyn Fn() -> bool,
+    bill: &dyn Fn(&TokenUsage),
+) -> Result<TokenUsage> {
+    // Each turn is paid for once it returns: a synthesis that cannot be
     // written is a lost line, not a free turn (#2520).
-    let usage = crate::executor::dag::extract_usage(&task);
+    let (reply, usage) = compose_report(
+        &mut |prompt| ask_router(mur_home, fleet, prompt),
+        goal,
+        marker,
+        evidence,
+        min_synthesis_chars(fleet),
+        may_repair,
+        bill,
+    )?;
     if reply.trim().is_empty() {
         return Ok(usage);
     }

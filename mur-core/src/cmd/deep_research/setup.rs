@@ -268,6 +268,7 @@ pub fn cmd_setup(mur_home: &Path) -> Result<()> {
                 min_synthesis_chars: None,
             });
         loop_cfg.budget_usd = a.budget_usd;
+        default_done_when(&mut loop_cfg);
         fleet.loop_cfg = Some(loop_cfg);
         // With browser consent, declare Lightpanda so `mur fleet doctor` /
         // `install-deps deep-research` know about it. Re-running setup adds it to
@@ -334,10 +335,43 @@ pub fn cmd_setup(mur_home: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Give a loop with no completion rule the research one; keep any other.
+fn default_done_when(loop_cfg: &mut mur_common::fleet::FleetLoop) {
+    use crate::cmd::fleet::done_policy::{MARKER_PREFIX, RESEARCH_MARKER};
+    if loop_cfg.done_when.trim().is_empty() {
+        loop_cfg.done_when = format!("{MARKER_PREFIX}{RESEARCH_MARKER}");
+    }
+}
+
+/// [`default_done_when`] for the in-memory copy a run works from: a
+/// deep-research fleet set up before the default existed has no rule on disk,
+/// and a run never writes `fleet.yaml`. Any other fleet is left alone.
+pub(crate) fn default_run_done_when(fleet: &mut mur_common::fleet::Fleet) {
+    if fleet.name == DEFAULT_FLEET_NAME
+        && let Some(loop_cfg) = fleet.loop_cfg.as_mut()
+    {
+        default_done_when(loop_cfg);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn setup_gives_a_fleet_without_a_completion_rule_the_research_marker() {
+        let mut l: mur_common::fleet::FleetLoop = serde_yaml::from_str("done_when: ' '").unwrap();
+        default_done_when(&mut l);
+        assert_eq!(
+            crate::cmd::fleet::done_policy::done_marker(&l.done_when),
+            Some("RESEARCH_COMPLETE")
+        );
+        // One the user chose is theirs.
+        l.done_when = "marker:MINE".into();
+        default_done_when(&mut l);
+        assert_eq!(l.done_when, "marker:MINE");
+    }
 
     fn answers(script: &str, choices: &[&str]) -> anyhow::Result<WizardAnswers> {
         let choices: Vec<String> = choices.iter().map(|s| s.to_string()).collect();
@@ -412,6 +446,22 @@ mod tests {
             Err(e) => e.to_string(),
         };
         assert!(err.contains("nonexistent_model"));
+    }
+
+    #[test]
+    fn a_run_defaults_only_the_research_fleets_empty_rule() {
+        let load = |name: &str| -> mur_common::fleet::Fleet {
+            serde_yaml::from_str(&format!("name: {name}\nchannel_id: c\nloop: {{}}\n")).unwrap()
+        };
+        let mut research = load(DEFAULT_FLEET_NAME);
+        default_run_done_when(&mut research);
+        assert_eq!(
+            research.loop_cfg.unwrap().done_when,
+            "marker:RESEARCH_COMPLETE"
+        );
+        let mut other = load("dev");
+        default_run_done_when(&mut other);
+        assert_eq!(other.loop_cfg.unwrap().done_when, "");
     }
 
     /// `Stdin::lock` is not reentrant: `cmd_setup` takes it once for the

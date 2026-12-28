@@ -9,6 +9,8 @@ use anyhow::{Result, bail};
 
 use super::status::{DEFAULT_FLEET_NAME, DeepResearchStatus, collect_status};
 use super::worker_wait;
+use crate::cmd::fleet::citations::{format_numbers, missing_sources};
+use crate::cmd::fleet::done_policy::unsourced_citations;
 
 #[derive(Debug)]
 pub enum PreflightAction {
@@ -182,10 +184,12 @@ async fn ask_inner(mur_home: &Path, question: &str, run_id: &str) -> Result<()> 
     // members) workers left over from a setup count-shrink, and a stray
     // non-member `dr_worker_*` agent provisioned without egress would make
     // every smart run bail forever.
-    let fleet =
+    let mut fleet =
         crate::cmd::fleet::store::load_fleet(mur_home, DEFAULT_FLEET_NAME).map_err(|_| {
             anyhow::anyhow!("deep research is not set up yet — run `mur deep-research setup` first")
         })?;
+    // The rule the loop will run with, so the report is picked by the same one.
+    super::setup::default_run_done_when(&mut fleet);
     let status = scope_to_members(collect_status(mur_home, DEFAULT_FLEET_NAME), &fleet.members);
     let mut started = Vec::new();
     for action in plan_preflight(&status)? {
@@ -245,8 +249,12 @@ async fn ask_inner(mur_home: &Path, question: &str, run_id: &str) -> Result<()> 
     // Best-effort: a run that produced no report (guard-stopped) saves nothing.
     if let Ok(events) = svc.load_events(&fleet.channel_id)
         && let Some(report) = extract_report(&events, &fleet, baseline_seq)
-        && let Ok(path) = save_report(mur_home, question, &report)
+        && let Ok(path) = save_report(mur_home, question, &flag_missing_sources(&report))
     {
+        let missing = missing_sources(&report);
+        if !missing.is_empty() {
+            println!("⚠ {}", missing_sources_note(&missing));
+        }
         backfill_artifact_path(mur_home, run_id, &path);
         println!("Report: {}", path.display());
     }
@@ -281,6 +289,7 @@ fn extract_report(
             last = Some(t);
             if let Some(m) = marker
                 && t.lines().any(|line| line.trim() == m)
+                && unsourced_citations(t, m).is_empty()
             {
                 best = Some(t);
             }
@@ -297,6 +306,24 @@ fn extract_report(
     };
     let cleaned = cleaned.trim();
     (!cleaned.is_empty()).then(|| cleaned.to_string())
+}
+
+fn missing_sources_note(missing: &[u32]) -> String {
+    format!(
+        "The report cites {} without saying what they point to; treat those claims as unsourced.",
+        format_numbers(missing)
+    )
+}
+
+/// `report`, opened by a warning when it cites numbers it never lists. A run
+/// a guard stopped still saves its best text; the file must say what it lacks.
+fn flag_missing_sources(report: &str) -> String {
+    let missing = missing_sources(report);
+    if missing.is_empty() {
+        report.to_string()
+    } else {
+        format!("> ⚠ {}\n\n{report}", missing_sources_note(&missing))
+    }
 }
 
 /// Write the report under `<mur_home>/artifacts/deep-research/` as
@@ -369,6 +396,18 @@ mod tests {
             extract_report(&evs, &fleet, 0).as_deref(),
             Some("the report")
         );
+    }
+
+    #[test]
+    fn a_saved_report_says_which_citations_have_no_source() {
+        let flagged = flag_missing_sources("A fact. [1] Another. [2]\n\n[1] https://a.example");
+        assert!(
+            flagged.starts_with("> ⚠ The report cites [2] "),
+            "{flagged}"
+        );
+        assert!(flagged.ends_with("[1] https://a.example"));
+        let sourced = "A fact. [1]\n\n[1] https://a.example";
+        assert_eq!(flag_missing_sources(sourced), sourced);
     }
 
     fn worker(name: &str, running: bool, egress: bool) -> WorkerStatus {

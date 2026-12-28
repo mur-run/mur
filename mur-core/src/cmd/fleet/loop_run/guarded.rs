@@ -94,6 +94,7 @@ async fn run_guarded_inner(
         Some(r) => Some(super::resume::revalidate_under_lock(mur_home, name, r)?),
     };
     let mut fleet = crate::cmd::fleet::step_refs_warn::load_fleet_for_run(mur_home, name)?;
+    crate::cmd::deep_research::setup::default_run_done_when(&mut fleet);
     // Kept for the checkpoint: `fleet.goal` is overwritten below, and a resume
     // must carry the run-scoped goal, never `fleet.yaml`'s.
     let goal_override_text = goal_override.clone();
@@ -432,7 +433,7 @@ async fn run_guarded_inner(
                     mur_home,
                     &planning_fleet,
                     &dispatch_goal,
-                    &pre_events,
+                    run_events(&pre_events, start_seq, goal_override_text.is_some()),
                     Some(start.deadline_at(bounds.deadline)),
                     &meter,
                     active_job.as_ref().map(|j| j.id.as_str()),
@@ -681,6 +682,8 @@ async fn run_guarded_inner(
                 &iter_goal,
                 marker,
                 out.output_text.as_deref().unwrap_or_default(),
+                &|| !meter.tripped() && !super::super::control::is_stopped(mur_home, name),
+                &|usage| _ = meter.record_router(usage),
             )
             .unwrap_or_else(|error| {
                 // No reply came back, so there is no usage to bill.
@@ -689,7 +692,6 @@ async fn run_guarded_inner(
             }),
             _ => Default::default(),
         };
-        meter.record_router(&synthesis_usage);
         iteration += 1;
         // Settle this iteration before the approval break, so a blocked
         // iteration's member and synthesis turns still reach `spent` and
@@ -758,7 +760,10 @@ async fn run_guarded_inner(
         let converged = match done_policy(done_when) {
             DonePolicy::Marker(m) => channel_has_marker(&events, m, start_seq),
             DonePolicy::QueueEmpty => false, // the drained-queue break above is the only stop for this policy
-            DonePolicy::Router => ask_router_done(mur_home, &fleet, &events).unwrap_or(false),
+            DonePolicy::Router => {
+                let seen = run_events(&events, start_seq, goal_override_text.is_some());
+                ask_router_done(mur_home, &fleet, seen).unwrap_or(false)
+            }
         };
         // #2036: a stop requested while this iteration ran wins over
         // convergence — otherwise a stop during the final iteration is lost

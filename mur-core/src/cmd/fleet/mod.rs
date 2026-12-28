@@ -3,6 +3,7 @@
 pub mod billing;
 pub mod cancel;
 pub mod cherry_cmd;
+pub(crate) mod citations;
 pub mod compare;
 pub mod concurrent_cmd;
 pub mod control;
