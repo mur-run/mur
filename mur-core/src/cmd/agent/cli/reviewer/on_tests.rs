@@ -129,6 +129,51 @@ async fn a_release_opens_no_panel_and_names_its_undo() {
     assert!(shown(&app));
 }
 
+fn steer(app: &mut App, tx: &mpsc::Sender<StreamMsg>) {
+    let msg = "wait, keep it";
+    crate::cmd::agent::cli::turn::steer_now(app, TASK.into(), msg.into(), msg, tx);
+}
+
+/// The reviewer never sees what the user types into a running turn, so after
+/// "wait, keep it" the rest of that turn is the human's.
+#[tokio::test]
+async fn typing_into_a_turn_ends_reviews_for_that_turn() {
+    let mut app = on_app(ALLOW);
+    let (tx, _rx) = mpsc::channel(16);
+    steer(&mut app, &tx);
+    assert!(!start(&mut app, TASK, &rm_build("h1"), &tx));
+    // A retry of the same turn does not forget it; the next turn is reviewed.
+    app.reviewer.rekey(TASK, "again");
+    assert!(!start(&mut app, "again", &rm_build("h2"), &tx));
+    app.reviewer
+        .note_turn("next", "delete build", TurnOrigin::Keystroke);
+    assert!(start(&mut app, "next", &rm_build("h3"), &tx));
+}
+
+/// Same, when the review was already running: its allow is not offered.
+#[tokio::test]
+async fn typing_while_a_review_runs_voids_its_allow() {
+    let mut app = on_app(ALLOW);
+    let (tx, mut rx) = mpsc::channel(16);
+    gate(&mut app, rm_build("h1"), &tx);
+    assert_eq!(app.reviewer.on.pending, 1);
+    steer(&mut app, &tx);
+    let got = loop {
+        let msg = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if let StreamMsg::Reviewed { outcome, .. } = msg {
+            break outcome;
+        }
+    };
+    let ReviewOutcome::Human { why, mismatch } = &got else {
+        panic!("{got:?}");
+    };
+    assert!(!mismatch);
+    assert!(why.as_ref().is_some_and(|w| w.contains("typed")), "{why:?}");
+}
+
 /// Merge gate §5.1a: none of these makes a model call.
 #[tokio::test]
 async fn calls_that_are_not_the_reviewers_make_no_model_call() {

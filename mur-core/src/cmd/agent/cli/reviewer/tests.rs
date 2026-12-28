@@ -41,6 +41,21 @@ fn default_session_is_disabled_and_off() {
     assert!(s.config.is_none());
 }
 
+/// "Delete old.txt", then "wait, keep it" mid-turn: the next turn must not
+/// be judged against the first message.
+#[test]
+fn a_steer_ends_trust_in_the_first_message() {
+    let mut s = ReviewerSession::default();
+    s.note_turn("t1", "delete old.txt", TurnOrigin::Keystroke);
+    s.note_steer("t1");
+    s.note_turn("t2", "now run the tests", TurnOrigin::Keystroke);
+    assert_eq!(s.trusted_messages("t1"), None);
+    assert_eq!(
+        s.trusted_messages("t2"),
+        Some(vec!["now run the tests".to_string()])
+    );
+}
+
 #[test]
 fn trusted_messages_only_for_keystroke_turns() {
     let mut s = ReviewerSession::default();

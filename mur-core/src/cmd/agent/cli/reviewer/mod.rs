@@ -21,6 +21,7 @@ pub(crate) use shadow::{run_shadow, shadow_plan};
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 use mur_common::hitl::reviewer::config::{self, ReviewerConfig, ReviewerMode};
 
@@ -55,6 +56,28 @@ impl OnState {
     }
 }
 
+/// Tasks that got a message mid-turn. The reviewer is not shown it, and it may
+/// take the request back ("wait, keep it"), so nothing later in that turn is
+/// released. Shared with reviews in flight, which look again before answering.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct SteeredTurns(Arc<Mutex<HashSet<String>>>);
+
+impl SteeredTurns {
+    pub(crate) fn contains(&self, task_id: &str) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(task_id)
+    }
+
+    fn insert(&self, task_id: &str) {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(task_id.to_string());
+    }
+}
+
 /// Per-TUI-session reviewer state. `Default` is the safe value: not enabled,
 /// mode `off`, no origins recorded.
 #[derive(Debug, Default)]
@@ -71,6 +94,8 @@ pub struct ReviewerSession {
     typed: HashMap<String, String>,
     /// The first message the user typed in this conversation.
     first_typed: Option<String>,
+    /// Turns something was sent into while they ran.
+    steered: SteeredTurns,
     /// Agent-authored text went into the composer — a `suggest_replies` pick,
     /// the reply ghost, a proposal chip, a GUI panel insert, or a recalled
     /// line that opened a `Generated` turn — and the composer has not been
@@ -126,6 +151,18 @@ impl ReviewerSession {
                 self.first_typed = Some(text.to_string());
             }
         }
+    }
+
+    /// Something was sent into the running turn `task_id`. The conversation's
+    /// first message stops being trusted too: the user may just have taken it
+    /// back, and a later turn would still show it to the reviewer.
+    pub fn note_steer(&mut self, task_id: &str) {
+        self.steered.insert(task_id);
+        self.first_typed = None;
+    }
+
+    pub(crate) fn steered(&self) -> SteeredTurns {
+        self.steered.clone()
     }
 
     /// Agent-authored `text` was just put into the composer.
@@ -199,9 +236,10 @@ impl ReviewerSession {
 
     /// The trusted user messages for a call in `task_id`: the conversation's
     /// first typed message, then the turn's own. `None` unless the turn is a
-    /// recorded `Keystroke` turn — no origin is the same as `Generated`.
+    /// recorded `Keystroke` turn — no origin is the same as `Generated` — and
+    /// nothing was sent into it since.
     pub fn trusted_messages(&self, task_id: &str) -> Option<Vec<String>> {
-        if self.origin(task_id) != Some(TurnOrigin::Keystroke) {
+        if self.origin(task_id) != Some(TurnOrigin::Keystroke) || self.steered.contains(task_id) {
             return None;
         }
         let own = self.typed.get(task_id)?;
@@ -221,13 +259,17 @@ impl ReviewerSession {
         if let Some(o) = self.origins.remove(old) {
             self.origins.insert(new.to_string(), o);
         }
+        if self.steered.contains(old) {
+            self.steered.insert(new);
+        }
         if let Some(t) = self.typed.remove(old) {
             self.typed.insert(new.to_string(), t);
         }
     }
 
     /// A new conversation (`/new`, `/clear`, a channel switch): nothing typed
-    /// before it is trusted for a call after it.
+    /// before it is trusted for a call after it. `steered` stays: a review of
+    /// the old conversation may still be running.
     pub fn reset_conversation(&mut self) {
         self.origins.clear();
         self.typed.clear();

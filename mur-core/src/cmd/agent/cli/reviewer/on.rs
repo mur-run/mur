@@ -15,6 +15,9 @@ use crate::a2a_dial::dial_answer;
 use crate::cmd::agent::cli::app::App;
 use crate::cmd::agent::cli::stream::{HitlRequest, StreamMsg, hitl_respond_params};
 
+/// Shown when a message sent mid-turn voids the reviewer's `allow`.
+const STEERED_REASON: &str = "something was typed or sent into this turn after the reviewer looked";
+
 /// How a review ended, back on the UI loop.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReviewOutcome {
@@ -54,6 +57,7 @@ pub(crate) fn start(
     let named = paths_named(&msgs, req);
     app.reviewer.on.done.insert(req.hitl_id.clone());
     let seam = app.reviewer.shadow.seams.model.clone();
+    let steered = app.reviewer.steered();
     let (home, agent, tx) = (app.home.clone(), app.agent.clone(), tx.clone());
     let (task_id, req, timeout) = (task_id.to_string(), req.clone(), cfg.timeout());
     tokio::spawn(async move {
@@ -64,6 +68,10 @@ pub(crate) fn start(
                 Ok((reply, _)) if !honoured_allow(&reply) => ReviewOutcome::Human {
                     why: Some(reply.reason),
                     mismatch: !reply.matches_user_request,
+                },
+                Ok(_) if steered.contains(&task_id) => ReviewOutcome::Human {
+                    why: Some(STEERED_REASON.into()),
+                    mismatch: false,
                 },
                 Ok((reply, v)) => {
                     let mut p =
