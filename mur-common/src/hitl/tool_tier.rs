@@ -420,20 +420,29 @@ fn is_service_verb(word: &str) -> bool {
 fn service_call(text: &str) -> Option<String> {
     text.split(CHAINING).find_map(|command| {
         let words: Vec<&str> = tokens(command).collect();
+        let searches = words.first() == Some(&"grep");
         let mut heads = (0..words.len()).filter(|&at| SERVICE_HEADS.contains(&words[at]));
         heads.find_map(|at| {
             let (mut option, mut operands) = (false, 0);
             words[at + 1..].iter().find_map(|w| {
-                if w.starts_with('-') {
+                let acts = if let Some(flags) = w.strip_prefix('-') {
                     option = true;
-                    return None;
-                }
-                operands += 1;
-                let acts = operands == 2 || (option && operands > 2);
-                (acts && is_service_verb(w)).then(|| format!("{} {w}", words[at]))
+                    !searches && restarts_all(flags)
+                } else {
+                    operands += 1;
+                    (operands == 2 || (option && operands > 2)) && is_service_verb(w)
+                };
+                acts.then(|| format!("{} {w}", words[at]))
             })
         })
     })
+}
+
+/// FreeBSD's `service -R` restarts every service. In lowercase it looks like
+/// `-r`, which only lists, so both count. `flags` has to be made of the flags
+/// `service` has, unlike in `kubectl get service -nprod`.
+fn restarts_all(flags: &str) -> bool {
+    flags.contains('r') && flags.chars().all(|c| "delqrv".contains(c))
 }
 
 /// `text` lowercased, followed by the same text with its quoting removed: the
