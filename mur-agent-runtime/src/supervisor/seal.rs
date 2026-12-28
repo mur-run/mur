@@ -147,45 +147,16 @@ pub(super) fn prepare_and_seal(
     // post-seal `/model` switch or autopick still reaches its endpoint) go
     // through the loopback carve-out, never the general `*:port` list.
     let llm_ports = crate::supervisor_runner::local_llm_ports(&profile.inner, mur_home);
-    let mut extra_ports: Vec<u16> = Vec::new();
-    // Also allow the persisted VLC HTTP port + the shared runtime-state directory
-    // so the proactive co-watching WatchScheduler can operate under the enforced
-    // sandbox. Gated on co-watching being set up (vlc.json present): a non-media
-    // agent keeps its narrower sandbox rather than being widened to a shared,
-    // cross-agent state file it never uses. The VLC port (port-based allowlist on
-    // both SBPL and Landlock NetPort) is random-but-sticky in vlc.json, so if VLC
-    // has never been set up vlc.json is absent at seal time and a restart picks it
-    // up once it exists.
-    //
-    // We grant the WHOLE `~/.mur/runtime` directory (a sibling of agent_home), not
-    // the individual files. The scheduler reads vlc.json, prunes snapshots, and
-    // persists watch.json via temp-file + rename. Under Landlock a temp create +
-    // rename needs directory-level rights (MAKE_REG/REFER) on the *parent* that a
-    // per-file grant cannot confer, and path-beneath rules are silently skipped for
-    // paths that don't exist at seal time (watch.json.tmp is transient). Granting
-    // the existing directory is both necessary and sufficient on Landlock and
-    // matches the macOS SBPL subpath grant — so co-watching works on both kernels,
-    // not just macOS. (We create the dir first so the Landlock rule sticks.)
+    // Snapshot requests and codebase reindex wake-ups (post-commit hook in a
+    // sealed agent): both exist before the seal so the inbox rule covers them
+    // on Landlock.
     let _ =
         std::fs::create_dir_all(mur_home.join(mur_track::snapshot_request::SNAPSHOT_REQUEST_DIR));
-    // Codebase reindex wake-ups (post-commit hook in a sealed agent). Same
-    // reason: exist before the seal so the inbox rule covers it on Landlock.
     let _ =
         std::fs::create_dir_all(mur_home.join(mur_common::reindex_request::REINDEX_REQUEST_DIR));
-    let vlc = mur_common::media::load_runtime(mur_home);
-    if let Some(vlc) = &vlc {
-        let _ = std::fs::create_dir_all(mur_common::media::runtime_dir(mur_home));
-        tracing::info!(
-            vlc_port = vlc.port,
-            "B1 sandbox: allowing VLC HTTP port + runtime dir for co-watching"
-        );
-    }
     ensure_read_grant_dirs(mur_home);
     ensure_write_grant_dirs(mur_home);
     let extra_write_paths = extra_write_paths(mur_home);
-    if let Some(vlc) = &vlc {
-        extra_ports.push(vlc.port);
-    }
     // G1: the loopback egress proxy must exist BEFORE the sandbox seals so
     // its listener port can be carved into the kernel profile. Started
     // post-seal (the old order), the ephemeral port is unreachable to
@@ -365,6 +336,15 @@ pub(super) fn prepare_and_seal(
         keychain_timeout,
     );
 
+    // The research gateway's search-provider keys, for the same reason.
+    super::research_keys::cache_before_seal(
+        &profile.inner.enabled_mcp_servers(),
+        mur_home,
+        agent_home,
+        &profile.inner.name,
+        keychain_timeout,
+    );
+
     // The webhook's HMAC secret, for the same reason (#2930). Unlike the
     // best-effort reads above, a miss fails the start: the webhook cannot
     // serve without it, and this is the error the post-seal read gave.
@@ -405,7 +385,7 @@ pub(super) fn prepare_and_seal(
         &crate::sandbox::build_policy(
             &profile.inner.entitlements,
             agent_home,
-            &extra_ports,
+            &[],
             &loopback_ports,
             &extra_write_paths,
         ),
@@ -439,7 +419,7 @@ pub(super) fn prepare_and_seal(
     let policy = crate::sandbox::build_policy(
         &profile.inner.entitlements,
         agent_home,
-        &extra_ports,
+        &[],
         &loopback_ports,
         &extra_write_paths,
     );
@@ -447,6 +427,17 @@ pub(super) fn prepare_and_seal(
     // `/dev/ptmx` is still openable; the seal never grants it by path.
     // The policy's `pty`, not the profile's: a user `fs_deny` may withhold it.
     let pty_broker = pty_broker_before_seal(policy.pty);
+    #[cfg(unix)]
+    if profile.inner.entitlements.processes.vlc {
+        crate::sandbox::vlc_broker::install_before_seal(
+            &crate::sandbox::vlc_broker::authorize::Grants {
+                mur_home: mur_home.to_path_buf(),
+                agent_home: agent_home.to_path_buf(),
+                filesystem: profile.inner.entitlements.filesystem.clone(),
+                outbound: profile.inner.entitlements.network.outbound.clone(),
+            },
+        );
+    }
     #[cfg(unix)]
     if policy.pty {
         crate::sandbox::pty_lifeline::install();
@@ -686,22 +677,14 @@ fn needs_egress_proxy(profile: &mur_common::AgentProfile) -> bool {
 ///   before acting, or reads no attacker-controlled content at all (reindex wake-ups
 ///   are never opened — the daemon only counts and unlinks them, then decides what
 ///   is stale on its own). A new inbox consumer must hold to one of the two.
-/// - Co-watching: the whole `<mur_home>/runtime` directory (a per-file grant cannot
-///   confer the directory-level rights a temp-file + rename needs under Landlock) and the
-///   VLC snapshot dir, which `vlc.json` may point elsewhere. Gated on `vlc.json` existing.
 /// - `<mur_home>/locks/cargo`: the cross-agent cargo slot files (#2737). The runtime
 ///   flocks them itself after the seal; without this grant every slot open failed and
 ///   builds ran unthrottled. Only the slot dir: the rest of `locks/` stays out of reach.
 pub fn extra_write_paths(mur_home: &Path) -> Vec<std::path::PathBuf> {
-    let mut paths = vec![
+    vec![
         mur_home.join("inbox"),
         crate::tools::bash_cargo_slot::slot_dir(mur_home),
-    ];
-    if let Some(vlc) = mur_common::media::load_runtime(mur_home) {
-        paths.push(mur_common::media::runtime_dir(mur_home));
-        paths.push(vlc.snapshot_dir);
-    }
-    paths
+    ]
 }
 
 /// Central-store directories whose read grant is existence-checked

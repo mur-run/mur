@@ -4,12 +4,6 @@
 use anyhow::{Context, Result};
 use std::time::Duration;
 
-// Snapshot-selection helpers live in `mur-common::media` so the runtime's
-// WatchScheduler (which cannot depend on mur-core) shares them. Their tests
-// live there too.
-use mur_common::media::newest_file;
-use mur_common::media::newest_file_excluding;
-
 // ── VLM vision request / response ──
 
 use serde_json::{Value, json};
@@ -73,53 +67,9 @@ fn local_base_url() -> Result<String> {
 pub async fn explain(prompt: Option<&str>) -> Result<String> {
     let client = super::shared_client();
 
-    // 1. Ensure VLC is up and take a snapshot.
-    let rt = super::vlc::ensure_for_snapshot(client).await?;
-    // Record the pre-capture snapshot so we can require a *newer* (differently
-    // named) frame — never an older snapshot from a prior session. Path-based so
-    // it's robust to filesystem mtime granularity (see `newest_file_excluding`).
-    let baseline = newest_file(&rt.snapshot_dir);
-    super::vlc::snapshot_command(&rt, client).await?;
+    let bytes = super::vlc::snapshot().await?;
 
-    // 2. Read the newest snapshot file (retry briefly for the file to land).
-    let mut img_path = None;
-    for i in 0..10 {
-        if let Some(p) = newest_file_excluding(&rt.snapshot_dir, baseline.as_deref()) {
-            img_path = Some(p);
-            break;
-        }
-        // Periodically verify VLC is still alive before retrying.
-        if i > 0 && i % 3 == 0 {
-            let alive = client
-                .get(super::vlc::status_url(rt.port))
-                .basic_auth("", Some(&rt.password))
-                .timeout(Duration::from_secs(2))
-                .send()
-                .await
-                .map(|r| r.status().is_success())
-                .unwrap_or(false);
-            if !alive {
-                anyhow::bail!("VLC disconnected while waiting for snapshot");
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(150)).await;
-    }
-    // No fresh frame means VLC produced no new snapshot (typically: nothing is
-    // playing). Fail rather than describe a stale frame from a previous session.
-    let img_path = img_path.context("no fresh snapshot produced by VLC (is something playing?)")?;
-
-    // Handle race: VLC may replace the snapshot file between discovery and read.
-    let bytes = match std::fs::read(&img_path) {
-        Ok(b) => b,
-        Err(_) => {
-            tokio::time::sleep(Duration::from_millis(300)).await;
-            let retry = newest_file_excluding(&rt.snapshot_dir, baseline.as_deref())
-                .context("no snapshot (file vanished and no replacement found)")?;
-            std::fs::read(&retry).context("read snapshot")?
-        }
-    };
-
-    // 3. Call the local OpenAI-compatible vision endpoint.
+    // Call the local OpenAI-compatible vision endpoint.
     let base = local_base_url()?;
     let body = build_request(
         DEFAULT_BUNDLED_MODEL_ID,

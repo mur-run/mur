@@ -497,7 +497,12 @@ pub fn channel_query(
         "list" => {
             let mut out = Vec::new();
             let mut names: std::collections::HashMap<String, String> = Default::default();
+            let logs = svc.agent_logs();
             for row in svc.list(MOBILE_CHANNEL_LIMIT)? {
+                // The phone chats into any channel it lists (#3196).
+                if logs.get(&row.id).is_some() {
+                    continue;
+                }
                 let events = svc.load_events(&row.id).unwrap_or_default();
                 if events.is_empty() {
                     continue;
@@ -573,6 +578,22 @@ fn agent_display_name(home: &std::path::Path, agent: &str) -> String {
         .unwrap_or_else(|| agent.to_string())
 }
 
+/// Did the model decline this finished task after part of its reply was shown?
+pub fn task_declined(task: &serde_json::Value) -> bool {
+    task.get("usage")
+        .is_some_and(mur_common::channel::is_marked_declined)
+}
+
+/// Refuse a phone or Hub turn that names an agent's own log, before the agent
+/// is dialed: neither tells the runtime the channel, so its gate cannot
+/// (#3196).
+pub fn check_turn_channel(home: &std::path::Path, channel_id: Option<&str>) -> Result<()> {
+    match channel_id {
+        Some(id) => mur_channel::agent_log::AgentLogs::read(home).refuse_chat(id),
+        None => Ok(()),
+    }
+}
+
 /// Persist one mobile user→agent exchange into the agent's channel (resolved
 /// once), so phone conversations are durable and shared with the Hub/CLI.
 /// Best-effort: failures are logged, never surfaced to the phone. Mirrors the
@@ -583,7 +604,7 @@ pub fn persist_mobile_exchange(
     user_text: &str,
     agent_text: &str,
 ) {
-    persist_mobile_exchange_into(home, agent, None, user_text, agent_text)
+    persist_mobile_exchange_into(home, agent, None, user_text, agent_text, false)
 }
 
 /// Like [`persist_mobile_exchange`] but lands the turn in an EXPLICIT
@@ -591,14 +612,18 @@ pub fn persist_mobile_exchange(
 /// Hub/CLI-originated one, or a non-latest one), else the agent's latest/new
 /// channel. Chat turns stay unsigned `append_message` (mobile chat is not a
 /// gate-authority path; the signed path is HITL respond, see `respond_hitl`).
+/// `declined`: the model refused after part of the reply was shown
+/// ([`task_declined`]), so later turns leave the request out.
 pub fn persist_mobile_exchange_into(
     home: &std::path::Path,
     agent: &str,
     channel_id: Option<&str>,
     user_text: &str,
     agent_text: &str,
+    declined: bool,
 ) {
     let res = (|| -> anyhow::Result<()> {
+        check_turn_channel(home, channel_id)?;
         let svc = ChannelService::open(home)?;
         let id = match channel_id {
             Some(id) => id.to_string(),
@@ -617,13 +642,17 @@ pub fn persist_mobile_exchange_into(
             user_text,
             None,
         )?;
-        svc.append_message(
+        let mut payload = serde_json::json!({ "text": agent_text });
+        if declined {
+            payload[mur_common::channel::DECLINED_KEY] = true.into();
+        }
+        svc.append(
             &id,
             ChannelActor::Agent {
                 id: agent.to_string(),
             },
             EventKind::Message,
-            agent_text,
+            payload,
             None,
         )?;
         Ok(())
@@ -655,6 +684,7 @@ pub fn respond_hitl(
         let request =
             crate::hitl::authority::request_to_answer(home, channel_id, &events, hitl_id)?;
         let resp = mur_common::hitl::HitlResponse {
+            reviewer_verdict: None,
             hitl_id: request.hitl_id,
             action_hash: request.action_hash,
             allow,

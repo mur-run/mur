@@ -365,6 +365,10 @@ impl TaskRunner {
     /// A channel turn (`channel` is `Some`) is remembered in the channel store
     /// instead, keyed by the channel, with `reply_pre_settlement` — the reply
     /// text before the settlement card — as its provisional tail (§3.4).
+    ///
+    /// A turn the model declined keeps its shape and its ledger, but not its
+    /// words (#3157): placeholders stand in for the request and the reply, the
+    /// same ones a channel log projects.
     pub(super) fn remember_turn(
         &self,
         key: &str,
@@ -375,13 +379,24 @@ impl TaskRunner {
         reply_pre_settlement: &str,
     ) {
         let attachments = image_count(input);
-        let memory = match ledger_of(reply) {
+        let ledger = ledger_of(reply);
+        let declined = ledger.as_ref().is_some_and(|l| l.stop.is_refusal());
+        let (user, reply_text, reply_pre_settlement) = if declined {
+            use mur_common::channel::{DECLINED_REPLY_PLACEHOLDER, DECLINED_REQUEST_PLACEHOLDER};
+            (
+                DECLINED_REQUEST_PLACEHOLDER.to_string(),
+                DECLINED_REPLY_PLACEHOLDER.to_string(),
+                DECLINED_REPLY_PLACEHOLDER,
+            )
+        } else {
+            (text_of(input), text_of(reply), reply_pre_settlement)
+        };
+        let memory = match ledger {
             Some(l) => crate::turn_ledger::TurnMemory::project(&l, attachments),
             None => crate::turn_ledger::TurnMemory::empty(attachments),
         };
         let turn = u32::try_from(self.turn_counter.load(Ordering::Relaxed)).unwrap_or(u32::MAX);
         if let (Some(ch), Some(cc)) = (channel, &self.channel_conversations) {
-            let user = text_of(input);
             cc.store
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -398,11 +413,11 @@ impl TaskRunner {
         let mut h = store.prior(ctx);
         h.push(crate::llm::RichMessage::Text {
             role: "user".into(),
-            content: text_of(input),
+            content: user,
         });
         h.push(crate::llm::RichMessage::Text {
             role: "agent".into(),
-            content: text_of(reply),
+            content: reply_text,
         });
         h.push(crate::llm::RichMessage::TurnLedger { turn, memory });
         store.remember(key.to_string(), h);

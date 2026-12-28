@@ -20,6 +20,7 @@ The inventory is split by crate, one file per top-level directory, under `docs/p
 - [`mur-agent-gui`](freebsd-audit/mur-agent-gui.md)
 - [`mur-agent-runtime`](freebsd-audit/mur-agent-runtime.md)
 - [`mur-browser`](freebsd-audit/mur-browser.md)
+- [`mur-channel`](freebsd-audit/mur-channel.md)
 - [`mur-common`](freebsd-audit/mur-common.md)
 - [`mur-core`](freebsd-audit/mur-core.md)
 - [`mur-daemon`](freebsd-audit/mur-daemon.md)
@@ -30,3 +31,4 @@ The inventory is split by crate, one file per top-level directory, under `docs/p
 - [`mur-research-gateway`](freebsd-audit/mur-research-gateway.md)
 - [`mur-track`](freebsd-audit/mur-track.md)
 - [`mur-trash`](freebsd-audit/mur-trash.md)
+- [`mur-vlc`](freebsd-audit/mur-vlc.md)

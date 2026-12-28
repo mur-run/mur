@@ -35,6 +35,18 @@ fn heal_launcher(name: &str) {
 }
 
 pub fn cmd_start(name: &str) -> Result<()> {
+    start_agent(name).map(drop)
+}
+
+/// The process still coming up for `name`: the service manager's, or the
+/// `direct_pid` that [`start_agent`] returned.
+pub(crate) fn starting_pid(name: &str, direct_pid: Option<u32>) -> Option<u32> {
+    super::restart_confirm::fresh_pid(name, direct_pid, None)
+}
+
+/// [`cmd_start`], returning the runtime's pid when it is known: the one already
+/// running, or the one spawned here. `None`: a service manager started it.
+pub(crate) fn start_agent(name: &str) -> Result<Option<u32>> {
     let mur_home = resolve_mur_home()?;
     let agent_home = mur_home.join("agents").join(name);
     if !agent_home.exists() {
@@ -60,7 +72,7 @@ pub fn cmd_start(name: &str) -> Result<()> {
         && pid_alive(lock.pid)
     {
         println!("agent '{name}' is already running (pid {})", lock.pid);
-        return Ok(());
+        return Ok(Some(lock.pid));
     }
 
     // A start the user typed (service-manager respawns never come through here) lets
@@ -83,7 +95,8 @@ pub fn cmd_start(name: &str) -> Result<()> {
             &service_log_hint(name),
             started.mark.as_ref(),
             started_ms,
-        );
+        )
+        .map(|()| None);
     }
 
     // 3. No unit — detached spawn of the agent's runtime.
@@ -131,7 +144,7 @@ pub fn cmd_start(name: &str) -> Result<()> {
                 "started '{name}' (pid {lock_pid}) — UNSUPERVISED: no auto-restart on crash or login.\nFor a persistent service run: mur agent install-service {name}"
             );
             reap_on_exit(child);
-            return Ok(());
+            return Ok(Some(pid));
         }
         if let Ok(Some(status)) = child.try_wait() {
             bail!(
@@ -148,7 +161,7 @@ pub fn cmd_start(name: &str) -> Result<()> {
                 stderr_log.display()
             );
             reap_on_exit(child);
-            return Ok(());
+            return Ok(Some(pid));
         }
         std::thread::sleep(CONFIRM_POLL);
     }
@@ -280,10 +293,10 @@ const CONFIRM_POLL: Duration = Duration::from_millis(250);
 /// item, in `mur-agent-runtime`), well past `CONFIRM_WINDOW`; say so, since
 /// nothing else tells the user a dialog is open (#2369).
 #[cfg(target_os = "macos")]
-const KEYCHAIN_HINT: &str =
+pub(crate) const KEYCHAIN_HINT: &str =
     "\nA Keychain \"allow access\" prompt may be waiting; choose Always Allow.";
 #[cfg(not(target_os = "macos"))]
-const KEYCHAIN_HINT: &str = "";
+pub(crate) const KEYCHAIN_HINT: &str = "";
 
 /// The pid from a live `running.lock`, if the runtime has written one and
 /// that pid is still alive. Same check as cmd_start's "already running" leg.
@@ -295,14 +308,14 @@ fn live_lock_pid(agent_home: &std::path::Path) -> Option<u32> {
 
 /// The refusal a runtime recorded at or after `since_unix_ms`, if any. Older
 /// markers belong to an earlier start and must not fail this one (#2015).
-pub(super) fn refusal_since(
+pub(crate) fn refusal_since(
     agent_home: &std::path::Path,
     since_unix_ms: u64,
 ) -> Option<mur_common::start_refusal::StartRefusal> {
     mur_common::start_refusal::read(agent_home).filter(|r| r.at_unix_ms >= since_unix_ms)
 }
 
-pub(super) fn now_unix_ms() -> u64 {
+pub(crate) fn now_unix_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))

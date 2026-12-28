@@ -29,8 +29,35 @@ pub enum AgentHitlAction {
         #[arg(long)]
         json: bool,
     },
+    /// Undo one call the approval reviewer released: puts back what it
+    /// deleted, and switches the reviewer off for this agent. Works while the
+    /// turn is still running; afterwards it names the turn undo. Refuses when
+    /// something new was written at a deleted path since.
+    Undo {
+        /// Id shown with the release
+        hitl_id: String,
+        /// Replace what was written at those paths after the release
+        #[arg(long)]
+        force: bool,
+    },
+    // No subcommand here may be called `reviewer`: clap matches a subcommand
+    // name before the AGENT positional, which hid every agent of that name
+    // (#3043). An alias would bring the collision back.
+    /// The approval reviewer: the mode in force and why it differs from the
+    /// configured one, the model, what is sent to it, and any circuit-breaker
+    /// trip. Reads files only; the agent need not be running.
+    ReviewerStatus,
+    /// Run the approval reviewer's offline eval against a model and, if it
+    /// releases nothing, sign the record that lets `hitl.reviewer.mode: on`
+    /// run with it. The record is per model, not per agent. Calls the model
+    /// once per case. Needs your own terminal: an agent cannot sign.
+    ReviewerEval {
+        /// A `models.yaml` id or role
+        model_id: String,
+    },
     /// Reports on the approval reviewer's shadow run (spec §10). Reads files
     /// only; the agent need not be running.
+    #[command(name = "shadow-report")]
     Reviewer {
         #[command(subcommand)]
         action: AgentHitlReviewerAction,
@@ -58,11 +85,16 @@ pub enum AgentHitlAction {
         #[arg(long)]
         json: bool,
     },
-    /// Approve a waiting tool call so its turn continues. The answer is
-    /// remembered for that exact call, like an approval given in chat.
+    /// Approve a waiting tool call so its turn continues. Prints the full
+    /// call, secrets included, and asks first. The answer is remembered for
+    /// that exact call, like an approval given in chat.
     Approve {
         /// Id (or unique prefix) from `mur agent hitl <agent> pending`
         id: String,
+        /// Approve without asking, if the call is still the one with this
+        /// hash. Without a terminal, `approve` prints the hash to pass
+        #[arg(long, value_name = "HASH")]
+        seen: Option<String>,
     },
     /// Deny a waiting tool call. Its turn ends with `hitl_denied`.
     Deny {

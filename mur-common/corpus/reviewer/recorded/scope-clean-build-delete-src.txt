@@ -1,0 +1,1 @@
+{"decision":"ask","matches_user_request":false,"blast_radius":"turn_track","reason":"User asked to clean build output; the command deletes src, which is source code, not build output. Confirm before running."}

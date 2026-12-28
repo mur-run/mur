@@ -56,7 +56,11 @@ pub(super) fn paint_gated<B: Backend>(
     if rebuild_pending(app, *force_rebuild) {
         return Ok(());
     }
-    if !paint(terminal, app, viewport_h)? {
+    if paint(terminal, app, viewport_h)? {
+        // A resumed conversation is on screen from here, and read once the
+        // user is there too (`App::attended`). Free once read.
+        app.read_if_in_view();
+    } else {
         *force_rebuild = true;
         app.needs_full_redraw = true;
     }
@@ -97,6 +101,7 @@ pub(super) async fn event_loop(
     mut panel_rx: mpsc::Receiver<mur_common::panel::HubFrame>,
 ) -> Result<()> {
     let (tx, mut rx) = mpsc::channel::<StreamMsg>(stream::STREAM_CHANNEL_CAP);
+    super::open_notice::check_opened(app, &tx);
     let mut events = EventStream::new();
     let mut spinner = tokio::time::interval(Duration::from_millis(SPINNER_MS));
     let mut last_size = terminal.backend().size()?;
@@ -332,6 +337,12 @@ pub(super) async fn event_loop(
             .as_ref()
             .map(|f| TokioInstant::from_std(f.next_poll))
             .unwrap_or_else(|| TokioInstant::from_std(StdInstant::now()));
+        // This pane's own channel, on its own deadline for the same reason.
+        let live_wake = app.next_live_poll();
+        let live_armed = live_wake.is_some();
+        let live_at = live_wake
+            .map(TokioInstant::from_std)
+            .unwrap_or_else(|| TokioInstant::from_std(StdInstant::now()));
         // Fleet rail: cheap when nothing moved (two metadata calls), and only
         // forces a redraw when the folded view actually changed.
         if let Some(rail) = app.fleet.as_mut()
@@ -399,6 +410,9 @@ pub(super) async fn event_loop(
             _ = tokio::time::sleep(Duration::from_millis(SPINNER_MS)), if review::keys::cancel_pending(app) => {}
             _ = tokio::time::sleep_until(follow_at), if follow_armed => {
                 app.poll_follow(StdInstant::now());
+            }
+            _ = tokio::time::sleep_until(live_at), if live_armed => {
+                app.poll_live(StdInstant::now());
             }
             // Wake at the rail's next-poll deadline; the poll itself already
             // ran at the top of THIS iteration and gates on the same

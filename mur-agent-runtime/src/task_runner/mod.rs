@@ -31,8 +31,11 @@ mod conversation;
 pub(crate) mod denial_ledger;
 pub(crate) mod deny_hint;
 mod helpers;
+mod live_task_ids;
+pub(crate) use live_task_ids::EndedTurn;
 mod mcp_reload;
 pub(crate) mod origin_channel;
+mod reviewer_wiring;
 mod run;
 mod step;
 mod system_prompt;
@@ -41,8 +44,9 @@ mod task_control;
 mod task_registry;
 pub(crate) mod task_subscribers;
 mod task_usage;
-pub use task_registry::TaskRecord;
+pub(crate) use task_control::CancelRefusal;
 pub(crate) use task_registry::TaskRegistry;
+pub use task_registry::{ListedTask, TaskRecord};
 pub(crate) use task_subscribers::is_terminal as is_terminal_state;
 mod track_close;
 mod track_reclaim;
@@ -273,8 +277,7 @@ pub struct TaskRunner {
     cumulative_input_tokens: AtomicU64,
     /// Runner-lifetime output twin of the above; `Task.usage` reads per-turn ledgers.
     cumulative_output_tokens: AtomicU64,
-    /// Final `Task.usage` per recent task id, for `tasks/get` (see `task_usage`).
-    task_usage: task_usage::TaskUsageStore,
+    live_task_ids: live_task_ids::LiveTaskIds,
     /// History and artifacts per recent task id, for the v1 `Task` shape.
     task_contents: task_contents::TaskContentsStore,
     /// Input-token count of the most recent single LLM call. Approximates the
@@ -329,6 +332,7 @@ pub struct TaskRunner {
     /// #2581: refused `Destructive` calls per turn, inherited along the
     /// conversation. Outlives the turn on purpose.
     denial_ledger: denial_ledger::DenialLedger,
+    terminals: crate::tools::guarded::SharedTerminals,
     /// #2175: see [`PendingWrappers`].
     pending_wrappers: PendingWrappers,
     /// Per-turn steering channels keyed by task id. A running agentic loop
@@ -408,6 +412,8 @@ pub struct TaskRunner {
     track_roots: TrackRoots,
     /// Reviewer-eligible calls by `hitl_id`, shared with `hitl/shadow_verdict`.
     reviewer_registry: Arc<crate::hitl::reviewer_registry::ReviewerRegistry>,
+    releases: Arc<crate::hitl::release_map::ReleaseMap>,
+    release_store: std::sync::OnceLock<Arc<crate::hitl::store::ChannelDecisionStore>>,
     /// Turns whose caller-supplied cwd was refused, with why. Read by the
     /// system prompt (so the model knows it is NOT in the user's project) and
     /// by the reply footer (so the user sees the command that fixes it).

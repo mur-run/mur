@@ -1,10 +1,12 @@
 import { browserZhTW } from "./browser";
 import type { Table } from "./types";
+import { hitlZhTW } from "./hitl";
 import { sshZhTW } from "./ssh";
 
 export const zhTW: Table = {
   ...sshZhTW,
   ...browserZhTW,
+  ...hitlZhTW,
   "app.newAgent": "新增 Agent",
   "app.importAgent": "匯入 Agent",
   "app.importAgentTooltip": "從已簽署的 .muragent 套件安裝 agent",
@@ -574,6 +576,10 @@ export const zhTW: Table = {
   "hitl.session": "這次 session 不再問",
   "hitl.sessionHint": "在這個頻道裡，直到 Hub 關閉或換頻道前，自動允許：{label}",
   "hitl.autoAllowed": "✓ 已自動允許（本次 session）：{label}",
+  "hitl.timedOut": "⏱ 時間到，這張卡片沒有收到回答",
+  "hitl.allowedElsewhere": "✓ 已在其他視窗允許",
+  "hitl.deniedElsewhere": "✕ 已在其他視窗拒絕",
+  "hitl.closed": "⏱ 已不再等待：逾時，或已在其他地方回答",
   // ── Specialist wizard — Role picker (T5) ──
   "wizard.role.title": "選擇角色範本",
   "wizard.role.hint": "選擇最能描述你 agent 用途的角色，MUR 將根據它生成技能與系統提示詞。",

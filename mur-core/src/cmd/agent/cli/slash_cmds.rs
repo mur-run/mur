@@ -2,6 +2,7 @@
 //! 800-line rule. Pure movement: verbatim.
 
 use super::*;
+use crate::cmd::fleet::review::murmur::bridge::HitlOrigin;
 
 /// Why a `/channels <target>` lookup found nothing usable.
 #[derive(Debug, PartialEq, Eq)]
@@ -98,6 +99,14 @@ pub(super) fn resolve<'a>(
                 )),
             }
         }
+        // Digits too short to be an id prefix are simply an unknown number.
+        ChannelRef::OrdinalOrId(n) => resolve(recent, &ChannelRef::Ordinal(*n)).or_else(|e| {
+            let p = n.to_string();
+            if p.len() < MIN_ID_PREFIX {
+                return Err(e);
+            }
+            resolve(recent, &ChannelRef::IdPrefix(p))
+        }),
         // Never matches anything; exists so the user is told the word was
         // unusable instead of being shown the plain listing, which reads as
         // if the command had worked.
@@ -108,7 +117,7 @@ pub(super) fn resolve<'a>(
 /// One-line rendering of a failed lookup, for the system pane.
 pub(super) fn resolve_msg(target: &ChannelRef, err: &ResolveErr) -> String {
     let what = match target {
-        ChannelRef::Ordinal(n) => format!("channel {n}"),
+        ChannelRef::Ordinal(n) | ChannelRef::OrdinalOrId(n) => format!("channel {n}"),
         ChannelRef::IdPrefix(p) => format!("channel id starting {p}"),
         ChannelRef::Malformed(w) => {
             return format!("`{w}` is not a channel number or id — /channels to list");
@@ -210,14 +219,8 @@ pub(super) async fn handle_slash(app: &mut App, cmd: SlashCmd, tx: &mpsc::Sender
                         return;
                     }
                     Some(t) => {
-                        // Lookup window, not the listing window: a number stays
-                        // typeable after it has scrolled off the listing. Any
-                        // purpose: tailing only reads, so a run is fair game.
-                        let recent = match persist::list_followable(
-                            &app.home,
-                            &app.agent,
-                            CHANNEL_LOOKUP_LIMIT,
-                        ) {
+                        // Any purpose: tailing only reads, so a run is fair game.
+                        let recent = match channel_listing::followable(app, &t) {
                             Ok(r) => r,
                             Err(e) => {
                                 app.push_system(format!("could not list channels: {e}"));
@@ -242,15 +245,13 @@ pub(super) async fn handle_slash(app: &mut App, cmd: SlashCmd, tx: &mpsc::Sender
             }
             match target {
                 Some(t) => {
-                    // Lookup window, not the listing window; see the constant.
-                    let recent =
-                        match persist::list_recent(&app.home, &app.agent, CHANNEL_LOOKUP_LIMIT) {
-                            Ok(r) => r,
-                            Err(e) => {
-                                app.push_system(format!("could not list channels: {e}"));
-                                return;
-                            }
-                        };
+                    let recent = match channel_listing::switchable(app, &t) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            app.push_system(format!("could not list channels: {e}"));
+                            return;
+                        }
+                    };
                     match resolve(&recent, &t) {
                         Ok(s) => {
                             let (id, handle) = (s.id.clone(), s.handle.clone());
@@ -308,10 +309,13 @@ pub(super) async fn handle_slash(app: &mut App, cmd: SlashCmd, tx: &mpsc::Sender
             app.auto_approve = set.unwrap_or(!app.auto_approve);
             if app.auto_approve {
                 app.push_system(
-                    "auto-approve ON — every tool call is allowed without asking (this session only; /auto off to disable)",
+                    "auto-approve ON for this session — risky calls (network, destructive, privileged) still ask; /auto off to disable",
                 );
-                // A prompt may already be waiting — resolve it under the new mode.
-                if app.hitl.is_some() {
+                // A prompt may already be waiting — resolve it under the new
+                // mode, which never covers a risky call or a review member's.
+                if app.hitl_origin == HitlOrigin::Own
+                    && app.hitl.as_ref().is_some_and(|r| auto_lane(app, r).auto)
+                {
                     decide_hitl_with_note(app, tx, true, true);
                 }
             } else {
@@ -687,6 +691,8 @@ pub(super) fn retry_send(app: &mut App, mut params: Value, tx: &mpsc::Sender<Str
     }
     params["task_id"] = Value::String(task_id.clone());
     app.current_task_id = Some(task_id.clone());
+    // The old dial's wait is not the new one's.
+    app.turn_queued = false;
     let sync = app.choice.prepare(&app.home, &app.agent, &mut params);
     app.inflight_params = Some(params.clone());
     spawn_stream(
@@ -759,6 +765,9 @@ pub(in crate::cmd::agent::cli) mod channel_switch;
 mod resolve_tests;
 
 #[cfg(test)]
+mod typed_ref_tests;
+
+#[cfg(test)]
 mod run_listing_tests;
 
 #[cfg(test)]
@@ -771,13 +780,3 @@ mod handle_tests;
 mod lookup_window_tests;
 
 use bg_turn::parked_now;
-
-/// #2712: the persisted read position ("done but unread" survives a restart):
-/// opening a channel reads it up to `seq`, the last event the pane loaded.
-/// Never re-read the log's end here: an event appended between the load and
-/// this call was not on screen. Best effort; the index is a view.
-fn mark_channel_read(app: &App, channel_id: &str, seq: u64) {
-    if let Ok(svc) = mur_channel::ChannelService::open(&app.home) {
-        let _ = svc.mark_read(channel_id, seq);
-    }
-}

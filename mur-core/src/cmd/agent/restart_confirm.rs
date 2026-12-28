@@ -45,10 +45,30 @@ pub(super) fn wait_for_confirmed_lock(
     deadline: Option<Instant>,
     note: &mut dyn FnMut(RestartNote),
 ) -> anyhow::Result<Option<(u32, LockFile)>> {
+    confirm_after(
+        RESPAWN_WAIT_SECS,
+        lock_path,
+        old_pid,
+        launcher,
+        deadline,
+        note,
+    )
+}
+
+/// [`wait_for_confirmed_lock`] with the passive window as a parameter, so a
+/// test need not sit through it.
+fn confirm_after(
+    passive_secs: u64,
+    lock_path: &Path,
+    old_pid: Option<u32>,
+    launcher: &mut dyn Launcher,
+    deadline: Option<Instant>,
+    note: &mut dyn FnMut(RestartNote),
+) -> anyhow::Result<Option<(u32, LockFile)>> {
     let secs = |s: u64| clip(s, deadline);
     // Passive: launchd KeepAlive=true respawns on process exit; wait for the
     // new lock to appear.
-    let mut new_lock = poll_new_lock(lock_path, old_pid, secs(RESPAWN_WAIT_SECS));
+    let mut new_lock = poll_new_lock(lock_path, old_pid, secs(passive_secs));
 
     if new_lock.is_none() {
         // A runnable fresh process that has not written its lock yet is a slow
@@ -57,8 +77,13 @@ pub(super) fn wait_for_confirmed_lock(
         // whether the fresh process is the service manager's or one we
         // pre-spawned directly (no service unit).
         if let Some(pid) = launcher.fresh_pid(old_pid) {
-            new_lock =
-                poll_while_runnable(Some(pid), lock_path, old_pid, secs(SLOW_START_WAIT_SECS));
+            new_lock = follow_fresh(
+                pid,
+                launcher,
+                lock_path,
+                old_pid,
+                secs(SLOW_START_WAIT_SECS),
+            );
         }
 
         // No runnable process (or the slow start gave up): the agent is not
@@ -77,9 +102,13 @@ pub(super) fn wait_for_confirmed_lock(
             // fresh pid is known (e.g. the kick raced the service manager's
             // bookkeeping) fall back to the short fixed window.
             new_lock = match launcher.kick(note)? {
-                Some(pid) => {
-                    poll_while_runnable(Some(pid), lock_path, old_pid, secs(SLOW_START_WAIT_SECS))
-                }
+                Some(pid) => follow_fresh(
+                    pid,
+                    launcher,
+                    lock_path,
+                    old_pid,
+                    secs(SLOW_START_WAIT_SECS),
+                ),
                 None => poll_new_lock(lock_path, old_pid, secs(RETRY_WAIT_SECS)),
             };
         }
@@ -98,6 +127,29 @@ fn clip(secs: u64, deadline: Option<Instant>) -> u64 {
 
 fn expired(deadline: Option<Instant>) -> bool {
     deadline.is_some_and(|d| Instant::now() >= d)
+}
+
+/// Poll the lock while `pid`, or a successor the service manager has already
+/// started, is coming up. When `pid` dies the service manager may respawn it
+/// before we look; kicking then would kill that new start. All of them share
+/// one window of `secs`, so a crash loop cannot extend it.
+fn follow_fresh(
+    pid: u32,
+    launcher: &dyn Launcher,
+    lock_path: &Path,
+    old_pid: Option<u32>,
+    secs: u64,
+) -> Option<LockFile> {
+    let deadline = Instant::now() + std::time::Duration::from_secs(secs);
+    let mut fresh = Some(pid);
+    while fresh.is_some() && !expired(Some(deadline)) {
+        let left = clip(secs, Some(deadline));
+        if let Some(l) = poll_while_runnable(fresh, lock_path, old_pid, left) {
+            return Some(l);
+        }
+        fresh = launcher.fresh_pid(old_pid);
+    }
+    None
 }
 
 /// Poll the lock, but only while `fresh_pid` is a runnable fresh process.
@@ -122,6 +174,15 @@ fn poll_while_runnable(
             return None;
         }
     }
+}
+
+/// A runnable process that may still write `name`'s lock: the service
+/// manager's, or `direct_pid` when the caller spawned one. Never `old_pid`.
+pub(super) fn fresh_pid(name: &str, direct_pid: Option<u32>, old_pid: Option<u32>) -> Option<u32> {
+    [managed_pid(name), direct_pid]
+        .into_iter()
+        .flatten()
+        .find(|pid| Some(*pid) != old_pid && pid_runnable(*pid))
 }
 
 /// The pid the service manager currently tracks for `name`, if any.
@@ -173,7 +234,14 @@ pub(super) fn managed_pid(_name: &str) -> Option<u32> {
 /// eventually write a lock. Fail open on a probe hiccup — never kick a healthy
 /// cold-starting agent because `ps` misbehaved; the slow-start window is
 /// bounded, so a wrongly-"runnable" zombie still gets kicked at the end.
+///
+/// A pid the kernel does not know is settled first, without `ps`: `ps -p` on a
+/// missing pid exits non-zero, which the fail-open arm would read as alive, and
+/// an agent sandbox may not be allowed to run `ps` at all.
 pub(super) fn pid_runnable(pid: u32) -> bool {
+    if pid_gone(pid) {
+        return false;
+    }
     match Command::new("ps")
         .args(["-o", "state=", "-p", &pid.to_string()])
         .output()
@@ -181,6 +249,19 @@ pub(super) fn pid_runnable(pid: u32) -> bool {
         Ok(o) if o.status.success() => ps_state_runnable(&String::from_utf8_lossy(&o.stdout)),
         _ => true,
     }
+}
+
+/// No such process. Any other `kill(pid, 0)` error (`EPERM`) is not proof.
+#[cfg(unix)]
+fn pid_gone(pid: u32) -> bool {
+    // SAFETY: signal 0 delivers nothing; it only checks the pid.
+    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
+#[cfg(not(unix))]
+fn pid_gone(_pid: u32) -> bool {
+    false
 }
 
 /// Parse `ps -o state=` output: a state other than `Z` (zombie) on a live
@@ -206,6 +287,17 @@ mod tests {
         assert!(ps_state_runnable("U"));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_reaped_process_is_not_runnable() {
+        let mut child = Command::new("sleep").arg("60").spawn().unwrap();
+        let pid = child.id();
+        assert!(pid_runnable(pid));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(!pid_runnable(pid));
+    }
+
     #[test]
     fn ps_state_empty_means_no_such_process() {
         assert!(!ps_state_runnable(""));
@@ -221,5 +313,113 @@ mod tests {
         let start = std::time::Instant::now();
         assert_eq!(poll_while_runnable(None, &lock, Some(1), 1), None);
         assert!(start.elapsed() < std::time::Duration::from_secs(10));
+    }
+
+    /// The first fresh process is already dead; `successor` is what the
+    /// service manager shows on the next look.
+    #[cfg(unix)]
+    struct Respawning {
+        dead: u32,
+        successor: Option<u32>,
+        /// Written when the successor is seen, as its runtime would.
+        lock: Option<(std::path::PathBuf, LockFile)>,
+        looks: std::cell::Cell<u32>,
+        kicks: u32,
+    }
+
+    #[cfg(unix)]
+    impl Launcher for Respawning {
+        fn stop(
+            &mut self,
+            old_pid: u32,
+            _: std::time::Duration,
+        ) -> Result<(), super::super::restart::StopFailed> {
+            Err(super::super::restart::StopFailed { pid: old_pid })
+        }
+        fn start(&mut self) -> anyhow::Result<Option<u32>> {
+            Ok(None)
+        }
+        fn kick(&mut self, _: &mut dyn FnMut(RestartNote)) -> anyhow::Result<Option<u32>> {
+            self.kicks += 1;
+            // A dead pid: the post-kick wait ends at its first liveness check.
+            Ok(Some(self.dead))
+        }
+        fn fresh_pid(&self, _: Option<u32>) -> Option<u32> {
+            self.looks.set(self.looks.get() + 1);
+            if self.looks.get() == 1 {
+                return Some(self.dead);
+            }
+            if let Some((path, lock)) = &self.lock {
+                std::fs::write(path, serde_json::to_vec(lock).unwrap()).unwrap();
+            }
+            self.successor
+        }
+    }
+
+    #[cfg(unix)]
+    fn dead_pid() -> u32 {
+        let mut child = Command::new("true").spawn().unwrap();
+        child.wait().unwrap();
+        child.id()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_process_the_service_manager_already_respawned_is_not_kicked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("running.lock");
+        let me = std::process::id();
+        let lock: LockFile = serde_json::from_value(serde_json::json!({
+            "schema": 1, "uuid": "u", "name": "w", "pid": me, "ppid": 1,
+            "started_at": "2026-10-23T00:00:00Z", "binary_version": "0.0.0",
+            "transports": {"stdio": true, "unix_socket": null, "tcp": null},
+            "card_digest": "d", "capabilities": [], "build_sha": "s", "proto_version": 1,
+        }))
+        .unwrap();
+        let mut launcher = Respawning {
+            dead: dead_pid(),
+            successor: Some(me),
+            lock: Some((path.clone(), lock)),
+            looks: Default::default(),
+            kicks: 0,
+        };
+        let got = confirm_after(0, &path, None, &mut launcher, None, &mut |_| {}).unwrap();
+        assert_eq!(launcher.kicks, 0, "kicked a start that was in progress");
+        assert_eq!(got.map(|(pid, _)| pid), Some(me));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dead_process_with_no_successor_is_kicked_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut launcher = Respawning {
+            dead: dead_pid(),
+            successor: None,
+            lock: None,
+            looks: Default::default(),
+            kicks: 0,
+        };
+        let path = tmp.path().join("running.lock");
+        let got = confirm_after(0, &path, None, &mut launcher, None, &mut |_| {}).unwrap();
+        assert_eq!(launcher.kicks, 1);
+        assert!(got.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn following_live_processes_that_never_lock_is_bounded() {
+        let tmp = tempfile::tempdir().unwrap();
+        let me = std::process::id();
+        let launcher = Respawning {
+            dead: me,
+            successor: Some(me),
+            lock: None,
+            looks: Default::default(),
+            kicks: 0,
+        };
+        let begun = Instant::now();
+        let path = tmp.path().join("running.lock");
+        assert_eq!(follow_fresh(me, &launcher, &path, None, 2), None);
+        assert!(begun.elapsed() < std::time::Duration::from_secs(10));
     }
 }

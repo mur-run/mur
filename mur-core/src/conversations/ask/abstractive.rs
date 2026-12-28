@@ -341,7 +341,9 @@ mod tests {
         async fn generate(&self, _req: ChatRequest<'_>) -> anyhow::Result<ChatResponse> {
             tokio::time::sleep(self.delay).await;
             Ok(ChatResponse {
+                served_model: None,
                 text: "should never be returned".into(),
+                truncated: false,
                 usage: Usage {
                     input_tokens: 0,
                     output_tokens: 0,
@@ -389,7 +391,9 @@ mod tests {
     impl ChatBackend for PayloadBackend {
         async fn generate(&self, req: ChatRequest<'_>) -> anyhow::Result<ChatResponse> {
             Ok(ChatResponse {
+                served_model: None,
                 text: self.payload.clone(),
+                truncated: false,
                 usage: Usage {
                     input_tokens: 0,
                     output_tokens: 0,

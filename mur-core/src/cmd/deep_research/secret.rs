@@ -240,10 +240,19 @@ pub fn cmd_secret_list(store: &dyn CredentialStore, config_path: &Path) -> Resul
     let text = std::fs::read_to_string(config_path).unwrap_or_default();
     let mut rows = Vec::new();
     for p in SearchProvider::all() {
-        let in_keychain = store
-            .get(KEYCHAIN_SERVICE, p.keychain_account())
-            .unwrap_or(None)
-            .is_some();
+        let in_keychain = match store.get(KEYCHAIN_SERVICE, p.keychain_account()) {
+            Ok(key) => key.is_some(),
+            // A refused read (denied prompt, locked keychain, sandbox) says
+            // nothing about whether the key exists. Calling it missing sends
+            // the user off to re-enter a key that is already there.
+            Err(e) => {
+                rows.push(format!(
+                    "{:<10} could not read the keychain, so the key may still be there ({e:#})",
+                    p.slug()
+                ));
+                continue;
+            }
+        };
         let ref_in_config = text.contains(&format!("{}:", p.config_key_ref()));
         // Both halves matter: a key with no ref is never read, and a ref with
         // no key makes the gateway warn on every startup. Naming the half
@@ -561,6 +570,33 @@ mod tests {
         fn delete(&self, _s: &str, _a: &str) -> Result<()> {
             Ok(())
         }
+    }
+
+    /// A keychain that refuses the read must not be reported as a missing key.
+    #[test]
+    fn list_does_not_call_an_unreadable_key_missing() {
+        struct Unreadable;
+        impl CredentialStore for Unreadable {
+            fn set(&self, _s: &str, _a: &str, _v: &str) -> Result<()> {
+                Ok(())
+            }
+            fn get(&self, _s: &str, _a: &str) -> Result<Option<String>> {
+                anyhow::bail!("Operation not permitted")
+            }
+            fn delete(&self, _s: &str, _a: &str) -> Result<()> {
+                Ok(())
+            }
+        }
+        let cfg = scratch_config("list_unreadable");
+        std::fs::write(
+            &cfg,
+            "research_gateway:\n  brave_api_key_ref: keychain:mur/brave\n",
+        )
+        .unwrap();
+        let rows = cmd_secret_list(&Unreadable, &cfg).unwrap();
+        assert!(rows[0].contains("could not read the keychain"), "{rows:?}");
+        assert!(rows[0].contains("Operation not permitted"), "{rows:?}");
+        assert!(!rows[0].contains("not in the keychain"), "{rows:?}");
     }
 
     #[test]

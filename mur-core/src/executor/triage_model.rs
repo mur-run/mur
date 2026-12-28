@@ -11,6 +11,7 @@
 //! contract is to degrade to `Proceed` with that string recorded — a triage
 //! model that can panic or hang is a new way to take the fleet down.
 
+use mur_agent_runtime::sandbox::reqwest_guard::{error_body, error_reply, url_origin};
 use std::time::Duration;
 
 use super::triage::TRIAGE_SYSTEM;
@@ -89,24 +90,27 @@ impl LocalTriageModel {
             .json(&self.request_body(&prompt))
             .send()
             .await
-            .map_err(|e| format!("triage request to {url} failed: {e}"))?;
+            .map_err(|e| {
+                let host = url_origin(&url);
+                format!("triage request to {host} failed: {}", e.without_url())
+            })?;
 
         let status = resp.status();
-        let body = resp
-            .text()
-            .await
-            .map_err(|e| format!("triage response body ({status}): {e}"))?;
-
         if !status.is_success() {
             // The status goes in the message because the caller records this
             // string verbatim as the reason triage degraded.
-            let tail: String = body.chars().take(200).collect();
-            return Err(format!("triage endpoint returned {status}: {tail}"));
+            let body = error_reply(resp, &self.base_url, &[]).await;
+            return Err(format!("triage endpoint returned {status}: {body}"));
         }
+        let body = resp
+            .text()
+            .await
+            .map_err(|e| format!("triage response body ({status}): {}", e.without_url()))?;
 
         let json: serde_json::Value = serde_json::from_str(&body)
             .map_err(|e| format!("triage response was not JSON: {e}"))?;
-        extract_content(&json)
+        // The endpoint's own error text can be in here too.
+        extract_content(&json).map_err(|e| error_body(&e, &self.base_url, &[]))
     }
 }
 
@@ -376,5 +380,36 @@ mod tests {
         let e = LocalTriageModel::from_home(tmp.path())
             .expect_err("a missing endpoint must not silently become localhost");
         assert!(e.contains("Hub"), "{e}");
+    }
+
+    /// The caller records this string as the reason triage degraded.
+    #[tokio::test]
+    async fn a_dead_endpoint_is_named_without_its_key() {
+        let m = LocalTriageModel::new("http://user:s3cret@127.0.0.1:1/s3cret", "some-model");
+        let e = m.ask("t".into(), Duration::from_secs(2)).await.unwrap_err();
+        assert!(!e.contains("s3cret"), "{e}");
+        assert!(e.contains("127.0.0.1:1"), "{e}");
+    }
+
+    /// An error page often repeats the URL, and so may an error sent as 200.
+    #[tokio::test]
+    async fn a_reply_that_repeats_the_url_does_not_show_the_key() {
+        const KEY: &str = "k-must-not-leak";
+        for status in [502, 200] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(move |r: &wiremock::Request| {
+                    let message = format!("bad gateway: {}", r.url);
+                    ResponseTemplate::new(status)
+                        .set_body_json(serde_json::json!({ "error": { "message": message } }))
+                })
+                .mount(&server)
+                .await;
+            let base = format!("http://{}/{KEY}", server.address());
+            let m = LocalTriageModel::new(base, "some-model");
+            let e = m.ask("t".into(), Duration::from_secs(2)).await.unwrap_err();
+            assert!(!e.contains(KEY), "{e}");
+            assert!(e.contains("bad gateway"), "lost the reason: {e}");
+        }
     }
 }

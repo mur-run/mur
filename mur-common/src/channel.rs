@@ -26,6 +26,14 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+mod refusal;
+pub use refusal::{
+    DECLINED_KEY, DECLINED_REPLY_PLACEHOLDER, DECLINED_REQUEST_PLACEHOLDER, MODEL_REFUSED_PREFIX,
+    MODEL_REFUSED_REMEDY, MODEL_REFUSED_TRUNCATION_MARKER, REASONING_EXTRACTION_REMEDY,
+    failure_with_advice, is_declined_reply, is_marked_declined, is_model_refusal, refusal_reason,
+    refusal_remedy,
+};
+
 /// Schema version for the manifest + event log; breaking changes bump this.
 /// v2: `HitlResponse` events carry approval authority — a reader that silently
 /// skips one could re-apply a gated effect (v3c).
@@ -308,6 +316,10 @@ pub fn retract_refused_idempotency_key(target_seq: u64) -> String {
     format!("retract-refused:{target_seq}")
 }
 
+/// How the marker of a turn that did not complete starts.
+pub const TURN_ENDED_PREFIX: &str = "turn ended: ";
+/// Between the stop word and the remedy in that marker.
+const TURN_REMEDY_SEP: &str = " — ";
 /// The stop word of a turn that failed, in its `turn ended:` marker.
 pub const TURN_STOP_FAILED: &str = "failed";
 /// The stop word of a turn that was cancelled, in its `turn ended:` marker.
@@ -322,14 +334,15 @@ pub const TURN_ENDED_CONTINUE: &str =
 /// the next turn only confirms it when the text matches the runtime's own.
 pub fn turn_ended_marker(stop: &str, remedy: Option<&str>) -> String {
     match remedy {
-        Some(r) => format!("turn ended: {stop} — {r}"),
-        None => format!("turn ended: {stop}"),
+        Some(r) => format!("{TURN_ENDED_PREFIX}{stop}{TURN_REMEDY_SEP}{r}"),
+        None => format!("{TURN_ENDED_PREFIX}{stop}"),
     }
 }
 
 /// The remedy of a failed turn; `error` is the task error's message.
 pub fn failed_turn_remedy(error: &str) -> String {
-    format!("{error} — {TURN_ENDED_CONTINUE}")
+    let next = refusal_remedy(error).unwrap_or(TURN_ENDED_CONTINUE);
+    format!("{error} — {next}")
 }
 
 /// The remedy of a cancelled turn.
@@ -469,6 +482,15 @@ impl ChannelEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refused_turn_is_not_told_to_continue() {
+        let refused = failed_turn_remedy(&format!("{MODEL_REFUSED_PREFIX}: declined"));
+        assert!(refused.contains(MODEL_REFUSED_REMEDY), "{refused}");
+        assert!(!refused.contains(TURN_ENDED_CONTINUE), "{refused}");
+        // Any other failure keeps the usual advice.
+        assert!(failed_turn_remedy("timeout").contains(TURN_ENDED_CONTINUE));
+    }
 
     #[test]
     fn human_without_key_serializes_without_key_field() {

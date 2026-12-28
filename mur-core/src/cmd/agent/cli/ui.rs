@@ -23,6 +23,7 @@ mod theme_paint_tests;
 pub use band::{flush_finished, flush_settled};
 pub(super) use hitl::{HitlChoice, hitl_choices};
 
+pub(super) use approval::terminal::{Notes, ScopeShown, needs_scope};
 use approval::{PanelForm, docked_rows, render_approval};
 use band::render_transcript;
 use chooser::render_chooser_band;
@@ -46,7 +47,7 @@ pub(super) fn render_status_for_test(f: &mut Frame, app: &App, area: Rect) {
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
-use ratatui::text::{Line, Span, Text};
+use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Padding, Paragraph};
 
 use super::app::App;
@@ -81,6 +82,7 @@ fn render_frame(f: &mut Frame, app: &mut App) {
     // Full-screen transcript overlay (Ctrl+O) takes over the whole frame and
     // owns every keypress (see `overlay_key_action` in `mod.rs`'s
     // `handle_event`) — nothing else renders underneath it this frame.
+    app.hitl_scope_shown = None;
     if app.overlay_open {
         render_overlay(f, app);
         return;
@@ -139,7 +141,9 @@ fn render_frame(f: &mut Frame, app: &mut App) {
         render_completion(f, app, chunks[7]);
     }
     if let Some(form) = form {
-        render_approval(f, app, chunks[3], form, now);
+        if render_approval(f, app, chunks[3], form, now) {
+            app.hitl_scope_shown = app.hitl.as_ref().map(ScopeShown::of);
+        }
     } else if let Some(card) = app.ssh.card.as_deref() {
         super::ssh_card::render::draw(f, card, app.theme, chunks[3]);
     } else if let Some(card) = app.browser.card.as_deref() {
@@ -182,18 +186,29 @@ fn render_overlay(f: &mut Frame, app: &mut App) {
         .split(area);
 
     let text = app.overlay_text.as_deref().unwrap_or("");
-    let total_lines = u16::try_from(text.lines().count()).unwrap_or(u16::MAX);
+    // Wrapped, not clipped: the approval panel sends people here to read the
+    // whole call, and a clipped row does not say that it was cut.
+    let cols = usize::from(chunks[0].width.saturating_sub(2)).max(1);
+    let rows: Vec<String> = text.lines().flat_map(|l| hitl::wrap_row(l, cols)).collect();
     // The bordered block eats a row top and bottom; measuring the outer
     // height hid the last two transcript lines under the border.
     let visible = chunks[0].height.saturating_sub(2);
-    let max_scroll = total_lines.saturating_sub(visible);
-    let scroll = app.overlay_scroll.min(max_scroll);
+    let max_scroll = rows.len().saturating_sub(usize::from(visible));
+    let scroll = app
+        .overlay_scroll
+        .min(u16::try_from(max_scroll).unwrap_or(u16::MAX));
     // Write the clamp back so PgDn after overshooting the top moves at once.
     app.overlay_scroll = scroll;
     app.overlay_page = visible;
-    // scroll_back counts lines up from the bottom; ratatui's Paragraph scroll
-    // counts down from the top, so invert it.
-    let top_offset = max_scroll.saturating_sub(scroll);
+    // `scroll` counts rows up from the bottom. Slicing here instead of using
+    // `Paragraph::scroll` keeps the end reachable past `u16::MAX` rows.
+    let top = max_scroll.saturating_sub(usize::from(scroll));
+    let shown: Vec<Line> = rows
+        .into_iter()
+        .skip(top)
+        .take(usize::from(visible))
+        .map(Line::raw)
+        .collect();
 
     f.render_widget(Clear, area);
     let label = app.overlay_title.as_deref().unwrap_or("transcript");
@@ -203,12 +218,7 @@ fn render_overlay(f: &mut Frame, app: &mut App) {
         format!(" {label} ")
     };
     let block = Block::default().borders(Borders::ALL).title(title);
-    f.render_widget(
-        Paragraph::new(Text::raw(text))
-            .block(block)
-            .scroll((top_offset, 0)),
-        chunks[0],
-    );
+    f.render_widget(Paragraph::new(shown).block(block), chunks[0]);
 
     f.render_widget(
         Paragraph::new(Line::from(Span::styled(

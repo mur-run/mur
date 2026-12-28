@@ -76,6 +76,18 @@ pub enum AgentPermAction {
     },
     /// Take the PTY grant back. Restart required
     DenyPty { name: String },
+    /// Let the agent control VLC: open media it may already read, play,
+    /// pause, seek, and capture the current frame. It never gets VLC's
+    /// password. Restart required
+    AllowVlc {
+        name: String,
+        /// Approve without a prompt. Required when there is no terminal
+        /// (scripts, agents) — the grant is refused otherwise.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Take the VLC grant back. Restart required
+    DenyVlc { name: String },
     /// Set a numeric resource limit (memory_mb, file_descriptors, processes)
     SetLimit {
         name: String,

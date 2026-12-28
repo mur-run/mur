@@ -267,3 +267,37 @@ fn concurrent_admits_of_one_stamp_admit_exactly_one() {
     assert_eq!(admitted.load(Ordering::SeqCst), 1);
     assert_eq!(seen.len(), 1);
 }
+
+#[test]
+fn an_answer_is_signed_only_on_request_and_never_carries_the_token() {
+    let home = tempfile::tempdir().unwrap();
+    let token = crate::hitl::approval_token::load_or_create(home.path()).unwrap();
+    for method in super::ANSWER_METHODS {
+        assert!(!super::is_owner_method(method), "{method}");
+        let bare = serde_json::json!({ "hitl_id": "h1", "allow": true });
+        let mut p = bare.clone();
+        super::attach(&mut p, home.path(), "alice", method).unwrap();
+        assert_eq!(p, bare, "{method}: a forwarded call must stay unsigned");
+
+        super::attach_answer(&mut p, home.path(), "alice", method).unwrap();
+        assert!(!p.to_string().contains(&token), "{method}");
+        let proof = p.as_object_mut().unwrap().remove(super::PARAM).unwrap();
+        let proof = proof.as_str().unwrap();
+        let now = super::now_secs();
+        let check = |agent: &str, params: &serde_json::Value| {
+            super::verify(&token, agent, method, params, proof, now)
+        };
+        assert!(check("alice", &p).is_ok(), "{method}");
+        assert!(check("bob", &p).is_err(), "{method}: another agent");
+        p["hitl_id"] = serde_json::json!("h2");
+        assert!(check("alice", &p).is_err(), "{method}: another call");
+    }
+    let e = super::attach_answer(
+        &mut serde_json::json!({}),
+        home.path(),
+        "alice",
+        "message/send",
+    )
+    .unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput);
+}

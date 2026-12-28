@@ -48,12 +48,12 @@ mur
 ├── init / doctor / update / stats / verify
 ├── agent        create · start · stop · restart (--no-hitl · --net · --full-perms) · remove · cli · send ('@agent#N' continues conversation N) · card · dial · who · limits ·
 │                export · install · install-service · addon · companion · voice · pair ·
-│                schedule (add · list · prune · proposals · accept) · perm (incl. list-paths · no-delete-path · remove-path · set-mode proxy_only · allow-pty · deny-pty · reseal · intent-check) · ssh (allow · revoke · list) · secret · hitl (list · forget · pending · approve · deny) ·
+│                schedule (add · list · prune · proposals · accept) · perm (incl. list-paths · no-delete-path · remove-path · set-mode proxy_only · allow-pty · deny-pty · allow-vlc · deny-vlc · reseal · intent-check) · ssh (allow · revoke · list) · secret · hitl (list · forget · pending · approve · deny) ·
 │                fallback · smart · routing · effort · trash · rollback · turn (list · undo) … (40+)
 ├── capability   install · list · show · remove   (MCP + skills + programs bundled → an agent)
 ├── fleet        create · list · show · status · run [--run-id] · review · review-setup · review-resume · prune-reviews · set-loop · limits · send · jobs [--since] · stop · start · pause · resume [--detach]   (squads of agents over a shared channel)
 ├── limits       <fleet|agent> [--json] · --global · --deadline · --stuck · --cost-usd · --unset   (every execution bound in force, with its source; global scope: ~/.mur/limits/global.yaml)
-├── pty          run · start · send · capture · wait · list · stop   (terminals for an agent with `perm allow-pty`; `start` keeps one open between commands)
+├── pty          run · start · send · capture · wait · list · stop   (terminals for an agent with `perm allow-pty`; `start` keeps one open between commands and prints the full name the others take)
 ├── job          list · status · stop   (inspect and stop job / fleet / workflow runs)
 ├── track        prune   (reclaim stale `.worktrees/turn-*` tracks)
 ├── shared       prune [--older-than] [--dry-run] [--agent] [--json]   (sweep old runs out of the Agent Shared Area, ~/.mur/shared/)

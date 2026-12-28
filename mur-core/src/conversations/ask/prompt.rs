@@ -357,6 +357,7 @@ mod tests {
             answer: a.into(),
             citations: vec![],
             degraded_to_mode_b: false,
+            truncated: false,
             rewriter_status: super::super::session::RewriterStatus::Skipped,
             tokens_in: 0,
             tokens_out: 0,

@@ -135,6 +135,7 @@ mod tests {
         use crate::hitl::store::DecisionStore;
         store
             .record(mur_common::hitl::HitlResponse {
+                reviewer_verdict: None,
                 hitl_id: "a".into(),
                 action_hash: "h1".into(),
                 allow: true,

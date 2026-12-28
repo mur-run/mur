@@ -12,6 +12,7 @@ pub(super) const TIMEOUT: Duration = Duration::from_secs(300);
 
 pub(super) fn call(id: &str) -> PendingCall {
     PendingCall {
+        detail: None,
         call_id: id.into(),
         step_id: format!("step-{id}"),
         tool_name: "bash".into(),
@@ -46,6 +47,7 @@ pub(super) fn gate<'a>(
 
 fn answer(allow: bool) -> HitlDecision {
     HitlDecision {
+        release: None,
         allow,
         reason: (!allow).then(|| "no".into()),
         surface: Some("test".into()),

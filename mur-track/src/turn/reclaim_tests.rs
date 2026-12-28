@@ -21,7 +21,7 @@ fn git(dir: &Path, args: &[&str]) {
     );
 }
 
-fn repo() -> (tempfile::TempDir, PathBuf) {
+pub(super) fn repo() -> (tempfile::TempDir, PathBuf) {
     super::occupied::testing::ignore_opaque_processes();
     let td = tempfile::tempdir().unwrap();
     git(td.path(), &["init", "-q"]);
@@ -42,9 +42,9 @@ fn owner_file(track: &TurnTrack) -> PathBuf {
 }
 
 /// A pid that cannot belong to a live process.
-const DEAD_PID: u32 = 999_999_999;
+pub(super) const DEAD_PID: u32 = 999_999_999;
 
-fn set_owner(track: &TurnTrack, json: &str) {
+pub(super) fn set_owner(track: &TurnTrack, json: &str) {
     std::fs::write(owner_file(track), json).unwrap();
 }
 

@@ -147,11 +147,40 @@ pub fn spawn(cmd: Command, broker_end: OwnedFd) -> io::Result<Child> {
     spawn_within(cmd, broker_end, HANDSHAKE_TIMEOUT)
 }
 
-fn spawn_within(mut cmd: Command, broker_end: OwnedFd, timeout: Duration) -> io::Result<Child> {
+fn spawn_within(cmd: Command, broker_end: OwnedFd, timeout: Duration) -> io::Result<Child> {
+    let helper = Helper {
+        subcommand: SUBCOMMAND,
+        ready: READY,
+        stdin: Stdio::null(),
+    };
+    spawn_helper(helper, cmd, broker_end, timeout)
+}
+
+/// What differs between the brokers this runtime starts before its seal.
+pub(super) struct Helper {
+    pub subcommand: &'static str,
+    /// The handshake line.
+    pub ready: &'static str,
+    pub stdin: Stdio,
+}
+
+impl Helper {
+    /// As [`spawn`], for this helper.
+    pub(super) fn spawn(self, cmd: Command, broker_end: OwnedFd) -> io::Result<Child> {
+        spawn_helper(self, cmd, broker_end, HANDSHAKE_TIMEOUT)
+    }
+}
+
+fn spawn_helper(
+    helper: Helper,
+    mut cmd: Command,
+    broker_end: OwnedFd,
+    timeout: Duration,
+) -> io::Result<Child> {
     let raw = broker_end.as_raw_fd();
-    cmd.arg(SUBCOMMAND)
+    cmd.arg(helper.subcommand)
         .arg(raw.to_string())
-        .stdin(Stdio::null())
+        .stdin(helper.stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     // SAFETY: fcntl is async-signal-safe; it touches only the forked child's
@@ -163,8 +192,8 @@ fn spawn_within(mut cmd: Command, broker_end: OwnedFd, timeout: Duration) -> io:
     let mut child = cmd.spawn()?;
     drop(broker_end);
     let handshake = match child.stdout.take() {
-        Some(stdout) => await_ready(stdout, timeout),
-        None => Err(io::Error::other("pty broker: stdout missing")),
+        Some(stdout) => await_ready(stdout, helper.ready, timeout),
+        None => Err(io::Error::other("broker: stdout missing")),
     };
     match handshake {
         Ok(()) => Ok(child),
@@ -176,9 +205,9 @@ fn spawn_within(mut cmd: Command, broker_end: OwnedFd, timeout: Duration) -> io:
     }
 }
 
-/// Read the helper's stdout until a line ends in [`READY`]. Uses `poll`, not
+/// Read the helper's stdout until a line ends in `ready`. Uses `poll`, not
 /// a reader thread: this runs before the seal, which would miss that thread.
-fn await_ready(mut stdout: ChildStdout, timeout: Duration) -> io::Result<()> {
+fn await_ready(mut stdout: ChildStdout, ready: &str, timeout: Duration) -> io::Result<()> {
     let deadline = Instant::now() + timeout;
     let mut seen = Vec::new();
     let mut chunk = [0u8; 512];
@@ -187,7 +216,7 @@ fn await_ready(mut stdout: ChildStdout, timeout: Duration) -> io::Result<()> {
         if left.is_zero() {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
-                format!("pty broker sent no handshake within {timeout:?}"),
+                format!("broker sent no handshake within {timeout:?}"),
             ));
         }
         let mut pfd = libc::pollfd {
@@ -219,7 +248,7 @@ fn await_ready(mut stdout: ChildStdout, timeout: Duration) -> io::Result<()> {
         // Tail match: a test harness re-exec may print on the same line.
         if text
             .split_inclusive('\n')
-            .any(|l| l.ends_with('\n') && l.trim_end().ends_with(READY))
+            .any(|l| l.ends_with('\n') && l.trim_end().ends_with(ready))
         {
             return Ok(());
         }
@@ -228,7 +257,7 @@ fn await_ready(mut stdout: ChildStdout, timeout: Duration) -> io::Result<()> {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 format!(
-                    "pty broker exited before its handshake: {}",
+                    "broker exited before its handshake: {}",
                     reason.unwrap_or("no reason given").trim()
                 ),
             ));

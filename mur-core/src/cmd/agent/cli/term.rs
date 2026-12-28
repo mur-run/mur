@@ -109,7 +109,7 @@ pub(super) async fn run_tui(
     let (reviewer, why) = super::reviewer::ReviewerSession::for_tui(&home, &agent, &cfg);
     app.reviewer = reviewer;
     if let Some(why) = why {
-        app.push_system(why.to_string());
+        app.push_system(why);
     }
     app.skills = complete::load_agent_skills(&agent);
     app.menu_ctx = complete::MenuContext::load(&home, &agent, app.choice.model_ref.as_deref());
@@ -216,15 +216,26 @@ pub(super) fn build_app(
 ) -> Result<App> {
     if resume {
         if let Some(info) = persist::latest(home, agent)? {
-            let turns = persist::load(home, &info.id, agent)?;
+            // Before the load: a turn that ends in between is then still noticed.
+            let mid_turn = open_notice::is_running(home, agent, &info.id);
+            let (turns, shown_upto) = persist::load_upto(home, &info.id, agent)?;
             let mut app = App::new(
                 home.to_path_buf(),
                 agent.to_string(),
                 Session::open_existing(home, agent, &info.id)?,
                 theme,
             );
+            app.loaded_mid_turn = mid_turn;
+            app.session.tail_from(shown_upto);
             app.load_history(turns);
             app.refresh_channel();
+            // Nothing is painted yet and nobody is known to be looking: the
+            // first frame after a sign of the user reads it
+            // (`events::paint_gated`).
+            app.attended = false;
+            if let Some(seq) = shown_upto {
+                app.session.shown(seq, false);
+            }
             app.push_system(format!(
                 "resumed conversation ({} turns) · type /help for commands",
                 app.messages.len()

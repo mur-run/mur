@@ -150,6 +150,14 @@ impl MethodHandler for ChannelDelegateHandler {
             .and_then(|v| v.as_str())
             .map(|s| s.to_string())
             .ok_or_else(|| HandlerError::InvalidParams("missing channel_id".into()))?;
+        // A delegate does not pass the conversation gate, and its signed reply
+        // would land in the log (#3196). Refused before the model runs.
+        if mur_channel::agent_log::AgentLogs::read(&self.mur_home)
+            .get(&channel_id)
+            .is_some()
+        {
+            return Err(HandlerError::ChannelNotConversation(channel_id));
+        }
         let idem = p
             .get("idempotency_key")
             .and_then(|v| v.as_str())
@@ -173,6 +181,8 @@ impl MethodHandler for ChannelDelegateHandler {
             .and_then(|v| v.as_str())
             .map(|s| s.to_string())
             .unwrap_or_else(|| uuid::Uuid::now_v7().to_string());
+        // Before anything keyed by the id is marked, until it is all gone.
+        let _live = self.runner.claim_task_id(&task_id)?;
         let spec = TaskSpec {
             // The fleet's target repo, same `context.cwd` as message/send.
             // Without it the turn ran in the agent's session dir and opened no

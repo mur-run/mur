@@ -226,3 +226,20 @@ fn self_granted_pty_is_a_processes_mismatch() {
         }
     );
 }
+
+/// Same two properties for `processes.vlc` (#3103).
+#[test]
+fn vlc_grant_keeps_old_pins_and_refuses_self_grants() {
+    let v = serde_json::to_value(ent()).unwrap();
+    assert!(v["processes"].get("vlc").is_none());
+    let tmp = tempfile::tempdir().unwrap();
+    write_pin(tmp.path(), "a", &ent()).unwrap();
+    let mut widened = ent();
+    widened.processes.vlc = true;
+    assert_eq!(
+        check(tmp.path(), "a", &widened).unwrap(),
+        PinCheck::Mismatch {
+            changed: vec!["processes".to_string()]
+        }
+    );
+}

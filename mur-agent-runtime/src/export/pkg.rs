@@ -133,7 +133,7 @@ fn sanitize_profile(profile: &mut AgentProfile) -> Vec<String> {
     // env-var indirections that name a secret) — record what was stripped.
     let mut new_targets = Vec::with_capacity(profile.notifications.on_task_complete.len());
     for t in profile.notifications.on_task_complete.drain(..) {
-        if is_secretful(&t) {
+        if t.is_secretful() {
             removed.push(notification_label(&t, "on_task_complete"));
         } else {
             new_targets.push(t);
@@ -143,7 +143,7 @@ fn sanitize_profile(profile: &mut AgentProfile) -> Vec<String> {
 
     let mut new_err = Vec::with_capacity(profile.notifications.on_error.len());
     for t in profile.notifications.on_error.drain(..) {
-        if is_secretful(&t) {
+        if t.is_secretful() {
             removed.push(notification_label(&t, "on_error"));
         } else {
             new_err.push(t);
@@ -153,7 +153,7 @@ fn sanitize_profile(profile: &mut AgentProfile) -> Vec<String> {
 
     let mut new_shut = Vec::with_capacity(profile.notifications.on_shutdown.len());
     for t in profile.notifications.on_shutdown.drain(..) {
-        if is_secretful(&t) {
+        if t.is_secretful() {
             removed.push(notification_label(&t, "on_shutdown"));
         } else {
             new_shut.push(t);
@@ -168,17 +168,10 @@ fn sanitize_profile(profile: &mut AgentProfile) -> Vec<String> {
         profile.transport.socket.auth = None;
     }
 
-    removed
-}
+    // An add-on imported from a URL with a token keeps that URL for reimport.
+    removed.extend(mur_common::clone_url::sanitize_fetch_refs(profile));
 
-fn is_secretful(t: &NotificationTarget) -> bool {
-    matches!(
-        t,
-        NotificationTarget::Webhook { .. }
-            | NotificationTarget::Slack { .. }
-            | NotificationTarget::Webpush { .. }
-            | NotificationTarget::Email { .. }
-    )
+    removed
 }
 
 fn notification_label(t: &NotificationTarget, lifecycle: &str) -> String {

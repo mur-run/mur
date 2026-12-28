@@ -16,7 +16,8 @@ pub(super) fn wrap_row(s: &str, w: usize) -> Vec<String> {
     let mut cur = String::new();
     let mut used = 0usize;
     for ch in s.chars() {
-        let cw = ch.width().unwrap_or(0);
+        // ratatui gives a control character one cell.
+        let cw = ch.width().unwrap_or(1);
         if used + cw > w && !cur.is_empty() {
             rows.push(std::mem::take(&mut cur));
             used = 0;

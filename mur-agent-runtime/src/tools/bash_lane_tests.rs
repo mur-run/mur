@@ -67,6 +67,51 @@ async fn post_seal_worktree_builds_into_the_main_checkout() {
     assert_eq!(owner.pid, std::process::id());
 }
 
+/// A turn inside its track builds in a sibling worktree. The track's lane is
+/// warmed from the main target and only the track's sources are freshened, so
+/// Cargo could call the sibling's edited files fresh and hand back old code.
+/// The sibling gets the lane it would have outside a track.
+#[tokio::test(flavor = "current_thread")]
+async fn a_sibling_worktree_does_not_build_into_the_track_lane() {
+    const TURN: &str = "t-sibling";
+    let (_tmp, main, _wt) = repo();
+    let worktree = |name: &str| {
+        let dir = main.join(".worktrees").join(name);
+        git(
+            &main,
+            &["worktree", "add", "-q", dir.to_str().unwrap(), "-b", name],
+        );
+        dir
+    };
+    let (track, sibling) = (worktree("turn-1"), worktree("fix-1"));
+    grant(vec![main.join("target")]);
+    let session = SessionCwd::new(main.clone());
+    session.begin_turn(TURN, None, Some(main.clone()));
+    session.enter_track(TURN, main.clone(), track.clone());
+
+    for (cwd, name) in [(&sibling, "fix-1"), (&track, "turn-1")] {
+        let (pair, _) = crate::tools::bash_jobs::CURRENT_TASK_ID
+            .scope(
+                TURN.to_string(),
+                prepare(&session, None, cwd, "echo hi", granted),
+            )
+            .await;
+        let lane = main.join("target").join("turns").join(name);
+        assert_eq!(
+            pair,
+            Some((CARGO_TARGET_DIR_ENV.into(), lane.display().to_string()))
+        );
+        let owner = read_owner(&main.join("target/turns"), name).expect("marker written");
+        assert_eq!(&owner.path, cwd, "the tree a warm clone freshens");
+    }
+    // Destroying the track removes the lanes recorded for it: its own, and
+    // never the sibling's, which outlives the turn.
+    assert_eq!(
+        take_routed(&track),
+        vec![main.join("target").join("turns").join("turn-1")]
+    );
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn granted_checkout_is_left_alone() {
     let (tmp, main, _wt) = repo();

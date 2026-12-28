@@ -14,10 +14,8 @@ use crate::task_runner::TaskRunner;
 use crate::telemetry_writer::TelemetryWriter;
 use mur_common::agent::LockTransports;
 use mur_common::identity::AgentIdentity;
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tokio::sync::Mutex;
 use tokio::sync::oneshot;
 use tracing::{info, warn};
 
@@ -42,6 +40,7 @@ mod listener_boot;
 mod pin;
 #[cfg(unix)]
 mod private_agent;
+pub(crate) mod research_keys;
 mod seal;
 mod serve;
 #[cfg(unix)]
@@ -124,6 +123,8 @@ pub fn entrypoint() -> anyhow::Result<()> {
     crate::sandbox::ppid_oracle::exit_if_oracle(&argv);
     #[cfg(unix)]
     crate::sandbox::pty_broker::exit_if_broker(&argv);
+    #[cfg(unix)]
+    crate::sandbox::vlc_broker::exit_if_broker(&argv);
     if boot::print_meta_flag(&argv) {
         return Ok(());
     }

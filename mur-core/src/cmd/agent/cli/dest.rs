@@ -5,6 +5,9 @@
 //! `egress`, which resolves remotes through `git2`.
 
 pub(super) use mur_common::hitl::dest::*;
+use mur_common::hitl::pty_grant::{self, PtyScope};
+use mur_common::hitl::tool_tier::pty;
+use std::borrow::Cow;
 
 /// What "don't ask again" would actually buy for one gated call.
 ///
@@ -23,12 +26,14 @@ pub enum Grant {
     /// Grantable, keyed on an egress action and its resolved destination
     /// (`egress::classify`). Session-only: a human answered for this call.
     Egress(super::egress::EgressScope),
+    /// Grantable: further plain input to one open `mur pty` terminal.
+    PtySession(PtyScope),
     /// Grantable, keyed on the tool name — the pre-existing behaviour, still
     /// bounded by `tier_may_be_granted`.
     Tool(String),
     /// NOT grantable. Carries the reason so the row can say it out loud
     /// instead of pretending.
-    Refused(&'static str),
+    Refused(Cow<'static, str>),
 }
 
 impl Grant {
@@ -37,6 +42,7 @@ impl Grant {
         match self {
             Self::Scoped(s) => Some(s.key()),
             Self::Egress(s) => Some(s.key()),
+            Self::PtySession(s) => Some(s.key()),
             Self::Tool(t) => Some(t.clone()),
             Self::Refused(_) => None,
         }
@@ -47,6 +53,7 @@ impl Grant {
         match self {
             Self::Scoped(s) => s.label(),
             Self::Egress(s) => s.label(),
+            Self::PtySession(s) => s.label(),
             Self::Tool(t) => format!("Yes, and don't ask again for `{t}` this session"),
             Self::Refused(why) => format!("Yes (can't skip future asks — {why})"),
         }
@@ -70,6 +77,18 @@ pub fn grant_for(
             .and_then(|v| v.get("command"))
             .and_then(serde_json::Value::as_str)
     {
+        // Before the other scopes: whatever else the line does, a `send` types
+        // into a shell nobody here can see.
+        if pty::sends(cmd) {
+            return match pty_grant::scope(cmd, tier) {
+                Ok(scope) => Grant::PtySession(scope),
+                Err(pty_grant::Refusal::Tier) => Grant::Refused(refusal_reason(tier).into()),
+                Err(why) => Grant::Refused(why.why().into()),
+            };
+        }
+        if pty::starts(cmd) {
+            return Grant::Refused("each new connection asks".into());
+        }
         if let Some(scope) = classify_bash(cmd) {
             return Grant::Scoped(scope);
         }
@@ -80,13 +99,13 @@ pub fn grant_for(
             return Grant::Egress(scope);
         }
         if !mur_common::hitl::tier_may_be_granted(tier) {
-            return Grant::Refused(refusal_reason(tier));
+            return Grant::Refused(refusal_reason(tier).into());
         }
     }
     if mur_common::hitl::tier_may_be_granted(tier) {
         return Grant::Tool(tool_name.to_string());
     }
-    Grant::Refused("this tier always asks")
+    Grant::Refused("this tier always asks".into())
 }
 
 /// Why a tier above the ceiling cannot be remembered, in words that name

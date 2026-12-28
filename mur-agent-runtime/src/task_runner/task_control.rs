@@ -24,6 +24,16 @@ pub(super) fn draining_task(task_id: Option<String>, input: Message) -> Task {
     }
 }
 
+/// Why [`TaskRunner::cancel_turn`] cancelled nothing.
+#[derive(Debug)]
+pub(crate) enum CancelRefusal {
+    NotFound,
+    /// The task's turn had already ended, in this state.
+    Ended(TaskState),
+    /// The turn has not ended, but has nothing left to stop.
+    NotCancellable,
+}
+
 impl TaskRunner {
     pub fn start_async(&self, spec: TaskSpec) -> AsyncTaskHandle {
         // Drain guard: reject new tasks when the runtime is draining for restart.
@@ -87,10 +97,16 @@ impl TaskRunner {
     }
 
     pub async fn cancel(&self, task_id: &str) -> Result<(), String> {
-        let tx = self.take_cancel_signal(task_id);
+        let (tx, jobs) = {
+            let mut signals = self
+                .cancel_signals
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            (signals.remove(task_id), self.running_jobs_of(task_id))
+        };
         // Whether or not the generation is still cancellable, the task's
         // jobs are (D3): a cancel means "stop everything this task started".
-        self.kill_jobs_of(task_id).await;
+        self.kill_jobs(task_id, jobs).await;
         match tx {
             Some(tx) => {
                 let _ = tx.send(());
@@ -98,6 +114,52 @@ impl TaskRunner {
             }
             None => Err(format!("task {task_id} not cancellable")),
         }
+    }
+
+    /// [`Self::cancel`] for a caller that answers with the task: the record of
+    /// the turn whose signal was taken, as it was then. A turn reusing an id is
+    /// recorded before its signal is added, and a signal is removed before its
+    /// turn ends, so while one is in the map the record is that turn's. Lock
+    /// order: `cancel_signals`, then the registry or the job table.
+    pub(crate) async fn cancel_turn(&self, id: &str) -> Result<TaskRecord, CancelRefusal> {
+        let (record, tx, jobs) = {
+            let mut signals = self
+                .cancel_signals
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let record = self.registry.get(id).ok_or(CancelRefusal::NotFound)?;
+            if is_terminal_state(&record.state) {
+                return Err(CancelRefusal::Ended(record.state));
+            }
+            (record, signals.remove(id), self.running_jobs_of(id))
+        };
+        // As in `cancel`: the jobs are stopped with or without a signal.
+        self.kill_jobs(id, jobs).await;
+        let _ = tx.ok_or(CancelRefusal::NotCancellable)?.send(());
+        Ok(record)
+    }
+
+    /// The bash jobs `task_id` has running now. A cancel lists them while it
+    /// holds `cancel_signals`: a turn adds its signal before it can start a
+    /// job, so a later turn reusing the id has none in the list.
+    fn running_jobs_of(&self, task_id: &str) -> Vec<String> {
+        self.bash_jobs
+            .as_ref()
+            .map(|t| t.running_owned_by(task_id))
+            .unwrap_or_default()
+    }
+
+    async fn kill_jobs(&self, task_id: &str, jobs: Vec<String>) {
+        if let Some(t) = &self.bash_jobs {
+            let n = t.kill_listed(jobs).await;
+            if n > 0 {
+                tracing::info!(task_id, jobs = n, "ended the task's running bash jobs");
+            }
+        }
+    }
+
+    pub(super) async fn kill_jobs_of(&self, task_id: &str) {
+        self.kill_jobs(task_id, self.running_jobs_of(task_id)).await;
     }
 
     /// Take the task's cancel signal out of the map: from here on
@@ -113,9 +175,11 @@ impl TaskRunner {
         self.registry.transition(id, state);
     }
 
-    /// The final `Task.usage` of a recent turn, for `tasks/get` (#2083).
+    /// The final `Task.usage` of a recent turn (#2083). With the id not held,
+    /// a new turn may take it between this and a read of the state: use
+    /// [`Self::get_record_with_usage`] for the two together.
     pub fn get_usage(&self, id: &str) -> Option<serde_json::Value> {
-        self.task_usage.get(id)
+        self.registry.usage.get(id)
     }
 
     pub fn get_state(&self, id: &str) -> Option<TaskState> {
@@ -128,8 +192,17 @@ impl TaskRunner {
         self.registry.get(id)
     }
 
-    /// Every recent task with its record, newest first, for `ListTasks`.
-    pub fn list_records(&self) -> Vec<(String, TaskRecord)> {
+    /// [`Self::get_record`] and that same turn's usage, once it has one.
+    pub fn get_record_with_usage(
+        &self,
+        id: &str,
+    ) -> Option<(TaskRecord, Option<serde_json::Value>)> {
+        self.registry.get_with_usage(id)
+    }
+
+    /// Every recent task with its record and usage, newest first, for
+    /// `ListTasks`.
+    pub fn list_records(&self) -> Vec<ListedTask> {
         self.registry.snapshot()
     }
 
@@ -149,6 +222,13 @@ impl TaskRunner {
             .await
             .get(id)
             .map(|(tx, _)| tx.clone())
+    }
+
+    /// Stop every approval sink from being added or removed until the result
+    /// is dropped, which stops a request in its cleanup.
+    #[cfg(test)]
+    pub(crate) async fn hold_approval_sinks_for_tests(&self) -> impl Sized + use<> {
+        self.approval_sinks.clone().lock_owned().await
     }
 
     /// Unix timestamp of the last inbound task (`run_sync`/`start_async`).

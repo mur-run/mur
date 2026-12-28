@@ -1,5 +1,6 @@
 //! JSON-RPC 2.0 dispatch + error code mapping (spec §8.8).
 
+use crate::hitl::authority::AnswerProof;
 use async_trait::async_trait;
 use mur_common::{JsonRpcError, JsonRpcRequest, JsonRpcResponse, WireVersion};
 use serde_json::{Value, json};
@@ -42,6 +43,10 @@ pub struct RequestContext {
     /// [`Dispatcher::dispatch`]. A streaming handler repeats it on every
     /// event it sends (A2A v1 spec 9.4.2).
     pub request_id: Option<Value>,
+    /// Whether an approval answer carried the owner's proof. Set only by
+    /// [`Dispatcher::dispatch`], which overwrites whatever a transport put
+    /// here.
+    pub answer_proof: AnswerProof,
 }
 
 impl RequestContext {
@@ -61,6 +66,7 @@ impl RequestContext {
             peer_agent: None,
             wire: WireVersion::Legacy,
             request_id: None,
+            answer_proof: AnswerProof::Missing,
         }
     }
 
@@ -70,6 +76,16 @@ impl RequestContext {
         Self {
             runs_tools: true,
             owner: true,
+            ..Self::default()
+        }
+    }
+
+    /// A context whose answer proof the dispatcher accepted, for tests that
+    /// call an answer handler directly.
+    #[cfg(test)]
+    pub fn proven() -> Self {
+        Self {
+            answer_proof: AnswerProof::Valid,
             ..Self::default()
         }
     }
@@ -120,6 +136,12 @@ pub enum HandlerError {
     TaskNotFound(String),
     #[error("task already completed: {0}")]
     TaskAlreadyCompleted(String),
+    /// The caller named the task id of a turn that has not finished yet: it
+    /// is running, or its last frames are still going out. Its own code so a
+    /// caller that resent a request learns the first one was received, and
+    /// can read it with `tasks/get`, instead of being handed a failed task.
+    #[error("task id in use: {0}")]
+    TaskIdInUse(String),
     /// A2A v1 `TaskNotCancelableError`: the task exists but cannot be
     /// cancelled (it has ended, or has no live generation to stop). Only
     /// produced for v1 callers; legacy `tasks/cancel` keeps `TaskNotFound`.
@@ -152,7 +174,8 @@ pub enum HandlerError {
     /// The manifest was written by a newer build than this runtime.
     #[error("channel too new: {0}")]
     ChannelTooNew(String),
-    /// The channel exists but is a fleet / workflow run, not a conversation.
+    /// The channel exists but is a fleet / workflow run or an agent's own
+    /// log, not a conversation.
     #[error("channel is not a conversation: {0}")]
     ChannelNotConversation(String),
     /// This agent is not a participant of the channel.
@@ -220,6 +243,7 @@ impl HandlerError {
             (Self::ConversationDamaged(_), _) => -32025,
             (Self::ConversationBusy(_), _) => -32026,
             (Self::ServerBusy(_), _) => -32030,
+            (Self::TaskIdInUse(_), _) => -32031,
         }
     }
 
@@ -228,6 +252,7 @@ impl HandlerError {
         match self {
             Self::TaskNotFound(_) => ("TASK_NOT_FOUND", A2A_ERROR_DOMAIN),
             Self::TaskAlreadyCompleted(_) => ("TASK_ALREADY_SETTLED", MUR_ERROR_DOMAIN),
+            Self::TaskIdInUse(_) => ("TASK_ID_IN_USE", MUR_ERROR_DOMAIN),
             Self::TaskNotCancelable(_) => ("TASK_NOT_CANCELABLE", A2A_ERROR_DOMAIN),
             Self::ParseError(_) => ("PARSE_ERROR", MUR_ERROR_DOMAIN),
             Self::InvalidRequest(_) => ("INVALID_REQUEST", MUR_ERROR_DOMAIN),
@@ -303,6 +328,29 @@ struct OwnerGate {
     seen: mur_common::owner_call::SeenProofs,
 }
 
+impl OwnerGate {
+    /// Check `proof` against this exact call and use it up. `params` are as
+    /// the handler will get them: without the proof, `None` when none were
+    /// sent.
+    fn spend(
+        &self,
+        method: &str,
+        params: Option<&Value>,
+        proof: &str,
+    ) -> Result<(), mur_common::owner_call::Refusal> {
+        let now = mur_common::owner_call::now_secs();
+        let signed = params.unwrap_or(&Value::Null);
+        let stamp = self
+            .authority
+            .verify_owner(&self.agent, method, signed, proof, now)?;
+        if self.seen.admit(&stamp, now) {
+            Ok(())
+        } else {
+            Err(mur_common::owner_call::Refusal::Replayed)
+        }
+    }
+}
+
 impl Default for Dispatcher {
     fn default() -> Self {
         Self::new()
@@ -341,21 +389,35 @@ impl Dispatcher {
     /// Admit an owner method from stdio or with a valid proof; refuse it
     /// otherwise (#2488). The proof is removed from `params` either way, so
     /// no handler sees it and a non-owner method never carries one inward.
+    ///
+    /// An approval answer is never refused here, not even without a proof:
+    /// anyone may deny. Its handler decides on what this returns. Stdio gets
+    /// no exemption for those: nothing there shows a prompt to a person.
     fn gate_owner(
         &self,
         method: &str,
         params: &mut Option<Value>,
         ctx: &RequestContext,
-    ) -> Result<(), HandlerError> {
+    ) -> Result<AnswerProof, HandlerError> {
         let presented = params
             .as_mut()
             .and_then(Value::as_object_mut)
             .and_then(|o| o.remove(mur_common::owner_call::PARAM));
+        let presented = presented.as_ref().and_then(Value::as_str);
+        if mur_common::owner_call::is_answer_method(method) {
+            return Ok(match (&self.owner_gate, presented) {
+                (Some(gate), Some(p)) => match gate.spend(method, params.as_ref(), p) {
+                    Ok(()) => AnswerProof::Valid,
+                    Err(why) => AnswerProof::Refused(why),
+                },
+                _ => AnswerProof::Missing,
+            });
+        }
         if !mur_common::owner_call::is_owner_method(method) || ctx.owner {
-            return Ok(());
+            return Ok(AnswerProof::Missing);
         }
         if self.is_submitter_call(method, params.as_ref(), ctx) {
-            return Ok(());
+            return Ok(AnswerProof::Missing);
         }
         let deny = |why: &str| {
             Err(HandlerError::CommunicationDenied(format!(
@@ -368,22 +430,14 @@ impl Dispatcher {
         if !gate.authority.has_token() {
             return deny(&mur_common::owner_call::Refusal::NoToken.to_string());
         }
-        let Some(p) = presented.as_ref().and_then(Value::as_str) else {
+        let Some(p) = presented else {
             return deny(
                 "no owner proof; call it from the Hub or the `mur` CLI \
                  running as the same user and MUR_HOME",
             );
         };
-        // The proof covers the params as the handler will get them: with the
-        // proof already removed above, and `null` when none were sent.
-        let signed = params.clone().unwrap_or(Value::Null);
-        let now = mur_common::owner_call::now_secs();
-        match gate
-            .authority
-            .verify_owner(&gate.agent, method, &signed, p, now)
-        {
-            Ok(stamp) if gate.seen.admit(&stamp, now) => Ok(()),
-            Ok(_) => deny(&mur_common::owner_call::Refusal::Replayed.to_string()),
+        match gate.spend(method, params.as_ref(), p) {
+            Ok(()) => Ok(AnswerProof::Missing),
             Err(why) => deny(&why.to_string()),
         }
     }
@@ -473,23 +527,28 @@ impl Dispatcher {
         };
         // Handlers see the version the caller declared, so they can answer
         // in its shape.
-        let ctx = &RequestContext {
+        let mut ctx = RequestContext {
             wire,
             request_id: req.id.clone(),
+            answer_proof: AnswerProof::Missing,
             ..ctx.clone()
         };
         let mut params = req.params;
-        if self.methods.contains_key(&req.method)
-            && let Err(e) = self.gate_owner(&req.method, &mut params, ctx)
-        {
-            tracing::warn!(method = %req.method, "refused an owner method from a non-owner peer");
-            return Ok(Self::err_response(
-                id,
-                e.code(wire),
-                &e.to_string(),
-                e.data(wire),
-            ));
+        if self.methods.contains_key(&req.method) {
+            match self.gate_owner(&req.method, &mut params, &ctx) {
+                Ok(proof) => ctx.answer_proof = proof,
+                Err(e) => {
+                    tracing::warn!(method = %req.method, "refused an owner method from a non-owner peer");
+                    return Ok(Self::err_response(
+                        id,
+                        e.code(wire),
+                        &e.to_string(),
+                        e.data(wire),
+                    ));
+                }
+            }
         }
+        let ctx = &ctx;
         let claimed = if self.methods.contains_key(&req.method) {
             match self.claim_task(&req.method, params.as_ref(), ctx) {
                 Ok(c) => c,

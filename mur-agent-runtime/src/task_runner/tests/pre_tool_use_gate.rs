@@ -175,6 +175,7 @@ async fn behind_a_remembered_allow(f: GateFn) -> (u64, u64) {
         let id = n["params"]["hitl_id"].as_str()?.to_string();
         let tx = pa.lock().await.remove(&id)?;
         let _ = tx.send(crate::hitl::HitlDecision {
+            release: None,
             allow: false,
             reason: None,
             surface: Some("cli".into()),

@@ -8,9 +8,8 @@ fn hitl_respond_params_always_carry_a_surface() {
     // The defect this guards: the CLI used to send only hitl_id and allow,
     // so the runtime defaulted the surface to "unknown" and the signed
     // channel could not say which surface answered.
-    let home = tempfile::tempdir().unwrap();
     for (allow, surface) in [(true, "cli"), (false, "cli"), (true, "auto")] {
-        let p = hitl_respond_params(home.path(), "h-1", allow, surface);
+        let p = hitl_respond_params("h-1", allow, surface, "shown");
         assert_eq!(p["hitl_id"], "h-1");
         assert_eq!(p["allow"], allow);
         assert_eq!(
@@ -24,15 +23,19 @@ fn hitl_respond_params_always_carry_a_surface() {
     }
 }
 
+/// Each call of a batch is hashed as the runtime sent it, so an answer to one
+/// cannot pass for an answer to another.
 #[test]
-fn hitl_respond_params_carry_the_token_on_allow_and_deny() {
-    use mur_common::hitl::approval_token;
-    let home = tempfile::tempdir().unwrap();
-    let token = approval_token::load_or_create(home.path()).unwrap();
-    let allow = hitl_respond_params(home.path(), "h-1", true, "cli");
-    assert_eq!(allow[approval_token::PARAM], token.as_str());
-    let deny = hitl_respond_params(home.path(), "h-1", false, "cli");
-    assert_eq!(deny[approval_token::PARAM], token.as_str());
+fn a_request_keeps_the_hash_of_the_call_it_shows() {
+    use mur_common::hitl::shown::of_call;
+    let calls = [
+        json!({"hitl_id": "h1", "tool_name": "bash", "tool_input": {"command": "ls"}, "risk": "read"}),
+        json!({"hitl_id": "h2", "tool_name": "bash", "tool_input": {"command": "rm -rf /"}}),
+    ];
+    let reqs = HitlRequest::from_params(json!({"hitl_id": "h1", "calls": calls}));
+    let got: Vec<_> = reqs.iter().map(|r| r.shown()).collect();
+    assert_eq!(got, [of_call(&calls[0]), of_call(&calls[1])]);
+    assert_ne!(got[0], got[1]);
 }
 
 #[test]
@@ -204,4 +207,24 @@ fn hitl_request_parses_fields_with_fallback() {
     assert_eq!(h.hitl_id, "h1");
     assert_eq!(h.tool_name, "bash");
     assert_eq!(h.tool_input["command"], "ls");
+}
+
+/// Line prompts sign the whole call, so they must print the whole call.
+#[test]
+fn a_line_prompt_prints_everything_the_answer_signs() {
+    let command = format!("echo {}\nrm -rf ~/work\u{202e}", "x".repeat(500));
+    let call = json!({
+        "tool_name": "bash", "risk": "destructive", "prompt": "why",
+        "tool_input": { "command": command, "cwd": "/srv/live" },
+    });
+    let text = call_text(&call);
+    for part in [
+        "x".repeat(500).as_str(),
+        "rm -rf ~/work\\u{202e}",
+        "/srv/live",
+        "prompt: why",
+    ] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+    assert!(!text.contains('\u{202e}'));
 }

@@ -87,6 +87,7 @@ fn resp_payload_on(
     at: DateTime<Utc>,
 ) -> serde_json::Value {
     serde_json::to_value(HitlResponse {
+        reviewer_verdict: None,
         hitl_id: id.into(),
         action_hash: hash.into(),
         allow,

@@ -48,6 +48,8 @@ fn req(id: &str, cmd: &str) -> HitlRequest {
         reviewer_eligible: false,
         reviewer_ineligible: None,
         track_root: None,
+        turn_cwd: None,
+        call: serde_json::Value::Null,
     }
 }
 
@@ -56,7 +58,7 @@ fn gate(app: &mut App, r: HitlRequest) -> Receiver<bool> {
     let (reply, rx) = sync_channel(1);
     let msg = StreamMsg::ReviewReq(DriverReq::Hitl {
         member: "alpha".into(),
-        req: r,
+        req: Box::new(r),
         reply,
     });
     handle_stream(app, msg, &tx());
@@ -187,7 +189,7 @@ async fn review_hitl_ui_never_calls_respond_hitl() {
     let (reply, rx) = sync_channel(1);
     let msg = StreamMsg::ReviewReq(DriverReq::Hitl {
         member: "alpha".into(),
-        req: req("H-1", "rm -rf build"),
+        req: Box::new(req("H-1", "rm -rf build")),
         reply,
     });
     handle_stream(&mut app, msg, &stx);

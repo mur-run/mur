@@ -146,3 +146,14 @@ fn approval_extended_reads_the_reason() {
     assert_eq!(with(EXTENDED_REASON_BACKGROUND), ParkReason::Background);
     assert_eq!(with("snoozed"), ParkReason::Unknown, "an unknown reason");
 }
+
+#[test]
+fn reviewer_released_parses_and_a_frame_without_an_id_is_dropped() {
+    let p = serde_json::json!({ "task_id": "t1", "hitl_id": "h1", "label": "rm x" });
+    assert!(matches!(
+        super::parse_reviewer_released(&p),
+        Some(StepEvent::ReviewerReleased { hitl_id, .. }) if hitl_id == "h1"
+    ));
+    let no_id = serde_json::json!({ "task_id": "t1", "label": "rm x" });
+    assert!(super::parse_reviewer_released(&no_id).is_none());
+}

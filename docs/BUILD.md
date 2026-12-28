@@ -23,6 +23,8 @@ cargo nextest run -p mur-core --lib -E 'test(/fleet::review::/)'   # one area
 - `.cargo/config.toml` sets `RUST_MIN_STACK = 33554432`. `mur-core`'s clap
   CLI-parse tests overflow the default 2 MiB stack in debug builds and
   SIGABRT without it. nextest has no `[env]` of its own, so it lives there.
+  It only reaches processes cargo starts; the agent runtime sets its own worker
+  stack in `supervisor/boot.rs`, so a debug agent started directly works too.
 - nextest settings: `.config/nextest.toml`.
 - Prefer `--lib` scoped runs while iterating; `--tests` also builds the
   integration-test binaries and is much slower.

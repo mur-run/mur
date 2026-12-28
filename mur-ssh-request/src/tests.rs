@@ -310,6 +310,7 @@ fn ssh_is_spawnable_under_any_and_when_listed() {
             allowed_dirs: vec![],
         },
         pty: false,
+        vlc: false,
     };
     for (mode, listed, want) in [
         (SpawnMode::Any, false, true),

@@ -61,7 +61,7 @@ mod grants {
             "ssh -o BatchMode=yes karajan@people.example.edu 'cd /home/web/app && echo --TAIL--; tail -n 120 log'",
             "ssh karajan@people.example.edu sh -s <<'REMOTE'\ncd /home/web/app || exit 1\nps aux | grep php\nREMOTE\n",
             "ssh karajan@people.example.edu \"awk '/2026-09-21/ && /PayslipSend/ {n++} END{print n}' log\"",
-            "ssh -p 2222 karajan@people.example.edu tail -n 50 /var/log/syslog",
+            "ssh -v karajan@people.example.edu tail -n 50 /var/log/syslog",
         ];
         let granted = grant_for("bash", Some(&bash(session[0])), RiskTier::NetworkEgress)
             .key()
@@ -73,6 +73,14 @@ mod grants {
                 "should have been covered by the first answer: {cmd}"
             );
         }
+    }
+
+    /// Another port can be another machine, so the answer does not cover it.
+    #[test]
+    fn a_named_port_is_not_covered_by_the_host_grant() {
+        let cmd = "ssh -p 2222 karajan@people.example.edu tail -n 50 /var/log/syslog";
+        let grant = grant_for("bash", Some(&bash(cmd)), RiskTier::NetworkEgress);
+        assert_eq!(grant.key(), None);
     }
 
     /// The refusal names the tier it refused, not a catch-all.

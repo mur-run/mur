@@ -123,6 +123,7 @@ fn grant_gh(home: &std::path::Path) {
     id.save(&dir).unwrap();
     ChannelDecisionStore::new(home.to_path_buf(), "bot".into(), id, 0)
         .record_checked(&mur_common::hitl::HitlResponse {
+            reviewer_verdict: None,
             hitl_id: "h-1".into(),
             action_hash: ssh_action_hash("bot", &fp('K'), &fp('H')),
             allow: true,

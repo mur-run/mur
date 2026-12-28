@@ -133,6 +133,9 @@ pub struct App {
     /// When a card closed because another window answered it; see
     /// `hitl_elsewhere::swallows`.
     pub hitl_swapped_at: Option<std::time::Instant>,
+    /// The parked call `/approve` last showed in full, and its hash. Only
+    /// this one can be approved.
+    pub approve_shown: Option<(String, String)>,
     /// #2770: the last request `expire_stale_hitl` retired unanswered. If the
     /// runtime's `tool/approval_extended` for it arrives after all, the
     /// request is still live there, so `extend_hitl` puts it back on screen
@@ -144,6 +147,12 @@ pub struct App {
     /// confirm with Enter. Reset to 0 (`Yes`, this call only) on every new
     /// gate, so the row under a reflex Enter is always the narrowest one.
     pub hitl_selected: usize,
+    /// The gate whose session-answer limits the last frame showed whole.
+    pub(super) hitl_scope_shown: Option<super::ui::ScopeShown>,
+    /// The card and draft a row was last chosen for; see `hitl::HitlPick`.
+    pub hitl_pick: Option<super::hitl::HitlPick>,
+    /// The card whose "Enter did nothing" hint was already shown.
+    pub hitl_enter_hinted: Option<String>,
     /// Who answers the gate in `hitl` (P3b-§10): the attached agent's own
     /// turn, or a review member's, whose decision goes to `review_gate`.
     pub hitl_origin: crate::cmd::fleet::review::murmur::bridge::HitlOrigin,
@@ -178,6 +187,8 @@ pub struct App {
     /// Tools the user marked "always allow" for THIS session via the HITL
     /// modal's `[a]` key. Same lifetime rules as `auto_approve`.
     pub session_tool_allow: HashSet<String>,
+    /// The `mur pty` terminals this window saw being opened.
+    pub terminals: mur_common::pty_session::terminals::Terminals,
     /// Set once we've warned the user that session writes are failing, so the
     /// warning isn't repeated every turn.
     persist_warned: bool,
@@ -269,6 +280,12 @@ pub struct App {
     /// Bumped by `/new` and a channel switch, so a job knows which
     /// conversation it started in.
     pub session_epoch: u64,
+    /// Turns this pane has started, so a late answer can tell that one was
+    /// sent since it was asked for, even when that turn is already over.
+    pub turns_begun: u64,
+    /// A turn was running here when the transcript was read, so its reply may
+    /// be missing from it.
+    pub loaded_mid_turn: bool,
     /// Armed-at for the quit confirmation while background jobs run.
     pub jobs_quit_armed_at: Option<std::time::Instant>,
     /// Title for the full-screen overlay; `None` shows "transcript".
@@ -295,9 +312,16 @@ pub struct App {
     /// True while the terminal is focused. Driven by crossterm focus events;
     /// used to suppress notifications while the user is watching.
     pub focused: bool,
+    /// False from a `--resume` until the user does something here or the
+    /// terminal reports focus: `focused` is only assumed at startup, and a
+    /// pane opened in the background must not count as read.
+    pub attended: bool,
     /// Wall-clock instant when the current agent turn began (set in
     /// `begin_user_turn`, cleared in `finish_agent_turn` / `fail_turn`).
     pub turn_started: Option<std::time::Instant>,
+    /// The current turn has not started: it waits for an earlier turn in this
+    /// conversation. Only meaningful while `streaming`.
+    pub turn_queued: bool,
     /// Fingerprint of the open-item set the user was last told about, so the
     /// end-of-turn notice fires on change rather than on every turn.
     pub open_items_fp: Option<u64>,
@@ -492,8 +516,12 @@ impl App {
             hitl_queue: std::collections::VecDeque::new(),
             hitl_resolved_at: None,
             hitl_swapped_at: None,
+            approve_shown: None,
             hitl_lapsed: None,
             hitl_selected: 0,
+            hitl_scope_shown: None,
+            hitl_pick: None,
+            hitl_enter_hinted: None,
             hitl_origin: crate::cmd::fleet::review::murmur::bridge::HitlOrigin::Own,
             review_gate: Default::default(),
             session,
@@ -507,6 +535,7 @@ impl App {
             should_quit: false,
             auto_approve: true,
             session_tool_allow: HashSet::new(),
+            terminals: Default::default(),
             persist_warned: false,
             #[cfg(test)]
             _test_home: None,
@@ -537,6 +566,8 @@ impl App {
             jobs: Default::default(),
             bg_turns: Default::default(),
             session_epoch: 0,
+            turns_begun: 0,
+            loaded_mid_turn: false,
             jobs_quit_armed_at: None,
             overlay_title: None,
             last_sent: None,
@@ -549,7 +580,9 @@ impl App {
             // FocusLost. (Terminals that don't report focus stay `true` → no
             // notifications, which is the safe default.)
             focused: true,
+            attended: true,
             turn_started: None,
+            turn_queued: false,
             open_items_fp: None,
             session_in: 0,
             session_out: 0,

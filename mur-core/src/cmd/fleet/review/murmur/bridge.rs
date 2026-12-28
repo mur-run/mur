@@ -53,10 +53,11 @@ pub enum DriverReq {
         member: String,
     },
     /// A gated tool call raised inside a member's turn: one request per call
-    /// (#1759). `reply` is allow / deny.
+    /// (#1759). `reply` is allow / deny. The request is boxed: it dwarfs every
+    /// other variant.
     Hitl {
         member: String,
-        req: HitlRequest,
+        req: Box<HitlRequest>,
         reply: Reply<bool>,
     },
 }

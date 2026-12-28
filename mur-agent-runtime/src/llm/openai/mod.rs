@@ -121,6 +121,14 @@ impl OpenAiClient {
         }
     }
 
+    /// `error` without this client's key or the secrets in its base URL.
+    fn mask(&self, error: LlmError) -> LlmError {
+        match &self.auth {
+            OpenAiAuth::Bearer(key) => error.masked(&self.base_url, &[key]),
+            OpenAiAuth::None => error.masked(&self.base_url, &[]),
+        }
+    }
+
     /// Convenience constructor reading API key from `OPENAI_API_KEY` and base
     /// URL from `OPENAI_BASE_URL` (defaults to api.openai.com/v1).
     pub fn from_env(model: String) -> Result<Self, LlmError> {
@@ -434,7 +442,7 @@ impl LlmClient for OpenAiClient {
         if !status.is_success() {
             let headers = resp.headers().clone();
             let body_text = resp.text().await.unwrap_or_default();
-            return Err(map_openai_error(status.as_u16(), &body_text, &headers));
+            return Err(self.mask(map_openai_error(status.as_u16(), &body_text, &headers)));
         }
         let v: serde_json::Value = resp.json().await.map_err(|e| LlmError::from_reqwest(&e))?;
 
@@ -504,7 +512,7 @@ impl LlmClient for OpenAiClient {
         if !status.is_success() {
             let headers = resp.headers().clone();
             let body = resp.text().await.unwrap_or_default();
-            return Err(map_openai_error(status.as_u16(), &body, &headers));
+            return Err(self.mask(map_openai_error(status.as_u16(), &body, &headers)));
         }
 
         // OpenAI streams Server-Sent Events: `data: {json}\n\n`, ending with

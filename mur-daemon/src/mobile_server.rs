@@ -542,11 +542,14 @@ async fn handle_agent_turn(
 
     let home = state.mur_home.clone();
     let agent_c = agent.to_string();
+    let target = channel_id.clone();
     let dialed = tokio::task::spawn_blocking(move || {
+        mur_core::mobile::check_turn_channel(&home, target.as_deref())?;
         dial_method(&home, &agent_c, &method, params, DialMode::Auto)
     })
     .await;
 
+    let declined = matches!(&dialed, Ok(Ok(task)) if mur_core::mobile::task_declined(task));
     let reply_text = match dialed {
         Ok(Ok(value)) => extract_reply_text(&value),
         Ok(Err(e)) => format!("[error] {e}"),
@@ -566,6 +569,7 @@ async fn handle_agent_turn(
             channel_id.as_deref(),
             user_text,
             &reply_text,
+            declined,
         );
     }
     if send_frame(

@@ -39,7 +39,8 @@ pub(super) fn classify_builtin(name: &str) -> Option<Effect> {
         ask::ASK, bash::BASH, bash_control, browser_request::BROWSER_REQUEST, edit_file::EDIT_FILE,
         fleet_propose::FLEET_PROPOSE, fleet_run::FLEET_RUN, git_push, open_item::OPEN_ITEM,
         parallel_jobs::PARALLEL_JOBS, read_file::READ_FILE, recall::RECALL, remember::REMEMBER,
-        remind::REMIND, ssh_request::SSH_REQUEST, suggest::SUGGEST_REPLIES, write_file::WRITE_FILE,
+        remind::REMIND, ssh_request::SSH_REQUEST, suggest::SUGGEST_REPLIES, watch,
+        write_file::WRITE_FILE,
     };
     use mur_common::proposal::PROPOSE_TOOL;
     Some(match name {
@@ -56,6 +57,7 @@ pub(super) fn classify_builtin(name: &str) -> Option<Effect> {
         | FLEET_PROPOSE
         | PARALLEL_JOBS
         | ASK
+        | watch::WATCH_START
         | git_push::GIT_PUSH_REQUEST
         | git_push::GIT_PUSH_CANCEL => Effect::SideEffect,
         READ_FILE
@@ -63,6 +65,9 @@ pub(super) fn classify_builtin(name: &str) -> Option<Effect> {
         | SUGGEST_REPLIES
         | PROPOSE_TOOL
         | git_push::GIT_PUSH_STATUS
+        | watch::WATCH_STOP
+        | watch::WATCH_MUTE
+        | watch::WATCH_STATUS
         | bash_control::BASH_WAIT => Effect::ReadOnly,
         _ => return None,
     })

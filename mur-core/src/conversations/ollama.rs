@@ -8,9 +8,13 @@
 
 use anyhow::{Context, Result, anyhow};
 use futures::stream::{Stream, StreamExt};
+use mur_agent_runtime::sandbox::reqwest_guard::{error_body, error_reply, json_reply, url_origin};
 use serde::{Deserialize, Serialize};
 use std::pin::Pin;
 use std::time::Duration;
+
+use super::backend::CUT_OFF;
+use super::utf8_chunks::utf8_chunks;
 
 /// Embedding-side mock mode. `generate()`/`generate_stream()` still branch
 /// on `mock_from_env()` for their canned responses.
@@ -95,6 +99,9 @@ pub struct GenerateOptions {
 pub struct GenerateResponse {
     pub response: String,
     pub done: bool,
+    /// Why generation ended (`stop`, `length`, …); absent on old servers.
+    #[serde(default)]
+    pub done_reason: Option<String>,
     pub model: String,
     #[serde(default)]
     pub prompt_eval_count: u64,
@@ -103,14 +110,29 @@ pub struct GenerateResponse {
 }
 
 /// One chunk yielded by `OllamaClient::generate_stream`. `delta` is the
-/// incremental text payload (may be empty on the final chunk). `usage` is
-/// `Some` ONLY on the final chunk that Ollama emits with `done:true` and
-/// non-zero eval counts.
-#[derive(Debug, Clone)]
+/// incremental text payload (may be empty on the final chunk). The other
+/// fields are set ONLY on the final chunk, the line with `done:true`.
+#[derive(Debug, Clone, Default)]
 pub struct OllamaStreamChunk {
     pub delta: String,
-    /// Some on the final chunk only (when Ollama emits done:true with eval counts).
+    /// `None` also on a final line without eval counts.
     pub usage: Option<OllamaUsage>,
+    /// See [`GenerateResponse::done_reason`].
+    pub done_reason: Option<String>,
+}
+
+impl From<GenerateResponse> for OllamaStreamChunk {
+    fn from(line: GenerateResponse) -> Self {
+        let counted = line.done && (line.prompt_eval_count > 0 || line.eval_count > 0);
+        Self {
+            delta: line.response,
+            usage: counted.then_some(OllamaUsage {
+                prompt_eval_count: line.prompt_eval_count,
+                eval_count: line.eval_count,
+            }),
+            done_reason: line.done_reason.filter(|_| line.done),
+        }
+    }
 }
 
 /// Token-counting fields surfaced from Ollama's final NDJSON line.
@@ -167,13 +189,14 @@ impl OllamaClient {
             .json(&req)
             .send()
             .await
-            .with_context(|| format!("POST {url}"))?;
+            .map_err(reqwest::Error::without_url)
+            .with_context(|| format!("calling the Ollama generate API at {}", url_origin(&url)))?;
         if !resp.status().is_success() {
             let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
+            let body = error_reply(resp, &self.endpoint, &[]).await;
             return Err(anyhow!("ollama {status}: {body}"));
         }
-        Ok(resp.json::<GenerateResponse>().await?)
+        json_reply(resp, &self.endpoint, &[]).await
     }
 
     pub async fn generate_stream(
@@ -189,7 +212,7 @@ impl OllamaClient {
                 .split_inclusive(' ')
                 .map(|s| OllamaStreamChunk {
                     delta: s.to_string(),
-                    usage: None,
+                    ..Default::default()
                 })
                 .collect();
             let stream = futures::stream::iter(tokens.into_iter().map(Ok));
@@ -204,15 +227,17 @@ impl OllamaClient {
             .json(&req)
             .send()
             .await
-            .with_context(|| format!("POST {url}"))?;
+            .map_err(reqwest::Error::without_url)
+            .with_context(|| format!("calling the Ollama generate API at {}", url_origin(&url)))?;
         if !resp.status().is_success() {
             let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
+            let body = error_reply(resp, &self.endpoint, &[]).await;
             return Err(anyhow!("ollama {status}: {body}"));
         }
-        let byte_stream = resp.bytes_stream();
+        // Fused: the loop polls again after the end to read the last line.
+        let text_stream = utf8_chunks(resp.bytes_stream()).fuse();
         let token_stream = futures::stream::unfold(
-            (byte_stream, String::new(), false),
+            (text_stream, String::new(), false),
             |(mut inner, mut buf, done)| async move {
                 if done {
                     return None;
@@ -226,34 +251,13 @@ impl OllamaClient {
                             continue;
                         }
                         match serde_json::from_str::<GenerateResponse>(trimmed) {
-                            Ok(v) => {
-                                // Final line with eval counts → emit one
-                                // usage-bearing chunk and end the stream.
-                                if v.done && (v.prompt_eval_count > 0 || v.eval_count > 0) {
-                                    let usage = OllamaUsage {
-                                        prompt_eval_count: v.prompt_eval_count,
-                                        eval_count: v.eval_count,
-                                    };
-                                    return Some((
-                                        Ok(OllamaStreamChunk {
-                                            delta: v.response,
-                                            usage: Some(usage),
-                                        }),
-                                        (inner, buf, true),
-                                    ));
-                                }
-                                if !v.response.is_empty() {
-                                    return Some((
-                                        Ok(OllamaStreamChunk {
-                                            delta: v.response,
-                                            usage: None,
-                                        }),
-                                        (inner, buf, false),
-                                    ));
-                                }
-                                // Empty response, no usage — keep draining.
-                                continue;
+                            // Only `done` marks the end: the counts and the
+                            // reason may both be missing.
+                            Ok(v) if v.done || !v.response.is_empty() => {
+                                let done = v.done;
+                                return Some((Ok(v.into()), (inner, buf, done)));
                             }
+                            Ok(_) => continue,
                             Err(e) => {
                                 return Some((Err(e.into()), (inner, buf, true)));
                             }
@@ -261,50 +265,33 @@ impl OllamaClient {
                     }
                     // Need more bytes.
                     match inner.next().await {
-                        Some(Ok(bytes)) => match std::str::from_utf8(&bytes) {
-                            Ok(s) => buf.push_str(s),
+                        Some(Ok(text)) => match text {
+                            Ok(s) => buf.push_str(&s),
                             Err(e) => {
                                 return Some((Err(e.into()), (inner, buf, true)));
                             }
                         },
                         Some(Err(e)) => {
-                            return Some((Err(e.into()), (inner, buf, true)));
+                            return Some((Err(e.without_url().into()), (inner, buf, true)));
                         }
                         None => {
-                            // EOF: if anything remains, flush it as a final record.
-                            let trimmed = buf.trim();
-                            if trimmed.is_empty() {
-                                return None;
+                            // The last line may lack only its line end: add it
+                            // and read the line like any other.
+                            if !buf.trim().is_empty() {
+                                buf.push('\n');
+                                continue;
                             }
-                            let result: Result<OllamaStreamChunk> =
-                                match serde_json::from_str::<GenerateResponse>(trimmed) {
-                                    Ok(v) => {
-                                        if v.done && (v.prompt_eval_count > 0 || v.eval_count > 0) {
-                                            Ok(OllamaStreamChunk {
-                                                delta: v.response,
-                                                usage: Some(OllamaUsage {
-                                                    prompt_eval_count: v.prompt_eval_count,
-                                                    eval_count: v.eval_count,
-                                                }),
-                                            })
-                                        } else if !v.response.is_empty() {
-                                            Ok(OllamaStreamChunk {
-                                                delta: v.response,
-                                                usage: None,
-                                            })
-                                        } else {
-                                            return None;
-                                        }
-                                    }
-                                    Err(e) => Err(e.into()),
-                                };
-                            return Some((result, (inner, String::new(), true)));
+                            return Some((Err(anyhow!(CUT_OFF)), (inner, buf, true)));
                         }
                     }
                 }
             },
         );
-        Ok(Box::pin(token_stream))
+        // The parser's message quotes a value of the wrong type.
+        let endpoint = self.endpoint.clone();
+        Ok(Box::pin(token_stream.map(move |chunk| {
+            chunk.map_err(|e| anyhow!(error_body(&format!("{e:#}"), &endpoint, &[])))
+        })))
     }
 }
 
@@ -390,11 +377,21 @@ pub(crate) fn mock_generate(req: &GenerateRequest<'_>) -> GenerateResponse {
     GenerateResponse {
         response,
         done: true,
+        done_reason: None,
         model: req.model.to_string(),
         prompt_eval_count: 10,
         eval_count: 20,
     }
 }
+
+#[cfg(test)]
+mod error_tests;
+
+#[cfg(test)]
+mod stream_end_tests;
+
+#[cfg(test)]
+mod secret_tests;
 
 #[cfg(test)]
 mod tests {
@@ -454,97 +451,6 @@ mod tests {
         };
         let r = client.generate(req).await;
         assert!(r.is_err());
-    }
-
-    #[tokio::test]
-    async fn stream_parser_joins_split_lines() {
-        // Simulate bytes_stream yielding chunks that split a JSON record mid-line.
-        // Chunk A ends with {"response":"hello, chunk B starts with ","done":false...}\n
-        // The key point: a single JSON record {"response":"hello","done":false,"model":"m"}
-        // is split across two chunks. Without buffering, the parser would fail or drop tokens.
-        let chunks: Vec<Result<Vec<u8>, anyhow::Error>> = vec![
-            Ok(br#"{"response":"hel"#.to_vec()),
-            Ok(br#"lo","done":false,"model":"m"}"#.to_vec()),
-            Ok(b"\n".to_vec()),
-            Ok(br#"{"response":"world","done":true,"model":"m"}"#.to_vec()),
-            Ok(b"\n".to_vec()),
-        ];
-        let byte_stream = futures::stream::iter(chunks);
-        // Replicate the unfold logic from generate_stream.
-        let token_stream: Pin<Box<dyn Stream<Item = Result<OllamaStreamChunk>> + Send>> =
-            Box::pin(futures::stream::unfold(
-                (byte_stream, String::new(), false),
-                |(mut inner, mut buf, done)| async move {
-                    if done {
-                        return None;
-                    }
-                    loop {
-                        if let Some(nl) = buf.find('\n') {
-                            let line: String = buf.drain(..=nl).collect();
-                            let trimmed = line.trim();
-                            if trimmed.is_empty() {
-                                continue;
-                            }
-                            match serde_json::from_str::<GenerateResponse>(trimmed) {
-                                Ok(v) => {
-                                    if !v.response.is_empty() {
-                                        return Some((
-                                            Ok(OllamaStreamChunk {
-                                                delta: v.response,
-                                                usage: None,
-                                            }),
-                                            (inner, buf, false),
-                                        ));
-                                    }
-                                    continue;
-                                }
-                                Err(e) => {
-                                    return Some((Err(anyhow::anyhow!(e)), (inner, buf, true)));
-                                }
-                            }
-                        }
-                        match inner.next().await {
-                            Some(Ok(bytes)) => match std::str::from_utf8(&bytes) {
-                                Ok(s) => buf.push_str(s),
-                                Err(e) => {
-                                    return Some((Err(anyhow::anyhow!(e)), (inner, buf, true)));
-                                }
-                            },
-                            Some(Err(e)) => {
-                                return Some((Err(e), (inner, buf, true)));
-                            }
-                            None => {
-                                let trimmed = buf.trim();
-                                if trimmed.is_empty() {
-                                    return None;
-                                }
-                                let result: Result<OllamaStreamChunk> =
-                                    match serde_json::from_str::<GenerateResponse>(trimmed) {
-                                        Ok(v) if !v.response.is_empty() => Ok(OllamaStreamChunk {
-                                            delta: v.response,
-                                            usage: None,
-                                        }),
-                                        Ok(_) => return None,
-                                        Err(e) => Err(anyhow::anyhow!(e)),
-                                    };
-                                return Some((result, (inner, String::new(), true)));
-                            }
-                        }
-                    }
-                },
-            ));
-        // Collect the tokens and verify they match expected order.
-        // The test demonstrates that even though the first JSON record is split
-        // across chunks A and B, both tokens ("hello" and "world") are correctly extracted.
-        let mut tokens = Vec::new();
-        futures::pin_mut!(token_stream);
-        while let Some(result) = token_stream.next().await {
-            match result {
-                Ok(chunk) => tokens.push(chunk.delta),
-                Err(e) => panic!("unexpected error: {}", e),
-            }
-        }
-        assert_eq!(tokens, vec!["hello", "world"]);
     }
 
     #[test]

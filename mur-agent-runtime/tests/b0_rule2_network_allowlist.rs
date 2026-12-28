@@ -37,6 +37,7 @@ fn ent_with_outbound(mode: NetworkOutboundMode, allow: Vec<String>) -> Entitleme
                 allowed_dirs: vec![],
             },
             pty: false,
+            vlc: false,
         },
         syscalls: SyscallsEntitlement::default(),
         limits: LimitsEntitlement::default(),

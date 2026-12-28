@@ -260,6 +260,12 @@ pub struct ProcessesEntitlement {
     /// closed either way. Read the agent-PTY design before widening.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pty: bool,
+    /// Allow controlling VLC through the runtime's VLC broker. Off by
+    /// default. VLC runs outside the sandbox and its HTTP interface can list
+    /// directories and run stream-output commands, so the agent never gets
+    /// the interface or its password, only the broker's fixed operations.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub vlc: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

@@ -80,6 +80,12 @@ pub fn cmd_turn_undo(name: &str, turn: &str, dry_run: bool, yes: bool) -> Result
         println!("aborted");
         return Ok(());
     }
+    // Before the restore, like `hitl undo`: asking is the evidence, whether or
+    // not the restore works.
+    let home = resolve_mur_home()?;
+    for line in super::hitl_reviewer::trip_for_undone_turn(&home, &canonical, &m.turn) {
+        eprintln!("{line}");
+    }
     let report = store.undo(&mut m)?;
     println!(
         "undone turn '{}': {} restored, {} removed, {} skipped",

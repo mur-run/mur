@@ -17,8 +17,7 @@
 
 use std::path::{Path, PathBuf};
 
-/// git runs this through `sh -c` in place of `ssh`.
-pub const GIT_SSH_COMMAND_ENV: &str = "GIT_SSH_COMMAND";
+pub use mur_common::pinned_ssh::GIT_SSH_COMMAND_ENV;
 /// bash (≥ 4.3 and Apple's patched 3.2) imports `BASH_FUNC_<name>%%` as a
 /// function named `<name>`.
 pub const BASH_FUNC_SSH_ENV: &str = "BASH_FUNC_ssh%%";
@@ -35,11 +34,12 @@ pub const SSH_BIN: &str = "ssh";
 pub struct SshClientEnv {
     real_ssh: PathBuf,
     known_hosts: PathBuf,
+    pinned_args: Vec<String>,
 }
 
 impl SshClientEnv {
     /// `None` when no executable `ssh` is in `exec_dirs`, or when a path
-    /// cannot be expressed in an ssh `-o` value (see [`ssh_quote`]).
+    /// cannot be expressed in an ssh `-o` value.
     pub fn resolve(agent_home: &Path, exec_dirs: &[PathBuf]) -> Option<Self> {
         let real_ssh = resolve_real_ssh(exec_dirs)?;
         Self::with_paths(real_ssh, mur_common::agent::known_hosts_path(agent_home))
@@ -57,40 +57,18 @@ impl SshClientEnv {
     }
 
     fn with_paths(real_ssh: PathBuf, known_hosts: PathBuf) -> Option<Self> {
-        ssh_quote(&known_hosts)?;
+        let pinned_args = mur_common::pinned_ssh::pinned_args(&known_hosts)?;
         Some(Self {
             real_ssh,
             known_hosts,
+            pinned_args,
         })
     }
 
-    /// Arguments placed before the caller's. Order is fixed: for `-o`,
-    /// OpenSSH keeps the first value it sees and command-line `-o` beats any
-    /// `-F` file, so a later caller `-o` or `-F` cannot change these.
-    pub fn pinned_args(&self) -> Vec<String> {
-        let kh = ssh_quote(&self.known_hosts).expect("checked in with_paths");
-        vec![
-            "-o".into(),
-            format!("UserKnownHostsFile={kh}"),
-            "-o".into(),
-            "GlobalKnownHostsFile=none".into(),
-            "-o".into(),
-            "StrictHostKeyChecking=yes".into(),
-            "-o".into(),
-            "UpdateHostKeys=no".into(),
-            "-o".into(),
-            "IdentityFile=none".into(),
-            "-o".into(),
-            "BatchMode=yes".into(),
-            "-F".into(),
-            "none".into(),
-        ]
-    }
-
-    /// Real ssh plus [`Self::pinned_args`], each word shell-quoted.
+    /// Real ssh plus the pinned arguments, each word shell-quoted.
     fn command_line(&self) -> String {
         std::iter::once(self.real_ssh.to_string_lossy().into_owned())
-            .chain(self.pinned_args())
+            .chain(self.pinned_args.iter().cloned())
             .map(|w| shell_escape::unix::escape(w.into()).into_owned())
             .collect::<Vec<_>>()
             .join(" ")
@@ -115,12 +93,23 @@ impl SshClientEnv {
     }
 }
 
-/// First `dir/ssh` that is an executable regular file. Searched in the seal's
+/// The `dir/ssh` that is an executable regular file: a system one if there is
+/// one, since `mur pty start` accepts no other, else the first. Searched in the seal's
 /// exec dirs, not the inherited `PATH`, so the pick is one the seal permits.
 pub fn resolve_real_ssh(dirs: &[PathBuf]) -> Option<PathBuf> {
-    dirs.iter()
+    let found: Vec<PathBuf> = dirs
+        .iter()
         .map(|d| d.join(SSH_BIN))
-        .find(|p| is_executable_file(p))
+        .filter(|p| is_executable_file(p))
+        .collect();
+    #[cfg(unix)]
+    if let Some(p) = found
+        .iter()
+        .find(|p| mur_common::pinned_ssh::is_system_ssh(p))
+    {
+        return Some(p.clone());
+    }
+    found.into_iter().next()
 }
 
 #[cfg(unix)]
@@ -132,15 +121,6 @@ fn is_executable_file(p: &Path) -> bool {
 #[cfg(not(unix))]
 fn is_executable_file(p: &Path) -> bool {
     p.is_file()
-}
-
-/// A path as one ssh `-o` value. ssh splits `-o` values itself and lists of
-/// files are space-separated, so the path is wrapped in `"`. Measured: a bare
-/// `'` gives `invalid quotes`; inside `"` a space or `'` is kept. A `"` in the
-/// path is rejected however it is quoted, so that path yields `None`.
-fn ssh_quote(p: &Path) -> Option<String> {
-    let s = p.to_string_lossy();
-    (!s.contains('"')).then(|| format!("\"{s}\""))
 }
 
 #[cfg(test)]
@@ -155,41 +135,11 @@ mod tests {
         .unwrap()
     }
 
-    /// Expected `-o` value, built with the platform separator so the test
-    /// holds on Windows too (`Path::join` gives `\` there).
-    fn ukhf(home: &str) -> String {
-        let kh = mur_common::agent::known_hosts_path(Path::new(home));
-        format!("UserKnownHostsFile=\"{}\"", kh.display())
-    }
-
-    #[test]
-    fn pinned_args_order_is_fixed() {
-        assert_eq!(
-            env("/a").pinned_args(),
-            [
-                "-o",
-                ukhf("/a").as_str(),
-                "-o",
-                "GlobalKnownHostsFile=none",
-                "-o",
-                "StrictHostKeyChecking=yes",
-                "-o",
-                "UpdateHostKeys=no",
-                "-o",
-                "IdentityFile=none",
-                "-o",
-                "BatchMode=yes",
-                "-F",
-                "none",
-            ]
-        );
-    }
-
     #[test]
     fn no_identities_only() {
         assert!(
             !env("/a")
-                .pinned_args()
+                .pinned_args
                 .iter()
                 .any(|a| a.contains("IdentitiesOnly"))
         );
@@ -206,15 +156,17 @@ mod tests {
         assert!(fn_v.contains(&git_v));
     }
 
+    /// `mur pty start -- ssh …` accepts only what this check accepts.
+    #[cfg(unix)]
     #[test]
-    fn awkward_home_round_trips_through_shell_words() {
-        let e = env("/x y/it's");
-        let [(_, git_v), _] = e.env_pairs();
-        let argv = shell_words::split(&git_v).unwrap();
-        let mut want = vec!["/usr/bin/ssh".to_string()];
-        want.extend(e.pinned_args());
-        assert_eq!(argv, want);
-        assert_eq!(argv[2], ukhf("/x y/it's"));
+    fn the_line_we_hand_out_is_the_line_the_holder_accepts() {
+        for mur_home in ["/a", "/x y/it's"] {
+            let e = env(&format!("{mur_home}/agents/bot"));
+            let [(_, git_v), _] = e.env_pairs();
+            let argv = mur_common::pinned_ssh::verify(&git_v, mur_home.as_ref()).unwrap();
+            assert_eq!(argv[0], "/usr/bin/ssh");
+            assert_eq!(argv[1..], e.pinned_args);
+        }
     }
 
     #[test]

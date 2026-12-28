@@ -67,9 +67,6 @@ impl TaskRunner {
         self.record_input(&id, &spec.input);
         self.registry
             .begin(&id, spec.context_task_id.as_deref(), TaskState::Working);
-        // The id may be one an earlier turn used; its spend is not this turn's.
-        // After `begin`, so the earlier turn never looks ended but usage-less.
-        self.task_usage.remove(&id);
 
         // Register a cancel signal so `tasks/cancel{id}` can abort this in-flight
         // generation. Mirrors `start_async`, but for the inline return-value path.
@@ -94,7 +91,7 @@ impl TaskRunner {
         // failed task carrying the §7 code; nothing is remembered.
         let (channel_turn, channel) = match &spec.channel {
             Some(ctx) => match self
-                .admit_channel_turn(ctx, &text_of(&spec.input), &mut rx_cancel)
+                .admit_channel_turn(&id, ctx, &text_of(&spec.input), &mut rx_cancel)
                 .await
             {
                 None => return self.cancelled_before_admission(id, ctx, spec.input).await,
@@ -154,6 +151,7 @@ impl TaskRunner {
         // Eager, before the prompt names the working directory: the model
         // must be handed the track path, never the project (spec §4.1).
         self.begin_turn_track(&id).await;
+        let shim_calls = crate::hitl::shim_ticket::TurnCalls::default();
         let generation = async {
             // Inside the cancellable future: re-listing a server that never
             // answers must not outlive a `tasks/cancel` (the re-list is also
@@ -184,7 +182,7 @@ impl TaskRunner {
                         .unwrap_or_else(|_| "mur-agent-runtime".to_string());
                     // Revoked when `ticket` drops at the end of this arm —
                     // success, error and cancellation alike.
-                    let ticket = self.shim_trust.issue(&id);
+                    let ticket = self.shim_trust.issue_for(&id, shim_calls.clone());
                     let reply = crate::cli_spawn::run_turn(crate::cli_spawn::SpawnRequest {
                         backend,
                         ticket: Some(&ticket),
@@ -290,6 +288,16 @@ impl TaskRunner {
             _ = &mut rx_cancel => None,
         };
 
+        // A cancel stops the jobs it finds before it signals, so the turn may
+        // have started more since. The generation is dropped by now and starts
+        // no others; a CLI's tool calls run outside it, so they are stopped
+        // first. Before the sweep: a job may be writing in the track. A drain
+        // ends jobs itself, on a budget this wait would overrun.
+        if result.is_none() && !self.draining.load(Ordering::SeqCst) {
+            shim_calls.stop().await;
+            self.kill_jobs_of(&id).await;
+        }
+
         // Whatever way the turn ended, its track must not outlive it.
         self.sweep_turn_track(&id).await;
         // Taken on every outcome so the table never grows; only a successful
@@ -348,11 +356,11 @@ impl TaskRunner {
         let now = chrono::Utc::now().to_rfc3339();
         let result = match result {
             None => {
-                // Usage before the terminal state: `tasks/get` reads them
-                // apart, and an ended turn must never look usage-less (#2090).
+                // Usage before the terminal state: a read takes both as they
+                // stand, and an ended turn must never look usage-less (#2090).
                 let mut usage = token_usage();
                 usage[REMEMBERED_KEY] = true.into();
-                self.task_usage.insert(&id, usage.clone());
+                self.registry.usage.insert(&id, usage.clone());
                 // #2071: what ran before the cancel is still the next turn's
                 // context. Before `Cancelled` is set, as with usage.
                 let marker = self.remember_ended_turn(
@@ -362,7 +370,7 @@ impl TaskRunner {
                     &spec.input,
                     crate::turn_ledger::StopKind::Cancelled,
                 );
-                self.settle_background_reply(&id, channel, BackgroundEnd::Stopped, &marker)
+                self.settle_background_reply(&id, channel, BackgroundEnd::Stopped, &marker, false)
                     .await;
                 self.set_state(&id, TaskState::Cancelled);
                 return TaskOutcome::Cancelled(Task {
@@ -384,6 +392,8 @@ impl TaskRunner {
                 // the next send (context.task_id == id) recalls it. The parked
                 // checkpoint is stale once the reply carries the real ledger.
                 self.take_partial_ledger(&id);
+                // Before the artifact rewrite below, which drops the ledger.
+                let declined = ledger_of(&reply).is_some_and(|l| l.stop.is_refusal());
                 let pre_settlement = pre_settlement.unwrap_or_else(|| text_of(&reply));
                 self.remember_turn(
                     &id,
@@ -395,8 +405,14 @@ impl TaskRunner {
                 );
                 // The text the provisional tail holds, so the next turn's
                 // reconcile confirms it instead of dropping it.
-                self.settle_background_reply(&id, channel, BackgroundEnd::Done, &pre_settlement)
-                    .await;
+                self.settle_background_reply(
+                    &id,
+                    channel,
+                    BackgroundEnd::Done,
+                    &pre_settlement,
+                    declined,
+                )
+                .await;
                 // Artifact detection (#715 Part B): when the caller set an
                 // output_artifact_path and the agent wrote to it, replace the
                 // reply with a short path reference and populate Task.artifacts
@@ -441,6 +457,9 @@ impl TaskRunner {
                     usage_obj["stop_reason"] = exit.reason.as_str().into();
                     usage_obj["iterations"] = exit.iterations.into();
                 }
+                if declined {
+                    usage_obj[mur_common::channel::DECLINED_KEY] = true.into();
+                }
                 let mut usage = Some(usage_obj);
                 // Attach artifacts to the task result so callers find them in
                 // the same JSON as the reply (additive: absent on non-artifact
@@ -450,7 +469,7 @@ impl TaskRunner {
                     u["artifacts"] = serde_json::to_value(arts).unwrap_or_default();
                 }
                 if let Some(u) = &usage {
-                    self.task_usage.insert(&id, u.clone());
+                    self.registry.usage.insert(&id, u.clone());
                 }
                 // Only now: an ended turn's usage is already readable (#2090).
                 self.set_state(&id, TaskState::Completed);
@@ -481,7 +500,7 @@ impl TaskRunner {
                 // Threading onto a key the runtime never stored would blank
                 // the conversation, so a client must see this flag first.
                 usage[REMEMBERED_KEY] = true.into();
-                self.task_usage.insert(&id, usage.clone());
+                self.registry.usage.insert(&id, usage.clone());
                 // #2071: a turn that ended in a denied or timed-out approval
                 // (or a provider error) used to vanish from history, so the
                 // next turn had no record of the request or of the work done
@@ -496,7 +515,7 @@ impl TaskRunner {
                         error: err.message.clone(),
                     },
                 );
-                self.settle_background_reply(&id, channel, BackgroundEnd::Failed, &marker)
+                self.settle_background_reply(&id, channel, BackgroundEnd::Failed, &marker, false)
                     .await;
                 self.set_state(&id, end_state_for(&err));
                 TaskOutcome::Failed(Task {
@@ -550,10 +569,10 @@ impl TaskRunner {
         use mur_common::channel::{TURN_STOP_FAILED, turn_ended_marker};
         self.take_cancel_signal(&id);
         let marker = turn_ended_marker(TURN_STOP_FAILED, Some(error));
-        self.settle_background_reply(&id, channel, BackgroundEnd::Failed, &marker)
+        self.settle_background_reply(&id, channel, BackgroundEnd::Failed, &marker, false)
             .await;
         // Before the terminal state, as with every ended turn's usage.
-        self.task_usage.insert_unspent(&id);
+        self.registry.usage.insert_unspent(&id);
         self.set_state(&id, TaskState::Failed);
         TaskOutcome::Failed(failed_task_before_start(Some(id), input, code, error))
     }
@@ -561,12 +580,15 @@ impl TaskRunner {
     /// #2712: a channel turn moved to the background has no client left to
     /// persist its reply, so the runtime writes it. A no-op for every other
     /// turn. Runs before the turn's window closes, which clears the flags.
+    /// `declined`: the model refused after part of the reply was shown. A
+    /// `turn ended:` marker says so itself.
     pub(super) async fn settle_background_reply(
         &self,
         id: &str,
         channel: Option<&ChannelContext>,
         end: BackgroundEnd,
         text: &str,
+        declined: bool,
     ) {
         // Settled on every channel turn, owned or not: from here a move to
         // the background is refused, so the reply cannot fall between us
@@ -589,6 +611,7 @@ impl TaskRunner {
                 end,
                 text: &text,
                 reply_to_seq,
+                declined,
             });
         });
         if let Err(e) = write.await {

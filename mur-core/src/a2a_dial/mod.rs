@@ -86,6 +86,32 @@ pub fn dial_method(
     dial_method_inner(home, agent_name, method, params, mode, None)
 }
 
+/// Send an approval answer (`mur_common::owner_call::ANSWER_METHODS`) to a
+/// running agent, signed as the owner's. Every surface that answers goes
+/// through here, and only for an answer it is itself giving: [`dial_method`]
+/// sends the same methods unsigned, because callers forward to it whatever a
+/// paired phone asked for.
+///
+/// Signing is bound to the on-disk spelling of the agent's name. A token that
+/// cannot be read is not fatal: the answer goes out bare and the runtime's
+/// refusal names the cause.
+pub fn dial_answer(
+    home: &Path,
+    agent_name: &str,
+    method: &str,
+    mut params: Value,
+) -> Result<Value> {
+    let agent = canonicalize_agent_name(home, agent_name);
+    match mur_common::owner_call::attach_answer(&mut params, home, &agent, method) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => return Err(e.into()),
+        Err(e) => {
+            tracing::warn!(error = %e, "could not read the approval token; answering without proof")
+        }
+    }
+    dial_method(home, &agent, method, params, DialMode::RequireRunning)
+}
+
 fn dial_method_inner(
     home: &Path,
     agent_name: &str,

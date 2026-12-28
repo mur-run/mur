@@ -40,6 +40,9 @@ pub struct TurnRecord {
     pub answer: String,
     pub citations: Vec<Citation>,
     pub degraded_to_mode_b: bool,
+    /// See `AskResponse::truncated`. Older records do not have it.
+    #[serde(default)]
+    pub truncated: bool,
     pub rewriter_status: RewriterStatus,
     pub tokens_in: usize,
     pub tokens_out: usize,
@@ -213,11 +216,20 @@ mod tests {
             answer: format!("answer for {q}"),
             citations: vec![],
             degraded_to_mode_b: false,
+            truncated: false,
             rewriter_status: RewriterStatus::Skipped,
             tokens_in: 100,
             tokens_out: 50,
             duration_ms: 1000,
         }
+    }
+
+    #[test]
+    fn a_record_from_before_the_truncated_field_still_loads() {
+        let mut old = serde_json::to_value(dummy_turn(1, "q")).unwrap();
+        old.as_object_mut().unwrap().remove("truncated").unwrap();
+        let turn: TurnRecord = serde_json::from_value(old).unwrap();
+        assert!(!turn.truncated);
     }
 
     #[test]

@@ -8,6 +8,7 @@ fn call(id: &str, channel: Option<&str>, label: &str) -> ParkedCall {
         hitl_id: id.into(),
         tool_name: "bash".into(),
         label: label.into(),
+        detail: None,
         channel_id: channel.map(str::to_string),
     }
 }
@@ -197,4 +198,46 @@ async fn only_a_busy_refusal_looks_up_what_is_waiting() {
         let (_home, mut rx) = send("conversation repairing: c1", as_task);
         assert!(rx.recv().await.is_none(), "as_task={as_task}");
     }
+}
+
+/// Two calls can share a label. Showing one never approves the other.
+#[test]
+fn only_the_call_shown_in_full_can_be_approved() {
+    let mut app = app_in_channel("c1");
+    assert_eq!(seen_hash(&app, "aaa-1"), None);
+    let full = serde_json::json!({
+        "tool_name": "bash",
+        "tool_input": {"command": "git push origin main --force"},
+    });
+    note_shown(&mut app, &call("aaa-1", None, "bash: git"), &full);
+    let text = &app.messages.last().unwrap().text;
+    assert!(text.contains("git push origin main --force"), "{text}");
+    assert_eq!(
+        seen_hash(&app, "aaa-1"),
+        Some(mur_common::hitl::shown::of_call(&full))
+    );
+    assert_eq!(seen_hash(&app, "aaa-2"), None);
+}
+
+#[test]
+fn the_first_approve_says_where_typed_input_goes() {
+    let mut app = app_in_channel("c1");
+    let mut waiting = call("aaa-1", Some("c1"), "bash: mur pty send");
+    waiting.detail = Some("d-9f31c2ab ▸ ls ⏎\nopened with: ssh deploy@prod".into());
+    let full = serde_json::json!({
+        "tool_name": "bash",
+        "tool_input": {"command": "mur pty send d-9f31c2ab ls Enter"},
+    });
+    note_shown(&mut app, &waiting, &full);
+    let text = &app.messages.last().unwrap().text;
+    assert!(text.contains("not approved yet"), "{text}");
+    assert!(text.contains("opened with: ssh deploy@prod"), "{text}");
+}
+
+#[test]
+fn an_allow_without_the_shown_call_is_never_sent() {
+    let home = tempfile::tempdir().unwrap();
+    let c = call("aaa-1", None, "bash: ls");
+    let e = respond(home.path().into(), "a".into(), c, true, None).unwrap_err();
+    assert!(e.contains("not shown in full"), "{e}");
 }

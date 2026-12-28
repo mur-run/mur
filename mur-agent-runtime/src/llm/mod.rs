@@ -166,6 +166,14 @@ pub enum StopReason {
     /// truncated for. See `StreamActivity` and spec
     /// docs/superpowers/specs/2026-09-13-llm-idle-not-total-design.md D6.
     Interrupted,
+    /// The model declined after part of its answer had been streamed. Holds
+    /// the reason, as [`LlmError::SafetyPolicyRejected`] carries it.
+    ///
+    /// Only `generate_stream` returns this, and only with text: the text may
+    /// already be on screen and its tokens are billed, so neither can be
+    /// dropped with an `Err`. Every other refusal is that error. The reply's
+    /// tool calls are never included.
+    Refused(String),
 }
 
 /// Visible marker appended to assistant text when the provider cut the
@@ -297,7 +305,8 @@ pub struct LlmResponse {
     /// smaller. Backends without a cache report the two splits as zero.
     pub input_tokens: u64,
     pub output_tokens: u64,
-    /// Prompt tokens written to the provider cache this call (billed ~1.25x).
+    /// Prompt tokens written to the provider cache this call (billed ~1.25x input,
+    /// 2x under `cache_ttl: 1h`).
     pub cache_creation_input_tokens: u64,
     /// Prompt tokens served from the provider cache this call (billed ~0.1x).
     /// Zero on every call of a turn means caching is silently off — the API
@@ -410,7 +419,9 @@ pub enum LlmError {
     ContextExceeded(String),
     #[error("permission denied ({0}): {1}")]
     PermissionDenied(u16, String),
-    #[error("safety policy rejected: {0}")]
+    /// The model or its provider declined on safety grounds: an HTTP error
+    /// code, or a successful reply whose stop reason is `refusal`.
+    #[error("{prefix}: {0}", prefix = mur_common::channel::MODEL_REFUSED_PREFIX)]
     SafetyPolicyRejected(String),
     /// The endpoint does not serve this model id (HTTP 404). Distinct from
     /// `Http` because the two need opposite handling: a 404 is permanent for
@@ -484,6 +495,39 @@ impl LlmError {
         }
     }
 
+    /// The same error with the server's words made safe to show: a reply may
+    /// repeat the key or the URL it was called with. Call this after the reply
+    /// has been classified, because masking also shortens it.
+    ///
+    /// `InvalidResponse` is left alone. Its text is MUR's own, and the task
+    /// runner matches on it.
+    pub(crate) fn masked(self, base_url: &str, secrets: &[&str]) -> LlmError {
+        let mask =
+            |text: String| crate::sandbox::reqwest_guard::error_body(&text, base_url, secrets);
+        match self {
+            LlmError::Http(text) => LlmError::Http(mask(text)),
+            LlmError::Connect(text) => LlmError::Connect(mask(text)),
+            LlmError::ContextExceeded(text) => LlmError::ContextExceeded(mask(text)),
+            LlmError::PermissionDenied(status, text) => {
+                LlmError::PermissionDenied(status, mask(text))
+            }
+            LlmError::SafetyPolicyRejected(text) => LlmError::SafetyPolicyRejected(mask(text)),
+            LlmError::ModelNotFound(text) => LlmError::ModelNotFound(mask(text)),
+            LlmError::Auth(status, text) => LlmError::Auth(status, mask(text)),
+            LlmError::Rejected(status, text) => LlmError::Rejected(status, mask(text)),
+            LlmError::AllCandidatesFailed { source, summary } => LlmError::AllCandidatesFailed {
+                source: Box::new(source.masked(base_url, secrets)),
+                summary: mask(summary),
+            },
+            LlmError::RateLimit(_)
+            | LlmError::Timeout
+            | LlmError::InvalidResponse(_)
+            | LlmError::MissingSecret(_)
+            | LlmError::ServerError(_)
+            | LlmError::InsufficientCredit => self,
+        }
+    }
+
     /// Map a reqwest transport error into a typed error. Central rule: an
     /// error without an HTTP status is a transport failure (`Connect`,
     /// retry-then-advance) — the server never rendered a verdict, so it can't
@@ -491,12 +535,13 @@ impl LlmError {
     /// URL/body) stay `Http`: that is our own bug, and no other candidate will
     /// like the request any better.
     pub fn from_reqwest(e: &reqwest::Error) -> LlmError {
+        use crate::sandbox::reqwest_guard::error_with_origin;
         if e.is_timeout() {
             LlmError::Timeout
         } else if e.is_builder() {
-            LlmError::Http(e.to_string())
+            LlmError::Http(error_with_origin(e))
         } else {
-            LlmError::Connect(e.to_string())
+            LlmError::Connect(error_with_origin(e))
         }
     }
 }
@@ -638,6 +683,9 @@ pub async fn generate_unattended(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod error_secrets_tests;
 
 #[cfg(test)]
 mod stream_idle_tests;

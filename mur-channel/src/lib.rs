@@ -1,6 +1,7 @@
 //! Unified Channel store: event-sourced JSONL log (source of truth) + (later)
 //! a rebuildable SQLite query index + a file-watcher. Shared by the CLI
 //! (`mur-core`) and the Hub (`mur-hub-gui`).
+pub mod agent_log;
 pub mod anchor;
 pub mod conversation;
 pub mod governance;

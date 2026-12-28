@@ -12,6 +12,7 @@ pub mod reqwest_guard;
 pub mod sealed_exec;
 pub mod search_dirs;
 pub mod ssh_bypass;
+pub mod vlc_broker;
 
 // Unconditional: `partition_write_grants` is shared with sandbox::policy on every
 // platform; only the apply path inside is linux-gated.
@@ -148,8 +149,7 @@ pub fn build_policy(
     if !loopback_ports.is_empty() {
         policy.allow_in_process_proxy_upstream();
     }
-    // …and to write the shared runtime media state it owns (co-watching:
-    // watch.json + VLC snapshot dir), which lives outside agent_home.
+    // …and to write the paths it owns outside agent_home.
     policy.allow_extra_write_paths(extra_write_paths);
     // #2160: judged on the finished policy, so a deny swallowed by a grant
     // added after `from_entitlements` is reported too. macOS carves denies in

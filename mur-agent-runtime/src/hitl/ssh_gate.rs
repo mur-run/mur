@@ -125,10 +125,15 @@ impl SshSignGate {
         };
         let hitl_id = uuid::Uuid::now_v7().to_string();
         let (tx, rx) = oneshot::channel::<HitlDecision>();
-        self.approvals.lock().await.insert(hitl_id.clone(), tx);
         let label = label(ask);
+        let notification = self.notification(&hitl_id, hash, ask);
+        self.approvals.lock().await.insert(
+            hitl_id.clone(),
+            super::WaitingApproval::new(tx, &notification["params"]),
+        );
         let now = chrono::Utc::now();
         self.parking.park(ParkedCall {
+            detail: None,
             hitl_id: hitl_id.clone(),
             task_id: NO_TASK.into(),
             tool_name: SSH_SIGN_TOOL.into(),
@@ -138,12 +143,7 @@ impl SshSignGate {
                 + chrono::Duration::from_std(PENDING_LISTED_FOR).unwrap_or(chrono::Duration::MAX),
             channel_id: None,
         });
-        if self
-            .notifier
-            .send(self.notification(&hitl_id, hash, ask))
-            .await
-            .is_err()
-        {
+        if self.notifier.send(notification).await.is_err() {
             self.approvals.lock().await.remove(&hitl_id);
             self.parking.unpark(&hitl_id);
             release(&self.pending, hash, &done_rx);
@@ -163,6 +163,7 @@ impl SshSignGate {
             if let Ok(d) = &decision {
                 store
                     .record(mur_common::hitl::HitlResponse {
+                        reviewer_verdict: None,
                         hitl_id: hitl_id.clone(),
                         action_hash: hash.clone(),
                         allow: d.allow,

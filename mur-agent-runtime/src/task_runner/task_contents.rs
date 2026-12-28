@@ -84,8 +84,13 @@ impl TaskRunner {
         sink: Option<tokio::sync::mpsc::Sender<crate::llm::StreamDelta>>,
         steer_rx: Option<tokio::sync::mpsc::Receiver<String>>,
     ) -> TaskOutcome {
-        spec.task_id
-            .get_or_insert_with(|| format!("task-{}", uuid::Uuid::now_v7()));
+        let id = spec
+            .task_id
+            .get_or_insert_with(|| format!("task-{}", uuid::Uuid::now_v7()))
+            .clone();
+        // For a turn the runtime starts itself. One a request started has its
+        // id claimed by the handler already, which holds it for longer.
+        let _live = self.live_task_ids.claim(&id);
         let outcome = self.run_sync_inner(spec, sink, steer_rx).await;
         if outcome.was_registered() {
             self.task_contents.put(outcome.task().clone());

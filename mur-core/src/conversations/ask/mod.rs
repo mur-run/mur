@@ -112,6 +112,8 @@ pub struct AskResponse {
     pub citations: Vec<Citation>,
     pub hits_used: Vec<HitInfo>,
     pub degraded_to_mode_b: bool,
+    /// The answer stopped at the token limit, so its end is missing.
+    pub truncated: bool,
     pub tokens_in: usize,
     pub tokens_out: usize,
     pub duration_ms: u64,
@@ -130,6 +132,7 @@ pub enum AskEvent {
         tokens_in: usize,
         tokens_out: usize,
         degraded: bool,
+        truncated: bool,
         duration_ms: u64,
         stage_1b: Option<abstractive::Stage1bStats>,
     },
@@ -159,6 +162,7 @@ pub async fn ask_stream(
                     tokens_in: 0,
                     tokens_out: 0,
                     degraded: false,
+                    truncated: false,
                     duration_ms: start.elapsed().as_millis() as u64,
                     stage_1b: None,
                 };
@@ -188,6 +192,7 @@ pub async fn ask_stream(
                     tokens_in: 0,
                     tokens_out: 0,
                     degraded: false,
+                    truncated: false,
                     duration_ms: start.elapsed().as_millis() as u64,
                     stage_1b: None,
                 };
@@ -202,6 +207,7 @@ pub async fn ask_stream(
                 tokens_in: 0,
                 tokens_out: 0,
                 degraded: false,
+                truncated: false,
                 duration_ms: start.elapsed().as_millis() as u64,
                 stage_1b: None,
             };
@@ -311,6 +317,7 @@ pub async fn ask_stream(
                     tokens_in,
                     tokens_out: 0,
                     degraded: true,
+                    truncated: false,
                     duration_ms: start.elapsed().as_millis() as u64,
                     stage_1b: stage_1b_err,
                 };
@@ -325,10 +332,12 @@ pub async fn ask_stream(
         let mut stream = stream;
         let mut filter = filter;
         let mut tokens_out = 0usize;
+        let mut truncated = false;
         let mut emitted_citations = std::collections::HashSet::new();
         while let Some(next) = stream.next().await {
-            let tok = next?;
-            let filtered = filter.feed(&tok);
+            let chunk = next?;
+            truncated |= chunk.truncated;
+            let filtered = filter.feed(&chunk.delta);
             if !filtered.forwarded.is_empty() {
                 tokens_out += filtered.forwarded.len() / 4 + 1;
                 for c in citations_fired_in(&filtered.forwarded, &citation_events_by_anchor) {
@@ -356,6 +365,7 @@ pub async fn ask_stream(
             tokens_in,
             tokens_out,
             degraded: false,
+            truncated,
             duration_ms: start.elapsed().as_millis() as u64,
             stage_1b: stage_1b_stats.clone(),
         };
@@ -371,6 +381,7 @@ pub async fn ask(req: AskRequest, root_override: Option<&str>) -> Result<AskResp
     let mut citations = Vec::new();
     let mut hits_used = Vec::new();
     let mut degraded = false;
+    let mut truncated = false;
     let mut tokens_in = 0;
     let mut tokens_out = 0;
     let mut duration_ms = 0;
@@ -384,12 +395,14 @@ pub async fn ask(req: AskRequest, root_override: Option<&str>) -> Result<AskResp
                 tokens_in: ti,
                 tokens_out: to,
                 degraded: d,
+                truncated: t,
                 duration_ms: ms,
                 stage_1b: sb,
             } => {
                 tokens_in = ti;
                 tokens_out = to;
                 degraded = d;
+                truncated = t;
                 duration_ms = ms;
                 stage_1b_final = sb;
             }
@@ -401,6 +414,7 @@ pub async fn ask(req: AskRequest, root_override: Option<&str>) -> Result<AskResp
         citations,
         hits_used,
         degraded_to_mode_b: degraded,
+        truncated,
         tokens_in,
         tokens_out,
         duration_ms,
@@ -553,6 +567,7 @@ mod tests {
             citations: vec![],
             hits_used: vec![],
             degraded_to_mode_b: false,
+            truncated: false,
             tokens_in: 0,
             tokens_out: 0,
             duration_ms: 0,
@@ -571,6 +586,7 @@ mod tests {
             citations: vec![],
             hits_used: vec![],
             degraded_to_mode_b: false,
+            truncated: false,
             tokens_in: 0,
             tokens_out: 0,
             duration_ms: 0,

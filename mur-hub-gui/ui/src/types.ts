@@ -307,12 +307,20 @@ export interface HitlRequest {
   timeout_ms: number;
   /** P3: canonical hash of (tool, input, agent); what a remembered decision is keyed on. */
   action_hash?: string;
+  /** Hash of the call as the Hub received it; sent back unchanged with the
+   *  answer, so the agent can tell which call the person was looking at. */
+  shown_hash?: string;
+  /** All that `shown_hash` covers, with hidden and text-reversing characters
+   *  spelled out. The card shows this, never the raw call. */
+  shown_text?: string;
   /** P3: shared by every call of one LLM response. */
   batch_id?: string;
   /** Channel the turn runs in; a session answer is scoped to it. */
   channel_id?: string | null;
   /** What "don't ask again this session" would cover; absent = keep asking. */
-  session_grant?: { key: string; label: string };
+  session_grant?: { key: string; label: string; terminal?: boolean };
+  /** Input to a terminal, decoded: what is typed, then where it goes. */
+  terminal_lines?: string[];
   /** The Hub already allowed this call from a session answer: show, don't ask. */
   auto_allowed?: boolean;
 }
@@ -320,8 +328,12 @@ export interface HitlRequest {
 /** `hitl-approval-needed` payload: legacy single-call fields plus, from a P3 runtime, `calls`. */
 export interface HitlBatchPayload extends HitlRequest {
   calls?: Array<
-    Pick<HitlRequest, "hitl_id" | "tool_name" | "tool_input" | "action_hash" | "session_grant"> & {
+    Pick<
+      HitlRequest,
+      "hitl_id" | "tool_name" | "tool_input" | "action_hash" | "shown_hash" | "shown_text" | "session_grant" | "terminal_lines"
+    > & {
       step_id?: string;
+      prompt?: string;
     }
   >;
 }

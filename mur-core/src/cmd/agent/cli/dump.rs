@@ -5,6 +5,20 @@
 
 use super::app::{ChatMsg, Role};
 use super::step::StepCard;
+use std::io::Write as _;
+use std::path::Path;
+
+/// Write a dump that only its owner can read. The name is predictable and the
+/// temp directory may be shared, so the text goes to a new file that then takes
+/// the name: a link or a file already there is replaced, never written through.
+pub(super) fn save_private(path: &Path, text: &str) -> std::io::Result<()> {
+    let dir = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+    // `tempfile` creates it with mode 0600.
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    file.write_all(text.as_bytes())?;
+    file.persist(path)?;
+    Ok(())
+}
 
 /// The whole visible transcript as plain, unstyled text — tool cards expanded
 /// past the TUI's line caps — for the Ctrl+O scrollback dump.
@@ -52,22 +66,35 @@ pub fn transcript_to_text(messages: &[ChatMsg]) -> String {
 /// The docked panel folds a long call and its no-body form shows none of it;
 /// both point here. The gate commonly opens before its step card exists, so
 /// the card in the transcript above cannot be relied on to carry it — this
-/// section always does. Edits read as their diff; anything else as the
-/// pretty-printed input, uncapped.
-pub fn pending_request_text(req: &super::stream::HitlRequest) -> String {
-    let mut s = format!("\n⏳ awaiting approval: {}\n", req.tool_name);
-    if let Some(diff) = super::diff::edit_diff_text(&req.tool_name, &req.tool_input) {
-        for l in diff {
-            s.push_str("  ");
-            s.push_str(&l);
-            s.push('\n');
+/// section always does. It prints everything the answer is signed for; an
+/// edit also gets its diff first, which is easier to read. What the panel says
+/// about a terminal comes last, under a heading the call's own lines, which
+/// are indented, cannot imitate.
+pub(super) fn pending_request_text(
+    req: &super::stream::HitlRequest,
+    terminals: &mur_common::pty_session::terminals::Terminals,
+    origin: crate::cmd::fleet::review::murmur::bridge::HitlOrigin,
+) -> String {
+    use mur_common::hitl::shown;
+    let mut s = format!(
+        "\n⏳ awaiting approval: {}\n",
+        shown::inline(&req.tool_name)
+    );
+    for l in super::diff::edit_diff_text(&req.tool_name, &req.tool_input)
+        .into_iter()
+        .flatten()
+    {
+        s.push_str(&format!("  {}\n", shown::inline(&l)));
+    }
+    for l in shown::render(&req.call).lines() {
+        s.push_str(&format!("  {l}\n"));
+    }
+    let notes = super::ui::Notes::of(req, terminals, origin);
+    for (i, l) in notes.lines().enumerate() {
+        if i == 0 {
+            s.push_str("about this terminal:\n");
         }
-    } else if let Ok(pretty) = serde_json::to_string_pretty(&req.tool_input) {
-        for l in pretty.lines() {
-            s.push_str("  ");
-            s.push_str(l);
-            s.push('\n');
-        }
+        s.push_str(&format!("  {}\n", shown::inline(l)));
     }
     s
 }
@@ -124,6 +151,24 @@ mod tests {
     use super::transcript_to_text;
     use crate::cmd::agent::cli::app::{ChatMsg, Role};
     use crate::cmd::agent::cli::step::{CallOutcome, StepCard};
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dump_is_private_and_never_follows_a_link() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let (victim, path) = (dir.path().join("victim"), dir.path().join("dump.txt"));
+        std::fs::write(&victim, "keep").unwrap();
+        symlink(&victim, &path).unwrap();
+        for text in ["first", "second"] {
+            super::save_private(&path, text).unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+            let meta = std::fs::symlink_metadata(&path).unwrap();
+            assert!(meta.is_file());
+            assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        }
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
+    }
 
     #[test]
     fn renders_user_and_agent_and_reasoning() {

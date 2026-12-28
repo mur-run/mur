@@ -40,9 +40,11 @@ mod doctor_trusted_peers;
 mod effort;
 pub mod export;
 mod hitl_baseline;
+mod hitl_eval;
 mod hitl_memory;
 pub(crate) mod hitl_pending;
 mod hitl_releases;
+mod hitl_reviewer;
 mod hub;
 pub(crate) mod install;
 pub mod lifecycle;
@@ -117,9 +119,11 @@ pub use effort::cmd_effort;
 #[allow(unused_imports)]
 pub use export::cmd_export;
 pub use hitl_baseline::cmd_hitl_baseline;
+pub use hitl_eval::cmd_hitl_eval;
 pub use hitl_memory::{cmd_hitl_forget, cmd_hitl_list};
-pub use hitl_pending::{cmd_hitl_answer, cmd_hitl_pending};
+pub use hitl_pending::{cmd_hitl_approve, cmd_hitl_deny, cmd_hitl_pending};
 pub use hitl_releases::cmd_hitl_releases;
+pub use hitl_reviewer::{cmd_hitl_undo, cmd_reviewer_status};
 #[allow(unused_imports)]
 pub use hub::cmd_migrate_to_hub;
 #[allow(unused_imports)]
@@ -137,12 +141,13 @@ pub use peers::cmd_peers;
 #[allow(unused_imports)]
 pub use perm::{
     cmd_perm_allow_host, cmd_perm_allow_port, cmd_perm_allow_pty, cmd_perm_allow_read,
-    cmd_perm_allow_spawn, cmd_perm_allow_spawn_dir, cmd_perm_allow_write, cmd_perm_clear_tool,
-    cmd_perm_deny_host, cmd_perm_deny_path, cmd_perm_deny_port, cmd_perm_deny_pty,
-    cmd_perm_deny_spawn, cmd_perm_deny_spawn_dir, cmd_perm_list_hosts, cmd_perm_list_paths,
-    cmd_perm_list_ports, cmd_perm_list_tools, cmd_perm_no_delete_path, cmd_perm_remove_path,
-    cmd_perm_reseal, cmd_perm_set_intent_check, cmd_perm_set_limit, cmd_perm_set_mode,
-    cmd_perm_set_tool, cmd_perm_show, grant_read, grant_spawn, grant_spawn_dir,
+    cmd_perm_allow_spawn, cmd_perm_allow_spawn_dir, cmd_perm_allow_vlc, cmd_perm_allow_write,
+    cmd_perm_clear_tool, cmd_perm_deny_host, cmd_perm_deny_path, cmd_perm_deny_port,
+    cmd_perm_deny_pty, cmd_perm_deny_spawn, cmd_perm_deny_spawn_dir, cmd_perm_deny_vlc,
+    cmd_perm_list_hosts, cmd_perm_list_paths, cmd_perm_list_ports, cmd_perm_list_tools,
+    cmd_perm_no_delete_path, cmd_perm_remove_path, cmd_perm_reseal, cmd_perm_set_intent_check,
+    cmd_perm_set_limit, cmd_perm_set_mode, cmd_perm_set_tool, cmd_perm_show, grant_read,
+    grant_spawn, grant_spawn_dir,
 };
 pub(crate) use perm::{grant_port, reject_ungrantable_path, warn_if_running};
 pub use ssh::{

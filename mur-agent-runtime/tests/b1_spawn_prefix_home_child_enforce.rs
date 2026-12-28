@@ -58,6 +58,7 @@ fn allowlist_entitlements(allowed: &Path) -> Entitlements {
                 allowed_dirs: vec![],
             },
             pty: false,
+            vlc: false,
         },
         syscalls: Default::default(),
         limits: Default::default(),

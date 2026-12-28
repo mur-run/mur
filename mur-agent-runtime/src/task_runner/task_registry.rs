@@ -11,10 +11,12 @@ use std::sync::Mutex;
 
 use chrono::{DateTime, Utc};
 use mur_common::a2a::TaskState;
+use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 
 use super::MAX_REGISTRY_ENTRIES;
 use super::task_subscribers::{SubscribeRefusal, TaskEvent, TaskSubscribers, is_terminal};
+use super::task_usage::TaskUsageStore;
 
 /// One task as the registry knows it.
 #[derive(Debug, Clone, PartialEq)]
@@ -25,6 +27,18 @@ pub struct TaskRecord {
     pub context_id: String,
     /// When `state` last changed.
     pub updated_at: DateTime<Utc>,
+    /// Which turn this is. An id can be used again once its turn ends, so two
+    /// reads of one id are of the same turn only when this matches.
+    pub(crate) turn: u64,
+}
+
+/// One task of [`TaskRegistry::snapshot`]. The record and the usage are of the
+/// same turn.
+#[derive(Debug, Clone)]
+pub struct ListedTask {
+    pub id: String,
+    pub record: TaskRecord,
+    pub usage: Option<Value>,
 }
 
 #[derive(Debug, Default)]
@@ -36,6 +50,11 @@ pub(crate) struct TaskRegistry {
     watchers: Mutex<HashMap<String, StateWatch>>,
     /// `SubscribeToTask` listeners. Lock order: `inner`, then `subs`.
     pub(super) subs: TaskSubscribers,
+    /// Final `Task.usage` per recent task id, for `tasks/get` and the end
+    /// event. Written before the end state, and dropped with the state change
+    /// that begins the id's next turn, so a read of both under `inner` always
+    /// gets one turn's. Lock order: after `inner`, never held with `subs`.
+    pub(super) usage: TaskUsageStore,
 }
 
 /// One park/resume event: the task's new state, and the ack to fire once
@@ -53,6 +72,8 @@ struct Entries {
     by_id: HashMap<String, TaskRecord>,
     /// Insertion order, oldest first, for eviction.
     order: VecDeque<String>,
+    /// The last [`TaskRecord::turn`] given out.
+    last_turn: u64,
 }
 
 impl TaskRegistry {
@@ -62,29 +83,44 @@ impl TaskRegistry {
 
     /// Record a task entering `state` at the start of a turn. `context_task_id`
     /// is the caller's `context.task_id`, if it sent one.
+    ///
+    /// The id may be one an earlier turn used. What that turn spent is not
+    /// this one's, so it is dropped in the same step.
     pub(crate) fn begin(&self, id: &str, context_task_id: Option<&str>, state: TaskState) {
         let context_id = context_task_id.unwrap_or(id).to_string();
-        self.put(id, state, Some(context_id), Utc::now());
+        let mut e = self.lock();
+        self.usage.remove(id);
+        self.put(&mut e, id, state, Some(context_id), Utc::now());
     }
 
     /// Move a task to `state`. A task the registry no longer holds (evicted,
     /// or never begun) is recorded afresh with its own id as `context_id`.
     pub(crate) fn transition(&self, id: &str, state: TaskState) {
-        self.put(id, state, None, Utc::now());
+        self.put(&mut self.lock(), id, state, None, Utc::now());
     }
 
-    fn put(&self, id: &str, state: TaskState, context_id: Option<String>, now: DateTime<Utc>) {
-        let mut e = self.lock();
+    /// `e` is `inner`, held by the caller.
+    fn put(
+        &self,
+        e: &mut Entries,
+        id: &str,
+        state: TaskState,
+        context_id: Option<String>,
+        now: DateTime<Utc>,
+    ) {
         // Under `inner`, so a subscribe either sees the end state or is
         // already listed and hears it.
         if is_terminal(&state) {
-            self.subs.end_unless_relayed(id, &state);
+            self.subs.end_unless_relayed(id, &state, self.usage.get(id));
         }
         if let Some(rec) = e.by_id.get_mut(id) {
             rec.state = state;
             rec.updated_at = now;
+            // Only `begin` passes a context: a new turn under this id.
             if let Some(c) = context_id {
                 rec.context_id = c;
+                e.last_turn += 1;
+                rec.turn = e.last_turn;
             }
             return;
         }
@@ -99,12 +135,15 @@ impl TaskRegistry {
         }
         e.order.push_back(id.to_string());
         let context_id = context_id.unwrap_or_else(|| id.to_string());
+        e.last_turn += 1;
+        let turn = e.last_turn;
         e.by_id.insert(
             id.to_string(),
             TaskRecord {
                 state,
                 context_id,
                 updated_at: now,
+                turn,
             },
         );
     }
@@ -113,15 +152,30 @@ impl TaskRegistry {
         self.lock().by_id.get(id).cloned()
     }
 
-    /// Every held task, newest first (reverse insertion order). Insertion
-    /// order never changes for a task, so a cursor taken from it stays put
-    /// while other tasks change state.
-    pub(crate) fn snapshot(&self) -> Vec<(String, TaskRecord)> {
+    /// A task's record and its usage, both of the same turn. Read apart, a new
+    /// turn taking the id in between would pair one turn's state with the
+    /// other's usage, or with none.
+    pub(crate) fn get_with_usage(&self, id: &str) -> Option<(TaskRecord, Option<Value>)> {
+        let e = self.lock();
+        let rec = e.by_id.get(id)?.clone();
+        Some((rec, self.usage.get(id)))
+    }
+
+    /// Every held task with its usage, newest first (reverse insertion order).
+    /// Insertion order never changes for a task, so a cursor taken from it
+    /// stays put while other tasks change state.
+    pub(crate) fn snapshot(&self) -> Vec<ListedTask> {
         let e = self.lock();
         e.order
             .iter()
             .rev()
-            .filter_map(|id| e.by_id.get(id).map(|r| (id.clone(), r.clone())))
+            .filter_map(|id| {
+                e.by_id.get(id).map(|r| ListedTask {
+                    id: id.clone(),
+                    record: r.clone(),
+                    usage: self.usage.get(id),
+                })
+            })
             .collect()
     }
 
@@ -195,7 +249,8 @@ impl TaskRegistry {
     /// A forwarder stopped relaying `id`; see [`TaskSubscribers::release`].
     pub(super) fn release_relay(&self, id: &str) {
         let e = self.lock();
-        self.subs.release(id, e.by_id.get(id).map(|r| &r.state));
+        self.subs
+            .release(id, e.by_id.get(id).map(|r| &r.state), self.usage.get(id));
     }
 
     pub(crate) fn unwatch(&self, id: &str) {
@@ -245,12 +300,31 @@ mod tests {
     fn a_transition_changes_state_bumps_updated_at_and_keeps_context_id() {
         let r = TaskRegistry::default();
         let t0 = Utc::now() - chrono::Duration::seconds(10);
-        r.put("t1", TaskState::Working, Some("conv-7".into()), t0);
+        r.put(
+            &mut r.lock(),
+            "t1",
+            TaskState::Working,
+            Some("conv-7".into()),
+            t0,
+        );
         r.transition("t1", TaskState::Completed);
         let rec = r.get("t1").unwrap();
         assert_eq!(rec.state, TaskState::Completed);
         assert!(rec.updated_at > t0, "updated_at moves on a transition");
         assert_eq!(rec.context_id, "conv-7", "a transition keeps the context");
+    }
+
+    #[test]
+    fn a_turn_keeps_its_number_until_the_next_one_takes_the_id() {
+        let r = TaskRegistry::default();
+        r.begin("t1", None, TaskState::Working);
+        let first = r.get("t1").unwrap().turn;
+        r.park("t1");
+        r.resume("t1");
+        r.transition("t1", TaskState::Completed);
+        assert_eq!(r.get("t1").unwrap().turn, first);
+        r.begin("t1", None, TaskState::Working);
+        assert_ne!(r.get("t1").unwrap().turn, first);
     }
 
     #[test]
@@ -334,7 +408,7 @@ mod tests {
         r.begin("a", None, TaskState::Working);
         r.begin("b", None, TaskState::Working);
         r.transition("a", TaskState::Completed);
-        let ids: Vec<_> = r.snapshot().into_iter().map(|(id, _)| id).collect();
+        let ids: Vec<_> = r.snapshot().into_iter().map(|t| t.id).collect();
         assert_eq!(ids, ["b", "a"]);
     }
 

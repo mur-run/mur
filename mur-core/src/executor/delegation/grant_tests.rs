@@ -126,6 +126,7 @@ impl Fixture {
             crate::channel_writer::Authorship::local_human(),
             EventKind::HitlResponse,
             serde_json::to_value(HitlResponse {
+                reviewer_verdict: None,
                 hitl_id: req.hitl_id,
                 action_hash: req.action_hash,
                 allow,

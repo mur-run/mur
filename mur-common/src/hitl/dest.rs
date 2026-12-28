@@ -76,17 +76,19 @@ use super::bash_class;
 
 mod heredoc;
 mod shell_flow;
+mod ssh_args;
 mod subst;
 
-use heredoc::{Heredoc, heredoc_for, strip_heredocs};
+use heredoc::{has_marker, strip_heredocs};
+use ssh_args::ssh_target_and_payload;
 
 /// Where a command's effects land.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Destination {
     /// This machine.
     Local,
-    /// One `ssh` hop, stored as the operator wrote it (`[user@]host`),
-    /// lowercased so `Host` and `host` cannot buy two separate grants.
+    /// One `ssh` hop (`[user@]host`). The host is lowercased so `Host` and
+    /// `host` cannot buy two separate grants; the login keeps its case.
     Remote(String),
 }
 
@@ -203,6 +205,40 @@ pub enum SepKind {
     Binary,
 }
 
+/// Could bash end this double-quoted string later than its first `"`?
+///
+/// Inside `${…}` and `$[…]` quotes nest: `"${x:-"'"}"` is one string, so
+/// pairing its quotes left to right puts the commands after it inside a
+/// string that bash never opened. True when `inner` leaves such an expansion
+/// open, or has a `'` in one: whether that quotes depends on the operator.
+fn may_nest_quotes(inner: &str) -> bool {
+    let mut closers: Vec<char> = Vec::new();
+    let mut chars = inner.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '$' if chars.next_if_eq(&'{').is_some() => closers.push('}'),
+            '$' if chars.next_if_eq(&'[').is_some() => closers.push(']'),
+            // Bash counts plain brackets in `$[…]`, but not braces in `${…}`.
+            '[' if closers.last() == Some(&']') => closers.push(']'),
+            '\'' if !closers.is_empty() => return true,
+            c if closers.last() == Some(&c) => {
+                closers.pop();
+            }
+            _ => {}
+        }
+    }
+    !closers.is_empty()
+}
+
+/// What follows `${` when bash 5.3 runs the braces as a command:
+/// `${ cmd; }` and `${| cmd; }`. Older versions call these a bad substitution.
+const FUNSUB_OPENERS: &[char] = &[' ', '\t', '\n', '|'];
+
+/// Does `rest` start with a bash 5.3 `${ cmd; }` substitution?
+fn starts_funsub(rest: &[char]) -> bool {
+    matches!(rest, ['$', '{', c, ..] if FUNSUB_OPENERS.contains(c))
+}
+
 /// Tokenize one heredoc-free command line.
 ///
 /// Returns `None` the moment it sees something whose behaviour it cannot
@@ -261,6 +297,12 @@ pub fn tokenize(line: &str) -> Option<Vec<Token>> {
                 if inner.contains('`') || inner.contains("$(") || inner.contains('\\') {
                     return None;
                 }
+                if may_nest_quotes(&inner) {
+                    return None;
+                }
+                if (i + 1..end).any(|at| starts_funsub(&b[at..])) {
+                    return None;
+                }
                 cur.push_str(&inner);
                 cur_raw.extend(&b[i..=end]);
                 cur_quoted = true;
@@ -269,7 +311,7 @@ pub fn tokenize(line: &str) -> Option<Vec<Token>> {
             }
             // Substitution: the output is a command we cannot see.
             '`' => return None,
-            '$' if b.get(i + 1) == Some(&'(') => return None,
+            '$' if b.get(i + 1) == Some(&'(') || starts_funsub(&b[i..]) => return None,
             // Bash reads these quotes differently from the two arms above:
             // `#` at the start of a word comments out the rest of the line
             // (so a quote after it opens nothing), `\` makes the next byte
@@ -315,10 +357,12 @@ pub fn tokenize(line: &str) -> Option<Vec<Token>> {
                 out.push(Token::Sep(SepKind::Binary));
                 i += if b.get(i + 1) == Some(&'|') { 2 } else { 1 };
             }
-            c if c.is_whitespace() => {
+            c if is_blank(c) => {
                 flush!();
                 i += 1;
             }
+            // Looks like a gap, but to bash it is part of the word.
+            c if c.is_whitespace() => return None,
             c => {
                 cur.push(c);
                 cur_raw.push(c);
@@ -331,6 +375,12 @@ pub fn tokenize(line: &str) -> Option<Vec<Token>> {
     }
     flush!();
     Some(out)
+}
+
+/// The only characters besides a newline that separate words in bash. A `\r`
+/// or a no-break space does not: `<<ls\r` has the tag `ls\r`, not `ls`.
+pub(super) fn is_blank(c: char) -> bool {
+    matches!(c, ' ' | '\t')
 }
 
 /// Length of a stream-discard/join redirect at the start of `rest`, or `None`.
@@ -382,12 +432,6 @@ pub fn segments(tokens: Vec<Token>) -> Vec<Vec<Word>> {
     }
     out
 }
-
-/// `ssh` flags that consume the NEXT argument, so the target host is not
-/// mistaken for an option's value.
-const SSH_FLAGS_WITH_VALUE: &[&str] = &[
-    "-o", "-p", "-i", "-l", "-F", "-c", "-m", "-b", "-D", "-L", "-R", "-W", "-J", "-Q", "-E", "-S",
-];
 
 /// Conversion characters a `printf` format may use and still only print.
 /// An allowlist, not a denylist: `%n` assigns a variable, and any conversion
@@ -534,7 +578,8 @@ pub fn unproven_text(cmd: &str) -> Option<String> {
             seg.iter()
                 .map(|w| {
                     if w.quoted {
-                        format!("'{}'", w.text)
+                        // Escaped, so `"a'b"` stays one word for the scan.
+                        format!("'{}'", w.text.replace('\'', r"'\''"))
                     } else {
                         w.text.clone()
                     }
@@ -597,7 +642,7 @@ fn classify_inner(
             }
             // A placeholder surviving on a non-ssh segment means a heredoc fed
             // some other command — content this pass did not classify.
-            if seg.iter().any(|w| w.text.contains('\u{1}')) {
+            if seg.iter().any(|w| has_marker(&w.text)) {
                 return None;
             }
             Destination::Local
@@ -615,61 +660,20 @@ fn classify_inner(
     dest.map(|dest| Scope { dest })
 }
 
-/// Pull the `[user@]host` and the remote payload out of one `ssh` segment.
-///
-/// The payload is whatever follows the target: either arguments (`ssh h tail
-/// -n 5 f`), a single quoted script (`ssh h 'a && b'`), or a heredoc fed to a
-/// stdin shell (`ssh h sh -s <<'EOF'`). The three produce the same thing — a
-/// string to be classified by the same rules as any other command line.
-fn ssh_target_and_payload(seg: &[Word], docs: &[Heredoc]) -> Option<(String, String)> {
-    let mut i = 1usize;
-    while i < seg.len() {
-        let t = seg[i].text.as_str();
-        if SSH_FLAGS_WITH_VALUE.contains(&t) {
-            i += 2;
-            continue;
-        }
-        if t.starts_with('-') {
-            i += 1;
-            continue;
-        }
-        break;
-    }
-    let target = seg.get(i)?.text.to_ascii_lowercase();
-    // A bare `-` or an option value that slipped through is not a host.
-    if target.is_empty() || target.starts_with('-') {
-        return None;
-    }
-    let rest = &seg[i + 1..];
-
-    // Any heredoc placeholder in the remaining words IS the payload: the
-    // command words are then just the stdin shell that consumes it.
-    for w in rest {
-        if let Some(body) = heredoc_for(&w.text, docs) {
-            return Some((target, body?));
-        }
-    }
-    if rest.is_empty() {
-        // `ssh host` with no command is an interactive login, not a read.
-        return None;
-    }
-    Some((
-        target,
-        rest.iter()
-            .map(|w| w.text.as_str())
-            .collect::<Vec<_>>()
-            .join(" "),
-    ))
-}
-
 #[cfg(test)]
 mod bash_gate;
 #[cfg(test)]
 mod builtin_shadow_tests;
 #[cfg(test)]
+mod funsub_tests;
+#[cfg(test)]
 mod ifs_binding_tests;
 #[cfg(test)]
+mod nested_quote_tests;
+#[cfg(test)]
 mod printf_tests;
+#[cfg(test)]
+mod ssh_args_tests;
 #[cfg(test)]
 mod test_shape_tests;
 #[cfg(test)]

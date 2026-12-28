@@ -52,6 +52,7 @@ mur-research-gateway
 mur-test-log
 mur-track
 mur-trash
+mur-vlc
 mur-zfs-agent
 package-lock.json
 package.json

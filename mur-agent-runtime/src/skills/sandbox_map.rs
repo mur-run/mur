@@ -33,6 +33,7 @@ pub fn restrict_for_trust(base: &Entitlements, trust: TrustLevel) -> Entitlement
                     allowed_dirs: vec![],
                 },
                 pty: false,
+                vlc: false,
             };
         }
         TrustLevel::Verified => {
@@ -73,6 +74,7 @@ mod tests {
                     allowed_dirs: vec![],
                 },
                 pty: false,
+                vlc: false,
             },
             syscalls: SyscallsEntitlement::default(),
             limits: LimitsEntitlement::default(),

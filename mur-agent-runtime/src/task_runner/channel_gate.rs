@@ -6,7 +6,8 @@
 //!    before the log is opened: `UNKNOWN_CONVERSATION` → `CHANNEL_TOO_NEW` →
 //!    `CONVERSATION_DAMAGED{manifest}` → `CHANNEL_NOT_CONVERSATION` →
 //!    `NOT_A_PARTICIPANT`. A non-member therefore learns nothing about the
-//!    log, damaged or not.
+//!    log, damaged or not. An agent's own log says `conversation` in its
+//!    manifest; it is `CHANNEL_NOT_CONVERSATION` too, but only to a member.
 //! 2. [`assess`] — ONE shared lock over the log
 //!    ([`mur_channel::conversation::assess_locked`]), its [`Verdict`] mapped
 //!    to the wire errors.
@@ -71,6 +72,10 @@ pub(crate) fn pre_lock_checks(svc: &ChannelService, g: &GateInput<'_>) -> Result
             "{} is not in {id}",
             g.agent
         )));
+    }
+    // #3196: from the agent's home, since the manifest cannot tell.
+    if svc.agent_logs().get(id).is_some() {
+        return Err(HandlerError::ChannelNotConversation(id.clone()));
     }
     Ok(())
 }
@@ -148,6 +153,7 @@ impl TaskRunner {
     /// turn keeps today's task-id keying.
     pub(crate) async fn begin_channel_turn(
         &self,
+        task_id: &str,
         ctx: &ChannelContext,
         input: &str,
     ) -> Result<Option<ChannelTurn>, HandlerError> {
@@ -172,7 +178,12 @@ impl TaskRunner {
             pre_lock_checks(&open(&home)?, &g)
         })
         .await?;
-        let permit = match cc.locks.acquire(&ctx.channel_id).await {
+        let mut waited = false;
+        let on_wait = async {
+            waited = true;
+            self.emit_turn_queued(task_id, true).await;
+        };
+        let permit = match cc.locks.acquire_or_wait(&ctx.channel_id, on_wait).await {
             Ok(p) => p,
             Err(Busy) => {
                 tracing::info!(
@@ -184,6 +195,9 @@ impl TaskRunner {
                 return Err(HandlerError::ConversationBusy(ctx.channel_id.clone()));
             }
         };
+        if waited {
+            self.emit_turn_queued(task_id, false).await;
+        }
         // Before the locked read: a delete holding the lease is waited out,
         // and the read then finds the channel gone and refuses the turn.
         let lease = match cc.lease_dir.clone() {
@@ -209,12 +223,22 @@ impl TaskRunner {
         }))
     }
 
+    /// Tell the connection watching `task_id` whether the turn waits for its
+    /// conversation. Never blocks: a client that stopped reading must not hold
+    /// up the turn, and a dropped notice costs only a status line.
+    async fn emit_turn_queued(&self, task_id: &str, queued: bool) {
+        if let Some((tx, _)) = self.client_notifiers.lock().await.get(task_id) {
+            let _ = tx.try_send(crate::protocol::turn_queued::frame(task_id, queued));
+        }
+    }
+
     /// [`Self::begin_channel_turn`], given up as soon as the turn is
     /// cancelled (`None`). Dropping the wait frees its place in the
     /// conversation's queue; a cancelled turn that kept waiting would hold it
     /// until the running turn ends and refuse new ones as busy.
     pub(super) async fn admit_channel_turn(
         &self,
+        task_id: &str,
         ctx: &ChannelContext,
         input: &str,
         cancelled: &mut tokio::sync::oneshot::Receiver<()>,
@@ -222,7 +246,7 @@ impl TaskRunner {
         tokio::select! {
             biased;
             _ = cancelled => None,
-            r = self.begin_channel_turn(ctx, input) => Some(r),
+            r = self.begin_channel_turn(task_id, ctx, input) => Some(r),
         }
     }
 
@@ -245,10 +269,11 @@ impl TaskRunner {
             Some(ctx),
             BackgroundEnd::Stopped,
             &cancelled_turn_marker(),
+            false,
         )
         .await;
         // Before the terminal state, as with every ended turn's usage.
-        self.task_usage.insert_unspent(&id);
+        self.registry.usage.insert_unspent(&id);
         self.set_state(&id, TaskState::Cancelled);
         let now = chrono::Utc::now().to_rfc3339();
         TaskOutcome::Cancelled(Task {

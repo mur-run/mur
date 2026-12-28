@@ -145,6 +145,7 @@ impl GuardedToolCall {
 fn remembered(s: Settled) -> HitlDecision {
     let allow = matches!(s, Settled::Allow);
     HitlDecision {
+        release: None,
         allow,
         reason: Some(
             if allow {

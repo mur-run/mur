@@ -287,3 +287,23 @@ fn missing_secret_is_its_own_class_and_stops() {
     assert!(shown.contains("OPENAI_API_KEY"), "{shown}");
     assert!(!shown.contains("invalid response"), "{shown}");
 }
+
+/// A custom `base_url` may carry a key; the error is logged on fallback.
+#[tokio::test]
+async fn a_transport_error_names_the_host_but_not_the_key() {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", l.local_addr().unwrap());
+    drop(l);
+    let e = llm_client_builder()
+        .build()
+        .unwrap()
+        .get(format!("{origin}/v1?key=k-must-not-leak"))
+        .send()
+        .await
+        .unwrap_err();
+    let err = LlmError::from_reqwest(&e);
+    assert!(matches!(err, LlmError::Connect(_)), "{err:?}");
+    let text = err.to_string();
+    assert!(!text.contains("k-must-not-leak"), "{text}");
+    assert!(text.contains(&origin), "{text}");
+}

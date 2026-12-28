@@ -2,7 +2,7 @@
 
 use crate::protocol::a2a_server::{HandlerError, MethodHandler, RequestContext};
 use crate::protocol::v1_task::{V1TaskView, to_v1_task_full};
-use crate::task_runner::{TaskRecord, TaskRunner};
+use crate::task_runner::{CancelRefusal, TaskRecord, TaskRunner};
 use async_trait::async_trait;
 use mur_common::WireVersion;
 use mur_common::a2a::TaskState;
@@ -37,12 +37,12 @@ impl MethodHandler for TasksGetHandler {
             };
             return self.get_v1(id, view);
         }
-        match self.runner.get_state(&id) {
-            Some(state) => {
-                let mut out = json!({"id": id, "state": legacy_state(state)});
+        match self.runner.get_record_with_usage(&id) {
+            Some((record, usage)) => {
+                let mut out = json!({"id": id, "state": legacy_state(record.state)});
                 // Present once the turn has ended: what it really spent, so a
                 // caller whose reply was lost can still account it (#2083).
-                if let Some(usage) = self.runner.get_usage(&id) {
+                if let Some(usage) = usage {
                     out["usage"] = usage;
                 }
                 Ok(out)
@@ -68,11 +68,11 @@ impl TasksGetHandler {
     /// `metadata.usage` — v1 has no top-level `usage`, and dropping it would
     /// undo #2083 for v1 callers.
     fn get_v1(&self, id: String, view: V1TaskView) -> Result<Value, HandlerError> {
-        let record = self
+        let (record, usage) = self
             .runner
-            .get_record(&id)
+            .get_record_with_usage(&id)
             .ok_or_else(|| HandlerError::TaskNotFound(id.clone()))?;
-        Ok(v1_task_json(&self.runner, &id, &record, view))
+        Ok(v1_task_json(&self.runner, &id, &record, usage, view))
     }
 }
 
@@ -90,15 +90,17 @@ pub(super) fn history_length(params: Option<&Value>) -> Result<Option<usize>, Ha
 
 /// One task in the full v1 shape: history and artifacts from what the turn
 /// recorded, spend under `metadata.usage` once the turn has ended. Shared by
-/// `tasks/get`, `tasks/list` and `tasks/cancel`.
+/// `tasks/get`, `tasks/list` and `tasks/cancel`. `usage` is read with `record`,
+/// so both are of the same turn.
 pub(super) fn v1_task_json(
     runner: &TaskRunner,
     id: &str,
     record: &TaskRecord,
+    usage: Option<Value>,
     view: V1TaskView,
 ) -> Value {
     let contents = runner.get_contents(id);
-    to_v1_task_full(id, record, contents.as_ref(), runner.get_usage(id), view)
+    to_v1_task_full(id, record, contents.as_ref(), usage, view)
 }
 
 pub struct TasksCancelHandler {
@@ -137,32 +139,38 @@ impl TasksCancelHandler {
     /// `TaskNotFoundError`; one that has already ended, or has no live
     /// generation to stop, is `TaskNotCancelableError`.
     async fn cancel_v1(&self, id: String) -> Result<Value, HandlerError> {
-        let record = self
+        let cancelled = self
             .runner
-            .get_record(&id)
-            .ok_or_else(|| HandlerError::TaskNotFound(id.clone()))?;
-        if crate::task_runner::is_terminal_state(&record.state) {
-            return Err(HandlerError::TaskNotCancelable(format!(
-                "task {id} has ended ({})",
-                crate::protocol::v1_task::v1_state_name(&record.state)
-            )));
-        }
-        self.runner
-            .cancel(&id)
+            .cancel_turn(&id)
             .await
-            .map_err(HandlerError::TaskNotCancelable)?;
+            .map_err(|why| match why {
+                CancelRefusal::NotFound => HandlerError::TaskNotFound(id.clone()),
+                CancelRefusal::Ended(state) => HandlerError::TaskNotCancelable(format!(
+                    "task {id} has ended ({})",
+                    crate::protocol::v1_task::v1_state_name(&state)
+                )),
+                CancelRefusal::NotCancellable => {
+                    HandlerError::TaskNotCancelable(format!("task {id} not cancellable"))
+                }
+            })?;
         // The cancel lands when the turn notices it; report the task as it
-        // stands then, ended if the turn has already caught up.
-        let record = self.runner.get_record(&id).unwrap_or(record);
-        let record = crate::task_runner::TaskRecord {
-            state: if crate::task_runner::is_terminal_state(&record.state) {
-                record.state
-            } else {
-                TaskState::Cancelled
-            },
-            ..record
-        };
-        Ok(v1_task_json(&self.runner, &id, &record, V1TaskView::FULL))
+        // stands then, ended if the turn has already caught up. The next turn
+        // may have taken the id by now, and says nothing about this one.
+        let (mut record, usage) = self
+            .runner
+            .get_record_with_usage(&id)
+            .filter(|(now, _)| now.turn == cancelled.turn)
+            .unwrap_or((cancelled, None));
+        if !crate::task_runner::is_terminal_state(&record.state) {
+            record.state = TaskState::Cancelled;
+        }
+        Ok(v1_task_json(
+            &self.runner,
+            &id,
+            &record,
+            usage,
+            V1TaskView::FULL,
+        ))
     }
 }
 

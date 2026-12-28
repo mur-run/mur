@@ -410,3 +410,67 @@ fn render_engine_env_override_wins_even_when_obscura_installed() {
 
     let _ = std::fs::remove_dir_all(&mur_home);
 }
+
+/// Collects formatted log output so a test can assert on what was logged.
+#[derive(Clone, Default)]
+struct LogBuf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogBuf {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn key_ref_warning(raw_ref: &str) -> String {
+    let buf = LogBuf::default();
+    let writer = buf.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    tracing::subscriber::with_default(subscriber, || {
+        assert_eq!(resolve_key_ref(SearchProvider::Brave, Some(raw_ref)), None);
+    });
+    let bytes = buf.0.lock().unwrap().clone();
+    String::from_utf8(bytes).unwrap()
+}
+
+#[test]
+fn a_key_pasted_into_the_ref_field_is_never_logged() {
+    // One without a colon ("missing scheme"), one with ("unknown scheme").
+    for pasted in ["BSA-hunter2", "hunter2:tail"] {
+        let log = key_ref_warning(pasted);
+        assert!(log.contains("is not a valid SecretRef"), "{log}");
+        assert!(!log.contains("hunter2"), "{log}");
+    }
+}
+
+#[test]
+fn a_failing_cmd_ref_logs_the_reason_without_the_command() {
+    let log = key_ref_warning("cmd:/nonexistent/mur-test-bin --token=hunter2");
+    assert!(log.contains("could not start"), "{log}");
+    assert!(!log.contains("hunter2"), "{log}");
+}
+
+/// A handed key is used only for the ref it was read from; a ref changed since
+/// the agent started must not pick up the old key.
+#[test]
+fn a_handed_key_wins_only_for_its_own_ref() {
+    let handed = HandedKeys::from([("keychain:mur/brave".to_string(), "handed".to_string())]);
+    let brave = "keychain:mur/brave".parse().unwrap();
+    let other = "keychain:mur/other".parse().unwrap();
+    let direct = || Some("direct".to_string());
+    assert_eq!(
+        handed_or(Some(&handed), &brave, || panic!("must not resolve")).as_deref(),
+        Some("handed")
+    );
+    assert_eq!(
+        handed_or(Some(&handed), &other, direct).as_deref(),
+        Some("direct")
+    );
+    assert_eq!(handed_or(None, &brave, direct).as_deref(), Some("direct"));
+}

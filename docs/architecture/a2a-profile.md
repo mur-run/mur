@@ -239,6 +239,7 @@ MUR-specific codes:
 | -32012 / -32013 | -32012 / -32013 | Approval expired / refused |
 | -32020 .. -32026 | -32020 .. -32026 | Channel and conversation errors |
 | -32030 | -32030 | Server busy |
+| -32031 | -32031 | Task id in use (the request named the `task_id` of a turn that has not finished) |
 | (not sent) | -32002 | Task not cancelable (v1 `tasks/cancel`) |
 
 > Note: A2A v0.3 and v1.0.1 both assign -32001 to "task not found". A request without

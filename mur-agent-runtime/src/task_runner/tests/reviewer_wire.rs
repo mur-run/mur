@@ -5,13 +5,15 @@
 //! auto-allowing reviewer to the same cases.
 
 use super::*;
-use crate::hitl::batch::{REVIEWER_ELIGIBLE_FIELD, REVIEWER_INELIGIBLE_FIELD, TRACK_ROOT_FIELD};
+use crate::hitl::batch::{
+    REVIEWER_ELIGIBLE_FIELD, REVIEWER_INELIGIBLE_FIELD, TRACK_ROOT_FIELD, TURN_CWD_FIELD,
+};
 use crate::hooks::{Decision, HookChain, HookCtx, HookError};
 use mur_common::agent::{ToolPolicy, ToolRule};
 use mur_common::hitl::surface::CLI_SURFACE;
 use std::time::Duration;
 
-const INSIDE: &str = "rm -rf build/out";
+pub(super) const INSIDE: &str = "rm -rf build/out";
 const OUTSIDE: &str = "rm -rf ../x";
 
 fn git_repo() -> (tempfile::TempDir, std::path::PathBuf) {
@@ -34,11 +36,11 @@ fn git_repo() -> (tempfile::TempDir, std::path::PathBuf) {
     (td, root)
 }
 
-struct Wire {
+pub(super) struct Wire {
     _td: tempfile::TempDir,
-    runner: TaskRunner,
-    pa: HitlApprovals,
-    rx: tokio::sync::mpsc::Receiver<serde_json::Value>,
+    pub(super) runner: TaskRunner,
+    pub(super) pa: HitlApprovals,
+    pub(super) rx: tokio::sync::mpsc::Receiver<serde_json::Value>,
 }
 
 fn rule(policy: ToolPolicy) -> ToolRule {
@@ -52,7 +54,7 @@ fn rule(policy: ToolPolicy) -> ToolRule {
 
 /// `bash: allow`: `rm -rf` asks only through the builtin `Destructive`
 /// floor, so no user rule asked for a human.
-fn wire(policy: ToolPolicy, edit: impl FnOnce(TaskRunner) -> TaskRunner) -> Wire {
+pub(super) fn wire(policy: ToolPolicy, edit: impl FnOnce(TaskRunner) -> TaskRunner) -> Wire {
     let (td, project) = git_repo();
     let pa = empty_pending_approvals();
     let (tx, rx) = tokio::sync::mpsc::channel(16);
@@ -75,7 +77,7 @@ fn wire(policy: ToolPolicy, edit: impl FnOnce(TaskRunner) -> TaskRunner) -> Wire
     }
 }
 
-fn bash(id: &str, cmd: &str) -> crate::llm::ToolCallResult {
+pub(super) fn bash(id: &str, cmd: &str) -> crate::llm::ToolCallResult {
     crate::llm::ToolCallResult {
         call_id: id.into(),
         tool_name: "bash".into(),
@@ -85,7 +87,7 @@ fn bash(id: &str, cmd: &str) -> crate::llm::ToolCallResult {
 
 impl Wire {
     /// Start turn `id` the way `run_sync` does: inherit the ledger, open the track.
-    async fn begin(&self, id: &str, parent: Option<&str>, track: bool) {
+    pub(super) async fn begin(&self, id: &str, parent: Option<&str>, track: bool) {
         self.runner.denial_ledger.begin_turn(id, parent);
         if track {
             self.runner.begin_turn_track(id).await;
@@ -115,6 +117,7 @@ impl Wire {
                 if !senders.is_empty() {
                     for tx in senders {
                         let _ = tx.send(crate::hitl::HitlDecision {
+                            release: None,
                             allow,
                             reason: None,
                             surface: Some(CLI_SURFACE.into()),
@@ -386,6 +389,9 @@ async fn an_eligible_call_carries_the_track_root_and_nothing_else_does() {
         "canonical"
     );
     assert!(calls[1].get(TRACK_ROOT_FIELD).is_none(), "{:?}", calls[1]);
+    // The turn runs in the track, so that is the cwd the operands resolve in.
+    assert_eq!(calls[0][TURN_CWD_FIELD], serde_json::json!(root));
+    assert!(calls[1].get(TURN_CWD_FIELD).is_none(), "{:?}", calls[1]);
     let id = calls[0]["hitl_id"].as_str().unwrap();
     let (_, call) = registry.take_eligible(id).unwrap();
     assert_eq!(call.track_root, root);

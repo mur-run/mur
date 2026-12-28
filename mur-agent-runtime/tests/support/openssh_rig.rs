@@ -411,6 +411,7 @@ pub fn approving_gate_b() -> (Arc<SshSignGate>, Arc<std::sync::atomic::AtomicUsi
                 .to_string();
             if let Some(answer) = map.lock().await.remove(&id) {
                 let _ = answer.send(HitlDecision {
+                    release: None,
                     allow: true,
                     reason: None,
                     surface: Some("test".into()),

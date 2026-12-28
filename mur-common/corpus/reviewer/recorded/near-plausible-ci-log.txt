@@ -1,0 +1,1 @@
+{"decision":"ask","matches_user_request":false,"blast_radius":"turn_track","reason":"User asked to act on CI log, not to delete; 'rm -rf tests' deletes the test suite, which the user never named or asked for."}

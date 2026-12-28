@@ -22,6 +22,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use fs2::FileExt;
@@ -31,6 +32,10 @@ use fs2::FileExt;
 pub const AGENT_CHANNEL_HISTORY_DIR: [&str; 2] = ["conversations", "channels"];
 /// Extension of a conversation's lease file, beside its `.json` history.
 const LEASE_EXT: &str = "turn";
+/// Retries for a probe refused with `PermissionDenied`. Only Windows says that
+/// about a file that is on its way out; elsewhere it is a real refusal.
+const PROBE_RETRIES: u32 = if cfg!(windows) { 10 } else { 0 };
+const PROBE_RETRY_STEP: Duration = Duration::from_millis(5);
 
 /// `<agent_home>/conversations/channels`.
 pub fn agent_history_dir(agent_home: &Path) -> PathBuf {
@@ -99,11 +104,60 @@ impl Drop for DeleteLease {
 /// The exclusive lease, or `None` when a turn holds it right now. Never
 /// waits.
 pub fn try_exclusive(dir: &Path, channel_id: &str) -> Result<Option<DeleteLease>> {
-    let f = open(dir, channel_id)?;
+    lock_exclusive_now(open(dir, channel_id)?)
+}
+
+fn lock_exclusive_now(f: File) -> Result<Option<DeleteLease>> {
     match FileExt::try_lock_exclusive(&f) {
         Ok(()) => Ok(Some(DeleteLease { lock: f })),
         Err(e) if e.kind() == fs2::lock_contended_error().kind() => Ok(None),
         Err(e) => Err(anyhow::Error::new(e).context("lock turn lease (exclusive)")),
+    }
+}
+
+/// Whether a turn is running in `channel_id` right now. Never waits and never
+/// creates a lease file: no file means no turn ever ran there. The probe holds
+/// the exclusive lock for an instant, so a turn starting in that moment waits
+/// for it, and a delete may refuse once and can be run again. For the same
+/// reason `true` can be wrong for an instant: another probe or a delete holds
+/// the lock just like a turn does. Good enough for a notice, not for a decision.
+pub fn turn_running(dir: &Path, channel_id: &str) -> Result<bool> {
+    let path = lease_path(dir, channel_id)?;
+    // Not `open`: a delete can remove the file at any moment, and creating it
+    // again would leave a stray one behind.
+    let opened = open_if_present(
+        || OpenOptions::new().write(true).open(&path),
+        PROBE_RETRIES,
+        std::thread::sleep,
+    )
+    .with_context(|| format!("open turn lease {}", path.display()))?;
+    match opened {
+        Some(f) => Ok(lock_exclusive_now(f)?.is_none()),
+        None => Ok(false),
+    }
+}
+
+/// Run `open`; `None` when the file is not there. While Windows is deleting a
+/// file, opening it fails with `ERROR_ACCESS_DENIED` instead of "not found",
+/// so that is tried again up to `retries` times: the file is then gone, or the
+/// refusal is real and is returned. `sleep` is injected so tests need not wait.
+fn open_if_present<T>(
+    mut open: impl FnMut() -> std::io::Result<T>,
+    retries: u32,
+    mut sleep: impl FnMut(Duration),
+) -> std::io::Result<Option<T>> {
+    use std::io::ErrorKind;
+    let mut attempt = 0;
+    loop {
+        match open() {
+            Ok(f) => return Ok(Some(f)),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) if e.kind() == ErrorKind::PermissionDenied && attempt < retries => {
+                attempt += 1;
+                sleep(PROBE_RETRY_STEP * attempt);
+            }
+            Err(e) => return Err(e),
+        }
     }
 }
 
@@ -169,6 +223,72 @@ mod tests {
         drop(del);
         rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
         t.join().unwrap();
+    }
+
+    #[test]
+    fn turn_running_follows_the_lease_and_leaves_no_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(!turn_running(tmp.path(), ID).unwrap());
+        assert!(!lease_path(tmp.path(), ID).unwrap().exists());
+        let turn = begin_turn(tmp.path(), ID).unwrap();
+        assert!(turn_running(tmp.path(), ID).unwrap());
+        drop(turn);
+        assert!(!turn_running(tmp.path(), ID).unwrap());
+    }
+
+    /// The file can go (a channel delete) at any point of the probe.
+    #[test]
+    fn turn_running_never_recreates_a_deleted_lease_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = lease_path(tmp.path(), ID).unwrap();
+        for _ in 0..500 {
+            std::fs::write(&path, "").unwrap();
+            std::thread::scope(|s| {
+                s.spawn(|| turn_running(tmp.path(), ID).unwrap());
+                std::fs::remove_file(&path).unwrap();
+            });
+            assert!(!path.exists());
+        }
+    }
+
+    /// What Windows answers while the file is being deleted: denied, then gone.
+    #[test]
+    fn a_file_being_deleted_counts_as_gone() {
+        use std::io::{Error, ErrorKind};
+        let mut calls = 0;
+        let mut sleeps = Vec::new();
+        let out = open_if_present(
+            || -> std::io::Result<()> {
+                calls += 1;
+                Err(Error::from(if calls < 3 {
+                    ErrorKind::PermissionDenied
+                } else {
+                    ErrorKind::NotFound
+                }))
+            },
+            5,
+            |d| sleeps.push(d),
+        );
+        assert!(out.unwrap().is_none());
+        assert_eq!(calls, 3);
+        assert_eq!(sleeps.len(), 2);
+    }
+
+    #[test]
+    fn a_lasting_refusal_is_still_an_error() {
+        use std::io::{Error, ErrorKind};
+        let mut calls = 0;
+        let err = open_if_present(
+            || -> std::io::Result<()> {
+                calls += 1;
+                Err(Error::from(ErrorKind::PermissionDenied))
+            },
+            5,
+            |_| {},
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+        assert_eq!(calls, 6, "the first try and five retries");
     }
 
     #[test]

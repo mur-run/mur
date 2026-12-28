@@ -66,7 +66,7 @@ impl TaskRunner {
             turn_counter: AtomicU64::new(0),
             cumulative_input_tokens: AtomicU64::new(0),
             cumulative_output_tokens: AtomicU64::new(0),
-            task_usage: Default::default(),
+            live_task_ids: Default::default(),
             task_contents: Default::default(),
             last_input_tokens: AtomicU64::new(0),
             last_turn_truncated: AtomicBool::new(false),
@@ -85,6 +85,7 @@ impl TaskRunner {
             turn_flags: Default::default(),
             delegated_turns: Default::default(),
             denial_ledger: Default::default(),
+            terminals: Default::default(),
             pending_wrappers: Default::default(),
             steering: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             hitl_timeout_secs: 300,
@@ -112,6 +113,8 @@ impl TaskRunner {
             turn_tracks: Mutex::new(HashMap::new()),
             track_roots: Default::default(),
             reviewer_registry: Default::default(),
+            releases: Default::default(),
+            release_store: Default::default(),
             refused_cwd: Mutex::new(HashMap::new()),
             mcp_notices: Mutex::new(HashMap::new()),
             partial_ledgers: Mutex::new(HashMap::new()),
@@ -271,15 +274,6 @@ impl TaskRunner {
         }
     }
 
-    pub(super) async fn kill_jobs_of(&self, task_id: &str) {
-        if let Some(t) = &self.bash_jobs {
-            let n = t.kill_owned_by(task_id).await;
-            if n > 0 {
-                tracing::info!(task_id, jobs = n, "ended the task's running bash jobs");
-            }
-        }
-    }
-
     /// Set the agent's per-turn effort (from its profile) at construction.
     pub fn with_effort(mut self, effort: Option<mur_common::llm::Effort>) -> Self {
         self.effort = std::sync::RwLock::new(effort);
@@ -375,20 +369,6 @@ impl TaskRunner {
 
     pub fn with_pending_approvals(mut self, pa: HitlApprovals) -> Self {
         self.pending_approvals = Some(pa);
-        self
-    }
-
-    /// What `hitl/shadow_verdict` reads (spec §9). Shared with the gate.
-    pub fn reviewer_registry(&self) -> Arc<crate::hitl::reviewer_registry::ReviewerRegistry> {
-        self.reviewer_registry.clone()
-    }
-
-    /// Swap in a registry the caller also holds (tests).
-    pub fn with_reviewer_registry(
-        mut self,
-        r: Arc<crate::hitl::reviewer_registry::ReviewerRegistry>,
-    ) -> Self {
-        self.reviewer_registry = r;
         self
     }
 

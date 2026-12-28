@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, bail};
 
 use super::super::pid_alive;
-use super::super::restart_confirm::{managed_pid, pid_runnable};
+use super::super::restart_confirm::{self, managed_pid};
 use super::{RestartNote, direct_respawn, kickstart_service};
 
 /// How long to wait for the pid to vanish after SIGKILL before calling the
@@ -142,10 +142,7 @@ impl Launcher for CliLauncher {
     }
 
     fn fresh_pid(&self, old_pid: Option<u32>) -> Option<u32> {
-        [managed_pid(&self.name), self.direct_pid]
-            .into_iter()
-            .flatten()
-            .find(|pid| Some(*pid) != old_pid && pid_runnable(*pid))
+        restart_confirm::fresh_pid(&self.name, self.direct_pid, old_pid)
     }
 }
 

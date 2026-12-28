@@ -62,11 +62,14 @@ pub struct GuardedHttpClient {
 
 impl GuardedHttpClient {
     /// Wrap `base` with this guard. `base` carries policy that is not about
-    /// hosts — timeouts, `.no_proxy()`, TLS — so its owner keeps deciding
+    /// hosts — timeouts, TLS — so its owner keeps deciding
     /// those; what is added here is everything host enforcement needs.
     pub fn build(base: reqwest::ClientBuilder, guard: HostGuard) -> reqwest::Result<Self> {
         let policy_guard = guard.clone();
         let client = base
+            // Here and not left to the caller: through a proxy, neither the
+            // resolver nor the redirect policy sees the real destination.
+            .no_proxy()
             .dns_resolver(std::sync::Arc::new(guard.clone()))
             // Each hop is judged against the one before it: same origin, or an
             // `http` to `https` upgrade on one host (see `may_follow`). It is
@@ -148,7 +151,8 @@ impl GuardedHttpClient {
     }
 
     fn checked(&self, url: &str) -> Result<reqwest::Url, String> {
-        let parsed = reqwest::Url::parse(url).map_err(|e| format!("invalid URL '{url}': {e}"))?;
+        // The URL is left out: unparsed, it has no part known to be safe to show.
+        let parsed = reqwest::Url::parse(url).map_err(|e| format!("invalid URL: {e}"))?;
         self.guard.check_url(&parsed)?;
         Ok(parsed)
     }
@@ -195,19 +199,21 @@ mod guarded_client_tests {
     #[tokio::test]
     async fn an_ambient_proxy_never_sees_the_request() {
         let (proxy, proxy_rx) = echo_listener().await;
-        let (target, _t) = echo_listener().await;
+        let (target, target_rx) = echo_listener().await;
         // No seam here: reqwest reads the proxy from the real environment at
         // build time, so proving it is honoured (or ignored) needs the real
         // variable. The guard serializes that and restores it on unwind.
         let _env = mur_common::test_env::EnvGuard::set([("HTTP_PROXY", format!("http://{proxy}"))]);
         let c = guarded(HostGuard::restricted(vec![]));
-        let _ = c.post(&format!("http://{target}/")).map(|b| b.send());
+        let sent = c.post(&format!("http://{target}/")).unwrap().send().await;
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(300), proxy_rx)
                 .await
                 .is_err(),
             "the proxy must receive nothing"
         );
+        sent.expect("the request goes straight to its target");
+        assert_eq!(target_rx.await.unwrap(), "POST / HTTP/1.1");
     }
 
     /// The second bypass, found by probe while comparing options: reqwest does

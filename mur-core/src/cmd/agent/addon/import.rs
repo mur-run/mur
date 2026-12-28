@@ -2,12 +2,14 @@
 //! per-agent skills + command-skills + MCP entries, recorded under one
 //! fail-closed (disabled) `AddonRef`.
 
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
 use mur_common::agent::{AddonRef, McpServerEntry};
+use mur_common::clone_url::{SHARED_SSH_LOGIN, split_clone_url};
 use mur_common::skill::SkillManifest;
 use mur_common::skill::scan::scan_skill;
 use mur_common::skill::write_to_dir;
@@ -142,7 +144,11 @@ pub fn cmd_addon_import(
     {
         let dest = mur_home.join("cache").join("addons").join(&cache_key);
         crate::cmd::skill_registry::git_clone_or_pull(&clone_url, &dest)?;
-        println!("Fetched {clone_url} → {}", dest.display());
+        println!(
+            "Fetched {} → {}",
+            crate::cmd::skill_registry::shown_clone_url(&clone_url),
+            dest.display()
+        );
         fetched = dest.to_string_lossy().into_owned();
         &fetched
     } else {
@@ -409,22 +415,37 @@ pub enum AddonSource {
 
 /// Filesystem-safe cache dir name derived from a git URL (scheme/`.git`/user
 /// stripped, separators flattened) so the same repo maps to one cache dir
-/// whether referenced by https, ssh, or shorthand.
+/// whether referenced by https, ssh, or shorthand. Credentials and a query are
+/// kept out of the name, which is printed, but still select their own dir: a
+/// clone made with an old token must not be reused for a new one.
 pub fn cache_key_for(url: &str) -> String {
-    let s = url
-        .trim()
+    let (location, userinfo, query) = split_clone_url(url.trim());
+    let key = location
         .strip_suffix(".git")
-        .unwrap_or(url.trim())
+        .unwrap_or(&location)
         .trim_start_matches("https://")
         .trim_start_matches("http://")
         .trim_start_matches("ssh://")
         .replace("git@", "")
-        .replace(':', "/");
-    s.split('/')
+        .replace(':', "/")
+        .split('/')
         .filter(|seg| !seg.is_empty())
         .collect::<Vec<_>>()
-        .join("-")
+        .join("-");
+    let userinfo = if userinfo == SHARED_SSH_LOGIN {
+        ""
+    } else {
+        userinfo
+    };
+    if userinfo.is_empty() && query.is_empty() {
+        return key;
+    }
+    let digest = Sha256::digest(format!("{userinfo}\n{query}"));
+    format!("{key}-{}", hex::encode(&digest[..CACHE_KEY_DIGEST_BYTES]))
 }
+
+/// Enough of the digest to keep cache dirs for one repo apart.
+const CACHE_KEY_DIGEST_BYTES: usize = 8;
 
 pub fn resolve_addon_source(input: &str) -> AddonSource {
     let s = input.trim();
@@ -512,7 +533,8 @@ fn resolve_marketplace(
         || root.join(".claude-plugin").join("plugin.json").is_file();
     if !root_is_plugin && !manifest.plugins.is_empty() {
         println!(
-            "'{requested}' is a marketplace with {} plugin(s); choose one with --plugin <name>:",
+            "'{}' is a marketplace with {} plugin(s); choose one with --plugin <name>:",
+            crate::cmd::skill_registry::shown_clone_url(requested),
             manifest.plugins.len()
         );
         for p in &manifest.plugins {

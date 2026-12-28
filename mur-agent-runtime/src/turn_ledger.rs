@@ -167,6 +167,16 @@ impl StopKind {
         *self == StopKind::EndTurn
     }
 
+    /// The model declined the request, before or after showing some text.
+    pub fn is_refusal(&self) -> bool {
+        match self {
+            StopKind::Failed { error } | StopKind::LlmFailedAfterOutput { error } => {
+                mur_common::channel::is_model_refusal(error)
+            }
+            _ => false,
+        }
+    }
+
     pub fn as_str(&self) -> &'static str {
         match self {
             StopKind::EndTurn => "end_turn",
@@ -216,6 +226,11 @@ impl StopKind {
                 "the model stopped sending mid-reply — ask it again; if this repeats on a slow \
                  local model, raise MUR_LLM_IDLE_TIMEOUT_SECS for that agent"
                     .to_string()
+            }
+            StopKind::LlmFailedAfterOutput { error }
+                if mur_common::channel::is_model_refusal(error) =>
+            {
+                mur_common::channel::failure_with_advice(error).into_owned()
             }
             StopKind::LlmFailedAfterOutput { error } => format!(
                 "the model call failed after the text above was shown ({error}) — ask it to continue"

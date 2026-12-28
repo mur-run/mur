@@ -10,6 +10,9 @@ use crate::conversations::ollama::{GenerateOptions, GenerateRequest, OllamaClien
 
 use super::{ChatBackend, ChatChunk, ChatRequest, ChatResponse, ChatStream, Usage};
 
+/// `done_reason` of a reply cut off at `num_predict`.
+const DONE_LENGTH: &str = "length";
+
 pub struct OllamaBackend {
     client: OllamaClient,
 }
@@ -46,7 +49,9 @@ impl ChatBackend for OllamaBackend {
         };
         let resp = self.client.generate(g_req).await?;
         Ok(ChatResponse {
+            served_model: Some(resp.model),
             text: resp.response,
+            truncated: resp.done_reason.as_deref() == Some(DONE_LENGTH),
             usage: Usage {
                 input_tokens: resp.prompt_eval_count,
                 output_tokens: resp.eval_count,
@@ -88,6 +93,7 @@ impl ChatBackend for OllamaBackend {
         let chunks = inner_stream.map(move |item| {
             item.map(|chunk| ChatChunk {
                 delta: chunk.delta,
+                truncated: chunk.done_reason.as_deref() == Some(DONE_LENGTH),
                 usage: chunk.usage.map(|u| Usage {
                     input_tokens: u.prompt_eval_count,
                     output_tokens: u.eval_count,
@@ -136,6 +142,49 @@ mod tests {
         };
         let r = b.generate(req).await;
         assert!(r.is_err(), "unreachable endpoint should error");
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_reply_cut_off_at_the_limit_is_flagged() {
+        let mut envg = mur_common::test_env::EnvGuard::hold();
+        envg.unset_var("MUR_OLLAMA_MOCK");
+        envg.unset_var("MUR_LLM_MOCK");
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        // The last body is an old server that sends no reason.
+        for (body, truncated) in [
+            (
+                r#"{"response":"h","done":true,"done_reason":"length","model":"m"}"#,
+                true,
+            ),
+            (
+                r#"{"response":"h","done":true,"done_reason":"stop","model":"m"}"#,
+                false,
+            ),
+            (r#"{"response":"h","done":true,"model":"m"}"#, false),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(200).set_body_string(body))
+                .mount(&server)
+                .await;
+            let b = OllamaBackend::new(&server.uri(), Duration::from_secs(5));
+            let r = b
+                .generate(ChatRequest {
+                    model: "m",
+                    system: None,
+                    user: "hi",
+                    max_tokens: 1,
+                    temperature: None,
+                    stop: vec![],
+                    cache_system: false,
+                    cache_user_prefix: None,
+                })
+                .await
+                .unwrap();
+            assert_eq!(r.truncated, truncated, "{body}");
+        }
     }
 
     #[tokio::test]

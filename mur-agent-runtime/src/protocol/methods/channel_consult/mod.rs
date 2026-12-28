@@ -149,6 +149,12 @@ impl MethodHandler for ChannelConsultHandler {
         )
         .map_err(refuse)?;
 
+        // Held until the turn's approval marks are gone, so a request reusing
+        // the id cannot have its own removed. Before the nonce is recorded: a
+        // refusal here must not use it up.
+        let task_id = uuid::Uuid::now_v7().to_string();
+        let _live = self.runner.claim_task_id(&task_id)?;
+
         // §D3.5.
         let claim = self
             .ledger
@@ -176,7 +182,6 @@ impl MethodHandler for ChannelConsultHandler {
         };
 
         // E5: one turn, `read_file` only, the asker's scope bound.
-        let task_id = uuid::Uuid::now_v7().to_string();
         let spec = TaskSpec {
             cwd: None,
             input: Message {

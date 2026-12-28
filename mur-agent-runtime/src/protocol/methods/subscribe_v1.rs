@@ -83,16 +83,11 @@ impl MethodHandler for SubscribeToTaskHandler {
             let frame = match ev {
                 TaskEvent::Delta(d) => stream.delta(&d),
                 TaskEvent::State(s) => stream.status(&s),
-                TaskEvent::End(state) => {
+                TaskEvent::End { state, usage } => {
                     for frame in stream.closing() {
                         let _ = notifier.send(frame).await;
                     }
-                    return Ok(terminal_update(
-                        &self.runner,
-                        &id,
-                        &state,
-                        &record.context_id,
-                    ));
+                    return Ok(terminal_update(&id, &state, &record.context_id, usage));
                 }
             };
             if notifier.send(frame).await.is_err() {

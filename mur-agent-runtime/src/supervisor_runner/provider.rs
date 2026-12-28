@@ -64,6 +64,8 @@ pub async fn build_provider_runner(
     // The ssh-agent proxy socket and O2 client env, when the proxy is running
     // (see `tools::bash_env::SshChild`).
     ssh: Option<crate::tools::bash_env::SshChild>,
+    // Co-watching: the session its tools share with the supervisor's loop.
+    watch: Arc<crate::watch::CoWatch>,
 ) -> anyhow::Result<(
     Arc<TaskRunner>,
     Option<Arc<dyn LlmClient>>,
@@ -371,6 +373,13 @@ pub async fn build_provider_runner(
                     agent_home: agent_home.to_path_buf(),
                 }),
             );
+        }
+    }
+    // Built-in co-watching (#3103). An explicit Deny still wins.
+    for tool in crate::tools::watch::tools(&watch, profile.inner.entitlements.processes.vlc) {
+        use mur_common::agent::{ToolPolicy, resolve_tool_policy};
+        if resolve_tool_policy(&tools_policy, tool.name()) != ToolPolicy::Deny {
+            tool_map.insert(tool.name().to_string(), tool);
         }
     }
     // Built-in fleet_propose (#2994): like remind, it writes a proposal into

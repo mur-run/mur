@@ -86,22 +86,93 @@ pub fn edit_diff_parts(name: &str, args: &serde_json::Value) -> Option<Vec<DiffP
     Some(parts)
 }
 
+/// The arguments [`edit_diff_parts`] leaves out of its rows, as `(name, value)`.
+/// An approval shows these beside the diff: `replace_all` changes what an edit
+/// does, and an empty `content` has no row at all.
+pub fn undiffed_fields(args: &serde_json::Value) -> Vec<(String, serde_json::Value)> {
+    let Some(map) = args.as_object() else {
+        return Vec::new();
+    };
+    let edits = args.get("edits").and_then(|v| v.as_array());
+    let mut drawn = drawn_key(args, &["file_path", "path"])
+        .into_iter()
+        .collect::<Vec<_>>();
+    match edits {
+        Some(_) => drawn.push("edits"),
+        None => drawn.extend(drawn_hunk_keys(args, &["new_string", "new_str", "content"])),
+    }
+    let mut out: Vec<_> = map
+        .iter()
+        .filter(|(k, _)| !drawn.contains(&k.as_str()))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    for (i, e) in edits.into_iter().flatten().enumerate() {
+        let drawn = drawn_hunk_keys(e, &["new_string", "new_str"]);
+        match e.as_object() {
+            Some(e) => out.extend(
+                e.iter()
+                    .filter(|(k, _)| !drawn.contains(&k.as_str()))
+                    .map(|(k, v)| (format!("edits[{i}].{k}"), v.clone())),
+            ),
+            None => out.push((format!("edits[{i}]"), e.clone())),
+        }
+    }
+    out
+}
+
+/// The key [`str_field`] reads its value from.
+fn drawn_key<'a>(args: &serde_json::Value, keys: &[&'a str]) -> Option<&'a str> {
+    keys.iter()
+        .copied()
+        .find(|k| args.get(*k).is_some_and(|v| v.is_string()))
+}
+
+/// The old and new keys whose text [`push_hunks`] draws at least one row for.
+fn drawn_hunk_keys<'a>(args: &serde_json::Value, new_keys: &[&'a str]) -> Vec<&'a str> {
+    let Some(new) = drawn_key(args, new_keys) else {
+        return Vec::new();
+    };
+    let old = drawn_key(args, &["old_string", "old_str"]);
+    if old.is_none() && args[new].as_str() == Some("") {
+        return Vec::new();
+    }
+    old.into_iter().chain([new]).collect()
+}
+
+/// Split on `\n` alone. `str::lines` and `diff::lines` also drop a `\r` before
+/// it, which made a CRLF <-> LF edit read as no change at all.
+fn split_rows(s: &str) -> Vec<&str> {
+    if s.is_empty() {
+        return Vec::new();
+    }
+    s.split('\n').collect()
+}
+
+/// A row's text with any `\r` spelled out: raw, it would be invisible.
+fn row_text(s: &str) -> String {
+    s.replace('\r', &'\r'.escape_unicode().to_string())
+}
+
 fn push_hunks(parts: &mut Vec<DiffPart>, old: Option<&str>, new: &str) {
     match old {
         Some(old_str) => {
             // Full diff: context lines (both), removed (Left), added (Right).
-            for hunk in diff::lines(old_str, new) {
+            for hunk in diff::slice(&split_rows(old_str), &split_rows(new)) {
                 parts.push(match hunk {
-                    diff::Result::Left(l) => DiffPart::Del(l.to_string()),
-                    diff::Result::Right(r) => DiffPart::Add(r.to_string()),
-                    diff::Result::Both(l, _) => DiffPart::Ctx(l.to_string()),
+                    diff::Result::Left(l) => DiffPart::Del(row_text(l)),
+                    diff::Result::Right(r) => DiffPart::Add(row_text(r)),
+                    diff::Result::Both(l, _) => DiffPart::Ctx(row_text(l)),
                 });
             }
         }
         None => {
-            // No old string: just show the new content as additions.
-            for line in new.lines() {
-                parts.push(DiffPart::Add(line.to_string()));
+            // No old string: just show the new content as additions. A final
+            // newline ends the last row rather than starting an empty one.
+            if new.is_empty() {
+                return;
+            }
+            for line in new.strip_suffix('\n').unwrap_or(new).split('\n') {
+                parts.push(DiffPart::Add(row_text(line)));
             }
         }
     }

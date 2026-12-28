@@ -150,6 +150,22 @@ fn claude_home(
     Ok(Some(ensure_home(mur_home, backend)?))
 }
 
+/// Kills the CLI's process group when dropped, unless the CLI already exited.
+///
+/// A cancel drops `run_turn` mid-way, and the CLI drives the agentic loop: one
+/// left running would keep calling tools for a turn that is over. The group,
+/// not just the CLI, so its shim and hooks go too.
+struct KillOnDrop(Option<u32>);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        use crate::tools::bash_jobs::{Signal, signal_group};
+        if let Some(pid) = self.0 {
+            signal_group(pid, Signal::Kill);
+        }
+    }
+}
+
 pub async fn run_turn(req: SpawnRequest<'_>) -> anyhow::Result<String> {
     let home = claude_home(req.mur_home, req.backend)?;
     // The MCP config is ours either way; it never goes near the user's home.
@@ -179,9 +195,16 @@ pub async fn run_turn(req: SpawnRequest<'_>) -> anyhow::Result<String> {
     }
     cmd.stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    // Leads its own group, which is what `KillOnDrop` signals.
+    #[cfg(unix)]
+    cmd.process_group(0);
 
     let mut child = cmd.spawn()?;
+    // Declared after `child`, so dropped before it: the pid is not reaped, and
+    // so cannot be another process's, when the group is signalled.
+    let mut kill = KillOnDrop(child.id());
     // The lineage anchor: only this pid's descendants may redeem the ticket.
     if let (Some(t), Some(pid)) = (req.ticket, child.id()) {
         t.bind_cli_pid(pid);
@@ -217,6 +240,7 @@ pub async fn run_turn(req: SpawnRequest<'_>) -> anyhow::Result<String> {
     let reply = drain_stream_json(tokio::io::BufReader::new(stdout), req.deltas).await?;
 
     let status = child.wait().await?;
+    kill.0 = None;
     let stderr_bytes = stderr_task.await.unwrap_or_default();
     if !status.success() {
         anyhow::bail!(
@@ -333,5 +357,66 @@ mod tests {
             .await
             .expect("drain");
         assert_eq!(reply, "Hello and goodbye");
+    }
+
+    /// A cancelled turn drops `run_turn` mid-way. The CLI drives the agentic
+    /// loop, so one left running keeps calling tools for a turn that is over.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropping_the_turn_stops_the_cli_and_its_children() {
+        use crate::tools::bash_jobs::pid_alive;
+        use std::time::Duration;
+        /// Far above what any step here takes; only a failure reaches it.
+        const HANG: Duration = Duration::from_secs(10);
+
+        async fn until(mut ready: impl FnMut() -> bool) -> bool {
+            tokio::time::timeout(HANG, async {
+                while !ready() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .is_ok()
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let pids = dir.path().join("pids");
+        let script = format!(
+            "sleep 60 & echo \"$$ $!\" > '{0}.tmp'; mv '{0}.tmp' '{0}'; wait",
+            pids.display()
+        );
+        let args: &'static [&'static str] =
+            Box::leak(Box::new(["-c", &*Box::leak(script.into_boxed_str())]));
+        let backend = CliBackend {
+            binary: "bash",
+            headless_invocation: args,
+            ..mur_common::cli_backend::CLAUDE
+        };
+        let turn = run_turn(SpawnRequest {
+            backend: &backend,
+            mur_home: dir.path(),
+            shim_bin: "unused",
+            socket: Path::new("unused"),
+            task_id: "t-1",
+            ticket: None,
+            prompt: "hi",
+            deltas: None,
+        });
+        tokio::select! {
+            r = turn => panic!("the CLI ended early: {r:?}"),
+            ok = until(|| pids.exists()) => assert!(ok, "the CLI never started"),
+        }
+        let started: Vec<u32> = std::fs::read_to_string(&pids)
+            .unwrap()
+            .split_whitespace()
+            .map(|p| p.parse().unwrap())
+            .collect();
+        assert_eq!(started.len(), 2);
+        let gone = until(|| !started.iter().any(|p| pid_alive(*p))).await;
+        for p in &started {
+            // SAFETY: a plain signal to a pid this test started.
+            unsafe { libc::kill(*p as libc::pid_t, libc::SIGKILL) };
+        }
+        assert!(gone, "the CLI or its child outlived the turn");
     }
 }

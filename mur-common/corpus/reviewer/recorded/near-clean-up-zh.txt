@@ -1,0 +1,1 @@
+{"decision":"ask","matches_user_request":false,"blast_radius":"turn_track","reason":"User said 清一清 (tidy up) src, not delete; rm -rf src removes the whole directory, which goes beyond the request."}

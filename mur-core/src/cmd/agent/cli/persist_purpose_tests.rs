@@ -43,13 +43,21 @@ fn conversation_then_fleet_run(home: &Path) -> (String, String) {
     (conversation, fleet)
 }
 
+/// Every channel `/channels N --follow` can reach, newest-first.
+fn followable(home: &Path) -> Vec<SessionInfo> {
+    find(home, AGENT, 10, mur_channel::purpose::has_agent, |_, _| {
+        true
+    })
+    .unwrap()
+}
+
 #[test]
 fn resume_picks_the_conversation_not_a_newer_fleet_run() {
     let tmp = TempDir::new().unwrap();
     let (conversation, fleet) = conversation_then_fleet_run(tmp.path());
     // Sanity: the run really is the newest channel the agent is in, so this
     // test fails for the right reason if the purpose filter is ever dropped.
-    let newest = list_followable(tmp.path(), AGENT, 1).unwrap();
+    let newest = followable(tmp.path());
     assert_eq!(newest[0].id, fleet, "fixture: the fleet run is newest");
 
     let resumed = latest(tmp.path(), AGENT).unwrap().expect("a conversation");
@@ -73,11 +81,7 @@ fn the_switch_listing_leaves_run_channels_out() {
 fn a_run_channel_can_still_be_followed() {
     let tmp = TempDir::new().unwrap();
     let (conversation, fleet) = conversation_then_fleet_run(tmp.path());
-    let ids: Vec<String> = list_followable(tmp.path(), AGENT, 10)
-        .unwrap()
-        .into_iter()
-        .map(|s| s.id)
-        .collect();
+    let ids: Vec<String> = followable(tmp.path()).into_iter().map(|s| s.id).collect();
     assert_eq!(ids, vec![fleet, conversation]);
 }
 
@@ -98,7 +102,7 @@ fn a_fleet_run_is_followable_by_the_id_the_user_can_guess() {
         panic!("{typed} did not parse as a follow");
     };
 
-    let followable = list_followable(tmp.path(), AGENT, 10).unwrap();
+    let followable = followable(tmp.path());
     assert_eq!(resolve(&followable, &target).expect("resolves").id, fleet);
     // The switch path sees the same words and finds nothing to attach to.
     let switchable = list_recent(tmp.path(), AGENT, 10).unwrap();
@@ -169,7 +173,7 @@ fn the_number_the_listing_prints_for_a_run_follows_that_run() {
     else {
         panic!("{typed} did not parse as a follow");
     };
-    let followable = list_followable(tmp.path(), AGENT, 10).unwrap();
+    let followable = followable(tmp.path());
     assert_eq!(resolve(&followable, &target).expect("resolves").id, fleet);
 }
 
@@ -182,7 +186,7 @@ fn switching_to_a_run_is_refused_with_the_follow_command() {
     use crate::cmd::agent::cli::slash_cmds::follow_only_msg;
     let tmp = TempDir::new().unwrap();
     let (conversation, fleet) = conversation_then_fleet_run(tmp.path());
-    let all = list_followable(tmp.path(), AGENT, 10).unwrap();
+    let all = followable(tmp.path());
     let number_of = |id: &str| all.iter().find(|s| s.id == id).unwrap().ordinal;
 
     let run = ChannelRef::Ordinal(number_of(&fleet));

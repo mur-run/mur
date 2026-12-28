@@ -270,6 +270,21 @@ pub fn audit(
         ));
     }
 
+    // 0d. A cache TTL on a provider whose client never sends one. The entry
+    //     works, but it does not do what its author expects.
+    for (key, e) in &reg.models {
+        if e.cache_ttl.is_some() && !matches!(e.provider.as_str(), "claude" | "anthropic") {
+            out.push(Finding::warn(
+                key.clone(),
+                format!(
+                    "`cache_ttl` is never sent with `provider: {}` — only `claude` and \
+                     `anthropic` send it. Delete the line.",
+                    e.provider
+                ),
+            ));
+        }
+    }
+
     // 1. Registry entries whose model id the catalog has never carried under
     //    any vendor we can name for them. See the module doc for what this does
     //    and does not prove.
@@ -369,6 +384,33 @@ pub fn read_agents(mur_home: &Path) -> Vec<AgentModel> {
     out
 }
 
+/// One line per agent whose reviewer asks for `on` but would not get it.
+fn reviewer_findings(home: &Path, reg: &ModelRegistry, agents: &[AgentModel]) -> Vec<Finding> {
+    use mur_common::hitl::reviewer::{ReviewerMode, config, effective_mode, resolve};
+    let global = mur_common::config::Config::load_or_default(&home.join("config.yaml"));
+    let mut out = Vec::new();
+    for a in agents {
+        let Ok((_, profile)) = crate::cmd::agent::load_profile_at(home, &a.name) else {
+            continue;
+        };
+        let Some(cfg) = config::resolved(&profile.hitl, &global) else {
+            continue;
+        };
+        if cfg.mode != ReviewerMode::On {
+            continue;
+        }
+        let model = resolve(reg, cfg.model.as_deref().unwrap_or_default());
+        if let (_, Some(why)) = effective_mode(Some(&cfg), home, model) {
+            out.push(Finding {
+                level: Level::Warn,
+                subject: format!("agent {}", a.name),
+                detail: why,
+            });
+        }
+    }
+    out
+}
+
 pub fn cmd_model_doctor() -> Result<()> {
     let mur_home = crate::cmd::agent::resolve_mur_home()?;
     let reg_path = mur_home.join("models.yaml");
@@ -386,7 +428,9 @@ pub fn cmd_model_doctor() -> Result<()> {
     let knows = catalog
         .as_ref()
         .map(|c| move |p: &str, m: &str| c.knows(p, m));
-    let findings = audit(&reg, &agents, knows.as_ref().map(|f| f as CatalogKnows<'_>));
+    let mut findings = audit(&reg, &agents, knows.as_ref().map(|f| f as CatalogKnows<'_>));
+
+    findings.extend(reviewer_findings(&mur_home, &reg, &agents));
 
     if findings.is_empty() {
         println!(

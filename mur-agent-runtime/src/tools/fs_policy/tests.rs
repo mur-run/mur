@@ -741,3 +741,19 @@ fn track_of_returns_pair_inside_track_only() {
     cwd.leave_track("t1", project);
     assert_eq!(cwd.track_of("t1"), None, "gone after leave");
 }
+
+/// The host keys the user confirmed: the agent may read them and never add one.
+#[test]
+fn own_pinned_host_keys_are_readable_and_never_writable() {
+    let tmp = tempfile::tempdir().unwrap();
+    let agent_home = std::fs::canonicalize(tmp.path()).unwrap().join("agents/a");
+    let known_hosts = mur_common::agent::known_hosts_path(&agent_home);
+    std::fs::create_dir_all(known_hosts.parent().unwrap()).unwrap();
+    std::fs::write(&known_hosts, "").unwrap();
+    let fs = for_file_tools(FilesystemEntitlement::default(), &agent_home);
+
+    assert!(!under_any_read_deny(&fs.deny, &known_hosts, &agent_home));
+    let chain = crate::sandbox::launch_chain::LaunchChain::inert();
+    check_write_entitlement(TEST_AGENT, &fs, &known_hosts, &chain)
+        .expect_err("a planted key would decide which host is trusted");
+}

@@ -31,6 +31,7 @@ fn ent_with_spawn(mode: SpawnMode, allowed: Vec<String>) -> Entitlements {
                 allowed_dirs: vec![],
             },
             pty: false,
+            vlc: false,
         },
         syscalls: SyscallsEntitlement::default(),
         limits: LimitsEntitlement::default(),

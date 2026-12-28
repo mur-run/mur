@@ -231,21 +231,15 @@ impl AllowOps for ProfileAllowOps<'_> {
         crate::cmd::agent::save_profile(&path, &mut p)
     }
     fn grant_live(&mut self, host: &str, session: bool) -> Result<(), String> {
-        let mut params = serde_json::json!({
-            "server": LIVE_ENTRY,
-            "host": host,
-            "session": session,
-            // `attach` adds the home's approval token.
-            "allow": true,
-        });
-        mur_common::hitl::approval_token::attach(&mut params, &self.home)
-            .map_err(|e| format!("could not read the approval token: {e}"))?;
-        crate::a2a_dial::dial_method(
+        crate::a2a_dial::dial_answer(
             &self.home,
             self.agent,
             mur_common::egress_event::GRANT_METHOD,
-            params,
-            crate::a2a_dial::DialMode::RequireRunning,
+            serde_json::json!({
+                "server": LIVE_ENTRY,
+                "host": host,
+                "session": session,
+            }),
         )
         .map(|_| ())
         .map_err(|e| format!("{e:#}"))
@@ -253,6 +247,15 @@ impl AllowOps for ProfileAllowOps<'_> {
     fn saved_profiles(&mut self) -> Vec<SavedProfile> {
         profile_hint::load_saved_profiles(&self.home)
     }
+}
+
+/// The live grant, for the dialer's test of what every surface sends.
+#[cfg(test)]
+pub(crate) fn grant_live_for_test(home: &std::path::Path, agent: &str, host: &str) {
+    let home = home.to_path_buf();
+    ProfileAllowOps { agent, home }
+        .grant_live(host, true)
+        .unwrap();
 }
 
 /// `/browser status`: the same table as `mur agent network`, plus which

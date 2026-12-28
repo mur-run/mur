@@ -451,15 +451,36 @@ impl JobTable {
         Ok(())
     }
 
+    /// Hold the table while `f` runs, then give `job_id` to the task it
+    /// names, if any.
+    #[cfg(all(test, unix))]
+    pub(crate) fn hand_over_while_held_for_tests(
+        &self,
+        job_id: &str,
+        f: impl FnOnce() -> Option<String>,
+    ) {
+        let mut jobs = self.lock();
+        if let Some(owner) = f() {
+            jobs.get_mut(job_id).expect("a known job").owner = Some(owner);
+        }
+    }
+
     /// D3/D8: end every running job the given task started.
     pub async fn kill_owned_by(&self, task_id: &str) -> usize {
-        let ids: Vec<String> = {
-            let jobs = self.lock();
-            jobs.iter()
-                .filter(|(_, j)| j.owner.as_deref() == Some(task_id) && j.done.borrow().is_none())
-                .map(|(id, _)| id.clone())
-                .collect()
-        };
+        self.kill_listed(self.running_owned_by(task_id)).await
+    }
+
+    /// The running jobs the given task started, for [`Self::kill_listed`].
+    pub(crate) fn running_owned_by(&self, task_id: &str) -> Vec<String> {
+        self.lock()
+            .iter()
+            .filter(|(_, j)| j.owner.as_deref() == Some(task_id) && j.done.borrow().is_none())
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    /// End these jobs as their turn's cancel does.
+    pub(crate) async fn kill_listed(&self, ids: Vec<String>) -> usize {
         self.kill_each(ids, KILL_GRACE).await
     }
 
@@ -551,7 +572,7 @@ fn read_since(chan: &Chan, cursor: &mut u64) -> (String, u64) {
 }
 
 #[derive(Clone, Copy)]
-enum Signal {
+pub(crate) enum Signal {
     Term,
     Kill,
 }
@@ -566,7 +587,7 @@ const FIRST_SIGNAL: &str = "taskkill";
 const SECOND_SIGNAL: &str = "taskkill";
 
 #[cfg(unix)]
-fn signal_group(pid: u32, sig: Signal) {
+pub(crate) fn signal_group(pid: u32, sig: Signal) {
     let sig = match sig {
         Signal::Term => libc::SIGTERM,
         Signal::Kill => libc::SIGKILL,
@@ -580,7 +601,7 @@ fn signal_group(pid: u32, sig: Signal) {
 }
 
 #[cfg(not(unix))]
-fn signal_group(pid: u32, _sig: Signal) {
+pub(crate) fn signal_group(pid: u32, _sig: Signal) {
     // ponytail: taskkill /T kills the tree on Windows; Job Objects if a
     // Windows user reports an orphan this misses.
     let _ = std::process::Command::new("taskkill")

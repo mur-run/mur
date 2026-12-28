@@ -869,13 +869,13 @@ fn request_body_marks_only_the_last_tool_as_a_breakpoint() {
 #[test]
 fn mark_cache_breakpoint_lifts_string_content_to_a_block() {
     let mut convo = vec![json!({"role": "user", "content": "hello"})];
-    mark_cache_breakpoint(&mut convo);
+    mark_cache_breakpoint(&mut convo, CacheTtl::default());
     assert_eq!(
         convo[0]["content"],
         json!([{"type": "text", "text": "hello", "cache_control": {"type": "ephemeral"}}])
     );
     let mut empty: Vec<serde_json::Value> = vec![];
-    mark_cache_breakpoint(&mut empty); // no messages: nothing to mark, no panic
+    mark_cache_breakpoint(&mut empty, CacheTtl::default()); // no messages: nothing to mark, no panic
 }
 
 #[test]
@@ -1010,7 +1010,7 @@ fn empty_stream_names_an_in_band_error_event() {
 
 #[test]
 fn empty_stream_keeps_the_raw_stop_reason_and_thinking() {
-    // `refusal` maps to EndTurn internally; the raw value is the evidence.
+    // `pause_turn` maps to EndTurn internally; the raw value is the evidence.
     let mut acc = StreamAccum::default();
     feed(
         &mut acc,
@@ -1018,12 +1018,12 @@ fn empty_stream_keeps_the_raw_stop_reason_and_thinking() {
             json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking"}}),
             json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"hmm…"}}),
             json!({"type":"content_block_stop","index":0}),
-            json!({"type":"message_delta","delta":{"stop_reason":"refusal"},"usage":{"output_tokens":7}}),
+            json!({"type":"message_delta","delta":{"stop_reason":"pause_turn"},"usage":{"output_tokens":7}}),
             json!({"type":"message_stop"}),
         ],
     );
     let msg = empty_message(acc);
-    assert!(msg.contains("stop_reason=refusal"), "{msg}");
+    assert!(msg.contains("stop_reason=pause_turn"), "{msg}");
     assert!(msg.contains("thinking_chars=4"), "{msg}");
     assert!(msg.contains("blocks=1"), "{msg}");
 }

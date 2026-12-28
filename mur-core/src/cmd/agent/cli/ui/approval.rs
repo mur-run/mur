@@ -9,8 +9,10 @@
 //! holds by construction — including the status-only form, where the status
 //! bar names the tool and the keys.
 
+use crate::cmd::agent::cli::dest::grant_for;
 use std::time::{Duration, Instant};
 
+use mur_common::hitl::shown;
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
@@ -24,6 +26,10 @@ use crate::cmd::agent::cli::call_summary::{elide_tail_cols, width_of};
 use crate::cmd::agent::cli::stream::HitlRequest;
 use crate::cmd::agent::cli::theme::Theme;
 use crate::cmd::fleet::review::murmur::bridge::HitlOrigin;
+
+#[path = "approval_terminal.rs"]
+pub(crate) mod terminal;
+use terminal::{Body, Notes};
 
 /// At or under this much time left, the countdown turns `error`.
 pub(crate) const COUNTDOWN_WARN: Duration = Duration::from_secs(30);
@@ -90,9 +96,17 @@ impl PanelForm {
 ///   the decision outranks the history;
 /// - status only.
 pub(super) fn panel_form(body_rows: u16, options: u16, avail: u16, total_h: u16) -> PanelForm {
-    let cap = avail
-        .saturating_sub(1)
-        .min(total_h.saturating_mul(PANEL_MAX_PCT) / 100);
+    form_within(
+        body_rows,
+        options,
+        avail,
+        total_h.saturating_mul(PANEL_MAX_PCT) / 100,
+    )
+}
+
+/// [`panel_form`] with the panel's own limit given in rows.
+fn form_within(body_rows: u16, options: u16, avail: u16, limit: u16) -> PanelForm {
+    let cap = avail.saturating_sub(1).min(limit);
     if avail >= BORDERED_MIN_ROWS {
         let chrome = chrome_rows(options);
         let room = cap.saturating_sub(chrome);
@@ -112,12 +126,27 @@ pub(super) fn panel_form(body_rows: u16, options: u16, avail: u16, total_h: u16)
 }
 
 /// The rows the panel's form is chosen from. `None` when no gate is open.
+///
+/// A call about a terminal may go past the 60 % limit, as far as its notes
+/// need: on an ordinary 24-row window they would not fit under it.
 pub(super) fn approval_form(app: &App, total_h: u16, avail: u16) -> Option<PanelForm> {
     let req = app.hitl.as_ref()?;
     let width = app.width.max(1);
     let options = hitl_choices(app.hitl_origin).len() as u16;
-    let body = body_lines(req, app.theme, inner_cols(width));
-    Some(panel_form(body.len() as u16, options, avail, total_h))
+    let body = panel_body(app, req, inner_cols(width));
+    let rows = |n: usize| u16::try_from(n).unwrap_or(u16::MAX);
+    let wanted = match body.wants() {
+        0 => 0,
+        n => chrome_rows(options).saturating_add(rows(n)),
+    };
+    let limit = (total_h.saturating_mul(PANEL_MAX_PCT) / 100).max(wanted);
+    let form = form_within(rows(body.rows()), options, avail, limit);
+    if let PanelForm::Full { body: room } = form
+        && body.draw(usize::from(room), app.theme).is_none()
+    {
+        return Some(PanelForm::NoBody);
+    }
+    Some(form)
 }
 
 /// Rows the docked bands take above a composer `input_h` rows tall, in a
@@ -133,7 +162,9 @@ pub(super) fn docked_rows(
     input_h: u16,
 ) -> (u16, u16, u16, Option<PanelForm>) {
     let rail_h = super::rail::fleet_rail_height(app);
-    let avail = total_h.saturating_sub(1 + input_h + rail_h);
+    // A running `!cmd` and the jobs row keep their rows while a gate is open.
+    let shell_h = super::live::live_height(app, total_h) + super::live::jobs_height(app);
+    let avail = total_h.saturating_sub(1 + input_h + rail_h + shell_h);
     let form = approval_form(app, total_h, avail);
     if let Some(form) = form {
         let options = hitl_choices(app.hitl_origin).len() as u16;
@@ -177,9 +208,12 @@ pub(super) fn status_only(app: &App, total_h: u16) -> bool {
     )
 }
 
+/// Columns a bordered panel spends on its sides: border and padding.
+const PANEL_SIDE_COLS: u16 = 4;
+
 /// Columns inside the border.
 fn inner_cols(width: u16) -> usize {
-    usize::from(width.saturating_sub(4))
+    usize::from(width.saturating_sub(PANEL_SIDE_COLS))
 }
 
 /// `m:ss` until `deadline`.
@@ -206,8 +240,8 @@ pub(super) fn countdown_style(theme: &'static Theme, left: Duration) -> Style {
 /// out when the call has none.
 pub(super) fn title_text(req: &HitlRequest) -> String {
     match target_of(&req.tool_input) {
-        Some(t) => format!("{} · {t}", req.tool_name),
-        None => req.tool_name.clone(),
+        Some(t) => format!("{} · {}", shown::inline(&req.tool_name), shown::inline(&t)),
+        None => shown::inline(&req.tool_name),
     }
 }
 
@@ -219,52 +253,121 @@ fn target_of(input: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
-/// The body for this call, before folding:
+/// The body for this call, before folding. Nothing is cut and nothing is left
+/// out, because the answer is signed for all of it; long text wraps:
 ///
 /// - an edit `diff::edit_diff_lines` accepts: the diff, with the transcript
-///   card's rendering and tokens (its path row is dropped — the title has it);
-/// - `bash`: the command, wrapped with a hanging indent;
-/// - anything else: one `key: value` row per field, strings unescaped, each
-///   value cut to one row with `…`.
+///   card's rendering and tokens, then the arguments the diff does not show;
+/// - `bash`: the command, then its other arguments;
+/// - anything else: one `key: value` entry per argument.
+///
+/// The runtime's own `prompt` and `risk`, when it sent them, come last. What a
+/// call about a terminal needs besides is in [`Notes`].
 pub(super) fn body_lines(
     req: &HitlRequest,
     theme: &'static Theme,
     cols: usize,
 ) -> Vec<Line<'static>> {
-    if let Some(diff) =
-        crate::cmd::agent::cli::diff::edit_diff_lines(&req.tool_name, &req.tool_input, theme)
+    let input = &req.tool_input;
+    let mut out = Vec::new();
+    if let Some(diff) = crate::cmd::agent::cli::diff::edit_diff_lines(&req.tool_name, input, theme)
     {
-        let has_path = target_of(&req.tool_input).is_some();
-        return diff.into_iter().skip(usize::from(has_path)).collect();
+        out.extend(diff.into_iter().flat_map(|l| wrap_diff_row(l, cols)));
+        for (k, v) in crate::cmd::agent::cli::diff::undiffed_fields(input) {
+            out.extend(field_lines(&k, &v, cols, theme));
+        }
+    } else {
+        let command = input
+            .get("command")
+            .and_then(Value::as_str)
+            .filter(|_| req.tool_name.eq_ignore_ascii_case("bash"));
+        if let Some(cmd) = command {
+            out.extend(hanging_wrap(&shown::escape(cmd), cols, theme.text));
+        }
+        match input {
+            Value::Object(map) => {
+                for (k, v) in map {
+                    if command.is_none() || k != "command" {
+                        out.extend(field_lines(k, v, cols, theme));
+                    }
+                }
+            }
+            Value::Null => {}
+            other => out.extend(hanging_wrap(
+                &shown::escape(&other.to_string()),
+                cols,
+                theme.text,
+            )),
+        }
     }
-    if req.tool_name.eq_ignore_ascii_case("bash")
-        && let Some(cmd) = req.tool_input.get("command").and_then(Value::as_str)
-    {
-        return hanging_wrap(cmd, cols, theme.text);
+    for k in ["prompt", "risk"] {
+        if let Some(v) = req.call.get(k).filter(|v| !v.is_null()) {
+            out.extend(field_lines(k, v, cols, theme));
+        }
     }
-    match &req.tool_input {
-        Value::Object(map) => map
-            .iter()
-            .map(|(k, v)| {
-                let value = match v {
-                    Value::String(s) => s.replace('\n', " ⏎ "),
-                    other => other.to_string(),
-                };
-                let lead = format!("{k}: ");
-                let room = cols.saturating_sub(width_of(&lead));
-                Line::from(vec![
-                    Span::styled(lead, theme.muted),
-                    Span::styled(elide_tail_cols(&value, room), theme.text),
-                ])
-            })
-            .collect(),
-        Value::Null => Vec::new(),
-        other => vec![Line::styled(
-            elide_tail_cols(&other.to_string(), cols),
-            theme.text,
-        )],
-    }
+    out
 }
+
+fn panel_body(app: &App, req: &HitlRequest, cols: usize) -> Body {
+    let notes = Notes::of(req, &app.terminals, app.hitl_origin);
+    Body::new(&notes, body_lines(req, app.theme, cols), app.theme, cols)
+}
+
+/// `key: value`, wrapped. Rows after the first are indented, so a value cannot
+/// pass for another argument.
+fn field_lines(k: &str, v: &Value, cols: usize, theme: &'static Theme) -> Vec<Line<'static>> {
+    let value = match v {
+        Value::String(s) => shown::escape(s),
+        other => shown::escape(&other.to_string()),
+    };
+    let lead = format!("{}: ", shown::inline(k));
+    let mut rows = hanging_wrap(&format!("{lead}{value}"), cols, theme.text);
+    // Dim the name when it fits on the first row; a longer one stays plain.
+    if let Some(first) = rows.first_mut() {
+        let text: String = first.spans.iter().map(|s| s.content.as_ref()).collect();
+        if let Some(rest) = text.strip_prefix(&lead) {
+            *first = Line::from(vec![
+                Span::styled(lead, theme.muted),
+                Span::styled(rest.to_string(), theme.text),
+            ]);
+        }
+    }
+    rows
+}
+
+/// One diff row wrapped to `cols`. The mark stays on the first row; the rest
+/// line up under the text.
+fn wrap_diff_row(line: Line<'static>, cols: usize) -> Vec<Line<'static>> {
+    let style = line.style;
+    let mut spans = line.spans;
+    let Some(text) = spans.pop() else {
+        return vec![Line::default()];
+    };
+    let gutter: usize = spans.iter().map(|s| width_of(&s.content)).sum();
+    // Tabs are ordinary indentation in code, so they are drawn as such.
+    let shown_text = text
+        .content
+        .split('\t')
+        .map(shown::inline)
+        .collect::<Vec<_>>()
+        .join(TAB);
+    super::hitl::wrap_row(&shown_text, cols.saturating_sub(gutter).max(1))
+        .into_iter()
+        .enumerate()
+        .map(|(i, r)| {
+            let mut row = if i == 0 {
+                std::mem::take(&mut spans)
+            } else {
+                vec![Span::styled(" ".repeat(gutter), text.style)]
+            };
+            row.push(Span::styled(r, text.style));
+            Line::from(row).style(style)
+        })
+        .collect()
+}
+
+/// How a tab in a diff row is drawn.
+const TAB: &str = "    ";
 
 /// Indent continuation rows of a wrapped command by this many columns.
 const HANGING_INDENT: usize = 2;
@@ -355,17 +458,15 @@ fn option_label(
     origin: HitlOrigin,
     composer: &str,
     selected: bool,
+    scope_hidden: bool,
 ) -> String {
     match choice {
+        HitlChoice::Tool if scope_hidden => terminal::SCOPE_HIDDEN.to_string(),
         HitlChoice::Deny => deny_label(origin, composer, selected),
         HitlChoice::Once => "Yes".to_string(),
         HitlChoice::Tool | HitlChoice::All => {
-            let grant = crate::cmd::agent::cli::dest::grant_for(
-                &req.tool_name,
-                Some(&req.tool_input),
-                req.tier(),
-            );
-            choice.label(&grant)
+            let grant = grant_for(&req.tool_name, Some(&req.tool_input), req.tier());
+            shown::inline(&choice.label(&grant))
         }
     }
 }
@@ -415,6 +516,7 @@ fn compact_options(
     req: &HitlRequest,
     choices: &[HitlChoice],
     selected: usize,
+    scope_hidden: bool,
     theme: &'static Theme,
 ) -> Line<'static> {
     let mut spans = vec![Span::raw(" ")];
@@ -424,7 +526,8 @@ fn compact_options(
         }
         let word = match c {
             HitlChoice::Once => "Yes".to_string(),
-            HitlChoice::Tool => req.tool_name.clone(),
+            HitlChoice::Tool if scope_hidden => terminal::SCOPE_HIDDEN_WORD.to_string(),
+            HitlChoice::Tool => shown::inline(&req.tool_name),
             HitlChoice::All => ALL_WORD.to_string(),
             HitlChoice::Deny => "No".to_string(),
         };
@@ -441,11 +544,20 @@ fn compact_options(
     Line::from(spans)
 }
 
-/// Draw the panel in `area`, in the form `form`.
-pub(super) fn render_approval(f: &mut Frame, app: &App, area: Rect, form: PanelForm, now: Instant) {
-    let Some(req) = app.hitl.as_ref() else { return };
+/// Draw the panel in `area`, in the form `form`. True when it shows, whole,
+/// what the session answer would allow for a terminal.
+pub(super) fn render_approval(
+    f: &mut Frame,
+    app: &App,
+    area: Rect,
+    form: PanelForm,
+    now: Instant,
+) -> bool {
+    let Some(req) = app.hitl.as_ref() else {
+        return false;
+    };
     if area.height == 0 || form == PanelForm::StatusOnly {
-        return;
+        return false;
     }
     let theme = app.theme;
     let origin = app.hitl_origin;
@@ -459,7 +571,13 @@ pub(super) fn render_approval(f: &mut Frame, app: &App, area: Rect, form: PanelF
         None => title_text(req),
     };
 
+    let needs_scope = terminal::needs_scope(req, origin);
+    let warned = Notes::of(req, &app.terminals, origin).warning.is_some();
+
     if form == PanelForm::Compact {
+        // The call is not drawn here, so say where it can be read.
+        let mark = if warned { "⚠ " } else { "" };
+        let clock = format!("{mark}Ctrl+O · {clock}");
         let cols = usize::from(area.width);
         let room = cols.saturating_sub(width_of(&clock) + 3);
         let head = Line::from(vec![
@@ -472,23 +590,35 @@ pub(super) fn render_approval(f: &mut Frame, app: &App, area: Rect, form: PanelF
             ),
             Span::styled(clock, clock_style),
         ]);
-        let rows = vec![head, compact_options(req, choices, selected, theme)];
+        let rows = vec![
+            head,
+            compact_options(req, choices, selected, needs_scope, theme),
+        ];
         f.render_widget(Paragraph::new(rows), area);
-        return;
+        return false;
     }
 
     let cols = inner_cols(area.width);
     let mut lines: Vec<Line<'static>> = Vec::new();
-    if let PanelForm::Full { body } = form {
-        let all = body_lines(req, theme, cols);
-        lines.extend(fold(all, usize::from(body), theme));
-        lines.push(Line::default());
-    } else {
-        lines.push(Line::styled(NO_BODY_HINT, theme.muted));
+    let drawn = match form {
+        PanelForm::Full { body } => panel_body(app, req, cols).draw(usize::from(body), theme),
+        _ => None,
+    };
+    // Rows past the area are clipped, so what was drawn there was not shown.
+    let fits = area.width > PANEL_SIDE_COLS && area.height >= form.height(choices.len() as u16);
+    let scope_shown = fits && drawn.as_ref().is_some_and(|d| d.scope);
+    match drawn {
+        Some(d) => {
+            lines.extend(d.rows);
+            lines.push(Line::default());
+        }
+        None if warned => lines.push(Line::styled(terminal::WARNING_HINT, theme.warn)),
+        None => lines.push(Line::styled(NO_BODY_HINT, theme.muted)),
     }
+    let scope_hidden = needs_scope && !scope_shown;
     let composer = app.input_text();
     for (i, c) in choices.iter().enumerate() {
-        let label = option_label(*c, req, origin, &composer, i == selected);
+        let label = option_label(*c, req, origin, &composer, i == selected, scope_hidden);
         lines.push(option_line(i, label, *c, i == selected, cols, theme));
     }
 
@@ -504,6 +634,7 @@ pub(super) fn render_approval(f: &mut Frame, app: &App, area: Rect, form: PanelF
         .title(Line::from(Span::styled(format!(" {clock} "), clock_style)).right_aligned())
         .padding(ratatui::widgets::Padding::horizontal(1));
     f.render_widget(Paragraph::new(lines).block(block), area);
+    scope_shown
 }
 
 #[cfg(test)]

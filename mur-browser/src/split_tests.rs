@@ -242,6 +242,11 @@ fn split_parts_always_merge_again() {
             .iter()
             .map(|(site, state)| Part { site, state })
             .collect();
-        merge_states(&parts).unwrap_or_else(|e| panic!("domains {domains:?}: {e}"));
+        let merged = merge_states(&parts).unwrap();
+        assert!(
+            merged.conflicts.is_empty(),
+            "domains {domains:?}: {:?}",
+            merged.conflicts
+        );
     }
 }

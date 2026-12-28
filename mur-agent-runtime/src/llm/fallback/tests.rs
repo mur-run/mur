@@ -91,7 +91,7 @@ impl LlmClient for ScriptClient {
     }
 }
 
-fn factory_for(scripts: HashMap<String, Vec<Result<(), LlmError>>>) -> ClientFactory {
+pub(super) fn factory_for(scripts: HashMap<String, Vec<Result<(), LlmError>>>) -> ClientFactory {
     Box::new(move |r: &str| {
         let o = scripts.get(r).cloned().unwrap_or_else(|| vec![Ok(())]);
         Ok(Arc::new(ScriptClient {
@@ -102,7 +102,7 @@ fn factory_for(scripts: HashMap<String, Vec<Result<(), LlmError>>>) -> ClientFac
     })
 }
 
-fn retry0() -> RetryConfig {
+pub(super) fn retry0() -> RetryConfig {
     RetryConfig {
         max_retries: 0,
         backoff_base_ms: 1,

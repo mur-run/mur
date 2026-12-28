@@ -18,7 +18,9 @@
 //! ## What gets checked
 //!
 //! Only [`should_check`] calls: `bash` with a command whose static tier is
-//! exactly `Write`. `Read` is a proof from the audited list (a model has
+//! exactly `Write`, and a `mur pty send` at `NetworkEgress`: one answer can
+//! cover later sends, and only a raise here stops that for input no list
+//! recognises (`DROP TABLE`). `Read` is a proof from the audited list (a model has
 //! nothing to add), and anything above `Write` already asks. Non-`bash` tools
 //! and command-less calls that fall to `Write` are not checked either, and a
 //! call misclassified as `Read` is fixed in layer 2 (`bash_class` / `dest`),
@@ -31,6 +33,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::RiskTier;
+use super::tool_tier::pty;
 
 /// How long the gate waits for the model before keeping the static tier.
 pub const DEFAULT_TIMEOUT_MS: u64 = 4_000;
@@ -58,7 +61,18 @@ impl IntentCheckConfig {
 
 /// Is this call one the model is asked about?
 pub fn should_check(tool_name: &str, input: Option<&Value>, static_tier: RiskTier) -> bool {
-    static_tier == RiskTier::Write && command(tool_name, input).is_some()
+    subject(tool_name, input, static_tier).is_some()
+}
+
+/// The text the model rates for this call, `None` when it is not asked. For a
+/// `mur pty send` that is what gets typed, not the command line around it.
+pub fn subject(tool_name: &str, input: Option<&Value>, static_tier: RiskTier) -> Option<String> {
+    let cmd = command(tool_name, input)?;
+    match static_tier {
+        RiskTier::Write => Some(cmd.to_owned()),
+        RiskTier::NetworkEgress if pty::sends(cmd) => Some(pty::all_typed_text(cmd)),
+        _ => None,
+    }
 }
 
 /// The `bash` command text, when this is a `bash` call that has one.
@@ -199,6 +213,18 @@ mod tests {
             RiskTier::Write
         ));
         assert!(!should_check("bash", None, RiskTier::Write));
+    }
+
+    #[test]
+    fn a_pty_send_is_rated_on_what_it_types() {
+        let subject = |cmd: &str, tier| subject("bash", Some(&json!({ "command": cmd })), tier);
+        let send = "mur pty send d DROP Space 'TABLE x;' Enter";
+        assert_eq!(
+            subject(send, RiskTier::NetworkEgress).as_deref(),
+            Some("DROP TABLE x;\n")
+        );
+        assert_eq!(subject(send, RiskTier::Destructive), None);
+        assert_eq!(subject("curl http://x", RiskTier::NetworkEgress), None);
     }
 
     #[test]

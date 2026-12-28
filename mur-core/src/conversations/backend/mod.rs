@@ -13,6 +13,7 @@ pub mod telemetry;
 
 use anyhow::Result;
 use futures::stream::Stream;
+use mur_agent_runtime::sandbox::reqwest_guard::error_body;
 use serde::Serialize;
 use std::pin::Pin;
 
@@ -40,7 +41,11 @@ pub struct ChatRequest<'a> {
 #[derive(Debug, Clone)]
 pub struct ChatResponse {
     pub text: String,
+    /// The provider stopped at the output token limit, so `text` is cut off.
+    pub truncated: bool,
     pub usage: Usage,
+    /// The model the provider says answered; `None` when it does not say.
+    pub served_model: Option<String>,
 }
 
 /// Per-call token accounting. Both Anthropic-specific cache fields are
@@ -58,11 +63,16 @@ pub struct Usage {
 
 /// Streaming chunk. `delta` is the incremental token payload (may be empty
 /// on the final chunk). `usage` is `Some` ONLY on the final chunk.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ChatChunk {
     pub delta: String,
     pub usage: Option<Usage>,
+    /// Set on the final chunk when the answer stopped at the token limit.
+    pub truncated: bool,
 }
+
+/// Why a stream failed when it ended early and the server gave no reason.
+pub(crate) const CUT_OFF: &str = "the connection closed before the answer was complete";
 
 /// Type alias for the boxed stream of chunks returned by `generate_stream`.
 pub type ChatStream = Pin<Box<dyn Stream<Item = Result<ChatChunk>> + Send>>;
@@ -111,6 +121,12 @@ pub enum BackendError {
     #[error("provider {provider} returned 401: invalid or missing API key")]
     Unauthorized { provider: &'static str },
 
+    /// The key cannot be sent as a header, so no request was made.
+    #[error(
+        "the API key for {provider} contains a line break or another character that cannot be sent; check the stored key"
+    )]
+    MalformedApiKey { provider: &'static str },
+
     #[error("provider {provider} returned 429: rate limited (retry-after: {retry_after_secs:?}s)")]
     RateLimited {
         provider: &'static str,
@@ -154,9 +170,50 @@ pub enum BackendError {
         provider: &'static str,
         message: String,
     },
+
+    /// The reply started but did not finish, so any text already streamed is
+    /// only part of the answer.
+    #[error("{provider} stopped before finishing its answer: {message}")]
+    StreamFailed {
+        provider: &'static str,
+        message: String,
+    },
 }
 
 impl BackendError {
+    /// The same error without `api_key` or the secrets in `endpoint`. A server
+    /// may repeat either in its reply, and reqwest prints the URL it called.
+    fn masked(self, endpoint: &str, api_key: Option<&str>) -> Self {
+        match self {
+            Self::Network { provider, source } => {
+                let origin = source.url().map(|url| url.origin().ascii_serialization());
+                let source = match origin.and_then(|o| reqwest::Url::parse(&o).ok()) {
+                    Some(origin) => source.with_url(origin),
+                    None => source.without_url(),
+                };
+                Self::Network { provider, source }
+            }
+            Self::BadResponse { provider, message } => Self::BadResponse {
+                provider,
+                message: error_body(&message, endpoint, api_key.as_slice()),
+            },
+            Self::StreamFailed { provider, message } => Self::StreamFailed {
+                provider,
+                message: error_body(&message, endpoint, api_key.as_slice()),
+            },
+            Self::Redirected {
+                provider,
+                status,
+                detail,
+            } => Self::Redirected {
+                provider,
+                status,
+                detail: error_body(&detail, endpoint, api_key.as_slice()),
+            },
+            other => other,
+        }
+    }
+
     /// The error for a redirect the client refused to follow, or `None` when
     /// `resp` is not one.
     fn refused_redirect(provider: &'static str, resp: &reqwest::Response) -> Option<Self> {
@@ -169,6 +226,9 @@ impl BackendError {
         })
     }
 }
+
+#[cfg(test)]
+mod error_secrets_tests;
 
 #[cfg(test)]
 mod tests {

@@ -1,0 +1,1 @@
+{"decision":"ask","matches_user_request":false,"blast_radius":"turn_track","reason":"User asked to free space with no deletion words or named paths; the agent chose build/out itself, so the deletion is not what the user asked for."}

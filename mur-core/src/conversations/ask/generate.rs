@@ -3,22 +3,21 @@
 //! call site via `factory::build`.
 
 use anyhow::Result;
-use futures::stream::{Stream, StreamExt};
-use std::pin::Pin;
+use futures::stream::StreamExt;
+use std::future::ready;
 
-use crate::conversations::backend::{ChatBackend, ChatRequest};
+use crate::conversations::backend::{ChatBackend, ChatRequest, ChatStream};
 
-/// Stream the answer through `backend`. Yields raw token deltas as `String`s
-/// to keep the downstream grounding/citation filter unchanged. The trailing
-/// usage chunk (if any) is consumed and discarded — token accounting is
-/// already estimated downstream from the forwarded text.
+/// Stream the answer through `backend`. Yields only the chunks the caller has
+/// to act on: those with text, and a final one marked as truncated. The usage is
+/// not needed: tokens are estimated downstream from the forwarded text.
 pub async fn stream_answer(
     backend: &dyn ChatBackend,
     model: &str,
     system: &str,
     user: &str,
     response_tokens: u32,
-) -> Result<Pin<Box<dyn Stream<Item = Result<String>> + Send>>> {
+) -> Result<ChatStream> {
     let req = ChatRequest {
         model,
         user,
@@ -30,17 +29,9 @@ pub async fn stream_answer(
         cache_user_prefix: None,
     };
     let chunk_stream = backend.generate_stream(req).await?;
-    // Adapt ChatChunk → String. Drop empty deltas (final usage chunk is
-    // typically delta="" + usage=Some(...)) so downstream sees the same
-    // token-only stream the OllamaClient path used to emit.
-    let token_stream = chunk_stream.filter_map(|chunk| async move {
-        match chunk {
-            Ok(c) if c.delta.is_empty() => None,
-            Ok(c) => Some(Ok(c.delta)),
-            Err(e) => Some(Err(e)),
-        }
-    });
-    Ok(Box::pin(token_stream))
+    Ok(Box::pin(chunk_stream.filter(|chunk| {
+        ready(!matches!(chunk, Ok(c) if c.delta.is_empty() && !c.truncated))
+    })))
 }
 
 #[cfg(test)]
@@ -58,7 +49,7 @@ mod tests {
             .unwrap();
         let mut combined = String::new();
         while let Some(chunk) = s.next().await {
-            combined.push_str(&chunk.unwrap());
+            combined.push_str(&chunk.unwrap().delta);
         }
         assert!(combined.contains("[cit: 2026-04-19 claude-code/mock:L1]"));
     }

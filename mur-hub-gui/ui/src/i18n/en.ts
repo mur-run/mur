@@ -1,9 +1,11 @@
 import { browserEn } from "./browser";
+import { hitlEn } from "./hitl";
 import { sshEn } from "./ssh";
 
 export const en = {
   ...sshEn,
   ...browserEn,
+  ...hitlEn,
   "app.newAgent": "New Agent",
   "app.importAgent": "Import Agent",
   "app.importAgentTooltip": "Install an agent from a signed .muragent package",
@@ -573,6 +575,10 @@ export const en = {
   "hitl.session": "Don't ask again this session",
   "hitl.sessionHint": "In this channel, until the Hub closes or you switch, auto-allow: {label}",
   "hitl.autoAllowed": "✓ Auto-allowed (this session): {label}",
+  "hitl.timedOut": "⏱ Time ran out — no answer was given on this card",
+  "hitl.allowedElsewhere": "✓ Already allowed in another window",
+  "hitl.deniedElsewhere": "✕ Already denied in another window",
+  "hitl.closed": "⏱ No longer waiting — it timed out or was answered elsewhere",
   // ── Specialist wizard — Role picker (T5) ──
   "wizard.role.title": "Choose a role template",
   "wizard.role.hint": "Select the role that best describes your agent's purpose. MUR will generate skills and a system prompt tailored to it.",

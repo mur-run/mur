@@ -126,13 +126,10 @@ impl IntentChecker {
         input: &serde_json::Value,
         static_tier: RiskTier,
     ) -> RiskTier {
-        if !intent::should_check(tool_name, Some(input), static_tier) {
-            return static_tier;
-        }
-        let Some(cmd) = intent::command(tool_name, Some(input)) else {
+        let Some(text) = intent::subject(tool_name, Some(input), static_tier) else {
             return static_tier;
         };
-        let tier = intent::raise(static_tier, self.rate(task_id, cmd).await);
+        let tier = intent::raise(static_tier, self.rate(task_id, &text).await);
         if tier > static_tier {
             tracing::info!(
                 model = self.model_name(),

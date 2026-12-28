@@ -29,11 +29,7 @@ fn continuation_runner(
 ) -> Arc<TaskRunner> {
     use crate::llm::stub::SequenceLlm;
     let (notif_tx, _rx) = tokio::sync::mpsc::channel(16);
-    let pa: Arc<
-        tokio::sync::Mutex<
-            HashMap<String, tokio::sync::oneshot::Sender<crate::hitl::HitlDecision>>,
-        >,
-    > = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    let pa = empty_pending_approvals();
     Arc::new(
         TaskRunner::with_llm(Arc::new(SequenceLlm::new(responses)))
             .with_pending_approvals(pa)
@@ -156,11 +152,7 @@ async fn review_autonomy_hands_back() {
 async fn continuation_does_not_fire_on_a_budget_stop() {
     use crate::llm::stub::SequenceLlm;
     let (notif_tx, _rx) = tokio::sync::mpsc::channel(16);
-    let pa: Arc<
-        tokio::sync::Mutex<
-            HashMap<String, tokio::sync::oneshot::Sender<crate::hitl::HitlDecision>>,
-        >,
-    > = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    let pa = empty_pending_approvals();
     let runner = Arc::new(
         TaskRunner::with_llm(Arc::new(SequenceLlm::new(vec![
             tool_call_response("id-0", "echo step-0"),
@@ -203,11 +195,7 @@ async fn max_iterations_exceeded_yields_completed_with_summary() {
     ];
     let llm = SequenceLlm::new(responses);
     let (notif_tx, _rx) = tokio::sync::mpsc::channel(16);
-    let pa: Arc<
-        tokio::sync::Mutex<
-            HashMap<String, tokio::sync::oneshot::Sender<crate::hitl::HitlDecision>>,
-        >,
-    > = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    let pa = empty_pending_approvals();
     let runner = Arc::new(
         TaskRunner::with_llm(Arc::new(llm))
             .with_pending_approvals(pa)

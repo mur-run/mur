@@ -16,6 +16,10 @@
 //! `auto_allowed: true` (the chat shows an info card) and logged.
 
 use mur_common::hitl::RiskTier;
+use mur_common::hitl::pty_grant::PtyScope;
+use mur_common::pty_session::card::terminal_lines;
+use mur_common::pty_session::terminals::Terminals;
+use mur_core::a2a_dial::StepEvent;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
@@ -54,11 +58,71 @@ impl SessionAllow {
 #[derive(Default)]
 pub struct SessionAllowState(pub SessionAllow);
 
+/// The `mur pty` terminals each agent opened while this Hub watched.
+#[derive(Default)]
+pub struct TerminalsState(Mutex<HashMap<String, AgentTerminals>>);
+
+#[derive(Default)]
+struct AgentTerminals {
+    seen: Terminals,
+    /// `bash` calls still running, by step id.
+    running: HashMap<String, String>,
+}
+
+impl TerminalsState {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, AgentTerminals>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn on_step(&self, agent: &str, step: &StepEvent) {
+        match step {
+            StepEvent::Started {
+                step_id,
+                name,
+                args,
+                ..
+            } => {
+                if let Some(cmd) = mur_common::hitl::intent::command(name, Some(args)) {
+                    self.lock()
+                        .entry(agent.to_owned())
+                        .or_default()
+                        .running
+                        .insert(step_id.clone(), cmd.to_owned());
+                }
+            }
+            StepEvent::Completed {
+                step_id,
+                ok,
+                output,
+                ..
+            } => {
+                if let Some(a) = self.lock().get_mut(agent)
+                    && let Some(cmd) = a.running.remove(step_id)
+                    && *ok
+                {
+                    a.seen.note(&cmd, output);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn seen(&self, agent: &str) -> Terminals {
+        self.lock()
+            .get(agent)
+            .map(|a| a.seen.clone())
+            .unwrap_or_default()
+    }
+}
+
 /// One call of a batch, decorated with what a session answer would cover.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DecoratedCall {
     pub wire: Value,
     pub hitl_id: String,
+    /// The hash of the call as received, sent back with the answer
+    /// (`mur_common::hitl::shown`).
+    pub shown: String,
     /// `(key, label)`; `None` = this call must keep asking.
     pub grant: Option<(String, String)>,
 }
@@ -83,6 +147,7 @@ fn calls_of(params: &Value) -> Vec<Value> {
             "tool_input": params.get("tool_input"),
             "action_hash": params.get("action_hash"),
             "risk": params.get("risk"),
+            "prompt": params.get("prompt"),
         })],
     }
 }
@@ -103,6 +168,7 @@ fn decorate(call: Value, scoped: bool) -> DecoratedCall {
         .unwrap_or("")
         .to_string();
     DecoratedCall {
+        shown: mur_common::hitl::shown::of_call(&call),
         wire: call,
         hitl_id,
         grant,
@@ -138,17 +204,40 @@ pub fn event_payload(
     channel: Option<&str>,
     params: &Value,
     calls: &[DecoratedCall],
+    terminals: &Terminals,
     auto_allowed: bool,
 ) -> Value {
     let wire: Vec<Value> = calls
         .iter()
         .map(|c| {
             let mut w = c.wire.clone();
-            if let (Some(obj), Some((key, label))) = (w.as_object_mut(), &c.grant) {
+            if let Some(obj) = w.as_object_mut() {
+                obj.insert(mur_common::hitl::shown::PARAM.into(), json!(c.shown));
+                // What the card displays: exactly what that hash covers.
                 obj.insert(
-                    "session_grant".into(),
-                    json!({ "key": key, "label": label }),
+                    "shown_text".into(),
+                    json!(mur_common::hitl::shown::render(&c.wire)),
                 );
+                // Ours to offer: never ones the agent put there.
+                obj.remove("session_grant");
+                obj.remove("terminal_lines");
+                if let Some((key, label)) = &c.grant {
+                    obj.insert(
+                        "session_grant".into(),
+                        json!({
+                            "key": key,
+                            "label": mur_common::hitl::shown::inline(label),
+                            "terminal": key.starts_with(PtyScope::KEY_PREFIX),
+                        }),
+                    );
+                }
+            }
+            let tool = c.wire.get("tool_name").and_then(Value::as_str);
+            if let (Some(obj), Some(tool), Some(input)) =
+                (w.as_object_mut(), tool, c.wire.get("tool_input"))
+                && let Some(lines) = terminal_lines(tool, input, terminals)
+            {
+                obj.insert("terminal_lines".into(), json!(lines));
             }
             w
         })

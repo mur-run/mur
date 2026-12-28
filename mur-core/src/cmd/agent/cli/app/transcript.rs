@@ -59,9 +59,11 @@ impl App {
         // A fresh client-side task id per turn (used for cancellation).
         let task_id = uuid::Uuid::now_v7().to_string();
         self.current_task_id = Some(task_id.clone());
+        self.turns_begun += 1;
         self.inflight_params = None;
         self.send_retried = false;
         self.turn_produced_output = false;
+        self.turn_queued = false;
         self.turn_bubble = None;
         self.streaming = true;
         self.turn_started = Some(std::time::Instant::now());
@@ -132,6 +134,12 @@ impl App {
     /// matched, so a late event that no longer has a live turn can't write a
     /// phantom line or thread a stale context id.
     pub fn finish_agent_turn(&mut self, reply: String, task_id: Option<String>) {
+        self.finish_reply(reply, task_id, false);
+    }
+
+    /// [`Self::finish_agent_turn`]; `declined` when the model refused after
+    /// part of the reply was shown, so later turns leave the request out.
+    pub fn finish_reply(&mut self, reply: String, task_id: Option<String>, declined: bool) {
         let width = self.body_cols();
         let theme = self.theme;
         let mut body = None;
@@ -166,7 +174,7 @@ impl App {
             // (#716). Read (not taken) here: `reveal_suggestions` still runs
             // after this to surface them in the composer.
             let offered = self.pending_suggestions.clone();
-            self.persist_turn("agent", &b, task_id.as_deref(), &offered);
+            self.persist_reply("agent", &b, task_id.as_deref(), &offered, declined);
         }
         self.streaming = false;
         self.current_task_id = None;
@@ -280,10 +288,11 @@ impl App {
         let Some((id, seq)) = self.pending_channel.take() else {
             return;
         };
-        if let Err(e) = self.session.retract(&id, seq) {
-            self.push_system(format!(
+        match self.session.retract(&id, seq) {
+            Ok(_) => self.warn_unsealed(),
+            Err(e) => self.push_system(format!(
                 "warning: the agent may still see the cancelled message: {e}"
-            ));
+            )),
         }
     }
 
@@ -342,6 +351,12 @@ impl App {
                 (true, _, _) => super::super::step::CallOutcome::Ok,
                 (false, _, _) => super::super::step::CallOutcome::Failed,
             };
+            if let (true, Some(cmd)) = (
+                ok,
+                mur_common::hitl::intent::command(&card.name, Some(&card.args)),
+            ) {
+                self.terminals.note(cmd, &output);
+            }
             card.complete(outcome, output, truncated, full_len, error, duration_ms);
         }
     }
@@ -424,9 +439,12 @@ impl App {
         }
     }
 
+    /// End the turn in front as failed and say why. A model refusal is shown
+    /// with its remedy: it is the one failure sending again cannot get past.
     pub fn fail_turn(&mut self, err: &str) {
         self.end_failed_turn(err);
-        self.push_system(format!("error: {err}"));
+        let shown = mur_common::channel::failure_with_advice(err);
+        self.push_system(format!("error: {shown}"));
     }
 
     /// [`Self::fail_turn`] for a refused channel-conversation turn (at-mention
@@ -458,7 +476,11 @@ impl App {
     /// had no record of the request it had been working on.
     pub fn thread_ended_turn(&mut self, cause: &str, task_id: &str) {
         self.context_task_id = Some(task_id.to_string());
-        self.persist_turn("agent", &format!("turn ended: {cause}"), Some(task_id), &[]);
+        // The marker is what a reload shows for this turn, so it carries a
+        // refusal's remedy as the live error line does.
+        let cause = mur_common::channel::failure_with_advice(cause);
+        let marker = format!("{}{cause}", mur_common::channel::TURN_ENDED_PREFIX);
+        self.persist_turn("agent", &marker, Some(task_id), &[]);
     }
 
     /// Drop the binding to a turn that no longer exists on the runtime (it

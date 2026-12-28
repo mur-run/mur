@@ -158,6 +158,7 @@ async fn run_wired(
             };
             for s in senders {
                 let _ = s.send(crate::hitl::HitlDecision {
+                    release: None,
                     allow: false,
                     reason: Some("test denies".into()),
                     surface: None,

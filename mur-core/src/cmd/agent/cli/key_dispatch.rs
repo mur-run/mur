@@ -6,6 +6,14 @@ use super::*;
 /// One terminal event. Afterwards an empty composer clears the reviewer's
 /// agent-text mark: only text entered after that is the user's (spec §5.1).
 pub(super) async fn handle_event(app: &mut App, ev: Event, tx: &mpsc::Sender<StreamMsg>) {
+    // Only noted here: the frame painted after this event does the reading, so
+    // a key typed before the first frame cannot read what is not on screen.
+    if matches!(
+        ev,
+        Event::Key(_) | Event::Paste(_) | Event::Mouse(_) | Event::FocusGained
+    ) {
+        app.attended = true;
+    }
     dispatch_event(app, ev, tx).await;
     if app.input_text().is_empty() {
         app.reviewer.composer_emptied();
@@ -30,17 +38,9 @@ async fn dispatch_event(app: &mut App, ev: Event, tx: &mpsc::Sender<StreamMsg>) 
             // composer once it closes.
             if app.overlay_open {
                 match overlay_key_action(key.code, key.modifiers) {
-                    OverlayKeyAction::Close => {
-                        app.overlay_open = false;
-                        app.overlay_text = None;
-                        app.overlay_title = None;
-                        leave_fullscreen(app);
-                    }
+                    OverlayKeyAction::Close => close_overlay(app),
                     OverlayKeyAction::CloseAndQuit => {
-                        app.overlay_open = false;
-                        app.overlay_text = None;
-                        app.overlay_title = None;
-                        leave_fullscreen(app);
+                        close_overlay(app);
                         request_quit(app, tx);
                     }
                     OverlayKeyAction::Scroll(step) => {
@@ -398,7 +398,10 @@ async fn dispatch_event(app: &mut App, ev: Event, tx: &mpsc::Sender<StreamMsg>) 
             }
             _ => {}
         },
-        Event::FocusGained => app.focused = true,
+        Event::FocusGained => {
+            app.focused = true;
+            app.read_if_in_view();
+        }
         Event::FocusLost => app.focused = false,
         _ => {}
     }

@@ -23,7 +23,9 @@ impl ChatBackend for ScriptedChatBackend {
     async fn generate(&self, _req: ChatRequest<'_>) -> anyhow::Result<ChatResponse> {
         let text = self.responses.lock().unwrap().remove(0);
         Ok(ChatResponse {
+            served_model: None,
             text,
+            truncated: false,
             usage: Usage {
                 input_tokens: 100,
                 output_tokens: 200,

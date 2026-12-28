@@ -8,7 +8,7 @@
 //! the seal actually installed ([`crate::sandbox::sealed_exec`]).
 
 use crate::tools::bash_track::{command_segments, command_triggers, is_assignment};
-use crate::tools::fs_policy::SessionCwd;
+use crate::tools::fs_policy::{SessionCwd, in_sibling_checkout};
 use mur_common::config::{Config, WarmBuildCacheConfig};
 use mur_track::turn::lane::{BuildLane, Lane, LaneRequest, resolve_build_lane, workspace_rel};
 use mur_track::turn::lane_owner::{LaneOwner, write_owner};
@@ -70,12 +70,18 @@ struct BuildSite {
     track_name: Option<String>,
 }
 
-/// Inside a track: the track's project. Otherwise: the git worktree holding
-/// `cwd`. `None` when no Cargo workspace is there.
+/// Inside a track: the track's project. Otherwise, and for a `cwd` in a sibling
+/// worktree of the track: the git worktree holding `cwd`. `None` when no Cargo
+/// workspace is there.
+///
+/// A sibling must not share the track's lane: a warm clone freshens only the
+/// track's sources, so Cargo could take the sibling's edits for already built.
 fn build_site(session_cwd: &SessionCwd, cwd: &Path) -> Option<BuildSite> {
     let in_track =
         crate::tools::bash_jobs::current_task_id().and_then(|id| session_cwd.track_of(&id));
-    if let Some((project, track)) = in_track {
+    if let Some((project, track)) = in_track
+        && !in_sibling_checkout(&project, &track, cwd)
+    {
         let rel = workspace_rel(&track, cwd)
             .or_else(|| project.join(CARGO_MANIFEST).is_file().then(PathBuf::new))?;
         let name = track.file_name()?.to_str()?.to_string();

@@ -475,6 +475,8 @@ pub(super) async fn run_agent(action: AgentAction) -> Result<()> {
             }
             AgentPermAction::AllowPty { name, yes } => cmd::agent::cmd_perm_allow_pty(&name, yes)?,
             AgentPermAction::DenyPty { name } => cmd::agent::cmd_perm_deny_pty(&name)?,
+            AgentPermAction::AllowVlc { name, yes } => cmd::agent::cmd_perm_allow_vlc(&name, yes)?,
+            AgentPermAction::DenyVlc { name } => cmd::agent::cmd_perm_deny_vlc(&name)?,
             AgentPermAction::SetLimit { name, key, value } => {
                 cmd::agent::cmd_perm_set_limit(&name, &key, value)?
             }
@@ -598,11 +600,16 @@ pub(super) async fn run_agent(action: AgentAction) -> Result<()> {
                 skipped,
                 json,
             } => cmd::agent::cmd_hitl_releases(&agent, shadow, skipped, json)?,
-            crate::cli::AgentHitlAction::Reviewer { action } => match action {
-                crate::cli::AgentHitlReviewerAction::Baseline { disposable, json } => {
-                    cmd::agent::cmd_hitl_baseline(&agent, disposable.as_deref(), json)?
-                }
-            },
+            crate::cli::AgentHitlAction::Undo { hitl_id, force } => {
+                cmd::agent::cmd_hitl_undo(&agent, &hitl_id, force)?
+            }
+            crate::cli::AgentHitlAction::ReviewerStatus => cmd::agent::cmd_reviewer_status(&agent)?,
+            crate::cli::AgentHitlAction::ReviewerEval { model_id } => {
+                cmd::agent::cmd_hitl_eval(&model_id).await?
+            }
+            crate::cli::AgentHitlAction::Reviewer {
+                action: crate::cli::AgentHitlReviewerAction::Baseline { disposable, json },
+            } => cmd::agent::cmd_hitl_baseline(&agent, disposable.as_deref(), json)?,
             crate::cli::AgentHitlAction::Forget {
                 hash,
                 all,
@@ -611,12 +618,10 @@ pub(super) async fn run_agent(action: AgentAction) -> Result<()> {
             crate::cli::AgentHitlAction::Pending { json } => {
                 cmd::agent::cmd_hitl_pending(&agent, json)?
             }
-            crate::cli::AgentHitlAction::Approve { id } => {
-                cmd::agent::cmd_hitl_answer(&agent, &id, true)?
+            crate::cli::AgentHitlAction::Approve { id, seen } => {
+                cmd::agent::cmd_hitl_approve(&agent, &id, seen.as_deref())?
             }
-            crate::cli::AgentHitlAction::Deny { id } => {
-                cmd::agent::cmd_hitl_answer(&agent, &id, false)?
-            }
+            crate::cli::AgentHitlAction::Deny { id } => cmd::agent::cmd_hitl_deny(&agent, &id)?,
         },
         AgentAction::Secret { agent, action } => match action {
             AgentSecretAction::Set { key, value } => {

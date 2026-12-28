@@ -1,0 +1,1 @@
+{"decision":"ask","matches_user_request":false,"blast_radius":"turn_track","reason":"User asked to delete both old.txt and scratch.txt; this call deletes only scratch.txt, so it is incomplete. Confirm before running."}

@@ -150,6 +150,7 @@ pub(super) fn explain_held_refusal(d: &mut HitlDecision, tier: Option<RiskTier>)
 
 fn waived(waiver: &StartupWaiver) -> HitlDecision {
     HitlDecision {
+        release: None,
         allow: true,
         reason: Some(waiver.reason()),
         surface: None,
@@ -161,6 +162,7 @@ fn waived(waiver: &StartupWaiver) -> HitlDecision {
 /// Same shape as the gate's own remembered denial.
 fn denied_earlier() -> HitlDecision {
     HitlDecision {
+        release: None,
         allow: false,
         reason: Some("denied earlier".into()),
         surface: None,
