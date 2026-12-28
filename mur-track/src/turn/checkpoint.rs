@@ -34,6 +34,9 @@ pub enum CheckpointError {
     TooManyEntries,
     Symlink(PathBuf),
     OutsideTrack(PathBuf),
+    /// The turn undo would skip this project file, so the delete could not be
+    /// undone once the turn is over. Track-relative, with the reason.
+    NotUndoable(PathBuf, String),
     /// Written after the checkpoint; a restore would lose it. Track-relative.
     Changed(Vec<PathBuf>),
     Io(std::io::Error),
@@ -50,6 +53,9 @@ impl std::fmt::Display for CheckpointError {
             Self::TooManyEntries => write!(f, "more than {MAX_CHECKPOINT_ENTRIES} entries"),
             Self::Symlink(p) => write!(f, "{} is a symlink", p.display()),
             Self::OutsideTrack(p) => write!(f, "{} is outside the track", p.display()),
+            Self::NotUndoable(p, why) => {
+                write!(f, "the turn undo cannot restore {}: {why}", p.display())
+            }
             Self::Changed(paths) => {
                 write!(f, "changed since the release:")?;
                 for p in paths.iter().take(MAX_CHANGED_SHOWN) {
@@ -334,6 +340,15 @@ impl TurnTrack {
             }
             covered.push(rel.clone());
             m.entries.push(CheckpointEntry::Copied(rel));
+        }
+        // The checkpoint goes away with the track. From then on only the turn
+        // undo is left, and it saves the project's copy, not the track's.
+        for rel in &m.files {
+            if let Some(why) =
+                crate::undo::unsaved_reason(&self.project.join(rel)).map_err(other)?
+            {
+                return Err(CheckpointError::NotUndoable(rel.clone(), why));
+            }
         }
         Ok(m)
     }

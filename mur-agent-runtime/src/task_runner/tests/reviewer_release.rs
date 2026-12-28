@@ -217,6 +217,23 @@ async fn over_the_cap_goes_to_the_human() {
     assert!(r.w.runner.releases().get(&id).is_none());
 }
 
+/// Once the turn is over only the turn undo is left, and it skips this file.
+#[tokio::test]
+async fn a_file_the_turn_undo_would_skip_goes_to_the_human() {
+    let mut r = rig(CAP).await;
+    let project = r.track().parent().unwrap().parent().unwrap().to_path_buf();
+    let key = "-----BEGIN RSA PRIVATE KEY-----\nabc\n";
+    for root in [project, r.track()] {
+        std::fs::write(root.join("build/out/a.o"), key).unwrap();
+    }
+    let (id, d) = r.released().await;
+    r.run(d).await.expect_err("the human denied it");
+    let again = r.w.rx.try_recv().expect("asked again");
+    assert_eq!(again["method"], "tool/approval_needed");
+    assert!(r.w.runner.releases().get(&id).is_none());
+    assert!(r.rows().iter().all(|e| e.payload["surface"] == CLI_SURFACE));
+}
+
 #[tokio::test]
 async fn a_closed_track_voids_the_release() {
     let mut r = rig(CAP).await;
