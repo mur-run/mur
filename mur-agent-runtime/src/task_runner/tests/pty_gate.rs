@@ -210,6 +210,96 @@ async fn a_refused_plain_send_keeps_asking_for_itself_only() {
     assert_eq!(g.call(&ls, true).await.as_deref(), Some("destructive"));
 }
 
+/// A refusal is about what reaches the terminal, not how the command that
+/// types it is written.
+#[tokio::test]
+async fn a_refused_send_asks_again_however_it_is_written() {
+    let deploy = send(PROD, "'make deploy' Enter");
+    for again in [
+        send(PROD, "make Space deploy Enter"),
+        send(PROD, "'make deploy' C-m"),
+        send(PROD, "--literal 'make deploy\n'"),
+        send(PROD, "'make  \"deploy\" ' Enter"),
+        send(PROD, "'ls; make deploy' Enter"),
+        send(PROD, "ls Enter 'make deploy' Enter"),
+        format!("{} && {deploy}", send(PROD, "ls Enter")),
+        format!(
+            "{} && {}",
+            send(PROD, "make Space"),
+            send(PROD, "deploy Enter")
+        ),
+        format!("ls && {deploy}"),
+        // Renamed by a chained call, which the runtime does not follow.
+        send(PROD_MOVED, "'make deploy' Enter"),
+    ] {
+        let mut g = Gate::new(false, None);
+        g.ran(
+            "mur pty start prod -- ssh u@h",
+            &format!("started {PROD}\n"),
+        );
+        g.call(&deploy, false).await;
+        let tier = g.call(&again, true).await;
+        assert_eq!(tier.as_deref(), Some("destructive"), "{again}");
+    }
+}
+
+/// The other direction: refused as part of more, or in a spelling MUR reads
+/// less well, then sent alone.
+#[tokio::test]
+async fn a_refused_chain_keeps_asking_for_each_command_in_it() {
+    let deploy = send(PROD, "'make deploy' Enter");
+    for refused in [
+        send(PROD, "'cd /srv && make deploy' Enter"),
+        send(PROD, "'if true; then make deploy; fi' Enter"),
+        send(PROD, "C-u 'make deploy'"),
+        format!("bash -c \"{deploy}\""),
+        format!("n={PROD}; {}", send("$n", "'make deploy' Enter")),
+    ] {
+        let mut g = Gate::new(false, None);
+        g.call(&refused, false).await;
+        let tier = g.call(&deploy, true).await;
+        assert_eq!(tier.as_deref(), Some("destructive"), "{refused}");
+        let other = g.call(&send(PROD, "'make test' Enter"), true).await;
+        assert_eq!(other.as_deref(), Some("network-egress"), "{refused}");
+    }
+}
+
+/// `Enter` and `C-c` alone type no command, but can answer a prompt or stop a
+/// program, and a chain may carry them under an answer for the terminal.
+#[tokio::test]
+async fn a_refused_bare_key_asks_again_inside_a_chain() {
+    for (refused, again) in [
+        ("Enter", send(PROD, "ls Enter Enter")),
+        (
+            "C-c",
+            format!("{} && {}", send(PROD, "C-c"), send(PROD, "ls Enter")),
+        ),
+    ] {
+        let mut g = Gate::new(false, None);
+        g.call(&send(PROD, refused), false).await;
+        let tier = g.call(&again, true).await;
+        assert_eq!(tier.as_deref(), Some("destructive"), "{again}");
+        let ls = g.call(&send(PROD, "ls Enter"), true).await;
+        assert_eq!(ls.as_deref(), Some("network-egress"), "{refused}");
+    }
+}
+
+/// Only the same input is an approval of it: `'*'` is one odd file name and
+/// `*` is every file.
+#[tokio::test]
+async fn approving_a_similar_input_clears_nothing() {
+    let mut g = Gate::new(false, None);
+    let all = send(PROD, "'make clean-*' Enter");
+    g.call(&all, false).await;
+    g.call(&send(PROD, "\"make 'clean-*'\" Enter"), true).await;
+    assert_eq!(g.call(&all, true).await.as_deref(), Some("destructive"));
+    // The same bytes in another spelling do clear it.
+    g.call(&all, false).await;
+    g.call(&send(PROD, "make Space 'clean-*' C-m"), true).await;
+    let tier = g.call(&all, true).await;
+    assert_eq!(tier.as_deref(), Some("network-egress"));
+}
+
 #[tokio::test]
 async fn the_intent_check_rates_what_a_send_types() {
     let mut g = Gate::new(false, Some("destructive"));

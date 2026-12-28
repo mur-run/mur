@@ -227,6 +227,14 @@ pub(super) fn unclear(text: &str) -> Option<Reason> {
     })
 }
 
+/// `command` with single spaces and without the keywords before it, so
+/// `then make x` is `make x`. A keyword on its own stays.
+pub(super) fn without_keywords(command: &str) -> String {
+    let words: Vec<&str> = command.split_whitespace().collect();
+    let start = words.iter().position(|w| !KEYWORDS.contains(w));
+    words[start.unwrap_or(0)..].join(" ")
+}
+
 /// The text of each command of `line`, `None` when it cannot be split.
 pub(super) fn command_texts(line: &str) -> Option<Vec<String>> {
     let commands = commands(line).ok()?;
