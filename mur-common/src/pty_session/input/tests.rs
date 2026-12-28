@@ -287,7 +287,8 @@ fn what_changes_later_typing_ends_the_approval() {
 #[test]
 fn only_these_characters_are_read() {
     let clear: String = (' '..='~')
-        .filter(|c| reasons(&[&format!("ls a{c}b"), "Enter"]).is_empty())
+        // `wc`, because an unknown program after a `|` asks for itself.
+        .filter(|c| reasons(&[&format!("ls a{c}wc"), "Enter"]).is_empty())
         .collect();
     assert_eq!(
         clear,
@@ -473,7 +474,14 @@ fn setting_what_later_commands_run_asks() {
     ] {
         assert!(reasons(&[t, "Enter"]).contains(&Reason::Unclear), "{t}");
     }
-    for t in ["echo $PATH", "A=1 make", "ls /srv/path", "export LANG=C"] {
+    for t in [
+        "echo $PATH",
+        "printenv PATH",
+        "grep PATH app.log",
+        "A=1 make",
+        "ls /srv/path",
+        "export LANG=C",
+    ] {
         assert_eq!(reasons(&[t, "Enter"]), [], "{t}");
     }
 }
@@ -510,13 +518,32 @@ fn text_piped_into_an_interpreter_asks() {
         "cat x | timeout 5 python3",
         "cat x | crontab -",
         "echo ls | at now",
+        "cat x | sh",
+        "cat x | awk -f -",
+        "cat x | source /dev/stdin",
+        "cat x | . /dev/stdin",
+        "cat x | sed -f -",
+        "cat x | make -f -",
+        "cat x | gdb",
+        "cat x | sqlite3 a.db",
+        "cat x | psql",
+        "cat x | mysql",
+        "cat x | unheard-of",
+        "cat x | ./grep a",
+        "cat x | /tmp/grep a",
+        "cat x | LC_ALL=C sh",
+        "cat x | sort --compress-program=sh",
+        "cat x | grep a | sh",
     ] {
         assert!(reasons(&[t, "Enter"]).contains(&Reason::Unclear), "{t}");
     }
     for t in [
         "ps aux | grep node",
         "ls | grep python3",
+        "ps aux | grep bash",
+        "ps aux | /usr/bin/grep node",
         "cat x | sort",
+        "cat x | sort -rn | uniq -c | head -5",
         "python3 --version",
         "node app.js | tail -5",
     ] {
@@ -541,7 +568,46 @@ fn entering_a_container_or_vm_ends_the_approval() {
         );
         assert_eq!(ends(&[t, "Enter"]), Some(true), "{t}");
     }
-    for t in ["pct list", "qm list", "multipass list", "limactl list"] {
+    // Quoted, an operator does not end the command.
+    for t in [
+        "pct 'a;b' enter 1",
+        "ls; pct enter 1",
+        "sh -c 'ls; pct enter 1'",
+    ] {
+        let r = reasons(&[t, "Enter"]);
+        assert!(matches!(r[..], [Reason::Moves(_), ..]), "{t}: {r:?}");
+    }
+    for t in [
+        "pct list",
+        "qm list",
+        "multipass list",
+        "limactl list",
+        "pct list; echo enter",
+        "docker ps | grep run",
+    ] {
+        assert_eq!(reasons(&[t, "Enter"]), [], "{t}");
+    }
+}
+
+/// After `declare -n p=PATH`, `p=/x` sets `PATH` without naming it.
+#[test]
+fn giving_a_variable_another_name_asks() {
+    for t in [
+        "declare -n p=PATH",
+        "declare -n p=LANG",
+        "declare -gn p=x",
+        "builtin declare -n p=x",
+        "local -n p=x",
+        "local +x -n p=x",
+        "'local' -n p=x",
+        "readonly -n p=x",
+        "nameref p=x",
+        "typeset -n p=x",
+    ] {
+        assert_eq!(reasons(&[t, "Enter"]), [Reason::Unclear], "{t}");
+        assert_eq!(ends(&[t, "Enter"]), Some(true), "{t}");
+    }
+    for t in ["ls /usr/local", "ls -la /usr/local", "export LANG=C"] {
         assert_eq!(reasons(&[t, "Enter"]), [], "{t}");
     }
 }

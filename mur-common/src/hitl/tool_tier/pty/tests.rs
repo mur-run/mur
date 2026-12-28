@@ -128,12 +128,19 @@ fn typed_git_options_do_not_hide_the_subcommand() {
 
 #[test]
 fn service_is_privileged_only_when_it_acts() {
-    for text in ["service nginx stop", "sh -c 'service nginx restart'"] {
+    for text in [
+        "service nginx stop",
+        "sh -c 'service nginx restart'",
+        "rc-service -i nginx stop",
+        "service --verbose nginx stop",
+        "rc-service nginx --quiet stop",
+    ] {
         assert_eq!(typed_tier(text).0, RiskTier::Privileged, "{text}");
     }
     for text in [
         "service --status-all",
         "service nginx status",
+        "rc-service -i nginx status",
         "ls service",
         "cd service && ls stop",
     ] {

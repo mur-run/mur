@@ -402,10 +402,10 @@ fn deny_lists(scanned: &str, privileged: &str, whole: &str) -> (RiskTier, Option
 }
 
 /// `service <name> <verb>` within one command of `text`, which is already
-/// lowercase.
+/// lowercase. Options may stand anywhere: `rc-service -i nginx stop`.
 fn service_call(text: &str) -> Option<String> {
     text.split(CHAINING).find_map(|command| {
-        let words: Vec<&str> = tokens(command).collect();
+        let words: Vec<&str> = tokens(command).filter(|w| !w.starts_with('-')).collect();
         words
             .windows(3)
             .find(|w| SERVICE_HEADS.contains(&w[0]) && SERVICE_VERBS.contains(&w[2]))

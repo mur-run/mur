@@ -5,15 +5,16 @@
 //! ask, so a trick nobody thought of is more likely a question than a gap.
 //!
 //! This is a policy, not a proof: shells differ, and a program can run a script
-//! of its own. A longer `ONLY_READS` or `PLAIN` lets more through unasked, so
-//! review a change to either as a security change.
+//! of its own. A longer `ONLY_READS`, `FILTERS` or `PLAIN` lets more through
+//! unasked, so review a change to any of these as a security change.
 
 use super::{Reason, words};
 
 /// Programs that only read or print, so an argument the shell works out cannot
 /// become a command. None may gain an option that runs or writes something.
 const ONLY_READS: &[&str] = &[
-    "cat", "cd", "cut", "df", "du", "echo", "grep", "head", "ls", "ps", "pwd", "stat", "tail", "wc",
+    "cat", "cd", "cut", "df", "du", "echo", "grep", "head", "ls", "printenv", "ps", "pwd", "stat",
+    "tail", "wc",
 ];
 
 /// First words that open or continue a block in sh, bash, zsh, fish or csh.
@@ -52,6 +53,7 @@ const BUILDS_COMMANDS: &[&str] = &[
     "abbr",
     "alias",
     "autoload",
+    "declare",
     "disable",
     "doskey",
     "enable",
@@ -61,6 +63,7 @@ const BUILDS_COMMANDS: &[&str] = &[
     "iex",
     "invoke-expression",
     "nal",
+    "nameref",
     "new-alias",
     "parallel",
     "sal",
@@ -96,34 +99,20 @@ const CHANGES_TYPING: &[&str] = &[
     "zle",
 ];
 
-/// Shells: after a `|` they run text MUR did not read as a command.
-const SHELLS: &[&str] = &[
-    "ash", "bash", "csh", "dash", "fish", "ksh", "mksh", "pwsh", "sh", "tcsh", "zsh",
+/// Besides `ONLY_READS`, what may stand after a `|` unasked: programs that never
+/// run what they read. It is an allow-list because so much does: shells,
+/// interpreters, `awk -f -`, `make -f -`, `source /dev/stdin`, `psql`.
+const FILTERS: &[&str] = &[
+    "column", "egrep", "fgrep", "fold", "jq", "nl", "rev", "sort", "tac", "tr", "uniq",
 ];
 
-/// Programs that run what they read on stdin, so after a `|` they are like
-/// [`SHELLS`]. Named without a version: `python3.12` is `python`.
-const RUNS_STDIN: &[&str] = &[
-    "at",
-    "batch",
-    "bun",
-    "crontab",
-    "deno",
-    "ipython",
-    "irb",
-    "lua",
-    "luajit",
-    "node",
-    "nodejs",
-    "osascript",
-    "perl",
-    "php",
-    "pypy",
-    "python",
-    "rscript",
-    "ruby",
-    "tclsh",
-];
+/// Where a program after a `|` may be named by its path. `./grep` is any file.
+const SYSTEM_DIRS: &[&str] = &["/bin/", "/usr/bin/"];
+
+/// Words that give a variable another name when `-n` follows: after
+/// `local -n p=PATH`, `p=/x` sets `PATH`. Only with an option, because
+/// `/usr/local` and the like are ordinary words.
+const DECLARES: &[&str] = &["export", "float", "integer", "local", "readonly"];
 
 /// Variables that decide what later commands run, or that a shell runs by
 /// itself. Setting one asks, however it is set: `PATH=/x`, `export PATH=/x`,
@@ -178,24 +167,30 @@ impl Command {
             || KEYWORDS.contains(&first.as_str())
             || names(BUILDS_COMMANDS)
             || names(CHANGES_TYPING)
-            || self.words.iter().any(|w| sets_later(w))
-            || (self.piped_into && (names(SHELLS) || self.runs_stdin()));
+            || self.renames_variable()
+            || (!self.only_reads() && self.words.iter().any(|w| sets_later(w)))
+            || (self.piped_into && !self.only_filters());
         !asks
     }
 
-    /// Names one of `RUNS_STDIN`, also behind `env` or `timeout 5`. In
-    /// `ps | grep node` it is only text to look for.
-    fn runs_stdin(&self) -> bool {
-        let unversioned = |w: &str| {
-            let name = w.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
-            RUNS_STDIN.contains(&name)
+    /// Never runs what is piped into it.
+    fn only_filters(&self) -> bool {
+        let Some(first) = self.words.first() else {
+            return false;
         };
-        !self.only_reads()
-            && self
-                .words
-                .iter()
-                .flat_map(|w| words(w))
-                .any(|w| unversioned(&w))
+        let name = SYSTEM_DIRS
+            .iter()
+            .find_map(|dir| first.strip_prefix(dir))
+            .unwrap_or(first);
+        // `sort --compress-program=sh` hands its input to `sh`.
+        let sort_option = name == "sort" && self.words.iter().any(|w| w.starts_with("--"));
+        (ONLY_READS.contains(&name) || FILTERS.contains(&name)) && !sort_option
+    }
+
+    fn renames_variable(&self) -> bool {
+        self.words
+            .windows(2)
+            .any(|w| DECLARES.contains(&w[0].as_str()) && w[1].starts_with(['-', '+']))
     }
 
     fn only_reads(&self) -> bool {
@@ -225,6 +220,12 @@ pub(super) fn unclear(text: &str) -> Option<Reason> {
             (!clear).then_some(Reason::Unclear)
         }
     })
+}
+
+/// The text of each command of `line`, `None` when it cannot be split.
+pub(super) fn command_texts(line: &str) -> Option<Vec<String>> {
+    let commands = commands(line).ok()?;
+    Some(commands.iter().map(|c| c.words.join(" ")).collect())
 }
 
 /// The commands of one line, or why it cannot be split into them.

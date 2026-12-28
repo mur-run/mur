@@ -66,7 +66,7 @@ const MOVES: &[&str] = &[
     "abduco",
 ];
 
-/// Programs that do the same only with one of these words later on the line.
+/// Programs that do the same only with one of these words later in the command.
 const MOVES_WITH: &[(&[&str], &[&str])] = &[
     (
         &[
@@ -301,8 +301,13 @@ fn repeats(readings: &[String]) -> Option<String> {
 
 fn moves(readings: &[String]) -> Option<String> {
     find_word(readings, MOVES).or_else(|| {
-        readings.iter().flat_map(|r| r.lines()).find_map(|line| {
-            let words = words(line);
+        // A line that cannot be split is read as one command.
+        let commands = readings
+            .iter()
+            .flat_map(|r| r.lines())
+            .flat_map(|l| clear::command_texts(l).unwrap_or_else(|| vec![l.to_owned()]));
+        commands.into_iter().find_map(|command| {
+            let words = words(&command);
             MOVES_WITH.iter().find_map(|(programs, verbs)| {
                 let at = words.iter().position(|w| programs.contains(&w.as_str()))?;
                 let verb = words[at..].iter().find(|w| verbs.contains(&w.as_str()))?;
