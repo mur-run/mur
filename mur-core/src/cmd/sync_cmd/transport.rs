@@ -286,6 +286,7 @@ pub(super) async fn push_unsynced_workflows(
     server_url: &str,
     token: &str,
     quiet: bool,
+    held_back: &std::collections::HashSet<String>,
 ) -> Result<()> {
     let mur_dir = mur_common::home::mur_home_or_err()?;
     let workflows_dir = mur_dir.join("workflows");
@@ -311,9 +312,21 @@ pub(super) async fn push_unsynced_workflows(
             .to_string_lossy()
             .to_string();
 
+        if held_back.contains(&name) {
+            continue;
+        }
+
         // Check .synced marker — skip if content hasn't changed
         let synced_path = super::workflow_pull::synced_path(&workflows_dir, &name);
-        let content = std::fs::read_to_string(&path)?;
+        let content = match std::fs::read_to_string(&path) {
+            Ok(content) => content,
+            Err(e) => {
+                if !quiet {
+                    eprintln!("  ⚠ Workflow push skipped {name}: {e}");
+                }
+                continue;
+            }
+        };
         let content_hash = super::workflow_pull::content_hash(&content);
         if synced_path.exists()
             && let Ok(prev_hash) = std::fs::read_to_string(&synced_path)
