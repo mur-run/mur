@@ -99,7 +99,9 @@ impl TurnCalls {
             .await
     }
 
-    /// End the turn's calls and wait until none can act any more.
+    /// End the turn's calls and wait until each one's future is dropped. Work
+    /// a tool already handed to a blocking thread (the `rm` move to the trash)
+    /// still runs to its end.
     pub async fn stop(&self) {
         self.over.cancel();
         self.running.close();
@@ -225,7 +227,8 @@ impl ShimTrust {
 
     /// The calls of the turn a `tools/call` belongs to. A redeemed connection
     /// stays with the turn it redeemed for, even once a later turn reuses the
-    /// id. `None` when no CLI-spawn turn is behind the call.
+    /// id. `None` when no live CLI-spawn turn is behind the call, which includes
+    /// a connection that never redeemed and calls after its turn ended.
     pub fn calls_of(&self, conn: Option<&Connection>, task_id: &str) -> Option<TurnCalls> {
         if let Some((_, calls)) = conn.and_then(|c| c.shim_task.get()) {
             return Some(calls.clone());
