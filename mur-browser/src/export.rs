@@ -105,13 +105,49 @@ fn render_step(step: &Step) -> anyhow::Result<String> {
             let value = value.ok_or_else(|| {
                 anyhow::anyhow!("step {} (assert_value) has no expected value", step.step)
             })?;
-            format!(
-                "  await expect({}).toHaveValue({value});\n",
-                locator.unwrap()
-            )
+            render_assert_value(step, &locator.unwrap(), &value)
         }
     };
     Ok(line)
+}
+
+/// `assert_value` check for a field whose kind the recording does not tell,
+/// split around the locator and the value: asks the page, as replay does.
+const ASSERT_FIELD_OPEN: &str = "  await expect.poll(async () => {\n    const field = ";
+const ASSERT_FIELD_READ: &str = ";\n    \
+    const checkable = await field.evaluate((el) => el.matches(\n      \
+    'input[type=checkbox], input[type=radio], [role=checkbox], [role=radio]'));\n    \
+    return checkable ? String(await field.isChecked()) : await field.inputValue();\n  \
+    }, { message: 'field has the recorded value' }).toBe(";
+const ASSERT_FIELD_CLOSE: &str = ");\n";
+
+/// A checkbox or radio is recorded as `true`/`false`, meaning its checked
+/// state. `toHaveValue` would compare the `value` attribute (`on` by default).
+fn render_assert_value(step: &Step, locator: &str, value: &str) -> String {
+    let checked = match step.value.as_deref() {
+        Some("true") => true,
+        Some("false") => false,
+        _ => return format!("  await expect({locator}).toHaveValue({value});\n"),
+    };
+    let role = step
+        .locators
+        .first()
+        .and_then(|l| match crate::locator::Locator::parse(l) {
+            Ok(crate::locator::Locator::Role { role, .. }) => Some(role),
+            _ => None,
+        });
+    match role.as_deref() {
+        Some("checkbox" | "radio") => {
+            let not = if checked { "" } else { ".not" };
+            format!("  await expect({locator}){not}.toBeChecked();\n")
+        }
+        Some(_) => format!("  await expect({locator}).toHaveValue({value});\n"),
+        // A test id or selector does not say what it points at, and a text
+        // field can hold the word "true" too.
+        None => {
+            format!("{ASSERT_FIELD_OPEN}{locator}{ASSERT_FIELD_READ}{value}{ASSERT_FIELD_CLOSE}")
+        }
+    }
 }
 
 /// A step's `value`, rendered as a TS expression: a secret placeholder
@@ -287,6 +323,50 @@ mod tests {
             !spec.contains(".first()"),
             "a hidden first match must not decide: {spec}"
         );
+    }
+
+    fn assert_value_spec(locator: &str, value: &str) -> String {
+        let mut assert = step(1, Action::AssertValue);
+        assert.value = Some(value.into());
+        assert.locators = vec![locator.into()];
+        to_spec_ts(&run_with_steps(Mode::Test, vec![assert])).expect("test-mode run exports")
+    }
+
+    #[test]
+    fn assert_value_on_a_checkbox_or_radio_checks_its_state() {
+        for role in ["checkbox", "radio"] {
+            let locator = format!("role:{role}[name=\"Agree\"]");
+            let field = format!("expect(page.getByRole('{role}', {{ name: 'Agree' }}))");
+
+            let on = assert_value_spec(&locator, "true");
+            assert!(on.contains(&format!("{field}.toBeChecked();")), "{on}");
+            let off = assert_value_spec(&locator, "false");
+            assert!(
+                off.contains(&format!("{field}.not.toBeChecked();")),
+                "{off}"
+            );
+        }
+    }
+
+    #[test]
+    fn assert_value_on_a_text_field_holding_true_stays_a_value_check() {
+        let spec = assert_value_spec("role:textbox[name=\"Flag\"]", "true");
+        assert!(spec.contains(".toHaveValue('true');"), "{spec}");
+        assert!(!spec.contains("toBeChecked"), "{spec}");
+    }
+
+    #[test]
+    fn assert_value_by_selector_asks_the_page_what_the_field_is() {
+        for locator in ["css:#agree", "testid:agree"] {
+            let spec = assert_value_spec(locator, "true");
+            assert!(spec.contains("field.isChecked()"), "{spec}");
+            assert!(spec.contains("field.inputValue()"), "{spec}");
+            assert!(spec.contains(".toBe('true');"), "{spec}");
+            assert!(!spec.contains("toHaveValue"), "{spec}");
+        }
+        // Any other value cannot be a checked state.
+        let spec = assert_value_spec("testid:quantity", "2");
+        assert!(spec.contains(".toHaveValue('2');"), "{spec}");
     }
 
     #[test]

@@ -26,3 +26,13 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 # Not in [workspace.dependencies]; pinned to match mur-agent-runtime's `url = "2"`.
 url = "2"
+tempfile = "3"
+base64 = "0.22.1"
+encoding_rs = "0.8"
+sha2 = "0.10"
+
+# The sealed-worker test applies the runtime's real sandbox. Dev-only: the
+# runtime does not depend on this crate, so no cycle.
+[target.'cfg(unix)'.dev-dependencies]
+mur-agent-runtime = { path = "../mur-agent-runtime" }
+mur-common = { path = "../mur-common", features = ["test-support"] }

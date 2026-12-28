@@ -16,6 +16,8 @@ fn bare_home() -> (tempfile::TempDir, mur_common::test_env::EnvGuard) {
     let home = tempfile::tempdir().unwrap();
     let mut envg = mur_common::test_env::EnvGuard::hold();
     envg.set_var("PATH", "");
+    // Never the Chromium this machine happens to have.
+    envg.set_var("PLAYWRIGHT_BROWSERS_PATH", home.path());
     (home, envg)
 }
 
@@ -388,7 +390,7 @@ fn lightpanda_render_argv_fetches_markdown_without_proxy_or_private_block() {
 }
 
 #[test]
-fn chrome_render_argv_opens_and_snapshots_without_stealth_or_executable_path() {
+fn chrome_render_argv_opens_and_reads_the_page_without_stealth_or_executable_path() {
     let argv = chrome_render_argv("/usr/local/bin/agent-browser", "http://127.0.0.1:9/");
     assert_eq!(argv[0], "/usr/local/bin/agent-browser");
     assert!(
@@ -402,9 +404,12 @@ fn chrome_render_argv_opens_and_snapshots_without_stealth_or_executable_path() {
         argv.windows(2)
             .any(|w| w[0] == "--session" && w[1] == format!("mur-smoke-{}", std::process::id()))
     );
-    let open = argv.iter().position(|a| a == "open").expect("open");
-    assert_eq!(argv[open + 1], "http://127.0.0.1:9/");
-    assert_eq!(argv.last().map(String::as_str), Some("snapshot"));
+    // Two commands of one `batch`; `open <url> snapshot` never read the page.
+    let batch = argv.iter().position(|a| a == "batch").expect("batch");
+    assert_eq!(
+        argv[batch + 1..],
+        ["--bail", "open http://127.0.0.1:9/", "get text body"]
+    );
 }
 
 #[test]
@@ -421,8 +426,10 @@ fn render_passed_accepts_output_with_the_js_computed_marker() {
     assert!(render_passed("MUR\\-RENDER\\-42\n"));
     // Unescaped (`--dump html`, other versions).
     assert!(render_passed("MUR-RENDER-42\n"));
-    // agent-browser `snapshot` shape.
-    assert!(render_passed("- document:\n  - generic: MUR-RENDER-42\n"));
+    // agent-browser `batch` shape: the `open` result, then the page text.
+    assert!(render_passed(
+        "✓ \n  http://127.0.0.1:9/\n\nMUR-RENDER-42\n"
+    ));
 }
 
 #[test]
@@ -538,8 +545,9 @@ type Calls = Vec<(Vec<String>, Duration)>;
 
 fn loopback_url_in(argv: &[String]) -> String {
     argv.iter()
+        .map(|a| a.strip_prefix("open ").unwrap_or(a))
         .find(|a| a.starts_with("http://127.0.0.1:"))
-        .cloned()
+        .map(str::to_string)
         .expect("the render argv carries the loopback url")
 }
 
@@ -910,7 +918,7 @@ fn a_failed_lightpanda_render_warns_but_never_fails_setup() {
     assert!(r.is_ok(), "spec D5: a failed smoke test never fails setup");
     let out = String::from_utf8(out).unwrap();
     assert!(out.contains("did not run its script"), "{out}");
-    assert!(out.contains("will not fall back to Chrome"), "{out}");
+    assert!(out.contains("will still try lightpanda first"), "{out}");
 }
 
 #[test]
@@ -962,4 +970,34 @@ fn a_doctor_render_warning_is_not_a_doctor_error() {
         .is_ok()
     );
     assert!(String::from_utf8(out).unwrap().contains("sandbox"));
+}
+
+/// Lightpanda alone still passes; the report just says what is missing, and an
+/// installed Chromium gets a version check.
+#[cfg(unix)]
+#[test]
+fn doctor_reports_the_chrome_fallback_without_requiring_it() {
+    let (home, _g) = home_with_lightpanda();
+    let report = |calls: &mut Vec<String>| {
+        let mut run = |a: &[&str]| {
+            calls.push(a.join(" "));
+            Ok(true)
+        };
+        let mut out = Vec::new();
+        doctor(home.path(), &lightpanda_plan(), &mut out, &mut run, None).unwrap();
+        String::from_utf8(out).unwrap()
+    };
+    let mut calls = Vec::new();
+    let out = report(&mut calls);
+    assert!(out.contains("mur browser setup"), "{out}");
+    assert_eq!(calls.len(), 1, "{calls:?}");
+
+    let build = home.path().join("chromium_headless_shell-1246");
+    std::fs::create_dir_all(build.join("chrome-linux")).unwrap();
+    std::fs::write(build.join("chrome-linux/headless_shell"), b"x").unwrap();
+    std::fs::write(build.join("INSTALLATION_COMPLETE"), "").unwrap();
+    let mut calls = Vec::new();
+    let out = report(&mut calls);
+    assert!(!out.contains("not installed"), "{out}");
+    assert!(calls[1].ends_with("headless_shell --version"), "{calls:?}");
 }
