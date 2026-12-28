@@ -6,7 +6,7 @@
 
 use anyhow::{Context, Result, bail};
 use mur_common::agent::NotificationTarget;
-use mur_common::clone_url::without_secrets;
+use mur_common::clone_url::{split_clone_url, without_secrets};
 use serde_yaml_ng::Value;
 use std::collections::BTreeMap;
 
@@ -113,9 +113,12 @@ pub(super) fn profile_for_upload(body: String) -> Result<(String, Vec<String>)> 
 ///
 /// Secrets in it came from an older build and may since have been revoked, so
 /// they are dropped. This device's own are kept: its secret notification
-/// targets, and the `fetch_ref` of each add-on whose source is still the same.
+/// targets, and each add-on `fetch_ref` with a login or query of its own whose
+/// source is still the same.
 pub(super) fn profile_for_device(pulled: &str, local: Option<&str>) -> Result<String> {
-    let source = |fetch_ref: &str| without_secrets(fetch_ref).unwrap_or(fetch_ref.to_string());
+    // No login at all, not even the shared `git@` that `without_secrets` keeps:
+    // devices may reach the same repository with different ssh logins.
+    let source = |fetch_ref: &str| split_clone_url(fetch_ref).0;
     let original: Value = serde_yaml_ng::from_str(pulled).context("pulled profile")?;
     let mut profile = original.clone();
     let mut local: Value = match local {
@@ -126,14 +129,20 @@ pub(super) fn profile_for_device(pulled: &str, local: Option<&str>) -> Result<St
     let own_refs: BTreeMap<(String, String), String> = addon_fetch_refs(&mut local)
         .context("local profile")?
         .into_iter()
+        // One without either has nothing to keep, and may be missing the `git@`
+        // that the pulled one has.
+        .filter(|(_, fetch_ref)| {
+            let (_, login, query) = split_clone_url(fetch_ref);
+            !login.is_empty() || !query.is_empty()
+        })
         .map(|(id, fetch_ref)| ((id, source(fetch_ref)), fetch_ref.clone()))
         .collect();
     for (id, fetch_ref) in addon_fetch_refs(&mut profile).context("pulled profile")? {
-        let shareable = source(fetch_ref);
-        *fetch_ref = match own_refs.get(&(id, shareable.clone())) {
-            Some(own) => own.clone(),
-            None => shareable,
-        };
+        if let Some(own) = own_refs.get(&(id, source(fetch_ref))) {
+            *fetch_ref = own.clone();
+        } else if let Some(shareable) = without_secrets(fetch_ref) {
+            *fetch_ref = shareable;
+        }
     }
 
     take_device_targets(&mut profile).context("pulled profile")?;
