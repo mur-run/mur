@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use super::{ToolError, ToolExecutor, ToolOutput};
 use crate::llm::ToolDef;
-use crate::watch::{CoWatch, DEFAULT_INTERVAL, MAX_INTERVAL, MIN_INTERVAL};
+use crate::watch::{CoWatch, DEFAULT_INTERVAL, MAX_INTERVAL, MIN_INTERVAL, is_language_tag};
 
 pub const WATCH_START: &str = "watch_start";
 pub const WATCH_STOP: &str = "watch_stop";
@@ -67,6 +67,11 @@ impl ToolExecutor for WatchStart {
                         "Shortest time between two comments (default {})",
                         DEFAULT_INTERVAL.as_secs()
                     )
+                },
+                "language": {
+                    "type": "string",
+                    "description": "BCP-47 tag of the language the user is chatting in, \
+                                    e.g. en, ja or zh-TW; comments are written in it"
                 }
             }),
         )
@@ -86,12 +91,30 @@ impl ToolExecutor for WatchStart {
                 ToolError::InvalidInput("`interval_secs` must be a whole number".into())
             })?),
         };
+        let language = match input.get("language") {
+            None | Some(serde_json::Value::Null) => self
+                .0
+                .state
+                .language_in(&channel)
+                .unwrap_or_else(|| self.0.default_language()),
+            // It goes into the model's prompt, so only a tag is accepted.
+            Some(v) => v
+                .as_str()
+                .map(str::trim)
+                .filter(|t| is_language_tag(t))
+                .ok_or_else(|| {
+                    ToolError::InvalidInput(
+                        "`language` must be a BCP-47 tag such as `en` or `zh-TW`".into(),
+                    )
+                })?
+                .to_owned(),
+        };
         self.0.world.check().await.map_err(ToolError::Execution)?;
-        self.0.state.start(channel, interval);
+        self.0.state.start(channel, interval, language);
         let secs = self.0.state.status().interval_secs.unwrap_or_default();
         Ok(format!(
             "Watching. Comments appear in this conversation, at least {secs} seconds apart. \
-             Tell the user that saying 「噓」 mutes them."
+             Tell the user, in their language, that asking you to be quiet mutes them."
         )
         .into())
     }
@@ -126,7 +149,8 @@ impl ToolExecutor for WatchMute {
     fn def(&self) -> ToolDef {
         def(
             WATCH_MUTE,
-            "Silence co-watching comments at once, when the user says 「噓」 or asks for quiet.",
+            "Silence co-watching comments at once, when the user asks for quiet in any \
+             language, e.g. 「噓」 or \"shh\".",
             serde_json::json!({}),
         )
     }
