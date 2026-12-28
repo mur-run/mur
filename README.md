@@ -236,7 +236,8 @@ mur agent perm allow-vlc coach                  # asks you for a literal yes; re
 
 Then ask it to watch along ("watch this with me"). When the scene changes, a
 short comment from the local model appears in the chat, at most one every two
-and a half minutes unless you ask for another pace. Say 「噓」 to mute it.
+and a half minutes unless you ask for another pace. Comments are in the
+language you chat in. Say "shh" (or 「噓」) to mute it.
 
 → [Security and permissions](docs/guide/security.md)
 

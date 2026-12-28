@@ -74,7 +74,8 @@ cut is named rather than silently dropped.
   on a local multimodal model. An agent needs `mur agent perm allow-vlc <agent>`
   before it can control VLC (macOS only for now). Comments appear in the
   conversation where you asked, at least 150 seconds apart by default, and need
-  MUR Hub's local model running. Say 「噓」 to mute. The session ends when the
+  MUR Hub's local model running. They are in the language you
+  chat in. Say "shh" (or 「噓」) to mute. The session ends when the
   agent restarts or after an hour with nothing playing.
 - **Bridges** — Slack, Telegram, Jira (`@mur implement PROJ-123`), and webhooks.
 
