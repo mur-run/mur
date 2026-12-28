@@ -643,20 +643,6 @@ pub(super) fn policy_name(tool: &str) -> &str {
     }
 }
 
-pub(super) fn strip_lines_for(text: &str, names: &HashSet<&str>) -> String {
-    if names.is_empty() {
-        return text.to_string();
-    }
-    text.lines()
-        .filter(|line| {
-            !names
-                .iter()
-                .any(|n| line.contains(&format!("[Skill: {n} ")))
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 /// Maximum byte size of tool output included inline in a `step/completed`
 /// notification. Larger outputs are truncated; full recovery in a later phase.
 pub(crate) const STEP_MAX_BYTES: usize = 8 * 1024;

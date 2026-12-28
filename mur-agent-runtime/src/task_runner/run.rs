@@ -208,23 +208,15 @@ impl TaskRunner {
                     let client =
                         &super::turn_override::client().unwrap_or_else(|| agent_client.clone());
                     if self.pending_approvals.is_some() {
-                        let mut system = self
+                        let prompt = self
                             .prepare_system_prompt(
                                 &id,
                                 &spec.input,
                                 spec.active_fleet.as_deref(),
                                 spec.active_team.as_deref(),
+                                output_artifact_path.as_deref(),
                             )
-                            .await
-                            .unwrap_or_default();
-                        // Append the artifact-output rule when the caller set an
-                        // output path — tells the agent to write the file and
-                        // return ONLY the path, never the content (avoiding
-                        // re-typing corruption, #715 Part B).
-                        if let Some(ref path) = output_artifact_path {
-                            let rule = ARTIFACT_RULE.replace("{path}", &path.to_string_lossy());
-                            system.push_str(&rule);
-                        }
+                            .await;
                         // Resolved before the first LLM call so an unparsable
                         // limits: value fails the task naming the key (§4).
                         let settings = self.turn_settings();
@@ -234,7 +226,7 @@ impl TaskRunner {
                         self.run_agentic_loop(
                             &id,
                             client.as_ref(),
-                            system,
+                            prompt,
                             &spec.input,
                             spec.context_task_id.as_deref(),
                             sink,

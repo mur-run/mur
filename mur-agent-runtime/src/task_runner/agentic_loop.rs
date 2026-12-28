@@ -9,7 +9,7 @@ impl TaskRunner {
         &self,
         task_id: &str,
         client: &dyn crate::llm::LlmClient,
-        system_prompt: String,
+        prompt: super::system_prompt::TurnPrompt,
         input: &Message,
         context_task_id: Option<&str>,
         sink: Option<tokio::sync::mpsc::Sender<crate::llm::StreamDelta>>,
@@ -49,7 +49,8 @@ impl TaskRunner {
         // The pinned block is rendered here, once, before the loop: every
         // step resends this same list, so it rides at index 1 throughout.
         let (pinned, prior) = self.pinned_and_prior(task_id, context_task_id, channel_prior);
-        let mut history: Vec<RichMessage> = seed_history(system_prompt, pinned, prior, input);
+        let mut history: Vec<RichMessage> =
+            seed_history(prompt.system, pinned, prior, prompt.turn_context, input);
         // #2175: this turn's untrusted wrappers, just before its message.
         if let Some(m) = self.take_untrusted_message(task_id) {
             history.insert(history.len() - 1, m);

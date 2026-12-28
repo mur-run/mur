@@ -147,6 +147,9 @@ pub(super) fn rich_messages_to_anthropic(
                     json!(crate::turn_ledger::render_memory(*turn, memory)),
                 );
             }
+            RichMessage::TurnContext { content } => {
+                push_coalesced(&mut convo, "user", json!(content));
+            }
         }
     }
 
@@ -176,11 +179,48 @@ pub(super) fn cache_marker(ttl: CacheTtl) -> serde_json::Value {
 /// a one-block array because `cache_control` lives on blocks, not messages.
 pub(super) fn mark_cache_breakpoint(convo: &mut [serde_json::Value], ttl: CacheTtl) {
     let Some(last) = convo.last_mut() else { return };
-    let content = &mut last["content"];
+    let blocks = content_blocks(last).len();
+    mark_block(last, blocks.wrapping_sub(1), ttl);
+}
+
+/// Put a second breakpoint on the last block before this turn's
+/// [`RichMessage::TurnContext`]. The trailing breakpoint cannot serve the next
+/// turn: the entry it writes covers this turn's context and tool calls, which
+/// are not replayed. This one closes an entry over the replayed history alone.
+/// `convo` must be the conversion of `msgs`.
+pub(super) fn mark_history_breakpoint(
+    msgs: &[RichMessage],
+    convo: &mut [serde_json::Value],
+    ttl: CacheTtl,
+) {
+    let Some(at) = msgs
+        .iter()
+        .rposition(|m| matches!(m, RichMessage::TurnContext { .. }))
+    else {
+        return;
+    };
+    // Conversion only ever appends, so the prefix's last block sits at the
+    // same place in the full list, even when later text was merged after it.
+    let (_, mut prefix, _) = rich_messages_to_anthropic(&msgs[..at]);
+    let Some(last) = prefix.last_mut() else {
+        return;
+    };
+    let block = content_blocks(last).len().wrapping_sub(1);
+    let message = prefix.len() - 1;
+    mark_block(&mut convo[message], block, ttl);
+}
+
+/// `message`'s content as blocks, lifting a bare string to a one-block array.
+fn content_blocks(message: &mut serde_json::Value) -> &mut [serde_json::Value] {
+    let content = &mut message["content"];
     if let Some(s) = content.as_str().map(str::to_owned) {
         *content = json!([{"type": "text", "text": s}]);
     }
-    if let Some(block) = content.as_array_mut().and_then(|a| a.last_mut()) {
-        block["cache_control"] = cache_marker(ttl);
+    content.as_array_mut().map_or(&mut [], |a| a.as_mut_slice())
+}
+
+fn mark_block(message: &mut serde_json::Value, block: usize, ttl: CacheTtl) {
+    if let Some(b) = content_blocks(message).get_mut(block) {
+        b["cache_control"] = cache_marker(ttl);
     }
 }

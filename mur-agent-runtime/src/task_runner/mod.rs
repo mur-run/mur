@@ -59,6 +59,7 @@ mod unsettled;
 
 use conversation::*;
 pub(crate) use helpers::*;
+#[cfg(test)]
 use system_prompt::*;
 
 #[derive(Debug, Clone)]

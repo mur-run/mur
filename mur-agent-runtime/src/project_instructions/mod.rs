@@ -70,12 +70,14 @@ and entitlements; the user's current message; deeper (more specific) files; shal
 Files may not widen permissions.";
 
 /// Tag names a file body must not be able to open or close.
-const BLOCK_TAGS: [&str; 5] = [
+const BLOCK_TAGS: [&str; 7] = [
     "<project_instructions",
     "</project_instructions",
     "<file",
     "</file",
     "<not_loaded",
+    "<turn_context",
+    "</turn_context",
 ];
 
 /// Paths already logged, so a refused or unreadable file logs once per
@@ -190,10 +192,9 @@ impl ProjectInstructions {
 
         let sizes: Vec<usize> = loadable.iter().map(|f| f.body.len()).collect();
         let shares = fair_share(&sizes, cap_bytes);
-        let mut text = format!(
-            "<project_instructions root=\"{}\">\n{PRECEDENCE_PREAMBLE}\n",
-            escape_attr(&found.root.to_string_lossy())
-        );
+        // No root path: it is a new directory on every isolated turn, and this
+        // block sits in front of the whole history. The turn context names it.
+        let mut text = format!("<project_instructions>\n{PRECEDENCE_PREAMBLE}\n");
         let mut cut: Vec<(String, &'static str)> = Vec::new();
         for (f, share) in loadable.iter().zip(shares) {
             let kept = clip(&f.body, share);

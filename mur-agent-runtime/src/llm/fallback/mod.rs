@@ -672,7 +672,9 @@ pub fn estimate_input_tokens(req: &LlmRequest) -> u32 {
         .messages
         .iter()
         .map(|m| match m {
-            RichMessage::Text { content, .. } => content.len(),
+            RichMessage::Text { content, .. } | RichMessage::TurnContext { content } => {
+                content.len()
+            }
             RichMessage::ImageText { text, .. } => text.len(),
             RichMessage::ToolUse { text, .. } => text.as_deref().map_or(0, str::len),
             RichMessage::ToolResults { .. } => 0,

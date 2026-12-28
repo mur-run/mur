@@ -32,6 +32,9 @@ fn to_ollama_messages(messages: &[RichMessage]) -> Vec<serde_json::Value> {
                 "role": "user",
                 "content": crate::turn_ledger::render_memory(*turn, memory),
             })),
+            RichMessage::TurnContext { content } => {
+                Some(json!({"role": "user", "content": content}))
+            }
             RichMessage::ToolUse { .. } | RichMessage::ToolResults { .. } => None,
         })
         .collect()

@@ -245,6 +245,14 @@ pub enum RichMessage {
         turn: u32,
         memory: crate::turn_ledger::TurnMemory,
     },
+    /// What the runtime knows about THIS turn only: its working directory, the
+    /// skills it triggered, its artifact path. Rendered as user-role text just
+    /// before the turn's message and never stored. Everything in front of it
+    /// is the same next turn, so the Anthropic adapter puts a prompt-cache
+    /// breakpoint there.
+    TurnContext {
+        content: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

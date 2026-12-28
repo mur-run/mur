@@ -22,7 +22,9 @@ use serde_json::json;
 
 mod convert;
 mod response;
-use convert::{cache_marker, mark_cache_breakpoint, rich_messages_to_anthropic};
+use convert::{
+    cache_marker, mark_cache_breakpoint, mark_history_breakpoint, rich_messages_to_anthropic,
+};
 use response::{
     STOP_REASON_REFUSAL, StreamAccum, StreamDiag, Usage, apply_sse_event, finish_stream,
     parse_response_body,
@@ -429,25 +431,24 @@ impl AnthropicClient {
 }
 
 impl AnthropicClient {
-    /// Build the `/v1/messages` body with three prompt-cache breakpoints (the
-    /// API allows four): the last tool definition — every agent sends the
+    /// Build the `/v1/messages` body with up to four prompt-cache breakpoints
+    /// (the most the API allows): the last tool definition — every agent sends the
     /// same tools under its own system prompt, so this is the one entry all
     /// of them can share across sessions; the system prompt — the prefix
-    /// every call of a turn shares; and the last content block of the last
+    /// every call of a turn shares; the end of the replayed history, which the
+    /// next turn sends again ([`mark_history_breakpoint`]); and the last content block of the last
     /// message, so each call of an agentic loop re-reads the whole prior
     /// conversation at the cached rate instead of paying for it again. A
     /// turn that makes 70 calls resends its history 70 times; cache reads
     /// are what make that affordable. Nothing here is beta: the
     /// `2023-06-01` version header accepts `cache_control`.
     ///
-    /// ponytail: the system prompt is one block, so a turn whose per-turn
-    /// skill injection changed misses the system block once (the messages
-    /// breakpoint behind it still hits within the turn). Splitting the
-    /// stable base from the injected layer, or moving the injection to a
-    /// mid-conversation `role: system` message, is the upgrade path when
-    /// cross-turn misses show up in `cache_creation_input_tokens`.
+    /// Per-turn text belongs in [`RichMessage::TurnContext`], never in the
+    /// system prompt: a change there misses the system block and every message
+    /// behind it.
     fn request_body(&self, req: &LlmRequest, stream: bool) -> serde_json::Value {
         let (system, mut convo, _) = rich_messages_to_anthropic(&req.messages);
+        mark_history_breakpoint(&req.messages, &mut convo, self.cache_ttl);
         mark_cache_breakpoint(&mut convo, self.cache_ttl);
         let mut body = json!({
             "model": self.model,
@@ -631,7 +632,10 @@ impl LlmClient for AnthropicClient {
 
 #[cfg(test)]
 mod cache_ttl_tests;
+
 #[cfg(test)]
 mod refusal_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod turn_context_tests;

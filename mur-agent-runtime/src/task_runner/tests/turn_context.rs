@@ -1,0 +1,154 @@
+//! What varies per turn must not sit in front of the conversation history:
+//! the prompt cache matches a byte prefix, so one changed path there makes
+//! every later turn pay to write the whole history again.
+
+use super::*;
+use crate::llm::RichMessage;
+use std::sync::Mutex;
+
+/// Records every request's message list as sent.
+struct Recorder(Mutex<Vec<Vec<RichMessage>>>);
+
+#[async_trait::async_trait]
+impl crate::llm::LlmClient for Recorder {
+    async fn generate(
+        &self,
+        req: crate::llm::LlmRequest,
+    ) -> Result<crate::llm::LlmResponse, crate::llm::LlmError> {
+        self.0.lock().unwrap().push(req.messages);
+        Ok(end_turn_response("done"))
+    }
+    fn model_name(&self) -> &str {
+        "turn-context-recorder"
+    }
+}
+
+/// Two turns of one conversation, each in its own `turn-*` directory holding
+/// the same `AGENTS.md`. Returns both requests' messages.
+async fn two_turns(agentic: bool) -> [Vec<RichMessage>; 2] {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = mur_track::turn::canonicalize(tmp.path()).unwrap();
+    let dirs = ["turn-aaaa", "turn-bbbb"].map(|n| {
+        let d = root.join(n);
+        std::fs::create_dir_all(d.join(".git")).unwrap();
+        std::fs::write(d.join("AGENTS.md"), "PROJECT-RULE").unwrap();
+        d
+    });
+    let grant = root.to_string_lossy().into_owned();
+    let gate = crate::project_instructions::ProjectInstructions::new(
+        mur_common::agent::FilesystemEntitlement {
+            read: vec![grant.clone()],
+            ..Default::default()
+        },
+        crate::sandbox::launch_chain::LaunchChain::inert(),
+    );
+    let llm = Arc::new(Recorder(Mutex::new(Vec::new())));
+    let mut runner = TaskRunner::with_llm(llm.clone())
+        .with_system_prompt(Some("BASE".into()))
+        .with_session_cwd(
+            crate::tools::fs_policy::SessionCwd::new(root.clone()),
+            vec![grant],
+        )
+        .with_project_instructions(gate);
+    if agentic {
+        runner = runner.with_pending_approvals(empty_pending_approvals());
+    }
+    let mut ctx: Option<String> = None;
+    for (i, dir) in dirs.iter().enumerate() {
+        let id = format!("t{i}");
+        let mut spec = user_turn(&format!("question {i}"), &id, ctx.as_deref());
+        spec.cwd = Some(dir.clone());
+        let TaskOutcome::Completed(_) = runner.run_sync(spec).await else {
+            panic!("expected Completed");
+        };
+        ctx = Some(id);
+    }
+    let seen = llm.0.lock().unwrap();
+    [seen[0].clone(), seen[1].clone()]
+}
+
+fn dump(m: &RichMessage) -> String {
+    format!("{m:?}")
+}
+
+async fn assert_history_prefix_is_stable(agentic: bool) {
+    let [first, second] = two_turns(agentic).await;
+    // Everything up to the per-turn directory's first mention.
+    let cut = |msgs: &[RichMessage], turn: &str| {
+        msgs.iter()
+            .position(|m| dump(m).contains(turn))
+            .expect("the model must still be told its directory")
+    };
+    let (a, b) = (cut(&first, "turn-aaaa"), cut(&second, "turn-bbbb"));
+    assert_eq!(
+        b,
+        second.len() - 2,
+        "directly before the message: {second:?}"
+    );
+    // system + pinned block, then the stored first turn.
+    assert_eq!(a, 2, "{first:?}");
+    for i in 0..a {
+        assert_eq!(dump(&first[i]), dump(&second[i]), "message {i} moved");
+    }
+    assert!(dump(&second[1]).contains("PROJECT-RULE"), "{second:?}");
+    assert!(
+        !second.iter().any(|m| dump(m).contains("turn-aaaa")),
+        "an earlier turn's directory was replayed: {second:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_new_turn_dir_leaves_everything_before_the_message_unchanged() {
+    assert_history_prefix_is_stable(true).await;
+}
+
+#[tokio::test]
+async fn the_single_call_path_keeps_the_same_prefix() {
+    assert_history_prefix_is_stable(false).await;
+}
+
+/// A skill fires on some prompts and not others, and an artifact path is new
+/// every time: both reach the model without touching the system prompt.
+#[test]
+fn a_triggered_skill_and_an_artifact_path_leave_the_system_prompt_alone() {
+    use mur_common::skill::loader::{LoadedSkill, SkillScope};
+    let manifest: mur_common::skill::SkillManifest = serde_yaml_ng::from_str(
+        r#"
+name: deploy-help
+version: 1.0.0
+publisher: human:test
+description: d
+category: workflow
+content:
+  abstract: ABSTRACT-LINE
+  context: TRIGGERED-BODY
+triggers:
+- type: session_start
+- type: keyword
+  pattern: deploy
+"#,
+    )
+    .unwrap();
+    let skill = LoadedSkill {
+        name: "deploy-help".into(),
+        manifest,
+        trust: mur_common::skill::types::TrustLevel::Sandboxed,
+        scope: SkillScope::Agent,
+        content_hash: String::new(),
+        dir: std::path::PathBuf::new(),
+    };
+    let runner = TaskRunner::new_stub_echo()
+        .with_system_prompt(Some("BASE".into()))
+        .with_skills(Arc::new(RuntimeSkills::build(vec![skill])));
+    let quiet = runner.assemble_system_prompt(None, "hello", None, None, None);
+    let out = std::path::Path::new("/out/r.md");
+    let fired = runner.assemble_system_prompt(None, "deploy it", None, None, Some(out));
+
+    assert_eq!(fired.fired, ["deploy-help"]);
+    assert_eq!(quiet.system, fired.system);
+    assert!(quiet.system.contains("ABSTRACT-LINE"), "{}", quiet.system);
+    assert_eq!(quiet.turn_context, None);
+    let context = fired.turn_context.unwrap();
+    assert!(context.contains("TRIGGERED-BODY"), "{context}");
+    assert!(context.contains("`/out/r.md`"), "{context}");
+}

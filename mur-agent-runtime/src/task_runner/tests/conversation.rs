@@ -47,7 +47,13 @@ fn seed_history_prepends_prior_conversation() {
         parts: vec![MessagePart::Text { text: "u2".into() }],
     };
     // With context → [system, prior user, prior agent, current user].
-    let seeded = seed_history("SYS".into(), None, runner.stored_prior(Some("ctx")), &input);
+    let seeded = seed_history(
+        "SYS".into(),
+        None,
+        runner.stored_prior(Some("ctx")),
+        None,
+        &input,
+    );
     assert_eq!(seeded.len(), 4);
     assert!(
         matches!(&seeded[0], RichMessage::Text { role, content } if role == "system" && content == "SYS")
@@ -55,7 +61,7 @@ fn seed_history_prepends_prior_conversation() {
     assert!(matches!(&seeded[3], RichMessage::Text { role, .. } if role == "user"));
     // Without context → just system + the current user message (old behavior).
     assert_eq!(
-        seed_history("SYS".into(), None, runner.stored_prior(None), &input).len(),
+        seed_history("SYS".into(), None, runner.stored_prior(None), None, &input).len(),
         2
     );
 }
@@ -88,6 +94,7 @@ fn seed_history_places_pinned_block_at_index_1_as_user_text() {
         "SYS".into(),
         Some(block.into()),
         runner.stored_prior(Some("ctx")),
+        None,
         &user_input("u2"),
     );
     assert_eq!(seeded.len(), 5);
@@ -107,7 +114,7 @@ fn seed_history_places_pinned_block_at_index_1_as_user_text() {
 fn seed_history_without_pinned_matches_baseline() {
     use crate::llm::RichMessage;
     let prior = vec![text("user", "u1"), text("agent", "a1")];
-    let seeded = seed_history("SYS".into(), None, prior, &user_input("u2"));
+    let seeded = seed_history("SYS".into(), None, prior, None, &user_input("u2"));
     let got: Vec<(String, String)> = seeded
         .iter()
         .map(|m| match m {
@@ -154,6 +161,7 @@ fn send_time_trim_keeps_pinned_and_newest_turn() {
         "SYS".into(),
         Some(block.clone()),
         trimmed,
+        None,
         &user_input("now"),
     );
     assert!(
@@ -334,7 +342,13 @@ fn the_turn_before_a_new_message_says_whether_it_ran_anything() {
             text: "真的？".into(),
         }],
     };
-    let seeded = seed_history(String::new(), None, runner.stored_prior(Some("fab")), &next);
+    let seeded = seed_history(
+        String::new(),
+        None,
+        runner.stored_prior(Some("fab")),
+        None,
+        &next,
+    );
     let n = seeded.len();
     assert!(
         matches!(&seeded[n - 1], RichMessage::Text { role, content } if role == "user" && content == "真的？")

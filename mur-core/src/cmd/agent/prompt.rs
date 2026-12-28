@@ -22,7 +22,7 @@ pub const RUNTIME_INJECTED_HEADING: &str = "\n\n<!-- [runtime-injected] everythi
 
 /// Heading printed before the per-turn rule templates, whose `{path}` is
 /// only known once a turn is running.
-pub const PER_TURN_TEMPLATES_HEADING: &str = "\n\n<!-- [runtime-injected, per turn] the blocks below are appended on every turn that has a session cwd; `{path}` is substituted at turn time -->";
+pub const PER_TURN_TEMPLATES_HEADING: &str = "\n\n<!-- [runtime-injected, per turn] on every turn that has a session cwd, the rules below join the system prompt, and `## Working directory` goes in the `<turn_context>` block before the user message with `{path}` substituted -->";
 
 /// `mur agent prompt show`. Default: the authored `sys_prompt.md` followed by
 /// the static sections the runtime appends to every turn (output locations,
