@@ -440,9 +440,21 @@ fn service_call(text: &str) -> Option<String> {
 
 /// FreeBSD's `service -R` restarts every service. In lowercase it looks like
 /// `-r`, which only lists, so both count. `flags` has to be made of the flags
-/// `service` has, unlike in `kubectl get service -nprod`.
+/// `service` has, unlike in `kubectl get service -nprod`. `-j` and `-E` take a
+/// value, so what follows them in the same word is not a flag: `-Rjjail`. In
+/// lowercase `-E` looks like `-e`, which takes none, so `-eR` is read on.
 fn restarts_all(flags: &str) -> bool {
-    flags.contains('r') && flags.chars().all(|c| "delqrv".contains(c))
+    let mut restarts = false;
+    for flag in flags.chars() {
+        match flag {
+            'r' => restarts = true,
+            'j' => break,
+            'e' if restarts => break,
+            'd' | 'e' | 'l' | 'q' | 'v' => {}
+            _ => return false,
+        }
+    }
+    restarts
 }
 
 /// `text` lowercased, followed by the same text with its quoting removed: the
