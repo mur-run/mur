@@ -85,6 +85,7 @@ impl TaskRunner {
             turn_flags: Default::default(),
             delegated_turns: Default::default(),
             denial_ledger: Default::default(),
+            terminals: Default::default(),
             pending_wrappers: Default::default(),
             steering: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             hitl_timeout_secs: 300,

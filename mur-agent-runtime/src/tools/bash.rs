@@ -1,3 +1,4 @@
+use mur_common::hitl::tool_tier::pty::SEND_SEEN_ENV;
 use std::path::{Path, PathBuf};
 
 use mur_common::agent_facts::who_can_exec;
@@ -335,6 +336,11 @@ Call `bash_wait` to wait longer, `bash_kill` to stop it. Pass `timeout_secs: 0` 
         // MCP child does (#2516). Pushed last, so no earlier layer overrides it.
         if self.sealed {
             env.push((crate::sandbox::SEALED_ENV.to_owned(), "1".to_owned()));
+        }
+        // After the vault, so no secret of that name stands in for it.
+        env.retain(|(k, _)| k != SEND_SEEN_ENV);
+        if mur_common::hitl::tool_tier::pty::sends(&command) {
+            env.push((SEND_SEEN_ENV.to_owned(), "1".to_owned()));
         }
         // After every layer: a name the HITL proof bound to `$(…)` output must
         // not arrive exported, or `x=$(…)` would hand that unseen output to

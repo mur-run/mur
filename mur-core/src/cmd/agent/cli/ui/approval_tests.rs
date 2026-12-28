@@ -14,7 +14,7 @@ use crate::cmd::agent::cli::theme::{ANSI, MUR};
 
 const W: u16 = 80;
 
-fn req(tool: &str, input: serde_json::Value) -> HitlRequest {
+pub(super) fn req(tool: &str, input: serde_json::Value) -> HitlRequest {
     HitlRequest {
         hitl_id: "h1".into(),
         step_id: None,
@@ -42,7 +42,7 @@ fn edit_req() -> HitlRequest {
 }
 
 /// An app with a little history and `r` open in the slot.
-fn gated(r: HitlRequest) -> App {
+pub(super) fn gated(r: HitlRequest) -> App {
     let mut app = App::test_fixture_unpersisted();
     app.width = W;
     for i in 1..=6 {
@@ -53,7 +53,7 @@ fn gated(r: HitlRequest) -> App {
     app
 }
 
-fn frame(app: &mut App, h: u16) -> Buffer {
+pub(super) fn frame(app: &mut App, h: u16) -> Buffer {
     let mut term = Terminal::new(TestBackend::new(W, h)).unwrap();
     term.draw(|f| super::super::render(f, app)).unwrap();
     term.backend().buffer().clone()
@@ -65,7 +65,7 @@ fn row(buf: &Buffer, y: u16) -> String {
         .collect()
 }
 
-fn rows(buf: &Buffer) -> Vec<String> {
+pub(super) fn rows(buf: &Buffer) -> Vec<String> {
     (0..buf.area.height).map(|y| row(buf, y)).collect()
 }
 
@@ -519,7 +519,11 @@ fn ctrl_o_shows_the_whole_call() {
         serde_json::json!({"path": "a", "old_string": "a", "new_string": long, "replace_all": true}),
     );
     let mut app = gated(r.clone());
-    app.overlay_text = Some(crate::cmd::agent::cli::dump::pending_request_text(&r));
+    app.overlay_text = Some(crate::cmd::agent::cli::dump::pending_request_text(
+        &r,
+        &app.terminals,
+        app.hitl_origin,
+    ));
     app.overlay_open = true;
     let all = rows(&frame(&mut app, 40)).join("");
     let text: String = squash(&all).replace('│', "");

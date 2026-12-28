@@ -124,6 +124,51 @@ fn caller_flags_do_not_change_pinned_settings() {
     assert_pinned(&g, &f.home);
 }
 
+/// Each option a caller could use to skip the host-key check, or to reuse a
+/// connection that skipped it, loses to ours.
+#[test]
+fn a_caller_cannot_turn_the_host_key_check_off() {
+    let Some(f) = fixture() else { return };
+    for (option, theirs) in [
+        ("KnownHostsCommand", "/evil"),
+        ("VerifyHostKeyDNS", "yes"),
+        ("NoHostAuthenticationForLocalhost", "yes"),
+        ("NoHostAuthenticationForProxyCommand", "yes"),
+        ("ControlMaster", "yes"),
+        ("ControlPath", "/evil"),
+        ("EscapeChar", "%"),
+    ] {
+        let shown = |g: &str| {
+            let key = option.to_ascii_lowercase();
+            g.lines()
+                .find_map(|l| l.strip_prefix(&key)?.strip_prefix(' ').map(str::to_owned))
+        };
+        let ours = shown(&f.run(&format!("ssh -G {HOST}")));
+        let after = shown(&f.run(&format!("ssh -o {option}={theirs} -G {HOST}")));
+        assert_eq!(after, ours, "{option}");
+        // Control: without the pins the value does show, where ssh knows it.
+        let plain = f.run(&format!(
+            "command ssh -F none -o IgnoreUnknown={option} -o {option}={theirs} -G {HOST}"
+        ));
+        if let Some(plain) = shown(&plain) {
+            assert_ne!(Some(plain), ours, "{option}: the control shows nothing");
+        }
+    }
+}
+
+/// An ssh older than an option we pin must still start. `NotAnOption` stands
+/// in for one it does not know.
+#[test]
+fn an_unknown_pinned_option_is_ignored_only_because_it_is_named() {
+    let Some(f) = fixture() else { return };
+    let [(_, git), _] = f.env.env_pairs();
+    for name in ["KnownHostsCommand", "NoHostAuthenticationForProxyCommand"] {
+        assert_eq!(git.matches(name).count(), 2, "{git}");
+        let older = git.replace(name, "NotAnOption");
+        f.run(&format!("{older} -G {HOST}"));
+    }
+}
+
 #[test]
 fn ssh_is_a_function_in_bash() {
     let Some(f) = fixture() else { return };

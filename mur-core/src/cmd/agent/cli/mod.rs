@@ -526,10 +526,20 @@ fn scrollback_dump(app: &mut App) {
     let mut text = dump::transcript_to_text(&app.messages);
     // The approval panel folds a long call and points here for the rest.
     if let Some(req) = &app.hitl {
-        text.push_str(&dump::pending_request_text(req));
+        text.push_str(&dump::pending_request_text(
+            req,
+            &app.terminals,
+            app.hitl_origin,
+        ));
     }
     let path = std::env::temp_dir().join(format!("mur-transcript-{}.txt", app.agent));
-    let _ = std::fs::write(&path, &text);
+    // The overlay shows the text either way, but an older file may remain.
+    if let Err(e) = dump::save_private(&path, &text) {
+        app.push_warn(format!(
+            "could not save the transcript to {}: {e}",
+            path.display()
+        ));
+    }
     open_overlay(app, text, None);
 }
 

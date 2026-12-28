@@ -23,6 +23,7 @@ mod theme_paint_tests;
 pub use band::{flush_finished, flush_settled};
 pub(super) use hitl::{HitlChoice, hitl_choices};
 
+pub(super) use approval::terminal::{Notes, ScopeShown, needs_scope};
 use approval::{PanelForm, docked_rows, render_approval};
 use band::render_transcript;
 use chooser::render_chooser_band;
@@ -81,6 +82,7 @@ fn render_frame(f: &mut Frame, app: &mut App) {
     // Full-screen transcript overlay (Ctrl+O) takes over the whole frame and
     // owns every keypress (see `overlay_key_action` in `mod.rs`'s
     // `handle_event`) — nothing else renders underneath it this frame.
+    app.hitl_scope_shown = None;
     if app.overlay_open {
         render_overlay(f, app);
         return;
@@ -139,7 +141,9 @@ fn render_frame(f: &mut Frame, app: &mut App) {
         render_completion(f, app, chunks[7]);
     }
     if let Some(form) = form {
-        render_approval(f, app, chunks[3], form, now);
+        if render_approval(f, app, chunks[3], form, now) {
+            app.hitl_scope_shown = app.hitl.as_ref().map(ScopeShown::of);
+        }
     } else if let Some(card) = app.ssh.card.as_deref() {
         super::ssh_card::render::draw(f, card, app.theme, chunks[3]);
     } else if let Some(card) = app.browser.card.as_deref() {
