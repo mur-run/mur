@@ -9,7 +9,9 @@ use anyhow::Result;
 use async_trait::async_trait;
 use serde::Deserialize;
 
-use super::{BackendError, ChatBackend, ChatChunk, ChatRequest, ChatResponse, ChatStream, Usage};
+use super::{
+    BackendError, CUT_OFF, ChatBackend, ChatChunk, ChatRequest, ChatResponse, ChatStream, Usage,
+};
 use crate::conversations::utf8_chunks::utf8_chunks;
 use crate::model_discovery::ANTHROPIC_VERSION;
 
@@ -242,8 +244,14 @@ impl ChatBackend for AnthropicBackend {
         // Fused: the loop polls again after the end to read the last block.
         let text_stream = utf8_chunks(resp.bytes_stream()).fuse();
         let chunk_stream = futures::stream::unfold(
-            (text_stream, String::new(), None::<Usage>, false, model),
-            move |(mut inner, mut buf, mut final_usage, done, model)| async move {
+            (
+                text_stream,
+                String::new(),
+                ChatChunk::default(),
+                false,
+                model,
+            ),
+            move |(mut inner, mut buf, mut last, done, model)| async move {
                 if done {
                     return None;
                 }
@@ -255,34 +263,34 @@ impl ChatBackend for AnthropicBackend {
                                 return Some((
                                     Ok(ChatChunk {
                                         delta: text,
-                                        usage: None,
+                                        ..Default::default()
                                     }),
-                                    (inner, buf, final_usage, false, model),
+                                    (inner, buf, last, false, model),
                                 ));
                             }
-                            SseEvent::FinalUsage(u) => {
-                                final_usage = Some(u);
+                            SseEvent::Ending { usage, truncated } => {
+                                last.usage = usage.or(last.usage);
+                                last.truncated |= truncated;
                                 continue;
                             }
                             SseEvent::Stop => {
-                                let usage = final_usage.take();
                                 return Some((
-                                    Ok(ChatChunk {
-                                        delta: String::new(),
-                                        usage,
-                                    }),
-                                    (inner, buf, None, true, model),
+                                    Ok(last),
+                                    (inner, buf, ChatChunk::default(), true, model),
                                 ));
                             }
                             SseEvent::Ignore => continue,
                             SseEvent::Failed(message) => {
                                 return Some((
                                     Err(stream_failed(message)),
-                                    (inner, buf, None, true, model),
+                                    (inner, buf, ChatChunk::default(), true, model),
                                 ));
                             }
                             SseEvent::Error(e) => {
-                                return Some((Err(e), (inner, buf, None, true, model)));
+                                return Some((
+                                    Err(e),
+                                    (inner, buf, ChatChunk::default(), true, model),
+                                ));
                             }
                         }
                     }
@@ -303,7 +311,7 @@ impl ChatBackend for AnthropicBackend {
                                         message: format!("non-utf8 in SSE stream: {e}"),
                                     }
                                     .into()),
-                                    (inner, buf, None, true, model),
+                                    (inner, buf, ChatChunk::default(), true, model),
                                 ));
                             }
                         },
@@ -314,32 +322,28 @@ impl ChatBackend for AnthropicBackend {
                                     source: e,
                                 }
                                 .into()),
-                                (inner, buf, None, true, model),
+                                (inner, buf, ChatChunk::default(), true, model),
                             ));
                         }
                         None => {
                             // EOF without `message_stop`. The last block may lack only
                             // its blank line: end it and read it like any other. One
                             // that was cut off part-way cannot be read, so drop it.
-                            let last = std::mem::take(&mut buf);
-                            if !last.trim().is_empty()
-                                && !matches!(parse_sse_block(&last, &model), SseEvent::Error(_))
+                            let rest = std::mem::take(&mut buf);
+                            if !rest.trim().is_empty()
+                                && !matches!(parse_sse_block(&rest, &model), SseEvent::Error(_))
                             {
-                                buf = last + "\n\n";
+                                buf = rest + "\n\n";
                                 continue;
                             }
                             // The usage follows the last of the text, so with it the
                             // answer is complete and without it the answer is not.
-                            let usage = final_usage.take();
-                            let end = if usage.is_some() {
-                                Ok(ChatChunk {
-                                    delta: String::new(),
-                                    usage,
-                                })
+                            let end = if last.usage.is_some() {
+                                Ok(last)
                             } else {
                                 Err(stream_failed(CUT_OFF.into()))
                             };
-                            return Some((end, (inner, buf, None, true, model)));
+                            return Some((end, (inner, buf, ChatChunk::default(), true, model)));
                         }
                     }
                 }
@@ -446,7 +450,11 @@ fn build_request_body(
 /// Parsed SSE event variants we care about. Everything else maps to Ignore.
 enum SseEvent {
     TextDelta(String),
-    FinalUsage(Usage),
+    /// `message_delta`: what the final chunk will carry.
+    Ending {
+        usage: Option<Usage>,
+        truncated: bool,
+    },
     Stop,
     Ignore,
     /// The server's own `error` event: `<type>: <message>`.
@@ -455,8 +463,7 @@ enum SseEvent {
     Error(anyhow::Error),
 }
 
-/// Why a stream failed when the server gave no reason.
-const CUT_OFF: &str = "the connection closed before the answer was complete";
+/// Why a stream failed when its `error` event gave no reason.
 const UNKNOWN_ERROR: &str = "unknown error";
 
 fn stream_failed(message: String) -> anyhow::Error {
@@ -531,23 +538,19 @@ fn parse_sse_block(block: &str, model: &str) -> SseEvent {
             }
         }
         Some("message_delta") => {
-            if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
-                SseEvent::FinalUsage(Usage {
-                    input_tokens: u.get("input_tokens").and_then(|x| x.as_u64()).unwrap_or(0),
-                    output_tokens: u.get("output_tokens").and_then(|x| x.as_u64()).unwrap_or(0),
-                    cache_creation_input_tokens: u
-                        .get("cache_creation_input_tokens")
-                        .and_then(|x| x.as_u64())
-                        .unwrap_or(0),
-                    cache_read_input_tokens: u
-                        .get("cache_read_input_tokens")
-                        .and_then(|x| x.as_u64())
-                        .unwrap_or(0),
+            let count =
+                |u: &serde_json::Value, key: &str| u.get(key).and_then(|x| x.as_u64()).unwrap_or(0);
+            SseEvent::Ending {
+                usage: v.get("usage").filter(|u| u.is_object()).map(|u| Usage {
+                    input_tokens: count(u, "input_tokens"),
+                    output_tokens: count(u, "output_tokens"),
+                    cache_creation_input_tokens: count(u, "cache_creation_input_tokens"),
+                    cache_read_input_tokens: count(u, "cache_read_input_tokens"),
                     provider: "anthropic",
                     model: model.into(),
-                })
-            } else {
-                SseEvent::Ignore
+                }),
+                truncated: v.pointer("/delta/stop_reason").and_then(|r| r.as_str())
+                    == Some(STOP_MAX_TOKENS),
             }
         }
         Some("message_stop") => SseEvent::Stop,

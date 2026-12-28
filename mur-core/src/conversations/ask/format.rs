@@ -30,6 +30,16 @@ pub fn render_citations_block(citations: &[Citation]) -> String {
     out
 }
 
+/// Printed after an answer that stopped at the token limit.
+pub fn render_truncated_note(truncated: bool) -> &'static str {
+    if truncated {
+        "\nThe answer was cut off at the token limit. \
+         To allow longer answers, raise conversations.ask.response_tokens in config.yaml.\n"
+    } else {
+        ""
+    }
+}
+
 pub fn render_footer(resp: &AskResponse) -> String {
     let tag = if resp.degraded_to_mode_b {
         " · Mode B fallback"
@@ -80,6 +90,7 @@ mod tests {
             }],
             hits_used: vec![],
             degraded_to_mode_b: false,
+            truncated: false,
             tokens_in: 100,
             tokens_out: 20,
             duration_ms: 500,

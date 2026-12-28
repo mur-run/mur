@@ -35,6 +35,7 @@ mod agent_start_without_symlink;
 mod agent_stats;
 mod agent_status_refusal;
 mod agent_turn_undo;
+mod ask_truncated;
 mod at_mention_docs;
 mod at_mention_send;
 mod browser_hot_reload_writeback;

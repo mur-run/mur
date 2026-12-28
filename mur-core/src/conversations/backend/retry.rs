@@ -386,6 +386,7 @@ mod tests {
                         provider: "test",
                         model: req.model.into(),
                     }),
+                    truncated: false,
                 };
                 Ok(Box::pin(futures::stream::iter(vec![Ok(chunk)])))
             }
