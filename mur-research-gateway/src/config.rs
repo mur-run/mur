@@ -379,12 +379,24 @@ pub fn load_from_yaml(yaml: &str, mur_home: &Path) -> GatewayConfig {
             chrome_stealth_args,
             render_engine,
             obscura_path,
+            chromium_path: chromium_path(&std::env::args().collect::<Vec<_>>()),
         },
         search_limit,
         max_fetch_chars,
         search_keys,
         search_endpoint,
     }
+}
+
+/// The browser setup named on the command line, else the newest one installed.
+/// A named file that is gone was removed by an upgrade.
+pub(crate) fn chromium_path(args: &[String]) -> Option<String> {
+    use mur_common::chromium;
+    let named = chromium::chromium_flag(args).filter(|exe| Path::new(exe).is_file());
+    named.map(String::from).or_else(|| {
+        let exe = chromium::headless_shell_exe(&chromium::system_browsers_dir()?)?;
+        Some(exe.to_string_lossy().into_owned())
+    })
 }
 
 /// Only used when neither env nor `research_gateway.lightpanda_path` supply

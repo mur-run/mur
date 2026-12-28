@@ -247,9 +247,8 @@ pub enum DeepResearchAction {
         #[arg(long)]
         grant_egress: bool,
         /// After provisioning, also let each worker's gateway SPAWN the render
-        /// browser (`agent-browser`), resolved to an absolute path — the exec
-        /// allowlist searches directories that exclude a user's npm prefix, so
-        /// the bare name grants nothing.
+        /// browsers that are installed (Lightpanda, the Chromium from
+        /// `mur browser setup`, `agent-browser`), by absolute path.
         ///
         /// Separate consent from `--grant-egress`: that one is "may it reach
         /// the web", this is "may it execute a browser inside the sandbox".
