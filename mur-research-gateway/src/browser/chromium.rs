@@ -57,6 +57,11 @@ const NO_SANDBOX: &str = "--no-sandbox";
 /// and opening the rest would show it other processes' data. So Chrome runs as
 /// one process there; the worker's sandbox is what confines it.
 const ONE_PROCESS: [&str; 2] = ["--single-process", "--no-zygote"];
+/// Starting graphics lists the PCI devices under `/sys`. The worker's Linux
+/// sandbox denies that, and the PCI library then exits the whole process.
+/// Reading a page's text needs no graphics. `--disable-gpu` is not enough: it
+/// still allows software rendering, which lists the devices too.
+const NO_GRAPHICS: &str = "--use-gl=disabled";
 
 /// Puts the pipes on descriptors 3 and 4, where Chrome expects them, then
 /// becomes the browser. The shell does this so no `unsafe` fork hook has to.
@@ -133,6 +138,7 @@ fn launch_args(
     }
     if sealed && cfg!(target_os = "linux") {
         args.extend(ONE_PROCESS.map(String::from));
+        args.push(NO_GRAPHICS.into());
     }
     args.push("about:blank".into());
     args

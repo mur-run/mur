@@ -25,8 +25,8 @@ fn message(result: Result<Page, FetchError>) -> String {
 }
 
 #[test]
-fn chrome_is_one_process_only_inside_the_linux_sandbox() {
-    for flag in ONE_PROCESS {
+fn chrome_is_one_process_without_graphics_only_inside_the_linux_sandbox() {
+    for flag in ONE_PROCESS.into_iter().chain([NO_GRAPHICS]) {
         assert!(!has(&args(None, "", false), flag));
         assert_eq!(
             has(&args(None, "", true), flag),
