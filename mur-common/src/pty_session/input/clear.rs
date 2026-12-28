@@ -99,6 +99,11 @@ const CHANGES_TYPING: &[&str] = &[
     "zle",
 ];
 
+/// Words that leave a command behind for the shell to run by itself later,
+/// wherever they stand: after `trap 'sh x' DEBUG`, `sh x` runs before every
+/// later line, and `sched +1:00 sh x` runs it in an hour.
+const RUNS_LATER: &[&str] = &["add-zsh-hook", "sched", "trap"];
+
 /// Besides `ONLY_READS`, what may stand after a `|` unasked: programs that never
 /// run what they read. It is an allow-list because so much does: shells,
 /// interpreters, `awk -f -`, `jq -f /dev/stdin`, `source /dev/stdin`, `psql`.
@@ -167,6 +172,7 @@ impl Command {
             || KEYWORDS.contains(&first.as_str())
             || names(BUILDS_COMMANDS)
             || names(CHANGES_TYPING)
+            || names(RUNS_LATER)
             || self.renames_variable()
             || self
                 .words
