@@ -122,6 +122,11 @@ pub enum LoopStop {
     /// still recorded `done`, with a synthesized report whose own text
     /// admitted it had received no worker evidence.
     IterationFailed,
+    /// The research report was complete except for citations it never gave a
+    /// source for, `loop.max_unsourced_reports` times. The check reads text
+    /// and can be wrong, so the loop keeps the report and says what is
+    /// unresolved instead of paying for the same answer until a guard fires.
+    Unsourced,
 }
 
 /// One grammar for `--deadline`, `loop.deadline` and `limits.deadline`.
@@ -491,6 +496,7 @@ fn outcome_label(stop: LoopStop) -> &'static str {
         LoopStop::QueueDrained => "queue-drained",
         LoopStop::AwaitingApproval => "awaiting-approval",
         LoopStop::IterationFailed => "iteration-failed",
+        LoopStop::Unsourced => "unsourced",
     }
 }
 
@@ -526,6 +532,8 @@ pub fn calibration_stop_reason(stop: LoopStop) -> Option<&'static str> {
         // stayed within its bounds. Scoring it as a triage miss would blame
         // the sizing call for a member that could not start.
         | LoopStop::IterationFailed
+        // Nor this: the report was written, its sources were not.
+        | LoopStop::Unsourced
         // See the doc comment: spend-vs-cap already detects this.
         | LoopStop::Budget => None,
     }
@@ -541,6 +549,9 @@ pub fn stop_remedy(stop: LoopStop, fleet: &str) -> Option<String> {
         LoopStop::Converged | LoopStop::QueueDrained => return None,
         LoopStop::IterationFailed => format!(
             "every delegated step failed — read the per-step reason: mur fleet status {fleet} (each step now carries the runtime's own error, not `no output`)"
+        ),
+        LoopStop::Unsourced => format!(
+            "the report cites numbers it gives no source for — check those claims in the report; allow more tries: loop.max_unsourced_reports in {fleet}'s fleet.yaml"
         ),
         LoopStop::MaxIterations => format!(
             "the {LOOP_ITERATION_CEILING}-iteration safety ceiling — a runaway, not a setting; report it with the run id (mur fleet status {fleet})"
@@ -585,7 +596,8 @@ pub fn loop_terminal_state(stop: LoopStop) -> crate::run_status::State {
         | LoopStop::Deadline
         | LoopStop::Stuck
         | LoopStop::Budget
-        | LoopStop::IterationFailed => State::Failed,
+        | LoopStop::IterationFailed
+        | LoopStop::Unsourced => State::Failed,
     }
 }
 
@@ -601,7 +613,8 @@ fn terminal_state_for(stop: LoopStop) -> &'static str {
         | LoopStop::Deadline
         | LoopStop::Stuck
         | LoopStop::Budget
-        | LoopStop::IterationFailed => "failed",
+        | LoopStop::IterationFailed
+        | LoopStop::Unsourced => "failed",
     }
 }
 

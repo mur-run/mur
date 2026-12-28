@@ -112,6 +112,7 @@ fn fixture_with(
         loop_cfg: Some(FleetLoop {
             done_when: format!("marker:{MARKER}"),
             min_synthesis_chars: None,
+            max_unsourced_reports: None,
             ..serde_yaml::from_str("{}").unwrap()
         }),
         parallel: None,

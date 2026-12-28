@@ -1,7 +1,8 @@
 //! A report whose numbered citations point nowhere must not end the run, and
 //! a run with its own goal must not be planned from an earlier run's trouble.
 
-use super::synth::compose_report;
+use super::guarded_steps::gives_up_on_sources;
+use super::synth::{Synthesis, compose_report};
 use super::*;
 use crate::executor::dag::TokenUsage;
 
@@ -38,6 +39,15 @@ fn compose_billed(
     may_repair: &dyn Fn() -> bool,
     bill: &dyn Fn(&TokenUsage),
 ) -> (String, u64, Vec<String>) {
+    let (text, synthesis, prompts) = synthesize(replies, may_repair, bill);
+    (text, synthesis.usage.total(), prompts)
+}
+
+fn synthesize(
+    replies: &[&str],
+    may_repair: &dyn Fn() -> bool,
+    bill: &dyn Fn(&TokenUsage),
+) -> (String, Synthesis, Vec<String>) {
     let mut prompts = Vec::new();
     let mut left = replies.iter();
     let mut ask = |p: &str| {
@@ -50,7 +60,7 @@ fn compose_billed(
         };
         Ok((text.to_string(), usage))
     };
-    let (text, usage) = compose_report(
+    let (text, synthesis) = compose_report(
         &mut ask,
         "goal",
         MARKER,
@@ -60,7 +70,7 @@ fn compose_billed(
         bill,
     )
     .unwrap();
-    (text, usage.total(), prompts)
+    (text, synthesis, prompts)
 }
 
 fn converges(text: &str) -> bool {
@@ -157,4 +167,69 @@ fn a_repair_that_lists_no_more_sources_does_not_replace_the_report() {
     let (text, _, prompts) = compose(&[&format!("{UNSOURCED}\n{MARKER}"), &worse], true);
     assert_eq!(prompts.len(), 2);
     assert_eq!(text.trim(), UNSOURCED);
+}
+
+fn fleet_with_bound(bound: Option<u32>) -> Fleet {
+    let mut fleet: Fleet = serde_yaml_ng::from_str(
+        "name: dr\ngoal: g\nmembers: [w]\nchannel_id: fleet-dr\nloop:\n  trigger: manual\n  done_when: marker:RESEARCH_COMPLETE\n",
+    )
+    .unwrap();
+    fleet.loop_cfg.as_mut().unwrap().max_unsourced_reports = bound;
+    fleet
+}
+
+/// The iteration at which a run whose every report is `reply` gives up.
+fn gives_up_at(bound: Option<u32>, reply: &str) -> Option<u32> {
+    let fleet = fleet_with_bound(bound);
+    let mut seen = 0;
+    (1..=10).find(|_| {
+        let (_, synthesis, _) = synthesize(&[reply, reply], &|| true, &|_| {});
+        gives_up_on_sources(&fleet, &synthesis.missing, &mut seen)
+    })
+}
+
+/// #3258: a citation check that is wrong every time must not run to the cap.
+#[test]
+fn a_persistent_false_positive_ends_the_run_at_the_bound() {
+    for report in [
+        "They write \"as shown in [15]\". [1]\n\n[1] https://a.example",
+        "It lies in [5, 12]. [1]\n\n[1] https://a.example",
+    ] {
+        assert_eq!(gives_up_at(None, report), Some(2), "{report}");
+        assert_eq!(gives_up_at(Some(1), report), Some(1), "{report}");
+        assert_eq!(gives_up_at(Some(0), report), None, "0 removes the bound");
+    }
+}
+
+#[test]
+fn only_a_report_missing_nothing_but_sources_counts_toward_the_bound() {
+    assert_eq!(gives_up_at(Some(1), SOURCED), None);
+    assert_eq!(gives_up_at(Some(1), "thin [1]"), None, "too short to count");
+}
+
+#[test]
+fn the_unresolved_citations_are_the_ones_the_kept_report_lacks() {
+    let partly = "Turso is a rewrite. [1] A fork. [2]\n\n[1] https://a.example";
+    let (text, synthesis, _) = synthesize(&[UNSOURCED, partly], &|| true, &|_| {});
+    assert_eq!(text, partly);
+    assert_eq!(synthesis.missing, [2]);
+}
+
+#[test]
+fn giving_up_on_sources_is_not_recorded_as_done() {
+    use crate::run_status::State;
+    let stop = LoopStop::Unsourced;
+    assert_eq!(loop_terminal_state(stop), State::Failed);
+    assert_eq!(terminal_state_for(stop), "failed");
+    assert_eq!(outcome_label(stop), "unsourced");
+    assert_eq!(
+        super::super::progress::state_for_outcome("unsourced"),
+        "failed"
+    );
+    assert_eq!(calibration_stop_reason(stop), None);
+    assert!(
+        stop_remedy(stop, "dr")
+            .unwrap()
+            .contains("max_unsourced_reports")
+    );
 }

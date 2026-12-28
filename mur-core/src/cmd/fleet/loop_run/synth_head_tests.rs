@@ -44,6 +44,7 @@ fn fleet(router: Option<&str>) -> Fleet {
         loop_cfg: Some(FleetLoop {
             done_when: format!("marker:{MARKER}"),
             min_synthesis_chars: None,
+            max_unsourced_reports: None,
             ..serde_yaml::from_str("{}").unwrap()
         }),
         parallel: None,
@@ -465,6 +466,7 @@ fn a_synthesis_that_cannot_be_written_still_reports_its_tokens() {
     assert_eq!(
         tokens
             .expect("the turn ran, so its usage is reported")
+            .usage
             .total(),
         2 * TURN_TOKENS
     );

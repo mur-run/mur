@@ -43,6 +43,15 @@ static ENTRY: LazyLock<Regex> = LazyLock::new(|| {
 /// how a report numbers its own sections.
 static HEADING_ENTRY: LazyLock<Regex> =
     LazyLock::new(|| re(&format!(r"^\s*#{{1,6}}\s+[*_]*\[({NUMBERS})\]")));
+/// Words that title a source list. Only the `1. …` form needs one, and only
+/// when more text follows the list, so an unlisted language still works.
+const SOURCES_TITLE: &str = r"(?:\b(?:sources|references|bibliography|citations|works cited|quellen|literatur|fuentes|referencias|références)\b|(?:資料|资料)?(?:來源|来源)|(?:參考|参考)(?:資料|资料|文獻|文献)?|出處|出处|出典|引用|출처|참고)";
+/// `## Sources`, `## 4. 參考資料`.
+static SOURCES_HEADING: LazyLock<Regex> =
+    LazyLock::new(|| re(&format!(r"(?i)^\s*#{{1,6}}\s.*{SOURCES_TITLE}")));
+/// The same as a line of its own: `Sources:`, `**來源**`.
+static SOURCES_LABEL: LazyLock<Regex> =
+    LazyLock::new(|| re(&format!(r"(?i)^[\s>*_]*{SOURCES_TITLE}[\s*_:：]*$")));
 static HEADING: LazyLock<Regex> = LazyLock::new(|| re(r"^\s*#{1,6}\s"));
 /// A line that is itself a location: `<url>`, `- URL: url`, `[title](url)`.
 static LOCATION_LINE: LazyLock<Regex> = LazyLock::new(|| {
@@ -112,6 +121,23 @@ fn cited_numbers(text: &str) -> BTreeSet<u32> {
         .collect()
 }
 
+/// A run's completion marker: one bare ASCII word on its own line.
+fn is_sentinel(line: &str) -> bool {
+    let word = line.trim();
+    word.is_ascii() && !word.contains(char::is_whitespace)
+}
+
+/// Where a `1. …` line may be a source entry rather than numbered prose.
+#[derive(Clone, Copy, PartialEq)]
+enum Sources {
+    /// Not under a title: only if the list turns out to close the text.
+    Untitled,
+    /// Under a `Sources:` line, until the next paragraph.
+    Label,
+    /// Under a `## Sources` heading, until the next heading.
+    Heading,
+}
+
 fn listed_sources(text: &str) -> BTreeSet<u32> {
     let mut listed: BTreeSet<u32> = INLINE_SOURCE
         .captures_iter(text)
@@ -122,6 +148,11 @@ fn listed_sources(text: &str) -> BTreeSet<u32> {
     let mut entry = BTreeSet::new();
     let mut under_heading = false;
     let mut after_blank = false;
+    // `1. …` entries outside a titled list. Prose, a heading or a citation
+    // further down shows they were body text, and drops them.
+    let mut untitled = BTreeSet::new();
+    let mut entry_untitled = false;
+    let mut sources = Sources::Untitled;
     for line in text.lines() {
         if line.trim().is_empty() {
             after_blank = true;
@@ -129,23 +160,58 @@ fn listed_sources(text: &str) -> BTreeSet<u32> {
         }
         if let Some(c) = HEADING_ENTRY.captures(line) {
             entry = expand(&c[1]);
+            entry_untitled = false;
             under_heading = true;
         } else if HEADING.is_match(line) {
             entry.clear();
+            untitled.clear();
+            sources = if SOURCES_HEADING.is_match(line) {
+                Sources::Heading
+            } else {
+                Sources::Untitled
+            };
+        } else if SOURCES_LABEL.is_match(line) {
+            entry.clear();
+            if sources == Sources::Untitled {
+                sources = Sources::Label;
+            }
         } else if let Some(c) = ENTRY.captures(line) {
+            let numbered = c.get(2).is_some();
             entry = c
                 .get(1)
                 .or(c.get(2))
                 .map_or_else(BTreeSet::new, |m| expand(m.as_str()));
+            entry_untitled = numbered && sources == Sources::Untitled;
             under_heading = false;
-        } else if after_blank && !under_heading && !LOCATION_LINE.is_match(line) {
-            entry.clear();
+            // A numbered claim that cites something is not a source.
+            if entry_untitled && CITATION.is_match(line) {
+                entry.clear();
+                untitled.clear();
+            }
+        } else {
+            let paragraph = after_blank && !LOCATION_LINE.is_match(line) && !is_sentinel(line);
+            if paragraph && !under_heading {
+                entry.clear();
+            }
+            if paragraph && sources == Sources::Label {
+                sources = Sources::Untitled;
+            }
+            // An indented line continues the entry above it.
+            let continues = line.starts_with([' ', '\t']);
+            if (paragraph && !continues) || CITATION.is_match(line) {
+                untitled.clear();
+            }
         }
         after_blank = false;
         if HAS_LOCATION.is_match(line) {
-            listed.extend(&entry);
+            if entry_untitled {
+                untitled.extend(&entry);
+            } else {
+                listed.extend(&entry);
+            }
         }
     }
+    listed.extend(untitled);
     listed
 }
 
@@ -299,5 +365,42 @@ mod tests {
         }
         assert_eq!(missing_sources("Shown [5, 12] many times."), [5, 12]);
         assert_eq!(missing_sources("Shown [5] ms."), [5]);
+    }
+
+    #[test]
+    fn numbered_prose_is_not_a_source() {
+        for text in [
+            "A claim. [1]\n\n1. It is hosted at https://a.example today.\n\nIt closed in May.",
+            "1. It is hosted at https://a.example today.\n\nA claim. [1]",
+            "1. It is hosted at https://a.example today.\nA claim. [1]",
+            "A claim. [1]\n\n1. Hosted at https://a.example.\n\n## Limits\n\nNone.",
+            "1. A claim [1], unlike https://a.example",
+            "A claim. [1]\n\n## Resources used\n1. See https://a.example.\n\nIt closed in May.",
+        ] {
+            assert_eq!(missing_sources(text), [1], "{text}");
+        }
+    }
+
+    #[test]
+    fn a_numbered_source_list_needs_a_title_only_when_text_follows() {
+        for text in [
+            "A. [1]\n\n## Sources\n\nRead in May.\n\n1. T, https://a.example\n\n## Limits\nNone.",
+            "A. [1]\n\n## 4. 參考資料\n1. https://a.example\n\n以上為全部內容。",
+            "A. [1]\n\n**資料來源：**\n\n1. T\n   https://a.example\n\nWritten in May.",
+            "A. [1]\n\n## Källor\n1. https://a.example\n\nRESEARCH_COMPLETE",
+            "A. [1]\n\n1. T\n\n   https://a.example\n",
+        ] {
+            assert!(missing_sources(text).is_empty(), "{text}");
+        }
+    }
+
+    /// Text alone cannot tell these from citations, which is why the loop
+    /// bounds how often they can send it round again.
+    #[test]
+    fn a_quoted_citation_and_a_bare_interval_still_read_as_unsourced() {
+        let quoted = "They write \"as shown in [15]\". [1]\n\n[1] https://a.example";
+        assert_eq!(missing_sources(quoted), [15]);
+        let interval = "It lies in [5, 12]. [1]\n\n[1] https://a.example";
+        assert_eq!(missing_sources(interval), [5, 12]);
     }
 }

@@ -1,7 +1,8 @@
 use std::ops::ControlFlow;
 
 use super::guarded_steps::{
-    JobExit, commander_gate, finish_run, goal_reached, settle_iteration_exit, synthesis_turn,
+    JobExit, commander_gate, finish_run, gives_up_on_sources, goal_reached, settle_iteration_exit,
+    synthesis_turn,
 };
 use super::meter::{iteration_cost, settle_iteration};
 use super::pause::refuse_pause;
@@ -184,6 +185,7 @@ async fn run_guarded_inner(
     // A resume keeps the original baseline, so a marker written before the
     // pause by this same run still counts.
     let start_seq = resume.as_ref().map_or(last_seq, |r| r.start_seq);
+    let mut unsourced_reports = 0;
     let mut iteration = resume.as_ref().map_or(0, |r| r.iteration);
     // Stuck-detection is not reset by a pause: the age carries over.
     let mut last_progress = match &resume {
@@ -668,7 +670,7 @@ async fn run_guarded_inner(
             break halt.stop;
         }
         // Not cancelable past this point: see `cancel`'s scope boundary.
-        let synthesis_usage = synthesis_turn(
+        let synthesis = synthesis_turn(
             mur_home,
             name,
             &fleet,
@@ -681,7 +683,7 @@ async fn run_guarded_inner(
         // iteration's member and synthesis turns still reach `spent` and
         // `progress.spend_usd` (#2612). The charge rule: `settle_iteration`.
         let cost = iteration_cost(&meter, &mut metered);
-        spent += settle_iteration(out.tokens_used, synthesis_usage.total(), cost, projection);
+        spent += settle_iteration(out.tokens_used, synthesis.usage.total(), cost, projection);
         // Roll cumulative spend into the progress file and print the summary.
         {
             let mut g = lock_progress(&progress);
@@ -741,6 +743,9 @@ async fn run_guarded_inner(
         }
         if converged {
             break LoopStop::Converged;
+        }
+        if gives_up_on_sources(&fleet, &synthesis.missing, &mut unsourced_reports) {
+            break LoopStop::Unsourced;
         }
     };
 

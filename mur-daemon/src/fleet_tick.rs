@@ -236,6 +236,7 @@ mod tests {
                 deadline: String::new(),
                 done_when: String::new(),
                 min_synthesis_chars: None,
+                max_unsourced_reports: None,
             }),
             team_id: None,
             parallel: None,

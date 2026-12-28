@@ -223,6 +223,7 @@ async fn a_projection_over_the_cap_no_longer_blocks_iteration_one() {
             deadline: String::new(),
             done_when: "queue-empty".into(),
             min_synthesis_chars: None,
+            max_unsourced_reports: None,
         }),
         parallel: None,
         hitl: None,

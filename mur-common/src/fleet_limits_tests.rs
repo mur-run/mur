@@ -33,6 +33,7 @@ fn legacy_loop_fields_are_read_as_limits_only_when_the_block_is_absent() {
         deadline: "2h".into(),
         done_when: String::new(),
         min_synthesis_chars: None,
+        max_unsourced_reports: None,
     };
     let legacy = fleet(Some(lc.clone()), None)
         .limits_or_legacy()

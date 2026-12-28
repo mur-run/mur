@@ -266,6 +266,7 @@ pub fn cmd_setup(mur_home: &Path) -> Result<()> {
                 deadline: String::new(),
                 done_when: String::new(),
                 min_synthesis_chars: None,
+                max_unsourced_reports: None,
             });
         loop_cfg.budget_usd = a.budget_usd;
         default_done_when(&mut loop_cfg);

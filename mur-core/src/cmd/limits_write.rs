@@ -354,6 +354,7 @@ mod tests {
                 deadline: "2h".into(),
                 done_when: String::new(),
                 min_synthesis_chars: None,
+                max_unsourced_reports: None,
             }),
         );
         crate::cmd::fleet::store::save_fleet(home, &f).unwrap();

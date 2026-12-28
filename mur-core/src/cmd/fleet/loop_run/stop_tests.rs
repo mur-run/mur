@@ -40,6 +40,7 @@ async fn a_stop_during_the_converging_iteration_is_recorded_stopped() {
         loop_cfg: Some(FleetLoop {
             done_when: format!("marker:{MARKER}"),
             min_synthesis_chars: None,
+            max_unsourced_reports: None,
             ..serde_yaml::from_str("{}").unwrap()
         }),
         parallel: None,

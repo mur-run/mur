@@ -102,6 +102,7 @@ mod tests {
                 deadline: String::new(),
                 done_when: "marker:RESEARCH_COMPLETE".into(),
                 min_synthesis_chars: None,
+                max_unsourced_reports: None,
             }),
             parallel: None,
             hitl: None,

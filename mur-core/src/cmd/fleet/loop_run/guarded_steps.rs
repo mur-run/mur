@@ -246,8 +246,8 @@ fn done_when(fleet: &Fleet) -> &str {
         .unwrap_or("")
 }
 
-/// The router's synthesis turn, for the policies that need one. Returns what
-/// it used, already recorded on `meter`.
+/// The router's synthesis turn, for the policies that need one. The usage it
+/// returns is already recorded on `meter`.
 ///
 /// Marker policies need an explicit router synthesis turn. Planning is
 /// JSON-only, and delegated workers cannot speak for the router, so
@@ -260,7 +260,7 @@ pub(super) fn synthesis_turn(
     goal: &str,
     evidence: &str,
     meter: &crate::cmd::fleet::oneshot_budget::OneShotBudget,
-) -> crate::executor::dag::TokenUsage {
+) -> Synthesis {
     match done_policy(done_when(fleet)) {
         DonePolicy::Marker(marker) => synthesize_via_router(
             mur_home,
@@ -308,4 +308,26 @@ pub(super) fn goal_reached(
             ask_router_done(mur_home, fleet, seen).unwrap_or(false)
         }
     }
+}
+
+/// Has the run written its last report that fails only for missing sources?
+/// Counts this iteration's in `seen` and, at the bound, names the citations.
+///
+/// `seen` counts the whole run, not a streak: each such report was a paid,
+/// complete answer. It is not checkpointed, so a resume starts it again.
+pub(super) fn gives_up_on_sources(fleet: &Fleet, missing: &[u32], seen: &mut u32) -> bool {
+    if missing.is_empty() {
+        return false;
+    }
+    *seen += 1;
+    let bound = max_unsourced_reports(fleet);
+    if bound == 0 || *seen < bound {
+        return false;
+    }
+    println!(
+        "fleet '{}': {seen} report(s) cited sources they never list; keeping the last one. No source for: {}",
+        fleet.name,
+        crate::cmd::fleet::citations::format_numbers(missing)
+    );
+    true
 }

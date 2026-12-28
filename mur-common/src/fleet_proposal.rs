@@ -311,8 +311,8 @@ pub fn sensitive_changes(current: &Fleet, proposed: &Fleet) -> Vec<&'static str>
 /// no one asking, and a fleet without `limits:` derives its autorun cap from
 /// `loop:`, so the trigger, iteration cap, budget and deadline are limits in
 /// all but name.
-/// `done_when` and `min_synthesis_chars` only tune convergence, so editing
-/// them alone is not a spend change.
+/// `done_when`, `min_synthesis_chars` and `max_unsourced_reports` only tune
+/// convergence, so editing them alone is not a spend change.
 fn loop_spend_changed(current: &Option<FleetLoop>, proposed: &Option<FleetLoop>) -> bool {
     match (current, proposed) {
         (None, None) => false,
