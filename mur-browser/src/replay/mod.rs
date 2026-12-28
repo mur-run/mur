@@ -22,7 +22,7 @@ use crate::{
     guard,
     heal::{self, BudgetExceeded, HealEvent, HealStatus},
     locator::{self, Locator},
-    recorder::{Action, Mode, Run, Step, call_for},
+    recorder::{Action, Mode, Run, Step, call_for, is_secret_placeholder},
 };
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -163,6 +163,19 @@ pub fn check_navigation(run: &Run, allow: &[String]) -> Result<()> {
             .as_deref()
             .with_context(|| format!("step {} (goto) has no URL", step.step))?;
         guard::check(url, allow).with_context(|| format!("step {}", step.step))?;
+    }
+    // Replay has no secret broker: it would type the placeholder itself into
+    // the field, and may submit it.
+    if let Some(step) = run
+        .steps
+        .iter()
+        .find(|s| s.value.as_deref().is_some_and(is_secret_placeholder))
+    {
+        bail!(
+            "step {} needs a password, which the recording does not keep and replay cannot fill in; \
+             log in once with `mur browser auth` and record with that --profile instead",
+            step.step
+        );
     }
     Ok(())
 }
@@ -631,6 +644,13 @@ fn resolve_target(step: &Step, nodes: &[locator::SnapshotNode]) -> Result<Target
                     Ok(Locator::TestId(id)) => Some(Target {
                         locator: raw.clone(),
                         reference: testid_selector(&id),
+                        matches: 1,
+                    }),
+                    // Strict too, and only recorded when no snapshot locator
+                    // named the element alone.
+                    Ok(Locator::Playwright(expr)) => Some(Target {
+                        locator: raw.clone(),
+                        reference: expr,
                         matches: 1,
                     }),
                     _ => None,

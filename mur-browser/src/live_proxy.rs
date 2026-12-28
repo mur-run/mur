@@ -162,6 +162,20 @@ pub const SNAPSHOT_MODE_FLAG: &str = "--snapshot-mode";
 /// only way to see the page is `browser_snapshot`, whose answer is inline.
 pub const SNAPSHOT_MODE_NONE: &str = "none";
 
+/// `--snapshot-mode none` for a recording launch, unless the caller chose a
+/// mode. The default writes every page to `.playwright-mcp/page-*.yml`, and a
+/// page snapshot shows typed passwords in plain text.
+pub fn record_snapshot_args(args: &[String]) -> Vec<String> {
+    let chosen = args.iter().any(|a| {
+        a.strip_prefix(SNAPSHOT_MODE_FLAG)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('='))
+    });
+    if chosen {
+        return Vec::new();
+    }
+    vec![SNAPSHOT_MODE_FLAG.to_owned(), SNAPSHOT_MODE_NONE.to_owned()]
+}
+
 /// Launch arguments for `@playwright/mcp` in live mode (Gap 0). Mirrors
 /// replay's headless flags so live and replay exercise the same Chromium,
 /// plus the proxy config. `--isolated` keeps the profile in memory so the
@@ -224,6 +238,14 @@ fn write_private_file(path: &Path, body: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recording_saves_no_page_snapshots_unless_asked() {
+        let args = |list: &[&str]| list.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>();
+        assert_eq!(record_snapshot_args(&[]), ["--snapshot-mode", "none"]);
+        assert!(record_snapshot_args(&args(&["--snapshot-mode=full"])).is_empty());
+        assert!(record_snapshot_args(&args(&["--snapshot-mode", "full"])).is_empty());
+    }
 
     const URL: &str = "http://0193abcdef:x@127.0.0.1:54421";
 

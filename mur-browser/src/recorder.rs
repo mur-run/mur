@@ -9,12 +9,16 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 use crate::{
     locator::{Locator, SnapshotNode, candidates_for_ref, match_count, parse_snapshot},
     proxy::{Decision, Downstream, Hook, Request},
 };
+
+mod echo;
+mod password;
 
 /// What a recorded step does. Mirrors the Playwright MCP tool it came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -38,8 +42,11 @@ impl Action {
     /// {text}`, a page-wide check, so a locator could only make the step
     /// fail when the text is visible (stale locator) or copy page content
     /// into the yaml (a `text:` locator on a raw-JSON page).
+    ///
+    /// `press` does not either: `browser_press_key` takes only `{ key }` and
+    /// the key goes to whatever has focus.
     pub fn needs_locator(self) -> bool {
-        !matches!(self, Action::Goto | Action::AssertText)
+        !matches!(self, Action::Goto | Action::AssertText | Action::Press)
     }
 
     /// Whether replay should fail the run when this step misses
@@ -208,8 +215,8 @@ impl std::str::FromStr for Mode {
     }
 }
 
-/// Why a step was refused. The message is what the agent sees in the
-/// JSON-RPC error, so it says what to do next.
+/// Why a step was not recorded. The action itself already worked, so the agent
+/// sees this as a note on the result, never as an error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reject {
     NoLocator,
@@ -219,6 +226,8 @@ pub enum Reject {
     NoRoleLocator,
     IntentTooShort,
     RawSecret,
+    /// `actions.yaml` could not be written; the I/O error is in the log.
+    NotSaved,
 }
 
 /// Placeholder shape produced by `mur_secret`.
@@ -304,6 +313,8 @@ pub struct RecordHook {
     /// Most recent Playwright accessibility snapshot. It is only an in-memory
     /// recording aid: refs from it never reach `actions.yaml` as locators.
     snapshot: Vec<SnapshotNode>,
+    /// Ids of requests in flight whose text must not be written down.
+    sensitive: HashSet<String>,
 }
 
 impl RecordHook {
@@ -315,6 +326,7 @@ impl RecordHook {
             pending_intent: None,
             actions_path: None,
             snapshot: Vec::new(),
+            sensitive: HashSet::new(),
         }
     }
 
@@ -326,6 +338,7 @@ impl RecordHook {
             pending_intent: None,
             actions_path: Some(actions_path),
             snapshot: Vec::new(),
+            sensitive: HashSet::new(),
         }
     }
 
@@ -442,6 +455,27 @@ impl RecordHook {
             .unwrap_or_default()
     }
 
+    /// Locators for the element `req` acted on. A unique snapshot locator wins
+    /// because heal can work with it. Otherwise the locator Playwright echoed:
+    /// it names the element that was really used, which the agent's own
+    /// description does not.
+    fn locators_for(&self, action: Action, req: &Request, reply: &str) -> Vec<String> {
+        let own = self.locator_for(req);
+        let from_snapshot = req
+            .tool_args()
+            .and_then(|a| a.get("ref").or_else(|| a.get("target")))
+            .and_then(Value::as_str)
+            .is_some_and(|reference| self.snapshot_has_ref(reference));
+        // `assert_visible` replays by role and name only.
+        if action == Action::AssertVisible || (from_snapshot && !own.is_empty()) {
+            return own;
+        }
+        match echo::target_expr(reply) {
+            Some(expr) => vec![Locator::Playwright(expr.to_owned()).to_string_canonical()],
+            None => own,
+        }
+    }
+
     fn snapshot_has_ref(&self, reference: &str) -> bool {
         let reference = reference.trim_start_matches('@');
         self.snapshot
@@ -465,24 +499,20 @@ impl RecordHook {
         if req.tool_name() != Some("browser_snapshot") || resp.get("error").is_some() {
             return;
         }
-        let Some(content) = resp
-            .get("result")
-            .and_then(|result| result.get("content"))
-            .and_then(Value::as_array)
-        else {
-            return;
-        };
-        let text = content
-            .iter()
-            .filter_map(|part| part.get("text").and_then(Value::as_str))
-            .collect::<Vec<_>>()
-            .join("\n");
+        let text = reply_text(resp);
         if !text.is_empty() {
             self.snapshot = parse_snapshot(&text);
         }
     }
 
-    fn record_success(&mut self, req: &Request) -> std::result::Result<(), Reject> {
+    /// Record an action that worked. `reply` is the text Playwright answered
+    /// with; `sensitive` means its value must not be written down.
+    fn record_success(
+        &mut self,
+        req: &Request,
+        reply: &str,
+        sensitive: bool,
+    ) -> std::result::Result<(), Reject> {
         let Some(action) = Self::action_for(req) else {
             return Ok(());
         };
@@ -499,14 +529,19 @@ impl RecordHook {
         };
         let (intent, intent_auto) = self.intent_for_next_step(fallback);
         let args = req.tool_args();
+        let mut value = Self::value_for(action, args);
+        if sensitive && value.as_deref().is_some_and(|v| !is_secret_placeholder(v)) {
+            let site = self.run.profile.as_deref().unwrap_or(&self.run.name);
+            value = Some(password::placeholder(site));
+        }
         let mut step = Step {
             step: self.run.steps.len() as u32 + 1,
             intent,
             intent_auto,
             action,
-            value: Self::value_for(action, args),
+            value,
             locators: if action.needs_locator() {
-                self.locator_for(req)
+                self.locators_for(action, req, reply)
             } else {
                 Vec::new()
             },
@@ -517,22 +552,17 @@ impl RecordHook {
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned),
         };
-        // Navigation does not need a locator; for all other actions the
-        // current slice refuses raw `@ref` calls until a stable locator was
-        // supplied. Slice 3 replaces this with generated candidates.
-        step = validate(step, false)?;
+        step = validate(step, sensitive)?;
         let (number, action, locator) = (
             step.step,
             step.action,
             step.locators.first().cloned().unwrap_or_default(),
         );
         self.run.steps.push(step);
-        // Persistence errors are represented as an invalid action response;
-        // losing the recording silently would be worse. The response can only
-        // say "no locator", so the real I/O error goes to the log.
+        // Losing the recording silently would be worse than a note.
         if let Err(error) = self.persist() {
             tracing::error!(step = number, error = %error, path = ?self.actions_path, "persist actions.yaml failed");
-            return Err(Reject::NoLocator);
+            return Err(Reject::NotSaved);
         }
         tracing::info!(step = number, action = ?action, locator = %locator, "recorded step");
         Ok(())
@@ -540,7 +570,7 @@ impl RecordHook {
 }
 
 impl Hook for RecordHook {
-    async fn on_request(&mut self, req: Request, _down: &Downstream) -> Decision {
+    async fn on_request(&mut self, req: Request, down: &Downstream) -> Decision {
         match req.tool_name() {
             Some("mur_intent") => {
                 let text = req
@@ -565,11 +595,22 @@ impl Hook for RecordHook {
                 code: -32000,
                 message: "Playwright recording is disabled; MUR records actions safely".into(),
             },
-            _ => Decision::Forward(req),
+            _ => {
+                if let (Some(action), Some(id)) = (Self::action_for(&req), &req.id)
+                    && password::is_sensitive(action, &req, down).await
+                {
+                    self.sensitive.insert(id.to_string());
+                }
+                Decision::Forward(req)
+            }
         }
     }
 
-    async fn on_response(&mut self, req: &Request, resp: Value, _down: &Downstream) -> Value {
+    async fn on_response(&mut self, req: &Request, mut resp: Value, _down: &Downstream) -> Value {
+        let sensitive = req
+            .id
+            .as_ref()
+            .is_some_and(|id| self.sensitive.remove(&id.to_string()));
         // MCP tool failures are encoded as a successful JSON-RPC response with
         // `result.isError: true`. Recording one would make a run claim that an
         // action succeeded when Playwright rejected it.
@@ -590,18 +631,13 @@ impl Hook for RecordHook {
         if Self::action_for(req).is_none() {
             return resp;
         }
-        if let Err(error) = self.record_success(req) {
+        if let Err(error) = self.record_success(req, &reply_text(&resp), sensitive) {
             tracing::warn!(
                 tool = req.tool_name().unwrap_or(""),
                 reason = %error,
-                "step rejected"
+                "step not recorded"
             );
-            let id = resp.get("id").cloned().unwrap_or(Value::Null);
-            return serde_json::json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "error": {"code": -32000, "message": error.to_string()}
-            });
+            add_note(&mut resp, &error);
         }
         resp
     }
@@ -619,16 +655,43 @@ impl Hook for RecordHook {
     }
 }
 
+/// The text parts of a `tools/call` response.
+fn reply_text(resp: &Value) -> String {
+    resp.get("result")
+        .and_then(|result| result.get("content"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|part| part.get("text").and_then(Value::as_str))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Tell the agent the step is missing from the recording. The action worked,
+/// so this must not be an error: the agent would do it again, and a second
+/// click can place a second order.
+fn add_note(resp: &mut Value, why: &Reject) {
+    if let Some(content) = resp
+        .get_mut("result")
+        .and_then(|result| result.get_mut("content"))
+        .and_then(Value::as_array_mut)
+    {
+        content.push(serde_json::json!({
+            "type": "text",
+            "text": format!("Note: the action worked; do not repeat it. MUR did not record it as a step: {why}")
+        }));
+    }
+}
+
 impl std::fmt::Display for Reject {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let s = match self {
-            Reject::NoLocator => "step has no stable locator; call browser_snapshot then retry",
+            Reject::NoLocator => "no locator names this element alone",
+            Reject::NotSaved => "actions.yaml could not be written (details in the MUR log)",
             Reject::NoRoleLocator => {
-                "assert_visible needs a role locator: call browser_verify_element_visible with the element's role and accessibleName from browser_snapshot"
+                "assert_visible needs the element's role and accessibleName from browser_snapshot"
             }
-            Reject::IntentTooShort => {
-                "intent too short (need ≥ 4 chars): call mur_intent before the action"
-            }
+            Reject::IntentTooShort => "intent too short (need ≥ 4 chars)",
             Reject::RawSecret => {
                 "value looks like a raw secret in a password field; use mur_secret to get a {{secret:…}} placeholder"
             }

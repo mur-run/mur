@@ -631,7 +631,10 @@ fn ambiguous_ref_is_rejected_not_recorded_as_element_text() {
         serde_json::json!({"ref": "e2", "element": "Save"}),
     );
     assert!(hook.locator_for(&req).is_empty());
-    assert_eq!(hook.record_success(&req).unwrap_err(), Reject::NoLocator);
+    assert_eq!(
+        hook.record_success(&req, "", false).unwrap_err(),
+        Reject::NoLocator
+    );
     assert!(hook.run().steps.is_empty());
 }
 
@@ -642,7 +645,10 @@ fn ambiguous_target_is_rejected_too() {
         "browser_click",
         serde_json::json!({"target": "@e2", "element": "Save"}),
     );
-    assert_eq!(hook.record_success(&req).unwrap_err(), Reject::NoLocator);
+    assert_eq!(
+        hook.record_success(&req, "", false).unwrap_err(),
+        Reject::NoLocator
+    );
 }
 
 /// `{ role, accessibleName }` naming two nodes must not rebuild the role
@@ -655,7 +661,10 @@ fn ambiguous_role_and_name_is_rejected() {
         serde_json::json!({"role": "button", "accessibleName": "Save"}),
     );
     assert!(hook.locator_for(&req).is_empty());
-    assert_eq!(hook.record_success(&req).unwrap_err(), Reject::NoLocator);
+    assert_eq!(
+        hook.record_success(&req, "", false).unwrap_err(),
+        Reject::NoLocator
+    );
 }
 
 /// A role with no exactly-named node still goes through the uniqueness check
@@ -700,7 +709,7 @@ fn unique_ref_next_to_ambiguous_one_records() {
         "browser_click",
         serde_json::json!({"ref": "e3", "element": "Cancel"}),
     );
-    hook.record_success(&req).unwrap();
+    hook.record_success(&req, "", false).unwrap();
     assert_eq!(
         hook.run().steps[0].locators[0],
         "role:button[name=\"Cancel\"]"
@@ -738,8 +747,49 @@ fn recorded_assert_text_keeps_no_locators() {
         "browser_verify_text_visible",
         serde_json::json!({"text": "david@example.com", "ref": "e1"}),
     );
-    hook.record_success(&req).unwrap();
+    hook.record_success(&req, "", false).unwrap();
     let step = &hook.run().steps[0];
     assert_eq!(step.action, Action::AssertText);
     assert!(step.locators.is_empty(), "{:?}", step.locators);
+}
+
+const ECHOED_CLICK: &str =
+    "### Ran Playwright code\n```js\nawait page.locator('#go').click();\n```";
+
+/// The agent's description is not on the page, so it must not be recorded
+/// when Playwright said which element it used.
+#[test]
+fn css_target_records_the_echoed_locator() {
+    let mut hook = hook_with_snapshot(TWO_SAVE_BUTTONS);
+    for target in ["#go", "e2"] {
+        let req = tools_call(
+            "browser_click",
+            serde_json::json!({"element": "the main action", "target": target}),
+        );
+        hook.record_success(&req, ECHOED_CLICK, false).unwrap();
+        let step = hook.run().steps.last().unwrap();
+        assert_eq!(step.locators, ["playwright:locator('#go')"]);
+    }
+}
+
+#[test]
+fn sensitive_value_is_recorded_as_a_placeholder() {
+    let mut hook = hook_with_snapshot("- textbox \"Password\" [ref=e1]");
+    let req = tools_call(
+        "browser_type",
+        serde_json::json!({"target": "e1", "text": "hunter2"}),
+    );
+    hook.record_success(&req, "", true).unwrap();
+    let yaml = to_yaml(hook.run()).unwrap();
+    assert!(!yaml.contains("hunter2"), "{yaml}");
+    assert!(yaml.contains("{{secret:ambiguous/PASSWORD}}"), "{yaml}");
+}
+
+#[test]
+fn an_unrecorded_action_keeps_its_successful_reply() {
+    let mut resp =
+        serde_json::json!({"id": 1, "result": {"content": [{"type": "text", "text": "ok"}]}});
+    add_note(&mut resp, &Reject::NoLocator);
+    assert!(resp.get("error").is_none());
+    assert!(reply_text(&resp).starts_with("ok\nNote: the action worked; do not repeat it."));
 }

@@ -147,6 +147,7 @@ pub async fn record(
         args.extend(mur_browser::chromium::system_extra_args());
         // Replay's assert tools must exist while recording; live is never replayed.
         args.extend(mur_browser::caps::system_record_args(&args));
+        args.extend(mur_browser::live_proxy::record_snapshot_args(&args));
     }
     // `@playwright/mcp` 0.0.82 dropped `--save-trace` and refuses to start
     // when handed it ("unknown option"), so `--trace` must not forward it.

@@ -8,11 +8,17 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Locator {
-    Role { role: String, name: Option<String> },
+    Role {
+        role: String,
+        name: Option<String>,
+    },
     TestId(String),
     Text(String),
     Label(String),
     Css(String),
+    /// A locator expression Playwright built itself, without `page.`, e.g.
+    /// `locator('div').filter({ hasText: 'Pear' }).getByRole('button')`.
+    Playwright(String),
 }
 
 impl Locator {
@@ -22,7 +28,14 @@ impl Locator {
     pub fn parse(s: &str) -> anyhow::Result<Self> {
         let s = s.trim();
         let (kind, body) = match s.split_once(':') {
-            Some((k, b)) if matches!(k, "role" | "testid" | "text" | "label" | "css") => (k, b),
+            Some((k, b))
+                if matches!(
+                    k,
+                    "role" | "testid" | "text" | "label" | "css" | "playwright"
+                ) =>
+            {
+                (k, b)
+            }
             Some((k, _)) => anyhow::bail!("unknown locator kind {k:?} in {s:?}"),
             None => ("css", s),
         };
@@ -44,6 +57,7 @@ impl Locator {
             "testid" => Locator::TestId(body.to_string()),
             "text" => Locator::Text(body.to_string()),
             "label" => Locator::Label(body.to_string()),
+            "playwright" => Locator::Playwright(body.to_string()),
             _ => Locator::Css(body.to_string()),
         })
     }
@@ -60,6 +74,7 @@ impl Locator {
             Locator::Text(s) => format!("text:{s}"),
             Locator::Label(s) => format!("label:{s}"),
             Locator::Css(s) => format!("css:{s}"),
+            Locator::Playwright(s) => format!("playwright:{s}"),
         }
     }
 }
@@ -252,8 +267,13 @@ fn matches(locator: &Locator, node: &SnapshotNode) -> bool {
         Locator::TestId(id) => node.test_id.as_deref() == Some(id),
         Locator::Text(text) => node.text.contains(text) || node.name.contains(text),
         Locator::Label(label) => node.label.as_deref() == Some(label) || node.name == *label,
-        Locator::Css(_) => false,
+        Locator::Css(_) | Locator::Playwright(_) => false,
     }
+}
+
+/// Roles whose inline snapshot text is the field's current value.
+fn holds_typed_text(role: &str) -> bool {
+    matches!(role, "textbox" | "searchbox" | "combobox" | "spinbutton")
 }
 
 /// Produce stable replay candidates for a ref from the latest a11y snapshot.
@@ -290,7 +310,10 @@ pub fn candidates_for_ref(reference: &str, snapshot: &[SnapshotNode]) -> Vec<Str
     if let Some(label) = &node.label {
         candidates.push(Locator::Label(label.clone()).to_string_canonical());
     }
-    if !node.text.is_empty() {
+    // An input's inline text is what was typed into it: not a stable name, and
+    // possibly a password.
+    let is_typed_text = node.name.is_empty() && holds_typed_text(&node.role);
+    if !node.text.is_empty() && !is_typed_text {
         candidates.push(Locator::Text(node.text.clone()).to_string_canonical());
     }
     candidates.sort();
@@ -416,6 +439,7 @@ mod tests {
             "text:t",
             "label:l",
             "css:#x",
+            "playwright:locator('a:b').getByRole('button')",
         ] {
             assert_eq!(Locator::parse(s).unwrap().to_string_canonical(), s);
         }
@@ -502,6 +526,14 @@ mod tests {
 "#,
         );
         assert_eq!(candidates_for_ref("@e1", &nodes), vec!["role:main"]);
+    }
+
+    #[test]
+    fn typed_text_is_never_a_locator() {
+        let nodes =
+            parse_snapshot("- textbox [ref=e1]: hunter2\n- textbox \"Email\" [ref=e2]: a@b.c");
+        assert!(candidates_for_ref("e1", &nodes).is_empty());
+        assert!(candidates_for_ref("e2", &nodes).contains(&"text:Email".to_string()));
     }
 
     #[test]

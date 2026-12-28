@@ -79,7 +79,11 @@ fn render_step(step: &Step) -> anyhow::Result<String> {
         Action::Press => {
             let value = value
                 .ok_or_else(|| anyhow::anyhow!("step {} (press) has no key value", step.step))?;
-            format!("  await {}.press({value});\n", locator.unwrap())
+            // Recordings made before `press` dropped its locator still have one.
+            match step.locators.first() {
+                Some(l) => format!("  await {}.press({value});\n", locator_expr(l)),
+                None => format!("  await page.keyboard.press({value});\n"),
+            }
         }
         Action::Hover => format!("  await {}.hover();\n", locator.unwrap()),
         Action::AssertVisible => {
@@ -165,6 +169,7 @@ fn locator_expr(locator: &str) -> String {
         Ok(crate::locator::Locator::Css(css)) => {
             format!("page.locator('{}')", escape_ts_string(&css))
         }
+        Ok(crate::locator::Locator::Playwright(expr)) => format!("page.{expr}"),
         // A locator that fails to parse still needs to appear in the spec
         // rather than aborting the whole export; fall back to `.locator()`
         // with the raw string escaped.
