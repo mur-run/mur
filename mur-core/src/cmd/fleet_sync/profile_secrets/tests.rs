@@ -161,6 +161,22 @@ fn profile_pull_keeps_the_local_ssh_login_for_the_same_source() {
     }
 }
 
+/// A local URL without a login has nothing of this device's to keep, and may
+/// have lost its `git@` to an earlier pull. The pulled one repairs it.
+#[test]
+fn profile_pull_restores_the_shared_ssh_login() {
+    let [shared, personal, bare] =
+        ["git@", "alice@", ""].map(|login| format!("ssh://{login}git.example.com/o/tools.git"));
+    for (pulled, expected) in [(&shared, &shared), (&personal, &bare), (&bare, &bare)] {
+        let written = profile_for_device(
+            &profile_with_fetch_ref(pulled),
+            Some(&profile_with_fetch_ref(&bare)),
+        )
+        .unwrap();
+        assert_eq!(&fetch_ref_of(&written), expected, "pulled {pulled}");
+    }
+}
+
 /// A profile body whose `on_error` holds `targets` (YAML flow items).
 fn profile_with_on_error(targets: &str) -> String {
     format!(

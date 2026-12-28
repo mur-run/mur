@@ -113,7 +113,8 @@ pub(super) fn profile_for_upload(body: String) -> Result<(String, Vec<String>)> 
 ///
 /// Secrets in it came from an older build and may since have been revoked, so
 /// they are dropped. This device's own are kept: its secret notification
-/// targets, and the `fetch_ref` of each add-on whose source is still the same.
+/// targets, and each add-on `fetch_ref` with a login or query of its own whose
+/// source is still the same.
 pub(super) fn profile_for_device(pulled: &str, local: Option<&str>) -> Result<String> {
     // No login at all, not even the shared `git@` that `without_secrets` keeps:
     // devices may reach the same repository with different ssh logins.
@@ -128,6 +129,12 @@ pub(super) fn profile_for_device(pulled: &str, local: Option<&str>) -> Result<St
     let own_refs: BTreeMap<(String, String), String> = addon_fetch_refs(&mut local)
         .context("local profile")?
         .into_iter()
+        // One without either has nothing to keep, and may be missing the `git@`
+        // that the pulled one has.
+        .filter(|(_, fetch_ref)| {
+            let (_, login, query) = split_clone_url(fetch_ref);
+            !login.is_empty() || !query.is_empty()
+        })
         .map(|(id, fetch_ref)| ((id, source(fetch_ref)), fetch_ref.clone()))
         .collect();
     for (id, fetch_ref) in addon_fetch_refs(&mut profile).context("pulled profile")? {
