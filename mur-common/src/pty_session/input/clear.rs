@@ -104,6 +104,30 @@ const CHANGES_TYPING: &[&str] = &[
 /// later line, and `sched +1:00 sh x` runs it in an hour.
 const RUNS_LATER: &[&str] = &["add-zsh-hook", "sched", "trap"];
 
+/// Programs that hand a command to a system service, which runs it even after
+/// the terminal is closed. Only as the program: `at` is an ordinary word, and
+/// `cat /etc/crontab` only reads.
+const SCHEDULES: &[&str] = &["at", "batch", "crontab"];
+
+/// Programs and shell words that run the command after them as it is.
+const PREFIXES: &[&str] = &[
+    "builtin",
+    "caffeinate",
+    "command",
+    "env",
+    "exec",
+    "gtimeout",
+    "ionice",
+    "nice",
+    "nocorrect",
+    "noglob",
+    "nohup",
+    "setsid",
+    "stdbuf",
+    "time",
+    "timeout",
+];
+
 /// Besides `ONLY_READS`, what may stand after a `|` unasked: programs that never
 /// run what they read. It is an allow-list because so much does: shells,
 /// interpreters, `awk -f -`, `jq -f /dev/stdin`, `source /dev/stdin`, `psql`.
@@ -173,6 +197,7 @@ impl Command {
             || names(BUILDS_COMMANDS)
             || names(CHANGES_TYPING)
             || names(RUNS_LATER)
+            || self.schedules()
             || self.renames_variable()
             || self
                 .words
@@ -194,6 +219,12 @@ impl Command {
         // `sort --compress-program=sh` hands its input to `sh`.
         let sort_option = name == "sort" && self.words.iter().any(|w| w.starts_with("--"));
         (ONLY_READS.contains(&name) || FILTERS.contains(&name)) && !sort_option
+    }
+
+    fn schedules(&self) -> bool {
+        program_starts(&self.words)
+            .into_iter()
+            .any(|i| SCHEDULES.contains(&program_name(&self.words[i]).as_str()))
     }
 
     fn renames_variable(&self) -> bool {
@@ -239,6 +270,54 @@ pub(super) fn without_keywords(command: &str) -> String {
     let words: Vec<&str> = command.split_whitespace().collect();
     let start = words.iter().position(|w| !KEYWORDS.contains(w));
     words[start.unwrap_or(0)..].join(" ")
+}
+
+/// `command` once from each place its program may start, so `env X=1 make x`
+/// is also `make x`.
+pub(super) fn without_prefixes(command: &str) -> Vec<String> {
+    let words: Vec<&str> = command.split_whitespace().collect();
+    program_starts(&words)
+        .into_iter()
+        .map(|i| words[i..].join(" "))
+        .collect()
+}
+
+/// Where in `words` the program may start, behind `X=1` and [`PREFIXES`].
+/// Whether an option takes a value is not known, so both places count.
+fn program_starts<S: AsRef<str>>(words: &[S]) -> Vec<usize> {
+    let mut reached = vec![false; words.len() + 2];
+    reached[0] = true;
+    let mut starts = Vec::new();
+    for (i, word) in words.iter().enumerate() {
+        if !reached[i] {
+            continue;
+        }
+        let word = word.as_ref();
+        let option = i > 0 && word.starts_with('-');
+        // The `5` of `timeout 5 make x`.
+        let number = i > 0 && word.starts_with(|c: char| c.is_ascii_digit());
+        if option || number || assigns(word) || PREFIXES.contains(&program_name(word).as_str()) {
+            reached[i + 1] = true;
+            reached[i + 2] |= option;
+        } else {
+            starts.push(i);
+        }
+    }
+    starts
+}
+
+/// Is `word` `NAME=value` or `NAME+=value`?
+fn assigns(word: &str) -> bool {
+    word.split_once('=').is_some_and(|(name, _)| {
+        let name = name.strip_suffix('+').unwrap_or(name);
+        name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    })
+}
+
+/// The last part of a program's path, in lower case.
+fn program_name(word: &str) -> String {
+    word.rsplit('/').next().unwrap_or(word).to_ascii_lowercase()
 }
 
 /// The text of each command of `line`, `None` when it cannot be split.
