@@ -438,7 +438,8 @@
   special keys, history repeats, anything but whole, simple commands MUR can read
   in full (loops, redirections, `$(…)`, and variables or wildcards for any program
   that does more than read, such as `rsync *.log`, all ask), words that change what
-  later typing means (`alias`, `bindkey`, `stty`, `set`), setting a variable that
+  later typing means (`alias`, `bindkey`, `stty`, `set`), words that leave a
+  command for the shell to run later (`trap`, `sched`), setting a variable that
   decides what later commands run (`PATH`, `LD_PRELOAD`, `PROMPT_COMMAND`), giving
   a variable another name (`declare -n`), piping text into anything but a few
   programs that never run it, such as `grep`, `sort` and `head`, text that
