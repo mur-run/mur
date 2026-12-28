@@ -1,12 +1,19 @@
 import { describe, it, expect } from "vitest";
-import { channelLabel, idChip, rowTooltip } from "./ChatChannelRail";
+import { agentChannels, channelLabel, idChip, rowTooltip } from "./ChatChannelRail";
 import type { ChannelSummary } from "../../work/types";
 
 const UUID = "019ed0af-5e38-7912-b554-dc335a8fc2db";
 const base: ChannelSummary = {
   id: UUID, title: "", state: "working", goal: "", created_at: "", updated_at: "",
-  participants: [], agents: ["mur"], turns: 1, preview: "", ordinal: 2, handle: "",
+  participants: [], agents: ["mur"], turns: 1, preview: "", ordinal: 2, handle: "", agent_log: false,
 };
+
+describe("agentChannels", () => {
+  it("never offers an agent's own log, which would take the next message", () => {
+    const log = { ...base, id: "019ed0af-5e38-7912-b554-000000000000", agent_log: true };
+    expect(agentChannels([log, base], "mur")).toEqual([base]);
+  });
+});
 
 describe("channelLabel", () => {
   it("shows the channel title, never the uuid", () => {

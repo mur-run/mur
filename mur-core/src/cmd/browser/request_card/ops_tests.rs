@@ -21,6 +21,7 @@ fn saved(home: &Path, site: &str, url: &str) {
             last_auth: chrono::DateTime::from_timestamp(0, 0).unwrap(),
             earliest_cookie_expires: None,
             allow_domains: Vec::new(),
+            state_hosts: Vec::new(),
             last_refresh: None,
             writeback_abandoned: None,
         },

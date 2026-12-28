@@ -10,7 +10,8 @@
 //! Each agent gets its own VLC, limited to what that agent may reach; see
 //! [`confine`]. The helper reads the agent's grants from stdin
 //! once, so a later profile edit needs a restart, like every other grant.
-//! Only MUR's own MCP server is handed the client end.
+//! Only MUR's own MCP server is handed the client end; the runtime keeps one
+//! for co-watching ([`client`]).
 
 pub mod authorize;
 #[cfg(target_os = "macos")]
@@ -20,7 +21,7 @@ mod serve;
 mod web;
 
 #[cfg(unix)]
-pub use install::{arm_child, install_before_seal, watch};
+pub use install::{arm_child, client, install_before_seal, watch};
 #[cfg(unix)]
 pub use serve::exit_if_broker;
 
@@ -39,7 +40,7 @@ mod install {
     use std::process::{Child, Command, Stdio};
     use std::sync::{Mutex, OnceLock, PoisonError};
 
-    use mur_vlc::{BROKER_DENIED, BROKER_DOWN, BROKER_FD_ENV};
+    use mur_vlc::{BROKER_DENIED, BROKER_DOWN, BROKER_FD_ENV, Client, VlcError};
 
     use super::authorize::Grants;
     use super::{READY, SUBCOMMAND};
@@ -122,6 +123,16 @@ mod install {
         }
     }
 
+    /// The runtime's own way to VLC, for co-watching. It goes through the same
+    /// checks as the MCP server, and the password stays with the broker.
+    pub fn client() -> Result<Client, VlcError> {
+        match BROKER.get() {
+            None => Err(VlcError::NotGranted),
+            Some(None) => Err(VlcError::BrokerDown),
+            Some(Some(broker)) => Ok(Client::from_fd(broker.client.try_clone()?)),
+        }
+    }
+
     /// Tell one MCP child how to reach VLC. Every child loses an inherited
     /// locator; only MUR's own server gets the socket, or the reason it has
     /// none, so it can tell "not granted" from "not running".
@@ -163,6 +174,11 @@ mod install {
             cmd.get_envs()
                 .find(|(k, _)| *k == BROKER_FD_ENV)
                 .map(|(_, v)| v.map(Into::into))
+        }
+
+        #[test]
+        fn without_the_grant_the_runtime_has_no_client_either() {
+            assert!(matches!(client(), Err(VlcError::NotGranted)));
         }
 
         #[test]

@@ -342,6 +342,7 @@ mod tests {
             tokio::time::sleep(self.delay).await;
             Ok(ChatResponse {
                 text: "should never be returned".into(),
+                truncated: false,
                 usage: Usage {
                     input_tokens: 0,
                     output_tokens: 0,
@@ -390,6 +391,7 @@ mod tests {
         async fn generate(&self, req: ChatRequest<'_>) -> anyhow::Result<ChatResponse> {
             Ok(ChatResponse {
                 text: self.payload.clone(),
+                truncated: false,
                 usage: Usage {
                     input_tokens: 0,
                     output_tokens: 0,

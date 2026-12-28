@@ -34,6 +34,10 @@ pub const BUILTIN_TOOL_NAMES: &[&str] = &[
     "git_push_request",
     "git_push_status",
     "git_push_cancel",
+    "watch_start",
+    "watch_stop",
+    "watch_mute",
+    "watch_status",
 ];
 
 /// What a rule's pattern can be checked against.

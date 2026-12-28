@@ -34,6 +34,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use subtle::ConstantTimeEq;
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 /// The env var the shim reads its ticket from. Shared with `mcp_config_json`
 /// through `mur_common::cli_backend`, so the writer and reader cannot drift.
@@ -80,12 +81,40 @@ impl HelloRefusal {
     }
 }
 
+/// The `tools/call`s a CLI-spawn turn's shim has in flight. They arrive on the
+/// agent's socket, outside the turn's own future, so dropping that future does
+/// not stop them; this does.
+#[derive(Debug, Clone, Default)]
+pub struct TurnCalls {
+    over: CancellationToken,
+    running: TaskTracker,
+}
+
+impl TurnCalls {
+    /// Run `call` until the turn ends; `None` if it ended first. A call that
+    /// arrives after the end is never polled.
+    pub async fn run<F: Future>(&self, call: F) -> Option<F::Output> {
+        self.running
+            .track_future(self.over.run_until_cancelled(call))
+            .await
+    }
+
+    /// End the turn's calls and wait until each one's future is dropped. Work
+    /// a tool already handed to a blocking thread (the `rm` move to the trash)
+    /// still runs to its end.
+    pub async fn stop(&self) {
+        self.over.cancel();
+        self.running.close();
+        self.running.wait().await;
+    }
+}
+
 /// Per-connection identity, created by the transport and carried in
 /// `RequestContext`. Dies with the connection, so trust cannot outlive it.
 #[derive(Debug, Default)]
 pub struct Connection {
     peer_pid: Option<u32>,
-    shim_task: OnceLock<String>,
+    shim_task: OnceLock<(String, TurnCalls)>,
 }
 
 impl Connection {
@@ -102,6 +131,7 @@ struct Entry {
     /// `None` once redeemed.
     ticket: Option<String>,
     cli_pid: Option<u32>,
+    calls: TurnCalls,
 }
 
 #[derive(Default)]
@@ -126,6 +156,7 @@ pub struct Issued {
     trust: ShimTrust,
     task_id: String,
     generation: u64,
+    calls: TurnCalls,
     pub ticket: String,
 }
 
@@ -144,6 +175,7 @@ impl Issued {
 
 impl Drop for Issued {
     fn drop(&mut self) {
+        self.calls.over.cancel();
         let mut s = self.trust.lock();
         // Only our own generation: a newer turn on the same task id keeps its
         // ticket.
@@ -166,6 +198,11 @@ impl ShimTrust {
     }
 
     pub fn issue(&self, task_id: &str) -> Issued {
+        self.issue_for(task_id, TurnCalls::default())
+    }
+
+    /// [`Self::issue`], with the calls handle the caller will `stop`.
+    pub fn issue_for(&self, task_id: &str, calls: TurnCalls) -> Issued {
         let ticket = generate();
         let mut s = self.lock();
         s.next_generation += 1;
@@ -176,14 +213,27 @@ impl ShimTrust {
                 generation,
                 ticket: Some(ticket.clone()),
                 cli_pid: None,
+                calls: calls.clone(),
             },
         );
         Issued {
             trust: self.clone(),
             task_id: task_id.to_string(),
             generation,
+            calls,
             ticket,
         }
+    }
+
+    /// The calls of the turn a `tools/call` belongs to. A redeemed connection
+    /// stays with the turn it redeemed for, even once a later turn reuses the
+    /// id. `None` when no live CLI-spawn turn is behind the call, which includes
+    /// a connection that never redeemed and calls after its turn ended.
+    pub fn calls_of(&self, conn: Option<&Connection>, task_id: &str) -> Option<TurnCalls> {
+        if let Some((_, calls)) = conn.and_then(|c| c.shim_task.get()) {
+            return Some(calls.clone());
+        }
+        self.lock().live.get(task_id).map(|e| e.calls.clone())
     }
 
     /// Redeem with the platform's real process tree.
@@ -218,7 +268,7 @@ impl ShimTrust {
             return Err(HelloRefusal::NotDescendant);
         }
         conn.shim_task
-            .set(task_id.to_string())
+            .set((task_id.to_string(), e.calls.clone()))
             .map_err(|_| HelloRefusal::Unknown)?;
         Ok(())
     }
@@ -236,7 +286,7 @@ impl ShimTrust {
     /// True when `conn` is the redeemed shim of the live turn that raised
     /// `hitl_id`.
     pub fn authorizes(&self, conn: Option<&Connection>, hitl_id: &str) -> bool {
-        let Some(task) = conn.and_then(|c| c.shim_task.get()) else {
+        let Some((task, _)) = conn.and_then(|c| c.shim_task.get()) else {
             return false;
         };
         let s = self.lock();

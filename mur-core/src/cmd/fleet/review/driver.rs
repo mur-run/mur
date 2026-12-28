@@ -200,33 +200,39 @@ pub struct A2aTransport<'a> {
 }
 
 /// Answer one `tool/approval_needed` notification: ask `decide` once per
-/// gated call and hand each `(hitl_id, allow)` to `respond`.
+/// gated call and hand each `(call, allow)` to `respond`.
 ///
 /// A runtime that gates several calls in one step sends them as `calls`,
 /// each with its own `hitl_id`; the top-level single-call fields mirror only
 /// `calls[0]` for older clients. Answering just the top-level id leaves the
 /// rest to the runtime's approval timeout, which denies them and fails the
-/// member's task. Same split as murmur's `HitlRequest::from_params`.
+/// member's task.
 pub(super) fn answer_hitl(
     member: &str,
     hitl: &serde_json::Value,
     decide: HitlDecider<'_>,
-    mut respond: impl FnMut(&str, bool),
+    mut respond: impl FnMut(&serde_json::Value, bool),
 ) {
-    let calls: Vec<&serde_json::Value> =
-        match hitl.get("calls").and_then(serde_json::Value::as_array) {
-            Some(calls) if !calls.is_empty() => calls.iter().collect(),
-            _ => vec![hitl],
-        };
     // One deadline per notification: the runtime awaits a whole batch against
     // a single timeout, so later calls in it have less time than the first.
     let deadline = super::approval_window::deadline_from(hitl, std::time::Instant::now());
-    for call in calls {
-        let id = call
-            .get("hitl_id")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_default();
-        respond(id, decide(member, call, deadline));
+    for call in crate::cmd::agent::cli::stream::gated_calls(hitl) {
+        respond(call, decide(member, call, deadline));
+    }
+}
+
+/// Deliver one answer to `member`, for the `call` that was shown. A failure
+/// is logged only: the runtime then denies the call at its own timeout.
+pub(crate) fn deliver_answer(mur_home: &Path, member: &str, call: &serde_json::Value, allow: bool) {
+    let id = call["hitl_id"].as_str().unwrap_or_default();
+    let shown = mur_common::hitl::shown::of_call(call);
+    if let Err(e) = crate::a2a_dial::dial_answer(
+        mur_home,
+        member,
+        mur_common::hitl::TOOL_HITL_RESPOND_METHOD,
+        crate::cmd::agent::cli::stream::hitl_respond_params(id, allow, HITL_SURFACE, &shown),
+    ) {
+        tracing::warn!(member, error = %e, "could not deliver the HITL answer");
     }
 }
 
@@ -266,21 +272,8 @@ impl A2aTransport<'_> {
                 }
             },
             |hitl| {
-                answer_hitl(member, &hitl, self.decide, |id, allow| {
-                    if let Err(e) = crate::a2a_dial::dial_method(
-                        self.mur_home,
-                        member,
-                        "tool/hitl_respond",
-                        crate::cmd::agent::cli::stream::hitl_respond_params(
-                            self.mur_home,
-                            id,
-                            allow,
-                            HITL_SURFACE,
-                        ),
-                        crate::a2a_dial::DialMode::RequireRunning,
-                    ) {
-                        tracing::warn!(member, error = %e, "could not deliver the HITL answer");
-                    }
+                answer_hitl(member, &hitl, self.decide, |call, allow| {
+                    deliver_answer(self.mur_home, member, call, allow);
                 });
             },
             |_step| {},

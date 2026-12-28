@@ -66,6 +66,7 @@ fn saved_profile(home: &Path, token: &str, store: &MemoryStore) {
         last_auth: chrono::Utc::now() - chrono::Duration::days(1),
         earliest_cookie_expires: None,
         allow_domains: vec![HOST.into()],
+        state_hosts: Vec::new(),
         last_refresh: None,
         writeback_abandoned: None,
     };
@@ -180,17 +181,24 @@ async fn finish(
     // the proxy asks for the export.
     let (agent_in, agent_hangs_up) = tokio::io::duplex(PIPE_BYTES);
     drop(agent_hangs_up);
-    around_session(home, &profiles, injected, store, |export| async move {
-        run_io_exporting(
-            agent_in,
-            tokio::io::sink(),
-            proxy_in,
-            proxy_out,
-            ForwardHook,
-            export.as_deref(),
-        )
-        .await
-    })
+    around_session(
+        home,
+        &profiles,
+        injected,
+        store,
+        ForwardHook,
+        |hook, export| async move {
+            run_io_exporting(
+                agent_in,
+                tokio::io::sink(),
+                proxy_in,
+                proxy_out,
+                hook,
+                export.as_deref(),
+            )
+            .await
+        },
+    )
     .await
     .unwrap();
     fake.await.unwrap();

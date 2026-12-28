@@ -34,6 +34,11 @@ pub struct ProfileMeta {
     /// means unrestricted, which is also what pre-allowlist meta files load as.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allow_domains: Vec<String>,
+    /// Hosts the saved state holds cookies or web storage for — names only,
+    /// recorded at every save so the binder can refuse what the launch merge
+    /// would (#3186). Empty for a profile saved before this was recorded.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub state_hosts: Vec<String>,
     /// When a finished session last wrote its rotated state back
     /// ([`crate::refresh`]). `last_auth` stays the human login time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -116,12 +121,33 @@ pub fn save_profile_by(
             now,
         )?,
         allow_domains: allow_domains.to_vec(),
+        state_hosts: crate::merge::state_hosts(storage_state)?,
         last_refresh: None,
         writeback_abandoned: None,
     };
     write_meta(meta_path, &meta)?;
     handoff.saved()?;
     Ok(meta)
+}
+
+/// Record `hosts` as `site`'s `state_hosts` when its metadata has none: a
+/// profile saved before they were recorded (#3186) is otherwise invisible to
+/// the binder and to `mur browser status` until its next save.
+pub fn backfill_state_hosts(
+    mur_home: &Path,
+    site: &str,
+    hosts: &[String],
+    deadline: std::time::Instant,
+) -> Result<()> {
+    let _held = crate::abandon::lock(mur_home, site, deadline)?
+        .ok_or_else(|| anyhow::anyhow!("browser profile {site:?} is busy"))?;
+    let path = crate::paths::profile_meta(mur_home, site);
+    let mut meta: ProfileMeta = serde_yaml::from_str(&std::fs::read_to_string(&path)?)?;
+    if !meta.state_hosts.is_empty() {
+        return Ok(());
+    }
+    meta.state_hosts = hosts.to_vec();
+    write_meta(&path, &meta)
 }
 
 /// Atomically write non-secret profile metadata with owner-only permissions.
@@ -384,11 +410,36 @@ mod tests {
             last_auth: DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
             earliest_cookie_expires: None,
             allow_domains: Vec::new(),
+            state_hosts: Vec::new(),
             last_refresh: None,
             writeback_abandoned: None,
         };
         let yaml = serde_yaml::to_string(&meta).unwrap();
         assert!(!yaml.contains("allow_domains"), "{yaml}");
+    }
+
+    #[test]
+    fn a_login_records_the_saved_state_hosts() {
+        let home = tempfile::tempdir().unwrap();
+        let meta_path = home.path().join("meta.yaml");
+        save_profile(
+            &mut ready_handoff(),
+            &home.path().join("state.json.age"),
+            &meta_path,
+            br#"{"cookies":[{"name":"sid","value":"s3cret","domain":".example.test","path":"/"}],"origins":[{"origin":"https://auth.example.test:8443","localStorage":[]}]}"#,
+            "https://auth.example.test/login",
+            &[],
+            DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
+            &MemoryStore::default(),
+            false,
+        )
+        .unwrap();
+        let yaml = std::fs::read_to_string(meta_path).unwrap();
+        assert!(
+            yaml.contains("state_hosts:\n- auth.example.test\n- example.test\n"),
+            "{yaml}"
+        );
+        assert!(!yaml.contains("s3cret") && !yaml.contains("sid"), "{yaml}");
     }
 
     fn ready_handoff() -> Handoff {

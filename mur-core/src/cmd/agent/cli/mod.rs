@@ -9,11 +9,11 @@
 mod access;
 mod app;
 mod autostart;
-mod bg_approve;
+pub(crate) mod bg_approve;
 mod bg_turn;
 mod choice_clear;
 use mur_common::hitl::bash_class;
-mod browser_allow_cmd;
+pub(crate) mod browser_allow_cmd;
 mod browser_cmd;
 pub(crate) mod browser_live_cmd;
 use crate::cmd::browser::live_effect as browser_live_effect;
@@ -46,6 +46,7 @@ mod hitl_elsewhere;
 mod input;
 mod jobs_cmd;
 mod key_dispatch;
+mod live;
 mod login;
 mod manage;
 mod markdown;
@@ -272,10 +273,9 @@ pub(crate) fn pricing_book_from(
 
 /// How many recent conversations `/sessions` and the `/channels` listing show.
 const RECENT_LIMIT: usize = 10;
-/// How deep a `/channels <n|prefix>` lookup searches. Wider than the listing on
-/// purpose: an ordinal is promised to stay typeable for the life of the
-/// channel, so it must keep resolving after newer conversations have pushed it
-/// off the ten-row listing. Bounded rather than unlimited because each row
+/// How many channels matching a `/channels <n|prefix>` target are read. The
+/// whole index is searched, because an ordinal is promised to stay typeable
+/// for the life of the channel; only the matches are bounded, because each one
 /// costs a manifest read plus an event load.
 const CHANNEL_LOOKUP_LIMIT: usize = 200;
 /// Mouse wheel scrolls one line per event (trackpads fire 10-20 events/sec, so
@@ -542,6 +542,15 @@ fn open_overlay(app: &mut App, text: String, title: Option<String>) {
     // actual EnterAlternateScreen before the next draw.
     app.render_mode = RenderMode::Fullscreen;
     app.needs_full_redraw = true;
+}
+
+/// Close what [`open_overlay`] opened; the conversation is in view again.
+fn close_overlay(app: &mut App) {
+    app.overlay_open = false;
+    app.overlay_text = None;
+    app.overlay_title = None;
+    leave_fullscreen(app);
+    app.read_if_in_view();
 }
 
 /// Write `cli.skin = name` to `~/.mur/config.yaml` atomically.

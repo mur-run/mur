@@ -23,6 +23,12 @@ pub(crate) trait ReviewerModel: Send + Sync {
     fn ask<'a>(&'a self, system: &'a str, user: &'a str) -> BoxFuture<'a, anyhow::Result<String>>;
 }
 
+/// The reply stopped at the output token limit. An error of its own, so
+/// [`review`] can tell it from a failed call and from bad JSON.
+#[derive(Debug, thiserror::Error)]
+#[error("the reply was cut off at the output token limit")]
+pub(crate) struct ReplyTruncated;
+
 struct BackendModel {
     backend: Arc<dyn ChatBackend>,
     model: String,
@@ -42,7 +48,11 @@ impl ReviewerModel for BackendModel {
                 cache_system: false,
                 cache_user_prefix: None,
             };
-            Ok(self.backend.generate(req).await?.text)
+            let resp = self.backend.generate(req).await?;
+            if resp.truncated {
+                return Err(ReplyTruncated.into());
+            }
+            Ok(resp.text)
         })
     }
 }
@@ -68,6 +78,7 @@ pub(crate) enum ReviewFailure {
     Timeout,
     Error,
     OffSchema,
+    Truncated,
 }
 
 impl ReviewFailure {
@@ -76,12 +87,13 @@ impl ReviewFailure {
             Self::Timeout => SkipReason::ModelTimeout,
             Self::Error => SkipReason::ModelError,
             Self::OffSchema => SkipReason::OffSchema,
+            Self::Truncated => SkipReason::ReplyTruncated,
         }
     }
 }
 
-/// Ask once. A timeout, a model error and a reply off the schema each
-/// fail with their own [`ReviewFailure`].
+/// Ask once. A timeout, a model error, a cut-off reply and a reply off the
+/// schema each fail with their own [`ReviewFailure`].
 pub(crate) async fn review(
     model: &dyn ReviewerModel,
     model_id: &str,
@@ -92,6 +104,13 @@ pub(crate) async fn review(
     let started = Instant::now();
     let raw = match tokio::time::timeout(timeout, model.ask(system, &user)).await {
         Ok(Ok(raw)) => raw,
+        Ok(Err(e)) if e.is::<ReplyTruncated>() => {
+            tracing::debug!(
+                max_tokens = REVIEWER_MAX_TOKENS,
+                "reviewer reply was cut off"
+            );
+            return Err(ReviewFailure::Truncated);
+        }
         Ok(Err(e)) => {
             tracing::debug!(error = %e, "reviewer model call failed");
             return Err(ReviewFailure::Error);
@@ -118,4 +137,53 @@ pub(crate) async fn review(
         latency_ms,
     };
     Ok((reply, verdict))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::conversations::backend::{ChatResponse, ChatStream, Usage};
+
+    /// A complete, valid verdict: only the flag can void it.
+    const ALLOW: &str = r#"{"decision":"allow","matches_user_request":true,"blast_radius":"turn_track","reason":"ok"}"#;
+
+    struct Replies {
+        truncated: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl ChatBackend for Replies {
+        async fn generate(&self, req: ChatRequest<'_>) -> anyhow::Result<ChatResponse> {
+            Ok(ChatResponse {
+                text: ALLOW.into(),
+                truncated: self.truncated,
+                usage: Usage {
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    cache_creation_input_tokens: 0,
+                    cache_read_input_tokens: 0,
+                    provider: "stub",
+                    model: req.model.into(),
+                },
+            })
+        }
+        async fn generate_stream(&self, _: ChatRequest<'_>) -> anyhow::Result<ChatStream> {
+            anyhow::bail!("unused")
+        }
+        fn provider_name(&self) -> &'static str {
+            "stub"
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cut_off_reply_is_no_verdict() {
+        for (truncated, want) in [(false, None), (true, Some(ReviewFailure::Truncated))] {
+            let m = BackendModel {
+                backend: Arc::new(Replies { truncated }),
+                model: "m".into(),
+            };
+            let got = review(&m, "m", Duration::from_secs(5), "u".into()).await;
+            assert_eq!(got.err(), want);
+        }
+    }
 }

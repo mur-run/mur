@@ -6,6 +6,7 @@
 
 use mur_common::agent::{McpServerEntry, McpServerNetwork};
 
+use super::bind_plan::ProfileHosts;
 use super::live_effect::Effect;
 
 /// Profile entry name for the live browser server.
@@ -115,6 +116,11 @@ pub(crate) trait LiveOps {
     /// home does not resolve): the caller then says nothing about the session
     /// rather than guessing either way.
     fn profile_saved(&mut self, _site: &str) -> Option<bool> {
+        None
+    }
+    /// `site`'s recorded hosts, for the overlap check over a `--profile` list
+    /// (#3186). `None` means its metadata cannot be read.
+    fn profile_hosts(&mut self, _site: &str) -> Option<ProfileHosts> {
         None
     }
     /// Append the `broad_audited_enabled` trace event after a `--research` write.

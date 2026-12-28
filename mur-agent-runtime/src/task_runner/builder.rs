@@ -66,7 +66,6 @@ impl TaskRunner {
             turn_counter: AtomicU64::new(0),
             cumulative_input_tokens: AtomicU64::new(0),
             cumulative_output_tokens: AtomicU64::new(0),
-            task_usage: Default::default(),
             live_task_ids: Default::default(),
             task_contents: Default::default(),
             last_input_tokens: AtomicU64::new(0),
@@ -269,15 +268,6 @@ impl TaskRunner {
         match &self.bash_jobs {
             Some(t) => t.kill_all_within(grace).await,
             None => 0,
-        }
-    }
-
-    pub(super) async fn kill_jobs_of(&self, task_id: &str) {
-        if let Some(t) = &self.bash_jobs {
-            let n = t.kill_owned_by(task_id).await;
-            if n > 0 {
-                tracing::info!(task_id, jobs = n, "ended the task's running bash jobs");
-            }
         }
     }
 

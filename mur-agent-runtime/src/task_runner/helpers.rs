@@ -504,6 +504,7 @@ pub(crate) fn effective_tool_policy(
     {
         Some(explicit) => explicit,
         None if crate::tools::recall::recall_needs_no_approval(tool_name) => ToolPolicy::Allow,
+        None if crate::tools::watch::needs_no_approval(tool_name) => ToolPolicy::Allow,
         None => ToolPolicy::default(),
     };
     // Deliberately reuses the session-grant ceiling rather than `tier > Write`:

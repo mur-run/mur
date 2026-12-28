@@ -38,9 +38,38 @@ enum Tok {
     Sep,
 }
 
-/// `text`, plus ` ; <value>` for each value a variable head may run.
+/// `text`, plus ` ; <value>` for each value a variable head may run, in the
+/// text as written or in another reading of it (`$c"" ls`, `\time $c ls`).
 pub(super) fn with_values(text: &str) -> String {
-    let toks = split(text);
+    append_values(text, text)
+}
+
+/// `scanned`, plus the values the variable heads of `text` may run.
+pub(super) fn append_values(scanned: &str, text: &str) -> String {
+    // Reading a backslash as an escape can join a head to the word before it,
+    // so the text is read without that as well: a reading is only ever added.
+    let mut values = head_values(split(text, false));
+    let mut add = |reading: &str| {
+        for v in head_values(split(reading, true)) {
+            if !values.contains(&v) {
+                values.push(v);
+            }
+        }
+    };
+    add(text);
+    for reading in crate::hitl::quoting::readings(text) {
+        add(&reading);
+    }
+    let mut out = scanned.to_string();
+    for v in values {
+        out.push_str(" ; ");
+        out.push_str(&v);
+    }
+    out
+}
+
+/// Each value `toks` binds to a name it uses as a command head.
+fn head_values(toks: Vec<Tok>) -> Vec<String> {
     let mut bound: Vec<(String, String)> = Vec::new();
     let mut heads: Vec<String> = Vec::new();
     let mut at_head = true;
@@ -80,18 +109,16 @@ pub(super) fn with_values(text: &str) -> String {
         }
         i += 1;
     }
-    let mut out = text.to_string();
-    for (k, v) in &bound {
-        if heads.contains(k) && !v.is_empty() {
-            out.push_str(" ; ");
-            out.push_str(v);
-        }
-    }
-    out
+    bound
+        .into_iter()
+        .filter(|(k, v)| heads.contains(k) && !v.is_empty())
+        .map(|(_, v)| v)
+        .collect()
 }
 
-/// Split into words and separators, keeping quotes inside words.
-fn split(text: &str) -> Vec<Tok> {
+/// Split into words and separators, keeping quotes inside words. With
+/// `escapes`, a backslash takes the next character into the word.
+fn split(text: &str, escapes: bool) -> Vec<Tok> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut quote: Option<char> = None;
@@ -105,9 +132,15 @@ fn split(text: &str) -> Vec<Tok> {
         match quote {
             Some(q) => {
                 cur.push(c);
-                if c == q {
+                if escapes && c == '\\' && q == '"' {
+                    cur.extend(chars.next());
+                } else if c == q {
                     quote = None;
                 }
+            }
+            None if escapes && c == '\\' => {
+                cur.push(c);
+                cur.extend(chars.next());
             }
             None if c == '\'' || c == '"' => {
                 cur.push(c);

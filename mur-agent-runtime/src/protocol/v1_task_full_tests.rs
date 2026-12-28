@@ -7,6 +7,7 @@ fn record() -> TaskRecord {
         state: TaskState::Completed,
         context_id: "ctx-1".into(),
         updated_at: Utc.with_ymd_and_hms(2026, 12, 13, 8, 30, 5).unwrap(),
+        turn: 1,
     }
 }
 

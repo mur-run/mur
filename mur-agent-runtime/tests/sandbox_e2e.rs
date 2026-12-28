@@ -198,8 +198,7 @@ fn sandbox_write_deny_subprocess_main() {
 
 /// Inverse of the deny test: a directory passed via `extra_write_paths` (here
 /// `<mur_home>/inbox`, which the supervisor always grants) must actually permit the temp-file
-/// create + rename that `save_watch` does AND the unlink that snapshot-pruning
-/// does. Under Landlock a per-file grant cannot do this (creating/renaming needs
+/// create + rename that an atomic write does AND an unlink. Under Landlock a per-file grant cannot do this (creating/renaming needs
 /// directory-level MAKE_REG/REFER on the parent); only a directory grant can — so
 /// this guards the #382 follow-up fix. Runs in a subprocess so `restrict_self()`
 /// doesn't lock the test process. On macOS `/tmp` is write-exempt so the ops pass
@@ -256,10 +255,10 @@ fn sandbox_write_allow_subprocess_main() {
         other => skip_or_fail_unenforced(&other),
     }
 
-    // Mimic save_watch (temp write + rename) and snapshot prune (unlink) inside the
+    // An atomic write (temp write + rename) and an unlink inside the
     // granted dir — exactly the operations a per-file grant breaks under Landlock.
-    let target = granted_dir.join("watch.json");
-    let tmp = granted_dir.join("watch.json.tmp");
+    let target = granted_dir.join("state.json");
+    let tmp = granted_dir.join("state.json.tmp");
     let snap = granted_dir.join("snap.png");
     let ok = std::fs::write(&tmp, b"{}").is_ok()
         && std::fs::rename(&tmp, &target).is_ok()

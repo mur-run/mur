@@ -33,6 +33,11 @@ impl GeminiBackend {
         }
     }
 
+    /// `error` without this backend's key or the secrets in its endpoint.
+    fn mask(&self, error: BackendError) -> BackendError {
+        error.masked(&self.endpoint, Some(&self.api_key))
+    }
+
     fn key_header(&self) -> Result<HeaderValue, BackendError> {
         let mut key = HeaderValue::from_str(&self.api_key)
             .map_err(|_| BackendError::MalformedApiKey { provider: "gemini" })?;
@@ -66,9 +71,14 @@ struct ApiResponse {
     usage_metadata: ApiUsage,
 }
 
+/// `finishReason` of a reply cut off at the output limit.
+const FINISH_MAX_TOKENS: &str = "MAX_TOKENS";
+
 #[derive(Debug, Deserialize)]
 struct ApiCandidate {
     content: ApiCandidateContent,
+    #[serde(default, rename = "finishReason")]
+    finish_reason: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -121,18 +131,20 @@ impl ChatBackend for GeminiBackend {
             .json(&body)
             .send()
             .await
-            .map_err(|source| BackendError::Network {
-                provider: "gemini",
-                source,
+            .map_err(|source| {
+                self.mask(BackendError::Network {
+                    provider: "gemini",
+                    source,
+                })
             })?;
 
         let status = resp.status();
         if let Some(e) = BackendError::refused_redirect("gemini", &resp) {
-            return Err(e.into());
+            return Err(self.mask(e).into());
         }
         if !status.is_success() {
             let raw_body = resp.text().await.unwrap_or_default();
-            return Err(map_error(status, &raw_body, req.model));
+            return Err(self.mask(map_error(status, &raw_body, req.model)).into());
         }
 
         let parsed: ApiResponse = resp.json().await.map_err(|e| BackendError::BadResponse {
@@ -147,9 +159,15 @@ impl ChatBackend for GeminiBackend {
             .map(|p| p.text.clone())
             .unwrap_or_default();
 
+        let truncated = parsed
+            .candidates
+            .first()
+            .is_some_and(|c| c.finish_reason.as_deref() == Some(FINISH_MAX_TOKENS));
+
         let cached = parsed.usage_metadata.cached_content_token_count;
         Ok(ChatResponse {
             text,
+            truncated,
             usage: Usage {
                 // Downstream cost math (and the Anthropic backend it shares a
                 // shape with) treats input and cache tokens as disjoint, so the
@@ -184,33 +202,29 @@ impl ChatBackend for GeminiBackend {
     }
 }
 
-fn map_error(status: reqwest::StatusCode, raw_body: &str, model: &str) -> anyhow::Error {
+fn map_error(status: reqwest::StatusCode, raw_body: &str, model: &str) -> BackendError {
     use reqwest::StatusCode;
     match status {
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
             // Gemini returns 403 for bad/missing API key (not 401 like Anthropic/OpenAI)
-            BackendError::Unauthorized { provider: "gemini" }.into()
+            BackendError::Unauthorized { provider: "gemini" }
         }
         StatusCode::TOO_MANY_REQUESTS => BackendError::RateLimited {
             provider: "gemini",
             retry_after_secs: None,
-        }
-        .into(),
+        },
         StatusCode::NOT_FOUND => BackendError::ModelNotFound {
             provider: "gemini",
             model: model.into(),
-        }
-        .into(),
+        },
         s if s.is_server_error() => BackendError::ServerError {
             provider: "gemini",
             status: s.as_u16(),
-        }
-        .into(),
+        },
         _ => BackendError::BadResponse {
             provider: "gemini",
             message: format!("HTTP {status}: {raw_body}"),
-        }
-        .into(),
+        },
     }
 }
 
@@ -276,6 +290,30 @@ mod tests {
         assert_eq!(r.usage.input_tokens, 4);
         assert_eq!(r.usage.output_tokens, 1);
         assert_eq!(r.usage.provider, "gemini");
+    }
+
+    #[tokio::test]
+    async fn a_reply_cut_off_at_the_limit_is_flagged() {
+        for (body, truncated) in [
+            (
+                r#"{"candidates":[{"content":{"parts":[{"text":"h"}]},"finishReason":"MAX_TOKENS"}]}"#,
+                true,
+            ),
+            (
+                r#"{"candidates":[{"content":{"parts":[{"text":"h"}]},"finishReason":"STOP"}]}"#,
+                false,
+            ),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/v1beta/models/gemini-pro-3:generateContent"))
+                .respond_with(ResponseTemplate::new(200).set_body_string(body))
+                .mount(&server)
+                .await;
+            let b = GeminiBackend::new(&server.uri(), "synthetic-key", Duration::from_secs(5));
+            let r = b.generate(req("gemini-pro-3", "hi")).await.unwrap();
+            assert_eq!(r.truncated, truncated, "{body}");
+        }
     }
 
     #[tokio::test]

@@ -167,6 +167,16 @@ impl StopKind {
         *self == StopKind::EndTurn
     }
 
+    /// The model declined the request, before or after showing some text.
+    pub fn is_refusal(&self) -> bool {
+        match self {
+            StopKind::Failed { error } | StopKind::LlmFailedAfterOutput { error } => {
+                mur_common::channel::is_model_refusal(error)
+            }
+            _ => false,
+        }
+    }
+
     pub fn as_str(&self) -> &'static str {
         match self {
             StopKind::EndTurn => "end_turn",

@@ -578,7 +578,8 @@ pub fn unproven_text(cmd: &str) -> Option<String> {
             seg.iter()
                 .map(|w| {
                     if w.quoted {
-                        format!("'{}'", w.text)
+                        // Escaped, so `"a'b"` stays one word for the scan.
+                        format!("'{}'", w.text.replace('\'', r"'\''"))
                     } else {
                         w.text.clone()
                     }

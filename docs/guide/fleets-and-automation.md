@@ -461,6 +461,17 @@ config.yaml.
 
 Restart any running research workers for a new key to take effect.
 
+**If macOS shows a Keychain prompt when a research worker starts, enter your
+login password and choose Always Allow.** The worker reads its search keys at
+startup, before its sandbox closes. If the prompt goes unanswered, the worker
+starts without that key and later automatic restarts do not ask again. Choose
+Always Allow, then run `mur agent restart <worker>` to use the key.
+
+`mur deep-research secret --list` saying `could not read the keychain, so the
+key may still be there` means the read was refused, for example because the
+Keychain is locked. It does not mean the key is missing, so unlock the Keychain
+and check again before entering the key a second time.
+
 Inside a murmur chat the same three verbs are a slash command, and they render on
 your screen without costing the agent a turn — the transcript it sees stays clean:
 

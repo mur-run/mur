@@ -29,3 +29,33 @@ fn a_channel_pushed_off_the_listing_is_still_reachable_by_its_number() {
         1
     );
 }
+
+/// #3167: the lookup is not a window. With room for a single row, the oldest
+/// channel is still found, because only channels the number names are counted.
+#[test]
+fn a_number_resolves_however_many_newer_channels_there_are() {
+    let tmp = TempDir::new().unwrap();
+    crate::channel_writer::plant_identity_for(tmp.path(), "qa");
+    crate::channel_writer::plant_human_identity(tmp.path());
+    for i in 0..3 {
+        let mut s = Session::create(tmp.path(), "qa").unwrap();
+        s.append("user", &format!("conversation {i}"), None, &[])
+            .unwrap();
+    }
+    let target = ChannelRef::Ordinal(1);
+    let newest = persist::list_recent(tmp.path(), "qa", 1).unwrap();
+    assert!(
+        resolve(&newest, &target).is_err(),
+        "sanity: #1 is not the newest"
+    );
+
+    let found = persist::find(
+        tmp.path(),
+        "qa",
+        1,
+        persist::switchable(tmp.path()),
+        |id, n| super::channel_listing::may_name(&target, id, n),
+    )
+    .unwrap();
+    assert_eq!(resolve(&found, &target).unwrap().ordinal, 1);
+}

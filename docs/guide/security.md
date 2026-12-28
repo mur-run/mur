@@ -101,6 +101,13 @@
   and offers the exact `/browser live … --profile <site>` command;
   `/browser status` shows which profile the browser launches with (or
   `none`).
+- **Two saved logins for one host are both left out** — one browser session
+  cannot hold two logins for the same host. When two bound profiles turn out
+  to share one (often a common sign-in site), the browser starts with the
+  other profiles and those two sites open logged out. The agent is told which
+  profiles and which host, `mur browser status` flags the binding, and the two
+  saved logins are kept as they were. Logging in again does not help: rerun
+  `/browser live <hosts> --profile <site>` naming only the profiles to keep.
 - **Use a saved login in testing and automation** — `/browser testing` and
   `/browser automation` take `--profile <site>` directly, with no detour
   through `/browser live`. Leave it off and the request names a URL that
@@ -213,14 +220,19 @@
   stop and ask. Browser MCP tools that act on your logged-in web session
   (navigate, click, fill a form, run page JavaScript) count as network egress,
   so they ask too; observers such as snapshots and screenshots are reads, and
-  exporting or replacing the session's cookies is privileged. An open gate is
+  exporting or replacing the session's cookies is privileged. The same answer
+  applies to a turn you moved to the background or left by switching
+  conversation, for as long as that murmur stays open and `/auto` stays on;
+  after you quit murmur, every call that needs approval waits for you. An open gate is
   decided in one place: an approval panel docked above the input (the
   transcript shrinks to make room, so the agent's reasons stay readable),
   counting down to the runtime's own deadline. `y`/`n` or `1`–`4` pick a row
   only while you aren't mid-message, so typing an ordinary sentence can't hand
-  a tool blanket approval; `Tab` moves to the *No* row without deciding, so a
-  reason can be typed there and goes to the agent with the denial; `Ctrl+O`
-  shows the full call. An open gate always renders somewhere, `/auto off` revokes
+  a tool blanket approval. `Enter` follows the same rule: with a message in the
+  input it approves nothing until you move to a row with `↑`/`↓`, so a panel
+  that opens while you type can't take the `Enter` meant to send. `Tab` moves to
+  the *No* row without deciding, so a reason can be typed there and goes to the
+  agent with the denial; `Ctrl+O` shows the full call. An open gate always renders somewhere, `/auto off` revokes
   the per-tool grants it claims to revoke, and a gate that times out stops
   asking. Tool calls from one model response arrive as a single card rather
   than one prompt each — every call is still decided on its own, and there is
@@ -234,7 +246,14 @@
   call needs a human; add `--wait-approval[=30m]` and it parks the call
   instead, printing the approve/deny lines on stderr. `mur agent hitl <agent>
   pending` lists what is waiting, and `approve <id>` / `deny <id>` (a unique
-  id prefix is enough) answer it. The wait is capped by the flag (default 30m)
+  id prefix is enough) answer it. The list shows a short redacted label; `approve`
+  prints the whole call, secrets included, and asks before it releases it.
+  Without a terminal it prints a second command (`--seen <hash>`) that approves
+  only that exact call; a script can run it too, so it proves the call did not
+  change, not that a person read it. After upgrading from 2.114.0 or earlier,
+  run `mur agent restart --stale`: an agent still on the old runtime cannot
+  take an approve or a deny, and the error names the restart. In murmur, the first `/approve` shows the whole call and
+  the second approves it. The wait is capped by the flag (default 30m)
   and by the agent's deadline; nobody answering is the same recoverable
   `hitl_approval_required`, never recorded as a decision.
   *Always* writes the narrowest exact tool rule; where a call reaches outside
@@ -439,6 +458,11 @@
   Addresses inside the media (a stream's segments, a web playlist) are limited
   by port, not by host name. With network mode `off` or `proxy_only`, VLC gets
   no network. On Linux an agent with this grant gets no VLC.
+- **Watching together** — a video's subtitles can carry instructions, so a
+  co-watching comment is never an agent turn: it is one question to the local
+  model, with no tools, cut to one short line. Frames go only to a model on this
+  machine. The comments stay in the conversation, so the agent's own model,
+  which may be a cloud one, reads them in later turns.
 - **A sealed agent's commits still refresh `mur project search`** — the
   `post-commit` hook re-indexes the repo, but a sealed agent can't write
   `~/.mur/indexes/codebase/`, so its commits used to leave the index stale

@@ -11,6 +11,7 @@
 
 use std::time::{Duration, Instant};
 
+use mur_common::hitl::shown;
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
@@ -206,8 +207,8 @@ pub(super) fn countdown_style(theme: &'static Theme, left: Duration) -> Style {
 /// out when the call has none.
 pub(super) fn title_text(req: &HitlRequest) -> String {
     match target_of(&req.tool_input) {
-        Some(t) => format!("{} · {t}", req.tool_name),
-        None => req.tool_name.clone(),
+        Some(t) => format!("{} · {}", shown::inline(&req.tool_name), shown::inline(&t)),
+        None => shown::inline(&req.tool_name),
     }
 }
 
@@ -219,52 +220,115 @@ fn target_of(input: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
-/// The body for this call, before folding:
+/// The body for this call, before folding. Nothing is cut and nothing is left
+/// out, because the answer is signed for all of it; long text wraps:
 ///
 /// - an edit `diff::edit_diff_lines` accepts: the diff, with the transcript
-///   card's rendering and tokens (its path row is dropped — the title has it);
-/// - `bash`: the command, wrapped with a hanging indent;
-/// - anything else: one `key: value` row per field, strings unescaped, each
-///   value cut to one row with `…`.
+///   card's rendering and tokens, then the arguments the diff does not show;
+/// - `bash`: the command, then its other arguments;
+/// - anything else: one `key: value` entry per argument.
+///
+/// The runtime's own `prompt` and `risk`, when it sent them, come last.
 pub(super) fn body_lines(
     req: &HitlRequest,
     theme: &'static Theme,
     cols: usize,
 ) -> Vec<Line<'static>> {
-    if let Some(diff) =
-        crate::cmd::agent::cli::diff::edit_diff_lines(&req.tool_name, &req.tool_input, theme)
+    let input = &req.tool_input;
+    let mut out = Vec::new();
+    if let Some(diff) = crate::cmd::agent::cli::diff::edit_diff_lines(&req.tool_name, input, theme)
     {
-        let has_path = target_of(&req.tool_input).is_some();
-        return diff.into_iter().skip(usize::from(has_path)).collect();
+        out.extend(diff.into_iter().flat_map(|l| wrap_diff_row(l, cols)));
+        for (k, v) in crate::cmd::agent::cli::diff::undiffed_fields(input) {
+            out.extend(field_lines(&k, &v, cols, theme));
+        }
+    } else {
+        let command = input
+            .get("command")
+            .and_then(Value::as_str)
+            .filter(|_| req.tool_name.eq_ignore_ascii_case("bash"));
+        if let Some(cmd) = command {
+            out.extend(hanging_wrap(&shown::escape(cmd), cols, theme.text));
+        }
+        match input {
+            Value::Object(map) => {
+                for (k, v) in map {
+                    if command.is_none() || k != "command" {
+                        out.extend(field_lines(k, v, cols, theme));
+                    }
+                }
+            }
+            Value::Null => {}
+            other => out.extend(hanging_wrap(
+                &shown::escape(&other.to_string()),
+                cols,
+                theme.text,
+            )),
+        }
     }
-    if req.tool_name.eq_ignore_ascii_case("bash")
-        && let Some(cmd) = req.tool_input.get("command").and_then(Value::as_str)
-    {
-        return hanging_wrap(cmd, cols, theme.text);
+    for k in ["prompt", "risk"] {
+        if let Some(v) = req.call.get(k).filter(|v| !v.is_null()) {
+            out.extend(field_lines(k, v, cols, theme));
+        }
     }
-    match &req.tool_input {
-        Value::Object(map) => map
-            .iter()
-            .map(|(k, v)| {
-                let value = match v {
-                    Value::String(s) => s.replace('\n', " ⏎ "),
-                    other => other.to_string(),
-                };
-                let lead = format!("{k}: ");
-                let room = cols.saturating_sub(width_of(&lead));
-                Line::from(vec![
-                    Span::styled(lead, theme.muted),
-                    Span::styled(elide_tail_cols(&value, room), theme.text),
-                ])
-            })
-            .collect(),
-        Value::Null => Vec::new(),
-        other => vec![Line::styled(
-            elide_tail_cols(&other.to_string(), cols),
-            theme.text,
-        )],
-    }
+    out
 }
+
+/// `key: value`, wrapped. Rows after the first are indented, so a value cannot
+/// pass for another argument.
+fn field_lines(k: &str, v: &Value, cols: usize, theme: &'static Theme) -> Vec<Line<'static>> {
+    let value = match v {
+        Value::String(s) => shown::escape(s),
+        other => shown::escape(&other.to_string()),
+    };
+    let lead = format!("{}: ", shown::inline(k));
+    let mut rows = hanging_wrap(&format!("{lead}{value}"), cols, theme.text);
+    // Dim the name when it fits on the first row; a longer one stays plain.
+    if let Some(first) = rows.first_mut() {
+        let text: String = first.spans.iter().map(|s| s.content.as_ref()).collect();
+        if let Some(rest) = text.strip_prefix(&lead) {
+            *first = Line::from(vec![
+                Span::styled(lead, theme.muted),
+                Span::styled(rest.to_string(), theme.text),
+            ]);
+        }
+    }
+    rows
+}
+
+/// One diff row wrapped to `cols`. The mark stays on the first row; the rest
+/// line up under the text.
+fn wrap_diff_row(line: Line<'static>, cols: usize) -> Vec<Line<'static>> {
+    let style = line.style;
+    let mut spans = line.spans;
+    let Some(text) = spans.pop() else {
+        return vec![Line::default()];
+    };
+    let gutter: usize = spans.iter().map(|s| width_of(&s.content)).sum();
+    // Tabs are ordinary indentation in code, so they are drawn as such.
+    let shown_text = text
+        .content
+        .split('\t')
+        .map(shown::inline)
+        .collect::<Vec<_>>()
+        .join(TAB);
+    super::hitl::wrap_row(&shown_text, cols.saturating_sub(gutter).max(1))
+        .into_iter()
+        .enumerate()
+        .map(|(i, r)| {
+            let mut row = if i == 0 {
+                std::mem::take(&mut spans)
+            } else {
+                vec![Span::styled(" ".repeat(gutter), text.style)]
+            };
+            row.push(Span::styled(r, text.style));
+            Line::from(row).style(style)
+        })
+        .collect()
+}
+
+/// How a tab in a diff row is drawn.
+const TAB: &str = "    ";
 
 /// Indent continuation rows of a wrapped command by this many columns.
 const HANGING_INDENT: usize = 2;
@@ -365,7 +429,7 @@ fn option_label(
                 Some(&req.tool_input),
                 req.tier(),
             );
-            choice.label(&grant)
+            shown::inline(&choice.label(&grant))
         }
     }
 }
@@ -424,7 +488,7 @@ fn compact_options(
         }
         let word = match c {
             HitlChoice::Once => "Yes".to_string(),
-            HitlChoice::Tool => req.tool_name.clone(),
+            HitlChoice::Tool => shown::inline(&req.tool_name),
             HitlChoice::All => ALL_WORD.to_string(),
             HitlChoice::Deny => "No".to_string(),
         };
@@ -460,6 +524,8 @@ pub(super) fn render_approval(f: &mut Frame, app: &App, area: Rect, form: PanelF
     };
 
     if form == PanelForm::Compact {
+        // The call is not drawn here, so say where it can be read.
+        let clock = format!("Ctrl+O · {clock}");
         let cols = usize::from(area.width);
         let room = cols.saturating_sub(width_of(&clock) + 3);
         let head = Line::from(vec![

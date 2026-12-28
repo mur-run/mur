@@ -27,6 +27,7 @@ const SETTLE: Duration = Duration::from_millis(500);
 enum Stub {
     Reply(&'static str),
     Fail,
+    Truncated,
     Sleep(Duration),
 }
 
@@ -35,6 +36,7 @@ impl ReviewerModel for Stub {
         Box::pin(async move {
             match self {
                 Stub::Reply(r) => Ok((*r).to_string()),
+                Stub::Truncated => Err(super::client::ReplyTruncated.into()),
                 Stub::Fail => Err(anyhow::anyhow!("backend down")),
                 Stub::Sleep(d) => {
                     tokio::time::sleep(*d).await;
@@ -72,6 +74,7 @@ fn req(hitl_id: &str, tool: &str, input: Value, eligible: bool) -> HitlRequest {
         reviewer_eligible: eligible,
         reviewer_ineligible: None,
         track_root: eligible.then(|| TRACK_ROOT.into()),
+        call: serde_json::Value::Null,
     }
 }
 
@@ -167,29 +170,6 @@ async fn shadow_records_one_verdict_and_leaves_the_gate_to_the_human() {
         "the deny went out through tool/hitl_respond: {note:?}"
     );
     assert_eq!(recorded(&rec).len(), 1, "no second verdict");
-}
-
-#[test]
-fn the_deny_carries_the_cli_surface_and_the_token() {
-    // A deny carries the token too, or the runtime records it under surface
-    // `unknown` and never replays it (#2637).
-    let home = tempfile::tempdir().unwrap();
-    let token = mur_common::hitl::approval_token::load_or_create(home.path()).unwrap();
-    let p = crate::cmd::agent::cli::stream::hitl_respond_params(home.path(), "h1", false, "cli");
-    assert_eq!(p["allow"], false);
-    assert_eq!(p["surface"], "cli");
-    assert_eq!(p[mur_common::hitl::approval_token::PARAM], token);
-}
-
-#[tokio::test]
-async fn a_verdict_carries_the_approval_token() {
-    let (mut app, rec) = shadow_app();
-    let token = mur_common::hitl::approval_token::load_or_create(&app.home).unwrap();
-    let (tx, _rx) = mpsc::channel(16);
-    gate(&mut app, rm_build("h1"), &tx);
-    tokio::time::sleep(SETTLE).await;
-    let sent = recorded(&rec);
-    assert_eq!(sent[0][mur_common::hitl::approval_token::PARAM], token);
 }
 
 #[tokio::test]
@@ -298,7 +278,6 @@ async fn a_generated_turn_sends_one_untrusted_origin_skip() {
     let (mut app, rec) = shadow_app();
     app.reviewer
         .note_turn(TASK, "rm abc.txt", TurnOrigin::Generated);
-    let token = mur_common::hitl::approval_token::load_or_create(&app.home).unwrap();
     let (tx, mut rx) = mpsc::channel(16);
     gate(&mut app, rm_build("h1"), &tx);
     app.hitl = None;
@@ -309,7 +288,6 @@ async fn a_generated_turn_sends_one_untrusted_origin_skip() {
     assert_eq!(s.len(), 1, "one record per gate: {s:?}");
     assert_eq!(s[0]["hitl_id"], "h1");
     assert_eq!(s[0]["reason"], "untrusted_origin");
-    assert_eq!(s[0][mur_common::hitl::approval_token::PARAM], token);
     assert!(app.hitl.is_some());
     assert!(rx.try_recv().is_err(), "a skip is not surfaced");
 }
@@ -412,6 +390,7 @@ async fn a_failed_model_records_a_skip_and_keeps_the_gate() {
     for (stub, code) in [
         (Stub::Fail, "model_error"),
         (Stub::Reply("sure, go ahead"), "off_schema"),
+        (Stub::Truncated, "reply_truncated"),
     ] {
         let (mut app, rec) = shadow_app();
         app.reviewer.shadow.seams.model = Some(Arc::new(stub));
@@ -425,6 +404,37 @@ async fn a_failed_model_records_a_skip_and_keeps_the_gate() {
         assert!(app.hitl.is_some());
         assert!(rx.try_recv().is_err(), "a reviewer failure is not surfaced");
     }
+}
+
+/// A runtime from before `reply_truncated`: it refuses the unknown code.
+#[derive(Default)]
+struct OldRuntime(Recorder);
+
+impl ShadowSink for OldRuntime {
+    fn send_verdict(&self, params: Value) -> BoxFuture<'_, anyhow::Result<()>> {
+        self.0.send_verdict(params)
+    }
+
+    fn send_skip(&self, params: Value) -> BoxFuture<'_, anyhow::Result<()>> {
+        if params["reason"] == "reply_truncated" {
+            return Box::pin(async { Err(anyhow::anyhow!("unknown variant")) });
+        }
+        self.0.send_skip(params)
+    }
+}
+
+#[tokio::test]
+async fn an_older_runtime_still_records_a_cut_off_reply() {
+    let (mut app, _rec) = shadow_app();
+    let old = Arc::new(OldRuntime::default());
+    app.reviewer.shadow.seams.sink = Some(old.clone());
+    app.reviewer.shadow.seams.model = Some(Arc::new(Stub::Truncated));
+    let (tx, _rx) = mpsc::channel(16);
+    gate(&mut app, rm_build("h1"), &tx);
+    tokio::time::sleep(SETTLE).await;
+    let s = skipped(&old.0);
+    assert_eq!(s.len(), 1);
+    assert_eq!(s[0]["reason"], "off_schema");
 }
 
 #[tokio::test]

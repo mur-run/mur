@@ -7,11 +7,12 @@
 //! Two profiles for the same host would collide — the browser keeps whichever
 //! cookie it sees last, silently picking one identity. The binder refuses
 //! that at bind time ([`BindPlan::Overlaps`]) from the profiles' declared
-//! domains; this merge re-checks the same rule on the *saved* state — every
-//! cookie domain and every `origins` host, parent and subdomain alike — so a
-//! session that grew a shared domain after binding (a login through one
-//! identity provider, say) still fails loudly instead of launching half
-//! logged-in. Cookie names and paths are irrelevant to that: a `.idp.example`
+//! domains and the `state_hosts` recorded at each save (#3186); this merge
+//! re-checks the same rule on the *saved* state — every cookie domain and
+//! every `origins` host, parent and subdomain alike — so
+//! profiles that grew a shared domain after binding (a login through one
+//! identity provider, say) are all left out and reported, and the rest still
+//! launch (#3208). Cookie names and paths are irrelevant to that: a `.idp.example`
 //! cookie from either profile reaches the same server.
 //!
 //! [`BindPlan::Overlaps`]: ../../mur_core/cmd/browser/bind_plan/enum.BindPlan.html
@@ -26,21 +27,58 @@ pub struct Part<'a> {
     pub state: &'a [u8],
 }
 
-/// A single Playwright storage-state document holding every part's session.
-/// A single part is returned as it was saved, byte for byte.
-pub fn merge_states(parts: &[Part<'_>]) -> Result<Vec<u8>> {
+/// Two profiles that hold a session for the same host. Names only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Conflict {
+    pub sites: [String; 2],
+    /// A host both sessions would be sent to.
+    pub host: String,
+}
+
+/// A profile kept out of the merge because of a [`Conflict`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeftOut {
+    pub site: String,
+    /// Every host its saved state covers, as [`state_hosts`] lists them.
+    pub hosts: Vec<String>,
+}
+
+/// What [`merge_states`] produced.
+#[derive(Debug)]
+pub struct Merged {
+    /// One Playwright storage-state document, without the left-out profiles.
+    pub state: Vec<u8>,
+    pub conflicts: Vec<Conflict>,
+    /// Every profile named in `conflicts`, once each, in the order given.
+    pub left_out: Vec<LeftOut>,
+}
+
+/// One [`Part`], parsed, with the hosts its state would be sent to.
+struct Parsed<'a> {
+    site: &'a str,
+    cookies: Vec<Value>,
+    origins: Vec<Value>,
+    hosts: BTreeSet<String>,
+}
+
+/// A single Playwright storage-state document holding every part's session,
+/// except those of profiles in conflict: each of them is left out, so no
+/// identity is picked silently, and the rest still launch (#3208). With every
+/// profile in conflict the document is empty. A single part is returned as it
+/// was saved, byte for byte.
+pub fn merge_states(parts: &[Part<'_>]) -> Result<Merged> {
     match parts {
         [] => bail!("no browser profile state to merge"),
-        [one] => return Ok(one.state.to_vec()),
+        [one] => {
+            return Ok(Merged {
+                state: one.state.to_vec(),
+                conflicts: Vec::new(),
+                left_out: Vec::new(),
+            });
+        }
         _ => {}
     }
-    let mut cookies: Vec<Value> = Vec::new();
-    // Every host a part's state would be sent to, keyed by profile. A host
-    // of one part that is, or is under, a host of an earlier part is the
-    // collision the bind-time check exists to prevent; it is refused here
-    // too, naming both profiles.
-    let mut claimed: Vec<(&str, BTreeSet<String>)> = Vec::new();
-    let mut origins: Vec<Value> = Vec::new();
+    let mut parsed: Vec<Parsed<'_>> = Vec::new();
     for part in parts {
         let value: Value = serde_json::from_slice(part.state).map_err(|e| {
             anyhow::anyhow!(
@@ -54,35 +92,83 @@ pub fn merge_states(parts: &[Part<'_>]) -> Result<Vec<u8>> {
                 part.site
             )
         })?;
-        let mut mine: BTreeSet<String> = BTreeSet::new();
-        for cookie in array(obj, "cookies", part.site)? {
-            mine.insert(norm_domain(&str_field(cookie, "domain")));
-            cookies.push(cookie.clone());
-        }
-        for origin in array(obj, "origins", part.site)? {
-            mine.insert(origin_host(&str_field(origin, "origin")));
-            origins.push(origin.clone());
-        }
-        mine.remove("");
-        for (other, theirs) in &claimed {
+        let cookies = array(obj, "cookies", part.site)?.clone();
+        let origins = array(obj, "origins", part.site)?.clone();
+        let hosts = claimed_hosts(&cookies, &origins);
+        parsed.push(Parsed {
+            site: part.site,
+            cookies,
+            origins,
+            hosts,
+        });
+    }
+    // A host of one part that is, or is under, a host of another is the
+    // collision the bind-time check exists to prevent.
+    let mut conflicts = Vec::new();
+    for (i, mine) in parsed.iter().enumerate() {
+        for theirs in &parsed[..i] {
             if let Some(shared) = mine
+                .hosts
                 .iter()
-                .find(|m| theirs.iter().any(|t| within(m, t) || within(t, m)))
+                .find(|m| theirs.hosts.iter().any(|t| within(m, t) || within(t, m)))
             {
-                bail!(
-                    "browser profiles {other:?} and {:?} both hold a session for {shared} — one \
-                     live session cannot hold two logins for the same host; rerun \
-                     `/browser live <hosts> --profile <site>` naming only the profiles to keep",
-                    part.site,
-                );
+                conflicts.push(Conflict {
+                    sites: [theirs.site.to_owned(), mine.site.to_owned()],
+                    host: shared.clone(),
+                });
             }
         }
-        claimed.push((part.site, mine));
     }
-    Ok(serde_json::to_vec(&json!({
-        "cookies": cookies,
-        "origins": origins,
-    }))?)
+    let mut cookies: Vec<Value> = Vec::new();
+    let mut origins: Vec<Value> = Vec::new();
+    let mut left_out = Vec::new();
+    for part in parsed {
+        if conflicts
+            .iter()
+            .any(|c| c.sites.iter().any(|s| s == part.site))
+        {
+            left_out.push(LeftOut {
+                site: part.site.to_owned(),
+                hosts: part.hosts.into_iter().collect(),
+            });
+        } else {
+            cookies.extend(part.cookies);
+            origins.extend(part.origins);
+        }
+    }
+    let state = serde_json::to_vec(&json!({ "cookies": cookies, "origins": origins }))?;
+    Ok(Merged {
+        state,
+        conflicts,
+        left_out,
+    })
+}
+
+/// The hosts a saved state would be sent to — every cookie domain and
+/// `origins` host, names only. [`merge_states`] claims exactly these, and
+/// `meta.yaml` records them so the binder can apply the same rule (#3186).
+pub fn state_hosts(state: &[u8]) -> Result<Vec<String>> {
+    let value: Value = serde_json::from_slice(state)
+        .map_err(|e| anyhow::anyhow!("browser storage state is not valid JSON: {e}"))?;
+    let list = |field| {
+        value
+            .get(field)
+            .and_then(Value::as_array)
+            .map_or(&[][..], Vec::as_slice)
+    };
+    Ok(claimed_hosts(list("cookies"), list("origins"))
+        .into_iter()
+        .collect())
+}
+
+fn claimed_hosts(cookies: &[Value], origins: &[Value]) -> BTreeSet<String> {
+    let mut hosts: BTreeSet<String> = cookies
+        .iter()
+        .map(|c| norm_domain(&str_field(c, "domain")))
+        .chain(origins.iter().map(|o| origin_host(&str_field(o, "origin"))))
+        .collect();
+    hosts.remove("");
+    hosts
 }
 
 pub(crate) fn array<'v>(
@@ -157,11 +243,26 @@ mod tests {
         v.iter().map(|(site, state)| Part { site, state }).collect()
     }
 
+    /// Both parts are left out, for a host containing `host`.
+    fn assert_conflict(v: &[(&str, Vec<u8>)], host: &str) {
+        let out = merge_states(&parts(v)).unwrap();
+        let [c] = out.conflicts.as_slice() else {
+            panic!("{:?}", out.conflicts);
+        };
+        assert_eq!(c.sites, [v[0].0, v[1].0]);
+        assert!(c.host.contains(host), "{c:?}");
+        let sites: Vec<&str> = out.left_out.iter().map(|l| l.site.as_str()).collect();
+        assert_eq!(sites, [v[0].0, v[1].0]);
+        assert_eq!(out.state, state(&[], &[]), "no login is picked silently");
+    }
+
     #[test]
     fn a_single_part_is_returned_verbatim() {
         let a = state(&[("sid", ".a.example")], &[]);
         let v = vec![("a", a.clone())];
-        assert_eq!(merge_states(&parts(&v)).unwrap(), a);
+        let out = merge_states(&parts(&v)).unwrap();
+        assert_eq!(out.state, a);
+        assert!(out.conflicts.is_empty() && out.left_out.is_empty());
     }
 
     #[test]
@@ -175,7 +276,7 @@ mod tests {
             &[("https://b.example", &[("jwt", "2")])],
         );
         let v = vec![("a", a), ("b", b)];
-        let out: Value = serde_json::from_slice(&merge_states(&parts(&v)).unwrap()).unwrap();
+        let out: Value = serde_json::from_slice(&merge_states(&parts(&v)).unwrap().state).unwrap();
         let cookies = out["cookies"].as_array().unwrap();
         assert_eq!(cookies.len(), 3);
         let origins = out["origins"].as_array().unwrap();
@@ -185,18 +286,15 @@ mod tests {
     }
 
     #[test]
-    fn the_same_cookie_from_two_profiles_is_refused_naming_both() {
+    fn the_same_cookie_from_two_profiles_leaves_out_both() {
         let a = state(&[("sid", ".shared.example")], &[]);
         let b = state(&[("sid", "shared.example")], &[]);
         let v = vec![("one", a), ("two", b)];
-        let err = merge_states(&parts(&v)).unwrap_err().to_string();
-        assert!(err.contains("\"one\"") && err.contains("\"two\""), "{err}");
-        assert!(err.contains("shared.example"), "{err}");
-        assert!(err.contains("--profile <site>"), "{err}");
+        assert_conflict(&v, "shared.example");
     }
 
     #[test]
-    fn different_cookies_on_a_shared_domain_are_refused() {
+    fn different_cookies_on_a_shared_domain_conflict() {
         // Two sites that both log in through one identity provider: the
         // cookie names differ, so a duplicate-identity check passes, but the
         // browser would send both to `idp.example` and pick one login.
@@ -206,22 +304,19 @@ mod tests {
             &[],
         );
         let v = vec![("a", a), ("b", b)];
-        let err = merge_states(&parts(&v)).unwrap_err().to_string();
-        assert!(err.contains("\"a\"") && err.contains("\"b\""), "{err}");
-        assert!(err.contains("idp.example"), "{err}");
+        assert_conflict(&v, "idp.example");
     }
 
     #[test]
-    fn a_cookie_on_a_parent_domain_of_the_other_profile_is_refused() {
+    fn a_cookie_on_a_parent_domain_of_the_other_profile_conflicts() {
         let a = state(&[("sid", ".corp.example")], &[]);
         let b = state(&[("jwt", "chat.corp.example")], &[]);
         let v = vec![("one", a), ("two", b)];
-        let err = merge_states(&parts(&v)).unwrap_err().to_string();
-        assert!(err.contains("corp.example"), "{err}");
+        assert_conflict(&v, "corp.example");
     }
 
     #[test]
-    fn a_shared_origin_local_storage_is_refused_not_folded() {
+    fn a_shared_origin_local_storage_conflicts_and_is_not_folded() {
         // Disjoint cookies, but both profiles hold localStorage for one
         // origin: that is session state too (JWTs live there), and keeping
         // only the first silently drops the other login.
@@ -234,8 +329,36 @@ mod tests {
             &[("https://x.example", &[("k", "second")])],
         );
         let v = vec![("a", a), ("b", b)];
-        let err = merge_states(&parts(&v)).unwrap_err().to_string();
-        assert!(err.contains("x.example"), "{err}");
+        assert_conflict(&v, "x.example");
+    }
+
+    #[test]
+    fn only_the_profiles_in_a_conflict_are_left_out() {
+        let v = vec![
+            ("a", state(&[("s", "a.example"), ("i", "idp.example")], &[])),
+            ("c", state(&[("s", "c.example")], &[])),
+            ("b", state(&[("s", "b.example"), ("j", "idp.example")], &[])),
+        ];
+        let out = merge_states(&parts(&v)).unwrap();
+        assert_eq!(out.state, state(&[("s", "c.example")], &[]));
+        assert_eq!(out.conflicts.len(), 1);
+        assert_eq!(out.conflicts[0].sites, ["a", "b"]);
+        assert_eq!(out.left_out[0].hosts, ["a.example", "idp.example"]);
+    }
+
+    #[test]
+    fn a_profile_in_two_conflicts_is_left_out_once() {
+        let v = vec![
+            ("a", state(&[("s", "one.example")], &[])),
+            (
+                "b",
+                state(&[("s", "one.example"), ("t", "two.example")], &[]),
+            ),
+            ("c", state(&[("t", "two.example")], &[])),
+        ];
+        let out = merge_states(&parts(&v)).unwrap();
+        assert_eq!(out.conflicts.len(), 2, "{:?}", out.conflicts);
+        assert_eq!(out.left_out.len(), 3, "{:?}", out.left_out);
     }
 
     #[test]

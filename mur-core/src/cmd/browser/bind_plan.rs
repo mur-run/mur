@@ -60,11 +60,74 @@ pub(crate) fn profile_domains(meta: &ProfileMeta) -> Option<Vec<String>> {
     (!domains.is_empty()).then_some(domains)
 }
 
-/// The domains of each profile already bound to an entry, looked up by the
-/// caller (the planner is pure). A profile whose metadata cannot be read maps
-/// to `None`: it cannot be checked for overlap, so adding alongside it is
-/// refused with `--replace` as the way out.
-pub(crate) type BoundDomains<'a> = dyn Fn(&str) -> Option<Vec<String>> + 'a;
+/// What a saved profile's metadata says about its hosts.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ProfileHosts {
+    /// [`profile_domains`]: what the entry's policy must reach.
+    pub declared: Vec<String>,
+    /// Hosts of the saved state, as the launch merge claims them (#3186).
+    /// For overlap only: a parent-domain cookie must not widen the required
+    /// allowlist. Empty for a profile saved before they were recorded.
+    pub saved: Vec<String>,
+}
+
+impl From<Vec<String>> for ProfileHosts {
+    fn from(declared: Vec<String>) -> Self {
+        Self {
+            declared,
+            saved: Vec::new(),
+        }
+    }
+}
+
+/// [`ProfileHosts`] of one `meta.yaml`; `None` as for [`profile_domains`].
+pub(crate) fn profile_hosts(meta: &ProfileMeta) -> Option<ProfileHosts> {
+    Some(ProfileHosts {
+        declared: profile_domains(meta)?,
+        saved: meta.state_hosts.iter().map(|h| norm(h)).collect(),
+    })
+}
+
+/// Every host the overlap rule compares for one profile.
+pub(super) fn claims(declared: &[String], saved: &[String]) -> Vec<String> {
+    let mut all = declared.to_vec();
+    for host in saved {
+        if !all.contains(host) {
+            all.push(host.clone());
+        }
+    }
+    all
+}
+
+/// The first two of `sites` that one live session cannot hold together, by
+/// the rule [`plan_bind`] applies, with the hosts they share (#3186). A
+/// profile whose metadata cannot be read is skipped: `/browser live` may name
+/// one before it is saved.
+pub(crate) fn conflicting_pair(
+    sites: &[String],
+    mut hosts: impl FnMut(&str) -> Option<ProfileHosts>,
+) -> Option<(String, String, Vec<String>)> {
+    let mut seen: Vec<(&String, Vec<String>)> = Vec::new();
+    for site in sites {
+        let Some(h) = hosts(site) else { continue };
+        let mine = claims(&h.declared, &h.saved);
+        for (other, theirs) in &seen {
+            let shared = overlap(&mine, theirs);
+            if !shared.is_empty() {
+                return Some(((*other).clone(), site.clone(), shared));
+            }
+        }
+        seen.push((site, mine));
+    }
+    None
+}
+
+/// The hosts of each saved profile, looked up by name by the caller (the
+/// planner is pure): the ones already bound to an entry, and the one being
+/// added. A profile whose metadata cannot be read maps to `None`: a bound one
+/// cannot be checked for overlap, so adding alongside it is refused with
+/// `--replace` as the way out.
+pub(crate) type BoundDomains<'a> = dyn Fn(&str) -> Option<ProfileHosts> + 'a;
 
 /// Plan attaching profile `site` (whose hosts are `domains`, from
 /// [`profile_domains`]) to `entry`. `entry` is the agent's live entry, or
@@ -96,7 +159,9 @@ pub(crate) fn plan_bind_for(
     let Some(entry) = entry else {
         return BindPlan::NoLiveEntry;
     };
-    let bind = |entry: &McpServerEntry| bind(entry, site, domains, bound, replace);
+    // The added profile's saved hosts count for overlap, never for coverage.
+    let mine = claims(domains, &bound(site).unwrap_or_default().saved);
+    let bind = |entry: &McpServerEntry| bind(entry, site, domains, &mine, bound, replace);
     // The policy has to hold for the session that results, not just for the
     // profile being added (#2263): a retained profile whose hosts the entry
     // no longer covers would otherwise ride along unreachable. A profile
@@ -108,9 +173,9 @@ pub(crate) fn plan_bind_for(
             continue;
         }
         if let Some(theirs) = bound(other)
-            && !(replace && shares(domains, Some(&theirs)))
+            && !(replace && shares(&mine, Some(&theirs)))
         {
-            checked.extend(theirs);
+            checked.extend(theirs.declared);
         }
     }
     checked.sort();
@@ -165,7 +230,7 @@ pub(crate) fn plan_reach(entry: Option<&McpServerEntry>, host: &str) -> BindPlan
         "",
         &[],
         &[host.to_owned()],
-        &|_: &str| Some(Vec::new()),
+        &|_: &str| Some(ProfileHosts::default()),
         false,
     )
 }
@@ -174,6 +239,7 @@ fn bind(
     entry: &McpServerEntry,
     site: &str,
     domains: &[String],
+    mine: &[String],
     bound: &BoundDomains<'_>,
     replace: bool,
 ) -> BindPlan {
@@ -187,7 +253,7 @@ fn bind(
         // a disjoint profile merges cleanly, so it stays (#2493).
         let (replaces, alongside) = others
             .into_iter()
-            .partition(|other| shares(domains, bound(other).as_deref()));
+            .partition(|other| shares(mine, bound(other).as_ref()));
         return BindPlan::Bind {
             alongside,
             replaces,
@@ -198,7 +264,7 @@ fn bind(
             // Unreadable metadata: treat as overlapping everything, since
             // nothing proves the two logins are for different hosts.
             None => domains.to_vec(),
-            Some(theirs) => overlap(domains, &theirs),
+            Some(theirs) => overlap(mine, &claims(&theirs.declared, &theirs.saved)),
         };
         if !shared.is_empty() {
             return BindPlan::Overlaps {
@@ -213,17 +279,17 @@ fn bind(
     }
 }
 
-/// Whether a profile for `domains` cannot be merged with a bound one whose
-/// domains are `theirs`. `None` is unreadable metadata, which counts as
+/// Whether a profile claiming `mine` cannot be merged with a bound one whose
+/// hosts are `theirs`. `None` is unreadable metadata, which counts as
 /// overlapping: nothing proves the two logins are for different hosts.
-fn shares(domains: &[String], theirs: Option<&[String]>) -> bool {
-    theirs.is_none_or(|theirs| !overlap(domains, theirs).is_empty())
+fn shares(mine: &[String], theirs: Option<&ProfileHosts>) -> bool {
+    theirs.is_none_or(|t| !overlap(mine, &claims(&t.declared, &t.saved)).is_empty())
 }
 
 /// Domains of `a` that a cookie for some domain of `b` would also be sent to
 /// (either is the other or a subdomain of it): `deepseek.com` and
 /// `chat.deepseek.com` overlap; `deepseek.com` and `gitea.example` do not.
-fn overlap(a: &[String], b: &[String]) -> Vec<String> {
+pub(super) fn overlap(a: &[String], b: &[String]) -> Vec<String> {
     a.iter()
         .filter(|x| b.iter().any(|y| within(x, y) || within(y, x)))
         .cloned()

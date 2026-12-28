@@ -1,5 +1,5 @@
 use mur_common::hitl::surface::HUB_SURFACE;
-use mur_core::a2a_dial::{DialMode, dial_method};
+use mur_core::a2a_dial::dial_answer;
 use serde::Serialize;
 use serde_json::json;
 
@@ -9,12 +9,17 @@ pub fn agent_hitl_respond(
     hitl_id: String,
     allow: bool,
     reason: Option<String>,
+    shown_hash: Option<String>,
 ) -> Result<(), String> {
-    respond(&name, &hitl_id, allow, reason, HUB_SURFACE)
+    let shown = shown_hash.unwrap_or_default();
+    respond(&name, &hitl_id, allow, reason, HUB_SURFACE, &shown)
 }
 
 /// Answer one in-chat tool gate. Shared by the card's buttons and the
-/// session auto-allow in `chat.rs`, so both carry the same approval token.
+/// session auto-allow in `chat.rs`, so both are signed the same way.
+///
+/// `shown` is the hash the card was built with (`session_allow::decorate`):
+/// the runtime refuses an allow given for a call other than the waiting one.
 ///
 /// `surface` is what the runtime records: `HUB_SURFACE` only when a person
 /// pressed the button, `AUTO_SURFACE` for a session auto-allow. A
@@ -26,24 +31,23 @@ pub fn respond(
     allow: bool,
     reason: Option<String>,
     surface: &str,
+    shown: &str,
 ) -> Result<(), String> {
     let home = crate::mur_home_path();
-    let mut payload = json!({ "hitl_id": hitl_id, "allow": allow, "surface": surface });
+    let mut payload = json!({
+        "hitl_id": hitl_id,
+        "allow": allow,
+        "surface": surface,
+        mur_common::hitl::shown::PARAM: shown,
+    });
     if let Some(r) = reason {
         payload["reason"] = json!(r);
     }
-    // The runtime honours an allow only with the home's approval token. An
-    // unreadable token is not fatal: the allow goes out bare and the runtime's
-    // refusal, which names the cause, is what the Hub shows.
-    if let Err(e) = mur_common::hitl::approval_token::attach(&mut payload, &home) {
-        tracing::warn!(error = %e, "could not read the HITL approval token");
-    }
-    dial_method(
+    dial_answer(
         &home,
         name,
-        "tool/hitl_respond",
+        mur_common::hitl::TOOL_HITL_RESPOND_METHOD,
         payload,
-        DialMode::RequireRunning,
     )
     .map(|_| ())
     .map_err(|e| format!("{e:#}"))

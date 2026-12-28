@@ -16,8 +16,11 @@ use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{Mutex, oneshot};
 
-/// Answers still owed to us by the agent, by request id.
-type Pending = Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>>;
+/// Answers still owed to us by the agent, by request id. `None` once the agent
+/// closed the connection: nothing more will be answered.
+type Pending = Arc<Mutex<Option<HashMap<String, oneshot::Sender<Value>>>>>;
+
+const AGENT_GONE: &str = "agent closed the connection";
 
 pub async fn run(socket: std::path::PathBuf, task_id: String) -> anyhow::Result<()> {
     let stream = tokio::net::UnixStream::connect(&socket)
@@ -26,11 +29,13 @@ pub async fn run(socket: std::path::PathBuf, task_id: String) -> anyhow::Result<
     let (sock_read, sock_write) = stream.into_split();
     let sock_write = Arc::new(Mutex::new(sock_write));
 
-    let pending_calls: Pending = Default::default();
+    let pending_calls: Pending = Arc::new(Mutex::new(Some(HashMap::new())));
+    let agent_gone = tokio_util::sync::CancellationToken::new();
 
     // ── socket reader: method results ──
     {
         let pending_calls = pending_calls.clone();
+        let agent_gone = agent_gone.clone();
         tokio::spawn(async move {
             let mut lines = BufReader::new(sock_read).lines();
             while let Ok(Some(line)) = lines.next_line().await {
@@ -46,11 +51,19 @@ pub async fn run(socket: std::path::PathBuf, task_id: String) -> anyhow::Result<
                     continue;
                 }
                 if let Some(id) = v.get("id").and_then(id_key)
-                    && let Some(tx) = pending_calls.lock().await.remove(&id)
+                    && let Some(tx) = pending_calls
+                        .lock()
+                        .await
+                        .as_mut()
+                        .and_then(|p| p.remove(&id))
                 {
                     let _ = tx.send(v);
                 }
             }
+            // Dropping the senders fails the call in flight. Without this the
+            // CLI waits forever on an agent that died without stopping it.
+            pending_calls.lock().await.take();
+            agent_gone.cancel();
         });
     }
 
@@ -94,6 +107,8 @@ pub async fn run(socket: std::path::PathBuf, task_id: String) -> anyhow::Result<
                 let resp = serve(&req, &task_id, &sock_write, &pending_calls, &mut next_id).await;
                 write_stdout(&resp).await;
             }
+            // Checked between calls, so one in flight is still answered.
+            _ = agent_gone.cancelled() => break,
             else => break,
         }
     }
@@ -226,7 +241,12 @@ async fn call_agent(
     *next_id += 1;
     let id = format!("shim-{next_id}");
     let (tx, rx) = oneshot::channel();
-    pending.lock().await.insert(id.clone(), tx);
+    pending
+        .lock()
+        .await
+        .as_mut()
+        .ok_or(AGENT_GONE)?
+        .insert(id.clone(), tx);
     let frame = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
     let mut bytes = serde_json::to_vec(&frame).map_err(|e| e.to_string())?;
     bytes.push(b'\n');
@@ -235,9 +255,7 @@ async fn call_agent(
         .write_all(&bytes)
         .await
         .map_err(|e| e.to_string())?;
-    let v = rx
-        .await
-        .map_err(|_| "agent closed the connection".to_string())?;
+    let v = rx.await.map_err(|_| AGENT_GONE)?;
     if let Some(err) = v.get("error") {
         return Err(err["message"].as_str().unwrap_or("agent error").to_string());
     }

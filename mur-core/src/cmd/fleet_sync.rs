@@ -10,6 +10,10 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+mod conflict;
+mod profile_secrets;
+use profile_secrets::{profile_for_device, profile_for_upload};
+
 /// `{ logical_id: { content_hash, version } }` keyed per entity type.
 pub type FleetManifest = BTreeMap<String, FleetManifestEntry>;
 
@@ -22,6 +26,10 @@ pub struct FleetManifestEntry {
     /// Old manifest entries default to 0 (backward compatible).
     #[serde(default)]
     pub events_tail: u64,
+    /// The server has a version of this entity that a pull did not apply.
+    /// Until one does, pushing the local copy would overwrite it unseen.
+    #[serde(default)]
+    pub held: bool,
 }
 
 pub(crate) fn load_manifest(path: &Path) -> FleetManifest {
@@ -48,7 +56,8 @@ fn profile_logical_id(body: &str) -> Option<String> {
 }
 
 /// Build fleet changes for agent profiles by diffing `~/.mur/agents/*/profile.yaml`
-/// against the manifest. Never reads `identity.key`.
+/// against the manifest. Never reads `identity.key`. The hash is of the
+/// uploaded body, so a token an older build uploaded is replaced on next push.
 pub fn build_fleet_profile_changes(
     mur_dir: &Path,
     manifest: &FleetManifest,
@@ -68,8 +77,29 @@ pub fn build_fleet_profile_changes(
         let Some(id) = profile_logical_id(&body) else {
             continue;
         };
+        let (body, left_out) = match profile_for_upload(body) {
+            Ok(checked) => checked,
+            Err(e) => {
+                eprintln!(
+                    "  ⚠ {}: not synced, it cannot be checked for credentials: {e}",
+                    profile.display()
+                );
+                continue;
+            }
+        };
         let ch = hash(&body);
-        if manifest.get(&id).map(|m| m.content_hash.as_str()) != Some(ch.as_str()) {
+        // A held one counts as changed, so that --force-local can settle it.
+        if manifest
+            .get(&id)
+            .is_none_or(|m| m.held || m.content_hash != ch)
+        {
+            if !left_out.is_empty() {
+                eprintln!(
+                    "  ⚠ {}: kept on this device, not uploaded: {}",
+                    profile.display(),
+                    left_out.join(", ")
+                );
+            }
             changes.push(FleetChange {
                 action: "upsert".into(),
                 logical_id: id,
@@ -83,14 +113,28 @@ pub fn build_fleet_profile_changes(
 
 /// Build fleet changes for model bindings by diffing models.yaml entries
 /// against the manifest. Secrets are `SecretRef`s (env/keychain/file/cmd) —
-/// serialized as references, so no plaintext leaves the device.
+/// serialized as references, so no plaintext leaves the device. Credentials in
+/// a `base_url` are left out before hashing, so one an older build uploaded is
+/// replaced on next push.
 pub fn build_fleet_model_changes(
     reg: &ModelRegistry,
     manifest: &FleetManifest,
 ) -> Result<Vec<FleetChange>> {
     let mut changes = Vec::new();
     for (key, entry) in &reg.models {
-        let body = serde_yaml_ng::to_string(entry)?;
+        let mut entry = entry.clone();
+        let mut removed = false;
+        if let Some(base_url) = &mut entry.base_url {
+            let Some(shareable) = model_url::shareable(base_url) else {
+                eprintln!(
+                    "  ⚠ model {key}: not synced, its base_url cannot be checked for credentials"
+                );
+                continue;
+            };
+            removed = *base_url != shareable;
+            *base_url = shareable;
+        }
+        let body = serde_yaml_ng::to_string(&entry)?;
         let ch = hash(&body);
         if manifest.get(key).map(|m| m.content_hash.as_str()) != Some(ch.as_str()) {
             changes.push(FleetChange {
@@ -99,6 +143,12 @@ pub fn build_fleet_model_changes(
                 content_hash: ch,
                 payload: Some(body),
             });
+            if removed {
+                eprintln!(
+                    "  ⚠ model {key}: the login and query in its base_url stay on this device; \
+                     add them on your other devices if the endpoint needs them"
+                );
+            }
         }
     }
     Ok(changes)
@@ -187,6 +237,8 @@ pub struct ApplyReport {
     pub keys_generated: usize,
     /// logical_ids whose model-binding secret-ref does not resolve locally.
     pub unresolved_secrets: Vec<String>,
+    /// Profiles left as they were on this device, as `(logical_id, reason)`.
+    pub skipped: Vec<(String, String)>,
 }
 
 /// Write pulled entities to disk. For agent profiles, ensure a per-device
@@ -208,8 +260,22 @@ pub fn apply_fleet_pull(
                 };
                 let slug = profile_slug(body);
                 let dir = mur_dir.join("agents").join(&slug);
+                let path = dir.join("profile.yaml");
+                // Never fall back to the pulled body: it would replace the only
+                // copy of this device's secrets.
+                let body = match read_if_exists(&path)
+                    .and_then(|local| profile_for_device(body, local.as_deref()))
+                {
+                    Ok(body) => body,
+                    Err(err) => {
+                        report
+                            .skipped
+                            .push((e.logical_id.clone(), format!("{err:#}")));
+                        continue;
+                    }
+                };
                 std::fs::create_dir_all(&dir)?;
-                write_atomic(&dir.join("profile.yaml"), body.as_bytes())?;
+                write_atomic(&path, body.as_bytes())?;
                 report.written += 1;
                 // The private half moved to `keys/<name>/` (#850 option (c));
                 // checking the old path here would report every migrated agent
@@ -240,6 +306,15 @@ fn profile_slug(body: &str) -> String {
         }
     }
     "unknown".into()
+}
+
+/// The file's content, or `None` only when there is no such file.
+fn read_if_exists(path: &Path) -> Result<Option<String>> {
+    match std::fs::read_to_string(path) {
+        Ok(body) => Ok(Some(body)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
+    }
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -277,7 +352,10 @@ fn apply_model_bindings(
         let Some(body) = &e.payload else {
             continue;
         };
-        let entry: mur_common::model::ModelEntry = serde_yaml_ng::from_str(body)?;
+        let mut entry: mur_common::model::ModelEntry = serde_yaml_ng::from_str(body)?;
+        let local = reg.models.get(&e.logical_id);
+        entry.base_url =
+            model_url::keep_local(entry.base_url, local.and_then(|l| l.base_url.as_deref()));
         // Best-effort check: flag env-var refs that don't resolve locally.
         if let Some(mur_common::secret::SecretRef::Env(var)) = &entry.secret
             && std::env::var(var).is_err()
@@ -436,57 +514,162 @@ fn update_skill_events_tail(manifest: &mut FleetManifest, mur_dir: &Path, skill_
     }
 }
 
+/// The version to pull from. A held entity is older than the stored version, so
+/// only a full pull returns it again.
+fn pull_since(manifest: &FleetManifest, stored: i64) -> i64 {
+    if manifest.values().any(|m| m.held) {
+        0
+    } else {
+        stored
+    }
+}
+
+/// Drop what a full pull returned only because something else is held.
+/// Applying it again would undo local edits that are not pushed yet.
+fn retain_unapplied(ents: &mut Vec<FleetEntity>, manifest: &FleetManifest, stored: i64) {
+    ents.retain(|e| e.version > stored || manifest.get(&e.logical_id).is_some_and(|m| m.held));
+}
+
+/// Hold the entities a pull skipped and release the ones it applied.
+fn update_held(manifest: &mut FleetManifest, ents: &[FleetEntity], skipped: &[(String, String)]) {
+    for e in ents {
+        let held = skipped.iter().any(|(id, _)| *id == e.logical_id);
+        if held != manifest.get(&e.logical_id).is_some_and(|m| m.held) {
+            manifest.entry(e.logical_id.clone()).or_default().held = held;
+        }
+    }
+}
+
+fn drop_held(changes: &mut Vec<FleetChange>, manifest: &FleetManifest) {
+    changes.retain(|c| {
+        let held = manifest.get(&c.logical_id).is_some_and(|m| m.held);
+        if held {
+            eprintln!(
+                "  ⚠ {}: not pushed, the server has a version this device did not apply \
+                 (--force-local overwrites it)",
+                c.logical_id
+            );
+        }
+        !held
+    });
+}
+
 pub async fn fleet_pull(
     base: &str,
     token: &str,
     mur_dir: &Path,
     etype: FleetEntityType,
 ) -> Result<ApplyReport> {
-    let since = read_version(mur_dir, etype);
+    pull_around(base, token, mur_dir, etype, &[]).await
+}
+
+async fn fetch_since(
+    base: &str,
+    token: &str,
+    etype: FleetEntityType,
+    since: i64,
+) -> Result<mur_common::sync_types::FleetPullResponse> {
     let url = format!(
-        "{}/api/v1/core/fleet/{}?since={}",
-        base,
-        etype.path_segment(),
-        since
+        "{base}/api/v1/core/fleet/{}?since={since}",
+        etype.path_segment()
     );
-    let resp: mur_common::sync_types::FleetPullResponse = reqwest::Client::new()
+    Ok(reqwest::Client::new()
         .get(url)
         .bearer_auth(token)
         .send()
         .await?
         .error_for_status()?
         .json()
-        .await?;
-    let report = apply_fleet_pull(mur_dir, etype, &resp.entities)?;
+        .await?)
+}
+
+/// Pull without overwriting the edits in `local`, which a push is about to send.
+async fn pull_around(
+    base: &str,
+    token: &str,
+    mur_dir: &Path,
+    etype: FleetEntityType,
+    local: &[FleetChange],
+) -> Result<ApplyReport> {
+    let mp = manifest_path(mur_dir, etype);
+    let mut manifest = load_manifest(&mp);
+    let mut stored = read_version(mur_dir, etype);
+    let mut since = pull_since(&manifest, stored);
+    let mut resp = fetch_since(base, token, etype, since).await?;
+    if resp.version < stored {
+        // An older build counted empty pushes as versions, so this device may
+        // have passed over some that it never pulled.
+        (stored, since) = (0, 0);
+        resp = fetch_since(base, token, etype, since).await?;
+    }
+    if since != stored {
+        retain_unapplied(&mut resp.entities, &manifest, stored);
+    }
+    conflict::drop_known(etype, &mut resp.entities, &manifest);
+    conflict::forget_refused(&mut manifest);
+    let (apply, clashes) = conflict::split_for_push(etype, &resp.entities, local, &manifest)?;
+    let mut report = apply_fleet_pull(mur_dir, etype, &apply)?;
+    report.skipped.extend(clashes);
+    for (id, reason) in &report.skipped {
+        eprintln!(
+            "  ⚠ {id}: pulled version not applied, this device's files are unchanged: {reason}"
+        );
+    }
+    // Before the version: once that advances, only the hold brings these back.
+    update_held(&mut manifest, &resp.entities, &report.skipped);
+    conflict::record_pulled(&mut manifest, &resp.entities, &report.skipped);
+    if !resp.entities.is_empty() {
+        write_atomic(&mp, serde_json::to_string_pretty(&manifest)?.as_bytes())?;
+    }
     std::fs::write(version_path(mur_dir, etype), resp.version.to_string())?;
     Ok(report)
 }
 
+fn build_changes(
+    mur_dir: &Path,
+    etype: FleetEntityType,
+    manifest: &FleetManifest,
+) -> Result<Vec<FleetChange>> {
+    match etype {
+        FleetEntityType::AgentProfile => build_fleet_profile_changes(mur_dir, manifest),
+        FleetEntityType::ModelBinding => {
+            let reg_path = mur_dir.join("models.yaml");
+            let reg = ModelRegistry::load_from(&reg_path).unwrap_or_default();
+            build_fleet_model_changes(&reg, manifest)
+        }
+        FleetEntityType::Skill => build_fleet_skill_changes(mur_dir, manifest),
+    }
+}
+
+/// Push local changes and return the new server version, or `None` when there
+/// was nothing to push.
 pub async fn fleet_push(
     base: &str,
     token: &str,
     mur_dir: &Path,
     etype: FleetEntityType,
     force_local: bool,
-) -> Result<i64> {
+) -> Result<Option<i64>> {
     use mur_common::sync_types::{FleetPushRequest, FleetPushResponse};
 
     let mp = manifest_path(mur_dir, etype);
-    let manifest = load_manifest(&mp);
-    let changes = match etype {
-        FleetEntityType::AgentProfile => build_fleet_profile_changes(mur_dir, &manifest)?,
-        FleetEntityType::ModelBinding => {
-            let reg_path = mur_dir.join("models.yaml");
-            let reg = ModelRegistry::load_from(&reg_path).unwrap_or_default();
-            build_fleet_model_changes(&reg, &manifest)?
-        }
-        FleetEntityType::Skill => build_fleet_skill_changes(mur_dir, &manifest)?,
-    };
     let client = reqwest::Client::new();
     let url = format!("{}/api/v1/core/fleet/{}", base, etype.path_segment());
-    let mut base_version = read_version(mur_dir, etype);
 
     for attempt in 0..2 {
+        // Built again after a conflict: the pull changed files and manifest.
+        let mut manifest = load_manifest(&mp);
+        conflict::forget_refused(&mut manifest);
+        let local = build_changes(mur_dir, etype, &manifest)?;
+        let mut changes = local.clone();
+        if !force_local {
+            drop_held(&mut changes, &manifest);
+        }
+        // The server answers an empty push with a version it does not store.
+        if changes.is_empty() {
+            return Ok(None);
+        }
+        let base_version = read_version(mur_dir, etype);
         let req = FleetPushRequest {
             base_version,
             entity_type: etype,
@@ -502,27 +685,34 @@ pub async fn fleet_push(
             .error_for_status()?
             .json()
             .await?;
-        if let Some(v) = resp.version {
-            std::fs::write(version_path(mur_dir, etype), v.to_string())?;
-            update_fleet_manifest(&mp, &changes, v)?;
-            if etype == FleetEntityType::Skill {
-                let mut manifest = load_manifest(&mp);
-                for c in &changes {
-                    update_skill_events_tail(&mut manifest, mur_dir, &c.logical_id);
-                }
-                let json = serde_json::to_string_pretty(&manifest)?;
-                write_atomic(&mp, json.as_bytes())?;
+        // Before the version: the server sends `version: 0` with a conflict.
+        if resp.conflict.unwrap_or(false) {
+            if attempt == 0 && !force_local {
+                pull_around(base, token, mur_dir, etype, &local).await?;
+                continue;
             }
-            return Ok(v);
+            bail!("fleet push failed: the server changed again meanwhile, run the sync again");
         }
-        if resp.conflict.unwrap_or(false) && attempt == 0 && !force_local {
-            fleet_pull(base, token, mur_dir, etype).await?;
-            base_version = read_version(mur_dir, etype);
-            continue;
+        let Some(v) = resp.version.filter(|_| resp.ok) else {
+            bail!("fleet push failed: the server did not accept it");
+        };
+        // Any other step means there are versions not pulled here yet
+        // (--force-local skips that check). The next pull has to return them.
+        if v == base_version + 1 {
+            std::fs::write(version_path(mur_dir, etype), v.to_string())?;
         }
-        anyhow::bail!("fleet push failed (conflict unresolved)");
+        update_fleet_manifest(&mp, &changes, v)?;
+        if etype == FleetEntityType::Skill {
+            let mut manifest = load_manifest(&mp);
+            for c in &changes {
+                update_skill_events_tail(&mut manifest, mur_dir, &c.logical_id);
+            }
+            let json = serde_json::to_string_pretty(&manifest)?;
+            write_atomic(&mp, json.as_bytes())?;
+        }
+        return Ok(Some(v));
     }
-    anyhow::bail!("fleet push exhausted retries")
+    bail!("fleet push exhausted retries")
 }
 
 /// CLI entry point for `mur sync fleet`. Checks Pro entitlement, then
@@ -566,7 +756,10 @@ pub async fn fleet_sync_cmd(direction: DeviceSyncDirection, force_local: bool) -
                 force_local,
             )
             .await?;
-            eprintln!("  pushed {etype:?} (version {v})");
+            match v {
+                Some(v) => eprintln!("  pushed {etype:?} (version {v})"),
+                None => eprintln!("  {etype:?}: nothing to push"),
+            }
         }
     }
     Ok(())
@@ -574,6 +767,8 @@ pub async fn fleet_sync_cmd(direction: DeviceSyncDirection, force_local: bool) -
 
 /// Re-export for CLI dispatch.
 pub use crate::cmd::sync_cmd::DeviceSyncDirection;
+
+mod model_url;
 
 #[cfg(test)]
 mod tests;

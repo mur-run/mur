@@ -436,9 +436,13 @@ fn parse_slash_channels() {
     // copy straight out of the Hub or the listing.
     assert_eq!(parse_slash("/channels 01a0d420"), plain(id("01a0d420")));
     assert_eq!(parse_slash("/channels 01A0D420"), plain(id("01a0d420")));
-    // Bare digits are always an ordinal, so `#` is the escape hatch for the
-    // all-numeric id prefix.
-    assert_eq!(parse_slash("/channels #12345678"), plain(id("12345678")));
+    // `#N` is the status bar's spelling of an ordinal, with an id prefix as
+    // the fallback; a leading zero is never an ordinal.
+    assert_eq!(
+        parse_slash("/channels #12345678"),
+        plain(Some(ChannelRef::OrdinalOrId(12_345_678)))
+    );
+    assert_eq!(parse_slash("/channels #01234567"), plain(id("01234567")));
     // Not a number and not hex: kept as Malformed so the handler can say so.
     // Dropping it here made `/channels zzz` fall back to the plain listing.
     assert_eq!(

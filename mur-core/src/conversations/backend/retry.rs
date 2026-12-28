@@ -218,6 +218,7 @@ mod tests {
             }
             Ok(ChatResponse {
                 text: "ok".into(),
+                truncated: false,
                 usage: Usage {
                     input_tokens: 0,
                     output_tokens: 0,
@@ -385,6 +386,7 @@ mod tests {
                         provider: "test",
                         model: req.model.into(),
                     }),
+                    truncated: false,
                 };
                 Ok(Box::pin(futures::stream::iter(vec![Ok(chunk)])))
             }
@@ -448,6 +450,7 @@ mod tests {
             // Final attempt succeeds.
             Ok(ChatResponse {
                 text: "ok".into(),
+                truncated: false,
                 usage: Usage {
                     input_tokens: 0,
                     output_tokens: 0,

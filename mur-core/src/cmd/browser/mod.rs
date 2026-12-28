@@ -1,7 +1,7 @@
 //! `mur browser` command handlers. Heavy implementation lives in `mur-browser`.
 
 mod auth;
-mod bind;
+pub(crate) mod bind;
 pub(crate) mod bind_plan;
 mod bindings;
 pub mod doctor;
@@ -12,6 +12,7 @@ pub(crate) mod live_effect;
 pub(crate) mod live_entry;
 pub mod live_state;
 pub mod perms;
+mod relogin;
 mod replay;
 pub mod request_card;
 pub mod request_cmd;
@@ -28,7 +29,7 @@ use std::{fs, path::PathBuf};
 #[cfg(unix)]
 use std::{os::unix::fs::FileTypeExt, sync::Arc, time::Duration};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 #[cfg(test)]
 use mur_browser::auth::write_meta;
 #[cfg(unix)]
@@ -75,7 +76,7 @@ pub async fn record(
     // `@playwright/mcp` reads the file once at process start
     // (`resolveCLIConfigForMCP` → `loadConfig`), so it is removed when the
     // child exits; there is no earlier point worth a hook.
-    let live_config = live_config_for(
+    let live_config = live_state::live_config_for(
         mode,
         std::env::var(mur_browser::live_proxy::PROXY_ENV)
             .ok()
@@ -141,8 +142,7 @@ pub async fn record(
     // inside an outer seal Chromium's own sandbox cannot start, the browser
     // dies on launch and every step fails with "Target page, context or
     // browser has been closed". `--no-sandbox` arrives here when sealed or
-    // via `MUR_BROWSER_CHROMIUM_ARGS`.
-    // Live mode already got them from `live_proxy::launch_args`.
+    // via `MUR_BROWSER_CHROMIUM_ARGS`. Live mode already has them.
     if live_config.is_none() {
         args.extend(mur_browser::chromium::system_extra_args());
         // Replay's assert tools must exist while recording; live is never replayed.
@@ -215,11 +215,15 @@ pub async fn record(
     // The session hands its rotated state back on exit: whole for one
     // profile, split per profile by host for several (#2360). Any login
     // dropped on the way is reported on the profile's next use.
-    let result =
-        writeback::around_session(&mur_home, profiles, injected.as_mut(), &store, |export| {
-            run_stdio_exporting(server, hook, export)
-        })
-        .await;
+    let result = writeback::around_session(
+        &mur_home,
+        profiles,
+        injected.as_mut(),
+        &store,
+        hook,
+        |h, e| run_stdio_exporting(server, h, e),
+    )
+    .await;
     // Removes the token-bearing config directory (no-op for test/automation)
     // and the decrypted session file.
     drop(live_config);
@@ -231,26 +235,6 @@ pub async fn record(
     let _ = broker_task.await;
     let _ = std::fs::remove_file(&socket);
     result
-}
-
-/// The token-bearing Playwright config for a live session, or `None` for the
-/// recording modes. `proxy_env` is the runtime's `HTTPS_PROXY` value; live
-/// mode fails closed without it (D1) rather than launching unproxied.
-fn live_config_for(
-    mode: Mode,
-    proxy_env: Option<&str>,
-) -> Result<Option<mur_browser::live_proxy::ConfigFile>> {
-    match mode {
-        Mode::Live => {
-            let creds = mur_browser::live_proxy::parse_proxy_url(proxy_env)
-                .context("live mode needs the runtime's egress proxy")?;
-            Ok(Some(mur_browser::live_proxy::ConfigFile::write(
-                &std::env::temp_dir(),
-                &creds,
-            )?))
-        }
-        Mode::Test | Mode::Automation => Ok(None),
-    }
 }
 
 /// The profile a recording is filed under. A run's `profile` field names one
@@ -554,6 +538,20 @@ fn profile_statuses_marks_incomplete_profiles_without_reading_state() {
     );
 }
 
+/// A profile logged in at a fixed time, with no allowlist.
+#[cfg(test)]
+fn test_meta(url: &str, expires: Option<chrono::DateTime<chrono::Utc>>) -> ProfileMeta {
+    ProfileMeta {
+        url: url.into(),
+        last_auth: chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
+        earliest_cookie_expires: expires,
+        allow_domains: Vec::new(),
+        state_hosts: Vec::new(),
+        last_refresh: None,
+        writeback_abandoned: None,
+    }
+}
+
 #[test]
 fn profile_statuses_reports_cookie_expiry_from_metadata() {
     let temp = tempfile::tempdir().unwrap();
@@ -562,14 +560,10 @@ fn profile_statuses_reports_cookie_expiry_from_metadata() {
     fs::write(paths::profile_state(temp.path(), "example"), b"encrypted").unwrap();
     write_meta(
         &paths::profile_meta(temp.path(), "example"),
-        &ProfileMeta {
-            url: "https://example.test/login".into(),
-            last_auth: chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
-            earliest_cookie_expires: chrono::DateTime::from_timestamp(1_700_100_000, 0),
-            allow_domains: Vec::new(),
-            last_refresh: None,
-            writeback_abandoned: None,
-        },
+        &test_meta(
+            "https://example.test/login",
+            chrono::DateTime::from_timestamp(1_700_100_000, 0),
+        ),
     )
     .unwrap();
     assert_eq!(
@@ -588,14 +582,7 @@ fn one_unreadable_profile_labels_its_row_and_keeps_the_others() {
     fs::write(paths::profile_meta(temp.path(), "bad"), "url: [unclosed").unwrap();
     write_meta(
         &paths::profile_meta(temp.path(), "good"),
-        &ProfileMeta {
-            url: "https://good.test/".into(),
-            last_auth: chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
-            earliest_cookie_expires: None,
-            allow_domains: Vec::new(),
-            last_refresh: None,
-            writeback_abandoned: None,
-        },
+        &test_meta("https://good.test/", None),
     )
     .unwrap();
     let mut rows = profile_statuses(temp.path()).unwrap();
@@ -611,13 +598,10 @@ fn one_unreadable_profile_labels_its_row_and_keeps_the_others() {
 fn legacy_rotating_cookie_expiry_is_not_shown_as_the_session_end() {
     // Shape of a profile saved before the session-cookie filter: the expiry
     // is a `__cf_bm` 29 minutes after login, while the login still works.
+    let expires = chrono::DateTime::from_timestamp(1_700_001_740, 0);
     let meta = ProfileMeta {
-        url: "https://chat.example.test/sign_in".into(),
-        last_auth: chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
-        earliest_cookie_expires: chrono::DateTime::from_timestamp(1_700_001_740, 0),
         allow_domains: vec!["example.test".into()],
-        last_refresh: None,
-        writeback_abandoned: None,
+        ..test_meta("https://chat.example.test/sign_in", expires)
     };
     assert_eq!(
         profile_label("ex", &meta),
@@ -638,17 +622,24 @@ fn legacy_rotating_cookie_expiry_is_not_shown_as_the_session_end() {
 #[test]
 fn live_mode_fails_closed_without_the_proxy_and_never_touches_record_modes() {
     // Recording modes ignore the proxy env entirely (Chromium never read it).
-    assert!(live_config_for(Mode::Test, None).unwrap().is_none());
     assert!(
-        live_config_for(Mode::Automation, Some("http://tok:x@127.0.0.1:1"))
+        live_state::live_config_for(Mode::Test, None)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        live_state::live_config_for(Mode::Automation, Some("http://tok:x@127.0.0.1:1"))
             .unwrap()
             .is_none()
     );
     // Live with no proxy: refuse rather than launch an unproxied browser (D1).
-    let err = format!("{:#}", live_config_for(Mode::Live, None).unwrap_err());
+    let err = format!(
+        "{:#}",
+        live_state::live_config_for(Mode::Live, None).unwrap_err()
+    );
     assert!(err.contains("HTTPS_PROXY"), "{err}");
     // Live with the runtime's URL: a --config file carrying the token.
-    let cfg = live_config_for(Mode::Live, Some("http://tok:x@127.0.0.1:1"))
+    let cfg = live_state::live_config_for(Mode::Live, Some("http://tok:x@127.0.0.1:1"))
         .unwrap()
         .unwrap();
     let body = std::fs::read_to_string(cfg.path()).unwrap();

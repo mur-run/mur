@@ -359,7 +359,7 @@ pub enum SyncAction {
     Fleet {
         #[arg(value_parser = clap::builder::EnumValueParser::<FleetSyncDir>::new())]
         direction: Option<FleetSyncDir>,
-        /// Override local version on conflict
+        /// Overwrite the server's version with this device's on conflict
         #[arg(long)]
         force_local: bool,
     },

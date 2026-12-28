@@ -161,15 +161,15 @@ async fn prompt(rx: &mut tokio::sync::mpsc::Receiver<Value>) -> Value {
     }
 }
 
-/// The owner's answer, carrying the home's approval token.
-async fn owner_allows(t: &Turn, hitl_id: &str) {
+/// The owner's answer to `call`, as shown in the prompt.
+async fn owner_allows(t: &Turn, call: &Value) {
     t.respond
         .handle(
             Some(json!({
-                "hitl_id": hitl_id, "allow": true, "surface": "cli",
-                mur_common::hitl::approval_token::PARAM: TOKEN,
+                "hitl_id": call["hitl_id"], "allow": true, "surface": "cli",
+                mur_common::hitl::shown::PARAM: mur_common::hitl::shown::of_call(call),
             })),
-            &RequestContext::none(),
+            &RequestContext::proven(),
         )
         .await
         .expect("the owner's allow is accepted");
@@ -209,7 +209,7 @@ async fn the_prompt_stays_with_the_attended_client() {
         ),
         "the prompt must name the exact action that would run"
     );
-    owner_allows(&t, c["hitl_id"].as_str().expect("hitl_id")).await;
+    owner_allows(&t, c).await;
     let out = finished(call).await;
     assert_eq!(out["is_error"], json!(false), "{out}");
     assert_eq!(t.ran.load(Ordering::SeqCst), 1);
@@ -265,7 +265,7 @@ async fn a_relayed_allow_from_the_trusted_shim_cannot_release_a_gated_call() {
     assert_eq!(t.ran.load(Ordering::SeqCst), 0, "the protected tool ran");
 
     // The refusal did not use the gate up: the owner's answer still lands.
-    owner_allows(&t, &hitl_id).await;
+    owner_allows(&t, &note["params"]["calls"][0]).await;
     let out = finished(call).await;
     assert_eq!(out["is_error"], json!(false), "{out}");
     assert_eq!(t.ran.load(Ordering::SeqCst), 1);

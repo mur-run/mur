@@ -24,6 +24,7 @@ impl ChatBackend for ScriptedChatBackend {
         let text = self.responses.lock().unwrap().remove(0);
         Ok(ChatResponse {
             text,
+            truncated: false,
             usage: Usage {
                 input_tokens: 100,
                 output_tokens: 200,

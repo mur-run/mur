@@ -210,10 +210,10 @@ pub async fn probe_remote(url: &str, bearer: Option<&str>) -> Result<ProbeOutcom
     if let Some(tok) = bearer {
         req = req.bearer_auth(tok);
     }
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| anyhow::anyhow!("connect failed: {e}"))?;
+    let resp = req.send().await.map_err(|e| {
+        let e = mur_agent_runtime::sandbox::reqwest_guard::error_with_origin(&e);
+        anyhow::anyhow!("connect failed: {e}")
+    })?;
     let status = resp.status();
 
     if status.as_u16() == 401 {
@@ -573,6 +573,19 @@ mod tests {
             "should have result key; got: {v:?}"
         );
         assert_eq!(v["result"]["ok"], true);
+    }
+
+    #[tokio::test]
+    async fn a_failed_probe_names_the_host_but_not_the_key() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", l.local_addr().unwrap());
+        drop(l);
+        let err = probe_remote(&format!("{origin}/mcp?key=k-must-not-leak"), None)
+            .await
+            .unwrap_err();
+        let text = format!("{err:#}");
+        assert!(!text.contains("k-must-not-leak"), "{text}");
+        assert!(text.contains(&origin), "{text}");
     }
 
     // ── Network acceptance test (live, skip in CI) ────────────────────────

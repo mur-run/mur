@@ -94,30 +94,24 @@ pub(super) fn on_state(app: &mut App, state: &OpenState, asked: Asked, channel_i
 
 /// Say what `channel_id`, now in front, is still doing. An approval is named
 /// instead of the running turn that waits for it. A turn that ended since the
-/// transcript was read gets a word too. Reloading here instead would not be
-/// enough: a murmur in another window writes the reply after the lease is gone.
+/// transcript was read gets a word too: a murmur in another window writes the
+/// reply after the lease is gone, and only then can the live tail show it.
 pub(super) fn announce(app: &mut App, state: &OpenState, channel_id: &str) {
     if state.parked.in_channel(channel_id).next().is_some() {
         announce_parked(app, &state.parked, channel_id);
     } else if state.running {
-        // This murmur's own background turn reloads the pane when it ends.
-        let next = if app.bg_turns.in_channel(channel_id) {
-            "it shows here when the turn ends".to_string()
-        } else {
-            let handle = super::persist::handle_for(&app.home, channel_id);
-            format!("/channels {handle} checks again")
-        };
         // "normally": the runtime refuses a message once its queue is full.
-        app.push_system(format!(
+        // "once it is saved": whoever started the turn writes the reply, and the
+        // live tail (`live.rs`) shows it from there.
+        app.push_system(
             "the last turn here is still running, so its reply is not shown yet — a new \
-             message normally waits for it; {next}"
-        ));
+             message normally waits for it; the reply shows here once it is saved",
+        );
     } else if app.loaded_mid_turn {
-        let handle = super::persist::handle_for(&app.home, channel_id);
-        app.push_system(format!(
-            "the last turn here just ended — if its reply is not shown, /channels {handle} \
-             loads it"
-        ));
+        app.push_system(
+            "the last turn here just ended — if its reply is not shown, it shows here once \
+             it is saved",
+        );
     }
 }
 

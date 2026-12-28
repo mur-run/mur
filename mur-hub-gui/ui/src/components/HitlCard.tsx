@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type { HitlRequest, PermissionsView } from "../types";
 import { useT } from "../i18n";
-import { alwaysRuleFor, grantHintFor } from "./hitlModel";
+import { alwaysRuleFor, grantHintFor, settledElsewhere, type SettledElsewhere } from "./hitlModel";
 
 interface Props {
   request: HitlRequest;
@@ -14,14 +14,19 @@ interface Props {
 
 export function HitlCard({ request, perms, isRunning }: Props) {
   const { t } = useT();
-  const always = alwaysRuleFor(request.tool_name);
-  const grant = grantHintFor(request.tool_name, request.tool_input, perms);
+  const shown = request.shown_text ?? "";
+  // A name or path that had to be escaped above would look different on a
+  // button than it is, so no lasting rule or grant is offered for it.
+  const rule = alwaysRuleFor(request.tool_name);
+  const always = rule && shown.includes(rule.pattern) ? rule : null;
+  const hint = grantHintFor(request.tool_name, request.tool_input, perms);
+  const grant = hint && shown.includes(hint.path) ? hint : null;
   const [ruleWritten, setRuleWritten] = useState(false);
   const [granted, setGranted] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const timeoutSecs = Math.floor(request.timeout_ms / 1000);
   const [remaining, setRemaining] = useState(timeoutSecs);
-  const [responded, setResponded] = useState<"allowed" | "denied" | "timeout" | null>(null);
+  const [responded, setResponded] = useState<"allowed" | "denied" | "timeout" | SettledElsewhere | null>(null);
   const [busy, setBusy] = useState(false);
   const [showReasonInput, setShowReasonInput] = useState(false);
   const [reason, setReason] = useState("");
@@ -49,7 +54,7 @@ export function HitlCard({ request, perms, isRunning }: Props) {
   async function respondSession() {
     const sg = request.session_grant;
     if (!sg || !request.channel_id || responded || busy) return;
-    await respond(true);
+    if (!(await respond(true))) return;
     try {
       await invoke("hitl_session_allow", { name: request.agent, channelId: request.channel_id, key: sg.key });
     } catch (e) {
@@ -57,20 +62,34 @@ export function HitlCard({ request, perms, isRunning }: Props) {
     }
   }
 
-  async function respond(allow: boolean, denyReason?: string) {
-    if (responded || busy) return;
+  /** Whether the agent took the answer. A refused answer leaves the card open
+   *  with the reason: showing it as settled would claim a decision that did
+   *  not land, and hide that the call is still waiting. The exception is a
+   *  call that no longer waits: the card then closes with how it ended. */
+  async function respond(allow: boolean, denyReason?: string): Promise<boolean> {
+    if (responded || busy) return false;
     setBusy(true);
-    clearInterval(intervalRef.current!);
+    setError(null);
     try {
       await invoke("agent_hitl_respond", {
         name: request.agent,
         hitlId: request.hitl_id,
         allow,
         reason: denyReason ?? null,
+        shownHash: request.shown_hash ?? null,
       });
+      clearInterval(intervalRef.current!);
       setResponded(allow ? "allowed" : "denied");
-    } catch {
-      setResponded(allow ? "allowed" : "denied");
+      return true;
+    } catch (e) {
+      const settled = settledElsewhere(String(e));
+      if (settled) {
+        clearInterval(intervalRef.current!);
+        setResponded(settled);
+      } else {
+        setError(String(e));
+      }
+      return false;
     } finally {
       setBusy(false);
     }
@@ -81,7 +100,7 @@ export function HitlCard({ request, perms, isRunning }: Props) {
   // cannot release a gate that is open now.
   async function respondAlways() {
     if (!always || responded || busy) return;
-    await respond(true);
+    if (!(await respond(true))) return;
     try {
       await invoke("agent_perm_set_tool", {
         name: request.agent,
@@ -120,8 +139,6 @@ export function HitlCard({ request, perms, isRunning }: Props) {
     return name;
   }
 
-  const hasArgs = Object.keys(request.tool_input).length > 0;
-
   if (request.auto_allowed) {
     return (
       <div className="hitl-card hitl-card--resolved hitl-card--allowed">
@@ -135,7 +152,7 @@ export function HitlCard({ request, perms, isRunning }: Props) {
   if (responded === "timeout") {
     return (
       <div className="hitl-card hitl-card--resolved hitl-card--timeout">
-        <span className="hitl-card__label">⏱ Timed out — request auto-denied</span>
+        <span className="hitl-card__label">{t("hitl.timedOut")}</span>
       </div>
     );
   }
@@ -156,6 +173,15 @@ export function HitlCard({ request, perms, isRunning }: Props) {
     );
   }
 
+  if (responded) {
+    const tone = { allowedElsewhere: "allowed", deniedElsewhere: "denied", closed: "timeout" }[responded];
+    return (
+      <div className={`hitl-card hitl-card--resolved hitl-card--${tone}`}>
+        <span className="hitl-card__label">{t(`hitl.${responded}`)}</span>
+      </div>
+    );
+  }
+
   const mins = Math.floor(remaining / 60);
   const secs = remaining % 60;
   const countdown = `${mins}:${String(secs).padStart(2, "0")}`;
@@ -167,11 +193,7 @@ export function HitlCard({ request, perms, isRunning }: Props) {
         <span className="hitl-card__title">Approval needed</span>
         <span className="hitl-card__timer">{countdown}</span>
       </div>
-      <div className="hitl-card__tool">{toolLabel(request.tool_name)}</div>
-      <div className="hitl-card__prompt">{request.prompt}</div>
-      {hasArgs && (
-        <pre className="hitl-args">{JSON.stringify(request.tool_input, null, 2)}</pre>
-      )}
+      <pre className="hitl-args">{shown}</pre>
       {showReasonInput ? (
         <div className="hitl-card__reason-form">
           <label className="hitl-card__reason-label">{t("hitl.denyReason")}</label>
@@ -205,7 +227,7 @@ export function HitlCard({ request, perms, isRunning }: Props) {
           <button
             className="hitl-card__btn hitl-card__btn--allow"
             onClick={() => respond(true)}
-            disabled={busy}
+            disabled={busy || !shown}
           >
             {t("hitl.allowOnce")}
           </button>
@@ -214,7 +236,7 @@ export function HitlCard({ request, perms, isRunning }: Props) {
               className="hitl-card__btn hitl-card__btn--always"
               title={t("hitl.sessionHint", { label: request.session_grant.label })}
               onClick={() => respondSession()}
-              disabled={busy}
+              disabled={busy || !shown}
             >
               {t("hitl.session")}
             </button>

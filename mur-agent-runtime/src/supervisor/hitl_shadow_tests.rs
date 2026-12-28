@@ -1,6 +1,6 @@
 //! Reviewer spec §9 merge gate, runtime half: `hitl/shadow_verdict` writes an
 //! audit note and nothing else. It never answers the pending approval, never
-//! becomes a remembered decision, and only the approval-token holder can
+//! becomes a remembered decision, and only a caller with the owner's proof can
 //! write one, about a call the runtime itself marked.
 
 use std::path::PathBuf;
@@ -65,8 +65,8 @@ pub(super) fn rig() -> Rig {
     }
 }
 
-pub(super) fn params(hitl_id: &str, token: Option<&str>) -> Value {
-    let mut p = json!({
+pub(super) fn params(hitl_id: &str) -> Value {
+    json!({
         "hitl_id": hitl_id,
         "model_id": "local/test",
         "decision": "allow",
@@ -74,15 +74,12 @@ pub(super) fn params(hitl_id: &str, token: Option<&str>) -> Value {
         "blast_radius": "turn_track",
         "reason": "user asked to clean build output",
         "latency_ms": 120,
-    });
-    if let Some(t) = token {
-        p[mur_common::hitl::approval_token::PARAM] = json!(t);
-    }
-    p
+    })
 }
 
+/// Send a verdict with the owner's proof.
 pub(super) async fn call(r: &Rig, p: Value) -> Result<Value, HandlerError> {
-    r.handler.handle(Some(p), &RequestContext::none()).await
+    r.handler.handle(Some(p), &RequestContext::proven()).await
 }
 
 /// Every event in the store's channel, or none if it was never created.
@@ -107,9 +104,13 @@ async fn hitl_shadow_allow_never_answers_the_pending_approval() {
     let r = rig();
     let approvals: HitlApprovals = Default::default();
     let (tx, mut rx) = tokio::sync::oneshot::channel();
-    approvals.lock().await.insert("h1".into(), tx);
+    let waiting_on = json!({ "tool_name": "bash", "tool_input": { "command": "rm -rf out" } });
+    approvals.lock().await.insert(
+        "h1".into(),
+        crate::hitl::WaitingApproval::new(tx, &waiting_on),
+    );
 
-    let v = call(&r, params("h1", Some(TOKEN))).await.unwrap();
+    let v = call(&r, params("h1")).await.unwrap();
     assert_eq!(v, json!({ "recorded": true }));
 
     assert!(approvals.lock().await.contains_key("h1"), "still parked");
@@ -133,9 +134,9 @@ async fn hitl_shadow_allow_never_answers_the_pending_approval() {
         .handle(
             Some(json!({
                 "hitl_id": "h1", "allow": false, "surface": "cli",
-                mur_common::hitl::approval_token::PARAM: TOKEN,
+                mur_common::hitl::shown::PARAM: mur_common::hitl::shown::of_call(&waiting_on),
             })),
-            &RequestContext::none(),
+            &RequestContext::proven(),
         )
         .await
         .unwrap();
@@ -147,18 +148,29 @@ async fn hitl_shadow_allow_never_answers_the_pending_approval() {
 #[tokio::test]
 async fn hitl_shadow_unknown_id_is_refused_and_writes_nothing() {
     let r = rig();
-    let e = call(&r, params("never-marked", Some(TOKEN)))
-        .await
-        .unwrap_err();
+    let e = call(&r, params("never-marked")).await.unwrap_err();
     assert!(matches!(e, HandlerError::InvalidParams(_)), "{e:?}");
     assert!(events(&r).1.is_empty());
 }
 
 #[tokio::test]
-async fn hitl_shadow_needs_the_approval_token() {
+async fn hitl_shadow_needs_the_owners_proof() {
+    use crate::hitl::authority::AnswerProof;
+    use mur_common::owner_call::Refusal;
     let r = rig();
-    for token in [None, Some("wrong")] {
-        let e = call(&r, params("h1", token)).await.unwrap_err();
+    for answer_proof in [
+        AnswerProof::Missing,
+        AnswerProof::Refused(Refusal::Mismatch),
+    ] {
+        let ctx = RequestContext {
+            answer_proof,
+            ..Default::default()
+        };
+        let e = r
+            .handler
+            .handle(Some(params("h1")), &ctx)
+            .await
+            .unwrap_err();
         assert!(matches!(e, HandlerError::ApprovalRefused(_)), "{e:?}");
     }
     assert!(events(&r).1.is_empty());
@@ -171,17 +183,17 @@ async fn hitl_shadow_needs_the_approval_token() {
 #[tokio::test]
 async fn hitl_shadow_malformed_params_do_not_spend_the_call() {
     let r = rig();
-    let mut p = params("h1", Some(TOKEN));
+    let mut p = params("h1");
     p["decision"] = json!("run");
     let e = call(&r, p).await.unwrap_err();
     assert!(matches!(e, HandlerError::InvalidParams(_)), "{e:?}");
-    assert!(call(&r, params("h1", Some(TOKEN))).await.is_ok());
+    assert!(call(&r, params("h1")).await.is_ok());
 }
 
 #[tokio::test]
 async fn hitl_shadow_writes_a_signed_note_that_decides_nothing() {
     let r = rig();
-    let mut p = params("h1", Some(TOKEN));
+    let mut p = params("h1");
     p["action_hash"] = json!("forged-by-caller");
     p["reason"] = json!("y".repeat(400));
     call(&r, p).await.unwrap();
@@ -215,11 +227,11 @@ async fn hitl_shadow_writes_a_signed_note_that_decides_nothing() {
 async fn hitl_shadow_second_verdict_for_a_call_is_not_recorded() {
     let r = rig();
     assert_eq!(
-        call(&r, params("h1", Some(TOKEN))).await.unwrap(),
+        call(&r, params("h1")).await.unwrap(),
         json!({ "recorded": true })
     );
     assert_eq!(
-        call(&r, params("h1", Some(TOKEN))).await.unwrap(),
+        call(&r, params("h1")).await.unwrap(),
         json!({ "recorded": false })
     );
     assert_eq!(events(&r).1.len(), 1);
@@ -228,7 +240,7 @@ async fn hitl_shadow_second_verdict_for_a_call_is_not_recorded() {
 #[tokio::test]
 async fn hitl_shadow_reason_is_redacted() {
     let r = rig();
-    let mut p = params("h1", Some(TOKEN));
+    let mut p = params("h1");
     p["reason"] = json!("key sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789 found");
     call(&r, p).await.unwrap();
     let (_, ev) = events(&r);

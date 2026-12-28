@@ -26,6 +26,7 @@ pub mod engines;
 pub mod export;
 pub mod guard;
 pub mod heal;
+pub mod left_out;
 pub mod live_proxy;
 pub mod locator;
 pub mod merge;

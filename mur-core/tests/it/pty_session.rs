@@ -320,8 +320,8 @@ fn a_request_without_the_token_is_refused() {
 
     let ask = |token: &str| {
         let mut sock = UnixStream::connect(e.file(&sock)).unwrap();
-        write!(sock, r#"{{"name":"{s}","token":"{token}","op":"stop"}}"#).unwrap();
-        sock.shutdown(std::net::Shutdown::Write).unwrap();
+        // The write side stays open: the newline alone ends a request (#3243).
+        writeln!(sock, r#"{{"name":"{s}","token":"{token}","op":"stop"}}"#).unwrap();
         let mut out = String::new();
         sock.read_to_string(&mut out).unwrap();
         out

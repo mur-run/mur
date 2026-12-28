@@ -12,7 +12,9 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 
 use super::super::constants::{REVIEW_PAUSE_REASON_DETACHED, REVIEW_PAUSE_REASON_USER};
-use super::super::driver::{RequestedPause, ReviewTransport, SendAnswer, answer_hitl, task_reply};
+use super::super::driver::{
+    RequestedPause, ReviewTransport, SendAnswer, answer_hitl, deliver_answer, task_reply,
+};
 use super::super::ledger::{EscalationRecord, Ledger};
 use super::super::ruling::ruling_prompt_text;
 use super::super::schema::PauseKind;
@@ -21,9 +23,6 @@ use super::super::watchdog::TurnWatch;
 use super::bridge::{DriverReq, ReviewFlags};
 use crate::a2a_dial::DialPoll;
 use crate::cmd::agent::cli::stream::HitlRequest;
-
-/// Audit attribution for an answer given in the MURMUR UI.
-const HITL_SURFACE: &str = mur_common::hitl::surface::CLI_SURFACE;
 
 /// `dial_message_streaming`, injectable: `(home, member, params, on_delta,
 /// on_hitl, poll) -> task`. `on_delta` takes `(text, thinking, task_id)`.
@@ -40,8 +39,8 @@ pub type DialFn = Arc<
         + Sync,
 >;
 
-/// Delivers one approval answer: `(member, hitl_id, allow)`.
-pub type RespondFn = Arc<dyn Fn(&str, &str, bool) + Send + Sync>;
+/// Delivers one approval answer: `(member, call, allow)`, `call` as shown.
+pub type RespondFn = Arc<dyn Fn(&str, &serde_json::Value, bool) + Send + Sync>;
 
 /// The real network edges: A2A streaming dial, and the HITL answer call.
 pub fn real_io(mur_home: &Path) -> (DialFn, RespondFn) {
@@ -57,17 +56,8 @@ pub fn real_io(mur_home: &Path) -> (DialFn, RespondFn) {
         )
     });
     let home = mur_home.to_path_buf();
-    let respond: RespondFn = Arc::new(move |member, id, allow| {
-        if let Err(e) = crate::a2a_dial::dial_method(
-            &home,
-            member,
-            "tool/hitl_respond",
-            crate::cmd::agent::cli::stream::hitl_respond_params(&home, id, allow, HITL_SURFACE),
-            crate::a2a_dial::DialMode::RequireRunning,
-        ) {
-            tracing::warn!(member, error = %e, "could not deliver the HITL answer");
-        }
-    });
+    let respond: RespondFn =
+        Arc::new(move |member, call, allow| deliver_answer(&home, member, call, allow));
     (dial, respond)
 }
 
@@ -276,7 +266,7 @@ impl MurmurTransport {
                     // MURMUR's modal is its own surface; the plain-prompt countdown
                     // (#1762) does not apply, so the deadline is not forwarded.
                     &|m, call, _deadline| self.decide_hitl(m, call),
-                    |id, allow| (self.respond)(member, id, allow),
+                    |call, allow| (self.respond)(member, call, allow),
                 );
             },
             poll,

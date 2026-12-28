@@ -143,6 +143,27 @@ async fn a_backgrounded_turn_that_fails_says_so_in_the_channel() {
     );
 }
 
+/// #3196: a refused background turn still settles, but its `turn ended` line
+/// must not go into the very log the refusal protects.
+#[tokio::test]
+async fn a_backgrounded_turn_naming_an_agent_log_writes_nothing() {
+    use mur_common::agent::{HITL_CHANNEL_FILE, START_CHANNEL_FILE};
+    for marker in [HITL_CHANNEL_FILE, START_CHANNEL_FILE] {
+        let fx = fixture();
+        std::fs::write(
+            fx.tmp.path().join("agents").join(AGENT).join(marker),
+            &fx.channel,
+        )
+        .unwrap();
+        let llm = Arc::new(crate::llm::stub::SequenceLlm::new(vec![end_turn_response(
+            "never sent",
+        )]));
+        run(&fx, "t-log", true, llm).await;
+        let lines = agent_lines(&fx);
+        assert!(lines.is_empty(), "{marker}: {lines:?}");
+    }
+}
+
 #[test]
 fn the_reply_key_makes_a_retry_a_no_op() {
     let fx = fixture();
@@ -270,6 +291,7 @@ fn a_refused_channel_write_spools_the_reply_and_a_replay_saves_it() {
         end: BackgroundEnd::Done,
         text: "all done",
         reply_to_seq: fx.seq,
+        declined: false,
     });
     let spooled = list(fx.tmp.path(), AGENT);
     assert_eq!(spooled.len(), 1);
@@ -441,4 +463,31 @@ async fn a_queued_backgrounded_turn_cancelled_says_so_once() {
         ev.payload["text"],
         mur_common::channel::cancelled_turn_marker()
     );
+}
+
+/// #3157: the runtime writes this reply, so it marks a declined one itself.
+#[test]
+fn a_declined_background_reply_is_marked() {
+    use crate::task_runner::turn_background::BackgroundReply;
+    for declined in [true, false] {
+        let fx = fixture();
+        TaskRunner::new_stub_echo()
+            .with_agent_name(AGENT)
+            .with_channel_conversations(fx.tmp.path().to_path_buf(), None, 4)
+            .with_retract_signer(fx.identity.clone(), 0)
+            .write_background_reply(BackgroundReply {
+                task_id: "t1",
+                channel_id: &fx.channel,
+                end: BackgroundEnd::Done,
+                text: "half",
+                reply_to_seq: fx.seq,
+                declined,
+            });
+        let lines = agent_lines(&fx);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(
+            mur_common::channel::is_declined_reply(&lines[0].payload),
+            declined
+        );
+    }
 }

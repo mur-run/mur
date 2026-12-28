@@ -289,7 +289,7 @@ fn login_choice(
     if matches!(s.card, Card::Reach { .. }) {
         bail!("✗ {agent}: this request needs no login: answer with --allow or --dismiss");
     }
-    let plan = super::login_plan(home, &s.request.site, name, reauth)?;
+    let mut plan = super::login_plan(home, &s.request.site, name, reauth)?;
     let Some(entry) = s.snapshot.iter().find(|e| e.name == LIVE_ENTRY) else {
         bail!("✗ {agent}: no live browser entry — nothing written");
     };
@@ -302,6 +302,15 @@ fn login_choice(
     let offer = super::offer_for(entry, &row, &norm(s.request.site.host()), &bound);
     let choice = super::use_offer(&plan.profile, &plan.allow_domains, &offer, replace)
         .map_err(|why| anyhow::anyhow!("✗ {agent}: {why} — nothing written, no browser opened"))?;
+    // Only what the card named: a further conflict in the new state was not
+    // agreed to, so it is refused rather than dropped.
+    if let super::Offer::ReplaceOnly { drops, .. } = &offer {
+        plan.drops = Some(super::super::relogin::Drops::Card {
+            agent: agent.clone(),
+            profiles: drops.clone(),
+            snapshot: s.snapshot.clone(),
+        });
+    }
     Ok((plan, choice))
 }
 

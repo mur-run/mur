@@ -660,8 +660,8 @@ fn a_batched_approval_answers_every_call() {
         tool == "read_file"
     };
     let mut answered = Vec::new();
-    answer_hitl("reviewer", &hitl, &decide, |id, allow| {
-        answered.push((id.to_string(), allow));
+    answer_hitl("reviewer", &hitl, &decide, |call, allow| {
+        answered.push((call["hitl_id"].as_str().unwrap().to_string(), allow));
     });
     assert_eq!(*asked.lock().unwrap(), vec!["read_file", "bash"]);
     assert_eq!(
@@ -681,8 +681,8 @@ fn a_legacy_single_call_approval_is_answered_once() {
     });
     let decide = |_m: &str, _c: &serde_json::Value, _d: Option<std::time::Instant>| true;
     let mut answered = Vec::new();
-    answer_hitl("reviewer", &hitl, &decide, |id, allow| {
-        answered.push((id.to_string(), allow));
+    answer_hitl("reviewer", &hitl, &decide, |call, allow| {
+        answered.push((call["hitl_id"].as_str().unwrap().to_string(), allow));
     });
     assert_eq!(answered, vec![("h1".to_string(), true)]);
 }

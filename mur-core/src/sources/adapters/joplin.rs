@@ -9,6 +9,7 @@
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use mur_agent_runtime::sandbox::reqwest_guard::error_reply;
 use rusqlite::{Connection, OpenFlags, params_from_iter};
 use std::path::PathBuf;
 
@@ -161,15 +162,16 @@ impl JoplinAdapter {
                 .get(&req_url)
                 .send()
                 .await
+                .map_err(reqwest::Error::without_url)
                 .context("joplin server list")?;
             if !resp.status().is_success() {
                 bail!(
                     "joplin server returned {}: {}",
                     resp.status(),
-                    resp.text().await.unwrap_or_default()
+                    error_reply(resp, url, &[token]).await
                 );
             }
-            let v: serde_json::Value = resp.json().await?;
+            let v: serde_json::Value = resp.json().await.map_err(reqwest::Error::without_url)?;
             let items = v
                 .get("items")
                 .and_then(|i| i.as_array())
@@ -234,15 +236,20 @@ impl JoplinAdapter {
             token
         );
         let client = token_client()?;
-        let resp = client.get(&req_url).send().await?;
+        let resp = client
+            .get(&req_url)
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url)
+            .context("joplin server fetch")?;
         if !resp.status().is_success() {
             bail!(
                 "joplin fetch failed {}: {}",
                 resp.status(),
-                resp.text().await.unwrap_or_default()
+                error_reply(resp, url, &[token]).await
             );
         }
-        let v: serde_json::Value = resp.json().await?;
+        let v: serde_json::Value = resp.json().await.map_err(reqwest::Error::without_url)?;
         Ok(v.get("body")
             .and_then(|x| x.as_str())
             .unwrap_or("")
@@ -251,7 +258,8 @@ impl JoplinAdapter {
 }
 
 /// The token is in the URL, so a followed redirect would hand it over as
-/// `Referer`.
+/// `Referer`. For the same reason every error from this client needs
+/// `without_url`: sync stores the text in the source's YAML.
 fn token_client() -> reqwest::Result<reqwest::Client> {
     reqwest::Client::builder()
         .redirect(mur_agent_runtime::sandbox::reqwest_guard::same_origin_redirect_policy())
@@ -412,6 +420,89 @@ mod tests {
         match &doc.body {
             DocumentBody::Markdown(s) => assert!(s.contains("# h1")),
             _ => panic!("expected markdown"),
+        }
+    }
+
+    const TOKEN: &str = "tok-must-not-leak";
+
+    fn server_adapter(addr: std::net::SocketAddr) -> JoplinAdapter {
+        JoplinAdapter {
+            id: "joplin:test".into(),
+            mode: JoplinMode::Server {
+                url: format!("http://{addr}"),
+                token: TOKEN.into(),
+            },
+            weight: 1.0,
+        }
+    }
+
+    fn doc_ref() -> DocRef {
+        DocRef {
+            external_id: "n1".into(),
+            title: None,
+            updated_at: Utc::now(),
+        }
+    }
+
+    /// Every rendering a caller may log or store.
+    fn assert_no_token(err: &anyhow::Error) {
+        for text in [format!("{err}"), format!("{err:#}"), format!("{err:?}")] {
+            assert!(!text.contains(TOKEN), "{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_connection_does_not_show_the_token() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let adapter = server_adapter(l.local_addr().unwrap());
+        drop(l);
+        assert_no_token(&adapter.list_documents(None).await.unwrap_err());
+        assert_no_token(&adapter.fetch(&doc_ref()).await.unwrap_err());
+    }
+
+    /// A proxy's error page often repeats the URL it was asked for.
+    #[tokio::test]
+    async fn an_error_page_that_repeats_the_url_does_not_show_the_token() {
+        use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::any};
+        let server = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(|r: &Request| {
+                ResponseTemplate::new(502).set_body_string(format!("bad gateway: {}", r.url))
+            })
+            .mount(&server)
+            .await;
+        let adapter = server_adapter(*server.address());
+        for err in [
+            adapter.list_documents(None).await.unwrap_err(),
+            adapter.fetch(&doc_ref()).await.unwrap_err(),
+        ] {
+            assert_no_token(&err);
+            let text = err.to_string();
+            assert!(text.contains("bad gateway"), "lost the reason: {text}");
+        }
+    }
+
+    /// A proxy that shortens the URL shows only the first part of the token.
+    #[tokio::test]
+    async fn an_error_page_that_cuts_the_url_short_does_not_show_part_of_the_token() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::any};
+        let part = &TOKEN[..TOKEN.len() - 3];
+        let server = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(
+                ResponseTemplate::new(502)
+                    .set_body_string(format!("bad gateway: ?token={part}...")),
+            )
+            .mount(&server)
+            .await;
+        let adapter = server_adapter(*server.address());
+        for err in [
+            adapter.list_documents(None).await.unwrap_err(),
+            adapter.fetch(&doc_ref()).await.unwrap_err(),
+        ] {
+            let text = format!("{err:?}");
+            assert!(!text.contains(part), "{text}");
+            assert!(text.contains("bad gateway"), "lost the reason: {text}");
         }
     }
 }

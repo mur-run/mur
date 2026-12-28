@@ -152,6 +152,7 @@ async fn esc_in_hitl_modal_denies_and_leaves_pause_flag() {
         reviewer_eligible: false,
         reviewer_ineligible: None,
         track_root: None,
+        call: serde_json::Value::Null,
     });
 
     handle_event(&mut app, esc(), &tx()).await;

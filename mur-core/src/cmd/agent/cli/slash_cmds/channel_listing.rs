@@ -2,9 +2,49 @@
 //! it can only follow, and the refusal when a run is named without `--follow`.
 
 use super::{
-    CHANNEL_LOOKUP_LIMIT, ChannelRef, FIRST_ORDINAL, NO_ORDINAL, channel_line, persist, resolve,
+    App, CHANNEL_LOOKUP_LIMIT, ChannelRef, FIRST_ORDINAL, NO_ORDINAL, channel_line, id_starts_with,
+    persist, resolve,
 };
 use std::path::Path;
+
+/// Whether `target` could name the channel `id` numbered `ordinal`. Narrows
+/// the index before any channel is read; [`resolve`] still picks the winner.
+pub(super) fn may_name(target: &ChannelRef, id: &str, ordinal: u64) -> bool {
+    match target {
+        ChannelRef::Ordinal(n) => ordinal == *n,
+        ChannelRef::IdPrefix(p) => id_starts_with(id, p),
+        ChannelRef::OrdinalOrId(n) => ordinal == *n || id_starts_with(id, &n.to_string()),
+        ChannelRef::Malformed(_) => false,
+    }
+}
+
+/// The conversations `target` could name, however old they are.
+pub(super) fn switchable(
+    app: &App,
+    target: &ChannelRef,
+) -> anyhow::Result<Vec<persist::SessionInfo>> {
+    persist::find(
+        &app.home,
+        &app.agent,
+        CHANNEL_LOOKUP_LIMIT,
+        persist::switchable(&app.home),
+        |id, n| may_name(target, id, n),
+    )
+}
+
+/// [`switchable`] for `--follow`: channels of any purpose.
+pub(super) fn followable(
+    app: &App,
+    target: &ChannelRef,
+) -> anyhow::Result<Vec<persist::SessionInfo>> {
+    persist::find(
+        &app.home,
+        &app.agent,
+        CHANNEL_LOOKUP_LIMIT,
+        mur_channel::purpose::has_agent,
+        |id, n| may_name(target, id, n),
+    )
+}
 
 /// One row of the run section of the `/channels` listing. Counts events, not
 /// turns: nobody takes turns in a run.
@@ -54,14 +94,15 @@ pub(in crate::cmd::agent::cli) fn listing(
 fn typed(target: &ChannelRef) -> String {
     match target {
         ChannelRef::Ordinal(n) => n.to_string(),
+        ChannelRef::OrdinalOrId(n) => format!("#{n}"),
         ChannelRef::IdPrefix(p) => format!("#{p}"),
         ChannelRef::Malformed(w) => w.clone(),
     }
 }
 
-/// The refusal for `/channels <target>` when `target` names a run: say what
-/// it is and give the command that works. `None` when it names no run, so the
-/// caller's ordinary "no channel" message stands.
+/// The refusal for `/channels <target>` when `target` names a run or an
+/// agent's log: say what it is and give the command that works. `None` when it
+/// names neither, so the caller's ordinary "no channel" message stands.
 ///
 /// Without this a number read off the run section answers "no channel N —
 /// /channels to list", and the listing it points at shows channel N.
@@ -70,10 +111,25 @@ pub(in crate::cmd::agent::cli) fn follow_only_msg(
     agent: &str,
     target: &ChannelRef,
 ) -> Option<String> {
-    let runs = persist::list_runs(home, agent, CHANNEL_LOOKUP_LIMIT).ok()?;
-    resolve(&runs, target).ok()?;
+    let logs = mur_channel::agent_log::AgentLogs::read(home);
+    let found = persist::find(
+        home,
+        agent,
+        CHANNEL_LOOKUP_LIMIT,
+        |ch, agent| {
+            mur_channel::purpose::is_run_with(ch, agent)
+                || (logs.get(&ch.id).is_some() && mur_channel::purpose::has_agent(ch, agent))
+        },
+        |id, n| may_name(target, id, n),
+    )
+    .ok()?;
+    let hit = resolve(&found, target).ok()?;
+    let what = match logs.get(&hit.id) {
+        Some(log) => format!("an agent's {}", log.label()),
+        None => "a fleet or workflow run".to_string(),
+    };
     let t = typed(target);
     Some(format!(
-        "{t} is a fleet or workflow run — follow it, a pane cannot switch to one: /channels {t} --follow"
+        "{t} is {what} — follow it, a pane cannot switch to one: /channels {t} --follow"
     ))
 }

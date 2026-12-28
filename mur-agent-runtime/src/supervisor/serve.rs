@@ -12,13 +12,9 @@ use crate::transport::tcp::serve_tcp_listener;
 #[cfg(unix)]
 use crate::transport::unix_socket::serve_unix_listener_reporting;
 use crate::transport::webhook;
-use crate::watch_scheduler::WatchScheduler;
 use anyhow::Context;
 use mur_common::agent::LockTransports;
-use std::collections::HashMap;
 use std::sync::Arc;
-use tokio::sync::Mutex;
-use tokio::sync::oneshot;
 use tracing::{info, warn};
 
 /// Everything after the seal, inside the runtime.
@@ -106,8 +102,7 @@ pub(super) async fn serve(boot: boot::Boot) -> anyhow::Result<()> {
         .map_err(|e| anyhow::anyhow!("supervisor refusing LLM construction: {e}"))?;
     // `llm_for_companion` carries the real LLM client (None when echo/stub) so
     // the companion subsystem can share the same provider without a second dial.
-    let pending_approvals: Arc<Mutex<HashMap<String, oneshot::Sender<crate::hitl::HitlDecision>>>> =
-        Arc::new(Mutex::new(HashMap::new()));
+    let pending_approvals: crate::hitl::HitlApprovals = Default::default();
     let hitl_timeout_secs = profile.inner.hitl.timeout_secs;
     for line in stale_cap_warnings(&profile.inner.hitl).into_iter().chain(
         mur_common::hitl::floor_waiver::waiver_warnings(&profile.inner.entitlements.tools),
@@ -125,6 +120,16 @@ pub(super) async fn serve(boot: boot::Boot) -> anyhow::Result<()> {
         p.attach_events(denied_tx);
     }
     let egress_for_grants = egress_proxy.clone();
+    let watch = Arc::new(crate::watch::CoWatch::new(
+        Arc::new(crate::watch::LiveWorld::new(
+            mur_home.clone(),
+            agent_home.clone(),
+            profile.inner.name.clone(),
+            identity.clone(),
+            profile.inner.identity.key_version,
+        )?),
+        profile.inner.companion.locale.clone(),
+    ));
     let (runner, llm_for_companion, mcp_pool, model_switch) =
         crate::supervisor_runner::build_provider_runner(
             force_echo,
@@ -147,6 +152,7 @@ pub(super) async fn serve(boot: boot::Boot) -> anyhow::Result<()> {
             enforcing,
             &boot_cfg,
             ssh_child,
+            watch.clone(),
         )
         .await?;
     runner.attach_live(live.clone());
@@ -403,17 +409,8 @@ pub(super) async fn serve(boot: boot::Boot) -> anyhow::Result<()> {
         );
     }
 
-    // 8d-bis. Proactive co-watching scheduler (spec §6). Cheap when no session is
-    //         active (one file read per tick); only acts while watch.json is active.
-    {
-        let ws = WatchScheduler::new(
-            runner.clone(),
-            mur_home.to_path_buf(),
-            profile.inner.companion.proactive.quiet_hours.clone(),
-        );
-        transport_tasks.push(ws.spawn());
-        info!("WatchScheduler started");
-    }
+    // 8d-bis. Co-watching; idle until `watch_start`.
+    transport_tasks.push(crate::watch::spawn(watch));
 
     // 8e. E3 — agent-side sleep cycle: flush evidence outbox + pull snapshot.
     {

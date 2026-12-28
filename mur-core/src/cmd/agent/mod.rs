@@ -118,7 +118,7 @@ pub use effort::cmd_effort;
 pub use export::cmd_export;
 pub use hitl_baseline::cmd_hitl_baseline;
 pub use hitl_memory::{cmd_hitl_forget, cmd_hitl_list};
-pub use hitl_pending::{cmd_hitl_answer, cmd_hitl_pending};
+pub use hitl_pending::{cmd_hitl_approve, cmd_hitl_deny, cmd_hitl_pending};
 pub use hitl_releases::cmd_hitl_releases;
 #[allow(unused_imports)]
 pub use hub::cmd_migrate_to_hub;

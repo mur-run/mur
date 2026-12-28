@@ -5,6 +5,7 @@
 //! silently migrates data produces changes nobody can audit. On-disk correction
 //! is the explicit `mur channel backfill-purpose` command.
 
+use crate::agent_log::AgentLogs;
 use mur_common::channel::{Channel, ChannelActor, ChannelPurpose};
 
 /// Legacy titles created by `create_for_workflow` before purposes existed.
@@ -42,14 +43,19 @@ pub fn has_agent(ch: &Channel, agent: &str) -> bool {
 /// The single test every "continue my conversation" path shares (Hub, mobile,
 /// @mention routing, `murmur --resume`). A fleet or workflow run the agent
 /// takes part in is not one: it is usually newer than the last chat, and a
-/// line typed into it lands in the run's thread (#2515).
-pub fn is_conversation_with(ch: &Channel, agent: &str) -> bool {
-    effective_purpose(ch) == ChannelPurpose::Conversation && has_agent(ch, agent)
+/// line typed into it lands in the run's thread (#2515). Neither is one of
+/// `logs`: an agent's own log is stored as a conversation, and is often the
+/// newest channel the agent has (#3168).
+pub fn is_conversation_with(ch: &Channel, agent: &str, logs: &AgentLogs) -> bool {
+    effective_purpose(ch) == ChannelPurpose::Conversation
+        && has_agent(ch, agent)
+        && logs.get(&ch.id).is_none()
 }
 
 /// Whether `ch` is a fleet or workflow run `agent` takes part in: a channel
-/// it may watch and must never be attached to. The complement of
-/// [`is_conversation_with`] among the channels `agent` is in.
+/// it may watch and must never be attached to. Among the channels `agent` is
+/// in, every one is a run, a conversation ([`is_conversation_with`]) or an
+/// agent's log.
 pub fn is_run_with(ch: &Channel, agent: &str) -> bool {
     effective_purpose(ch) != ChannelPurpose::Conversation && has_agent(ch, agent)
 }
@@ -122,7 +128,7 @@ mod tests {
         ] {
             assert_ne!(
                 is_run_with(&ch, "qa"),
-                is_conversation_with(&ch, "qa"),
+                is_conversation_with(&ch, "qa", &AgentLogs::default()),
                 "{}",
                 ch.id
             );
@@ -130,7 +136,11 @@ mod tests {
         // Not a participant: neither, whatever the purpose.
         let outsider = legacy("fleet-projectx", "fleet: projectx");
         assert!(!is_run_with(&outsider, "qa"));
-        assert!(!is_conversation_with(&outsider, "qa"));
+        assert!(!is_conversation_with(
+            &outsider,
+            "qa",
+            &AgentLogs::default()
+        ));
     }
 
     #[test]

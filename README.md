@@ -234,6 +234,11 @@ can read only the files the agent may read:
 mur agent perm allow-vlc coach                  # asks you for a literal yes; restart to apply
 ```
 
+Then ask it to watch along ("watch this with me"). When the scene changes, a
+short comment from the local model appears in the chat, at most one every two
+and a half minutes unless you ask for another pace. Comments are in the
+language you chat in. Say "shh" (or 「噓」) to mute it.
+
 → [Security and permissions](docs/guide/security.md)
 
 ### 17:00 · Wherever you are.
@@ -244,6 +249,10 @@ local network with `mur agent pair`. Reach it from Slack, Telegram, Jira or a
 signed [webhook](docs/cookbook/c5-webhook.md) (its HMAC secret in the keychain,
 an env var or a file), or let the starling sit on your screen as a desktop pet.
 The Hub UI speaks English, 繁體中文 and 简体中文.
+
+Leave a chat open in the terminal and it keeps up: a reminder delivered to that
+conversation, or a message you send in it from the Hub or another window, shows
+up by itself.
 
 → [Be everywhere you are](docs/guide/agents-and-sharing.md#-be-everywhere-you-are)
 

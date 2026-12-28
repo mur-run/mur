@@ -710,3 +710,15 @@ async fn off_refuses_remote_connect() {
     assert!(!proxy_only.network_off());
     assert!(!SandboxPolicy::default().network_off(), "Unrestricted");
 }
+
+/// A remote entry's URL may carry its key; the error is logged.
+#[tokio::test]
+async fn a_failed_connection_names_the_host_but_not_the_key() {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", l.local_addr().unwrap());
+    drop(l);
+    let c = client_for(&format!("{origin}/mcp?key=k-must-not-leak"), None, None).await;
+    let text = c.list_tools().await.unwrap_err().to_string();
+    assert!(!text.contains("k-must-not-leak"), "{text}");
+    assert!(text.contains(&origin), "{text}");
+}

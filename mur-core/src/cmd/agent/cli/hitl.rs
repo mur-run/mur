@@ -149,6 +149,49 @@ pub(super) fn commit_hitl_choice(app: &mut App, tx: &mpsc::Sender<StreamMsg>) {
     }
 }
 
+/// What was on screen when the operator moved the menu cursor. Enter may
+/// answer over a draft only while this still matches, so a new card, more
+/// typing or a paste each make the choice stale without having to reset it.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct HitlPick {
+    hitl_id: String,
+    draft: String,
+    image: bool,
+}
+
+fn current_pick(app: &App) -> Option<HitlPick> {
+    app.hitl.as_ref().map(|r| HitlPick {
+        hitl_id: r.hitl_id.clone(),
+        draft: app.input_text(),
+        image: app.pending_image.is_some(),
+    })
+}
+
+/// Whether the operator is mid-message. A staged image counts: the next key is
+/// its caption, not an answer to the card.
+fn has_draft(app: &App) -> bool {
+    !app.input_text().is_empty() || app.pending_image.is_some()
+}
+
+/// Enter on an open card. The card opens with the cursor on `Yes`, so with a
+/// message in the composer an Enter meant to send it would approve the call.
+/// It answers only when the composer is empty, a row was chosen for this card
+/// and draft, or the cursor is on "No" (where the draft is the reason).
+fn enter_on_card(app: &mut App, tx: &mpsc::Sender<StreamMsg>) {
+    let on_no = Some(app.hitl_selected) == deny_row(app);
+    if !has_draft(app) || on_no || (app.hitl_pick.is_some() && app.hitl_pick == current_pick(app)) {
+        return commit_hitl_choice(app, tx);
+    }
+    let id = app.hitl.as_ref().map(|r| r.hitl_id.clone());
+    if app.hitl_enter_hinted != id {
+        app.hitl_enter_hinted = id;
+        app.push_warn(
+            "not sent, and nothing approved — an approval is waiting: \
+             ↑/↓ then Enter answers it, Esc denies it",
+        );
+    }
+}
+
 /// The "No" row promises `send "…" as the reason`, so keep the promise: what
 /// the composer holds goes to the still-running turn as a steer, right behind
 /// the denial. It used to stay in the composer, unsent, until a second Enter.
@@ -281,6 +324,56 @@ pub(super) fn extend_hitl(
     app.needs_full_redraw = true;
 }
 
+/// Whether this session answers a gate itself, and by which lane.
+pub(super) struct AutoLane {
+    pub auto: bool,
+    /// The read lane applied: its card is tagged even when another lane did too.
+    pub read_auto: bool,
+}
+
+/// Decide [`AutoLane`] for `req`. The one place the ceiling is applied, for the
+/// turn in front and for a backgrounded one alike.
+pub(super) fn auto_lane(app: &App, req: &stream::HitlRequest) -> AutoLane {
+    // Session auto-approval: `/auto`/`--auto` covers every tool; the
+    // modal's [a] key covers a single tool name.
+    // Read lane: auto-approves read-only tools (`--no-auto-reads` off).
+    // `read_file` is read-only by construction (a dedicated read
+    // tool, sandbox-enforced); bash needs a provably read-only
+    // command. Reads never ask, mirroring Claude Code — the gate
+    // that used to hit every read_file bought zero safety: an
+    // approved `bash cat` could read the same files anyway, so the
+    // prompt was friction that trained blind approval.
+    // #008: the session lane is STANDING, unattended authority, so it
+    // is bounded by the same ceiling as a config grant —
+    // `tier_may_be_granted`, capped at Write, which gate A already
+    // consults (`mur-core/src/hitl/gate.rs:82`). Until now gate B had
+    // no tier at all, so `/auto` (and, since #1228, the default
+    // session) answered `rm -rf`, `curl`, `sudo` and `git push
+    // --force` with nobody in the loop. The ceiling gates all three
+    // auto lanes at once; none of them can reach past it.
+    let tier = req.tier();
+    let within_ceiling = mur_common::hitl::tier_may_be_granted(tier);
+    let read_auto = within_ceiling
+        && app.auto_reads
+        && bash_class::is_readonly_call(&req.tool_name, Some(&req.tool_input));
+    // A destination scope is its OWN proof and so is not bounded by
+    // the tier ceiling: `tier_may_be_granted` is a check on a tier
+    // guessed from a command head, while a scope is a parsed, one-hop,
+    // read-only-at-both-ends command. Refusing to honour a grant the
+    // operator was explicitly offered — which is what the ceiling did
+    // to every `ssh … tail`, silently — is not a safety property, it
+    // is the prompt storm that trains blind approval. A scope is only
+    // ever minted for reads (`dest::classify_bash`); writes and second
+    // hops return `None` and keep asking.
+    let scoped_auto = dest::grant_for(&req.tool_name, Some(&req.tool_input), tier)
+        .key()
+        .is_some_and(|k| app.session_tool_allow.contains(&k));
+    let auto = scoped_auto
+        || (within_ceiling
+            && (app.auto_approve || app.session_tool_allow.contains(&req.tool_name) || read_auto));
+    AutoLane { auto, read_auto }
+}
+
 /// The slot emptied (decision, timeout, or auto-approval): show the next
 /// queued gate, if any. Runs after every event or stream message, so a gate
 /// answered by keypress promotes its successor on the same tick.
@@ -310,6 +403,7 @@ pub(super) fn decide_hitl_with_note(
         }
         let (h, a) = (app.home.clone(), app.agent.clone());
         let (id, tool) = (req.hitl_id.clone(), req.tool_name.clone());
+        let shown = req.shown();
         let task_id = app.current_task_id.clone();
         // Capture the user's last message before the spawn so an expired
         // approval (#8) can offer a one-key re-run of the stranded request.
@@ -329,7 +423,7 @@ pub(super) fn decide_hitl_with_note(
             mur_common::hitl::surface::CLI_SURFACE
         };
         tokio::spawn(async move {
-            let out = match respond_hitl(h, a, id, allow, surface).await {
+            let out = match respond_hitl(h, a, id, allow, surface, shown).await {
                 Ok(()) => on_accepted.map(StreamMsg::Denied),
                 Err(e) => {
                     let msg = format!("{e:#}");
@@ -426,7 +520,7 @@ pub(super) fn denial_line(tool: &str, input: &serde_json::Value, width: u16) -> 
 /// silently swallowed while the modal is up.
 ///
 /// Decision LETTERS only count while the composer is empty. Once the
-/// operator has typed anything they are writing a message, not
+/// operator has typed anything or pasted an image they are writing a message, not
 /// answering the gate, and `y`/`a`/`n` are ordinary characters —
 /// before this guard, sending "modal" while a gate was open ate the
 /// `a`, approved the call, AND added the tool to
@@ -447,7 +541,7 @@ pub(super) fn handle_hitl_key(
     // answer and its digit still denies at once.
     let deny_row = deny_row(app).filter(|_| app.hitl_origin != HitlOrigin::Review);
     let on_deny = Some(app.hitl_selected) == deny_row;
-    let shortcuts = app.input_text().is_empty() && !on_deny;
+    let shortcuts = !has_draft(app) && !on_deny;
     match key.code {
         KeyCode::Char('d') if ctrl => request_quit(app, tx),
         KeyCode::Char('c') if ctrl => decide_hitl(app, tx, false),
@@ -471,16 +565,19 @@ pub(super) fn handle_hitl_key(
         KeyCode::Char('o') if ctrl => scrollback_dump(app),
         KeyCode::Char('y') | KeyCode::Char('Y') if shortcuts => decide_hitl(app, tx, true),
         // The menu replaces the old two-press `a`/`A` dance. Arrows
-        // and Enter cannot collide with typed text, so they stay
-        // live even while the composer holds a message — a denial
-        // can carry that message along. Only the digit shortcuts
+        // cannot collide with typed text, so they stay live even while
+        // the composer holds a message — a denial can carry that message
+        // along. Enter CAN collide (it also sends), so over a draft it
+        // needs an arrow first: see `enter_on_card`. The digit shortcuts
         // step aside and type when the composer is non-empty.
         KeyCode::Up => {
             app.hitl_selected = app.hitl_selected.saturating_sub(1);
+            app.hitl_pick = current_pick(app);
         }
         KeyCode::Down => {
             app.hitl_selected =
                 (app.hitl_selected + 1).min(ui::hitl_choices(app.hitl_origin).len() - 1);
+            app.hitl_pick = current_pick(app);
         }
         // Tab, and the "No" row's own digit, move the cursor there WITHOUT
         // deciding, so the reason can be typed next. Enter then denies with
@@ -499,7 +596,7 @@ pub(super) fn handle_hitl_key(
                 commit_hitl_choice(app, tx);
             }
         }
-        KeyCode::Enter => commit_hitl_choice(app, tx),
+        KeyCode::Enter => enter_on_card(app, tx),
         KeyCode::Char('n') | KeyCode::Char('N') if shortcuts => decide_hitl(app, tx, false),
         KeyCode::Esc => decide_hitl(app, tx, false),
         _ => {

@@ -88,3 +88,32 @@ async fn disabled_when_agent_runtime_flag_off() {
         .unwrap();
     assert!(patch.replace_output.is_none());
 }
+
+/// Same output, default config: whole for a model with room, offloaded for one
+/// it would crowd.
+#[tokio::test]
+async fn the_models_window_decides_whether_a_mid_size_output_is_offloaded() {
+    const SMALL_WINDOW: u64 = 32_000;
+    let results: Vec<_> = (0..400)
+        .map(|i| json!({"file": format!("f{i}.rs"), "score": 0.5}))
+        .collect();
+    let result = ToolResult {
+        call_id: "test-call".into(),
+        ok: true,
+        output: json!({"results": results}),
+        duration_ms: 1,
+    };
+    let call = ToolCall::test("project.search", json!({}));
+    let cancel = CancellationToken::new();
+    for (window, offloads) in [(None, false), (Some(SMALL_WINDOW), true)] {
+        let dir = TempDir::new().unwrap();
+        let hook = CompressHook::new(dir.path().join("compress"), CompressConfig::default())
+            .with_context_window(window);
+        let ctx = HookCtx::for_test_with_home(dir.path().to_path_buf(), 1);
+        let patch = hook
+            .post_tool_use(&ctx, &call, &result, &cancel)
+            .await
+            .unwrap();
+        assert_eq!(patch.replace_output.is_some(), offloads, "{window:?}");
+    }
+}

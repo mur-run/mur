@@ -145,6 +145,59 @@ async fn a_subscriber_gets_the_task_then_live_events_and_the_end() {
     );
 }
 
+/// A subscriber that reads slowly can still be writing when the turn's id is
+/// released and reused. The end it reports is its own turn's.
+#[tokio::test]
+async fn a_slow_subscriber_reports_its_turns_spend_once_the_id_is_reused() {
+    const ID: &str = "t-reused";
+    let reached = Arc::new(Notify::new());
+    let open = Arc::new(Notify::new());
+    let runner = runner_with(Gated {
+        reached: reached.clone(),
+        open: open.clone(),
+    });
+    let start = || {
+        let (tx, rx) = mpsc::channel(64);
+        let h = SendStreamingMessageHandler::new(MessageSendHandler::new(runner.clone()));
+        let turn =
+            tokio::spawn(
+                async move { h.handle(Some(send_params(ID)), &v1_ctx(Some(tx), 1)).await },
+            );
+        (turn, rx)
+    };
+
+    let (first, _first_rx) = start();
+    reached.notified().await;
+    // Room for one frame: unread, it stops the subscriber before its last.
+    let (stx, mut srx) = mpsc::channel(1);
+    let sub = SubscribeToTaskHandler::new(runner.clone());
+    let follow = tokio::spawn(async move {
+        sub.handle(Some(json!({ "id": ID })), &v1_ctx(Some(stx), 2))
+            .await
+    });
+    srx.recv().await.expect("opening frame");
+    open.notify_one();
+    first.await.unwrap().expect("the first turn ends");
+
+    let (second, _second_rx) = start();
+    reached.notified().await;
+    assert_eq!(runner.get_usage(ID), None, "the second turn took the id");
+    assert!(
+        !follow.is_finished(),
+        "still writing the first turn's frames"
+    );
+
+    while srx.recv().await.is_some() {}
+    let last = follow.await.unwrap().expect("subscription ends cleanly");
+    let update = &last["statusUpdate"];
+    assert_eq!(update["status"]["state"], "TASK_STATE_COMPLETED");
+    assert_eq!(update["metadata"]["usage"]["input_tokens"], 3, "{last}");
+    assert_eq!(update["metadata"]["usage"]["output_tokens"], 2, "{last}");
+
+    open.notify_one();
+    second.await.unwrap().expect("the second turn ends");
+}
+
 /// Ends the turn at once, so the task is over before anyone subscribes.
 struct Quick;
 

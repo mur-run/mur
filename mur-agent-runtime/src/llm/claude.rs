@@ -53,7 +53,12 @@ impl ClaudeClient {
         let base = entry.base_url.as_deref().ok_or_else(|| {
             LlmError::Http("claude entry needs base_url (http://127.0.0.1:<port>/v1)".into())
         })?;
-        Self::with_http_client(base.to_string(), entry.model.clone(), http)
+        let client = Self::with_http_client(base.to_string(), entry.model.clone(), http)?;
+        Ok(Self {
+            inner: client
+                .inner
+                .with_cache_ttl(entry.cache_ttl.unwrap_or_default()),
+        })
     }
 }
 

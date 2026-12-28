@@ -9,7 +9,7 @@ pub const SHORT_SHA: &str = env!("MUR_GIT_SHA");
 /// method (added method, changed params/result contract). Carried in
 /// `running.lock` AgentCard; dial refuses a method whose
 /// `method_min_proto` exceeds the peer's advertised proto.
-pub const A2A_PROTO_VERSION: u32 = 9;
+pub const A2A_PROTO_VERSION: u32 = 10;
 
 /// The first proto whose runtimes emit `turn/heartbeat` (spec 2026-09-12
 /// execution-limits §3.6). The dial gives such a peer a 90 s idle timeout.
@@ -45,6 +45,11 @@ pub const HITL_SHADOW_SKIP_MIN_PROTO: u32 = 8;
 /// spec, decision A1).
 pub const V1_STREAMING_MIN_PROTO: u32 = 9;
 
+/// The first proto whose runtimes hold the replaced approval token and take a
+/// proof on an approval answer. Everything signed with that token needs it: an
+/// older runtime would refuse the call as a home mismatch.
+pub const APPROVAL_TOKEN_V2_MIN_PROTO: u32 = 10;
+
 /// Name of the A2A v1 streaming send method, shared by its handler and its
 /// dialers.
 pub const SEND_STREAMING_MESSAGE_METHOD: &str = "SendStreamingMessage";
@@ -66,8 +71,8 @@ pub fn method_min_proto(method: &str) -> u32 {
         SEND_STREAMING_MESSAGE_METHOD | SUBSCRIBE_TO_TASK_METHOD => V1_STREAMING_MIN_PROTO,
         _ => 0,
     };
-    if crate::owner_call::is_owner_method(method) {
-        introduced.max(OWNER_PROOF_V2_MIN_PROTO)
+    if crate::owner_call::is_owner_method(method) || crate::owner_call::is_answer_method(method) {
+        introduced.max(APPROVAL_TOKEN_V2_MIN_PROTO)
     } else {
         introduced
     }
@@ -97,15 +102,7 @@ mod tests {
         const { assert!(A2A_PROTO_VERSION >= HITL_PARK_MIN_PROTO) };
         assert_eq!(method_min_proto(CHANNEL_CONSULT_METHOD), CONSULT_MIN_PROTO);
         const { assert!(A2A_PROTO_VERSION >= CONSULT_MIN_PROTO) };
-        assert_eq!(
-            method_min_proto(crate::hitl::HITL_SHADOW_VERDICT_METHOD),
-            HITL_SHADOW_MIN_PROTO
-        );
         const { assert!(A2A_PROTO_VERSION >= HITL_SHADOW_MIN_PROTO) };
-        assert_eq!(
-            method_min_proto(crate::hitl::HITL_SHADOW_SKIP_METHOD),
-            HITL_SHADOW_SKIP_MIN_PROTO
-        );
         const { assert!(A2A_PROTO_VERSION >= HITL_SHADOW_SKIP_MIN_PROTO) };
         assert_eq!(
             method_min_proto(SEND_STREAMING_MESSAGE_METHOD),
@@ -116,21 +113,17 @@ mod tests {
         const { assert!(A2A_PROTO_VERSION >= 1) };
     }
 
-    /// #2498: an owner call carries a v2 proof, which a runtime below
-    /// `OWNER_PROOF_V2_MIN_PROTO` cannot read; the gate must cover every
-    /// owner method, including those an earlier proto introduced.
+    /// Everything signed with the approval token needs a runtime that holds
+    /// the replaced one, including methods an earlier proto introduced.
     #[test]
-    fn every_owner_method_needs_the_v2_proof_proto() {
-        const { assert!(A2A_PROTO_VERSION >= OWNER_PROOF_V2_MIN_PROTO) };
-        const { assert!(OWNER_PROOF_V2_MIN_PROTO > HITL_SHADOW_MIN_PROTO) };
-        for m in crate::owner_call::OWNER_METHODS {
-            assert!(method_min_proto(m) >= OWNER_PROOF_V2_MIN_PROTO, "{m}");
+    fn every_signed_method_needs_the_replaced_token() {
+        const { assert!(A2A_PROTO_VERSION >= APPROVAL_TOKEN_V2_MIN_PROTO) };
+        const { assert!(APPROVAL_TOKEN_V2_MIN_PROTO > V1_STREAMING_MIN_PROTO) };
+        const { assert!(APPROVAL_TOKEN_V2_MIN_PROTO > OWNER_PROOF_V2_MIN_PROTO) };
+        use crate::owner_call::{ANSWER_METHODS, OWNER_METHODS};
+        for m in OWNER_METHODS.iter().chain(ANSWER_METHODS) {
+            assert!(method_min_proto(m) >= APPROVAL_TOKEN_V2_MIN_PROTO, "{m}");
         }
-        // An owner method added later keeps its own, higher gate.
-        assert_eq!(
-            method_min_proto(SUBSCRIBE_TO_TASK_METHOD),
-            V1_STREAMING_MIN_PROTO
-        );
         // Peer-facing methods keep the proto that introduced them.
         assert_eq!(method_min_proto(CHANNEL_CONSULT_METHOD), CONSULT_MIN_PROTO);
         assert_eq!(method_min_proto("message/send"), 0);

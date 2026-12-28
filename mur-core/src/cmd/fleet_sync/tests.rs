@@ -113,6 +113,7 @@ fn build_fleet_skill_changes_skips_unchanged() {
             content_hash: ch,
             version: 1,
             events_tail: 0,
+            ..Default::default()
         },
     );
     let changes = build_fleet_skill_changes(dir.path(), &manifest).unwrap();
@@ -431,6 +432,7 @@ fn build_fleet_skill_changes_sends_delta_events_when_yaml_unchanged() {
             content_hash: content_hash.clone(),
             version: 1,
             events_tail: 3, // 3 events already pushed
+            ..Default::default()
         },
     );
 
@@ -490,6 +492,7 @@ fn build_fleet_skill_changes_sends_full_events_when_yaml_changed() {
             content_hash: "old-hash-different-from-new".into(),
             version: 1,
             events_tail: 1, // 1 event already pushed
+            ..Default::default()
         },
     );
     // Sanity: new_hash != old stored hash

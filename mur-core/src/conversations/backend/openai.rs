@@ -58,6 +58,11 @@ impl OpenAIBackend {
         Self::with_key(endpoint, None, timeout)
     }
 
+    /// `error` without this backend's key or the secrets in its endpoint.
+    fn mask(&self, error: BackendError) -> BackendError {
+        error.masked(&self.endpoint, self.api_key.as_deref())
+    }
+
     fn with_key(endpoint: &str, api_key: Option<String>, timeout: Duration) -> Self {
         // No redirects: a 307/308 re-sends the body, so a loopback server
         // could bounce the whole conversation to a remote host and defeat
@@ -101,9 +106,14 @@ struct ApiResponse {
     usage: ApiUsage,
 }
 
+/// `finish_reason` of a reply cut off at `max_tokens`.
+const FINISH_LENGTH: &str = "length";
+
 #[derive(Debug, Deserialize)]
 struct ApiChoice {
     message: ApiChoiceMessage,
+    #[serde(default)]
+    finish_reason: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -172,18 +182,20 @@ impl ChatBackend for OpenAIBackend {
             .json(&body)
             .send()
             .await
-            .map_err(|source| BackendError::Network {
-                provider: "openai",
-                source,
+            .map_err(|source| {
+                self.mask(BackendError::Network {
+                    provider: "openai",
+                    source,
+                })
             })?;
 
         let status = resp.status();
         if let Some(e) = BackendError::refused_redirect("openai", &resp) {
-            return Err(e.into());
+            return Err(self.mask(e).into());
         }
         if !status.is_success() {
             let raw_body = resp.text().await.unwrap_or_default();
-            return Err(map_error(status, &raw_body, req.model));
+            return Err(self.mask(map_error(status, &raw_body, req.model)).into());
         }
 
         let parsed: ApiResponse = resp.json().await.map_err(|e| BackendError::BadResponse {
@@ -197,9 +209,15 @@ impl ChatBackend for OpenAIBackend {
             .and_then(|c| c.message.content.clone())
             .unwrap_or_default();
 
+        let truncated = parsed
+            .choices
+            .first()
+            .is_some_and(|c| c.finish_reason.as_deref() == Some(FINISH_LENGTH));
+
         let cached = parsed.usage.prompt_tokens_details.cached_tokens;
         Ok(ChatResponse {
             text,
+            truncated,
             usage: Usage {
                 input_tokens: parsed.usage.prompt_tokens.saturating_sub(cached),
                 output_tokens: parsed.usage.completion_tokens,
@@ -221,30 +239,26 @@ impl ChatBackend for OpenAIBackend {
     }
 }
 
-fn map_error(status: reqwest::StatusCode, raw_body: &str, model: &str) -> anyhow::Error {
+fn map_error(status: reqwest::StatusCode, raw_body: &str, model: &str) -> BackendError {
     use reqwest::StatusCode;
     match status {
-        StatusCode::UNAUTHORIZED => BackendError::Unauthorized { provider: "openai" }.into(),
+        StatusCode::UNAUTHORIZED => BackendError::Unauthorized { provider: "openai" },
         StatusCode::TOO_MANY_REQUESTS => BackendError::RateLimited {
             provider: "openai",
             retry_after_secs: None,
-        }
-        .into(),
+        },
         StatusCode::NOT_FOUND => BackendError::ModelNotFound {
             provider: "openai",
             model: model.into(),
-        }
-        .into(),
+        },
         s if s.is_server_error() => BackendError::ServerError {
             provider: "openai",
             status: s.as_u16(),
-        }
-        .into(),
+        },
         _ => BackendError::BadResponse {
             provider: "openai",
             message: format!("HTTP {status}: {raw_body}"),
-        }
-        .into(),
+        },
     }
 }
 
@@ -292,6 +306,30 @@ mod tests {
         assert_eq!(r.usage.input_tokens, 4);
         assert_eq!(r.usage.output_tokens, 1);
         assert_eq!(r.usage.provider, "openai");
+    }
+
+    #[tokio::test]
+    async fn a_reply_cut_off_at_the_limit_is_flagged() {
+        for (body, truncated) in [
+            (
+                r#"{"choices":[{"message":{"content":"h"},"finish_reason":"length"}]}"#,
+                true,
+            ),
+            (
+                r#"{"choices":[{"message":{"content":"h"},"finish_reason":"stop"}]}"#,
+                false,
+            ),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/chat/completions"))
+                .respond_with(ResponseTemplate::new(200).set_body_string(body))
+                .mount(&server)
+                .await;
+            let b = OpenAIBackend::new(&server.uri(), "k", Duration::from_secs(5));
+            let r = b.generate(req("gpt-4o-mini", "hi")).await.unwrap();
+            assert_eq!(r.truncated, truncated, "{body}");
+        }
     }
 
     #[tokio::test]

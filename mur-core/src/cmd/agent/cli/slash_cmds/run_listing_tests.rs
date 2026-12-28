@@ -292,7 +292,7 @@ async fn the_label_of_a_followed_conversation_types_back_to_it() {
     let (other_id, handle) = (row.id.clone(), row.handle.clone());
     assert!(other_id.replace('-', "").starts_with(&handle), "{handle}");
 
-    // A whole UUID carries dashes, so it is an id only behind the `#`.
+    // The whole dashed id, as other commands print it.
     let text = type_line(&mut app, &format!("/channels #{other_id} --follow")).await;
 
     assert_eq!(followed(&app), Some(other_id.as_str()), "{text}");
@@ -306,4 +306,47 @@ async fn the_label_of_a_followed_conversation_types_back_to_it() {
         Some(other_id.as_str()),
         "typed back: {handle}"
     );
+}
+
+/// #3167: the status bar prints `#N`, so `#N` typed at `/channels` switches to
+/// that conversation. Goes through the composer, because the index is narrowed
+/// before `resolve` ever sees a row.
+#[tokio::test]
+async fn the_number_as_the_status_bar_prints_it_switches_to_that_conversation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = pane_with_a_run(tmp.path());
+    let mut other = Session::create(tmp.path(), AGENT).unwrap();
+    other.append("user", "another thread", None, &[]).unwrap();
+    let other_id = other.channel_id().unwrap().to_string();
+    let n = persist::list_recent(tmp.path(), AGENT, 10)
+        .unwrap()
+        .iter()
+        .find(|s| s.id == other_id)
+        .expect("the second conversation is listed")
+        .ordinal;
+    assert_ne!(app.session.channel_id(), Some(other_id.as_str()));
+
+    let text = type_line(&mut app, &format!("/channels #{n}")).await;
+
+    assert!(text.contains("switched to channel"), "{text}");
+    assert_eq!(app.session.channel_id(), Some(other_id.as_str()), "{text}");
+}
+
+/// `#N` reaches a run the same way a bare `N` does: with `--follow` it tails
+/// it, without it the refusal repeats the form that was typed.
+#[tokio::test]
+async fn a_run_number_behind_a_hash_follows_and_does_not_switch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = pane_with_a_run(tmp.path());
+    let n = run_number(tmp.path());
+
+    let refused = type_line(&mut app, &format!("/channels #{n}")).await;
+    assert!(
+        refused.contains(&format!("/channels #{n} --follow")),
+        "{refused}"
+    );
+    assert_eq!(followed(&app), None);
+
+    let text = type_line(&mut app, &format!("/channels #{n} --follow")).await;
+    assert_eq!(followed(&app), Some(FLEET_CHANNEL), "{text}");
 }
