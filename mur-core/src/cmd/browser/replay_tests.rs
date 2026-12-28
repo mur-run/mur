@@ -38,6 +38,7 @@ fn recorded() -> Run {
             step(2, &["role:link[name=\"Next\"]"]),
             step(3, &["role:button[name=\"Pay\"]"]),
         ],
+        missing: Vec::new(),
     }
 }
 

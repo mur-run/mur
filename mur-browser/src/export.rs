@@ -17,6 +17,7 @@ pub fn to_spec_ts(run: &Run) -> anyhow::Result<String> {
         "cannot export run {:?}: mode is automation, not test (no assertions to replay)",
         run.name
     );
+    run.ensure_complete()?;
 
     let mut out = String::new();
     out.push_str("import { test, expect } from '@playwright/test';\n\n");
@@ -79,7 +80,11 @@ fn render_step(step: &Step) -> anyhow::Result<String> {
         Action::Press => {
             let value = value
                 .ok_or_else(|| anyhow::anyhow!("step {} (press) has no key value", step.step))?;
-            format!("  await {}.press({value});\n", locator.unwrap())
+            // Recordings made before `press` dropped its locator still have one.
+            match step.locators.first() {
+                Some(l) => format!("  await {}.press({value});\n", locator_expr(l)),
+                None => format!("  await page.keyboard.press({value});\n"),
+            }
         }
         Action::Hover => format!("  await {}.hover();\n", locator.unwrap()),
         Action::AssertVisible => {
@@ -201,6 +206,7 @@ fn locator_expr(locator: &str) -> String {
         Ok(crate::locator::Locator::Css(css)) => {
             format!("page.locator('{}')", escape_ts_string(&css))
         }
+        Ok(crate::locator::Locator::Playwright(expr)) => format!("page.{expr}"),
         // A locator that fails to parse still needs to appear in the spec
         // rather than aborting the whole export; fall back to `.locator()`
         // with the raw string escaped.
@@ -235,6 +241,7 @@ mod tests {
             replayed_at: None,
             replay_count: 0,
             steps,
+            missing: Vec::new(),
         }
     }
 
@@ -286,6 +293,34 @@ mod tests {
         assert!(spec.contains("process.env.ACME_PASSWORD"));
         assert!(!spec.contains("{{secret:"));
         assert!(!spec.contains("acme/PASSWORD}}"));
+    }
+
+    #[test]
+    fn a_run_with_a_missing_step_is_not_exported() {
+        let mut run = run_with_steps(Mode::Test, vec![]);
+        run.missing.push(crate::recorder::MissingStep {
+            after_step: 0,
+            action: Action::Click,
+            reason: "no locator".into(),
+        });
+        let err = to_spec_ts(&run).unwrap_err().to_string();
+        assert!(err.contains("no locator"), "{err}");
+    }
+
+    /// It is already code: quoted, it would name an element that does not exist.
+    #[test]
+    fn playwright_locator_is_exported_as_the_code_it_is() {
+        let expr = "locator('div').filter({ hasText: 'Pear' }).getByRole('button')";
+        let mut click = step(1, Action::Click);
+        click.locators = vec![format!("playwright:{expr}")];
+
+        let run = run_with_steps(Mode::Test, vec![click]);
+        let spec = to_spec_ts(&run).expect("test-mode run exports");
+
+        assert!(
+            spec.contains(&format!("  await page.{expr}.click();\n")),
+            "{spec}"
+        );
     }
 
     #[test]

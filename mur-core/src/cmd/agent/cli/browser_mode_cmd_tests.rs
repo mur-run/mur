@@ -55,6 +55,12 @@ fn url_hosts_reads_only_http_urls() {
 }
 
 #[test]
+fn url_hosts_stops_at_full_width_punctuation() {
+    let args = s(&["https://example.com，確認標題", "https://example.org/a。"]);
+    assert_eq!(url_hosts(&args), s(&["example.com", "example.org"]));
+}
+
+#[test]
 fn explicit_profile_is_split_out_and_must_exist() {
     let have = [saved("deepseek", &["chat.deepseek.com"])];
     let plan = plan_turn(&s(&["automation", "--profile", "deepseek", "ask"]), &have).unwrap();

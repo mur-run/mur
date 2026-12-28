@@ -287,7 +287,7 @@ fn clue_token_sets(step: &Step, parsed: &[Locator]) -> Vec<BTreeSet<String>> {
         .filter_map(|l| match l {
             Locator::Role { name, .. } => name.as_deref(),
             Locator::Text(t) | Locator::Label(t) => Some(t.as_str()),
-            Locator::TestId(_) | Locator::Css(_) => None,
+            Locator::TestId(_) | Locator::Css(_) | Locator::Playwright(_) => None,
         })
         .collect();
     texts.push(&step.intent);

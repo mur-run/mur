@@ -1,5 +1,7 @@
 use super::*;
 
+mod missing;
+
 fn step(action: Action, locators: &[&str]) -> Step {
     Step {
         step: 1,
@@ -142,6 +144,7 @@ fn locator_for_verify_visible_uses_role_and_accessible_name() {
         replayed_at: None,
         replay_count: 0,
         steps: vec![],
+        missing: Vec::new(),
     });
     let req = tools_call(
         "browser_verify_element_visible",
@@ -170,6 +173,7 @@ fn locator_for_verify_visible_keeps_snapshot_fallbacks() {
         replayed_at: None,
         replay_count: 0,
         steps: vec![],
+        missing: Vec::new(),
     });
     hook.snapshot =
         crate::locator::parse_snapshot("- button \"Checkout\" [ref=e9] [data-testid=checkout]");
@@ -197,6 +201,7 @@ fn locator_for_accepts_target_as_ref() {
         replayed_at: None,
         replay_count: 0,
         steps: vec![],
+        missing: Vec::new(),
     });
     hook.snapshot = crate::locator::parse_snapshot("- button \"Add to cart\" [ref=e5]");
     let req = tools_call(
@@ -289,6 +294,7 @@ fn yaml_round_trip_matches_spec_shape() {
             Action::Fill,
             &["role:searchbox[name=\"搜尋\"]", "testid:search-input"],
         )],
+        missing: Vec::new(),
     };
     let y = to_yaml(&run).unwrap();
     assert!(y.contains("intent: 在搜尋框輸入 AirPods Pro"), "{y}");
@@ -318,6 +324,7 @@ fn record_hook_persists_successful_navigation_as_first_step() {
         replayed_at: None,
         replay_count: 0,
         steps: vec![],
+        missing: Vec::new(),
     });
     assert!(hook.run().steps.is_empty());
 }
@@ -365,6 +372,7 @@ async fn proxy_does_not_record_mcp_tool_failures() {
             replayed_at: None,
             replay_count: 0,
             steps: vec![],
+            missing: Vec::new(),
         },
         actions.clone(),
     );
@@ -427,6 +435,7 @@ async fn proxy_records_intent_and_successful_navigation_to_yaml() {
             replayed_at: None,
             replay_count: 0,
             steps: vec![],
+            missing: Vec::new(),
         },
         actions.clone(),
     );
@@ -510,6 +519,7 @@ async fn proxy_snapshot_then_click_records_stable_locator_candidates() {
             replayed_at: None,
             replay_count: 0,
             steps: vec![],
+            missing: Vec::new(),
         },
         actions.clone(),
     );
@@ -614,6 +624,7 @@ fn hook_with_snapshot(snapshot: &str) -> RecordHook {
         replayed_at: None,
         replay_count: 0,
         steps: vec![],
+        missing: Vec::new(),
     });
     hook.snapshot = crate::locator::parse_snapshot(snapshot);
     hook
@@ -631,7 +642,10 @@ fn ambiguous_ref_is_rejected_not_recorded_as_element_text() {
         serde_json::json!({"ref": "e2", "element": "Save"}),
     );
     assert!(hook.locator_for(&req).is_empty());
-    assert_eq!(hook.record_success(&req).unwrap_err(), Reject::NoLocator);
+    assert_eq!(
+        hook.record_success(&req, "", false).unwrap_err(),
+        Reject::NoLocator
+    );
     assert!(hook.run().steps.is_empty());
 }
 
@@ -642,7 +656,10 @@ fn ambiguous_target_is_rejected_too() {
         "browser_click",
         serde_json::json!({"target": "@e2", "element": "Save"}),
     );
-    assert_eq!(hook.record_success(&req).unwrap_err(), Reject::NoLocator);
+    assert_eq!(
+        hook.record_success(&req, "", false).unwrap_err(),
+        Reject::NoLocator
+    );
 }
 
 /// `{ role, accessibleName }` naming two nodes must not rebuild the role
@@ -655,7 +672,10 @@ fn ambiguous_role_and_name_is_rejected() {
         serde_json::json!({"role": "button", "accessibleName": "Save"}),
     );
     assert!(hook.locator_for(&req).is_empty());
-    assert_eq!(hook.record_success(&req).unwrap_err(), Reject::NoLocator);
+    assert_eq!(
+        hook.record_success(&req, "", false).unwrap_err(),
+        Reject::NoLocator
+    );
 }
 
 /// A role with no exactly-named node still goes through the uniqueness check
@@ -700,7 +720,7 @@ fn unique_ref_next_to_ambiguous_one_records() {
         "browser_click",
         serde_json::json!({"ref": "e3", "element": "Cancel"}),
     );
-    hook.record_success(&req).unwrap();
+    hook.record_success(&req, "", false).unwrap();
     assert_eq!(
         hook.run().steps[0].locators[0],
         "role:button[name=\"Cancel\"]"
@@ -730,6 +750,7 @@ fn recorded_assert_text_keeps_no_locators() {
         replayed_at: None,
         replay_count: 0,
         steps: vec![],
+        missing: Vec::new(),
     });
     hook.snapshot = crate::locator::parse_snapshot(
         "- generic [active] [ref=e1]: {\"email\":\"david@example.com\",\"name\":\"David\"}",
@@ -738,8 +759,40 @@ fn recorded_assert_text_keeps_no_locators() {
         "browser_verify_text_visible",
         serde_json::json!({"text": "david@example.com", "ref": "e1"}),
     );
-    hook.record_success(&req).unwrap();
+    hook.record_success(&req, "", false).unwrap();
     let step = &hook.run().steps[0];
     assert_eq!(step.action, Action::AssertText);
     assert!(step.locators.is_empty(), "{:?}", step.locators);
+}
+
+const ECHOED_CLICK: &str =
+    "### Ran Playwright code\n```js\nawait page.locator('#go').click();\n```";
+
+/// The agent's description is not on the page, so it must not be recorded
+/// when Playwright said which element it used.
+#[test]
+fn css_target_records_the_echoed_locator() {
+    let mut hook = hook_with_snapshot(TWO_SAVE_BUTTONS);
+    for target in ["#go", "e2"] {
+        let req = tools_call(
+            "browser_click",
+            serde_json::json!({"element": "the main action", "target": target}),
+        );
+        hook.record_success(&req, ECHOED_CLICK, false).unwrap();
+        let step = hook.run().steps.last().unwrap();
+        assert_eq!(step.locators, ["playwright:locator('#go')"]);
+    }
+}
+
+#[test]
+fn sensitive_value_is_recorded_as_a_placeholder() {
+    let mut hook = hook_with_snapshot("- textbox \"Password\" [ref=e1]");
+    let req = tools_call(
+        "browser_type",
+        serde_json::json!({"target": "e1", "text": "hunter2"}),
+    );
+    hook.record_success(&req, "", true).unwrap();
+    let yaml = to_yaml(hook.run()).unwrap();
+    assert!(!yaml.contains("hunter2"), "{yaml}");
+    assert!(yaml.contains("{{secret:ambiguous/PASSWORD}}"), "{yaml}");
 }

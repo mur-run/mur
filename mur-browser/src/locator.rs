@@ -8,11 +8,17 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Locator {
-    Role { role: String, name: Option<String> },
+    Role {
+        role: String,
+        name: Option<String>,
+    },
     TestId(String),
     Text(String),
     Label(String),
     Css(String),
+    /// A locator expression Playwright built itself, without `page.`, e.g.
+    /// `locator('div').filter({ hasText: 'Pear' }).getByRole('button')`.
+    Playwright(String),
 }
 
 impl Locator {
@@ -22,7 +28,14 @@ impl Locator {
     pub fn parse(s: &str) -> anyhow::Result<Self> {
         let s = s.trim();
         let (kind, body) = match s.split_once(':') {
-            Some((k, b)) if matches!(k, "role" | "testid" | "text" | "label" | "css") => (k, b),
+            Some((k, b))
+                if matches!(
+                    k,
+                    "role" | "testid" | "text" | "label" | "css" | "playwright"
+                ) =>
+            {
+                (k, b)
+            }
             Some((k, _)) => anyhow::bail!("unknown locator kind {k:?} in {s:?}"),
             None => ("css", s),
         };
@@ -44,6 +57,7 @@ impl Locator {
             "testid" => Locator::TestId(body.to_string()),
             "text" => Locator::Text(body.to_string()),
             "label" => Locator::Label(body.to_string()),
+            "playwright" => Locator::Playwright(body.to_string()),
             _ => Locator::Css(body.to_string()),
         })
     }
@@ -60,6 +74,7 @@ impl Locator {
             Locator::Text(s) => format!("text:{s}"),
             Locator::Label(s) => format!("label:{s}"),
             Locator::Css(s) => format!("css:{s}"),
+            Locator::Playwright(s) => format!("playwright:{s}"),
         }
     }
 }
@@ -252,8 +267,13 @@ fn matches(locator: &Locator, node: &SnapshotNode) -> bool {
         Locator::TestId(id) => node.test_id.as_deref() == Some(id),
         Locator::Text(text) => node.text.contains(text) || node.name.contains(text),
         Locator::Label(label) => node.label.as_deref() == Some(label) || node.name == *label,
-        Locator::Css(_) => false,
+        Locator::Css(_) | Locator::Playwright(_) => false,
     }
+}
+
+/// Roles whose inline snapshot text is the field's current value.
+fn holds_typed_text(role: &str) -> bool {
+    matches!(role, "textbox" | "searchbox" | "combobox" | "spinbutton")
 }
 
 /// Produce stable replay candidates for a ref from the latest a11y snapshot.
@@ -290,7 +310,10 @@ pub fn candidates_for_ref(reference: &str, snapshot: &[SnapshotNode]) -> Vec<Str
     if let Some(label) = &node.label {
         candidates.push(Locator::Label(label.clone()).to_string_canonical());
     }
-    if !node.text.is_empty() {
+    // An input's inline text is what was typed into it: not a stable name, and
+    // possibly a password.
+    let is_typed_text = node.name.is_empty() && holds_typed_text(&node.role);
+    if !node.text.is_empty() && !is_typed_text {
         candidates.push(Locator::Text(node.text.clone()).to_string_canonical());
     }
     candidates.sort();
@@ -316,17 +339,19 @@ pub fn candidates_for_ref(reference: &str, snapshot: &[SnapshotNode]) -> Vec<Str
     candidates
 }
 
-/// SPEC §3.2 pruning rule: reject `nth-child` / `nth-of-type`, `>` chains
-/// deeper than 3, and generated class names (`css-`, `sc-`, `_`, or
-/// `[a-z]{1,2}\d{3,}`). Non-CSS kinds are always stable.
+/// SPEC §3.2 pruning rule: reject positions (`nth-child`, `.nth(1)`, …), CSS
+/// `>` chains deeper than 3, and generated CSS class names (`css-`, `sc-`,
+/// `_`, or `[a-z]{1,2}\d{3,}`). The other kinds are always stable.
 pub fn is_stable(s: &str) -> bool {
     let Ok(l) = Locator::parse(s) else {
         return false;
     };
-    let Locator::Css(css) = l else {
-        return true;
+    let css = match l {
+        Locator::Css(css) => css,
+        Locator::Playwright(expr) => return !expr_picks_by_position(&expr),
+        _ => return true,
     };
-    if css.contains(":nth-child") || css.contains(":nth-of-type") {
+    if selector_picks_by_position(&css) {
         return false;
     }
     if css.matches('>').count() > 3 {
@@ -346,6 +371,58 @@ pub fn is_stable(s: &str) -> bool {
         }
     }
     true
+}
+
+/// Parts of a CSS, XPath or `>>` selector that pick an element by its place.
+const POSITION_SELECTORS: [&str; 7] = [
+    ":nth-",
+    ":first-child",
+    ":last-child",
+    ":first-of-type",
+    ":last-of-type",
+    "last()",
+    "position()",
+];
+
+/// Playwright locator calls that pick an element by its place.
+const POSITION_CALLS: [&str; 3] = [".nth(", ".first(", ".last("];
+
+/// Whether `selector` picks by position, including an XPath index (`li[3]`)
+/// and Playwright's `>> nth=2` (but not an attribute such as `data-month=`).
+fn selector_picks_by_position(selector: &str) -> bool {
+    POSITION_SELECTORS.iter().any(|p| selector.contains(p))
+        || selector
+            .split(">>")
+            .any(|part| part.trim_start().starts_with("nth="))
+        || selector
+            .split('[')
+            .skip(1)
+            .any(|rest| rest.trim_start().starts_with(|c: char| c.is_ascii_digit()))
+}
+
+/// Whether a Playwright locator expression picks by position. Only its code
+/// and the selectors given to `locator(…)` count: any other string is text
+/// from the page and may say anything.
+fn expr_picks_by_position(expr: &str) -> bool {
+    let (mut code, mut chars) = (String::new(), expr.chars());
+    while let Some(quote) = chars.next() {
+        if !matches!(quote, '\'' | '"' | '`') {
+            code.push(quote);
+            continue;
+        }
+        let mut text = String::new();
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' => text.extend(chars.next()),
+                _ if c == quote => break,
+                _ => text.push(c),
+            }
+        }
+        if code.ends_with("locator(") && selector_picks_by_position(&text) {
+            return true;
+        }
+    }
+    POSITION_CALLS.iter().any(|call| code.contains(call))
 }
 
 /// `[a-z]{1,2}\d{3,}` e.g. `a1234`, `xy987`.
@@ -416,6 +493,7 @@ mod tests {
             "text:t",
             "label:l",
             "css:#x",
+            "playwright:locator('a:b').getByRole('button')",
         ] {
             assert_eq!(Locator::parse(s).unwrap().to_string_canonical(), s);
         }
@@ -438,6 +516,36 @@ mod tests {
             "3 letters is not the generated pattern"
         );
         assert!(!is_stable("bogus:"));
+    }
+
+    /// A position names another element as soon as the list changes, and
+    /// replay would act on it without a warning.
+    #[test]
+    fn a_position_is_never_stable() {
+        for s in [
+            "css:li:first-child",
+            "playwright:getByRole('button', { name: 'Buy' }).nth(1)",
+            "playwright:getByRole('listitem').first()",
+            "playwright:locator('li').last().getByRole('button')",
+            "playwright:locator('li:nth-child(3)')",
+            "playwright:locator('#f').contentFrame().locator(\"li:last-of-type\")",
+            "playwright:locator('li >> nth=2')",
+            "playwright:locator('xpath=//li[3]/button')",
+            "playwright:locator('xpath=//li[last()]')",
+        ] {
+            assert!(!is_stable(s), "{s}");
+        }
+        for s in [
+            "playwright:locator('#go')",
+            "playwright:locator('div').filter({ hasText: 'Pear Buy' }).getByRole('button')",
+            // Page text that only looks like a position.
+            "playwright:getByRole('link', { name: 'li:nth-child(3)' })",
+            "playwright:getByText('use .first() or .nth(1)')",
+            "playwright:getByText('it\\'s .last()')",
+            "playwright:locator('[data-month=\"3\"]')",
+        ] {
+            assert!(is_stable(s), "{s}");
+        }
     }
 
     #[test]
@@ -502,6 +610,14 @@ mod tests {
 "#,
         );
         assert_eq!(candidates_for_ref("@e1", &nodes), vec!["role:main"]);
+    }
+
+    #[test]
+    fn typed_text_is_never_a_locator() {
+        let nodes =
+            parse_snapshot("- textbox [ref=e1]: hunter2\n- textbox \"Email\" [ref=e2]: a@b.c");
+        assert!(candidates_for_ref("e1", &nodes).is_empty());
+        assert!(candidates_for_ref("e2", &nodes).contains(&"text:Email".to_string()));
     }
 
     #[test]

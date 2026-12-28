@@ -66,6 +66,7 @@ fn spec_for(html: &str, text: &str) -> String {
             step(1, Action::Goto, &format!("data:text/html,{html}")),
             step(2, Action::AssertText, text),
         ],
+        missing: Vec::new(),
     };
     mur_browser::export::to_spec_ts(&run).expect("test-mode run exports")
 }
