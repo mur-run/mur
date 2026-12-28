@@ -206,7 +206,7 @@ fn paths_or_reason(
         .iter()
         .map(|op| resolve_inside(&cwd.join(op), track, &real_root))
         .collect::<Result<Vec<_>, _>>()?;
-    if may_hold_hard_ask(&paths, track.root) {
+    if may_hold_hard_ask(&paths, track.root, MAX_SCAN_ENTRIES) {
         return Err(R::HardAskPath);
     }
     Ok(paths)
@@ -215,8 +215,9 @@ fn paths_or_reason(
 /// Whether anything below `paths` is HARD-ASK: deleting a directory deletes
 /// its contents too. Links are not followed, as `rm` does not follow them.
 /// `true` also when a directory cannot be listed or there is too much to look
-/// at: what was not seen is not ruled out.
-fn may_hold_hard_ask(paths: &[PathBuf], root: &Path) -> bool {
+/// at (more than `max_entries`, over all of `paths`): what was not seen is not
+/// ruled out.
+fn may_hold_hard_ask(paths: &[PathBuf], root: &Path, max_entries: usize) -> bool {
     let mut stack: Vec<PathBuf> = paths.to_vec();
     let mut seen = 0usize;
     while let Some(p) = stack.pop() {
@@ -233,7 +234,7 @@ fn may_hold_hard_ask(paths: &[PathBuf], root: &Path) -> bool {
             seen += 1;
             let Ok(entry) = entry else { return true };
             let path = entry.path();
-            if seen > MAX_SCAN_ENTRIES || hard_ask_below(&path, root) {
+            if seen > max_entries || hard_ask_below(&path, root) {
                 return true;
             }
             stack.push(path);
@@ -342,4 +343,38 @@ fn hard_ask_sequence(names: &[&str], i: usize) -> bool {
 /// `realpath` of the longest existing ancestor of `p`.
 fn existing_prefix(p: &Path) -> Option<PathBuf> {
     p.ancestors().find_map(|a| std::fs::canonicalize(a).ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `a/` holds a file and `sub/`, which holds a file: three entries.
+    /// `b/` holds two files. None of the names is HARD-ASK.
+    fn tree() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let (a, b) = (tmp.path().join("a"), tmp.path().join("b"));
+        std::fs::create_dir_all(a.join("sub")).unwrap();
+        std::fs::create_dir(&b).unwrap();
+        for f in [a.join("1"), a.join("sub/2"), b.join("3"), b.join("4")] {
+            std::fs::write(f, "x").unwrap();
+        }
+        (tmp, a, b)
+    }
+
+    #[test]
+    fn a_directory_past_the_entry_cap_asks() {
+        let (tmp, a, _) = tree();
+        let paths = [a];
+        assert!(!may_hold_hard_ask(&paths, tmp.path(), 3), "at the cap");
+        assert!(may_hold_hard_ask(&paths, tmp.path(), 2), "one past it");
+    }
+
+    #[test]
+    fn the_entry_cap_is_shared_by_all_operands() {
+        let (tmp, a, b) = tree();
+        let paths = [a, b];
+        assert!(!may_hold_hard_ask(&paths, tmp.path(), 5), "at the cap");
+        assert!(may_hold_hard_ask(&paths, tmp.path(), 4), "one past it");
+    }
 }
