@@ -21,6 +21,12 @@ fn sse(events: &[&str]) -> String {
 
 /// The text, the usage and the error that `body` streams to a caller.
 async fn run(body: String) -> (String, Option<Usage>, Option<anyhow::Error>) {
+    let (text, usage, _, error) = run_all(body).await;
+    (text, usage, error)
+}
+
+/// As [`run`], with whether the answer was marked as truncated.
+async fn run_all(body: String) -> (String, Option<Usage>, bool, Option<anyhow::Error>) {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .respond_with(ResponseTemplate::new(200).set_body_string(body))
@@ -38,18 +44,19 @@ async fn run(body: String) -> (String, Option<Usage>, Option<anyhow::Error>) {
     };
     let backend = AnthropicBackend::new(&server.uri(), KEY, Duration::from_secs(5));
     let mut stream = backend.generate_stream(request).await.unwrap();
-    let (mut text, mut usage, mut error) = (String::new(), None, None);
+    let (mut text, mut usage, mut truncated, mut error) = (String::new(), None, false, None);
     while let Some(chunk) = stream.next().await {
         assert!(error.is_none(), "nothing may follow an error");
         match chunk {
             Ok(c) => {
                 text.push_str(&c.delta);
                 usage = c.usage.or(usage);
+                truncated |= c.truncated;
             }
             Err(e) => error = Some(e),
         }
     }
-    (text, usage, error)
+    (text, usage, truncated, error)
 }
 
 fn assert_failed(error: Option<anyhow::Error>, reason: &str) {
@@ -172,5 +179,24 @@ async fn an_error_event_with_the_data_of_another_event_is_an_error() {
             assert!(usage.is_none());
             assert_failed(error, "unknown error");
         }
+    }
+}
+
+/// Also when the connection closes before `message_stop`, or the usage is
+/// missing.
+#[tokio::test]
+async fn only_the_max_tokens_reason_marks_the_answer_as_truncated() {
+    let limit = END.replace("end_turn", "max_tokens");
+    let no_usage = r#"{"type":"message_delta","delta":{"stop_reason":"max_tokens"}}"#;
+    for (events, want) in [
+        (&[TEXT, &limit, STOP][..], true),
+        (&[TEXT, &limit], true),
+        (&[TEXT, no_usage, STOP], true),
+        (&[TEXT, END, STOP], false),
+        (&[TEXT, STOP], false),
+    ] {
+        let (text, _, truncated, error) = run_all(sse(events)).await;
+        assert!(error.is_none(), "{events:?}: {error:?}");
+        assert_eq!((text.as_str(), truncated), ("half", want), "{events:?}");
     }
 }

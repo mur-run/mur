@@ -346,7 +346,7 @@ fn a_skipped_profile_is_held_until_a_pull_applies_it() {
     assert_eq!(pull_since(&manifest, stored), stored);
 
     let skipped = [("held".to_string(), "why".to_string())];
-    assert!(update_held(&mut manifest, &all, &skipped));
+    update_held(&mut manifest, &all, &skipped);
     assert_eq!(pull_since(&manifest, stored), 0);
 
     // Unchanged since its last push, yet offered again for --force-local.
@@ -367,6 +367,38 @@ fn a_skipped_profile_is_held_until_a_pull_applies_it() {
     let ids: Vec<_> = again.iter().map(|e| e.logical_id.as_str()).collect();
     assert_eq!(ids, ["held", "new"]);
 
-    assert!(update_held(&mut manifest, &again, &[]));
+    update_held(&mut manifest, &again, &[]);
     assert_eq!(pull_since(&manifest, stored), stored);
+}
+
+#[test]
+fn profile_upload_refuses_a_reference_target_with_an_unknown_setting() {
+    let slack = "{target: slack, webhook_url: 'https://hooks.example.com/s3cret'}";
+    let err = profile_for_upload(profile_with_on_error(slack)).unwrap_err();
+    assert!(!format!("{err:#}").contains("s3cret"));
+}
+
+#[test]
+fn profile_upload_cleans_the_fetch_ref_of_an_addon_without_an_id() {
+    for id in ["", "id: 7, "] {
+        let body = format!("id: AID\naddons: [{{{id}fetch_ref: '{SECRET_REF}'}}]\n");
+        let (uploaded, left_out) = profile_for_upload(body).unwrap();
+        assert_eq!(fetch_ref_of(&uploaded), SHAREABLE_REF);
+        assert_eq!(left_out.len(), 1);
+    }
+}
+
+#[test]
+fn profile_upload_refuses_addons_it_cannot_judge() {
+    for addons in [
+        format!("{{id: a, fetch_ref: '{SECRET_REF}'}}"),
+        format!("['{SECRET_REF}']"),
+        format!("[{{id: a, fetch_ref: ['{SECRET_REF}']}}]"),
+    ] {
+        let err = profile_for_upload(format!("id: AID\naddons: {addons}\n")).expect_err(&addons);
+        assert!(!format!("{err:#}").contains(SECRET_REF));
+    }
+    for addons in ["", "[]", "[{id: a}]", "[{id: a, fetch_ref: }]"] {
+        profile_for_upload(format!("id: AID\naddons: {addons}\n")).unwrap();
+    }
 }

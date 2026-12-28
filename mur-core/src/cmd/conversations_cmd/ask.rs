@@ -305,6 +305,7 @@ pub async fn cmd_ask(args: AskArgs) -> Result<()> {
                     citations: Vec::new(),
                     hits_used: Vec::new(),
                     degraded_to_mode_b: true,
+                    truncated: false,
                     tokens_in: 0,
                     tokens_out: 0,
                     duration_ms: 0,
@@ -323,6 +324,7 @@ pub async fn cmd_ask(args: AskArgs) -> Result<()> {
         let mut citations = Vec::new();
         let mut hits_used = Vec::new();
         let mut degraded = false;
+        let mut truncated = false;
         let mut tokens_in = 0;
         let mut tokens_out = 0;
         let mut duration = 0;
@@ -344,12 +346,14 @@ pub async fn cmd_ask(args: AskArgs) -> Result<()> {
                     tokens_in: ti,
                     tokens_out: to,
                     degraded: d,
+                    truncated: t,
                     duration_ms,
                     stage_1b: sb,
                 } => {
                     tokens_in = ti;
                     tokens_out = to;
                     degraded = d;
+                    truncated = t;
                     duration = duration_ms;
                     stage_1b_done = sb;
                 }
@@ -360,13 +364,15 @@ pub async fn cmd_ask(args: AskArgs) -> Result<()> {
         }
         println!();
         print!(
-            "{}{}",
+            "{}{}{}",
+            crate::conversations::ask::format::render_truncated_note(truncated),
             crate::conversations::ask::format::render_citations_block(&citations),
             crate::conversations::ask::format::render_footer(&ask::AskResponse {
                 answer: answer.clone(),
                 citations: citations.clone(),
                 hits_used: hits_used.clone(),
                 degraded_to_mode_b: degraded,
+                truncated,
                 tokens_in,
                 tokens_out,
                 duration_ms: duration,
@@ -383,6 +389,7 @@ pub async fn cmd_ask(args: AskArgs) -> Result<()> {
             citations,
             hits_used,
             degraded_to_mode_b: degraded,
+            truncated,
             tokens_in,
             tokens_out,
             duration_ms: duration,
@@ -406,6 +413,7 @@ pub async fn cmd_ask(args: AskArgs) -> Result<()> {
         answer: resp.answer.clone(),
         citations: resp.citations.clone(),
         degraded_to_mode_b: resp.degraded_to_mode_b,
+        truncated: resp.truncated,
         rewriter_status: resp.rewriter_status,
         tokens_in: resp.tokens_in,
         tokens_out: resp.tokens_out,

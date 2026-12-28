@@ -51,7 +51,7 @@ async fn fleet_push_resolves_conflict_then_succeeds() {
         .and(wiremock::matchers::path("/api/v1/core/fleet/agent_profile"))
         .respond_with(
             wiremock::ResponseTemplate::new(200)
-                .set_body_json(serde_json::json!({"ok": false, "conflict": true})),
+                .set_body_json(serde_json::json!({"ok": false, "version": 0, "conflict": true})),
         )
         .up_to_n_times(1)
         .mount(&server)
@@ -62,7 +62,7 @@ async fn fleet_push_resolves_conflict_then_succeeds() {
         .and(wiremock::matchers::path("/api/v1/core/fleet/agent_profile"))
         .respond_with(
             wiremock::ResponseTemplate::new(200)
-                .set_body_json(serde_json::json!({"entities": [], "version": 4})),
+                .set_body_json(serde_json::json!({"entities": null, "version": 4})),
         )
         .mount(&server)
         .await;
@@ -87,7 +87,7 @@ async fn fleet_push_resolves_conflict_then_succeeds() {
     )
     .await
     .unwrap();
-    assert_eq!(v, 5);
+    assert_eq!(v, Some(5));
 }
 
 #[tokio::test]
