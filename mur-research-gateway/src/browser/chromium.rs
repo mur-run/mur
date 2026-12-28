@@ -9,11 +9,11 @@
 // the one `mur browser` already installs.
 //
 // The page is untrusted and must not reach local services. Every HTTP request
-// in the browser is screened here before it leaves (`allow`). Screening cannot
-// see WebSocket, WebRTC or WebTransport, so `PAGE_POLICY` and `REMOVE_WEBRTC`
-// take those away. The worker's kernel sandbox still applies underneath.
+// a page makes is screened here before it leaves (`allow`). Screening cannot
+// see WebSocket, WebRTC, WebTransport or speculative loads, so `PAGE_POLICY`,
+// `REMOVE_WEBRTC` and `inline_scripts` take those away. The worker's kernel sandbox still applies underneath.
 
-use super::spawn_error_message;
+use super::{inline_scripts, spawn_error_message};
 use crate::config::DEFAULT_CHROME_STEALTH_ARGS;
 use crate::fetcher::{FetchError, MAX_BODY_BYTES};
 use base64::Engine as _;
@@ -271,17 +271,23 @@ fn is_redirect(paused: &Value) -> bool {
 /// The reply that gives a paused document back with [`PAGE_POLICY`] added. The
 /// site's own policy headers stay: a browser enforces all of them.
 fn guarded_response(paused: &Value) -> Value {
-    // Chrome hands the body over decoded, so these no longer describe it.
-    let stale = ["content-encoding", "content-length", "transfer-encoding"];
+    // Chrome hands the body over decoded, so the first three no longer describe
+    // it. The last names URLs to load where screening cannot see them.
+    let dropped = [
+        "content-encoding",
+        "content-length",
+        "transfer-encoding",
+        "speculation-rules",
+    ];
     let mut headers = paused["responseHeaders"]
         .as_array()
         .cloned()
         .unwrap_or_default();
     headers.retain(|h| {
         let name = h["name"].as_str().unwrap_or_default();
-        !stale.iter().any(|s| name.eq_ignore_ascii_case(s))
+        !dropped.iter().any(|s| name.eq_ignore_ascii_case(s))
     });
-    headers.push(json!({"name": "Content-Security-Policy", "value": PAGE_POLICY}));
+    headers.push(policy_header(PAGE_POLICY));
     // Chrome fills in the phrase of a standard status and refuses any other
     // status without one, which would leave the page waiting for good.
     let phrase = paused["responseStatusText"]
@@ -294,6 +300,28 @@ fn guarded_response(paused: &Value) -> Value {
         "responsePhrase": phrase,
         "responseHeaders": headers,
     })
+}
+
+fn policy_header(value: &str) -> Value {
+    json!({"name": "Content-Security-Policy", "value": value})
+}
+
+/// Put `body` into a [`guarded_response`], and allow the scripts it came with.
+fn add_body(reply: &mut Value, body: Vec<u8>) {
+    if let Some(headers) = reply["responseHeaders"].as_array_mut() {
+        let content_type = headers
+            .iter()
+            .find(|h| {
+                let name = h["name"].as_str().unwrap_or_default();
+                name.eq_ignore_ascii_case("content-type")
+            })
+            .and_then(|h| h["value"].as_str())
+            .unwrap_or_default();
+        let scripts = inline_scripts::policy(content_type, &body);
+        headers.push(policy_header(&scripts));
+    }
+    // `fulfillRequest` takes base64 only.
+    reply["body"] = json!(STANDARD.encode(body));
 }
 
 /// One browser, one tab, one page.
@@ -394,12 +422,14 @@ impl<F: AsyncFn(&str) -> bool> Session<F> {
     async fn react(&mut self, msg: &Value) -> Result<(), Stop> {
         if let Some(mut reply) = msg["id"].as_u64().and_then(|id| self.documents.remove(&id)) {
             let body = &msg["result"];
-            // `fulfillRequest` takes base64 only.
-            reply["body"] = match body["body"].as_str() {
-                Some(raw) if body["base64Encoded"] == true => json!(raw),
-                Some(text) => json!(STANDARD.encode(text)),
-                None => json!(""),
+            let bytes = match body["body"].as_str() {
+                Some(raw) if body["base64Encoded"] == true => STANDARD
+                    .decode(raw)
+                    .map_err(|e| fail(format!("Chromium sent an unreadable page: {e}")))?,
+                Some(text) => text.as_bytes().to_vec(),
+                None => Vec::new(),
             };
+            add_body(&mut reply, bytes);
             self.send("Fetch.fulfillRequest", reply).await?;
             return Ok(());
         }

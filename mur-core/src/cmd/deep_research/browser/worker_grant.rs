@@ -9,7 +9,9 @@ use std::path::Path;
 
 use anyhow::Result;
 use mur_common::agent::{AgentProfile, SpawnEntitlement, SpawnMode};
+use mur_common::chromium::chromium_flag;
 
+use super::super::provision::GATEWAY_MCP_NAME;
 use super::super::status::{DEFAULT_FLEET_NAME, collect_status};
 
 /// Same rule the worker's sandbox applies: entries are compared by real path.
@@ -24,6 +26,16 @@ fn may_run(spawn: &SpawnEntitlement, bin: &Path) -> bool {
             .any(|d| bin.starts_with(d))
 }
 
+/// Whether the gateway will find `bin`. Under Linux's sandbox it cannot look
+/// for it, so setup has to have named it (`CHROMIUM_FLAG`).
+fn finds(profile: &AgentProfile, bin: &Path) -> bool {
+    !cfg!(target_os = "linux")
+        || profile.mcp_servers.iter().any(|s| {
+            s.name == GATEWAY_MCP_NAME
+                && chromium_flag(&s.args).is_some_and(|named| Path::new(named) == bin)
+        })
+}
+
 /// List the workers that may not run `bin`, and what fixes it. A warning, not
 /// an error: the fallback is optional, and refusing it at setup is a choice.
 pub(super) fn report(output: &mut dyn Write, mur_home: &Path, bin: &Path) -> Result<()> {
@@ -35,7 +47,7 @@ pub(super) fn report(output: &mut dyn Write, mur_home: &Path, bin: &Path) -> Res
     let mut unread = false;
     for w in &workers {
         match AgentProfile::load(mur_home, &w.name) {
-            Ok(p) if may_run(&p.entitlements.processes.spawn, bin) => {}
+            Ok(p) if may_run(&p.entitlements.processes.spawn, bin) && finds(&p, bin) => {}
             Ok(_) => refused.push(w.name.as_str()),
             Err(e) => {
                 unread = true;
@@ -46,7 +58,7 @@ pub(super) fn report(output: &mut dyn Write, mur_home: &Path, bin: &Path) -> Res
     if !refused.is_empty() {
         writeln!(
             output,
-            "  ⚠ not allowed to run it: {}. Rerun `mur deep-research setup`, answer 'yes' to the \
+            "  ⚠ not set up to run it: {}. Rerun `mur deep-research setup`, answer 'yes' to the \
              browser question, then restart them.",
             refused.join(", ")
         )?;
@@ -61,6 +73,16 @@ mod tests {
     use super::*;
 
     fn worker(home: &Path, name: &str, change: impl FnOnce(&mut SpawnEntitlement)) {
+        worker_told(home, name, &home.join("new/shell"), change);
+    }
+
+    /// A worker whose gateway was told to use the browser `named`.
+    fn worker_told(
+        home: &Path,
+        name: &str,
+        named: &Path,
+        change: impl FnOnce(&mut SpawnEntitlement),
+    ) {
         let dir = home.join("agents").join(name);
         std::fs::create_dir_all(&dir).unwrap();
         let mut p = AgentProfile::default_for_tests();
@@ -70,6 +92,12 @@ mod tests {
             allowed_dirs: Vec::new(),
         };
         change(&mut p.entitlements.processes.spawn);
+        let named = named.canonicalize().unwrap();
+        p.mcp_servers = vec![mur_common::agent::McpServerEntry {
+            name: GATEWAY_MCP_NAME.into(),
+            args: vec![mur_common::chromium::CHROMIUM_FLAG.into(), s(&named)],
+            ..Default::default()
+        }];
         let yaml = serde_yaml_ng::to_string(&p).unwrap();
         std::fs::write(dir.join("profile.yaml"), yaml).unwrap();
     }
@@ -105,6 +133,21 @@ mod tests {
         assert!(out.contains("run it: dr_worker_2."), "{out}");
         assert!(out.contains("mur deep-research setup"), "{out}");
         assert!(!out.contains('✓'), "{out}");
+    }
+
+    /// Allowed to run it, but never told where it is: only Linux needs that.
+    #[test]
+    fn a_gateway_pointed_elsewhere_is_reported_where_it_matters() {
+        let (home, [old, new]) = home();
+        worker_told(home.path(), "dr_worker_1", &old, |g| {
+            g.allowed.push(s(&new));
+        });
+        let out = text(home.path(), &new);
+        assert_eq!(
+            out.contains("run it: dr_worker_1."),
+            cfg!(target_os = "linux"),
+            "{out}"
+        );
     }
 
     #[test]

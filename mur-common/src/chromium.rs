@@ -91,6 +91,31 @@ pub fn headless_shell_exe(dir: &Path) -> Option<PathBuf> {
         })
 }
 
+/// `mur-research-gateway --chromium <path>`: the browser to run, instead of
+/// looking for one. `mur deep-research setup` writes it next to the matching
+/// exec grant, because a sealed Linux worker may run that one file but not list
+/// the folder of builds it lives in.
+pub const CHROMIUM_FLAG: &str = "--chromium";
+
+/// The path given with [`CHROMIUM_FLAG`], if any.
+pub fn chromium_flag(args: &[String]) -> Option<&str> {
+    let at = args.iter().position(|a| a == CHROMIUM_FLAG)?;
+    args.get(at + 1).map(String::as_str)
+}
+
+/// Point `args` at `exe`, replacing an earlier choice. Returns whether anything
+/// changed.
+pub fn set_chromium_flag(args: &mut Vec<String>, exe: &str) -> bool {
+    if chromium_flag(args) == Some(exe) {
+        return false;
+    }
+    if let Some(at) = args.iter().position(|a| a == CHROMIUM_FLAG) {
+        args.drain(at..args.len().min(at + 2));
+    }
+    args.extend([CHROMIUM_FLAG.to_string(), exe.to_string()]);
+    true
+}
+
 /// Set to `1` by the agent runtime on the children it spawns (MCP servers and
 /// bash tool commands) while its own kernel seal is enforcing. Must match
 /// `mur_agent_runtime::sandbox::SEALED_ENV` (`mur-core` asserts the two agree).
@@ -142,6 +167,21 @@ mod tests {
         let new = complete(d.path(), "chromium_headless_shell-1246");
         let p = exe(&new, "chrome-headless-shell-linux64/chrome-headless-shell");
         assert_eq!(headless_shell_exe(d.path()), Some(p));
+    }
+
+    #[test]
+    fn the_chromium_flag_is_replaced_not_repeated() {
+        let mut args = vec!["--other".to_string()];
+        assert_eq!(chromium_flag(&args), None);
+        assert!(set_chromium_flag(&mut args, "/old"));
+        assert!(set_chromium_flag(&mut args, "/new"));
+        assert!(!set_chromium_flag(&mut args, "/new"));
+        assert_eq!(args, ["--other", CHROMIUM_FLAG, "/new"]);
+        // A flag with its value missing is repaired.
+        let mut args = vec![CHROMIUM_FLAG.to_string()];
+        assert_eq!(chromium_flag(&args), None);
+        assert!(set_chromium_flag(&mut args, "/new"));
+        assert_eq!(args, [CHROMIUM_FLAG, "/new"]);
     }
 
     #[test]

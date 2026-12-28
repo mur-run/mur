@@ -7227,11 +7227,14 @@ name = "mur-research-gateway"
 version = "2.113.0"
 dependencies = [
  "base64 0.22.1",
+ "encoding_rs",
+ "mur-agent-runtime",
  "mur-common",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
  "serde_yaml",
+ "sha2 0.10.9",
  "tempfile",
  "tokio",
  "tracing",

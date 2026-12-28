@@ -391,6 +391,8 @@ jobs:
         env:
           RUST_MIN_STACK: "16777216"
           MUR_SEALED: "1"
+          # The sealed-worker test must seal here, not skip.
+          MUR_TEST_REQUIRE_SANDBOX: "1"
 
   clippy:
     name: Clippy

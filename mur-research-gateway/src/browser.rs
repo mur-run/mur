@@ -20,6 +20,8 @@ use std::time::Duration;
 
 #[cfg(unix)]
 mod chromium;
+#[cfg(unix)]
+mod inline_scripts;
 
 /// Which subprocess renders JS pages for tier-2/3 `fetch`.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]

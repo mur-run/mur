@@ -4,6 +4,9 @@ use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::sync::{Arc, Mutex};
 
+#[path = "sealed_tests.rs"]
+mod sealed;
+
 const TIMEOUT: Duration = Duration::from_secs(20);
 
 fn args(proxy: Option<&Proxy>, configured: &str, sealed: bool) -> Vec<String> {
@@ -263,6 +266,117 @@ async fn a_page_cannot_reach_a_local_service() {
         "through the proxy: {}",
         page.text
     );
+}
+
+/// A site reached without a proxy. Returns its address and the paths asked for.
+fn direct_site(
+    answer: impl Fn(&str) -> (String, Vec<u8>) + Send + 'static,
+) -> (String, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = format!("http://{}/", listener.local_addr().unwrap());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&seen);
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            // Chrome opens spare connections and leaves them silent.
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
+            let mut buf = [0u8; 8192];
+            let Ok(n @ 1..) = stream.read(&mut buf) else {
+                continue;
+            };
+            let head = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let path = head.split(' ').nth(1).unwrap_or_default().to_string();
+            let (headers, body) = answer(&path);
+            log.lock().unwrap().push(path);
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(&body);
+        }
+    });
+    (addr, seen)
+}
+
+/// Chrome loads speculation rules from outside the page, past the screening.
+/// Without a proxy it connects straight to whatever address they name.
+#[tokio::test]
+#[ignore = "needs the Chromium `mur browser setup` installs"]
+async fn speculation_rules_cannot_reach_a_local_service() {
+    const HTML: &str = "Content-Type: text/html\r\n";
+    for kind in ["prefetch", "prerender"] {
+        for way in ["html", "script", "write", "twin", "header"] {
+            let (local, reached) = direct_site(|_| (HTML.into(), b"secret".to_vec()));
+            let rules = format!(
+                r#"{{"{kind}":[{{"source":"list","urls":["{local}x"],"eagerness":"immediate"}}]}}"#
+            );
+            let tag = format!("<script type=speculationrules>{rules}</script>");
+            let probe = match way {
+                "html" => tag,
+                "script" => format!(
+                    "<script>const s=document.createElement('script');s.type='speculationrules';\
+                     s.textContent='{rules}';document.head.append(s)</script>"
+                ),
+                "write" => format!(
+                    "<script>document.write('{}')</script>",
+                    tag.replace("</", "<\\/")
+                ),
+                // The same text as an ordinary script must not vouch for it.
+                "twin" => format!("<script>{rules}</script>{tag}"),
+                _ => String::new(),
+            };
+            let page = format!("{probe}{SOCKET_PAGE}");
+            let by_header = way == "header";
+            let (site, _) = direct_site(move |path| match path {
+                "/rules" => (
+                    "Content-Type: application/speculationrules+json\r\n".into(),
+                    rules.clone().into(),
+                ),
+                "/" if by_header => (
+                    format!("{HTML}Speculation-Rules: \"/rules\"\r\n"),
+                    page.clone().into(),
+                ),
+                "/" => (HTML.into(), page.clone().into()),
+                _ => (HTML.into(), Vec::new()),
+            });
+            let got = render(&installed(), &site, None, "", TIMEOUT, async |u: &str| {
+                u.starts_with(&site)
+            })
+            .await
+            .unwrap();
+            assert!(got.text.contains("done"), "{kind} {way}: {}", got.text);
+            let reached = reached.lock().unwrap();
+            assert!(reached.is_empty(), "{kind} by {way}: {reached:?}");
+        }
+    }
+}
+
+/// Allowing scripts by hash must not cost a page the scripts it came with.
+#[tokio::test]
+#[ignore = "needs the Chromium `mur browser setup` installs"]
+async fn a_pages_own_scripts_still_run() {
+    let html = "<p id=o></p>\r\n<script>\r\no.textContent='中文'\r\n</script>\
+                <script src=/app.js></script>\
+                <img src='data:,' onerror=\"o.textContent+=' handler'\">";
+    for (label, encoding) in [("utf-8", encoding_rs::UTF_8), ("big5", encoding_rs::BIG5)] {
+        let (site, _) = direct_site(move |path| match path {
+            "/" => (
+                format!("Content-Type: text/html; charset={label}\r\n"),
+                encoding.encode(html).0.into_owned(),
+            ),
+            _ => (
+                "Content-Type: text/javascript\r\n".into(),
+                b"o.textContent+=' file'".to_vec(),
+            ),
+        });
+        let got = render(&installed(), &site, None, "", TIMEOUT, async |_: &str| true)
+            .await
+            .unwrap();
+        for part in ["中文", "file", "handler"] {
+            assert!(got.text.contains(part), "{label} {part}: {}", got.text);
+        }
+    }
 }
 
 /// A 3xx answer that sends the browser nowhere is shown as a page, scripts and

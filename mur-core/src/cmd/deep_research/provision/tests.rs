@@ -484,3 +484,42 @@ fn an_installed_chromium_is_the_fallback_not_the_render_browser() {
     assert_eq!(super::chrome_fallback_binary(), Some(want));
     assert!(super::render_binaries(home.path()).is_empty());
 }
+
+/// On Linux a worker may run the granted Chromium but not look for it, so the
+/// grant has to tell the gateway which one it is, and follow an upgrade.
+#[cfg(unix)]
+#[test]
+fn granting_the_browser_points_the_gateway_at_it() {
+    let home = tempfile::tempdir().unwrap();
+    let mut envg = mur_common::test_env::EnvGuard::hold();
+    envg.track_var("MUR_HOME");
+    envg.set_var("MUR_AGENT_BIN_DIR", home.path().join("bin"));
+    envg.set_var("PLAYWRIGHT_BROWSERS_PATH", home.path());
+    seed_models_yaml(
+        home.path(),
+        DEFAULT_WORKER_MODEL,
+        "anthropic",
+        "claude-haiku-4-5",
+    );
+    let names = provision(home.path(), "dr_worker", 1, DEFAULT_WORKER_MODEL, None).unwrap();
+
+    for revision in ["1246", "1255"] {
+        let build = home
+            .path()
+            .join(format!("chromium_headless_shell-{revision}"));
+        let exe = build.join("chrome-headless-shell-linux64/chrome-headless-shell");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, b"x").unwrap();
+        std::fs::write(build.join("INSTALLATION_COMPLETE"), "").unwrap();
+        let exe = exe.canonicalize().unwrap().to_string_lossy().into_owned();
+
+        grant_render_browser(home.path(), &names[0]).unwrap();
+        let p = mur_common::agent::AgentProfile::load(home.path(), &names[0]).unwrap();
+        assert!(p.entitlements.processes.spawn.allowed.contains(&exe));
+        let gateway = p.mcp_servers.iter().find(|s| s.name == GATEWAY_MCP_NAME);
+        assert_eq!(
+            gateway.unwrap().args,
+            [mur_common::chromium::CHROMIUM_FLAG, &exe]
+        );
+    }
+}

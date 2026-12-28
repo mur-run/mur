@@ -16,6 +16,7 @@
 use std::path::Path;
 
 use anyhow::Result;
+use mur_common::agent::McpServerEntry;
 
 use crate::cmd::agent::lifecycle::cmd_create;
 use crate::cmd::agent::mcp_add::{McpAddPin, cmd_mcp_add};
@@ -295,7 +296,8 @@ pub fn grant_render_browser(mur_home: &Path, worker: &str) -> Result<()> {
         std::env::set_var("MUR_HOME", mur_home);
     }
     let mut bins = render_binaries(mur_home);
-    bins.extend(chrome_fallback_binary());
+    let chromium = chrome_fallback_binary();
+    bins.extend(chromium.clone());
     if bins.is_empty() {
         // Nothing installed is not a provisioning failure: the worker simply
         // has no rendered fetch, and `browser.rs` says so when a page needs it.
@@ -311,7 +313,15 @@ pub fn grant_render_browser(mur_home: &Path, worker: &str) -> Result<()> {
             added.push(abs);
         }
     }
-    if added.is_empty() {
+    // The grant alone is not enough on Linux: see `CHROMIUM_FLAG`.
+    let mut pointed = false;
+    if let Some(exe) = &chromium {
+        let gateway = |s: &&mut McpServerEntry| s.name == GATEWAY_MCP_NAME;
+        for server in profile.mcp_servers.iter_mut().filter(gateway) {
+            pointed |= mur_common::chromium::set_chromium_flag(&mut server.args, exe);
+        }
+    }
+    if added.is_empty() && !pointed {
         return Ok(());
     }
     super::super::agent::save_profile(&path, &mut profile)?;
