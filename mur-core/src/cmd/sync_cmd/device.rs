@@ -1,5 +1,6 @@
 use super::workflow_pull::{PullReport, apply_pulled};
 use super::*;
+use std::collections::HashSet;
 
 /// Run device sync (cloud API or git pull/commit/push) based on config.
 /// Returns Ok(()) on success, warns on failure but doesn't block.
@@ -17,6 +18,17 @@ pub(crate) async fn device_sync(
     quiet: bool,
     direction: DeviceSyncDirection,
     team: Option<&str>,
+) -> Result<()> {
+    device_sync_inner(quiet, direction, team, &mut HashSet::new()).await
+}
+
+/// `held_back` carries the workflows a pull could not apply to the push that
+/// follows it. Uploading those could replace a newer version on the server.
+async fn device_sync_inner(
+    quiet: bool,
+    direction: DeviceSyncDirection,
+    team: Option<&str>,
+    held_back: &mut HashSet<String>,
 ) -> Result<()> {
     let config = crate::store::config::load_config()?;
 
@@ -253,6 +265,7 @@ pub(crate) async fn device_sync(
                                     kept,
                                     conflicts,
                                     rejected,
+                                    failed,
                                 } = apply_pulled(&mur_dir, data, user_id.as_deref())?;
                                 if !quiet && pulled > 0 {
                                     eprintln!("  ✓ Pulled {} workflow(s) from server.", pulled);
@@ -271,6 +284,10 @@ pub(crate) async fn device_sync(
                                          The server's version is now in use; yours is saved at {}",
                                         saved.display(),
                                     );
+                                }
+                                for (name, reason) in failed {
+                                    eprintln!("  ⚠ Workflow {name} was not synced: {reason}");
+                                    held_back.insert(name);
                                 }
                                 // Report rather than write. Silence here would
                                 // reproduce the old failure in a new place: the
@@ -478,7 +495,8 @@ pub(crate) async fn device_sync(
                     }
 
                     // Also push unsynced workflows
-                    if let Err(e) = push_unsynced_workflows(server_url, &token, quiet).await
+                    if let Err(e) =
+                        push_unsynced_workflows(server_url, &token, quiet, held_back).await
                         && !quiet
                     {
                         eprintln!("  ⚠ Workflow push failed: {}", e);
@@ -544,8 +562,20 @@ pub(crate) async fn device_sync(
                     }
                 }
                 DeviceSyncDirection::Both => {
-                    Box::pin(device_sync(quiet, DeviceSyncDirection::Pull, team)).await?;
-                    Box::pin(device_sync(quiet, DeviceSyncDirection::Push, team)).await?;
+                    Box::pin(device_sync_inner(
+                        quiet,
+                        DeviceSyncDirection::Pull,
+                        team,
+                        held_back,
+                    ))
+                    .await?;
+                    Box::pin(device_sync_inner(
+                        quiet,
+                        DeviceSyncDirection::Push,
+                        team,
+                        held_back,
+                    ))
+                    .await?;
                 }
             }
         }
@@ -635,8 +665,20 @@ pub(crate) async fn device_sync(
                     }
                 }
                 DeviceSyncDirection::Both => {
-                    Box::pin(device_sync(quiet, DeviceSyncDirection::Pull, team)).await?;
-                    Box::pin(device_sync(quiet, DeviceSyncDirection::Push, team)).await?;
+                    Box::pin(device_sync_inner(
+                        quiet,
+                        DeviceSyncDirection::Pull,
+                        team,
+                        held_back,
+                    ))
+                    .await?;
+                    Box::pin(device_sync_inner(
+                        quiet,
+                        DeviceSyncDirection::Push,
+                        team,
+                        held_back,
+                    ))
+                    .await?;
                 }
             }
         }
