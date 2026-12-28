@@ -13,7 +13,7 @@ use mur_common::channel::{ChannelActor, ChannelEvent};
 use mur_common::fleet::{Fleet, Job, JobStatus};
 use sha2::{Digest, Sha256};
 
-use super::done_policy::{DonePolicy, done_policy};
+use super::done_policy::{DonePolicy, done_policy, unsourced_citations};
 use super::progress::{
     RunProgress, StepProgress, StepState, classify_phase, iteration_summary_line,
 };
@@ -243,7 +243,8 @@ pub fn member_progressed(events: &[ChannelEvent], after_seq: u64) -> bool {
 /// `Agent`-authored events count (matching the stuck-detection filter), so the
 /// criterion text in the System goal event can't self-trigger either. A
 /// consult (`Ask` / `AskReply`) never counts: an answer that quotes the marker
-/// is not the member declaring the goal met.
+/// is not the member declaring the goal met. Nor does a research report whose
+/// numbered citations point nowhere ([`unsourced_citations`]).
 pub fn channel_has_marker(events: &[ChannelEvent], marker: &str, after_seq: u64) -> bool {
     events.iter().any(|e| {
         e.seq > after_seq
@@ -252,8 +253,28 @@ pub fn channel_has_marker(events: &[ChannelEvent], marker: &str, after_seq: u64)
             && e.payload
                 .get("text")
                 .and_then(|t| t.as_str())
-                .is_some_and(|t| t.lines().any(|line| line.trim() == marker))
+                .is_some_and(|t| {
+                    t.lines().any(|line| line.trim() == marker)
+                        && unsourced_citations(t, marker).is_empty()
+                })
     })
+}
+
+/// The channel events the router may judge this run by.
+///
+/// A run given its own goal is not a continuation of the last one, so it sees
+/// only what it wrote itself. A run on the fleet's standing goal keeps the
+/// history: that is the state it continues from.
+pub(super) fn run_events(
+    events: &[ChannelEvent],
+    start_seq: u64,
+    own_goal: bool,
+) -> &[ChannelEvent] {
+    if !own_goal {
+        return events;
+    }
+    let first = events.partition_point(|e| e.seq <= start_seq);
+    &events[first..]
 }
 
 /// Projected USD for one iteration: every member burns about
@@ -652,6 +673,8 @@ mod pause_tests;
 mod plan_cancel_tests;
 #[cfg(test)]
 mod planning_halt_tests;
+#[cfg(test)]
+mod report_sources_tests;
 #[cfg(test)]
 mod settle_tests;
 #[cfg(test)]

@@ -456,6 +456,7 @@ fn a_synthesis_that_cannot_be_written_still_reports_its_tokens() {
         "goal",
         MARKER,
         "findings",
+        &|| true,
     );
     lock(0o755, 0o644);
 

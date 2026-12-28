@@ -11,7 +11,7 @@
 pub const DONE_WHEN_QUEUE_EMPTY: &str = "queue-empty";
 
 /// Prefix selecting [`DonePolicy::Marker`].
-const MARKER_PREFIX: &str = "marker:";
+pub(crate) const MARKER_PREFIX: &str = "marker:";
 
 /// How the guarded loop decides a fleet's goal is achieved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,6 +24,21 @@ pub enum DonePolicy<'a> {
     QueueEmpty,
     /// Converge when an agent emits this text as a whole line.
     Marker(&'a str),
+}
+
+/// The marker that ends a research run. A fleet that converges on it promises
+/// a sourced report, so a report citing numbers it never lists does not count.
+pub const RESEARCH_MARKER: &str = "RESEARCH_COMPLETE";
+
+/// The citation numbers that keep `text` from ending a run on `marker`.
+/// Always empty for any marker but [`RESEARCH_MARKER`]: other fleets' reports
+/// make no promise about sources.
+pub(crate) fn unsourced_citations(text: &str, marker: &str) -> Vec<u32> {
+    if marker == RESEARCH_MARKER {
+        super::citations::missing_sources(text)
+    } else {
+        Vec::new()
+    }
 }
 
 /// Classify a stored `done_when`. Unrecognised values are [`DonePolicy::Router`]
