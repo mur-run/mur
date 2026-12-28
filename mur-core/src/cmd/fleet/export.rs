@@ -145,9 +145,10 @@ pub fn cmd_fleet_export(
 
 /// Bundle each member's `profile.yaml` (never the private `identity.key`),
 /// without the secrets and local paths its add-on `fetch_ref`s may carry and
-/// without notification targets that hold a secret. A profile that does not
-/// parse cannot be checked for them, so it fails the export; import would refuse
-/// it anyway.
+/// without notification targets that hold a secret. Only what this build knows
+/// is exported, because nothing else was checked for secrets. A profile that
+/// does not parse cannot be checked at all, so it fails the export; import would
+/// refuse it anyway.
 pub(crate) fn add_member_exports(
     mur_home: &Path,
     fleet: &mur_common::fleet::Fleet,
@@ -160,11 +161,12 @@ pub(crate) fn add_member_exports(
             // Member not present locally — skip silently (import will report missing).
             continue;
         }
-        let mut body = std::fs::read(&profile)
+        let body = std::fs::read(&profile)
             .with_context(|| format!("read profile {}", profile.display()))?;
         let mut parsed: mur_common::AgentProfile = serde_yaml::from_slice(&body)
             .with_context(|| format!("parse profile {}", profile.display()))?;
         let mut left_out = mur_common::clone_url::sanitize_fetch_refs(&mut parsed);
+        left_out.extend(unknown_events(&body, &parsed)?);
         let notifications = &mut parsed.notifications;
         for (event, targets) in [
             ("on_task_complete", &mut notifications.on_task_complete),
@@ -183,13 +185,30 @@ pub(crate) fn add_member_exports(
                 "  ⚠ {canon}: left out of the export: {}",
                 left_out.join(", ")
             );
-            body = serde_yaml::to_string(&parsed)
-                .with_context(|| format!("serialize profile for '{canon}'"))?
-                .into_bytes();
         }
+        let body = serde_yaml::to_string(&parsed)
+            .with_context(|| format!("serialize profile for '{canon}'"))?
+            .into_bytes();
         files.push((format!("members/{canon}/profile.yaml"), body));
     }
     Ok(())
+}
+
+/// Notification events in `body` that `parsed` dropped, as this build does not
+/// know them.
+fn unknown_events(body: &[u8], parsed: &mur_common::AgentProfile) -> Result<Vec<String>> {
+    let raw: serde_yaml::Value = serde_yaml::from_slice(body)?;
+    let known = serde_yaml::to_value(&parsed.notifications)?;
+    let events = raw.get("notifications").and_then(|n| n.as_mapping());
+    Ok(events
+        .into_iter()
+        .flat_map(|events| events.keys())
+        .filter(|event| known.get(event).is_none())
+        .map(|event| match event.as_str() {
+            Some(event) => format!("notifications.{event} (unknown to this version of MUR)"),
+            None => "a notification event without a name".to_string(),
+        })
+        .collect())
 }
 
 #[cfg(test)]
@@ -316,6 +335,41 @@ mod tests {
             exported.notifications.on_error,
             vec![NotificationTarget::Commander]
         );
+    }
+
+    #[test]
+    fn member_export_leaves_out_notification_settings_it_does_not_know() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let pm = home.join("agents").join("pm");
+        std::fs::create_dir_all(&pm).unwrap();
+        let mut profile = mur_common::AgentProfile::default_for_tests();
+        profile.name = "pm".into();
+        let fleet: Fleet =
+            serde_yaml::from_str("name: dev\ngoal: g\nmembers: [pm]\nchannel_id: fleet-dev\n")
+                .unwrap();
+
+        for (event, target) in [
+            (
+                "on_start",
+                "{target: webhook, url: 'https://h.example.com/s3cret'}",
+            ),
+            ("on_error", "{target: commander, token: s3cret}"),
+        ] {
+            let mut doc = serde_yaml::to_value(&profile).unwrap();
+            doc["notifications"][event] = serde_yaml::from_str(&format!("[{target}]")).unwrap();
+            let on_disk = serde_yaml::to_string(&doc).unwrap();
+            std::fs::write(pm.join("profile.yaml"), &on_disk).unwrap();
+
+            let parsed = serde_yaml::from_str(&on_disk).unwrap();
+            let unknown = unknown_events(on_disk.as_bytes(), &parsed).unwrap();
+            assert_eq!(unknown.len(), usize::from(event == "on_start"));
+
+            let mut files = Vec::new();
+            add_member_exports(home, &fleet, &mut files).unwrap();
+            let exported = String::from_utf8_lossy(&files[0].1);
+            assert!(!exported.contains("s3cret"), "{event}");
+        }
     }
 
     #[test]
