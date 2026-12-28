@@ -1,0 +1,160 @@
+use super::*;
+use std::fs;
+
+fn wf(description: &str) -> String {
+    format!("name: demo\ndescription: {description}\ncontent: body\nsteps: []\n")
+}
+
+struct Device(tempfile::TempDir);
+
+impl Device {
+    fn new() -> Self {
+        let d = tempfile::tempdir().unwrap();
+        fs::create_dir_all(d.path().join("workflows")).unwrap();
+        Self(d)
+    }
+    /// A device that has synced `content`.
+    fn synced(content: &str) -> Self {
+        let d = Self::new();
+        d.pull(content);
+        d
+    }
+    fn path(&self) -> PathBuf {
+        self.0.path().join("workflows/demo.yaml")
+    }
+    fn edit(&self, content: &str) {
+        fs::write(self.path(), content).unwrap();
+    }
+    fn local(&self) -> String {
+        fs::read_to_string(self.path()).unwrap()
+    }
+    fn pull(&self, server: &str) -> PullReport {
+        let data = [serde_json::json!({"name": "demo", "yaml_content": server})];
+        apply_pulled(self.0.path(), &data, None).unwrap()
+    }
+    /// The test `push_unsynced_workflows` uses to decide what to upload.
+    fn would_push(&self) -> bool {
+        fs::read_to_string(synced_path(&self.0.path().join("workflows"), "demo"))
+            .is_ok_and(|h| h.trim() != content_hash(&self.local()))
+    }
+}
+
+#[test]
+fn a_new_workflow_is_written_and_not_pushed_back() {
+    let d = Device::new();
+    assert_eq!(d.pull(&wf("v1")).pulled, 1);
+    assert_eq!(d.local(), wf("v1"));
+    assert!(d.path().with_extension("synced").exists());
+    assert!(!d.would_push());
+}
+
+#[test]
+fn an_edit_made_only_here_survives_and_is_still_pushed() {
+    let d = Device::synced(&wf("v1"));
+    d.edit(&wf("mine"));
+    let r = d.pull(&wf("v1"));
+    assert_eq!(d.local(), wf("mine"));
+    assert_eq!((r.pulled, r.kept), (0, vec!["demo".to_string()]));
+    assert!(d.would_push());
+}
+
+#[test]
+fn an_edit_made_only_elsewhere_is_taken() {
+    let d = Device::synced(&wf("v1"));
+    let r = d.pull(&wf("v2"));
+    assert_eq!(d.local(), wf("v2"));
+    assert!(r.conflicts.is_empty());
+    assert!(!d.would_push());
+}
+
+#[test]
+fn edits_on_both_sides_take_the_server_and_save_the_local_one() {
+    let d = Device::synced(&wf("v1"));
+    d.edit(&wf("mine"));
+    let r = d.pull(&wf("v2"));
+    assert_eq!(d.local(), wf("v2"));
+    let [(name, saved)] = r.conflicts.as_slice() else {
+        panic!("expected one conflict: {r:?}");
+    };
+    assert_eq!(name, "demo");
+    assert_eq!(fs::read_to_string(saved).unwrap(), wf("mine"));
+    assert!(!saved.starts_with(d.0.path().join("workflows")));
+
+    // A second conflict does not replace the first saved version.
+    d.edit(&wf("mine again"));
+    let r = d.pull(&wf("v3"));
+    assert_eq!(fs::read_to_string(saved).unwrap(), wf("mine"));
+    assert_eq!(
+        fs::read_to_string(&r.conflicts[0].1).unwrap(),
+        wf("mine again")
+    );
+}
+
+#[test]
+fn a_never_synced_local_workflow_is_saved_before_being_replaced() {
+    let d = Device::new();
+    d.edit(&wf("mine"));
+    let r = d.pull(&wf("v1"));
+    assert_eq!(d.local(), wf("v1"));
+    assert_eq!(fs::read_to_string(&r.conflicts[0].1).unwrap(), wf("mine"));
+}
+
+/// Older builds did not update the marker on a pull.
+#[test]
+fn a_stale_marker_is_repaired_when_both_sides_match() {
+    let d = Device::synced(&wf("v1"));
+    d.edit(&wf("v2"));
+    let r = d.pull(&wf("v2"));
+    assert!(r.kept.is_empty() && r.conflicts.is_empty() && r.pulled == 0);
+    assert!(!d.would_push());
+}
+
+/// Moving the mtime makes every sync reindex (#2326).
+#[test]
+fn identical_content_leaves_the_file_untouched() {
+    let d = Device::synced(&wf("v1"));
+    let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+    let f = fs::File::options().write(true).open(d.path()).unwrap();
+    f.set_modified(old).unwrap();
+    d.pull(&wf("v1"));
+    assert_eq!(fs::metadata(d.path()).unwrap().modified().unwrap(), old);
+}
+
+/// No saved copy, no overwrite.
+#[test]
+fn the_local_edit_stays_when_it_cannot_be_saved() {
+    let d = Device::synced(&wf("v1"));
+    d.edit(&wf("mine"));
+    fs::write(d.0.path().join(CONFLICTS_DIR), "not a directory").unwrap();
+    let data = [serde_json::json!({"name": "demo", "yaml_content": wf("v2")})];
+    assert!(apply_pulled(d.0.path(), &data, None).is_err());
+    assert_eq!(d.local(), wf("mine"));
+}
+
+#[test]
+fn unparseable_and_unsafe_entries_are_not_written() {
+    let d = Device::new();
+    let data = [
+        serde_json::json!({"name": "bad", "yaml_content": "steps: ["}),
+        serde_json::json!({"name": "..", "yaml_content": wf("v1")}),
+        serde_json::json!({"name": "-x", "yaml_content": wf("v1")}),
+    ];
+    let r = apply_pulled(d.0.path(), &data, None).unwrap();
+    assert_eq!((r.pulled, r.rejected.len()), (0, 1));
+    assert_eq!(
+        fs::read_dir(d.0.path().join("workflows")).unwrap().count(),
+        0
+    );
+}
+
+#[test]
+fn a_teammates_workflow_of_the_same_name_does_not_replace_the_users_own() {
+    let own = serde_json::json!({"name": "demo", "user_id": "me", "yaml_content": wf("mine")});
+    let team = serde_json::json!({"name": "demo", "user_id": "you", "yaml_content": wf("theirs")});
+    for data in [[own.clone(), team.clone()], [team, own]] {
+        let d = Device::synced(&wf("mine"));
+        let r = apply_pulled(d.0.path(), &data, Some("me")).unwrap();
+        assert_eq!(d.local(), wf("mine"));
+        assert_eq!(r.pulled, 0);
+    }
+}

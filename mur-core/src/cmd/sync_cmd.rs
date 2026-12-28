@@ -7,6 +7,7 @@ mod device;
 mod skill_bundle;
 mod skill_install;
 mod transport;
+mod workflow_pull;
 
 pub use device::DeviceSyncDirection;
 pub(crate) use device::device_sync;

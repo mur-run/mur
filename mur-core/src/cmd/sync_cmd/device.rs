@@ -1,3 +1,4 @@
+use super::workflow_pull::{PullReport, apply_pulled};
 use super::*;
 
 /// Run device sync (cloud API or git pull/commit/push) based on config.
@@ -27,8 +28,8 @@ pub(crate) async fn device_sync(
             // Cloud sync via server API — requires authentication
             let server_url = &config.server.url;
             let mur_dir = mur_common::home::mur_home_or_err()?;
-            let token = match crate::auth::load_tokens() {
-                Some(t) => t.access_token,
+            let (token, user_id) = match crate::auth::load_tokens() {
+                Some(t) => (t.access_token, t.user_id),
                 None => {
                     if !quiet {
                         eprintln!("  ⚠ Not authenticated. Run `mur auth login` for cloud sync.");
@@ -247,56 +248,29 @@ pub(crate) async fn device_sync(
                             if let Ok(resp) = serde_json::from_str::<serde_json::Value>(&body)
                                 && let Some(data) = resp.get("data").and_then(|d| d.as_array())
                             {
-                                let workflows_dir = mur_dir.join("workflows");
-                                std::fs::create_dir_all(&workflows_dir)?;
-                                let mut pulled = 0u32;
-                                let mut rejected: Vec<String> = Vec::new();
-                                for item in data {
-                                    let name = item
-                                        .get("name")
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or_default();
-                                    let yaml_content = item
-                                        .get("yaml_content")
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or_default();
-                                    if name.is_empty() || yaml_content.is_empty() {
-                                        continue;
-                                    }
-                                    // Sanitize name to prevent path traversal
-                                    let safe_name = name.replace(['/', '\\', '~'], "_");
-                                    if safe_name.is_empty()
-                                        || safe_name.contains("..")
-                                        || safe_name.starts_with('-')
-                                    {
-                                        continue;
-                                    }
-                                    let path = workflows_dir.join(format!("{}.yaml", safe_name));
-                                    if !path.starts_with(&workflows_dir) {
-                                        continue;
-                                    }
-                                    // Parse before writing. The name and path
-                                    // checks above stop a malicious filename;
-                                    // nothing stopped content that cannot
-                                    // load. An unparseable workflow written
-                                    // here is rewritten on every sync and
-                                    // warns forever from the store, naming a
-                                    // file the user cannot fix and did not
-                                    // create (#803).
-                                    if let Err(e) =
-                                        serde_yaml_ng::from_str::<mur_common::workflow::Workflow>(
-                                            yaml_content,
-                                        )
-                                    {
-                                        rejected.push(format!("{safe_name} ({e})"));
-                                        continue;
-                                    }
-                                    if write_if_changed(&path, yaml_content)? {
-                                        pulled += 1;
-                                    }
-                                }
+                                let PullReport {
+                                    pulled,
+                                    kept,
+                                    conflicts,
+                                    rejected,
+                                } = apply_pulled(&mur_dir, data, user_id.as_deref())?;
                                 if !quiet && pulled > 0 {
                                     eprintln!("  ✓ Pulled {} workflow(s) from server.", pulled);
+                                }
+                                if !quiet && !kept.is_empty() {
+                                    eprintln!(
+                                        "  ✎ Kept {} workflow(s) edited here and not uploaded yet: {}",
+                                        kept.len(),
+                                        kept.join(", "),
+                                    );
+                                }
+                                // Said even when quiet: the file in use changed.
+                                for (name, saved) in &conflicts {
+                                    eprintln!(
+                                        "  ⚠ Workflow {name} was edited both here and elsewhere. \
+                                         The server's version is now in use; yours is saved at {}",
+                                        saved.display(),
+                                    );
                                 }
                                 // Report rather than write. Silence here would
                                 // reproduce the old failure in a new place: the
@@ -688,55 +662,5 @@ impl DeviceSyncDirection {
             Self::Push => "push",
             Self::Both => "pull+push",
         }
-    }
-}
-
-/// Write `content` to `path` unless the file already holds exactly that.
-/// Returns whether it wrote.
-///
-/// The pull hands back every workflow on every sync. Rewriting identical
-/// bytes bumped each YAML's mtime, `is_index_dirty` (mtime-based) then saw
-/// the index as stale on every run, and each sync re-ran the reindex — which
-/// also rebuilt the whole channel index under one write lock (#2326).
-fn write_if_changed(path: &std::path::Path, content: &str) -> std::io::Result<bool> {
-    if std::fs::read(path).is_ok_and(|old| old == content.as_bytes()) {
-        return Ok(false);
-    }
-    std::fs::write(path, content)?;
-    Ok(true)
-}
-
-#[cfg(test)]
-mod write_if_changed_tests {
-    use super::write_if_changed;
-
-    #[test]
-    fn identical_content_leaves_the_file_untouched() {
-        let d = tempfile::tempdir().unwrap();
-        let p = d.path().join("wf.yaml");
-        assert!(
-            write_if_changed(&p, "a: 1\n").unwrap(),
-            "new file must be written"
-        );
-
-        let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
-        std::fs::File::options()
-            .write(true)
-            .open(&p)
-            .unwrap()
-            .set_modified(old)
-            .unwrap();
-
-        assert!(!write_if_changed(&p, "a: 1\n").unwrap());
-        assert_eq!(
-            std::fs::metadata(&p).unwrap().modified().unwrap(),
-            old,
-            "mtime moved"
-        );
-
-        // Control: different content is written and moves the mtime.
-        assert!(write_if_changed(&p, "a: 2\n").unwrap());
-        assert_eq!(std::fs::read_to_string(&p).unwrap(), "a: 2\n");
-        assert_ne!(std::fs::metadata(&p).unwrap().modified().unwrap(), old);
     }
 }
