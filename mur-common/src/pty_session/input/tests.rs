@@ -632,3 +632,31 @@ fn a_started_command_is_one_command() {
     }
     assert!(!marks_at_start(&args(&["kubectl", "get", "pods"])).moved);
 }
+
+#[test]
+fn the_commands_of_a_text_are_found_in_a_longer_one() {
+    for (text, want) in [
+        ("make deploy\n", &["make deploy"][..]),
+        ("make  deploy ", &["make deploy"]),
+        ("cd /srv && make deploy\n", &["cd /srv", "make deploy"]),
+        ("ls\nmake deploy\n", &["ls", "make deploy"]),
+        ("ls\n\n", &["", "ls"]),
+        ("\n", &[""]),
+        ("ls;\n", &["ls"]),
+    ] {
+        assert_eq!(commands_of(text), want, "{text:?}");
+    }
+    for text in [
+        "make 'deploy'\n",
+        "make \\\ndeploy\n",
+        "if true; then make deploy; fi\n",
+        "x=$(make deploy)\n",
+        "echo 'unfinished; make deploy\n",
+    ] {
+        let found = commands_of(text);
+        assert!(
+            found.iter().any(|c| c == "make deploy"),
+            "{text:?} {found:?}"
+        );
+    }
+}

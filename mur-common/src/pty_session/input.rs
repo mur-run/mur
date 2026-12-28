@@ -124,6 +124,9 @@ const HOST_TRUST: &[&str] = &[
 /// ssh flags that cannot start a program or reuse a connection.
 const PLAIN_SSH_FLAGS: &[&str] = &["-p", "-l", "-t", "-tt", "-T", "-4", "-6", "-v", "-q", "-C"];
 
+/// Where [`commands_of`] ends a command, quoted or not.
+const ENDS_COMMAND: &[char] = &[';', '|', '&', '(', ')', '{', '}', '<', '>', '`'];
+
 /// Why an approval of the terminal does not cover an input.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reason {
@@ -262,6 +265,37 @@ pub(crate) fn readings(text: &str) -> Vec<String> {
     }
     let unquoted: Vec<String> = out.iter().filter_map(|t| quoting::stripped(t)).collect();
     out.extend(unquoted);
+    out
+}
+
+/// Every command `text` may run, words separated by one space, for telling
+/// whether two inputs share one. An empty line counts: it can answer a prompt.
+///
+/// It only splits, never fails, and splits too much rather than too little. So
+/// the commands of an input are also found when it is part of a longer one.
+pub fn commands_of(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = readings(text)
+        .iter()
+        .flat_map(|r| {
+            r.split_terminator('\n')
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .flat_map(|line| {
+            let commands: Vec<String> = line
+                .split(ENDS_COMMAND)
+                .map(clear::without_keywords)
+                .filter(|c| !c.is_empty())
+                .collect();
+            if commands.is_empty() {
+                vec![String::new()]
+            } else {
+                commands
+            }
+        })
+        .collect();
+    out.sort_unstable();
+    out.dedup();
     out
 }
 
