@@ -6,6 +6,7 @@
 //! and copies everything the program prints to `out`.
 
 use anyhow::{Context, Result};
+use mur_common::hitl::tool_tier::pty::SEND_SEEN_ENV;
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
@@ -119,6 +120,8 @@ fn spawn_on(slave: &OwnedFd, program: &str, args: &[String]) -> Result<std::proc
 pub(super) fn spawn_command_on(slave: &OwnedFd, mut cmd: Command) -> Result<std::process::Child> {
     let fd = slave.as_raw_fd();
     let program = cmd.get_program().to_string_lossy().into_owned();
+    // About the call that started us, not about the program.
+    cmd.env_remove(SEND_SEEN_ENV);
     // SAFETY: only async-signal-safe calls between fork and exec.
     unsafe {
         cmd.pre_exec(move || {

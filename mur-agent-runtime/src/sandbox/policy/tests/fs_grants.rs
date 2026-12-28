@@ -35,7 +35,7 @@ fn own_profile_and_identity_key_always_denied() {
     // Pinned by name, not only by iterating the constant: dropping the
     // public key material from the list would let the router agent sign
     // its own HITL approvals, and a loop over the list cannot notice that.
-    for f in ["identity.pub", "rotations.jsonl"] {
+    for f in ["identity.pub", "rotations.jsonl", "ssh"] {
         assert!(
             SELF_PROTECTED_AGENT_FILES.contains(&f),
             "{f} must stay self-protected"

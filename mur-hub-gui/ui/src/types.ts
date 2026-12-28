@@ -318,7 +318,9 @@ export interface HitlRequest {
   /** Channel the turn runs in; a session answer is scoped to it. */
   channel_id?: string | null;
   /** What "don't ask again this session" would cover; absent = keep asking. */
-  session_grant?: { key: string; label: string };
+  session_grant?: { key: string; label: string; terminal?: boolean };
+  /** Input to a terminal, decoded: what is typed, then where it goes. */
+  terminal_lines?: string[];
   /** The Hub already allowed this call from a session answer: show, don't ask. */
   auto_allowed?: boolean;
 }
@@ -328,7 +330,7 @@ export interface HitlBatchPayload extends HitlRequest {
   calls?: Array<
     Pick<
       HitlRequest,
-      "hitl_id" | "tool_name" | "tool_input" | "action_hash" | "shown_hash" | "shown_text" | "session_grant"
+      "hitl_id" | "tool_name" | "tool_input" | "action_hash" | "shown_hash" | "shown_text" | "session_grant" | "terminal_lines"
     > & {
       step_id?: string;
       prompt?: string;

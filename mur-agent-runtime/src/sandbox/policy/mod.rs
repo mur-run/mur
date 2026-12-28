@@ -58,15 +58,20 @@ pub const RESTRICTED_GENERAL_PORTS: [u16; 4] = [80, 443, 8080, 8443];
 /// the runtime writes either file after the seal — `mur agent create` and
 /// `mur agent rekey` do, from the user's shell.
 ///
+/// `ssh` holds the host keys the user confirmed. An agent that can add one
+/// decides for itself which host is the real one. Only `mur agent ssh`, run by
+/// the user, writes there.
+///
 /// The rest of agent_home stays writable (running.lock, running.sentinel,
 /// stderr.log). Shared with the tool-level entitlement gate
 /// (`tools::fs_policy`) so the kernel profile and the file tools deny the same
 /// set. Which of these stay READABLE is [`SELF_PROTECTED_WRITE_ONLY`].
-pub const SELF_PROTECTED_AGENT_FILES: [&str; 4] = [
+pub const SELF_PROTECTED_AGENT_FILES: [&str; 5] = [
     "profile.yaml",
     "identity.key",
     "identity.pub",
     "rotations.jsonl",
+    mur_common::agent::SSH_DIR,
 ];
 
 /// The subset of [`SELF_PROTECTED_AGENT_FILES`] denied for WRITE only.
@@ -75,13 +80,18 @@ pub const SELF_PROTECTED_AGENT_FILES: [&str; 4] = [
 /// and is how the agent explains its limits. `identity.pub` and
 /// `rotations.jsonl` are public verification material: peers and the runtime
 /// itself read them to verify this agent's signed events, and a read deny
-/// would fail-close every channel it writes to. `identity.key` is absent — it
+/// would fail-close every channel it writes to. `ssh` is read by the agent's
+/// own ssh. `identity.key` is absent — it
 /// stays read-denied, because holding it is signing authority.
 ///
 /// One list for both enforcement points, so the SBPL profile and the file-tool
 /// read gate cannot disagree about what is readable.
-pub const SELF_PROTECTED_WRITE_ONLY: [&str; 3] =
-    ["profile.yaml", "identity.pub", "rotations.jsonl"];
+pub const SELF_PROTECTED_WRITE_ONLY: [&str; 4] = [
+    "profile.yaml",
+    "identity.pub",
+    "rotations.jsonl",
+    mur_common::agent::SSH_DIR,
+];
 
 /// Expand a `~`-relative entitlement path the way the sandbox builder does.
 ///

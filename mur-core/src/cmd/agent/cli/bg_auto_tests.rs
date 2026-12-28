@@ -112,6 +112,36 @@ async fn a_risky_background_call_still_waits_for_the_user() {
     }
 }
 
+/// Typing into a terminal asks in the background too. An answer for one
+/// terminal carries over, and covers no other terminal and no risky line.
+#[tokio::test(flavor = "multi_thread")]
+async fn background_terminal_input_needs_its_own_answer() {
+    const GRANTED: &str = "pty-session:prod-9f31c2ab";
+    for (grant, cmd) in [
+        (None, "mur pty send prod-9f31c2ab ls Enter"),
+        (Some(GRANTED), "mur pty send prod-4be07d15 ls Enter"),
+        (Some(GRANTED), "mur pty send prod-9f31c2ab 'sudo -i' Enter"),
+        (Some(GRANTED), "mur pty start prod -- ssh u@h"),
+    ] {
+        let (tx, _rx) = mpsc::channel(16);
+        let (mut app, task, answers) = running_turn();
+        app.auto_approve = true;
+        app.session_tool_allow.extend(grant.map(str::to_owned));
+        detach_turn(&mut app, &tx).unwrap();
+        raise(&mut app, &task, bash("h-1", cmd), &tx);
+        assert!(announced(&app), "{cmd} was not announced");
+        assert!(answers.recv_timeout(SILENCE).is_err(), "{cmd} was answered");
+    }
+    let (tx, _rx) = mpsc::channel(16);
+    let (mut app, task, answers) = running_turn();
+    app.session_tool_allow.insert(GRANTED.into());
+    detach_turn(&mut app, &tx).unwrap();
+    let plain = bash("h-2", "mur pty send prod-9f31c2ab ls Enter");
+    raise(&mut app, &task, plain, &tx);
+    let got = answers.recv_timeout(ANSWER_WAIT).expect("never answered");
+    assert_auto_allowed(&got, "h-2");
+}
+
 /// `/auto off` reaches the turns already in the background.
 #[tokio::test(flavor = "multi_thread")]
 async fn auto_off_makes_a_background_turn_ask() {

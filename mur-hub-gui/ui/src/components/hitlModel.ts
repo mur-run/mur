@@ -23,6 +23,7 @@ export function expandBatch(p: HitlBatchPayload): HitlRequest[] {
       // so showing that one would let a relay put any text on the card.
       prompt: c.prompt ?? "",
       session_grant: c.session_grant,
+      terminal_lines: c.terminal_lines,
     }));
   }
   return [

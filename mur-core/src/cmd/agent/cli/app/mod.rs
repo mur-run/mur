@@ -147,6 +147,8 @@ pub struct App {
     /// confirm with Enter. Reset to 0 (`Yes`, this call only) on every new
     /// gate, so the row under a reflex Enter is always the narrowest one.
     pub hitl_selected: usize,
+    /// The gate whose session-answer limits the last frame showed whole.
+    pub(super) hitl_scope_shown: Option<super::ui::ScopeShown>,
     /// The card and draft a row was last chosen for; see `hitl::HitlPick`.
     pub hitl_pick: Option<super::hitl::HitlPick>,
     /// The card whose "Enter did nothing" hint was already shown.
@@ -185,6 +187,8 @@ pub struct App {
     /// Tools the user marked "always allow" for THIS session via the HITL
     /// modal's `[a]` key. Same lifetime rules as `auto_approve`.
     pub session_tool_allow: HashSet<String>,
+    /// The `mur pty` terminals this window saw being opened.
+    pub terminals: mur_common::pty_session::terminals::Terminals,
     /// Set once we've warned the user that session writes are failing, so the
     /// warning isn't repeated every turn.
     persist_warned: bool,
@@ -515,6 +519,7 @@ impl App {
             approve_shown: None,
             hitl_lapsed: None,
             hitl_selected: 0,
+            hitl_scope_shown: None,
             hitl_pick: None,
             hitl_enter_hinted: None,
             hitl_origin: crate::cmd::fleet::review::murmur::bridge::HitlOrigin::Own,
@@ -530,6 +535,7 @@ impl App {
             should_quit: false,
             auto_approve: true,
             session_tool_allow: HashSet::new(),
+            terminals: Default::default(),
             persist_warned: false,
             #[cfg(test)]
             _test_home: None,
