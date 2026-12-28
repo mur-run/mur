@@ -133,19 +133,10 @@ const DESTRUCTIVE_HEADS: &[&str] = &[
 /// `service <name> <verb>` is `systemctl <verb> <name>` by an older name.
 /// Matched as a shape because `service` alone is an ordinary word.
 const SERVICE_HEADS: &[&str] = &["service", "rc-service"];
-const SERVICE_VERBS: &[&str] = &[
-    "start",
-    "stop",
-    "restart",
-    "reload",
-    "force-reload",
-    "onestart",
-    "onestop",
-    "onerestart",
-    "forcestart",
-    "forcestop",
-    "forcerestart",
-];
+const SERVICE_VERBS: &[&str] = &["start", "stop", "restart", "reload", "force-reload"];
+/// FreeBSD's `rc.subr` takes one of these off the front of any verb, so
+/// `onestop` and `faststop` are both `stop`.
+const SERVICE_VERB_PREFIXES: &[&str] = &["fast", "force", "one", "quiet"];
 
 /// Heads that spend money or dispatch paid work.
 const SPEND_HEADS: &[&str] = &["mur-fleet", "terraform", "pulumi"];
@@ -413,6 +404,16 @@ fn deny_lists(scanned: &str, privileged: &str, whole: &str) -> (RiskTier, Option
     (tier, trigger)
 }
 
+/// Whether `word` is a verb that acts on a service, with or without one
+/// `rc.subr` prefix.
+fn is_service_verb(word: &str) -> bool {
+    SERVICE_VERBS.contains(&word)
+        || SERVICE_VERB_PREFIXES
+            .iter()
+            .filter_map(|prefix| word.strip_prefix(prefix))
+            .any(|verb| SERVICE_VERBS.contains(&verb))
+}
+
 /// `service <name> <verb>` within one command of `text`, which is already
 /// lowercase. After an option the verb may stand further on, because the option
 /// may take a value: `service -j jail nginx stop`.
@@ -429,7 +430,7 @@ fn service_call(text: &str) -> Option<String> {
                 }
                 operands += 1;
                 let acts = operands == 2 || (option && operands > 2);
-                (acts && SERVICE_VERBS.contains(w)).then(|| format!("{} {w}", words[at]))
+                (acts && is_service_verb(w)).then(|| format!("{} {w}", words[at]))
             })
         })
     })
