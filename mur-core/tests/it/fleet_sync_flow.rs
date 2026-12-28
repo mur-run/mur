@@ -1,0 +1,295 @@
+//! `mur sync fleet` against a server that answers like mur-server does.
+
+use mur_common::sync_types::{FleetEntity, FleetEntityType, FleetPushRequest, SkillFleetPayload};
+use mur_core::cmd::fleet_sync::{fleet_pull, fleet_push};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate, matchers};
+
+/// The entities of one type. Mirrors `FleetService` and `FleetStore`: `version`
+/// is 0 on a conflict, `entities` is null when nothing is newer, and an empty
+/// push is answered with a version that is not stored.
+#[derive(Clone, Default)]
+struct Store(Arc<Mutex<Vec<FleetEntity>>>);
+
+impl Store {
+    fn max(&self) -> i64 {
+        let ents = self.0.lock().unwrap();
+        ents.iter().map(|e| e.version).max().unwrap_or(0)
+    }
+    fn payload(&self, id: &str) -> String {
+        let ents = self.0.lock().unwrap();
+        let e = ents.iter().find(|e| e.logical_id == id).unwrap();
+        e.payload.clone().unwrap()
+    }
+}
+
+impl Respond for Store {
+    fn respond(&self, req: &Request) -> ResponseTemplate {
+        let max = self.max();
+        let mut ents = self.0.lock().unwrap();
+        if req.method.as_str() == "GET" {
+            let (_, since) = req.url.query_pairs().find(|(k, _)| k == "since").unwrap();
+            let since: i64 = since.parse().unwrap();
+            let newer: Vec<_> = ents.iter().filter(|e| e.version > since).collect();
+            let newer = (!newer.is_empty()).then_some(newer);
+            return ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"entities": newer, "version": max}));
+        }
+        let push: FleetPushRequest = req.body_json().unwrap();
+        if !push.force_local && push.base_version != max {
+            return ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"ok": false, "version": 0, "conflict": true}));
+        }
+        for c in push.changes {
+            ents.retain(|e| e.logical_id != c.logical_id);
+            ents.push(FleetEntity {
+                logical_id: c.logical_id,
+                content_hash: c.content_hash,
+                version: max + 1,
+                deleted: false,
+                payload: c.payload,
+            });
+        }
+        ResponseTemplate::new(200)
+            .set_body_json(serde_json::json!({"ok": true, "version": max + 1, "conflict": false}))
+    }
+}
+
+struct Device(tempfile::TempDir, String, FleetEntityType);
+
+impl Device {
+    fn new(server: &MockServer, etype: FleetEntityType) -> Self {
+        Self(tempfile::tempdir().unwrap(), server.uri(), etype)
+    }
+    fn home(&self) -> &Path {
+        self.0.path()
+    }
+    async fn try_push(&self, force: bool) -> anyhow::Result<Option<i64>> {
+        fleet_push(&self.1, "tok", self.home(), self.2, force).await
+    }
+    async fn push(&self) -> Option<i64> {
+        self.try_push(false).await.unwrap()
+    }
+    async fn pull(&self) {
+        fleet_pull(&self.1, "tok", self.home(), self.2)
+            .await
+            .unwrap();
+    }
+    fn edit(&self, name: &str, text: &str) {
+        let dir = self.home().join("agents").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("profile.yaml"), profile(name, text)).unwrap();
+    }
+    fn read(&self, name: &str) -> String {
+        let path = self.home().join("agents").join(name).join("profile.yaml");
+        std::fs::read_to_string(path).unwrap()
+    }
+    fn write_skill(&self, yaml: &str, events: &str) {
+        let dir = self.home().join("skills/s");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("skill.yaml"), yaml).unwrap();
+        std::fs::write(dir.join("events.jsonl"), events).unwrap();
+    }
+}
+
+fn profile(name: &str, text: &str) -> String {
+    format!("id: id-{name}\nname: {name}\nnote: {text}\n")
+}
+
+async fn serve() -> (MockServer, Store) {
+    let (server, store) = (MockServer::start().await, Store::default());
+    Mock::given(matchers::any())
+        .respond_with(store.clone())
+        .mount(&server)
+        .await;
+    (server, store)
+}
+
+/// Two devices that both hold version 1 of agents `x` and `y`.
+async fn two_devices() -> (MockServer, Store, Device, Device) {
+    let (server, store) = serve().await;
+    let a = Device::new(&server, FleetEntityType::AgentProfile);
+    let b = Device::new(&server, FleetEntityType::AgentProfile);
+    a.edit("x", "old");
+    a.edit("y", "old");
+    assert_eq!(a.push().await, Some(1));
+    b.pull().await;
+    (server, store, a, b)
+}
+
+#[tokio::test]
+async fn nothing_new_is_neither_an_error_nor_a_push() {
+    let (_server, store, a, b) = two_devices().await;
+    a.pull().await;
+    assert_eq!(a.push().await, None);
+    // What a pull wrote is not an edit of this device.
+    assert_eq!(b.push().await, None);
+    assert_eq!(store.max(), 1);
+
+    // An empty push used to move `b` to version 2 and past this one.
+    a.edit("x", "new");
+    assert_eq!(a.push().await, Some(2));
+    b.pull().await;
+    assert_eq!(b.read("x"), profile("x", "new"));
+}
+
+#[tokio::test]
+async fn a_conflict_pulls_the_other_edit_and_pushes_this_one() {
+    let (_server, store, a, b) = two_devices().await;
+    a.edit("x", "from a");
+    a.push().await;
+    b.edit("y", "from b");
+
+    assert_eq!(b.push().await, Some(3));
+
+    assert_eq!(b.read("x"), profile("x", "from a"));
+    assert_eq!(b.read("y"), profile("y", "from b"));
+    assert_eq!(store.payload("id-x"), profile("x", "from a"));
+    assert_eq!(store.payload("id-y"), profile("y", "from b"));
+}
+
+#[tokio::test]
+async fn a_push_never_overwrites_an_edit_made_on_both_devices() {
+    let (_server, store, a, b) = two_devices().await;
+    a.edit("x", "from a");
+    a.push().await;
+    b.edit("x", "from b");
+    b.edit("y", "from b");
+
+    assert_eq!(b.push().await, Some(3));
+    assert_eq!(b.read("x"), profile("x", "from b"));
+    assert_eq!(store.payload("id-x"), profile("x", "from a"));
+    assert_eq!(store.payload("id-y"), profile("y", "from b"));
+
+    // Still so when the next push runs into a conflict as well.
+    a.pull().await;
+    a.edit("z", "from a");
+    a.push().await;
+    b.edit("y", "again");
+    assert_eq!(b.push().await, Some(5));
+    assert_eq!(b.read("x"), profile("x", "from b"));
+    assert_eq!(store.payload("id-x"), profile("x", "from a"));
+
+    // Both ways out that the message names.
+    assert_eq!(b.try_push(true).await.unwrap(), Some(6));
+    assert_eq!(store.payload("id-x"), profile("x", "from b"));
+    assert_eq!(b.push().await, None);
+}
+
+#[tokio::test]
+async fn a_pull_settles_a_held_edit_with_the_servers_version() {
+    let (_server, _store, a, b) = two_devices().await;
+    a.edit("x", "from a");
+    a.push().await;
+    b.edit("x", "from b");
+    assert_eq!(b.push().await, None);
+    assert_eq!(b.read("x"), profile("x", "from b"));
+
+    b.pull().await;
+    assert_eq!(b.read("x"), profile("x", "from a"));
+    assert_eq!(b.push().await, None);
+}
+
+#[tokio::test]
+async fn a_forced_push_does_not_hide_versions_not_pulled_yet() {
+    let (_server, _store, a, b) = two_devices().await;
+    a.edit("x", "from a");
+    a.push().await;
+    b.edit("y", "from b");
+
+    assert_eq!(b.try_push(true).await.unwrap(), Some(3));
+    b.edit("y", "newer");
+    b.pull().await;
+
+    assert_eq!(b.read("x"), profile("x", "from a"));
+    assert_eq!(b.read("y"), profile("y", "newer"));
+}
+
+#[tokio::test]
+async fn a_version_an_older_build_counted_too_high_hides_nothing() {
+    let (_server, _store, a, b) = two_devices().await;
+    a.edit("x", "from a");
+    a.push().await;
+    std::fs::write(b.home().join(".fleet_version_agent_profile"), "9").unwrap();
+
+    b.pull().await;
+
+    assert_eq!(b.read("x"), profile("x", "from a"));
+}
+
+#[tokio::test]
+async fn a_second_conflict_is_an_error_and_records_nothing() {
+    let server = MockServer::start().await;
+    let conflict = serde_json::json!({"ok": false, "version": 0, "conflict": true});
+    let empty = serde_json::json!({"entities": null, "version": 7});
+    for (method, body) in [("POST", conflict), ("GET", empty)] {
+        Mock::given(matchers::method(method))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(&server)
+            .await;
+    }
+    let b = Device::new(&server, FleetEntityType::AgentProfile);
+    b.edit("x", "from b");
+
+    assert!(b.try_push(false).await.is_err());
+
+    assert!(!b.home().join(".fleet_manifest_agent_profile.json").exists());
+    assert_eq!(b.read("x"), profile("x", "from b"));
+}
+
+#[tokio::test]
+async fn a_skill_edit_survives_a_conflict_over_events() {
+    let (server, store) = serve().await;
+    let a = Device::new(&server, FleetEntityType::Skill);
+    let b = Device::new(&server, FleetEntityType::Skill);
+    let event = |device: &str| {
+        let ev = mur_common::skill::event_log::SkillEvent::Retrieval {
+            ts: chrono::Utc::now(),
+            device_id: device.into(),
+        };
+        serde_json::to_string(&ev).unwrap() + "\n"
+    };
+    let (old, new) = ("name: s\nversion: 1.0.0\n", "name: s\nversion: 2.0.0\n");
+    a.write_skill(old, "");
+    a.push().await;
+    b.pull().await;
+    a.write_skill(old, &event("dev-a"));
+    a.push().await;
+    b.write_skill(new, &event("dev-b"));
+
+    assert_eq!(b.push().await, Some(3));
+
+    let dir = b.home().join("skills/s");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("skill.yaml")).unwrap(),
+        new
+    );
+    let sent: SkillFleetPayload = serde_json::from_str(&store.payload("s")).unwrap();
+    assert_eq!(sent.manifest_yaml, new);
+    for events in [
+        std::fs::read_to_string(dir.join("events.jsonl")).unwrap(),
+        sent.events_jsonl,
+    ] {
+        assert!(events.contains("dev-a") && events.contains("dev-b"));
+    }
+}
+
+/// An older build recorded a refused push as uploaded in version 0.
+#[tokio::test]
+async fn an_upload_an_older_build_lost_is_sent_again() {
+    let (_server, store, _a, b) = two_devices().await;
+    b.edit("z", "never sent");
+    assert_eq!(b.push().await, Some(2));
+    let path = b.home().join(".fleet_manifest_agent_profile.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    manifest["id-z"]["version"] = 0.into();
+    std::fs::write(&path, manifest.to_string()).unwrap();
+    store.0.lock().unwrap().retain(|e| e.logical_id != "id-z");
+    std::fs::write(b.home().join(".fleet_version_agent_profile"), "0").unwrap();
+
+    assert_eq!(b.push().await, Some(2));
+
+    assert_eq!(store.payload("id-z"), profile("z", "never sent"));
+}

@@ -195,8 +195,8 @@ fn section_aligns_and_says_none_when_empty() {
     );
 }
 
-/// #3186: the launch merge refuses two profiles whose saved states share a
-/// host even though their declared domains are siblings; status says so.
+/// #3186: the launch merge leaves out two profiles whose saved states share
+/// a host even though their declared domains are siblings; status says so.
 #[test]
 fn a_shared_host_in_saved_state_is_flagged() {
     let t = tempfile::tempdir().unwrap();

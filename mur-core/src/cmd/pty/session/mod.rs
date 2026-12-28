@@ -2,7 +2,7 @@
 //! commands.
 //!
 //! `start` leaves a holder process behind ([`holder`]) that owns the PTY and
-//! answers one JSON request per connection on `$TMPDIR/mur-pty/<name>.sock`.
+//! answers one line of JSON per connection on `$TMPDIR/mur-pty/<name>.sock`.
 //! The holder picks the full name ([`mur_common::pty_session::name`]) and
 //! changes it when the terminal may have a new user or host, so an approval
 //! given for a name never covers more than the person saw.
@@ -272,7 +272,7 @@ fn request(name: &SessionName, op: Op) -> Result<Reply> {
     let mut sock = UnixStream::connect(&paths.sock).with_context(none)?;
     sock.set_read_timeout(Some(IO_TIMEOUT))?;
     sock.set_write_timeout(Some(IO_TIMEOUT))?;
-    let body = serde_json::to_vec(&Request {
+    let mut body = serde_json::to_vec(&Request {
         name: name.to_string(),
         token,
         op,
@@ -281,8 +281,12 @@ fn request(name: &SessionName, op: Op) -> Result<Reply> {
         body.len() as u64 <= MAX_REQUEST_BYTES,
         "too much to send at once"
     );
+    // JSON has no raw newline, so this one ends the request.
+    body.push(b'\n');
     sock.write_all(&body)?;
-    sock.shutdown(std::net::Shutdown::Write)?;
+    // Only a holder from before the newline waits for this. A newer one may
+    // already have answered and closed, which makes it fail on macOS.
+    let _ = sock.shutdown(std::net::Shutdown::Write);
     let mut answer = Vec::new();
     sock.read_to_end(&mut answer)
         .with_context(|| format!("session {name} did not answer"))?;

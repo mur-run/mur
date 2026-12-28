@@ -128,7 +128,7 @@ mod tests {
         let e = validate_loopback_base_url("http://127.0.0.1:port/v1", "/v1")
             .unwrap_err()
             .to_string();
-        assert!(!e.contains("not an http URL"), "{e}");
+        assert!(!e.contains("scheme"), "{e}");
         assert!(e.contains("invalid port"), "{e}");
     }
 }

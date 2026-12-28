@@ -121,18 +121,39 @@ impl MethodHandler for ToolsCallHandler {
             None => None,
         };
         let guarded = self.runner.guarded();
-        let (decisions, step_ids) = guarded
-            .gate_response(&task_id, std::slice::from_ref(&call))
-            .await;
-        let entry = match guarded
-            .handle_tool_call(
-                &task_id,
-                &call,
-                decisions.get(&call_id).cloned(),
-                step_ids.get(&call_id).cloned(),
-            )
-            .await
-        {
+        let run = async {
+            let (decisions, step_ids) = guarded
+                .gate_response(&task_id, std::slice::from_ref(&call))
+                .await;
+            guarded
+                .handle_tool_call(
+                    &task_id,
+                    &call,
+                    decisions.get(&call_id).cloned(),
+                    step_ids.get(&call_id).cloned(),
+                )
+                .await
+        };
+        // A CLI-spawn turn's calls end with it, the approval wait included: a
+        // late allow must not run a tool for a turn that was cancelled.
+        let calls = guarded
+            .shim_trust
+            .as_ref()
+            .and_then(|t| t.calls_of(ctx.conn.as_deref(), &task_id));
+        let ran = match calls {
+            Some(calls) => calls.run(run).await,
+            None => Some(run.await),
+        };
+        let Some(ran) = ran else {
+            self.runner.drop_lent_approval_sink(&task_id, lent).await;
+            return Ok(json!({
+                "call_id": call_id,
+                "content": "the turn this call belongs to has ended; the call was stopped",
+                "is_error": true,
+                "error_code": "turn_ended",
+            }));
+        };
+        let entry = match ran {
             Ok(e) => e,
             // A refusal is an answer, not a transport failure. `handle_tool_call`
             // reports a HITL denial as `Err(TaskError { code: "hitl_denied" })`,
@@ -165,6 +186,110 @@ impl MethodHandler for ToolsCallHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Reports that it started, then finishes only when told to.
+    struct HeldTool {
+        started: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+        finished: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::tools::ToolExecutor for HeldTool {
+        fn name(&self) -> &str {
+            "held_tool"
+        }
+        fn def(&self) -> crate::llm::ToolDef {
+            crate::llm::ToolDef {
+                name: "held_tool".into(),
+                description: "a tool for tests".into(),
+                input_schema: json!({"type": "object"}),
+            }
+        }
+        async fn execute(
+            &self,
+            _input: Value,
+        ) -> Result<crate::tools::ToolOutput, crate::tools::ToolError> {
+            self.started.notify_one();
+            self.release.notified().await;
+            self.finished
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok("held ran".to_string().into())
+        }
+    }
+
+    fn allow_all() -> Vec<mur_common::agent::ToolRule> {
+        vec![mur_common::agent::ToolRule {
+            pattern: "*".into(),
+            policy: mur_common::agent::ToolPolicy::Allow,
+            risk: None,
+            bypass_builtin_tier_floor: Default::default(),
+        }]
+    }
+
+    #[tokio::test]
+    async fn a_call_in_flight_stops_with_its_cli_turn() {
+        let (started, release) = <(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>::default();
+        let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let runner = Arc::new(
+            TaskRunner::new_stub_echo()
+                .with_tools(vec![Arc::new(HeldTool {
+                    started: started.clone(),
+                    release: release.clone(),
+                    finished: finished.clone(),
+                })])
+                .with_tools_policy(allow_all()),
+        );
+        let trust = runner.guarded().shim_trust.unwrap();
+        let ticket = trust.issue("t-1");
+        let call = tokio::spawn(async move {
+            ToolsCallHandler::new(runner)
+                .handle(
+                    Some(json!({ "task_id": "t-1", "name": "held_tool" })),
+                    &ctx(),
+                )
+                .await
+        });
+        let limit = std::time::Duration::from_secs(10);
+        tokio::time::timeout(limit, started.notified())
+            .await
+            .expect("the tool never started");
+        let calls = trust.calls_of(None, "t-1").expect("a live turn");
+        drop(ticket);
+        tokio::time::timeout(limit, calls.stop())
+            .await
+            .expect("the call outlived its turn");
+        release.notify_one();
+        let out = call.await.unwrap().expect("handler");
+        assert_eq!(out["error_code"], json!("turn_ended"), "{out}");
+        assert!(!finished.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    /// The shim's connection can outlast its turn by a buffered request, and
+    /// by then the id may name a newer turn.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_shim_cannot_call_into_a_later_turn_with_its_id() {
+        let runner = Arc::new(runner_with_probe().with_tools_policy(allow_all()));
+        let trust = runner.guarded().shim_trust.unwrap();
+        let first = trust.issue("t-1");
+        first.bind_cli_pid(std::os::unix::process::parent_id());
+        let ctx = ctx().with_conn(crate::hitl::shim_ticket::Connection::new(Some(
+            std::process::id(),
+        )));
+        trust
+            .redeem(ctx.conn.as_deref().unwrap(), "t-1", &first.ticket)
+            .expect("redeem");
+        let h = ToolsCallHandler::new(runner);
+        let call = || Some(json!({ "task_id": "t-1", "name": "probe_tool" }));
+        let out = h.handle(call(), &ctx).await.expect("handler");
+        assert_eq!(out["content"], json!("probe ran"), "{out}");
+
+        drop(first);
+        let _second = trust.issue("t-1");
+        let out = h.handle(call(), &ctx).await.expect("handler");
+        assert_eq!(out["error_code"], json!("turn_ended"), "{out}");
+    }
 
     fn ctx() -> RequestContext {
         // No per-connection notifier: these tests drive the handler directly,

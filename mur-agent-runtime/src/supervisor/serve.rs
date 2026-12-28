@@ -120,15 +120,16 @@ pub(super) async fn serve(boot: boot::Boot) -> anyhow::Result<()> {
         p.attach_events(denied_tx);
     }
     let egress_for_grants = egress_proxy.clone();
-    let watch = Arc::new(crate::watch::CoWatch::new(Arc::new(
-        crate::watch::LiveWorld::new(
+    let watch = Arc::new(crate::watch::CoWatch::new(
+        Arc::new(crate::watch::LiveWorld::new(
             mur_home.clone(),
             agent_home.clone(),
             profile.inner.name.clone(),
             identity.clone(),
             profile.inner.identity.key_version,
-        )?,
-    )));
+        )?),
+        profile.inner.companion.locale.clone(),
+    ));
     let (runner, llm_for_companion, mcp_pool, model_switch) =
         crate::supervisor_runner::build_provider_runner(
             force_echo,

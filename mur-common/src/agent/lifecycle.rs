@@ -39,6 +39,18 @@ pub enum NotificationTarget {
         auth: Option<String>,
     },
 }
+impl NotificationTarget {
+    /// Holds a secret as plain text, not as a reference to one.
+    pub fn has_plaintext_secret(&self) -> bool {
+        matches!(self, Self::Webhook { .. } | Self::Webpush { .. })
+    }
+
+    /// Holds a secret or says where this machine keeps one, so it must not be
+    /// part of an export.
+    pub fn is_secretful(&self) -> bool {
+        self.has_plaintext_secret() || matches!(self, Self::Slack { .. } | Self::Email { .. })
+    }
+}
 fn default_post() -> String {
     "POST".to_string()
 }

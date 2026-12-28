@@ -94,6 +94,8 @@ struct Form {
 fn secret_forms(base_url: &str, secrets: &[&str]) -> Vec<Form> {
     let mut texts: Vec<&str> = secrets.to_vec();
     let url = reqwest::Url::parse(base_url).ok();
+    let basic = url.as_ref().map(basic_auth).unwrap_or_default();
+    texts.extend(basic.iter().map(String::as_str));
     if let Some(url) = &url {
         // A password is always a secret. The other parts may be ordinary
         // words such as `v1`, so short ones are left readable.
@@ -120,16 +122,35 @@ fn secret_forms(base_url: &str, secrets: &[&str]) -> Vec<Form> {
     forms
 }
 
+/// The credentials reqwest sends as `Authorization: Basic …` for a URL with
+/// userinfo, with and without the padding that a server may drop.
+fn basic_auth(url: &reqwest::Url) -> Vec<String> {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
+    if url.username().is_empty() && url.password().is_none() {
+        return Vec::new();
+    }
+    let password = url.password().unwrap_or_default();
+    let pair = format!("{}:{}", url_decoded(url.username()), url_decoded(password));
+    vec![STANDARD.encode(&pair), STANDARD_NO_PAD.encode(&pair)]
+}
+
+/// A URL part's real value: only the URL's own escapes are undone.
+fn url_decoded(part: &str) -> String {
+    let layer = literal(&part.chars().collect::<Vec<_>>());
+    let (mut i, mut decoded) = (0, String::new());
+    while let Some(step) = layer.get(i) {
+        let step = percent_at(&layer, i).unwrap_or(*step);
+        decoded.push(step.c);
+        i = step.next;
+    }
+    decoded
+}
+
 /// Length of a URL part's real value. Undoing more than the URL's own escapes
 /// could make a long key look like a short word.
 fn url_decoded_len(part: &str) -> usize {
-    let layer = literal(&part.chars().collect::<Vec<_>>());
-    let (mut i, mut len) = (0, 0);
-    while let Some(step) = layer.get(i) {
-        i = percent_at(&layer, i).unwrap_or(*step).next;
-        len += 1;
-    }
-    len
+    url_decoded(part).chars().count()
 }
 
 /// What reading from one position gives: a character, and where to read on.
@@ -649,6 +670,38 @@ mod tests {
             let clean = left.is_some_and(|(b, a)| before.starts_with(b) && after.ends_with(a));
             assert!(clean, "{seed}: {key} in {body}: {shown}");
         }
+    }
+
+    /// reqwest sends a URL's userinfo as this header, and a server may repeat
+    /// the headers it got.
+    #[test]
+    fn masks_the_basic_auth_header_made_from_the_url() {
+        for userinfo in [
+            "user:abc",
+            "u:z",
+            ":abc",
+            "k-must-not-leak",
+            "user:p%40ss%2Bw%C3%B6rd%3F%3E~",
+            "us%65r:%E9%91%B0%E5%8C%99",
+        ] {
+            let base = format!("http://{userinfo}@gw.test/v1");
+            let request = reqwest::Client::new().get(&base).build().unwrap();
+            let header = request.headers()[reqwest::header::AUTHORIZATION].to_str();
+            let sent = header.unwrap().strip_prefix("Basic ").unwrap();
+            let unpadded = sent.trim_end_matches('=');
+            for seen in [sent, unpadded, &sent.replace('=', "%3D")] {
+                let body = format!("denied: Basic {seen}, no model");
+                let shown = error_body(&body, &base, &[]);
+                assert_eq!(shown, "denied: Basic [redacted], no model", "{userinfo}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_url_without_userinfo_adds_no_basic_auth_to_mask() {
+        // What an empty user and password would encode to.
+        let shown = error_body("Og== Og", "http://gw.test/v1", &[]);
+        assert_eq!(shown, "Og== Og");
     }
 
     #[test]

@@ -15,7 +15,7 @@
 //!
 //! An item matching **more than one** profile goes to **none** of them: the
 //! next merged launch would otherwise find both profiles holding that host
-//! and refuse to start. The drop is reported per profile ([`Overlap`]) so the
+//! and leave both out. The drop is reported per profile ([`Overlap`]) so the
 //! caller can tell the user that login is lost; an item matching no profile
 //! is counted and dropped.
 //!
@@ -30,6 +30,7 @@ use crate::merge::{array, norm_domain, origin_host, str_field, within};
 
 /// One profile to split into: its name and its domains (`allow_domains`, or
 /// its login host; normalised by the caller's `profile_domains`).
+#[derive(Clone, Copy)]
 pub struct Target<'a> {
     pub site: &'a str,
     pub domains: &'a [String],

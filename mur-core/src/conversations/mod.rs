@@ -16,6 +16,10 @@ pub mod retention;
 pub mod retrieve;
 pub mod store;
 pub mod summarize;
+mod utf8_chunks;
+
+#[cfg(test)]
+mod split_stream_tests;
 
 /// Read mur's config.yaml `conversations.enabled` flag. Defaults to `false`
 /// when the file is missing or the key is absent — keeping legacy behavior

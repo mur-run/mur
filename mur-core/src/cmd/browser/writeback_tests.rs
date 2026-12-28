@@ -45,7 +45,7 @@ fn a_merged_export_with_one_eligible_target_is_still_split() {
     std::fs::write(paths::profile_meta(home, "b"), "url: [unclosed").unwrap();
     let profiles = ["a".to_string(), "b".to_string()];
 
-    let t = targets(home, &profiles);
+    let t = targets(home, &profiles, &[]);
     assert_eq!(t.sites.len(), 1, "only `a` is eligible");
     assert!(t.merged, "the session loaded two profiles");
 
@@ -77,7 +77,7 @@ fn a_single_profile_session_is_not_merged() {
     let store = MemoryStore::default();
     profile(home.path(), "a", "a.example.com", &store);
 
-    let t = targets(home.path(), &["a".to_string()]);
+    let t = targets(home.path(), &["a".to_string()], &[]);
 
     assert_eq!(t.sites.len(), 1);
     assert!(!t.merged);

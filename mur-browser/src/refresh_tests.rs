@@ -222,6 +222,7 @@ fn an_overlap_drop_is_reported_on_each_profile_even_when_the_rest_is_saved() {
     let got = refresh_profiles(
         home.path(),
         &targets,
+        &[],
         Vec::new(),
         &export,
         now,
@@ -385,6 +386,7 @@ fn a_busy_first_profile_does_not_spend_the_next_profiles_time() {
     let got = refresh_profiles(
         home.path(),
         &targets,
+        &[],
         Vec::new(),
         &export,
         now,

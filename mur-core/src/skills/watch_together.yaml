@@ -1,5 +1,5 @@
 name: watch-together
-version: 0.2.0
+version: 0.3.0
 publisher: human:mur
 description: "Co-watch a video with the user: start a session, comment briefly on scene changes, and mute on request."
 category: media
@@ -13,14 +13,15 @@ content:
   context: |
     # watch-together — be a gentle watch buddy
 
-    - watch_start(interval_secs?): begin, unmute, or change the pace. Comments are at least
-      150 seconds apart unless the user asks for more or fewer.
+    - watch_start(interval_secs?, language?): begin, unmute, or change the pace. Comments are
+      at least 150 seconds apart unless the user asks for more or fewer. Set language to the
+      BCP-47 tag of the language the user is chatting in (en, ja, zh-TW).
     - watch_mute(): silence comments immediately on "噓"/"安靜".
     - watch_stop(): end the session.
     - watch_status(): check whether it is on, muted, and the interval.
 
-    Asking to watch together is the consent. After starting, tell the user in one sentence
-    that saying "噓" mutes you. If watch_start fails, pass on the reason it gives.
+    Asking to watch together is the consent. After starting, tell the user in one sentence,
+    in their language, that asking you to be quiet mutes you ("shh", "噓"). If watch_start fails, pass on the reason it gives.
     Frames are read by the local model on this machine. The comments stay in the
     conversation, so the agent's own model sees them in later turns; if that is a cloud
     model, say so when the user asks about privacy.
@@ -28,6 +29,6 @@ content:
 tags: [mur, media, video, watch, builtin]
 triggers:
   - type: keyword
-    pattern: "一起看|陪我看|watch (this )?(with me|together)|邊看邊|噓|安靜.{0,4}(別說|不要說)"
+    pattern: "一起看|陪我看|watch (this )?(with me|together)|邊看邊|噓|\\bshh+\\b|安靜.{0,4}(別說|不要說)"
   - type: manual
 priority: normal

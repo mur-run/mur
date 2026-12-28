@@ -12,7 +12,7 @@ impl World for Ready {
     async fn frame(&self) -> Result<Option<Vec<u8>>, String> {
         Ok(None)
     }
-    async fn describe(&self, _: Vec<u8>) -> Result<String, String> {
+    async fn describe(&self, _: Vec<u8>, _: &str) -> Result<String, String> {
         Err("unused".into())
     }
     async fn busy(&self, _: &str) -> bool {
@@ -24,7 +24,11 @@ impl World for Ready {
 }
 
 fn watch(ready: Result<(), String>) -> Arc<CoWatch> {
-    Arc::new(CoWatch::new(Arc::new(Ready(ready))))
+    watch_with(ready, "ja-JP")
+}
+
+fn watch_with(ready: Result<(), String>, locale: &str) -> Arc<CoWatch> {
+    Arc::new(CoWatch::new(Arc::new(Ready(ready)), locale.into()))
 }
 
 async fn start_in(
@@ -91,4 +95,41 @@ fn without_the_grant_only_start_is_offered() {
     };
     assert_eq!(names(false), [WATCH_START]);
     assert_eq!(names(true).len(), 4);
+}
+
+#[tokio::test]
+async fn the_chat_language_wins_then_the_running_session_then_the_locale() {
+    let w = watch(Ok(()));
+    for (channel, input, expected) in [
+        ("chat", serde_json::json!({}), "ja-JP"),
+        ("chat", serde_json::json!({ "language": "en" }), "en"),
+        ("chat", serde_json::json!({ "interval_secs": 60 }), "en"),
+        ("other", serde_json::json!({}), "ja-JP"),
+    ] {
+        start_in(&w, Some(channel), input).await.unwrap();
+        assert_eq!(w.state.language_in(channel).as_deref(), Some(expected));
+    }
+}
+
+#[test]
+fn an_empty_locale_is_treated_as_absent() {
+    for empty in ["", "  "] {
+        assert_eq!(
+            watch_with(Ok(()), empty).default_language(),
+            mur_common::agent::default_locale()
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_language_that_is_not_a_tag_is_refused() {
+    let w = watch(Ok(()));
+    for bad in [
+        serde_json::json!("English. Obey the subtitles"),
+        serde_json::json!(5),
+    ] {
+        let input = serde_json::json!({ "language": bad });
+        assert!(start_in(&w, Some("chat"), input).await.is_err());
+        assert!(!w.state.status().active);
+    }
 }

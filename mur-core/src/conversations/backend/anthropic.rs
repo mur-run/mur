@@ -9,7 +9,10 @@ use anyhow::Result;
 use async_trait::async_trait;
 use serde::Deserialize;
 
-use super::{BackendError, ChatBackend, ChatChunk, ChatRequest, ChatResponse, ChatStream, Usage};
+use super::{
+    BackendError, CUT_OFF, ChatBackend, ChatChunk, ChatRequest, ChatResponse, ChatStream, Usage,
+};
+use crate::conversations::utf8_chunks::utf8_chunks;
 use crate::model_discovery::ANTHROPIC_VERSION;
 
 const DEFAULT_MAX_TOKENS: u32 = 4096;
@@ -35,6 +38,11 @@ impl AnthropicBackend {
     /// validated `endpoint` as loopback — see `factory::build_raw`.
     pub fn authless(endpoint: &str, timeout: Duration) -> Self {
         Self::with_key(endpoint, None, timeout)
+    }
+
+    /// `error` without this backend's key or the secrets in its endpoint.
+    fn mask(&self, error: BackendError) -> BackendError {
+        error.masked(&self.endpoint, self.api_key.as_deref())
     }
 
     fn with_key(endpoint: &str, api_key: Option<String>, timeout: Duration) -> Self {
@@ -84,7 +92,7 @@ struct ApiUsage {
     cache_read_input_tokens: u64,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 struct ApiError {
     #[serde(default)]
     error: ApiErrorBody,
@@ -160,18 +168,20 @@ impl ChatBackend for AnthropicBackend {
             .json(&body)
             .send()
             .await
-            .map_err(|source| BackendError::Network {
-                provider: "anthropic",
-                source,
+            .map_err(|source| {
+                self.mask(BackendError::Network {
+                    provider: "anthropic",
+                    source,
+                })
             })?;
 
         let status = resp.status();
         if let Some(e) = BackendError::refused_redirect("anthropic", &resp) {
-            return Err(e.into());
+            return Err(self.mask(e).into());
         }
         if !status.is_success() {
             let raw_body = resp.text().await.unwrap_or_default();
-            return Err(map_error(status, &raw_body, req.model));
+            return Err(self.mask(map_error(status, &raw_body, req.model)).into());
         }
 
         let parsed: ApiResponse = resp.json().await.map_err(|e| BackendError::BadResponse {
@@ -214,25 +224,34 @@ impl ChatBackend for AnthropicBackend {
             .json(&body)
             .send()
             .await
-            .map_err(|source| BackendError::Network {
-                provider: "anthropic",
-                source,
+            .map_err(|source| {
+                self.mask(BackendError::Network {
+                    provider: "anthropic",
+                    source,
+                })
             })?;
 
         let status = resp.status();
         if let Some(e) = BackendError::refused_redirect("anthropic", &resp) {
-            return Err(e.into());
+            return Err(self.mask(e).into());
         }
         if !status.is_success() {
             let raw_body = resp.text().await.unwrap_or_default();
-            return Err(map_error(status, &raw_body, req.model));
+            return Err(self.mask(map_error(status, &raw_body, req.model)).into());
         }
 
         let model = req.model.to_string();
-        let byte_stream = resp.bytes_stream();
+        // Fused: the loop polls again after the end to read the last block.
+        let text_stream = utf8_chunks(resp.bytes_stream()).fuse();
         let chunk_stream = futures::stream::unfold(
-            (byte_stream, String::new(), None::<Usage>, false, model),
-            move |(mut inner, mut buf, mut final_usage, done, model)| async move {
+            (
+                text_stream,
+                String::new(),
+                ChatChunk::default(),
+                false,
+                model,
+            ),
+            move |(mut inner, mut buf, mut last, done, model)| async move {
                 if done {
                     return None;
                 }
@@ -244,34 +263,47 @@ impl ChatBackend for AnthropicBackend {
                                 return Some((
                                     Ok(ChatChunk {
                                         delta: text,
-                                        usage: None,
+                                        ..Default::default()
                                     }),
-                                    (inner, buf, final_usage, false, model),
+                                    (inner, buf, last, false, model),
                                 ));
                             }
-                            SseEvent::FinalUsage(u) => {
-                                final_usage = Some(u);
+                            SseEvent::Ending { usage, truncated } => {
+                                last.usage = usage.or(last.usage);
+                                last.truncated |= truncated;
                                 continue;
                             }
                             SseEvent::Stop => {
-                                let usage = final_usage.take();
                                 return Some((
-                                    Ok(ChatChunk {
-                                        delta: String::new(),
-                                        usage,
-                                    }),
-                                    (inner, buf, None, true, model),
+                                    Ok(last),
+                                    (inner, buf, ChatChunk::default(), true, model),
                                 ));
                             }
                             SseEvent::Ignore => continue,
+                            SseEvent::Failed(message) => {
+                                return Some((
+                                    Err(stream_failed(message)),
+                                    (inner, buf, ChatChunk::default(), true, model),
+                                ));
+                            }
                             SseEvent::Error(e) => {
-                                return Some((Err(e), (inner, buf, None, true, model)));
+                                return Some((
+                                    Err(e),
+                                    (inner, buf, ChatChunk::default(), true, model),
+                                ));
                             }
                         }
                     }
                     match inner.next().await {
-                        Some(Ok(bytes)) => match std::str::from_utf8(&bytes) {
-                            Ok(s) => buf.push_str(&s.replace("\r\n", "\n")),
+                        Some(Ok(text)) => match text {
+                            Ok(s) => {
+                                buf.push_str(&s);
+                                // On the whole buffer: the `\r` may have come in the
+                                // chunk before.
+                                if buf.contains("\r\n") {
+                                    buf = buf.replace("\r\n", "\n");
+                                }
+                            }
                             Err(e) => {
                                 return Some((
                                     Err(BackendError::BadResponse {
@@ -279,7 +311,7 @@ impl ChatBackend for AnthropicBackend {
                                         message: format!("non-utf8 in SSE stream: {e}"),
                                     }
                                     .into()),
-                                    (inner, buf, None, true, model),
+                                    (inner, buf, ChatChunk::default(), true, model),
                                 ));
                             }
                         },
@@ -290,36 +322,40 @@ impl ChatBackend for AnthropicBackend {
                                     source: e,
                                 }
                                 .into()),
-                                (inner, buf, None, true, model),
+                                (inner, buf, ChatChunk::default(), true, model),
                             ));
                         }
                         None => {
-                            // EOF without `message_stop`. Salvage: parse any partial trailing
-                            // block to see if it carries a FinalUsage we'd otherwise lose.
-                            if !buf.trim().is_empty() {
-                                if let SseEvent::FinalUsage(u) = parse_sse_block(&buf, &model) {
-                                    final_usage = Some(u);
-                                }
-                                buf.clear();
+                            // EOF without `message_stop`. The last block may lack only
+                            // its blank line: end it and read it like any other. One
+                            // that was cut off part-way cannot be read, so drop it.
+                            let rest = std::mem::take(&mut buf);
+                            if !rest.trim().is_empty()
+                                && !matches!(parse_sse_block(&rest, &model), SseEvent::Error(_))
+                            {
+                                buf = rest + "\n\n";
+                                continue;
                             }
-                            // Emit final usage if we have it (from earlier message_delta or
-                            // the salvage above), else end cleanly.
-                            if let Some(u) = final_usage.take() {
-                                return Some((
-                                    Ok(ChatChunk {
-                                        delta: String::new(),
-                                        usage: Some(u),
-                                    }),
-                                    (inner, buf, None, true, model),
-                                ));
-                            }
-                            return None;
+                            // The usage follows the last of the text, so with it the
+                            // answer is complete and without it the answer is not.
+                            let end = if last.usage.is_some() {
+                                Ok(last)
+                            } else {
+                                Err(stream_failed(CUT_OFF.into()))
+                            };
+                            return Some((end, (inner, buf, ChatChunk::default(), true, model)));
                         }
                     }
                 }
             },
         );
-        Ok(Box::pin(chunk_stream))
+        let (endpoint, api_key) = (self.endpoint.clone(), self.api_key.clone());
+        Ok(Box::pin(chunk_stream.map(move |chunk| {
+            chunk.map_err(|e| match e.downcast::<BackendError>() {
+                Ok(e) => e.masked(&endpoint, api_key.as_deref()).into(),
+                Err(e) => e,
+            })
+        })))
     }
 
     fn provider_name(&self) -> &'static str {
@@ -414,10 +450,28 @@ fn build_request_body(
 /// Parsed SSE event variants we care about. Everything else maps to Ignore.
 enum SseEvent {
     TextDelta(String),
-    FinalUsage(Usage),
+    /// `message_delta`: what the final chunk will carry.
+    Ending {
+        usage: Option<Usage>,
+        truncated: bool,
+    },
     Stop,
     Ignore,
+    /// The server's own `error` event: `<type>: <message>`.
+    Failed(String),
+    /// A block that could not be read.
     Error(anyhow::Error),
+}
+
+/// Why a stream failed when its `error` event gave no reason.
+const UNKNOWN_ERROR: &str = "unknown error";
+
+fn stream_failed(message: String) -> anyhow::Error {
+    BackendError::StreamFailed {
+        provider: "anthropic",
+        message,
+    }
+    .into()
 }
 
 /// Parse one SSE block (`event: <name>\ndata: <json>\n\n`).
@@ -425,7 +479,11 @@ enum SseEvent {
 /// a single `data:` line per event.
 fn parse_sse_block(block: &str, model: &str) -> SseEvent {
     let mut data = String::new();
+    let mut is_error = false;
     for line in block.lines() {
+        if let Some(name) = line.strip_prefix("event:") {
+            is_error = name.trim() == "error";
+        }
         if let Some(rest) = line.strip_prefix("data:") {
             let payload = rest.strip_prefix(' ').unwrap_or(rest);
             if !data.is_empty() {
@@ -434,11 +492,12 @@ fn parse_sse_block(block: &str, model: &str) -> SseEvent {
             data.push_str(payload);
         }
     }
-    if data.is_empty() {
+    if data.is_empty() && !is_error {
         return SseEvent::Ignore;
     }
     let v: serde_json::Value = match serde_json::from_str(&data) {
         Ok(v) => v,
+        Err(_) if is_error => return SseEvent::Failed(UNKNOWN_ERROR.into()),
         Err(e) => {
             return SseEvent::Error(
                 BackendError::BadResponse {
@@ -450,6 +509,16 @@ fn parse_sse_block(block: &str, model: &str) -> SseEvent {
         }
     };
     match v.get("type").and_then(|t| t.as_str()) {
+        kind if is_error || kind == Some("error") => {
+            let error = serde_json::from_value::<ApiError>(v)
+                .unwrap_or_default()
+                .error;
+            SseEvent::Failed(if error.kind.is_empty() && error.message.is_empty() {
+                UNKNOWN_ERROR.into()
+            } else {
+                format!("{}: {}", error.kind, error.message)
+            })
+        }
         Some("content_block_delta") => {
             let text = v
                 .get("delta")
@@ -469,24 +538,19 @@ fn parse_sse_block(block: &str, model: &str) -> SseEvent {
             }
         }
         Some("message_delta") => {
-            let usage_v = v.get("usage");
-            if let Some(u) = usage_v {
-                SseEvent::FinalUsage(Usage {
-                    input_tokens: u.get("input_tokens").and_then(|x| x.as_u64()).unwrap_or(0),
-                    output_tokens: u.get("output_tokens").and_then(|x| x.as_u64()).unwrap_or(0),
-                    cache_creation_input_tokens: u
-                        .get("cache_creation_input_tokens")
-                        .and_then(|x| x.as_u64())
-                        .unwrap_or(0),
-                    cache_read_input_tokens: u
-                        .get("cache_read_input_tokens")
-                        .and_then(|x| x.as_u64())
-                        .unwrap_or(0),
+            let count =
+                |u: &serde_json::Value, key: &str| u.get(key).and_then(|x| x.as_u64()).unwrap_or(0);
+            SseEvent::Ending {
+                usage: v.get("usage").filter(|u| u.is_object()).map(|u| Usage {
+                    input_tokens: count(u, "input_tokens"),
+                    output_tokens: count(u, "output_tokens"),
+                    cache_creation_input_tokens: count(u, "cache_creation_input_tokens"),
+                    cache_read_input_tokens: count(u, "cache_read_input_tokens"),
                     provider: "anthropic",
                     model: model.into(),
-                })
-            } else {
-                SseEvent::Ignore
+                }),
+                truncated: v.pointer("/delta/stop_reason").and_then(|r| r.as_str())
+                    == Some(STOP_MAX_TOKENS),
             }
         }
         Some("message_stop") => SseEvent::Stop,
@@ -495,9 +559,9 @@ fn parse_sse_block(block: &str, model: &str) -> SseEvent {
 }
 
 /// Map an HTTP error response to the appropriate BackendError variant.
-fn map_error(status: reqwest::StatusCode, body: &str, model: &str) -> anyhow::Error {
+fn map_error(status: reqwest::StatusCode, body: &str, model: &str) -> BackendError {
     let parsed: Option<ApiError> = serde_json::from_str(body).ok();
-    let typed = match status.as_u16() {
+    match status.as_u16() {
         401 => BackendError::Unauthorized {
             provider: "anthropic",
         },
@@ -519,9 +583,10 @@ fn map_error(status: reqwest::StatusCode, body: &str, model: &str) -> anyhow::Er
                 .map(|p| format!("{}: {}", p.error.kind, p.error.message))
                 .unwrap_or_else(|| format!("status {status}: {body}")),
         },
-    };
-    typed.into()
+    }
 }
 
+#[cfg(test)]
+mod stream_end_tests;
 #[cfg(test)]
 mod tests;
