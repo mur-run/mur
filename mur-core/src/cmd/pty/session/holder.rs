@@ -6,7 +6,7 @@ use super::{IO_TIMEOUT, MAX_REQUEST_BYTES, Op, Paths, READY, Reply, Request};
 use crate::cmd::pty::{keys, open_pair, run};
 use anyhow::{Context, Result, bail, ensure};
 use fs2::FileExt;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -203,15 +203,9 @@ impl Holder {
             .set_nonblocking(false)
             .and_then(|()| sock.set_read_timeout(Some(IO_TIMEOUT)))
             .and_then(|()| sock.set_write_timeout(Some(IO_TIMEOUT)));
-        let mut body = Vec::new();
-        if set.is_err()
-            || (&sock)
-                .take(MAX_REQUEST_BYTES)
-                .read_to_end(&mut body)
-                .is_err()
-        {
+        let Ok(body) = set.and_then(|()| read_request(&sock)) else {
             return false;
-        }
+        };
         let mut stopped = false;
         let reply = match serde_json::from_slice::<Request>(&body) {
             Ok(r) if same(r.token.as_bytes(), self.token.as_bytes()) => {
@@ -297,6 +291,16 @@ impl Holder {
     }
 }
 
+/// Read one request, up to its newline. The end of the stream ends it too,
+/// for a client from before the newline, but is not what to rely on: macOS
+/// sometimes does not wake a blocked read when the peer shuts down (#3243).
+fn read_request(sock: &UnixStream) -> std::io::Result<Vec<u8>> {
+    let mut body = Vec::new();
+    // One more than the largest request, for its newline.
+    BufReader::new(sock.take(MAX_REQUEST_BYTES + 1)).read_until(b'\n', &mut body)?;
+    Ok(body)
+}
+
 fn read_into(
     mut master: std::fs::File,
     screen: Arc<Mutex<Screen>>,
@@ -364,4 +368,54 @@ fn lifeline() -> Result<Option<OwnedFd>> {
             mur_pty::LIFELINE_FD_ENV
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Shutdown;
+
+    /// Fails a read that waits for more than it was sent.
+    const STALLED: Duration = Duration::from_secs(1);
+
+    fn connected() -> (UnixStream, UnixStream) {
+        let (client, server) = UnixStream::pair().unwrap();
+        server.set_read_timeout(Some(STALLED)).unwrap();
+        (client, server)
+    }
+
+    #[test]
+    fn a_newline_ends_a_request_while_the_client_keeps_writing_open() {
+        let (mut client, server) = connected();
+        client.write_all(b"{}\n").unwrap();
+        assert_eq!(read_request(&server).unwrap(), b"{}\n");
+    }
+
+    #[test]
+    fn the_end_of_the_stream_still_ends_a_request() {
+        let (mut client, server) = connected();
+        client.write_all(b"{}").unwrap();
+        client.shutdown(Shutdown::Write).unwrap();
+        assert_eq!(read_request(&server).unwrap(), b"{}");
+    }
+
+    #[test]
+    fn the_largest_request_is_read_with_its_newline_and_no_further() {
+        let (mut client, server) = connected();
+        let largest = MAX_REQUEST_BYTES as usize;
+        let writer = std::thread::spawn(move || {
+            let mut sent = vec![b'x'; largest];
+            sent.push(b'\n');
+            client.write_all(&sent).unwrap();
+            // An endless line is cut off, not collected.
+            sent.pop();
+            sent.extend_from_slice(b"xx");
+            client.write_all(&sent).unwrap();
+            client
+        });
+        let body = read_request(&server).unwrap();
+        assert_eq!((body.len(), body.last()), (largest + 1, Some(&b'\n')));
+        assert_eq!(read_request(&server).unwrap().len(), largest + 1);
+        writer.join().unwrap();
+    }
 }
