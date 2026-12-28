@@ -150,3 +150,11 @@ fn a_run_with_its_own_goal_sees_only_its_own_events() {
     assert_eq!(seqs(false), [1, 2], "a standing goal continues its history");
     assert!(run_events(&evs, 2, true).is_empty());
 }
+
+#[test]
+fn a_repair_that_lists_no_more_sources_does_not_replace_the_report() {
+    let worse = format!("Other text. [1] More. [2] Again. [3]\n{MARKER}");
+    let (text, _, prompts) = compose(&[&format!("{UNSOURCED}\n{MARKER}"), &worse], true);
+    assert_eq!(prompts.len(), 2);
+    assert_eq!(text.trim(), UNSOURCED);
+}

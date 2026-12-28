@@ -158,8 +158,12 @@ pub(super) fn compose_report(
             Ok((repaired, repair_usage)) => {
                 usage = add_usage(usage, repair_usage);
                 if is_substantive(&repaired, marker, min_chars) {
-                    missing = unsourced_citations(&repaired, marker);
-                    raw = repaired;
+                    // A repair that lost sources is worse than the first report.
+                    let still_missing = unsourced_citations(&repaired, marker);
+                    if still_missing.len() < missing.len() {
+                        missing = still_missing;
+                        raw = repaired;
+                    }
                 }
             }
             Err(error) => {
