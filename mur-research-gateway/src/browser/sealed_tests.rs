@@ -29,6 +29,7 @@ fn a_sealed_worker_can_open_a_page() {
         .args([&me, "--exact", "--ignored", "--nocapture"])
         .env(HOME_ENV, home.path())
         .env("TMPDIR", &scratch)
+        .env(mur_common::chromium::SEALED_ENV, "1")
         .output()
         .unwrap();
     let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();

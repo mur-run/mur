@@ -52,6 +52,11 @@ const REMOVE_WEBRTC: &str = "for (const n of ['RTCPeerConnection', 'webkitRTCPee
      'WebTransport']) delete globalThis[n];";
 
 const NO_SANDBOX: &str = "--no-sandbox";
+/// Chrome's helper processes read all of `/proc` as they start and abort when
+/// they cannot. The worker's Linux sandbox grants only the worker's own entry,
+/// and opening the rest would show it other processes' data. So Chrome runs as
+/// one process there; the worker's sandbox is what confines it.
+const ONE_PROCESS: [&str; 2] = ["--single-process", "--no-zygote"];
 
 /// Puts the pipes on descriptors 3 and 4, where Chrome expects them, then
 /// becomes the browser. The shell does this so no `unsafe` fork hook has to.
@@ -125,6 +130,9 @@ fn launch_args(
     );
     if sealed && !args.iter().any(|a| a == NO_SANDBOX) {
         args.push(NO_SANDBOX.into());
+    }
+    if sealed && cfg!(target_os = "linux") {
+        args.extend(ONE_PROCESS.map(String::from));
     }
     args.push("about:blank".into());
     args

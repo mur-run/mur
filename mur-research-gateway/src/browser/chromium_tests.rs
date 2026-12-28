@@ -25,6 +25,18 @@ fn message(result: Result<Page, FetchError>) -> String {
 }
 
 #[test]
+fn chrome_is_one_process_only_inside_the_linux_sandbox() {
+    for flag in ONE_PROCESS {
+        assert!(!has(&args(None, "", false), flag));
+        assert_eq!(
+            has(&args(None, "", true), flag),
+            cfg!(target_os = "linux"),
+            "{flag}"
+        );
+    }
+}
+
+#[test]
 fn the_proxy_credentials_stay_off_the_command_line() {
     let proxy = parse_proxy("http://tok:x@127.0.0.1:5555").unwrap();
     assert_eq!((&*proxy.username, &*proxy.password), ("tok", "x"));
