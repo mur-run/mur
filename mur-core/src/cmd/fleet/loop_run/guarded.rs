@@ -1,6 +1,8 @@
 use std::ops::ControlFlow;
 
-use super::guarded_steps::{JobExit, commander_gate, finish_run, settle_iteration_exit};
+use super::guarded_steps::{
+    JobExit, commander_gate, finish_run, goal_reached, settle_iteration_exit, synthesis_turn,
+};
 use super::meter::{iteration_cost, settle_iteration};
 use super::pause::refuse_pause;
 use super::preflight::{SpendPlan, spend_plan};
@@ -666,32 +668,14 @@ async fn run_guarded_inner(
             break halt.stop;
         }
         // Not cancelable past this point: see `cancel`'s scope boundary.
-        // Marker policies need an explicit router synthesis turn. Planning is
-        // JSON-only, and delegated workers cannot speak for the router, so
-        // without this phase no one can legitimately emit the convergence
-        // sentinel and the same paid plan repeats until a guard fires.
-        let done_when = fleet
-            .loop_cfg
-            .as_ref()
-            .map(|l| l.done_when.as_str())
-            .unwrap_or("");
-        let synthesis_usage = match done_policy(done_when) {
-            DonePolicy::Marker(marker) => synthesize_via_router(
-                mur_home,
-                &fleet,
-                &iter_goal,
-                marker,
-                out.output_text.as_deref().unwrap_or_default(),
-                &|| !meter.tripped() && !super::super::control::is_stopped(mur_home, name),
-                &|usage| _ = meter.record_router(usage),
-            )
-            .unwrap_or_else(|error| {
-                // No reply came back, so there is no usage to bill.
-                tracing::warn!(fleet = %name, %error, "fleet loop: the synthesis turn failed");
-                Default::default()
-            }),
-            _ => Default::default(),
-        };
+        let synthesis_usage = synthesis_turn(
+            mur_home,
+            name,
+            &fleet,
+            &iter_goal,
+            out.output_text.as_deref().unwrap_or_default(),
+            &meter,
+        );
         iteration += 1;
         // Settle this iteration before the approval break, so a blocked
         // iteration's member and synthesis turns still reach `spent` and
@@ -741,30 +725,13 @@ async fn run_guarded_inner(
             &mut last_progress,
         )?;
 
-        // Convergence: three policies, dispatched from the same `done_when`
-        // string `done_policy()` classified against above. `Marker` is checked
-        // deterministically against this run's channel events (no LLM, no
-        // trusting the router's self-assessment). `QueueEmpty` has nothing to
-        // check here — the drained-queue break above is its only stop, so
-        // falling through to the router would both cost a call this policy
-        // promises not to make and risk a wrong DONE (the router sees the
-        // channel, not the queue, and a member reporting its own completion
-        // reads a lot like the fleet's). `Router` is the fallback: a failed ask
-        // (e.g. router down) is treated as "continue", and the cap/deadline/
-        // stuck guards still bound the loop either way.
-        let done_when = fleet
-            .loop_cfg
-            .as_ref()
-            .map(|l| l.done_when.as_str())
-            .unwrap_or("");
-        let converged = match done_policy(done_when) {
-            DonePolicy::Marker(m) => channel_has_marker(&events, m, start_seq),
-            DonePolicy::QueueEmpty => false, // the drained-queue break above is the only stop for this policy
-            DonePolicy::Router => {
-                let seen = run_events(&events, start_seq, goal_override_text.is_some());
-                ask_router_done(mur_home, &fleet, seen).unwrap_or(false)
-            }
-        };
+        let converged = goal_reached(
+            mur_home,
+            &fleet,
+            &events,
+            start_seq,
+            goal_override_text.is_some(),
+        );
         // #2036: a stop requested while this iteration ran wins over
         // convergence — otherwise a stop during the final iteration is lost
         // and the run is recorded `done`. Checked after the router ask too,
