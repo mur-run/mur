@@ -123,6 +123,9 @@ fn add_usage(a: TokenUsage, b: TokenUsage) -> TokenUsage {
 /// carry it: one too thin to be an answer, or a research report whose numbered
 /// citations point nowhere. The latter is sent back once, when `may_repair`
 /// still allows a paid turn; after that the run goes on to another iteration.
+///
+/// `bill` gets each turn's usage as soon as it returns, so a first turn that
+/// reaches the cost cap is seen by `may_repair`.
 pub(super) fn compose_report(
     ask: &mut dyn FnMut(&str) -> Result<(String, TokenUsage)>,
     goal: &str,
@@ -130,7 +133,13 @@ pub(super) fn compose_report(
     evidence: &str,
     min_chars: usize,
     may_repair: &dyn Fn() -> bool,
+    bill: &dyn Fn(&TokenUsage),
 ) -> Result<(String, TokenUsage)> {
+    let mut ask = |prompt: &str| {
+        let turn = ask(prompt)?;
+        bill(&turn.1);
+        anyhow::Ok(turn)
+    };
     let (mut raw, mut usage) = ask(&build_synthesis_prompt(goal, marker, evidence))?;
     if !is_substantive(&raw, marker, min_chars) {
         tracing::warn!(
@@ -196,7 +205,7 @@ fn ask_router(mur_home: &Path, fleet: &Fleet, prompt: &str) -> Result<(String, T
 
 /// Run the router's synthesis turn and record its reply on the fleet channel.
 ///
-/// Returns the turn's usage, by answering model. `Err` means the turn itself did not run
+/// Returns the turns' usage, by answering model, already passed to `bill`. `Err` means the turn itself did not run
 /// to a reply; a reply that could not be recorded is logged and still counted.
 pub(super) fn synthesize_via_router(
     mur_home: &Path,
@@ -205,6 +214,7 @@ pub(super) fn synthesize_via_router(
     marker: &str,
     evidence: &str,
     may_repair: &dyn Fn() -> bool,
+    bill: &dyn Fn(&TokenUsage),
 ) -> Result<TokenUsage> {
     // Each turn is paid for once it returns: a synthesis that cannot be
     // written is a lost line, not a free turn (#2520).
@@ -215,6 +225,7 @@ pub(super) fn synthesize_via_router(
         evidence,
         min_synthesis_chars(fleet),
         may_repair,
+        bill,
     )?;
     if reply.trim().is_empty() {
         return Ok(usage);

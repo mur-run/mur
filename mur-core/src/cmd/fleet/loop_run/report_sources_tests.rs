@@ -26,6 +26,18 @@ fn event(seq: u64, text: &str) -> ChannelEvent {
 /// Run `compose_report` over scripted replies; returns the text, the tokens
 /// billed, and the prompts sent.
 fn compose(replies: &[&str], may_repair: bool) -> (String, u64, Vec<String>) {
+    let billed = std::cell::Cell::new(0);
+    let bill = |u: &TokenUsage| billed.set(billed.get() + u.total());
+    let (text, tokens, prompts) = compose_billed(replies, &|| may_repair, &bill);
+    assert_eq!(billed.get(), tokens, "every turn is billed exactly once");
+    (text, tokens, prompts)
+}
+
+fn compose_billed(
+    replies: &[&str],
+    may_repair: &dyn Fn() -> bool,
+    bill: &dyn Fn(&TokenUsage),
+) -> (String, u64, Vec<String>) {
     let mut prompts = Vec::new();
     let mut left = replies.iter();
     let mut ask = |p: &str| {
@@ -38,8 +50,16 @@ fn compose(replies: &[&str], may_repair: bool) -> (String, u64, Vec<String>) {
         };
         Ok((text.to_string(), usage))
     };
-    let (text, usage) =
-        compose_report(&mut ask, "goal", MARKER, "the evidence", 10, &|| may_repair).unwrap();
+    let (text, usage) = compose_report(
+        &mut ask,
+        "goal",
+        MARKER,
+        "the evidence",
+        10,
+        may_repair,
+        bill,
+    )
+    .unwrap();
     (text, usage.total(), prompts)
 }
 
@@ -86,6 +106,32 @@ fn a_stopped_run_buys_no_repair_turn() {
     let (text, _, prompts) = compose(&[UNSOURCED, SOURCED], false);
     assert!(!converges(&text));
     assert_eq!(prompts.len(), 1);
+}
+
+/// The first synthesis turn can be the one that reaches the cap.
+#[test]
+fn a_synthesis_that_reaches_the_cost_cap_buys_no_repair_turn() {
+    let run = |cap: f64| {
+        // 11 tokens a turn at $1 per 1k: $0.011.
+        let meter = crate::cmd::fleet::oneshot_budget::OneShotBudget::new(
+            cap,
+            1.0,
+            "router".into(),
+            Default::default(),
+            Default::default(),
+        );
+        let (text, _, prompts) =
+            compose_billed(&[UNSOURCED, SOURCED], &|| !meter.tripped(), &|u| {
+                meter.record_router(u);
+            });
+        (converges(&text), prompts.len(), meter.spent_usd())
+    };
+    let (converged, turns, spent) = run(0.01);
+    assert_eq!((converged, turns), (false, 1));
+    assert!((spent - 0.011).abs() < 1e-9, "{spent}");
+    let (converged, turns, spent) = run(1.0);
+    assert_eq!((converged, turns), (true, 2));
+    assert!((spent - 0.022).abs() < 1e-9, "{spent}");
 }
 
 /// A worker can write the marker itself, past the synthesis check.

@@ -683,6 +683,7 @@ async fn run_guarded_inner(
                 marker,
                 out.output_text.as_deref().unwrap_or_default(),
                 &|| !meter.tripped() && !super::super::control::is_stopped(mur_home, name),
+                &|usage| _ = meter.record_router(usage),
             )
             .unwrap_or_else(|error| {
                 // No reply came back, so there is no usage to bill.
@@ -691,7 +692,6 @@ async fn run_guarded_inner(
             }),
             _ => Default::default(),
         };
-        meter.record_router(&synthesis_usage);
         iteration += 1;
         // Settle this iteration before the approval break, so a blocked
         // iteration's member and synthesis turns still reach `spent` and
