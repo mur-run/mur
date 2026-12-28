@@ -153,10 +153,10 @@ impl UndoStore {
             after: None,
             reason: Some(reason.to_string()),
         };
-        let before_bytes = match regular_file(before)? {
-            Shape::Absent => None,
-            Shape::Regular(b) => Some(b),
-            Shape::Other(what) => return Ok(skip(&format!("{what} before the turn"))),
+        let before_bytes = match before_state(before)? {
+            Before::Absent => None,
+            Before::Storable(b) => Some(b),
+            Before::Refused(why) => return Ok(skip(&why)),
         };
         let after_hash = match regular_file(after)? {
             Shape::Absent => None,
@@ -164,18 +164,7 @@ impl UndoStore {
             Shape::Other(what) => return Ok(skip(&format!("{what} after the turn"))),
         };
         let before_hash = match &before_bytes {
-            Some(b) => {
-                // §5.2: the CAS refuses bytes the redactor would change.
-                if let Ok(text) = std::str::from_utf8(b)
-                    && matches!(
-                        mur_common::redact::redact_secrets(text),
-                        std::borrow::Cow::Owned(_)
-                    )
-                {
-                    return Ok(skip("redactor fired on the before bytes"));
-                }
-                Some(self.put(b)?)
-            }
+            Some(b) => Some(self.put(b)?),
             None => None,
         };
         let kind = match (&before_hash, &after_hash) {
@@ -296,6 +285,42 @@ impl UndoStore {
         self.write_manifest(m)?;
         Ok(report)
     }
+}
+
+/// Why [`UndoStore::snapshot`] would skip the project file `before`, so that
+/// deleting it could not be undone after the turn; `None` when it would not.
+pub(crate) fn unsaved_reason(before: &Path) -> Result<Option<String>> {
+    Ok(match before_state(before)? {
+        Before::Refused(why) => Some(why),
+        Before::Absent | Before::Storable(_) => None,
+    })
+}
+
+enum Before {
+    Absent,
+    Storable(Vec<u8>),
+    /// Why the store does not keep it.
+    Refused(String),
+}
+
+fn before_state(p: &Path) -> Result<Before> {
+    let bytes = match regular_file(p)? {
+        Shape::Absent => return Ok(Before::Absent),
+        Shape::Other(what) => return Ok(Before::Refused(format!("{what} before the turn"))),
+        Shape::Regular(b) => b,
+    };
+    // §5.2: the CAS refuses bytes the redactor would change.
+    let secret = std::str::from_utf8(&bytes).is_ok_and(|text| {
+        matches!(
+            mur_common::redact::redact_secrets(text),
+            std::borrow::Cow::Owned(_)
+        )
+    });
+    Ok(if secret {
+        Before::Refused("redactor fired on the before bytes".into())
+    } else {
+        Before::Storable(bytes)
+    })
 }
 
 enum Shape {

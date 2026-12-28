@@ -288,3 +288,35 @@ fn a_track_is_open_until_its_owner_releases_it() {
     set_owner(&t, &format!("{{\"pid\":{DEAD_PID}}}"));
     assert!(!t.is_open(), "its runtime died");
 }
+
+/// The checkpoint dies with the track, so a file the turn undo would skip is
+/// refused up front, also when it is nested in a deleted directory.
+#[test]
+fn a_file_the_turn_undo_would_skip_is_refused() {
+    let (_td, p) = repo();
+    std::fs::create_dir(p.join("k")).unwrap();
+    std::fs::write(p.join("k/plain"), "ok").unwrap();
+    let key = "-----BEGIN RSA PRIVATE KEY-----\nabc\n";
+    std::fs::write(p.join("k/key.pem"), key).unwrap();
+    #[cfg(unix)]
+    {
+        std::fs::create_dir(p.join("l")).unwrap();
+        std::os::unix::fs::symlink("../a.txt", p.join("l/link")).unwrap();
+    }
+    let t = track(&p, TreeClone::Copy);
+    // The project's copy is what counts: the track's is clean by now.
+    std::fs::write(t.path().join("k/key.pem"), "clean").unwrap();
+    let mut cases = vec![("k", "k/key.pem"), ("k/key.pem", "k/key.pem")];
+    if cfg!(unix) {
+        cases.push(("l", "l/link"));
+    }
+    for (target, named) in cases {
+        match t.checkpoint("h1", &at(&t, &[target]), CAP) {
+            Err(CheckpointError::NotUndoable(f, _)) => assert_eq!(f, PathBuf::from(named)),
+            r => panic!("{target}: {r:?}"),
+        }
+    }
+    assert_eq!(leftovers(&t), 0);
+    t.checkpoint("h1", &at(&t, &["k/plain"]), CAP)
+        .expect("its neighbour is still fine");
+}
