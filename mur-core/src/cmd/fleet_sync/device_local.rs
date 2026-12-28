@@ -1,0 +1,150 @@
+//! The parts of a profile that belong to one device.
+//!
+//! An agent has its own key, id and grants on every device. Replacing them with
+//! another device's makes the runtime refuse to start (the entitlement pin no
+//! longer matches) and leaves signed channel heads nobody here can extend.
+
+use super::{FleetManifest, hash, profile_logical_id, profile_slug};
+use anyhow::{Context, Result};
+use mur_common::sync_types::FleetEntity;
+use serde_yaml_ng::Value;
+use std::collections::BTreeMap;
+use std::path::Path;
+
+/// Top-level keys a pull never replaces. All of `entitlements`, not only its
+/// paths: it is pinned as a whole, and a grant is approved per device. MCP
+/// servers name programs, and pin binaries, installed on this device.
+const DEVICE_KEYS: [&str; 5] = ["id", "identity", "entitlements", "transport", "mcp_servers"];
+
+/// Every save stamps it, also one that only changed a device key.
+const UPDATED_AT: &str = "updated_at";
+
+/// The runtime expands the template to the agent's directory on this device.
+const DEFAULT_SOCKET: &str = "unix://{{agent_home}}/agent.sock";
+
+/// Lists in `entitlements` that grant access to paths.
+const PATH_GRANTS: [&[&str]; 4] = [
+    &["filesystem", "read"],
+    &["filesystem", "write"],
+    &["processes", "spawn", "allowed"],
+    &["processes", "spawn", "allowed_dirs"],
+];
+
+/// Hash of what devices share. Without the device keys, because two devices
+/// that agree on the rest would otherwise push at each other forever.
+pub(super) fn shared_hash(body: &str) -> Result<String> {
+    let mut profile: Value = serde_yaml_ng::from_str(body)?;
+    if let Some(map) = profile.as_mapping_mut() {
+        for key in DEVICE_KEYS.iter().chain([&UPDATED_AT]) {
+            map.remove(*key);
+        }
+    }
+    // Canonical: a merged profile may list its keys in another order.
+    Ok(hash(&String::from_utf8(mur_common::jcs::to_jcs_for(
+        &profile,
+    ))?))
+}
+
+/// `pulled` with this device's own values for [`DEVICE_KEYS`].
+///
+/// With no `local` the agent is new here. It then gets no identity, since the
+/// caller adds this device's key, and no path of the other device.
+pub(super) fn keep_device_keys(pulled: &str, local: Option<&str>) -> Result<String> {
+    let mut profile: Value = serde_yaml_ng::from_str(pulled).context("pulled profile")?;
+    let map = profile
+        .as_mapping_mut()
+        .context("pulled profile is not a mapping")?;
+    match local {
+        Some(local) => {
+            let local: Value = serde_yaml_ng::from_str(local).context("local profile")?;
+            let local = local
+                .as_mapping()
+                .context("local profile is not a mapping")?;
+            for key in DEVICE_KEYS {
+                match local.get(key) {
+                    Some(own) => {
+                        map.insert(key.into(), own.clone());
+                    }
+                    None => {
+                        map.remove(key);
+                    }
+                }
+            }
+        }
+        None => {
+            map.remove("identity");
+            if let Some(entitlements) = map.get_mut("entitlements") {
+                drop_absolute_grants(entitlements);
+            }
+            let bind = map
+                .get_mut("transport")
+                .and_then(|t| t.get_mut("socket"))
+                .and_then(|s| s.get_mut("bind"));
+            if let Some(bind) = bind
+                && bind.as_str().is_some_and(|b| b.starts_with("unix:///"))
+            {
+                *bind = DEFAULT_SOCKET.into();
+            }
+        }
+    }
+    Ok(serde_yaml_ng::to_string(&profile)?)
+}
+
+/// `body` with `pubkey` as the agent's first key on this device.
+pub(super) fn with_own_key(body: &str, pubkey: &str) -> Result<String> {
+    let mut profile: Value = serde_yaml_ng::from_str(body)?;
+    let map = profile.as_mapping_mut().context("not a mapping")?;
+    let identity = mur_common::agent::IdentityConfig {
+        pubkey: pubkey.trim().to_string(),
+        ..Default::default()
+    };
+    map.insert("identity".into(), serde_yaml_ng::to_value(identity)?);
+    Ok(serde_yaml_ng::to_string(&profile)?)
+}
+
+fn drop_absolute_grants(entitlements: &mut Value) {
+    for path in PATH_GRANTS {
+        let list = path
+            .iter()
+            .try_fold(&mut *entitlements, |value, key| value.get_mut(*key));
+        if let Some(Value::Sequence(list)) = list {
+            list.retain(|p| !p.as_str().is_some_and(|p| Path::new(p).is_absolute()));
+        }
+    }
+}
+
+/// Give each pulled profile the id its agent has on this device, and keep only
+/// the newest one per agent.
+///
+/// Devices that each created an agent of the same name upload it under
+/// different ids, but it is one agent to the user and one directory here.
+pub(super) fn adopt_local_ids(
+    mur_dir: &Path,
+    pulled: &mut Vec<FleetEntity>,
+    manifest: &mut FleetManifest,
+) {
+    let mut newest: BTreeMap<String, i64> = BTreeMap::new();
+    for e in pulled.iter_mut() {
+        let Some(body) = &e.payload else { continue };
+        let name = profile_slug(body);
+        let path = mur_dir.join("agents").join(&name).join("profile.yaml");
+        if let Some(own) = std::fs::read_to_string(path)
+            .ok()
+            .and_then(|body| profile_logical_id(&body))
+            && own != e.logical_id
+        {
+            // A hold has to follow the id, or nothing would ever release it.
+            if manifest.remove(&e.logical_id).is_some_and(|m| m.held) {
+                manifest.entry(own.clone()).or_default().held = true;
+            }
+            e.logical_id = own;
+        }
+        let version = newest.entry(name).or_insert(e.version);
+        *version = e.version.max(*version);
+    }
+    pulled.retain(|e| {
+        e.payload
+            .as_deref()
+            .is_none_or(|body| newest.get(&profile_slug(body)) == Some(&e.version))
+    });
+}

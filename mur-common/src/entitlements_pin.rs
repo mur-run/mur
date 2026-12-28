@@ -179,13 +179,13 @@ pub fn rename_pin(mur_home: &Path, old: &str, new: &str) -> Result<(), PinError>
     }
 }
 
-/// Compare `ent` against the pin for `agent`.
-pub fn check(mur_home: &Path, agent: &str, ent: &Entitlements) -> Result<PinCheck, PinError> {
+/// The entitlements pinned for `agent`, or `None` when there is no pin.
+pub fn load_pin(mur_home: &Path, agent: &str) -> Result<Option<Entitlements>, PinError> {
     checked_name(agent)?;
     let path = pin_path(mur_home, agent);
     let raw = match std::fs::read(&path) {
         Ok(b) => b,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(PinCheck::Missing),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(source) => return Err(PinError::Io { path, source }),
     };
     let invalid = |msg: String| PinError::Invalid {
@@ -196,10 +196,18 @@ pub fn check(mur_home: &Path, agent: &str, ent: &Entitlements) -> Result<PinChec
     if file.version != PIN_VERSION {
         return Err(invalid(format!("unsupported version {}", file.version)));
     }
-    // Round-trip through the current schema: fields added since the pin was
-    // written take their defaults on both sides and compare equal.
-    let pinned: Entitlements =
-        serde_json::from_value(file.entitlements).map_err(|e| invalid(e.to_string()))?;
+    // Through the current schema: fields added since the pin was written take
+    // their defaults on both sides of a comparison and compare equal.
+    serde_json::from_value(file.entitlements)
+        .map(Some)
+        .map_err(|e| invalid(e.to_string()))
+}
+
+/// Compare `ent` against the pin for `agent`.
+pub fn check(mur_home: &Path, agent: &str, ent: &Entitlements) -> Result<PinCheck, PinError> {
+    let Some(pinned) = load_pin(mur_home, agent)? else {
+        return Ok(PinCheck::Missing);
+    };
     let (a, b) = (canonical(&pinned), canonical(ent));
     if a == b {
         return Ok(PinCheck::Match);

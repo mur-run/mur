@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 mod conflict;
+mod device_local;
 mod profile_secrets;
 use profile_secrets::{profile_for_device, profile_for_upload};
 
@@ -56,8 +57,8 @@ fn profile_logical_id(body: &str) -> Option<String> {
 }
 
 /// Build fleet changes for agent profiles by diffing `~/.mur/agents/*/profile.yaml`
-/// against the manifest. Never reads `identity.key`. The hash is of the
-/// uploaded body, so a token an older build uploaded is replaced on next push.
+/// against the manifest. Never reads `identity.key`. The hash is of the settings
+/// devices share, taken after secrets are left out.
 pub fn build_fleet_profile_changes(
     mur_dir: &Path,
     manifest: &FleetManifest,
@@ -87,7 +88,7 @@ pub fn build_fleet_profile_changes(
                 continue;
             }
         };
-        let ch = hash(&body);
+        let ch = device_local::shared_hash(&body)?;
         // A held one counts as changed, so that --force-local can settle it.
         if manifest
             .get(&id)
@@ -263,10 +264,14 @@ pub fn apply_fleet_pull(
                 let path = dir.join("profile.yaml");
                 // Never fall back to the pulled body: it would replace the only
                 // copy of this device's secrets.
-                let body = match read_if_exists(&path)
-                    .and_then(|local| profile_for_device(body, local.as_deref()))
-                {
-                    Ok(body) => body,
+                let _lock = crate::store::entitlements_pin::lock_for_profile(&path)?;
+                let applied = read_if_exists(&path).and_then(|local| {
+                    let body = profile_for_device(body, local.as_deref())?;
+                    let body = device_local::keep_device_keys(&body, local.as_deref())?;
+                    Ok((body, local.is_none()))
+                });
+                let (mut body, new_here) = match applied {
+                    Ok(applied) => applied,
                     Err(err) => {
                         report
                             .skipped
@@ -275,8 +280,6 @@ pub fn apply_fleet_pull(
                     }
                 };
                 std::fs::create_dir_all(&dir)?;
-                write_atomic(&path, body.as_bytes())?;
-                report.written += 1;
                 // The private half moved to `keys/<name>/` (#850 option (c));
                 // checking the old path here would report every migrated agent
                 // as keyless and try to mint a second identity for it.
@@ -287,6 +290,11 @@ pub fn apply_fleet_pull(
                     generate_device_identity_key(&dir)?;
                     report.keys_generated += 1;
                 }
+                if new_here && let Some(own) = read_if_exists(&dir.join("identity.pub"))? {
+                    body = device_local::with_own_key(&body, &own)?;
+                }
+                write_atomic(&path, body.as_bytes())?;
+                report.written += 1;
             }
         }
         FleetEntityType::ModelBinding => {
@@ -602,6 +610,9 @@ async fn pull_around(
         (stored, since) = (0, 0);
         resp = fetch_since(base, token, etype, since).await?;
     }
+    if etype == FleetEntityType::AgentProfile {
+        device_local::adopt_local_ids(mur_dir, &mut resp.entities, &mut manifest);
+    }
     if since != stored {
         retain_unapplied(&mut resp.entities, &manifest, stored);
     }
@@ -772,3 +783,6 @@ mod model_url;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod device_local_tests;
