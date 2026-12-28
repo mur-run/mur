@@ -69,6 +69,8 @@ struct ApiResponse {
     candidates: Vec<ApiCandidate>,
     #[serde(default, rename = "usageMetadata")]
     usage_metadata: ApiUsage,
+    #[serde(default, rename = "modelVersion")]
+    model_version: Option<String>,
 }
 
 /// `finishReason` of a reply cut off at the output limit.
@@ -166,6 +168,7 @@ impl ChatBackend for GeminiBackend {
 
         let cached = parsed.usage_metadata.cached_content_token_count;
         Ok(ChatResponse {
+            served_model: parsed.model_version,
             text,
             truncated,
             usage: Usage {

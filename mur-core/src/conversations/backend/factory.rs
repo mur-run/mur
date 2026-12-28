@@ -46,15 +46,6 @@ pub fn build_for_stage(cfg: &BackendConfig, stage: &'static str) -> Result<Arc<d
     )))
 }
 
-/// Provider default endpoints, used when `BackendConfig.endpoint` is `None`.
-/// Module-private: the only accessor outside `build_raw` is `default_endpoint`
-/// below — nothing else should reach for these literals directly (conversations
-/// backend doctor task, 2026-08-03).
-const DEFAULT_ANTHROPIC_ENDPOINT: &str = "https://api.anthropic.com";
-const DEFAULT_OPENAI_ENDPOINT: &str = "https://api.openai.com/v1";
-const DEFAULT_OPENROUTER_ENDPOINT: &str = "https://openrouter.ai/api/v1";
-const DEFAULT_GEMINI_ENDPOINT: &str = "https://generativelanguage.googleapis.com";
-
 /// Default env var name for an API-key-bearing provider. Mirrors the
 /// historical mur-common::config::LlmConfig fallback so users with
 /// `provider: anthropic` and no explicit `api_key_env:` keep working
@@ -69,30 +60,10 @@ fn default_key_env(provider: &str) -> &'static str {
     }
 }
 
-/// Single source of truth for "what endpoint does provider X dial when
-/// `BackendConfig.endpoint` is `None`" — called by both `build_raw` (the
-/// real dial-out path, below) and `cmd::conversations_cmd::backends`'s
-/// doctor listing (`pub(crate)` for that cross-module call).
-///
-/// Before this fix, `backends.rs` kept its own copy of this same
-/// provider-match to render a fallback endpoint for doctor's per-stage
-/// table. Extracting the four `DEFAULT_*_ENDPOINT` constants fixed drift
-/// in the *values*, but the two match arms themselves could still drift:
-/// adding a provider here without also adding it to the other copy would
-/// have doctor silently print `(no default endpoint for X)` for a
-/// provider that dials just fine. Routing both call sites through this
-/// one function makes that class of bug structurally impossible — there
-/// is exactly one place in the crate that answers this question.
-pub(crate) fn default_endpoint(provider: &str) -> Option<&'static str> {
-    match provider {
-        "ollama" => Some(mur_common::config::DEFAULT_OLLAMA_ENDPOINT),
-        "anthropic" => Some(DEFAULT_ANTHROPIC_ENDPOINT),
-        "openai" => Some(DEFAULT_OPENAI_ENDPOINT),
-        "openrouter" => Some(DEFAULT_OPENROUTER_ENDPOINT),
-        "gemini" => Some(DEFAULT_GEMINI_ENDPOINT),
-        _ => None,
-    }
-}
+/// "What endpoint does provider X dial when `BackendConfig.endpoint` is
+/// `None`" — one answer, in `mur-common` because the reviewer's eval record
+/// binds to it and the runtime checks that record too.
+pub(crate) use mur_common::model::default_endpoint;
 
 /// `pub(crate)` so `cmd::conversations_cmd::backends` can reuse the same
 /// SecretRef/env-var resolution `doctor` needs for its cloud-provider key

@@ -69,6 +69,8 @@ const STOP_MAX_TOKENS: &str = "max_tokens";
 #[derive(Debug, Deserialize)]
 struct ApiResponse {
     content: Vec<ApiContentBlock>,
+    #[serde(default)]
+    model: Option<String>,
     usage: ApiUsage,
     #[serde(default)]
     stop_reason: Option<String>,
@@ -198,6 +200,7 @@ impl ChatBackend for AnthropicBackend {
             .collect::<String>();
 
         Ok(ChatResponse {
+            served_model: parsed.model,
             text,
             truncated: parsed.stop_reason.as_deref() == Some(STOP_MAX_TOKENS),
             usage: Usage {

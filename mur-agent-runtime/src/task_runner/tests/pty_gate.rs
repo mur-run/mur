@@ -94,6 +94,7 @@ impl Gate {
                 let id = n["params"]["hitl_id"].as_str().unwrap().to_string();
                 let tx = self.approvals.lock().await.remove(&id).unwrap();
                 let _ = tx.send(HitlDecision {
+                    release: None,
                     allow,
                     reason: None,
                     surface: Some(surface.into()),

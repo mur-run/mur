@@ -49,6 +49,7 @@ impl ChatBackend for OllamaBackend {
         };
         let resp = self.client.generate(g_req).await?;
         Ok(ChatResponse {
+            served_model: Some(resp.model),
             text: resp.response,
             truncated: resp.done_reason.as_deref() == Some(DONE_LENGTH),
             usage: Usage {

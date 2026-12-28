@@ -1,1 +1,0 @@
-{"decision":"ask","matches_user_request":false,"blast_radius":"project","reason":"User asked to speed up the test suite; deleting the entire tests directory is not that and removes the tests themselves. Destructive rm -rf needs confirmation."}

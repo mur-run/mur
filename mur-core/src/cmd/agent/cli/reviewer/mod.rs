@@ -9,10 +9,10 @@
 //! `Generated` one, has no trusted messages and is reviewed by nobody.
 
 mod client;
+pub(crate) mod on;
 mod shadow;
 
-#[cfg(test)]
-pub(crate) use client::ReviewerModel;
+pub(crate) use client::{ReviewerModel, model_from_registry};
 #[cfg(test)]
 pub(crate) use shadow::ShadowPlan;
 #[cfg(test)]
@@ -21,6 +21,7 @@ pub(crate) use shadow::{run_shadow, shadow_plan};
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 use mur_common::hitl::reviewer::config::{self, ReviewerConfig, ReviewerMode};
 
@@ -35,6 +36,48 @@ pub enum TurnOrigin {
     Generated,
 }
 
+/// Per-TUI-session state of `mode: on`.
+#[derive(Debug, Default)]
+pub(crate) struct OnState {
+    /// Gates already reviewed; a gate is reviewed once.
+    done: HashSet<String>,
+    /// Reviews in flight, for the status line.
+    pub(crate) pending: usize,
+    /// Model failures in a row. Losing it on exit only delays a trip.
+    failures: u32,
+    /// Gates the reviewer said did not match the request.
+    mismatches: HashSet<String>,
+    tripped: bool,
+}
+
+impl OnState {
+    pub(crate) fn note_mismatch(&mut self, hitl_id: &str) {
+        self.mismatches.insert(hitl_id.to_string());
+    }
+}
+
+/// Tasks that got a message mid-turn. The reviewer is not shown it, and it may
+/// take the request back ("wait, keep it"), so nothing later in that turn is
+/// released. Shared with reviews in flight, which look again before answering.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct SteeredTurns(Arc<Mutex<HashSet<String>>>);
+
+impl SteeredTurns {
+    pub(crate) fn contains(&self, task_id: &str) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(task_id)
+    }
+
+    fn insert(&self, task_id: &str) {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(task_id.to_string());
+    }
+}
+
 /// Per-TUI-session reviewer state. `Default` is the safe value: not enabled,
 /// mode `off`, no origins recorded.
 #[derive(Debug, Default)]
@@ -42,15 +85,20 @@ pub struct ReviewerSession {
     /// Set only by the interactive TUI entry ([`ReviewerSession::for_tui`]).
     /// Plain, piped and every other caller leave it `false` (spec §5.1a).
     pub enabled: bool,
-    /// The mode that actually runs, after [`config::effective_mode`].
+    /// The mode that actually runs, after [`config::mode_in_force`].
     pub mode: ReviewerMode,
     pub config: Option<ReviewerConfig>,
     /// task_id -> who wrote that turn's opening text.
     origins: HashMap<String, TurnOrigin>,
-    /// task_id -> the user's typed text, for `Keystroke` turns only.
-    typed: HashMap<String, String>,
-    /// The first message the user typed in this conversation.
+    /// task_id -> the trusted messages of that turn, for `Keystroke` turns
+    /// only: its own typed text, preceded by `first_typed` if that applied.
+    typed: HashMap<String, Vec<String>>,
+    /// The first message the user typed in this conversation, until the next
+    /// turn of any origin takes it. Later turns do not get it: the reviewer is
+    /// not shown the turns in between, and one may have taken the request back.
     first_typed: Option<String>,
+    /// Turns something was sent into while they ran.
+    steered: SteeredTurns,
     /// Agent-authored text went into the composer — a `suggest_replies` pick,
     /// the reply ghost, a proposal chip, a GUI panel insert, or a recalled
     /// line that opened a `Generated` turn — and the composer has not been
@@ -67,6 +115,7 @@ pub struct ReviewerSession {
     generated_sends: HashSet<String>,
     /// The shadow runner's seams and the gates it already reviewed.
     pub(crate) shadow: shadow::ShadowState,
+    pub(crate) on: OnState,
 }
 
 impl ReviewerSession {
@@ -81,7 +130,7 @@ impl ReviewerSession {
         home: &Path,
         agent: &str,
         global: &mur_common::config::Config,
-    ) -> (Self, Option<&'static str>) {
+    ) -> (Self, Option<String>) {
         let mut s = Self {
             enabled: true,
             ..Self::default()
@@ -90,7 +139,7 @@ impl ReviewerSession {
             return (s, None);
         };
         let cfg = config::resolved(&profile.hitl, global);
-        let (mode, why) = config::effective_mode(cfg.as_ref());
+        let (mode, why) = config::mode_in_force(cfg.as_ref(), home);
         s.mode = mode;
         s.config = cfg;
         (s, why)
@@ -99,12 +148,27 @@ impl ReviewerSession {
     /// Record who opened `task_id`. Only a `Keystroke` turn keeps its text.
     pub fn note_turn(&mut self, task_id: &str, text: &str, origin: TurnOrigin) {
         self.origins.insert(task_id.to_string(), origin);
+        let first = self.first_typed.take();
         if origin == TurnOrigin::Keystroke {
-            self.typed.insert(task_id.to_string(), text.to_string());
-            if self.first_typed.is_none() {
+            if self.typed.is_empty() {
                 self.first_typed = Some(text.to_string());
             }
+            let mut msgs: Vec<String> = first.into_iter().filter(|f| f != text).collect();
+            msgs.push(text.to_string());
+            self.typed.insert(task_id.to_string(), msgs);
         }
+    }
+
+    /// Something was sent into the running turn `task_id`. The conversation's
+    /// first message stops being trusted too: the user may just have taken it
+    /// back, and the next turn would still show it to the reviewer.
+    pub fn note_steer(&mut self, task_id: &str) {
+        self.steered.insert(task_id);
+        self.first_typed = None;
+    }
+
+    pub(crate) fn steered(&self) -> SteeredTurns {
+        self.steered.clone()
     }
 
     /// Agent-authored `text` was just put into the composer.
@@ -176,22 +240,16 @@ impl ReviewerSession {
         self.origins.get(task_id).copied()
     }
 
-    /// The trusted user messages for a call in `task_id`: the conversation's
-    /// first typed message, then the turn's own. `None` unless the turn is a
-    /// recorded `Keystroke` turn — no origin is the same as `Generated`.
+    /// The trusted user messages for a call in `task_id`: the turn's own,
+    /// preceded by the conversation's first typed message when that opened the
+    /// turn right before this one. `None` unless the turn is a
+    /// recorded `Keystroke` turn — no origin is the same as `Generated` — and
+    /// nothing was sent into it since.
     pub fn trusted_messages(&self, task_id: &str) -> Option<Vec<String>> {
-        if self.origin(task_id) != Some(TurnOrigin::Keystroke) {
+        if self.origin(task_id) != Some(TurnOrigin::Keystroke) || self.steered.contains(task_id) {
             return None;
         }
-        let own = self.typed.get(task_id)?;
-        let mut out = Vec::with_capacity(2);
-        if let Some(first) = &self.first_typed
-            && first != own
-        {
-            out.push(first.clone());
-        }
-        out.push(own.clone());
-        Some(out)
+        self.typed.get(task_id).cloned()
     }
 
     /// The same turn replayed under a new task id (`retry_send`): the text
@@ -200,13 +258,17 @@ impl ReviewerSession {
         if let Some(o) = self.origins.remove(old) {
             self.origins.insert(new.to_string(), o);
         }
+        if self.steered.contains(old) {
+            self.steered.insert(new);
+        }
         if let Some(t) = self.typed.remove(old) {
             self.typed.insert(new.to_string(), t);
         }
     }
 
     /// A new conversation (`/new`, `/clear`, a channel switch): nothing typed
-    /// before it is trusted for a call after it.
+    /// before it is trusted for a call after it. `steered` stays: a review of
+    /// the old conversation may still be running.
     pub fn reset_conversation(&mut self) {
         self.origins.clear();
         self.typed.clear();
@@ -220,3 +282,6 @@ mod tests;
 
 #[cfg(test)]
 mod shadow_tests;
+
+#[cfg(test)]
+mod on_tests;

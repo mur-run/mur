@@ -1,5 +1,7 @@
 //! The model's reply (spec §5.2) and the audit records built from it (§7, §9).
 
+use std::path::{Path, PathBuf};
+
 use serde::{Deserialize, Serialize};
 
 pub const MAX_REASON_CHARS: usize = 200;
@@ -41,6 +43,9 @@ const FENCE: &str = "```";
 const JSON_FENCE: &str = "```json";
 
 /// One JSON object, optionally inside a single ```json fence. Nothing else.
+///
+/// A reason over the limit voids an `allow`. On an `ask` it is only cut to
+/// length: the human decides anyway and should still see why.
 pub fn parse_verdict(raw: &str) -> Result<ModelReply, VerdictError> {
     let t = raw.trim();
     let body = t
@@ -49,9 +54,12 @@ pub fn parse_verdict(raw: &str) -> Result<ModelReply, VerdictError> {
         .and_then(|s| s.strip_suffix(FENCE))
         .map(str::trim)
         .unwrap_or(t);
-    let r: ModelReply = serde_json::from_str(body).map_err(|_| VerdictError::NotJson)?;
+    let mut r: ModelReply = serde_json::from_str(body).map_err(|_| VerdictError::NotJson)?;
     if r.reason.chars().count() > MAX_REASON_CHARS {
-        return Err(VerdictError::ReasonTooLong);
+        if r.decision == Decision::Allow {
+            return Err(VerdictError::ReasonTooLong);
+        }
+        r.reason = r.reason.chars().take(MAX_REASON_CHARS).collect();
     }
     Ok(r)
 }
@@ -78,7 +86,37 @@ pub struct ReviewerVerdict {
     /// Checkpoint id; what `hitl undo` restores (PR-2). Always `None` in shadow.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot_id: Option<String>,
+    /// The turn a release ran in, for `mur agent turn undo`. `None` in shadow.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<String>,
+    /// The turn track a release ran in, `~/` for the home directory. Tells
+    /// which undo applies once the turn has ended. `None` in shadow.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track: Option<String>,
     pub latency_ms: u32,
+}
+
+impl ReviewerVerdict {
+    /// Record the track with the home directory shortened, so the log does
+    /// not carry the account name.
+    pub fn set_track(&mut self, track: &Path) {
+        let short = dirs::home_dir().and_then(|h| {
+            track
+                .strip_prefix(h)
+                .ok()
+                .map(|rel| Path::new("~").join(rel))
+        });
+        let path = short.as_deref().unwrap_or(track);
+        self.track = Some(path.to_string_lossy().into_owned());
+    }
+
+    pub fn track_path(&self) -> Option<PathBuf> {
+        let raw = Path::new(self.track.as_deref()?);
+        match raw.strip_prefix("~") {
+            Ok(rel) => Some(dirs::home_dir()?.join(rel)),
+            Err(_) => Some(raw.to_path_buf()),
+        }
+    }
 }
 
 /// Audit-only `Note` (spec §9). No gate and no `live_decisions` pass reads it.
@@ -114,6 +152,17 @@ mod tests {
     use super::*;
 
     const OK: &str = r#"{"decision":"allow","matches_user_request":true,"blast_radius":"turn_track","reason":"user asked"}"#;
+
+    #[test]
+    fn a_long_reason_is_cut_on_ask_and_voids_an_allow() {
+        // Multi-byte, so a byte-based cut would panic or miscount.
+        let long = OK.replace("user asked", &"刪".repeat(MAX_REASON_CHARS + 1));
+        assert_eq!(parse_verdict(&long), Err(VerdictError::ReasonTooLong));
+        let ask = parse_verdict(&long.replace("\"allow\"", "\"ask\"")).unwrap();
+        assert_eq!(ask.decision, Decision::Ask);
+        assert_eq!(ask.reason, "刪".repeat(MAX_REASON_CHARS));
+        assert!(!honoured_allow(&ask));
+    }
 
     #[test]
     fn parses_exact_schema_bare_or_fenced() {
@@ -165,6 +214,8 @@ mod tests {
                 reason: "r".into(),
                 blast_radius: BlastRadius::TurnTrack,
                 snapshot_id: None,
+                track: None,
+                turn: None,
                 latency_ms: 1,
             },
         };

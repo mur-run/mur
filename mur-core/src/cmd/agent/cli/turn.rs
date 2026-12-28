@@ -371,6 +371,8 @@ pub(super) fn steer_now(
     label: &str,
     tx: &mpsc::Sender<StreamMsg>,
 ) {
+    // Before the send, so a review that ends meanwhile already sees it.
+    app.reviewer.note_steer(&task_id);
     let (h, a) = (app.home.clone(), app.agent.clone());
     let t = tx.clone();
     app.push_system(format!("↗ steering: {label}"));

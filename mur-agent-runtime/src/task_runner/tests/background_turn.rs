@@ -75,6 +75,7 @@ async fn run_turn(background: bool, answer: Option<bool>, hitl_timeout_secs: u32
                 let id = n["params"]["hitl_id"].as_str().unwrap().to_string();
                 if let Some(tx) = pa.lock().await.remove(&id) {
                     let _ = tx.send(crate::hitl::HitlDecision {
+                        release: None,
                         allow,
                         reason: None,
                         surface: Some("cli".into()),
@@ -150,6 +151,7 @@ async fn a_backgrounded_call_outlives_the_ordinary_timeout() {
         .remove(id)
         .expect("still awaiting an answer");
     let _ = tx.send(crate::hitl::HitlDecision {
+        release: None,
         allow: true,
         reason: None,
         surface: Some("cli".into()),
@@ -252,6 +254,7 @@ async fn a_foreground_call_parks_when_the_ordinary_timeout_runs_out() {
         .remove(id)
         .expect("still awaiting an answer");
     let _ = tx.send(crate::hitl::HitlDecision {
+        release: None,
         allow: true,
         reason: None,
         surface: Some("cli".into()),
@@ -351,6 +354,7 @@ async fn a_call_already_waiting_is_upgraded_when_the_turn_is_backgrounded() {
         .remove(id)
         .expect("still awaiting an answer");
     let _ = tx.send(crate::hitl::HitlDecision {
+        release: None,
         allow: true,
         reason: None,
         surface: Some("cli".into()),
@@ -413,6 +417,7 @@ async fn an_upgraded_call_is_unlisted_as_soon_as_it_is_answered() {
     let id = first["params"]["hitl_id"].as_str().unwrap();
     let tx = pa.lock().await.remove(id).expect("waiting");
     let _ = tx.send(crate::hitl::HitlDecision {
+        release: None,
         allow: true,
         reason: None,
         surface: Some("cli".into()),

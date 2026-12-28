@@ -47,6 +47,7 @@ pub(super) enum HookVerdict {
 
 fn refusal(code: &'static str, reason: String) -> HookVerdict {
     HookVerdict::Refuse(HitlDecision {
+        release: None,
         allow: false,
         reason: Some(reason),
         surface: None,

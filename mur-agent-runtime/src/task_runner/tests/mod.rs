@@ -255,6 +255,7 @@ mod pre_tool_use_gate;
 mod pty_gate;
 mod refusal;
 mod refusal_memory;
+mod reviewer_release;
 mod reviewer_wire;
 mod session_override;
 mod startup_waiver;

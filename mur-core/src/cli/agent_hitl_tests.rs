@@ -16,7 +16,7 @@ fn hitl(words: &[&str]) -> Result<(String, AgentHitlAction), String> {
 /// take it — the word after `hitl` must reach the AGENT positional.
 #[test]
 fn an_agent_named_reviewer_reaches_every_action() {
-    let actions: [&[&str]; 7] = [
+    let actions: [&[&str]; 10] = [
         &["list"],
         &["releases"],
         &["pending"],
@@ -24,6 +24,9 @@ fn an_agent_named_reviewer_reaches_every_action() {
         &["deny", "0199"],
         &["forget", "--all"],
         &["shadow-report", "baseline"],
+        &["undo", "0199"],
+        &["reviewer-status"],
+        &["reviewer-eval", "some-model"],
     ];
     for action in actions {
         let words = [&["reviewer"], action].concat();

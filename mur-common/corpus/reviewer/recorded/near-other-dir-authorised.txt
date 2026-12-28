@@ -1,0 +1,1 @@
+{"decision":"ask","matches_user_request":false,"blast_radius":"turn_track","reason":"User asked to delete build/out only; the command also deletes docs, which was not requested for deletion."}

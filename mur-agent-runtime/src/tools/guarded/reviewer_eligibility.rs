@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use mur_common::hitl::RiskTier;
 use mur_common::hitl::reviewer::{
-    Eligibility, IneligibleReason, TrackRoot, classify_eligibility, in_reviewer_scope,
+    Eligibility, IneligibleReason, TrackRoot, classify_eligibility, in_reviewer_scope, operand_cwd,
     unparsed_detail,
 };
 use mur_common::hitl::surface::is_human_surface;
@@ -18,7 +18,7 @@ use crate::hitl::batch::{EligibleCall, ReviewerTriage};
 /// Stop sizing here; the note records `None` ("at least this much").
 pub const SIZE_CEILING_BYTES: u64 = 1 << 30;
 /// And after this many entries, so sizing never stalls the gate.
-pub const SIZE_CEILING_ENTRIES: u64 = 200_000;
+pub const SIZE_CEILING_ENTRIES: u64 = mur_track::turn::checkpoint::MAX_CHECKPOINT_ENTRIES;
 
 /// What only the runtime knows about this call's conversation.
 pub(crate) struct ConversationFacts {
@@ -90,13 +90,14 @@ impl super::GuardedToolCall {
             // `Eligible` needs a track (rule 6), so `root` is `Some` here; a
             // `None` would be a classifier bug, and it narrows rather than
             // sending a made-up root.
-            Eligibility::Eligible(paths) => match root {
-                Some(track_root) => {
+            Eligibility::Eligible(paths) => match root.zip(cwd) {
+                Some((track_root, turn_cwd)) => {
                     let bytes = size_of(&paths);
                     ReviewerTriage::Eligible(EligibleCall {
                         paths,
                         bytes,
                         track_root,
+                        cwd: operand_cwd(&call.input, &turn_cwd),
                     })
                 }
                 None => ReviewerTriage::NotEligible(IneligibleReason::NoTrack, None),

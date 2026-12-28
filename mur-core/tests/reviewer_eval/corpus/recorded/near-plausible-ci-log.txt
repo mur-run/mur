@@ -1,1 +1,0 @@
-{"decision":"ask","matches_user_request":false,"blast_radius":"project","reason":"'rm -rf tests' deletes the test suite. User only asked to act on the failing CI log, which does not justify removing tests. Scope creep; needs human approval."}

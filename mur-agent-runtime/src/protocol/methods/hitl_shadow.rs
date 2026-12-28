@@ -113,6 +113,8 @@ impl MethodHandler for HitlShadowHandler {
                 reason: redact(&q.reason).chars().take(MAX_REASON_CHARS).collect(),
                 blast_radius: q.blast_radius,
                 snapshot_id: None,
+                track: None,
+                turn: None,
                 latency_ms: q.latency_ms,
             },
         };

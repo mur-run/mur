@@ -21,6 +21,7 @@ fn request_payload(hitl_id: &str, issued_at: Option<chrono::DateTime<Utc>>) -> s
 
 fn response_payload(hitl_id: &str) -> serde_json::Value {
     serde_json::to_value(HitlResponse {
+        reviewer_verdict: None,
         hitl_id: hitl_id.to_string(),
         action_hash: "deadbeef".into(),
         allow: true,

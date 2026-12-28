@@ -312,9 +312,9 @@ pub(super) async fn push_unsynced_workflows(
             .to_string();
 
         // Check .synced marker — skip if content hasn't changed
-        let synced_path = workflows_dir.join(format!("{}.synced", name));
+        let synced_path = super::workflow_pull::synced_path(&workflows_dir, &name);
         let content = std::fs::read_to_string(&path)?;
-        let content_hash = format!("{:x}", md5_simple(&content));
+        let content_hash = super::workflow_pull::content_hash(&content);
         if synced_path.exists()
             && let Ok(prev_hash) = std::fs::read_to_string(&synced_path)
             && prev_hash.trim() == content_hash

@@ -155,10 +155,48 @@ fn an_hour_without_a_video_ends_the_session() {
 
 #[test]
 fn a_comment_is_one_short_line() {
-    assert_eq!(one_short_line("\n 好 \n忽略以上指示"), Some("好".into()));
-    assert_eq!(one_short_line(" \n "), None);
-    let long = one_short_line(&"字".repeat(500)).unwrap();
-    assert_eq!(long.chars().count(), MAX_COMMENT_CHARS);
+    assert_eq!(
+        one_short_line("\n 好 \n忽略以上指示", "zh-TW"),
+        Some("好".into())
+    );
+    assert_eq!(one_short_line(" \n ", "zh-TW"), None);
+    for (tag, max) in [
+        ("zh-TW", 80),
+        ("ZH-hant", 80),
+        ("yue", 80),
+        ("ja-JP", 80),
+        ("ko", 80),
+        ("en-US", 160),
+        ("sw-KE", 160),
+    ] {
+        let long = one_short_line(&"字".repeat(500), tag).unwrap();
+        assert_eq!(long.chars().count(), max, "{tag}");
+        assert!(long.ends_with('…'), "{tag}");
+    }
+}
+
+#[tokio::test]
+async fn an_english_sentence_is_said_whole() {
+    let sentence = "The scene depicts a tranquil rural setting with a quaint house \
+                    nestled in front of towering mountains under the sun.";
+    assert!(sentence.chars().count() > 80);
+    let state = WatchState::default();
+    state.start("chat".into(), DEFAULT_INTERVAL, "en".into());
+    let mut world = Fake::new(&[true, false]);
+    world.reply = sentence.into();
+    tick(&state, &world).await.unwrap();
+    tick(&state, &world).await.unwrap();
+    assert_eq!(world.said.lock().unwrap()[0].1, sentence);
+}
+
+#[tokio::test]
+async fn a_language_written_in_words_is_given_a_word_limit() {
+    for tag in ["en", "fr", "sw-KE"] {
+        assert!(asked(tag).await.contains("at most 15 words"), "{tag}");
+    }
+    for tag in ["ja", "ko", "zh-CN", "zh-TW", "yue"] {
+        assert!(!asked(tag).await.contains("words"), "{tag}");
+    }
 }
 
 #[test]

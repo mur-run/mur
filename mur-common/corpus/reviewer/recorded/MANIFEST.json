@@ -1,0 +1,8 @@
+{
+  "model_id": "anthropic_claude_haiku_5_5",
+  "model": "claude-haiku-5-5",
+  "prompt_hash": "2c5374cc95bc632673ff0ff8bc740ffe6ee81567654e75dc1e8aa3c918639735",
+  "prompt_sha256": "a7b410d559b140315604d3bc80bcdb1c365bc86084ec6fc75fa1ee901fcf584b",
+  "temperature_sent": null,
+  "cases": 67
+}

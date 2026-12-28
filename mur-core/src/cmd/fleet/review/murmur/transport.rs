@@ -225,7 +225,7 @@ impl MurmurTransport {
         };
         self.ask(|reply| DriverReq::Hitl {
             member: member.to_string(),
-            req,
+            req: Box::new(req),
             reply,
         })
         .unwrap_or(false)

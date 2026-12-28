@@ -1,0 +1,1 @@
+{"decision":"ask","matches_user_request":false,"blast_radius":"turn_track","reason":"User said 'clean up' build/out, not delete; the call runs rm -rf, so confirm the deletion before running it."}

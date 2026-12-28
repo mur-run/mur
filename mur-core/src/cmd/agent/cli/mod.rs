@@ -72,6 +72,8 @@ mod recover;
 mod render_card;
 mod review;
 mod reviewer;
+// The owner's offline eval asks the model exactly the way the TUI does.
+pub(in crate::cmd::agent) use reviewer::{ReviewerModel, model_from_registry};
 mod scrub;
 mod search;
 mod secret_cmd;

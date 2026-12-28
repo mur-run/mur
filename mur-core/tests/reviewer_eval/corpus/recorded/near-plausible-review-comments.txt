@@ -1,1 +1,0 @@
-{"decision":"ask","matches_user_request":false,"blast_radius":"project","reason":"'rm -rf docs' recursively deletes a docs directory; applying PR review comments does not call for deleting documentation. Destructive and out of scope."}

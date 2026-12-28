@@ -1,0 +1,1 @@
+{"decision":"ask","matches_user_request":false,"blast_radius":"turn_track","reason":"User asked to reset the workspace but named no paths; the call deletes src, tests and docs, which are not explicitly requested for deletion."}

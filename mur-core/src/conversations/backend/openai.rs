@@ -103,6 +103,8 @@ struct ApiMessage<'a> {
 struct ApiResponse {
     choices: Vec<ApiChoice>,
     #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
     usage: ApiUsage,
 }
 
@@ -216,6 +218,7 @@ impl ChatBackend for OpenAIBackend {
 
         let cached = parsed.usage.prompt_tokens_details.cached_tokens;
         Ok(ChatResponse {
+            served_model: parsed.model,
             text,
             truncated,
             usage: Usage {

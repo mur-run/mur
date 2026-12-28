@@ -141,6 +141,7 @@ async fn drift_denies_fail_closed() {
         .unwrap();
     let r = req(RiskTier::Spend);
     let resp = HitlResponse {
+        reviewer_verdict: None,
         hitl_id: "h-x".into(),
         action_hash: "WRONGHASH".into(),
         allow: true,
@@ -191,6 +192,7 @@ fn plant_router_identity(home: &Path) -> AgentIdentity {
 
 fn resp_with_hash(hitl_id: &str, hash: &str) -> HitlResponse {
     HitlResponse {
+        reviewer_verdict: None,
         hitl_id: hitl_id.into(),
         action_hash: hash.into(),
         allow: true,

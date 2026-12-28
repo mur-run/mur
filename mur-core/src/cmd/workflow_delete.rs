@@ -2,9 +2,9 @@
 //! from disk.
 //!
 //! Deleting the local file alone accomplishes nothing: `mur sync` pulls every
-//! workflow the server holds and writes each one back unconditionally
-//! (`cmd/sync_cmd.rs`), so with `sync.auto` on — the default once signed in —
-//! the file returns on the next sync. Until now the CLI offered `publish` with
+//! workflow the server holds and writes back each missing one
+//! (`cmd/sync_cmd/workflow_pull.rs`), so with `sync.auto` on — the default
+//! once signed in — the file returns on the next sync. Until now the CLI offered `publish` with
 //! no inverse, which made anything published permanently un-removable through
 //! `mur`, including something published by mistake.
 //!

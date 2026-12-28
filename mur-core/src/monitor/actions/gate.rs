@@ -186,6 +186,7 @@ mod tests {
             .map(|r| r.hitl_id)
             .expect("a HitlRequest for this action_hash exists");
         let resp = HitlResponse {
+            reviewer_verdict: None,
             hitl_id,
             action_hash: action_hash.to_string(),
             allow: true,

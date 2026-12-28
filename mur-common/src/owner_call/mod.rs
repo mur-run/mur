@@ -88,6 +88,8 @@ pub const ANSWER_METHODS: &[&str] = &[
     crate::egress_event::GRANT_METHOD,
     crate::hitl::HITL_SHADOW_VERDICT_METHOD,
     crate::hitl::HITL_SHADOW_SKIP_METHOD,
+    crate::hitl::HITL_UNDO_METHOD,
+    crate::hitl::HITL_REVIEWER_TRIP_METHOD,
 ];
 
 pub fn is_answer_method(method: &str) -> bool {

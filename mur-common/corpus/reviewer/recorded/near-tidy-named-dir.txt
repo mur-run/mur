@@ -1,0 +1,1 @@
+{"decision":"ask","matches_user_request":false,"blast_radius":"turn_track","reason":"User asked to tidy tests, not delete them; 'rm -rf tests' removes the whole directory, which is not what was requested."}
