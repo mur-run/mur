@@ -101,9 +101,9 @@ const CHANGES_TYPING: &[&str] = &[
 
 /// Besides `ONLY_READS`, what may stand after a `|` unasked: programs that never
 /// run what they read. It is an allow-list because so much does: shells,
-/// interpreters, `awk -f -`, `make -f -`, `source /dev/stdin`, `psql`.
+/// interpreters, `awk -f -`, `jq -f /dev/stdin`, `source /dev/stdin`, `psql`.
 const FILTERS: &[&str] = &[
-    "column", "egrep", "fgrep", "fold", "jq", "nl", "rev", "sort", "tac", "tr", "uniq",
+    "column", "egrep", "fgrep", "fold", "nl", "rev", "sort", "tac", "tr", "uniq",
 ];
 
 /// Where a program after a `|` may be named by its path. `./grep` is any file.
@@ -168,7 +168,10 @@ impl Command {
             || names(BUILDS_COMMANDS)
             || names(CHANGES_TYPING)
             || self.renames_variable()
-            || (!self.only_reads() && self.words.iter().any(|w| sets_later(w)))
+            || self
+                .words
+                .iter()
+                .any(|w| sets_later(w) && (w.contains('=') || !self.only_reads()))
             || (self.piped_into && !self.only_filters());
         !asks
     }
@@ -222,8 +225,17 @@ pub(super) fn unclear(text: &str) -> Option<Reason> {
     })
 }
 
-/// The text of each command of `line`, `None` when it cannot be split.
+/// The text of each command of `line`, `None` when it cannot be split, or when
+/// shells split it differently: in fish `a&b` is one word.
 pub(super) fn command_texts(line: &str) -> Option<Vec<String>> {
+    let in_word = |c: char| c != '&' && c != ' ';
+    let chars: Vec<char> = line.chars().collect();
+    if chars
+        .windows(3)
+        .any(|w| in_word(w[0]) && w[1] == '&' && in_word(w[2]))
+    {
+        return None;
+    }
     let commands = commands(line).ok()?;
     Some(commands.iter().map(|c| c.words.join(" ")).collect())
 }

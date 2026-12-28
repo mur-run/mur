@@ -134,6 +134,9 @@ fn service_is_privileged_only_when_it_acts() {
         "rc-service -i nginx stop",
         "service --verbose nginx stop",
         "rc-service nginx --quiet stop",
+        "service -j demo example stop",
+        "service nginx onestop",
+        "env A=service service nginx stop",
     ] {
         assert_eq!(typed_tier(text).0, RiskTier::Privileged, "{text}");
     }
@@ -141,6 +144,8 @@ fn service_is_privileged_only_when_it_acts() {
         "service --status-all",
         "service nginx status",
         "rc-service -i nginx status",
+        "service -j demo example status",
+        "echo service that did not start",
         "ls service",
         "cd service && ls stop",
     ] {

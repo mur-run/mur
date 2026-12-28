@@ -471,6 +471,8 @@ fn setting_what_later_commands_run_asks() {
         "setenv PATH /tmp",
         "set -x PATH /tmp",
         "ls; PATH=/tmp",
+        // An assignment too, after `set -k`.
+        "printenv PATH PATH=/tmp",
     ] {
         assert!(reasons(&[t, "Enter"]).contains(&Reason::Unclear), "{t}");
     }
@@ -529,6 +531,8 @@ fn text_piped_into_an_interpreter_asks() {
         "cat x | psql",
         "cat x | mysql",
         "cat x | unheard-of",
+        "cat x | jq -n -f /dev/stdin",
+        "cat x | sort --comp=sh",
         "cat x | ./grep a",
         "cat x | /tmp/grep a",
         "cat x | LC_ALL=C sh",
@@ -573,6 +577,8 @@ fn entering_a_container_or_vm_ends_the_approval() {
         "pct 'a;b' enter 1",
         "ls; pct enter 1",
         "sh -c 'ls; pct enter 1'",
+        // One command in fish.
+        "kubectl --server a&b exec -it pod -- sh",
     ] {
         let r = reasons(&[t, "Enter"]);
         assert!(matches!(r[..], [Reason::Moves(_), ..]), "{t}: {r:?}");
@@ -610,4 +616,14 @@ fn giving_a_variable_another_name_asks() {
     for t in ["ls /usr/local", "ls -la /usr/local", "export LANG=C"] {
         assert_eq!(reasons(&[t, "Enter"]), [], "{t}");
     }
+}
+
+/// An operator inside an argument does not end the command a terminal starts.
+#[test]
+fn a_started_command_is_one_command() {
+    let cmd = |path: &str| args(&["kubectl", "--kubeconfig", path, "exec", "-it", "pod"]);
+    for path in ["/cfg/team", "/cfg/team;west", "/cfg/a&b", "/cfg/a|b"] {
+        assert!(marks_at_start(&cmd(path)).moved, "{path}");
+    }
+    assert!(!marks_at_start(&args(&["kubectl", "get", "pods"])).moved);
 }

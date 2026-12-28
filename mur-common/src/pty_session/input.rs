@@ -239,7 +239,11 @@ pub fn marks_at_start(cmd: &[String]) -> Marks {
     };
     Marks {
         local: !ssh,
-        moved: unclear || moves(&readings).is_some() || (ssh && odd_flag()),
+        // `cmd` is one command, so an operator in an argument does not end it.
+        moved: unclear
+            || moves(&readings).is_some()
+            || moves_with(&text).is_some()
+            || (ssh && odd_flag()),
     }
 }
 
@@ -306,14 +310,17 @@ fn moves(readings: &[String]) -> Option<String> {
             .iter()
             .flat_map(|r| r.lines())
             .flat_map(|l| clear::command_texts(l).unwrap_or_else(|| vec![l.to_owned()]));
-        commands.into_iter().find_map(|command| {
-            let words = words(&command);
-            MOVES_WITH.iter().find_map(|(programs, verbs)| {
-                let at = words.iter().position(|w| programs.contains(&w.as_str()))?;
-                let verb = words[at..].iter().find(|w| verbs.contains(&w.as_str()))?;
-                Some(format!("{} {verb}", words[at]))
-            })
-        })
+        commands.into_iter().find_map(|c| moves_with(&c))
+    })
+}
+
+/// One of `MOVES_WITH` in `command`.
+fn moves_with(command: &str) -> Option<String> {
+    let words = words(command);
+    MOVES_WITH.iter().find_map(|(programs, verbs)| {
+        let at = words.iter().position(|w| programs.contains(&w.as_str()))?;
+        let verb = words[at..].iter().find(|w| verbs.contains(&w.as_str()))?;
+        Some(format!("{} {verb}", words[at]))
     })
 }
 
