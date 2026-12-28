@@ -102,13 +102,20 @@ pub(super) fn with_own_key(body: &str, pubkey: &str) -> Result<String> {
     Ok(serde_yaml_ng::to_string(&profile)?)
 }
 
+/// Whether `path` is absolute on Unix or on Windows. A profile can come from
+/// either, and `Path::is_absolute` only knows the rules of this device.
+pub(crate) fn is_absolute_on_any_os(path: &str) -> bool {
+    let drive = matches!(path.as_bytes(), [d, b':', b'/' | b'\\', ..] if d.is_ascii_alphabetic());
+    drive || path.starts_with(['/', '\\'])
+}
+
 fn drop_absolute_grants(entitlements: &mut Value) {
     for path in PATH_GRANTS {
         let list = path
             .iter()
             .try_fold(&mut *entitlements, |value, key| value.get_mut(*key));
         if let Some(Value::Sequence(list)) = list {
-            list.retain(|p| !p.as_str().is_some_and(|p| Path::new(p).is_absolute()));
+            list.retain(|p| !p.as_str().is_some_and(is_absolute_on_any_os));
         }
     }
 }

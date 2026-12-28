@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 mod conflict;
-mod device_local;
+pub(crate) mod device_local;
 mod profile_secrets;
 use profile_secrets::{profile_for_device, profile_for_upload};
 

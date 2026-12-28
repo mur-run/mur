@@ -109,3 +109,13 @@ fn new_agent_gets_its_own_key_and_no_foreign_paths() {
     let read = got["entitlements"]["filesystem"]["read"].as_sequence();
     assert!(read.unwrap().is_empty());
 }
+
+#[test]
+fn absolute_paths_are_recognised_from_every_os() {
+    for path in ["/Volumes/x", r"C:\Users\x", "d:/x", r"\\server\share"] {
+        assert!(device_local::is_absolute_on_any_os(path), "{path}");
+    }
+    for path in ["{{agent_home}}/out", "~/x", "cargo", "C:x", ""] {
+        assert!(!device_local::is_absolute_on_any_os(path), "{path}");
+    }
+}

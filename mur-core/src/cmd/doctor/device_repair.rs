@@ -2,6 +2,7 @@
 //! left behind, using only records this device already trusts.
 
 use super::Check;
+use crate::cmd::fleet_sync::device_local::is_absolute_on_any_os;
 use anyhow::{Context, Result, bail};
 use mur_common::agent::{AgentProfile, IdentityConfig};
 use mur_common::{entitlements_pin, identity_pin};
@@ -106,7 +107,7 @@ fn remove_dead_grants(profile: &mut AgentProfile) -> Vec<String> {
         list.retain(|raw| {
             let path = mur_agent_runtime::sandbox::policy::expand_entitlement_path(raw);
             // Only "not there" counts: a denied stat says nothing.
-            let dead = path.is_absolute()
+            let dead = is_absolute_on_any_os(&path.to_string_lossy())
                 && std::fs::metadata(&path)
                     .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
             if dead {
