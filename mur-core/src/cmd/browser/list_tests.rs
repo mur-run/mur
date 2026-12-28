@@ -41,6 +41,7 @@ fn run(name: &str, age_days: i64) -> Run {
             ),
             step(2, "click the buy button", Action::Click, None),
         ],
+        missing: Vec::new(),
     }
 }
 

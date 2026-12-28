@@ -635,3 +635,21 @@ steps:
     assert_eq!(args["type"], "checkbox", "{args}");
     assert_eq!(args["target"], "locator('#agree')", "{args}");
 }
+
+/// Replaying around a gap acts on a page in the wrong state, for example by
+/// submitting an empty password.
+#[tokio::test]
+async fn a_run_with_a_missing_step_is_refused_before_any_call() {
+    let yaml = format!(
+        "{THREE}missing:\n- after_step: 2\n  action: press\n  reason: a password is not recorded key by key\n"
+    );
+    let mut fake = Fake::default();
+    let err = replay_with(&run(&yaml), &[], ReplayOptions::default(), &mut fake)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("after step 2"), "{err}");
+    assert!(err.contains("not recorded key by key"), "{err}");
+    assert!(fake.calls.is_empty(), "{:?}", fake.calls);
+    assert!(dry_run(&run(&yaml), &[]).is_err());
+}

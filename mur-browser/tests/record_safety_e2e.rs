@@ -122,6 +122,7 @@ impl Session {
             replayed_at: None,
             replay_count: 0,
             steps: vec![],
+            missing: Vec::new(),
         };
         let hook = RecordHook::with_actions_path(run, dir.path().join("actions.yaml"));
         let (agent, agent_in) = tokio::io::duplex(PIPE);

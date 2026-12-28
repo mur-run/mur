@@ -157,6 +157,7 @@ pub fn check_navigation(run: &Run, allow: &[String]) -> Result<()> {
             run.name
         );
     }
+    run.ensure_complete()?;
     for step in run.steps.iter().filter(|s| s.action == Action::Goto) {
         let url = step
             .value

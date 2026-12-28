@@ -17,6 +17,7 @@ pub fn to_spec_ts(run: &Run) -> anyhow::Result<String> {
         "cannot export run {:?}: mode is automation, not test (no assertions to replay)",
         run.name
     );
+    run.ensure_complete()?;
 
     let mut out = String::new();
     out.push_str("import { test, expect } from '@playwright/test';\n\n");
@@ -204,6 +205,7 @@ mod tests {
             replayed_at: None,
             replay_count: 0,
             steps,
+            missing: Vec::new(),
         }
     }
 
@@ -255,6 +257,18 @@ mod tests {
         assert!(spec.contains("process.env.ACME_PASSWORD"));
         assert!(!spec.contains("{{secret:"));
         assert!(!spec.contains("acme/PASSWORD}}"));
+    }
+
+    #[test]
+    fn a_run_with_a_missing_step_is_not_exported() {
+        let mut run = run_with_steps(Mode::Test, vec![]);
+        run.missing.push(crate::recorder::MissingStep {
+            after_step: 0,
+            action: Action::Click,
+            reason: "no locator".into(),
+        });
+        let err = to_spec_ts(&run).unwrap_err().to_string();
+        assert!(err.contains("no locator"), "{err}");
     }
 
     /// It is already code: quoted, it would name an element that does not exist.

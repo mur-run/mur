@@ -74,6 +74,7 @@ async fn record_session_emits_tracing_for_steps_rejects_and_shutdown() {
             replayed_at: None,
             replay_count: 0,
             steps: vec![],
+            missing: Vec::new(),
         },
         actions,
     );

@@ -187,6 +187,37 @@ pub struct Run {
     pub replay_count: u32,
     #[serde(default)]
     pub steps: Vec<Step>,
+    /// Actions that changed the page but are not in `steps`. Replaying around
+    /// one would act on a page in the wrong state, so replay refuses the run.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing: Vec<MissingStep>,
+}
+
+/// An action that worked while recording but could not be kept as a [`Step`].
+/// It never holds the value: that may be a password.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct MissingStep {
+    /// The recorded step it came after; 0 when it came first.
+    pub after_step: u32,
+    pub action: Action,
+    pub reason: String,
+}
+
+impl Run {
+    /// Error when an action is missing from the recording: neither replay nor
+    /// an exported spec can do what the recording did.
+    pub fn ensure_complete(&self) -> anyhow::Result<()> {
+        let Some(gap) = self.missing.first() else {
+            return Ok(());
+        };
+        anyhow::bail!(
+            "run {:?} is incomplete: a {:?} after step {} was not recorded ({}); record it again",
+            self.name,
+            gap.action,
+            gap.after_step,
+            gap.reason
+        )
+    }
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -370,6 +401,24 @@ impl RecordHook {
         std::fs::create_dir_all(parent)?;
         std::fs::write(path, to_yaml(&self.run)?)?;
         Ok(())
+    }
+
+    /// Write down that `action` worked but is not in the steps. Returns whether
+    /// the run now has a gap. A check changes nothing on the page, and a step
+    /// that failed to save is still in `steps`, so neither leaves one.
+    fn mark_missing(&mut self, action: Action, why: &Reject) -> bool {
+        if action.is_assert() || *why == Reject::NotSaved {
+            return false;
+        }
+        self.run.missing.push(MissingStep {
+            after_step: self.run.steps.len() as u32,
+            action,
+            reason: why.to_string(),
+        });
+        if let Err(error) = self.persist() {
+            tracing::error!(error = %error, path = ?self.actions_path, "persist actions.yaml failed");
+        }
+        true
     }
 
     fn action_for(req: &Request) -> Option<Action> {
@@ -612,7 +661,27 @@ impl Hook for RecordHook {
         }
     }
 
-    async fn on_response(&mut self, req: &Request, mut resp: Value, _down: &Downstream) -> Value {
+    async fn on_response(&mut self, req: &Request, resp: Value, _down: &Downstream) -> Value {
+        self.note_result(req, resp)
+    }
+
+    fn extra_tools(&self) -> Vec<Value> {
+        vec![serde_json::json!({
+            "name": "mur_intent",
+            "description": "Set the human intent for the next recorded browser action.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"text": {"type": "string", "minLength": 4}},
+                "required": ["text"]
+            }
+        })]
+    }
+}
+
+impl RecordHook {
+    /// Record `req` if its response says it worked, and return the response
+    /// the agent gets.
+    fn note_result(&mut self, req: &Request, mut resp: Value) -> Value {
         let sensitive = req
             .id
             .as_ref()
@@ -634,30 +703,19 @@ impl Hook for RecordHook {
             return resp;
         }
         self.cache_snapshot_response(req, &resp);
-        if Self::action_for(req).is_none() {
+        let Some(action) = Self::action_for(req) else {
             return resp;
-        }
+        };
         if let Err(error) = self.record_success(req, &reply_text(&resp), sensitive) {
             tracing::warn!(
                 tool = req.tool_name().unwrap_or(""),
                 reason = %error,
                 "step not recorded"
             );
-            add_note(&mut resp, &error);
+            let gap = self.mark_missing(action, &error);
+            add_note(&mut resp, &error, gap);
         }
         resp
-    }
-
-    fn extra_tools(&self) -> Vec<Value> {
-        vec![serde_json::json!({
-            "name": "mur_intent",
-            "description": "Set the human intent for the next recorded browser action.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {"text": {"type": "string", "minLength": 4}},
-                "required": ["text"]
-            }
-        })]
     }
 }
 
@@ -676,7 +734,12 @@ fn reply_text(resp: &Value) -> String {
 /// Tell the agent the step is missing from the recording. The action worked,
 /// so this must not be an error: the agent would do it again, and a second
 /// click can place a second order.
-fn add_note(resp: &mut Value, why: &Reject) {
+fn add_note(resp: &mut Value, why: &Reject, gap: bool) {
+    let effect = if gap {
+        ". This recording is now incomplete and cannot be replayed"
+    } else {
+        ""
+    };
     if let Some(content) = resp
         .get_mut("result")
         .and_then(|result| result.get_mut("content"))
@@ -684,7 +747,7 @@ fn add_note(resp: &mut Value, why: &Reject) {
     {
         content.push(serde_json::json!({
             "type": "text",
-            "text": format!("Note: the action worked; do not repeat it. MUR did not record it as a step: {why}")
+            "text": format!("Note: the action worked; do not repeat it. MUR did not record it as a step: {why}{effect}")
         }));
     }
 }

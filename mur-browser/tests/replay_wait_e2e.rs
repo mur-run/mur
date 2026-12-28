@@ -91,6 +91,7 @@ fn goto_then_assert(url: &str, text: &str) -> Run {
             step(1, Action::Goto, url),
             step(2, Action::AssertText, text),
         ],
+        missing: Vec::new(),
     }
 }
 

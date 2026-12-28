@@ -1,5 +1,7 @@
 use super::*;
 
+mod missing;
+
 fn step(action: Action, locators: &[&str]) -> Step {
     Step {
         step: 1,
@@ -142,6 +144,7 @@ fn locator_for_verify_visible_uses_role_and_accessible_name() {
         replayed_at: None,
         replay_count: 0,
         steps: vec![],
+        missing: Vec::new(),
     });
     let req = tools_call(
         "browser_verify_element_visible",
@@ -170,6 +173,7 @@ fn locator_for_verify_visible_keeps_snapshot_fallbacks() {
         replayed_at: None,
         replay_count: 0,
         steps: vec![],
+        missing: Vec::new(),
     });
     hook.snapshot =
         crate::locator::parse_snapshot("- button \"Checkout\" [ref=e9] [data-testid=checkout]");
@@ -197,6 +201,7 @@ fn locator_for_accepts_target_as_ref() {
         replayed_at: None,
         replay_count: 0,
         steps: vec![],
+        missing: Vec::new(),
     });
     hook.snapshot = crate::locator::parse_snapshot("- button \"Add to cart\" [ref=e5]");
     let req = tools_call(
@@ -289,6 +294,7 @@ fn yaml_round_trip_matches_spec_shape() {
             Action::Fill,
             &["role:searchbox[name=\"搜尋\"]", "testid:search-input"],
         )],
+        missing: Vec::new(),
     };
     let y = to_yaml(&run).unwrap();
     assert!(y.contains("intent: 在搜尋框輸入 AirPods Pro"), "{y}");
@@ -318,6 +324,7 @@ fn record_hook_persists_successful_navigation_as_first_step() {
         replayed_at: None,
         replay_count: 0,
         steps: vec![],
+        missing: Vec::new(),
     });
     assert!(hook.run().steps.is_empty());
 }
@@ -365,6 +372,7 @@ async fn proxy_does_not_record_mcp_tool_failures() {
             replayed_at: None,
             replay_count: 0,
             steps: vec![],
+            missing: Vec::new(),
         },
         actions.clone(),
     );
@@ -427,6 +435,7 @@ async fn proxy_records_intent_and_successful_navigation_to_yaml() {
             replayed_at: None,
             replay_count: 0,
             steps: vec![],
+            missing: Vec::new(),
         },
         actions.clone(),
     );
@@ -510,6 +519,7 @@ async fn proxy_snapshot_then_click_records_stable_locator_candidates() {
             replayed_at: None,
             replay_count: 0,
             steps: vec![],
+            missing: Vec::new(),
         },
         actions.clone(),
     );
@@ -614,6 +624,7 @@ fn hook_with_snapshot(snapshot: &str) -> RecordHook {
         replayed_at: None,
         replay_count: 0,
         steps: vec![],
+        missing: Vec::new(),
     });
     hook.snapshot = crate::locator::parse_snapshot(snapshot);
     hook
@@ -739,6 +750,7 @@ fn recorded_assert_text_keeps_no_locators() {
         replayed_at: None,
         replay_count: 0,
         steps: vec![],
+        missing: Vec::new(),
     });
     hook.snapshot = crate::locator::parse_snapshot(
         "- generic [active] [ref=e1]: {\"email\":\"david@example.com\",\"name\":\"David\"}",
@@ -783,13 +795,4 @@ fn sensitive_value_is_recorded_as_a_placeholder() {
     let yaml = to_yaml(hook.run()).unwrap();
     assert!(!yaml.contains("hunter2"), "{yaml}");
     assert!(yaml.contains("{{secret:ambiguous/PASSWORD}}"), "{yaml}");
-}
-
-#[test]
-fn an_unrecorded_action_keeps_its_successful_reply() {
-    let mut resp =
-        serde_json::json!({"id": 1, "result": {"content": [{"type": "text", "text": "ok"}]}});
-    add_note(&mut resp, &Reject::NoLocator);
-    assert!(resp.get("error").is_none());
-    assert!(reply_text(&resp).starts_with("ok\nNote: the action worked; do not repeat it."));
 }

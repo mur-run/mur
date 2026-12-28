@@ -339,17 +339,19 @@ pub fn candidates_for_ref(reference: &str, snapshot: &[SnapshotNode]) -> Vec<Str
     candidates
 }
 
-/// SPEC §3.2 pruning rule: reject `nth-child` / `nth-of-type`, `>` chains
-/// deeper than 3, and generated class names (`css-`, `sc-`, `_`, or
-/// `[a-z]{1,2}\d{3,}`). Non-CSS kinds are always stable.
+/// SPEC §3.2 pruning rule: reject positions (`nth-child`, `.nth(1)`, …), CSS
+/// `>` chains deeper than 3, and generated CSS class names (`css-`, `sc-`,
+/// `_`, or `[a-z]{1,2}\d{3,}`). The other kinds are always stable.
 pub fn is_stable(s: &str) -> bool {
     let Ok(l) = Locator::parse(s) else {
         return false;
     };
-    let Locator::Css(css) = l else {
-        return true;
+    let css = match l {
+        Locator::Css(css) => css,
+        Locator::Playwright(expr) => return !expr_picks_by_position(&expr),
+        _ => return true,
     };
-    if css.contains(":nth-child") || css.contains(":nth-of-type") {
+    if selector_picks_by_position(&css) {
         return false;
     }
     if css.matches('>').count() > 3 {
@@ -369,6 +371,58 @@ pub fn is_stable(s: &str) -> bool {
         }
     }
     true
+}
+
+/// Parts of a CSS, XPath or `>>` selector that pick an element by its place.
+const POSITION_SELECTORS: [&str; 7] = [
+    ":nth-",
+    ":first-child",
+    ":last-child",
+    ":first-of-type",
+    ":last-of-type",
+    "last()",
+    "position()",
+];
+
+/// Playwright locator calls that pick an element by its place.
+const POSITION_CALLS: [&str; 3] = [".nth(", ".first(", ".last("];
+
+/// Whether `selector` picks by position, including an XPath index (`li[3]`)
+/// and Playwright's `>> nth=2` (but not an attribute such as `data-month=`).
+fn selector_picks_by_position(selector: &str) -> bool {
+    POSITION_SELECTORS.iter().any(|p| selector.contains(p))
+        || selector
+            .split(">>")
+            .any(|part| part.trim_start().starts_with("nth="))
+        || selector
+            .split('[')
+            .skip(1)
+            .any(|rest| rest.trim_start().starts_with(|c: char| c.is_ascii_digit()))
+}
+
+/// Whether a Playwright locator expression picks by position. Only its code
+/// and the selectors given to `locator(…)` count: any other string is text
+/// from the page and may say anything.
+fn expr_picks_by_position(expr: &str) -> bool {
+    let (mut code, mut chars) = (String::new(), expr.chars());
+    while let Some(quote) = chars.next() {
+        if !matches!(quote, '\'' | '"' | '`') {
+            code.push(quote);
+            continue;
+        }
+        let mut text = String::new();
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' => text.extend(chars.next()),
+                _ if c == quote => break,
+                _ => text.push(c),
+            }
+        }
+        if code.ends_with("locator(") && selector_picks_by_position(&text) {
+            return true;
+        }
+    }
+    POSITION_CALLS.iter().any(|call| code.contains(call))
 }
 
 /// `[a-z]{1,2}\d{3,}` e.g. `a1234`, `xy987`.
@@ -462,6 +516,36 @@ mod tests {
             "3 letters is not the generated pattern"
         );
         assert!(!is_stable("bogus:"));
+    }
+
+    /// A position names another element as soon as the list changes, and
+    /// replay would act on it without a warning.
+    #[test]
+    fn a_position_is_never_stable() {
+        for s in [
+            "css:li:first-child",
+            "playwright:getByRole('button', { name: 'Buy' }).nth(1)",
+            "playwright:getByRole('listitem').first()",
+            "playwright:locator('li').last().getByRole('button')",
+            "playwright:locator('li:nth-child(3)')",
+            "playwright:locator('#f').contentFrame().locator(\"li:last-of-type\")",
+            "playwright:locator('li >> nth=2')",
+            "playwright:locator('xpath=//li[3]/button')",
+            "playwright:locator('xpath=//li[last()]')",
+        ] {
+            assert!(!is_stable(s), "{s}");
+        }
+        for s in [
+            "playwright:locator('#go')",
+            "playwright:locator('div').filter({ hasText: 'Pear Buy' }).getByRole('button')",
+            // Page text that only looks like a position.
+            "playwright:getByRole('link', { name: 'li:nth-child(3)' })",
+            "playwright:getByText('use .first() or .nth(1)')",
+            "playwright:getByText('it\\'s .last()')",
+            "playwright:locator('[data-month=\"3\"]')",
+        ] {
+            assert!(is_stable(s), "{s}");
+        }
     }
 
     #[test]

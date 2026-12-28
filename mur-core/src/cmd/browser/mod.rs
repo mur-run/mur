@@ -171,6 +171,7 @@ pub async fn record(
         replayed_at: None,
         replay_count: 0,
         steps: Vec::new(),
+        missing: Vec::new(),
     };
     let mur_home = mur_home()?;
     let socket = paths::broker_socket(&mur_home);
@@ -680,6 +681,7 @@ fn write_test_run(mur_home: &std::path::Path, name: &str, offset_minutes: i64) {
         replayed_at: None,
         replay_count: 0,
         steps: Vec::new(),
+        missing: Vec::new(),
     };
     let path = paths::run_actions(mur_home, name);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
