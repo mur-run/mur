@@ -244,10 +244,11 @@ impl BatchGate<'_> {
                 }
                 let sent = wire.last().expect("pushed above");
                 pa.insert(hitl_id.clone(), super::WaitingApproval::new(tx, sent));
+                rxs.push((c.call_id.clone(), rx));
                 all.push((hitl_id, c));
-                rxs.push(rx);
             }
         }
+        let mut answers = crate::tools::guarded::unfinished::Answers::new(rxs);
         // #2839: whatever ends this ask (every call settled, the parked wait
         // expiring, or the future being dropped) retracts the batch's inbox
         // notice, if one was written. Held until the end of the function, so a
@@ -259,7 +260,7 @@ impl BatchGate<'_> {
                 batch_id: batch_id.clone(),
             });
         let first = &wire[0];
-        let notification = serde_json::json!({
+        let mut notification = serde_json::json!({
             "jsonrpc": "2.0",
             "method": "tool/approval_needed",
             "params": {
@@ -276,7 +277,6 @@ impl BatchGate<'_> {
                 "calls": wire,
             }
         });
-        let mut notification = notification;
         for k in ["risk", "prompt"] {
             if let Some(v) = first.get(k) {
                 notification["params"][k] = v.clone();
@@ -291,9 +291,9 @@ impl BatchGate<'_> {
             deadline: tokio::time::Instant::now() + self.timeout,
             escalated: self.parking.is_some(),
         };
-        for (index, mut rx) in rxs.into_iter().enumerate() {
-            let waited = self.wait_one(&mut rx, &mut wait, &all[index..]).await;
-            let (hitl_id, c) = &all[index];
+        for (index, (hitl_id, c)) in all.iter().enumerate() {
+            let rx = answers.receiver(index);
+            let waited = self.wait_one(rx, &mut wait, &all[index..]).await;
             if let Some(t) = self.shim_trust {
                 t.forget_owner(hitl_id);
             }
@@ -343,6 +343,7 @@ impl BatchGate<'_> {
                 })
                 .await;
             }
+            answers.note(&c.call_id, &decision);
             out.insert(c.call_id.clone(), decision);
         }
         out

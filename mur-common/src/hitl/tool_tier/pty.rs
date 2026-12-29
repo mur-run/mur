@@ -17,9 +17,10 @@ pub const SEND_TRIGGER: &str = "mur pty send";
 /// Inside an agent, `mur pty send` types nothing without it: a spelling the
 /// scan missed then fails instead of running unasked.
 ///
-/// It guards against a missed spelling, not against the agent: a script the
-/// agent runs can set it, and MUR does not read inside scripts. Closing that
-/// needs the runtime to authorise each `send`.
+/// A command that names it counts as a `send` itself, so setting it by hand
+/// asks too. It still guards against a missed spelling, not against the agent:
+/// a script the agent runs can set it, and MUR does not read inside scripts.
+/// Closing that needs the runtime to authorise each `send`.
 pub const SEND_SEEN_ENV: &str = "MUR_PTY_SEND_SEEN";
 
 const MUR: &str = "mur";
@@ -27,6 +28,9 @@ const MUR: &str = "mur";
 const BETWEEN_READINGS: &str = ":";
 /// Also between words in typed text: `{rm,-rf,x}`, zsh's `=sudo`, `a=sudo`.
 const TYPED_SEPARATORS: &[char] = &['{', '}', ',', '='];
+
+/// What bash turns into separate words: `mur {pty,send}` is `mur pty send`.
+const BRACE_LIST: &[char] = &['{', '}', ','];
 
 /// Does `cmd` type into a session?
 pub fn sends(cmd: &str) -> bool {
@@ -50,13 +54,16 @@ pub fn asks_every_time(tool_name: &str, input: Option<&serde_json::Value>) -> bo
 /// The tier of the `send`s in `cmd`, `None` when there is none.
 pub(super) fn send_tier(cmd: &str, scanned: &str) -> Option<(RiskTier, Option<String>)> {
     sends_in(scanned).then(|| {
-        command::possible_sends(cmd)
-            .iter()
+        let read = command::possible_sends(cmd);
+        // A spelling only the scan above knows: judge the whole command.
+        let unread = read.is_empty().then(|| typed_tier(cmd));
+        read.iter()
             .map(|args| match Send::parse(args) {
                 Some(s) => typed_tier(&typed_text(&s)),
                 // Not a shape we can read: judge every word of it.
                 None => typed_tier(&args.join(" ")),
             })
+            .chain(unread)
             .filter(|(tier, _)| *tier > RiskTier::NetworkEgress)
             .max_by_key(|(tier, _)| *tier)
             .unwrap_or((RiskTier::NetworkEgress, Some(SEND_TRIGGER.to_owned())))
@@ -106,9 +113,13 @@ pub fn typed_tier(text: &str) -> (RiskTier, Option<String>) {
 }
 
 fn sends_in(scanned: &str) -> bool {
-    follows(&every_spelling(scanned), |before, next| {
+    let spelled = every_spelling(scanned);
+    let types = |before: Option<&str>, next: &str| {
         next == SEND || (before == Some(MUR) && next != BETWEEN_READINGS && !QUIET.contains(&next))
-    })
+    };
+    follows(&spelled, types)
+        || follows(&spelled.replace(BRACE_LIST, " "), types)
+        || spelled.contains(&SEND_SEEN_ENV.to_ascii_lowercase())
 }
 
 /// Is there a word `pty` for which `hit(word before, word after)` holds?

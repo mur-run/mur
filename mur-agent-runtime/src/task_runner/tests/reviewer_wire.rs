@@ -88,7 +88,7 @@ pub(super) fn bash(id: &str, cmd: &str) -> crate::llm::ToolCallResult {
 impl Wire {
     /// Start turn `id` the way `run_sync` does: inherit the ledger, open the track.
     pub(super) async fn begin(&self, id: &str, parent: Option<&str>, track: bool) {
-        self.runner.denial_ledger.begin_turn(id, parent);
+        self.runner.denial_ledger.begin_turn(id, parent, None);
         if track {
             self.runner.begin_turn_track(id).await;
             assert!(

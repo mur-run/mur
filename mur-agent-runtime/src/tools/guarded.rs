@@ -21,6 +21,7 @@ pub mod release;
 pub(crate) use release::open_track;
 mod reviewer_eligibility;
 mod startup_waiver;
+pub(crate) mod unfinished;
 
 #[cfg(test)]
 pub(crate) use bash_ceiling::COMMAND_PREVIEW_CHARS;
@@ -218,9 +219,11 @@ impl GuardedToolCall {
     ) {
         let intent = self.intent_raises(task_id, calls).await;
         let raised = self.lift_after_denial(task_id, calls, intent.clone()).await;
-        let (out, step_ids) = self.gate_response_inner(task_id, calls, &raised).await;
+        let gate = self.gate_response_inner(task_id, calls, &raised);
+        let (mut out, step_ids) = self.or_record(task_id, calls, &intent, &raised, gate).await;
         self.arm_denial_escalation(task_id, calls, &intent, &raised, &out);
         self.arm_reviewer_hold(task_id, &out);
+        self.withhold_other_sends(task_id, calls, &mut out);
         (out, step_ids)
     }
 
@@ -568,6 +571,9 @@ impl GuardedToolCall {
                         refusal_code: None,
                     });
                     let decision = self.settle_release(task_id, call, decision).await;
+                    if let Some(entry) = denial_escalation::withheld_result(call, &decision) {
+                        return Ok(entry);
+                    }
                     if decision.awaiting_human {
                         // #2150: inside a fleet step nobody can answer, and
                         // ending the turn here discards the deliverable the

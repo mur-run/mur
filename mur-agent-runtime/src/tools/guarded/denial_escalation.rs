@@ -33,10 +33,11 @@ use mur_common::pty_session::keys::encode;
 use super::GuardedToolCall;
 use crate::hitl::HitlDecision;
 use crate::hitl::store::{Settled, chat_action_hash};
-use crate::llm::ToolCallResult;
+use crate::llm::{ToolCallResult, ToolResultEntry};
 use crate::task_runner::approval_risk;
 use crate::task_runner::denial_ledger::Refusal;
 use crate::tools::guarded::lock_terminals;
+use crate::tools::{DenialScope, ToolStatus};
 
 /// The tier at and above which a refusal is recorded, and the tier an
 /// interpreter call is lifted to while a record is open.
@@ -48,6 +49,13 @@ const SEND_KEY: &str = "bash:pty-send";
 /// Shown with every `send` while a refusal is open.
 const ASKS_AFTER_REFUSAL: &str = "An earlier request was not allowed, so MUR asks before typing \
      anything into a terminal until you allow that request or start a new conversation.";
+
+/// Marks an input that nobody refused but that is not typed either.
+const WITHHELD: &str = "sent_with_refused_call";
+
+/// What the agent is told about it.
+const NOT_TYPED: &str = "not typed into the terminal, because another call in the same response \
+     was not allowed";
 
 impl GuardedToolCall {
     /// `raised` plus [`ARMING_TIER`] for the calls an open refusal lifts:
@@ -99,7 +107,7 @@ impl GuardedToolCall {
             if d.allow {
                 // A one-shot answer is in no store, so it is seen only here.
                 // A waiver and a remembered answer carry no surface.
-                if d.surface.as_deref().is_some_and(is_human_surface) {
+                if by_person(d) {
                     self.denial_ledger.clear(task_id, &[self.refusal_key(c)]);
                 }
                 continue;
@@ -124,6 +132,28 @@ impl GuardedToolCall {
                     lifts_others: arms,
                 },
             );
+        }
+    }
+
+    /// Every call of a response is decided before any of them runs, so an
+    /// input that a waiver or an earlier answer allowed would still be typed
+    /// after the no to another one. It is withheld, not asked about, because
+    /// the refused call ends the turn. Nothing is recorded: nobody refused it.
+    pub(super) fn withhold_other_sends(
+        &self,
+        task_id: &str,
+        calls: &[ToolCallResult],
+        out: &mut HashMap<String, HitlDecision>,
+    ) {
+        if out.values().all(|d| d.allow) || self.denial_ledger.open(task_id).is_empty() {
+            return;
+        }
+        for c in calls.iter().filter(|c| is_send(c)) {
+            // No decision means the policy lets it run.
+            let unasked = out.get(&c.call_id).is_none_or(|d| d.allow && !by_person(d));
+            if unasked {
+                out.insert(c.call_id.clone(), withheld());
+            }
         }
     }
 
@@ -189,6 +219,36 @@ impl GuardedToolCall {
         approval_risk(&self.tools_policy, &c.tool_name, Some(&c.input))
             .max(raised.get(&c.call_id).copied())
     }
+}
+
+fn by_person(d: &HitlDecision) -> bool {
+    d.surface.as_deref().is_some_and(is_human_surface)
+}
+
+fn withheld() -> HitlDecision {
+    HitlDecision {
+        release: None,
+        allow: false,
+        reason: Some(NOT_TYPED.into()),
+        surface: None,
+        awaiting_human: false,
+        refusal_code: Some(WITHHELD),
+    }
+}
+
+/// The result of a withheld input. An error would end the turn here, and the
+/// call a person did refuse would never be reported.
+pub(super) fn withheld_result(c: &ToolCallResult, d: &HitlDecision) -> Option<ToolResultEntry> {
+    (d.refusal_code == Some(WITHHELD)).then(|| ToolResultEntry {
+        call_id: c.call_id.clone(),
+        content: NOT_TYPED.into(),
+        is_error: true,
+        status: ToolStatus::Denied {
+            detail: NOT_TYPED.into(),
+            scope: DenialScope::Action,
+        },
+        images: Vec::new(),
+    })
 }
 
 fn is_send(c: &ToolCallResult) -> bool {
