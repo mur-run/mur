@@ -36,7 +36,8 @@ const MAX_DEFERRED_RETRIES: u32 = 3;
 /// Start the reindex task. `None` (and no task at all) when
 /// `codebase_reindex.enabled` is off. The task returns once `shutdown`
 /// flips to `true` and every in-flight worker has been killed and its lock
-/// released.
+/// released. A panic restarts it; the panic itself drops the in-flight jobs,
+/// which kills their children.
 pub fn spawn(mur_dir: PathBuf, shutdown: watch::Receiver<bool>) -> Option<JoinHandle<()>> {
     let cfg = Config::load_or_default(&mur_dir.join("config.yaml")).codebase_reindex;
     if !cfg.enabled {
@@ -53,7 +54,10 @@ pub fn spawn(mur_dir: PathBuf, shutdown: watch::Receiver<bool>) -> Option<JoinHa
         mur_bin,
         timeout: Duration::from_secs(cfg.job_timeout_secs),
     };
-    Some(tokio::spawn(run(Scheduler::new(env, cfg), shutdown)))
+    Some(mur_daemon::supervise::spawn_until_done(
+        "codebase-reindex",
+        move || run(Scheduler::new(env.clone(), cfg.clone()), shutdown.clone()),
+    ))
 }
 
 async fn run(mut s: Scheduler, mut shutdown: watch::Receiver<bool>) {

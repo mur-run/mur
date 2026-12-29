@@ -13,17 +13,19 @@ use mur_common::identity::AgentIdentity;
 use mur_track::snapshot_request::{SNAPSHOT_REQUEST_DIR, SnapshotRequest};
 
 pub fn spawn(mur_dir: PathBuf) {
-    tokio::spawn(async move {
-        let cfg = Config::load_or_default(&mur_dir.join("config.yaml"));
-        let period = std::time::Duration::from_secs(cfg.federation_snapshot.poll_secs);
-        let dir = mur_dir.join(SNAPSHOT_REQUEST_DIR);
-        loop {
-            if let Err(e) = sweep(&mur_dir, &dir, &cfg) {
-                tracing::warn!(error = %e, "snapshot-request sweep failed");
-            }
-            tokio::time::sleep(period).await;
+    mur_daemon::supervise::spawn("snapshot-requests", move || run(mur_dir.clone()));
+}
+
+async fn run(mur_dir: PathBuf) {
+    let cfg = Config::load_or_default(&mur_dir.join("config.yaml"));
+    let period = std::time::Duration::from_secs(cfg.federation_snapshot.poll_secs);
+    let dir = mur_dir.join(SNAPSHOT_REQUEST_DIR);
+    loop {
+        if let Err(e) = sweep(&mur_dir, &dir, &cfg) {
+            tracing::warn!(error = %e, "snapshot-request sweep failed");
         }
-    });
+        tokio::time::sleep(period).await;
+    }
 }
 
 /// Agent names arrive from request FILES (an attacker-writable surface):
