@@ -86,6 +86,17 @@ pub fn heads_dir(mur_home: &Path, agent: &str) -> PathBuf {
     mur_home.join("agents").join(agent).join(HITL_HEAD_DIR)
 }
 
+/// Whether any decision log of this agent was ever sealed. With no pointer
+/// file, this tells a lost log from one that was never written.
+pub fn has_seal(mur_home: &Path, agent: &str) -> anyhow::Result<bool> {
+    let dir = heads_dir(mur_home, agent);
+    match std::fs::read_dir(&dir) {
+        Ok(mut entries) => Ok(entries.next().is_some()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(anyhow::Error::new(e).context(format!("read {}", dir.display()))),
+    }
+}
+
 fn log_path(mur_home: &Path, channel_id: &str) -> anyhow::Result<PathBuf> {
     ChannelStore::new(mur_home).events_path(channel_id)
 }

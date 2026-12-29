@@ -1,6 +1,7 @@
 //! Which channel holds an agent's decision log, and what a log that replaces
 //! an earlier one starts with. A child of `store` like `shadow_store`.
 
+use std::io::Write;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
@@ -25,8 +26,8 @@ impl ChannelDecisionStore {
             }
         }
         // A pointer, or a seal left by an earlier log, means there was one.
-        let never_written =
-            pointer.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) && !self.has_seal()?;
+        let never_written = pointer.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            && !integrity::has_seal(&self.mur_home, &self.agent)?;
         self.start_channel(!never_written)
     }
 
@@ -37,18 +38,10 @@ impl ChannelDecisionStore {
             .join(HITL_CHANNEL_FILE)
     }
 
-    fn has_seal(&self) -> Result<bool> {
-        let dir = integrity::heads_dir(&self.mur_home, &self.agent);
-        match std::fs::read_dir(&dir) {
-            Ok(mut entries) => Ok(entries.next().is_some()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(e).with_context(|| format!("read {}", dir.display())),
-        }
-    }
-
     /// Create a decision channel and point the agent at it. One that replaces
     /// an earlier log opens with a reviewer trip, because the old log may have
-    /// held one. The pointer moves last, so a crash leaves the old state.
+    /// held one. The pointer moves last and in one step, so a crash
+    /// leaves the old state.
     pub(super) fn start_channel(&self, replaces: bool) -> Result<String> {
         let svc = self.sealing_service()?;
         let ch = svc.create_for_agent(&self.agent, mur_channel::service::ChannelOwner::Legacy)?;
@@ -56,11 +49,20 @@ impl ChannelDecisionStore {
             let trip = HitlReviewerBreakerTripped::log_replaced(&self.agent);
             self.append_trip(&svc, &ch.id, &trip)?;
         }
-        let marker = self.marker();
-        if let Some(dir) = marker.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        std::fs::write(&marker, &ch.id).context("record the hitl channel id")?;
+        self.point_at(&ch.id)
+            .context("record the hitl channel id")?;
         Ok(ch.id)
+    }
+
+    /// Replace the pointer whole: a reader sees the old id or the new one.
+    fn point_at(&self, channel_id: &str) -> Result<()> {
+        let marker = self.marker();
+        let dir = marker.parent().context("the pointer has no parent")?;
+        std::fs::create_dir_all(dir)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+        tmp.write_all(channel_id.as_bytes())?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(&marker).map_err(|e| e.error)?;
+        Ok(())
     }
 }

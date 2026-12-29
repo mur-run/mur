@@ -122,9 +122,17 @@ fn status(home: &Path, agent: &str) -> Result<String> {
         "undo:   up to {} bytes per release\n",
         cfg.checkpoint_cap_bytes()
     );
-    let trips = match read_log(home, agent)? {
-        None => Vec::new(),
-        Some(log) => signed(&log.channel_id, &log.events, &log.pubkey)
+    let trips = match read_log(home, agent) {
+        // The same reading every release check gives it.
+        Err(e) => {
+            out += &format!(
+                "breaker: counts as TRIPPED; the reviewer is not called: the decision log \
+                 cannot be read: {e:#}\n"
+            );
+            return Ok(out);
+        }
+        Ok(None) => Vec::new(),
+        Ok(Some(log)) => signed(&log.channel_id, &log.events, &log.pubkey)
             .filter_map(|e| HitlReviewerBreakerTripped::from_payload(&e.payload).map(|t| (e.ts, t)))
             .filter(|(_, t)| t.applies_to(agent, model))
             .collect(),
