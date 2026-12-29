@@ -1,6 +1,7 @@
 //! A whole sync against a server: what it uploads after the pull.
 
-use super::{DeviceSyncDirection, device_sync};
+use super::workflow_pull::{HeldBack, content_hash};
+use super::{DeviceSyncDirection, device_sync, push_unsynced_workflows};
 use mur_common::test_env::EnvGuard;
 use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -80,4 +81,21 @@ async fn nothing_is_uploaded_when_a_later_page_fails() {
 #[tokio::test]
 async fn a_workflow_the_server_holds_unparseable_is_not_uploaded() {
     assert_eq!(uploads(vec![list(0..1, 1, "steps: [")]).await, 0);
+}
+
+#[tokio::test]
+async fn a_failed_pull_reports_only_the_workflows_with_changes() {
+    let home = tempfile::tempdir().unwrap();
+    let _env = EnvGuard::set([("MUR_HOME", home.path())]);
+    let workflows = home.path().join("workflows");
+    std::fs::create_dir_all(&workflows).unwrap();
+    std::fs::write(workflows.join("edited.yaml"), "a").unwrap();
+    std::fs::write(workflows.join("same.yaml"), "b").unwrap();
+    std::fs::write(workflows.join("same.synced"), content_hash("b")).unwrap();
+    let server = MockServer::start().await;
+    let held = push_unsynced_workflows(&server.uri(), "t", true, &HeldBack::All)
+        .await
+        .unwrap();
+    assert_eq!(held, ["edited"]);
+    assert!(server.received_requests().await.unwrap().is_empty());
 }

@@ -255,9 +255,7 @@ async fn device_sync_inner(
                         Err(e) => {
                             *held_back = HeldBack::All;
                             if !quiet {
-                                eprintln!(
-                                    "  ⚠ Workflow pull failed, so no workflow is uploaded: {e:#}"
-                                );
+                                eprintln!("  ⚠ Workflow pull failed: {e:#}");
                             }
                         }
                     }
@@ -437,11 +435,15 @@ async fn device_sync_inner(
                     }
 
                     // Also push unsynced workflows
-                    if let Err(e) =
-                        push_unsynced_workflows(server_url, &token, quiet, held_back).await
-                        && !quiet
-                    {
-                        eprintln!("  ⚠ Workflow push failed: {}", e);
+                    match push_unsynced_workflows(server_url, &token, quiet, held_back).await {
+                        // Said even when quiet: changes made here stay here.
+                        Ok(held) => {
+                            if let Some(notice) = held_back.notice(&held) {
+                                eprintln!("{notice}");
+                            }
+                        }
+                        Err(e) if !quiet => eprintln!("  ⚠ Workflow push failed: {}", e),
+                        Err(_) => {}
                     }
 
                     // ── Schedule sync (push) ──────────────────────────────

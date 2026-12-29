@@ -244,3 +244,27 @@ fn only_an_unparseable_entry_of_the_user_holds_back_the_local_one() {
         assert_eq!(r.not_applied().any(|n| n == "demo"), held);
     }
 }
+
+/// `mur workflow delete` also removes the local file, so following such advice
+/// would lose both versions.
+#[test]
+fn the_help_for_unreadable_workflows_does_not_suggest_deleting() {
+    assert!(!UNREADABLE_HELP.contains("delete"));
+    assert!(UNREADABLE_HELP.contains("mur update"));
+}
+
+#[test]
+fn only_changes_that_were_held_back_are_reported() {
+    let names = HeldBack::Names(["demo".to_string()].into());
+    for (held_back, held) in [
+        (HeldBack::Nothing, false),
+        (names, true),
+        (HeldBack::All, true),
+    ] {
+        let mut skipped = Vec::new();
+        assert_eq!(held_back.hold("demo", &mut skipped), held);
+        let notice = held_back.notice(&skipped);
+        assert_eq!(notice.is_some_and(|n| n.contains("demo")), held);
+        assert_eq!(held_back.notice(&[]), None);
+    }
+}
