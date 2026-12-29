@@ -130,7 +130,7 @@ daemon restarts.
 
 ```bash
 mur workflow schedule set digest "0 2 * * *"   # cron in your local zone, name checked up front
-mur deep-research "what changed in tokio 2?"   # multi-worker web research, egress by explicit consent
+mur deep-research "what changed in tokio 2?"   # multi-worker web research, cited sources, egress by explicit consent
 mur monitor add --file wait-for-ci.yaml        # validates, probes once, keeps watching
 ```
 

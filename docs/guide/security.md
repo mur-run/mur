@@ -120,6 +120,12 @@
   the `mur browser list` table in the chat, newest first. Keywords match a
   run's name, description, tags, domain, and step intents. Once the browser
   skill is attached, the `/browser` menu stops offering `--add`.
+- **Passwords stay out of recordings** — text typed into a password field is
+  saved as a `{{secret:…}}` placeholder, and test and automation recordings no
+  longer save page snapshots unless you pass `--snapshot-mode`. Replay refuses
+  a run that contains a placeholder; save the login with `mur browser auth` and
+  use `--profile` instead. Recordings made before 2.116.6 are not rewritten, so
+  delete any that captured a password.
 - **Edit an MCP server without restarting the agent** — changing an existing
   server's `args`, `timeout_secs`, or network `allow_hosts` / `deny_hosts` in
   `profile.yaml` (or rerunning `/browser live` with new hosts or a new
