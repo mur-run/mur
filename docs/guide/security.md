@@ -468,10 +468,18 @@
   or another conversation drops them. After you refuse an input or a destructive
   command, or its question expires, what you allowed before no longer covers any
   terminal: in that conversation every later `mur pty send` MUR can see asks until
-  you allow what was refused. For an input, that is the same input to the same
-  terminal. If the shell fills in part of it (`$(…)`), it is the same command,
-  which may type something else the second time. For a destructive command, a yes
-  MUR still remembers counts too. Stopping the turn while MUR asks counts as a
+  you allow what was refused, and the question names it. For an input, that is
+  the same input to the same terminal. If the shell fills in part of it (`$(…)`),
+  it is the same command, which may type something else the second time. For a
+  destructive command, a yes
+  MUR still remembers counts too. MUR also remembers a no to a destructive
+  command for 7 days and does not ask about that command again, so the question
+  then gives the `mur agent hitl <agent> forget <hash>` to run before you can
+  allow it. A request that a safety rule stopped, or that
+  MUR could not check because the safety check failed, counts as refused as well.
+  You are not asked about that request while this lasts. To end those questions,
+  start a new conversation, or allow the request once the rule or the check lets
+  it through. Stopping the turn while MUR asks counts as a
   refusal. An input the agent sent together with the refused one is not typed
   either, unless you allowed that input itself in the same question. After a
   refused destructive command the same goes for a call that starts a shell,
