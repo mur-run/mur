@@ -10,10 +10,10 @@
 //! matched offline by [`crate::heal::find_heal`] and must be confirmed by the
 //! next element step hitting directly (design spec D3).
 //!
-//! An assert step is re-checked until [`ReplayOptions::assert_timeout`]: a
-//! `goto` returns at `load`, and a page that renders after that (any SPA
-//! route) is not wrong, only not drawn yet. Every other step is attempted
-//! once, so an action is never sent twice.
+//! A step waits for its element, and an assert for its condition, until
+//! [`ReplayOptions::wait_timeout`]: a `goto` returns at `load`, and a page that
+//! renders after that (any SPA route) is not wrong, only not drawn yet. Only
+//! looking is repeated: an action is never sent twice.
 //!
 //! The transport is behind [`ToolCaller`] so the step loop is tested without
 //! spawning `npx`; [`StdioCaller`] is the production line-JSON-RPC client.
@@ -198,13 +198,13 @@ pub fn dry_run(run: &Run, allow: &[String]) -> Result<ReplayReport> {
     Ok(ReplayReport::new(run, steps, Vec::new()))
 }
 
-/// How long an assert step keeps re-checking the page before it fails:
+/// How long a step keeps looking at the page before it fails:
 /// Playwright's default `expect` timeout, so replay is as patient as the
 /// assertions in the exported spec.
-pub const DEFAULT_ASSERT_TIMEOUT: Duration = Duration::from_secs(5);
+pub const DEFAULT_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Pause between two looks at the page while an assert step waits.
-const ASSERT_POLL_INTERVAL: Duration = Duration::from_millis(250);
+/// Pause between two looks at the page while a step waits.
+const POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Knobs for [`replay_with`].
 #[derive(Debug, Clone, Copy)]
@@ -213,17 +213,17 @@ pub struct ReplayOptions {
     pub heal: bool,
     /// Heal budget as a share of element steps; enforced in `mode: test` only.
     pub max_heal_ratio: f32,
-    /// How long an assert step keeps re-checking before it fails. Zero looks
-    /// once.
-    pub assert_timeout: Duration,
+    /// How long a step waits for its element, or an assert for its condition,
+    /// before it fails. Zero looks once.
+    pub wait_timeout: Duration,
 }
 
 impl ReplayOptions {
-    /// Heal off, default budget, default assert wait.
+    /// Heal off, default budget, default wait.
     pub const DEFAULT: Self = Self {
         heal: false,
         max_heal_ratio: heal::DEFAULT_HEAL_RATIO,
-        assert_timeout: DEFAULT_ASSERT_TIMEOUT,
+        wait_timeout: DEFAULT_WAIT_TIMEOUT,
     };
 }
 
@@ -467,15 +467,20 @@ enum StepError {
 }
 
 impl StepError {
-    /// Whether an assert that failed this way could hold a moment later: its
-    /// element is not in the snapshot yet, or its condition does not hold
-    /// yet. A broken transport, or a step that cannot be shaped into a call,
-    /// fails the same way every time.
-    fn may_hold_later(&self) -> bool {
-        matches!(self, StepError::LocateMiss(_) | StepError::Refused(_))
+    /// Whether `action` may be tried again after failing this way: its element
+    /// is not there yet (so nothing was sent), or an assert's condition does
+    /// not hold yet. An action the page refused may have had an effect. A
+    /// broken transport, or a step that cannot be shaped into a call, fails
+    /// the same way every time.
+    fn may_retry(&self, action: Action) -> bool {
+        match self {
+            StepError::LocateMiss(_) => true,
+            StepError::Refused(_) => action.is_assert(),
+            StepError::Action(_) => false,
+        }
     }
 
-    /// Say that the assert was waited on, so the report does not read like
+    /// Say that the step was waited on, so the report does not read like
     /// a timing problem.
     fn after_waiting(self, waited: Duration) -> Self {
         let note = format!("still failing after waiting {waited:?} for the page");
@@ -503,10 +508,10 @@ impl std::fmt::Display for StepError {
     }
 }
 
-/// Run one step. An assert is looked at again every [`ASSERT_POLL_INTERVAL`]
-/// until it holds or `opts.assert_timeout` is up: an assert only reads the
-/// page, so repeating it changes nothing. Every other step is attempted
-/// exactly once.
+/// Run one step. The page is looked at again every [`POLL_INTERVAL`] until the
+/// step's element is there and, for an assert, its condition holds, or
+/// `opts.wait_timeout` is up. An assert only reads the page, so repeating it
+/// changes nothing; any other tool call is sent at most once.
 ///
 /// `warning` describes the attempt whose result is returned.
 async fn run_step<C: ToolCaller + Send>(
@@ -515,24 +520,21 @@ async fn run_step<C: ToolCaller + Send>(
     caller: &mut C,
     warning: &mut Option<String>,
 ) -> Result<Hit, StepError> {
-    if !step.action.is_assert() {
-        return attempt_step(step, opts.heal, caller, warning).await;
-    }
-    let deadline = Instant::now() + opts.assert_timeout;
+    let deadline = Instant::now() + opts.wait_timeout;
     loop {
         let last = Instant::now() >= deadline;
         *warning = None;
         // Before the last look a missing element may only mean the page is
         // still rendering, which is not a stale locator: no heal until then.
-        match attempt_step(step, opts.heal && last, caller, warning).await {
-            Err(error) if error.may_hold_later() => {
+        match attempt_step(step, opts.heal, last, caller, warning).await {
+            Err(error) if error.may_retry(step.action) => {
                 if last {
-                    return Err(match opts.assert_timeout {
+                    return Err(match opts.wait_timeout {
                         Duration::ZERO => error,
                         waited => error.after_waiting(waited),
                     });
                 }
-                let next = (Instant::now() + ASSERT_POLL_INTERVAL).min(deadline);
+                let next = (Instant::now() + POLL_INTERVAL).min(deadline);
                 tokio::time::sleep_until(next).await;
             }
             done => return done,
@@ -541,13 +543,15 @@ async fn run_step<C: ToolCaller + Send>(
 }
 
 /// One attempt at a step. A `LocateMiss` on an element step is healed here
-/// when `may_heal`; the healed ref is used for this call only.
+/// when `heal`, on the `last` look only; the healed ref is used for this call
+/// only.
 ///
 /// `warning` is filled as soon as the target resolves ambiguously, before
 /// the tool call, so it is kept even when the call then fails.
 async fn attempt_step<C: ToolCaller + Send>(
     step: &Step,
-    may_heal: bool,
+    heal: bool,
+    last: bool,
     caller: &mut C,
     warning: &mut Option<String>,
 ) -> Result<Hit, StepError> {
@@ -572,7 +576,9 @@ async fn attempt_step<C: ToolCaller + Send>(
                 hit.locator = Some(target.locator);
                 target.reference
             }
-            Err(StepError::LocateMiss(miss)) if may_heal && heal::is_element_step(step.action) => {
+            Err(StepError::LocateMiss(miss))
+                if heal && last && heal::is_element_step(step.action) =>
+            {
                 let found = heal::find_heal(step, &nodes).map_err(|declined| {
                     StepError::LocateMiss(miss.context(format!("heal declined: {declined}")))
                 })?;
@@ -599,6 +605,14 @@ async fn attempt_step<C: ToolCaller + Send>(
             None if step.action == Action::AssertValue => node_at(caller, &reference).await?,
             _ => None,
         };
+        // Playwright answers at once when a selector matches nothing. On the
+        // last look the action is sent anyway, for Playwright's own reason.
+        if node.is_none() && !step.action.is_assert() && !last {
+            let shown = caller
+                .call_tool("browser_snapshot", json!({"target": reference}))
+                .await?;
+            ensure_ok("browser_snapshot", &shown).map_err(StepError::LocateMiss)?;
+        }
         args = assert_args(step, args, node.or(selected.as_ref()), reference)?;
     }
     // `browser_select_option` takes an array; `call_for` stores the scalar.

@@ -48,6 +48,7 @@ fn step(n: u32, action: Action, value: &str) -> Step {
         locators: Vec::new(),
         healed: false,
         last_hit: 0,
+        submit: false,
         ref_at_record: None,
     }
 }

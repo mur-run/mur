@@ -19,6 +19,7 @@ fn step(n: u32, locators: &[&str]) -> Step {
         locators: locators.iter().map(|l| l.to_string()).collect(),
         healed: false,
         last_hit: 0,
+        submit: false,
         ref_at_record: None,
     }
 }

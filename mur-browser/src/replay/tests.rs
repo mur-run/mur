@@ -199,7 +199,7 @@ fn testid_selector_escapes_quotes_and_backslashes() {
     assert_eq!(testid_selector(r#"a"b\c"#), r#"[data-testid="a\"b\\c"]"#);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn locator_miss_fails_with_candidates_listed() {
     let yaml = THREE.replace(
         "['testid:gone', 'role:button[name=\"Sign in\"]']",

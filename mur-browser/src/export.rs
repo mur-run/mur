@@ -70,7 +70,12 @@ fn render_step(step: &Step) -> anyhow::Result<String> {
         Action::Fill => {
             let value = value
                 .ok_or_else(|| anyhow::anyhow!("step {} (fill) has no text value", step.step))?;
-            format!("  await {}.fill({value});\n", locator.unwrap())
+            let field = locator.unwrap();
+            let enter = match step.submit {
+                true => format!("  await {field}.press('Enter');\n"),
+                false => String::new(),
+            };
+            format!("  await {field}.fill({value});\n{enter}")
         }
         Action::Select => {
             let value =
@@ -255,6 +260,7 @@ mod tests {
             locators: Vec::new(),
             healed: false,
             last_hit: 0,
+            submit: false,
             ref_at_record: None,
         }
     }
@@ -296,11 +302,26 @@ mod tests {
     }
 
     #[test]
+    fn a_submitted_fill_presses_enter_on_the_same_field() {
+        let mut fill = step(1, Action::Fill);
+        fill.value = Some("pears".into());
+        fill.locators = vec!["role:textbox[name=\"Search\"]".into()];
+        fill.submit = true;
+        let spec = to_spec_ts(&run_with_steps(Mode::Test, vec![fill])).unwrap();
+        let after = spec.split(".fill('pears');\n").nth(1).unwrap();
+        assert!(
+            after.trim_start().starts_with("await page.getByRole"),
+            "{spec}"
+        );
+        assert!(after.contains(".press('Enter');"), "{spec}");
+    }
+
+    #[test]
     fn a_run_with_a_missing_step_is_not_exported() {
         let mut run = run_with_steps(Mode::Test, vec![]);
         run.missing.push(crate::recorder::MissingStep {
             after_step: 0,
-            action: Action::Click,
+            action: Action::Click.tool_name().into(),
             reason: "no locator".into(),
         });
         let err = to_spec_ts(&run).unwrap_err().to_string();

@@ -62,24 +62,29 @@ is one of:
 | `yellow` | some steps healed, all healed steps were verified and stayed under budget | export — a healed step's locator was already rewritten in `actions.yaml` (D3) |
 | `red` | a step failed outright, or `budget_exceeded` is set | **stop** — see below, do not export |
 
-### An assert waits for the page
+### Replay waits for the page
 
 A `goto` returns when the document has loaded, which is before a page that
-renders its content afterwards (any single-page app) has drawn it. So an
-assert step is re-checked for up to 5 seconds
-(`mur_browser::replay::DEFAULT_ASSERT_TIMEOUT`) before it fails, and a failed
-one says so: `still failing after waiting 5s for the page: ...`. Only asserts
-are repeated. A click, fill or any other action is sent once.
+renders its content afterwards (any single-page app) has drawn it. So a step
+waits up to 5 seconds (`mur_browser::replay::DEFAULT_WAIT_TIMEOUT`) for its
+element to appear, and an assert also for its condition to hold. A step that
+still fails says so: `still failing after waiting 5s for the page: ...`. Only
+looking is repeated. A click, fill or any other action is sent once. With
+`--heal`, a stale locator is healed after that wait.
 
 The wait is replay's alone. While recording, a `browser_verify_*` call looks
 at the page once, and a call that fails is not recorded as a step. So on such
 a page, call `browser_wait_for` for the text first and then verify it.
-`browser_wait_for` is not recorded as a step: replay's own wait stands in for
-it.
+`browser_wait_for` is not recorded as a step. Replay does not wait for a fixed
+time or for text to go away; when the next step depends on text being there,
+record `browser_verify_text_visible` for it.
 
 `mur browser record` starts the server with the `testing` capability, so the
 `browser_verify_*` tools that assert steps are recorded from are available
 without passing `-- --caps=testing`. Capabilities you pass yourself are kept.
+
+Some actions cannot be recorded, and `browser_fill_form` is refused. See
+"Recordings that cannot be replayed" in `references/automation.md`.
 
 ### `warning:` lines are not a verdict
 

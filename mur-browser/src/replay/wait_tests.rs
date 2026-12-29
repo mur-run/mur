@@ -21,6 +21,8 @@ struct Page {
     refusals: VecDeque<bool>,
     /// Fail the transport (an `Err`, not `isError`) for this tool.
     broken: Option<&'static str>,
+    /// How many looks at a selector (`browser_snapshot {target}`) find nothing.
+    selector_misses: usize,
     calls: Vec<String>,
 }
 
@@ -40,10 +42,15 @@ fn next<T: Copy>(queue: &mut VecDeque<T>) -> Option<T> {
 }
 
 impl ToolCaller for Page {
-    async fn call_tool(&mut self, name: &str, _arguments: Value) -> Result<Value> {
+    async fn call_tool(&mut self, name: &str, arguments: Value) -> Result<Value> {
         self.calls.push(name.to_owned());
         if self.broken == Some(name) {
             bail!("MCP server exited before answering tools/call");
+        }
+        if arguments.get("target").is_some() && name == "browser_snapshot" {
+            let missed = self.selector_misses > 0;
+            self.selector_misses = self.selector_misses.saturating_sub(1);
+            return Ok(json!({"content": [{"type": "text", "text": BUTTON}], "isError": missed}));
         }
         let (text, is_error) = if name == "browser_snapshot" {
             (next(&mut self.snapshots).unwrap_or(BUTTON), false)
@@ -84,7 +91,7 @@ async fn assert_text_passes_once_the_page_has_rendered() {
 
     assert_eq!(report.verdict(), "green", "{report:#?}");
     assert_eq!(page.count("browser_verify_text_visible"), 3);
-    assert_eq!(took, ASSERT_POLL_INTERVAL * 2);
+    assert_eq!(took, POLL_INTERVAL * 2);
 }
 
 #[tokio::test(start_paused = true)]
@@ -96,7 +103,7 @@ async fn assert_text_that_never_holds_fails_after_the_full_timeout() {
     let (report, took) = replay(&one("test", ASSERT_TEXT), ReplayOptions::DEFAULT, &mut page).await;
 
     assert_eq!(report.verdict(), "red");
-    assert_eq!(took, DEFAULT_ASSERT_TIMEOUT);
+    assert_eq!(took, DEFAULT_WAIT_TIMEOUT);
     let message = report.steps[0].message.as_deref().unwrap();
     // Says it waited, and keeps the page's own reason.
     assert!(message.contains("after waiting 5s"), "{message}");
@@ -121,7 +128,7 @@ async fn assert_visible_waits_for_its_element_and_is_not_healed() {
     assert!(report.heals.is_empty(), "{:?}", report.heals);
     assert_eq!(page.count("browser_snapshot"), 3);
     assert_eq!(page.count("browser_verify_element_visible"), 1);
-    assert_eq!(took, ASSERT_POLL_INTERVAL * 2);
+    assert_eq!(took, POLL_INTERVAL * 2);
 }
 
 /// Waiting must never repeat something that acts on the page.
@@ -140,8 +147,28 @@ async fn a_refused_click_is_sent_once_and_not_waited_on() {
     assert!(!message.contains("after waiting"), "{message}");
 }
 
+/// `browser_wait_for` is not a step, so replay itself has to wait for an
+/// element that is drawn late. Looking is repeated; the click is not.
 #[tokio::test(start_paused = true)]
-async fn a_click_whose_locator_misses_fails_at_once() {
+async fn a_click_waits_for_its_element_and_is_sent_once() {
+    let mut page = Page {
+        snapshots: [EMPTY, EMPTY, BUTTON].into(),
+        ..Page::default()
+    };
+    let opts = ReplayOptions {
+        heal: true,
+        ..ReplayOptions::DEFAULT
+    };
+    let (report, took) = replay(&one("test", CLICK), opts, &mut page).await;
+
+    assert_eq!(report.steps[0].status, StepStatus::Passed, "{report:#?}");
+    assert!(report.heals.is_empty(), "{:?}", report.heals);
+    assert_eq!(page.count("browser_click"), 1);
+    assert_eq!(took, POLL_INTERVAL * 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_click_whose_element_never_shows_is_never_sent() {
     let mut page = Page {
         snapshots: [EMPTY].into(),
         ..Page::default()
@@ -149,9 +176,26 @@ async fn a_click_whose_locator_misses_fails_at_once() {
     let (report, took) = replay(&one("test", CLICK), ReplayOptions::DEFAULT, &mut page).await;
 
     assert_eq!(report.steps[0].status, StepStatus::Failed);
-    assert_eq!(page.count("browser_snapshot"), 1);
     assert_eq!(page.count("browser_click"), 0);
-    assert_eq!(took, Duration::ZERO);
+    assert_eq!(took, DEFAULT_WAIT_TIMEOUT);
+    let message = report.steps[0].message.as_deref().unwrap();
+    assert!(message.contains("after waiting 5s"), "{message}");
+}
+
+/// Playwright answers at once when a selector matches nothing, so replay asks
+/// whether the element is there before it acts.
+#[tokio::test(start_paused = true)]
+async fn a_click_by_selector_waits_for_its_element_too() {
+    let by_testid = "  action: click\n  locators: ['testid:save']\n";
+    let mut page = Page {
+        selector_misses: 2,
+        ..Page::default()
+    };
+    let (report, took) = replay(&one("test", by_testid), ReplayOptions::DEFAULT, &mut page).await;
+
+    assert_eq!(report.steps[0].status, StepStatus::Passed, "{report:#?}");
+    assert_eq!(page.count("browser_click"), 1);
+    assert_eq!(took, POLL_INTERVAL * 2);
 }
 
 /// A dead server answers the same way every time: fail now, not in 5s.
@@ -175,7 +219,7 @@ async fn zero_timeout_looks_once_and_keeps_the_plain_message() {
         ..Page::default()
     };
     let opts = ReplayOptions {
-        assert_timeout: Duration::ZERO,
+        wait_timeout: Duration::ZERO,
         ..ReplayOptions::DEFAULT
     };
     let (report, took) = replay(&one("test", ASSERT_TEXT), opts, &mut page).await;
@@ -204,7 +248,7 @@ async fn automation_waits_before_passing_over_a_failed_assert() {
 
     assert_eq!(report.steps[0].status, StepStatus::Skipped);
     assert_eq!(report.failed, 0);
-    assert_eq!(took, DEFAULT_ASSERT_TIMEOUT);
+    assert_eq!(took, DEFAULT_WAIT_TIMEOUT);
 }
 
 /// A stale locator on an assert is still healed, at the last look.
@@ -226,5 +270,5 @@ async fn an_assert_whose_locator_went_stale_is_healed_at_the_last_look() {
 
     assert_eq!(report.steps[0].status, StepStatus::Healed, "{report:#?}");
     assert_eq!(report.heals.len(), 1);
-    assert_eq!(took, DEFAULT_ASSERT_TIMEOUT);
+    assert_eq!(took, DEFAULT_WAIT_TIMEOUT);
 }
