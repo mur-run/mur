@@ -418,6 +418,11 @@ pub enum AgentAction {
         /// Emit JSON instead of human text
         #[arg(long)]
         json: bool,
+        /// Repair the agent's profile before checking it: restore its id, key
+        /// version and pinned entitlements from this device's own records, and
+        /// remove grants for paths that do not exist here. Keeps a backup.
+        #[arg(long, requires = "name")]
+        fix: bool,
     },
     /// Check running agents for stale runtime binaries (build-sha compare).
     /// Exits non-zero if any agent is stale. This is the FLEET-wide binary
