@@ -99,8 +99,8 @@ impl Hook for CompressHook {
         {
             return Ok(PostToolUsePatch::default());
         }
-        // Per-call engine (cheap; mirrors the CLI/MCP per-call pattern and keeps
-        // the hook `Send + Sync` without holding a non-Sync tokenizer).
+        // Per-call engine, as in the CLI and MCP paths. Cheap only because the
+        // tokenizer tables are shared by the whole process.
         let engine = match CompressEngine::new(&self.dir, self.cfg.clone()) {
             Ok(e) => e,
             Err(_) => return Ok(PostToolUsePatch::default()),
