@@ -58,16 +58,26 @@ pub(super) const NAMES: &[&str] = &[
     "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12",
 ];
 
+/// Each `M-` types one Escape first. They are counted in a loop because the
+/// agent chooses how many there are: a call for each could overflow the stack.
 fn key(name: &str, app_cursor: bool) -> Option<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let mut rest = name;
+    while let Some(after) = rest.strip_prefix("M-") {
+        bytes.push(b'\x1b');
+        rest = after;
+    }
+    let one_char = !bytes.is_empty() && rest.chars().count() == 1;
+    let last =
+        plain_key(rest, app_cursor).or_else(|| one_char.then(|| rest.as_bytes().to_vec()))?;
+    bytes.extend(last);
+    Some(bytes)
+}
+
+/// The bytes of a key name with no `M-` in front.
+fn plain_key(name: &str, app_cursor: bool) -> Option<Vec<u8>> {
     if let Some(c) = name.strip_prefix("C-") {
         return control(c).map(|b| vec![b]);
-    }
-    if let Some(rest) = name.strip_prefix("M-") {
-        let inner = key(rest, app_cursor).or_else(|| {
-            let one = rest.chars().count() == 1;
-            one.then(|| rest.as_bytes().to_vec())
-        })?;
-        return Some([b"\x1b".to_vec(), inner].concat());
     }
     let cursor = |c: char| {
         let intro = if app_cursor { "\x1bO" } else { "\x1b[" };
@@ -140,6 +150,15 @@ mod tests {
             enc(&["C-foo", "M-foo", "C-"], false, false),
             b"C-fooM-fooC-"
         );
+    }
+
+    #[test]
+    fn any_number_of_meta_prefixes_is_read() {
+        assert_eq!(enc(&["M-M-x"], false, false), b"\x1b\x1bx");
+        assert_eq!(enc(&["M-M-"], false, false), b"M-M-");
+        let many = 1_000_000;
+        let typed = enc(&[&format!("{}x", "M-".repeat(many))], false, false);
+        assert_eq!(typed.len(), many + 1);
     }
 
     #[test]
