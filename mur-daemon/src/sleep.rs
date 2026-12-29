@@ -11,7 +11,7 @@ use mur_core::sync::inbox::Inbox;
 /// Best-effort — errors are logged but never propagate to the event loop.
 pub fn run_sleep_cycle() {
     if let Err(e) = try_run_sleep_cycle() {
-        eprintln!("murmurd sleep-cycle error: {e:#}");
+        tracing::error!("sleep-cycle error: {e:#}");
     }
 }
 
@@ -19,8 +19,8 @@ fn try_run_sleep_cycle() -> Result<()> {
     let inbox = Inbox::default_location()?;
     let report = inbox.apply_all()?;
     if report.applied > 0 || report.skipped > 0 {
-        eprintln!(
-            "murmurd sleep-cycle: inbox drained — applied={} skipped={} errors={}",
+        tracing::info!(
+            "sleep-cycle: inbox drained — applied={} skipped={} errors={}",
             report.applied,
             report.skipped,
             report.errors.len()
