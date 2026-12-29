@@ -108,6 +108,7 @@ pub(super) fn record_pause(svc: &mur_channel::ChannelService, s: &PauseSnapshot<
 
 /// One System `state-change` carrying why the loop stopped and the way out.
 /// `from` is always `working`: a loop that is ending was running.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn emit_stop_event(
     svc: &mur_channel::ChannelService,
     mur_home: &Path,
@@ -116,6 +117,7 @@ pub(super) fn emit_stop_event(
     iterations: u32,
     spent_usd: f64,
     run_id: &str,
+    unsourced: &[u32],
 ) {
     // A pause is not an ending: no terminal StateChange, or the first
     // reconcile would cancel the job that is meant to resume (design §5.2).
@@ -123,11 +125,18 @@ pub(super) fn emit_stop_event(
     if stop == LoopStop::Paused {
         return;
     }
+    // A run the Hub or the daemon started has no terminal to name them on.
+    let remedy = if stop == LoopStop::Unsourced && !unsourced.is_empty() {
+        let cited = crate::cmd::fleet::citations::format_numbers(unsourced);
+        Some(super::guarded_steps::unsourced_remedy(&fleet.name, &cited))
+    } else {
+        stop_remedy(stop, &fleet.name)
+    };
     let payload = serde_json::json!({
         "from": "working",
         "to": terminal_state_for(stop),
         "stop_reason": outcome_label(stop),
-        "remedy": stop_remedy(stop, &fleet.name),
+        "remedy": remedy,
         "iterations": iterations,
         "spent_usd": spent_usd,
         "run_id": run_id,

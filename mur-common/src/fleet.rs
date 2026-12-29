@@ -217,6 +217,11 @@ pub struct FleetLoop {
     /// `0` turns the check off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_synthesis_chars: Option<usize>,
+    /// How many research reports may fail only for citing sources they never
+    /// list before the run stops instead of trying again. Absent → the loop
+    /// default (`DEFAULT_MAX_UNSOURCED_REPORTS`). `0` turns the bound off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_unsourced_reports: Option<u32>,
 }
 
 impl FleetLoop {
@@ -230,6 +235,7 @@ impl FleetLoop {
             deadline: String::new(),
             done_when: String::new(),
             min_synthesis_chars: None,
+            max_unsourced_reports: None,
         }
     }
 }

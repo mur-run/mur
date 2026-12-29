@@ -88,6 +88,7 @@ fn fleet_bounds_resolve_across_scopes() {
         deadline: "2h".into(),
         done_when: String::new(),
         min_synthesis_chars: None,
+        max_unsourced_reports: None,
     });
     let b = fleet_bounds(home, &f, None, None).unwrap();
     assert_eq!(b.deadline, Duration::from_secs(2 * 3600));
@@ -156,6 +157,7 @@ async fn the_loop_records_itself_under_the_callers_run_id() {
         deadline: String::new(),
         done_when: "queue-empty".into(),
         min_synthesis_chars: None,
+        max_unsourced_reports: None,
     });
     crate::cmd::fleet::store::save_fleet(home, &f).unwrap();
     mur_channel::ChannelService::open(home)
@@ -222,6 +224,7 @@ async fn a_goal_override_is_this_runs_goal_and_leaves_fleet_yaml_alone() {
         deadline: String::new(),
         done_when: "queue-empty".into(),
         min_synthesis_chars: None,
+        max_unsourced_reports: None,
     });
     crate::cmd::fleet::store::save_fleet(home, &f).unwrap();
     let before = std::fs::read(crate::cmd::fleet::store::fleet_path(home, "dev")).unwrap();

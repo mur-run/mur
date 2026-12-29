@@ -40,6 +40,7 @@ async fn a_stop_during_the_converging_iteration_is_recorded_stopped() {
         loop_cfg: Some(FleetLoop {
             done_when: format!("marker:{MARKER}"),
             min_synthesis_chars: None,
+            max_unsourced_reports: None,
             ..serde_yaml::from_str("{}").unwrap()
         }),
         parallel: None,
@@ -167,7 +168,7 @@ fn a_custom_router_stop_event_is_signed_by_the_writer_and_verifies() {
     )
     .unwrap();
 
-    pause::emit_stop_event(&svc, home, &fleet, LoopStop::Budget, 0, 0.0, "run-1");
+    pause::emit_stop_event(&svc, home, &fleet, LoopStop::Budget, 0, 0.0, "run-1", &[]);
 
     let ev = svc.load_events("fleet-council").unwrap().pop().unwrap();
     assert_eq!(ev.kind, mur_common::channel::EventKind::StateChange);

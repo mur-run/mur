@@ -23,6 +23,30 @@ pub(super) fn min_synthesis_chars(fleet: &mur_common::fleet::Fleet) -> usize {
         .unwrap_or(DEFAULT_MIN_SYNTHESIS_CHARS)
 }
 
+/// Reports that may fail only for missing sources before the run gives up,
+/// used when the fleet sets no `loop.max_unsourced_reports`. Each one already
+/// includes a turn that asked for the sources by number.
+const DEFAULT_MAX_UNSOURCED_REPORTS: u32 = 2;
+
+/// The bound for `fleet`: its `loop.max_unsourced_reports`, else the default.
+pub(super) fn max_unsourced_reports(fleet: &Fleet) -> u32 {
+    fleet
+        .loop_cfg
+        .as_ref()
+        .and_then(|l| l.max_unsourced_reports)
+        .unwrap_or(DEFAULT_MAX_UNSOURCED_REPORTS)
+}
+
+/// What a synthesis turn left behind.
+#[derive(Debug, Default)]
+pub(super) struct Synthesis {
+    /// What its turns used, by answering model.
+    pub usage: TokenUsage,
+    /// The citations of an otherwise complete report that have no source.
+    /// Empty when the report was fine, or failed for another reason.
+    pub missing: Vec<u32>,
+}
+
 /// Whether `reply` carries enough text to be a final answer, ignoring a
 /// trailing marker line the router may have emitted on its own.
 pub(super) fn is_substantive(reply: &str, marker: &str, min_chars: usize) -> bool {
@@ -117,7 +141,7 @@ fn add_usage(a: TokenUsage, b: TokenUsage) -> TokenUsage {
 }
 
 /// Ask for the report through `ask` and decide whether it may end the run.
-/// Returns the text to record and what the turns used.
+/// Returns the text to record, what the turns used, and what is unsourced.
 ///
 /// The marker is what ends the loop, so a reply that is not a report must not
 /// carry it: one too thin to be an answer, or a research report whose numbered
@@ -134,7 +158,7 @@ pub(super) fn compose_report(
     min_chars: usize,
     may_repair: &dyn Fn() -> bool,
     bill: &dyn Fn(&TokenUsage),
-) -> Result<(String, TokenUsage)> {
+) -> Result<(String, Synthesis)> {
     let mut ask = |prompt: &str| {
         let turn = ask(prompt)?;
         bill(&turn.1);
@@ -147,7 +171,11 @@ pub(super) fn compose_report(
             min = min_chars,
             "fleet loop: the synthesis is too thin to be a report; not converging"
         );
-        return Ok((strip_marker_lines(&raw, marker), usage));
+        let missing = Vec::new();
+        return Ok((
+            strip_marker_lines(&raw, marker),
+            Synthesis { usage, missing },
+        ));
     }
     let mut missing = unsourced_citations(&raw, marker);
     if !missing.is_empty() && may_repair() {
@@ -180,7 +208,7 @@ pub(super) fn compose_report(
         );
         strip_marker_lines(&raw, marker)
     };
-    Ok((reply, usage))
+    Ok((reply, Synthesis { usage, missing }))
 }
 
 /// One router turn: its reply text and what it used.
@@ -209,7 +237,7 @@ fn ask_router(mur_home: &Path, fleet: &Fleet, prompt: &str) -> Result<(String, T
 
 /// Run the router's synthesis turn and record its reply on the fleet channel.
 ///
-/// Returns the turns' usage, by answering model, already passed to `bill`. `Err` means the turn itself did not run
+/// The returned usage was already passed to `bill`. `Err` means the turn itself did not run
 /// to a reply; a reply that could not be recorded is logged and still counted.
 pub(super) fn synthesize_via_router(
     mur_home: &Path,
@@ -219,10 +247,10 @@ pub(super) fn synthesize_via_router(
     evidence: &str,
     may_repair: &dyn Fn() -> bool,
     bill: &dyn Fn(&TokenUsage),
-) -> Result<TokenUsage> {
+) -> Result<Synthesis> {
     // Each turn is paid for once it returns: a synthesis that cannot be
     // written is a lost line, not a free turn (#2520).
-    let (reply, usage) = compose_report(
+    let (reply, synthesis) = compose_report(
         &mut |prompt| ask_router(mur_home, fleet, prompt),
         goal,
         marker,
@@ -232,18 +260,18 @@ pub(super) fn synthesize_via_router(
         bill,
     )?;
     if reply.trim().is_empty() {
-        return Ok(usage);
+        return Ok(synthesis);
     }
     if let Err(error) = record_synthesis(mur_home, fleet, &reply) {
         tracing::warn!(
             fleet = %fleet.name,
             channel_id = %fleet.channel_id,
-            tokens = usage.total(),
+            tokens = synthesis.usage.total(),
             %error,
             "fleet loop: the synthesis could not be written; its turn is still billed"
         );
     }
-    Ok(usage)
+    Ok(synthesis)
 }
 
 /// Write the router's synthesis to the fleet channel, as the router.

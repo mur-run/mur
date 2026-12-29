@@ -161,6 +161,7 @@ async fn queue_drained_break_fires_when_policy_is_queue_empty_and_queue_is_empty
             deadline: String::new(),
             done_when: super::super::done_policy::DONE_WHEN_QUEUE_EMPTY.into(),
             min_synthesis_chars: None,
+            max_unsourced_reports: None,
         }),
         parallel: None,
         hitl: None,
@@ -206,6 +207,7 @@ async fn queue_drained_break_stays_inert_under_router_policy() {
             deadline: String::new(),
             done_when: String::new(), // router policy — the fallback for empty/legacy values
             min_synthesis_chars: None,
+            max_unsourced_reports: None,
         }),
         parallel: None,
         hitl: None,
@@ -262,6 +264,7 @@ async fn queue_empty_policy_with_claimed_job_does_not_converge_via_router() {
             deadline: String::new(),
             done_when: super::super::done_policy::DONE_WHEN_QUEUE_EMPTY.into(),
             min_synthesis_chars: None,
+            max_unsourced_reports: None,
         }),
         parallel: None,
         hitl: None,

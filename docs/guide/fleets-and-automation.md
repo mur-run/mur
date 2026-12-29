@@ -74,7 +74,11 @@
   when its job queue drains, when a member emits an agreed marker on a line of
   its own, or when the router judges it done. A marker-mode synthesis shorter
   than `loop.min_synthesis_chars` (default 200; `0` disables) does not count,
-  so a run that only produced a preamble keeps going. `mur fleet set-loop` refuses a
+  so a run that only produced a preamble keeps going. A research report that
+  cites numbers it never lists does not count either; after
+  `loop.max_unsourced_reports` of them (default 2; `0` removes the bound) the
+  run keeps the last report, names the unresolved citations and ends as
+  `unsourced`, not as converged. `mur fleet set-loop` refuses a
   value that would be silently reinterpreted: a calendar date is not a deadline,
   a cron expression that can never fire is not a schedule. `mur fleet stop`
   still ends everything, and ends it now: member turns in flight are

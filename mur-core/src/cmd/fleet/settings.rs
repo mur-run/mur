@@ -303,6 +303,7 @@ mod tests {
             deadline: "2026-12-31".into(),
             done_when: "all_tasks_done".into(),
             min_synthesis_chars: None,
+            max_unsourced_reports: None,
         });
         store::save_fleet(home, &f).unwrap();
 
