@@ -682,3 +682,54 @@ fn the_commands_of_a_text_are_found_in_a_longer_one() {
         );
     }
 }
+
+#[test]
+fn a_command_is_also_found_behind_a_prefix() {
+    for text in [
+        "command make deploy\n",
+        "env make deploy\n",
+        "/usr/bin/env -i make deploy\n",
+        "env -u HOME X=1 make deploy\n",
+        "X=1 Y+=2 make deploy\n",
+        "nohup nice -n 5 make deploy &\n",
+        "timeout -s KILL 5 make deploy\n",
+        "ls && X=1 make deploy\n",
+    ] {
+        let found = commands_of(text);
+        assert!(
+            found.iter().any(|c| c == "make deploy"),
+            "{text:?} {found:?}"
+        );
+    }
+    // Not an empty line, which would match a refused `Enter`.
+    assert_eq!(commands_of("X=1\n"), ["X=1"]);
+    assert_eq!(commands_of("env\n"), ["env"]);
+    assert_eq!(commands_of("echo env make\n"), ["echo env make"]);
+}
+
+#[test]
+fn handing_a_command_to_a_scheduler_asks() {
+    let asks = |line: &str| clear::unclear(&format!("{line}\n")).is_some();
+    for line in [
+        "crontab x",
+        "at -f x.sh now",
+        "batch -f x.sh",
+        "/usr/bin/at -f x.sh now",
+        "ls; crontab x",
+        "X=1 crontab x",
+        "env -i at -f x.sh now",
+        "nohup nice -n 5 batch -f x.sh",
+    ] {
+        assert!(asks(line), "{line}");
+    }
+    for line in [
+        "cat /etc/crontab",
+        "git commit -m 'look at this batch'",
+        "ls at",
+        "make batch",
+        "X=1 make deploy",
+        "env make deploy",
+    ] {
+        assert!(!asks(line), "{line}");
+    }
+}
