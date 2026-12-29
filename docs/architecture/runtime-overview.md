@@ -429,6 +429,8 @@ skill_llm:
   model_ref: null              # explicit model key override (null = role resolution)
 ```
 
+**Feature models (`roles:` in `models.yaml`)**: `media` is the model behind co-watching, `scene_explain` and `video_analyze`. `llm/local_media.rs` in the runtime resolves it and is the only client that sends frames; it refuses anything that does not run on this machine (`ModelEntry::runs_on_this_machine` plus a loopback address, and `/api/show` for Ollama). `triage` is the model behind fleet pre-dispatch triage and can be any registry entry. Without a role, both use the Hub's built-in model while the Hub runs it.
+
 **Model role**: Use `mur model role set maintenance <model_key>` to dedicate a cheap model (e.g., Haiku) to maintenance. Falls back to `roles.chat` then the first chat-capable model.
 
 **Graceful degradation**: Every check degrades to its pre-M6c stub when no model is available. LLMs are an upgrade, never a hard dependency. Run `mur skill doctor --llm-status` to see the current state.

@@ -1,0 +1,393 @@
+//! The model behind co-watching, screen explanation and video analysis: the
+//! registry entry named by `roles.media`.
+//!
+//! What it is sent shows what is on the user's screen, so it has to run on this
+//! machine. A loopback address does not prove that: `mur-model-gateway` listens
+//! on loopback and forwards to a cloud model, and so can Ollama. See
+//! [`LocalMediaModel::from_entry`] and [`LocalMediaModel::check`].
+
+use std::path::Path;
+use std::time::Duration;
+
+use mur_common::llm::{Effort, qwen_enable_thinking};
+use mur_common::model::{MEDIA_ROLE, ModelEntry, ModelRegistry};
+use secrecy::{ExposeSecret, SecretString};
+use serde_json::{Value, json};
+
+use super::loopback::is_loopback_base_url;
+use crate::sandbox::reqwest_guard::{error_reply, json_reply, url_origin};
+
+/// For questions that must be answered at once if the server is up.
+const CHECK_TIMEOUT: Duration = Duration::from_secs(3);
+/// For the first request, which may have to load the model from disk.
+pub const LOAD_TIMEOUT: Duration = Duration::from_secs(120);
+/// Room for a one-word answer and the few words some models put around it.
+const TEST_MAX_TOKENS: u32 = 64;
+const TEST_QUESTION: &str = "What colour is this picture? Answer with one English word.";
+/// The size of a frame: a server may prepare itself for each new size.
+const TEST_PICTURE: (u32, u32) = (896, 504);
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum LocalMediaError {
+    #[error(
+        "no model is set for video and screen. Set one that runs on this machine and accepts \
+         pictures with `mur model role set media <model>` (`mur model list` shows them), or \
+         start MUR Hub to use its built-in model"
+    )]
+    NotSet,
+    #[error("models.yaml cannot be read: {0}. If it was just changed, restart the agent")]
+    Registry(String),
+    #[error("model `{id}` cannot be used for video and screen: {why}")]
+    Refused { id: String, why: String },
+    #[error(
+        "the model server at {server} is not answering ({why}). Start it and try again. If the \
+         model was added after this agent started, restart the agent"
+    )]
+    Unreachable { server: String, why: String },
+    #[error("`{model}` did not answer within {secs} seconds")]
+    TimedOut { model: String, secs: u64 },
+    #[error("`{model}` failed: {why}")]
+    Failed { model: String, why: String },
+    #[error("the picture could not be prepared: {why}")]
+    Frame { why: String },
+    #[error("`{model}` did not recognise the test picture. Choose a model that accepts pictures")]
+    NoVision { model: String },
+}
+
+/// One request to the model.
+#[derive(Debug, Clone, Copy)]
+pub struct Ask<'a> {
+    pub system: Option<&'a str>,
+    pub text: &'a str,
+    pub png: Option<&'a [u8]>,
+    pub max_tokens: u32,
+    pub temperature: Option<f32>,
+    pub timeout: Duration,
+}
+
+#[derive(Debug, Clone)]
+pub struct LocalMediaModel {
+    /// Registry id, for messages.
+    id: String,
+    /// OpenAI-compatible base, without a trailing slash.
+    base_url: String,
+    model: String,
+    /// The server's own address when it is Ollama.
+    ollama: Option<String>,
+    secret: Option<mur_common::secret::SecretRef>,
+    http: reqwest::Client,
+}
+
+impl LocalMediaModel {
+    /// The model the user chose, or the Hub's built-in one while none is
+    /// chosen. Call [`Self::check`] before sending it anything.
+    pub fn from_home(mur_home: &Path) -> Result<Self, LocalMediaError> {
+        let registry = ModelRegistry::load_from(&mur_home.join("models.yaml"))
+            .map_err(|e| LocalMediaError::Registry(e.to_string()))?;
+        if let Some(role) = registry.roles.get(MEDIA_ROLE) {
+            let id = registry.resolve_role(MEDIA_ROLE).ok_or_else(|| {
+                refused(
+                    &role.primary,
+                    "it is no longer in the model registry".into(),
+                )
+            })?;
+            return Self::from_entry(id, &registry.models[id], mur_home);
+        }
+        Self::bundled(mur_home)
+    }
+
+    /// The Hub's built-in model, if the Hub has started it.
+    pub fn bundled(mur_home: &Path) -> Result<Self, LocalMediaError> {
+        let entry = ModelEntry {
+            provider: "local".into(),
+            model: mur_common::config::DEFAULT_BUNDLED_MODEL_ID.into(),
+            base_url: Some(
+                mur_common::local_llm::read_base_url(mur_home).ok_or(LocalMediaError::NotSet)?,
+            ),
+            ..Default::default()
+        };
+        Self::from_entry(&entry.model, &entry, mur_home)
+    }
+
+    /// Refuses an entry that does not run on this machine, as far as the entry
+    /// itself can tell. Sends nothing.
+    pub fn from_entry(
+        id: &str,
+        entry: &ModelEntry,
+        mur_home: &Path,
+    ) -> Result<Self, LocalMediaError> {
+        let refuse = |why: &str| Err(refused(id, why.into()));
+        let env = |name: &str| std::env::var(name).ok();
+        let base = endpoint(entry, &env, mur_home).filter(|b| is_loopback_base_url(b));
+        let Some(base) = base else {
+            return refuse("it does not run on this machine");
+        };
+        if !entry.runs_on_this_machine() {
+            // Without `billing` nobody has said what is behind the address.
+            return refuse(if entry.billing.is_none() {
+                "its entry does not say that it runs on this machine. If it does, and is not a \
+                 gateway to a cloud model, set `billing: local` on it in models.yaml"
+            } else {
+                "it does not run on this machine; its address is a gateway"
+            });
+        }
+        let base = base.trim_end_matches('/');
+        let ollama =
+            (entry.provider == OLLAMA).then(|| base.strip_suffix("/v1").unwrap_or(base).to_owned());
+        if ollama.is_some() && is_ollama_cloud_name(&entry.model) {
+            return refuse("Ollama runs this model in the cloud");
+        }
+        // No proxy and no redirects: a frame must not leave this machine.
+        let http = super::llm_client_builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|e| refused(id, e.to_string()))?;
+        Ok(Self {
+            id: id.to_owned(),
+            base_url: match &ollama {
+                Some(root) => format!("{root}/v1"),
+                None => base.to_owned(),
+            },
+            model: entry.model.clone(),
+            ollama,
+            secret: entry.secret.clone(),
+            http,
+        })
+    }
+
+    /// Whether the server answers, and, for Ollama, whether it runs the model
+    /// itself. Quick: this never loads the model.
+    pub async fn check(&self) -> Result<(), LocalMediaError> {
+        let Some(root) = &self.ollama else {
+            // Any answer will do.
+            let url = format!("{}/models", self.base_url);
+            return match self.http.get(url).timeout(CHECK_TIMEOUT).send().await {
+                Ok(_) => Ok(()),
+                Err(e) => Err(self.unreachable(e)),
+            };
+        };
+        let resp = self
+            .http
+            .post(format!("{root}/api/show"))
+            .json(&json!({ "model": self.model }))
+            .timeout(CHECK_TIMEOUT)
+            .send()
+            .await
+            .map_err(|e| self.unreachable(e))?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            let why = format!("Ollama does not have it. Run `ollama pull {}`", self.model);
+            return Err(refused(&self.id, why));
+        }
+        let shown: Value = self.reply(resp, None).await?;
+        // Ollama sets these on a model it forwards to another host.
+        let forwarded = ["remote_host", "remote_model"]
+            .iter()
+            .any(|k| shown[k].as_str().is_some_and(|v| !v.is_empty()));
+        if forwarded {
+            return Err(refused(
+                &self.id,
+                "Ollama runs this model on another machine".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Send a picture and wait for any answer, so that the next one is quick.
+    /// The caller sets the time limit.
+    pub async fn load(&self) -> Result<(), LocalMediaError> {
+        self.test_answer().await.map(drop)
+    }
+
+    /// Whether the model can see: it is shown a red picture and asked for the
+    /// colour. Loads the model.
+    pub async fn check_vision(&self) -> Result<(), LocalMediaError> {
+        if says_red(&self.test_answer().await?) {
+            Ok(())
+        } else {
+            Err(LocalMediaError::NoVision {
+                model: self.model.clone(),
+            })
+        }
+    }
+
+    async fn test_answer(&self) -> Result<String, LocalMediaError> {
+        let png = red_picture().map_err(|why| self.failed(why))?;
+        self.ask(Ask {
+            system: None,
+            text: TEST_QUESTION,
+            png: Some(&png),
+            max_tokens: TEST_MAX_TOKENS,
+            temperature: Some(0.0),
+            timeout: LOAD_TIMEOUT,
+        })
+        .await
+    }
+
+    /// The model's answer. An empty one is an error.
+    pub async fn ask(&self, ask: Ask<'_>) -> Result<String, LocalMediaError> {
+        tokio::time::timeout(ask.timeout, self.answer(&ask))
+            .await
+            .unwrap_or_else(|_| {
+                Err(LocalMediaError::TimedOut {
+                    model: self.model.clone(),
+                    secs: ask.timeout.as_secs(),
+                })
+            })
+    }
+
+    async fn answer(&self, ask: &Ask<'_>) -> Result<String, LocalMediaError> {
+        let key = match &self.secret {
+            None => None,
+            // A sealed agent may only have the value read before the seal.
+            Some(r) => Some(match r.resolve_preseal_cached() {
+                Some(key) => key,
+                None => r
+                    .resolve()
+                    .await
+                    .map_err(|e| self.failed(format!("its key cannot be read: {e}")))?,
+            }),
+        };
+        let mut request = self
+            .http
+            .post(format!("{}/chat/completions", self.base_url))
+            .json(&self.body(ask));
+        if let Some(key) = &key {
+            request = request.bearer_auth(key.expose_secret());
+        }
+        let resp = request.send().await.map_err(|e| self.unreachable(e))?;
+        let reply: Value = self.reply(resp, key.as_ref()).await?;
+        reply["choices"][0]["message"]["content"]
+            .as_str()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| self.failed("it returned no text".into()))
+    }
+
+    fn body(&self, ask: &Ask<'_>) -> Value {
+        let content = match ask.png {
+            None => json!(ask.text),
+            Some(png) => {
+                use base64::Engine;
+                let data = base64::engine::general_purpose::STANDARD.encode(png);
+                json!([
+                    { "type": "text", "text": ask.text },
+                    { "type": "image_url",
+                      "image_url": { "url": format!("data:image/png;base64,{data}") } }
+                ])
+            }
+        };
+        let mut messages = Vec::with_capacity(2);
+        if let Some(system) = ask.system {
+            messages.push(json!({ "role": "system", "content": system }));
+        }
+        messages.push(json!({ "role": "user", "content": content }));
+        let mut body = json!({
+            "model": self.model,
+            "messages": messages,
+            "max_tokens": ask.max_tokens,
+        });
+        if let Some(t) = ask.temperature {
+            body["temperature"] = json!(t);
+        }
+        // A model that thinks first spends `max_tokens` on it and returns no
+        // answer. Ollama and the other servers have different switches.
+        if self.ollama.is_some() {
+            body["reasoning_effort"] = json!("none");
+        } else if let Some(on) = qwen_enable_thinking(&self.model, Effort::Low) {
+            body["chat_template_kwargs"] = json!({ "enable_thinking": on });
+        }
+        body
+    }
+
+    async fn reply(
+        &self,
+        resp: reqwest::Response,
+        key: Option<&SecretString>,
+    ) -> Result<Value, LocalMediaError> {
+        let secrets: Vec<&str> = key.map(|k| k.expose_secret()).into_iter().collect();
+        let status = resp.status();
+        if !status.is_success() {
+            let body = error_reply(resp, &self.base_url, &secrets).await;
+            return Err(self.failed(format!("{status} {body}")));
+        }
+        json_reply(resp, &self.base_url, &secrets)
+            .await
+            .map_err(|e| self.failed(e.to_string()))
+    }
+
+    fn unreachable(&self, e: reqwest::Error) -> LocalMediaError {
+        LocalMediaError::Unreachable {
+            server: url_origin(&self.base_url),
+            why: e.without_url().to_string(),
+        }
+    }
+
+    fn failed(&self, why: String) -> LocalMediaError {
+        LocalMediaError::Failed {
+            model: self.model.clone(),
+            why,
+        }
+    }
+}
+
+const OLLAMA: &str = "ollama";
+
+fn refused(id: &str, why: String) -> LocalMediaError {
+    LocalMediaError::Refused {
+        id: id.to_owned(),
+        why,
+    }
+}
+
+/// Where the entry is dialled, like the agent's own model
+/// (`client_builder::build_bare_client`).
+fn endpoint(
+    entry: &ModelEntry,
+    env: &dyn Fn(&str) -> Option<String>,
+    mur_home: &Path,
+) -> Option<String> {
+    if entry.base_url.is_some() {
+        return entry.base_url.clone();
+    }
+    match entry.provider.as_str() {
+        OLLAMA => Some(
+            env("OLLAMA_BASE_URL")
+                .unwrap_or_else(|| crate::supervisor_runner::OLLAMA_DEFAULT_BASE_URL.to_owned()),
+        ),
+        "local" => {
+            env("MUR_LOCAL_LLM_BASE_URL").or_else(|| mur_common::local_llm::read_base_url(mur_home))
+        }
+        _ => None,
+    }
+}
+
+/// Whether Ollama reads `name` as a model in its cloud: `x:cloud` or
+/// `x:20b-cloud`.
+fn is_ollama_cloud_name(name: &str) -> bool {
+    name.rsplit_once(':').is_some_and(|(_, tag)| {
+        let tag = tag.trim().to_ascii_lowercase();
+        !tag.contains('/') && (tag == "cloud" || tag.ends_with("-cloud"))
+    })
+}
+
+fn says_red(answer: &str) -> bool {
+    answer
+        .split(|c: char| !c.is_alphabetic())
+        .any(|word| word.eq_ignore_ascii_case("red"))
+        || answer.contains(['紅', '红'])
+}
+
+fn red_picture() -> Result<Vec<u8>, String> {
+    let (w, h) = TEST_PICTURE;
+    let picture = image::RgbImage::from_pixel(w, h, image::Rgb([220, 20, 20]));
+    let mut png = std::io::Cursor::new(Vec::new());
+    picture
+        .write_to(&mut png, image::ImageFormat::Png)
+        .map_err(|e| e.to_string())?;
+    Ok(png.into_inner())
+}
+
+#[cfg(test)]
+#[path = "local_media_tests.rs"]
+mod tests;

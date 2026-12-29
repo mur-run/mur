@@ -501,6 +501,18 @@ impl SandboxPolicy {
             }
         }
 
+        // The media tools find the user's local model in the registry. It names
+        // secrets but holds none. A file grant is pinned to its inode, so on
+        // Linux a registry changed later is readable after an agent restart.
+        if ent.processes.vlc
+            && let Some(mur_home) = agent_home.parent().and_then(|p| p.parent())
+        {
+            let registry = mur_home.join("models.yaml");
+            if std::fs::metadata(&registry).is_ok() && !fs_read.contains(&registry) {
+                fs_read.push(registry);
+            }
+        }
+
         // Git push broker, agent-READ side (per-agent allowlist, off by default): the
         // registry the `git_push_request` tool resolves `repo_id` from, and this
         // agent's own status dir. Exactly these two — the rest of

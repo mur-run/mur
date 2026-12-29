@@ -45,7 +45,7 @@ use mur_common::limits::ResolvedLimits;
 
 use super::triage::{Decision, TriageOutcome};
 use super::triage_calibration::{CalibrationLog, OutcomeRecord};
-use super::triage_model::LocalTriageModel;
+use super::triage_model::TriageModel;
 
 /// How long triage may take before it is treated as unavailable.
 ///
@@ -115,7 +115,7 @@ pub async fn gate(
     limits: &ResolvedLimits,
     enforce: bool,
 ) -> GateResult {
-    let model = LocalTriageModel::from_home(mur_home);
+    let model = TriageModel::from_home(mur_home);
     let outcome = super::triage::triage(description, limits, TRIAGE_TIMEOUT, |prompt| async move {
         model?.ask(prompt, TRIAGE_TIMEOUT).await
     })
@@ -269,9 +269,9 @@ mod tests {
     async fn a_gated_dispatch_and_its_outcome_pair_in_the_ledger() {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path();
-        // No Hub running under a temp home, so the model is unavailable and
-        // triage degrades to Proceed — exactly the path a real machine takes
-        // when the local model is down, and it must still record.
+        // A temp home sets no triage model, so triage degrades to Proceed —
+        // exactly the path a real machine takes when its model is down, and
+        // it must still record.
         let g = gate(
             home,
             "task-1",

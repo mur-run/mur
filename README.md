@@ -242,6 +242,10 @@ can read only the files the agent may read:
 mur agent perm allow-vlc coach                  # asks you for a literal yes; restart to apply
 ```
 
+These features use a local model that accepts pictures, so nothing on your screen
+goes to the cloud. Choose one with `mur model role set media <model>`; until then,
+MUR Hub's built-in model is used.
+
 Then ask it to watch along ("watch this with me"). When the scene changes, a
 short comment from the local model appears in the chat, at most one every two
 and a half minutes unless you ask for another pace. Comments are in the

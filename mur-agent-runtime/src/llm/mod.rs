@@ -17,6 +17,7 @@ pub(crate) mod client_builder;
 pub mod codex;
 pub mod fallback;
 pub mod keyed;
+pub mod local_media;
 pub mod loopback;
 mod max_tokens;
 pub mod ollama;

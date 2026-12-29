@@ -199,6 +199,18 @@ pub fn inferred_billing_for_provider(provider: &str) -> BillingMode {
 }
 
 impl ModelEntry {
+    /// Whether the model itself runs on this machine.
+    ///
+    /// `provider` alone cannot answer this: it is the wire protocol, so an MLX
+    /// or LM Studio server is recorded as `provider: openai` and only `billing`
+    /// or `vendor` says it is local. `tier` is not consulted — it is a routing
+    /// choice, and a small hosted model may be routed as `local`. Nor is a
+    /// loopback `base_url`, which is just as often the model gateway.
+    pub fn runs_on_this_machine(&self) -> bool {
+        self.billing_or_inferred() == BillingMode::Local
+            || self.vendor.as_deref().is_some_and(provider_is_local)
+    }
+
     /// How this model is paid for, for the cost gates. An explicit `billing:`
     /// is the answer; without one the provider decides what it can:
     /// `ollama` runs on this machine, `codex` and `claude` ride a flat
@@ -350,6 +362,12 @@ pub fn default_endpoint(provider: &str) -> Option<&'static str> {
         _ => None,
     }
 }
+
+/// Role of the model behind co-watching, screen explanation and video analysis.
+/// It must run on this machine.
+pub const MEDIA_ROLE: &str = "media";
+/// Role of the model behind fleet pre-dispatch triage.
+pub const TRIAGE_ROLE: &str = "triage";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct RoleEntry {

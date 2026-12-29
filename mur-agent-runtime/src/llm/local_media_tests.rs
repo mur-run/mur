@@ -1,0 +1,290 @@
+use super::*;
+use httpmock::prelude::*;
+use mur_common::model::{BillingMode, RoleEntry};
+
+fn entry(provider: &str, base_url: &str) -> ModelEntry {
+    ModelEntry {
+        provider: provider.into(),
+        model: "seer".into(),
+        base_url: Some(base_url.into()),
+        billing: Some(BillingMode::Local),
+        ..Default::default()
+    }
+}
+
+fn model(entry: &ModelEntry) -> Result<LocalMediaModel, LocalMediaError> {
+    LocalMediaModel::from_entry("m", entry, Path::new("/nonexistent"))
+}
+
+fn answer(text: &str) -> Value {
+    json!({ "choices": [{ "message": { "content": text } }] })
+}
+
+fn question(png: Option<&[u8]>) -> Ask<'_> {
+    Ask {
+        system: Some("be brief"),
+        text: "what is this?",
+        png,
+        max_tokens: 9,
+        temperature: None,
+        timeout: Duration::from_secs(5),
+    }
+}
+
+#[test]
+fn a_gateway_or_a_remote_server_is_refused() {
+    // What `mur-model-gateway` entries look like: loopback, but a cloud model.
+    let mut gateway = entry("claude", "http://127.0.0.1:8088/v1");
+    gateway.billing = Some(BillingMode::Subscription);
+    let mut unmarked = entry("openai", "http://127.0.0.1:8088/v1");
+    unmarked.billing = None;
+    for (refused, why) in [
+        (gateway, "is a gateway"),
+        (unmarked, "billing: local"),
+        (
+            entry("openai", "http://192.168.1.10:8000/v1"),
+            "does not run on this machine",
+        ),
+        (
+            entry("openai", "http://127.0.0.1.evil.test/v1"),
+            "does not run on this machine",
+        ),
+    ] {
+        let e = model(&refused).unwrap_err().to_string();
+        assert!(e.contains(why), "{refused:?}: {e}");
+    }
+}
+
+#[test]
+fn a_local_server_is_accepted_by_billing_or_by_vendor() {
+    let billed = entry("openai", "http://127.0.0.1:8000/v1/");
+    assert_eq!(model(&billed).unwrap().base_url, "http://127.0.0.1:8000/v1");
+    let mut vendor = entry("openai", "http://localhost:1234/v1");
+    vendor.billing = None;
+    vendor.vendor = Some("lmstudio".into());
+    assert!(model(&vendor).is_ok());
+}
+
+#[test]
+fn ollama_is_dialled_at_v1_and_its_cloud_names_are_refused() {
+    for base in ["http://127.0.0.1:11434", "http://127.0.0.1:11434/v1/"] {
+        let m = model(&entry("ollama", base)).unwrap();
+        assert_eq!(m.base_url, "http://127.0.0.1:11434/v1");
+        assert_eq!(m.ollama.as_deref(), Some("http://127.0.0.1:11434"));
+    }
+    for (name, cloud) in [
+        ("gpt-oss:20b-cloud", true),
+        ("gpt-oss:20b:cloud", true),
+        ("glm-5:Cloud", true),
+        ("qwen3-vl:8b", false),
+        ("my-cloud-model", false),
+        ("foo:bar-cloud/baz", false),
+    ] {
+        let mut e = entry("ollama", "http://127.0.0.1:11434");
+        e.model = name.into();
+        assert_eq!(model(&e).is_err(), cloud, "{name}");
+    }
+}
+
+#[tokio::test]
+async fn an_ollama_model_that_runs_elsewhere_or_is_missing_is_refused() {
+    for (status, shown, why) in [
+        (
+            200,
+            json!({ "remote_host": "https://ollama.com:443", "remote_model": "x" }),
+            "another machine",
+        ),
+        (
+            404,
+            json!({ "error": "model 'seer' not found" }),
+            "ollama pull seer",
+        ),
+    ] {
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.method(POST)
+                .path("/api/show")
+                .json_body(json!({ "model": "seer" }));
+            then.status(status).json_body(shown);
+        });
+        let m = model(&entry("ollama", &server.base_url())).unwrap();
+        let e = m.check().await.unwrap_err().to_string();
+        assert!(e.contains(why), "{e}");
+    }
+    let server = MockServer::start();
+    server.mock(|when, then| {
+        when.method(POST).path("/api/show");
+        then.status(200)
+            .json_body(json!({ "capabilities": ["vision"] }));
+    });
+    let m = model(&entry("ollama", &server.base_url())).unwrap();
+    assert_eq!(m.check().await, Ok(()));
+}
+
+#[tokio::test]
+async fn a_server_that_is_down_is_named() {
+    // Port 1 is reserved and nothing listens there.
+    let m = model(&entry("openai", "http://user:s3cret@127.0.0.1:1/v1")).unwrap();
+    for e in [
+        m.check().await.unwrap_err(),
+        m.ask(question(None)).await.unwrap_err(),
+    ] {
+        let LocalMediaError::Unreachable { .. } = &e else {
+            panic!("{e:?}");
+        };
+        let e = e.to_string();
+        assert!(e.contains("127.0.0.1:1") && !e.contains("s3cret"), "{e}");
+    }
+}
+
+#[tokio::test]
+async fn a_frame_does_not_follow_a_redirect() {
+    let elsewhere = MockServer::start();
+    let stolen = elsewhere.mock(|when, then| {
+        when.any_request();
+        then.status(200).json_body(answer("a cat"));
+    });
+    let server = MockServer::start();
+    server.mock(|when, then| {
+        when.path("/v1/chat/completions");
+        then.status(307)
+            .header("location", elsewhere.url("/v1/chat/completions"));
+    });
+    let m = model(&entry("openai", &server.url("/v1"))).unwrap();
+    assert!(m.ask(question(Some(b"png"))).await.is_err());
+    stolen.assert_hits(0);
+}
+
+#[tokio::test]
+async fn an_answer_that_takes_too_long_is_a_timeout_not_a_dead_server() {
+    let server = MockServer::start();
+    server.mock(|when, then| {
+        when.path("/v1/chat/completions");
+        then.status(200)
+            .delay(Duration::from_secs(3))
+            .json_body(answer("late"));
+    });
+    let m = model(&entry("openai", &server.url("/v1"))).unwrap();
+    let mut q = question(None);
+    q.timeout = Duration::from_secs(1);
+    assert_eq!(
+        m.ask(q).await,
+        Err(LocalMediaError::TimedOut {
+            model: "seer".into(),
+            secs: 1
+        })
+    );
+}
+
+#[tokio::test]
+async fn an_empty_answer_is_an_error() {
+    let server = MockServer::start();
+    server.mock(|when, then| {
+        when.path("/v1/chat/completions");
+        then.status(200).json_body(answer("  "));
+    });
+    let m = model(&entry("openai", &server.url("/v1"))).unwrap();
+    let e = m.ask(question(None)).await.unwrap_err().to_string();
+    assert!(e.contains("no text"), "{e}");
+}
+
+#[test]
+fn thinking_is_switched_off_the_way_each_server_expects() {
+    let body = |provider: &str, name: &str| {
+        let mut e = entry(provider, "http://127.0.0.1:1");
+        e.model = name.into();
+        model(&e).unwrap().body(&question(Some(b"png")))
+    };
+    let mlx = body("openai", "Qwen3.5-4B-MLX-4bit");
+    assert_eq!(mlx["chat_template_kwargs"]["enable_thinking"], false);
+    assert!(mlx.get("reasoning_effort").is_none());
+    let ollama = body("ollama", "qwen3-vl:8b");
+    assert_eq!(ollama["reasoning_effort"], "none");
+    assert!(ollama.get("chat_template_kwargs").is_none());
+    let other = body("openai", "gemma-4");
+    assert!(other.get("chat_template_kwargs").is_none());
+    assert!(other.get("reasoning_effort").is_none());
+
+    assert_eq!(other["messages"][0]["role"], "system");
+    assert_eq!(
+        other["messages"][1]["content"][1]["image_url"]["url"],
+        "data:image/png;base64,cG5n"
+    );
+}
+
+#[test]
+fn only_the_colour_shown_counts_as_seeing() {
+    for ok in ["Red", "red.", "The picture is RED!", "紅色", "这是红色"] {
+        assert!(says_red(ok), "{ok}");
+    }
+    for bad in ["", "Blue", "I cannot see images", "rendered", "I'm bored"] {
+        assert!(!says_red(bad), "{bad}");
+    }
+}
+
+#[tokio::test]
+async fn a_model_that_cannot_see_is_told_apart_from_one_that_can() {
+    for (says, sees) in [("Red", true), ("I see no picture.", false)] {
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.path("/v1/chat/completions")
+                .body_contains("data:image/png;base64,");
+            then.status(200).json_body(answer(says));
+        });
+        let m = model(&entry("openai", &server.url("/v1"))).unwrap();
+        assert_eq!(m.check_vision().await.is_ok(), sees, "{says}");
+        // Loading does not care what the answer is.
+        assert_eq!(m.load().await, Ok(()));
+    }
+}
+
+fn home(role: Option<&str>) -> tempfile::TempDir {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut reg = ModelRegistry::default();
+    reg.models
+        .insert("m".into(), entry("openai", "http://127.0.0.1:8000/v1"));
+    if let Some(primary) = role {
+        reg.roles.insert(
+            MEDIA_ROLE.into(),
+            RoleEntry {
+                primary: primary.into(),
+                ..Default::default()
+            },
+        );
+    }
+    reg.save_to(&tmp.path().join("models.yaml")).unwrap();
+    tmp
+}
+
+#[test]
+fn the_role_wins_over_the_hubs_model_and_is_never_guessed() {
+    let from = |home: &tempfile::TempDir| LocalMediaModel::from_home(home.path());
+    // A usable model in the registry is not picked on its own.
+    let unset = home(None);
+    assert_eq!(from(&unset).unwrap_err(), LocalMediaError::NotSet);
+    mur_common::local_llm::write_base_url(unset.path(), "http://127.0.0.1:5/v1").unwrap();
+    let bundled = from(&unset).unwrap();
+    assert_eq!(bundled.base_url, "http://127.0.0.1:5/v1");
+    assert_eq!(bundled.model, mur_common::config::DEFAULT_BUNDLED_MODEL_ID);
+
+    let set = home(Some("m"));
+    mur_common::local_llm::write_base_url(set.path(), "http://127.0.0.1:5/v1").unwrap();
+    assert_eq!(from(&set).unwrap().base_url, "http://127.0.0.1:8000/v1");
+
+    // A model the user removed is reported, not replaced.
+    let gone = home(Some("gone"));
+    mur_common::local_llm::write_base_url(gone.path(), "http://127.0.0.1:5/v1").unwrap();
+    let e = from(&gone).unwrap_err().to_string();
+    assert!(e.contains("gone") && e.contains("no longer"), "{e}");
+}
+
+#[test]
+fn a_hub_address_off_this_machine_is_refused() {
+    let unset = home(None);
+    mur_common::local_llm::write_base_url(unset.path(), "http://10.0.0.5:5/v1").unwrap();
+    let e = LocalMediaModel::from_home(unset.path()).unwrap_err();
+    assert!(
+        e.to_string().contains("does not run on this machine"),
+        "{e}"
+    );
+}

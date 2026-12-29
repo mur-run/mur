@@ -198,6 +198,19 @@ mur model import ~/from-laptop/models.yaml    # merge another machine's registry
                                               #   reports which secret refs need a key here)
 ```
 
+**Models for single features.** Two features take their model from a role in the registry, not from the agent that uses them:
+
+```bash
+mur model role set media <model>      # watching together, explaining the screen, analyzing videos
+mur model role set triage <model>     # the check before a fleet dispatches a task (off by default)
+mur model role list
+```
+
+- `media` accepts only a model that runs on this machine, because it is sent what is on your screen. An address on this machine is not enough: a model gateway listens there too and forwards to the cloud. The entry must be a local provider or vendor (Ollama, MLX, LM Studio), or carry `billing: local`. An Ollama model that runs in Ollama's cloud is refused.
+- Before saving, MUR shows the `media` model a red picture and asks for its colour, because a model that cannot see would only fail later. This also loads the model, so it can take a minute. `--no-check` skips this test.
+- While `media` is not set, the video and screen features use MUR Hub's built-in model if the Hub is running it.
+- If an agent cannot reach a model you added after it started, restart the agent: its sandbox opens the ports of the models it knew at start.
+
 **Prompt-cache rates.** Beside `input_cost_per_1k` / `output_cost_per_1k`, an entry can carry `cache_read_cost_per_1k` and `cache_write_cost_per_1k` — what the provider charges for prompt tokens served from, and written to, its prompt cache. `mur model add` and `mur model connect` fill them from the models.dev catalog when it lists them. Cost accounting (a fleet's `cost_usd` cap, the conversation cost report) then prices each part of the prompt at its own rate. An entry without them prices cached tokens at the full input rate — an upper bound, never an undercount — so an entry registered before these fields existed keeps that behaviour until you re-add it.
 
 ```yaml
