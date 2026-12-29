@@ -6,11 +6,66 @@
 
 use super::transport::md5_simple;
 use anyhow::{Context, Result};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 /// Holds the local versions a pull had to replace. Outside `workflows/`, so
 /// they are neither loaded nor uploaded as workflows.
 const CONFLICTS_DIR: &str = "workflow-conflicts";
+
+/// The workflows a push must not upload after a pull, because that could
+/// replace a newer version on the server.
+#[derive(Debug, Default)]
+pub(super) enum HeldBack {
+    #[default]
+    Nothing,
+    Names(HashSet<String>),
+    /// The server's list could not be read, so any of them could be older.
+    All,
+}
+
+impl HeldBack {
+    fn holds(&self, name: &str) -> bool {
+        match self {
+            Self::Nothing => false,
+            Self::Names(names) => names.contains(name),
+            Self::All => true,
+        }
+    }
+
+    /// Whether the push must skip `name`, which is due for upload. Notes it
+    /// in `held` so the user can be told.
+    pub fn hold(&self, name: &str, held: &mut Vec<String>) -> bool {
+        let holds = self.holds(name);
+        if holds {
+            held.push(name.to_string());
+        }
+        holds
+    }
+
+    /// What to tell the user about the uploads skipped in `held`. Says nothing
+    /// about the local files: the same pull may have replaced some of them.
+    pub fn notice(&self, held: &[String]) -> Option<String> {
+        if held.is_empty() {
+            return None;
+        }
+        let why = match self {
+            Self::All => "the server's workflows could not be read",
+            _ => "their pull could not be completed safely",
+        };
+        Some(format!(
+            "  ⚠ Did not upload {} workflow(s), because {why}: {}",
+            held.len(),
+            held.join(", "),
+        ))
+    }
+}
+
+/// Does not suggest `mur workflow delete`: that removes the local file too,
+/// and the server's content may only need a newer MUR.
+pub(super) const UNREADABLE_HELP: &str = "    These server versions were not written locally. A newer \
+     MUR may have written them: run `mur update`, then `mur sync`. If that does not help, fix \
+     them on the device that uploaded them.";
 
 #[derive(Debug, Default)]
 pub(super) struct PullReport {
@@ -21,8 +76,11 @@ pub(super) struct PullReport {
     /// Edited on both sides: the server's version is in place and the local
     /// one is saved at this path.
     pub conflicts: Vec<(String, PathBuf)>,
-    /// Server content that does not parse, with the reason.
-    pub rejected: Vec<String>,
+    /// Server content that does not parse: name and reason.
+    pub rejected: Vec<(String, String)>,
+    /// The rejected ones that an upload from here would replace. The push must
+    /// skip these: the content may come from a newer MUR.
+    pub rejected_own: Vec<String>,
     /// Could not be read, saved or written here: name and reason. The push
     /// must skip these, or it could replace a newer version on the server.
     pub failed: Vec<(String, String)>,
@@ -35,7 +93,10 @@ impl PullReport {
     /// Names the push must not upload.
     pub fn not_applied(&self) -> impl Iterator<Item = String> + '_ {
         let failed = self.failed.iter().map(|(name, _)| name);
-        failed.chain(&self.ambiguous).cloned()
+        failed
+            .chain(&self.ambiguous)
+            .chain(&self.rejected_own)
+            .cloned()
     }
 
     /// `quiet` hides what needs no action now.
@@ -73,36 +134,15 @@ impl PullReport {
         // no more explanation than before.
         if !self.rejected.is_empty() {
             eprintln!(
-                "  ⚠ Skipped {} workflow(s) from the server that do not parse:",
+                "  ⚠ Skipped {} workflow(s) from the server that this MUR cannot read:",
                 self.rejected.len(),
             );
-            for r in &self.rejected {
-                eprintln!("      {r}");
+            for (name, reason) in &self.rejected {
+                eprintln!("      {name} ({reason})");
             }
-            eprintln!(
-                "    They were not written locally. Fix or remove them server-side \
-                 (`mur workflow delete <name>`)."
-            );
+            eprintln!("{UNREADABLE_HELP}");
         }
     }
-}
-
-/// Every workflow on this device, by name.
-pub(super) fn local_names(mur_dir: &Path) -> Result<Vec<String>> {
-    let dir = mur_dir.join("workflows");
-    if !dir.exists() {
-        return Ok(Vec::new());
-    }
-    let mut names = Vec::new();
-    for entry in std::fs::read_dir(&dir).with_context(|| format!("read {}", dir.display()))? {
-        let path = entry?.path();
-        if path.extension().is_some_and(|e| e == "yaml")
-            && let Some(stem) = path.file_stem()
-        {
-            names.push(stem.to_string_lossy().into_owned());
-        }
-    }
-    Ok(names)
 }
 
 pub(super) fn content_hash(content: &str) -> String {
@@ -131,12 +171,12 @@ pub(super) fn apply_pulled(
         user_id.is_some() && item.get("user_id").and_then(|v| v.as_str()) == user_id
     };
     let (own, shared): (Vec<_>, Vec<_>) = data.iter().partition(is_own);
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     let owners = |name: &str| {
         data.iter()
             .filter(|i| i.get("name").and_then(|v| v.as_str()) == Some(name))
             .map(|i| i.get("user_id").and_then(|v| v.as_str()))
-            .collect::<std::collections::HashSet<_>>()
+            .collect::<HashSet<_>>()
             .len()
     };
     for item in own.into_iter().chain(shared) {
@@ -170,7 +210,17 @@ pub(super) fn apply_pulled(
         // warns forever from the store, naming a file the user cannot fix and
         // did not create (#803).
         if let Err(e) = serde_yaml_ng::from_str::<mur_common::workflow::Workflow>(content) {
-            report.rejected.push(format!("{name} ({e})"));
+            // Last synced from here and edited since, so the edit is the fix.
+            if edited_since_synced(&workflows_dir, &name, content) {
+                report.kept.push(name);
+                continue;
+            }
+            // A teammate's entry is a separate one on the server, so it does
+            // not hold back the user's own workflow of the same name.
+            if user_id.is_none() || is_own(&item) {
+                report.rejected_own.push(name.clone());
+            }
+            report.rejected.push((name, e.to_string()));
             continue;
         }
         // One bad file must not stop the others, nor hide their conflicts.
@@ -179,6 +229,15 @@ pub(super) fn apply_pulled(
         }
     }
     Ok(report)
+}
+
+/// Whether the server still has the version this device last synced, while the
+/// local file has changed. Uploading that file replaces nothing unseen.
+fn edited_since_synced(workflows_dir: &Path, name: &str, server: &str) -> bool {
+    let synced = std::fs::read_to_string(synced_path(workflows_dir, name));
+    let local = std::fs::read_to_string(workflows_dir.join(format!("{name}.yaml")));
+    matches!((synced, local), (Ok(synced), Ok(local))
+        if synced.trim() == content_hash(server) && local != server)
 }
 
 fn apply_one(

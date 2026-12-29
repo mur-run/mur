@@ -376,6 +376,9 @@ mod sync_status_tests;
 mod sync_skill_tests;
 
 #[cfg(test)]
+mod workflow_push_tests;
+
+#[cfg(test)]
 mod builtin_skill_tests;
 
 #[cfg(test)]

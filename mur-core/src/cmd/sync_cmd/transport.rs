@@ -282,16 +282,17 @@ pub(super) fn md5_simple(s: &str) -> u64 {
 
 /// Push unsynced workflows to the cloud server.
 /// Uses `.synced` marker files in `~/.mur/workflows/` to track which have been pushed.
+/// Returns the names due for upload that `held_back` kept back.
 pub(super) async fn push_unsynced_workflows(
     server_url: &str,
     token: &str,
     quiet: bool,
-    held_back: &std::collections::HashSet<String>,
-) -> Result<()> {
+    held_back: &super::workflow_pull::HeldBack,
+) -> Result<Vec<String>> {
     let mur_dir = mur_common::home::mur_home_or_err()?;
     let workflows_dir = mur_dir.join("workflows");
     if !workflows_dir.exists() {
-        return Ok(());
+        return Ok(Vec::new());
     }
 
     let device_id = crate::auth::get_device_id();
@@ -300,6 +301,7 @@ pub(super) async fn push_unsynced_workflows(
     let url = format!("{}/api/v1/workflows", server_url);
 
     let mut pushed = 0usize;
+    let mut held = Vec::new();
     for entry in std::fs::read_dir(&workflows_dir)? {
         let entry = entry?;
         let path = entry.path();
@@ -311,10 +313,6 @@ pub(super) async fn push_unsynced_workflows(
             .unwrap_or_default()
             .to_string_lossy()
             .to_string();
-
-        if held_back.contains(&name) {
-            continue;
-        }
 
         // Check .synced marker — skip if content hasn't changed
         let synced_path = super::workflow_pull::synced_path(&workflows_dir, &name);
@@ -332,6 +330,10 @@ pub(super) async fn push_unsynced_workflows(
             && let Ok(prev_hash) = std::fs::read_to_string(&synced_path)
             && prev_hash.trim() == content_hash
         {
+            continue;
+        }
+
+        if held_back.hold(&name, &mut held) {
             continue;
         }
 
@@ -380,5 +382,6 @@ pub(super) async fn push_unsynced_workflows(
         eprintln!("  ☁ Pushed {} workflow(s) to cloud.", pushed);
     }
 
-    Ok(())
+    held.sort();
+    Ok(held)
 }

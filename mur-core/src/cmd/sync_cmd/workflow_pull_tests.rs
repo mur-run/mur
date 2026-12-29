@@ -25,6 +25,13 @@ impl Device {
     fn edit(&self, content: &str) {
         fs::write(self.path(), content).unwrap();
     }
+    /// Save `content` and mark it as uploaded, as a push does. A push does not
+    /// parse, so unlike `synced` this also works for content a pull rejects.
+    fn uploaded(&self, content: &str) {
+        self.edit(content);
+        let marker = synced_path(&self.0.path().join("workflows"), "demo");
+        fs::write(marker, content_hash(content)).unwrap();
+    }
     fn local(&self) -> String {
         fs::read_to_string(self.path()).unwrap()
     }
@@ -227,10 +234,58 @@ fn a_name_several_people_use_is_left_alone_when_the_account_is_unknown() {
     assert_eq!(r.not_applied().collect::<Vec<_>>(), ["demo"]);
 }
 
+/// Uploading over content this version cannot read could lose a newer one.
 #[test]
-fn local_names_lists_workflows_only() {
-    let d = Device::synced(&wf("v1"));
-    assert_eq!(local_names(d.0.path()).unwrap(), ["demo"]);
-    let empty = tempfile::tempdir().unwrap();
-    assert!(local_names(empty.path()).unwrap().is_empty());
+fn only_an_unparseable_entry_of_the_user_holds_back_the_local_one() {
+    let entry = |owner: &str| serde_json::json!({"name": "demo", "user_id": owner, "yaml_content": "steps: ["});
+    for (owner, user, held) in [
+        ("me", Some("me"), true),
+        ("you", None, true),
+        ("you", Some("me"), false),
+    ] {
+        let d = Device::synced(&wf("v1"));
+        d.edit(&wf("mine"));
+        let r = apply_pulled(d.0.path(), &[entry(owner)], user).unwrap();
+        assert_eq!(d.local(), wf("mine"));
+        assert_eq!(r.rejected.len(), 1);
+        assert_eq!(r.not_applied().any(|n| n == "demo"), held);
+    }
+}
+
+#[test]
+fn an_unparseable_version_synced_from_here_is_reported_until_it_is_edited() {
+    let d = Device::new();
+    d.uploaded("steps: [");
+    let r = d.pull("steps: [");
+    assert_eq!((r.rejected.len(), r.kept.len()), (1, 0));
+    d.edit(&wf("fixed"));
+    let r = d.pull("steps: [");
+    assert_eq!((r.rejected.len(), r.kept.len()), (0, 1));
+    assert_eq!(r.not_applied().count(), 0);
+    assert_eq!(d.local(), wf("fixed"));
+    assert!(d.would_push());
+}
+
+/// `mur workflow delete` also removes the local file, so following such advice
+/// would lose both versions.
+#[test]
+fn the_help_for_unreadable_workflows_does_not_suggest_deleting() {
+    assert!(!UNREADABLE_HELP.contains("delete"));
+    assert!(UNREADABLE_HELP.contains("mur update"));
+}
+
+#[test]
+fn only_uploads_that_were_held_back_are_reported() {
+    let names = HeldBack::Names(["demo".to_string()].into());
+    for (held_back, held) in [
+        (HeldBack::Nothing, false),
+        (names, true),
+        (HeldBack::All, true),
+    ] {
+        let mut skipped = Vec::new();
+        assert_eq!(held_back.hold("demo", &mut skipped), held);
+        let notice = held_back.notice(&skipped);
+        assert_eq!(notice.is_some_and(|n| n.contains("demo")), held);
+        assert_eq!(held_back.notice(&[]), None);
+    }
 }
